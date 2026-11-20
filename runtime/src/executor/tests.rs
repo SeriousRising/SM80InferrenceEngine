@@ -17395,6 +17395,503 @@ fn dynamic_large_prefill_chunk256_runs_marlin_from_router_cuda_or_marlin_pack() 
     assert_eq!(align.block, [256, 1, 1]);
     assert_eq!(&align.arguments[4..7], &[256, 6_144, 768]);
 }
+
+#[test]
+fn cublaslt_startup_autotune_static_json_and_zero_mid_request_tuning() {
+    let defaults = ExecutorOptions::default();
+    assert!(!defaults.cublaslt_autotune_startup);
+    assert!(defaults.cublaslt_tuning.is_none());
+    assert!(defaults.save_cublaslt_tuning.is_none());
+
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+
+    // Validation: --save-cublaslt-tuning requires --cublaslt-autotune-startup.
+    let err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            save_cublaslt_tuning: Some(directory.0.join("out.json")),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("--save-cublaslt-tuning without --cublaslt-autotune-startup must fail");
+    assert!(
+        err.to_string().contains("--save-cublaslt-tuning")
+            && err.to_string().contains("--cublaslt-autotune-startup"),
+        "{err}"
+    );
+
+    // Validation: --cublaslt-autotune-startup rejects GemmBackend::Triton.
+    let err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::Triton,
+            cublaslt_autotune_startup: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("--cublaslt-autotune-startup must reject Triton");
+    assert!(
+        err.to_string().contains("--cublaslt-autotune-startup")
+            && err.to_string().contains("--gemm cublas"),
+        "{err}"
+    );
+
+    // Validation: --cublaslt-tuning rejects GemmBackend::Triton.
+    let err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::Triton,
+            cublaslt_tuning: Some(directory.0.join("in.json")),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("--cublaslt-tuning must reject Triton");
+    assert!(
+        err.to_string().contains("--cublaslt-tuning") && err.to_string().contains("--gemm cublas"),
+        "{err}"
+    );
+
+    // Startup autotuning runs ONCE during load, frees temporary buffers before returning,
+    // saves JSON, and serving (including CUDA graph capture) triggers ZERO heuristic/tuning calls!
+    let tuning_path = directory.0.join("cublaslt_tuning.json");
+    crate::cuda::cublaslt::mock::reset();
+    crate::cuda::cublaslt::mock::set_heuristic_results(vec![
+        crate::cuda::cublaslt::mock::MockHeuristicResult::valid(0xA1, 4096),
+        crate::cuda::cublaslt::mock::MockHeuristicResult::valid(0xB2, 4096),
+    ]);
+    crate::cuda::ffi::mock::clear_calls();
+    let (mut executor, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            cublaslt_autotune_startup: true,
+            save_cublaslt_tuning: Some(tuning_path.clone()),
+            cuda_graph: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    // Temporary x/w/y buffers were freed immediately before load returned.
+    assert!(
+        crate::cuda::ffi::mock::calls()
+            .iter()
+            .filter(|op| **op == crate::cuda::ffi::mock::Operation::MemoryFree)
+            .count()
+            >= 3,
+        "startup tuning must free temporary x/w/y buffers before returning"
+    );
+    let expected_nk = startup_cublaslt_non_vocab_shapes(
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        &[],
+    );
+    let expected_shapes = expected_nk.len() * CUBLASLT_STARTUP_M.len();
+    assert_eq!(
+        executor.blas.as_ref().unwrap().0.cached_plan_count(),
+        expected_shapes
+    );
+    assert!(tuning_path.exists());
+
+    // Serving step (decode M=5) hits pre-tuned cache with ZERO heuristic queries or timing events!
+    let request = executor.acquire().unwrap();
+    crate::cuda::cublaslt::mock::clear_calls();
+    executor
+        .bench_step_generation(&[decode(request, 5)])
+        .unwrap();
+    assert!(
+        !crate::cuda::cublaslt::mock::calls()
+            .iter()
+            .any(|call| matches!(call, crate::cuda::cublaslt::mock::Call::Heuristic { .. })),
+        "serving must not invoke cuBLASLt heuristic or autotuning for startup-tuned shapes"
+    );
+    assert_eq!(executor.graph_bucket_count(), 1);
+
+    // Reloading from the saved static JSON populates the exact same cache with ZERO benchmarking!
+    crate::cuda::cublaslt::mock::reset();
+    let (mut reloaded, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            cublaslt_tuning: Some(tuning_path.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        reloaded.blas.as_ref().unwrap().0.cached_plan_count(),
+        expected_shapes
+    );
+    assert!(
+        !crate::cuda::cublaslt::mock::calls()
+            .iter()
+            .any(|call| matches!(call, crate::cuda::cublaslt::mock::Call::Matmul { .. })),
+        "loading static JSON must not run any benchmark matmuls"
+    );
+    // Serving on a CACHED shape (M=5) hits the loaded JSON cache with ZERO Heuristic calls.
+    let req2 = reloaded.acquire().unwrap();
+    crate::cuda::cublaslt::mock::clear_calls();
+    reloaded.bench_step_generation(&[decode(req2, 5)]).unwrap();
+    assert!(
+        !crate::cuda::cublaslt::mock::calls()
+            .iter()
+            .any(|call| matches!(call, crate::cuda::cublaslt::mock::Call::Heuristic { .. }))
+    );
+
+    // Serving on an UN-CACHED shape (M=6, not in CUBLASLT_STARTUP_M) falls back to Heuristic(1)
+    // and NEVER triggers candidate enumeration or benchmarking!
+    let req_uncached = reloaded.acquire().unwrap();
+    crate::cuda::cublaslt::mock::clear_calls();
+    reloaded
+        .bench_step_prefill(&[decode(req_uncached, 6)])
+        .unwrap();
+    let uncached_calls = crate::cuda::cublaslt::mock::calls();
+    assert!(
+        uncached_calls.contains(&crate::cuda::cublaslt::mock::Call::Heuristic { requested: 1 }),
+        "uncached M=6 must fall back to Heuristic(1)"
+    );
+    assert!(
+        !uncached_calls.iter().any(|call| matches!(
+            call,
+            crate::cuda::cublaslt::mock::Call::Heuristic { requested } if *requested > 1
+        )),
+        "uncached M=6 must never run multi-candidate autotuning during serving"
+    );
+    assert!(
+        !uncached_calls.iter().any(|call| matches!(
+            call,
+            crate::cuda::cublaslt::mock::Call::AlgoConfigSetAttribute { .. }
+        )),
+        "uncached M=6 must never generate split-K candidates during serving"
+    );
+
+    // Seeding a second executor in-memory via `cublaslt_seed_tuning` (as `load_engine` does from
+    // rank 0 -> rank 1 -> drafter) skips all already-tuned shapes and inherits extra plans
+    // (such as `lm_head`) with zero benchmark matmuls!
+    let mut seed_table = executor.export_cublaslt_tuning().unwrap();
+    let synthetic_lm_head = crate::cuda::CublasLtAlgoEntry {
+        m: 1,
+        n: VOCAB_SIZE as u32,
+        k: HIDDEN_SIZE as u32,
+        ..seed_table.entries[0].clone()
+    };
+    seed_table.entries.push(synthetic_lm_head);
+    crate::cuda::cublaslt::mock::reset();
+    let (seeded, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            cublaslt_seed_tuning: Some(seed_table),
+            cublaslt_autotune_startup: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        seeded.blas.as_ref().unwrap().0.cached_plan_count(),
+        expected_shapes + 1
+    );
+    assert!(
+        seeded
+            .blas
+            .as_ref()
+            .unwrap()
+            .0
+            .has_plan(1, VOCAB_SIZE as u32, HIDDEN_SIZE as u32),
+        "seeded executor must inherit lm_head plans from in-memory seed table"
+    );
+    assert!(
+        !crate::cuda::cublaslt::mock::calls()
+            .iter()
+            .any(|call| matches!(call, crate::cuda::cublaslt::mock::Call::Matmul { .. })),
+        "in-memory seeded startup autotuning must skip all shared shapes"
+    );
+
+    // Verify M=16 is in CUBLASLT_STARTUP_M, lm_head uses the compact M schedule, and shapes
+    // that never hit cuBLASLt under SmallGemm::Triton, shared_int8, or MTP M=80 are skipped.
+    assert!(CUBLASLT_STARTUP_M.contains(&16));
+    assert!(CUBLASLT_STARTUP_LM_HEAD_M.contains(&16));
+    assert!(!CUBLASLT_STARTUP_LM_HEAD_M.contains(&3));
+    assert!(!CUBLASLT_STARTUP_LM_HEAD_M.contains(&64));
+    assert!(!startup_cublaslt_shape_active(
+        16,
+        512,
+        HIDDEN_SIZE as u32,
+        SmallGemm::Triton,
+        false,
+        false,
+        false
+    ));
+    assert!(startup_cublaslt_shape_active(
+        20,
+        512,
+        HIDDEN_SIZE as u32,
+        SmallGemm::Triton,
+        false,
+        false,
+        false
+    ));
+    assert!(startup_cublaslt_shape_active(
+        16,
+        HIDDEN_SIZE as u32,
+        6144,
+        SmallGemm::Triton,
+        false,
+        false,
+        false
+    ));
+    assert!(!startup_cublaslt_shape_active(
+        5,
+        SHARED_GATE_UP_N as u32,
+        HIDDEN_SIZE as u32,
+        SmallGemm::Cublas,
+        false,
+        true,
+        false
+    ));
+    assert!(startup_cublaslt_shape_active(
+        8,
+        SHARED_GATE_UP_N as u32,
+        HIDDEN_SIZE as u32,
+        SmallGemm::Cublas,
+        false,
+        true,
+        false
+    ));
+    assert!(!startup_cublaslt_shape_active(
+        5,
+        FUSED_MLP_N as u32,
+        HIDDEN_SIZE as u32,
+        SmallGemm::Fused,
+        true,
+        true,
+        false
+    ));
+    assert!(!startup_cublaslt_shape_active(
+        8,
+        512,
+        HIDDEN_SIZE as u32,
+        SmallGemm::Fused,
+        true,
+        true,
+        false
+    ));
+    assert!(!startup_cublaslt_shape_active(
+        80,
+        HIDDEN_SIZE as u32,
+        HIDDEN_SIZE as u32,
+        SmallGemm::Cublas,
+        false,
+        false,
+        true
+    ));
+    assert!(startup_cublaslt_shape_active(
+        64,
+        HIDDEN_SIZE as u32,
+        HIDDEN_SIZE as u32,
+        SmallGemm::Cublas,
+        false,
+        false,
+        true
+    ));
+
+    // Combining --cublaslt-tuning + --cublaslt-autotune-startup skips all already-cached shapes!
+    crate::cuda::cublaslt::mock::reset();
+    let (skipped_all, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            cublaslt_tuning: Some(tuning_path),
+            cublaslt_autotune_startup: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        skipped_all.blas.as_ref().unwrap().0.cached_plan_count(),
+        expected_shapes
+    );
+    assert!(
+        !crate::cuda::cublaslt::mock::calls()
+            .iter()
+            .any(|call| matches!(call, crate::cuda::cublaslt::mock::Call::Matmul { .. })),
+        "startup autotuning must skip shapes already cached by --cublaslt-tuning"
+    );
+
+    // Compatibility with Unit P22 (`max_step_tokens > 80`): startup autotuning also tunes
+    // `M = flat` (e.g. 256) with temporary `tmp_x`/`tmp_y` sized to hold `flat` rows.
+    crate::cuda::cublaslt::mock::reset();
+    let (large_tuned, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            cublaslt_autotune_startup: true,
+            max_step_tokens: Some(256),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        large_tuned.blas.as_ref().unwrap().0.cached_plan_count(),
+        expected_nk.len() * (CUBLASLT_STARTUP_M.len() + 1)
+    );
+    for &(n, k) in &expected_nk {
+        assert!(
+            large_tuned.blas.as_ref().unwrap().0.has_plan(256, n, k),
+            "startup autotuning with max_step_tokens=256 must tune M=256 for ({n}, {k})"
+        );
+    }
+
+    // Verify startup non-vocab shape coverage across rank 0 (GDN+QSA+PLE), rank 1 (+head),
+    // fused MLP, and MTP drafter, and verify temporary non-vocab weight stays <= 80 MiB.
+    let rank0_nk = startup_cublaslt_non_vocab_shapes(
+        true,
+        true,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        &[],
+    );
+    assert!(rank0_nk.contains(&(336, HC_WIDTH as u32)));
+    assert!(rank0_nk.contains(&(HC_WIDTH as u32, 320)));
+    assert!(rank0_nk.contains(&(96, HIDDEN_SIZE as u32)));
+    assert!(rank0_nk.contains(&(HIDDEN_SIZE as u32, 6144)));
+    assert!(rank0_nk.contains(&(qsa::QKV_INDEX_ROWS as u32, HIDDEN_SIZE as u32)));
+    assert!(rank0_nk.contains(&(PLE_KV_WIDTH as u32, PLE_EMBED as u32)));
+    assert!(rank0_nk.contains(&(512, HIDDEN_SIZE as u32)));
+    assert!(rank0_nk.contains(&(1, HIDDEN_SIZE as u32)));
+    assert!(rank0_nk.contains(&(SHARED_GATE_UP_N as u32, HIDDEN_SIZE as u32)));
+    assert!(rank0_nk.contains(&(HIDDEN_SIZE as u32, SHARED_DOWN_K as u32)));
+    assert!(!rank0_nk.contains(&(VOCAB_SIZE as u32, HIDDEN_SIZE as u32)));
+    let max_tmp_bytes = rank0_nk
+        .iter()
+        .map(|&(n, k)| (n as usize) * (k as usize) * 2)
+        .max()
+        .unwrap()
+        + rank0_nk
+            .iter()
+            .map(|&(_, k)| 80 * (k as usize) * 2)
+            .max()
+            .unwrap()
+        + rank0_nk
+            .iter()
+            .map(|&(n, _)| 80 * (n as usize) * 2)
+            .max()
+            .unwrap();
+    assert!(
+        max_tmp_bytes <= 80 * 1024 * 1024,
+        "temporary startup buffers must stay <= 80 MiB, got {max_tmp_bytes}B"
+    );
+
+    let rank1_fused_nk = startup_cublaslt_non_vocab_shapes(
+        true,
+        true,
+        true,
+        false,
+        false,
+        true,
+        false,
+        true,
+        false,
+        &[],
+    );
+    assert!(rank1_fused_nk.contains(&(320, HC_WIDTH as u32)));
+    assert!(rank1_fused_nk.contains(&(FUSED_MLP_N as u32, HIDDEN_SIZE as u32)));
+    assert!(!rank1_fused_nk.contains(&(PLE_KV_WIDTH as u32, PLE_EMBED as u32)));
+
+    let mtp_nk = startup_cublaslt_non_vocab_shapes(
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        true,
+        &[],
+    );
+    assert!(mtp_nk.contains(&(HIDDEN_SIZE as u32, HIDDEN_SIZE as u32)));
+    assert!(mtp_nk.contains(&(320, HC_WIDTH as u32)));
+
+    // Verify `final_head` lm_head autotuning reuses resident `lm_head.weight` + `head_sample` +
+    // `head_logits` directly with zero extra vocab allocations.
+    crate::cuda::cublaslt::mock::reset();
+    let head_stream = ctx.stream().unwrap();
+    let head_ws = ctx.allocate::<u8>(CUBLAS_WORKSPACE_BYTES).unwrap();
+    let lm_head_w = ctx.allocate::<u16>(VOCAB_SIZE * HIDDEN_SIZE).unwrap();
+    let head_sample = ctx.allocate::<u16>(MAX_FLAT_ROWS * HIDDEN_SIZE).unwrap();
+    let head_logits = ctx.allocate::<u16>(MAX_FLAT_ROWS * VOCAB_SIZE).unwrap();
+    let mut head_blas = Blas::with_library(&ctx, crate::cuda::cublaslt::mock::library()).unwrap();
+    crate::cuda::ffi::mock::clear_calls();
+    crate::cuda::cublaslt::mock::clear_calls();
+    head_blas
+        .autotune_shape(
+            &head_stream,
+            &head_ws,
+            &head_sample,
+            &lm_head_w,
+            &head_logits,
+            1,
+            VOCAB_SIZE as u32,
+            HIDDEN_SIZE as u32,
+        )
+        .unwrap();
+    assert!(
+        !crate::cuda::ffi::mock::calls()
+            .contains(&crate::cuda::ffi::mock::Operation::MemoryAllocate),
+        "lm_head startup autotune must allocate zero extra device memory"
+    );
+    assert!(crate::cuda::cublaslt::mock::calls().iter().any(|call| {
+        matches!(
+            call,
+            crate::cuda::cublaslt::mock::Call::Matmul { a, b, d, .. }
+                if *a == lm_head_w.address()
+                    && *b == head_sample.address()
+                    && *d == head_logits.address()
+        )
+    }));
+}
 mod parallel_qsa;
 mod sampling;
 mod slots;

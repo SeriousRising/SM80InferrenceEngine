@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::Path;
 use std::ptr;
@@ -21,6 +22,12 @@ pub(crate) const OP_T: i32 = 1;
 pub(crate) const DESC_TRANSA: c_int = 3;
 pub(crate) const DESC_TRANSB: c_int = 4;
 pub(crate) const PREF_MAX_WORKSPACE_BYTES: c_int = 1;
+pub(crate) const PREF_REDUCTION_SCHEME_MASK: c_int = 3;
+pub(crate) const ALGO_CONFIG_SPLITK_NUM: c_int = 2;
+pub(crate) const ALGO_CONFIG_REDUCTION_SCHEME: c_int = 3;
+#[allow(dead_code)]
+pub(crate) const REDUCTION_SCHEME_INPLACE: u32 = 1;
+pub(crate) const REDUCTION_SCHEME_COMPUTE_TYPE: u32 = 2;
 const STATUS_NOT_SUPPORTED: Status = 15;
 
 /// Default names searched through the dynamic loader (LD_LIBRARY_PATH, ld.so.cache).
@@ -28,12 +35,19 @@ pub(crate) const DEFAULT_LIBRARIES: [&str; 3] =
     ["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"];
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub(crate) struct Algorithm {
-    data: [u64; 8],
+    pub(crate) data: [u64; 8],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Candidate {
+    pub(crate) algorithm: Algorithm,
+    pub(crate) workspace_bytes: usize,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct HeuristicResult {
     algorithm: Algorithm,
     workspace_bytes: usize,
@@ -42,12 +56,25 @@ struct HeuristicResult {
     reserved: [c_int; 4],
 }
 
+impl Default for HeuristicResult {
+    fn default() -> Self {
+        Self {
+            algorithm: Algorithm::default(),
+            workspace_bytes: 0,
+            state: 0,
+            waves_count: 0.0,
+            reserved: [0; 4],
+        }
+    }
+}
+
 // cublasLtMatmulHeuristicResult_t is 96 bytes; a mismatch would corrupt the heuristic's output.
 const _: () = assert!(size_of::<HeuristicResult>() == 96);
 
 type Create = unsafe extern "C" fn(*mut Handle) -> Status;
 type Destroy = unsafe extern "C" fn(Handle) -> Status;
 type StatusText = unsafe extern "C" fn(Status) -> *const c_char;
+type GetVersion = unsafe extern "C" fn() -> usize;
 type DescCreate = unsafe extern "C" fn(*mut MatmulDesc, c_int, c_int) -> Status;
 type DescDestroy = unsafe extern "C" fn(MatmulDesc) -> Status;
 type SetAttribute = unsafe extern "C" fn(*mut c_void, c_int, *const c_void, usize) -> Status;
@@ -66,6 +93,18 @@ type Heuristic = unsafe extern "C" fn(
     c_int,
     *mut HeuristicResult,
     *mut c_int,
+) -> Status;
+type AlgoConfigSetAttribute =
+    unsafe extern "C" fn(*mut Algorithm, c_int, *const c_void, usize) -> Status;
+type AlgoCheck = unsafe extern "C" fn(
+    Handle,
+    MatmulDesc,
+    MatrixLayout,
+    MatrixLayout,
+    MatrixLayout,
+    MatrixLayout,
+    *const Algorithm,
+    *mut HeuristicResult,
 ) -> Status;
 type Matmul = unsafe extern "C" fn(
     Handle,
@@ -92,6 +131,7 @@ pub(crate) struct CublasLtApi {
     destroy: Destroy,
     status_name: StatusText,
     status_string: StatusText,
+    get_version: Option<GetVersion>,
     desc_create: DescCreate,
     desc_destroy: DescDestroy,
     desc_set_attribute: SetAttribute,
@@ -102,13 +142,15 @@ pub(crate) struct CublasLtApi {
     preference_set_attribute: SetAttribute,
     heuristic: Heuristic,
     matmul: Matmul,
+    algo_config_set_attribute: Option<AlgoConfigSetAttribute>,
+    algo_check: Option<AlgoCheck>,
 }
 
 pub(crate) struct CublasLt {
     api: CublasLtApi,
 }
 
-/// Descriptors and the heuristic's algorithm for one row-major `Y[M,N] = X[M,K] W[N,K]^T` shape.
+/// Descriptors and the selected algorithm for one row-major `Y[M,N] = X[M,K] W[N,K]^T` shape.
 pub(crate) struct Plan {
     desc: MatmulDesc,
     weight: MatrixLayout,
@@ -127,6 +169,15 @@ impl Plan {
         algorithm: Algorithm { data: [0; 8] },
         workspace_bytes: 0,
     };
+
+    pub(crate) fn algorithm(&self) -> Algorithm {
+        self.algorithm
+    }
+
+    pub(crate) fn set_candidate(&mut self, candidate: Candidate) {
+        self.algorithm = candidate.algorithm;
+        self.workspace_bytes = candidate.workspace_bytes;
+    }
 }
 
 impl CublasLt {
@@ -157,26 +208,51 @@ impl CublasLt {
                 })?
             }
         };
-        macro_rules! symbols {
-            ($($field:ident = $name:literal),+ $(,)?) => {
-                CublasLtApi { $($field: library.symbol($name, $name)?),+ }
-            };
-        }
-        let api = symbols! {
-            create = "cublasLtCreate",
-            destroy = "cublasLtDestroy",
-            status_name = "cublasLtGetStatusName",
-            status_string = "cublasLtGetStatusString",
-            desc_create = "cublasLtMatmulDescCreate",
-            desc_destroy = "cublasLtMatmulDescDestroy",
-            desc_set_attribute = "cublasLtMatmulDescSetAttribute",
-            layout_create = "cublasLtMatrixLayoutCreate",
-            layout_destroy = "cublasLtMatrixLayoutDestroy",
-            preference_create = "cublasLtMatmulPreferenceCreate",
-            preference_destroy = "cublasLtMatmulPreferenceDestroy",
-            preference_set_attribute = "cublasLtMatmulPreferenceSetAttribute",
-            heuristic = "cublasLtMatmulAlgoGetHeuristic",
-            matmul = "cublasLtMatmul",
+        let api = CublasLtApi {
+            create: library.symbol("cublasLtCreate", "cublasLtCreate")?,
+            destroy: library.symbol("cublasLtDestroy", "cublasLtDestroy")?,
+            status_name: library.symbol("cublasLtGetStatusName", "cublasLtGetStatusName")?,
+            status_string: library.symbol("cublasLtGetStatusString", "cublasLtGetStatusString")?,
+            get_version: library
+                .symbol("cublasLtGetVersion", "cublasLtGetVersion")
+                .ok(),
+            desc_create: library.symbol("cublasLtMatmulDescCreate", "cublasLtMatmulDescCreate")?,
+            desc_destroy: library
+                .symbol("cublasLtMatmulDescDestroy", "cublasLtMatmulDescDestroy")?,
+            desc_set_attribute: library.symbol(
+                "cublasLtMatmulDescSetAttribute",
+                "cublasLtMatmulDescSetAttribute",
+            )?,
+            layout_create: library
+                .symbol("cublasLtMatrixLayoutCreate", "cublasLtMatrixLayoutCreate")?,
+            layout_destroy: library
+                .symbol("cublasLtMatrixLayoutDestroy", "cublasLtMatrixLayoutDestroy")?,
+            preference_create: library.symbol(
+                "cublasLtMatmulPreferenceCreate",
+                "cublasLtMatmulPreferenceCreate",
+            )?,
+            preference_destroy: library.symbol(
+                "cublasLtMatmulPreferenceDestroy",
+                "cublasLtMatmulPreferenceDestroy",
+            )?,
+            preference_set_attribute: library.symbol(
+                "cublasLtMatmulPreferenceSetAttribute",
+                "cublasLtMatmulPreferenceSetAttribute",
+            )?,
+            heuristic: library.symbol(
+                "cublasLtMatmulAlgoGetHeuristic",
+                "cublasLtMatmulAlgoGetHeuristic",
+            )?,
+            matmul: library.symbol("cublasLtMatmul", "cublasLtMatmul")?,
+            algo_config_set_attribute: library
+                .symbol(
+                    "cublasLtMatmulAlgoConfigSetAttribute",
+                    "cublasLtMatmulAlgoConfigSetAttribute",
+                )
+                .ok(),
+            algo_check: library
+                .symbol("cublasLtMatmulAlgoCheck", "cublasLtMatmulAlgoCheck")
+                .ok(),
         };
         Ok(Rc::new(Self { api }))
     }
@@ -184,6 +260,17 @@ impl CublasLt {
     #[cfg(test)]
     pub(crate) fn from_api(api: CublasLtApi) -> Rc<Self> {
         Rc::new(Self { api })
+    }
+
+    /// Queries `cublasLtGetVersion()`, returning 0 if the optional symbol is absent.
+    pub(crate) fn version(&self) -> u64 {
+        match self.api.get_version {
+            Some(get_version) => {
+                // SAFETY: cublasLtGetVersion takes no arguments and returns size_t.
+                unsafe { get_version() as u64 }
+            }
+            None => 0,
+        }
     }
 
     fn check(&self, status: Status, operation: &'static str) -> Result<()> {
@@ -241,15 +328,79 @@ impl CublasLt {
         Ok(plan)
     }
 
-    fn fill_plan(
+    /// Creates descriptors for `[m, n, k]` and validates an externally supplied `algorithm` via
+    /// `cublasLtMatmulAlgoCheck` against `workspace_limit`. Returns `Ok(None)` (freeing
+    /// descriptors) if the check symbol is unavailable or rejects the algorithm.
+    pub(crate) fn plan_with_algorithm(
         &self,
-        plan: &mut Plan,
+        handle: Handle,
+        m: u32,
+        n: u32,
+        k: u32,
+        algorithm: Algorithm,
+        workspace_limit: usize,
+    ) -> Result<Option<Plan>> {
+        let Some(algo_check) = self.api.algo_check else {
+            return Ok(None);
+        };
+        let mut plan = Plan::EMPTY;
+        if let Err(error) = self.init_descriptors(&mut plan, m, n, k) {
+            let _ = self.destroy_plan(&plan);
+            return Err(error);
+        }
+        let mut checked = HeuristicResult::default();
+        // SAFETY: all descriptors, algorithm, and checked are live.
+        let status = unsafe {
+            algo_check(
+                handle,
+                plan.desc,
+                plan.weight,
+                plan.input,
+                plan.output,
+                plan.output,
+                &algorithm,
+                &mut checked,
+            )
+        };
+        if status != 0 || checked.state != 0 || checked.workspace_bytes > workspace_limit {
+            let _ = self.destroy_plan(&plan);
+            return Ok(None);
+        }
+        // Preserve the caller's opaque `algorithm` (real cuBLASLt leaves `checked.algorithm` zeroed).
+        plan.set_candidate(Candidate {
+            algorithm,
+            workspace_bytes: checked.workspace_bytes,
+        });
+        Ok(Some(plan))
+    }
+
+    /// Creates descriptors for one `[m, n, k]` shape and enumerates valid cuBLASLt algorithm
+    /// candidates (heuristic results plus optional FP32-accumulated split-K `[2, 4]` variants when
+    /// `m <= 16 && k >= 1024 && n < 65_536`), filtered to `state == 0 && workspace_bytes <=
+    /// workspace_limit`, deduplicated by `Algorithm.data`, preserving `heuristic[0]` at index `0`
+    /// and bounding the returned list to `max_candidates`.
+    pub(crate) fn plan_candidates(
+        &self,
         handle: Handle,
         m: u32,
         n: u32,
         k: u32,
         workspace_limit: usize,
-    ) -> Result<()> {
+        max_candidates: usize,
+    ) -> Result<(Plan, Vec<Candidate>)> {
+        let mut plan = Plan::EMPTY;
+        let result =
+            self.fill_plan_candidates(&mut plan, handle, m, n, k, workspace_limit, max_candidates);
+        match result {
+            Ok(candidates) => Ok((plan, candidates)),
+            Err(error) => {
+                let _ = self.destroy_plan(&plan);
+                Err(error)
+            }
+        }
+    }
+
+    fn init_descriptors(&self, plan: &mut Plan, m: u32, n: u32, k: u32) -> Result<()> {
         let (m, n, k) = (u64::from(m), u64::from(n), u64::from(k));
         // SAFETY: output pointer is valid; enum values match cublasLt.h.
         self.check(
@@ -281,6 +432,19 @@ impl CublasLt {
                 "cublasLtMatrixLayoutCreate",
             )?;
         }
+        Ok(())
+    }
+
+    fn fill_plan(
+        &self,
+        plan: &mut Plan,
+        handle: Handle,
+        m: u32,
+        n: u32,
+        k: u32,
+        workspace_limit: usize,
+    ) -> Result<()> {
+        self.init_descriptors(plan, m, n, k)?;
         let mut preference = ptr::null_mut();
         // SAFETY: output pointer is valid.
         self.check(
@@ -294,6 +458,46 @@ impl CublasLt {
             "cublasLtMatmulPreferenceDestroy",
         );
         selected.and(destroyed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_plan_candidates(
+        &self,
+        plan: &mut Plan,
+        handle: Handle,
+        m: u32,
+        n: u32,
+        k: u32,
+        workspace_limit: usize,
+        max_candidates: usize,
+    ) -> Result<Vec<Candidate>> {
+        self.init_descriptors(plan, m, n, k)?;
+        let mut preference = ptr::null_mut();
+        // SAFETY: output pointer is valid.
+        self.check(
+            unsafe { (self.api.preference_create)(&mut preference) },
+            "cublasLtMatmulPreferenceCreate",
+        )?;
+        let selected = self.select_candidates(
+            plan,
+            handle,
+            preference,
+            m,
+            n,
+            k,
+            workspace_limit,
+            max_candidates,
+        );
+        // SAFETY: the preference was created above and is not used after this call.
+        let destroyed = self.check(
+            unsafe { (self.api.preference_destroy)(preference) },
+            "cublasLtMatmulPreferenceDestroy",
+        );
+        match (selected, destroyed) {
+            (Ok(candidates), Ok(())) => Ok(candidates),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
     }
 
     fn select(
@@ -315,13 +519,7 @@ impl CublasLt {
             },
             "cublasLtMatmulPreferenceSetAttribute",
         )?;
-        let mut result = HeuristicResult {
-            algorithm: Algorithm::default(),
-            workspace_bytes: 0,
-            state: 0,
-            waves_count: 0.0,
-            reserved: [0; 4],
-        };
+        let mut result = HeuristicResult::default();
         let mut count = 0;
         // SAFETY: all descriptors are live; result has room for the one requested algorithm.
         self.check(
@@ -352,11 +550,201 @@ impl CublasLt {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn select_candidates(
+        &self,
+        plan: &mut Plan,
+        handle: Handle,
+        preference: Preference,
+        m: u32,
+        n: u32,
+        k: u32,
+        workspace_limit: usize,
+        max_candidates: usize,
+    ) -> Result<Vec<Candidate>> {
+        let workspace_limit_u64 = workspace_limit as u64;
+        // SAFETY: preference is live; the attribute is a uint64_t of the declared size.
+        self.check(
+            unsafe {
+                (self.api.preference_set_attribute)(
+                    preference,
+                    PREF_MAX_WORKSPACE_BYTES,
+                    (&workspace_limit_u64 as *const u64).cast(),
+                    size_of::<u64>(),
+                )
+            },
+            "cublasLtMatmulPreferenceSetAttribute",
+        )?;
+        // Restrict heuristic search to NONE (0) and FP32 COMPUTE_TYPE (2) reductions only,
+        // excluding BF16/non-deterministic INPLACE (1) and OUTPUT_TYPE (4) split-K reductions.
+        let reduction_mask = REDUCTION_SCHEME_COMPUTE_TYPE;
+        // SAFETY: preference is live; PREF_REDUCTION_SCHEME_MASK takes a uint32_t bitmask.
+        self.check(
+            unsafe {
+                (self.api.preference_set_attribute)(
+                    preference,
+                    PREF_REDUCTION_SCHEME_MASK,
+                    (&reduction_mask as *const u32).cast(),
+                    size_of::<u32>(),
+                )
+            },
+            "cublasLtMatmulPreferenceSetAttribute",
+        )?;
+        let cap = max_candidates.max(1);
+        let requested = cap.min(c_int::MAX as usize) as c_int;
+        let mut results = vec![HeuristicResult::default(); requested as usize];
+        let mut count = 0;
+        // SAFETY: all descriptors are live; results has room for `requested` algorithms.
+        self.check(
+            unsafe {
+                (self.api.heuristic)(
+                    handle,
+                    plan.desc,
+                    plan.weight,
+                    plan.input,
+                    plan.output,
+                    plan.output,
+                    preference,
+                    requested,
+                    results.as_mut_ptr(),
+                    &mut count,
+                )
+            },
+            "cublasLtMatmulAlgoGetHeuristic",
+        )?;
+        let returned = usize::try_from(count).unwrap_or(0).min(results.len());
+        if returned == 0 {
+            self.check(STATUS_NOT_SUPPORTED, "cublasLtMatmulAlgoGetHeuristic")?;
+        }
+        let mut seen: HashSet<[u64; 8]> = HashSet::new();
+        let mut heuristics: Vec<Candidate> = Vec::new();
+        let mut min_oversized_workspace: Option<usize> = None;
+        for result in &results[..returned] {
+            if result.state != 0 {
+                continue;
+            }
+            if result.workspace_bytes > workspace_limit {
+                min_oversized_workspace = Some(
+                    min_oversized_workspace.map_or(result.workspace_bytes, |prev| {
+                        prev.min(result.workspace_bytes)
+                    }),
+                );
+                continue;
+            }
+            if seen.insert(result.algorithm.data) {
+                heuristics.push(Candidate {
+                    algorithm: result.algorithm,
+                    workspace_bytes: result.workspace_bytes,
+                });
+            }
+        }
+        if heuristics.is_empty() {
+            if let Some(expected) = min_oversized_workspace {
+                return Err(CudaError::InvalidLength {
+                    what: "cuBLASLt workspace",
+                    expected,
+                    actual: workspace_limit,
+                });
+            }
+            let status = if results[0].state != 0 {
+                results[0].state
+            } else {
+                STATUS_NOT_SUPPORTED
+            };
+            self.check(status, "cublasLtMatmulAlgoGetHeuristic")?;
+        }
+
+        // Generate explicit FP32-accumulated split-K `[2, 4]` variants from the top-4 heuristic
+        // algorithms for thin/deep decode shapes (`m <= 16 && k >= 1024 && n < 65_536`) when the
+        // optional config/check symbols exist. Uses COMPUTE_TYPE (FP32) reduction rather than
+        // INPLACE (BF16) to preserve full FP32 accumulation precision.
+        let mut splitk_candidates: Vec<Candidate> = Vec::new();
+        if m <= 16
+            && k >= 1024
+            && n < 65_536
+            && let (Some(set_attribute), Some(algo_check)) =
+                (self.api.algo_config_set_attribute, self.api.algo_check)
+        {
+            let base_algorithms: Vec<Algorithm> = heuristics
+                .iter()
+                .take(4)
+                .map(|candidate| candidate.algorithm)
+                .collect();
+            for base in base_algorithms {
+                for splitk in [2_i32, 4] {
+                    let reduction = REDUCTION_SCHEME_COMPUTE_TYPE;
+                    let mut algo = base;
+                    // SAFETY: algo is live; SPLITK_NUM takes an int32_t of 4 bytes.
+                    let split_status = unsafe {
+                        set_attribute(
+                            &mut algo,
+                            ALGO_CONFIG_SPLITK_NUM,
+                            (&splitk as *const i32).cast(),
+                            size_of::<i32>(),
+                        )
+                    };
+                    if split_status != 0 {
+                        continue;
+                    }
+                    // SAFETY: algo is live; REDUCTION_SCHEME takes a uint32_t of 4 bytes.
+                    let red_status = unsafe {
+                        set_attribute(
+                            &mut algo,
+                            ALGO_CONFIG_REDUCTION_SCHEME,
+                            (&reduction as *const u32).cast(),
+                            size_of::<u32>(),
+                        )
+                    };
+                    if red_status != 0 || seen.contains(&algo.data) {
+                        continue;
+                    }
+                    let mut checked = HeuristicResult::default();
+                    // SAFETY: all descriptors, algo, and checked are live.
+                    let check_status = unsafe {
+                        algo_check(
+                            handle,
+                            plan.desc,
+                            plan.weight,
+                            plan.input,
+                            plan.output,
+                            plan.output,
+                            &algo,
+                            &mut checked,
+                        )
+                    };
+                    if check_status == 0
+                        && checked.state == 0
+                        && checked.workspace_bytes <= workspace_limit
+                        && seen.insert(algo.data)
+                    {
+                        splitk_candidates.push(Candidate {
+                            algorithm: algo,
+                            workspace_bytes: checked.workspace_bytes,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Keep `heuristic[0]` at index 0, retain valid split-K candidates within the total budget
+        // `cap`, and fill any remaining slots with the top heuristic results.
+        let splitk_budget = splitk_candidates.len().min(cap.saturating_sub(1));
+        let heuristic_budget = cap.saturating_sub(splitk_budget).max(1);
+        let mut candidates = heuristics;
+        candidates.truncate(heuristic_budget);
+        candidates.extend(splitk_candidates.into_iter().take(splitk_budget));
+        candidates.truncate(cap);
+
+        // Seed plan with heuristic[0] so it is always valid even before benchmarking.
+        plan.set_candidate(candidates[0]);
+        Ok(candidates)
+    }
+
     pub(crate) fn destroy_plan(&self, plan: &Plan) -> Result<()> {
         let mut first = Ok(());
         for layout in [plan.weight, plan.input, plan.output] {
             if !layout.is_null() {
-                // SAFETY: each layout was created once by fill_plan and is destroyed once here.
+                // SAFETY: each layout was created once by init_descriptors and is destroyed once here.
                 let result = self.check(
                     unsafe { (self.api.layout_destroy)(layout) },
                     "cublasLtMatrixLayoutDestroy",
@@ -365,7 +753,7 @@ impl CublasLt {
             }
         }
         if !plan.desc.is_null() {
-            // SAFETY: the descriptor was created once by fill_plan and is destroyed once here.
+            // SAFETY: the descriptor was created once by init_descriptors and is destroyed once here.
             let result = self.check(
                 unsafe { (self.api.desc_destroy)(plan.desc) },
                 "cublasLtMatmulDescDestroy",
@@ -380,6 +768,32 @@ impl CublasLt {
         &self,
         handle: Handle,
         plan: &Plan,
+        weight: DevicePointer,
+        input: DevicePointer,
+        output: DevicePointer,
+        workspace: DevicePointer,
+        workspace_bytes: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.matmul_algorithm(
+            handle,
+            plan,
+            &plan.algorithm,
+            weight,
+            input,
+            output,
+            workspace,
+            workspace_bytes,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matmul_algorithm(
+        &self,
+        handle: Handle,
+        plan: &Plan,
+        algorithm: &Algorithm,
         weight: DevicePointer,
         input: DevicePointer,
         output: DevicePointer,
@@ -405,7 +819,7 @@ impl CublasLt {
                     plan.output,
                     output as *mut c_void,
                     plan.output,
-                    &plan.algorithm,
+                    algorithm,
                     workspace as *mut c_void,
                     workspace_bytes,
                     stream,
@@ -420,7 +834,7 @@ impl CublasLt {
 pub(crate) mod mock {
     use super::*;
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub(crate) enum Operation {
@@ -435,6 +849,8 @@ pub(crate) mod mock {
         PreferenceDestroy,
         PreferenceSetAttribute,
         Heuristic,
+        AlgoConfigSetAttribute,
+        AlgoCheck,
         Matmul,
     }
 
@@ -467,6 +883,13 @@ pub(crate) mod mock {
         Heuristic {
             requested: i32,
         },
+        AlgoConfigSetAttribute {
+            attribute: i32,
+            value: u32,
+        },
+        AlgoCheck {
+            algorithm: [u64; 8],
+        },
         Matmul {
             a: u64,
             b: u64,
@@ -498,21 +921,66 @@ pub(crate) mod mock {
                 Self::PreferenceDestroy => Operation::PreferenceDestroy,
                 Self::PreferenceSetAttribute { .. } => Operation::PreferenceSetAttribute,
                 Self::Heuristic { .. } => Operation::Heuristic,
+                Self::AlgoConfigSetAttribute { .. } => Operation::AlgoConfigSetAttribute,
+                Self::AlgoCheck { .. } => Operation::AlgoCheck,
                 Self::Matmul { .. } => Operation::Matmul,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct MockHeuristicResult {
+        pub algorithm: [u64; 8],
+        pub workspace_bytes: usize,
+        pub state: Status,
+    }
+
+    impl MockHeuristicResult {
+        pub(crate) fn valid(id: u64, workspace_bytes: usize) -> Self {
+            Self {
+                algorithm: [id, 0, 0, 0, 0, 0, 0, 0],
+                workspace_bytes,
+                state: 0,
             }
         }
     }
 
     pub(crate) const ALGORITHM: u64 = 0xA160;
     pub(crate) const HEURISTIC_WORKSPACE: usize = 4096;
+    pub(crate) const MOCK_VERSION: usize = 120_804;
 
-    #[derive(Default)]
     struct State {
         calls: Vec<Call>,
         failures: HashMap<Operation, Status>,
         no_algorithm: bool,
+        version: usize,
+        heuristic_results: Option<Vec<MockHeuristicResult>>,
+        algo_check_workspace: usize,
+        reject_splitk: HashSet<i32>,
+        reject_algorithms: HashSet<[u64; 8]>,
+        fail_matmul_algorithms: HashSet<[u64; 8]>,
+        matmul_algorithms: Vec<[u64; 8]>,
         next_handle: usize,
         layouts: Vec<usize>,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            Self {
+                calls: Vec::new(),
+                failures: HashMap::new(),
+                no_algorithm: false,
+                version: MOCK_VERSION,
+                heuristic_results: None,
+                algo_check_workspace: 0,
+                reject_splitk: HashSet::new(),
+                reject_algorithms: HashSet::new(),
+                fail_matmul_algorithms: HashSet::new(),
+                matmul_algorithms: Vec::new(),
+                next_handle: 0,
+                layouts: Vec::new(),
+            }
+        }
     }
 
     thread_local! {
@@ -528,7 +996,15 @@ pub(crate) mod mock {
     }
 
     pub(crate) fn clear_calls() {
-        STATE.with(|state| state.borrow_mut().calls.clear());
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.calls.clear();
+            state.matmul_algorithms.clear();
+        });
+    }
+
+    pub(crate) fn matmul_algorithms() -> Vec<[u64; 8]> {
+        STATE.with(|state| state.borrow().matmul_algorithms.clone())
     }
 
     /// Layout handles in creation order, to identify which descriptor each matmul operand used.
@@ -544,6 +1020,32 @@ pub(crate) mod mock {
 
     pub(crate) fn return_no_algorithm() {
         STATE.with(|state| state.borrow_mut().no_algorithm = true);
+    }
+
+    pub(crate) fn set_version(version: usize) {
+        STATE.with(|state| state.borrow_mut().version = version);
+    }
+
+    pub(crate) fn set_heuristic_results(results: Vec<MockHeuristicResult>) {
+        STATE.with(|state| state.borrow_mut().heuristic_results = Some(results));
+    }
+
+    pub(crate) fn set_algo_check_workspace(bytes: usize) {
+        STATE.with(|state| state.borrow_mut().algo_check_workspace = bytes);
+    }
+
+    pub(crate) fn reject_splitk_values(values: impl IntoIterator<Item = i32>) {
+        STATE.with(|state| state.borrow_mut().reject_splitk.extend(values));
+    }
+
+    pub(crate) fn reject_algorithms(algorithms: impl IntoIterator<Item = [u64; 8]>) {
+        STATE.with(|state| state.borrow_mut().reject_algorithms.extend(algorithms));
+    }
+
+    pub(crate) fn fail_matmul_for(algorithm: [u64; 8]) {
+        STATE.with(|state| {
+            state.borrow_mut().fail_matmul_algorithms.insert(algorithm);
+        });
     }
 
     fn record(call: Call) -> Status {
@@ -582,6 +1084,10 @@ pub(crate) mod mock {
 
     unsafe extern "C" fn status_string(_: Status) -> *const c_char {
         c"mock cuBLASLt failure".as_ptr()
+    }
+
+    unsafe extern "C" fn get_version() -> usize {
+        STATE.with(|state| state.borrow().version)
     }
 
     unsafe extern "C" fn desc_create(
@@ -660,11 +1166,23 @@ pub(crate) mod mock {
         value: *const c_void,
         bytes: usize,
     ) -> Status {
-        if bytes != size_of::<u64>() {
-            return 7;
-        }
-        // SAFETY: the caller passes a live buffer of the size checked above.
-        let value = unsafe { *value.cast::<u64>() };
+        let value = match attribute {
+            PREF_MAX_WORKSPACE_BYTES => {
+                if bytes != size_of::<u64>() {
+                    return 7;
+                }
+                // SAFETY: the caller passes a live u64 buffer of the size checked above.
+                unsafe { *value.cast::<u64>() }
+            }
+            PREF_REDUCTION_SCHEME_MASK => {
+                if bytes != size_of::<u32>() {
+                    return 7;
+                }
+                // SAFETY: the caller passes a live u32 buffer of the size checked above.
+                u64::from(unsafe { *value.cast::<u32>() })
+            }
+            _ => return 7,
+        };
         record(Call::PreferenceSetAttribute { attribute, value })
     }
 
@@ -683,16 +1201,105 @@ pub(crate) mod mock {
     ) -> Status {
         let status = record(Call::Heuristic { requested });
         if status == 0 {
-            let none = STATE.with(|state| state.borrow().no_algorithm);
-            // SAFETY: mock receives the same valid output pointers as the real library.
-            unsafe {
-                *count = if none { 0 } else { 1 };
-                (*results).algorithm.data[0] = ALGORITHM;
-                (*results).workspace_bytes = HEURISTIC_WORKSPACE;
-                (*results).state = 0;
+            let (none, custom) = STATE.with(|state| {
+                let state = state.borrow();
+                (state.no_algorithm, state.heuristic_results.clone())
+            });
+            if none {
+                // SAFETY: mock receives the same valid output pointers as the real library.
+                unsafe { *count = 0 };
+            } else if let Some(list) = custom {
+                let capacity = usize::try_from(requested).unwrap_or(0);
+                let n = list.len().min(capacity);
+                // SAFETY: caller allocated `results` for `requested` entries.
+                unsafe {
+                    *count = n as c_int;
+                    for (index, item) in list.into_iter().take(n).enumerate() {
+                        let slot = &mut *results.add(index);
+                        slot.algorithm = Algorithm {
+                            data: item.algorithm,
+                        };
+                        slot.workspace_bytes = item.workspace_bytes;
+                        slot.state = item.state;
+                    }
+                }
+            } else {
+                // SAFETY: mock receives the same valid output pointers as the real library.
+                unsafe {
+                    *count = 1;
+                    (*results).algorithm.data[0] = ALGORITHM;
+                    (*results).workspace_bytes = HEURISTIC_WORKSPACE;
+                    (*results).state = 0;
+                }
             }
         }
         status
+    }
+
+    unsafe extern "C" fn algo_config_set_attribute(
+        algo: *mut Algorithm,
+        attribute: c_int,
+        value: *const c_void,
+        bytes: usize,
+    ) -> Status {
+        if bytes != size_of::<u32>() {
+            return 7;
+        }
+        // SAFETY: the caller passes a live 4-byte scalar and Algorithm pointer.
+        let raw = unsafe { *value.cast::<u32>() };
+        let status = record(Call::AlgoConfigSetAttribute {
+            attribute,
+            value: raw,
+        });
+        if status == 0 {
+            // SAFETY: algo is live and uniquely borrowed by the caller.
+            unsafe {
+                match attribute {
+                    ALGO_CONFIG_SPLITK_NUM => (*algo).data[1] = u64::from(raw),
+                    ALGO_CONFIG_REDUCTION_SCHEME => (*algo).data[2] = u64::from(raw),
+                    _ => return 7,
+                }
+            }
+        }
+        status
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe extern "C" fn algo_check(
+        _: Handle,
+        _: MatmulDesc,
+        _: MatrixLayout,
+        _: MatrixLayout,
+        _: MatrixLayout,
+        _: MatrixLayout,
+        algo: *const Algorithm,
+        result: *mut HeuristicResult,
+    ) -> Status {
+        // SAFETY: algo and result are live pointers supplied by caller.
+        let data = unsafe { (*algo).data };
+        let status = record(Call::AlgoCheck { algorithm: data });
+        if status != 0 {
+            return status;
+        }
+        let (rejected, ws) = STATE.with(|state| {
+            let state = state.borrow();
+            (
+                state.reject_splitk.contains(&(data[1] as i32))
+                    || state.reject_algorithms.contains(&data),
+                state.algo_check_workspace,
+            )
+        });
+        // SAFETY: result is a valid output pointer; leave result.algorithm zeroed like real cuBLASLt.
+        unsafe {
+            *result = HeuristicResult::default();
+            if rejected {
+                (*result).state = STATUS_NOT_SUPPORTED;
+                return STATUS_NOT_SUPPORTED;
+            }
+            (*result).state = 0;
+            (*result).workspace_bytes = ws;
+        }
+        0
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -715,14 +1322,9 @@ pub(crate) mod mock {
         stream: StreamHandle,
     ) -> Status {
         // SAFETY: mock receives the same live host scalars and algorithm as the real library.
-        let (alpha, beta, algorithm) = unsafe {
-            (
-                *alpha.cast::<f32>(),
-                *beta.cast::<f32>(),
-                (*algorithm).data[0],
-            )
-        };
-        record(Call::Matmul {
+        let (alpha, beta, algo_data) =
+            unsafe { (*alpha.cast::<f32>(), *beta.cast::<f32>(), (*algorithm).data) };
+        let status = record(Call::Matmul {
             a: a as u64,
             b: b as u64,
             c: c as u64,
@@ -732,10 +1334,21 @@ pub(crate) mod mock {
             d_layout: d_layout as usize,
             alpha,
             beta,
-            algorithm,
+            algorithm: algo_data[0],
             workspace: workspace as u64,
             workspace_bytes,
             stream: stream as usize,
+        });
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.matmul_algorithms.push(algo_data);
+            if status != 0 {
+                status
+            } else if state.fail_matmul_algorithms.contains(&algo_data) {
+                7
+            } else {
+                0
+            }
         })
     }
 
@@ -745,6 +1358,7 @@ pub(crate) mod mock {
             destroy,
             status_name,
             status_string,
+            get_version: Some(get_version),
             desc_create,
             desc_destroy,
             desc_set_attribute,
@@ -755,6 +1369,52 @@ pub(crate) mod mock {
             preference_set_attribute,
             heuristic,
             matmul,
+            algo_config_set_attribute: Some(algo_config_set_attribute),
+            algo_check: Some(algo_check),
+        })
+    }
+
+    pub(crate) fn library_without_splitk_api() -> Rc<CublasLt> {
+        CublasLt::from_api(CublasLtApi {
+            create,
+            destroy,
+            status_name,
+            status_string,
+            get_version: Some(get_version),
+            desc_create,
+            desc_destroy,
+            desc_set_attribute,
+            layout_create,
+            layout_destroy,
+            preference_create,
+            preference_destroy,
+            preference_set_attribute,
+            heuristic,
+            matmul,
+            algo_config_set_attribute: None,
+            algo_check: None,
+        })
+    }
+
+    pub(crate) fn library_without_version_api() -> Rc<CublasLt> {
+        CublasLt::from_api(CublasLtApi {
+            create,
+            destroy,
+            status_name,
+            status_string,
+            get_version: None,
+            desc_create,
+            desc_destroy,
+            desc_set_attribute,
+            layout_create,
+            layout_destroy,
+            preference_create,
+            preference_destroy,
+            preference_set_attribute,
+            heuristic,
+            matmul,
+            algo_config_set_attribute: Some(algo_config_set_attribute),
+            algo_check: Some(algo_check),
         })
     }
 }

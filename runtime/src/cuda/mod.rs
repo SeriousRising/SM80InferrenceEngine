@@ -16,7 +16,10 @@ mod ffi;
 #[cfg(test)]
 pub(crate) mod ffi;
 
-pub use blas::Blas;
+pub use blas::{
+    AutotuneRecord, Blas, CUBLASLT_COMPUTE_MODE, CUBLASLT_TUNING_FORMAT, CublasLtAlgoEntry,
+    CublasLtLoadReport, CublasLtTuning,
+};
 
 #[cfg(test)]
 mod tests;

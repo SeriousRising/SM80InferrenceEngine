@@ -891,6 +891,519 @@ mod blas {
     }
 
     #[test]
+    fn gemm_bf16_never_triggers_autotuning_on_cache_miss() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        let blas = blas(&context);
+        let buffers = buffers(&context, 5, 336, 10240);
+        blas_mock::set_heuristic_results(vec![
+            blas_mock::MockHeuristicResult::valid(0xA1, 1024),
+            blas_mock::MockHeuristicResult::valid(0xB2, 1024),
+            blas_mock::MockHeuristicResult::valid(0xC3, 1024),
+        ]);
+        blas_mock::clear_calls();
+        mock::clear_calls();
+
+        gemm(&blas, &stream, &buffers, [5, 336, 10240]).unwrap();
+
+        let calls = blas_mock::calls();
+        assert!(calls.contains(&Call::Heuristic { requested: 1 }));
+        assert!(
+            !calls
+                .iter()
+                .any(|call| matches!(call, Call::Heuristic { requested } if *requested > 1))
+        );
+        let matmuls: Vec<_> = calls
+            .iter()
+            .filter(|call| matches!(call, Call::Matmul { .. }))
+            .collect();
+        assert_eq!(matmuls.len(), 1);
+        assert!(matches!(
+            matmuls[0],
+            Call::Matmul {
+                algorithm: 0xA1,
+                ..
+            }
+        ));
+        assert_eq!(mock::calls(), []);
+    }
+
+    #[test]
+    fn autotune_shape_filters_benchmarks_selects_fastest_and_caches_for_serving() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        blas_mock::reset();
+        let mut blas =
+            Blas::with_library(&context, blas_mock::library_without_splitk_api()).unwrap();
+        let buffers = buffers(&context, 5, 256, 512);
+        blas_mock::set_heuristic_results(vec![
+            // Invalid state != 0: must be skipped.
+            blas_mock::MockHeuristicResult {
+                algorithm: [0xBAD, 0, 0, 0, 0, 0, 0, 0],
+                workspace_bytes: 0,
+                state: 15,
+            },
+            // Valid #0 (baseline h0): 2.0 ms
+            blas_mock::MockHeuristicResult::valid(0xA1, 4096),
+            // Duplicate of #0: must be deduped.
+            blas_mock::MockHeuristicResult::valid(0xA1, 4096),
+            // Oversized workspace (> WORKSPACE): must be skipped.
+            blas_mock::MockHeuristicResult::valid(0xB16, WORKSPACE + 1),
+            // Valid #1 (fastest): 0.5 ms
+            blas_mock::MockHeuristicResult::valid(0xB2, 8192),
+            // Valid #2 (tie at 0.5 ms): lower index #1 must win ties.
+            blas_mock::MockHeuristicResult::valid(0xC3, 2048),
+            // Valid #3 whose matmul launch fails: must be skipped without failing autotune.
+            blas_mock::MockHeuristicResult::valid(0xD4, 1024),
+        ]);
+        blas_mock::fail_matmul_for([0xD4, 0, 0, 0, 0, 0, 0, 0]);
+        mock::queue_elapsed_times([2.0, 0.5, 0.5]);
+        blas_mock::clear_calls();
+        mock::clear_calls();
+
+        let record = blas
+            .autotune_shape(
+                &stream,
+                &buffers.workspace,
+                &buffers.x,
+                &buffers.w,
+                &buffers.y,
+                5,
+                256,
+                512,
+            )
+            .unwrap();
+        assert_eq!(record.algorithm[0], 0xB2);
+        assert_eq!(record.workspace_bytes, 8192);
+        assert_eq!(record.tested_candidates, 3);
+        assert_eq!(record.best_index, 1);
+        assert!((record.speedup - 4.0).abs() < 1e-6);
+
+        let calls = blas_mock::calls();
+        assert!(calls.contains(&Call::Heuristic { requested: 16 }));
+        let matmul_ids: Vec<u64> = calls
+            .iter()
+            .filter_map(|call| match call {
+                Call::Matmul { algorithm, .. } => Some(*algorithm),
+                _ => None,
+            })
+            .collect();
+        // 3 runnable candidates * (2 warmup + 5 timed = 7 calls) + 1 failed warmup for 0xD4 = 22.
+        assert_eq!(matmul_ids.len(), 22);
+        assert!(!matmul_ids.contains(&0xBAD));
+        assert!(!matmul_ids.contains(&0xB16));
+        assert_eq!(
+            mock::calls()
+                .iter()
+                .filter(|op| **op == Operation::EventElapsedTime)
+                .count(),
+            3
+        );
+
+        // Serving call hits cached winner 0xB2 in O(1) with zero heuristic queries or events.
+        blas_mock::clear_calls();
+        mock::clear_calls();
+        gemm(&blas, &stream, &buffers, [5, 256, 512]).unwrap();
+        let serve_calls = blas_mock::calls();
+        assert_eq!(serve_calls.len(), 1);
+        assert!(matches!(
+            serve_calls[0],
+            Call::Matmul {
+                algorithm: 0xB2,
+                ..
+            }
+        ));
+        assert_eq!(mock::calls(), []);
+
+        // Serving call on an UN-TUNED shape never benchmarks — only Heuristic(1) + 1 Matmul.
+        blas_mock::set_heuristic_results(vec![
+            blas_mock::MockHeuristicResult::valid(0xA1, 4096),
+            blas_mock::MockHeuristicResult::valid(0xB2, 4096),
+        ]);
+        blas_mock::clear_calls();
+        mock::clear_calls();
+        gemm(&blas, &stream, &buffers, [4, 256, 512]).unwrap();
+        let miss_calls = blas_mock::calls();
+        assert!(miss_calls.contains(&Call::Heuristic { requested: 1 }));
+        assert_eq!(
+            miss_calls
+                .iter()
+                .filter(|call| matches!(call, Call::Matmul { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(mock::calls(), []);
+    }
+
+    #[test]
+    fn autotune_shape_uses_fp32_only_splitk_2_and_4_and_caps_huge_n() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        blas_mock::reset();
+        let mut blas = Blas::with_library(&context, blas_mock::library()).unwrap();
+        let buffers = buffers(&context, 4, 512, 2560);
+        blas_mock::set_heuristic_results(vec![blas_mock::MockHeuristicResult::valid(0xA1, 4096)]);
+        blas_mock::set_algo_check_workspace(8192);
+        // Reject splitK=4 so only base + splitK=2 remain; verify splitK=2 with FP32 reduction wins.
+        blas_mock::reject_splitk_values([4]);
+        mock::queue_elapsed_times([2.0, 0.4]);
+        blas_mock::clear_calls();
+        mock::clear_calls();
+
+        let record = blas
+            .autotune_shape(
+                &stream,
+                &buffers.workspace,
+                &buffers.x,
+                &buffers.w,
+                &buffers.y,
+                4,
+                512,
+                2560,
+            )
+            .unwrap();
+        assert_eq!(
+            record.algorithm,
+            [
+                0xA1,
+                2,
+                u64::from(cublaslt::REDUCTION_SCHEME_COMPUTE_TYPE),
+                0,
+                0,
+                0,
+                0,
+                0
+            ]
+        );
+        // Verify heuristic preference restricts reduction scheme mask to FP32 COMPUTE_TYPE (2_u32).
+        assert!(blas_mock::calls().contains(&Call::PreferenceSetAttribute {
+            attribute: cublaslt::PREF_REDUCTION_SCHEME_MASK,
+            value: u64::from(cublaslt::REDUCTION_SCHEME_COMPUTE_TYPE),
+        }));
+        // Verify only splitK in [2, 4] and only REDUCTION_SCHEME_COMPUTE_TYPE (never INPLACE).
+        let splitk_values: Vec<u32> = blas_mock::calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::AlgoConfigSetAttribute {
+                    attribute: cublaslt::ALGO_CONFIG_SPLITK_NUM,
+                    value,
+                } => Some(value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(splitk_values, vec![2, 4]);
+        let reduction_values: Vec<u32> = blas_mock::calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::AlgoConfigSetAttribute {
+                    attribute: cublaslt::ALGO_CONFIG_REDUCTION_SCHEME,
+                    value,
+                } => Some(value),
+                _ => None,
+            })
+            .collect();
+        assert!(!reduction_values.is_empty());
+        assert!(
+            reduction_values
+                .iter()
+                .all(|&v| v == cublaslt::REDUCTION_SCHEME_COMPUTE_TYPE)
+        );
+        assert!(
+            !reduction_values
+                .iter()
+                .any(|&v| v == cublaslt::REDUCTION_SCHEME_INPLACE)
+        );
+
+        // Huge N (>= 65536) caps heuristic request to 8, sets FP32 reduction mask, and skips split-K generation.
+        let huge_x = context.allocate::<u16>(2560).unwrap();
+        let huge_w = context.allocate::<u16>(70_000 * 2560).unwrap();
+        let huge_y = context.allocate::<u16>(70_000).unwrap();
+        blas_mock::clear_calls();
+        mock::clear_calls();
+        blas.autotune_shape(
+            &stream,
+            &buffers.workspace,
+            &huge_x,
+            &huge_w,
+            &huge_y,
+            1,
+            70_000,
+            2560,
+        )
+        .unwrap();
+        let huge_calls = blas_mock::calls();
+        assert!(huge_calls.contains(&Call::PreferenceSetAttribute {
+            attribute: cublaslt::PREF_REDUCTION_SCHEME_MASK,
+            value: u64::from(cublaslt::REDUCTION_SCHEME_COMPUTE_TYPE),
+        }));
+        assert!(huge_calls.contains(&Call::Heuristic { requested: 8 }));
+        assert!(
+            !huge_calls
+                .iter()
+                .any(|call| matches!(call, Call::AlgoConfigSetAttribute { .. }))
+        );
+    }
+
+    #[test]
+    fn autotune_shape_rejects_aliasing_and_capture_and_syncs_on_error() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        blas_mock::reset();
+        let mut blas = Blas::with_library(&context, blas_mock::library()).unwrap();
+        let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
+        let shared = context.allocate::<u16>(64).unwrap();
+        let other = context.allocate::<u16>(64).unwrap();
+        let distinct = context.allocate::<u16>(64).unwrap();
+
+        assert!(matches!(
+            blas.autotune_shape(&stream, &workspace, &shared, &other, &shared, 4, 4, 4),
+            Err(CudaError::InvalidLaunch(_))
+        ));
+        assert!(matches!(
+            blas.autotune_shape(&stream, &workspace, &other, &shared, &shared, 4, 4, 4),
+            Err(CudaError::InvalidLaunch(_))
+        ));
+
+        stream
+            .begin_capture(super::CaptureMode::ThreadLocal)
+            .unwrap();
+        assert!(matches!(
+            blas.autotune_shape(&stream, &workspace, &other, &shared, &distinct, 4, 4, 4),
+            Err(CudaError::InvalidLaunch(_))
+        ));
+        let _graph = stream.end_capture().unwrap();
+
+        // Error-path sync: if EventRecord fails after warmup enqueues matmul,
+        // benchmark_candidates must synchronize the stream before returning the error so
+        // in-flight GPU work finishes before callers drop temporary buffers.
+        let tmp_x = context.allocate::<u16>(64).unwrap();
+        let tmp_w = context.allocate::<u16>(64).unwrap();
+        let tmp_y = context.allocate::<u16>(64).unwrap();
+        mock::clear_calls();
+        mock::fail_once(Operation::EventRecord);
+        let err = blas.autotune_shape(&stream, &workspace, &tmp_x, &tmp_w, &tmp_y, 4, 4, 4);
+        assert!(err.is_err());
+        assert!(
+            mock::calls().contains(&Operation::StreamSynchronize),
+            "benchmark_candidates must call stream.synchronize() on error after enqueuing work"
+        );
+        mock::clear_calls();
+        drop((tmp_x, tmp_w, tmp_y));
+        assert_eq!(
+            mock::calls()
+                .iter()
+                .filter(|op| **op == Operation::MemoryFree)
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn cublaslt_tuning_json_roundtrip_and_metadata_or_check_mismatch_rejection() {
+        use super::super::{
+            CUBLASLT_COMPUTE_MODE, CublasLtAlgoEntry, CublasLtLoadReport, CublasLtTuning,
+        };
+
+        let context = context();
+        let stream = context.stream().unwrap();
+        let info = context.device_info();
+        blas_mock::reset();
+        let mut blas = Blas::with_library(&context, blas_mock::library()).unwrap();
+        let buffers = buffers(&context, 5, 512, 2560);
+
+        // Include full 64-bit values to verify lossless u64 JSON round-trip.
+        let winning_algo = [
+            0xDEAD_BEEF_CAFE_BABE,
+            2,
+            u64::from(cublaslt::REDUCTION_SCHEME_COMPUTE_TYPE),
+            u64::MAX,
+            0,
+            1,
+            42,
+            0x0123_4567_89AB_CDEF,
+        ];
+        blas_mock::set_heuristic_results(vec![
+            blas_mock::MockHeuristicResult::valid(0x1111, 2048),
+            blas_mock::MockHeuristicResult {
+                algorithm: winning_algo,
+                workspace_bytes: 8192,
+                state: 0,
+            },
+        ]);
+        mock::queue_elapsed_times([3.0, 0.5]);
+        blas.autotune_shape(
+            &stream,
+            &buffers.workspace,
+            &buffers.x,
+            &buffers.w,
+            &buffers.y,
+            5,
+            512,
+            2560,
+        )
+        .unwrap();
+
+        let exported = blas.export_tuning();
+        assert_eq!(exported.entries.len(), 1);
+        assert_eq!(exported.entries[0].algo_data, winning_algo);
+        assert_eq!(
+            exported.entries[0].cublaslt_version,
+            blas_mock::MOCK_VERSION as u64
+        );
+        assert_eq!(exported.entries[0].sm_major, info.compute_capability_major);
+        assert_eq!(exported.entries[0].sm_minor, info.compute_capability_minor);
+        assert_eq!(exported.entries[0].compute_mode, CUBLASLT_COMPUTE_MODE);
+
+        let json_text = exported.to_json();
+        let parsed = CublasLtTuning::parse(&json_text).unwrap();
+        assert_eq!(parsed, exported);
+
+        // Wrong format or malformed JSON is rejected cleanly.
+        assert!(CublasLtTuning::parse("{}").is_err());
+        assert!(CublasLtTuning::parse(r#"{"format":"wrong/v0","entries":[]}"#).is_err());
+        assert!(
+            CublasLtTuning::parse(
+                r#"{"format":"sm80-cublaslt-tuning/v1","entries":[{"m":0,"n":1,"k":1,"compute_mode":"bf16_f32acc_tn","cublaslt_version":1,"sm_major":8,"sm_minor":0,"algo_data":[0,0,0,0,0,0,0,0]}]}"#
+            )
+            .is_err()
+        );
+
+        // Build a table with 1 valid entry + 4 incompatible entries:
+        // - version mismatch
+        // - SM arch mismatch
+        // - compute_mode mismatch
+        // - cublasLtMatmulAlgoCheck rejection
+        let rejected_algo = [0xBAD_A160, 0, 0, 0, 0, 0, 0, 0];
+        let mixed = CublasLtTuning {
+            entries: vec![
+                exported.entries[0].clone(),
+                CublasLtAlgoEntry {
+                    m: 1,
+                    cublaslt_version: blas_mock::MOCK_VERSION as u64 + 1,
+                    ..exported.entries[0].clone()
+                },
+                CublasLtAlgoEntry {
+                    m: 2,
+                    sm_major: info.compute_capability_major + 1,
+                    ..exported.entries[0].clone()
+                },
+                CublasLtAlgoEntry {
+                    m: 3,
+                    compute_mode: "fp16_wrong".to_owned(),
+                    ..exported.entries[0].clone()
+                },
+                CublasLtAlgoEntry {
+                    m: 4,
+                    algo_data: rejected_algo,
+                    ..exported.entries[0].clone()
+                },
+            ],
+        };
+
+        blas_mock::reset();
+        blas_mock::set_algo_check_workspace(8192);
+        blas_mock::reject_algorithms([rejected_algo]);
+        let mut blas2 = Blas::with_library(&context, blas_mock::library()).unwrap();
+        let report = blas2.load_tuning(&mixed, WORKSPACE).unwrap();
+        assert_eq!(
+            report,
+            CublasLtLoadReport {
+                loaded: 1,
+                skipped_metadata: 3,
+                skipped_check: 1,
+            }
+        );
+        assert!(blas2.has_plan(5, 512, 2560));
+        assert!(!blas2.has_plan(1, 512, 2560));
+        assert!(!blas2.has_plan(2, 512, 2560));
+        assert!(!blas2.has_plan(3, 512, 2560));
+        assert!(!blas2.has_plan(4, 512, 2560));
+
+        // Loaded shape executes the validated loaded algorithm with zero heuristic calls!
+        blas_mock::clear_calls();
+        gemm(&blas2, &stream, &buffers, [5, 512, 2560]).unwrap();
+        assert_eq!(blas_mock::matmul_algorithms(), vec![winning_algo]);
+        assert!(
+            !blas_mock::calls()
+                .iter()
+                .any(|call| matches!(call, Call::Heuristic { .. }))
+        );
+
+        // Skipped shape falls back to Heuristic(1) with zero benchmarking.
+        blas_mock::clear_calls();
+        mock::clear_calls();
+        gemm(&blas2, &stream, &buffers, [4, 512, 2560]).unwrap();
+        assert!(blas_mock::calls().contains(&Call::Heuristic { requested: 1 }));
+        assert_eq!(mock::calls(), []);
+
+        // Changing runtime cuBLASLt version skips previously exported entries gracefully.
+        blas_mock::reset();
+        blas_mock::set_version(blas_mock::MOCK_VERSION + 100);
+        let mut blas_ver_mismatch = Blas::with_library(&context, blas_mock::library()).unwrap();
+        assert_eq!(
+            blas_ver_mismatch.cublaslt_version(),
+            (blas_mock::MOCK_VERSION + 100) as u64
+        );
+        let report_ver = blas_ver_mismatch.load_tuning(&exported, WORKSPACE).unwrap();
+        assert_eq!(report_ver.loaded, 0);
+        assert_eq!(report_ver.skipped_metadata, 1);
+
+        // Without cublasLtGetVersion symbol, version falls back to 0 and rejects ALL entries
+        // (including entries with cublaslt_version == 0).
+        let mut blas_no_ver =
+            Blas::with_library(&context, blas_mock::library_without_version_api()).unwrap();
+        assert_eq!(blas_no_ver.cublaslt_version(), 0);
+        let report_no_ver = blas_no_ver.load_tuning(&exported, WORKSPACE).unwrap();
+        assert_eq!(report_no_ver.loaded, 0);
+        assert_eq!(report_no_ver.skipped_metadata, 1);
+        let zero_ver_table = CublasLtTuning {
+            entries: vec![CublasLtAlgoEntry {
+                cublaslt_version: 0,
+                ..exported.entries[0].clone()
+            }],
+        };
+        let report_zero_ver = blas_no_ver.load_tuning(&zero_ver_table, WORKSPACE).unwrap();
+        assert_eq!(report_zero_ver.loaded, 0);
+        assert_eq!(report_zero_ver.skipped_metadata, 1);
+
+        // Atomic write replaces target cleanly with no leftover sibling temp files and cleans up on error.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("sm80-cublaslt-atomic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let atomic_path = tmp_dir.join("tuning.json");
+        exported.write_atomic(&atomic_path).unwrap();
+        assert_eq!(
+            CublasLtTuning::parse(&std::fs::read_to_string(&atomic_path).unwrap()).unwrap(),
+            exported
+        );
+        // Overwrite existing file atomically.
+        exported.write_atomic(&atomic_path).unwrap();
+        // Error path: renaming onto an existing directory fails and removes the temp file.
+        let dir_target = tmp_dir.join("existing_dir");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        assert!(exported.write_atomic(&dir_target).is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "atomic write left temporary files behind: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Without cublasLtMatmulAlgoCheck symbol, loaded entries are safely skipped.
+        blas_mock::reset();
+        let mut blas_no_check =
+            Blas::with_library(&context, blas_mock::library_without_splitk_api()).unwrap();
+        let report_no_check = blas_no_check.load_tuning(&exported, WORKSPACE).unwrap();
+        assert_eq!(report_no_check.loaded, 0);
+        assert_eq!(report_no_check.skipped_check, 1);
+    }
+
+    #[test]
     #[ignore = "set SM80_CUBLASLT_LIBRARY to a real libcublasLt.so to check symbol names"]
     fn real_library_exports_every_symbol() {
         let path = std::env::var_os("SM80_CUBLASLT_LIBRARY").expect("SM80_CUBLASLT_LIBRARY");

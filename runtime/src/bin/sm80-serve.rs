@@ -1071,4 +1071,79 @@ mod tests {
         .unwrap();
         assert!(err.contains("exceeds --mtp 2"), "{err}");
     }
+
+    #[test]
+    fn cublaslt_startup_and_static_tuning_flags_default_off_and_validate() {
+        let default = parse(&["--mock-engine"]).unwrap().unwrap();
+        assert!(!default.engine.options.cublaslt_autotune_startup);
+        assert!(default.engine.options.cublaslt_tuning.is_none());
+        assert!(default.engine.options.save_cublaslt_tuning.is_none());
+
+        let err = parse(&[
+            "--mock-engine",
+            "--gemm",
+            "cublas",
+            "--save-cublaslt-tuning",
+            "out.json",
+        ])
+        .err()
+        .expect("--save-cublaslt-tuning without --cublaslt-autotune-startup must fail");
+        assert!(
+            err.contains("--save-cublaslt-tuning") && err.contains("--cublaslt-autotune-startup"),
+            "{err}"
+        );
+
+        let err = parse(&["--mock-engine", "--cublaslt-autotune-startup"])
+            .err()
+            .expect("--cublaslt-autotune-startup must reject default --gemm triton");
+        assert!(
+            err.contains("--cublaslt-autotune-startup") && err.contains("--gemm cublas"),
+            "{err}"
+        );
+
+        let err = parse(&["--mock-engine", "--cublaslt-tuning", "in.json"])
+            .err()
+            .expect("--cublaslt-tuning must reject default --gemm triton");
+        assert!(
+            err.contains("--cublaslt-tuning") && err.contains("--gemm cublas"),
+            "{err}"
+        );
+
+        let accepted = parse(&[
+            "--mock-engine",
+            "--gemm",
+            "cublas",
+            "--cublaslt-autotune-startup",
+            "--cublaslt-tuning",
+            "in.json",
+            "--save-cublaslt-tuning",
+            "out.json",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(accepted.engine.options.cublaslt_autotune_startup);
+        assert_eq!(
+            accepted.engine.options.cublaslt_tuning,
+            Some(std::path::PathBuf::from("in.json"))
+        );
+        assert_eq!(
+            accepted.engine.options.save_cublaslt_tuning,
+            Some(std::path::PathBuf::from("out.json"))
+        );
+
+        let static_only = parse(&[
+            "--mock-engine",
+            "--gemm",
+            "cublas",
+            "--cublaslt-tuning",
+            "in.json",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(!static_only.engine.options.cublaslt_autotune_startup);
+        assert_eq!(
+            static_only.engine.options.cublaslt_tuning,
+            Some(std::path::PathBuf::from("in.json"))
+        );
+    }
 }
