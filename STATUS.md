@@ -1,5 +1,73 @@
 # Project status
 
+## November 20 Combined All-17 Performance Stack (`main` `66489ad`, PRs #51–#68)
+
+Merged 17 opt-in performance PRs (+ 1 CI rounding fix, PR #66) on top of the November 19 `main` `2a42e36` baseline. Every optimization defaults OFF with zero extra VRAM at default. Production on port `18420` (`sm80-serve-w4`, tree `SM80w4`) remains untouched pending Cody's deployment sign-off.
+
+- **Combined all-17 serving runs on VM131 (`sm80-serve-all17`, `b2f2eba` == post-PR-#68 `main`, 2 fresh runs per config, `.local/perf-20261119/combined_all17/`):**
+  - **Config A (`262k / 5-slot`, `--pp-split 26`, `--prefill-chunk 256`, `60,424 / 60,048 MiB`):**
+    - `8k` cold TTFT: **5.91 → 4.22 s** (`3.84 / 4.60 s`, **-28.6%**); warm repeat decode **156.4–157.3 tok/s** (`sha=8a5e5bd432`).
+    - `96k` cold TTFT: **60.33 → 35.23 s** (`33.57 / 36.89 s`, **-41.6% TTFT / +71.2% throughput**). *(Honest caveat: `cfgA-all17` flipped one greedy token on `96k` (`sha=302c7d2211`), lowering that prompt's repeat MTP decode to `120.0 tok/s` vs `142.6` in isolated P25; also `run_combined_all17.sh` omitted `--fast-tokenizer-ipc`, `--overlap-mixed-turns`, and `--rebalance-groups`, so warm headers stayed at `0.30/0.58 s` instead of P7's `0.02/0.05 s`.)*
+    - `185k` cold TTFT: **116.41 → 61.01 s** (`59.58 / 62.44 s`, best **`59.58 s` = `3,100 tok/s`**, **-47.6% TTFT / +90.8% throughput**, exact `185k` `output_ids_sha256` `b4051f1387`).
+  - **Config B (`4k / 16-slot`, `--pp-split 26`, `--prefill-chunk 80`, `--cublaslt-tuning`, `47,930 / 43,868 MiB`):**
+    - `greedy-nothink`: `c1_256` **168.8 → 186.3 tok/s (+10.4% agg; med 200.1, +18.5%)**; `c8` **547.1 → 620.8 (+13.5%)**; `c16` **713.6 → 831.0 (+16.5%, peak 837.8)**.
+    - `card` (sampled): `c1_256` **151.3 → 170.6 tok/s (+12.8% agg; med 175.9)**; `c8` **527.8 → 609.9 (+15.6%)**; `c16` **701.7 → 821.9 (+17.1%)** (and **832.3 tok/s** in the quiet-host P26v2 gate).
+
+## November 20 Unit P26v2: parallel PLE+embed staging pool & 2-thread async prefetcher (`--fast-ple-stage`, PR #68)
+
+Added opt-in Rank-0 host staging acceleration (`--fast-ple-stage`, default OFF, `0 MiB` extra VRAM, rank 1 and drafter pinned `false`): single-wake persistent fork-join `PleGatherPool` (`PARALLEL_TOKEN_THRESHOLD = 8`, `checked_mul` + zero-dim guards, x86_64 `_mm_prefetch`), 2-thread non-blocking `PlePrefetcher` hooked into `mtp_rank1_finish` (`7–22 ms` ahead of Rank-0 staging) yielding immediately on `gather_active`, and per-chunk parallel `madvise(MADV_WILLNEED)` on prefill steps.
+
+- **Live `sm80-serve` Config B (`4k / 16-slot`, 4-run bracket `base1 → p26v2_1 → p26v2_2 → base2`, VM131):**
+  - **6/6 cells won, `0/58` greedy hash diffs, `0 MiB` extra VRAM (`47,930 / 43,866 MiB`):**
+    - `r0 stage`: **2.42–2.87 → 0.42–0.49 ms (5.8× faster)**, balancing `device0` (`22.49 ms`) and `device1` (`22.80 ms`) within `0.31 ms`.
+    - `card`: `c1_256` **172.3 → 174.2 (+1.13% agg / +1.93% med)**; `c8` **599.8 → 608.1 (+1.39%)**; `c16` **798.5 → 832.3 (+4.24% agg / +3.70% med; 831.9 / 832.7)**.
+    - `greedy-nothink`: `c1_256` **+0.45% (`187.9`, med `200.8`)**, `c8` **+0.87% (`622.0`)**, `c16` **+0.99% (`830.1`, peak `838.1`)**.
+- **Review & Checks:** Independent reviews by Gemini 4 Neon (high): P26v1 R2 **PASS** + P26v2 R1 **PASS** (0 blockers, 0 majors). `cargo fmt --check`, `cargo test --offline` (757 tests), `python3 -m unittest discover -s tests` (285 tests), and GitHub `cpu` CI all pass.
+
+## November 20 Unit P19: deep-context SM80 CUDA FlashAttention-2 decode path (`--qsa-decode-cuda`, PR #67)
+
+Added opt-in deep-context-gated (`max_position >= 4096`) SM80 CUDA split-K FlashAttention-2 decode fast path reusing `qsa_prefill_cuda` with explicit `GraphKey::qsa_decode_cuda: bool` separation (preventing `4095 <-> 4096` graph cross-replay) and `0 B` extra VRAM.
+
+- **VM131 validation (`262k / 5-slot`, `--pp-split 26`):** `114k` greedy decode **148.16 → 150.86 tok/s (+1.82%)** with exact output match; `4k / 16-slot` gated OFF (`0.00%` impact).
+- **Review & Checks:** Independent reviews by Gemini 4 Neon (high), 2 rounds (initial + deep-context gate/`GraphKey` separation) — **PASS**. `cargo fmt --check`, `cargo test --offline` (747 tests), `python3 -m unittest discover -s tests` (285 tests), and GitHub `cpu` CI all pass.
+
+## November 20 Unit P25: SM80 BF16 Tensor-Core tiled QSA index scorer (`--qsa-scores-cuda`, PR #65)
+
+Added opt-in raw SM80 CUDA BF16 Tensor-Core tiled QSA prefill index scorer (`qsa_index_scores_m16_cuda` / `m32_cuda`, `PAGE=64`, `RATIO=4`, `CPAGE=16`, `BLOCK_N=64`, `0 B` extra VRAM, `0` spills, exact `((h0+h1)+(h2+h3))` reduction).
+
+- **Isolated GPU verification (`tools/test_qsa_scores_cuda.py --execute`, VM131 GPU 0):** **32/32 bit-exact (`0.0` max abs diff)** vs Triton `qsa_index_scores_direct`; speedups **12.15× (`M=80`)**, **13.48× (`M=160`)**, **14.33× (`M=256`, `3,508 → 244.7 µs`)** at `185k`.
+- **Live `sm80-serve` Config A (`262k / 5-slot`, `--prefill-chunk 256`, vs 4-row Triton `qsa_prefill_scores4_round2`):** exact `output_ids_sha256` on 3/3 prompts (`8k/96k/185k`), `0 MiB` extra VRAM, zero decode regression (`154.4/142.6/128.4`), `185k` cold **61.13–61.71 → 60.00 s (`-1.1 to -1.7 s`)**, `96k` cold **37.38 → 36.62 s**, `8k` cold **4.93 → 4.74 s**.
+- **Review & Checks:** Independent reviews by Gemini 4 Neon (high): CUDA/Math R1 **PASS** + Rust Wiring R1 **PASS**. `cargo fmt --check`, `cargo test --offline` (741 tests), `python3 -m unittest discover -s tests` (284 tests), and GitHub `cpu` CI (after PR #66 1-ULP AVX-512 fix) all pass.
+
+## November 20 Unit P23: startup-only & static-JSON cuBLASLt BF16 GEMM autotuning (`--cublaslt-autotune-startup`, `--cublaslt-tuning`, PR #64)
+
+Added opt-in startup-only cuBLASLt BF16 GEMM autotuning (FP32-only split-K reduction mask, cross-rank seeding `828 ms` total, `< 1 ms` JSON reload via `--cublaslt-tuning`, `0 MiB` steady-state VRAM delta, zero mid-request tuning).
+
+- **Live `sm80-serve` Config B (`4k / 16-slot`, 4-run bracket, `0/58` greedy diffs):** `greedy c1_256` median **191.6 → 201.0 (+4.91%)**, `card c1_256` agg **167.2 → 169.1 (+1.17%)** / med **164.2 → 176.8 (+7.67%)**, `card c16` **801.7 → 814.2 (+1.56%)**, `greedy c16` med **72.9 → 74.6 (+2.40%)**.
+- **Review & Checks:** Independent reviews by Gemini 4 Neon (high), 2 rounds — **PASS**. `cargo fmt --check`, `cargo test --offline` (737 tests), `python3 -m unittest discover -s tests` (277 tests), and GitHub `cpu` CI all pass.
+
+## November 20 Unit P22: dynamic large prefill chunks up to 256 (`--prefill-chunk`, PR #63)
+
+Added 1-CTA deterministic `marlin_moe_align8_chunk256` (`43,044 B` smem) and dynamic `max_step_tokens` (`80..=256`, `0 B` extra VRAM at default `<= 80`).
+
+- **VM131 `layer0-run` Rank 0 prefill:** `M=80` `43.26 ms` (`1,850 tok/s`) → `M=160` `55.98 ms` (`2,858 tok/s`, **1.55×**) → `M=256` `67.47 ms` (`3,794 tok/s`, **2.05×**).
+- **Live `sm80-serve` Config A (`262k / 5-slot`, `--pp-split 26`, vs `chunk=80`):** `96k` cold **42.41 → 36.40 s (-14.2%, 2,641 tok/s)**; `185k` cold **79.91 → 61.13 s (-23.5% / -18.8 s, 3,022 tok/s, exact SHA-256 `b4051f1387`)**.
+- **Review & Checks:** Independent review by Gemini 4 Neon (high), 1 round — **PASS**. `cargo fmt --check`, `cargo test --offline` (729 tests), `python3 -m unittest discover -s tests` (277 tests, incl. 108-case C++ align256 parity), and GitHub `cpu` CI all pass.
+
+## November 20 Units P11, P14, P13, and P5v4 (PRs #59–#62)
+
+- **Unit P11 (`--marlin-moe-fast`, PR #59):** SM80 Marlin NVFP4 fast kernel pack (`m8_k64_n256_t128_s3`, L1-preserving `max_ctas_per_sm`, `0 B` extra VRAM). Config B bracket (`0/58` greedy diffs): `greedy c1/c8/c16` **+1.39% / +1.99% / +2.56% agg (+5.57% / +5.93% / +6.35% med)**; `card c8/c16` **+1.71% / +2.27% agg (+5.02% / +3.93% med)**. 1 review round (PASS).
+- **Unit P14 (`--qsa-prefill-fast`, PR #60):** Raw SM80 CUDA BF16 Tensor-Core FlashAttention-2 QSA prefill (`0 B` extra VRAM, `0` spills; 24/24 GPU parity PASS). Config A 8-run bracket: `8k` **4.60 → 4.15 s (-9.66%)**, `96k` **46.00 → 41.48 s (-9.84%)**, `185k` **87.48 → 79.73 s (-8.86%, -7.75 s, exact SHA-256)**. 1 review round (PASS).
+- **Unit P13 (`--adaptive-mtp`, PR #61):** Confidence-adaptive uniform-batch MTP early exit (sampled-only, greedy skips `lm_topk`, full CUDA-graph `(B, k+1)` buckets, `0 B` extra VRAM). Config B 8-run bracket: `card c1_256` **167.6 → 177.3 tok/s (+5.81% agg / +7.40% med)**; greedy unaffected (`-0.01%` to `+1.10%`). 3 review rounds (PASS).
+- **Unit P5v4 (`--fast-draft-sampling`, PR #62):** Split-V CUDA top-64 + coalesced async D2H + graphed uneven MTP drafter absorb (`0 B` extra VRAM when OFF). Config B 6-run bracket (`0/58` greedy diffs): `card c1_256` **166.6 → 170.8 (+2.49% agg / +1.95% med)**, `card c16` med **+4.7%**, `greedy c1/c8/c16` med **+1.05% / +2.38% / +1.08%**. 1 review round on `main` port (PASS).
+
+## November 20 Held / Archived Performance Experiments (Do Not Re-Try)
+
+- **P24 (`--gdn-kernels cuda-wy`, held):** Beat `gdn_prefill_warp` `1.80×` at `M=256`, but TF32 MMA state drift altered greedy outputs on `8k`/`96k` and dropped MTP acceptance `-20%`.
+- **P27 (`--marlin-moe-fast-m16`, held):** 12/12 kernels passed exact GPU parity, but SM80 measured `0.82–0.86×` on uniform `M=96/128`, flat (`0.99×`) on Zipfian `M=256`, and `+4.7%` slower (`67.48 → 70.64 ms`) on real `layer0-run M=256`.
+- **GDN `__stcs` + tile sweep (dropped):** All variants measured flat within `±0.05 ms` on GPU 0 `r1t5`/`r8t5`.
+- **Earlier held/archived units:** P3 (`hc` CUDA MMA), P6a (partial Marlin dense/L1 trial), P9 (BF16 GEMV), P10 (superseded by P26v2), P12 (`hc` CUDA fast), P15 (elementwise CUDA), P16v2 (custom NVFP4 MoE), P17, P18 (chunked GDN), P20 (`cp.async` MoE), P21 (superseded by P23).
+
 ## November 19 Unit P8: overlapped mixed prefill+decode turns & A/B group rebalancing (`--overlap-mixed-turns`, `--rebalance-groups`)
 
 Added two opt-in scheduling/pipeline optimizations (both default OFF):
