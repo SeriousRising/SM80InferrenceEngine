@@ -20,6 +20,7 @@ mod qsa_prefill_cuda;
 pub mod replay;
 mod router_cuda;
 pub mod sample;
+mod topk_cuda;
 mod tuning;
 
 use std::cell::{Cell, RefCell};
@@ -152,6 +153,10 @@ pub(crate) const MOE_SPLITS: usize = 5;
 /// context-sized grid, so long decode only adds buckets when its batch shape
 /// or attention split factor changes. New buckets stay eager at the cap.
 const MAX_GRAPH_BUCKETS: usize = 256;
+/// Separate cap for uneven-row-count batched MTP drafter graph buckets so
+/// `(batch, total_tokens) x qsa_splits` combinations cannot exhaust
+/// `MAX_GRAPH_BUCKETS` and starve uniform (e.g. `head_topk`) captures.
+const MAX_UNEVEN_MTP_GRAPH_BUCKETS: usize = 64;
 /// Do not instantiate another graph when the device has less than this much free memory.
 const GRAPH_CAPTURE_FREE_FLOOR: usize = 1 << 30;
 
@@ -696,6 +701,13 @@ pub struct ExecutorOptions {
     pub w8a16_backend: W8a16Backend,
     /// `tools/build_kernels.py --set marlin_dense` output. Defaults to the sibling of `--kernels`.
     pub marlin_dense_kernels: Option<PathBuf>,
+    /// Opt-in fast draft/sampling path (`--fast-draft-sampling`):
+    /// coalesced single-sync async D2H, graphed uneven batched drafter absorb,
+    /// and Split-V CUDA `lm_topk` + fused `lm_argmax` (when `topk_cuda` is present).
+    pub fast_draft_sampling: bool,
+    /// `tools/build_kernels.py --set topk_cuda` output for `--fast-draft-sampling`.
+    /// Defaults to the sibling `topk_cuda` directory next to `--kernels` if present.
+    pub topk_cuda_kernels: Option<PathBuf>,
     /// Dense Marlin M tiles above 16 rows (`--marlin-dense-tiles`); the default keeps
     /// Unit EEE's <=16-row calls.
     pub marlin_dense_tiles: MarlinDenseTiles,
@@ -1988,6 +2000,8 @@ pub struct StepTiming {
 struct GraphKey {
     batch: u32,
     tokens_per_request: u32,
+    /// True for uneven-row-count batched MTP drafter absorbs bucketed by total tokens.
+    uneven_mtp: bool,
     /// Small-GEMM routing is fixed per executor, but the launch list it
     /// produces differs per mode, so it is part of the bucket identity.
     small_gemm: SmallGemm,
@@ -2264,6 +2278,8 @@ pub struct Layer0Executor<'ctx> {
     marlin_fast: Option<marlin_fast::MarlinFastBackend<'ctx>>,
     w8a16_backend: W8a16Backend,
     marlin_dense: Option<marlin_dense::MarlinDenseBackend<'ctx>>,
+    fast_draft_sampling: bool,
+    topk_cuda: Option<topk_cuda::TopkCudaBackend<'ctx>>,
     tensors: HashMap<String, TensorBuffer<'ctx>>,
     /// Entry functions resolved at load, keyed by cubin (one entry symbol per cubin).
     functions: HashMap<String, Function<'ctx>>,
@@ -3346,6 +3362,28 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             (None, None)
         };
+        if !options.fast_draft_sampling && options.topk_cuda_kernels.is_some() {
+            return Err(ExecutorError::Manifest(
+                "--topk-cuda-kernels requires --fast-draft-sampling".to_owned(),
+            ));
+        }
+        let topk_cuda = if options.fast_draft_sampling && head {
+            if let Some(directory) = &options.topk_cuda_kernels {
+                Some(topk_cuda::TopkCudaBackend::load(ctx, directory)?)
+            } else {
+                let sibling = kernels_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("topk_cuda");
+                if sibling.join("manifest.json").exists() {
+                    Some(topk_cuda::TopkCudaBackend::load(ctx, &sibling)?)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
         timing.kernel_load_seconds = kernel_started.elapsed().as_secs_f64();
         let tolerances = package.manifest().tolerances.iter().cloned().collect();
         let layers_len = layers.len();
@@ -3415,6 +3453,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 marlin_fast,
                 w8a16_backend: options.w8a16_backend,
                 marlin_dense,
+                fast_draft_sampling: options.fast_draft_sampling,
+                topk_cuda,
                 tensors,
                 functions,
                 kernels,
@@ -4530,22 +4570,90 @@ impl<'ctx> Layer0Executor<'ctx> {
             kind
         };
         self.step_kind.set(kind);
-        let timed = self.run_timed_inner_with(batch, None, prepared);
+        let fast_d2h = self.fast_draft_sampling;
+        let batched = batch.len() > 1;
+        let all_argmax_rows = self.generation_multi.is_some() || batched;
+        let total_rows = batch.iter().map(DecodeRequest::token_count).sum::<usize>();
+        let argmax_len = if all_argmax_rows { total_rows } else { 1 };
+        let mut argmax_first = 0usize;
+        let timed = if fast_d2h {
+            self.run_timed_with_post_launch(batch, None, prepared, |exec| {
+                argmax_first = if all_argmax_rows {
+                    exec.scratch.output_compact[batch[0].request.slot_index()][0]
+                } else {
+                    let decode = &batch[0];
+                    exec.scratch.output_compact[decode.request.slot_index()]
+                        [decode.token_count() - 1]
+                };
+                if let Some(host) = &exec.generation_argmax {
+                    exec.stream.copy_to_host_range_len_async(
+                        &exec.scratch.head_argmax,
+                        argmax_first,
+                        host,
+                        argmax_len,
+                    )?;
+                    if exec.head_topk.get()
+                        && let Some(topk) = &exec.topk
+                    {
+                        let any_sampled = batch
+                            .iter()
+                            .any(|decode| exec.samplers[decode.request.slot_index()].is_some());
+                        let (first, len) = (
+                            argmax_first * sample::TOP_K_MAX,
+                            argmax_len * sample::TOP_K_MAX,
+                        );
+                        exec.stream.copy_to_host_range_len_async(
+                            &topk.logits,
+                            first,
+                            &topk.host_logits,
+                            len,
+                        )?;
+                        if any_sampled {
+                            exec.stream.copy_to_host_range_len_async(
+                                &topk.ids,
+                                first,
+                                &topk.host_ids,
+                                len,
+                            )?;
+                        }
+                    }
+                }
+                if download_payload && let Some(host) = &exec.generation_payload {
+                    let first = exec.scratch.output_compact[batch[0].request.slot_index()][0];
+                    exec.stream.copy_to_host_range_len_async(
+                        &exec.scratch.streams_a,
+                        first * HC_WIDTH,
+                        host,
+                        total_rows * HC_WIDTH,
+                    )?;
+                }
+                if download_multi && let Some(multi) = &exec.generation_multi {
+                    let first = exec.scratch.output_compact[batch[0].request.slot_index()][0];
+                    exec.stream.copy_to_host_range_len_async(
+                        &exec.scratch.streams_a,
+                        first * HC_WIDTH,
+                        multi,
+                        total_rows * HC_WIDTH,
+                    )?;
+                }
+                Ok(())
+            })
+        } else {
+            self.run_timed_inner_with(batch, None, prepared)
+        };
         self.step_kind.set(StepKind::Reference);
         let mut timing = timed?;
         let started = Instant::now();
-        let batched = batch.len() > 1;
-        let all_argmax_rows = self.generation_multi.is_some() || batched;
-        let argmax_first = if all_argmax_rows {
-            self.scratch.output_compact[batch[0].request.slot_index()][0]
-        } else {
-            let decode = &batch[0];
-            self.scratch.output_compact[decode.request.slot_index()][decode.token_count() - 1]
-        };
-        let total_rows = batch.iter().map(DecodeRequest::token_count).sum::<usize>();
-        let argmax_len = if all_argmax_rows { total_rows } else { 1 };
+        if !fast_d2h {
+            argmax_first = if all_argmax_rows {
+                self.scratch.output_compact[batch[0].request.slot_index()][0]
+            } else {
+                let decode = &batch[0];
+                self.scratch.output_compact[decode.request.slot_index()][decode.token_count() - 1]
+            };
+        }
         let mut argmax_download_seconds = 0.0;
-        if let Some(host) = &self.generation_argmax {
+        if !fast_d2h && let Some(host) = &self.generation_argmax {
             let download_started = Instant::now();
             self.stream.copy_to_host_range_len(
                 &self.scratch.head_argmax,
@@ -4586,7 +4694,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             !batched || self.scratch.output_compact[batch[0].request.slot_index()][0] == 0,
             "folded downloads assume compact rows start at 0"
         );
-        if batched
+        if !fast_d2h
+            && batched
             && download_payload
             && let Some(host) = &self.generation_payload
         {
@@ -4601,7 +4710,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             payload_download_seconds = download_started.elapsed().as_secs_f64();
         }
         let mut multi_download_seconds = 0.0;
-        if batched
+        if !fast_d2h
+            && batched
             && download_multi
             && let Some(multi) = &self.generation_multi
         {
@@ -4623,7 +4733,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             if download_payload && let Some(host) = &self.generation_payload {
                 let first = self.scratch.output_compact[slot][0];
                 let len = token_count * HC_WIDTH;
-                if !batched {
+                if !fast_d2h && !batched {
                     let download_started = Instant::now();
                     self.stream.copy_to_host_range_len(
                         &self.scratch.streams_a,
@@ -4646,7 +4756,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     &ids.as_slice()?[first - argmax_first..first - argmax_first + token_count],
                 );
                 let len = token_count * HC_WIDTH;
-                if download_multi && !batched {
+                if !fast_d2h && download_multi && !batched {
                     let download_started = Instant::now();
                     self.stream.copy_to_host_range_len(
                         &self.scratch.streams_a,
@@ -5088,6 +5198,19 @@ impl<'ctx> Layer0Executor<'ctx> {
         injections: Option<&[LayerInjection]>,
         prepared: Option<PreparedHostStaging>,
     ) -> Result<StepTiming, ExecutorError> {
+        self.run_timed_with_post_launch(batch, injections, prepared, |_| Ok(()))
+    }
+
+    fn run_timed_with_post_launch<F>(
+        &mut self,
+        batch: &[DecodeRequest],
+        injections: Option<&[LayerInjection]>,
+        prepared: Option<PreparedHostStaging>,
+        mut post_launch: F,
+    ) -> Result<StepTiming, ExecutorError>
+    where
+        F: FnMut(&Self) -> Result<(), ExecutorError>,
+    {
         self.context.make_current()?;
         self.validate_batch(batch)?;
         for decode in batch {
@@ -5125,9 +5248,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.launch_step_graphed(batch, staged)?;
             }
             let end = self.stream.record_event()?;
+            post_launch(self)?;
             let host_enqueue_seconds = host_started.elapsed().as_secs_f64();
             let wait_started = Instant::now();
-            end.synchronize()?;
+            if self.fast_draft_sampling {
+                self.stream.record_event()?.synchronize()?;
+            } else {
+                end.synchronize()?;
+            }
             if self.record_kernel_timing.get()
                 && let Some(aux) = &self.moe_aux
             {
@@ -5168,6 +5296,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.record_kernel_timing.set(false);
         self.mtp_step.set(false);
         if let Err(error) = result {
+            // Drain any async H2D/D2H transfers already enqueued before the error
+            // so executor-owned pinned buffers do not remain permanently HostInFlight.
+            let _ = self.stream.synchronize();
             self.timed_kernels.borrow_mut().clear();
             for decode in batch {
                 // Keep the original error; every batch slot was begun, so this cannot fail.
@@ -5349,13 +5480,27 @@ impl<'ctx> Layer0Executor<'ctx> {
             return None;
         }
         let tokens = staged.tokens;
-        let tokens_per_request = batch[0].token_count();
-        if batch
+        let first_count = batch[0].token_count();
+        let uniform = batch
             .iter()
-            .any(|decode| decode.token_count() != tokens_per_request)
+            .all(|decode| decode.token_count() == first_count);
+        let (tokens_per_request, uneven_mtp) = if uniform {
+            (first_count as u32, false)
+        } else if self.fast_draft_sampling
+            && self.mtp_head
+            && batch.len() <= 4
+            && !self.layer_inputs.as_ref().is_some_and(|inputs| inputs.used)
         {
+            // Every drafter kernel grid/scalar inside `launch_step` (MTP glue,
+            // PLE, QSA, HC, MoE, head) depends only on `(batch, total_tokens)`
+            // plus the existing QSA graph-key fields; per-request boundaries
+            // live in staged `query_starts` / `token_request` / `positions`.
+            // Capped at `batch <= 4` so high-concurrency batches (`c8`/`c16`)
+            // do not churn across dozens of `(batch, total_tokens)` captures.
+            (tokens, true)
+        } else {
             return None;
-        }
+        };
         let (qsa_splits, qsa_scores_tokens, qsa_selector) = match &self.qsa {
             Some(qsa) => {
                 let max_visible = qsa::visible_blocks(qsa.max_position);
@@ -5380,7 +5525,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         Some(GraphKey {
             batch: batch.len() as u32,
-            tokens_per_request: tokens_per_request as u32,
+            tokens_per_request,
+            uneven_mtp,
             small_gemm: self.small_gemm,
             first_layer: self.layers[0],
             last_layer: *self.layers.last().expect("a nonempty range"),
@@ -5453,7 +5599,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             };
             return Ok(());
         }
-        if self.graphs.len() >= MAX_GRAPH_BUCKETS || self.eager_only.contains(&key) {
+        if self.graphs.len() >= MAX_GRAPH_BUCKETS
+            || (key.uneven_mtp
+                && self.graphs.keys().filter(|k| k.uneven_mtp).count()
+                    >= MAX_UNEVEN_MTP_GRAPH_BUCKETS)
+            || self.eager_only.contains(&key)
+        {
             return self.launch_step(staged, batch.len() as u32, false);
         }
         let (free, _) = self.context.memory_info()?;
@@ -6424,6 +6575,53 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             (self.scratch.head_argmax.as_arg(), 0_i32)
         };
+        if self.fast_draft_sampling
+            && self.head_topk.get()
+            && let (Some(topk), Some(topk_cuda), Some(splits)) = (
+                &self.topk,
+                &self.topk_cuda,
+                topk_cuda::TopkCudaBackend::splits_for_step(tokens, head_rows),
+            )
+        {
+            let split_args = [
+                self.scratch.head_logits.as_arg(),
+                topk_cuda.part_keys_buffer().as_arg(),
+                topk_cuda.part_nan_buffer().as_arg(),
+                (head_rows as i32).into(),
+            ];
+            self.timed(
+                || topk_cuda::SPLIT_KERNEL.to_owned(),
+                || {
+                    Ok(self.stream.launch(
+                        topk_cuda.split_function(),
+                        topk_cuda.split_config(tokens, splits),
+                        &split_args,
+                    )?)
+                },
+            )?;
+            let merge_args = [
+                topk_cuda.part_keys_buffer().as_arg(),
+                topk_cuda.part_nan_buffer().as_arg(),
+                topk.logits.as_arg(),
+                topk.ids.as_arg(),
+                self.scratch.head_argmax.as_arg(),
+                id_map,
+                (splits as i32).into(),
+                (head_rows as i32).into(),
+                mapped.into(),
+            ];
+            self.timed(
+                || topk_cuda::MERGE_KERNEL.to_owned(),
+                || {
+                    Ok(self.stream.launch(
+                        topk_cuda.merge_function(),
+                        topk_cuda.merge_config(tokens),
+                        &merge_args,
+                    )?)
+                },
+            )?;
+            return Ok(());
+        }
         self.launch(
             "lm_argmax",
             tokens,

@@ -101,13 +101,14 @@ fn nucleus(
     if sampling.is_greedy() || !logits.first().is_some_and(|top| top.is_finite()) {
         return None;
     }
+    let uses_history = sampling.uses_history();
     let mut scored: Vec<(f64, i32)> = logits
         .iter()
         .zip(ids)
         .map(|(&logit, &id)| {
-            let seen = count(id);
             let mut logit = f64::from(logit);
-            if seen > 0 {
+            let seen = count(id);
+            if seen > 0 && uses_history {
                 let repetition = f64::from(sampling.repetition_penalty);
                 logit = if logit > 0.0 {
                     logit / repetition
@@ -120,7 +121,14 @@ fn nucleus(
             (logit, id)
         })
         .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    // Skip re-sorting when candidates are already in exact `total_cmp`
+    // descending-logit, ascending-id order (the common case from lm_topk).
+    let already_ordered = scored
+        .windows(2)
+        .all(|w| w[1].0.total_cmp(&w[0].0).then(w[0].1.cmp(&w[1].1)).is_le());
+    if !already_ordered {
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    }
     let kept = (sampling.top_k as usize).clamp(1, scored.len());
     let top = scored[0].0;
     let temperature = f64::from(sampling.temperature);

@@ -1429,6 +1429,20 @@ impl<'ctx> Stream<'ctx> {
         destination: &PinnedBuffer<'ctx, T>,
         len: usize,
     ) -> Result<()> {
+        self.copy_to_host_range_len_async(source, source_offset, destination, len)?;
+        self.record_event()?.synchronize()
+    }
+
+    /// Enqueues a device-to-host slice copy on this stream without waiting for
+    /// completion. The caller must synchronize the stream (or an event recorded
+    /// after this call) before reading `destination`.
+    pub fn copy_to_host_range_len_async<T: Element>(
+        &self,
+        source: &DeviceBuffer<'ctx, T>,
+        source_offset: usize,
+        destination: &PinnedBuffer<'ctx, T>,
+        len: usize,
+    ) -> Result<()> {
         self.inner.context.make_current()?;
         let source_end = source_offset.checked_add(len);
         if len == 0 || len > destination.len || source_end.is_none_or(|end| end > source.len) {
@@ -1461,7 +1475,7 @@ impl<'ctx> Stream<'ctx> {
             Resource::Device(Rc::clone(&source.allocation)),
             Resource::Host(Rc::clone(&destination.allocation)),
         ]);
-        self.record_event()?.synchronize()
+        Ok(())
     }
 
     fn copy<T: Element>(

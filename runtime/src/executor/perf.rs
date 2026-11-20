@@ -118,7 +118,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "hc_gated_mix_chunks"
         | "split_hc_down_bf16" => "hc",
         "ple_gate" | "ple_short_conv" => "ple",
-        "lm_argmax" | "lm_topk" => "final_head",
+        "lm_argmax" | "lm_topk" | "lm_topk_split_cuda" | "lm_topk_merge_cuda" => "final_head",
         _ => "other",
     }
 }

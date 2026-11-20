@@ -2054,6 +2054,8 @@ pub(crate) mod mock {
                     // Head argmax, for the pruned draft head's map/V checks.
                     "lm_argmax_kernel" => (5, &[3, 4]),
                     "lm_topk_kernel" => (4, &[3]),
+                    "lm_topk_split_cuda" => (4, &[3]),
+                    "lm_topk_merge_cuda" => (9, &[6, 7, 8]),
                     // The select scratch pointer and its stride.
                     "qsa_select_kernel" => (6, &[1, 5]),
                     "qsa_select_hist_cuda" => (4, &[1]),

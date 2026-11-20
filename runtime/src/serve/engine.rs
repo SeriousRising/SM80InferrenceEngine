@@ -152,6 +152,7 @@ pub const ENGINE_USAGE: &str = "\
  --marlin-moe-fast-kernels DIR  build_kernels.py --set marlin_moe_fast output (defaults to sibling marlin_moe_fast)\n\
  --marlin-moe-fast-config NAME  optional variant override for --marlin-moe-fast (auto or fast kernel symbol name)\n\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
+ --fast-draft-sampling [--topk-cuda-kernels DIR]      coalesced single-sync D2H, graphed uneven batched drafter absorb, Split-V CUDA lm_topk+argmax (opt-in; bit-exact)\n\
  --marlin-dense-tiles narrow|wide  dense Marlin calls above 16 rows on 32/48/64-row tiles (default narrow)\n\
  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
  --adaptive-mtp               confidence-adaptive uniform-batch MTP early-exit (SpecDec++/SVIP; requires --mtp >= 2; default off)\n\
@@ -195,6 +196,7 @@ impl EngineConfig {
             "--fast-pipeline-stage" => self.options.fast_pipeline_stage = true,
             "--moe-zero-copy-overlap" => self.options.moe_zero_copy_overlap = true,
             "--marlin-moe-fast" => self.options.marlin_moe_fast = true,
+            "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
             "--adaptive-mtp" => self.adaptive_mtp = true,
             "--rank0-package"
             | "--rank1-package"
@@ -233,6 +235,7 @@ impl EngineConfig {
             | "--router-cuda-kernels"
             | "--w8a16-backend"
             | "--marlin-dense-kernels"
+            | "--topk-cuda-kernels"
             | "--marlin-dense-tiles"
             | "--checkpoint-dir"
             | "--ple-dir"
@@ -394,6 +397,7 @@ impl EngineConfig {
             "--marlin-dense-kernels" => {
                 self.options.marlin_dense_kernels = Some(PathBuf::from(value))
             }
+            "--topk-cuda-kernels" => self.options.topk_cuda_kernels = Some(PathBuf::from(value)),
             "--marlin-dense-tiles" => {
                 self.options.marlin_dense_tiles = MarlinDenseTiles::parse(&value)?
             }
@@ -502,6 +506,9 @@ impl EngineConfig {
             return Err(
                 "--draft-vocab requires --draft-head w8a16 (the pruned head is int8)".to_owned(),
             );
+        }
+        if !self.options.fast_draft_sampling && self.options.topk_cuda_kernels.is_some() {
+            return Err("--topk-cuda-kernels requires --fast-draft-sampling".to_owned());
         }
         if self.options.kernel_timing && self.options.cuda_graph {
             return Err(

@@ -653,7 +653,7 @@ def qsa_decode_fast_kernel_specs() -> tuple[KernelSpec, KernelSpec, KernelSpec]:
 KERNEL_SETS = {"layer0": kernel_specs, "qsa": qsa_kernel_specs,
                "qsa-parallel": qsa_parallel_kernel_specs, "qsa_cuda": None,
                "qsa_prefill_cuda": None, "marlin_moe": None, "marlin_moe_fast": None, "marlin_dense": None,
-               "gdn_cuda": None, "router_cuda": None}
+               "gdn_cuda": None, "router_cuda": None, "topk_cuda": None}
 
 
 def gdn_batch_variant(spec: KernelSpec) -> KernelSpec:
@@ -1057,6 +1057,10 @@ def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
         from tools.gdn_cuda import build_gdn_cuda
 
         return build_gdn_cuda(out)
+    if kernel_set == "topk_cuda":
+        from tools.topk_cuda import build_topk_cuda
+
+        return build_topk_cuda(out)
     triton, _, _ = triton_compiler()
     out.mkdir(parents=True, exist_ok=True)
     kernels = []

@@ -431,6 +431,33 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 if source.suffix in {".cu", ".h", ".cuh", ".hpp"}:
                     self.assertNotIn("#include <torch", source.read_text())
 
+    def test_topk_cuda_set_has_raw_cuda_abi_and_hashed_cubin(self):
+        from tools.topk_cuda import build_topk_cuda
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            compiler = root / "nvcc"
+            compiler.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+                "source = pathlib.Path(sys.argv[-1])\n"
+                "out.write_bytes(b'mock cubin: ' + source.name.encode())\n"
+            )
+            compiler.chmod(0o755)
+            manifest = build_topk_cuda(root / "out", str(compiler))
+            self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
+            self.assertEqual(len(manifest["kernels"]), 2)
+            for kernel in manifest["kernels"]:
+                self.assertEqual(kernel["entry_symbol"], kernel["name"])
+                self.assertEqual(kernel["hidden_arguments"], [])
+                cubin = (root / "out" / kernel["cubin"]).read_bytes()
+                self.assertEqual(hashlib.sha256(cubin).hexdigest(), kernel["sha256"])
+            source = (Path(__file__).resolve().parents[1] / "kernels/topk_cuda/lm_topk_splitv.cu").read_text()
+            self.assertNotIn("#include <torch", source)
+            for kernel in manifest["kernels"]:
+                self.assertIn(kernel["name"], source)
+
     def test_gdn_cuda_set_has_raw_cuda_abi_and_hashed_cubin(self):
         from tools.gdn_cuda import (
             GDN_DECODE_LANES_PER_ROW,
