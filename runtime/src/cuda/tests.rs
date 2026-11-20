@@ -819,6 +819,78 @@ mod blas {
     }
 
     #[test]
+    fn stream_wait_event_and_sync_event_fork_join_transfer_pending_resources() {
+        let context = context();
+        let main = context.stream().unwrap();
+        let aux = context.stream().unwrap();
+        let fork = context.sync_event().unwrap();
+        let join = context.sync_event().unwrap();
+
+        // Standard Event + wait_event records and waits in stream_log.
+        mock::clear_stream_log();
+        let ev = main.record_event().unwrap();
+        aux.wait_event(&ev).unwrap();
+        assert_eq!(
+            mock::stream_log(),
+            [
+                mock::StreamOp::Record {
+                    stream: main.raw_handle(),
+                    event: ev.raw_handle(),
+                },
+                mock::StreamOp::Wait {
+                    stream: aux.raw_handle(),
+                    event: ev.raw_handle(),
+                },
+            ]
+        );
+
+        // SyncEvent fork + work on aux + join_stream transfers pending buffers to main.
+        mock::clear_stream_log();
+        let module = context.load_module(b"cubin").unwrap();
+        let function = module.get_function("aux_kernel").unwrap();
+        let buf = context.allocate::<u32>(4).unwrap();
+        main.record_sync_event(&fork).unwrap();
+        aux.wait_sync_event(&fork).unwrap();
+        aux.launch(
+            &function,
+            super::LaunchConfig::one_dimensional(1, 32),
+            &[buf.as_arg()],
+        )
+        .unwrap();
+        drop(buf);
+        // Buffer is held by aux's pending queue until join transfers it to main,
+        // and freed only when main synchronizes!
+        main.join_stream(&aux, &join).unwrap();
+        assert_eq!(
+            mock::stream_log(),
+            [
+                mock::StreamOp::Record {
+                    stream: main.raw_handle(),
+                    event: fork.raw_handle(),
+                },
+                mock::StreamOp::Wait {
+                    stream: aux.raw_handle(),
+                    event: fork.raw_handle(),
+                },
+                mock::StreamOp::Launch {
+                    stream: aux.raw_handle(),
+                },
+                mock::StreamOp::Record {
+                    stream: aux.raw_handle(),
+                    event: join.raw_handle(),
+                },
+                mock::StreamOp::Wait {
+                    stream: main.raw_handle(),
+                    event: join.raw_handle(),
+                },
+            ]
+        );
+        mock::clear_calls();
+        main.synchronize().unwrap();
+        assert!(mock::calls().contains(&Operation::MemoryFree));
+    }
+
+    #[test]
     #[ignore = "set SM80_CUBLASLT_LIBRARY to a real libcublasLt.so to check symbol names"]
     fn real_library_exports_every_symbol() {
         let path = std::env::var_os("SM80_CUBLASLT_LIBRARY").expect("SM80_CUBLASLT_LIBRARY");

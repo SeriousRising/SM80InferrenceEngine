@@ -1,5 +1,28 @@
 # Project status
 
+## November 19 Unit P2: fast pipeline host staging, parallel PLE & early rank-0 commit (`--fast-pipeline-stage`)
+
+Added opt-in pipeline staging optimizations (`--fast-pipeline-stage`, default OFF, 100% bit-exact): fused PLE gather+dequant with preserved `madvise(MADV_WILLNEED)`, direct `embed_token` copy, H2D elision of redundant constant `ones`, zero `pending_block`/`pending_injection`/`has_pending`, unchanged QSA page-table rows, and unused drafter GDN metadata, overlapped rank-0 host staging, early rank-0 `commit_many` running concurrently while GPU 1 drafts, and a persistent device-1 worker thread.
+
+- **Live `sm80-serve` Config B (`4k / 16-slot`, 2 fresh alternating pairs, VM131, `p2v3-{1,2}` vs `base-{1,2}`):**
+  - **10/10 `decode_c1_256` greedy outputs 100% bit-exact**, **12/12 metrics faster across both pairs (0 regressions):**
+    - `greedy-nothink`: `c1_256` agg **168.6 → 169.8 (+0.72%)** / med **170.3 → 171.5 (+0.74%)**; `c8` agg **546.2 → 556.5 (+1.88%)** / med **91.4 → 94.8 (+3.71%)**; `c16` agg **711.8 → 717.8 (+0.85%)** / med **63.5 → 65.0 (+2.32%)**.
+    - `card` (sampled): `c1_256` agg **151.6 → 152.4 (+0.50%)** / med **152.7 → 153.8 (+0.71%)**; `c8` agg **524.2 → 529.6 (+1.04%)** / med **74.6 → 77.2 (+3.44%)**; `c16` agg **698.7 → 707.2 (+1.22%)** / med **54.1 → 55.2 (+1.98%)**.
+  - **Pipeline timing (`--phase-timing`):** `c8` step `18.67 → 18.30 ms`, `c16` step `27.45 → 26.80 ms` (`-0.65 ms`, `-2.4%`).
+- **Review & Checks:** Independent review by Gemini 4 Neon (high), 2 rounds — **PASS** (0 blockers, 0 majors). `cargo fmt --check`, full `cargo test --offline`, and `python3 -m unittest discover -s tests` all pass.
+
+## November 19 Unit P6b: zero-copy MoE splits, 1-warp CUDA router & aux-stream shared overlap (`--moe-zero-copy-overlap`)
+
+Added opt-in MoE/support-kernel optimizations (`--moe-zero-copy-overlap`, `--router-cuda-kernels DIR`, built via `tools/build_kernels.py --set router_cuda`, default OFF): zero-copy strided consumers eliminating all 216 in-graph `cuMemcpy2DAsync` split copies, a 1-warp-per-row raw SM80 CUDA `router_top10_cuda` kernel (`kernels/router_cuda/router_top10.cu`) with NaN/+Inf/all-`-Inf` safety, and secondary CUDA stream overlap (`moe_aux_stream`) running the shared expert concurrently with routed MoE work inside CUDA graphs.
+
+- **Isolated GPU verification (`tools/test_router_cuda.py --execute`, VM131 GPU 0):** `PASS` across `M = 1, 5, 20, 40, 80` plus NaN / `+Inf` / all-`-Inf` and strided inputs (bit-exact top-10 IDs, `max_router_weight_diff = 1.79e-7`, 1 FP32 ULP).
+- **Live `sm80-serve` Config B (`4k / 16-slot`, 2 fresh alternating pairs, VM131, `p6b-{1,2}` vs `base-{1,2}`):**
+  - **12/12 metrics faster across both pairs (0 regressions), tight spread, 100% deterministic across repeats:**
+    - `greedy-nothink`: `c1_256` agg **168.6 → 176.05 (+4.43%)** / decode med **170.3 → 184.5 (+8.37%)**; `c8` agg **546.2 → 556.9 (+1.94%)** / med **91.4 → 97.15 (+6.31%)**; `c16` agg **711.8 → 723.35 (+1.62%)** / med **63.5 → 66.2 (+4.26%)**.
+    - `card` (sampled): `c1_256` agg **151.6 → 156.95 (+3.52%)** / med **152.7 → 153.25 (+0.38%)**; `c8` agg **524.2 → 538.95 (+2.82%)** / med **74.6 → 78.35 (+4.99%)**; `c16` agg **698.7 → 711.15 (+1.79%)** / med **54.1 → 54.85 (+1.27%)**.
+  - **Pure GPU phase savings (`--phase-timing`):** `r0_gpu` `-0.37 ms` (`c1`/`c8`) to `-0.71 ms` (`c16`), `r1_gpu` `-0.27 ms` (`c1`) to `-0.61 ms` (`c16`), `c16` pipeline step `27.45 → 26.57 ms` (`-3.2%`).
+- **Review & Checks:** Independent review by Gemini 4 Neon (high), 2 rounds — **PASS** (all 4 Round-1 blockers fixed and re-verified). `cargo fmt --check`, full `cargo test --offline` (653 lib + all bin/integration tests), and `python3 -m unittest discover -s tests` (264 tests) all pass.
+
 ## November 19 Unit P4a: QSA decode fast path (`--qsa-decode-fast`)
 
 Added opt-in QSA decode fast kernels (`kernels/qsa/decode_fast.py`, built with `tools/build_kernels.py --qsa-base ... --decode-fast`, enabled via `--qsa-decode-fast`): contiguous direct-page split-K attention (`qsa_attention_split_direct`), packed-5 compressed-key scorer (`qsa_decode_scores5_direct`, 5× fewer compressed-key loads per MTP4 verify step), direct-page general scorer (`qsa_index_scores_direct`), and 4096-block score grid bucketing (`score_rows_fast`) while preserving baseline `default_splits` (`13` splits at `c1`) for bit-exactness. Default off.

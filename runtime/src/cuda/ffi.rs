@@ -430,10 +430,14 @@ impl Driver {
     }
 
     pub(crate) fn event_create(&self) -> Result<EventHandle> {
+        self.event_create_flags(0)
+    }
+
+    pub(crate) fn event_create_flags(&self, flags: u32) -> Result<EventHandle> {
         let mut event = ptr::null_mut();
         // SAFETY: event is a valid output pointer in the current context.
         self.check(
-            unsafe { (self.api.event_create)(&mut event, 0) },
+            unsafe { (self.api.event_create)(&mut event, flags) },
             "cuEventCreate",
         )?;
         Ok(event)
@@ -1057,6 +1061,7 @@ pub(crate) mod mock {
         host_allocations: Vec<Box<[u8]>>,
         functions: HashMap<usize, String>,
         launches: Vec<LaunchRecord>,
+        launch_streams: Vec<(String, usize)>,
         device_copies: Vec<DeviceCopy>,
         peer_copies: Vec<DeviceCopy>,
         stream_waits: Vec<(usize, usize)>,
@@ -1158,8 +1163,16 @@ pub(crate) mod mock {
         STATE.with(|state| state.borrow().launches.clone())
     }
 
+    pub(crate) fn launch_streams() -> Vec<(String, usize)> {
+        STATE.with(|state| state.borrow().launch_streams.clone())
+    }
+
     pub(crate) fn clear_launches() {
-        STATE.with(|state| state.borrow_mut().launches.clear());
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.launches.clear();
+            state.launch_streams.clear();
+        });
     }
 
     /// Bytes requested from cuMemAlloc since the last reset (frees are not subtracted).
@@ -1193,6 +1206,14 @@ pub(crate) mod mock {
 
     pub(crate) fn stream_log() -> Vec<StreamOp> {
         STATE.with(|state| state.borrow().stream_log.clone())
+    }
+
+    pub(crate) fn clear_stream_log() {
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.stream_log.clear();
+            state.stream_waits.clear();
+        });
     }
 
     pub(crate) fn stream_waits() -> Vec<(usize, usize)> {
@@ -2044,6 +2065,10 @@ pub(crate) mod mock {
                     "_pack_selection" => (5, &[2, 4]),
                     "silu_and_mul_kernel" => (2, &[]),
                     "moe_reduce_shared_gate_kernel" => (4, &[]),
+                    "router_top10_cuda" => (5, &[3, 4]),
+                    "silu_and_mul_strided_bf16" => (4, &[2, 3]),
+                    "moe_reduce_shared_gate_strided_bf16" => (6, &[4, 5]),
+                    "split_ba_bf16" | "split_hc_down_bf16" => (4, &[3]),
                     _ => (0, &[]),
                 };
                 let mut arguments = Vec::with_capacity(count);
@@ -2064,6 +2089,9 @@ pub(crate) mod mock {
                     shared_memory_bytes,
                     arguments,
                 };
+                state
+                    .launch_streams
+                    .push((record.name.clone(), stream as usize));
                 state.launches.push(record.clone());
                 state.stream_log.push(StreamOp::Launch {
                     stream: stream as usize,

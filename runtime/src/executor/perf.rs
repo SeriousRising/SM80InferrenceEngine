@@ -71,8 +71,10 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "marlin_nvfp4_m8_k128_n128_t256"
         | "marlin_nvfp4_m8_k64_n128_t128"
         | "marlin_nvfp4_m8_k128_n64_t128"
-        | "silu_and_mul" => "moe",
-        "router_top10" => "router",
+        | "silu_and_mul"
+        | "silu_and_mul_strided_bf16"
+        | "moe_reduce_shared_gate_strided_bf16" => "moe",
+        "router_top10" | "router_top10_cuda" => "router",
         "gdn_conv_history"
         | "causal_conv1d_update"
         | "gdn_unpack_qkv"
@@ -86,7 +88,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "gdn_prefill_warp"
         | "gdn_recurrent_warp"
         | "gdn_gated_rms_norm" => "gdn_conv_recurrent",
-        "w8a16_gemm" => "gdn_projection",
+        "w8a16_gemm" | "split_ba_bf16" => "gdn_projection",
         name if name.starts_with("marlin_dense_u8_") => "gdn_projection",
         "qsa_qk_norm_rope_cache"
         | "qsa_index_prep"
@@ -112,7 +114,8 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "hc_lowrank_silu"
         | "hc_down_epilogue"
         | "hc_gated_mix"
-        | "hc_gated_mix_chunks" => "hc",
+        | "hc_gated_mix_chunks"
+        | "split_hc_down_bf16" => "hc",
         "ple_gate" | "ple_short_conv" => "ple",
         "lm_argmax" | "lm_topk" => "final_head",
         _ => "other",
