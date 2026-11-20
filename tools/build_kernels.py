@@ -652,7 +652,8 @@ def qsa_decode_fast_kernel_specs() -> tuple[KernelSpec, KernelSpec, KernelSpec]:
 
 KERNEL_SETS = {"layer0": kernel_specs, "qsa": qsa_kernel_specs,
                "qsa-parallel": qsa_parallel_kernel_specs, "qsa_cuda": None,
-               "qsa_prefill_cuda": None, "marlin_moe": None, "marlin_moe_fast": None, "marlin_dense": None,
+               "qsa_prefill_cuda": None, "qsa_scores_cuda": None,
+               "marlin_moe": None, "marlin_moe_fast": None, "marlin_dense": None,
                "gdn_cuda": None, "router_cuda": None, "topk_cuda": None}
 
 
@@ -1053,6 +1054,10 @@ def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
         from tools.qsa_prefill_cuda import build_qsa_prefill_cuda
 
         return build_qsa_prefill_cuda(out)
+    if kernel_set == "qsa_scores_cuda":
+        from tools.qsa_scores_cuda import build_qsa_scores_cuda
+
+        return build_qsa_scores_cuda(out)
     if kernel_set == "gdn_cuda":
         from tools.gdn_cuda import build_gdn_cuda
 

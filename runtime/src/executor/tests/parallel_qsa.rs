@@ -1783,3 +1783,378 @@ fn qsa_prefill_fast_default_off_validation_and_prefill_dispatch() {
         load_range(&ctx, &package, &Directory(child_kernels), &sibling_opts).unwrap();
     assert!(sibling_exec.qsa_prefill_cuda.is_some());
 }
+
+#[test]
+fn qsa_scores_cuda_default_off_validation_dispatch_and_decode_invariance() {
+    let ctx = context();
+    let (directory, table, qsa_dir) = (kernels(), ple_directory(), opt_in_kernels());
+    let package = hybrid_package();
+    let scores_pack = Directory::new();
+    super::qsa_scores_cuda::write_mock_pack(&scores_pack.0);
+
+    // 1. Flag validation: --qsa-scores-cuda-kernels without --qsa-scores-cuda is rejected.
+    let bad_opts = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(65_536),
+        qsa_scores_cuda: false,
+        qsa_scores_cuda_kernels: Some(scores_pack.0.clone()),
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let err = load_range(&ctx, &package, &directory, &bad_opts)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("--qsa-scores-cuda")),
+        "{err}"
+    );
+
+    // 2. Default OFF leaves prefill on stock Triton scorer and loads no qsa_scores_cuda cubin.
+    let off_opts = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(65_536),
+        pipeline_payload: true,
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    assert!(!off_opts.qsa_scores_cuda);
+    let mut off_exec = load_range(&ctx, &package, &directory, &off_opts).unwrap();
+    assert!(off_exec.qsa_scores_cuda.is_none());
+    let off_footprint = off_exec.footprint.clone();
+    let req_off = off_exec.acquire().unwrap();
+    off_exec.initialize_fresh(req_off).unwrap();
+    off_exec.slots[req_off.slot_index()].position = 4096;
+    mock::clear_launches();
+    off_exec
+        .step_generation_prefill_timed(&[decode(req_off, 80)])
+        .unwrap();
+    let off_launches = mock::launches();
+    assert!(off_launches.iter().any(|l| matches!(
+        l.name.as_str(),
+        "qsa_index_scores_kernel"
+            | "qsa_prefill_scores4_round2_kernel"
+            | "qsa_index_scores_direct_kernel"
+    )));
+    assert!(off_launches.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_index_scores_m16_cuda" | "qsa_index_scores_m32_cuda"
+    )));
+
+    // 3. Opt-in ON with M=80: zero extra VRAM, intercepts prefill scorer with direct_pages=1
+    //    and direct_pages=0, and keeps decode invariant (never launches CUDA prefill scorer).
+    let on_opts = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(65_536),
+        pipeline_payload: true,
+        qsa_scores_cuda: true,
+        qsa_scores_cuda_kernels: Some(scores_pack.0.clone()),
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let mut exec = load_range(&ctx, &package, &directory, &on_opts).unwrap();
+    assert!(exec.qsa_scores_cuda.is_some());
+    assert_eq!(
+        exec.footprint, off_footprint,
+        "--qsa-scores-cuda must allocate zero extra VRAM"
+    );
+    let req = exec.acquire().unwrap();
+    exec.initialize_fresh(req).unwrap();
+    exec.slots[req.slot_index()].position = 4096;
+
+    // 3a. Prefill M=80 with contiguous pages (direct_pages = 1).
+    let max_pos_80 = 4096 + 80;
+    let vis_80 = super::qsa::visible_blocks(max_pos_80);
+    mock::clear_launches();
+    exec.step_generation_prefill_timed(&[decode(req, 80)])
+        .unwrap();
+    let launches_80 = mock::launches();
+    let score_80 = launches_80
+        .iter()
+        .find(|l| l.name == "qsa_index_scores_m16_cuda")
+        .expect("M=80 deep prefill must launch qsa_index_scores_m16_cuda");
+    assert_eq!(score_80.grid, [80u32.div_ceil(16), vis_80.div_ceil(64), 1]);
+    assert_eq!(score_80.block, [128, 1, 1]);
+    assert_eq!(score_80.shared_memory_bytes, 0);
+    assert_eq!(score_80.arguments[3], (65_536 / PAGE) as u64);
+    assert_eq!(score_80.arguments[7], (65_536 / COMPRESS_RATIO) as u64);
+    assert_eq!(score_80.arguments[8], 80);
+    assert_eq!(score_80.arguments[9], 1); // direct_pages == 1
+    assert!(launches_80.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_index_scores_kernel"
+            | "qsa_prefill_scores4_round2_kernel"
+            | "qsa_index_scores_direct_kernel"
+    )));
+
+    // 3b. Prefill M=80 with non-contiguous pages (direct_pages = 0) via launch_qsa.
+    exec.step_kind.set(StepKind::GenerationPrefill);
+    let noncontig_80 = StagedStep {
+        tokens: 80,
+        qsa_contiguous_full80: false,
+        qsa_contiguous_pages: false,
+        qsa_uniform_five: false,
+    };
+    mock::clear_launches();
+    exec.launch_qsa(3, 3, noncontig_80, 1).unwrap();
+    exec.step_kind.set(StepKind::Reference);
+    let launches_80_dp0 = mock::launches();
+    let score_80_dp0 = launches_80_dp0
+        .iter()
+        .find(|l| l.name == "qsa_index_scores_m16_cuda")
+        .expect("M=80 direct_pages=0 prefill must launch qsa_index_scores_m16_cuda");
+    assert_eq!(score_80_dp0.grid, [5, vis_80.div_ceil(64), 1]);
+    assert_eq!(score_80_dp0.arguments[8], 80);
+    assert_eq!(score_80_dp0.arguments[9], 0); // direct_pages == 0
+
+    exec.commit(req, 79).unwrap();
+
+    // 3c. Decode step (M=5) stays on Triton decode scorer, never invoking qsa_index_scores_m16_cuda.
+    mock::clear_launches();
+    exec.step(&[decode(req, 5)]).unwrap();
+    let decode_launches = mock::launches();
+    assert!(decode_launches.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_index_scores_m16_cuda" | "qsa_index_scores_m32_cuda"
+    )));
+    assert!(
+        decode_launches
+            .iter()
+            .any(|l| l.name == "qsa_index_scores_kernel")
+    );
+    exec.commit(req, 4).unwrap();
+    mock::clear_launches();
+    exec.step_generation_timed(&[decode(req, 5)]).unwrap();
+    let gen_decode_launches = mock::launches();
+    assert!(gen_decode_launches.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_index_scores_m16_cuda" | "qsa_index_scores_m32_cuda"
+    )));
+    assert!(
+        gen_decode_launches
+            .iter()
+            .any(|l| l.name == "qsa_index_scores_kernel")
+    );
+
+    // 4. Large prefill chunk M=256 (max_step_tokens = Some(256)) with direct_pages=1 and 0.
+    let opts_256 = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(65_536),
+        pipeline_payload: true,
+        max_step_tokens: Some(256),
+        qsa_scores_cuda: true,
+        qsa_scores_cuda_kernels: Some(scores_pack.0.clone()),
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let mut exec_256 = load_range(&ctx, &package, &directory, &opts_256).unwrap();
+    let req_256 = exec_256.acquire().unwrap();
+    exec_256.initialize_fresh(req_256).unwrap();
+    exec_256.slots[req_256.slot_index()].position = 4096;
+    let max_pos_256 = 4096 + 256;
+    let vis_256 = super::qsa::visible_blocks(max_pos_256);
+
+    mock::clear_launches();
+    exec_256
+        .step_generation_prefill_timed(&[decode(req_256, 256)])
+        .unwrap();
+    let launches_256 = mock::launches();
+    let score_256 = launches_256
+        .iter()
+        .find(|l| l.name == "qsa_index_scores_m16_cuda")
+        .expect("M=256 deep prefill must launch qsa_index_scores_m16_cuda");
+    assert_eq!(
+        score_256.grid,
+        [256u32.div_ceil(16), vis_256.div_ceil(64), 1]
+    );
+    assert_eq!(score_256.block, [128, 1, 1]);
+    assert_eq!(score_256.arguments[8], 256);
+    assert_eq!(score_256.arguments[9], 1); // direct_pages == 1
+
+    exec_256.step_kind.set(StepKind::GenerationPrefill);
+    let noncontig_256 = StagedStep {
+        tokens: 256,
+        qsa_contiguous_full80: false,
+        qsa_contiguous_pages: false,
+        qsa_uniform_five: false,
+    };
+    mock::clear_launches();
+    exec_256.launch_qsa(3, 3, noncontig_256, 1).unwrap();
+    exec_256.step_kind.set(StepKind::Reference);
+    let score_256_dp0 = mock::launches()
+        .into_iter()
+        .find(|l| l.name == "qsa_index_scores_m16_cuda")
+        .expect("M=256 direct_pages=0 prefill must launch qsa_index_scores_m16_cuda");
+    assert_eq!(score_256_dp0.grid, [16, vis_256.div_ceil(64), 1]);
+    assert_eq!(score_256_dp0.arguments[8], 256);
+    assert_eq!(score_256_dp0.arguments[9], 0); // direct_pages == 0
+
+    // 5. GDN-only range does not load qsa_scores_cuda (zero overhead, no pack required).
+    let gdn_only_opts = ExecutorOptions {
+        layers: Some((0, 0)),
+        qsa_scores_cuda: true,
+        qsa_scores_cuda_kernels: Some(PathBuf::from("/nonexistent/qsa_scores_cuda")),
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let gdn_exec = load_range(&ctx, &package, &directory, &gdn_only_opts).unwrap();
+    assert!(gdn_exec.qsa_scores_cuda.is_none());
+
+    // 6. Sibling directory discovery (`DIR/../qsa_scores_cuda`) when path is omitted.
+    let parent = Directory::new();
+    let child_kernels = parent.0.join("layer0");
+    std::fs::create_dir_all(&child_kernels).unwrap();
+    for entry in std::fs::read_dir(&directory.0).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), child_kernels.join(entry.file_name())).unwrap();
+    }
+    super::qsa_scores_cuda::write_mock_pack(&parent.0.join("qsa_scores_cuda"));
+    let sibling_opts = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(65_536),
+        qsa_scores_cuda: true,
+        qsa_scores_cuda_kernels: None,
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let sibling_exec =
+        load_range(&ctx, &package, &Directory(child_kernels), &sibling_opts).unwrap();
+    assert!(sibling_exec.qsa_scores_cuda.is_some());
+}
+
+#[test]
+fn qsa_scores_cuda_with_decode_fast_and_full80_pack_keeps_graphed_decode_fast_unaffected() {
+    let ctx = context();
+    let (directory, table, qsa_dir) = (kernels(), ple_directory(), opt_in_kernels());
+    decode_fast_pack(&qsa_dir);
+    full80_pack(&qsa_dir, false);
+    let package = hybrid_package();
+    let scores_pack = Directory::new();
+    super::qsa_scores_cuda::write_mock_pack(&scores_pack.0);
+
+    let options = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(65_536),
+        pipeline_payload: true,
+        cuda_graph: true,
+        qsa_decode_fast: true,
+        qsa_scores_cuda: true,
+        qsa_scores_cuda_kernels: Some(scores_pack.0.clone()),
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let mut exec = load_range(&ctx, &package, &directory, &options).unwrap();
+    let req = exec.acquire().unwrap();
+    exec.initialize_fresh(req).unwrap();
+    exec.slots[req.slot_index()].position = 4096;
+
+    // 1. M=80 prefill (otherwise eligible for qsa_index_scores_full80 and qsa_index_scores_direct):
+    //    must dispatch qsa_index_scores_m16_cuda only.
+    let vis_80 = super::qsa::visible_blocks(4096 + 80);
+    mock::clear_launches();
+    let (_, timing_80) = exec
+        .step_generation_prefill_timed(&[decode(req, 80)])
+        .unwrap();
+    assert!(!timing_80.graph.replay);
+    let prefill_80 = mock::launches();
+    let score_80 = prefill_80
+        .iter()
+        .find(|l| l.name == "qsa_index_scores_m16_cuda")
+        .expect("M=80 prefill must launch qsa_index_scores_m16_cuda");
+    assert_eq!(score_80.grid, [80u32.div_ceil(16), vis_80.div_ceil(64), 1]);
+    assert_eq!(score_80.arguments[8], 80);
+    assert_eq!(score_80.arguments[9], 1);
+    assert!(prefill_80.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_prefill_scores4_round2_kernel"
+            | "qsa_index_scores_direct_kernel"
+            | "qsa_decode_scores5_direct_kernel"
+            | "qsa_index_scores_kernel"
+    )));
+    exec.commit(req, 79).unwrap();
+
+    // 2. M=32 prefill (otherwise eligible for qsa_index_scores_direct under --qsa-decode-fast):
+    //    must also dispatch qsa_index_scores_m16_cuda.
+    let vis_32 = super::qsa::visible_blocks(4096 + 80 + 32);
+    mock::clear_launches();
+    exec.step_generation_prefill_timed(&[decode(req, 32)])
+        .unwrap();
+    let prefill_32 = mock::launches();
+    let score_32 = prefill_32
+        .iter()
+        .find(|l| l.name == "qsa_index_scores_m16_cuda")
+        .expect("M=32 prefill must launch qsa_index_scores_m16_cuda");
+    assert_eq!(score_32.grid, [32u32.div_ceil(16), vis_32.div_ceil(64), 1]);
+    assert_eq!(score_32.arguments[8], 32);
+    assert_eq!(score_32.arguments[9], 1);
+    assert!(prefill_32.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_prefill_scores4_round2_kernel"
+            | "qsa_index_scores_direct_kernel"
+            | "qsa_decode_scores5_direct_kernel"
+            | "qsa_index_scores_kernel"
+    )));
+    exec.commit(req, 31).unwrap();
+
+    // 3. Graphed 1x5 decode: captures and replays decode-fast packed-5 direct scorer and
+    //    direct split-K attention unaffected, never dispatching CUDA prefill scorer.
+    mock::clear_launches();
+    mock::clear_calls();
+    mock::clear_graph_launches();
+    let (_, cap5_timing) = exec.step_generation_timed(&[decode(req, 5)]).unwrap();
+    assert!(!cap5_timing.graph.replay);
+    let captured_5 = mock::captured_launches();
+    assert!(
+        captured_5
+            .iter()
+            .any(|l| { l.name == "qsa_decode_scores5_direct_kernel" && l.grid == [1, 64, 1] })
+    );
+    assert!(
+        captured_5
+            .iter()
+            .any(|l| { l.name == "qsa_attention_split_direct_kernel" && l.grid == [5, 2, 13] })
+    );
+    assert!(captured_5.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_index_scores_m16_cuda"
+            | "qsa_index_scores_m32_cuda"
+            | "qsa_prefill_scores4_round2_kernel"
+            | "qsa_index_scores_kernel"
+    )));
+    exec.commit(req, 4).unwrap();
+
+    mock::clear_launches();
+    mock::clear_calls();
+    mock::clear_graph_launches();
+    let (_, rep5_timing) = exec.step_generation_timed(&[decode(req, 5)]).unwrap();
+    assert!(rep5_timing.graph.replay);
+    assert_eq!(mock::graph_launch_count(), 1);
+    assert!(mock::calls().contains(&Operation::GraphLaunch));
+    assert!(mock::launches().iter().all(|l| !l.name.starts_with("qsa_")));
+    exec.commit(req, 4).unwrap();
+
+    // 4. Graphed 1x1 decode: captures and replays single-row direct scorer unaffected.
+    mock::clear_launches();
+    mock::clear_calls();
+    mock::clear_graph_launches();
+    let (_, cap1_timing) = exec.step_generation_timed(&[decode(req, 1)]).unwrap();
+    assert!(!cap1_timing.graph.replay);
+    let captured_1 = mock::captured_launches();
+    assert!(
+        captured_1
+            .iter()
+            .any(|l| { l.name == "qsa_index_scores_direct_kernel" && l.grid == [1, 64, 1] })
+    );
+    assert!(captured_1.iter().any(|l| {
+        l.name == "qsa_attention_split_direct_kernel" && l.grid[0] == 1 && l.grid[1] == 2
+    }));
+    assert!(captured_1.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_index_scores_m16_cuda"
+            | "qsa_index_scores_m32_cuda"
+            | "qsa_prefill_scores4_round2_kernel"
+            | "qsa_index_scores_kernel"
+    )));
+    exec.commit(req, 0).unwrap();
+
+    mock::clear_launches();
+    mock::clear_calls();
+    mock::clear_graph_launches();
+    let (_, rep1_timing) = exec.step_generation_timed(&[decode(req, 1)]).unwrap();
+    assert!(rep1_timing.graph.replay);
+    assert_eq!(mock::graph_launch_count(), 1);
+    assert!(mock::calls().contains(&Operation::GraphLaunch));
+    assert!(mock::launches().iter().all(|l| !l.name.starts_with("qsa_")));
+}

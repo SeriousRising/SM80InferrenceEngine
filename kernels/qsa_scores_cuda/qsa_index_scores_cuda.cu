@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: Apache-2.0
+// Raw SM80 CUDA BF16 Tensor-Core tiled QSA index score kernels (Unit P25).
+//
+// Two entry points in one SM80 cubin (`qsa_index_scores_cuda.cubin`):
+//   - qsa_index_scores_m16_cuda: BLOCK_M = 16 query rows (64 query-head cols)
+//     x BLOCK_N = 64 compressed key blocks, grid = (cdiv(M, 16), cdiv(N, 64), 1),
+//     block = (128, 1, 1) (4 warps). Static smem = 17,040 B (< 17 KiB).
+//   - qsa_index_scores_m32_cuda: BLOCK_M = 32 query rows (128 query-head cols)
+//     x BLOCK_N = 64 compressed key blocks, grid = (cdiv(M, 32), cdiv(N, 64), 1),
+//     block = (128, 1, 1) (4 warps). Static smem = 25,360 B (< 25 KiB).
+//
+// Fixed QSA indexer geometry (matching runtime/src/executor/qsa.rs:12-20 and
+// tools/build_kernels.py:536):
+//   INDEX_HEADS = 4, D = 128, RATIO = 4, PAGE = 64, CPAGE = PAGE / RATIO = 16,
+//   BLOCK_N = 64.
+//
+// Mathematical contract:
+//   For each row in 0..num_tokens and block in 0..visible(row), where
+//   visible(row) = (positions[row] + 1) / 4 (0 if positions[row] < 0):
+//     scores[row, block] =
+//       ((relu(dot(k[block], q[row, 0])) + relu(dot(k[block], q[row, 1])))
+//      + (relu(dot(k[block], q[row, 2])) + relu(dot(k[block], q[row, 3]))))
+//   with FP32 accumulation of BF16 x BF16 over D = 128 in exact k = 0..112
+//   m16n8k16 order. Entries with block >= visible(row) are never written.
+//
+// SM80 design highlights:
+//   - 100% Tensor-Core utilization (0% head padding): 4 warps own 16 key rows
+//     each (64 total), multiplied against 64 (m16) or 128 (m32) query-head cols
+//     using `ldmatrix.sync.aligned.m8n8.x4.shared.b16` and
+//     `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`.
+//   - 2-stage `cp.async.cg.shared.global` pipeline over 4 K-slices of BK = 32
+//     BF16 (64 B/row) with hardware zero-fill (`src_size = valid ? 16 : 0`) and
+//     XOR-swizzled shared memory (`swiz_c = c ^ ((row >> 1) & 3)`) giving 0 bank
+//     conflicts on both cp.async writes and ldmatrix.x4 reads.
+//   - Exact pairwise head reduction ((h0 + h1) + (h2 + h3)) in 1 warp shuffle
+//     (`__shfl_xor_sync(0xffffffffu, p, 1)`) per m16n8k16 output fragment.
+//   - Coalesced 128-byte FP32 global output stores via shared transpose buffer
+//     `out[BLOCK_M][72]` (stride 72 = 64 + 8 -> 0 bank conflicts on scatter and
+//     coalesced read), aliased in a POD union with the stage buffers.
+//   - Request-boundary safe for both singleton and arbitrary varlen batched
+//     prefill (fast single-request path + exact per-request sub-range loop),
+//     supporting both direct_pages=1 contiguous and direct_pages=0 paged tables.
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+namespace {
+
+constexpr int INDEX_HEADS = 4;
+constexpr int D = 128;
+constexpr int RATIO = 4;
+constexpr int PAGE = 64;
+constexpr int CPAGE = PAGE / RATIO;  // 16 compressed blocks per KV page
+constexpr int BLOCK_N = 64;
+constexpr int BK = 32;               // 32 BF16 = 64 B = 4 x 16B chunks per K-slice
+constexpr int K_SLICES = D / BK;     // 4
+constexpr int NUM_WARPS = 4;
+constexpr int BLOCK_THREADS = NUM_WARPS * 32;  // 128
+constexpr int OUT_STRIDE = BLOCK_N + 8;        // 72 floats: 0 bank conflicts on write & read
+
+__device__ __forceinline__ int imin(int a, int b) {
+    return a < b ? a : b;
+}
+
+__device__ __forceinline__ int imax(int a, int b) {
+    return a > b ? a : b;
+}
+
+__device__ __forceinline__ uint32_t smem_u32(const void* ptr) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ void cp_async_cg_16_zfill(
+    uint32_t dst_smem,
+    const void* src_gmem,
+    bool valid
+) {
+    const int src_size = valid ? 16 : 0;
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+        :: "r"(dst_smem), "l"(src_gmem), "r"(src_size)
+        : "memory"
+    );
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+
+__device__ __forceinline__ void ldmatrix_x4(
+    uint32_t& r0,
+    uint32_t& r1,
+    uint32_t& r2,
+    uint32_t& r3,
+    uint32_t smem_addr
+) {
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(smem_addr)
+        : "memory"
+    );
+}
+
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float (&d)[4],
+    const uint32_t (&a)[4],
+    uint32_t b0,
+    uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1)
+    );
+}
+
+template <int BLOCK_M>
+__device__ __forceinline__ void qsa_index_scores_tiled_impl(
+    const __nv_bfloat16* __restrict__ index_q_ptr,
+    const __nv_bfloat16* __restrict__ compressed_ptr,
+    const int32_t* __restrict__ page_table_ptr,
+    int32_t page_table_stride,
+    const int32_t* __restrict__ positions_ptr,
+    const int32_t* __restrict__ token_request_ptr,
+    float* __restrict__ scores_ptr,
+    int32_t scores_stride,
+    int32_t num_tokens,
+    int32_t direct_pages
+) {
+    static_assert(BLOCK_M == 16 || BLOCK_M == 32, "BLOCK_M must be 16 or 32");
+    constexpr int Q_ROWS = BLOCK_M * INDEX_HEADS;   // 64 (m16) or 128 (m32)
+    constexpr int N_TILES = Q_ROWS / 8;             // 8 (m16) or 16 (m32)
+    constexpr int Q_ITERS = (Q_ROWS * 4) / BLOCK_THREADS;  // 2 (m16) or 4 (m32)
+    constexpr int ROWS_PER_WARP = BLOCK_M / NUM_WARPS;     // 4 (m16) or 8 (m32)
+
+    const int m_tile = static_cast<int>(blockIdx.x);
+    const int n_tile = static_cast<int>(blockIdx.y);
+    const int first_row = m_tile * BLOCK_M;
+    if (first_row >= num_tokens) {
+        return;
+    }
+
+    const int tile_rows = imin(BLOCK_M, static_cast<int>(num_tokens) - first_row);
+    const int block_base = n_tile * BLOCK_N;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g_id = lane >> 2;
+    const int tid_g = lane & 3;
+    const int ld_mat = lane >> 3;
+    const int ld_row = lane & 7;
+
+    // POD uint16_t storage avoids any non-trivial __nv_bfloat16 constructor inside union.
+    struct alignas(16) StageBuffers {
+        alignas(16) uint16_t k[2][BLOCK_N][BK];
+        alignas(16) uint16_t q[2][Q_ROWS][BK];
+    };
+    union alignas(16) SharedStorage {
+        StageBuffers stage;
+        alignas(16) float out[BLOCK_M][OUT_STRIDE];
+    };
+
+    __shared__ alignas(16) SharedStorage smem;
+    __shared__ alignas(16) int64_t s_phys_cblock[BLOCK_N];
+    __shared__ alignas(16) int32_t s_vis[BLOCK_M];
+    __shared__ alignas(16) int32_t s_req[BLOCK_M];
+    __shared__ alignas(16) int32_t s_tile_meta[4];  // [0]=max_visible, [1]=uniform_req
+
+    // Warp 0 loads per-row positions & request IDs and computes tile-wide max_visible
+    // and single-request uniformity in 1 warp reduction.
+    if (warp == 0) {
+        int32_t vis = 0;
+        int32_t req = -1;
+        if (lane < tile_rows) {
+            const int32_t pos = positions_ptr[first_row + lane];
+            vis = (pos >= 0) ? ((pos + 1) / RATIO) : 0;
+            req = token_request_ptr[first_row + lane];
+        }
+        if (lane < BLOCK_M) {
+            s_vis[lane] = vis;
+            s_req[lane] = req;
+        }
+        const int32_t req0 = __shfl_sync(0xffffffffu, req, 0);
+        const bool row_same = (lane >= tile_rows) || (req == req0);
+        const bool all_same = (__ballot_sync(0xffffffffu, !row_same) == 0u);
+        int32_t max_vis = vis;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            max_vis = imax(max_vis, __shfl_xor_sync(0xffffffffu, max_vis, off));
+        }
+        if (lane == 0) {
+            s_tile_meta[0] = max_vis;
+            s_tile_meta[1] = all_same ? 1 : 0;
+        }
+    }
+    __syncthreads();
+
+    const int32_t tile_max_visible = s_tile_meta[0];
+    if (block_base >= tile_max_visible) {
+        return;
+    }
+    const bool uniform_req = (s_tile_meta[1] != 0);
+
+    // Unified sub-range loop: executes once on the 99.9% uniform-request fast path,
+    // and iterates per contiguous same-request sub-range on mixed-request boundaries.
+    // All loop control variables (sub_start, sub_end, req, sub_max_vis) are read from
+    // shared memory identically by every thread, keeping every __syncthreads() uniform.
+    int sub_start = 0;
+    while (sub_start < tile_rows) {
+        int sub_end = tile_rows;
+        int32_t req = s_req[sub_start];
+        int32_t sub_max_vis = tile_max_visible;
+
+        if (!uniform_req) {
+            sub_end = sub_start + 1;
+            sub_max_vis = s_vis[sub_start];
+            while (sub_end < tile_rows && s_req[sub_end] == req) {
+                sub_max_vis = imax(sub_max_vis, s_vis[sub_end]);
+                ++sub_end;
+            }
+            if (block_base >= sub_max_vis) {
+                sub_start = sub_end;
+                continue;
+            }
+        }
+
+        const int64_t req_page_base =
+            static_cast<int64_t>(req) * static_cast<int64_t>(page_table_stride);
+        const int64_t first_cblock =
+            direct_pages ? (static_cast<int64_t>(page_table_ptr[req_page_base]) * CPAGE) : 0;
+
+        if (!direct_pages) {
+            if (tid < BLOCK_N) {
+                const int block = block_base + tid;
+                int64_t phys = -1;
+                if (block < sub_max_vis) {
+                    const int32_t page = page_table_ptr[req_page_base + (block / CPAGE)];
+                    phys = static_cast<int64_t>(page) * CPAGE + (block % CPAGE);
+                }
+                s_phys_cblock[tid] = phys;
+            }
+            __syncthreads();
+        }
+
+        auto issue_slice_async = [&](int ks, int stage) {
+            const int k_dim_base = ks * BK;
+
+            // Load keys[64, 32] BF16 (256 x 16B = 2 iterations of 128 threads).
+            #pragma unroll
+            for (int iter = 0; iter < 2; ++iter) {
+                const int idx = iter * BLOCK_THREADS + tid;
+                const int k_row = idx >> 2;
+                const int c = idx & 3;
+                const int swiz_c = c ^ ((k_row >> 1) & 3);
+                const int block = block_base + k_row;
+                const int64_t phys = direct_pages
+                    ? ((block < sub_max_vis) ? (first_cblock + static_cast<int64_t>(block)) : -1)
+                    : s_phys_cblock[k_row];
+                const bool valid = (phys >= 0);
+                const int64_t safe_phys = valid ? phys : 0;
+                const __nv_bfloat16* src =
+                    compressed_ptr + safe_phys * D + k_dim_base + c * 8;
+                const uint32_t dst = smem_u32(&smem.stage.k[stage][k_row][swiz_c * 8]);
+                cp_async_cg_16_zfill(dst, src, valid);
+            }
+
+            // Load queries[BLOCK_M * 4, 32] BF16 (Q_ITERS iterations of 128 threads).
+            #pragma unroll
+            for (int iter = 0; iter < Q_ITERS; ++iter) {
+                const int idx = iter * BLOCK_THREADS + tid;
+                const int q_local = idx >> 2;
+                const int c = idx & 3;
+                const int swiz_c = c ^ ((q_local >> 1) & 3);
+                const int m_local = q_local >> 2;
+                const int head = q_local & 3;
+                const bool valid = (m_local >= sub_start) && (m_local < sub_end);
+                const int64_t safe_q_row = valid
+                    ? (static_cast<int64_t>(first_row + m_local) * INDEX_HEADS + head)
+                    : 0;
+                const __nv_bfloat16* src =
+                    index_q_ptr + safe_q_row * D + k_dim_base + c * 8;
+                const uint32_t dst = smem_u32(&smem.stage.q[stage][q_local][swiz_c * 8]);
+                cp_async_cg_16_zfill(dst, src, valid);
+            }
+
+            cp_async_commit();
+        };
+
+        float acc[N_TILES][4];
+        #pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            acc[nt][0] = 0.0f;
+            acc[nt][1] = 0.0f;
+            acc[nt][2] = 0.0f;
+            acc[nt][3] = 0.0f;
+        }
+
+        // Prologue: prefetch K-slice 0 into stage 0.
+        issue_slice_async(0, 0);
+
+        #pragma unroll
+        for (int ks = 0; ks < K_SLICES; ++ks) {
+            const int cur = ks & 1;
+            const int nxt = cur ^ 1;
+
+            if (ks + 1 < K_SLICES) {
+                issue_slice_async(ks + 1, nxt);
+                cp_async_wait<1>();
+            } else {
+                cp_async_wait<0>();
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (int kt = 0; kt < 2; ++kt) {
+                const int k_chunk_base = kt * 2;
+
+                // Load A[16, 16] for this warp's 16 key rows via ldmatrix.x4.
+                const int a_row = warp * 16 + (ld_mat & 1) * 8 + ld_row;
+                const int a_c = k_chunk_base + (ld_mat >> 1);
+                const int a_swiz = a_c ^ ((a_row >> 1) & 3);
+                uint32_t a_frag[4];
+                ldmatrix_x4(
+                    a_frag[0], a_frag[1], a_frag[2], a_frag[3],
+                    smem_u32(&smem.stage.k[cur][a_row][a_swiz * 8])
+                );
+
+                // Load pairs of B[8, 16] tiles via ldmatrix.x4 and accumulate MMA.
+                #pragma unroll
+                for (int np = 0; np < N_TILES / 2; ++np) {
+                    const int b_row = np * 16 + (ld_mat >> 1) * 8 + ld_row;
+                    const int b_c = k_chunk_base + (ld_mat & 1);
+                    const int b_swiz = b_c ^ ((b_row >> 1) & 3);
+                    uint32_t b0_0, b1_0, b0_1, b1_1;
+                    ldmatrix_x4(
+                        b0_0, b1_0, b0_1, b1_1,
+                        smem_u32(&smem.stage.q[cur][b_row][b_swiz * 8])
+                    );
+                    mma_m16n8k16_bf16(acc[np * 2 + 0], a_frag, b0_0, b1_0);
+                    mma_m16n8k16_bf16(acc[np * 2 + 1], a_frag, b0_1, b1_1);
+                }
+            }
+
+            // Ensure all warps finish reading stage `cur` before ks + 2 overwrites it.
+            if (ks + 2 < K_SLICES) {
+                __syncthreads();
+            }
+        }
+
+        // Wait for all warps to finish reading smem.stage before aliasing smem.out.
+        __syncthreads();
+
+        // Exact pairwise head reduction ((relu(h0) + relu(h1)) + (relu(h2) + relu(h3)))
+        // staged into bank-conflict-free transpose tile smem.out[BLOCK_M][72].
+        const int key_r0 = warp * 16 + g_id;
+        const int key_r1 = key_r0 + 8;
+        const int q_half = tid_g >> 1;
+        const bool is_head_leader = ((tid_g & 1) == 0);
+
+        #pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            const float p0 = fmaxf(acc[nt][0], 0.0f) + fmaxf(acc[nt][1], 0.0f);
+            const float s0 = p0 + __shfl_xor_sync(0xffffffffu, p0, 1);
+            const float p1 = fmaxf(acc[nt][2], 0.0f) + fmaxf(acc[nt][3], 0.0f);
+            const float s1 = p1 + __shfl_xor_sync(0xffffffffu, p1, 1);
+            if (is_head_leader) {
+                const int m_local = nt * 2 + q_half;
+                smem.out[m_local][key_r0] = s0;
+                smem.out[m_local][key_r1] = s1;
+            }
+        }
+        __syncthreads();
+
+        // Coalesced 128-byte FP32 global output stores (32 lanes x 2 phases = 64 blocks).
+        #pragma unroll
+        for (int ri = 0; ri < ROWS_PER_WARP; ++ri) {
+            const int m_local = warp * ROWS_PER_WARP + ri;
+            if (m_local >= sub_start && m_local < sub_end) {
+                const int32_t vis = s_vis[m_local];
+                const int64_t out_row_base =
+                    static_cast<int64_t>(first_row + m_local) * static_cast<int64_t>(scores_stride);
+                const int b0 = block_base + lane;
+                const int b1 = b0 + 32;
+                if (b0 < vis) {
+                    scores_ptr[out_row_base + b0] = smem.out[m_local][lane];
+                }
+                if (b1 < vis) {
+                    scores_ptr[out_row_base + b1] = smem.out[m_local][lane + 32];
+                }
+            }
+        }
+
+        sub_start = sub_end;
+        if (sub_start < tile_rows) {
+            // Drain smem.out reads before the next mixed-request sub-range writes smem.stage.
+            __syncthreads();
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(128, 4) qsa_index_scores_m16_cuda(
+    const __nv_bfloat16* __restrict__ index_q_ptr,
+    const __nv_bfloat16* __restrict__ compressed_ptr,
+    const int32_t* __restrict__ page_table_ptr,
+    int32_t page_table_stride,
+    const int32_t* __restrict__ positions_ptr,
+    const int32_t* __restrict__ token_request_ptr,
+    float* __restrict__ scores_ptr,
+    int32_t scores_stride,
+    int32_t num_tokens,
+    int32_t direct_pages
+) {
+    qsa_index_scores_tiled_impl<16>(
+        index_q_ptr,
+        compressed_ptr,
+        page_table_ptr,
+        page_table_stride,
+        positions_ptr,
+        token_request_ptr,
+        scores_ptr,
+        scores_stride,
+        num_tokens,
+        direct_pages
+    );
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) qsa_index_scores_m32_cuda(
+    const __nv_bfloat16* __restrict__ index_q_ptr,
+    const __nv_bfloat16* __restrict__ compressed_ptr,
+    const int32_t* __restrict__ page_table_ptr,
+    int32_t page_table_stride,
+    const int32_t* __restrict__ positions_ptr,
+    const int32_t* __restrict__ token_request_ptr,
+    float* __restrict__ scores_ptr,
+    int32_t scores_stride,
+    int32_t num_tokens,
+    int32_t direct_pages
+) {
+    qsa_index_scores_tiled_impl<32>(
+        index_q_ptr,
+        compressed_ptr,
+        page_table_ptr,
+        page_table_stride,
+        positions_ptr,
+        token_request_ptr,
+        scores_ptr,
+        scores_stride,
+        num_tokens,
+        direct_pages
+    );
+}

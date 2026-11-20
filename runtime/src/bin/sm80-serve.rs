@@ -1146,4 +1146,34 @@ mod tests {
             Some(std::path::PathBuf::from("in.json"))
         );
     }
+
+    #[test]
+    fn qsa_scores_cuda_flags_default_off_and_validate() {
+        let default = parse(&["--mock-engine"]).unwrap().unwrap();
+        assert!(!default.engine.options.qsa_scores_cuda);
+        assert!(default.engine.options.qsa_scores_cuda_kernels.is_none());
+
+        let err = parse(&[
+            "--mock-engine",
+            "--qsa-scores-cuda-kernels",
+            "qsa_scores_cuda",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("--qsa-scores-cuda"), "{err}");
+
+        let enabled = parse(&[
+            "--mock-engine",
+            "--qsa-scores-cuda",
+            "--qsa-scores-cuda-kernels",
+            "qsa_scores_cuda",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(enabled.engine.options.qsa_scores_cuda);
+        assert_eq!(
+            enabled.engine.options.qsa_scores_cuda_kernels,
+            Some(std::path::PathBuf::from("qsa_scores_cuda"))
+        );
+    }
 }

@@ -173,6 +173,7 @@ pub const ENGINE_USAGE: &str = "\
  --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --qsa-prefill-fast           Unit P14 opt-in raw SM80 CUDA Tensor-Core QSA prefill attention (--qsa-prefill-cuda-kernels DIR)\n\
+ --qsa-scores-cuda            Unit P25 opt-in raw SM80 CUDA BF16 Tensor-Core tiled QSA prefill index scorer (--qsa-scores-cuda-kernels DIR)\n\
  --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)\n\
  --fast-pipeline-stage        fused PLE gather+dequant, zero-waste H2D staging, overlapped rank-0 host staging, parallel rank-0 commit, and persistent device-1 worker (opt-in; bit-exact)\n\
  --moe-zero-copy-overlap      zero-copy strided splits, 1-warp CUDA router, and secondary-stream shared-expert overlap (opt-in)\n\
@@ -195,6 +196,7 @@ impl EngineConfig {
             "--qsa-decode-fast" => self.options.qsa_decode_fast = true,
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
             "--qsa-prefill-fast" => self.options.qsa_prefill_fast = true,
+            "--qsa-scores-cuda" => self.options.qsa_scores_cuda = true,
             "--shared-int8" => self.options.shared_int8 = true,
             "--fast-pipeline-stage" => self.options.fast_pipeline_stage = true,
             "--moe-zero-copy-overlap" => self.options.moe_zero_copy_overlap = true,
@@ -248,6 +250,7 @@ impl EngineConfig {
             | "--qsa-kernels"
             | "--qsa-cuda-kernels"
             | "--qsa-prefill-cuda-kernels"
+            | "--qsa-scores-cuda-kernels"
             | "--max-context"
             | "--slots" => {
                 let value = args
@@ -419,6 +422,9 @@ impl EngineConfig {
             "--qsa-prefill-cuda-kernels" => {
                 self.options.qsa_prefill_cuda_kernels = Some(PathBuf::from(value))
             }
+            "--qsa-scores-cuda-kernels" => {
+                self.options.qsa_scores_cuda_kernels = Some(PathBuf::from(value))
+            }
             "--max-context" => {
                 self.options.max_context = Some(
                     value
@@ -500,6 +506,9 @@ impl EngineConfig {
         }
         if !self.options.qsa_prefill_fast && self.options.qsa_prefill_cuda_kernels.is_some() {
             return Err("--qsa-prefill-cuda-kernels requires --qsa-prefill-fast".to_owned());
+        }
+        if !self.options.qsa_scores_cuda && self.options.qsa_scores_cuda_kernels.is_some() {
+            return Err("--qsa-scores-cuda-kernels requires --qsa-scores-cuda".to_owned());
         }
         if self.options.gdn_kernels != GdnKernels::CudaWarp
             && self.options.gdn_cuda_kernels.is_some()
@@ -6552,6 +6561,30 @@ mod tests {
         assert_eq!(
             p14.options.qsa_prefill_cuda_kernels,
             Some(PathBuf::from("qsa_prefill_cuda"))
+        );
+
+        // Unit P25: default off, opt-in flag + optional qsa-scores-cuda-kernels dir.
+        assert!(!EngineConfig::default().options.qsa_scores_cuda);
+        assert!(
+            EngineConfig::default()
+                .options
+                .qsa_scores_cuda_kernels
+                .is_none()
+        );
+        let mut p25 = EngineConfig::default();
+        let mut p25_args = ["--qsa-scores-cuda-kernels", "qsa_scores_cuda"]
+            .into_iter()
+            .map(str::to_owned);
+        let flag = p25_args.next().unwrap();
+        assert!(p25.apply(&flag, &mut p25_args).unwrap());
+        assert!(p25.finish().is_err());
+        let mut p25_flag = std::iter::empty();
+        assert!(p25.apply("--qsa-scores-cuda", &mut p25_flag).unwrap());
+        p25.finish().unwrap();
+        assert!(p25.options.qsa_scores_cuda);
+        assert_eq!(
+            p25.options.qsa_scores_cuda_kernels,
+            Some(PathBuf::from("qsa_scores_cuda"))
         );
     }
 
