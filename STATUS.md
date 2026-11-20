@@ -1,5 +1,21 @@
 # Project status
 
+## November 19 Unit P8: overlapped mixed prefill+decode turns & A/B group rebalancing (`--overlap-mixed-turns`, `--rebalance-groups`)
+
+Added two opt-in scheduling/pipeline optimizations (both default OFF):
+- `--overlap-mixed-turns`: overlaps GPU 1 finish of a prefill turn with GPU 0 stage of an MTP verify turn (and vice versa) via `BatchedGenerator::verify_stage_overlapped_with_prefill_finish` and `prefill_stage_overlapped_with_verify_finish`, and fixes shared-prefix cache eviction under `--batched-prefill`.
+- `--rebalance-groups`: rebalances `--pp-pipeline-mtp` A/B groups at safe round boundaries whenever `|len(A) - len(B)| >= 2` by moving only idle requests (preserving `inputs` order and positional snapshot parity) so tails keep both GPUs active.
+
+- **Live `sm80-serve` Mixed Prefill+Decode (`262k / 5-slot`, 2 fresh alternating pairs, VM131, `p8-mix-opt-{1,2}` vs `p8-mix-base-{1,2}`):**
+  - **12/12 outputs 100% bit-exact across all 4 processes** (`solo_8k`, `concurrent_8k`, `concurrent_37.5k`).
+  - Concurrent 8k cached decode throughput: **25.20 → 30.98 tok/s (+22.96%)**; p95 SSE gap: **111.40 → 91.84 ms (-17.56%)**.
+  - Concurrent 37.5k cold prefill throughput: **1,103.9 → 1,243.1 tok/s (+12.61%)**; TTFT: **33.98 → 30.18 s (-11.19%)**; combined mixed wall time: **34.92 → 31.11 s (-10.90%)**.
+  - Solo 8k cached decode control: **113.07 → 113.00 tok/s (-0.06%)** (zero regression).
+- **Live `sm80-serve` Config B Rebalancing (`4k / 16-slot`, 2 fresh alternating pairs, VM131, `p8-reb-opt-{1,2}` vs `p8-reb-base-{1,2}`):**
+  - `bench_suite.py` `greedy-nothink`: `decode_c8` **551.6 → 570.65 tok/s (+3.45%)**; `decode_c16` **716.9 → 756.0 tok/s (+5.45%)**.
+  - Tail-imbalance workload (`4×24 + 4×256` concurrent requests, 3 trials/process): **363.2 → 410.25 tok/s (+12.95%)**, wall **3.084 → 2.730 s (-11.48%)**, 8/8 deterministic across opt runs.
+- **Review & Checks:** Independent review by Gemini 4 Neon (high), 2 rounds — **PASS** (all 3 Round-1 findings resolved and verified with real mock-CUDA `BatchedGenerator`/`BatchedMtpBackend` tests). `cargo fmt --check`, full `cargo test --offline`, and `python3 -m unittest discover -s tests` all pass.
+
 ## November 19 Unit P2: fast pipeline host staging, parallel PLE & early rank-0 commit (`--fast-pipeline-stage`)
 
 Added opt-in pipeline staging optimizations (`--fast-pipeline-stage`, default OFF, 100% bit-exact): fused PLE gather+dequant with preserved `madvise(MADV_WILLNEED)`, direct `embed_token` copy, H2D elision of redundant constant `ones`, zero `pending_block`/`pending_injection`/`has_pending`, unchanged QSA page-table rows, and unused drafter GDN metadata, overlapped rank-0 host staging, early rank-0 `commit_many` running concurrently while GPU 1 drafts, and a persistent device-1 worker thread.

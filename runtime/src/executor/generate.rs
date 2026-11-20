@@ -3133,6 +3133,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 job,
                 copy_done: copy_tx,
                 copy_ack: ack_rx,
+                commits0_tx: None,
             };
             let handle = scope.spawn(move || worker.run());
             let prefill_started = Instant::now();
