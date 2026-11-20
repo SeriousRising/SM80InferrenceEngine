@@ -1,0 +1,490 @@
+//! Raw SM80 CUDA BF16 Tensor-Core tiled QSA index score backend (Unit P25,
+//! `--qsa-scores-cuda`).
+//!
+//! Sources live in `kernels/qsa_scores_cuda/qsa_index_scores_cuda.cu` and
+//! compile with `tools/build_kernels.py --set qsa_scores_cuda` into an
+//! `sm80-cuda-kernels/v1` kernel pack containing:
+//! - `qsa_index_scores_m16_cuda`: BLOCK_M = 16 query rows x BLOCK_N = 64
+//!   compressed key blocks, grid `(cdiv(M, 16), cdiv(N, 64), 1)`, block
+//!   `(128, 1, 1)` (4 warps), 0 dynamic shared memory bytes.
+//! - `qsa_index_scores_m32_cuda` (optional in manifest, SHA-256 and ABI
+//!   verified whenever present): BLOCK_M = 32 x BLOCK_N = 64, grid
+//!   `(cdiv(M, 32), cdiv(N, 64), 1)`.
+//!
+//! Zero extra VRAM: operates purely on existing `QsaScratch::index_query`,
+//! `QsaCaches::compressed`, `QsaScratch::page_table`, `QsaScratch::positions`,
+//! `Scratch::token_request`, and `QsaCaches::scores`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use crate::cuda::{Context, Function, KernelArg, LaunchConfig, Stream};
+use crate::execution_package::sha256;
+
+use super::ExecutorError;
+use super::grid::{Grid, GridVariables};
+use super::manifest::{KernelManifest, KernelSpec};
+use super::qsa;
+
+pub(crate) const SCORES_M16_KERNEL: &str = "qsa_index_scores_m16_cuda";
+pub(crate) const SCORES_M32_KERNEL: &str = "qsa_index_scores_m32_cuda";
+
+pub(crate) const BLOCK_M16: u32 = 16;
+pub(crate) const BLOCK_M32: u32 = 32;
+pub(crate) const BLOCK_N: u32 = 64;
+pub(crate) const BK: u32 = 32;
+
+const SCORES_ARGS: &[(&str, &str)] = &[
+    ("index_q_ptr", "*bf16"),
+    ("compressed_ptr", "*bf16"),
+    ("page_table_ptr", "*i32"),
+    ("page_table_stride", "i32"),
+    ("positions_ptr", "*i32"),
+    ("token_request_ptr", "*i32"),
+    ("scores_ptr", "*fp32"),
+    ("scores_stride", "i32"),
+    ("num_tokens", "i32"),
+    ("direct_pages", "i32"),
+];
+
+pub(crate) struct QsaScoresCudaBackend<'ctx> {
+    specs: HashMap<String, KernelSpec>,
+    functions: HashMap<String, Function<'ctx>>,
+}
+
+impl<'ctx> QsaScoresCudaBackend<'ctx> {
+    pub fn load(ctx: &'ctx Context, directory: &Path) -> Result<Self, ExecutorError> {
+        let path = directory.join("manifest.json");
+        let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let manifest = KernelManifest::parse_any(&text)?;
+        if !manifest.is_native_cuda() {
+            return Err(ExecutorError::Manifest(
+                "qsa_scores_cuda kernel set must use format sm80-cuda-kernels/v1".to_owned(),
+            ));
+        }
+
+        let mut specs = HashMap::new();
+        for spec in manifest.kernels {
+            validate_abi(&spec)?;
+            specs.insert(spec.name.clone(), spec);
+        }
+        if !specs.contains_key(SCORES_M16_KERNEL) {
+            return Err(ExecutorError::Manifest(format!(
+                "qsa_scores_cuda kernel set is missing {SCORES_M16_KERNEL}"
+            )));
+        }
+
+        let mut images = HashMap::new();
+        for spec in specs.values() {
+            if !images.contains_key(&spec.cubin) {
+                let cubin_path: PathBuf = directory.join(&spec.cubin);
+                let image = std::fs::read(&cubin_path).map_err(|source| ExecutorError::Io {
+                    path: cubin_path.clone(),
+                    source,
+                })?;
+                images.insert(spec.cubin.clone(), image);
+            }
+            let image = &images[&spec.cubin];
+            if sha256(image).as_bytes() != &spec.sha256 {
+                return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));
+            }
+        }
+        let mut modules = HashMap::new();
+        let mut functions = HashMap::new();
+        for spec in specs.values() {
+            if !modules.contains_key(&spec.cubin) {
+                modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin])?);
+            }
+            let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
+            functions.insert(spec.name.clone(), function);
+        }
+
+        Ok(Self { specs, functions })
+    }
+
+    pub fn launch_scores(
+        &self,
+        stream: &Stream<'ctx>,
+        tokens: u32,
+        max_visible: u32,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        if tokens == 0 || max_visible == 0 {
+            return Ok(());
+        }
+        self.launch(stream, SCORES_M16_KERNEL, tokens, max_visible, arguments)
+    }
+
+    fn launch(
+        &self,
+        stream: &Stream<'ctx>,
+        name: &str,
+        tokens: u32,
+        max_visible: u32,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        let spec = &self.specs[name];
+        if arguments.len() != spec.arguments.len() {
+            return Err(ExecutorError::KernelArgumentMismatch(name.to_owned()));
+        }
+        let grid = spec.grid.evaluate(GridVariables {
+            m: tokens,
+            b: tokens,
+            n: max_visible,
+        })?;
+        stream.launch(
+            &self.functions[name],
+            LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], spec.shared_memory_bytes),
+            arguments,
+        )?;
+        Ok(())
+    }
+}
+
+fn expected_constexprs(block_m: u32) -> BTreeMap<String, u32> {
+    [
+        ("INDEX_HEADS", qsa::INDEX_HEADS as u32),
+        ("D", qsa::INDEX_DIM as u32),
+        ("RATIO", qsa::COMPRESS_RATIO as u32),
+        ("PAGE", qsa::PAGE as u32),
+        ("CPAGE", (qsa::PAGE / qsa::COMPRESS_RATIO) as u32),
+        ("BLOCK_M", block_m),
+        ("BLOCK_N", BLOCK_N),
+        ("BK", BK),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value))
+    .collect()
+}
+
+fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
+    let (block_m, expected_grid_str) = match spec.name.as_str() {
+        SCORES_M16_KERNEL => (BLOCK_M16, "(cdiv(M, 16), cdiv(N, 64), 1)"),
+        SCORES_M32_KERNEL => (BLOCK_M32, "(cdiv(M, 32), cdiv(N, 64), 1)"),
+        _ => {
+            return Err(ExecutorError::Manifest(format!(
+                "unknown qsa_scores_cuda kernel {}",
+                spec.name
+            )));
+        }
+    };
+    if spec.entry_symbol != spec.name {
+        return Err(ExecutorError::Manifest(format!(
+            "{}: entry_symbol must match kernel name",
+            spec.name
+        )));
+    }
+    let actual: Vec<_> = spec
+        .arguments
+        .iter()
+        .map(|arg| (arg.name.as_str(), arg.argument_type.as_str()))
+        .collect();
+    if actual != SCORES_ARGS {
+        return Err(ExecutorError::KernelArgumentMismatch(spec.name.clone()));
+    }
+    if spec.num_warps != 4 || spec.shared_memory_bytes != 0 {
+        return Err(ExecutorError::Manifest(format!(
+            "invalid qsa_scores_cuda launch config for {} (warps={}, shared={})",
+            spec.name, spec.num_warps, spec.shared_memory_bytes
+        )));
+    }
+    let expected_grid = Grid::parse(expected_grid_str)?;
+    if spec.grid != expected_grid {
+        return Err(ExecutorError::Manifest(format!(
+            "invalid qsa_scores_cuda grid for {}: expected {expected_grid_str}",
+            spec.name
+        )));
+    }
+    let expected_consts = expected_constexprs(block_m);
+    if spec.constexprs != expected_consts {
+        return Err(ExecutorError::Manifest(format!(
+            "invalid qsa_scores_cuda constexprs for {}: expected {expected_consts:?}, got {:?}",
+            spec.name, spec.constexprs
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn write_mock_pack(directory: &Path) {
+    write_mock_pack_entries(directory, true);
+}
+
+#[cfg(test)]
+fn write_mock_pack_entries(directory: &Path, include_m32: bool) {
+    use std::fmt::Write as _;
+
+    std::fs::create_dir_all(directory).unwrap();
+    let image = b"mock qsa_index_scores_cuda cubin";
+    std::fs::write(directory.join("qsa_index_scores_cuda.cubin"), image).unwrap();
+    let digest = sha256(image).hex();
+
+    let mut entries = vec![(
+        SCORES_M16_KERNEL,
+        BLOCK_M16,
+        "(cdiv(M, 16), cdiv(N, 64), 1)",
+    )];
+    if include_m32 {
+        entries.push((
+            SCORES_M32_KERNEL,
+            BLOCK_M32,
+            "(cdiv(M, 32), cdiv(N, 64), 1)",
+        ));
+    }
+
+    let mut json = String::from(
+        "{\n  \"format\": \"sm80-cuda-kernels/v1\",\n  \"target\": {\"backend\": \"cuda\", \"architecture\": 80, \"warp_size\": 32},\n  \"kernels\": [\n",
+    );
+    for (idx, (name, block_m, grid)) in entries.iter().enumerate() {
+        if idx > 0 {
+            json.push_str(",\n");
+        }
+        let mut args_json = String::new();
+        for (a_idx, (a_name, a_ty)) in SCORES_ARGS.iter().enumerate() {
+            if a_idx > 0 {
+                args_json.push_str(", ");
+            }
+            let _ = write!(
+                args_json,
+                "{{\"name\": \"{a_name}\", \"type\": \"{a_ty}\"}}"
+            );
+        }
+        let consts = expected_constexprs(*block_m);
+        let mut consts_json = String::new();
+        for (c_idx, (c_name, c_val)) in consts.iter().enumerate() {
+            if c_idx > 0 {
+                consts_json.push_str(", ");
+            }
+            let _ = write!(consts_json, "\"{c_name}\": {c_val}");
+        }
+        let _ = write!(
+            json,
+            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{{consts_json}}}, \"num_warps\": 4, \"num_stages\": 2, \"shared_memory_bytes\": 0, \"grid\": \"{grid}\", \"cubin\": \"qsa_index_scores_cuda.cubin\", \"sha256\": \"{digest}\", \"ptxas\": {{\"registers\": 125, \"smem_bytes\": 17044, \"stack_frame_bytes\": 0, \"spill_stores_bytes\": 0, \"spill_loads_bytes\": 0}}}}"
+        );
+    }
+    json.push_str("\n  ]\n}\n");
+    std::fs::write(directory.join("manifest.json"), json).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cuda::ffi::mock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "sm80-qsa-scores-cuda-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn load_validates_manifest_sha256_abi_grid_and_dispatches() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+        // Missing directory/manifest fails with Io error.
+        let missing = TempDir::new("missing");
+        let err = QsaScoresCudaBackend::load(&ctx, &missing.0).err().unwrap();
+        assert!(matches!(err, ExecutorError::Io { .. }), "{err}");
+
+        // Valid 2-kernel pack (including ptxas metadata) loads and dispatches cleanly.
+        let valid = TempDir::new("valid");
+        write_mock_pack(&valid.0);
+        let backend = QsaScoresCudaBackend::load(&ctx, &valid.0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let index_q = ctx
+            .allocate::<u16>(256 * qsa::INDEX_HEADS * qsa::INDEX_DIM)
+            .unwrap();
+        let compressed = ctx.allocate::<u16>(1024 * qsa::INDEX_DIM).unwrap();
+        let page_table = ctx.allocate::<i32>(64).unwrap();
+        let positions = ctx.allocate::<i32>(256).unwrap();
+        let token_req = ctx.allocate::<i32>(256).unwrap();
+        let scores = ctx.allocate::<f32>(256 * 1024).unwrap();
+
+        mock::clear_launches();
+        // Zero max_visible skips launch cleanly.
+        let args_m80_dp1 = [
+            index_q.as_arg(),
+            compressed.as_arg(),
+            page_table.as_arg(),
+            64i32.into(),
+            positions.as_arg(),
+            token_req.as_arg(),
+            scores.as_arg(),
+            1024i32.into(),
+            80i32.into(),
+            1i32.into(),
+        ];
+        backend
+            .launch_scores(&stream, 80, 0, &args_m80_dp1)
+            .unwrap();
+        assert!(mock::launches().is_empty());
+
+        // M=80, max_visible=1044 -> grid=(5, 17, 1), block=(128, 1, 1), direct_pages=1.
+        backend
+            .launch_scores(&stream, 80, 1044, &args_m80_dp1)
+            .unwrap();
+        // M=256, max_visible=46250 -> grid=(16, 723, 1), block=(128, 1, 1), direct_pages=0.
+        let args_m256_dp0 = [
+            index_q.as_arg(),
+            compressed.as_arg(),
+            page_table.as_arg(),
+            2891i32.into(),
+            positions.as_arg(),
+            token_req.as_arg(),
+            scores.as_arg(),
+            46256i32.into(),
+            256i32.into(),
+            0i32.into(),
+        ];
+        backend
+            .launch_scores(&stream, 256, 46_250, &args_m256_dp0)
+            .unwrap();
+
+        let launches = mock::launches();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[0].name, SCORES_M16_KERNEL);
+        assert_eq!(launches[0].grid, [5, 17, 1]);
+        assert_eq!(launches[0].block, [128, 1, 1]);
+        assert_eq!(launches[0].shared_memory_bytes, 0);
+        assert_eq!(launches[0].arguments[3], 64);
+        assert_eq!(launches[0].arguments[7], 1024);
+        assert_eq!(launches[0].arguments[8], 80);
+        assert_eq!(launches[0].arguments[9], 1);
+
+        assert_eq!(launches[1].name, SCORES_M16_KERNEL);
+        assert_eq!(launches[1].grid, [16, 723, 1]);
+        assert_eq!(launches[1].block, [128, 1, 1]);
+        assert_eq!(launches[1].shared_memory_bytes, 0);
+        assert_eq!(launches[1].arguments[3], 2891);
+        assert_eq!(launches[1].arguments[7], 46256);
+        assert_eq!(launches[1].arguments[8], 256);
+        assert_eq!(launches[1].arguments[9], 0);
+
+        // m16-only pack (without optional m32) also loads cleanly.
+        let m16_only = TempDir::new("m16only");
+        write_mock_pack_entries(&m16_only.0, false);
+        let backend_m16 = QsaScoresCudaBackend::load(&ctx, &m16_only.0).unwrap();
+        mock::clear_launches();
+        backend_m16
+            .launch_scores(&stream, 17, 65, &args_m80_dp1)
+            .unwrap();
+        assert_eq!(mock::launches()[0].grid, [2, 2, 1]);
+
+        // Corrupt cubin fails with KernelHashMismatch.
+        let corrupt = TempDir::new("corrupt");
+        write_mock_pack(&corrupt.0);
+        std::fs::write(corrupt.0.join("qsa_index_scores_cuda.cubin"), b"corrupted").unwrap();
+        let err = QsaScoresCudaBackend::load(&ctx, &corrupt.0).err().unwrap();
+        assert!(matches!(err, ExecutorError::KernelHashMismatch(_)), "{err}");
+
+        // Tampered SHA-256 on ONLY the optional m32 entry sharing the same cubin fails.
+        let bad_m32_sha = TempDir::new("badm32sha");
+        write_mock_pack(&bad_m32_sha.0);
+        let manifest = std::fs::read_to_string(bad_m32_sha.0.join("manifest.json")).unwrap();
+        let last_sha = manifest.rfind("\"sha256\": \"").unwrap();
+        let mut tampered = manifest.clone();
+        tampered.replace_range(last_sha + 11..last_sha + 11 + 64, &"0".repeat(64));
+        std::fs::write(bad_m32_sha.0.join("manifest.json"), tampered).unwrap();
+        let err = QsaScoresCudaBackend::load(&ctx, &bad_m32_sha.0)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, ExecutorError::KernelHashMismatch(ref name) if name == SCORES_M32_KERNEL),
+            "{err}"
+        );
+
+        // Missing cubin fails with Io.
+        let no_cubin = TempDir::new("nocubin");
+        write_mock_pack(&no_cubin.0);
+        std::fs::remove_file(no_cubin.0.join("qsa_index_scores_cuda.cubin")).unwrap();
+        let err = QsaScoresCudaBackend::load(&ctx, &no_cubin.0).err().unwrap();
+        assert!(matches!(err, ExecutorError::Io { .. }), "{err}");
+
+        // Wrong manifest format fails with Manifest error.
+        let bad_fmt = TempDir::new("badfmt");
+        write_mock_pack(&bad_fmt.0);
+        let manifest = std::fs::read_to_string(bad_fmt.0.join("manifest.json")).unwrap();
+        std::fs::write(
+            bad_fmt.0.join("manifest.json"),
+            manifest.replace("sm80-cuda-kernels/v1", "sm80-triton-kernels/v1"),
+        )
+        .unwrap();
+        let err = QsaScoresCudaBackend::load(&ctx, &bad_fmt.0).err().unwrap();
+        assert!(matches!(err, ExecutorError::Manifest(_)), "{err}");
+
+        // Wrong ABI argument type fails with KernelArgumentMismatch.
+        let bad_abi = TempDir::new("badabi");
+        write_mock_pack(&bad_abi.0);
+        let manifest = std::fs::read_to_string(bad_abi.0.join("manifest.json")).unwrap();
+        std::fs::write(
+            bad_abi.0.join("manifest.json"),
+            manifest.replace(
+                "\"direct_pages\", \"type\": \"i32\"",
+                "\"direct_pages\", \"type\": \"i64\"",
+            ),
+        )
+        .unwrap();
+        let err = QsaScoresCudaBackend::load(&ctx, &bad_abi.0).err().unwrap();
+        assert!(
+            matches!(err, ExecutorError::KernelArgumentMismatch(_)),
+            "{err}"
+        );
+
+        // Wrong grid fails with Manifest error.
+        let bad_grid = TempDir::new("badgrid");
+        write_mock_pack(&bad_grid.0);
+        let manifest = std::fs::read_to_string(bad_grid.0.join("manifest.json")).unwrap();
+        std::fs::write(
+            bad_grid.0.join("manifest.json"),
+            manifest.replace(
+                "\"grid\": \"(cdiv(M, 16), cdiv(N, 64), 1)\"",
+                "\"grid\": \"(cdiv(M, 32), cdiv(N, 64), 1)\"",
+            ),
+        )
+        .unwrap();
+        let err = QsaScoresCudaBackend::load(&ctx, &bad_grid.0).err().unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(SCORES_M16_KERNEL) && msg.contains("grid")),
+            "{err}"
+        );
+
+        // Wrong constexprs fails with Manifest error.
+        let bad_const = TempDir::new("badconst");
+        write_mock_pack(&bad_const.0);
+        let manifest = std::fs::read_to_string(bad_const.0.join("manifest.json")).unwrap();
+        std::fs::write(
+            bad_const.0.join("manifest.json"),
+            manifest.replace("\"BLOCK_N\": 64", "\"BLOCK_N\": 128"),
+        )
+        .unwrap();
+        let err = QsaScoresCudaBackend::load(&ctx, &bad_const.0)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("constexprs")),
+            "{err}"
+        );
+    }
+}

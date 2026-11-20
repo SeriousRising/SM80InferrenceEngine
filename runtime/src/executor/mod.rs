@@ -17,6 +17,7 @@ pub mod perf;
 pub mod qsa;
 mod qsa_cuda;
 mod qsa_prefill_cuda;
+mod qsa_scores_cuda;
 pub mod replay;
 mod router_cuda;
 pub mod sample;
@@ -967,6 +968,14 @@ pub struct ExecutorOptions {
     /// `tools/build_kernels.py --set qsa_prefill_cuda` output. Defaults to the
     /// sibling `qsa_prefill_cuda` directory next to `--kernels`.
     pub qsa_prefill_cuda_kernels: Option<PathBuf>,
+    /// Unit P25 opt-in raw SM80 CUDA BF16 Tensor-Core tiled QSA index scorer
+    /// (`--qsa-scores-cuda`), replacing `qsa_index_scores` /
+    /// `qsa_index_scores_full80` / `qsa_index_scores_direct` on prefill chunks
+    /// with zero extra VRAM while leaving decode scoring invariant.
+    pub qsa_scores_cuda: bool,
+    /// `tools/build_kernels.py --set qsa_scores_cuda` output. Defaults to the
+    /// sibling `qsa_scores_cuda` directory next to `--kernels`.
+    pub qsa_scores_cuda_kernels: Option<PathBuf>,
     /// Opt-in maximum flattened rows per step (`80..=256`, `--max-step-tokens` in `layer0-run`
     /// or derived from `--prefill-chunk` > 80 in `sm80-serve`). `None` keeps the default
     /// [`MAX_STEP_TOKENS`] = 80 with zero extra VRAM.
@@ -2463,6 +2472,8 @@ pub struct Layer0Executor<'ctx> {
     qsa_cuda: Option<qsa_cuda::QsaCudaBackend<'ctx>>,
     /// Present when `--qsa-prefill-fast` is enabled and the range has a QSA layer.
     qsa_prefill_cuda: Option<qsa_prefill_cuda::QsaPrefillCudaBackend<'ctx>>,
+    /// Present when `--qsa-scores-cuda` is enabled and the range has a QSA layer.
+    qsa_scores_cuda: Option<qsa_scores_cuda::QsaScoresCudaBackend<'ctx>>,
     /// Present when the range starts at layer 0 and the package has `embed_tokens.weight`.
     embedding: Option<Arc<HostTensors>>,
     embed_ref: Option<HostTensorRef>,
@@ -3333,6 +3344,24 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
+        if !options.qsa_scores_cuda && options.qsa_scores_cuda_kernels.is_some() {
+            return Err(ExecutorError::Manifest(
+                "--qsa-scores-cuda-kernels requires --qsa-scores-cuda".to_owned(),
+            ));
+        }
+        let qsa_scores_cuda = if options.qsa_scores_cuda && qsa.is_some() {
+            let directory = options.qsa_scores_cuda_kernels.clone().unwrap_or_else(|| {
+                kernels_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("qsa_scores_cuda")
+            });
+            Some(qsa_scores_cuda::QsaScoresCudaBackend::load(
+                ctx, &directory,
+            )?)
+        } else {
+            None
+        };
         let w8a16_tuning = options
             .w8a16_tuning
             .as_deref()
@@ -3852,6 +3881,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qsa,
                 qsa_cuda,
                 qsa_prefill_cuda,
+                qsa_scores_cuda,
                 embedding,
                 embed_ref,
                 layer_inputs: if options.layer_inputs {
@@ -7814,6 +7844,33 @@ impl<'ctx> Layer0Executor<'ctx> {
             {
                 let caches = self.states[position].qsa().expect("a QSA layer");
                 self.launch_parallel_qsa_selector(scratch, caches, &step, leaves)?;
+                continue;
+            }
+            if step.prefill
+                && kernel == "qsa_index_scores"
+                && let Some(scores_cuda) = &self.qsa_scores_cuda
+            {
+                let caches = self.states[position].qsa().expect("a QSA layer");
+                let page_stride = (scratch.max_context / PAGE) as i32;
+                let scores_stride = (scratch.max_context / COMPRESS_RATIO) as i32;
+                let direct_pages = i32::from(staged.qsa_contiguous_pages);
+                let max_visible = qsa::visible_blocks(step.max_position);
+                let cuda_args = [
+                    scratch.index_query.as_arg(),
+                    caches.compressed.as_arg(),
+                    scratch.page_table.as_arg(),
+                    page_stride.into(),
+                    scratch.positions.as_arg(),
+                    self.scratch.token_request.as_arg(),
+                    caches.scores.as_arg(),
+                    scores_stride.into(),
+                    (m as i32).into(),
+                    direct_pages.into(),
+                ];
+                self.timed(
+                    || qsa_scores_cuda::SCORES_M16_KERNEL.to_owned(),
+                    || scores_cuda.launch_scores(&self.stream, m, max_visible, &cuda_args),
+                )?;
                 continue;
             }
             if step.prefill
