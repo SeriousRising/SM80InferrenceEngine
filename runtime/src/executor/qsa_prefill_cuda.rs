@@ -29,6 +29,18 @@ pub(crate) const KERNEL_NAMES: [&str; 3] = [DIRECT_KERNEL, SPLIT_KERNEL, MERGE_K
 
 pub(crate) const BN: u32 = 32;
 
+/// Minimum `step.max_position` for `--qsa-decode-cuda` dispatch.
+///
+/// Below `4096` (including all 4k / 16-slot short-context workloads), decode stays
+/// on Triton (`qsa-decode-fast`) for zero regression; at `>= 4096` (`8k..262k`),
+/// CUDA FlashAttention-2 decode split-K + reduce runs.
+pub(crate) const DECODE_CUDA_MIN_POS: u32 = 4096;
+
+/// Whether `--qsa-decode-cuda` dispatches CUDA decode attention at `max_position`.
+pub(crate) const fn decode_cuda_active(enabled: bool, max_position: u32) -> bool {
+    enabled && max_position >= DECODE_CUDA_MIN_POS
+}
+
 const ATTN_ARGS: &[(&str, &str)] = &[
     ("q_ptr", "*bf16"),
     ("qkv_ptr", "*bf16"),
@@ -53,6 +65,85 @@ const MERGE_ARGS: &[(&str, &str)] = &[
     ("out_ptr", "*bf16"),
     ("num_splits", "i32"),
 ];
+
+/// Optional split-K override for `--qsa-decode-cuda` (`--qsa-decode-cuda-splits`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum QsaDecodeCudaSplits {
+    /// Static wave-balanced power-of-two heuristic (`decode_splits(m, sm_count)`).
+    #[default]
+    Auto,
+    /// Fixed static split count (`1`, `2`, `4`, `8`, or `16`).
+    Fixed(u32),
+}
+
+impl QsaDecodeCudaSplits {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "1" => Ok(Self::Fixed(1)),
+            "2" => Ok(Self::Fixed(2)),
+            "4" => Ok(Self::Fixed(4)),
+            "8" => Ok(Self::Fixed(8)),
+            "16" => Ok(Self::Fixed(16)),
+            _ => Err("--qsa-decode-cuda-splits must be auto, 1, 2, 4, 8 or 16".to_owned()),
+        }
+    }
+
+    pub(crate) fn validate(self) -> Result<(), ExecutorError> {
+        match self {
+            Self::Auto | Self::Fixed(1 | 2 | 4 | 8 | 16) => Ok(()),
+            Self::Fixed(_) => Err(ExecutorError::Manifest(
+                "--qsa-decode-cuda-splits must be auto, 1, 2, 4, 8 or 16".to_owned(),
+            )),
+        }
+    }
+
+    pub fn resolve(self, tokens: u32, sm_count: u32) -> u32 {
+        match self {
+            Self::Auto => decode_splits(tokens, sm_count),
+            Self::Fixed(splits) => splits.clamp(1, qsa::MAX_SPLITS),
+        }
+    }
+}
+
+/// Static, CUDA-graph-safe split-K factor for QSA decode attention (`--qsa-decode-cuda`).
+///
+/// Unlike [`prefill_splits`], decode steps are captured into CUDA graphs keyed by
+/// fixed batch shape rather than dynamic `max_position`. This function therefore
+/// depends ONLY on `tokens`, `sm_count`, and static `qsa::MAX_SPLITS` (16) — never
+/// on `max_position`.
+///
+/// Power-of-two splits (`16, 8, 4, 2`) divide the 64-tile (2048-token) QSA budget
+/// Empirically tuned on VM131 GA100 (74 SMs, `p19_microbench.json` & `layer0-run`):
+/// - `M <= 40` -> `8` (`1.72x`–`1.79x` at M=1/5 with lower merge cost in CUDA graphs:
+///   `8.607` vs `8.642 ms` on `r1t5-graph`; `1.09x` at M=20; `1.26x` at M=40 `116.6` vs `147.1 us`)
+/// - `M > 40`  -> `4`
+pub fn decode_splits(tokens: u32, sm_count: u32) -> u32 {
+    let tokens = tokens.max(1);
+    let sm_count = sm_count.max(1);
+    let raw = if sm_count == 74 {
+        match tokens {
+            1..=40 => 8,
+            _ => 4,
+        }
+    } else {
+        let base = tokens.saturating_mul(qsa::KV_HEADS as u32).max(1);
+        let target_ctas = sm_count.saturating_mul(4);
+        let ratio = target_ctas.div_ceil(base);
+        if ratio >= 16 {
+            16
+        } else if ratio >= 8 {
+            8
+        } else if ratio >= 4 {
+            4
+        } else if ratio >= 2 {
+            2
+        } else {
+            1
+        }
+    };
+    raw.clamp(1, qsa::MAX_SPLITS)
+}
 
 /// Wave-balanced split-K factor for QSA prefill attention on a GPU with `sm_count` SMs.
 ///
@@ -164,6 +255,10 @@ impl<'ctx> QsaPrefillCudaBackend<'ctx> {
 
     pub fn prefill_splits(&self, tokens: u32, max_position: u32) -> u32 {
         prefill_splits(tokens, max_position, self.sm_count)
+    }
+
+    pub fn decode_splits(&self, tokens: u32, mode: QsaDecodeCudaSplits) -> u32 {
+        mode.resolve(tokens, self.sm_count)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -417,6 +512,67 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn decode_cuda_threshold_gates_below_4096() {
+        assert_eq!(DECODE_CUDA_MIN_POS, 4096);
+        assert!(!decode_cuda_active(false, 0));
+        assert!(!decode_cuda_active(false, 4095));
+        assert!(!decode_cuda_active(false, 4096));
+        assert!(!decode_cuda_active(false, 262_143));
+        assert!(!decode_cuda_active(true, 0));
+        assert!(!decode_cuda_active(true, 2047));
+        assert!(!decode_cuda_active(true, 4095));
+        assert!(decode_cuda_active(true, 4096));
+        assert!(decode_cuda_active(true, 8192));
+        assert!(decode_cuda_active(true, 262_143));
+    }
+
+    #[test]
+    fn decode_splits_is_static_wave_balanced_and_bounded() {
+        // Pure function of (tokens, sm_count), bounded by qsa::MAX_SPLITS = 16.
+        assert_eq!(decode_splits(1, 74), 8);
+        assert_eq!(decode_splits(5, 74), 8);
+        assert_eq!(decode_splits(16, 74), 8);
+        assert_eq!(decode_splits(20, 74), 8);
+        assert_eq!(decode_splits(40, 74), 8);
+        assert_eq!(decode_splits(41, 74), 4);
+        assert_eq!(decode_splits(80, 74), 4);
+        for m in 1..=80 {
+            let s = decode_splits(m, 74);
+            assert!((1..=qsa::MAX_SPLITS).contains(&s), "m={m} splits={s}");
+            assert!(s.is_power_of_two(), "m={m} splits={s}");
+        }
+        // Other SM counts scale cleanly and remain bounded in 1..=16.
+        assert_eq!(decode_splits(1, 108), 16);
+        assert_eq!(decode_splits(40, 108), 4);
+        assert_eq!(decode_splits(80, 16), 1);
+    }
+
+    #[test]
+    fn decode_splits_override_parses_resolves_and_rejects_invalid() {
+        assert_eq!(QsaDecodeCudaSplits::default(), QsaDecodeCudaSplits::Auto);
+        assert_eq!(
+            QsaDecodeCudaSplits::parse("auto").unwrap(),
+            QsaDecodeCudaSplits::Auto
+        );
+        for (raw, expected) in [("1", 1), ("2", 2), ("4", 4), ("8", 8), ("16", 16)] {
+            let parsed = QsaDecodeCudaSplits::parse(raw).unwrap();
+            assert_eq!(parsed, QsaDecodeCudaSplits::Fixed(expected));
+            assert!(parsed.validate().is_ok());
+            assert_eq!(parsed.resolve(40, 74), expected);
+            assert_eq!(parsed.resolve(5, 74), expected);
+        }
+        assert_eq!(QsaDecodeCudaSplits::Auto.resolve(5, 74), 8);
+        assert_eq!(QsaDecodeCudaSplits::Auto.resolve(40, 74), 8);
+        assert_eq!(QsaDecodeCudaSplits::Auto.resolve(80, 74), 4);
+        for bad in ["", "0", "3", "5", "6", "12", "32", "default"] {
+            assert!(QsaDecodeCudaSplits::parse(bad).is_err(), "bad={bad}");
+        }
+        assert!(QsaDecodeCudaSplits::Fixed(0).validate().is_err());
+        assert!(QsaDecodeCudaSplits::Fixed(3).validate().is_err());
+        assert!(QsaDecodeCudaSplits::Fixed(32).validate().is_err());
     }
 
     #[test]

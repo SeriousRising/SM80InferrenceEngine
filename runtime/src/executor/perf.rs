@@ -109,7 +109,10 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::qsa::FULL80_ATTENTION
         | "qsa_attention_split"
         | super::qsa::DECODE_FAST_ATTENTION_SPLIT
-        | "qsa_attention_merge" => "qsa_attention",
+        | "qsa_attention_merge"
+        | super::qsa_prefill_cuda::DIRECT_KERNEL
+        | super::qsa_prefill_cuda::SPLIT_KERNEL
+        | super::qsa_prefill_cuda::MERGE_KERNEL => "qsa_attention",
         "hc_combine"
         | "hc_gemma_rms_norm"
         | "hc_combine_norm"
@@ -674,6 +677,18 @@ mod tests {
         );
         assert_eq!(
             classify_kernel("qsa_index_scores_m32_cuda"),
+            "qsa_attention"
+        );
+        assert_eq!(
+            classify_kernel("qsa_prefill_attn_direct_cuda"),
+            "qsa_attention"
+        );
+        assert_eq!(
+            classify_kernel("qsa_prefill_attn_split_cuda"),
+            "qsa_attention"
+        );
+        assert_eq!(
+            classify_kernel("qsa_prefill_attn_merge_cuda"),
             "qsa_attention"
         );
         assert_eq!(classify_kernel("hc_gated_mix"), "hc");

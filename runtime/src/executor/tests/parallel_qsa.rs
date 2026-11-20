@@ -2158,3 +2158,529 @@ fn qsa_scores_cuda_with_decode_fast_and_full80_pack_keeps_graphed_decode_fast_un
     assert!(mock::calls().contains(&Operation::GraphLaunch));
     assert!(mock::launches().iter().all(|l| !l.name.starts_with("qsa_")));
 }
+
+#[test]
+fn qsa_decode_cuda_default_off_validation_zero_vram_and_dispatch() {
+    let ctx = context();
+    let (directory, table, qsa_dir) = (kernels(), ple_directory(), opt_in_kernels());
+    let package = hybrid_package();
+    let prefill_pack = Directory::new();
+    super::qsa_prefill_cuda::write_mock_pack(&prefill_pack.0);
+
+    // 1. Strict flag validation.
+    let bad_kernels = ExecutorOptions {
+        slots: Some(8),
+        max_context: Some(65_536),
+        qsa_prefill_fast: false,
+        qsa_decode_cuda: false,
+        qsa_prefill_cuda_kernels: Some(prefill_pack.0.clone()),
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let err = load_range(&ctx, &package, &directory, &bad_kernels)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            err,
+            ExecutorError::Manifest(ref msg)
+                if msg.contains("--qsa-prefill-fast") && msg.contains("--qsa-decode-cuda")
+        ),
+        "{err}"
+    );
+
+    let bad_splits_off = ExecutorOptions {
+        slots: Some(8),
+        max_context: Some(65_536),
+        qsa_decode_cuda: false,
+        qsa_decode_cuda_splits: Some(QsaDecodeCudaSplits::Auto),
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let err = load_range(&ctx, &package, &directory, &bad_splits_off)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("--qsa-decode-cuda")),
+        "{err}"
+    );
+
+    let bad_splits_val = ExecutorOptions {
+        slots: Some(8),
+        max_context: Some(65_536),
+        qsa_decode_cuda: true,
+        qsa_decode_cuda_splits: Some(QsaDecodeCudaSplits::Fixed(3)),
+        qsa_prefill_cuda_kernels: Some(prefill_pack.0.clone()),
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let err = load_range(&ctx, &package, &directory, &bad_splits_val)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("--qsa-decode-cuda-splits")),
+        "{err}"
+    );
+
+    // 2. Default OFF baseline + VRAM footprint capture.
+    let off_opts = ExecutorOptions {
+        slots: Some(8),
+        max_context: Some(65_536),
+        pipeline_payload: true,
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    assert!(!off_opts.qsa_decode_cuda);
+    assert!(off_opts.qsa_decode_cuda_splits.is_none());
+    let mut off_exec = load_range(&ctx, &package, &directory, &off_opts).unwrap();
+    let baseline_fp = off_exec.footprint().clone();
+    let req_off = off_exec.acquire().unwrap();
+    off_exec.initialize_fresh(req_off).unwrap();
+    off_exec.slots[req_off.slot_index()].position = 4096;
+    mock::clear_launches();
+    off_exec.step(&[decode(req_off, 5)]).unwrap();
+    let off_launches = mock::launches();
+    assert!(off_launches.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_prefill_attn_direct_cuda"
+            | "qsa_prefill_attn_split_cuda"
+            | "qsa_prefill_attn_merge_cuda"
+    )));
+
+    // 3. Opt-in ON (`--qsa-decode-cuda` only, default `auto` splits): zero extra VRAM,
+    //    split+merge on decode M=5/20/40, skips Triton merge, leaves prefill untouched.
+    let on_opts = ExecutorOptions {
+        slots: Some(8),
+        max_context: Some(65_536),
+        pipeline_payload: true,
+        qsa_decode_cuda: true,
+        qsa_prefill_cuda_kernels: Some(prefill_pack.0.clone()),
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let mut exec = load_range(&ctx, &package, &directory, &on_opts).unwrap();
+    assert_eq!(exec.footprint(), &baseline_fp, "zero extra VRAM allocation");
+    let sm_count = ctx.multi_processor_count().unwrap().max(1) as u32;
+    let reqs: Vec<_> = (0..8)
+        .map(|_| {
+            let req = exec.acquire().unwrap();
+            exec.initialize_fresh(req).unwrap();
+            exec.slots[req.slot_index()].position = 4096;
+            req
+        })
+        .collect();
+
+    // 3a. Decode M=5 -> auto splits = 16; M=20 -> 4; M=40 -> 4.
+    for &(count, m) in &[(1usize, 5u32), (4, 20), (8, 40)] {
+        let expected_s = super::qsa_prefill_cuda::decode_splits(m, sm_count);
+        assert!(expected_s >= 2);
+        let batch: Vec<_> = reqs[..count].iter().map(|&r| decode(r, 5)).collect();
+        mock::clear_launches();
+        exec.step(&batch).unwrap();
+        let launches = mock::launches();
+        let split = launches
+            .iter()
+            .find(|l| l.name == "qsa_prefill_attn_split_cuda")
+            .expect("decode must launch qsa_prefill_attn_split_cuda");
+        let merge = launches
+            .iter()
+            .find(|l| l.name == "qsa_prefill_attn_merge_cuda")
+            .expect("decode must launch qsa_prefill_attn_merge_cuda");
+        assert_eq!(split.grid, [m, expected_s, 2]);
+        assert_eq!(split.block, [128, 1, 1]);
+        assert_eq!(split.arguments[11], u64::from(expected_s));
+        assert_eq!(split.arguments[13], 1); // direct_pages == 1
+        assert_eq!(merge.grid, [m, 6, 1]);
+        assert_eq!(merge.block, [128, 1, 1]);
+        assert_eq!(merge.arguments[4], u64::from(expected_s));
+        assert!(launches.iter().all(|l| !matches!(
+            l.name.as_str(),
+            "qsa_prefill_attn_direct_cuda"
+                | "qsa_attention_kernel"
+                | "qsa_attention_direct_pages_kernel"
+                | "qsa_attention_split_direct_kernel"
+                | "qsa_attention_merge_kernel"
+        )));
+        let commits: Vec<_> = reqs[..count].iter().map(|&r| (r, 4)).collect();
+        exec.commit_many(&commits).unwrap();
+    }
+
+    // 3b. Short-context gating (< DECODE_CUDA_MIN_POS = 4096): even with --qsa-decode-cuda
+    //     and --qsa-decode-fast both ON, max_position < 4096 stays 100% on Triton decode-fast,
+    //     and exact boundary max_position == 4096 switches to CUDA decode split+merge.
+    let qsa_fast = qsa_kernels();
+    decode_fast_pack(&qsa_fast);
+    let fast_gate_opts = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(65_536),
+        pipeline_payload: true,
+        qsa_decode_fast: true,
+        qsa_decode_cuda: true,
+        qsa_prefill_cuda_kernels: Some(prefill_pack.0.clone()),
+        ..hybrid_options(&package, &table, &qsa_fast)
+    };
+    let mut gate_exec = load_range(&ctx, &package, &directory, &fast_gate_opts).unwrap();
+    let req_g = gate_exec.acquire().unwrap();
+    gate_exec.initialize_fresh(req_g).unwrap();
+
+    // pos=0 -> max_position=5 (< 4096); pos=4090 -> max_position=4095 (< 4096).
+    for &pos in &[0i64, 4090] {
+        gate_exec.slots[req_g.slot_index()].position = pos;
+        mock::clear_launches();
+        gate_exec.step(&[decode(req_g, 5)]).unwrap();
+        let launches = mock::launches();
+        assert!(
+            launches.iter().all(|l| !matches!(
+                l.name.as_str(),
+                "qsa_prefill_attn_direct_cuda"
+                    | "qsa_prefill_attn_split_cuda"
+                    | "qsa_prefill_attn_merge_cuda"
+            )),
+            "pos={pos} (max_position < 4096) must stay on Triton decode-fast"
+        );
+        if pos == 4090 {
+            assert!(
+                launches
+                    .iter()
+                    .any(|l| l.name == "qsa_attention_split_direct_kernel"),
+                "pos=4090 (max_position=4095) must launch Triton qsa_attention_split_direct_kernel"
+            );
+            assert!(
+                launches
+                    .iter()
+                    .any(|l| l.name == "qsa_attention_merge_kernel"),
+                "pos=4090 (max_position=4095) must launch Triton qsa_attention_merge_kernel"
+            );
+        }
+        gate_exec.commit(req_g, 4).unwrap();
+    }
+
+    // Exact boundary: pos=4091 with 5 tokens -> positions 4092..=4096 -> max_position=4096 (>= DECODE_CUDA_MIN_POS).
+    gate_exec.slots[req_g.slot_index()].position = 4091;
+    mock::clear_launches();
+    gate_exec.step(&[decode(req_g, 5)]).unwrap();
+    let at_gate = mock::launches();
+    assert!(
+        at_gate
+            .iter()
+            .any(|l| l.name == "qsa_prefill_attn_split_cuda"),
+        "max_position=4096 must launch qsa_prefill_attn_split_cuda"
+    );
+    assert!(
+        at_gate
+            .iter()
+            .any(|l| l.name == "qsa_prefill_attn_merge_cuda"),
+        "max_position=4096 must launch qsa_prefill_attn_merge_cuda"
+    );
+    assert!(at_gate.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_attention_kernel"
+            | "qsa_attention_direct_pages_kernel"
+            | "qsa_attention_split_direct_kernel"
+            | "qsa_attention_merge_kernel"
+    )));
+    gate_exec.commit(req_g, 4).unwrap();
+
+    // 3c. Non-contiguous page table (`staged.qsa_contiguous_pages == false`) passes direct_pages=0.
+    mock::clear_launches();
+    exec.launch_qsa(
+        3,
+        3,
+        StagedStep {
+            tokens: 5,
+            qsa_contiguous_full80: false,
+            qsa_contiguous_pages: false,
+            qsa_uniform_five: true,
+        },
+        1,
+    )
+    .unwrap();
+    let noncontig = mock::launches();
+    let split_nc = noncontig
+        .iter()
+        .find(|l| l.name == "qsa_prefill_attn_split_cuda")
+        .expect("non-contiguous decode must launch split CUDA");
+    assert_eq!(split_nc.arguments[13], 0, "direct_pages must be 0");
+
+    // 3d. Prefill stays untouched on Triton when ONLY --qsa-decode-cuda is set.
+    mock::clear_launches();
+    exec.step_generation_prefill_timed(&[decode(reqs[0], 80)])
+        .unwrap();
+    let prefill_launches = mock::launches();
+    assert!(prefill_launches.iter().any(|l| matches!(
+        l.name.as_str(),
+        "qsa_attention_kernel" | "qsa_attention_direct_pages_kernel"
+    )));
+    assert!(prefill_launches.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_prefill_attn_direct_cuda"
+            | "qsa_prefill_attn_split_cuda"
+            | "qsa_prefill_attn_merge_cuda"
+    )));
+
+    // 4. Fixed override `--qsa-decode-cuda-splits 1`: launches direct kernel, zero merge.
+    let direct_opts = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(65_536),
+        pipeline_payload: true,
+        qsa_decode_cuda: true,
+        qsa_decode_cuda_splits: Some(QsaDecodeCudaSplits::Fixed(1)),
+        qsa_prefill_cuda_kernels: Some(prefill_pack.0.clone()),
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let mut direct_exec = load_range(&ctx, &package, &directory, &direct_opts).unwrap();
+    let req_d = direct_exec.acquire().unwrap();
+    direct_exec.initialize_fresh(req_d).unwrap();
+    direct_exec.slots[req_d.slot_index()].position = 4096;
+    mock::clear_launches();
+    direct_exec.step(&[decode(req_d, 5)]).unwrap();
+    let direct_launches = mock::launches();
+    let direct = direct_launches
+        .iter()
+        .find(|l| l.name == "qsa_prefill_attn_direct_cuda")
+        .expect("splits=1 must launch qsa_prefill_attn_direct_cuda");
+    assert_eq!(direct.grid, [5, 2, 1]);
+    assert_eq!(direct.block, [128, 1, 1]);
+    assert_eq!(direct.arguments[11], 1);
+    assert_eq!(direct.arguments[13], 1);
+    assert!(direct_launches.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_prefill_attn_split_cuda"
+            | "qsa_prefill_attn_merge_cuda"
+            | "qsa_attention_merge_kernel"
+    )));
+
+    // 5. Fixed override `--qsa-decode-cuda-splits 2`: launches split=2 + merge.
+    let split2_opts = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(65_536),
+        pipeline_payload: true,
+        qsa_decode_cuda: true,
+        qsa_decode_cuda_splits: Some(QsaDecodeCudaSplits::Fixed(2)),
+        qsa_prefill_cuda_kernels: Some(prefill_pack.0.clone()),
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let mut split2_exec = load_range(&ctx, &package, &directory, &split2_opts).unwrap();
+    let req_s2 = split2_exec.acquire().unwrap();
+    split2_exec.initialize_fresh(req_s2).unwrap();
+    split2_exec.slots[req_s2.slot_index()].position = 4096;
+    mock::clear_launches();
+    split2_exec.step(&[decode(req_s2, 5)]).unwrap();
+    let s2_launches = mock::launches();
+    let s2 = s2_launches
+        .iter()
+        .find(|l| l.name == "qsa_prefill_attn_split_cuda")
+        .expect("splits=2 must launch split CUDA");
+    let m2 = s2_launches
+        .iter()
+        .find(|l| l.name == "qsa_prefill_attn_merge_cuda")
+        .expect("splits=2 must launch merge CUDA");
+    assert_eq!(s2.grid, [5, 2, 2]);
+    assert_eq!(s2.arguments[11], 2);
+    assert_eq!(m2.arguments[4], 2);
+    assert!(
+        s2_launches
+            .iter()
+            .all(|l| l.name != "qsa_attention_merge_kernel")
+    );
+}
+
+#[test]
+fn qsa_decode_cuda_cuda_graph_static_splits_and_contiguous_key() {
+    let ctx = context();
+    let (directory, table, qsa_dir) = (kernels(), ple_directory(), opt_in_kernels());
+    let package = hybrid_package();
+    let prefill_pack = Directory::new();
+    super::qsa_prefill_cuda::write_mock_pack(&prefill_pack.0);
+
+    // 1. Adversarial boundary check (4095 vs 4096): construct a batch where Triton
+    //    `default_splits(8, 4095) == 8` equals `--qsa-decode-cuda-splits 8` AND score
+    //    bucket / selector / contiguous-page flags are identical across 4095 -> 4096.
+    //    `GraphKey.qsa_decode_cuda` must still separate the two buckets so a graph
+    //    captured below 4096 is never replayed at >= 4096 and vice versa.
+    let qsa_fast = qsa_kernels();
+    decode_fast_pack(&qsa_fast);
+    let boundary_opts = ExecutorOptions {
+        slots: Some(4),
+        max_context: Some(65_536),
+        pipeline_payload: true,
+        cuda_graph: true,
+        qsa_decode_fast: true,
+        qsa_decode_cuda: true,
+        qsa_decode_cuda_splits: Some(QsaDecodeCudaSplits::Fixed(8)),
+        qsa_prefill_cuda_kernels: Some(prefill_pack.0.clone()),
+        ..hybrid_options(&package, &table, &qsa_fast)
+    };
+    let mut b_exec = load_range(&ctx, &package, &directory, &boundary_opts).unwrap();
+    let b_reqs: Vec<_> = (0..4)
+        .map(|_| {
+            let r = b_exec.acquire().unwrap();
+            b_exec.initialize_fresh(r).unwrap();
+            r
+        })
+        .collect();
+    let b_batch: Vec<_> = b_reqs.iter().map(|&r| decode(r, 2)).collect();
+    let staged_b = StagedStep {
+        tokens: 8,
+        qsa_contiguous_full80: false,
+        qsa_contiguous_pages: true,
+        qsa_uniform_five: false,
+    };
+    b_exec.qsa.as_mut().unwrap().max_position = 4095;
+    let key_4095 = b_exec.graph_key(&b_batch, staged_b).expect("key at 4095");
+    b_exec.qsa.as_mut().unwrap().max_position = 4096;
+    let key_4096 = b_exec.graph_key(&b_batch, staged_b).expect("key at 4096");
+    assert_eq!(key_4095.qsa_splits, 8);
+    assert_eq!(key_4096.qsa_splits, 8);
+    assert_eq!(key_4095.qsa_scores_tokens, key_4096.qsa_scores_tokens);
+    assert_eq!(key_4095.qsa_selector, key_4096.qsa_selector);
+    assert_eq!(key_4095.qsa_contiguous_pages, key_4096.qsa_contiguous_pages);
+    assert!(!key_4095.qsa_decode_cuda);
+    assert!(key_4096.qsa_decode_cuda);
+    assert_ne!(
+        key_4095, key_4096,
+        "GraphKey must separate max_position < 4096 (Triton) from >= 4096 (CUDA)"
+    );
+
+    // Execute graphed steps across the 4095 <-> 4096 boundary.
+    // 2 tokens per request: slot.position=4093 -> positions 4094..=4095 (max_position=4095);
+    // slot.position=4094 -> positions 4095..=4096 (max_position=4096).
+    let b_commits: Vec<_> = b_reqs.iter().map(|&r| (r, 1)).collect();
+    for &r in &b_reqs {
+        b_exec.slots[r.slot_index()].position = 4093;
+    }
+    mock::clear_launches();
+    let t_below_cap = b_exec.bench_step_generation(&b_batch).unwrap();
+    assert!(!t_below_cap.graph.replay, "max_position=4095 must capture");
+    let below_launches = mock::launches();
+    assert!(
+        below_launches
+            .iter()
+            .any(|l| l.name == "qsa_attention_split_direct_kernel"),
+        "max_position=4095 capture must launch Triton decode-fast"
+    );
+    assert!(below_launches.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_prefill_attn_direct_cuda"
+            | "qsa_prefill_attn_split_cuda"
+            | "qsa_prefill_attn_merge_cuda"
+    )));
+    assert_eq!(b_exec.graph_bucket_count(), 1);
+    b_exec.commit_many(&b_commits).unwrap();
+
+    // Another < 4096 step replays the Triton bucket.
+    for &r in &b_reqs {
+        b_exec.slots[r.slot_index()].position = 4092;
+    }
+    let t_below_rep = b_exec.bench_step_generation(&b_batch).unwrap();
+    assert!(
+        t_below_rep.graph.replay,
+        "max_position=4094 must replay Triton graph"
+    );
+    assert_eq!(b_exec.graph_bucket_count(), 1);
+    b_exec.commit_many(&b_commits).unwrap();
+
+    // Crossing to max_position=4096 must NOT replay the < 4096 Triton graph: captures CUDA graph.
+    for &r in &b_reqs {
+        b_exec.slots[r.slot_index()].position = 4094;
+    }
+    mock::clear_launches();
+    let t_above_cap = b_exec.bench_step_generation(&b_batch).unwrap();
+    assert!(
+        !t_above_cap.graph.replay,
+        "max_position=4096 must capture a distinct CUDA graph, never replay < 4096"
+    );
+    let above_launches = mock::launches();
+    assert!(
+        above_launches
+            .iter()
+            .any(|l| l.name == "qsa_prefill_attn_split_cuda")
+    );
+    assert!(
+        above_launches
+            .iter()
+            .any(|l| l.name == "qsa_prefill_attn_merge_cuda")
+    );
+    assert_eq!(b_exec.graph_bucket_count(), 2);
+    b_exec.commit_many(&b_commits).unwrap();
+
+    // Subsequent >= 4096 steps replay the CUDA bucket.
+    for &pos in &[4096i64, 4100, 4120] {
+        for &r in &b_reqs {
+            b_exec.slots[r.slot_index()].position = pos;
+        }
+        let t = b_exec.bench_step_generation(&b_batch).unwrap();
+        assert!(t.graph.replay, "pos={pos} must replay >= 4096 CUDA graph");
+        b_exec.commit_many(&b_commits).unwrap();
+    }
+    // Returning below 4096 replays the Triton bucket cleanly without creating a 3rd bucket.
+    for &r in &b_reqs {
+        b_exec.slots[r.slot_index()].position = 4093;
+    }
+    let t_back_below = b_exec.bench_step_generation(&b_batch).unwrap();
+    assert!(
+        t_back_below.graph.replay,
+        "returning to max_position=4095 must replay Triton graph"
+    );
+    assert_eq!(b_exec.graph_bucket_count(), 2);
+    b_exec.commit_many(&b_commits).unwrap();
+
+    // 2. Contiguous-page GraphKey distinction and static split-K replay with qsa_decode_fast OFF.
+    let opts = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(65_536),
+        pipeline_payload: true,
+        cuda_graph: true,
+        qsa_decode_cuda: true,
+        qsa_prefill_cuda_kernels: Some(prefill_pack.0.clone()),
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    let mut exec = load_range(&ctx, &package, &directory, &opts).unwrap();
+    let req = exec.acquire().unwrap();
+    exec.initialize_fresh(req).unwrap();
+
+    let batch = [decode(req, 5)];
+    let staged_contig = StagedStep {
+        tokens: 5,
+        qsa_contiguous_full80: false,
+        qsa_contiguous_pages: true,
+        qsa_uniform_five: true,
+    };
+    let staged_noncontig = StagedStep {
+        qsa_contiguous_pages: false,
+        ..staged_contig
+    };
+
+    // Below 4096 with qsa_decode_fast OFF: qsa_decode_cuda and qsa_contiguous_pages are both false.
+    exec.qsa.as_mut().unwrap().max_position = 4095;
+    let key_short = exec.graph_key(&batch, staged_contig).expect("short key");
+    assert!(!key_short.qsa_decode_cuda);
+    assert!(!key_short.qsa_contiguous_pages);
+    assert_eq!(key_short.qsa_splits, qsa::default_splits(5, 4095));
+
+    // At >= 4096: GraphKey distinguishes contiguous vs non-contiguous pages even when qsa_decode_fast is OFF.
+    exec.qsa.as_mut().unwrap().max_position = 4096;
+    let key_c = exec.graph_key(&batch, staged_contig).expect("graph key");
+    let key_nc = exec.graph_key(&batch, staged_noncontig).expect("graph key");
+    assert!(key_c.qsa_decode_cuda);
+    assert!(key_c.qsa_contiguous_pages);
+    assert!(!key_nc.qsa_contiguous_pages);
+    assert_ne!(key_c, key_nc);
+    let expected_s5 = exec
+        .qsa_prefill_cuda
+        .as_ref()
+        .expect("qsa_prefill_cuda loaded")
+        .decode_splits(5, exec.qsa_decode_cuda_splits);
+    assert_eq!(key_c.qsa_splits, expected_s5);
+
+    // Deep context (pos >= 4096): captures once, then replays every step across growing positions.
+    for (step_idx, pos) in [4096i64, 4101, 4106, 4111].into_iter().enumerate() {
+        exec.slots[req.slot_index()].position = pos;
+        let timing = exec.bench_step_generation(&[decode(req, 5)]).unwrap();
+        exec.commit(req, 4).unwrap();
+        if step_idx == 0 {
+            assert!(!timing.graph.replay, "first deep-context step captures");
+        } else {
+            assert!(
+                timing.graph.replay,
+                "deep step {step_idx} at pos={pos} must replay without eager fallback"
+            );
+        }
+    }
+    assert_eq!(exec.graph_bucket_count(), 1);
+}

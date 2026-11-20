@@ -26,8 +26,8 @@ use crate::executor::mtp::{
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels,
     GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_LARGE_STEP_TOKENS, MAX_REQUESTS,
-    MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, Request, SmallGemm,
-    W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors, pp_layer_ranges,
+    MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits, Request,
+    SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors, pp_layer_ranges,
 };
 
 use super::lookup_shadow::{LookupShadow, LookupTotals};
@@ -173,6 +173,7 @@ pub const ENGINE_USAGE: &str = "\
  --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --qsa-prefill-fast           Unit P14 opt-in raw SM80 CUDA Tensor-Core QSA prefill attention (--qsa-prefill-cuda-kernels DIR)\n\
+ --qsa-decode-cuda            Unit P19 opt-in raw SM80 CUDA Tensor-Core QSA decode attention at max_position >= 4096 reusing qsa_prefill_cuda with static graph-safe split-K (--qsa-decode-cuda-splits auto|1|2|4|8|16; --qsa-prefill-cuda-kernels DIR)\n\
  --qsa-scores-cuda            Unit P25 opt-in raw SM80 CUDA BF16 Tensor-Core tiled QSA prefill index scorer (--qsa-scores-cuda-kernels DIR)\n\
  --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)\n\
  --fast-pipeline-stage        fused PLE gather+dequant, zero-waste H2D staging, overlapped rank-0 host staging, parallel rank-0 commit, and persistent device-1 worker (opt-in; bit-exact)\n\
@@ -196,6 +197,7 @@ impl EngineConfig {
             "--qsa-decode-fast" => self.options.qsa_decode_fast = true,
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
             "--qsa-prefill-fast" => self.options.qsa_prefill_fast = true,
+            "--qsa-decode-cuda" => self.options.qsa_decode_cuda = true,
             "--qsa-scores-cuda" => self.options.qsa_scores_cuda = true,
             "--shared-int8" => self.options.shared_int8 = true,
             "--fast-pipeline-stage" => self.options.fast_pipeline_stage = true,
@@ -250,6 +252,7 @@ impl EngineConfig {
             | "--qsa-kernels"
             | "--qsa-cuda-kernels"
             | "--qsa-prefill-cuda-kernels"
+            | "--qsa-decode-cuda-splits"
             | "--qsa-scores-cuda-kernels"
             | "--max-context"
             | "--slots" => {
@@ -422,6 +425,9 @@ impl EngineConfig {
             "--qsa-prefill-cuda-kernels" => {
                 self.options.qsa_prefill_cuda_kernels = Some(PathBuf::from(value))
             }
+            "--qsa-decode-cuda-splits" => {
+                self.options.qsa_decode_cuda_splits = Some(QsaDecodeCudaSplits::parse(&value)?)
+            }
             "--qsa-scores-cuda-kernels" => {
                 self.options.qsa_scores_cuda_kernels = Some(PathBuf::from(value))
             }
@@ -504,8 +510,16 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
-        if !self.options.qsa_prefill_fast && self.options.qsa_prefill_cuda_kernels.is_some() {
-            return Err("--qsa-prefill-cuda-kernels requires --qsa-prefill-fast".to_owned());
+        if !(self.options.qsa_prefill_fast || self.options.qsa_decode_cuda)
+            && self.options.qsa_prefill_cuda_kernels.is_some()
+        {
+            return Err(
+                "--qsa-prefill-cuda-kernels requires --qsa-prefill-fast or --qsa-decode-cuda"
+                    .to_owned(),
+            );
+        }
+        if !self.options.qsa_decode_cuda && self.options.qsa_decode_cuda_splits.is_some() {
+            return Err("--qsa-decode-cuda-splits requires --qsa-decode-cuda".to_owned());
         }
         if !self.options.qsa_scores_cuda && self.options.qsa_scores_cuda_kernels.is_some() {
             return Err("--qsa-scores-cuda-kernels requires --qsa-scores-cuda".to_owned());
@@ -6585,6 +6599,54 @@ mod tests {
         assert_eq!(
             p25.options.qsa_scores_cuda_kernels,
             Some(PathBuf::from("qsa_scores_cuda"))
+        );
+
+        // Unit P19: --qsa-decode-cuda defaults off; strict validation on splits and kernels.
+        assert!(!EngineConfig::default().options.qsa_decode_cuda);
+        assert!(
+            EngineConfig::default()
+                .options
+                .qsa_decode_cuda_splits
+                .is_none()
+        );
+        let mut p19_bad = EngineConfig::default();
+        let mut p19_bad_args = ["--qsa-decode-cuda-splits", "auto"]
+            .into_iter()
+            .map(str::to_owned);
+        let flag = p19_bad_args.next().unwrap();
+        assert!(p19_bad.apply(&flag, &mut p19_bad_args).unwrap());
+        assert!(p19_bad.finish().is_err());
+
+        let mut p19_invalid = EngineConfig::default();
+        let mut p19_invalid_args = ["--qsa-decode-cuda-splits", "3"]
+            .into_iter()
+            .map(str::to_owned);
+        let flag = p19_invalid_args.next().unwrap();
+        assert!(p19_invalid.apply(&flag, &mut p19_invalid_args).is_err());
+
+        let mut p19 = EngineConfig::default();
+        let mut p19_args = [
+            "--qsa-decode-cuda",
+            "--qsa-decode-cuda-splits",
+            "1",
+            "--qsa-prefill-cuda-kernels",
+            "qsa_prefill_cuda",
+        ]
+        .into_iter()
+        .map(str::to_owned);
+        while let Some(flag) = p19_args.next() {
+            assert!(p19.apply(&flag, &mut p19_args).unwrap());
+        }
+        p19.finish().unwrap();
+        assert!(p19.options.qsa_decode_cuda);
+        assert!(!p19.options.qsa_prefill_fast);
+        assert_eq!(
+            p19.options.qsa_decode_cuda_splits,
+            Some(QsaDecodeCudaSplits::Fixed(1))
+        );
+        assert_eq!(
+            p19.options.qsa_prefill_cuda_kernels,
+            Some(PathBuf::from("qsa_prefill_cuda"))
         );
     }
 

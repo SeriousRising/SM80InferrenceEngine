@@ -94,9 +94,21 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
             self.assertEqual(payload["mode"], "dry-run")
             self.assertEqual(payload["m_values"], [1, 16, 64, 80])
             self.assertEqual(payload["visible_blocks"], [20, 512, 2048, 46080])
+            self.assertEqual(payload["decode_sweep_ms"], [1, 5, 20, 40])
+            self.assertEqual(payload["decode_sweep_splits"], [1, 2, 4, 8, 16])
+            self.assertEqual(len(payload["decode_sweep"]), 4)
             self.assertEqual(len(payload["kernels"]), 3)
             self.assertEqual(len(payload["matrix"]), 16)
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_decode_splits_static_wave_balancing_on_74_sms(self):
+        self.assertEqual(test_qsa_prefill_cuda.decode_splits(1, 74), 8)
+        self.assertEqual(test_qsa_prefill_cuda.decode_splits(5, 74), 8)
+        self.assertEqual(test_qsa_prefill_cuda.decode_splits(6, 74), 8)
+        self.assertEqual(test_qsa_prefill_cuda.decode_splits(16, 74), 8)
+        self.assertEqual(test_qsa_prefill_cuda.decode_splits(20, 74), 8)
+        self.assertEqual(test_qsa_prefill_cuda.decode_splits(40, 74), 8)
+        self.assertEqual(test_qsa_prefill_cuda.decode_splits(80, 74), 4)
 
     def test_prefill_splits_wave_balancing_on_74_sms(self):
         # Tiny context (20 visible blocks -> 84 tokens -> 3 tiles <= 4) uses direct kernel (1 split).
