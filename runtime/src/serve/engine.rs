@@ -71,6 +71,12 @@ pub struct EngineConfig {
     pub tool_call_header_newline: bool,
     /// `--thinking-budget N` (`sm80-serve` only); None is off.
     pub thinking_budget: Option<usize>,
+    /// `sm80-serve --overlap-mixed-turns`: overlap prefill and decode across
+    /// ranks instead of draining between turns (default off).
+    pub overlap_mixed_turns: bool,
+    /// `sm80-serve --rebalance-groups`: rebalance A/B MTP pipeline groups at
+    /// safe round boundaries when `|len(A) - len(B)| >= 2` (default off).
+    pub rebalance_groups: bool,
     gemm: String,
     cublaslt: Option<PathBuf>,
 }
@@ -104,6 +110,8 @@ impl Default for EngineConfig {
             group_prefix_cache: false,
             tool_call_header_newline: false,
             thinking_budget: None,
+            overlap_mixed_turns: false,
+            rebalance_groups: false,
             gemm: "triton".to_owned(),
             cublaslt: None,
         }
@@ -1315,6 +1323,12 @@ pub trait BatchBackend {
         ))
     }
 
+    /// Whether a prefill step is currently staged on rank 0 waiting for
+    /// its device-1 half.
+    fn prefill_staged(&self) -> bool {
+        false
+    }
+
     /// Finishes the staged prefill step and returns its outcomes in
     /// input order (empty when nothing is staged). While a step is
     /// staged its requests' rank-1 and drafter state is one chunk
@@ -1322,6 +1336,38 @@ pub trait BatchBackend {
     /// fork, and a cancel.
     fn prefill_drain(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
         Ok(Vec::new())
+    }
+
+    /// Mixed-turn overlap (Unit P8, `--overlap-mixed-turns`): finishes the
+    /// staged MTP verify batch on device 1 (rank 1 + accept + drafter + rank 0
+    /// commit) while staging `inputs`'s prefill rank-0 half on device 0.
+    /// Returns the completed MTP round outcomes; `inputs` stay staged as the
+    /// pending prefill step.
+    fn prefill_overlapped_with_mtp_finish(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+        flattened: bool,
+    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
+        let _ = (inputs, flattened);
+        Err(ApiError::internal(
+            "batched backend has no mixed-turn prefill+MTP overlap",
+        ))
+    }
+
+    /// Mixed-turn overlap (Unit P8, `--overlap-mixed-turns`): finishes any
+    /// staged prefill step on device 1 (rank 1 + drafter absorb) while staging
+    /// `inputs`'s decode verify rank-0 half on device 0. The finished mid-prompt
+    /// prefill step's outcomes are dropped, and `inputs` stay staged as the
+    /// pending MTP batch.
+    fn mtp_stage_overlapped_with_prefill_finish(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+    ) -> Result<(), ApiError> {
+        let _ = (inputs, forced);
+        Err(ApiError::internal(
+            "batched backend has no mixed-turn MTP+prefill overlap",
+        ))
     }
 
     /// One batched MTP round over every `(slot, current, drafts)`
@@ -1445,6 +1491,10 @@ impl BatchBackend for BatchedGenerator<'static, 'static> {
 
     fn prefill_overlap_enabled(&self) -> bool {
         self.overlap_prefill()
+    }
+
+    fn prefill_staged(&self) -> bool {
+        BatchedGenerator::prefill_staged(self)
     }
 
     fn prefill_overlapped(
@@ -1791,7 +1841,9 @@ impl MtpRoundTiming {
 /// by the staged step and must be re-presented unchanged) plus the
 /// generator's pending verify.
 struct PendingMtpGroup {
-    group: u8,
+    /// `Some(0 | 1)` for a `--pp-pipeline-mtp` A/B group; `None` for a
+    /// mixed-turn full-decode batch staged by `--overlap-mixed-turns`.
+    group: Option<u8>,
     slots: Vec<BatchedMtpSlot>,
     inputs: Vec<(i64, Vec<i32>)>,
     verify: PendingVerify,
@@ -1805,99 +1857,77 @@ struct MtpGroupInputs {
     forced: Vec<ForcedRows>,
 }
 
+/// Number of idle requests to move from the larger A/B pipeline group to the
+/// smaller one so tails stay balanced across GPUs (`--rebalance-groups`).
+/// Returns `0` when the groups already differ by fewer than 2 requests.
+fn rebalance_move_count(larger: usize, smaller: usize) -> usize {
+    if larger >= smaller + 2 {
+        (larger - smaller) / 2
+    } else {
+        0
+    }
+}
+
 #[derive(Default)]
-enum MtpPipelineState {
-    #[default]
-    Disabled,
-    Ready {
-        next_fill_group: u8,
-    },
-    Staged {
-        next_fill_group: u8,
-        pending: Box<PendingMtpGroup>,
-    },
+struct MtpPipelineState {
+    enabled: bool,
+    next_fill_group: u8,
+    pending: Option<Box<PendingMtpGroup>>,
 }
 
 impl MtpPipelineState {
     fn enabled(&self) -> bool {
-        !matches!(self, Self::Disabled)
+        self.enabled
     }
 
     fn next_fill_group(&self) -> u8 {
-        match self {
-            Self::Disabled => 0,
-            Self::Ready { next_fill_group }
-            | Self::Staged {
-                next_fill_group, ..
-            } => *next_fill_group,
+        if self.enabled {
+            self.next_fill_group
+        } else {
+            0
         }
     }
 
     fn set_next_fill_group(&mut self, next: u8) {
-        match self {
-            Self::Ready { next_fill_group }
-            | Self::Staged {
-                next_fill_group, ..
-            } => {
-                *next_fill_group = next;
-            }
-            Self::Disabled => {}
+        if self.enabled {
+            self.next_fill_group = next;
         }
     }
 
     fn pending(&self) -> Option<&PendingMtpGroup> {
-        match self {
-            Self::Staged { pending, .. } => Some(pending),
-            Self::Disabled | Self::Ready { .. } => None,
-        }
+        self.pending.as_deref()
     }
 
     fn take_pending(&mut self) -> Option<PendingMtpGroup> {
-        let next_fill_group = self.next_fill_group();
-        match std::mem::replace(self, Self::Ready { next_fill_group }) {
-            Self::Staged { pending, .. } => Some(*pending),
-            Self::Disabled => {
-                *self = Self::Disabled;
-                None
-            }
-            Self::Ready { .. } => None,
-        }
+        self.pending.take().map(|pending| *pending)
     }
 
     fn stage(&mut self, pending: PendingMtpGroup) -> Result<(), ApiError> {
-        let next_fill_group = self.next_fill_group();
-        match self {
-            Self::Ready { .. } => {
-                *self = Self::Staged {
-                    next_fill_group,
-                    pending: Box::new(pending),
-                };
-                Ok(())
-            }
-            Self::Disabled => Err(ApiError::internal(
+        if pending.group.is_some() && !self.enabled {
+            return Err(ApiError::internal(
                 "cannot stage a pipelined group while pipelining is disabled",
-            )),
-            Self::Staged { .. } => Err(ApiError::internal(
-                "cannot stage a second pipelined group before draining the first",
-            )),
+            ));
         }
+        if self.pending.is_some() {
+            return Err(ApiError::internal(
+                "cannot stage a second pipelined group before draining the first",
+            ));
+        }
+        self.pending = Some(Box::new(pending));
+        Ok(())
     }
 
     fn set_enabled(&mut self, enabled: bool) -> Result<(), ApiError> {
-        match (enabled, &self) {
-            (true, Self::Disabled) => {
-                *self = Self::Ready { next_fill_group: 0 };
-                Ok(())
-            }
-            (_, Self::Disabled) | (true, _) => Ok(()),
-            (false, Self::Ready { .. }) => {
-                *self = Self::Disabled;
-                Ok(())
-            }
-            (false, Self::Staged { .. }) => Err(ApiError::internal(
+        if !enabled && self.pending.is_some() {
+            return Err(ApiError::internal(
                 "cannot disable pipelining with a staged group",
-            )),
+            ));
         }
+        if enabled && !self.enabled {
+            self.next_fill_group = 0;
+        }
+        self.enabled = enabled;
+        Ok(())
     }
 }
 
@@ -1914,18 +1944,23 @@ pub struct BatchedMtpBackend {
     /// Request slots not yet released; reaching zero means the batch
     /// drained, which ends gap accounting until the next batch.
     live_slots: usize,
-    /// Pipelined MTP (`--pp-pipeline-mtp`, Unit OOO), default off.
+    /// Pipelined MTP (`--pp-pipeline-mtp`, Unit OOO) and mixed-turn staged
+    /// MTP (`--overlap-mixed-turns`, Unit P8), default off.
     pipeline: MtpPipelineState,
-    /// Stable group (0 or 1) per live request slot, indexed by the
-    /// target's rank-0 slot index and checked against the full request
-    /// identity. Assigned at admit to the smaller group; a request
-    /// never changes group while its slot lives. A retained slot
-    /// (`retain`) has no entry.
+    /// Group (0 or 1) per live request slot, indexed by the target's rank-0
+    /// slot index and checked against the full request identity. Assigned at
+    /// admit to the smaller group; fixed unless `--rebalance-groups` moves
+    /// idle slots at safe round boundaries. A retained slot (`retain`) has no
+    /// entry.
     groups: [Option<(Request, u8)>; MAX_REQUESTS],
     /// `--draft-sampling`: a sampled request's drafts are drawn from the
     /// drafter's distribution and verified with the speculative-sampling
     /// rule (docs/sampling.md). Default off.
     draft_sampling: bool,
+    /// `--overlap-mixed-turns` (Unit P8), default off.
+    overlap_mixed_turns: bool,
+    /// `--rebalance-groups` (Unit P8), default off.
+    rebalance_groups: bool,
 }
 
 impl BatchedMtpBackend {
@@ -1947,9 +1982,11 @@ impl BatchedMtpBackend {
             logged_stats: MtpAcceptanceStats::default(),
             timing: MtpRoundTiming::default(),
             live_slots: 0,
-            pipeline: MtpPipelineState::Disabled,
+            pipeline: MtpPipelineState::default(),
             groups: [None; MAX_REQUESTS],
             draft_sampling: false,
+            overlap_mixed_turns: false,
+            rebalance_groups: false,
         })
     }
 
@@ -1967,6 +2004,20 @@ impl BatchedMtpBackend {
         self.pipeline
             .set_enabled(enabled)
             .expect("a new backend has no staged group");
+        self
+    }
+
+    /// Enables cross-GPU mixed prefill+decode turn overlap
+    /// (`--overlap-mixed-turns`, Unit P8). Default off.
+    pub fn with_overlap_mixed_turns(mut self, enabled: bool) -> Self {
+        self.overlap_mixed_turns = enabled;
+        self
+    }
+
+    /// Enables A/B pipeline group rebalancing at safe round boundaries
+    /// (`--rebalance-groups`, Unit P8). Default off.
+    pub fn with_rebalance_groups(mut self, enabled: bool) -> Self {
+        self.rebalance_groups = enabled;
         self
     }
 
@@ -2282,6 +2333,10 @@ impl BatchBackend for BatchedMtpBackend {
         self.generator.overlap_prefill()
     }
 
+    fn prefill_staged(&self) -> bool {
+        self.generator.prefill_staged()
+    }
+
     fn prefill_overlapped(
         &mut self,
         inputs: &[BatchPrefillInput<'_, Self::Slot>],
@@ -2312,6 +2367,115 @@ impl BatchBackend for BatchedMtpBackend {
             .prefill_drain(Some(&mut self.drafter), self.draft_count)
             .map(prefill_outcomes)
             .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn prefill_overlapped_with_mtp_finish(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+        flattened: bool,
+    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
+        if !self.overlap_mixed_turns {
+            return Err(ApiError::internal(
+                "mixed prefill+MTP overlap called while --overlap-mixed-turns is disabled",
+            ));
+        }
+        let Some(pending) = self.pipeline.take_pending() else {
+            return Err(ApiError::internal(
+                "mixed prefill+MTP overlap needs a staged MTP batch",
+            ));
+        };
+        let finish_slots = pending.slots.clone();
+        let finish_drafter_slots: Vec<_> = finish_slots.iter().map(|slot| slot.drafter).collect();
+        let steps: Vec<_> = inputs
+            .iter()
+            .map(|input| PrefillStepInput {
+                request: input.slot.target,
+                token_ids: input.token_ids,
+                absorb: Some(mtp_absorb(input).0),
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        self.timing.round_started(started);
+        match self.generator.prefill_stage_overlapped_with_verify_finish(
+            &mut self.drafter,
+            pending.verify,
+            &finish_drafter_slots,
+            &steps,
+            flattened,
+            self.draft_count,
+        ) {
+            Ok((finish, step_timing)) => {
+                self.timing.pipeline_step_ended(&step_timing);
+                Ok(self.finish_pipeline_outcomes(finish_slots, finish))
+            }
+            Err(error) => {
+                let mut involved = finish_slots;
+                involved.extend(inputs.iter().map(|input| input.slot));
+                self.reset_pipeline_pending(&involved);
+                Err(ApiError::internal(error.to_string()))
+            }
+        }
+    }
+
+    fn mtp_stage_overlapped_with_prefill_finish(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+    ) -> Result<(), ApiError> {
+        if !self.overlap_mixed_turns {
+            return Err(ApiError::internal(
+                "mixed MTP+prefill overlap called while --overlap-mixed-turns is disabled",
+            ));
+        }
+        if inputs.is_empty() {
+            return Err(ApiError::internal(
+                "mixed MTP+prefill overlap needs at least one decode input",
+            ));
+        }
+        if !forced.is_empty() && forced.len() != inputs.len() {
+            return Err(ApiError::internal(
+                "mixed MTP+prefill overlap needs forced rows for every input or for none",
+            ));
+        }
+        if self.pipeline.pending().is_some() {
+            return Err(ApiError::internal(
+                "cannot stage a mixed MTP batch while another MTP batch is staged",
+            ));
+        }
+        let verify_inputs: Vec<(BatchedRequest, i64, &[i32])> = inputs
+            .iter()
+            .map(|(slot, current, drafts)| (slot.target, *current, drafts.as_slice()))
+            .collect();
+        let slots: Vec<_> = inputs.iter().map(|(slot, _, _)| *slot).collect();
+        let started = std::time::Instant::now();
+        self.timing.round_started(started);
+        match self.generator.verify_stage_overlapped_with_prefill_finish(
+            Some(&mut self.drafter),
+            &verify_inputs,
+            forced,
+            self.draft_count,
+        ) {
+            Ok((verify, _prefill_outcomes)) => {
+                if let Err(error) = self.pipeline.stage(PendingMtpGroup {
+                    group: None,
+                    slots: slots.clone(),
+                    inputs: inputs
+                        .iter()
+                        .map(|(_, current, drafts)| (*current, drafts.clone()))
+                        .collect(),
+                    verify,
+                }) {
+                    self.reset_pipeline_pending(&slots);
+                    return Err(error);
+                }
+                self.timing.fill_staged();
+                Ok(())
+            }
+            Err(error) => {
+                self.reset_pipeline_pending(&slots);
+                Err(ApiError::internal(error.to_string()))
+            }
+        }
     }
 
     fn mtp_round(
@@ -2427,6 +2591,33 @@ impl BatchBackend for BatchedMtpBackend {
         let started = std::time::Instant::now();
         self.timing.round_started(started);
         let Some(pending) = self.pipeline.take_pending() else {
+            // Rebalance A/B groups at safe round boundaries (nothing staged)
+            // when `--rebalance-groups` is enabled and `|len(A) - len(B)| >= 2`.
+            if self.rebalance_groups {
+                let len0 = by_group[0].inputs.len();
+                let len1 = by_group[1].inputs.len();
+                let (from, to) = if len0 > len1 { (0, 1) } else { (1, 0) };
+                let move_count =
+                    rebalance_move_count(by_group[from].inputs.len(), by_group[to].inputs.len());
+                if move_count > 0 {
+                    let split_at = by_group[from].inputs.len() - move_count;
+                    for (slot, _, _) in &by_group[from].inputs[split_at..] {
+                        self.groups[slot.target.rank0.slot_index()] =
+                            Some((slot.target.rank0, to as u8));
+                    }
+                    // Rebuild both groups in `inputs` order so a staged group's
+                    // slot order matches the positional snapshot check on the
+                    // next call.
+                    by_group = [MtpGroupInputs::default(), MtpGroupInputs::default()];
+                    for (index, (slot, current, drafts)) in inputs.iter().enumerate() {
+                        let group = &mut by_group[usize::from(self.group_of(*slot))];
+                        group.inputs.push((*slot, *current, drafts.clone()));
+                        if !forced.is_empty() {
+                            group.forced.push(forced_rows_of(forced, index).to_vec());
+                        }
+                    }
+                }
+            }
             // Pipeline fill: stage one present group on rank 0; its
             // outcomes land on the next call. Fills alternate the
             // preferred group, so a fill after a drain does not
@@ -2452,7 +2643,7 @@ impl BatchBackend for BatchedMtpBackend {
             {
                 Ok(verify) => {
                     self.pipeline.stage(PendingMtpGroup {
-                        group,
+                        group: Some(group),
                         slots: start.iter().map(|(slot, _, _)| *slot).collect(),
                         inputs: start
                             .into_iter()
@@ -2466,11 +2657,45 @@ impl BatchBackend for BatchedMtpBackend {
                 Err(error) => Err(internal(error)),
             };
         };
+        let Some(pending_group) = pending.group else {
+            // A mixed-turn full-decode batch stayed staged after prefill ended
+            // (e.g. the last prefiller was cancelled): validate its snapshot
+            // and finish it serially, returning the pipeline to Ready.
+            let snapshot_ok = pending.slots.iter().zip(&pending.inputs).all(
+                |(staged, (staged_current, staged_drafts))| {
+                    inputs
+                        .iter()
+                        .find(|(slot, _, _)| slot == staged)
+                        .is_some_and(|(_, current, drafts)| {
+                            current == staged_current && drafts == staged_drafts
+                        })
+                },
+            );
+            if !snapshot_ok {
+                self.pipeline.stage(pending)?;
+                self.reset_pipeline_pending(&[]);
+                return Err(ApiError::internal(
+                    "pipelined MTP inputs changed for a staged request",
+                ));
+            }
+            let finish_slots = pending.slots.clone();
+            let finish_drafter_slots: Vec<_> =
+                finish_slots.iter().map(|slot| slot.drafter).collect();
+            return match self.generator.verify_finish_pending(
+                &mut self.drafter,
+                pending.verify,
+                &finish_drafter_slots,
+                self.draft_count,
+            ) {
+                Ok(finish) => Ok(self.finish_pipeline_outcomes(finish_slots, finish)),
+                Err(error) => Err(internal(error)),
+            };
+        };
         // The pending group's slots must be re-presented with the
         // exact inputs their staged step consumed; the scheduler
         // never touches a staged request's current token or drafts,
         // so a mismatch is a scheduler bug, never a new round.
-        let presented = &by_group[usize::from(pending.group)].inputs;
+        let presented = &by_group[usize::from(pending_group)].inputs;
         let snapshot_ok = presented.len() == pending.slots.len()
             && presented
                 .iter()
@@ -2491,9 +2716,25 @@ impl BatchBackend for BatchedMtpBackend {
         let finish_slots = pending.slots.clone();
         let finish_drafter_slots: Vec<_> = finish_slots.iter().map(|slot| slot.drafter).collect();
         let MtpGroupInputs {
-            inputs: start,
-            forced: start_forced,
-        } = std::mem::take(&mut by_group[usize::from(1 - pending.group)]);
+            inputs: mut start,
+            forced: mut start_forced,
+        } = std::mem::take(&mut by_group[usize::from(1 - pending_group)]);
+        if self.rebalance_groups {
+            // Only idle slots in `start` may move; staged slots in `pending`
+            // are never moved. Moved slots stay idle for this half-step and
+            // join `pending_group` on the next round.
+            let move_count = rebalance_move_count(start.len(), pending.slots.len());
+            if move_count > 0 {
+                let split_at = start.len() - move_count;
+                for (slot, _, _) in start.drain(split_at..) {
+                    self.groups[slot.target.rank0.slot_index()] =
+                        Some((slot.target.rank0, pending_group));
+                }
+                if !start_forced.is_empty() {
+                    start_forced.truncate(split_at);
+                }
+            }
+        }
         if start.is_empty() {
             // Only the staged group is decoding: finish it serially
             // (no overlap partner this call).
@@ -2523,7 +2764,7 @@ impl BatchBackend for BatchedMtpBackend {
             Ok((verify, finish, step_timing)) => {
                 self.timing.pipeline_step_ended(&step_timing);
                 self.pipeline.stage(PendingMtpGroup {
-                    group: 1 - pending.group,
+                    group: Some(1 - pending_group),
                     slots: start_slots,
                     inputs: start
                         .into_iter()
@@ -3015,6 +3256,8 @@ pub struct BatchedScheduler<B: BatchBackend> {
     requests: Vec<SchedRequest<B::Slot>>,
     prefill_turn: bool,
     batched_prefill: bool,
+    /// `--overlap-mixed-turns` (Unit P8), default off.
+    overlap_mixed_turns: bool,
     /// Events produced by a pipeline drain inside `cancel` (which
     /// has no event channel); flushed at the next `step`, ahead of
     /// that step's own events, so per-request order is preserved.
@@ -3051,6 +3294,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             requests: Vec::new(),
             prefill_turn: true,
             batched_prefill: false,
+            overlap_mixed_turns: false,
             queued_events: Vec::new(),
             groups: Vec::new(),
             prefix_cache: PrefixCache {
@@ -3170,6 +3414,19 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     pub fn with_batched_prefill(mut self, enabled: bool) -> Self {
         self.batched_prefill = enabled;
         self
+    }
+
+    /// Enables cross-GPU mixed prefill+decode turn overlap and batched-prefill
+    /// prefix retention (`--overlap-mixed-turns`, Unit P8). Default off.
+    pub fn with_overlap_mixed_turns(mut self, enabled: bool) -> Self {
+        self.overlap_mixed_turns = enabled;
+        self
+    }
+
+    fn mixed_overlap_active(&self) -> bool {
+        self.overlap_mixed_turns
+            && self.backend.draft_count() > 0
+            && self.backend.prefill_overlap_enabled()
     }
 
     pub fn backend(&self) -> &B {
@@ -3312,10 +3569,28 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             // most recently used; plain LRU would cost another
             // conversation its entry on every turn.
             let entries = &mut self.prefix_cache.entries;
-            let superseded = entries
-                .iter()
-                .position(|entry| tokens.starts_with(&entry.tokens));
-            let evicted = entries.remove(superseded.unwrap_or(0));
+            let victim = if self.overlap_mixed_turns {
+                // Never let a single longer prompt evict a shared entry ahead
+                // of an unshared older entry: supersede an unshared prefix
+                // first, else evict the LRU unshared entry, else fall back to
+                // shared prefix / LRU.
+                entries
+                    .iter()
+                    .position(|entry| !entry.shared && tokens.starts_with(&entry.tokens))
+                    .or_else(|| entries.iter().position(|entry| !entry.shared))
+                    .or_else(|| {
+                        entries
+                            .iter()
+                            .position(|entry| tokens.starts_with(&entry.tokens))
+                    })
+                    .unwrap_or(0)
+            } else {
+                entries
+                    .iter()
+                    .position(|entry| tokens.starts_with(&entry.tokens))
+                    .unwrap_or(0)
+            };
+            let evicted = entries.remove(victim);
             self.prefix_cache.stats.evictions += 1;
             self.backend.release(evicted.slot)?;
         }
@@ -3531,17 +3806,31 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 },
             )
             .collect();
-        let outcomes = if !overlap {
-            Some(self.backend.prefill_chunks(&inputs)?)
-        } else {
-            self.backend
-                .prefill_overlapped(&inputs, self.batched_prefill)?;
-            if boundary {
+        let (outcomes, mtp_outcomes) = if !overlap {
+            (Some(self.backend.prefill_chunks(&inputs)?), None)
+        } else if self.mixed_overlap_active() && self.backend.mtp_pipeline_pending() {
+            let mtp_outcomes = self
+                .backend
+                .prefill_overlapped_with_mtp_finish(&inputs, self.batched_prefill)?;
+            let outcomes = if boundary {
                 Some(self.backend.prefill_drain()?)
             } else {
                 None
-            }
+            };
+            (outcomes, Some(mtp_outcomes))
+        } else {
+            self.backend
+                .prefill_overlapped(&inputs, self.batched_prefill)?;
+            let outcomes = if boundary {
+                Some(self.backend.prefill_drain()?)
+            } else {
+                None
+            };
+            (outcomes, None)
         };
+        if let Some(mtp_outcomes) = mtp_outcomes {
+            self.apply_mtp_outcomes(mtp_outcomes, None, events)?;
+        }
         if outcomes
             .as_ref()
             .is_some_and(|outcomes| outcomes.len() != plans.len())
@@ -3564,8 +3853,13 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             request.advance_prefill(end)?;
             // The kernels round by the step's flattened row count, and row
             // packing can leave the chunk grid: state from a shared step is
-            // not what the request computes alone, so it is never kept.
-            if let (true, SchedPhase::Prefilling { retain_at, .. }) = (shared, &mut request.phase) {
+            // not what the request computes alone, so it is dropped by default.
+            // With `--overlap-mixed-turns`, preserve `retain_at` so clean
+            // retain boundaries still populate the prefix cache under batched
+            // prefill.
+            if let (true, SchedPhase::Prefilling { retain_at, .. }) =
+                (shared && !self.overlap_mixed_turns, &mut request.phase)
+            {
                 *retain_at = None;
             }
             if end == request.prompt.len() {
@@ -3596,14 +3890,9 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         Ok(())
     }
 
-    /// One batched MTP round over every decoding request (Unit III):
-    /// each request verifies its own drafts against its own current
-    /// token, emits the round's tokens truncated at its cap and at (and
-    /// including) its first EOS — the serial engine's per-round
-    /// emission rule — and keeps the next round's drafts the backend
-    /// drafted for it. Finished requests release both their target and
-    /// drafter slots through `finish`.
-    fn step_mtp_round(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
+    fn collect_mtp_inputs(
+        &self,
+    ) -> Result<(Vec<(B::Slot, i64, Vec<i32>)>, Vec<ForcedRows>), ApiError> {
         let draft_count = self.backend.draft_count();
         let mut inputs = Vec::new();
         let mut forced = Vec::new();
@@ -3628,6 +3917,33 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 ));
             }
         }
+        Ok((inputs, forced))
+    }
+
+    /// Mixed-turn decode half (`--overlap-mixed-turns`): finishes any staged
+    /// mid-prompt prefill step on device 1 while staging every active decoder's
+    /// verify step on device 0; the staged decoders' outcomes land on the next
+    /// prefill turn (or on drain if prefill ends early).
+    fn step_mtp_stage_overlapped(&mut self) -> Result<(), ApiError> {
+        let (inputs, forced) = self.collect_mtp_inputs()?;
+        self.backend
+            .mtp_stage_overlapped_with_prefill_finish(&inputs, &forced)
+    }
+
+    /// One batched MTP round over every decoding request (Unit III):
+    /// each request verifies its own drafts against its own current
+    /// token, emits the round's tokens truncated at its cap and at (and
+    /// including) its first EOS — the serial engine's per-round
+    /// emission rule — and keeps the next round's drafts the backend
+    /// drafted for it. Finished requests release both their target and
+    /// drafter slots through `finish`.
+    fn step_mtp_round(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
+        // A mixed-turn decode batch can remain staged after the last prefiller
+        // cancels; if `--pp-pipeline-mtp` is off, finish it serially here.
+        if self.backend.mtp_pipeline_pending() && !self.backend.mtp_pipeline_enabled() {
+            return self.drain_mtp_pipeline(None, events);
+        }
+        let (inputs, forced) = self.collect_mtp_inputs()?;
         // Pipelined rounds return outcomes for the completed group
         // only; the staged group's requests keep their current token
         // and drafts untouched for the next call. While a request is
@@ -3772,25 +4088,27 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         let has_decode = self.requests.iter().any(|request| request.is_decoding());
         if has_prefill && (!has_decode || self.prefill_turn) {
             self.prefill_turn = false;
-            // Prefill steps both ranks and the drafter; a staged
-            // pipelined group must finish first (see
-            // `drain_mtp_pipeline` for the admission-burst cost).
-            self.drain_mtp_pipeline(None, events)?;
             // An exact hit is at its fork boundary before its first
             // prefill and must fork before any suffix rows are packed.
-            if self.prefix_cache.groups
+            let exact_group_fork = self.prefix_cache.groups
                 && self.groups.iter().any(|group| {
                     !group.unforked.is_empty()
                         && self.requests.iter().any(|request| {
                             request.id == group.members[0] && request.prefilled() == Some(group.cut)
                         })
-                })
-            {
+                });
+            if exact_group_fork {
+                self.drain_mtp_pipeline(None, events)?;
                 self.backend.prefill_drain()?;
                 self.advance_groups(events)?;
                 if !self.requests.iter().any(SchedRequest::is_prefilling) {
                     return Ok(());
                 }
+            } else if !(self.mixed_overlap_active() && self.backend.mtp_pipeline_pending()) {
+                // Prefill steps both ranks and the drafter; a staged
+                // pipelined group must finish first unless mixed-turn
+                // overlap will finish it beside this prefill's rank-0 half.
+                self.drain_mtp_pipeline(None, events)?;
             }
             if self.batched_prefill || self.backend.prefill_overlap_enabled() {
                 self.step_prefill_batch(events)?;
@@ -3842,6 +4160,14 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             }
             self.retain_prefixes()?;
             return self.advance_groups(events);
+        }
+        if has_decode
+            && has_prefill
+            && self.mixed_overlap_active()
+            && !self.backend.mtp_pipeline_pending()
+        {
+            self.prefill_turn = true;
+            return self.step_mtp_stage_overlapped();
         }
         // A staged prefill step owes rank 1 and the drafter its chunk, and
         // in peer mode still names rank 0's payload rows.
@@ -4162,9 +4488,14 @@ pub fn native_batched_engine(
     match drafter {
         Some(drafter) => {
             let drafter = drafter.into_batched().map_err(|error| error.to_string())?;
+            let overlap_mixed =
+                config.overlap_mixed_turns && config.pp_overlap_prefill && config.mtp > 0;
+            let rebalance_groups = config.rebalance_groups && pipeline_mtp;
             let backend = BatchedMtpBackend::new(generator, drafter, config.mtp)?
                 .with_pipeline_mtp(pipeline_mtp)
-                .with_draft_sampling(config.draft_sampling);
+                .with_draft_sampling(config.draft_sampling)
+                .with_overlap_mixed_turns(overlap_mixed)
+                .with_rebalance_groups(rebalance_groups);
             Ok(Box::new(
                 BatchedScheduler::new(
                     backend,
@@ -4174,6 +4505,7 @@ pub fn native_batched_engine(
                     eos_ids,
                 )
                 .with_batched_prefill(batched_prefill)
+                .with_overlap_mixed_turns(overlap_mixed)
                 .with_prefix_cache(prefix_cache)
                 .with_group_prefix_cache(config.group_prefix_cache)
                 .with_lookup_shadow(config.lookup_shadow)
@@ -4321,6 +4653,31 @@ pub struct FakeBatchBackend {
     pub prefill_overlap_steps: usize,
     /// Staged steps finished by a drain (witness).
     pub prefill_drains: usize,
+    /// Mixed-turn overlap (Unit P8, `--overlap-mixed-turns`).
+    pub overlap_mixed_turns: bool,
+    /// Rebalance A/B pipeline groups (Unit P8, `--rebalance-groups`).
+    pub rebalance_groups: bool,
+    /// Explicit A/B group overrides per slot (defaults to `slot % 2`).
+    pub slot_groups: std::collections::HashMap<usize, usize>,
+    /// Pipeline group (0 or 1) of `pipeline_pending`, or `None` when staged
+    /// as a mixed-turn full-decode batch.
+    pub pipeline_pending_group: Option<usize>,
+    /// Witness: mixed steps finishing `PendingPrefill` on GPU 1 while staging
+    /// decode verify on GPU 0.
+    pub mixed_prefill_r1_decode_r0_steps: usize,
+    /// Witness: mixed steps finishing `PendingMtp` on GPU 1 while staging
+    /// prefill on GPU 0.
+    pub mixed_decode_r1_prefill_r0_steps: usize,
+    /// Witness: count of A/B rebalance moves performed.
+    pub group_rebalances: usize,
+    /// Witness: `(len_group_0, len_group_1)` observed at each `mtp_round_pipelined`
+    /// boundary after any rebalancing.
+    pub group_size_history: Vec<(usize, usize)>,
+    /// 1-indexed failure injection for mixed-overlap calls.
+    pub fail_mixed_prefill_overlap_on_call: Option<usize>,
+    pub fail_mixed_decode_overlap_on_call: Option<usize>,
+    pub mixed_prefill_overlap_calls: usize,
+    pub mixed_decode_overlap_calls: usize,
 }
 
 /// One request's input to a round of the fake: slot, current token, drafts.
@@ -4375,11 +4732,26 @@ impl Default for FakeBatchBackend {
             prefill_staged: None,
             prefill_overlap_steps: 0,
             prefill_drains: 0,
+            overlap_mixed_turns: false,
+            rebalance_groups: false,
+            slot_groups: std::collections::HashMap::new(),
+            pipeline_pending_group: None,
+            mixed_prefill_r1_decode_r0_steps: 0,
+            mixed_decode_r1_prefill_r0_steps: 0,
+            group_rebalances: 0,
+            group_size_history: Vec::new(),
+            fail_mixed_prefill_overlap_on_call: None,
+            fail_mixed_decode_overlap_on_call: None,
+            mixed_prefill_overlap_calls: 0,
+            mixed_decode_overlap_calls: 0,
         }
     }
 }
 
 impl FakeBatchBackend {
+    pub fn fake_group_of(&self, slot: usize) -> usize {
+        self.slot_groups.get(&slot).copied().unwrap_or(slot % 2)
+    }
     pub fn live_slots(&self) -> usize {
         self.slots.len()
     }
@@ -4740,6 +5112,15 @@ impl BatchBackend for FakeBatchBackend {
 
     fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
         if self
+            .pipeline_pending
+            .as_ref()
+            .is_some_and(|pending| pending.iter().any(|(staged, _, _)| *staged == slot))
+        {
+            return Err(ApiError::internal(
+                "fake backend release of a staged pipelined slot",
+            ));
+        }
+        if self
             .prefill_staged
             .as_ref()
             .is_some_and(|staged| staged.chunks.iter().any(|chunk| chunk.0 == slot))
@@ -4748,6 +5129,7 @@ impl BatchBackend for FakeBatchBackend {
                 "fake backend release of a slot whose prefill chunk is staged",
             ));
         }
+        self.slot_groups.remove(&slot);
         let Some(finished) = self.slots.remove(&slot) else {
             return Err(ApiError::internal("fake backend double release"));
         };
@@ -4931,6 +5313,10 @@ impl BatchBackend for FakeBatchBackend {
         self.prefill_overlap
     }
 
+    fn prefill_staged(&self) -> bool {
+        self.prefill_staged.is_some()
+    }
+
     fn prefill_overlapped(
         &mut self,
         inputs: &[BatchPrefillInput<'_, Self::Slot>],
@@ -4982,6 +5368,137 @@ impl BatchBackend for FakeBatchBackend {
         self.finish_staged_prefill()
     }
 
+    fn prefill_overlapped_with_mtp_finish(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+        flattened: bool,
+    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
+        if !self.overlap_mixed_turns || !self.prefill_overlap || self.mtp == 0 {
+            return Err(ApiError::internal(
+                "fake backend mixed prefill+MTP overlap is disabled",
+            ));
+        }
+        self.no_staged_prefill("mixed overlapped prefill")?;
+        if inputs.is_empty() || (!flattened && inputs.len() != 1) {
+            return Err(ApiError::internal(
+                "fake backend mixed overlapped prefill needs one chunk unless flattened",
+            ));
+        }
+        let Some(pending) = self.pipeline_pending.take() else {
+            return Err(ApiError::internal(
+                "fake backend mixed overlapped prefill needs a staged MTP batch",
+            ));
+        };
+        self.pipeline_pending_group = None;
+        let pending_forced = std::mem::take(&mut self.pipeline_forced);
+        if inputs
+            .iter()
+            .any(|input| pending.iter().any(|(slot, _, _)| *slot == input.slot))
+        {
+            return Err(ApiError::internal(
+                "fake backend mixed overlapped prefill shares a slot with staged MTP",
+            ));
+        }
+        if inputs
+            .iter()
+            .any(|input| !self.slots.contains_key(&input.slot))
+        {
+            return Err(ApiError::internal(
+                "fake backend prefill on a released slot",
+            ));
+        }
+        self.mixed_prefill_overlap_calls += 1;
+        if self.fail_mixed_prefill_overlap_on_call == Some(self.mixed_prefill_overlap_calls) {
+            return Err(ApiError::internal(
+                "fake backend mixed prefill+MTP overlap failure",
+            ));
+        }
+        let slots: Vec<_> = pending.iter().map(|(slot, _, _)| *slot).collect();
+        let outcomes = self.mtp_round(&pending, &pending_forced)?;
+        self.mixed_decode_r1_prefill_r0_steps += 1;
+        self.prefill_staged = Some(FakeStagedPrefill {
+            chunks: inputs
+                .iter()
+                .map(|input| {
+                    (
+                        input.slot,
+                        input.token_ids.to_vec(),
+                        input.next_first,
+                        input.want_drafts,
+                    )
+                })
+                .collect(),
+            flattened,
+        });
+        Ok(slots.into_iter().zip(outcomes).collect())
+    }
+
+    fn mtp_stage_overlapped_with_prefill_finish(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+    ) -> Result<(), ApiError> {
+        if !self.overlap_mixed_turns || !self.prefill_overlap || self.mtp == 0 {
+            return Err(ApiError::internal(
+                "fake backend mixed MTP+prefill overlap is disabled",
+            ));
+        }
+        if self.pipeline_pending.is_some() {
+            return Err(ApiError::internal(
+                "fake backend mixed MTP stage while another MTP batch is staged",
+            ));
+        }
+        if inputs.is_empty() {
+            return Err(ApiError::internal(
+                "fake backend mixed MTP stage needs at least one input",
+            ));
+        }
+        if let Some(staged) = &self.prefill_staged
+            && inputs
+                .iter()
+                .any(|(slot, _, _)| staged.chunks.iter().any(|chunk| chunk.0 == *slot))
+        {
+            return Err(ApiError::internal(
+                "fake backend mixed MTP stage shares a slot with staged prefill",
+            ));
+        }
+        for (slot, current, drafts) in inputs {
+            let fake = self
+                .slots
+                .get(slot)
+                .ok_or_else(|| ApiError::internal("fake backend MTP stage on a released slot"))?;
+            if fake.last_output.map(i64::from) != Some(*current) {
+                return Err(ApiError::internal(
+                    "fake backend MTP current token is not this slot's last output",
+                ));
+            }
+            if drafts.len() != self.mtp || *drafts != fake.drafts {
+                return Err(ApiError::internal(
+                    "fake backend MTP drafts are not this slot's drafts",
+                ));
+            }
+        }
+        self.mixed_decode_overlap_calls += 1;
+        if self.fail_mixed_decode_overlap_on_call == Some(self.mixed_decode_overlap_calls) {
+            self.prefill_staged = None;
+            return Err(ApiError::internal(
+                "fake backend mixed MTP+prefill overlap failure",
+            ));
+        }
+        if self.prefill_staged.is_some() {
+            self.mixed_prefill_r1_decode_r0_steps += 1;
+            self.finish_staged_prefill()?;
+        }
+        self.pipeline_pending = Some(inputs.to_vec());
+        self.pipeline_pending_group = None;
+        self.pipeline_forced = if forced.is_empty() {
+            Vec::new()
+        } else {
+            forced.to_vec()
+        };
+        Ok(())
+    }
+
     fn mtp_pipeline_enabled(&self) -> bool {
         self.mtp_pipeline && self.mtp > 0
     }
@@ -5007,52 +5524,126 @@ impl BatchBackend for FakeBatchBackend {
                 "fake backend pipelined MTP round needs inputs",
             ));
         }
-        // The inputs of one parity, each with its forced rows.
-        let staged = |parity: usize| -> (Vec<FakeRoundInput>, Vec<ForcedRows>) {
-            inputs
-                .iter()
-                .enumerate()
-                .filter(|(_, (slot, _, _))| slot % 2 == parity)
-                .map(|(index, input)| (input.clone(), forced_rows_of(forced, index).to_vec()))
-                .unzip()
-        };
+        // Partition by group, preserving scheduler order.
+        let mut by_group: [(Vec<FakeRoundInput>, Vec<ForcedRows>); 2] =
+            [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+        for (index, input) in inputs.iter().enumerate() {
+            let group = self.fake_group_of(input.0);
+            by_group[group].0.push(input.clone());
+            if !forced.is_empty() {
+                by_group[group]
+                    .1
+                    .push(forced_rows_of(forced, index).to_vec());
+            }
+        }
+        let pending_group = self.pipeline_pending_group.take();
         let Some(pending) = self.pipeline_pending.take() else {
+            if self.rebalance_groups {
+                let len0 = by_group[0].0.len();
+                let len1 = by_group[1].0.len();
+                let (from, to) = if len0 > len1 { (0, 1) } else { (1, 0) };
+                let move_count = rebalance_move_count(by_group[from].0.len(), by_group[to].0.len());
+                if move_count > 0 {
+                    let split_at = by_group[from].0.len() - move_count;
+                    for (slot, _, _) in &by_group[from].0[split_at..] {
+                        self.slot_groups.insert(*slot, to);
+                    }
+                    by_group = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+                    for (index, input) in inputs.iter().enumerate() {
+                        let group = self.fake_group_of(input.0);
+                        by_group[group].0.push(input.clone());
+                        if !forced.is_empty() {
+                            by_group[group]
+                                .1
+                                .push(forced_rows_of(forced, index).to_vec());
+                        }
+                    }
+                    self.group_rebalances += 1;
+                }
+            }
+            self.group_size_history
+                .push((by_group[0].0.len(), by_group[1].0.len()));
             // Fills alternate the preferred parity, like the real
             // backend's groups.
             let preferred = self.pipeline_next_fill;
-            let parity = if inputs.iter().any(|(slot, _, _)| slot % 2 == preferred) {
+            let parity = if !by_group[preferred].0.is_empty() {
                 preferred
             } else {
                 1 - preferred
             };
             self.pipeline_next_fill = 1 - parity;
-            let (next, next_forced) = staged(parity);
+            let (next, next_forced) = std::mem::take(&mut by_group[parity]);
             self.pipeline_pending = Some(next);
+            self.pipeline_pending_group = Some(parity);
             self.pipeline_forced = next_forced;
             return Ok(Vec::new());
         };
+        let Some(pending_parity) = pending_group else {
+            // Mixed-turn full-decode batch finishing after prefill ended.
+            for (slot, current, drafts) in &pending {
+                let presented = inputs.iter().find(|(other, _, _)| other == slot);
+                if presented.map(|(_, c, d)| (c, d)) != Some((current, drafts)) {
+                    return Err(ApiError::internal(
+                        "fake backend pipelined inputs changed for a staged slot",
+                    ));
+                }
+            }
+            let slots: Vec<_> = pending.iter().map(|(slot, _, _)| *slot).collect();
+            let pending_forced = std::mem::take(&mut self.pipeline_forced);
+            let outcomes = self.mtp_round(&pending, &pending_forced)?;
+            return Ok(slots.into_iter().zip(outcomes).collect());
+        };
         self.pipeline_steps += 1;
-        // Staged slots must come back with identical inputs, exactly
-        // the real backend's snapshot contract.
-        for (slot, current, drafts) in &pending {
-            let presented = inputs.iter().find(|(other, _, _)| other == slot);
-            if presented.map(|(_, c, d)| (c, d)) != Some((current, drafts)) {
-                return Err(ApiError::internal(
-                    "fake backend pipelined inputs changed for a staged slot",
-                ));
+        // Staged slots must come back in the exact same order with identical
+        // inputs, matching `BatchedMtpBackend`'s positional snapshot contract.
+        let presented = &by_group[pending_parity].0;
+        let snapshot_ok = presented.len() == pending.len()
+            && presented.iter().zip(&pending).all(
+                |((slot, current, drafts), (staged, staged_current, staged_drafts))| {
+                    slot == staged && current == staged_current && drafts == staged_drafts
+                },
+            );
+        if !snapshot_ok {
+            return Err(ApiError::internal(
+                "fake backend pipelined inputs changed for a staged slot",
+            ));
+        }
+        let (mut next, mut next_forced) = std::mem::take(&mut by_group[1 - pending_parity]);
+        let mut moved = 0usize;
+        if self.rebalance_groups {
+            let move_count = rebalance_move_count(next.len(), pending.len());
+            if move_count > 0 {
+                let split_at = next.len() - move_count;
+                for (slot, _, _) in next.drain(split_at..) {
+                    self.slot_groups.insert(slot, pending_parity);
+                }
+                if !next_forced.is_empty() {
+                    next_forced.truncate(split_at);
+                }
+                moved = move_count;
+                self.group_rebalances += 1;
             }
         }
-        let pending_parity = pending[0].0 % 2;
+        let counts = if pending_parity == 0 {
+            (pending.len() + moved, next.len())
+        } else {
+            (next.len(), pending.len() + moved)
+        };
+        self.group_size_history.push(counts);
         let slots: Vec<_> = pending.iter().map(|(slot, _, _)| *slot).collect();
         let pending_forced = std::mem::take(&mut self.pipeline_forced);
         let outcomes = self.mtp_round(&pending, &pending_forced)?;
-        let (next, next_forced) = staged(1 - pending_parity);
         self.pipeline_pending = (!next.is_empty()).then_some(next);
+        self.pipeline_pending_group = self
+            .pipeline_pending
+            .is_some()
+            .then_some(1 - pending_parity);
         self.pipeline_forced = next_forced;
         Ok(slots.into_iter().zip(outcomes).collect())
     }
 
     fn mtp_pipeline_drain(&mut self) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
+        self.pipeline_pending_group = None;
         let Some(pending) = self.pipeline_pending.take() else {
             return Ok(Vec::new());
         };
@@ -10265,5 +10856,766 @@ mod tests {
             [(0, NEWLINE)]
         );
         assert_eq!(forced_rows(None, None, &both, &[]), []);
+    }
+
+    fn mixed_overlap_scheduler(
+        max_batch: usize,
+        mode: Mode,
+        overlap_mixed: bool,
+        rebalance_groups: bool,
+    ) -> BatchedScheduler<FakeBatchBackend> {
+        let backend = FakeBatchBackend {
+            mtp: mode.mtp,
+            mtp_pipeline: mode.pipeline,
+            prefill_overlap: true,
+            overlap_mixed_turns: overlap_mixed,
+            rebalance_groups,
+            ..FakeBatchBackend::default()
+        };
+        let eos = i64::from(backend.eos_token);
+        BatchedScheduler::new(backend, max_batch, mode.chunk, 4096, vec![eos])
+            .with_batched_prefill(mode.batched_prefill)
+            .with_overlap_mixed_turns(overlap_mixed)
+    }
+
+    #[test]
+    fn unit_p8_default_flags_and_rebalance_move_count() {
+        let defaults = EngineConfig::default();
+        assert!(!defaults.overlap_mixed_turns);
+        assert!(!defaults.rebalance_groups);
+        assert_eq!(rebalance_move_count(0, 0), 0);
+        assert_eq!(rebalance_move_count(1, 0), 0);
+        assert_eq!(rebalance_move_count(2, 1), 0);
+        assert_eq!(rebalance_move_count(2, 0), 1);
+        assert_eq!(rebalance_move_count(4, 0), 2);
+        assert_eq!(rebalance_move_count(4, 1), 1);
+        assert_eq!(rebalance_move_count(5, 1), 2);
+        assert_eq!(rebalance_move_count(6, 0), 3);
+    }
+
+    /// `--overlap-mixed-turns`: concurrent long prefill + active decode
+    /// overlaps BOTH prefill-R1||decode-R0 and decode-R1||prefill-R0,
+    /// produces 100% identical generated IDs to stock non-overlapped serving
+    /// (greedy, sampled, and with forced rows), preserves 1:1 cadence, and
+    /// never holds both staged prefill and staged MTP simultaneously.
+    #[test]
+    fn overlap_mixed_turns_matches_stock_and_triggers_both_overlap_directions() {
+        // Scripted long-decoding prompts so decoders stay active across many
+        // prefill chunks of a concurrent cold prompt.
+        let decode_script_a = recital(22);
+        let decode_script_b = recital(20);
+        let decode_reply_a: Vec<&[i32]> = decode_script_a.iter().map(Vec::as_slice).collect();
+        let decode_reply_b: Vec<&[i32]> = decode_script_b.iter().map(Vec::as_slice).collect();
+        let decoder_a = FakeBatchBackend::scripted_prompt(&decode_reply_a);
+        let decoder_b = FakeBatchBackend::scripted_prompt(&decode_reply_b);
+        let cold_long = long_prompt(19, 30);
+
+        for pipeline in [false, true] {
+            for batched_prefill in [false, true] {
+                for sampled in [false, true] {
+                    let mode = Mode {
+                        chunk: 3,
+                        mtp: 4,
+                        pipeline,
+                        batched_prefill,
+                    };
+                    let says = format!("{mode:?} sampled={sampled}");
+                    let run = |overlap_mixed: bool| {
+                        let mut engine = mixed_overlap_scheduler(4, mode, overlap_mixed, false)
+                            .with_thinking_budget(Some(ThinkingBudget {
+                                tokens: 8,
+                                close: THINK_CLOSE,
+                            }));
+                        engine.backend_mut().draft_sampling = sampled;
+                        let sampling = if sampled { warm(7) } else { Sampling::GREEDY };
+                        engine
+                            .submit_request(GroupMember {
+                                id: 1,
+                                prompt_ids: decoder_a.clone(),
+                                max_tokens: 64,
+                                sampling,
+                                thinking: true,
+                            })
+                            .unwrap();
+                        engine
+                            .submit_request(GroupMember {
+                                id: 2,
+                                prompt_ids: decoder_b.clone(),
+                                max_tokens: 64,
+                                sampling,
+                                thinking: false,
+                            })
+                            .unwrap();
+                        let mut outputs: std::collections::HashMap<u64, (Vec<i32>, Option<bool>)> =
+                            std::collections::HashMap::new();
+                        let mut submitted_cold = false;
+                        for _ in 0..400 {
+                            if engine.is_idle() {
+                                break;
+                            }
+                            if !submitted_cold
+                                && outputs.contains_key(&1)
+                                && outputs.contains_key(&2)
+                            {
+                                engine
+                                    .submit_request(GroupMember {
+                                        id: 3,
+                                        prompt_ids: cold_long.clone(),
+                                        max_tokens: 64,
+                                        sampling,
+                                        thinking: false,
+                                    })
+                                    .unwrap();
+                                submitted_cold = true;
+                            }
+                            for event in step_events(&mut engine) {
+                                match event {
+                                    BatchEvent::Token { id, token } => {
+                                        outputs.entry(id).or_default().0.push(token)
+                                    }
+                                    BatchEvent::Finished { id, stop } => {
+                                        outputs.entry(id).or_default().1 = Some(stop)
+                                    }
+                                    BatchEvent::Failed { id, .. } => panic!("request {id} failed"),
+                                }
+                            }
+                            let backend = engine.backend();
+                            assert!(
+                                backend.prefill_staged.is_none()
+                                    || backend.pipeline_pending.is_none(),
+                                "{says}: both stages active simultaneously"
+                            );
+                        }
+                        assert!(submitted_cold, "{says}");
+                        assert!(engine.is_idle(), "{says}");
+                        assert_eq!(engine.backend().live_slots(), 0, "{says}");
+                        (outputs, engine)
+                    };
+
+                    let (stock_outputs, stock_engine) = run(false);
+                    let (mixed_outputs, mixed_engine) = run(true);
+                    assert_eq!(mixed_outputs, stock_outputs, "{says}");
+                    assert_eq!(
+                        (
+                            stock_engine.backend().mixed_prefill_r1_decode_r0_steps,
+                            stock_engine.backend().mixed_decode_r1_prefill_r0_steps,
+                        ),
+                        (0, 0),
+                        "{says}: default flag must not use mixed overlap"
+                    );
+                    assert!(
+                        mixed_engine.backend().mixed_prefill_r1_decode_r0_steps >= 4,
+                        "{says}: expected prefill-R1||decode-R0 overlap, got {}",
+                        mixed_engine.backend().mixed_prefill_r1_decode_r0_steps
+                    );
+                    assert!(
+                        mixed_engine.backend().mixed_decode_r1_prefill_r0_steps >= 4,
+                        "{says}: expected decode-R1||prefill-R0 overlap, got {}",
+                        mixed_engine.backend().mixed_decode_r1_prefill_r0_steps
+                    );
+                }
+            }
+        }
+    }
+
+    /// `--overlap-mixed-turns`: mid-flight cancellations (cancel staged
+    /// decoder, cancel last prefiller while decoder is staged, cancel staged
+    /// prefiller), EOS transition back to pure overlapped prefill, cap=1
+    /// prefiller, and error recovery on both mixed-overlap calls.
+    #[test]
+    fn overlap_mixed_turns_handles_cancel_eos_and_error_recovery() {
+        let decode_script = recital(20);
+        let decode_reply: Vec<&[i32]> = decode_script.iter().map(Vec::as_slice).collect();
+        let decoder = FakeBatchBackend::scripted_prompt(&decode_reply);
+        let long = long_prompt(13, 21);
+
+        // 1) Cancel staged decoder, cancel last prefiller while decoder is
+        //    staged, and cancel staged prefiller — for both pipeline=false/true.
+        for pipeline in [false, true] {
+            let mode = Mode {
+                chunk: 3,
+                mtp: 4,
+                pipeline,
+                batched_prefill: false,
+            };
+            let solo_decode = mode_solo(&decoder, 64, mode).0;
+            let solo_long = mode_solo(&long, 64, mode).0;
+
+            // 1a) Cancel staged decoder while PendingMtp is staged.
+            let mut engine = mixed_overlap_scheduler(3, mode, true, false);
+            engine.submit(1, decoder.clone(), 64).unwrap();
+            engine.submit(2, decoder.clone(), 64).unwrap();
+            let mut outputs: std::collections::HashMap<u64, (Vec<i32>, Option<bool>)> =
+                std::collections::HashMap::new();
+            while outputs.len() < 2 {
+                for event in step_events(&mut engine) {
+                    if let BatchEvent::Token { id, token } = event {
+                        outputs.entry(id).or_default().0.push(token);
+                    }
+                }
+            }
+            engine.submit(3, long.clone(), 64).unwrap();
+            while !engine.backend().mtp_pipeline_pending() {
+                for event in step_events(&mut engine) {
+                    match event {
+                        BatchEvent::Token { id, token } => {
+                            outputs.entry(id).or_default().0.push(token)
+                        }
+                        BatchEvent::Finished { id, stop } => {
+                            outputs.entry(id).or_default().1 = Some(stop)
+                        }
+                        BatchEvent::Failed { .. } => panic!("unexpected failure"),
+                    }
+                }
+            }
+            engine.cancel(1).unwrap();
+            run_to_idle(&mut engine, &mut outputs);
+            assert_eq!(outputs[&2], solo_decode, "pipeline={pipeline}");
+            assert_eq!(outputs[&3], solo_long, "pipeline={pipeline}");
+            assert_eq!(engine.backend().live_slots(), 0);
+
+            // 1b) Cancel the last prefiller while decoders are staged in PendingMtp.
+            let mut engine = mixed_overlap_scheduler(3, mode, true, false);
+            engine.submit(1, decoder.clone(), 64).unwrap();
+            let mut outputs: std::collections::HashMap<u64, (Vec<i32>, Option<bool>)> =
+                std::collections::HashMap::new();
+            while !outputs.contains_key(&1) {
+                for event in step_events(&mut engine) {
+                    if let BatchEvent::Token { id, token } = event {
+                        outputs.entry(id).or_default().0.push(token);
+                    }
+                }
+            }
+            engine.submit(2, long.clone(), 64).unwrap();
+            while !engine.backend().mtp_pipeline_pending() {
+                for event in step_events(&mut engine) {
+                    match event {
+                        BatchEvent::Token { id, token } => {
+                            outputs.entry(id).or_default().0.push(token)
+                        }
+                        BatchEvent::Finished { id, stop } => {
+                            outputs.entry(id).or_default().1 = Some(stop)
+                        }
+                        BatchEvent::Failed { .. } => panic!("unexpected failure"),
+                    }
+                }
+            }
+            engine.cancel(2).unwrap();
+            run_to_idle(&mut engine, &mut outputs);
+            assert_eq!(outputs[&1], solo_decode, "pipeline={pipeline}");
+            assert!(!outputs.contains_key(&2));
+            assert_eq!(engine.backend().live_slots(), 0);
+
+            // 1c) Cancel staged prefiller while PendingPrefill is staged.
+            let mut engine = mixed_overlap_scheduler(3, mode, true, false);
+            engine.submit(1, decoder.clone(), 64).unwrap();
+            let mut outputs: std::collections::HashMap<u64, (Vec<i32>, Option<bool>)> =
+                std::collections::HashMap::new();
+            while !outputs.contains_key(&1) {
+                for event in step_events(&mut engine) {
+                    if let BatchEvent::Token { id, token } = event {
+                        outputs.entry(id).or_default().0.push(token);
+                    }
+                }
+            }
+            engine.submit(2, long.clone(), 64).unwrap();
+            while !engine.backend().prefill_staged() {
+                for event in step_events(&mut engine) {
+                    match event {
+                        BatchEvent::Token { id, token } => {
+                            outputs.entry(id).or_default().0.push(token)
+                        }
+                        BatchEvent::Finished { id, stop } => {
+                            outputs.entry(id).or_default().1 = Some(stop)
+                        }
+                        BatchEvent::Failed { .. } => panic!("unexpected failure"),
+                    }
+                }
+            }
+            engine.cancel(2).unwrap();
+            assert!(!engine.backend().prefill_staged());
+            run_to_idle(&mut engine, &mut outputs);
+            assert_eq!(outputs[&1], solo_decode, "pipeline={pipeline}");
+            assert_eq!(engine.backend().live_slots(), 0);
+        }
+
+        // 2) Decoder hits EOS during an overlapped prefill turn, transitioning
+        //    cleanly back to pure overlapped prefill for the remaining chunks;
+        //    plus a cap=1 prefiller finishing on its first token.
+        let mode = Mode {
+            chunk: 3,
+            mtp: 4,
+            pipeline: false,
+            batched_prefill: false,
+        };
+        let short_decode_script = recital(4);
+        let short_reply: Vec<&[i32]> = short_decode_script.iter().map(Vec::as_slice).collect();
+        let short_decoder = FakeBatchBackend::scripted_prompt(&short_reply);
+        let mut engine = mixed_overlap_scheduler(3, mode, true, false);
+        engine.submit(1, short_decoder.clone(), 64).unwrap();
+        let mut outputs: std::collections::HashMap<u64, (Vec<i32>, Option<bool>)> =
+            std::collections::HashMap::new();
+        while !outputs.contains_key(&1) {
+            for event in step_events(&mut engine) {
+                if let BatchEvent::Token { id, token } = event {
+                    outputs.entry(id).or_default().0.push(token);
+                }
+            }
+        }
+        engine.submit(2, long.clone(), 64).unwrap();
+        engine.submit(3, long_prompt(21, 9), 1).unwrap();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&1], mode_solo(&short_decoder, 64, mode).0);
+        assert_eq!(outputs[&2], mode_solo(&long, 64, mode).0);
+        assert_eq!(outputs[&3].0.len(), 1);
+        assert_eq!(engine.backend().live_slots(), 0);
+        assert!(engine.backend().mixed_decode_r1_prefill_r0_steps > 0);
+        assert!(engine.backend().prefill_overlap_steps > 0);
+
+        // 3) Error recovery: inject failure in both mixed-overlap calls and
+        //    verify nothing stays staged and all slots release cleanly.
+        for fail_prefill_overlap in [true, false] {
+            let mut engine = mixed_overlap_scheduler(3, mode, true, false).with_prefix_cache(1);
+            if fail_prefill_overlap {
+                engine.backend_mut().fail_mixed_prefill_overlap_on_call = Some(1);
+            } else {
+                engine.backend_mut().fail_mixed_decode_overlap_on_call = Some(1);
+            }
+            engine.submit(1, decoder.clone(), 64).unwrap();
+            let mut events = Vec::new();
+            while events.is_empty() {
+                engine.step(&mut events).unwrap();
+            }
+            engine.submit(2, long.clone(), 64).unwrap();
+            let mut failed = false;
+            for _ in 0..50 {
+                events.clear();
+                if engine.step(&mut events).is_err() {
+                    failed = true;
+                    break;
+                }
+            }
+            assert!(failed, "fail_prefill_overlap={fail_prefill_overlap}");
+            assert!(!engine.backend().prefill_staged());
+            assert!(!engine.backend().mtp_pipeline_pending());
+            engine.cancel(1).unwrap();
+            engine.cancel(2).unwrap();
+            assert_eq!(engine.backend().live_slots(), 0);
+        }
+    }
+
+    /// `--overlap-mixed-turns`: group fork barriers during mixed load,
+    /// `retain_at` preservation under `--batched-prefill`, and shared-prefix
+    /// eviction preferring unshared older entries over shared entries.
+    #[test]
+    fn overlap_mixed_turns_group_fork_barriers_retain_and_shared_eviction() {
+        let decode_script = recital(18);
+        let decode_reply: Vec<&[i32]> = decode_script.iter().map(Vec::as_slice).collect();
+        let decoder = FakeBatchBackend::scripted_prompt(&decode_reply);
+        let group_prompts = branch_prompts(23, 3);
+        let mode = Mode {
+            chunk: 4,
+            mtp: 4,
+            pipeline: true,
+            batched_prefill: true,
+        };
+
+        // 1) Cold start group + exact prefix-cache hit start group while active
+        //    decode is running under `--overlap-mixed-turns`.
+        let mut engine = mixed_overlap_scheduler(5, mode, true, false)
+            .with_prefix_cache(2)
+            .with_group_prefix_cache(true);
+        engine.backend_mut().slot_limit = 7;
+        engine.submit(10, decoder.clone(), 64).unwrap();
+        let mut outputs: std::collections::HashMap<u64, (Vec<i32>, Option<bool>)> =
+            std::collections::HashMap::new();
+        while !outputs.contains_key(&10) {
+            for event in step_events(&mut engine) {
+                if let BatchEvent::Token { id, token } = event {
+                    outputs.entry(id).or_default().0.push(token);
+                }
+            }
+        }
+        assert_eq!(
+            engine
+                .submit_group_cached(group_of(&group_prompts, &[64; 3]), &[23])
+                .unwrap(),
+            0
+        );
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&10], mode_solo(&decoder, 64, mode).0);
+        for (id, prompt) in (1u64..).zip(&group_prompts) {
+            assert_eq!(outputs[&id], mode_solo(prompt, 64, mode).0);
+        }
+        assert!(engine.backend().mixed_prefill_r1_decode_r0_steps > 0);
+        assert!(engine.backend().mixed_decode_r1_prefill_r0_steps > 0);
+        assert!(engine.backend().retain_calls >= 1);
+
+        // Second start group hits the retained group prefix while another
+        // decoder is active (exercises exact_group_fork barrier).
+        outputs.clear();
+        engine.submit(20, decoder.clone(), 64).unwrap();
+        while !outputs.contains_key(&20) {
+            for event in step_events(&mut engine) {
+                if let BatchEvent::Token { id, token } = event {
+                    outputs.entry(id).or_default().0.push(token);
+                }
+            }
+        }
+        let members: Vec<_> = group_of(&group_prompts, &[64; 3])
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut m)| {
+                m.id = 30 + i as u64;
+                m
+            })
+            .collect();
+        assert_eq!(engine.submit_group_cached(members, &[23]).unwrap(), 20);
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&20], mode_solo(&decoder, 64, mode).0);
+        for (i, prompt) in group_prompts.iter().enumerate() {
+            assert_eq!(outputs[&(30 + i as u64)], mode_solo(prompt, 64, mode).0);
+        }
+
+        // 2) `retain_at` preserved under `--batched-prefill` when
+        //    `--overlap-mixed-turns` is enabled (two concurrent prompts packed
+        //    into `plans.len() > 1` still retain their prefixes).
+        let packed_mode = Mode {
+            chunk: 40,
+            mtp: 4,
+            pipeline: false,
+            batched_prefill: true,
+        };
+        let prompts = [long_prompt(7, 100), long_prompt(8, 100)];
+        let mut engine = mixed_overlap_scheduler(2, packed_mode, true, false).with_prefix_cache(2);
+        engine.submit(1, prompts[0].clone(), 64).unwrap();
+        engine.submit(2, prompts[1].clone(), 64).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut outputs);
+        assert_eq!(outputs[&1], mode_solo(&prompts[0], 64, packed_mode).0);
+        assert_eq!(outputs[&2], mode_solo(&prompts[1], 64, packed_mode).0);
+        assert_eq!(
+            engine.backend().retain_calls,
+            2,
+            "clean retain boundaries must be kept under --overlap-mixed-turns"
+        );
+        assert_eq!(cached_turn(&mut engine, 3, &prompts[0], 64).0, 80);
+        assert_eq!(cached_turn(&mut engine, 4, &prompts[1], 64).0, 80);
+
+        // 3) Shared-prefix eviction: cache of size 2 holds a `shared` prefix
+        //    entry (len 20+1) and an unshared entry (len 20+1). A single longer
+        //    prompt extending the shared prefix retains a deeper entry (len 40+1);
+        //    with `--overlap-mixed-turns` it must evict the unshared entry, NOT
+        //    the shared entry!
+        let evict_mode = Mode {
+            chunk: 4,
+            mtp: 4,
+            pipeline: false,
+            batched_prefill: false,
+        };
+        let mut engine = mixed_overlap_scheduler(3, evict_mode, true, false)
+            .with_prefix_cache(2)
+            .with_group_prefix_cache(true);
+        let shared_group = branch_prompts(23, 3);
+        assert_eq!(group_turn(&mut engine, &shared_group, 23), 0);
+        // Unrelated unshared entry fills slot 2 of the 2-entry cache.
+        let unshared = long_prompt(99, 22);
+        assert_eq!(cached_turn(&mut engine, 50, &unshared, 1).0, 0);
+        assert_eq!(engine.prefix_cache_stats().evictions, 0);
+        // A longer prompt extending `shared_group[0]` triggers eviction at cut 36.
+        let mut extended = shared_group[0][..21].to_vec();
+        extended.extend((0..18).map(|i| 500 + i));
+        assert_eq!(cached_turn(&mut engine, 51, &extended, 1).0, 20);
+        assert_eq!(engine.prefix_cache_stats().evictions, 1);
+        // The shared group prefix (len 20) MUST still be cached for its sibling!
+        let mut sibling = shared_group[1][..21].to_vec();
+        sibling.extend([701, 702, 703]);
+        assert_eq!(
+            cached_turn(&mut engine, 52, &sibling, 1).0,
+            20,
+            "shared entry must not be evicted ahead of an unshared entry"
+        );
+    }
+
+    /// `--rebalance-groups`: when A/B pipeline groups become imbalanced (e.g.
+    /// group A finishes early leaving 0 vs 4, or 1 vs 4), idle requests move
+    /// from the larger group to the smaller group to rebalance (2 vs 2 / 2 vs 3)
+    /// without ever moving a staged slot, while producing 100% identical IDs to
+    /// stock `--pp-pipeline-mtp`.
+    #[test]
+    fn rebalance_groups_balances_imbalanced_tails_without_moving_staged_slots() {
+        let short_script = recital(3);
+        let long_script = recital(26);
+        let short_reply: Vec<&[i32]> = short_script.iter().map(Vec::as_slice).collect();
+        let long_reply: Vec<&[i32]> = long_script.iter().map(Vec::as_slice).collect();
+        let make_prompt = |reply: &[&[i32]], tag: i64| {
+            let mut prompt = FakeBatchBackend::scripted_prompt(reply);
+            prompt.push(tag);
+            prompt
+        };
+
+        let mode = Mode {
+            chunk: 80,
+            mtp: 4,
+            pipeline: true,
+            batched_prefill: true,
+        };
+
+        // Scenario A: 4 short requests in group 0 (even slots 0,2,4,6) and
+        // 4 long requests in group 1 (odd slots 1,3,5,7) -> leaves 0 vs 4 tail!
+        // Scenario B: 3 short + 1 long in group 0, 4 long in group 1 -> leaves 1 vs 4 tail!
+        for (name, group0_long) in [("0_vs_4", 0usize), ("1_vs_4", 1usize)] {
+            let mut prompts = Vec::new();
+            for slot in 0..8usize {
+                let is_long = slot % 2 == 1 || (slot / 2) < group0_long;
+                let reply = if is_long { &long_reply } else { &short_reply };
+                prompts.push(make_prompt(reply, 1000 + slot as i64));
+            }
+            let run = |rebalance: bool, budget: Option<usize>| {
+                let mut engine = mixed_overlap_scheduler(8, mode, false, rebalance)
+                    .with_thinking_budget(budget.map(|tokens| ThinkingBudget {
+                        tokens,
+                        close: THINK_CLOSE,
+                    }));
+                for (i, prompt) in prompts.iter().enumerate() {
+                    engine
+                        .submit_request(GroupMember {
+                            id: (i + 1) as u64,
+                            prompt_ids: prompt.clone(),
+                            max_tokens: 64,
+                            sampling: Sampling::GREEDY,
+                            thinking: i % 2 == 1,
+                        })
+                        .unwrap();
+                }
+                let mut outputs: std::collections::HashMap<u64, (Vec<i32>, Option<bool>)> =
+                    std::collections::HashMap::new();
+                for _ in 0..400 {
+                    if engine.is_idle() {
+                        break;
+                    }
+                    // Verify staged slots never change their group assignment
+                    // across a step while staged.
+                    let staged_before: Vec<(usize, usize)> = engine
+                        .backend()
+                        .pipeline_pending
+                        .as_ref()
+                        .map(|pending| {
+                            pending
+                                .iter()
+                                .map(|(slot, _, _)| (*slot, engine.backend().fake_group_of(*slot)))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let staged_group_before = engine.backend().pipeline_pending_group;
+                    for event in step_events(&mut engine) {
+                        match event {
+                            BatchEvent::Token { id, token } => {
+                                outputs.entry(id).or_default().0.push(token)
+                            }
+                            BatchEvent::Finished { id, stop } => {
+                                outputs.entry(id).or_default().1 = Some(stop)
+                            }
+                            BatchEvent::Failed { id, .. } => panic!("request {id} failed"),
+                        }
+                    }
+                    if let Some(group) = staged_group_before {
+                        for (slot, before_group) in staged_before {
+                            assert_eq!(before_group, group, "{name}: staged slot group mismatch");
+                            if engine.backend().slots.contains_key(&slot) {
+                                assert_eq!(
+                                    engine.backend().fake_group_of(slot),
+                                    before_group,
+                                    "{name}: staged slot {slot} moved while finishing!"
+                                );
+                            }
+                        }
+                    }
+                }
+                assert!(engine.is_idle(), "{name}");
+                assert_eq!(engine.backend().live_slots(), 0, "{name}");
+                (outputs, engine)
+            };
+
+            for budget in [None, Some(10)] {
+                let (stock_outputs, stock_engine) = run(false, budget);
+                let (rebal_outputs, rebal_engine) = run(true, budget);
+                assert_eq!(rebal_outputs, stock_outputs, "{name} budget={budget:?}");
+                assert_eq!(
+                    stock_engine.backend().group_rebalances,
+                    0,
+                    "{name}: default flag must not rebalance"
+                );
+                assert!(
+                    rebal_engine.backend().group_rebalances > 0,
+                    "{name}: expected rebalancing to trigger"
+                );
+                if group0_long == 0 {
+                    // Stock collapses to (0, 4); rebalanced reaches (2, 2)!
+                    assert!(
+                        stock_engine.backend().group_size_history.contains(&(0, 4)),
+                        "{name}: expected stock tail imbalance (0, 4), got {:?}",
+                        stock_engine.backend().group_size_history
+                    );
+                    assert!(
+                        rebal_engine.backend().group_size_history.contains(&(2, 2)),
+                        "{name}: expected rebalanced tail (2, 2), got {:?}",
+                        rebal_engine.backend().group_size_history
+                    );
+                } else {
+                    // 1 vs 4 rebalances to (2, 3) (diff <= 1)!
+                    assert!(
+                        rebal_engine
+                            .backend()
+                            .group_size_history
+                            .iter()
+                            .any(|&(a, b)| (a == 2 && b == 3) || (a == 3 && b == 2)),
+                        "{name}: expected 1 vs 4 to rebalance to 2 vs 3, got {:?}",
+                        rebal_engine.backend().group_size_history
+                    );
+                }
+            }
+        }
+    }
+
+    /// Regression for Finding #1: when fill-step rebalancing moves an older
+    /// slot from `from` into `to` ahead of a newer slot in `to` (e.g.
+    /// `inputs = [s1(g1), s2(g1), s3(g1), s4(g0)]` with `preferred = 0`),
+    /// both `by_group[to].inputs` and `by_group[to].forced` stay in `inputs`
+    /// order so the next call's positional snapshot check succeeds and
+    /// subsequent pipelined rounds match stock outputs.
+    #[test]
+    fn fill_step_rebalance_preserves_input_order_for_positional_snapshot() {
+        let make_backend = |rebalance: bool| FakeBatchBackend {
+            mtp: 4,
+            mtp_pipeline: true,
+            rebalance_groups: rebalance,
+            ..FakeBatchBackend::default()
+        };
+        let prompts: Vec<Vec<i64>> = (0..4)
+            .map(|i| {
+                let script = recital(8 + i);
+                let reply: Vec<&[i32]> = script.iter().map(Vec::as_slice).collect();
+                let mut prompt = FakeBatchBackend::scripted_prompt(&reply);
+                prompt.push(2000 + i as i64);
+                prompt
+            })
+            .collect();
+
+        // Verify the tightened positional snapshot check rejects out-of-order
+        // re-presentation of staged slots on `FakeBatchBackend`.
+        {
+            let mut probe = make_backend(false);
+            let s0 = probe.admit().unwrap();
+            let s1 = probe.admit().unwrap();
+            let (t0, d0) = probe
+                .prefill_chunk_mtp(s0, &prompts[0], None, true)
+                .unwrap();
+            let (t1, d1) = probe
+                .prefill_chunk_mtp(s1, &prompts[1], None, true)
+                .unwrap();
+            probe.slot_groups.insert(s0, 0);
+            probe.slot_groups.insert(s1, 0);
+            probe.pipeline_next_fill = 0;
+            let ordered = vec![
+                (s0, i64::from(t0), d0.clone()),
+                (s1, i64::from(t1), d1.clone()),
+            ];
+            assert!(probe.mtp_round_pipelined(&ordered, &[]).unwrap().is_empty());
+            let swapped = vec![(s1, i64::from(t1), d1), (s0, i64::from(t0), d0)];
+            assert!(
+                probe.mtp_round_pipelined(&swapped, &[]).is_err(),
+                "positional snapshot check must reject swapped slot order"
+            );
+        }
+
+        let run = |rebalance: bool| {
+            let mut backend = make_backend(rebalance);
+            let mut state: Vec<(usize, i64, Vec<i32>)> = Vec::new();
+            let mut emitted: std::collections::BTreeMap<usize, Vec<i32>> =
+                std::collections::BTreeMap::new();
+            for prompt in &prompts {
+                let slot = backend.admit().unwrap();
+                let (tok, drafts) = backend.prefill_chunk_mtp(slot, prompt, None, true).unwrap();
+                emitted.entry(slot).or_default().push(tok);
+                state.push((slot, i64::from(tok), drafts));
+            }
+            // Place s1, s2, s3 in group 1 and s4 in group 0, with preferred = 0.
+            backend.slot_groups.insert(state[0].0, 1);
+            backend.slot_groups.insert(state[1].0, 1);
+            backend.slot_groups.insert(state[2].0, 1);
+            backend.slot_groups.insert(state[3].0, 0);
+            backend.pipeline_next_fill = 0;
+
+            let make_forced = |state: &[(usize, i64, Vec<i32>)],
+                               emitted: &std::collections::BTreeMap<usize, Vec<i32>>|
+             -> Vec<ForcedRows> {
+                state
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (slot, _, _))| {
+                        if emitted[slot].len() == 1 && idx == 2 {
+                            vec![(0, 77)]
+                        } else if emitted[slot].len() == 1 && idx == 3 {
+                            vec![(0, 88)]
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .collect()
+            };
+
+            // Round 0: fill step. With rebalance=true, s3 moves to group 0 ahead of s4.
+            let fill = backend
+                .mtp_round_pipelined(&state, &make_forced(&state, &emitted))
+                .unwrap();
+            assert!(fill.is_empty());
+            if rebalance {
+                let staged_slots: Vec<usize> = backend
+                    .pipeline_pending
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|(slot, _, _)| *slot)
+                    .collect();
+                assert_eq!(
+                    staged_slots,
+                    vec![state[2].0, state[3].0],
+                    "moved slot s3 must appear ahead of s4 in inputs order"
+                );
+                assert_eq!(
+                    backend.pipeline_forced,
+                    vec![vec![(0, 77)], vec![(0, 88)]],
+                    "forced rows must stay aligned with rebuilt inputs order"
+                );
+            }
+
+            // Subsequent pipelined rounds must pass the positional snapshot check cleanly.
+            for _ in 1..=6 {
+                let forced = make_forced(&state, &emitted);
+                let outcomes = backend.mtp_round_pipelined(&state, &forced).unwrap();
+                assert!(!outcomes.is_empty());
+                for (slot, outcome) in outcomes {
+                    let last = *outcome.emitted.last().unwrap();
+                    emitted.entry(slot).or_default().extend(outcome.emitted);
+                    let entry = state.iter_mut().find(|(s, _, _)| *s == slot).unwrap();
+                    entry.1 = i64::from(last);
+                    entry.2 = outcome.next_drafts;
+                }
+            }
+            for (slot, outcome) in backend.mtp_pipeline_drain().unwrap() {
+                emitted.entry(slot).or_default().extend(outcome.emitted);
+            }
+            // Take the first 10 tokens per slot to compare prefixes independent
+            // of how many rounds each group got before the fixed 6-step cutoff.
+            emitted
+                .into_iter()
+                .map(|(slot, toks)| (slot, toks.into_iter().take(10).collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        };
+
+        let stock = run(false);
+        let rebalanced = run(true);
+        assert_eq!(rebalanced, stock);
     }
 }

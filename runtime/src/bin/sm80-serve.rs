@@ -70,6 +70,8 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --max-batch N                concurrent greedy requests decoded together, 1..=--slots (default 1 = one at a time; >1 runs continuous batching, with batched MTP when --mtp K is also given; docs/batched-serving.md)\n\
                      --pp-pipeline-decode         overlap two decode micro-batches across the PP ranks (only with --max-batch > 1 and no --mtp; default off)\n\
                      --pp-pipeline-mtp            pipeline two batched-MTP request groups across the devices (only with --max-batch > 1 and --mtp K; default off)\n\
+                     --overlap-mixed-turns        overlap mixed prefill and decode turns across GPUs instead of draining between turns, and keep clean prefix-cache boundaries under --batched-prefill (only with --max-batch > 1, --mtp K and --pp-overlap-prefill; default off)\n\
+                     --rebalance-groups           rebalance A/B --pp-pipeline-mtp groups at safe round boundaries whenever |len(A) - len(B)| >= 2 by moving only idle requests (only with --pp-pipeline-mtp; default off)\n\
                      --batched-prefill            prefill waiting requests together, up to 80 flattened rows (only with --max-batch > 1; default off)\n\
                      --prefix-cache K             keep the state of up to K prompt prefixes so a request whose prompt starts with one prefills only the rest (only with --max-batch > 1; each takes an executor slot, so K + --max-batch <= --slots; default 0 = off; docs/prefix-cache.md)\n\
                      --group-prefix-cache         let start groups save and reuse shared prompt prefixes (requires --prefix-cache K > 0 and --max-batch > 1; default off)\n\
@@ -98,6 +100,8 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             "--mock-engine" => mock_engine = true,
             "--pp-pipeline-decode" => pipeline_decode = true,
             "--pp-pipeline-mtp" => pipeline_mtp = true,
+            "--overlap-mixed-turns" => engine.overlap_mixed_turns = true,
+            "--rebalance-groups" => engine.rebalance_groups = true,
             "--batched-prefill" => batched_prefill = true,
             "--group-prefix-cache" => engine.group_prefix_cache = true,
             "--listen"
@@ -340,6 +344,19 @@ async fn run() -> Result<(), Box<dyn Error>> {
     if arguments.pipeline_mtp && !pipeline_mtp {
         eprintln!("--pp-pipeline-mtp ignored without --max-batch > 1 and --mtp K");
     }
+    let overlap_mixed_turns = arguments.engine.overlap_mixed_turns
+        && batched
+        && arguments.engine.mtp > 0
+        && arguments.engine.pp_overlap_prefill;
+    if arguments.engine.overlap_mixed_turns && !overlap_mixed_turns {
+        eprintln!(
+            "--overlap-mixed-turns ignored without --max-batch > 1, --mtp K and --pp-overlap-prefill"
+        );
+    }
+    let rebalance_groups = arguments.engine.rebalance_groups && pipeline_mtp;
+    if arguments.engine.rebalance_groups && !rebalance_groups {
+        eprintln!("--rebalance-groups ignored without --pp-pipeline-mtp");
+    }
     if arguments.batched_prefill && !batched {
         eprintln!("--batched-prefill ignored without --max-batch > 1");
     }
@@ -384,7 +401,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let prefill_overlap = arguments.engine.pp_overlap_prefill;
             let slots = arguments.engine.slots();
             eprintln!(
-                "batched serving: up to {max_batch} concurrent requests, overlap prefill {prefill_overlap}, MTP drafts {mtp}, pipeline MTP {pipeline_mtp}, prefix cache {prefix_cache}"
+                "batched serving: up to {max_batch} concurrent requests, overlap prefill {prefill_overlap}, overlap mixed {overlap_mixed_turns}, MTP drafts {mtp}, pipeline MTP {pipeline_mtp}, rebalance groups {rebalance_groups}, prefix cache {prefix_cache}"
             );
             let header = arguments
                 .engine
@@ -405,6 +422,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                     draft_sampling,
                                     mtp_pipeline: pipeline_mtp,
                                     prefill_overlap,
+                                    overlap_mixed_turns,
+                                    rebalance_groups,
                                     slot_limit: slots,
                                     ..FakeBatchBackend::default()
                                 },
@@ -414,6 +433,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 vec![eos],
                             )
                             .with_batched_prefill(batched_prefill)
+                            .with_overlap_mixed_turns(overlap_mixed_turns)
                             .with_prefix_cache(prefix_cache)
                             .with_group_prefix_cache(group_prefix_cache)
                             .with_lookup_shadow(lookup_shadow)
@@ -464,14 +484,16 @@ async fn run() -> Result<(), Box<dyn Error>> {
             );
         }
         eprintln!(
-            "batched serving: up to {} concurrent requests, prefill chunk {}, batched prefill {}, overlap prefill {}, pipeline decode {}, MTP drafts {}, pipeline MTP {}, prefix cache {}",
+            "batched serving: up to {} concurrent requests, prefill chunk {}, batched prefill {}, overlap prefill {}, overlap mixed {}, pipeline decode {}, MTP drafts {}, pipeline MTP {}, rebalance groups {}, prefix cache {}",
             arguments.max_batch,
             config.prefill_chunk,
             batched_prefill,
             config.pp_overlap_prefill,
+            overlap_mixed_turns,
             arguments.pipeline_decode && config.mtp == 0,
             config.mtp,
             pipeline_mtp,
+            rebalance_groups,
             prefix_cache
         );
         let max_batch = arguments.max_batch;
@@ -750,6 +772,8 @@ mod tests {
         assert!(!default.pipeline_decode);
         assert!(!default.pipeline_mtp);
         assert!(!default.batched_prefill);
+        assert!(!default.engine.overlap_mixed_turns);
+        assert!(!default.engine.rebalance_groups);
         let batched = parse(&[
             "--mock-engine",
             "--max-batch",
@@ -757,6 +781,8 @@ mod tests {
             "--pp-pipeline-decode",
             "--pp-pipeline-mtp",
             "--batched-prefill",
+            "--overlap-mixed-turns",
+            "--rebalance-groups",
         ])
         .unwrap()
         .unwrap();
@@ -765,6 +791,8 @@ mod tests {
         assert!(batched.pipeline_decode);
         assert!(batched.pipeline_mtp);
         assert!(batched.batched_prefill);
+        assert!(batched.engine.overlap_mixed_turns);
+        assert!(batched.engine.rebalance_groups);
         let max = parse(&["--mock-engine", "--max-batch", "16"])
             .unwrap()
             .unwrap();

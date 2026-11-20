@@ -1846,6 +1846,12 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         self.prefill_overlap.enabled()
     }
 
+    /// Whether a prefill step is currently staged on rank 0 waiting for
+    /// its rank-1 + drafter half.
+    pub fn prefill_staged(&self) -> bool {
+        self.prefill_overlap.staged().is_some()
+    }
+
     /// Whether `request`'s latest prefill chunk is staged: run on rank 0,
     /// not yet on rank 1.
     pub fn prefill_staged_contains(&self, request: BatchedRequest) -> bool {
@@ -2656,6 +2662,271 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             device1_seconds: finished.device1_wall_seconds,
         };
         Ok((staged, finished, timing))
+    }
+
+    /// Mixed-turn overlap (Unit P8, `--overlap-mixed-turns`): finishes any
+    /// staged prefill step on device 1 (rank 1 + drafter absorb, via a scoped
+    /// worker) while staging a decode verify batch on rank 0 (device 0, this
+    /// thread). In peer mode rank 0 enqueues `cuStreamWaitEvent` on the
+    /// worker's prefill payload-copy completion event before its first launch
+    /// (`peer_copy_ack`), so rank 0 never overwrites `streams_a` before
+    /// rank 1 finishes copying the prefill payload.
+    ///
+    /// Slot isolation: no slot in `verify_inputs` may also be staged in the
+    /// pending prefill step. Invalid inputs are rejected with any staged
+    /// prefill step left intact; once execution begins, on error nothing stays
+    /// staged or pending on either rank.
+    pub fn verify_stage_overlapped_with_prefill_finish(
+        &mut self,
+        drafter: Option<&mut BatchedMtpDrafter<'_>>,
+        verify_inputs: &[(BatchedRequest, i64, &[i32])],
+        verify_forced: &[ForcedRows],
+        draft_count: usize,
+    ) -> Result<(PendingVerify, Vec<(i32, Vec<i32>)>), ExecutorError> {
+        check_verify_inputs(verify_inputs, verify_forced)?;
+        if let Some(staged) = self.prefill_overlap.staged() {
+            if verify_inputs
+                .iter()
+                .any(|(request, _, _)| staged.requests.contains(request))
+            {
+                return Err(ExecutorError::InvalidBatch(
+                    "cannot verify a request whose prefill chunk is still staged on rank 1"
+                        .to_owned(),
+                ));
+            }
+            if staged.absorbs.is_some() != drafter.is_some() {
+                return Err(ExecutorError::InvalidBatch(
+                    "a staged prefill step finishes with a drafter exactly when it carries \
+                     absorb inputs"
+                        .to_owned(),
+                ));
+            }
+        }
+        self.decode_steps += 1;
+        if self.decode_steps.is_multiple_of(GRAPH_LOG_INTERVAL) {
+            log_graph_steps(0, &self.rank0);
+            log_graph_steps(1, &self.rank1);
+        }
+        let finish = self.prefill_overlap.take();
+        let peer = self.payload_mode == PpPayloadMode::Peer;
+        let rank0 = &mut self.rank0;
+        let stage_verify = |rank0: &mut Layer0Executor<'_>| {
+            verify_rank0_stage_on(rank0, peer, verify_inputs, verify_forced).inspect_err(|_| {
+                for (request, _, _) in verify_inputs {
+                    let _ = rank0.resolve_failed_generation_step(request.rank0);
+                }
+            })
+        };
+        let Some(finish) = finish else {
+            let pending = stage_verify(rank0)?;
+            return Ok((pending, Vec::new()));
+        };
+        let finish_requests = finish.requests.clone();
+        let job = PrefillRank1Job {
+            pending: finish,
+            draft_count,
+            phase_timing: self.phase_timing,
+        };
+        let (copy_tx, copy_rx) = std::sync::mpsc::channel();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let rank1 = &mut self.rank1;
+        let result = std::thread::scope(|scope| {
+            let worker = PrefillRank1Worker {
+                rank1,
+                drafter,
+                job,
+                copy_done: copy_tx,
+                copy_ack: ack_rx,
+            };
+            let handle = scope.spawn(move || worker.run());
+            let produced = {
+                let ack_tx = ack_tx;
+                (|| {
+                    if peer {
+                        let event = copy_rx.recv().map_err(|_| {
+                            ExecutorError::InvalidBatch(
+                                "rank-1 worker exited before publishing its prefill payload copy"
+                                    .into(),
+                            )
+                        })?;
+                        rank0.wait_for_peer_payload(event)?;
+                        let _ = ack_tx.send(());
+                    }
+                    stage_verify(rank0)
+                })()
+            };
+            let worker_result = match handle.join() {
+                Ok(result) => result,
+                Err(_) => Err(ExecutorError::InvalidBatch(
+                    "rank-1 prefill overlap worker panicked".to_owned(),
+                )),
+            };
+            match (produced, worker_result) {
+                (Ok(staged), Ok(prefill_outcomes)) => Ok((staged, prefill_outcomes)),
+                (Ok(_), Err(worker_error)) => {
+                    for (request, _, _) in verify_inputs {
+                        let _ = rank0.resolve_failed_generation_step(request.rank0);
+                    }
+                    Err(worker_error)
+                }
+                (Err(_), Err(worker_error)) => Err(worker_error),
+                (Err(error), Ok(_)) => Err(error),
+            }
+        });
+        if result.is_err() {
+            self.resolve_pending(&finish_requests);
+        }
+        result
+    }
+
+    /// Mixed-turn overlap (Unit P8, `--overlap-mixed-turns`): finishes a
+    /// staged MTP verify batch `finish` on device 1 (rank 1 + accept + drafter,
+    /// via a scoped worker) while staging a prefill step `prefill_inputs` on
+    /// rank 0 (device 0, this thread), then commits `finish`'s slots on rank 0
+    /// (without touching `streams_a`) and keeps the prefill step staged.
+    /// In peer mode rank 0 waits on the worker's verify payload-copy event
+    /// (`peer_copy_ack`) before launching prefill so `streams_a` is never
+    /// overwritten early.
+    ///
+    /// Slot isolation: no slot in `prefill_inputs` may appear in `finish`.
+    /// On any error every involved pending step is resolved and nothing stays
+    /// staged.
+    pub fn prefill_stage_overlapped_with_verify_finish(
+        &mut self,
+        drafter: &mut BatchedMtpDrafter<'_>,
+        finish: PendingVerify,
+        finish_drafter_slots: &[Request],
+        prefill_inputs: &[PrefillStepInput<'_>],
+        flattened: bool,
+        draft_count: usize,
+    ) -> Result<(MtpPipelineFinish, MtpPipelineStepTiming), ExecutorError> {
+        let step_started = Instant::now();
+        let finish_requests = finish.requests().to_vec();
+        let validation: Result<(), ExecutorError> = (|| {
+            if !self.prefill_overlap.enabled() {
+                return Err(ExecutorError::InvalidBatch(
+                    "overlapped prefill is disabled".to_owned(),
+                ));
+            }
+            self.no_staged_prefill("a mixed overlapped prefill step")?;
+            let total: usize = prefill_inputs.iter().map(|i| i.token_ids.len()).sum();
+            let absorbing = prefill_inputs.iter().filter(|i| i.absorb.is_some()).count();
+            if prefill_inputs.is_empty()
+                || prefill_inputs.len() > if flattened { super::MAX_REQUESTS } else { 1 }
+                || total > super::MAX_STEP_TOKENS
+                || prefill_inputs.iter().any(|i| i.token_ids.is_empty())
+                || absorbing != prefill_inputs.len()
+            {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "an overlapped prefill step needs nonempty chunks, at most {} flattened rows \
+                     (one request unless flattened), and absorb inputs for every chunk",
+                    super::MAX_STEP_TOKENS
+                )));
+            }
+            if finish_drafter_slots.len() != finish_requests.len() {
+                return Err(ExecutorError::InvalidBatch(
+                    "mixed overlapped prefill needs one drafter slot per finished verify request"
+                        .to_owned(),
+                ));
+            }
+            if prefill_inputs
+                .iter()
+                .any(|input| finish_requests.contains(&input.request))
+            {
+                return Err(ExecutorError::InvalidBatch(
+                    "cannot prefill a request whose verify step is still staged on rank 1"
+                        .to_owned(),
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(error) = validation {
+            self.resolve_pending(&finish_requests);
+            return Err(error);
+        }
+        let job = MtpRank1Job {
+            pending: finish,
+            drafter_slots: finish_drafter_slots.to_vec(),
+            draft_count,
+            payload_mode: self.payload_mode,
+            phase_timing: self.phase_timing,
+        };
+        let (copy_tx, copy_rx) = std::sync::mpsc::channel();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let rank0 = &mut self.rank0;
+        let rank1 = &mut self.rank1;
+        let peer = self.payload_mode == PpPayloadMode::Peer;
+        let scope_result = std::thread::scope(|scope| {
+            let worker = MtpPipelineRank1Worker {
+                rank1,
+                drafter,
+                job,
+                copy_done: copy_tx,
+                copy_ack: ack_rx,
+            };
+            let handle = scope.spawn(move || worker.run());
+            let prefill_started = Instant::now();
+            let produced = {
+                let ack_tx = ack_tx;
+                (|| {
+                    if peer {
+                        let event = copy_rx.recv().map_err(|_| {
+                            ExecutorError::InvalidBatch(
+                                "rank-1 worker exited before publishing its MTP payload copy"
+                                    .into(),
+                            )
+                        })?;
+                        rank0.wait_for_peer_payload(event)?;
+                        let _ = ack_tx.send(());
+                    }
+                    prefill_rank0_stage_on(rank0, peer, prefill_inputs, flattened).inspect_err(
+                        |_| {
+                            for input in prefill_inputs {
+                                let _ = rank0.resolve_failed_generation_step(input.request.rank0);
+                            }
+                        },
+                    )
+                })()
+            };
+            let device0_stage_seconds = prefill_started.elapsed().as_secs_f64();
+            let worker_result = match handle.join() {
+                Ok(result) => result,
+                Err(_) => Err(ExecutorError::InvalidBatch(
+                    "rank-1 MTP pipeline worker panicked".to_owned(),
+                )),
+            };
+            match (produced, worker_result) {
+                (Ok(staged), Ok(finished)) => Ok((staged, finished, device0_stage_seconds)),
+                (Ok(_), Err(worker_error)) | (Err(_), Err(worker_error)) => {
+                    for request in &finish_requests {
+                        let _ = rank0.resolve_failed_generation_step(request.rank0);
+                    }
+                    Err(worker_error)
+                }
+                (Err(error), Ok(_)) => {
+                    for request in &finish_requests {
+                        let _ = rank0.resolve_failed_generation_step(request.rank0);
+                    }
+                    Err(error)
+                }
+            }
+        });
+        let (staged_prefill, mut finished, device0_stage_seconds) = match scope_result {
+            Ok(values) => values,
+            Err(error) => {
+                self.resolve_pending(&finish_requests);
+                return Err(error);
+            }
+        };
+        self.commit_rank0_finish(&finish_requests, &mut finished)
+            .inspect_err(|_| self.resolve_pending(&finish_requests))?;
+        self.prefill_overlap.stage(staged_prefill)?;
+        let timing = MtpPipelineStepTiming {
+            wall_seconds: step_started.elapsed().as_secs_f64(),
+            device0_seconds: device0_stage_seconds + finished.timing.commit_rank0_seconds,
+            device1_seconds: finished.device1_wall_seconds,
+        };
+        Ok((finished, timing))
     }
 
     fn commit_rank0_finish(
