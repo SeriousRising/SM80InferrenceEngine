@@ -15890,6 +15890,60 @@ mod overlap_prefill {
         }
     }
 }
+#[test]
+fn fast_pipeline_stage_elides_redundant_target_uploads_and_preserves_launches() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+
+    let mut legacy = load_with(&ctx, &package, &directory, &ExecutorOptions::default()).unwrap();
+    let mut fast = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            fast_pipeline_stage: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+
+    let legacy_reqs: Vec<_> = (0..4).map(|_| legacy.acquire().unwrap()).collect();
+    let fast_reqs: Vec<_> = (0..4).map(|_| fast.acquire().unwrap()).collect();
+    let legacy_batch: Vec<_> = legacy_reqs.iter().map(|r| decode(*r, 5)).collect();
+    let fast_batch: Vec<_> = fast_reqs.iter().map(|r| decode(*r, 5)).collect();
+
+    mock::clear_launches();
+    mock::clear_uploads();
+    legacy.step(&legacy_batch).unwrap();
+    let legacy_launches: Vec<_> = mock::launches()
+        .into_iter()
+        .map(|l| (l.name, l.grid, l.block))
+        .collect();
+    let legacy_uploads = mock::uploads();
+
+    mock::clear_launches();
+    mock::clear_uploads();
+    fast.step(&fast_batch).unwrap();
+    let fast_launches: Vec<_> = mock::launches()
+        .into_iter()
+        .map(|l| (l.name, l.grid, l.block))
+        .collect();
+    let fast_uploads = mock::uploads();
+
+    assert_eq!(fast_launches, legacy_launches);
+    // Fast stage skips pending_block, pending_injection, has_pending, and ones.
+    assert_eq!(fast_uploads.len() + 4, legacy_uploads.len());
+
+    for r in legacy_reqs {
+        legacy.commit(r, 0).unwrap();
+        legacy.release(r).unwrap();
+    }
+    for r in fast_reqs {
+        fast.commit(r, 0).unwrap();
+        fast.release(r).unwrap();
+    }
+}
 
 #[test]
 fn moe_zero_copy_overlap_eliminates_all_strided_copies_and_dispatches_cuda_router() {

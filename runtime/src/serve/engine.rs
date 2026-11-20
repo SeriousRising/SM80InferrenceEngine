@@ -142,6 +142,7 @@ pub const ENGINE_USAGE: &str = "\
  --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)\n\
+ --fast-pipeline-stage        fused PLE gather+dequant, zero-waste H2D staging, overlapped rank-0 host staging, parallel rank-0 commit, and persistent device-1 worker (opt-in; bit-exact)\n\
  --moe-zero-copy-overlap      zero-copy strided splits, 1-warp CUDA router, and secondary-stream shared-expert overlap (opt-in)\n\
  --router-cuda-kernels DIR    build_kernels.py --set router_cuda output (defaults to sibling router_cuda when present)";
 
@@ -162,6 +163,7 @@ impl EngineConfig {
             "--qsa-decode-fast" => self.options.qsa_decode_fast = true,
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
             "--shared-int8" => self.options.shared_int8 = true,
+            "--fast-pipeline-stage" => self.options.fast_pipeline_stage = true,
             "--moe-zero-copy-overlap" => self.options.moe_zero_copy_overlap = true,
             "--rank0-package"
             | "--rank1-package"
