@@ -188,6 +188,51 @@ pub struct Proposal {
     pub q: Vec<(i32, f64)>,
 }
 
+impl Proposal {
+    /// Probability `q(token)` of the drawn draft token under its proposal
+    /// distribution (`--adaptive-mtp`).
+    pub fn drawn_prob(&self) -> f32 {
+        self.q
+            .iter()
+            .find(|(id, _)| *id == self.token)
+            .map_or(0.0, |(_, prob)| {
+                if prob.is_finite() {
+                    (*prob as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+    }
+}
+
+/// Top-1 softmax probability over `lm_topk`'s descending candidate logits
+/// (`--adaptive-mtp` greedy confidence). Computed in f64; returns `0.0` for
+/// empty or non-finite top-logit rows.
+pub fn top1_softmax_prob(logits: &[f32]) -> f32 {
+    let Some(&top) = logits.first() else {
+        return 0.0;
+    };
+    if !top.is_finite() {
+        return 0.0;
+    }
+    let top = f64::from(top);
+    let sum: f64 = logits
+        .iter()
+        .map(|&logit| {
+            if logit.is_finite() {
+                (f64::from(logit) - top).exp()
+            } else {
+                0.0
+            }
+        })
+        .sum();
+    if sum > 0.0 && sum.is_finite() {
+        (1.0 / sum).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    }
+}
+
 /// Draws the draft for the token at absolute `position` from one drafter
 /// head row: the request's temperature, top-k and top-p, no penalties.
 /// None where [`sample`] would take the argmax.
@@ -1154,5 +1199,35 @@ mod tests {
         for at in 0..50 {
             assert_eq!(sampler.rows(&logits, &ids, &[8], &[], at, 0), [8]);
         }
+    }
+
+    #[test]
+    fn adaptive_confidence_helpers_compute_exact_probabilities() {
+        // Empty and non-finite top logits yield 0 confidence.
+        assert_eq!(top1_softmax_prob(&[]), 0.0);
+        assert_eq!(top1_softmax_prob(&[f32::NAN, 0.0]), 0.0);
+        assert_eq!(top1_softmax_prob(&[f32::INFINITY, 0.0]), 0.0);
+        assert_eq!(top1_softmax_prob(&[f32::NEG_INFINITY, 0.0]), 0.0);
+        // Single finite logit -> prob 1.0.
+        assert!((top1_softmax_prob(&[4.0, f32::NEG_INFINITY]) - 1.0).abs() < 1e-6);
+        // Two equal logits -> prob 0.5.
+        assert!((top1_softmax_prob(&[2.5, 2.5, f32::NEG_INFINITY]) - 0.5).abs() < 1e-6);
+        // ln(3) vs 0 -> 3 / (3 + 1) = 0.75.
+        assert!((top1_softmax_prob(&[3.0_f32.ln(), 0.0, f32::NEG_INFINITY]) - 0.75).abs() < 1e-6);
+        // 64 uniform logits -> 1/64.
+        assert!((top1_softmax_prob(&[0.0; TOP_K_MAX]) - 1.0 / 64.0).abs() < 1e-6);
+        // Proposal::drawn_prob returns q(token), or 0 when absent.
+        let p = Proposal {
+            position: 5,
+            token: 12,
+            q: vec![(10, 0.6), (12, 0.25), (14, 0.15)],
+        };
+        assert!((p.drawn_prob() - 0.25).abs() < 1e-6);
+        let missing = Proposal {
+            position: 5,
+            token: 99,
+            q: vec![(10, 1.0)],
+        };
+        assert_eq!(missing.drawn_prob(), 0.0);
     }
 }

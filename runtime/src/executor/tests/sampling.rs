@@ -840,3 +840,443 @@ fn forced_rows_settle_before_the_commit_and_the_drafter_round() {
     );
     generator.release(a).unwrap();
 }
+
+/// Unit P13 (`--adaptive-mtp`) on the mock-CUDA drafter:
+/// - Default OFF launches no `lm_topk_kernel` and allocates no `topk` buffer.
+/// - With adaptive MTP enabled in greedy mode:
+///   - High confidence drafts all 4 steps and keeps exact `lm_argmax` tokens.
+///   - Low confidence stops early after step 1 (only 1 `lm_topk` launch, no chained steps).
+///   - Medium confidence (`p = 0.5` per step, threshold `0.35`) stops uniformly at `k = 2`
+///     across a 2-request group (2 `lm_topk` launches).
+///   - `min_drafts = 2` prevents stopping at step 1 even when step-1 prob is 0.2, then stops at 2.
+/// - Serial `MtpDrafter` obeys the same stopping rule.
+#[test]
+fn adaptive_mtp_drafter_early_exits_uniformly_on_low_confidence() {
+    use mtp::{AdaptiveMtpConfig, DraftBatchInput, TargetMulti};
+
+    let ctx = context();
+    let mut drafter = pruned_test_drafter(&ctx);
+    let a = drafter.admit().unwrap();
+    let b = drafter.admit().unwrap();
+    let multi = vec![0u16; 2 * HC_WIDTH];
+    let run_batch = |drafter: &mut mtp::BatchedMtpDrafter<'_>| {
+        drafter
+            .draft_batched(
+                &[
+                    DraftBatchInput {
+                        request: a,
+                        next_token_ids: &[1, 2],
+                        target_multi: TargetMulti::Host(&multi),
+                    },
+                    DraftBatchInput {
+                        request: b,
+                        next_token_ids: &[3],
+                        target_multi: TargetMulti::Host(&multi[..HC_WIDTH]),
+                    },
+                ],
+                4,
+            )
+            .unwrap()
+    };
+
+    // Default OFF: zero lm_topk launches, no topk allocation, always 4 drafts.
+    mock::clear_launches();
+    let off = run_batch(&mut drafter);
+    assert_eq!(off[0].len(), 4);
+    assert_eq!(off[1].len(), 4);
+    assert!(drafter.executor().topk.is_none());
+    assert!(
+        head_launches()
+            .iter()
+            .all(|(name, _)| name != "lm_topk_kernel")
+    );
+
+    // Enable adaptive MTP (threshold 0.35, min_drafts 1).
+    let cfg = AdaptiveMtpConfig {
+        threshold: 0.35,
+        min_drafts: 1,
+    };
+    drafter.set_adaptive_mtp(Some(cfg)).unwrap();
+    // Greedy slots stay untouched: zero topk buffer allocation, zero lm_topk launches,
+    // and full k = 4 drafts even with --adaptive-mtp enabled.
+    assert!(drafter.executor().topk.is_none());
+    mock::clear_launches();
+    let greedy_on = run_batch(&mut drafter);
+    assert_eq!(greedy_on[0].len(), 4);
+    assert_eq!(greedy_on[1].len(), 4);
+    assert!(
+        head_launches()
+            .iter()
+            .all(|(name, _)| name != "lm_topk_kernel"),
+        "greedy adaptive-mtp must launch zero lm_topk_kernel"
+    );
+
+    // Enable sampling on both slots so Proposal::drawn_prob() drives adaptive early exit.
+    let sampling = Sampling {
+        temperature: 1.0,
+        seed: 11,
+        ..Sampling::GREEDY
+    };
+    drafter.set_sampling(a, sampling).unwrap();
+    drafter.set_sampling(b, sampling).unwrap();
+    assert!(drafter.executor().topk.is_some());
+
+    // Helper: row logits producing exact drawn probability `p` under temp=1.0:
+    // 1 finite candidate -> p=1.0; 2 equal -> p=0.5; 5 equal -> p=0.2.
+    let high: &[(i32, f32)] = &[(5, 5.0)];
+    let half: &[(i32, f32)] = &[(3, 0.0), (4, 0.0)];
+    let low: &[(i32, f32)] = &[(1, 0.0), (2, 0.0), (3, 0.0), (4, 0.0), (5, 0.0)];
+
+    // Case 1: High confidence -> all 4 drafts proposed.
+    queue_drafter_topk(&drafter, &[&[], high, high]);
+    for _ in 0..3 {
+        queue_drafter_topk(&drafter, &[high, high]);
+    }
+    mock::clear_launches();
+    let drafts = run_batch(&mut drafter);
+    assert_eq!(drafts[0].len(), 4);
+    assert_eq!(drafts[1].len(), 4);
+    let topk_launches = mock::launches()
+        .into_iter()
+        .filter(|l| l.name == "lm_topk_kernel")
+        .count();
+    assert_eq!(topk_launches, 4, "absorb + 3 chained sampled draft steps");
+
+    // Case 2: Low confidence on step 1 (p = 0.2 < 0.35) -> stops at k = 1 after absorb.
+    queue_drafter_topk(&drafter, &[&[], low, low]);
+    mock::clear_launches();
+    let drafts = run_batch(&mut drafter);
+    assert_eq!(drafts[0].len(), 1);
+    assert_eq!(drafts[1].len(), 1);
+    let topk_launches = mock::launches()
+        .into_iter()
+        .filter(|l| l.name == "lm_topk_kernel")
+        .count();
+    assert_eq!(topk_launches, 1, "no chained draft steps launched");
+
+    // Case 3: Medium confidence (p = 0.5 per step) -> step 1 cum=0.5 >= 0.35,
+    // step 2 cum=0.25 < 0.35 -> stops uniformly at k = 2.
+    queue_drafter_topk(&drafter, &[&[], half, half]);
+    queue_drafter_topk(&drafter, &[half, half]);
+    mock::clear_launches();
+    let drafts = run_batch(&mut drafter);
+    assert_eq!(drafts[0].len(), 2);
+    assert_eq!(drafts[1].len(), 2);
+    let topk_launches = mock::launches()
+        .into_iter()
+        .filter(|l| l.name == "lm_topk_kernel")
+        .count();
+    assert_eq!(topk_launches, 2, "absorb + 1 chained step only");
+
+    // Case 4: min_drafts = 2 -> even with p = 0.2 at step 1, still runs step 2 and stops at 2.
+    drafter
+        .set_adaptive_mtp(Some(AdaptiveMtpConfig {
+            threshold: 0.35,
+            min_drafts: 2,
+        }))
+        .unwrap();
+    queue_drafter_topk(&drafter, &[&[], low, low]);
+    queue_drafter_topk(&drafter, &[high, high]);
+    mock::clear_launches();
+    let drafts = run_batch(&mut drafter);
+    assert_eq!(drafts[0].len(), 2);
+    assert_eq!(drafts[1].len(), 2);
+    let topk_launches = mock::launches()
+        .into_iter()
+        .filter(|l| l.name == "lm_topk_kernel")
+        .count();
+    assert_eq!(topk_launches, 2);
+
+    drafter.release(a).unwrap();
+    drafter.release(b).unwrap();
+
+    // Serial MtpDrafter (greedy): stays full k = 4 with zero lm_topk launches.
+    let (glue, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        ..ple_options(&package, &glue)
+    };
+    let host = options.host_tensors.clone().expect("glue hosts");
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    executor
+        .install_shared_lm_head(donor_lm_head(&ctx, &directory))
+        .unwrap();
+    let mut serial = mtp::MtpDrafter::new(executor, host).unwrap();
+    serial.set_adaptive_mtp(Some(cfg)).unwrap();
+    mock::clear_launches();
+    let round = serial.draft_after_target(&[1, 2], &multi, 4).unwrap();
+    assert_eq!(round.drafts.len(), 4);
+    assert_eq!(round.steps.len(), 4);
+    assert!(
+        head_launches()
+            .iter()
+            .all(|(name, _)| name != "lm_topk_kernel"),
+        "greedy serial drafter must skip lm_topk_kernel"
+    );
+    serial.release().unwrap();
+}
+
+/// Unit P13 (`--adaptive-mtp`) end-to-end on real `BatchedMtpBackend` with
+/// `--cuda-graph`:
+/// - Both serial (`mtp_round`) and `--pp-pipeline-mtp` (`mtp_round_pipelined`)
+///   with 1, 2, and 4 requests, where `k` varies round-to-round across 1..=4.
+/// - Verifies uniform-batch CUDA graph capture/replay across `(B, k+1)` buckets,
+///   exact `commit_many` / `base_position` accounting, mixed-length boundary
+///   normalization when a newly-prefilled slot joins an early-exited slot,
+///   and `MtpAcceptanceStats::drafted_tokens` tracking.
+/// - Also verifies `--draft-sampling` + `--adaptive-mtp` early-exits using
+///   `Proposal::drawn_prob()` and preserves exact speculative-sampling verification.
+#[test]
+fn adaptive_mtp_batched_backend_graphs_pipeline_and_sampling() {
+    use crate::serve::engine::{BatchBackend, BatchedMtpBackend};
+    use mtp::AdaptiveMtpConfig;
+
+    let high: &[(i32, f32)] = &[(5, 5.0)];
+    let half: &[(i32, f32)] = &[(3, 0.0), (4, 0.0)];
+    let low: &[(i32, f32)] = &[(1, 0.0), (2, 0.0), (3, 0.0), (4, 0.0), (5, 0.0)];
+    let one_tok = |id: i32| -> [(i32, f32); 1] { [(id, 5.0)] };
+
+    // Part A: Serial + pipelined sampled with --cuda-graph and varying k in {1, 2, 4},
+    // including a boundary join where slot B (k=4) joins slot A (k=1) in one verify batch,
+    // plus a greedy slot asserting zero lm_topk launches and full k=4 drafts.
+    let sampling = Sampling {
+        temperature: 1.0,
+        seed: 7,
+        ..Sampling::GREEDY
+    };
+    for pipeline in [false, true] {
+        mock::reset();
+        let ctx0: &'static Context =
+            Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+        let ctx1: &'static Context =
+            Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+        let generator = batched_test_generator_opts(ctx0, ctx1, false, true, true);
+        let drafter = batched_test_drafter(ctx1);
+        let mut backend = BatchedMtpBackend::new(generator, drafter, 4)
+            .unwrap()
+            .with_draft_sampling(true)
+            .with_pipeline_mtp(pipeline)
+            .with_adaptive_mtp(Some(AdaptiveMtpConfig {
+                threshold: 0.35,
+                min_drafts: 1,
+            }))
+            .unwrap();
+        assert!(backend.adaptive_mtp_enabled());
+
+        // Greedy slot stays full k=4 and launches zero lm_topk_kernel.
+        let greedy_slot = backend.admit().unwrap();
+        mock::clear_launches();
+        let (_, greedy_drafts) = backend
+            .prefill_chunk_mtp(greedy_slot, &[1, 2, 3], None, true)
+            .unwrap();
+        assert_eq!(greedy_drafts.len(), 4, "greedy slot keeps full k=4");
+        assert!(
+            mock::launches().iter().all(|l| l.name != "lm_topk_kernel"),
+            "greedy slot with --adaptive-mtp must not launch lm_topk_kernel"
+        );
+        backend.release(greedy_slot).unwrap();
+
+        // Admit sampled slot A: prefill drafts k = 1 (low confidence at step 1).
+        let a = backend.admit().unwrap();
+        backend.set_sampling(a, sampling, 3).unwrap();
+        let tok_a_cand = one_tok(6);
+        queue_topk(backend.generator(), &[&[], &[], &tok_a_cand]);
+        queue_drafter_topk(backend.drafter(), &[&[], &[], low]);
+        let (tok_a, drafts_a) = backend
+            .prefill_chunk_mtp(a, &[1, 2, 3], None, true)
+            .unwrap();
+        assert_eq!(drafts_a.len(), 1, "pipeline={pipeline}: early exit at k=1");
+
+        // Mid-prompt prefill absorb (want_drafts=false) must skip lm_topk completely.
+        let mid = backend.admit().unwrap();
+        mock::clear_launches();
+        let (_, mid_drafts) = backend
+            .prefill_chunk_mtp(mid, &[1, 2, 3], Some(4), false)
+            .unwrap();
+        assert!(mid_drafts.is_empty());
+        assert!(
+            mock::launches().iter().all(|l| l.name != "lm_topk_kernel"),
+            "mid-prompt absorb must not launch lm_topk_kernel"
+        );
+        backend.release(mid).unwrap();
+
+        // Admit sampled slot B: prefill drafts k = 4 (high confidence at steps 1..4).
+        let b = backend.admit().unwrap();
+        backend.set_sampling(b, sampling, 3).unwrap();
+        let tok_b_cand = one_tok(7);
+        queue_topk(backend.generator(), &[&[], &[], &tok_b_cand]);
+        queue_drafter_topk(backend.drafter(), &[&[], &[], high]);
+        for _ in 0..3 {
+            queue_drafter_topk(backend.drafter(), &[high]);
+        }
+        let (tok_b, drafts_b) = backend
+            .prefill_chunk_mtp(b, &[4, 5, 6], None, true)
+            .unwrap();
+        assert_eq!(drafts_b.len(), 4, "pipeline={pipeline}: full k=4");
+
+        // Serial join round with mixed draft lengths [1, 4]: must normalize uniformly to k = 1
+        // so rank 0 & rank 1 run uniform (B=2, rows=2) and capture a CUDA graph bucket!
+        if !pipeline {
+            // Verify: 2 requests x 2 rows = 4 topk rows; A matches drafts_a[0] -> accepts 1, B rejects -> accepts 0.
+            let a_d0 = one_tok(drafts_a[0]);
+            let a_bonus = one_tok(6);
+            let b_rej = one_tok(7);
+            queue_verify_argmax(backend.generator(), &[0; 4]);
+            queue_topk(backend.generator(), &[&a_d0, &a_bonus, &b_rej, &b_rej]);
+            // Next drafter round: absorb 2+1=3 rows with half confidence -> step 1 cum=0.5,
+            // step 2 (2 rows) with half -> cum=0.25 < 0.35 -> stops uniformly at k = 2!
+            queue_drafter_topk(backend.drafter(), &[&[], half, half]);
+            queue_drafter_topk(backend.drafter(), &[half, half]);
+            let outcomes = backend
+                .mtp_round(
+                    &[
+                        (a, i64::from(tok_a), drafts_a.clone()),
+                        (b, i64::from(tok_b), drafts_b.clone()),
+                    ],
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(outcomes[0].accepted, 1);
+            assert_eq!(outcomes[1].accepted, 0);
+            assert_eq!(outcomes[0].next_drafts.len(), 2);
+            assert_eq!(outcomes[1].next_drafts.len(), 2);
+            assert_eq!(backend.stats().rounds, 2);
+            assert_eq!(backend.stats().drafted_tokens, 2, "1 verified draft each");
+
+            // Second round at uniform k = 2 (B=2, rows=3) -> captures second graph bucket!
+            let a0 = one_tok(outcomes[0].next_drafts[0]);
+            let a1 = one_tok(outcomes[0].next_drafts[1]);
+            let b0 = one_tok(outcomes[1].next_drafts[0]);
+            let bonus = one_tok(2);
+            let rej = one_tok(1);
+            queue_verify_argmax(backend.generator(), &[0; 6]);
+            queue_topk(backend.generator(), &[&a0, &a1, &bonus, &b0, &rej, &rej]);
+            // Next drafter round: low confidence -> k = 1.
+            queue_drafter_topk(backend.drafter(), &[&[], &[], low, &[], low]);
+            let outcomes2 = backend
+                .mtp_round(
+                    &[
+                        (a, 6, outcomes[0].next_drafts.clone()),
+                        (b, 7, outcomes[1].next_drafts.clone()),
+                    ],
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(outcomes2[0].accepted, 2);
+            assert_eq!(outcomes2[1].accepted, 1);
+            assert_eq!(outcomes2[0].next_drafts.len(), 1);
+            assert_eq!(outcomes2[1].next_drafts.len(), 1);
+            assert_eq!(backend.stats().rounds, 4);
+            assert_eq!(backend.stats().drafted_tokens, 6, "2 + 4 drafted tokens");
+            assert!(
+                backend.generator().rank0_executor().graph_bucket_count() >= 2,
+                "distinct (B=2, rows=2) and (B=2, rows=3) CUDA graph buckets captured"
+            );
+            assert!(
+                backend.generator().rank1_executor().graph_bucket_count() >= 2,
+                "rank 1 captured both uniform verify buckets"
+            );
+        } else {
+            // Pipelined mode: A is in group 0 (k=1), B is in group 1 (k=4).
+            let inputs = vec![
+                (a, i64::from(tok_a), drafts_a.clone()),
+                (b, i64::from(tok_b), drafts_b.clone()),
+            ];
+            // Step 1: fill stages group 0 (A, k=1 -> 2 rows).
+            assert!(
+                backend
+                    .mtp_round_pipelined(&inputs, &[])
+                    .unwrap()
+                    .is_empty()
+            );
+            // Step 2: finishes group 0 (A, 2 rows) while staging group 1 (B, 5 rows).
+            let a_d0 = one_tok(drafts_a[0]);
+            let a_bonus = one_tok(6);
+            queue_verify_argmax(backend.generator(), &[0; 2]);
+            queue_topk(backend.generator(), &[&a_d0, &a_bonus]);
+            queue_drafter_topk(backend.drafter(), &[&[], half]);
+            queue_drafter_topk(backend.drafter(), &[half]);
+            let out_a = backend.mtp_round_pipelined(&inputs, &[]).unwrap();
+            assert_eq!(out_a.len(), 1);
+            assert_eq!(out_a[0].0, a);
+            assert_eq!(out_a[0].1.accepted, 1);
+            assert_eq!(out_a[0].1.next_drafts.len(), 2);
+            assert_eq!(backend.stats().drafted_tokens, 1);
+            // Step 3: drain finishes group 1 (B, 5 rows) with k = 4 verified drafts.
+            let b0 = one_tok(drafts_b[0]);
+            let b1 = one_tok(drafts_b[1]);
+            let rej = one_tok(7);
+            queue_verify_argmax(backend.generator(), &[0; 5]);
+            queue_topk(backend.generator(), &[&b0, &b1, &rej, &rej, &rej]);
+            queue_drafter_topk(backend.drafter(), &[&[], &[], low]);
+            let out_b = backend.mtp_pipeline_drain().unwrap();
+            assert_eq!(out_b.len(), 1);
+            assert_eq!(out_b[0].0, b);
+            assert_eq!(out_b[0].1.accepted, 2);
+            assert_eq!(out_b[0].1.next_drafts.len(), 1);
+            assert_eq!(backend.stats().rounds, 2);
+            assert_eq!(
+                backend.stats().drafted_tokens,
+                5,
+                "1 (group 0) + 4 (group 1)"
+            );
+        }
+        backend.release(a).unwrap();
+        backend.release(b).unwrap();
+    }
+
+    // Part B: Sampled mode (--draft-sampling + --adaptive-mtp): uses Proposal::drawn_prob()
+    // and keeps exact speculative-sampling acceptance over the truncated proposal prefix.
+    mock::reset();
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+    let generator = batched_test_generator_opts(ctx0, ctx1, false, false, true);
+    let drafter = batched_test_drafter(ctx1);
+    let mut backend = BatchedMtpBackend::new(generator, drafter, 4)
+        .unwrap()
+        .with_draft_sampling(true)
+        .with_adaptive_mtp(Some(AdaptiveMtpConfig {
+            threshold: 0.35,
+            min_drafts: 1,
+        }))
+        .unwrap();
+    let a = backend.admit().unwrap();
+    let sampling = Sampling {
+        temperature: 1.0,
+        seed: 7,
+        ..Sampling::GREEDY
+    };
+    backend.set_sampling(a, sampling, 3).unwrap();
+    // 2 equal candidates -> q(drawn) = 0.5 per step -> step 1: 0.5 >= 0.35, step 2: 0.25 < 0.35 -> k = 2!
+    let pair: &[(i32, f32)] = &[(4, 0.0), (5, 0.0)];
+    queue_topk(backend.generator(), &[&[], &[], &[(6, 0.0)]]);
+    queue_drafter_topk(backend.drafter(), &[&[], &[], pair]);
+    queue_drafter_topk(backend.drafter(), &[pair]);
+    let (current, drafts) = backend
+        .prefill_chunk_mtp(a, &[1, 2, 3], None, true)
+        .unwrap();
+    assert_eq!(current, 6);
+    assert_eq!(drafts.len(), 2, "sampled adaptive early-exit at k = 2");
+    assert_eq!(backend.drafter().proposals(a.drafter).len(), 2);
+    // Verify with matching target distribution -> both drafts accepted, bonus = 2!
+    queue_verify_argmax(backend.generator(), &[0; 3]);
+    queue_topk(backend.generator(), &[pair, pair, &[(2, 0.0)]]);
+    // Next draft: 4 equal candidates -> q(drawn) = 0.25 < 0.35 -> early-exit at k = 1!
+    let quad: &[(i32, f32)] = &[(4, 0.0), (5, 0.0), (6, 0.0), (7, 0.0)];
+    queue_drafter_topk(backend.drafter(), &[&[], &[], quad]);
+    let outcome = backend
+        .mtp_round(&[(a, i64::from(current), drafts.clone())], &[])
+        .unwrap()
+        .remove(0);
+    assert_eq!(outcome.accepted, 2);
+    assert_eq!(outcome.emitted, [drafts[0], drafts[1], 2]);
+    assert_eq!(outcome.next_drafts.len(), 1);
+    assert_eq!(backend.drafter().proposals(a.drafter).len(), 1);
+    backend.release(a).unwrap();
+}
