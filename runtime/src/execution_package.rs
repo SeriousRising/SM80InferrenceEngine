@@ -6,6 +6,7 @@ use std::num::NonZeroU64;
 use std::os::unix::fs::FileExt;
 
 pub const FORMAT_VERSION: &str = "sm80-exec/v2";
+pub const FORMAT_VERSION_V3: &str = "sm80-exec/v3";
 pub const TENSOR_ALIGNMENT: u64 = 256;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -105,6 +106,8 @@ pub enum Layout {
     ModeloptNvfp4WeightV1,
     ModeloptNvfp4BlockScaleV1,
     ModeloptNvfp4GlobalScaleV1,
+    Mxfp8E4m3WeightV1,
+    Mxfp8Ue8m0ScaleV1,
     W8a16Sm80V1,
     W8a16Sm80ScaleV1,
     QsaPagedV1,
@@ -121,6 +124,8 @@ impl Layout {
             "modelopt-nvfp4-weight-v1" => Ok(Self::ModeloptNvfp4WeightV1),
             "modelopt-nvfp4-block-scale-v1" => Ok(Self::ModeloptNvfp4BlockScaleV1),
             "modelopt-nvfp4-global-scale-v1" => Ok(Self::ModeloptNvfp4GlobalScaleV1),
+            "mxfp8-e4m3-weight-v1" => Ok(Self::Mxfp8E4m3WeightV1),
+            "mxfp8-ue8m0-scale-v1" => Ok(Self::Mxfp8Ue8m0ScaleV1),
             "w8a16-sm80-v1" => Ok(Self::W8a16Sm80V1),
             "w8a16-sm80-scale-v1" => Ok(Self::W8a16Sm80ScaleV1),
             "qsa-paged-v1" => Ok(Self::QsaPagedV1),
@@ -133,6 +138,8 @@ impl Layout {
             Self::ModeloptNvfp4WeightV1 => dtype == DType::U8,
             Self::ModeloptNvfp4BlockScaleV1 => dtype == DType::Fp8E4m3,
             Self::ModeloptNvfp4GlobalScaleV1 => dtype == DType::F32,
+            Self::Mxfp8E4m3WeightV1 => dtype == DType::Fp8E4m3,
+            Self::Mxfp8Ue8m0ScaleV1 => dtype == DType::U8,
             Self::W8a16Sm80V1 => dtype == DType::I8,
             Self::W8a16Sm80ScaleV1 => dtype == DType::F32,
             _ => true,
@@ -176,10 +183,14 @@ pub struct BatchBounds {
 
 impl BatchBounds {
     pub fn new(min: u16, max: u16) -> Result<Self, PackageError> {
-        if min == 0 || min > max || max > 16 {
-            return Err(PackageError::InvalidExecutionShape(
-                "batch must be within 1..=16".to_owned(),
-            ));
+        Self::new_with_limit(min, max, 16)
+    }
+
+    pub fn new_with_limit(min: u16, max: u16, limit: u16) -> Result<Self, PackageError> {
+        if min == 0 || min > max || max > limit {
+            return Err(PackageError::InvalidExecutionShape(format!(
+                "batch must be within 1..={limit}"
+            )));
         }
         Ok(Self { min, max })
     }
@@ -216,12 +227,38 @@ pub struct QsaDecodeShape {
     pub max_speculative_tokens: u8,
 }
 
+/// Looped Inkling-2 target decoder schedule over an inclusive physical layer range.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Inkling2LoopShape {
+    pub first_layer: u32,
+    pub last_layer: u32,
+    pub num_visits: u32,
+    pub batch: BatchBounds,
+    pub max_speculative_tokens: u8,
+}
+
+impl Inkling2LoopShape {
+    pub fn layers(&self) -> std::ops::RangeInclusive<u32> {
+        self.first_layer..=self.last_layer
+    }
+}
+
+/// Inkling-2 DSpark block-speculative drafter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Inkling2DSparkShape {
+    pub num_layers: u32,
+    pub block_size: u8,
+    pub batch: BatchBounds,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExecutionShape {
     GdnDecode(GdnDecodeShape),
     QsaDecode(QsaDecodeShape),
     /// A layer range mixing GDN and QSA layers; each layer's kind follows from its tensors.
     HybridDecode(GdnDecodeShape),
+    Inkling2Loop(Inkling2LoopShape),
+    Inkling2DSpark(Inkling2DSparkShape),
 }
 
 impl ExecutionShape {
@@ -229,7 +266,7 @@ impl ExecutionShape {
     pub fn layer_range(self) -> Option<GdnDecodeShape> {
         match self {
             Self::GdnDecode(shape) | Self::HybridDecode(shape) => Some(shape),
-            Self::QsaDecode(_) => None,
+            Self::QsaDecode(_) | Self::Inkling2Loop(_) | Self::Inkling2DSpark(_) => None,
         }
     }
 
@@ -254,6 +291,24 @@ impl ExecutionShape {
                 "hc_streams",
                 "position",
             ],
+            Self::Inkling2Loop(_) => &[
+                "swa_key",
+                "swa_value",
+                "global_key",
+                "global_value",
+                "sconv_k",
+                "sconv_v",
+                "sconv_attn",
+                "sconv_mlp",
+                "position",
+            ],
+            Self::Inkling2DSpark(_) => &[
+                "dspark_swa_key",
+                "dspark_swa_value",
+                "dspark_global_key",
+                "dspark_global_value",
+                "position",
+            ],
         }
     }
 
@@ -275,6 +330,8 @@ impl ExecutionShape {
                 "hc_pending",
                 "logits",
             ],
+            Self::Inkling2Loop(_) => &["layer_output", "attention", "sconv", "logits"],
+            Self::Inkling2DSpark(_) => &["layer_output", "logits"],
         }
     }
 }
@@ -387,6 +444,7 @@ pub struct ExecutionPackage<'a> {
     manifest: Manifest,
     bytes: &'a [u8],
     header_bytes: usize,
+    is_v3: bool,
 }
 
 pub struct ValidatedPackage<'a> {
@@ -410,11 +468,24 @@ impl<'a> ExecutionPackage<'a> {
             return Err(PackageError::NonUtf8Manifest);
         }
         let mut lines = text.lines().enumerate();
-        match lines.next() {
-            Some((_, FORMAT_VERSION)) => {}
+        let is_v3 = match lines.next() {
+            Some((_, version)) if version == FORMAT_VERSION => false,
+            Some((_, version)) if version == FORMAT_VERSION_V3 => true,
             Some((_, version)) => return Err(PackageError::UnknownVersion(version.to_owned())),
             None => return Err(PackageError::UnknownVersion(String::new())),
-        }
+        };
+        let parse_versioned_layout = |value: &str| -> Result<Layout, PackageError> {
+            let layout = parse_layout(value)?;
+            if !is_v3
+                && matches!(
+                    layout,
+                    Layout::Mxfp8E4m3WeightV1 | Layout::Mxfp8Ue8m0ScaleV1
+                )
+            {
+                return Err(PackageError::UnknownLayout(value.to_owned()));
+            }
+            Ok(layout)
+        };
 
         let mut model_id = None;
         let mut config_sha256 = None;
@@ -502,56 +573,148 @@ impl<'a> ExecutionPackage<'a> {
                     exporter = Some((fields[1].to_owned(), fields[2].to_owned()));
                 }
                 "shape" => {
-                    expect_fields(&fields, 6, line_number)?;
+                    if fields.len() < 2 {
+                        return Err(PackageError::MalformedLine {
+                            line: line_number,
+                            reason: "wrong field count",
+                        });
+                    }
                     let kind = fields[1];
-                    if !matches!(kind, "gdn_decode" | "qsa_decode" | "hybrid_decode") {
-                        return Err(PackageError::InvalidExecutionShape(kind.to_owned()));
-                    }
-                    let (first_layer, last_layer) = match fields[2].split_once('-') {
-                        Some(_) if kind == "qsa_decode" => {
-                            return Err(PackageError::InvalidExecutionShape(
-                                "qsa_decode is a single layer".to_owned(),
-                            ));
+                    match kind {
+                        "gdn_decode" | "qsa_decode" | "hybrid_decode" => {
+                            expect_fields(&fields, 6, line_number)?;
+                            let (first_layer, last_layer) = match fields[2].split_once('-') {
+                                Some(_) if kind == "qsa_decode" => {
+                                    return Err(PackageError::InvalidExecutionShape(
+                                        "qsa_decode is a single layer".to_owned(),
+                                    ));
+                                }
+                                Some((first, last)) => (
+                                    parse_number(first, line_number)?,
+                                    parse_number(last, line_number)?,
+                                ),
+                                None => {
+                                    let layer = parse_number(fields[2], line_number)?;
+                                    (layer, layer)
+                                }
+                            };
+                            if first_layer > last_layer {
+                                return Err(PackageError::InvalidExecutionShape(
+                                    "layer range must be ascending".to_owned(),
+                                ));
+                            }
+                            let batch = BatchBounds::new(
+                                parse_number(fields[3], line_number)?,
+                                parse_number(fields[4], line_number)?,
+                            )?;
+                            let max_speculative_tokens = parse_number(fields[5], line_number)?;
+                            if max_speculative_tokens > 4 {
+                                return Err(PackageError::InvalidExecutionShape(
+                                    "speculative tokens must be within 0..=4".to_owned(),
+                                ));
+                            }
+                            let range = GdnDecodeShape {
+                                first_layer,
+                                last_layer,
+                                batch,
+                                max_speculative_tokens,
+                            };
+                            shape = Some(match kind {
+                                "gdn_decode" => ExecutionShape::GdnDecode(range),
+                                "hybrid_decode" => ExecutionShape::HybridDecode(range),
+                                _ => ExecutionShape::QsaDecode(QsaDecodeShape {
+                                    layer_index: first_layer,
+                                    batch,
+                                    max_speculative_tokens,
+                                }),
+                            });
                         }
-                        Some((first, last)) => (
-                            parse_number(first, line_number)?,
-                            parse_number(last, line_number)?,
-                        ),
-                        None => {
-                            let layer = parse_number(fields[2], line_number)?;
-                            (layer, layer)
+                        "inkling2_loop" => {
+                            if !is_v3 {
+                                return Err(PackageError::InvalidExecutionShape(kind.to_owned()));
+                            }
+                            expect_fields(&fields, 9, line_number)?;
+                            if fields[3] != "visits" || fields[5] != "batch" || fields[7] != "spec"
+                            {
+                                return Err(PackageError::InvalidExecutionShape(
+                                    "inkling2_loop shape must be `<first>..<last> visits <n> batch <min>..<max> spec <max_spec>`".to_owned(),
+                                ));
+                            }
+                            let (first_layer, last_layer): (u32, u32) = parse_dotdot_range(
+                                fields[2],
+                                line_number,
+                                "inkling2_loop layer range must use <first>..<last>",
+                            )?;
+                            if first_layer > last_layer {
+                                return Err(PackageError::InvalidExecutionShape(
+                                    "layer range must be ascending".to_owned(),
+                                ));
+                            }
+                            let num_visits: u32 = parse_number(fields[4], line_number)?;
+                            let physical_layers =
+                                u64::from(last_layer) - u64::from(first_layer) + 1;
+                            if u64::from(num_visits) < physical_layers {
+                                return Err(PackageError::InvalidExecutionShape(
+                                    "visits must be at least physical layer count".to_owned(),
+                                ));
+                            }
+                            let (min_batch, max_batch): (u16, u16) = parse_dotdot_range(
+                                fields[6],
+                                line_number,
+                                "inkling2_loop batch range must use <min>..<max>",
+                            )?;
+                            let batch = BatchBounds::new_with_limit(min_batch, max_batch, 32)?;
+                            let max_speculative_tokens: u8 = parse_number(fields[8], line_number)?;
+                            if max_speculative_tokens > 7 {
+                                return Err(PackageError::InvalidExecutionShape(
+                                    "speculative tokens must be within 0..=7".to_owned(),
+                                ));
+                            }
+                            shape = Some(ExecutionShape::Inkling2Loop(Inkling2LoopShape {
+                                first_layer,
+                                last_layer,
+                                num_visits,
+                                batch,
+                                max_speculative_tokens,
+                            }));
                         }
-                    };
-                    if first_layer > last_layer {
-                        return Err(PackageError::InvalidExecutionShape(
-                            "layer range must be ascending".to_owned(),
-                        ));
+                        "inkling2_dspark" => {
+                            if !is_v3 {
+                                return Err(PackageError::InvalidExecutionShape(kind.to_owned()));
+                            }
+                            expect_fields(&fields, 8, line_number)?;
+                            if fields[2] != "layers" || fields[4] != "block" || fields[6] != "batch"
+                            {
+                                return Err(PackageError::InvalidExecutionShape(
+                                    "inkling2_dspark shape must be `layers <n> block <size> batch <min>..<max>`".to_owned(),
+                                ));
+                            }
+                            let num_layers: u32 = parse_number(fields[3], line_number)?;
+                            if num_layers == 0 {
+                                return Err(PackageError::InvalidExecutionShape(
+                                    "layers must be at least 1".to_owned(),
+                                ));
+                            }
+                            let block_size: u8 = parse_number(fields[5], line_number)?;
+                            if !(2..=8).contains(&block_size) {
+                                return Err(PackageError::InvalidExecutionShape(
+                                    "block size must be within 2..=8".to_owned(),
+                                ));
+                            }
+                            let (min_batch, max_batch): (u16, u16) = parse_dotdot_range(
+                                fields[7],
+                                line_number,
+                                "inkling2_dspark batch range must use <min>..<max>",
+                            )?;
+                            let batch = BatchBounds::new_with_limit(min_batch, max_batch, 32)?;
+                            shape = Some(ExecutionShape::Inkling2DSpark(Inkling2DSparkShape {
+                                num_layers,
+                                block_size,
+                                batch,
+                            }));
+                        }
+                        _ => return Err(PackageError::InvalidExecutionShape(kind.to_owned())),
                     }
-                    let batch = BatchBounds::new(
-                        parse_number(fields[3], line_number)?,
-                        parse_number(fields[4], line_number)?,
-                    )?;
-                    let max_speculative_tokens = parse_number(fields[5], line_number)?;
-                    if max_speculative_tokens > 4 {
-                        return Err(PackageError::InvalidExecutionShape(
-                            "speculative tokens must be within 0..=4".to_owned(),
-                        ));
-                    }
-                    let range = GdnDecodeShape {
-                        first_layer,
-                        last_layer,
-                        batch,
-                        max_speculative_tokens,
-                    };
-                    shape = Some(match kind {
-                        "gdn_decode" => ExecutionShape::GdnDecode(range),
-                        "hybrid_decode" => ExecutionShape::HybridDecode(range),
-                        _ => ExecutionShape::QsaDecode(QsaDecodeShape {
-                            layer_index: first_layer,
-                            batch,
-                            max_speculative_tokens,
-                        }),
-                    });
                 }
                 "alignment" => {
                     expect_fields(&fields, 2, line_number)?;
@@ -571,7 +734,7 @@ impl<'a> ExecutionPackage<'a> {
                         name: fields[1].to_owned(),
                         dtype: DType::parse(fields[2], line_number)?,
                         shape: parse_shape(fields[3], line_number)?,
-                        layout: parse_layout(fields[4])?,
+                        layout: parse_versioned_layout(fields[4])?,
                     });
                 }
                 "tolerance" => {
@@ -597,7 +760,7 @@ impl<'a> ExecutionPackage<'a> {
                         name: fields[1].to_owned(),
                         dtype: DType::parse(fields[2], line_number)?,
                         shape: parse_shape(fields[3], line_number)?,
-                        layout: parse_layout(fields[4])?,
+                        layout: parse_versioned_layout(fields[4])?,
                         offset: parse_number(fields[5], line_number)?,
                         byte_length: parse_number(fields[6], line_number)?,
                         sha256: Sha256::parse(fields[7], line_number)?,
@@ -616,7 +779,7 @@ impl<'a> ExecutionPackage<'a> {
                         name: fields[1].to_owned(),
                         dtype: DType::parse(fields[2], line_number)?,
                         shape: parse_shape(fields[3], line_number)?,
-                        layout: parse_layout(fields[4])?,
+                        layout: parse_versioned_layout(fields[4])?,
                         file: file.to_owned(),
                         offset: parse_number(fields[6], line_number)?,
                         byte_length: parse_number(fields[7], line_number)?,
@@ -629,7 +792,7 @@ impl<'a> ExecutionPackage<'a> {
                         name: fields[1].to_owned(),
                         dtype: DType::parse(fields[2], line_number)?,
                         shape: parse_shape(fields[3], line_number)?,
-                        layout: parse_layout(fields[4])?,
+                        layout: parse_versioned_layout(fields[4])?,
                         range_count: parse_number(fields[5], line_number)?,
                         zero_tail_bytes: parse_number(fields[6], line_number)?,
                         ranges: Vec::new(),
@@ -709,6 +872,7 @@ impl<'a> ExecutionPackage<'a> {
             manifest,
             bytes,
             header_bytes,
+            is_v3,
         })
     }
 
@@ -1042,7 +1206,9 @@ impl<'a> ExecutionPackage<'a> {
         }
 
         let actual_count = self.manifest.tensors.len() as u64;
-        if self.manifest.declared_tensor_count == 0
+        let has_external_tensors =
+            !self.manifest.host_tensors.is_empty() || !self.manifest.device_tensors.is_empty();
+        if (self.manifest.declared_tensor_count == 0 && !(self.is_v3 && has_external_tensors))
             || self.manifest.declared_tensor_count != actual_count
         {
             return Err(PackageError::MissingTensors {
@@ -1201,6 +1367,20 @@ fn parse_number<T: std::str::FromStr>(value: &str, line: usize) -> Result<T, Pac
         line,
         reason: "invalid number",
     })
+}
+
+fn parse_dotdot_range<T: std::str::FromStr>(
+    value: &str,
+    line: usize,
+    reason: &str,
+) -> Result<(T, T), PackageError> {
+    let Some((first, last)) = value.split_once("..") else {
+        return Err(PackageError::InvalidExecutionShape(reason.to_owned()));
+    };
+    if last.contains("..") {
+        return Err(PackageError::InvalidExecutionShape(reason.to_owned()));
+    }
+    Ok((parse_number(first, line)?, parse_number(last, line)?))
 }
 
 fn parse_shape(value: &str, line: usize) -> Result<Vec<NonZeroU64>, PackageError> {
@@ -1386,7 +1566,12 @@ pub(crate) fn sha256(bytes: &[u8]) -> Sha256 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExecutionPackage, FORMAT_VERSION, PackageError, Sha256, TENSOR_ALIGNMENT, sha256};
+    use super::{
+        DType, ExecutionPackage, ExecutionShape, FORMAT_VERSION, FORMAT_VERSION_V3,
+        Inkling2DSparkShape, Inkling2LoopShape, Layout, PackageError, Sha256, TENSOR_ALIGNMENT,
+        sha256,
+    };
+    use crate::host_tensors::{HostTensors, MappedFile, VerifiedHostCache};
 
     #[test]
     fn sha256_matches_standard_vectors() {
@@ -1584,5 +1769,619 @@ mod tests {
                 );
             }
         }
+    }
+
+    const INKLING2_LOOP_STATES: &[&str] = &[
+        "state swa_key bf16 40,1024,8,128 row-major",
+        "state swa_value bf16 40,1024,8,128 row-major",
+        "state global_key bf16 8,1048576,8,128 row-major",
+        "state global_value bf16 8,1048576,8,128 row-major",
+        "state sconv_k f32 48,1024,4 dim-major",
+        "state sconv_v f32 48,1024,4 dim-major",
+        "state sconv_attn f32 48,2304,4 dim-major",
+        "state sconv_mlp f32 48,2304,4 dim-major",
+        "state position i64 1 row-major",
+    ];
+
+    const INKLING2_LOOP_TOLERANCES: &[&str] = &[
+        "tolerance layer_output 0.02 0.02",
+        "tolerance attention 0.02 0.02",
+        "tolerance sconv 0.01 0.01",
+        "tolerance logits 0.05 0.05",
+    ];
+
+    const INKLING2_DSPARK_STATES: &[&str] = &[
+        "state dspark_swa_key bf16 2,1024,8,128 row-major",
+        "state dspark_swa_value bf16 2,1024,8,128 row-major",
+        "state dspark_global_key bf16 1,1048576,8,128 row-major",
+        "state dspark_global_value bf16 1,1048576,8,128 row-major",
+        "state position i64 1 row-major",
+    ];
+
+    const INKLING2_DSPARK_TOLERANCES: &[&str] = &[
+        "tolerance layer_output 0.02 0.02",
+        "tolerance logits 0.05 0.05",
+    ];
+
+    fn build_custom_package(
+        version: &str,
+        shape_line: &str,
+        states: &[&str],
+        tolerances: &[&str],
+        tensors: &[(&str, &str, &str, &str, Vec<u8>)],
+        extra_records: &[&str],
+    ) -> Vec<u8> {
+        let zero_hash = Sha256::from_bytes([0u8; 32]).hex();
+        let align = TENSOR_ALIGNMENT as usize;
+        let data_offset = 16 * 1024usize;
+        let mut records = Vec::with_capacity(tensors.len());
+        let mut cursor = data_offset;
+        for (name, dtype, shape, layout, bytes) in tensors {
+            let digest = sha256(bytes);
+            records.push((*name, *dtype, *shape, *layout, cursor, bytes.len(), digest));
+            cursor += bytes.len().div_ceil(align) * align;
+        }
+
+        let mut manifest = String::new();
+        manifest.push_str(version);
+        manifest.push('\n');
+        manifest.push_str("model inkling2_test\n");
+        manifest.push_str(&format!("config_sha256 {zero_hash}\n"));
+        manifest.push_str(&format!("checkpoint shard-0.safetensors {zero_hash}\n"));
+        manifest.push_str(&format!("kernel inkling2-spec v1 {zero_hash}\n"));
+        manifest.push_str("exporter test-exporter v3\n");
+        manifest.push_str(shape_line);
+        manifest.push('\n');
+        manifest.push_str(&format!("alignment {TENSOR_ALIGNMENT}\n"));
+        let placeholder_bytes = if tensors.is_empty() { 0 } else { cursor };
+        manifest.push_str(&format!("file_bytes {placeholder_bytes:010}\n"));
+        for line in states {
+            manifest.push_str(line);
+            manifest.push('\n');
+        }
+        for line in tolerances {
+            manifest.push_str(line);
+            manifest.push('\n');
+        }
+        manifest.push_str(&format!("tensor_count {}\n", tensors.len()));
+        for (name, dtype, shape, layout, offset, len, digest) in &records {
+            manifest.push_str(&format!(
+                "tensor {name} {dtype} {shape} {layout} {offset} {len} {}\n",
+                digest.hex()
+            ));
+        }
+        for record in extra_records {
+            manifest.push_str(record);
+            manifest.push('\n');
+        }
+        for (name, _, _, _, _, _, _) in &records {
+            manifest.push_str(&format!("provenance {name} copy {name}\n"));
+        }
+        manifest.push_str("end\n");
+
+        if tensors.is_empty() {
+            let total_bytes = manifest.len();
+            manifest = manifest.replace(
+                &format!("file_bytes {placeholder_bytes:010}\n"),
+                &format!("file_bytes {total_bytes:010}\n"),
+            );
+            manifest.into_bytes()
+        } else {
+            assert!(manifest.len() <= data_offset);
+            let mut package = manifest.into_bytes();
+            package.resize(cursor, 0);
+            for ((_, _, _, _, bytes), (_, _, _, _, offset, _, _)) in tensors.iter().zip(&records) {
+                package[*offset..*offset + bytes.len()].copy_from_slice(bytes);
+            }
+            package
+        }
+    }
+
+    #[test]
+    fn inkling2_loop_and_mxfp8_layouts_parse_and_validate() {
+        let pkg = build_custom_package(
+            FORMAT_VERSION_V3,
+            "shape inkling2_loop 0..23 visits 48 batch 1..32 spec 7",
+            INKLING2_LOOP_STATES,
+            INKLING2_LOOP_TOLERANCES,
+            &[
+                (
+                    "model.llm.layers.20.mlp.experts.w13_weight",
+                    "fp8e4m3",
+                    "2,4,32",
+                    "mxfp8-e4m3-weight-v1",
+                    vec![0x38u8; 2 * 4 * 32],
+                ),
+                (
+                    "model.llm.layers.20.mlp.experts.w13_weight_scale",
+                    "u8",
+                    "2,4,1",
+                    "mxfp8-ue8m0-scale-v1",
+                    vec![127u8; 2 * 4],
+                ),
+            ],
+            &[],
+        );
+        let validated = ExecutionPackage::parse(&pkg).unwrap().validate().unwrap();
+        assert_eq!(
+            validated.manifest().shape,
+            ExecutionShape::Inkling2Loop(Inkling2LoopShape {
+                first_layer: 0,
+                last_layer: 23,
+                num_visits: 48,
+                batch: super::BatchBounds::new_with_limit(1, 32, 32).unwrap(),
+                max_speculative_tokens: 7,
+            })
+        );
+        assert_eq!(validated.manifest().shape.layer_range(), None);
+        let (w_desc, w_bytes) = validated
+            .tensor("model.llm.layers.20.mlp.experts.w13_weight")
+            .unwrap();
+        assert_eq!(w_desc.dtype, DType::Fp8E4m3);
+        assert_eq!(w_desc.layout, Layout::Mxfp8E4m3WeightV1);
+        assert_eq!(w_bytes.len(), 256);
+        let (s_desc, s_bytes) = validated
+            .tensor("model.llm.layers.20.mlp.experts.w13_weight_scale")
+            .unwrap();
+        assert_eq!(s_desc.dtype, DType::U8);
+        assert_eq!(s_desc.layout, Layout::Mxfp8Ue8m0ScaleV1);
+        assert_eq!(s_bytes.len(), 8);
+    }
+
+    #[test]
+    fn inkling2_dspark_parses_with_zero_inline_and_device_references() {
+        let zero_hash = Sha256::from_bytes([0u8; 32]).hex();
+        let pkg = build_custom_package(
+            FORMAT_VERSION_V3,
+            "shape inkling2_dspark layers 3 block 8 batch 1..32",
+            INKLING2_DSPARK_STATES,
+            INKLING2_DSPARK_TOLERANCES,
+            &[],
+            &[
+                "device_tensor fuse_weight bf16 4,4 row-major 1 0",
+                &format!("device_range fuse_weight mtp.safetensors 64 32 {zero_hash}"),
+                "provenance fuse_weight host-copy fuse_weight",
+            ],
+        );
+        let validated = ExecutionPackage::parse(&pkg).unwrap().validate().unwrap();
+        assert_eq!(
+            validated.manifest().shape,
+            ExecutionShape::Inkling2DSpark(Inkling2DSparkShape {
+                num_layers: 3,
+                block_size: 8,
+                batch: super::BatchBounds::new_with_limit(1, 32, 32).unwrap(),
+            })
+        );
+        assert!(validated.manifest().tensors.is_empty());
+        assert_eq!(validated.manifest().device_tensors.len(), 1);
+    }
+
+    #[test]
+    fn inkling2_rejects_malformed_shapes_states_tolerances_and_mxfp8_mismatches() {
+        let valid_tensor = [("t", "u8", "4", "row-major", vec![1u8; 4])];
+
+        // Malformed inkling2_loop shapes
+        for bad_shape in [
+            "shape inkling2_loop 5..3 visits 48 batch 1..32 spec 7",
+            "shape inkling2_loop 0..23 visits 23 batch 1..32 spec 7",
+            "shape inkling2_loop 0..23 visits 48 batch 0..32 spec 7",
+            "shape inkling2_loop 0..23 visits 48 batch 8..4 spec 7",
+            "shape inkling2_loop 0..23 visits 48 batch 1..33 spec 7",
+            "shape inkling2_loop 0..23 visits 48 batch 1..32 spec 8",
+            "shape inkling2_loop 0-23 visits 48 batch 1..32 spec 7",
+            "shape inkling2_loop 0..23 steps 48 batch 1..32 spec 7",
+        ] {
+            let pkg = build_custom_package(
+                FORMAT_VERSION_V3,
+                bad_shape,
+                INKLING2_LOOP_STATES,
+                INKLING2_LOOP_TOLERANCES,
+                &valid_tensor,
+                &[],
+            );
+            assert!(
+                matches!(
+                    ExecutionPackage::parse(&pkg),
+                    Err(PackageError::InvalidExecutionShape(_))
+                ),
+                "expected InvalidExecutionShape for `{bad_shape}`"
+            );
+        }
+
+        // Malformed inkling2_dspark shapes
+        for bad_shape in [
+            "shape inkling2_dspark layers 0 block 8 batch 1..32",
+            "shape inkling2_dspark layers 3 block 1 batch 1..32",
+            "shape inkling2_dspark layers 3 block 9 batch 1..32",
+            "shape inkling2_dspark layers 3 block 8 batch 0..32",
+            "shape inkling2_dspark layers 3 block 8 batch 1..33",
+            "shape inkling2_dspark layers 3 block 8 batch 4..2",
+            "shape inkling2_dspark layer 3 block 8 batch 1..32",
+        ] {
+            let pkg = build_custom_package(
+                FORMAT_VERSION_V3,
+                bad_shape,
+                INKLING2_DSPARK_STATES,
+                INKLING2_DSPARK_TOLERANCES,
+                &valid_tensor,
+                &[],
+            );
+            assert!(
+                matches!(
+                    ExecutionPackage::parse(&pkg),
+                    Err(PackageError::InvalidExecutionShape(_))
+                ),
+                "expected InvalidExecutionShape for `{bad_shape}`"
+            );
+        }
+
+        // Missing required state for inkling2_loop
+        let mut missing_loop_state = INKLING2_LOOP_STATES.to_vec();
+        missing_loop_state.retain(|line| !line.starts_with("state sconv_mlp "));
+        let pkg = build_custom_package(
+            FORMAT_VERSION_V3,
+            "shape inkling2_loop 0..23 visits 48 batch 1..32 spec 7",
+            &missing_loop_state,
+            INKLING2_LOOP_TOLERANCES,
+            &valid_tensor,
+            &[],
+        );
+        assert_eq!(
+            ExecutionPackage::parse(&pkg).unwrap().validate().err(),
+            Some(PackageError::MissingState("sconv_mlp".to_owned()))
+        );
+
+        // Missing required state for inkling2_dspark
+        let mut missing_dspark_state = INKLING2_DSPARK_STATES.to_vec();
+        missing_dspark_state.retain(|line| !line.starts_with("state dspark_global_key "));
+        let pkg = build_custom_package(
+            FORMAT_VERSION_V3,
+            "shape inkling2_dspark layers 3 block 8 batch 1..32",
+            &missing_dspark_state,
+            INKLING2_DSPARK_TOLERANCES,
+            &valid_tensor,
+            &[],
+        );
+        assert_eq!(
+            ExecutionPackage::parse(&pkg).unwrap().validate().err(),
+            Some(PackageError::MissingState("dspark_global_key".to_owned()))
+        );
+
+        // MXFP8 layout/dtype mismatch rejection (inline + device_tensor)
+        let bad_weight = build_custom_package(
+            FORMAT_VERSION_V3,
+            "shape inkling2_loop 0..23 visits 48 batch 1..32 spec 7",
+            INKLING2_LOOP_STATES,
+            INKLING2_LOOP_TOLERANCES,
+            &[("bad.w", "u8", "4", "mxfp8-e4m3-weight-v1", vec![0u8; 4])],
+            &[],
+        );
+        assert_eq!(
+            ExecutionPackage::parse(&bad_weight)
+                .unwrap()
+                .validate()
+                .err(),
+            Some(PackageError::LayoutDTypeMismatch("bad.w".to_owned()))
+        );
+
+        let bad_scale = build_custom_package(
+            FORMAT_VERSION_V3,
+            "shape inkling2_loop 0..23 visits 48 batch 1..32 spec 7",
+            INKLING2_LOOP_STATES,
+            INKLING2_LOOP_TOLERANCES,
+            &[(
+                "bad.s",
+                "fp8e4m3",
+                "4",
+                "mxfp8-ue8m0-scale-v1",
+                vec![0u8; 4],
+            )],
+            &[],
+        );
+        assert_eq!(
+            ExecutionPackage::parse(&bad_scale)
+                .unwrap()
+                .validate()
+                .err(),
+            Some(PackageError::LayoutDTypeMismatch("bad.s".to_owned()))
+        );
+
+        let zero_hash = Sha256::from_bytes([0u8; 32]).hex();
+        let bad_dev_scale = build_custom_package(
+            FORMAT_VERSION_V3,
+            "shape inkling2_loop 0..23 visits 48 batch 1..32 spec 7",
+            INKLING2_LOOP_STATES,
+            INKLING2_LOOP_TOLERANCES,
+            &valid_tensor,
+            &[
+                "device_tensor bad.dev.s bf16 4 mxfp8-ue8m0-scale-v1 1 0",
+                &format!("device_range bad.dev.s shard-0.safetensors 64 8 {zero_hash}"),
+                "provenance bad.dev.s host-copy bad.dev.s",
+            ],
+        );
+        assert_eq!(
+            ExecutionPackage::parse(&bad_dev_scale)
+                .unwrap()
+                .validate()
+                .err(),
+            Some(PackageError::LayoutDTypeMismatch("bad.dev.s".to_owned()))
+        );
+
+        // Zero tensors with no host or device tensors must still be rejected.
+        let empty_pkg = build_custom_package(
+            FORMAT_VERSION_V3,
+            "shape inkling2_dspark layers 3 block 8 batch 1..32",
+            INKLING2_DSPARK_STATES,
+            INKLING2_DSPARK_TOLERANCES,
+            &[],
+            &[],
+        );
+        assert_eq!(
+            ExecutionPackage::parse(&empty_pkg)
+                .unwrap()
+                .validate()
+                .err(),
+            Some(PackageError::MissingTensors {
+                declared: 0,
+                actual: 0,
+            })
+        );
+
+        // Unknown version v4 rejected while v2 remains accepted for Qwen shapes.
+        let bad_ver = build_custom_package(
+            "sm80-exec/v4",
+            "shape inkling2_dspark layers 3 block 8 batch 1..32",
+            INKLING2_DSPARK_STATES,
+            INKLING2_DSPARK_TOLERANCES,
+            &valid_tensor,
+            &[],
+        );
+        assert_eq!(
+            ExecutionPackage::parse(&bad_ver).err(),
+            Some(PackageError::UnknownVersion("sm80-exec/v4".to_owned()))
+        );
+        // Existing Qwen batch > 16 still rejected.
+        let bad_qwen_batch = build_custom_package(
+            FORMAT_VERSION,
+            "shape gdn_decode 0 1 32 4",
+            &[
+                "state gdn_conv f32 2,2 row-major",
+                "state gdn_recurrent f32 2,2 row-major",
+                "state hc_streams bf16 2,2 row-major",
+                "state position i64 1 row-major",
+            ],
+            &[
+                "tolerance layer_output 0.01 0.01",
+                "tolerance gdn_recurrent 0.01 0.01",
+                "tolerance gdn_conv 0.01 0.01",
+                "tolerance hc_pending 0.01 0.01",
+                "tolerance logits 0.01 0.01",
+            ],
+            &valid_tensor,
+            &[],
+        );
+        assert!(matches!(
+            ExecutionPackage::parse(&bad_qwen_batch),
+            Err(PackageError::InvalidExecutionShape(_))
+        ));
+
+        // Missing required tolerances for inkling2_loop and inkling2_dspark.
+        let mut missing_loop_tol = INKLING2_LOOP_TOLERANCES.to_vec();
+        missing_loop_tol.retain(|line| !line.starts_with("tolerance logits "));
+        let pkg = build_custom_package(
+            FORMAT_VERSION_V3,
+            "shape inkling2_loop 0..23 visits 48 batch 1..32 spec 7",
+            INKLING2_LOOP_STATES,
+            &missing_loop_tol,
+            &valid_tensor,
+            &[],
+        );
+        assert_eq!(
+            ExecutionPackage::parse(&pkg).unwrap().validate().err(),
+            Some(PackageError::MissingTolerance("logits".to_owned()))
+        );
+
+        let mut missing_dspark_tol = INKLING2_DSPARK_TOLERANCES.to_vec();
+        missing_dspark_tol.retain(|line| !line.starts_with("tolerance logits "));
+        let pkg = build_custom_package(
+            FORMAT_VERSION_V3,
+            "shape inkling2_dspark layers 3 block 8 batch 1..32",
+            INKLING2_DSPARK_STATES,
+            &missing_dspark_tol,
+            &valid_tensor,
+            &[],
+        );
+        assert_eq!(
+            ExecutionPackage::parse(&pkg).unwrap().validate().err(),
+            Some(PackageError::MissingTolerance("logits".to_owned()))
+        );
+
+        // host_tensor MXFP8 dtype mismatch rejected.
+        let bad_host_mxfp8 = build_custom_package(
+            FORMAT_VERSION_V3,
+            "shape inkling2_loop 0..23 visits 48 batch 1..32 spec 7",
+            INKLING2_LOOP_STATES,
+            INKLING2_LOOP_TOLERANCES,
+            &valid_tensor,
+            &[
+                &format!(
+                    "host_tensor bad.host.w u8 4 mxfp8-e4m3-weight-v1 shard-0.safetensors 64 4 {zero_hash}"
+                ),
+                "provenance bad.host.w host-copy bad.host.w",
+            ],
+        );
+        assert_eq!(
+            ExecutionPackage::parse(&bad_host_mxfp8)
+                .unwrap()
+                .validate()
+                .err(),
+            Some(PackageError::LayoutDTypeMismatch("bad.host.w".to_owned()))
+        );
+
+        // sm80-exec/v2 rejects v3-only shapes, MXFP8 layouts, and tensor_count 0 with external tensors.
+        let qwen_states = &[
+            "state gdn_conv f32 2,2 row-major",
+            "state gdn_recurrent f32 2,2 row-major",
+            "state hc_streams bf16 2,2 row-major",
+            "state position i64 1 row-major",
+        ];
+        let qwen_tolerances = &[
+            "tolerance layer_output 0.01 0.01",
+            "tolerance gdn_recurrent 0.01 0.01",
+            "tolerance gdn_conv 0.01 0.01",
+            "tolerance hc_pending 0.01 0.01",
+            "tolerance logits 0.01 0.01",
+        ];
+        for v3_shape in [
+            "shape inkling2_loop 0..23 visits 48 batch 1..32 spec 7",
+            "shape inkling2_dspark layers 3 block 8 batch 1..32",
+        ] {
+            let v2_with_v3_shape = build_custom_package(
+                FORMAT_VERSION,
+                v3_shape,
+                INKLING2_LOOP_STATES,
+                INKLING2_LOOP_TOLERANCES,
+                &valid_tensor,
+                &[],
+            );
+            assert!(matches!(
+                ExecutionPackage::parse(&v2_with_v3_shape),
+                Err(PackageError::InvalidExecutionShape(_))
+            ));
+        }
+        for (dtype, layout) in [
+            ("fp8e4m3", "mxfp8-e4m3-weight-v1"),
+            ("u8", "mxfp8-ue8m0-scale-v1"),
+        ] {
+            let v2_with_mxfp8 = build_custom_package(
+                FORMAT_VERSION,
+                "shape gdn_decode 0 1 16 4",
+                qwen_states,
+                qwen_tolerances,
+                &[("t", dtype, "4", layout, vec![0u8; 4])],
+                &[],
+            );
+            assert_eq!(
+                ExecutionPackage::parse(&v2_with_mxfp8).err(),
+                Some(PackageError::UnknownLayout(layout.to_owned()))
+            );
+        }
+        let v2_zero_inline_with_ext = build_custom_package(
+            FORMAT_VERSION,
+            "shape gdn_decode 0 1 16 4",
+            qwen_states,
+            qwen_tolerances,
+            &[],
+            &[
+                "device_tensor ext.w u8 4 row-major 1 0",
+                &format!("device_range ext.w shard-0.safetensors 64 4 {zero_hash}"),
+                "provenance ext.w copy ext.w",
+            ],
+        );
+        assert_eq!(
+            ExecutionPackage::parse(&v2_zero_inline_with_ext)
+                .unwrap()
+                .validate()
+                .err(),
+            Some(PackageError::MissingTensors {
+                declared: 0,
+                actual: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn python_exported_inkling2_target_and_dspark_validate_and_load_with_host_tensors() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let unique = format!(
+            "sm80-inkling2-e2e-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let ckpt_dir = temp_dir.join("ckpt");
+        std::fs::create_dir_all(&ckpt_dir).unwrap();
+
+        let helper = format!(
+            "import sys; from pathlib import Path; \
+             sys.path.insert(0, {tests_dir:?}); \
+             sys.path.insert(0, {tools_dir:?}); \
+             from test_export_inkling2 import make_synthetic_inkling2_checkpoint; \
+             from export_inkling2 import export_inkling2; \
+             ckpt = Path({ckpt:?}); out = Path({out:?}); \
+             make_synthetic_inkling2_checkpoint(ckpt); \
+             export_inkling2(ckpt, out / 'target_emb.qep', target='target', reference_weights=False); \
+             export_inkling2(ckpt, out / 'target_ref.qep', target='target', reference_weights=True); \
+             export_inkling2(ckpt, out / 'dspark_emb.qep', target='dspark', reference_weights=False); \
+             export_inkling2(ckpt, out / 'dspark_ref.qep', target='dspark', reference_weights=True)",
+            tests_dir = repo_root.join("tests").to_str().unwrap(),
+            tools_dir = repo_root.join("tools").to_str().unwrap(),
+            ckpt = ckpt_dir.to_str().unwrap(),
+            out = temp_dir.to_str().unwrap(),
+        );
+        let output = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(helper)
+            .output()
+            .expect("run python3 exporter helper");
+        assert!(
+            output.status.success(),
+            "python exporter failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let mut cache = VerifiedHostCache::new();
+        for (emb_file, ref_file, expected_inline_ref) in [
+            ("target_emb.qep", "target_ref.qep", 4usize),
+            ("dspark_emb.qep", "dspark_ref.qep", 0usize),
+        ] {
+            let emb_map = MappedFile::open(&temp_dir.join(emb_file)).unwrap();
+            let emb_pkg = ExecutionPackage::parse(emb_map.bytes())
+                .unwrap()
+                .validate_with_max_workers(2)
+                .unwrap();
+
+            let ref_map = MappedFile::open(&temp_dir.join(ref_file)).unwrap();
+            let ref_pkg = ExecutionPackage::parse(ref_map.bytes())
+                .unwrap()
+                .validate_with_max_workers(2)
+                .unwrap();
+
+            assert_eq!(ref_pkg.manifest().tensors.len(), expected_inline_ref);
+            let host = HostTensors::open_with_device_cached(
+                &ref_pkg.manifest().host_tensors,
+                &ref_pkg.manifest().device_tensors,
+                &ckpt_dir,
+                Some(&mut cache),
+            )
+            .unwrap();
+
+            for desc in &emb_pkg.manifest().tensors {
+                let (e_dt, e_shape, e_layout, e_bytes) = emb_pkg
+                    .tensor_with_host(&desc.name, None)
+                    .expect("embedded tensor");
+                let (r_dt, r_shape, r_layout, r_bytes) = ref_pkg
+                    .tensor_with_host(&desc.name, Some(&host))
+                    .expect("reference tensor");
+                assert_eq!((r_dt, r_shape, r_layout), (e_dt, e_shape, e_layout));
+                assert_eq!(r_bytes.as_ref(), e_bytes.as_ref(), "{}", desc.name);
+            }
+            for dev in &ref_pkg.manifest().device_tensors {
+                let (_, ranges) = host.device(&dev.name).unwrap();
+                assert_eq!(ranges.len(), 1);
+                assert!(
+                    ranges[0].is_device_only_file,
+                    "{} should come from a device-only safetensors file",
+                    dev.name
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
