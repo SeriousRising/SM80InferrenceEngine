@@ -249,7 +249,7 @@ class Driver:
             ctypes.c_void_p,
             ctypes.c_char_p,
         ]
-        self.lib.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint]
+        self.lib.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         self.lib.cuFuncGetAttribute.argtypes = [
             ctypes.POINTER(ctypes.c_int),
             ctypes.c_int,
@@ -611,12 +611,12 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
     # 6. End-to-end MXFP8 Marlin MoE parity across all 3 tiles on Inkling-2-Mini shapes.
     w13_np = rng.integers(0, 256, size=(EXPERTS, W13_N, HIDDEN), dtype=np.uint8)
     w13_np = np.where((w13_np & 0x7F) == 0x7F, np.uint8(0x7E), w13_np)
-    # Keep exponents modest so activations stay in well-conditioned BF16 range.
-    w13_np = (w13_np & 0x80) | ((w13_np & 0x7F) % 0x48)
+    # Include UE8M0 exponents both <128 and >=128 to exercise bit-7 unsigned scale shift on SM80.
+    w13_np = (w13_np & 0x80) | ((w13_np & 0x7F) % 0x38)
     w2_np = rng.integers(0, 256, size=(EXPERTS, HIDDEN, INTER), dtype=np.uint8)
-    w2_np = (w2_np & 0x80) | ((w2_np & 0x7F) % 0x48)
-    s13_np = rng.integers(120, 127, size=(EXPERTS, W13_N, HIDDEN // MXFP8_GROUP_SIZE), dtype=np.uint8)
-    s2_np = rng.integers(120, 127, size=(EXPERTS, HIDDEN, INTER // MXFP8_GROUP_SIZE), dtype=np.uint8)
+    w2_np = (w2_np & 0x80) | ((w2_np & 0x7F) % 0x38)
+    s13_np = rng.integers(122, 132, size=(EXPERTS, W13_N, HIDDEN // MXFP8_GROUP_SIZE), dtype=np.uint8)
+    s2_np = rng.integers(122, 132, size=(EXPERTS, HIDDEN, INTER // MXFP8_GROUP_SIZE), dtype=np.uint8)
 
     w13_raw = torch.from_numpy(w13_np).to(device=device)
     w2_raw = torch.from_numpy(w2_np).to(device=device)
@@ -724,6 +724,10 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         final_dev = torch.empty((m, HIDDEN), dtype=torch.bfloat16, device=device)
 
         for tile_name, _tk, _tn, threads, shared_bytes in inkling_moe_cuda.MXFP8_GEMM_CONFIGS:
+            gate_up_dev.fill_(float("nan"))
+            act_dev.fill_(float("nan"))
+            down_dev.fill_(float("nan"))
+            final_dev.fill_(float("nan"))
             spec, fn = functions[tile_name]
             regs = driver.registers(fn)
             allow = max(1, min(255 * 1024 // (max(regs, 1) * threads * 4), max_shared // (shared_bytes + 1536), 4))
