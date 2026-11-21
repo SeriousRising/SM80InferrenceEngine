@@ -1,6 +1,7 @@
 mod abi;
 pub mod capture;
 pub mod compare;
+pub mod dspark;
 pub mod dump;
 pub mod e1;
 mod gdn_cuda;
