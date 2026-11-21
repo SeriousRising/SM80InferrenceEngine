@@ -18466,6 +18466,7 @@ fn upload_device_group_parallel_multi_range_and_zero_tail() {
             path: if use_b { &file_b } else { &file_a },
             offset: offset as u64,
             byte_length: len,
+            is_device_only_file: true,
         });
     }
     let zero_tail_bytes = 1024u64;
@@ -18545,6 +18546,7 @@ fn upload_device_group_detects_corrupt_range_and_deterministic_earliest_error() 
                 path: &file_path,
                 offset: offset as u64,
                 byte_length: stride,
+                is_device_only_file: true,
             });
             total += stride;
         }
@@ -18637,6 +18639,7 @@ fn upload_device_group_detects_corrupt_range_and_deterministic_earliest_error() 
             path: &race_path,
             offset: 0,
             byte_length: race_len,
+            is_device_only_file: true,
         }];
         let second_desc = DeviceTensorDescriptor {
             name: "tensor_second".to_owned(),
@@ -18657,6 +18660,7 @@ fn upload_device_group_detects_corrupt_range_and_deterministic_earliest_error() 
             path: &race_path,
             offset: 0,
             byte_length: tiny_len,
+            is_device_only_file: true,
         }];
         let mut staging = ctx.allocate_pinned::<u8>(race_len + tiny_len).unwrap();
         let mut tensors = HashMap::new();
@@ -18723,6 +18727,7 @@ fn upload_device_group_propagates_io_error_and_handles_edge_cases() {
         path: &file_path,
         offset: 0,
         byte_length: 128,
+        is_device_only_file: true,
     }];
     let tail_only_desc = DeviceTensorDescriptor {
         name: "tail_only".to_owned(),
@@ -18793,6 +18798,7 @@ fn upload_device_group_propagates_io_error_and_handles_edge_cases() {
         path: &file_path,
         offset: 128,
         byte_length: 512,
+        is_device_only_file: true,
     }];
     let bad_hash_desc = DeviceTensorDescriptor {
         name: "bad_hash_tensor".to_owned(),
@@ -18813,6 +18819,7 @@ fn upload_device_group_propagates_io_error_and_handles_edge_cases() {
         path: &file_path,
         offset: 0,
         byte_length: 64,
+        is_device_only_file: true,
     }];
     let mut tensors_err = HashMap::new();
     let err = upload_device_group(
@@ -18849,6 +18856,7 @@ fn upload_device_group_propagates_io_error_and_handles_edge_cases() {
         path: &file_path,
         offset: 0,
         byte_length: 64,
+        is_device_only_file: true,
     }];
     let err = upload_device_group(
         &ctx,
@@ -18921,6 +18929,7 @@ fn device_group_uploader_ping_pong_overlaps_h2d_and_uploads_bit_exact() {
             path: &file_path,
             offset: offset as u64,
             byte_length: payload_len,
+            is_device_only_file: true,
         }];
         (vec![(desc, src)], expected)
     };
@@ -19127,6 +19136,7 @@ fn device_group_uploader_error_in_group2_drains_inflight_group1_cleanly() {
         path: &file_path,
         offset: 0,
         byte_length: 4096,
+        is_device_only_file: true,
     }];
     uploader
         .enqueue_group(&ctx, &stream, vec![(group0_desc, group0_src)], &mut tensors)
@@ -19158,6 +19168,7 @@ fn device_group_uploader_error_in_group2_drains_inflight_group1_cleanly() {
         path: &file_path,
         offset: 4096,
         byte_length: 4096,
+        is_device_only_file: true,
     }];
     let err = uploader
         .enqueue_group(&ctx, &stream, vec![(group1_desc, group1_src)], &mut tensors)
@@ -19220,6 +19231,7 @@ fn upload_device_group_equal_length_batches_and_error_precedence() {
                 path: &file_path,
                 offset: offset as u64,
                 byte_length: stride,
+                is_device_only_file: true,
             });
         }
         let desc = DeviceTensorDescriptor {
@@ -19320,6 +19332,90 @@ fn upload_device_group_equal_length_batches_and_error_precedence() {
             "expected earlier-in-batch UnexpectedEof to beat later-in-batch HashMismatch, got {err:?}"
         );
     }
+}
+
+#[test]
+fn load_validated_with_options_matches_load_with_options_on_mock_cuda() {
+    let package_bytes = tiny_package();
+    let directory = kernels();
+    let options = ExecutorOptions::default();
+
+    // Public `load_validated_with_options` (strict_shapes = true) must match
+    // `load_with_options` on strict-shape checks and context activation.
+    let ctx_raw = context();
+    let raw_err = Layer0Executor::load_with_options(
+        &ctx_raw,
+        ExecutionPackage::parse(&package_bytes).unwrap(),
+        &directory.0,
+        &options,
+    )
+    .err()
+    .unwrap();
+    let ctx_val = context();
+    let validated = ExecutionPackage::parse(&package_bytes)
+        .unwrap()
+        .validate_with_max_workers(2)
+        .unwrap();
+    let val_err =
+        Layer0Executor::load_validated_with_options(&ctx_val, validated, &directory.0, &options)
+            .err()
+            .unwrap();
+    assert_eq!(raw_err.to_string(), val_err.to_string());
+
+    // Full mock-CUDA executor load via `load_validated_impl` must produce bit-identical
+    // device uploads and identical footprint to `load_timed_impl`, with zero local
+    // package_validation_seconds when pre-validated.
+    let ctx_a = context();
+    mock::enable_upload_contents();
+    let (exec_a, timing_a) = Layer0Executor::load_timed_impl(
+        &ctx_a,
+        ExecutionPackage::parse(&package_bytes).unwrap(),
+        &directory.0,
+        false,
+        &options,
+    )
+    .unwrap();
+    let uploads_a = mock::upload_contents();
+    let footprint_a = exec_a.footprint();
+    let layers_a = exec_a.layers().to_vec();
+
+    let ctx_b = context();
+    mock::enable_upload_contents();
+    let validated = ExecutionPackage::parse(&package_bytes)
+        .unwrap()
+        .validate_with_max_workers(2)
+        .unwrap();
+    let (exec_b, timing_b) =
+        Layer0Executor::load_validated_impl(&ctx_b, validated, &directory.0, false, &options, 0.0)
+            .unwrap();
+    let uploads_b = mock::upload_contents();
+    assert_eq!(exec_b.footprint(), footprint_a);
+    assert_eq!(exec_b.layers(), layers_a.as_slice());
+    assert_eq!(uploads_b, uploads_a);
+    assert!(timing_a.package_validation_seconds >= 0.0);
+    assert_eq!(timing_b.package_validation_seconds, 0.0);
+
+    // `open_host_tensors_from_manifest_cached` matches `open_host_tensors_cached`.
+    let pkg = range_package(1, true);
+    let ple_dir = ple_directory();
+    let host_opts = ExecutorOptions {
+        host_dir: Some(ple_dir.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let mut cache_bytes = VerifiedHostCache::new();
+    let (opened_bytes, _) = open_host_tensors_cached(&pkg, &host_opts, &mut cache_bytes).unwrap();
+    let validated_range = ExecutionPackage::parse(&pkg).unwrap().validate().unwrap();
+    let mut cache_manifest = VerifiedHostCache::new();
+    let (opened_manifest, _) = open_host_tensors_from_manifest_cached(
+        validated_range.manifest(),
+        &host_opts,
+        &mut cache_manifest,
+    )
+    .unwrap();
+    assert_eq!(cache_manifest.len(), cache_bytes.len());
+    assert_eq!(cache_manifest.misses(), cache_bytes.misses());
+    assert!(opened_bytes.host_tensors.is_some());
+    assert!(opened_manifest.host_tensors.is_some());
 }
 mod parallel_qsa;
 mod sampling;

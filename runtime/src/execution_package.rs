@@ -717,6 +717,13 @@ impl<'a> ExecutionPackage<'a> {
     }
 
     pub fn validate(self) -> Result<ValidatedPackage<'a>, PackageError> {
+        self.validate_with_max_workers(usize::MAX)
+    }
+
+    pub fn validate_with_max_workers(
+        self,
+        max_workers: usize,
+    ) -> Result<ValidatedPackage<'a>, PackageError> {
         if self.manifest.file_bytes != self.bytes.len() as u64 {
             return Err(PackageError::FileSizeMismatch {
                 declared: self.manifest.file_bytes,
@@ -985,6 +992,7 @@ impl<'a> ExecutionPackage<'a> {
             let earliest_mismatch = std::sync::atomic::AtomicUsize::new(usize::MAX);
             let workers = std::thread::available_parallelism()
                 .map_or(4, usize::from)
+                .min(max_workers.max(1))
                 .min(batches.len().max(1));
             let bytes = self.bytes;
             std::thread::scope(|scope| {
@@ -1470,6 +1478,73 @@ mod tests {
                 PackageError::HashMismatch("inline.equal.04".to_owned()),
                 "lowest manifest index must win deterministically across parallel batches"
             );
+        }
+    }
+
+    #[test]
+    fn validate_with_max_workers_matches_validate_on_valid_and_multi_corrupt_packages() {
+        let mut specs: Vec<(String, Vec<u8>, Option<Sha256>)> = (0..20usize)
+            .map(|idx| {
+                let bytes: Vec<u8> = (0..512usize)
+                    .map(|b| ((idx * 23 + b * 11) & 0xff) as u8)
+                    .collect();
+                (format!("inline.worker.{idx:02}"), bytes, None)
+            })
+            .collect();
+        let large_bytes: Vec<u8> = (0..4096usize)
+            .map(|b| ((b.wrapping_mul(19) ^ 0x3c) & 0xff) as u8)
+            .collect();
+        specs.push(("inline.worker.large".to_owned(), large_bytes, None));
+
+        let borrowed: Vec<(&str, Vec<u8>, Option<Sha256>)> = specs
+            .iter()
+            .map(|(name, bytes, hash)| (name.as_str(), bytes.clone(), *hash))
+            .collect();
+        let valid_pkg = build_inline_package(&borrowed);
+        let baseline = ExecutionPackage::parse(&valid_pkg)
+            .unwrap()
+            .validate()
+            .unwrap();
+
+        for max_workers in [0usize, 1, 2, usize::MAX] {
+            let validated = ExecutionPackage::parse(&valid_pkg)
+                .unwrap()
+                .validate_with_max_workers(max_workers)
+                .unwrap();
+            assert_eq!(validated.manifest(), baseline.manifest());
+            for (name, bytes, _) in &specs {
+                assert_eq!(validated.tensor(name).unwrap().1, bytes.as_slice());
+            }
+        }
+
+        // Corrupt multiple tensors across batches (largest tensor at index 20, plus indices 15, 9, 3).
+        let mut corrupt = borrowed;
+        corrupt[20].2 = Some(Sha256::from_bytes([0x11; 32]));
+        corrupt[15].2 = Some(Sha256::from_bytes([0x22; 32]));
+        corrupt[9].2 = Some(Sha256::from_bytes([0x33; 32]));
+        corrupt[3].2 = Some(Sha256::from_bytes([0x44; 32]));
+        let corrupt_pkg = build_inline_package(&corrupt);
+        let expected_err = ExecutionPackage::parse(&corrupt_pkg)
+            .unwrap()
+            .validate()
+            .err()
+            .unwrap();
+        assert_eq!(
+            expected_err,
+            PackageError::HashMismatch("inline.worker.03".to_owned())
+        );
+        for max_workers in [0usize, 1, 2] {
+            for _ in 0..4 {
+                let err = ExecutionPackage::parse(&corrupt_pkg)
+                    .unwrap()
+                    .validate_with_max_workers(max_workers)
+                    .err()
+                    .unwrap();
+                assert_eq!(
+                    err, expected_err,
+                    "validate_with_max_workers({max_workers}) must match validate() precedence"
+                );
+            }
         }
     }
 }
