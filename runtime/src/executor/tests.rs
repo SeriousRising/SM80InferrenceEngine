@@ -18604,6 +18604,76 @@ fn upload_device_group_detects_corrupt_range_and_deterministic_earliest_error() 
             "expected deterministic earliest HashMismatch on tensor_first, got {err:?}"
         );
     }
+
+    // Case 3: direct adjacent concurrent cancellation race — task 0 is a large (2 MiB)
+    // failing range in tensor_first right next to task 1, a tiny (64 B) failing range in
+    // tensor_second, so tensor_second finishes and sets `cancelled = true` while
+    // tensor_first is still in flight; tensor_first must still deterministically win.
+    let race_path = dir.0.join("race.bin");
+    let race_len = 2 * 1024 * 1024usize;
+    let race_data: Vec<u8> = (0usize..race_len)
+        .map(|i| ((i.wrapping_mul(17) ^ 0xa5) & 0xff) as u8)
+        .collect();
+    std::fs::write(&race_path, &race_data).unwrap();
+    let race_handle = std::fs::File::open(&race_path).unwrap();
+    let tiny_len = 64usize;
+    for _ in 0..8 {
+        let first_desc = DeviceTensorDescriptor {
+            name: "tensor_first".to_owned(),
+            dtype: DType::U8,
+            shape: vec![NonZeroU64::new(race_len as u64).unwrap()],
+            layout: Layout::RowMajor,
+            range_count: 1,
+            zero_tail_bytes: 0,
+            ranges: vec![DeviceRangeDescriptor {
+                file: "race.bin".to_owned(),
+                offset: 0,
+                byte_length: race_len as u64,
+                sha256: Sha256::from_bytes([0xee; 32]),
+            }],
+        };
+        let first_sources = vec![DeviceRangeSource {
+            file: &race_handle,
+            path: &race_path,
+            offset: 0,
+            byte_length: race_len,
+        }];
+        let second_desc = DeviceTensorDescriptor {
+            name: "tensor_second".to_owned(),
+            dtype: DType::U8,
+            shape: vec![NonZeroU64::new(tiny_len as u64).unwrap()],
+            layout: Layout::RowMajor,
+            range_count: 1,
+            zero_tail_bytes: 0,
+            ranges: vec![DeviceRangeDescriptor {
+                file: "race.bin".to_owned(),
+                offset: 0,
+                byte_length: tiny_len as u64,
+                sha256: Sha256::from_bytes([0xdd; 32]),
+            }],
+        };
+        let second_sources = vec![DeviceRangeSource {
+            file: &race_handle,
+            path: &race_path,
+            offset: 0,
+            byte_length: tiny_len,
+        }];
+        let mut staging = ctx.allocate_pinned::<u8>(race_len + tiny_len).unwrap();
+        let mut tensors = HashMap::new();
+        let err = upload_device_group(
+            &ctx,
+            &stream,
+            &mut staging,
+            vec![(first_desc, first_sources), (second_desc, second_sources)],
+            &mut tensors,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExecutorError::Package(PackageError::HashMismatch(ref name)) if name == "tensor_first"),
+            "expected tensor_first to win adjacent cancellation race, got {err:?}"
+        );
+        assert!(tensors.is_empty());
+    }
 }
 
 #[test]

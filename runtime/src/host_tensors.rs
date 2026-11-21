@@ -312,13 +312,18 @@ impl HostTensors {
                     let next = &next;
                     let work = &work;
                     scope.spawn(move || {
-                        loop {
-                            let item = next.fetch_add(1, Ordering::Relaxed);
-                            let (name, bytes, expected) = work.get(item)?;
+                        let mut earliest: Option<&str> = None;
+                        while let Some((name, bytes, expected)) =
+                            work.get(next.fetch_add(1, Ordering::Relaxed))
+                        {
+                            if earliest.is_some_and(|prev| *name >= prev) {
+                                continue;
+                            }
                             if sha256(bytes) != **expected {
-                                return Some((*name).to_owned());
+                                earliest = Some(*name);
                             }
                         }
+                        earliest.map(str::to_owned)
                     })
                 })
                 .collect();
@@ -474,10 +479,12 @@ mod tests {
         let large: Vec<u8> = (0..=255).cycle().take(64 * 1024).collect();
         std::fs::write(directory.join("weights.bin"), &large).unwrap();
         let mut descriptors = Vec::new();
-        // Mix small tensors before and after one large tensor so LPT sorting reorders work.
-        for idx in 0..24usize {
+        // Mix many small tensors whose names sort BEFORE one large tensor so LPT
+        // schedules the large tensor first while lexicographic `.min()` must still
+        // select the earliest corrupt small tensor across all workers and corrupt counts.
+        for idx in 0..72usize {
             let offset = (idx * 256) as u64;
-            let name = format!("ple_{idx:02}");
+            let name = format!("a_ple_{idx:02}");
             descriptors.push(descriptor(
                 &name,
                 "weights.bin",
@@ -485,21 +492,39 @@ mod tests {
                 &large[idx * 256..(idx + 1) * 256],
             ));
         }
-        descriptors.push(descriptor("embed_tokens", "weights.bin", 0, &large));
+        descriptors.push(descriptor("z_embed_tokens", "weights.bin", 0, &large));
 
         let opened = HostTensors::open(&descriptors, &directory).unwrap();
-        assert_eq!(opened.get("embed_tokens").unwrap().1, large.as_slice());
-        assert_eq!(opened.get("ple_17").unwrap().1, &large[17 * 256..18 * 256]);
+        assert_eq!(opened.get("z_embed_tokens").unwrap().1, large.as_slice());
+        assert_eq!(
+            opened.get("a_ple_17").unwrap().1,
+            &large[17 * 256..18 * 256]
+        );
 
-        // Corrupt both the large tensor and a smaller tensor; `.min()` keeps the error deterministic.
-        let mut corrupt = descriptors;
-        corrupt[5].sha256 = Sha256::from_bytes([0xaa; 32]);
-        corrupt.last_mut().unwrap().sha256 = Sha256::from_bytes([0xbb; 32]);
+        // Case 1: corrupt a large tensor that sorts AFTER a smaller corrupt tensor.
+        let mut corrupt_pair = descriptors.clone();
+        corrupt_pair[5].sha256 = Sha256::from_bytes([0xaa; 32]);
+        corrupt_pair.last_mut().unwrap().sha256 = Sha256::from_bytes([0xbb; 32]);
         for _ in 0..8 {
             assert!(matches!(
-                HostTensors::open(&corrupt, &directory),
+                HostTensors::open(&corrupt_pair, &directory),
                 Err(HostTensorError::Package(PackageError::HashMismatch(name)))
-                    if name == "embed_tokens"
+                    if name == "a_ple_05"
+            ));
+        }
+
+        // Case 2: multi-corrupt (> 32 small corrupt tensors + 1 large tensor) so
+        // corrupt_count > workers on every host; global `.min()` must still return "a_ple_05".
+        let mut corrupt_many = descriptors;
+        for desc in &mut corrupt_many[5..72] {
+            desc.sha256 = Sha256::from_bytes([0xcc; 32]);
+        }
+        corrupt_many.last_mut().unwrap().sha256 = Sha256::from_bytes([0xdd; 32]);
+        for _ in 0..8 {
+            assert!(matches!(
+                HostTensors::open(&corrupt_many, &directory),
+                Err(HostTensorError::Package(PackageError::HashMismatch(name)))
+                    if name == "a_ple_05"
             ));
         }
         std::fs::remove_dir_all(&directory).unwrap();

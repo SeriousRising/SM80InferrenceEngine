@@ -11749,7 +11749,13 @@ fn upload_device_group<'ctx>(
         }
         let mut range_bytes = 0usize;
         for (source, range) in sources.iter().zip(&descriptor.ranges) {
-            if source.byte_length != range.byte_length as usize {
+            let expected_length = usize::try_from(range.byte_length).map_err(|_| {
+                ExecutorError::InvalidPackage(format!(
+                    "device range byte length overflow for {}",
+                    descriptor.name
+                ))
+            })?;
+            if source.byte_length != expected_length {
                 return Err(ExecutorError::InvalidPackage(format!(
                     "device range length mismatch for {}",
                     descriptor.name
@@ -11762,7 +11768,12 @@ fn upload_device_group<'ctx>(
                 ))
             })?;
         }
-        let zero_tail = descriptor.zero_tail_bytes as usize;
+        let zero_tail = usize::try_from(descriptor.zero_tail_bytes).map_err(|_| {
+            ExecutorError::InvalidPackage(format!(
+                "device zero tail byte length overflow for {}",
+                descriptor.name
+            ))
+        })?;
         let byte_length = range_bytes.checked_add(zero_tail).ok_or_else(|| {
             ExecutorError::InvalidPackage(format!(
                 "device tensor byte length overflow for {}",
