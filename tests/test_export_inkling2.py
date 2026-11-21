@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -648,19 +649,82 @@ class ExportInkling2Tests(unittest.TestCase):
             with self.assertRaisesRegex(ExportError, "outside the read-only checkpoint"):
                 export_inkling2(ckpt, ckpt / "bad.qep")
 
-            # Invalid outer scale denominator must be rejected.
-            with self.assertRaisesRegex(ExportError, "invalid outer_scale_denominator"):
-                compute_nvfp4_scale_2(struct.pack("<2f", 1.0, 2.0), struct.pack("<f", 0.0), 2, "t")
-            with self.assertRaisesRegex(ExportError, "invalid outer_scale_denominator"):
+            # Invalid outer scale denominator / amax / f32 overflow / -0.0 normalization.
+            for bad_denom in (0.0, -1.0, float("nan"), float("inf")):
+                with self.assertRaisesRegex(ExportError, "invalid outer_scale_denominator"):
+                    compute_nvfp4_scale_2(
+                        struct.pack("<2f", 1.0, 2.0), struct.pack("<f", bad_denom), 2, "t"
+                    )
+            with self.assertRaisesRegex(ExportError, "expected 4 outer_scale_denominator bytes"):
                 compute_nvfp4_scale_2(
-                    struct.pack("<2f", 1.0, 2.0), struct.pack("<f", float("nan")), 2, "t"
+                    struct.pack("<2f", 1.0, 2.0), struct.pack("<2f", 1.0, 1.0), 2, "t"
                 )
+            with self.assertRaisesRegex(ExportError, "invalid amax"):
+                compute_nvfp4_scale_2(
+                    struct.pack("<2f", -1.0, 2.0), struct.pack("<f", 2688.0), 2, "t"
+                )
+            with self.assertRaisesRegex(ExportError, "f32 overflow"):
+                compute_nvfp4_scale_2(
+                    struct.pack("<2f", 1e38, 1.0), struct.pack("<f", 1e-10), 2, "t"
+                )
+            neg_zero_out = compute_nvfp4_scale_2(
+                struct.pack("<2f", -0.0, 0.0), struct.pack("<f", 2688.0), 2, "t"
+            )
+            self.assertEqual(neg_zero_out, struct.pack("<2f", 0.0, 0.0))
+
+            # Path traversal / non-plain shard names in model.safetensors.index.json must fail.
+            for bad_shard in (
+                "../escape.safetensors",
+                "/abs/path.safetensors",
+                "sub/model.safetensors",
+                "bad name.safetensors",
+                "..",
+            ):
+                bad_ckpt = root / f"bad_ckpt_{abs(hash(bad_shard))}"
+                bad_ckpt.mkdir()
+                make_synthetic_inkling2_checkpoint(bad_ckpt)
+                index_path = bad_ckpt / "model.safetensors.index.json"
+                index = json.loads(index_path.read_text())
+                first_key = next(iter(index["weight_map"]))
+                index["weight_map"][first_key] = bad_shard
+                index_path.write_text(json.dumps(index))
+                with self.assertRaisesRegex(ExportError, "plain ASCII filename"):
+                    export_inkling2(bad_ckpt, root / f"out_{abs(hash(bad_shard))}.qep")
+
+            # Missing or unexpected tensors in target and DSpark plans must fail.
+            bad_entries = header_entries_from_json(
+                json.loads((ckpt / "config.json").read_text())
+                if False
+                else {
+                    "model.llm.embed.weight": {"dtype": "BF16", "shape": [64, 16]},
+                }
+            )
+            with self.assertRaises(ExportError):
+                plan_target_manifest(json.loads((ckpt / "config.json").read_text()), bad_entries)
+            with self.assertRaises(ExportError):
+                plan_dspark_manifest(json.loads((ckpt / "config.json").read_text()), bad_entries)
 
     def test_real_inkling2_mini_headers_have_zero_missing_or_unexpected_tensors(self):
-        meta_dir = Path("/home/charrison/Projects/SM80InferrenceEngine/.local/inkling2-meta")
+        candidates = []
+        env_meta = os.environ.get("INKLING2_META_DIR")
+        if env_meta:
+            candidates.append(Path(env_meta))
+        repo_root = Path(__file__).resolve().parents[1]
+        candidates.append(repo_root / ".local" / "inkling2-meta")
+        try:
+            common_dir = subprocess.check_output(
+                ["git", "rev-parse", "--git-common-dir"],
+                cwd=repo_root,
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            candidates.append((repo_root / common_dir).resolve().parent / ".local" / "inkling2-meta")
+        except Exception:
+            pass
+        meta_dir = next((p for p in candidates if (p / "model-00001.header.json").is_file()), None)
+        if meta_dir is None:
+            self.skipTest("real Inkling-2-Mini metadata not present in .local/inkling2-meta")
         model_header_path = meta_dir / "model-00001.header.json"
-        if not model_header_path.is_file():
-            self.skipTest(f"real Inkling-2-Mini metadata not present at {meta_dir}")
 
         config = json.loads((meta_dir / "config.json").read_text())
         hf_quant = json.loads((meta_dir / "hf_quant_config.json").read_text())

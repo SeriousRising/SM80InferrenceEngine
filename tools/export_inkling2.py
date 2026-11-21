@@ -209,6 +209,19 @@ class SourceTensor:
         return b"".join(self.chunks())
 
 
+def _validate_plain_filename(name, label):
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or not name.isascii()
+        or any(ch.isspace() for ch in name)
+    ):
+        raise ExportError(f"{label} must be a plain ASCII filename without whitespace: {name!r}")
+
+
 class Inkling2Checkpoint:
     def __init__(self, root, target="target"):
         self.root = Path(root)
@@ -234,37 +247,53 @@ class Inkling2Checkpoint:
         self.used_shards = set()
         self.weight_map = {}
 
-        if target == "target":
-            index_path = self.root / "model.safetensors.index.json"
-            if index_path.is_file():
-                try:
-                    self.weight_map = json.loads(index_path.read_bytes())["weight_map"]
-                except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as error:
-                    raise ExportError(f"invalid model.safetensors.index.json: {error}") from error
-                if not isinstance(self.weight_map, dict) or not self.weight_map:
-                    raise ExportError("empty or invalid weight_map in model.safetensors.index.json")
-                for shard_name in sorted(set(self.weight_map.values())):
-                    self._open_shard(shard_name)
-            else:
-                for candidate in ("model-00001-of-00001.safetensors", "model.safetensors"):
-                    if (self.root / candidate).is_file():
-                        shard = self._open_shard(candidate)
-                        self.weight_map = {name: candidate for name in shard.entries}
-                        break
+        try:
+            if target == "target":
+                index_path = self.root / "model.safetensors.index.json"
+                if index_path.is_file():
+                    try:
+                        self.weight_map = json.loads(index_path.read_bytes())["weight_map"]
+                    except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as error:
+                        raise ExportError(
+                            f"invalid model.safetensors.index.json: {error}"
+                        ) from error
+                    if not isinstance(self.weight_map, dict) or not self.weight_map:
+                        raise ExportError(
+                            "empty or invalid weight_map in model.safetensors.index.json"
+                        )
+                    shard_names = []
+                    seen_shards = set()
+                    for shard_name in self.weight_map.values():
+                        _validate_plain_filename(shard_name, "checkpoint shard")
+                        if shard_name not in seen_shards:
+                            seen_shards.add(shard_name)
+                            shard_names.append(shard_name)
+                    for shard_name in sorted(shard_names):
+                        self._open_shard(shard_name)
                 else:
-                    raise ExportError(
-                        f"no model.safetensors.index.json or single safetensors shard in {self.root}"
-                    )
-        elif target == "dspark":
-            mtp_name = "mtp.safetensors"
-            if not (self.root / mtp_name).is_file():
-                raise ExportError(f"missing {mtp_name} in {self.root}")
-            shard = self._open_shard(mtp_name)
-            self.weight_map = {name: mtp_name for name in shard.entries}
-        else:
-            raise ExportError(f"unsupported target mode: {target}")
+                    for candidate in ("model-00001-of-00001.safetensors", "model.safetensors"):
+                        if (self.root / candidate).is_file():
+                            shard = self._open_shard(candidate)
+                            self.weight_map = {name: candidate for name in shard.entries}
+                            break
+                    else:
+                        raise ExportError(
+                            f"no model.safetensors.index.json or single safetensors shard in {self.root}"
+                        )
+            elif target == "dspark":
+                mtp_name = "mtp.safetensors"
+                if not (self.root / mtp_name).is_file():
+                    raise ExportError(f"missing {mtp_name} in {self.root}")
+                shard = self._open_shard(mtp_name)
+                self.weight_map = {name: mtp_name for name in shard.entries}
+            else:
+                raise ExportError(f"unsupported target mode: {target}")
+        except Exception:
+            self.close()
+            raise
 
     def _open_shard(self, shard_name):
+        _validate_plain_filename(shard_name, "checkpoint shard")
         if shard_name not in self.shards:
             shard_path = self.root / shard_name
             if not shard_path.is_file():
@@ -815,10 +844,13 @@ def compute_nvfp4_scale_2(amax_bytes, denom_bytes, num_experts, name):
     for index, amax in enumerate(amaxes):
         if not math.isfinite(amax) or amax < 0.0:
             raise ExportError(f"{name}: invalid amax[{index}] = {amax}")
-        scale = amax / denom
+        scale = 0.0 if amax == 0.0 else amax / denom
         if not math.isfinite(scale):
             raise ExportError(f"{name}: non-finite scale_2[{index}]")
-        struct.pack_into("<f", output, index * 4, scale)
+        try:
+            struct.pack_into("<f", output, index * 4, scale)
+        except OverflowError as error:
+            raise ExportError(f"{name}: f32 overflow in scale_2[{index}] = {scale}") from error
     return bytes(output)
 
 

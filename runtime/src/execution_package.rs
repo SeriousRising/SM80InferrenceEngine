@@ -444,6 +444,7 @@ pub struct ExecutionPackage<'a> {
     manifest: Manifest,
     bytes: &'a [u8],
     header_bytes: usize,
+    is_v3: bool,
 }
 
 pub struct ValidatedPackage<'a> {
@@ -467,11 +468,24 @@ impl<'a> ExecutionPackage<'a> {
             return Err(PackageError::NonUtf8Manifest);
         }
         let mut lines = text.lines().enumerate();
-        match lines.next() {
-            Some((_, version)) if version == FORMAT_VERSION || version == FORMAT_VERSION_V3 => {}
+        let is_v3 = match lines.next() {
+            Some((_, version)) if version == FORMAT_VERSION => false,
+            Some((_, version)) if version == FORMAT_VERSION_V3 => true,
             Some((_, version)) => return Err(PackageError::UnknownVersion(version.to_owned())),
             None => return Err(PackageError::UnknownVersion(String::new())),
-        }
+        };
+        let parse_versioned_layout = |value: &str| -> Result<Layout, PackageError> {
+            let layout = parse_layout(value)?;
+            if !is_v3
+                && matches!(
+                    layout,
+                    Layout::Mxfp8E4m3WeightV1 | Layout::Mxfp8Ue8m0ScaleV1
+                )
+            {
+                return Err(PackageError::UnknownLayout(value.to_owned()));
+            }
+            Ok(layout)
+        };
 
         let mut model_id = None;
         let mut config_sha256 = None;
@@ -616,6 +630,9 @@ impl<'a> ExecutionPackage<'a> {
                             });
                         }
                         "inkling2_loop" => {
+                            if !is_v3 {
+                                return Err(PackageError::InvalidExecutionShape(kind.to_owned()));
+                            }
                             expect_fields(&fields, 9, line_number)?;
                             if fields[3] != "visits" || fields[5] != "batch" || fields[7] != "spec"
                             {
@@ -662,6 +679,9 @@ impl<'a> ExecutionPackage<'a> {
                             }));
                         }
                         "inkling2_dspark" => {
+                            if !is_v3 {
+                                return Err(PackageError::InvalidExecutionShape(kind.to_owned()));
+                            }
                             expect_fields(&fields, 8, line_number)?;
                             if fields[2] != "layers" || fields[4] != "block" || fields[6] != "batch"
                             {
@@ -714,7 +734,7 @@ impl<'a> ExecutionPackage<'a> {
                         name: fields[1].to_owned(),
                         dtype: DType::parse(fields[2], line_number)?,
                         shape: parse_shape(fields[3], line_number)?,
-                        layout: parse_layout(fields[4])?,
+                        layout: parse_versioned_layout(fields[4])?,
                     });
                 }
                 "tolerance" => {
@@ -740,7 +760,7 @@ impl<'a> ExecutionPackage<'a> {
                         name: fields[1].to_owned(),
                         dtype: DType::parse(fields[2], line_number)?,
                         shape: parse_shape(fields[3], line_number)?,
-                        layout: parse_layout(fields[4])?,
+                        layout: parse_versioned_layout(fields[4])?,
                         offset: parse_number(fields[5], line_number)?,
                         byte_length: parse_number(fields[6], line_number)?,
                         sha256: Sha256::parse(fields[7], line_number)?,
@@ -759,7 +779,7 @@ impl<'a> ExecutionPackage<'a> {
                         name: fields[1].to_owned(),
                         dtype: DType::parse(fields[2], line_number)?,
                         shape: parse_shape(fields[3], line_number)?,
-                        layout: parse_layout(fields[4])?,
+                        layout: parse_versioned_layout(fields[4])?,
                         file: file.to_owned(),
                         offset: parse_number(fields[6], line_number)?,
                         byte_length: parse_number(fields[7], line_number)?,
@@ -772,7 +792,7 @@ impl<'a> ExecutionPackage<'a> {
                         name: fields[1].to_owned(),
                         dtype: DType::parse(fields[2], line_number)?,
                         shape: parse_shape(fields[3], line_number)?,
-                        layout: parse_layout(fields[4])?,
+                        layout: parse_versioned_layout(fields[4])?,
                         range_count: parse_number(fields[5], line_number)?,
                         zero_tail_bytes: parse_number(fields[6], line_number)?,
                         ranges: Vec::new(),
@@ -852,6 +872,7 @@ impl<'a> ExecutionPackage<'a> {
             manifest,
             bytes,
             header_bytes,
+            is_v3,
         })
     }
 
@@ -1187,7 +1208,7 @@ impl<'a> ExecutionPackage<'a> {
         let actual_count = self.manifest.tensors.len() as u64;
         let has_external_tensors =
             !self.manifest.host_tensors.is_empty() || !self.manifest.device_tensors.is_empty();
-        if (self.manifest.declared_tensor_count == 0 && !has_external_tensors)
+        if (self.manifest.declared_tensor_count == 0 && !(self.is_v3 && has_external_tensors))
             || self.manifest.declared_tensor_count != actual_count
         {
             return Err(PackageError::MissingTensors {
@@ -2143,6 +2164,130 @@ mod tests {
             ExecutionPackage::parse(&bad_qwen_batch),
             Err(PackageError::InvalidExecutionShape(_))
         ));
+
+        // Missing required tolerances for inkling2_loop and inkling2_dspark.
+        let mut missing_loop_tol = INKLING2_LOOP_TOLERANCES.to_vec();
+        missing_loop_tol.retain(|line| !line.starts_with("tolerance logits "));
+        let pkg = build_custom_package(
+            FORMAT_VERSION_V3,
+            "shape inkling2_loop 0..23 visits 48 batch 1..32 spec 7",
+            INKLING2_LOOP_STATES,
+            &missing_loop_tol,
+            &valid_tensor,
+            &[],
+        );
+        assert_eq!(
+            ExecutionPackage::parse(&pkg).unwrap().validate().err(),
+            Some(PackageError::MissingTolerance("logits".to_owned()))
+        );
+
+        let mut missing_dspark_tol = INKLING2_DSPARK_TOLERANCES.to_vec();
+        missing_dspark_tol.retain(|line| !line.starts_with("tolerance logits "));
+        let pkg = build_custom_package(
+            FORMAT_VERSION_V3,
+            "shape inkling2_dspark layers 3 block 8 batch 1..32",
+            INKLING2_DSPARK_STATES,
+            &missing_dspark_tol,
+            &valid_tensor,
+            &[],
+        );
+        assert_eq!(
+            ExecutionPackage::parse(&pkg).unwrap().validate().err(),
+            Some(PackageError::MissingTolerance("logits".to_owned()))
+        );
+
+        // host_tensor MXFP8 dtype mismatch rejected.
+        let bad_host_mxfp8 = build_custom_package(
+            FORMAT_VERSION_V3,
+            "shape inkling2_loop 0..23 visits 48 batch 1..32 spec 7",
+            INKLING2_LOOP_STATES,
+            INKLING2_LOOP_TOLERANCES,
+            &valid_tensor,
+            &[
+                &format!(
+                    "host_tensor bad.host.w u8 4 mxfp8-e4m3-weight-v1 shard-0.safetensors 64 4 {zero_hash}"
+                ),
+                "provenance bad.host.w host-copy bad.host.w",
+            ],
+        );
+        assert_eq!(
+            ExecutionPackage::parse(&bad_host_mxfp8)
+                .unwrap()
+                .validate()
+                .err(),
+            Some(PackageError::LayoutDTypeMismatch("bad.host.w".to_owned()))
+        );
+
+        // sm80-exec/v2 rejects v3-only shapes, MXFP8 layouts, and tensor_count 0 with external tensors.
+        let qwen_states = &[
+            "state gdn_conv f32 2,2 row-major",
+            "state gdn_recurrent f32 2,2 row-major",
+            "state hc_streams bf16 2,2 row-major",
+            "state position i64 1 row-major",
+        ];
+        let qwen_tolerances = &[
+            "tolerance layer_output 0.01 0.01",
+            "tolerance gdn_recurrent 0.01 0.01",
+            "tolerance gdn_conv 0.01 0.01",
+            "tolerance hc_pending 0.01 0.01",
+            "tolerance logits 0.01 0.01",
+        ];
+        for v3_shape in [
+            "shape inkling2_loop 0..23 visits 48 batch 1..32 spec 7",
+            "shape inkling2_dspark layers 3 block 8 batch 1..32",
+        ] {
+            let v2_with_v3_shape = build_custom_package(
+                FORMAT_VERSION,
+                v3_shape,
+                INKLING2_LOOP_STATES,
+                INKLING2_LOOP_TOLERANCES,
+                &valid_tensor,
+                &[],
+            );
+            assert!(matches!(
+                ExecutionPackage::parse(&v2_with_v3_shape),
+                Err(PackageError::InvalidExecutionShape(_))
+            ));
+        }
+        for (dtype, layout) in [
+            ("fp8e4m3", "mxfp8-e4m3-weight-v1"),
+            ("u8", "mxfp8-ue8m0-scale-v1"),
+        ] {
+            let v2_with_mxfp8 = build_custom_package(
+                FORMAT_VERSION,
+                "shape gdn_decode 0 1 16 4",
+                qwen_states,
+                qwen_tolerances,
+                &[("t", dtype, "4", layout, vec![0u8; 4])],
+                &[],
+            );
+            assert_eq!(
+                ExecutionPackage::parse(&v2_with_mxfp8).err(),
+                Some(PackageError::UnknownLayout(layout.to_owned()))
+            );
+        }
+        let v2_zero_inline_with_ext = build_custom_package(
+            FORMAT_VERSION,
+            "shape gdn_decode 0 1 16 4",
+            qwen_states,
+            qwen_tolerances,
+            &[],
+            &[
+                "device_tensor ext.w u8 4 row-major 1 0",
+                &format!("device_range ext.w shard-0.safetensors 64 4 {zero_hash}"),
+                "provenance ext.w copy ext.w",
+            ],
+        );
+        assert_eq!(
+            ExecutionPackage::parse(&v2_zero_inline_with_ext)
+                .unwrap()
+                .validate()
+                .err(),
+            Some(PackageError::MissingTensors {
+                declared: 0,
+                actual: 0,
+            })
+        );
     }
 
     #[test]
