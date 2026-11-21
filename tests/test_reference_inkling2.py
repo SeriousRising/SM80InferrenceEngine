@@ -1,0 +1,292 @@
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+from reference_inkling2 import (  # noqa: E402
+    DSparkCache,
+    Inkling2Cache,
+    Inkling2Config,
+    LoopConfig,
+    _attention_residual,
+    _dynamic_short_conv,
+    _static_short_conv,
+    apply_rope_neox,
+    bf16_round,
+    build_mini_inkling2_and_dspark,
+    decode_fp8_e4m3,
+    decode_ue8m0,
+    dequantize_mxfp8,
+    dequantize_nvfp4,
+    export_parity_fixture,
+    l2_clip,
+    pack_dspark_to_dict,
+    pack_inkling2_to_dict,
+    softcapped_swiglu,
+    unpack_dspark_from_dict,
+    unpack_inkling2_from_dict,
+)
+
+
+class Inkling2PrimitivesTest(unittest.TestCase):
+    def test_loop_schedule_mini_48_visits(self):
+        cfg = Inkling2Config(
+            hidden_size=2304,
+            num_hidden_layers=24,
+            n_layers_per_attn_res_block=6,
+            loop_config=LoopConfig(core_start=6, core_end=18, num_passes=3, gate_rank=64),
+        )
+        sched = cfg.layer_schedule
+        self.assertEqual(len(sched), 48)
+        self.assertEqual(sched[:6], list(range(6)))
+        self.assertEqual(sched[6:18], list(range(6, 18)))
+        self.assertEqual(sched[18:30], list(range(6, 18)))
+        self.assertEqual(sched[30:42], list(range(6, 18)))
+        self.assertEqual(sched[42:], list(range(18, 24)))
+
+    def test_nvfp4_and_mxfp8_dequantization(self):
+        # NVFP4: low nibble 0x2 = 1.0, high nibble 0xa = -1.0; FP8 scale 0x38 = 1.0; scale2 = 0.25
+        packed = np.full((2, 8), 0xA2, dtype=np.uint8)
+        scales = np.full((2, 1), 0x38, dtype=np.uint8)
+        deq = dequantize_nvfp4(packed, scales, 0.25)
+        self.assertEqual(deq.shape, (2, 16))
+        np.testing.assert_allclose(deq[:, 0::2], 0.25)
+        np.testing.assert_allclose(deq[:, 1::2], -0.25)
+
+        # UE8M0 edge cases: exp=0 -> 2^-127, exp=127 -> 1.0, exp=255 -> NaN
+        ue = decode_ue8m0(np.array([0, 127, 128, 255], dtype=np.uint8))
+        self.assertEqual(ue[0], np.float32(2.0**-127))
+        self.assertEqual(ue[1], 1.0)
+        self.assertEqual(ue[2], 2.0)
+        self.assertTrue(np.isnan(ue[3]))
+
+        # MXFP8: FP8 0x38 (=1.0) * UE8M0 129 (=4.0) -> 4.0
+        w_fp8 = np.full((2, 32), 0x38, dtype=np.uint8)
+        s_ue = np.full((2, 1), 129, dtype=np.uint8)
+        mxfp8 = dequantize_mxfp8(w_fp8, s_ue)
+        np.testing.assert_allclose(mxfp8, 4.0)
+
+        # FP8 NaN encoding
+        self.assertTrue(np.isnan(decode_fp8_e4m3(np.array([0x7F], dtype=np.uint8))[0]))
+        self.assertTrue(np.isnan(decode_fp8_e4m3(np.array([0xFF], dtype=np.uint8))[0]))
+
+    def test_l2_clip_and_softcapped_swiglu(self):
+        x = np.array([[3.0, 4.0]], dtype=np.float32)  # norm = 5.0
+        clipped = l2_clip(x, threshold=2.5)
+        np.testing.assert_allclose(clipped, bf16_round(x * 0.5), atol=1e-5)
+        unclipped = l2_clip(x, threshold=10.0)
+        np.testing.assert_allclose(unclipped, bf16_round(x), atol=1e-6)
+
+        gate = np.array([2.0, -3.0], dtype=np.float32)
+        up = np.array([5.0, -10.0], dtype=np.float32)
+        got = softcapped_swiglu(up, gate, gate_cap=4.0, up_cap=25.0)
+        expected = bf16_round(
+            np.tanh(gate / 4.0) * 4.0 * (1.0 / (1.0 + np.exp(-gate))) * np.tanh(up / 25.0) * 25.0
+        )
+        np.testing.assert_array_equal(got, expected)
+
+    def test_short_conv_static_and_dynamic_lag_ordering(self):
+        # Static: tap j=0 multiplies t-3, j=3 multiplies t.
+        x = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]], dtype=np.float32)
+        w = np.array([[0.0, 0.0, 0.0, 2.0], [1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+        out = _static_short_conv(x, w, kernel_size=4, conv_idx=0, visit_cache=None, txn=None)
+        # Channel 0: j=3 is current x[t] -> (2*x[t] + x[t]) / sqrt(5)
+        np.testing.assert_allclose(out[:, 0], bf16_round((3.0 * x[:, 0]) / math.sqrt(5.0)))
+        # Channel 1: j=0 is x[t-3] -> at t=3, x[0]=2.0, so (2.0 + 8.0) / sqrt(5)
+        np.testing.assert_allclose(out[3, 1], bf16_round(10.0 / math.sqrt(5.0)))
+
+        # Dynamic: lag=0 multiplies t, lag=3 multiplies t-3 (opposite of static!).
+        static_w = np.zeros((4, 2), dtype=np.float32)
+        static_w[0, 0] = 2.0  # lag=0 -> current x[t]
+        static_w[3, 1] = 1.0  # lag=3 -> x[t-3]
+        weight_proj = np.zeros((4, 2), dtype=np.float32)
+        dyn_out = _dynamic_short_conv(
+            x,
+            dynamic_input=np.zeros((4, 2), dtype=np.float32),
+            static_w=static_w,
+            weight_proj=weight_proj,
+            num_kv=1,
+            kernel_size=4,
+            conv_idx=0,
+            visit_cache=None,
+            txn=None,
+        )
+        np.testing.assert_allclose(dyn_out[:, 0], bf16_round((3.0 * x[:, 0]) / 3.0))
+        np.testing.assert_allclose(dyn_out[3, 1], bf16_round(10.0 / 3.0))
+
+    def test_attention_residual_and_rope_neox(self):
+        b0 = np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+        p = np.array([[0.0, 1.0, 0.0, 0.0]], dtype=np.float32)
+        q = np.array([[10.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+        res = _attention_residual([b0], p, q, normalize_values=True)
+        self.assertEqual(res.shape, (1, 1, 4))
+        self.assertGreater(res[0, 0, 0], res[0, 0, 1])
+
+        # RoPE at offset=0 is identity
+        v = bf16_round(np.array([[[1.0, 2.0, 3.0, 4.0]]], dtype=np.float32))
+        np.testing.assert_array_equal(apply_rope_neox(v, offset=0, rope_theta=1e6), v)
+
+
+class Inkling2EndToEndTest(unittest.TestCase):
+    def _assert_caches_close(self, c1: Inkling2Cache, c2: Inkling2Cache, atol: float = 1e-5):
+        self.assertEqual(len(c1.visits), len(c2.visits))
+        for v1, v2 in zip(c1.visits, c2.visits, strict=True):
+            self.assertEqual(v1.offset, v2.offset)
+            np.testing.assert_allclose(v1.k, v2.k, atol=atol, rtol=0)
+            np.testing.assert_allclose(v1.v, v2.v, atol=atol, rtol=0)
+            for s1, s2 in zip(v1.conv_states, v2.conv_states, strict=True):
+                np.testing.assert_allclose(s1, s2, atol=atol, rtol=0)
+
+    def test_prefill_chunked_sequential_and_speculative_rollback_all_accepted(self):
+        target, dspark = build_mini_inkling2_and_dspark(seed=42)
+        taps = list(dspark.config.target_layer_ids)
+        # 10 prefill tokens + 8 verify tokens -> exercises SWA wrap (win=6), rel_extent (8), tau>1 (floor=4).
+        prefill_tokens = [3, 17, 5, 29, 11, 0, 22, 8, 35, 14]
+        verify_tokens = [6, 19, 2, 31, 9, 25, 12, 4]
+        followup_token = 27
+
+        # Full prefill
+        full_cache = Inkling2Cache.empty(target.config)
+        full_out = target.step_prefill(prefill_tokens, full_cache, capture_layer_ids=taps)
+        self.assertEqual(full_out.logits.shape, (10, target.config.unpadded_vocab_size))
+        self.assertEqual(len(full_out.captures), 4)
+        self.assertTrue(np.all(np.isfinite(full_out.logits)))
+        self.assertLessEqual(float(np.max(np.abs(full_out.logits))), target.config.final_logit_softcapping)
+
+        # Chunked prefill [3, 4, 3]
+        chunk_cache = Inkling2Cache.empty(target.config)
+        chunk_outs = [
+            target.step_prefill(prefill_tokens[:3], chunk_cache, capture_layer_ids=taps),
+            target.step_prefill(prefill_tokens[3:7], chunk_cache, capture_layer_ids=taps),
+            target.step_prefill(prefill_tokens[7:], chunk_cache, capture_layer_ids=taps),
+        ]
+        chunk_logits = np.concatenate([o.logits for o in chunk_outs], axis=0)
+        np.testing.assert_allclose(chunk_logits, full_out.logits, atol=1e-5, rtol=0)
+        for tap_idx in range(len(taps)):
+            chunk_tap = np.concatenate([o.captures[tap_idx] for o in chunk_outs], axis=0)
+            np.testing.assert_allclose(chunk_tap, full_out.captures[tap_idx], atol=1e-5, rtol=0)
+        self._assert_caches_close(chunk_cache, full_cache)
+
+        # Token-by-token decode
+        seq_cache = Inkling2Cache.empty(target.config)
+        seq_logits = []
+        for tok in prefill_tokens:
+            out = target.step_decode(tok, seq_cache)
+            seq_logits.append(out.logits)
+        np.testing.assert_allclose(np.concatenate(seq_logits, axis=0), full_out.logits, atol=1e-5, rtol=0)
+        self._assert_caches_close(seq_cache, full_cache)
+
+        # Speculative verify + rollback for every accepted in 0..=7
+        verify_cache = full_cache.clone()
+        verify_out, txn = target.step_speculative_verify(verify_tokens, verify_cache, capture_layer_ids=taps)
+        self.assertEqual(verify_out.logits.shape, (8, target.config.unpadded_vocab_size))
+
+        for accepted in range(len(verify_tokens)):
+            rb_cache = verify_cache.clone()
+            target.rollback(rb_cache, txn, accepted)
+
+            # Ground truth: fresh prefix-only forward from full_cache
+            prefix_cache = full_cache.clone()
+            prefix_out = target.step_prefill(verify_tokens[: accepted + 1], prefix_cache, capture_layer_ids=taps)
+            np.testing.assert_allclose(
+                verify_out.logits[: accepted + 1], prefix_out.logits, atol=1e-5, rtol=0
+            )
+            self._assert_caches_close(rb_cache, prefix_cache)
+
+            # Follow-up token decode must match identically after rollback
+            rb_next = target.step_decode(followup_token, rb_cache)
+            px_next = target.step_decode(followup_token, prefix_cache)
+            np.testing.assert_allclose(rb_next.logits, px_next.logits, atol=1e-5, rtol=0)
+
+    def test_dspark_drafting_does_not_cache_block_and_respects_swa(self):
+        target, dspark = build_mini_inkling2_and_dspark(seed=99)
+        taps = list(dspark.config.target_layer_ids)
+        cache = Inkling2Cache.empty(target.config)
+        out = target.step_prefill([1, 2, 3, 4, 5, 6, 7, 8], cache, capture_layer_ids=taps)
+        hidden_taps = np.stack(out.captures, axis=1)  # [8, 4, H]
+
+        d_cache = DSparkCache.empty(dspark.config)
+        anchor = int(np.argmax(out.logits[-1]))
+        draft = dspark.draft_block(anchor, hidden_taps, d_cache)
+        self.assertEqual(draft.tokens.shape, (7,))
+        self.assertEqual(draft.logits.shape, (7, dspark.config.unpadded_vocab_size))
+        self.assertTrue(np.all(draft.tokens >= 0))
+        self.assertTrue(np.all(draft.tokens < dspark.config.unpadded_vocab_size))
+        # Persistent KV holds ONLY target context (8 tokens), truncated to window=6 on local layers [0, 2].
+        for i, lc in enumerate(d_cache.layers):
+            self.assertEqual(lc.offset, 8)
+            if i in dspark.config.local_layer_ids:
+                self.assertEqual(lc.k.shape[0], dspark.config.sliding_window_size)
+            else:
+                self.assertEqual(lc.k.shape[0], 8)
+
+    def test_multi_block_core_and_npz_roundtrip(self):
+        target, dspark = build_mini_inkling2_and_dspark(
+            seed=11,
+            num_hidden_layers=8,
+            core_start=2,
+            core_end=6,
+            num_passes=3,
+            n_layers_per_attn_res_block=2,
+        )
+        self.assertEqual(len(target.config.layer_schedule), 16)
+        arrays = {}
+        arrays.update(pack_inkling2_to_dict(target))
+        arrays.update(pack_dspark_to_dict(dspark))
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "roundtrip.npz"
+            np.savez(p, **arrays)
+            loaded = np.load(p)
+            t2 = unpack_inkling2_from_dict(loaded)
+            d2 = unpack_dspark_from_dict(loaded, target=t2)
+        tokens = [2, 13, 7, 19, 4, 28, 10]
+        o1 = target.step_prefill(tokens, Inkling2Cache.empty(target.config), capture_layer_ids=dspark.config.target_layer_ids)
+        o2 = t2.step_prefill(tokens, Inkling2Cache.empty(t2.config), capture_layer_ids=d2.config.target_layer_ids)
+        np.testing.assert_array_equal(o1.logits, o2.logits)
+        dr1 = dspark.draft_block(5, np.stack(o1.captures, axis=1), DSparkCache.empty(dspark.config))
+        dr2 = d2.draft_block(5, np.stack(o2.captures, axis=1), DSparkCache.empty(d2.config))
+        np.testing.assert_array_equal(dr1.tokens, dr2.tokens)
+        np.testing.assert_array_equal(dr1.logits, dr2.logits)
+
+    def test_export_parity_fixture_and_rust_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "parity.npz"
+            arrays = export_parity_fixture(p, seed=42)
+            self.assertTrue(p.is_file())
+            self.assertIn("golden.prefill_logits", arrays)
+            self.assertIn("golden.draft1_logits", arrays)
+            self.assertIn("golden.rb7.followup_logits", arrays)
+
+        # Also run Rust cross-language parity test when repo local cargo toolchain is available.
+        local_cargo = Path("/home/charrison/Projects/SM80InferrenceEngine/.local/cargo/bin/cargo")
+        if local_cargo.is_file():
+            env = os.environ.copy()
+            env["RUSTUP_HOME"] = "/home/charrison/Projects/SM80InferrenceEngine/.local/rustup"
+            env["CARGO_HOME"] = "/home/charrison/Projects/SM80InferrenceEngine/.local/cargo"
+            env["PATH"] = f"{local_cargo.parent}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                [
+                    str(local_cargo),
+                    "test",
+                    "--manifest-path",
+                    str(REPO_ROOT / "runtime/Cargo.toml"),
+                    "--offline",
+                    "reference::inkling2::tests::",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"Rust parity failed:\n{proc.stdout}\n{proc.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()
