@@ -1,5 +1,24 @@
 # Project status
 
+## November 21 Native Inkling-2-Mini Bring-Up — Waves 1–3 Complete (`main` `afc1bd9`, Units I1–I9)
+
+Completed and merged all nine CPU/mock-CUDA and AOT-compiled SM80 implementation units (`I1`–`I9`) for `thinkingmachines/Inkling-2-Mini` (`inkling2_loop` 20B-total / ~3.6B-effective 48-visit looped MoE + `inkling2_dspark` 3-layer dense BF16 block-8 speculative drafter) onto `main` (`afc1bd9`) with zero regressions to `qwen4_exp`. Every unit underwent independent review by Gemini 4 Neon (`high`, 1–2 rounds each) and orchestrator re-verification before merge. **Wave 4 (`I10`, live VM131 GPU parity, end-to-end generation, and `DP=2` benchmarking) remains unverified on hardware and is gated on Cody's exclusive VM131 GPU-window approval** — production port `:18420` (`sm80-serve-all21` serving `qwen3.8-flash-next`, ~60 GiB/GPU) was not touched.
+
+- **Package spec, reference, & protocol (Wave 1, Units `I1`–`I3`, merges `9e59af8`, `a703d54`, `9a9a5d5`):**
+  - Added `sm80-exec/v3` execution-package support (`Inkling2Loop` + `Inkling2DSpark`, MXFP8/UE8M0 layouts, strict `v2` gating), `tools/export_inkling2.py`, and [`docs/inkling2-package.md`](docs/inkling2-package.md).
+  - Cross-verified NumPy (`tools/reference_inkling2.py`) and Rust (`runtime/src/reference/inkling2.rs`) 48-visit + DSpark + `0..=7` rollback CPU references (`max_abs_err <= 2.38e-7`, `taps/drafts/rollback = 0.0`).
+  - Added Inkling-2 tokenizer/template support (`OOOO`/`UUUU` marker hygiene, rank-preserving `dictsort`/`tojson`, `reasoning_effort`, HTTP SSE thinking/tool calls, `ThinkingBudget.open` `WaitingForOpen`).
+- **SM80 CUDA kernel packs (Wave 2, Units `I4`–`I6` + `build_kernels.py` wiring, merges `c504bc9`, `8030f4c`, `826a2fa`, `f5a9880`):**
+  - Built 37 new SM80 CUDA entry points across `inkling_moe_cuda` (10 kernels: MXFP8 Marlin MoE, UE8M0 repack/scale prep, `align8_e128_k8`, sigmoid top-8 router, softcapped SwiGLU, `moe_reduce_top8`), `inkling_attn_cuda` (7 kernels: QKV prep, BF16 Tensor-Core NoPE banded-relative + dynamic-sink FA2 for SWA-1024 and Global Split-K, DSpark NeoX-RoPE bidirectional block-8 attention), and `inkling_ops_cuda` (20 kernels: `[Q,M,H]` `attn_residual`, fused/split `MessageGate`, static/dynamic `sconv4` + commit, DSpark helpers, Split-V softcapped `lm_topk`).
+  - **AOT `sm_80` compilation (CPU-only via `vm131` CUDA 12.0 `nvcc V12.0.140`, zero GPU usage):** all 37 kernels compiled with **0 spill stores, 0 spill loads, and 0 compiler warnings** (max shared memory `23,936 B`).
+- **Native Rust runtime, DSpark drafter, & `--dp 2` serving (Wave 3, Units `I7`–`I9`, merges `5df9caa`, `34a49f7`, `afc1bd9`):**
+  - Implemented single-GPU `Inkling2Executor` (48-visit schedule, NVFP4 visits `0..19` + MXFP8 `20..23`, 40 SWA-1024 + 8 Global KV caches, `48×4` `sconv4` + SWA ring-wrap rollback, DSpark taps `[5,23,41,48]`, CUDA graphs `T=1,4,8`, `--prefill-chunk` up to 256, host-backed `embed.weight`).
+  - Implemented `DSparkDrafter` (54-tensor pack loader, FP64-folded rank-256 `MarkovHead` RNN, committed-only 3-layer KV cache, bidirectional block-8 drafting `k <= 7`, greedy and lossless `--draft-sampling` verification, zero-copy target `unembed` sharing saving `883 MiB`/GPU).
+  - Wired `Inkling2BatchBackend` / `Inkling2Engine` into `sm80-generate` and `sm80-serve`, and added zero-PCIe `--dp 2` `DpRouter` (prefix-affinity + least-loaded spillover, `start_group` pinning with monotonic `pin_id`, RAII `InFlight` cleanup).
+  - **Planned per-GPU VRAM footprint (16 slots × 8192 context, `max_step_tokens=80`, DSpark `k=7`, shared `unembed`):** `23.705 GiB` target + `1.320 GiB` DSpark = **`25.03 GiB` / `64 GiB`** per CMP 170HX card (~39 GiB free HBM2e per card).
+- **Post-merge CPU/mock-CUDA verification on `main` (`afc1bd9`):** `cargo fmt --check` clean; `cargo test --offline` **831 passed, 0 failed, 21 ignored** (`762` lib + `31` bin + `38` integration); `python3 -m unittest discover -s tests -v` **340 tests run (302 passed, 38 skipped, 0 failed)**; `bash experiments/bend/check.sh` passed (all 3 Lean proofs, JS, and native C checks).
+- **VM131 staging note for Wave 4 (`I10`):** Read-only disk check on `vm131` showed `/` has `15G` free while `/mnt/cmpmodel` has `41G` free; stage the `~20.2 GB` `thinkingmachines/Inkling-2-Mini` checkpoint on `/mnt/cmpmodel` once a GPU window is approved.
+
 ## November 20 Combined All-21 Performance Stack (`main` `61c07a8`, PRs #51–#74)
 
 Merged 21 performance PRs (+ 1 CI rounding fix, PR #66, and docs sync PRs #69, #72) on top of the November 19 `main` `2a42e36` baseline. Every inference/kernel optimization defaults OFF with zero extra VRAM at default, while Units P29, P33, P34, and P35 accelerate cold startup and page-cache hygiene automatically with unchanged FIPS 180-4 SHA-256 weight verification and exact output parity. Production on port `18420` (`sm80-serve-w4`, tree `SM80w4`) remains paused/untouched pending Cody's deployment sign-off.
