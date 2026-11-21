@@ -1,0 +1,4080 @@
+//! Single-GPU native SM80 CUDA executor for `thinkingmachines/Inkling-2-Mini`
+//! (`inkling2_loop`, `sm80-exec/v3`).
+//!
+//! Architecture summary:
+//! - 24 physical decoder layers executed on a 48-visit looped schedule
+//!   (`[0..6] + [6..18]*3 + [18..24]`), with `pre_loop` snapshot/reset entering
+//!   layer 6, block-6 `AttentionResidual` (`[num_queries, M, H]`), and pass 1–2
+//!   `MessageAttentionResidual` + rank-64 `MessageGate` (`message_gate_fused_cuda`
+//!   for `M <= 8`, cuBLASLt + `message_gate_apply_cuda` for `M > 8`).
+//! - 40 SWA-1024 visits + 8 Global visits (`layers 5, 11, 17, 23`) with static
+//!   and dynamic `K=4` short convolutions, NoPE banded-relative + dynamic sink
+//!   attention, and per-visit isolated KV & `sconv4` state pools.
+//! - Mixed routed MoE (`E=128`, `top_k=8`, `inter=1152`, interleaved `w13`):
+//!   NVFP4 Marlin (`layers 0..20`) and MXFP8 Marlin (`layers 20..24`),
+//!   `softcapped_swiglu_interleaved_cuda`, and `moe_reduce_top8_bf16_cuda`.
+//! - Final `AttentionResidual` + `norm` + FP32-output `unembed` GEMM +
+//!   `lm_topk_softcap_f32_{split,merge}_cuda`, plus DSpark taps `[5, 23, 41, 48]`.
+
+mod kernels;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::cuda::{
+    Blas, CaptureMode, Context, CublasLtTuning, DeviceBuffer, GraphExec, KernelArg, LaunchConfig,
+    PinnedBuffer, Stream,
+};
+use crate::execution_package::{
+    DType, DeviceTensorDescriptor, ExecutionShape, Layout, PackageError, ValidatedPackage, sha256,
+};
+use crate::host_tensors::{DeviceRangeSource, HostTensors, drop_device_range_page_cache};
+
+use super::{DEVICE_RESERVE_BYTES, DeviceFootprint, ExecutorError};
+
+pub use kernels::{Inkling2KernelDirs, global_attn_splits};
+use kernels::{Inkling2Kernels, REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES};
+
+// ---------------------------------------------------------------------------
+// Fixed Inkling-2-Mini architecture geometry
+// ---------------------------------------------------------------------------
+
+pub const HIDDEN_SIZE: usize = 2304;
+pub const NUM_LAYERS: usize = 24;
+pub const NUM_VISITS: usize = 48;
+pub const NUM_SWA_VISITS: usize = 40;
+pub const NUM_GLOBAL_VISITS: usize = 8;
+pub const CORE_START: usize = 6;
+pub const CORE_END: usize = 18;
+pub const CORE_LEN: usize = CORE_END - CORE_START; // 12
+pub const NUM_PASSES: usize = 3;
+pub const GATE_RANK: usize = 64;
+pub const ATTN_RES_BLOCK_SIZE: usize = 6;
+pub const MAX_ATTN_RES_BLOCKS: usize = 4;
+pub const HEADS: usize = 24;
+pub const KV_HEADS: usize = 8;
+pub const HEAD_DIM: usize = 128;
+pub const Q_DIM: usize = HEADS * HEAD_DIM; // 3072
+pub const KV_DIM: usize = KV_HEADS * HEAD_DIM; // 1024
+pub const D_REL: usize = 16;
+pub const R_DIM: usize = HEADS * D_REL; // 384
+pub const REL_EXTENT: usize = 1024;
+pub const SLIDING_WINDOW: usize = 1024;
+pub const LOG_SCALING_N_FLOOR: i32 = 8192;
+pub const LOG_SCALING_ALPHA: f32 = 0.1;
+pub const QK_L2_CLIP_THRESHOLD: f32 = 22.627_417;
+pub const REL_L2_CLIP_THRESHOLD: f32 = 8.0;
+pub const RMS_NORM_EPS: f32 = 1e-6;
+pub const SCONV_K: usize = 4;
+pub const SCONV_STATE_LEN: usize = SCONV_K - 1; // 3
+pub const MAX_SPEC_TOKENS: usize = 7;
+pub const MAX_VERIFY_LEN: usize = MAX_SPEC_TOKENS + 1; // 8
+pub const SCONV_WINDOW_STRIDE: usize = SCONV_STATE_LEN + MAX_VERIFY_LEN; // 11
+pub const INTERMEDIATE_SIZE: usize = 1152;
+pub const W13_OUT: usize = 2 * INTERMEDIATE_SIZE; // 2304
+pub const NUM_EXPERTS: usize = 128;
+pub const TOP_K: usize = 8;
+pub const ROUTE_SCALE: f32 = 8.0;
+pub const MLP_GATE_SOFTCAP: f32 = 4.0;
+pub const MLP_UP_SOFTCAP: f32 = 25.0;
+pub const FINAL_LOGIT_SOFTCAP: f32 = 30.0;
+pub const VOCAB_SIZE: usize = 201_024;
+pub const UNPADDED_VOCAB_SIZE: usize = 200_058;
+pub const TOPK_CANDIDATES: usize = 64;
+pub const TOPK_SPLITS: usize = 64;
+pub const GLOBAL_ATTN_MAX_SPLITS: usize = kernels::GLOBAL_ATTN_MAX_SPLITS;
+pub const NVFP4_LAYER_COUNT: usize = 20;
+pub const DSPARK_TAP_VISITS: [usize; 4] = [5, 23, 41, 48];
+
+pub const DEFAULT_MAX_SLOTS: usize = 16;
+pub const MAX_SLOTS_LIMIT: usize = 32;
+pub const DEFAULT_MAX_CONTEXT: usize = 8192;
+pub const MAX_CONTEXT_LIMIT: usize = 1_048_576;
+pub const DEFAULT_MAX_STEP_TOKENS: usize = 80;
+pub const MAX_STEP_TOKENS_LIMIT: usize = 256;
+pub const MESSAGE_GATE_FUSED_MAX_M: usize = 8;
+
+const CUBLAS_WORKSPACE_BYTES: usize = 32 << 20;
+const UPLOAD_CHUNK_BYTES: usize = 4 << 20;
+const MAX_GRAPH_BUCKETS: usize = 64;
+const GRAPH_CAPTURE_FREE_FLOOR: usize = 1 << 30;
+const GRAPH_M_BUCKETS: [usize; 3] = [1, 4, 8];
+const STARTUP_AUTOTUNE_MS: [u32; 7] = [1, 4, 8, 16, 32, 64, 80];
+
+/// Exact 48-visit looped execution schedule: `[0..6] + [6..18]*3 + [18..24]`.
+pub const LAYER_SCHEDULE: [usize; NUM_VISITS] = [
+    0, 1, 2, 3, 4, 5, // prefix
+    6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, // pass 0
+    6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, // pass 1
+    6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, // pass 2
+    18, 19, 20, 21, 22, 23, // suffix
+];
+
+/// Returns `true` for the 4 physical global-attention layers (`5, 11, 17, 23`).
+pub const fn is_global_layer(layer: usize) -> bool {
+    (layer + 1).is_multiple_of(ATTN_RES_BLOCK_SIZE)
+}
+
+/// Returns `true` for the 12 looped core layers (`6..18`).
+pub const fn is_core_layer(layer: usize) -> bool {
+    layer >= CORE_START && layer < CORE_END
+}
+
+pub const fn max_tokens_padded_for(max_step_tokens: usize) -> usize {
+    max_step_tokens * TOP_K + NUM_EXPERTS * 7
+}
+
+pub const fn max_m_blocks_for(max_step_tokens: usize) -> usize {
+    max_tokens_padded_for(max_step_tokens) / 8
+}
+
+fn marlin_c_tmp_elements(sms: i32, max_step_tokens: usize) -> usize {
+    let max_padded = max_tokens_padded_for(max_step_tokens);
+    (HIDDEN_SIZE * max_padded).min(sms.max(1) as usize * 4 * 8 * 256 * 2)
+}
+
+// ---------------------------------------------------------------------------
+// Options, VRAM footprint, and request/output types
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct Inkling2ExecutorOptions {
+    pub max_slots: usize,
+    pub max_context: usize,
+    pub max_step_tokens: usize,
+    pub cuda_graph: bool,
+    pub cublaslt_autotune_startup: bool,
+    pub cublaslt_tuning: Option<CublasLtTuning>,
+    pub capture_dspark_taps: bool,
+    pub cublaslt_library: Option<PathBuf>,
+    pub host_dir: Option<PathBuf>,
+    pub host_tensors: Option<Arc<HostTensors>>,
+    #[cfg(test)]
+    pub use_mock_blas: bool,
+}
+
+impl Default for Inkling2ExecutorOptions {
+    fn default() -> Self {
+        Self {
+            max_slots: DEFAULT_MAX_SLOTS,
+            max_context: DEFAULT_MAX_CONTEXT,
+            max_step_tokens: DEFAULT_MAX_STEP_TOKENS,
+            cuda_graph: false,
+            cublaslt_autotune_startup: false,
+            cublaslt_tuning: None,
+            capture_dspark_taps: true,
+            cublaslt_library: None,
+            host_dir: None,
+            host_tensors: None,
+            #[cfg(test)]
+            use_mock_blas: false,
+        }
+    }
+}
+
+impl Inkling2ExecutorOptions {
+    fn validate(&self) -> Result<(), ExecutorError> {
+        if !(1..=MAX_SLOTS_LIMIT).contains(&self.max_slots) {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "max_slots must be in 1..={MAX_SLOTS_LIMIT}, got {}",
+                self.max_slots
+            )));
+        }
+        if !(1..=MAX_CONTEXT_LIMIT).contains(&self.max_context) {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "max_context must be in 1..={MAX_CONTEXT_LIMIT}, got {}",
+                self.max_context
+            )));
+        }
+        if !(1..=MAX_STEP_TOKENS_LIMIT).contains(&self.max_step_tokens) {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "max_step_tokens must be in 1..={MAX_STEP_TOKENS_LIMIT}, got {}",
+                self.max_step_tokens
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic device memory accounting for `Inkling2Executor`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Inkling2VramFootprint {
+    pub weights_bytes: usize,
+    pub swa_kv_bytes: usize,
+    pub global_kv_bytes: usize,
+    pub sconv_state_bytes: usize,
+    pub sconv_window_bytes: usize,
+    pub scratch_bytes: usize,
+    pub total_bytes: usize,
+}
+
+impl Inkling2VramFootprint {
+    /// Exact resident GPU weight bytes for all 781 device-resident Inkling-2-Mini tensors
+    /// (`model.llm.embed.weight` is kept host-backed for zero-VRAM O(1) row staging).
+    pub const fn model_weights_bytes() -> usize {
+        // Top-level GPU tensors (53 tensors; embed.weight is host-backed):
+        // embed_norm, norm, unembed, output_query, 19 SWA attn_queries, 4 Global attn_queries,
+        // 24 mlp_queries, packed message_queries [12, 4, H].
+        let top_bf16 = (HIDDEN_SIZE + HIDDEN_SIZE + VOCAB_SIZE * HIDDEN_SIZE) * 2;
+        let top_f32 = (HIDDEN_SIZE
+            + 19 * HIDDEN_SIZE
+            + 4 * 3 * HIDDEN_SIZE
+            + NUM_LAYERS * HIDDEN_SIZE
+            + CORE_LEN * 4 * HIDDEN_SIZE)
+            * 4;
+
+        // Per-layer common across all 24 layers:
+        let per_layer_common_bf16 = (Q_DIM * HIDDEN_SIZE
+            + KV_DIM * HIDDEN_SIZE
+            + KV_DIM * HIDDEN_SIZE
+            + R_DIM * HIDDEN_SIZE
+            + HIDDEN_SIZE * Q_DIM
+            + Q_DIM * HIDDEN_SIZE
+            + HEADS * HIDDEN_SIZE
+            + HEADS * HEAD_DIM
+            + HEADS * D_REL
+            + D_REL * REL_EXTENT
+            + HIDDEN_SIZE * SCONV_K
+            + HIDDEN_SIZE
+            + HIDDEN_SIZE * SCONV_K
+            + NUM_EXPERTS * HIDDEN_SIZE)
+            * 2;
+        let per_layer_common_f32 = NUM_EXPERTS * 4;
+        let all_common = NUM_LAYERS * (per_layer_common_bf16 + per_layer_common_f32);
+
+        // SWA-only (20 layers): attn_norm, k_sconv.weight, v_sconv.weight
+        let swa_only = 20 * (HIDDEN_SIZE + 2 * KV_DIM * SCONV_K) * 2;
+
+        // Global-only (4 layers): q/k/v_input_norm, k/v static_w, k/v weight_proj
+        let global_only =
+            4 * (3 * HIDDEN_SIZE + 2 * SCONV_K * KV_DIM + 2 * KV_HEADS * SCONV_K * HIDDEN_SIZE) * 2;
+
+        // Looped core controllers (12 layers x 4 branches): down [64, 4608], forget/gain [2304, 64]
+        let controllers =
+            CORE_LEN * 4 * (GATE_RANK * 2 * HIDDEN_SIZE + 2 * HIDDEN_SIZE * GATE_RANK) * 2;
+
+        // NVFP4 experts (20 layers, repacked sizes equal raw + [128] f32 globals each)
+        let nvfp4_per_layer = NUM_EXPERTS * W13_OUT * (HIDDEN_SIZE / 2)
+            + NUM_EXPERTS * W13_OUT * (HIDDEN_SIZE / 16)
+            + NUM_EXPERTS * 4
+            + NUM_EXPERTS * HIDDEN_SIZE * (INTERMEDIATE_SIZE / 2)
+            + NUM_EXPERTS * HIDDEN_SIZE * (INTERMEDIATE_SIZE / 16)
+            + NUM_EXPERTS * 4;
+        let nvfp4 = NVFP4_LAYER_COUNT * nvfp4_per_layer;
+
+        // MXFP8 experts (4 layers, repacked sizes equal raw)
+        let mxfp8_per_layer = NUM_EXPERTS * W13_OUT * HIDDEN_SIZE
+            + NUM_EXPERTS * W13_OUT * (HIDDEN_SIZE / 32)
+            + NUM_EXPERTS * HIDDEN_SIZE * INTERMEDIATE_SIZE
+            + NUM_EXPERTS * HIDDEN_SIZE * (INTERMEDIATE_SIZE / 32);
+        let mxfp8 = (NUM_LAYERS - NVFP4_LAYER_COUNT) * mxfp8_per_layer;
+
+        top_bf16 + top_f32 + all_common + swa_only + global_only + controllers + nvfp4 + mxfp8
+    }
+
+    /// Computes exact deterministic device byte totals for the given runtime configuration.
+    pub fn estimate(
+        max_slots: usize,
+        max_context: usize,
+        max_step_tokens: usize,
+        sms: i32,
+        capture_dspark_taps: bool,
+    ) -> Result<Self, ExecutorError> {
+        let mul = |a: usize, b: usize| -> Result<usize, ExecutorError> {
+            a.checked_mul(b).ok_or_else(|| {
+                ExecutorError::InvalidPackage("Inkling2 VRAM footprint overflow".to_owned())
+            })
+        };
+        let add = |a: usize, b: usize| -> Result<usize, ExecutorError> {
+            a.checked_add(b).ok_or_else(|| {
+                ExecutorError::InvalidPackage("Inkling2 VRAM footprint overflow".to_owned())
+            })
+        };
+
+        let weights_bytes = Self::model_weights_bytes();
+        // 40 SWA-1024 visits x 2 (K, V) x [max_slots, 1024, 8, 128] BF16
+        let swa_kv_bytes = mul(
+            NUM_SWA_VISITS * 2,
+            mul(max_slots, SLIDING_WINDOW * KV_DIM * 2)?,
+        )?;
+        // 8 Global visits x 2 (K, V) x [max_slots, max_context, 8, 128] BF16
+        let global_kv_bytes = mul(
+            NUM_GLOBAL_VISITS * 2,
+            mul(max_slots, mul(max_context, KV_DIM * 2)?)?,
+        )?;
+        // 48 visits x [max_slots, 3, 2*1024 + 2*2304] FP32
+        let sconv_channels_per_visit = 2 * KV_DIM + 2 * HIDDEN_SIZE;
+        let sconv_state_bytes = mul(
+            NUM_VISITS,
+            mul(max_slots, SCONV_STATE_LEN * sconv_channels_per_visit * 4)?,
+        )?;
+        // 48 visits x [max_slots, 3 + 8, 2*1024 + 2*2304] FP32
+        let sconv_window_bytes = mul(
+            NUM_VISITS,
+            mul(
+                max_slots,
+                SCONV_WINDOW_STRIDE * sconv_channels_per_visit * 4,
+            )?,
+        )?;
+
+        let m = max_step_tokens;
+        let marlin_c_tmp_bytes = marlin_c_tmp_elements(sms, m) * 4;
+        let marlin_locks_bytes = sms.max(1) as usize * 4 * 4;
+        let marlin_scale_max_bytes = 4;
+        let swa_rollback_bytes = mul(
+            NUM_SWA_VISITS * 2,
+            mul(max_slots, MAX_SPEC_TOKENS * KV_DIM * 2)?,
+        )?;
+        let sconv_zero_src_bytes = SCONV_STATE_LEN * HIDDEN_SIZE * 4;
+        let dspark_taps_bytes = if capture_dspark_taps {
+            m * 4 * HIDDEN_SIZE * 2
+        } else {
+            0
+        };
+        let step_scratch_bytes =
+            // input_embed, x_bf16, norm_q/k/v, o_proj, attn_sconv, mlp_in, moe_reduced,
+            // mlp_sconv, final_normed (11 x [M, H] bf16)
+            11 * m * HIDDEN_SIZE * 2
+            // x_f32, residual_f32, pre_loop_x, prev_blocks, prev_partial, mg_forget, mg_gain,
+            // attn_sconv_f32, mlp_hidden, mlp_gated, mlp_sconv_f32, final_pre_norm,
+            // const_zeros, const_twenty (14 x [M, H] f32)
+            + 14 * m * HIDDEN_SIZE * 4
+            // blocks_f32 (4), attn_res_out (3), msg_out (4), mg_parts (3) = 14 x [M, H] f32
+            + (MAX_ATTN_RES_BLOCKS + 3 + 4 + 3) * m * HIDDEN_SIZE * 4
+            // mg_cat [M, 2*H] bf16 + mg_gate [M, 64] bf16
+            + m * (2 * HIDDEN_SIZE + GATE_RANK) * 2
+            // q_proj, q_ready, gate_attn, attn_out (4 x [M, Q_DIM] bf16)
+            + 4 * m * Q_DIM * 2
+            // k_proj, k_sconv, v_proj, v_sconv (4 x [M, KV_DIM] bf16)
+            + 4 * m * KV_DIM * 2
+            // k_dyn, v_dyn (2 x [M, 32] bf16)
+            + 2 * m * KV_HEADS * SCONV_K * 2
+            // r_proj, r_ready (2 x [M, R_DIM] bf16)
+            + 2 * m * R_DIM * 2
+            // sink [M, 24] bf16
+            + m * HEADS * 2
+            // global split partials O, m, l
+            + m * GLOBAL_ATTN_MAX_SPLITS * HEADS * (HEAD_DIM + 2) * 4
+            // router_logits [M, 128] bf16 + topk_ids/weights [M, 8] (i32+f32)
+            + m * NUM_EXPERTS * 2
+            + 2 * m * TOP_K * 4
+            // Marlin align buffers
+            + max_tokens_padded_for(m) * 4
+            + max_m_blocks_for(m) * 4
+            + 4
+            // MoE intermediates: gate_up [M*8, 2304], act [M*8, 1152], partial [M*8, 2304] bf16
+            + m * TOP_K * (W13_OUT + INTERMEDIATE_SIZE + HIDDEN_SIZE) * 2
+            // Final FP32 logits [M, VOCAB_SIZE]
+            + m * VOCAB_SIZE * 4
+            // Softcapped top-64 split/merge scratch + outputs
+            + m * TOPK_SPLITS * TOPK_CANDIDATES * 8
+            + m * TOPK_SPLITS * 4
+            + 2 * m * TOPK_CANDIDATES * 4
+            + m * 4
+            // Staged step/commit metadata + dummy non-null buffers
+            + (2 * m + 4 * max_slots + 1) * 4
+            + 1 + 2 + 4 + 4;
+
+        let mut scratch_bytes = CUBLAS_WORKSPACE_BYTES;
+        for part in [
+            marlin_c_tmp_bytes,
+            marlin_locks_bytes,
+            marlin_scale_max_bytes,
+            swa_rollback_bytes,
+            sconv_zero_src_bytes,
+            dspark_taps_bytes,
+            step_scratch_bytes,
+        ] {
+            scratch_bytes = add(scratch_bytes, part)?;
+        }
+
+        let mut total_bytes = weights_bytes;
+        for part in [
+            swa_kv_bytes,
+            global_kv_bytes,
+            sconv_state_bytes,
+            sconv_window_bytes,
+            scratch_bytes,
+        ] {
+            total_bytes = add(total_bytes, part)?;
+        }
+
+        Ok(Self {
+            weights_bytes,
+            swa_kv_bytes,
+            global_kv_bytes,
+            sconv_state_bytes,
+            sconv_window_bytes,
+            scratch_bytes,
+            total_bytes,
+        })
+    }
+
+    fn to_device_footprint(self) -> DeviceFootprint {
+        DeviceFootprint {
+            weights: self.weights_bytes,
+            gdn_state: self.sconv_state_bytes + self.sconv_window_bytes,
+            qsa_cache: self.swa_kv_bytes + self.global_kv_bytes,
+            qsa_scratch: 0,
+            ple_state: 0,
+            step_scratch: self.scratch_bytes.saturating_sub(CUBLAS_WORKSPACE_BYTES),
+            layer_inputs: 0,
+            cublas_workspace: CUBLAS_WORKSPACE_BYTES,
+            reserve: DEVICE_RESERVE_BYTES,
+        }
+    }
+}
+
+impl fmt::Display for Inkling2VramFootprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const GIB: f64 = (1_u64 << 30) as f64;
+        write!(
+            f,
+            "weights={:.3}GiB swa_kv={:.3}GiB global_kv={:.3}GiB sconv_state={:.3}GiB sconv_window={:.3}GiB scratch={:.3}GiB total={:.3}GiB",
+            self.weights_bytes as f64 / GIB,
+            self.swa_kv_bytes as f64 / GIB,
+            self.global_kv_bytes as f64 / GIB,
+            self.sconv_state_bytes as f64 / GIB,
+            self.sconv_window_bytes as f64 / GIB,
+            self.scratch_bytes as f64 / GIB,
+            self.total_bytes as f64 / GIB,
+        )
+    }
+}
+
+/// Handle to one admitted Inkling-2 request slot.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Inkling2Request {
+    slot: u8,
+    generation: u64,
+}
+
+impl Inkling2Request {
+    pub fn slot_index(self) -> usize {
+        usize::from(self.slot)
+    }
+}
+
+/// Per-request token input for a single prefill, decode, or speculative verify step.
+#[derive(Clone, Debug)]
+pub struct Inkling2StepRequest {
+    pub request: Inkling2Request,
+    pub token_ids: Vec<i32>,
+}
+
+/// Output of one batched forward step (`step` or `step_verify`).
+#[derive(Clone, Debug)]
+pub struct Inkling2StepOutput {
+    pub tokens: usize,
+    /// Softcapped top-64 FP32 logits per token (`[tokens, 64]`).
+    pub topk_logits: Vec<f32>,
+    /// Vocabulary indices matching `topk_logits` (`[tokens, 64]`).
+    pub topk_ids: Vec<i32>,
+    /// Greedy argmax vocabulary index per token (`[tokens]`).
+    pub argmax: Vec<i32>,
+    /// Whether `dspark_taps_device()` was populated with `[tokens, 4, 2304]` BF16 taps `[5, 23, 41, 48]`.
+    pub dspark_taps_captured: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Internal weight, state, and scratch structures
+// ---------------------------------------------------------------------------
+
+enum EmbedSource {
+    Inline(Vec<u16>),
+    DeviceRanges {
+        host_tensors: Arc<HostTensors>,
+        name: String,
+    },
+}
+
+impl EmbedSource {
+    fn read_row(&self, token_id: i32, dst: &mut [u16]) -> Result<(), ExecutorError> {
+        if dst.len() != HIDDEN_SIZE {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "embed row destination must have {HIDDEN_SIZE} elements, got {}",
+                dst.len()
+            )));
+        }
+        let idx = usize::try_from(token_id)
+            .map_err(|_| ExecutorError::InvalidBatch(format!("negative token id {token_id}")))?;
+        if idx >= VOCAB_SIZE {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "token id {token_id} out of range 0..{VOCAB_SIZE}"
+            )));
+        }
+        match self {
+            Self::Inline(data) => {
+                let start = idx * HIDDEN_SIZE;
+                dst.copy_from_slice(&data[start..start + HIDDEN_SIZE]);
+                Ok(())
+            }
+            Self::DeviceRanges { host_tensors, name } => {
+                let (desc, sources) = host_tensors
+                    .device(name)
+                    .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
+                let row_bytes = HIDDEN_SIZE * 2;
+                let mut row_buf = vec![0_u8; row_bytes];
+                read_device_tensor_slice(
+                    desc,
+                    &sources,
+                    (idx as u64) * (row_bytes as u64),
+                    &mut row_buf,
+                )?;
+                for (out, chunk) in dst.iter_mut().zip(row_buf.chunks_exact(2)) {
+                    *out = u16::from_le_bytes([chunk[0], chunk[1]]);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+struct MessageGateDeviceWeights<'ctx> {
+    down: DeviceBuffer<'ctx, u16>,   // [64, 4608]
+    forget: DeviceBuffer<'ctx, u16>, // [2304, 64]
+    gain: DeviceBuffer<'ctx, u16>,   // [2304, 64]
+}
+
+enum LayerNormAndSconv<'ctx> {
+    Swa {
+        attn_norm: DeviceBuffer<'ctx, u16>, // [2304]
+        k_sconv: DeviceBuffer<'ctx, u16>,   // [1024, 1, 4]
+        v_sconv: DeviceBuffer<'ctx, u16>,   // [1024, 1, 4]
+    },
+    Global {
+        q_norm: DeviceBuffer<'ctx, u16>,        // [2304]
+        k_norm: DeviceBuffer<'ctx, u16>,        // [2304]
+        v_norm: DeviceBuffer<'ctx, u16>,        // [2304]
+        k_static_w: DeviceBuffer<'ctx, u16>,    // [4, 1024]
+        k_weight_proj: DeviceBuffer<'ctx, u16>, // [32, 2304]
+        v_static_w: DeviceBuffer<'ctx, u16>,    // [4, 1024]
+        v_weight_proj: DeviceBuffer<'ctx, u16>, // [32, 2304]
+    },
+}
+
+enum LayerExperts<'ctx> {
+    Nvfp4 {
+        w13_weight: DeviceBuffer<'ctx, u8>,
+        w13_scale: DeviceBuffer<'ctx, u8>,
+        w13_global: DeviceBuffer<'ctx, f32>,
+        w2_weight: DeviceBuffer<'ctx, u8>,
+        w2_scale: DeviceBuffer<'ctx, u8>,
+        w2_global: DeviceBuffer<'ctx, f32>,
+    },
+    Mxfp8 {
+        w13_weight: DeviceBuffer<'ctx, u8>,
+        w13_scale: DeviceBuffer<'ctx, u8>,
+        w2_weight: DeviceBuffer<'ctx, u8>,
+        w2_scale: DeviceBuffer<'ctx, u8>,
+    },
+}
+
+struct LayerWeights<'ctx> {
+    attn_query: Option<DeviceBuffer<'ctx, f32>>, // None on layer 0; [H] (SWA) or [3, H] (Global)
+    mlp_query: DeviceBuffer<'ctx, f32>,          // [H]
+    norm_and_sconv: LayerNormAndSconv<'ctx>,
+    wq_du: DeviceBuffer<'ctx, u16>,       // [3072, 2304]
+    wk_dv: DeviceBuffer<'ctx, u16>,       // [1024, 2304]
+    wv_dv: DeviceBuffer<'ctx, u16>,       // [1024, 2304]
+    wr_du: DeviceBuffer<'ctx, u16>,       // [384, 2304]
+    wo_ud: DeviceBuffer<'ctx, u16>,       // [2304, 3072]
+    gate_attn: DeviceBuffer<'ctx, u16>,   // [3072, 2304]
+    sink_proj: DeviceBuffer<'ctx, u16>,   // [24, 2304]
+    q_scale: DeviceBuffer<'ctx, u16>,     // [24, 128]
+    rel_scale: DeviceBuffer<'ctx, u16>,   // [24, 16]
+    rel_proj: DeviceBuffer<'ctx, u16>,    // [16, 1024]
+    attn_sconv: DeviceBuffer<'ctx, u16>,  // [2304, 1, 4]
+    mlp_norm: DeviceBuffer<'ctx, u16>,    // [2304]
+    mlp_sconv: DeviceBuffer<'ctx, u16>,   // [2304, 1, 4]
+    gate_weight: DeviceBuffer<'ctx, u16>, // [128, 2304]
+    gate_bias: DeviceBuffer<'ctx, f32>,   // [128]
+    controllers: Option<[MessageGateDeviceWeights<'ctx>; 4]>, // [attn, k, v, mlp] for layers 6..18
+    experts: LayerExperts<'ctx>,
+}
+
+struct ModelWeights<'ctx> {
+    embed: EmbedSource,
+    embed_norm: DeviceBuffer<'ctx, u16>,      // [2304]
+    norm: DeviceBuffer<'ctx, u16>,            // [2304]
+    unembed: DeviceBuffer<'ctx, u16>,         // [201024, 2304]
+    output_query: DeviceBuffer<'ctx, f32>,    // [2304]
+    message_queries: DeviceBuffer<'ctx, f32>, // [12, 4, 2304] packed [attn, k, v, mlp]
+    layers: Vec<LayerWeights<'ctx>>,          // 24 physical layers
+}
+
+struct KvPair<'ctx> {
+    k: DeviceBuffer<'ctx, u16>,
+    v: DeviceBuffer<'ctx, u16>,
+}
+
+struct VisitSconvPools<'ctx> {
+    k_state: DeviceBuffer<'ctx, f32>,     // [max_slots, 3, 1024]
+    v_state: DeviceBuffer<'ctx, f32>,     // [max_slots, 3, 1024]
+    attn_state: DeviceBuffer<'ctx, f32>,  // [max_slots, 3, 2304]
+    mlp_state: DeviceBuffer<'ctx, f32>,   // [max_slots, 3, 2304]
+    k_window: DeviceBuffer<'ctx, f32>,    // [max_slots, 11, 1024]
+    v_window: DeviceBuffer<'ctx, f32>,    // [max_slots, 11, 1024]
+    attn_window: DeviceBuffer<'ctx, f32>, // [max_slots, 11, 2304]
+    mlp_window: DeviceBuffer<'ctx, f32>,  // [max_slots, 11, 2304]
+}
+
+#[derive(Clone, Copy, Debug)]
+enum VisitKvKind {
+    Swa(usize),
+    Global(usize),
+}
+
+struct StatePools<'ctx> {
+    swa_kv: Vec<KvPair<'ctx>>,          // 40 SWA-1024 KV pools
+    swa_rollback_kv: Vec<KvPair<'ctx>>, // 40 x [max_slots, 7, 1024] BF16 ring-wrap backup
+    global_kv: Vec<KvPair<'ctx>>,       // 8 Global KV pools
+    visit_kv_map: [VisitKvKind; NUM_VISITS],
+    sconv: Vec<VisitSconvPools<'ctx>>, // 48 visits x 4 states + 4 windows
+    sconv_zero_src: DeviceBuffer<'ctx, f32>, // [3, 2304] zeroed once at load
+}
+
+struct StepScratch<'ctx> {
+    cublas_workspace: DeviceBuffer<'ctx, u8>,
+    marlin_locks: DeviceBuffer<'ctx, i32>,
+    marlin_c_tmp: DeviceBuffer<'ctx, f32>,
+    marlin_scale_max: DeviceBuffer<'ctx, u32>,
+
+    const_zeros_f32: DeviceBuffer<'ctx, f32>, // [max_step_tokens, H] = 0.0
+    const_twenty_f32: DeviceBuffer<'ctx, f32>, // [max_step_tokens, H] = 20.0 (tanh(20) == 1.0f exact)
+    dspark_taps_bf16: Option<DeviceBuffer<'ctx, u16>>, // [max_step_tokens, 4, H]
+
+    input_embed_bf16: DeviceBuffer<'ctx, u16>,
+    x_bf16: DeviceBuffer<'ctx, u16>,
+    x_f32: DeviceBuffer<'ctx, f32>,
+    residual_f32: DeviceBuffer<'ctx, f32>,
+    blocks_f32: DeviceBuffer<'ctx, f32>, // [4, max_step_tokens, H]
+    pre_loop_x_f32: DeviceBuffer<'ctx, f32>,
+    prev_blocks_f32: DeviceBuffer<'ctx, f32>, // [1, max_step_tokens, H]
+    prev_partial_f32: DeviceBuffer<'ctx, f32>,
+    attn_res_out_f32: DeviceBuffer<'ctx, f32>, // [3, max_step_tokens, H]
+    msg_out_f32: DeviceBuffer<'ctx, f32>,      // [4, max_step_tokens, H]
+    mg_parts_f32: DeviceBuffer<'ctx, f32>,     // [3, max_step_tokens, H]
+    mg_cat_bf16: DeviceBuffer<'ctx, u16>,      // [max_step_tokens, 2*H]
+    mg_gate_bf16: DeviceBuffer<'ctx, u16>,     // [max_step_tokens, 64]
+    mg_forget_f32: DeviceBuffer<'ctx, f32>,    // [max_step_tokens, H]
+    mg_gain_f32: DeviceBuffer<'ctx, f32>,      // [max_step_tokens, H]
+
+    norm_q_bf16: DeviceBuffer<'ctx, u16>,
+    norm_k_bf16: DeviceBuffer<'ctx, u16>,
+    norm_v_bf16: DeviceBuffer<'ctx, u16>,
+    q_proj_bf16: DeviceBuffer<'ctx, u16>,
+    q_ready_bf16: DeviceBuffer<'ctx, u16>,
+    k_proj_bf16: DeviceBuffer<'ctx, u16>,
+    k_sconv_bf16: DeviceBuffer<'ctx, u16>,
+    v_proj_bf16: DeviceBuffer<'ctx, u16>,
+    v_sconv_bf16: DeviceBuffer<'ctx, u16>,
+    k_dyn_bf16: DeviceBuffer<'ctx, u16>,
+    v_dyn_bf16: DeviceBuffer<'ctx, u16>,
+    r_proj_bf16: DeviceBuffer<'ctx, u16>,
+    r_ready_bf16: DeviceBuffer<'ctx, u16>,
+    sink_bf16: DeviceBuffer<'ctx, u16>,
+    gate_attn_bf16: DeviceBuffer<'ctx, u16>,
+    attn_out_bf16: DeviceBuffer<'ctx, u16>,
+    global_partial_o: DeviceBuffer<'ctx, f32>,
+    global_partial_m: DeviceBuffer<'ctx, f32>,
+    global_partial_l: DeviceBuffer<'ctx, f32>,
+    o_proj_bf16: DeviceBuffer<'ctx, u16>,
+    attn_sconv_bf16: DeviceBuffer<'ctx, u16>,
+    attn_sconv_f32: DeviceBuffer<'ctx, f32>,
+
+    mlp_hidden_f32: DeviceBuffer<'ctx, f32>,
+    mlp_gated_f32: DeviceBuffer<'ctx, f32>,
+    mlp_in_bf16: DeviceBuffer<'ctx, u16>,
+    router_logits_bf16: DeviceBuffer<'ctx, u16>,
+    topk_ids: DeviceBuffer<'ctx, i32>,
+    topk_weights: DeviceBuffer<'ctx, f32>,
+    sorted_token_ids: DeviceBuffer<'ctx, i32>,
+    expert_ids: DeviceBuffer<'ctx, i32>,
+    total_tokens_post_pad: DeviceBuffer<'ctx, i32>,
+    moe_gate_up_bf16: DeviceBuffer<'ctx, u16>,
+    moe_act_bf16: DeviceBuffer<'ctx, u16>,
+    moe_partial_bf16: DeviceBuffer<'ctx, u16>,
+    moe_reduced_bf16: DeviceBuffer<'ctx, u16>,
+    mlp_sconv_bf16: DeviceBuffer<'ctx, u16>,
+    mlp_sconv_f32: DeviceBuffer<'ctx, f32>,
+
+    final_pre_norm_f32: DeviceBuffer<'ctx, f32>,
+    final_normed_bf16: DeviceBuffer<'ctx, u16>,
+    logits_f32: DeviceBuffer<'ctx, f32>,
+    topk_part_keys: DeviceBuffer<'ctx, u64>,
+    topk_part_nan: DeviceBuffer<'ctx, i32>,
+    topk_out_logits: DeviceBuffer<'ctx, f32>,
+    topk_out_ids: DeviceBuffer<'ctx, i32>,
+    argmax_out: DeviceBuffer<'ctx, i32>,
+
+    // Fixed metadata staging buffers (host -> device before graph replay or eager launch).
+    slot_ids_dev: DeviceBuffer<'ctx, i32>,
+    positions_dev: DeviceBuffer<'ctx, i32>,
+    req_slot_ids_dev: DeviceBuffer<'ctx, i32>,
+    seq_starts_dev: DeviceBuffer<'ctx, i32>,
+    commit_slot_ids_dev: DeviceBuffer<'ctx, i32>,
+    commit_accepted_dev: DeviceBuffer<'ctx, i32>,
+
+    // Reusable pinned host staging buffers.
+    input_embed_host: PinnedBuffer<'ctx, u16>,
+    slot_ids_host: PinnedBuffer<'ctx, i32>,
+    positions_host: PinnedBuffer<'ctx, i32>,
+    req_slot_ids_host: PinnedBuffer<'ctx, i32>,
+    seq_starts_host: PinnedBuffer<'ctx, i32>,
+    commit_slot_ids_host: PinnedBuffer<'ctx, i32>,
+    commit_accepted_host: PinnedBuffer<'ctx, i32>,
+    topk_logits_host: PinnedBuffer<'ctx, f32>,
+    topk_ids_host: PinnedBuffer<'ctx, i32>,
+    argmax_host: PinnedBuffer<'ctx, i32>,
+
+    // Valid non-null dummy pointers for unused optional Marlin / topk parameters.
+    dummy_u8: DeviceBuffer<'ctx, u8>,
+    dummy_bf16: DeviceBuffer<'ctx, u16>,
+    dummy_f32: DeviceBuffer<'ctx, f32>,
+    dummy_i32: DeviceBuffer<'ctx, i32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingVerify {
+    pre_verify_pos: i64,
+    verify_len: usize,
+    swa_wrapped_saved: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SlotState {
+    in_use: bool,
+    generation: u64,
+    committed_pos: i64,
+    pending_verify: Option<PendingVerify>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct GraphBucketKey {
+    m: usize,
+    batch_seqs: usize,
+    record_window: bool,
+    global_splits: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Inkling2Executor
+// ---------------------------------------------------------------------------
+
+pub struct Inkling2Executor<'ctx> {
+    context: &'ctx Context,
+    stream: Stream<'ctx>,
+    blas: Blas<'ctx>,
+    kernels: Inkling2Kernels<'ctx>,
+    weights: ModelWeights<'ctx>,
+    pools: StatePools<'ctx>,
+    scratch: StepScratch<'ctx>,
+    slots: Vec<SlotState>,
+    options: Inkling2ExecutorOptions,
+    footprint: Inkling2VramFootprint,
+    graphs: HashMap<GraphBucketKey, GraphExec<'ctx>>,
+}
+
+impl<'ctx> Inkling2Executor<'ctx> {
+    /// Loads and validates an `sm80-exec/v3` `inkling2_loop` execution package,
+    /// verifies all CUDA kernel pack manifests and cubin SHA-256 digests, uploads
+    /// and preprocesses all 20 NVFP4 + 4 MXFP8 MoE layers, allocates the 48-visit
+    /// per-slot state pools, and optionally runs P23 startup-only cuBLASLt tuning.
+    pub fn load(
+        ctx: &'ctx Context,
+        package: &ValidatedPackage<'_>,
+        kernel_dirs: &Inkling2KernelDirs,
+        options: Inkling2ExecutorOptions,
+    ) -> Result<Self, ExecutorError> {
+        options.validate()?;
+        validate_package_shape(package)?;
+
+        let kernels = Inkling2Kernels::load(ctx, kernel_dirs)?;
+        let sms = kernels.sms();
+
+        let footprint = Inkling2VramFootprint::estimate(
+            options.max_slots,
+            options.max_context,
+            options.max_step_tokens,
+            sms,
+            options.capture_dspark_taps,
+        )?;
+        let (free, total) = ctx.memory_info()?;
+        if footprint.total_bytes > free {
+            return Err(ExecutorError::DeviceMemory {
+                footprint: footprint.to_device_footprint(),
+                free,
+                total,
+            });
+        }
+
+        let host_tensors = resolve_host_tensors(package, &options)?;
+        let stream = ctx.stream()?;
+        let mut blas = {
+            #[cfg(test)]
+            {
+                if options.use_mock_blas {
+                    Blas::with_library(ctx, crate::cuda::cublaslt::mock::library())?
+                } else {
+                    Blas::new(ctx, options.cublaslt_library.as_deref())?
+                }
+            }
+            #[cfg(not(test))]
+            {
+                Blas::new(ctx, options.cublaslt_library.as_deref())?
+            }
+        };
+
+        let scratch = allocate_scratch(ctx, &stream, &kernels, &options)?;
+        let weights = load_and_preprocess_weights(
+            ctx,
+            &stream,
+            &kernels,
+            &scratch.marlin_scale_max,
+            package,
+            host_tensors.as_ref(),
+        )?;
+        let pools = allocate_state_pools(ctx, &stream, &options)?;
+
+        // Optional P23 static tuning load + startup-only cuBLASLt autotuning.
+        if let Some(tuning) = &options.cublaslt_tuning {
+            blas.load_tuning(tuning, CUBLAS_WORKSPACE_BYTES)?;
+        }
+        if options.cublaslt_autotune_startup {
+            run_startup_cublaslt_autotune(&mut blas, &stream, &weights, &scratch, &options)?;
+        }
+
+        let slots = vec![
+            SlotState {
+                in_use: false,
+                generation: 0,
+                committed_pos: -1,
+                pending_verify: None,
+            };
+            options.max_slots
+        ];
+
+        Ok(Self {
+            context: ctx,
+            stream,
+            blas,
+            kernels,
+            weights,
+            pools,
+            scratch,
+            slots,
+            options,
+            footprint,
+            graphs: HashMap::new(),
+        })
+    }
+
+    pub fn vram_footprint(&self) -> Inkling2VramFootprint {
+        self.footprint
+    }
+
+    pub fn options(&self) -> &Inkling2ExecutorOptions {
+        &self.options
+    }
+
+    pub fn active_slots(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.in_use).count()
+    }
+
+    pub fn graph_bucket_count(&self) -> usize {
+        self.graphs.len()
+    }
+
+    pub fn export_cublaslt_tuning(&self) -> CublasLtTuning {
+        self.blas.export_tuning()
+    }
+
+    /// Device buffer `[M, 4, 2304]` BF16 holding captured DSpark taps `[5, 23, 41, 48]`
+    /// from the most recent completed step, when `options.capture_dspark_taps` is enabled.
+    pub fn dspark_taps_device(&self) -> Option<&DeviceBuffer<'ctx, u16>> {
+        self.scratch.dspark_taps_bf16.as_ref()
+    }
+
+    /// Reads one BF16 token embedding row (`[2304]`) on the host (shared with `DSparkDrafter`).
+    pub fn embed_host_row(&self, token_id: i32, dst: &mut [u16]) -> Result<(), ExecutorError> {
+        self.weights.embed.read_row(token_id, dst)
+    }
+
+    pub fn committed_position(&self, request: Inkling2Request) -> Result<i64, ExecutorError> {
+        let slot = self.validate_live_request(request)?;
+        Ok(self.slots[slot].committed_pos)
+    }
+
+    /// Admits a fresh request slot and zeroes all `48 x 4` `sconv4` states on device.
+    pub fn admit(&mut self) -> Result<Inkling2Request, ExecutorError> {
+        let Some(slot_idx) = self.slots.iter().position(|slot| !slot.in_use) else {
+            return Err(ExecutorError::SlotExhausted);
+        };
+        self.zero_slot_sconv_states(slot_idx)?;
+        let slot = &mut self.slots[slot_idx];
+        slot.generation = slot.generation.checked_add(1).unwrap_or(1);
+        slot.in_use = true;
+        slot.committed_pos = -1;
+        slot.pending_verify = None;
+        Ok(Inkling2Request {
+            slot: slot_idx as u8,
+            generation: slot.generation,
+        })
+    }
+
+    /// Releases an admitted request slot.
+    pub fn release(&mut self, request: Inkling2Request) -> Result<(), ExecutorError> {
+        let slot_idx = usize::from(request.slot);
+        let Some(slot) = self.slots.get_mut(slot_idx) else {
+            return Err(ExecutorError::InvalidRequest);
+        };
+        if request.generation == 0 || request.generation > slot.generation {
+            return Err(ExecutorError::InvalidRequest);
+        }
+        if !slot.in_use {
+            return if request.generation == slot.generation {
+                Err(ExecutorError::DoubleRelease)
+            } else {
+                Err(ExecutorError::InvalidRequest)
+            };
+        }
+        if request.generation != slot.generation {
+            return Err(ExecutorError::InvalidRequest);
+        }
+        slot.in_use = false;
+        slot.committed_pos = -1;
+        slot.pending_verify = None;
+        Ok(())
+    }
+
+    /// Forks a committed request slot into a new slot entirely on device (zero host round-trip).
+    /// Copies committed `pos`, all 40 SWA KV caches, all 8 Global KV caches up to `pos`, and
+    /// all `48 x 4` `sconv4` states. Rejects slots with an uncommitted speculative verify.
+    pub fn fork(&mut self, source: Inkling2Request) -> Result<Inkling2Request, ExecutorError> {
+        let src_idx = self.validate_live_request(source)?;
+        if self.slots[src_idx].pending_verify.is_some() {
+            return Err(ExecutorError::StepPending);
+        }
+        let Some(dst_idx) = self.slots.iter().position(|slot| !slot.in_use) else {
+            return Err(ExecutorError::SlotExhausted);
+        };
+        let committed_pos = self.slots[src_idx].committed_pos;
+        if committed_pos >= 0 {
+            let committed_len = (committed_pos + 1) as usize;
+            let swa_rows = committed_len.min(SLIDING_WINDOW);
+            let swa_elems = swa_rows * KV_DIM;
+            let swa_stride = SLIDING_WINDOW * KV_DIM;
+            for kv in &self.pools.swa_kv {
+                self.stream.copy_device_range(
+                    &kv.k,
+                    src_idx * swa_stride,
+                    &kv.k,
+                    dst_idx * swa_stride,
+                    swa_elems,
+                )?;
+                self.stream.copy_device_range(
+                    &kv.v,
+                    src_idx * swa_stride,
+                    &kv.v,
+                    dst_idx * swa_stride,
+                    swa_elems,
+                )?;
+            }
+            let global_elems = committed_len * KV_DIM;
+            let global_stride = self.options.max_context * KV_DIM;
+            for kv in &self.pools.global_kv {
+                self.stream.copy_device_range(
+                    &kv.k,
+                    src_idx * global_stride,
+                    &kv.k,
+                    dst_idx * global_stride,
+                    global_elems,
+                )?;
+                self.stream.copy_device_range(
+                    &kv.v,
+                    src_idx * global_stride,
+                    &kv.v,
+                    dst_idx * global_stride,
+                    global_elems,
+                )?;
+            }
+        }
+        for visit_sconv in &self.pools.sconv {
+            let kv_elems = SCONV_STATE_LEN * KV_DIM;
+            let h_elems = SCONV_STATE_LEN * HIDDEN_SIZE;
+            self.stream.copy_device_range(
+                &visit_sconv.k_state,
+                src_idx * kv_elems,
+                &visit_sconv.k_state,
+                dst_idx * kv_elems,
+                kv_elems,
+            )?;
+            self.stream.copy_device_range(
+                &visit_sconv.v_state,
+                src_idx * kv_elems,
+                &visit_sconv.v_state,
+                dst_idx * kv_elems,
+                kv_elems,
+            )?;
+            self.stream.copy_device_range(
+                &visit_sconv.attn_state,
+                src_idx * h_elems,
+                &visit_sconv.attn_state,
+                dst_idx * h_elems,
+                h_elems,
+            )?;
+            self.stream.copy_device_range(
+                &visit_sconv.mlp_state,
+                src_idx * h_elems,
+                &visit_sconv.mlp_state,
+                dst_idx * h_elems,
+                h_elems,
+            )?;
+        }
+
+        let dst = &mut self.slots[dst_idx];
+        dst.generation = dst.generation.checked_add(1).unwrap_or(1);
+        dst.in_use = true;
+        dst.committed_pos = committed_pos;
+        dst.pending_verify = None;
+        Ok(Inkling2Request {
+            slot: dst_idx as u8,
+            generation: dst.generation,
+        })
+    }
+
+    /// Runs a normal prefill or decode step, advancing each request's committed position.
+    pub fn step(
+        &mut self,
+        requests: &[Inkling2StepRequest],
+    ) -> Result<Inkling2StepOutput, ExecutorError> {
+        self.run_step_impl(requests, false)
+    }
+
+    /// Runs a speculative verification step (up to 8 tokens per request: 1 bonus/seed + up to 7
+    /// draft tokens), recording `sconv4` rollback windows and SWA ring backups for [`Self::commit`].
+    pub fn step_verify(
+        &mut self,
+        requests: &[Inkling2StepRequest],
+    ) -> Result<Inkling2StepOutput, ExecutorError> {
+        self.run_step_impl(requests, true)
+    }
+
+    /// Commits `accepted` speculative draft tokens (`0..=verify_len - 1`) per request:
+    /// updates `committed_pos = pre_verify_pos + accepted + 1`, launches `sconv4_commit_cuda`
+    /// across all `48 x 4` `sconv4` pools, and restores any wrapped SWA ring rows overwritten by
+    /// rejected draft tokens.
+    pub fn commit(&mut self, commits: &[(Inkling2Request, usize)]) -> Result<(), ExecutorError> {
+        if commits.is_empty() {
+            return Err(ExecutorError::InvalidBatch(
+                "commit list must not be empty".to_owned(),
+            ));
+        }
+        let mut seen = HashSet::with_capacity(commits.len());
+        let mut validated = Vec::with_capacity(commits.len());
+        for &(req, accepted) in commits {
+            let slot_idx = self.validate_live_request(req)?;
+            if !seen.insert(slot_idx) {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "duplicate slot {slot_idx} in commit batch"
+                )));
+            }
+            let Some(pending) = self.slots[slot_idx].pending_verify else {
+                return Err(ExecutorError::NoStep);
+            };
+            let max_accepted = pending.verify_len - 1;
+            if accepted > max_accepted {
+                return Err(ExecutorError::InvalidAcceptance {
+                    maximum: max_accepted,
+                });
+            }
+            validated.push((slot_idx, accepted, pending));
+        }
+
+        let b = validated.len();
+        {
+            let slots_host = self.scratch.commit_slot_ids_host.as_mut_slice()?;
+            let acc_host = self.scratch.commit_accepted_host.as_mut_slice()?;
+            for (i, &(slot_idx, accepted, _)) in validated.iter().enumerate() {
+                slots_host[i] = slot_idx as i32;
+                acc_host[i] = accepted as i32;
+            }
+        }
+        self.stream.copy_from_host_prefix_async(
+            &self.scratch.commit_slot_ids_host,
+            &self.scratch.commit_slot_ids_dev,
+            b,
+        )?;
+        self.stream.copy_from_host_prefix_async(
+            &self.scratch.commit_accepted_host,
+            &self.scratch.commit_accepted_dev,
+            b,
+        )?;
+
+        let commit_fn = self.kernels.function("sconv4_commit_cuda");
+        let b_i32 = b as i32;
+        let win_stride_i32 = SCONV_WINDOW_STRIDE as i32;
+        let kv_cfg = self.kernels.config(
+            "sconv4_commit_cuda",
+            [b as u32, (KV_DIM as u32).div_ceil(256), 1],
+            0,
+        );
+        let h_cfg = self.kernels.config(
+            "sconv4_commit_cuda",
+            [b as u32, (HIDDEN_SIZE as u32).div_ceil(256), 1],
+            0,
+        );
+        for visit_sconv in &self.pools.sconv {
+            for (window, state, cfg, c_i32) in [
+                (
+                    &visit_sconv.k_window,
+                    &visit_sconv.k_state,
+                    kv_cfg,
+                    KV_DIM as i32,
+                ),
+                (
+                    &visit_sconv.v_window,
+                    &visit_sconv.v_state,
+                    kv_cfg,
+                    KV_DIM as i32,
+                ),
+                (
+                    &visit_sconv.attn_window,
+                    &visit_sconv.attn_state,
+                    h_cfg,
+                    HIDDEN_SIZE as i32,
+                ),
+                (
+                    &visit_sconv.mlp_window,
+                    &visit_sconv.mlp_state,
+                    h_cfg,
+                    HIDDEN_SIZE as i32,
+                ),
+            ] {
+                self.stream.launch(
+                    commit_fn,
+                    cfg,
+                    &[
+                        window.as_arg(),
+                        state.as_arg(),
+                        self.scratch.commit_slot_ids_dev.as_arg(),
+                        self.scratch.commit_accepted_dev.as_arg(),
+                        b_i32.into(),
+                        c_i32.into(),
+                        win_stride_i32.into(),
+                    ],
+                )?;
+            }
+        }
+
+        // Restore any SWA-1024 ring rows overwritten by rejected speculative draft tokens.
+        for &(slot_idx, accepted, pending) in &validated {
+            let keep = accepted + 1;
+            if pending.swa_wrapped_saved && keep < pending.verify_len {
+                self.restore_swa_rejected_rows(
+                    slot_idx,
+                    pending.pre_verify_pos,
+                    keep,
+                    pending.verify_len,
+                )?;
+            }
+        }
+
+        self.stream.record_event()?.synchronize()?;
+
+        for (slot_idx, accepted, pending) in validated {
+            let slot = &mut self.slots[slot_idx];
+            slot.committed_pos = pending.pre_verify_pos + (accepted as i64) + 1;
+            slot.pending_verify = None;
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal step orchestration, forward schedule, and CUDA graphs
+    // -----------------------------------------------------------------------
+
+    fn run_step_impl(
+        &mut self,
+        requests: &[Inkling2StepRequest],
+        verify: bool,
+    ) -> Result<Inkling2StepOutput, ExecutorError> {
+        if requests.is_empty() {
+            return Err(ExecutorError::InvalidBatch(
+                "step batch must not be empty".to_owned(),
+            ));
+        }
+        let mut seen = HashSet::with_capacity(requests.len());
+        let mut total_tokens = 0_usize;
+        let mut max_pos = 0_usize;
+        let mut validated = Vec::with_capacity(requests.len());
+
+        for req in requests {
+            let slot_idx = self.validate_live_request(req.request)?;
+            if !seen.insert(slot_idx) {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "duplicate slot {slot_idx} in step batch"
+                )));
+            }
+            if self.slots[slot_idx].pending_verify.is_some() {
+                return Err(ExecutorError::StepPending);
+            }
+            let len = req.token_ids.len();
+            if len == 0 {
+                return Err(ExecutorError::InvalidBatch(
+                    "every step request must supply at least one token".to_owned(),
+                ));
+            }
+            if verify && len > MAX_VERIFY_LEN {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "speculative verify supports at most {MAX_VERIFY_LEN} tokens per request, got {len}"
+                )));
+            }
+            total_tokens = total_tokens.checked_add(len).ok_or_else(|| {
+                ExecutorError::InvalidBatch("step token count overflow".to_owned())
+            })?;
+            if total_tokens > self.options.max_step_tokens {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "step has {total_tokens} tokens, exceeding max_step_tokens={}",
+                    self.options.max_step_tokens
+                )));
+            }
+            let start_pos = self.slots[slot_idx].committed_pos + 1;
+            let end_pos = start_pos + (len as i64);
+            if end_pos > self.options.max_context as i64 {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "slot {slot_idx} would reach position {end_pos}, exceeding max_context={}",
+                    self.options.max_context
+                )));
+            }
+            max_pos = max_pos.max((end_pos - 1) as usize);
+            validated.push((slot_idx, start_pos as usize, len));
+        }
+
+        // Gather token embeddings + metadata into pinned host staging.
+        let b = validated.len();
+        {
+            let embed_host = self.scratch.input_embed_host.as_mut_slice()?;
+            let tok_slots = self.scratch.slot_ids_host.as_mut_slice()?;
+            let tok_pos = self.scratch.positions_host.as_mut_slice()?;
+            let req_slots = self.scratch.req_slot_ids_host.as_mut_slice()?;
+            let seq_starts = self.scratch.seq_starts_host.as_mut_slice()?;
+
+            let mut cursor = 0_usize;
+            seq_starts[0] = 0;
+            for (req_i, (req, &(slot_idx, start_pos, _len))) in
+                requests.iter().zip(&validated).enumerate()
+            {
+                req_slots[req_i] = slot_idx as i32;
+                for (t, &tok_id) in req.token_ids.iter().enumerate() {
+                    let row_dst = &mut embed_host[cursor * HIDDEN_SIZE..(cursor + 1) * HIDDEN_SIZE];
+                    self.weights.embed.read_row(tok_id, row_dst)?;
+                    tok_slots[cursor] = slot_idx as i32;
+                    tok_pos[cursor] = (start_pos + t) as i32;
+                    cursor += 1;
+                }
+                seq_starts[req_i + 1] = cursor as i32;
+            }
+        }
+
+        // Before speculative verify, back up any SWA-1024 ring rows that draft positions
+        // (1..len) would overwrite when wrapping past position 1024.
+        let mut swa_saved_flags = vec![false; b];
+        if verify {
+            for (i, &(slot_idx, start_pos, len)) in validated.iter().enumerate() {
+                if len > 1 && start_pos + len > SLIDING_WINDOW {
+                    self.backup_swa_draft_rows(slot_idx, start_pos, len)?;
+                    swa_saved_flags[i] = true;
+                }
+            }
+        }
+
+        // Upload staged inputs to fixed device buffers.
+        self.stream.copy_from_host_prefix_async(
+            &self.scratch.input_embed_host,
+            &self.scratch.input_embed_bf16,
+            total_tokens * HIDDEN_SIZE,
+        )?;
+        self.stream.copy_from_host_prefix_async(
+            &self.scratch.slot_ids_host,
+            &self.scratch.slot_ids_dev,
+            total_tokens,
+        )?;
+        self.stream.copy_from_host_prefix_async(
+            &self.scratch.positions_host,
+            &self.scratch.positions_dev,
+            total_tokens,
+        )?;
+        self.stream.copy_from_host_prefix_async(
+            &self.scratch.req_slot_ids_host,
+            &self.scratch.req_slot_ids_dev,
+            b,
+        )?;
+        self.stream.copy_from_host_prefix_async(
+            &self.scratch.seq_starts_host,
+            &self.scratch.seq_starts_dev,
+            b + 1,
+        )?;
+
+        let global_splits = global_attn_splits(total_tokens, max_pos, self.kernels.sms());
+
+        let bucket_key = GraphBucketKey {
+            m: total_tokens,
+            batch_seqs: b,
+            record_window: verify,
+            global_splits,
+        };
+        let use_graph = self.options.cuda_graph && GRAPH_M_BUCKETS.contains(&total_tokens);
+        if use_graph {
+            if let Some(exec) = self.graphs.get(&bucket_key) {
+                self.stream.launch_graph(exec)?;
+            } else if self.can_capture_graph()? {
+                self.preplan_blas_for_step(total_tokens)?;
+                self.stream.begin_capture(CaptureMode::ThreadLocal)?;
+                let capture_result =
+                    self.enqueue_forward_48_visits(total_tokens, b, verify, global_splits);
+                let graph = match self.stream.end_capture() {
+                    Ok(graph) => graph,
+                    Err(end_err) => {
+                        return Err(capture_result
+                            .err()
+                            .unwrap_or_else(|| ExecutorError::Cuda(end_err)));
+                    }
+                };
+                capture_result?;
+                let exec = graph.instantiate()?;
+                self.stream.launch_graph(&exec)?;
+                self.graphs.insert(bucket_key, exec);
+            } else {
+                self.enqueue_forward_48_visits(total_tokens, b, verify, global_splits)?;
+            }
+        } else {
+            self.enqueue_forward_48_visits(total_tokens, b, verify, global_splits)?;
+        }
+
+        // Download top-64 logits, ids, and argmax in one synchronized fence.
+        self.stream.copy_to_host_range_len_async(
+            &self.scratch.topk_out_logits,
+            0,
+            &self.scratch.topk_logits_host,
+            total_tokens * TOPK_CANDIDATES,
+        )?;
+        self.stream.copy_to_host_range_len_async(
+            &self.scratch.topk_out_ids,
+            0,
+            &self.scratch.topk_ids_host,
+            total_tokens * TOPK_CANDIDATES,
+        )?;
+        self.stream.copy_to_host_range_len_async(
+            &self.scratch.argmax_out,
+            0,
+            &self.scratch.argmax_host,
+            total_tokens,
+        )?;
+        self.stream.record_event()?.synchronize()?;
+
+        let topk_logits =
+            self.scratch.topk_logits_host.as_slice()?[..total_tokens * TOPK_CANDIDATES].to_vec();
+        let topk_ids =
+            self.scratch.topk_ids_host.as_slice()?[..total_tokens * TOPK_CANDIDATES].to_vec();
+        let argmax = self.scratch.argmax_host.as_slice()?[..total_tokens].to_vec();
+
+        // Update slot positions / pending verify state after successful completion.
+        for (i, &(slot_idx, _, len)) in validated.iter().enumerate() {
+            let slot = &mut self.slots[slot_idx];
+            if verify {
+                slot.pending_verify = Some(PendingVerify {
+                    pre_verify_pos: slot.committed_pos,
+                    verify_len: len,
+                    swa_wrapped_saved: swa_saved_flags[i],
+                });
+            } else {
+                slot.committed_pos += len as i64;
+            }
+        }
+
+        Ok(Inkling2StepOutput {
+            tokens: total_tokens,
+            topk_logits,
+            topk_ids,
+            argmax,
+            dspark_taps_captured: self.options.capture_dspark_taps,
+        })
+    }
+
+    fn can_capture_graph(&self) -> Result<bool, ExecutorError> {
+        if self.graphs.len() >= MAX_GRAPH_BUCKETS {
+            return Ok(false);
+        }
+        let (free, _) = self.context.memory_info()?;
+        Ok(free >= GRAPH_CAPTURE_FREE_FLOOR)
+    }
+
+    /// Pre-populates all cuBLASLt plans used by a forward pass of `m` tokens so stream
+    /// capture never calls `cublasLtMatmulAlgoGetHeuristic`.
+    fn preplan_blas_for_step(&self, m: usize) -> Result<(), ExecutorError> {
+        let m32 = m as u32;
+        for (n, k) in [
+            (Q_DIM as u32, HIDDEN_SIZE as u32),
+            (KV_DIM as u32, HIDDEN_SIZE as u32),
+            (R_DIM as u32, HIDDEN_SIZE as u32),
+            (HEADS as u32, HIDDEN_SIZE as u32),
+            ((KV_HEADS * SCONV_K) as u32, HIDDEN_SIZE as u32),
+            (NUM_EXPERTS as u32, HIDDEN_SIZE as u32),
+            (HIDDEN_SIZE as u32, Q_DIM as u32),
+        ] {
+            self.blas.preplan_bf16(CUBLAS_WORKSPACE_BYTES, m32, n, k)?;
+        }
+        if m > MESSAGE_GATE_FUSED_MAX_M {
+            self.blas.preplan_bf16(
+                CUBLAS_WORKSPACE_BYTES,
+                m32,
+                GATE_RANK as u32,
+                (2 * HIDDEN_SIZE) as u32,
+            )?;
+            self.blas.preplan_bf16_to_f32(
+                CUBLAS_WORKSPACE_BYTES,
+                m32,
+                HIDDEN_SIZE as u32,
+                GATE_RANK as u32,
+            )?;
+        }
+        self.blas.preplan_bf16_to_f32(
+            CUBLAS_WORKSPACE_BYTES,
+            m32,
+            VOCAB_SIZE as u32,
+            HIDDEN_SIZE as u32,
+        )?;
+        Ok(())
+    }
+
+    /// Enqueues the complete 48-visit Inkling-2-Mini forward pass, final AttentionResidual +
+    /// RMSNorm + FP32 unembed + softcapped top-64 + argmax, and optional DSpark tap capture.
+    /// 100% CUDA-graph capturable (no host sync, no dynamic allocations).
+    fn enqueue_forward_48_visits(
+        &self,
+        m: usize,
+        b: usize,
+        record_window: bool,
+        global_splits: u32,
+    ) -> Result<(), ExecutorError> {
+        let m_i32 = m as i32;
+        let m_u32 = m as u32;
+        let h_i32 = HIDDEN_SIZE as i32;
+        let mh = m * HIDDEN_SIZE;
+        let mh_i32 = mh as i32;
+        let rec_win_i32 = i32::from(record_window);
+
+        // 0. Embed RMSNorm (BF16 -> BF16 -> FP32 into `x_f32`).
+        self.stream.launch(
+            self.kernels.function("rmsnorm_bf16_to_bf16_cuda"),
+            self.kernels
+                .config("rmsnorm_bf16_to_bf16_cuda", [m_u32, 1, 1], 0),
+            &[
+                self.scratch.input_embed_bf16.as_arg(),
+                self.weights.embed_norm.as_arg(),
+                self.scratch.x_bf16.as_arg(),
+                m_i32.into(),
+                h_i32.into(),
+                RMS_NORM_EPS.into(),
+            ],
+        )?;
+        self.stream.launch(
+            self.kernels.function("bf16_to_f32_cuda"),
+            self.kernels
+                .config("bf16_to_f32_cuda", [(mh as u32).div_ceil(256), 1, 1], 0),
+            &[
+                self.scratch.x_bf16.as_arg(),
+                self.scratch.x_f32.as_arg(),
+                mh_i32.into(),
+            ],
+        )?;
+
+        let mut num_blocks: usize = 0;
+        let mut pre_loop_blocks_len: Option<usize> = None;
+        let mut prev_blocks_count: Option<usize> = None;
+
+        for (visit_idx, &layer_idx) in LAYER_SCHEDULE.iter().enumerate() {
+            let layer = &self.weights.layers[layer_idx];
+            let is_global = is_global_layer(layer_idx);
+            let is_block_boundary = layer_idx.is_multiple_of(ATTN_RES_BLOCK_SIZE);
+
+            // Handle `pre_loop` snapshot (pass 0, layer 6) & reset (passes 1..2, layer 6).
+            if layer_idx == CORE_START {
+                if let Some(pl_len) = pre_loop_blocks_len {
+                    // `previous = (blocks[pl_len + 1 .. num_blocks], x)`
+                    let prev_count = num_blocks - (pl_len + 1);
+                    debug_assert_eq!(prev_count, 1);
+                    self.stream.copy_device_range(
+                        &self.scratch.blocks_f32,
+                        (pl_len + 1) * mh,
+                        &self.scratch.prev_blocks_f32,
+                        0,
+                        prev_count * mh,
+                    )?;
+                    self.stream.copy_device_range(
+                        &self.scratch.x_f32,
+                        0,
+                        &self.scratch.prev_partial_f32,
+                        0,
+                        mh,
+                    )?;
+                    prev_blocks_count = Some(prev_count);
+                    // Reset `(x, blocks)` to `(pre_loop_x, pre_loop_blocks)` (`blocks[0..pl_len]`
+                    // is untouched at the start of `blocks_f32`).
+                    self.stream.copy_device_range(
+                        &self.scratch.pre_loop_x_f32,
+                        0,
+                        &self.scratch.x_f32,
+                        0,
+                        mh,
+                    )?;
+                    num_blocks = pl_len;
+                } else {
+                    self.stream.copy_device_range(
+                        &self.scratch.x_f32,
+                        0,
+                        &self.scratch.pre_loop_x_f32,
+                        0,
+                        mh,
+                    )?;
+                    pre_loop_blocks_len = Some(num_blocks);
+                }
+            }
+
+            // Cross-pass MessageAttentionResidual on passes 1 & 2 for core layers (`6..18`).
+            let has_messages = prev_blocks_count.is_some() && is_core_layer(layer_idx);
+            if let Some(prev_count) = prev_blocks_count
+                && is_core_layer(layer_idx)
+            {
+                let rel_l = layer_idx - CORE_START;
+                self.stream.launch(
+                    self.kernels.function("attn_residual_cuda"),
+                    self.kernels.config("attn_residual_cuda", [m_u32, 1, 1], 0),
+                    &[
+                        self.scratch.prev_blocks_f32.as_arg(),
+                        self.scratch.prev_partial_f32.as_arg(),
+                        self.weights
+                            .message_queries
+                            .as_arg_at(rel_l * 4 * HIDDEN_SIZE)?,
+                        self.scratch.msg_out_f32.as_arg(),
+                        m_i32.into(),
+                        h_i32.into(),
+                        (prev_count as i32).into(),
+                        4_i32.into(),
+                        1_i32.into(),
+                    ],
+                )?;
+            }
+
+            // Capture DSpark taps entering visits 5, 23, 41 (none of these is layer 6, so
+            // `x_bf16` holds the exact BF16-rounded hidden entering the visit).
+            if let Some(taps_buf) = &self.scratch.dspark_taps_bf16
+                && let Some(tap_slot) = DSPARK_TAP_VISITS[..3].iter().position(|&v| v == visit_idx)
+            {
+                self.stream.copy_device_strided(
+                    &self.scratch.x_bf16,
+                    0,
+                    HIDDEN_SIZE,
+                    taps_buf,
+                    tap_slot * HIDDEN_SIZE,
+                    4 * HIDDEN_SIZE,
+                    HIDDEN_SIZE,
+                    m,
+                )?;
+            }
+
+            // 1. Attention input AttentionResidual (layers 1..23; layer 0 uses `x_f32` directly).
+            let attn_num_q = if is_global { 3_i32 } else { 1_i32 };
+            if let Some(attn_q) = &layer.attn_query {
+                self.stream.launch(
+                    self.kernels.function("attn_residual_cuda"),
+                    self.kernels.config("attn_residual_cuda", [m_u32, 1, 1], 0),
+                    &[
+                        self.scratch.blocks_f32.as_arg(),
+                        self.scratch.x_f32.as_arg(),
+                        attn_q.as_arg(),
+                        self.scratch.attn_res_out_f32.as_arg(),
+                        m_i32.into(),
+                        h_i32.into(),
+                        (num_blocks as i32).into(),
+                        attn_num_q.into(),
+                        1_i32.into(),
+                    ],
+                )?;
+            }
+
+            // 2. Optional MessageGate (q, k, v branches) + input RMSNorm(s).
+            let shared_swa_input = !is_global && !has_messages;
+            if shared_swa_input {
+                let LayerNormAndSconv::Swa { attn_norm, .. } = &layer.norm_and_sconv else {
+                    unreachable!("SWA layer must hold SWA norms");
+                };
+                let src_arg = if layer.attn_query.is_some() {
+                    self.scratch.attn_res_out_f32.as_arg()
+                } else {
+                    self.scratch.x_f32.as_arg()
+                };
+                self.stream.launch(
+                    self.kernels.function("rmsnorm_f32_to_bf16_cuda"),
+                    self.kernels
+                        .config("rmsnorm_f32_to_bf16_cuda", [m_u32, 1, 1], 0),
+                    &[
+                        src_arg,
+                        attn_norm.as_arg(),
+                        self.scratch.norm_q_bf16.as_arg(),
+                        m_i32.into(),
+                        h_i32.into(),
+                        RMS_NORM_EPS.into(),
+                    ],
+                )?;
+            } else {
+                // Separate Q/K/V branches (either Global layer, or SWA layer with MessageGate).
+                let norm_weights: [&DeviceBuffer<'ctx, u16>; 3] = match &layer.norm_and_sconv {
+                    LayerNormAndSconv::Swa { attn_norm, .. } => [attn_norm, attn_norm, attn_norm],
+                    LayerNormAndSconv::Global {
+                        q_norm,
+                        k_norm,
+                        v_norm,
+                        ..
+                    } => [q_norm, k_norm, v_norm],
+                };
+                let norm_outs = [
+                    &self.scratch.norm_q_bf16,
+                    &self.scratch.norm_k_bf16,
+                    &self.scratch.norm_v_bf16,
+                ];
+                for branch in 0..3 {
+                    let q_slot = if is_global { branch } else { 0 };
+                    let h_arg = if layer.attn_query.is_some() {
+                        self.scratch.attn_res_out_f32.as_arg_at(q_slot * mh)?
+                    } else {
+                        self.scratch.x_f32.as_arg()
+                    };
+                    let normed_src = if has_messages {
+                        let controllers = layer
+                            .controllers
+                            .as_ref()
+                            .expect("core layers always carry controllers");
+                        let msg_arg = self.scratch.msg_out_f32.as_arg_at(branch * mh)?;
+                        let dst_arg = self.scratch.mg_parts_f32.as_arg_at(branch * mh)?;
+                        self.enqueue_message_gate(
+                            m,
+                            h_arg,
+                            msg_arg,
+                            &controllers[branch],
+                            dst_arg,
+                        )?;
+                        self.scratch.mg_parts_f32.as_arg_at(branch * mh)?
+                    } else {
+                        h_arg
+                    };
+                    self.stream.launch(
+                        self.kernels.function("rmsnorm_f32_to_bf16_cuda"),
+                        self.kernels
+                            .config("rmsnorm_f32_to_bf16_cuda", [m_u32, 1, 1], 0),
+                        &[
+                            normed_src,
+                            norm_weights[branch].as_arg(),
+                            norm_outs[branch].as_arg(),
+                            m_i32.into(),
+                            h_i32.into(),
+                            RMS_NORM_EPS.into(),
+                        ],
+                    )?;
+                }
+            }
+
+            let x_q = &self.scratch.norm_q_bf16;
+            let x_k = if shared_swa_input {
+                &self.scratch.norm_q_bf16
+            } else {
+                &self.scratch.norm_k_bf16
+            };
+            let x_v = if shared_swa_input {
+                &self.scratch.norm_q_bf16
+            } else {
+                &self.scratch.norm_v_bf16
+            };
+
+            // 3. Attention projections: Q, K, V, R, sink, gate_attn.
+            self.gemm_bf16(
+                x_q,
+                &layer.wq_du,
+                &self.scratch.q_proj_bf16,
+                m,
+                Q_DIM,
+                HIDDEN_SIZE,
+            )?;
+            self.gemm_bf16(
+                x_k,
+                &layer.wk_dv,
+                &self.scratch.k_proj_bf16,
+                m,
+                KV_DIM,
+                HIDDEN_SIZE,
+            )?;
+            self.gemm_bf16(
+                x_v,
+                &layer.wv_dv,
+                &self.scratch.v_proj_bf16,
+                m,
+                KV_DIM,
+                HIDDEN_SIZE,
+            )?;
+            self.gemm_bf16(
+                x_q,
+                &layer.wr_du,
+                &self.scratch.r_proj_bf16,
+                m,
+                R_DIM,
+                HIDDEN_SIZE,
+            )?;
+            self.gemm_bf16(
+                x_q,
+                &layer.sink_proj,
+                &self.scratch.sink_bf16,
+                m,
+                HEADS,
+                HIDDEN_SIZE,
+            )?;
+            self.gemm_bf16(
+                x_q,
+                &layer.gate_attn,
+                &self.scratch.gate_attn_bf16,
+                m,
+                Q_DIM,
+                HIDDEN_SIZE,
+            )?;
+
+            // 4. K & V short convolutions (static on SWA visits, dynamic on Global visits).
+            let visit_sconv = &self.pools.sconv[visit_idx];
+            let sconv_kv_grid = [b as u32, (KV_DIM as u32).div_ceil(256), 1];
+            match &layer.norm_and_sconv {
+                LayerNormAndSconv::Swa {
+                    k_sconv, v_sconv, ..
+                } => {
+                    self.stream.launch(
+                        self.kernels.function("static_sconv4_cuda"),
+                        self.kernels.config("static_sconv4_cuda", sconv_kv_grid, 0),
+                        &[
+                            self.scratch.k_proj_bf16.as_arg(),
+                            k_sconv.as_arg(),
+                            visit_sconv.k_state.as_arg(),
+                            visit_sconv.k_window.as_arg(),
+                            self.scratch.k_sconv_bf16.as_arg(),
+                            self.scratch.req_slot_ids_dev.as_arg(),
+                            self.scratch.seq_starts_dev.as_arg(),
+                            (b as i32).into(),
+                            (KV_DIM as i32).into(),
+                            (SCONV_WINDOW_STRIDE as i32).into(),
+                            rec_win_i32.into(),
+                        ],
+                    )?;
+                    self.stream.launch(
+                        self.kernels.function("static_sconv4_cuda"),
+                        self.kernels.config("static_sconv4_cuda", sconv_kv_grid, 0),
+                        &[
+                            self.scratch.v_proj_bf16.as_arg(),
+                            v_sconv.as_arg(),
+                            visit_sconv.v_state.as_arg(),
+                            visit_sconv.v_window.as_arg(),
+                            self.scratch.v_sconv_bf16.as_arg(),
+                            self.scratch.req_slot_ids_dev.as_arg(),
+                            self.scratch.seq_starts_dev.as_arg(),
+                            (b as i32).into(),
+                            (KV_DIM as i32).into(),
+                            (SCONV_WINDOW_STRIDE as i32).into(),
+                            rec_win_i32.into(),
+                        ],
+                    )?;
+                }
+                LayerNormAndSconv::Global {
+                    k_static_w,
+                    k_weight_proj,
+                    v_static_w,
+                    v_weight_proj,
+                    ..
+                } => {
+                    self.gemm_bf16(
+                        x_k,
+                        k_weight_proj,
+                        &self.scratch.k_dyn_bf16,
+                        m,
+                        KV_HEADS * SCONV_K,
+                        HIDDEN_SIZE,
+                    )?;
+                    self.gemm_bf16(
+                        x_v,
+                        v_weight_proj,
+                        &self.scratch.v_dyn_bf16,
+                        m,
+                        KV_HEADS * SCONV_K,
+                        HIDDEN_SIZE,
+                    )?;
+                    self.stream.launch(
+                        self.kernels.function("dynamic_sconv4_cuda"),
+                        self.kernels.config("dynamic_sconv4_cuda", sconv_kv_grid, 0),
+                        &[
+                            self.scratch.k_proj_bf16.as_arg(),
+                            k_static_w.as_arg(),
+                            self.scratch.k_dyn_bf16.as_arg(),
+                            visit_sconv.k_state.as_arg(),
+                            visit_sconv.k_window.as_arg(),
+                            self.scratch.k_sconv_bf16.as_arg(),
+                            self.scratch.req_slot_ids_dev.as_arg(),
+                            self.scratch.seq_starts_dev.as_arg(),
+                            (b as i32).into(),
+                            (KV_DIM as i32).into(),
+                            (HEAD_DIM as i32).into(),
+                            (SCONV_WINDOW_STRIDE as i32).into(),
+                            rec_win_i32.into(),
+                        ],
+                    )?;
+                    self.stream.launch(
+                        self.kernels.function("dynamic_sconv4_cuda"),
+                        self.kernels.config("dynamic_sconv4_cuda", sconv_kv_grid, 0),
+                        &[
+                            self.scratch.v_proj_bf16.as_arg(),
+                            v_static_w.as_arg(),
+                            self.scratch.v_dyn_bf16.as_arg(),
+                            visit_sconv.v_state.as_arg(),
+                            visit_sconv.v_window.as_arg(),
+                            self.scratch.v_sconv_bf16.as_arg(),
+                            self.scratch.req_slot_ids_dev.as_arg(),
+                            self.scratch.seq_starts_dev.as_arg(),
+                            (b as i32).into(),
+                            (KV_DIM as i32).into(),
+                            (HEAD_DIM as i32).into(),
+                            (SCONV_WINDOW_STRIDE as i32).into(),
+                            rec_win_i32.into(),
+                        ],
+                    )?;
+                }
+            }
+
+            // 5. QKV prep + KV cache scatter + Attention (40 SWA vs 8 Global visits).
+            let attn_scale = (HEAD_DIM as f32).sqrt().recip();
+            match self.pools.visit_kv_map[visit_idx] {
+                VisitKvKind::Swa(swa_idx) => {
+                    let kv = &self.pools.swa_kv[swa_idx];
+                    self.stream.launch(
+                        self.kernels.function("inkling_qkv_prep_cuda"),
+                        self.kernels
+                            .config("inkling_qkv_prep_cuda", [m_u32, 10, 1], 0),
+                        &[
+                            self.scratch.q_proj_bf16.as_arg(),
+                            self.scratch.r_proj_bf16.as_arg(),
+                            self.scratch.k_sconv_bf16.as_arg(),
+                            self.scratch.v_sconv_bf16.as_arg(),
+                            layer.q_scale.as_arg(),
+                            layer.rel_scale.as_arg(),
+                            self.scratch.slot_ids_dev.as_arg(),
+                            self.scratch.positions_dev.as_arg(),
+                            self.scratch.q_ready_bf16.as_arg(),
+                            self.scratch.r_ready_bf16.as_arg(),
+                            kv.k.as_arg(),
+                            kv.v.as_arg(),
+                            (SLIDING_WINDOW as i32).into(),
+                            (SLIDING_WINDOW as i32).into(),
+                            1_i32.into(),
+                            0_i32.into(),
+                            LOG_SCALING_ALPHA.into(),
+                            QK_L2_CLIP_THRESHOLD.into(),
+                            REL_L2_CLIP_THRESHOLD.into(),
+                            RMS_NORM_EPS.into(),
+                            1_i32.into(),
+                        ],
+                    )?;
+                    self.stream.launch(
+                        self.kernels.function("inkling_swa_attn_cuda"),
+                        self.kernels
+                            .config("inkling_swa_attn_cuda", [m_u32, 8, 1], 0),
+                        &[
+                            self.scratch.q_ready_bf16.as_arg(),
+                            self.scratch.r_ready_bf16.as_arg(),
+                            layer.rel_proj.as_arg(),
+                            self.scratch.sink_bf16.as_arg(),
+                            self.scratch.gate_attn_bf16.as_arg(),
+                            kv.k.as_arg(),
+                            kv.v.as_arg(),
+                            self.scratch.slot_ids_dev.as_arg(),
+                            self.scratch.positions_dev.as_arg(),
+                            self.scratch.attn_out_bf16.as_arg(),
+                            (SLIDING_WINDOW as i32).into(),
+                            (SLIDING_WINDOW as i32).into(),
+                            (REL_EXTENT as i32).into(),
+                            attn_scale.into(),
+                        ],
+                    )?;
+                }
+                VisitKvKind::Global(global_idx) => {
+                    let kv = &self.pools.global_kv[global_idx];
+                    let ctx_stride = self.options.max_context as i32;
+                    self.stream.launch(
+                        self.kernels.function("inkling_qkv_prep_cuda"),
+                        self.kernels
+                            .config("inkling_qkv_prep_cuda", [m_u32, 10, 1], 0),
+                        &[
+                            self.scratch.q_proj_bf16.as_arg(),
+                            self.scratch.r_proj_bf16.as_arg(),
+                            self.scratch.k_sconv_bf16.as_arg(),
+                            self.scratch.v_sconv_bf16.as_arg(),
+                            layer.q_scale.as_arg(),
+                            layer.rel_scale.as_arg(),
+                            self.scratch.slot_ids_dev.as_arg(),
+                            self.scratch.positions_dev.as_arg(),
+                            self.scratch.q_ready_bf16.as_arg(),
+                            self.scratch.r_ready_bf16.as_arg(),
+                            kv.k.as_arg(),
+                            kv.v.as_arg(),
+                            ctx_stride.into(),
+                            0_i32.into(),
+                            0_i32.into(),
+                            LOG_SCALING_N_FLOOR.into(),
+                            LOG_SCALING_ALPHA.into(),
+                            QK_L2_CLIP_THRESHOLD.into(),
+                            REL_L2_CLIP_THRESHOLD.into(),
+                            RMS_NORM_EPS.into(),
+                            1_i32.into(),
+                        ],
+                    )?;
+                    self.stream.launch(
+                        self.kernels.function("inkling_global_attn_split_cuda"),
+                        self.kernels.config(
+                            "inkling_global_attn_split_cuda",
+                            [m_u32, global_splits, 8],
+                            0,
+                        ),
+                        &[
+                            self.scratch.q_ready_bf16.as_arg(),
+                            self.scratch.r_ready_bf16.as_arg(),
+                            layer.rel_proj.as_arg(),
+                            self.scratch.sink_bf16.as_arg(),
+                            kv.k.as_arg(),
+                            kv.v.as_arg(),
+                            self.scratch.slot_ids_dev.as_arg(),
+                            self.scratch.positions_dev.as_arg(),
+                            self.scratch.global_partial_o.as_arg(),
+                            self.scratch.global_partial_m.as_arg(),
+                            self.scratch.global_partial_l.as_arg(),
+                            ctx_stride.into(),
+                            (REL_EXTENT as i32).into(),
+                            (global_splits as i32).into(),
+                            attn_scale.into(),
+                        ],
+                    )?;
+                    self.stream.launch(
+                        self.kernels.function("inkling_global_attn_merge_cuda"),
+                        self.kernels
+                            .config("inkling_global_attn_merge_cuda", [m_u32, 6, 1], 0),
+                        &[
+                            self.scratch.global_partial_o.as_arg(),
+                            self.scratch.global_partial_m.as_arg(),
+                            self.scratch.global_partial_l.as_arg(),
+                            self.scratch.gate_attn_bf16.as_arg(),
+                            self.scratch.attn_out_bf16.as_arg(),
+                            (global_splits as i32).into(),
+                        ],
+                    )?;
+                }
+            }
+
+            // 6. Output projection (`wo_ud`) + `attn_sconv` + residual update.
+            self.gemm_bf16(
+                &self.scratch.attn_out_bf16,
+                &layer.wo_ud,
+                &self.scratch.o_proj_bf16,
+                m,
+                HIDDEN_SIZE,
+                Q_DIM,
+            )?;
+            let sconv_h_grid = [b as u32, (HIDDEN_SIZE as u32).div_ceil(256), 1];
+            self.stream.launch(
+                self.kernels.function("static_sconv4_cuda"),
+                self.kernels.config("static_sconv4_cuda", sconv_h_grid, 0),
+                &[
+                    self.scratch.o_proj_bf16.as_arg(),
+                    layer.attn_sconv.as_arg(),
+                    visit_sconv.attn_state.as_arg(),
+                    visit_sconv.attn_window.as_arg(),
+                    self.scratch.attn_sconv_bf16.as_arg(),
+                    self.scratch.req_slot_ids_dev.as_arg(),
+                    self.scratch.seq_starts_dev.as_arg(),
+                    (b as i32).into(),
+                    h_i32.into(),
+                    (SCONV_WINDOW_STRIDE as i32).into(),
+                    rec_win_i32.into(),
+                ],
+            )?;
+
+            if is_block_boundary {
+                self.stream.copy_device_range(
+                    &self.scratch.x_f32,
+                    0,
+                    &self.scratch.blocks_f32,
+                    num_blocks * mh,
+                    mh,
+                )?;
+                num_blocks += 1;
+                self.stream.launch(
+                    self.kernels.function("bf16_to_f32_cuda"),
+                    self.kernels
+                        .config("bf16_to_f32_cuda", [(mh as u32).div_ceil(256), 1, 1], 0),
+                    &[
+                        self.scratch.attn_sconv_bf16.as_arg(),
+                        self.scratch.residual_f32.as_arg(),
+                        mh_i32.into(),
+                    ],
+                )?;
+            } else {
+                self.stream.launch(
+                    self.kernels.function("bf16_to_f32_cuda"),
+                    self.kernels
+                        .config("bf16_to_f32_cuda", [(mh as u32).div_ceil(256), 1, 1], 0),
+                    &[
+                        self.scratch.attn_sconv_bf16.as_arg(),
+                        self.scratch.attn_sconv_f32.as_arg(),
+                        mh_i32.into(),
+                    ],
+                )?;
+                // Exact FP32 `residual_f32 = x_f32 + attn_sconv_f32` via
+                // `(1 - tanh(0)) * x_f32 + tanh(20) * attn_sconv_f32`.
+                self.stream.launch(
+                    self.kernels.function("message_gate_apply_cuda"),
+                    self.kernels.config(
+                        "message_gate_apply_cuda",
+                        [m_u32, (HIDDEN_SIZE as u32).div_ceil(256), 1],
+                        0,
+                    ),
+                    &[
+                        self.scratch.x_f32.as_arg(),
+                        self.scratch.attn_sconv_f32.as_arg(),
+                        self.scratch.const_zeros_f32.as_arg(),
+                        self.scratch.const_twenty_f32.as_arg(),
+                        self.scratch.residual_f32.as_arg(),
+                        m_i32.into(),
+                        h_i32.into(),
+                    ],
+                )?;
+            }
+
+            // 7. MLP AttentionResidual + optional MLP MessageGate + `mlp_norm`.
+            self.stream.launch(
+                self.kernels.function("attn_residual_cuda"),
+                self.kernels.config("attn_residual_cuda", [m_u32, 1, 1], 0),
+                &[
+                    self.scratch.blocks_f32.as_arg(),
+                    self.scratch.residual_f32.as_arg(),
+                    layer.mlp_query.as_arg(),
+                    self.scratch.mlp_hidden_f32.as_arg(),
+                    m_i32.into(),
+                    h_i32.into(),
+                    (num_blocks as i32).into(),
+                    1_i32.into(),
+                    1_i32.into(),
+                ],
+            )?;
+            let mlp_norm_src = if has_messages {
+                let controllers = layer
+                    .controllers
+                    .as_ref()
+                    .expect("core layers always carry controllers");
+                self.enqueue_message_gate(
+                    m,
+                    self.scratch.mlp_hidden_f32.as_arg(),
+                    self.scratch.msg_out_f32.as_arg_at(3 * mh)?,
+                    &controllers[3],
+                    self.scratch.mlp_gated_f32.as_arg(),
+                )?;
+                self.scratch.mlp_gated_f32.as_arg()
+            } else {
+                self.scratch.mlp_hidden_f32.as_arg()
+            };
+            self.stream.launch(
+                self.kernels.function("rmsnorm_f32_to_bf16_cuda"),
+                self.kernels
+                    .config("rmsnorm_f32_to_bf16_cuda", [m_u32, 1, 1], 0),
+                &[
+                    mlp_norm_src,
+                    layer.mlp_norm.as_arg(),
+                    self.scratch.mlp_in_bf16.as_arg(),
+                    m_i32.into(),
+                    h_i32.into(),
+                    RMS_NORM_EPS.into(),
+                ],
+            )?;
+
+            // 8. Sigmoid top-8 router + E=128/K=8 align + NVFP4/MXFP8 Marlin MoE + SwiGLU + reduce.
+            self.gemm_bf16(
+                &self.scratch.mlp_in_bf16,
+                &layer.gate_weight,
+                &self.scratch.router_logits_bf16,
+                m,
+                NUM_EXPERTS,
+                HIDDEN_SIZE,
+            )?;
+            self.stream.launch(
+                self.kernels.function("router_sigmoid_top8_bf16_cuda"),
+                self.kernels.config(
+                    "router_sigmoid_top8_bf16_cuda",
+                    [m_u32.div_ceil(4), 1, 1],
+                    0,
+                ),
+                &[
+                    self.scratch.router_logits_bf16.as_arg(),
+                    layer.gate_bias.as_arg(),
+                    self.scratch.topk_ids.as_arg(),
+                    self.scratch.topk_weights.as_arg(),
+                    ROUTE_SCALE.into(),
+                    (NUM_EXPERTS as i32).into(),
+                    m_i32.into(),
+                ],
+            )?;
+            self.stream.launch(
+                self.kernels.function("marlin_moe_align8_e128_k8"),
+                self.kernels
+                    .config("marlin_moe_align8_e128_k8", [1, 1, 1], 0),
+                &[
+                    self.scratch.topk_ids.as_arg(),
+                    self.scratch.sorted_token_ids.as_arg(),
+                    self.scratch.expert_ids.as_arg(),
+                    self.scratch.total_tokens_post_pad.as_arg(),
+                    m_i32.into(),
+                    (max_tokens_padded_for(self.options.max_step_tokens) as i32).into(),
+                    (max_m_blocks_for(self.options.max_step_tokens) as i32).into(),
+                ],
+            )?;
+
+            // Marlin Stage 1 (`w13`: [M, 2304] -> [M * 8, 2304] interleaved [g0, u0, ...]).
+            self.launch_marlin_moe(
+                &layer.experts,
+                true,
+                &self.scratch.mlp_in_bf16,
+                &self.scratch.moe_gate_up_bf16,
+                m_u32,
+                W13_OUT as u32,
+                HIDDEN_SIZE as u32,
+                TOP_K as u32,
+                0,
+            )?;
+
+            // Interleaved SoftcappedSwiGLU ([M * 8, 2304] -> [M * 8, 1152]).
+            let pairs_u32 = (m * TOP_K) as u32;
+            self.stream.launch(
+                self.kernels.function("softcapped_swiglu_interleaved_cuda"),
+                self.kernels.config(
+                    "softcapped_swiglu_interleaved_cuda",
+                    [pairs_u32, (INTERMEDIATE_SIZE as u32).div_ceil(256), 1],
+                    0,
+                ),
+                &[
+                    self.scratch.moe_gate_up_bf16.as_arg(),
+                    self.scratch.moe_act_bf16.as_arg(),
+                    (pairs_u32 as i32).into(),
+                    (INTERMEDIATE_SIZE as i32).into(),
+                    MLP_GATE_SOFTCAP.into(),
+                    MLP_UP_SOFTCAP.into(),
+                ],
+            )?;
+
+            // Marlin Stage 2 (`w2`: [M * 8, 1152] -> [M * 8, 2304], weighted by topk_weights).
+            self.launch_marlin_moe(
+                &layer.experts,
+                false,
+                &self.scratch.moe_act_bf16,
+                &self.scratch.moe_partial_bf16,
+                pairs_u32,
+                HIDDEN_SIZE as u32,
+                INTERMEDIATE_SIZE as u32,
+                1,
+                1,
+            )?;
+
+            // Deterministic rank-0..7 reduction -> BF16 [M, 2304].
+            self.stream.launch(
+                self.kernels.function("moe_reduce_top8_bf16_cuda"),
+                self.kernels.config(
+                    "moe_reduce_top8_bf16_cuda",
+                    [m_u32, (HIDDEN_SIZE as u32).div_ceil(256), 1],
+                    0,
+                ),
+                &[
+                    self.scratch.moe_partial_bf16.as_arg(),
+                    self.scratch.topk_weights.as_arg(),
+                    self.scratch.moe_reduced_bf16.as_arg(),
+                    m_i32.into(),
+                    h_i32.into(),
+                    0_i32.into(),
+                ],
+            )?;
+
+            // 9. `mlp_sconv` + FP32->BF16 rounded residual update -> `x_f32`.
+            self.stream.launch(
+                self.kernels.function("static_sconv4_cuda"),
+                self.kernels.config("static_sconv4_cuda", sconv_h_grid, 0),
+                &[
+                    self.scratch.moe_reduced_bf16.as_arg(),
+                    layer.mlp_sconv.as_arg(),
+                    visit_sconv.mlp_state.as_arg(),
+                    visit_sconv.mlp_window.as_arg(),
+                    self.scratch.mlp_sconv_bf16.as_arg(),
+                    self.scratch.req_slot_ids_dev.as_arg(),
+                    self.scratch.seq_starts_dev.as_arg(),
+                    (b as i32).into(),
+                    h_i32.into(),
+                    (SCONV_WINDOW_STRIDE as i32).into(),
+                    rec_win_i32.into(),
+                ],
+            )?;
+            self.stream.launch(
+                self.kernels.function("bf16_to_f32_cuda"),
+                self.kernels
+                    .config("bf16_to_f32_cuda", [(mh as u32).div_ceil(256), 1, 1], 0),
+                &[
+                    self.scratch.mlp_sconv_bf16.as_arg(),
+                    self.scratch.mlp_sconv_f32.as_arg(),
+                    mh_i32.into(),
+                ],
+            )?;
+            self.stream.launch(
+                self.kernels.function("residual_add_f32_to_bf16_cuda"),
+                self.kernels.config(
+                    "residual_add_f32_to_bf16_cuda",
+                    [(mh as u32).div_ceil(256), 1, 1],
+                    0,
+                ),
+                &[
+                    self.scratch.residual_f32.as_arg(),
+                    self.scratch.mlp_sconv_f32.as_arg(),
+                    self.scratch.x_bf16.as_arg(),
+                    mh_i32.into(),
+                ],
+            )?;
+            self.stream.launch(
+                self.kernels.function("bf16_to_f32_cuda"),
+                self.kernels
+                    .config("bf16_to_f32_cuda", [(mh as u32).div_ceil(256), 1, 1], 0),
+                &[
+                    self.scratch.x_bf16.as_arg(),
+                    self.scratch.x_f32.as_arg(),
+                    mh_i32.into(),
+                ],
+            )?;
+        }
+
+        // 10. Final AttentionResidual(output_query) + RMSNorm(norm.weight) + DSpark tap 48.
+        debug_assert_eq!(num_blocks, MAX_ATTN_RES_BLOCKS);
+        self.stream.launch(
+            self.kernels.function("attn_residual_cuda"),
+            self.kernels.config("attn_residual_cuda", [m_u32, 1, 1], 0),
+            &[
+                self.scratch.blocks_f32.as_arg(),
+                self.scratch.x_f32.as_arg(),
+                self.weights.output_query.as_arg(),
+                self.scratch.final_pre_norm_f32.as_arg(),
+                m_i32.into(),
+                h_i32.into(),
+                (num_blocks as i32).into(),
+                1_i32.into(),
+                1_i32.into(),
+            ],
+        )?;
+        self.stream.launch(
+            self.kernels.function("rmsnorm_f32_to_bf16_cuda"),
+            self.kernels
+                .config("rmsnorm_f32_to_bf16_cuda", [m_u32, 1, 1], 0),
+            &[
+                self.scratch.final_pre_norm_f32.as_arg(),
+                self.weights.norm.as_arg(),
+                self.scratch.final_normed_bf16.as_arg(),
+                m_i32.into(),
+                h_i32.into(),
+                RMS_NORM_EPS.into(),
+            ],
+        )?;
+        if let Some(taps_buf) = &self.scratch.dspark_taps_bf16 {
+            self.stream.copy_device_strided(
+                &self.scratch.final_normed_bf16,
+                0,
+                HIDDEN_SIZE,
+                taps_buf,
+                3 * HIDDEN_SIZE,
+                4 * HIDDEN_SIZE,
+                HIDDEN_SIZE,
+                m,
+            )?;
+        }
+
+        // 11. Unembed (BF16 x BF16 -> FP32 [M, 201024]) + softcapped Split-V top-64 + argmax.
+        self.blas.gemm_bf16_to_f32(
+            &self.stream,
+            &self.scratch.cublas_workspace,
+            &self.scratch.final_normed_bf16,
+            &self.weights.unembed,
+            &self.scratch.logits_f32,
+            m_u32,
+            VOCAB_SIZE as u32,
+            HIDDEN_SIZE as u32,
+        )?;
+        self.stream.launch(
+            self.kernels.function("lm_topk_softcap_f32_split_cuda"),
+            self.kernels.config(
+                "lm_topk_softcap_f32_split_cuda",
+                [TOPK_SPLITS as u32, m_u32, 1],
+                0,
+            ),
+            &[
+                self.scratch.logits_f32.as_arg(),
+                self.scratch.topk_part_keys.as_arg(),
+                self.scratch.topk_part_nan.as_arg(),
+                (VOCAB_SIZE as i32).into(),
+                (UNPADDED_VOCAB_SIZE as i32).into(),
+                FINAL_LOGIT_SOFTCAP.into(),
+            ],
+        )?;
+        self.stream.launch(
+            self.kernels.function("lm_topk_softcap_f32_merge_cuda"),
+            self.kernels
+                .config("lm_topk_softcap_f32_merge_cuda", [m_u32, 1, 1], 0),
+            &[
+                self.scratch.topk_part_keys.as_arg(),
+                self.scratch.topk_part_nan.as_arg(),
+                self.scratch.topk_out_logits.as_arg(),
+                self.scratch.topk_out_ids.as_arg(),
+                self.scratch.argmax_out.as_arg(),
+                self.scratch.dummy_i32.as_arg(),
+                (TOPK_SPLITS as i32).into(),
+                (UNPADDED_VOCAB_SIZE as i32).into(),
+                0_i32.into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn enqueue_message_gate(
+        &self,
+        m: usize,
+        hidden_arg: KernelArg<'ctx, '_>,
+        message_arg: KernelArg<'ctx, '_>,
+        weights: &MessageGateDeviceWeights<'ctx>,
+        out_arg: KernelArg<'ctx, '_>,
+    ) -> Result<(), ExecutorError> {
+        let m_u32 = m as u32;
+        let m_i32 = m as i32;
+        let h_i32 = HIDDEN_SIZE as i32;
+        if m <= MESSAGE_GATE_FUSED_MAX_M {
+            self.stream.launch(
+                self.kernels.function("message_gate_fused_cuda"),
+                self.kernels
+                    .config("message_gate_fused_cuda", [m_u32, 1, 1], 0),
+                &[
+                    hidden_arg,
+                    message_arg,
+                    weights.down.as_arg(),
+                    weights.forget.as_arg(),
+                    weights.gain.as_arg(),
+                    out_arg,
+                    m_i32.into(),
+                    h_i32.into(),
+                    (GATE_RANK as i32).into(),
+                    RMS_NORM_EPS.into(),
+                ],
+            )?;
+        } else {
+            self.stream.launch(
+                self.kernels.function("dual_rmsnorm_concat_bf16_cuda"),
+                self.kernels
+                    .config("dual_rmsnorm_concat_bf16_cuda", [m_u32, 1, 1], 0),
+                &[
+                    hidden_arg.clone(),
+                    message_arg.clone(),
+                    self.scratch.mg_cat_bf16.as_arg(),
+                    m_i32.into(),
+                    h_i32.into(),
+                    RMS_NORM_EPS.into(),
+                ],
+            )?;
+            self.gemm_bf16(
+                &self.scratch.mg_cat_bf16,
+                &weights.down,
+                &self.scratch.mg_gate_bf16,
+                m,
+                GATE_RANK,
+                2 * HIDDEN_SIZE,
+            )?;
+            self.blas.gemm_bf16_to_f32(
+                &self.stream,
+                &self.scratch.cublas_workspace,
+                &self.scratch.mg_gate_bf16,
+                &weights.forget,
+                &self.scratch.mg_forget_f32,
+                m_u32,
+                HIDDEN_SIZE as u32,
+                GATE_RANK as u32,
+            )?;
+            self.blas.gemm_bf16_to_f32(
+                &self.stream,
+                &self.scratch.cublas_workspace,
+                &self.scratch.mg_gate_bf16,
+                &weights.gain,
+                &self.scratch.mg_gain_f32,
+                m_u32,
+                HIDDEN_SIZE as u32,
+                GATE_RANK as u32,
+            )?;
+            self.stream.launch(
+                self.kernels.function("message_gate_apply_cuda"),
+                self.kernels.config(
+                    "message_gate_apply_cuda",
+                    [m_u32, (HIDDEN_SIZE as u32).div_ceil(256), 1],
+                    0,
+                ),
+                &[
+                    hidden_arg,
+                    message_arg,
+                    self.scratch.mg_forget_f32.as_arg(),
+                    self.scratch.mg_gain_f32.as_arg(),
+                    out_arg,
+                    m_i32.into(),
+                    h_i32.into(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_marlin_moe(
+        &self,
+        experts: &LayerExperts<'ctx>,
+        is_w13: bool,
+        input: &DeviceBuffer<'ctx, u16>,
+        output: &DeviceBuffer<'ctx, u16>,
+        prob_m: u32,
+        prob_n: u32,
+        prob_k: u32,
+        top_k: u32,
+        mul_topk_weights: i32,
+    ) -> Result<(), ExecutorError> {
+        let (selected, weight_arg, scales_arg, global_arg) = match experts {
+            LayerExperts::Nvfp4 {
+                w13_weight,
+                w13_scale,
+                w13_global,
+                w2_weight,
+                w2_scale,
+                w2_global,
+            } => {
+                let launch = self.kernels.select_nvfp4(prob_m, prob_n, prob_k, top_k)?;
+                if is_w13 {
+                    (
+                        launch,
+                        w13_weight.as_arg(),
+                        w13_scale.as_arg(),
+                        w13_global.as_arg(),
+                    )
+                } else {
+                    (
+                        launch,
+                        w2_weight.as_arg(),
+                        w2_scale.as_arg(),
+                        w2_global.as_arg(),
+                    )
+                }
+            }
+            LayerExperts::Mxfp8 {
+                w13_weight,
+                w13_scale,
+                w2_weight,
+                w2_scale,
+            } => {
+                let launch = self.kernels.select_mxfp8(prob_m, prob_n, prob_k, top_k)?;
+                if is_w13 {
+                    (
+                        launch,
+                        w13_weight.as_arg(),
+                        w13_scale.as_arg(),
+                        self.scratch.dummy_f32.as_arg(),
+                    )
+                } else {
+                    (
+                        launch,
+                        w2_weight.as_arg(),
+                        w2_scale.as_arg(),
+                        self.scratch.dummy_f32.as_arg(),
+                    )
+                }
+            }
+        };
+
+        let config = LaunchConfig::new(
+            [selected.grid, 1, 1],
+            [selected.spec.num_warps * 32, 1, 1],
+            selected.shared_memory,
+        );
+        self.stream.launch(
+            selected.function,
+            config,
+            &[
+                input.as_arg(),
+                weight_arg,
+                output.as_arg(),
+                self.scratch.marlin_c_tmp.as_arg(),
+                self.scratch.dummy_bf16.as_arg(),
+                self.scratch.dummy_f32.as_arg(),
+                scales_arg,
+                global_arg,
+                self.scratch.dummy_u8.as_arg(),
+                self.scratch.sorted_token_ids.as_arg(),
+                self.scratch.expert_ids.as_arg(),
+                self.scratch.total_tokens_post_pad.as_arg(),
+                self.scratch.topk_weights.as_arg(),
+                (top_k as i32).into(),
+                mul_topk_weights.into(),
+                (prob_m as i32).into(),
+                (prob_n as i32).into(),
+                (prob_k as i32).into(),
+                self.scratch.marlin_locks.as_arg(),
+                0_i32.into(),
+                0_i32.into(),
+                1_i32.into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn gemm_bf16(
+        &self,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, u16>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), ExecutorError> {
+        self.blas.gemm_bf16(
+            &self.stream,
+            &self.scratch.cublas_workspace,
+            x,
+            w,
+            y,
+            m as u32,
+            n as u32,
+            k as u32,
+        )?;
+        Ok(())
+    }
+
+    fn validate_live_request(&self, request: Inkling2Request) -> Result<usize, ExecutorError> {
+        let idx = usize::from(request.slot);
+        let Some(slot) = self.slots.get(idx) else {
+            return Err(ExecutorError::InvalidRequest);
+        };
+        if !slot.in_use || request.generation == 0 || slot.generation != request.generation {
+            return Err(ExecutorError::InvalidRequest);
+        }
+        Ok(idx)
+    }
+
+    fn zero_slot_sconv_states(&self, slot_idx: usize) -> Result<(), ExecutorError> {
+        let kv_elems = SCONV_STATE_LEN * KV_DIM;
+        let h_elems = SCONV_STATE_LEN * HIDDEN_SIZE;
+        for visit_sconv in &self.pools.sconv {
+            self.stream.copy_device_range(
+                &self.pools.sconv_zero_src,
+                0,
+                &visit_sconv.k_state,
+                slot_idx * kv_elems,
+                kv_elems,
+            )?;
+            self.stream.copy_device_range(
+                &self.pools.sconv_zero_src,
+                0,
+                &visit_sconv.v_state,
+                slot_idx * kv_elems,
+                kv_elems,
+            )?;
+            self.stream.copy_device_range(
+                &self.pools.sconv_zero_src,
+                0,
+                &visit_sconv.attn_state,
+                slot_idx * h_elems,
+                h_elems,
+            )?;
+            self.stream.copy_device_range(
+                &self.pools.sconv_zero_src,
+                0,
+                &visit_sconv.mlp_state,
+                slot_idx * h_elems,
+                h_elems,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Saves the `len - 1` SWA-1024 ring rows that speculative draft tokens `1..len` will
+    /// overwrite, so `commit(accepted)` can restore rejected ring entries in O(1).
+    fn backup_swa_draft_rows(
+        &self,
+        slot_idx: usize,
+        start_pos: usize,
+        len: usize,
+    ) -> Result<(), ExecutorError> {
+        let draft_count = len - 1;
+        let first_ring = (start_pos + 1) % SLIDING_WINDOW;
+        let first_chunk = draft_count.min(SLIDING_WINDOW - first_ring);
+        let second_chunk = draft_count - first_chunk;
+        let swa_slot_base = slot_idx * SLIDING_WINDOW * KV_DIM;
+        let bak_slot_base = slot_idx * MAX_SPEC_TOKENS * KV_DIM;
+
+        for (kv, bak) in self.pools.swa_kv.iter().zip(&self.pools.swa_rollback_kv) {
+            self.stream.copy_device_range(
+                &kv.k,
+                swa_slot_base + first_ring * KV_DIM,
+                &bak.k,
+                bak_slot_base,
+                first_chunk * KV_DIM,
+            )?;
+            self.stream.copy_device_range(
+                &kv.v,
+                swa_slot_base + first_ring * KV_DIM,
+                &bak.v,
+                bak_slot_base,
+                first_chunk * KV_DIM,
+            )?;
+            if second_chunk > 0 {
+                self.stream.copy_device_range(
+                    &kv.k,
+                    swa_slot_base,
+                    &bak.k,
+                    bak_slot_base + first_chunk * KV_DIM,
+                    second_chunk * KV_DIM,
+                )?;
+                self.stream.copy_device_range(
+                    &kv.v,
+                    swa_slot_base,
+                    &bak.v,
+                    bak_slot_base + first_chunk * KV_DIM,
+                    second_chunk * KV_DIM,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores the rejected SWA-1024 ring rows `t in keep..verify_len` from backup.
+    fn restore_swa_rejected_rows(
+        &self,
+        slot_idx: usize,
+        pre_verify_pos: i64,
+        keep: usize,
+        verify_len: usize,
+    ) -> Result<(), ExecutorError> {
+        let start_pos = (pre_verify_pos + 1) as usize;
+        let rejected = verify_len - keep;
+        let bak_row_offset = keep - 1;
+        let first_ring = (start_pos + keep) % SLIDING_WINDOW;
+        let first_chunk = rejected.min(SLIDING_WINDOW - first_ring);
+        let second_chunk = rejected - first_chunk;
+        let swa_slot_base = slot_idx * SLIDING_WINDOW * KV_DIM;
+        let bak_slot_base = slot_idx * MAX_SPEC_TOKENS * KV_DIM;
+
+        for (kv, bak) in self.pools.swa_kv.iter().zip(&self.pools.swa_rollback_kv) {
+            self.stream.copy_device_range(
+                &bak.k,
+                bak_slot_base + bak_row_offset * KV_DIM,
+                &kv.k,
+                swa_slot_base + first_ring * KV_DIM,
+                first_chunk * KV_DIM,
+            )?;
+            self.stream.copy_device_range(
+                &bak.v,
+                bak_slot_base + bak_row_offset * KV_DIM,
+                &kv.v,
+                swa_slot_base + first_ring * KV_DIM,
+                first_chunk * KV_DIM,
+            )?;
+            if second_chunk > 0 {
+                self.stream.copy_device_range(
+                    &bak.k,
+                    bak_slot_base + (bak_row_offset + first_chunk) * KV_DIM,
+                    &kv.k,
+                    swa_slot_base,
+                    second_chunk * KV_DIM,
+                )?;
+                self.stream.copy_device_range(
+                    &bak.v,
+                    bak_slot_base + (bak_row_offset + first_chunk) * KV_DIM,
+                    &kv.v,
+                    swa_slot_base,
+                    second_chunk * KV_DIM,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Package validation, weight loading, and NVFP4 / MXFP8 startup preprocessing
+// ---------------------------------------------------------------------------
+
+fn validate_package_shape(package: &ValidatedPackage<'_>) -> Result<(), ExecutorError> {
+    let manifest = package.manifest();
+    match manifest.shape {
+        ExecutionShape::Inkling2Loop(shape)
+            if shape.first_layer == 0
+                && shape.last_layer == (NUM_LAYERS - 1) as u32
+                && shape.num_visits == NUM_VISITS as u32 =>
+        {
+            Ok(())
+        }
+        other => Err(ExecutorError::InvalidPackage(format!(
+            "Inkling2Executor requires shape inkling2_loop 0..23 visits 48, got {other:?}"
+        ))),
+    }
+}
+
+fn resolve_host_tensors(
+    package: &ValidatedPackage<'_>,
+    options: &Inkling2ExecutorOptions,
+) -> Result<Option<Arc<HostTensors>>, ExecutorError> {
+    if let Some(host) = &options.host_tensors {
+        return Ok(Some(Arc::clone(host)));
+    }
+    let manifest = package.manifest();
+    if manifest.host_tensors.is_empty() && manifest.device_tensors.is_empty() {
+        return Ok(None);
+    }
+    let directory = options.host_dir.as_ref().ok_or_else(|| {
+        ExecutorError::InvalidPackage(
+            "package references external checkpoint weights; set Inkling2ExecutorOptions::host_dir or host_tensors".to_owned(),
+        )
+    })?;
+    let host =
+        HostTensors::open_with_device(&manifest.host_tensors, &manifest.device_tensors, directory)
+            .map_err(|err| ExecutorError::InvalidPackage(err.to_string()))?;
+    Ok(Some(Arc::new(host)))
+}
+
+struct ChunkUploader<'ctx> {
+    stage_u8: PinnedBuffer<'ctx, u8>,
+    stage_u16: PinnedBuffer<'ctx, u16>,
+    stage_f32: PinnedBuffer<'ctx, f32>,
+    zero_u8_4m: PinnedBuffer<'ctx, u8>,
+    zero_u16_4m: PinnedBuffer<'ctx, u16>,
+    zero_f32_4m: PinnedBuffer<'ctx, f32>,
+    zero_u8_64k: PinnedBuffer<'ctx, u8>,
+    zero_u16_64k: PinnedBuffer<'ctx, u16>,
+    zero_f32_64k: PinnedBuffer<'ctx, f32>,
+    zero_u8_256: PinnedBuffer<'ctx, u8>,
+    zero_u16_256: PinnedBuffer<'ctx, u16>,
+    zero_f32_256: PinnedBuffer<'ctx, f32>,
+}
+
+trait UploadElement: crate::cuda::Element + Sized {
+    fn stage_buf<'a, 'ctx>(
+        uploader: &'a mut ChunkUploader<'ctx>,
+    ) -> &'a mut PinnedBuffer<'ctx, Self>;
+    fn zero_4m<'a, 'ctx>(uploader: &'a ChunkUploader<'ctx>) -> &'a PinnedBuffer<'ctx, Self>;
+    fn zero_64k<'a, 'ctx>(uploader: &'a ChunkUploader<'ctx>) -> &'a PinnedBuffer<'ctx, Self>;
+    fn zero_256<'a, 'ctx>(uploader: &'a ChunkUploader<'ctx>) -> &'a PinnedBuffer<'ctx, Self>;
+}
+
+impl UploadElement for u8 {
+    fn stage_buf<'a, 'ctx>(
+        uploader: &'a mut ChunkUploader<'ctx>,
+    ) -> &'a mut PinnedBuffer<'ctx, u8> {
+        &mut uploader.stage_u8
+    }
+    fn zero_4m<'a, 'ctx>(uploader: &'a ChunkUploader<'ctx>) -> &'a PinnedBuffer<'ctx, u8> {
+        &uploader.zero_u8_4m
+    }
+    fn zero_64k<'a, 'ctx>(uploader: &'a ChunkUploader<'ctx>) -> &'a PinnedBuffer<'ctx, u8> {
+        &uploader.zero_u8_64k
+    }
+    fn zero_256<'a, 'ctx>(uploader: &'a ChunkUploader<'ctx>) -> &'a PinnedBuffer<'ctx, u8> {
+        &uploader.zero_u8_256
+    }
+}
+
+impl UploadElement for u16 {
+    fn stage_buf<'a, 'ctx>(
+        uploader: &'a mut ChunkUploader<'ctx>,
+    ) -> &'a mut PinnedBuffer<'ctx, u16> {
+        &mut uploader.stage_u16
+    }
+    fn zero_4m<'a, 'ctx>(uploader: &'a ChunkUploader<'ctx>) -> &'a PinnedBuffer<'ctx, u16> {
+        &uploader.zero_u16_4m
+    }
+    fn zero_64k<'a, 'ctx>(uploader: &'a ChunkUploader<'ctx>) -> &'a PinnedBuffer<'ctx, u16> {
+        &uploader.zero_u16_64k
+    }
+    fn zero_256<'a, 'ctx>(uploader: &'a ChunkUploader<'ctx>) -> &'a PinnedBuffer<'ctx, u16> {
+        &uploader.zero_u16_256
+    }
+}
+
+impl UploadElement for f32 {
+    fn stage_buf<'a, 'ctx>(
+        uploader: &'a mut ChunkUploader<'ctx>,
+    ) -> &'a mut PinnedBuffer<'ctx, f32> {
+        &mut uploader.stage_f32
+    }
+    fn zero_4m<'a, 'ctx>(uploader: &'a ChunkUploader<'ctx>) -> &'a PinnedBuffer<'ctx, f32> {
+        &uploader.zero_f32_4m
+    }
+    fn zero_64k<'a, 'ctx>(uploader: &'a ChunkUploader<'ctx>) -> &'a PinnedBuffer<'ctx, f32> {
+        &uploader.zero_f32_64k
+    }
+    fn zero_256<'a, 'ctx>(uploader: &'a ChunkUploader<'ctx>) -> &'a PinnedBuffer<'ctx, f32> {
+        &uploader.zero_f32_256
+    }
+}
+
+impl<'ctx> ChunkUploader<'ctx> {
+    fn new(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
+        const CHUNK_64K: usize = 64 << 10;
+        const CHUNK_256: usize = 256;
+        Ok(Self {
+            stage_u8: ctx.allocate_pinned::<u8>(UPLOAD_CHUNK_BYTES)?,
+            stage_u16: ctx.allocate_pinned::<u16>(UPLOAD_CHUNK_BYTES / 2)?,
+            stage_f32: ctx.allocate_pinned::<f32>(UPLOAD_CHUNK_BYTES / 4)?,
+            zero_u8_4m: ctx.allocate_pinned::<u8>(UPLOAD_CHUNK_BYTES)?,
+            zero_u16_4m: ctx.allocate_pinned::<u16>(UPLOAD_CHUNK_BYTES / 2)?,
+            zero_f32_4m: ctx.allocate_pinned::<f32>(UPLOAD_CHUNK_BYTES / 4)?,
+            zero_u8_64k: ctx.allocate_pinned::<u8>(CHUNK_64K)?,
+            zero_u16_64k: ctx.allocate_pinned::<u16>(CHUNK_64K / 2)?,
+            zero_f32_64k: ctx.allocate_pinned::<f32>(CHUNK_64K / 4)?,
+            zero_u8_256: ctx.allocate_pinned::<u8>(CHUNK_256)?,
+            zero_u16_256: ctx.allocate_pinned::<u16>(CHUNK_256 / 2)?,
+            zero_f32_256: ctx.allocate_pinned::<f32>(CHUNK_256 / 4)?,
+        })
+    }
+
+    fn upload_bytes_into<T: UploadElement>(
+        &mut self,
+        stream: &Stream<'ctx>,
+        bytes: &[u8],
+        dst: &DeviceBuffer<'ctx, T>,
+        dst_elem_offset: usize,
+    ) -> Result<(), ExecutorError> {
+        let width = std::mem::size_of::<T>();
+        debug_assert!(bytes.len().is_multiple_of(width));
+        if dst_elem_offset == 0
+            && bytes.len() == dst.byte_len()
+            && bytes.len() <= UPLOAD_CHUNK_BYTES
+        {
+            self.stage_u8.as_mut_slice()?[..bytes.len()].copy_from_slice(bytes);
+            stream.copy_from_host_bytes_async(&self.stage_u8, 0, dst)?;
+            stream.record_event()?.synchronize()?;
+            return Ok(());
+        }
+        let mut byte_pos = 0_usize;
+        let mut elem_pos = dst_elem_offset;
+        let chunk_max = (UPLOAD_CHUNK_BYTES / width) * width;
+        while byte_pos < bytes.len() {
+            let take = (bytes.len() - byte_pos).min(chunk_max);
+            let slice = &bytes[byte_pos..byte_pos + take];
+            if take == chunk_max {
+                // Full-chunk fast path: zero extra pinned allocation.
+                let stage = T::stage_buf(self);
+                stage.as_mut_bytes()?.copy_from_slice(slice);
+                stream.copy_from_host_range_async(stage, dst, elem_pos)?;
+            } else {
+                let elems = take / width;
+                let mut typed = stream.allocate_pinned::<T>(elems)?;
+                typed.as_mut_bytes()?.copy_from_slice(slice);
+                stream.copy_from_host_range_async(&typed, dst, elem_pos)?;
+            }
+            stream.record_event()?.synchronize()?;
+            byte_pos += take;
+            elem_pos += take / width;
+        }
+        Ok(())
+    }
+
+    fn upload_zeros_into<T: UploadElement>(
+        &mut self,
+        stream: &Stream<'ctx>,
+        zero_bytes: usize,
+        dst: &DeviceBuffer<'ctx, T>,
+        dst_elem_offset: usize,
+    ) -> Result<(), ExecutorError> {
+        let width = std::mem::size_of::<T>();
+        debug_assert!(zero_bytes.is_multiple_of(width));
+        let mut rem = zero_bytes;
+        let mut elem_pos = dst_elem_offset;
+        while rem > 0 {
+            let step_bytes = if rem >= UPLOAD_CHUNK_BYTES {
+                stream.copy_from_host_range_async(T::zero_4m(self), dst, elem_pos)?;
+                UPLOAD_CHUNK_BYTES
+            } else if rem >= (64 << 10) {
+                stream.copy_from_host_range_async(T::zero_64k(self), dst, elem_pos)?;
+                64 << 10
+            } else if rem >= 256 {
+                stream.copy_from_host_range_async(T::zero_256(self), dst, elem_pos)?;
+                256
+            } else {
+                let elems = rem / width;
+                let typed = stream.allocate_pinned::<T>(elems)?;
+                stream.copy_from_host_range_async(&typed, dst, elem_pos)?;
+                rem
+            };
+            stream.record_event()?.synchronize()?;
+            rem -= step_bytes;
+            elem_pos += step_bytes / width;
+        }
+        Ok(())
+    }
+}
+
+fn check_tensor_meta(
+    name: &str,
+    actual_dtype: DType,
+    actual_shape: &[std::num::NonZeroU64],
+    actual_layout: Layout,
+    expected_dtype: DType,
+    expected_shape: &[u64],
+    expected_layout: Layout,
+) -> Result<(), ExecutorError> {
+    let shape_matches = actual_shape.len() == expected_shape.len()
+        && actual_shape
+            .iter()
+            .zip(expected_shape)
+            .all(|(a, &b)| a.get() == b);
+    if actual_dtype != expected_dtype || !shape_matches || actual_layout != expected_layout {
+        return Err(ExecutorError::InvalidPackage(format!(
+            "{name}: expected ({expected_dtype:?}, {expected_shape:?}, {expected_layout:?}), got ({actual_dtype:?}, {:?}, {actual_layout:?})",
+            actual_shape.iter().map(|d| d.get()).collect::<Vec<_>>()
+        )));
+    }
+    Ok(())
+}
+
+fn verify_and_read_range(
+    tensor_name: &str,
+    range: &crate::execution_package::DeviceRangeDescriptor,
+    source: &DeviceRangeSource<'_>,
+) -> Result<Vec<u8>, ExecutorError> {
+    let mut buf = vec![0_u8; source.byte_length];
+    source
+        .file
+        .read_exact_at(&mut buf, source.offset)
+        .map_err(|err| ExecutorError::Io {
+            path: source.path.to_path_buf(),
+            source: err,
+        })?;
+    if sha256(&buf) != range.sha256 {
+        return Err(ExecutorError::Package(PackageError::HashMismatch(
+            tensor_name.to_owned(),
+        )));
+    }
+    drop_device_range_page_cache(source);
+    Ok(buf)
+}
+
+fn read_device_tensor_slice(
+    desc: &DeviceTensorDescriptor,
+    sources: &[DeviceRangeSource<'_>],
+    mut byte_offset: u64,
+    dst: &mut [u8],
+) -> Result<(), ExecutorError> {
+    let mut dst_pos = 0_usize;
+    let mut cursor = 0_u64;
+    for src in sources {
+        let len = src.byte_length as u64;
+        let end = cursor + len;
+        if byte_offset < end {
+            let local_off = byte_offset - cursor;
+            let avail = (end - byte_offset) as usize;
+            let take = (dst.len() - dst_pos).min(avail);
+            src.file
+                .read_exact_at(&mut dst[dst_pos..dst_pos + take], src.offset + local_off)
+                .map_err(|err| ExecutorError::Io {
+                    path: src.path.to_path_buf(),
+                    source: err,
+                })?;
+            dst_pos += take;
+            byte_offset += take as u64;
+            if dst_pos == dst.len() {
+                return Ok(());
+            }
+        }
+        cursor = end;
+    }
+    if dst_pos < dst.len() {
+        let remaining = dst.len() - dst_pos;
+        let zero_end = cursor + desc.zero_tail_bytes;
+        if byte_offset + (remaining as u64) > zero_end {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "{}: out-of-bounds host slice read",
+                desc.name
+            )));
+        }
+        dst[dst_pos..].fill(0);
+    }
+    Ok(())
+}
+
+struct TensorLoader<'a, 'ctx> {
+    ctx: &'ctx Context,
+    stream: &'a Stream<'ctx>,
+    package: &'a ValidatedPackage<'a>,
+    host_tensors: Option<&'a Arc<HostTensors>>,
+    uploader: ChunkUploader<'ctx>,
+}
+
+impl<'a, 'ctx> TensorLoader<'a, 'ctx> {
+    fn load_device<T: UploadElement>(
+        &mut self,
+        name: &str,
+        expected_dtype: DType,
+        expected_shape: &[u64],
+        expected_layout: Layout,
+    ) -> Result<DeviceBuffer<'ctx, T>, ExecutorError> {
+        let expected_elems: usize = expected_shape
+            .iter()
+            .try_fold(1_usize, |acc, &d| acc.checked_mul(d as usize))
+            .ok_or_else(|| ExecutorError::InvalidPackage(format!("{name}: shape overflow")))?;
+        debug_assert_eq!(
+            std::mem::size_of::<T>(),
+            expected_dtype.byte_width() as usize
+        );
+
+        if let Some((desc, bytes)) = self.package.tensor(name) {
+            check_tensor_meta(
+                name,
+                desc.dtype,
+                &desc.shape,
+                desc.layout,
+                expected_dtype,
+                expected_shape,
+                expected_layout,
+            )?;
+            let device = self.ctx.allocate::<T>(expected_elems)?;
+            self.uploader
+                .upload_bytes_into(self.stream, bytes, &device, 0)?;
+            return Ok(device);
+        }
+
+        if let Some(host) = self.host_tensors
+            && let Some((desc, sources)) = host.device(name)
+        {
+            check_tensor_meta(
+                name,
+                desc.dtype,
+                &desc.shape,
+                desc.layout,
+                expected_dtype,
+                expected_shape,
+                expected_layout,
+            )?;
+            let device = self.ctx.allocate::<T>(expected_elems)?;
+            let width = std::mem::size_of::<T>();
+            let mut elem_cursor = 0_usize;
+            for (range, source) in desc.ranges.iter().zip(&sources) {
+                let bytes = verify_and_read_range(name, range, source)?;
+                self.uploader
+                    .upload_bytes_into(self.stream, &bytes, &device, elem_cursor)?;
+                elem_cursor += bytes.len() / width;
+            }
+            if desc.zero_tail_bytes > 0 {
+                self.uploader.upload_zeros_into(
+                    self.stream,
+                    desc.zero_tail_bytes as usize,
+                    &device,
+                    elem_cursor,
+                )?;
+            }
+            return Ok(device);
+        }
+
+        Err(ExecutorError::MissingTensor(name.to_owned()))
+    }
+
+    fn load_host_f32(&self, name: &str, expected_shape: &[u64]) -> Result<Vec<f32>, ExecutorError> {
+        let expected_elems: usize = expected_shape
+            .iter()
+            .try_fold(1_usize, |acc, &d| acc.checked_mul(d as usize))
+            .ok_or_else(|| ExecutorError::InvalidPackage(format!("{name}: shape overflow")))?;
+
+        let raw_bytes: Vec<u8> = if let Some((desc, bytes)) = self.package.tensor(name) {
+            check_tensor_meta(
+                name,
+                desc.dtype,
+                &desc.shape,
+                desc.layout,
+                DType::F32,
+                expected_shape,
+                Layout::RowMajor,
+            )?;
+            bytes.to_vec()
+        } else if let Some(host) = self.host_tensors
+            && let Some((desc, sources)) = host.device(name)
+        {
+            check_tensor_meta(
+                name,
+                desc.dtype,
+                &desc.shape,
+                desc.layout,
+                DType::F32,
+                expected_shape,
+                Layout::RowMajor,
+            )?;
+            let mut out = Vec::with_capacity(expected_elems * 4);
+            for (range, source) in desc.ranges.iter().zip(&sources) {
+                out.extend_from_slice(&verify_and_read_range(name, range, source)?);
+            }
+            out.resize(out.len() + desc.zero_tail_bytes as usize, 0);
+            out
+        } else {
+            return Err(ExecutorError::MissingTensor(name.to_owned()));
+        };
+
+        let mut floats = Vec::with_capacity(expected_elems);
+        for chunk in raw_bytes.chunks_exact(4) {
+            floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(floats)
+    }
+
+    fn load_embed_source(&self) -> Result<EmbedSource, ExecutorError> {
+        const NAME: &str = "model.llm.embed.weight";
+        const SHAPE: [u64; 2] = [VOCAB_SIZE as u64, HIDDEN_SIZE as u64];
+        if let Some((desc, bytes)) = self.package.tensor(NAME) {
+            check_tensor_meta(
+                NAME,
+                desc.dtype,
+                &desc.shape,
+                desc.layout,
+                DType::Bf16,
+                &SHAPE,
+                Layout::RowMajor,
+            )?;
+            let mut data = Vec::with_capacity(VOCAB_SIZE * HIDDEN_SIZE);
+            for chunk in bytes.chunks_exact(2) {
+                data.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            return Ok(EmbedSource::Inline(data));
+        }
+        if let Some(host) = self.host_tensors
+            && let Some((desc, sources)) = host.device(NAME)
+        {
+            check_tensor_meta(
+                NAME,
+                desc.dtype,
+                &desc.shape,
+                desc.layout,
+                DType::Bf16,
+                &SHAPE,
+                Layout::RowMajor,
+            )?;
+            // Hash-verify every backing checkpoint range before trusting `embed.weight`.
+            for (range, source) in desc.ranges.iter().zip(&sources) {
+                let _ = verify_and_read_range(NAME, range, source)?;
+            }
+            return Ok(EmbedSource::DeviceRanges {
+                host_tensors: Arc::clone(host),
+                name: NAME.to_owned(),
+            });
+        }
+        Err(ExecutorError::MissingTensor(NAME.to_owned()))
+    }
+}
+
+fn load_and_preprocess_weights<'ctx>(
+    ctx: &'ctx Context,
+    stream: &Stream<'ctx>,
+    kernels: &Inkling2Kernels<'ctx>,
+    scale_max: &DeviceBuffer<'ctx, u32>,
+    package: &ValidatedPackage<'_>,
+    host_tensors: Option<&Arc<HostTensors>>,
+) -> Result<ModelWeights<'ctx>, ExecutorError> {
+    let mut loader = TensorLoader {
+        ctx,
+        stream,
+        package,
+        host_tensors,
+        uploader: ChunkUploader::new(ctx)?,
+    };
+
+    let embed = loader.load_embed_source()?;
+    let embed_norm = loader.load_device::<u16>(
+        "model.llm.embed_norm.weight",
+        DType::Bf16,
+        &[HIDDEN_SIZE as u64],
+        Layout::RowMajor,
+    )?;
+    let norm = loader.load_device::<u16>(
+        "model.llm.norm.weight",
+        DType::Bf16,
+        &[HIDDEN_SIZE as u64],
+        Layout::RowMajor,
+    )?;
+    let unembed = loader.load_device::<u16>(
+        "model.llm.unembed.weight",
+        DType::Bf16,
+        &[VOCAB_SIZE as u64, HIDDEN_SIZE as u64],
+        Layout::RowMajor,
+    )?;
+    let output_query = loader.load_device::<f32>(
+        "model.llm.attn_res.output_query",
+        DType::F32,
+        &[HIDDEN_SIZE as u64],
+        Layout::RowMajor,
+    )?;
+
+    // Pack cross-pass queries into `[CORE_LEN, 4, HIDDEN_SIZE]` = `[attn, k, v, mlp]`,
+    // matching `tools/reference_inkling2.py:1690-1692`.
+    let q_cp = loader.load_host_f32(
+        "model.llm.middle_cycle_cross_pass_queries",
+        &[(2 * CORE_LEN) as u64, HIDDEN_SIZE as u64],
+    )?;
+    let kv_cp = loader.load_host_f32(
+        "model.llm.middle_cycle_cross_pass_kv_queries",
+        &[(2 * CORE_LEN) as u64, HIDDEN_SIZE as u64],
+    )?;
+    let mut packed_mq = Vec::with_capacity(CORE_LEN * 4 * HIDDEN_SIZE);
+    for rel_l in 0..CORE_LEN {
+        let q_row = &q_cp[(2 * rel_l) * HIDDEN_SIZE..(2 * rel_l + 1) * HIDDEN_SIZE];
+        let mlp_row = &q_cp[(2 * rel_l + 1) * HIDDEN_SIZE..(2 * rel_l + 2) * HIDDEN_SIZE];
+        let k_row = &kv_cp[(2 * rel_l) * HIDDEN_SIZE..(2 * rel_l + 1) * HIDDEN_SIZE];
+        let v_row = &kv_cp[(2 * rel_l + 1) * HIDDEN_SIZE..(2 * rel_l + 2) * HIDDEN_SIZE];
+        packed_mq.extend_from_slice(q_row);
+        packed_mq.extend_from_slice(k_row);
+        packed_mq.extend_from_slice(v_row);
+        packed_mq.extend_from_slice(mlp_row);
+    }
+    let message_queries = ctx.allocate::<f32>(packed_mq.len())?;
+    let mut mq_bytes = Vec::with_capacity(packed_mq.len() * 4);
+    for v in &packed_mq {
+        mq_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    loader
+        .uploader
+        .upload_bytes_into(stream, &mq_bytes, &message_queries, 0)?;
+
+    let mut layers = Vec::with_capacity(NUM_LAYERS);
+    for layer_idx in 0..NUM_LAYERS {
+        let p = format!("model.llm.layers.{layer_idx}");
+        let is_global = is_global_layer(layer_idx);
+
+        let attn_query = if layer_idx > 0 {
+            let q_name = format!("model.llm.attn_res.attn_queries.{}", layer_idx - 1);
+            let q_shape: &[u64] = if is_global {
+                &[3, HIDDEN_SIZE as u64]
+            } else {
+                &[HIDDEN_SIZE as u64]
+            };
+            Some(loader.load_device::<f32>(&q_name, DType::F32, q_shape, Layout::RowMajor)?)
+        } else {
+            None
+        };
+        let mlp_query = loader.load_device::<f32>(
+            &format!("model.llm.attn_res.mlp_queries.{layer_idx}"),
+            DType::F32,
+            &[HIDDEN_SIZE as u64],
+            Layout::RowMajor,
+        )?;
+
+        let norm_and_sconv = if is_global {
+            LayerNormAndSconv::Global {
+                q_norm: loader.load_device(
+                    &format!("{p}.q_input_norm.weight"),
+                    DType::Bf16,
+                    &[HIDDEN_SIZE as u64],
+                    Layout::RowMajor,
+                )?,
+                k_norm: loader.load_device(
+                    &format!("{p}.k_input_norm.weight"),
+                    DType::Bf16,
+                    &[HIDDEN_SIZE as u64],
+                    Layout::RowMajor,
+                )?,
+                v_norm: loader.load_device(
+                    &format!("{p}.v_input_norm.weight"),
+                    DType::Bf16,
+                    &[HIDDEN_SIZE as u64],
+                    Layout::RowMajor,
+                )?,
+                k_static_w: loader.load_device(
+                    &format!("{p}.attn.k_sconv.static_w"),
+                    DType::Bf16,
+                    &[SCONV_K as u64, KV_DIM as u64],
+                    Layout::RowMajor,
+                )?,
+                k_weight_proj: loader.load_device(
+                    &format!("{p}.attn.k_sconv.weight_proj"),
+                    DType::Bf16,
+                    &[(KV_HEADS * SCONV_K) as u64, HIDDEN_SIZE as u64],
+                    Layout::RowMajor,
+                )?,
+                v_static_w: loader.load_device(
+                    &format!("{p}.attn.v_sconv.static_w"),
+                    DType::Bf16,
+                    &[SCONV_K as u64, KV_DIM as u64],
+                    Layout::RowMajor,
+                )?,
+                v_weight_proj: loader.load_device(
+                    &format!("{p}.attn.v_sconv.weight_proj"),
+                    DType::Bf16,
+                    &[(KV_HEADS * SCONV_K) as u64, HIDDEN_SIZE as u64],
+                    Layout::RowMajor,
+                )?,
+            }
+        } else {
+            LayerNormAndSconv::Swa {
+                attn_norm: loader.load_device(
+                    &format!("{p}.attn_norm.weight"),
+                    DType::Bf16,
+                    &[HIDDEN_SIZE as u64],
+                    Layout::RowMajor,
+                )?,
+                k_sconv: loader.load_device(
+                    &format!("{p}.attn.k_sconv.weight"),
+                    DType::Bf16,
+                    &[KV_DIM as u64, 1, SCONV_K as u64],
+                    Layout::RowMajor,
+                )?,
+                v_sconv: loader.load_device(
+                    &format!("{p}.attn.v_sconv.weight"),
+                    DType::Bf16,
+                    &[KV_DIM as u64, 1, SCONV_K as u64],
+                    Layout::RowMajor,
+                )?,
+            }
+        };
+
+        let wq_du = loader.load_device(
+            &format!("{p}.attn.wq_du.weight"),
+            DType::Bf16,
+            &[Q_DIM as u64, HIDDEN_SIZE as u64],
+            Layout::RowMajor,
+        )?;
+        let wk_dv = loader.load_device(
+            &format!("{p}.attn.wk_dv.weight"),
+            DType::Bf16,
+            &[KV_DIM as u64, HIDDEN_SIZE as u64],
+            Layout::RowMajor,
+        )?;
+        let wv_dv = loader.load_device(
+            &format!("{p}.attn.wv_dv.weight"),
+            DType::Bf16,
+            &[KV_DIM as u64, HIDDEN_SIZE as u64],
+            Layout::RowMajor,
+        )?;
+        let wr_du = loader.load_device(
+            &format!("{p}.attn.wr_du.weight"),
+            DType::Bf16,
+            &[R_DIM as u64, HIDDEN_SIZE as u64],
+            Layout::RowMajor,
+        )?;
+        let wo_ud = loader.load_device(
+            &format!("{p}.attn.wo_ud.weight"),
+            DType::Bf16,
+            &[HIDDEN_SIZE as u64, Q_DIM as u64],
+            Layout::RowMajor,
+        )?;
+        let gate_attn = loader.load_device(
+            &format!("{p}.attn.gate_attn.weight"),
+            DType::Bf16,
+            &[Q_DIM as u64, HIDDEN_SIZE as u64],
+            Layout::RowMajor,
+        )?;
+        let sink_proj = loader.load_device(
+            &format!("{p}.attn.attn_sink_proj.weight"),
+            DType::Bf16,
+            &[HEADS as u64, HIDDEN_SIZE as u64],
+            Layout::RowMajor,
+        )?;
+        let q_scale = loader.load_device(
+            &format!("{p}.attn.q_l2_clip.scale"),
+            DType::Bf16,
+            &[HEADS as u64, HEAD_DIM as u64],
+            Layout::RowMajor,
+        )?;
+        let rel_scale = loader.load_device(
+            &format!("{p}.attn.rel_l2_clip.scale"),
+            DType::Bf16,
+            &[HEADS as u64, D_REL as u64],
+            Layout::RowMajor,
+        )?;
+        let rel_proj = loader.load_device(
+            &format!("{p}.attn.rel_logits_proj.proj"),
+            DType::Bf16,
+            &[D_REL as u64, REL_EXTENT as u64],
+            Layout::RowMajor,
+        )?;
+        let attn_sconv = loader.load_device(
+            &format!("{p}.attn_sconv.weight"),
+            DType::Bf16,
+            &[HIDDEN_SIZE as u64, 1, SCONV_K as u64],
+            Layout::RowMajor,
+        )?;
+        let mlp_norm = loader.load_device(
+            &format!("{p}.mlp_norm.weight"),
+            DType::Bf16,
+            &[HIDDEN_SIZE as u64],
+            Layout::RowMajor,
+        )?;
+        let mlp_sconv = loader.load_device(
+            &format!("{p}.mlp_sconv.weight"),
+            DType::Bf16,
+            &[HIDDEN_SIZE as u64, 1, SCONV_K as u64],
+            Layout::RowMajor,
+        )?;
+        let gate_weight = loader.load_device(
+            &format!("{p}.mlp.gate.weight"),
+            DType::Bf16,
+            &[NUM_EXPERTS as u64, HIDDEN_SIZE as u64],
+            Layout::RowMajor,
+        )?;
+        let gate_bias = loader.load_device(
+            &format!("{p}.mlp.gate.bias"),
+            DType::F32,
+            &[NUM_EXPERTS as u64],
+            Layout::RowMajor,
+        )?;
+
+        let controllers = if is_core_layer(layer_idx) {
+            let mut branches = Vec::with_capacity(4);
+            for branch in ["attn", "k", "v", "mlp"] {
+                branches.push(MessageGateDeviceWeights {
+                    down: loader.load_device(
+                        &format!("{p}.controllers.{branch}.down_weight"),
+                        DType::Bf16,
+                        &[GATE_RANK as u64, (2 * HIDDEN_SIZE) as u64],
+                        Layout::RowMajor,
+                    )?,
+                    forget: loader.load_device(
+                        &format!("{p}.controllers.{branch}.forget_weight"),
+                        DType::Bf16,
+                        &[HIDDEN_SIZE as u64, GATE_RANK as u64],
+                        Layout::RowMajor,
+                    )?,
+                    gain: loader.load_device(
+                        &format!("{p}.controllers.{branch}.gain_weight"),
+                        DType::Bf16,
+                        &[HIDDEN_SIZE as u64, GATE_RANK as u64],
+                        Layout::RowMajor,
+                    )?,
+                });
+            }
+            Some(branches.try_into().ok().expect("4 controller branches"))
+        } else {
+            None
+        };
+
+        let experts = if layer_idx < NVFP4_LAYER_COUNT {
+            let (w13_weight, w13_scale, w13_global) = preprocess_nvfp4_projection(
+                ctx,
+                stream,
+                kernels,
+                scale_max,
+                &mut loader,
+                &format!("{p}.mlp.experts.w13"),
+                W13_OUT,
+                HIDDEN_SIZE,
+            )?;
+            let (w2_weight, w2_scale, w2_global) = preprocess_nvfp4_projection(
+                ctx,
+                stream,
+                kernels,
+                scale_max,
+                &mut loader,
+                &format!("{p}.mlp.experts.w2"),
+                HIDDEN_SIZE,
+                INTERMEDIATE_SIZE,
+            )?;
+            LayerExperts::Nvfp4 {
+                w13_weight,
+                w13_scale,
+                w13_global,
+                w2_weight,
+                w2_scale,
+                w2_global,
+            }
+        } else {
+            let (w13_weight, w13_scale) = preprocess_mxfp8_projection(
+                ctx,
+                stream,
+                kernels,
+                &mut loader,
+                &format!("{p}.mlp.experts.w13"),
+                W13_OUT,
+                HIDDEN_SIZE,
+            )?;
+            let (w2_weight, w2_scale) = preprocess_mxfp8_projection(
+                ctx,
+                stream,
+                kernels,
+                &mut loader,
+                &format!("{p}.mlp.experts.w2"),
+                HIDDEN_SIZE,
+                INTERMEDIATE_SIZE,
+            )?;
+            LayerExperts::Mxfp8 {
+                w13_weight,
+                w13_scale,
+                w2_weight,
+                w2_scale,
+            }
+        };
+
+        layers.push(LayerWeights {
+            attn_query,
+            mlp_query,
+            norm_and_sconv,
+            wq_du,
+            wk_dv,
+            wv_dv,
+            wr_du,
+            wo_ud,
+            gate_attn,
+            sink_proj,
+            q_scale,
+            rel_scale,
+            rel_proj,
+            attn_sconv,
+            mlp_norm,
+            mlp_sconv,
+            gate_weight,
+            gate_bias,
+            controllers,
+            experts,
+        });
+    }
+
+    Ok(ModelWeights {
+        embed,
+        embed_norm,
+        norm,
+        unembed,
+        output_query,
+        message_queries,
+        layers,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preprocess_nvfp4_projection<'ctx>(
+    ctx: &'ctx Context,
+    stream: &Stream<'ctx>,
+    kernels: &Inkling2Kernels<'ctx>,
+    scale_max: &DeviceBuffer<'ctx, u32>,
+    loader: &mut TensorLoader<'_, 'ctx>,
+    prefix: &str,
+    size_n: usize,
+    size_k: usize,
+) -> Result<
+    (
+        DeviceBuffer<'ctx, u8>,
+        DeviceBuffer<'ctx, u8>,
+        DeviceBuffer<'ctx, f32>,
+    ),
+    ExecutorError,
+> {
+    let groups = size_k / 16;
+    let raw_weight = loader.load_device::<u8>(
+        &format!("{prefix}_weight"),
+        DType::U8,
+        &[NUM_EXPERTS as u64, size_n as u64, (size_k / 2) as u64],
+        Layout::ModeloptNvfp4WeightV1,
+    )?;
+    let raw_scales = loader.load_device::<u8>(
+        &format!("{prefix}_weight_scale"),
+        DType::Fp8E4m3,
+        &[NUM_EXPERTS as u64, size_n as u64, groups as u64],
+        Layout::ModeloptNvfp4BlockScaleV1,
+    )?;
+    let raw_globals = loader.load_device::<f32>(
+        &format!("{prefix}_weight_scale_2"),
+        DType::F32,
+        &[NUM_EXPERTS as u64],
+        Layout::ModeloptNvfp4GlobalScaleV1,
+    )?;
+
+    let weight_out = ctx.allocate::<u8>(raw_weight.len())?;
+    let scales_out = ctx.allocate::<u8>(raw_scales.len())?;
+    let globals_out = ctx.allocate::<f32>(NUM_EXPERTS)?;
+    let weight_words = size_n * size_k / 8;
+
+    stream.launch(
+        kernels.function("marlin_repack_nvfp4"),
+        LaunchConfig::new(
+            [kernels.sms() as u32, NUM_EXPERTS as u32, 1],
+            [256, 1, 1],
+            REPACK_NVFP4_SHARED_BYTES,
+        ),
+        &[
+            raw_weight.as_arg(),
+            weight_out.as_arg(),
+            (size_k as i32).into(),
+            (size_n as i32).into(),
+            (weight_words as i32).into(),
+            (weight_words as i32).into(),
+        ],
+    )?;
+    stream.launch(
+        kernels.function("marlin_zero_i32"),
+        LaunchConfig::one_dimensional(1, 256),
+        &[scale_max.as_arg(), 1_i32.into()],
+    )?;
+    stream.launch(
+        kernels.function("marlin_nvfp4_scale_reduce"),
+        LaunchConfig::one_dimensional(raw_scales.len().div_ceil(256) as u32, 256),
+        &[
+            raw_scales.as_arg(),
+            scale_max.as_arg(),
+            (raw_scales.len() as i32).into(),
+        ],
+    )?;
+    stream.launch(
+        kernels.function("marlin_nvfp4_process_scales"),
+        LaunchConfig::new(
+            [
+                (groups * size_n).div_ceil(256) as u32,
+                NUM_EXPERTS as u32,
+                1,
+            ],
+            [256, 1, 1],
+            0,
+        ),
+        &[
+            raw_scales.as_arg(),
+            scales_out.as_arg(),
+            scale_max.as_arg(),
+            (groups as i32).into(),
+            (size_n as i32).into(),
+        ],
+    )?;
+    // Inkling-2-Mini has `global_stride = 1` for BOTH `w13` and `w2` (`shape = [128]`).
+    stream.launch(
+        kernels.function("marlin_nvfp4_process_global_scales"),
+        LaunchConfig::one_dimensional(1, 256),
+        &[
+            raw_globals.as_arg(),
+            globals_out.as_arg(),
+            scale_max.as_arg(),
+            (NUM_EXPERTS as i32).into(),
+            1_i32.into(),
+        ],
+    )?;
+    // Synchronize before dropping raw buffers so peak VRAM only adds one projection at a time.
+    stream.synchronize()?;
+    drop(raw_weight);
+    drop(raw_scales);
+    drop(raw_globals);
+    Ok((weight_out, scales_out, globals_out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preprocess_mxfp8_projection<'ctx>(
+    ctx: &'ctx Context,
+    stream: &Stream<'ctx>,
+    kernels: &Inkling2Kernels<'ctx>,
+    loader: &mut TensorLoader<'_, 'ctx>,
+    prefix: &str,
+    size_n: usize,
+    size_k: usize,
+) -> Result<(DeviceBuffer<'ctx, u8>, DeviceBuffer<'ctx, u8>), ExecutorError> {
+    let groups = size_k / 32;
+    let raw_weight = loader.load_device::<u8>(
+        &format!("{prefix}_weight"),
+        DType::Fp8E4m3,
+        &[NUM_EXPERTS as u64, size_n as u64, size_k as u64],
+        Layout::Mxfp8E4m3WeightV1,
+    )?;
+    let raw_scales = loader.load_device::<u8>(
+        &format!("{prefix}_weight_scale"),
+        DType::U8,
+        &[NUM_EXPERTS as u64, size_n as u64, groups as u64],
+        Layout::Mxfp8Ue8m0ScaleV1,
+    )?;
+
+    let weight_out = ctx.allocate::<u8>(raw_weight.len())?;
+    let scales_out = ctx.allocate::<u8>(raw_scales.len())?;
+    let weight_words = size_n * size_k / 4;
+
+    stream.launch(
+        kernels.function("marlin_repack_mxfp8"),
+        LaunchConfig::new(
+            [kernels.sms() as u32, NUM_EXPERTS as u32, 1],
+            [256, 1, 1],
+            REPACK_MXFP8_SHARED_BYTES,
+        ),
+        &[
+            raw_weight.as_arg(),
+            weight_out.as_arg(),
+            (size_k as i32).into(),
+            (size_n as i32).into(),
+            (weight_words as i32).into(),
+            (weight_words as i32).into(),
+        ],
+    )?;
+    stream.launch(
+        kernels.function("marlin_mxfp8_process_scales"),
+        LaunchConfig::new(
+            [
+                (groups * size_n).div_ceil(256) as u32,
+                NUM_EXPERTS as u32,
+                1,
+            ],
+            [256, 1, 1],
+            0,
+        ),
+        &[
+            raw_scales.as_arg(),
+            scales_out.as_arg(),
+            (groups as i32).into(),
+            (size_n as i32).into(),
+        ],
+    )?;
+    stream.synchronize()?;
+    drop(raw_weight);
+    drop(raw_scales);
+    Ok((weight_out, scales_out))
+}
+
+fn allocate_state_pools<'ctx>(
+    ctx: &'ctx Context,
+    stream: &Stream<'ctx>,
+    options: &Inkling2ExecutorOptions,
+) -> Result<StatePools<'ctx>, ExecutorError> {
+    let max_slots = options.max_slots;
+    let swa_elems = max_slots * SLIDING_WINDOW * KV_DIM;
+    let swa_rollback_elems = max_slots * MAX_SPEC_TOKENS * KV_DIM;
+    let global_elems = max_slots * options.max_context * KV_DIM;
+
+    let mut swa_kv = Vec::with_capacity(NUM_SWA_VISITS);
+    let mut swa_rollback_kv = Vec::with_capacity(NUM_SWA_VISITS);
+    let mut global_kv = Vec::with_capacity(NUM_GLOBAL_VISITS);
+    let mut visit_kv_map = [VisitKvKind::Swa(0); NUM_VISITS];
+
+    for (visit_idx, &layer_idx) in LAYER_SCHEDULE.iter().enumerate() {
+        if is_global_layer(layer_idx) {
+            let idx = global_kv.len();
+            global_kv.push(KvPair {
+                k: ctx.allocate(global_elems)?,
+                v: ctx.allocate(global_elems)?,
+            });
+            visit_kv_map[visit_idx] = VisitKvKind::Global(idx);
+        } else {
+            let idx = swa_kv.len();
+            swa_kv.push(KvPair {
+                k: ctx.allocate(swa_elems)?,
+                v: ctx.allocate(swa_elems)?,
+            });
+            swa_rollback_kv.push(KvPair {
+                k: ctx.allocate(swa_rollback_elems)?,
+                v: ctx.allocate(swa_rollback_elems)?,
+            });
+            visit_kv_map[visit_idx] = VisitKvKind::Swa(idx);
+        }
+    }
+    debug_assert_eq!(swa_kv.len(), NUM_SWA_VISITS);
+    debug_assert_eq!(global_kv.len(), NUM_GLOBAL_VISITS);
+
+    let mut sconv = Vec::with_capacity(NUM_VISITS);
+    for _ in 0..NUM_VISITS {
+        sconv.push(VisitSconvPools {
+            k_state: ctx.allocate(max_slots * SCONV_STATE_LEN * KV_DIM)?,
+            v_state: ctx.allocate(max_slots * SCONV_STATE_LEN * KV_DIM)?,
+            attn_state: ctx.allocate(max_slots * SCONV_STATE_LEN * HIDDEN_SIZE)?,
+            mlp_state: ctx.allocate(max_slots * SCONV_STATE_LEN * HIDDEN_SIZE)?,
+            k_window: ctx.allocate(max_slots * SCONV_WINDOW_STRIDE * KV_DIM)?,
+            v_window: ctx.allocate(max_slots * SCONV_WINDOW_STRIDE * KV_DIM)?,
+            attn_window: ctx.allocate(max_slots * SCONV_WINDOW_STRIDE * HIDDEN_SIZE)?,
+            mlp_window: ctx.allocate(max_slots * SCONV_WINDOW_STRIDE * HIDDEN_SIZE)?,
+        });
+    }
+
+    let sconv_zero_host = ctx.allocate_pinned::<f32>(SCONV_STATE_LEN * HIDDEN_SIZE)?;
+    let sconv_zero_src = ctx.allocate::<f32>(SCONV_STATE_LEN * HIDDEN_SIZE)?;
+    stream.copy_from_host(&sconv_zero_host, &sconv_zero_src)?;
+
+    Ok(StatePools {
+        swa_kv,
+        swa_rollback_kv,
+        global_kv,
+        visit_kv_map,
+        sconv,
+        sconv_zero_src,
+    })
+}
+
+fn allocate_scratch<'ctx>(
+    ctx: &'ctx Context,
+    stream: &Stream<'ctx>,
+    kernels: &Inkling2Kernels<'ctx>,
+    options: &Inkling2ExecutorOptions,
+) -> Result<StepScratch<'ctx>, ExecutorError> {
+    let m = options.max_step_tokens;
+    let max_slots = options.max_slots;
+    let sms = kernels.sms();
+
+    let marlin_locks = ctx.allocate::<i32>(sms as usize * 4)?;
+    let marlin_scale_max = ctx.allocate::<u32>(1)?;
+    stream.launch(
+        kernels.function("marlin_zero_i32"),
+        LaunchConfig::one_dimensional(marlin_locks.len().div_ceil(256) as u32, 256),
+        &[marlin_locks.as_arg(), (marlin_locks.len() as i32).into()],
+    )?;
+    stream.launch(
+        kernels.function("marlin_zero_i32"),
+        LaunchConfig::one_dimensional(1, 256),
+        &[marlin_scale_max.as_arg(), 1_i32.into()],
+    )?;
+
+    let const_zeros_host = ctx.allocate_pinned::<f32>(m * HIDDEN_SIZE)?;
+    let mut const_twenty_host = ctx.allocate_pinned::<f32>(m * HIDDEN_SIZE)?;
+    const_twenty_host.as_mut_slice()?.fill(20.0_f32);
+    let const_zeros_f32 = ctx.allocate::<f32>(m * HIDDEN_SIZE)?;
+    let const_twenty_f32 = ctx.allocate::<f32>(m * HIDDEN_SIZE)?;
+    stream.copy_from_host_async(&const_zeros_host, &const_zeros_f32)?;
+    stream.copy_from_host_async(&const_twenty_host, &const_twenty_f32)?;
+    stream.synchronize()?;
+
+    let dspark_taps_bf16 = if options.capture_dspark_taps {
+        Some(ctx.allocate::<u16>(m * 4 * HIDDEN_SIZE)?)
+    } else {
+        None
+    };
+
+    Ok(StepScratch {
+        cublas_workspace: ctx.allocate(CUBLAS_WORKSPACE_BYTES)?,
+        marlin_locks,
+        marlin_c_tmp: ctx.allocate(marlin_c_tmp_elements(sms, m))?,
+        marlin_scale_max,
+
+        const_zeros_f32,
+        const_twenty_f32,
+        dspark_taps_bf16,
+
+        input_embed_bf16: ctx.allocate(m * HIDDEN_SIZE)?,
+        x_bf16: ctx.allocate(m * HIDDEN_SIZE)?,
+        x_f32: ctx.allocate(m * HIDDEN_SIZE)?,
+        residual_f32: ctx.allocate(m * HIDDEN_SIZE)?,
+        blocks_f32: ctx.allocate(MAX_ATTN_RES_BLOCKS * m * HIDDEN_SIZE)?,
+        pre_loop_x_f32: ctx.allocate(m * HIDDEN_SIZE)?,
+        prev_blocks_f32: ctx.allocate(m * HIDDEN_SIZE)?,
+        prev_partial_f32: ctx.allocate(m * HIDDEN_SIZE)?,
+        attn_res_out_f32: ctx.allocate(3 * m * HIDDEN_SIZE)?,
+        msg_out_f32: ctx.allocate(4 * m * HIDDEN_SIZE)?,
+        mg_parts_f32: ctx.allocate(3 * m * HIDDEN_SIZE)?,
+        mg_cat_bf16: ctx.allocate(m * 2 * HIDDEN_SIZE)?,
+        mg_gate_bf16: ctx.allocate(m * GATE_RANK)?,
+        mg_forget_f32: ctx.allocate(m * HIDDEN_SIZE)?,
+        mg_gain_f32: ctx.allocate(m * HIDDEN_SIZE)?,
+
+        norm_q_bf16: ctx.allocate(m * HIDDEN_SIZE)?,
+        norm_k_bf16: ctx.allocate(m * HIDDEN_SIZE)?,
+        norm_v_bf16: ctx.allocate(m * HIDDEN_SIZE)?,
+        q_proj_bf16: ctx.allocate(m * Q_DIM)?,
+        q_ready_bf16: ctx.allocate(m * Q_DIM)?,
+        k_proj_bf16: ctx.allocate(m * KV_DIM)?,
+        k_sconv_bf16: ctx.allocate(m * KV_DIM)?,
+        v_proj_bf16: ctx.allocate(m * KV_DIM)?,
+        v_sconv_bf16: ctx.allocate(m * KV_DIM)?,
+        k_dyn_bf16: ctx.allocate(m * KV_HEADS * SCONV_K)?,
+        v_dyn_bf16: ctx.allocate(m * KV_HEADS * SCONV_K)?,
+        r_proj_bf16: ctx.allocate(m * R_DIM)?,
+        r_ready_bf16: ctx.allocate(m * R_DIM)?,
+        sink_bf16: ctx.allocate(m * HEADS)?,
+        gate_attn_bf16: ctx.allocate(m * Q_DIM)?,
+        attn_out_bf16: ctx.allocate(m * Q_DIM)?,
+        global_partial_o: ctx.allocate(m * GLOBAL_ATTN_MAX_SPLITS * HEADS * HEAD_DIM)?,
+        global_partial_m: ctx.allocate(m * GLOBAL_ATTN_MAX_SPLITS * HEADS)?,
+        global_partial_l: ctx.allocate(m * GLOBAL_ATTN_MAX_SPLITS * HEADS)?,
+        o_proj_bf16: ctx.allocate(m * HIDDEN_SIZE)?,
+        attn_sconv_bf16: ctx.allocate(m * HIDDEN_SIZE)?,
+        attn_sconv_f32: ctx.allocate(m * HIDDEN_SIZE)?,
+
+        mlp_hidden_f32: ctx.allocate(m * HIDDEN_SIZE)?,
+        mlp_gated_f32: ctx.allocate(m * HIDDEN_SIZE)?,
+        mlp_in_bf16: ctx.allocate(m * HIDDEN_SIZE)?,
+        router_logits_bf16: ctx.allocate(m * NUM_EXPERTS)?,
+        topk_ids: ctx.allocate(m * TOP_K)?,
+        topk_weights: ctx.allocate(m * TOP_K)?,
+        sorted_token_ids: ctx.allocate(max_tokens_padded_for(m))?,
+        expert_ids: ctx.allocate(max_m_blocks_for(m))?,
+        total_tokens_post_pad: ctx.allocate(1)?,
+        moe_gate_up_bf16: ctx.allocate(m * TOP_K * W13_OUT)?,
+        moe_act_bf16: ctx.allocate(m * TOP_K * INTERMEDIATE_SIZE)?,
+        moe_partial_bf16: ctx.allocate(m * TOP_K * HIDDEN_SIZE)?,
+        moe_reduced_bf16: ctx.allocate(m * HIDDEN_SIZE)?,
+        mlp_sconv_bf16: ctx.allocate(m * HIDDEN_SIZE)?,
+        mlp_sconv_f32: ctx.allocate(m * HIDDEN_SIZE)?,
+
+        final_pre_norm_f32: ctx.allocate(m * HIDDEN_SIZE)?,
+        final_normed_bf16: ctx.allocate(m * HIDDEN_SIZE)?,
+        logits_f32: ctx.allocate(m * VOCAB_SIZE)?,
+        topk_part_keys: ctx.allocate(m * TOPK_SPLITS * TOPK_CANDIDATES)?,
+        topk_part_nan: ctx.allocate(m * TOPK_SPLITS)?,
+        topk_out_logits: ctx.allocate(m * TOPK_CANDIDATES)?,
+        topk_out_ids: ctx.allocate(m * TOPK_CANDIDATES)?,
+        argmax_out: ctx.allocate(m)?,
+
+        slot_ids_dev: ctx.allocate(m)?,
+        positions_dev: ctx.allocate(m)?,
+        req_slot_ids_dev: ctx.allocate(max_slots)?,
+        seq_starts_dev: ctx.allocate(max_slots + 1)?,
+        commit_slot_ids_dev: ctx.allocate(max_slots)?,
+        commit_accepted_dev: ctx.allocate(max_slots)?,
+
+        input_embed_host: ctx.allocate_pinned(m * HIDDEN_SIZE)?,
+        slot_ids_host: ctx.allocate_pinned(m)?,
+        positions_host: ctx.allocate_pinned(m)?,
+        req_slot_ids_host: ctx.allocate_pinned(max_slots)?,
+        seq_starts_host: ctx.allocate_pinned(max_slots + 1)?,
+        commit_slot_ids_host: ctx.allocate_pinned(max_slots)?,
+        commit_accepted_host: ctx.allocate_pinned(max_slots)?,
+        topk_logits_host: ctx.allocate_pinned(m * TOPK_CANDIDATES)?,
+        topk_ids_host: ctx.allocate_pinned(m * TOPK_CANDIDATES)?,
+        argmax_host: ctx.allocate_pinned(m)?,
+
+        dummy_u8: ctx.allocate(1)?,
+        dummy_bf16: ctx.allocate(1)?,
+        dummy_f32: ctx.allocate(1)?,
+        dummy_i32: ctx.allocate(1)?,
+    })
+}
+
+/// P23 startup-only cuBLASLt autotuning across all fixed Inkling-2-Mini dense shapes.
+fn run_startup_cublaslt_autotune<'ctx>(
+    blas: &mut Blas<'ctx>,
+    stream: &Stream<'ctx>,
+    weights: &ModelWeights<'ctx>,
+    scratch: &StepScratch<'ctx>,
+    options: &Inkling2ExecutorOptions,
+) -> Result<(), ExecutorError> {
+    let mut ms: Vec<u32> = STARTUP_AUTOTUNE_MS
+        .iter()
+        .copied()
+        .filter(|&m| (m as usize) <= options.max_step_tokens)
+        .collect();
+    let max_m = options.max_step_tokens as u32;
+    if !ms.contains(&max_m) {
+        ms.push(max_m);
+    }
+
+    let l0 = &weights.layers[0];
+    let global_layer = &weights.layers[5];
+    let LayerNormAndSconv::Global { k_weight_proj, .. } = &global_layer.norm_and_sconv else {
+        unreachable!("layer 5 is global");
+    };
+    let core_ctrl = &weights.layers[CORE_START]
+        .controllers
+        .as_ref()
+        .expect("core layer 6 has controllers")[0];
+
+    for m in ms {
+        // BF16 -> BF16 dense shapes
+        let bf16_cases: [(
+            &DeviceBuffer<'ctx, u16>,
+            &DeviceBuffer<'ctx, u16>,
+            &DeviceBuffer<'ctx, u16>,
+            u32,
+            u32,
+        ); 7] = [
+            (
+                &scratch.norm_q_bf16,
+                &l0.wq_du,
+                &scratch.q_proj_bf16,
+                Q_DIM as u32,
+                HIDDEN_SIZE as u32,
+            ),
+            (
+                &scratch.norm_q_bf16,
+                &l0.wk_dv,
+                &scratch.k_proj_bf16,
+                KV_DIM as u32,
+                HIDDEN_SIZE as u32,
+            ),
+            (
+                &scratch.norm_q_bf16,
+                &l0.wr_du,
+                &scratch.r_proj_bf16,
+                R_DIM as u32,
+                HIDDEN_SIZE as u32,
+            ),
+            (
+                &scratch.norm_q_bf16,
+                &l0.sink_proj,
+                &scratch.sink_bf16,
+                HEADS as u32,
+                HIDDEN_SIZE as u32,
+            ),
+            (
+                &scratch.norm_q_bf16,
+                k_weight_proj,
+                &scratch.k_dyn_bf16,
+                (KV_HEADS * SCONV_K) as u32,
+                HIDDEN_SIZE as u32,
+            ),
+            (
+                &scratch.mlp_in_bf16,
+                &l0.gate_weight,
+                &scratch.router_logits_bf16,
+                NUM_EXPERTS as u32,
+                HIDDEN_SIZE as u32,
+            ),
+            (
+                &scratch.attn_out_bf16,
+                &l0.wo_ud,
+                &scratch.o_proj_bf16,
+                HIDDEN_SIZE as u32,
+                Q_DIM as u32,
+            ),
+        ];
+        for (x, w, y, n, k) in bf16_cases {
+            if !blas.has_plan(m, n, k) {
+                blas.autotune_shape(stream, &scratch.cublas_workspace, x, w, y, m, n, k)?;
+            }
+        }
+        if (m as usize) > MESSAGE_GATE_FUSED_MAX_M {
+            if !blas.has_plan(m, GATE_RANK as u32, (2 * HIDDEN_SIZE) as u32) {
+                blas.autotune_shape(
+                    stream,
+                    &scratch.cublas_workspace,
+                    &scratch.mg_cat_bf16,
+                    &core_ctrl.down,
+                    &scratch.mg_gate_bf16,
+                    m,
+                    GATE_RANK as u32,
+                    (2 * HIDDEN_SIZE) as u32,
+                )?;
+            }
+            blas.autotune_shape_f32(
+                stream,
+                &scratch.cublas_workspace,
+                &scratch.mg_gate_bf16,
+                &core_ctrl.forget,
+                &scratch.mg_forget_f32,
+                m,
+                HIDDEN_SIZE as u32,
+                GATE_RANK as u32,
+            )?;
+        }
+        // Unembed (BF16 x BF16 -> FP32)
+        blas.autotune_shape_f32(
+            stream,
+            &scratch.cublas_workspace,
+            &scratch.final_normed_bf16,
+            &weights.unembed,
+            &scratch.logits_f32,
+            m,
+            VOCAB_SIZE as u32,
+            HIDDEN_SIZE as u32,
+        )?;
+    }
+    Ok(())
+}

@@ -211,6 +211,7 @@ pub struct Blas<'ctx> {
     library: Rc<CublasLt>,
     handle: Handle,
     plans: RefCell<HashMap<[u32; 3], Plan>>,
+    plans_f32: RefCell<HashMap<[u32; 3], Plan>>,
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
 }
 
@@ -228,6 +229,7 @@ impl<'ctx> Blas<'ctx> {
             library,
             handle,
             plans: RefCell::new(HashMap::new()),
+            plans_f32: RefCell::new(HashMap::new()),
             brand: PhantomData,
         })
     }
@@ -247,10 +249,10 @@ impl<'ctx> Blas<'ctx> {
         self.plans.borrow().len()
     }
 
-    fn validate_buffers(
+    fn validate_buffers<Y: super::Element>(
         x: &DeviceBuffer<'ctx, u16>,
         w: &DeviceBuffer<'ctx, u16>,
-        y: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, Y>,
         m: u32,
         n: u32,
         k: u32,
@@ -258,23 +260,189 @@ impl<'ctx> Blas<'ctx> {
         if m == 0 || n == 0 || k == 0 {
             return Err(CudaError::InvalidLaunch("GEMM dimensions must be nonzero"));
         }
-        for (what, buffer, rows, cols) in [
-            ("GEMM input", x, m, k),
-            ("GEMM weight", w, n, k),
-            ("GEMM output", y, m, n),
-        ] {
+        let check = |what: &'static str, len: usize, rows: u32, cols: u32| -> Result<()> {
             let needed = (rows as usize)
                 .checked_mul(cols as usize)
                 .ok_or(CudaError::SizeOverflow(what))?;
-            if buffer.len() < needed {
+            if len < needed {
                 return Err(CudaError::InvalidLength {
                     what,
                     expected: needed,
-                    actual: buffer.len(),
+                    actual: len,
                 });
             }
+            Ok(())
+        };
+        check("GEMM input", x.len(), m, k)?;
+        check("GEMM weight", w.len(), n, k)?;
+        check("GEMM output", y.len(), m, n)?;
+        Ok(())
+    }
+
+    /// Pre-populates the cached BF16-output plan for `(m, n, k)` outside stream capture.
+    pub fn preplan_bf16(&self, workspace_limit: usize, m: u32, n: u32, k: u32) -> Result<()> {
+        self.context.make_current()?;
+        if m == 0 || n == 0 || k == 0 {
+            return Err(CudaError::InvalidLaunch("GEMM dimensions must be nonzero"));
+        }
+        let key = [m, n, k];
+        if !self.plans.borrow().contains_key(&key) {
+            let plan = self.library.plan(self.handle, m, n, k, workspace_limit)?;
+            self.plans.borrow_mut().insert(key, plan);
         }
         Ok(())
+    }
+
+    /// Pre-populates the cached FP32-output plan for `(m, n, k)` outside stream capture.
+    pub fn preplan_bf16_to_f32(
+        &self,
+        workspace_limit: usize,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<()> {
+        self.context.make_current()?;
+        if m == 0 || n == 0 || k == 0 {
+            return Err(CudaError::InvalidLaunch("GEMM dimensions must be nonzero"));
+        }
+        let key = [m, n, k];
+        if !self.plans_f32.borrow().contains_key(&key) {
+            let plan = self
+                .library
+                .plan_f32(self.handle, m, n, k, workspace_limit)?;
+            self.plans_f32.borrow_mut().insert(key, plan);
+        }
+        Ok(())
+    }
+
+    /// Enqueues row-major mixed-precision `y_f32[m,n] = x_bf16[m,k] * w_bf16[n,k]^T` on `stream`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16_to_f32(
+        &self,
+        stream: &Stream<'ctx>,
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, f32>,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<()> {
+        self.context.make_current()?;
+        Self::validate_buffers(x, w, y, m, n, k)?;
+        let key = [m, n, k];
+        if !self.plans_f32.borrow().contains_key(&key) {
+            let plan = self
+                .library
+                .plan_f32(self.handle, m, n, k, workspace.byte_len())?;
+            self.plans_f32.borrow_mut().insert(key, plan);
+        }
+        let plans = self.plans_f32.borrow();
+        let plan = &plans[&key];
+        if plan.workspace_bytes > workspace.byte_len() {
+            return Err(CudaError::InvalidLength {
+                what: "cuBLASLt workspace",
+                expected: plan.workspace_bytes,
+                actual: workspace.byte_len(),
+            });
+        }
+        self.library.matmul(
+            self.handle,
+            plan,
+            w.allocation.pointer.get(),
+            x.allocation.pointer.get(),
+            y.allocation.pointer.get(),
+            workspace.allocation.pointer.get(),
+            workspace.byte_len(),
+            stream.inner.handle.get(),
+        )?;
+        stream.inner.submit([
+            Resource::Device(Rc::clone(&x.allocation)),
+            Resource::Device(Rc::clone(&w.allocation)),
+            Resource::Device(Rc::clone(&y.allocation)),
+            Resource::Device(Rc::clone(&workspace.allocation)),
+        ]);
+        Ok(())
+    }
+
+    /// Startup-only per-shape autotuning for BF16xBF16 -> FP32 GEMMs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn autotune_shape_f32(
+        &mut self,
+        stream: &Stream<'ctx>,
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, f32>,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<AutotuneRecord> {
+        self.context.make_current()?;
+        Self::validate_buffers(x, w, y, m, n, k)?;
+        let x_ptr = x.allocation.pointer.get();
+        let w_ptr = w.allocation.pointer.get();
+        let y_ptr = y.allocation.pointer.get();
+        if y_ptr == x_ptr || y_ptr == w_ptr {
+            return Err(CudaError::InvalidLaunch(
+                "cuBLASLt startup autotuning requires non-aliased output buffer",
+            ));
+        }
+        if stream.capture_status()? != CaptureStatus::None {
+            return Err(CudaError::InvalidLaunch(
+                "cuBLASLt startup autotuning cannot run during CUDA stream capture",
+            ));
+        }
+
+        let huge = n >= STARTUP_AUTOTUNE_HUGE_N;
+        let (max_candidates, warmup, iters) = if huge {
+            (
+                STARTUP_AUTOTUNE_HUGE_MAX_CANDIDATES,
+                STARTUP_AUTOTUNE_HUGE_WARMUP,
+                STARTUP_AUTOTUNE_HUGE_ITERS,
+            )
+        } else {
+            (
+                STARTUP_AUTOTUNE_MAX_CANDIDATES,
+                STARTUP_AUTOTUNE_WARMUP,
+                STARTUP_AUTOTUNE_ITERS,
+            )
+        };
+        let (mut plan, candidates) = self.library.plan_candidates_f32(
+            self.handle,
+            m,
+            n,
+            k,
+            workspace.byte_len(),
+            max_candidates,
+        )?;
+        let benchmarked = self.benchmark_candidates(
+            stream,
+            &plan,
+            &candidates,
+            workspace,
+            x,
+            w,
+            y,
+            m,
+            n,
+            k,
+            warmup,
+            iters,
+        );
+        match benchmarked {
+            Ok((winner, record)) => {
+                plan.set_candidate(winner);
+                if let Some(previous) = self.plans_f32.get_mut().insert([m, n, k], plan) {
+                    let _ = self.library.destroy_plan(&previous);
+                }
+                Ok(record)
+            }
+            Err(error) => {
+                let _ = self.library.destroy_plan(&plan);
+                Err(error)
+            }
+        }
     }
 
     /// Enqueues row-major `y[m,n] = x[m,k] * w[n,k]^T` on `stream`. Descriptors and the selected
@@ -537,7 +705,7 @@ impl<'ctx> Blas<'ctx> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn benchmark_candidates(
+    fn benchmark_candidates<Y: super::Element>(
         &self,
         stream: &Stream<'ctx>,
         plan: &Plan,
@@ -545,7 +713,7 @@ impl<'ctx> Blas<'ctx> {
         workspace: &DeviceBuffer<'ctx, u8>,
         x: &DeviceBuffer<'ctx, u16>,
         w: &DeviceBuffer<'ctx, u16>,
-        y: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, Y>,
         m: u32,
         n: u32,
         k: u32,
@@ -700,6 +868,9 @@ impl Drop for Blas<'_> {
             return;
         }
         for plan in self.plans.get_mut().values() {
+            let _ = self.library.destroy_plan(plan);
+        }
+        for plan in self.plans_f32.get_mut().values() {
             let _ = self.library.destroy_plan(plan);
         }
         let _ = self.library.destroy(self.handle);
