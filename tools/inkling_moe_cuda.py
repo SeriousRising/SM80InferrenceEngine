@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""Build the raw-CUDA SM80 Inkling-2-Mini MXFP8 Marlin MoE + support kernels without a GPU."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE_DIR = ROOT / "kernels" / "inkling_moe_cuda"
+MARLIN_INCLUDE_DIR = ROOT / "kernels" / "marlin_moe"
+
+MXFP8_GROUP_SIZE = 32
+MXFP8_GROUP_BLOCKS = 2
+MXFP8_STAGES = 4
+REPACK_MXFP8_SHARED_BYTES = 8192  # 8 stages * 64 int4s/stage * 16 B
+ALIGN_E128_K8_STATIC_SMEM_BYTES = 8724  # counts[64][32] + offsets[129] + warp_sums[4]
+
+MARLIN_MXFP8_CUBIN = "marlin_mxfp8.cubin"
+REPACK_MXFP8_CUBIN = "repack_mxfp8.cubin"
+INKLING_MOE_CUBIN = "inkling_moe.cubin"
+
+SOURCE_STEMS = ("marlin_mxfp8", "repack_mxfp8", "inkling_moe")
+
+GEMM_ARGUMENTS: list[tuple[str, str]] = [
+    ("A", "*bf16"),
+    ("B", "*u8"),
+    ("C", "*bf16"),
+    ("C_tmp", "*fp32"),
+    ("b_bias", "*bf16"),
+    ("a_scales", "*fp32"),
+    ("scales", "*u8"),
+    ("global_scale", "*fp32"),
+    ("zp", "*u8"),
+    ("sorted_token_ids", "*i32"),
+    ("expert_ids", "*i32"),
+    ("num_tokens_past_padded", "*i32"),
+    ("topk_weights", "*fp32"),
+    ("top_k", "i32"),
+    ("mul_topk_weights", "i32"),
+    ("prob_m", "i32"),
+    ("prob_n", "i32"),
+    ("prob_k", "i32"),
+    ("locks", "*i32"),
+    ("has_bias", "i32"),
+    ("use_atomic_add", "i32"),
+    ("use_fp32_reduce", "i32"),
+]
+
+
+def kernel_cache_size_mxfp8(
+    thread_k: int, thread_n: int, stages: int = MXFP8_STAGES
+) -> int:
+    """Exact SM80 dynamic shared-memory bytes for marlin_template.h with
+    BF16 A, FP8 E4M3 B (pack_factor=4), UE8M0 scales (is_8bit_scale=true,
+    group_size=32), m_block_size_8=true, has_zp=false.
+
+    Breakdown (matching marlin_template.h lines 408-416, 824-844, 885-896):
+      - sh_meta: 8 int4s = 128 B (moe_block_size = 8 -> sh_new = sh + 8)
+      - sh_b: stages * (thread_k * thread_n / 4) * 4 = stages * thread_k * thread_n B
+      - sh_red: 16 * (thread_n + 8) * 2 B; sh_bias: thread_n * 2 B
+      - tmp = max(sh_b, sh_red, min(sh_b, sh_red) + sh_bias)
+      - sh_s: stages * ceil(thread_k / 32) * thread_n * 1 B (is_8bit_scale = true)
+      - sh_a: (stages * 8 + 8) * thread_k * 2 B (covers all stages of 8 active rows
+        plus the 8 predicated-off rows on pipe = stages - 1).
+    """
+    tb_groups = (thread_k + MXFP8_GROUP_SIZE - 1) // MXFP8_GROUP_SIZE
+    sh_meta = 128
+    sh_b = stages * thread_k * thread_n
+    sh_red = 16 * (thread_n + 8) * 2
+    sh_bias = thread_n * 2
+    tmp = max(sh_b, sh_red, min(sh_b, sh_red) + sh_bias)
+    sh_s = stages * tb_groups * thread_n
+    sh_a = (stages * 8 + 8) * thread_k * 2
+    return sh_meta + tmp + sh_s + sh_a
+
+
+# (name, thread_k, thread_n, threads, shared_memory_bytes)
+MXFP8_GEMM_CONFIGS: list[tuple[str, int, int, int, int]] = [
+    (
+        "marlin_mxfp8_m8_k128_n128_t256",
+        128,
+        128,
+        256,
+        kernel_cache_size_mxfp8(128, 128, MXFP8_STAGES),
+    ),
+    (
+        "marlin_mxfp8_m8_k64_n128_t128",
+        64,
+        128,
+        128,
+        kernel_cache_size_mxfp8(64, 128, MXFP8_STAGES),
+    ),
+    (
+        "marlin_mxfp8_m8_k128_n64_t128",
+        128,
+        64,
+        128,
+        kernel_cache_size_mxfp8(128, 64, MXFP8_STAGES),
+    ),
+]
+
+# (name, arguments, warps, shared_bytes, grid, num_stages, constexprs)
+REPACK_CONFIGS: list[
+    tuple[str, list[tuple[str, str]], int, int, str, int, dict[str, int]]
+] = [
+    (
+        "marlin_repack_mxfp8",
+        [
+            ("input", "*u8"),
+            ("output", "*u8"),
+            ("size_k", "i32"),
+            ("size_n", "i32"),
+            ("input_expert_stride", "i32"),
+            ("output_expert_stride", "i32"),
+        ],
+        8,
+        REPACK_MXFP8_SHARED_BYTES,
+        "(1, 1, 1)",
+        8,
+        {"PACK_FACTOR": 4, "TILE_K": 16, "TILE_N": 64, "STAGES": 8},
+    ),
+    (
+        "marlin_mxfp8_process_scales",
+        [
+            ("input", "*u8"),
+            ("output", "*u8"),
+            ("groups", "i32"),
+            ("size_n", "i32"),
+        ],
+        8,
+        0,
+        "(1, 1, 1)",
+        1,
+        {"GROUP_SIZE": 32},
+    ),
+    (
+        "marlin_moe_align8_e128_k8",
+        [
+            ("topk_ids", "*i32"),
+            ("sorted_token_ids", "*i32"),
+            ("expert_ids", "*i32"),
+            ("total_tokens_post_pad", "*i32"),
+            ("tokens", "i32"),
+            ("max_num_tokens_padded", "i32"),
+            ("max_num_m_blocks", "i32"),
+        ],
+        8,
+        0,
+        "(1, 1, 1)",
+        1,
+        {"EXPERTS": 128, "TOPK": 8, "MAX_TOKENS": 256, "MOE_BLOCK_SIZE": 8},
+    ),
+]
+
+# (name, arguments, warps, shared_bytes, grid, num_stages, constexprs)
+INKLING_MOE_CONFIGS: list[
+    tuple[str, list[tuple[str, str]], int, int, str, int, dict[str, int]]
+] = [
+    (
+        "router_sigmoid_top8_bf16_cuda",
+        [
+            ("logits", "*bf16"),
+            ("bias", "*fp32"),
+            ("ids", "*i32"),
+            ("weights", "*fp32"),
+            ("route_scale", "fp32"),
+            ("logits_stride", "i32"),
+            ("tokens", "i32"),
+        ],
+        4,
+        0,
+        "(cdiv(M, 4), 1, 1)",
+        1,
+        {"E": 128, "TOPK": 8, "WARPS_PER_CTA": 4},
+    ),
+    (
+        "router_sigmoid_top8_f32_cuda",
+        [
+            ("logits", "*fp32"),
+            ("bias", "*fp32"),
+            ("ids", "*i32"),
+            ("weights", "*fp32"),
+            ("route_scale", "fp32"),
+            ("logits_stride", "i32"),
+            ("tokens", "i32"),
+        ],
+        4,
+        0,
+        "(cdiv(M, 4), 1, 1)",
+        1,
+        {"E": 128, "TOPK": 8, "WARPS_PER_CTA": 4},
+    ),
+    (
+        "softcapped_swiglu_interleaved_cuda",
+        [
+            ("x", "*bf16"),
+            ("out", "*bf16"),
+            ("rows", "i32"),
+            ("inter", "i32"),
+            ("gate_cap", "fp32"),
+            ("up_cap", "fp32"),
+        ],
+        4,
+        0,
+        "(M, cdiv(N, 256), 1)",
+        1,
+        {"BLOCK_PAIRS": 128, "ELEMS_PER_CTA": 256},
+    ),
+    (
+        "moe_reduce_top8_bf16_cuda",
+        [
+            ("partial", "*bf16"),
+            ("topk_weights", "*fp32"),
+            ("out", "*bf16"),
+            ("tokens", "i32"),
+            ("hidden", "i32"),
+            ("apply_weights", "i32"),
+        ],
+        4,
+        0,
+        "(M, cdiv(N, 256), 1)",
+        1,
+        {"TOPK": 8, "BLOCK_PAIRS": 128, "ELEMS_PER_CTA": 256},
+    ),
+]
+
+
+def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
+    return [{"name": name, "type": kind} for name, kind in values]
+
+
+def parse_ptxas_v(stderr_text: str) -> dict[str, dict[str, int]]:
+    """Parse `ptxas --verbose` register, smem, and spill stats keyed by entry symbol."""
+    stats: dict[str, dict[str, int]] = {}
+    current: str | None = None
+    for line in stderr_text.splitlines():
+        m_entry = re.search(r"Compiling entry function '([^']+)'", line)
+        if m_entry:
+            current = m_entry.group(1)
+            stats.setdefault(current, {})
+            continue
+        if current is None:
+            continue
+        m_spill = re.search(
+            r"(\d+)\s+bytes stack frame,\s+(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads",
+            line,
+        )
+        if m_spill:
+            stats[current]["stack_frame_bytes"] = int(m_spill.group(1))
+            stats[current]["spill_stores_bytes"] = int(m_spill.group(2))
+            stats[current]["spill_loads_bytes"] = int(m_spill.group(3))
+            continue
+        m_regs = re.search(r"Used\s+(\d+)\s+registers", line)
+        if m_regs:
+            stats[current]["registers"] = int(m_regs.group(1))
+            m_smem = re.search(r"(\d+)\s+bytes smem", line)
+            stats[current]["smem_bytes"] = int(m_smem.group(1)) if m_smem else 0
+    return stats
+
+
+def compile_cubin(nvcc: str, source: Path, output: Path) -> dict[str, dict[str, int]]:
+    proc = subprocess.run(
+        [
+            nvcc,
+            "-std=c++17",
+            "--expt-relaxed-constexpr",
+            "-O3",
+            "-arch=sm_80",
+            "-cubin",
+            "--ptxas-options=-v",
+            f"-I{MARLIN_INCLUDE_DIR}",
+            f"-I{SOURCE_DIR}",
+            "-o",
+            str(output),
+            str(source),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return parse_ptxas_v(proc.stdout + "\n" + proc.stderr)
+
+
+def kernel_entry(
+    name: str,
+    cubin: str,
+    sha256_hex: str,
+    args: list[tuple[str, str]],
+    warps: int,
+    shared: int,
+    grid: str,
+    num_stages: int,
+    constexprs: dict[str, int],
+    ptxas: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "name": name,
+        "entry_symbol": name,
+        "arguments": arguments(args),
+        "hidden_arguments": [],
+        "constexprs": constexprs,
+        "num_warps": warps,
+        "num_stages": num_stages,
+        "shared_memory_bytes": shared,
+        "grid": grid,
+        "cubin": cubin,
+        "sha256": sha256_hex,
+    }
+    if ptxas:
+        entry["ptxas"] = ptxas
+    return entry
+
+
+def manifest_for_digests(
+    digests: dict[str, str],
+    ptxas_stats: dict[str, dict[str, int]] | None = None,
+) -> dict[str, Any]:
+    stats = ptxas_stats or {}
+    kernels: list[dict[str, Any]] = []
+    for name, thread_k, thread_n, threads, shared in MXFP8_GEMM_CONFIGS:
+        kernels.append(
+            kernel_entry(
+                name,
+                MARLIN_MXFP8_CUBIN,
+                digests[MARLIN_MXFP8_CUBIN],
+                GEMM_ARGUMENTS,
+                threads // 32,
+                shared,
+                "(1, 1, 1)",
+                MXFP8_STAGES,
+                {
+                    "MOE_BLOCK_SIZE": 8,
+                    "THREAD_K": thread_k,
+                    "THREAD_N": thread_n,
+                    "THREADS": threads,
+                    "STAGES": MXFP8_STAGES,
+                    "GROUP_BLOCKS": MXFP8_GROUP_BLOCKS,
+                },
+                ptxas=stats.get(name),
+            )
+        )
+    for name, args, warps, shared, grid, num_stages, constexprs in REPACK_CONFIGS:
+        kernels.append(
+            kernel_entry(
+                name,
+                REPACK_MXFP8_CUBIN,
+                digests[REPACK_MXFP8_CUBIN],
+                args,
+                warps,
+                shared,
+                grid,
+                num_stages,
+                constexprs,
+                ptxas=stats.get(name),
+            )
+        )
+    for name, args, warps, shared, grid, num_stages, constexprs in INKLING_MOE_CONFIGS:
+        kernels.append(
+            kernel_entry(
+                name,
+                INKLING_MOE_CUBIN,
+                digests[INKLING_MOE_CUBIN],
+                args,
+                warps,
+                shared,
+                grid,
+                num_stages,
+                constexprs,
+                ptxas=stats.get(name),
+            )
+        )
+    return {
+        "format": "sm80-cuda-kernels/v1",
+        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472-unit-i4",
+        "kernels": kernels,
+    }
+
+
+def build_inkling_moe_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
+    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
+    if nvcc is None:
+        raise RuntimeError(
+            "nvcc is required for inkling_moe_cuda (serving image: /usr/local/cuda/bin/nvcc)"
+        )
+    out.mkdir(parents=True, exist_ok=True)
+    digests: dict[str, str] = {}
+    all_ptxas: dict[str, dict[str, int]] = {}
+    for stem in SOURCE_STEMS:
+        cubin_name = f"{stem}.cubin"
+        cubin_path = out / cubin_name
+        parsed = compile_cubin(nvcc, SOURCE_DIR / f"{stem}.cu", cubin_path)
+        all_ptxas.update(parsed)
+        digests[cubin_name] = hashlib.sha256(cubin_path.read_bytes()).hexdigest()
+
+    manifest = manifest_for_digests(digests, all_ptxas)
+    (out / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return manifest
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=ROOT / "build" / "kernels" / "inkling_moe_cuda",
+        help="output directory for compiled SM80 cubins and manifest.json",
+    )
+    parser.add_argument(
+        "--nvcc",
+        type=str,
+        default=None,
+        help="path to nvcc (defaults to $NVCC or PATH)",
+    )
+    args = parser.parse_args(argv)
+    manifest = build_inkling_moe_cuda(args.out, nvcc=args.nvcc)
+    print(f"wrote {len(manifest['kernels'])} kernels to {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
