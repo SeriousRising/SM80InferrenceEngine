@@ -969,16 +969,15 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
 
     fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
         let idx = slot.slot_index();
+        self.executor.release(slot).map_err(internal_err)?;
         if idx < self.slot_samplers.len() {
             self.slot_samplers[idx] = None;
             self.slot_proposals[idx].clear();
         }
-        let target = self.executor.release(slot);
-        let drafter = match self.drafter.as_mut() {
-            Some(d) => d.release_slot(idx),
-            None => Ok(()),
-        };
-        target.and(drafter).map_err(internal_err)
+        if let Some(d) = self.drafter.as_mut() {
+            d.release_slot(idx).map_err(internal_err)?;
+        }
+        Ok(())
     }
 
     fn draft_count(&self) -> usize {

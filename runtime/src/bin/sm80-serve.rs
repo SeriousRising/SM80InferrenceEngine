@@ -1708,15 +1708,50 @@ mod tests {
             .unwrap();
         assert!(err.contains("--mtp must be in 1..=4"), "{err}");
 
-        // Lone --rank0-package pointing to a real Inkling2Loop .qep header auto-detects Inkling-2!
+        // Lone --rank0-package pointing to a valid sm80-exec/v3 Inkling2Loop header auto-detects
+        // Inkling-2 via peek_package_shape even without any --dspark-* flags!
         let tmp = std::env::temp_dir().join(format!("sm80-serve-ink-cli-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let pkg_path = tmp.join("inkling_hdr.qep");
-        std::fs::write(
-            &pkg_path,
-            "qep-v3\nmodel test\nshape inkling2_loop layers 48 batch 1..32\nend\n",
-        )
-        .unwrap();
+        let zero_sha = "00".repeat(32);
+        let mut file_bytes = 0_usize;
+        let mut header = String::new();
+        for _ in 0..4 {
+            header = format!(
+                "sm80-exec/v3\n\
+                 model thinkingmachines/Inkling-2-Mini\n\
+                 config_sha256 {zero_sha}\n\
+                 checkpoint shard.safetensors {zero_sha}\n\
+                 kernel inkling2 synthetic {zero_sha}\n\
+                 exporter export_inkling2.py v3\n\
+                 shape inkling2_loop 0..23 visits 48 batch 1..32 spec 7\n\
+                 alignment 256\n\
+                 file_bytes {file_bytes}\n\
+                 state swa_key bf16 1 row-major\n\
+                 state swa_value bf16 1 row-major\n\
+                 state global_key bf16 1 row-major\n\
+                 state global_value bf16 1 row-major\n\
+                 state sconv_k f32 1 row-major\n\
+                 state sconv_v f32 1 row-major\n\
+                 state sconv_attn f32 1 row-major\n\
+                 state sconv_mlp f32 1 row-major\n\
+                 state position i64 1 row-major\n\
+                 tolerance layer_output 0.02 0.02\n\
+                 tolerance attention 0.02 0.02\n\
+                 tolerance sconv 0.02 0.02\n\
+                 tolerance logits 0.02 0.02\n\
+                 tensor_count 0\n\
+                 end\n"
+            );
+            let next = header.len().next_multiple_of(256);
+            if next == file_bytes {
+                break;
+            }
+            file_bytes = next;
+        }
+        let mut pkg_bytes = vec![0_u8; file_bytes];
+        pkg_bytes[..header.len()].copy_from_slice(header.as_bytes());
+        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
         let auto_ink = parse(&[
             "--rank0-package",
             pkg_path.to_str().unwrap(),
@@ -1724,15 +1759,11 @@ mod tests {
             "kernels_root",
             "--dp",
             "2",
-            "--dspark-package",
-            "dspark.qep",
-            "--mtp",
-            "6",
         ])
         .unwrap()
         .unwrap();
         assert!(auto_ink.engine.is_inkling2());
-        assert_eq!(auto_ink.engine.effective_dspark_drafts(), 6);
+        assert_eq!(auto_ink.engine.effective_dspark_drafts(), 0);
         assert_eq!(auto_ink.dp, 2);
         let _ = std::fs::remove_dir_all(&tmp);
     }

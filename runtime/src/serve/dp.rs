@@ -5,7 +5,7 @@
 //! Each replica owns its own CUDA device, executor, optional DSpark drafter,
 //! tokenizer pair, scheduler, and prefix cache — zero cross-GPU communication.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -109,14 +109,17 @@ struct ReplicaEntry {
 
 #[derive(Clone, Debug)]
 struct GroupPin {
+    pin_id: u64,
     replica: usize,
     count: usize,
     arrived: usize,
     active_leases: usize,
+    seen_indices: HashSet<usize>,
 }
 
 pub(super) struct RouterState {
     seq: u64,
+    next_pin_id: u64,
     replica_hashes: Vec<HashMap<u64, u64>>,
     group_pins: HashMap<String, GroupPin>,
 }
@@ -125,9 +128,16 @@ impl RouterState {
     fn new(replicas: usize) -> Self {
         Self {
             seq: 0,
+            next_pin_id: 1,
             replica_hashes: vec![HashMap::new(); replicas],
             group_pins: HashMap::new(),
         }
+    }
+
+    fn alloc_pin_id(&mut self) -> u64 {
+        let id = self.next_pin_id;
+        self.next_pin_id = self.next_pin_id.wrapping_add(1).max(1);
+        id
     }
 
     fn longest_match_depth(&self, replica: usize, hashes: &[u64]) -> usize {
@@ -160,8 +170,10 @@ impl RouterState {
         }
     }
 
-    pub(super) fn release_group_lease(&mut self, group_id: &str) {
-        if let Some(pin) = self.group_pins.get_mut(group_id) {
+    pub(super) fn release_group_lease(&mut self, group_id: &str, pin_id: u64) {
+        if let Some(pin) = self.group_pins.get_mut(group_id)
+            && pin.pin_id == pin_id
+        {
             pin.active_leases = pin.active_leases.saturating_sub(1);
             if pin.active_leases == 0 {
                 self.group_pins.remove(group_id);
@@ -190,6 +202,9 @@ impl DpRouter {
     ) -> Result<Self, String> {
         if workers.is_empty() {
             return Err("DpRouter requires at least one worker replica".to_owned());
+        }
+        if workers.len() == 1 {
+            return Ok(Self::single(&workers[0], replica_capacity, max_queued));
         }
         let cap = replica_capacity.max(1);
         let total_limit = workers.len().saturating_mul(cap).saturating_add(max_queued);
@@ -408,15 +423,25 @@ impl DpRouter {
                             ));
                         }
                         if let Some(pin) = state.group_pins.get_mut(&group.id) {
-                            pin.arrived += 1;
-                            pin.active_leases += 1;
-                            if pin.arrived >= pin.count {
-                                state.group_pins.remove(&group.id);
-                            } else {
-                                group_cleanup = Some(GroupLeaseCleanup::new(
-                                    Arc::clone(&self.state),
-                                    group.id.clone(),
-                                ));
+                            // Duplicate member index or mismatched count must route to the pinned
+                            // replica so its enqueue_job rejects it with 400, without evicting or
+                            // mutating the active pin that legitimate members still depend on.
+                            let valid_member = group.count == pin.count
+                                && !pin.seen_indices.contains(&group.index);
+                            if valid_member {
+                                pin.seen_indices.insert(group.index);
+                                pin.arrived += 1;
+                                pin.active_leases += 1;
+                                let pin_id = pin.pin_id;
+                                if pin.arrived >= pin.count {
+                                    state.group_pins.remove(&group.id);
+                                } else {
+                                    group_cleanup = Some(GroupLeaseCleanup::new(
+                                        Arc::clone(&self.state),
+                                        group.id.clone(),
+                                        pin_id,
+                                    ));
+                                }
                             }
                         }
                         pinned_replica
@@ -447,18 +472,24 @@ impl DpRouter {
                             .expect("nonempty candidates");
                         state.record_hashes(best, &hashes);
                         if group.count > 1 {
+                            let pin_id = state.alloc_pin_id();
+                            let mut seen_indices = HashSet::with_capacity(group.count);
+                            seen_indices.insert(group.index);
                             state.group_pins.insert(
                                 group.id.clone(),
                                 GroupPin {
+                                    pin_id,
                                     replica: best,
                                     count: group.count,
                                     arrived: 1,
                                     active_leases: 1,
+                                    seen_indices,
                                 },
                             );
                             group_cleanup = Some(GroupLeaseCleanup::new(
                                 Arc::clone(&self.state),
                                 group.id.clone(),
+                                pin_id,
                             ));
                         }
                         best
@@ -1136,5 +1167,197 @@ mod tests {
             assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
         }
         assert!(seen_tool_names.contains("get_weather"));
+    }
+
+    #[test]
+    fn dp_router_new_single_worker_tracks_total_inflight_and_health() {
+        let (worker, mut rx) = WorkerHandle::test_channel();
+        let router = DpRouter::new(&[worker], 4, 8).unwrap();
+        assert_eq!(router.dp(), 1);
+        assert_eq!(router.total_inflight(), 0);
+
+        let body = json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4,
+            "temperature": 0,
+        })
+        .to_string();
+        let req = crate::serve::openai::parse_chat_request_with_format(
+            body.as_bytes(),
+            "test",
+            64,
+            4096,
+            crate::serve::openai::SamplingPolicy::flags(crate::executor::sample::Sampling::GREEDY),
+            false,
+            ReplyFormat::Qwen,
+        )
+        .unwrap();
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        router
+            .dispatch(req, ev_tx, cancel, false, ReplyFormat::Qwen)
+            .unwrap();
+        assert_eq!(router.total_inflight(), 1);
+        let (healthy, h) = router.health_status();
+        assert!(healthy);
+        assert_eq!(h["inflight"], 1);
+        assert_eq!(h["busy"], true);
+        assert!(h.get("dp").is_none());
+
+        drop(rx.try_recv().unwrap());
+        assert_eq!(router.total_inflight(), 0);
+        assert_eq!(router.health_status().1["busy"], false);
+    }
+
+    #[test]
+    fn dp_router_start_group_pin_survives_stale_lease_drop_and_malformed_members() {
+        let (w0, mut rx0) = WorkerHandle::test_channel();
+        let (w1, mut rx1) = WorkerHandle::test_channel();
+        let router = DpRouter::new(&[w0, w1], 4, 8).unwrap();
+
+        let make_group_req = |id: &str, count: usize, index: usize| {
+            let body = json!({
+                "model": "test",
+                "messages": [{"role": "user", "content": "shared group prompt"}],
+                "max_tokens": 4,
+                "temperature": 0,
+                "start_group": {"id": id, "count": count, "index": index},
+            })
+            .to_string();
+            crate::serve::openai::parse_chat_request_with_format(
+                body.as_bytes(),
+                "test",
+                64,
+                4096,
+                crate::serve::openai::SamplingPolicy::flags(
+                    crate::executor::sample::Sampling::GREEDY,
+                ),
+                false,
+                ReplyFormat::Qwen,
+            )
+            .unwrap()
+        };
+        let recv_which = |rx0: &mut mpsc::UnboundedReceiver<Job>,
+                          rx1: &mut mpsc::UnboundedReceiver<Job>| {
+            if let Ok(job) = rx0.try_recv() {
+                (0usize, job)
+            } else if let Ok(job) = rx1.try_recv() {
+                (1usize, job)
+            } else {
+                panic!("expected job on replica 0 or 1");
+            }
+        };
+
+        // 1. Complete a 2-member group "grp-retry" while holding member 0's Job (and its old
+        // GroupLeaseCleanup) alive! Then start a NEW retried group with the same id "grp-retry",
+        // drop the old member 0 Job, and verify the new pin is NOT deleted.
+        let (tx0, _rx_ev0) = mpsc::unbounded_channel();
+        router
+            .dispatch(
+                make_group_req("grp-retry", 2, 0),
+                tx0,
+                Arc::new(AtomicBool::new(false)),
+                false,
+                ReplyFormat::Qwen,
+            )
+            .unwrap();
+        let (r0, old_job0) = recv_which(&mut rx0, &mut rx1);
+
+        let (tx1, _rx_ev1) = mpsc::unbounded_channel();
+        router
+            .dispatch(
+                make_group_req("grp-retry", 2, 1),
+                tx1,
+                Arc::new(AtomicBool::new(false)),
+                false,
+                ReplyFormat::Qwen,
+            )
+            .unwrap();
+        let (r1, old_job1) = recv_which(&mut rx0, &mut rx1);
+        assert_eq!(r0, r1);
+
+        // Start retried group "grp-retry" (member 0).
+        let (tx_new0, _) = mpsc::unbounded_channel();
+        router
+            .dispatch(
+                make_group_req("grp-retry", 2, 0),
+                tx_new0,
+                Arc::new(AtomicBool::new(false)),
+                false,
+                ReplyFormat::Qwen,
+            )
+            .unwrap();
+        let (new_r0, new_job0) = recv_which(&mut rx0, &mut rx1);
+
+        // Drop stale jobs from the first group — must NOT delete the new pin!
+        drop(old_job0);
+        drop(old_job1);
+        {
+            let st = router.state.lock().unwrap();
+            assert!(
+                st.group_pins.contains_key("grp-retry"),
+                "stale GroupLeaseCleanup must not delete a retried GroupPin"
+            );
+        }
+
+        // 2. Duplicate index=0 and mismatched count=3 must route to new_r0 WITHOUT evicting the pin.
+        let (tx_dup, _) = mpsc::unbounded_channel();
+        router
+            .dispatch(
+                make_group_req("grp-retry", 2, 0),
+                tx_dup,
+                Arc::new(AtomicBool::new(false)),
+                false,
+                ReplyFormat::Qwen,
+            )
+            .unwrap();
+        let (dup_r, dup_job) = recv_which(&mut rx0, &mut rx1);
+        assert_eq!(dup_r, new_r0);
+
+        let (tx_bad_cnt, _) = mpsc::unbounded_channel();
+        router
+            .dispatch(
+                make_group_req("grp-retry", 3, 1),
+                tx_bad_cnt,
+                Arc::new(AtomicBool::new(false)),
+                false,
+                ReplyFormat::Qwen,
+            )
+            .unwrap();
+        let (bad_cnt_r, bad_cnt_job) = recv_which(&mut rx0, &mut rx1);
+        assert_eq!(bad_cnt_r, new_r0);
+        drop(dup_job);
+        drop(bad_cnt_job);
+        {
+            let st = router.state.lock().unwrap();
+            let pin = st
+                .group_pins
+                .get("grp-retry")
+                .expect("pin must stay alive after malformed members");
+            assert_eq!(pin.arrived, 1);
+            assert_eq!(pin.active_leases, 1);
+        }
+
+        // Legitimate member 1 arrives -> routes to new_r0 and completes the pin!
+        let (tx_new1, _) = mpsc::unbounded_channel();
+        router
+            .dispatch(
+                make_group_req("grp-retry", 2, 1),
+                tx_new1,
+                Arc::new(AtomicBool::new(false)),
+                false,
+                ReplyFormat::Qwen,
+            )
+            .unwrap();
+        let (new_r1, new_job1) = recv_which(&mut rx0, &mut rx1);
+        assert_eq!(new_r1, new_r0);
+        {
+            let st = router.state.lock().unwrap();
+            assert!(!st.group_pins.contains_key("grp-retry"));
+        }
+        drop(new_job0);
+        drop(new_job1);
+        assert_eq!(router.total_inflight(), 0);
     }
 }

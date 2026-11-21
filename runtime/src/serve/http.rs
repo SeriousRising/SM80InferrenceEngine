@@ -151,18 +151,27 @@ pub(super) enum Event {
 pub(super) struct GroupLeaseCleanup {
     state: Arc<std::sync::Mutex<RouterState>>,
     group_id: String,
+    pin_id: u64,
 }
 
 impl GroupLeaseCleanup {
-    pub(super) fn new(state: Arc<std::sync::Mutex<RouterState>>, group_id: String) -> Self {
-        Self { state, group_id }
+    pub(super) fn new(
+        state: Arc<std::sync::Mutex<RouterState>>,
+        group_id: String,
+        pin_id: u64,
+    ) -> Self {
+        Self {
+            state,
+            group_id,
+            pin_id,
+        }
     }
 }
 
 impl Drop for GroupLeaseCleanup {
     fn drop(&mut self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.release_group_lease(&self.group_id);
+        state.release_group_lease(&self.group_id, self.pin_id);
     }
 }
 
@@ -265,6 +274,20 @@ impl WorkerHandle {
 
     pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_channel() -> (Self, mpsc::UnboundedReceiver<Job>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                jobs: Arc::new(WakingSender { tx, wake: None }),
+                inflight: Arc::new(AtomicUsize::new(0)),
+                dead: Arc::new(AtomicBool::new(false)),
+                thread: None,
+            },
+            rx,
+        )
     }
 }
 
