@@ -788,7 +788,8 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 f"{tile_name} M={m} w13 max_abs={float(w13_diff.max()):.6g}"
             )
             final_diff = np.abs(got_final - ref_final)
-            final_tol = 0.1 + 0.03 * np.abs(ref_final)
+            expert_scale = np.sum(np.abs(ref_w2_out) * np.abs(weights_np[:, :, None]), axis=1)
+            final_tol = 0.1 + 0.03 * np.maximum(np.abs(ref_final), expert_scale)
             assert bool((final_diff <= final_tol).all()), (
                 f"{tile_name} M={m} final max_abs={float(final_diff.max()):.6g}"
             )

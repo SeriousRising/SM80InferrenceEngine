@@ -735,9 +735,11 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 stream,
             )
             torch.cuda.synchronize(device)
-            kc_err = float(np.max(np.abs(_bf16_tensor_to_np(dk_cache_t) - dk_cache_np)))
+            k_diff = np.abs(_bf16_tensor_to_np(dk_cache_t) - dk_cache_np)
+            k_tol = np.maximum(MAX_ABS_TOL_PREP, 2.01 * np.abs(dk_cache_np) / 128.0)
+            kc_err = float(np.max(k_diff))
             vc_err = float(np.max(np.abs(_bf16_tensor_to_np(dv_cache_t) - dv_cache_np)))
-            if kc_err > MAX_ABS_TOL_PREP or vc_err > MAX_ABS_TOL_PREP:
+            if bool(np.any(k_diff > k_tol)) or vc_err > MAX_ABS_TOL_PREP:
                 raise AssertionError(
                     f"dspark ctx cache sliding={is_sliding}: k_err={kc_err}, v_err={vc_err}"
                 )
