@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from export_inkling2 import (  # noqa: E402
     ExportError,
     FORMAT_VERSION,
+    Inkling2Checkpoint,
     compute_nvfp4_scale_2,
     export_inkling2,
     header_entries_from_json,
@@ -692,17 +693,34 @@ class ExportInkling2Tests(unittest.TestCase):
                     export_inkling2(bad_ckpt, root / f"out_{abs(hash(bad_shard))}.qep")
 
             # Missing or unexpected tensors in target and DSpark plans must fail.
-            bad_entries = header_entries_from_json(
-                json.loads((ckpt / "config.json").read_text())
-                if False
-                else {
-                    "model.llm.embed.weight": {"dtype": "BF16", "shape": [64, 16]},
-                }
-            )
-            with self.assertRaises(ExportError):
-                plan_target_manifest(json.loads((ckpt / "config.json").read_text()), bad_entries)
-            with self.assertRaises(ExportError):
-                plan_dspark_manifest(json.loads((ckpt / "config.json").read_text()), bad_entries)
+            cfg = json.loads((ckpt / "config.json").read_text())
+            target_ckpt = Inkling2Checkpoint(ckpt, target="target")
+            try:
+                target_entries = target_ckpt.header_entries()
+            finally:
+                target_ckpt.close()
+            missing_target = dict(target_entries)
+            del missing_target["model.llm.norm.weight"]
+            with self.assertRaisesRegex(ExportError, "missing checkpoint tensor"):
+                plan_target_manifest(cfg, missing_target)
+            extra_target = dict(target_entries)
+            extra_target["model.llm.stray_tensor"] = ("bf16", (4,))
+            with self.assertRaisesRegex(ExportError, "unexpected unconsumed"):
+                plan_target_manifest(cfg, extra_target)
+
+            dspark_ckpt = Inkling2Checkpoint(ckpt, target="dspark")
+            try:
+                dspark_entries = dspark_ckpt.header_entries()
+            finally:
+                dspark_ckpt.close()
+            missing_dspark = dict(dspark_entries)
+            del missing_dspark["norm.weight"]
+            with self.assertRaisesRegex(ExportError, "missing checkpoint tensor"):
+                plan_dspark_manifest(cfg, missing_dspark)
+            extra_dspark = dict(dspark_entries)
+            extra_dspark["stray_dspark_tensor"] = ("bf16", (4,))
+            with self.assertRaisesRegex(ExportError, "unexpected unconsumed"):
+                plan_dspark_manifest(cfg, extra_dspark)
 
     def test_real_inkling2_mini_headers_have_zero_missing_or_unexpected_tensors(self):
         candidates = []
