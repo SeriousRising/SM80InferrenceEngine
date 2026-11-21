@@ -68,6 +68,9 @@ def is_inkling2_tokenizer(tokenizer):
 
 
 _MARKERS_SPEC = {}
+_KEY_RANK_START = SENT + "\ufdd3"
+_KEY_RANK_END = "\ufdd4"
+_KEY_RANK_RE = re.compile(re.escape(_KEY_RANK_START) + r"\d{6}" + re.escape(_KEY_RANK_END))
 _RESTORE_RE = re.compile(SENT + "(.)", flags=re.S)
 
 
@@ -132,17 +135,88 @@ class Markers:
         self.changed |= tail or head
         return s
 
-    def value(self, x):
+    def value(self, x, *, preserve_dict_order=False):
         if isinstance(x, str):
             return self.string(x)
         if isinstance(x, list):
-            return [self.value(v) for v in x]
+            return [self.value(v, preserve_dict_order=preserve_dict_order) for v in x]
         if isinstance(x, dict):
-            return {(self.string(k) if isinstance(k, str) else k): self.value(v) for k, v in x.items()}
+            if preserve_dict_order and len(x) >= 2 and all(isinstance(k, str) for k in x):
+                mutated = {k: self.string(k) for k in x}
+                if any(mk != k for k, mk in mutated.items()):
+                    ordered = sorted(x)
+                    return {
+                        f"{_KEY_RANK_START}{rank:06d}{_KEY_RANK_END}{mutated[k]}": self.value(
+                            x[k], preserve_dict_order=True
+                        )
+                        for rank, k in enumerate(ordered)
+                    }
+                return {
+                    mutated[k]: self.value(v, preserve_dict_order=True)
+                    for k, v in x.items()
+                }
+            return {
+                (self.string(k) if isinstance(k, str) else k): self.value(
+                    v, preserve_dict_order=preserve_dict_order
+                )
+                for k, v in x.items()
+            }
         return x
 
     def message(self, message):
         return {k: v if k == "role" else self.value(v) for k, v in message.items()}
+
+    def inkling2_message(self, message):
+        out = {}
+        for k, v in message.items():
+            if k == "role":
+                out[k] = v
+            elif k == "tool_calls" and isinstance(v, list):
+                protected_calls = []
+                for tc in v:
+                    if isinstance(tc, dict):
+                        new_tc = {}
+                        for tk, tv in tc.items():
+                            if tk == "function" and isinstance(tv, dict):
+                                new_fn = {}
+                                for fk, fv in tv.items():
+                                    if fk == "arguments" and isinstance(fv, dict):
+                                        new_fn[fk] = self.value(fv, preserve_dict_order=True)
+                                    else:
+                                        new_fn[fk] = self.value(fv)
+                                new_tc[tk] = new_fn
+                            else:
+                                new_tc[tk] = self.value(tv)
+                        protected_calls.append(new_tc)
+                    else:
+                        protected_calls.append(self.value(tc))
+                out[k] = protected_calls
+            else:
+                out[k] = self.value(v)
+        return out
+
+    def inkling2_tools(self, tools):
+        protected = []
+        for tool in tools:
+            if not isinstance(tool, dict):
+                protected.append(self.value(tool))
+                continue
+            new_tool = {}
+            for tk, tv in tool.items():
+                if tk == "function" and isinstance(tv, dict):
+                    new_fn = {}
+                    for fk, fv in tv.items():
+                        if fk == "parameters" and isinstance(fv, dict):
+                            new_fn[fk] = self.value(fv, preserve_dict_order=True)
+                        else:
+                            new_fn[fk] = self.value(fv)
+                    new_tool[tk] = new_fn
+                elif tk == "parameters" and isinstance(tv, dict):
+                    new_tool[tk] = self.value(tv, preserve_dict_order=True)
+                else:
+                    new_tool[tk] = self.value(tv)
+            protected.append(new_tool)
+        return protected
 
     def encode(self, text, prefix_cache=None):
         """Ids of rendered text: the template's markers as their ids, the rest as plain text."""
@@ -151,6 +225,7 @@ class Markers:
             if k % 2:
                 ids.append(self.ids[piece])
             elif piece:
+                piece = _KEY_RANK_RE.sub("", piece)
                 piece = _RESTORE_RE.sub(lambda m: self.back.get(m.group(1), m.group(0)), piece)
                 ids += (plain_encode(self.tokenizer, piece) if prefix_cache is None
                         else prefix_cache.encode(piece, plain=True))
@@ -433,6 +508,10 @@ def _validate_inkling2_reasoning_effort(value):
     return num
 
 
+def _reject_nonfinite_json_constant(token):
+    raise ValueError(f"tool call arguments must not contain non-finite JSON constant {token!r}")
+
+
 def _canonicalize_inkling2_messages(messages):
     """Ensure assistant tool_calls[].function.arguments are parsed dicts before Jinja rendering."""
     out = []
@@ -459,7 +538,7 @@ def _canonicalize_inkling2_messages(messages):
                     args = {}
                 else:
                     try:
-                        args = json.loads(raw_args)
+                        args = json.loads(raw_args, parse_constant=_reject_nonfinite_json_constant)
                     except json.JSONDecodeError as error:
                         raise ValueError(f"tool call arguments must be valid JSON: {error}") from error
                 if not isinstance(args, dict):
@@ -489,24 +568,34 @@ def _canonicalize_inkling2_messages(messages):
 
 def encode_chat(tokenizer, messages, chat_template_kwargs, tools=None, prefix_cache=None):
     kwargs = {"enable_thinking": False}
+    explicit_disable_thinking = False
     if chat_template_kwargs is not None:
         if not isinstance(chat_template_kwargs, dict):
             raise ValueError("chat_template_kwargs must be an object")
         unknown = sorted(set(chat_template_kwargs) - TEMPLATE_KWARGS)
         if unknown:
             raise ValueError(f"chat_template_kwargs {unknown} not supported: the template reads {sorted(TEMPLATE_KWARGS)}")
+        explicit_disable_thinking = chat_template_kwargs.get("enable_thinking") is False
         kwargs.update(chat_template_kwargs)
     inkling2 = is_inkling2_tokenizer(tokenizer)
     if inkling2:
         eff = kwargs.get("reasoning_effort")
-        if eff is not None:
+        if explicit_disable_thinking:
+            if eff is not None:
+                _validate_inkling2_reasoning_effort(eff)
+            kwargs["reasoning_effort"] = 0.0
+        elif eff is not None:
             kwargs["reasoning_effort"] = _validate_inkling2_reasoning_effort(eff)
         elif kwargs.get("enable_thinking") is False:
             kwargs["reasoning_effort"] = 0.0
         messages = _canonicalize_inkling2_messages(messages)
     guard = Markers(tokenizer)
-    protected = [guard.message(message) for message in messages]
-    protected_tools = guard.value(tools) if tools else tools
+    if inkling2:
+        protected = [guard.inkling2_message(message) for message in messages]
+        protected_tools = guard.inkling2_tools(tools) if tools else tools
+    else:
+        protected = [guard.message(message) for message in messages]
+        protected_tools = guard.value(tools) if tools else tools
     if tools:
         kwargs["tools"] = protected_tools if guard.changed else tools
     # Nothing replaced and no edge sentinel set: the call is exactly what it was before this guard.

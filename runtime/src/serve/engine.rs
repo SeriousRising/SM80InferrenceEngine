@@ -3504,6 +3504,75 @@ impl BatchedMtpBackend {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThinkBudgetState {
+    Off,
+    /// Inkling-2: waiting for `<|content_thinking|>` before counting budget tokens.
+    WaitingForOpen {
+        open: i32,
+        close: i32,
+    },
+    /// Reasoning is open; `counted` reasoning tokens have been emitted since open.
+    Open {
+        close: i32,
+        counted: usize,
+    },
+}
+
+impl ThinkBudgetState {
+    fn from_first_token(budget: Option<ThinkingBudget>, first_token: i32) -> Self {
+        let Some(budget) = budget else {
+            return Self::Off;
+        };
+        match budget.open {
+            None => {
+                if first_token == budget.close {
+                    Self::Off
+                } else {
+                    Self::Open {
+                        close: budget.close,
+                        counted: 1,
+                    }
+                }
+            }
+            Some(open) => {
+                if first_token == open {
+                    Self::Open {
+                        close: budget.close,
+                        counted: 0,
+                    }
+                } else {
+                    Self::WaitingForOpen {
+                        open,
+                        close: budget.close,
+                    }
+                }
+            }
+        }
+    }
+
+    fn observe(&mut self, token: i32) {
+        match *self {
+            Self::Off => {}
+            Self::WaitingForOpen { open, close } => {
+                if token == open {
+                    *self = Self::Open { close, counted: 0 };
+                }
+            }
+            Self::Open { close, counted } => {
+                if token == close {
+                    *self = Self::Off;
+                } else {
+                    *self = Self::Open {
+                        close,
+                        counted: counted + 1,
+                    };
+                }
+            }
+        }
+    }
+}
+
 struct DecodingState {
     generated: usize,
     last_token: i32,
@@ -3513,18 +3582,15 @@ struct DecodingState {
     /// The reply's last tokens, `last_token` last, as many as the header
     /// rule reads (`HeaderIds::LONGEST`). Prompt tokens are never in it.
     reply: Vec<i32>,
-    /// The real `</think>` id while `--thinking-budget` watches the reply:
-    /// the request thinks and none of its `generated` tokens is that id.
-    open_close: Option<i32>,
+    /// State of `--thinking-budget` for this reply.
+    think_budget: ThinkBudgetState,
 }
 
 impl DecodingState {
     fn emit(&mut self, token: i32) {
         self.generated += 1;
         self.last_token = token;
-        if self.open_close == Some(token) {
-            self.open_close = None;
-        }
+        self.think_budget.observe(token);
         if self.reply.len() == HeaderIds::LONGEST {
             self.reply.remove(0);
         }
@@ -3553,26 +3619,55 @@ fn header_forced_rows(ids: &HeaderIds, reply: &[i32], drafts: &[i32]) -> ForcedR
     forced
 }
 
-/// `--thinking-budget N`: N and the id of the real `</think>` token.
+/// `--thinking-budget N`: N, the close token id (`</think>` or `<|end_message|>`),
+/// and an optional explicit open token id (`Some(<|content_thinking|>)` for Inkling-2,
+/// `None` for Qwen where `<think>\n` is already in the prompt).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThinkingBudget {
     pub tokens: usize,
     pub close: i32,
+    pub open: Option<i32>,
 }
 
-/// The row of a request's next step that `--thinking-budget` fixes: row
-/// `r` yields reply token `generated + r`, so the row of reply token
-/// `budget.tokens` is the `</think>` when the reasoning is still open
-/// there, which no draft before the row closes. A decode step has no
-/// drafts and row 0 only.
+impl ThinkingBudget {
+    pub fn qwen(tokens: usize, close: i32) -> Self {
+        Self {
+            tokens,
+            close,
+            open: None,
+        }
+    }
+
+    pub fn with_open(tokens: usize, open: i32, close: i32) -> Self {
+        Self {
+            tokens,
+            close,
+            open: Some(open),
+        }
+    }
+}
+
+/// The row of a request's next step that `--thinking-budget` fixes: when
+/// reasoning is open (or opens inside `drafts`), forces `close` once
+/// `budget.tokens` reasoning tokens have been emitted without `close`.
 fn budget_forced_row(
     budget: ThinkingBudget,
     decoding: &DecodingState,
     drafts: &[i32],
 ) -> Option<(usize, i32)> {
-    let close = decoding.open_close?;
-    let row = budget.tokens.checked_sub(decoding.generated)?;
-    (row <= drafts.len() && !drafts[..row].contains(&close)).then_some((row, close))
+    match decoding.think_budget {
+        ThinkBudgetState::Off => None,
+        ThinkBudgetState::Open { close, counted } => {
+            let row = budget.tokens.checked_sub(counted)?;
+            (row <= drafts.len() && !drafts[..row].contains(&close)).then_some((row, close))
+        }
+        ThinkBudgetState::WaitingForOpen { open, close } => {
+            let open_pos = drafts.iter().position(|&d| d == open)?;
+            let row = open_pos.checked_add(1)?.checked_add(budget.tokens)?;
+            (row <= drafts.len() && !drafts[open_pos + 1..row].contains(&close))
+                .then_some((row, close))
+        }
+    }
 }
 
 /// Every row the two rules fix in a request's next step. On a row both
@@ -3722,9 +3817,8 @@ struct SchedRequest<S: Copy> {
     slot: S,
     prompt: Vec<i64>,
     max_tokens: usize,
-    /// The real `</think>` id when the request thinks and
-    /// `--thinking-budget` is on.
-    think_close: Option<i32>,
+    /// The active `--thinking-budget` rule when the request thinks.
+    think_budget: Option<ThinkingBudget>,
     phase: SchedPhase,
     /// `--lookup-shadow`: built at the request's first MTP round.
     shadow: Option<LookupShadow>,
@@ -3736,14 +3830,14 @@ impl<S: Copy> SchedRequest<S> {
         slot: S,
         prompt: Vec<i64>,
         max_tokens: usize,
-        think_close: Option<i32>,
+        think_budget: Option<ThinkingBudget>,
     ) -> Self {
         Self {
             id,
             slot,
             prompt,
             max_tokens,
-            think_close,
+            think_budget,
             phase: SchedPhase::Prefilling {
                 prefilled: 0,
                 retain_at: None,
@@ -3816,7 +3910,7 @@ impl<S: Copy> SchedRequest<S> {
                     last_token: next_token,
                     drafts,
                     reply: vec![next_token],
-                    open_close: self.think_close.filter(|close| *close != next_token),
+                    think_budget: ThinkBudgetState::from_first_token(self.think_budget, next_token),
                 };
                 self.phase = if held {
                     SchedPhase::Held(state)
@@ -3976,9 +4070,9 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         );
     }
 
-    /// The `</think>` id the budget rule watches a request's reply for.
-    fn think_close(&self, thinking: bool) -> Option<i32> {
-        self.budget.filter(|_| thinking).map(|budget| budget.close)
+    /// The thinking-budget rule for a request when `--thinking-budget` is on.
+    fn think_close(&self, thinking: bool) -> Option<ThinkingBudget> {
+        self.budget.filter(|_| thinking)
     }
 
     /// Keeps up to `entries` prompt prefixes for later requests to fork
@@ -11470,10 +11564,7 @@ mod tests {
     ) -> BudgetRun {
         let mut engine = overlap_scheduler(2, mode, overlap)
             .with_tool_call_header_newline(header.then_some(HEADER))
-            .with_thinking_budget(budget.map(|tokens| ThinkingBudget {
-                tokens,
-                close: THINK_CLOSE,
-            }));
+            .with_thinking_budget(budget.map(|tokens| ThinkingBudget::qwen(tokens, THINK_CLOSE)));
         engine.backend_mut().draft_sampling = draft_sampling;
         engine
             .submit_request(GroupMember {
@@ -11787,10 +11878,7 @@ mod tests {
                     member.thinking = true;
                 }
                 let mut engine = overlap_scheduler(4, mode, overlap).with_thinking_budget(
-                    budget.map(|tokens| ThinkingBudget {
-                        tokens,
-                        close: THINK_CLOSE,
-                    }),
+                    budget.map(|tokens| ThinkingBudget::qwen(tokens, THINK_CLOSE)),
                 );
                 engine.submit_group(members, &[16]).unwrap();
                 let mut outputs = std::collections::HashMap::new();
@@ -11819,16 +11907,20 @@ mod tests {
 
     #[test]
     fn budget_forced_row_is_the_budgets_reply_token_while_the_reasoning_is_open() {
-        let budget = ThinkingBudget {
-            tokens: 6,
-            close: THINK_CLOSE,
-        };
+        let budget = ThinkingBudget::qwen(6, THINK_CLOSE);
         let state = |generated: usize, open: bool| DecodingState {
             generated,
             last_token: 1,
             drafts: Vec::new(),
             reply: vec![1],
-            open_close: open.then_some(THINK_CLOSE),
+            think_budget: if open {
+                ThinkBudgetState::Open {
+                    close: THINK_CLOSE,
+                    counted: generated,
+                }
+            } else {
+                ThinkBudgetState::Off
+            },
         };
         let row = |generated, open, drafts: &[i32]| {
             budget_forced_row(budget, &state(generated, open), drafts)
@@ -11870,7 +11962,7 @@ mod tests {
             forced_rows(None, Some(seven), &both, &[]),
             [(0, THINK_CLOSE)]
         );
-        both.open_close = None;
+        both.think_budget = ThinkBudgetState::Off;
         assert_eq!(
             forced_rows(Some(&HEADER), Some(seven), &both, &[]),
             [(0, NEWLINE)]
@@ -11942,10 +12034,7 @@ mod tests {
                     let says = format!("{mode:?} sampled={sampled}");
                     let run = |overlap_mixed: bool| {
                         let mut engine = mixed_overlap_scheduler(4, mode, overlap_mixed, false)
-                            .with_thinking_budget(Some(ThinkingBudget {
-                                tokens: 8,
-                                close: THINK_CLOSE,
-                            }));
+                            .with_thinking_budget(Some(ThinkingBudget::qwen(8, THINK_CLOSE)));
                         engine.backend_mut().draft_sampling = sampled;
                         let sampling = if sampled { warm(7) } else { Sampling::GREEDY };
                         engine
@@ -12393,10 +12482,9 @@ mod tests {
             }
             let run = |rebalance: bool, budget: Option<usize>| {
                 let mut engine = mixed_overlap_scheduler(8, mode, false, rebalance)
-                    .with_thinking_budget(budget.map(|tokens| ThinkingBudget {
-                        tokens,
-                        close: THINK_CLOSE,
-                    }));
+                    .with_thinking_budget(
+                        budget.map(|tokens| ThinkingBudget::qwen(tokens, THINK_CLOSE)),
+                    );
                 for (i, prompt) in prompts.iter().enumerate() {
                     engine
                         .submit_request(GroupMember {

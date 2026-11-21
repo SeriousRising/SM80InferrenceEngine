@@ -341,6 +341,46 @@ fn valid_effort_number(value: &Value) -> Option<f64> {
     (number.is_finite() && (0.0..=0.99).contains(&number)).then_some(number)
 }
 
+fn parse_inkling2_effort(
+    value: &Value,
+    field_name: &str,
+    allow_aliases: bool,
+) -> Result<(bool, Value), ApiError> {
+    if let Some(number) = valid_effort_number(value) {
+        return Ok((number > 0.0, json!(number)));
+    }
+    if let Some(level) = value.as_str() {
+        let trimmed = level.trim();
+        if INKLING2_EFFORT_ON.contains(&trimmed) {
+            return Ok((true, trimmed.into()));
+        }
+        if trimmed == "none" {
+            return Ok((
+                false,
+                if allow_aliases {
+                    json!(0.0)
+                } else {
+                    "none".into()
+                },
+            ));
+        }
+        if allow_aliases && INKLING2_EFFORT_OFF.contains(&trimmed) {
+            return Ok((false, json!(0.0)));
+        }
+    }
+    if allow_aliases {
+        Err(ApiError::bad_request(format!(
+            "{field_name} {value} is not supported: send one of {INKLING2_EFFORT_ON:?} \
+             to think, one of {INKLING2_EFFORT_OFF:?} not to, or a number in 0.0..=0.99"
+        )))
+    } else {
+        Err(ApiError::bad_request(format!(
+            "{field_name} {value} is not valid for Inkling-2: \
+             send one of {INKLING2_TEMPLATE_EFFORTS:?} or a number in 0.0..=0.99"
+        )))
+    }
+}
+
 /// Whether a request thinks: an explicit
 /// `chat_template_kwargs.enable_thinking`, else `reasoning_effort`,
 /// else the server default (`--thinking`).
@@ -359,39 +399,36 @@ fn decide_thinking(
             ));
         }
     }
-    match (reply_format, obj.get("reasoning_effort")) {
-        (_, None | Some(Value::Null)) => Ok(default_thinking),
-        (_, Some(effort)) if valid_effort_number(effort).is_some() => {
-            Ok(valid_effort_number(effort).unwrap() > 0.0)
+    match reply_format {
+        ReplyFormat::Qwen => match obj.get("reasoning_effort") {
+            None | Some(Value::Null) => Ok(default_thinking),
+            Some(Value::String(effort)) if EFFORT_OFF.contains(&effort.as_str()) => Ok(false),
+            Some(Value::String(effort)) if EFFORT_ON.contains(&effort.as_str()) => Ok(true),
+            Some(effort) => Err(ApiError::bad_request(format!(
+                "reasoning_effort {effort} is not supported: send one of {EFFORT_ON:?} to think \
+                 or one of {EFFORT_OFF:?} not to"
+            ))),
+        },
+        ReplyFormat::Inkling2 => {
+            if let Some(kwargs_effort) = chat_template_kwargs
+                .and_then(|kwargs| kwargs.get("reasoning_effort"))
+                .filter(|value| !value.is_null())
+            {
+                let (thinks, _) = parse_inkling2_effort(
+                    kwargs_effort,
+                    "chat_template_kwargs.reasoning_effort",
+                    false,
+                )?;
+                return Ok(thinks);
+            }
+            match obj.get("reasoning_effort") {
+                None | Some(Value::Null) => Ok(default_thinking),
+                Some(effort) => {
+                    let (thinks, _) = parse_inkling2_effort(effort, "reasoning_effort", true)?;
+                    Ok(thinks)
+                }
+            }
         }
-        (ReplyFormat::Qwen, Some(Value::String(effort)))
-            if EFFORT_OFF.contains(&effort.as_str()) =>
-        {
-            Ok(false)
-        }
-        (ReplyFormat::Qwen, Some(Value::String(effort)))
-            if EFFORT_ON.contains(&effort.as_str()) =>
-        {
-            Ok(true)
-        }
-        (ReplyFormat::Inkling2, Some(Value::String(effort)))
-            if INKLING2_EFFORT_OFF.contains(&effort.trim()) =>
-        {
-            Ok(false)
-        }
-        (ReplyFormat::Inkling2, Some(Value::String(effort)))
-            if INKLING2_EFFORT_ON.contains(&effort.trim()) =>
-        {
-            Ok(true)
-        }
-        (ReplyFormat::Qwen, Some(effort)) => Err(ApiError::bad_request(format!(
-            "reasoning_effort {effort} is not supported: send one of {EFFORT_ON:?} to think, \
-             one of {EFFORT_OFF:?} not to, or a number in 0.0..=0.99"
-        ))),
-        (ReplyFormat::Inkling2, Some(effort)) => Err(ApiError::bad_request(format!(
-            "reasoning_effort {effort} is not supported: send one of {INKLING2_EFFORT_ON:?} \
-             to think, one of {INKLING2_EFFORT_OFF:?} not to, or a number in 0.0..=0.99"
-        ))),
     }
 }
 
@@ -401,24 +438,11 @@ const TEMPLATE_EFFORTS: [&str; 3] = ["low", "medium", "xhigh"];
 /// The Qwen template level for the request's `reasoning_effort`, when that
 /// is a thinking level.
 fn template_effort(obj: &Map<String, Value>) -> Option<&'static str> {
-    let effort = obj.get("reasoning_effort")?;
-    if let Some(level) = effort.as_str() {
-        return match level {
-            "low" => Some("low"),
-            "medium" => Some("medium"),
-            "high" | "xhigh" | "max" => Some("xhigh"),
-            _ => None,
-        };
-    }
-    let number = valid_effort_number(effort)?;
-    if number <= 0.0 {
-        None
-    } else if number <= 0.35 {
-        Some("low")
-    } else if number <= 0.75 {
-        Some("medium")
-    } else {
-        Some("xhigh")
+    match obj.get("reasoning_effort").and_then(Value::as_str) {
+        Some("low") => Some("low"),
+        Some("medium") => Some("medium"),
+        Some("high" | "xhigh" | "max") => Some("xhigh"),
+        _ => None,
     }
 }
 
@@ -597,23 +621,37 @@ pub fn parse_chat_request_with_format(
                 }
             }
         }
-        ReplyFormat::Inkling2 => match chat_template_kwargs.get("reasoning_effort") {
-            None => {
+        ReplyFormat::Inkling2 => {
+            let kwargs_effort = chat_template_kwargs
+                .get("reasoning_effort")
+                .filter(|value| !value.is_null())
+                .cloned();
+            if chat_template_kwargs
+                .get("reasoning_effort")
+                .is_some_and(Value::is_null)
+                && let Some(map) = chat_template_kwargs.as_object_mut()
+            {
+                map.remove("reasoning_effort");
+            }
+            if let Some(level) = kwargs_effort {
+                let (effort_thinks, normalized) =
+                    parse_inkling2_effort(&level, "chat_template_kwargs.reasoning_effort", false)?;
                 if !thinking {
                     chat_template_kwargs["reasoning_effort"] = json!(0.0);
-                } else if let Some(level) = inkling2_template_effort(obj) {
-                    chat_template_kwargs["reasoning_effort"] = level;
+                } else if !effort_thinks {
+                    return Err(ApiError::bad_request(
+                        "chat_template_kwargs.enable_thinking=true conflicts with \
+                         chat_template_kwargs.reasoning_effort=0",
+                    ));
+                } else {
+                    chat_template_kwargs["reasoning_effort"] = normalized;
                 }
+            } else if !thinking {
+                chat_template_kwargs["reasoning_effort"] = json!(0.0);
+            } else if let Some(level) = inkling2_template_effort(obj) {
+                chat_template_kwargs["reasoning_effort"] = level;
             }
-            Some(Value::String(level)) if INKLING2_TEMPLATE_EFFORTS.contains(&level.trim()) => {}
-            Some(level) if valid_effort_number(level).is_some() => {}
-            Some(level) => {
-                return Err(ApiError::bad_request(format!(
-                    "chat_template_kwargs.reasoning_effort {level} is not valid for Inkling-2: \
-                     send one of {INKLING2_TEMPLATE_EFFORTS:?} or a number in 0.0..=0.99"
-                )));
-            }
-        },
+        }
     }
 
     let start_group = match obj.get("start_group") {
@@ -1898,18 +1936,53 @@ mod tests {
             parse_i2("", true).unwrap().chat_template_kwargs.unwrap(),
             json!({"enable_thinking": true})
         );
-        // Client chat_template_kwargs.reasoning_effort accepts floats and Inkling-2 strings.
-        for valid in [
-            r#""high""#,
-            r#""minimal""#,
-            r#""none""#,
-            "0.0",
-            "0.75",
-            "0.99",
+        // Client chat_template_kwargs.reasoning_effort reconciles with request.thinking.
+        for (valid, default_thinking, expected_thinking, expected_kwarg) in [
+            (r#""high""#, false, true, json!("high")),
+            (r#""minimal""#, false, true, json!("minimal")),
+            (r#""none""#, true, false, json!(0.0)),
+            ("0.0", true, false, json!(0.0)),
+            ("0.75", false, true, json!(0.75)),
+            ("0.99", false, true, json!(0.99)),
         ] {
             let extra = format!(r#","chat_template_kwargs":{{"reasoning_effort":{valid}}}"#);
-            assert!(parse_i2(&extra, true).is_ok(), "{valid}");
+            let req = parse_i2(&extra, default_thinking).unwrap();
+            assert_eq!(req.thinking, expected_thinking, "{valid}");
+            assert_eq!(
+                req.chat_template_kwargs.unwrap()["reasoning_effort"],
+                expected_kwarg,
+                "{valid}"
+            );
         }
+        // Explicit enable_thinking=false overrides kwargs.reasoning_effort so prompt & runtime agree.
+        let disabled = parse_i2(
+            r#","chat_template_kwargs":{"enable_thinking":false,"reasoning_effort":"high"}"#,
+            true,
+        )
+        .unwrap();
+        assert!(!disabled.thinking);
+        assert_eq!(
+            disabled.chat_template_kwargs.unwrap()["reasoning_effort"],
+            json!(0.0)
+        );
+        // Explicit enable_thinking=true with kwargs.reasoning_effort=none/0 is rejected as conflicting.
+        assert_eq!(
+            parse_i2(
+                r#","chat_template_kwargs":{"enable_thinking":true,"reasoning_effort":"none"}"#,
+                true,
+            )
+            .unwrap_err()
+            .status,
+            400
+        );
+        // chat_template_kwargs.reasoning_effort=null is treated as omitted.
+        let null_kw =
+            parse_i2(r#","chat_template_kwargs":{"reasoning_effort":null}"#, true).unwrap();
+        assert!(null_kw.thinking);
+        assert_eq!(
+            null_kw.chat_template_kwargs.unwrap(),
+            json!({"enable_thinking": true})
+        );
         for bad in [r#""extreme""#, "-0.01", "1.0", "3", "true"] {
             assert_eq!(
                 parse_i2(&format!(r#","reasoning_effort":{bad}"#), false)
@@ -1929,24 +2002,17 @@ mod tests {
                 "kwargs {bad}"
             );
         }
-        // Qwen also accepts numeric reasoning_effort in 0.0..=0.99 while rejecting out-of-range.
-        let qwen_num =
-            parse(r#"{"messages":[{"role":"user","content":"x"}],"reasoning_effort":0.5}"#)
-                .unwrap();
-        assert!(qwen_num.thinking);
-        assert_eq!(
-            qwen_num.chat_template_kwargs.unwrap()["reasoning_effort"],
-            "medium"
-        );
-        let qwen_zero =
-            parse(r#"{"messages":[{"role":"user","content":"x"}],"reasoning_effort":0.0}"#)
-                .unwrap();
-        assert!(!qwen_zero.thinking);
-        assert_eq!(
-            parse(r#"{"messages":[{"role":"user","content":"x"}],"reasoning_effort":1.0}"#)
+        // Qwen parse_chat_request stays unchanged and rejects numeric reasoning_effort.
+        for qwen_bad in ["0.5", "0.0", "1.0"] {
+            assert_eq!(
+                parse(&format!(
+                    r#"{{"messages":[{{"role":"user","content":"x"}}],"reasoning_effort":{qwen_bad}}}"#
+                ))
                 .unwrap_err()
                 .status,
-            400
-        );
+                400,
+                "qwen {qwen_bad}"
+            );
+        }
     }
 }

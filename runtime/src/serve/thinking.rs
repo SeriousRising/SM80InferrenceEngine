@@ -50,6 +50,32 @@ pub fn close_id(tokenizer: &mut dyn super::tokenizer::Tokenizer) -> Result<i32, 
     Err("the tokenizer has no </think> token".to_owned())
 }
 
+/// The id of the thinking-open token when a format requires an explicit opener
+/// inside the reply before `--thinking-budget` starts counting (Inkling-2 emits
+/// `<|content_thinking|>` inside the reply; Qwen already opened `<think>\n` in
+/// the prompt, so its open id is `None`).
+pub fn open_id_for(
+    format: ReplyFormat,
+    tokenizer: &mut dyn super::tokenizer::Tokenizer,
+) -> Result<Option<i32>, String> {
+    match format {
+        ReplyFormat::Qwen => Ok(None),
+        ReplyFormat::Inkling2 => {
+            let (open, _) = tokenizer
+                .token_ids(super::inkling2::RAW_CONTENT_THINKING, &[])
+                .map_err(|error| error.to_string())?;
+            open.and_then(|id| i32::try_from(id).ok())
+                .map(Some)
+                .ok_or_else(|| {
+                    format!(
+                        "the tokenizer has no {} token",
+                        super::inkling2::RAW_CONTENT_THINKING
+                    )
+                })
+        }
+    }
+}
+
 /// The id of the thinking-close token for an explicit [`ReplyFormat`].
 pub fn close_id_for(
     format: ReplyFormat,

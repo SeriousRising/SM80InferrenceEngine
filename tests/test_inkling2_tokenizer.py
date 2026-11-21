@@ -297,6 +297,86 @@ class Inkling2TokenizerTests(unittest.TestCase):
                     tok, [{"role": "user", "content": "hi"}], {"reasoning_effort": bad}
                 )
 
+        # Explicit enable_thinking=False overrides positive reasoning_effort so prompt & runtime agree.
+        ids_disabled = tokenize.encode_chat(
+            tok,
+            [{"role": "user", "content": "hi"}],
+            {"enable_thinking": False, "reasoning_effort": "high"},
+        )
+        self.assertIn(
+            "Thinking effort level: 0<|end_message|>",
+            tok.decode(ids_disabled, skip_special_tokens=False),
+        )
+
+    def test_markers_preserve_dictsort_and_tojson_key_ordering(self):
+        tok = FakeInkling2Tokenizer()
+        messages = [
+            {"role": "user", "content": "run"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "check",
+                            "arguments": json.dumps({">min": 1, "max": 2, "<|end_message|>": 3, "z": 4}),
+                        },
+                    }
+                ],
+            },
+        ]
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "check",
+                    "description": "check bounds",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "b": {"type": "integer"},
+                            ">a": {"type": "integer"},
+                        },
+                    },
+                },
+            }
+        ]
+        ids = tokenize.encode_chat(tok, messages, {"enable_thinking": True}, tools=tools)
+        decoded = tok.decode(ids, skip_special_tokens=False)
+        # Keys must remain sorted in exact ASCII/code-point order: "<|end_message|>" < ">min" < "max" < "z"
+        self.assertIn(
+            '{"name":"check","args":{"<|end_message|>":3,">min":1,"max":2,"z":4}}',
+            decoded,
+        )
+        # Tool schema properties must keep ">a" before "b".
+        self.assertIn('">a":{"type":"integer"},"b":{"type":"integer"}', decoded)
+        # And quoted <|end_message|> in the key must NOT have become a control token id!
+        baseline_ids = tokenize.encode_chat(
+            tok,
+            [
+                {"role": "user", "content": "run"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "check",
+                                "arguments": json.dumps({"a": 1, "b": 2, "c": 3, "d": 4}),
+                            },
+                        }
+                    ],
+                },
+            ],
+            {"enable_thinking": True},
+            tools=tools,
+        )
+        self.assertEqual(self.controls(ids), self.controls(baseline_ids))
+
     def test_assistant_tool_calls_arguments_canonicalized_before_template(self):
         tok = FakeInkling2Tokenizer()
         messages = [
@@ -338,8 +418,8 @@ class Inkling2TokenizerTests(unittest.TestCase):
         )
         self.assertIn("<|message_tool|>get_weather<|content_text|>18C<|end_message|>", decoded)
 
-        # Malformed or non-object JSON arguments fail cleanly.
-        for bad_args in ("not json", "[1, 2]", "42", 7):
+        # Malformed, non-object, or non-finite JSON arguments fail cleanly.
+        for bad_args in ("not json", "[1, 2]", "42", '{"x": NaN}', '{"x": Infinity}', 7):
             bad_messages = [
                 {"role": "user", "content": "go"},
                 {

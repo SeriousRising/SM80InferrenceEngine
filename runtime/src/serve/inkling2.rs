@@ -83,6 +83,49 @@ pub fn is_inkling2_tokenizer(tokenizer: &mut dyn Tokenizer) -> bool {
     true
 }
 
+/// Structural Inkling-2 token ids resolved once per detokenizer for exact,
+/// split-invariant `reasoning_tokens` accounting (matching [`Inkling2ReplyStream`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inkling2TokenIds {
+    pub content_thinking: i32,
+    exit_ids: Vec<i32>,
+}
+
+impl Inkling2TokenIds {
+    pub fn resolve(tokenizer: &mut dyn Tokenizer) -> Option<Self> {
+        let content_thinking = tokenizer
+            .token_ids(RAW_CONTENT_THINKING, &[])
+            .ok()?
+            .0
+            .and_then(|id| i32::try_from(id).ok())?;
+        let mut exit_ids = Vec::with_capacity(7);
+        for token in [
+            RAW_END_MESSAGE,
+            RAW_CONTENT_MODEL_END_SAMPLING,
+            RAW_MESSAGE_MODEL,
+            RAW_CONTENT_TEXT,
+            RAW_CONTENT_TOOL_ERROR,
+            RAW_CONTENT_INVOKE_TOOL_TEXT,
+            RAW_CONTENT_INVOKE_TOOL_JSON,
+        ] {
+            if let Ok((Some(id), _)) = tokenizer.token_ids(token, &[])
+                && let Ok(id32) = i32::try_from(id)
+                && !exit_ids.contains(&id32)
+            {
+                exit_ids.push(id32);
+            }
+        }
+        Some(Self {
+            content_thinking,
+            exit_ids,
+        })
+    }
+
+    pub fn is_reasoning_exit(&self, token: i32) -> bool {
+        self.exit_ids.contains(&token)
+    }
+}
+
 /// Resolves Inkling-2 stop token ids (`<|content_model_end_sampling|>`,
 /// `<|endoftext|>`, `<|message_user|>`) from `tokenizer`.
 pub fn stop_token_ids(tokenizer: &mut dyn Tokenizer) -> Result<Vec<i64>, String> {
