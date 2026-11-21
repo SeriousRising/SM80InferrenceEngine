@@ -75,7 +75,7 @@ pub const DEVICE_RANGE_DONTNEED_MIN_BYTES: usize = 64 * 1024;
 
 const HOST_HASH_MAX_BATCH: usize = 8;
 const LARGE_RUN_TAIL_SPLIT_MIN_BYTES: usize = 64 * 1024 * 1024;
-const LARGE_RUN_TAIL_CHUNK: usize = 2;
+const LARGE_RUN_TAIL_CHUNK: usize = 1;
 
 /// Asks the kernel to page `bytes` in without blocking (`MADV_WILLNEED`).
 /// Best-effort: a hint for a mapped range about to be read, so the later
@@ -236,9 +236,11 @@ pub fn drop_device_range_page_cache(source: &DeviceRangeSource<'_>) {
 ///
 /// Consecutive equal-length items are normally grouped in batches of up to 8.
 /// For large equal-length runs (`>= 64 MiB`) that spill past a single wave of
-/// `available_workers` cores, the final batch of the run (up to 8 items) is
-/// split into 2-item chunks so idle cores absorb the tail in parallel instead
-/// of leaving one core running an 8-item straggler wave alone.
+/// `available_workers` cores and have enough idle cores in the final wave to
+/// absorb the final batch individually, that final batch (up to 8 items) is
+/// split into 1-item chunks so idle cores run single-buffer `sha256` in
+/// parallel instead of paying full 8-lane AVX2 latency on one straggler core
+/// or padding redundant AVX2 lanes.
 fn plan_host_hash_batches(
     lengths: &[usize],
     available_workers: usize,
@@ -254,14 +256,17 @@ fn plan_host_hash_batches(
         }
         let run_len = run_end - run_start;
         let full_batches = run_len.div_ceil(HOST_HASH_MAX_BATCH);
-        let split_tail = target_len >= LARGE_RUN_TAIL_SPLIT_MIN_BYTES
+        let tail_len = match run_len % HOST_HASH_MAX_BATCH {
+            0 => HOST_HASH_MAX_BATCH,
+            rem => rem,
+        };
+        let tail_workers = workers - ((batches.len() + full_batches - 1) % workers);
+        let split_tail = workers > 1
+            && target_len >= LARGE_RUN_TAIL_SPLIT_MIN_BYTES
             && run_len > HOST_HASH_MAX_BATCH
-            && batches.len() + full_batches > workers;
+            && batches.len() + full_batches > workers
+            && tail_workers >= tail_len;
         if split_tail {
-            let tail_len = match run_len % HOST_HASH_MAX_BATCH {
-                0 => HOST_HASH_MAX_BATCH,
-                rem => rem,
-            };
             let bulk_end = run_end - tail_len;
             let mut pos = run_start;
             while pos < bulk_end {
@@ -1108,7 +1113,7 @@ mod tests {
     #[test]
     fn plan_host_hash_batches_splits_large_run_tail_only_when_spilling() {
         // 1 embed_tokens (1.27 GiB) + 128 PLE shards (400 MiB) on 16 workers:
-        // must produce 1 + 15x8 + 4x2 = 20 batches covering 0..129 once each.
+        // must produce 1 + 15x8 + 8x1 = 24 batches covering 0..129 once each.
         let embed_len = 1_365_000_000usize;
         let ple_len = 400 * 1024 * 1024usize;
         let mut items: Vec<(String, usize)> = Vec::with_capacity(129);
@@ -1121,7 +1126,7 @@ mod tests {
         let sizes: Vec<usize> = batches.iter().map(|r| r.len()).collect();
         let mut expected_sizes = vec![1usize];
         expected_sizes.extend(std::iter::repeat_n(8usize, 15));
-        expected_sizes.extend(std::iter::repeat_n(2usize, 4));
+        expected_sizes.extend(std::iter::repeat_n(1usize, 8));
         assert_eq!(sizes, expected_sizes);
 
         // Every index 0..129 covered exactly once in strictly ascending order, and
@@ -1143,12 +1148,12 @@ mod tests {
         assert_eq!(covered, (0..129).collect::<Vec<_>>());
 
         // Non-multiple-of-8 large spillover run: 1 embed + 125 PLE shards on 16 workers ->
-        // 1 + 15x8 + [2, 2, 1].
+        // 1 + 15x8 + 5x1.
         let batches_125 = plan_host_hash_batches(&lengths[..126], 16);
         let sizes_125: Vec<usize> = batches_125.iter().map(|r| r.len()).collect();
         let mut expected_125 = vec![1usize];
         expected_125.extend(std::iter::repeat_n(8usize, 15));
-        expected_125.extend([2usize, 2, 1]);
+        expected_125.extend(std::iter::repeat_n(1usize, 5));
         assert_eq!(sizes_125, expected_125);
 
         // No spillover: 128 large shards alone on 16 workers -> 16x8 (single wave).
@@ -1156,6 +1161,29 @@ mod tests {
         assert_eq!(
             no_spill.iter().map(|r| r.len()).collect::<Vec<_>>(),
             vec![8usize; 16]
+        );
+
+        // Single-worker host never splits large runs (keeps full 8-wide AVX2 batches).
+        let single_worker = plan_host_hash_batches(&lengths[1..17], 1);
+        assert_eq!(
+            single_worker.iter().map(|r| r.len()).collect::<Vec<_>>(),
+            vec![8usize, 8]
+        );
+
+        // Congested final wave: 1 embed + 25x8 (200) shards on 16 workers has 10
+        // batches in wave 2 (9 non-tail batches), leaving only 7 workers (< 8 tail items),
+        // so keep full 8-wide AVX2 batches.
+        let mut congested = vec![embed_len];
+        congested.extend(std::iter::repeat_n(ple_len, 25 * 8));
+        let congested_batches = plan_host_hash_batches(&congested, 16);
+        let mut expected_congested = vec![1usize];
+        expected_congested.extend(std::iter::repeat_n(8usize, 25));
+        assert_eq!(
+            congested_batches
+                .iter()
+                .map(|r| r.len())
+                .collect::<Vec<_>>(),
+            expected_congested
         );
 
         // run_len <= 8 never splits even when spilling past workers.

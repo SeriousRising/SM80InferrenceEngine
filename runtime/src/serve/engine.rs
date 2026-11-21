@@ -25,10 +25,10 @@ use crate::executor::mtp::{
     draft_next_round_with_hook, forced_accept, forced_rows_of, should_stop_adaptive,
 };
 use crate::executor::{
-    DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels,
-    GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_LARGE_STEP_TOKENS, MAX_REQUESTS,
-    MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits, Request,
-    SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors_cached,
+    DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorError, ExecutorOptions,
+    GdnKernels, GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_LARGE_STEP_TOKENS,
+    MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits,
+    Request, SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors_cached,
     open_host_tensors_from_manifest_cached, pp_layer_ranges,
 };
 use crate::host_tensors::{MappedFile, VerifiedHostCache};
@@ -794,7 +794,8 @@ impl<'files> Prevalidator<'_, 'files> {
             .ok_or("rank-1 package already consumed")?;
         let validated = rx
             .recv()
-            .map_err(|_| "rank-1 pre-validation worker exited unexpectedly")??;
+            .map_err(|_| "rank-1 pre-validation worker exited unexpectedly")?
+            .map_err(ExecutorError::Package)?;
         Ok(validated)
     }
 
@@ -807,7 +808,8 @@ impl<'files> Prevalidator<'_, 'files> {
         };
         let validated = rx
             .recv()
-            .map_err(|_| "MTP pre-validation worker exited unexpectedly")??;
+            .map_err(|_| "MTP pre-validation worker exited unexpectedly")?
+            .map_err(ExecutorError::Package)?;
         Ok(Some(validated))
     }
 }
@@ -872,16 +874,34 @@ where
                     if cancel_bg.load(Ordering::Acquire) {
                         return;
                     }
-                    let validated = ExecutionPackage::parse(bytes)
-                        .and_then(|pkg| pkg.validate_with_max_workers(max_workers));
+                    let validated = match ExecutionPackage::parse(bytes) {
+                        Ok(pkg) => {
+                            let Some(res) =
+                                pkg.validate_with_max_workers_cancellable(max_workers, &cancel_bg)
+                            else {
+                                return;
+                            };
+                            res
+                        }
+                        Err(err) => Err(err),
+                    };
                     let _ = tx.send(validated);
                 }
                 if let (Some(bytes), Some(tx)) = (mtp_bytes, mtp_tx) {
                     if cancel_bg.load(Ordering::Acquire) {
                         return;
                     }
-                    let validated = ExecutionPackage::parse(bytes)
-                        .and_then(|pkg| pkg.validate_with_max_workers(max_workers));
+                    let validated = match ExecutionPackage::parse(bytes) {
+                        Ok(pkg) => {
+                            let Some(res) =
+                                pkg.validate_with_max_workers_cancellable(max_workers, &cancel_bg)
+                            else {
+                                return;
+                            };
+                            res
+                        }
+                        Err(err) => Err(err),
+                    };
                     let _ = tx.send(validated);
                 }
             }))
@@ -983,7 +1003,6 @@ pub fn load_engine(
     let (rank0_layers, rank1_layers) = pp_layer_ranges(config.pp_split)?;
     let context0: &'static Context = Box::leak(Box::new(Context::new(config.device0)?));
     require_sm80(context0)?;
-    let mapped0 = MappedFile::open(rank0_package)?;
     let options0 = ExecutorOptions {
         pipeline_payload: true,
         layers: Some(rank0_layers),
@@ -996,6 +1015,7 @@ pub fn load_engine(
         config.mtp_package.as_deref(),
         PREVALIDATE_MAX_WORKERS,
         |prevalidator| {
+            let mapped0 = MappedFile::open(rank0_package)?;
             let rank0 = load_mapped_rank(
                 context0,
                 mapped0.bytes(),
@@ -1003,6 +1023,7 @@ pub fn load_engine(
                 &options0,
                 &mut host_cache,
             )?;
+            drop(mapped0);
             if !rank0.has_embedding() {
                 return Err("rank-0 package has no embed_tokens.weight".into());
             }
@@ -13037,8 +13058,11 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            r1_hash_err.to_string().contains("rank1.corrupt_weight"),
-            "expected rank1 HashMismatch to beat mtp error, got {r1_hash_err}"
+            r1_hash_err
+                .downcast_ref::<ExecutorError>()
+                .is_some_and(|e| matches!(e, ExecutorError::Package(_)))
+                && r1_hash_err.to_string().contains("rank1.corrupt_weight"),
+            "expected rank1 ExecutorError::Package(HashMismatch) to beat mtp error, got {r1_hash_err}"
         );
 
         let r1_open_err = run_with_prevalidated_packages(
@@ -13072,8 +13096,11 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            mtp_hash_err.to_string().contains("mtp.corrupt_weight"),
-            "expected mtp HashMismatch, got {mtp_hash_err}"
+            mtp_hash_err
+                .downcast_ref::<ExecutorError>()
+                .is_some_and(|e| matches!(e, ExecutorError::Package(_)))
+                && mtp_hash_err.to_string().contains("mtp.corrupt_weight"),
+            "expected mtp ExecutorError::Package(HashMismatch), got {mtp_hash_err}"
         );
 
         let mtp_open_err = run_with_prevalidated_packages(
@@ -13093,6 +13120,20 @@ mod tests {
                 .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound),
             "expected mtp NotFound IO error, got {mtp_open_err}"
         );
+
+        // Case 6: panic inside `body` unwinds cleanly through `Prevalidator::drop`
+        // (cancelling and joining the background thread without double-panic).
+        let panicked = std::panic::catch_unwind(|| {
+            let _ = run_with_prevalidated_packages(
+                &rank1_valid_path,
+                Some(&mtp_valid_path),
+                PREVALIDATE_MAX_WORKERS,
+                |_prevalidator| -> Result<(), Box<dyn Error>> {
+                    panic!("simulated rank0 panic");
+                },
+            );
+        });
+        assert!(panicked.is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -724,6 +724,137 @@ impl<'a> ExecutionPackage<'a> {
         self,
         max_workers: usize,
     ) -> Result<ValidatedPackage<'a>, PackageError> {
+        self.validate_with_max_workers_impl(max_workers, None)
+            .expect("uncancellable validation cannot be cancelled")
+    }
+
+    /// Same as [`Self::validate_with_max_workers`], checking `cancel` between hash
+    /// batches so background pre-validation exits promptly if the caller aborts.
+    /// Returns `None` when cancelled before completion.
+    pub(crate) fn validate_with_max_workers_cancellable(
+        self,
+        max_workers: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<Result<ValidatedPackage<'a>, PackageError>> {
+        self.validate_with_max_workers_impl(max_workers, Some(cancel))
+    }
+
+    fn validate_with_max_workers_impl(
+        self,
+        max_workers: usize,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<Result<ValidatedPackage<'a>, PackageError>> {
+        if let Err(err) = self.validate_manifest_structure() {
+            return Some(Err(err));
+        }
+        // Hash in parallel, scheduling largest tensors first (LPT) and grouping equal-length
+        // inline tensors into batches of up to 8 for AVX2 multi-buffer SHA-256 while preserving
+        // deterministic lowest-index `HashMismatch` reporting across all workers.
+        let tensors = &self.manifest.tensors;
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let mismatch = if tensors.is_empty() {
+            None
+        } else {
+            let mut order: Vec<usize> = (0..tensors.len()).collect();
+            order.sort_by(|&left, &right| {
+                tensors[right]
+                    .byte_length
+                    .cmp(&tensors[left].byte_length)
+                    .then_with(|| left.cmp(&right))
+            });
+            let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
+            let mut start = 0usize;
+            while start < order.len() {
+                let target_len = tensors[order[start]].byte_length;
+                let mut end = start + 1;
+                while end < order.len()
+                    && end - start < 8
+                    && tensors[order[end]].byte_length == target_len
+                {
+                    end += 1;
+                }
+                batches.push(start..end);
+                start = end;
+            }
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let earliest_mismatch = std::sync::atomic::AtomicUsize::new(usize::MAX);
+            let workers = std::thread::available_parallelism()
+                .map_or(4, usize::from)
+                .min(max_workers.max(1))
+                .min(batches.len().max(1));
+            let bytes = self.bytes;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        let next = &next;
+                        let earliest_mismatch = &earliest_mismatch;
+                        let cancelled = &cancelled;
+                        let order = &order;
+                        let batches = &batches;
+                        scope.spawn(move || {
+                            let mut active_indices = Vec::with_capacity(8);
+                            let mut active_slices = Vec::with_capacity(8);
+                            let mut local_min: Option<usize> = None;
+                            while let Some(batch) =
+                                batches.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                            {
+                                if cancel.is_some_and(|flag| {
+                                    flag.load(std::sync::atomic::Ordering::Acquire)
+                                }) {
+                                    cancelled.store(true, std::sync::atomic::Ordering::Release);
+                                    break;
+                                }
+                                let bound =
+                                    earliest_mismatch.load(std::sync::atomic::Ordering::Acquire);
+                                active_indices.clear();
+                                active_slices.clear();
+                                for &index in &order[batch.clone()] {
+                                    if index >= bound {
+                                        break;
+                                    }
+                                    let tensor = &tensors[index];
+                                    let t_start = tensor.offset as usize;
+                                    let t_end = t_start + tensor.byte_length as usize;
+                                    active_indices.push(index);
+                                    active_slices.push(&bytes[t_start..t_end]);
+                                }
+                                if active_slices.is_empty() {
+                                    continue;
+                                }
+                                let digests = crate::sha256_mb::sha256_equal_batch(&active_slices);
+                                for (index, actual) in active_indices.iter().copied().zip(digests) {
+                                    if actual != tensors[index].sha256 {
+                                        earliest_mismatch
+                                            .fetch_min(index, std::sync::atomic::Ordering::AcqRel);
+                                        local_min =
+                                            Some(local_min.map_or(index, |prev| prev.min(index)));
+                                        break;
+                                    }
+                                }
+                            }
+                            local_min
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().expect("hash worker panicked"))
+                    .min()
+            })
+        };
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        if let Some(index) = mismatch {
+            return Some(Err(PackageError::HashMismatch(tensors[index].name.clone())));
+        }
+        Some(Ok(ValidatedPackage {
+            manifest: self.manifest,
+            bytes: self.bytes,
+        }))
+    }
+
+    fn validate_manifest_structure(&self) -> Result<(), PackageError> {
         if self.manifest.file_bytes != self.bytes.len() as u64 {
             return Err(PackageError::FileSizeMismatch {
                 declared: self.manifest.file_bytes,
@@ -960,100 +1091,7 @@ impl<'a> ExecutionPackage<'a> {
                 });
             }
         }
-        // Hash in parallel, scheduling largest tensors first (LPT) and grouping equal-length
-        // inline tensors into batches of up to 8 for AVX2 multi-buffer SHA-256 while preserving
-        // deterministic lowest-index `HashMismatch` reporting across all workers.
-        let tensors = &self.manifest.tensors;
-        let mismatch = if tensors.is_empty() {
-            None
-        } else {
-            let mut order: Vec<usize> = (0..tensors.len()).collect();
-            order.sort_by(|&left, &right| {
-                tensors[right]
-                    .byte_length
-                    .cmp(&tensors[left].byte_length)
-                    .then_with(|| left.cmp(&right))
-            });
-            let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
-            let mut start = 0usize;
-            while start < order.len() {
-                let target_len = tensors[order[start]].byte_length;
-                let mut end = start + 1;
-                while end < order.len()
-                    && end - start < 8
-                    && tensors[order[end]].byte_length == target_len
-                {
-                    end += 1;
-                }
-                batches.push(start..end);
-                start = end;
-            }
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let earliest_mismatch = std::sync::atomic::AtomicUsize::new(usize::MAX);
-            let workers = std::thread::available_parallelism()
-                .map_or(4, usize::from)
-                .min(max_workers.max(1))
-                .min(batches.len().max(1));
-            let bytes = self.bytes;
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..workers)
-                    .map(|_| {
-                        let next = &next;
-                        let earliest_mismatch = &earliest_mismatch;
-                        let order = &order;
-                        let batches = &batches;
-                        scope.spawn(move || {
-                            let mut active_indices = Vec::with_capacity(8);
-                            let mut active_slices = Vec::with_capacity(8);
-                            let mut local_min: Option<usize> = None;
-                            while let Some(batch) =
-                                batches.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                            {
-                                let bound =
-                                    earliest_mismatch.load(std::sync::atomic::Ordering::Acquire);
-                                active_indices.clear();
-                                active_slices.clear();
-                                for &index in &order[batch.clone()] {
-                                    if index >= bound {
-                                        break;
-                                    }
-                                    let tensor = &tensors[index];
-                                    let t_start = tensor.offset as usize;
-                                    let t_end = t_start + tensor.byte_length as usize;
-                                    active_indices.push(index);
-                                    active_slices.push(&bytes[t_start..t_end]);
-                                }
-                                if active_slices.is_empty() {
-                                    continue;
-                                }
-                                let digests = crate::sha256_mb::sha256_equal_batch(&active_slices);
-                                for (index, actual) in active_indices.iter().copied().zip(digests) {
-                                    if actual != tensors[index].sha256 {
-                                        earliest_mismatch
-                                            .fetch_min(index, std::sync::atomic::Ordering::AcqRel);
-                                        local_min =
-                                            Some(local_min.map_or(index, |prev| prev.min(index)));
-                                        break;
-                                    }
-                                }
-                            }
-                            local_min
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .filter_map(|handle| handle.join().expect("hash worker panicked"))
-                    .min()
-            })
-        };
-        if let Some(index) = mismatch {
-            return Err(PackageError::HashMismatch(tensors[index].name.clone()));
-        }
-        Ok(ValidatedPackage {
-            manifest: self.manifest,
-            bytes: self.bytes,
-        })
+        Ok(())
     }
 }
 
