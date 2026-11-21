@@ -1,0 +1,818 @@
+#!/usr/bin/env python3
+"""Parity and microbenchmark harness for Unit I5 SM80 Inkling-2 & DSpark attention kernels.
+
+Default behavior is a safe dry-run that touches no GPU, writes no files, and prints
+the planned parity matrix, boundary coverage, and static shared-memory budgets as JSON.
+Pass `--execute --kernels DIR` on an SM80 GPU host (VM131) to compare all 7 CUDA kernels
+against the exact mathematical oracles in `tools/reference_inkling2.py`:
+  - `inkling_qkv_prep_cuda` + `inkling_rel_logits_cuda` (SWA wrap, Global `pos > 8192` tau)
+  - `inkling_swa_attn_cuda` (SWA-1024 ring wrap, `dist` boundaries 0/1/1023/1024, dynamic sink)
+  - `inkling_global_attn_split_cuda` + `inkling_global_attn_merge_cuda` (split-K, `pos > 8192`,
+    empty splits, `T=1/4/8/256`)
+  - `dspark_ctx_kv_rope_cache_cuda` + `dspark_bidir_block_attn_cuda` (NeoX RoPE, SWA ring +
+    Global persistent KV, bidirectional block-8 unmasked attention)
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+from typing import Any
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.inkling_attn_cuda import (
+    BN,
+    CUBIN_SOURCES,
+    DEFAULT_SM_COUNT,
+    DSPARK_BLOCK_LEN,
+    DSPARK_ROPE_THETA,
+    D_REL,
+    GQA,
+    HEADS,
+    HEAD_DIM,
+    KERNEL_CONFIGS,
+    KV_HEADS,
+    LOG_SCALING_ALPHA,
+    LOG_SCALING_N_FLOOR,
+    QK_L2_CLIP_THRESHOLD,
+    REL_EXTENT,
+    REL_L2_CLIP_THRESHOLD,
+    RMS_NORM_EPS,
+    SLIDING_WINDOW,
+    STATIC_SMEM_BUDGETS,
+    global_attn_splits,
+)
+from tools.reference_inkling2 import (
+    apply_rope_neox,
+    bf16_round,
+    l2_clip,
+    rms_norm,
+    rms_norm_no_gamma,
+    sigmoid_f32,
+    softmax_f32,
+)
+
+TEST_TS = (1, 4, 8, 256)
+SWA_BOUNDARY_POSITIONS = (0, 1, 31, 32, 1023, 1024, 1025, 2050)
+GLOBAL_BOUNDARY_POSITIONS = (0, 1, 1023, 1024, 1055, 2048, 8191, 8192, 9000)
+DIST_BOUNDARIES = (0, 1, 1023, 1024)
+SPLIT_SWEEP = (1, 2, 4, 8, 16)
+DSPARK_CTX_LENS = (0, 1, 37, 1024, 1025, 1500)
+DSPARK_BATCH_SIZES = (1, 4, 8)
+MAX_ABS_TOL_BF16 = 2e-2
+MAX_ABS_TOL_PREP = 5e-3
+
+
+def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> dict[str, Any]:
+    global_matrix = []
+    for t_len in TEST_TS:
+        for max_pos in (1023, 1024, 2048, 8192, 16384):
+            splits = global_attn_splits(t_len, max_pos, sm_count)
+            global_matrix.append({
+                "T": t_len,
+                "max_position": max_pos,
+                "splits": splits,
+                "ctas": t_len * KV_HEADS * splits,
+            })
+    return {
+        "mode": "dry-run",
+        "sources": {cubin: str(src) for cubin, src in CUBIN_SOURCES},
+        "kernels_dir": str(kernels_dir) if kernels_dir is not None else None,
+        "kernels": [cfg[0] for cfg in KERNEL_CONFIGS],
+        "static_smem_budgets_bytes": dict(STATIC_SMEM_BUDGETS),
+        "geometry": {
+            "HEADS": HEADS,
+            "KV_HEADS": KV_HEADS,
+            "GQA": GQA,
+            "D": HEAD_DIM,
+            "D_REL": D_REL,
+            "REL_EXTENT": REL_EXTENT,
+            "SLIDING_WINDOW": SLIDING_WINDOW,
+            "DSPARK_BLOCK_LEN": DSPARK_BLOCK_LEN,
+            "BN": BN,
+        },
+        "test_T_values": list(TEST_TS),
+        "swa_boundary_positions": list(SWA_BOUNDARY_POSITIONS),
+        "global_boundary_positions": list(GLOBAL_BOUNDARY_POSITIONS),
+        "dist_boundaries": list(DIST_BOUNDARIES),
+        "global_split_sweep": list(SPLIT_SWEEP),
+        "global_matrix": global_matrix,
+        "dspark_ctx_lens": list(DSPARK_CTX_LENS),
+        "dspark_batch_sizes": list(DSPARK_BATCH_SIZES),
+        "tolerances": {
+            "prep_max_abs": MAX_ABS_TOL_PREP,
+            "attn_max_abs": MAX_ABS_TOL_BF16,
+        },
+    }
+
+
+class Driver:
+    def __init__(self) -> None:
+        self.lib = ctypes.CDLL("libcuda.so.1")
+        self.check(self.lib.cuInit(0))
+        self.lib.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+        self.lib.cuModuleGetFunction.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+        ]
+        self.lib.cuLaunchKernel.argtypes = [
+            ctypes.c_void_p,
+            *([ctypes.c_uint] * 7),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+
+    @staticmethod
+    def check(result: int) -> None:
+        if result:
+            raise RuntimeError(f"CUDA driver error {result}")
+
+    def load_pack(self, directory: Path) -> dict[str, tuple[dict[str, Any], ctypes.c_void_p]]:
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        if manifest.get("format") != "sm80-cuda-kernels/v1":
+            raise RuntimeError(f"unexpected manifest format: {manifest.get('format')}")
+        digests: dict[str, str] = {}
+        modules: dict[str, ctypes.c_void_p] = {}
+        functions: dict[str, tuple[dict[str, Any], ctypes.c_void_p]] = {}
+        for spec in manifest["kernels"]:
+            cubin_name = spec["cubin"]
+            if cubin_name not in modules:
+                image = (directory / cubin_name).read_bytes()
+                actual = hashlib.sha256(image).hexdigest()
+                digests[cubin_name] = actual
+                if actual != spec["sha256"]:
+                    raise RuntimeError(f"SHA-256 mismatch for {spec['name']} ({cubin_name})")
+                module = ctypes.c_void_p()
+                buf = ctypes.create_string_buffer(image)
+                self.check(self.lib.cuModuleLoadData(ctypes.byref(module), buf))
+                modules[cubin_name] = module
+            elif digests[cubin_name] != spec["sha256"]:
+                raise RuntimeError(f"SHA-256 mismatch for {spec['name']} ({cubin_name})")
+            fn = ctypes.c_void_p()
+            self.check(
+                self.lib.cuModuleGetFunction(
+                    ctypes.byref(fn), modules[cubin_name], spec["entry_symbol"].encode()
+                )
+            )
+            functions[spec["name"]] = (spec, fn)
+        return functions
+
+    def launch(
+        self,
+        entry: tuple[dict[str, Any], ctypes.c_void_p],
+        grid: tuple[int, int, int],
+        block: tuple[int, int, int],
+        shared: int,
+        arguments: list[Any],
+        stream: int,
+    ) -> None:
+        import torch
+
+        spec, fn = entry
+        assert len(arguments) == len(spec["arguments"]), (
+            f"{spec['name']}: expected {len(spec['arguments'])} args, got {len(arguments)}"
+        )
+        values = []
+        for value, arg in zip(arguments, spec["arguments"], strict=True):
+            if arg["type"].startswith("*"):
+                ptr = value.data_ptr() if isinstance(value, torch.Tensor) else int(value)
+                values.append(ctypes.c_uint64(ptr))
+            elif arg["type"] == "i32":
+                values.append(ctypes.c_int32(int(value)))
+            elif arg["type"] == "fp32":
+                values.append(ctypes.c_float(float(value)))
+            else:
+                raise RuntimeError(f"unsupported arg type {arg['type']}")
+        pointers = (ctypes.c_void_p * len(values))(*[ctypes.addressof(v) for v in values])
+        self.check(self.lib.cuLaunchKernel(fn, *grid, *block, shared, stream, pointers, None))
+
+
+# ---------------------------------------------------------------------------
+# Exact NumPy oracles wrapping `tools/reference_inkling2.py`
+# ---------------------------------------------------------------------------
+
+
+def reference_qkv_prep(
+    q_in: np.ndarray,
+    r_in: np.ndarray,
+    k_in: np.ndarray,
+    v_in: np.ndarray,
+    q_scale: np.ndarray,
+    rel_scale: np.ndarray,
+    slot_ids: np.ndarray,
+    positions: np.ndarray,
+    k_cache: np.ndarray,
+    v_cache: np.ndarray,
+    *,
+    sliding_window_size: int,
+    is_sliding: bool,
+    log_scaling_n_floor: int | None = LOG_SCALING_N_FLOOR,
+    log_scaling_alpha: float = LOG_SCALING_ALPHA,
+    qk_clip_thresh: float = QK_L2_CLIP_THRESHOLD,
+    rel_clip_thresh: float = REL_L2_CLIP_THRESHOLD,
+    rms_norm_eps: float = RMS_NORM_EPS,
+    use_value_norm: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Exact oracle matching `tools/reference_inkling2.py:864-891`."""
+    q = l2_clip(q_in, qk_clip_thresh, q_scale[None, :, :])
+    r = l2_clip(r_in, rel_clip_thresh, rel_scale[None, :, :])
+    k = l2_clip(k_in, qk_clip_thresh, None)
+    v = bf16_round(rms_norm_no_gamma(v_in, rms_norm_eps)) if use_value_norm else bf16_round(v_in)
+
+    if not is_sliding and log_scaling_n_floor is not None and log_scaling_n_floor > 0:
+        pos_1 = np.maximum(positions.astype(np.float32) + np.float32(1.0), np.float32(1.0))
+        tau = np.float32(1.0) + np.float32(log_scaling_alpha) * np.log(
+            np.maximum(pos_1 / np.float32(log_scaling_n_floor), np.float32(1.0))
+        ).astype(np.float32)
+        q = bf16_round(q.astype(np.float32) * tau[:, None, None])
+        r = bf16_round(r.astype(np.float32) * tau[:, None, None])
+
+    k_out_cache = k_cache.copy()
+    v_out_cache = v_cache.copy()
+    stride = k_out_cache.shape[1]
+    eff_win = sliding_window_size if sliding_window_size > 0 else stride
+    for tok in range(q_in.shape[0]):
+        slot = int(slot_ids[tok])
+        pos = int(positions[tok])
+        if slot < 0 or pos < 0:
+            continue
+        cpos = (pos % eff_win) if is_sliding else pos
+        if 0 <= cpos < stride:
+            k_out_cache[slot, cpos] = k[tok]
+            v_out_cache[slot, cpos] = v[tok]
+    return q, r, k_out_cache, v_out_cache
+
+
+def reference_inkling_attn(
+    q: np.ndarray,
+    r: np.ndarray,
+    rel_proj: np.ndarray,
+    sink_logits: np.ndarray,
+    gate_attn: np.ndarray,
+    k_cache: np.ndarray,
+    v_cache: np.ndarray,
+    slot_ids: np.ndarray,
+    positions: np.ndarray,
+    *,
+    is_sliding: bool,
+    sliding_window_size: int = SLIDING_WINDOW,
+    rel_extent: int = REL_EXTENT,
+    scale: float = HEAD_DIM**-0.5,
+) -> np.ndarray:
+    """Exact oracle matching `tools/reference_inkling2.py:917-947` on ring/linear KV caches."""
+    m, heads, d = q.shape
+    kv_heads = k_cache.shape[2]
+    group = heads // kv_heads
+    rel_logits = bf16_round(
+        (r.astype(np.float64) @ rel_proj.astype(np.float64)).astype(np.float32)
+    )
+    out = np.zeros((m, heads, d), dtype=np.float32)
+    stride = k_cache.shape[1]
+    for row in range(m):
+        slot = int(slot_ids[row])
+        pos = int(positions[row])
+        if slot < 0 or pos < 0:
+            continue
+        if is_sliding:
+            k_end = pos + 1
+            k_start = max(0, k_end - sliding_window_size)
+            cpos = np.arange(k_start, k_end, dtype=np.int64) % sliding_window_size
+        else:
+            k_start = 0
+            k_end = min(pos + 1, stride)
+            cpos = np.arange(k_start, k_end, dtype=np.int64)
+        k_seq = k_cache[slot, cpos]  # [S, kv_heads, D]
+        v_seq = v_cache[slot, cpos]
+        s_len = k_seq.shape[0]
+        dists = pos - np.arange(k_start, k_end, dtype=np.int64)
+        for h in range(heads):
+            kh = h // group
+            scores = (
+                (q[row, h].astype(np.float64) @ k_seq[:, kh].astype(np.float64).T).astype(np.float32)
+                * np.float32(scale)
+            ).astype(np.float32)
+            in_band = (dists >= 0) & (dists < rel_extent)
+            bias = np.where(in_band, rel_logits[row, h, np.clip(dists, 0, rel_extent - 1)], np.float32(0.0))
+            scores = (scores + bias).astype(np.float32)
+            all_scores = np.concatenate([scores, np.array([sink_logits[row, h]], dtype=np.float32)])
+            probs = softmax_f32(all_scores, axis=-1)[:s_len]
+            attn_h = bf16_round((probs.astype(np.float64) @ v_seq[:, kh].astype(np.float64)).astype(np.float32))
+            out[row, h] = bf16_round(attn_h.astype(np.float32) * sigmoid_f32(gate_attn[row, h]))
+    return out
+
+
+def reference_dspark_ctx_kv_cache(
+    k_ctx_in: np.ndarray,
+    v_ctx_in: np.ndarray,
+    k_norm_ctx_w: np.ndarray,
+    slot_ids: np.ndarray,
+    positions: np.ndarray,
+    k_cache: np.ndarray,
+    v_cache: np.ndarray,
+    *,
+    is_sliding: bool,
+    sliding_window_size: int = SLIDING_WINDOW,
+    rope_theta: float = DSPARK_ROPE_THETA,
+    rms_norm_eps: float = RMS_NORM_EPS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact oracle matching `tools/reference_inkling2.py:1340-1356`."""
+    k_out = k_cache.copy()
+    v_out = v_cache.copy()
+    stride = k_out.shape[1]
+    eff_win = sliding_window_size if sliding_window_size > 0 else stride
+    for tok in range(k_ctx_in.shape[0]):
+        slot = int(slot_ids[tok])
+        pos = int(positions[tok])
+        if slot < 0 or pos < 0:
+            continue
+        cpos = (pos % eff_win) if is_sliding else pos
+        if not (0 <= cpos < stride):
+            continue
+        k_normed = bf16_round(rms_norm(k_ctx_in[tok : tok + 1], k_norm_ctx_w, rms_norm_eps))
+        k_roped = apply_rope_neox(k_normed, pos, rope_theta)[0]
+        k_out[slot, cpos] = k_roped
+        v_out[slot, cpos] = bf16_round(v_ctx_in[tok])
+    return k_out, v_out
+
+
+def reference_dspark_bidir_block_attn(
+    q_in: np.ndarray,
+    block_k_in: np.ndarray,
+    block_v_in: np.ndarray,
+    q_norm_w: np.ndarray,
+    k_norm_w: np.ndarray,
+    k_cache: np.ndarray,
+    v_cache: np.ndarray,
+    slot_ids: np.ndarray,
+    ctx_kv_lens: np.ndarray,
+    *,
+    is_sliding: bool,
+    sliding_window_size: int = SLIDING_WINDOW,
+    rope_theta: float = DSPARK_ROPE_THETA,
+    rms_norm_eps: float = RMS_NORM_EPS,
+    scale: float = HEAD_DIM**-0.5,
+) -> np.ndarray:
+    """Exact oracle matching `tools/reference_inkling2.py:1361-1398`."""
+    batch, block_len, heads, d = q_in.shape
+    kv_heads = k_cache.shape[2]
+    group = heads // kv_heads
+    stride = k_cache.shape[1]
+    out = np.zeros((batch, block_len, heads, d), dtype=np.float32)
+
+    for req in range(batch):
+        slot = int(slot_ids[req])
+        offset = max(0, int(ctx_kv_lens[req]))
+        q_normed = bf16_round(rms_norm(q_in[req], q_norm_w, rms_norm_eps))
+        q_roped = apply_rope_neox(q_normed, offset, rope_theta)
+        bk_normed = bf16_round(rms_norm(block_k_in[req], k_norm_w, rms_norm_eps))
+        bk_roped = apply_rope_neox(bk_normed, offset, rope_theta)
+        bv = bf16_round(block_v_in[req])
+
+        if slot >= 0 and offset > 0:
+            if is_sliding:
+                k_start = max(0, offset - sliding_window_size)
+                cpos = np.arange(k_start, offset, dtype=np.int64) % sliding_window_size
+            else:
+                k_end = min(offset, stride)
+                cpos = np.arange(0, k_end, dtype=np.int64)
+            k_all = np.concatenate([k_cache[slot, cpos], bk_roped], axis=0)
+            v_all = np.concatenate([v_cache[slot, cpos], bv], axis=0)
+        else:
+            k_all = bk_roped
+            v_all = bv
+
+        for h in range(heads):
+            kh = h // group
+            scores = (
+                (q_roped[:, h].astype(np.float64) @ k_all[:, kh].astype(np.float64).T).astype(np.float32)
+                * np.float32(scale)
+            ).astype(np.float32)
+            probs = softmax_f32(scores, axis=-1)
+            out[req, :, h, :] = bf16_round(
+                (probs.astype(np.float64) @ v_all[:, kh].astype(np.float64)).astype(np.float32)
+            )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Live GPU execution (`--execute`)
+# ---------------------------------------------------------------------------
+
+
+def _time_us(fn, warmup: int = 8, iters: int = 30) -> float:
+    import torch
+
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(iters):
+        fn()
+    end.record()
+    torch.cuda.synchronize()
+    return start.elapsed_time(end) * 1000.0 / iters
+
+
+def _np_to_bf16_tensor(arr: np.ndarray, device) -> Any:
+    import torch
+
+    return torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)).to(
+        device=device, dtype=torch.bfloat16
+    )
+
+
+def _bf16_tensor_to_np(t) -> np.ndarray:
+    return t.detach().float().cpu().numpy()
+
+
+def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, Any]:
+    import torch
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("--execute requires a CUDA GPU")
+    torch.cuda.set_device(device_idx)
+    device = torch.device(f"cuda:{device_idx}")
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    stream = torch.cuda.current_stream(device).cuda_stream
+
+    driver = Driver()
+    fns = driver.load_pack(kernels_dir)
+    rng = np.random.default_rng(20261121)
+    scale = 1.0 / math.sqrt(HEAD_DIM)
+
+    def rand_bf16(shape: tuple[int, ...], std: float = 0.35) -> np.ndarray:
+        return bf16_round(rng.standard_normal(shape, dtype=np.float32) * np.float32(std))
+
+    results: dict[str, Any] = {
+        "mode": "execute",
+        "status": "PASS",
+        "device": device_idx,
+        "sm_count": sm_count,
+        "qkv_prep": [],
+        "swa_attn": [],
+        "global_attn": [],
+        "dspark_attn": [],
+    }
+
+    # 1. inkling_qkv_prep_cuda + inkling_rel_logits_cuda
+    for label, is_sliding, stride, positions in (
+        ("swa_ring_wrap", True, SLIDING_WINDOW, np.array(SWA_BOUNDARY_POSITIONS, dtype=np.int32)),
+        ("global_log_scaling", False, 10000, np.array(GLOBAL_BOUNDARY_POSITIONS, dtype=np.int32)),
+    ):
+        m = int(positions.shape[0])
+        slots = np.arange(m, dtype=np.int32) % 2
+        q_in = rand_bf16((m, HEADS, HEAD_DIM), std=3.0)
+        r_in = rand_bf16((m, HEADS, D_REL), std=3.0)
+        k_in = rand_bf16((m, KV_HEADS, HEAD_DIM), std=3.0)
+        v_in = rand_bf16((m, KV_HEADS, HEAD_DIM), std=1.5)
+        q_scale = bf16_round(1.0 + rand_bf16((HEADS, HEAD_DIM), std=0.3))
+        rel_scale = bf16_round(1.0 + rand_bf16((HEADS, D_REL), std=0.3))
+        rel_proj = rand_bf16((D_REL, REL_EXTENT), std=0.25)
+
+        k_cache_np = np.zeros((2, stride, KV_HEADS, HEAD_DIM), dtype=np.float32)
+        v_cache_np = np.zeros((2, stride, KV_HEADS, HEAD_DIM), dtype=np.float32)
+        ref_q, ref_r, ref_kc, ref_vc = reference_qkv_prep(
+            q_in, r_in, k_in, v_in, q_scale, rel_scale, slots, positions,
+            k_cache_np, v_cache_np,
+            sliding_window_size=SLIDING_WINDOW,
+            is_sliding=is_sliding,
+        )
+        ref_rl = bf16_round((ref_r.astype(np.float64) @ rel_proj.astype(np.float64)).astype(np.float32))
+
+        q_out = torch.empty((m, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
+        r_out = torch.empty((m, HEADS, D_REL), dtype=torch.bfloat16, device=device)
+        k_cache = torch.zeros((2, stride, KV_HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
+        v_cache = torch.zeros((2, stride, KV_HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
+        driver.launch(
+            fns["inkling_qkv_prep_cuda"],
+            (m, 10, 1),
+            (128, 1, 1),
+            0,
+            [
+                _np_to_bf16_tensor(q_in, device),
+                _np_to_bf16_tensor(r_in, device),
+                _np_to_bf16_tensor(k_in, device),
+                _np_to_bf16_tensor(v_in, device),
+                _np_to_bf16_tensor(q_scale, device),
+                _np_to_bf16_tensor(rel_scale, device),
+                torch.from_numpy(slots).to(device=device),
+                torch.from_numpy(positions).to(device=device),
+                q_out,
+                r_out,
+                k_cache,
+                v_cache,
+                stride,
+                SLIDING_WINDOW,
+                1 if is_sliding else 0,
+                LOG_SCALING_N_FLOOR,
+                LOG_SCALING_ALPHA,
+                QK_L2_CLIP_THRESHOLD,
+                REL_L2_CLIP_THRESHOLD,
+                RMS_NORM_EPS,
+                1,
+            ],
+            stream,
+        )
+        rel_logits_out = torch.empty((m, HEADS, REL_EXTENT), dtype=torch.bfloat16, device=device)
+        driver.launch(
+            fns["inkling_rel_logits_cuda"],
+            (m, HEADS, REL_EXTENT // 128),
+            (128, 1, 1),
+            0,
+            [r_out, _np_to_bf16_tensor(rel_proj, device), rel_logits_out, REL_EXTENT],
+            stream,
+        )
+        torch.cuda.synchronize(device)
+
+        q_err = float(np.max(np.abs(_bf16_tensor_to_np(q_out) - ref_q)))
+        r_err = float(np.max(np.abs(_bf16_tensor_to_np(r_out) - ref_r)))
+        k_err = float(np.max(np.abs(_bf16_tensor_to_np(k_cache) - ref_kc)))
+        v_err = float(np.max(np.abs(_bf16_tensor_to_np(v_cache) - ref_vc)))
+        rl_err = float(np.max(np.abs(_bf16_tensor_to_np(rel_logits_out) - ref_rl)))
+        for name_e, val_e in (("q", q_err), ("r", r_err), ("k_cache", k_err), ("v_cache", v_err), ("rel_logits", rl_err)):
+            if val_e > MAX_ABS_TOL_PREP:
+                raise AssertionError(f"qkv_prep {label} {name_e}: max_abs_err={val_e}")
+        results["qkv_prep"].append({
+            "case": label,
+            "q_err": round(q_err, 6),
+            "r_err": round(r_err, 6),
+            "k_cache_err": round(k_err, 6),
+            "v_cache_err": round(v_err, 6),
+            "rel_logits_err": round(rl_err, 6),
+        })
+
+    # 2. inkling_swa_attn_cuda across T in {1, 4, 8, 256} and SWA ring boundaries
+    swa_k_np = rand_bf16((2, SLIDING_WINDOW, KV_HEADS, HEAD_DIM), std=0.35)
+    swa_v_np = rand_bf16((2, SLIDING_WINDOW, KV_HEADS, HEAD_DIM), std=0.35)
+    rel_proj_np = rand_bf16((D_REL, REL_EXTENT), std=0.25)
+    swa_k_t = _np_to_bf16_tensor(swa_k_np, device)
+    swa_v_t = _np_to_bf16_tensor(swa_v_np, device)
+    rel_proj_t = _np_to_bf16_tensor(rel_proj_np, device)
+
+    for label, positions in (
+        ("boundaries_wrap", np.array(SWA_BOUNDARY_POSITIONS, dtype=np.int32)),
+        ("T1_wrapped", np.array([1500], dtype=np.int32)),
+        ("T4_verify", np.array([1022, 1023, 1024, 1025], dtype=np.int32)),
+        ("T8_verify", np.arange(1020, 1028, dtype=np.int32)),
+        ("T256_prefill", np.arange(900, 1156, dtype=np.int32)),
+    ):
+        m = int(positions.shape[0])
+        slots = np.arange(m, dtype=np.int32) % 2
+        q_np = rand_bf16((m, HEADS, HEAD_DIM), std=0.35)
+        r_np = rand_bf16((m, HEADS, D_REL), std=0.35)
+        sink_np = rand_bf16((m, HEADS), std=1.5)
+        gate_np = rand_bf16((m, HEADS, HEAD_DIM), std=0.8)
+        ref = reference_inkling_attn(
+            q_np, r_np, rel_proj_np, sink_np, gate_np, swa_k_np, swa_v_np, slots, positions,
+            is_sliding=True,
+        )
+        out_t = torch.empty((m, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
+        q_t = _np_to_bf16_tensor(q_np, device)
+        r_t = _np_to_bf16_tensor(r_np, device)
+        sink_t = _np_to_bf16_tensor(sink_np, device)
+        gate_t = _np_to_bf16_tensor(gate_np, device)
+        slots_t = torch.from_numpy(slots).to(device=device)
+        pos_t = torch.from_numpy(positions).to(device=device)
+
+        def run_swa():
+            driver.launch(
+                fns["inkling_swa_attn_cuda"],
+                (m, KV_HEADS, 1),
+                (128, 1, 1),
+                0,
+                [
+                    q_t, r_t, rel_proj_t, sink_t, gate_t, swa_k_t, swa_v_t,
+                    slots_t, pos_t, out_t, SLIDING_WINDOW, SLIDING_WINDOW, REL_EXTENT, scale,
+                ],
+                stream,
+            )
+
+        run_swa()
+        torch.cuda.synchronize(device)
+        err = float(np.max(np.abs(_bf16_tensor_to_np(out_t) - ref)))
+        if err > MAX_ABS_TOL_BF16:
+            raise AssertionError(f"swa_attn {label}: max_abs_err={err}")
+        us = _time_us(run_swa)
+        results["swa_attn"].append({"case": label, "m": m, "max_abs_err": round(err, 6), "us": round(us, 2)})
+
+    # 3. inkling_global_attn_split_cuda + inkling_global_attn_merge_cuda
+    g_stride = 9216
+    gk_np = rand_bf16((1, g_stride, KV_HEADS, HEAD_DIM), std=0.35)
+    gv_np = rand_bf16((1, g_stride, KV_HEADS, HEAD_DIM), std=0.35)
+    gk_t = _np_to_bf16_tensor(gk_np, device)
+    gv_t = _np_to_bf16_tensor(gv_np, device)
+
+    for label, positions, splits_list in (
+        ("boundaries_pos_gt_8192", np.array(GLOBAL_BOUNDARY_POSITIONS, dtype=np.int32), (1, 4, 8)),
+        ("T1_decode_9000", np.array([9000], dtype=np.int32), SPLIT_SWEEP),
+        ("T8_verify_8195", np.arange(8188, 8196, dtype=np.int32), (1, 4, 8)),
+        ("T256_prefill_2048", np.arange(1792, 2048, dtype=np.int32), (1, 4)),
+    ):
+        m = int(positions.shape[0])
+        slots = np.zeros((m,), dtype=np.int32)
+        q_np = rand_bf16((m, HEADS, HEAD_DIM), std=0.35)
+        r_np = rand_bf16((m, HEADS, D_REL), std=0.35)
+        sink_np = rand_bf16((m, HEADS), std=1.5)
+        gate_np = rand_bf16((m, HEADS, HEAD_DIM), std=0.8)
+        ref = reference_inkling_attn(
+            q_np, r_np, rel_proj_np, sink_np, gate_np, gk_np, gv_np, slots, positions,
+            is_sliding=False,
+        )
+        q_t = _np_to_bf16_tensor(q_np, device)
+        r_t = _np_to_bf16_tensor(r_np, device)
+        sink_t = _np_to_bf16_tensor(sink_np, device)
+        gate_t = _np_to_bf16_tensor(gate_np, device)
+        slots_t = torch.from_numpy(slots).to(device=device)
+        pos_t = torch.from_numpy(positions).to(device=device)
+
+        for splits in splits_list:
+            p_o = torch.empty((m, splits, HEADS, HEAD_DIM), dtype=torch.float32, device=device)
+            p_m = torch.empty((m, splits, HEADS), dtype=torch.float32, device=device)
+            p_l = torch.empty((m, splits, HEADS), dtype=torch.float32, device=device)
+            out_t = torch.empty((m, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
+
+            def run_global(s=splits):
+                driver.launch(
+                    fns["inkling_global_attn_split_cuda"],
+                    (m, s, KV_HEADS),
+                    (128, 1, 1),
+                    0,
+                    [
+                        q_t, r_t, rel_proj_t, sink_t, gk_t, gv_t, slots_t, pos_t,
+                        p_o, p_m, p_l, g_stride, REL_EXTENT, s, scale,
+                    ],
+                    stream,
+                )
+                driver.launch(
+                    fns["inkling_global_attn_merge_cuda"],
+                    (m, HEADS // 4, 1),
+                    (128, 1, 1),
+                    0,
+                    [p_o, p_m, p_l, gate_t, out_t, s],
+                    stream,
+                )
+
+            run_global()
+            torch.cuda.synchronize(device)
+            err = float(np.max(np.abs(_bf16_tensor_to_np(out_t) - ref)))
+            if err > MAX_ABS_TOL_BF16:
+                raise AssertionError(f"global_attn {label} splits={splits}: max_abs_err={err}")
+            us = _time_us(run_global)
+            results["global_attn"].append({
+                "case": label,
+                "m": m,
+                "splits": splits,
+                "max_abs_err": round(err, 6),
+                "us": round(us, 2),
+            })
+
+    # 4. dspark_ctx_kv_rope_cache_cuda + dspark_bidir_block_attn_cuda
+    for is_sliding, stride, ctx_lens in (
+        (True, SLIDING_WINDOW, np.array([0, 37, 1024, 1300], dtype=np.int32)),
+        (False, 2048, np.array([0, 33, 1024, 1500], dtype=np.int32)),
+    ):
+        batch = int(ctx_lens.shape[0])
+        slots = np.arange(batch, dtype=np.int32)
+        k_norm_ctx_w = bf16_round(1.0 + rand_bf16((HEAD_DIM,), std=0.1))
+        q_norm_w = bf16_round(1.0 + rand_bf16((HEAD_DIM,), std=0.1))
+        k_norm_w = bf16_round(1.0 + rand_bf16((HEAD_DIM,), std=0.1))
+
+        dk_cache_np = np.zeros((batch, stride, KV_HEADS, HEAD_DIM), dtype=np.float32)
+        dv_cache_np = np.zeros((batch, stride, KV_HEADS, HEAD_DIM), dtype=np.float32)
+        dk_cache_t = torch.zeros((batch, stride, KV_HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
+        dv_cache_t = torch.zeros((batch, stride, KV_HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
+
+        ctx_slots_list, ctx_pos_list = [], []
+        for req in range(batch):
+            clen = int(ctx_lens[req])
+            start = max(0, clen - SLIDING_WINDOW) if is_sliding else 0
+            for p in range(start, clen):
+                ctx_slots_list.append(req)
+                ctx_pos_list.append(p)
+        if ctx_slots_list:
+            m_ctx = len(ctx_slots_list)
+            ctx_slots_np = np.array(ctx_slots_list, dtype=np.int32)
+            ctx_pos_np = np.array(ctx_pos_list, dtype=np.int32)
+            k_ctx_np = rand_bf16((m_ctx, KV_HEADS, HEAD_DIM), std=0.4)
+            v_ctx_np = rand_bf16((m_ctx, KV_HEADS, HEAD_DIM), std=0.4)
+            dk_cache_np, dv_cache_np = reference_dspark_ctx_kv_cache(
+                k_ctx_np, v_ctx_np, k_norm_ctx_w, ctx_slots_np, ctx_pos_np,
+                dk_cache_np, dv_cache_np, is_sliding=is_sliding,
+            )
+            driver.launch(
+                fns["dspark_ctx_kv_rope_cache_cuda"],
+                (m_ctx, 2, 1),
+                (128, 1, 1),
+                0,
+                [
+                    _np_to_bf16_tensor(k_ctx_np, device),
+                    _np_to_bf16_tensor(v_ctx_np, device),
+                    _np_to_bf16_tensor(k_norm_ctx_w, device),
+                    torch.from_numpy(ctx_slots_np).to(device=device),
+                    torch.from_numpy(ctx_pos_np).to(device=device),
+                    dk_cache_t,
+                    dv_cache_t,
+                    stride,
+                    SLIDING_WINDOW,
+                    1 if is_sliding else 0,
+                    DSPARK_ROPE_THETA,
+                    RMS_NORM_EPS,
+                ],
+                stream,
+            )
+            torch.cuda.synchronize(device)
+            kc_err = float(np.max(np.abs(_bf16_tensor_to_np(dk_cache_t) - dk_cache_np)))
+            vc_err = float(np.max(np.abs(_bf16_tensor_to_np(dv_cache_t) - dv_cache_np)))
+            if kc_err > MAX_ABS_TOL_PREP or vc_err > MAX_ABS_TOL_PREP:
+                raise AssertionError(
+                    f"dspark ctx cache sliding={is_sliding}: k_err={kc_err}, v_err={vc_err}"
+                )
+
+        q_np = rand_bf16((batch, DSPARK_BLOCK_LEN, HEADS, HEAD_DIM), std=0.4)
+        bk_np = rand_bf16((batch, DSPARK_BLOCK_LEN, KV_HEADS, HEAD_DIM), std=0.4)
+        bv_np = rand_bf16((batch, DSPARK_BLOCK_LEN, KV_HEADS, HEAD_DIM), std=0.4)
+        ref_dspark = reference_dspark_bidir_block_attn(
+            q_np, bk_np, bv_np, q_norm_w, k_norm_w, dk_cache_np, dv_cache_np,
+            slots, ctx_lens, is_sliding=is_sliding,
+        )
+        out_t = torch.empty((batch, DSPARK_BLOCK_LEN, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
+        q_t = _np_to_bf16_tensor(q_np, device)
+        bk_t = _np_to_bf16_tensor(bk_np, device)
+        bv_t = _np_to_bf16_tensor(bv_np, device)
+        qnw_t = _np_to_bf16_tensor(q_norm_w, device)
+        knw_t = _np_to_bf16_tensor(k_norm_w, device)
+        slots_t = torch.from_numpy(slots).to(device=device)
+        lens_t = torch.from_numpy(ctx_lens).to(device=device)
+
+        def run_dspark():
+            driver.launch(
+                fns["dspark_bidir_block_attn_cuda"],
+                (batch, 2, KV_HEADS),
+                (128, 1, 1),
+                0,
+                [
+                    q_t, bk_t, bv_t, qnw_t, knw_t, dk_cache_t, dv_cache_t,
+                    slots_t, lens_t, out_t, stride, SLIDING_WINDOW,
+                    1 if is_sliding else 0, DSPARK_BLOCK_LEN,
+                    DSPARK_ROPE_THETA, RMS_NORM_EPS, scale,
+                ],
+                stream,
+            )
+
+        run_dspark()
+        torch.cuda.synchronize(device)
+        err = float(np.max(np.abs(_bf16_tensor_to_np(out_t) - ref_dspark)))
+        if err > MAX_ABS_TOL_BF16:
+            raise AssertionError(f"dspark bidir sliding={is_sliding}: max_abs_err={err}")
+        us = _time_us(run_dspark)
+        results["dspark_attn"].append({
+            "is_sliding": is_sliding,
+            "batch": batch,
+            "ctx_lens": ctx_lens.tolist(),
+            "max_abs_err": round(err, 6),
+            "us": round(us, 2),
+        })
+
+    return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--kernels",
+        type=Path,
+        default=None,
+        help="directory built by tools/inkling_attn_cuda.py",
+    )
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="run live SM80 CUDA parity and microbenchmark checks (default: dry run)",
+    )
+    parser.add_argument("--device", type=int, default=0, help="CUDA device ordinal")
+    args = parser.parse_args(argv)
+    if not args.execute:
+        print(json.dumps(dry_run_plan(args.kernels), indent=2, sort_keys=True))
+        return 0
+    if args.kernels is None:
+        parser.error("--execute requires --kernels DIR")
+    print(json.dumps(execute_device_checks(args.kernels, args.device), indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

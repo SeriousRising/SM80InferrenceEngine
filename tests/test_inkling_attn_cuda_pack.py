@@ -1,0 +1,1371 @@
+import hashlib
+import json
+import math
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from tools import inkling_attn_cuda, test_inkling_attn_cuda
+from tools.reference_inkling2 import bf16_round
+
+ROOT = Path(__file__).resolve().parents[1]
+
+SAMPLE_PTXAS_BY_CUBIN = {
+    inkling_attn_cuda.QKV_PREP_CUBIN: """\
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function 'inkling_qkv_prep_cuda' for 'sm_80'
+ptxas info    : Function properties for inkling_qkv_prep_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, 0 bytes smem, 448 bytes cmem[0]
+ptxas info    : Compiling entry function 'inkling_rel_logits_cuda' for 'sm_80'
+ptxas info    : Function properties for inkling_rel_logits_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 24 registers, 64 bytes smem, 368 bytes cmem[0]
+""",
+    inkling_attn_cuda.REL_ATTN_CUBIN: """\
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function 'inkling_swa_attn_cuda' for 'sm_80'
+ptxas info    : Function properties for inkling_swa_attn_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, 19440 bytes smem, 440 bytes cmem[0]
+ptxas info    : Compiling entry function 'inkling_global_attn_split_cuda' for 'sm_80'
+ptxas info    : Function properties for inkling_global_attn_split_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, 19440 bytes smem, 448 bytes cmem[0]
+ptxas info    : Compiling entry function 'inkling_global_attn_merge_cuda' for 'sm_80'
+ptxas info    : Function properties for inkling_global_attn_merge_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, 0 bytes smem, 392 bytes cmem[0]
+""",
+    inkling_attn_cuda.DSPARK_ATTN_CUBIN: """\
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function 'dspark_ctx_kv_rope_cache_cuda' for 'sm_80'
+ptxas info    : Function properties for dspark_ctx_kv_rope_cache_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 36 registers, 0 bytes smem, 424 bytes cmem[0]
+ptxas info    : Compiling entry function 'dspark_bidir_block_attn_cuda' for 'sm_80'
+ptxas info    : Function properties for dspark_bidir_block_attn_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 72 registers, 23936 bytes smem, 464 bytes cmem[0]
+""",
+}
+
+# Minimal CUDA compatibility headers for `g++ -x c++ -std=c++17 -fsyntax-only` checking
+# of the actual `.cu` sources when `nvcc` is not present locally.
+CUDA_RUNTIME_STUB = r"""
+#pragma once
+#include <cmath>
+#include <cstdint>
+
+#define __global__
+#define __device__
+#define __host__
+#define __forceinline__ inline
+#define __shared__
+#define __restrict__
+#define __launch_bounds__(...)
+
+struct dim3_stub { unsigned int x, y, z; };
+extern dim3_stub blockIdx;
+extern dim3_stub threadIdx;
+extern dim3_stub blockDim;
+extern dim3_stub gridDim;
+
+struct float2 { float x, y; };
+struct float4 { float x, y, z, w; };
+struct uint2 { uint32_t x, y; };
+struct uint4 { uint32_t x, y, z, w; };
+
+inline float2 make_float2(float x, float y) { return {x, y}; }
+inline uint4 make_uint4(uint32_t x, uint32_t y, uint32_t z, uint32_t w) { return {x, y, z, w}; }
+
+inline void __syncthreads() {}
+inline float __shfl_xor_sync(unsigned, float v, int) { return v; }
+inline size_t __cvta_generic_to_shared(const void* p) { return reinterpret_cast<size_t>(p); }
+inline float rsqrtf(float x) { return 1.0f / std::sqrt(x); }
+inline void sincosf(float a, float* s, float* c) { *s = std::sin(a); *c = std::cos(a); }
+template <typename T> inline T __ldg(const T* ptr) { return *ptr; }
+"""
+
+CUDA_BF16_STUB = r"""
+#pragma once
+#include <cstdint>
+#include <cuda_runtime.h>
+
+struct __nv_bfloat16 { uint16_t raw; };
+struct __nv_bfloat162 { uint16_t x; uint16_t y; };
+
+inline float __bfloat162float(__nv_bfloat16 x) { return static_cast<float>(x.raw); }
+inline __nv_bfloat16 __float2bfloat16_rn(float x) { return {static_cast<uint16_t>(x)}; }
+inline float2 __bfloat1622float2(__nv_bfloat162 x) { return {static_cast<float>(x.x), static_cast<float>(x.y)}; }
+inline __nv_bfloat162 __floats2bfloat162_rn(float a, float b) { return {static_cast<uint16_t>(a), static_cast<uint16_t>(b)}; }
+inline __nv_bfloat162 __halves2bfloat162(__nv_bfloat16 a, __nv_bfloat16 b) { return {a.raw, b.raw}; }
+"""
+
+# Standalone C++17 host implementation mirroring the exact math, rounding, tiling,
+# XOR-swizzle indexing, online exp2f/LOG2E softmax, split-K merge, and NeoX RoPE
+# of all 7 CUDA kernels in `kernels/inkling_attn_cuda/`.
+HOST_MATH_HARNESS_CPP = r"""
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr int HEADS = 24;
+constexpr int KV_HEADS = 8;
+constexpr int GQA = 3;
+constexpr int D = 128;
+constexpr int D_REL = 16;
+constexpr int BN = 32;
+constexpr float LOG2E = 1.4426950408889634f;
+constexpr float LN2 = 0.6931471805599453f;
+constexpr float L2_CLIP_EPS = 1.0e-6f;
+constexpr float NORM_FLOOR = 1.0e-20f;
+
+// Exact IEEE-754 float32 -> BF16 round-to-nearest-even.
+inline uint16_t float_to_bf16_rn(float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
+        return 0x7FC0u;  // canonical quiet NaN
+    }
+    if ((bits & 0x7FFFFFFFu) == 0x7F800000u) {
+        return static_cast<uint16_t>(bits >> 16);
+    }
+    uint32_t lsb = (bits >> 16) & 1u;
+    uint32_t rounded = bits + 0x7FFFu + lsb;
+    return static_cast<uint16_t>(rounded >> 16);
+}
+
+inline float bf16_to_float(uint16_t b) {
+    uint32_t bits = static_cast<uint32_t>(b) << 16;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+inline float bf16_round_f32(float v) {
+    return bf16_to_float(float_to_bf16_rn(v));
+}
+
+inline float sigmoid_f32(float x) {
+    return 1.0f / (1.0f + std::exp(-x));
+}
+
+inline int swiz_col_d128(int row, int col) {
+    int chunk = col >> 3;
+    int sub = col & 7;
+    return ((chunk ^ (row & 7)) << 3) | sub;
+}
+
+template <typename T>
+std::vector<T> read_bin(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        std::cerr << "failed to open " << path << "\n";
+        std::exit(2);
+    }
+    std::streamsize sz = f.tellg();
+    f.seekg(0, std::ios::beg);
+    std::vector<T> data(static_cast<size_t>(sz) / sizeof(T));
+    if (sz > 0) {
+        f.read(reinterpret_cast<char*>(data.data()), sz);
+    }
+    return data;
+}
+
+template <typename T>
+void write_bin(const std::string& path, const std::vector<T>& data) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) {
+        std::cerr << "failed to write " << path << "\n";
+        std::exit(2);
+    }
+    if (!data.empty()) {
+        f.write(reinterpret_cast<const char*>(data.data()),
+                static_cast<std::streamsize>(data.size() * sizeof(T)));
+    }
+}
+
+void run_qkv_prep(const std::string& dir,
+                  int M, int num_slots, int stride, int sliding_window,
+                  int is_sliding, int n_floor, float alpha,
+                  float qk_thresh, float rel_thresh, float eps, int use_vnorm) {
+    auto q_in = read_bin<uint16_t>(dir + "/q_in.bin");
+    auto r_in = read_bin<uint16_t>(dir + "/r_in.bin");
+    auto k_in = read_bin<uint16_t>(dir + "/k_in.bin");
+    auto v_in = read_bin<uint16_t>(dir + "/v_in.bin");
+    auto q_scale = read_bin<uint16_t>(dir + "/q_scale.bin");
+    auto rel_scale = read_bin<uint16_t>(dir + "/rel_scale.bin");
+    auto rel_proj = read_bin<uint16_t>(dir + "/rel_proj.bin");
+    auto slots = read_bin<int32_t>(dir + "/slot_ids.bin");
+    auto positions = read_bin<int32_t>(dir + "/positions.bin");
+
+    std::vector<uint16_t> q_out(M * HEADS * D, 0);
+    std::vector<uint16_t> r_out(M * HEADS * D_REL, 0);
+    std::vector<uint16_t> k_cache(static_cast<size_t>(num_slots) * stride * KV_HEADS * D, 0);
+    std::vector<uint16_t> v_cache(static_cast<size_t>(num_slots) * stride * KV_HEADS * D, 0);
+    std::vector<uint16_t> rel_logits(M * HEADS * 1024, 0);
+
+    for (int tok = 0; tok < M; ++tok) {
+        int32_t slot = slots[tok];
+        int32_t pos = positions[tok];
+        bool apply_tau = (is_sliding == 0) && (n_floor > 0);
+        float tau = 1.0f;
+        if (apply_tau) {
+            float pos_1 = (pos >= 0) ? static_cast<float>(pos + 1) : 1.0f;
+            float ratio = std::fmax(pos_1 / static_cast<float>(n_floor), 1.0f);
+            tau = 1.0f + alpha * std::log(ratio);
+        }
+
+        for (int h = 0; h < HEADS; ++h) {
+            float qv[D];
+            float q_sq = 0.0f;
+            for (int d = 0; d < D; ++d) {
+                int64_t off = (static_cast<int64_t>(tok) * HEADS + h) * D + d;
+                qv[d] = bf16_to_float(q_in[off]) * bf16_to_float(q_scale[h * D + d]);
+                q_sq += qv[d] * qv[d];
+            }
+            float q_fac = std::fmin(qk_thresh / (std::sqrt(q_sq) + L2_CLIP_EPS), 1.0f);
+            for (int d = 0; d < D; ++d) {
+                int64_t off = (static_cast<int64_t>(tok) * HEADS + h) * D + d;
+                uint16_t qb = float_to_bf16_rn(qv[d] * q_fac);
+                if (apply_tau) {
+                    qb = float_to_bf16_rn(bf16_to_float(qb) * tau);
+                }
+                q_out[off] = qb;
+            }
+
+            float rv[D_REL];
+            float r_sq = 0.0f;
+            for (int d = 0; d < D_REL; ++d) {
+                int64_t off = (static_cast<int64_t>(tok) * HEADS + h) * D_REL + d;
+                rv[d] = bf16_to_float(r_in[off]) * bf16_to_float(rel_scale[h * D_REL + d]);
+                r_sq += rv[d] * rv[d];
+            }
+            float r_fac = std::fmin(rel_thresh / (std::sqrt(r_sq) + L2_CLIP_EPS), 1.0f);
+            for (int d = 0; d < D_REL; ++d) {
+                int64_t off = (static_cast<int64_t>(tok) * HEADS + h) * D_REL + d;
+                uint16_t rb = float_to_bf16_rn(rv[d] * r_fac);
+                if (apply_tau) {
+                    rb = float_to_bf16_rn(bf16_to_float(rb) * tau);
+                }
+                r_out[off] = rb;
+            }
+
+            // inkling_rel_logits_cuda
+            for (int col = 0; col < 1024; ++col) {
+                float acc = 0.0f;
+                for (int d = 0; d < D_REL; ++d) {
+                    int64_t roff = (static_cast<int64_t>(tok) * HEADS + h) * D_REL + d;
+                    acc += bf16_to_float(r_out[roff]) * bf16_to_float(rel_proj[d * 1024 + col]);
+                }
+                rel_logits[(static_cast<int64_t>(tok) * HEADS + h) * 1024 + col] = float_to_bf16_rn(acc);
+            }
+        }
+
+        if (slot < 0 || pos < 0) continue;
+        int eff_win = (sliding_window > 0) ? sliding_window : stride;
+        int cpos = (is_sliding != 0) ? (pos % eff_win) : pos;
+        if (cpos < 0 || cpos >= stride) continue;
+
+        for (int kh = 0; kh < KV_HEADS; ++kh) {
+            float kv[D];
+            float k_sq = 0.0f;
+            for (int d = 0; d < D; ++d) {
+                int64_t off = (static_cast<int64_t>(tok) * KV_HEADS + kh) * D + d;
+                kv[d] = bf16_to_float(k_in[off]);
+                k_sq += kv[d] * kv[d];
+            }
+            float k_fac = std::fmin(qk_thresh / (std::sqrt(k_sq) + L2_CLIP_EPS), 1.0f);
+            int64_t dst = ((static_cast<int64_t>(slot) * stride + cpos) * KV_HEADS + kh) * D;
+            for (int d = 0; d < D; ++d) {
+                k_cache[dst + d] = float_to_bf16_rn(kv[d] * k_fac);
+            }
+
+            float vv[D];
+            float v_sq = 0.0f;
+            for (int d = 0; d < D; ++d) {
+                int64_t off = (static_cast<int64_t>(tok) * KV_HEADS + kh) * D + d;
+                vv[d] = bf16_to_float(v_in[off]);
+                v_sq += vv[d] * vv[d];
+            }
+            if (use_vnorm != 0) {
+                float inv_rms = 1.0f / std::sqrt(v_sq * (1.0f / static_cast<float>(D)) + eps);
+                for (int d = 0; d < D; ++d) {
+                    v_cache[dst + d] = float_to_bf16_rn(vv[d] * inv_rms);
+                }
+            } else {
+                for (int d = 0; d < D; ++d) {
+                    int64_t off = (static_cast<int64_t>(tok) * KV_HEADS + kh) * D + d;
+                    v_cache[dst + d] = v_in[off];
+                }
+            }
+        }
+    }
+
+    write_bin(dir + "/q_out.bin", q_out);
+    write_bin(dir + "/r_out.bin", r_out);
+    write_bin(dir + "/k_cache_out.bin", k_cache);
+    write_bin(dir + "/v_cache_out.bin", v_cache);
+    write_bin(dir + "/rel_logits_out.bin", rel_logits);
+}
+
+void run_inkling_attn(const std::string& dir,
+                      int M, int stride, int sliding_window, int rel_extent,
+                      int is_swa, int num_splits, float scale) {
+    auto q = read_bin<uint16_t>(dir + "/q.bin");
+    auto r = read_bin<uint16_t>(dir + "/r.bin");
+    auto rel_proj = read_bin<uint16_t>(dir + "/rel_proj.bin");
+    auto sinks = read_bin<uint16_t>(dir + "/sink_logits.bin");
+    auto gate = read_bin<uint16_t>(dir + "/gate_attn.bin");
+    auto k_cache = read_bin<uint16_t>(dir + "/k_cache.bin");
+    auto v_cache = read_bin<uint16_t>(dir + "/v_cache.bin");
+    auto slots = read_bin<int32_t>(dir + "/slot_ids.bin");
+    auto positions = read_bin<int32_t>(dir + "/positions.bin");
+
+    int eff_splits = is_swa ? 1 : std::max(1, num_splits);
+    std::vector<float> partial_o(static_cast<size_t>(M) * eff_splits * HEADS * D, 0.0f);
+    std::vector<float> partial_m(static_cast<size_t>(M) * eff_splits * HEADS, -std::numeric_limits<float>::infinity());
+    std::vector<float> partial_l(static_cast<size_t>(M) * eff_splits * HEADS, 0.0f);
+    std::vector<uint16_t> out(static_cast<size_t>(M) * HEADS * D, 0);
+
+    for (int row = 0; row < M; ++row) {
+        int32_t slot = slots[row];
+        int32_t pos = positions[row];
+        int32_t k_start = 0, k_end = 0;
+        if (slot >= 0 && pos >= 0 && stride > 0) {
+            if (is_swa) {
+                k_end = pos + 1;
+                k_start = (k_end > sliding_window) ? (k_end - sliding_window) : 0;
+            } else {
+                k_end = std::min(pos + 1, stride);
+                k_start = 0;
+            }
+        }
+        int32_t num_keys = std::max(0, k_end - k_start);
+        int32_t num_tiles = (num_keys + BN - 1) / BN;
+
+        for (int kv_head = 0; kv_head < KV_HEADS; ++kv_head) {
+            for (int split = 0; split < eff_splits; ++split) {
+                int32_t tile_start = is_swa ? 0 : static_cast<int32_t>((static_cast<int64_t>(split) * num_tiles) / eff_splits);
+                int32_t tile_end = is_swa ? num_tiles : static_cast<int32_t>((static_cast<int64_t>(split + 1) * num_tiles) / eff_splits);
+
+                float row_max[GQA];
+                float row_norm[GQA];
+                float o_acc[GQA][D];
+                std::memset(o_acc, 0, sizeof(o_acc));
+                for (int g = 0; g < GQA; ++g) {
+                    if (is_swa || split == 0) {
+                        int head = kv_head * GQA + g;
+                        row_max[g] = bf16_to_float(sinks[row * HEADS + head]) * LOG2E;
+                        row_norm[g] = 1.0f;
+                    } else {
+                        row_max[g] = -std::numeric_limits<float>::infinity();
+                        row_norm[g] = 0.0f;
+                    }
+                }
+
+                // Simulate tiled XOR-swizzled s_k / s_v + online softmax in exp2f/LOG2E + BF16 P.
+                uint16_t s_k[BN * D];
+                uint16_t s_v[BN * D];
+                for (int32_t tile = tile_start; tile < tile_end; ++tile) {
+                    int32_t tile_k0 = k_start + tile * BN;
+                    std::memset(s_k, 0, sizeof(s_k));
+                    std::memset(s_v, 0, sizeof(s_v));
+                    for (int r_i = 0; r_i < BN; ++r_i) {
+                        int32_t k_pos = tile_k0 + r_i;
+                        if (slot >= 0 && k_pos >= 0 && k_pos < k_end) {
+                            int32_t cpos = is_swa ? (k_pos % sliding_window) : k_pos;
+                            if (cpos >= 0 && cpos < stride) {
+                                int64_t base = ((static_cast<int64_t>(slot) * stride + cpos) * KV_HEADS + kv_head) * D;
+                                for (int d = 0; d < D; ++d) {
+                                    int sc = swiz_col_d128(r_i, d);
+                                    s_k[r_i * D + sc] = k_cache[base + d];
+                                    s_v[r_i * D + sc] = v_cache[base + d];
+                                }
+                            }
+                        }
+                    }
+
+                    int32_t tile_dist_min = pos - (tile_k0 + BN - 1);
+                    int32_t tile_dist_max = pos - tile_k0;
+                    bool tile_has_rel = (rel_extent > 0) && (tile_dist_min < rel_extent) && (tile_dist_max >= 0);
+
+                    for (int g = 0; g < GQA; ++g) {
+                        int head = kv_head * GQA + g;
+                        float scores[BN];
+                        float tile_max = -std::numeric_limits<float>::infinity();
+                        for (int j = 0; j < BN; ++j) {
+                            int32_t k_pos = tile_k0 + j;
+                            bool valid_col = (k_pos < k_end);
+                            if (!valid_col) {
+                                scores[j] = -std::numeric_limits<float>::infinity();
+                                continue;
+                            }
+                            // 4-warp partial dot sums
+                            float w_dot[4] = {0, 0, 0, 0};
+                            for (int w = 0; w < 4; ++w) {
+                                for (int dl = 0; dl < 32; ++dl) {
+                                    int d = w * 32 + dl;
+                                    float qv = bf16_to_float(q[(static_cast<int64_t>(row) * HEADS + head) * D + d]);
+                                    float kv = bf16_to_float(s_k[j * D + swiz_col_d128(j, d)]);
+                                    w_dot[w] += qv * kv;
+                                }
+                            }
+                            float dot = (w_dot[0] + w_dot[1]) + (w_dot[2] + w_dot[3]);
+                            float rel_bias = 0.0f;
+                            if (tile_has_rel) {
+                                int32_t dist = pos - k_pos;
+                                if (dist >= 0 && dist < rel_extent) {
+                                    float racc = 0.0f;
+                                    for (int d = 0; d < D_REL; ++d) {
+                                        float rv = bf16_to_float(r[(static_cast<int64_t>(row) * HEADS + head) * D_REL + d]);
+                                        float pv = bf16_to_float(rel_proj[static_cast<int64_t>(d) * rel_extent + dist]);
+                                        racc += rv * pv;
+                                    }
+                                    rel_bias = bf16_round_f32(racc);
+                                }
+                            }
+                            scores[j] = (dot * scale + rel_bias) * LOG2E;
+                            tile_max = std::fmax(tile_max, scores[j]);
+                        }
+
+                        float next_max = std::fmax(row_max[g], tile_max);
+                        bool finite_max = std::isfinite(next_max);
+                        float alpha = (row_norm[g] > 0.0f && finite_max) ? std::exp2(row_max[g] - next_max) : 0.0f;
+                        float probs_bf16[BN];
+                        float tile_sum = 0.0f;
+                        for (int j = 0; j < BN; ++j) {
+                            bool valid_col = (tile_k0 + j < k_end);
+                            float p = (valid_col && finite_max) ? std::exp2(scores[j] - next_max) : 0.0f;
+                            tile_sum += p;
+                            probs_bf16[j] = bf16_round_f32(p);
+                        }
+                        row_norm[g] = row_norm[g] * alpha + tile_sum;
+                        row_max[g] = next_max;
+
+                        for (int d = 0; d < D; ++d) {
+                            float acc = o_acc[g][d] * alpha;
+                            for (int j = 0; j < BN; ++j) {
+                                acc += probs_bf16[j] * bf16_to_float(s_v[j * D + swiz_col_d128(j, d)]);
+                            }
+                            o_acc[g][d] = acc;
+                        }
+                    }
+                }
+
+                if (is_swa) {
+                    for (int g = 0; g < GQA; ++g) {
+                        int head = kv_head * GQA + g;
+                        float inv_l = (row_norm[g] > 0.0f) ? (1.0f / std::fmax(row_norm[g], NORM_FLOOR)) : 0.0f;
+                        int64_t out_row = (static_cast<int64_t>(row) * HEADS + head) * D;
+                        for (int d = 0; d < D; ++d) {
+                            float ob = bf16_round_f32(o_acc[g][d] * inv_l);
+                            float gv = bf16_to_float(gate[out_row + d]);
+                            out[out_row + d] = float_to_bf16_rn(ob * sigmoid_f32(gv));
+                        }
+                    }
+                } else {
+                    int64_t p_base = (static_cast<int64_t>(row) * eff_splits + split) * HEADS;
+                    for (int g = 0; g < GQA; ++g) {
+                        int head = kv_head * GQA + g;
+                        for (int d = 0; d < D; ++d) {
+                            partial_o[(p_base + head) * D + d] = o_acc[g][d];
+                        }
+                        float m_nat = (row_norm[g] > 0.0f && std::isfinite(row_max[g]))
+                                          ? (row_max[g] * LN2)
+                                          : -std::numeric_limits<float>::infinity();
+                        partial_m[p_base + head] = m_nat;
+                        partial_l[p_base + head] = row_norm[g];
+                    }
+                }
+            }
+        }
+    }
+
+    if (!is_swa) {
+        // inkling_global_attn_merge_cuda
+        for (int row = 0; row < M; ++row) {
+            for (int head = 0; head < HEADS; ++head) {
+                float m_global = -std::numeric_limits<float>::infinity();
+                for (int s = 0; s < eff_splits; ++s) {
+                    int64_t idx = (static_cast<int64_t>(row) * eff_splits + s) * HEADS + head;
+                    if (partial_l[idx] > 0.0f && partial_m[idx] > m_global) {
+                        m_global = partial_m[idx];
+                    }
+                }
+                float acc[D];
+                std::memset(acc, 0, sizeof(acc));
+                float l_global = 0.0f;
+                if (std::isfinite(m_global)) {
+                    for (int s = 0; s < eff_splits; ++s) {
+                        int64_t idx = (static_cast<int64_t>(row) * eff_splits + s) * HEADS + head;
+                        float l_s = partial_l[idx];
+                        if (l_s > 0.0f) {
+                            float w = std::exp(partial_m[idx] - m_global);
+                            l_global += l_s * w;
+                            for (int d = 0; d < D; ++d) {
+                                acc[d] += partial_o[idx * D + d] * w;
+                            }
+                        }
+                    }
+                }
+                float inv_l = (l_global > 0.0f) ? (1.0f / std::fmax(l_global, NORM_FLOOR)) : 0.0f;
+                int64_t out_row = (static_cast<int64_t>(row) * HEADS + head) * D;
+                for (int d = 0; d < D; ++d) {
+                    float ob = bf16_round_f32(acc[d] * inv_l);
+                    float gv = bf16_to_float(gate[out_row + d]);
+                    out[out_row + d] = float_to_bf16_rn(ob * sigmoid_f32(gv));
+                }
+            }
+        }
+    }
+
+    write_bin(dir + "/out.bin", out);
+}
+
+void rmsnorm_neox_rope_row(const uint16_t* src, const uint16_t* w, int32_t pos,
+                           float rope_theta, float eps, uint16_t* dst) {
+    float sq = 0.0f;
+    for (int d = 0; d < D; ++d) {
+        float x = bf16_to_float(src[d]);
+        sq += x * x;
+    }
+    float inv_rms = 1.0f / std::sqrt(sq * (1.0f / static_cast<float>(D)) + eps);
+    float normed[D];
+    for (int d = 0; d < D; ++d) {
+        normed[d] = bf16_round_f32(bf16_to_float(src[d]) * inv_rms * bf16_to_float(w[d]));
+    }
+    for (int i = 0; i < D / 2; ++i) {
+        float exponent = static_cast<float>(i) * (2.0f / static_cast<float>(D));
+        float inv_freq = 1.0f / std::pow(rope_theta, exponent);
+        float angle = static_cast<float>(pos) * inv_freq;
+        float c = std::cos(angle);
+        float s = std::sin(angle);
+        float x0 = normed[i];
+        float x1 = normed[i + D / 2];
+        dst[i] = float_to_bf16_rn(x0 * c - x1 * s);
+        dst[i + D / 2] = float_to_bf16_rn(x0 * s + x1 * c);
+    }
+}
+
+void run_dspark(const std::string& dir,
+                int B, int m_ctx, int num_slots, int stride, int sliding_window,
+                int is_sliding, int block_len, float rope_theta, float eps, float scale) {
+    auto k_ctx_in = read_bin<uint16_t>(dir + "/k_ctx_in.bin");
+    auto v_ctx_in = read_bin<uint16_t>(dir + "/v_ctx_in.bin");
+    auto k_norm_ctx_w = read_bin<uint16_t>(dir + "/k_norm_ctx_w.bin");
+    auto ctx_slots = read_bin<int32_t>(dir + "/ctx_slot_ids.bin");
+    auto ctx_pos = read_bin<int32_t>(dir + "/ctx_positions.bin");
+
+    auto q_in = read_bin<uint16_t>(dir + "/q_in.bin");
+    auto bk_in = read_bin<uint16_t>(dir + "/block_k_in.bin");
+    auto bv_in = read_bin<uint16_t>(dir + "/block_v_in.bin");
+    auto q_norm_w = read_bin<uint16_t>(dir + "/q_norm_w.bin");
+    auto k_norm_w = read_bin<uint16_t>(dir + "/k_norm_w.bin");
+    auto req_slots = read_bin<int32_t>(dir + "/req_slot_ids.bin");
+    auto ctx_kv_lens = read_bin<int32_t>(dir + "/ctx_kv_lens.bin");
+
+    std::vector<uint16_t> k_cache(static_cast<size_t>(num_slots) * stride * KV_HEADS * D, 0);
+    std::vector<uint16_t> v_cache(static_cast<size_t>(num_slots) * stride * KV_HEADS * D, 0);
+
+    // 1. dspark_ctx_kv_rope_cache_cuda
+    for (int tok = 0; tok < m_ctx; ++tok) {
+        int32_t slot = ctx_slots[tok];
+        int32_t pos = ctx_pos[tok];
+        if (slot < 0 || pos < 0) continue;
+        int32_t cpos = is_sliding ? (pos % sliding_window) : pos;
+        if (cpos < 0 || cpos >= stride) continue;
+        for (int kh = 0; kh < KV_HEADS; ++kh) {
+            int64_t src = (static_cast<int64_t>(tok) * KV_HEADS + kh) * D;
+            int64_t dst = ((static_cast<int64_t>(slot) * stride + cpos) * KV_HEADS + kh) * D;
+            rmsnorm_neox_rope_row(&k_ctx_in[src], k_norm_ctx_w.data(), pos, rope_theta, eps, &k_cache[dst]);
+            std::memcpy(&v_cache[dst], &v_ctx_in[src], D * sizeof(uint16_t));
+        }
+    }
+
+    // 2. dspark_bidir_block_attn_cuda
+    std::vector<uint16_t> out(static_cast<size_t>(B) * block_len * HEADS * D, 0);
+    for (int req = 0; req < B; ++req) {
+        int32_t slot = req_slots[req];
+        int32_t block_offset = std::max(0, ctx_kv_lens[req]);
+        int32_t k_start = 0, k_end = 0;
+        if (slot >= 0 && block_offset > 0 && stride > 0) {
+            if (is_sliding) {
+                k_end = block_offset;
+                k_start = (k_end > sliding_window) ? (k_end - sliding_window) : 0;
+            } else {
+                k_end = std::min(block_offset, stride);
+                k_start = 0;
+            }
+        }
+        int32_t num_ctx_keys = std::max(0, k_end - k_start);
+        int32_t num_ctx_tiles = (num_ctx_keys + BN - 1) / BN;
+
+        for (int kv_head = 0; kv_head < KV_HEADS; ++kv_head) {
+            // Prepare normed+roped Q [block_len, GQA, D] and block_k [block_len, D]
+            std::vector<uint16_t> q_roped(block_len * GQA * D, 0);
+            std::vector<uint16_t> bk_roped(block_len * D, 0);
+            for (int t = 0; t < block_len; ++t) {
+                for (int g = 0; g < GQA; ++g) {
+                    int head = kv_head * GQA + g;
+                    int64_t q_off = ((static_cast<int64_t>(req) * block_len + t) * HEADS + head) * D;
+                    rmsnorm_neox_rope_row(&q_in[q_off], q_norm_w.data(), block_offset + t,
+                                          rope_theta, eps, &q_roped[(t * GQA + g) * D]);
+                }
+                int64_t bk_off = ((static_cast<int64_t>(req) * block_len + t) * KV_HEADS + kv_head) * D;
+                rmsnorm_neox_rope_row(&bk_in[bk_off], k_norm_w.data(), block_offset + t,
+                                      rope_theta, eps, &bk_roped[t * D]);
+            }
+
+            std::vector<float> row_max(block_len * GQA, -std::numeric_limits<float>::infinity());
+            std::vector<float> row_norm(block_len * GQA, 0.0f);
+            std::vector<float> o_acc(block_len * GQA * D, 0.0f);
+
+            auto process_tile = [&](const uint16_t* s_k, const uint16_t* s_v, int valid_count) {
+                for (int r_idx = 0; r_idx < block_len * GQA; ++r_idx) {
+                    float scores[BN];
+                    float tile_max = -std::numeric_limits<float>::infinity();
+                    for (int j = 0; j < BN; ++j) {
+                        if (j >= valid_count) {
+                            scores[j] = -std::numeric_limits<float>::infinity();
+                            continue;
+                        }
+                        float dot = 0.0f;
+                        for (int d = 0; d < D; ++d) {
+                            dot += bf16_to_float(q_roped[r_idx * D + d]) *
+                                   bf16_to_float(s_k[j * D + swiz_col_d128(j, d)]);
+                        }
+                        scores[j] = dot * scale * LOG2E;
+                        tile_max = std::fmax(tile_max, scores[j]);
+                    }
+                    float next_max = std::fmax(row_max[r_idx], tile_max);
+                    bool finite_max = std::isfinite(next_max);
+                    float alpha = (row_norm[r_idx] > 0.0f && finite_max)
+                                      ? std::exp2(row_max[r_idx] - next_max)
+                                      : 0.0f;
+                    float probs_bf16[BN];
+                    float tile_sum = 0.0f;
+                    for (int j = 0; j < BN; ++j) {
+                        float p = (j < valid_count && finite_max) ? std::exp2(scores[j] - next_max) : 0.0f;
+                        tile_sum += p;
+                        probs_bf16[j] = bf16_round_f32(p);
+                    }
+                    row_norm[r_idx] = row_norm[r_idx] * alpha + tile_sum;
+                    row_max[r_idx] = next_max;
+                    for (int d = 0; d < D; ++d) {
+                        float acc = o_acc[r_idx * D + d] * alpha;
+                        for (int j = 0; j < BN; ++j) {
+                            acc += probs_bf16[j] * bf16_to_float(s_v[j * D + swiz_col_d128(j, d)]);
+                        }
+                        o_acc[r_idx * D + d] = acc;
+                    }
+                }
+            };
+
+            uint16_t s_k[BN * D];
+            uint16_t s_v[BN * D];
+            for (int32_t tile = 0; tile < num_ctx_tiles; ++tile) {
+                int32_t tile_k0 = k_start + tile * BN;
+                int32_t valid_count = std::min(BN, k_end - tile_k0);
+                std::memset(s_k, 0, sizeof(s_k));
+                std::memset(s_v, 0, sizeof(s_v));
+                for (int r_i = 0; r_i < valid_count; ++r_i) {
+                    int32_t k_pos = tile_k0 + r_i;
+                    int32_t cpos = is_sliding ? (k_pos % sliding_window) : k_pos;
+                    int64_t base = ((static_cast<int64_t>(slot) * stride + cpos) * KV_HEADS + kv_head) * D;
+                    for (int d = 0; d < D; ++d) {
+                        int sc = swiz_col_d128(r_i, d);
+                        s_k[r_i * D + sc] = k_cache[base + d];
+                        s_v[r_i * D + sc] = v_cache[base + d];
+                    }
+                }
+                process_tile(s_k, s_v, valid_count);
+            }
+
+            // Final block KV tile (bidirectional, unmasked)
+            std::memset(s_k, 0, sizeof(s_k));
+            std::memset(s_v, 0, sizeof(s_v));
+            for (int t = 0; t < block_len; ++t) {
+                int64_t bv_off = ((static_cast<int64_t>(req) * block_len + t) * KV_HEADS + kv_head) * D;
+                for (int d = 0; d < D; ++d) {
+                    int sc = swiz_col_d128(t, d);
+                    s_k[t * D + sc] = bk_roped[t * D + d];
+                    s_v[t * D + sc] = bv_in[bv_off + d];
+                }
+            }
+            process_tile(s_k, s_v, block_len);
+
+            for (int t = 0; t < block_len; ++t) {
+                for (int g = 0; g < GQA; ++g) {
+                    int r_idx = t * GQA + g;
+                    int head = kv_head * GQA + g;
+                    float inv_l = (row_norm[r_idx] > 0.0f) ? (1.0f / std::fmax(row_norm[r_idx], NORM_FLOOR)) : 0.0f;
+                    int64_t out_off = ((static_cast<int64_t>(req) * block_len + t) * HEADS + head) * D;
+                    for (int d = 0; d < D; ++d) {
+                        out[out_off + d] = float_to_bf16_rn(o_acc[r_idx * D + d] * inv_l);
+                    }
+                }
+            }
+        }
+    }
+
+    write_bin(dir + "/k_cache_out.bin", k_cache);
+    write_bin(dir + "/v_cache_out.bin", v_cache);
+    write_bin(dir + "/out.bin", out);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 3) return 1;
+    std::string mode = argv[1];
+    std::string dir = argv[2];
+    if (mode == "qkv_prep") {
+        run_qkv_prep(
+            dir,
+            std::stoi(argv[3]), std::stoi(argv[4]), std::stoi(argv[5]),
+            std::stoi(argv[6]), std::stoi(argv[7]), std::stoi(argv[8]),
+            std::stof(argv[9]), std::stof(argv[10]), std::stof(argv[11]),
+            std::stof(argv[12]), std::stoi(argv[13])
+        );
+    } else if (mode == "inkling_attn") {
+        run_inkling_attn(
+            dir,
+            std::stoi(argv[3]), std::stoi(argv[4]), std::stoi(argv[5]),
+            std::stoi(argv[6]), std::stoi(argv[7]), std::stoi(argv[8]),
+            std::stof(argv[9])
+        );
+    } else if (mode == "dspark") {
+        run_dspark(
+            dir,
+            std::stoi(argv[3]), std::stoi(argv[4]), std::stoi(argv[5]),
+            std::stoi(argv[6]), std::stoi(argv[7]), std::stoi(argv[8]),
+            std::stoi(argv[9]), std::stof(argv[10]), std::stof(argv[11]),
+            std::stof(argv[12])
+        );
+    } else {
+        std::cerr << "unknown mode: " << mode << "\n";
+        return 2;
+    }
+    return 0;
+}
+"""
+
+
+def _f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    rounded = bf16_round(arr)
+    return (np.ascontiguousarray(rounded, dtype=np.float32).view(np.uint32) >> np.uint32(16)).astype(np.uint16)
+
+
+def _bf16_u16_to_f32(raw: np.ndarray) -> np.ndarray:
+    return (np.asarray(raw, dtype=np.uint16).astype(np.uint32) << np.uint32(16)).view(np.float32)
+
+
+def _max_bf16_ulp(a: np.ndarray, b: np.ndarray) -> int:
+    """Maximum BF16 ULP distance between two BF16-rounded float32 arrays."""
+    ua = _f32_to_bf16_u16(a).astype(np.int32)
+    ub = _f32_to_bf16_u16(b).astype(np.int32)
+    # Map IEEE sign-magnitude uint16 to signed monotonic order (handles -0 == +0).
+    def _ordered(u: np.ndarray) -> np.ndarray:
+        return np.where((u & 0x8000) != 0, 0x8000 - u, u)
+
+    return int(np.max(np.abs(_ordered(ua) - _ordered(ub))))
+
+
+def _validate_grid_grammar(grid_str: str) -> None:
+    """Mirror `runtime/src/executor/grid.rs::Grid::parse` grammar check."""
+    text = grid_str.strip()
+    if not (text.startswith("(") and text.endswith(")")):
+        raise AssertionError(f"grid must be parenthesized 3-tuple: {grid_str}")
+    parts = [p.strip() for p in text[1:-1].split(",")]
+    if len(parts) != 3:
+        raise AssertionError(f"grid must have 3 dims: {grid_str}")
+    token_re = re.compile(r"^(?:[MBN]|[1-9]\d*)(?:\s*\*\s*(?:[MBN]|[1-9]\d*))*$")
+    for p in parts:
+        if not token_re.match(p):
+            raise AssertionError(f"invalid grid dim expression '{p}' in {grid_str}")
+
+
+class InklingAttnCudaPackTest(unittest.TestCase):
+    _host_bin_dir: tempfile.TemporaryDirectory[str] | None = None
+    _host_bin: Path | None = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._host_bin_dir = tempfile.TemporaryDirectory()
+        tmp = Path(cls._host_bin_dir.name)
+        src = tmp / "host_harness.cpp"
+        bin_path = tmp / "host_harness"
+        src.write_text(HOST_MATH_HARNESS_CPP, encoding="utf-8")
+        subprocess.run(
+            ["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-o", str(bin_path), str(src)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        cls._host_bin = bin_path
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._host_bin_dir is not None:
+            cls._host_bin_dir.cleanup()
+
+    def test_build_inkling_attn_cuda_manifest_schema_and_ptxas_stats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_nvcc = tmp_path / "fake_nvcc.sh"
+            qkv_log = tmp_path / "qkv.ptxas"
+            rel_log = tmp_path / "rel.ptxas"
+            dsp_log = tmp_path / "dsp.ptxas"
+            qkv_log.write_text(SAMPLE_PTXAS_BY_CUBIN[inkling_attn_cuda.QKV_PREP_CUBIN], encoding="utf-8")
+            rel_log.write_text(SAMPLE_PTXAS_BY_CUBIN[inkling_attn_cuda.REL_ATTN_CUBIN], encoding="utf-8")
+            dsp_log.write_text(SAMPLE_PTXAS_BY_CUBIN[inkling_attn_cuda.DSPARK_ATTN_CUBIN], encoding="utf-8")
+            fake_nvcc.write_text(
+                "#!/bin/sh\n"
+                "out=''\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
+                "  shift\n"
+                "done\n"
+                "base=$(basename \"$out\")\n"
+                "printf 'FAKE_SM80_CUBIN_%s' \"$base\" > \"$out\"\n"
+                "case \"$base\" in\n"
+                f"  {inkling_attn_cuda.QKV_PREP_CUBIN}) cat '{qkv_log}' >&2 ;;\n"
+                f"  {inkling_attn_cuda.REL_ATTN_CUBIN}) cat '{rel_log}' >&2 ;;\n"
+                f"  {inkling_attn_cuda.DSPARK_ATTN_CUBIN}) cat '{dsp_log}' >&2 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_nvcc.chmod(fake_nvcc.stat().st_mode | stat.S_IEXEC)
+
+            out_dir = tmp_path / "inkling_attn_cuda"
+            manifest = inkling_attn_cuda.build_inkling_attn_cuda(out_dir, nvcc=str(fake_nvcc))
+
+            self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
+            self.assertEqual(
+                manifest["target"],
+                {"backend": "cuda", "architecture": 80, "warp_size": 32},
+            )
+            self.assertEqual(len(manifest["kernels"]), 7)
+            expected_names = [
+                "inkling_qkv_prep_cuda",
+                "inkling_rel_logits_cuda",
+                "inkling_swa_attn_cuda",
+                "inkling_global_attn_split_cuda",
+                "inkling_global_attn_merge_cuda",
+                "dspark_ctx_kv_rope_cache_cuda",
+                "dspark_bidir_block_attn_cuda",
+            ]
+            self.assertEqual([k["name"] for k in manifest["kernels"]], expected_names)
+
+            for kernel in manifest["kernels"]:
+                cubin_path = out_dir / kernel["cubin"]
+                self.assertTrue(cubin_path.is_file())
+                expected_sha = hashlib.sha256(cubin_path.read_bytes()).hexdigest()
+                self.assertEqual(kernel["entry_symbol"], kernel["name"])
+                self.assertEqual(kernel["hidden_arguments"], [])
+                self.assertEqual(kernel["num_warps"], 4)
+                self.assertEqual(kernel["shared_memory_bytes"], 0)
+                self.assertEqual(kernel["sha256"], expected_sha)
+                _validate_grid_grammar(kernel["grid"])
+                self.assertEqual(kernel["ptxas"]["stack_frame_bytes"], 0)
+                self.assertEqual(kernel["ptxas"]["spill_stores_bytes"], 0)
+                self.assertEqual(kernel["ptxas"]["spill_loads_bytes"], 0)
+                self.assertLessEqual(kernel["ptxas"]["smem_bytes"], 48 * 1024)
+
+            # Verify CLI entrypoint writes identical manifest.json.
+            out_dir2 = tmp_path / "cli_out"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools" / "inkling_attn_cuda.py"),
+                    "--out",
+                    str(out_dir2),
+                    "--nvcc",
+                    str(fake_nvcc),
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("wrote 7 kernels", proc.stdout)
+            saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved, manifest)
+
+    def test_ptxas_verifier_rejects_spills_and_oversized_smem(self) -> None:
+        combined = "\n".join(SAMPLE_PTXAS_BY_CUBIN.values())
+        parsed = inkling_attn_cuda.parse_ptxas_v(combined)
+        inkling_attn_cuda.verify_ptxas_stats(parsed, require_all_kernels=True)
+
+        spilled = combined.replace(
+            "0 bytes spill stores, 0 bytes spill loads",
+            "32 bytes spill stores, 32 bytes spill loads",
+            1,
+        )
+        with self.assertRaisesRegex(RuntimeError, "non-zero register spills"):
+            inkling_attn_cuda.verify_ptxas_stats(inkling_attn_cuda.parse_ptxas_v(spilled))
+
+        oversized = combined.replace("23936 bytes smem", "65536 bytes smem")
+        with self.assertRaisesRegex(RuntimeError, "static shared memory"):
+            inkling_attn_cuda.verify_ptxas_stats(inkling_attn_cuda.parse_ptxas_v(oversized))
+
+        with self.assertRaisesRegex(RuntimeError, "missing ptxas -v stats"):
+            inkling_attn_cuda.verify_ptxas_stats({}, require_all_kernels=True)
+
+    def test_driver_load_pack_verifies_sha256_across_all_cubins(self) -> None:
+        class FakeLib:
+            def cuModuleLoadData(self, _mod_ptr, _buf):
+                return 0
+
+            def cuModuleGetFunction(self, _fn_ptr, _mod, _sym):
+                return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pack_dir = Path(tmp)
+            digests = {}
+            for cubin_name, _ in inkling_attn_cuda.CUBIN_SOURCES:
+                raw = f"FAKE_CUBIN_{cubin_name}".encode()
+                (pack_dir / cubin_name).write_bytes(raw)
+                digests[cubin_name] = hashlib.sha256(raw).hexdigest()
+            manifest = inkling_attn_cuda.manifest_for_digests(digests)
+            # Tamper second kernel sharing inkling_rel_attn.cubin
+            manifest["kernels"][3]["sha256"] = "0" * 64
+            (pack_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            driver = test_inkling_attn_cuda.Driver.__new__(test_inkling_attn_cuda.Driver)
+            driver.lib = FakeLib()
+            with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+                driver.load_pack(pack_dir)
+
+    def test_default_dry_run_exits_zero_and_writes_no_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "test_inkling_attn_cuda.py")],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["mode"], "dry-run")
+            self.assertEqual(len(payload["kernels"]), 7)
+            self.assertEqual(payload["test_T_values"], [1, 4, 8, 256])
+            self.assertEqual(payload["dist_boundaries"], [0, 1, 1023, 1024])
+            self.assertIn(8192, payload["global_boundary_positions"])
+            self.assertIn(9000, payload["global_boundary_positions"])
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_cuda_sources_syntax_check_with_gxx_and_abi_invariants(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inc = Path(tmp)
+            (inc / "cuda_runtime.h").write_text(CUDA_RUNTIME_STUB, encoding="utf-8")
+            (inc / "cuda_bf16.h").write_text(CUDA_BF16_STUB, encoding="utf-8")
+
+            for _cubin_name, src_path in inkling_attn_cuda.CUBIN_SOURCES:
+                proc = subprocess.run(
+                    [
+                        "g++",
+                        "-x",
+                        "c++",
+                        "-std=c++17",
+                        "-fsyntax-only",
+                        "-Wall",
+                        "-Wextra",
+                        "-Wno-unknown-pragmas",
+                        "-I",
+                        str(inc),
+                        str(src_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    msg=f"g++ syntax check failed for {src_path.name}:\n{proc.stderr}",
+                )
+                self.assertEqual(
+                    proc.stderr.strip(),
+                    "",
+                    msg=f"g++ warnings in {src_path.name}:\n{proc.stderr}",
+                )
+
+        # Verify PTX primitives, alignas(16) on all __shared__, and exact ABI parameter counts.
+        rel_src = inkling_attn_cuda.REL_ATTN_SOURCE.read_text(encoding="utf-8")
+        dspark_src = inkling_attn_cuda.DSPARK_ATTN_SOURCE.read_text(encoding="utf-8")
+        prep_src = inkling_attn_cuda.QKV_PREP_SOURCE.read_text(encoding="utf-8")
+
+        for name, src in (("rel_attn", rel_src), ("dspark_attn", dspark_src)):
+            self.assertIn("cp.async.cg.shared.global [%0], [%1], 16, %2;", src, msg=name)
+            self.assertIn("cp.async.commit_group;", src, msg=name)
+            self.assertIn("cp.async.wait_group %0;", src, msg=name)
+            self.assertIn(': "memory"', src, msg=name)
+            self.assertIn("ldmatrix.sync.aligned.m8n8.x4.shared.b16", src, msg=name)
+            self.assertIn("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16", src, msg=name)
+            self.assertIn("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32", src, msg=name)
+
+        all_sources = {
+            inkling_attn_cuda.QKV_PREP_CUBIN: prep_src,
+            inkling_attn_cuda.REL_ATTN_CUBIN: rel_src,
+            inkling_attn_cuda.DSPARK_ATTN_CUBIN: dspark_src,
+        }
+        for cubin_name, src in all_sources.items():
+            for line in src.splitlines():
+                stripped = line.strip()
+                if "__shared__" in stripped and not stripped.startswith("//"):
+                    self.assertIn("alignas(16)", stripped, msg=f"{cubin_name}: {stripped}")
+
+        # Verify every manifest kernel symbol exists in its .cu file with the exact arg count.
+        for name, cubin_name, args, *_ in inkling_attn_cuda.KERNEL_CONFIGS:
+            src = all_sources[cubin_name]
+            m = re.search(
+                rf'extern "C" __global__ __launch_bounds__\([^)]+\) void {re.escape(name)}\(([^)]*)\)',
+                src,
+                flags=re.DOTALL,
+            )
+            self.assertIsNotNone(m, msg=f"entry symbol {name} not found in {cubin_name}")
+            cu_params = [p.strip() for p in m.group(1).split(",") if p.strip()]
+            self.assertEqual(
+                len(cu_params),
+                len(args),
+                msg=f"{name}: CUDA param count {len(cu_params)} != manifest {len(args)}",
+            )
+
+    def test_xor_swizzle_zero_bank_conflicts_for_d128(self) -> None:
+        # 1. cp.async.cg 8-lane groups (8 chunks x 16 B = 128 B = 32 banks) on D=128 (16 chunks/row).
+        for r in range(32):
+            for half in (0, 8):
+                banks = []
+                for c in range(half, half + 8):
+                    swiz_c = c ^ (r & 7)
+                    start_bank = (swiz_c * 4) % 32
+                    banks.extend((start_bank + b) % 32 for b in range(4))
+                self.assertEqual(len(set(banks)), 32, msg=f"cp.async bank conflict at r={r}, half={half}")
+
+        # 2. ldmatrix.x4 / ldmatrix.x4.trans: 8 consecutive rows, fixed chunk c -> 32 distinct banks.
+        for base_row in range(0, 32, 8):
+            for c in range(16):
+                banks = []
+                for ld_row in range(8):
+                    r = base_row + ld_row
+                    swiz_c = c ^ (r & 7)
+                    start_bank = (swiz_c * 4) % 32
+                    banks.extend((start_bank + b) % 32 for b in range(4))
+                self.assertEqual(len(set(banks)), 32, msg=f"ldmatrix bank conflict at base={base_row}, c={c}")
+
+        # 3. s_scores[4][GQA=3][32] store (r0 in 0..2) and read (lane 0..31) -> 0 bank conflicts.
+        for nt in range(4):
+            write_banks = []
+            for r0 in range(3):
+                for tid_g in range(4):
+                    col_pair = nt * 4 + tid_g
+                    swiz0 = col_pair ^ ((r0 & 3) << 2)
+                    write_banks.extend([(swiz0 * 2) % 32, (swiz0 * 2 + 1) % 32])
+            self.assertEqual(len(set(write_banks)), 24)
+        for g in range(3):
+            read_banks = [(((lane >> 1) ^ ((g & 3) << 2)) << 1) | (lane & 1) for lane in range(32)]
+            self.assertEqual(len(set(read_banks)), 32)
+
+    def _run_host_bin(self, args: list[str]) -> None:
+        assert self._host_bin is not None
+        subprocess.run([str(self._host_bin), *args], check=True, capture_output=True, text=True)
+
+    def test_host_cpp_qkv_prep_and_rel_logits_exact_parity(self) -> None:
+        rng = np.random.default_rng(101)
+        for label, is_sliding, stride, positions, use_vnorm in (
+            ("swa_wrap_vnorm1", True, 1024, np.array([0, 1, 1023, 1024, 1025, 2050], dtype=np.int32), True),
+            ("global_tau_gt_8192", False, 12000, np.array([0, 8191, 8192, 8193, 11500], dtype=np.int32), True),
+            ("swa_vnorm0", True, 1024, np.array([5, 1029], dtype=np.int32), False),
+        ):
+            m = int(positions.shape[0])
+            num_slots = 2
+            slots = np.arange(m, dtype=np.int32) % num_slots
+            # Large std=3.0 guarantees L2 clipping actively triggers on Q, R, and K.
+            q_in = bf16_round(rng.standard_normal((m, 24, 128), dtype=np.float32) * 3.0)
+            r_in = bf16_round(rng.standard_normal((m, 24, 16), dtype=np.float32) * 3.0)
+            k_in = bf16_round(rng.standard_normal((m, 8, 128), dtype=np.float32) * 3.0)
+            v_in = bf16_round(rng.standard_normal((m, 8, 128), dtype=np.float32) * 1.5)
+            q_scale = bf16_round(1.0 + rng.standard_normal((24, 128), dtype=np.float32) * 0.4)
+            rel_scale = bf16_round(1.0 + rng.standard_normal((24, 16), dtype=np.float32) * 0.4)
+            rel_proj = bf16_round(rng.standard_normal((16, 1024), dtype=np.float32) * 0.25)
+
+            k_cache_init = np.zeros((num_slots, stride, 8, 128), dtype=np.float32)
+            v_cache_init = np.zeros((num_slots, stride, 8, 128), dtype=np.float32)
+            ref_q, ref_r, ref_kc, ref_vc = test_inkling_attn_cuda.reference_qkv_prep(
+                q_in, r_in, k_in, v_in, q_scale, rel_scale, slots, positions,
+                k_cache_init, v_cache_init,
+                sliding_window_size=1024,
+                is_sliding=is_sliding,
+                use_value_norm=use_vnorm,
+            )
+            ref_rl = bf16_round((ref_r.astype(np.float64) @ rel_proj.astype(np.float64)).astype(np.float32))
+
+            with tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                _f32_to_bf16_u16(q_in).tofile(d / "q_in.bin")
+                _f32_to_bf16_u16(r_in).tofile(d / "r_in.bin")
+                _f32_to_bf16_u16(k_in).tofile(d / "k_in.bin")
+                _f32_to_bf16_u16(v_in).tofile(d / "v_in.bin")
+                _f32_to_bf16_u16(q_scale).tofile(d / "q_scale.bin")
+                _f32_to_bf16_u16(rel_scale).tofile(d / "rel_scale.bin")
+                _f32_to_bf16_u16(rel_proj).tofile(d / "rel_proj.bin")
+                slots.tofile(d / "slot_ids.bin")
+                positions.tofile(d / "positions.bin")
+
+                self._run_host_bin([
+                    "qkv_prep", str(d),
+                    str(m), str(num_slots), str(stride), "1024",
+                    "1" if is_sliding else "0",
+                    str(inkling_attn_cuda.LOG_SCALING_N_FLOOR),
+                    repr(inkling_attn_cuda.LOG_SCALING_ALPHA),
+                    repr(inkling_attn_cuda.QK_L2_CLIP_THRESHOLD),
+                    repr(inkling_attn_cuda.REL_L2_CLIP_THRESHOLD),
+                    repr(inkling_attn_cuda.RMS_NORM_EPS),
+                    "1" if use_vnorm else "0",
+                ])
+
+                got_q = _bf16_u16_to_f32(np.fromfile(d / "q_out.bin", dtype=np.uint16)).reshape(ref_q.shape)
+                got_r = _bf16_u16_to_f32(np.fromfile(d / "r_out.bin", dtype=np.uint16)).reshape(ref_r.shape)
+                got_kc = _bf16_u16_to_f32(np.fromfile(d / "k_cache_out.bin", dtype=np.uint16)).reshape(ref_kc.shape)
+                got_vc = _bf16_u16_to_f32(np.fromfile(d / "v_cache_out.bin", dtype=np.uint16)).reshape(ref_vc.shape)
+                got_rl = _bf16_u16_to_f32(np.fromfile(d / "rel_logits_out.bin", dtype=np.uint16)).reshape(ref_rl.shape)
+
+                self.assertLessEqual(_max_bf16_ulp(got_q, ref_q), 1, msg=f"{label} Q ULP")
+                self.assertLessEqual(_max_bf16_ulp(got_r, ref_r), 1, msg=f"{label} R ULP")
+                self.assertLessEqual(_max_bf16_ulp(got_kc, ref_kc), 1, msg=f"{label} K cache ULP")
+                self.assertLessEqual(_max_bf16_ulp(got_vc, ref_vc), 1, msg=f"{label} V cache ULP")
+                np.testing.assert_allclose(got_rl, ref_rl, rtol=1e-2, atol=2e-3)
+                self.assertLess(float(np.mean(np.abs(got_q - ref_q))), 1e-4, msg=f"{label} Q mean")
+                self.assertLess(float(np.mean(np.abs(got_r - ref_r))), 1e-4, msg=f"{label} R mean")
+                self.assertLess(float(np.mean(np.abs(got_kc - ref_kc))), 1e-4, msg=f"{label} K mean")
+                self.assertLess(float(np.mean(np.abs(got_vc - ref_vc))), 1e-4, msg=f"{label} V mean")
+                self.assertLess(float(np.mean(np.abs(got_rl - ref_rl))), 1e-4, msg=f"{label} rel_logits mean")
+
+    def test_host_cpp_swa_attn_ring_wrap_dist_and_sink_parity(self) -> None:
+        rng = np.random.default_rng(202)
+        num_slots = 2
+        k_cache = bf16_round(rng.standard_normal((num_slots, 1024, 8, 128), dtype=np.float32) * 0.3)
+        v_cache = bf16_round(rng.standard_normal((num_slots, 1024, 8, 128), dtype=np.float32) * 0.3)
+        rel_proj = bf16_round(rng.standard_normal((16, 1024), dtype=np.float32) * 0.25)
+
+        positions = np.array([0, 1, 31, 32, 1023, 1024, 1025, 1350], dtype=np.int32)
+        m = int(positions.shape[0])
+        slots = np.arange(m, dtype=np.int32) % num_slots
+        q = bf16_round(rng.standard_normal((m, 24, 128), dtype=np.float32) * 0.35)
+        r = bf16_round(rng.standard_normal((m, 24, 16), dtype=np.float32) * 0.35)
+        sinks = bf16_round(rng.standard_normal((m, 24), dtype=np.float32) * 1.5)
+        # Stress extreme sink dominance (row 0) and extreme sink suppression (row 1).
+        sinks[0, :] = bf16_round(np.full((24,), 12.0, dtype=np.float32))
+        sinks[1, :] = bf16_round(np.full((24,), -12.0, dtype=np.float32))
+        gate = bf16_round(rng.standard_normal((m, 24, 128), dtype=np.float32) * 0.8)
+        scale = 1.0 / math.sqrt(128.0)
+
+        ref = test_inkling_attn_cuda.reference_inkling_attn(
+            q, r, rel_proj, sinks, gate, k_cache, v_cache, slots, positions,
+            is_sliding=True, sliding_window_size=1024, rel_extent=1024, scale=scale,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            _f32_to_bf16_u16(q).tofile(d / "q.bin")
+            _f32_to_bf16_u16(r).tofile(d / "r.bin")
+            _f32_to_bf16_u16(rel_proj).tofile(d / "rel_proj.bin")
+            _f32_to_bf16_u16(sinks).tofile(d / "sink_logits.bin")
+            _f32_to_bf16_u16(gate).tofile(d / "gate_attn.bin")
+            _f32_to_bf16_u16(k_cache).tofile(d / "k_cache.bin")
+            _f32_to_bf16_u16(v_cache).tofile(d / "v_cache.bin")
+            slots.tofile(d / "slot_ids.bin")
+            positions.tofile(d / "positions.bin")
+
+            self._run_host_bin([
+                "inkling_attn", str(d),
+                str(m), "1024", "1024", "1024", "1", "1", repr(scale),
+            ])
+            got = _bf16_u16_to_f32(np.fromfile(d / "out.bin", dtype=np.uint16)).reshape(ref.shape)
+            max_err = float(np.max(np.abs(got - ref)))
+            mean_err = float(np.mean(np.abs(got - ref)))
+            self.assertLess(max_err, 3e-3, msg=f"SWA attention max_err={max_err}")
+            self.assertLess(mean_err, 1e-4, msg=f"SWA attention mean_err={mean_err}")
+            # Verify sink dominance on row 0 drives output near 0.
+            self.assertLess(float(np.max(np.abs(got[0]))), 5e-4)
+
+    def test_host_cpp_global_split_k_and_dist_1024_boundary_parity(self) -> None:
+        rng = np.random.default_rng(303)
+        stride = 1300
+        k_cache = bf16_round(rng.standard_normal((1, stride, 8, 128), dtype=np.float32) * 0.3)
+        v_cache = bf16_round(rng.standard_normal((1, stride, 8, 128), dtype=np.float32) * 0.3)
+        rel_proj = bf16_round(rng.standard_normal((16, 1024), dtype=np.float32) * 0.3)
+
+        # Covers dist=0, 1, 1023 (in-band) and dist=1024+ (out-of-band, zero rel_bias),
+        # plus empty splits when num_splits > num_tiles (pos=0 has only 1 tile!).
+        positions = np.array([0, 1, 1023, 1024, 1055, 1299], dtype=np.int32)
+        m = int(positions.shape[0])
+        slots = np.zeros((m,), dtype=np.int32)
+        q = bf16_round(rng.standard_normal((m, 24, 128), dtype=np.float32) * 0.35)
+        r = bf16_round(rng.standard_normal((m, 24, 16), dtype=np.float32) * 0.35)
+        sinks = bf16_round(rng.standard_normal((m, 24), dtype=np.float32) * 1.5)
+        gate = bf16_round(rng.standard_normal((m, 24, 128), dtype=np.float32) * 0.8)
+        scale = 1.0 / math.sqrt(128.0)
+
+        ref = test_inkling_attn_cuda.reference_inkling_attn(
+            q, r, rel_proj, sinks, gate, k_cache, v_cache, slots, positions,
+            is_sliding=False, sliding_window_size=0, rel_extent=1024, scale=scale,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            _f32_to_bf16_u16(q).tofile(d / "q.bin")
+            _f32_to_bf16_u16(r).tofile(d / "r.bin")
+            _f32_to_bf16_u16(rel_proj).tofile(d / "rel_proj.bin")
+            _f32_to_bf16_u16(sinks).tofile(d / "sink_logits.bin")
+            _f32_to_bf16_u16(gate).tofile(d / "gate_attn.bin")
+            _f32_to_bf16_u16(k_cache).tofile(d / "k_cache.bin")
+            _f32_to_bf16_u16(v_cache).tofile(d / "v_cache.bin")
+            slots.tofile(d / "slot_ids.bin")
+            positions.tofile(d / "positions.bin")
+
+            got_by_split = {}
+            for splits in (1, 2, 4, 8, 16):
+                self._run_host_bin([
+                    "inkling_attn", str(d),
+                    str(m), str(stride), "0", "1024", "0", str(splits), repr(scale),
+                ])
+                got = _bf16_u16_to_f32(np.fromfile(d / "out.bin", dtype=np.uint16)).reshape(ref.shape)
+                max_err = float(np.max(np.abs(got - ref)))
+                mean_err = float(np.mean(np.abs(got - ref)))
+                self.assertLess(max_err, 3e-3, msg=f"Global splits={splits} max_err={max_err}")
+                self.assertLess(mean_err, 1e-4, msg=f"Global splits={splits} mean_err={mean_err}")
+                got_by_split[splits] = got
+
+            # Verify split-K invariance across split counts.
+            for splits in (2, 4, 8, 16):
+                diff = float(np.max(np.abs(got_by_split[splits] - got_by_split[1])))
+                self.assertLess(diff, 2e-3, msg=f"split-K drift splits={splits} vs 1: {diff}")
+
+    def test_host_cpp_dspark_rope_and_bidirectional_block_attn_parity(self) -> None:
+        rng = np.random.default_rng(404)
+        scale = 1.0 / math.sqrt(128.0)
+
+        for label, is_sliding, stride, ctx_lens, block_len in (
+            ("swa_ring_wrap_b3_len8", True, 1024, np.array([0, 35, 1150], dtype=np.int32), 8),
+            ("global_b3_len8", False, 1200, np.array([0, 41, 1100], dtype=np.int32), 8),
+            ("swa_partial_block_len4", True, 1024, np.array([1024, 1025], dtype=np.int32), 4),
+        ):
+            batch = int(ctx_lens.shape[0])
+            req_slots = np.arange(batch, dtype=np.int32)
+            k_norm_ctx_w = bf16_round(1.0 + rng.standard_normal((128,), dtype=np.float32) * 0.1)
+            q_norm_w = bf16_round(1.0 + rng.standard_normal((128,), dtype=np.float32) * 0.1)
+            k_norm_w = bf16_round(1.0 + rng.standard_normal((128,), dtype=np.float32) * 0.1)
+
+            ctx_slots_l, ctx_pos_l = [], []
+            for req in range(batch):
+                clen = int(ctx_lens[req])
+                start = max(0, clen - 1024) if is_sliding else 0
+                for p in range(start, clen):
+                    ctx_slots_l.append(req)
+                    ctx_pos_l.append(p)
+            m_ctx = len(ctx_slots_l)
+            ctx_slots = np.array(ctx_slots_l, dtype=np.int32)
+            ctx_pos = np.array(ctx_pos_l, dtype=np.int32)
+            k_ctx_in = bf16_round(rng.standard_normal((m_ctx, 8, 128), dtype=np.float32) * 0.4)
+            v_ctx_in = bf16_round(rng.standard_normal((m_ctx, 8, 128), dtype=np.float32) * 0.4)
+
+            q_in = bf16_round(rng.standard_normal((batch, block_len, 24, 128), dtype=np.float32) * 0.4)
+            bk_in = bf16_round(rng.standard_normal((batch, block_len, 8, 128), dtype=np.float32) * 0.4)
+            bv_in = bf16_round(rng.standard_normal((batch, block_len, 8, 128), dtype=np.float32) * 0.4)
+
+            kc_init = np.zeros((batch, stride, 8, 128), dtype=np.float32)
+            vc_init = np.zeros((batch, stride, 8, 128), dtype=np.float32)
+            ref_kc, ref_vc = test_inkling_attn_cuda.reference_dspark_ctx_kv_cache(
+                k_ctx_in, v_ctx_in, k_norm_ctx_w, ctx_slots, ctx_pos, kc_init, vc_init,
+                is_sliding=is_sliding, sliding_window_size=1024,
+                rope_theta=inkling_attn_cuda.DSPARK_ROPE_THETA,
+                rms_norm_eps=inkling_attn_cuda.RMS_NORM_EPS,
+            )
+            ref_out = test_inkling_attn_cuda.reference_dspark_bidir_block_attn(
+                q_in, bk_in, bv_in, q_norm_w, k_norm_w, ref_kc, ref_vc,
+                req_slots, ctx_lens,
+                is_sliding=is_sliding, sliding_window_size=1024,
+                rope_theta=inkling_attn_cuda.DSPARK_ROPE_THETA,
+                rms_norm_eps=inkling_attn_cuda.RMS_NORM_EPS,
+                scale=scale,
+            )
+
+            with tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                _f32_to_bf16_u16(k_ctx_in).tofile(d / "k_ctx_in.bin")
+                _f32_to_bf16_u16(v_ctx_in).tofile(d / "v_ctx_in.bin")
+                _f32_to_bf16_u16(k_norm_ctx_w).tofile(d / "k_norm_ctx_w.bin")
+                ctx_slots.tofile(d / "ctx_slot_ids.bin")
+                ctx_pos.tofile(d / "ctx_positions.bin")
+                _f32_to_bf16_u16(q_in).tofile(d / "q_in.bin")
+                _f32_to_bf16_u16(bk_in).tofile(d / "block_k_in.bin")
+                _f32_to_bf16_u16(bv_in).tofile(d / "block_v_in.bin")
+                _f32_to_bf16_u16(q_norm_w).tofile(d / "q_norm_w.bin")
+                _f32_to_bf16_u16(k_norm_w).tofile(d / "k_norm_w.bin")
+                req_slots.tofile(d / "req_slot_ids.bin")
+                ctx_lens.tofile(d / "ctx_kv_lens.bin")
+
+                self._run_host_bin([
+                    "dspark", str(d),
+                    str(batch), str(m_ctx), str(batch), str(stride), "1024",
+                    "1" if is_sliding else "0", str(block_len),
+                    repr(inkling_attn_cuda.DSPARK_ROPE_THETA),
+                    repr(inkling_attn_cuda.RMS_NORM_EPS),
+                    repr(scale),
+                ])
+
+                got_kc = _bf16_u16_to_f32(np.fromfile(d / "k_cache_out.bin", dtype=np.uint16)).reshape(ref_kc.shape)
+                got_vc = _bf16_u16_to_f32(np.fromfile(d / "v_cache_out.bin", dtype=np.uint16)).reshape(ref_vc.shape)
+                got_out = _bf16_u16_to_f32(np.fromfile(d / "out.bin", dtype=np.uint16)).reshape(ref_out.shape)
+
+                kc_diff = np.abs(got_kc - ref_kc)
+                self.assertLessEqual(float(np.max(kc_diff)), 0.02, msg=f"{label} K cache max")
+                self.assertLess(float(np.mean(kc_diff)), 1e-5, msg=f"{label} K cache mean")
+                self.assertLess(float(np.mean(kc_diff > 2e-3)), 1e-4, msg=f"{label} K cache tail")
+                self.assertEqual(float(np.max(np.abs(got_vc - ref_vc))), 0.0, msg=f"{label} V cache")
+                self.assertLessEqual(float(np.max(np.abs(got_out - ref_out))), 4e-3, msg=f"{label} bidir attn")
+                self.assertLess(float(np.mean(np.abs(got_out - ref_out))), 1e-4, msg=f"{label} bidir attn mean")
+
+                # Bidirectional verification: mutating the LAST block token's V must change token 0's output!
+                if block_len == 8 and label == "swa_ring_wrap_b3_len8":
+                    bv_mut = bv_in.copy()
+                    bv_mut[0, block_len - 1] += np.float32(5.0)
+                    _f32_to_bf16_u16(bv_mut).tofile(d / "block_v_in.bin")
+                    self._run_host_bin([
+                        "dspark", str(d),
+                        str(batch), str(m_ctx), str(batch), str(stride), "1024",
+                        "1", str(block_len),
+                        repr(inkling_attn_cuda.DSPARK_ROPE_THETA),
+                        repr(inkling_attn_cuda.RMS_NORM_EPS),
+                        repr(scale),
+                    ])
+                    got_mut = _bf16_u16_to_f32(np.fromfile(d / "out.bin", dtype=np.uint16)).reshape(ref_out.shape)
+                    delta_t0 = float(np.max(np.abs(got_mut[0, 0] - got_out[0, 0])))
+                    self.assertGreater(delta_t0, 0.1, msg="DSpark attention must be bidirectional (token 0 sees token 7)")
+
+    def test_global_attn_splits_helper(self) -> None:
+        self.assertEqual(inkling_attn_cuda.global_attn_splits(1, 63, 74), 1)
+        self.assertGreaterEqual(inkling_attn_cuda.global_attn_splits(1, 8192, 74), 16)
+        self.assertLessEqual(inkling_attn_cuda.global_attn_splits(1, 131072, 74), inkling_attn_cuda.MAX_SPLITS)
+        self.assertGreaterEqual(inkling_attn_cuda.global_attn_splits(256, 8192, 74), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

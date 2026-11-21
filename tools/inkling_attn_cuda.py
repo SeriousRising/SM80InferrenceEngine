@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+"""Build the raw SM80 CUDA Inkling-2 & DSpark attention kernel pack (Unit I5)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE_DIR = ROOT / "kernels" / "inkling_attn_cuda"
+
+QKV_PREP_SOURCE = SOURCE_DIR / "inkling_qkv_prep.cu"
+REL_ATTN_SOURCE = SOURCE_DIR / "inkling_rel_attn.cu"
+DSPARK_ATTN_SOURCE = SOURCE_DIR / "dspark_attn.cu"
+
+QKV_PREP_CUBIN = "inkling_qkv_prep.cubin"
+REL_ATTN_CUBIN = "inkling_rel_attn.cubin"
+DSPARK_ATTN_CUBIN = "dspark_attn.cubin"
+
+CUBIN_SOURCES: tuple[tuple[str, Path], ...] = (
+    (QKV_PREP_CUBIN, QKV_PREP_SOURCE),
+    (REL_ATTN_CUBIN, REL_ATTN_SOURCE),
+    (DSPARK_ATTN_CUBIN, DSPARK_ATTN_SOURCE),
+)
+
+# Fixed Inkling-2-Mini & DSpark attention geometry.
+HEADS = 24
+KV_HEADS = 8
+GQA = HEADS // KV_HEADS  # 3
+HEAD_DIM = 128
+D_REL = 16
+REL_EXTENT = 1024
+SLIDING_WINDOW = 1024
+DSPARK_BLOCK_LEN = 8
+BN = 32
+NUM_WARPS = 4
+MAX_STATIC_SMEM_BYTES = 48 * 1024
+DEFAULT_SM_COUNT = 74
+MAX_SPLITS = 32
+
+QK_L2_CLIP_THRESHOLD = 22.627416997969522
+REL_L2_CLIP_THRESHOLD = 8.0
+LOG_SCALING_N_FLOOR = 8192
+LOG_SCALING_ALPHA = 0.1
+RMS_NORM_EPS = 1e-6
+DSPARK_ROPE_THETA = 1_000_000.0
+
+# Static shared memory budgets (bytes) derived from each kernel's __shared__ declarations.
+STATIC_SMEM_BUDGETS: dict[str, int] = {
+    "inkling_qkv_prep_cuda": 0,
+    "inkling_rel_logits_cuda": 64,
+    "inkling_swa_attn_cuda": 19_440,
+    "inkling_global_attn_split_cuda": 19_440,
+    "inkling_global_attn_merge_cuda": 0,
+    "dspark_ctx_kv_rope_cache_cuda": 0,
+    "dspark_bidir_block_attn_cuda": 23_936,
+}
+
+QKV_PREP_ARGUMENTS: list[tuple[str, str]] = [
+    ("q_in_ptr", "*bf16"),
+    ("r_in_ptr", "*bf16"),
+    ("k_in_ptr", "*bf16"),
+    ("v_in_ptr", "*bf16"),
+    ("q_scale_ptr", "*bf16"),
+    ("rel_scale_ptr", "*bf16"),
+    ("slot_ids_ptr", "*i32"),
+    ("positions_ptr", "*i32"),
+    ("q_out_ptr", "*bf16"),
+    ("r_out_ptr", "*bf16"),
+    ("k_cache_ptr", "*bf16"),
+    ("v_cache_ptr", "*bf16"),
+    ("kv_cache_slot_stride", "i32"),
+    ("sliding_window_size", "i32"),
+    ("is_sliding", "i32"),
+    ("log_scaling_n_floor", "i32"),
+    ("log_scaling_alpha", "fp32"),
+    ("qk_clip_thresh", "fp32"),
+    ("rel_clip_thresh", "fp32"),
+    ("rms_norm_eps", "fp32"),
+    ("use_value_norm", "i32"),
+]
+
+REL_LOGITS_ARGUMENTS: list[tuple[str, str]] = [
+    ("r_ptr", "*bf16"),
+    ("rel_proj_ptr", "*bf16"),
+    ("rel_logits_ptr", "*bf16"),
+    ("rel_extent", "i32"),
+]
+
+SWA_ATTN_ARGUMENTS: list[tuple[str, str]] = [
+    ("q_ptr", "*bf16"),
+    ("r_ptr", "*bf16"),
+    ("rel_proj_ptr", "*bf16"),
+    ("sink_logits_ptr", "*bf16"),
+    ("gate_attn_ptr", "*bf16"),
+    ("k_cache_ptr", "*bf16"),
+    ("v_cache_ptr", "*bf16"),
+    ("slot_ids_ptr", "*i32"),
+    ("positions_ptr", "*i32"),
+    ("out_ptr", "*bf16"),
+    ("kv_cache_slot_stride", "i32"),
+    ("sliding_window_size", "i32"),
+    ("rel_extent", "i32"),
+    ("scale", "fp32"),
+]
+
+GLOBAL_SPLIT_ARGUMENTS: list[tuple[str, str]] = [
+    ("q_ptr", "*bf16"),
+    ("r_ptr", "*bf16"),
+    ("rel_proj_ptr", "*bf16"),
+    ("sink_logits_ptr", "*bf16"),
+    ("k_cache_ptr", "*bf16"),
+    ("v_cache_ptr", "*bf16"),
+    ("slot_ids_ptr", "*i32"),
+    ("positions_ptr", "*i32"),
+    ("partial_o_ptr", "*fp32"),
+    ("partial_m_ptr", "*fp32"),
+    ("partial_l_ptr", "*fp32"),
+    ("kv_cache_slot_stride", "i32"),
+    ("rel_extent", "i32"),
+    ("num_splits", "i32"),
+    ("scale", "fp32"),
+]
+
+GLOBAL_MERGE_ARGUMENTS: list[tuple[str, str]] = [
+    ("partial_o_ptr", "*fp32"),
+    ("partial_m_ptr", "*fp32"),
+    ("partial_l_ptr", "*fp32"),
+    ("gate_attn_ptr", "*bf16"),
+    ("out_ptr", "*bf16"),
+    ("num_splits", "i32"),
+]
+
+DSPARK_CTX_KV_ARGUMENTS: list[tuple[str, str]] = [
+    ("k_ctx_in_ptr", "*bf16"),
+    ("v_ctx_in_ptr", "*bf16"),
+    ("k_norm_ctx_w_ptr", "*bf16"),
+    ("slot_ids_ptr", "*i32"),
+    ("positions_ptr", "*i32"),
+    ("k_cache_ptr", "*bf16"),
+    ("v_cache_ptr", "*bf16"),
+    ("kv_cache_slot_stride", "i32"),
+    ("sliding_window_size", "i32"),
+    ("is_sliding", "i32"),
+    ("rope_theta", "fp32"),
+    ("rms_norm_eps", "fp32"),
+]
+
+DSPARK_BIDIR_ATTN_ARGUMENTS: list[tuple[str, str]] = [
+    ("q_in_ptr", "*bf16"),
+    ("block_k_in_ptr", "*bf16"),
+    ("block_v_in_ptr", "*bf16"),
+    ("q_norm_w_ptr", "*bf16"),
+    ("k_norm_w_ptr", "*bf16"),
+    ("k_cache_ptr", "*bf16"),
+    ("v_cache_ptr", "*bf16"),
+    ("slot_ids_ptr", "*i32"),
+    ("ctx_kv_lens_ptr", "*i32"),
+    ("out_ptr", "*bf16"),
+    ("kv_cache_slot_stride", "i32"),
+    ("sliding_window_size", "i32"),
+    ("is_sliding", "i32"),
+    ("block_len", "i32"),
+    ("rope_theta", "fp32"),
+    ("rms_norm_eps", "fp32"),
+    ("scale", "fp32"),
+]
+
+# (name, cubin, arguments, num_warps, num_stages, shared_memory_bytes, grid, constexprs)
+KERNEL_CONFIGS: list[
+    tuple[str, str, list[tuple[str, str]], int, int, int, str, dict[str, int]]
+] = [
+    (
+        "inkling_qkv_prep_cuda",
+        QKV_PREP_CUBIN,
+        QKV_PREP_ARGUMENTS,
+        NUM_WARPS,
+        1,
+        0,
+        "(M, 10, 1)",
+        {
+            "HEADS": HEADS,
+            "KV_HEADS": KV_HEADS,
+            "D": HEAD_DIM,
+            "D_REL": D_REL,
+            "SLIDING_WINDOW": SLIDING_WINDOW,
+        },
+    ),
+    (
+        "inkling_rel_logits_cuda",
+        QKV_PREP_CUBIN,
+        REL_LOGITS_ARGUMENTS,
+        NUM_WARPS,
+        1,
+        0,
+        "(M, 24, 8)",
+        {
+            "HEADS": HEADS,
+            "D_REL": D_REL,
+            "REL_EXTENT": REL_EXTENT,
+        },
+    ),
+    (
+        "inkling_swa_attn_cuda",
+        REL_ATTN_CUBIN,
+        SWA_ATTN_ARGUMENTS,
+        NUM_WARPS,
+        2,
+        0,
+        "(M, 8, 1)",
+        {
+            "HEADS": HEADS,
+            "KV_HEADS": KV_HEADS,
+            "GQA": GQA,
+            "D": HEAD_DIM,
+            "D_REL": D_REL,
+            "REL_EXTENT": REL_EXTENT,
+            "SLIDING_WINDOW": SLIDING_WINDOW,
+            "BN": BN,
+        },
+    ),
+    (
+        "inkling_global_attn_split_cuda",
+        REL_ATTN_CUBIN,
+        GLOBAL_SPLIT_ARGUMENTS,
+        NUM_WARPS,
+        2,
+        0,
+        "(M, N, 8)",
+        {
+            "HEADS": HEADS,
+            "KV_HEADS": KV_HEADS,
+            "GQA": GQA,
+            "D": HEAD_DIM,
+            "D_REL": D_REL,
+            "REL_EXTENT": REL_EXTENT,
+            "BN": BN,
+        },
+    ),
+    (
+        "inkling_global_attn_merge_cuda",
+        REL_ATTN_CUBIN,
+        GLOBAL_MERGE_ARGUMENTS,
+        NUM_WARPS,
+        1,
+        0,
+        "(M, 6, 1)",
+        {
+            "HEADS": HEADS,
+            "D": HEAD_DIM,
+        },
+    ),
+    (
+        "dspark_ctx_kv_rope_cache_cuda",
+        DSPARK_ATTN_CUBIN,
+        DSPARK_CTX_KV_ARGUMENTS,
+        NUM_WARPS,
+        1,
+        0,
+        "(M, 2, 1)",
+        {
+            "KV_HEADS": KV_HEADS,
+            "D": HEAD_DIM,
+            "SLIDING_WINDOW": SLIDING_WINDOW,
+        },
+    ),
+    (
+        "dspark_bidir_block_attn_cuda",
+        DSPARK_ATTN_CUBIN,
+        DSPARK_BIDIR_ATTN_ARGUMENTS,
+        NUM_WARPS,
+        2,
+        0,
+        "(B, 2, 8)",
+        {
+            "HEADS": HEADS,
+            "KV_HEADS": KV_HEADS,
+            "GQA": GQA,
+            "D": HEAD_DIM,
+            "MAX_BLOCK_LEN": DSPARK_BLOCK_LEN,
+            "SLIDING_WINDOW": SLIDING_WINDOW,
+            "BN": BN,
+        },
+    ),
+]
+
+_RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
+_RE_PROPS = re.compile(r"Function properties for ([^\s:]+)")
+_RE_SPILLS = re.compile(
+    r"(\d+)\s+bytes\s+stack\s+frame,\s*(\d+)\s+bytes\s+spill\s+stores,\s*(\d+)\s+bytes\s+spill\s+loads"
+)
+_RE_REGS = re.compile(r"Used\s+(\d+)\s+registers")
+_RE_SMEM = re.compile(r"(\d+)\s+bytes\s+smem")
+_RE_CMEM = re.compile(r"(\d+)\s+bytes\s+cmem\[(\d+)\]")
+
+
+def _arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
+    return [{"name": name, "type": kind} for name, kind in values]
+
+
+def global_attn_splits(
+    tokens: int,
+    max_position: int,
+    sm_count: int = DEFAULT_SM_COUNT,
+) -> int:
+    """Choose wave-balanced Split-K count for `inkling_global_attn_split_cuda`."""
+    tokens = max(1, int(tokens))
+    sm_count = max(1, int(sm_count))
+    attended = max(1, int(max_position) + 1)
+    tiles = (attended + BN - 1) // BN
+    if tiles <= 4:
+        return 1
+    base = tokens * KV_HEADS
+    min_tiles_per_split = 4 if base < sm_count else 8
+    max_s = max(1, min(MAX_SPLITS, tiles // min_tiles_per_split))
+    if max_s == 1:
+        return 1
+    target_ctas = sm_count * 4
+    desired = max(1, min(max_s, (target_ctas + base - 1) // base))
+    # Prefer clean powers/divisors that keep wave occupancy high without tail waves.
+    best_s = desired
+    best_num = 0
+    best_den = 1
+    for s in range(desired, max_s + 1):
+        ctas = base * s
+        waves = (ctas + sm_count - 1) // sm_count
+        slots = waves * sm_count
+        if ctas * 100 >= slots * 94:
+            return s
+        if ctas * best_den > best_num * slots:
+            best_s = s
+            best_num = ctas
+            best_den = slots
+    return best_s
+
+
+def parse_ptxas_v(output: str) -> dict[str, dict[str, int]]:
+    """Parse `nvcc --ptxas-options=-v` / `-Xptxas=-v` output into per-entry resource stats."""
+    stats: dict[str, dict[str, int]] = {}
+    current: str | None = None
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_entry = _RE_ENTRY.search(line)
+        if m_entry:
+            current = m_entry.group(1)
+            stats.setdefault(
+                current,
+                {
+                    "registers": 0,
+                    "smem_bytes": 0,
+                    "cmem_bytes": 0,
+                    "stack_frame_bytes": 0,
+                    "spill_stores_bytes": 0,
+                    "spill_loads_bytes": 0,
+                },
+            )
+            continue
+        m_props = _RE_PROPS.search(line)
+        if m_props:
+            current = m_props.group(1)
+            stats.setdefault(
+                current,
+                {
+                    "registers": 0,
+                    "smem_bytes": 0,
+                    "cmem_bytes": 0,
+                    "stack_frame_bytes": 0,
+                    "spill_stores_bytes": 0,
+                    "spill_loads_bytes": 0,
+                },
+            )
+            continue
+        if current is None:
+            continue
+        m_spills = _RE_SPILLS.search(line)
+        if m_spills:
+            stats[current]["stack_frame_bytes"] = int(m_spills.group(1))
+            stats[current]["spill_stores_bytes"] = int(m_spills.group(2))
+            stats[current]["spill_loads_bytes"] = int(m_spills.group(3))
+            continue
+        m_regs = _RE_REGS.search(line)
+        if m_regs:
+            stats[current]["registers"] = int(m_regs.group(1))
+            m_smem = _RE_SMEM.search(line)
+            if m_smem:
+                stats[current]["smem_bytes"] = int(m_smem.group(1))
+            cmem_total = sum(int(m.group(1)) for m in _RE_CMEM.finditer(line))
+            if cmem_total:
+                stats[current]["cmem_bytes"] = cmem_total
+    return stats
+
+
+def verify_ptxas_stats(
+    ptxas_stats: dict[str, dict[str, int]],
+    *,
+    max_smem_bytes: int = MAX_STATIC_SMEM_BYTES,
+    require_all_kernels: bool = False,
+) -> None:
+    """Assert 0 stack frame / 0 register spills and <= 48 KiB static smem per kernel."""
+    expected_names = [cfg[0] for cfg in KERNEL_CONFIGS]
+    if require_all_kernels:
+        missing = [name for name in expected_names if name not in ptxas_stats]
+        if missing:
+            raise RuntimeError(f"missing ptxas -v stats for kernels: {missing}")
+    for name, info in ptxas_stats.items():
+        stack = info.get("stack_frame_bytes", 0)
+        stores = info.get("spill_stores_bytes", 0)
+        loads = info.get("spill_loads_bytes", 0)
+        smem = info.get("smem_bytes", 0)
+        if stack != 0 or stores != 0 or loads != 0:
+            raise RuntimeError(
+                f"{name}: non-zero register spills detected "
+                f"(stack={stack} B, spill_stores={stores} B, spill_loads={loads} B)"
+            )
+        if smem > max_smem_bytes:
+            raise RuntimeError(
+                f"{name}: static shared memory {smem} B exceeds {max_smem_bytes} B limit"
+            )
+
+
+def compile_cubin(nvcc: str, source: Path, output: Path) -> tuple[str, dict[str, dict[str, int]]]:
+    proc = subprocess.run(
+        [
+            nvcc,
+            "-std=c++17",
+            "-O3",
+            "-arch=sm_80",
+            "--cubin",
+            "--ptxas-options=-v",
+            "-o",
+            str(output),
+            str(source),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+    ptxas_stats = parse_ptxas_v(combined)
+    return combined, ptxas_stats
+
+
+def manifest_for_digests(
+    cubin_digests: dict[str, str],
+    ptxas_stats: dict[str, dict[str, int]] | None = None,
+) -> dict[str, Any]:
+    kernels = []
+    for name, cubin_name, args, warps, stages, shared, grid, constexprs in KERNEL_CONFIGS:
+        if cubin_name not in cubin_digests:
+            raise KeyError(f"missing SHA-256 digest for cubin {cubin_name}")
+        entry: dict[str, Any] = {
+            "name": name,
+            "entry_symbol": name,
+            "arguments": _arguments(args),
+            "hidden_arguments": [],
+            "constexprs": dict(constexprs),
+            "num_warps": warps,
+            "num_stages": stages,
+            "shared_memory_bytes": shared,
+            "grid": grid,
+            "cubin": cubin_name,
+            "sha256": cubin_digests[cubin_name],
+        }
+        if ptxas_stats and name in ptxas_stats:
+            entry["ptxas"] = dict(ptxas_stats[name])
+        kernels.append(entry)
+    manifest: dict[str, Any] = {
+        "format": "sm80-cuda-kernels/v1",
+        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "kernels": kernels,
+    }
+    if ptxas_stats:
+        manifest["ptxas"] = {k: dict(v) for k, v in sorted(ptxas_stats.items())}
+    return manifest
+
+
+def build_inkling_attn_cuda(
+    out: Path,
+    nvcc: str | None = None,
+    *,
+    check_spills: bool = True,
+) -> dict[str, Any]:
+    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
+    if nvcc is None:
+        raise RuntimeError(
+            "nvcc is required to build inkling_attn_cuda (serving image: /usr/local/cuda/bin/nvcc)"
+        )
+    out.mkdir(parents=True, exist_ok=True)
+    cubin_digests: dict[str, str] = {}
+    all_ptxas: dict[str, dict[str, int]] = {}
+    for cubin_name, source_file in CUBIN_SOURCES:
+        cubin_path = out / cubin_name
+        _, ptxas_stats = compile_cubin(nvcc, source_file, cubin_path)
+        all_ptxas.update(ptxas_stats)
+        cubin_digests[cubin_name] = hashlib.sha256(cubin_path.read_bytes()).hexdigest()
+    if check_spills and all_ptxas:
+        verify_ptxas_stats(all_ptxas)
+    manifest = manifest_for_digests(cubin_digests, all_ptxas or None)
+    (out / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return manifest
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True, help="output directory for cubins and manifest.json")
+    parser.add_argument("--nvcc", type=str, default=None, help="path to nvcc binary")
+    parser.add_argument("--no-check-spills", action="store_true", help="skip ptxas spill/smem checks")
+    args = parser.parse_args(argv)
+    manifest = build_inkling_attn_cuda(
+        args.out,
+        nvcc=args.nvcc,
+        check_spills=not args.no_check_spills,
+    )
+    print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
