@@ -1,18 +1,41 @@
 # Project status
 
-## November 20 Combined All-19 Performance Stack (`main` `56a7fa3`, PRs #51–#71)
+## November 20 Combined All-21 Performance Stack (`main` `61c07a8`, PRs #51–#74)
 
-Merged 19 performance PRs (+ 1 CI rounding fix, PR #66, and docs sync PR #69) on top of the November 19 `main` `2a42e36` baseline. Every inference/kernel optimization defaults OFF with zero extra VRAM at default, while Units P29 and P33 accelerate cold startup automatically with unchanged SHA-256 weight verification and exact output parity. Production on port `18420` (`sm80-serve-w4`, tree `SM80w4`) remains paused/untouched pending Cody's deployment sign-off.
+Merged 21 performance PRs (+ 1 CI rounding fix, PR #66, and docs sync PRs #69, #72) on top of the November 19 `main` `2a42e36` baseline. Every inference/kernel optimization defaults OFF with zero extra VRAM at default, while Units P29, P33, P34, and P35 accelerate cold startup and page-cache hygiene automatically with unchanged FIPS 180-4 SHA-256 weight verification and exact output parity. Production on port `18420` (`sm80-serve-w4`, tree `SM80w4`) remains paused/untouched pending Cody's deployment sign-off.
 
-- **Combined all-19 serving records on VM131 (`main` `56a7fa3`):**
-  - **Config A (`262k / 5-slot`, `--pp-split 26`, `--prefill-chunk 256`, `--fast-tokenizer-ipc`, `--overlap-mixed-turns`, `--rebalance-groups`, no Config-B `--cublaslt-tuning`, `60,418 / 60,042 MiB`, `.local/perf-20261119/cfgA_all19/cfgA-all19.json`):**
-    - **Cold `/health` ready:** **575 → 141 s (4.08× faster, −75.5%)**.
-    - `8k:0:greedy` (`8,380` prompt tokens): cold TTFT **5.91 → 3.901 s (−34.0%)**; warm TTFT **0.114 s** (headers **0.005 s**); repeat decode **155.11 tok/s**; exact `output_ids_sha256` `8a5e5bd432`.
-    - `96k:0:greedy` (`96,136` prompt tokens): cold TTFT **60.33 → 31.431 s (−47.9% / 3,059 input tok/s)**; warm TTFT **0.323 → 0.113 s (−65.0%)**, headers **0.250 → 0.025 s (−90.0%)**; repeat decode **150.36 tok/s**; exact `output_ids_sha256` `3fbd66230c` (dropping Config B's `M=1..80` cuBLASLt tuning table restored exact `96k` SHA-256 parity and `+30 tok/s` repeat decode vs `combined_all17`).
-    - `185k:0:greedy` (`184,730` prompt tokens): cold TTFT **116.41 → 56.663 s (−51.3% / 3,260 input tok/s)**; warm TTFT **0.539 → 0.206 s (−61.8%)**, headers **0.506 → 0.107 s (−78.9%)**; repeat decode **123.85 tok/s**; exact `output_ids_sha256` `b4051f1387`.
-  - **Config B (`4k / 16-slot`, `--pp-split 26`, `--prefill-chunk 80`, `--cublaslt-tuning`, `--fast-tokenizer-ipc`, `--rebalance-groups`, 2 fresh runs, `.local/perf-20261119/all18_rebal/`):**
-    - `greedy-nothink`: `c1_256` **168.8 → 186.0 tok/s (+10.21% agg; med 199.8)**; `c8` **547.1 → 647.2 (+18.29% agg, peak 650.5; med 107.2)**; `c16` **713.6 → 873.8 (+22.45% agg, peak 880.5; med 78.9)**.
-    - `card-nothink` (sampled): `c1_256` **151.3 → 175.1 (+15.75%; med 165.7)**; `c8` **527.8 → 586.8 (+11.18%; med 95.5)**; `c16` **701.7 → 810.4 (+15.49%; med 70.5)**. *(Thinking-on `card` with the all-17 stack reached **835.9 tok/s**, **+19.1%** vs `701.7`, in `gate_p28/base`; a thinking-on `card` run with `--rebalance-groups` has not yet been re-measured separately.)*
+- **Combined all-21 serving records on VM131 (`main` `61c07a8`):**
+  - **Config A (`262k / 5-slot`, `--pp-split 26`, `--prefill-chunk 256`, `--fast-tokenizer-ipc`, `--overlap-mixed-turns`, `--rebalance-groups`, no `--cublaslt-tuning`, `60,418 / 60,042 MiB`, `.local/perf-20261119/cfgA_all21/cfgA-all21.json`):**
+    - **Rank 0 host PLE hash (`52.5 GB`):** **9 s** (`5.8 GB/s` effective with RAM-resident PLE via P35 `POSIX_FADV_DONTNEED` + P34 AVX2 8-way SHA-256 + P35 1-item tail split); Rank 1 / MTP validation wait **1 s / 0 s**; total `/health` **131 s** (`4.39×` vs `575 s` stock; Config B steady-state `/health` **104–108 s**, **`5.32×–5.53×`** vs stock).
+    - `8k:0:greedy` (`8,380` prompt tokens): cold TTFT **5.91 → 2.734 s (−53.7%, 2.16× faster, 3,065 input tok/s)**; warm TTFT **0.112 s** (headers **0.0045 s**); repeat decode **155.05 tok/s**; exact `output_ids_sha256` `8a5e5bd432`.
+    - `96k:0:greedy` (`96,136` prompt tokens): cold TTFT **60.33 → 27.409 s (−54.6%, 2.20× faster, 3,507 input tok/s)**; warm TTFT **0.323 → 0.114 s (−64.7%)**, headers **0.250 → 0.023 s (−90.8%)**; repeat decode **150.37 tok/s**; exact `output_ids_sha256` `3fbd66230c`. *(Confirmed separately in `cfgA_m256_tune`: `--cublaslt-tuning` stays OFF for Config A `chunk=256`, where tuning slowed `96k`/`185k` by `+1.7%–2.1%` and flipped `8k`/`96k` greedy hashes.)*
+    - `185k:0:greedy` (`184,730` prompt tokens): cold TTFT **116.41 → 53.758 s (−53.8%, 2.17× faster, 3,436 input tok/s)**; warm TTFT **0.539 → 0.166 s (−69.2%)**, headers **0.506 → 0.065 s (−87.2%)**; repeat decode **124.11 tok/s**; exact `output_ids_sha256` `b4051f1387`.
+    - *(P35's `POSIX_FADV_DONTNEED` on `84+ GB` of one-shot device-only MoE files eliminated PLE page-cache eviction during prefill, cutting Config A cold TTFT an additional `−1.17 s` at `8k`, `−4.02 s` at `96k`, and `−2.91 s` at `185k` vs pre-P35 `cfgA_all19`.)*
+  - **Config B (`4k / 16-slot`, `--pp-split 26`, `--prefill-chunk 80`, `--cublaslt-tuning`, `--fast-tokenizer-ipc`, `--rebalance-groups`, 2 fresh runs each, `47,930 / 43,872 MiB`):**
+    - `card` (thinking-on sampled, `.local/perf-20261119/all19_card_think/`): `c1_256` **151.3 → 173.8 tok/s (+14.84% agg; med 180.7)**; `c8` **527.8 → 633.9 (+20.11%; med 92.2)**; `c16` **701.7 → 874.9 (+24.68% agg, peak 883.7; med 65.9)**.
+    - `greedy-nothink` (`.local/perf-20261119/all18_rebal/`): `c1_256` **168.8 → 186.0 tok/s (+10.21% agg; med 199.8)**; `c8` **547.1 → 647.2 (+18.29% agg, peak 650.5; med 107.2)**; `c16` **713.6 → 873.8 (+22.45% agg, peak 880.5; med 78.9)**.
+    - `card-nothink` (`.local/perf-20261119/all18_rebal/`): `c1_256` **175.1 (med 165.7)**; `c8` **586.8 (med 95.5)**; `c16` **810.4 (med 70.5)**.
+
+## November 20 Unit P35: concurrent package pre-validation, PLE tail splitting & device-only `POSIX_FADV_DONTNEED` (PR #74)
+
+Implemented three zero-VRAM startup and page-cache optimizations preserving exact FIPS 180-4 SHA-256 verification and `rank0 → rank1 → drafter` CUDA context ordering: (1) `ExecutionPackage::validate_with_max_workers` / `validate_with_max_workers_cancellable` and `Layer0Executor::load_validated_with_options` let a scoped background thread (`PREVALIDATE_MAX_WORKERS = 2`) pre-validate `rank1` then `mtp` over separate channels while Rank 0 loads (with exact `ExecutorError::Package` wrapping, immediate `drop(mapped0)`, and panic-safe `Prevalidator::drop`), (2) `plan_host_hash_batches` splits the final batch (`<= 8` items) of a large (`>= 64 MiB`) spillover equal-length run into 1-item chunks when `workers > 1 && tail_workers >= tail_len` so idle cores run single-buffer `sha256` in parallel instead of padded 8-lane AVX2 on one straggler core, and (3) `DeviceRangeSource::is_device_only_file` + Linux `posix_fadvise(..., POSIX_FADV_DONTNEED)` (`>= 64 KiB`, strictly skipping any file referenced by `host_tensors`) prevents `84+ GB` of one-shot MoE weights from evicting the `52.5 GB` PLE table from host RAM.
+
+- **VM131 steady-state back-to-back gate (`base_1 → base_2` vs `p35_1 → p35_2`, post-P34 `main` `03fe6e9`, `.local/perf-20261119/gate_p35_v2/`):**
+  - Rank 0 host PLE (`52.5 GB`): **25 → 10 s (2.50×)**; Rank 1 / MTP validation wait: **+2 s / +12 s → 0 s / 0 s** (100% hidden).
+  - Steady-state Config B `/health` ready: **138 → 108 s** (`104 s` best in `gate_p35`; **−30 s / −21.7%** vs P34, and **5.32×–5.53× faster** than Nov-19 stock `575 s`).
+  - **Bonus prefill win (`cfgA_all21`):** RAM-resident PLE cut Config A cold TTFT to **2.734 s (`8k`, −53.7%)**, **27.409 s (`96k`, −54.6%)**, and **53.758 s (`185k`, −53.8%)**, 3/3 exact SHA-256.
+  - Exact **`0/10`** greedy token-ID diffs, **`0 MiB`** VRAM delta (`47,930 / 43,872 MiB`), `decode_c1_256` parity (`185.9 / med 200.7` vs `185.5 / med 199.4`).
+- **Review & Checks:** Independent review by Gemini 4 Neon (high), 2 rounds (R1 `NEEDS-FIXES`: 1 Major + 3 Minors → fixed in `918c05f` → R2 **PASS**, 0 blockers, 0 majors). `cargo fmt --check`, `cargo test --offline` (779 tests, 0 warnings), `python3 -m unittest discover -s tests` (285 tests), and GitHub `cpu` CI all pass.
+
+## November 20 Unit P34: pure-Rust AVX2 8-way multi-buffer SHA-256 & mapped package startup (PR #73)
+
+Added pure-Rust `std::arch::x86_64` 8-way multi-buffer AVX2 SHA-256 (`runtime/src/sha256_mb.rs`, zero external crates, runtime `avx2 && !sha` dispatch preserving hardware SHA-NI on newer CPUs while replacing `sha2`'s scalar `soft::unroll` on Broadwell), wired equal-length batching of up to 8 across `HostTensors::open_with_device_cached`, `enqueue_device_group`, and `ExecutionPackage::validate` with exact error precedence, and replaced `std::fs::read` with zero-copy `MappedFile::open` in `serve/engine.rs`.
+
+- **VM131 paired gate (`p34_1 → base1 → p34_2` vs post-P33 `main` `56a7fa3`, `.local/perf-20261119/gate_p34/`):**
+  - `layer0-run` Rank 0: `device_range_hash_ms` **25.79 → 12.84 s mean (2.01×)**; `weight_upload_ms` **33.08 → 21.36 s (1.55×)**; warm wall **69.92 → 53.90 s (1.30×)**.
+  - `layer0-run` Rank 1 (GPU 1 PCIe Gen2 x4): `device_range_hash_ms` **29.90 → 17.30 s mean (1.73×)**; warm wall **41.01 → 36.55 s**.
+  - Live `sm80-serve` Config B (2-rank + MTP): cold `/health` ready **149 → 124–129 s** (`4.64×` vs Nov-19 stock `575 s`), **`0 MiB`** VRAM delta (`47,930 / 43,872 MiB`), **`0/10`** greedy diffs, `decode_c1_256` parity (`186.7 / 184.8` vs `186.3 tok/s`).
+- **Review & Checks:** Independent review by Gemini 4 Neon (high), 1 round — **PASS** (0 blockers, 0 majors; both Minor polish items applied in `c28c547`). `cargo fmt --check`, `cargo test --offline` (774 tests, incl. forced-AVX2 release tests across 24 FIPS length boundaries), `python3 -m unittest discover -s tests` (285 tests), and GitHub `cpu` CI all pass.
 
 ## November 20 Unit P33: fast cold startup pipeline — overlapped tokenizer, ping-pong H2D/hash & verified host cache (PR #71)
 
