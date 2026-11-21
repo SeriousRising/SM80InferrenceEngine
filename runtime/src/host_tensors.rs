@@ -468,7 +468,7 @@ impl HostTensors {
                                 for idx in batch.clone() {
                                     let (name, bytes, _, _) = &work[idx];
                                     if bound.is_some_and(|prev| *name >= prev) {
-                                        continue;
+                                        break;
                                     }
                                     active_indices.push(idx);
                                     active_slices.push(*bytes);
@@ -480,7 +480,7 @@ impl HostTensors {
                                 for (idx, actual) in active_indices.iter().copied().zip(digests) {
                                     let (name, _, expected, key) = &work[idx];
                                     if bound.is_some_and(|prev| *name >= prev) {
-                                        continue;
+                                        break;
                                     }
                                     if actual != **expected {
                                         bound = Some(*name);

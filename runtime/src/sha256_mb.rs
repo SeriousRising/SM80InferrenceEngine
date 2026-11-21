@@ -240,7 +240,7 @@ mod avx2 {
 
     #[target_feature(enable = "avx2")]
     #[inline]
-    fn compress_block(state: &mut [__m256i; 8], mut w: [__m256i; 16]) {
+    fn compress_block(state: &mut [__m256i; 8], w: &mut [__m256i; 16]) {
         let mut a = state[0];
         let mut b = state[1];
         let mut c = state[2];
@@ -407,8 +407,8 @@ mod avx2 {
                     inputs[7].as_ptr().add(offset),
                 ]
             };
-            let w = unsafe { load_block_words(ptrs, bswap) };
-            compress_block(&mut state, w);
+            let mut w = unsafe { load_block_words(ptrs, bswap) };
+            compress_block(&mut state, &mut w);
             offset += 64;
         }
 
@@ -434,8 +434,8 @@ mod avx2 {
             pad1[7].as_ptr(),
         ];
         // SAFETY: each `pad1[lane]` is a 64-byte stack array.
-        let w_pad1 = unsafe { load_block_words(pad1_ptrs, bswap) };
-        compress_block(&mut state, w_pad1);
+        let mut w_pad1 = unsafe { load_block_words(pad1_ptrs, bswap) };
+        compress_block(&mut state, &mut w_pad1);
 
         if rem >= 56 {
             let mut pad2 = [[0u8; 64]; 8];
@@ -453,8 +453,8 @@ mod avx2 {
                 pad2[7].as_ptr(),
             ];
             // SAFETY: each `pad2[lane]` is a 64-byte stack array.
-            let w_pad2 = unsafe { load_block_words(pad2_ptrs, bswap) };
-            compress_block(&mut state, w_pad2);
+            let mut w_pad2 = unsafe { load_block_words(pad2_ptrs, bswap) };
+            compress_block(&mut state, &mut w_pad2);
         }
 
         // Transpose state from [word][lane] back to [lane][word] and convert to big-endian bytes.
