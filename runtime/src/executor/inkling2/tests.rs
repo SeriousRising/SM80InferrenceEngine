@@ -1685,10 +1685,10 @@ fn forward_48_visits_exact_launch_counts_cache_isolation_and_dspark_taps() {
     assert_eq!(count("dynamic_sconv4_cuda"), 16); // 8 global visits x (K, V)
     assert_eq!(count("static_sconv4_cuda"), 176); // 40 SWA x (K, V) + 48 x (attn, mlp)
     assert_eq!(count("attn_residual_cuda"), 120); // 24 msg + 39 SWA + 8 Global + 48 MLP + 1 final
-    assert_eq!(count("message_gate_fused_cuda"), 96); // 24 core pass 1-2 visits x 4 branches
-    assert_eq!(count("dual_rmsnorm_concat_bf16_cuda"), 0);
-    // 40 non-block-boundary visits use `message_gate_apply_cuda` for exact FP32 `x + attn_sconv`.
-    assert_eq!(count("message_gate_apply_cuda"), 40);
+    assert_eq!(count("message_gate_fused_cuda"), 0);
+    assert_eq!(count("dual_rmsnorm_concat_bf16_cuda"), 96); // 24 core pass 1-2 visits x 4 branches
+    // 96 split MessageGate apply launches + 40 non-block-boundary visits (`x + attn_sconv`).
+    assert_eq!(count("message_gate_apply_cuda"), 96 + 40);
     assert_eq!(count("router_sigmoid_top8_bf16_cuda"), 48);
     assert_eq!(count("marlin_moe_align8_e128_k8"), 48);
     assert_eq!(count("softcapped_swiglu_interleaved_cuda"), 48);
@@ -2234,8 +2234,8 @@ fn startup_cublaslt_autotune_export_and_reload_tuning() {
     opts.cublaslt_autotune_startup = true;
     let exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts).unwrap();
     let exported = exec.export_cublaslt_tuning();
-    // Covers all 7 BF16 dense shapes for M in {1,4,8,16} + MessageGate down for M=16.
-    assert_eq!(exported.entries.len(), 7 * 4 + 1);
+    // Covers all 7 BF16 dense shapes + MessageGate down for M in {1,4,8,16}.
+    assert_eq!(exported.entries.len(), 8 * 4);
     assert!(exported.entries.iter().any(|e| e.n == Q_DIM as u32));
     assert!(exported.entries.iter().any(|e| e.n == NUM_EXPERTS as u32));
     assert!(exported.entries.iter().any(|e| e.n == GATE_RANK as u32));

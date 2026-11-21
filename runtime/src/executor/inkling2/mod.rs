@@ -97,7 +97,10 @@ pub const DEFAULT_MAX_CONTEXT: usize = 8192;
 pub const MAX_CONTEXT_LIMIT: usize = 1_048_576;
 pub const DEFAULT_MAX_STEP_TOKENS: usize = 80;
 pub const MAX_STEP_TOKENS_LIMIT: usize = 256;
-pub const MESSAGE_GATE_FUSED_MAX_M: usize = 8;
+/// Split cuBLASLt MessageGate (`dual_rmsnorm_concat_bf16_cuda` + 3 cuBLASLt GEMMs +
+/// `message_gate_apply_cuda`) beats the 1-CTA/token `message_gate_fused_cuda` (`304 us`
+/// at M=1..8 x 96 calls/step = ~29 ms) across all M >= 1 on SM80.
+pub const MESSAGE_GATE_FUSED_MAX_M: usize = 0;
 
 const CUBLAS_WORKSPACE_BYTES: usize = 32 << 20;
 const UPLOAD_CHUNK_BYTES: usize = 4 << 20;
