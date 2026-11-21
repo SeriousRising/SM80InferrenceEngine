@@ -56,6 +56,8 @@ fn layout(layout: Layout) -> &'static str {
         Layout::ModeloptNvfp4WeightV1 => "modelopt-nvfp4-weight-v1",
         Layout::ModeloptNvfp4BlockScaleV1 => "modelopt-nvfp4-block-scale-v1",
         Layout::ModeloptNvfp4GlobalScaleV1 => "modelopt-nvfp4-global-scale-v1",
+        Layout::Mxfp8E4m3WeightV1 => "mxfp8-e4m3-weight-v1",
+        Layout::Mxfp8Ue8m0ScaleV1 => "mxfp8-ue8m0-scale-v1",
         Layout::W8a16Sm80V1 => "w8a16-sm80-v1",
         Layout::W8a16Sm80ScaleV1 => "w8a16-sm80-scale-v1",
         Layout::QsaPagedV1 => "qsa-paged-v1",
