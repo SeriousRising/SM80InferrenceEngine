@@ -7,9 +7,15 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use sm80_runtime::executor::StepTiming;
+use sm80_runtime::executor::dspark::{DSPARK_NUM_TAPS, DSparkDraftRequest, verify_dspark_greedy};
 use sm80_runtime::executor::generate::{PpPayloadMode, TwoRankStep};
+use sm80_runtime::executor::inkling2::{
+    HIDDEN_SIZE as INKLING2_HIDDEN_SIZE, Inkling2StepRequest, TOPK_CANDIDATES,
+    VOCAB_SIZE as INKLING2_VOCAB_SIZE,
+};
 use sm80_runtime::executor::mtp::draft_next_round_with_hook;
 use sm80_runtime::serve::engine::{ENGINE_USAGE, EngineConfig, eos_ids, load_engine};
+use sm80_runtime::serve::inkling2_engine::{inkling2_margin_from_topk, load_inkling2_engine};
 
 struct Arguments {
     record_margins: bool,
@@ -42,13 +48,17 @@ fn parse_ids(text: &str) -> Result<Vec<i64>, String> {
 }
 
 fn arguments() -> Result<Option<Arguments>, String> {
+    arguments_from(std::env::args().skip(1))
+}
+
+fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<Arguments>, String> {
     let mut record_margins = false;
     let mut prompt = None;
     let mut prompt_ids = None;
     let mut max_tokens = 64;
     let mut output = None;
     let mut engine = EngineConfig::default();
-    let mut args = std::env::args().skip(1);
+    let mut args = raw_args.into_iter();
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--help" => {
@@ -101,7 +111,11 @@ fn arguments() -> Result<Option<Arguments>, String> {
     if prompt.is_some() == prompt_ids.is_some() {
         return Err("use exactly one of --prompt or --prompt-ids".to_owned());
     }
-    engine.require_packages()?;
+    if engine.is_inkling2() {
+        engine.require_inkling2_packages()?;
+    } else {
+        engine.require_packages()?;
+    }
     Ok(Some(Arguments {
         record_margins,
         prompt,
@@ -387,6 +401,358 @@ fn phase_summary(steps: &[Value]) -> Value {
     }
 }
 
+fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
+    let prompt_ids = prompt_ids(arguments)?;
+    let eos = eos_ids(&arguments.engine)?;
+    let draft_count = arguments.engine.effective_dspark_drafts();
+    let max_context = arguments.engine.max_context();
+    let reserve = draft_count.max((2 * draft_count).saturating_sub(2));
+    if prompt_ids.len() + arguments.max_tokens + reserve > max_context {
+        return Err(format!(
+            "prompt ({}) plus max tokens ({}) plus draft reserve ({reserve}) exceeds --max-context {max_context}",
+            prompt_ids.len(),
+            arguments.max_tokens,
+        )
+        .into());
+    }
+    let prompt_i32: Vec<i32> = prompt_ids
+        .iter()
+        .map(|&id| {
+            i32::try_from(id)
+                .ok()
+                .filter(|&v| v >= 0 && (v as usize) < INKLING2_VOCAB_SIZE)
+                .ok_or_else(|| format!("prompt token id {id} outside 0..{INKLING2_VOCAB_SIZE}"))
+        })
+        .collect::<Result<_, _>>()?;
+
+    let mut loaded = load_inkling2_engine(&arguments.engine, arguments.engine.device0, 1, true)?;
+    let adaptive = arguments.engine.adaptive_mtp_config();
+    let req = loaded.executor.admit()?;
+    let slot_idx = req.slot_index();
+    if let Some(drafter) = loaded.drafter.as_mut() {
+        drafter.admit_slot(slot_idx)?;
+    }
+    let committed_taps_scratch = if loaded.drafter.is_some() {
+        Some(loaded.executor.context().allocate::<u16>(
+            loaded.executor.options().max_step_tokens * DSPARK_NUM_TAPS * INKLING2_HIDDEN_SIZE,
+        )?)
+    } else {
+        None
+    };
+
+    let mut generated_ids: Vec<i32> = Vec::with_capacity(arguments.max_tokens);
+    let mut token_margins: Vec<Value> = Vec::new();
+    let mut steps: Vec<Value> = Vec::new();
+    let mut prefill_seconds = 0.0_f64;
+    let mut draft_seconds = 0.0_f64;
+    let mut stopped_on_eos = false;
+    let mut drafts: Vec<i32> = Vec::new();
+    let mut anchor_embed = vec![0_u16; INKLING2_HIDDEN_SIZE];
+
+    let chunks: Vec<&[i32]> = prompt_i32.chunks(arguments.engine.prefill_chunk).collect();
+    let prefill_with_absorb_started = Instant::now();
+    for (index, chunk) in chunks.iter().enumerate() {
+        let is_last = index + 1 == chunks.len();
+        let started = Instant::now();
+        let out = loaded.executor.step(&[Inkling2StepRequest {
+            request: req,
+            token_ids: chunk.to_vec(),
+        }])?;
+        let elapsed = started.elapsed().as_secs_f64();
+        prefill_seconds += elapsed;
+        let last_row = chunk.len() - 1;
+        let next_token = out.argmax[last_row];
+
+        if let Some(drafter) = loaded.drafter.as_mut() {
+            let d_started = Instant::now();
+            let taps = loaded
+                .executor
+                .dspark_taps_device()
+                .ok_or("Inkling2Executor did not capture DSpark taps")?;
+            drafter.absorb_committed(&[slot_idx], &[0, chunk.len() as i32], taps)?;
+            if is_last && arguments.max_tokens > 1 {
+                loaded
+                    .executor
+                    .embed_normed_host_row(next_token, &mut anchor_embed)?;
+                let committed_pos = loaded.executor.committed_position(req)?;
+                let mut res = drafter.draft_block(
+                    &[DSparkDraftRequest {
+                        slot: slot_idx,
+                        anchor_token: next_token,
+                        anchor_embed_bf16: &anchor_embed,
+                        sampling: None,
+                        first_draft_position: (committed_pos + 2) as u64,
+                    }],
+                    draft_count,
+                    None,
+                    adaptive,
+                )?;
+                drafts = res.pop().expect("one draft result").tokens;
+            }
+            draft_seconds += d_started.elapsed().as_secs_f64();
+        }
+
+        steps.push(json!({
+            "phase": "prefill",
+            "input_tokens": chunk.len(),
+            "generated_token": next_token,
+            "wall_ms": milliseconds(elapsed),
+        }));
+
+        if is_last {
+            generated_ids.push(next_token);
+            if arguments.record_margins {
+                let row_logits =
+                    &out.topk_logits[last_row * TOPK_CANDIDATES..(last_row + 1) * TOPK_CANDIDATES];
+                let row_ids =
+                    &out.topk_ids[last_row * TOPK_CANDIDATES..(last_row + 1) * TOPK_CANDIDATES];
+                let margin = inkling2_margin_from_topk(row_logits, row_ids);
+                token_margins.push(margin_json(next_token, &margin));
+            }
+            println!("token 0 id={next_token} phase=prefill");
+            stopped_on_eos = eos.contains(&i64::from(next_token));
+        }
+    }
+    let prefill_including_absorb_seconds = prefill_with_absorb_started.elapsed().as_secs_f64();
+
+    let mut decode_wall_seconds = Vec::new();
+    let mut drafted_counts: Vec<usize> = Vec::new();
+    let mut accepted_counts: Vec<usize> = Vec::new();
+    let mut emitted_counts: Vec<usize> = Vec::new();
+
+    if let Some(drafter) = loaded.drafter.as_mut() {
+        let scratch = committed_taps_scratch
+            .as_ref()
+            .expect("committed_taps_scratch allocated with drafter");
+        while generated_ids.len() < arguments.max_tokens && !stopped_on_eos {
+            let anchor = *generated_ids.last().expect("prefill emitted one token");
+            let verified_drafts = drafts.clone();
+            let round_drafts = verified_drafts.len();
+            let mut verify_tokens = Vec::with_capacity(1 + round_drafts);
+            verify_tokens.push(anchor);
+            verify_tokens.extend_from_slice(&verified_drafts);
+
+            let started = Instant::now();
+            let v_out = loaded.executor.step_verify(&[Inkling2StepRequest {
+                request: req,
+                token_ids: verify_tokens,
+            }])?;
+            let outcome = verify_dspark_greedy(&verified_drafts, &v_out.argmax, &[])?;
+            loaded.executor.commit(&[(req, outcome.accepted)])?;
+            let verify_seconds = started.elapsed().as_secs_f64();
+
+            drafted_counts.push(round_drafts);
+            accepted_counts.push(outcome.accepted);
+            let remaining = arguments.max_tokens - generated_ids.len();
+            let mut emitted_now = 0_usize;
+            for (offset, &tok) in outcome.emitted.iter().take(remaining).enumerate() {
+                generated_ids.push(tok);
+                if arguments.record_margins {
+                    let row_logits = &v_out.topk_logits
+                        [offset * TOPK_CANDIDATES..(offset + 1) * TOPK_CANDIDATES];
+                    let row_ids =
+                        &v_out.topk_ids[offset * TOPK_CANDIDATES..(offset + 1) * TOPK_CANDIDATES];
+                    let margin = inkling2_margin_from_topk(row_logits, row_ids);
+                    token_margins.push(margin_json(tok, &margin));
+                }
+                emitted_now += 1;
+                println!(
+                    "token {} id={tok} phase=spec accepted={}/{}",
+                    generated_ids.len() - 1,
+                    outcome.accepted,
+                    round_drafts
+                );
+                if eos.contains(&i64::from(tok)) {
+                    stopped_on_eos = true;
+                    break;
+                }
+            }
+            emitted_counts.push(emitted_now);
+
+            let mut round_seconds = verify_seconds;
+            let mut round_draft_seconds = 0.0_f64;
+            if !stopped_on_eos && generated_ids.len() < arguments.max_tokens {
+                let d_started = Instant::now();
+                let keep = outcome.accepted + 1;
+                if keep == 1 + round_drafts {
+                    let taps = loaded
+                        .executor
+                        .dspark_taps_device()
+                        .ok_or("Inkling2Executor did not capture DSpark taps")?;
+                    drafter.absorb_committed(&[slot_idx], &[0, keep as i32], taps)?;
+                } else {
+                    loaded
+                        .executor
+                        .copy_dspark_taps_rows(&[(0, keep)], scratch)?;
+                    drafter.absorb_committed(&[slot_idx], &[0, keep as i32], scratch)?;
+                }
+                loaded
+                    .executor
+                    .embed_normed_host_row(outcome.bonus, &mut anchor_embed)?;
+                let committed_pos = loaded.executor.committed_position(req)?;
+                let mut res = drafter.draft_block(
+                    &[DSparkDraftRequest {
+                        slot: slot_idx,
+                        anchor_token: outcome.bonus,
+                        anchor_embed_bf16: &anchor_embed,
+                        sampling: None,
+                        first_draft_position: (committed_pos + 2) as u64,
+                    }],
+                    draft_count,
+                    None,
+                    adaptive,
+                )?;
+                drafts = res.pop().expect("one draft result").tokens;
+                round_draft_seconds = d_started.elapsed().as_secs_f64();
+                draft_seconds += round_draft_seconds;
+                round_seconds += round_draft_seconds;
+            }
+            decode_wall_seconds.push(round_seconds);
+            println!(
+                "spec round {} drafted={} accepted={} emitted={} verify_ms={:.3} draft_ms={:.3} round_ms={:.3}",
+                accepted_counts.len(),
+                round_drafts,
+                outcome.accepted,
+                outcome.emitted.len(),
+                milliseconds(verify_seconds),
+                milliseconds(round_draft_seconds),
+                milliseconds(round_seconds),
+            );
+            steps.push(json!({
+                "phase": "spec",
+                "input_tokens": 1 + round_drafts,
+                "generated_token": outcome.bonus,
+                "wall_ms": milliseconds(verify_seconds),
+                "draft_ms": milliseconds(round_draft_seconds),
+                "round_ms": milliseconds(round_seconds),
+                "drafts": verified_drafts,
+                "drafted": round_drafts,
+                "accepted": outcome.accepted,
+                "emitted": outcome.emitted,
+                "emitted_counted": emitted_now,
+            }));
+        }
+    } else {
+        while generated_ids.len() < arguments.max_tokens && !stopped_on_eos {
+            let cur = *generated_ids.last().expect("prefill emitted one token");
+            let started = Instant::now();
+            let out = loaded.executor.step(&[Inkling2StepRequest {
+                request: req,
+                token_ids: vec![cur],
+            }])?;
+            let elapsed = started.elapsed().as_secs_f64();
+            decode_wall_seconds.push(elapsed);
+            let next_token = out.argmax[0];
+            generated_ids.push(next_token);
+            if arguments.record_margins {
+                let margin = inkling2_margin_from_topk(
+                    &out.topk_logits[..TOPK_CANDIDATES],
+                    &out.topk_ids[..TOPK_CANDIDATES],
+                );
+                token_margins.push(margin_json(next_token, &margin));
+            }
+            stopped_on_eos = eos.contains(&i64::from(next_token));
+            println!(
+                "token {} id={next_token} wall_ms={:.3}",
+                generated_ids.len() - 1,
+                milliseconds(elapsed),
+            );
+            steps.push(json!({
+                "phase": "decode",
+                "input_tokens": 1,
+                "generated_token": next_token,
+                "wall_ms": milliseconds(elapsed),
+            }));
+        }
+    }
+
+    if let Some(drafter) = loaded.drafter.as_mut() {
+        drafter.release_slot(slot_idx)?;
+    }
+    loaded.executor.release(req)?;
+
+    let text_ids = generated_ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let text = tokenizer_call(arguments, "--decode-ids", &text_ids)?["text"]
+        .as_str()
+        .ok_or("tokenizer helper returned no text")?
+        .to_owned();
+    println!("generated ids: {text_ids}");
+    println!("generated text: {text}");
+    println!(
+        "prefill_ms={:.3} prefill_including_absorb_ms={:.3} decode_mean_ms={} decode_median_ms={}",
+        milliseconds(prefill_seconds),
+        milliseconds(prefill_including_absorb_seconds),
+        mean(&decode_wall_seconds).map_or_else(
+            || "n/a".to_owned(),
+            |value| format!("{:.3}", milliseconds(value))
+        ),
+        median(&decode_wall_seconds).map_or_else(
+            || "n/a".to_owned(),
+            |value| format!("{:.3}", milliseconds(value))
+        ),
+    );
+    let report = json!({
+        "format": "sm80-generation/v1",
+        "architecture": "inkling2_loop",
+        "device": loaded.device,
+        "prompt_ids": prompt_ids,
+        "generated_ids": generated_ids,
+        "margins": if arguments.record_margins { json!(token_margins) } else { Value::Null },
+        "text": text,
+        "eos_token_ids": eos,
+        "stopped_on_eos": stopped_on_eos,
+        "max_tokens": arguments.max_tokens,
+        "prefill_ms": milliseconds(prefill_seconds),
+        "prefill_including_absorb_ms": milliseconds(prefill_including_absorb_seconds),
+        "decode": latency_summary(&decode_wall_seconds),
+        "prefill_chunk_tokens": arguments.engine.prefill_chunk,
+        "mtp": if draft_count == 0 { Value::Null } else {
+            let rounds = accepted_counts.len();
+            let emitted: usize = emitted_counts.iter().sum();
+            let decode_seconds: f64 = decode_wall_seconds.iter().sum();
+            json!({
+                "drafter": "inkling2_dspark",
+                "drafts_per_round": draft_count,
+                "adaptive_mtp": arguments.engine.adaptive_mtp_config().map(|cfg| json!({
+                    "threshold": cfg.threshold,
+                    "min_drafts": cfg.min_drafts,
+                })),
+                "draft_vocab": loaded.draft_vocab.as_ref().map(|vocab| json!({
+                    "file": arguments.engine.draft_vocab_file.as_ref().map(|path| path.display().to_string()),
+                    "ids": vocab.file_len(),
+                    "rows": vocab.len(),
+                })),
+                "rounds": rounds,
+                "drafted_counts": drafted_counts,
+                "accepted_counts": accepted_counts,
+                "emitted_counts": emitted_counts,
+                "mean_drafted_per_round": (rounds > 0).then(|| {
+                    drafted_counts.iter().sum::<usize>() as f64 / rounds as f64
+                }),
+                "mean_accepted_drafts": (rounds > 0).then(|| {
+                    accepted_counts.iter().sum::<usize>() as f64 / rounds as f64
+                }),
+                "mean_emitted_per_round": (rounds > 0).then(|| emitted as f64 / rounds as f64),
+                "decode_tokens_per_second": (decode_seconds > 0.0)
+                    .then(|| emitted as f64 / decode_seconds),
+                "mean_round_ms": mean(&decode_wall_seconds).map(milliseconds),
+                "median_round_ms": median(&decode_wall_seconds).map(milliseconds),
+                "draft_wall_ms_total_including_prefill_absorb": milliseconds(draft_seconds),
+            })
+        },
+        "steps": steps,
+    });
+    let mut bytes = serde_json::to_vec_pretty(&report)?;
+    bytes.push(b'\n');
+    std::fs::write(&arguments.output, bytes)?;
+    eprintln!("wrote {}", arguments.output.display());
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     let Some(arguments) =
         arguments().map_err(|message| format!("{message}\nuse --help for usage"))?
@@ -397,6 +763,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
+    }
+    if arguments.engine.is_inkling2() {
+        return run_inkling2(&arguments);
     }
     let prompt_ids = prompt_ids(&arguments)?;
     let eos = eos_ids(&arguments.engine)?;
@@ -908,7 +1277,7 @@ mod tests {
     use sm80_runtime::executor::StepTiming;
     use sm80_runtime::executor::generate::{PpPayloadMode, TwoRankStep};
 
-    use super::{mean, median, parse_ids, phase_summary, step_json};
+    use super::{arguments_from, mean, median, parse_ids, phase_summary, step_json};
 
     #[test]
     fn prompt_ids_and_latency_statistics_are_well_defined() {
@@ -1006,5 +1375,121 @@ mod tests {
         assert_eq!(summary["rank0_stage_detail"]["ple_gather_ms"], 0.3);
         assert_eq!(summary["rank0_stage_detail"]["embed_ms"], 0.2);
         assert!(phase_summary(&[]).is_null());
+    }
+
+    #[test]
+    fn generate_cli_parses_inkling2_and_preserves_qwen() {
+        let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
+
+        // Inkling-2 single-GPU package + DSpark k=7 + kernel dirs + record margins.
+        let ink = parse(&[
+            "--package",
+            "inkling2_target.qep",
+            "--dspark-package",
+            "dspark.qep",
+            "--dspark-drafts",
+            "7",
+            "--marlin-kernels",
+            "marlin",
+            "--inkling-moe-kernels",
+            "moe",
+            "--inkling-attn-kernels",
+            "attn",
+            "--inkling-ops-kernels",
+            "ops",
+            "--prompt-ids",
+            "1,2,3",
+            "--max-tokens",
+            "32",
+            "--record-margins",
+            "--output",
+            "out.json",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(ink.engine.is_inkling2());
+        assert_eq!(ink.engine.effective_dspark_drafts(), 7);
+        assert!(ink.record_margins);
+        assert_eq!(ink.max_tokens, 32);
+
+        // Inkling-2 with --dspark-drafts 0 (greedy target-only decode) and --kernels root.
+        let ink0 = parse(&[
+            "--package",
+            "inkling2_target.qep",
+            "--kernels",
+            "kernels_root",
+            "--dspark-drafts",
+            "0",
+            "--prompt-ids",
+            "10,20",
+            "--output",
+            "out.json",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(ink0.engine.is_inkling2());
+        assert_eq!(ink0.engine.effective_dspark_drafts(), 0);
+
+        // --dspark-drafts 8 rejected.
+        assert!(
+            parse(&[
+                "--package",
+                "inkling2_target.qep",
+                "--kernels",
+                "kernels_root",
+                "--dspark-package",
+                "dspark.qep",
+                "--dspark-drafts",
+                "8",
+                "--prompt-ids",
+                "1",
+                "--output",
+                "out.json",
+            ])
+            .is_err()
+        );
+
+        // Qwen 2-rank CLI preserved; --mtp 5 still rejected.
+        let qwen = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels_root",
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--prompt-ids",
+            "1,2",
+            "--output",
+            "out.json",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(!qwen.engine.is_inkling2());
+        assert_eq!(qwen.engine.mtp, 4);
+
+        let err = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels_root",
+            "--mtp",
+            "5",
+            "--mtp-package",
+            "mtp.qep",
+            "--prompt-ids",
+            "1,2",
+            "--output",
+            "out.json",
+        ])
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("--mtp must be in 1..=4"), "{err}");
     }
 }

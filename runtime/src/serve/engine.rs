@@ -13,12 +13,14 @@ use std::sync::{Arc, mpsc};
 use serde_json::Value;
 
 use crate::cuda::{Context, CublasLtTuning};
-use crate::execution_package::{ExecutionPackage, PackageError, ValidatedPackage};
+use crate::execution_package::{ExecutionPackage, ExecutionShape, PackageError, ValidatedPackage};
+use crate::executor::dspark::DSPARK_MAX_DRAFTS;
 use crate::executor::generate::{
     BatchedGenerator, BatchedRequest, BatchedVerifyTiming, MtpPipelineFinish, PeerAccess,
     PendingVerify, PpPayloadMode, PpPeerRequest, PrefillAbsorb, PrefillStepInput, TwoRankGenerator,
     absorb_prefill, draft_with_async_prefetch,
 };
+use crate::executor::inkling2::{Inkling2KernelDirs, MAX_SLOTS_LIMIT as INKLING2_MAX_SLOTS};
 use crate::executor::mtp::{
     AdaptiveMtpConfig, BatchedMtpDrafter, DEFAULT_ADAPTIVE_MTP_MIN_DRAFTS,
     DEFAULT_ADAPTIVE_MTP_THRESHOLD, DraftNextInput, ForcedRows, MAX_DRAFTS, MtpDrafter,
@@ -47,6 +49,18 @@ pub struct EngineConfig {
     pub rank1_package: Option<PathBuf>,
     pub mtp_package: Option<PathBuf>,
     pub mtp: usize,
+    /// Single-GPU Inkling-2 target package (`--package PATH`, shape `inkling2_loop`).
+    pub package: Option<PathBuf>,
+    /// Optional Inkling-2 DSpark drafter package (`--dspark-package PATH`, shape `inkling2_dspark`).
+    pub dspark_package: Option<PathBuf>,
+    /// Optional Inkling-2 DSpark speculative draft width (`--dspark-drafts K`, `0..=7`).
+    pub dspark_drafts: Option<usize>,
+    /// Inkling-2 SM80 MoE CUDA kernel pack directory (`--inkling-moe-kernels DIR`).
+    pub inkling_moe_kernels: Option<PathBuf>,
+    /// Inkling-2 SM80 Attention CUDA kernel pack directory (`--inkling-attn-kernels DIR`).
+    pub inkling_attn_kernels: Option<PathBuf>,
+    /// Inkling-2 SM80 Ops CUDA kernel pack directory (`--inkling-ops-kernels DIR`).
+    pub inkling_ops_kernels: Option<PathBuf>,
     pub draft_vocab_file: Option<PathBuf>,
     pub draft_vocab_size: Option<usize>,
     pub pp_peer: PpPeerRequest,
@@ -107,6 +121,12 @@ impl Default for EngineConfig {
             rank1_package: None,
             mtp_package: None,
             mtp: 0,
+            package: None,
+            dspark_package: None,
+            dspark_drafts: None,
+            inkling_moe_kernels: None,
+            inkling_attn_kernels: None,
+            inkling_ops_kernels: None,
             draft_vocab_file: None,
             draft_vocab_size: None,
             pp_peer: PpPeerRequest::Auto,
@@ -144,6 +164,8 @@ impl Default for EngineConfig {
 
 pub const ENGINE_USAGE: &str = "\
  --rank0-package FILE.qep --rank1-package FILE.qep --kernels DIR --qsa-kernels DIR --checkpoint-dir DIR\n\
+ --package FILE.qep [--dspark-package FILE.qep --dspark-drafts K]  single-GPU Inkling-2 target (inkling2_loop) + optional DSpark drafter (K in 0..=7)\n\
+ --inkling-moe-kernels DIR --inkling-attn-kernels DIR --inkling-ops-kernels DIR  Inkling-2 SM80 CUDA kernel packs (default to siblings under --kernels)\n\
  --device0 N --device1 N       CUDA ordinals (defaults 0 and 1)\n\
  --eos-id N                   the only end token (default: the checkpoint's eos ids and <|im_start|>)\n\
  --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
@@ -223,6 +245,12 @@ impl EngineConfig {
             "--rank0-package"
             | "--rank1-package"
             | "--mtp-package"
+            | "--package"
+            | "--dspark-package"
+            | "--dspark-drafts"
+            | "--inkling-moe-kernels"
+            | "--inkling-attn-kernels"
+            | "--inkling-ops-kernels"
             | "--pp-peer"
             | "--pp-split"
             | "--prefill-chunk"
@@ -285,6 +313,22 @@ impl EngineConfig {
             "--rank0-package" => self.rank0_package = Some(PathBuf::from(value)),
             "--rank1-package" => self.rank1_package = Some(PathBuf::from(value)),
             "--mtp-package" => self.mtp_package = Some(PathBuf::from(value)),
+            "--package" => self.package = Some(PathBuf::from(value)),
+            "--dspark-package" => self.dspark_package = Some(PathBuf::from(value)),
+            "--dspark-drafts" => {
+                self.dspark_drafts = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|count| *count <= DSPARK_MAX_DRAFTS)
+                        .ok_or_else(|| {
+                            format!("--dspark-drafts must be in 0..={DSPARK_MAX_DRAFTS}")
+                        })?,
+                )
+            }
+            "--inkling-moe-kernels" => self.inkling_moe_kernels = Some(PathBuf::from(value)),
+            "--inkling-attn-kernels" => self.inkling_attn_kernels = Some(PathBuf::from(value)),
+            "--inkling-ops-kernels" => self.inkling_ops_kernels = Some(PathBuf::from(value)),
             "--pp-peer" => {
                 self.pp_peer = match value.as_str() {
                     "auto" => PpPeerRequest::Auto,
@@ -313,7 +357,7 @@ impl EngineConfig {
                 self.mtp = value
                     .parse::<usize>()
                     .ok()
-                    .filter(|count| (1..=MAX_DRAFTS).contains(count))
+                    .filter(|count| (1..=DSPARK_MAX_DRAFTS).contains(count))
                     .ok_or_else(|| format!("--mtp must be in 1..={MAX_DRAFTS}"))?
             }
             "--adaptive-mtp-threshold" => {
@@ -332,7 +376,7 @@ impl EngineConfig {
                     value
                         .parse::<usize>()
                         .ok()
-                        .filter(|k| (1..=MAX_DRAFTS).contains(k))
+                        .filter(|k| (1..=DSPARK_MAX_DRAFTS).contains(k))
                         .ok_or_else(|| {
                             format!("--adaptive-mtp-min-drafts must be in 1..={MAX_DRAFTS}")
                         })?,
@@ -457,7 +501,7 @@ impl EngineConfig {
                     value
                         .parse()
                         .ok()
-                        .filter(|slots| (1..=MAX_REQUESTS).contains(slots))
+                        .filter(|slots| (1..=INKLING2_MAX_SLOTS).contains(slots))
                         .ok_or_else(|| format!("--slots must be in 1..={MAX_REQUESTS}"))?,
                 )
             }
@@ -468,6 +512,40 @@ impl EngineConfig {
 
     /// Cross-flag checks both binaries share; resolves `--gemm`.
     pub fn finish(&mut self) -> Result<(), String> {
+        let inkling2 = self.is_inkling2();
+        if self.package.is_some() && self.rank0_package.is_some() {
+            return Err("--package cannot be combined with --rank0-package".to_owned());
+        }
+        if self.package.is_some() && self.rank1_package.is_some() {
+            return Err(
+                "--package (single-GPU Inkling-2) cannot be combined with --rank1-package"
+                    .to_owned(),
+            );
+        }
+        if self.dspark_package.is_some() && self.mtp_package.is_some() {
+            return Err("--dspark-package cannot be combined with --mtp-package".to_owned());
+        }
+        if self.dspark_drafts.is_some() && self.mtp > 0 {
+            return Err("--dspark-drafts cannot be combined with --mtp".to_owned());
+        }
+        if !inkling2
+            && let Some(slots) = self.options.slots
+            && slots > MAX_REQUESTS
+        {
+            return Err(format!("--slots must be in 1..={MAX_REQUESTS}"));
+        }
+        if !inkling2 && self.mtp > MAX_DRAFTS {
+            return Err(format!("--mtp must be in 1..={MAX_DRAFTS}"));
+        }
+        if !inkling2
+            && let Some(min_drafts) = self.adaptive_mtp_min_drafts
+            && min_drafts > MAX_DRAFTS
+        {
+            return Err(format!(
+                "--adaptive-mtp-min-drafts must be in 1..={MAX_DRAFTS}"
+            ));
+        }
+
         self.options.gemm = match self.gemm.as_str() {
             "triton" => GemmBackend::Triton,
             "cublas" => GemmBackend::Cublas {
@@ -478,7 +556,8 @@ impl EngineConfig {
         if self.options.save_cublaslt_tuning.is_some() && !self.options.cublaslt_autotune_startup {
             return Err("--save-cublaslt-tuning requires --cublaslt-autotune-startup".to_owned());
         }
-        if self.options.cublaslt_autotune_startup
+        if !inkling2
+            && self.options.cublaslt_autotune_startup
             && matches!(self.options.gemm, GemmBackend::Triton)
         {
             return Err(
@@ -486,7 +565,8 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
-        if self.options.cublaslt_tuning.is_some()
+        if !inkling2
+            && self.options.cublaslt_tuning.is_some()
             && matches!(self.options.gemm, GemmBackend::Triton)
         {
             return Err(
@@ -494,20 +574,30 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
-        if matches!(self.options.moe_backend, MoeBackend::Triton)
+        if !inkling2
+            && matches!(self.options.moe_backend, MoeBackend::Triton)
             && self.options.marlin_kernels.is_some()
         {
             return Err(
                 "--marlin-kernels requires --moe-backend marlin or marlin-hybrid".to_owned(),
             );
         }
-        if !self.options.marlin_moe_fast && self.options.marlin_moe_fast_kernels.is_some() {
+        if !inkling2
+            && !self.options.marlin_moe_fast
+            && self.options.marlin_moe_fast_kernels.is_some()
+        {
             return Err("--marlin-moe-fast-kernels requires --marlin-moe-fast".to_owned());
         }
-        if !self.options.marlin_moe_fast && self.options.marlin_moe_fast_config.is_some() {
+        if !inkling2
+            && !self.options.marlin_moe_fast
+            && self.options.marlin_moe_fast_config.is_some()
+        {
             return Err("--marlin-moe-fast-config requires --marlin-moe-fast".to_owned());
         }
-        if self.options.marlin_moe_fast && matches!(self.options.moe_backend, MoeBackend::Triton) {
+        if !inkling2
+            && self.options.marlin_moe_fast
+            && matches!(self.options.moe_backend, MoeBackend::Triton)
+        {
             return Err(
                 "--marlin-moe-fast requires --moe-backend marlin or marlin-hybrid".to_owned(),
             );
@@ -543,13 +633,29 @@ impl EngineConfig {
         {
             return Err("--gdn-cuda-kernels requires --gdn-kernels cuda-warp".to_owned());
         }
-        if self.mtp > 0 && self.mtp_package.is_none() {
-            return Err(
-                "--mtp needs --mtp-package (tools/export_package.py --mtp-package)".to_owned(),
-            );
-        }
-        if self.mtp == 0 && self.mtp_package.is_some() {
-            return Err("--mtp-package without --mtp would never run".to_owned());
+        let drafts = self.effective_drafts();
+        if inkling2 {
+            let dspark_pkg = self.inkling2_dspark_package();
+            if drafts > 0 && dspark_pkg.is_none() {
+                return Err(
+                    "--dspark-drafts / --mtp needs --dspark-package (or --mtp-package)".to_owned(),
+                );
+            }
+            if drafts == 0 && dspark_pkg.is_some() {
+                return Err(
+                    "--dspark-package without --dspark-drafts (1..=7) or --mtp would never run"
+                        .to_owned(),
+                );
+            }
+        } else {
+            if self.mtp > 0 && self.mtp_package.is_none() {
+                return Err(
+                    "--mtp needs --mtp-package (tools/export_package.py --mtp-package)".to_owned(),
+                );
+            }
+            if self.mtp == 0 && self.mtp_package.is_some() {
+                return Err("--mtp-package without --mtp would never run".to_owned());
+            }
         }
         if !self.adaptive_mtp && self.adaptive_mtp_threshold.is_some() {
             return Err("--adaptive-mtp-threshold requires --adaptive-mtp".to_owned());
@@ -557,15 +663,18 @@ impl EngineConfig {
         if !self.adaptive_mtp && self.adaptive_mtp_min_drafts.is_some() {
             return Err("--adaptive-mtp-min-drafts requires --adaptive-mtp".to_owned());
         }
-        if self.adaptive_mtp && self.mtp < 2 {
-            return Err("--adaptive-mtp requires --mtp 2 or more".to_owned());
+        if self.adaptive_mtp && drafts < 2 {
+            return Err(if inkling2 {
+                "--adaptive-mtp requires --dspark-drafts / --mtp 2 or more".to_owned()
+            } else {
+                "--adaptive-mtp requires --mtp 2 or more".to_owned()
+            });
         }
         if let Some(min_drafts) = self.adaptive_mtp_min_drafts
-            && min_drafts > self.mtp
+            && min_drafts > drafts
         {
             return Err(format!(
-                "--adaptive-mtp-min-drafts {min_drafts} exceeds --mtp {}",
-                self.mtp
+                "--adaptive-mtp-min-drafts {min_drafts} exceeds --mtp {drafts}"
             ));
         }
         if self.options.moe_align == MoeAlign::Warp
@@ -573,16 +682,22 @@ impl EngineConfig {
         {
             return Err("--moe-align warp requires a Marlin MoE backend".to_owned());
         }
-        if self.mtp == 0 && self.options.draft_head != DraftHead::Bf16 {
+        if !inkling2 && self.mtp == 0 && self.options.draft_head != DraftHead::Bf16 {
             return Err("--draft-head w8a16 requires --mtp".to_owned());
         }
         if self.draft_vocab_size.is_some() && self.draft_vocab_file.is_none() {
             return Err("--draft-vocab-size requires --draft-vocab".to_owned());
         }
-        if self.draft_vocab_file.is_some() && self.options.draft_head != DraftHead::W8a16 {
+        if !inkling2
+            && self.draft_vocab_file.is_some()
+            && self.options.draft_head != DraftHead::W8a16
+        {
             return Err(
                 "--draft-vocab requires --draft-head w8a16 (the pruned head is int8)".to_owned(),
             );
+        }
+        if inkling2 && self.draft_vocab_file.is_some() && drafts == 0 {
+            return Err("--draft-vocab requires --dspark-drafts 1..=7 (or --mtp)".to_owned());
         }
         if !self.options.fast_draft_sampling && self.options.topk_cuda_kernels.is_some() {
             return Err("--topk-cuda-kernels requires --fast-draft-sampling".to_owned());
@@ -597,6 +712,114 @@ impl EngineConfig {
         self.fast_ple_stage = fast_ple_stage;
         self.options.fast_ple_stage = fast_ple_stage;
         Ok(())
+    }
+
+    /// Returns `true` when this configuration targets a single-GPU `Inkling2Loop` model.
+    ///
+    /// Triggered by `--package`, any `--dspark-*` / `--inkling-*-kernels` flag, or a lone
+    /// `--rank0-package` (without `--rank1-package`) whose package header declares
+    /// `ExecutionShape::Inkling2Loop`.
+    pub fn is_inkling2(&self) -> bool {
+        if self.package.is_some()
+            || self.dspark_package.is_some()
+            || self.dspark_drafts.is_some()
+            || self.inkling_moe_kernels.is_some()
+            || self.inkling_attn_kernels.is_some()
+            || self.inkling_ops_kernels.is_some()
+        {
+            return true;
+        }
+        if let (Some(path), None) = (self.rank0_package.as_deref(), self.rank1_package.as_deref())
+            && matches!(
+                super::inkling2_engine::peek_package_shape(path),
+                Ok(ExecutionShape::Inkling2Loop(_))
+            )
+        {
+            return true;
+        }
+        false
+    }
+
+    pub fn inkling2_target_package(&self) -> Option<&Path> {
+        self.package.as_deref().or_else(|| {
+            self.rank1_package
+                .is_none()
+                .then_some(self.rank0_package.as_deref())
+                .flatten()
+        })
+    }
+
+    pub fn inkling2_dspark_package(&self) -> Option<&Path> {
+        self.dspark_package
+            .as_deref()
+            .or(self.mtp_package.as_deref())
+    }
+
+    pub fn effective_dspark_drafts(&self) -> usize {
+        self.dspark_drafts.unwrap_or(self.mtp)
+    }
+
+    /// Effective speculative draft count (`0..=7` for Inkling-2, `0..=4` for Qwen).
+    pub fn effective_drafts(&self) -> usize {
+        if self.is_inkling2() {
+            self.effective_dspark_drafts()
+        } else {
+            self.mtp
+        }
+    }
+
+    pub fn cublaslt_library(&self) -> Option<&Path> {
+        self.cublaslt.as_deref()
+    }
+
+    /// Resolves the SM80 CUDA kernel directories required by `Inkling2Executor`.
+    pub fn inkling2_kernel_dirs(&self) -> Result<Inkling2KernelDirs, String> {
+        let mut dirs = match self.kernels.as_deref() {
+            Some(root) => Inkling2KernelDirs::from_root(root),
+            None => Inkling2KernelDirs {
+                marlin_moe: self.options.marlin_kernels.clone().ok_or_else(|| {
+                    "Inkling-2 requires --kernels DIR or --marlin-kernels DIR".to_owned()
+                })?,
+                marlin_moe_fast: self.options.marlin_moe_fast_kernels.clone(),
+                marlin_moe_fast_config: self.options.marlin_moe_fast_config.clone(),
+                inkling_moe_cuda: self.inkling_moe_kernels.clone().ok_or_else(|| {
+                    "Inkling-2 requires --kernels DIR or --inkling-moe-kernels DIR".to_owned()
+                })?,
+                inkling_attn_cuda: self.inkling_attn_kernels.clone().ok_or_else(|| {
+                    "Inkling-2 requires --kernels DIR or --inkling-attn-kernels DIR".to_owned()
+                })?,
+                inkling_ops_cuda: self.inkling_ops_kernels.clone().ok_or_else(|| {
+                    "Inkling-2 requires --kernels DIR or --inkling-ops-kernels DIR".to_owned()
+                })?,
+            },
+        };
+        if let Some(marlin) = &self.options.marlin_kernels {
+            dirs.marlin_moe = marlin.clone();
+        }
+        if let Some(fast) = &self.options.marlin_moe_fast_kernels {
+            dirs.marlin_moe_fast = Some(fast.clone());
+        }
+        if let Some(cfg) = &self.options.marlin_moe_fast_config {
+            dirs.marlin_moe_fast_config = Some(cfg.clone());
+        }
+        if let Some(moe) = &self.inkling_moe_kernels {
+            dirs.inkling_moe_cuda = moe.clone();
+        }
+        if let Some(attn) = &self.inkling_attn_kernels {
+            dirs.inkling_attn_cuda = attn.clone();
+        }
+        if let Some(ops) = &self.inkling_ops_kernels {
+            dirs.inkling_ops_cuda = ops.clone();
+        }
+        Ok(dirs)
+    }
+
+    pub fn require_inkling2_packages(&self) -> Result<(&Path, Inkling2KernelDirs), String> {
+        let target = self.inkling2_target_package().ok_or_else(|| {
+            "--package FILE.qep (or --rank0-package FILE.qep) is required for Inkling-2".to_owned()
+        })?;
+        let dirs = self.inkling2_kernel_dirs()?;
+        Ok((target, dirs))
     }
 
     pub fn require_packages(&self) -> Result<(&Path, &Path, &Path), String> {
@@ -714,17 +937,23 @@ pub fn eos_ids_from_configs(config: &Value, generation: Option<&Value>) -> Vec<i
     ids
 }
 
-/// The id `tokenizer_config.json` gives `<|im_start|>`.
-pub fn im_start_id(tokenizer_config: &Value) -> Option<i64> {
+/// The id `tokenizer_config.json` gives an added token string.
+fn added_token_id(tokenizer_config: &Value, content: &str) -> Option<i64> {
     tokenizer_config["added_tokens_decoder"]
         .as_object()?
         .iter()
-        .find(|(_, token)| token["content"] == "<|im_start|>")
+        .find(|(_, token)| token["content"] == content)
         .and_then(|(id, _)| id.parse().ok())
 }
 
-/// End ids from the checkpoint configs plus `<|im_start|>`, or exactly the
-/// `--eos-id` override.
+/// The id `tokenizer_config.json` gives `<|im_start|>`.
+pub fn im_start_id(tokenizer_config: &Value) -> Option<i64> {
+    added_token_id(tokenizer_config, "<|im_start|>")
+}
+
+/// End ids from the checkpoint configs plus `<|im_start|>` (Qwen) or Inkling-2
+/// stop tokens (`<|content_model_end_sampling|>`, `<|endoftext|>`, `<|message_user|>`),
+/// or exactly the `--eos-id` override.
 pub fn eos_ids(config: &EngineConfig) -> Result<Vec<i64>, Box<dyn Error>> {
     if let Some(id) = config.eos_id {
         return Ok(vec![id]);
@@ -742,15 +971,39 @@ pub fn eos_ids(config: &EngineConfig) -> Result<Vec<i64>, Box<dyn Error>> {
         Err(error) => return Err(error.into()),
     };
     let mut ids = eos_ids_from_configs(&config_json, generation.as_ref());
+    let tok_cfg = std::fs::read(checkpoint.join("tokenizer_config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let inkling2 = config.is_inkling2()
+        || super::inkling2_engine::is_inkling2_checkpoint_dir(checkpoint)
+        || tok_cfg.as_ref().is_some_and(|tok| {
+            added_token_id(tok, super::inkling2::RAW_CONTENT_MODEL_END_SAMPLING).is_some()
+        });
+    if inkling2 {
+        if let Some(tok) = &tok_cfg {
+            for marker in [
+                super::inkling2::RAW_CONTENT_MODEL_END_SAMPLING,
+                super::inkling2::RAW_END_OF_TEXT,
+                super::inkling2::RAW_MESSAGE_USER,
+            ] {
+                if let Some(id) = added_token_id(tok, marker)
+                    && !ids.contains(&id)
+                {
+                    ids.push(id);
+                }
+            }
+        }
+        if ids.is_empty() {
+            return Err("checkpoint configs have no eos_token_id; use --eos-id".into());
+        }
+        return Ok(ids);
+    }
     if ids.is_empty() {
         return Err("checkpoint configs have no eos_token_id; use --eos-id".into());
     }
     // A generated `<|im_start|>` opens a made-up next turn, so it ends the
     // reply too. Without the file or the token the set stays as it was.
-    let im_start = std::fs::read(checkpoint.join("tokenizer_config.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|tokenizer| im_start_id(&tokenizer));
+    let im_start = tok_cfg.as_ref().and_then(im_start_id);
     match im_start {
         Some(id) if !ids.contains(&id) => ids.push(id),
         Some(_) => {}

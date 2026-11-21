@@ -380,6 +380,18 @@ impl SlotSampler {
         &self.sampling
     }
 
+    pub fn reply_start(&self) -> u64 {
+        self.reply_start
+    }
+
+    /// Committed reply-token count for `id` (0 when penalties do not use history).
+    pub fn committed_count(&self, id: i32) -> u32 {
+        self.counts
+            .as_ref()
+            .and_then(|counts| counts.get(&id).copied())
+            .unwrap_or(0)
+    }
+
     /// Hands over the proposals the slot's next verify step's drafts were
     /// drawn from, in draft order. They are used by that step only.
     pub fn set_proposals(&mut self, proposals: Vec<Proposal>) {

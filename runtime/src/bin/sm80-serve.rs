@@ -13,7 +13,9 @@
 
 use std::error::Error;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
+use sm80_runtime::executor::inkling2::MAX_SLOTS_LIMIT as INKLING2_MAX_SLOTS;
 use sm80_runtime::executor::sample::{Sampling, TOP_K_MAX};
 use sm80_runtime::serve::engine::{
     ENGINE_USAGE, EngineConfig, MockEngine, NativeEngine, ThinkingBudget, eos_ids, load_engine,
@@ -23,14 +25,17 @@ use sm80_runtime::serve::thinking::{ReplyFormat, close_id_for, open_id_for};
 use sm80_runtime::serve::tokenizer::{MOCK_EOS, MockTokenizer};
 use sm80_runtime::serve::tool_calls::HeaderIds;
 use sm80_runtime::serve::{
-    BatchedScheduler, FakeBatchBackend, MODEL_CARD_NON_THINKING, MODEL_CARD_THINKING,
-    PersistentTokenizer, ServeConfig, Server, spawn_worker, spawn_worker_batched_with_fast_ipc,
+    BatchedScheduler, DpRouter, FakeBatchBackend, Inkling2Engine, MODEL_CARD_NON_THINKING,
+    MODEL_CARD_THINKING, PersistentTokenizer, ServeConfig, Server, WorkerHandle,
+    load_inkling2_engine, native_inkling2_batched_engine, spawn_worker,
+    spawn_worker_batched_with_fast_ipc,
 };
 
 struct Arguments {
     listen: SocketAddr,
     serve: ServeConfig,
     mock_engine: bool,
+    dp: usize,
     max_batch: usize,
     pipeline_decode: bool,
     pipeline_mtp: bool,
@@ -43,6 +48,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     let mut listen: SocketAddr = "127.0.0.1:18431".parse().unwrap();
     let mut serve = ServeConfig::default();
     let mut mock_engine = false;
+    let mut dp: usize = 1;
     let mut max_batch: usize = 1;
     let mut pipeline_decode = false;
     let mut pipeline_mtp = false;
@@ -65,6 +71,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                     "usage: sm80-serve [OPTIONS] --rank0-package FILE.qep --rank1-package FILE.qep --kernels DIR --qsa-kernels DIR --checkpoint-dir DIR\n\
                      --listen ADDR                bind address (default 127.0.0.1:18431)\n\
                      --model ID                   served model id for /v1/models and responses (default qwen3.8-flash-next)\n\
+                     --dp N                       data-parallel independent replicas (1 or 2, default 1; --dp 2 runs zero-PCIe multi-GPU replicas for single-GPU Inkling-2 packages or --mock-engine)\n\
                      --default-max-tokens N       completion cap when the request sets none (default 256); a request's max_tokens above the room its prompt leaves in --max-context is lowered to that room\n\
                      --max-queued N               requests queued behind the running ones before 429 + Retry-After: 1 (default 16)\n\
                      --max-batch N                concurrent greedy requests decoded together, 1..=--slots (default 1 = one at a time; >1 runs continuous batching, with batched MTP when --mtp K is also given; docs/batched-serving.md)\n\
@@ -111,6 +118,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             "--group-prefix-cache" => engine.group_prefix_cache = true,
             "--listen"
             | "--model"
+            | "--dp"
             | "--default-max-tokens"
             | "--max-queued"
             | "--max-batch"
@@ -130,6 +138,13 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                             .map_err(|_| "--listen must be an IP:port address".to_owned())?
                     }
                     "--model" => serve.model = value,
+                    "--dp" => {
+                        dp = value
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| (1..=2).contains(n))
+                            .ok_or_else(|| "--dp must be 1 or 2".to_owned())?
+                    }
                     "--thinking" => {
                         serve.thinking = match value.as_str() {
                             "on" => true,
@@ -155,9 +170,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                         max_batch = value
                             .parse::<usize>()
                             .ok()
-                            .filter(|count| {
-                                (1..=sm80_runtime::executor::MAX_REQUESTS).contains(count)
-                            })
+                            .filter(|count| (1..=INKLING2_MAX_SLOTS).contains(count))
                             .ok_or_else(|| {
                                 format!(
                                     "--max-batch must be in 1..={}",
@@ -213,8 +226,28 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
         }
     }
     engine.finish()?;
+    let inkling2 = engine.is_inkling2();
+    if !inkling2 && max_batch > sm80_runtime::executor::MAX_REQUESTS {
+        return Err(format!(
+            "--max-batch must be in 1..={}",
+            sm80_runtime::executor::MAX_REQUESTS
+        ));
+    }
     if !mock_engine {
-        engine.require_packages()?;
+        if inkling2 {
+            engine.require_inkling2_packages()?;
+        } else {
+            if dp > 1 {
+                return Err(
+                    "--dp 2 is not supported with 2-rank Qwen pipeline parallel (already uses both GPUs); use a single-GPU Inkling-2 package (--package) or --mock-engine"
+                        .to_owned(),
+                );
+            }
+            engine.require_packages()?;
+        }
+    }
+    if inkling2 {
+        serve.reply_format = ReplyFormat::Inkling2;
     }
     let slots = engine.slots();
     if max_batch > slots {
@@ -276,6 +309,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
         listen,
         serve,
         mock_engine,
+        dp,
         max_batch,
         pipeline_decode,
         pipeline_mtp,
@@ -409,15 +443,19 @@ async fn run() -> Result<(), Box<dyn Error>> {
     if arguments.batched_prefill && !batched {
         eprintln!("--batched-prefill ignored without --max-batch > 1");
     }
-    let lookup_shadow = arguments.engine.lookup_shadow && batched && arguments.engine.mtp > 0;
+    let drafts = arguments.engine.effective_drafts();
+    let inkling2 = arguments.engine.is_inkling2();
+    let lookup_shadow = arguments.engine.lookup_shadow && batched && drafts > 0;
     if arguments.engine.lookup_shadow && !lookup_shadow {
-        eprintln!("--lookup-shadow ignored without --max-batch > 1 and --mtp K");
+        eprintln!("--lookup-shadow ignored without --max-batch > 1 and --mtp / --dspark-drafts K");
     }
-    let draft_sampling = arguments.engine.draft_sampling && batched && arguments.engine.mtp > 0;
+    let draft_sampling = arguments.engine.draft_sampling && batched && drafts > 0;
     if arguments.engine.draft_sampling && !draft_sampling {
-        eprintln!("--draft-sampling ignored without --max-batch > 1 and --mtp K");
+        eprintln!("--draft-sampling ignored without --max-batch > 1 and --mtp / --dspark-drafts K");
     } else if draft_sampling {
-        eprintln!("draft sampling: sampled requests draw their MTP drafts (docs/sampling.md)");
+        eprintln!(
+            "draft sampling: sampled requests draw their MTP/DSpark drafts (docs/sampling.md)"
+        );
     }
     if arguments.serve.model_card_sampling {
         let set = |s: Sampling| {
@@ -445,18 +483,19 @@ async fn run() -> Result<(), Box<dyn Error>> {
             "fast PLE stage: on (parallel PLE+embed staging pool, 2-thread async prefetcher, parallel prefill madvise; Unit P26v2)"
         );
     }
-    let (worker, mode) = if arguments.mock_engine {
-        eprintln!("mock engine: no GPU or checkpoint in use (CPU smoke mode)");
+    let dp = arguments.dp;
+    let (workers, mode): (Vec<WorkerHandle>, String) = if arguments.mock_engine {
+        eprintln!("mock engine: no GPU or checkpoint in use (CPU smoke mode, dp={dp})");
         let eos = arguments.engine.eos_id.unwrap_or(i64::from(MOCK_EOS));
         if batched {
             let max_batch = arguments.max_batch;
             let prefill_chunk = arguments.engine.prefill_chunk;
-            let mtp = arguments.engine.mtp;
+            let mtp = drafts;
             let adaptive_mtp = arguments.engine.adaptive_mtp_config();
             let prefill_overlap = arguments.engine.pp_overlap_prefill;
             let slots = arguments.engine.slots();
             eprintln!(
-                "batched serving: up to {max_batch} concurrent requests, overlap prefill {prefill_overlap}, overlap mixed {overlap_mixed_turns}, MTP drafts {mtp}, adaptive MTP {}, pipeline MTP {pipeline_mtp}, rebalance groups {rebalance_groups}, prefix cache {prefix_cache}",
+                "batched serving: dp {dp}, up to {max_batch} concurrent requests/replica, overlap prefill {prefill_overlap}, overlap mixed {overlap_mixed_turns}, MTP/DSpark drafts {mtp}, adaptive MTP {}, pipeline MTP {pipeline_mtp}, rebalance groups {rebalance_groups}, prefix cache {prefix_cache}",
                 adaptive_mtp.is_some()
             );
             let header = arguments
@@ -468,47 +507,60 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 arguments.engine.thinking_budget,
                 &mut MockTokenizer::default(),
             )?;
-            (
-                spawn_worker_batched_with_fast_ipc(arguments.serve.fast_tokenizer_ipc, move || {
-                    Ok((
-                        Box::new(
-                            BatchedScheduler::new(
-                                FakeBatchBackend {
-                                    mtp,
-                                    adaptive_mtp,
-                                    draft_sampling,
-                                    mtp_pipeline: pipeline_mtp,
-                                    prefill_overlap,
-                                    overlap_mixed_turns,
-                                    rebalance_groups,
-                                    slot_limit: slots,
-                                    ..FakeBatchBackend::default()
-                                },
-                                max_batch,
-                                prefill_chunk,
-                                max_context,
-                                vec![eos],
+            let mut handles = Vec::with_capacity(dp);
+            for _ in 0..dp {
+                let header = header.clone();
+                let handle = spawn_worker_batched_with_fast_ipc(
+                    arguments.serve.fast_tokenizer_ipc,
+                    move || {
+                        Ok((
+                            Box::new(
+                                BatchedScheduler::new(
+                                    FakeBatchBackend {
+                                        mtp,
+                                        adaptive_mtp,
+                                        draft_sampling,
+                                        mtp_pipeline: pipeline_mtp,
+                                        prefill_overlap,
+                                        overlap_mixed_turns,
+                                        rebalance_groups,
+                                        slot_limit: slots,
+                                        ..FakeBatchBackend::default()
+                                    },
+                                    max_batch,
+                                    prefill_chunk,
+                                    max_context,
+                                    vec![eos],
+                                )
+                                .with_batched_prefill(batched_prefill)
+                                .with_overlap_mixed_turns(overlap_mixed_turns)
+                                .with_prefix_cache(prefix_cache)
+                                .with_group_prefix_cache(group_prefix_cache)
+                                .with_lookup_shadow(lookup_shadow)
+                                .with_tool_call_header_newline(header)
+                                .with_thinking_budget(budget),
                             )
-                            .with_batched_prefill(batched_prefill)
-                            .with_overlap_mixed_turns(overlap_mixed_turns)
-                            .with_prefix_cache(prefix_cache)
-                            .with_group_prefix_cache(group_prefix_cache)
-                            .with_lookup_shadow(lookup_shadow)
-                            .with_tool_call_header_newline(header)
-                            .with_thinking_budget(budget),
-                        ) as Box<dyn sm80_runtime::serve::BatchedEngine>,
-                        Box::new(MockTokenizer::default())
-                            as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                        Box::new(MockTokenizer::default())
-                            as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                    ))
-                })
-                .map_err(Box::<dyn Error>::from)?,
-                "mock-batched",
-            )
+                                as Box<dyn sm80_runtime::serve::BatchedEngine>,
+                            Box::new(MockTokenizer::default())
+                                as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
+                            Box::new(MockTokenizer::default())
+                                as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
+                        ))
+                    },
+                )
+                .map_err(Box::<dyn Error>::from)?;
+                handles.push(handle);
+            }
+            let mode = if dp > 1 {
+                format!("mock-batched-dp{dp}")
+            } else {
+                "mock-batched".to_owned()
+            };
+            (handles, mode)
         } else {
-            (
-                spawn_worker(vec![eos], move || {
+            let mut handles = Vec::with_capacity(dp);
+            for _ in 0..dp {
+                let handle = spawn_worker(vec![eos], move || {
                     Ok((
                         Box::new(MockEngine {
                             max_context,
@@ -520,10 +572,133 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
                     ))
                 })
-                .map_err(Box::<dyn Error>::from)?,
-                "mock",
-            )
+                .map_err(Box::<dyn Error>::from)?;
+                handles.push(handle);
+            }
+            let mode = if dp > 1 {
+                format!("mock-dp{dp}")
+            } else {
+                "mock".to_owned()
+            };
+            (handles, mode)
         }
+    } else if inkling2 {
+        let eos = eos_ids(&arguments.engine)?;
+        arguments.serve.reply_format = ReplyFormat::Inkling2;
+        eprintln!(
+            "inkling2 serving: dp={dp}, eos={eos:?}, max_batch={}/replica, slots={}/replica, prefill_chunk={}, dspark_drafts={drafts}, prefix_cache={prefix_cache}",
+            arguments.max_batch,
+            arguments.engine.slots(),
+            arguments.engine.prefill_chunk,
+        );
+        let devices: Vec<i32> = if dp == 1 {
+            vec![arguments.engine.device0]
+        } else {
+            vec![arguments.engine.device0, arguments.engine.device1]
+        };
+        let max_batch = arguments.max_batch;
+        let slots = arguments.engine.slots();
+        let fast_ipc = arguments.serve.fast_tokenizer_ipc;
+        let results: Vec<Result<WorkerHandle, String>> = std::thread::scope(|scope| {
+            let joins: Vec<_> = devices
+                .into_iter()
+                .enumerate()
+                .map(|(replica_idx, device)| {
+                    let config = arguments.engine.clone();
+                    let eos = eos.clone();
+                    scope.spawn(move || {
+                        if batched {
+                            spawn_worker_batched_with_fast_ipc(fast_ipc, move || {
+                                let tok_cmd = config.tokenizer_command()?;
+                                let tok_cmd_detok = tok_cmd.clone();
+                                let (loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
+                                    || {
+                                        load_inkling2_engine(
+                                            &config,
+                                            device,
+                                            slots,
+                                            replica_idx == 0,
+                                        )
+                                        .map_err(|error| describe(&*error))
+                                    },
+                                    move || PersistentTokenizer::new(tok_cmd),
+                                    move || PersistentTokenizer::new(tok_cmd_detok),
+                                )?;
+                                if !sm80_runtime::serve::inkling2::is_inkling2_tokenizer(
+                                    &mut tokenizer,
+                                ) {
+                                    eprintln!(
+                                        "sm80-serve warning: tokenizer does not expose all Inkling-2 special tokens"
+                                    );
+                                }
+                                let header = config
+                                    .tool_call_header_newline
+                                    .then(|| header_ids(&mut tokenizer))
+                                    .flatten();
+                                let budget =
+                                    thinking_budget(config.thinking_budget, &mut tokenizer)?;
+                                let engine = native_inkling2_batched_engine(
+                                    loaded,
+                                    &config,
+                                    max_batch,
+                                    batched_prefill,
+                                    prefix_cache,
+                                    eos,
+                                    header,
+                                    budget,
+                                )?;
+                                Ok((
+                                    engine,
+                                    Box::new(tokenizer)
+                                        as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
+                                    Box::new(detok_tokenizer)
+                                        as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
+                                ))
+                            })
+                        } else {
+                            spawn_worker(eos, move || {
+                                let tok_cmd = config.tokenizer_command()?;
+                                let tok_cmd_detok = tok_cmd.clone();
+                                let (loaded, tokenizer, detok_tokenizer) = load_parallel_startup(
+                                    || {
+                                        load_inkling2_engine(&config, device, 1, replica_idx == 0)
+                                            .map_err(|error| describe(&*error))
+                                    },
+                                    move || PersistentTokenizer::new(tok_cmd),
+                                    move || PersistentTokenizer::new(tok_cmd_detok),
+                                )?;
+                                let engine = Inkling2Engine::from_loaded(loaded, &config)?;
+                                Ok((
+                                    Box::new(engine) as Box<dyn sm80_runtime::serve::Engine>,
+                                    Box::new(tokenizer)
+                                        as Box<dyn sm80_runtime::serve::Tokenizer>,
+                                    Box::new(detok_tokenizer)
+                                        as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
+                                ))
+                            })
+                        }
+                    })
+                })
+                .collect();
+            joins
+                .into_iter()
+                .map(|j| {
+                    j.join()
+                        .unwrap_or_else(|_| Err("Inkling-2 replica startup panicked".to_owned()))
+                })
+                .collect()
+        });
+        let mut handles = Vec::with_capacity(dp);
+        for res in results {
+            handles.push(res.map_err(Box::<dyn Error>::from)?);
+        }
+        let mode = match (batched, dp > 1) {
+            (true, true) => format!("inkling2-batched-dp{dp}"),
+            (true, false) => "inkling2-batched".to_owned(),
+            (false, true) => format!("inkling2-dp{dp}"),
+            (false, false) => "inkling2".to_owned(),
+        };
+        (handles, mode)
     } else if batched {
         let eos = eos_ids(&arguments.engine)?;
         eprintln!("eos token ids: {eos:?}");
@@ -557,80 +732,93 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let max_batch = arguments.max_batch;
         let pipeline_decode = arguments.pipeline_decode;
         (
-            spawn_worker_batched_with_fast_ipc(arguments.serve.fast_tokenizer_ipc, move || {
-                // Validate tokenizer config before spawning helpers or loading the engine
-                // so invalid `--tokenizer-command` config fails fast immediately.
-                let tok_cmd = config.tokenizer_command()?;
-                let tok_cmd_detok = tok_cmd.clone();
-                let (loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
-                    || load_engine(&config, false).map_err(|error| describe(&*error)),
-                    move || PersistentTokenizer::new(tok_cmd),
-                    move || PersistentTokenizer::new(tok_cmd_detok),
-                )?;
-                // Only the flag asks the helper for ids.
-                let header = config
-                    .tool_call_header_newline
-                    .then(|| header_ids(&mut tokenizer))
-                    .flatten();
-                let budget = thinking_budget(config.thinking_budget, &mut tokenizer)?;
-                let engine = native_batched_engine(
-                    loaded,
-                    &config,
-                    max_batch,
-                    pipeline_decode,
-                    pipeline_mtp,
-                    batched_prefill,
-                    prefix_cache,
-                    eos.clone(),
-                    header,
-                    budget,
-                )?;
-                Ok((
-                    engine,
-                    Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                    Box::new(detok_tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                ))
-            })
-            .map_err(Box::<dyn Error>::from)?,
-            "native-batched",
+            vec![
+                spawn_worker_batched_with_fast_ipc(arguments.serve.fast_tokenizer_ipc, move || {
+                    // Validate tokenizer config before spawning helpers or loading the engine
+                    // so invalid `--tokenizer-command` config fails fast immediately.
+                    let tok_cmd = config.tokenizer_command()?;
+                    let tok_cmd_detok = tok_cmd.clone();
+                    let (loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
+                        || load_engine(&config, false).map_err(|error| describe(&*error)),
+                        move || PersistentTokenizer::new(tok_cmd),
+                        move || PersistentTokenizer::new(tok_cmd_detok),
+                    )?;
+                    // Only the flag asks the helper for ids.
+                    let header = config
+                        .tool_call_header_newline
+                        .then(|| header_ids(&mut tokenizer))
+                        .flatten();
+                    let budget = thinking_budget(config.thinking_budget, &mut tokenizer)?;
+                    let engine = native_batched_engine(
+                        loaded,
+                        &config,
+                        max_batch,
+                        pipeline_decode,
+                        pipeline_mtp,
+                        batched_prefill,
+                        prefix_cache,
+                        eos.clone(),
+                        header,
+                        budget,
+                    )?;
+                    Ok((
+                        engine,
+                        Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
+                        Box::new(detok_tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
+                    ))
+                })
+                .map_err(Box::<dyn Error>::from)?,
+            ],
+            "native-batched".to_owned(),
         )
     } else {
         let eos = eos_ids(&arguments.engine)?;
         eprintln!("eos token ids: {eos:?}");
         let config = arguments.engine.clone();
         (
-            spawn_worker(eos, move || {
-                // Validate tokenizer config before spawning helpers or loading the engine
-                // so invalid `--tokenizer-command` config fails fast immediately.
-                // Serial prompt encoding remains on the engine thread.
-                let tok_cmd = config.tokenizer_command()?;
-                let tok_cmd_detok = tok_cmd.clone();
-                let (loaded, tokenizer, detok_tokenizer) = load_parallel_startup(
-                    || load_engine(&config, false).map_err(|error| describe(&*error)),
-                    move || PersistentTokenizer::new(tok_cmd),
-                    move || PersistentTokenizer::new(tok_cmd_detok),
-                )?;
-                Ok((
-                    Box::new(NativeEngine::new(loaded, &config))
-                        as Box<dyn sm80_runtime::serve::Engine>,
-                    Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer>,
-                    Box::new(detok_tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                ))
-            })
-            .map_err(Box::<dyn Error>::from)?,
-            "native",
+            vec![
+                spawn_worker(eos, move || {
+                    // Validate tokenizer config before spawning helpers or loading the engine
+                    // so invalid `--tokenizer-command` config fails fast immediately.
+                    // Serial prompt encoding remains on the engine thread.
+                    let tok_cmd = config.tokenizer_command()?;
+                    let tok_cmd_detok = tok_cmd.clone();
+                    let (loaded, tokenizer, detok_tokenizer) = load_parallel_startup(
+                        || load_engine(&config, false).map_err(|error| describe(&*error)),
+                        move || PersistentTokenizer::new(tok_cmd),
+                        move || PersistentTokenizer::new(tok_cmd_detok),
+                    )?;
+                    Ok((
+                        Box::new(NativeEngine::new(loaded, &config))
+                            as Box<dyn sm80_runtime::serve::Engine>,
+                        Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer>,
+                        Box::new(detok_tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
+                    ))
+                })
+                .map_err(Box::<dyn Error>::from)?,
+            ],
+            "native".to_owned(),
         )
     };
-    let server = Server::start(arguments.listen, arguments.serve.clone(), &worker)
-        .map_err(|error| describe(&*error))?;
+    let server = if workers.len() == 1 {
+        Server::start(arguments.listen, arguments.serve.clone(), &workers[0])
+            .map_err(|error| describe(&*error))?
+    } else {
+        let router = Arc::new(
+            DpRouter::new(&workers, arguments.max_batch, arguments.serve.max_queued)
+                .map_err(Box::<dyn Error>::from)?,
+        );
+        Server::start_dp(arguments.listen, arguments.serve.clone(), router)
+            .map_err(|error| describe(&*error))?
+    };
     println!(
         "sm80-serve ({mode}) serving {} on http://{}",
         arguments.serve.model, server.address
     );
     // Serve until the process is stopped (systemd/operator). The worker
-    // thread ends when its job channel closes at process exit.
+    // threads end when their job channels close at process exit.
     let _server = server;
-    let _worker = worker;
+    let _workers = workers;
     std::future::pending::<()>().await;
     Ok(())
 }
@@ -1379,5 +1567,204 @@ mod tests {
         .expect("detok failure must propagate");
         assert_eq!(err, "detok spawn failed");
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn dp_and_inkling2_cli_flags_validate_cleanly() {
+        // Default dp is 1; --dp 2 works with --mock-engine.
+        let default = parse(&["--mock-engine"]).unwrap().unwrap();
+        assert_eq!(default.dp, 1);
+        let mock_dp2 = parse(&["--mock-engine", "--dp", "2", "--max-batch", "8"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(mock_dp2.dp, 2);
+        assert_eq!(mock_dp2.max_batch, 8);
+
+        // Invalid --dp values are rejected.
+        for bad in ["0", "3", "-1", "two"] {
+            let err = parse(&["--mock-engine", "--dp", bad]).err().unwrap();
+            assert!(err.contains("--dp"), "dp={bad}: {err}");
+        }
+
+        // --dp 2 is rejected for 2-rank Qwen packages.
+        let err = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--dp",
+            "2",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("--dp 2"), "{err}");
+
+        // Inkling-2 --package + kernel dirs + --dp 2 + --dspark-package + --dspark-drafts 1..=7 + --slots 32.
+        let ink = parse(&[
+            "--package",
+            "inkling2_target.qep",
+            "--dspark-package",
+            "dspark.qep",
+            "--dspark-drafts",
+            "7",
+            "--marlin-kernels",
+            "marlin_dir",
+            "--inkling-moe-kernels",
+            "moe_dir",
+            "--inkling-attn-kernels",
+            "attn_dir",
+            "--inkling-ops-kernels",
+            "ops_dir",
+            "--dp",
+            "2",
+            "--slots",
+            "32",
+            "--max-batch",
+            "16",
+            "--prefix-cache",
+            "4",
+            "--adaptive-mtp",
+            "--adaptive-mtp-min-drafts",
+            "5",
+            "--cublaslt-autotune-startup",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(ink.engine.is_inkling2());
+        assert_eq!(ink.dp, 2);
+        assert_eq!(ink.engine.effective_dspark_drafts(), 7);
+        assert_eq!(ink.engine.slots(), 32);
+        assert_eq!(ink.max_batch, 16);
+        assert_eq!(ink.prefix_cache, 4);
+
+        // --dspark-drafts 0 disables DSpark cleanly (and --kernels root suffices for all 4 kernel dirs).
+        let ink_nodraft = parse(&[
+            "--package",
+            "inkling2_target.qep",
+            "--dspark-drafts",
+            "0",
+            "--kernels",
+            "kernels_root",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(ink_nodraft.engine.effective_dspark_drafts(), 0);
+
+        // Missing kernel dirs for Inkling-2 is rejected cleanly.
+        let err = parse(&["--package", "inkling2_target.qep", "--dspark-drafts", "0"])
+            .err()
+            .unwrap();
+        assert!(err.contains("--kernels"), "{err}");
+
+        // --dspark-drafts 8 is rejected.
+        let err = parse(&[
+            "--package",
+            "inkling2_target.qep",
+            "--kernels",
+            "kernels_root",
+            "--dspark-drafts",
+            "8",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("--dspark-drafts"), "{err}");
+
+        // --dspark-drafts > 0 without --dspark-package is rejected.
+        let err = parse(&[
+            "--package",
+            "inkling2_target.qep",
+            "--kernels",
+            "kernels_root",
+            "--dspark-drafts",
+            "5",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("--dspark-package"), "{err}");
+
+        // Conflicting --dspark-drafts and --mtp is rejected.
+        let err = parse(&[
+            "--package",
+            "inkling2_target.qep",
+            "--kernels",
+            "kernels_root",
+            "--dspark-package",
+            "dspark.qep",
+            "--dspark-drafts",
+            "5",
+            "--mtp",
+            "3",
+        ])
+        .err()
+        .unwrap();
+        assert!(
+            err.contains("--dspark-drafts") && err.contains("--mtp"),
+            "{err}"
+        );
+
+        // Qwen --mtp 5 is STILL rejected (non-regression).
+        let err = parse(&["--mock-engine", "--mtp", "5", "--mtp-package", "mtp.qep"])
+            .err()
+            .unwrap();
+        assert!(err.contains("--mtp must be in 1..=4"), "{err}");
+
+        // Lone --rank0-package pointing to a valid sm80-exec/v3 Inkling2Loop header auto-detects
+        // Inkling-2 via peek_package_shape even without any --dspark-* flags!
+        let tmp = std::env::temp_dir().join(format!("sm80-serve-ink-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let pkg_path = tmp.join("inkling_hdr.qep");
+        let zero_sha = "00".repeat(32);
+        let mut file_bytes = 0_usize;
+        let mut header = String::new();
+        for _ in 0..4 {
+            header = format!(
+                "sm80-exec/v3\n\
+                 model thinkingmachines/Inkling-2-Mini\n\
+                 config_sha256 {zero_sha}\n\
+                 checkpoint shard.safetensors {zero_sha}\n\
+                 kernel inkling2 synthetic {zero_sha}\n\
+                 exporter export_inkling2.py v3\n\
+                 shape inkling2_loop 0..23 visits 48 batch 1..32 spec 7\n\
+                 alignment 256\n\
+                 file_bytes {file_bytes}\n\
+                 state swa_key bf16 1 row-major\n\
+                 state swa_value bf16 1 row-major\n\
+                 state global_key bf16 1 row-major\n\
+                 state global_value bf16 1 row-major\n\
+                 state sconv_k f32 1 row-major\n\
+                 state sconv_v f32 1 row-major\n\
+                 state sconv_attn f32 1 row-major\n\
+                 state sconv_mlp f32 1 row-major\n\
+                 state position i64 1 row-major\n\
+                 tolerance layer_output 0.02 0.02\n\
+                 tolerance attention 0.02 0.02\n\
+                 tolerance sconv 0.02 0.02\n\
+                 tolerance logits 0.02 0.02\n\
+                 tensor_count 0\n\
+                 end\n"
+            );
+            let next = header.len().next_multiple_of(256);
+            if next == file_bytes {
+                break;
+            }
+            file_bytes = next;
+        }
+        let mut pkg_bytes = vec![0_u8; file_bytes];
+        pkg_bytes[..header.len()].copy_from_slice(header.as_bytes());
+        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+        let auto_ink = parse(&[
+            "--rank0-package",
+            pkg_path.to_str().unwrap(),
+            "--kernels",
+            "kernels_root",
+            "--dp",
+            "2",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(auto_ink.engine.is_inkling2());
+        assert_eq!(auto_ink.engine.effective_dspark_drafts(), 0);
+        assert_eq!(auto_ink.dp, 2);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

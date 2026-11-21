@@ -871,6 +871,239 @@ fn write_mock_kernel_packs(root: &Path, include_fast: bool) -> Inkling2KernelDir
     }
 }
 
+/// Same as `write_mock_kernel_packs` plus all 10 DSpark kernels added into `inkling_attn_cuda`
+/// and `inkling_ops_cuda` so `Inkling2Executor` + `DSparkDrafter` load from the same kernel tree.
+pub(crate) fn write_mock_kernel_packs_with_dspark(root: &Path) -> Inkling2KernelDirs {
+    let dirs = write_mock_kernel_packs(root, false);
+
+    // Append DSpark attention kernels to inkling_attn_cuda/manifest.json.
+    let dspark_attn_img = b"mock dspark_attn cubin";
+    std::fs::write(
+        dirs.inkling_attn_cuda.join("dspark_attn.cubin"),
+        dspark_attn_img,
+    )
+    .unwrap();
+    let dspark_attn_sha = sha256(dspark_attn_img).hex();
+    let attn_extra = vec![
+        kernel_json(
+            "dspark_ctx_kv_rope_cache_cuda",
+            "dspark_attn.cubin",
+            &dspark_attn_sha,
+            &[
+                ("k_ctx_in_ptr", "*bf16"),
+                ("v_ctx_in_ptr", "*bf16"),
+                ("k_norm_ctx_w_ptr", "*bf16"),
+                ("slot_ids_ptr", "*i32"),
+                ("positions_ptr", "*i32"),
+                ("k_cache_ptr", "*bf16"),
+                ("v_cache_ptr", "*bf16"),
+                ("kv_cache_slot_stride", "i32"),
+                ("sliding_window_size", "i32"),
+                ("is_sliding", "i32"),
+                ("rope_theta", "fp32"),
+                ("rms_norm_eps", "fp32"),
+            ],
+            4,
+            1,
+            0,
+            "(1, 1, 1)",
+            &[],
+        ),
+        kernel_json(
+            "dspark_bidir_block_attn_cuda",
+            "dspark_attn.cubin",
+            &dspark_attn_sha,
+            &[
+                ("q_in_ptr", "*bf16"),
+                ("block_k_in_ptr", "*bf16"),
+                ("block_v_in_ptr", "*bf16"),
+                ("q_norm_w_ptr", "*bf16"),
+                ("k_norm_w_ptr", "*bf16"),
+                ("k_cache_ptr", "*bf16"),
+                ("v_cache_ptr", "*bf16"),
+                ("slot_ids_ptr", "*i32"),
+                ("ctx_kv_lens_ptr", "*i32"),
+                ("out_ptr", "*bf16"),
+                ("kv_cache_slot_stride", "i32"),
+                ("sliding_window_size", "i32"),
+                ("is_sliding", "i32"),
+                ("block_len", "i32"),
+                ("rope_theta", "fp32"),
+                ("rms_norm_eps", "fp32"),
+                ("scale", "fp32"),
+            ],
+            4,
+            1,
+            0,
+            "(1, 1, 1)",
+            &[],
+        ),
+    ];
+    append_manifest_entries(&dirs.inkling_attn_cuda, &attn_extra);
+
+    // Append DSpark ops + BF16 topk kernels to inkling_ops_cuda/manifest.json.
+    let ops_sha =
+        sha256(&std::fs::read(dirs.inkling_ops_cuda.join("inkling_ops.cubin")).unwrap()).hex();
+    let topk_sha =
+        sha256(&std::fs::read(dirs.inkling_ops_cuda.join("lm_topk_softcap.cubin")).unwrap()).hex();
+    let ops_extra = vec![
+        kernel_json(
+            "dflare_mix_norm_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("taps_ptr", "*bf16"),
+                ("fuse_w_ptr", "*bf16"),
+                ("norm_w_ptr", "*bf16"),
+                ("out_ptr", "*bf16"),
+                ("M", "i32"),
+                ("H", "i32"),
+                ("row_idx", "i32"),
+                ("eps", "fp32"),
+            ],
+            8,
+            1,
+            0,
+            "(M, 1, 1)",
+            &[],
+        ),
+        kernel_json(
+            "fused_add_rmsnorm_bf16_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("x_ptr", "*bf16"),
+                ("res_ptr", "*bf16"),
+                ("w_ptr", "*bf16"),
+                ("res_out_ptr", "*bf16"),
+                ("norm_out_ptr", "*bf16"),
+                ("M", "i32"),
+                ("H", "i32"),
+                ("has_residual", "i32"),
+                ("eps", "fp32"),
+            ],
+            8,
+            1,
+            0,
+            "(M, 1, 1)",
+            &[],
+        ),
+        kernel_json(
+            "silu_mul_bf16_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("gate_ptr", "*bf16"),
+                ("up_ptr", "*bf16"),
+                ("out_ptr", "*bf16"),
+                ("N", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(1, 1, 1)",
+            &[],
+        ),
+        kernel_json(
+            "dspark_markov_rnn_step_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("state_in_ptr", "*bf16"),
+                ("raw_ptr", "*bf16"),
+                ("state_out_ptr", "*bf16"),
+                ("latent_out_ptr", "*bf16"),
+                ("B", "i32"),
+                ("rank", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(B, 1, 1)",
+            &[],
+        ),
+        kernel_json(
+            "dspark_add_bias_softcap_bf16_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("base_ptr", "*bf16"),
+                ("bias_ptr", "*bf16"),
+                ("out_ptr", "*bf16"),
+                ("B", "i32"),
+                ("V_stride", "i32"),
+                ("V_active", "i32"),
+                ("cap", "fp32"),
+            ],
+            8,
+            1,
+            0,
+            "(B, 1, 1)",
+            &[],
+        ),
+        kernel_json(
+            "lm_topk_softcap_bf16_split_cuda",
+            "lm_topk_softcap.cubin",
+            &topk_sha,
+            &[
+                ("logits_ptr", "*bf16"),
+                ("part_keys_ptr", "*u64"),
+                ("part_nan_ptr", "*i32"),
+                ("V_stride", "i32"),
+                ("V_active", "i32"),
+                ("cap", "fp32"),
+            ],
+            8,
+            1,
+            0,
+            "(64, M, 1)",
+            &[],
+        ),
+        kernel_json(
+            "lm_topk_softcap_bf16_merge_cuda",
+            "lm_topk_softcap.cubin",
+            &topk_sha,
+            &[
+                ("part_keys_ptr", "*u64"),
+                ("part_nan_ptr", "*i32"),
+                ("out_logits_ptr", "*fp32"),
+                ("out_ids_ptr", "*i32"),
+                ("out_argmax_ptr", "*i32"),
+                ("map_ptr", "*i32"),
+                ("splits", "i32"),
+                ("V_active", "i32"),
+                ("mapped", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(M, 1, 1)",
+            &[],
+        ),
+    ];
+    append_manifest_entries(&dirs.inkling_ops_cuda, &ops_extra);
+    dirs
+}
+
+fn append_manifest_entries(dir: &Path, extra: &[String]) {
+    let manifest_path = dir.join("manifest.json");
+    let text = std::fs::read_to_string(&manifest_path).unwrap();
+    let idx = text
+        .rfind("  ]")
+        .expect("manifest kernels array closing bracket");
+    let mut updated = String::with_capacity(text.len() + 2048);
+    updated.push_str(text[..idx].trim_end());
+    updated.push_str(",\n    ");
+    updated.push_str(&extra.join(",\n    "));
+    updated.push('\n');
+    updated.push_str(&text[idx..]);
+    std::fs::write(&manifest_path, updated).unwrap();
+}
+
+pub(crate) fn build_synthetic_inkling2_package_for_tests(checkpoint_dir: &Path) -> Vec<u8> {
+    build_synthetic_inkling2_package(checkpoint_dir)
+}
+
 /// Builds a synthetic `sm80-exec/v3` `inkling2_loop` by-reference package with ALL 782
 /// canonical `model.llm.*` tensors (40 inline NVFP4 `weight_scale_2` + 742 `device_tensor`
 /// referencing a tiny 4 KiB checkpoint shard + `zero_tail_bytes`).
