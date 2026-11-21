@@ -509,16 +509,19 @@ impl DSparkConfig {
         let text_cfg = root.get("text_config");
         let vocab_val = v
             .get("vocab_size")
+            .filter(|val| !val.is_null())
             .or_else(|| text_cfg.and_then(|t| t.get("vocab_size")));
         let vocab_size = json_usize(vocab_val, "vocab_size")?;
         let unpadded_vocab_size = v
             .get("unpadded_vocab_size")
+            .filter(|val| !val.is_null())
             .or_else(|| text_cfg.and_then(|t| t.get("unpadded_vocab_size")))
             .and_then(Value::as_u64)
             .map(|x| x as usize)
             .unwrap_or(vocab_size);
         let final_logit_softcapping = json_f32_opt(
             v.get("final_logit_softcapping")
+                .filter(|val| !val.is_null())
                 .or_else(|| text_cfg.and_then(|t| t.get("final_logit_softcapping"))),
             30.0,
         );
@@ -3048,14 +3051,25 @@ mod tests {
 
         let bad_target = r#"{
             "hidden_size": 16, "num_hidden_layers": 2, "vocab_size": 32,
-            "unpadded_vocab_size": 40, "sconv_kernel_size": 4
+            "unpadded_vocab_size": 40, "num_attention_heads": 2, "num_key_value_heads": 1,
+            "head_dim": 8, "sliding_window_size": 6, "d_rel": 4, "rel_extent": 8,
+            "sconv_kernel_size": 4, "intermediate_size": 16, "n_routed_experts": 4,
+            "num_experts_per_tok": 2, "n_layers_per_attn_res_block": 2
         }"#;
-        assert!(Inkling2Config::from_json(bad_target).is_err());
+        let err = Inkling2Config::from_json(bad_target).unwrap_err().0;
+        assert!(
+            err.contains("unpadded_vocab_size"),
+            "unexpected error: {err}"
+        );
 
         let bad_sconv = r#"{
             "hidden_size": 16, "num_hidden_layers": 2, "vocab_size": 32,
-            "unpadded_vocab_size": 32, "sconv_kernel_size": 0
+            "unpadded_vocab_size": 32, "num_attention_heads": 2, "num_key_value_heads": 1,
+            "head_dim": 8, "sliding_window_size": 6, "d_rel": 4, "rel_extent": 8,
+            "sconv_kernel_size": 0, "intermediate_size": 16, "n_routed_experts": 4,
+            "num_experts_per_tok": 2, "n_layers_per_attn_res_block": 2
         }"#;
-        assert!(Inkling2Config::from_json(bad_sconv).is_err());
+        let err = Inkling2Config::from_json(bad_sconv).unwrap_err().0;
+        assert!(err.contains("sconv_kernel_size"), "unexpected error: {err}");
     }
 }
