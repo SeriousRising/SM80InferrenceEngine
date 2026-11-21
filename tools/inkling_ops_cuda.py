@@ -1,0 +1,611 @@
+"""Build the raw-CUDA SM80 Inkling-2-Mini & DSpark ops and softcapped top-k kernels (Unit I6)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE_DIR = ROOT / "kernels" / "inkling_ops_cuda"
+
+OPS_SOURCE_FILE = SOURCE_DIR / "inkling_ops.cu"
+OPS_CUBIN_NAME = "inkling_ops.cubin"
+
+TOPK_SOURCE_FILE = SOURCE_DIR / "lm_topk_softcap.cu"
+TOPK_CUBIN_NAME = "lm_topk_softcap.cubin"
+
+# Inkling-2-Mini & DSpark fixed dimensions
+HIDDEN_SIZE = 2304
+KV_CHANNELS = 1024
+GATE_RANK = 64
+SCONV_K = 4
+MARKOV_RANK = 256
+DSPARK_INTERMEDIATE = 9216
+VOCAB_SIZE = 201024
+UNPADDED_VOCAB_SIZE = 200058
+TOPK_CANDIDATES = 64
+TOPK_MAX_SPLITS = 64
+NUM_WARPS = 8
+MAX_STATIC_SMEM_BYTES = 48 * 1024
+
+# (name, cubin, arguments, warps, shared_bytes, grid, constexprs)
+KERNEL_CONFIGS: list[
+    tuple[str, str, list[tuple[str, str]], int, int, str, dict[str, int]]
+] = [
+    (
+        "attn_residual_cuda",
+        OPS_CUBIN_NAME,
+        [
+            ("blocks_ptr", "*fp32"),
+            ("partial_ptr", "*fp32"),
+            ("queries_ptr", "*fp32"),
+            ("out_ptr", "*fp32"),
+            ("M", "i32"),
+            ("H", "i32"),
+            ("num_blocks", "i32"),
+            ("num_queries", "i32"),
+            ("normalize_values", "i32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(M, 1, 1)",
+        {"H": HIDDEN_SIZE, "MAX_STATES": 16, "MAX_QUERIES": 4},
+    ),
+    (
+        "dual_rmsnorm_concat_bf16_cuda",
+        OPS_CUBIN_NAME,
+        [
+            ("hidden_ptr", "*fp32"),
+            ("message_ptr", "*fp32"),
+            ("out_ptr", "*bf16"),
+            ("M", "i32"),
+            ("H", "i32"),
+            ("eps", "fp32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(M, 1, 1)",
+        {"H": HIDDEN_SIZE},
+    ),
+    (
+        "message_gate_apply_cuda",
+        OPS_CUBIN_NAME,
+        [
+            ("hidden_ptr", "*fp32"),
+            ("message_ptr", "*fp32"),
+            ("forget_pre_ptr", "*fp32"),
+            ("gain_pre_ptr", "*fp32"),
+            ("out_ptr", "*fp32"),
+            ("M", "i32"),
+            ("H", "i32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(M, cdiv(N, 256), 1)",
+        {"H": HIDDEN_SIZE},
+    ),
+    (
+        "message_gate_fused_cuda",
+        OPS_CUBIN_NAME,
+        [
+            ("hidden_ptr", "*fp32"),
+            ("message_ptr", "*fp32"),
+            ("down_w_ptr", "*bf16"),
+            ("forget_w_ptr", "*bf16"),
+            ("gain_w_ptr", "*bf16"),
+            ("out_ptr", "*fp32"),
+            ("M", "i32"),
+            ("H", "i32"),
+            ("rank", "i32"),
+            ("eps", "fp32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(M, 1, 1)",
+        {"H": HIDDEN_SIZE, "GATE_RANK": GATE_RANK, "MAX_H": 4096, "MAX_RANK": 128},
+    ),
+    (
+        "rmsnorm_f32_to_bf16_cuda",
+        OPS_CUBIN_NAME,
+        [
+            ("x_ptr", "*fp32"),
+            ("w_ptr", "*bf16"),
+            ("out_ptr", "*bf16"),
+            ("M", "i32"),
+            ("H", "i32"),
+            ("eps", "fp32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(M, 1, 1)",
+        {"H": HIDDEN_SIZE},
+    ),
+    (
+        "rmsnorm_bf16_to_bf16_cuda",
+        OPS_CUBIN_NAME,
+        [
+            ("x_ptr", "*bf16"),
+            ("w_ptr", "*bf16"),
+            ("out_ptr", "*bf16"),
+            ("M", "i32"),
+            ("H", "i32"),
+            ("eps", "fp32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(M, 1, 1)",
+        {"H": HIDDEN_SIZE},
+    ),
+    (
+        "bf16_to_f32_cuda",
+        OPS_CUBIN_NAME,
+        [
+            ("x_ptr", "*bf16"),
+            ("out_ptr", "*fp32"),
+            ("N", "i32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(cdiv(N, 256), 1, 1)",
+        {"THREADS": 256},
+    ),
+    (
+        "residual_add_f32_to_bf16_cuda",
+        OPS_CUBIN_NAME,
+        [
+            ("a_ptr", "*fp32"),
+            ("b_ptr", "*fp32"),
+            ("out_ptr", "*bf16"),
+            ("N", "i32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(cdiv(N, 256), 1, 1)",
+        {"THREADS": 256},
+    ),
+    (
+        "static_sconv4_cuda",
+        OPS_CUBIN_NAME,
+        [
+            ("x_ptr", "*bf16"),
+            ("weight_ptr", "*bf16"),
+            ("state_ptr", "*fp32"),
+            ("window_ptr", "*fp32"),
+            ("out_ptr", "*bf16"),
+            ("slot_ids_ptr", "*i32"),
+            ("seq_starts_ptr", "*i32"),
+            ("B", "i32"),
+            ("C", "i32"),
+            ("window_stride", "i32"),
+            ("record_window", "i32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(B, cdiv(N, 256), 1)",
+        {"SCONV_K": SCONV_K, "H": HIDDEN_SIZE, "KV_C": KV_CHANNELS},
+    ),
+    (
+        "dynamic_sconv4_cuda",
+        OPS_CUBIN_NAME,
+        [
+            ("x_ptr", "*bf16"),
+            ("static_w_ptr", "*bf16"),
+            ("dynamic_ptr", "*bf16"),
+            ("state_ptr", "*fp32"),
+            ("window_ptr", "*fp32"),
+            ("out_ptr", "*bf16"),
+            ("slot_ids_ptr", "*i32"),
+            ("seq_starts_ptr", "*i32"),
+            ("B", "i32"),
+            ("C", "i32"),
+            ("head_dim", "i32"),
+            ("window_stride", "i32"),
+            ("record_window", "i32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(B, cdiv(N, 256), 1)",
+        {"SCONV_K": SCONV_K, "KV_C": KV_CHANNELS, "HEAD_DIM": 128},
+    ),
+    (
+        "sconv4_commit_cuda",
+        OPS_CUBIN_NAME,
+        [
+            ("window_ptr", "*fp32"),
+            ("state_ptr", "*fp32"),
+            ("slot_ids_ptr", "*i32"),
+            ("accepted_ptr", "*i32"),
+            ("B", "i32"),
+            ("C", "i32"),
+            ("window_stride", "i32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(B, cdiv(N, 256), 1)",
+        {"SCONV_K": SCONV_K},
+    ),
+    (
+        "dflare_mix_norm_cuda",
+        OPS_CUBIN_NAME,
+        [
+            ("taps_ptr", "*bf16"),
+            ("fuse_w_ptr", "*bf16"),
+            ("norm_w_ptr", "*bf16"),
+            ("out_ptr", "*bf16"),
+            ("M", "i32"),
+            ("H", "i32"),
+            ("row_idx", "i32"),
+            ("eps", "fp32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(M, 1, 1)",
+        {"H": HIDDEN_SIZE, "NUM_TAPS": 4},
+    ),
+    (
+        "fused_add_rmsnorm_bf16_cuda",
+        OPS_CUBIN_NAME,
+        [
+            ("x_ptr", "*bf16"),
+            ("res_ptr", "*bf16"),
+            ("w_ptr", "*bf16"),
+            ("res_out_ptr", "*bf16"),
+            ("norm_out_ptr", "*bf16"),
+            ("M", "i32"),
+            ("H", "i32"),
+            ("has_residual", "i32"),
+            ("eps", "fp32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(M, 1, 1)",
+        {"H": HIDDEN_SIZE},
+    ),
+    (
+        "silu_mul_bf16_cuda",
+        OPS_CUBIN_NAME,
+        [
+            ("gate_ptr", "*bf16"),
+            ("up_ptr", "*bf16"),
+            ("out_ptr", "*bf16"),
+            ("N", "i32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(cdiv(N, 256), 1, 1)",
+        {"INTERMEDIATE": DSPARK_INTERMEDIATE},
+    ),
+    (
+        "dspark_markov_rnn_step_cuda",
+        OPS_CUBIN_NAME,
+        [
+            ("state_in_ptr", "*bf16"),
+            ("raw_ptr", "*bf16"),
+            ("state_out_ptr", "*bf16"),
+            ("latent_out_ptr", "*bf16"),
+            ("B", "i32"),
+            ("rank", "i32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(B, cdiv(N, 256), 1)",
+        {"MARKOV_RANK": MARKOV_RANK},
+    ),
+    (
+        "dspark_add_bias_softcap_bf16_cuda",
+        OPS_CUBIN_NAME,
+        [
+            ("base_ptr", "*bf16"),
+            ("bias_ptr", "*bf16"),
+            ("out_ptr", "*bf16"),
+            ("B", "i32"),
+            ("V_stride", "i32"),
+            ("V_active", "i32"),
+            ("cap", "fp32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(B, cdiv(N, 256), 1)",
+        {"VOCAB": VOCAB_SIZE, "UNPADDED_VOCAB": UNPADDED_VOCAB_SIZE},
+    ),
+    (
+        "lm_topk_softcap_f32_split_cuda",
+        TOPK_CUBIN_NAME,
+        [
+            ("logits_ptr", "*fp32"),
+            ("part_keys_ptr", "*u64"),
+            ("part_nan_ptr", "*i32"),
+            ("V_stride", "i32"),
+            ("V_active", "i32"),
+            ("cap", "fp32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(64, M, 1)",
+        {
+            "TOPK": TOPK_CANDIDATES,
+            "MAX_SPLITS": TOPK_MAX_SPLITS,
+            "VOCAB": VOCAB_SIZE,
+            "UNPADDED_VOCAB": UNPADDED_VOCAB_SIZE,
+        },
+    ),
+    (
+        "lm_topk_softcap_f32_merge_cuda",
+        TOPK_CUBIN_NAME,
+        [
+            ("part_keys_ptr", "*u64"),
+            ("part_nan_ptr", "*i32"),
+            ("out_logits_ptr", "*fp32"),
+            ("out_ids_ptr", "*i32"),
+            ("out_argmax_ptr", "*i32"),
+            ("map_ptr", "*i32"),
+            ("splits", "i32"),
+            ("V_active", "i32"),
+            ("mapped", "i32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(M, 1, 1)",
+        {"TOPK": TOPK_CANDIDATES, "MAX_SPLITS": TOPK_MAX_SPLITS},
+    ),
+    (
+        "lm_topk_softcap_bf16_split_cuda",
+        TOPK_CUBIN_NAME,
+        [
+            ("logits_ptr", "*bf16"),
+            ("part_keys_ptr", "*u64"),
+            ("part_nan_ptr", "*i32"),
+            ("V_stride", "i32"),
+            ("V_active", "i32"),
+            ("cap", "fp32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(64, M, 1)",
+        {
+            "TOPK": TOPK_CANDIDATES,
+            "MAX_SPLITS": TOPK_MAX_SPLITS,
+            "VOCAB": VOCAB_SIZE,
+            "UNPADDED_VOCAB": UNPADDED_VOCAB_SIZE,
+        },
+    ),
+    (
+        "lm_topk_softcap_bf16_merge_cuda",
+        TOPK_CUBIN_NAME,
+        [
+            ("part_keys_ptr", "*u64"),
+            ("part_nan_ptr", "*i32"),
+            ("out_logits_ptr", "*fp32"),
+            ("out_ids_ptr", "*i32"),
+            ("out_argmax_ptr", "*i32"),
+            ("map_ptr", "*i32"),
+            ("splits", "i32"),
+            ("V_active", "i32"),
+            ("mapped", "i32"),
+        ],
+        NUM_WARPS,
+        0,
+        "(M, 1, 1)",
+        {"TOPK": TOPK_CANDIDATES, "MAX_SPLITS": TOPK_MAX_SPLITS},
+    ),
+]
+
+_RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
+_RE_PROPS = re.compile(r"Function properties for ([^\s:]+)")
+_RE_SPILLS = re.compile(
+    r"(\d+)\s+bytes\s+stack\s+frame,\s*(\d+)\s+bytes\s+spill\s+stores,\s*(\d+)\s+bytes\s+spill\s+loads"
+)
+_RE_REGS = re.compile(r"Used\s+(\d+)\s+registers")
+_RE_SMEM = re.compile(r"(\d+)\s+bytes\s+smem")
+_RE_CMEM = re.compile(r"(\d+)\s+bytes\s+cmem\[(\d+)\]")
+
+
+def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
+    return [{"name": name, "type": kind} for name, kind in values]
+
+
+def parse_ptxas_v(output: str) -> dict[str, dict[str, int]]:
+    """Parse `nvcc --ptxas-options=-v` output into per-entry resource stats."""
+    stats: dict[str, dict[str, int]] = {}
+    current: str | None = None
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_entry = _RE_ENTRY.search(line)
+        if m_entry:
+            current = m_entry.group(1)
+            stats.setdefault(
+                current,
+                {
+                    "registers": 0,
+                    "smem_bytes": 0,
+                    "cmem_bytes": 0,
+                    "stack_frame_bytes": 0,
+                    "spill_stores_bytes": 0,
+                    "spill_loads_bytes": 0,
+                },
+            )
+            continue
+        m_props = _RE_PROPS.search(line)
+        if m_props:
+            current = m_props.group(1)
+            stats.setdefault(
+                current,
+                {
+                    "registers": 0,
+                    "smem_bytes": 0,
+                    "cmem_bytes": 0,
+                    "stack_frame_bytes": 0,
+                    "spill_stores_bytes": 0,
+                    "spill_loads_bytes": 0,
+                },
+            )
+            continue
+        if current is None:
+            continue
+        m_spills = _RE_SPILLS.search(line)
+        if m_spills:
+            stats[current]["stack_frame_bytes"] = int(m_spills.group(1))
+            stats[current]["spill_stores_bytes"] = int(m_spills.group(2))
+            stats[current]["spill_loads_bytes"] = int(m_spills.group(3))
+            continue
+        m_regs = _RE_REGS.search(line)
+        if m_regs:
+            stats[current]["registers"] = int(m_regs.group(1))
+            m_smem = _RE_SMEM.search(line)
+            if m_smem:
+                stats[current]["smem_bytes"] = int(m_smem.group(1))
+            cmem_total = sum(int(m.group(1)) for m in _RE_CMEM.finditer(line))
+            if cmem_total:
+                stats[current]["cmem_bytes"] = cmem_total
+    return stats
+
+
+def verify_ptxas_stats(
+    ptxas_stats: dict[str, dict[str, int]],
+    *,
+    max_smem_bytes: int = MAX_STATIC_SMEM_BYTES,
+    require_all_kernels: bool = False,
+) -> None:
+    """Assert 0 stack frame / 0 register spills and bounded static smem."""
+    expected_names = [cfg[0] for cfg in KERNEL_CONFIGS]
+    if require_all_kernels:
+        missing = [name for name in expected_names if name not in ptxas_stats]
+        if missing:
+            raise RuntimeError(f"missing ptxas -v stats for kernels: {missing}")
+    for name, info in ptxas_stats.items():
+        stack = info.get("stack_frame_bytes", 0)
+        stores = info.get("spill_stores_bytes", 0)
+        loads = info.get("spill_loads_bytes", 0)
+        smem = info.get("smem_bytes", 0)
+        if stack != 0 or stores != 0 or loads != 0:
+            raise RuntimeError(
+                f"{name}: non-zero register spills detected "
+                f"(stack={stack} B, spill_stores={stores} B, spill_loads={loads} B)"
+            )
+        if smem > max_smem_bytes:
+            raise RuntimeError(
+                f"{name}: static shared memory {smem} B exceeds {max_smem_bytes} B limit"
+            )
+
+
+def compile_cubin(
+    nvcc: str, source: Path, output: Path
+) -> tuple[str, dict[str, dict[str, int]]]:
+    proc = subprocess.run(
+        [
+            nvcc,
+            "-std=c++17",
+            "-O3",
+            "-arch=sm_80",
+            "-cubin",
+            "--ptxas-options=-v",
+            "-o",
+            str(output),
+            str(source),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+    return combined, parse_ptxas_v(combined)
+
+
+def manifest_for_digests(
+    digests_by_cubin: dict[str, str],
+    ptxas_stats: dict[str, dict[str, int]] | None = None,
+) -> dict[str, Any]:
+    kernels = []
+    for name, cubin, args, warps, shared, grid, constexprs in KERNEL_CONFIGS:
+        entry: dict[str, Any] = {
+            "name": name,
+            "entry_symbol": name,
+            "arguments": arguments(args),
+            "hidden_arguments": [],
+            "constexprs": dict(constexprs),
+            "num_warps": warps,
+            "num_stages": 1,
+            "shared_memory_bytes": shared,
+            "grid": grid,
+            "cubin": cubin,
+            "sha256": digests_by_cubin[cubin],
+        }
+        if ptxas_stats and name in ptxas_stats:
+            entry["ptxas"] = dict(ptxas_stats[name])
+        kernels.append(entry)
+    manifest: dict[str, Any] = {
+        "format": "sm80-cuda-kernels/v1",
+        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "kernels": kernels,
+    }
+    if ptxas_stats:
+        manifest["ptxas"] = {k: dict(v) for k, v in sorted(ptxas_stats.items())}
+    return manifest
+
+
+def build_inkling_ops_cuda(
+    out: Path,
+    nvcc: str | None = None,
+    *,
+    check_spills: bool = True,
+) -> dict[str, Any]:
+    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
+    if nvcc is None:
+        raise RuntimeError(
+            "nvcc is required for inkling_ops_cuda (serving image: /usr/local/cuda/bin/nvcc)"
+        )
+    out.mkdir(parents=True, exist_ok=True)
+    ops_cubin = out / OPS_CUBIN_NAME
+    topk_cubin = out / TOPK_CUBIN_NAME
+
+    _, ops_stats = compile_cubin(nvcc, OPS_SOURCE_FILE, ops_cubin)
+    _, topk_stats = compile_cubin(nvcc, TOPK_SOURCE_FILE, topk_cubin)
+
+    ptxas_stats = {**ops_stats, **topk_stats}
+    if check_spills and ptxas_stats:
+        verify_ptxas_stats(ptxas_stats)
+
+    digests = {
+        OPS_CUBIN_NAME: hashlib.sha256(ops_cubin.read_bytes()).hexdigest(),
+        TOPK_CUBIN_NAME: hashlib.sha256(topk_cubin.read_bytes()).hexdigest(),
+    }
+    manifest = manifest_for_digests(digests, ptxas_stats or None)
+    (out / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return manifest
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--nvcc", type=str, default=None)
+    parser.add_argument("--no-check-spills", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    manifest = build_inkling_ops_cuda(
+        args.out,
+        nvcc=args.nvcc,
+        check_spills=not args.no_check_spills,
+    )
+    print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

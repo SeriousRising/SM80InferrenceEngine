@@ -1,0 +1,1142 @@
+"""CPU unit tests & g++-compiled host parity tests for Unit I6 (Inkling-2 & DSpark SM80 CUDA kernels).
+
+Compiles the ACTUAL CUDA source files:
+  - kernels/inkling_ops_cuda/inkling_ops.cu
+  - kernels/inkling_ops_cuda/lm_topk_softcap.cu
+directly with `g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread` against a minimal
+CUDA runtime / warp-shuffle / CTA-barrier host simulator, then verifies numerical
+parity of EVERY single kernel against tools/reference_inkling2.py.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+from tools import inkling_ops_cuda, reference_inkling2 as ref, test_inkling_ops_cuda
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# ---------------------------------------------------------------------------
+# Mock CUDA headers & C++17 host CTA/warp simulator (compiled into shared lib)
+# ---------------------------------------------------------------------------
+
+MOCK_CUDA_RUNTIME_H = r"""
+#pragma once
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <pthread.h>
+#include <thread>
+#include <vector>
+
+#ifndef __global__
+#define __global__
+#endif
+#ifndef __device__
+#define __device__
+#endif
+#ifndef __forceinline__
+#define __forceinline__ inline
+#endif
+#ifndef __launch_bounds__
+#define __launch_bounds__(x)
+#endif
+#ifndef __shared__
+#define __shared__ static
+#endif
+
+struct dim3 {
+  unsigned int x, y, z;
+  constexpr dim3(unsigned int x_ = 1, unsigned int y_ = 1, unsigned int z_ = 1)
+      : x(x_), y(y_), z(z_) {}
+};
+
+inline thread_local dim3 threadIdx{0, 0, 0};
+inline thread_local dim3 blockIdx{0, 0, 0};
+inline thread_local dim3 blockDim{1, 1, 1};
+inline thread_local dim3 gridDim{1, 1, 1};
+
+struct CudaSimState {
+  static constexpr int MAX_THREADS = 256;
+  static constexpr int MAX_WARPS = MAX_THREADS / 32;
+
+  pthread_barrier_t cta_barrier;
+  pthread_barrier_t start_barrier;
+  pthread_barrier_t done_barrier;
+  pthread_barrier_t warp_barriers[MAX_WARPS];
+  uint64_t warp_shfl[MAX_WARPS][32];
+
+  std::function<void()> current_fn;
+  dim3 cur_grid{1, 1, 1};
+  dim3 cur_block{MAX_THREADS, 1, 1};
+  bool stop = false;
+  bool initialized = false;
+  std::vector<std::thread> workers;
+
+  void init() {
+    if (initialized) return;
+    initialized = true;
+    pthread_barrier_init(&cta_barrier, nullptr, MAX_THREADS);
+    pthread_barrier_init(&start_barrier, nullptr, MAX_THREADS + 1);
+    pthread_barrier_init(&done_barrier, nullptr, MAX_THREADS + 1);
+    for (int w = 0; w < MAX_WARPS; ++w) {
+      pthread_barrier_init(&warp_barriers[w], nullptr, 32);
+    }
+    workers.reserve(MAX_THREADS);
+    for (int t = 0; t < MAX_THREADS; ++t) {
+      workers.emplace_back([this, t]() {
+        for (;;) {
+          pthread_barrier_wait(&start_barrier);
+          if (stop) break;
+          blockDim = cur_block;
+          gridDim = cur_grid;
+          threadIdx = dim3(static_cast<unsigned int>(t), 0, 0);
+          for (unsigned int bz = 0; bz < cur_grid.z; ++bz) {
+            for (unsigned int by = 0; by < cur_grid.y; ++by) {
+              for (unsigned int bx = 0; bx < cur_grid.x; ++bx) {
+                blockIdx = dim3(bx, by, bz);
+                current_fn();
+                pthread_barrier_wait(&cta_barrier);
+              }
+            }
+          }
+          pthread_barrier_wait(&done_barrier);
+        }
+      });
+    }
+  }
+
+  ~CudaSimState() {
+    if (!initialized) return;
+    stop = true;
+    pthread_barrier_wait(&start_barrier);
+    for (auto& w : workers) w.join();
+    pthread_barrier_destroy(&cta_barrier);
+    pthread_barrier_destroy(&start_barrier);
+    pthread_barrier_destroy(&done_barrier);
+    for (int w = 0; w < MAX_WARPS; ++w) {
+      pthread_barrier_destroy(&warp_barriers[w]);
+    }
+  }
+
+  void run_parallel(dim3 grid, std::function<void()> fn) {
+    init();
+    cur_grid = grid;
+    cur_block = dim3(MAX_THREADS, 1, 1);
+    current_fn = std::move(fn);
+    pthread_barrier_wait(&start_barrier);
+    pthread_barrier_wait(&done_barrier);
+  }
+
+  void run_serial(dim3 grid, std::function<void()> fn) {
+    blockDim = dim3(MAX_THREADS, 1, 1);
+    gridDim = grid;
+    for (unsigned int bz = 0; bz < grid.z; ++bz) {
+      for (unsigned int by = 0; by < grid.y; ++by) {
+        for (unsigned int bx = 0; bx < grid.x; ++bx) {
+          blockIdx = dim3(bx, by, bz);
+          for (unsigned int tx = 0; tx < MAX_THREADS; ++tx) {
+            threadIdx = dim3(tx, 0, 0);
+            fn();
+          }
+        }
+      }
+    }
+  }
+};
+
+inline CudaSimState& sim_state() {
+  static CudaSimState s;
+  return s;
+}
+
+inline void __syncthreads() {
+  pthread_barrier_wait(&sim_state().cta_barrier);
+}
+
+template <typename T>
+inline T __shfl_xor_sync(uint32_t /*mask*/, T val, int lane_mask) {
+  auto& st = sim_state();
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane_id = tid & 31;
+  uint64_t bits = 0;
+  std::memcpy(&bits, &val, sizeof(T));
+  st.warp_shfl[warp_id][lane_id] = bits;
+  pthread_barrier_wait(&st.warp_barriers[warp_id]);
+  const uint64_t other = st.warp_shfl[warp_id][lane_id ^ lane_mask];
+  pthread_barrier_wait(&st.warp_barriers[warp_id]);
+  T out{};
+  std::memcpy(&out, &other, sizeof(T));
+  return out;
+}
+
+inline uint32_t __float_as_uint(float v) {
+  uint32_t u = 0;
+  std::memcpy(&u, &v, sizeof(u));
+  return u;
+}
+
+inline float __uint_as_float(uint32_t u) {
+  float v = 0.0f;
+  std::memcpy(&v, &u, sizeof(v));
+  return v;
+}
+
+inline float rsqrtf(float x) {
+  return 1.0f / std::sqrt(x);
+}
+"""
+
+MOCK_CUDA_BF16_H = r"""
+#pragma once
+#include <cstdint>
+#include <cstring>
+
+struct __nv_bfloat16 {
+  uint16_t raw;
+};
+
+inline float __bfloat162float(__nv_bfloat16 x) {
+  const uint32_t u = static_cast<uint32_t>(x.raw) << 16;
+  float f = 0.0f;
+  std::memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+inline __nv_bfloat16 __float2bfloat16_rn(float v) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  const uint32_t abs_bits = bits & 0x7FFFFFFFu;
+  if (abs_bits > 0x7F800000u) {
+    return __nv_bfloat16{0x7FC0u};
+  }
+  if (abs_bits == 0x7F800000u) {
+    return __nv_bfloat16{static_cast<uint16_t>(bits >> 16)};
+  }
+  const uint32_t lsb = (bits >> 16) & 1u;
+  const uint32_t rounded = bits + 0x7FFFu + lsb;
+  return __nv_bfloat16{static_cast<uint16_t>(rounded >> 16)};
+}
+"""
+
+HOST_DISPATCH_CPP = r"""
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+extern "C" {
+void attn_residual_cuda(const float*, const float*, const float*, float*,
+                        int32_t, int32_t, int32_t, int32_t, int32_t);
+void dual_rmsnorm_concat_bf16_cuda(const float*, const float*, __nv_bfloat16*,
+                                   int32_t, int32_t, float);
+void message_gate_apply_cuda(const float*, const float*, const float*, const float*,
+                             float*, int32_t, int32_t);
+void message_gate_fused_cuda(const float*, const float*, const __nv_bfloat16*,
+                             const __nv_bfloat16*, const __nv_bfloat16*, float*,
+                             int32_t, int32_t, int32_t, float);
+void rmsnorm_f32_to_bf16_cuda(const float*, const __nv_bfloat16*, __nv_bfloat16*,
+                              int32_t, int32_t, float);
+void rmsnorm_bf16_to_bf16_cuda(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
+                               int32_t, int32_t, float);
+void bf16_to_f32_cuda(const __nv_bfloat16*, float*, int32_t);
+void residual_add_f32_to_bf16_cuda(const float*, const float*, __nv_bfloat16*, int32_t);
+void static_sconv4_cuda(const __nv_bfloat16*, const __nv_bfloat16*, float*, float*,
+                        __nv_bfloat16*, const int32_t*, const int32_t*,
+                        int32_t, int32_t, int32_t, int32_t);
+void dynamic_sconv4_cuda(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
+                         float*, float*, __nv_bfloat16*, const int32_t*, const int32_t*,
+                         int32_t, int32_t, int32_t, int32_t, int32_t);
+void sconv4_commit_cuda(const float*, float*, const int32_t*, const int32_t*,
+                        int32_t, int32_t, int32_t);
+void dflare_mix_norm_cuda(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
+                          __nv_bfloat16*, int32_t, int32_t, int32_t, float);
+void fused_add_rmsnorm_bf16_cuda(const __nv_bfloat16*, const __nv_bfloat16*,
+                                 const __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*,
+                                 int32_t, int32_t, int32_t, float);
+void silu_mul_bf16_cuda(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, int32_t);
+void dspark_markov_rnn_step_cuda(const __nv_bfloat16*, const __nv_bfloat16*,
+                                 __nv_bfloat16*, __nv_bfloat16*, int32_t, int32_t);
+void dspark_add_bias_softcap_bf16_cuda(const __nv_bfloat16*, const __nv_bfloat16*,
+                                       __nv_bfloat16*, int32_t, int32_t, int32_t, float);
+void lm_topk_softcap_f32_split_cuda(const float*, uint64_t*, int32_t*,
+                                    int32_t, int32_t, float);
+void lm_topk_softcap_f32_merge_cuda(const uint64_t*, const int32_t*, float*, int32_t*,
+                                    int32_t*, const int32_t*, int32_t, int32_t, int32_t);
+void lm_topk_softcap_bf16_split_cuda(const uint16_t*, uint64_t*, int32_t*,
+                                     int32_t, int32_t, float);
+void lm_topk_softcap_bf16_merge_cuda(const uint64_t*, const int32_t*, float*, int32_t*,
+                                     int32_t*, const int32_t*, int32_t, int32_t, int32_t);
+
+static inline unsigned int cdiv_u(int32_t a, int32_t b) {
+  return static_cast<unsigned int>((a + b - 1) / b);
+}
+
+void run_attn_residual(const float* blocks, const float* partial, const float* queries,
+                       float* out, int32_t M, int32_t H, int32_t nb, int32_t nq, int32_t nv) {
+  sim_state().run_parallel(dim3(static_cast<unsigned int>(M), 1, 1), [=]() {
+    attn_residual_cuda(blocks, partial, queries, out, M, H, nb, nq, nv);
+  });
+}
+
+void run_dual_rmsnorm_concat(const float* h, const float* m, uint16_t* out,
+                             int32_t M, int32_t H, float eps) {
+  sim_state().run_parallel(dim3(static_cast<unsigned int>(M), 1, 1), [=]() {
+    dual_rmsnorm_concat_bf16_cuda(h, m, reinterpret_cast<__nv_bfloat16*>(out), M, H, eps);
+  });
+}
+
+void run_message_gate_apply(const float* h, const float* m, const float* fp, const float* gp,
+                            float* out, int32_t M, int32_t H) {
+  sim_state().run_serial(dim3(static_cast<unsigned int>(M), cdiv_u(H, 256), 1), [=]() {
+    message_gate_apply_cuda(h, m, fp, gp, out, M, H);
+  });
+}
+
+void run_message_gate_fused(const float* h, const float* m, const uint16_t* dw,
+                            const uint16_t* fw, const uint16_t* gw, float* out,
+                            int32_t M, int32_t H, int32_t rank, float eps) {
+  sim_state().run_parallel(dim3(static_cast<unsigned int>(M), 1, 1), [=]() {
+    message_gate_fused_cuda(h, m,
+                            reinterpret_cast<const __nv_bfloat16*>(dw),
+                            reinterpret_cast<const __nv_bfloat16*>(fw),
+                            reinterpret_cast<const __nv_bfloat16*>(gw),
+                            out, M, H, rank, eps);
+  });
+}
+
+void run_rmsnorm_f32_to_bf16(const float* x, const uint16_t* w, uint16_t* out,
+                             int32_t M, int32_t H, float eps) {
+  sim_state().run_parallel(dim3(static_cast<unsigned int>(M), 1, 1), [=]() {
+    rmsnorm_f32_to_bf16_cuda(x, reinterpret_cast<const __nv_bfloat16*>(w),
+                             reinterpret_cast<__nv_bfloat16*>(out), M, H, eps);
+  });
+}
+
+void run_rmsnorm_bf16_to_bf16(const uint16_t* x, const uint16_t* w, uint16_t* out,
+                              int32_t M, int32_t H, float eps) {
+  sim_state().run_parallel(dim3(static_cast<unsigned int>(M), 1, 1), [=]() {
+    rmsnorm_bf16_to_bf16_cuda(reinterpret_cast<const __nv_bfloat16*>(x),
+                              reinterpret_cast<const __nv_bfloat16*>(w),
+                              reinterpret_cast<__nv_bfloat16*>(out), M, H, eps);
+  });
+}
+
+void run_bf16_to_f32(const uint16_t* x, float* out, int32_t N) {
+  sim_state().run_serial(dim3(cdiv_u(N, 256), 1, 1), [=]() {
+    bf16_to_f32_cuda(reinterpret_cast<const __nv_bfloat16*>(x), out, N);
+  });
+}
+
+void run_residual_add_f32_to_bf16(const float* a, const float* b, uint16_t* out, int32_t N) {
+  sim_state().run_serial(dim3(cdiv_u(N, 256), 1, 1), [=]() {
+    residual_add_f32_to_bf16_cuda(a, b, reinterpret_cast<__nv_bfloat16*>(out), N);
+  });
+}
+
+void run_static_sconv4(const uint16_t* x, const uint16_t* w, float* st, float* win,
+                       uint16_t* out, const int32_t* slots, const int32_t* starts,
+                       int32_t B, int32_t C, int32_t win_stride, int32_t rec) {
+  sim_state().run_serial(dim3(static_cast<unsigned int>(B), cdiv_u(C, 256), 1), [=]() {
+    static_sconv4_cuda(reinterpret_cast<const __nv_bfloat16*>(x),
+                       reinterpret_cast<const __nv_bfloat16*>(w),
+                       st, win, reinterpret_cast<__nv_bfloat16*>(out),
+                       slots, starts, B, C, win_stride, rec);
+  });
+}
+
+void run_dynamic_sconv4(const uint16_t* x, const uint16_t* sw, const uint16_t* dyn,
+                        float* st, float* win, uint16_t* out, const int32_t* slots,
+                        const int32_t* starts, int32_t B, int32_t C, int32_t hd,
+                        int32_t win_stride, int32_t rec) {
+  sim_state().run_serial(dim3(static_cast<unsigned int>(B), cdiv_u(C, 256), 1), [=]() {
+    dynamic_sconv4_cuda(reinterpret_cast<const __nv_bfloat16*>(x),
+                        reinterpret_cast<const __nv_bfloat16*>(sw),
+                        reinterpret_cast<const __nv_bfloat16*>(dyn),
+                        st, win, reinterpret_cast<__nv_bfloat16*>(out),
+                        slots, starts, B, C, hd, win_stride, rec);
+  });
+}
+
+void run_sconv4_commit(const float* win, float* st, const int32_t* slots,
+                       const int32_t* acc, int32_t B, int32_t C, int32_t win_stride) {
+  sim_state().run_serial(dim3(static_cast<unsigned int>(B), cdiv_u(C, 256), 1), [=]() {
+    sconv4_commit_cuda(win, st, slots, acc, B, C, win_stride);
+  });
+}
+
+void run_dflare_mix_norm(const uint16_t* taps, const uint16_t* fw, const uint16_t* nw,
+                         uint16_t* out, int32_t M, int32_t H, int32_t row_idx, float eps) {
+  sim_state().run_parallel(dim3(static_cast<unsigned int>(M), 1, 1), [=]() {
+    dflare_mix_norm_cuda(reinterpret_cast<const __nv_bfloat16*>(taps),
+                         reinterpret_cast<const __nv_bfloat16*>(fw),
+                         reinterpret_cast<const __nv_bfloat16*>(nw),
+                         reinterpret_cast<__nv_bfloat16*>(out), M, H, row_idx, eps);
+  });
+}
+
+void run_fused_add_rmsnorm(const uint16_t* x, const uint16_t* res, const uint16_t* w,
+                           uint16_t* res_out, uint16_t* norm_out,
+                           int32_t M, int32_t H, int32_t has_res, float eps) {
+  sim_state().run_parallel(dim3(static_cast<unsigned int>(M), 1, 1), [=]() {
+    fused_add_rmsnorm_bf16_cuda(reinterpret_cast<const __nv_bfloat16*>(x),
+                                reinterpret_cast<const __nv_bfloat16*>(res),
+                                reinterpret_cast<const __nv_bfloat16*>(w),
+                                reinterpret_cast<__nv_bfloat16*>(res_out),
+                                reinterpret_cast<__nv_bfloat16*>(norm_out),
+                                M, H, has_res, eps);
+  });
+}
+
+void run_silu_mul_bf16(const uint16_t* g, const uint16_t* u, uint16_t* out, int32_t N) {
+  sim_state().run_serial(dim3(cdiv_u(N, 256), 1, 1), [=]() {
+    silu_mul_bf16_cuda(reinterpret_cast<const __nv_bfloat16*>(g),
+                       reinterpret_cast<const __nv_bfloat16*>(u),
+                       reinterpret_cast<__nv_bfloat16*>(out), N);
+  });
+}
+
+void run_markov_rnn_step(const uint16_t* st_in, const uint16_t* raw, uint16_t* st_out,
+                         uint16_t* lat_out, int32_t B, int32_t rank) {
+  sim_state().run_serial(dim3(static_cast<unsigned int>(B), cdiv_u(rank, 256), 1), [=]() {
+    dspark_markov_rnn_step_cuda(reinterpret_cast<const __nv_bfloat16*>(st_in),
+                                reinterpret_cast<const __nv_bfloat16*>(raw),
+                                reinterpret_cast<__nv_bfloat16*>(st_out),
+                                reinterpret_cast<__nv_bfloat16*>(lat_out), B, rank);
+  });
+}
+
+void run_dspark_add_bias_softcap(const uint16_t* base, const uint16_t* bias, uint16_t* out,
+                                 int32_t B, int32_t V_stride, int32_t V_active, float cap) {
+  sim_state().run_serial(dim3(static_cast<unsigned int>(B), cdiv_u(V_active, 256), 1), [=]() {
+    dspark_add_bias_softcap_bf16_cuda(reinterpret_cast<const __nv_bfloat16*>(base),
+                                      reinterpret_cast<const __nv_bfloat16*>(bias),
+                                      reinterpret_cast<__nv_bfloat16*>(out),
+                                      B, V_stride, V_active, cap);
+  });
+}
+
+void run_topk_f32(const float* logits, uint64_t* part_keys, int32_t* part_nan,
+                  float* out_logits, int32_t* out_ids, int32_t* out_argmax,
+                  const int32_t* map_ptr, int32_t M, int32_t splits,
+                  int32_t V_stride, int32_t V_active, float cap, int32_t mapped) {
+  sim_state().run_parallel(
+      dim3(static_cast<unsigned int>(splits), static_cast<unsigned int>(M), 1), [=]() {
+        lm_topk_softcap_f32_split_cuda(logits, part_keys, part_nan, V_stride, V_active, cap);
+      });
+  sim_state().run_parallel(dim3(static_cast<unsigned int>(M), 1, 1), [=]() {
+    lm_topk_softcap_f32_merge_cuda(part_keys, part_nan, out_logits, out_ids, out_argmax,
+                                   map_ptr, splits, V_active, mapped);
+  });
+}
+
+void run_topk_bf16(const uint16_t* logits, uint64_t* part_keys, int32_t* part_nan,
+                   float* out_logits, int32_t* out_ids, int32_t* out_argmax,
+                   const int32_t* map_ptr, int32_t M, int32_t splits,
+                   int32_t V_stride, int32_t V_active, float cap, int32_t mapped) {
+  sim_state().run_parallel(
+      dim3(static_cast<unsigned int>(splits), static_cast<unsigned int>(M), 1), [=]() {
+        lm_topk_softcap_bf16_split_cuda(logits, part_keys, part_nan, V_stride, V_active, cap);
+      });
+  sim_state().run_parallel(dim3(static_cast<unsigned int>(M), 1, 1), [=]() {
+    lm_topk_softcap_bf16_merge_cuda(part_keys, part_nan, out_logits, out_ids, out_argmax,
+                                    map_ptr, splits, V_active, mapped);
+  });
+}
+
+} // extern "C"
+"""
+
+
+def _f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    rounded = ref.bf16_round(arr).astype(np.float32)
+    return np.ascontiguousarray((rounded.view(np.uint32) >> np.uint32(16)).astype(np.uint16))
+
+
+def _bf16_u16_to_f32(arr: np.ndarray) -> np.ndarray:
+    return ref.bf16_to_float32(arr)
+
+
+def _ptr(arr: np.ndarray | None) -> ctypes.c_void_p:
+    if arr is None:
+        return ctypes.c_void_p(0)
+    return ctypes.c_void_p(arr.ctypes.data)
+
+
+def _sample_ptxas_for_cubin(cubin_name: str) -> str:
+    lines = ["ptxas info    : 0 bytes gmem"]
+    for name, cubin, _, _, _, _, _ in inkling_ops_cuda.KERNEL_CONFIGS:
+        if cubin != cubin_name:
+            continue
+        smem = 16932 if name == "message_gate_fused_cuda" else (612 if name == "attn_residual_cuda" else 108)
+        lines.extend(
+            [
+                f"ptxas info    : Compiling entry function '{name}' for 'sm_80'",
+                f"ptxas info    : Function properties for {name}",
+                "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads",
+                f"ptxas info    : Used 32 registers, {smem} bytes smem, 392 bytes cmem[0]",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _validate_rust_grid_syntax(grid: str) -> None:
+    """Validate grid string matches runtime/src/executor/grid.rs grammar."""
+    assert grid.startswith("(") and grid.endswith(")"), f"bad grid parens: {grid}"
+    # Strip balanced cdiv(...) calls and check only M, B, N, digits, '*', ',', spaces remain.
+    inner = grid[1:-1]
+    tokens = re.findall(r"[A-Za-z_]+|\d+|[^\s]", inner)
+    for tok in tokens:
+        if tok in ("cdiv", "M", "B", "N", "(", ")", ",", "*"):
+            continue
+        assert tok.isdigit() and int(tok) > 0, f"invalid grid token {tok!r} in {grid}"
+
+
+class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
+    def test_build_manifest_schema_sha256_and_grid_grammar(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ops_ptxas = _sample_ptxas_for_cubin(inkling_ops_cuda.OPS_CUBIN_NAME)
+            topk_ptxas = _sample_ptxas_for_cubin(inkling_ops_cuda.TOPK_CUBIN_NAME)
+            (tmp_path / "ops.ptxas").write_text(ops_ptxas, encoding="utf-8")
+            (tmp_path / "topk.ptxas").write_text(topk_ptxas, encoding="utf-8")
+
+            fake_nvcc = tmp_path / "fake_nvcc.sh"
+            fake_nvcc.write_text(
+                "#!/bin/sh\n"
+                "out=''\n"
+                "src=''\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
+                "  src=\"$1\"; shift\n"
+                "done\n"
+                "case \"$src\" in\n"
+                "  *inkling_ops.cu)\n"
+                "    printf 'FAKE_SM80_CUBIN_INKLING_OPS' > \"$out\"\n"
+                f"    cat '{tmp_path / 'ops.ptxas'}' >&2\n"
+                "    ;;\n"
+                "  *lm_topk_softcap.cu)\n"
+                "    printf 'FAKE_SM80_CUBIN_LM_TOPK_SOFTCAP' > \"$out\"\n"
+                f"    cat '{tmp_path / 'topk.ptxas'}' >&2\n"
+                "    ;;\n"
+                "  *) exit 2 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_nvcc.chmod(fake_nvcc.stat().st_mode | stat.S_IEXEC)
+
+            out_dir = tmp_path / "inkling_ops_cuda"
+            manifest = inkling_ops_cuda.build_inkling_ops_cuda(out_dir, nvcc=str(fake_nvcc))
+
+            self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
+            self.assertEqual(
+                manifest["target"],
+                {"backend": "cuda", "architecture": 80, "warp_size": 32},
+            )
+            ops_sha = hashlib.sha256((out_dir / inkling_ops_cuda.OPS_CUBIN_NAME).read_bytes()).hexdigest()
+            topk_sha = hashlib.sha256((out_dir / inkling_ops_cuda.TOPK_CUBIN_NAME).read_bytes()).hexdigest()
+            self.assertNotEqual(ops_sha, topk_sha)
+
+            self.assertEqual(len(manifest["kernels"]), 20)
+            seen_names = set()
+            for kernel in manifest["kernels"]:
+                name = kernel["name"]
+                self.assertNotIn(name, seen_names)
+                seen_names.add(name)
+                self.assertEqual(kernel["entry_symbol"], name)
+                self.assertEqual(kernel["hidden_arguments"], [])
+                self.assertEqual(kernel["num_warps"], 8)
+                self.assertEqual(kernel["shared_memory_bytes"], 0)
+                expected_sha = (
+                    ops_sha if kernel["cubin"] == inkling_ops_cuda.OPS_CUBIN_NAME else topk_sha
+                )
+                self.assertEqual(kernel["sha256"], expected_sha)
+                _validate_rust_grid_syntax(kernel["grid"])
+                self.assertEqual(kernel["ptxas"]["stack_frame_bytes"], 0)
+                self.assertEqual(kernel["ptxas"]["spill_stores_bytes"], 0)
+                self.assertEqual(kernel["ptxas"]["spill_loads_bytes"], 0)
+                self.assertLessEqual(kernel["ptxas"]["smem_bytes"], 48 * 1024)
+                for k, v in kernel["constexprs"].items():
+                    self.assertIsInstance(k, str)
+                    self.assertIsInstance(v, int)
+                    self.assertGreaterEqual(v, 0)
+
+            saved = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved, manifest)
+
+            # Verify every manifest kernel symbol exists as `extern "C" __global__ void ... <name>(` in its .cu file.
+            ops_src = inkling_ops_cuda.OPS_SOURCE_FILE.read_text(encoding="utf-8")
+            topk_src = inkling_ops_cuda.TOPK_SOURCE_FILE.read_text(encoding="utf-8")
+            for name, cubin, args, *_ in inkling_ops_cuda.KERNEL_CONFIGS:
+                src = ops_src if cubin == inkling_ops_cuda.OPS_CUBIN_NAME else topk_src
+                m = re.search(rf'extern\s+"C"\s+__global__\s+void\b[^{{]*\b{re.escape(name)}\s*\(([^)]*)\)', src)
+                self.assertIsNotNone(m, f"missing kernel definition for {name} in {cubin}")
+                param_list = [p.strip() for p in m.group(1).split(",") if p.strip()]
+                self.assertEqual(
+                    len(param_list),
+                    len(args),
+                    f"argument count mismatch for {name}: cu={len(param_list)} vs manifest={len(args)}",
+                )
+
+    def test_ptxas_verifier_rejects_spills_smem_and_missing(self) -> None:
+        combined = _sample_ptxas_for_cubin(inkling_ops_cuda.OPS_CUBIN_NAME) + _sample_ptxas_for_cubin(
+            inkling_ops_cuda.TOPK_CUBIN_NAME
+        )
+        parsed = inkling_ops_cuda.parse_ptxas_v(combined)
+        inkling_ops_cuda.verify_ptxas_stats(parsed, require_all_kernels=True)
+
+        spilled = combined.replace(
+            "0 bytes spill stores, 0 bytes spill loads",
+            "8 bytes spill stores, 8 bytes spill loads",
+            1,
+        )
+        with self.assertRaisesRegex(RuntimeError, "non-zero register spills"):
+            inkling_ops_cuda.verify_ptxas_stats(inkling_ops_cuda.parse_ptxas_v(spilled))
+
+        oversized = combined.replace("16932 bytes smem", "65536 bytes smem", 1)
+        with self.assertRaisesRegex(RuntimeError, "static shared memory"):
+            inkling_ops_cuda.verify_ptxas_stats(inkling_ops_cuda.parse_ptxas_v(oversized))
+
+        subset = dict(parsed)
+        subset.pop("attn_residual_cuda")
+        with self.assertRaisesRegex(RuntimeError, "missing ptxas -v stats"):
+            inkling_ops_cuda.verify_ptxas_stats(subset, require_all_kernels=True)
+
+    def test_test_inkling_ops_cuda_default_dry_run_writes_no_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "test_inkling_ops_cuda.py")],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["mode"], "dry-run")
+            self.assertEqual(len(payload["kernels"]), 20)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self) -> None:
+        class FakeLib:
+            def cuModuleLoadData(self, _mod_ptr, _buf):
+                return 0
+
+            def cuModuleGetFunction(self, _fn_ptr, _mod, _sym):
+                return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pack_dir = Path(tmp)
+            ops_bytes = b"FAKE_OPS"
+            topk_bytes = b"FAKE_TOPK"
+            (pack_dir / inkling_ops_cuda.OPS_CUBIN_NAME).write_bytes(ops_bytes)
+            (pack_dir / inkling_ops_cuda.TOPK_CUBIN_NAME).write_bytes(topk_bytes)
+            manifest = inkling_ops_cuda.manifest_for_digests(
+                {
+                    inkling_ops_cuda.OPS_CUBIN_NAME: hashlib.sha256(ops_bytes).hexdigest(),
+                    inkling_ops_cuda.TOPK_CUBIN_NAME: hashlib.sha256(topk_bytes).hexdigest(),
+                }
+            )
+            manifest["kernels"][3]["sha256"] = "0" * 64
+            (pack_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            driver = test_inkling_ops_cuda.Driver.__new__(test_inkling_ops_cuda.Driver)
+            driver.lib = FakeLib()
+            driver._modules = []
+            with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+                driver.load_pack(pack_dir)
+
+
+class InklingOpsCudaHostParityTest(unittest.TestCase):
+    """Compile the actual .cu files with g++ and test EVERY kernel against reference_inkling2.py."""
+
+    _tmp_ctx: tempfile.TemporaryDirectory[str]
+    _lib: ctypes.CDLL
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp_ctx = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp_ctx.name)
+        inc = tmp / "mock_cuda"
+        inc.mkdir()
+        (inc / "cuda_runtime.h").write_text(MOCK_CUDA_RUNTIME_H, encoding="utf-8")
+        (inc / "cuda_bf16.h").write_text(MOCK_CUDA_BF16_H, encoding="utf-8")
+        dispatch_cpp = tmp / "dispatch.cpp"
+        dispatch_cpp.write_text(HOST_DISPATCH_CPP, encoding="utf-8")
+
+        ops_obj = tmp / "inkling_ops.o"
+        topk_obj = tmp / "lm_topk_softcap.o"
+        disp_obj = tmp / "dispatch.o"
+        so_path = tmp / "libinkling_ops_host.so"
+
+        common_flags = [
+            "g++",
+            "-std=c++17",
+            "-O2",
+            "-fPIC",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-unknown-pragmas",
+            f"-I{inc}",
+        ]
+        # Compile each .cu as its own C++17 translation unit (catches any syntax/warning/ABI issues).
+        subprocess.run(
+            [*common_flags, "-x", "c++", "-c", str(inkling_ops_cuda.OPS_SOURCE_FILE), "-o", str(ops_obj)],
+            check=True,
+        )
+        subprocess.run(
+            [*common_flags, "-x", "c++", "-c", str(inkling_ops_cuda.TOPK_SOURCE_FILE), "-o", str(topk_obj)],
+            check=True,
+        )
+        subprocess.run(
+            [*common_flags, "-c", str(dispatch_cpp), "-o", str(disp_obj)],
+            check=True,
+        )
+        subprocess.run(
+            ["g++", "-shared", "-pthread", str(ops_obj), str(topk_obj), str(disp_obj), "-o", str(so_path)],
+            check=True,
+        )
+        cls._lib = ctypes.CDLL(str(so_path))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp_ctx.cleanup()
+
+    def test_attn_residual_cuda_parity(self) -> None:
+        rng = np.random.default_rng(101)
+        fn = self._lib.run_attn_residual
+        fn.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ]
+        for m, h, nb, nq, nv in [
+            (1, 2304, 0, 1, 1),
+            (2, 2304, 1, 1, 1),
+            (3, 2304, 4, 3, 1),
+            (2, 2304, 2, 4, 1),
+            (2, 2304, 8, 3, 0),
+            (2, 300, 3, 4, 1),  # non-multiple of 256
+        ]:
+            blocks = rng.normal(0.0, 0.8, size=(nb, m, h)).astype(np.float32) if nb > 0 else None
+            partial = rng.normal(0.0, 0.8, size=(m, h)).astype(np.float32)
+            queries = rng.normal(0.0, 0.5, size=(nq, h)).astype(np.float32)
+            out = np.zeros((m, nq, h), dtype=np.float32)
+
+            fn(_ptr(blocks), _ptr(partial), _ptr(queries), _ptr(out), m, h, nb, nq, nv)
+
+            exp = ref._attention_residual(
+                [blocks[i] for i in range(nb)] if blocks is not None else [],
+                partial,
+                queries,
+                bool(nv),
+                1e-6,
+            )
+            max_err = float(np.max(np.abs(out - exp)))
+            self.assertLess(max_err, 5e-6, f"attn_residual failed for {(m, h, nb, nq, nv)}: {max_err}")
+
+    def test_message_gate_split_and_fused_parity(self) -> None:
+        rng = np.random.default_rng(102)
+        fn_cat = self._lib.run_dual_rmsnorm_concat
+        fn_cat.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_float,
+        ]
+        fn_app = self._lib.run_message_gate_apply
+        fn_app.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32,
+        ]
+        fn_fused = self._lib.run_message_gate_fused
+        fn_fused.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float,
+        ]
+
+        for m, h, rank in [(1, 2304, 64), (4, 2304, 64), (2, 512, 32)]:
+            hidden = rng.normal(0.0, 0.8, size=(m, h)).astype(np.float32)
+            message = rng.normal(0.0, 0.8, size=(m, h)).astype(np.float32)
+            down_w = ref.bf16_round(rng.normal(0.0, 0.05, size=(rank, 2 * h)).astype(np.float32))
+            forget_w = ref.bf16_round(rng.normal(0.0, 0.05, size=(h, rank)).astype(np.float32))
+            gain_w = ref.bf16_round(rng.normal(0.0, 0.05, size=(h, rank)).astype(np.float32))
+
+            exp = ref._message_gate(
+                hidden, message, ref.MessageGateWeights(down_w, forget_w, gain_w), 1e-6
+            )
+
+            # Split path
+            cat_u16 = np.zeros((m, 2 * h), dtype=np.uint16)
+            fn_cat(_ptr(hidden), _ptr(message), _ptr(cat_u16), m, h, 1e-6)
+            cat_f32 = _bf16_u16_to_f32(cat_u16)
+            gate = ref.linear_bf16(cat_f32, down_w).astype(np.float32)
+            forget_pre = np.ascontiguousarray(ref._matmul_f32(gate, forget_w.T))
+            gain_pre = np.ascontiguousarray(ref._matmul_f32(gate, gain_w.T))
+            out_split = np.zeros((m, h), dtype=np.float32)
+            fn_app(_ptr(hidden), _ptr(message), _ptr(forget_pre), _ptr(gain_pre), _ptr(out_split), m, h)
+
+            # Fused path
+            out_fused = np.zeros((m, h), dtype=np.float32)
+            dw_u16 = _f32_to_bf16_u16(down_w)
+            fw_u16 = _f32_to_bf16_u16(forget_w)
+            gw_u16 = _f32_to_bf16_u16(gain_w)
+            fn_fused(
+                _ptr(hidden), _ptr(message), _ptr(dw_u16), _ptr(fw_u16), _ptr(gw_u16),
+                _ptr(out_fused), m, h, rank, 1e-6,
+            )
+
+            self.assertLess(float(np.max(np.abs(out_split - exp))), 1e-5)
+            self.assertLess(float(np.max(np.abs(out_fused - exp))), 5e-4)
+
+    def test_rmsnorm_cast_and_residual_utils_parity(self) -> None:
+        rng = np.random.default_rng(103)
+        fn_n1 = self._lib.run_rmsnorm_f32_to_bf16
+        fn_n1.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_float]
+        fn_n2 = self._lib.run_rmsnorm_bf16_to_bf16
+        fn_n2.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_float]
+        fn_c = self._lib.run_bf16_to_f32
+        fn_c.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32]
+        fn_r = self._lib.run_residual_add_f32_to_bf16
+        fn_r.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32]
+
+        for m, h in [(3, 2304), (2, 3000)]:  # tests both fast H<=2304 path and general H>2304 fallback
+            x_f32 = rng.normal(0.0, 1.0, size=(m, h)).astype(np.float32)
+            b_f32 = rng.normal(0.0, 1.0, size=(m, h)).astype(np.float32)
+            w_f32 = ref.bf16_round(rng.normal(1.0, 0.2, size=(h,)).astype(np.float32))
+            x_u16 = _f32_to_bf16_u16(x_f32)
+            w_u16 = _f32_to_bf16_u16(w_f32)
+
+            out_n1 = np.zeros((m, h), dtype=np.uint16)
+            out_n2 = np.zeros((m, h), dtype=np.uint16)
+            out_f32 = np.zeros((m, h), dtype=np.float32)
+            out_res = np.zeros((m, h), dtype=np.uint16)
+
+            fn_n1(_ptr(x_f32), _ptr(w_u16), _ptr(out_n1), m, h, 1e-6)
+            fn_n2(_ptr(x_u16), _ptr(w_u16), _ptr(out_n2), m, h, 1e-6)
+            fn_c(_ptr(x_u16), _ptr(out_f32), m * h)
+            fn_r(_ptr(x_f32), _ptr(b_f32), _ptr(out_res), m * h)
+
+            exp_n1 = ref.bf16_round(ref.rms_norm(x_f32, w_f32, 1e-6))
+            exp_n2 = ref.bf16_round(ref.rms_norm(_bf16_u16_to_f32(x_u16), w_f32, 1e-6))
+            exp_res = ref.bf16_round(x_f32 + b_f32)
+
+            # Bit-exact or within 1 BF16 ULP from FP32 sum_sq reduction order
+            self.assertLessEqual(float(np.max(np.abs(_bf16_u16_to_f32(out_n1) - exp_n1))), 1e-2)
+            self.assertLessEqual(float(np.max(np.abs(_bf16_u16_to_f32(out_n2) - exp_n2))), 1e-2)
+            self.assertTrue(np.array_equal(out_f32, _bf16_u16_to_f32(x_u16)))
+            self.assertTrue(np.array_equal(_bf16_u16_to_f32(out_res), exp_res))
+
+    def test_static_and_dynamic_sconv4_and_speculative_rollback_parity(self) -> None:
+        rng = np.random.default_rng(104)
+        fn_st = self._lib.run_static_sconv4
+        fn_st.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ]
+        fn_dy = self._lib.run_dynamic_sconv4
+        fn_dy.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ]
+        fn_cm = self._lib.run_sconv4_commit
+        fn_cm.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ]
+
+        # Static sconv4: batched mixed lengths + speculative verify (len=8) + rollback for ALL accepted in 0..7
+        max_slots = 6
+        win_stride = 3 + 8
+        b = 4
+        c = 2304
+        slots = np.array([4, 0, 5, 2], dtype=np.int32)
+        seq_lens = [8, 8, 8, 8]
+        starts = np.zeros(b + 1, dtype=np.int32)
+        starts[1:] = np.cumsum(seq_lens)
+        total_m = int(starts[-1])
+
+        init_state = rng.normal(0.0, 0.5, size=(max_slots, 3, c)).astype(np.float32)
+        state = init_state.copy()
+        win = np.zeros((max_slots, win_stride, c), dtype=np.float32)
+        x_f32 = ref.bf16_round(rng.normal(0.0, 0.6, size=(total_m, c)).astype(np.float32))
+        w_f32 = ref.bf16_round(rng.normal(0.0, 0.3, size=(c, 4)).astype(np.float32))
+        x_u16 = _f32_to_bf16_u16(x_f32)
+        w_u16 = _f32_to_bf16_u16(w_f32)
+        out_u16 = np.zeros((total_m, c), dtype=np.uint16)
+
+        fn_st(_ptr(x_u16), _ptr(w_u16), _ptr(state), _ptr(win), _ptr(out_u16), _ptr(slots), _ptr(starts), b, c, win_stride, 1)
+
+        out_f32 = _bf16_u16_to_f32(out_u16)
+        for bi in range(b):
+            sl = int(slots[bi])
+            vc = ref.VisitCache(True, 1024, 4, c, c)
+            vc.conv_states[0] = init_state[sl].copy()
+            txn = ref.VisitTransaction(0, None, None)
+            exp_o = ref._static_short_conv(x_f32[starts[bi] : starts[bi + 1]], w_f32, 4, 0, vc, txn)
+            self.assertLessEqual(float(np.max(np.abs(out_f32[starts[bi] : starts[bi + 1]] - exp_o))), 1e-2)
+            self.assertTrue(np.array_equal(state[sl], vc.conv_states[0]))
+            self.assertTrue(np.array_equal(win[sl, :11], txn.conv_windows[0]))
+
+        # Test rollback for every accepted in 0..7 and verify next-token decode matches sequential decode!
+        for acc in range(8):
+            acc_arr = np.full(b, acc, dtype=np.int32)
+            fn_cm(_ptr(win), _ptr(state), _ptr(slots), _ptr(acc_arr), b, c, win_stride)
+            keep = acc + 1
+            for bi in range(b):
+                sl = int(slots[bi])
+                vc_seq = ref.VisitCache(True, 1024, 4, c, c)
+                vc_seq.conv_states[0] = init_state[sl].copy()
+                ref._static_short_conv(x_f32[starts[bi] : starts[bi] + keep], w_f32, 4, 0, vc_seq, None)
+                self.assertTrue(np.array_equal(state[sl], vc_seq.conv_states[0]))
+
+        # Dynamic sconv4: C=1024, head_dim=128, exact lag ordering + rollback
+        c_kv = 1024
+        hd = 128
+        num_kv = c_kv // hd
+        seq_lens_dy = [1, 3, 5, 8]
+        starts_dy = np.zeros(b + 1, dtype=np.int32)
+        starts_dy[1:] = np.cumsum(seq_lens_dy)
+        total_dy = int(starts_dy[-1])
+
+        init_dy = rng.normal(0.0, 0.5, size=(max_slots, 3, c_kv)).astype(np.float32)
+        state_dy = init_dy.copy()
+        win_dy = np.zeros((max_slots, win_stride, c_kv), dtype=np.float32)
+        x_dy = ref.bf16_round(rng.normal(0.0, 0.6, size=(total_dy, c_kv)).astype(np.float32))
+        sw_dy = ref.bf16_round(rng.normal(0.0, 0.3, size=(4, c_kv)).astype(np.float32))
+        dyn_in = ref.bf16_round(rng.normal(0.0, 0.5, size=(total_dy, 2304)).astype(np.float32))
+        wproj = ref.bf16_round(rng.normal(0.0, 0.05, size=(num_kv * 4, 2304)).astype(np.float32))
+        dyn_proj = ref.linear_bf16(dyn_in, wproj).reshape(total_dy, num_kv, 4)
+
+        x_dy_u16 = _f32_to_bf16_u16(x_dy)
+        sw_dy_u16 = _f32_to_bf16_u16(sw_dy)
+        dyn_u16 = _f32_to_bf16_u16(dyn_proj)
+        out_dy_u16 = np.zeros((total_dy, c_kv), dtype=np.uint16)
+
+        fn_dy(
+            _ptr(x_dy_u16), _ptr(sw_dy_u16), _ptr(dyn_u16), _ptr(state_dy), _ptr(win_dy),
+            _ptr(out_dy_u16), _ptr(slots), _ptr(starts_dy), b, c_kv, hd, win_stride, 1,
+        )
+        out_dy_f32 = _bf16_u16_to_f32(out_dy_u16)
+        for bi in range(b):
+            sl = int(slots[bi])
+            vc = ref.VisitCache(False, 0, 4, c_kv, 2304)
+            vc.conv_states[0] = init_dy[sl].copy()
+            txn = ref.VisitTransaction(0, None, None)
+            exp_o = ref._dynamic_short_conv(
+                x_dy[starts_dy[bi] : starts_dy[bi + 1]],
+                dyn_in[starts_dy[bi] : starts_dy[bi + 1]],
+                sw_dy, wproj, num_kv, 4, 0, vc, txn,
+            )
+            self.assertLessEqual(float(np.max(np.abs(out_dy_f32[starts_dy[bi] : starts_dy[bi + 1]] - exp_o))), 1e-2)
+            self.assertTrue(np.array_equal(state_dy[sl], vc.conv_states[0]))
+            # Verify lag ordering sensitivity: lag=0 must match t, lag=3 must match t-3
+            self.assertTrue(np.array_equal(win_dy[sl, : 3 + seq_lens_dy[bi]], txn.conv_windows[0]))
+
+    def test_dspark_helpers_parity(self) -> None:
+        rng = np.random.default_rng(105)
+
+        # 1. dflare_mix_norm_cuda
+        fn_df = self._lib.run_dflare_mix_norm
+        fn_df.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float,
+        ]
+        m, h = 4, 2304
+        taps = ref.bf16_round(rng.normal(0.0, 0.7, size=(m, 4, h)).astype(np.float32))
+        fuse_w = ref.bf16_round(rng.normal(0.0, 0.5, size=(4, 4)).astype(np.float32))
+        norm_w = ref.bf16_round(rng.normal(1.0, 0.2, size=(h,)).astype(np.float32))
+        taps_u16, fuse_u16, nw_u16 = _f32_to_bf16_u16(taps), _f32_to_bf16_u16(fuse_w), _f32_to_bf16_u16(norm_w)
+        for row_idx in range(4):
+            out_u16 = np.zeros((m, h), dtype=np.uint16)
+            fn_df(_ptr(taps_u16), _ptr(fuse_u16), _ptr(nw_u16), _ptr(out_u16), m, h, row_idx, 1e-6)
+            alpha = ref.bf16_round(ref.softmax_f32(fuse_w, axis=-1))[row_idx]
+            mixed = sum(taps[:, i, :] * alpha[i] for i in range(4))
+            exp = ref.bf16_round(ref.rms_norm(mixed, norm_w, 1e-6))
+            self.assertLessEqual(float(np.max(np.abs(_bf16_u16_to_f32(out_u16) - exp))), 1e-2)
+
+        # 2. fused_add_rmsnorm_bf16_cuda (both has_residual=0 and 1, including in-place res_out == res)
+        fn_far = self._lib.run_fused_add_rmsnorm
+        fn_far.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float,
+        ]
+        x = ref.bf16_round(rng.normal(0.0, 0.7, size=(m, h)).astype(np.float32))
+        r = ref.bf16_round(rng.normal(0.0, 0.7, size=(m, h)).astype(np.float32))
+        x_u16, r_u16 = _f32_to_bf16_u16(x), _f32_to_bf16_u16(r)
+        for has_res in (0, 1):
+            ro_u16 = np.zeros((m, h), dtype=np.uint16)
+            no_u16 = np.zeros((m, h), dtype=np.uint16)
+            fn_far(_ptr(x_u16), _ptr(r_u16 if has_res else None), _ptr(nw_u16), _ptr(ro_u16), _ptr(no_u16), m, h, has_res, 1e-6)
+            summed = x + r if has_res else x
+            self.assertTrue(np.array_equal(_bf16_u16_to_f32(ro_u16), ref.bf16_round(summed)))
+            self.assertLessEqual(
+                float(np.max(np.abs(_bf16_u16_to_f32(no_u16) - ref.bf16_round(ref.rms_norm(summed, norm_w, 1e-6))))),
+                1e-2,
+            )
+
+        # 3. silu_mul_bf16_cuda
+        fn_sm = self._lib.run_silu_mul_bf16
+        fn_sm.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32]
+        n_mlp = 2 * 9216
+        g = ref.bf16_round(rng.normal(0.0, 2.0, size=(n_mlp,)).astype(np.float32))
+        u = ref.bf16_round(rng.normal(0.0, 2.0, size=(n_mlp,)).astype(np.float32))
+        g_u16, u_u16 = _f32_to_bf16_u16(g), _f32_to_bf16_u16(u)
+        sm_out = np.zeros((n_mlp,), dtype=np.uint16)
+        fn_sm(_ptr(g_u16), _ptr(u_u16), _ptr(sm_out), n_mlp)
+        self.assertTrue(np.array_equal(_bf16_u16_to_f32(sm_out), ref.bf16_round(ref.silu_f32(g) * u)))
+
+        # 4. dspark_markov_rnn_step_cuda (7-step recurrence, bit-exact BF16 including in-place state update)
+        fn_mk = self._lib.run_markov_rnn_step
+        fn_mk.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32,
+        ]
+        b_mk, rank = 3, 256
+        st_ref = np.zeros((b_mk, rank), dtype=np.float32)
+        st_u16 = np.zeros((b_mk, rank), dtype=np.uint16)
+        lat_u16 = np.zeros((b_mk, rank), dtype=np.uint16)
+        for _step in range(7):
+            raw_f = ref.bf16_round(rng.normal(0.0, 1.5, size=(b_mk, 3 * rank)).astype(np.float32))
+            raw_u16 = _f32_to_bf16_u16(raw_f)
+            fn_mk(_ptr(st_u16), _ptr(raw_u16), _ptr(st_u16), _ptr(lat_u16), b_mk, rank)
+            st_ref, lat_ref = test_inkling_ops_cuda.reference_markov_rnn_step(st_ref, raw_f)
+            self.assertTrue(np.array_equal(_bf16_u16_to_f32(st_u16), st_ref))
+            self.assertTrue(np.array_equal(_bf16_u16_to_f32(lat_u16), lat_ref))
+
+        # 5. dspark_add_bias_softcap_bf16_cuda (full 201024 stride, 200058 active, untouched padding)
+        fn_sc = self._lib.run_dspark_add_bias_softcap
+        fn_sc.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float,
+        ]
+        v_stride, v_active = 201024, 200058
+        base = ref.bf16_round(rng.normal(0.0, 15.0, size=(2, v_stride)).astype(np.float32))
+        bias = ref.bf16_round(rng.normal(0.0, 5.0, size=(2, v_stride)).astype(np.float32))
+        base_u16, bias_u16 = _f32_to_bf16_u16(base), _f32_to_bf16_u16(bias)
+        sc_out = np.full((2, v_stride), 0xBEEF, dtype=np.uint16)
+        fn_sc(_ptr(base_u16), _ptr(bias_u16), _ptr(sc_out), 2, v_stride, v_active, 30.0)
+        exp_sum = ref.bf16_round(base[:, :v_active] + bias[:, :v_active])
+        exp_sc = ref.bf16_round(np.float32(30.0) * np.tanh(exp_sum / np.float32(30.0)))
+        self.assertTrue(np.array_equal(_bf16_u16_to_f32(sc_out[:, :v_active]), exp_sc))
+        # Padding columns must remain untouched.
+        self.assertTrue(np.all(sc_out[:, v_active:] == 0xBEEF))
+
+    def test_lm_topk_softcap_f32_and_bf16_parity(self) -> None:
+        rng = np.random.default_rng(106)
+        fn_f32 = self._lib.run_topk_f32
+        fn_f32.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_float, ctypes.c_int32,
+        ]
+        fn_bf16 = self._lib.run_topk_bf16
+        fn_bf16.argtypes = fn_f32.argtypes
+
+        def check_case(
+            is_bf16: bool,
+            raw: np.ndarray,
+            v_active: int,
+            splits: int,
+            cap: float,
+            mapped: int,
+            label: str,
+        ) -> None:
+            m, v_stride = raw.shape
+            part_keys = np.zeros(m * splits * 64, dtype=np.uint64)
+            part_nan = np.zeros(m * splits, dtype=np.int32)
+            out_logits = np.zeros((m, 64), dtype=np.float32)
+            out_ids = np.zeros((m, 64), dtype=np.int32)
+            out_argmax = np.zeros(m, dtype=np.int32)
+            id_map = (np.arange(v_active, dtype=np.int32) * 3 + 7).copy()
+
+            if is_bf16:
+                in_buf = _f32_to_bf16_u16(raw)
+                fn_bf16(
+                    _ptr(in_buf), _ptr(part_keys), _ptr(part_nan),
+                    _ptr(out_logits), _ptr(out_ids), _ptr(out_argmax), _ptr(id_map),
+                    m, splits, v_stride, v_active, cap, mapped,
+                )
+            else:
+                in_buf = np.ascontiguousarray(raw, dtype=np.float32)
+                fn_f32(
+                    _ptr(in_buf), _ptr(part_keys), _ptr(part_nan),
+                    _ptr(out_logits), _ptr(out_ids), _ptr(out_argmax), _ptr(id_map),
+                    m, splits, v_stride, v_active, cap, mapped,
+                )
+
+            for r in range(m):
+                exp_vals, exp_ids, exp_am = test_inkling_ops_cuda.reference_softcap_topk_row(
+                    raw[r], v_active=v_active, cap=cap, bf16_mode=is_bf16
+                )
+                if math.isnan(exp_vals[0]):
+                    self.assertTrue(math.isnan(float(out_logits[r, 0])), f"{label} row {r}: expected NaN")
+                    self.assertEqual(int(out_ids[r, 0]), exp_ids[0], f"{label} row {r}: nan id")
+                    exp_mapped = int(id_map[exp_am]) if mapped else exp_am
+                    self.assertEqual(int(out_argmax[r]), exp_mapped, f"{label} row {r}: nan argmax")
+                else:
+                    self.assertEqual(out_ids[r].tolist(), exp_ids, f"{label} row {r}: ids")
+                    if cap == 0.0 or is_bf16:
+                        self.assertEqual(out_logits[r].tolist(), exp_vals, f"{label} row {r}: logits")
+                    else:
+                        np.testing.assert_allclose(
+                            out_logits[r],
+                            np.array(exp_vals, dtype=np.float32),
+                            atol=5e-6,
+                            rtol=1e-6,
+                            err_msg=f"{label} row {r}: logits",
+                        )
+                    exp_mapped = int(id_map[exp_am]) if mapped else exp_am
+                    self.assertEqual(int(out_argmax[r]), exp_mapped, f"{label} row {r}: argmax")
+
+        # 1. Exhaustive edge cases (ties, -0.0, saturation ties > 300.0, NaNs, poisoned padding, mapped/unmapped, nocap)
+        v_stride, v_active, splits = 4200, 4050, 2
+        raw = rng.normal(0.0, 12.0, size=(5, v_stride)).astype(np.float32)
+        # Poison padding columns [v_active..v_stride) with +inf and NaN
+        raw[:, v_active:] = np.float32("inf")
+        raw[0, v_active] = np.float32("nan")
+        # Row 1: saturation ties (350.0 and 500.0 both saturate to 30.0 -> lower index 123 must beat 3900!)
+        raw[1, :v_active] = np.float32(-0.0)
+        raw[1, 3900] = np.float32(500.0)
+        raw[1, 123] = np.float32(350.0)
+        raw[1, 2000] = np.float32(0.0)
+        # Row 2: NaN at multiple positions -> lowest index 77 must win
+        raw[2, 3500] = np.float32("nan")
+        raw[2, 77] = np.float32("nan")
+        # Row 3: all -inf (tests minimum non-NaN FP32 order key 0x007FFFFF != 0)
+        raw[3, :v_active] = np.float32("-inf")
+        # Row 4: large negative/positive finite + exact tie across splits
+        raw[4, 50] = np.float32(15.0)
+        raw[4, 3000] = np.float32(15.0)
+
+        check_case(False, raw, v_active, splits, 30.0, 0, "f32_edges_cap30")
+        check_case(False, raw, v_active, splits, 0.0, 1, "f32_edges_nocap_mapped")
+        check_case(True, raw, v_active, splits, 30.0, 1, "bf16_edges_cap30_mapped")
+        check_case(True, raw, v_active, splits, 0.0, 0, "bf16_edges_nocap")
+
+        # 2. Full Inkling-2-Mini vocabulary shape (V_stride=201024, V_active=200058, splits=64)!
+        full_raw = rng.normal(0.0, 10.0, size=(1, 201024)).astype(np.float32)
+        full_raw[0, 200058:] = np.float32("inf")
+        full_raw[0, 200058] = np.float32("nan")
+        full_raw[0, 199999] = np.float32(450.0)
+        full_raw[0, 1024] = np.float32(320.0)  # saturates to 30.0, lower id wins!
+        check_case(False, full_raw, 200058, 64, 30.0, 0, "f32_full_201024")
+        check_case(True, full_raw, 200058, 64, 30.0, 0, "bf16_full_201024")
+
+
+if __name__ == "__main__":
+    unittest.main()
