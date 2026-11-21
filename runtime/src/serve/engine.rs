@@ -11968,6 +11968,41 @@ mod tests {
             [(0, NEWLINE)]
         );
         assert_eq!(forced_rows(None, None, &both, &[]), []);
+
+        // Inkling-2 WaitingForOpen + MTP drafts: budget starts counting only after `open`.
+        const THINK_OPEN: i32 = 42;
+        let ink_budget = ThinkingBudget::with_open(2, THINK_OPEN, THINK_CLOSE);
+        let waiting = DecodingState {
+            generated: 0,
+            last_token: 1,
+            drafts: Vec::new(),
+            reply: Vec::new(),
+            think_budget: ThinkBudgetState::WaitingForOpen {
+                open: THINK_OPEN,
+                close: THINK_CLOSE,
+            },
+        };
+        assert_eq!(budget_forced_row(ink_budget, &waiting, &[1, 2, 3, 4]), None);
+        // `open` at draft index 1 -> 2 reasoning drafts at indices 2, 3 -> force close at row 4.
+        assert_eq!(
+            budget_forced_row(ink_budget, &waiting, &[1, THINK_OPEN, 5, 6, 7]),
+            Some((4, THINK_CLOSE))
+        );
+        // Early close inside the reasoning window cancels forced close.
+        assert_eq!(
+            budget_forced_row(ink_budget, &waiting, &[1, THINK_OPEN, THINK_CLOSE, 6, 7]),
+            None
+        );
+        // Close at the forced row itself does not suppress forcing.
+        assert_eq!(
+            budget_forced_row(ink_budget, &waiting, &[1, THINK_OPEN, 5, 6, THINK_CLOSE]),
+            Some((4, THINK_CLOSE))
+        );
+        // Not enough drafts after `open` to reach budget -> None.
+        assert_eq!(
+            budget_forced_row(ink_budget, &waiting, &[1, 2, THINK_OPEN, 5]),
+            None
+        );
     }
 
     fn mixed_overlap_scheduler(

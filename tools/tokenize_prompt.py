@@ -136,10 +136,11 @@ class Markers:
         return s
 
     def value(self, x, *, preserve_dict_order=False):
+        child_order = preserve_dict_order if preserve_dict_order == "recursive" or preserve_dict_order is True else False
         if isinstance(x, str):
             return self.string(x)
         if isinstance(x, list):
-            return [self.value(v, preserve_dict_order=preserve_dict_order) for v in x]
+            return [self.value(v, preserve_dict_order=child_order) for v in x]
         if isinstance(x, dict):
             if preserve_dict_order and len(x) >= 2 and all(isinstance(k, str) for k in x):
                 mutated = {k: self.string(k) for k in x}
@@ -147,17 +148,17 @@ class Markers:
                     ordered = sorted(x)
                     return {
                         f"{_KEY_RANK_START}{rank:06d}{_KEY_RANK_END}{mutated[k]}": self.value(
-                            x[k], preserve_dict_order=True
+                            x[k], preserve_dict_order=child_order
                         )
                         for rank, k in enumerate(ordered)
                     }
                 return {
-                    mutated[k]: self.value(v, preserve_dict_order=True)
+                    mutated[k]: self.value(v, preserve_dict_order=child_order)
                     for k, v in x.items()
                 }
             return {
                 (self.string(k) if isinstance(k, str) else k): self.value(
-                    v, preserve_dict_order=preserve_dict_order
+                    v, preserve_dict_order=child_order
                 )
                 for k, v in x.items()
             }
@@ -181,7 +182,9 @@ class Markers:
                                 new_fn = {}
                                 for fk, fv in tv.items():
                                     if fk == "arguments" and isinstance(fv, dict):
-                                        new_fn[fk] = self.value(fv, preserve_dict_order=True)
+                                        # chat_template.jinja sorts only top-level args via dictsort;
+                                        # nested values use tojson(separators=(",",":")) in insertion order.
+                                        new_fn[fk] = self.value(fv, preserve_dict_order="shallow")
                                     else:
                                         new_fn[fk] = self.value(fv)
                                 new_tc[tk] = new_fn
@@ -207,7 +210,7 @@ class Markers:
                     new_fn = {}
                     for fk, fv in tv.items():
                         if fk == "parameters" and isinstance(fv, dict):
-                            new_fn[fk] = self.value(fv, preserve_dict_order=True)
+                            new_fn[fk] = self.value(fv, preserve_dict_order="recursive")
                         else:
                             new_fn[fk] = self.value(fv)
                     new_tool[tk] = new_fn

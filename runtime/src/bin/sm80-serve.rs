@@ -19,7 +19,7 @@ use sm80_runtime::serve::engine::{
     ENGINE_USAGE, EngineConfig, MockEngine, NativeEngine, ThinkingBudget, eos_ids, load_engine,
     native_batched_engine,
 };
-use sm80_runtime::serve::thinking::close_id;
+use sm80_runtime::serve::thinking::{ReplyFormat, close_id_for, open_id_for};
 use sm80_runtime::serve::tokenizer::{MOCK_EOS, MockTokenizer};
 use sm80_runtime::serve::tool_calls::HeaderIds;
 use sm80_runtime::serve::{
@@ -324,13 +324,13 @@ fn thinking_budget(
         return Ok(None);
     };
     let format = if sm80_runtime::serve::inkling2::is_inkling2_tokenizer(tokenizer) {
-        sm80_runtime::serve::thinking::ReplyFormat::Inkling2
+        ReplyFormat::Inkling2
     } else {
-        sm80_runtime::serve::thinking::ReplyFormat::Qwen
+        ReplyFormat::Qwen
     };
-    let close = close_id(tokenizer)
+    let close = close_id_for(format, tokenizer)
         .map_err(|reason| format!("--thinking-budget cannot be applied: {reason}"))?;
-    let open = sm80_runtime::serve::thinking::open_id_for(format, tokenizer)
+    let open = open_id_for(format, tokenizer)
         .map_err(|reason| format!("--thinking-budget cannot be applied: {reason}"))?;
     eprintln!("thinking budget: on; {tokens} reply tokens, close token id {close}, open={open:?}");
     Ok(Some(ThinkingBudget {
