@@ -319,8 +319,32 @@ impl CublasLt {
         k: u32,
         workspace_limit: usize,
     ) -> Result<Plan> {
+        self.plan_with_output_type(handle, m, n, k, R_16BF, workspace_limit)
+    }
+
+    /// Mixed-precision BF16 x BF16 -> FP32 plan (`A, B = R_16BF`, `C = D = R_32F`, `COMPUTE_32F`).
+    pub(crate) fn plan_f32(
+        &self,
+        handle: Handle,
+        m: u32,
+        n: u32,
+        k: u32,
+        workspace_limit: usize,
+    ) -> Result<Plan> {
+        self.plan_with_output_type(handle, m, n, k, R_32F, workspace_limit)
+    }
+
+    fn plan_with_output_type(
+        &self,
+        handle: Handle,
+        m: u32,
+        n: u32,
+        k: u32,
+        output_type: c_int,
+        workspace_limit: usize,
+    ) -> Result<Plan> {
         let mut plan = Plan::EMPTY;
-        let result = self.fill_plan(&mut plan, handle, m, n, k, workspace_limit);
+        let result = self.fill_plan(&mut plan, handle, m, n, k, output_type, workspace_limit);
         if let Err(error) = result {
             let _ = self.destroy_plan(&plan);
             return Err(error);
@@ -400,7 +424,47 @@ impl CublasLt {
         }
     }
 
+    pub(crate) fn plan_candidates_f32(
+        &self,
+        handle: Handle,
+        m: u32,
+        n: u32,
+        k: u32,
+        workspace_limit: usize,
+        max_candidates: usize,
+    ) -> Result<(Plan, Vec<Candidate>)> {
+        let mut plan = Plan::EMPTY;
+        let result = self.fill_plan_candidates_with_output_type(
+            &mut plan,
+            handle,
+            m,
+            n,
+            k,
+            R_32F,
+            workspace_limit,
+            max_candidates,
+        );
+        match result {
+            Ok(candidates) => Ok((plan, candidates)),
+            Err(error) => {
+                let _ = self.destroy_plan(&plan);
+                Err(error)
+            }
+        }
+    }
+
     fn init_descriptors(&self, plan: &mut Plan, m: u32, n: u32, k: u32) -> Result<()> {
+        self.init_descriptors_with_output_type(plan, m, n, k, R_16BF)
+    }
+
+    fn init_descriptors_with_output_type(
+        &self,
+        plan: &mut Plan,
+        m: u32,
+        n: u32,
+        k: u32,
+        output_type: c_int,
+    ) -> Result<()> {
         let (m, n, k) = (u64::from(m), u64::from(n), u64::from(k));
         // SAFETY: output pointer is valid; enum values match cublasLt.h.
         self.check(
@@ -421,20 +485,21 @@ impl CublasLt {
                 "cublasLtMatmulDescSetAttribute",
             )?;
         }
-        for (layout, rows, cols, ld) in [
-            (&mut plan.weight, k, n, k),
-            (&mut plan.input, k, m, k),
-            (&mut plan.output, n, m, n),
+        for (layout, data_type, rows, cols, ld) in [
+            (&mut plan.weight, R_16BF, k, n, k),
+            (&mut plan.input, R_16BF, k, m, k),
+            (&mut plan.output, output_type, n, m, n),
         ] {
             // SAFETY: output pointer is valid; dimensions are nonzero and ld >= rows.
             self.check(
-                unsafe { (self.api.layout_create)(layout, R_16BF, rows, cols, ld as i64) },
+                unsafe { (self.api.layout_create)(layout, data_type, rows, cols, ld as i64) },
                 "cublasLtMatrixLayoutCreate",
             )?;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_plan(
         &self,
         plan: &mut Plan,
@@ -442,9 +507,10 @@ impl CublasLt {
         m: u32,
         n: u32,
         k: u32,
+        output_type: c_int,
         workspace_limit: usize,
     ) -> Result<()> {
-        self.init_descriptors(plan, m, n, k)?;
+        self.init_descriptors_with_output_type(plan, m, n, k, output_type)?;
         let mut preference = ptr::null_mut();
         // SAFETY: output pointer is valid.
         self.check(
@@ -471,7 +537,31 @@ impl CublasLt {
         workspace_limit: usize,
         max_candidates: usize,
     ) -> Result<Vec<Candidate>> {
-        self.init_descriptors(plan, m, n, k)?;
+        self.fill_plan_candidates_with_output_type(
+            plan,
+            handle,
+            m,
+            n,
+            k,
+            R_16BF,
+            workspace_limit,
+            max_candidates,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_plan_candidates_with_output_type(
+        &self,
+        plan: &mut Plan,
+        handle: Handle,
+        m: u32,
+        n: u32,
+        k: u32,
+        output_type: c_int,
+        workspace_limit: usize,
+        max_candidates: usize,
+    ) -> Result<Vec<Candidate>> {
+        self.init_descriptors_with_output_type(plan, m, n, k, output_type)?;
         let mut preference = ptr::null_mut();
         // SAFETY: output pointer is valid.
         self.check(

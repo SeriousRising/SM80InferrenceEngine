@@ -7,6 +7,7 @@ pub mod e1;
 mod gdn_cuda;
 pub mod generate;
 mod grid;
+pub mod inkling2;
 mod manifest;
 mod marlin;
 mod marlin_dense;

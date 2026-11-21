@@ -1,0 +1,2097 @@
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::kernels::{Inkling2KernelDirs, mxfp8_cache_size};
+use super::*;
+use crate::cuda::cublaslt::mock as blas_mock;
+use crate::cuda::ffi::mock::{self, Operation};
+use crate::execution_package::{ExecutionPackage, sha256};
+
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "sm80-inkling2-exec-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn mock_context() -> Context {
+    mock::reset();
+    blas_mock::reset();
+    Context::with_driver(mock::driver(), 0).unwrap()
+}
+
+fn args_json(args: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for (i, (name, ty)) in args.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{{\"name\": \"{name}\", \"type\": \"{ty}\"}}");
+    }
+    out
+}
+
+fn constexprs_json(entries: &[(&str, u32)]) -> String {
+    let mut out = String::from("{");
+    for (i, (k, v)) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "\"{k}\": {v}");
+    }
+    out.push('}');
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kernel_json(
+    name: &str,
+    cubin: &str,
+    digest: &str,
+    args: &[(&str, &str)],
+    warps: u32,
+    stages: u32,
+    shared: u32,
+    grid: &str,
+    constexprs: &[(&str, u32)],
+) -> String {
+    format!(
+        "{{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{}], \"hidden_arguments\": [], \"constexprs\": {}, \"num_warps\": {warps}, \"num_stages\": {stages}, \"shared_memory_bytes\": {shared}, \"grid\": \"{grid}\", \"cubin\": \"{cubin}\", \"sha256\": \"{digest}\"}}",
+        args_json(args),
+        constexprs_json(constexprs),
+    )
+}
+
+fn write_manifest(dir: &Path, entries: &[String]) {
+    let body = format!(
+        "{{\n  \"format\": \"sm80-cuda-kernels/v1\",\n  \"target\": {{\"backend\": \"cuda\", \"architecture\": 80, \"warp_size\": 32}},\n  \"kernels\": [\n    {}\n  ]\n}}\n",
+        entries.join(",\n    ")
+    );
+    std::fs::write(dir.join("manifest.json"), body).unwrap();
+}
+
+const MARLIN_GEMM_ARGS: &[(&str, &str)] = &[
+    ("A", "*bf16"),
+    ("B", "*u8"),
+    ("C", "*bf16"),
+    ("C_tmp", "*fp32"),
+    ("b_bias", "*bf16"),
+    ("a_scales", "*fp32"),
+    ("scales", "*u8"),
+    ("global_scale", "*fp32"),
+    ("zp", "*u8"),
+    ("sorted_token_ids", "*i32"),
+    ("expert_ids", "*i32"),
+    ("num_tokens_past_padded", "*i32"),
+    ("topk_weights", "*fp32"),
+    ("top_k", "i32"),
+    ("mul_topk_weights", "i32"),
+    ("prob_m", "i32"),
+    ("prob_n", "i32"),
+    ("prob_k", "i32"),
+    ("locks", "*i32"),
+    ("has_bias", "i32"),
+    ("use_atomic_add", "i32"),
+    ("use_fp32_reduce", "i32"),
+];
+
+fn write_mock_kernel_packs(root: &Path, include_fast: bool) -> Inkling2KernelDirs {
+    // 1. marlin_moe
+    let marlin_dir = root.join("marlin_moe");
+    std::fs::create_dir_all(&marlin_dir).unwrap();
+    let moe_img = b"mock marlin_moe cubin";
+    let rep_img = b"mock marlin_repack cubin";
+    std::fs::write(marlin_dir.join("marlin_moe.cubin"), moe_img).unwrap();
+    std::fs::write(marlin_dir.join("repack.cubin"), rep_img).unwrap();
+    let moe_sha = sha256(moe_img).hex();
+    let rep_sha = sha256(rep_img).hex();
+    let mut entries = vec![
+        kernel_json(
+            "marlin_nvfp4_m8_k128_n128_t256",
+            "marlin_moe.cubin",
+            &moe_sha,
+            MARLIN_GEMM_ARGS,
+            8,
+            4,
+            57_600,
+            "(1, 1, 1)",
+            &[
+                ("MOE_BLOCK_SIZE", 8),
+                ("THREAD_K", 128),
+                ("THREAD_N", 128),
+                ("THREADS", 256),
+                ("STAGES", 4),
+                ("GROUP_BLOCKS", 1),
+            ],
+        ),
+        kernel_json(
+            "marlin_nvfp4_m8_k64_n128_t128",
+            "marlin_moe.cubin",
+            &moe_sha,
+            MARLIN_GEMM_ARGS,
+            4,
+            4,
+            28_928,
+            "(1, 1, 1)",
+            &[
+                ("MOE_BLOCK_SIZE", 8),
+                ("THREAD_K", 64),
+                ("THREAD_N", 128),
+                ("THREADS", 128),
+                ("STAGES", 4),
+                ("GROUP_BLOCKS", 1),
+            ],
+        ),
+        kernel_json(
+            "marlin_nvfp4_m8_k128_n64_t128",
+            "marlin_moe.cubin",
+            &moe_sha,
+            MARLIN_GEMM_ARGS,
+            4,
+            4,
+            37_120,
+            "(1, 1, 1)",
+            &[
+                ("MOE_BLOCK_SIZE", 8),
+                ("THREAD_K", 128),
+                ("THREAD_N", 64),
+                ("THREADS", 128),
+                ("STAGES", 4),
+                ("GROUP_BLOCKS", 1),
+            ],
+        ),
+        kernel_json(
+            "marlin_repack_nvfp4",
+            "repack.cubin",
+            &rep_sha,
+            &[
+                ("input", "*u8"),
+                ("output", "*u8"),
+                ("size_k", "i32"),
+                ("size_n", "i32"),
+                ("input_expert_stride", "i32"),
+                ("output_expert_stride", "i32"),
+            ],
+            8,
+            4,
+            4096,
+            "(1, 1, 1)",
+            &[],
+        ),
+        kernel_json(
+            "marlin_zero_i32",
+            "repack.cubin",
+            &rep_sha,
+            &[("values", "*i32"), ("count", "i32")],
+            4,
+            4,
+            0,
+            "(1, 1, 1)",
+            &[],
+        ),
+        kernel_json(
+            "marlin_nvfp4_scale_reduce",
+            "repack.cubin",
+            &rep_sha,
+            &[("scales", "*u8"), ("max_scaled", "*u32"), ("count", "i32")],
+            4,
+            4,
+            0,
+            "(1, 1, 1)",
+            &[],
+        ),
+        kernel_json(
+            "marlin_nvfp4_process_scales",
+            "repack.cubin",
+            &rep_sha,
+            &[
+                ("input", "*u8"),
+                ("output", "*u8"),
+                ("max_scaled", "*u32"),
+                ("groups", "i32"),
+                ("size_n", "i32"),
+            ],
+            4,
+            4,
+            0,
+            "(1, 1, 1)",
+            &[],
+        ),
+        kernel_json(
+            "marlin_nvfp4_process_global_scales",
+            "repack.cubin",
+            &rep_sha,
+            &[
+                ("input", "*fp32"),
+                ("output", "*fp32"),
+                ("max_scaled", "*u32"),
+                ("experts", "i32"),
+                ("input_stride", "i32"),
+            ],
+            4,
+            4,
+            0,
+            "(1, 1, 1)",
+            &[],
+        ),
+    ];
+    write_manifest(&marlin_dir, &entries);
+
+    // 2. optional marlin_moe_fast
+    let fast_dir = if include_fast {
+        let dir = root.join("marlin_moe_fast");
+        crate::executor::marlin_fast::write_mock_pack(&dir);
+        Some(dir)
+    } else {
+        None
+    };
+
+    // 3. inkling_moe_cuda
+    let imoe_dir = root.join("inkling_moe_cuda");
+    std::fs::create_dir_all(&imoe_dir).unwrap();
+    let mxfp8_img = b"mock marlin_mxfp8 cubin";
+    let mxfp8_rep_img = b"mock repack_mxfp8 cubin";
+    let imoe_img = b"mock inkling_moe cubin";
+    std::fs::write(imoe_dir.join("marlin_mxfp8.cubin"), mxfp8_img).unwrap();
+    std::fs::write(imoe_dir.join("repack_mxfp8.cubin"), mxfp8_rep_img).unwrap();
+    std::fs::write(imoe_dir.join("inkling_moe.cubin"), imoe_img).unwrap();
+    let mxfp8_sha = sha256(mxfp8_img).hex();
+    let mxfp8_rep_sha = sha256(mxfp8_rep_img).hex();
+    let imoe_sha = sha256(imoe_img).hex();
+    entries = vec![
+        kernel_json(
+            "marlin_mxfp8_m8_k128_n128_t256",
+            "marlin_mxfp8.cubin",
+            &mxfp8_sha,
+            MARLIN_GEMM_ARGS,
+            8,
+            4,
+            mxfp8_cache_size(128, 128),
+            "(1, 1, 1)",
+            &[
+                ("MOE_BLOCK_SIZE", 8),
+                ("THREAD_K", 128),
+                ("THREAD_N", 128),
+                ("THREADS", 256),
+                ("STAGES", 4),
+                ("GROUP_BLOCKS", 2),
+            ],
+        ),
+        kernel_json(
+            "marlin_mxfp8_m8_k64_n128_t128",
+            "marlin_mxfp8.cubin",
+            &mxfp8_sha,
+            MARLIN_GEMM_ARGS,
+            4,
+            4,
+            mxfp8_cache_size(64, 128),
+            "(1, 1, 1)",
+            &[
+                ("MOE_BLOCK_SIZE", 8),
+                ("THREAD_K", 64),
+                ("THREAD_N", 128),
+                ("THREADS", 128),
+                ("STAGES", 4),
+                ("GROUP_BLOCKS", 2),
+            ],
+        ),
+        kernel_json(
+            "marlin_mxfp8_m8_k128_n64_t128",
+            "marlin_mxfp8.cubin",
+            &mxfp8_sha,
+            MARLIN_GEMM_ARGS,
+            4,
+            4,
+            mxfp8_cache_size(128, 64),
+            "(1, 1, 1)",
+            &[
+                ("MOE_BLOCK_SIZE", 8),
+                ("THREAD_K", 128),
+                ("THREAD_N", 64),
+                ("THREADS", 128),
+                ("STAGES", 4),
+                ("GROUP_BLOCKS", 2),
+            ],
+        ),
+        kernel_json(
+            "marlin_repack_mxfp8",
+            "repack_mxfp8.cubin",
+            &mxfp8_rep_sha,
+            &[
+                ("input", "*u8"),
+                ("output", "*u8"),
+                ("size_k", "i32"),
+                ("size_n", "i32"),
+                ("input_expert_stride", "i32"),
+                ("output_expert_stride", "i32"),
+            ],
+            8,
+            8,
+            8192,
+            "(1, 1, 1)",
+            &[
+                ("PACK_FACTOR", 4),
+                ("TILE_K", 16),
+                ("TILE_N", 64),
+                ("STAGES", 8),
+            ],
+        ),
+        kernel_json(
+            "marlin_mxfp8_process_scales",
+            "repack_mxfp8.cubin",
+            &mxfp8_rep_sha,
+            &[
+                ("input", "*u8"),
+                ("output", "*u8"),
+                ("groups", "i32"),
+                ("size_n", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(1, 1, 1)",
+            &[("GROUP_SIZE", 32)],
+        ),
+        kernel_json(
+            "marlin_moe_align8_e128_k8",
+            "repack_mxfp8.cubin",
+            &mxfp8_rep_sha,
+            &[
+                ("topk_ids", "*i32"),
+                ("sorted_token_ids", "*i32"),
+                ("expert_ids", "*i32"),
+                ("total_tokens_post_pad", "*i32"),
+                ("tokens", "i32"),
+                ("max_num_tokens_padded", "i32"),
+                ("max_num_m_blocks", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(1, 1, 1)",
+            &[
+                ("EXPERTS", 128),
+                ("TOPK", 8),
+                ("MAX_TOKENS", 256),
+                ("MOE_BLOCK_SIZE", 8),
+            ],
+        ),
+        kernel_json(
+            "router_sigmoid_top8_bf16_cuda",
+            "inkling_moe.cubin",
+            &imoe_sha,
+            &[
+                ("logits", "*bf16"),
+                ("bias", "*fp32"),
+                ("ids", "*i32"),
+                ("weights", "*fp32"),
+                ("route_scale", "fp32"),
+                ("logits_stride", "i32"),
+                ("tokens", "i32"),
+            ],
+            4,
+            1,
+            0,
+            "(cdiv(M, 4), 1, 1)",
+            &[("E", 128), ("TOPK", 8), ("WARPS_PER_CTA", 4)],
+        ),
+        kernel_json(
+            "router_sigmoid_top8_f32_cuda",
+            "inkling_moe.cubin",
+            &imoe_sha,
+            &[
+                ("logits", "*fp32"),
+                ("bias", "*fp32"),
+                ("ids", "*i32"),
+                ("weights", "*fp32"),
+                ("route_scale", "fp32"),
+                ("logits_stride", "i32"),
+                ("tokens", "i32"),
+            ],
+            4,
+            1,
+            0,
+            "(cdiv(M, 4), 1, 1)",
+            &[("E", 128), ("TOPK", 8), ("WARPS_PER_CTA", 4)],
+        ),
+        kernel_json(
+            "softcapped_swiglu_interleaved_cuda",
+            "inkling_moe.cubin",
+            &imoe_sha,
+            &[
+                ("x", "*bf16"),
+                ("out", "*bf16"),
+                ("rows", "i32"),
+                ("inter", "i32"),
+                ("gate_cap", "fp32"),
+                ("up_cap", "fp32"),
+            ],
+            4,
+            1,
+            0,
+            "(M, cdiv(N, 256), 1)",
+            &[("BLOCK_PAIRS", 128), ("ELEMS_PER_CTA", 256)],
+        ),
+        kernel_json(
+            "moe_reduce_top8_bf16_cuda",
+            "inkling_moe.cubin",
+            &imoe_sha,
+            &[
+                ("partial", "*bf16"),
+                ("topk_weights", "*fp32"),
+                ("out", "*bf16"),
+                ("tokens", "i32"),
+                ("hidden", "i32"),
+                ("apply_weights", "i32"),
+            ],
+            4,
+            1,
+            0,
+            "(M, cdiv(N, 256), 1)",
+            &[("TOPK", 8), ("BLOCK_PAIRS", 128), ("ELEMS_PER_CTA", 256)],
+        ),
+    ];
+    write_manifest(&imoe_dir, &entries);
+
+    // 4. inkling_attn_cuda
+    let attn_dir = root.join("inkling_attn_cuda");
+    std::fs::create_dir_all(&attn_dir).unwrap();
+    let qkv_img = b"mock inkling_qkv_prep cubin";
+    let rel_img = b"mock inkling_rel_attn cubin";
+    std::fs::write(attn_dir.join("inkling_qkv_prep.cubin"), qkv_img).unwrap();
+    std::fs::write(attn_dir.join("inkling_rel_attn.cubin"), rel_img).unwrap();
+    let qkv_sha = sha256(qkv_img).hex();
+    let rel_sha = sha256(rel_img).hex();
+    entries = vec![
+        kernel_json(
+            "inkling_qkv_prep_cuda",
+            "inkling_qkv_prep.cubin",
+            &qkv_sha,
+            &[
+                ("q_in_ptr", "*bf16"),
+                ("r_in_ptr", "*bf16"),
+                ("k_in_ptr", "*bf16"),
+                ("v_in_ptr", "*bf16"),
+                ("q_scale_ptr", "*bf16"),
+                ("rel_scale_ptr", "*bf16"),
+                ("slot_ids_ptr", "*i32"),
+                ("positions_ptr", "*i32"),
+                ("q_out_ptr", "*bf16"),
+                ("r_out_ptr", "*bf16"),
+                ("k_cache_ptr", "*bf16"),
+                ("v_cache_ptr", "*bf16"),
+                ("kv_cache_slot_stride", "i32"),
+                ("sliding_window_size", "i32"),
+                ("is_sliding", "i32"),
+                ("log_scaling_n_floor", "i32"),
+                ("log_scaling_alpha", "fp32"),
+                ("qk_clip_thresh", "fp32"),
+                ("rel_clip_thresh", "fp32"),
+                ("rms_norm_eps", "fp32"),
+                ("use_value_norm", "i32"),
+            ],
+            4,
+            1,
+            0,
+            "(M, 10, 1)",
+            &[
+                ("HEADS", 24),
+                ("KV_HEADS", 8),
+                ("D", 128),
+                ("D_REL", 16),
+                ("SLIDING_WINDOW", 1024),
+            ],
+        ),
+        kernel_json(
+            "inkling_swa_attn_cuda",
+            "inkling_rel_attn.cubin",
+            &rel_sha,
+            &[
+                ("q_ptr", "*bf16"),
+                ("r_ptr", "*bf16"),
+                ("rel_proj_ptr", "*bf16"),
+                ("sink_logits_ptr", "*bf16"),
+                ("gate_attn_ptr", "*bf16"),
+                ("k_cache_ptr", "*bf16"),
+                ("v_cache_ptr", "*bf16"),
+                ("slot_ids_ptr", "*i32"),
+                ("positions_ptr", "*i32"),
+                ("out_ptr", "*bf16"),
+                ("kv_cache_slot_stride", "i32"),
+                ("sliding_window_size", "i32"),
+                ("rel_extent", "i32"),
+                ("scale", "fp32"),
+            ],
+            4,
+            2,
+            0,
+            "(M, 8, 1)",
+            &[("HEADS", 24), ("KV_HEADS", 8), ("GQA", 3), ("D", 128)],
+        ),
+        kernel_json(
+            "inkling_global_attn_split_cuda",
+            "inkling_rel_attn.cubin",
+            &rel_sha,
+            &[
+                ("q_ptr", "*bf16"),
+                ("r_ptr", "*bf16"),
+                ("rel_proj_ptr", "*bf16"),
+                ("sink_logits_ptr", "*bf16"),
+                ("k_cache_ptr", "*bf16"),
+                ("v_cache_ptr", "*bf16"),
+                ("slot_ids_ptr", "*i32"),
+                ("positions_ptr", "*i32"),
+                ("partial_o_ptr", "*fp32"),
+                ("partial_m_ptr", "*fp32"),
+                ("partial_l_ptr", "*fp32"),
+                ("kv_cache_slot_stride", "i32"),
+                ("rel_extent", "i32"),
+                ("num_splits", "i32"),
+                ("scale", "fp32"),
+            ],
+            4,
+            2,
+            0,
+            "(M, N, 8)",
+            &[("HEADS", 24), ("KV_HEADS", 8), ("GQA", 3), ("D", 128)],
+        ),
+        kernel_json(
+            "inkling_global_attn_merge_cuda",
+            "inkling_rel_attn.cubin",
+            &rel_sha,
+            &[
+                ("partial_o_ptr", "*fp32"),
+                ("partial_m_ptr", "*fp32"),
+                ("partial_l_ptr", "*fp32"),
+                ("gate_attn_ptr", "*bf16"),
+                ("out_ptr", "*bf16"),
+                ("num_splits", "i32"),
+            ],
+            4,
+            1,
+            0,
+            "(M, 6, 1)",
+            &[("HEADS", 24), ("D", 128)],
+        ),
+    ];
+    write_manifest(&attn_dir, &entries);
+
+    // 5. inkling_ops_cuda
+    let ops_dir = root.join("inkling_ops_cuda");
+    std::fs::create_dir_all(&ops_dir).unwrap();
+    let ops_img = b"mock inkling_ops cubin";
+    let topk_img = b"mock lm_topk_softcap cubin";
+    std::fs::write(ops_dir.join("inkling_ops.cubin"), ops_img).unwrap();
+    std::fs::write(ops_dir.join("lm_topk_softcap.cubin"), topk_img).unwrap();
+    let ops_sha = sha256(ops_img).hex();
+    let topk_sha = sha256(topk_img).hex();
+    entries = vec![
+        kernel_json(
+            "attn_residual_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("blocks_ptr", "*fp32"),
+                ("partial_ptr", "*fp32"),
+                ("queries_ptr", "*fp32"),
+                ("out_ptr", "*fp32"),
+                ("M", "i32"),
+                ("H", "i32"),
+                ("num_blocks", "i32"),
+                ("num_queries", "i32"),
+                ("normalize_values", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(M, 1, 1)",
+            &[("H", 2304), ("MAX_STATES", 16), ("MAX_QUERIES", 4)],
+        ),
+        kernel_json(
+            "dual_rmsnorm_concat_bf16_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("hidden_ptr", "*fp32"),
+                ("message_ptr", "*fp32"),
+                ("out_ptr", "*bf16"),
+                ("M", "i32"),
+                ("H", "i32"),
+                ("eps", "fp32"),
+            ],
+            8,
+            1,
+            0,
+            "(M, 1, 1)",
+            &[("H", 2304)],
+        ),
+        kernel_json(
+            "message_gate_apply_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("hidden_ptr", "*fp32"),
+                ("message_ptr", "*fp32"),
+                ("forget_pre_ptr", "*fp32"),
+                ("gain_pre_ptr", "*fp32"),
+                ("out_ptr", "*fp32"),
+                ("M", "i32"),
+                ("H", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(M, cdiv(N, 256), 1)",
+            &[("H", 2304)],
+        ),
+        kernel_json(
+            "message_gate_fused_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("hidden_ptr", "*fp32"),
+                ("message_ptr", "*fp32"),
+                ("down_w_ptr", "*bf16"),
+                ("forget_w_ptr", "*bf16"),
+                ("gain_w_ptr", "*bf16"),
+                ("out_ptr", "*fp32"),
+                ("M", "i32"),
+                ("H", "i32"),
+                ("rank", "i32"),
+                ("eps", "fp32"),
+            ],
+            8,
+            1,
+            0,
+            "(M, 1, 1)",
+            &[("H", 2304), ("GATE_RANK", 64)],
+        ),
+        kernel_json(
+            "rmsnorm_f32_to_bf16_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("x_ptr", "*fp32"),
+                ("w_ptr", "*bf16"),
+                ("out_ptr", "*bf16"),
+                ("M", "i32"),
+                ("H", "i32"),
+                ("eps", "fp32"),
+            ],
+            8,
+            1,
+            0,
+            "(M, 1, 1)",
+            &[("H", 2304)],
+        ),
+        kernel_json(
+            "rmsnorm_bf16_to_bf16_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("x_ptr", "*bf16"),
+                ("w_ptr", "*bf16"),
+                ("out_ptr", "*bf16"),
+                ("M", "i32"),
+                ("H", "i32"),
+                ("eps", "fp32"),
+            ],
+            8,
+            1,
+            0,
+            "(M, 1, 1)",
+            &[("H", 2304)],
+        ),
+        kernel_json(
+            "bf16_to_f32_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[("x_ptr", "*bf16"), ("out_ptr", "*fp32"), ("N", "i32")],
+            8,
+            1,
+            0,
+            "(cdiv(N, 256), 1, 1)",
+            &[("THREADS", 256)],
+        ),
+        kernel_json(
+            "residual_add_f32_to_bf16_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("a_ptr", "*fp32"),
+                ("b_ptr", "*fp32"),
+                ("out_ptr", "*bf16"),
+                ("N", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(cdiv(N, 256), 1, 1)",
+            &[("THREADS", 256)],
+        ),
+        kernel_json(
+            "static_sconv4_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("x_ptr", "*bf16"),
+                ("weight_ptr", "*bf16"),
+                ("state_ptr", "*fp32"),
+                ("window_ptr", "*fp32"),
+                ("out_ptr", "*bf16"),
+                ("slot_ids_ptr", "*i32"),
+                ("seq_starts_ptr", "*i32"),
+                ("B", "i32"),
+                ("C", "i32"),
+                ("window_stride", "i32"),
+                ("record_window", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(B, cdiv(N, 256), 1)",
+            &[("SCONV_K", 4), ("H", 2304), ("KV_C", 1024)],
+        ),
+        kernel_json(
+            "dynamic_sconv4_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("x_ptr", "*bf16"),
+                ("static_w_ptr", "*bf16"),
+                ("dynamic_ptr", "*bf16"),
+                ("state_ptr", "*fp32"),
+                ("window_ptr", "*fp32"),
+                ("out_ptr", "*bf16"),
+                ("slot_ids_ptr", "*i32"),
+                ("seq_starts_ptr", "*i32"),
+                ("B", "i32"),
+                ("C", "i32"),
+                ("head_dim", "i32"),
+                ("window_stride", "i32"),
+                ("record_window", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(B, cdiv(N, 256), 1)",
+            &[("SCONV_K", 4), ("KV_C", 1024), ("HEAD_DIM", 128)],
+        ),
+        kernel_json(
+            "sconv4_commit_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("window_ptr", "*fp32"),
+                ("state_ptr", "*fp32"),
+                ("slot_ids_ptr", "*i32"),
+                ("accepted_ptr", "*i32"),
+                ("B", "i32"),
+                ("C", "i32"),
+                ("window_stride", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(B, cdiv(N, 256), 1)",
+            &[("SCONV_K", 4)],
+        ),
+        kernel_json(
+            "lm_topk_softcap_f32_split_cuda",
+            "lm_topk_softcap.cubin",
+            &topk_sha,
+            &[
+                ("logits_ptr", "*fp32"),
+                ("part_keys_ptr", "*u64"),
+                ("part_nan_ptr", "*i32"),
+                ("V_stride", "i32"),
+                ("V_active", "i32"),
+                ("cap", "fp32"),
+            ],
+            8,
+            1,
+            0,
+            "(64, M, 1)",
+            &[
+                ("TOPK", 64),
+                ("MAX_SPLITS", 64),
+                ("VOCAB", 201024),
+                ("UNPADDED_VOCAB", 200058),
+            ],
+        ),
+        kernel_json(
+            "lm_topk_softcap_f32_merge_cuda",
+            "lm_topk_softcap.cubin",
+            &topk_sha,
+            &[
+                ("part_keys_ptr", "*u64"),
+                ("part_nan_ptr", "*i32"),
+                ("out_logits_ptr", "*fp32"),
+                ("out_ids_ptr", "*i32"),
+                ("out_argmax_ptr", "*i32"),
+                ("map_ptr", "*i32"),
+                ("splits", "i32"),
+                ("V_active", "i32"),
+                ("mapped", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(M, 1, 1)",
+            &[("TOPK", 64), ("MAX_SPLITS", 64)],
+        ),
+    ];
+    write_manifest(&ops_dir, &entries);
+
+    Inkling2KernelDirs {
+        marlin_moe: marlin_dir,
+        marlin_moe_fast: fast_dir,
+        marlin_moe_fast_config: None,
+        inkling_moe_cuda: imoe_dir,
+        inkling_attn_cuda: attn_dir,
+        inkling_ops_cuda: ops_dir,
+    }
+}
+
+/// Builds a synthetic `sm80-exec/v3` `inkling2_loop` by-reference package with ALL 782
+/// canonical `model.llm.*` tensors (40 inline NVFP4 `weight_scale_2` + 742 `device_tensor`
+/// referencing a tiny 4 KiB checkpoint shard + `zero_tail_bytes`).
+fn build_synthetic_inkling2_package(checkpoint_dir: &Path) -> Vec<u8> {
+    const SHARD: &str = "model-00001-of-00001.safetensors";
+    let shard_data = vec![0_u8; 4096];
+    std::fs::write(checkpoint_dir.join(SHARD), &shard_data).unwrap();
+    let range_256_sha = sha256(&shard_data[..256]).hex();
+    let range_512_sha = sha256(&shard_data[..512]).hex();
+
+    // (name, dtype_str, shape, layout_str, inline_payload_opt)
+    let mut inline_tensors: Vec<(String, &'static str, Vec<u64>, &'static str, Vec<u8>)> =
+        Vec::new();
+    let mut device_tensors: Vec<(String, &'static str, Vec<u64>, &'static str, u64)> = Vec::new();
+
+    let mut add_dev =
+        |name: String, dtype_str: &'static str, shape: Vec<u64>, layout: &'static str| {
+            let width: u64 = match dtype_str {
+                "u8" | "fp8e4m3" => 1,
+                "bf16" => 2,
+                "f32" => 4,
+                _ => unreachable!(),
+            };
+            let bytes = shape.iter().product::<u64>() * width;
+            device_tensors.push((name, dtype_str, shape, layout, bytes));
+        };
+
+    // 54 top-level tensors
+    add_dev(
+        "model.llm.embed.weight".into(),
+        "bf16",
+        vec![VOCAB_SIZE as u64, HIDDEN_SIZE as u64],
+        "row-major",
+    );
+    add_dev(
+        "model.llm.embed_norm.weight".into(),
+        "bf16",
+        vec![HIDDEN_SIZE as u64],
+        "row-major",
+    );
+    add_dev(
+        "model.llm.norm.weight".into(),
+        "bf16",
+        vec![HIDDEN_SIZE as u64],
+        "row-major",
+    );
+    add_dev(
+        "model.llm.unembed.weight".into(),
+        "bf16",
+        vec![VOCAB_SIZE as u64, HIDDEN_SIZE as u64],
+        "row-major",
+    );
+    add_dev(
+        "model.llm.attn_res.output_query".into(),
+        "f32",
+        vec![HIDDEN_SIZE as u64],
+        "row-major",
+    );
+    for i in 0..(NUM_LAYERS - 1) {
+        let shape = if is_global_layer(i + 1) {
+            vec![3, HIDDEN_SIZE as u64]
+        } else {
+            vec![HIDDEN_SIZE as u64]
+        };
+        add_dev(
+            format!("model.llm.attn_res.attn_queries.{i}"),
+            "f32",
+            shape,
+            "row-major",
+        );
+    }
+    for i in 0..NUM_LAYERS {
+        add_dev(
+            format!("model.llm.attn_res.mlp_queries.{i}"),
+            "f32",
+            vec![HIDDEN_SIZE as u64],
+            "row-major",
+        );
+    }
+    add_dev(
+        "model.llm.middle_cycle_cross_pass_queries".into(),
+        "f32",
+        vec![(2 * CORE_LEN) as u64, HIDDEN_SIZE as u64],
+        "row-major",
+    );
+    add_dev(
+        "model.llm.middle_cycle_cross_pass_kv_queries".into(),
+        "f32",
+        vec![(2 * CORE_LEN) as u64, HIDDEN_SIZE as u64],
+        "row-major",
+    );
+
+    // 24 physical layers
+    for l in 0..NUM_LAYERS {
+        let p = format!("model.llm.layers.{l}");
+        add_dev(
+            format!("{p}.attn.wq_du.weight"),
+            "bf16",
+            vec![Q_DIM as u64, HIDDEN_SIZE as u64],
+            "row-major",
+        );
+        add_dev(
+            format!("{p}.attn.wk_dv.weight"),
+            "bf16",
+            vec![KV_DIM as u64, HIDDEN_SIZE as u64],
+            "row-major",
+        );
+        add_dev(
+            format!("{p}.attn.wv_dv.weight"),
+            "bf16",
+            vec![KV_DIM as u64, HIDDEN_SIZE as u64],
+            "row-major",
+        );
+        add_dev(
+            format!("{p}.attn.wr_du.weight"),
+            "bf16",
+            vec![R_DIM as u64, HIDDEN_SIZE as u64],
+            "row-major",
+        );
+        add_dev(
+            format!("{p}.attn.wo_ud.weight"),
+            "bf16",
+            vec![HIDDEN_SIZE as u64, Q_DIM as u64],
+            "row-major",
+        );
+        add_dev(
+            format!("{p}.attn.gate_attn.weight"),
+            "bf16",
+            vec![Q_DIM as u64, HIDDEN_SIZE as u64],
+            "row-major",
+        );
+        add_dev(
+            format!("{p}.attn.attn_sink_proj.weight"),
+            "bf16",
+            vec![HEADS as u64, HIDDEN_SIZE as u64],
+            "row-major",
+        );
+        add_dev(
+            format!("{p}.attn.q_l2_clip.scale"),
+            "bf16",
+            vec![HEADS as u64, HEAD_DIM as u64],
+            "row-major",
+        );
+        add_dev(
+            format!("{p}.attn.rel_l2_clip.scale"),
+            "bf16",
+            vec![HEADS as u64, D_REL as u64],
+            "row-major",
+        );
+        add_dev(
+            format!("{p}.attn.rel_logits_proj.proj"),
+            "bf16",
+            vec![D_REL as u64, REL_EXTENT as u64],
+            "row-major",
+        );
+        add_dev(
+            format!("{p}.attn_sconv.weight"),
+            "bf16",
+            vec![HIDDEN_SIZE as u64, 1, SCONV_K as u64],
+            "row-major",
+        );
+        add_dev(
+            format!("{p}.mlp_norm.weight"),
+            "bf16",
+            vec![HIDDEN_SIZE as u64],
+            "row-major",
+        );
+        add_dev(
+            format!("{p}.mlp_sconv.weight"),
+            "bf16",
+            vec![HIDDEN_SIZE as u64, 1, SCONV_K as u64],
+            "row-major",
+        );
+        add_dev(
+            format!("{p}.mlp.gate.weight"),
+            "bf16",
+            vec![NUM_EXPERTS as u64, HIDDEN_SIZE as u64],
+            "row-major",
+        );
+        add_dev(
+            format!("{p}.mlp.gate.bias"),
+            "f32",
+            vec![NUM_EXPERTS as u64],
+            "row-major",
+        );
+
+        if is_global_layer(l) {
+            add_dev(
+                format!("{p}.q_input_norm.weight"),
+                "bf16",
+                vec![HIDDEN_SIZE as u64],
+                "row-major",
+            );
+            add_dev(
+                format!("{p}.k_input_norm.weight"),
+                "bf16",
+                vec![HIDDEN_SIZE as u64],
+                "row-major",
+            );
+            add_dev(
+                format!("{p}.v_input_norm.weight"),
+                "bf16",
+                vec![HIDDEN_SIZE as u64],
+                "row-major",
+            );
+            add_dev(
+                format!("{p}.attn.k_sconv.static_w"),
+                "bf16",
+                vec![SCONV_K as u64, KV_DIM as u64],
+                "row-major",
+            );
+            add_dev(
+                format!("{p}.attn.k_sconv.weight_proj"),
+                "bf16",
+                vec![(KV_HEADS * SCONV_K) as u64, HIDDEN_SIZE as u64],
+                "row-major",
+            );
+            add_dev(
+                format!("{p}.attn.v_sconv.static_w"),
+                "bf16",
+                vec![SCONV_K as u64, KV_DIM as u64],
+                "row-major",
+            );
+            add_dev(
+                format!("{p}.attn.v_sconv.weight_proj"),
+                "bf16",
+                vec![(KV_HEADS * SCONV_K) as u64, HIDDEN_SIZE as u64],
+                "row-major",
+            );
+        } else {
+            add_dev(
+                format!("{p}.attn_norm.weight"),
+                "bf16",
+                vec![HIDDEN_SIZE as u64],
+                "row-major",
+            );
+            add_dev(
+                format!("{p}.attn.k_sconv.weight"),
+                "bf16",
+                vec![KV_DIM as u64, 1, SCONV_K as u64],
+                "row-major",
+            );
+            add_dev(
+                format!("{p}.attn.v_sconv.weight"),
+                "bf16",
+                vec![KV_DIM as u64, 1, SCONV_K as u64],
+                "row-major",
+            );
+        }
+
+        if is_core_layer(l) {
+            for branch in ["attn", "k", "v", "mlp"] {
+                add_dev(
+                    format!("{p}.controllers.{branch}.down_weight"),
+                    "bf16",
+                    vec![GATE_RANK as u64, (2 * HIDDEN_SIZE) as u64],
+                    "row-major",
+                );
+                add_dev(
+                    format!("{p}.controllers.{branch}.forget_weight"),
+                    "bf16",
+                    vec![HIDDEN_SIZE as u64, GATE_RANK as u64],
+                    "row-major",
+                );
+                add_dev(
+                    format!("{p}.controllers.{branch}.gain_weight"),
+                    "bf16",
+                    vec![HIDDEN_SIZE as u64, GATE_RANK as u64],
+                    "row-major",
+                );
+            }
+        }
+
+        if l < NVFP4_LAYER_COUNT {
+            add_dev(
+                format!("{p}.mlp.experts.w13_weight"),
+                "u8",
+                vec![NUM_EXPERTS as u64, W13_OUT as u64, (HIDDEN_SIZE / 2) as u64],
+                "modelopt-nvfp4-weight-v1",
+            );
+            add_dev(
+                format!("{p}.mlp.experts.w13_weight_scale"),
+                "fp8e4m3",
+                vec![
+                    NUM_EXPERTS as u64,
+                    W13_OUT as u64,
+                    (HIDDEN_SIZE / 16) as u64,
+                ],
+                "modelopt-nvfp4-block-scale-v1",
+            );
+            inline_tensors.push((
+                format!("{p}.mlp.experts.w13_weight_scale_2"),
+                "f32",
+                vec![NUM_EXPERTS as u64],
+                "modelopt-nvfp4-global-scale-v1",
+                vec![0_u8; NUM_EXPERTS * 4],
+            ));
+            add_dev(
+                format!("{p}.mlp.experts.w2_weight"),
+                "u8",
+                vec![
+                    NUM_EXPERTS as u64,
+                    HIDDEN_SIZE as u64,
+                    (INTERMEDIATE_SIZE / 2) as u64,
+                ],
+                "modelopt-nvfp4-weight-v1",
+            );
+            add_dev(
+                format!("{p}.mlp.experts.w2_weight_scale"),
+                "fp8e4m3",
+                vec![
+                    NUM_EXPERTS as u64,
+                    HIDDEN_SIZE as u64,
+                    (INTERMEDIATE_SIZE / 16) as u64,
+                ],
+                "modelopt-nvfp4-block-scale-v1",
+            );
+            inline_tensors.push((
+                format!("{p}.mlp.experts.w2_weight_scale_2"),
+                "f32",
+                vec![NUM_EXPERTS as u64],
+                "modelopt-nvfp4-global-scale-v1",
+                vec![0_u8; NUM_EXPERTS * 4],
+            ));
+        } else {
+            add_dev(
+                format!("{p}.mlp.experts.w13_weight"),
+                "fp8e4m3",
+                vec![NUM_EXPERTS as u64, W13_OUT as u64, HIDDEN_SIZE as u64],
+                "mxfp8-e4m3-weight-v1",
+            );
+            add_dev(
+                format!("{p}.mlp.experts.w13_weight_scale"),
+                "u8",
+                vec![
+                    NUM_EXPERTS as u64,
+                    W13_OUT as u64,
+                    (HIDDEN_SIZE / 32) as u64,
+                ],
+                "mxfp8-ue8m0-scale-v1",
+            );
+            add_dev(
+                format!("{p}.mlp.experts.w2_weight"),
+                "fp8e4m3",
+                vec![
+                    NUM_EXPERTS as u64,
+                    HIDDEN_SIZE as u64,
+                    INTERMEDIATE_SIZE as u64,
+                ],
+                "mxfp8-e4m3-weight-v1",
+            );
+            add_dev(
+                format!("{p}.mlp.experts.w2_weight_scale"),
+                "u8",
+                vec![
+                    NUM_EXPERTS as u64,
+                    HIDDEN_SIZE as u64,
+                    (INTERMEDIATE_SIZE / 32) as u64,
+                ],
+                "mxfp8-ue8m0-scale-v1",
+            );
+        }
+    }
+
+    assert_eq!(inline_tensors.len(), 40);
+    assert_eq!(device_tensors.len(), 742);
+    assert_eq!(inline_tensors.len() + device_tensors.len(), 782);
+
+    let inline_digests: Vec<String> = inline_tensors
+        .iter()
+        .map(|(_, _, _, _, payload)| sha256(payload).hex())
+        .collect();
+
+    let mut offsets = vec![0_usize; inline_tensors.len()];
+    let mut file_bytes = 0_usize;
+    let mut header = String::new();
+    for _ in 0..8 {
+        let mut lines = vec![
+            "sm80-exec/v3".to_owned(),
+            "model thinkingmachines/Inkling-2-Mini".to_owned(),
+            format!("config_sha256 {}", "00".repeat(32)),
+            format!("checkpoint {SHARD} {}", sha256(&shard_data).hex()),
+            format!("kernel inkling2 synthetic {}", "00".repeat(32)),
+            "exporter export_inkling2.py v3".to_owned(),
+            "shape inkling2_loop 0..23 visits 48 batch 1..32 spec 7".to_owned(),
+            "alignment 256".to_owned(),
+            format!("file_bytes {file_bytes}"),
+        ];
+        for (state_name, dt) in [
+            ("swa_key", "bf16"),
+            ("swa_value", "bf16"),
+            ("global_key", "bf16"),
+            ("global_value", "bf16"),
+            ("sconv_k", "f32"),
+            ("sconv_v", "f32"),
+            ("sconv_attn", "f32"),
+            ("sconv_mlp", "f32"),
+            ("position", "i64"),
+        ] {
+            lines.push(format!("state {state_name} {dt} 1 row-major"));
+        }
+        for tol in ["layer_output", "attention", "sconv", "logits"] {
+            lines.push(format!("tolerance {tol} 0.02 0.02"));
+        }
+        lines.push(format!("tensor_count {}", inline_tensors.len()));
+        for (idx, (name, dt, shape, layout, payload)) in inline_tensors.iter().enumerate() {
+            let s = shape
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            lines.push(format!(
+                "tensor {name} {dt} {s} {layout} {} {} {}",
+                offsets[idx],
+                payload.len(),
+                inline_digests[idx]
+            ));
+        }
+        for (name, dt, shape, layout, total_bytes) in &device_tensors {
+            let s = shape
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let (range_len, range_sha) = if *total_bytes == 512 {
+                (512_u64, &range_512_sha)
+            } else {
+                (256_u64, &range_256_sha)
+            };
+            let zero_tail = total_bytes - range_len;
+            lines.push(format!(
+                "device_tensor {name} {dt} {s} {layout} 1 {zero_tail}"
+            ));
+            lines.push(format!(
+                "device_range {name} {SHARD} 0 {range_len} {range_sha}"
+            ));
+        }
+        for (name, _, _, _, _) in &inline_tensors {
+            lines.push(format!(
+                "provenance {name} amax-div-outer-scale-denom synthetic"
+            ));
+        }
+        for (name, _, _, _, _) in &device_tensors {
+            lines.push(format!("provenance {name} copy {name}"));
+        }
+        lines.push("end".to_owned());
+        header = lines.join("\n") + "\n";
+
+        let mut cursor = header.len().next_multiple_of(256);
+        let mut next_offsets = Vec::with_capacity(inline_tensors.len());
+        for (_, _, _, _, payload) in &inline_tensors {
+            next_offsets.push(cursor);
+            cursor = (cursor + payload.len()).next_multiple_of(256);
+        }
+        if next_offsets == offsets && cursor == file_bytes {
+            break;
+        }
+        offsets = next_offsets;
+        file_bytes = cursor;
+    }
+
+    let mut out = vec![0_u8; file_bytes];
+    out[..header.len()].copy_from_slice(header.as_bytes());
+    for (idx, (_, _, _, _, payload)) in inline_tensors.iter().enumerate() {
+        out[offsets[idx]..offsets[idx] + payload.len()].copy_from_slice(payload);
+    }
+    out
+}
+
+fn mock_options(checkpoint_dir: &Path) -> Inkling2ExecutorOptions {
+    Inkling2ExecutorOptions {
+        max_slots: 4,
+        max_context: 2048,
+        max_step_tokens: 80,
+        cuda_graph: false,
+        cublaslt_autotune_startup: false,
+        cublaslt_tuning: None,
+        capture_dspark_taps: true,
+        cublaslt_library: None,
+        host_dir: Some(checkpoint_dir.to_path_buf()),
+        host_tensors: None,
+        use_mock_blas: true,
+    }
+}
+
+#[test]
+fn vram_footprint_accounting_is_exact_and_validates_memory_limit() {
+    let fp = Inkling2VramFootprint::estimate(16, 8192, 80, 74, true).unwrap();
+    assert_eq!(fp.swa_kv_bytes, 40 * 2 * 16 * SLIDING_WINDOW * KV_DIM * 2);
+    assert_eq!(fp.global_kv_bytes, 8 * 2 * 16 * 8192 * KV_DIM * 2);
+    assert_eq!(
+        fp.sconv_state_bytes,
+        48 * 16 * 3 * (2 * KV_DIM + 2 * HIDDEN_SIZE) * 4
+    );
+    assert_eq!(
+        fp.sconv_window_bytes,
+        48 * 16 * 11 * (2 * KV_DIM + 2 * HIDDEN_SIZE) * 4
+    );
+    assert_eq!(
+        fp.total_bytes,
+        fp.weights_bytes
+            + fp.swa_kv_bytes
+            + fp.global_kv_bytes
+            + fp.sconv_state_bytes
+            + fp.sconv_window_bytes
+            + fp.scratch_bytes
+    );
+    // Turning off DSpark taps saves exactly `max_step_tokens * 4 * HIDDEN_SIZE * 2` bytes.
+    let fp_no_taps = Inkling2VramFootprint::estimate(16, 8192, 80, 74, false).unwrap();
+    assert_eq!(
+        fp.scratch_bytes - fp_no_taps.scratch_bytes,
+        80 * 4 * HIDDEN_SIZE * 2
+    );
+
+    // 1M context x 16 slots exceeds 64 GiB mock GPU VRAM and is rejected cleanly before alloc.
+    let ctx = mock_context();
+    let dir = TempDir::new("oom");
+    let kdirs = write_mock_kernel_packs(&dir.0, false);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let mut opts = mock_options(&dir.0);
+    opts.max_slots = 16;
+    opts.max_context = MAX_CONTEXT_LIMIT;
+    let err = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts)
+        .err()
+        .unwrap();
+    assert!(matches!(err, ExecutorError::DeviceMemory { .. }), "{err}");
+}
+
+#[test]
+fn forward_48_visits_exact_launch_counts_cache_isolation_and_dspark_taps() {
+    let ctx = mock_context();
+    let dir = TempDir::new("forward");
+    let kdirs = write_mock_kernel_packs(&dir.0, false);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+
+    // Verify startup preprocessing launches: 20 NVFP4 layers x 2 + 4 MXFP8 layers x 2.
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, mock_options(&dir.0)).unwrap();
+    let init_launches = mock::launches();
+    let count_init = |name: &str| init_launches.iter().filter(|l| l.name == name).count();
+    assert_eq!(count_init("marlin_repack_nvfp4"), 40);
+    assert_eq!(count_init("marlin_nvfp4_scale_reduce"), 40);
+    assert_eq!(count_init("marlin_nvfp4_process_scales"), 40);
+    assert_eq!(count_init("marlin_nvfp4_process_global_scales"), 40);
+    assert_eq!(count_init("marlin_repack_mxfp8"), 8);
+    assert_eq!(count_init("marlin_mxfp8_process_scales"), 8);
+
+    // Small-M decode (`M = 1`): uses `message_gate_fused_cuda` on passes 1-2 (24 visits x 4 = 96).
+    let req = exec.admit().unwrap();
+    mock::clear_launches();
+    mock::clear_device_copies();
+    let out = exec
+        .step(&[Inkling2StepRequest {
+            request: req,
+            token_ids: vec![42],
+        }])
+        .unwrap();
+    assert_eq!(out.tokens, 1);
+    assert_eq!(out.topk_logits.len(), TOPK_CANDIDATES);
+    assert_eq!(out.topk_ids.len(), TOPK_CANDIDATES);
+    assert_eq!(out.argmax.len(), 1);
+    assert!(out.dspark_taps_captured);
+    assert!(exec.dspark_taps_device().is_some());
+    assert_eq!(exec.committed_position(req).unwrap(), 0);
+
+    let launches = mock::launches();
+    let count = |name: &str| launches.iter().filter(|l| l.name == name).count();
+    assert_eq!(count("inkling_qkv_prep_cuda"), 48);
+    assert_eq!(count("inkling_swa_attn_cuda"), 40);
+    assert_eq!(count("inkling_global_attn_split_cuda"), 8);
+    assert_eq!(count("inkling_global_attn_merge_cuda"), 8);
+    assert_eq!(count("dynamic_sconv4_cuda"), 16); // 8 global visits x (K, V)
+    assert_eq!(count("static_sconv4_cuda"), 176); // 40 SWA x (K, V) + 48 x (attn, mlp)
+    assert_eq!(count("attn_residual_cuda"), 120); // 24 msg + 39 SWA + 8 Global + 48 MLP + 1 final
+    assert_eq!(count("message_gate_fused_cuda"), 96); // 24 core pass 1-2 visits x 4 branches
+    assert_eq!(count("dual_rmsnorm_concat_bf16_cuda"), 0);
+    // 40 non-block-boundary visits use `message_gate_apply_cuda` for exact FP32 `x + attn_sconv`.
+    assert_eq!(count("message_gate_apply_cuda"), 40);
+    assert_eq!(count("router_sigmoid_top8_bf16_cuda"), 48);
+    assert_eq!(count("marlin_moe_align8_e128_k8"), 48);
+    assert_eq!(count("softcapped_swiglu_interleaved_cuda"), 48);
+    assert_eq!(count("moe_reduce_top8_bf16_cuda"), 48);
+    // Verify Inkling-2 MoE FP32-weighted reduction parity:
+    // - every Marlin Stage 1 (w13) & Stage 2 (w2) GEMM passes `mul_topk_weights == 0` (arg 14)
+    //   so NVFP4 keeps full FP32 global_scale rescaling before BF16 conversion;
+    // - every `moe_reduce_top8_bf16_cuda` launch passes `apply_weights == 1` (arg 5).
+    for launch in launches.iter().filter(|l| {
+        l.name.starts_with("marlin_nvfp4_m8_") || l.name.starts_with("marlin_mxfp8_m8_")
+    }) {
+        assert_eq!(
+            launch.arguments.get(14).copied(),
+            Some(0),
+            "Marlin MoE {} must keep mul_topk_weights=0, got {:?}",
+            launch.name,
+            launch.arguments.get(14)
+        );
+    }
+    for launch in launches
+        .iter()
+        .filter(|l| l.name == "moe_reduce_top8_bf16_cuda")
+    {
+        assert_eq!(
+            launch.arguments.get(5).copied(),
+            Some(1),
+            "moe_reduce_top8_bf16_cuda must pass apply_weights=1, got {:?}",
+            launch.arguments.get(5)
+        );
+    }
+    let nvfp4_gemms = launches
+        .iter()
+        .filter(|l| l.name.starts_with("marlin_nvfp4_"))
+        .count();
+    let mxfp8_gemms = launches
+        .iter()
+        .filter(|l| l.name.starts_with("marlin_mxfp8_"))
+        .count();
+    assert_eq!(nvfp4_gemms, 88); // 44 NVFP4 visits x (w13, w2)
+    assert_eq!(mxfp8_gemms, 8); // 4 MXFP8 visits x (w13, w2)
+    assert_eq!(count("lm_topk_softcap_f32_split_cuda"), 1);
+    assert_eq!(count("lm_topk_softcap_f32_merge_cuda"), 1);
+
+    // Verify 48-visit cache isolation: every visit uses distinct K/V cache pointers and
+    // distinct `sconv4` state pointers (40 distinct SWA K + 8 distinct Global K = 48 unique!).
+    let swa_k_ptrs: HashSet<u64> = exec.pools.swa_kv.iter().map(|kv| kv.k.address()).collect();
+    let global_k_ptrs: HashSet<u64> = exec
+        .pools
+        .global_kv
+        .iter()
+        .map(|kv| kv.k.address())
+        .collect();
+    assert_eq!(swa_k_ptrs.len(), NUM_SWA_VISITS);
+    assert_eq!(global_k_ptrs.len(), NUM_GLOBAL_VISITS);
+    assert!(swa_k_ptrs.is_disjoint(&global_k_ptrs));
+    let sconv_k_ptrs: HashSet<u64> = exec
+        .pools
+        .sconv
+        .iter()
+        .map(|s| s.k_state.address())
+        .collect();
+    assert_eq!(sconv_k_ptrs.len(), NUM_VISITS);
+
+    // Verify DSpark tap captures: 4 strided D2D copies into `dspark_taps_bf16` at tap slots 0..4!
+    let taps_buf = exec.dspark_taps_device().unwrap();
+    let taps_addr = taps_buf.address();
+    let x_bf16_addr = exec.scratch.x_bf16.address();
+    let final_normed_addr = exec.scratch.final_normed_bf16.address();
+    let copies = mock::device_copies();
+    let expected_tap_dests = [
+        taps_addr,
+        taps_addr + (HIDDEN_SIZE * 2) as u64,
+        taps_addr + (2 * HIDDEN_SIZE * 2) as u64,
+        taps_addr + (3 * HIDDEN_SIZE * 2) as u64,
+    ];
+    let tap_copies: Vec<_> = copies
+        .iter()
+        .filter(|c| expected_tap_dests.contains(&c.destination))
+        .copied()
+        .collect();
+    assert_eq!(tap_copies.len(), 4);
+    for (slot_idx, copy) in tap_copies.iter().enumerate() {
+        assert_eq!(copy.destination, expected_tap_dests[slot_idx]);
+        assert_eq!(copy.bytes, HIDDEN_SIZE * 2);
+        let expected_src = if slot_idx < 3 {
+            x_bf16_addr
+        } else {
+            final_normed_addr
+        };
+        assert_eq!(copy.source, expected_src);
+    }
+
+    // Verify `pre_loop` snapshot (visit 6) and reset (visits 18, 30) D2D copies.
+    let pre_loop_addr = exec.scratch.pre_loop_x_f32.address();
+    let prev_blocks_addr = exec.scratch.prev_blocks_f32.address();
+    let prev_partial_addr = exec.scratch.prev_partial_f32.address();
+    let x_f32_addr = exec.scratch.x_f32.address();
+    assert_eq!(
+        copies
+            .iter()
+            .filter(|c| c.source == x_f32_addr && c.destination == pre_loop_addr)
+            .count(),
+        1
+    );
+    assert_eq!(
+        copies
+            .iter()
+            .filter(|c| c.source == pre_loop_addr && c.destination == x_f32_addr)
+            .count(),
+        2
+    );
+    assert_eq!(
+        copies
+            .iter()
+            .filter(|c| c.destination == prev_blocks_addr)
+            .count(),
+        2
+    );
+    assert_eq!(
+        copies
+            .iter()
+            .filter(|c| c.destination == prev_partial_addr)
+            .count(),
+        2
+    );
+
+    // Large-M prefill (`M = 16 > 8`): switches MessageGate from fused to cuBLASLt split path.
+    mock::clear_launches();
+    let out_large = exec
+        .step(&[Inkling2StepRequest {
+            request: req,
+            token_ids: vec![7; 16],
+        }])
+        .unwrap();
+    assert_eq!(out_large.tokens, 16);
+    assert_eq!(exec.committed_position(req).unwrap(), 16);
+    let large_launches = mock::launches();
+    let count_large = |name: &str| large_launches.iter().filter(|l| l.name == name).count();
+    assert_eq!(count_large("message_gate_fused_cuda"), 0);
+    assert_eq!(count_large("dual_rmsnorm_concat_bf16_cuda"), 96);
+    assert_eq!(count_large("message_gate_apply_cuda"), 96 + 40);
+}
+
+#[test]
+fn fork_copies_all_committed_state_and_rejects_pending_verify() {
+    let ctx = mock_context();
+    let dir = TempDir::new("fork");
+    let kdirs = write_mock_kernel_packs(&dir.0, false);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, mock_options(&dir.0)).unwrap();
+
+    let src = exec.admit().unwrap();
+    exec.step(&[Inkling2StepRequest {
+        request: src,
+        token_ids: vec![10, 11, 12],
+    }])
+    .unwrap();
+    assert_eq!(exec.committed_position(src).unwrap(), 2);
+
+    mock::clear_device_copies();
+    let forked = exec.fork(src).unwrap();
+    assert_ne!(src.slot_index(), forked.slot_index());
+    assert_eq!(exec.committed_position(forked).unwrap(), 2);
+    // 40 SWA (K+V) + 8 Global (K+V) + 48 x 4 sconv states = 80 + 16 + 192 = 288 D2D copies!
+    assert_eq!(mock::device_copies().len(), 40 * 2 + 8 * 2 + 48 * 4);
+
+    // Start a speculative verify on `src`; forking or stepping `src` before commit must fail.
+    exec.step_verify(&[Inkling2StepRequest {
+        request: src,
+        token_ids: vec![13, 14, 15, 16],
+    }])
+    .unwrap();
+    assert!(matches!(exec.fork(src), Err(ExecutorError::StepPending)));
+    assert!(matches!(
+        exec.step(&[Inkling2StepRequest {
+            request: src,
+            token_ids: vec![17],
+        }]),
+        Err(ExecutorError::StepPending)
+    ));
+}
+
+#[test]
+fn speculative_commit_rewinds_position_and_launches_all_192_sconv_commits() {
+    let ctx = mock_context();
+    let dir = TempDir::new("commit");
+    let kdirs = write_mock_kernel_packs(&dir.0, false);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, mock_options(&dir.0)).unwrap();
+
+    let req = exec.admit().unwrap();
+    exec.step(&[Inkling2StepRequest {
+        request: req,
+        token_ids: vec![1, 2],
+    }])
+    .unwrap();
+    assert_eq!(exec.committed_position(req).unwrap(), 1);
+
+    // Test every acceptance value 0..=7 on 8-token verify blocks.
+    for accepted in 0..=MAX_SPEC_TOKENS {
+        let before = exec.committed_position(req).unwrap();
+        exec.step_verify(&[Inkling2StepRequest {
+            request: req,
+            token_ids: vec![5; MAX_VERIFY_LEN],
+        }])
+        .unwrap();
+        // Committed position does not advance until `commit`.
+        assert_eq!(exec.committed_position(req).unwrap(), before);
+        // Out-of-range acceptance (> 7) is rejected cleanly.
+        assert!(matches!(
+            exec.commit(&[(req, MAX_SPEC_TOKENS + 1)]),
+            Err(ExecutorError::InvalidAcceptance { maximum: 7 })
+        ));
+
+        mock::clear_launches();
+        exec.commit(&[(req, accepted)]).unwrap();
+        assert_eq!(
+            exec.committed_position(req).unwrap(),
+            before + (accepted as i64) + 1
+        );
+        let commit_launches = mock::launches()
+            .iter()
+            .filter(|l| l.name == "sconv4_commit_cuda")
+            .count();
+        assert_eq!(commit_launches, NUM_VISITS * 4);
+    }
+
+    // Committing when no verify is pending fails with NoStep.
+    assert!(matches!(
+        exec.commit(&[(req, 0)]),
+        Err(ExecutorError::NoStep)
+    ));
+}
+
+#[test]
+fn cuda_graph_capture_and_replay_buckets_t1_t4_t8() {
+    let ctx = mock_context();
+    let dir = TempDir::new("graphs");
+    let kdirs = write_mock_kernel_packs(&dir.0, true);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let mut opts = mock_options(&dir.0);
+    opts.cuda_graph = true;
+    opts.max_slots = 8;
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts).unwrap();
+
+    let mut slots = Vec::new();
+    for _ in 0..8 {
+        slots.push(exec.admit().unwrap());
+    }
+
+    // T = 1: first call captures + launches graph #1; second call replays without recapturing.
+    mock::clear_graph_launches();
+    mock::clear_calls();
+    exec.step(&[Inkling2StepRequest {
+        request: slots[0],
+        token_ids: vec![1],
+    }])
+    .unwrap();
+    assert_eq!(exec.graph_bucket_count(), 1);
+    assert_eq!(mock::graph_launch_count(), 1);
+    assert!(mock::calls().contains(&Operation::StreamBeginCapture));
+
+    mock::clear_calls();
+    exec.step(&[Inkling2StepRequest {
+        request: slots[0],
+        token_ids: vec![2],
+    }])
+    .unwrap();
+    assert_eq!(exec.graph_bucket_count(), 1);
+    assert_eq!(mock::graph_launch_count(), 2);
+    assert!(!mock::calls().contains(&Operation::StreamBeginCapture));
+
+    // T = 4 (4 decode requests x 1 token): captures bucket #2 and replays.
+    let batch4: Vec<_> = slots[0..4]
+        .iter()
+        .map(|&r| Inkling2StepRequest {
+            request: r,
+            token_ids: vec![3],
+        })
+        .collect();
+    exec.step(&batch4).unwrap();
+    assert_eq!(exec.graph_bucket_count(), 2);
+    mock::clear_calls();
+    exec.step(&batch4).unwrap();
+    assert_eq!(exec.graph_bucket_count(), 2);
+    assert!(!mock::calls().contains(&Operation::StreamBeginCapture));
+
+    // T = 8 (1 speculative verify request x 8 tokens): captures bucket #3 and replays after commit.
+    exec.step_verify(&[Inkling2StepRequest {
+        request: slots[4],
+        token_ids: vec![9; 8],
+    }])
+    .unwrap();
+    assert_eq!(exec.graph_bucket_count(), 3);
+    exec.commit(&[(slots[4], 3)]).unwrap();
+    mock::clear_calls();
+    exec.step_verify(&[Inkling2StepRequest {
+        request: slots[4],
+        token_ids: vec![9; 8],
+    }])
+    .unwrap();
+    assert_eq!(exec.graph_bucket_count(), 3);
+    assert!(!mock::calls().contains(&Operation::StreamBeginCapture));
+    exec.commit(&[(slots[4], 0)]).unwrap();
+}
+
+#[test]
+fn prefill_chunk_up_to_256_works_and_rejects_above_limit_or_context() {
+    let ctx = mock_context();
+    let dir = TempDir::new("prefill256");
+    let kdirs = write_mock_kernel_packs(&dir.0, false);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let mut opts = mock_options(&dir.0);
+    opts.max_step_tokens = 256;
+    opts.max_context = 300;
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts).unwrap();
+
+    let req = exec.admit().unwrap();
+    let out = exec
+        .step(&[Inkling2StepRequest {
+            request: req,
+            token_ids: vec![4; 256],
+        }])
+        .unwrap();
+    assert_eq!(out.tokens, 256);
+    assert_eq!(exec.committed_position(req).unwrap(), 255);
+
+    // > 256 tokens in one step is rejected.
+    assert!(matches!(
+        exec.step(&[Inkling2StepRequest {
+            request: req,
+            token_ids: vec![4; 257],
+        }]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    // Exceeding max_context (256 + 45 = 301 > 300) is rejected.
+    assert!(matches!(
+        exec.step(&[Inkling2StepRequest {
+            request: req,
+            token_ids: vec![4; 45],
+        }]),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    // Options > 256 max_step_tokens rejected at load time.
+    let mut bad_opts = mock_options(&dir.0);
+    bad_opts.max_step_tokens = 257;
+    assert!(matches!(
+        Inkling2Executor::load(&ctx, &pkg, &kdirs, bad_opts),
+        Err(ExecutorError::InvalidPackage(_))
+    ));
+}
+
+#[test]
+fn manifest_tampering_sha256_missing_kernel_and_wrong_abi_are_rejected() {
+    let ctx = mock_context();
+    let base_dir = TempDir::new("tamper-base");
+    let pkg_bytes = build_synthetic_inkling2_package(&base_dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+
+    // 1. Corrupt cubin SHA-256 rejected BEFORE `cuModuleLoadData`.
+    let bad_sha = TempDir::new("tamper-sha");
+    let kdirs = write_mock_kernel_packs(&bad_sha.0, false);
+    std::fs::write(
+        kdirs.inkling_ops_cuda.join("inkling_ops.cubin"),
+        b"tampered",
+    )
+    .unwrap();
+    mock::clear_calls();
+    let err = Inkling2Executor::load(&ctx, &pkg, &kdirs, mock_options(&base_dir.0))
+        .err()
+        .unwrap();
+    assert!(matches!(err, ExecutorError::KernelHashMismatch(_)), "{err}");
+
+    // 2. Missing required kernel rejected.
+    let missing_k = TempDir::new("tamper-missing");
+    let kdirs = write_mock_kernel_packs(&missing_k.0, false);
+    let manifest_path = kdirs.inkling_attn_cuda.join("manifest.json");
+    let text = std::fs::read_to_string(&manifest_path).unwrap();
+    std::fs::write(
+        &manifest_path,
+        text.replace("inkling_swa_attn_cuda", "unknown_missing_kernel"),
+    )
+    .unwrap();
+    let err = Inkling2Executor::load(&ctx, &pkg, &kdirs, mock_options(&base_dir.0))
+        .err()
+        .unwrap();
+    assert!(matches!(err, ExecutorError::Manifest(_)), "{err}");
+
+    // 3. Wrong kernel argument ABI type rejected.
+    let bad_abi = TempDir::new("tamper-abi");
+    let kdirs = write_mock_kernel_packs(&bad_abi.0, false);
+    let manifest_path = kdirs.inkling_moe_cuda.join("manifest.json");
+    let text = std::fs::read_to_string(&manifest_path).unwrap();
+    std::fs::write(
+        &manifest_path,
+        text.replacen(
+            "\"name\": \"route_scale\", \"type\": \"fp32\"",
+            "\"name\": \"route_scale\", \"type\": \"i32\"",
+            1,
+        ),
+    )
+    .unwrap();
+    let err = Inkling2Executor::load(&ctx, &pkg, &kdirs, mock_options(&base_dir.0))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, ExecutorError::KernelArgumentMismatch(ref name) if name == "router_sigmoid_top8_bf16_cuda"),
+        "{err}"
+    );
+}
+
+#[test]
+fn swa_ring_wrap_speculative_backup_and_restore_past_1024() {
+    let ctx = mock_context();
+    let dir = TempDir::new("swa-wrap");
+    let kdirs = write_mock_kernel_packs(&dir.0, false);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let mut opts = mock_options(&dir.0);
+    opts.max_slots = 2;
+    opts.max_context = 2048;
+    opts.max_step_tokens = 256;
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts).unwrap();
+
+    let req = exec.admit().unwrap();
+    // Advance to committed_pos = 1020 (next start_pos = 1021), which wraps mid-draft across 1024.
+    for _ in 0..3 {
+        exec.step(&[Inkling2StepRequest {
+            request: req,
+            token_ids: vec![1; 256],
+        }])
+        .unwrap();
+    }
+    exec.step(&[Inkling2StepRequest {
+        request: req,
+        token_ids: vec![1; 253],
+    }])
+    .unwrap();
+    assert_eq!(exec.committed_position(req).unwrap(), 1020);
+
+    // Split wrap: start_pos = 1021, len = 8 -> draft positions 1022..=1028 ->
+    // first_chunk = 2 (1022, 1023), second_chunk = 5 (0..=4) -> 4 copies per SWA visit = 160!
+    let bak_ranges: Vec<(u64, u64)> = exec
+        .pools
+        .swa_rollback_kv
+        .iter()
+        .flat_map(|kv| {
+            [
+                (kv.k.address(), kv.k.address() + kv.k.byte_len() as u64),
+                (kv.v.address(), kv.v.address() + kv.v.byte_len() as u64),
+            ]
+        })
+        .collect();
+    let in_bak = |addr: u64| bak_ranges.iter().any(|&(lo, hi)| addr >= lo && addr < hi);
+
+    mock::clear_device_copies();
+    exec.step_verify(&[Inkling2StepRequest {
+        request: req,
+        token_ids: vec![2; MAX_VERIFY_LEN],
+    }])
+    .unwrap();
+    let bak_writes = mock::device_copies()
+        .iter()
+        .filter(|c| in_bak(c.destination))
+        .count();
+    assert_eq!(bak_writes, NUM_SWA_VISITS * 4);
+
+    // Accept 1 draft token (keep = 2, rejected = 6: positions 1023 + 0..=4 -> 2 chunks = 160 restores).
+    mock::clear_device_copies();
+    exec.commit(&[(req, 1)]).unwrap();
+    assert_eq!(exec.committed_position(req).unwrap(), 1022);
+    let restore_reads = mock::device_copies()
+        .iter()
+        .filter(|c| in_bak(c.source))
+        .count();
+    assert_eq!(restore_reads, NUM_SWA_VISITS * 4);
+
+    // Contiguous wrap: now start_pos = 1023, len = 8 -> draft positions 1024..=1030 ->
+    // ring 0..=6 (1 contiguous chunk -> 80 backup copies).
+    mock::clear_device_copies();
+    exec.step_verify(&[Inkling2StepRequest {
+        request: req,
+        token_ids: vec![3; MAX_VERIFY_LEN],
+    }])
+    .unwrap();
+    let bak_writes_contig = mock::device_copies()
+        .iter()
+        .filter(|c| in_bak(c.destination))
+        .count();
+    assert_eq!(bak_writes_contig, NUM_SWA_VISITS * 2);
+
+    // Accept 2 draft tokens (keep = 3, rejected = 5: ring 2..=6 -> 80 restore copies of 5 rows).
+    mock::clear_device_copies();
+    exec.commit(&[(req, 2)]).unwrap();
+    assert_eq!(exec.committed_position(req).unwrap(), 1025);
+    let restore_contig: Vec<_> = mock::device_copies()
+        .iter()
+        .filter(|c| in_bak(c.source))
+        .copied()
+        .collect();
+    assert_eq!(restore_contig.len(), NUM_SWA_VISITS * 2);
+    for copy in &restore_contig {
+        assert_eq!(copy.bytes, 5 * KV_DIM * 2);
+    }
+}
+
+#[test]
+fn startup_cublaslt_autotune_export_and_reload_tuning() {
+    let ctx = mock_context();
+    let dir = TempDir::new("autotune");
+    let kdirs = write_mock_kernel_packs(&dir.0, false);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+
+    blas_mock::clear_calls();
+    let mut opts = mock_options(&dir.0);
+    opts.max_step_tokens = 16;
+    opts.cublaslt_autotune_startup = true;
+    let exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts).unwrap();
+    let exported = exec.export_cublaslt_tuning();
+    // Covers all 7 BF16 dense shapes for M in {1,4,8,16} + MessageGate down for M=16.
+    assert_eq!(exported.entries.len(), 7 * 4 + 1);
+    assert!(exported.entries.iter().any(|e| e.n == Q_DIM as u32));
+    assert!(exported.entries.iter().any(|e| e.n == NUM_EXPERTS as u32));
+    assert!(exported.entries.iter().any(|e| e.n == GATE_RANK as u32));
+    // FP32 unembed (`n = VOCAB_SIZE`) was also autotuned into `plans_f32` with R_32F (0) layout.
+    assert!(blas_mock::calls().iter().any(|c| matches!(
+        c,
+        blas_mock::Call::LayoutCreate {
+            data_type: 0,
+            rows,
+            ..
+        } if *rows == VOCAB_SIZE as u64
+    )));
+
+    // Reloading with the exported tuning skips autotuning and executes cleanly.
+    let mut reload_opts = mock_options(&dir.0);
+    reload_opts.max_step_tokens = 16;
+    reload_opts.cublaslt_tuning = Some(exported);
+    let mut exec2 = Inkling2Executor::load(&ctx, &pkg, &kdirs, reload_opts).unwrap();
+    let req = exec2.admit().unwrap();
+    let out = exec2
+        .step(&[Inkling2StepRequest {
+            request: req,
+            token_ids: vec![5, 6],
+        }])
+        .unwrap();
+    assert_eq!(out.tokens, 2);
+}
+
+#[test]
+fn embed_host_row_reads_exact_bf16_and_rejects_invalid_token_id() {
+    let ctx = mock_context();
+    let dir = TempDir::new("embed-row");
+    let kdirs = write_mock_kernel_packs(&dir.0, false);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, mock_options(&dir.0)).unwrap();
+
+    let mut row = vec![0_u16; HIDDEN_SIZE];
+    exec.embed_host_row(0, &mut row).unwrap();
+    assert!(row.iter().all(|&v| v == 0));
+
+    // Out-of-range and negative token IDs are rejected cleanly.
+    assert!(matches!(
+        exec.embed_host_row(-1, &mut row),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    assert!(matches!(
+        exec.embed_host_row(VOCAB_SIZE as i32, &mut row),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+    let mut short = vec![0_u16; HIDDEN_SIZE - 1];
+    assert!(matches!(
+        exec.embed_host_row(0, &mut short),
+        Err(ExecutorError::InvalidBatch(_))
+    ));
+}
+
+#[test]
+fn gemm_bf16_to_f32_uses_fp32_output_layout() {
+    let ctx = mock_context();
+    let stream = ctx.stream().unwrap();
+    let blas = Blas::with_library(&ctx, blas_mock::library()).unwrap();
+    let ws = ctx.allocate::<u8>(CUBLAS_WORKSPACE_BYTES).unwrap();
+    let x = ctx.allocate::<u16>(4 * 16).unwrap();
+    let w = ctx.allocate::<u16>(32 * 16).unwrap();
+    let y = ctx.allocate::<f32>(4 * 32).unwrap();
+
+    blas_mock::clear_calls();
+    blas.gemm_bf16_to_f32(&stream, &ws, &x, &w, &y, 4, 32, 16)
+        .unwrap();
+    let calls = blas_mock::calls();
+    let layout_types: Vec<i32> = calls
+        .iter()
+        .filter_map(|c| match c {
+            blas_mock::Call::LayoutCreate { data_type, .. } => Some(*data_type),
+            _ => None,
+        })
+        .collect();
+    // A (W) = R_16BF (14), B (X) = R_16BF (14), C/D (Y) = R_32F (0).
+    assert_eq!(layout_types, vec![14, 14, 0]);
+    let matmuls: Vec<_> = calls
+        .iter()
+        .filter_map(|c| match c {
+            blas_mock::Call::Matmul { a, b, d, .. } => Some((*a, *b, *d)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(matmuls, vec![(w.address(), x.address(), y.address())]);
+}
