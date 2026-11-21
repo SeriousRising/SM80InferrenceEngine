@@ -18,7 +18,7 @@
 
 mod kernels;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -601,6 +601,7 @@ struct LayerWeights<'ctx> {
 struct ModelWeights<'ctx> {
     embed: EmbedSource,
     embed_norm: DeviceBuffer<'ctx, u16>,      // [2304]
+    embed_norm_host: Vec<u16>,                // [2304] host copy for DSpark anchor embed_norm
     norm: DeviceBuffer<'ctx, u16>,            // [2304]
     unembed: DeviceBuffer<'ctx, u16>,         // [201024, 2304]
     output_query: DeviceBuffer<'ctx, f32>,    // [2304]
@@ -903,9 +904,97 @@ impl<'ctx> Inkling2Executor<'ctx> {
         self.scratch.dspark_taps_bf16.as_ref()
     }
 
+    /// CUDA context that owns this executor's device buffers and stream.
+    pub fn context(&self) -> &'ctx Context {
+        self.context
+    }
+
+    /// Resident target `model.llm.unembed.weight` (`[201024, 2304]` BF16) on device,
+    /// shareable zero-copy with `DSparkDrafter` via `.share()` (`883 MiB` VRAM savings).
+    pub fn unembed_device(&self) -> &DeviceBuffer<'ctx, u16> {
+        &self.weights.unembed
+    }
+
+    /// Host BF16 copy of `model.llm.embed_norm.weight` (`[2304]`).
+    pub fn embed_norm_host_bf16(&self) -> &[u16] {
+        &self.weights.embed_norm_host
+    }
+
     /// Reads one BF16 token embedding row (`[2304]`) on the host (shared with `DSparkDrafter`).
     pub fn embed_host_row(&self, token_id: i32, dst: &mut [u16]) -> Result<(), ExecutorError> {
         self.weights.embed.read_row(token_id, dst)
+    }
+
+    /// Reads `model.llm.embed.weight[token_id]` on the host and applies target `embed_norm`
+    /// RMSNorm (`eps = 1e-6`) in BF16, matching `dspark.py` 100% for `DSparkDraftRequest::anchor_embed_bf16`.
+    pub fn embed_normed_host_row(
+        &self,
+        token_id: i32,
+        dst: &mut [u16],
+    ) -> Result<(), ExecutorError> {
+        if dst.len() != HIDDEN_SIZE {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "embed_normed_host_row destination must have {HIDDEN_SIZE} elements, got {}",
+                dst.len()
+            )));
+        }
+        let mut raw = [0_u16; HIDDEN_SIZE];
+        self.weights.embed.read_row(token_id, &mut raw)?;
+        let normed =
+            super::dspark::embed_norm_bf16(&raw, &self.weights.embed_norm_host, RMS_NORM_EPS)?;
+        dst.copy_from_slice(&normed);
+        Ok(())
+    }
+
+    /// Packs selected `(row_start, row_count)` slices from `dspark_taps_device()` contiguously
+    /// into `dst` on device and synchronizes the stream so `DSparkDrafter::absorb_committed`
+    /// can safely consume `dst` on its own stream. Returns the total number of rows copied.
+    pub fn copy_dspark_taps_rows(
+        &self,
+        ranges: &[(usize, usize)],
+        dst: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<usize, ExecutorError> {
+        let taps = self.scratch.dspark_taps_bf16.as_ref().ok_or_else(|| {
+            ExecutorError::InvalidBatch("capture_dspark_taps is disabled".to_owned())
+        })?;
+        let tap_stride = 4 * HIDDEN_SIZE;
+        let mut dst_row = 0_usize;
+        for &(src_row, count) in ranges {
+            if count == 0 {
+                continue;
+            }
+            let src_end = src_row.checked_add(count).ok_or_else(|| {
+                ExecutorError::InvalidBatch("dspark taps source range overflow".to_owned())
+            })?;
+            if src_end > self.options.max_step_tokens {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "dspark taps range {src_row}..{src_end} exceeds max_step_tokens={}",
+                    self.options.max_step_tokens
+                )));
+            }
+            let dst_end = dst_row.checked_add(count).ok_or_else(|| {
+                ExecutorError::InvalidBatch("dspark taps destination range overflow".to_owned())
+            })?;
+            if dst_end * tap_stride > dst.len() {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "dspark taps destination has {} elements, need {}",
+                    dst.len(),
+                    dst_end * tap_stride
+                )));
+            }
+            self.stream.copy_device_range(
+                taps,
+                src_row * tap_stride,
+                dst,
+                dst_row * tap_stride,
+                count * tap_stride,
+            )?;
+            dst_row = dst_end;
+        }
+        if dst_row > 0 {
+            self.stream.record_event()?.synchronize()?;
+        }
+        Ok(dst_row)
     }
 
     pub fn committed_position(&self, request: Inkling2Request) -> Result<i64, ExecutorError> {
@@ -3117,6 +3206,15 @@ impl<'a, 'ctx> TensorLoader<'a, 'ctx> {
         Err(ExecutorError::MissingTensor(name.to_owned()))
     }
 
+    fn load_host_u16(&self, name: &str, expected_shape: &[u64]) -> Result<Vec<u16>, ExecutorError> {
+        read_host_bf16_tensor(
+            self.package,
+            self.host_tensors.map(Arc::as_ref),
+            name,
+            expected_shape,
+        )
+    }
+
     fn load_host_f32(&self, name: &str, expected_shape: &[u64]) -> Result<Vec<f32>, ExecutorError> {
         let expected_elems: usize = expected_shape
             .iter()
@@ -3224,12 +3322,16 @@ fn load_and_preprocess_weights<'ctx>(
     };
 
     let embed = loader.load_embed_source()?;
-    let embed_norm = loader.load_device::<u16>(
-        "model.llm.embed_norm.weight",
-        DType::Bf16,
-        &[HIDDEN_SIZE as u64],
-        Layout::RowMajor,
-    )?;
+    let embed_norm_host =
+        loader.load_host_u16("model.llm.embed_norm.weight", &[HIDDEN_SIZE as u64])?;
+    let embed_norm = ctx.allocate::<u16>(HIDDEN_SIZE)?;
+    let mut embed_norm_bytes = Vec::with_capacity(HIDDEN_SIZE * 2);
+    for &bits in &embed_norm_host {
+        embed_norm_bytes.extend_from_slice(&bits.to_le_bytes());
+    }
+    loader
+        .uploader
+        .upload_bytes_into(stream, &embed_norm_bytes, &embed_norm, 0)?;
     let norm = loader.load_device::<u16>(
         "model.llm.norm.weight",
         DType::Bf16,
@@ -3573,12 +3675,88 @@ fn load_and_preprocess_weights<'ctx>(
     Ok(ModelWeights {
         embed,
         embed_norm,
+        embed_norm_host,
         norm,
         unembed,
         output_query,
         message_queries,
         layers,
     })
+}
+
+/// Reads and SHA-256 verifies a row-major BF16 tensor on the host from either inline package
+/// bytes or `--reference-weights` `HostTensors` device ranges.
+fn read_host_bf16_tensor(
+    package: &ValidatedPackage<'_>,
+    host_tensors: Option<&HostTensors>,
+    name: &str,
+    expected_shape: &[u64],
+) -> Result<Vec<u16>, ExecutorError> {
+    let expected_elems: usize = expected_shape
+        .iter()
+        .try_fold(1_usize, |acc, &d| acc.checked_mul(d as usize))
+        .ok_or_else(|| ExecutorError::InvalidPackage(format!("{name}: shape overflow")))?;
+
+    let raw_bytes: Vec<u8> = if let Some((desc, bytes)) = package.tensor(name) {
+        check_tensor_meta(
+            name,
+            desc.dtype,
+            &desc.shape,
+            desc.layout,
+            DType::Bf16,
+            expected_shape,
+            Layout::RowMajor,
+        )?;
+        bytes.to_vec()
+    } else if let Some(host) = host_tensors
+        && let Some((desc, sources)) = host.device(name)
+    {
+        check_tensor_meta(
+            name,
+            desc.dtype,
+            &desc.shape,
+            desc.layout,
+            DType::Bf16,
+            expected_shape,
+            Layout::RowMajor,
+        )?;
+        let mut out = Vec::with_capacity(expected_elems * 2);
+        for (range, source) in desc.ranges.iter().zip(&sources) {
+            out.extend_from_slice(&verify_and_read_range(name, range, source)?);
+        }
+        out.resize(out.len() + desc.zero_tail_bytes as usize, 0);
+        out
+    } else {
+        return Err(ExecutorError::MissingTensor(name.to_owned()));
+    };
+
+    if raw_bytes.len() != expected_elems * 2 {
+        return Err(ExecutorError::InvalidPackage(format!(
+            "{name}: expected {} bytes, got {}",
+            expected_elems * 2,
+            raw_bytes.len()
+        )));
+    }
+    Ok(raw_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect())
+}
+
+/// Reads target `model.llm.unembed.weight` (`[201024, 2304]` BF16) on the host for load-time
+/// FP64 `MarkovHead` folding in `DSparkDrafter::load` (drop immediately after folding!).
+pub fn read_unembed_host_bf16(
+    package: &ValidatedPackage<'_>,
+    host_tensors: Option<&HostTensors>,
+) -> Result<Vec<u16>, ExecutorError> {
+    read_host_bf16_tensor(
+        package,
+        host_tensors,
+        "model.llm.unembed.weight",
+        &[VOCAB_SIZE as u64, HIDDEN_SIZE as u64],
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

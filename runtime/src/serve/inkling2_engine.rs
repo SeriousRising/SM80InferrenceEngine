@@ -1,0 +1,1808 @@
+//! Native serving backend for `thinkingmachines/Inkling-2-Mini` (`inkling2_loop`)
+//! with optional `DSpark` (`inkling2_dspark`) block-8 speculative decoding.
+//!
+//! Wraps [`Inkling2Executor`] (Unit I7) and `Option<DSparkDrafter>` (Unit I8) behind:
+//! - [`Inkling2BatchBackend`]: implements [`BatchBackend`] for continuous batching
+//!   (`--max-batch > 1`) with prefix caching (`retain`/`fork`), sampling + penalties,
+//!   `--thinking-budget` / `--tool-call-header-newline` forced rows, and `1..=7`
+//!   DSpark speculative drafts (greedy or `--draft-sampling`, plus `--adaptive-mtp`).
+//! - [`Inkling2Engine`]: implements [`Engine`] for single-stream serving (`--max-batch 1`).
+//! - [`load_inkling2_engine`]: loads a single-GPU `inkling2_loop` target package and
+//!   optional `inkling2_dspark` drafter onto one CUDA device with zero-copy shared
+//!   target `unembed` (`883 MiB` VRAM saved per GPU) and immediate drop of the temporary
+//!   host `unembed` copy after FP64 `MarkovHead` folding.
+
+use std::error::Error;
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::cuda::{Context, CublasLtTuning, DeviceBuffer};
+use crate::execution_package::{ExecutionPackage, ExecutionShape};
+use crate::executor::dspark::{
+    DSPARK_MAX_DRAFTS, DSPARK_NUM_TAPS, DSparkDraftRequest, DSparkDrafter, DSparkKernelDirs,
+    DSparkOptions, DSparkUnembed, verify_dspark_greedy, verify_dspark_sampled,
+};
+use crate::executor::inkling2::{
+    self, DEFAULT_MAX_STEP_TOKENS, HIDDEN_SIZE, Inkling2Executor, Inkling2ExecutorOptions,
+    Inkling2Request, Inkling2StepRequest, MAX_STEP_TOKENS_LIMIT, TOPK_CANDIDATES, VOCAB_SIZE,
+    read_unembed_host_bf16,
+};
+use crate::executor::mtp::{AdaptiveMtpConfig, ForcedRows, forced_accept, forced_rows_of};
+use crate::executor::sample::{Proposal, Sampling, SlotSampler};
+use crate::executor::{DraftVocab, ExecutorError};
+use crate::host_tensors::{HostTensors, MappedFile};
+
+use super::engine::{
+    BatchBackend, BatchPrefillInput, BatchPrefillOutcome, BatchedEngine, BatchedScheduler, Engine,
+    EngineConfig, GenerateOutcome, MtpAcceptanceStats, MtpRoundOutcome, ThinkingBudget,
+    load_draft_vocab,
+};
+use super::openai::ApiError;
+use super::tool_calls::HeaderIds;
+
+const DSPARK_STATS_LOG_INTERVAL: u64 = 256;
+
+/// Reads only the package header (zero tensor hashing) and returns its [`ExecutionShape`].
+pub fn peek_package_shape(path: &Path) -> Result<ExecutionShape, String> {
+    let mapped = MappedFile::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let parsed = ExecutionPackage::parse(mapped.bytes())
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(parsed.manifest().shape)
+}
+
+/// A fully loaded single-GPU `Inkling2Executor` plus optional `DSparkDrafter` on one device.
+pub struct LoadedInkling2 {
+    pub executor: Inkling2Executor<'static>,
+    pub drafter: Option<DSparkDrafter<'static>>,
+    pub draft_vocab: Option<Arc<DraftVocab>>,
+    pub draft_count: usize,
+    pub device: i32,
+}
+
+/// Loads a single-GPU `inkling2_loop` target executor and optional `inkling2_dspark` drafter
+/// onto `device`. Reuses `executor.unembed_device().share()` zero-copy for full-vocab DSpark
+/// (saving 883 MiB VRAM per GPU) and drops the host `unembed` buffer immediately after load.
+pub fn load_inkling2_engine(
+    config: &EngineConfig,
+    device: i32,
+    max_slots: usize,
+    save_cublaslt_tuning: bool,
+) -> Result<LoadedInkling2, Box<dyn Error>> {
+    let target_path = config
+        .inkling2_target_package()
+        .ok_or("Inkling-2 target package (--package or --rank0-package) is required")?;
+    let kernel_dirs = config
+        .inkling2_kernel_dirs()
+        .map_err(Box::<dyn Error>::from)?;
+    let draft_count = config.effective_dspark_drafts();
+    let dspark_path = config.inkling2_dspark_package();
+    if draft_count > 0 && dspark_path.is_none() {
+        return Err("--dspark-drafts / --mtp requires --dspark-package (or --mtp-package)".into());
+    }
+
+    let draft_vocab = match &config.draft_vocab_file {
+        Some(path) => {
+            let vocab = load_draft_vocab(path, config.draft_vocab_size)?;
+            eprintln!(
+                "dspark draft vocabulary: {} ids from {}, {} rows",
+                vocab.file_len(),
+                path.display(),
+                vocab.len(),
+            );
+            Some(Arc::new(vocab))
+        }
+        None => None,
+    };
+
+    let context: &'static Context = Box::leak(Box::new(Context::new(device)?));
+    let info = context.device_info();
+    if (info.compute_capability_major, info.compute_capability_minor) != (8, 0) {
+        return Err(format!("device {} is not SM80", info.ordinal).into());
+    }
+
+    let max_context = config.max_context();
+    let verify_step_need = if draft_count > 0 {
+        max_slots.saturating_mul(draft_count + 1)
+    } else {
+        max_slots
+    };
+    let max_step_tokens = config
+        .prefill_chunk
+        .max(DEFAULT_MAX_STEP_TOKENS)
+        .max(verify_step_need)
+        .min(MAX_STEP_TOKENS_LIMIT);
+
+    let cublaslt_tuning = match &config.options.cublaslt_tuning {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|error| {
+                format!(
+                    "failed to read --cublaslt-tuning {}: {error}",
+                    path.display()
+                )
+            })?;
+            Some(CublasLtTuning::parse(&text)?)
+        }
+        None => None,
+    };
+
+    let mapped_target = MappedFile::open(target_path)?;
+    let validated_target = ExecutionPackage::parse(mapped_target.bytes())?.validate()?;
+    let target_host_tensors = open_package_host_tensors(
+        validated_target.manifest(),
+        config.options.host_dir.as_deref(),
+    )?;
+
+    let exec_options = Inkling2ExecutorOptions {
+        max_slots,
+        max_context,
+        max_step_tokens,
+        cuda_graph: config.options.cuda_graph,
+        cublaslt_autotune_startup: config.options.cublaslt_autotune_startup,
+        cublaslt_tuning,
+        capture_dspark_taps: draft_count > 0,
+        cublaslt_library: config.cublaslt_library().map(Path::to_path_buf),
+        host_dir: config.options.host_dir.clone(),
+        host_tensors: target_host_tensors.clone(),
+        #[cfg(test)]
+        use_mock_blas: false,
+    };
+
+    let executor = Inkling2Executor::load(context, &validated_target, &kernel_dirs, exec_options)?;
+    eprintln!(
+        "loaded Inkling2Executor on device {device}: slots={max_slots} max_context={max_context} max_step_tokens={max_step_tokens} ({})",
+        executor.vram_footprint()
+    );
+
+    if save_cublaslt_tuning && let Some(save_path) = config.options.save_cublaslt_tuning.as_deref()
+    {
+        let table = executor.export_cublaslt_tuning();
+        table.write_atomic(save_path)?;
+        eprintln!(
+            "cublaslt tuning saved to {} ({} entries)",
+            save_path.display(),
+            table.entries.len()
+        );
+    }
+
+    let drafter = if draft_count > 0 {
+        let dspark_pkg_path = dspark_path.expect("checked above");
+        let mapped_dspark = MappedFile::open(dspark_pkg_path)?;
+        let validated_dspark = ExecutionPackage::parse(mapped_dspark.bytes())?.validate()?;
+        let dspark_host_tensors = open_package_host_tensors(
+            validated_dspark.manifest(),
+            config.options.host_dir.as_deref(),
+        )?;
+
+        // Read host unembed BF16 once for exact FP64 MarkovHead folding, share target's
+        // device unembed zero-copy, and drop the temporary host copy immediately after load!
+        let unembed_host =
+            read_unembed_host_bf16(&validated_target, target_host_tensors.as_deref())?;
+        let dspark_dirs = DSparkKernelDirs {
+            attn_dir: kernel_dirs.inkling_attn_cuda.clone(),
+            ops_dir: kernel_dirs.inkling_ops_cuda.clone(),
+        };
+        let dspark_opts = DSparkOptions {
+            max_slots,
+            max_context,
+            max_batch: max_slots,
+            max_drafts: draft_count,
+            draft_vocab: draft_vocab.clone(),
+            host_tensors: dspark_host_tensors,
+            cublas_library: config.cublaslt_library().map(Path::to_path_buf),
+            ..DSparkOptions::default()
+        };
+        let shared_device = if draft_vocab.is_none() {
+            Some(executor.unembed_device().share())
+        } else {
+            None
+        };
+        let drafter = DSparkDrafter::load(
+            context,
+            &validated_dspark,
+            &dspark_dirs,
+            DSparkUnembed {
+                host_bf16: &unembed_host,
+                shared_device,
+            },
+            dspark_opts,
+        )?;
+        drop(unembed_host);
+        drop(mapped_dspark);
+        eprintln!(
+            "loaded DSparkDrafter on device {device}: drafts={draft_count} ({})",
+            drafter.vram_footprint()
+        );
+        Some(drafter)
+    } else {
+        None
+    };
+
+    drop(mapped_target);
+
+    Ok(LoadedInkling2 {
+        executor,
+        drafter,
+        draft_vocab,
+        draft_count,
+        device,
+    })
+}
+
+fn open_package_host_tensors(
+    manifest: &crate::execution_package::Manifest,
+    host_dir: Option<&Path>,
+) -> Result<Option<Arc<HostTensors>>, Box<dyn Error>> {
+    if manifest.host_tensors.is_empty() && manifest.device_tensors.is_empty() {
+        return Ok(None);
+    }
+    let dir = host_dir
+        .ok_or("package references external checkpoint weights; --checkpoint-dir is required")?;
+    let host =
+        HostTensors::open_with_device(&manifest.host_tensors, &manifest.device_tensors, dir)?;
+    Ok(Some(Arc::new(host)))
+}
+
+/// Builds a [`BatchedScheduler`] backed by [`Inkling2BatchBackend`] for `sm80-serve --max-batch > 1`.
+#[allow(clippy::too_many_arguments)]
+pub fn native_inkling2_batched_engine(
+    loaded: LoadedInkling2,
+    config: &EngineConfig,
+    max_batch: usize,
+    batched_prefill: bool,
+    prefix_cache: usize,
+    eos_ids: Vec<i64>,
+    header: Option<HeaderIds>,
+    budget: Option<ThinkingBudget>,
+) -> Result<Box<dyn BatchedEngine>, String> {
+    let mut backend =
+        Inkling2BatchBackend::new(loaded.executor, loaded.drafter, loaded.draft_count)
+            .map_err(|error| error.to_string())?
+            .with_draft_sampling(config.draft_sampling);
+    if loaded.draft_count > 0
+        && let Some(adaptive) = config.adaptive_mtp_config()
+    {
+        backend = backend.with_adaptive_mtp(Some(adaptive))?;
+    }
+    Ok(Box::new(
+        BatchedScheduler::new(
+            backend,
+            max_batch,
+            config.prefill_chunk,
+            config.max_context(),
+            eos_ids,
+        )
+        .with_batched_prefill(batched_prefill)
+        .with_prefix_cache(prefix_cache)
+        .with_group_prefix_cache(config.group_prefix_cache)
+        .with_lookup_shadow(config.lookup_shadow)
+        .with_tool_call_header_newline(header)
+        .with_thinking_budget(budget),
+    ))
+}
+
+fn checked_token_i32(token: i64) -> Result<i32, ApiError> {
+    let id = i32::try_from(token)
+        .ok()
+        .filter(|&id| id >= 0 && (id as usize) < VOCAB_SIZE)
+        .ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "token id {token} is outside Inkling-2 vocabulary 0..{VOCAB_SIZE}"
+            ))
+        })?;
+    Ok(id)
+}
+
+fn internal_err(error: ExecutorError) -> ApiError {
+    ApiError::internal(error.to_string())
+}
+
+/// Native single-GPU serving backend wrapping [`Inkling2Executor`] + optional [`DSparkDrafter`].
+pub struct Inkling2BatchBackend<'ctx> {
+    executor: Inkling2Executor<'ctx>,
+    drafter: Option<DSparkDrafter<'ctx>>,
+    /// Scratch buffer `[max_step_tokens, 4, HIDDEN_SIZE]` BF16 used to pack only the committed
+    /// verify rows (`0..=accepted`) before `DSparkDrafter::absorb_committed`, ensuring zero
+    /// KV pollution on rejected drafts.
+    committed_taps_scratch: Option<DeviceBuffer<'ctx, u16>>,
+    draft_count: usize,
+    adaptive_mtp: Option<AdaptiveMtpConfig>,
+    draft_sampling: bool,
+    slot_samplers: Vec<Option<SlotSampler>>,
+    slot_proposals: Vec<Vec<Proposal>>,
+    anchor_embeds_scratch: Vec<Vec<u16>>,
+    stats: MtpAcceptanceStats,
+    logged_stats: MtpAcceptanceStats,
+}
+
+impl<'ctx> Inkling2BatchBackend<'ctx> {
+    pub fn new(
+        executor: Inkling2Executor<'ctx>,
+        drafter: Option<DSparkDrafter<'ctx>>,
+        draft_count: usize,
+    ) -> Result<Self, ExecutorError> {
+        let max_slots = executor.options().max_slots;
+        let max_step_tokens = executor.options().max_step_tokens;
+        let committed_taps_scratch = match &drafter {
+            Some(d) => {
+                if draft_count == 0
+                    || draft_count > DSPARK_MAX_DRAFTS
+                    || draft_count > d.options().max_drafts
+                {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "DSpark draft_count must be in 1..={}, got {draft_count}",
+                        DSPARK_MAX_DRAFTS.min(d.options().max_drafts)
+                    )));
+                }
+                if !executor.options().capture_dspark_taps {
+                    return Err(ExecutorError::InvalidBatch(
+                        "DSparkDrafter requires Inkling2ExecutorOptions::capture_dspark_taps=true"
+                            .to_owned(),
+                    ));
+                }
+                if d.options().max_slots < max_slots {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "DSparkDrafter max_slots={} is smaller than Inkling2Executor max_slots={max_slots}",
+                        d.options().max_slots
+                    )));
+                }
+                Some(
+                    executor
+                        .context()
+                        .allocate::<u16>(max_step_tokens * DSPARK_NUM_TAPS * HIDDEN_SIZE)?,
+                )
+            }
+            None => {
+                if draft_count != 0 {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "draft_count={draft_count} requires a loaded DSparkDrafter"
+                    )));
+                }
+                None
+            }
+        };
+
+        Ok(Self {
+            executor,
+            drafter,
+            committed_taps_scratch,
+            draft_count,
+            adaptive_mtp: None,
+            draft_sampling: false,
+            slot_samplers: vec![None; max_slots],
+            slot_proposals: vec![Vec::new(); max_slots],
+            anchor_embeds_scratch: Vec::new(),
+            stats: MtpAcceptanceStats::default(),
+            logged_stats: MtpAcceptanceStats::default(),
+        })
+    }
+
+    pub fn with_adaptive_mtp(mut self, config: Option<AdaptiveMtpConfig>) -> Result<Self, String> {
+        if let Some(cfg) = config {
+            if self.draft_count == 0 {
+                return Err("--adaptive-mtp requires DSpark drafting enabled".to_owned());
+            }
+            cfg.validate(self.draft_count)
+                .map_err(|error| error.to_string())?;
+        }
+        self.adaptive_mtp = config;
+        Ok(self)
+    }
+
+    pub fn with_draft_sampling(mut self, enabled: bool) -> Self {
+        self.draft_sampling = enabled;
+        self
+    }
+
+    pub fn stats(&self) -> MtpAcceptanceStats {
+        self.stats
+    }
+
+    pub fn executor(&self) -> &Inkling2Executor<'ctx> {
+        &self.executor
+    }
+
+    pub fn drafter(&self) -> Option<&DSparkDrafter<'ctx>> {
+        self.drafter.as_ref()
+    }
+
+    /// Runs `DSparkDrafter::draft_block` for `(slot, anchor_token, first_draft_position)` entries
+    /// and stores any `--draft-sampling` proposals per slot.
+    fn draft_for_anchors(
+        &mut self,
+        anchors: &[(Inkling2Request, i32, u64)],
+    ) -> Result<Vec<Vec<i32>>, ApiError> {
+        if anchors.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(drafter) = self.drafter.as_mut() else {
+            return Ok(vec![Vec::new(); anchors.len()]);
+        };
+        if self.anchor_embeds_scratch.len() < anchors.len() {
+            self.anchor_embeds_scratch
+                .resize_with(anchors.len(), || vec![0_u16; HIDDEN_SIZE]);
+        }
+        for (i, &(_, anchor_tok, _)) in anchors.iter().enumerate() {
+            self.executor
+                .embed_normed_host_row(anchor_tok, &mut self.anchor_embeds_scratch[i])
+                .map_err(internal_err)?;
+        }
+        let draft_sampling = self.draft_sampling;
+        let draft_reqs: Vec<DSparkDraftRequest<'_>> = anchors
+            .iter()
+            .enumerate()
+            .map(|(i, &(req, anchor_tok, first_draft_pos))| {
+                let slot = req.slot_index();
+                let sampling = draft_sampling
+                    .then(|| self.slot_samplers[slot].as_ref().map(|s| *s.sampling()))
+                    .flatten();
+                DSparkDraftRequest {
+                    slot,
+                    anchor_token: anchor_tok,
+                    anchor_embed_bf16: &self.anchor_embeds_scratch[i],
+                    sampling,
+                    first_draft_position: first_draft_pos,
+                }
+            })
+            .collect();
+        let results = drafter
+            .draft_block(&draft_reqs, self.draft_count, None, self.adaptive_mtp)
+            .map_err(internal_err)?;
+        let mut out = Vec::with_capacity(results.len());
+        for (&(req, _, _), res) in anchors.iter().zip(results) {
+            let slot = req.slot_index();
+            self.slot_proposals[slot] = res.proposals;
+            out.push(res.tokens);
+        }
+        Ok(out)
+    }
+
+    fn run_prefill_subbatch(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Inkling2Request>],
+    ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut step_reqs = Vec::with_capacity(inputs.len());
+        let mut start_positions = Vec::with_capacity(inputs.len());
+        let mut seq_starts = Vec::with_capacity(inputs.len() + 1);
+        seq_starts.push(0_i32);
+        let mut absorb_slots = Vec::with_capacity(inputs.len());
+
+        for input in inputs {
+            let start_pos = (self
+                .executor
+                .committed_position(input.slot)
+                .map_err(internal_err)?
+                + 1) as u64;
+            let token_ids: Vec<i32> = input
+                .token_ids
+                .iter()
+                .map(|&t| checked_token_i32(t))
+                .collect::<Result<_, _>>()?;
+            let next_end = seq_starts.last().copied().unwrap_or(0) + token_ids.len() as i32;
+            seq_starts.push(next_end);
+            absorb_slots.push(input.slot.slot_index());
+            start_positions.push(start_pos);
+            step_reqs.push(Inkling2StepRequest {
+                request: input.slot,
+                token_ids,
+            });
+        }
+
+        let out = self.executor.step(&step_reqs).map_err(internal_err)?;
+
+        // Compute each request's predicted next token from the last row of its chunk.
+        let mut next_tokens = Vec::with_capacity(inputs.len());
+        for (i, input) in inputs.iter().enumerate() {
+            let len = input.token_ids.len();
+            let last_row = (seq_starts[i + 1] as usize) - 1;
+            let slot = input.slot.slot_index();
+            let next_token = if let Some(sampler) = self.slot_samplers[slot].as_mut() {
+                let logits =
+                    &out.topk_logits[last_row * TOPK_CANDIDATES..(last_row + 1) * TOPK_CANDIDATES];
+                let ids =
+                    &out.topk_ids[last_row * TOPK_CANDIDATES..(last_row + 1) * TOPK_CANDIDATES];
+                let chosen = sampler.rows(
+                    logits,
+                    ids,
+                    &[out.argmax[last_row]],
+                    input.token_ids,
+                    start_positions[i],
+                    len - 1,
+                )[0];
+                sampler.commit(input.token_ids, start_positions[i]);
+                chosen
+            } else {
+                out.argmax[last_row]
+            };
+            next_tokens.push(next_token);
+        }
+
+        // Absorb all committed prefill rows directly into DSpark (already contiguous).
+        if let Some(drafter) = self.drafter.as_mut() {
+            let taps = self.executor.dspark_taps_device().ok_or_else(|| {
+                ApiError::internal("Inkling2Executor did not capture DSpark taps")
+            })?;
+            drafter
+                .absorb_committed(&absorb_slots, &seq_starts, taps)
+                .map_err(internal_err)?;
+        }
+
+        // Draft the first speculative block for requests finishing prefill with want_drafts.
+        let mut want_indices = Vec::new();
+        let mut anchors = Vec::new();
+        if self.drafter.is_some() {
+            for (i, input) in inputs.iter().enumerate() {
+                if input.next_first.is_none() && input.want_drafts {
+                    let committed_pos = self
+                        .executor
+                        .committed_position(input.slot)
+                        .map_err(internal_err)?;
+                    // `next_tokens[i]` sits at `committed_pos + 1`; first draft is at `+ 2`.
+                    let first_draft_pos = (committed_pos + 2) as u64;
+                    want_indices.push(i);
+                    anchors.push((input.slot, next_tokens[i], first_draft_pos));
+                }
+            }
+        }
+        let drafted_sets = self.draft_for_anchors(&anchors)?;
+
+        let mut outcomes: Vec<BatchPrefillOutcome> = next_tokens
+            .into_iter()
+            .map(|next_token| BatchPrefillOutcome {
+                next_token,
+                drafts: Vec::new(),
+            })
+            .collect();
+        for (idx, drafts) in want_indices.into_iter().zip(drafted_sets) {
+            outcomes[idx].drafts = drafts;
+        }
+        Ok(outcomes)
+    }
+
+    fn note_acceptance(&mut self, rounds: &[(usize, usize, usize)]) {
+        let prev_bucket = self.stats.rounds / DSPARK_STATS_LOG_INTERVAL;
+        for &(drafted, accepted, emitted) in rounds {
+            self.stats.rounds += 1;
+            self.stats.drafted_tokens += drafted as u64;
+            self.stats.accepted_drafts += accepted as u64;
+            self.stats.emitted_tokens += emitted as u64;
+        }
+        if self.stats.rounds / DSPARK_STATS_LOG_INTERVAL > prev_bucket {
+            let delta_rounds = self.stats.rounds - self.logged_stats.rounds;
+            let delta_drafted = self.stats.drafted_tokens - self.logged_stats.drafted_tokens;
+            let delta_accepted = self.stats.accepted_drafts - self.logged_stats.accepted_drafts;
+            let delta_emitted = self.stats.emitted_tokens - self.logged_stats.emitted_tokens;
+            self.logged_stats = self.stats;
+            eprintln!(
+                "sm80-serve: Inkling-2 DSpark acceptance after {} request-rounds (last {}): \
+                 mean accepted {:.3}/{} (mean drafted {:.3}), mean emitted {:.3} tokens/round",
+                self.stats.rounds,
+                delta_rounds,
+                delta_accepted as f64 / delta_rounds.max(1) as f64,
+                self.draft_count,
+                delta_drafted as f64 / delta_rounds.max(1) as f64,
+                delta_emitted as f64 / delta_rounds.max(1) as f64,
+            );
+        }
+    }
+
+    fn run_verify_subbatch(
+        &mut self,
+        inputs: &[(Inkling2Request, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.drafter.is_none() {
+            return Err(ApiError::internal(
+                "Inkling2BatchBackend has no DSparkDrafter loaded",
+            ));
+        }
+
+        // Normalize draft length across batch if adaptive MTP mixed lengths across joins.
+        let uniform_k = if self.adaptive_mtp.is_some() {
+            let min_len = inputs.iter().map(|(_, _, d)| d.len()).min().unwrap_or(0);
+            let max_len = inputs.iter().map(|(_, _, d)| d.len()).max().unwrap_or(0);
+            (min_len > 0 && min_len < max_len).then_some(min_len)
+        } else {
+            None
+        };
+
+        let mut step_reqs = Vec::with_capacity(inputs.len());
+        let mut start_positions = Vec::with_capacity(inputs.len());
+        let mut row_starts = Vec::with_capacity(inputs.len() + 1);
+        row_starts.push(0_usize);
+        let mut verify_slices: Vec<&[i32]> = Vec::with_capacity(inputs.len());
+
+        for &(req, anchor_i64, ref drafts) in inputs {
+            let anchor = checked_token_i32(anchor_i64)?;
+            let slice = match uniform_k {
+                Some(k) => &drafts[..k],
+                None => drafts.as_slice(),
+            };
+            if slice.is_empty() || slice.len() > DSPARK_MAX_DRAFTS {
+                return Err(ApiError::internal(format!(
+                    "DSpark verify needs 1..={DSPARK_MAX_DRAFTS} drafts, got {}",
+                    slice.len()
+                )));
+            }
+            let start_pos = (self
+                .executor
+                .committed_position(req)
+                .map_err(internal_err)?
+                + 1) as u64;
+            let mut token_ids = Vec::with_capacity(1 + slice.len());
+            token_ids.push(anchor);
+            token_ids.extend_from_slice(slice);
+            row_starts.push(row_starts.last().copied().unwrap_or(0) + token_ids.len());
+            start_positions.push(start_pos);
+            verify_slices.push(slice);
+            step_reqs.push(Inkling2StepRequest {
+                request: req,
+                token_ids,
+            });
+        }
+
+        // 1. Run target speculative verify step (`[anchor, d_0, ..., d_{k-1}]`).
+        let verify_out = self
+            .executor
+            .step_verify(&step_reqs)
+            .map_err(internal_err)?;
+
+        // 2. Verify each request (greedy or lossless `--draft-sampling` rejection sampling),
+        //    honoring `ForcedRows` (`--thinking-budget` / tool headers) and per-slot sampling.
+        let mut verified = Vec::with_capacity(inputs.len());
+        let mut commits = Vec::with_capacity(inputs.len());
+        let mut accept_counts = Vec::with_capacity(inputs.len());
+
+        for (i, &(req, anchor_i64, _)) in inputs.iter().enumerate() {
+            let slot = req.slot_index();
+            let drafts = verify_slices[i];
+            let r0 = row_starts[i];
+            let r1 = row_starts[i + 1];
+            let rows_argmax = &verify_out.argmax[r0..r1];
+            let req_forced_raw = forced_rows_of(forced, i);
+            let req_forced_trimmed: Vec<(usize, i32)>;
+            let req_forced: &[(usize, i32)] = match uniform_k {
+                Some(k) => {
+                    req_forced_trimmed = req_forced_raw
+                        .iter()
+                        .copied()
+                        .filter(|(row, _)| *row <= k)
+                        .collect();
+                    &req_forced_trimmed
+                }
+                None => req_forced_raw,
+            };
+
+            let mut proposals = std::mem::take(&mut self.slot_proposals[slot]);
+            if let Some(k) = uniform_k {
+                proposals.truncate(k);
+            }
+
+            let outcome = if let Some(sampler) = self.slot_samplers[slot].as_mut() {
+                let logits_slice =
+                    &verify_out.topk_logits[r0 * TOPK_CANDIDATES..r1 * TOPK_CANDIDATES];
+                let ids_slice = &verify_out.topk_ids[r0 * TOPK_CANDIDATES..r1 * TOPK_CANDIDATES];
+                let at = start_positions[i];
+                let first_draft_pos = at + 1;
+                let anchor_tok = anchor_i64 as i32;
+                let anchor_is_reply = at >= sampler.reply_start();
+                let prop_opt = (!proposals.is_empty()).then_some(proposals.as_slice());
+                let res = verify_dspark_sampled(
+                    drafts,
+                    prop_opt,
+                    logits_slice,
+                    ids_slice,
+                    rows_argmax,
+                    sampler.sampling(),
+                    first_draft_pos,
+                    req_forced,
+                    |id| {
+                        sampler.committed_count(id) + u32::from(anchor_is_reply && anchor_tok == id)
+                    },
+                )
+                .map_err(internal_err)?;
+                // Commit ONLY the accepted inputs `[anchor, d_0, ..., d_{accepted - 1}]` to history.
+                let committed_inputs: Vec<i64> = step_reqs[i].token_ids[..=res.accepted]
+                    .iter()
+                    .map(|&t| i64::from(t))
+                    .collect();
+                sampler.commit(&committed_inputs, at);
+                res
+            } else {
+                verify_dspark_greedy(drafts, rows_argmax, req_forced).map_err(internal_err)?
+            };
+
+            commits.push((req, outcome.accepted));
+            accept_counts.push((drafts.len(), outcome.accepted, outcome.emitted.len()));
+            verified.push(outcome);
+        }
+
+        // 3. Commit accepted counts on target (`sconv4_commit_cuda` + SWA ring restore).
+        self.executor.commit(&commits).map_err(internal_err)?;
+
+        // 4. Absorb ONLY committed target rows `0..=accepted` per request into DSpark
+        //    (zero KV pollution on rejected drafts!).
+        let total_verify_rows = *row_starts.last().unwrap_or(&0);
+        let total_committed_rows: usize = verified.iter().map(|v| v.accepted + 1).sum();
+        let absorb_slots: Vec<usize> = inputs.iter().map(|(req, _, _)| req.slot_index()).collect();
+        let mut absorb_seq_starts = Vec::with_capacity(inputs.len() + 1);
+        absorb_seq_starts.push(0_i32);
+        let mut copy_ranges = Vec::with_capacity(inputs.len());
+        for (i, v) in verified.iter().enumerate() {
+            let keep = v.accepted + 1;
+            copy_ranges.push((row_starts[i], keep));
+            let prev = *absorb_seq_starts.last().unwrap_or(&0);
+            absorb_seq_starts.push(prev + keep as i32);
+        }
+
+        if total_committed_rows == total_verify_rows {
+            // Fast path: 100% accepted across the batch -> taps buffer is already contiguous!
+            let taps = self.executor.dspark_taps_device().ok_or_else(|| {
+                ApiError::internal("Inkling2Executor did not capture DSpark taps")
+            })?;
+            self.drafter
+                .as_mut()
+                .expect("checked drafter")
+                .absorb_committed(&absorb_slots, &absorb_seq_starts, taps)
+                .map_err(internal_err)?;
+        } else {
+            // Pack only committed slices `[row_start .. row_start + accepted + 1]` on device.
+            let scratch = self
+                .committed_taps_scratch
+                .as_ref()
+                .ok_or_else(|| ApiError::internal("missing committed_taps_scratch buffer"))?;
+            let copied = self
+                .executor
+                .copy_dspark_taps_rows(&copy_ranges, scratch)
+                .map_err(internal_err)?;
+            debug_assert_eq!(copied, total_committed_rows);
+            self.drafter
+                .as_mut()
+                .expect("checked drafter")
+                .absorb_committed(&absorb_slots, &absorb_seq_starts, scratch)
+                .map_err(internal_err)?;
+        }
+
+        // 5. Immediately draft the next round anchored on each request's newly emitted `bonus`.
+        let mut anchors = Vec::with_capacity(inputs.len());
+        for ((req, _, _), v) in inputs.iter().zip(&verified) {
+            let committed_pos = self
+                .executor
+                .committed_position(*req)
+                .map_err(internal_err)?;
+            anchors.push((*req, v.bonus, (committed_pos + 2) as u64));
+        }
+        let next_drafts = self.draft_for_anchors(&anchors)?;
+
+        self.note_acceptance(&accept_counts);
+
+        Ok(verified
+            .into_iter()
+            .zip(next_drafts)
+            .map(|(v, drafts)| MtpRoundOutcome {
+                emitted: v.emitted,
+                accepted: v.accepted,
+                next_drafts: drafts,
+                replaced: v.forced_replaced,
+            })
+            .collect())
+    }
+}
+
+impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
+    type Slot = Inkling2Request;
+
+    fn slots(&self) -> usize {
+        self.executor.options().max_slots
+    }
+
+    fn admit(&mut self) -> Result<Self::Slot, ApiError> {
+        let req = self.executor.admit().map_err(internal_err)?;
+        let slot = req.slot_index();
+        if let Some(drafter) = self.drafter.as_mut()
+            && let Err(error) = drafter.admit_slot(slot)
+        {
+            let _ = self.executor.release(req);
+            return Err(internal_err(error));
+        }
+        self.slot_samplers[slot] = None;
+        self.slot_proposals[slot].clear();
+        Ok(req)
+    }
+
+    fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
+        let dst = self.executor.fork(source).map_err(internal_err)?;
+        let src_idx = source.slot_index();
+        let dst_idx = dst.slot_index();
+        if let Some(drafter) = self.drafter.as_mut() {
+            if let Err(error) = drafter.admit_slot(dst_idx) {
+                let _ = self.executor.release(dst);
+                return Err(internal_err(error));
+            }
+            if let Err(error) = drafter.fork_slot(src_idx, dst_idx) {
+                let _ = drafter.release_slot(dst_idx);
+                let _ = self.executor.release(dst);
+                return Err(internal_err(error));
+            }
+        }
+        self.slot_samplers[dst_idx] = None;
+        self.slot_proposals[dst_idx].clear();
+        Ok(dst)
+    }
+
+    fn retain(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
+        self.fork(source)
+    }
+
+    fn set_sampling(
+        &mut self,
+        slot: Self::Slot,
+        sampling: Sampling,
+        reply_start: usize,
+    ) -> Result<(), ApiError> {
+        let _ = self
+            .executor
+            .committed_position(slot)
+            .map_err(internal_err)?;
+        let idx = slot.slot_index();
+        self.slot_samplers[idx] = Some(SlotSampler::new(sampling, reply_start as u64));
+        self.slot_proposals[idx].clear();
+        Ok(())
+    }
+
+    fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
+        let input = BatchPrefillInput {
+            slot,
+            token_ids,
+            next_first: None,
+            want_drafts: false,
+        };
+        let mut out = self.prefill_chunks(std::slice::from_ref(&input))?;
+        Ok(out.pop().expect("one prefill outcome").next_token)
+    }
+
+    fn prefill_chunk_mtp(
+        &mut self,
+        slot: Self::Slot,
+        token_ids: &[i64],
+        next_first: Option<i64>,
+        want_drafts: bool,
+    ) -> Result<(i32, Vec<i32>), ApiError> {
+        let input = BatchPrefillInput {
+            slot,
+            token_ids,
+            next_first,
+            want_drafts,
+        };
+        let mut out = self.prefill_chunks(std::slice::from_ref(&input))?;
+        let outcome = out.pop().expect("one prefill outcome");
+        Ok((outcome.next_token, outcome.drafts))
+    }
+
+    fn prefill_chunks(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+    ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_step = self.executor.options().max_step_tokens;
+        let total: usize = inputs.iter().map(|i| i.token_ids.len()).sum();
+        if total <= max_step {
+            return self.run_prefill_subbatch(inputs);
+        }
+        // Sub-batch safely when caller passes more tokens than `max_step_tokens`.
+        let mut outcomes = Vec::with_capacity(inputs.len());
+        let mut start = 0;
+        while start < inputs.len() {
+            let mut end = start;
+            let mut rows = 0;
+            while end < inputs.len() {
+                let len = inputs[end].token_ids.len();
+                if rows > 0 && rows + len > max_step {
+                    break;
+                }
+                rows += len;
+                end += 1;
+            }
+            outcomes.extend(self.run_prefill_subbatch(&inputs[start..end])?);
+            start = end;
+        }
+        Ok(outcomes)
+    }
+
+    fn decode_step(
+        &mut self,
+        inputs: &[(Self::Slot, i64)],
+        forced: &[ForcedRows],
+    ) -> Result<Vec<(i32, Option<i32>)>, ApiError> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut step_reqs = Vec::with_capacity(inputs.len());
+        let mut start_positions = Vec::with_capacity(inputs.len());
+        for &(slot, token) in inputs {
+            let tok_i32 = checked_token_i32(token)?;
+            let start_pos = (self
+                .executor
+                .committed_position(slot)
+                .map_err(internal_err)?
+                + 1) as u64;
+            start_positions.push(start_pos);
+            step_reqs.push(Inkling2StepRequest {
+                request: slot,
+                token_ids: vec![tok_i32],
+            });
+        }
+
+        let out = self.executor.step(&step_reqs).map_err(internal_err)?;
+        let mut results = Vec::with_capacity(inputs.len());
+        for (i, &(req, token_i64)) in inputs.iter().enumerate() {
+            let slot = req.slot_index();
+            let chosen = if let Some(sampler) = self.slot_samplers[slot].as_mut() {
+                let logits = &out.topk_logits[i * TOPK_CANDIDATES..(i + 1) * TOPK_CANDIDATES];
+                let ids = &out.topk_ids[i * TOPK_CANDIDATES..(i + 1) * TOPK_CANDIDATES];
+                let token = sampler.rows(
+                    logits,
+                    ids,
+                    &[out.argmax[i]],
+                    &[token_i64],
+                    start_positions[i],
+                    0,
+                )[0];
+                sampler.commit(&[token_i64], start_positions[i]);
+                token
+            } else {
+                out.argmax[i]
+            };
+            let (accepted, replaced) =
+                forced_accept(&[], &[chosen], forced_rows_of(forced, i)).map_err(internal_err)?;
+            results.push((accepted.bonus, replaced.first().map(|(_, tok)| *tok)));
+        }
+        Ok(results)
+    }
+
+    fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
+        let idx = slot.slot_index();
+        if idx < self.slot_samplers.len() {
+            self.slot_samplers[idx] = None;
+            self.slot_proposals[idx].clear();
+        }
+        let target = self.executor.release(slot);
+        let drafter = match self.drafter.as_mut() {
+            Some(d) => d.release_slot(idx),
+            None => Ok(()),
+        };
+        target.and(drafter).map_err(internal_err)
+    }
+
+    fn draft_count(&self) -> usize {
+        self.draft_count
+    }
+
+    fn adaptive_mtp_enabled(&self) -> bool {
+        self.adaptive_mtp.is_some()
+    }
+
+    fn mtp_round(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_step = self.executor.options().max_step_tokens;
+        let total: usize = inputs.iter().map(|(_, _, d)| 1 + d.len()).sum();
+        if total <= max_step {
+            return self.run_verify_subbatch(inputs, forced);
+        }
+        let mut outcomes = Vec::with_capacity(inputs.len());
+        let mut start = 0;
+        while start < inputs.len() {
+            let mut end = start;
+            let mut rows = 0;
+            while end < inputs.len() {
+                let len = 1 + inputs[end].2.len();
+                if rows > 0 && rows + len > max_step {
+                    break;
+                }
+                rows += len;
+                end += 1;
+            }
+            let forced_slice = if forced.is_empty() {
+                &[][..]
+            } else {
+                &forced[start..end]
+            };
+            outcomes.extend(self.run_verify_subbatch(&inputs[start..end], forced_slice)?);
+            start = end;
+        }
+        Ok(outcomes)
+    }
+}
+
+/// Single-stream `Engine` adapter over [`Inkling2BatchBackend`] for `sm80-serve --max-batch 1`.
+pub struct Inkling2Engine<'ctx> {
+    backend: Inkling2BatchBackend<'ctx>,
+    prefill_chunk: usize,
+    max_context: usize,
+}
+
+impl<'ctx> Inkling2Engine<'ctx> {
+    pub fn from_backend(
+        backend: Inkling2BatchBackend<'ctx>,
+        prefill_chunk: usize,
+        max_context: usize,
+    ) -> Self {
+        Self {
+            backend,
+            prefill_chunk,
+            max_context,
+        }
+    }
+}
+
+impl Inkling2Engine<'static> {
+    pub fn from_loaded(loaded: LoadedInkling2, config: &EngineConfig) -> Result<Self, String> {
+        let mut backend =
+            Inkling2BatchBackend::new(loaded.executor, loaded.drafter, loaded.draft_count)
+                .map_err(|error| error.to_string())?;
+        if loaded.draft_count > 0
+            && let Some(adaptive) = config.adaptive_mtp_config()
+        {
+            backend = backend.with_adaptive_mtp(Some(adaptive))?;
+        }
+        Ok(Self {
+            backend,
+            prefill_chunk: config.prefill_chunk,
+            max_context: config.max_context(),
+        })
+    }
+}
+
+fn check_inkling2_context(
+    prompt_tokens: usize,
+    max_tokens: usize,
+    drafts: usize,
+    max_context: usize,
+) -> Result<(), ApiError> {
+    let reserve = drafts.max((2 * drafts).saturating_sub(2));
+    let needed = prompt_tokens
+        .checked_add(max_tokens)
+        .and_then(|sum| sum.checked_add(reserve));
+    if needed.is_none_or(|needed| needed > max_context) {
+        return Err(ApiError::context_length_exceeded(
+            max_context.saturating_sub(reserve),
+            prompt_tokens,
+        ));
+    }
+    Ok(())
+}
+
+impl<'ctx> Engine for Inkling2Engine<'ctx> {
+    fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
+        check_inkling2_context(
+            prompt_tokens,
+            max_tokens,
+            self.backend.draft_count(),
+            self.max_context,
+        )
+    }
+
+    fn generate(
+        &mut self,
+        prompt_ids: &[i64],
+        max_tokens: usize,
+        eos_ids: &[i64],
+        emit: &mut dyn FnMut(&[i32]) -> bool,
+    ) -> Result<GenerateOutcome, ApiError> {
+        if prompt_ids.is_empty() || max_tokens == 0 {
+            return Err(ApiError::bad_request(
+                "generation requires a nonempty prompt and max_tokens >= 1",
+            ));
+        }
+        self.validate(prompt_ids.len(), max_tokens)?;
+        let slot = self.backend.admit()?;
+        let result = self.generate_in_slot(slot, prompt_ids, max_tokens, eos_ids, emit);
+        let release_res = self.backend.release(slot);
+        match (result, release_res) {
+            (Ok(outcome), Ok(())) => Ok(outcome),
+            (Err(err), _) => Err(err),
+            (Ok(_), Err(err)) => Err(err),
+        }
+    }
+}
+
+impl<'ctx> Inkling2Engine<'ctx> {
+    fn generate_in_slot(
+        &mut self,
+        slot: Inkling2Request,
+        prompt_ids: &[i64],
+        max_tokens: usize,
+        eos_ids: &[i64],
+        emit: &mut dyn FnMut(&[i32]) -> bool,
+    ) -> Result<GenerateOutcome, ApiError> {
+        let chunks: Vec<&[i64]> = prompt_ids.chunks(self.prefill_chunk).collect();
+        let mut last_token = 0_i32;
+        let mut drafts: Vec<i32> = Vec::new();
+        let drafting = self.backend.draft_count() > 0;
+
+        for (index, chunk) in chunks.iter().enumerate() {
+            let is_last = index + 1 == chunks.len();
+            let next_first = (!is_last).then(|| chunks[index + 1][0]);
+            if drafting {
+                let (next, first_drafts) = self.backend.prefill_chunk_mtp(
+                    slot,
+                    chunk,
+                    next_first,
+                    is_last && max_tokens > 1,
+                )?;
+                if is_last {
+                    last_token = next;
+                    drafts = first_drafts;
+                }
+            } else {
+                let next = self.backend.prefill_chunk(slot, chunk)?;
+                if is_last {
+                    last_token = next;
+                }
+            }
+        }
+
+        let mut generated = 1_usize;
+        if !emit(&[last_token]) {
+            return Ok(GenerateOutcome::Aborted);
+        }
+        let mut stopped = eos_ids.contains(&i64::from(last_token));
+
+        if drafting {
+            while generated < max_tokens && !stopped {
+                let mut outcomes = self
+                    .backend
+                    .mtp_round(&[(slot, i64::from(last_token), drafts.clone())], &[])?;
+                let outcome = outcomes.pop().expect("one verify outcome");
+                let remaining = max_tokens - generated;
+                let mut batch = Vec::with_capacity(outcome.emitted.len().min(remaining));
+                for &tok in outcome.emitted.iter().take(remaining) {
+                    batch.push(tok);
+                    last_token = tok;
+                    generated += 1;
+                    if eos_ids.contains(&i64::from(tok)) {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if !batch.is_empty() && !emit(&batch) {
+                    return Ok(GenerateOutcome::Aborted);
+                }
+                drafts = outcome.next_drafts;
+            }
+            return Ok(GenerateOutcome::Finished { stop: stopped });
+        }
+
+        while generated < max_tokens && !stopped {
+            let mut decoded = self
+                .backend
+                .decode_step(&[(slot, i64::from(last_token))], &[])?;
+            let (next, _) = decoded.pop().expect("one decode token");
+            last_token = next;
+            generated += 1;
+            if !emit(&[last_token]) {
+                return Ok(GenerateOutcome::Aborted);
+            }
+            stopped = eos_ids.contains(&i64::from(last_token));
+        }
+        Ok(GenerateOutcome::Finished { stop: stopped })
+    }
+}
+
+/// Computes `TokenMargin` from the top-2 FP32 softcapped logits returned by `Inkling2Executor`.
+pub fn inkling2_margin_from_topk(
+    topk_logits: &[f32],
+    topk_ids: &[i32],
+) -> crate::executor::TokenMargin {
+    use crate::executor::dspark::f32_to_bf16_rn;
+    let top1 = topk_logits.first().copied().unwrap_or(f32::NEG_INFINITY);
+    let top2 = topk_logits.get(1).copied().unwrap_or(f32::NEG_INFINITY);
+    let top2_id = topk_ids.get(1).copied().unwrap_or(0);
+    let top1_bf16 = f32_to_bf16_rn(top1);
+    let top2_bf16 = f32_to_bf16_rn(top2);
+    let ordered = |bits: u16| -> i32 {
+        if bits & 0x8000 != 0 {
+            -(i32::from(bits & 0x7fff))
+        } else {
+            i32::from(bits)
+        }
+    };
+    let gap_steps = if top1.is_finite() && top2.is_finite() {
+        ordered(top1_bf16).saturating_sub(ordered(top2_bf16)).max(0) as u32
+    } else {
+        0
+    };
+    crate::executor::TokenMargin {
+        top1_bf16,
+        top2_bf16,
+        top2_id: u32::try_from(top2_id).unwrap_or(0),
+        gap_steps,
+    }
+}
+
+/// Checks if a checkpoint's `config.json` / `tokenizer_config.json` identifies an Inkling-2 model.
+pub fn is_inkling2_checkpoint_dir(dir: &Path) -> bool {
+    if let Ok(bytes) = std::fs::read(dir.join("config.json"))
+        && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    {
+        if json["architectures"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|v| v.as_str().is_some_and(|s| s.contains("Inkling2")))
+        }) {
+            return true;
+        }
+        if json["model_type"]
+            .as_str()
+            .is_some_and(|s| s.contains("inkling2"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Helper to read `inkling2::Inkling2KernelDirs` error cleanly.
+pub fn validate_inkling2_package_shape(path: &Path) -> Result<(), String> {
+    match peek_package_shape(path)? {
+        ExecutionShape::Inkling2Loop(shape)
+            if shape.first_layer == 0
+                && shape.last_layer == (inkling2::NUM_LAYERS - 1) as u32
+                && shape.num_visits == inkling2::NUM_VISITS as u32 =>
+        {
+            Ok(())
+        }
+        other => Err(format!(
+            "{}: expected shape inkling2_loop 0..23 visits 48, found {other:?}",
+            path.display()
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::cuda::cublaslt::mock as blas_mock;
+    use crate::cuda::ffi::mock as cuda_mock;
+    use crate::execution_package::{FORMAT_VERSION_V3, TENSOR_ALIGNMENT, sha256};
+    use crate::executor::dspark::{
+        DSPARK_BLOCK_SIZE, DSPARK_HEAD_DIM, DSPARK_HIDDEN_SIZE, DSPARK_INTERMEDIATE_SIZE,
+        DSPARK_MARKOV_RANK, DSPARK_NUM_HEADS, DSPARK_NUM_KV_HEADS, DSPARK_NUM_LAYERS,
+        DSPARK_SLIDING_WINDOW, DSPARK_VOCAB_SIZE,
+    };
+    use crate::executor::inkling2::tests as inkling2_tests;
+
+    static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let seq = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "sm80-inkling2-serve-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Builds a by-reference `sm80-exec/v3` `inkling2_dspark` package (54 canonical BF16
+    /// tensors referencing a tiny 4 KiB checkpoint shard + `zero_tail_bytes`), so full
+    /// `DSparkModelDims::INKLING2_MINI` loads in milliseconds under mock CUDA.
+    fn build_synthetic_dspark_ref_package(checkpoint_dir: &Path) -> Vec<u8> {
+        const SHARD: &str = "mtp.safetensors";
+        let shard_data = vec![0_u8; 4096];
+        std::fs::write(checkpoint_dir.join(SHARD), &shard_data).unwrap();
+        let range_256_sha = sha256(&shard_data[..256]).hex();
+
+        let h = DSPARK_HIDDEN_SIZE as u64;
+        let q = (DSPARK_NUM_HEADS * DSPARK_HEAD_DIM) as u64;
+        let kv = (DSPARK_NUM_KV_HEADS * DSPARK_HEAD_DIM) as u64;
+        let inter = DSPARK_INTERMEDIATE_SIZE as u64;
+        let hd = DSPARK_HEAD_DIM as u64;
+        let rank = DSPARK_MARKOV_RANK as u64;
+        let rnn_out = 3 * rank;
+        let rnn_in = 2 * rank + 2 * h;
+
+        let mut tensors: Vec<(String, Vec<u64>)> = Vec::with_capacity(54);
+        tensors.push((
+            "fuse_weight".to_owned(),
+            vec![(DSPARK_NUM_LAYERS + 1) as u64, DSPARK_NUM_TAPS as u64],
+        ));
+        tensors.push(("mask_embed".to_owned(), vec![h]));
+        tensors.push(("norm.weight".to_owned(), vec![h]));
+        for l in 0..DSPARK_NUM_LAYERS {
+            let p = format!("layers.{l}");
+            tensors.push((format!("{p}.dflare_norm.weight"), vec![h]));
+            tensors.push((format!("{p}.input_layernorm.weight"), vec![h]));
+            tensors.push((format!("{p}.post_attention_layernorm.weight"), vec![h]));
+            tensors.push((format!("{p}.self_attn.q_proj.weight"), vec![q, h]));
+            tensors.push((format!("{p}.self_attn.k_proj.weight"), vec![kv, h]));
+            tensors.push((format!("{p}.self_attn.v_proj.weight"), vec![kv, h]));
+            tensors.push((format!("{p}.self_attn.k_proj_ctx.weight"), vec![kv, h]));
+            tensors.push((format!("{p}.self_attn.v_proj_ctx.weight"), vec![kv, h]));
+            tensors.push((format!("{p}.self_attn.o_proj.weight"), vec![h, q]));
+            tensors.push((format!("{p}.self_attn.q_norm.weight"), vec![hd]));
+            tensors.push((format!("{p}.self_attn.k_norm.weight"), vec![hd]));
+            tensors.push((format!("{p}.self_attn.k_norm_ctx.weight"), vec![hd]));
+            tensors.push((format!("{p}.mlp.gate_proj.weight"), vec![inter, h]));
+            tensors.push((format!("{p}.mlp.up_proj.weight"), vec![inter, h]));
+            tensors.push((format!("{p}.mlp.down_proj.weight"), vec![h, inter]));
+        }
+        tensors.push(("markov_head.dflare_norm.weight".to_owned(), vec![h]));
+        tensors.push((
+            "markov_head.markov_w1.weight".to_owned(),
+            vec![DSPARK_VOCAB_SIZE as u64, rank],
+        ));
+        tensors.push((
+            "markov_head.rnn_proj.weight".to_owned(),
+            vec![rnn_out, rnn_in],
+        ));
+        tensors.push(("markov_head.rnn_proj.bias".to_owned(), vec![rnn_out]));
+        tensors.push(("markov_head.hidden_out.weight".to_owned(), vec![h, rank]));
+        tensors.push(("markov_head.hidden_out.bias".to_owned(), vec![h]));
+        assert_eq!(tensors.len(), 54);
+
+        let zero_sha = "0".repeat(64);
+        let build_header = |file_bytes: u64| -> String {
+            let mut lines = vec![
+                FORMAT_VERSION_V3.to_owned(),
+                "model thinkingmachines/Inkling-2-Mini".to_owned(),
+                format!("config_sha256 {zero_sha}"),
+                format!("checkpoint {SHARD} {zero_sha}"),
+                format!("kernel inkling_attn_cuda v1 {zero_sha}"),
+                format!("kernel inkling_ops_cuda v1 {zero_sha}"),
+                "exporter test_dspark_ref v3".to_owned(),
+                format!(
+                    "shape inkling2_dspark layers {DSPARK_NUM_LAYERS} block {DSPARK_BLOCK_SIZE} batch 1..32"
+                ),
+                format!("alignment {TENSOR_ALIGNMENT}"),
+                format!("file_bytes {file_bytes}"),
+                format!(
+                    "state dspark_swa_key bf16 2,{DSPARK_SLIDING_WINDOW},{DSPARK_NUM_KV_HEADS},{DSPARK_HEAD_DIM} row-major"
+                ),
+                format!(
+                    "state dspark_swa_value bf16 2,{DSPARK_SLIDING_WINDOW},{DSPARK_NUM_KV_HEADS},{DSPARK_HEAD_DIM} row-major"
+                ),
+                format!(
+                    "state dspark_global_key bf16 1,8192,{DSPARK_NUM_KV_HEADS},{DSPARK_HEAD_DIM} row-major"
+                ),
+                format!(
+                    "state dspark_global_value bf16 1,8192,{DSPARK_NUM_KV_HEADS},{DSPARK_HEAD_DIM} row-major"
+                ),
+                "state position i64 1 row-major".to_owned(),
+                "tolerance layer_output 0.02 0.02".to_owned(),
+                "tolerance logits 0.05 0.05".to_owned(),
+                "tensor_count 0".to_owned(),
+            ];
+            for (name, shape) in &tensors {
+                let bytes: u64 = shape.iter().product::<u64>() * 2;
+                let shape_s = shape
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let range_len = bytes.min(256);
+                let tail = bytes - range_len;
+                let range_sha = if range_len == 256 {
+                    range_256_sha.clone()
+                } else {
+                    sha256(&shard_data[..range_len as usize]).hex()
+                };
+                lines.push(format!(
+                    "device_tensor {name} bf16 {shape_s} row-major 1 {tail}"
+                ));
+                lines.push(format!(
+                    "device_range {name} {SHARD} 0 {range_len} {range_sha}"
+                ));
+            }
+            for (name, _) in &tensors {
+                lines.push(format!("provenance {name} copy {name}"));
+            }
+            lines.push("end".to_owned());
+            let mut out = lines.join("\n");
+            out.push('\n');
+            out
+        };
+
+        let mut total = 0_u64;
+        loop {
+            let header = build_header(total);
+            let next = (header.len() as u64).next_multiple_of(TENSOR_ALIGNMENT);
+            if next == total {
+                let mut bytes = header.into_bytes();
+                bytes.resize(total as usize, 0);
+                return bytes;
+            }
+            total = next;
+        }
+    }
+
+    fn load_mock_backend<'ctx>(
+        ctx: &'ctx Context,
+        tmp: &Path,
+        max_slots: usize,
+        draft_count: usize,
+    ) -> Inkling2BatchBackend<'ctx> {
+        let kernels_root = tmp.join("kernels");
+        let ckpt = tmp.join("ckpt");
+        std::fs::create_dir_all(&ckpt).unwrap();
+        let kernel_dirs = inkling2_tests::write_mock_kernel_packs_with_dspark(&kernels_root);
+        let target_pkg = inkling2_tests::build_synthetic_inkling2_package_for_tests(&ckpt);
+        let validated_target = ExecutionPackage::parse(&target_pkg)
+            .unwrap()
+            .validate()
+            .unwrap();
+        let target_host =
+            open_package_host_tensors(validated_target.manifest(), Some(&ckpt)).unwrap();
+
+        let executor = Inkling2Executor::load(
+            ctx,
+            &validated_target,
+            &kernel_dirs,
+            Inkling2ExecutorOptions {
+                max_slots,
+                max_context: 128,
+                max_step_tokens: 64,
+                capture_dspark_taps: draft_count > 0,
+                host_dir: Some(ckpt.clone()),
+                host_tensors: target_host.clone(),
+                use_mock_blas: true,
+                ..Inkling2ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+
+        let drafter = if draft_count > 0 {
+            let dspark_pkg = build_synthetic_dspark_ref_package(&ckpt);
+            let validated_dspark = ExecutionPackage::parse(&dspark_pkg)
+                .unwrap()
+                .validate()
+                .unwrap();
+            let dspark_host =
+                open_package_host_tensors(validated_dspark.manifest(), Some(&ckpt)).unwrap();
+            // Use a 64-token DraftVocab in mock tests so FP64 folding finishes in < 5 ms!
+            let vocab = Arc::new(DraftVocab::new((0..64).collect()).unwrap());
+            let unembed_host =
+                read_unembed_host_bf16(&validated_target, target_host.as_deref()).unwrap();
+            let dspark_dirs = DSparkKernelDirs {
+                attn_dir: kernel_dirs.inkling_attn_cuda.clone(),
+                ops_dir: kernel_dirs.inkling_ops_cuda.clone(),
+            };
+            Some(
+                DSparkDrafter::load(
+                    ctx,
+                    &validated_dspark,
+                    &dspark_dirs,
+                    DSparkUnembed {
+                        host_bf16: &unembed_host,
+                        shared_device: None,
+                    },
+                    DSparkOptions {
+                        max_slots,
+                        max_context: 128,
+                        max_batch: max_slots,
+                        max_drafts: draft_count,
+                        draft_vocab: Some(vocab),
+                        host_tensors: dspark_host,
+                        max_absorb_tokens: 64,
+                        cublas_workspace_bytes: 1 << 20,
+                        mock_cublas: true,
+                        ..DSparkOptions::default()
+                    },
+                )
+                .unwrap(),
+            )
+        } else {
+            None
+        };
+
+        Inkling2BatchBackend::new(executor, drafter, draft_count).unwrap()
+    }
+
+    #[test]
+    fn mock_cuda_prefill_decode_fork_retain_and_release() {
+        cuda_mock::reset();
+        blas_mock::reset();
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let tmp = TempDir::new("basic");
+        let mut backend = load_mock_backend(&ctx, &tmp.0, 4, 0);
+
+        assert_eq!(backend.slots(), 4);
+        assert_eq!(backend.draft_count(), 0);
+
+        // Single-request prefill + decode + fork + retain + release.
+        let s0 = backend.admit().unwrap();
+        let tok0 = backend.prefill_chunk(s0, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(backend.executor().committed_position(s0).unwrap(), 3);
+
+        // Retain prefix & fork into sibling slot.
+        let retained = backend.retain(s0).unwrap();
+        let sibling = backend.fork(retained).unwrap();
+        assert_eq!(backend.executor().committed_position(retained).unwrap(), 3);
+        assert_eq!(backend.executor().committed_position(sibling).unwrap(), 3);
+
+        // Batched prefill on sibling suffix + batched decode on s0 and sibling.
+        let pref = backend
+            .prefill_chunks(&[BatchPrefillInput {
+                slot: sibling,
+                token_ids: &[5, 6],
+                next_first: None,
+                want_drafts: false,
+            }])
+            .unwrap();
+        assert_eq!(pref.len(), 1);
+        assert_eq!(backend.executor().committed_position(sibling).unwrap(), 5);
+
+        // Decode with forced row 0 on s0 (simulating --thinking-budget close).
+        let decoded = backend
+            .decode_step(
+                &[
+                    (s0, i64::from(tok0)),
+                    (sibling, i64::from(pref[0].next_token)),
+                ],
+                &[vec![(0, 77)], vec![]],
+            )
+            .unwrap();
+        assert_eq!(decoded[0].0, 77);
+        assert_eq!(decoded[0].1, Some(0)); // mock argmax 0 replaced by 77
+        assert_eq!(decoded[1].1, None);
+        assert_eq!(backend.executor().committed_position(s0).unwrap(), 4);
+        assert_eq!(backend.executor().committed_position(sibling).unwrap(), 6);
+
+        backend.release(sibling).unwrap();
+        backend.release(retained).unwrap();
+        backend.release(s0).unwrap();
+        assert_eq!(backend.executor().active_slots(), 0);
+    }
+
+    #[test]
+    fn mock_cuda_dspark_verify_k1_k3_k7_committed_only_absorb_and_rollback() {
+        for &k in &[1_usize, 3, 7] {
+            cuda_mock::reset();
+            blas_mock::reset();
+            let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+            let tmp = TempDir::new(&format!("dspark-k{k}"));
+            let mut backend = load_mock_backend(&ctx, &tmp.0, 4, k);
+
+            assert_eq!(backend.draft_count(), k);
+            let s0 = backend.admit().unwrap();
+            let s1 = backend.admit().unwrap();
+            assert_eq!(
+                backend
+                    .drafter()
+                    .unwrap()
+                    .slot_ctx_len(s0.slot_index())
+                    .unwrap(),
+                0
+            );
+
+            // Prefill chunk 1 (mid-prompt) -> absorbs taps, no drafts yet.
+            let (t0_mid, d0_mid) = backend
+                .prefill_chunk_mtp(s0, &[10, 11, 12], Some(13), false)
+                .unwrap();
+            assert!(d0_mid.is_empty());
+            assert_eq!(backend.executor().committed_position(s0).unwrap(), 2);
+            assert_eq!(
+                backend
+                    .drafter()
+                    .unwrap()
+                    .slot_ctx_len(s0.slot_index())
+                    .unwrap(),
+                3
+            );
+            let _ = t0_mid;
+
+            // Fork s0 into s2 before finishing s0: both target and DSpark ctx_len match!
+            let s2 = backend.fork(s0).unwrap();
+            assert_eq!(
+                backend
+                    .drafter()
+                    .unwrap()
+                    .slot_ctx_len(s2.slot_index())
+                    .unwrap(),
+                3
+            );
+
+            // Finish prefill on s0 and s1 in one flattened prefill_chunks call -> drafts k tokens!
+            let pre_out = backend
+                .prefill_chunks(&[
+                    BatchPrefillInput {
+                        slot: s0,
+                        token_ids: &[13, 14],
+                        next_first: None,
+                        want_drafts: true,
+                    },
+                    BatchPrefillInput {
+                        slot: s1,
+                        token_ids: &[20, 21, 22, 23],
+                        next_first: None,
+                        want_drafts: true,
+                    },
+                ])
+                .unwrap();
+            assert_eq!(pre_out[0].drafts.len(), k);
+            assert_eq!(pre_out[1].drafts.len(), k);
+            assert_eq!(
+                backend
+                    .drafter()
+                    .unwrap()
+                    .slot_ctx_len(s0.slot_index())
+                    .unwrap(),
+                5
+            );
+            assert_eq!(
+                backend
+                    .drafter()
+                    .unwrap()
+                    .slot_ctx_len(s1.slot_index())
+                    .unwrap(),
+                4
+            );
+
+            // Verify round with partial rejection on s0 (forced row 0 -> accepted=0, 1 committed row)
+            // and full acceptance on s1 (mock argmax == mock draft 0 -> accepted=k, k+1 committed rows).
+            cuda_mock::clear_launches();
+            let round = backend
+                .mtp_round(
+                    &[
+                        (
+                            s0,
+                            i64::from(pre_out[0].next_token),
+                            pre_out[0].drafts.clone(),
+                        ),
+                        (
+                            s1,
+                            i64::from(pre_out[1].next_token),
+                            pre_out[1].drafts.clone(),
+                        ),
+                    ],
+                    &[vec![(0, 42)], vec![]],
+                )
+                .unwrap();
+
+            // s0 rejected at row 0 -> accepted=0, emitted=[42], committed_pos += 1, DSpark ctx_len += 1 (ZERO KV pollution!)
+            assert_eq!(round[0].accepted, 0);
+            assert_eq!(round[0].emitted, vec![42]);
+            assert_eq!(round[0].replaced, vec![(0, 0)]);
+            assert_eq!(round[0].next_drafts.len(), k);
+            assert_eq!(backend.executor().committed_position(s0).unwrap(), 5);
+            assert_eq!(
+                backend
+                    .drafter()
+                    .unwrap()
+                    .slot_ctx_len(s0.slot_index())
+                    .unwrap(),
+                6
+            );
+
+            // s1 accepted all k drafts -> accepted=k, emitted len = k+1, DSpark ctx_len += k+1!
+            assert_eq!(round[1].accepted, k);
+            assert_eq!(round[1].emitted.len(), k + 1);
+            assert_eq!(round[1].next_drafts.len(), k);
+            assert_eq!(
+                backend.executor().committed_position(s1).unwrap(),
+                3 + (k as i64) + 1
+            );
+            assert_eq!(
+                backend
+                    .drafter()
+                    .unwrap()
+                    .slot_ctx_len(s1.slot_index())
+                    .unwrap(),
+                4 + k + 1
+            );
+
+            // Confirm `sconv4_commit_cuda` ran (48 visits x 4 pools = 192 launches) and
+            // `dspark_ctx_kv_rope_cache_cuda` absorbed ONLY the committed rows (`1 + (k + 1)`),
+            // NEVER the rejected draft rows!
+            let launches = cuda_mock::launches();
+            let sconv_commits = launches
+                .iter()
+                .filter(|l| l.name == "sconv4_commit_cuda")
+                .count();
+            assert_eq!(sconv_commits, 48 * 4);
+            let ctx_kv_launches: Vec<_> = launches
+                .iter()
+                .filter(|l| l.name == "dspark_ctx_kv_rope_cache_cuda")
+                .collect();
+            assert_eq!(ctx_kv_launches.len(), 3); // 3 DSpark layers
+            let expected_committed = (1 + (k + 1)) as u32;
+            for l in ctx_kv_launches {
+                assert_eq!(
+                    l.grid[0], expected_committed,
+                    "k={k}: DSpark absorb must process ONLY committed rows ({expected_committed}), never rejected drafts"
+                );
+            }
+
+            backend.release(s2).unwrap();
+            backend.release(s1).unwrap();
+            backend.release(s0).unwrap();
+            assert_eq!(backend.executor().active_slots(), 0);
+        }
+    }
+
+    #[test]
+    fn mock_cuda_dspark_draft_sampling_and_single_stream_engine() {
+        cuda_mock::reset();
+        blas_mock::reset();
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let tmp = TempDir::new("draft-sampling");
+        let mut backend = load_mock_backend(&ctx, &tmp.0, 2, 3).with_draft_sampling(true);
+
+        let slot = backend.admit().unwrap();
+        let sampling = Sampling {
+            temperature: 0.8,
+            // Mock CUDA zero-fills GPU top-k IDs (`[0, 0, ...]`); `top_k = 1` keeps
+            // distinct candidate IDs while exercising full `Proposal` + `verify_dspark_sampled`.
+            top_k: 1,
+            top_p: 0.95,
+            repetition_penalty: 1.05,
+            presence_penalty: 0.2,
+            frequency_penalty: 0.1,
+            seed: 12345,
+        };
+        backend.set_sampling(slot, sampling, 4).unwrap();
+        let (first, drafts) = backend
+            .prefill_chunk_mtp(slot, &[1, 2, 3, 4], None, true)
+            .unwrap();
+        assert_eq!(drafts.len(), 3);
+        // Proposals were captured for `--draft-sampling`!
+        assert_eq!(backend.slot_proposals[slot.slot_index()].len(), 3);
+
+        // Verify with `--draft-sampling` + forced row 1 -> partial acceptance (accepted = 1, 2 rows committed).
+        let out = backend
+            .mtp_round(&[(slot, i64::from(first), drafts)], &[vec![(1, 55)]])
+            .unwrap();
+        assert_eq!(out[0].accepted, 1);
+        assert_eq!(out[0].emitted.len(), 2);
+        assert_eq!(out[0].emitted[1], 55);
+        assert_eq!(
+            backend
+                .drafter()
+                .unwrap()
+                .slot_ctx_len(slot.slot_index())
+                .unwrap(),
+            6
+        );
+
+        backend.release(slot).unwrap();
+
+        // Now wrap the same backend in single-stream `Inkling2Engine` and run `Engine::generate`.
+        let mut engine = Inkling2Engine::from_backend(backend, 4, 128);
+        let mut emitted = Vec::new();
+        let outcome = engine
+            .generate(&[1, 2, 3, 4, 5], 6, &[999], &mut |batch| {
+                emitted.extend_from_slice(batch);
+                true
+            })
+            .unwrap();
+        assert_eq!(outcome, GenerateOutcome::Finished { stop: false });
+        assert_eq!(emitted.len(), 6);
+        assert_eq!(engine.backend.executor().active_slots(), 0);
+    }
+}

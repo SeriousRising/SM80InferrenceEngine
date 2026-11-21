@@ -34,6 +34,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::dp::{DpRouter, RouterState};
 use super::engine::{BatchEvent, BatchedEngine, Engine, GenerateOutcome, GroupMember};
 use super::inkling2;
 use super::openai::{
@@ -120,7 +121,7 @@ impl Default for ServeConfig {
 }
 
 /// Events from the worker thread to one HTTP request.
-enum Event {
+pub(super) enum Event {
     Started {
         prompt_tokens: usize,
     },
@@ -147,27 +148,74 @@ enum Event {
     Tokenized(Vec<i64>),
 }
 
-struct InFlight(Arc<AtomicUsize>);
+pub(super) struct GroupLeaseCleanup {
+    state: Arc<std::sync::Mutex<RouterState>>,
+    group_id: String,
+}
 
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+impl GroupLeaseCleanup {
+    pub(super) fn new(state: Arc<std::sync::Mutex<RouterState>>, group_id: String) -> Self {
+        Self { state, group_id }
     }
 }
 
-struct Job {
-    request: ChatRequest,
-    events: mpsc::UnboundedSender<Event>,
-    cancel: Arc<AtomicBool>,
-    _inflight: InFlight,
+impl Drop for GroupLeaseCleanup {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.release_group_lease(&self.group_id);
+    }
+}
+
+pub(super) struct InFlight {
+    replica: Arc<AtomicUsize>,
+    pool: Option<Arc<AtomicUsize>>,
+    _group: Option<GroupLeaseCleanup>,
+}
+
+impl InFlight {
+    pub(super) fn single(replica: Arc<AtomicUsize>) -> Self {
+        Self {
+            replica,
+            pool: None,
+            _group: None,
+        }
+    }
+
+    pub(super) fn pooled(
+        replica: Arc<AtomicUsize>,
+        pool: Arc<AtomicUsize>,
+        group: Option<GroupLeaseCleanup>,
+    ) -> Self {
+        Self {
+            replica,
+            pool: Some(pool),
+            _group: group,
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.replica.fetch_sub(1, Ordering::AcqRel);
+        if let Some(pool) = &self.pool {
+            pool.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+pub(super) struct Job {
+    pub(super) request: ChatRequest,
+    pub(super) events: mpsc::UnboundedSender<Event>,
+    pub(super) cancel: Arc<AtomicBool>,
+    pub(super) _inflight: InFlight,
     /// `POST /tokenize` (batched worker only): reply with the prompt ids.
-    tokenize_only: bool,
-    reply_format: ReplyFormat,
+    pub(super) tokenize_only: bool,
+    pub(super) reply_format: ReplyFormat,
 }
 
 /// One coalescing wake channel for job arrival, tokenizer replies and disconnects.
 #[derive(Clone)]
-struct WakeOnDrop(std_mpsc::SyncSender<()>);
+pub(super) struct WakeOnDrop(std_mpsc::SyncSender<()>);
 
 impl WakeOnDrop {
     fn signal(&self) {
@@ -181,14 +229,14 @@ impl Drop for WakeOnDrop {
     }
 }
 
-struct WakingSender<T> {
+pub(super) struct WakingSender<T> {
     // Fields drop in order: the scheduler must see disconnection when woken.
-    tx: mpsc::UnboundedSender<T>,
-    wake: Option<WakeOnDrop>,
+    pub(super) tx: mpsc::UnboundedSender<T>,
+    pub(super) wake: Option<WakeOnDrop>,
 }
 
 impl<T> WakingSender<T> {
-    fn send(&self, item: T) -> Result<(), ()> {
+    pub(super) fn send(&self, item: T) -> Result<(), ()> {
         self.tx.send(item).map_err(|_| ())?;
         if let Some(wake) = &self.wake {
             wake.signal();
@@ -199,14 +247,14 @@ impl<T> WakingSender<T> {
 
 /// Handle to the worker thread; submit through the HTTP server.
 pub struct WorkerHandle {
-    jobs: Arc<WakingSender<Job>>,
-    inflight: Arc<AtomicUsize>,
+    pub(super) jobs: Arc<WakingSender<Job>>,
+    pub(super) inflight: Arc<AtomicUsize>,
     /// Set once the engine has failed fatally (executor error or worker
     /// panic). A mid-step executor error can leave a slot with an
     /// uncommitted step, so `reset()` is not trusted afterwards: the
     /// worker stops, `/health` reports 503, and the operator/supervisor
     /// restarts the process (docs/native-serve.md).
-    dead: Arc<AtomicBool>,
+    pub(super) dead: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1976,9 +2024,7 @@ fn now_seconds() -> u64 {
 #[derive(Clone)]
 struct AppState {
     config: Arc<ServeConfig>,
-    jobs: Arc<WakingSender<Job>>,
-    inflight: Arc<AtomicUsize>,
-    dead: Arc<AtomicBool>,
+    router: Arc<DpRouter>,
     next_id: Arc<AtomicU64>,
 }
 
@@ -1996,15 +2042,27 @@ impl Server {
         config: ServeConfig,
         worker: &WorkerHandle,
     ) -> Result<Self, BoxError> {
+        let router = Arc::new(DpRouter::single(
+            worker,
+            config.max_batch.max(1),
+            config.max_queued,
+        ));
+        Self::start_dp(listen, config, router)
+    }
+
+    /// Binds and serves across a multi-replica [`DpRouter`] (`--dp 1` or `--dp 2`).
+    pub fn start_dp(
+        listen: SocketAddr,
+        config: ServeConfig,
+        router: Arc<DpRouter>,
+    ) -> Result<Self, BoxError> {
         let listener = std::net::TcpListener::bind(listen)?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let listener = TcpListener::from_std(listener)?;
         let state = AppState {
             config: Arc::new(config),
-            jobs: worker.jobs.clone(),
-            inflight: Arc::clone(&worker.inflight),
-            dead: Arc::clone(&worker.dead),
+            router,
             next_id: Arc::new(AtomicU64::new(1)),
         };
         let task = tokio::spawn(async move {
@@ -2056,20 +2114,13 @@ async fn route(
             ),
         ),
         (&Method::GET, "/health") => {
-            let inflight = state.inflight.load(Ordering::Relaxed);
-            if state.dead.load(Ordering::Relaxed) {
-                // Fatal engine failure: report unhealthy so a supervisor
-                // restarts the process instead of routing to a zombie.
-                json_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    json!({"status": "engine_dead", "busy": inflight > 0, "inflight": inflight}),
-                )
+            let (healthy, body) = state.router.health_status();
+            let status = if healthy {
+                StatusCode::OK
             } else {
-                json_response(
-                    StatusCode::OK,
-                    json!({"status": "ok", "busy": inflight > 0, "inflight": inflight}),
-                )
-            }
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            json_response(status, body)
         }
         _ => api_error_response(&ApiError::not_found("not found")),
     };
@@ -2118,7 +2169,7 @@ async fn chat(
     state: AppState,
     tokenize_only: bool,
 ) -> Response<ResponseBody> {
-    if state.dead.load(Ordering::Relaxed) {
+    if state.router.all_dead() {
         return api_error_response(&ApiError::unavailable(
             "engine worker died after a fatal error; restart sm80-serve",
         ));
@@ -2186,38 +2237,29 @@ async fn chat(
     let streaming = prepared.stream;
     let include_usage = prepared.include_usage;
 
-    // max_batch running slots plus max_queued waiting; frontend
-    // admission keeps this from being the primary shedder under normal
-    // operation.
-    let limit = state.config.max_batch.max(1) + state.config.max_queued;
-    if state.inflight.fetch_add(1, Ordering::Relaxed) >= limit {
-        state.inflight.fetch_sub(1, Ordering::Relaxed);
-        let mut response = api_error_response(&ApiError::too_many_requests(
-            "the native engine is at capacity and its queue is full",
-        ));
-        response
-            .headers_mut()
-            .insert(hyper::header::RETRY_AFTER, "1".parse().unwrap());
-        return response;
-    }
     let cancel = Arc::new(AtomicBool::new(false));
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-    let job = Job {
-        request: prepared,
-        events: events_tx,
-        cancel: Arc::clone(&cancel),
-        _inflight: InFlight(Arc::clone(&state.inflight)),
+    let wake = match state.router.dispatch(
+        prepared,
+        events_tx,
+        Arc::clone(&cancel),
         tokenize_only,
-        reply_format: state.config.reply_format,
+        state.config.reply_format,
+    ) {
+        Ok(wake) => wake,
+        Err(error) => {
+            let mut response = api_error_response(&error);
+            if error.status == 429 {
+                response
+                    .headers_mut()
+                    .insert(hyper::header::RETRY_AFTER, "1".parse().unwrap());
+            }
+            return response;
+        }
     };
-    if state.jobs.send(job).is_err() {
-        return api_error_response(&ApiError::unavailable(
-            "engine worker is not running; restart sm80-serve",
-        ));
-    }
     let lease = CancelLease {
         cancel,
-        _wake: state.jobs.wake.clone(),
+        _wake: wake,
     };
     let sequence = state.next_id.fetch_add(1, Ordering::Relaxed);
     let id = format!("chatcmpl-{sequence}");
@@ -4096,7 +4138,7 @@ mod tests {
                 prompt_tokens,
                 cached_tokens: 0,
                 started: Instant::now(),
-                inflight: InFlight(Arc::new(AtomicUsize::new(1))),
+                inflight: InFlight::single(Arc::new(AtomicUsize::new(1))),
             })
             .unwrap();
         }
@@ -4188,7 +4230,7 @@ mod tests {
                 prompt_tokens: 2,
                 cached_tokens: 0,
                 started: Instant::now(),
-                inflight: InFlight(Arc::new(AtomicUsize::new(1))),
+                inflight: InFlight::single(Arc::new(AtomicUsize::new(1))),
             })
             .unwrap();
             for step in steps {
@@ -4259,7 +4301,7 @@ mod tests {
             prompt_tokens: 2,
             cached_tokens: 0,
             started: Instant::now(),
-            inflight: InFlight(Arc::new(AtomicUsize::new(1))),
+            inflight: InFlight::single(Arc::new(AtomicUsize::new(1))),
         })
         .unwrap();
         tx.send(DetokMsg::Tokens {
@@ -4337,7 +4379,7 @@ mod tests {
             prompt_tokens: 4,
             cached_tokens: 0,
             started: Instant::now(),
-            inflight: InFlight(Arc::new(AtomicUsize::new(1))),
+            inflight: InFlight::single(Arc::new(AtomicUsize::new(1))),
         })
         .unwrap();
         for &tok in &ids {
@@ -4383,7 +4425,7 @@ mod tests {
             prompt_tokens: 4,
             cached_tokens: 0,
             started: Instant::now(),
-            inflight: InFlight(Arc::new(AtomicUsize::new(1))),
+            inflight: InFlight::single(Arc::new(AtomicUsize::new(1))),
         })
         .unwrap();
         for &tok in &ids {
@@ -4709,7 +4751,7 @@ mod tests {
                 request,
                 events,
                 cancel,
-                _inflight: InFlight(Arc::new(AtomicUsize::new(1))),
+                _inflight: InFlight::single(Arc::new(AtomicUsize::new(1))),
                 tokenize_only: false,
                 reply_format: ReplyFormat::Qwen,
             },
