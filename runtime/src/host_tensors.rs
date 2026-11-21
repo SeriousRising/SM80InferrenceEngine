@@ -293,6 +293,15 @@ impl HostTensors {
                 &descriptor.sha256,
             ));
         }
+        // Schedule largest host tensors first (LPT) so a large table such as
+        // embed_tokens starts immediately instead of creating a straggler tail.
+        work.sort_by(|left, right| {
+            right
+                .1
+                .len()
+                .cmp(&left.1.len())
+                .then_with(|| left.0.cmp(right.0))
+        });
         let next = AtomicUsize::new(0);
         let workers = std::thread::available_parallelism()
             .map_or(4, usize::from)
@@ -454,6 +463,45 @@ mod tests {
             HostTensors::open(&missing, &directory),
             Err(HostTensorError::Io { .. })
         ));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn validates_heterogeneous_host_tensors_largest_first_with_deterministic_mismatch() {
+        let directory = std::env::temp_dir().join(format!("sm80-host-lpt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let large: Vec<u8> = (0..=255).cycle().take(64 * 1024).collect();
+        std::fs::write(directory.join("weights.bin"), &large).unwrap();
+        let mut descriptors = Vec::new();
+        // Mix small tensors before and after one large tensor so LPT sorting reorders work.
+        for idx in 0..24usize {
+            let offset = (idx * 256) as u64;
+            let name = format!("ple_{idx:02}");
+            descriptors.push(descriptor(
+                &name,
+                "weights.bin",
+                offset,
+                &large[idx * 256..(idx + 1) * 256],
+            ));
+        }
+        descriptors.push(descriptor("embed_tokens", "weights.bin", 0, &large));
+
+        let opened = HostTensors::open(&descriptors, &directory).unwrap();
+        assert_eq!(opened.get("embed_tokens").unwrap().1, large.as_slice());
+        assert_eq!(opened.get("ple_17").unwrap().1, &large[17 * 256..18 * 256]);
+
+        // Corrupt both the large tensor and a smaller tensor; `.min()` keeps the error deterministic.
+        let mut corrupt = descriptors;
+        corrupt[5].sha256 = Sha256::from_bytes([0xaa; 32]);
+        corrupt.last_mut().unwrap().sha256 = Sha256::from_bytes([0xbb; 32]);
+        for _ in 0..8 {
+            assert!(matches!(
+                HostTensors::open(&corrupt, &directory),
+                Err(HostTensorError::Package(PackageError::HashMismatch(name)))
+                    if name == "embed_tokens"
+            ));
+        }
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

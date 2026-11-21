@@ -31,7 +31,8 @@ use std::error::Error;
 use std::fmt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::cuda::{
@@ -39,7 +40,7 @@ use crate::cuda::{
     GraphExec, KernelArg, LaunchConfig, PinnedBuffer, Stream, SyncEvent,
 };
 use crate::execution_package::{
-    DType, DeviceTensorDescriptor, ExecutionPackage, ExecutionShape, Layout, PackageError,
+    DType, DeviceTensorDescriptor, ExecutionPackage, ExecutionShape, Layout, PackageError, Sha256,
     StateBuffer, Tolerance, ValidatedPackage, sha256,
 };
 use crate::host_tensors::{DeviceRangeSource, HostTensorRef, HostTensors};
@@ -11681,6 +11682,39 @@ fn upload_tensor<'ctx>(
     Ok((staged, uploaded))
 }
 
+fn split_parallel_load_wall(
+    load_wall: Duration,
+    read_ns: u128,
+    hash_ns: u128,
+    had_ranges: bool,
+) -> (Duration, Duration) {
+    if !had_ranges {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    let wall_ns = load_wall.as_nanos();
+    if wall_ns == 0 {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    let total_work_ns = read_ns.saturating_add(hash_ns);
+    let hashed_ns = if total_work_ns > 0 {
+        let proportional = wall_ns
+            .checked_mul(hash_ns)
+            .map(|product| product / total_work_ns)
+            .unwrap_or_else(|| {
+                ((wall_ns as f64) * (hash_ns as f64) / (total_work_ns as f64)) as u128
+            });
+        proportional.clamp(1, wall_ns)
+    } else {
+        (wall_ns / 2).max(1)
+    };
+    let hashed = Duration::new(
+        (hashed_ns / 1_000_000_000) as u64,
+        (hashed_ns % 1_000_000_000) as u32,
+    );
+    let staged = load_wall.saturating_sub(hashed);
+    (staged, hashed)
+}
+
 fn upload_device_group<'ctx>(
     ctx: &'ctx Context,
     stream: &Stream<'ctx>,
@@ -11688,82 +11722,188 @@ fn upload_device_group<'ctx>(
     group: Vec<(DeviceTensorDescriptor, Vec<DeviceRangeSource>)>,
     tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
 ) -> Result<(Duration, Duration, Duration), ExecutorError> {
-    let staged_started = Instant::now();
-    let mut plans = Vec::with_capacity(group.len());
+    if group.is_empty() {
+        return Ok((Duration::ZERO, Duration::ZERO, Duration::ZERO));
+    }
+
+    struct RangeTask<'a> {
+        tensor_idx: usize,
+        range_idx: usize,
+        target: &'a mut [u8],
+        source: DeviceRangeSource<'a>,
+        expected_sha256: Sha256,
+    }
+
+    let prep_started = Instant::now();
+    let mut prepared = Vec::with_capacity(group.len());
+    let mut tasks = Vec::new();
+    let mut zero_tails = Vec::new();
     let mut remaining = staging.as_mut_bytes()?;
-    let mut staging_start = 0;
-    for (descriptor, sources) in group {
-        let byte_length = sources
-            .iter()
-            .map(|source| source.byte_length)
-            .sum::<usize>()
-            + descriptor.zero_tail_bytes as usize;
+    let mut staging_start = 0usize;
+    for (tensor_idx, (descriptor, sources)) in group.into_iter().enumerate() {
+        if sources.len() != descriptor.ranges.len() {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "device range count mismatch for {}",
+                descriptor.name
+            )));
+        }
+        let mut range_bytes = 0usize;
+        for (source, range) in sources.iter().zip(&descriptor.ranges) {
+            if source.byte_length != range.byte_length as usize {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "device range length mismatch for {}",
+                    descriptor.name
+                )));
+            }
+            range_bytes = range_bytes.checked_add(source.byte_length).ok_or_else(|| {
+                ExecutorError::InvalidPackage(format!(
+                    "device range byte length overflow for {}",
+                    descriptor.name
+                ))
+            })?;
+        }
+        let zero_tail = descriptor.zero_tail_bytes as usize;
+        let byte_length = range_bytes.checked_add(zero_tail).ok_or_else(|| {
+            ExecutorError::InvalidPackage(format!(
+                "device tensor byte length overflow for {}",
+                descriptor.name
+            ))
+        })?;
         if byte_length > remaining.len() {
             return Err(ExecutorError::InvalidPackage(
                 "device range group exceeds its pinned staging buffer".to_owned(),
             ));
         }
         let rest = std::mem::take(&mut remaining);
-        let (target, rest) = rest.split_at_mut(byte_length);
+        let (mut tensor_slice, rest) = rest.split_at_mut(byte_length);
         remaining = rest;
-        plans.push((descriptor, sources, target, staging_start));
+        for (range_idx, (source, range)) in sources.into_iter().zip(&descriptor.ranges).enumerate()
+        {
+            let (target, tail) = tensor_slice.split_at_mut(source.byte_length);
+            tensor_slice = tail;
+            tasks.push(RangeTask {
+                tensor_idx,
+                range_idx,
+                target,
+                source,
+                expected_sha256: range.sha256,
+            });
+        }
+        if !tensor_slice.is_empty() {
+            zero_tails.push(tensor_slice);
+        }
+        prepared.push((descriptor, staging_start, byte_length));
         staging_start += byte_length;
     }
-    let prepared = std::thread::scope(|scope| {
-        let handles: Vec<_> = plans
-            .into_iter()
-            .map(|(descriptor, sources, target, start)| {
-                scope.spawn(move || {
-                    let mut offset = 0;
-                    for source in sources {
-                        let end = offset + source.byte_length;
-                        source
-                            .file
-                            .read_exact_at(&mut target[offset..end], source.offset)
-                            .map_err(|source_error| ExecutorError::Io {
-                                path: source.path.to_owned(),
-                                source: source_error,
-                            })?;
-                        offset = end;
-                    }
-                    target[offset..].fill(0);
-                    Ok((descriptor, start, target.len()))
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("device staging worker panicked"))
-            .collect::<Result<Vec<_>, ExecutorError>>()
-    })?;
-    let staged = staged_started.elapsed();
+    let prep_elapsed = prep_started.elapsed();
 
-    let hash_started = Instant::now();
-    let staged_bytes = staging.as_slice()?;
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = prepared
-            .iter()
-            .map(|(descriptor, start, len)| {
-                let bytes = &staged_bytes[*start..*start + *len];
-                scope.spawn(move || {
-                    let mut offset = 0;
-                    for range in &descriptor.ranges {
-                        let end = offset + range.byte_length as usize;
-                        if sha256(&bytes[offset..end]) != range.sha256 {
-                            return Err(PackageError::HashMismatch(descriptor.name.clone()).into());
+    let had_ranges = !tasks.is_empty();
+    let (load_staged, hashed) = if had_ranges {
+        let load_started = Instant::now();
+        let workers = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .min(tasks.len().max(1));
+        let queue = Mutex::new(tasks.into_iter());
+        let cancelled = AtomicBool::new(false);
+        let prepared_ref = &prepared;
+        let (total_read_ns, total_hash_ns, first_error) = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let queue = &queue;
+                    let cancelled = &cancelled;
+                    scope.spawn(move || {
+                        let mut read_ns: u128 = 0;
+                        let mut hash_ns: u128 = 0;
+                        let mut error: Option<(usize, usize, ExecutorError)> = None;
+                        loop {
+                            if cancelled.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let task = {
+                                let mut guard = queue.lock().expect("device range queue poisoned");
+                                if cancelled.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                guard.next()
+                            };
+                            let Some(task) = task else {
+                                break;
+                            };
+                            let read_started = Instant::now();
+                            if let Err(source_error) = task
+                                .source
+                                .file
+                                .read_exact_at(task.target, task.source.offset)
+                            {
+                                read_ns += read_started.elapsed().as_nanos();
+                                cancelled.store(true, Ordering::Release);
+                                error = Some((
+                                    task.tensor_idx,
+                                    task.range_idx,
+                                    ExecutorError::Io {
+                                        path: task.source.path.to_owned(),
+                                        source: source_error,
+                                    },
+                                ));
+                                break;
+                            }
+                            let hash_started = Instant::now();
+                            read_ns += hash_started.duration_since(read_started).as_nanos();
+                            if sha256(task.target) != task.expected_sha256 {
+                                hash_ns += hash_started.elapsed().as_nanos();
+                                cancelled.store(true, Ordering::Release);
+                                error = Some((
+                                    task.tensor_idx,
+                                    task.range_idx,
+                                    PackageError::HashMismatch(
+                                        prepared_ref[task.tensor_idx].0.name.clone(),
+                                    )
+                                    .into(),
+                                ));
+                                break;
+                            }
+                            hash_ns += hash_started.elapsed().as_nanos();
                         }
-                        offset = end;
-                    }
-                    Ok(())
+                        (read_ns, hash_ns, error)
+                    })
                 })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("device hash worker panicked"))
-            .collect::<Result<Vec<_>, ExecutorError>>()
-    })?;
-    let hashed = hash_started.elapsed();
+                .collect();
+            let mut total_read_ns: u128 = 0;
+            let mut total_hash_ns: u128 = 0;
+            let mut first_error: Option<(usize, usize, ExecutorError)> = None;
+            for handle in handles {
+                let (read_ns, hash_ns, worker_error) =
+                    handle.join().expect("device range worker panicked");
+                total_read_ns += read_ns;
+                total_hash_ns += hash_ns;
+                if let Some(candidate) = worker_error {
+                    let earlier = match &first_error {
+                        None => true,
+                        Some((tensor_idx, range_idx, _)) => {
+                            (candidate.0, candidate.1) < (*tensor_idx, *range_idx)
+                        }
+                    };
+                    if earlier {
+                        first_error = Some(candidate);
+                    }
+                }
+            }
+            (total_read_ns, total_hash_ns, first_error)
+        });
+        if let Some((_, _, error)) = first_error {
+            return Err(error);
+        }
+        let load_wall = load_started.elapsed();
+        split_parallel_load_wall(load_wall, total_read_ns, total_hash_ns, true)
+    } else {
+        (Duration::ZERO, Duration::ZERO)
+    };
+
+    let zero_started = Instant::now();
+    for tail in zero_tails {
+        tail.fill(0);
+    }
+    let staged = prep_elapsed + load_staged + zero_started.elapsed();
 
     let mut uploaded = Duration::ZERO;
     for (descriptor, start, len) in prepared {

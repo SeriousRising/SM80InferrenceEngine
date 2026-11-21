@@ -18416,6 +18416,397 @@ fn fast_ple_stage_pipelined_decode_matches_stock_and_streams_async_prefetch() {
     assert_eq!(p26_and_fast.6, stock.6, "rank-0 PLE uploads composed");
     assert_eq!(p26_and_fast.7.len(), stock.7.len(), "launch count composed");
 }
+
+#[test]
+fn upload_device_group_parallel_multi_range_and_zero_tail() {
+    use crate::execution_package::DeviceRangeDescriptor;
+    use std::num::NonZeroU64;
+
+    let dir = Directory::new();
+    let file_a = dir.0.join("shard_a.bin");
+    let file_b = dir.0.join("shard_b.bin");
+    let data_a: Vec<u8> = (0usize..128 * 1024)
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0xff) as u8)
+        .collect();
+    let data_b: Vec<u8> = (0usize..128 * 1024)
+        .map(|i| ((i.wrapping_mul(17).wrapping_add(13)) & 0xff) as u8)
+        .collect();
+    std::fs::write(&file_a, &data_a).unwrap();
+    std::fs::write(&file_b, &data_b).unwrap();
+
+    let handle_a = std::fs::File::open(&file_a).unwrap();
+    let handle_b = std::fs::File::open(&file_b).unwrap();
+
+    // 72 independent ranges across two files with heterogeneous lengths plus a non-empty zero tail.
+    let mut ranges = Vec::with_capacity(72);
+    let mut sources = Vec::with_capacity(72);
+    let mut expected = Vec::new();
+    for idx in 0..72usize {
+        let use_b = idx % 3 == 0;
+        let len = 512 + (idx % 7) * 256;
+        let offset = idx * 1024;
+        let slice = if use_b {
+            &data_b[offset..offset + len]
+        } else {
+            &data_a[offset..offset + len]
+        };
+        expected.extend_from_slice(slice);
+        ranges.push(DeviceRangeDescriptor {
+            file: if use_b {
+                "shard_b.bin".to_owned()
+            } else {
+                "shard_a.bin".to_owned()
+            },
+            offset: offset as u64,
+            byte_length: len as u64,
+            sha256: sha256(slice),
+        });
+        sources.push(DeviceRangeSource {
+            file: if use_b { &handle_b } else { &handle_a },
+            path: if use_b { &file_b } else { &file_a },
+            offset: offset as u64,
+            byte_length: len,
+        });
+    }
+    let zero_tail_bytes = 1024u64;
+    expected.resize(expected.len() + zero_tail_bytes as usize, 0);
+
+    let descriptor = DeviceTensorDescriptor {
+        name: "layers.0.moe.w13_weight".to_owned(),
+        dtype: DType::U8,
+        shape: vec![NonZeroU64::new(expected.len() as u64).unwrap()],
+        layout: Layout::RowMajor,
+        range_count: ranges.len() as u64,
+        zero_tail_bytes,
+        ranges,
+    };
+
+    let ctx = context();
+    mock::enable_upload_contents();
+    let stream = ctx.stream().unwrap();
+    let mut staging = ctx.allocate_pinned::<u8>(expected.len()).unwrap();
+    // Pre-fill staging with non-zero poison bytes so zero-tail clearing is genuinely verified.
+    staging.as_mut_bytes().unwrap().fill(0xa5);
+    let mut tensors = HashMap::new();
+
+    let (staged, hashed, _uploaded) = upload_device_group(
+        &ctx,
+        &stream,
+        &mut staging,
+        vec![(descriptor, sources)],
+        &mut tensors,
+    )
+    .unwrap();
+
+    assert!(
+        hashed > Duration::ZERO,
+        "hashed duration must be positive when ranges are verified"
+    );
+    assert!(staged > Duration::ZERO || hashed > Duration::ZERO);
+    assert!(tensors.contains_key("layers.0.moe.w13_weight"));
+    let uploads = mock::upload_contents();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0], expected);
+}
+
+#[test]
+fn upload_device_group_detects_corrupt_range_and_deterministic_earliest_error() {
+    use crate::execution_package::{DeviceRangeDescriptor, Sha256};
+    use std::num::NonZeroU64;
+
+    let dir = Directory::new();
+    let file_path = dir.0.join("weights.bin");
+    let data: Vec<u8> = (0usize..128 * 1024)
+        .map(|i| ((i.wrapping_mul(29) ^ 0x5a) & 0xff) as u8)
+        .collect();
+    std::fs::write(&file_path, &data).unwrap();
+    let handle = std::fs::File::open(&file_path).unwrap();
+
+    let make_tensor = |name: &str, count: usize, stride: usize, corrupt_indices: &[usize]| {
+        let mut ranges = Vec::with_capacity(count);
+        let mut sources = Vec::with_capacity(count);
+        let mut total = 0usize;
+        for idx in 0..count {
+            let offset = idx * stride;
+            let slice = &data[offset..offset + stride];
+            let hash = if corrupt_indices.contains(&idx) {
+                Sha256::from_bytes([0xff; 32])
+            } else {
+                sha256(slice)
+            };
+            ranges.push(DeviceRangeDescriptor {
+                file: "weights.bin".to_owned(),
+                offset: offset as u64,
+                byte_length: stride as u64,
+                sha256: hash,
+            });
+            sources.push(DeviceRangeSource {
+                file: &handle,
+                path: &file_path,
+                offset: offset as u64,
+                byte_length: stride,
+            });
+            total += stride;
+        }
+        (
+            DeviceTensorDescriptor {
+                name: name.to_owned(),
+                dtype: DType::U8,
+                shape: vec![NonZeroU64::new(total as u64).unwrap()],
+                layout: Layout::RowMajor,
+                range_count: count as u64,
+                zero_tail_bytes: 0,
+                ranges,
+            },
+            sources,
+            total,
+        )
+    };
+
+    // Case 1: single corrupt range (#37 of 64) in one multi-range tensor.
+    let ctx = context();
+    mock::enable_upload_contents();
+    let stream = ctx.stream().unwrap();
+    let (desc, sources, total) = make_tensor("layers.0.moe.w2_weight", 64, 1024, &[37]);
+    let mut staging = ctx.allocate_pinned::<u8>(total).unwrap();
+    let mut tensors = HashMap::new();
+    let err = upload_device_group(
+        &ctx,
+        &stream,
+        &mut staging,
+        vec![(desc, sources)],
+        &mut tensors,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ExecutorError::Package(PackageError::HashMismatch(ref name)) if name == "layers.0.moe.w2_weight"),
+        "expected HashMismatch for layers.0.moe.w2_weight, got {err:?}"
+    );
+    assert!(tensors.is_empty());
+
+    // Case 2: multiple corrupt ranges across two tensors; tensor 0 has a larger payload
+    // and later range index than tensor 1, yet tensor 0 must deterministically win every run.
+    for _ in 0..8 {
+        let (desc0, sources0, total0) = make_tensor("tensor_first", 64, 1024, &[12, 48]);
+        let (desc1, sources1, total1) = make_tensor("tensor_second", 16, 128, &[0, 5]);
+        let mut staging = ctx.allocate_pinned::<u8>(total0 + total1).unwrap();
+        let mut tensors = HashMap::new();
+        let err = upload_device_group(
+            &ctx,
+            &stream,
+            &mut staging,
+            vec![(desc0, sources0), (desc1, sources1)],
+            &mut tensors,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExecutorError::Package(PackageError::HashMismatch(ref name)) if name == "tensor_first"),
+            "expected deterministic earliest HashMismatch on tensor_first, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn upload_device_group_propagates_io_error_and_handles_edge_cases() {
+    use crate::execution_package::{DeviceRangeDescriptor, Sha256};
+    use std::num::NonZeroU64;
+
+    let dir = Directory::new();
+    let file_path = dir.0.join("short.bin");
+    let data = vec![0x42u8; 256];
+    std::fs::write(&file_path, &data).unwrap();
+    let handle = std::fs::File::open(&file_path).unwrap();
+
+    let ctx = context();
+    mock::enable_upload_contents();
+    let stream = ctx.stream().unwrap();
+
+    // Edge case 1: empty group returns zero durations and uploads nothing.
+    let mut staging = ctx.allocate_pinned::<u8>(1024).unwrap();
+    let mut tensors = HashMap::new();
+    let (staged, hashed, uploaded) =
+        upload_device_group(&ctx, &stream, &mut staging, Vec::new(), &mut tensors).unwrap();
+    assert_eq!(
+        (staged, hashed, uploaded),
+        (Duration::ZERO, Duration::ZERO, Duration::ZERO)
+    );
+    assert!(tensors.is_empty());
+    assert!(mock::upload_contents().is_empty());
+
+    // Edge case 2: zero-length zero-tail + zero-range tensor with non-empty zero tail.
+    let range_only_desc = DeviceTensorDescriptor {
+        name: "range_only".to_owned(),
+        dtype: DType::U8,
+        shape: vec![NonZeroU64::new(128).unwrap()],
+        layout: Layout::RowMajor,
+        range_count: 1,
+        zero_tail_bytes: 0,
+        ranges: vec![DeviceRangeDescriptor {
+            file: "short.bin".to_owned(),
+            offset: 0,
+            byte_length: 128,
+            sha256: sha256(&data[..128]),
+        }],
+    };
+    let range_only_src = vec![DeviceRangeSource {
+        file: &handle,
+        path: &file_path,
+        offset: 0,
+        byte_length: 128,
+    }];
+    let tail_only_desc = DeviceTensorDescriptor {
+        name: "tail_only".to_owned(),
+        dtype: DType::U8,
+        shape: vec![NonZeroU64::new(64).unwrap()],
+        layout: Layout::RowMajor,
+        range_count: 0,
+        zero_tail_bytes: 64,
+        ranges: Vec::new(),
+    };
+    staging.as_mut_bytes().unwrap().fill(0xdd);
+    let (_, hashed, _) = upload_device_group(
+        &ctx,
+        &stream,
+        &mut staging,
+        vec![
+            (range_only_desc, range_only_src),
+            (tail_only_desc, Vec::new()),
+        ],
+        &mut tensors,
+    )
+    .unwrap();
+    assert!(hashed > Duration::ZERO);
+    let uploads = mock::upload_contents();
+    assert_eq!(uploads.len(), 2);
+    assert_eq!(uploads[0], vec![0x42u8; 128]);
+    assert_eq!(uploads[1], vec![0u8; 64]);
+
+    // Edge case 3: zero-range tensor alone produces hashed == Duration::ZERO.
+    let tail_alone = DeviceTensorDescriptor {
+        name: "tail_alone".to_owned(),
+        dtype: DType::U8,
+        shape: vec![NonZeroU64::new(32).unwrap()],
+        layout: Layout::RowMajor,
+        range_count: 0,
+        zero_tail_bytes: 32,
+        ranges: Vec::new(),
+    };
+    let mut tensors_alone = HashMap::new();
+    let (_, hashed_alone, _) = upload_device_group(
+        &ctx,
+        &stream,
+        &mut staging,
+        vec![(tail_alone, Vec::new())],
+        &mut tensors_alone,
+    )
+    .unwrap();
+    assert_eq!(hashed_alone, Duration::ZERO);
+
+    // Edge case 4: I/O error (range exceeds file EOF) propagates ExecutorError::Io and beats
+    // a later tensor's HashMismatch deterministically.
+    let eof_desc = DeviceTensorDescriptor {
+        name: "eof_tensor".to_owned(),
+        dtype: DType::U8,
+        shape: vec![NonZeroU64::new(512).unwrap()],
+        layout: Layout::RowMajor,
+        range_count: 1,
+        zero_tail_bytes: 0,
+        ranges: vec![DeviceRangeDescriptor {
+            file: "short.bin".to_owned(),
+            offset: 128,
+            byte_length: 512,
+            sha256: Sha256::from_bytes([0; 32]),
+        }],
+    };
+    let eof_src = vec![DeviceRangeSource {
+        file: &handle,
+        path: &file_path,
+        offset: 128,
+        byte_length: 512,
+    }];
+    let bad_hash_desc = DeviceTensorDescriptor {
+        name: "bad_hash_tensor".to_owned(),
+        dtype: DType::U8,
+        shape: vec![NonZeroU64::new(64).unwrap()],
+        layout: Layout::RowMajor,
+        range_count: 1,
+        zero_tail_bytes: 0,
+        ranges: vec![DeviceRangeDescriptor {
+            file: "short.bin".to_owned(),
+            offset: 0,
+            byte_length: 64,
+            sha256: Sha256::from_bytes([0xee; 32]),
+        }],
+    };
+    let bad_hash_src = vec![DeviceRangeSource {
+        file: &handle,
+        path: &file_path,
+        offset: 0,
+        byte_length: 64,
+    }];
+    let mut tensors_err = HashMap::new();
+    let err = upload_device_group(
+        &ctx,
+        &stream,
+        &mut staging,
+        vec![(eof_desc, eof_src), (bad_hash_desc, bad_hash_src)],
+        &mut tensors_err,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ExecutorError::Io { ref path, ref source } if path == &file_path && source.kind() == std::io::ErrorKind::UnexpectedEof),
+        "expected UnexpectedEof Io error for short.bin, got {err:?}"
+    );
+
+    // Edge case 5: staging buffer smaller than tensor byte length fails cleanly with InvalidPackage.
+    let mut small_staging = ctx.allocate_pinned::<u8>(16).unwrap();
+    let oversized_desc = DeviceTensorDescriptor {
+        name: "oversized".to_owned(),
+        dtype: DType::U8,
+        shape: vec![NonZeroU64::new(64).unwrap()],
+        layout: Layout::RowMajor,
+        range_count: 1,
+        zero_tail_bytes: 0,
+        ranges: vec![DeviceRangeDescriptor {
+            file: "short.bin".to_owned(),
+            offset: 0,
+            byte_length: 64,
+            sha256: sha256(&data[..64]),
+        }],
+    };
+    let oversized_src = vec![DeviceRangeSource {
+        file: &handle,
+        path: &file_path,
+        offset: 0,
+        byte_length: 64,
+    }];
+    let err = upload_device_group(
+        &ctx,
+        &stream,
+        &mut small_staging,
+        vec![(oversized_desc, oversized_src)],
+        &mut HashMap::new(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ExecutorError::InvalidPackage(_)),
+        "expected InvalidPackage when staging buffer is too small, got {err:?}"
+    );
+
+    // Timing split helper invariants: exact wall-time conservation and positive hash attribution.
+    let wall = Duration::from_millis(100);
+    let (s, h) = split_parallel_load_wall(wall, 20_000, 80_000, true);
+    assert_eq!(s + h, wall);
+    assert_eq!(s, Duration::from_millis(20));
+    assert_eq!(h, Duration::from_millis(80));
+    let (s_tiny, h_tiny) = split_parallel_load_wall(Duration::from_nanos(10), 1000, 1, true);
+    assert_eq!(s_tiny + h_tiny, Duration::from_nanos(10));
+    assert!(h_tiny >= Duration::from_nanos(1));
+    assert_eq!(
+        split_parallel_load_wall(wall, 100, 100, false),
+        (Duration::ZERO, Duration::ZERO)
+    );
+}
 mod parallel_qsa;
 mod sampling;
 mod slots;
