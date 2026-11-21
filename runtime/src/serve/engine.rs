@@ -27,8 +27,9 @@ use crate::executor::{
     DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels,
     GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_LARGE_STEP_TOKENS, MAX_REQUESTS,
     MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits, Request,
-    SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors, pp_layer_ranges,
+    SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors_cached, pp_layer_ranges,
 };
+use crate::host_tensors::VerifiedHostCache;
 use crate::ple::PrefetchRequest;
 
 use super::lookup_shadow::{LookupShadow, LookupTotals};
@@ -771,9 +772,10 @@ fn load_rank<'ctx>(
     package: &Path,
     kernels: &Path,
     options: &ExecutorOptions,
+    host_cache: &mut VerifiedHostCache,
 ) -> Result<Layer0Executor<'ctx>, Box<dyn Error>> {
     let bytes = std::fs::read(package)?;
-    let (options, _) = open_host_tensors(&bytes, options)?;
+    let (options, _) = open_host_tensors_cached(&bytes, options, host_cache)?;
     let (executor, _) = Layer0Executor::load_with_options(
         context,
         ExecutionPackage::parse(&bytes)?,
@@ -824,6 +826,7 @@ pub fn load_engine(
         (None, DraftHead::W8a16) => W8A16_LM_HEAD_BYTES,
     };
 
+    let mut host_cache = VerifiedHostCache::new();
     let (rank0_layers, rank1_layers) = pp_layer_ranges(config.pp_split)?;
     let context0: &'static Context = Box::leak(Box::new(Context::new(config.device0)?));
     require_sm80(context0)?;
@@ -834,7 +837,7 @@ pub fn load_engine(
         fast_ple_stage: config.fast_ple_stage || config.options.fast_ple_stage,
         ..config.options.clone()
     };
-    let rank0 = load_rank(context0, rank0_package, kernels, &options0)?;
+    let rank0 = load_rank(context0, rank0_package, kernels, &options0, &mut host_cache)?;
     if !rank0.has_embedding() {
         return Err("rank-0 package has no embed_tokens.weight".into());
     }
@@ -866,7 +869,7 @@ pub fn load_engine(
         fast_ple_stage: false,
         ..config.options.clone()
     };
-    let rank1 = load_rank(context1, rank1_package, kernels, &options1)?;
+    let rank1 = load_rank(context1, rank1_package, kernels, &options1, &mut host_cache)?;
     eprintln!(
         "loaded rank 1 (layers {}-{}) on device {}",
         rank1_layers.0, rank1_layers.1, config.device1
@@ -904,7 +907,7 @@ pub fn load_engine(
                 fast_ple_stage: false,
                 ..config.options.clone()
             };
-            let (options, _) = open_host_tensors(&bytes, &options)?;
+            let (options, _) = open_host_tensors_cached(&bytes, &options, &mut host_cache)?;
             let host = options
                 .host_tensors
                 .clone()

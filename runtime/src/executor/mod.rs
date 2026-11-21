@@ -43,7 +43,7 @@ use crate::execution_package::{
     DType, DeviceTensorDescriptor, ExecutionPackage, ExecutionShape, Layout, PackageError, Sha256,
     StateBuffer, Tolerance, ValidatedPackage, sha256,
 };
-use crate::host_tensors::{DeviceRangeSource, HostTensorRef, HostTensors};
+use crate::host_tensors::{DeviceRangeSource, HostTensorRef, HostTensors, VerifiedHostCache};
 use crate::ple::{EmbedHostRef, PleGatherPool, PleHost, PlePrefetcher, PrefetchRequest};
 
 use abi::{
@@ -1309,6 +1309,24 @@ pub fn open_host_tensors(
     package_bytes: &[u8],
     options: &ExecutorOptions,
 ) -> Result<(ExecutorOptions, f64), ExecutorError> {
+    open_host_tensors_with_cache(package_bytes, options, None)
+}
+
+/// Same as [`open_host_tensors`], reusing SHA-256 digests already verified for identical
+/// checkpoint file ranges in `cache` (e.g. across `rank0` -> `rank1` -> `drafter` startup).
+pub fn open_host_tensors_cached(
+    package_bytes: &[u8],
+    options: &ExecutorOptions,
+    cache: &mut VerifiedHostCache,
+) -> Result<(ExecutorOptions, f64), ExecutorError> {
+    open_host_tensors_with_cache(package_bytes, options, Some(cache))
+}
+
+fn open_host_tensors_with_cache(
+    package_bytes: &[u8],
+    options: &ExecutorOptions,
+    cache: Option<&mut VerifiedHostCache>,
+) -> Result<(ExecutorOptions, f64), ExecutorError> {
     let mut options = options.clone();
     let package = ExecutionPackage::parse(package_bytes)?;
     let descriptors = &package.manifest().host_tensors;
@@ -1320,8 +1338,9 @@ pub fn open_host_tensors(
         ExecutorError::Ple("the package has checkpoint references; pass their directory".to_owned())
     })?;
     let started = Instant::now();
-    let host = HostTensors::open_with_device(descriptors, device_descriptors, &directory)
-        .map_err(|error| ExecutorError::Ple(error.to_string()))?;
+    let host =
+        HostTensors::open_with_device_cached(descriptors, device_descriptors, &directory, cache)
+            .map_err(|error| ExecutorError::Ple(error.to_string()))?;
     options.host_tensors = Some(Arc::new(host));
     Ok((options, started.elapsed().as_secs_f64()))
 }
@@ -3092,70 +3111,68 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .sum::<u64>();
                 (total + bytes, largest.max(bytes))
             });
-        let mut device_staging = if device_total == 0 {
-            None
-        } else {
-            Some(
-                ctx.allocate_pinned::<u8>(
-                    (device_total
-                        .min(MAX_STAGED_BYTES as u64)
-                        .max(device_largest)) as usize,
-                )?,
-            )
-        };
+        let mut device_uploader =
+            DeviceGroupUploader::new(ctx, device_total, device_largest, MAX_STAGED_BYTES)?;
         let mut tensors = HashMap::new();
-        let mut staged_bytes = 0;
-        let mut pending = Vec::new();
-        for (name, dtype, byte_length) in selected_tensors {
-            if let Some((descriptor, ranges)) = options
-                .host_tensors
-                .as_deref()
-                .and_then(|host| host.device(&name))
-            {
-                if !pending.is_empty() && staged_bytes + byte_length as usize > MAX_STAGED_BYTES {
-                    let (staged, hashed, uploaded) = upload_device_group(
-                        ctx,
-                        &stream,
-                        device_staging.as_mut().expect("device range staging"),
-                        std::mem::take(&mut pending),
-                        &mut tensors,
-                    )?;
-                    timing.pinned_staging_seconds += staged.as_secs_f64();
-                    timing.device_range_hash_seconds += hashed.as_secs_f64();
-                    timing.h2d_upload_seconds += uploaded.as_secs_f64();
-                    staged_bytes = 0;
+        let upload_result: Result<(), ExecutorError> = (|| {
+            let mut staged_bytes = 0usize;
+            let mut pending_bytes = 0usize;
+            let mut pending = Vec::new();
+            for (name, dtype, byte_length) in selected_tensors {
+                if let Some((descriptor, ranges)) = options
+                    .host_tensors
+                    .as_deref()
+                    .and_then(|host| host.device(&name))
+                {
+                    if !pending.is_empty()
+                        && pending_bytes + byte_length as usize > device_uploader.staging_capacity()
+                    {
+                        let (staged, hashed, uploaded) = device_uploader.enqueue_group(
+                            ctx,
+                            &stream,
+                            std::mem::take(&mut pending),
+                            &mut tensors,
+                        )?;
+                        timing.pinned_staging_seconds += staged.as_secs_f64();
+                        timing.device_range_hash_seconds += hashed.as_secs_f64();
+                        timing.h2d_upload_seconds += uploaded.as_secs_f64();
+                        pending_bytes = 0;
+                    }
+                    pending.push((descriptor.clone(), ranges));
+                    pending_bytes += byte_length as usize;
+                    continue;
                 }
-                pending.push((descriptor.clone(), ranges));
+                let (_, _, _, bytes) = package
+                    .tensor_with_host(&name, options.host_tensors.as_deref())
+                    .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
+                let (staged, uploaded) =
+                    upload_tensor(ctx, &stream, &name, dtype, &bytes, &mut tensors)?;
+                timing.pinned_staging_seconds += staged.as_secs_f64();
+                timing.h2d_upload_seconds += uploaded.as_secs_f64();
                 staged_bytes += byte_length as usize;
-                continue;
+                if staged_bytes >= MAX_STAGED_BYTES {
+                    let started = Instant::now();
+                    stream.record_event()?.synchronize()?;
+                    staged_bytes = 0;
+                    timing.h2d_upload_seconds += started.elapsed().as_secs_f64();
+                }
             }
-            let (_, _, _, bytes) = package
-                .tensor_with_host(&name, options.host_tensors.as_deref())
-                .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
-            let (staged, uploaded) =
-                upload_tensor(ctx, &stream, &name, dtype, &bytes, &mut tensors)?;
-            timing.pinned_staging_seconds += staged.as_secs_f64();
-            timing.h2d_upload_seconds += uploaded.as_secs_f64();
-            staged_bytes += byte_length as usize;
-            if staged_bytes >= MAX_STAGED_BYTES {
-                let started = Instant::now();
-                stream.record_event()?.synchronize()?;
-                staged_bytes = 0;
-                timing.h2d_upload_seconds += started.elapsed().as_secs_f64();
+            if !pending.is_empty() {
+                let (staged, hashed, uploaded) =
+                    device_uploader.enqueue_group(ctx, &stream, pending, &mut tensors)?;
+                timing.pinned_staging_seconds += staged.as_secs_f64();
+                timing.device_range_hash_seconds += hashed.as_secs_f64();
+                timing.h2d_upload_seconds += uploaded.as_secs_f64();
             }
+            let drain_wait = device_uploader.finish(&stream)?;
+            timing.h2d_upload_seconds += drain_wait.as_secs_f64();
+            Ok(())
+        })();
+        if let Err(error) = upload_result {
+            device_uploader.abort(&stream);
+            return Err(error);
         }
-        if !pending.is_empty() {
-            let (staged, hashed, uploaded) = upload_device_group(
-                ctx,
-                &stream,
-                device_staging.as_mut().expect("device range staging"),
-                pending,
-                &mut tensors,
-            )?;
-            timing.pinned_staging_seconds += staged.as_secs_f64();
-            timing.device_range_hash_seconds += hashed.as_secs_f64();
-            timing.h2d_upload_seconds += uploaded.as_secs_f64();
-        }
+        drop(device_uploader);
         timing.weight_upload_seconds = upload_started.elapsed().as_secs_f64();
         if strict_shapes {
             for pool in states.iter().filter_map(LayerPools::gdn) {
@@ -11715,7 +11732,138 @@ fn split_parallel_load_wall(
     (staged, hashed)
 }
 
-fn upload_device_group<'ctx>(
+/// Ping-pong double-buffered uploader for checkpoint-backed device tensor groups.
+///
+/// Allocates two pinned staging buffers when `device_total > staging_bytes` (falling
+/// back cleanly to one buffer if the second allocation fails), so parallel `pread + sha256`
+/// into slot `s` overlaps with asynchronous H2D DMA from slot `1 - s`.
+struct DeviceGroupUploader<'ctx> {
+    staging_buffers: Vec<PinnedBuffer<'ctx, u8>>,
+    slot_events: Vec<Option<Event<'ctx>>>,
+    slot_index: usize,
+    staging_bytes: usize,
+}
+
+impl<'ctx> DeviceGroupUploader<'ctx> {
+    fn new(
+        ctx: &'ctx Context,
+        device_total: u64,
+        device_largest: u64,
+        max_staged_bytes: usize,
+    ) -> Result<Self, ExecutorError> {
+        if device_total == 0 {
+            return Ok(Self {
+                staging_buffers: Vec::new(),
+                slot_events: Vec::new(),
+                slot_index: 0,
+                staging_bytes: 0,
+            });
+        }
+        let staging_bytes = device_total
+            .min(max_staged_bytes as u64)
+            .max(device_largest) as usize;
+        let mut staging_buffers = Vec::with_capacity(2);
+        staging_buffers.push(ctx.allocate_pinned::<u8>(staging_bytes)?);
+        if device_total > staging_bytes as u64
+            && let Ok(second) = ctx.allocate_pinned::<u8>(staging_bytes)
+        {
+            staging_buffers.push(second);
+        }
+        let slot_events = (0..staging_buffers.len()).map(|_| None).collect();
+        Ok(Self {
+            staging_buffers,
+            slot_events,
+            slot_index: 0,
+            staging_bytes,
+        })
+    }
+
+    fn staging_capacity(&self) -> usize {
+        self.staging_bytes
+    }
+
+    #[cfg(test)]
+    fn slot_count(&self) -> usize {
+        self.staging_buffers.len()
+    }
+
+    fn enqueue_group(
+        &mut self,
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        group: Vec<(DeviceTensorDescriptor, Vec<DeviceRangeSource>)>,
+        tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
+    ) -> Result<(Duration, Duration, Duration), ExecutorError> {
+        if group.is_empty() {
+            return Ok((Duration::ZERO, Duration::ZERO, Duration::ZERO));
+        }
+        let slot = self.slot_index;
+        let mut uploaded = Duration::ZERO;
+        if let Some(prev) = self.slot_events[slot].take() {
+            let wait_started = Instant::now();
+            if let Err(error) = prev.synchronize() {
+                self.abort(stream);
+                return Err(error.into());
+            }
+            uploaded += wait_started.elapsed();
+        }
+        let (staged, hashed, enqueued) = match enqueue_device_group(
+            ctx,
+            stream,
+            &mut self.staging_buffers[slot],
+            group,
+            tensors,
+        ) {
+            Ok(timings) => timings,
+            Err(error) => {
+                self.abort(stream);
+                return Err(error);
+            }
+        };
+        uploaded += enqueued;
+        let event = match stream.record_event() {
+            Ok(event) => event,
+            Err(error) => {
+                self.abort(stream);
+                return Err(error.into());
+            }
+        };
+        self.slot_events[slot] = Some(event);
+        self.slot_index = (slot + 1) % self.staging_buffers.len();
+        Ok((staged, hashed, uploaded))
+    }
+
+    /// Waits for every remaining in-flight ping-pong slot to complete so all pinned
+    /// staging buffers are cleanly idle before drop and `weight_upload_seconds`
+    /// honestly includes final H2D completion.
+    fn finish(&mut self, stream: &Stream<'ctx>) -> Result<Duration, ExecutorError> {
+        let count = self.slot_events.len();
+        let mut waited = Duration::ZERO;
+        for offset in 0..count {
+            let idx = (self.slot_index + offset) % count;
+            if let Some(event) = self.slot_events[idx].take() {
+                let wait_started = Instant::now();
+                if let Err(error) = event.synchronize() {
+                    self.abort(stream);
+                    return Err(error.into());
+                }
+                waited += wait_started.elapsed();
+            }
+        }
+        Ok(waited)
+    }
+
+    /// Drains all in-flight and pending work on `stream` before returning an error
+    /// so no pinned staging buffer is ever dropped while `HostInFlight`.
+    fn abort(&mut self, stream: &Stream<'ctx>) {
+        let _ = stream.synchronize();
+        for event in &mut self.slot_events {
+            *event = None;
+        }
+    }
+}
+
+fn enqueue_device_group<'ctx>(
     ctx: &'ctx Context,
     stream: &Stream<'ctx>,
     staging: &mut PinnedBuffer<'ctx, u8>,
@@ -11937,6 +12085,28 @@ fn upload_device_group<'ctx>(
             DType::F32 => upload!(f32, F32),
         }
     }
+    Ok((staged, hashed, uploaded))
+}
+
+#[cfg(test)]
+fn upload_device_group<'ctx>(
+    ctx: &'ctx Context,
+    stream: &Stream<'ctx>,
+    staging: &mut PinnedBuffer<'ctx, u8>,
+    group: Vec<(DeviceTensorDescriptor, Vec<DeviceRangeSource>)>,
+    tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
+) -> Result<(Duration, Duration, Duration), ExecutorError> {
+    if group.is_empty() {
+        return Ok((Duration::ZERO, Duration::ZERO, Duration::ZERO));
+    }
+    let (staged, hashed, mut uploaded) =
+        match enqueue_device_group(ctx, stream, staging, group, tensors) {
+            Ok(timings) => timings,
+            Err(error) => {
+                let _ = stream.synchronize();
+                return Err(error);
+            }
+        };
     let started = Instant::now();
     stream.record_event()?.synchronize()?;
     uploaded += started.elapsed();

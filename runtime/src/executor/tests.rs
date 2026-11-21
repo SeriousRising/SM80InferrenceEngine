@@ -18877,6 +18877,310 @@ fn upload_device_group_propagates_io_error_and_handles_edge_cases() {
         (Duration::ZERO, Duration::ZERO)
     );
 }
+
+#[test]
+fn device_group_uploader_ping_pong_overlaps_h2d_and_uploads_bit_exact() {
+    use crate::execution_package::DeviceRangeDescriptor;
+    use std::num::NonZeroU64;
+
+    let dir = Directory::new();
+    let file_path = dir.0.join("ping_pong.bin");
+    let data: Vec<u8> = (0usize..32 * 1024)
+        .map(|i| ((i.wrapping_mul(37) ^ (i >> 3) ^ 0x9b) & 0xff) as u8)
+        .collect();
+    std::fs::write(&file_path, &data).unwrap();
+    let handle = std::fs::File::open(&file_path).unwrap();
+
+    // Four 4096-byte device tensors (3584 bytes payload + 512 bytes zero tail each)
+    // uploaded with a 4096-byte group cap so every tensor forms its own device group.
+    let group_cap = 4096usize;
+    let payload_len = 3584usize;
+    let zero_tail = 512usize;
+    let mut expected_uploads = Vec::new();
+    let make_group = |group_idx: usize| {
+        let offset = group_idx * 4096;
+        let slice = &data[offset..offset + payload_len];
+        let mut expected = slice.to_vec();
+        expected.resize(group_cap, 0);
+        let desc = DeviceTensorDescriptor {
+            name: format!("layers.{group_idx}.moe.w2_weight"),
+            dtype: DType::U8,
+            shape: vec![NonZeroU64::new(group_cap as u64).unwrap()],
+            layout: Layout::RowMajor,
+            range_count: 1,
+            zero_tail_bytes: zero_tail as u64,
+            ranges: vec![DeviceRangeDescriptor {
+                file: "ping_pong.bin".to_owned(),
+                offset: offset as u64,
+                byte_length: payload_len as u64,
+                sha256: sha256(slice),
+            }],
+        };
+        let src = vec![DeviceRangeSource {
+            file: &handle,
+            path: &file_path,
+            offset: offset as u64,
+            byte_length: payload_len,
+        }];
+        (vec![(desc, src)], expected)
+    };
+
+    let ctx = context();
+    mock::enable_upload_contents();
+    let stream = ctx.stream().unwrap();
+
+    // Single-group sizing (device_total <= max_staged_bytes) allocates only 1 buffer.
+    let single = DeviceGroupUploader::new(&ctx, 4096, 4096, 4096).unwrap();
+    assert_eq!(single.slot_count(), 1);
+    drop(single);
+
+    // Multi-group sizing (device_total > max_staged_bytes) allocates 2 ping-pong buffers.
+    mock::clear_calls();
+    let mut uploader =
+        DeviceGroupUploader::new(&ctx, (group_cap * 4) as u64, group_cap as u64, group_cap)
+            .unwrap();
+    assert_eq!(uploader.slot_count(), 2);
+    assert_eq!(
+        mock::calls()
+            .iter()
+            .filter(|op| **op == Operation::MemoryAllocateHost)
+            .count(),
+        2,
+        "expected exactly 2 pinned staging buffers for multi-group ping-pong"
+    );
+    // Poison both staging buffers so zero-tail clearing is verified in both slots.
+    for buf in &mut uploader.staging_buffers {
+        buf.as_mut_bytes().unwrap().fill(0xa5);
+    }
+
+    let mut tensors = HashMap::new();
+
+    // Group 0 -> slot 0: enqueues H2D + records event with ZERO EventSynchronize.
+    mock::clear_calls();
+    let (group0, exp0) = make_group(0);
+    expected_uploads.push(exp0);
+    uploader
+        .enqueue_group(&ctx, &stream, group0, &mut tensors)
+        .unwrap();
+    let calls0 = mock::calls();
+    assert_eq!(
+        calls0
+            .iter()
+            .filter(|op| **op == Operation::CopyHostToDevice)
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls0
+            .iter()
+            .filter(|op| **op == Operation::EventRecord)
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls0
+            .iter()
+            .filter(|op| **op == Operation::EventSynchronize)
+            .count(),
+        0,
+        "group 0 must not block on EventSynchronize"
+    );
+    assert_eq!(
+        uploader.staging_buffers[0].as_mut_bytes().err(),
+        Some(CudaError::HostInFlight),
+        "slot 0 must be in flight after group 0"
+    );
+    assert!(
+        uploader.staging_buffers[1].as_mut_bytes().is_ok(),
+        "slot 1 must remain idle until group 1"
+    );
+
+    // Group 1 -> slot 1: overlaps with slot 0 in flight — STILL ZERO EventSynchronize!
+    mock::clear_calls();
+    let (group1, exp1) = make_group(1);
+    expected_uploads.push(exp1);
+    uploader
+        .enqueue_group(&ctx, &stream, group1, &mut tensors)
+        .unwrap();
+    let calls1 = mock::calls();
+    assert_eq!(
+        calls1
+            .iter()
+            .filter(|op| **op == Operation::CopyHostToDevice)
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls1
+            .iter()
+            .filter(|op| **op == Operation::EventSynchronize)
+            .count(),
+        0,
+        "group 1 must overlap with group 0 without synchronizing"
+    );
+    assert_eq!(
+        uploader.staging_buffers[0].as_mut_bytes().err(),
+        Some(CudaError::HostInFlight)
+    );
+    assert_eq!(
+        uploader.staging_buffers[1].as_mut_bytes().err(),
+        Some(CudaError::HostInFlight)
+    );
+
+    // Group 2 -> slot 0: waits ONLY for slot 0's group 0 event before reusing slot 0,
+    // leaving slot 1 in flight, then enqueues group 2 on slot 0.
+    mock::clear_calls();
+    let (group2, exp2) = make_group(2);
+    expected_uploads.push(exp2);
+    uploader
+        .enqueue_group(&ctx, &stream, group2, &mut tensors)
+        .unwrap();
+    let calls2 = mock::calls();
+    let sync_pos = calls2
+        .iter()
+        .position(|op| *op == Operation::EventSynchronize)
+        .expect("group 2 must synchronize slot 0 before reusing it");
+    let copy_pos = calls2
+        .iter()
+        .position(|op| *op == Operation::CopyHostToDevice)
+        .expect("group 2 must enqueue CopyHostToDevice");
+    assert!(
+        sync_pos < copy_pos,
+        "slot 0 sync must precede group 2 CopyHostToDevice"
+    );
+    assert_eq!(
+        calls2
+            .iter()
+            .filter(|op| **op == Operation::EventSynchronize)
+            .count(),
+        1
+    );
+
+    // Group 3 -> slot 1: synchronizes slot 1's group 1 event, then enqueues group 3.
+    mock::clear_calls();
+    let (group3, exp3) = make_group(3);
+    expected_uploads.push(exp3);
+    uploader
+        .enqueue_group(&ctx, &stream, group3, &mut tensors)
+        .unwrap();
+    assert_eq!(
+        mock::calls()
+            .iter()
+            .filter(|op| **op == Operation::EventSynchronize)
+            .count(),
+        1
+    );
+
+    // Finish drains the remaining 2 slots so both pinned buffers are cleanly idle before drop.
+    mock::clear_calls();
+    let _waited = uploader.finish(&stream).unwrap();
+    assert_eq!(
+        mock::calls()
+            .iter()
+            .filter(|op| **op == Operation::EventSynchronize)
+            .count(),
+        2
+    );
+    assert!(uploader.slot_events.iter().all(Option::is_none));
+    assert!(uploader.staging_buffers[0].as_mut_bytes().is_ok());
+    assert!(uploader.staging_buffers[1].as_mut_bytes().is_ok());
+
+    assert_eq!(tensors.len(), 4);
+    assert_eq!(mock::upload_contents(), expected_uploads);
+}
+
+#[test]
+fn device_group_uploader_error_in_group2_drains_inflight_group1_cleanly() {
+    use crate::execution_package::{DeviceRangeDescriptor, Sha256};
+    use std::num::NonZeroU64;
+
+    let dir = Directory::new();
+    let file_path = dir.0.join("ping_pong_err.bin");
+    let data: Vec<u8> = (0usize..8192)
+        .map(|i| ((i.wrapping_mul(19) ^ 0x3c) & 0xff) as u8)
+        .collect();
+    std::fs::write(&file_path, &data).unwrap();
+    let handle = std::fs::File::open(&file_path).unwrap();
+
+    let ctx = context();
+    let stream = ctx.stream().unwrap();
+    let mut uploader = DeviceGroupUploader::new(&ctx, 8192, 4096, 4096).unwrap();
+    assert_eq!(uploader.slot_count(), 2);
+
+    let mut tensors = HashMap::new();
+    let group0_desc = DeviceTensorDescriptor {
+        name: "group0_valid".to_owned(),
+        dtype: DType::U8,
+        shape: vec![NonZeroU64::new(4096).unwrap()],
+        layout: Layout::RowMajor,
+        range_count: 1,
+        zero_tail_bytes: 0,
+        ranges: vec![DeviceRangeDescriptor {
+            file: "ping_pong_err.bin".to_owned(),
+            offset: 0,
+            byte_length: 4096,
+            sha256: sha256(&data[..4096]),
+        }],
+    };
+    let group0_src = vec![DeviceRangeSource {
+        file: &handle,
+        path: &file_path,
+        offset: 0,
+        byte_length: 4096,
+    }];
+    uploader
+        .enqueue_group(&ctx, &stream, vec![(group0_desc, group0_src)], &mut tensors)
+        .unwrap();
+    assert_eq!(
+        uploader.staging_buffers[0].as_mut_bytes().err(),
+        Some(CudaError::HostInFlight),
+        "group 0 must still be in flight when group 1 starts"
+    );
+
+    // Group 1 fails SHA-256 verification while group 0 is in flight on slot 0.
+    mock::clear_calls();
+    let group1_desc = DeviceTensorDescriptor {
+        name: "group1_corrupt".to_owned(),
+        dtype: DType::U8,
+        shape: vec![NonZeroU64::new(4096).unwrap()],
+        layout: Layout::RowMajor,
+        range_count: 1,
+        zero_tail_bytes: 0,
+        ranges: vec![DeviceRangeDescriptor {
+            file: "ping_pong_err.bin".to_owned(),
+            offset: 4096,
+            byte_length: 4096,
+            sha256: Sha256::from_bytes([0xde; 32]),
+        }],
+    };
+    let group1_src = vec![DeviceRangeSource {
+        file: &handle,
+        path: &file_path,
+        offset: 4096,
+        byte_length: 4096,
+    }];
+    let err = uploader
+        .enqueue_group(&ctx, &stream, vec![(group1_desc, group1_src)], &mut tensors)
+        .unwrap_err();
+    assert!(
+        matches!(err, ExecutorError::Package(PackageError::HashMismatch(ref name)) if name == "group1_corrupt"),
+        "expected HashMismatch for group1_corrupt, got {err:?}"
+    );
+    assert!(
+        mock::calls().contains(&Operation::StreamSynchronize),
+        "error path must drain in-flight H2D via stream synchronize"
+    );
+    assert!(uploader.slot_events.iter().all(Option::is_none));
+    assert!(
+        uploader.staging_buffers[0].as_mut_bytes().is_ok(),
+        "slot 0 must be reclaimed (no HostInFlight) before returning Err"
+    );
+    assert!(
+        uploader.staging_buffers[1].as_mut_bytes().is_ok(),
+        "slot 1 must be idle before returning Err"
+    );
+    drop(uploader);
+}
 mod parallel_qsa;
 mod sampling;
 mod slots;
