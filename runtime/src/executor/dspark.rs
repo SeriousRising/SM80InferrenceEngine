@@ -92,7 +92,9 @@ const K_ADD_BIAS_SOFTCAP: &str = "dspark_add_bias_softcap_bf16_cuda";
 const K_TOPK_BF16_SPLIT: &str = "lm_topk_softcap_bf16_split_cuda";
 const K_TOPK_BF16_MERGE: &str = "lm_topk_softcap_bf16_merge_cuda";
 
-const ATTN_KERNEL_SPECS: &[(&str, u32, &[(&str, &str)])] = &[
+type KernelAbiSpec = (&'static str, u32, &'static [(&'static str, &'static str)]);
+
+const ATTN_KERNEL_SPECS: &[KernelAbiSpec] = &[
     (
         K_CTX_KV_ROPE_CACHE,
         4,
@@ -136,7 +138,7 @@ const ATTN_KERNEL_SPECS: &[(&str, u32, &[(&str, &str)])] = &[
     ),
 ];
 
-const OPS_KERNEL_SPECS: &[(&str, u32, &[(&str, &str)])] = &[
+const OPS_KERNEL_SPECS: &[KernelAbiSpec] = &[
     (
         K_DFLARE_MIX_NORM,
         8,
@@ -541,6 +543,23 @@ impl Default for DSparkOptions {
 
 impl DSparkOptions {
     fn validate(&self, dims: &DSparkModelDims) -> Result<(), ExecutorError> {
+        if dims.sliding_window == 0 {
+            return Err(ExecutorError::InvalidPackage(
+                "DSpark sliding_window must be >= 1".to_owned(),
+            ));
+        }
+        let topk_vocab_limit = TOPK_MAX_SPLITS * TOPK_MAX_ELEMS_PER_SPLIT;
+        if dims.unpadded_vocab_size == 0
+            || dims.unpadded_vocab_size > dims.vocab_size
+            || dims.unpadded_vocab_size > topk_vocab_limit
+        {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "DSpark unpadded_vocab_size {} must be in 1..={} (vocab_size={})",
+                dims.unpadded_vocab_size,
+                dims.vocab_size.min(topk_vocab_limit),
+                dims.vocab_size
+            )));
+        }
         if !(1..=DSPARK_MAX_SLOTS_LIMIT).contains(&self.max_slots) {
             return Err(ExecutorError::InvalidPackage(format!(
                 "DSpark max_slots must be in 1..={DSPARK_MAX_SLOTS_LIMIT}, got {}",
@@ -566,10 +585,11 @@ impl DSparkOptions {
                 self.max_drafts
             )));
         }
-        if self.max_absorb_tokens == 0 {
-            return Err(ExecutorError::InvalidPackage(
-                "DSpark max_absorb_tokens must be >= 1".to_owned(),
-            ));
+        if self.max_absorb_tokens == 0 || self.max_absorb_tokens > dims.sliding_window {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "DSpark max_absorb_tokens must be in 1..={} (sliding_window), got {}",
+                dims.sliding_window, self.max_absorb_tokens
+            )));
         }
         if self.cublas_workspace_bytes == 0 {
             return Err(ExecutorError::InvalidPackage(
@@ -1802,9 +1822,9 @@ impl<'ctx> DSparkDrafter<'ctx> {
 
         let kv = self.dims.kv_dim();
         if src.ctx_len > 0 {
-            for layer in 0..DSPARK_NUM_LAYERS {
+            for (layer, is_local) in DSPARK_LOCAL_LAYERS.iter().copied().enumerate() {
                 let stride = self.kv_cache.slot_strides[layer];
-                let rows = if DSPARK_LOCAL_LAYERS[layer] {
+                let rows = if is_local {
                     src.ctx_len.min(self.dims.sliding_window)
                 } else {
                     src.ctx_len
@@ -1850,8 +1870,9 @@ impl<'ctx> DSparkDrafter<'ctx> {
     // Committed-only context KV absorption
     // -----------------------------------------------------------------------
 
-    /// Absorbs ONLY committed target tokens (prefill tokens, accepted verify tokens, and bonus
-    /// token) into DSpark's persistent 3-layer context KV cache and advances `slot.ctx_len`.
+    /// Absorbs ONLY committed target tokens (prefill tokens, or the previous anchor + accepted
+    /// verify tokens i.e. rows `0..=accepted` of verify taps) into DSpark's persistent 3-layer
+    /// context KV cache and advances `slot.ctx_len`.
     ///
     /// - `slots`: admitted slot IDs (`1..=max_batch`, no duplicates).
     /// - `seq_starts`: prefix-sum token boundaries (`len == slots.len() + 1`, `seq_starts[0] == 0`).
@@ -1952,7 +1973,9 @@ impl<'ctx> DSparkDrafter<'ctx> {
 
         let h = self.dims.hidden_size;
         let kv = self.dims.kv_dim();
-        let chunk_cap = self.options.max_absorb_tokens;
+        // Keep every single launch <= sliding_window so pos % sliding_window is injective per CTA
+        // launch on SWA layers (L0/L2) with zero inter-CTA ring-buffer write races.
+        let chunk_cap = self.options.max_absorb_tokens.min(self.dims.sliding_window);
 
         let mut chunk_start = 0usize;
         while chunk_start < total_tokens {
@@ -2597,7 +2620,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
 
             let map_arg = match &self.weights.id_map {
                 Some(map) => map.as_arg(),
-                None => self.scratch.topk_argmax.as_arg(),
+                None => self.scratch.draft_slot_ids.as_arg(),
             };
             self.stream.launch(
                 &self.kernels.topk_bf16_merge.function,
@@ -2674,9 +2697,9 @@ impl<'ctx> DSparkDrafter<'ctx> {
                     None => (argmax_slice[b], sample::top1_softmax_prob(row_logits)),
                 };
 
-                if next_tok < 0 || (next_tok as usize) >= self.dims.vocab_size {
+                if next_tok < 0 || (next_tok as usize) >= self.dims.unpadded_vocab_size {
                     return Err(ExecutorError::InvalidBatch(format!(
-                        "draft step {step} produced out-of-range token id {next_tok}"
+                        "draft step {step} produced out-of-range active token id {next_tok}"
                     )));
                 }
                 results[b].tokens.push(next_tok);
@@ -2771,8 +2794,10 @@ fn read_bf16_tensor(
         )));
     }
     Ok(bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
         .collect())
 }
 
@@ -3186,7 +3211,7 @@ mod tests {
         assert_eq!(full.fold_weight_bf16, ref_fold_w);
 
         // Pruned DraftVocab fold: select 100 explicit IDs (DraftVocab pads to 128 distinct IDs).
-        let keep_ids: Vec<i32> = (0..100).map(|i| ((i * 3 + 7) % 300) as i32).collect();
+        let keep_ids: Vec<i32> = (0..100).map(|i| (i * 3 + 7) % 300).collect();
         let draft_vocab = DraftVocab::new(keep_ids).unwrap();
         assert_eq!(draft_vocab.len(), 128);
 
@@ -3233,7 +3258,8 @@ mod tests {
         let mut rng = SplitMix64(202);
         let unembed_host = rng.vec_bf16_u16(dims.vocab_size * dims.hidden_size, 0.3);
 
-        let options = DSparkOptions {
+        // max_absorb_tokens > sliding_window must be rejected to prevent SWA ring-buffer CTA races.
+        let mut bad_opts = DSparkOptions {
             max_slots: 4,
             max_context: 32,
             max_batch: 2,
@@ -3241,10 +3267,27 @@ mod tests {
             draft_vocab: None,
             host_tensors: None,
             cublas_library: None,
-            max_absorb_tokens: 16,
+            max_absorb_tokens: dims.sliding_window + 1,
             cublas_workspace_bytes: 4096,
             mock_cublas: true,
         };
+        assert!(
+            DSparkDrafter::load_with_dims(
+                &ctx,
+                &validated,
+                &kernel_dirs,
+                DSparkUnembed {
+                    host_bf16: &unembed_host,
+                    shared_device: None,
+                },
+                dims,
+                bad_opts.clone(),
+            )
+            .is_err()
+        );
+
+        bad_opts.max_absorb_tokens = dims.sliding_window;
+        let options = bad_opts;
         let estimated = DSparkVramFootprint::estimate(&dims, &options, false);
         let alloc_before = cuda_mock::allocated_bytes();
         let mut drafter = DSparkDrafter::load_with_dims(
@@ -3306,6 +3349,25 @@ mod tests {
             .filter(|c| matches!(c, blas_mock::Call::Matmul { .. }))
             .count();
         assert_eq!(absorb_matmuls, 6);
+
+        // Absorbing > sliding_window (13 > 8) tokens on one slot must split into chunks of
+        // <= sliding_window ([8, 5]) so pos % sliding_window is injective per launch.
+        drafter.admit_slot(2).unwrap();
+        let long_taps = ctx
+            .allocate::<u16>(13 * DSPARK_NUM_TAPS * dims.hidden_size)
+            .unwrap();
+        cuda_mock::clear_launches();
+        drafter
+            .absorb_committed(&[2], &[0, 13], &long_taps)
+            .unwrap();
+        assert_eq!(drafter.slot_ctx_len(2).unwrap(), 13);
+        let ctx_kv_grids: Vec<u32> = cuda_mock::launches()
+            .into_iter()
+            .filter(|l| l.name == K_CTX_KV_ROPE_CACHE)
+            .map(|l| l.grid[0])
+            .collect();
+        assert_eq!(ctx_kv_grids, vec![8, 8, 8, 5, 5, 5]);
+        drafter.release_slot(2).unwrap();
 
         // fork_slot(0 -> 1): pure on-device copies (L0 K/V, L1 K/V, L2 K/V + last taps = 7 D2D copies, 0 H2D/D2H)
         cuda_mock::clear_device_copies();
