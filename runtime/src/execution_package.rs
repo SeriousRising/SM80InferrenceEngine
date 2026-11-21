@@ -12,7 +12,6 @@ pub const TENSOR_ALIGNMENT: u64 = 256;
 pub struct Sha256([u8; 32]);
 
 impl Sha256 {
-    #[cfg(test)]
     pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
@@ -954,37 +953,92 @@ impl<'a> ExecutionPackage<'a> {
                 });
             }
         }
-        // Hash in parallel: a 24-layer package is ~36 GiB (about 2 minutes on one core).
-        let next = std::sync::atomic::AtomicUsize::new(0);
+        // Hash in parallel, scheduling largest tensors first (LPT) and grouping equal-length
+        // inline tensors into batches of up to 8 for AVX2 multi-buffer SHA-256 while preserving
+        // deterministic lowest-index `HashMismatch` reporting across all workers.
         let tensors = &self.manifest.tensors;
-        let workers = std::thread::available_parallelism()
-            .map_or(4, usize::from)
-            .min(tensors.len().max(1));
-        let bytes = self.bytes;
-        let mismatch = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut first = None;
-                        loop {
-                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(tensor) = tensors.get(index) else {
-                                return first;
-                            };
-                            let start = tensor.offset as usize;
-                            let end = start + tensor.byte_length as usize;
-                            if first.is_none() && sha256(&bytes[start..end]) != tensor.sha256 {
-                                first = Some(index);
+        let mismatch = if tensors.is_empty() {
+            None
+        } else {
+            let mut order: Vec<usize> = (0..tensors.len()).collect();
+            order.sort_by(|&left, &right| {
+                tensors[right]
+                    .byte_length
+                    .cmp(&tensors[left].byte_length)
+                    .then_with(|| left.cmp(&right))
+            });
+            let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
+            let mut start = 0usize;
+            while start < order.len() {
+                let target_len = tensors[order[start]].byte_length;
+                let mut end = start + 1;
+                while end < order.len()
+                    && end - start < 8
+                    && tensors[order[end]].byte_length == target_len
+                {
+                    end += 1;
+                }
+                batches.push(start..end);
+                start = end;
+            }
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let earliest_mismatch = std::sync::atomic::AtomicUsize::new(usize::MAX);
+            let workers = std::thread::available_parallelism()
+                .map_or(4, usize::from)
+                .min(batches.len().max(1));
+            let bytes = self.bytes;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        let next = &next;
+                        let earliest_mismatch = &earliest_mismatch;
+                        let order = &order;
+                        let batches = &batches;
+                        scope.spawn(move || {
+                            let mut active_indices = Vec::with_capacity(8);
+                            let mut active_slices = Vec::with_capacity(8);
+                            let mut local_min: Option<usize> = None;
+                            while let Some(batch) =
+                                batches.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                            {
+                                let bound =
+                                    earliest_mismatch.load(std::sync::atomic::Ordering::Acquire);
+                                active_indices.clear();
+                                active_slices.clear();
+                                for &index in &order[batch.clone()] {
+                                    if index >= bound {
+                                        break;
+                                    }
+                                    let tensor = &tensors[index];
+                                    let t_start = tensor.offset as usize;
+                                    let t_end = t_start + tensor.byte_length as usize;
+                                    active_indices.push(index);
+                                    active_slices.push(&bytes[t_start..t_end]);
+                                }
+                                if active_slices.is_empty() {
+                                    continue;
+                                }
+                                let digests = crate::sha256_mb::sha256_equal_batch(&active_slices);
+                                for (index, actual) in active_indices.iter().copied().zip(digests) {
+                                    if actual != tensors[index].sha256 {
+                                        earliest_mismatch
+                                            .fetch_min(index, std::sync::atomic::Ordering::AcqRel);
+                                        local_min =
+                                            Some(local_min.map_or(index, |prev| prev.min(index)));
+                                        break;
+                                    }
+                                }
                             }
-                        }
+                            local_min
+                        })
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .filter_map(|handle| handle.join().expect("hash worker panicked"))
-                .min()
-        });
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().expect("hash worker panicked"))
+                    .min()
+            })
+        };
         if let Some(index) = mismatch {
             return Err(PackageError::HashMismatch(tensors[index].name.clone()));
         }
@@ -1286,7 +1340,7 @@ pub(crate) fn sha256(bytes: &[u8]) -> Sha256 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Sha256, sha256};
+    use super::{ExecutionPackage, FORMAT_VERSION, PackageError, Sha256, TENSOR_ALIGNMENT, sha256};
 
     #[test]
     fn sha256_matches_standard_vectors() {
@@ -1306,5 +1360,116 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    fn build_inline_package(tensors: &[(&str, Vec<u8>, Option<Sha256>)]) -> Vec<u8> {
+        let zero_hash = Sha256::from_bytes([0u8; 32]).hex();
+        let align = TENSOR_ALIGNMENT as usize;
+        // First pass: estimate header length generously, align payload start to 256 bytes.
+        let data_offset = 16 * 1024usize;
+        let mut records = Vec::with_capacity(tensors.len());
+        let mut cursor = data_offset;
+        for (name, bytes, override_hash) in tensors {
+            let digest = override_hash.unwrap_or_else(|| sha256(bytes));
+            records.push((name, cursor, bytes.len(), digest));
+            cursor += bytes.len().div_ceil(align) * align;
+        }
+        let total_bytes = cursor;
+
+        let mut manifest = String::new();
+        manifest.push_str(FORMAT_VERSION);
+        manifest.push('\n');
+        manifest.push_str("model synthetic-test\n");
+        manifest.push_str(&format!("config_sha256 {zero_hash}\n"));
+        manifest.push_str(&format!("checkpoint shard-0.safetensors {zero_hash}\n"));
+        manifest.push_str(&format!("kernel test_kernel sm80 {zero_hash}\n"));
+        manifest.push_str("exporter test-exporter rev1\n");
+        manifest.push_str("shape gdn_decode 0 1 16 4\n");
+        manifest.push_str(&format!("alignment {TENSOR_ALIGNMENT}\n"));
+        manifest.push_str(&format!("file_bytes {total_bytes}\n"));
+        manifest.push_str("state gdn_conv f32 2,2 row-major\n");
+        manifest.push_str("state gdn_recurrent f32 2,2 row-major\n");
+        manifest.push_str("state hc_streams bf16 2,2 row-major\n");
+        manifest.push_str("state position i32 2 row-major\n");
+        manifest.push_str("tolerance layer_output 0.01 0.01\n");
+        manifest.push_str("tolerance gdn_recurrent 0.01 0.01\n");
+        manifest.push_str("tolerance gdn_conv 0.01 0.01\n");
+        manifest.push_str("tolerance hc_pending 0.01 0.01\n");
+        manifest.push_str("tolerance logits 0.01 0.01\n");
+        manifest.push_str(&format!("tensor_count {}\n", tensors.len()));
+        for (name, offset, len, digest) in &records {
+            manifest.push_str(&format!(
+                "tensor {name} u8 {len} row-major {offset} {len} {}\n",
+                digest.hex()
+            ));
+        }
+        for (name, _, _, _) in &records {
+            manifest.push_str(&format!("provenance {name} copy {name}\n"));
+        }
+        manifest.push_str("end\n");
+        assert!(
+            manifest.len() <= data_offset,
+            "manifest exceeded reserved header size"
+        );
+
+        let mut package = manifest.into_bytes();
+        package.resize(total_bytes, 0);
+        for ((_, bytes, _), (_, offset, _, _)) in tensors.iter().zip(&records) {
+            package[*offset..*offset + bytes.len()].copy_from_slice(bytes);
+        }
+        package
+    }
+
+    #[test]
+    fn validate_batched_equal_length_inline_tensors_and_lowest_index_mismatch() {
+        // 24 equal-length 256-byte inline tensors + 1 larger 4096-byte tensor at index 24
+        // so LPT schedules index 24 first while manifest-index ordering must still win.
+        let mut specs: Vec<(String, Vec<u8>, Option<Sha256>)> = (0..24usize)
+            .map(|idx| {
+                let bytes: Vec<u8> = (0..256usize)
+                    .map(|b| ((idx * 31 + b * 17) & 0xff) as u8)
+                    .collect();
+                (format!("inline.equal.{idx:02}"), bytes, None)
+            })
+            .collect();
+        let large_bytes: Vec<u8> = (0..4096usize)
+            .map(|b| ((b.wrapping_mul(13) ^ 0x5a) & 0xff) as u8)
+            .collect();
+        specs.push(("inline.large.last".to_owned(), large_bytes, None));
+
+        let borrowed: Vec<(&str, Vec<u8>, Option<Sha256>)> = specs
+            .iter()
+            .map(|(name, bytes, hash)| (name.as_str(), bytes.clone(), *hash))
+            .collect();
+        let valid_pkg = build_inline_package(&borrowed);
+        let validated = ExecutionPackage::parse(&valid_pkg)
+            .unwrap()
+            .validate()
+            .unwrap();
+        assert_eq!(validated.manifest().tensors.len(), 25);
+        for (name, bytes, _) in &specs {
+            assert_eq!(validated.tensor(name).unwrap().1, bytes.as_slice());
+        }
+
+        // Corrupt index 24 (largest, scheduled first), index 18 (batch 2), index 11 (batch 1),
+        // and index 4 (batch 0). Index 4 must deterministically win every run.
+        let mut corrupt = borrowed;
+        corrupt[24].2 = Some(Sha256::from_bytes([0xaa; 32]));
+        corrupt[18].2 = Some(Sha256::from_bytes([0xbb; 32]));
+        corrupt[11].2 = Some(Sha256::from_bytes([0xcc; 32]));
+        corrupt[4].2 = Some(Sha256::from_bytes([0xdd; 32]));
+        let corrupt_pkg = build_inline_package(&corrupt);
+        for _ in 0..8 {
+            let err = ExecutionPackage::parse(&corrupt_pkg)
+                .unwrap()
+                .validate()
+                .err()
+                .unwrap();
+            assert_eq!(
+                err,
+                PackageError::HashMismatch("inline.equal.04".to_owned()),
+                "lowest manifest index must win deterministically across parallel batches"
+            );
+        }
     }
 }

@@ -29,7 +29,7 @@ use crate::executor::{
     MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits, Request,
     SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors_cached, pp_layer_ranges,
 };
-use crate::host_tensors::VerifiedHostCache;
+use crate::host_tensors::{MappedFile, VerifiedHostCache};
 use crate::ple::PrefetchRequest;
 
 use super::lookup_shadow::{LookupShadow, LookupTotals};
@@ -774,11 +774,11 @@ fn load_rank<'ctx>(
     options: &ExecutorOptions,
     host_cache: &mut VerifiedHostCache,
 ) -> Result<Layer0Executor<'ctx>, Box<dyn Error>> {
-    let bytes = std::fs::read(package)?;
-    let (options, _) = open_host_tensors_cached(&bytes, options, host_cache)?;
+    let mapped = MappedFile::open(package)?;
+    let (options, _) = open_host_tensors_cached(mapped.bytes(), options, host_cache)?;
     let (executor, _) = Layer0Executor::load_with_options(
         context,
-        ExecutionPackage::parse(&bytes)?,
+        ExecutionPackage::parse(mapped.bytes())?,
         kernels,
         &options,
     )?;
@@ -892,7 +892,7 @@ pub fn load_engine(
     };
     let drafter = match &config.mtp_package {
         Some(package) => {
-            let bytes = std::fs::read(package)?;
+            let mapped = MappedFile::open(package)?;
             let options = ExecutorOptions {
                 mtp_head: true,
                 external_lm_head: true,
@@ -907,14 +907,14 @@ pub fn load_engine(
                 fast_ple_stage: false,
                 ..config.options.clone()
             };
-            let (options, _) = open_host_tensors_cached(&bytes, &options, &mut host_cache)?;
+            let (options, _) = open_host_tensors_cached(mapped.bytes(), &options, &mut host_cache)?;
             let host = options
                 .host_tensors
                 .clone()
                 .ok_or("the MTP package needs its host tensors (--checkpoint-dir)")?;
             let (mut executor, _) = Layer0Executor::load_with_options(
                 context1,
-                ExecutionPackage::parse(&bytes)?,
+                ExecutionPackage::parse(mapped.bytes())?,
                 kernels,
                 &options,
             )?;
