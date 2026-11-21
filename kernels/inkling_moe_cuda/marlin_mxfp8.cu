@@ -1,0 +1,48 @@
+/*
+ * Modified by Neural Magic
+ * Copyright (C) Marlin.2024 Elias Frantar
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *         http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// SM80 BF16 x MXFP8 (F8_E4M3 weights + UE8M0 group-32 scales) instantiations
+// of vLLM's Marlin MoE kernel (pinned at a5a30471ff2bb7f0824f2da10e358af98d304472)
+// for Inkling-2-Mini MXFP8 MoE layers (layers 20..23):
+//   w13: N = 2304 (18 * 128 = 36 * 64), K = 2304 (18 * 128 = 36 * 64)
+//   w2:  N = 2304 (18 * 128 = 36 * 64), K = 1152 ( 9 * 128 = 18 * 64)
+//
+// Template parameters:
+//   a_type_id      = vllm::kBFloat16.id()
+//   b_type_id      = vllm::kFE4M3fn.id()    (8-bit FP8 E4M3FN, pack_factor = 4)
+//   c_type_id      = vllm::kBFloat16.id()
+//   s_type_id      = vllm::kFE8M0fnu.id()   (8-bit UE8M0, is_8bit_scale = true)
+//   thread_m_blocks = 1, m_block_size_8 = true, stages = 4, group_blocks = 2 (GS=32),
+//   is_zp_float = false.
+//
+// Note: marlin_template.h sets dequant_skip_flop = false for (kFE4M3fn, kFE8M0fnu),
+// so dequant<nv_bfloat162, kFE4M3fn, false> applies the 2^120 FP8->BF16 exponent
+// bias in registers and UE8M0 scales require pure byte permutation with no bias shift.
+#include "kernel.h"
+#include "marlin_template.h"
+
+#define MARLIN_MXFP8_ENTRY(symbol, threads, n_blocks, k_blocks)                \
+  extern "C" __global__ void symbol(MARLIN_KERNEL_PARAMS) {                    \
+    marlin_moe_wna16::MarlinDevice<                                            \
+        vllm::kBFloat16.id(), vllm::kFE4M3fn.id(), vllm::kBFloat16.id(),       \
+        vllm::kFE8M0fnu.id(), threads, 1, n_blocks, k_blocks, true, 4, 2,      \
+        false>(MARLIN_KERNEL_ARGS);                                            \
+  }
+
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k128_n128_t256, 256, 8, 8)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n128_t128, 128, 8, 4)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k128_n64_t128, 128, 4, 8)
