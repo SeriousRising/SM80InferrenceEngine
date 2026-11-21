@@ -256,6 +256,35 @@ class Inkling2EndToEndTest(unittest.TestCase):
         np.testing.assert_array_equal(dr1.tokens, dr2.tokens)
         np.testing.assert_array_equal(dr1.logits, dr2.logits)
 
+        # Partial block_size < cfg.block_size must match exact prefix of full block_size; block_size=1 returns empty.
+        dr_partial = dspark.draft_block(
+            5, np.stack(o1.captures, axis=1), DSparkCache.empty(dspark.config), block_size=4
+        )
+        np.testing.assert_array_equal(dr_partial.tokens, dr1.tokens[:3])
+        np.testing.assert_allclose(dr_partial.logits, dr1.logits[:3], atol=0.0, rtol=0.0)
+        dr_empty = dspark.draft_block(
+            5, np.stack(o1.captures, axis=1), DSparkCache.empty(dspark.config), block_size=1
+        )
+        self.assertEqual(len(dr_empty.tokens), 0)
+
+    def test_rollback_straddling_swa_window_wrap(self):
+        target, _ = build_mini_inkling2_and_dspark(seed=19)
+        # sliding_window_size = 6; prefill 4 tokens (unwrapped), then verify 5 tokens (straddling 6 -> 9).
+        prefill = [1, 3, 5, 7]
+        verify = [9, 11, 13, 15, 17]
+        followup = 21
+        for accepted in range(len(verify)):
+            c_rb = Inkling2Cache.empty(target.config)
+            target.step_prefill(prefill, c_rb)
+            _, txn = target.step_speculative_verify(verify, c_rb)
+            target.rollback(c_rb, txn, accepted=accepted)
+            o_rb = target.step_decode(followup, c_rb)
+
+            c_ref = Inkling2Cache.empty(target.config)
+            target.step_prefill(prefill + verify[: accepted + 1], c_ref)
+            o_ref = target.step_decode(followup, c_ref)
+            np.testing.assert_allclose(o_rb.logits, o_ref.logits, atol=0.0, rtol=0.0)
+
     def test_export_parity_fixture_and_rust_parity(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "parity.npz"
@@ -265,12 +294,26 @@ class Inkling2EndToEndTest(unittest.TestCase):
             self.assertIn("golden.draft1_logits", arrays)
             self.assertIn("golden.rb7.followup_logits", arrays)
 
-        # Also run Rust cross-language parity test when repo local cargo toolchain is available.
-        local_cargo = Path("/home/charrison/Projects/SM80InferrenceEngine/.local/cargo/bin/cargo")
-        if local_cargo.is_file():
+        # Also run Rust cross-language parity test portably when cargo is available.
+        cargo_candidates = [REPO_ROOT / ".local/cargo/bin/cargo"]
+        try:
+            common_dir = subprocess.check_output(
+                ["git", "rev-parse", "--git-common-dir"],
+                cwd=REPO_ROOT,
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            cargo_candidates.append(
+                (REPO_ROOT / common_dir).resolve().parent / ".local/cargo/bin/cargo"
+            )
+        except Exception:
+            pass
+        local_cargo = next((c for c in cargo_candidates if c.is_file()), None)
+        if local_cargo is not None:
+            local_root = local_cargo.parents[2]
             env = os.environ.copy()
-            env["RUSTUP_HOME"] = "/home/charrison/Projects/SM80InferrenceEngine/.local/rustup"
-            env["CARGO_HOME"] = "/home/charrison/Projects/SM80InferrenceEngine/.local/cargo"
+            env["RUSTUP_HOME"] = str(local_root / "rustup")
+            env["CARGO_HOME"] = str(local_root / "cargo")
             env["PATH"] = f"{local_cargo.parent}:{env.get('PATH', '')}"
             proc = subprocess.run(
                 [

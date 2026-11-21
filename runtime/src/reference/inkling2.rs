@@ -447,6 +447,16 @@ impl Inkling2Config {
             final_logit_softcapping: json_f32_opt(v.get("final_logit_softcapping"), 30.0),
             loop_config,
         };
+        if cfg.unpadded_vocab_size > cfg.vocab_size {
+            return Err(ReferenceError(
+                "unpadded_vocab_size cannot exceed vocab_size".to_owned(),
+            ));
+        }
+        if cfg.sconv_kernel_size == 0 {
+            return Err(ReferenceError(
+                "sconv_kernel_size must be at least 1".to_owned(),
+            ));
+        }
         if let Some(lc) = &cfg.loop_config {
             let blk = cfg.n_layers_per_attn_res_block;
             if lc.core_start == 0
@@ -496,13 +506,23 @@ impl DSparkConfig {
         let root: Value = serde_json::from_str(text)
             .map_err(|e| ReferenceError(format!("invalid DSpark config JSON: {e}")))?;
         let v = root.get("mtp_config").unwrap_or(&root);
-        let vocab_size = json_usize(v.get("vocab_size"), "vocab_size")?;
+        let text_cfg = root.get("text_config");
+        let vocab_val = v
+            .get("vocab_size")
+            .or_else(|| text_cfg.and_then(|t| t.get("vocab_size")));
+        let vocab_size = json_usize(vocab_val, "vocab_size")?;
         let unpadded_vocab_size = v
             .get("unpadded_vocab_size")
+            .or_else(|| text_cfg.and_then(|t| t.get("unpadded_vocab_size")))
             .and_then(Value::as_u64)
             .map(|x| x as usize)
             .unwrap_or(vocab_size);
-        Ok(Self {
+        let final_logit_softcapping = json_f32_opt(
+            v.get("final_logit_softcapping")
+                .or_else(|| text_cfg.and_then(|t| t.get("final_logit_softcapping"))),
+            30.0,
+        );
+        let cfg = Self {
             hidden_size: json_usize(v.get("hidden_size"), "hidden_size")?,
             intermediate_size: json_usize(v.get("intermediate_size"), "intermediate_size")?,
             num_hidden_layers: json_usize(v.get("num_hidden_layers"), "num_hidden_layers")?,
@@ -518,8 +538,19 @@ impl DSparkConfig {
             block_size: json_usize(v.get("block_size"), "block_size")?,
             vocab_size,
             unpadded_vocab_size,
-            final_logit_softcapping: json_f32_opt(v.get("final_logit_softcapping"), 30.0),
-        })
+            final_logit_softcapping,
+        };
+        if cfg.unpadded_vocab_size > cfg.vocab_size {
+            return Err(ReferenceError(
+                "DSpark unpadded_vocab_size cannot exceed vocab_size".to_owned(),
+            ));
+        }
+        if cfg.num_hidden_layers == 0 || cfg.block_size < 2 || cfg.markov_rank == 0 {
+            return Err(ReferenceError(
+                "invalid DSpark num_hidden_layers, block_size, or markov_rank".to_owned(),
+            ));
+        }
+        Ok(cfg)
     }
 }
 
@@ -1406,7 +1437,7 @@ impl Inkling2Reference {
                     q,
                     nq,
                     cfg.attn_res_normalize_values,
-                    cfg.rms_norm_eps,
+                    1e-6_f32,
                 ),
                 nq,
             )
@@ -1535,7 +1566,7 @@ impl Inkling2Reference {
             &layer.mlp_input_query,
             1,
             cfg.attn_res_normalize_values,
-            cfg.rms_norm_eps,
+            1e-6_f32,
         );
         if let Some(msgs) = messages {
             let rank = cfg.loop_config.as_ref().unwrap().gate_rank;
@@ -1650,14 +1681,13 @@ impl Inkling2Reference {
             let mut messages: Option<Vec<f32>> = None;
             if let Some(lc) = &cfg.loop_config {
                 if layer_idx == lc.core_start {
-                    if pre_loop.is_none() {
-                        pre_loop = Some((x.clone(), blocks.clone()));
-                    } else {
-                        let (pl_x, pl_blocks) = pre_loop.as_ref().unwrap();
+                    if let Some((pl_x, pl_blocks)) = &pre_loop {
                         let prev_blocks = blocks[pl_blocks.len() + 1..].to_vec();
                         previous = Some((prev_blocks, x));
                         x = pl_x.clone();
                         blocks = pl_blocks.clone();
+                    } else {
+                        pre_loop = Some((x.clone(), blocks.clone()));
                     }
                 }
                 if let Some((prev_blocks, prev_partial)) = &previous
@@ -1674,7 +1704,7 @@ impl Inkling2Reference {
                         q_slice,
                         4,
                         true,
-                        cfg.rms_norm_eps,
+                        1e-6_f32,
                     ));
                 }
             }
@@ -1694,7 +1724,7 @@ impl Inkling2Reference {
             &self.final_input_query,
             1,
             cfg.attn_res_normalize_values,
-            cfg.rms_norm_eps,
+            1e-6_f32,
         );
         let mut normalized = vec![0.0_f32; t_len * h_dim];
         for t in 0..t_len {
@@ -1778,8 +1808,13 @@ impl Inkling2Reference {
         transaction: &SpeculativeTransaction,
         accepted: usize,
     ) -> Result<(), ReferenceError> {
-        let keep = accepted + 1;
-        if keep == 0 || keep > transaction.num_tokens {
+        let keep = accepted.checked_add(1).ok_or_else(|| {
+            ReferenceError(format!(
+                "accepted={accepted} overflows verify length {}",
+                transaction.num_tokens
+            ))
+        })?;
+        if keep > transaction.num_tokens {
             return Err(ReferenceError(format!(
                 "accepted={accepted} out of bounds for verify length {}",
                 transaction.num_tokens
@@ -2340,6 +2375,37 @@ impl DSparkReference {
                 "invalid DSpark hidden_taps shape".to_owned(),
             ));
         }
+        if self.layers.is_empty() || cache.layers.len() != self.layers.len() {
+            return Err(ReferenceError(format!(
+                "DSpark cache layer count {} does not match model layers {}",
+                cache.layers.len(),
+                self.layers.len()
+            )));
+        }
+        if target.config.vocab_size != cfg.vocab_size
+            || target.config.hidden_size != cfg.hidden_size
+        {
+            return Err(ReferenceError(
+                "DSpark target vocab_size or hidden_size mismatch".to_owned(),
+            ));
+        }
+        if self.fold_weight.len() != cfg.vocab_size * cfg.markov_rank
+            || self.fold_bias.len() != cfg.vocab_size
+        {
+            return Err(ReferenceError(
+                "DSpark MarkovHead must be folded with target unembed before drafting".to_owned(),
+            ));
+        }
+        if cfg.unpadded_vocab_size > cfg.vocab_size {
+            return Err(ReferenceError(
+                "DSpark unpadded_vocab_size exceeds vocab_size".to_owned(),
+            ));
+        }
+        let anchor_u = usize::try_from(anchor)
+            .ok()
+            .filter(|&id| id < cfg.vocab_size)
+            .ok_or_else(|| ReferenceError(format!("anchor token {anchor} out of vocab range")))?;
+        let _ = anchor_u;
         let bs = block_size.unwrap_or(cfg.block_size);
         let count = bs.saturating_sub(1);
         if bs == 0 || count >= cfg.block_size {
@@ -2934,5 +3000,62 @@ mod tests {
             max_cap_err <= 1e-5,
             "multi-block core max_cap_err={max_cap_err}"
         );
+    }
+
+    #[test]
+    fn dspark_config_parses_real_hf_root_json_and_rejects_invalid_bounds() {
+        let hf_json = r#"{
+            "model_type": "inkling2_loop",
+            "text_config": {
+                "hidden_size": 2304,
+                "num_hidden_layers": 24,
+                "vocab_size": 201024,
+                "unpadded_vocab_size": 200058,
+                "final_logit_softcapping": 30.0
+            },
+            "mtp_config": {
+                "hidden_size": 2304,
+                "num_hidden_layers": 3,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "intermediate_size": 9216,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 1000000.0,
+                "local_layer_ids": [0, 2],
+                "sliding_window_size": 1024,
+                "block_size": 8,
+                "markov_rank": 256,
+                "target_layer_ids": [5, 23, 41, 48]
+            }
+        }"#;
+        let dcfg = DSparkConfig::from_json(hf_json).expect("real HF config.json must parse");
+        assert_eq!(dcfg.vocab_size, 201024);
+        assert_eq!(dcfg.unpadded_vocab_size, 200058);
+        assert_eq!(dcfg.final_logit_softcapping, 30.0);
+        assert_eq!(dcfg.target_layer_ids, vec![5, 23, 41, 48]);
+
+        let bad_unpadded = r#"{
+            "text_config": { "vocab_size": 100, "unpadded_vocab_size": 101 },
+            "mtp_config": {
+                "hidden_size": 16, "num_hidden_layers": 1, "num_attention_heads": 2,
+                "num_key_value_heads": 1, "head_dim": 8, "intermediate_size": 32,
+                "local_layer_ids": [0], "sliding_window_size": 8, "block_size": 4,
+                "markov_rank": 4, "target_layer_ids": [0, 1]
+            }
+        }"#;
+        assert!(DSparkConfig::from_json(bad_unpadded).is_err());
+
+        let bad_target = r#"{
+            "hidden_size": 16, "num_hidden_layers": 2, "vocab_size": 32,
+            "unpadded_vocab_size": 40, "sconv_kernel_size": 4
+        }"#;
+        assert!(Inkling2Config::from_json(bad_target).is_err());
+
+        let bad_sconv = r#"{
+            "hidden_size": 16, "num_hidden_layers": 2, "vocab_size": 32,
+            "unpadded_vocab_size": 32, "sconv_kernel_size": 0
+        }"#;
+        assert!(Inkling2Config::from_json(bad_sconv).is_err());
     }
 }

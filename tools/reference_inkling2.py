@@ -994,7 +994,7 @@ class Inkling2Model:
         is_block_boundary = (layer.layer_idx % cfg.n_layers_per_attn_res_block) == 0
         if layer.attention_input_query is not None:
             mixed = _attention_residual(
-                blocks, x, layer.attention_input_query, cfg.attn_res_normalize_values, cfg.rms_norm_eps
+                blocks, x, layer.attention_input_query, cfg.attn_res_normalize_values, 1e-6
             )
         else:
             mixed = x[:, None, :].astype(np.float32)
@@ -1042,7 +1042,7 @@ class Inkling2Model:
             residual = (residual + x.astype(np.float32)).astype(np.float32)
 
         hidden = _attention_residual(
-            blocks, residual, layer.mlp_input_query, cfg.attn_res_normalize_values, cfg.rms_norm_eps
+            blocks, residual, layer.mlp_input_query, cfg.attn_res_normalize_values, 1e-6
         )[:, 0, :]
         if messages is not None:
             assert layer.mlp_message_gate is not None
@@ -1113,7 +1113,7 @@ class Inkling2Model:
                     previous[1],
                     self.weights.message_queries[layer_idx - loop.core_start],
                     True,
-                    cfg.rms_norm_eps,
+                    1e-6,
                 )
             if visit_idx in requested:
                 captures[visit_idx] = x.copy()
@@ -1122,7 +1122,7 @@ class Inkling2Model:
             x = self._decoder_layer(layer, x, blocks, v_cache, messages, v_txn)
 
         pre_norm = _attention_residual(
-            blocks, x, self.weights.final_input_query, cfg.attn_res_normalize_values, cfg.rms_norm_eps
+            blocks, x, self.weights.final_input_query, cfg.attn_res_normalize_values, 1e-6
         )[:, 0, :]
         normalized = bf16_round(rms_norm(pre_norm, self.weights.norm, cfg.rms_norm_eps))
         if len(schedule) in requested:
