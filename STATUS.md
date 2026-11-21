@@ -1,13 +1,43 @@
 # Project status
 
-## November 20 Combined All-17 Performance Stack (`main` `66489ad`, PRs #51–#68)
+## November 20 Combined All-19 Performance Stack (`main` `56a7fa3`, PRs #51–#71)
 
-Merged 17 opt-in performance PRs (+ 1 CI rounding fix, PR #66) on top of the November 19 `main` `2a42e36` baseline. Every optimization defaults OFF with zero extra VRAM at default. Production on port `18420` (`sm80-serve-w4`, tree `SM80w4`) remains untouched pending Cody's deployment sign-off.
+Merged 19 performance PRs (+ 1 CI rounding fix, PR #66, and docs sync PR #69) on top of the November 19 `main` `2a42e36` baseline. Every inference/kernel optimization defaults OFF with zero extra VRAM at default, while Units P29 and P33 accelerate cold startup automatically with unchanged SHA-256 weight verification and exact output parity. Production on port `18420` (`sm80-serve-w4`, tree `SM80w4`) remains paused/untouched pending Cody's deployment sign-off.
+
+- **Combined all-19 serving records on VM131 (`main` `56a7fa3`):**
+  - **Config A (`262k / 5-slot`, `--pp-split 26`, `--prefill-chunk 256`, `--fast-tokenizer-ipc`, `--overlap-mixed-turns`, `--rebalance-groups`, no Config-B `--cublaslt-tuning`, `60,418 / 60,042 MiB`, `.local/perf-20261119/cfgA_all19/cfgA-all19.json`):**
+    - **Cold `/health` ready:** **575 → 141 s (4.08× faster, −75.5%)**.
+    - `8k:0:greedy` (`8,380` prompt tokens): cold TTFT **5.91 → 3.901 s (−34.0%)**; warm TTFT **0.114 s** (headers **0.005 s**); repeat decode **155.11 tok/s**; exact `output_ids_sha256` `8a5e5bd432`.
+    - `96k:0:greedy` (`96,136` prompt tokens): cold TTFT **60.33 → 31.431 s (−47.9% / 3,059 input tok/s)**; warm TTFT **0.323 → 0.113 s (−65.0%)**, headers **0.250 → 0.025 s (−90.0%)**; repeat decode **150.36 tok/s**; exact `output_ids_sha256` `3fbd66230c` (dropping Config B's `M=1..80` cuBLASLt tuning table restored exact `96k` SHA-256 parity and `+30 tok/s` repeat decode vs `combined_all17`).
+    - `185k:0:greedy` (`184,730` prompt tokens): cold TTFT **116.41 → 56.663 s (−51.3% / 3,260 input tok/s)**; warm TTFT **0.539 → 0.206 s (−61.8%)**, headers **0.506 → 0.107 s (−78.9%)**; repeat decode **123.85 tok/s**; exact `output_ids_sha256` `b4051f1387`.
+  - **Config B (`4k / 16-slot`, `--pp-split 26`, `--prefill-chunk 80`, `--cublaslt-tuning`, `--fast-tokenizer-ipc`, `--rebalance-groups`, 2 fresh runs, `.local/perf-20261119/all18_rebal/`):**
+    - `greedy-nothink`: `c1_256` **168.8 → 186.0 tok/s (+10.21% agg; med 199.8)**; `c8` **547.1 → 647.2 (+18.29% agg, peak 650.5; med 107.2)**; `c16` **713.6 → 873.8 (+22.45% agg, peak 880.5; med 78.9)**.
+    - `card-nothink` (sampled): `c1_256` **151.3 → 175.1 (+15.75%; med 165.7)**; `c8` **527.8 → 586.8 (+11.18%; med 95.5)**; `c16` **701.7 → 810.4 (+15.49%; med 70.5)**. *(Thinking-on `card` with the all-17 stack reached **835.9 tok/s**, **+19.1%** vs `701.7`, in `gate_p28/base`; a thinking-on `card` run with `--rebalance-groups` has not yet been re-measured separately.)*
+
+## November 20 Unit P33: fast cold startup pipeline — overlapped tokenizer, ping-pong H2D/hash & verified host cache (PR #71)
+
+Implemented three zero-VRAM cold-startup optimizations preserving full SHA-256 verification and exact runtime state: (1) `load_parallel_startup` in `sm80-serve` overlaps both `PersistentTokenizer::new` helpers with each other and with `load_engine` (always joining before error propagation), (2) 2-slot ping-pong pinned staging buffers (`cuMemcpyHtoDAsync` + `cuEventRecord`/`cuEventSynchronize`) overlap GPU H2D DMA with CPU `pread` + SHA-256 hashing on the next 64 MiB chunk in `upload_device_weights_parallel_fused`, and (3) `VerifiedHostCache` reuses verified host-tensor digests across the rank-0/rank-1/drafter startup phases within a single process using open-FD `FileIdentity` (canonical path, `len`, `mtime`, Unix `(dev, ino)`).
+
+- **VM131 paired gate (`p33_1 → base1 → p33_2` vs post-P29 `main` `6e2824c`, `.local/perf-20261119/gate_p33/`):**
+  - `layer0-run` Rank 1 (GPU 1 PCIe Gen2 x4): `h2d_upload_fence_ms` **22.15 → 2.04 s mean (10.9× faster, −20.1 s)**; `weight_upload_ms` **53.92 → 34.69 s (−35.7%)**; total Rank-1 wall **58.11 → 38.74 s (1.50×)** on top of P29.
+  - `sm80-serve` Config B (2-rank + MTP): pre-load tokenizer spawn wait **33 → 0 s (100% overlapped)**; cold `/health` ready **203 → 164–189 s (176.5 s mean)**; `0/10` greedy token-ID diffs; VRAM unchanged (`47,930 / 43,872 MiB`); `decode_c1_256` parity (`186.1 / 186.2` vs `186.9 tok/s`).
+- **Review & Checks:** Independent review by Gemini 4 Neon (high), 1 round — **PASS** (0 blockers, 0 majors). `cargo fmt --check`, `cargo test --offline` (768 tests), `python3 -m unittest discover -s tests` (285 tests), and GitHub `cpu` CI all pass.
+
+## November 20 Unit P29: parallel range-level fused `pread` + SHA-256 device weight loading (PR #70)
+
+Replaced serial chunk-by-chunk device weight hashing/staging in `upload_device_weights` with range-level parallel fused `pread` + SHA-256 (`upload_device_weights_parallel_fused`), parallelizing independent tensor ranges across CPU threads (`min(available_parallelism, 16)`) while keeping full SHA-256 verification and `0 MiB` extra VRAM.
+
+- **VM131 paired gate (`p29_1 → base1 → p29_2`, `.local/perf-20261119/gate_p29/`):**
+  - `layer0-run` Rank 0: `device_range_hash_ms` **187.57 → 26.64 s (7.04×)**; `pinned_staging_fill_ms` **7.92 → 1.87 s (4.24×)**; `weight_upload_ms` **202.91 → 35.86 s (5.66×)**; total Rank-0 wall **236.26 → 74.55 s (3.17×)**.
+  - `sm80-serve` Config B (2-rank + MTP): cold `/health` ready **575 → 241.5 s mean (2.38×, −333.5 s)**; `0/10` greedy token-ID diffs; exact `0 MiB` VRAM delta (`47,930 / 43,868 MiB`).
+- **Review & Checks:** Independent review by Gemini 4 Neon (high), 2 rounds (R1 `NEEDS-FIXES` → fixed in `159df11` → R2 **PASS**, 0 blockers, 0 majors, 0 minors). `cargo fmt --check`, `cargo test --offline`, `python3 -m unittest discover -s tests`, and GitHub `cpu` CI all pass.
+
+## November 20 Earlier Combined All-17 Stack (`main` `66489ad`, PRs #51–#68)
 
 - **Combined all-17 serving runs on VM131 (`sm80-serve-all17`, `b2f2eba` == post-PR-#68 `main`, 2 fresh runs per config, `.local/perf-20261119/combined_all17/`):**
   - **Config A (`262k / 5-slot`, `--pp-split 26`, `--prefill-chunk 256`, `60,424 / 60,048 MiB`):**
     - `8k` cold TTFT: **5.91 → 4.22 s** (`3.84 / 4.60 s`, **-28.6%**); warm repeat decode **156.4–157.3 tok/s** (`sha=8a5e5bd432`).
-    - `96k` cold TTFT: **60.33 → 35.23 s** (`33.57 / 36.89 s`, **-41.6% TTFT / +71.2% throughput**). *(Honest caveat: `cfgA-all17` flipped one greedy token on `96k` (`sha=302c7d2211`), lowering that prompt's repeat MTP decode to `120.0 tok/s` vs `142.6` in isolated P25; also `run_combined_all17.sh` omitted `--fast-tokenizer-ipc`, `--overlap-mixed-turns`, and `--rebalance-groups`, so warm headers stayed at `0.30/0.58 s` instead of P7's `0.02/0.05 s`.)*
+    - `96k` cold TTFT: **60.33 → 35.23 s** (`33.57 / 36.89 s`, **-41.6% TTFT / +71.2% throughput**). *(Root-caused and resolved in the all-19 Config A run above: applying Config B's `M=1..80` cuBLASLt tuning table on Config A caused the `96k` greedy token flip, and omitting `--fast-tokenizer-ipc` left warm headers at `0.30/0.58 s`.)*
     - `185k` cold TTFT: **116.41 → 61.01 s** (`59.58 / 62.44 s`, best **`59.58 s` = `3,100 tok/s`**, **-47.6% TTFT / +90.8% throughput**, exact `185k` `output_ids_sha256` `b4051f1387`).
   - **Config B (`4k / 16-slot`, `--pp-split 26`, `--prefill-chunk 80`, `--cublaslt-tuning`, `47,930 / 43,868 MiB`):**
     - `greedy-nothink`: `c1_256` **168.8 → 186.3 tok/s (+10.4% agg; med 200.1, +18.5%)**; `c8` **547.1 → 620.8 (+13.5%)**; `c16` **713.6 → 831.0 (+16.5%, peak 837.8)**.
@@ -64,7 +94,12 @@ Added 1-CTA deterministic `marlin_moe_align8_chunk256` (`43,044 B` smem) and dyn
 ## November 20 Held / Archived Performance Experiments (Do Not Re-Try)
 
 - **P24 (`--gdn-kernels cuda-wy`, held):** Beat `gdn_prefill_warp` `1.80×` at `M=256`, but TF32 MMA state drift altered greedy outputs on `8k`/`96k` and dropped MTP acceptance `-20%`.
+- **P24v2 (`t3/gdn-wy-dual-tf32`, held):** Dual-TF32 residual correction achieved FP32-exact state (`2.38e-7` err) and `1.46×` GPU 0 microbench speedup at `M=256`, but VM131's 175 W power cap absorbed the end-to-end Config A gain (`8k` `−0.07%`, `96k` `−0.79%`, `185k` `+0.18%`, `+44 MiB` VRAM).
 - **P27 (`--marlin-moe-fast-m16`, held):** 12/12 kernels passed exact GPU parity, but SM80 measured `0.82–0.86×` on uniform `M=96/128`, flat (`0.99×`) on Zipfian `M=256`, and `+4.7%` slower (`67.48 → 70.64 ms`) on real `layer0-run M=256`.
+- **P28 (`t3/fast-graph-overlap`, held):** Bundled GDN/QSA `moe_aux` stream overlaps added 104 graph nodes and regressed Config B `c8`/`c16` (`−1.55% / −0.90%` greedy, `−2.25% / −1.08%` card).
+- **P30 (`t3/fast-mtp-drafter-graphs`, held, R1 PASS):** Graphed uneven MTP drafter absorb (`batch <= 16`) with partitioned LRU (`512/256`) and zero-alloc `MtpGlue` passed `0/58` greedy parity and cut `draft enqueue` `6–8×` (`1.45 → 0.23 ms` at `c16`), but eager CPU launch already hid behind GPU execution (`enq+wait 4.05 → 3.86 ms`), adding `+148 MiB` GPU 1 VRAM and one-time capture stalls (`greedy −0.02% / +0.06% / −0.10%`; `card +0.07% / +0.86% / −1.34%`).
+- **P31 (`t3/router-fused-align`, held, R1 PASS):** Standalone `router_top10_align8_cuda` (`M <= 20`) + `router_top10_fast_cuda` (`M > 20`) passed `0/58` parity with `0 MiB` VRAM delta, but `moe_aux` overlap already hid `router_top10 + align` inside CUDA graphs (`layer0-run` `r0-r4t5 +0.98%`, `r1-r4t5 +1.05%` slower; Config B `greedy +0.05% / −1.51% / −0.21%`, `card +2.67% / +1.36% / −1.33%`).
+- **P32 (`t3/hc-cuda-exact`, held, R1 PASS):** Raw SM80 CUDA `hc_combine_norm`, `hc_down_epilogue`, `hc_gated_mix` (`26–35` regs, `0/0` spills) beat Triton `1.32–1.45×` in Python microbench, but measured **8/8 cells slower** than Triton `--hc-kernels fused-exact` inside graphed `layer0-run` (`+0.32%` to `+1.98%`) once Python launch overhead was removed.
 - **GDN `__stcs` + tile sweep (dropped):** All variants measured flat within `±0.05 ms` on GPU 0 `r1t5`/`r8t5`.
 - **Earlier held/archived units:** P3 (`hc` CUDA MMA), P6a (partial Marlin dense/L1 trial), P9 (BF16 GEMV), P10 (superseded by P26v2), P12 (`hc` CUDA fast), P15 (elementwise CUDA), P16v2 (custom NVFP4 MoE), P17, P18 (chunked GDN), P20 (`cp.async` MoE), P21 (superseded by P23).
 
