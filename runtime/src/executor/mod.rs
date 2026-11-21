@@ -40,10 +40,12 @@ use crate::cuda::{
     GraphExec, KernelArg, LaunchConfig, PinnedBuffer, Stream, SyncEvent,
 };
 use crate::execution_package::{
-    DType, DeviceTensorDescriptor, ExecutionPackage, ExecutionShape, Layout, PackageError, Sha256,
-    StateBuffer, Tolerance, ValidatedPackage, sha256,
+    DType, DeviceTensorDescriptor, ExecutionPackage, ExecutionShape, Layout, Manifest,
+    PackageError, Sha256, StateBuffer, Tolerance, ValidatedPackage, sha256,
 };
-use crate::host_tensors::{DeviceRangeSource, HostTensorRef, HostTensors, VerifiedHostCache};
+use crate::host_tensors::{
+    DeviceRangeSource, HostTensorRef, HostTensors, VerifiedHostCache, drop_device_range_page_cache,
+};
 use crate::ple::{EmbedHostRef, PleGatherPool, PleHost, PlePrefetcher, PrefetchRequest};
 use crate::sha256_mb::sha256_equal_batch;
 
@@ -1323,15 +1325,33 @@ pub fn open_host_tensors_cached(
     open_host_tensors_with_cache(package_bytes, options, Some(cache))
 }
 
+/// Same as [`open_host_tensors_cached`], taking an already-parsed [`Manifest`] so callers that
+/// pre-validated the package do not re-parse its header.
+pub fn open_host_tensors_from_manifest_cached(
+    manifest: &Manifest,
+    options: &ExecutorOptions,
+    cache: &mut VerifiedHostCache,
+) -> Result<(ExecutorOptions, f64), ExecutorError> {
+    open_host_tensors_from_manifest_with_cache(manifest, options, Some(cache))
+}
+
 fn open_host_tensors_with_cache(
     package_bytes: &[u8],
     options: &ExecutorOptions,
     cache: Option<&mut VerifiedHostCache>,
 ) -> Result<(ExecutorOptions, f64), ExecutorError> {
-    let mut options = options.clone();
     let package = ExecutionPackage::parse(package_bytes)?;
-    let descriptors = &package.manifest().host_tensors;
-    let device_descriptors = &package.manifest().device_tensors;
+    open_host_tensors_from_manifest_with_cache(package.manifest(), options, cache)
+}
+
+fn open_host_tensors_from_manifest_with_cache(
+    manifest: &Manifest,
+    options: &ExecutorOptions,
+    cache: Option<&mut VerifiedHostCache>,
+) -> Result<(ExecutorOptions, f64), ExecutorError> {
+    let mut options = options.clone();
+    let descriptors = &manifest.host_tensors;
+    let device_descriptors = &manifest.device_tensors;
     if (descriptors.is_empty() && device_descriptors.is_empty()) || options.host_tensors.is_some() {
         return Ok((options, 0.0));
     }
@@ -2602,6 +2622,15 @@ impl<'ctx> Layer0Executor<'ctx> {
         Self::load_timed_impl(ctx, package, kernels_dir.as_ref(), true, options)
     }
 
+    pub fn load_validated_with_options(
+        ctx: &'ctx Context,
+        package: ValidatedPackage<'_>,
+        kernels_dir: impl AsRef<Path>,
+        options: &ExecutorOptions,
+    ) -> Result<(Self, LoadTiming), ExecutorError> {
+        Self::load_validated_impl(ctx, package, kernels_dir.as_ref(), true, options, 0.0)
+    }
+
     #[cfg(test)]
     fn load_impl(
         ctx: &'ctx Context,
@@ -2627,10 +2656,32 @@ impl<'ctx> Layer0Executor<'ctx> {
         options: &ExecutorOptions,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
         ctx.make_current()?;
-        let mut timing = LoadTiming::default();
         let started = Instant::now();
         let package = package.validate()?;
-        timing.package_validation_seconds = started.elapsed().as_secs_f64();
+        let package_validation_seconds = started.elapsed().as_secs_f64();
+        Self::load_validated_impl(
+            ctx,
+            package,
+            kernels_dir,
+            strict_shapes,
+            options,
+            package_validation_seconds,
+        )
+    }
+
+    fn load_validated_impl(
+        ctx: &'ctx Context,
+        package: ValidatedPackage<'_>,
+        kernels_dir: &Path,
+        strict_shapes: bool,
+        options: &ExecutorOptions,
+        package_validation_seconds: f64,
+    ) -> Result<(Self, LoadTiming), ExecutorError> {
+        ctx.make_current()?;
+        let mut timing = LoadTiming {
+            package_validation_seconds,
+            ..LoadTiming::default()
+        };
         let shape = package.manifest().shape.layer_range().ok_or_else(|| {
             ExecutorError::InvalidPackage(
                 "the executor runs gdn_decode or hybrid_decode packages".to_owned(),
@@ -12099,6 +12150,9 @@ fn enqueue_device_group<'ctx>(
                                 earliest_failed_batch.fetch_min(batch_idx, Ordering::AcqRel);
                                 error = Some(mismatch);
                                 break;
+                            }
+                            for task in &batch {
+                                drop_device_range_page_cache(&task.source);
                             }
                         }
                         (read_ns, hash_ns, error)

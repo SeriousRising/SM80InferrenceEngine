@@ -62,6 +62,20 @@ const MAP_PRIVATE: i32 = 2;
 const MADV_RANDOM: i32 = 1;
 const MADV_SEQUENTIAL: i32 = 2;
 const MADV_WILLNEED: i32 = 3;
+#[cfg(all(target_os = "linux", target_arch = "s390x"))]
+const POSIX_FADV_DONTNEED: i32 = 6;
+#[cfg(all(target_os = "linux", not(target_arch = "s390x")))]
+const POSIX_FADV_DONTNEED: i32 = 4;
+
+/// Minimum range length (`64 KiB`) before issuing `POSIX_FADV_DONTNEED` for
+/// one-shot device-only weight reads. Skipping tiny ranges (e.g. 4-byte scales)
+/// avoids tens of thousands of redundant syscalls while still reclaiming bulk
+/// weight pages.
+pub const DEVICE_RANGE_DONTNEED_MIN_BYTES: usize = 64 * 1024;
+
+const HOST_HASH_MAX_BATCH: usize = 8;
+const LARGE_RUN_TAIL_SPLIT_MIN_BYTES: usize = 64 * 1024 * 1024;
+const LARGE_RUN_TAIL_CHUNK: usize = 1;
 
 /// Asks the kernel to page `bytes` in without blocking (`MADV_WILLNEED`).
 /// Best-effort: a hint for a mapped range about to be read, so the later
@@ -121,6 +135,8 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn munmap(address: *mut c_void, length: usize) -> i32;
     fn madvise(address: *mut c_void, length: usize, advice: i32) -> i32;
+    #[cfg(target_os = "linux")]
+    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
 }
 
 impl Mapping {
@@ -188,6 +204,92 @@ pub struct DeviceRangeSource<'a> {
     pub path: &'a Path,
     pub offset: u64,
     pub byte_length: usize,
+    pub is_device_only_file: bool,
+}
+
+/// Best-effort page-cache release hint (`POSIX_FADV_DONTNEED`) for a one-shot
+/// device-only weight range after its bytes have been read and verified.
+///
+/// Never touches files that also hold host tensors (`embed_tokens`, PLE shards)
+/// and skips small ranges (`< DEVICE_RANGE_DONTNEED_MIN_BYTES`) so tiny scales
+/// do not incur syscall overhead.
+pub fn drop_device_range_page_cache(source: &DeviceRangeSource<'_>) {
+    if !source.is_device_only_file || source.byte_length < DEVICE_RANGE_DONTNEED_MIN_BYTES {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let (Ok(offset), Ok(len)) = (
+            i64::try_from(source.offset),
+            i64::try_from(source.byte_length),
+        ) {
+            // SAFETY: advisory kernel hint on a live open file descriptor; the kernel
+            // validates bounds and ignores/returns errors without mutating file data.
+            unsafe {
+                let _ = posix_fadvise(source.file.as_raw_fd(), offset, len, POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+}
+
+/// Plans AVX2 multi-buffer SHA-256 batches for LPT-sorted host tensor lengths.
+///
+/// Consecutive equal-length items are normally grouped in batches of up to 8.
+/// For large equal-length runs (`>= 64 MiB`) that spill past a single wave of
+/// `available_workers` cores and have enough idle cores in the final wave to
+/// absorb the final batch individually, that final batch (up to 8 items) is
+/// split into 1-item chunks so idle cores run single-buffer `sha256` in
+/// parallel instead of paying full 8-lane AVX2 latency on one straggler core
+/// or padding redundant AVX2 lanes.
+fn plan_host_hash_batches(
+    lengths: &[usize],
+    available_workers: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let workers = available_workers.max(1);
+    let mut batches = Vec::new();
+    let mut run_start = 0usize;
+    while run_start < lengths.len() {
+        let target_len = lengths[run_start];
+        let mut run_end = run_start + 1;
+        while run_end < lengths.len() && lengths[run_end] == target_len {
+            run_end += 1;
+        }
+        let run_len = run_end - run_start;
+        let full_batches = run_len.div_ceil(HOST_HASH_MAX_BATCH);
+        let tail_len = match run_len % HOST_HASH_MAX_BATCH {
+            0 => HOST_HASH_MAX_BATCH,
+            rem => rem,
+        };
+        let tail_workers = workers - ((batches.len() + full_batches - 1) % workers);
+        let split_tail = workers > 1
+            && target_len >= LARGE_RUN_TAIL_SPLIT_MIN_BYTES
+            && run_len > HOST_HASH_MAX_BATCH
+            && batches.len() + full_batches > workers
+            && tail_workers >= tail_len;
+        if split_tail {
+            let bulk_end = run_end - tail_len;
+            let mut pos = run_start;
+            while pos < bulk_end {
+                let next = (pos + HOST_HASH_MAX_BATCH).min(bulk_end);
+                batches.push(pos..next);
+                pos = next;
+            }
+            while pos < run_end {
+                let next = (pos + LARGE_RUN_TAIL_CHUNK).min(run_end);
+                batches.push(pos..next);
+                pos = next;
+            }
+        } else {
+            let mut pos = run_start;
+            while pos < run_end {
+                let next = (pos + HOST_HASH_MAX_BATCH).min(run_end);
+                batches.push(pos..next);
+                pos = next;
+            }
+        }
+        run_start = run_end;
+    }
+    batches
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -266,6 +368,7 @@ pub struct HostTensors {
     mappings: Vec<Mapping>,
     files: Vec<File>,
     paths: Vec<PathBuf>,
+    host_file_flags: Vec<bool>,
     tensors: HashMap<String, (HostTensorDescriptor, usize)>,
     device_tensors: HashMap<String, (DeviceTensorDescriptor, Vec<usize>)>,
 }
@@ -432,21 +535,11 @@ impl HostTensors {
                     .cmp(&left.1.len())
                     .then_with(|| left.0.cmp(right.0))
             });
-            let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
-            let mut start = 0usize;
-            while start < work.len() {
-                let target_len = work[start].1.len();
-                let mut end = start + 1;
-                while end < work.len() && end - start < 8 && work[end].1.len() == target_len {
-                    end += 1;
-                }
-                batches.push(start..end);
-                start = end;
-            }
+            let available_workers = std::thread::available_parallelism().map_or(4, usize::from);
+            let lengths: Vec<usize> = work.iter().map(|(_, bytes, _, _)| bytes.len()).collect();
+            let batches = plan_host_hash_batches(&lengths, available_workers);
             let next = AtomicUsize::new(0);
-            let workers = std::thread::available_parallelism()
-                .map_or(4, usize::from)
-                .min(batches.len().max(1));
+            let workers = available_workers.min(batches.len().max(1));
             let seed_mismatch = cached_mismatch.as_deref();
             std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..workers)
@@ -533,19 +626,21 @@ impl HostTensors {
         // these mappings, so their advice only matters during the hash.
         let host_files: std::collections::HashSet<usize> =
             tensors.values().map(|(_, index)| *index).collect();
+        let host_file_flags: Vec<bool> = (0..mappings.len())
+            .map(|index| host_files.contains(&index))
+            .collect();
         for (index, mapping) in mappings.iter().enumerate() {
-            mapping.advise(
-                if host_files.contains(&index) || device_descriptors.is_empty() {
-                    MADV_RANDOM
-                } else {
-                    MADV_SEQUENTIAL
-                },
-            );
+            mapping.advise(if host_file_flags[index] || device_descriptors.is_empty() {
+                MADV_RANDOM
+            } else {
+                MADV_SEQUENTIAL
+            });
         }
         Ok(Self {
             mappings,
             files: sources,
             paths,
+            host_file_flags,
             tensors,
             device_tensors,
         })
@@ -590,6 +685,7 @@ impl HostTensors {
                     path: &self.paths[index],
                     offset: range.offset,
                     byte_length: range.byte_length as usize,
+                    is_device_only_file: !self.host_file_flags[index],
                 })
                 .collect();
             (descriptor, ranges)
@@ -1010,6 +1106,212 @@ mod tests {
                     if name == "b_ple_shard_03"
             ));
         }
+
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn plan_host_hash_batches_splits_large_run_tail_only_when_spilling() {
+        // 1 embed_tokens (1.27 GiB) + 128 PLE shards (400 MiB) on 16 workers:
+        // must produce 1 + 15x8 + 8x1 = 24 batches covering 0..129 once each.
+        let embed_len = 1_365_000_000usize;
+        let ple_len = 400 * 1024 * 1024usize;
+        let mut items: Vec<(String, usize)> = Vec::with_capacity(129);
+        items.push(("embed_tokens.weight".to_owned(), embed_len));
+        for idx in 0..128usize {
+            items.push((format!("layers.1.ple.shard_{idx:03}"), ple_len));
+        }
+        let lengths: Vec<usize> = items.iter().map(|(_, len)| *len).collect();
+        let batches = plan_host_hash_batches(&lengths, 16);
+        let sizes: Vec<usize> = batches.iter().map(|r| r.len()).collect();
+        let mut expected_sizes = vec![1usize];
+        expected_sizes.extend(std::iter::repeat_n(8usize, 15));
+        expected_sizes.extend(std::iter::repeat_n(1usize, 8));
+        assert_eq!(sizes, expected_sizes);
+
+        // Every index 0..129 covered exactly once in strictly ascending order, and
+        // names within each batch remain strictly ascending.
+        let mut covered = Vec::with_capacity(129);
+        for batch in &batches {
+            for idx in batch.clone() {
+                covered.push(idx);
+            }
+            for pair in items[batch.clone()].windows(2) {
+                assert!(
+                    pair[0].0 < pair[1].0,
+                    "names within batch must stay ascending: {} vs {}",
+                    pair[0].0,
+                    pair[1].0
+                );
+            }
+        }
+        assert_eq!(covered, (0..129).collect::<Vec<_>>());
+
+        // Non-multiple-of-8 large spillover run: 1 embed + 125 PLE shards on 16 workers ->
+        // 1 + 15x8 + 5x1.
+        let batches_125 = plan_host_hash_batches(&lengths[..126], 16);
+        let sizes_125: Vec<usize> = batches_125.iter().map(|r| r.len()).collect();
+        let mut expected_125 = vec![1usize];
+        expected_125.extend(std::iter::repeat_n(8usize, 15));
+        expected_125.extend(std::iter::repeat_n(1usize, 5));
+        assert_eq!(sizes_125, expected_125);
+
+        // No spillover: 128 large shards alone on 16 workers -> 16x8 (single wave).
+        let no_spill = plan_host_hash_batches(&lengths[1..], 16);
+        assert_eq!(
+            no_spill.iter().map(|r| r.len()).collect::<Vec<_>>(),
+            vec![8usize; 16]
+        );
+
+        // Single-worker host never splits large runs (keeps full 8-wide AVX2 batches).
+        let single_worker = plan_host_hash_batches(&lengths[1..17], 1);
+        assert_eq!(
+            single_worker.iter().map(|r| r.len()).collect::<Vec<_>>(),
+            vec![8usize, 8]
+        );
+
+        // Congested final wave: 1 embed + 25x8 (200) shards on 16 workers has 10
+        // batches in wave 2 (9 non-tail batches), leaving only 7 workers (< 8 tail items),
+        // so keep full 8-wide AVX2 batches.
+        let mut congested = vec![embed_len];
+        congested.extend(std::iter::repeat_n(ple_len, 25 * 8));
+        let congested_batches = plan_host_hash_batches(&congested, 16);
+        let mut expected_congested = vec![1usize];
+        expected_congested.extend(std::iter::repeat_n(8usize, 25));
+        assert_eq!(
+            congested_batches
+                .iter()
+                .map(|r| r.len())
+                .collect::<Vec<_>>(),
+            expected_congested
+        );
+
+        // run_len <= 8 never splits even when spilling past workers.
+        let short_large = plan_host_hash_batches(&lengths[..9], 1);
+        assert_eq!(
+            short_large.iter().map(|r| r.len()).collect::<Vec<_>>(),
+            vec![1usize, 8]
+        );
+
+        // Small tensors (< 64 MiB) always batch in 8s even when spilling past workers.
+        let mut small_lengths = vec![embed_len];
+        small_lengths.extend(std::iter::repeat_n(1024 * 1024usize, 128));
+        let small_batches = plan_host_hash_batches(&small_lengths, 16);
+        let mut expected_small = vec![1usize];
+        expected_small.extend(std::iter::repeat_n(8usize, 16));
+        assert_eq!(
+            small_batches.iter().map(|r| r.len()).collect::<Vec<_>>(),
+            expected_small
+        );
+    }
+
+    #[test]
+    fn device_range_source_marks_device_only_files_and_fadvise_is_safe() {
+        use crate::execution_package::DeviceRangeDescriptor;
+        use std::os::unix::fs::FileExt;
+
+        let directory = std::env::temp_dir().join(format!(
+            "sm80-host-device-only-fadvise-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let shared_bytes: Vec<u8> = (0usize..128 * 1024)
+            .map(|i| ((i.wrapping_mul(17) ^ 0x42) & 0xff) as u8)
+            .collect();
+        let device_only_bytes: Vec<u8> = (0usize..160 * 1024)
+            .map(|i| ((i.wrapping_mul(31) ^ 0xa5) & 0xff) as u8)
+            .collect();
+        std::fs::write(directory.join("shared.bin"), &shared_bytes).unwrap();
+        std::fs::write(directory.join("device_only.bin"), &device_only_bytes).unwrap();
+
+        let host_descs = vec![descriptor(
+            "embed_tokens.weight",
+            "shared.bin",
+            0,
+            &shared_bytes[..4096],
+        )];
+        let device_descs = vec![
+            DeviceTensorDescriptor {
+                name: "layers.0.shared_device_weight".to_owned(),
+                dtype: DType::U8,
+                shape: vec![NonZeroU64::new(65536).unwrap()],
+                layout: Layout::RowMajor,
+                range_count: 1,
+                zero_tail_bytes: 0,
+                ranges: vec![DeviceRangeDescriptor {
+                    file: "shared.bin".to_owned(),
+                    offset: 4096,
+                    byte_length: 65536,
+                    sha256: sha256(&shared_bytes[4096..4096 + 65536]),
+                }],
+            },
+            DeviceTensorDescriptor {
+                name: "layers.0.moe.w13_weight".to_owned(),
+                dtype: DType::U8,
+                shape: vec![NonZeroU64::new((4 + 96 * 1024) as u64).unwrap()],
+                layout: Layout::RowMajor,
+                range_count: 2,
+                zero_tail_bytes: 0,
+                ranges: vec![
+                    DeviceRangeDescriptor {
+                        file: "device_only.bin".to_owned(),
+                        offset: 0,
+                        byte_length: 4,
+                        sha256: sha256(&device_only_bytes[..4]),
+                    },
+                    DeviceRangeDescriptor {
+                        file: "device_only.bin".to_owned(),
+                        offset: 4096,
+                        byte_length: 96 * 1024,
+                        sha256: sha256(&device_only_bytes[4096..4096 + 96 * 1024]),
+                    },
+                ],
+            },
+        ];
+
+        let opened = HostTensors::open_with_device(&host_descs, &device_descs, &directory).unwrap();
+        let (_, shared_ranges) = opened.device("layers.0.shared_device_weight").unwrap();
+        assert_eq!(shared_ranges.len(), 1);
+        assert!(
+            !shared_ranges[0].is_device_only_file,
+            "file shared with host_tensors must have is_device_only_file == false"
+        );
+
+        let (_, device_only_ranges) = opened.device("layers.0.moe.w13_weight").unwrap();
+        assert_eq!(device_only_ranges.len(), 2);
+        assert!(
+            device_only_ranges
+                .iter()
+                .all(|range| range.is_device_only_file),
+            "file referenced only by device_tensors must have is_device_only_file == true"
+        );
+
+        // Advisory page-cache drop must safely handle shared files, small (< 64 KiB) ranges,
+        // zero-length ranges, and large (>= 64 KiB) device-only ranges without altering reads.
+        drop_device_range_page_cache(&shared_ranges[0]);
+        drop_device_range_page_cache(&device_only_ranges[0]);
+        drop_device_range_page_cache(&device_only_ranges[1]);
+        let zero_range = DeviceRangeSource {
+            file: device_only_ranges[0].file,
+            path: device_only_ranges[0].path,
+            offset: 0,
+            byte_length: 0,
+            is_device_only_file: true,
+        };
+        drop_device_range_page_cache(&zero_range);
+
+        let mut verify_buf = vec![0u8; 96 * 1024];
+        device_only_ranges[1]
+            .file
+            .read_exact_at(&mut verify_buf, device_only_ranges[1].offset)
+            .unwrap();
+        assert_eq!(verify_buf, &device_only_bytes[4096..4096 + 96 * 1024]);
+        assert_eq!(
+            opened.get("embed_tokens.weight").unwrap().1,
+            &shared_bytes[..4096]
+        );
 
         std::fs::remove_dir_all(&directory).unwrap();
     }

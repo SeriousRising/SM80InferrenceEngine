@@ -7,12 +7,13 @@
 use std::error::Error;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 use serde_json::Value;
 
 use crate::cuda::{Context, CublasLtTuning};
-use crate::execution_package::ExecutionPackage;
+use crate::execution_package::{ExecutionPackage, PackageError, ValidatedPackage};
 use crate::executor::generate::{
     BatchedGenerator, BatchedRequest, BatchedVerifyTiming, MtpPipelineFinish, PeerAccess,
     PendingVerify, PpPayloadMode, PpPeerRequest, PrefillAbsorb, PrefillStepInput, TwoRankGenerator,
@@ -24,10 +25,11 @@ use crate::executor::mtp::{
     draft_next_round_with_hook, forced_accept, forced_rows_of, should_stop_adaptive,
 };
 use crate::executor::{
-    DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorOptions, GdnKernels,
-    GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_LARGE_STEP_TOKENS, MAX_REQUESTS,
-    MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits, Request,
-    SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors_cached, pp_layer_ranges,
+    DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorError, ExecutorOptions,
+    GdnKernels, GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_LARGE_STEP_TOKENS,
+    MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits,
+    Request, SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors_cached,
+    open_host_tensors_from_manifest_cached, pp_layer_ranges,
 };
 use crate::host_tensors::{MappedFile, VerifiedHostCache};
 use crate::ple::PrefetchRequest;
@@ -767,21 +769,192 @@ fn require_sm80(context: &Context) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn load_rank<'ctx>(
+/// Gentle worker cap for background CPU pre-validation of `rank1` and `mtp`
+/// inline tensors so Rank 0's PLE verification and H2D upload keep the bulk of
+/// host cores while still finishing both packages well before Rank 0 completes.
+const PREVALIDATE_MAX_WORKERS: usize = 2;
+
+struct Prevalidator<'scope, 'files> {
+    rank1_open_err: Option<std::io::Error>,
+    rank1_rx: Option<mpsc::Receiver<Result<ValidatedPackage<'files>, PackageError>>>,
+    mtp_open_err: Option<std::io::Error>,
+    mtp_rx: Option<mpsc::Receiver<Result<ValidatedPackage<'files>, PackageError>>>,
+    cancel: Arc<AtomicBool>,
+    handle: Option<std::thread::ScopedJoinHandle<'scope, ()>>,
+}
+
+impl<'files> Prevalidator<'_, 'files> {
+    fn take_rank1(&mut self) -> Result<ValidatedPackage<'files>, Box<dyn Error>> {
+        if let Some(error) = self.rank1_open_err.take() {
+            return Err(error.into());
+        }
+        let rx = self
+            .rank1_rx
+            .take()
+            .ok_or("rank-1 package already consumed")?;
+        let validated = rx
+            .recv()
+            .map_err(|_| "rank-1 pre-validation worker exited unexpectedly")?
+            .map_err(ExecutorError::Package)?;
+        Ok(validated)
+    }
+
+    fn take_mtp(&mut self) -> Result<Option<ValidatedPackage<'files>>, Box<dyn Error>> {
+        if let Some(error) = self.mtp_open_err.take() {
+            return Err(error.into());
+        }
+        let Some(rx) = self.mtp_rx.take() else {
+            return Ok(None);
+        };
+        let validated = rx
+            .recv()
+            .map_err(|_| "MTP pre-validation worker exited unexpectedly")?
+            .map_err(ExecutorError::Package)?;
+        Ok(Some(validated))
+    }
+}
+
+impl Drop for Prevalidator<'_, '_> {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Maps `rank1_package` and optional `mtp_package` on the calling thread (holding
+/// any open errors until the caller explicitly consumes them, preserving exact
+/// `rank0 -> rank1 -> mtp` error precedence) and spawns one scoped background
+/// thread to parse and SHA-256 validate `rank1` then `mtp` with `max_workers`
+/// while `body` loads `rank0`.
+///
+/// The background thread is always cancelled and joined before returning.
+fn run_with_prevalidated_packages<T, F>(
+    rank1_package: &Path,
+    mtp_package: Option<&Path>,
+    max_workers: usize,
+    body: F,
+) -> Result<T, Box<dyn Error>>
+where
+    F: FnOnce(&mut Prevalidator<'_, '_>) -> Result<T, Box<dyn Error>>,
+{
+    let (mapped1, rank1_open_err) = match MappedFile::open(rank1_package) {
+        Ok(mapped) => (Some(mapped), None),
+        Err(error) => (None, Some(error)),
+    };
+    let (mapped_mtp, mtp_open_err) = match mtp_package {
+        Some(path) => match MappedFile::open(path) {
+            Ok(mapped) => (Some(mapped), None),
+            Err(error) => (None, Some(error)),
+        },
+        None => (None, None),
+    };
+
+    std::thread::scope(|scope| {
+        let rank1_bytes = mapped1.as_ref().map(MappedFile::bytes);
+        let mtp_bytes = mapped_mtp.as_ref().map(MappedFile::bytes);
+        let (rank1_tx, rank1_rx) = if rank1_bytes.is_some() {
+            let (tx, rx) = mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let (mtp_tx, mtp_rx) = if mtp_bytes.is_some() {
+            let (tx, rx) = mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let handle = if rank1_bytes.is_some() || mtp_bytes.is_some() {
+            Some(scope.spawn(move || {
+                if let (Some(bytes), Some(tx)) = (rank1_bytes, rank1_tx) {
+                    if cancel_bg.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let validated = match ExecutionPackage::parse(bytes) {
+                        Ok(pkg) => {
+                            let Some(res) =
+                                pkg.validate_with_max_workers_cancellable(max_workers, &cancel_bg)
+                            else {
+                                return;
+                            };
+                            res
+                        }
+                        Err(err) => Err(err),
+                    };
+                    let _ = tx.send(validated);
+                }
+                if let (Some(bytes), Some(tx)) = (mtp_bytes, mtp_tx) {
+                    if cancel_bg.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let validated = match ExecutionPackage::parse(bytes) {
+                        Ok(pkg) => {
+                            let Some(res) =
+                                pkg.validate_with_max_workers_cancellable(max_workers, &cancel_bg)
+                            else {
+                                return;
+                            };
+                            res
+                        }
+                        Err(err) => Err(err),
+                    };
+                    let _ = tx.send(validated);
+                }
+            }))
+        } else {
+            None
+        };
+        let mut prevalidator = Prevalidator {
+            rank1_open_err,
+            rank1_rx,
+            mtp_open_err,
+            mtp_rx,
+            cancel,
+            handle,
+        };
+        let result = body(&mut prevalidator);
+        prevalidator.cancel.store(true, Ordering::Release);
+        if let Some(handle) = prevalidator.handle.take() {
+            handle
+                .join()
+                .expect("package pre-validation worker panicked");
+        }
+        result
+    })
+}
+
+fn load_mapped_rank<'ctx>(
     context: &'ctx Context,
-    package: &Path,
+    mapped_bytes: &[u8],
     kernels: &Path,
     options: &ExecutorOptions,
     host_cache: &mut VerifiedHostCache,
 ) -> Result<Layer0Executor<'ctx>, Box<dyn Error>> {
-    let mapped = MappedFile::open(package)?;
-    let (options, _) = open_host_tensors_cached(mapped.bytes(), options, host_cache)?;
+    let (options, _) = open_host_tensors_cached(mapped_bytes, options, host_cache)?;
     let (executor, _) = Layer0Executor::load_with_options(
         context,
-        ExecutionPackage::parse(mapped.bytes())?,
+        ExecutionPackage::parse(mapped_bytes)?,
         kernels,
         &options,
     )?;
+    Ok(executor)
+}
+
+fn load_prevalidated_rank<'ctx>(
+    context: &'ctx Context,
+    package: ValidatedPackage<'_>,
+    kernels: &Path,
+    options: &ExecutorOptions,
+    host_cache: &mut VerifiedHostCache,
+) -> Result<Layer0Executor<'ctx>, Box<dyn Error>> {
+    let (options, _) =
+        open_host_tensors_from_manifest_cached(package.manifest(), options, host_cache)?;
+    let (executor, _) =
+        Layer0Executor::load_validated_with_options(context, package, kernels, &options)?;
     Ok(executor)
 }
 
@@ -837,66 +1010,42 @@ pub fn load_engine(
         fast_ple_stage: config.fast_ple_stage || config.options.fast_ple_stage,
         ..config.options.clone()
     };
-    let rank0 = load_rank(context0, rank0_package, kernels, &options0, &mut host_cache)?;
-    if !rank0.has_embedding() {
-        return Err("rank-0 package has no embed_tokens.weight".into());
-    }
-    eprintln!(
-        "loaded rank 0 (layers {}-{}) on device {}",
-        rank0_layers.0, rank0_layers.1, config.device0
-    );
-    // Propagate rank 0's loaded/tuned cuBLASLt plans in-memory to rank 1 (and then the merged
-    // table, including rank 1's `lm_head` plans, to the MTP drafter) so shared shapes are tuned
-    // at most once across all three executors and `--draft-head bf16` inherits `lm_head` plans.
-    let mut shared_cublaslt_tuning = rank0
-        .export_cublaslt_tuning()
-        .filter(|table| !table.entries.is_empty());
-    let context1: &'static Context = Box::leak(Box::new(Context::new(config.device1)?));
-    require_sm80(context1)?;
-    let options1 = ExecutorOptions {
-        final_head: true,
-        head_multi: config.mtp > 0,
-        head_margins: record_margins,
-        head_topk_check: config.check_topk,
-        layers: Some(rank1_layers),
-        cublaslt_tuning: if shared_cublaslt_tuning.is_some() {
-            None
-        } else {
-            config.options.cublaslt_tuning.clone()
-        },
-        cublaslt_seed_tuning: shared_cublaslt_tuning.clone(),
-        save_cublaslt_tuning: None,
-        fast_ple_stage: false,
-        ..config.options.clone()
-    };
-    let rank1 = load_rank(context1, rank1_package, kernels, &options1, &mut host_cache)?;
-    eprintln!(
-        "loaded rank 1 (layers {}-{}) on device {}",
-        rank1_layers.0, rank1_layers.1, config.device1
-    );
-    if let Some(table) = rank1.export_cublaslt_tuning()
-        && !table.entries.is_empty()
-    {
-        shared_cublaslt_tuning
-            .get_or_insert_with(CublasLtTuning::default)
-            .merge(table);
-    }
-    let shared_lm_head = if config.mtp > 0 && config.options.draft_head == DraftHead::Bf16 {
-        Some(
-            rank1
-                .shared_lm_head()
-                .ok_or("rank 1 has no lm_head to share with the drafter")?,
-        )
-    } else {
-        None
-    };
-    let drafter = match &config.mtp_package {
-        Some(package) => {
-            let mapped = MappedFile::open(package)?;
-            let options = ExecutorOptions {
-                mtp_head: true,
-                external_lm_head: true,
-                draft_vocab: draft_vocab.clone(),
+    let (rank0, rank1, drafter, shared_cublaslt_tuning) = run_with_prevalidated_packages(
+        rank1_package,
+        config.mtp_package.as_deref(),
+        PREVALIDATE_MAX_WORKERS,
+        |prevalidator| {
+            let mapped0 = MappedFile::open(rank0_package)?;
+            let rank0 = load_mapped_rank(
+                context0,
+                mapped0.bytes(),
+                kernels,
+                &options0,
+                &mut host_cache,
+            )?;
+            drop(mapped0);
+            if !rank0.has_embedding() {
+                return Err("rank-0 package has no embed_tokens.weight".into());
+            }
+            eprintln!(
+                "loaded rank 0 (layers {}-{}) on device {}",
+                rank0_layers.0, rank0_layers.1, config.device0
+            );
+            // Propagate rank 0's loaded/tuned cuBLASLt plans in-memory to rank 1 (and then the
+            // merged table, including rank 1's `lm_head` plans, to the MTP drafter) so shared
+            // shapes are tuned at most once across all three executors and `--draft-head bf16`
+            // inherits `lm_head` plans.
+            let mut shared_cublaslt_tuning = rank0
+                .export_cublaslt_tuning()
+                .filter(|table| !table.entries.is_empty());
+            let context1: &'static Context = Box::leak(Box::new(Context::new(config.device1)?));
+            require_sm80(context1)?;
+            let options1 = ExecutorOptions {
+                final_head: true,
+                head_multi: config.mtp > 0,
+                head_margins: record_margins,
+                head_topk_check: config.check_topk,
+                layers: Some(rank1_layers),
                 cublaslt_tuning: if shared_cublaslt_tuning.is_some() {
                     None
                 } else {
@@ -907,56 +1056,108 @@ pub fn load_engine(
                 fast_ple_stage: false,
                 ..config.options.clone()
             };
-            let (options, _) = open_host_tensors_cached(mapped.bytes(), &options, &mut host_cache)?;
-            let host = options
-                .host_tensors
-                .clone()
-                .ok_or("the MTP package needs its host tensors (--checkpoint-dir)")?;
-            let (mut executor, _) = Layer0Executor::load_with_options(
+            let validated_rank1 = prevalidator.take_rank1()?;
+            let rank1 = load_prevalidated_rank(
                 context1,
-                ExecutionPackage::parse(mapped.bytes())?,
+                validated_rank1,
                 kernels,
-                &options,
+                &options1,
+                &mut host_cache,
             )?;
-            if let Some(table) = executor.export_cublaslt_tuning()
+            eprintln!(
+                "loaded rank 1 (layers {}-{}) on device {}",
+                rank1_layers.0, rank1_layers.1, config.device1
+            );
+            if let Some(table) = rank1.export_cublaslt_tuning()
                 && !table.entries.is_empty()
             {
                 shared_cublaslt_tuning
                     .get_or_insert_with(CublasLtTuning::default)
                     .merge(table);
             }
-            match config.options.draft_head {
-                DraftHead::Bf16 => executor.install_shared_lm_head(
-                    shared_lm_head.ok_or("rank 1 has no lm_head to share with the drafter")?,
-                )?,
-                DraftHead::W8a16 => {
-                    let head = match &draft_vocab {
-                        Some(vocab) => rank1.quantized_lm_head_pruned(vocab)?,
-                        None => rank1.quantized_lm_head()?,
+            let shared_lm_head = if config.mtp > 0 && config.options.draft_head == DraftHead::Bf16 {
+                Some(
+                    rank1
+                        .shared_lm_head()
+                        .ok_or("rank 1 has no lm_head to share with the drafter")?,
+                )
+            } else {
+                None
+            };
+            let drafter = match prevalidator.take_mtp()? {
+                Some(validated_mtp) => {
+                    let options = ExecutorOptions {
+                        mtp_head: true,
+                        external_lm_head: true,
+                        draft_vocab: draft_vocab.clone(),
+                        cublaslt_tuning: if shared_cublaslt_tuning.is_some() {
+                            None
+                        } else {
+                            config.options.cublaslt_tuning.clone()
+                        },
+                        cublaslt_seed_tuning: shared_cublaslt_tuning.clone(),
+                        save_cublaslt_tuning: None,
+                        fast_ple_stage: false,
+                        ..config.options.clone()
                     };
-                    executor.install_quantized_lm_head(head)?;
+                    let (options, _) = open_host_tensors_from_manifest_cached(
+                        validated_mtp.manifest(),
+                        &options,
+                        &mut host_cache,
+                    )?;
+                    let host = options
+                        .host_tensors
+                        .clone()
+                        .ok_or("the MTP package needs its host tensors (--checkpoint-dir)")?;
+                    let (mut executor, _) = Layer0Executor::load_validated_with_options(
+                        context1,
+                        validated_mtp,
+                        kernels,
+                        &options,
+                    )?;
+                    if let Some(table) = executor.export_cublaslt_tuning()
+                        && !table.entries.is_empty()
+                    {
+                        shared_cublaslt_tuning
+                            .get_or_insert_with(CublasLtTuning::default)
+                            .merge(table);
+                    }
+                    match config.options.draft_head {
+                        DraftHead::Bf16 => executor.install_shared_lm_head(
+                            shared_lm_head
+                                .ok_or("rank 1 has no lm_head to share with the drafter")?,
+                        )?,
+                        DraftHead::W8a16 => {
+                            let head = match &draft_vocab {
+                                Some(vocab) => rank1.quantized_lm_head_pruned(vocab)?,
+                                None => rank1.quantized_lm_head()?,
+                            };
+                            executor.install_quantized_lm_head(head)?;
+                        }
+                    }
+                    eprintln!(
+                        "loaded MTP drafter on device {} with {} lm_head{}",
+                        config.device1,
+                        config.options.draft_head.as_str(),
+                        draft_vocab.as_ref().map_or_else(String::new, |vocab| {
+                            format!(" pruned to {} ids ({} rows)", vocab.file_len(), vocab.len())
+                        })
+                    );
+                    let mut drafter = MtpDrafter::new(executor, host)?;
+                    if let Some(adaptive) = config.adaptive_mtp_config() {
+                        drafter.set_adaptive_mtp(Some(adaptive))?;
+                        eprintln!(
+                            "adaptive MTP: on (threshold {:.3}, min drafts {}, max drafts {})",
+                            adaptive.threshold, adaptive.min_drafts, config.mtp
+                        );
+                    }
+                    Some(drafter)
                 }
-            }
-            eprintln!(
-                "loaded MTP drafter on device {} with {} lm_head{}",
-                config.device1,
-                config.options.draft_head.as_str(),
-                draft_vocab.as_ref().map_or_else(String::new, |vocab| {
-                    format!(" pruned to {} ids ({} rows)", vocab.file_len(), vocab.len())
-                })
-            );
-            let mut drafter = MtpDrafter::new(executor, host)?;
-            if let Some(adaptive) = config.adaptive_mtp_config() {
-                drafter.set_adaptive_mtp(Some(adaptive))?;
-                eprintln!(
-                    "adaptive MTP: on (threshold {:.3}, min drafts {}, max drafts {})",
-                    adaptive.threshold, adaptive.min_drafts, config.mtp
-                );
-            }
-            Some(drafter)
-        }
-        None => None,
-    };
+                None => None,
+            };
+            Ok((rank0, rank1, drafter, shared_cublaslt_tuning))
+        },
+    )?;
     if let Some(save_path) = config.options.save_cublaslt_tuning.as_deref() {
         let empty = CublasLtTuning::default();
         let merged = shared_cublaslt_tuning.as_ref().unwrap_or(&empty);
@@ -12685,5 +12886,255 @@ mod tests {
             ),
             "adaptive log must include mean drafted length: {on}"
         );
+    }
+
+    fn build_prevalidate_test_package(tensors: &[(&str, Vec<u8>, Option<[u8; 32]>)]) -> Vec<u8> {
+        use crate::execution_package::{FORMAT_VERSION, Sha256, TENSOR_ALIGNMENT, sha256};
+
+        let zero_hash = "0".repeat(64);
+        let align = TENSOR_ALIGNMENT as usize;
+        let data_offset = 16 * 1024usize;
+        let mut records = Vec::with_capacity(tensors.len());
+        let mut cursor = data_offset;
+        for (name, bytes, override_digest) in tensors {
+            let digest = match override_digest {
+                Some(raw) => Sha256::from_bytes(*raw),
+                None => sha256(bytes),
+            };
+            let hex: String = digest
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            records.push((*name, cursor, bytes.len(), hex));
+            cursor += bytes.len().div_ceil(align) * align;
+        }
+        let total_bytes = cursor;
+
+        let mut manifest = String::new();
+        manifest.push_str(FORMAT_VERSION);
+        manifest.push('\n');
+        manifest.push_str("model synthetic-prevalidate\n");
+        manifest.push_str(&format!("config_sha256 {zero_hash}\n"));
+        manifest.push_str(&format!("checkpoint shard-0.safetensors {zero_hash}\n"));
+        manifest.push_str(&format!("kernel test_kernel sm80 {zero_hash}\n"));
+        manifest.push_str("exporter test-exporter rev1\n");
+        manifest.push_str("shape gdn_decode 0 1 16 4\n");
+        manifest.push_str(&format!("alignment {TENSOR_ALIGNMENT}\n"));
+        manifest.push_str(&format!("file_bytes {total_bytes}\n"));
+        manifest.push_str("state gdn_conv f32 2,2 row-major\n");
+        manifest.push_str("state gdn_recurrent f32 2,2 row-major\n");
+        manifest.push_str("state hc_streams bf16 2,2 row-major\n");
+        manifest.push_str("state position i32 2 row-major\n");
+        manifest.push_str("tolerance layer_output 0.01 0.01\n");
+        manifest.push_str("tolerance gdn_recurrent 0.01 0.01\n");
+        manifest.push_str("tolerance gdn_conv 0.01 0.01\n");
+        manifest.push_str("tolerance hc_pending 0.01 0.01\n");
+        manifest.push_str("tolerance logits 0.01 0.01\n");
+        manifest.push_str(&format!("tensor_count {}\n", tensors.len()));
+        for (name, offset, len, hex) in &records {
+            manifest.push_str(&format!(
+                "tensor {name} u8 {len} row-major {offset} {len} {hex}\n"
+            ));
+        }
+        for (name, _, _, _) in &records {
+            manifest.push_str(&format!("provenance {name} copy {name}\n"));
+        }
+        manifest.push_str("end\n");
+        assert!(manifest.len() <= data_offset);
+
+        let mut package = manifest.into_bytes();
+        package.resize(total_bytes, 0);
+        for ((_, bytes, _), (_, offset, _, _)) in tensors.iter().zip(&records) {
+            package[*offset..*offset + bytes.len()].copy_from_slice(bytes);
+        }
+        package
+    }
+
+    #[test]
+    fn concurrent_prevalidation_succeeds_and_preserves_error_precedence() {
+        let dir =
+            std::env::temp_dir().join(format!("sm80-serve-prevalidate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rank1_bytes: Vec<u8> = (0usize..4096).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+        let mtp_bytes: Vec<u8> = (0usize..8192)
+            .map(|i| ((i * 13 + 5) & 0xff) as u8)
+            .collect();
+        let rank1_valid_path = dir.join("rank1.valid.qep");
+        let rank1_corrupt_path = dir.join("rank1.corrupt.qep");
+        let mtp_valid_path = dir.join("mtp.valid.qep");
+        let mtp_corrupt_path = dir.join("mtp.corrupt.qep");
+        let missing_path = dir.join("does-not-exist.qep");
+
+        std::fs::write(
+            &rank1_valid_path,
+            build_prevalidate_test_package(&[("rank1.weight", rank1_bytes.clone(), None)]),
+        )
+        .unwrap();
+        std::fs::write(
+            &rank1_corrupt_path,
+            build_prevalidate_test_package(&[(
+                "rank1.corrupt_weight",
+                rank1_bytes.clone(),
+                Some([0xaa; 32]),
+            )]),
+        )
+        .unwrap();
+        std::fs::write(
+            &mtp_valid_path,
+            build_prevalidate_test_package(&[("mtp.weight", mtp_bytes.clone(), None)]),
+        )
+        .unwrap();
+        std::fs::write(
+            &mtp_corrupt_path,
+            build_prevalidate_test_package(&[(
+                "mtp.corrupt_weight",
+                mtp_bytes.clone(),
+                Some([0xbb; 32]),
+            )]),
+        )
+        .unwrap();
+
+        // Case 1: valid rank1 + valid mtp both pre-validate cleanly.
+        let (r1_payload, mtp_payload) = run_with_prevalidated_packages(
+            &rank1_valid_path,
+            Some(&mtp_valid_path),
+            PREVALIDATE_MAX_WORKERS,
+            |prevalidator| {
+                let r1 = prevalidator.take_rank1()?;
+                let r1_data = r1.tensor("rank1.weight").unwrap().1.to_vec();
+                let mtp = prevalidator.take_mtp()?.expect("mtp package expected");
+                let mtp_data = mtp.tensor("mtp.weight").unwrap().1.to_vec();
+                Ok((r1_data, mtp_data))
+            },
+        )
+        .unwrap();
+        assert_eq!(r1_payload, rank1_bytes);
+        assert_eq!(mtp_payload, mtp_bytes);
+
+        // Case 2: valid rank1 with no mtp returns Ok(None) for take_mtp.
+        let no_mtp = run_with_prevalidated_packages(
+            &rank1_valid_path,
+            None,
+            PREVALIDATE_MAX_WORKERS,
+            |prevalidator| {
+                let r1 = prevalidator.take_rank1()?;
+                assert_eq!(r1.tensor("rank1.weight").unwrap().1, rank1_bytes.as_slice());
+                assert!(prevalidator.take_mtp()?.is_none());
+                Ok(())
+            },
+        );
+        assert!(no_mtp.is_ok());
+
+        // Case 3: rank0 error takes precedence over rank1/mtp open or hash errors.
+        for (r1_path, mtp_path) in [
+            (&missing_path, Some(missing_path.as_path())),
+            (&rank1_corrupt_path, Some(mtp_corrupt_path.as_path())),
+        ] {
+            let err = run_with_prevalidated_packages(
+                r1_path,
+                mtp_path,
+                PREVALIDATE_MAX_WORKERS,
+                |_prevalidator| -> Result<(), Box<dyn Error>> {
+                    Err("rank0 load failed first".into())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), "rank0 load failed first");
+        }
+
+        // Case 4: rank1 error (open or hash mismatch) takes precedence over mtp error.
+        let r1_hash_err = run_with_prevalidated_packages(
+            &rank1_corrupt_path,
+            Some(&missing_path),
+            PREVALIDATE_MAX_WORKERS,
+            |prevalidator| {
+                let _ = prevalidator.take_rank1()?;
+                let _ = prevalidator.take_mtp()?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            r1_hash_err
+                .downcast_ref::<ExecutorError>()
+                .is_some_and(|e| matches!(e, ExecutorError::Package(_)))
+                && r1_hash_err.to_string().contains("rank1.corrupt_weight"),
+            "expected rank1 ExecutorError::Package(HashMismatch) to beat mtp error, got {r1_hash_err}"
+        );
+
+        let r1_open_err = run_with_prevalidated_packages(
+            &missing_path,
+            Some(&mtp_corrupt_path),
+            PREVALIDATE_MAX_WORKERS,
+            |prevalidator| {
+                let _ = prevalidator.take_rank1()?;
+                let _ = prevalidator.take_mtp()?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            r1_open_err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound),
+            "expected rank1 NotFound IO error, got {r1_open_err}"
+        );
+
+        // Case 5: mtp error (hash mismatch and open failure) propagates cleanly after valid rank1.
+        let mtp_hash_err = run_with_prevalidated_packages(
+            &rank1_valid_path,
+            Some(&mtp_corrupt_path),
+            PREVALIDATE_MAX_WORKERS,
+            |prevalidator| {
+                let _ = prevalidator.take_rank1()?;
+                let _ = prevalidator.take_mtp()?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            mtp_hash_err
+                .downcast_ref::<ExecutorError>()
+                .is_some_and(|e| matches!(e, ExecutorError::Package(_)))
+                && mtp_hash_err.to_string().contains("mtp.corrupt_weight"),
+            "expected mtp ExecutorError::Package(HashMismatch), got {mtp_hash_err}"
+        );
+
+        let mtp_open_err = run_with_prevalidated_packages(
+            &rank1_valid_path,
+            Some(&missing_path),
+            PREVALIDATE_MAX_WORKERS,
+            |prevalidator| {
+                let _ = prevalidator.take_rank1()?;
+                let _ = prevalidator.take_mtp()?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            mtp_open_err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound),
+            "expected mtp NotFound IO error, got {mtp_open_err}"
+        );
+
+        // Case 6: panic inside `body` unwinds cleanly through `Prevalidator::drop`
+        // (cancelling and joining the background thread without double-panic).
+        let panicked = std::panic::catch_unwind(|| {
+            let _ = run_with_prevalidated_packages(
+                &rank1_valid_path,
+                Some(&mtp_valid_path),
+                PREVALIDATE_MAX_WORKERS,
+                |_prevalidator| -> Result<(), Box<dyn Error>> {
+                    panic!("simulated rank0 panic");
+                },
+            );
+        });
+        assert!(panicked.is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
