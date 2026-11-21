@@ -8,11 +8,14 @@ use std::ffi::c_void;
 use std::fmt;
 use std::fs::File;
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
 
 use crate::execution_package::{
-    DeviceTensorDescriptor, HostTensorDescriptor, PackageError, sha256,
+    DeviceTensorDescriptor, HostTensorDescriptor, PackageError, Sha256, sha256,
 };
 
 #[derive(Debug)]
@@ -193,6 +196,71 @@ pub struct HostTensorRef {
     end: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FileIdentity {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileIdentity {
+    fn from_open_file(path: &Path, file: &File) -> std::io::Result<Self> {
+        let metadata = file.metadata()?;
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        Ok(Self {
+            path: canonical,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+        })
+    }
+}
+
+type CacheKey = (FileIdentity, u64, u64);
+
+/// Process-local cache of SHA-256 digests already verified against immutable
+/// checkpoint files during startup (e.g. `rank0` -> `rank1` -> `drafter`).
+///
+/// Keys capture canonical path, file length, modification time, and (on Unix)
+/// `(dev, ino)` from the open file descriptor so replaced or modified files
+/// miss and are re-hashed. Cached digests are still compared against each
+/// package's expected `sha256`, preserving exact `HashMismatch` rejection.
+#[derive(Clone, Debug, Default)]
+pub struct VerifiedHostCache {
+    entries: HashMap<CacheKey, Sha256>,
+    hits: usize,
+    misses: usize,
+}
+
+impl VerifiedHostCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn hits(&self) -> usize {
+        self.hits
+    }
+
+    pub fn misses(&self) -> usize {
+        self.misses
+    }
+}
+
 pub struct HostTensors {
     mappings: Vec<Mapping>,
     files: Vec<File>,
@@ -226,6 +294,20 @@ impl HostTensors {
         descriptors: &[HostTensorDescriptor],
         device_descriptors: &[DeviceTensorDescriptor],
         directory: &Path,
+    ) -> Result<Self, HostTensorError> {
+        Self::open_with_device_cached(descriptors, device_descriptors, directory, None)
+    }
+
+    /// Same as [`Self::open_with_device`], reusing SHA-256 digests already verified for
+    /// identical `(FileIdentity, offset, byte_length)` ranges in `cache` when supplied.
+    /// Every unique range is still SHA-256 verified against disk bytes at least once per
+    /// startup, and cached digests are still checked against each descriptor's expected
+    /// `sha256` with global lexicographic `.min()` mismatch precedence.
+    pub fn open_with_device_cached(
+        descriptors: &[HostTensorDescriptor],
+        device_descriptors: &[DeviceTensorDescriptor],
+        directory: &Path,
+        mut cache: Option<&mut VerifiedHostCache>,
     ) -> Result<Self, HostTensorError> {
         let mut files: Vec<String> = Vec::new();
         let mut file_index = |file: &str| match files.iter().position(|known| known == file) {
@@ -280,60 +362,135 @@ impl HostTensors {
                 }
             }
         }
-        for mapping in &mappings {
-            mapping.advise(MADV_SEQUENTIAL);
-        }
+        let identities = if cache.is_some() {
+            let mut ids = Vec::with_capacity(files.len());
+            for (path, source) in paths.iter().zip(&sources) {
+                let id = FileIdentity::from_open_file(path, source).map_err(|source| {
+                    HostTensorError::Io {
+                        path: path.clone(),
+                        source,
+                    }
+                })?;
+                ids.push(id);
+            }
+            Some(ids)
+        } else {
+            None
+        };
+        let mut cached_mismatch: Option<String> = None;
         let mut work = Vec::new();
+        let mut uncached_files = std::collections::HashSet::new();
         for (descriptor, index) in tensors.values() {
+            let key = identities.as_ref().map(|ids| {
+                (
+                    ids[*index].clone(),
+                    descriptor.offset,
+                    descriptor.byte_length,
+                )
+            });
+            if let (Some(cache_ref), Some(cache_key)) = (cache.as_deref_mut(), key.as_ref()) {
+                if let Some(&cached_digest) = cache_ref.entries.get(cache_key) {
+                    cache_ref.hits += 1;
+                    if cached_digest != descriptor.sha256 {
+                        match &mut cached_mismatch {
+                            None => cached_mismatch = Some(descriptor.name.clone()),
+                            Some(prev) if descriptor.name < *prev => {
+                                *prev = descriptor.name.clone();
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    continue;
+                }
+                cache_ref.misses += 1;
+            }
             let start = descriptor.offset as usize;
             let end = start + descriptor.byte_length as usize;
+            uncached_files.insert(*index);
             work.push((
                 descriptor.name.as_str(),
                 &mappings[*index].bytes()[start..end],
                 &descriptor.sha256,
+                key,
             ));
         }
-        // Schedule largest host tensors first (LPT) so a large table such as
-        // embed_tokens starts immediately instead of creating a straggler tail.
-        work.sort_by(|left, right| {
-            right
-                .1
-                .len()
-                .cmp(&left.1.len())
-                .then_with(|| left.0.cmp(right.0))
-        });
-        let next = AtomicUsize::new(0);
-        let workers = std::thread::available_parallelism()
-            .map_or(4, usize::from)
-            .min(work.len().max(1));
-        let mismatch = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    let next = &next;
-                    let work = &work;
-                    scope.spawn(move || {
-                        let mut earliest: Option<&str> = None;
-                        while let Some((name, bytes, expected)) =
-                            work.get(next.fetch_add(1, Ordering::Relaxed))
-                        {
-                            if earliest.is_some_and(|prev| *name >= prev) {
-                                continue;
+        for &index in &uncached_files {
+            mappings[index].advise(MADV_SEQUENTIAL);
+        }
+        let (uncached_mismatch, verified_entries) = if work.is_empty() {
+            (None, Vec::new())
+        } else {
+            // Schedule largest host tensors first (LPT) so a large table such as
+            // embed_tokens starts immediately instead of creating a straggler tail.
+            work.sort_by(|left, right| {
+                right
+                    .1
+                    .len()
+                    .cmp(&left.1.len())
+                    .then_with(|| left.0.cmp(right.0))
+            });
+            let next = AtomicUsize::new(0);
+            let workers = std::thread::available_parallelism()
+                .map_or(4, usize::from)
+                .min(work.len().max(1));
+            let seed_mismatch = cached_mismatch.as_deref();
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        let next = &next;
+                        let work = &work;
+                        scope.spawn(move || {
+                            let mut bound: Option<&str> = seed_mismatch;
+                            let mut found: Option<&str> = None;
+                            let mut verified: Vec<(CacheKey, Sha256)> = Vec::new();
+                            while let Some((name, bytes, expected, key)) =
+                                work.get(next.fetch_add(1, Ordering::Relaxed))
+                            {
+                                if bound.is_some_and(|prev| *name >= prev) {
+                                    continue;
+                                }
+                                let actual = sha256(bytes);
+                                if actual != **expected {
+                                    bound = Some(*name);
+                                    found = Some(*name);
+                                } else if let Some(cache_key) = key.as_ref() {
+                                    verified.push((cache_key.clone(), actual));
+                                }
                             }
-                            if sha256(bytes) != **expected {
-                                earliest = Some(*name);
-                            }
-                        }
-                        earliest.map(str::to_owned)
+                            (found.map(str::to_owned), verified)
+                        })
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .filter_map(|handle| handle.join().expect("hash worker panicked"))
-                .min()
-        });
+                    .collect();
+                let mut earliest: Option<String> = None;
+                let mut all_verified = Vec::new();
+                for handle in handles {
+                    let (worker_mismatch, worker_verified) =
+                        handle.join().expect("hash worker panicked");
+                    if let Some(name) = worker_mismatch {
+                        match &mut earliest {
+                            None => earliest = Some(name),
+                            Some(prev) if name < *prev => *prev = name,
+                            Some(_) => {}
+                        }
+                    }
+                    all_verified.extend(worker_verified);
+                }
+                (earliest, all_verified)
+            })
+        };
+        let mismatch = match (cached_mismatch, uncached_mismatch) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         if let Some(name) = mismatch {
             return Err(HostTensorError::Package(PackageError::HashMismatch(name)));
+        }
+        if let Some(cache_ref) = cache {
+            for (key, digest) in verified_entries {
+                cache_ref.entries.insert(key, digest);
+            }
         }
         // After the sequential hash pass, files holding host tensors (the
         // PLE shards, the embedding shard) are read by scattered row
@@ -527,6 +684,194 @@ mod tests {
                     if name == "a_ple_05"
             ));
         }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn verified_host_cache_reuses_digests_on_unchanged_files() {
+        let directory =
+            std::env::temp_dir().join(format!("sm80-host-cache-hit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let data: Vec<u8> = (0..=255).cycle().take(16 * 1024).collect();
+        std::fs::write(directory.join("embed.bin"), &data).unwrap();
+        let descriptors = vec![
+            descriptor("embed_tokens.weight", "embed.bin", 0, &data[..8192]),
+            descriptor("ple.shard_0", "embed.bin", 8192, &data[8192..16384]),
+        ];
+
+        let mut cache = VerifiedHostCache::new();
+        assert!(cache.is_empty());
+        let first =
+            HostTensors::open_with_device_cached(&descriptors, &[], &directory, Some(&mut cache))
+                .unwrap();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.misses(), 2);
+        assert_eq!(cache.hits(), 0);
+        assert_eq!(first.get("embed_tokens.weight").unwrap().1, &data[..8192]);
+
+        // Second open with the same unchanged file hits cache for both descriptors.
+        let second =
+            HostTensors::open_with_device_cached(&descriptors, &[], &directory, Some(&mut cache))
+                .unwrap();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.misses(), 2);
+        assert_eq!(cache.hits(), 2);
+        assert_eq!(second.get("embed_tokens.weight").unwrap().1, &data[..8192]);
+        assert_eq!(second.get("ple.shard_0").unwrap().1, &data[8192..16384]);
+
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn verified_host_cache_rejects_corrupt_expected_hash_with_global_min_order() {
+        let directory =
+            std::env::temp_dir().join(format!("sm80-host-cache-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let data: Vec<u8> = (0..=255).cycle().take(16 * 1024).collect();
+        std::fs::write(directory.join("weights.bin"), &data).unwrap();
+
+        let cached_a = descriptor("b_cached_mid", "weights.bin", 0, &data[..4096]);
+        let cached_b = descriptor("z_cached_late", "weights.bin", 4096, &data[4096..8192]);
+        let mut cache = VerifiedHostCache::new();
+        HostTensors::open_with_device_cached(
+            &[cached_a.clone(), cached_b.clone()],
+            &[],
+            &directory,
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(cache.len(), 2);
+
+        // Case 1: cached range with wrong expected sha256 is still rejected on cache hit.
+        let mut bad_cached = cached_a.clone();
+        bad_cached.sha256 = Sha256::from_bytes([0xaa; 32]);
+        let hits_before = cache.hits();
+        assert!(matches!(
+            HostTensors::open_with_device_cached(
+                &[bad_cached.clone(), cached_b.clone()],
+                &[],
+                &directory,
+                Some(&mut cache),
+            ),
+            Err(HostTensorError::Package(PackageError::HashMismatch(name)))
+                if name == "b_cached_mid"
+        ));
+        assert_eq!(cache.hits(), hits_before + 2);
+
+        // Case 2: uncached earlier mismatch ("a_uncached_early") beats cached mismatch ("b_cached_mid").
+        let mut bad_uncached_early =
+            descriptor("a_uncached_early", "weights.bin", 8192, &data[8192..12288]);
+        bad_uncached_early.sha256 = Sha256::from_bytes([0xbb; 32]);
+        let mut bad_uncached_late =
+            descriptor("m_uncached_late", "weights.bin", 12288, &data[12288..16384]);
+        bad_uncached_late.sha256 = Sha256::from_bytes([0xcc; 32]);
+        for _ in 0..8 {
+            assert!(matches!(
+                HostTensors::open_with_device_cached(
+                    &[
+                        bad_cached.clone(),
+                        bad_uncached_early.clone(),
+                        bad_uncached_late.clone(),
+                    ],
+                    &[],
+                    &directory,
+                    Some(&mut cache),
+                ),
+                Err(HostTensorError::Package(PackageError::HashMismatch(name)))
+                    if name == "a_uncached_early"
+            ));
+        }
+
+        // Case 3: cached mismatch ("b_cached_mid") beats uncached later mismatch ("m_uncached_late").
+        for _ in 0..8 {
+            assert!(matches!(
+                HostTensors::open_with_device_cached(
+                    &[bad_cached.clone(), bad_uncached_late.clone()],
+                    &[],
+                    &directory,
+                    Some(&mut cache),
+                ),
+                Err(HostTensorError::Package(PackageError::HashMismatch(name)))
+                    if name == "b_cached_mid"
+            ));
+        }
+
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn verified_host_cache_invalidates_when_file_replaced_or_resized() {
+        let directory =
+            std::env::temp_dir().join(format!("sm80-host-cache-inval-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let file_path = directory.join("embed.bin");
+        let original: Vec<u8> = (0..=255).cycle().take(4096).collect();
+        std::fs::write(&file_path, &original).unwrap();
+        let desc = descriptor("embed_tokens.weight", "embed.bin", 0, &original);
+
+        let mut cache = VerifiedHostCache::new();
+        HostTensors::open_with_device_cached(&[desc.clone()], &[], &directory, Some(&mut cache))
+            .unwrap();
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 0);
+
+        // Atomically replace the file with corrupted bytes of the same length (new inode).
+        let tmp_path = directory.join("embed.bin.tmp");
+        let mut corrupted = original.clone();
+        corrupted[123] ^= 0xff;
+        std::fs::write(&tmp_path, &corrupted).unwrap();
+        std::fs::rename(&tmp_path, &file_path).unwrap();
+
+        assert!(matches!(
+            HostTensors::open_with_device_cached(
+                &[desc.clone()],
+                &[],
+                &directory,
+                Some(&mut cache)
+            ),
+            Err(HostTensorError::Package(PackageError::HashMismatch(name)))
+                if name == "embed_tokens.weight"
+        ));
+        assert_eq!(
+            cache.misses(),
+            2,
+            "replaced file must miss cache and re-hash"
+        );
+        assert_eq!(cache.hits(), 0);
+
+        // Resizing the file in place with corrupted initial bytes also misses and detects corruption.
+        let mut extended = corrupted;
+        extended.extend_from_slice(&[0x55; 64]);
+        std::fs::write(&file_path, &extended).unwrap();
+        assert!(matches!(
+            HostTensors::open_with_device_cached(
+                &[desc.clone()],
+                &[],
+                &directory,
+                Some(&mut cache)
+            ),
+            Err(HostTensorError::Package(PackageError::HashMismatch(name)))
+                if name == "embed_tokens.weight"
+        ));
+        assert_eq!(cache.misses(), 3, "resized file must miss cache");
+
+        // Updating expected descriptor to match the new file succeeds and caches the new identity.
+        let updated_desc = descriptor("embed_tokens.weight", "embed.bin", 0, &extended[..4096]);
+        HostTensors::open_with_device_cached(
+            &[updated_desc.clone()],
+            &[],
+            &directory,
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(cache.misses(), 4);
+        HostTensors::open_with_device_cached(&[updated_desc], &[], &directory, Some(&mut cache))
+            .unwrap();
+        assert_eq!(cache.hits(), 1);
+
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

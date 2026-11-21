@@ -329,6 +329,39 @@ fn thinking_budget(
     Ok(Some(ThinkingBudget { tokens, close }))
 }
 
+/// Starts both persistent tokenizer helpers concurrently with `load_engine`
+/// on the calling worker thread (CUDA contexts are thread-affine and must stay
+/// on the worker thread). Always joins both spawned threads before returning
+/// any error so no helper child process or container leaks on failure.
+fn load_parallel_startup<E, T, FE, FT1, FT2>(
+    load_engine_fn: FE,
+    start_tokenizer: FT1,
+    start_detok: FT2,
+) -> Result<(E, T, T), String>
+where
+    FE: FnOnce() -> Result<E, String>,
+    T: Send,
+    FT1: FnOnce() -> Result<T, String> + Send,
+    FT2: FnOnce() -> Result<T, String> + Send,
+{
+    let (loaded, tokenizer_res, detok_res) = std::thread::scope(|scope| {
+        let tok_handle = scope.spawn(start_tokenizer);
+        let detok_handle = scope.spawn(start_detok);
+        let loaded = load_engine_fn();
+        let tokenizer_res = tok_handle
+            .join()
+            .unwrap_or_else(|_| Err("tokenizer startup thread panicked".to_owned()));
+        let detok_res = detok_handle
+            .join()
+            .unwrap_or_else(|_| Err("detokenizer startup thread panicked".to_owned()));
+        (loaded, tokenizer_res, detok_res)
+    });
+    let tokenizer = tokenizer_res?;
+    let detok_tokenizer = detok_res?;
+    let loaded = loaded?;
+    Ok((loaded, tokenizer, detok_tokenizer))
+}
+
 async fn run() -> Result<(), Box<dyn Error>> {
     let Some(arguments) = arguments_from(std::env::args().skip(1))
         .map_err(|message| format!("{message}\nuse --help for usage"))?
@@ -514,17 +547,21 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let pipeline_decode = arguments.pipeline_decode;
         (
             spawn_worker_batched_with_fast_ipc(arguments.serve.fast_tokenizer_ipc, move || {
-                // Load both helpers before the engine so bad commands fail fast.
-                // Each helper moves to its serving thread after startup.
-                let mut tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
-                let detok_tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
+                // Validate tokenizer config before spawning helpers or loading the engine
+                // so invalid `--tokenizer-command` config fails fast immediately.
+                let tok_cmd = config.tokenizer_command()?;
+                let tok_cmd_detok = tok_cmd.clone();
+                let (loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
+                    || load_engine(&config, false).map_err(|error| describe(&*error)),
+                    move || PersistentTokenizer::new(tok_cmd),
+                    move || PersistentTokenizer::new(tok_cmd_detok),
+                )?;
                 // Only the flag asks the helper for ids.
                 let header = config
                     .tool_call_header_newline
                     .then(|| header_ids(&mut tokenizer))
                     .flatten();
                 let budget = thinking_budget(config.thinking_budget, &mut tokenizer)?;
-                let loaded = load_engine(&config, false).map_err(|error| describe(&*error))?;
                 let engine = native_batched_engine(
                     loaded,
                     &config,
@@ -552,11 +589,16 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let config = arguments.engine.clone();
         (
             spawn_worker(eos, move || {
-                // Load both helpers before the engine so bad commands fail fast.
+                // Validate tokenizer config before spawning helpers or loading the engine
+                // so invalid `--tokenizer-command` config fails fast immediately.
                 // Serial prompt encoding remains on the engine thread.
-                let tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
-                let detok_tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
-                let loaded = load_engine(&config, false).map_err(|error| describe(&*error))?;
+                let tok_cmd = config.tokenizer_command()?;
+                let tok_cmd_detok = tok_cmd.clone();
+                let (loaded, tokenizer, detok_tokenizer) = load_parallel_startup(
+                    || load_engine(&config, false).map_err(|error| describe(&*error)),
+                    move || PersistentTokenizer::new(tok_cmd),
+                    move || PersistentTokenizer::new(tok_cmd_detok),
+                )?;
                 Ok((
                     Box::new(NativeEngine::new(loaded, &config))
                         as Box<dyn sm80_runtime::serve::Engine>,
@@ -1243,5 +1285,88 @@ mod tests {
             .unwrap();
         assert!(enabled.engine.fast_ple_stage);
         assert!(enabled.engine.options.fast_ple_stage);
+    }
+
+    #[test]
+    fn load_parallel_startup_runs_engine_and_both_tokenizers_concurrently() {
+        use std::sync::{Arc, Barrier};
+
+        let barrier = Arc::new(Barrier::new(3));
+        let b_tok = Arc::clone(&barrier);
+        let b_detok = Arc::clone(&barrier);
+        let (engine, tok, detok) = super::load_parallel_startup(
+            || {
+                // If any of the three ran serially, this 3-party barrier would deadlock.
+                barrier.wait();
+                Ok::<_, String>("engine-ok")
+            },
+            move || {
+                b_tok.wait();
+                Ok::<_, String>("tok-ok")
+            },
+            move || {
+                b_detok.wait();
+                Ok::<_, String>("detok-ok")
+            },
+        )
+        .unwrap();
+        assert_eq!((engine, tok, detok), ("engine-ok", "tok-ok", "detok-ok"));
+    }
+
+    #[test]
+    fn load_parallel_startup_propagates_errors_and_drops_helpers_cleanly() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TrackedHelper(Arc<AtomicUsize>);
+        impl Drop for TrackedHelper {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // Case 1: engine load fails -> both tokenizer helpers are joined and dropped cleanly.
+        let drops = Arc::new(AtomicUsize::new(0));
+        let d1 = Arc::clone(&drops);
+        let d2 = Arc::clone(&drops);
+        let err = super::load_parallel_startup(
+            || Err::<(), String>("engine load failed".to_owned()),
+            move || Ok(TrackedHelper(d1)),
+            move || Ok(TrackedHelper(d2)),
+        )
+        .err()
+        .expect("engine failure must propagate");
+        assert_eq!(err, "engine load failed");
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            2,
+            "both spawned helpers must be joined and dropped when engine load fails"
+        );
+
+        // Case 2: prompt tokenizer fails -> detok helper is still joined and dropped cleanly.
+        let drops = Arc::new(AtomicUsize::new(0));
+        let d2 = Arc::clone(&drops);
+        let err = super::load_parallel_startup(
+            || Ok::<_, String>("engine-ok"),
+            || Err::<TrackedHelper, String>("tokenizer spawn failed".to_owned()),
+            move || Ok(TrackedHelper(d2)),
+        )
+        .err()
+        .expect("tokenizer failure must propagate");
+        assert_eq!(err, "tokenizer spawn failed");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // Case 3: detok tokenizer fails -> prompt helper is still joined and dropped cleanly.
+        let drops = Arc::new(AtomicUsize::new(0));
+        let d1 = Arc::clone(&drops);
+        let err = super::load_parallel_startup(
+            || Ok::<_, String>("engine-ok"),
+            move || Ok(TrackedHelper(d1)),
+            || Err::<TrackedHelper, String>("detok spawn failed".to_owned()),
+        )
+        .err()
+        .expect("detok failure must propagate");
+        assert_eq!(err, "detok spawn failed");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }
