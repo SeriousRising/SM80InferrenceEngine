@@ -1,10 +1,13 @@
 # Next steps
 
-## November 21 Inkling-2-Mini Native SM80 Bring-Up (Waves 1–3 complete on `main` `afc1bd9`; Wave 4 `I10` gated on VM131 GPU window)
+## November 21 Inkling-2-Mini Native SM80 Bring-Up (Waves 1–4 complete; VM131 GPU Gate Passed)
 
-Master plan: `.local/plans/inkling2-mini-plan.md` (NotionREA `--key inkling2-mini-plan`). All nine CPU/mock-CUDA and AOT-`sm_80` implementation units (`I1`–`I9`) are merged onto `main` (`afc1bd9`) and pass full-repo verification (`cargo fmt --check`, `cargo test --offline` 831 passed / 0 failed / 21 ignored, `python3 -m unittest discover -s tests -v` 340 run / 38 skipped / 0 failed, `bash experiments/bend/check.sh` passed).
+Master plan: `.local/plans/inkling2-mini-plan.md` (NotionREA `--key inkling2-mini-plan`). Baseline & benchmark record: [`baselines/2026-11-21-inkling2-mini.json`](baselines/2026-11-21-inkling2-mini.json). All ten units (`I1`–`I10`) are complete and merged on `main`, with 37/37 SM80 CUDA kernels verified on live VM131 hardware, `4.05×` `T=1` speedup from split cuBLASLt `MessageGate` (`222ff35`, `12.54 ms` target-only / `180.96 tok/s` DSpark `k=7` single-stream), **`1,271.4 tok/s`** greedy / **`1,267.0 tok/s`** sampled at `DP=2` `c28` (`26.5 GiB`/GPU), `124k` context at `38.0 GiB`/GPU (`104.2 tok/s` decode, `0.759 s` warm TTFT), and production `:18420` (`sm80-serve-all21`) restored and verified healthy.
 
-- **Blocking decision for Cody (Wave 4 `I10`):** Approve an exclusive VM131 GPU window to pause production `:18420` (`sm80-serve-all21` serving `qwen3.8-flash-next`, ~60 GiB/GPU), download `thinkingmachines/Inkling-2-Mini` (~20.2 GB) onto `/mnt/cmpmodel` (`41G` free; `/` has only `15G` free), compile the three `inkling_*_cuda` cubin packs + export `sm80-exec/v3` packages, run `I4`/`I5`/`I6` GPU parity harnesses, verify end-to-end 48-visit + DSpark greedy parity and `1×GPU` / `DP=2` serving benchmarks, and restore `:18420`.
+- **Optional next directions (non-blocking):**
+  1. Parallelize FP64 `MarkovHead` fold + concurrent GPU 0/1 replica loading at startup (would cut `DP=2` cold `/health` from `146–150 s` to `~60 s`).
+  2. `I11` (optional): Visit-unrolled `PP=2` (only if `>500k` context or higher single-stream latency is wanted) or Vision ViT (`model.visual.*`).
+  3. Deploy a dedicated `inkling-2-mini` service profile if desired (currently `:18420` serves `qwen3.8-flash-next` unchanged).
 
 | Unit | Scope & Verified Evidence | State | Subagent model, effort and review rounds |
 |---|---|---|---|
@@ -17,7 +20,7 @@ Master plan: `.local/plans/inkling2-mini-plan.md` (NotionREA `--key inkling2-min
 | **I7** | **Native Rust single-GPU `Inkling2Executor`**: 48-visit schedule, NVFP4 (`0..19`) + MXFP8 (`20..23`), 40 SWA + 8 Global KV, `48×4` `sconv4` + SWA ring-wrap rollback, DSpark taps `[5,23,41,48]`, CUDA graphs (`T=1,4,8`), `--prefill-chunk` up to 256, `23.705 GiB` planned VRAM (`16×8192`). | Merged (`34a49f7`) | Gemini 4 Neon high, 2 independent review rounds (R1 NEEDS-FIXES `w2 mul_topk_weights=0` → R2 PASS) |
 | **I8** | **Native Rust `DSparkDrafter`**: 54-tensor loader, FP64-folded rank-256 `MarkovHead` RNN, committed-only 3-layer KV cache (chunked `<= sliding_window`), bidir block-8 drafting `k <= 7`, greedy & lossless `--draft-sampling` verify, `1.320 GiB` planned VRAM w/ shared `unembed`. | Merged (`5df9caa`) | Gemini 4 Neon high, 2 independent review rounds (R1 NEEDS-FIXES SWA ring chunk bound → R2 PASS) |
 | **I9** | **`sm80-generate` & `sm80-serve --dp 2` with Inkling-2 + DSpark**: `Inkling2BatchBackend` / `Inkling2Engine`, zero-PCIe `DpRouter` (prefix-affinity + least-loaded spillover, `start_group` pinning with `pin_id`, RAII `InFlight`), package-kind auto-detection. | Merged (`afc1bd9`) | Gemini 4 Neon high, 2 independent review rounds (R1 NEEDS-FIXES 3 `DpRouter` majors → R2 PASS) |
-| **I10** | **VM131 GPU parity, end-to-end generation & `DP=2` roofline gate**: stage weights on `/mnt/cmpmodel`, compile cubin packs + export `v3` packages, run `I4`/`I5`/`I6` GPU parity, verify 48-visit + DSpark greedy match & `1×GPU` / `DP=2` throughput, restore `:18420`. | Gated on VM131 GPU approval | Pending |
+| **I10** | **VM131 GPU parity, end-to-end generation & `DP=2` roofline gate**: staged weights on `/mnt/cmpmodel/Inkling-2-Mini`; 37/37 SM80 kernels PASS (`0 B` spills/stack); split cuBLASLt `MessageGate` (`222ff35`) **4.05×** `T=1` speedup (`12.54 ms`, `180.96 tok/s` single-GPU math `k=7`, exact/near-tie greedy parity proven); `DP=2` `8k/16-slot` `k=3` **`1,271.4 tok/s`** greedy / **`1,267.0 tok/s`** sampled at `c28` (`26.5 GiB`/GPU); `131k/4-slot` `124k` decode **`104.2 tok/s`** / warm TTFT **`0.759 s`** (`38.0 GiB`/GPU); recorded [`baselines/2026-11-21-inkling2-mini.json`](baselines/2026-11-21-inkling2-mini.json); restored `:18420`. | Passed & Restored | Orchestrator (VM131 approved window) |
 | **I11** | **Optional follow-ups**: visit-unrolled PP2 (only if >500k context or single-stream latency demands it) and vision ViT (`model.vision.*`, deferred). | Optional / Not started | — |
 
 ## November 19–20 whole-project performance plan (Waves 1–8 complete, 21 PRs merged)
