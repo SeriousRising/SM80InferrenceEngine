@@ -191,16 +191,24 @@ __device__ __forceinline__ void rmsnorm_neox_rope_warp(
     const float n2 = __bfloat162float(__float2bfloat16_rn(x2 * inv_rms * w2));
     const float n3 = __bfloat162float(__float2bfloat16_rn(x3 * inv_rms * w3));
 
-    const float pos_f = static_cast<float>(pos);
     const float exp_a = static_cast<float>(lane) * (2.0f / static_cast<float>(D));
     const float exp_b = static_cast<float>(lane + 32) * (2.0f / static_cast<float>(D));
-    const float inv_freq_a = 1.0f / powf(rope_theta, exp_a);
-    const float inv_freq_b = 1.0f / powf(rope_theta, exp_b);
+    const float log2_theta = log2f(rope_theta);
+    const double inv_freq_a = static_cast<double>(exp2f(-exp_a * log2_theta));
+    const double inv_freq_b = static_cast<double>(exp2f(-exp_b * log2_theta));
+    // Exact FP64 range reduction into [-pi, pi] avoids libdevice Payne-Hanek 32 B
+    // stack frame while keeping full accuracy up to 1M context positions.
+    constexpr double INV_TWO_PI = 0.159154943091895335768883763372514362;
+    constexpr double TWO_PI = 6.283185307179586476925286766559005768;
+    const double ang_a = static_cast<double>(pos) * inv_freq_a;
+    const double ang_b = static_cast<double>(pos) * inv_freq_b;
+    const float red_a = static_cast<float>(ang_a - rint(ang_a * INV_TWO_PI) * TWO_PI);
+    const float red_b = static_cast<float>(ang_b - rint(ang_b * INV_TWO_PI) * TWO_PI);
 
     float sa, ca;
     float sb, cb;
-    sincosf(pos_f * inv_freq_a, &sa, &ca);
-    sincosf(pos_f * inv_freq_b, &sb, &cb);
+    __sincosf(red_a, &sa, &ca);
+    __sincosf(red_b, &sb, &cb);
 
     y0 = __float2bfloat16_rn(n0 * ca - n2 * sa);
     y2 = __float2bfloat16_rn(n0 * sa + n2 * ca);
