@@ -35,7 +35,6 @@ constexpr int HEADS = 24;
 constexpr int KV_HEADS = 8;
 constexpr int GQA = HEADS / KV_HEADS;   // 3
 constexpr int D = 128;
-constexpr int HALF_D = D / 2;           // 64
 constexpr int MAX_BLOCK_LEN = 8;
 constexpr int Q_TILE_TOKENS = 4;        // 2 CTA tiles x 4 tokens = 8 block tokens
 constexpr int Q_TILE_ROWS = Q_TILE_TOKENS * GQA;  // 12 rows per CTA

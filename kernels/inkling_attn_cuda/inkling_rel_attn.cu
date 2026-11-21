@@ -38,7 +38,6 @@ constexpr int KV_HEADS = 8;
 constexpr int GQA = HEADS / KV_HEADS;   // 3
 constexpr int D = 128;
 constexpr int D_REL = 16;
-constexpr int REL_EXTENT = 1024;
 constexpr int SLIDING_WINDOW = 1024;
 constexpr int BN = 32;
 

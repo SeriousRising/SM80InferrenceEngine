@@ -503,8 +503,8 @@ def build_inkling_attn_cuda(
         _, ptxas_stats = compile_cubin(nvcc, source_file, cubin_path)
         all_ptxas.update(ptxas_stats)
         cubin_digests[cubin_name] = hashlib.sha256(cubin_path.read_bytes()).hexdigest()
-    if check_spills and all_ptxas:
-        verify_ptxas_stats(all_ptxas)
+    if check_spills:
+        verify_ptxas_stats(all_ptxas, require_all_kernels=True)
     manifest = manifest_for_digests(cubin_digests, all_ptxas or None)
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",

@@ -177,7 +177,7 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 8) void inkling_qkv_prep_
         return;
     }
 
-    if (slot < 0 || pos < 0) {
+    if (slot < 0 || pos < 0 || kv_cache_slot_stride <= 0) {
         return;
     }
     const int32_t eff_win = (sliding_window_size > 0) ? sliding_window_size : kv_cache_slot_stride;
