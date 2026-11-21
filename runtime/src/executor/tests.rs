@@ -19181,6 +19181,146 @@ fn device_group_uploader_error_in_group2_drains_inflight_group1_cleanly() {
     );
     drop(uploader);
 }
+
+#[test]
+fn upload_device_group_equal_length_batches_and_error_precedence() {
+    use crate::execution_package::{DeviceRangeDescriptor, Sha256};
+    use std::num::NonZeroU64;
+
+    let dir = Directory::new();
+    let file_path = dir.0.join("equal_ranges.bin");
+    let data: Vec<u8> = (0usize..64 * 1024)
+        .map(|i| ((i.wrapping_mul(53) ^ (i >> 3) ^ 0x6d) & 0xff) as u8)
+        .collect();
+    std::fs::write(&file_path, &data).unwrap();
+    let handle = std::fs::File::open(&file_path).unwrap();
+
+    let ctx = context();
+    mock::enable_upload_contents();
+    let stream = ctx.stream().unwrap();
+
+    // Case 1: 27 equal-length 1024-byte ranges (3 full 8-way batches + 1 partial 3-way batch)
+    // across two tensors through DeviceGroupUploader; verify bit-exact upload contents.
+    let build_equal_tensor = |name: &str, base_idx: usize, count: usize, stride: usize| {
+        let mut ranges = Vec::with_capacity(count);
+        let mut sources = Vec::with_capacity(count);
+        let mut expected = Vec::with_capacity(count * stride);
+        for local_idx in 0..count {
+            let offset = (base_idx + local_idx) * stride;
+            let slice = &data[offset..offset + stride];
+            expected.extend_from_slice(slice);
+            ranges.push(DeviceRangeDescriptor {
+                file: "equal_ranges.bin".to_owned(),
+                offset: offset as u64,
+                byte_length: stride as u64,
+                sha256: sha256(slice),
+            });
+            sources.push(DeviceRangeSource {
+                file: &handle,
+                path: &file_path,
+                offset: offset as u64,
+                byte_length: stride,
+            });
+        }
+        let desc = DeviceTensorDescriptor {
+            name: name.to_owned(),
+            dtype: DType::U8,
+            shape: vec![NonZeroU64::new(expected.len() as u64).unwrap()],
+            layout: Layout::RowMajor,
+            range_count: count as u64,
+            zero_tail_bytes: 0,
+            ranges,
+        };
+        (desc, sources, expected)
+    };
+
+    let (desc_a, src_a, exp_a) = build_equal_tensor("layers.0.moe.equal_a", 0, 16, 1024);
+    let (desc_b, src_b, exp_b) = build_equal_tensor("layers.0.moe.equal_b", 16, 11, 1024);
+    let total_bytes = exp_a.len() + exp_b.len();
+    let mut uploader =
+        DeviceGroupUploader::new(&ctx, total_bytes as u64, total_bytes as u64, total_bytes)
+            .unwrap();
+    let mut tensors = HashMap::new();
+    let (_, hashed, _) = uploader
+        .enqueue_group(
+            &ctx,
+            &stream,
+            vec![(desc_a, src_a), (desc_b, src_b)],
+            &mut tensors,
+        )
+        .unwrap();
+    uploader.finish(&stream).unwrap();
+    assert!(hashed > Duration::ZERO);
+    let uploads = mock::upload_contents();
+    assert_eq!(uploads.len(), 2);
+    assert_eq!(uploads[0], exp_a);
+    assert_eq!(uploads[1], exp_b);
+
+    // Case 2: multi-range HashMismatch across equal-length batches — tensor 1 has corrupt
+    // ranges in batch 2 and batch 3, tensor 0 has a corrupt range in batch 1; tensor 0 wins.
+    for _ in 0..8 {
+        let (mut d0, s0, e0) = build_equal_tensor("equal_first", 0, 16, 1024);
+        let (mut d1, s1, e1) = build_equal_tensor("equal_second", 16, 16, 1024);
+        d0.ranges[13].sha256 = Sha256::from_bytes([0xaa; 32]);
+        d1.ranges[0].sha256 = Sha256::from_bytes([0xbb; 32]);
+        d1.ranges[9].sha256 = Sha256::from_bytes([0xcc; 32]);
+        let mut staging = ctx.allocate_pinned::<u8>(e0.len() + e1.len()).unwrap();
+        let err = upload_device_group(
+            &ctx,
+            &stream,
+            &mut staging,
+            vec![(d0, s0), (d1, s1)],
+            &mut HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExecutorError::Package(PackageError::HashMismatch(ref name)) if name == "equal_first"),
+            "expected earliest tensor equal_first to win, got {err:?}"
+        );
+    }
+
+    // Case 3: within a single 8-range equal-length batch, an earlier range's HashMismatch
+    // (range 1) must still beat a later range's I/O UnexpectedEof error (range 5).
+    for _ in 0..8 {
+        let (mut d0, mut s0, e0) = build_equal_tensor("hash_before_io", 0, 8, 1024);
+        d0.ranges[1].sha256 = Sha256::from_bytes([0xdd; 32]);
+        s0[5].offset = (data.len() - 64) as u64; // triggers UnexpectedEof at range 5
+        let mut staging = ctx.allocate_pinned::<u8>(e0.len()).unwrap();
+        let err = upload_device_group(
+            &ctx,
+            &stream,
+            &mut staging,
+            vec![(d0, s0)],
+            &mut HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExecutorError::Package(PackageError::HashMismatch(ref name)) if name == "hash_before_io"),
+            "expected earlier-in-batch HashMismatch to beat later-in-batch Io error, got {err:?}"
+        );
+    }
+
+    // Case 4: within a single 8-range equal-length batch, an earlier range's I/O error
+    // (range 2) must beat a later range's HashMismatch (range 6).
+    for _ in 0..8 {
+        let (mut d0, mut s0, e0) = build_equal_tensor("io_before_hash", 0, 8, 1024);
+        s0[2].offset = (data.len() - 64) as u64; // triggers UnexpectedEof at range 2
+        d0.ranges[6].sha256 = Sha256::from_bytes([0xee; 32]);
+        let mut staging = ctx.allocate_pinned::<u8>(e0.len()).unwrap();
+        let err = upload_device_group(
+            &ctx,
+            &stream,
+            &mut staging,
+            vec![(d0, s0)],
+            &mut HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExecutorError::Io { ref path, ref source } if path == &file_path && source.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected earlier-in-batch UnexpectedEof to beat later-in-batch HashMismatch, got {err:?}"
+        );
+    }
+}
 mod parallel_qsa;
 mod sampling;
 mod slots;

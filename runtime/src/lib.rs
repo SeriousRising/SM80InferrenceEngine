@@ -10,6 +10,7 @@ pub mod policy;
 pub mod reference;
 pub mod runtime;
 pub mod serve;
+mod sha256_mb;
 
 pub use bend_policy::{BendPolicy, BendPolicyError};
 pub use contract::*;

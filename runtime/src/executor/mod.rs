@@ -31,7 +31,7 @@ use std::error::Error;
 use std::fmt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,7 @@ use crate::execution_package::{
 };
 use crate::host_tensors::{DeviceRangeSource, HostTensorRef, HostTensors, VerifiedHostCache};
 use crate::ple::{EmbedHostRef, PleGatherPool, PleHost, PlePrefetcher, PrefetchRequest};
+use crate::sha256_mb::sha256_equal_batch;
 
 use abi::{
     CHUNK_GDN_KERNEL_NAMES, CUDA_WARP_GDN_KERNEL_NAMES, FUSED_GDN_KERNEL_NAMES,
@@ -11959,69 +11960,146 @@ fn enqueue_device_group<'ctx>(
     let had_ranges = !tasks.is_empty();
     let (load_staged, hashed) = if had_ranges {
         let load_started = Instant::now();
+        // Pre-group consecutive equal-length ranges into batches of up to 8 while
+        // preserving strictly ascending `(tensor_idx, range_idx)` order within and
+        // across batches so AVX2 multi-buffer SHA-256 runs at full width.
+        let mut batches: Vec<Vec<RangeTask<'_>>> = Vec::new();
+        for task in tasks {
+            let fits_last = batches
+                .last()
+                .is_some_and(|batch| batch.len() < 8 && batch[0].target.len() == task.target.len());
+            if fits_last {
+                batches.last_mut().unwrap().push(task);
+            } else {
+                let mut batch = Vec::with_capacity(8);
+                batch.push(task);
+                batches.push(batch);
+            }
+        }
         let workers = std::thread::available_parallelism()
             .map_or(4, usize::from)
-            .min(tasks.len().max(1));
-        let queue = Mutex::new(tasks.into_iter());
-        let cancelled = AtomicBool::new(false);
+            .min(batches.len().max(1));
+        let queue = Mutex::new(batches.into_iter().enumerate());
+        let earliest_failed_batch = AtomicUsize::new(usize::MAX);
         let prepared_ref = &prepared;
         let (total_read_ns, total_hash_ns, first_error) = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
                     let queue = &queue;
-                    let cancelled = &cancelled;
+                    let earliest_failed_batch = &earliest_failed_batch;
                     scope.spawn(move || {
                         let mut read_ns: u128 = 0;
                         let mut hash_ns: u128 = 0;
                         let mut error: Option<(usize, usize, ExecutorError)> = None;
                         loop {
-                            if cancelled.load(Ordering::Acquire) {
+                            if earliest_failed_batch.load(Ordering::Acquire) != usize::MAX {
                                 break;
                             }
-                            let task = {
+                            let next_batch = {
                                 let mut guard = queue.lock().expect("device range queue poisoned");
-                                if cancelled.load(Ordering::Acquire) {
+                                if earliest_failed_batch.load(Ordering::Acquire) != usize::MAX {
                                     break;
                                 }
                                 guard.next()
                             };
-                            let Some(task) = task else {
+                            let Some((batch_idx, mut batch)) = next_batch else {
                                 break;
                             };
+
                             let read_started = Instant::now();
-                            if let Err(source_error) = task
-                                .source
-                                .file
-                                .read_exact_at(task.target, task.source.offset)
-                            {
-                                read_ns += read_started.elapsed().as_nanos();
-                                cancelled.store(true, Ordering::Release);
-                                error = Some((
-                                    task.tensor_idx,
-                                    task.range_idx,
-                                    ExecutorError::Io {
-                                        path: task.source.path.to_owned(),
-                                        source: source_error,
-                                    },
-                                ));
+                            let mut read_err: Option<(usize, (usize, usize, ExecutorError))> = None;
+                            let mut cancelled_before_read = false;
+                            for (pos, task) in batch.iter_mut().enumerate() {
+                                if batch_idx >= earliest_failed_batch.load(Ordering::Acquire) {
+                                    cancelled_before_read = true;
+                                    break;
+                                }
+                                if let Err(source_error) = task
+                                    .source
+                                    .file
+                                    .read_exact_at(task.target, task.source.offset)
+                                {
+                                    read_err = Some((
+                                        pos,
+                                        (
+                                            task.tensor_idx,
+                                            task.range_idx,
+                                            ExecutorError::Io {
+                                                path: task.source.path.to_owned(),
+                                                source: source_error,
+                                            },
+                                        ),
+                                    ));
+                                    break;
+                                }
+                            }
+                            read_ns += read_started.elapsed().as_nanos();
+                            if cancelled_before_read {
                                 break;
+                            }
+                            if let Some((err_pos, io_err)) = read_err {
+                                earliest_failed_batch.fetch_min(batch_idx, Ordering::AcqRel);
+                                // Check whether any earlier task in this batch already had a
+                                // HashMismatch so `(tensor_idx, range_idx)` error precedence
+                                // remains exact even when I/O error and corruption share a batch.
+                                let mut earlier_hash_err = None;
+                                if err_pos > 0 {
+                                    let mut slices: [&[u8]; 8] = [&[]; 8];
+                                    for (slot, task) in slices.iter_mut().zip(&batch[..err_pos]) {
+                                        *slot = task.target;
+                                    }
+                                    let hash_started = Instant::now();
+                                    let digests = sha256_equal_batch(&slices[..err_pos]);
+                                    hash_ns += hash_started.elapsed().as_nanos();
+                                    for (task, actual) in batch[..err_pos].iter().zip(digests) {
+                                        if actual != task.expected_sha256 {
+                                            earlier_hash_err = Some((
+                                                task.tensor_idx,
+                                                task.range_idx,
+                                                PackageError::HashMismatch(
+                                                    prepared_ref[task.tensor_idx].0.name.clone(),
+                                                )
+                                                .into(),
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                }
+                                error = Some(earlier_hash_err.unwrap_or(io_err));
+                                break;
+                            }
+
+                            if batch_idx >= earliest_failed_batch.load(Ordering::Acquire) {
+                                break;
+                            }
+
+                            let mut slices: [&[u8]; 8] = [&[]; 8];
+                            for (slot, task) in slices.iter_mut().zip(&batch) {
+                                *slot = task.target;
                             }
                             let hash_started = Instant::now();
-                            read_ns += hash_started.duration_since(read_started).as_nanos();
-                            if sha256(task.target) != task.expected_sha256 {
-                                hash_ns += hash_started.elapsed().as_nanos();
-                                cancelled.store(true, Ordering::Release);
-                                error = Some((
-                                    task.tensor_idx,
-                                    task.range_idx,
-                                    PackageError::HashMismatch(
-                                        prepared_ref[task.tensor_idx].0.name.clone(),
-                                    )
-                                    .into(),
-                                ));
+                            let digests = sha256_equal_batch(&slices[..batch.len()]);
+                            hash_ns += hash_started.elapsed().as_nanos();
+
+                            let mut hash_err = None;
+                            for (task, actual) in batch.iter().zip(digests) {
+                                if actual != task.expected_sha256 {
+                                    hash_err = Some((
+                                        task.tensor_idx,
+                                        task.range_idx,
+                                        PackageError::HashMismatch(
+                                            prepared_ref[task.tensor_idx].0.name.clone(),
+                                        )
+                                        .into(),
+                                    ));
+                                    break;
+                                }
+                            }
+                            if let Some(mismatch) = hash_err {
+                                earliest_failed_batch.fetch_min(batch_idx, Ordering::AcqRel);
+                                error = Some(mismatch);
                                 break;
                             }
-                            hash_ns += hash_started.elapsed().as_nanos();
                         }
                         (read_ns, hash_ns, error)
                     })

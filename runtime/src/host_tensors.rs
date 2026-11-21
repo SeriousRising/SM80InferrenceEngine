@@ -15,8 +15,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use crate::execution_package::{
-    DeviceTensorDescriptor, HostTensorDescriptor, PackageError, Sha256, sha256,
+    DeviceTensorDescriptor, HostTensorDescriptor, PackageError, Sha256,
 };
+use crate::sha256_mb::sha256_equal_batch;
 
 #[derive(Debug)]
 pub enum HostTensorError {
@@ -421,7 +422,9 @@ impl HostTensors {
             (None, Vec::new())
         } else {
             // Schedule largest host tensors first (LPT) so a large table such as
-            // embed_tokens starts immediately instead of creating a straggler tail.
+            // embed_tokens starts immediately instead of creating a straggler tail,
+            // then group consecutive equal-length entries into batches of up to 8
+            // for AVX2 multi-buffer SHA-256.
             work.sort_by(|left, right| {
                 right
                     .1
@@ -429,32 +432,62 @@ impl HostTensors {
                     .cmp(&left.1.len())
                     .then_with(|| left.0.cmp(right.0))
             });
+            let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
+            let mut start = 0usize;
+            while start < work.len() {
+                let target_len = work[start].1.len();
+                let mut end = start + 1;
+                while end < work.len() && end - start < 8 && work[end].1.len() == target_len {
+                    end += 1;
+                }
+                batches.push(start..end);
+                start = end;
+            }
             let next = AtomicUsize::new(0);
             let workers = std::thread::available_parallelism()
                 .map_or(4, usize::from)
-                .min(work.len().max(1));
+                .min(batches.len().max(1));
             let seed_mismatch = cached_mismatch.as_deref();
             std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..workers)
                     .map(|_| {
                         let next = &next;
                         let work = &work;
+                        let batches = &batches;
                         scope.spawn(move || {
                             let mut bound: Option<&str> = seed_mismatch;
                             let mut found: Option<&str> = None;
                             let mut verified: Vec<(CacheKey, Sha256)> = Vec::new();
-                            while let Some((name, bytes, expected, key)) =
-                                work.get(next.fetch_add(1, Ordering::Relaxed))
+                            let mut active_indices: Vec<usize> = Vec::with_capacity(8);
+                            let mut active_slices: Vec<&[u8]> = Vec::with_capacity(8);
+                            while let Some(batch) =
+                                batches.get(next.fetch_add(1, Ordering::Relaxed))
                             {
-                                if bound.is_some_and(|prev| *name >= prev) {
+                                active_indices.clear();
+                                active_slices.clear();
+                                for idx in batch.clone() {
+                                    let (name, bytes, _, _) = &work[idx];
+                                    if bound.is_some_and(|prev| *name >= prev) {
+                                        continue;
+                                    }
+                                    active_indices.push(idx);
+                                    active_slices.push(*bytes);
+                                }
+                                if active_slices.is_empty() {
                                     continue;
                                 }
-                                let actual = sha256(bytes);
-                                if actual != **expected {
-                                    bound = Some(*name);
-                                    found = Some(*name);
-                                } else if let Some(cache_key) = key.as_ref() {
-                                    verified.push((cache_key.clone(), actual));
+                                let digests = sha256_equal_batch(&active_slices);
+                                for (idx, actual) in active_indices.iter().copied().zip(digests) {
+                                    let (name, _, expected, key) = &work[idx];
+                                    if bound.is_some_and(|prev| *name >= prev) {
+                                        continue;
+                                    }
+                                    if actual != **expected {
+                                        bound = Some(*name);
+                                        found = Some(*name);
+                                    } else if let Some(cache_key) = key.as_ref() {
+                                        verified.push((cache_key.clone(), actual));
+                                    }
                                 }
                             }
                             (found.map(str::to_owned), verified)
@@ -567,7 +600,7 @@ impl HostTensors {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution_package::{DType, Layout, Sha256};
+    use crate::execution_package::{DType, Layout, Sha256, sha256};
     use std::num::NonZeroU64;
 
     fn descriptor(name: &str, file: &str, offset: u64, bytes: &[u8]) -> HostTensorDescriptor {
@@ -871,6 +904,112 @@ mod tests {
         HostTensors::open_with_device_cached(&[updated_desc], &[], &directory, Some(&mut cache))
             .unwrap();
         assert_eq!(cache.hits(), 1);
+
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn batched_equal_length_host_tensors_validate_cache_and_preserve_min_mismatch() {
+        let directory =
+            std::env::temp_dir().join(format!("sm80-host-equal-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let payload: Vec<u8> = (0usize..64 * 1024)
+            .map(|i| ((i.wrapping_mul(41) ^ (i >> 4) ^ 0x33) & 0xff) as u8)
+            .collect();
+        std::fs::write(directory.join("ple.bin"), &payload).unwrap();
+
+        // 24 equal-length 1024-byte tensors (3 full 8-way batches) + 1 large 8192-byte
+        // tensor that sorts last lexicographically + 3 smaller 256-byte equal-length tensors.
+        let mut descriptors = Vec::new();
+        for idx in 0..24usize {
+            let offset = idx * 1024;
+            descriptors.push(descriptor(
+                &format!("b_ple_shard_{idx:02}"),
+                "ple.bin",
+                offset as u64,
+                &payload[offset..offset + 1024],
+            ));
+        }
+        descriptors.push(descriptor("z_embed_large", "ple.bin", 0, &payload[..8192]));
+        for idx in 0..3usize {
+            let offset = 32 * 1024 + idx * 256;
+            descriptors.push(descriptor(
+                &format!("a_small_{idx:02}"),
+                "ple.bin",
+                offset as u64,
+                &payload[offset..offset + 256],
+            ));
+        }
+
+        let mut cache = VerifiedHostCache::new();
+        let opened =
+            HostTensors::open_with_device_cached(&descriptors, &[], &directory, Some(&mut cache))
+                .unwrap();
+        assert_eq!(cache.len(), 28);
+        assert_eq!(cache.misses(), 28);
+        assert_eq!(cache.hits(), 0);
+        for idx in 0..24usize {
+            let offset = idx * 1024;
+            assert_eq!(
+                opened.get(&format!("b_ple_shard_{idx:02}")).unwrap().1,
+                &payload[offset..offset + 1024]
+            );
+        }
+        assert_eq!(opened.get("z_embed_large").unwrap().1, &payload[..8192]);
+
+        // Reopen with populated cache hits all 28 entries.
+        let reopened =
+            HostTensors::open_with_device_cached(&descriptors, &[], &directory, Some(&mut cache))
+                .unwrap();
+        assert_eq!(cache.hits(), 28);
+        assert_eq!(
+            reopened.get("a_small_02").unwrap().1,
+            &payload[32 * 1024 + 512..32 * 1024 + 768]
+        );
+
+        // Corrupt multiple tensors across batches (large tensor, mid-batch equal-length tensors,
+        // and a smaller tensor whose name sorts earlier than all others); global lexicographic
+        // minimum must win deterministically across repeated parallel runs.
+        let mut corrupt = descriptors.clone();
+        corrupt[24].sha256 = Sha256::from_bytes([0x11; 32]); // z_embed_large
+        corrupt[19].sha256 = Sha256::from_bytes([0x22; 32]); // b_ple_shard_19 (batch 2)
+        corrupt[10].sha256 = Sha256::from_bytes([0x33; 32]); // b_ple_shard_10 (batch 1)
+        corrupt[6].sha256 = Sha256::from_bytes([0x44; 32]); // b_ple_shard_06 (batch 0)
+        corrupt[26].sha256 = Sha256::from_bytes([0x55; 32]); // a_small_01 (small batch)
+        for _ in 0..8 {
+            let mut fresh_cache = VerifiedHostCache::new();
+            assert!(matches!(
+                HostTensors::open_with_device_cached(
+                    &corrupt,
+                    &[],
+                    &directory,
+                    Some(&mut fresh_cache),
+                ),
+                Err(HostTensorError::Package(PackageError::HashMismatch(name)))
+                    if name == "a_small_01"
+            ));
+            assert!(
+                fresh_cache.is_empty(),
+                "failed open must not commit cache entries"
+            );
+        }
+
+        // Now corrupt only within the equal-length 24-tensor group across 3 batches;
+        // earliest lexicographic mismatch inside batch 0 ("b_ple_shard_03") must win.
+        let mut corrupt_ple = descriptors;
+        corrupt_ple[3].sha256 = Sha256::from_bytes([0x66; 32]);
+        corrupt_ple[7].sha256 = Sha256::from_bytes([0x77; 32]);
+        corrupt_ple[11].sha256 = Sha256::from_bytes([0x88; 32]);
+        corrupt_ple[22].sha256 = Sha256::from_bytes([0x99; 32]);
+        for _ in 0..8 {
+            assert!(matches!(
+                HostTensors::open_with_device_cached(&corrupt_ple, &[], &directory, None),
+                Err(HostTensorError::Package(PackageError::HashMismatch(name)))
+                    if name == "b_ple_shard_03"
+            ));
+        }
 
         std::fs::remove_dir_all(&directory).unwrap();
     }
