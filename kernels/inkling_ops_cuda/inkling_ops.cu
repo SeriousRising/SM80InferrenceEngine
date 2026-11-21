@@ -169,9 +169,9 @@ extern "C" __global__ void __launch_bounds__(THREADS) attn_residual_cuda(
   }
   __syncthreads();
 
-  // Pass 2: weighted sum across states -> out[token, q, d].
-  float* tok_out =
-      out_ptr + static_cast<int64_t>(token) * static_cast<int64_t>(num_queries) * H;
+  // Pass 2: weighted sum across states -> out[q, token, d] ([num_queries, M, H]),
+  // matching blocks_ptr's [num_blocks, M, H] layout so out_ptr + q * M * H is a
+  // zero-copy contiguous [M, H] tensor for every downstream consumer.
   for (int d = tid; d < H; d += THREADS) {
     float acc[ATTN_RES_MAX_QUERIES];
 #pragma unroll
@@ -199,7 +199,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) attn_residual_cuda(
 #pragma unroll
     for (int q = 0; q < ATTN_RES_MAX_QUERIES; ++q) {
       if (q < num_queries) {
-        tok_out[static_cast<int64_t>(q) * H + d] = acc[q];
+        out_ptr[(static_cast<int64_t>(q) * static_cast<int64_t>(M) + token) * H + d] = acc[q];
       }
     }
   }
@@ -593,7 +593,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) dynamic_sconv4_cuda(
     int32_t record_window) {
   const int b = static_cast<int>(blockIdx.x);
   const int c = static_cast<int>(blockIdx.y) * THREADS + static_cast<int>(threadIdx.x);
-  if (b >= B || c >= C || head_dim <= 0) {
+  if (b >= B || c >= C || head_dim <= 0 || (C % head_dim) != 0) {
     return;
   }
 
@@ -783,12 +783,13 @@ extern "C" __global__ void __launch_bounds__(THREADS) dflare_mix_norm_cuda(
 
 // Fused residual add + RMSNorm normalizing the unrounded FP32 sum (dspark.py:116-126).
 // Writes res_out = bf16(summed) and norm_out = bf16(rms_norm(summed, w, eps)).
+// Safe when res_out_ptr == res_ptr.
 // Grid: (M, 1, 1), Block: (256, 1, 1), Static smem: 36 B.
 extern "C" __global__ void __launch_bounds__(THREADS) fused_add_rmsnorm_bf16_cuda(
     const __nv_bfloat16* __restrict__ x_ptr,
-    const __nv_bfloat16* __restrict__ res_ptr,
+    const __nv_bfloat16* res_ptr,
     const __nv_bfloat16* __restrict__ w_ptr,
-    __nv_bfloat16* __restrict__ res_out_ptr,
+    __nv_bfloat16* res_out_ptr,
     __nv_bfloat16* __restrict__ norm_out_ptr,
     int32_t M,
     int32_t H,
@@ -868,9 +869,9 @@ extern "C" __global__ void __launch_bounds__(THREADS) silu_mul_bf16_cuda(
 // Safe when state_out_ptr == state_in_ptr.
 // Grid: (B, cdiv(rank, 256), 1), Block: (256, 1, 1), Static smem: 0 B.
 extern "C" __global__ void __launch_bounds__(THREADS) dspark_markov_rnn_step_cuda(
-    const __nv_bfloat16* __restrict__ state_in_ptr,
+    const __nv_bfloat16* state_in_ptr,
     const __nv_bfloat16* __restrict__ raw_ptr,
-    __nv_bfloat16* __restrict__ state_out_ptr,
+    __nv_bfloat16* state_out_ptr,
     __nv_bfloat16* __restrict__ latent_out_ptr,
     int32_t B,
     int32_t rank) {

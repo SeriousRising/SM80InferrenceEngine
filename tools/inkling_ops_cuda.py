@@ -572,8 +572,8 @@ def build_inkling_ops_cuda(
     _, topk_stats = compile_cubin(nvcc, TOPK_SOURCE_FILE, topk_cubin)
 
     ptxas_stats = {**ops_stats, **topk_stats}
-    if check_spills and ptxas_stats:
-        verify_ptxas_stats(ptxas_stats)
+    if check_spills:
+        verify_ptxas_stats(ptxas_stats, require_all_kernels=True)
 
     digests = {
         OPS_CUBIN_NAME: hashlib.sha256(ops_cubin.read_bytes()).hexdigest(),

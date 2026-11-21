@@ -631,7 +631,11 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self) -> None:
         class FakeLib:
+            def __init__(self) -> None:
+                self.load_calls = 0
+
             def cuModuleLoadData(self, _mod_ptr, _buf):
+                self.load_calls += 1
                 return 0
 
             def cuModuleGetFunction(self, _fn_ptr, _mod, _sym):
@@ -649,9 +653,20 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                     inkling_ops_cuda.TOPK_CUBIN_NAME: hashlib.sha256(topk_bytes).hexdigest(),
                 }
             )
+            # First kernel entry mismatch must fail BEFORE cuModuleLoadData is called.
+            bad_first = json.loads(json.dumps(manifest))
+            bad_first["kernels"][0]["sha256"] = "0" * 64
+            (pack_dir / "manifest.json").write_text(json.dumps(bad_first), encoding="utf-8")
+            driver = test_inkling_ops_cuda.Driver.__new__(test_inkling_ops_cuda.Driver)
+            driver.lib = FakeLib()
+            driver._modules = []
+            with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+                driver.load_pack(pack_dir)
+            self.assertEqual(driver.lib.load_calls, 0)
+
+            # Later kernel entry in same cubin must also be checked.
             manifest["kernels"][3]["sha256"] = "0" * 64
             (pack_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-
             driver = test_inkling_ops_cuda.Driver.__new__(test_inkling_ops_cuda.Driver)
             driver.lib = FakeLib()
             driver._modules = []
@@ -733,19 +748,54 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
             blocks = rng.normal(0.0, 0.8, size=(nb, m, h)).astype(np.float32) if nb > 0 else None
             partial = rng.normal(0.0, 0.8, size=(m, h)).astype(np.float32)
             queries = rng.normal(0.0, 0.5, size=(nq, h)).astype(np.float32)
-            out = np.zeros((m, nq, h), dtype=np.float32)
+            out = np.zeros((nq, m, h), dtype=np.float32)
 
             fn(_ptr(blocks), _ptr(partial), _ptr(queries), _ptr(out), m, h, nb, nq, nv)
 
-            exp = ref._attention_residual(
-                [blocks[i] for i in range(nb)] if blocks is not None else [],
-                partial,
-                queries,
-                bool(nv),
-                1e-6,
+            exp = np.swapaxes(
+                ref._attention_residual(
+                    [blocks[i] for i in range(nb)] if blocks is not None else [],
+                    partial,
+                    queries,
+                    bool(nv),
+                    1e-6,
+                ),
+                0,
+                1,
             )
             max_err = float(np.max(np.abs(out - exp)))
             self.assertLess(max_err, 5e-6, f"attn_residual failed for {(m, h, nb, nq, nv)}: {max_err}")
+
+        # Verify zero-copy multi-token (M=4, Q=4) chaining: attn_residual_cuda[q] -> message_gate_fused_cuda.
+        fn_fused = self._lib.run_message_gate_fused
+        fn_fused.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float,
+        ]
+        m_ch, h_ch, rank_ch = 4, 512, 32
+        blocks_ch = rng.normal(0.0, 0.7, size=(3, m_ch, h_ch)).astype(np.float32)
+        partial_ch = rng.normal(0.0, 0.7, size=(m_ch, h_ch)).astype(np.float32)
+        queries_ch = rng.normal(0.0, 0.5, size=(4, h_ch)).astype(np.float32)
+        msg_out = np.zeros((4, m_ch, h_ch), dtype=np.float32)
+        fn(_ptr(blocks_ch), _ptr(partial_ch), _ptr(queries_ch), _ptr(msg_out), m_ch, h_ch, 3, 4, 1)
+        hidden_ch = rng.normal(0.0, 0.7, size=(m_ch, h_ch)).astype(np.float32)
+        dw = ref.bf16_round(rng.normal(0.0, 0.05, size=(rank_ch, 2 * h_ch)).astype(np.float32))
+        fw = ref.bf16_round(rng.normal(0.0, 0.05, size=(h_ch, rank_ch)).astype(np.float32))
+        gw = ref.bf16_round(rng.normal(0.0, 0.05, size=(h_ch, rank_ch)).astype(np.float32))
+        dw_u16 = _f32_to_bf16_u16(dw)
+        fw_u16 = _f32_to_bf16_u16(fw)
+        gw_u16 = _f32_to_bf16_u16(gw)
+        exp_ar = ref._attention_residual([blocks_ch[i] for i in range(3)], partial_ch, queries_ch, True, 1e-6)
+        for q_idx in range(4):
+            chained_out = np.zeros((m_ch, h_ch), dtype=np.float32)
+            fn_fused(
+                _ptr(hidden_ch), _ptr(msg_out[q_idx]),
+                _ptr(dw_u16), _ptr(fw_u16), _ptr(gw_u16),
+                _ptr(chained_out), m_ch, h_ch, rank_ch, 1e-6,
+            )
+            exp_mg = ref._message_gate(hidden_ch, exp_ar[:, q_idx, :], ref.MessageGateWeights(dw, fw, gw), 1e-6)
+            self.assertLess(float(np.max(np.abs(chained_out - exp_mg))), 5e-4)
 
     def test_message_gate_split_and_fused_parity(self) -> None:
         rng = np.random.default_rng(102)
@@ -946,6 +996,16 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
             # Verify lag ordering sensitivity: lag=0 must match t, lag=3 must match t-3
             self.assertTrue(np.array_equal(win_dy[sl, : 3 + seq_lens_dy[bi]], txn.conv_windows[0]))
 
+        # Dynamic sconv4 speculative rollback across all accepted in 0..7 for seq_lens_dy[3]==8.
+        for acc in range(8):
+            acc_arr = np.array([0, min(acc, 2), min(acc, 4), acc], dtype=np.int32)
+            fn_cm(_ptr(win_dy), _ptr(state_dy), _ptr(slots), _ptr(acc_arr), b, c_kv, win_stride)
+            for bi in range(b):
+                sl = int(slots[bi])
+                keep = int(acc_arr[bi]) + 1
+                ctx = np.concatenate([init_dy[sl], x_dy[starts_dy[bi] : starts_dy[bi + 1]]], axis=0)
+                self.assertTrue(np.array_equal(state_dy[sl], ctx[keep : keep + 3]))
+
     def test_dspark_helpers_parity(self) -> None:
         rng = np.random.default_rng(105)
 
@@ -987,6 +1047,15 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
                 float(np.max(np.abs(_bf16_u16_to_f32(no_u16) - ref.bf16_round(ref.rms_norm(summed, norm_w, 1e-6))))),
                 1e-2,
             )
+        # In-place residual update: res_out_ptr == res_ptr.
+        r_inplace = r_u16.copy()
+        no_inplace = np.zeros((m, h), dtype=np.uint16)
+        fn_far(_ptr(x_u16), _ptr(r_inplace), _ptr(nw_u16), _ptr(r_inplace), _ptr(no_inplace), m, h, 1, 1e-6)
+        self.assertTrue(np.array_equal(_bf16_u16_to_f32(r_inplace), ref.bf16_round(x + r)))
+        self.assertLessEqual(
+            float(np.max(np.abs(_bf16_u16_to_f32(no_inplace) - ref.bf16_round(ref.rms_norm(x + r, norm_w, 1e-6))))),
+            1e-2,
+        )
 
         # 3. silu_mul_bf16_cuda
         fn_sm = self._lib.run_silu_mul_bf16

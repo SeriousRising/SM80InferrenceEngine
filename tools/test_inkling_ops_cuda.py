@@ -246,7 +246,13 @@ class Driver:
             expected_sha = entry["sha256"]
             if cubin_name not in cubin_digests:
                 raw_bytes = (pack_dir / cubin_name).read_bytes()
-                cubin_digests[cubin_name] = hashlib.sha256(raw_bytes).hexdigest()
+                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+                if actual_sha != expected_sha:
+                    raise RuntimeError(
+                        f"SHA-256 mismatch for kernel {name} ({cubin_name}): "
+                        f"expected {expected_sha}, got {actual_sha}"
+                    )
+                cubin_digests[cubin_name] = actual_sha
                 mod = ctypes.c_void_p()
                 buf = ctypes.create_string_buffer(raw_bytes)
                 self._check(
@@ -255,13 +261,13 @@ class Driver:
                 )
                 loaded_modules[cubin_name] = mod
                 self._modules.append(mod)
-
-            actual_sha = cubin_digests[cubin_name]
-            if actual_sha != expected_sha:
-                raise RuntimeError(
-                    f"SHA-256 mismatch for kernel {name} ({cubin_name}): "
-                    f"expected {expected_sha}, got {actual_sha}"
-                )
+            else:
+                actual_sha = cubin_digests[cubin_name]
+                if actual_sha != expected_sha:
+                    raise RuntimeError(
+                        f"SHA-256 mismatch for kernel {name} ({cubin_name}): "
+                        f"expected {expected_sha}, got {actual_sha}"
+                    )
 
             fn = ctypes.c_void_p()
             self._check(
@@ -364,7 +370,7 @@ def run_gpu(args: argparse.Namespace) -> dict[str, Any]:
             blocks_d = to_f32_gpu(blocks_np)
             partial_d = to_f32_gpu(partial_np)
             queries_d = to_f32_gpu(queries_np)
-            out_d = torch.empty((m, nq, h), dtype=torch.float32, device=device)
+            out_d = torch.empty((nq, m, h), dtype=torch.float32, device=device)
 
             def launch_ar() -> None:
                 driver.launch(
@@ -386,7 +392,8 @@ def run_gpu(args: argparse.Namespace) -> dict[str, Any]:
             launch_ar()
             torch.cuda.synchronize(device)
             got = out_d.cpu().numpy()
-            max_err = float(np.max(np.abs(got - exp)))
+            exp_qmh = np.swapaxes(exp, 0, 1)
+            max_err = float(np.max(np.abs(got - exp_qmh)))
             assert max_err < 1e-4, f"attn_residual max_err={max_err} for {case}"
             us = _time_launch(torch, device, launch_ar, args.warmup, args.iters)
             rec = {"kernel": "attn_residual_cuda", **case, "max_err": max_err, "cuda_us": us}
@@ -670,6 +677,26 @@ def run_gpu(args: argparse.Namespace) -> dict[str, Any]:
                     exp_o = ref.bf16_round((acc_o.reshape(-1, c) + seg_x) / np.float32(3.0))
                     assert np.max(np.abs(got_out[starts[bi] : starts[bi + 1]] - exp_o)) <= 2e-2
                     assert np.array_equal(got_state[sl], ctx[-3:])
+
+                if record:
+                    for acc in range(8):
+                        acc_d = torch.full((b,), acc, dtype=torch.int32, device=device)
+                        driver.launch(
+                            fns["sconv4_commit_cuda"],
+                            (b, cdiv(c, 256), 1), (256, 1, 1), stream_ptr,
+                            ctypes.c_void_p(win_d.data_ptr()),
+                            ctypes.c_void_p(state_d.data_ptr()),
+                            ctypes.c_void_p(slots_d.data_ptr()),
+                            ctypes.c_void_p(acc_d.data_ptr()),
+                            ctypes.c_int32(b), ctypes.c_int32(c), ctypes.c_int32(win_stride),
+                        )
+                        torch.cuda.synchronize(device)
+                        rolled = state_d.cpu().numpy()
+                        keep = acc + 1
+                        for bi in range(b):
+                            sl = int(slot_ids[bi])
+                            ctx = np.concatenate([init_state[sl], x_np[starts[bi] : starts[bi + 1]]], axis=0)
+                            assert np.array_equal(rolled[sl], ctx[keep : keep + 3])
             rec = {"kernel": f"sconv4:{kind}", "exact": True}
             results.append(rec)
             print(json.dumps(rec))
