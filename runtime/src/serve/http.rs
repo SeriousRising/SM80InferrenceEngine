@@ -35,12 +35,13 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::engine::{BatchEvent, BatchedEngine, Engine, GenerateOutcome, GroupMember};
+use super::inkling2;
 use super::openai::{
     ApiError, ChatRequest, SamplingPolicy, Usage, chunk_json, completion_json, models_json,
-    parse_chat_request, sse_done, sse_event, tokenize_json, tool_call_json, usage_chunk_json,
-    with_reasoning,
+    parse_chat_request_with_format, sse_done, sse_event, tokenize_json, tool_call_json,
+    usage_chunk_json, with_reasoning,
 };
-use super::thinking::{self, Part, ReplyStream};
+use super::thinking::{self, Part, ReplyFormat, ReplyStream};
 use super::tokenizer::{Tokenizer, TokenizerError, unmark};
 use super::tool_calls::ToolCall;
 use crate::executor::DEFAULT_MAX_CONTEXT;
@@ -79,6 +80,8 @@ pub struct ServeConfig {
     /// tokenizer prefix+exact cache, pipelined prompt encoder, fast stream/non-stream
     /// detokenization, and `TCP_NODELAY`.
     pub fast_tokenizer_ipc: bool,
+    /// Reply wire format (`Qwen` by default; `Inkling2` for Inkling-2 models).
+    pub reply_format: ReplyFormat,
 }
 
 impl ServeConfig {
@@ -111,6 +114,7 @@ impl Default for ServeConfig {
             max_batch: 1,
             thinking: false,
             fast_tokenizer_ipc: false,
+            reply_format: ReplyFormat::Qwen,
         }
     }
 }
@@ -158,6 +162,7 @@ struct Job {
     _inflight: InFlight,
     /// `POST /tokenize` (batched worker only): reply with the prompt ids.
     tokenize_only: bool,
+    reply_format: ReplyFormat,
 }
 
 /// One coalescing wake channel for job arrival, tokenizer replies and disconnects.
@@ -532,6 +537,7 @@ fn run_job(
         events,
         cancel,
         _inflight,
+        reply_format,
         ..
     } = job;
     let send = |event: Event| events.send(event).is_ok();
@@ -566,6 +572,7 @@ fn run_job(
         events: events.clone(),
         stream: request.stream,
         thinking: request.thinking,
+        reply_format,
         tools: request.tools,
         prompt_tokens,
         cached_tokens: 0,
@@ -683,6 +690,8 @@ enum DetokMsg {
         stream: bool,
         /// The reply starts with reasoning, up to `</think>`.
         thinking: bool,
+        /// Wire format of generated replies (`Qwen` or `Inkling2`).
+        reply_format: ReplyFormat,
         /// The request's declared tools; any make the answer go through
         /// the tool-call parser.
         tools: Vec<Value>,
@@ -721,8 +730,11 @@ struct Reply {
     stream: ReplyStream,
     reasoning: String,
     /// Generated tokens up to and including the one that completed
-    /// `</think>`, once counted.
+    /// `</think>` (Qwen), or reasoning content tokens inside
+    /// `<|content_thinking|>...` blocks (Inkling-2), once counted.
     reasoning_tokens: Option<usize>,
+    /// Token-level Inkling-2 reasoning state (split-invariant across MTP steps).
+    inkling2_in_reasoning: bool,
     content: String,
     calls: Vec<ToolCall>,
 }
@@ -784,10 +796,15 @@ impl DetokState {
     fn deliver_step(
         &mut self,
         tokenizer: &mut dyn Tokenizer,
+        inkling2_ids: Option<&inkling2::Inkling2TokenIds>,
         text: String,
         window: usize,
         from: usize,
     ) -> bool {
+        let format = self
+            .reply
+            .as_ref()
+            .map_or(ReplyFormat::Qwen, |reply| reply.stream.format());
         let reasoning = |state: &Self| {
             state
                 .reply
@@ -796,14 +813,38 @@ impl DetokState {
         };
         let was_reasoning = reasoning(self);
         let delivered = self.deliver(text, false);
-        if was_reasoning && !reasoning(self) {
-            let closed = (from + 1..=self.ids.len()).find(|end| {
-                self.detokenizer
-                    .decode_timed(tokenizer, &self.ids[window..*end])
-                    .is_ok_and(|text| text.contains(thinking::CLOSE))
-            });
-            if let Some(reply) = &mut self.reply {
-                reply.reasoning_tokens = closed;
+        let is_reasoning = reasoning(self);
+        match format {
+            ReplyFormat::Qwen => {
+                if was_reasoning && !is_reasoning {
+                    let closed = (from + 1..=self.ids.len()).find(|end| {
+                        self.detokenizer
+                            .decode_timed(tokenizer, &self.ids[window..*end])
+                            .is_ok_and(|text| text.contains(thinking::CLOSE))
+                    });
+                    if let Some(reply) = &mut self.reply {
+                        reply.reasoning_tokens = closed;
+                    }
+                }
+            }
+            ReplyFormat::Inkling2 => {
+                if let (Some(ids), Some(reply)) = (inkling2_ids, &mut self.reply) {
+                    let mut delta_tokens = 0usize;
+                    for &tok in &self.ids[from..] {
+                        if !reply.inkling2_in_reasoning {
+                            if tok == ids.content_thinking {
+                                reply.inkling2_in_reasoning = true;
+                            }
+                        } else if ids.is_reasoning_exit(tok) {
+                            reply.inkling2_in_reasoning = false;
+                        } else if tok != ids.content_thinking {
+                            delta_tokens += 1;
+                        }
+                    }
+                    if delta_tokens > 0 {
+                        *reply.reasoning_tokens.get_or_insert(0) += delta_tokens;
+                    }
+                }
             }
         }
         delivered
@@ -847,6 +888,7 @@ fn run_detok_loop(
     fast_detok: bool,
 ) {
     let mut states: HashMap<u64, DetokState> = HashMap::new();
+    let mut inkling2_ids: Option<Option<inkling2::Inkling2TokenIds>> = None;
     for message in rx {
         match message {
             DetokMsg::Register {
@@ -854,12 +896,18 @@ fn run_detok_loop(
                 events,
                 stream,
                 thinking,
+                reply_format,
                 tools,
                 prompt_tokens,
                 cached_tokens,
                 started,
                 inflight,
             } => {
+                if reply_format == ReplyFormat::Inkling2 && inkling2_ids.is_none() {
+                    inkling2_ids = Some(inkling2::Inkling2TokenIds::resolve(tokenizer));
+                }
+                let needs_reply =
+                    reply_format == ReplyFormat::Inkling2 || thinking || !tools.is_empty();
                 states.insert(
                     id,
                     DetokState {
@@ -867,10 +915,11 @@ fn run_detok_loop(
                         stream,
                         ids: Vec::new(),
                         detokenizer: WindowDetokenizer::new(),
-                        reply: (thinking || !tools.is_empty()).then(|| Reply {
-                            stream: ReplyStream::new(thinking, tools),
+                        reply: needs_reply.then(|| Reply {
+                            stream: ReplyStream::new_with_format(reply_format, thinking, tools),
                             reasoning: String::new(),
                             reasoning_tokens: None,
+                            inkling2_in_reasoning: false,
                             content: String::new(),
                             calls: Vec::new(),
                         }),
@@ -903,7 +952,8 @@ fn run_detok_loop(
                 }
                 match state.detokenizer.push_batch(tokenizer, &state.ids) {
                     Ok(delta) => {
-                        if !state.deliver_step(tokenizer, delta, window, from) {
+                        let i2_ids = inkling2_ids.as_ref().and_then(Option::as_ref);
+                        if !state.deliver_step(tokenizer, i2_ids, delta, window, from) {
                             let state = states.remove(&id).expect("state just used");
                             state.log("aborted");
                             let _ = notices.send(DetokNotice { id });
@@ -943,11 +993,12 @@ fn run_detok_loop(
                                 Some(reply) => (
                                     reply.content,
                                     Some(reply.reasoning).filter(|text| !text.is_empty()),
-                                    // Never closed: every token was reasoning.
-                                    if !reply.stream.answering() {
-                                        Some(completion_tokens)
-                                    } else {
-                                        reply.reasoning_tokens
+                                    match reply.stream.format() {
+                                        // Qwen never closed: every token was reasoning.
+                                        ReplyFormat::Qwen if !reply.stream.answering() => {
+                                            Some(completion_tokens)
+                                        }
+                                        _ => reply.reasoning_tokens,
                                     },
                                     reply.calls,
                                 ),
@@ -1068,6 +1119,7 @@ fn admit_job(
         events,
         cancel,
         _inflight,
+        reply_format,
         ..
     } = job;
     let send = |event: Event| events.send(event).is_ok();
@@ -1100,6 +1152,7 @@ fn admit_job(
                 events: events.clone(),
                 stream: request.stream,
                 thinking: request.thinking,
+                reply_format,
                 tools: request.tools,
                 prompt_tokens,
                 cached_tokens,
@@ -1561,6 +1614,7 @@ fn admit_group(
             events,
             cancel,
             _inflight,
+            reply_format,
             ..
         } = member.job;
         // A member whose client is already gone trips its cancel flag;
@@ -1572,6 +1626,7 @@ fn admit_group(
                 events,
                 stream: request.stream,
                 thinking: request.thinking,
+                reply_format,
                 tools: request.tools,
                 prompt_tokens,
                 cached_tokens,
@@ -2098,7 +2153,7 @@ async fn chat(
             )));
         }
     };
-    let prepared = match parse_chat_request(
+    let prepared = match parse_chat_request_with_format(
         &body,
         &state.config.model,
         state.config.default_max_tokens,
@@ -2111,6 +2166,7 @@ async fn chat(
         },
         state.config.sampling_policy(),
         state.config.thinking,
+        state.config.reply_format,
     ) {
         Ok(prepared) => prepared,
         Err(error) => return api_error_response(&error),
@@ -2152,6 +2208,7 @@ async fn chat(
         cancel: Arc::clone(&cancel),
         _inflight: InFlight(Arc::clone(&state.inflight)),
         tokenize_only,
+        reply_format: state.config.reply_format,
     };
     if state.jobs.send(job).is_err() {
         return api_error_response(&ApiError::unavailable(
@@ -2383,6 +2440,7 @@ mod tests {
 
     use super::*;
     use crate::serve::engine::{FakeBatchBackend, MockEngine};
+    use crate::serve::openai::parse_chat_request;
     use crate::serve::tokenizer::{MOCK_EOS, MockTokenizer, mock_reply_ids};
 
     type HttpClient = Client<HttpConnector, Full<Bytes>>;
@@ -4033,6 +4091,7 @@ mod tests {
                 events,
                 stream: true,
                 thinking: false,
+                reply_format: ReplyFormat::Qwen,
                 tools: Vec::new(),
                 prompt_tokens,
                 cached_tokens: 0,
@@ -4124,6 +4183,7 @@ mod tests {
                 events,
                 stream: true,
                 thinking: true,
+                reply_format: ReplyFormat::Qwen,
                 tools: Vec::new(),
                 prompt_tokens: 2,
                 cached_tokens: 0,
@@ -4194,6 +4254,7 @@ mod tests {
             events,
             stream: true,
             thinking: false,
+            reply_format: ReplyFormat::Qwen,
             tools: Vec::new(),
             prompt_tokens: 2,
             cached_tokens: 0,
@@ -4271,6 +4332,7 @@ mod tests {
             events,
             stream: false,
             thinking: false,
+            reply_format: ReplyFormat::Qwen,
             tools: Vec::new(),
             prompt_tokens: 4,
             cached_tokens: 0,
@@ -4316,6 +4378,7 @@ mod tests {
             events,
             stream: true,
             thinking: false,
+            reply_format: ReplyFormat::Qwen,
             tools: Vec::new(),
             prompt_tokens: 4,
             cached_tokens: 0,
@@ -4648,6 +4711,7 @@ mod tests {
                 cancel,
                 _inflight: InFlight(Arc::new(AtomicUsize::new(1))),
                 tokenize_only: false,
+                reply_format: ReplyFormat::Qwen,
             },
             rx,
         )
@@ -7604,7 +7668,7 @@ mod tests {
                 let scheduler =
                     BatchedScheduler::new(backend, 2, 4, crate::executor::DEFAULT_MAX_CONTEXT, eos)
                         .with_thinking_budget(
-                            budget.map(|tokens| ThinkingBudget { tokens, close }),
+                            budget.map(|tokens| ThinkingBudget::qwen(tokens, close)),
                         );
                 let tokenizer = MockTokenizer {
                     encoded: Some(prompt),
@@ -7648,5 +7712,290 @@ mod tests {
                 "{label}: {plain}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn inkling2_loopback_http_sse_streams_reasoning_content_and_tool_calls() {
+        use crate::serve::tokenizer::{MOCK_INKLING2_END_SAMPLING, mock_inkling2_reply_ids};
+
+        let quoted = "<|content_thinking|>not real<|end_message|>";
+        let reply = format!(
+            "{}Checking weather and quoting {quoted}.{}\
+             {}{}Let me look that up. {}\
+             {}get_weather{}{{\"name\":\"get_weather\",\"args\":{{\"city\":\"SF\"}}}}{}\
+             {}get_weather{}{{\"name\":\"get_weather\",\"args\":{{\"city\":\"NYC\"}}}}{}\
+             {}",
+            inkling2::CONTENT_THINKING,
+            inkling2::END_MESSAGE,
+            inkling2::MESSAGE_MODEL,
+            inkling2::CONTENT_TEXT,
+            inkling2::END_MESSAGE,
+            inkling2::MESSAGE_MODEL,
+            inkling2::CONTENT_INVOKE_TOOL_JSON,
+            inkling2::END_MESSAGE,
+            inkling2::MESSAGE_MODEL,
+            inkling2::CONTENT_INVOKE_TOOL_JSON,
+            inkling2::END_MESSAGE,
+            inkling2::CONTENT_MODEL_END_SAMPLING,
+        );
+        let reply_ids = mock_inkling2_reply_ids(&reply);
+        let config = ServeConfig {
+            model: "inkling-2-mini".to_owned(),
+            reply_format: ReplyFormat::Inkling2,
+            ..ServeConfig::default()
+        };
+        let worker = spawn_worker(vec![i64::from(MOCK_INKLING2_END_SAMPLING)], move || {
+            let engine = MockEngine {
+                reply: reply_ids,
+                ..MockEngine::default()
+            };
+            Ok((
+                Box::new(engine) as Box<dyn Engine>,
+                Box::new(MockTokenizer::inkling2()) as Box<dyn Tokenizer>,
+                Box::new(MockTokenizer::inkling2()) as Box<dyn Tokenizer + Send>,
+            ))
+        })
+        .unwrap();
+        let server = Server::start("127.0.0.1:0".parse().unwrap(), config, &worker).unwrap();
+        let harness = Harness {
+            server,
+            _worker: worker,
+        };
+
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }
+        }]);
+        let req_body = json!({
+            "model": "inkling-2-mini",
+            "messages": [{"role": "user", "content": "Weather in SF and NYC?"}],
+            "tools": tools,
+            "reasoning_effort": 0.7,
+            "temperature": 0,
+            "max_tokens": 512,
+            "stream": true,
+            "stream_options": {"include_usage": true}
+        });
+        let response = post(&harness, Bytes::from(req_body.to_string())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(hyper::header::CONTENT_TYPE).unwrap(),
+            "text/event-stream"
+        );
+        let payloads = sse_payloads(&text(response).await);
+        assert_eq!(payloads.last().unwrap(), "[DONE]");
+        let chunks: Vec<Value> = payloads[..payloads.len() - 1]
+            .iter()
+            .map(|p| serde_json::from_str(p).unwrap())
+            .collect();
+
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut calls: Vec<Value> = Vec::new();
+        let mut finish_reason = None;
+        for chunk in &chunks {
+            if let Some(choice) = chunk["choices"].get(0) {
+                let delta = &choice["delta"];
+                if let Some(r) = delta["reasoning_content"].as_str() {
+                    reasoning.push_str(r);
+                }
+                if let Some(c) = delta["content"].as_str() {
+                    content.push_str(c);
+                }
+                if let Some(tc) = delta["tool_calls"].as_array() {
+                    calls.extend(tc.iter().cloned());
+                }
+                if let Some(reason) = choice["finish_reason"].as_str() {
+                    finish_reason = Some(reason.to_owned());
+                }
+            }
+        }
+        assert_eq!(reasoning, format!("Checking weather and quoting {quoted}."));
+        assert_eq!(content, "Let me look that up. ");
+        assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["index"], 0);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert_eq!(calls[0]["function"]["arguments"], r#"{"city":"SF"}"#);
+        assert_eq!(calls[1]["index"], 1);
+        assert_eq!(calls[1]["function"]["name"], "get_weather");
+        assert_eq!(calls[1]["function"]["arguments"], r#"{"city":"NYC"}"#);
+        let usage = chunks.last().unwrap();
+        assert!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"]
+                .as_u64()
+                .is_some_and(|n| n > 0),
+            "expected reasoning_tokens in usage chunk: {usage}"
+        );
+
+        // Non-streaming request without tools or thinking still strips Inkling-2 framing.
+        let plain_reply = mock_inkling2_reply_ids(&format!(
+            "{}Just plain answer.{}{}",
+            inkling2::CONTENT_TEXT,
+            inkling2::END_MESSAGE,
+            inkling2::CONTENT_MODEL_END_SAMPLING,
+        ));
+        let plain_config = ServeConfig {
+            model: "inkling-2-mini".to_owned(),
+            reply_format: ReplyFormat::Inkling2,
+            ..ServeConfig::default()
+        };
+        let plain_worker = spawn_worker(vec![i64::from(MOCK_INKLING2_END_SAMPLING)], move || {
+            let engine = MockEngine {
+                reply: plain_reply,
+                ..MockEngine::default()
+            };
+            Ok((
+                Box::new(engine) as Box<dyn Engine>,
+                Box::new(MockTokenizer::inkling2()) as Box<dyn Tokenizer>,
+                Box::new(MockTokenizer::inkling2()) as Box<dyn Tokenizer + Send>,
+            ))
+        })
+        .unwrap();
+        let plain_server =
+            Server::start("127.0.0.1:0".parse().unwrap(), plain_config, &plain_worker).unwrap();
+        let plain_harness = Harness {
+            server: plain_server,
+            _worker: plain_worker,
+        };
+        let plain_body = json!({
+            "model": "inkling-2-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "none",
+            "temperature": 0,
+            "max_tokens": 64
+        });
+        let resp = post(&plain_harness, Bytes::from(plain_body.to_string())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&text(resp).await).unwrap();
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            "Just plain answer."
+        );
+        assert!(
+            body["choices"][0]["message"]
+                .get("reasoning_content")
+                .is_none()
+        );
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        assert!(
+            body["usage"].get("completion_tokens_details").is_none(),
+            "non-thinking Inkling-2 turn should omit reasoning_tokens: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inkling2_thinking_budget_uses_end_message_token() {
+        use crate::serve::engine::{BatchedScheduler, ThinkingBudget};
+        use crate::serve::tokenizer::{
+            MOCK_INKLING2_CONTENT_TEXT, MOCK_INKLING2_CONTENT_THINKING, MOCK_INKLING2_END_MESSAGE,
+            MOCK_INKLING2_END_SAMPLING, MOCK_INKLING2_MESSAGE_MODEL,
+        };
+
+        let close = thinking::close_id(&mut MockTokenizer::inkling2()).unwrap();
+        assert_eq!(close, MOCK_INKLING2_END_MESSAGE);
+        let open = thinking::open_id_for(ReplyFormat::Inkling2, &mut MockTokenizer::inkling2())
+            .unwrap()
+            .unwrap();
+        assert_eq!(open, MOCK_INKLING2_CONTENT_THINKING);
+        let stop_ids = inkling2::stop_token_ids(&mut MockTokenizer::inkling2()).unwrap();
+        assert!(stop_ids.contains(&i64::from(MOCK_INKLING2_END_SAMPLING)));
+
+        // Prompt 1 generates: <|content_thinking|>0123456789<|end_message|><|message_model|><|content_text|>OK<|end_message|>
+        // With budget=5 (counting reasoning content tokens after <|content_thinking|>),
+        // '5' is replaced with <|end_message|>, leaving exact reasoning_content "01234".
+        let mut reply: Vec<Vec<i32>> = vec![vec![MOCK_INKLING2_CONTENT_THINKING]];
+        reply.extend("0123456789".bytes().map(|b| vec![i32::from(b)]));
+        reply.push(vec![MOCK_INKLING2_END_MESSAGE]);
+        reply.push(vec![MOCK_INKLING2_MESSAGE_MODEL]);
+        reply.push(vec![MOCK_INKLING2_CONTENT_TEXT]);
+        reply.extend("OK".bytes().map(|b| vec![i32::from(b)]));
+        reply.push(vec![MOCK_INKLING2_END_MESSAGE]);
+        reply.push(vec![MOCK_INKLING2_END_SAMPLING]);
+        let slices: Vec<&[i32]> = reply.iter().map(Vec::as_slice).collect();
+        let prompt = FakeBatchBackend::scripted_prompt(&slices);
+
+        // Prompt 2: thinking-enabled request where the model skips thinking and emits
+        // <|content_text|>0123456789<|end_message|> directly; budget must NOT truncate it.
+        let mut direct_reply: Vec<Vec<i32>> = vec![vec![MOCK_INKLING2_CONTENT_TEXT]];
+        direct_reply.extend("0123456789".bytes().map(|b| vec![i32::from(b)]));
+        direct_reply.push(vec![MOCK_INKLING2_END_MESSAGE]);
+        direct_reply.push(vec![MOCK_INKLING2_END_SAMPLING]);
+        let direct_slices: Vec<&[i32]> = direct_reply.iter().map(Vec::as_slice).collect();
+        let direct_prompt = FakeBatchBackend::scripted_prompt(&direct_slices);
+
+        let run_case = |scripted: Vec<i64>, stop: Vec<i64>| async move {
+            let config = ServeConfig {
+                model: "inkling-2-mini".to_owned(),
+                max_batch: 2,
+                reply_format: ReplyFormat::Inkling2,
+                ..ServeConfig::default()
+            };
+            let worker = spawn_worker_batched(move || {
+                let backend = FakeBatchBackend::default();
+                let scheduler = BatchedScheduler::new(
+                    backend,
+                    2,
+                    4,
+                    crate::executor::DEFAULT_MAX_CONTEXT,
+                    stop,
+                )
+                .with_thinking_budget(Some(ThinkingBudget::with_open(5, open, close)));
+                let tokenizer = MockTokenizer {
+                    encoded: Some(scripted),
+                    ..MockTokenizer::inkling2()
+                };
+                Ok((
+                    Box::new(scheduler) as Box<dyn BatchedEngine>,
+                    Box::new(tokenizer) as Box<dyn Tokenizer + Send>,
+                    Box::new(MockTokenizer::inkling2()) as Box<dyn Tokenizer + Send>,
+                ))
+            })
+            .unwrap();
+            let server = Server::start("127.0.0.1:0".parse().unwrap(), config, &worker).unwrap();
+            let harness = Harness {
+                server,
+                _worker: worker,
+            };
+            let req_body = json!({
+                "model": "inkling-2-mini",
+                "messages": [{"role": "user", "content": "think"}],
+                "reasoning_effort": "high",
+                "temperature": 0,
+                "max_tokens": 64
+            });
+            let resp = post(&harness, Bytes::from(req_body.to_string())).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            serde_json::from_str::<Value>(&text(resp).await).unwrap()
+        };
+
+        let body = run_case(prompt, stop_ids.clone()).await;
+        assert_eq!(body["choices"][0]["message"]["reasoning_content"], "01234");
+        assert_eq!(body["choices"][0]["message"]["content"], "6789OK");
+        assert_eq!(
+            body["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            5
+        );
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+
+        let direct_body = run_case(direct_prompt, stop_ids).await;
+        assert!(
+            direct_body["choices"][0]["message"]
+                .get("reasoning_content")
+                .is_none()
+        );
+        assert_eq!(
+            direct_body["choices"][0]["message"]["content"],
+            "0123456789"
+        );
+        assert!(
+            direct_body["usage"]
+                .get("completion_tokens_details")
+                .is_none()
+        );
+        assert_eq!(direct_body["choices"][0]["finish_reason"], "stop");
     }
 }
