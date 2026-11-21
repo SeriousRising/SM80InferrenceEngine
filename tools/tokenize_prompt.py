@@ -4,6 +4,7 @@
 import argparse
 from array import array
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -22,6 +23,48 @@ MARK = "\ufdd1"
 # code point, and a lone surrogate cannot cross the JSON line protocol): ESC plus a digit does.
 ESC = "\ufdd2"
 TAGS = ("<think>", "</think>", "<tool_call>", "</tool_call>")
+
+INKLING2_MESSAGE_MODEL = "<|message_model|>"
+INKLING2_CONTENT_THINKING = "<|content_thinking|>"
+INKLING2_CONTENT_TEXT = "<|content_text|>"
+INKLING2_CONTENT_INVOKE_TOOL_JSON = "<|content_invoke_tool_json|>"
+INKLING2_CONTENT_INVOKE_TOOL_TEXT = "<|content_invoke_tool_text|>"
+INKLING2_CONTENT_TOOL_ERROR = "<|content_tool_error|>"
+INKLING2_END_MESSAGE = "<|end_message|>"
+INKLING2_CONTENT_MODEL_END_SAMPLING = "<|content_model_end_sampling|>"
+INKLING2_DETECT_TOKENS = (
+    INKLING2_CONTENT_MODEL_END_SAMPLING,
+    INKLING2_CONTENT_THINKING,
+    INKLING2_CONTENT_INVOKE_TOOL_JSON,
+)
+INKLING2_TAGS = (
+    INKLING2_MESSAGE_MODEL,
+    INKLING2_CONTENT_THINKING,
+    INKLING2_CONTENT_TEXT,
+    INKLING2_CONTENT_INVOKE_TOOL_JSON,
+    INKLING2_CONTENT_INVOKE_TOOL_TEXT,
+    INKLING2_CONTENT_TOOL_ERROR,
+    INKLING2_END_MESSAGE,
+    INKLING2_CONTENT_MODEL_END_SAMPLING,
+)
+INKLING2_EFFORT_MAP = {
+    "none": 0.0,
+    "minimal": 0.1,
+    "low": 0.2,
+    "medium": 0.7,
+    "high": 0.9,
+    "xhigh": 0.99,
+    "max": 0.99,
+}
+
+
+def is_inkling2_tokenizer(tokenizer):
+    """True when tokenizer exposes the Inkling-2 structural special tokens."""
+    get_vocab = getattr(tokenizer, "get_added_vocab", None)
+    if get_vocab is None:
+        return False
+    vocab = get_vocab()
+    return all(token in vocab for token in INKLING2_DETECT_TOKENS)
 
 
 _MARKERS_SPEC = {}
@@ -141,6 +184,18 @@ QWEN_SPLITS = {
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 }
+# Inkling-2's BPE Split also isolates every trailing LF before an ASCII letter
+# (branches 1-2 forbid \r/\n in their leading char class; branches 4-5 terminate
+# right after \n when an ASCII letter follows) and uses normalizer=None.
+INKLING2_SPLIT = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|\p{N}{1,3}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
 
 
 def supported_prefix_splits(config):
@@ -150,12 +205,17 @@ def supported_prefix_splits(config):
     if pre.get("type") != "Sequence" or len(steps) != 2:
         return False
     split, byte_level = steps
+    split_regex = split.get("pattern", {}).get("Regex")
+    normalizer = config.get("normalizer")
+    supported_pair = (
+        (normalizer == {"type": "NFC"} and split_regex in QWEN_SPLITS)
+        or (normalizer is None and split_regex == INKLING2_SPLIT)
+    )
     return (
         model.get("type") == "BPE" and model.get("dropout") is None
-        and config.get("normalizer") == {"type": "NFC"}
+        and supported_pair
         and config.get("padding") is None and config.get("truncation") is None
         and split.get("type") == "Split" and split.get("behavior") == "Isolated" and split.get("invert") is False
-        and split.get("pattern", {}).get("Regex") in QWEN_SPLITS
         and byte_level.get("type") == "ByteLevel" and byte_level.get("use_regex") is False
         and byte_level.get("add_prefix_space") is False
         and (config.get("post_processor") or {}).get("type") == "ByteLevel"
@@ -185,7 +245,16 @@ class PromptEncodingCache:
     @classmethod
     def for_tokenizer(cls, tokenizer, *, enhanced=False):
         kind = type(tokenizer)
-        if kind.__name__ not in ("Qwen2Tokenizer", "Qwen2TokenizerFast") or not kind.__module__.startswith("transformers.models.qwen2."):
+        is_qwen = (
+            kind.__name__ in ("Qwen2Tokenizer", "Qwen2TokenizerFast")
+            and kind.__module__.startswith("transformers.models.qwen2.")
+        )
+        is_inkling2 = (
+            is_inkling2_tokenizer(tokenizer)
+            and kind.__name__ == "PreTrainedTokenizerFast"
+            and kind.__module__.startswith("transformers.")
+        )
+        if not (is_qwen or is_inkling2):
             return None
         backend = getattr(tokenizer, "backend_tokenizer", None)
         if backend is None or not supported_prefix_splits(json.loads(backend.to_str())):
@@ -303,10 +372,11 @@ def decode(tokenizer, ids):
     whole-list decode with the marks put in.
     """
     held = _TAG_IDS.get(id(tokenizer))
-    if held is None:
+    if held is None or held[0] is not tokenizer:
         vocab = tokenizer.get_added_vocab()
+        reply_tags = INKLING2_TAGS if is_inkling2_tokenizer(tokenizer) else TAGS
         # The tokenizer is kept with its entry so its id() cannot be reused by another one.
-        held = _TAG_IDS[id(tokenizer)] = (tokenizer, {vocab[t]: MARK + t[1:] for t in TAGS if t in vocab})
+        held = _TAG_IDS[id(tokenizer)] = (tokenizer, {vocab[t]: MARK + t[1:] for t in reply_tags if t in vocab})
     tags = held[1]
     out, start = [], 0
     for at in [k for k, i in enumerate(ids) if i in tags] + [len(ids)]:
@@ -349,6 +419,74 @@ def parse_ids(text):
     return ids
 
 
+def _validate_inkling2_reasoning_effort(value):
+    if isinstance(value, str):
+        key = value.strip()
+        if key not in INKLING2_EFFORT_MAP:
+            raise ValueError(f"Unknown reasoning_effort: {value}")
+        return key
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("reasoning_effort must be a supported string or number in [0.0, 0.99]")
+    num = float(value)
+    if not math.isfinite(num) or num < 0.0 or num > 0.99:
+        raise ValueError("reasoning_effort must be in [0.0, 0.99]")
+    return num
+
+
+def _canonicalize_inkling2_messages(messages):
+    """Ensure assistant tool_calls[].function.arguments are parsed dicts before Jinja rendering."""
+    out = []
+    for message in messages:
+        tool_calls = message.get("tool_calls") if message.get("role") == "assistant" else None
+        if not tool_calls:
+            out.append(message)
+            continue
+        if not isinstance(tool_calls, list):
+            raise ValueError("assistant tool_calls must be a list")
+        new_calls = []
+        any_changed = False
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                raise ValueError("each tool call must be an object")
+            fn = tc.get("function")
+            if not isinstance(fn, dict):
+                raise ValueError("each tool call must have a function object")
+            raw_args = fn.get("arguments")
+            if raw_args is None:
+                args, changed = {}, True
+            elif isinstance(raw_args, str):
+                if not raw_args.strip():
+                    args = {}
+                else:
+                    try:
+                        args = json.loads(raw_args)
+                    except json.JSONDecodeError as error:
+                        raise ValueError(f"tool call arguments must be valid JSON: {error}") from error
+                if not isinstance(args, dict):
+                    raise ValueError("tool call arguments must decode to a JSON object")
+                changed = True
+            elif isinstance(raw_args, dict):
+                args, changed = raw_args, False
+            else:
+                raise ValueError("tool call arguments must be a JSON object")
+            if changed:
+                any_changed = True
+                new_fn = dict(fn)
+                new_fn["arguments"] = args
+                new_tc = dict(tc)
+                new_tc["function"] = new_fn
+                new_calls.append(new_tc)
+            else:
+                new_calls.append(tc)
+        if any_changed:
+            new_msg = dict(message)
+            new_msg["tool_calls"] = new_calls
+            out.append(new_msg)
+        else:
+            out.append(message)
+    return out
+
+
 def encode_chat(tokenizer, messages, chat_template_kwargs, tools=None, prefix_cache=None):
     kwargs = {"enable_thinking": False}
     if chat_template_kwargs is not None:
@@ -358,6 +496,14 @@ def encode_chat(tokenizer, messages, chat_template_kwargs, tools=None, prefix_ca
         if unknown:
             raise ValueError(f"chat_template_kwargs {unknown} not supported: the template reads {sorted(TEMPLATE_KWARGS)}")
         kwargs.update(chat_template_kwargs)
+    inkling2 = is_inkling2_tokenizer(tokenizer)
+    if inkling2:
+        eff = kwargs.get("reasoning_effort")
+        if eff is not None:
+            kwargs["reasoning_effort"] = _validate_inkling2_reasoning_effort(eff)
+        elif kwargs.get("enable_thinking") is False:
+            kwargs["reasoning_effort"] = 0.0
+        messages = _canonicalize_inkling2_messages(messages)
     guard = Markers(tokenizer)
     protected = [guard.message(message) for message in messages]
     protected_tools = guard.value(tools) if tools else tools
@@ -370,10 +516,17 @@ def encode_chat(tokenizer, messages, chat_template_kwargs, tools=None, prefix_ca
             messages, tokenize=True, add_generation_prompt=True, **kwargs
         )
         ids = ids["input_ids"] if hasattr(ids, "keys") else ids
-        return [int(item) for item in ids]
+        ids = [int(item) for item in ids]
+        if inkling2:
+            model_id = guard.ids.get(INKLING2_MESSAGE_MODEL)
+            if model_id is not None and (not ids or ids[-1] != int(model_id)):
+                ids.append(int(model_id))
+        return ids
     text = tokenizer.apply_chat_template(
         protected, tokenize=False, add_generation_prompt=True, **kwargs
     )
+    if inkling2 and not text.endswith(INKLING2_MESSAGE_MODEL):
+        text += INKLING2_MESSAGE_MODEL
     if not guard.changed:
         return prefix_cache.encode(text)
     return [int(item) for item in guard.encode(text, prefix_cache)]
@@ -432,11 +585,12 @@ def serve_one(tokenizer, line, prefix_cache=None):
         if op == "decode_marked":
             ids = valid_ids(request.get("ids"), allow_empty=True)
             return {"text": decode(tokenizer, ids)}
-        if op == "token_ids":  # asked once at start by sm80-serve --tool-call-header-newline
+        if op == "token_ids":  # asked once at start by sm80-serve --tool-call-header-newline / --thinking-budget / Inkling-2 stop tokens
             added, plain = request.get("added"), request.get("plain")
             if not isinstance(added, str) or not isinstance(plain, list) or not all(isinstance(t, str) for t in plain):
                 raise ValueError("token_ids needs a string added and a list of strings plain")
-            return {"added": tokenizer.get_added_vocab().get(added),
+            added_id = tokenizer.get_added_vocab().get(added)
+            return {"added": int(added_id) if added_id is not None else None,
                     "plain": [[int(i) for i in plain_encode(tokenizer, text)] for text in plain]}
         raise ValueError(f"unknown op: {op!r}")
     except Exception as error:  # one bad request must not kill the server

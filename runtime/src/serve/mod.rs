@@ -6,6 +6,7 @@
 
 pub mod engine;
 pub mod http;
+pub mod inkling2;
 mod lookup_shadow;
 pub mod openai;
 pub mod thinking;
@@ -23,6 +24,7 @@ pub use http::{
     spawn_worker_batched_with_fast_ipc,
 };
 pub use openai::{MODEL_CARD_NON_THINKING, MODEL_CARD_THINKING, SamplingPolicy};
+pub use thinking::ReplyFormat;
 pub use tokenizer::{
     ControlledMockTokenizer, DetokControl, MockTokenizer, PersistentTokenizer, Tokenizer,
     TokenizerCommand, TokenizerError,

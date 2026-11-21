@@ -89,7 +89,7 @@ pub trait Tokenizer {
 pub const MARK: char = '\u{fdd1}';
 /// A `MARK` or `ESCAPE` the model wrote itself is `ESCAPE` plus a digit:
 /// a decode can yield any character, so no single one is free.
-const ESCAPE: char = '\u{fdd2}';
+pub const ESCAPE: char = '\u{fdd2}';
 const LITERAL_MARK: &str = "\u{fdd2}1";
 const LITERAL_ESCAPE: &str = "\u{fdd2}2";
 
@@ -530,6 +530,9 @@ pub struct MockTokenizer {
     /// Pre-programmed encode result; overrides the byte encoding.
     pub encoded: Option<Vec<i64>>,
     pub fail_encode: bool,
+    /// When true, acts as an Inkling-2 tokenizer (exposes Inkling-2 added
+    /// tokens in `token_ids` and marks Inkling-2 structural tags in `decode`).
+    pub inkling2: bool,
     /// Total ids passed to `decode` across calls (bounded-window checks).
     pub decoded_ids: usize,
     pub decode_calls: usize,
@@ -541,7 +544,7 @@ pub const MOCK_THINKING: i64 = 259;
 /// it (the tool-call header rule needs it to be one). Only a reply that
 /// holds this id uses it: text is still spelled in bytes.
 pub const MOCK_FUNCTION: i32 = 264;
-/// The tag tokens, by the marked text they decode to.
+/// The Qwen tag tokens, by the marked text they decode to.
 const MOCK_TAGS: [(i32, &str); 4] = [
     (260, "\u{fdd1}think>"),
     (261, "\u{fdd1}/think>"),
@@ -549,12 +552,74 @@ const MOCK_TAGS: [(i32, &str); 4] = [
     (263, "\u{fdd1}/tool_call>"),
 ];
 
+/// Mock Inkling-2 structural token ids (matching `inkling2.rs` markers).
+pub const MOCK_INKLING2_MESSAGE_MODEL: i32 = 270;
+pub const MOCK_INKLING2_CONTENT_THINKING: i32 = 271;
+pub const MOCK_INKLING2_CONTENT_TEXT: i32 = 272;
+pub const MOCK_INKLING2_CONTENT_INVOKE_TOOL_JSON: i32 = 273;
+pub const MOCK_INKLING2_CONTENT_INVOKE_TOOL_TEXT: i32 = 274;
+pub const MOCK_INKLING2_CONTENT_TOOL_ERROR: i32 = 275;
+pub const MOCK_INKLING2_END_MESSAGE: i32 = 276;
+pub const MOCK_INKLING2_END_SAMPLING: i32 = 277;
+pub const MOCK_INKLING2_EOT: i32 = 278;
+pub const MOCK_INKLING2_MESSAGE_USER: i32 = 279;
+
+const MOCK_INKLING2_TAGS: [(i32, &str); 8] = [
+    (MOCK_INKLING2_MESSAGE_MODEL, super::inkling2::MESSAGE_MODEL),
+    (
+        MOCK_INKLING2_CONTENT_THINKING,
+        super::inkling2::CONTENT_THINKING,
+    ),
+    (MOCK_INKLING2_CONTENT_TEXT, super::inkling2::CONTENT_TEXT),
+    (
+        MOCK_INKLING2_CONTENT_INVOKE_TOOL_JSON,
+        super::inkling2::CONTENT_INVOKE_TOOL_JSON,
+    ),
+    (
+        MOCK_INKLING2_CONTENT_INVOKE_TOOL_TEXT,
+        super::inkling2::CONTENT_INVOKE_TOOL_TEXT,
+    ),
+    (
+        MOCK_INKLING2_CONTENT_TOOL_ERROR,
+        super::inkling2::CONTENT_TOOL_ERROR,
+    ),
+    (MOCK_INKLING2_END_MESSAGE, super::inkling2::END_MESSAGE),
+    (
+        MOCK_INKLING2_END_SAMPLING,
+        super::inkling2::CONTENT_MODEL_END_SAMPLING,
+    ),
+];
+
+impl MockTokenizer {
+    pub fn inkling2() -> Self {
+        Self {
+            specials: HashMap::from([
+                (
+                    MOCK_INKLING2_END_SAMPLING,
+                    super::inkling2::RAW_CONTENT_MODEL_END_SAMPLING.to_owned(),
+                ),
+                (
+                    MOCK_INKLING2_EOT,
+                    super::inkling2::RAW_END_OF_TEXT.to_owned(),
+                ),
+                (
+                    MOCK_INKLING2_MESSAGE_USER,
+                    super::inkling2::RAW_MESSAGE_USER.to_owned(),
+                ),
+            ]),
+            inkling2: true,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for MockTokenizer {
     fn default() -> Self {
         Self {
             specials: HashMap::from([(MOCK_EOS, "<|im_end|>".to_owned())]),
             encoded: None,
             fail_encode: false,
+            inkling2: false,
             decoded_ids: 0,
             decode_calls: 0,
         }
@@ -592,6 +657,8 @@ impl Tokenizer for MockTokenizer {
         if let Some(kwargs) = chat_template_kwargs {
             if let Some(level) = kwargs["reasoning_effort"].as_str() {
                 ids.extend(level.bytes().map(i64::from));
+            } else if let Some(level) = kwargs["reasoning_effort"].as_f64() {
+                ids.extend(level.to_string().bytes().map(i64::from));
             }
             if kwargs["enable_thinking"] == true {
                 ids.push(MOCK_THINKING);
@@ -606,7 +673,12 @@ impl Tokenizer for MockTokenizer {
     fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
         self.decode_calls += 1;
         self.decoded_ids += ids.len();
-        let tag = |id: &i32| MOCK_TAGS.iter().find(|(tag, _)| tag == id);
+        let active_tags: &[(i32, &str)] = if self.inkling2 {
+            &MOCK_INKLING2_TAGS
+        } else {
+            &MOCK_TAGS
+        };
+        let tag = |id: &i32| active_tags.iter().find(|(tag, _)| tag == id);
         let mut text = String::new();
         // Runs of byte ids around the tag tokens, as the helper decodes.
         for run in ids.split_inclusive(|id| tag(id).is_some()) {
@@ -637,10 +709,23 @@ impl Tokenizer for MockTokenizer {
         added: &str,
         plain: &[&str],
     ) -> Result<(Option<i64>, Vec<Vec<i64>>), TokenizerError> {
-        let tag = MOCK_TAGS
-            .iter()
-            .find(|(_, marked)| marked.replace(MARK, "<") == added)
-            .map(|(id, _)| i64::from(*id));
+        let tag = if self.inkling2 {
+            MOCK_INKLING2_TAGS
+                .iter()
+                .find(|(_, marked)| marked.replace(MARK, "<") == added)
+                .map(|(id, _)| i64::from(*id))
+                .or_else(|| {
+                    self.specials
+                        .iter()
+                        .find(|(_, raw)| raw.as_str() == added)
+                        .map(|(id, _)| i64::from(*id))
+                })
+        } else {
+            MOCK_TAGS
+                .iter()
+                .find(|(_, marked)| marked.replace(MARK, "<") == added)
+                .map(|(id, _)| i64::from(*id))
+        };
         let ids = plain
             .iter()
             .map(|text| match *text {
@@ -757,6 +842,36 @@ pub fn mock_reply_ids(text: &str) -> Vec<i32> {
         rest = &rest[len..];
     }
     ids.push(MOCK_EOS);
+    ids
+}
+
+/// Token ids for a mock Inkling-2 reply string plus a trailing
+/// `<|content_model_end_sampling|>` EOS if not already present. Marked tags
+/// (`"\u{fdd1}|content_thinking|>"`, etc.) become their mock special token
+/// ids; anything else (including plain-text `"<|content_thinking|>"`) is
+/// spelled out in byte ids.
+pub fn mock_inkling2_reply_ids(text: &str) -> Vec<i32> {
+    let mut ids = Vec::new();
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let len = match MOCK_INKLING2_TAGS
+            .iter()
+            .find(|(_, tag)| rest.starts_with(tag))
+        {
+            Some((id, tag)) => {
+                ids.push(*id);
+                tag.len()
+            }
+            None => {
+                ids.extend(rest[..first.len_utf8()].bytes().map(i32::from));
+                first.len_utf8()
+            }
+        };
+        rest = &rest[len..];
+    }
+    if ids.last() != Some(&MOCK_INKLING2_END_SAMPLING) {
+        ids.push(MOCK_INKLING2_END_SAMPLING);
+    }
     ids
 }
 
