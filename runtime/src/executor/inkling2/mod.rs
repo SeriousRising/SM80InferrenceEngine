@@ -135,7 +135,7 @@ pub const fn max_m_blocks_for(max_step_tokens: usize) -> usize {
 
 fn marlin_c_tmp_elements(sms: i32, max_step_tokens: usize) -> usize {
     let max_padded = max_tokens_padded_for(max_step_tokens);
-    (HIDDEN_SIZE * max_padded).min(sms.max(1) as usize * 4 * 8 * 256 * 2)
+    (2 * HIDDEN_SIZE * max_padded).min(sms.max(1) as usize * 4 * 16 * 256)
 }
 
 // ---------------------------------------------------------------------------
@@ -519,15 +519,15 @@ impl EmbedSource {
                     .device(name)
                     .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
                 let row_bytes = HIDDEN_SIZE * 2;
-                let mut row_buf = vec![0_u8; row_bytes];
+                let mut row_buf = [0_u8; HIDDEN_SIZE * 2];
                 read_device_tensor_slice(
                     desc,
                     &sources,
                     (idx as u64) * (row_bytes as u64),
                     &mut row_buf,
                 )?;
-                for (out, chunk) in dst.iter_mut().zip(row_buf.chunks_exact(2)) {
-                    *out = u16::from_le_bytes([chunk[0], chunk[1]]);
+                for (out, chunk) in dst.iter_mut().zip(row_buf.as_chunks::<2>().0) {
+                    *out = u16::from_le_bytes(*chunk);
                 }
                 Ok(())
             }
@@ -777,6 +777,7 @@ pub struct Inkling2Executor<'ctx> {
     scratch: StepScratch<'ctx>,
     slots: Vec<SlotState>,
     options: Inkling2ExecutorOptions,
+    max_verify_len: usize,
     footprint: Inkling2VramFootprint,
     graphs: HashMap<GraphBucketKey, GraphExec<'ctx>>,
 }
@@ -793,7 +794,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         options: Inkling2ExecutorOptions,
     ) -> Result<Self, ExecutorError> {
         options.validate()?;
-        validate_package_shape(package)?;
+        let max_verify_len = validate_package_shape(package, &options)?;
 
         let kernels = Inkling2Kernels::load(ctx, kernel_dirs)?;
         let sms = kernels.sms();
@@ -806,7 +807,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             options.capture_dspark_taps,
         )?;
         let (free, total) = ctx.memory_info()?;
-        if footprint.total_bytes > free {
+        if footprint.total_bytes.saturating_add(DEVICE_RESERVE_BYTES) > free {
             return Err(ExecutorError::DeviceMemory {
                 footprint: footprint.to_device_footprint(),
                 free,
@@ -870,6 +871,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             scratch,
             slots,
             options,
+            max_verify_len,
             footprint,
             graphs: HashMap::new(),
         })
@@ -1231,9 +1233,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     "every step request must supply at least one token".to_owned(),
                 ));
             }
-            if verify && len > MAX_VERIFY_LEN {
+            if verify && len > self.max_verify_len {
                 return Err(ExecutorError::InvalidBatch(format!(
-                    "speculative verify supports at most {MAX_VERIFY_LEN} tokens per request, got {len}"
+                    "speculative verify supports at most {} tokens per request for this package, got {len}",
+                    self.max_verify_len
                 )));
             }
             total_tokens = total_tokens.checked_add(len).ok_or_else(|| {
@@ -2184,7 +2187,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 ],
             )?;
 
-            // Marlin Stage 2 (`w2`: [M * 8, 1152] -> [M * 8, 2304], weighted by topk_weights).
+            // Marlin Stage 2 (`w2`: [M * 8, 1152] -> [M * 8, 2304], unweighted so NVFP4 keeps full
+            // FP32 global_scale rescaling before BF16 conversion and `moe_reduce_top8_bf16_cuda`
+            // applies FP32 `topk_weights` once during rank-0..7 reduction).
             self.launch_marlin_moe(
                 &layer.experts,
                 false,
@@ -2194,10 +2199,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 HIDDEN_SIZE as u32,
                 INTERMEDIATE_SIZE as u32,
                 1,
-                1,
+                0,
             )?;
 
-            // Deterministic rank-0..7 reduction -> BF16 [M, 2304].
+            // Deterministic rank-0..7 FP32-weighted reduction -> BF16 [M, 2304].
             self.stream.launch(
                 self.kernels.function("moe_reduce_top8_bf16_cuda"),
                 self.kernels.config(
@@ -2211,7 +2216,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     self.scratch.moe_reduced_bf16.as_arg(),
                     m_i32.into(),
                     h_i32.into(),
-                    0_i32.into(),
+                    1_i32.into(),
                 ],
             )?;
 
@@ -2726,7 +2731,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
 // Package validation, weight loading, and NVFP4 / MXFP8 startup preprocessing
 // ---------------------------------------------------------------------------
 
-fn validate_package_shape(package: &ValidatedPackage<'_>) -> Result<(), ExecutorError> {
+fn validate_package_shape(
+    package: &ValidatedPackage<'_>,
+    options: &Inkling2ExecutorOptions,
+) -> Result<usize, ExecutorError> {
     let manifest = package.manifest();
     match manifest.shape {
         ExecutionShape::Inkling2Loop(shape)
@@ -2734,7 +2742,16 @@ fn validate_package_shape(package: &ValidatedPackage<'_>) -> Result<(), Executor
                 && shape.last_layer == (NUM_LAYERS - 1) as u32
                 && shape.num_visits == NUM_VISITS as u32 =>
         {
-            Ok(())
+            let pkg_max_batch = usize::from(shape.batch.max());
+            if options.max_slots > pkg_max_batch {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "Inkling2Executor max_slots={} exceeds package batch.max={pkg_max_batch}",
+                    options.max_slots
+                )));
+            }
+            let max_verify_len =
+                (usize::from(shape.max_speculative_tokens) + 1).min(MAX_VERIFY_LEN);
+            Ok(max_verify_len)
         }
         other => Err(ExecutorError::InvalidPackage(format!(
             "Inkling2Executor requires shape inkling2_loop 0..23 visits 48, got {other:?}"

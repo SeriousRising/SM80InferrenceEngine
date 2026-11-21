@@ -1460,6 +1460,32 @@ fn forward_48_visits_exact_launch_counts_cache_isolation_and_dspark_taps() {
     assert_eq!(count("marlin_moe_align8_e128_k8"), 48);
     assert_eq!(count("softcapped_swiglu_interleaved_cuda"), 48);
     assert_eq!(count("moe_reduce_top8_bf16_cuda"), 48);
+    // Verify Inkling-2 MoE FP32-weighted reduction parity:
+    // - every Marlin Stage 1 (w13) & Stage 2 (w2) GEMM passes `mul_topk_weights == 0` (arg 14)
+    //   so NVFP4 keeps full FP32 global_scale rescaling before BF16 conversion;
+    // - every `moe_reduce_top8_bf16_cuda` launch passes `apply_weights == 1` (arg 5).
+    for launch in launches.iter().filter(|l| {
+        l.name.starts_with("marlin_nvfp4_m8_") || l.name.starts_with("marlin_mxfp8_m8_")
+    }) {
+        assert_eq!(
+            launch.arguments.get(14).copied(),
+            Some(0),
+            "Marlin MoE {} must keep mul_topk_weights=0, got {:?}",
+            launch.name,
+            launch.arguments.get(14)
+        );
+    }
+    for launch in launches
+        .iter()
+        .filter(|l| l.name == "moe_reduce_top8_bf16_cuda")
+    {
+        assert_eq!(
+            launch.arguments.get(5).copied(),
+            Some(1),
+            "moe_reduce_top8_bf16_cuda must pass apply_weights=1, got {:?}",
+            launch.arguments.get(5)
+        );
+    }
     let nvfp4_gemms = launches
         .iter()
         .filter(|l| l.name.starts_with("marlin_nvfp4_"))

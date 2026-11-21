@@ -2016,7 +2016,8 @@ pub(crate) mod mock {
                 let (count, scalars): (usize, &[usize]) = match name.as_str() {
                     value
                         if value.starts_with("marlin_nvfp4_m8_")
-                            || value.starts_with("marlin_nvfp4_fast_") =>
+                            || value.starts_with("marlin_nvfp4_fast_")
+                            || value.starts_with("marlin_mxfp8_m8_") =>
                     {
                         (22, &[13, 14, 15, 16, 17, 19, 20, 21])
                     }
@@ -2090,6 +2091,7 @@ pub(crate) mod mock {
                     "router_top10_cuda" => (5, &[3, 4]),
                     "silu_and_mul_strided_bf16" => (4, &[2, 3]),
                     "moe_reduce_shared_gate_strided_bf16" => (6, &[4, 5]),
+                    "moe_reduce_top8_bf16_cuda" => (6, &[3, 4, 5]),
                     "split_ba_bf16" | "split_hc_down_bf16" => (4, &[3]),
                     _ => (0, &[]),
                 };
