@@ -33,6 +33,7 @@ def _write_synthetic_tokenizer(
     if special_ids:
         vocab["<|dup_special|>"] = special_ids[0]
     if include_oob_ids:
+        vocab["<|oob_unpadded_boundary|>"] = 200_058
         vocab["<|oob_high|>"] = 201_024
         vocab["<|oob_neg|>"] = -1
 
@@ -41,6 +42,7 @@ def _write_synthetic_tokenizer(
         for tid in reversed(special_ids)  # intentionally unsorted in JSON
     ]
     if include_oob_ids:
+        added_tokens.append({"id": 200_058, "content": "<|oob_pad_start|>", "special": True})
         added_tokens.append({"id": 201_024, "content": "<|oob_pad|>", "special": True})
         added_tokens.append({"id": 205_000, "content": "<|oob_far|>", "special": True})
 
@@ -138,8 +140,8 @@ class TestBuildInkling2DraftVocab(unittest.TestCase):
             self.assertEqual(ids[:60], list(range(199_998, 200_058)))
             # Next 324 IDs are regular BPE IDs 0..324 sorted ascending.
             self.assertEqual(ids[60:], list(range(324)))
-            # Out-of-bounds IDs (>= 201024 or < 0) were excluded.
-            self.assertTrue(all(0 <= tid < 201_024 for tid in ids))
+            # Out-of-bounds IDs (>= 200058 unpadded active vocab or < 0) were excluded.
+            self.assertTrue(all(0 <= tid < 200_058 for tid in ids))
 
             # Non-ascending check matching runtime/src/serve/engine.rs:908
             # (`all.windows(2).all(|pair| pair[0] < pair[1])` must be False so
@@ -178,7 +180,7 @@ class TestBuildInkling2DraftVocab(unittest.TestCase):
     def test_invalid_sizes_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tok_path = _write_synthetic_tokenizer(Path(td) / "tokenizer.json", bpe_count=300)
-            for bad_size in (0, -128, 64, 127, 129, 200, 201_025, 201_152):
+            for bad_size in (0, -128, 64, 127, 129, 200, 200_064, 201_024, 201_025, 201_152):
                 with self.subTest(bad_size=bad_size):
                     with self.assertRaises(ValueError):
                         builder.build_draft_vocab_ids(tok_path, size=bad_size)

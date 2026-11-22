@@ -320,6 +320,10 @@ pub struct FoldedMarkovHead {
     pub vocab_rows: usize,
     /// Markov rank (`256` for Inkling-2-Mini).
     pub rank: usize,
+    /// SHA-256 digest of `draft_vocab` presence + ordered IDs (`[u8; 32]`).
+    draft_vocab_digest: [u8; 32],
+    /// SHA-256 digest of `(hidden_size, rank, hidden_out.weight, hidden_out.bias)`.
+    hidden_out_digest: [u8; 32],
 }
 
 /// Folds `markov_head.hidden_out` (`weight [H, rank]`, `bias [H]`) into target `unembed`
@@ -368,17 +372,23 @@ fn fold_markov_hidden_out_fp64_with_workers(
             "fold_markov_hidden_out_fp64 dimensions must be nonzero".to_owned(),
         ));
     }
-    if unembed_bf16.len() != full_vocab * hidden_size {
+    let expected_unembed_len = full_vocab.checked_mul(hidden_size).ok_or_else(|| {
+        ExecutorError::InvalidPackage("fold_markov_hidden_out_fp64 unembed overflow".to_owned())
+    })?;
+    if unembed_bf16.len() != expected_unembed_len {
         return Err(ExecutorError::InvalidPackage(format!(
-            "unembed length mismatch: expected {}, got {}",
-            full_vocab * hidden_size,
+            "unembed length mismatch: expected {expected_unembed_len}, got {}",
             unembed_bf16.len()
         )));
     }
-    if hidden_out_weight_bf16.len() != hidden_size * rank {
+    let expected_hidden_out_len = hidden_size.checked_mul(rank).ok_or_else(|| {
+        ExecutorError::InvalidPackage(
+            "fold_markov_hidden_out_fp64 hidden_out.weight overflow".to_owned(),
+        )
+    })?;
+    if hidden_out_weight_bf16.len() != expected_hidden_out_len {
         return Err(ExecutorError::InvalidPackage(format!(
-            "markov_head.hidden_out.weight length mismatch: expected {}, got {}",
-            hidden_size * rank,
+            "markov_head.hidden_out.weight length mismatch: expected {expected_hidden_out_len}, got {}",
             hidden_out_weight_bf16.len()
         )));
     }
@@ -477,6 +487,13 @@ fn fold_markov_hidden_out_fp64_with_workers(
         fold_bias_bf16,
         vocab_rows,
         rank,
+        draft_vocab_digest: compute_draft_vocab_digest(draft_vocab),
+        hidden_out_digest: compute_hidden_out_digest(
+            hidden_size,
+            rank,
+            hidden_out_weight_bf16,
+            hidden_out_bias_bf16,
+        ),
     })
 }
 
@@ -629,6 +646,13 @@ fn load_or_compute_folded_markov_head_from_weights(
     }
 
     let expected_vocab_rows = draft_vocab.map_or(dims.vocab_size, DraftVocab::len);
+    let vocab_digest = compute_draft_vocab_digest(draft_vocab);
+    let hout_digest = compute_hidden_out_digest(
+        dims.hidden_size,
+        dims.markov_rank,
+        hidden_out_w_host,
+        hidden_out_b_host,
+    );
 
     if let Some(dir) = cache_dir {
         let unembed_sha = sha256_u16_le(unembed_host_bf16);
@@ -640,9 +664,13 @@ fn load_or_compute_folded_markov_head_from_weights(
             draft_vocab,
         );
         let cache_path = dir.join(format!("dspark-fold-{key_hex}.bin"));
-        if let Some(cached) =
-            try_read_fold_cache(&cache_path, expected_vocab_rows, dims.markov_rank)
-        {
+        if let Some(cached) = try_read_fold_cache(
+            &cache_path,
+            expected_vocab_rows,
+            dims.markov_rank,
+            vocab_digest,
+            hout_digest,
+        ) {
             return Ok(Arc::new(cached));
         }
 
@@ -736,16 +764,57 @@ fn fold_cache_key_hex(
     hex
 }
 
+fn compute_draft_vocab_digest(draft_vocab: Option<&DraftVocab>) -> [u8; 32] {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    match draft_vocab {
+        Some(vocab) => {
+            hasher.update([1u8]);
+            hasher.update((vocab.ids().len() as u64).to_le_bytes());
+            for &id in vocab.ids() {
+                hasher.update(id.to_le_bytes());
+            }
+        }
+        None => {
+            hasher.update([0u8]);
+        }
+    }
+    hasher.finalize().into()
+}
+
+fn compute_hidden_out_digest(
+    hidden_size: usize,
+    rank: usize,
+    hidden_out_w_bf16: &[u16],
+    hidden_out_b_bf16: &[u16],
+) -> [u8; 32] {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update((hidden_size as u64).to_le_bytes());
+    hasher.update((rank as u64).to_le_bytes());
+    hasher.update((hidden_out_w_bf16.len() as u64).to_le_bytes());
+    hash_u16_le_into(&mut hasher, hidden_out_w_bf16);
+    hasher.update((hidden_out_b_bf16.len() as u64).to_le_bytes());
+    hash_u16_le_into(&mut hasher, hidden_out_b_bf16);
+    hasher.finalize().into()
+}
+
 fn try_read_fold_cache(
     path: &Path,
     expected_vocab_rows: usize,
     expected_rank: usize,
+    draft_vocab_digest: [u8; 32],
+    hidden_out_digest: [u8; 32],
 ) -> Option<FoldedMarkovHead> {
-    let bytes = std::fs::read(path).ok()?;
     let weight_elems = expected_vocab_rows.checked_mul(expected_rank)?;
     let total_elems = weight_elems.checked_add(expected_vocab_rows)?;
     let expected_payload_bytes = total_elems.checked_mul(2)?;
     let expected_total_bytes = FOLD_CACHE_HEADER_BYTES.checked_add(expected_payload_bytes)?;
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() != expected_total_bytes as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
     if bytes.len() != expected_total_bytes {
         return None;
     }
@@ -781,6 +850,8 @@ fn try_read_fold_cache(
         fold_bias_bf16,
         vocab_rows: expected_vocab_rows,
         rank: expected_rank,
+        draft_vocab_digest,
+        hidden_out_digest,
     })
 }
 
@@ -1918,14 +1989,28 @@ impl<'ctx> DSparkDrafter<'ctx> {
         let markov_rnn_proj_aug = upload_u16(ctx, &stream, &rnn_proj_aug_host)?;
 
         // 5. Load-time FP64 folding of hidden_out into unembed (precomputed, cached, or parallel).
+        let expected_unembed_elems = dims.vocab_size.checked_mul(h).ok_or_else(|| {
+            ExecutorError::InvalidPackage("DSpark unembed dimension overflow".to_owned())
+        })?;
+        if (options.draft_vocab.is_some() || unembed.shared_device.is_none())
+            && unembed.host_bf16.len() != expected_unembed_elems
+        {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "unembed length mismatch: expected {expected_unembed_elems}, got {}",
+                unembed.host_bf16.len()
+            )));
+        }
         let expected_v_eff = options
             .draft_vocab
             .as_ref()
             .map_or(dims.vocab_size, |v| v.len());
+        let expected_weight_len = expected_v_eff.checked_mul(rank).ok_or_else(|| {
+            ExecutorError::InvalidPackage("precomputed_fold weight dimension overflow".to_owned())
+        })?;
         let folded: Arc<FoldedMarkovHead> = if let Some(precomputed) = &options.precomputed_fold {
             if precomputed.vocab_rows != expected_v_eff
                 || precomputed.rank != rank
-                || precomputed.fold_weight_bf16.len() != expected_v_eff * rank
+                || precomputed.fold_weight_bf16.len() != expected_weight_len
                 || precomputed.fold_bias_bf16.len() != expected_v_eff
             {
                 return Err(ExecutorError::InvalidPackage(format!(
@@ -1935,6 +2020,19 @@ impl<'ctx> DSparkDrafter<'ctx> {
                     precomputed.fold_weight_bf16.len(),
                     precomputed.fold_bias_bf16.len(),
                 )));
+            }
+            let expected_vocab_digest = compute_draft_vocab_digest(options.draft_vocab.as_deref());
+            if precomputed.draft_vocab_digest != expected_vocab_digest {
+                return Err(ExecutorError::InvalidPackage(
+                    "precomputed_fold draft_vocab digest mismatch".to_owned(),
+                ));
+            }
+            let expected_hout_digest =
+                compute_hidden_out_digest(h, rank, &hidden_out_w_host, &hidden_out_b_host);
+            if precomputed.hidden_out_digest != expected_hout_digest {
+                return Err(ExecutorError::InvalidPackage(
+                    "precomputed_fold hidden_out weights digest mismatch".to_owned(),
+                ));
             }
             Arc::clone(precomputed)
         } else {
@@ -4668,7 +4766,14 @@ mod tests {
         raw[last] ^= 0xff;
         std::fs::write(cache_file, &raw).unwrap();
         assert!(
-            try_read_fold_cache(cache_file, dims.vocab_size, dims.markov_rank).is_none(),
+            try_read_fold_cache(
+                cache_file,
+                dims.vocab_size,
+                dims.markov_rank,
+                folded1.draft_vocab_digest,
+                folded1.hidden_out_digest,
+            )
+            .is_none(),
             "corrupted payload SHA-256 must be rejected"
         );
         let folded3 = load_or_compute_folded_markov_head(
@@ -4682,7 +4787,14 @@ mod tests {
         .unwrap();
         assert_eq!(*folded1, *folded3);
         assert!(
-            try_read_fold_cache(cache_file, dims.vocab_size, dims.markov_rank).is_some(),
+            try_read_fold_cache(
+                cache_file,
+                dims.vocab_size,
+                dims.markov_rank,
+                folded1.draft_vocab_digest,
+                folded1.hidden_out_digest,
+            )
+            .is_some(),
             "recompute must atomically repair the corrupted cache file"
         );
 
@@ -4750,6 +4862,63 @@ mod tests {
                 },
                 dims,
                 opts_bad_precomputed,
+            )
+            .is_err()
+        );
+
+        // Short host_bf16 with precomputed_fold must return Err(InvalidPackage), never panic (P1-2).
+        let opts_short_unembed = DSparkOptions {
+            max_slots: 2,
+            max_context: 16,
+            max_batch: 1,
+            max_drafts: 4,
+            max_absorb_tokens: 8,
+            cublas_workspace_bytes: 4096,
+            draft_vocab: Some(Arc::clone(&draft_vocab)),
+            precomputed_fold: Some(Arc::clone(&folded_pruned)),
+            mock_cublas: true,
+            ..DSparkOptions::default()
+        };
+        assert!(
+            DSparkDrafter::load_with_dims(
+                &ctx,
+                &validated,
+                &kernel_dirs,
+                DSparkUnembed {
+                    host_bf16: &unembed_host[..dims.hidden_size], // truncated
+                    shared_device: None,
+                },
+                dims,
+                opts_short_unembed,
+            )
+            .is_err()
+        );
+
+        // Same-length (128) different draft_vocab IDs with precomputed_fold must be rejected (P2-1).
+        let alt_vocab = Arc::new(DraftVocab::new((1..129).collect()).unwrap());
+        let opts_wrong_vocab = DSparkOptions {
+            max_slots: 2,
+            max_context: 16,
+            max_batch: 1,
+            max_drafts: 4,
+            max_absorb_tokens: 8,
+            cublas_workspace_bytes: 4096,
+            draft_vocab: Some(alt_vocab),
+            precomputed_fold: Some(Arc::clone(&folded_pruned)),
+            mock_cublas: true,
+            ..DSparkOptions::default()
+        };
+        assert!(
+            DSparkDrafter::load_with_dims(
+                &ctx,
+                &validated,
+                &kernel_dirs,
+                DSparkUnembed {
+                    host_bf16: &unembed_host,
+                    shared_device: None,
+                },
+                dims,
+                opts_wrong_vocab,
             )
             .is_err()
         );

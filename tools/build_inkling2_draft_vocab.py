@@ -3,13 +3,14 @@
 
 Reads HuggingFace `tokenizer.json` (`model.vocab` + `added_tokens`) from
 `--checkpoint DIR` or `--tokenizer-json FILE` and builds a deduplicated integer
-token-ID list of exact `--size N` (default 32768; `128 <= N <= 201024`,
-`N % 128 == 0`, matching `DRAFT_VOCAB_ROW_ALIGN = 128`):
+token-ID list of exact `--size N` (default 32768; `128 <= N <= 199936`,
+`N % 128 == 0`, matching `DRAFT_VOCAB_ROW_ALIGN = 128` and `DSparkOptions::validate`'s
+`DSPARK_UNPADDED_VOCAB_SIZE = 200058` bound):
 
-1. All `added_tokens` IDs in `0..201024` sorted ascending (for Inkling-2-Mini,
+1. All `added_tokens` IDs in `0..200058` sorted ascending (for Inkling-2-Mini,
    IDs `199998..=200057`, preserving EOS, thinking, text, tool-call, and
    end-sampling special tokens).
-2. Regular BPE vocabulary IDs in `0..201024` (excluding any already-added
+2. Regular BPE vocabulary IDs in `0..200058` (excluding any already-added
    special IDs) sorted ascending by ID (`0, 1, 2, ...`, exact tiktoken BPE
    merge-rank / frequency order).
 
@@ -32,8 +33,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-MAX_VOCAB_SIZE = 201_024
+UNPADDED_VOCAB_SIZE = 200_058
 DRAFT_VOCAB_ROW_ALIGN = 128
+MAX_DRAFT_VOCAB_SIZE = (UNPADDED_VOCAB_SIZE // DRAFT_VOCAB_ROW_ALIGN) * DRAFT_VOCAB_ROW_ALIGN
 DEFAULT_DRAFT_VOCAB_SIZE = 32_768
 
 
@@ -42,11 +44,11 @@ def validate_size(size: int) -> None:
         isinstance(size, bool)
         or not isinstance(size, int)
         or size < DRAFT_VOCAB_ROW_ALIGN
-        or size > MAX_VOCAB_SIZE
+        or size > MAX_DRAFT_VOCAB_SIZE
         or size % DRAFT_VOCAB_ROW_ALIGN != 0
     ):
         raise ValueError(
-            f"--size must be an integer in {DRAFT_VOCAB_ROW_ALIGN}..={MAX_VOCAB_SIZE} "
+            f"--size must be an integer in {DRAFT_VOCAB_ROW_ALIGN}..={MAX_DRAFT_VOCAB_SIZE} "
             f"and a multiple of {DRAFT_VOCAB_ROW_ALIGN}, got {size!r}"
         )
 
@@ -66,7 +68,7 @@ def _extract_tokenizer_ids(tokenizer_data: dict[str, Any]) -> tuple[list[int], l
         tid = entry.get("id")
         if isinstance(tid, bool) or not isinstance(tid, int):
             raise ValueError(f"added_tokens entry has non-integer id: {tid!r}")
-        if 0 <= tid < MAX_VOCAB_SIZE:
+        if 0 <= tid < UNPADDED_VOCAB_SIZE:
             special_set.add(tid)
 
     model = tokenizer_data.get("model")
@@ -79,11 +81,11 @@ def _extract_tokenizer_ids(tokenizer_data: dict[str, Any]) -> tuple[list[int], l
         for token, tid in raw_vocab.items():
             if isinstance(tid, bool) or not isinstance(tid, int):
                 raise ValueError(f"model.vocab entry {token!r} has non-integer id: {tid!r}")
-            if 0 <= tid < MAX_VOCAB_SIZE and tid not in special_set:
+            if 0 <= tid < UNPADDED_VOCAB_SIZE and tid not in special_set:
                 bpe_set.add(tid)
     elif isinstance(raw_vocab, list):
         for tid in range(len(raw_vocab)):
-            if tid < MAX_VOCAB_SIZE and tid not in special_set:
+            if tid < UNPADDED_VOCAB_SIZE and tid not in special_set:
                 bpe_set.add(tid)
     else:
         raise ValueError("tokenizer.json 'model.vocab' must be a JSON object or list")
@@ -110,7 +112,7 @@ def build_draft_vocab_ids(
     needed_bpe = size - len(special_ids)
     if len(bpe_ids) < needed_bpe:
         raise ValueError(
-            f"tokenizer has only {len(special_ids) + len(bpe_ids)} valid IDs < {MAX_VOCAB_SIZE} "
+            f"tokenizer has only {len(special_ids) + len(bpe_ids)} valid IDs < {UNPADDED_VOCAB_SIZE} "
             f"(special={len(special_ids)}, bpe={len(bpe_ids)}), cannot build --size {size}"
         )
 
@@ -163,7 +165,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=DEFAULT_DRAFT_VOCAB_SIZE,
         help=(
-            f"Exact output vocabulary size ({DRAFT_VOCAB_ROW_ALIGN}..={MAX_VOCAB_SIZE}, "
+            f"Exact output vocabulary size ({DRAFT_VOCAB_ROW_ALIGN}..={MAX_DRAFT_VOCAB_SIZE}, "
             f"multiple of {DRAFT_VOCAB_ROW_ALIGN}; default {DEFAULT_DRAFT_VOCAB_SIZE})."
         ),
     )
