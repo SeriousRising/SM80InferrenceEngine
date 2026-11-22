@@ -200,6 +200,8 @@ inline float __uint_as_float(uint32_t u) {
   return v;
 }
 
+inline float __ldg(const float* p) { return *p; }
+
 inline float rsqrtf(float x) {
   return 1.0f / std::sqrt(x);
 }
@@ -610,7 +612,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
             topk_sha = hashlib.sha256((out_dir / inkling_ops_cuda.TOPK_CUBIN_NAME).read_bytes()).hexdigest()
             self.assertNotEqual(ops_sha, topk_sha)
 
-            self.assertEqual(len(manifest["kernels"]), 24)
+            self.assertEqual(len(manifest["kernels"]), 33)
             seen_names = set()
             for kernel in manifest["kernels"]:
                 name = kernel["name"]
@@ -651,6 +653,35 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                     f"argument count mismatch for {name}: cu={len(param_list)} vs manifest={len(args)}",
                 )
 
+    def test_ik7_launch_contracts(self) -> None:
+        expected_grids = {
+            "attn_residual_fast_cuda": "(M, 1, 1)",
+            "attn_residual_rmsnorm_bf16_cuda": "(M, 1, 1)",
+            "static_sconv4_par_cuda": "(M, cdiv(N, 256), 1)",
+            "static_sconv4_epilogue_par_cuda": "(M, cdiv(N, 256), 1)",
+            "dynamic_sconv4_par_cuda": "(M, cdiv(N, 256), 1)",
+            "sconv4_advance_state_cuda": "(B, cdiv(N, 256), 1)",
+            "sconv4_commit_batched_cuda": "(B, cdiv(N, 256), M)",
+            "dspark_pack_rnn_in_cuda": "(B, cdiv(N, 256), 1)",
+            "dspark_markov_rnn_step_aug_cuda": "(B, cdiv(N, 256), 1)",
+        }
+        planned = [name for group, _ in test_inkling_ops_cuda.IK7_CHECKS for name in group["kernels"]]
+        self.assertCountEqual(planned, expected_grids)
+        configs = {cfg[0]: cfg for cfg in inkling_ops_cuda.KERNEL_CONFIGS}
+        self.assertEqual(configs["attn_residual_cuda"][2], configs["attn_residual_fast_cuda"][2])
+        self.assertEqual(configs["sconv4_commit_batched_cuda"][2][0], ("pool_ptrs_bytes", "*u8"))
+        source = inkling_ops_cuda.OPS_SOURCE_FILE.read_text()
+        cuda_types = {"*fp32": "float*", "*bf16": "__nv_bfloat16*", "*i32": "int32_t*",
+                      "*u8": "uint8_t*", "fp32": "float", "i32": "int32_t"}
+        for name, grid in expected_grids.items():
+            with self.subTest(kernel=name):
+                _, _, args, warps, dynamic_smem, actual_grid, _ = configs[name]
+                self.assertEqual((warps, dynamic_smem, actual_grid), (8, 0, grid))
+                signature = source.split(f" {name}(", 1)[1].split(")", 1)[0]
+                params = [p.replace("__restrict__", "").replace("const ", "").split()
+                          for p in signature.split(",")]
+                self.assertEqual(params, [[cuda_types[t], arg] for arg, t in args])
+
     def test_ptxas_verifier_rejects_spills_smem_and_missing(self) -> None:
         combined = _sample_ptxas_for_cubin(inkling_ops_cuda.OPS_CUBIN_NAME) + _sample_ptxas_for_cubin(
             inkling_ops_cuda.TOPK_CUBIN_NAME
@@ -686,7 +717,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
             )
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(len(payload["kernels"]), 24)
+            self.assertEqual(len(payload["kernels"]), 33)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self) -> None:
@@ -734,6 +765,51 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                 driver.load_pack(pack_dir)
 
 
+def _ik7_host_wrappers() -> str:
+    """Compile calls with manifest argument types against the actual CUDA definitions."""
+    names = {name for group, _ in test_inkling_ops_cuda.IK7_CHECKS for name in group["kernels"]}
+    names.update(["attn_residual_cuda", "rmsnorm_f32_to_bf16_cuda"])
+    types = {"*fp32": "float*", "*bf16": "__nv_bfloat16*", "*i32": "int32_t*",
+             "*u8": "uint8_t*", "i32": "int32_t", "fp32": "float"}
+    wrappers = [f'#include "{inkling_ops_cuda.OPS_SOURCE_FILE}"']
+    for name, _, args, *_ in inkling_ops_cuda.KERNEL_CONFIGS:
+        if name in names:
+            params = ", ".join(f"{types[t]} {a}" for a, t in args)
+            passed = ", ".join(a for a, _ in args)
+            mode = "parallel" if name.startswith(("attn_", "rmsnorm_")) else "serial"
+            wrappers.append(
+                f'extern "C" void sim_{name}(int gx, int gy, int gz, {params}) {{'
+                f'  sim_state().run_{mode}(dim3(gx, gy, gz), [=]() {{ {name}({passed}); }});'
+                f'}}'
+            )
+    return "\n".join(wrappers)
+
+
+class HostParity:
+    def __init__(self, lib: ctypes.CDLL) -> None:
+        self.lib = lib
+
+    @staticmethod
+    def upload(array: np.ndarray) -> np.ndarray:
+        return array.copy(order="C")
+
+    @staticmethod
+    def download(array: np.ndarray) -> np.ndarray:
+        return array
+
+    @staticmethod
+    def address(array: np.ndarray) -> int:
+        return array.ctypes.data
+
+    def launch(self, name: str, grid: tuple, *args) -> None:
+        packed = [
+            ctypes.c_int32(a) if isinstance(a, int) else
+            ctypes.c_float(a) if isinstance(a, float) else _ptr(a)
+            for a in args
+        ]
+        getattr(self.lib, "sim_" + name)(*grid, *packed)
+
+
 class InklingOpsCudaHostParityTest(unittest.TestCase):
     """Compile the actual .cu files with g++ and test EVERY kernel against reference_inkling2.py."""
 
@@ -751,6 +827,8 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
         dispatch_cpp = tmp / "dispatch.cpp"
         dispatch_cpp.write_text(HOST_DISPATCH_CPP, encoding="utf-8")
 
+        sim_ops = tmp / "sim_ops.cpp"
+        sim_ops.write_text(_ik7_host_wrappers(), encoding="utf-8")
         ops_obj = tmp / "inkling_ops.o"
         topk_obj = tmp / "lm_topk_softcap.o"
         disp_obj = tmp / "dispatch.o"
@@ -769,7 +847,7 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
         ]
         # Compile each .cu as its own C++17 translation unit (catches any syntax/warning/ABI issues).
         subprocess.run(
-            [*common_flags, "-x", "c++", "-c", str(inkling_ops_cuda.OPS_SOURCE_FILE), "-o", str(ops_obj)],
+            [*common_flags, "-x", "c++", "-c", str(sim_ops), "-o", str(ops_obj)],
             check=True,
         )
         subprocess.run(
@@ -789,6 +867,13 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls._tmp_ctx.cleanup()
+
+    def test_ik7_kernel_parity(self) -> None:
+        io = HostParity(self._lib)
+        for group, check in test_inkling_ops_cuda.IK7_CHECKS:
+            for case in group["cases"]:
+                with self.subTest(group=group["group"], case=case):
+                    check(io, case)
 
     def test_attn_residual_cuda_parity(self) -> None:
         rng = np.random.default_rng(101)
