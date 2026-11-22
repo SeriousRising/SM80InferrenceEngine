@@ -1058,6 +1058,7 @@ pub(crate) mod mock {
         context_history: Vec<usize>,
         resource_contexts: HashMap<usize, usize>,
         next_handle: usize,
+        next_device_address: Option<DevicePointer>,
         host_allocations: Vec<Box<[u8]>>,
         functions: HashMap<usize, String>,
         launches: Vec<LaunchRecord>,
@@ -1183,6 +1184,14 @@ pub(crate) mod mock {
 
     pub(crate) fn allocations() -> Vec<(DevicePointer, usize)> {
         STATE.with(|state| state.borrow().allocations.clone())
+    }
+
+    pub(crate) fn use_disjoint_device_addresses() {
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            assert!(state.allocations.is_empty());
+            state.next_device_address = Some(1 << 32);
+        });
     }
 
     pub(crate) fn set_memory_info(free: usize, total: usize) {
@@ -1697,14 +1706,23 @@ pub(crate) mod mock {
     ) -> DriverResult {
         let result = record(Operation::MemoryAllocate);
         if result == 0 {
-            STATE.with(|state| state.borrow_mut().allocated_bytes += bytes);
+            let mock_handle = handle() as DevicePointer;
+            let address = STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                let address = if let Some(next) = &mut state.next_device_address {
+                    let address = *next;
+                    *next += (bytes as u64).next_multiple_of(256);
+                    address
+                } else {
+                    mock_handle
+                };
+                state.allocated_bytes += bytes;
+                state.allocations.push((address, bytes));
+                address
+            });
             // SAFETY: mock receives the same valid output pointer as the real driver.
-            unsafe { *pointer = handle() as DevicePointer };
-            // SAFETY: the output pointer was just initialized above.
-            register(unsafe { *pointer } as usize);
-            // SAFETY: as above.
-            let allocation = (unsafe { *pointer }, bytes);
-            STATE.with(|state| state.borrow_mut().allocations.push(allocation));
+            unsafe { *pointer = address };
+            register(address as usize);
         }
         result
     }

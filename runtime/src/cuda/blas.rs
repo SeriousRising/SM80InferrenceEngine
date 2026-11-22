@@ -2,13 +2,16 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
-use super::cublaslt::{Algorithm, BatchedShape, Candidate, CublasLt, Handle, Plan};
+use super::cublaslt::{
+    Algorithm, BatchedShape, Candidate, CublasLt, Handle, Plan, STRIDED_BATCH_ALIGNMENT_BYTES,
+};
 use super::{CaptureStatus, Context, CudaError, DeviceBuffer, Resource, Result, Stream};
 
 static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -521,17 +524,30 @@ impl<'ctx> Blas<'ctx> {
         shape: BatchedShape,
         f32_output: bool,
     ) -> Result<()> {
+        let out_elem_bytes = if f32_output {
+            size_of::<f32>()
+        } else {
+            size_of::<u16>()
+        };
+        shape.validate(out_elem_bytes)?;
         self.context.make_current()?;
-        let mut plans = self.batched_plans(f32_output).borrow_mut();
-        if let std::collections::hash_map::Entry::Vacant(entry) = plans.entry(shape) {
-            let plan = if f32_output {
-                self.library
-                    .plan_f32_strided_batched(self.handle, shape, workspace_limit)?
-            } else {
-                self.library
-                    .plan_strided_batched(self.handle, shape, workspace_limit)?
-            };
-            entry.insert(plan);
+        let plans = self.batched_plans(f32_output);
+        if plans
+            .borrow()
+            .get(&shape)
+            .is_some_and(|plan| plan.workspace_bytes <= workspace_limit)
+        {
+            return Ok(());
+        }
+        let plan = if f32_output {
+            self.library
+                .plan_f32_strided_batched(self.handle, shape, workspace_limit)?
+        } else {
+            self.library
+                .plan_strided_batched(self.handle, shape, workspace_limit)?
+        };
+        if let Some(old_plan) = plans.borrow_mut().insert(shape, plan) {
+            self.library.destroy_plan(&old_plan)?;
         }
         Ok(())
     }
@@ -549,8 +565,8 @@ impl<'ctx> Blas<'ctx> {
         f32_output: bool,
     ) -> Result<()> {
         self.context.make_current()?;
-        let count = shape.validate()? as usize;
-        let address = |what, len, base: u64, offset, stride, rows, cols, elem_bytes| {
+        let count = shape.validate(size_of::<Y>())? as usize;
+        let address_range = |what, len, base: u64, offset, stride, rows, cols, elem_bytes| {
             let needed = (count - 1)
                 .checked_mul(usize::try_from(stride).map_err(|_| CudaError::SizeOverflow(what))?)
                 .and_then(|tail| tail.checked_add(offset))
@@ -567,12 +583,15 @@ impl<'ctx> Blas<'ctx> {
                     actual: len,
                 });
             }
-            offset
-                .checked_mul(elem_bytes)
-                .and_then(|bytes| base.checked_add(bytes as u64))
-                .ok_or(CudaError::SizeOverflow(what))
+            let address_at = |index: usize| {
+                index
+                    .checked_mul(elem_bytes)
+                    .and_then(|bytes| base.checked_add(bytes as u64))
+                    .ok_or(CudaError::SizeOverflow(what))
+            };
+            Ok(address_at(offset)?..address_at(needed)?)
         };
-        let x_addr = address(
+        let x_range = address_range(
             "batched GEMM input",
             x.len(),
             x.raw_address(),
@@ -582,7 +601,7 @@ impl<'ctx> Blas<'ctx> {
             shape.k,
             size_of::<u16>(),
         )?;
-        let w_addr = address(
+        let w_range = address_range(
             "batched GEMM weight",
             w.len(),
             w.raw_address(),
@@ -592,7 +611,7 @@ impl<'ctx> Blas<'ctx> {
             shape.k,
             size_of::<u16>(),
         )?;
-        let y_addr = address(
+        let y_range = address_range(
             "batched GEMM output",
             y.len(),
             y.raw_address(),
@@ -602,32 +621,61 @@ impl<'ctx> Blas<'ctx> {
             shape.n,
             size_of::<Y>(),
         )?;
+        let workspace_addr = workspace.raw_address();
+        let workspace_bytes = workspace.byte_len();
+        let aligned = |addr| addr % u64::from(STRIDED_BATCH_ALIGNMENT_BYTES) == 0;
+        if ![x_range.start, w_range.start, y_range.start]
+            .into_iter()
+            .all(aligned)
+            || (workspace_bytes > 0 && !aligned(workspace_addr))
+        {
+            return Err(CudaError::InvalidLaunch(
+                "strided-batched GEMM device addresses must be 16-byte aligned",
+            ));
+        }
+        let overlaps = |a: &Range<u64>, b: &Range<u64>| a.start < b.end && b.start < a.end;
+        if overlaps(&y_range, &x_range) || overlaps(&y_range, &w_range) {
+            return Err(CudaError::InvalidLaunch(
+                "strided-batched GEMM output overlaps input or weight buffer",
+            ));
+        }
         let plans = self.batched_plans(f32_output);
-        if !plans.borrow().contains_key(&shape) {
+        let needs_plan = plans
+            .borrow()
+            .get(&shape)
+            .is_none_or(|plan| plan.workspace_bytes > workspace_bytes);
+        if needs_plan {
             if stream.capture_status()? != CaptureStatus::None {
                 return Err(CudaError::InvalidLaunch(
                     "strided-batched GEMM needs a preplanned shape during stream capture",
                 ));
             }
-            self.preplan_strided_batched(workspace.byte_len(), shape, f32_output)?;
+            self.preplan_strided_batched(workspace_bytes, shape, f32_output)?;
         }
         let plans = plans.borrow();
         let plan = &plans[&shape];
-        if plan.workspace_bytes > workspace.byte_len() {
-            return Err(CudaError::InvalidLength {
-                what: "cuBLASLt workspace",
-                expected: plan.workspace_bytes,
-                actual: workspace.byte_len(),
-            });
+        if plan.workspace_bytes > 0 {
+            let workspace_end = workspace_addr
+                .checked_add(workspace_bytes as u64)
+                .ok_or(CudaError::SizeOverflow("cuBLASLt workspace"))?;
+            let workspace_range = workspace_addr..workspace_end;
+            if [&x_range, &w_range, &y_range]
+                .into_iter()
+                .any(|range| overlaps(&workspace_range, range))
+            {
+                return Err(CudaError::InvalidLaunch(
+                    "strided-batched GEMM workspace overlaps a matrix buffer",
+                ));
+            }
         }
         self.library.matmul(
             self.handle,
             plan,
-            w_addr,
-            x_addr,
-            y_addr,
-            workspace.raw_address(),
-            workspace.byte_len(),
+            w_range.start,
+            x_range.start,
+            y_range.start,
+            workspace_addr,
+            workspace_bytes,
             stream.inner.handle.get(),
         )?;
         stream.inner.submit([

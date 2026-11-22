@@ -763,15 +763,15 @@ mod blas {
         let stream = context.stream().unwrap();
         let blas = blas(&context);
         assert!(blas.supports_strided_batch());
-        let x = context.allocate::<u16>(32).unwrap();
-        let w = context.allocate::<u16>(44).unwrap();
-        let y = context.allocate::<u16>(24).unwrap();
-        let yf = context.allocate::<f32>(24).unwrap();
+        let x = context.allocate::<u16>(48).unwrap();
+        let w = context.allocate::<u16>(68).unwrap();
+        let y = context.allocate::<u16>(30).unwrap();
+        let yf = context.allocate::<f32>(30).unwrap();
         let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
 
-        blas.preplan_bf16_strided_batched(WORKSPACE, 2, 3, 4, 3, 15, 10, 8)
+        blas.preplan_bf16_strided_batched(WORKSPACE, 2, 3, 4, 3, 16, 16, 8)
             .unwrap();
-        blas.preplan_bf16_to_f32_strided_batched(WORKSPACE, 2, 3, 4, 3, 0, 10, 8)
+        blas.preplan_bf16_to_f32_strided_batched(WORKSPACE, 2, 3, 4, 3, 0, 16, 8)
             .unwrap();
         let layouts = blas_mock::layouts();
         let calls = blas_mock::calls();
@@ -782,9 +782,9 @@ mod blas {
                 break;
             }
             let strides = if plans == 0 {
-                [15_i64, 10, 8]
+                [16_i64, 16, 8]
             } else {
-                [0_i64, 10, 8]
+                [0_i64, 16, 8]
             };
             let expected: Vec<_> = expected_layouts
                 .by_ref()
@@ -836,18 +836,18 @@ mod blas {
             .unwrap();
         assert!(matches!(
             blas.gemm_bf16_strided_batched(
-                &stream, &workspace, &x, &w, &y, 3, 2, 2, 2, 3, 4, 3, 14, 10, 8
+                &stream, &workspace, &x, &w, &y, 8, 8, 8, 2, 3, 4, 3, 24, 16, 8
             ),
             Err(CudaError::InvalidLaunch(
                 "strided-batched GEMM needs a preplanned shape during stream capture"
             ))
         ));
         blas.gemm_bf16_strided_batched(
-            &stream, &workspace, &x, &w, &y, 3, 2, 2, 2, 3, 4, 3, 15, 10, 8,
+            &stream, &workspace, &x, &w, &y, 8, 8, 8, 2, 3, 4, 3, 16, 16, 8,
         )
         .unwrap();
         blas.gemm_bf16_to_f32_strided_batched(
-            &stream, &workspace, &x, &w, &yf, 3, 2, 2, 2, 3, 4, 3, 0, 10, 8,
+            &stream, &workspace, &x, &w, &yf, 8, 8, 8, 2, 3, 4, 3, 0, 16, 8,
         )
         .unwrap();
         let _graph = stream.end_capture().unwrap();
@@ -855,12 +855,12 @@ mod blas {
         assert_eq!(calls.len(), 2);
         for (i, (call, output)) in calls
             .iter()
-            .zip([y.raw_address() + 4, yf.raw_address() + 8])
+            .zip([y.raw_address() + 16, yf.raw_address() + 32])
             .enumerate()
         {
             assert!(
                 matches!(call, Call::Matmul { a, b, c, d, a_layout, b_layout, d_layout, .. }
-                if *a == w.raw_address() + 4 && *b == x.raw_address() + 6
+                if *a == w.raw_address() + 16 && *b == x.raw_address() + 16
                 && *c == output && *d == output
                 && [*a_layout, *b_layout, *d_layout] == layouts[i * 3..i * 3 + 3])
             );
@@ -878,12 +878,213 @@ mod blas {
     }
 
     #[test]
+    fn strided_batched_gemm_rejects_overlapping_device_ranges() {
+        let context = context();
+        mock::use_disjoint_device_addresses();
+        let stream = context.stream().unwrap();
+        let blas = blas(&context);
+        let shared = context.allocate::<u16>(3 * 16384).unwrap();
+        let other = context.allocate::<u16>(2 * 16384).unwrap();
+        let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
+        blas_mock::clear_calls();
+        assert!(matches!(
+            blas.gemm_bf16_strided_batched(
+                &stream, &workspace, &shared, &other, &shared, 0, 0, 16384, 128, 128, 128, 2,
+                16384, 16384, 16384,
+            ),
+            Err(CudaError::InvalidLaunch(
+                "strided-batched GEMM output overlaps input or weight buffer"
+            ))
+        ));
+        let x = context.allocate::<u16>(16).unwrap();
+        let w = context.allocate::<u16>(64).unwrap();
+        let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
+        assert!(matches!(
+            blas.gemm_bf16_strided_batched(
+                &stream, &workspace, &x, &w, &w, 0, 0, 0, 1, 8, 8, 2, 0, 8, 8,
+            ),
+            Err(CudaError::InvalidLaunch(
+                "strided-batched GEMM output overlaps input or weight buffer"
+            ))
+        ));
+        assert!(blas_mock::calls().is_empty());
+
+        let y = DeviceBuffer::<u16> {
+            allocation: workspace.allocation.clone(),
+            len: workspace.byte_len() / size_of::<u16>(),
+            brand: std::marker::PhantomData,
+            element: std::marker::PhantomData,
+        };
+        blas.preplan_bf16_strided_batched(WORKSPACE, 1, 8, 8, 2, 0, 8, 8)
+            .unwrap();
+        blas_mock::clear_calls();
+        assert!(matches!(
+            blas.gemm_bf16_strided_batched(
+                &stream,
+                &workspace,
+                &x,
+                &w,
+                &y,
+                0,
+                0,
+                HEURISTIC_WORKSPACE / 2,
+                1,
+                8,
+                8,
+                2,
+                0,
+                8,
+                8,
+            ),
+            Err(CudaError::InvalidLaunch(
+                "strided-batched GEMM workspace overlaps a matrix buffer"
+            ))
+        ));
+        assert!(blas_mock::calls().is_empty());
+    }
+
+    #[test]
+    fn strided_batched_gemm_uses_16_byte_alignment() {
+        let context = context();
+        mock::use_disjoint_device_addresses();
+        let stream = context.stream().unwrap();
+        let blas = blas(&context);
+        let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
+        let y = context.allocate::<u16>(128).unwrap();
+        let x = context.allocate::<u16>(2 * 4608 + 1).unwrap();
+        let w = context.allocate::<u16>(2 * 64 * 4608).unwrap();
+        let down = |x_offset| {
+            blas.gemm_bf16_strided_batched(
+                &stream,
+                &workspace,
+                &x,
+                &w,
+                &y,
+                x_offset,
+                0,
+                0,
+                1,
+                64,
+                4608,
+                2,
+                64 * 4608,
+                4608,
+                64,
+            )
+        };
+        blas_mock::clear_calls();
+        down(0).unwrap();
+        let calls = blas_mock::calls();
+        let before_heuristic = calls
+            .iter()
+            .take_while(|call| !matches!(call, Call::Heuristic { .. }));
+        assert_eq!(
+            before_heuristic
+                .filter_map(|call| match call {
+                    Call::PreferenceSetAttribute { attribute, value }
+                        if (5..=8).contains(attribute) =>
+                    {
+                        Some((*attribute, *value))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [(5, 16), (6, 16), (7, 16), (8, 16)],
+        );
+        assert_eq!(blas_mock::matmul_algorithms().len(), 1);
+
+        blas_mock::clear_calls();
+        assert!(matches!(down(1), Err(CudaError::InvalidLaunch(_))));
+        assert!(matches!(
+            blas.preplan_bf16_strided_batched(16, 1, 3, 8, 2, 24, 8, 3),
+            Err(CudaError::InvalidLaunch(_))
+        ));
+        assert!(matches!(
+            blas.gemm_bf16_strided_batched(
+                &stream, &workspace, &x, &w, &y, 0, 0, 0, 1, 3, 8, 2, 24, 8, 3,
+            ),
+            Err(CudaError::InvalidLaunch(_))
+        ));
+        assert!(matches!(
+            blas.preplan_bf16_to_f32_strided_batched(16, 1, 2, 8, 2, 16, 8, 2),
+            Err(CudaError::InvalidLaunch(_))
+        ));
+        assert!(blas_mock::calls().is_empty());
+    }
+
+    #[test]
+    fn strided_batched_preplan_replaces_cached_plan_only_when_a_tighter_plan_fits() {
+        let context = context();
+        let blas = blas(&context);
+        let preplan = |limit| blas.preplan_bf16_to_f32_strided_batched(limit, 1, 8, 8, 2, 0, 8, 8);
+        preplan(WORKSPACE).unwrap();
+        blas_mock::clear_calls();
+        assert!(matches!(
+            preplan(1),
+            Err(CudaError::InvalidLength {
+                what: "cuBLASLt workspace",
+                expected: HEURISTIC_WORKSPACE,
+                actual: 1,
+            })
+        ));
+        assert!(blas_mock::calls().contains(&Call::Heuristic { requested: 1 }));
+        blas_mock::clear_calls();
+        preplan(WORKSPACE).unwrap();
+        assert!(blas_mock::calls().is_empty());
+
+        blas_mock::set_heuristic_results(vec![blas_mock::MockHeuristicResult::valid(0xA1, 1)]);
+        preplan(1).unwrap();
+        let calls = blas_mock::calls();
+        assert_eq!(calls.iter().filter(|c| **c == Call::DescDestroy).count(), 1);
+        assert_eq!(
+            calls.iter().filter(|c| **c == Call::LayoutDestroy).count(),
+            3
+        );
+        blas_mock::clear_calls();
+        preplan(1).unwrap();
+        assert!(blas_mock::calls().is_empty());
+    }
+
+    #[test]
+    fn strided_batched_gemm_replans_for_smaller_workspace_outside_capture() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        let blas = blas(&context);
+        let x = context.allocate::<u16>(16).unwrap();
+        let w = context.allocate::<u16>(64).unwrap();
+        let y = context.allocate::<u16>(16).unwrap();
+        let workspace = context.allocate::<u8>(16).unwrap();
+        let gemm = || {
+            blas.gemm_bf16_strided_batched(
+                &stream, &workspace, &x, &w, &y, 0, 0, 0, 1, 8, 8, 2, 0, 8, 8,
+            )
+        };
+        blas.preplan_bf16_strided_batched(WORKSPACE, 1, 8, 8, 2, 0, 8, 8)
+            .unwrap();
+        blas_mock::set_heuristic_results(vec![blas_mock::MockHeuristicResult::valid(0xA1, 16)]);
+        blas_mock::clear_calls();
+        stream
+            .begin_capture(super::super::CaptureMode::Global)
+            .unwrap();
+        assert!(matches!(gemm(), Err(CudaError::InvalidLaunch(_))));
+        let _graph = stream.end_capture().unwrap();
+        assert!(blas_mock::calls().is_empty());
+
+        gemm().unwrap();
+        assert!(blas_mock::calls().contains(&Call::DescDestroy));
+        assert_eq!(
+            blas_mock::matmul_algorithms(),
+            [[0xA1, 0, 0, 0, 0, 0, 0, 0]]
+        );
+    }
+
+    #[test]
     fn strided_batched_gemm_rejects_invalid_shapes_ranges_and_missing_api() {
         let context = context();
         let stream = context.stream().unwrap();
         let blas = blas(&context);
-        let x = context.allocate::<u16>(32).unwrap();
-        let w = context.allocate::<u16>(44).unwrap();
+        let x = context.allocate::<u16>(48).unwrap();
+        let w = context.allocate::<u16>(52).unwrap();
         let y = context.allocate::<f32>(24).unwrap();
         let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
         let gemm = |offsets: [usize; 3], [m, n, k, batches]: [u32; 4], [sw, sx, sy]: [i64; 3]| {
@@ -894,15 +1095,17 @@ mod blas {
         };
         blas_mock::clear_calls();
         for (shape, strides) in [
-            ([0, 3, 4, 3], [15, 10, 8]),
-            ([2, 0, 4, 3], [15, 10, 8]),
-            ([2, 3, 0, 3], [15, 10, 8]),
-            ([2, 3, 4, 0], [15, 10, 8]),
-            ([2, 3, 4, u32::MAX], [15, 10, 8]),
-            ([2, 3, 4, 3], [-1, 10, 8]),
-            ([2, 3, 4, 3], [15, -1, 8]),
-            ([2, 3, 4, 3], [15, 10, -1]),
-            ([2, 3, 4, 3], [15, 10, 5]),
+            ([0, 3, 4, 3], [16, 16, 8]),
+            ([2, 0, 4, 3], [16, 16, 8]),
+            ([2, 3, 0, 3], [16, 16, 8]),
+            ([2, 3, 4, 0], [16, 16, 8]),
+            ([2, 3, 4, u32::MAX], [16, 16, 8]),
+            ([2, 3, 4, 3], [-1, 16, 8]),
+            ([2, 3, 4, 3], [16, -1, 8]),
+            ([2, 3, 4, 3], [16, 16, -1]),
+            ([2, 3, 4, 3], [16, 16, 4]),
+            ([2, 3, 4, 3], [15, 16, 8]),
+            ([2, 3, 4, 3], [16, 15, 8]),
         ] {
             assert!(matches!(
                 gemm([0; 3], shape, strides),
@@ -910,19 +1113,19 @@ mod blas {
             ));
         }
         for (offsets, name, need, len) in [
-            ([5, 0, 0], "batched GEMM input", 33, 32),
-            ([0, 3, 0], "batched GEMM weight", 45, 44),
+            ([9, 0, 0], "batched GEMM input", 49, 48),
+            ([0, 9, 0], "batched GEMM weight", 53, 52),
             ([0, 0, 3], "batched GEMM output", 25, 24),
         ] {
-            assert!(matches!(gemm(offsets, [2, 3, 4, 3], [15, 10, 8]),
+            assert!(matches!(gemm(offsets, [2, 3, 4, 3], [16, 16, 8]),
                 Err(CudaError::InvalidLength { what, expected, actual }) if (what, expected, actual) == (name, need, len)));
         }
         assert!(matches!(
-            gemm([usize::MAX, 0, 0], [2, 3, 4, 3], [15, 10, 8]),
+            gemm([usize::MAX, 0, 0], [2, 3, 4, 3], [16, 16, 8]),
             Err(CudaError::SizeOverflow(_))
         ));
         assert!(matches!(
-            gemm([0; 3], [2, 3, 4, 4], [15, i64::MAX, 8]),
+            gemm([0; 3], [2, 3, 4, 4], [16, i64::MAX - 7, 8]),
             Err(CudaError::SizeOverflow(_))
         ));
         assert!(blas_mock::calls().is_empty());
@@ -932,7 +1135,7 @@ mod blas {
         assert!(!unavailable.supports_strided_batch());
         blas_mock::clear_calls();
         assert!(matches!(
-            unavailable.preplan_bf16_strided_batched(WORKSPACE, 2, 3, 4, 3, 15, 10, 8),
+            unavailable.preplan_bf16_strided_batched(WORKSPACE, 2, 3, 4, 3, 16, 16, 8),
             Err(CudaError::InvalidLaunch(
                 "strided-batched GEMM requires cublasLtMatrixLayoutSetAttribute"
             ))
@@ -942,7 +1145,7 @@ mod blas {
 
         blas_mock::clear_calls();
         blas_mock::fail_once(blas_mock::Operation::LayoutSetAttribute);
-        let failed = blas.preplan_bf16_to_f32_strided_batched(WORKSPACE, 2, 3, 4, 3, 15, 10, 8);
+        let failed = blas.preplan_bf16_to_f32_strided_batched(WORKSPACE, 2, 3, 4, 3, 16, 16, 8);
         expect_blas_error(failed, "cublasLtMatrixLayoutSetAttribute", 7);
         let calls = blas_mock::calls();
         assert_eq!(
@@ -951,7 +1154,7 @@ mod blas {
         );
         assert!(calls.contains(&Call::DescDestroy));
         assert!(!calls.iter().any(|c| matches!(c, Call::Heuristic { .. })));
-        blas.preplan_bf16_to_f32_strided_batched(WORKSPACE, 2, 3, 4, 3, 15, 10, 8)
+        blas.preplan_bf16_to_f32_strided_batched(WORKSPACE, 2, 3, 4, 3, 16, 16, 8)
             .unwrap();
     }
 

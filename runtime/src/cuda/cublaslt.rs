@@ -25,6 +25,11 @@ pub(crate) const LAYOUT_BATCH_COUNT: c_int = 5;
 pub(crate) const LAYOUT_STRIDED_BATCH_OFFSET: c_int = 6;
 pub(crate) const PREF_MAX_WORKSPACE_BYTES: c_int = 1;
 pub(crate) const PREF_REDUCTION_SCHEME_MASK: c_int = 3;
+pub(crate) const PREF_MIN_ALIGNMENT_A_BYTES: c_int = 5;
+pub(crate) const PREF_MIN_ALIGNMENT_B_BYTES: c_int = 6;
+pub(crate) const PREF_MIN_ALIGNMENT_C_BYTES: c_int = 7;
+pub(crate) const PREF_MIN_ALIGNMENT_D_BYTES: c_int = 8;
+pub(crate) const STRIDED_BATCH_ALIGNMENT_BYTES: u32 = 16;
 pub(crate) const ALGO_CONFIG_SPLITK_NUM: c_int = 2;
 pub(crate) const ALGO_CONFIG_REDUCTION_SCHEME: c_int = 3;
 #[allow(dead_code)]
@@ -165,7 +170,7 @@ pub(crate) struct BatchedShape {
 }
 
 impl BatchedShape {
-    pub(crate) fn validate(self) -> Result<i32> {
+    pub(crate) fn validate(self, out_elem_bytes: usize) -> Result<i32> {
         if self.m == 0 || self.n == 0 || self.k == 0 || self.batch_count == 0 {
             return Err(CudaError::InvalidLaunch(
                 "batched GEMM dimensions and batch count must be nonzero",
@@ -181,6 +186,20 @@ impl BatchedShape {
         if count > 1 && (self.stride_y as u64) < u64::from(self.m) * u64::from(self.n) {
             return Err(CudaError::InvalidLaunch(
                 "batched GEMM output batches overlap",
+            ));
+        }
+        let alignment = STRIDED_BATCH_ALIGNMENT_BYTES as usize;
+        if count > 1
+            && [
+                (self.stride_w, size_of::<u16>()),
+                (self.stride_x, size_of::<u16>()),
+                (self.stride_y, out_elem_bytes),
+            ]
+            .into_iter()
+            .any(|(stride, elem_bytes)| stride % (alignment / elem_bytes) as i64 != 0)
+        {
+            return Err(CudaError::InvalidLaunch(
+                "strided-batched GEMM byte strides must be 16-byte aligned",
             ));
         }
         Ok(count)
@@ -412,7 +431,12 @@ impl CublasLt {
             .ok_or(CudaError::InvalidLaunch(
                 "strided-batched GEMM requires cublasLtMatrixLayoutSetAttribute",
             ))?;
-        let count = shape.validate()?;
+        let out_elem_bytes = if output_type == R_32F {
+            size_of::<f32>()
+        } else {
+            size_of::<u16>()
+        };
+        let count = shape.validate(out_elem_bytes)?;
         let mut plan = Plan::EMPTY;
         let result = (|| {
             self.init_descriptors_with_output_type(
@@ -446,7 +470,15 @@ impl CublasLt {
                     )?;
                 }
             }
-            self.select_plan(&mut plan, handle, workspace_limit)
+            self.select_plan(&mut plan, handle, workspace_limit, true)?;
+            if plan.workspace_bytes > workspace_limit {
+                return Err(CudaError::InvalidLength {
+                    what: "cuBLASLt workspace",
+                    expected: plan.workspace_bytes,
+                    actual: workspace_limit,
+                });
+            }
+            Ok(())
         })();
         if let Err(error) = result {
             let _ = self.destroy_plan(&plan);
@@ -467,7 +499,7 @@ impl CublasLt {
         let mut plan = Plan::EMPTY;
         let result = self
             .init_descriptors_with_output_type(&mut plan, m, n, k, output_type)
-            .and_then(|()| self.select_plan(&mut plan, handle, workspace_limit));
+            .and_then(|()| self.select_plan(&mut plan, handle, workspace_limit, false));
         if let Err(error) = result {
             let _ = self.destroy_plan(&plan);
             return Err(error);
@@ -622,14 +654,26 @@ impl CublasLt {
         Ok(())
     }
 
-    fn select_plan(&self, plan: &mut Plan, handle: Handle, workspace_limit: usize) -> Result<()> {
+    fn select_plan(
+        &self,
+        plan: &mut Plan,
+        handle: Handle,
+        workspace_limit: usize,
+        strided_batch: bool,
+    ) -> Result<()> {
         let mut preference = ptr::null_mut();
         // SAFETY: output pointer is valid.
         self.check(
             unsafe { (self.api.preference_create)(&mut preference) },
             "cublasLtMatmulPreferenceCreate",
         )?;
-        let selected = self.select(plan, handle, preference, workspace_limit as u64);
+        let selected = self.select(
+            plan,
+            handle,
+            preference,
+            workspace_limit as u64,
+            strided_batch,
+        );
         // SAFETY: the preference was created above and is not used after this call.
         let destroyed = self.check(
             unsafe { (self.api.preference_destroy)(preference) },
@@ -708,6 +752,7 @@ impl CublasLt {
         handle: Handle,
         preference: Preference,
         workspace_limit: u64,
+        strided_batch: bool,
     ) -> Result<()> {
         // SAFETY: preference is live; the attribute is a uint64_t of the declared size.
         self.check(
@@ -721,6 +766,28 @@ impl CublasLt {
             },
             "cublasLtMatmulPreferenceSetAttribute",
         )?;
+        if strided_batch {
+            let alignment = STRIDED_BATCH_ALIGNMENT_BYTES;
+            for attribute in [
+                PREF_MIN_ALIGNMENT_A_BYTES,
+                PREF_MIN_ALIGNMENT_B_BYTES,
+                PREF_MIN_ALIGNMENT_C_BYTES,
+                PREF_MIN_ALIGNMENT_D_BYTES,
+            ] {
+                // SAFETY: preference is live and each alignment attribute takes a uint32_t.
+                self.check(
+                    unsafe {
+                        (self.api.preference_set_attribute)(
+                            preference,
+                            attribute,
+                            (&alignment as *const u32).cast(),
+                            size_of::<u32>(),
+                        )
+                    },
+                    "cublasLtMatmulPreferenceSetAttribute",
+                )?;
+            }
+        }
         let mut result = HeuristicResult::default();
         let mut count = 0;
         // SAFETY: all descriptors are live; result has room for the one requested algorithm.
@@ -1417,7 +1484,11 @@ pub(crate) mod mock {
                 // SAFETY: the caller passes a live u64 buffer of the size checked above.
                 unsafe { *value.cast::<u64>() }
             }
-            PREF_REDUCTION_SCHEME_MASK => {
+            PREF_REDUCTION_SCHEME_MASK
+            | PREF_MIN_ALIGNMENT_A_BYTES
+            | PREF_MIN_ALIGNMENT_B_BYTES
+            | PREF_MIN_ALIGNMENT_C_BYTES
+            | PREF_MIN_ALIGNMENT_D_BYTES => {
                 if bytes != size_of::<u32>() {
                     return 7;
                 }
