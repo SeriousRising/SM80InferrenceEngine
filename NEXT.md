@@ -1,5 +1,21 @@
 # Next steps
 
+## November 21 Inkling-2-Mini Inference Hill-Climb (`inference-optimisation` Skill, Units IK1–IK4 Merged; Awaiting VM131 Window)
+
+Experiment workspace: `.local/hillclimb-inkling2/` (`THEORY.md`, `PLAN.md`, `scripts/launch_sm80_serve.sh` defaulting to `SM80_LIVE=0` dry-run, `scripts/mem_sm80_pid.sh`, `inkling2-draft-ids-{16384,32768,65536}.json`, and 12 single-lever interleaved `configs/*.json`). Installed `sybil-solutions/inference-optimisation-skill` across all 80 local agent skill directories.
+
+- **Next action (requires Cody's VM131 exclusive GPU window confirmation):**
+  1. Pause production `:18420` (`sm80-serve-all21`), sync `main` (`5890db0`) + `.local/hillclimb-inkling2/` to `/home/charrison/SM80inkling2` on `vm131`, rebuild `inkling_attn_cuda` (9 kernels) + `inkling_ops_cuda` (24 kernels) + release `sm80-serve`/`sm80-generate`, and verify `0 B` spills/stack + `--execute` parity on SM80.
+  2. Run the serialized interleaved `queue.sh ctl-dp2-8k cand-h1* .. cand-h5* cand-all-combined ctl-dp2-8k` (`SM80_LIVE=1`) and `124K` `--long 124000` needle + `DP=2` full-KV soak gate, record winners in `ledger.jsonl` and `baselines/`, and restore `:18420`.
+
+| Unit | Scope & Verified Evidence | State | Subagent model, effort and review rounds |
+|---|---|---|---|
+| **IK1** | **DSpark CUDA graphs, 16-thread + SHA-256 disk-cached FP64 `MarkovHead` fold & pruned draft vocab tool**: `tools/build_inkling2_draft_vocab.py` (`200,058` unpadded bound, `16K/32K/64K` JSONs preserving all 60 special IDs), `DSparkOptions::{cuda_graph, fold_cache_dir, precomputed_fold}` (`17/17` `dspark` Rust + `5/5` Python tests). | Merged (`6805976`) | Gemini 4 Neon high implementation, 2 independent review rounds (R1 `CHANGES_REQUESTED` 2 `P1`s → fixed → R2 `APPROVE`) |
+| **IK2** | **SM80 `BM_Q=5` (`15/16` MMA rows) FlashAttention-2 prefill kernels**: `inkling_swa_prefill_bm5_cuda` + `inkling_global_prefill_bm5_cuda` (`26,592 B` static smem, `5×` fewer KV HBM reads), C++17 `ldmatrix`/`m16n8k16` lane simulator (`14/14` pack tests). Live `nvcc` `sm_80` cubin build queued for VM131 window. | Merged (`2900b91`) | Gemini 4 Neon high implementation, 1 independent review round (R1 `APPROVE` + 3 `P2` polish items applied) |
+| **IK3** | **`Inkling2Executor` `M=1..64` CUDA graphs, stock NVFP4 L1 reclaim, zero-VRAM fused projections & 1-row prefill logits**: 4 new `inkling_ops_cuda` kernels (`-482` launches/step at `M=1`, `0 B` VRAM delta), `prefill_last_row_logits`, `prefill_bm5_attn` dispatch (`41/41` `inkling2` Rust + `11/11` ops pack tests). | Merged (`1e1a626`) | Gemini 4 Neon high implementation, 1 independent review round (R1 `APPROVE` + 3 `P2` polish items applied) |
+| **IK4** | **CLI levers, fail-fast pack/flag guards & shared `DP=2` startup**: `--inkling-{full-graphs,marlin-l1,fused-proj,prefill-bm5,prefill-last-logits}`, `--dspark-{cuda-graph,fold-cache}`, `SharedInkling2Startup`, immediate `~412 MiB` host RSS release, deferred `POSIX_FADV_DONTNEED`, `32 MiB` H2D staging (`787+` Rust, `349` Python, `82,739` Bend cases). | Merged (`5890db0`) | Orchestrator (Gemini 4 Carbon high), 2 independent Gemini 4 Neon high review rounds (R1 `CHANGES_REQUESTED` 2 `P1`s → fixed → R2 `APPROVE`) |
+| **IK5** | **Live VM131 interleaved `ctl -> cand -> ctl` hill-climb & `124K` needle gate**: rebuild `inkling_attn_cuda` + `inkling_ops_cuda` cubins, run `queue.sh` across `H1`–`H6` + `124K` gate, qualify winner, restore `:18420`. | Ready / Awaiting VM131 window | — |
+
 ## November 21 Inkling-2-Mini Native SM80 Bring-Up (Waves 1–4 complete; VM131 GPU Gate Passed)
 
 Master plan: `.local/plans/inkling2-mini-plan.md` (NotionREA `--key inkling2-mini-plan`). Baseline & benchmark record: [`baselines/2026-11-21-inkling2-mini.json`](baselines/2026-11-21-inkling2-mini.json). All ten units (`I1`–`I10`) are complete and merged on `main`, with 37/37 SM80 CUDA kernels verified on live VM131 hardware, `4.05×` `T=1` speedup from split cuBLASLt `MessageGate` (`222ff35`, `12.54 ms` target-only / `180.96 tok/s` DSpark `k=7` single-stream), **`1,271.4 tok/s`** greedy / **`1,267.0 tok/s`** sampled at `DP=2` `c28` (`26.5 GiB`/GPU), `124k` context at `38.0 GiB`/GPU (`104.2 tok/s` decode, `0.759 s` warm TTFT), and production `:18420` (`sm80-serve-all21`) restored and verified healthy.
