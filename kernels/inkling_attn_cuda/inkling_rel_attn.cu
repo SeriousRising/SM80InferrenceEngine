@@ -2,7 +2,7 @@
 // Raw SM80 CUDA BF16 Tensor-Core NoPE Banded-Relative + Dynamic Sink FlashAttention-2
 // kernels for Inkling-2-Mini (Unit I5).
 //
-// Five entry points in one SM80 cubin (`inkling_rel_attn.cubin`):
+// Seven entry points in one SM80 cubin (`inkling_rel_attn.cubin`):
 //   - inkling_swa_attn_cuda: Single-CTA SWA-1024 FlashAttention-2 with ring KV addressing,
 //     inline R @ rel_proj banded relative bias, dynamic sink online softmax, and fused
 //     BF16-round + sigmoid(gate_attn) epilogue. Grid = (M, 8, 1), block = 128 (4 warps).
@@ -18,12 +18,16 @@
 //   - inkling_global_prefill_bm5_cuda: Query-tiled (BM_Q = 5, 15/16 MMA rows) Split-K global
 //     prefill FlashAttention-2 writing the exact partial_O/m/l layout consumed by
 //     inkling_global_attn_merge_cuda. Grid = (num_groups, num_splits, 8), block = 128.
+//   - inkling_swa_prefill_bm20_cuda / inkling_global_prefill_bm20_cuda: warp-specialized-M
+//     (BM_Q = 20) deep-context prefill with the BM5 ABIs and output layouts. Each of the 4 warps
+//     owns 5 queries (15/16 MMA rows) across all D = 128 dims, so one pass over the KV tiles
+//     serves 20 queries and scores, softmax and P stay in registers.
 //
 // Fixed Inkling-2-Mini geometry:
 //   HEADS = 24, KV_HEADS = 8, GQA = 3, D = 128, D_REL = 16, REL_EXTENT = 1024, BN = 32.
 //
 // SM80 design & memory budget:
-//   - 4 warps (128 threads) partition D = 128 into 4 x 32-dim slices.
+//   - BM=1 and BM=5 partition D into 4 x 32-dim slices. BM=20 partitions the query rows.
 //   - Hardware BF16 Tensor Core MMA (`mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`)
 //     for both Q @ K^T (`ldmatrix.x4`) and P @ V (`ldmatrix.x4.trans`).
 //   - 2-stage `cp.async.cg.shared.global` pipelining with XOR-swizzled K/V smem (`chunk ^ (r & 7)`):
@@ -33,6 +37,8 @@
 //   - BM=1 decode/small-M static smem = 19,440 B (~19.0 KiB < 48 KiB), 0 B dynamic smem, 4 CTAs/SM.
 //   - BM_Q=5 prefill static smem = 26,592 B (~26.0 KiB < 48 KiB), 0 B dynamic smem, 3 CTAs/SM;
 //     every group [q_start, q_start + q_len) must belong to a single KV cache slot.
+//   - BM_Q=20 prefill static smem = 37,104 B (~36.2 KiB < 48 KiB), 0 B dynamic smem
+//     (s_q holds each warp's Q M-tile; no s_scores / s_p); same single-slot group rule.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -51,8 +57,10 @@ constexpr int BN = 32;
 constexpr int BM_Q = 5;
 constexpr int BM_ROWS = BM_Q * GQA;             // 15 rows <= 16 (single m16n8k16 M-tile)
 constexpr int BM_ROWS_PER_WARP = 4;             // ceil(15 / 4) = 4 rows/warp
+constexpr int BM20_Q = 20;
 
 constexpr int NUM_WARPS = 4;
+constexpr int BM20_Q_PER_WARP = BM20_Q / NUM_WARPS;
 constexpr int BLOCK_THREADS = NUM_WARPS * 32;  // 128
 constexpr int D_PER_WARP = D / NUM_WARPS;      // 32
 constexpr int P_STRIDE = 40;                   // 80 bytes: 16B-aligned, 0 bank conflicts
@@ -1062,6 +1070,424 @@ __device__ __forceinline__ void inkling_rel_attn_bm5_impl(
     }
 }
 
+__device__ __forceinline__ float quad_reduce_max(float v) {
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    return v;
+}
+
+__device__ __forceinline__ float quad_reduce_sum(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    return v;
+}
+
+// Warp-specialized-M BM_Q = 20 prefill: warp `w` owns queries `w * 5 .. w * 5 + 4` as one full
+// m16n8k16 M-tile (15 GQA head rows + zero row 15) over all D = 128 dims, so scores, the online
+// softmax and the P fragment stay in registers (no s_scores / s_p, no cross-warp reduction).
+// All 4 warps stream the same s_k / s_v tiles and always take part in every cp.async and barrier.
+template <bool IS_SWA>
+__device__ __forceinline__ void inkling_rel_attn_bm20_impl(
+    const __nv_bfloat16* __restrict__ q_ptr,
+    const __nv_bfloat16* __restrict__ r_ptr,
+    const __nv_bfloat16* __restrict__ rel_proj_ptr,
+    const __nv_bfloat16* __restrict__ sink_logits_ptr,
+    const __nv_bfloat16* __restrict__ gate_attn_ptr,
+    const __nv_bfloat16* __restrict__ k_cache_ptr,
+    const __nv_bfloat16* __restrict__ v_cache_ptr,
+    const int32_t* __restrict__ slot_ids_ptr,
+    const int32_t* __restrict__ positions_ptr,
+    const int32_t* __restrict__ group_starts_ptr,
+    const int32_t* __restrict__ group_lens_ptr,
+    __nv_bfloat16* __restrict__ out_ptr,
+    float* __restrict__ partial_o_ptr,
+    float* __restrict__ partial_m_ptr,
+    float* __restrict__ partial_l_ptr,
+    int32_t kv_cache_slot_stride,
+    int32_t sliding_window_size,
+    int32_t rel_extent,
+    int32_t num_splits,
+    float scale
+) {
+    const int grp = static_cast<int>(blockIdx.x);
+    const int split = IS_SWA ? 0 : static_cast<int>(blockIdx.y);
+    const int kv_head = IS_SWA ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.z);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g_id = lane >> 2;
+    const int tid_g = lane & 3;
+
+    const int32_t q_start = group_starts_ptr[grp];
+    const int32_t raw_q_len = group_lens_ptr[grp];
+    const int32_t q_len = (raw_q_len <= 0) ? 0 : ((raw_q_len > BM20_Q) ? BM20_Q : raw_q_len);
+    if (q_len == 0) {
+        return;
+    }
+    const int warp_q0 = warp * BM20_Q_PER_WARP;
+    const int warp_q_rem = q_len - warp_q0;
+    const int warp_q_len =
+        (warp_q_rem <= 0) ? 0 : ((warp_q_rem > BM20_Q_PER_WARP) ? BM20_Q_PER_WARP : warp_q_rem);
+    const int warp_active_rows = warp_q_len * GQA;  // 0..15
+
+    // Total static shared memory:
+    //   s_k: 8192 B, s_v: 8192 B, s_q: 16384 B, s_r: 4096 B,
+    //   s_q_pos/s_q_k_start/s_q_k_end: 240 B -> 37,104 B (~36.2 KiB < 48 KiB), 0 B dynamic smem.
+    __shared__ alignas(16) __nv_bfloat16 s_k[BN * D];
+    __shared__ alignas(16) __nv_bfloat16 s_v[BN * D];
+    __shared__ alignas(16) __nv_bfloat16 s_q[NUM_WARPS][16][D];
+    __shared__ alignas(16) float s_r[NUM_WARPS][D_REL][16];
+    __shared__ alignas(16) int32_t s_q_pos[BM20_Q];
+    __shared__ alignas(16) int32_t s_q_k_start[BM20_Q];
+    __shared__ alignas(16) int32_t s_q_k_end[BM20_Q];
+
+    const int32_t slot = slot_ids_ptr[q_start];
+    const int32_t eff_win = (sliding_window_size > 0) ? sliding_window_size : SLIDING_WINDOW;
+    const bool pow2_win = IS_SWA && ((eff_win & (eff_win - 1)) == 0);
+    const int32_t eff_rel_extent = (rel_extent > 0) ? rel_extent : 0;
+
+    if (tid < BM20_Q) {
+        int32_t pos_i = -1;
+        int32_t ks_i = 0;
+        int32_t ke_i = 0;
+        if (tid < q_len) {
+            const int32_t row_i = q_start + tid;
+            const int32_t slot_i = slot_ids_ptr[row_i];
+            pos_i = positions_ptr[row_i];
+            if (slot >= 0 && slot_i == slot && pos_i >= 0 && kv_cache_slot_stride > 0) {
+                if constexpr (IS_SWA) {
+                    ke_i = pos_i + 1;
+                    ks_i = (ke_i > eff_win) ? (ke_i - eff_win) : 0;
+                } else {
+                    ke_i = pos_i + 1;
+                    if (ke_i > kv_cache_slot_stride) {
+                        ke_i = kv_cache_slot_stride;
+                    }
+                    ks_i = 0;
+                }
+            }
+        }
+        s_q_pos[tid] = pos_i;
+        s_q_k_start[tid] = ks_i;
+        s_q_k_end[tid] = ke_i;
+    }
+    __syncthreads();
+
+    int32_t group_k_start = INT32_MAX;
+    int32_t group_k_end = 0;
+    for (int qi = 0; qi < q_len; ++qi) {
+        const int32_t ks = s_q_k_start[qi];
+        const int32_t ke = s_q_k_end[qi];
+        if (ks < ke) {
+            group_k_start = (ks < group_k_start) ? ks : group_k_start;
+            group_k_end = (ke > group_k_end) ? ke : group_k_end;
+        }
+    }
+    const int32_t num_keys = (group_k_end > group_k_start) ? (group_k_end - group_k_start) : 0;
+    const int32_t num_tiles = (num_keys + BN - 1) / BN;
+    const int32_t eff_splits = IS_SWA ? 1 : (num_splits > 0 ? num_splits : 1);
+    const int32_t tile_start =
+        IS_SWA ? 0 : static_cast<int32_t>((static_cast<int64_t>(split) * num_tiles) / eff_splits);
+    const int32_t tile_end =
+        IS_SWA ? num_tiles
+               : static_cast<int32_t>((static_cast<int64_t>(split + 1) * num_tiles) / eff_splits);
+
+    // This lane's two MMA rows of the warp's M-tile: r0 = g_id (0..7), r1 = g_id + 8 (8..15).
+    const int r0 = g_id;
+    const int r1 = g_id + 8;
+    const bool has_r0 = (r0 < warp_active_rows);
+    const bool has_r1 = (r1 < warp_active_rows);
+    const int qi0 = warp_q0 + r0 / GQA;
+    const int qi1 = warp_q0 + r1 / GQA;
+    const int head0 = kv_head * GQA + (r0 % GQA);
+    const int head1 = kv_head * GQA + (r1 % GQA);
+    const int32_t row0 = q_start + qi0;
+    const int32_t row1 = q_start + qi1;
+
+    // Output accumulator O[16, 128] for this warp's M-tile (64 float regs/thread):
+    //   d[0], d[1] -> row r0, d[2], d[3] -> row r1, dims nt * 8 + 2 * tid_g + {0, 1}.
+    float o_acc[16][4] = {};
+
+    // Quad-local online softmax state: the 4 lanes sharing g_id hold identical copies.
+    // Split 0 (and SWA) initializes (m = sink_logit * LOG2E, l = 1.0f, O = 0.0f).
+    // Splits > 0 initialize (m = -INFINITY, l = 0.0f, O = 0.0f).
+    float row_max0 = -INFINITY;
+    float row_norm0 = 0.0f;
+    float row_max1 = -INFINITY;
+    float row_norm1 = 0.0f;
+    if (IS_SWA || split == 0) {
+        if (has_r0) {
+            row_max0 = __bfloat162float(
+                           sink_logits_ptr[static_cast<int64_t>(row0) * HEADS + head0]
+                       ) * LOG2E;
+            row_norm0 = 1.0f;
+        }
+        if (has_r1) {
+            row_max1 = __bfloat162float(
+                           sink_logits_ptr[static_cast<int64_t>(row1) * HEADS + head1]
+                       ) * LOG2E;
+            row_norm1 = 1.0f;
+        }
+    }
+
+    auto issue_kv_async = [&](const __nv_bfloat16* cache_ptr, __nv_bfloat16* smem_buf, int32_t tile) {
+        const int32_t tile_k0 = group_k_start + tile * BN;
+        #pragma unroll
+        for (int iter = 0; iter < 4; ++iter) {
+            const int r = iter * 8 + warp * 2 + (lane >> 4);
+            const int chunk = lane & 15;
+            const int32_t k_pos = tile_k0 + r;
+            const bool in_range = (slot >= 0) && (k_pos >= group_k_start) && (k_pos < group_k_end);
+            int32_t cache_pos = 0;
+            if (in_range) {
+                if constexpr (IS_SWA) {
+                    cache_pos = pow2_win ? (k_pos & (eff_win - 1)) : (k_pos % eff_win);
+                } else {
+                    cache_pos = k_pos;
+                }
+            }
+            const bool valid = in_range && (cache_pos >= 0) && (cache_pos < kv_cache_slot_stride);
+            const int64_t safe_slot = valid ? static_cast<int64_t>(slot) : 0;
+            const int64_t safe_pos = valid ? static_cast<int64_t>(cache_pos) : 0;
+            const int swiz_chunk = chunk ^ (r & 7);
+            const __nv_bfloat16* src =
+                cache_ptr +
+                ((safe_slot * kv_cache_slot_stride + safe_pos) * KV_HEADS + kv_head) * D +
+                chunk * 8;
+            const uint32_t dst = smem_u32(smem_buf + r * D + swiz_chunk * 8);
+            cp_async_cg_16_zfill(dst, src, valid);
+        }
+        cp_async_commit();
+    };
+
+    if (tile_start < tile_end) {
+        // Stage this warp's Q[16, 128] M-tile into s_q (rows >= warp_active_rows are zeros),
+        // XOR-swizzled like s_k so each kt slice loads as one ldmatrix.x4 (4 regs, not 32).
+        auto& s_q_w = s_q[warp];
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            uint2 raw = {};
+            if (r < warp_active_rows) {
+                const int64_t q_row_base =
+                    (static_cast<int64_t>(q_start + warp_q0 + r / GQA) * HEADS +
+                     (kv_head * GQA + (r % GQA))) *
+                    D;
+                raw = *reinterpret_cast<const uint2*>(q_ptr + q_row_base + lane * 4);
+            }
+            const int swiz_chunk = (lane >> 1) ^ (r & 7);
+            *reinterpret_cast<uint2*>(s_q_w[r] + swiz_chunk * 8 + (lane & 1) * 4) = raw;
+        }
+
+        // Stage R[warp_active_rows, 16] as s_r[warp][d][row]: quad lanes read distinct banks.
+        #pragma unroll
+        for (int iter = 0; iter < 8; ++iter) {
+            const int idx = iter * 32 + lane;
+            const int d = idx >> 4;
+            const int r = idx & 15;
+            if (r < warp_active_rows) {
+                const int32_t row = q_start + warp_q0 + r / GQA;
+                const int head = kv_head * GQA + (r % GQA);
+                s_r[warp][d][r] = __bfloat162float(
+                    r_ptr[(static_cast<int64_t>(row) * HEADS + head) * D_REL + d]
+                );
+            }
+        }
+
+        // Prologue: prefetch K[tile_start] and V[tile_start].
+        issue_kv_async(k_cache_ptr, s_k, tile_start);
+        issue_kv_async(v_cache_ptr, s_v, tile_start);
+
+        const int ld_mat = lane >> 3;
+        const int ld_row_in_mat = lane & 7;
+        const int q_ld_row = (ld_mat & 1) * 8 + ld_row_in_mat;
+
+        for (int32_t tile = tile_start; tile < tile_end; ++tile) {
+            const bool has_next = (tile + 1) < tile_end;
+
+            // Wait for K[tile]; V[tile] stays in flight.
+            cp_async_wait<1>();
+            __syncthreads();
+
+            // 1. Full Q_w @ K[tile]^T over all D = 128 dims: [16, 128] x [32, 128]^T -> [16, 32].
+            float s_acc[4][4] = {};
+            #pragma unroll
+            for (int kt = 0; kt < 8; ++kt) {
+                const int q_chunk = kt * 2 + (ld_mat >> 1);
+                uint32_t q_frag[4];
+                ldmatrix_x4(
+                    q_frag[0], q_frag[1], q_frag[2], q_frag[3],
+                    smem_u32(s_q_w[q_ld_row] + (q_chunk ^ (q_ld_row & 7)) * 8)
+                );
+                const int k_chunk = kt * 2 + (ld_mat & 1);
+                #pragma unroll
+                for (int nt_pair = 0; nt_pair < 2; ++nt_pair) {
+                    const int k_row = nt_pair * 16 + ((ld_mat >> 1) * 8) + ld_row_in_mat;
+                    const int swiz_chunk = k_chunk ^ (k_row & 7);
+                    const uint32_t k_addr = smem_u32(s_k + k_row * D + swiz_chunk * 8);
+                    uint32_t b0_0, b1_0, b0_1, b1_1;
+                    ldmatrix_x4(b0_0, b1_0, b0_1, b1_1, k_addr);
+                    mma_m16n8k16_bf16(s_acc[nt_pair * 2 + 0], q_frag, b0_0, b1_0);
+                    mma_m16n8k16_bf16(s_acc[nt_pair * 2 + 1], q_frag, b0_1, b1_1);
+                }
+            }
+            // No score reduction is needed, but every warp must be done reading s_k[tile].
+            __syncthreads();
+
+            // Done reading s_k: immediately stream K[tile + 1] while computing softmax.
+            if (has_next) {
+                issue_kv_async(k_cache_ptr, s_k, tile + 1);
+            }
+
+            // 2. Per-query causal/window mask + inline banded-relative bias + quad-local online
+            //    softmax, in place on s_acc: this lane holds columns nt * 8 + 2 * tid_g + {0, 1}
+            //    of rows r0 (sub0 = 0) and r1 (sub0 = 2); its quad holds all BN = 32 columns.
+            //    Runs unconditionally for both rows so every lane executes every shuffle
+            //    (inactive rows have no valid column: m stays -INFINITY, alpha = 0, P = 0).
+            const int32_t tile_k0 = group_k_start + tile * BN;
+            auto softmax_row = [&](int sub0, bool has, int r, int qi, float& row_max, float& row_norm) {
+                const int32_t q_pos = has ? s_q_pos[qi] : -1;
+                const int32_t q_ks = has ? s_q_k_start[qi] : 0;
+                const int32_t q_ke = has ? s_q_k_end[qi] : 0;
+                const int32_t tile_dist_min = q_pos - (tile_k0 + BN - 1);
+                const int32_t tile_dist_max = q_pos - tile_k0;
+                const bool tile_has_rel = (eff_rel_extent > 0) &&
+                                          (tile_dist_min < eff_rel_extent) &&
+                                          (tile_dist_max >= 0);
+
+                float tile_max = -INFINITY;
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    #pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int32_t k_pos = tile_k0 + nt * 8 + 2 * tid_g + sub;
+                        const bool valid_col = (k_pos >= q_ks) && (k_pos < q_ke);
+                        float rel_bias = 0.0f;
+                        if (tile_has_rel) {
+                            const int32_t dist = q_pos - k_pos;
+                            if (valid_col && dist >= 0 && dist < eff_rel_extent) {
+                                float rel_acc = 0.0f;
+                                #pragma unroll
+                                for (int d = 0; d < D_REL; ++d) {
+                                    const __nv_bfloat16 rp = __ldg(
+                                        &rel_proj_ptr[static_cast<int64_t>(d) * eff_rel_extent + dist]
+                                    );
+                                    rel_acc += s_r[warp][d][r] * __bfloat162float(rp);
+                                }
+                                rel_bias = __bfloat162float(__float2bfloat16_rn(rel_acc));
+                            }
+                        }
+                        const float score_log2 =
+                            valid_col ? ((s_acc[nt][sub0 + sub] * scale + rel_bias) * LOG2E)
+                                      : -INFINITY;
+                        s_acc[nt][sub0 + sub] = score_log2;
+                        tile_max = fmaxf(tile_max, score_log2);
+                    }
+                }
+                tile_max = quad_reduce_max(tile_max);
+                const float next_max = fmaxf(row_max, tile_max);
+                const bool finite_max = isfinite(next_max);
+                const float alpha =
+                    (row_norm > 0.0f && finite_max) ? exp2f(row_max - next_max) : 0.0f;
+                float tile_sum = 0.0f;
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    #pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+                        // Masked scores are -infinity. Handle an entirely empty split
+                        // before subtracting its -infinity maximum.
+                        const float prob = finite_max ? exp2f(s_acc[nt][sub0 + sub] - next_max) : 0.0f;
+                        s_acc[nt][sub0 + sub] = prob;
+                        tile_sum += prob;
+                    }
+                }
+                tile_sum = quad_reduce_sum(tile_sum);
+                row_norm = row_norm * alpha + tile_sum;
+                row_max = next_max;
+                return alpha;
+            };
+            const float alpha0 = softmax_row(0, has_r0, r0, qi0, row_max0, row_norm0);
+            const float alpha1 = softmax_row(2, has_r1, r1, qi1, row_max1, row_norm1);
+
+            // Rescale O accumulators and pack P straight into the m16n8k16 A fragment:
+            //   a[0] = row r0 keys k0 + 0..7, a[1] = row r1 keys k0 + 0..7,
+            //   a[2] = row r0 keys k0 + 8..15, a[3] = row r1 keys k0 + 8..15 (k0 = kt_p * 16).
+            #pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                o_acc[nt][0] *= alpha0;
+                o_acc[nt][1] *= alpha0;
+                o_acc[nt][2] *= alpha1;
+                o_acc[nt][3] *= alpha1;
+            }
+            uint32_t p_reg[2][4];
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const __nv_bfloat162 p0 = __floats2bfloat162_rn(s_acc[nt][0], s_acc[nt][1]);
+                const __nv_bfloat162 p1 = __floats2bfloat162_rn(s_acc[nt][2], s_acc[nt][3]);
+                p_reg[nt >> 1][(nt & 1) * 2 + 0] = *reinterpret_cast<const uint32_t*>(&p0);
+                p_reg[nt >> 1][(nt & 1) * 2 + 1] = *reinterpret_cast<const uint32_t*>(&p1);
+            }
+
+            // Wait for V[tile]; K[tile + 1] (if has_next) remains in flight.
+            if (has_next) {
+                cp_async_wait<1>();
+            } else {
+                cp_async_wait<0>();
+            }
+            __syncthreads();
+
+            // 3. O_w += P_w[tile] @ V[tile]: [16, 32] x [32, 128] -> [16, 128].
+            #pragma unroll
+            for (int kt_p = 0; kt_p < 2; ++kt_p) {
+                const int v_row = kt_p * 16 + (ld_mat & 1) * 8 + ld_row_in_mat;
+                #pragma unroll
+                for (int nt_pair = 0; nt_pair < 8; ++nt_pair) {
+                    const int v_chunk = nt_pair * 2 + (ld_mat >> 1);
+                    const int swiz_chunk = v_chunk ^ (v_row & 7);
+                    const uint32_t v_addr = smem_u32(s_v + v_row * D + swiz_chunk * 8);
+                    uint32_t vb0_0, vb1_0, vb0_1, vb1_1;
+                    ldmatrix_x4_trans(vb0_0, vb1_0, vb0_1, vb1_1, v_addr);
+                    mma_m16n8k16_bf16(o_acc[nt_pair * 2 + 0], p_reg[kt_p], vb0_0, vb1_0);
+                    mma_m16n8k16_bf16(o_acc[nt_pair * 2 + 1], p_reg[kt_p], vb0_1, vb1_1);
+                }
+            }
+
+            // Done reading s_v: prefetch V[tile + 1] into s_v.
+            if (has_next) {
+                __syncthreads();
+                issue_kv_async(v_cache_ptr, s_v, tile + 1);
+            }
+        }
+    }
+
+    auto write_row = [&](int sub, int32_t row, int head, float row_max, float row_norm) {
+        if constexpr (IS_SWA) {
+            const float inv_l = row_norm > 0.0f ? 1.0f / fmaxf(row_norm, NORM_FLOOR) : 0.0f;
+            const int64_t base = (static_cast<int64_t>(row) * HEADS + head) * D;
+            #pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                const int d = nt * 8 + tid_g * 2;
+                const auto gate = *reinterpret_cast<const __nv_bfloat162*>(gate_attn_ptr + base + d);
+                *reinterpret_cast<__nv_bfloat162*>(out_ptr + base + d) =
+                    gate_pair_bf162(o_acc[nt][sub] * inv_l, o_acc[nt][sub + 1] * inv_l, gate);
+            }
+        } else {
+            const int64_t idx = (static_cast<int64_t>(row) * eff_splits + split) * HEADS + head;
+            #pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                const int d = nt * 8 + tid_g * 2;
+                *reinterpret_cast<float2*>(partial_o_ptr + idx * D + d) =
+                    make_float2(o_acc[nt][sub], o_acc[nt][sub + 1]);
+            }
+            if (tid_g == 0) {
+                partial_m_ptr[idx] = (row_norm > 0.0f && isfinite(row_max)) ? row_max * LN2 : -INFINITY;
+                partial_l_ptr[idx] = row_norm;
+            }
+        }
+    };
+    if (has_r0) write_row(0, row0, head0, row_max0, row_norm0);
+    if (has_r1) write_row(2, row1, head1, row_max1, row_norm1);
+}
+
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 4) void inkling_swa_attn_cuda(
@@ -1276,6 +1702,91 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 3) void inkling_global_pr
     float scale
 ) {
     inkling_rel_attn_bm5_impl<false>(
+        q_ptr,
+        r_ptr,
+        rel_proj_ptr,
+        sink_logits_ptr,
+        nullptr,
+        k_cache_ptr,
+        v_cache_ptr,
+        slot_ids_ptr,
+        positions_ptr,
+        group_starts_ptr,
+        group_lens_ptr,
+        nullptr,
+        partial_o_ptr,
+        partial_m_ptr,
+        partial_l_ptr,
+        kv_cache_slot_stride,
+        0,
+        rel_extent,
+        num_splits,
+        scale
+    );
+}
+
+extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 2) void inkling_swa_prefill_bm20_cuda(
+    const __nv_bfloat16* __restrict__ q_ptr,
+    const __nv_bfloat16* __restrict__ r_ptr,
+    const __nv_bfloat16* __restrict__ rel_proj_ptr,
+    const __nv_bfloat16* __restrict__ sink_logits_ptr,
+    const __nv_bfloat16* __restrict__ gate_attn_ptr,
+    const __nv_bfloat16* __restrict__ k_cache_ptr,
+    const __nv_bfloat16* __restrict__ v_cache_ptr,
+    const int32_t* __restrict__ slot_ids_ptr,
+    const int32_t* __restrict__ positions_ptr,
+    const int32_t* __restrict__ group_starts_ptr,
+    const int32_t* __restrict__ group_lens_ptr,
+    __nv_bfloat16* __restrict__ out_ptr,
+    int32_t kv_cache_slot_stride,
+    int32_t sliding_window_size,
+    int32_t rel_extent,
+    float scale
+) {
+    inkling_rel_attn_bm20_impl<true>(
+        q_ptr,
+        r_ptr,
+        rel_proj_ptr,
+        sink_logits_ptr,
+        gate_attn_ptr,
+        k_cache_ptr,
+        v_cache_ptr,
+        slot_ids_ptr,
+        positions_ptr,
+        group_starts_ptr,
+        group_lens_ptr,
+        out_ptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        kv_cache_slot_stride,
+        sliding_window_size,
+        rel_extent,
+        1,
+        scale
+    );
+}
+
+extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 2) void inkling_global_prefill_bm20_cuda(
+    const __nv_bfloat16* __restrict__ q_ptr,
+    const __nv_bfloat16* __restrict__ r_ptr,
+    const __nv_bfloat16* __restrict__ rel_proj_ptr,
+    const __nv_bfloat16* __restrict__ sink_logits_ptr,
+    const __nv_bfloat16* __restrict__ k_cache_ptr,
+    const __nv_bfloat16* __restrict__ v_cache_ptr,
+    const int32_t* __restrict__ slot_ids_ptr,
+    const int32_t* __restrict__ positions_ptr,
+    const int32_t* __restrict__ group_starts_ptr,
+    const int32_t* __restrict__ group_lens_ptr,
+    float* __restrict__ partial_o_ptr,
+    float* __restrict__ partial_m_ptr,
+    float* __restrict__ partial_l_ptr,
+    int32_t kv_cache_slot_stride,
+    int32_t rel_extent,
+    int32_t num_splits,
+    float scale
+) {
+    inkling_rel_attn_bm20_impl<false>(
         q_ptr,
         r_ptr,
         rel_proj_ptr,
