@@ -186,7 +186,7 @@ const INKLING_OPS_REQUIRED: [&str; 13] = [
     "lm_topk_softcap_f32_merge_cuda",
 ];
 
-const INKLING_OPS_OPTIONAL: [&str; 25] = [
+const INKLING_OPS_OPTIONAL: [&str; 34] = [
     "dflare_mix_norm_cuda",
     "fused_add_rmsnorm_bf16_cuda",
     "silu_mul_bf16_cuda",
@@ -212,6 +212,15 @@ const INKLING_OPS_OPTIONAL: [&str; 25] = [
     "dspark_add_bias_softcap_argmax_bf16_split_cuda",
     "lm_argmax_softcap_bf16_merge_cuda",
     "message_gate_up_apply_tc_cuda",
+    "attn_residual_fast_v2_cuda",
+    "attn_residual_rmsnorm_bf16_v2_cuda",
+    "batched_dual_rmsnorm_concat_bf16_cuda",
+    "message_gate_apply_fg_rmsnorm_bf16_cuda",
+    "static_sconv4_moe_epilogue_cuda",
+    "static_sconv4_epilogue_64_cuda",
+    "static_kv_sconv4_cuda",
+    "static_kv_sconv4_par_cuda",
+    "sconv4_advance_state_dual_cuda",
 ];
 
 struct MarlinGemmConfig {
@@ -391,6 +400,22 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             "dynamic_sconv4_par_cuda",
             "sconv4_advance_state_cuda",
             "sconv4_commit_batched_cuda",
+        ]
+        .into_iter()
+        .all(|name| self.has_function(name))
+    }
+
+    pub(crate) fn has_fast_ops_v2(&self) -> bool {
+        [
+            "attn_residual_fast_v2_cuda",
+            "attn_residual_rmsnorm_bf16_v2_cuda",
+            "batched_dual_rmsnorm_concat_bf16_cuda",
+            "message_gate_apply_fg_rmsnorm_bf16_cuda",
+            "static_sconv4_moe_epilogue_cuda",
+            "static_sconv4_epilogue_64_cuda",
+            "static_kv_sconv4_cuda",
+            "static_kv_sconv4_par_cuda",
+            "sconv4_advance_state_dual_cuda",
         ]
         .into_iter()
         .all(|name| self.has_function(name))
@@ -1306,14 +1331,21 @@ fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
 }
 
 pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
-    if spec.num_warps != 8 || spec.shared_memory_bytes != 0 {
+    let warps = match spec.name.as_str() {
+        "static_sconv4_moe_epilogue_cuda"
+        | "static_sconv4_epilogue_64_cuda"
+        | "static_kv_sconv4_cuda"
+        | "sconv4_advance_state_dual_cuda" => 2,
+        _ => 8,
+    };
+    if spec.num_warps != warps || spec.shared_memory_bytes != 0 {
         return Err(ExecutorError::Manifest(format!(
-            "{}: expected num_warps=8 and 0 dynamic shared memory",
+            "{}: expected num_warps={warps} and 0 dynamic shared memory",
             spec.name
         )));
     }
     let expected: &[(&str, &str)] = match spec.name.as_str() {
-        "attn_residual_cuda" | "attn_residual_fast_cuda" => &[
+        "attn_residual_cuda" | "attn_residual_fast_cuda" | "attn_residual_fast_v2_cuda" => &[
             ("blocks_ptr", "*fp32"),
             ("partial_ptr", "*fp32"),
             ("queries_ptr", "*fp32"),
@@ -1531,7 +1563,7 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             ("M", "i32"),
             ("H", "i32"),
         ],
-        "static_sconv4_epilogue_cuda" => &[
+        "static_sconv4_epilogue_cuda" | "static_sconv4_epilogue_64_cuda" => &[
             ("x_ptr", "*bf16"),
             ("weight_ptr", "*bf16"),
             ("state_ptr", "*fp32"),
@@ -1547,7 +1579,7 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             ("record_window", "i32"),
             ("epilogue_mode", "i32"),
         ],
-        "attn_residual_rmsnorm_bf16_cuda" => &[
+        "attn_residual_rmsnorm_bf16_cuda" | "attn_residual_rmsnorm_bf16_v2_cuda" => &[
             ("blocks_ptr", "*fp32"),
             ("partial_ptr", "*fp32"),
             ("queries_ptr", "*fp32"),
@@ -1668,6 +1700,87 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             ("M", "i32"),
             ("H", "i32"),
             ("rank", "i32"),
+        ],
+        "batched_dual_rmsnorm_concat_bf16_cuda" => &[
+            ("hidden_ptr", "*fp32"),
+            ("message_ptr", "*fp32"),
+            ("out_ptr", "*bf16"),
+            ("M", "i32"),
+            ("H", "i32"),
+            ("branches", "i32"),
+            ("h_branch_stride", "i32"),
+            ("eps", "fp32"),
+        ],
+        "message_gate_apply_fg_rmsnorm_bf16_cuda" => &[
+            ("hidden_ptr", "*fp32"),
+            ("message_ptr", "*fp32"),
+            ("fg_pre_ptr", "*fp32"),
+            ("w_ptr", "*bf16"),
+            ("out_ptr", "*bf16"),
+            ("M", "i32"),
+            ("H", "i32"),
+            ("branches", "i32"),
+            ("h_branch_stride", "i32"),
+            ("w_branch_stride", "i32"),
+            ("eps", "fp32"),
+        ],
+        "static_sconv4_moe_epilogue_cuda" => &[
+            ("moe_partial_ptr", "*bf16"),
+            ("topk_weights_ptr", "*fp32"),
+            ("weight_ptr", "*bf16"),
+            ("state_ptr", "*fp32"),
+            ("window_ptr", "*fp32"),
+            ("residual_in_ptr", "*fp32"),
+            ("residual_out_ptr", "*fp32"),
+            ("x_bf16_out_ptr", "*bf16"),
+            ("slot_ids_ptr", "*i32"),
+            ("seq_starts_ptr", "*i32"),
+            ("B", "i32"),
+            ("C", "i32"),
+            ("window_stride", "i32"),
+            ("record_window", "i32"),
+        ],
+        "static_kv_sconv4_cuda" => &[
+            ("k_in_ptr", "*bf16"),
+            ("v_in_ptr", "*bf16"),
+            ("k_weight_ptr", "*bf16"),
+            ("v_weight_ptr", "*bf16"),
+            ("k_state_ptr", "*fp32"),
+            ("v_state_ptr", "*fp32"),
+            ("k_window_ptr", "*fp32"),
+            ("v_window_ptr", "*fp32"),
+            ("k_out_ptr", "*bf16"),
+            ("v_out_ptr", "*bf16"),
+            ("slot_ids_ptr", "*i32"),
+            ("seq_starts_ptr", "*i32"),
+            ("B", "i32"),
+            ("C", "i32"),
+            ("window_stride", "i32"),
+            ("record_window", "i32"),
+        ],
+        "static_kv_sconv4_par_cuda" => &[
+            ("k_in_ptr", "*bf16"),
+            ("v_in_ptr", "*bf16"),
+            ("k_weight_ptr", "*bf16"),
+            ("v_weight_ptr", "*bf16"),
+            ("k_state_ptr", "*fp32"),
+            ("v_state_ptr", "*fp32"),
+            ("k_out_ptr", "*bf16"),
+            ("v_out_ptr", "*bf16"),
+            ("slot_ids_ptr", "*i32"),
+            ("seq_starts_ptr", "*i32"),
+            ("B", "i32"),
+            ("C", "i32"),
+        ],
+        "sconv4_advance_state_dual_cuda" => &[
+            ("x0_ptr", "*bf16"),
+            ("st0_ptr", "*fp32"),
+            ("x1_ptr", "*bf16"),
+            ("st1_ptr", "*fp32"),
+            ("slot_ids_ptr", "*i32"),
+            ("seq_starts_ptr", "*i32"),
+            ("B", "i32"),
+            ("C", "i32"),
         ],
         other => {
             return Err(ExecutorError::Manifest(format!(

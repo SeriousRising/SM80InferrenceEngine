@@ -66,6 +66,8 @@ struct dim3 {
       : x(x_), y(y_), z(z_) {}
 };
 
+struct alignas(16) float4 { float x, y, z, w; };
+
 struct alignas(16) uint4 {
   uint32_t x, y, z, w;
 };
@@ -147,14 +149,14 @@ struct CudaSimState {
     pthread_barrier_wait(&done_barrier);
   }
 
-  void run_serial(dim3 grid, std::function<void()> fn) {
-    blockDim = dim3(MAX_THREADS, 1, 1);
+  void run_serial(dim3 grid, std::function<void()> fn, unsigned threads = MAX_THREADS) {
+    blockDim = dim3(threads, 1, 1);
     gridDim = grid;
     for (unsigned int bz = 0; bz < grid.z; ++bz) {
       for (unsigned int by = 0; by < grid.y; ++by) {
         for (unsigned int bx = 0; bx < grid.x; ++bx) {
           blockIdx = dim3(bx, by, bz);
-          for (unsigned int tx = 0; tx < MAX_THREADS; ++tx) {
+          for (unsigned int tx = 0; tx < threads; ++tx) {
             threadIdx = dim3(tx, 0, 0);
             fn();
           }
@@ -642,7 +644,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
             topk_sha = hashlib.sha256((out_dir / inkling_ops_cuda.TOPK_CUBIN_NAME).read_bytes()).hexdigest()
             self.assertNotEqual(ops_sha, topk_sha)
 
-            self.assertEqual(len(manifest["kernels"]), 38)
+            self.assertEqual(len(manifest["kernels"]), 47)
             seen_names = set()
             for kernel in manifest["kernels"]:
                 name = kernel["name"]
@@ -650,7 +652,9 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                 seen_names.add(name)
                 self.assertEqual(kernel["entry_symbol"], name)
                 self.assertEqual(kernel["hidden_arguments"], [])
-                self.assertEqual(kernel["num_warps"], 8)
+                self.assertEqual(kernel["num_warps"], 2 if name in {
+                    "static_sconv4_moe_epilogue_cuda", "static_sconv4_epilogue_64_cuda",
+                    "static_kv_sconv4_cuda", "sconv4_advance_state_dual_cuda"} else 8)
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
                 expected_sha = (
                     ops_sha if kernel["cubin"] == inkling_ops_cuda.OPS_CUBIN_NAME else topk_sha
@@ -683,13 +687,21 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                     f"argument count mismatch for {name}: cu={len(param_list)} vs manifest={len(args)}",
                 )
 
-    def test_ik17_real_sm80_resources(self) -> None:
+    def test_real_sm80_resources(self) -> None:
         nvcc = os.environ.get("NVCC") or shutil.which("nvcc")
         if not nvcc:
             self.skipTest("nvcc unavailable")
         with tempfile.TemporaryDirectory() as tmp:
             manifest = inkling_ops_cuda.build_inkling_ops_cuda(Path(tmp), nvcc=nvcc)
-        self.assertEqual(len(manifest["kernels"]), 38)
+            if shutil.which("size"):
+                sections = subprocess.check_output(
+                    ["size", "-A", Path(tmp) / inkling_ops_cuda.OPS_CUBIN_NAME], text=True)
+                sizes = {name: int(size) for name, size in
+                         re.findall(r"^\.text\.(\w+)\s+(\d+)\s", sections, re.MULTILINE)}
+                for group, _ in test_inkling_ops_cuda.IK21_CHECKS:
+                    for name in group["kernels"]:
+                        self.assertLess(sizes[name], 32 * 1024, name)
+        self.assertEqual(len(manifest["kernels"]), 47)
         self.assertEqual(set(manifest["ptxas"]), {k["name"] for k in manifest["kernels"]})
         for kernel in manifest["kernels"]:
             stats = kernel["ptxas"]
@@ -763,7 +775,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
             )
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(len(payload["kernels"]), 38)
+            self.assertEqual(len(payload["kernels"]), 47)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self) -> None:
@@ -815,24 +827,29 @@ def _host_wrappers(source: Path, cubin: str) -> str:
     """Compile calls with manifest argument types against the actual CUDA definitions."""
     groups = [g for g, _ in test_inkling_ops_cuda.IK7_CHECKS]
     groups.extend([test_inkling_ops_cuda.ARGMAX_IK17, test_inkling_ops_cuda.GATE_IK17])
+    groups.extend(g for g, _ in test_inkling_ops_cuda.IK21_CHECKS)
     names = {name for group in groups for name in group["kernels"]}
     names.update(["attn_residual_cuda", "rmsnorm_f32_to_bf16_cuda", "dspark_add_bias_softcap_bf16_cuda"])
+    names.update(["message_gate_apply_fg_cuda", "dual_rmsnorm_concat_bf16_cuda",
+                  "static_sconv4_cuda", "static_sconv4_epilogue_cuda"])
     names.update(cfg[0] for cfg in inkling_ops_cuda.KERNEL_CONFIGS if cfg[0].startswith("lm_topk_"))
     types = {"*fp32": "float*", "*bf16": "__nv_bfloat16*", "*i32": "int32_t*",
              "*u8": "uint8_t*", "*u64": "uint64_t*", "i32": "int32_t", "fp32": "float"}
     if cubin == inkling_ops_cuda.TOPK_CUBIN_NAME:
         types["*bf16"] = "uint16_t*"
     wrappers = [f'#include "{source}"']
-    for name, pack, args, *_ in inkling_ops_cuda.KERNEL_CONFIGS:
+    for name, pack, args, warps, *_ in inkling_ops_cuda.KERNEL_CONFIGS:
         if name in names and pack == cubin:
             params = ", ".join(f"{types[t]} {a}" for a, t in args)
             passed = ", ".join(a for a, _ in args)
             parallel = (pack == inkling_ops_cuda.TOPK_CUBIN_NAME or name.startswith(("attn_", "rmsnorm_"))
-                        or name == "message_gate_up_apply_tc_cuda")
+                        or name in {"message_gate_up_apply_tc_cuda", "dual_rmsnorm_concat_bf16_cuda",
+                                    "batched_dual_rmsnorm_concat_bf16_cuda", "message_gate_apply_fg_rmsnorm_bf16_cuda"})
             mode = "parallel" if parallel else "serial"
+            block_arg = "" if parallel else f", {32 * warps}"
             wrappers.append(
                 f'extern "C" void sim_{name}(int gx, int gy, int gz, {params}) {{'
-                f'  sim_state().run_{mode}(dim3(gx, gy, gz), [=]() {{ {name}({passed}); }});'
+                f'  sim_state().run_{mode}(dim3(gx, gy, gz), [=]() {{ {name}({passed}); }}{block_arg});'
                 f'}}'
             )
     return "\n".join(wrappers)
@@ -922,6 +939,26 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls._tmp_ctx.cleanup()
+
+    def test_wave5_kernel_parity(self) -> None:
+        io = HostParity(self._lib)
+        for group, check in test_inkling_ops_cuda.IK21_CHECKS:
+            for case in group["cases"]:
+                with self.subTest(group=group["group"], case=case):
+                    self.assertCountEqual(check(io, case), group["kernels"])
+
+    def test_gate_invalid_shapes_and_strides(self) -> None:
+        io = HostParity(self._lib)
+        x = np.ones(8, np.float32)
+        w = np.ones(8, np.uint16)
+        dual, gate = test_inkling_ops_cuda.GATES_IK21["kernels"]
+        for m, h, b, hs, ws in ((0, 1, 1, 0, 0), (1, 0, 1, 0, 0), (1, 2, 0, 0, 0),
+                                (1, 1, 1, -1, 0), (1, 1, 1, 0, -1)):
+            out = np.full(8, 0xbeef, np.uint16)
+            if ws >= 0:
+                io.launch(dual, (2, 2, 1), x, x, out, m, h, b, hs, 1e-6)
+            io.launch(gate, (2, 2, 1), x, x, x, w, out, m, h, b, hs, ws, 1e-6)
+            np.testing.assert_array_equal(out, 0xbeef)
 
     def test_ik17_argmax_kernel_parity(self) -> None:
         io = HostParity(self._lib)

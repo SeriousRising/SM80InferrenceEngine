@@ -2,7 +2,7 @@
 
 Default behavior is a dry run (writes no files, requires no GPU/nvcc/torch).
 Pass --execute in an approved SM80 GPU window to compile both cubins, verify
-parity against NumPy references across all 38 kernels, and
+parity against NumPy references across all 47 kernels, and
 measure GPU latency per case.
 """
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from functools import partial
 import hashlib
 import json
 import math
@@ -358,6 +359,9 @@ def _bf16_bits(values: np.ndarray) -> np.ndarray:
     return (ref.bf16_round(values).view(np.uint32) >> 16).astype(np.uint16)
 
 
+BLOCK_THREADS = {cfg[0]: 32 * cfg[3] for cfg in KERNEL_CONFIGS}
+
+
 class GpuParity:
     """Run the same NumPy fixtures as the host CUDA simulator, using raw BF16 storage."""
 
@@ -383,7 +387,7 @@ class GpuParity:
             for a in args
         ]
         stream = ctypes.c_void_p(self.torch.cuda.current_stream(self.device).cuda_stream)
-        self.driver.launch(self.fns[name], grid, (256, 1, 1), stream, *packed)
+        self.driver.launch(self.fns[name], grid, (BLOCK_THREADS[name], 1, 1), stream, *packed)
 
 
 def check_ik7_attention(io: Any, case: dict) -> None:
@@ -676,6 +680,175 @@ def check_gate_up_apply(io: Any, case: dict) -> dict:
         launch(hidden_d, message_d, out_d)
         np.testing.assert_allclose(io.download(out_d), expected, atol=1e-5, rtol=1e-5)
     return {name: lambda: launch(hidden_d, message_d, out_d)}
+
+
+ATTENTION_IK21 = {
+    "group": "ik21_attention", "kernels": ["attn_residual_fast_v2_cuda", "attn_residual_rmsnorm_bf16_v2_cuda"],
+    "cases": [{"m": m, "h": h, "nb": nb, "nq": nq, "normalize": norm, "offset": off}
+              for m, h, nb, nq, norm, off in [
+                  *((1, 2304, nb, nq, (nb + nq) % 2, 0) for nb in range(5) for nq in (1, 3, 4)),
+                  (2, 2304, 4, 2, 1, 0), (2, 2304, 3, 3, 0, 1),
+                  (2, 2304, 5, 3, 1, 0), (2, 267, 2, 4, 1, 0)]],
+}
+GATES_IK21 = {
+    "group": "ik21_gate", "kernels": ["batched_dual_rmsnorm_concat_bf16_cuda", "message_gate_apply_fg_rmsnorm_bf16_cuda"],
+    "cases": [{"m": m, "h": h, "branches": 3, "h_stride": hs, "w_stride": ws}
+              for m, h in ((1, 2304), (2, 259), (2, 2307))
+              for hs, ws in ((0, 0), (m, h), (0, h), (m, 0))],
+}
+FIR_IK21 = {
+    "group": "ik21_fir", "kernels": ["static_sconv4_moe_epilogue_cuda", "static_sconv4_epilogue_64_cuda",
+                                    "static_kv_sconv4_cuda", "static_kv_sconv4_par_cuda", "sconv4_advance_state_dual_cuda"],
+    "cases": [{"c": c, "record": rec, "mixed": mixed} for c, mixed in ((2304, False), (1024, False), (259, True))
+              for rec in (0, 1)],
+}
+# Keep the production timing cells naturally aligned. Probe BF16-only offsets separately.
+ATTENTION_IK21["cases"].append(dict(m=2, h=2304, nb=4, nq=3, normalize=1, offset=0, bf16_offset=1))
+for tokens in (4, 256):
+    ATTENTION_IK21["cases"].append(dict(m=tokens, h=2304, nb=4, nq=3, normalize=1, offset=0))
+    GATES_IK21["cases"].append(dict(m=tokens, h=2304, branches=3, h_stride=tokens, w_stride=2304))
+    FIR_IK21["cases"].append(dict(c=1024, record=int(tokens == 4), mixed=False, tokens=tokens))
+DEFAULT_CASES.extend((ATTENTION_IK21, GATES_IK21, FIR_IK21))
+
+
+def check_ik21_attention(io: Any, case: dict) -> dict:
+    rng = np.random.default_rng(2101)
+    m, h, nb, nq, norm, off = (case[k] for k in ("m", "h", "nb", "nq", "normalize", "offset"))
+    states = rng.uniform(-1, 1, (nb + 1, m, h)).astype(np.float32)
+    queries = rng.uniform(-1, 1, (nq, h)).astype(np.float32)
+    keys = states.astype(np.float64)
+    keys /= np.sqrt(np.mean(keys * keys, axis=-1, keepdims=True) + 1e-6)
+    scores = np.einsum("smh,qh->qms", keys, queries) / np.sqrt(h)
+    probs = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    probs /= probs.sum(axis=-1, keepdims=True)
+    oracle = np.einsum("qms,smh->qmh", probs, keys if norm else states)
+
+    def upload_offset(a: np.ndarray, offset: int) -> Any:
+        storage = np.empty(a.size + offset, a.dtype)
+        storage[offset:] = a.ravel()
+        return io.upload(storage)[offset:].reshape(a.shape)
+
+    blocks = io.upload(states[:max(1, nb)])
+    inputs = blocks, upload_offset(states[-1], off), io.upload(queries)
+    bf16_offset = case.get("bf16_offset", 0)
+    gamma = upload_offset(_bf16_bits(rng.uniform(.2, 2, (nq, h))), bf16_offset)
+    grid, scalars = (m, 1, 1), (m, h, nb, nq, norm)
+    launches = {}
+    for fused, name in enumerate(ATTENTION_IK21["kernels"]):
+        template = np.full((nq, m, h), 0x7fc0 if fused else np.nan, np.uint16 if fused else np.float32)
+        actual = upload_offset(template, bf16_offset if fused else off)
+        expected = io.upload(template)
+        buffers = (*inputs, gamma) if fused else inputs
+        tail = (*scalars, .03125) if fused else scalars
+        io.launch(name.replace("_v2_cuda", "_cuda"), grid, *buffers, expected, *tail)
+        run = partial(io.launch, name, grid, *buffers, actual, *tail)
+        run()
+        got = io.download(actual)
+        np.testing.assert_array_equal(got.view(template.dtype if fused else np.uint32),
+                                      io.download(expected).view(template.dtype if fused else np.uint32))
+        if not fused:
+            np.testing.assert_allclose(got, oracle, atol=1e-6, rtol=0)
+        launches[name] = run
+    return launches
+
+
+def check_ik21_gates(io: Any, case: dict) -> dict:
+    rng = np.random.default_rng(2102)
+    m, h, b, hs, ws = (case[k] for k in ("m", "h", "branches", "h_stride", "w_stride"))
+    hidden, msg, fg = [io.upload(rng.standard_normal(shape, dtype=np.float32))
+                       for shape in ((b, m, h), (b, m, h), (b, m, 2*h))]
+    weights = io.upload(_bf16_bits(rng.uniform(.25, 2, (b, h))))
+    concat, output = [io.upload(np.full((b, m, width), 0xbeef, np.uint16)) for width in (2*h, h)]
+    tmp = io.upload(np.zeros((m, h), np.float32))
+    dual, gate = GATES_IK21["kernels"]
+    launches = {dual: partial(io.launch, dual, (m, b, 1), hidden, msg, concat, m, h, b, hs, EPS),
+                gate: partial(io.launch, gate, (m, b, 1), hidden, msg, fg, weights, output, m, h, b, hs, ws, EPS)}
+    for launch in launches.values():
+        launch()
+    for branch in range(b):
+        h_row = hidden[branch if hs else 0]
+        w_row = weights[branch if ws else 0]
+        old_concat, old_output = [io.upload(np.zeros((m, width), np.uint16)) for width in (2*h, h)]
+        io.launch("dual_rmsnorm_concat_bf16_cuda", (m, 1, 1), h_row, msg[branch], old_concat, m, h, EPS)
+        io.launch("message_gate_apply_fg_cuda", (m, cdiv(h, 256), 1), h_row, msg[branch], fg[branch], tmp, m, h)
+        io.launch("rmsnorm_f32_to_bf16_cuda", (m, 1, 1), tmp, w_row, old_output, m, h, EPS)
+        np.testing.assert_array_equal(io.download(concat[branch]), io.download(old_concat))
+        np.testing.assert_array_equal(io.download(output[branch]), io.download(old_output))
+    return launches
+
+
+def check_ik21_fir(io: Any, case: dict) -> dict:
+    rng = np.random.default_rng(2103)
+    c, record = case["c"], case["record"]
+    lens, slots = ([1, 0, 2, 3, 5], [4, 1, 3, -1, 0]) if case["mixed"] else ([case.get("tokens", 1)], [0])
+    m, b, stride = sum(lens), len(lens), 6
+    meta = (io.upload(np.asarray(slots, np.int32)), io.upload(np.array([0, *np.cumsum(lens)], np.int32)), b, c)
+    grid = (b, cdiv(c, 256), 1)
+    small = (b, cdiv(c, 64), 1)
+    partials = _bf16_bits(rng.standard_normal((m, 8, c), dtype=np.float32))
+    topk = rng.standard_normal((m, 8), dtype=np.float32)
+    # Model one FP32 fmaf rounding per rank, including the final BF16 materialization.
+    reduced = np.zeros((m, c), np.float32)
+    rows = ref.bf16_to_float32(partials).astype(np.float64)
+    for rank in range(8):
+        reduced = (rows[:, rank] * topk[:, rank, None] + reduced).astype(np.float32)
+    x = [io.upload(_bf16_bits(a)) for a in (reduced, rng.normal(size=(m, c)))]
+    weights = [io.upload(_bf16_bits(rng.normal(size=(c, 4)))) for _ in x]
+    init = rng.standard_normal((2, b, 3, c), dtype=np.float32)
+    win = np.full((b, stride, c), -97, np.float32)
+    fbuf = np.full((m, c), -96, np.float32)
+    bits = np.full((m, c), 0xbeef, np.uint16)
+    residual = io.upload(rng.standard_normal((m, c), dtype=np.float32))
+    partial_d, topk_d = io.upload(partials), io.upload(topk)
+    moe, epi, serial, parallel, advance = FIR_IK21["kernels"]
+    launches = {}
+
+    def compare(actual, expected):
+        for a, e in zip(actual, expected, strict=True):
+            np.testing.assert_array_equal(io.download(a).view(np.uint8), io.download(e).view(np.uint8))
+
+    for mode in (1, 2, 3):
+        def epi_buffers():
+            return [io.upload(a) for a in (init[0], win, fbuf, bits)]
+        st, window, out, xb = reference = epi_buffers()
+        io.launch("static_sconv4_epilogue_cuda", grid, x[0], weights[0], st, window, residual, out, xb,
+                  *meta, stride, record, mode)
+        for name in ((epi, moe) if mode == 3 else (epi,)):
+            st, window, out, xb = actual = epi_buffers()
+            prefix = (partial_d, topk_d) if name == moe else (x[0],)
+            tail = () if name == moe else (mode,)
+            run = partial(io.launch, name, small, *prefix, weights[0], st, window, residual,
+                          out, xb, *meta, stride, record, *tail)
+            run()
+            compare(actual, reference)
+            launches[name] = run
+
+    def kv_buffers():
+        return ([io.upload(a) for a in init], [io.upload(win) for _ in x], [io.upload(bits) for _ in x])
+
+    ref_st, ref_win, ref_out = kv_buffers()
+    for i in range(2):
+        io.launch("static_sconv4_cuda", grid, x[i], weights[i], ref_st[i], ref_win[i], ref_out[i],
+                  *meta, stride, record)
+    st, window, out = kv_buffers()
+    launches[serial] = partial(io.launch, serial, (b, 2*small[1], 1), *x, *weights, *st, *window,
+                               *out, *meta, stride, record)
+    launches[serial]()
+    compare(st + window + out, ref_st + ref_win + ref_out)
+
+    st, _, out = kv_buffers()
+    launches[parallel] = partial(io.launch, parallel, (m, 2*grid[1], 1), *x, *weights, *st, *out, *meta)
+    launches[parallel]()
+    compare(out, ref_out)
+    compare(st, [io.upload(a) for a in init])
+    launches[advance] = partial(io.launch, advance, (b, 2*small[1], 1), x[0], st[0], x[1], st[1], *meta)
+    launches[advance]()
+    compare(st, ref_st)
+    return launches
+
+
+IK21_CHECKS = ((ATTENTION_IK21, check_ik21_attention), (GATES_IK21, check_ik21_gates),
+               (FIR_IK21, check_ik21_fir))
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1400,11 +1573,11 @@ def run_gpu(args: argparse.Namespace) -> dict[str, Any]:
                 print(json.dumps(rec))
         from tools.test_inkling_moe_cuda import _graph_time_us
 
-        for group in (ARGMAX_IK17, GATE_IK17):
+        timed_checks = ((ARGMAX_IK17, partial(check_greedy_argmax, compare_topk=True)),
+                        (GATE_IK17, check_gate_up_apply), *IK21_CHECKS)
+        for group, check in timed_checks:
             for case in group["cases"]:
-                launches = (check_greedy_argmax(io, case, compare_topk=True)
-                            if group is ARGMAX_IK17 else check_gate_up_apply(io, case))
-                for name, launch in launches.items():
+                for name, launch in check(io, case).items():
                     for _ in range(args.warmup):
                         launch()
                     us = _graph_time_us(lambda _: launch(), max(1, args.iters))

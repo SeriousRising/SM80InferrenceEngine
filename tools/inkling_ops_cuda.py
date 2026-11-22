@@ -672,6 +672,78 @@ KERNEL_CONFIGS: list[
          ("H", "i32"), ("rank", "i32")],
         NUM_WARPS, 0, "(cdiv(N, 32), cdiv(M, 16), 1)", {},
     ),
+    # Branch-batched norms bind B to branches. FIR kernels bind N to channels.
+    (
+        "attn_residual_fast_v2_cuda", OPS_CUBIN_NAME,
+        [("blocks_ptr", "*fp32"), ("partial_ptr", "*fp32"), ("queries_ptr", "*fp32"),
+         ("out_ptr", "*fp32"), ("M", "i32"), ("H", "i32"), ("num_blocks", "i32"),
+         ("num_queries", "i32"), ("normalize_values", "i32")],
+        8, 0, "(M, 1, 1)", {"H": HIDDEN_SIZE, "STAGED_STATES": 5, "MAX_QUERIES": 4},
+    ),
+    (
+        "attn_residual_rmsnorm_bf16_v2_cuda", OPS_CUBIN_NAME,
+        [("blocks_ptr", "*fp32"), ("partial_ptr", "*fp32"), ("queries_ptr", "*fp32"),
+         ("norm_w_ptr", "*bf16"), ("out_bf16_ptr", "*bf16"), ("M", "i32"), ("H", "i32"),
+         ("num_blocks", "i32"), ("num_queries", "i32"), ("normalize_values", "i32"),
+         ("eps", "fp32")],
+        8, 0, "(M, 1, 1)", {"H": HIDDEN_SIZE, "STAGED_STATES": 5, "MAX_QUERIES": 4},
+    ),
+    (
+        "batched_dual_rmsnorm_concat_bf16_cuda", OPS_CUBIN_NAME,
+        [("hidden_ptr", "*fp32"), ("message_ptr", "*fp32"), ("out_ptr", "*bf16"),
+         ("M", "i32"), ("H", "i32"), ("branches", "i32"), ("h_branch_stride", "i32"),
+         ("eps", "fp32")],
+        8, 0, "(M, B, 1)", {"H": HIDDEN_SIZE},
+    ),
+    (
+        "message_gate_apply_fg_rmsnorm_bf16_cuda", OPS_CUBIN_NAME,
+        [("hidden_ptr", "*fp32"), ("message_ptr", "*fp32"), ("fg_pre_ptr", "*fp32"),
+         ("w_ptr", "*bf16"), ("out_ptr", "*bf16"), ("M", "i32"), ("H", "i32"),
+         ("branches", "i32"), ("h_branch_stride", "i32"), ("w_branch_stride", "i32"),
+         ("eps", "fp32")],
+        8, 0, "(M, B, 1)", {"H": HIDDEN_SIZE},
+    ),
+    (
+        "static_sconv4_moe_epilogue_cuda", OPS_CUBIN_NAME,
+        [("moe_partial_ptr", "*bf16"), ("topk_weights_ptr", "*fp32"), ("weight_ptr", "*bf16"),
+         ("state_ptr", "*fp32"), ("window_ptr", "*fp32"), ("residual_in_ptr", "*fp32"),
+         ("residual_out_ptr", "*fp32"), ("x_bf16_out_ptr", "*bf16"), ("slot_ids_ptr", "*i32"),
+         ("seq_starts_ptr", "*i32"), ("B", "i32"), ("C", "i32"), ("window_stride", "i32"),
+         ("record_window", "i32")],
+        2, 0, "(B, cdiv(N, 64), 1)", {"SCONV_K": SCONV_K, "TOP_K": 8},
+    ),
+    (
+        "static_sconv4_epilogue_64_cuda", OPS_CUBIN_NAME,
+        [("x_ptr", "*bf16"), ("weight_ptr", "*bf16"), ("state_ptr", "*fp32"),
+         ("window_ptr", "*fp32"), ("residual_in_ptr", "*fp32"), ("residual_out_ptr", "*fp32"),
+         ("x_bf16_out_ptr", "*bf16"), ("slot_ids_ptr", "*i32"), ("seq_starts_ptr", "*i32"),
+         ("B", "i32"), ("C", "i32"), ("window_stride", "i32"), ("record_window", "i32"),
+         ("epilogue_mode", "i32")],
+        2, 0, "(B, cdiv(N, 64), 1)", {"SCONV_K": SCONV_K},
+    ),
+    (
+        "static_kv_sconv4_cuda", OPS_CUBIN_NAME,
+        [("k_in_ptr", "*bf16"), ("v_in_ptr", "*bf16"), ("k_weight_ptr", "*bf16"),
+         ("v_weight_ptr", "*bf16"), ("k_state_ptr", "*fp32"), ("v_state_ptr", "*fp32"),
+         ("k_window_ptr", "*fp32"), ("v_window_ptr", "*fp32"), ("k_out_ptr", "*bf16"),
+         ("v_out_ptr", "*bf16"), ("slot_ids_ptr", "*i32"), ("seq_starts_ptr", "*i32"),
+         ("B", "i32"), ("C", "i32"), ("window_stride", "i32"), ("record_window", "i32")],
+        2, 0, "(B, 2 * cdiv(N, 64), 1)", {"SCONV_K": SCONV_K},
+    ),
+    (
+        "static_kv_sconv4_par_cuda", OPS_CUBIN_NAME,
+        [("k_in_ptr", "*bf16"), ("v_in_ptr", "*bf16"), ("k_weight_ptr", "*bf16"),
+         ("v_weight_ptr", "*bf16"), ("k_state_ptr", "*fp32"), ("v_state_ptr", "*fp32"),
+         ("k_out_ptr", "*bf16"), ("v_out_ptr", "*bf16"), ("slot_ids_ptr", "*i32"),
+         ("seq_starts_ptr", "*i32"), ("B", "i32"), ("C", "i32")],
+        8, 0, "(M, 2 * cdiv(N, 256), 1)", {"SCONV_K": SCONV_K},
+    ),
+    (
+        "sconv4_advance_state_dual_cuda", OPS_CUBIN_NAME,
+        [("x0_ptr", "*bf16"), ("st0_ptr", "*fp32"), ("x1_ptr", "*bf16"), ("st1_ptr", "*fp32"),
+         ("slot_ids_ptr", "*i32"), ("seq_starts_ptr", "*i32"), ("B", "i32"), ("C", "i32")],
+        2, 0, "(B, 2 * cdiv(N, 64), 1)", {"SCONV_K": SCONV_K},
+    ),
 ]
 
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
@@ -772,6 +844,8 @@ def verify_ptxas_stats(
             raise RuntimeError(
                 f"{name}: static shared memory {smem} B exceeds {max_smem_bytes} B limit"
             )
+        if name in ("attn_residual_fast_v2_cuda", "attn_residual_rmsnorm_bf16_v2_cuda") and smem > 47616:
+            raise RuntimeError(f"{name}: staged residual workspace exceeds 47,616 bytes")
 
 
 def compile_cubin(

@@ -6025,3 +6025,68 @@ fn inkling2_wave4_message_gate_uses_tensor_cores_through_m32() {
         }
     }
 }
+
+#[test]
+fn inkling2_executor_loads_38_and_47_entry_ops_packs() {
+    let ctx = mock_context();
+    let dir = TempDir::new("ik21-ops");
+    let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
+    append_ik3_optional_ops(&dirs);
+    append_wave2_ops(&dirs);
+    append_ik17_optional_ops(&dirs.inkling_ops_cuda);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let path = dirs.inkling_ops_cuda.join("manifest.json");
+    let load = |count| {
+        let manifest = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            crate::executor::KernelManifest::parse_any(&manifest)
+                .unwrap()
+                .kernels
+                .len(),
+            count
+        );
+        Inkling2Executor::load(&ctx, &pkg, &dirs, mock_options(&dir.0)).unwrap()
+    };
+    assert!(!load(38).kernels.has_fast_ops_v2());
+
+    // Exercise the exporter's real grids, warps and argument lists against the Rust ABI.
+    let export = std::process::Command::new("python3")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
+        .args([
+            "-B",
+            "-c",
+            r#"
+import hashlib, json, pathlib, sys
+from tools.inkling_ops_cuda import manifest_for_digests
+root = pathlib.Path(sys.argv[1])
+digests = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.glob("*.cubin")}
+(root / "manifest.json").write_text(json.dumps(manifest_for_digests(digests)))
+"#,
+        ])
+        .arg(&dirs.inkling_ops_cuda)
+        .output()
+        .unwrap();
+    assert!(
+        export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    assert!(load(47).kernels.has_fast_ops_v2());
+
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let entry = entries
+        .iter_mut()
+        .find(|k| k["name"] == "static_kv_sconv4_cuda")
+        .unwrap();
+    entry["num_warps"] = 8.into();
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    assert!(
+        matches!(Inkling2Kernels::load(&ctx, &dirs), Err(ExecutorError::Manifest(msg)) if msg.contains("num_warps=2"))
+    );
+}
