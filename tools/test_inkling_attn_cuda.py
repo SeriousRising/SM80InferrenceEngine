@@ -3,7 +3,7 @@
 
 Default behavior is a safe dry-run that touches no GPU, writes no files, and prints
 the planned parity matrix, boundary coverage, and static shared-memory budgets as JSON.
-Pass `--execute --kernels DIR` on an SM80 GPU host to compare all 13 CUDA kernels
+Pass `--execute --kernels DIR` on an SM80 GPU host to compare all 15 CUDA kernels
 against the exact mathematical oracles in `tools/reference_inkling2.py`:
   - `inkling_qkv_prep_cuda` + `inkling_rel_logits_cuda` (SWA wrap, Global `pos > 8192` tau)
   - `inkling_swa_attn_cuda` + `inkling_swa_prefill_bm5_cuda` (SWA-1024 ring wrap, `BM_Q=5`, dynamic sink)
@@ -11,6 +11,7 @@ against the exact mathematical oracles in `tools/reference_inkling2.py`:
   - `inkling_global_attn_split_cuda` + `inkling_global_prefill_bm5_cuda` + `inkling_global_attn_merge_cuda`
     (split-K, `BM_Q=5`, `pos > 8192`, empty splits, `T=1/4/8/256`)
   - `inkling_{swa,global}_prefill_bm20_cuda` (four query-owning warps, partial groups and splits)
+  - `inkling_swa_prefill_bm20_split_cuda` + `inkling_global_prefill_bm80_cuda`
   - `dspark_ctx_kv_rope_cache_cuda` + `dspark_bidir_block_attn_cuda` (NeoX RoPE, SWA ring +
     Global persistent KV, bidirectional block-8 unmasked attention)
 """
@@ -39,6 +40,7 @@ if str(ROOT) not in sys.path:
 from tools.inkling_attn_cuda import (
     BM_Q,
     BM20_Q,
+    BM80_Q,
     BN,
     CUBIN_SOURCES,
     DEFAULT_SM_COUNT,
@@ -62,7 +64,8 @@ from tools.inkling_attn_cuda import (
     build_bm5_groups,
     build_prefill_groups,
     global_attn_splits,
-    swa_attn_splits,
+    swa_bm20_attn_splits,
+    swa_fast_attn_splits,
 )
 from tools.reference_inkling2 import (
     apply_rope_neox,
@@ -89,6 +92,8 @@ MAX_ABS_TOL_PREP = 5e-3
 # second sequence crosses the SWA ring and the global relative-bias boundary.
 BM20_GROUP_PAIRS = ((1, 5), (6, 13), (19, 20))
 BM20_SPLITS = (1, 4, 16)
+BM80_SPLITS = (1, 4, 16)
+BM80_GROUP_LENGTHS = (1, 5, 17, 40, 79, 80)
 SWA_CHUNK_RING_STRIDE = SLIDING_WINDOW + 256
 SWA_CHUNK_STARTS = (SLIDING_WINDOW - 1, 2 * SWA_CHUNK_RING_STRIDE - 1)
 SWA_SPLIT_RING_STRIDES = (SLIDING_WINDOW, SWA_CHUNK_RING_STRIDE)
@@ -97,6 +102,7 @@ SWA_SPLIT_BENCH_TOKENS = (1, 4, 8)
 SWA_SPLIT_KERNELS = (
     ("inkling_swa_attn_split_cuda", "inkling_swa_attn_cuda", 1),
     ("inkling_swa_prefill_bm5_split_cuda", "inkling_swa_prefill_bm5_cuda", BM_Q),
+    ("inkling_swa_prefill_bm20_split_cuda", "inkling_swa_prefill_bm20_cuda", BM20_Q),
 )
 SWA_SPLIT_RTOL = 2e-2
 SWA_SPLIT_ORACLE_ATOL = 2e-4
@@ -134,7 +140,7 @@ def assert_swa_split_parity(
 
 
 def swa_split_cancellation_inputs(
-    position: int, *, dominant_key: bool, dominant_logit: float,
+    position: int, *, dominant_key: bool, dominant_logit: float, stride: int = SLIDING_WINDOW,
 ) -> tuple[np.ndarray, ...]:
     q = np.zeros((1, HEADS, HEAD_DIM), dtype=np.float32)
     r = np.zeros((1, HEADS, D_REL), dtype=np.float32)
@@ -143,11 +149,11 @@ def swa_split_cancellation_inputs(
     proj[0] = -8
     proj[0, :2] = [-0.0625, 0]
     sink = np.full((1, HEADS), -10 if dominant_key else dominant_logit, dtype=np.float32)
-    k = np.zeros((1, SLIDING_WINDOW, KV_HEADS, HEAD_DIM), dtype=np.float32)
+    k = np.zeros((1, stride, KV_HEADS, HEAD_DIM), dtype=np.float32)
     v = np.zeros_like(k)
     if position > 0:
-        v[:, (position - 1) % SLIDING_WINDOW] = 0.9375
-        v[:, position % SLIDING_WINDOW] = -1
+        v[:, (position - 1) % stride] = 0.9375
+        v[:, position % stride] = -1
     else:
         v[:, 0] = 1 + np.arange(HEAD_DIM, dtype=np.float32) / HEAD_DIM
     if dominant_key:
@@ -175,6 +181,31 @@ def bm20_prefill_cases():
         positions = np.array([0, 1, 2, *tail], dtype=np.int32)
         slots = np.repeat(np.array([1, 0], dtype=np.int32), [3, len(tail)])
         yield label, [0, 3, len(positions)], slots, positions
+
+
+def bm80_prefill_cases():
+    for length in BM80_GROUP_LENGTHS:
+        slots = np.zeros(length, dtype=np.int32)
+        start = 1 if length <= 5 else 1020
+        pos = np.arange(start, start + length, dtype=np.int32)
+        yield f"qlen_{length}", [0, length], slots, pos
+    boundaries = [0, 33, 113, 130]
+    lengths = np.diff(boundaries)
+    yield ("sparse_slots", boundaries, np.repeat(np.array([0, 33, 113], dtype=np.int32), lengths),
+           np.concatenate([np.arange(n, dtype=np.int32) for n in lengths]))
+    yield ("T256_pos_gt_8192", [0, 256], np.zeros(256, dtype=np.int32),
+           np.arange(8193, 8449, dtype=np.int32))
+    yield ("int32_max_and_noncontiguous", [0, 11], np.zeros(11, dtype=np.int32),
+           np.array([1033, 1030, 1032, 1036, 1040, *range(2**31 - 5, 2**31), 1023], dtype=np.int32))
+
+
+def swa_splits_for_width(width: int, groups: int, pos: int, sm_count: int) -> int:
+    choose_splits = swa_bm20_attn_splits if width == BM20_Q else swa_fast_attn_splits
+    return choose_splits(groups, pos, SLIDING_WINDOW, sm_count)
+
+
+def swa_bench_tokens(width: int) -> tuple[int, ...]:
+    return (*SWA_SPLIT_BENCH_TOKENS, 256) if width == BM20_Q else SWA_SPLIT_BENCH_TOKENS
 
 
 def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> dict[str, Any]:
@@ -216,6 +247,7 @@ def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> 
             "DSPARK_BLOCK_LEN": DSPARK_BLOCK_LEN,
             "BN": BN,
             "BM_Q": BM_Q,
+            "BM80_Q": BM80_Q,
         },
         "test_T_values": list(TEST_TS),
         "swa_boundary_positions": list(SWA_BOUNDARY_POSITIONS),
@@ -230,10 +262,10 @@ def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> 
                 "T": t,
                 "max_position": pos,
                 "ring_strides": list(SWA_SPLIT_RING_STRIDES),
-                "splits": swa_attn_splits((t + width - 1) // width, pos, SLIDING_WINDOW, sm_count),
+                "splits": swa_splits_for_width(width, (t + width - 1) // width, pos, sm_count),
             }
             for kernel, _, width in SWA_SPLIT_KERNELS
-            for t in SWA_SPLIT_BENCH_TOKENS
+            for t in swa_bench_tokens(width)
             for pos in SWA_SPLIT_BENCH_POSITIONS
         ],
         "global_boundary_positions": list(GLOBAL_BOUNDARY_POSITIONS),
@@ -251,6 +283,16 @@ def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> 
             }
             for label, seq_starts, _, positions in bm20_prefill_cases()
         ],
+        "bm80_prefill_matrix": [
+            {
+                "case": label,
+                "group_lengths": build_prefill_groups(seq_starts, BM80_Q)[1],
+                "slots": np.unique(slots).tolist(),
+                "position_range": [int(positions.min()), int(positions.max())],
+                "global_splits": list(BM80_SPLITS),
+            }
+            for label, seq_starts, slots, positions in bm80_prefill_cases()
+        ],
         "dspark_ctx_lens": list(DSPARK_CTX_LENS),
         "dspark_batch_sizes": list(DSPARK_BATCH_SIZES),
         "tolerances": {
@@ -264,6 +306,8 @@ def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> 
 
 
 class Driver:
+    MAX_DYNAMIC_SHARED_SIZE_BYTES = 8  # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+
     def __init__(self) -> None:
         self.lib = ctypes.CDLL("libcuda.so.1")
         self.check(self.lib.cuInit(0))
@@ -273,6 +317,8 @@ class Driver:
             ctypes.c_void_p,
             ctypes.c_char_p,
         ]
+        self.lib.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        self._opted_in_smem: dict[int, int] = {}
         self.lib.cuLaunchKernel.argtypes = [
             ctypes.c_void_p,
             *([ctypes.c_uint] * 7),
@@ -343,6 +389,9 @@ class Driver:
             else:
                 raise RuntimeError(f"unsupported arg type {arg['type']}")
         pointers = (ctypes.c_void_p * len(values))(*[ctypes.addressof(v) for v in values])
+        if shared > 48 * 1024 and shared > self._opted_in_smem.get(fn.value, 0):
+            self.check(self.lib.cuFuncSetAttribute(fn, self.MAX_DYNAMIC_SHARED_SIZE_BYTES, shared))
+            self._opted_in_smem[fn.value] = shared
         self.check(self.lib.cuLaunchKernel(fn, *grid, *block, shared, stream, pointers, None))
 
 
@@ -689,6 +738,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         "swa_chunk_wrap": [],
         "swa_split": [],
         "global_prefill_bm20": [],
+        "global_prefill_bm80": [],
         "global_attn": [],
         "global_prefill_bm5": [],
         "dspark_attn": [],
@@ -843,13 +893,14 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         BM_Q: (rel_proj_np, rel_proj_t),
         BM20_Q: (bm20_proj, _np_to_bf16_tensor(bm20_proj, device)),
     }
+    projections[BM80_Q] = projections[BM20_Q]
 
     def prefill_inputs(m, group_size):
         q = rand_bf16((m, HEADS, HEAD_DIM), std=0.35)
         r = rand_bf16((m, HEADS, D_REL), std=0.35)
         sink = rand_bf16((m, HEADS), std=1.5)
         gate = rand_bf16((m, HEADS, HEAD_DIM), std=0.8)
-        if group_size == BM20_Q:
+        if group_size in (BM20_Q, BM80_Q):
             r[:, :, 0] = 1.0  # Emphasize the distance-1023 key on either side of the ring wrap.
             sink[::5, :] = 8.0
         return q, r, sink, gate
@@ -1043,22 +1094,33 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
             (1, bm5_global_attn_splits(len(build_bm5_groups([0, 256])[0]), 2047, sm_count)),
         ),
     ]
-    for group_size in (BM_Q, BM20_Q):
+    for group_size, global_cases in (
+        (BM_Q, bm5_global_cases),
+        (BM20_Q, ((*case, BM20_SPLITS) for case in bm20_prefill_cases())),
+        (BM80_Q, ((*case, BM80_SPLITS) for case in bm80_prefill_cases())),
+    ):
         kernel_name = f"inkling_global_prefill_bm{group_size}_cuda"
         if kernel_name not in fns:
             results["skipped_kernels"].append(kernel_name)
             continue
         projection_np, projection_t = projections[group_size]
-        global_cases = bm5_global_cases if group_size == BM_Q else (
-            (*case, BM20_SPLITS) for case in bm20_prefill_cases()
-        )
+        entry = fns[kernel_name]
+        spec, _ = entry
         for label, seq_starts, slots, positions, splits_list in global_cases:
+            key_np, value_np = gk2_np, gv2_np
+            key_t, value_t = gk2_t, gv2_t
+            stride = g_stride
+            if label == "sparse_slots":
+                stride = 80
+                shape = (int(slots.max()) + 1, stride, KV_HEADS, HEAD_DIM)
+                key_np, value_np = rand_bf16(shape), rand_bf16(shape)
+                key_t, value_t = (_np_to_bf16_tensor(x, device) for x in (key_np, value_np))
             m = int(positions.shape[0])
             g_starts, g_lens = build_prefill_groups(seq_starts, group_size)
             num_groups = len(g_starts)
             q_np, r_np, sink_np, gate_np = prefill_inputs(m, group_size)
             ref = reference_inkling_attn(
-                q_np, r_np, projection_np, sink_np, gate_np, gk2_np, gv2_np, slots, positions,
+                q_np, r_np, projection_np, sink_np, gate_np, key_np, value_np, slots, positions,
                 is_sliding=False,
             )
             q_t = _np_to_bf16_tensor(q_np, device)
@@ -1078,13 +1140,13 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
 
                 def run_global_prefill(s=splits):
                     driver.launch(
-                        fns[kernel_name],
+                        entry,
                         (num_groups, s, KV_HEADS),
-                        (128, 1, 1),
-                        0,
+                        (spec["num_warps"] * 32, 1, 1),
+                        spec["shared_memory_bytes"],
                         [
-                            q_t, r_t, projection_t, sink_t, gk2_t, gv2_t, slots_t, pos_t,
-                            gs_t, gl_t, p_o, p_m, p_l, g_stride, REL_EXTENT, s, scale,
+                            q_t, r_t, projection_t, sink_t, key_t, value_t, slots_t, pos_t,
+                            gs_t, gl_t, p_o, p_m, p_l, stride, REL_EXTENT, s, scale,
                         ],
                         stream,
                     )
@@ -1102,7 +1164,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 err = float(np.max(np.abs(_bf16_tensor_to_np(out_t) - ref)))
                 if not err <= MAX_ABS_TOL_BF16:
                     raise AssertionError(f"{kernel_name} {label} splits={splits}: max_abs_err={err}")
-                if group_size == BM20_Q and splits > 1:
+                if group_size in (BM20_Q, BM80_Q) and splits > 1 and positions[:g_lens[0]].max() < BN:
                     # The short slot has only one KV tile. Splits 1..s-2 are
                     # empty and split 0 owns the sink even when it owns no tile.
                     rows = slice(0, g_lens[0])
@@ -1241,7 +1303,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
 
         bench_cases = [
             (np.arange(pos - t + 1, pos + 1, dtype=np.int32), np.zeros(t, dtype=np.int32), [0, t], True, None)
-            for pos in SWA_SPLIT_BENCH_POSITIONS for t in SWA_SPLIT_BENCH_TOKENS
+            for pos in SWA_SPLIT_BENCH_POSITIONS for t in swa_bench_tokens(BM20_Q)
         ]
         edge_case = (
             np.array([0, -1, 2, 2**31 - 1], dtype=np.int32),
@@ -1250,7 +1312,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         cancellation_cases = [
             (np.array([pos], dtype=np.int32), np.zeros(1, dtype=np.int32), [0, 1], False, (dominant_key, logit))
             for pos, dominant_key, logit in SWA_SPLIT_CANCELLATION_CASES
-        ] if stride == SLIDING_WINDOW else []
+        ]
         for positions, slots, boundaries, timed, cancellation in [*bench_cases, edge_case, *cancellation_cases]:
             m = len(positions)
             max_pos = int(positions.max())
@@ -1264,7 +1326,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 dominant_key, dominant_logit = cancellation
                 cancellation_case = "cancellation_key" if dominant_key else "cancellation_sink"
                 q_np, r_np, proj_np, sink_np, gate_np, k_np, v_np = swa_split_cancellation_inputs(
-                    max_pos, dominant_key=dominant_key, dominant_logit=dominant_logit,
+                    max_pos, dominant_key=dominant_key, dominant_logit=dominant_logit, stride=stride,
                 )
                 proj_t, k_t, v_t = (_np_to_bf16_tensor(x, device) for x in (proj_np, k_np, v_np))
             ref = reference_inkling_attn(
@@ -1277,20 +1339,22 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
             slots_t = torch.from_numpy(slots).to(device=device)
             pos_t = torch.from_numpy(positions).to(device=device)
             for kernel, direct_kernel, width in SWA_SPLIT_KERNELS:
+                if timed and m not in swa_bench_tokens(width):
+                    continue
                 if kernel not in fns:
                     if kernel not in results["skipped_kernels"]:
                         results["skipped_kernels"].append(kernel)
                     continue
                 groups = m
                 group_args = []
-                if width == BM_Q:
-                    starts, lens = build_bm5_groups(boundaries)
+                if width > 1:
+                    starts, lens = build_prefill_groups(boundaries, width)
                     groups = len(starts)
                     group_args = [torch.tensor(x, dtype=torch.int32, device=device) for x in (starts, lens)]
                 if cancellation is not None:
                     splits = 2
                 else:
-                    splits = swa_attn_splits(groups, max_pos, SLIDING_WINDOW, sm_count) if timed else 8
+                    splits = swa_splits_for_width(width, groups, max_pos, sm_count) if timed else 8
                 shape = (m, splits, HEADS)
                 partials = [
                     torch.full(s, float("nan"), dtype=torch.float32, device=device)

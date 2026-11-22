@@ -1,5 +1,11 @@
 # Next steps
 
+## November 22 Inkling-2-Mini Wave-5 attention
+
+| Unit | Scope and verified evidence | State | Subagent model, effort and review rounds |
+|---|---|---|---|
+| **IK22** | Added BM20 SWA Split-K and BM80 Global prefill. SM80 compilation produced 160 and 240 registers per thread, respectively, with zero stack or spills across all 15 attention entries. Host fragment simulation checked both kernels against the reference oracle. | Implemented and verified locally. SM80 device parity and timings pending. | Codex GPT-6.2 Sol, high effort, 0 independent review rounds. |
+
 ## November 22 Inkling-2-Mini Wave-4 (`IK17`–`IK20`) SM80 Kernel & Executor Hill-Climb Complete (`main` `02371e5`; Colab A100 Qualified, VM131 `:18420` Untouched)
 
 Experiment workspace: `.local/hillclimb-inkling2/` (`THEORY.md`, `scripts/run_wave4_a100_qualify.py` defaulting to dry-run, `results/wave4-a100/ledger-wave4-a100.jsonl` across 34 interleaved qualification runs + 23 Round-1 ablation runs, and 5 node-level `nsys` traces). Committed Colab A100 (`108` SMs, `400 W`, `dp=1`) receipt: [`baselines/2026-11-22-inkling2-wave4-a100.json`](baselines/2026-11-22-inkling2-wave4-a100.json) (recorded separately from VM131 `2×` CMP 170HX `74`-SM `175 W` `DP=2` receipt [`baselines/2026-11-22-inkling2-wave2-wave3-vm131.json`](baselines/2026-11-22-inkling2-wave2-wave3-vm131.json) per [`docs/colab-a100-dev.md`](docs/colab-a100-dev.md)). Zero Colab sessions are active (`Active assignments: 0`, `0.00/hr`), and VM131 production `:18420` (`sm80-serve-all21`, `pid 3738679`) remained untouched.
