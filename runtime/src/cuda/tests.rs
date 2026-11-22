@@ -1208,6 +1208,108 @@ mod blas {
     }
 
     #[test]
+    fn failed_end_capture_or_capturing_close_retains_planning_guard_until_capture_stops() {
+        // Case 1: failed StreamEndCapture where stream remains Active keeps the guard engaged.
+        {
+            let context = context();
+            let stream = context.stream().unwrap();
+            let blas = blas(&context);
+            blas.preplan_bf16_strided_batched(WORKSPACE, 1, 8, 8, 2, 0, 8, 8)
+                .unwrap();
+            blas_mock::set_heuristic_results(vec![blas_mock::MockHeuristicResult::valid(0xA1, 16)]);
+            blas_mock::clear_calls();
+
+            stream
+                .begin_capture(super::CaptureMode::ThreadLocal)
+                .unwrap();
+            mock::fail_once_with(Operation::StreamEndCapture, 1);
+            assert!(stream.end_capture().is_err());
+            assert_eq!(
+                stream.capture_status().unwrap(),
+                super::CaptureStatus::Active
+            );
+            assert!(matches!(
+                blas.preplan_bf16_strided_batched(16, 1, 8, 8, 2, 0, 8, 8),
+                Err(CudaError::InvalidLaunch(
+                    "strided-batched GEMM cannot plan or replan during stream capture"
+                ))
+            ));
+            assert!(blas_mock::calls().is_empty());
+
+            // Once capture actually ends, replanning is permitted again.
+            let _graph = stream.end_capture().unwrap();
+            blas.preplan_bf16_strided_batched(16, 1, 8, 8, 2, 0, 8, 8)
+                .unwrap();
+        }
+
+        // Case 2: closing a capturing stream ends capture BEFORE synchronizing; if ending capture
+        // itself fails while the stream remains capturing, the planning guard stays engaged.
+        {
+            let context = context();
+            let stream = context.stream().unwrap();
+            let blas = blas(&context);
+            blas.preplan_bf16_strided_batched(WORKSPACE, 1, 8, 8, 2, 0, 8, 8)
+                .unwrap();
+            blas_mock::set_heuristic_results(vec![blas_mock::MockHeuristicResult::valid(0xA1, 16)]);
+            blas_mock::clear_calls();
+
+            stream.begin_capture(super::CaptureMode::Relaxed).unwrap();
+            mock::fail_once_with(Operation::StreamSynchronize, 900);
+            mock::clear_calls();
+            assert!(stream.close().is_err());
+            let close_calls = mock::calls();
+            assert_eq!(
+                close_calls
+                    .iter()
+                    .copied()
+                    .filter(|op| matches!(
+                        op,
+                        Operation::StreamEndCapture
+                            | Operation::GraphDestroy
+                            | Operation::StreamSynchronize
+                    ))
+                    .collect::<Vec<_>>(),
+                vec![
+                    Operation::StreamEndCapture,
+                    Operation::GraphDestroy,
+                    Operation::StreamSynchronize,
+                ]
+            );
+            // Capture genuinely ended before StreamSynchronize failed, so preplan is now safe.
+            blas.preplan_bf16_strided_batched(16, 1, 8, 8, 2, 0, 8, 8)
+                .unwrap();
+
+            // Now fail StreamEndCapture on close so the stream stays actively capturing:
+            let stream2 = context.stream().unwrap();
+            blas_mock::set_heuristic_results(vec![blas_mock::MockHeuristicResult::valid(0xA2, 0)]);
+            blas_mock::clear_calls();
+            stream2.begin_capture(super::CaptureMode::Relaxed).unwrap();
+            mock::fail_once_with(Operation::StreamEndCapture, 1);
+            assert!(stream2.close().is_err());
+            assert!(matches!(
+                blas.preplan_bf16_strided_batched(0, 1, 8, 8, 2, 0, 8, 8),
+                Err(CudaError::InvalidLaunch(
+                    "strided-batched GEMM cannot plan or replan during stream capture"
+                ))
+            ));
+            assert!(blas_mock::calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn mock_device_allocation_owners_stay_separate_from_driver_handles() {
+        mock::reset();
+        let ctx_a = Context::with_driver(mock::driver(), 0).unwrap();
+        let ctx_b = Context::with_driver(mock::driver(), 1).unwrap();
+        let buf_a = ctx_a.allocate::<u8>(256).unwrap();
+        assert_eq!(buf_a.raw_address(), 1_u64 << 32);
+        mock::set_next_handle_for_test(((1_usize << 32) - 0x1000) / 0x100 - 1);
+        let stream_b = ctx_b.stream().unwrap();
+        assert_eq!(stream_b.inner.handle.get() as u64, buf_a.raw_address());
+        buf_a.free().unwrap();
+    }
+
+    #[test]
     fn strided_batched_preplan_replaces_cached_plan_only_when_a_tighter_plan_fits() {
         let context = context();
         let blas = blas(&context);

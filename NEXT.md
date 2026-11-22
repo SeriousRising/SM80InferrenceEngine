@@ -1,11 +1,5 @@
 # Next steps
 
-## Inkling-2-Mini Wave 5 Rust integration
-
-| Unit | Scope and evidence | State | Implementation model, effort, and review rounds |
-|---|---|---|---|
-| IK23 | Fix strided-batched GEMM overlap checks, capture-time replanning, active workspace validation, and mock allocation ranges. Regression tests compare 705,600 interval pairs against brute force and exercise a million-batch launch. Slot tests compare allocation identity and byte offsets. | Round 2 fixes on `t3/ik23-wave5-rust-integration-r3`. Formatting passed. Rust passed 899 with 21 ignored. Python passed 335 with 41 skipped. Round 3 review pending. | GPT-6.2 Sol, high. Round 2 findings addressed. |
-
 ## November 22 Inkling-2-Mini Wave-4 (`IK17`–`IK20`) SM80 Kernel & Executor Hill-Climb Complete (`main` `02371e5`; Colab A100 Qualified, VM131 `:18420` Untouched)
 
 Experiment workspace: `.local/hillclimb-inkling2/` (`THEORY.md`, `scripts/run_wave4_a100_qualify.py` defaulting to dry-run, `results/wave4-a100/ledger-wave4-a100.jsonl` across 34 interleaved qualification runs + 23 Round-1 ablation runs, and 5 node-level `nsys` traces). Committed Colab A100 (`108` SMs, `400 W`, `dp=1`) receipt: [`baselines/2026-11-22-inkling2-wave4-a100.json`](baselines/2026-11-22-inkling2-wave4-a100.json) (recorded separately from VM131 `2×` CMP 170HX `74`-SM `175 W` `DP=2` receipt [`baselines/2026-11-22-inkling2-wave2-wave3-vm131.json`](baselines/2026-11-22-inkling2-wave2-wave3-vm131.json) per [`docs/colab-a100-dev.md`](docs/colab-a100-dev.md)). Zero Colab sessions are active (`Active assignments: 0`, `0.00/hr`), and VM131 production `:18420` (`sm80-serve-all21`, `pid 3738679`) remained untouched.

@@ -1105,18 +1105,47 @@ impl StreamInner {
         }
     }
 
+    fn clear_capture_if_stopped(&self) {
+        if self.capturing.get()
+            && matches!(
+                self.context.driver.stream_is_capturing(self.handle.get()),
+                Ok(0)
+            )
+        {
+            self.clear_capture();
+        }
+    }
+
+    fn finish_capture(&self) -> Result<()> {
+        if !self.capturing.get() {
+            return Ok(());
+        }
+        self.context.make_current()?;
+        match self.context.driver.stream_end_capture(self.handle.get()) {
+            Ok(graph) => {
+                self.clear_capture();
+                let _ = self.context.driver.graph_destroy(graph);
+                Ok(())
+            }
+            Err(error) => {
+                self.clear_capture_if_stopped();
+                Err(error)
+            }
+        }
+    }
+
     fn close(&self) -> Result<()> {
-        self.clear_capture();
         if self.handle.get().is_null() {
             return Ok(());
         }
-        if let Err(error) = self.synchronize() {
+        if let Err(error) = self.finish_capture().and_then(|()| self.synchronize()) {
             self.handle.replace(std::ptr::null_mut());
             for work in self.in_flight.borrow_mut().drain(..) {
                 std::mem::forget(work);
             }
             std::mem::forget(std::mem::take(&mut *self.pending.borrow_mut()));
-            // A failed synchronization may leave work running; retain the context indefinitely.
+            // A failed capture termination or synchronization may leave the stream capturing
+            // or work running; retain the context indefinitely (keeping active_captures set if needed).
             std::mem::forget(Rc::clone(&self.context));
             return Err(error);
         }
@@ -1791,20 +1820,28 @@ impl<'ctx> Stream<'ctx> {
     /// leaves capture mode.
     pub fn end_capture(&self) -> Result<Graph<'ctx>> {
         self.inner.context.make_current()?;
-        let handle = self
+        match self
             .inner
             .context
             .driver
-            .stream_end_capture(self.inner.handle.get());
-        // cuStreamEndCapture also ends an invalidated capture.
-        self.inner.clear_capture();
-        let handle = handle?;
-        Ok(Graph {
-            context: Rc::clone(&self.inner.context),
-            driver: Rc::clone(&self.inner.context.driver),
-            handle: Cell::new(handle),
-            brand: PhantomData,
-        })
+            .stream_end_capture(self.inner.handle.get())
+        {
+            Ok(handle) => {
+                self.inner.clear_capture();
+                Ok(Graph {
+                    context: Rc::clone(&self.inner.context),
+                    driver: Rc::clone(&self.inner.context.driver),
+                    handle: Cell::new(handle),
+                    brand: PhantomData,
+                })
+            }
+            Err(error) => {
+                // cuStreamEndCapture ends an invalidated capture, while an invalid-handle /
+                // driver error can leave capture active; query the stream before clearing.
+                self.inner.clear_capture_if_stopped();
+                Err(error)
+            }
+        }
     }
 
     pub fn capture_status(&self) -> Result<CaptureStatus> {

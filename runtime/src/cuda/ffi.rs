@@ -1057,6 +1057,7 @@ pub(crate) mod mock {
         failures: HashMap<Operation, DriverResult>,
         context_history: Vec<usize>,
         resource_contexts: HashMap<usize, usize>,
+        device_contexts: HashMap<DevicePointer, usize>,
         next_handle: usize,
         next_device_offset: DevicePointer,
         host_allocations: Vec<Box<[u8]>>,
@@ -1418,6 +1419,12 @@ pub(crate) mod mock {
         })
     }
 
+    pub(crate) fn set_next_handle_for_test(next_handle: usize) {
+        STATE.with(|state| {
+            state.borrow_mut().next_handle = next_handle;
+        });
+    }
+
     pub(crate) fn current_context() -> usize {
         CURRENT_CONTEXT.get()
     }
@@ -1451,6 +1458,24 @@ pub(crate) mod mock {
         STATE.with(|state| {
             let state = state.borrow();
             match state.resource_contexts.get(&resource) {
+                Some(context) if *context != current => 201,
+                _ => 0,
+            }
+        })
+    }
+
+    fn register_device(pointer: DevicePointer) {
+        let context = CURRENT_CONTEXT.get();
+        STATE.with(|state| {
+            state.borrow_mut().device_contexts.insert(pointer, context);
+        });
+    }
+
+    fn check_device(pointer: DevicePointer) -> DriverResult {
+        let current = CURRENT_CONTEXT.get();
+        STATE.with(|state| {
+            let state = state.borrow();
+            match state.device_contexts.get(&pointer) {
                 Some(context) if *context != current => 201,
                 _ => 0,
             }
@@ -1713,7 +1738,7 @@ pub(crate) mod mock {
             };
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe { *pointer = address };
-            register(address as usize);
+            register_device(address);
         }
         result
     }
@@ -1721,7 +1746,7 @@ pub(crate) mod mock {
     unsafe extern "C" fn memory_free(pointer: DevicePointer) -> DriverResult {
         let result = record(Operation::MemoryFree);
         if result == 0 {
-            check_resource(pointer as usize)
+            check_device(pointer)
         } else {
             result
         }
@@ -2234,6 +2259,13 @@ pub(crate) mod mock {
                 let captured = std::mem::take(&mut state.captured);
                 state.graphs.insert(handle, captured);
                 state.last_graph = handle;
+            });
+        } else if result == 901 {
+            // CUDA_ERROR_STREAM_CAPTURE_INVALIDATED still terminates capture on the stream.
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                state.capturing = false;
+                state.captured.clear();
             });
         }
         result
