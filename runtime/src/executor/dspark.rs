@@ -23,11 +23,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::cuda::{Blas, Context, DeviceBuffer, Function, LaunchConfig, PinnedBuffer, Stream};
+use crate::cuda::{
+    Blas, CaptureMode, Context, DeviceBuffer, Function, GraphExec, LaunchConfig, PinnedBuffer,
+    Stream,
+};
 use crate::execution_package::{
     DType, ExecutionShape, Layout, PackageError, ValidatedPackage, sha256,
 };
@@ -74,7 +79,13 @@ pub const DSPARK_LOCAL_LAYERS: [bool; DSPARK_NUM_LAYERS] = [true, false, true];
 const TOPK_MAX_SPLITS: usize = 64;
 const TOPK_MAX_ELEMS_PER_SPLIT: usize = 256 * 16; // 4096
 const BF16_ONE_BITS: u16 = 0x3f80;
-const FOLD_TILE_ROWS: usize = 4096;
+const FOLD_MAX_WORKERS: usize = 16;
+const FOLD_CACHE_MAGIC: &[u8; 8] = b"SM80DF01";
+const FOLD_CACHE_HEADER_BYTES: usize = 8 + 8 + 8 + 32;
+const DSPARK_MAX_GRAPH_BUCKETS: usize = 32;
+const DSPARK_GRAPH_CAPTURE_FREE_FLOOR: usize = 512 << 20;
+
+static FOLD_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // Required kernel names & exact CUDA ABIs (tools/inkling_{attn,ops}_cuda.py)
@@ -326,6 +337,32 @@ pub fn fold_markov_hidden_out_fp64(
     rank: usize,
     draft_vocab: Option<&DraftVocab>,
 ) -> Result<FoldedMarkovHead, ExecutorError> {
+    let default_workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(FOLD_MAX_WORKERS);
+    fold_markov_hidden_out_fp64_with_workers(
+        unembed_bf16,
+        hidden_out_weight_bf16,
+        hidden_out_bias_bf16,
+        full_vocab,
+        hidden_size,
+        rank,
+        draft_vocab,
+        default_workers,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fold_markov_hidden_out_fp64_with_workers(
+    unembed_bf16: &[u16],
+    hidden_out_weight_bf16: &[u16],
+    hidden_out_bias_bf16: &[u16],
+    full_vocab: usize,
+    hidden_size: usize,
+    rank: usize,
+    draft_vocab: Option<&DraftVocab>,
+    max_workers: usize,
+) -> Result<FoldedMarkovHead, ExecutorError> {
     if full_vocab == 0 || hidden_size == 0 || rank == 0 {
         return Err(ExecutorError::InvalidPackage(
             "fold_markov_hidden_out_fp64 dimensions must be nonzero".to_owned(),
@@ -385,11 +422,11 @@ pub fn fold_markov_hidden_out_fp64(
     let mut fold_weight_bf16 = vec![0_u16; vocab_rows * rank];
     let mut fold_bias_bf16 = vec![0_u16; vocab_rows];
 
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(vocab_rows.div_ceil(FOLD_TILE_ROWS).max(1));
+    let workers = max_workers
+        .clamp(1, FOLD_MAX_WORKERS)
+        .min(vocab_rows.max(1));
 
-    if workers <= 1 || vocab_rows <= 256 {
+    if workers <= 1 {
         fold_rows_range(
             0,
             vocab_rows,
@@ -474,15 +511,339 @@ fn fold_rows_range(
         out_bias[local_v] = f32_to_bf16_rn(b_acc as f32);
 
         let w_dst = &mut out_weight[local_v * rank..(local_v + 1) * rank];
-        for r in 0..rank {
+        // Unroll 4 output rank columns per pass over `head_row` to expose ILP across
+        // independent accumulators while preserving exact sequential `d = 0..hidden_size`
+        // IEEE-754 FP64 summation order (100% bit-for-bit identical to scalar reduction).
+        let mut r = 0usize;
+        while r + 4 <= rank {
+            let c0 = &w_t[r * hidden_size..(r + 1) * hidden_size];
+            let c1 = &w_t[(r + 1) * hidden_size..(r + 2) * hidden_size];
+            let c2 = &w_t[(r + 2) * hidden_size..(r + 3) * hidden_size];
+            let c3 = &w_t[(r + 3) * hidden_size..(r + 4) * hidden_size];
+            let mut a0 = 0.0_f64;
+            let mut a1 = 0.0_f64;
+            let mut a2 = 0.0_f64;
+            let mut a3 = 0.0_f64;
+            for d in 0..hidden_size {
+                let x = head_row[d];
+                a0 += x * c0[d];
+                a1 += x * c1[d];
+                a2 += x * c2[d];
+                a3 += x * c3[d];
+            }
+            w_dst[r] = f32_to_bf16_rn(a0 as f32);
+            w_dst[r + 1] = f32_to_bf16_rn(a1 as f32);
+            w_dst[r + 2] = f32_to_bf16_rn(a2 as f32);
+            w_dst[r + 3] = f32_to_bf16_rn(a3 as f32);
+            r += 4;
+        }
+        while r < rank {
             let w_col = &w_t[r * hidden_size..(r + 1) * hidden_size];
             let mut w_acc = 0.0_f64;
             for d in 0..hidden_size {
                 w_acc += head_row[d] * w_col[d];
             }
             w_dst[r] = f32_to_bf16_rn(w_acc as f32);
+            r += 1;
         }
     }
+}
+
+/// Loads a cached FP64-folded `MarkovHead` from `cache_dir` (if present and verified) or
+/// computes it via parallel [`fold_markov_hidden_out_fp64`] and atomically persists it to
+/// `<cache_dir>/dspark-fold-<key_hex>.bin`.
+///
+/// The returned `Arc<FoldedMarkovHead>` can be shared across multiple GPUs/ranks via
+/// [`DSparkOptions::precomputed_fold`] so DP=2 loads compute (or read) the fold only once.
+pub fn load_or_compute_folded_markov_head(
+    package: &ValidatedPackage<'_>,
+    host_tensors: Option<&HostTensors>,
+    unembed_host_bf16: &[u16],
+    dims: &DSparkModelDims,
+    draft_vocab: Option<&DraftVocab>,
+    cache_dir: Option<&Path>,
+) -> Result<Arc<FoldedMarkovHead>, ExecutorError> {
+    if dims.vocab_size == 0 || dims.hidden_size == 0 || dims.markov_rank == 0 {
+        return Err(ExecutorError::InvalidPackage(
+            "load_or_compute_folded_markov_head dimensions must be nonzero".to_owned(),
+        ));
+    }
+    let hidden_out_w_host = read_bf16_tensor(
+        package,
+        host_tensors,
+        "markov_head.hidden_out.weight",
+        &[dims.hidden_size, dims.markov_rank],
+    )?;
+    let hidden_out_b_host = read_bf16_tensor(
+        package,
+        host_tensors,
+        "markov_head.hidden_out.bias",
+        &[dims.hidden_size],
+    )?;
+    load_or_compute_folded_markov_head_from_weights(
+        unembed_host_bf16,
+        &hidden_out_w_host,
+        &hidden_out_b_host,
+        dims,
+        draft_vocab,
+        cache_dir,
+    )
+}
+
+fn load_or_compute_folded_markov_head_from_weights(
+    unembed_host_bf16: &[u16],
+    hidden_out_w_host: &[u16],
+    hidden_out_b_host: &[u16],
+    dims: &DSparkModelDims,
+    draft_vocab: Option<&DraftVocab>,
+    cache_dir: Option<&Path>,
+) -> Result<Arc<FoldedMarkovHead>, ExecutorError> {
+    if dims.vocab_size == 0 || dims.hidden_size == 0 || dims.markov_rank == 0 {
+        return Err(ExecutorError::InvalidPackage(
+            "load_or_compute_folded_markov_head dimensions must be nonzero".to_owned(),
+        ));
+    }
+    let expected_unembed_elems =
+        dims.vocab_size
+            .checked_mul(dims.hidden_size)
+            .ok_or_else(|| {
+                ExecutorError::InvalidPackage(
+                    "load_or_compute_folded_markov_head unembed dimension overflow".to_owned(),
+                )
+            })?;
+    if unembed_host_bf16.len() != expected_unembed_elems {
+        return Err(ExecutorError::InvalidPackage(format!(
+            "unembed length mismatch: expected {expected_unembed_elems}, got {}",
+            unembed_host_bf16.len()
+        )));
+    }
+    if let Some(vocab) = draft_vocab {
+        for &id in vocab.ids() {
+            if id < 0 || (id as usize) >= dims.vocab_size {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "draft vocabulary id {id} is outside 0..{}",
+                    dims.vocab_size
+                )));
+            }
+        }
+    }
+
+    let expected_vocab_rows = draft_vocab.map_or(dims.vocab_size, DraftVocab::len);
+
+    if let Some(dir) = cache_dir {
+        let unembed_sha = sha256_u16_le(unembed_host_bf16);
+        let key_hex = fold_cache_key_hex(
+            dims,
+            &unembed_sha,
+            hidden_out_w_host,
+            hidden_out_b_host,
+            draft_vocab,
+        );
+        let cache_path = dir.join(format!("dspark-fold-{key_hex}.bin"));
+        if let Some(cached) =
+            try_read_fold_cache(&cache_path, expected_vocab_rows, dims.markov_rank)
+        {
+            return Ok(Arc::new(cached));
+        }
+
+        let computed = fold_markov_hidden_out_fp64(
+            unembed_host_bf16,
+            hidden_out_w_host,
+            hidden_out_b_host,
+            dims.vocab_size,
+            dims.hidden_size,
+            dims.markov_rank,
+            draft_vocab,
+        )?;
+        write_fold_cache_atomic(dir, &cache_path, &key_hex, &computed)?;
+        return Ok(Arc::new(computed));
+    }
+
+    let computed = fold_markov_hidden_out_fp64(
+        unembed_host_bf16,
+        hidden_out_w_host,
+        hidden_out_b_host,
+        dims.vocab_size,
+        dims.hidden_size,
+        dims.markov_rank,
+        draft_vocab,
+    )?;
+    Ok(Arc::new(computed))
+}
+
+fn sha256_u16_le(slice: &[u16]) -> [u8; 32] {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 16_384];
+    for chunk in slice.chunks(buf.len() / 2) {
+        let byte_len = chunk.len() * 2;
+        for (dst, &val) in buf[..byte_len].chunks_exact_mut(2).zip(chunk) {
+            dst.copy_from_slice(&val.to_le_bytes());
+        }
+        hasher.update(&buf[..byte_len]);
+    }
+    hasher.finalize().into()
+}
+
+fn hash_u16_le_into(hasher: &mut sha2::Sha256, slice: &[u16]) {
+    use sha2::Digest;
+    let mut buf = [0u8; 8_192];
+    for chunk in slice.chunks(buf.len() / 2) {
+        let byte_len = chunk.len() * 2;
+        for (dst, &val) in buf[..byte_len].chunks_exact_mut(2).zip(chunk) {
+            dst.copy_from_slice(&val.to_le_bytes());
+        }
+        hasher.update(&buf[..byte_len]);
+    }
+}
+
+fn fold_cache_key_hex(
+    dims: &DSparkModelDims,
+    unembed_sha256: &[u8; 32],
+    hidden_out_w_bf16: &[u16],
+    hidden_out_b_bf16: &[u16],
+    draft_vocab: Option<&DraftVocab>,
+) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"sm80-dspark-fold-v1");
+    hasher.update((dims.vocab_size as u64).to_le_bytes());
+    hasher.update((dims.hidden_size as u64).to_le_bytes());
+    hasher.update((dims.markov_rank as u64).to_le_bytes());
+    hasher.update(unembed_sha256);
+    hasher.update((hidden_out_w_bf16.len() as u64).to_le_bytes());
+    hash_u16_le_into(&mut hasher, hidden_out_w_bf16);
+    hasher.update((hidden_out_b_bf16.len() as u64).to_le_bytes());
+    hash_u16_le_into(&mut hasher, hidden_out_b_bf16);
+    match draft_vocab {
+        Some(vocab) => {
+            hasher.update([1u8]);
+            hasher.update((vocab.ids().len() as u64).to_le_bytes());
+            for &id in vocab.ids() {
+                hasher.update(id.to_le_bytes());
+            }
+        }
+        None => {
+            hasher.update([0u8]);
+        }
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn try_read_fold_cache(
+    path: &Path,
+    expected_vocab_rows: usize,
+    expected_rank: usize,
+) -> Option<FoldedMarkovHead> {
+    let bytes = std::fs::read(path).ok()?;
+    let weight_elems = expected_vocab_rows.checked_mul(expected_rank)?;
+    let total_elems = weight_elems.checked_add(expected_vocab_rows)?;
+    let expected_payload_bytes = total_elems.checked_mul(2)?;
+    let expected_total_bytes = FOLD_CACHE_HEADER_BYTES.checked_add(expected_payload_bytes)?;
+    if bytes.len() != expected_total_bytes {
+        return None;
+    }
+    if &bytes[0..8] != FOLD_CACHE_MAGIC {
+        return None;
+    }
+    let file_vocab_rows =
+        usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().ok()?)).ok()?;
+    let file_rank = usize::try_from(u64::from_le_bytes(bytes[16..24].try_into().ok()?)).ok()?;
+    if file_vocab_rows != expected_vocab_rows || file_rank != expected_rank {
+        return None;
+    }
+    let expected_sha = &bytes[24..56];
+    let payload = &bytes[FOLD_CACHE_HEADER_BYTES..];
+    if sha256(payload).as_bytes() != expected_sha {
+        return None;
+    }
+    let weight_bytes = weight_elems * 2;
+    let fold_weight_bf16: Vec<u16> = payload[..weight_bytes]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect();
+    let fold_bias_bf16: Vec<u16> = payload[weight_bytes..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect();
+    Some(FoldedMarkovHead {
+        fold_weight_bf16,
+        fold_bias_bf16,
+        vocab_rows: expected_vocab_rows,
+        rank: expected_rank,
+    })
+}
+
+fn write_fold_cache_atomic(
+    dir: &Path,
+    final_path: &Path,
+    key_hex: &str,
+    folded: &FoldedMarkovHead,
+) -> Result<(), ExecutorError> {
+    use sha2::Digest;
+    std::fs::create_dir_all(dir).map_err(|source| ExecutorError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+
+    let mut payload_hasher = sha2::Sha256::new();
+    hash_u16_le_into(&mut payload_hasher, &folded.fold_weight_bf16);
+    hash_u16_le_into(&mut payload_hasher, &folded.fold_bias_bf16);
+    let payload_sha: [u8; 32] = payload_hasher.finalize().into();
+
+    let seq = FOLD_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(
+        ".dspark-fold-{key_hex}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(FOLD_CACHE_MAGIC)?;
+        file.write_all(&(folded.vocab_rows as u64).to_le_bytes())?;
+        file.write_all(&(folded.rank as u64).to_le_bytes())?;
+        file.write_all(&payload_sha)?;
+
+        let mut buf = [0u8; 16_384];
+        for slice in [&folded.fold_weight_bf16[..], &folded.fold_bias_bf16[..]] {
+            for chunk in slice.chunks(buf.len() / 2) {
+                let byte_len = chunk.len() * 2;
+                for (dst, &val) in buf[..byte_len].chunks_exact_mut(2).zip(chunk) {
+                    dst.copy_from_slice(&val.to_le_bytes());
+                }
+                file.write_all(&buf[..byte_len])?;
+            }
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(source) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ExecutorError::Io {
+            path: tmp_path,
+            source,
+        });
+    }
+
+    if let Err(source) = std::fs::rename(&tmp_path, final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ExecutorError::Io {
+            path: final_path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -519,6 +880,14 @@ pub struct DSparkOptions {
     pub max_absorb_tokens: usize,
     /// Workspace size in bytes reserved for cuBLASLt (default `32 MiB`).
     pub cublas_workspace_bytes: usize,
+    /// Optional precomputed FP64-folded `MarkovHead` shared across GPUs/ranks (default `None`).
+    pub precomputed_fold: Option<Arc<FoldedMarkovHead>>,
+    /// Optional directory for persistent SHA-256-verified FP64 `MarkovHead` fold cache files
+    /// (default `None`).
+    pub fold_cache_dir: Option<PathBuf>,
+    /// Opt-in CUDA graph capture/replay for `draft_block`'s 3-layer backbone, parallel base
+    /// unembed GEMM, and MarkovHead setup (default `false`).
+    pub cuda_graph: bool,
     #[cfg(test)]
     pub(crate) mock_cublas: bool,
 }
@@ -535,6 +904,9 @@ impl Default for DSparkOptions {
             cublas_library: None,
             max_absorb_tokens: DSPARK_DEFAULT_MAX_ABSORB_TOKENS,
             cublas_workspace_bytes: DSPARK_CUBLAS_WORKSPACE_BYTES,
+            precomputed_fold: None,
+            fold_cache_dir: None,
+            cuda_graph: false,
             #[cfg(test)]
             mock_cublas: false,
         }
@@ -1351,6 +1723,12 @@ struct SlotState {
     has_last_taps: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DSparkGraphKey {
+    batch: usize,
+    draft_count: usize,
+}
+
 // ---------------------------------------------------------------------------
 // Native Rust SM80 CUDA DSparkDrafter
 // ---------------------------------------------------------------------------
@@ -1358,7 +1736,12 @@ struct SlotState {
 /// Native Rust SM80 CUDA executor for `thinkingmachines/Inkling-2-Mini`'s DSpark block-8
 /// speculative drafter (`inkling2_dspark`).
 pub struct DSparkDrafter<'ctx> {
+    context: &'ctx Context,
     stream: Stream<'ctx>,
+    /// LRU-ordered CUDA graph cache keyed on `(batch, draft_count)` (capped at 32 entries).
+    /// Declared before `weights`, `kv_cache`, and `scratch` so graphs are always destroyed
+    /// before any device buffer they reference.
+    draft_graphs: Vec<(DSparkGraphKey, GraphExec<'ctx>)>,
     blas: Blas<'ctx>,
     kernels: DSparkKernels<'ctx>,
     dims: DSparkModelDims,
@@ -1534,16 +1917,36 @@ impl<'ctx> DSparkDrafter<'ctx> {
         let markov_dflare_norm = upload_u16(ctx, &stream, &markov_dflare_norm_host)?;
         let markov_rnn_proj_aug = upload_u16(ctx, &stream, &rnn_proj_aug_host)?;
 
-        // 5. Load-time FP64 folding of hidden_out into unembed (full or pruned DraftVocab).
-        let folded = fold_markov_hidden_out_fp64(
-            unembed.host_bf16,
-            &hidden_out_w_host,
-            &hidden_out_b_host,
-            dims.vocab_size,
-            h,
-            rank,
-            options.draft_vocab.as_deref(),
-        )?;
+        // 5. Load-time FP64 folding of hidden_out into unembed (precomputed, cached, or parallel).
+        let expected_v_eff = options
+            .draft_vocab
+            .as_ref()
+            .map_or(dims.vocab_size, |v| v.len());
+        let folded: Arc<FoldedMarkovHead> = if let Some(precomputed) = &options.precomputed_fold {
+            if precomputed.vocab_rows != expected_v_eff
+                || precomputed.rank != rank
+                || precomputed.fold_weight_bf16.len() != expected_v_eff * rank
+                || precomputed.fold_bias_bf16.len() != expected_v_eff
+            {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "precomputed_fold shape mismatch: expected vocab_rows={expected_v_eff}, rank={rank}, got vocab_rows={}, rank={}, weight_len={}, bias_len={}",
+                    precomputed.vocab_rows,
+                    precomputed.rank,
+                    precomputed.fold_weight_bf16.len(),
+                    precomputed.fold_bias_bf16.len(),
+                )));
+            }
+            Arc::clone(precomputed)
+        } else {
+            load_or_compute_folded_markov_head_from_weights(
+                unembed.host_bf16,
+                &hidden_out_w_host,
+                &hidden_out_b_host,
+                &dims,
+                options.draft_vocab.as_deref(),
+                options.fold_cache_dir.as_deref(),
+            )?
+        };
         let v_eff = folded.vocab_rows;
         let v_active = match &options.draft_vocab {
             Some(vocab) => vocab.len(),
@@ -1724,7 +2127,9 @@ impl<'ctx> DSparkDrafter<'ctx> {
         let slots = vec![SlotState::default(); options.max_slots];
 
         Ok(Self {
+            context: ctx,
             stream,
+            draft_graphs: Vec::new(),
             blas,
             kernels,
             dims,
@@ -2114,9 +2519,6 @@ impl<'ctx> DSparkDrafter<'ctx> {
         }
 
         let h = self.dims.hidden_size;
-        let q = self.dims.q_dim();
-        let kv = self.dims.kv_dim();
-        let inter = self.dims.intermediate_size;
         let rank = self.dims.markov_rank;
         let rank_aug = self.dims.markov_rank_aug();
         let rnn_out = self.dims.rnn_out_dim();
@@ -2197,228 +2599,9 @@ impl<'ctx> DSparkDrafter<'ctx> {
             batch,
         )?;
 
-        // 2. Run 3 dense BF16 block-8 layers (L0 SWA-1024, L1 Global, L2 SWA-1024).
-        let attn_scale = self.dims.attn_scale();
-        for layer in 0..DSPARK_NUM_LAYERS {
-            let lw = &self.weights.layers[layer];
-            if layer == 0 {
-                // L0 pre-norm: residual already holds block-8 input x_0 (no prior residual add).
-                self.stream.launch(
-                    &self.kernels.rmsnorm_bf16.function,
-                    self.kernels.rmsnorm_bf16.config([m_block as u32, 1, 1]),
-                    &[
-                        self.scratch.residual.as_arg(),
-                        lw.input_layernorm.as_arg(),
-                        self.scratch.normed.as_arg(),
-                        (m_block as i32).into(),
-                        (h as i32).into(),
-                        self.dims.rms_norm_eps.into(),
-                    ],
-                )?;
-            } else {
-                // L1 / L2 pre-norm: fused residual add (x + residual) + RMSNorm.
-                self.stream.launch(
-                    &self.kernels.fused_add_rmsnorm.function,
-                    self.kernels
-                        .fused_add_rmsnorm
-                        .config([m_block as u32, 1, 1]),
-                    &[
-                        self.scratch.x.as_arg(),
-                        self.scratch.residual.as_arg(),
-                        lw.input_layernorm.as_arg(),
-                        self.scratch.residual.as_arg(),
-                        self.scratch.normed.as_arg(),
-                        (m_block as i32).into(),
-                        (h as i32).into(),
-                        1_i32.into(),
-                        self.dims.rms_norm_eps.into(),
-                    ],
-                )?;
-            }
-
-            // Block Q / K / V projections
-            self.blas.gemm_bf16(
-                &self.stream,
-                &self.scratch.cublas_workspace,
-                &self.scratch.normed,
-                &lw.q_proj,
-                &self.scratch.q,
-                m_block as u32,
-                q as u32,
-                h as u32,
-            )?;
-            self.blas.gemm_bf16(
-                &self.stream,
-                &self.scratch.cublas_workspace,
-                &self.scratch.normed,
-                &lw.k_proj,
-                &self.scratch.block_k,
-                m_block as u32,
-                kv as u32,
-                h as u32,
-            )?;
-            self.blas.gemm_bf16(
-                &self.stream,
-                &self.scratch.cublas_workspace,
-                &self.scratch.normed,
-                &lw.v_proj,
-                &self.scratch.block_v,
-                m_block as u32,
-                kv as u32,
-                h as u32,
-            )?;
-
-            // Bidirectional block-8 FlashAttention-2 over [committed ctx KV] + [block KV]
-            // (reads persistent KV caches read-only; block KV stays in smem and is discarded).
-            self.stream.launch(
-                &self.kernels.bidir_block_attn.function,
-                self.kernels.bidir_block_attn.config([
-                    batch as u32,
-                    2,
-                    self.dims.num_kv_heads as u32,
-                ]),
-                &[
-                    self.scratch.q.as_arg(),
-                    self.scratch.block_k.as_arg(),
-                    self.scratch.block_v.as_arg(),
-                    lw.q_norm.as_arg(),
-                    lw.k_norm.as_arg(),
-                    self.kv_cache.k[layer].as_arg(),
-                    self.kv_cache.v[layer].as_arg(),
-                    self.scratch.draft_slot_ids.as_arg(),
-                    self.scratch.draft_ctx_kv_lens.as_arg(),
-                    self.scratch.attn_proj.as_arg(),
-                    (self.kv_cache.slot_strides[layer] as i32).into(),
-                    (self.dims.sliding_window as i32).into(),
-                    i32::from(DSPARK_LOCAL_LAYERS[layer]).into(),
-                    (DSPARK_BLOCK_SIZE as i32).into(),
-                    self.dims.rope_theta.into(),
-                    self.dims.rms_norm_eps.into(),
-                    attn_scale.into(),
-                ],
-            )?;
-
-            // Attention output projection
-            self.blas.gemm_bf16(
-                &self.stream,
-                &self.scratch.cublas_workspace,
-                &self.scratch.attn_proj,
-                &lw.o_proj,
-                &self.scratch.x,
-                m_block as u32,
-                h as u32,
-                q as u32,
-            )?;
-
-            // Post-attention fused residual add + RMSNorm
-            self.stream.launch(
-                &self.kernels.fused_add_rmsnorm.function,
-                self.kernels
-                    .fused_add_rmsnorm
-                    .config([m_block as u32, 1, 1]),
-                &[
-                    self.scratch.x.as_arg(),
-                    self.scratch.residual.as_arg(),
-                    lw.post_attention_layernorm.as_arg(),
-                    self.scratch.residual.as_arg(),
-                    self.scratch.normed.as_arg(),
-                    (m_block as i32).into(),
-                    (h as i32).into(),
-                    1_i32.into(),
-                    self.dims.rms_norm_eps.into(),
-                ],
-            )?;
-
-            // Dense SiLU MLP (gate_proj, up_proj, silu_mul_bf16_cuda, down_proj)
-            self.blas.gemm_bf16(
-                &self.stream,
-                &self.scratch.cublas_workspace,
-                &self.scratch.normed,
-                &lw.gate_proj,
-                &self.scratch.mlp_gate,
-                m_block as u32,
-                inter as u32,
-                h as u32,
-            )?;
-            self.blas.gemm_bf16(
-                &self.stream,
-                &self.scratch.cublas_workspace,
-                &self.scratch.normed,
-                &lw.up_proj,
-                &self.scratch.mlp_up,
-                m_block as u32,
-                inter as u32,
-                h as u32,
-            )?;
-            let mlp_elems = m_block * inter;
-            self.stream.launch(
-                &self.kernels.silu_mul.function,
-                self.kernels
-                    .silu_mul
-                    .config([mlp_elems.div_ceil(256) as u32, 1, 1]),
-                &[
-                    self.scratch.mlp_gate.as_arg(),
-                    self.scratch.mlp_up.as_arg(),
-                    self.scratch.mlp_act.as_arg(),
-                    (mlp_elems as i32).into(),
-                ],
-            )?;
-            self.blas.gemm_bf16(
-                &self.stream,
-                &self.scratch.cublas_workspace,
-                &self.scratch.mlp_act,
-                &lw.down_proj,
-                &self.scratch.x,
-                m_block as u32,
-                h as u32,
-                inter as u32,
-            )?;
-        }
-
-        // 3. Final fused add + RMSNorm -> gather block positions 1..=k in step-major [k, B, H]
-        //    -> 1 parallel cuBLASLt GEMM for base = x[:, 1..=k] @ unembed_eff.T.
-        self.stream.launch(
-            &self.kernels.fused_add_rmsnorm.function,
-            self.kernels
-                .fused_add_rmsnorm
-                .config([m_block as u32, 1, 1]),
-            &[
-                self.scratch.x.as_arg(),
-                self.scratch.residual.as_arg(),
-                self.weights.norm.as_arg(),
-                self.scratch.residual.as_arg(),
-                self.scratch.normed.as_arg(),
-                (m_block as i32).into(),
-                (h as i32).into(),
-                1_i32.into(),
-                self.dims.rms_norm_eps.into(),
-            ],
-        )?;
-        for s in 0..draft_count {
-            self.stream.copy_device_strided(
-                &self.scratch.normed,
-                (s + 1) * h,
-                DSPARK_BLOCK_SIZE * h,
-                &self.scratch.final_x_step_major,
-                s * batch * h,
-                h,
-                h,
-                batch,
-            )?;
-        }
-        self.blas.gemm_bf16(
-            &self.stream,
-            &self.scratch.cublas_workspace,
-            &self.scratch.final_x_step_major,
-            &self.weights.unembed_eff,
-            &self.scratch.base_logits,
-            (draft_count * batch) as u32,
-            self.v_eff as u32,
-            h as u32,
-        )?;
-
-        // 4. MarkovHead setup: DFlare row-3 mix of anchor's 4 target taps -> f_rnn [B, H],
-        //    placed into rnn_in_aug cols [2*rank + H .. 2*rank + 2*H), and zero RNN state.
+        // Gather each slot's last committed taps into fixed `scratch.anchor_taps` BEFORE the
+        // backbone so CUDA-graphed `enqueue_draft_backbone` always reads `&self.scratch.anchor_taps`
+        // with zero per-request slot offsets baked into graph node parameters.
         let taps_buf = match anchor_taps_bf16 {
             Some(buf) => buf,
             None => {
@@ -2434,37 +2617,49 @@ impl<'ctx> DSparkDrafter<'ctx> {
                 &self.scratch.anchor_taps
             }
         };
-        self.stream.launch(
-            &self.kernels.dflare_mix_norm.function,
-            self.kernels.dflare_mix_norm.config([batch as u32, 1, 1]),
-            &[
-                taps_buf.as_arg(),
-                self.weights.fuse_weight.as_arg(),
-                self.weights.markov_dflare_norm.as_arg(),
-                self.scratch.f_rnn.as_arg(),
-                (batch as i32).into(),
-                (h as i32).into(),
-                (DSPARK_NUM_LAYERS as i32).into(), // row 3 = markov_head
-                self.dims.rms_norm_eps.into(),
-            ],
-        )?;
-        self.stream.copy_device_strided(
-            &self.scratch.f_rnn,
-            0,
-            h,
-            &self.scratch.rnn_in_aug,
-            2 * rank + h,
-            rnn_in_aug,
-            h,
-            batch,
-        )?;
-        self.stream.copy_device_range(
-            &self.scratch.state_zeros,
-            0,
-            &self.scratch.state,
-            0,
-            batch * rank,
-        )?;
+
+        // 2-4. Run 3 dense BF16 block-8 layers + final norm/gather + parallel base unembed GEMM +
+        //      MarkovHead setup (DFlare row-3 mix -> f_rnn -> rnn_in_aug + zero RNN state),
+        //      using cached CUDA graph capture/replay when opted in and `anchor_taps_bf16.is_none()`.
+        if self.options.cuda_graph && anchor_taps_bf16.is_none() {
+            let key = DSparkGraphKey { batch, draft_count };
+            if let Some(pos) = self.draft_graphs.iter().position(|(k, _)| *k == key) {
+                let last = self.draft_graphs.len() - 1;
+                if pos != last {
+                    let entry = self.draft_graphs.remove(pos);
+                    self.draft_graphs.push(entry);
+                }
+                let exec = &self.draft_graphs[last].1;
+                self.stream.launch_graph(exec)?;
+            } else {
+                let (free, _) = self.context.memory_info()?;
+                if free >= DSPARK_GRAPH_CAPTURE_FREE_FLOOR {
+                    self.preplan_draft_backbone(batch, draft_count)?;
+                    self.stream.begin_capture(CaptureMode::ThreadLocal)?;
+                    let capture_result =
+                        self.enqueue_draft_backbone(batch, draft_count, &self.scratch.anchor_taps);
+                    let graph = match self.stream.end_capture() {
+                        Ok(graph) => graph,
+                        Err(end_err) => {
+                            return Err(capture_result
+                                .err()
+                                .unwrap_or_else(|| ExecutorError::Cuda(end_err)));
+                        }
+                    };
+                    capture_result?;
+                    let exec = graph.instantiate()?;
+                    self.stream.launch_graph(&exec)?;
+                    if self.draft_graphs.len() >= DSPARK_MAX_GRAPH_BUCKETS {
+                        self.draft_graphs.remove(0);
+                    }
+                    self.draft_graphs.push((key, exec));
+                } else {
+                    self.enqueue_draft_backbone(batch, draft_count, &self.scratch.anchor_taps)?;
+                }
+            }
+        } else {
+            self.enqueue_draft_backbone(batch, draft_count, taps_buf)?;
+        }
 
         // 5. MarkovHead autoregressive recurrence for step = 0..draft_count.
         let topk_splits = topk_splits_for_vocab(self.v_active);
@@ -2722,6 +2917,307 @@ impl<'ctx> DSparkDrafter<'ctx> {
         }
 
         Ok(results)
+    }
+
+    /// Pre-populates all cuBLASLt BF16 GEMM plans executed by [`Self::enqueue_draft_backbone`]
+    /// so stream capture never invokes `cublasLtMatmulAlgoGetHeuristic`.
+    fn preplan_draft_backbone(
+        &self,
+        batch: usize,
+        draft_count: usize,
+    ) -> Result<(), ExecutorError> {
+        let ws = self.scratch.cublas_workspace.byte_len();
+        let m_block = (batch * DSPARK_BLOCK_SIZE) as u32;
+        let h = self.dims.hidden_size as u32;
+        let q = self.dims.q_dim() as u32;
+        let kv = self.dims.kv_dim() as u32;
+        let inter = self.dims.intermediate_size as u32;
+        for (m, n, k) in [
+            (m_block, q, h),
+            (m_block, kv, h),
+            (m_block, h, q),
+            (m_block, inter, h),
+            (m_block, h, inter),
+            ((draft_count * batch) as u32, self.v_eff as u32, h),
+        ] {
+            self.blas.preplan_bf16(ws, m, n, k)?;
+        }
+        Ok(())
+    }
+
+    /// Enqueues the 3-layer dense BF16 block-8 forward pass, final norm + step-major gather +
+    /// parallel `base_logits` GEMM, and MarkovHead setup (`dflare_mix_norm` row 3 -> `f_rnn` ->
+    /// `rnn_in_aug` + zeroed RNN state).
+    ///
+    /// 100% CUDA-graph capturable (zero host syncs, zero allocations, zero per-request slot offsets).
+    fn enqueue_draft_backbone(
+        &self,
+        batch: usize,
+        draft_count: usize,
+        taps_buf: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        let h = self.dims.hidden_size;
+        let q = self.dims.q_dim();
+        let kv = self.dims.kv_dim();
+        let inter = self.dims.intermediate_size;
+        let rank = self.dims.markov_rank;
+        let rnn_in_aug = self.dims.rnn_in_aug();
+        let m_block = batch * DSPARK_BLOCK_SIZE;
+        let attn_scale = self.dims.attn_scale();
+
+        // 2. Run 3 dense BF16 block-8 layers (L0 SWA-1024, L1 Global, L2 SWA-1024).
+        for layer in 0..DSPARK_NUM_LAYERS {
+            let lw = &self.weights.layers[layer];
+            if layer == 0 {
+                // L0 pre-norm: residual already holds block-8 input x_0 (no prior residual add).
+                self.stream.launch(
+                    &self.kernels.rmsnorm_bf16.function,
+                    self.kernels.rmsnorm_bf16.config([m_block as u32, 1, 1]),
+                    &[
+                        self.scratch.residual.as_arg(),
+                        lw.input_layernorm.as_arg(),
+                        self.scratch.normed.as_arg(),
+                        (m_block as i32).into(),
+                        (h as i32).into(),
+                        self.dims.rms_norm_eps.into(),
+                    ],
+                )?;
+            } else {
+                // L1 / L2 pre-norm: fused residual add (x + residual) + RMSNorm.
+                self.stream.launch(
+                    &self.kernels.fused_add_rmsnorm.function,
+                    self.kernels
+                        .fused_add_rmsnorm
+                        .config([m_block as u32, 1, 1]),
+                    &[
+                        self.scratch.x.as_arg(),
+                        self.scratch.residual.as_arg(),
+                        lw.input_layernorm.as_arg(),
+                        self.scratch.residual.as_arg(),
+                        self.scratch.normed.as_arg(),
+                        (m_block as i32).into(),
+                        (h as i32).into(),
+                        1_i32.into(),
+                        self.dims.rms_norm_eps.into(),
+                    ],
+                )?;
+            }
+
+            // Block Q / K / V projections
+            self.blas.gemm_bf16(
+                &self.stream,
+                &self.scratch.cublas_workspace,
+                &self.scratch.normed,
+                &lw.q_proj,
+                &self.scratch.q,
+                m_block as u32,
+                q as u32,
+                h as u32,
+            )?;
+            self.blas.gemm_bf16(
+                &self.stream,
+                &self.scratch.cublas_workspace,
+                &self.scratch.normed,
+                &lw.k_proj,
+                &self.scratch.block_k,
+                m_block as u32,
+                kv as u32,
+                h as u32,
+            )?;
+            self.blas.gemm_bf16(
+                &self.stream,
+                &self.scratch.cublas_workspace,
+                &self.scratch.normed,
+                &lw.v_proj,
+                &self.scratch.block_v,
+                m_block as u32,
+                kv as u32,
+                h as u32,
+            )?;
+
+            // Bidirectional block-8 FlashAttention-2 over [committed ctx KV] + [block KV]
+            // (reads persistent KV caches read-only; block KV stays in smem and is discarded).
+            self.stream.launch(
+                &self.kernels.bidir_block_attn.function,
+                self.kernels.bidir_block_attn.config([
+                    batch as u32,
+                    2,
+                    self.dims.num_kv_heads as u32,
+                ]),
+                &[
+                    self.scratch.q.as_arg(),
+                    self.scratch.block_k.as_arg(),
+                    self.scratch.block_v.as_arg(),
+                    lw.q_norm.as_arg(),
+                    lw.k_norm.as_arg(),
+                    self.kv_cache.k[layer].as_arg(),
+                    self.kv_cache.v[layer].as_arg(),
+                    self.scratch.draft_slot_ids.as_arg(),
+                    self.scratch.draft_ctx_kv_lens.as_arg(),
+                    self.scratch.attn_proj.as_arg(),
+                    (self.kv_cache.slot_strides[layer] as i32).into(),
+                    (self.dims.sliding_window as i32).into(),
+                    i32::from(DSPARK_LOCAL_LAYERS[layer]).into(),
+                    (DSPARK_BLOCK_SIZE as i32).into(),
+                    self.dims.rope_theta.into(),
+                    self.dims.rms_norm_eps.into(),
+                    attn_scale.into(),
+                ],
+            )?;
+
+            // Attention output projection
+            self.blas.gemm_bf16(
+                &self.stream,
+                &self.scratch.cublas_workspace,
+                &self.scratch.attn_proj,
+                &lw.o_proj,
+                &self.scratch.x,
+                m_block as u32,
+                h as u32,
+                q as u32,
+            )?;
+
+            // Post-attention fused residual add + RMSNorm
+            self.stream.launch(
+                &self.kernels.fused_add_rmsnorm.function,
+                self.kernels
+                    .fused_add_rmsnorm
+                    .config([m_block as u32, 1, 1]),
+                &[
+                    self.scratch.x.as_arg(),
+                    self.scratch.residual.as_arg(),
+                    lw.post_attention_layernorm.as_arg(),
+                    self.scratch.residual.as_arg(),
+                    self.scratch.normed.as_arg(),
+                    (m_block as i32).into(),
+                    (h as i32).into(),
+                    1_i32.into(),
+                    self.dims.rms_norm_eps.into(),
+                ],
+            )?;
+
+            // Dense SiLU MLP (gate_proj, up_proj, silu_mul_bf16_cuda, down_proj)
+            self.blas.gemm_bf16(
+                &self.stream,
+                &self.scratch.cublas_workspace,
+                &self.scratch.normed,
+                &lw.gate_proj,
+                &self.scratch.mlp_gate,
+                m_block as u32,
+                inter as u32,
+                h as u32,
+            )?;
+            self.blas.gemm_bf16(
+                &self.stream,
+                &self.scratch.cublas_workspace,
+                &self.scratch.normed,
+                &lw.up_proj,
+                &self.scratch.mlp_up,
+                m_block as u32,
+                inter as u32,
+                h as u32,
+            )?;
+            let mlp_elems = m_block * inter;
+            self.stream.launch(
+                &self.kernels.silu_mul.function,
+                self.kernels
+                    .silu_mul
+                    .config([mlp_elems.div_ceil(256) as u32, 1, 1]),
+                &[
+                    self.scratch.mlp_gate.as_arg(),
+                    self.scratch.mlp_up.as_arg(),
+                    self.scratch.mlp_act.as_arg(),
+                    (mlp_elems as i32).into(),
+                ],
+            )?;
+            self.blas.gemm_bf16(
+                &self.stream,
+                &self.scratch.cublas_workspace,
+                &self.scratch.mlp_act,
+                &lw.down_proj,
+                &self.scratch.x,
+                m_block as u32,
+                h as u32,
+                inter as u32,
+            )?;
+        }
+
+        // 3. Final fused add + RMSNorm -> gather block positions 1..=k in step-major [k, B, H]
+        //    -> 1 parallel cuBLASLt GEMM for base = x[:, 1..=k] @ unembed_eff.T.
+        self.stream.launch(
+            &self.kernels.fused_add_rmsnorm.function,
+            self.kernels
+                .fused_add_rmsnorm
+                .config([m_block as u32, 1, 1]),
+            &[
+                self.scratch.x.as_arg(),
+                self.scratch.residual.as_arg(),
+                self.weights.norm.as_arg(),
+                self.scratch.residual.as_arg(),
+                self.scratch.normed.as_arg(),
+                (m_block as i32).into(),
+                (h as i32).into(),
+                1_i32.into(),
+                self.dims.rms_norm_eps.into(),
+            ],
+        )?;
+        for s in 0..draft_count {
+            self.stream.copy_device_strided(
+                &self.scratch.normed,
+                (s + 1) * h,
+                DSPARK_BLOCK_SIZE * h,
+                &self.scratch.final_x_step_major,
+                s * batch * h,
+                h,
+                h,
+                batch,
+            )?;
+        }
+        self.blas.gemm_bf16(
+            &self.stream,
+            &self.scratch.cublas_workspace,
+            &self.scratch.final_x_step_major,
+            &self.weights.unembed_eff,
+            &self.scratch.base_logits,
+            (draft_count * batch) as u32,
+            self.v_eff as u32,
+            h as u32,
+        )?;
+
+        // 4. MarkovHead setup: DFlare row-3 mix of anchor's 4 target taps -> f_rnn [B, H],
+        //    placed into rnn_in_aug cols [2*rank + H .. 2*rank + 2*H), and zero RNN state.
+        self.stream.launch(
+            &self.kernels.dflare_mix_norm.function,
+            self.kernels.dflare_mix_norm.config([batch as u32, 1, 1]),
+            &[
+                taps_buf.as_arg(),
+                self.weights.fuse_weight.as_arg(),
+                self.weights.markov_dflare_norm.as_arg(),
+                self.scratch.f_rnn.as_arg(),
+                (batch as i32).into(),
+                (h as i32).into(),
+                (DSPARK_NUM_LAYERS as i32).into(), // row 3 = markov_head
+                self.dims.rms_norm_eps.into(),
+            ],
+        )?;
+        self.stream.copy_device_strided(
+            &self.scratch.f_rnn,
+            0,
+            h,
+            &self.scratch.rnn_in_aug,
+            2 * rank + h,
+            rnn_in_aug,
+            h,
+            batch,
+        )?;
+        self.stream.copy_device_range(
+            &self.scratch.state_zeros,
+            0,
+            &self.scratch.state,
+            0,
+            batch * rank,
+        )?;
+        Ok(())
     }
 }
 
@@ -3269,6 +3765,9 @@ mod tests {
             cublas_library: None,
             max_absorb_tokens: dims.sliding_window + 1,
             cublas_workspace_bytes: 4096,
+            precomputed_fold: None,
+            fold_cache_dir: None,
+            cuda_graph: false,
             mock_cublas: true,
         };
         assert!(
@@ -4028,5 +4527,650 @@ mod tests {
             .map(|(&v, &gamma)| f32_to_bf16_rn(v * inv_rms * gamma))
             .collect();
         assert_eq!(actual, expected);
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 8: Bit-exact 1-thread vs multi-thread FP64 MarkovHead folding
+    // -----------------------------------------------------------------------
+    #[test]
+    fn fp64_folding_single_vs_multi_thread_bit_exact() {
+        let mut rng = SplitMix64(0x51C0_FA57);
+        let full_vocab = 384;
+        let h = 64;
+        // Include non-multiple-of-4 rank to exercise both the 4-way unrolled and tail loops.
+        for rank in [16usize, 19usize] {
+            let unembed_bf16 = rng.vec_bf16_u16(full_vocab * h, 1.5);
+            let hidden_out_w_bf16 = rng.vec_bf16_u16(h * rank, 0.9);
+            let hidden_out_b_bf16 = rng.vec_bf16_u16(h, 0.7);
+
+            let single = fold_markov_hidden_out_fp64_with_workers(
+                &unembed_bf16,
+                &hidden_out_w_bf16,
+                &hidden_out_b_bf16,
+                full_vocab,
+                h,
+                rank,
+                None,
+                1,
+            )
+            .unwrap();
+            for workers in [2, 4, 8, 16] {
+                let multi = fold_markov_hidden_out_fp64_with_workers(
+                    &unembed_bf16,
+                    &hidden_out_w_bf16,
+                    &hidden_out_b_bf16,
+                    full_vocab,
+                    h,
+                    rank,
+                    None,
+                    workers,
+                )
+                .unwrap();
+                assert_eq!(
+                    multi, single,
+                    "multi-thread fold ({workers} workers, rank={rank}) must be 100% bit-exact vs 1-thread"
+                );
+            }
+
+            // Also verify pruned DraftVocab bit-exactness between 1-thread and 8-thread execution.
+            let keep_ids: Vec<i32> = (0..128)
+                .map(|i| ((i * 5 + 3) % full_vocab) as i32)
+                .collect();
+            let mut uniq = Vec::new();
+            for id in keep_ids {
+                if !uniq.contains(&id) {
+                    uniq.push(id);
+                }
+            }
+            let draft_vocab = DraftVocab::new(uniq).unwrap();
+            let single_pruned = fold_markov_hidden_out_fp64_with_workers(
+                &unembed_bf16,
+                &hidden_out_w_bf16,
+                &hidden_out_b_bf16,
+                full_vocab,
+                h,
+                rank,
+                Some(&draft_vocab),
+                1,
+            )
+            .unwrap();
+            let multi_pruned = fold_markov_hidden_out_fp64_with_workers(
+                &unembed_bf16,
+                &hidden_out_w_bf16,
+                &hidden_out_b_bf16,
+                full_vocab,
+                h,
+                rank,
+                Some(&draft_vocab),
+                8,
+            )
+            .unwrap();
+            assert_eq!(multi_pruned, single_pruned);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 9: Persistent FP64 fold disk cache (hit, tamper rejection, atomic
+    //         repair, distinct keys) and precomputed_fold sharing
+    // -----------------------------------------------------------------------
+    #[test]
+    fn folded_markov_head_disk_cache_and_precomputed_sharing() {
+        cuda_mock::reset();
+        blas_mock::reset();
+
+        let dims = tiny_dims();
+        let tmp = temp_test_dir("fold-cache");
+        let cache_dir = tmp.join("cache");
+        let kernel_dirs = create_mock_kernel_dirs(&tmp);
+        let pkg_bytes = build_synthetic_dspark_package(&dims, 909);
+        let validated = ExecutionPackage::parse(&pkg_bytes)
+            .unwrap()
+            .validate()
+            .unwrap();
+
+        let mut rng = SplitMix64(1010);
+        let unembed_host = rng.vec_bf16_u16(dims.vocab_size * dims.hidden_size, 0.5);
+
+        // 1. Cold miss: computes and writes atomic cache file.
+        let folded1 = load_or_compute_folded_markov_head(
+            &validated,
+            None,
+            &unembed_host,
+            &dims,
+            None,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        let cache_files: Vec<PathBuf> = std::fs::read_dir(&cache_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(cache_files.len(), 1);
+        let cache_file = &cache_files[0];
+        let fname = cache_file.file_name().unwrap().to_str().unwrap();
+        assert!(fname.starts_with("dspark-fold-") && fname.ends_with(".bin"));
+
+        // 2. Warm hit: returns bit-identical FoldedMarkovHead.
+        let folded2 = load_or_compute_folded_markov_head(
+            &validated,
+            None,
+            &unembed_host,
+            &dims,
+            None,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert_eq!(*folded1, *folded2);
+
+        // 3. Tamper payload byte -> SHA-256 verification fails, recomputes exact fold and repairs file.
+        let mut raw = std::fs::read(cache_file).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xff;
+        std::fs::write(cache_file, &raw).unwrap();
+        assert!(
+            try_read_fold_cache(cache_file, dims.vocab_size, dims.markov_rank).is_none(),
+            "corrupted payload SHA-256 must be rejected"
+        );
+        let folded3 = load_or_compute_folded_markov_head(
+            &validated,
+            None,
+            &unembed_host,
+            &dims,
+            None,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert_eq!(*folded1, *folded3);
+        assert!(
+            try_read_fold_cache(cache_file, dims.vocab_size, dims.markov_rank).is_some(),
+            "recompute must atomically repair the corrupted cache file"
+        );
+
+        // 4. Changing draft_vocab produces a distinct cache key file.
+        let ids: Vec<i32> = (0..128).collect();
+        let draft_vocab = Arc::new(DraftVocab::new(ids).unwrap());
+        let folded_pruned = load_or_compute_folded_markov_head(
+            &validated,
+            None,
+            &unembed_host,
+            &dims,
+            Some(&draft_vocab),
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert_eq!(folded_pruned.vocab_rows, 128);
+        let cache_count = std::fs::read_dir(&cache_dir).unwrap().count();
+        assert_eq!(cache_count, 2);
+
+        // 5. Load DSparkDrafter with precomputed_fold (and reject mismatched precomputed_fold).
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let opts_shared = DSparkOptions {
+            max_slots: 2,
+            max_context: 16,
+            max_batch: 1,
+            max_drafts: 4,
+            max_absorb_tokens: 8,
+            cublas_workspace_bytes: 4096,
+            precomputed_fold: Some(Arc::clone(&folded1)),
+            mock_cublas: true,
+            ..DSparkOptions::default()
+        };
+        let _drafter = DSparkDrafter::load_with_dims(
+            &ctx,
+            &validated,
+            &kernel_dirs,
+            DSparkUnembed {
+                host_bf16: &unembed_host,
+                shared_device: None,
+            },
+            dims,
+            opts_shared,
+        )
+        .unwrap();
+
+        let opts_bad_precomputed = DSparkOptions {
+            max_slots: 2,
+            max_context: 16,
+            max_batch: 1,
+            max_drafts: 4,
+            max_absorb_tokens: 8,
+            cublas_workspace_bytes: 4096,
+            precomputed_fold: Some(Arc::clone(&folded_pruned)), // 128 rows != full 256 rows
+            mock_cublas: true,
+            ..DSparkOptions::default()
+        };
+        assert!(
+            DSparkDrafter::load_with_dims(
+                &ctx,
+                &validated,
+                &kernel_dirs,
+                DSparkUnembed {
+                    host_bf16: &unembed_host,
+                    shared_device: None,
+                },
+                dims,
+                opts_bad_precomputed,
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 10: Opt-in CUDA graph capture/replay, slot switching, free-VRAM
+    //          guard, 32-entry LRU cap, and bit-exact greedy + sampled parity
+    // -----------------------------------------------------------------------
+    #[test]
+    fn mock_cuda_dspark_graph_capture_replay_slot_switch_and_parity() {
+        use crate::cuda::ffi::mock::Operation;
+
+        let defaults = DSparkOptions::default();
+        assert!(!defaults.cuda_graph);
+        assert!(defaults.precomputed_fold.is_none());
+        assert!(defaults.fold_cache_dir.is_none());
+
+        cuda_mock::reset();
+        blas_mock::reset();
+
+        let dims = tiny_dims();
+        let tmp = temp_test_dir("cuda-graph");
+        let kernel_dirs = create_mock_kernel_dirs(&tmp);
+        let pkg_bytes = build_synthetic_dspark_package(&dims, 1212);
+        let validated = ExecutionPackage::parse(&pkg_bytes)
+            .unwrap()
+            .validate()
+            .unwrap();
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let mut rng = SplitMix64(1313);
+        let unembed_host = rng.vec_bf16_u16(dims.vocab_size * dims.hidden_size, 0.25);
+
+        let opts_graph = DSparkOptions {
+            max_slots: 6,
+            max_context: 32,
+            max_batch: 6,
+            max_drafts: 7,
+            max_absorb_tokens: 8,
+            cublas_workspace_bytes: 4096,
+            cuda_graph: true,
+            mock_cublas: true,
+            ..DSparkOptions::default()
+        };
+        let mut drafter = DSparkDrafter::load_with_dims(
+            &ctx,
+            &validated,
+            &kernel_dirs,
+            DSparkUnembed {
+                host_bf16: &unembed_host,
+                shared_device: None,
+            },
+            dims,
+            opts_graph,
+        )
+        .unwrap();
+
+        // Admit 6 slots with distinct committed ctx_lens (slots 0..6 -> ctx_len 2..8).
+        for slot in 0..6 {
+            drafter.admit_slot(slot).unwrap();
+            let tokens = slot + 2;
+            let taps = ctx
+                .allocate::<u16>(tokens * DSPARK_NUM_TAPS * dims.hidden_size)
+                .unwrap();
+            drafter
+                .absorb_committed(&[slot], &[0, tokens as i32], &taps)
+                .unwrap();
+        }
+
+        let embed_a = vec![BF16_ONE_BITS; dims.hidden_size];
+        let embed_b = vec![0x3c00_u16; dims.hidden_size];
+
+        // (a) Call 1 for (batch=2, draft_count=3) on slots [0, 1] -> captures & launches graph!
+        cuda_mock::clear_calls();
+        cuda_mock::clear_launches();
+        cuda_mock::clear_device_copies();
+        cuda_mock::clear_graph_launches();
+        blas_mock::clear_calls();
+
+        let reqs_01 = [
+            DSparkDraftRequest {
+                slot: 0,
+                anchor_token: 3,
+                anchor_embed_bf16: &embed_a,
+                sampling: None,
+                first_draft_position: 2,
+            },
+            DSparkDraftRequest {
+                slot: 1,
+                anchor_token: 5,
+                anchor_embed_bf16: &embed_b,
+                sampling: None,
+                first_draft_position: 3,
+            },
+        ];
+        let out_call1 = drafter.draft_block(&reqs_01, 3, None, None).unwrap();
+        assert_eq!(out_call1.len(), 2);
+        assert_eq!(out_call1[0].tokens.len(), 3);
+
+        let calls1 = cuda_mock::calls();
+        assert_eq!(
+            calls1
+                .iter()
+                .filter(|&&op| op == Operation::StreamBeginCapture)
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls1
+                .iter()
+                .filter(|&&op| op == Operation::StreamEndCapture)
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls1
+                .iter()
+                .filter(|&&op| op == Operation::GraphInstantiate)
+                .count(),
+            1
+        );
+        assert_eq!(cuda_mock::graph_launch_count(), 1);
+        let first_exec_handle = cuda_mock::graph_launches()[0];
+
+        // Captured graph must contain exact 14 backbone kernels and 0 RNN-loop kernels.
+        let cap_launches = cuda_mock::captured_launches();
+        let cap_count = |name: &str| cap_launches.iter().filter(|l| l.name == name).count();
+        assert_eq!(cap_count(K_RMSNORM_BF16), 1);
+        assert_eq!(cap_count(K_FUSED_ADD_RMSNORM), 6);
+        assert_eq!(cap_count(K_BIDIR_BLOCK_ATTN), 3);
+        assert_eq!(cap_count(K_SILU_MUL), 3);
+        assert_eq!(cap_count(K_DFLARE_MIX_NORM), 1);
+        assert_eq!(cap_count(K_MARKOV_RNN_STEP), 0);
+        assert_eq!(cap_count(K_CTX_KV_ROPE_CACHE), 0);
+
+        // Captured graph must NOT include per-request slot_last_taps -> anchor_taps copies.
+        // Only: 3 final_x_step_major copies + 1 f_rnn -> rnn_in_aug + 1 state_zeros -> state = 5.
+        let cap_copies = cuda_mock::captured_copies();
+        assert_eq!(cap_copies.len(), 5);
+        let tap_stride_bytes = DSPARK_NUM_TAPS * dims.hidden_size * 2;
+        let slot_last_taps_base = drafter.scratch.slot_last_taps.address();
+        let anchor_taps_base = drafter.scratch.anchor_taps.address();
+        assert!(
+            cap_copies.iter().all(|c| c.destination != anchor_taps_base),
+            "slot_last_taps -> anchor_taps gather must stay outside captured graph"
+        );
+
+        // (b) Call 2 for SAME (batch=2, draft_count=3) with DIFFERENT slots [2, 3] ->
+        //     replays the cached graph without re-capturing AND feeds slot [2, 3] metadata/taps!
+        cuda_mock::clear_calls();
+        cuda_mock::clear_launches();
+        cuda_mock::clear_device_copies();
+        cuda_mock::clear_uploads();
+        cuda_mock::enable_upload_contents();
+        cuda_mock::clear_graph_launches();
+        blas_mock::clear_calls();
+
+        let reqs_23 = [
+            DSparkDraftRequest {
+                slot: 2,
+                anchor_token: 9,
+                anchor_embed_bf16: &embed_a,
+                sampling: None,
+                first_draft_position: 4,
+            },
+            DSparkDraftRequest {
+                slot: 3,
+                anchor_token: 11,
+                anchor_embed_bf16: &embed_b,
+                sampling: None,
+                first_draft_position: 5,
+            },
+        ];
+        let out_call2 = drafter.draft_block(&reqs_23, 3, None, None).unwrap();
+        assert_eq!(out_call2.len(), 2);
+
+        let calls2 = cuda_mock::calls();
+        assert_eq!(
+            calls2
+                .iter()
+                .filter(|&&op| op == Operation::StreamBeginCapture)
+                .count(),
+            0,
+            "second call for same (batch, draft_count) must not re-capture"
+        );
+        assert_eq!(cuda_mock::graph_launches(), vec![first_exec_handle]);
+
+        // Zero backbone kernels launched eagerly on replay; only k=3 MarkovHead RNN steps run eagerly.
+        let eager_launches = cuda_mock::launches();
+        let eager_count = |name: &str| eager_launches.iter().filter(|l| l.name == name).count();
+        assert_eq!(eager_count(K_RMSNORM_BF16), 0);
+        assert_eq!(eager_count(K_FUSED_ADD_RMSNORM), 0);
+        assert_eq!(eager_count(K_BIDIR_BLOCK_ATTN), 0);
+        assert_eq!(eager_count(K_SILU_MUL), 0);
+        assert_eq!(eager_count(K_DFLARE_MIX_NORM), 0);
+        assert_eq!(eager_count(K_MARKOV_RNN_STEP), 3);
+
+        // Verify slot_ids ([2, 3]) and ctx_kv_lens ([4, 5]) were uploaded to the fixed device
+        // buffers read by the replayed bidir_block_attn graph nodes.
+        let uploads = cuda_mock::upload_contents();
+        let expected_slot_bytes: Vec<u8> = [2_i32, 3_i32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let expected_len_bytes: Vec<u8> = [4_i32, 5_i32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(uploads[1], expected_slot_bytes);
+        assert_eq!(uploads[2], expected_len_bytes);
+
+        // Verify slot_last_taps[2] -> anchor_taps[0] and slot_last_taps[3] -> anchor_taps[1]
+        // ran eagerly BEFORE the graph replay!
+        let copies2 = cuda_mock::device_copies();
+        assert_eq!(
+            copies2[0].source,
+            slot_last_taps_base + (2 * tap_stride_bytes) as u64
+        );
+        assert_eq!(copies2[0].destination, anchor_taps_base);
+        assert_eq!(copies2[0].bytes, tap_stride_bytes);
+        assert_eq!(
+            copies2[1].source,
+            slot_last_taps_base + (3 * tap_stride_bytes) as u64
+        );
+        assert_eq!(
+            copies2[1].destination,
+            anchor_taps_base + tap_stride_bytes as u64
+        );
+        assert_eq!(copies2[1].bytes, tap_stride_bytes);
+
+        // Explicit anchor_taps_bf16 = Some(...) stays eager even when cuda_graph = true.
+        let explicit_taps = ctx
+            .allocate::<u16>(2 * DSPARK_NUM_TAPS * dims.hidden_size)
+            .unwrap();
+        cuda_mock::clear_calls();
+        cuda_mock::clear_graph_launches();
+        let _ = drafter
+            .draft_block(&reqs_23, 3, Some(&explicit_taps), None)
+            .unwrap();
+        assert_eq!(cuda_mock::graph_launch_count(), 0);
+        assert_eq!(
+            cuda_mock::calls()
+                .iter()
+                .filter(|&&op| op == Operation::StreamBeginCapture)
+                .count(),
+            0
+        );
+
+        // Free-VRAM guard: free < 512 MiB skips capture for uncached (batch=1, draft_count=2).
+        cuda_mock::set_memory_info(DSPARK_GRAPH_CAPTURE_FREE_FLOOR - 1, 64 << 30);
+        cuda_mock::clear_calls();
+        cuda_mock::clear_launches();
+        cuda_mock::clear_graph_launches();
+        let _ = drafter.draft_block(&reqs_01[..1], 2, None, None).unwrap();
+        assert_eq!(cuda_mock::graph_launch_count(), 0);
+        assert_eq!(
+            cuda_mock::calls()
+                .iter()
+                .filter(|&&op| op == Operation::StreamBeginCapture)
+                .count(),
+            0
+        );
+        assert_eq!(
+            cuda_mock::launches()
+                .iter()
+                .filter(|l| l.name == K_BIDIR_BLOCK_ATTN)
+                .count(),
+            3
+        );
+        cuda_mock::set_memory_info(64 << 30, 64 << 30);
+
+        // 32-entry LRU cap check: populate 34 distinct (batch, draft_count) keys (6 * 7 = 42 possible).
+        let all_reqs: Vec<DSparkDraftRequest<'_>> = (0..6)
+            .map(|s| DSparkDraftRequest {
+                slot: s,
+                anchor_token: (s + 1) as i32,
+                anchor_embed_bf16: &embed_a,
+                sampling: None,
+                first_draft_position: (s + 2) as u64,
+            })
+            .collect();
+        let mut inserted = 0usize;
+        'outer: for b in 1..=6 {
+            for k in 1..=7 {
+                let _ = drafter.draft_block(&all_reqs[..b], k, None, None).unwrap();
+                inserted += 1;
+                if inserted >= 34 {
+                    break 'outer;
+                }
+            }
+        }
+        assert_eq!(
+            drafter.draft_graphs.len(),
+            DSPARK_MAX_GRAPH_BUCKETS,
+            "graph cache must remain capped at 32 entries via LRU eviction"
+        );
+
+        // (c) Bit-identical draft tokens, proposals, and step_probs between cuda_graph=false and true
+        //     for BOTH greedy and --draft-sampling modes!
+        let mut drafter_eager = DSparkDrafter::load_with_dims(
+            &ctx,
+            &validated,
+            &kernel_dirs,
+            DSparkUnembed {
+                host_bf16: &unembed_host,
+                shared_device: None,
+            },
+            dims,
+            DSparkOptions {
+                max_slots: 2,
+                max_context: 16,
+                max_batch: 2,
+                max_drafts: 4,
+                max_absorb_tokens: 8,
+                cublas_workspace_bytes: 4096,
+                cuda_graph: false,
+                mock_cublas: true,
+                ..DSparkOptions::default()
+            },
+        )
+        .unwrap();
+        let mut drafter_graphed = DSparkDrafter::load_with_dims(
+            &ctx,
+            &validated,
+            &kernel_dirs,
+            DSparkUnembed {
+                host_bf16: &unembed_host,
+                shared_device: None,
+            },
+            dims,
+            DSparkOptions {
+                max_slots: 2,
+                max_context: 16,
+                max_batch: 2,
+                max_drafts: 4,
+                max_absorb_tokens: 8,
+                cublas_workspace_bytes: 4096,
+                cuda_graph: true,
+                mock_cublas: true,
+                ..DSparkOptions::default()
+            },
+        )
+        .unwrap();
+        for d in [&mut drafter_eager, &mut drafter_graphed] {
+            d.admit_slot(0).unwrap();
+            let taps = ctx
+                .allocate::<u16>(3 * DSPARK_NUM_TAPS * dims.hidden_size)
+                .unwrap();
+            d.absorb_committed(&[0], &[0, 3], &taps).unwrap();
+        }
+
+        let queue_step_downloads = |d: &DSparkDrafter<'_>, steps: usize| {
+            let argmax_ptr = d.scratch.topk_argmax.address();
+            let logits_ptr = d.scratch.topk_logits.address();
+            let ids_ptr = d.scratch.topk_ids.address();
+            for s in 0..steps {
+                let win_id = (10 + s * 7) as i32;
+                cuda_mock::queue_download_contents(argmax_ptr, win_id.to_le_bytes().to_vec());
+                let mut logits_bytes = Vec::with_capacity(TOP_K_MAX * 4);
+                let mut ids_bytes = Vec::with_capacity(TOP_K_MAX * 4);
+                for i in 0..TOP_K_MAX {
+                    let logit = 6.0_f32 - (i as f32) * 0.25 - (s as f32) * 0.05;
+                    let tid = ((win_id as usize + i * 3) % dims.unpadded_vocab_size) as i32;
+                    logits_bytes.extend_from_slice(&logit.to_le_bytes());
+                    ids_bytes.extend_from_slice(&tid.to_le_bytes());
+                }
+                cuda_mock::queue_download_contents(logits_ptr, logits_bytes);
+                cuda_mock::queue_download_contents(ids_ptr, ids_bytes);
+            }
+        };
+
+        // Greedy parity (capture + replay)
+        for round in 0..2 {
+            let req = [DSparkDraftRequest {
+                slot: 0,
+                anchor_token: 4,
+                anchor_embed_bf16: &embed_a,
+                sampling: None,
+                first_draft_position: 3 + round * 3,
+            }];
+            cuda_mock::clear_uploads();
+            queue_step_downloads(&drafter_eager, 3);
+            let res_eager = drafter_eager.draft_block(&req, 3, None, None).unwrap();
+
+            cuda_mock::clear_uploads();
+            queue_step_downloads(&drafter_graphed, 3);
+            let res_graph = drafter_graphed.draft_block(&req, 3, None, None).unwrap();
+            assert_eq!(res_graph, res_eager, "greedy parity round {round}");
+        }
+
+        // Sampled (--draft-sampling) parity (capture + replay)
+        let sampling = Sampling {
+            temperature: 0.7,
+            top_k: 32,
+            top_p: 0.9,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            seed: 4242,
+        };
+        for round in 0..2 {
+            let req = [DSparkDraftRequest {
+                slot: 0,
+                anchor_token: 4,
+                anchor_embed_bf16: &embed_a,
+                sampling: Some(sampling),
+                first_draft_position: 10 + round * 4,
+            }];
+            cuda_mock::clear_uploads();
+            queue_step_downloads(&drafter_eager, 4);
+            let res_eager = drafter_eager.draft_block(&req, 4, None, None).unwrap();
+
+            cuda_mock::clear_uploads();
+            queue_step_downloads(&drafter_graphed, 4);
+            let res_graph = drafter_graphed.draft_block(&req, 4, None, None).unwrap();
+            assert_eq!(res_graph, res_eager, "sampled parity round {round}");
+            assert_eq!(res_graph[0].proposals.len(), 4);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
