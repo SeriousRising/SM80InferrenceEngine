@@ -1466,15 +1466,17 @@ __device__ inline void MarlinDevice(
 
   #pragma unroll
     for (int i = 0; i < (m_block_size_8 ? 2 : thread_m_blocks * 4); i++) {
+      int2 tmp2;
+      int4 tmp4;
       if (!first) {
         c_scalar_t* c_red_f16;
         if constexpr (is_a_8bit) {
-          int2 tmp =
+          tmp2 =
               reinterpret_cast<int2*>(sh_red)[c_sh_wr + i * c_sh_wr_delta];
-          c_red_f16 = reinterpret_cast<c_scalar_t*>(&tmp);
+          c_red_f16 = reinterpret_cast<c_scalar_t*>(&tmp2);
         } else {
-          int4 tmp = sh_red[c_sh_wr + i * c_sh_wr_delta];
-          c_red_f16 = reinterpret_cast<c_scalar_t*>(&tmp);
+          tmp4 = sh_red[c_sh_wr + i * c_sh_wr_delta];
+          c_red_f16 = reinterpret_cast<c_scalar_t*>(&tmp4);
         }
   #pragma unroll
         for (int j = 0; j < 2 * (is_a_8bit ? 2 : 4); j++) {

@@ -4,7 +4,8 @@
 Default mode is a dry run that requires no GPU, writes no files, and prints
 the planned verification matrix. Pass --execute --kernels DIR on an SM80 GPU
 host to load the compiled cubins and verify parity against
-tools/reference_inkling2.py.
+tools/reference_inkling2.py. A sibling marlin_moe_fast pack enables NVFP4
+fused parity and requires a sibling marlin_moe-final or marlin_moe pack.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools import inkling_moe_cuda, reference_inkling2 as ref
+from tools import inkling_moe_cuda, marlin_moe_fast, reference_inkling2 as ref
 
 EXPERTS = 128
 TOPK = 8
@@ -234,6 +235,7 @@ def dry_run_plan(kernels_dir: Path | None) -> dict[str, Any]:
             name: inkling_moe_cuda.kernel_cache_size_mxfp8(tk, tn, stages, block_size)
             for name, tk, tn, _, stages, block_size in inkling_moe_cuda.MXFP8_GEMM_CONFIGS + inkling_moe_cuda.MXFP8_SWIGLU_CONFIGS
         },
+        "nvfp4_fused_symbols": [name for name, *_ in marlin_moe_fast.SWIGLU_GEMM_CONFIGS],
         "parity_m_values": list(PARITY_MS),
         "align_m_values": list(ALIGN_MS),
         "router_align_m_values": list(ROUTER_ALIGN_MS),
@@ -389,7 +391,139 @@ def _graph_time_us(launch: Callable[[int], None], iterations: int = 32) -> float
     return start.elapsed_time(end) * 1000.0 / iterations
 
 
-def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, Any]:
+def resolve_nvfp4_packs(
+    kernels: Path, stock: Path | None, fast: Path | None,
+) -> tuple[Path, Path] | None:
+    sibling = kernels.parent
+    if fast is None:
+        fast = sibling / "marlin_moe_fast"
+        if not fast.exists() and stock is None:
+            return None
+    if stock is None:
+        stock = next((sibling / name for name in ("marlin_moe-final", "marlin_moe")
+                      if (sibling / name / "manifest.json").is_file()), sibling / "marlin_moe")
+    for path in (fast, stock):
+        if not (path / "manifest.json").is_file():
+            raise FileNotFoundError(f"NVFP4 fused parity requires {path / 'manifest.json'}")
+    return stock, fast
+
+
+def check_fused_w13(label, launch_reference, launch_candidate, stream, locks, scratch,
+                    gate_up, expected, candidate, *, split_k=None) -> int:
+    """Both callbacks launch on the current torch stream, which also orders the fills."""
+    import torch
+
+    # A distinct NaN payload identifies untouched slots even if padded rows compute NaNs.
+    poison = 0x7FA5BEEF
+    scratch_bits = scratch.view(torch.int32)
+    locks.zero_()
+    scratch_bits.fill_(poison)
+    gate_up.fill_(float("nan"))
+    expected.fill_(float("nan"))
+    launch_reference(stream)
+    if not (gate_up.isfinite().all() & expected.isfinite().all()).item():
+        raise AssertionError(f"{label}: nonfinite reference")
+    if split_k is not None:
+        written = scratch_bits != poison
+        if written.any().item() != split_k:
+            raise AssertionError(f"{label}: reference scratch inconsistent with split_k={split_k}")
+
+    candidate.fill_(float("nan"))
+    locks.zero_()
+    scratch_bits.fill_(poison)
+    launch_candidate(stream)
+    if split_k is not None and not torch.equal(written, scratch_bits != poison):
+        raise AssertionError(f"{label}: candidate partial writes differ from reference")
+    ref_bits, cand_bits = expected.view(torch.int16), candidate.view(torch.int16)
+    if torch.equal(ref_bits, cand_bits):
+        return 0
+
+    # Order the BF16 bit patterns monotonically, keeping the two signed zeros distinct.
+    def ordered(bits):
+        bits = bits.int()
+        return torch.where(bits < 0, -32769 - bits, bits)
+
+    max_ulp = (ordered(ref_bits) - ordered(cand_bits)).abs().max().item()
+    raise AssertionError(f"{label}: max_ulp={max_ulp}, expected 0")
+
+
+def check_nvfp4_fused(driver, packs, standalone, device, stream, sms, rng):
+    import torch
+
+    stock_path, fast_path = packs
+    stock = driver.load_pack(stock_path)
+    fast = driver.load_pack(fast_path)
+    experts, n, k = 2, 512, 256
+    groups = k // marlin_moe_fast.GROUP_SIZE
+    w = torch.from_numpy(rng.integers(0, 256, (experts, n, k // 2), dtype=np.uint8)).to(device)
+    s = torch.from_numpy(rng.integers(0x30, 0x38, (experts, n, groups), dtype=np.uint8)).to(device)
+    g = torch.tensor([0.125, 0.375], dtype=torch.float32, device=device)
+    weights, scales, global_scales = torch.empty_like(w), torch.empty_like(s), torch.empty_like(g)
+    max_scaled = torch.empty(1, dtype=torch.int32, device=device)
+
+    def prepare(name, grid, args, shared=0):
+        driver.launch(stock[name], grid, (256, 1, 1), shared, args, stream)
+
+    words = n * k // 8
+    prepare("marlin_repack_nvfp4", (sms, experts, 1), [w, weights, k, n, words, words], 4096)
+    prepare("marlin_zero_i32", (1, 1, 1), [max_scaled, 1])
+    prepare("marlin_nvfp4_scale_reduce", ((s.numel() + 255) // 256, 1, 1),
+            [s, max_scaled, s.numel()])
+    prepare("marlin_nvfp4_process_scales", ((n * groups + 255) // 256, experts, 1),
+            [s, scales, max_scaled, groups, n])
+    prepare("marlin_nvfp4_process_global_scales", (1, 1, 1), [g, global_scales, max_scaled, experts, 1])
+    packed_scales = global_scales.tolist()
+    if (not all(math.isfinite(val) and val > 0 and val != 1 for val in packed_scales)
+            or len(set(packed_scales)) != experts):
+        raise AssertionError(f"NVFP4 parity needs distinct non-unit expert scales, got {packed_scales}")
+
+    caps = torch.tensor([GATE_CAP, UP_CAP], dtype=torch.float32, device=device)
+    expert_ids = torch.arange(experts, dtype=torch.int32, device=device)
+    results = {}
+    for fused, _, tile_n, threads, _, shared in marlin_moe_fast.SWIGLU_GEMM_CONFIGS:
+        base = fused.removesuffix("_swiglu")
+        tile_m = fast[base][0]["constexprs"]["MOE_BLOCK_SIZE"]
+        for name in (base, fused):
+            driver.set_max_dynamic_smem(fast[name][1], shared)
+        # One block per expert. The last ID equals m and pads the second block.
+        padded_rows = experts * tile_m
+        m = padded_rows - 1
+        sorted_ids = torch.arange(padded_rows, dtype=torch.int32, device=device)
+        padded = torch.tensor([padded_rows], dtype=torch.int32, device=device)
+        x = _f32_np_to_bf16_tensor(rng.normal(0, 0.25, (m, k)).astype(np.float32), device)
+        raw = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+        expected = torch.empty((m, n // 2), dtype=torch.bfloat16, device=device)
+        candidate = torch.empty_like(expected)
+        mn_tiles = experts * (n // tile_n)
+        results[fused] = {}
+        for slices in (1, 2):
+            # Four K tiles per MN tile divide evenly across one or two CTAs.
+            grid = mn_tiles * slices
+            locks = torch.empty(grid, dtype=torch.int32, device=device)
+            scratch = torch.empty(grid * 16 * tile_n, dtype=torch.float32, device=device)
+
+            def gemm(name, out, cuda_stream):
+                driver.launch(fast[name], (grid, 1, 1), (threads, 1, 1), shared,
+                              [x, weights, out, scratch, 0, caps, scales, global_scales, 0,
+                               sorted_ids, expert_ids, padded, 0, 1, 0, m, n, k, locks, 0, 0, 1],
+                              cuda_stream)
+
+            def reference(cuda_stream):
+                gemm(base, raw, cuda_stream)
+                driver.launch(standalone, (m, (n // 2 + 255) // 256, 1), (128, 1, 1), 0,
+                              [raw, expected, m, n // 2, GATE_CAP, UP_CAP], cuda_stream)
+
+            max_ulp = check_fused_w13(
+                f"{fused} slices={slices}", reference, lambda st: gemm(fused, candidate, st),
+                stream, locks, scratch, raw, expected, candidate, split_k=slices > 1)
+            results[fused][f"slices_{slices}"] = {"grid": grid, "max_ulp": max_ulp}
+    return results
+
+
+def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
+                          marlin_kernels: Path | None = None,
+                          marlin_fast_kernels: Path | None = None) -> dict[str, Any]:
+    packs = resolve_nvfp4_packs(kernels_dir, marlin_kernels, marlin_fast_kernels)
     import torch
 
     if not torch.cuda.is_available():
@@ -411,6 +545,11 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         driver.set_max_dynamic_smem(functions[name][1], max_shared)
 
     rng = np.random.default_rng(20261121)
+
+    nvfp4_results = None
+    if packs is not None:
+        nvfp4_results = check_nvfp4_fused(driver, packs, functions["softcapped_swiglu_interleaved_cuda"],
+                                         device, stream, sms, np.random.default_rng(13))
 
     # 1. Repack MXFP8 + UE8M0 scale permutation byte-exact parity.
     for label, e_cnt, size_n, size_k in (
@@ -809,8 +948,6 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 [ids_dev, sorted_ids, expert_ids, padded_buf, m, max_padded, max_blocks],
                 stream,
             )
-            gate_up_dev.fill_(float("nan"))
-            act_dev.fill_(float("nan"))
             down_dev.fill_(float("nan"))
             final_dev.fill_(float("nan"))
             fused_name = tile_name + "_swiglu"
@@ -839,23 +976,32 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                     [gate_up_dev, act_dev, pairs, INTER, GATE_CAP, UP_CAP], cuda_stream,
                 )
 
-            locks.zero_()
-            launch_unfused(stream)
             if fused_name in fused_names:
-                fused_act = torch.full_like(act_dev, float("nan"))
+                fused_act = torch.empty_like(act_dev)
 
                 def launch_fused(cuda_stream: int) -> None:
                     launch_w13(fused_name, fused_act, cuda_stream)
 
-                launch_fused(stream)
-                assert torch.equal(act_dev.view(torch.int16), fused_act.view(torch.int16)), (
-                    f"{fused_name} M={m} differed from BF16 w13 + standalone SwiGLU"
-                )
+                if m == 1:
+                    # Eight distinct experts give 72 or 144 MN tiles. Five CTAs
+                    # split the tail across K even when the resident grid changes.
+                    resident_grid = grid
+                    grid = 5
+                    check_fused_w13(f"{fused_name} forced Split-K", launch_unfused, launch_fused,
+                                    stream, locks, c_tmp, gate_up_dev, act_dev, fused_act, split_k=True)
+                    grid = resident_grid
+                check_fused_w13(f"{fused_name} M={m}", launch_unfused, launch_fused,
+                                stream, locks, c_tmp, gate_up_dev, act_dev, fused_act)
                 if m in (1, 16, 256):
                     timings_us[f"{fused_name}_m{m}"] = {
                         "w13_then_swiglu": _graph_time_us(launch_unfused),
                         "fused": _graph_time_us(launch_fused),
                     }
+            else:
+                locks.zero_()
+                gate_up_dev.fill_(float("nan"))
+                act_dev.fill_(float("nan"))
+                launch_unfused(stream)
 
             def launch_down(activations: Any) -> None:
                 locks.zero_()
@@ -911,6 +1057,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
     return {
         "mode": "execute",
         "status": "PASS",
+        "nvfp4_fused_parity": nvfp4_results,
         "parity_m_values": list(PARITY_MS),
         "align_m_values": list(ALIGN_MS),
         "max_router_weight_diff": max_router_w_diff,
@@ -940,13 +1087,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="run live SM80 CUDA device parity checks (default: dry run)",
     )
+    parser.add_argument("--marlin-kernels", type=Path,
+                        help="NVFP4 repack and scale pack (default sibling marlin_moe-final or marlin_moe)")
+    parser.add_argument("--marlin-fast-kernels", type=Path,
+                        help="NVFP4 fused and unfused GEMM pack (default sibling marlin_moe_fast)")
     args = parser.parse_args(argv)
     if not args.execute:
         print(json.dumps(dry_run_plan(args.kernels), indent=2, sort_keys=True))
         return 0
     if args.kernels is None:
         parser.error("--execute requires --kernels DIR")
-    result = execute_device_checks(args.kernels, device_idx=args.device)
+    result = execute_device_checks(args.kernels, device_idx=args.device, marlin_kernels=args.marlin_kernels,
+                                   marlin_fast_kernels=args.marlin_fast_kernels)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 

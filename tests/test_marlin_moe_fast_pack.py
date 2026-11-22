@@ -213,6 +213,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
 
         template = (ROOT / "kernels/marlin_moe_fast/marlin_template.h").read_text()
         write_result = template.split("  auto write_result = ", 1)[1].split("\n  };", 1)[0]
+        reducer = template.split("  auto global_reduce_fp32 = ", 1)[1].split("\n  };", 1)[0]
         simulator = r'''
 #include "shim.hpp"
 #include "inkling.inc"
@@ -235,9 +236,13 @@ static nv_bfloat162 __hadd2(nv_bfloat162 a, nv_bfloat162 b) {
 static void atomicAdd(nv_bfloat162*, nv_bfloat162) { std::abort(); }
 using marlin::div_ceil;
 
+float partial(int row, int col, int slice) {
+  return ((row * 71 + col * 17 + slice * 43) % 307 - 153) * 0.0741f;
+}
+
 template<bool m_block_size_8, int thread_n_blocks, bool fuse_swiglu>
 void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num_valid_tokens,
-              int slice_col, bool has_bias) {
+              int slice_col, bool has_bias, int slice_count, float global_scale_f32) {
   using scalar_t = nv_bfloat16;
   using c_scalar_t = nv_bfloat16;
   using c_scalar_t2 = nv_bfloat162;
@@ -246,12 +251,14 @@ void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num
   constexpr int moe_block_size = m_block_size_8 ? 8 : 16;
   constexpr bool is_a_8bit = false, has_zp = false, dequant_skip_flop = false;
   constexpr auto b_type = vllm::kFE2M1f, s_type = vllm::kFE4M3fn;
-  constexpr int group_blocks = 1, slice_count = 1;
+  constexpr int group_blocks = 1, locks_off = 0;
   constexpr bool mul_topk_weights = false, use_atomic_add = false;
-  constexpr float global_scale_f32 = 0.6875f, gate_cap = 3.25f, up_cap = 9.75f;
+  constexpr float gate_cap = 3.25f, up_cap = 9.75f;
   constexpr int sh_red_size = (2 * thread_n_blocks + 1) * 16, sh_b_size = sh_red_size;
   int4 sh_red[sh_red_size], sh_bias[thread_n_blocks * 2];
   c_scalar_t2* sh_block_topk_weights = nullptr;
+  int4 C_tmp[16 * (thread_n_blocks * 16) / 4];
+  std::memset(C_tmp, 0xff, sizeof(C_tmp));  // FP32 NaN, fresh for each launch
   auto* bias = reinterpret_cast<nv_bfloat16*>(sh_bias);
   for (int col = 0; col < thread_n_blocks * 16; ++col) {
     bias[col] = Cdtype::float2num((col - 32) / 16.f);
@@ -264,23 +271,28 @@ void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num
       std::memcpy(frag_bias[group], &sh_bias[bias_sh_rd + 4 * group], sizeof(int4));
     }
     float frag_c[1][4][2][4]{};
-    for (int j = 0; j < 4; ++j) {
-      for (int half = 0; half < (m_block_size_8 ? 1 : 2); ++half) {
-        for (int elem = 0; elem < 4; ++elem) {
-          int row = m_block_size_8 ? 2 * (lane % 4) + elem % 2 : lane / 4 + 8 * (elem / 2);
-          int col = warp * 64 + 16 * j + (m_block_size_8 ? lane / 4 + 8 * (elem / 2)
-                                                         : 2 * (lane % 4) + 8 * half + elem % 2);
-          frag_c[0][j][half][elem] = ((row * 71 + col * 17) % 307 - 153) * 0.0741f;
+    auto global_reduce_fp32 = REDUCER;
+    for (int slice = 0; slice < slice_count; ++slice) {
+      for (int j = 0; j < 4; ++j) {
+        for (int half = 0; half < (m_block_size_8 ? 1 : 2); ++half) {
+          for (int elem = 0; elem < 4; ++elem) {
+            int row = m_block_size_8 ? 2 * (lane % 4) + elem % 2 : lane / 4 + 8 * (elem / 2);
+            int col = warp * 64 + 16 * j + (m_block_size_8 ? lane / 4 + 8 * (elem / 2)
+                                                           : 2 * (lane % 4) + 8 * half + elem % 2);
+            frag_c[0][j][half][elem] = partial(row, col, slice);
+          }
         }
       }
+      if (slice_count > 1) global_reduce_fp32(slice == 0, slice + 1 == slice_count);
     }
+    __syncthreads();  // All lanes have finished reading sh_red before it is reused.
     auto write_result = WRITE_RESULT;
     write_result(true);
   });
 }
 
 template<bool m8, int nblocks>
-void check() {
+void check(int slices, float scale) {
   constexpr int rows = m8 ? 8 : 16, tile_n = nblocks * 16, n = 3 * tile_n, inter = n / 2;
   int sorted[rows];
   for (int i = 0; i < rows; ++i) sorted[i] = (rows - 1 - i) * 2;
@@ -288,16 +300,17 @@ void check() {
     for (bool bias : {false, true}) {
       constexpr uint16_t poison = 0x7fc1;
       std::vector<uint16_t> raw(rows * 2 * n, poison), got(rows * 2 * inter, poison);
-      simulate<m8, nblocks, false>(reinterpret_cast<int4*>(raw.data()), n, sorted, valid, 1, bias);
-      simulate<m8, nblocks, true>(reinterpret_cast<int4*>(got.data()), n, sorted, valid, 1, bias);
+      simulate<m8, nblocks, false>(reinterpret_cast<int4*>(raw.data()), n, sorted, valid, 1, bias, slices, scale);
+      simulate<m8, nblocks, true>(reinterpret_cast<int4*>(got.data()), n, sorted, valid, 1, bias, slices, scale);
       for (int row = 0; row < rows * 2; ++row) {
         int tile_row = rows - 1 - row / 2;
         for (int col = 0; col < n; ++col) {
           uint16_t expected = poison;
           if (row % 2 == 0 && tile_row < valid && col >= tile_n && col < 2 * tile_n) {
             int c = col - tile_n;
-            float x = ((tile_row * 71 + c * 17) % 307 - 153) * 0.0741f;
-            auto y = Cdtype::float2num(x * 0.6875f);
+            float x = partial(tile_row, c, 0);
+            for (int slice = 1; slice < slices; ++slice) x += partial(tile_row, c, slice);
+            auto y = Cdtype::float2num(x * scale);
             if (bias) {
               int p = (c & ~63) + (c & 32) + ((c & 6) << 2) + ((c & 24) >> 2) + (c & 1);
               y = Cdtype::float2num(__bfloat162float(y) + (p - 32) / 16.f);
@@ -321,15 +334,18 @@ void check() {
   }
 }
 int main() {
-  check<true, 8>(); check<true, 16>();
-  check<false, 8>(); check<false, 16>();
+  for (int slices : {1, 2, 3, 5}) {
+    check<true, 8>(slices, 0.6875f); check<true, 16>(slices, 1.125f);
+    check<false, 8>(slices, 1.125f); check<false, 16>(slices, 0.6875f);
+  }
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             (path / "shim.hpp").write_text(CPP17_SHIM_HEADER)
             (path / "inkling.inc").write_text(_extract_inkling_moe_source_for_host())
-            (path / "test.cpp").write_text(simulator.replace("WRITE_RESULT", write_result + "\n  }"))
+            source = simulator.replace("REDUCER", reducer + "\n  }")
+            (path / "test.cpp").write_text(source.replace("WRITE_RESULT", write_result + "\n  }"))
             subprocess.run(["g++", "-std=c++17", "-O2", "-fno-strict-aliasing", "-pthread",
                             "test.cpp", "-o", "test"], cwd=path, check=True, timeout=60)
             subprocess.run(["./test"], cwd=path, check=True, timeout=60)

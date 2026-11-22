@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -547,6 +549,117 @@ class InklingMoeCudaPackTest(unittest.TestCase):
             self.assertEqual(payload["shapes"]["w13"], [2304, 2304])
             self.assertEqual(payload["shapes"]["w2"], [2304, 1152])
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_nvfp4_pack_discovery_and_cli_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ink = root / "inkling_moe_cuda"
+            fast = root / "marlin_moe_fast"
+            stock = root / "marlin_moe"
+            final = root / "marlin_moe-final"
+            resolve = test_inkling_moe_cuda.resolve_nvfp4_packs
+            self.assertIsNone(resolve(ink, None, None))
+            with self.assertRaisesRegex(FileNotFoundError, "NVFP4 fused parity"):
+                resolve(ink, None, fast)
+            fast.mkdir()
+            (fast / "manifest.json").touch()
+            with self.assertRaisesRegex(FileNotFoundError, "marlin_moe/manifest.json"):
+                resolve(ink, None, None)
+            for directory in (stock, final):
+                directory.mkdir()
+                (directory / "manifest.json").touch()
+                self.assertEqual(resolve(ink, None, None), (directory, fast))
+
+            renamed = fast.rename(root / "custom-fast")
+            self.assertEqual(resolve(ink, stock, renamed), (stock, renamed))
+            with self.assertRaisesRegex(FileNotFoundError, "marlin_moe_fast/manifest.json"):
+                resolve(ink, stock, None)
+            with mock.patch.object(test_inkling_moe_cuda, "execute_device_checks",
+                                   return_value={}) as execute, mock.patch("builtins.print"):
+                test_inkling_moe_cuda.main(["--execute", "--device", "3", "--kernels", str(ink),
+                                            "--marlin-kernels", str(stock),
+                                            "--marlin-fast-kernels", str(renamed)])
+                execute.assert_called_once_with(ink, device_idx=3, marlin_kernels=stock,
+                                                marlin_fast_kernels=renamed)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "requires CPU PyTorch tensors")
+    def test_nvfp4_launch_pairs_match_grids_and_repoison_scratch(self):
+        import torch
+        from tools import marlin_moe_fast
+
+        fast = {entry["name"]: (entry, entry["name"])
+                for entry in marlin_moe_fast.manifest_for_digest("test")["kernels"]}
+        prep = {name: name for name in ("marlin_zero_i32", "marlin_repack_nvfp4", "marlin_nvfp4_scale_reduce",
+                                        "marlin_nvfp4_process_scales", "marlin_nvfp4_process_global_scales")}
+        driver = mock.Mock()
+        driver.load_pack.side_effect = [prep, fast]
+        launches = []
+        stream = 123
+
+        def launch(entry, grid, block, shared, args, cuda_stream):
+            self.assertEqual(cuda_stream, stream)
+            if entry == "marlin_nvfp4_process_global_scales":
+                src, dst, _, experts, stride = args
+                self.assertEqual((experts, stride), (2, 1))
+                dst.copy_(src)
+            elif entry == "standalone":
+                raw, out, *_ = args
+                out.copy_(raw[:, ::2])
+            elif isinstance(entry, tuple):
+                spec, name = entry
+                arg = dict(zip((a["name"] for a in spec["arguments"]), args, strict=True))
+                self.assertEqual(arg["global_scale"].tolist(), [0.125, 0.375])
+                self.assertEqual(arg["use_fp32_reduce"], 1)
+                self.assertTrue(arg["C_tmp"].isnan().all())
+                self.assertTrue(arg["C"].isnan().all())
+                tile = spec["constexprs"]
+                tiles = (arg["num_tokens_past_padded"].item() // tile["MOE_BLOCK_SIZE"]
+                         * (arg["prob_n"] // tile["THREAD_N"]))
+                slices, rem = divmod(grid[0], tiles)
+                self.assertEqual(rem, 0)
+                if slices > 1:
+                    arg["C_tmp"][0] = 13
+                arg["C"].fill_(0.5)
+                launches.append((name, slices, grid, block, shared))
+
+        driver.launch.side_effect = launch
+        result = test_inkling_moe_cuda.check_nvfp4_fused(
+            driver, ("stock", "fast"), "standalone", "cpu", stream, 74, np.random.default_rng(5))
+        self.assertEqual(set(result), {f"marlin_nvfp4_fast_m{m}_k64_n{n}_t128_s3_swiglu"
+                                       for m in (8, 16) for n in (128, 256)})
+        self.assertEqual(len(launches), 16)
+        for reference, candidate in zip(launches[::2], launches[1::2], strict=True):
+            self.assertEqual(candidate, (reference[0] + "_swiglu", *reference[1:]))
+        for name, cases in result.items():
+            for slices in (1, 2):
+                self.assertEqual(cases[f"slices_{slices}"]["max_ulp"], 0)
+                self.assertIn((name, slices), [row[:2] for row in launches])
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "requires CPU PyTorch tensors")
+    def test_fused_gate_rejects_missing_partial_and_one_ulp(self):
+        import torch
+
+        scratch = torch.empty(1)
+        raw, expected, candidate = torch.empty(3, 1, dtype=torch.bfloat16)
+        locks = torch.empty(1, dtype=torch.int32)
+
+        def reference(stream):
+            scratch.fill_(1)
+            raw.fill_(1)
+            expected.fill_(1)
+
+        def missing_partial(stream):
+            candidate.copy_(expected)
+
+        def off_by_one(stream):
+            scratch.fill_(1)
+            candidate.copy_(expected)
+            candidate.view(torch.int16).add_(1)
+
+        for launch, error in [(missing_partial, "partial writes"), (off_by_one, "max_ulp=1,")]:
+            with self.assertRaisesRegex(AssertionError, error):
+                test_inkling_moe_cuda.check_fused_w13(
+                    "test", reference, launch, 123, locks, scratch, raw, expected, candidate, split_k=True)
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self):
         class FakeLib:
