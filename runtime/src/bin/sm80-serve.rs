@@ -1815,7 +1815,7 @@ mod tests {
                 .is_none()
         );
 
-        // All Unit IK4 levers enabled cleanly together.
+        // All Unit IK4 levers enabled cleanly together (`--marlin-moe-fast` already uses exact smem).
         let cand = parse(&[
             "--package",
             "inkling2_target.qep",
@@ -1834,7 +1834,6 @@ mod tests {
             "--marlin-moe-fast",
             "--cuda-graph",
             "--inkling-full-graphs",
-            "--inkling-marlin-l1",
             "--inkling-fused-proj",
             "--inkling-prefill-bm5",
             "--inkling-prefill-last-logits",
@@ -1847,7 +1846,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(cand.engine.inkling_full_graphs);
-        assert!(cand.engine.inkling_marlin_l1);
+        assert!(!cand.engine.inkling_marlin_l1);
         assert!(cand.engine.inkling_fused_proj);
         assert!(cand.engine.inkling_prefill_bm5);
         assert!(cand.engine.inkling_prefill_last_logits);
@@ -1865,7 +1864,32 @@ mod tests {
             Some(std::path::Path::new("/tmp/kroot/marlin_moe_fast"))
         );
 
-        // Guardrails against silent no-op flags.
+        // Stock Marlin + `--inkling-marlin-l1` parses cleanly when `--marlin-moe-fast` is omitted.
+        let l1_only = parse(&[
+            "--package",
+            "inkling2_target.qep",
+            "--kernels",
+            "kernels_root",
+            "--inkling-marlin-l1",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(l1_only.engine.inkling_marlin_l1);
+
+        // Guardrails against silent no-op flags (including `--marlin-moe-fast` + `--inkling-marlin-l1`
+        // and `--mock-engine` without `--package`).
+        assert!(
+            parse(&[
+                "--package",
+                "inkling2_target.qep",
+                "--kernels",
+                "kernels_root",
+                "--marlin-moe-fast",
+                "--inkling-marlin-l1",
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--mock-engine", "--dspark-cuda-graph",]).is_err());
         assert!(
             parse(&[
                 "--package",

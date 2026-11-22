@@ -21,7 +21,7 @@ use crate::execution_package::{ExecutionPackage, ExecutionShape};
 use crate::executor::dspark::{
     DSPARK_MAX_DRAFTS, DSPARK_NUM_TAPS, DSparkDraftRequest, DSparkDrafter, DSparkKernelDirs,
     DSparkModelDims, DSparkOptions, DSparkUnembed, FoldedMarkovHead,
-    load_or_compute_folded_markov_head, verify_dspark_greedy, verify_dspark_sampled,
+    load_or_compute_folded_markov_head_with_drop, verify_dspark_greedy, verify_dspark_sampled,
 };
 #[cfg(test)]
 use crate::executor::inkling2::read_unembed_host_bf16;
@@ -140,18 +140,22 @@ pub fn prepare_inkling2_shared_startup(
                 validated_dspark.manifest(),
                 config.options.host_dir.as_deref(),
             )?;
+            // Always keep `unembed.weight` and `hidden_out.*` in OS page cache during
+            // `prepare_inkling2_shared_startup` so subsequent replica GPU uploads read warm
+            // RAM pages; `drop_device_only_page_cache()` releases them once loading finishes.
             let unembed_host = read_unembed_host_bf16_with_drop(
                 &validated_target,
                 target_host_tensors.as_deref(),
-                defer_page_cache_drop,
+                true,
             )?;
-            let fold = load_or_compute_folded_markov_head(
+            let fold = load_or_compute_folded_markov_head_with_drop(
                 &validated_dspark,
                 dspark_host.as_deref(),
                 &unembed_host,
                 &DSparkModelDims::INKLING2_MINI,
                 draft_vocab.as_deref(),
                 config.dspark_fold_cache.as_deref(),
+                defer_page_cache_drop,
             )?;
             let keep_unembed = if draft_vocab.is_some() {
                 unembed_host
@@ -244,8 +248,28 @@ pub fn load_inkling2_engine_shared(
     };
 
     let executor = Inkling2Executor::load(context, &validated_target, &kernel_dirs, exec_options)?;
+    if config.inkling_fused_proj && !executor.fused_projections_active() {
+        return Err(format!(
+            "--inkling-fused-proj was requested, but {} lacks the 4 IK3 fused/epilogue kernels; rebuild inkling_ops_cuda",
+            kernel_dirs.inkling_ops_cuda.display()
+        )
+        .into());
+    }
+    if config.inkling_prefill_bm5 && !executor.prefill_bm5_active() {
+        return Err(format!(
+            "--inkling-prefill-bm5 was requested, but {} lacks the 2 IK2 BM_Q=5 prefill kernels; rebuild inkling_attn_cuda",
+            kernel_dirs.inkling_attn_cuda.display()
+        )
+        .into());
+    }
     eprintln!(
-        "loaded Inkling2Executor on device {device}: slots={max_slots} max_context={max_context} max_step_tokens={max_step_tokens} ({})",
+        "loaded Inkling2Executor on device {device}: slots={max_slots} max_context={max_context} max_step_tokens={max_step_tokens} marlin_fast={} marlin_l1={} full_graphs={} fused_proj={} prefill_bm5={} prefill_last_logits={} ({})",
+        executor.marlin_moe_fast_active(),
+        config.inkling_marlin_l1,
+        config.inkling_full_graphs,
+        executor.fused_projections_active(),
+        executor.prefill_bm5_active(),
+        config.inkling_prefill_last_logits,
         executor.vram_footprint()
     );
 
@@ -281,6 +305,7 @@ pub fn load_inkling2_engine_shared(
             precomputed_fold: shared.precomputed_fold.clone(),
             fold_cache_dir: config.dspark_fold_cache.clone(),
             cuda_graph: config.dspark_cuda_graph && !config.options.kernel_timing,
+            defer_page_cache_drop,
             ..DSparkOptions::default()
         };
         let shared_device = if draft_vocab.is_none() {

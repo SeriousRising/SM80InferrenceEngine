@@ -640,6 +640,12 @@ impl EngineConfig {
                 "--marlin-moe-fast requires --moe-backend marlin or marlin-hybrid".to_owned(),
             );
         }
+        if self.options.marlin_moe_fast && self.inkling_marlin_l1 {
+            return Err(
+                "--inkling-marlin-l1 cannot be combined with --marlin-moe-fast (Marlin fast kernels already use exact shared memory)"
+                    .to_owned(),
+            );
+        }
         if self.inkling_full_graphs && !self.options.cuda_graph {
             return Err("--inkling-full-graphs requires --cuda-graph".to_owned());
         }
@@ -656,7 +662,7 @@ impl EngineConfig {
             || self.inkling_prefill_last_logits
             || self.dspark_cuda_graph
             || self.dspark_fold_cache.is_some();
-        if !inkling2 && self.rank0_package.is_some() && has_inkling_opt_flag {
+        if !inkling2 && has_inkling_opt_flag {
             return Err(
                 "--inkling-* and --dspark-* flags require an Inkling-2 package (--package)"
                     .to_owned(),
@@ -759,10 +765,10 @@ impl EngineConfig {
         if inkling2 && self.draft_vocab_file.is_some() && drafts == 0 {
             return Err("--draft-vocab requires --dspark-drafts 1..=7 (or --mtp)".to_owned());
         }
-        if inkling2 && self.dspark_cuda_graph && drafts == 0 {
+        if self.dspark_cuda_graph && drafts == 0 {
             return Err("--dspark-cuda-graph requires --dspark-drafts 1..=7 (or --mtp)".to_owned());
         }
-        if inkling2 && self.dspark_fold_cache.is_some() && drafts == 0 {
+        if self.dspark_fold_cache.is_some() && drafts == 0 {
             return Err("--dspark-fold-cache requires --dspark-drafts 1..=7 (or --mtp)".to_owned());
         }
         if !self.options.fast_draft_sampling && self.options.topk_cuda_kernels.is_some() {

@@ -964,6 +964,21 @@ impl<'ctx> Inkling2Executor<'ctx> {
         &self.options
     }
 
+    /// Returns `true` when the 4 IK3 fused projection/epilogue kernels are active.
+    pub fn fused_projections_active(&self) -> bool {
+        self.fused_projections_active
+    }
+
+    /// Returns `true` when the 2 IK2 `BM_Q=5` prefill attention kernels are active.
+    pub fn prefill_bm5_active(&self) -> bool {
+        self.prefill_bm5_active
+    }
+
+    /// Returns `true` when the `marlin_moe_fast` NVFP4 pack is active.
+    pub fn marlin_moe_fast_active(&self) -> bool {
+        self.kernels.has_marlin_moe_fast()
+    }
+
     pub fn active_slots(&self) -> usize {
         self.slots.iter().filter(|slot| slot.in_use).count()
     }

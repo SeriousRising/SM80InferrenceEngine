@@ -312,6 +312,10 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             && self.has_function("inkling_global_prefill_bm5_cuda")
     }
 
+    pub(crate) fn has_marlin_moe_fast(&self) -> bool {
+        self.nvfp4_fast.is_some()
+    }
+
     pub(crate) fn config(
         &self,
         name: &str,

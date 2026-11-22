@@ -580,22 +580,44 @@ pub fn load_or_compute_folded_markov_head(
     draft_vocab: Option<&DraftVocab>,
     cache_dir: Option<&Path>,
 ) -> Result<Arc<FoldedMarkovHead>, ExecutorError> {
+    load_or_compute_folded_markov_head_with_drop(
+        package,
+        host_tensors,
+        unembed_host_bf16,
+        dims,
+        draft_vocab,
+        cache_dir,
+        false,
+    )
+}
+
+pub fn load_or_compute_folded_markov_head_with_drop(
+    package: &ValidatedPackage<'_>,
+    host_tensors: Option<&HostTensors>,
+    unembed_host_bf16: &[u16],
+    dims: &DSparkModelDims,
+    draft_vocab: Option<&DraftVocab>,
+    cache_dir: Option<&Path>,
+    defer_page_cache_drop: bool,
+) -> Result<Arc<FoldedMarkovHead>, ExecutorError> {
     if dims.vocab_size == 0 || dims.hidden_size == 0 || dims.markov_rank == 0 {
         return Err(ExecutorError::InvalidPackage(
             "load_or_compute_folded_markov_head dimensions must be nonzero".to_owned(),
         ));
     }
-    let hidden_out_w_host = read_bf16_tensor(
+    let hidden_out_w_host = read_bf16_tensor_with_drop(
         package,
         host_tensors,
         "markov_head.hidden_out.weight",
         &[dims.hidden_size, dims.markov_rank],
+        defer_page_cache_drop,
     )?;
-    let hidden_out_b_host = read_bf16_tensor(
+    let hidden_out_b_host = read_bf16_tensor_with_drop(
         package,
         host_tensors,
         "markov_head.hidden_out.bias",
         &[dims.hidden_size],
+        defer_page_cache_drop,
     )?;
     load_or_compute_folded_markov_head_from_weights(
         unembed_host_bf16,
@@ -959,6 +981,9 @@ pub struct DSparkOptions {
     /// Opt-in CUDA graph capture/replay for `draft_block`'s 3-layer backbone, parallel base
     /// unembed GEMM, and MarkovHead setup (default `false`).
     pub cuda_graph: bool,
+    /// When `true`, suppresses per-range `POSIX_FADV_DONTNEED` during DSpark weight reads so
+    /// concurrent `DP=2` replicas share warm OS page cache before post-load cleanup.
+    pub defer_page_cache_drop: bool,
     #[cfg(test)]
     pub(crate) mock_cublas: bool,
 }
@@ -978,6 +1003,7 @@ impl Default for DSparkOptions {
             precomputed_fold: None,
             fold_cache_dir: None,
             cuda_graph: false,
+            defer_page_cache_drop: false,
             #[cfg(test)]
             mock_cublas: false,
         }
@@ -1897,6 +1923,8 @@ impl<'ctx> DSparkDrafter<'ctx> {
         #[cfg(not(test))]
         let blas = Blas::new(ctx, options.cublas_library.as_deref())?;
 
+        let mut options = options;
+        let defer_drop = options.defer_page_cache_drop;
         let host = options.host_tensors.as_deref();
         let h = dims.hidden_size;
         let q = dims.q_dim();
@@ -1911,14 +1939,16 @@ impl<'ctx> DSparkDrafter<'ctx> {
 
         // 4. Read & verify all 54 canonical BF16 tensors from the validated package (inline or
         //    --reference-weights device_tensor with SHA-256 check per range).
-        let fuse_weight_host = read_bf16_tensor(
+        let fuse_weight_host = read_bf16_tensor_with_drop(
             package,
             host,
             "fuse_weight",
             &[DSPARK_NUM_LAYERS + 1, DSPARK_NUM_TAPS],
+            defer_drop,
         )?;
-        let mask_embed_host = read_bf16_tensor(package, host, "mask_embed", &[h])?;
-        let norm_host = read_bf16_tensor(package, host, "norm.weight", &[h])?;
+        let mask_embed_host =
+            read_bf16_tensor_with_drop(package, host, "mask_embed", &[h], defer_drop)?;
+        let norm_host = read_bf16_tensor_with_drop(package, host, "norm.weight", &[h], defer_drop)?;
 
         let fuse_weight = upload_u16(ctx, &stream, &fuse_weight_host)?;
         let mask_embed = upload_u16(ctx, &stream, &mask_embed_host)?;
@@ -1930,7 +1960,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
             let load_t =
                 |suffix: &str, shape: &[usize]| -> Result<DeviceBuffer<'ctx, u16>, ExecutorError> {
                     let name = format!("{p}.{suffix}");
-                    let data = read_bf16_tensor(package, host, &name, shape)?;
+                    let data = read_bf16_tensor_with_drop(package, host, &name, shape, defer_drop)?;
                     upload_u16(ctx, &stream, &data)
                 };
             layers_vec.push(DSparkLayerWeights {
@@ -1956,26 +1986,48 @@ impl<'ctx> DSparkDrafter<'ctx> {
             .unwrap_or_else(|_| unreachable!("exactly 3 DSpark layers"));
 
         // MarkovHead 6 tensors
-        let markov_dflare_norm_host =
-            read_bf16_tensor(package, host, "markov_head.dflare_norm.weight", &[h])?;
-        let markov_w1_host = read_bf16_tensor(
+        let markov_dflare_norm_host = read_bf16_tensor_with_drop(
+            package,
+            host,
+            "markov_head.dflare_norm.weight",
+            &[h],
+            defer_drop,
+        )?;
+        let markov_w1_host = read_bf16_tensor_with_drop(
             package,
             host,
             "markov_head.markov_w1.weight",
             &[dims.vocab_size, rank],
+            defer_drop,
         )?;
-        let rnn_proj_w_host = read_bf16_tensor(
+        let rnn_proj_w_host = read_bf16_tensor_with_drop(
             package,
             host,
             "markov_head.rnn_proj.weight",
             &[rnn_out, rnn_in],
+            defer_drop,
         )?;
-        let rnn_proj_b_host =
-            read_bf16_tensor(package, host, "markov_head.rnn_proj.bias", &[rnn_out])?;
-        let hidden_out_w_host =
-            read_bf16_tensor(package, host, "markov_head.hidden_out.weight", &[h, rank])?;
-        let hidden_out_b_host =
-            read_bf16_tensor(package, host, "markov_head.hidden_out.bias", &[h])?;
+        let rnn_proj_b_host = read_bf16_tensor_with_drop(
+            package,
+            host,
+            "markov_head.rnn_proj.bias",
+            &[rnn_out],
+            defer_drop,
+        )?;
+        let hidden_out_w_host = read_bf16_tensor_with_drop(
+            package,
+            host,
+            "markov_head.hidden_out.weight",
+            &[h, rank],
+            defer_drop,
+        )?;
+        let hidden_out_b_host = read_bf16_tensor_with_drop(
+            package,
+            host,
+            "markov_head.hidden_out.bias",
+            &[h],
+            defer_drop,
+        )?;
 
         // Augment rnn_proj.weight [3*rank, rnn_in] with bias at col rnn_in -> [3*rank, rnn_in_aug].
         let mut rnn_proj_aug_host = vec![0_u16; rnn_out * rnn_in_aug];
@@ -2223,6 +2275,10 @@ impl<'ctx> DSparkDrafter<'ctx> {
         };
 
         let slots = vec![SlotState::default(); options.max_slots];
+        // Release load-only host Arcs (`~412 MiB` precomputed_fold + DSpark HostTensors) so
+        // live serving retains zero temporary host weight memory.
+        options.precomputed_fold = None;
+        options.host_tensors = None;
 
         Ok(Self {
             context: ctx,
@@ -3335,11 +3391,12 @@ fn topk_splits_for_vocab(v_active: usize) -> usize {
     preferred.max(min_splits).min(TOPK_MAX_SPLITS)
 }
 
-fn read_bf16_tensor(
+fn read_bf16_tensor_with_drop(
     package: &ValidatedPackage<'_>,
     host: Option<&HostTensors>,
     name: &str,
     expected_shape: &[usize],
+    defer_page_cache_drop: bool,
 ) -> Result<Vec<u16>, ExecutorError> {
     let bytes: Vec<u8> = if let Some((desc, slice)) = package.tensor(name) {
         check_tensor_meta(name, desc.dtype, &desc.shape, desc.layout, expected_shape)?;
@@ -3368,7 +3425,9 @@ fn read_bf16_tensor(
                         name.to_owned(),
                     )));
                 }
-                drop_device_range_page_cache(source);
+                if !defer_page_cache_drop {
+                    drop_device_range_page_cache(source);
+                }
             }
             assembled.resize(assembled.len() + desc.zero_tail_bytes as usize, 0);
             assembled
@@ -3866,6 +3925,7 @@ mod tests {
             precomputed_fold: None,
             fold_cache_dir: None,
             cuda_graph: false,
+            defer_page_cache_drop: false,
             mock_cublas: true,
         };
         assert!(

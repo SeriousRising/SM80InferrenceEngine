@@ -1524,5 +1524,9 @@ mod tests {
         assert!(ink_fast.engine.inkling_prefill_bm5);
         assert!(ink_fast.engine.inkling_prefill_last_logits);
         assert!(ink_fast.engine.dspark_cuda_graph);
+        assert_eq!(
+            ink_fast.engine.dspark_fold_cache.as_deref(),
+            Some(std::path::Path::new("/tmp/fold-cache"))
+        );
     }
 }
