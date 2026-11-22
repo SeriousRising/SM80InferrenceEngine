@@ -3981,6 +3981,9 @@ impl<'a, 'ctx> TensorLoader<'a, 'ctx> {
                             NAME.to_owned(),
                         )));
                     }
+                    if !self.defer_page_cache_drop {
+                        drop_device_range_page_cache(source);
+                    }
                 } else {
                     let _ = verify_and_read_range(
                         NAME,

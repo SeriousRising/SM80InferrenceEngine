@@ -318,6 +318,10 @@ pub struct FileIdentity {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
 }
 
 impl FileIdentity {
@@ -332,6 +336,10 @@ impl FileIdentity {
             dev: metadata.dev(),
             #[cfg(unix)]
             ino: metadata.ino(),
+            #[cfg(unix)]
+            ctime: metadata.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: metadata.ctime_nsec(),
         })
     }
 }
@@ -377,6 +385,20 @@ pub(crate) fn plan_device_preverify_tier(
 /// a descriptor's expected `sha256` so subsequent deterministic tensor loads report the
 /// exact same `PackageError::HashMismatch(tensor_name)` in canonical load order, while
 /// `DP=2` replicas share verified range digests with zero duplicate SHA-256 work.
+///
+/// # Immutability & Tamper Detection
+///
+/// Checkpoint files are expected to remain immutable while mapped or loaded (not mutated
+/// through an already-dirty external `MAP_SHARED` mapping, matching [`Mapping::bytes`]).
+/// Against filesystem modifications, [`FileIdentity`] records canonical path, `len`,
+/// `modified`, and (on Unix) `(dev, ino, ctime, ctime_nsec)` from `fstat` on the open FD:
+/// [`HostTensors::preverify_device_ranges_into`] snapshots `FileIdentity` before reading
+/// and re-stats each involved open file after all worker batches complete (committing
+/// digests only when the post-read `FileIdentity` still matches), and downstream readers
+/// re-stat the open file via [`Self::get_for_source`] after `read_exact_at` (or directly
+/// on the open FD in `load_embed_source`). Together, before-preverify + after-preverify +
+/// post-`read_exact_at` `fstat` checks catch file replacement, resize, in-place write,
+/// and in-place write + `mtime` restoration (`utimensat` / `File::set_modified`).
 #[derive(Clone, Debug, Default)]
 pub struct VerifiedDeviceRanges {
     entries: HashMap<CacheKey, Sha256>,
@@ -449,7 +471,7 @@ fn hash_device_batches(
     active_workers: usize,
     max_batch_bytes: usize,
     io_parallelism: usize,
-    out_entries: &mut HashMap<CacheKey, Sha256>,
+    out_staged: &mut Vec<(usize, CacheKey, Sha256)>,
 ) -> Result<(), HostTensorError> {
     if batches.is_empty() {
         return Ok(());
@@ -470,7 +492,7 @@ fn hash_device_batches(
                 let empty_slices: Vec<&[u8]> = vec![&[]; batch.len()];
                 let digests = sha256_equal_batch(&empty_slices);
                 for (item, digest) in batch.iter().zip(digests) {
-                    out_entries.insert(item.key.clone(), digest);
+                    out_staged.push((item.file_idx, item.key.clone(), digest));
                 }
                 continue;
             }
@@ -524,7 +546,7 @@ fn hash_device_batches(
             let slices: Vec<&[u8]> = used.chunks_exact(byte_len).collect();
             let digests = sha256_equal_batch(&slices);
             for (item, digest) in batch.iter().zip(digests) {
-                out_entries.insert(item.key.clone(), digest);
+                out_staged.push((item.file_idx, item.key.clone(), digest));
             }
         }
         return Ok(());
@@ -540,7 +562,7 @@ fn hash_device_batches(
                 let failed = &failed;
                 scope.spawn(move || {
                     let mut scratch = vec![0u8; max_batch_bytes];
-                    let mut local_out: Vec<(CacheKey, Sha256)> = Vec::new();
+                    let mut local_out: Vec<(usize, CacheKey, Sha256)> = Vec::new();
                     let mut worker_err: Option<(usize, usize, HostTensorError)> = None;
                     while !failed.load(Ordering::Relaxed) {
                         let batch_idx = next.fetch_add(1, Ordering::Relaxed);
@@ -573,7 +595,7 @@ fn hash_device_batches(
                             let empty_slices: Vec<&[u8]> = vec![&[]; batch.len()];
                             let digests = sha256_equal_batch(&empty_slices);
                             for (item, digest) in batch.iter().zip(digests) {
-                                local_out.push((item.key.clone(), digest));
+                                local_out.push((item.file_idx, item.key.clone(), digest));
                             }
                             continue;
                         }
@@ -611,7 +633,7 @@ fn hash_device_batches(
                         }
                         let digests = sha256_equal_batch(&slices[..batch.len()]);
                         for (item, digest) in batch.iter().zip(digests) {
-                            local_out.push((item.key.clone(), digest));
+                            local_out.push((item.file_idx, item.key.clone(), digest));
                         }
                     }
                     (worker_err, local_out)
@@ -620,7 +642,7 @@ fn hash_device_batches(
             .collect();
 
         let mut earliest: Option<(usize, usize, HostTensorError)> = None;
-        let mut combined: Vec<(CacheKey, Sha256)> = Vec::new();
+        let mut combined: Vec<(usize, CacheKey, Sha256)> = Vec::new();
         for handle in handles {
             let (err, local_out) = handle.join().expect("device preverify worker panicked");
             if let Some(candidate) = err {
@@ -640,9 +662,7 @@ fn hash_device_batches(
     if let Some((_, _, err)) = earliest_err {
         return Err(err);
     }
-    for (key, digest) in all_verified {
-        out_entries.insert(key, digest);
-    }
+    out_staged.extend(all_verified);
     Ok(())
 }
 
@@ -650,9 +670,10 @@ fn hash_device_batches(
 /// checkpoint files during startup (e.g. `rank0` -> `rank1` -> `drafter`).
 ///
 /// Keys capture canonical path, file length, modification time, and (on Unix)
-/// `(dev, ino)` from the open file descriptor so replaced or modified files
-/// miss and are re-hashed. Cached digests are still compared against each
-/// package's expected `sha256`, preserving exact `HashMismatch` rejection.
+/// `(dev, ino, ctime, ctime_nsec)` from the open file descriptor so replaced or
+/// modified files (including in-place writes that restore `mtime`) miss and are
+/// re-hashed. Cached digests are still compared against each package's expected
+/// `sha256`, preserving exact `HashMismatch` rejection.
 #[derive(Clone, Debug, Default)]
 pub struct VerifiedHostCache {
     entries: HashMap<CacheKey, Sha256>,
@@ -1050,25 +1071,38 @@ impl HostTensors {
     }
 
     /// Same as [`Self::preverify_device_ranges`], inserting newly computed range digests into
-    /// `verified` and returning the number of newly hashed unique ranges.
+    /// `verified` and returning the number of newly cached unique ranges.
+    ///
+    /// Snapshots each open file's [`FileIdentity`] before reading and re-stats every involved
+    /// open file after all worker batches complete, committing `(key, digest)` entries only
+    /// for files whose post-read `FileIdentity` still equals `identities_before[file_idx]`.
     pub fn preverify_device_ranges_into(
         &self,
         verified: &mut VerifiedDeviceRanges,
     ) -> Result<usize, HostTensorError> {
+        self.preverify_device_ranges_inner(verified, || {})
+    }
+
+    fn preverify_device_ranges_inner(
+        &self,
+        verified: &mut VerifiedDeviceRanges,
+        after_read_hook: impl FnOnce(),
+    ) -> Result<usize, HostTensorError> {
         if self.device_tensors.is_empty() {
             return Ok(0);
         }
-        let mut identities = Vec::with_capacity(self.files.len());
+        let mut identities_before = Vec::with_capacity(self.files.len());
         for (path, file) in self.paths.iter().zip(&self.files) {
             let id =
                 FileIdentity::from_open_file(path, file).map_err(|source| HostTensorError::Io {
                     path: path.clone(),
                     source,
                 })?;
-            identities.push(id);
+            identities_before.push(id);
         }
 
         let mut seen: HashSet<(usize, u64, usize)> = HashSet::new();
+        let mut involved_files = vec![false; self.files.len()];
         let mut items: Vec<DevicePreverifyItem> = Vec::new();
         for (descriptor, indices) in self.device_tensors.values() {
             for (range, &file_idx) in descriptor.ranges.iter().zip(indices) {
@@ -1081,13 +1115,14 @@ impl HostTensors {
                     continue;
                 }
                 let key = (
-                    identities[file_idx].clone(),
+                    identities_before[file_idx].clone(),
                     range.offset,
                     range.byte_length,
                 );
                 if verified.entries.contains_key(&key) {
                     continue;
                 }
+                involved_files[file_idx] = true;
                 items.push(DevicePreverifyItem {
                     file_idx,
                     offset: range.offset,
@@ -1100,8 +1135,8 @@ impl HostTensors {
             return Ok(0);
         }
 
-        let hashed_count = items.len();
         items.sort_by_key(|item| (Reverse(item.byte_length), item.file_idx, item.offset));
+        let mut staged: Vec<(usize, CacheKey, Sha256)> = Vec::with_capacity(items.len());
 
         let max_workers = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -1133,7 +1168,7 @@ impl HostTensors {
                         item.byte_length,
                         &mut stream_buf,
                     )?;
-                    verified.entries.insert(item.key.clone(), digest);
+                    staged.push((item.file_idx, item.key.clone(), digest));
                 }
             } else {
                 let (active_workers, batch_width) =
@@ -1152,7 +1187,7 @@ impl HostTensors {
                     active_workers,
                     batch_width * byte_len,
                     max_workers,
-                    &mut verified.entries,
+                    &mut staged,
                 )?;
             }
             run_start = run_end;
@@ -1191,11 +1226,34 @@ impl HostTensors {
                 active_workers,
                 DEVICE_PREVERIFY_MAX_BATCH * max_small_len,
                 max_workers,
-                &mut verified.entries,
+                &mut staged,
             )?;
         }
 
-        Ok(hashed_count)
+        after_read_hook();
+
+        let mut file_unchanged = vec![false; self.files.len()];
+        for (file_idx, &involved) in involved_files.iter().enumerate() {
+            if !involved {
+                continue;
+            }
+            let after = FileIdentity::from_open_file(&self.paths[file_idx], &self.files[file_idx])
+                .map_err(|source| HostTensorError::Io {
+                    path: self.paths[file_idx].clone(),
+                    source,
+                })?;
+            file_unchanged[file_idx] = after == identities_before[file_idx];
+        }
+
+        let mut inserted_count = 0usize;
+        for (file_idx, key, digest) in staged {
+            if file_unchanged[file_idx] {
+                verified.entries.insert(key, digest);
+                inserted_count += 1;
+            }
+        }
+
+        Ok(inserted_count)
     }
 }
 
@@ -2057,22 +2115,85 @@ mod tests {
             "replaced file with new inode must miss VerifiedDeviceRanges"
         );
 
-        // 2. In-place modification on the open file (same inode, same length, bumped mtime).
+        // 2. In-place modification that ALSO restores the original `mtime` (`set_modified(orig_mtime)`):
+        //    Unix `ctime` / `ctime_nsec` cannot be rolled back by userspace `utimensat`, so
+        //    `VerifiedDeviceRanges::get_for_source` still misses on the live open FD.
         let verified2 = ht2.preverify_device_ranges(None).unwrap();
         assert!(verified2.get_for_source(&src2[0]).is_some());
+        std::thread::sleep(Duration::from_millis(20));
         {
             let f = std::fs::OpenOptions::new()
                 .write(true)
                 .open(&shard_path)
                 .unwrap();
-            let old_mtime = f.metadata().unwrap().modified().unwrap();
+            let orig_mtime = f.metadata().unwrap().modified().unwrap();
             f.write_all_at(&[replaced[0] ^ 0x01], 0).unwrap();
-            f.set_modified(old_mtime + Duration::from_secs(2)).unwrap();
+            f.set_modified(orig_mtime).unwrap();
+            assert_eq!(
+                f.metadata().unwrap().modified().unwrap(),
+                orig_mtime,
+                "test setup must restore exact mtime"
+            );
         }
         assert_eq!(
             verified2.get_for_source(&src2[0]),
             None,
-            "in-place modified file must miss VerifiedDeviceRanges on live FD"
+            "in-place modified file with restored mtime must miss VerifiedDeviceRanges via ctime"
+        );
+
+        // 3. Mid-preverify concurrent write + mtime restoration: `preverify_device_ranges_into`
+        //    re-stats each involved open file after worker batches finish and drops digests for
+        //    any file whose post-read `FileIdentity` diverged from `identities_before`, while
+        //    preserving untouched files in the same `HostTensors`.
+        let untouched_path = directory.join("untouched.safetensors");
+        std::fs::write(&untouched_path, &original).unwrap();
+        let two_file_descs = vec![
+            device_descs[0].clone(),
+            DeviceTensorDescriptor {
+                name: "layers.0.wk".to_owned(),
+                dtype: DType::U8,
+                shape: vec![NonZeroU64::new(8192).unwrap()],
+                layout: Layout::RowMajor,
+                range_count: 1,
+                zero_tail_bytes: 0,
+                ranges: vec![DeviceRangeDescriptor {
+                    file: "untouched.safetensors".to_owned(),
+                    offset: 0,
+                    byte_length: 8192,
+                    sha256: sha256(&original[..8192]),
+                }],
+            },
+        ];
+        let ht_mid = HostTensors::open_with_device(&[], &two_file_descs, &directory).unwrap();
+        let mut verified_mid = VerifiedDeviceRanges::new();
+        let inserted = ht_mid
+            .preverify_device_ranges_inner(&mut verified_mid, || {
+                std::thread::sleep(Duration::from_millis(20));
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&shard_path)
+                    .unwrap();
+                let orig_mtime = f.metadata().unwrap().modified().unwrap();
+                f.write_all_at(&[0xfe], 17).unwrap();
+                f.set_modified(orig_mtime).unwrap();
+                assert_eq!(f.metadata().unwrap().modified().unwrap(), orig_mtime);
+            })
+            .unwrap();
+        assert_eq!(
+            inserted, 1,
+            "only the untouched file may commit into VerifiedDeviceRanges"
+        );
+        assert_eq!(verified_mid.len(), 1);
+        let (_, src_mutated) = ht_mid.device("layers.0.wq").unwrap();
+        let (_, src_untouched) = ht_mid.device("layers.0.wk").unwrap();
+        assert_eq!(
+            verified_mid.get_for_source(&src_mutated[0]),
+            None,
+            "file mutated mid-preverify must not poison VerifiedDeviceRanges"
+        );
+        assert_eq!(
+            verified_mid.get_for_source(&src_untouched[0]),
+            Some(two_file_descs[1].ranges[0].sha256)
         );
 
         std::fs::remove_dir_all(&directory).unwrap();

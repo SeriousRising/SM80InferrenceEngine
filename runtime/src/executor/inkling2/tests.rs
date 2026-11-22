@@ -3301,7 +3301,9 @@ fn build_distinct_range_inkling2_package(
             .map(|r| r.byte_length)
             .sum::<u64>()
             .saturating_add(desc.zero_tail_bytes);
-        let desired_len: u64 = if desc.name.ends_with(".w13_weight") {
+        let desired_len: u64 = if desc.name == "model.llm.embed.weight" {
+            crate::host_tensors::DEVICE_RANGE_DONTNEED_MIN_BYTES as u64
+        } else if desc.name.ends_with(".w13_weight") {
             1024
         } else if desc.name.ends_with(".wq_du.weight") {
             768
@@ -3544,13 +3546,153 @@ fn parallel_avx2_preverify_shares_dp2_cache_releases_arcs_and_reports_exact_corr
     );
 }
 
+/// Builds a synthetic `sm80-exec/v3` `inkling2_dspark` reference package with distinct
+/// non-overlapping slices in `mtp.safetensors` so per-tensor corruption is attributable.
+fn build_distinct_range_dspark_package(
+    checkpoint_dir: &Path,
+) -> (Vec<u8>, Vec<u8>, HashMap<String, (usize, usize)>) {
+    use crate::executor::dspark::{
+        DSPARK_BLOCK_SIZE, DSPARK_HEAD_DIM, DSPARK_HIDDEN_SIZE, DSPARK_INTERMEDIATE_SIZE,
+        DSPARK_KV_DIM, DSPARK_MARKOV_RANK, DSPARK_NUM_KV_HEADS, DSPARK_NUM_LAYERS, DSPARK_NUM_TAPS,
+        DSPARK_Q_DIM, DSPARK_SLIDING_WINDOW, DSPARK_VOCAB_SIZE,
+    };
+
+    const SHARD: &str = "mtp.safetensors";
+    let h = DSPARK_HIDDEN_SIZE as u64;
+    let q = DSPARK_Q_DIM as u64;
+    let kv = DSPARK_KV_DIM as u64;
+    let inter = DSPARK_INTERMEDIATE_SIZE as u64;
+    let hd = DSPARK_HEAD_DIM as u64;
+    let rank = DSPARK_MARKOV_RANK as u64;
+    let rnn_out = 3 * rank;
+    let rnn_in = 2 * rank + 2 * h;
+
+    let mut tensors: Vec<(String, Vec<u64>)> = Vec::with_capacity(54);
+    tensors.push((
+        "fuse_weight".to_owned(),
+        vec![(DSPARK_NUM_LAYERS + 1) as u64, DSPARK_NUM_TAPS as u64],
+    ));
+    tensors.push(("mask_embed".to_owned(), vec![h]));
+    tensors.push(("norm.weight".to_owned(), vec![h]));
+    for l in 0..DSPARK_NUM_LAYERS {
+        let p = format!("layers.{l}");
+        tensors.push((format!("{p}.dflare_norm.weight"), vec![h]));
+        tensors.push((format!("{p}.input_layernorm.weight"), vec![h]));
+        tensors.push((format!("{p}.post_attention_layernorm.weight"), vec![h]));
+        tensors.push((format!("{p}.self_attn.q_proj.weight"), vec![q, h]));
+        tensors.push((format!("{p}.self_attn.k_proj.weight"), vec![kv, h]));
+        tensors.push((format!("{p}.self_attn.v_proj.weight"), vec![kv, h]));
+        tensors.push((format!("{p}.self_attn.k_proj_ctx.weight"), vec![kv, h]));
+        tensors.push((format!("{p}.self_attn.v_proj_ctx.weight"), vec![kv, h]));
+        tensors.push((format!("{p}.self_attn.o_proj.weight"), vec![h, q]));
+        tensors.push((format!("{p}.self_attn.q_norm.weight"), vec![hd]));
+        tensors.push((format!("{p}.self_attn.k_norm.weight"), vec![hd]));
+        tensors.push((format!("{p}.self_attn.k_norm_ctx.weight"), vec![hd]));
+        tensors.push((format!("{p}.mlp.gate_proj.weight"), vec![inter, h]));
+        tensors.push((format!("{p}.mlp.up_proj.weight"), vec![inter, h]));
+        tensors.push((format!("{p}.mlp.down_proj.weight"), vec![h, inter]));
+    }
+    tensors.push(("markov_head.dflare_norm.weight".to_owned(), vec![h]));
+    tensors.push((
+        "markov_head.markov_w1.weight".to_owned(),
+        vec![DSPARK_VOCAB_SIZE as u64, rank],
+    ));
+    tensors.push((
+        "markov_head.rnn_proj.weight".to_owned(),
+        vec![rnn_out, rnn_in],
+    ));
+    tensors.push(("markov_head.rnn_proj.bias".to_owned(), vec![rnn_out]));
+    tensors.push(("markov_head.hidden_out.weight".to_owned(), vec![h, rank]));
+    tensors.push(("markov_head.hidden_out.bias".to_owned(), vec![h]));
+
+    let mut range_map: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut shard_bytes: Vec<u8> = Vec::new();
+    let mut dev_lines: Vec<String> = Vec::new();
+    for (idx, (name, shape)) in tensors.iter().enumerate() {
+        let total_bytes: u64 = shape.iter().product::<u64>() * 2;
+        let range_len = total_bytes.min(256) as usize;
+        let zero_tail = total_bytes - range_len as u64;
+        let offset = shard_bytes.len();
+        for b in 0..range_len {
+            let v = (((idx + 1).wrapping_mul(97) ^ b.wrapping_mul(23) ^ 0x5c) & 0xff) as u8;
+            shard_bytes.push(v);
+        }
+        let digest = sha256(&shard_bytes[offset..offset + range_len]).hex();
+        range_map.insert(name.clone(), (offset, range_len));
+        let shape_s = shape
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        dev_lines.push(format!(
+            "device_tensor {name} bf16 {shape_s} row-major 1 {zero_tail}"
+        ));
+        dev_lines.push(format!(
+            "device_range {name} {SHARD} {offset} {range_len} {digest}"
+        ));
+    }
+    std::fs::write(checkpoint_dir.join(SHARD), &shard_bytes).unwrap();
+
+    let zero_sha = "0".repeat(64);
+    let mut total = 0_u64;
+    let pkg_bytes = loop {
+        let mut lines = vec![
+            "sm80-exec/v3".to_owned(),
+            "model thinkingmachines/Inkling-2-Mini".to_owned(),
+            format!("config_sha256 {zero_sha}"),
+            format!("checkpoint {SHARD} {zero_sha}"),
+            format!("kernel inkling_attn_cuda v1 {zero_sha}"),
+            format!("kernel inkling_ops_cuda v1 {zero_sha}"),
+            "exporter export_inkling2.py v3".to_owned(),
+            format!(
+                "shape inkling2_dspark layers {DSPARK_NUM_LAYERS} block {DSPARK_BLOCK_SIZE} batch 1..32"
+            ),
+            "alignment 256".to_owned(),
+            format!("file_bytes {total}"),
+            format!(
+                "state dspark_swa_key bf16 2,{DSPARK_SLIDING_WINDOW},{DSPARK_NUM_KV_HEADS},{DSPARK_HEAD_DIM} row-major"
+            ),
+            format!(
+                "state dspark_swa_value bf16 2,{DSPARK_SLIDING_WINDOW},{DSPARK_NUM_KV_HEADS},{DSPARK_HEAD_DIM} row-major"
+            ),
+            format!(
+                "state dspark_global_key bf16 1,8192,{DSPARK_NUM_KV_HEADS},{DSPARK_HEAD_DIM} row-major"
+            ),
+            format!(
+                "state dspark_global_value bf16 1,8192,{DSPARK_NUM_KV_HEADS},{DSPARK_HEAD_DIM} row-major"
+            ),
+            "state position i64 1 row-major".to_owned(),
+            "tolerance layer_output 0.02 0.02".to_owned(),
+            "tolerance logits 0.05 0.05".to_owned(),
+            "tensor_count 0".to_owned(),
+        ];
+        lines.extend(dev_lines.iter().cloned());
+        for (name, _) in &tensors {
+            lines.push(format!("provenance {name} copy {name}"));
+        }
+        lines.push("end".to_owned());
+        let header = lines.join("\n") + "\n";
+        let next = (header.len() as u64).next_multiple_of(256);
+        if next == total {
+            let mut bytes = header.into_bytes();
+            bytes.resize(total as usize, 0);
+            break bytes;
+        }
+        total = next;
+    };
+    (pkg_bytes, shard_bytes, range_map)
+}
+
 #[test]
-fn verified_ranges_detects_post_preverify_file_replacement_and_in_place_modification() {
+fn verified_ranges_detects_post_preverify_file_replacement_and_in_place_mtime_restored_edits() {
+    use crate::executor::DraftVocab;
+    use crate::executor::dspark::{DSparkDrafter, DSparkKernelDirs, DSparkOptions, DSparkUnembed};
+    use std::os::unix::fs::FileExt;
     use std::time::Duration;
 
     let ctx = mock_context();
     let dir = TempDir::new("ik6-invalidation");
-    let kdirs = write_mock_kernel_packs(&dir.0, false);
+    let kdirs = write_mock_kernel_packs_with_dspark(&dir.0);
     let (pkg_bytes, base_shard, range_map) = build_distinct_range_inkling2_package(&dir.0);
     let pkg = ExecutionPackage::parse(&pkg_bytes)
         .unwrap()
@@ -3594,43 +3736,153 @@ fn verified_ranges_detects_post_preverify_file_replacement_and_in_place_modifica
         "expected HashMismatch after atomic file replace, got {err_replaced:?}"
     );
 
-    // 2. Restore clean file, pre-verify on a live open `HostTensors`, then modify `embed.weight`
-    //    IN PLACE on that exact inode and load using the SAME `Arc<HostTensors>` + `verified_ranges`:
-    //    `load_embed_source` sees the `FileIdentity` mtime change, misses cache, re-reads + hashes,
-    //    and rejects `model.llm.embed.weight`!
-    std::fs::write(&shard_path, &base_shard).unwrap();
-    let ht_live = Arc::new(
+    // 2. Restore clean file, pre-verify on a live open `HostTensors`, then overwrite BOTH
+    //    `model.llm.embed.weight` (standalone `load_embed_source` path) AND a regular uploaded
+    //    device tensor (`model.llm.layers.11.attn.wq_du.weight`, `verify_and_read_range` path)
+    //    IN PLACE while restoring the exact original `mtime` (`f.set_modified(orig_mtime)`):
+    //    `VerifiedDeviceRanges::get_for_source` returns `None` (Unix `ctime`/`ctime_nsec`
+    //    changed) and `Inkling2Executor::load` rejects with `PackageError::HashMismatch`.
+    for target_tensor in [
+        "model.llm.embed.weight",
+        "model.llm.layers.11.attn.wq_du.weight",
+    ] {
+        std::fs::write(&shard_path, &base_shard).unwrap();
+        let ht_live = Arc::new(
+            HostTensors::open_with_device(
+                &pkg.manifest().host_tensors,
+                &pkg.manifest().device_tensors,
+                &dir.0,
+            )
+            .unwrap(),
+        );
+        let verified_live = Arc::new(ht_live.preverify_device_ranges(None).unwrap());
+        let (_, sources_before) = ht_live.device(target_tensor).unwrap();
+        assert!(verified_live.get_for_source(&sources_before[0]).is_some());
+
+        let &(off, _) = range_map.get(target_tensor).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&shard_path)
+                .unwrap();
+            let orig_mtime = f.metadata().unwrap().modified().unwrap();
+            f.write_all_at(&[base_shard[off + 3] ^ 0x01], (off + 3) as u64)
+                .unwrap();
+            f.set_modified(orig_mtime).unwrap();
+            assert_eq!(
+                f.metadata().unwrap().modified().unwrap(),
+                orig_mtime,
+                "test setup must restore exact original mtime"
+            );
+        }
+        let (_, sources_after) = ht_live.device(target_tensor).unwrap();
+        assert_eq!(
+            verified_live.get_for_source(&sources_after[0]),
+            None,
+            "VerifiedDeviceRanges must miss after in-place overwrite + mtime restore for {target_tensor}"
+        );
+
+        let mut opts_live = mock_options(&dir.0);
+        opts_live.host_tensors = Some(ht_live);
+        opts_live.verified_ranges = Some(verified_live);
+        let err_live = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts_live)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                err_live,
+                ExecutorError::Package(PackageError::HashMismatch(ref name))
+                    if name == target_tensor
+            ),
+            "expected HashMismatch({target_tensor}) after mtime-restored edit, got {err_live:?}"
+        );
+    }
+
+    // 3. Same in-place byte overwrite + `orig_mtime` restoration on `mtp.safetensors` for
+    //    `DSparkDrafter::load` with live `Arc<HostTensors>` + `Arc<VerifiedDeviceRanges>`:
+    //    `get_for_source` returns `None` and `DSparkDrafter::load` catches `HashMismatch`.
+    let (dspark_pkg_bytes, dspark_base_shard, dspark_range_map) =
+        build_distinct_range_dspark_package(&dir.0);
+    let dspark_pkg = ExecutionPackage::parse(&dspark_pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let mtp_path = dir.0.join("mtp.safetensors");
+    let dspark_ht = Arc::new(
         HostTensors::open_with_device(
-            &pkg.manifest().host_tensors,
-            &pkg.manifest().device_tensors,
+            &dspark_pkg.manifest().host_tensors,
+            &dspark_pkg.manifest().device_tensors,
             &dir.0,
         )
         .unwrap(),
     );
-    let verified_live = Arc::new(ht_live.preverify_device_ranges(None).unwrap());
-    let &(embed_off, _) = range_map.get("model.llm.embed.weight").unwrap();
+    let dspark_verified = Arc::new(dspark_ht.preverify_device_ranges(None).unwrap());
+    let dspark_target_tensor = "layers.1.self_attn.q_proj.weight";
+    let (_, dspark_src_before) = dspark_ht.device(dspark_target_tensor).unwrap();
+    assert!(
+        dspark_verified
+            .get_for_source(&dspark_src_before[0])
+            .is_some()
+    );
+
+    let &(d_off, _) = dspark_range_map.get(dspark_target_tensor).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
     {
         let f = std::fs::OpenOptions::new()
             .write(true)
-            .open(&shard_path)
+            .open(&mtp_path)
             .unwrap();
-        let old_mtime = f.metadata().unwrap().modified().unwrap();
-        f.write_all_at(&[base_shard[embed_off + 3] ^ 0x01], (embed_off + 3) as u64)
+        let orig_mtime = f.metadata().unwrap().modified().unwrap();
+        f.write_all_at(&[dspark_base_shard[d_off + 5] ^ 0x40], (d_off + 5) as u64)
             .unwrap();
-        f.set_modified(old_mtime + Duration::from_secs(2)).unwrap();
+        f.set_modified(orig_mtime).unwrap();
+        assert_eq!(f.metadata().unwrap().modified().unwrap(), orig_mtime);
     }
-    let mut opts_live = mock_options(&dir.0);
-    opts_live.host_tensors = Some(ht_live);
-    opts_live.verified_ranges = Some(verified_live);
-    let err_live = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts_live)
-        .err()
-        .unwrap();
+    let (_, dspark_src_after) = dspark_ht.device(dspark_target_tensor).unwrap();
+    assert_eq!(
+        dspark_verified.get_for_source(&dspark_src_after[0]),
+        None,
+        "DSpark VerifiedDeviceRanges must miss after in-place overwrite + mtime restore"
+    );
+
+    let dspark_dirs = DSparkKernelDirs {
+        attn_dir: kdirs.inkling_attn_cuda.clone(),
+        ops_dir: kdirs.inkling_ops_cuda.clone(),
+    };
+    let vocab = Arc::new(DraftVocab::new((0..64).collect()).unwrap());
+    let unembed_dummy = vec![0u16; VOCAB_SIZE * HIDDEN_SIZE];
+    let dspark_err = match DSparkDrafter::load(
+        &ctx,
+        &dspark_pkg,
+        &dspark_dirs,
+        DSparkUnembed {
+            host_bf16: &unembed_dummy,
+            shared_device: None,
+        },
+        DSparkOptions {
+            max_slots: 2,
+            max_context: 128,
+            max_batch: 2,
+            max_drafts: 3,
+            draft_vocab: Some(vocab),
+            host_tensors: Some(dspark_ht),
+            verified_ranges: Some(dspark_verified),
+            max_absorb_tokens: 64,
+            cublas_workspace_bytes: 1 << 20,
+            mock_cublas: true,
+            ..DSparkOptions::default()
+        },
+    ) {
+        Ok(_) => panic!("expected DSparkDrafter::load HashMismatch after mtime-restored edit"),
+        Err(err) => err,
+    };
     assert!(
         matches!(
-            err_live,
+            dspark_err,
             ExecutorError::Package(PackageError::HashMismatch(ref name))
-                if name == "model.llm.embed.weight"
+                if name == dspark_target_tensor
         ),
-        "expected HashMismatch on in-place modified embed.weight, got {err_live:?}"
+        "expected HashMismatch({dspark_target_tensor}), got {dspark_err:?}"
     );
 }
