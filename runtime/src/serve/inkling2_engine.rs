@@ -657,9 +657,11 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
             .iter()
             .map(|input| input.next_first.is_none())
             .collect();
+        let skip_intermediate = self.executor.options().prefill_last_row_logits;
         let greedy_only = self.executor.options().greedy_argmax_fast
             && inputs.iter().zip(&emit_last).all(|(input, &emit)| {
-                !emit || self.slot_samplers[input.slot.slot_index()].is_none()
+                (!emit && skip_intermediate)
+                    || self.slot_samplers[input.slot.slot_index()].is_none()
             });
         let out = self
             .executor
@@ -667,7 +669,6 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
             .map_err(internal_err)?;
 
         // Compute each request's predicted next token from the last row of its chunk.
-        let skip_intermediate = self.executor.options().prefill_last_row_logits;
         let mut next_tokens = Vec::with_capacity(inputs.len());
         for (i, input) in inputs.iter().enumerate() {
             let len = input.token_ids.len();
@@ -1658,6 +1659,17 @@ mod tests {
         draft_count: usize,
         wave4: bool,
     ) -> Inkling2BatchBackend<'ctx> {
+        load_mock_backend_with_prefill_skip(ctx, tmp, max_slots, draft_count, wave4, wave4)
+    }
+
+    fn load_mock_backend_with_prefill_skip<'ctx>(
+        ctx: &'ctx Context,
+        tmp: &Path,
+        max_slots: usize,
+        draft_count: usize,
+        wave4: bool,
+        prefill_last_row_logits: bool,
+    ) -> Inkling2BatchBackend<'ctx> {
         let kernels_root = tmp.join("kernels");
         let ckpt = tmp.join("ckpt");
         std::fs::create_dir_all(&ckpt).unwrap();
@@ -1683,7 +1695,7 @@ mod tests {
                 max_step_tokens: 64,
                 capture_dspark_taps: draft_count > 0,
                 greedy_argmax_fast: wave4,
-                prefill_last_row_logits: wave4,
+                prefill_last_row_logits,
                 host_dir: Some(ckpt.clone()),
                 host_tensors: target_host.clone(),
                 use_mock_blas: true,
@@ -1841,6 +1853,51 @@ mod tests {
             .run_verify_subbatch(&[(greedy, 1, vec![0])], &[])
             .unwrap();
         assert_head("argmax", 2);
+
+        // Regression check: with `greedy_argmax_fast = true` and `prefill_last_row_logits = false`
+        // (default), an intermediate prefill chunk on a sampled slot still consumes `topk_logits`
+        // and must dispatch top-64 rather than argmax-only.
+        let tmp_no_skip = TempDir::new("wave4-sampled-no-skip");
+        let mut backend_no_skip =
+            load_mock_backend_with_prefill_skip(&ctx, &tmp_no_skip.0, 2, 1, true, false);
+        let greedy2 = backend_no_skip.admit().unwrap();
+        let sampled2 = backend_no_skip.admit().unwrap();
+        backend_no_skip
+            .set_sampling(
+                sampled2,
+                Sampling {
+                    presence_penalty: 0.2,
+                    ..Sampling::GREEDY
+                },
+                0,
+            )
+            .unwrap();
+        cuda_mock::clear_launches();
+        let mid_outcome = backend_no_skip
+            .prefill_chunks(&[
+                BatchPrefillInput {
+                    slot: greedy2,
+                    token_ids: &[1, 2],
+                    next_first: None,
+                    want_drafts: false,
+                },
+                BatchPrefillInput {
+                    slot: sampled2,
+                    token_ids: &[3, 3],
+                    next_first: Some(3),
+                    want_drafts: false,
+                },
+            ])
+            .unwrap();
+        assert_eq!(mid_outcome.len(), 2);
+        assert_head("topk", 4);
+        assert_eq!(
+            backend_no_skip.slot_samplers[sampled2.slot_index()]
+                .as_ref()
+                .unwrap()
+                .committed_count(3),
+            2
+        );
     }
 
     #[test]

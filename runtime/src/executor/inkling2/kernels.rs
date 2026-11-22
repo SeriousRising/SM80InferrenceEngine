@@ -519,9 +519,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
                 && prob_k.is_multiple_of(config.spec.constexprs["THREAD_K"])
                 && prob_n.is_multiple_of(config.spec.constexprs["THREAD_N"])
         });
-        let fast_mxfp8 = e128_select
-            || moe_block_size == 16
-            || (self.has_marlin_moe_fast() && has_compatible_s3);
+        let fast_mxfp8 = moe_block_size == 16 || (e128_select && has_compatible_s3);
         let configs = self.mxfp8_gemms.iter().filter(|config| {
             config.spec.constexprs["MOE_BLOCK_SIZE"] == moe_block_size
                 && (config.spec.constexprs.get("FUSE_SWIGLU") == Some(&1)) == fuse_swiglu

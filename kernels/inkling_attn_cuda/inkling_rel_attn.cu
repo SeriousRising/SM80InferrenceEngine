@@ -1193,10 +1193,18 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
         (warp_q_rem <= 0) ? 0 : ((warp_q_rem > BM20_Q_PER_WARP) ? BM20_Q_PER_WARP : warp_q_rem);
     const int warp_active_rows = warp_q_len * GQA;  // 0..15
 
+    // SWA (`32` tiles, `100%` in-band with `32 KiB` L1-resident `rel_proj`) stages
+    // `float s_r[4][16][16]` (`37,104 B` smem) for zero-barrier unrolled scalar dot products;
+    // Global (`38,128 B` smem) uses `s_rel[4][16][40]` + 5 BF16 Tensor Core MMAs per in-band tile.
+    using RelScratch = std::conditional_t<
+        IS_SWA,
+        float[NUM_WARPS][D_REL][16],
+        __nv_bfloat16[NUM_WARPS][16][BM20_REL_STRIDE]
+    >;
     __shared__ alignas(16) __nv_bfloat16 s_k[BN * D];
     __shared__ alignas(16) __nv_bfloat16 s_v[BN * D];
     __shared__ alignas(16) __nv_bfloat16 s_q[NUM_WARPS][16][D];
-    __shared__ alignas(16) __nv_bfloat16 s_rel[NUM_WARPS][16][BM20_REL_STRIDE];
+    __shared__ alignas(16) RelScratch s_rel;
     __shared__ alignas(16) int32_t s_q_pos[BM20_Q];
     __shared__ alignas(16) int32_t s_q_k_start[BM20_Q];
     __shared__ alignas(16) uint32_t s_q_k_end[BM20_Q];
@@ -1330,24 +1338,41 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
             }
         }
         uint32_t r_frag[4] = {};
-        if (warp_contig_pos && eff_rel_extent > 0) {
-            // Borrow Q's staging rows until the warp has loaded its complete m16k16 R fragment.
+        if constexpr (!IS_SWA) {
+            if (warp_contig_pos && eff_rel_extent > 0) {
+                // Borrow Q's staging rows until the warp has loaded its complete m16k16 R fragment.
+                #pragma unroll
+                for (int pair = 0; pair < 8; ++pair) {
+                    const int r = pair * 2 + (lane >> 4);
+                    const int d = lane & 15;
+                    __nv_bfloat16 value{};
+                    if (r < warp_active_rows) {
+                        const int64_t row = static_cast<int64_t>(q_start) + warp_q0 + r / GQA;
+                        const int head = kv_head * GQA + r % GQA;
+                        value = __ldg(r_ptr + (row * HEADS + head) * D_REL + d);
+                    }
+                    s_q_w[r][d ^ ((r & 7) * 8)] = value;
+                }
+                __syncwarp();
+                ldmatrix_x4(r_frag[0], r_frag[1], r_frag[2], r_frag[3],
+                            smem_u32(s_q_w[q_ld_row] + ((ld_mat >> 1) ^ ld_row_in_mat) * 8));
+                __syncwarp();
+            }
+        } else {
+            // Stage R[warp_active_rows, 16] as s_r[warp][d][row]: quad lanes read distinct banks.
             #pragma unroll
-            for (int pair = 0; pair < 8; ++pair) {
-                const int r = pair * 2 + (lane >> 4);
-                const int d = lane & 15;
-                __nv_bfloat16 value{};
+            for (int iter = 0; iter < 8; ++iter) {
+                const int idx = iter * 32 + lane;
+                const int d = idx >> 4;
+                const int r = idx & 15;
+                float value = 0.0f;
                 if (r < warp_active_rows) {
                     const int64_t row = static_cast<int64_t>(q_start) + warp_q0 + r / GQA;
-                    const int head = kv_head * GQA + r % GQA;
-                    value = __ldg(r_ptr + (row * HEADS + head) * D_REL + d);
+                    const int head = kv_head * GQA + (r % GQA);
+                    value = __bfloat162float(__ldg(r_ptr + (row * HEADS + head) * D_REL + d));
                 }
-                s_q_w[r][d ^ ((r & 7) * 8)] = value;
+                s_rel[warp][d][r] = value;
             }
-            __syncwarp();
-            ldmatrix_x4(r_frag[0], r_frag[1], r_frag[2], r_frag[3],
-                        smem_u32(s_q_w[q_ld_row] + ((ld_mat >> 1) ^ ld_row_in_mat) * 8));
-            __syncwarp();
         }
 
         // Stage this warp's Q[16, 128] M-tile into s_q (rows >= warp_active_rows are zeros),
@@ -1376,44 +1401,46 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
             // Unsigned key positions cover the padded tail of a tile ending at INT32_MAX.
             const uint32_t tile_k0 = group_k_start + static_cast<uint32_t>(tile) * BN;
             const int64_t d_base = warp_pos0 - (static_cast<int64_t>(tile_k0) + BN - 1);
-            const bool warp_has_rel = warp_contig_pos && eff_rel_extent > 0 &&
+            const bool warp_has_rel = !IS_SWA && warp_contig_pos && eff_rel_extent > 0 &&
                                       d_base < eff_rel_extent &&
                                       d_base + BM20_REL_DISTANCES - 1 >= 0;
             auto& s_rel_w = s_rel[warp];
-            if (warp_has_rel) {
-                // For query i and key column j, dist = d_base + i + BN - 1 - j.
-                const int64_t dist0 = d_base + lane;
-                const int64_t dist1 = dist0 + 32;
-                #pragma unroll 1
-                for (int d = 0; d < D_REL; ++d) {
-                    const int64_t proj_row = static_cast<int64_t>(d) * eff_rel_extent;
-                    s_rel_w[d][lane] = dist0 >= 0 && dist0 < eff_rel_extent
-                        ? __ldg(rel_proj_ptr + proj_row + dist0) : __nv_bfloat16{};
-                    if (lane + 32 < BM20_REL_STRIDE) {
-                        s_rel_w[d][lane + 32] = dist1 >= 0 && dist1 < eff_rel_extent
-                            ? __ldg(rel_proj_ptr + proj_row + dist1) : __nv_bfloat16{};
+            if constexpr (!IS_SWA) {
+                if (warp_has_rel) {
+                    // For query i and key column j, dist = d_base + i + BN - 1 - j.
+                    const int64_t dist0 = d_base + lane;
+                    const int64_t dist1 = dist0 + 32;
+                    #pragma unroll 1
+                    for (int d = 0; d < D_REL; ++d) {
+                        const int64_t proj_row = static_cast<int64_t>(d) * eff_rel_extent;
+                        s_rel_w[d][lane] = dist0 >= 0 && dist0 < eff_rel_extent
+                            ? __ldg(rel_proj_ptr + proj_row + dist0) : __nv_bfloat16{};
+                        if (lane + 32 < BM20_REL_STRIDE) {
+                            s_rel_w[d][lane + 32] = dist1 >= 0 && dist1 < eff_rel_extent
+                                ? __ldg(rel_proj_ptr + proj_row + dist1) : __nv_bfloat16{};
+                        }
                     }
-                }
-                __syncwarp();
-
-                #pragma unroll 1
-                for (int u0 = 0; u0 < BM20_REL_STRIDE; u0 += 8) {
-                    const int u = u0 + g_id;
-                    const int d = 2 * tid_g;
-                    const auto b0 = __halves2bfloat162(s_rel_w[d][u], s_rel_w[d + 1][u]);
-                    const auto b1 = __halves2bfloat162(s_rel_w[d + 8][u], s_rel_w[d + 9][u]);
-                    float bias[4] = {};
-                    mma_m16n8k16_bf16(bias, r_frag, *reinterpret_cast<const uint32_t*>(&b0),
-                                        *reinterpret_cast<const uint32_t*>(&b1));
-                    // Each MMA overwrites only the eight projection columns its lanes just read.
                     __syncwarp();
-                    const int out_u = u0 + 2 * tid_g;
-                    *reinterpret_cast<__nv_bfloat162*>(s_rel_w[r0] + out_u) =
-                        __floats2bfloat162_rn(bias[0], bias[1]);
-                    *reinterpret_cast<__nv_bfloat162*>(s_rel_w[r1] + out_u) =
-                        __floats2bfloat162_rn(bias[2], bias[3]);
+
+                    #pragma unroll 1
+                    for (int u0 = 0; u0 < BM20_REL_STRIDE; u0 += 8) {
+                        const int u = u0 + g_id;
+                        const int d = 2 * tid_g;
+                        const auto b0 = __halves2bfloat162(s_rel_w[d][u], s_rel_w[d + 1][u]);
+                        const auto b1 = __halves2bfloat162(s_rel_w[d + 8][u], s_rel_w[d + 9][u]);
+                        float bias[4] = {};
+                        mma_m16n8k16_bf16(bias, r_frag, *reinterpret_cast<const uint32_t*>(&b0),
+                                            *reinterpret_cast<const uint32_t*>(&b1));
+                        // Each MMA overwrites only the eight projection columns its lanes just read.
+                        __syncwarp();
+                        const int out_u = u0 + 2 * tid_g;
+                        *reinterpret_cast<__nv_bfloat162*>(s_rel_w[r0] + out_u) =
+                            __floats2bfloat162_rn(bias[0], bias[1]);
+                        *reinterpret_cast<__nv_bfloat162*>(s_rel_w[r1] + out_u) =
+                            __floats2bfloat162_rn(bias[2], bias[3]);
+                    }
+                    __syncwarp();
                 }
-                __syncwarp();
             }
 
             // Wait for K[tile]; V[tile] stays in flight.
@@ -1455,7 +1482,7 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
             //    of rows r0 (sub0 = 0) and r1 (sub0 = 2); its quad holds all BN = 32 columns.
             //    Runs unconditionally for both rows so every lane executes every shuffle
             //    (inactive rows have no valid column: m stays -INFINITY, alpha = 0, P = 0).
-            const bool tile_needs_rel = warp_has_rel || !warp_contig_pos;
+            const bool tile_needs_rel = IS_SWA ? (eff_rel_extent > 0) : (warp_has_rel || !warp_contig_pos);
             uint32_t p_reg[2][4];
             auto softmax_row = [&](int sub0, bool has, int r, int qi, int head,
                                    float& row_max, float& row_norm) {
@@ -1463,6 +1490,10 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
                 const uint32_t q_ks = has ? s_q_k_start[qi] : 0;
                 const uint32_t q_ke = has ? s_q_k_end[qi] : 0;
                 const int64_t r_base = ((static_cast<int64_t>(q_start) + qi) * HEADS + head) * D_REL;
+                const int64_t row_dist_min = static_cast<int64_t>(q_pos) - (static_cast<int64_t>(tile_k0) + BN - 1);
+                const int64_t row_dist_max = static_cast<int64_t>(q_pos) - static_cast<int64_t>(tile_k0);
+                const bool row_has_rel = tile_needs_rel &&
+                                         (!IS_SWA || (row_dist_min < eff_rel_extent && row_dist_max >= 0));
 
                 float tile_max = -INFINITY;
                 #pragma unroll
@@ -1473,11 +1504,21 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
                         const uint32_t k_pos = tile_k0 + col;
                         const bool valid_col = (k_pos >= q_ks) && (k_pos < q_ke);
                         float rel_bias = 0.0f;
-                        if (valid_col && tile_needs_rel) {
+                        if (valid_col && row_has_rel) {
                             // A valid key is between zero and q_pos, inclusive.
                             const int32_t dist = q_pos - static_cast<int32_t>(k_pos);
                             if (dist < eff_rel_extent) {
-                                if (warp_contig_pos) {
+                                if constexpr (IS_SWA) {
+                                    float rel_acc = 0.0f;
+                                    #pragma unroll
+                                    for (int d = 0; d < D_REL; ++d) {
+                                        const auto rp = __ldg(
+                                            rel_proj_ptr + static_cast<int64_t>(d) * eff_rel_extent + dist
+                                        );
+                                        rel_acc += s_rel_w[d][r] * __bfloat162float(rp);
+                                    }
+                                    rel_bias = __bfloat162float(__float2bfloat16_rn(rel_acc));
+                                } else if (warp_contig_pos) {
                                     const int u = qi - warp_q0 + BN - 1 - col;
                                     rel_bias = __bfloat162float(s_rel_w[r][u]);
                                 } else {

@@ -1383,8 +1383,9 @@ pub struct DSparkDraftResult {
     pub tokens: Vec<i32>,
     /// Per-step proposal distributions when `--draft-sampling` is active (empty when greedy).
     pub proposals: Vec<Proposal>,
-    /// Per-step probabilities for `--adaptive-mtp`: greedy top-1 confidence or sampled
-    /// `q(drawn)`. Argmax-only steps use 1.0 because adaptive stopping is disabled.
+    /// Per-step probabilities for `--adaptive-mtp` (greedy top-1 confidence or sampled
+    /// `q(drawn)`). Empty when argmax-only drafting is active, which requires adaptive
+    /// stopping to be disabled.
     pub step_probs: Vec<f32>,
 }
 

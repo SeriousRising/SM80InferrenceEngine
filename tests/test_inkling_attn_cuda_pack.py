@@ -62,7 +62,7 @@ ptxas info    : Used 110 registers, 27872 bytes smem, 476 bytes cmem[0]
 ptxas info    : Compiling entry function 'inkling_swa_prefill_bm20_cuda' for 'sm_80'
 ptxas info    : Function properties for inkling_swa_prefill_bm20_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 167 registers, used 1 barriers, 38128 bytes smem, 464 bytes cmem[0]
+ptxas info    : Used 167 registers, used 1 barriers, 37104 bytes smem, 464 bytes cmem[0]
 ptxas info    : Compiling entry function 'inkling_global_prefill_bm20_cuda' for 'sm_80'
 ptxas info    : Function properties for inkling_global_prefill_bm20_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
@@ -1771,8 +1771,8 @@ class InklingAttnCudaPackTest(unittest.TestCase):
             self.assertEqual(cases[-2]["case"], "noncontiguous_positions")
             self.assertEqual(cases[-1]["position_range"][-1], 2**31 - 1)
             self.assertTrue(all(c["global_splits"] == [1, 4, 16] for c in cases))
-            for kind in ("swa", "global"):
-                self.assertEqual(payload["static_smem_budgets_bytes"][f"inkling_{kind}_prefill_bm20_cuda"], 38_128)
+            self.assertEqual(payload["static_smem_budgets_bytes"]["inkling_swa_prefill_bm20_cuda"], 37_104)
+            self.assertEqual(payload["static_smem_budgets_bytes"]["inkling_global_prefill_bm20_cuda"], 38_128)
             starts, lens = inkling_attn_cuda.build_prefill_groups([0, 256, 256, 277], 20)
             self.assertEqual(lens, [20] * 12 + [16, 20, 1])
             self.assertEqual(starts[-3:], [240, 256, 276])

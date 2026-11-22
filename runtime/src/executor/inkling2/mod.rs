@@ -111,7 +111,6 @@ pub const MAX_STEP_TOKENS_LIMIT: usize = 256;
 /// at M=1..8 x 96 calls/step = ~29 ms) across all M >= 1 on SM80.
 pub const MESSAGE_GATE_FUSED_MAX_M: usize = 0;
 const MESSAGE_GATE_TC_MAX_M: usize = 32;
-const MXFP8_FUSED_SWIGLU_MAX_M: usize = 127;
 
 const CUBLAS_WORKSPACE_BYTES: usize = 32 << 20;
 #[cfg(test)]
@@ -3424,9 +3423,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
 
             // Marlin Stage 1 (`w13`: [M, 2304] -> [M * 8, 2304] interleaved [g0, u0, ...]).
-            let fuse_swiglu = self.options.moe_fused_swiglu
-                && (m <= MXFP8_FUSED_SWIGLU_MAX_M
-                    || matches!(&layer.experts, LayerExperts::Nvfp4 { .. }));
+            let fuse_swiglu = self.options.moe_fused_swiglu;
             self.launch_marlin_moe(
                 &layer.experts,
                 true,

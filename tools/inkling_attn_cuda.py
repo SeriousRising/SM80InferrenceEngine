@@ -66,7 +66,7 @@ STATIC_SMEM_BUDGETS: dict[str, int] = {
     "inkling_swa_prefill_bm5_cuda": 26_592,
     "inkling_swa_prefill_bm5_split_cuda": 27_872,
     "inkling_global_prefill_bm5_cuda": 26_592,
-    "inkling_swa_prefill_bm20_cuda": 38_128,
+    "inkling_swa_prefill_bm20_cuda": 37_104,
     "inkling_global_prefill_bm20_cuda": 38_128,
     "dspark_ctx_kv_rope_cache_cuda": 0,
     "dspark_bidir_block_attn_cuda": 23_936,

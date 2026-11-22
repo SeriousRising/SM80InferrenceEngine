@@ -4598,7 +4598,7 @@ fn inkling2_rejects_dynamic_shared_memory_on_e128_alignment_kernels() {
 }
 
 #[test]
-fn wave2_packs_preserve_legacy_mxfp8_and_enable_fast_m8_with_full_pack() {
+fn wave2_packs_preserve_default_marlin_selection_and_opt_in_to_e128() {
     let ctx = mock_context();
     let dir = TempDir::new("wave2-moe");
     let dirs = write_mock_kernel_packs(&dir.0, true);
@@ -4606,18 +4606,7 @@ fn wave2_packs_preserve_legacy_mxfp8_and_enable_fast_m8_with_full_pack() {
     assert!(!baseline.has_m16_moe());
     append_wave2_moe(&dirs);
     let wave2 = Inkling2Kernels::load(&ctx, &dirs).unwrap();
-    let stock_dirs = Inkling2KernelDirs {
-        marlin_moe_fast: None,
-        ..dirs.clone()
-    };
-    let stock = Inkling2Kernels::load(&ctx, &stock_dirs).unwrap();
     assert!(wave2.has_m16_moe());
-    for m in 1..=8 {
-        let selected = wave2
-            .select_mxfp8(m, 2304, 2304, 8, false, 8, false)
-            .unwrap();
-        assert_eq!(selected.spec.name, "marlin_mxfp8_m8_k64_n256_t128_s3");
-    }
     for (m, n, k, top_k) in [
         (1, 2304, 2304, 8),
         (32, 2304, 2304, 8),
@@ -4626,7 +4615,7 @@ fn wave2_packs_preserve_legacy_mxfp8_and_enable_fast_m8_with_full_pack() {
         let a = baseline
             .select_mxfp8(m, n, k, top_k, false, 8, false)
             .unwrap();
-        let b = stock.select_mxfp8(m, n, k, top_k, false, 8, false).unwrap();
+        let b = wave2.select_mxfp8(m, n, k, top_k, false, 8, false).unwrap();
         assert_eq!(
             (&a.spec.name, a.grid, a.shared_memory),
             (&b.spec.name, b.grid, b.shared_memory)
@@ -4930,18 +4919,25 @@ fn inkling2_wave3_selects_fused_and_unfused_w13_tiles() {
             }
         }
         if m <= 8 {
-            let selected = wave3
+            // Default `e128_select = false, moe_block_size = 8` preserves Wave-3 4-stage MXFP8
+            // selection so greedy MTP ties stay bit-identical; `e128_select = true` selects `s3`.
+            let default_sel = wave3
                 .select_mxfp8(m, 2304, 2304, 8, false, 8, true)
                 .unwrap();
             assert_eq!(
-                selected.spec.name,
+                default_sel.spec.name,
+                "marlin_mxfp8_m8_k64_n128_t128_swiglu"
+            );
+            let e128_sel = wave3.select_mxfp8(m, 2304, 2304, 8, true, 8, true).unwrap();
+            assert_eq!(
+                e128_sel.spec.name,
                 "marlin_mxfp8_m8_k64_n256_t128_s3_swiglu"
             );
         }
     }
 
-    // Removing only `m8_n128_s3` still selects `m8_n256_s3` for compatible N=2304 and falls back
-    // to 4-stage `m8_n128` when N=128 is not divisible by 256.
+    // With `e128_select = true`, removing `m8_n128_s3` still selects `m8_n256_s3` for compatible
+    // N=2304 and falls back to 4-stage `m8_n128` when N=128 is not divisible by 256.
     let moe_manifest = dirs.inkling_moe_cuda.join("manifest.json");
     let mut partial: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&moe_manifest).unwrap()).unwrap();
@@ -4953,7 +4949,7 @@ fn inkling2_wave3_selects_fused_and_unfused_w13_tiles() {
     let partial_kernels = Inkling2Kernels::load(&ctx, &dirs).unwrap();
     assert_eq!(
         partial_kernels
-            .select_mxfp8(1, 2304, 2304, 8, false, 8, false)
+            .select_mxfp8(1, 2304, 2304, 8, true, 8, false)
             .unwrap()
             .spec
             .name,
@@ -4961,7 +4957,7 @@ fn inkling2_wave3_selects_fused_and_unfused_w13_tiles() {
     );
     assert_eq!(
         partial_kernels
-            .select_mxfp8(1, 128, 2304, 8, false, 8, false)
+            .select_mxfp8(1, 128, 2304, 8, true, 8, false)
             .unwrap()
             .spec
             .name,
@@ -5064,22 +5060,15 @@ fn inkling2_wave3_moe_fusions_dispatch_only_on_eligible_gemms_and_rows() {
         assert_eq!(w2.arguments[5], dummy_ptr);
         assert_eq!(w2.arguments[13..18], [1, 0, 128, 2304, 1152]);
     }
+    // At M = 256 (prefill chunk), both NVFP4 and MXFP8 visits stay on fused SwiGLU (`+11.7 ms`
+    // faster on 32K A100 prefill than unfused MXFP8 + separate SwiGLU kernel).
     let launches = step(&mut swiglu, req, 256);
-    let gate_up_ptr = swiglu.scratch.moe_gate_up_bf16.raw_address();
-    let mxfp8_visits = launches
-        .iter()
-        .filter(|l| l.name.starts_with("marlin_mxfp8_m") && l.arguments[13] == 8)
-        .count();
-    assert_eq!(mxfp8_visits, 4);
-    assert_eq!(
-        count(&launches, "softcapped_swiglu_interleaved_cuda"),
-        mxfp8_visits
-    );
+    assert_eq!(count(&launches, "softcapped_swiglu_interleaved_cuda"), 0);
     for launch in &launches {
-        if launch.name.starts_with("marlin_mxfp8_m") && launch.arguments[13] == 8 {
-            assert!(!launch.name.ends_with("_swiglu"));
-            assert_eq!(launch.arguments[2], gate_up_ptr);
-        } else if launch.name.starts_with("marlin_nvfp4_fast_") && launch.arguments[13] == 8 {
+        if (launch.name.starts_with("marlin_mxfp8_m")
+            || launch.name.starts_with("marlin_nvfp4_fast_"))
+            && launch.arguments[13] == 8
+        {
             assert!(launch.name.ends_with("_swiglu"));
             assert_eq!(launch.arguments[2], act_ptr);
         }
