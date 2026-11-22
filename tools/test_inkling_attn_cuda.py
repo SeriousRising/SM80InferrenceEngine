@@ -40,6 +40,7 @@ if str(ROOT) not in sys.path:
 from tools.inkling_attn_cuda import (
     BM_Q,
     BM20_Q,
+    BM80_DYNAMIC_SMEM_BYTES,
     BM80_Q,
     BN,
     CUBIN_SOURCES,
@@ -92,6 +93,8 @@ MAX_ABS_TOL_PREP = 5e-3
 # second sequence crosses the SWA ring and the global relative-bias boundary.
 BM20_GROUP_PAIRS = ((1, 5), (6, 13), (19, 20))
 BM20_SPLITS = (1, 4, 16)
+BM80_KERNEL = "inkling_global_prefill_bm80_cuda"
+BM80_MAX_DYNAMIC_SMEM_BYTES = 99 * 1024
 BM80_SPLITS = (1, 4, 16)
 BM80_GROUP_LENGTHS = (1, 5, 17, 40, 79, 80)
 SWA_CHUNK_RING_STRIDE = SLIDING_WINDOW + 256
@@ -336,6 +339,32 @@ class Driver:
         manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
         if manifest.get("format") != "sm80-cuda-kernels/v1":
             raise RuntimeError(f"unexpected manifest format: {manifest.get('format')}")
+        configs = {
+            name: (args, warps, shared)
+            for name, _, args, warps, _, shared, _, _ in KERNEL_CONFIGS
+        }
+        for spec in manifest["kernels"]:
+            name = spec["name"]
+            if name not in configs:
+                raise RuntimeError(f"unknown inkling_attn_cuda kernel {name}")
+            expected_args, expected_warps, min_shared = configs[name]
+            max_shared = BM80_MAX_DYNAMIC_SMEM_BYTES if name == BM80_KERNEL else min_shared
+            warps = spec.get("num_warps")
+            if type(warps) is not int or warps != expected_warps:
+                raise RuntimeError(f"{name}: expected num_warps={expected_warps}, got {warps!r}")
+            shared = spec.get("shared_memory_bytes")
+            if type(shared) is not int or not min_shared <= shared <= max_shared:
+                raise RuntimeError(
+                    f"{name}: expected shared_memory_bytes in [{min_shared}, {max_shared}], got {shared!r}"
+                )
+            if spec.get("entry_symbol") != name:
+                raise RuntimeError(f"{name}: entry_symbol must match kernel name")
+            args = spec.get("arguments")
+            if not isinstance(args, list) or [
+                (arg.get("name"), arg.get("type")) if isinstance(arg, dict) else None for arg in args
+            ] != expected_args:
+                raise RuntimeError(f"{name}: arguments do not match the kernel signature")
+
         digests: dict[str, str] = {}
         modules: dict[str, ctypes.c_void_p] = {}
         functions: dict[str, tuple[dict[str, Any], ctypes.c_void_p]] = {}
@@ -371,9 +400,17 @@ class Driver:
         arguments: list[Any],
         stream: int,
     ) -> None:
+        spec, fn = entry
+        if spec["name"] == BM80_KERNEL and (
+            block != (256, 1, 1) or not BM80_DYNAMIC_SMEM_BYTES <= shared <= BM80_MAX_DYNAMIC_SMEM_BYTES
+        ):
+            raise RuntimeError(
+                f"{BM80_KERNEL}: expected block (256, 1, 1) and shared_memory_bytes in "
+                f"[{BM80_DYNAMIC_SMEM_BYTES}, {BM80_MAX_DYNAMIC_SMEM_BYTES}], got {block} and {shared}"
+            )
+
         import torch
 
-        spec, fn = entry
         assert len(arguments) == len(spec["arguments"]), (
             f"{spec['name']}: expected {len(spec['arguments'])} args, got {len(arguments)}"
         )

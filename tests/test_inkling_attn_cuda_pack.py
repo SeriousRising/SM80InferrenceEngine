@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -1783,6 +1783,55 @@ class InklingAttnCudaPackTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
                 driver.load_pack(pack_dir)
 
+    def test_driver_rejects_invalid_pack_metadata_before_loading_cuda_modules(self) -> None:
+        bm80 = "inkling_global_prefill_bm80_cuda"
+        bm20 = "inkling_swa_prefill_bm20_split_cuda"
+        cases = (
+            (bm80, "num_warps", 4),
+            (bm80, "shared_memory_bytes", 0),
+            (bm80, "shared_memory_bytes", 92_799),
+            (bm80, "shared_memory_bytes", 99 * 1024 + 1),
+            (bm80, "arguments", []),
+            (bm80, "entry_symbol", bm20),
+            (bm20, "num_warps", 8),
+            (bm20, "shared_memory_bytes", 1),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pack_dir = Path(tmp)
+            digests = {}
+            for cubin_name, _ in inkling_attn_cuda.CUBIN_SOURCES:
+                raw = cubin_name.encode()
+                (pack_dir / cubin_name).write_bytes(raw)
+                digests[cubin_name] = hashlib.sha256(raw).hexdigest()
+
+            driver = test_inkling_attn_cuda.Driver.__new__(test_inkling_attn_cuda.Driver)
+            driver.lib = Mock()
+            driver.lib.cuModuleLoadData.return_value = 0
+            driver.lib.cuModuleGetFunction.return_value = 0
+            for name, field, value in cases:
+                with self.subTest(name=name, field=field, value=value):
+                    manifest = inkling_attn_cuda.manifest_for_digests(digests)
+                    spec = next(spec for spec in manifest["kernels"] if spec["name"] == name)
+                    spec[field] = value
+                    (pack_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                    with self.assertRaisesRegex(RuntimeError, f"{name}.*{field}"):
+                        driver.load_pack(pack_dir)
+                    self.assertEqual(driver.lib.mock_calls, [])
+
+    def test_driver_rejects_invalid_bm80_launch_geometry(self) -> None:
+        driver = test_inkling_attn_cuda.Driver.__new__(test_inkling_attn_cuda.Driver)
+        driver.lib = Mock()
+        driver.lib.cuFuncSetAttribute.return_value = 0
+        driver.lib.cuLaunchKernel.return_value = 0
+        driver._opted_in_smem = {}
+        entry = {"name": "inkling_global_prefill_bm80_cuda", "arguments": []}, ctypes.c_void_p(1)
+        with patch.dict(sys.modules, {"torch": object()}):
+            for block, shared in (((128, 1, 1), 92_800), ((256, 1, 1), 92_799)):
+                with self.subTest(block=block, shared=shared):
+                    with self.assertRaisesRegex(RuntimeError, "inkling_global_prefill_bm80_cuda"):
+                        driver.launch(entry, (4, 1, 8), block, shared, [], 0)
+        self.assertEqual(driver.lib.mock_calls, [])
+
     def test_driver_opts_in_before_the_first_large_shared_memory_launch(self) -> None:
         calls = []
 
@@ -2540,13 +2589,16 @@ namespace device {
 
             proj = random_bf16((16, 1024), 0.3)
             proj[0, 1023] = 2.5
-            # Each sequence exercises all its query rows, including BM5's second MMA half
-            # and the shorter second group at T=8.
+            # The 19- and 20-query groups exercise all four BM20 warps.
             cases = [
                 (i % 2, list(range(first, first + t)))
                 for i, first in enumerate((0, 511, 1023, 2560, 2**31 - 8))
                 for t in (1, 4, 5, 8)
-            ] + [(-1, [1023, 1024]), (0, [-1, -1]), (1, [2560, -1, 2562, 2563])]
+            ] + [
+                (0, list(range(1279, 1279 + 19))),
+                (1, list(range(2**31 - 20, 2**31))),
+                (-1, [1023, 1024]), (0, [-1, -1]), (1, [2560, -1, 2562, 2563]),
+            ]
             slots = np.asarray([slot for slot, seq in cases for _ in seq], dtype=np.int32)
             pos = np.asarray([p for _, seq in cases for p in seq], dtype=np.int32)
             boundaries = np.cumsum([0, *(len(seq) for _, seq in cases)]).tolist()
@@ -2561,12 +2613,11 @@ namespace device {
             pos.tofile(d / "pos.bin")
             slots.tofile(d / "slots.bin")
 
-            splits = 8
             heads = slice(9, 12)
-            shape = (rows, splits, 24)
             invalid = (pos < 0) | (slots < 0)
-            # With floor partitioning, a one-tile sequence assigns its first tile to split 7.
-            split0_empty = (slots < 0) | ((slots == 0) & (pos < 0)) | ((pos >= 0) & (pos < 8))
+            first_tile = (pos >= 0) & (pos < 8)
+            launches = [(1, 8), (5, 8), (20, 8)]
+            launches.extend((20, splits) for splits in test_inkling_attn_cuda.BM20_SPLITS)
             for stride, window in ((1024, 0), (1280, 1009), (1280, 1024)):
                 k = random_bf16((2, stride, 8, 128), 0.35)
                 v = random_bf16(k.shape, 0.09, mean=0.75)
@@ -2577,8 +2628,8 @@ namespace device {
                     k[:, :, 3:4], v[:, :, 3:4], slots, pos,
                     is_sliding=True, sliding_window_size=window,
                 )
-                for width in (1, 5, 20):
-                    with self.subTest(stride=stride, window=window, width=width):
+                for width, splits in launches:
+                    with self.subTest(stride=stride, window=window, width=width, splits=splits):
                         starts, lens = (
                             (range(rows), [1] * rows) if width == 1
                             else inkling_attn_cuda.build_prefill_groups(boundaries, width)
@@ -2600,13 +2651,22 @@ namespace device {
                         self.assertLessEqual(_max_bf16_ulp(merged, ref), 1)
                         np.testing.assert_array_equal(merged[invalid], 0)
 
+                        shape = (rows, splits, 24)
                         m = np.fromfile(d / "m.bin", np.float32).reshape(shape)[:, :, heads]
                         l = np.fromfile(d / "l.bin", np.float32).reshape(shape)[:, :, heads]
                         o = np.fromfile(d / "o.bin", np.float32).reshape(*shape, 128)[:, :, heads]
                         self.assertTrue(np.isfinite(l).all() and (l >= 0).all())
-                        np.testing.assert_array_equal(m[split0_empty, 0], sink[split0_empty, heads])
-                        np.testing.assert_array_equal(l[split0_empty | invalid, 0], 1)
-                        np.testing.assert_array_equal(o[split0_empty | invalid, 0], 0)
+                        # Floor partitioning assigns a one-tile sequence to the last split.
+                        sink_only = invalid | ((splits > 1) & first_tile)
+                        if width == inkling_attn_cuda.BM_Q:
+                            # BM5 can round-trip an invalid row's sink through log2 space.
+                            np.testing.assert_allclose(
+                                m[sink_only, 0], sink[sink_only, heads], rtol=np.finfo(np.float32).eps, atol=0,
+                            )
+                        else:
+                            np.testing.assert_array_equal(m[sink_only, 0], sink[sink_only, heads])
+                        np.testing.assert_array_equal(l[sink_only, 0], 1)
+                        np.testing.assert_array_equal(o[sink_only, 0], 0)
                         np.testing.assert_array_equal(l[pos == 0, 1:-1], 0)
                         np.testing.assert_array_equal(l[invalid, 1:], 0)
                         self.assertTrue(np.isneginf(m[l == 0]).all())
