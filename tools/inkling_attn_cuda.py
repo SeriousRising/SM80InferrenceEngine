@@ -60,11 +60,11 @@ STATIC_SMEM_BUDGETS: dict[str, int] = {
     "inkling_qkv_prep_cuda": 0,
     "inkling_rel_logits_cuda": 64,
     "inkling_swa_attn_cuda": 19_440,
-    "inkling_swa_attn_split_cuda": 19_440,
+    "inkling_swa_attn_split_cuda": 20_720,
     "inkling_global_attn_split_cuda": 19_440,
     "inkling_global_attn_merge_cuda": 0,
     "inkling_swa_prefill_bm5_cuda": 26_592,
-    "inkling_swa_prefill_bm5_split_cuda": 26_592,
+    "inkling_swa_prefill_bm5_split_cuda": 27_872,
     "inkling_global_prefill_bm5_cuda": 26_592,
     "inkling_swa_prefill_bm20_cuda": 37_104,
     "inkling_global_prefill_bm20_cuda": 37_104,
@@ -418,7 +418,7 @@ def swa_attn_splits(
     tiles = (attended + BN - 1) // BN
     base = max(1, tokens_or_groups) * KV_HEADS
     sm_count = max(1, sm_count)
-    if tiles <= 6 or base >= sm_count * 2:
+    if tiles <= 6 or base >= sm_count:
         return 1
     # Seven tiles also fall back to one split because two need at least eight.
     return _wave_balanced_splits(base, min(tiles // 4, 16), sm_count)

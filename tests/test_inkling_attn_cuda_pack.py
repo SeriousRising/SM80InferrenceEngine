@@ -54,11 +54,11 @@ ptxas info    : Used 96 registers, 26592 bytes smem, 472 bytes cmem[0]
 ptxas info    : Compiling entry function 'inkling_swa_attn_split_cuda' for 'sm_80'
 ptxas info    : Function properties for inkling_swa_attn_split_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 96 registers, 19440 bytes smem, 460 bytes cmem[0]
+ptxas info    : Used 96 registers, 20720 bytes smem, 460 bytes cmem[0]
 ptxas info    : Compiling entry function 'inkling_swa_prefill_bm5_split_cuda' for 'sm_80'
 ptxas info    : Function properties for inkling_swa_prefill_bm5_split_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 108 registers, 26592 bytes smem, 476 bytes cmem[0]
+ptxas info    : Used 110 registers, 27872 bytes smem, 476 bytes cmem[0]
 ptxas info    : Compiling entry function 'inkling_swa_prefill_bm20_cuda' for 'sm_80'
 ptxas info    : Function properties for inkling_swa_prefill_bm20_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
@@ -1683,8 +1683,8 @@ class InklingAttnCudaPackTest(unittest.TestCase):
                 self.assertEqual(info["spill_stores_bytes"], 0)
                 self.assertEqual(info["spill_loads_bytes"], 0)
                 self.assertLessEqual(info["smem_bytes"], inkling_attn_cuda.STATIC_SMEM_BUDGETS[name])
-        self.assertEqual(stats["inkling_swa_attn_split_cuda"]["smem_bytes"], 19_440)
-        self.assertEqual(stats["inkling_swa_prefill_bm5_split_cuda"]["smem_bytes"], 26_592)
+        self.assertEqual(stats["inkling_swa_attn_split_cuda"]["smem_bytes"], 20_720)
+        self.assertEqual(stats["inkling_swa_prefill_bm5_split_cuda"]["smem_bytes"], 27_872)
 
     def test_ptxas_verifier_rejects_spills_and_oversized_smem(self) -> None:
         combined = "\n".join(SAMPLE_PTXAS_BY_CUBIN.values())
@@ -2187,7 +2187,7 @@ class InklingAttnCudaPackTest(unittest.TestCase):
 
     def test_swa_attn_splits_helper(self) -> None:
         select = inkling_attn_cuda.swa_attn_splits
-        for sm, crowded in ((74, 19), (108, 27)):
+        for sm, crowded in ((72, 9), (74, 10), (108, 14)):
             with self.subTest(sm=sm):
                 for pos in (-1, 0, 191, 192, 223):
                     self.assertEqual(select(1, pos, 1024, sm), 1)
@@ -2201,8 +2201,7 @@ class InklingAttnCudaPackTest(unittest.TestCase):
                 self.assertEqual(select(1, 2**31 - 1, 4096, sm), 16)
                 self.assertGreater(select(crowded - 1, 1023, 1024, sm), 1)
                 self.assertEqual(select(crowded, 1023, 1024, sm), 1)
-        self.assertEqual(select(14, 1023, 1024, 74), 5)
-        self.assertEqual(select(14, 1023, 1024, 108), 8)
+        self.assertEqual(select(14, 1023, 1024, 74), 1)
 
     def test_build_bm5_groups_and_splits_helpers(self) -> None:
         self.assertEqual(inkling_attn_cuda.build_bm5_groups([]), ([], []))
@@ -2408,6 +2407,50 @@ namespace device {
                         np.testing.assert_array_equal(l[invalid, 1:], 0)
                         self.assertTrue(np.isneginf(m[l == 0]).all())
                         np.testing.assert_array_equal(o[l == 0], 0)
+
+    def test_swa_split_preserves_signed_value_cancellation_residual(self) -> None:
+        window = inkling_attn_cuda.SLIDING_WINDOW
+        heads = slice(9, 12)
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            exe = self._build_host_attention(d)
+            for name, data in (("starts", [0]), ("lens", [1]), ("slots", [0])):
+                np.asarray(data, dtype=np.int32).tofile(d / f"{name}.bin")
+
+            for position in (0, 1, 224, 1023, np.iinfo(np.int32).max):
+                pos = np.asarray([position], dtype=np.int32)
+                pos.tofile(d / "pos.bin")
+                splits = 8 if position < 2 else inkling_attn_cuda.swa_attn_splits(1, position, window, 74)
+                for dominant_key in (False, True):
+                    q, r, proj, sink, gate, k, v = test_inkling_attn_cuda.swa_split_cancellation_inputs(
+                        position, dominant_key=dominant_key,
+                    )
+                    for name, data in (
+                        ("q", q), ("r", r), ("rel_proj", proj), ("sink", sink),
+                        ("gate", gate), ("k", k), ("v", v),
+                    ):
+                        _f32_to_bf16_u16(data).tofile(d / f"{name}.bin")
+                    ref = test_inkling_attn_cuda.reference_inkling_attn(
+                        q[:, heads], r[:, heads], proj, sink[:, heads], gate[:, heads],
+                        k[:, :, 3:4], v[:, :, 3:4], [0], pos, is_sliding=True,
+                    )
+                    for width in (1, inkling_attn_cuda.BM_Q):
+                        with self.subTest(position=position, dominant_key=dominant_key, width=width, splits=splits):
+                            outputs = []
+                            for mode, count in ((1, 1), (2, splits)):
+                                subprocess.run(
+                                    [str(exe), str(d), str(mode), str(count), str(window), str(width)],
+                                    check=True,
+                                )
+                                raw = np.fromfile(d / "out.bin", dtype=np.uint16)
+                                outputs.append(_bf16_u16_to_f32(raw).reshape(q.shape)[:, heads])
+                            direct, merged = outputs
+                            for name, expected in (("oracle", ref), ("direct", direct)):
+                                np.testing.assert_allclose(
+                                    merged, expected, rtol=test_inkling_attn_cuda.SWA_SPLIT_RTOL,
+                                    atol=test_inkling_attn_cuda.SWA_SPLIT_ATOL, equal_nan=False,
+                                    err_msg=f"split vs {name}",
+                                )
 
     def test_swa_chunk_matches_sequential_at_both_wrap_boundaries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

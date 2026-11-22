@@ -98,6 +98,29 @@ SWA_SPLIT_RTOL = 2e-2
 SWA_SPLIT_ATOL = 2e-4
 
 
+def swa_split_cancellation_inputs(position: int, *, dominant_key: bool) -> tuple[np.ndarray, ...]:
+    q = np.zeros((1, HEADS, HEAD_DIM), dtype=np.float32)
+    r = np.zeros((1, HEADS, D_REL), dtype=np.float32)
+    r[:, :, 0] = 1
+    proj = np.zeros((D_REL, REL_EXTENT), dtype=np.float32)
+    proj[0] = -8
+    proj[0, :2] = [-0.0625, 0]
+    sink = np.full((1, HEADS), -10 if dominant_key else 0.4375, dtype=np.float32)
+    k = np.zeros((1, SLIDING_WINDOW, KV_HEADS, HEAD_DIM), dtype=np.float32)
+    v = np.zeros_like(k)
+    if position > 0:
+        v[:, (position - 1) % SLIDING_WINDOW] = 0.9375
+        v[:, position % SLIDING_WINDOW] = -1
+    else:
+        v[:, 0] = 1 + np.arange(HEAD_DIM, dtype=np.float32) / HEAD_DIM
+    if dominant_key and position > 0:
+        oldest_dist = min(position, SLIDING_WINDOW - 1)
+        proj[0, oldest_dist] = 0.4375
+        # At position 1 the oldest key also occupies the first signed-value slot.
+        v[:, (position - oldest_dist) % SLIDING_WINDOW] = 0
+    return q, r, proj, sink, np.zeros_like(q), k, v
+
+
 def bm20_prefill_cases():
     for first, second in BM20_GROUP_PAIRS:
         seq_starts = [0, first, first + second]
@@ -1163,26 +1186,42 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
 
     for stride in SWA_SPLIT_RING_STRIDES:
         if stride == SLIDING_WINDOW:
-            k_np, v_np, k_t, v_t = swa_k_np, swa_v_np, swa_k_t, swa_v_t
+            cache_np = swa_k_np, swa_v_np
+            cache_t = swa_k_t, swa_v_t
         else:
-            k_np = rand_bf16((2, stride, KV_HEADS, HEAD_DIM), std=0.35)
-            v_np = rand_bf16((2, stride, KV_HEADS, HEAD_DIM), std=0.35)
-            k_t, v_t = (_np_to_bf16_tensor(x, device) for x in (k_np, v_np))
+            cache_shape = (2, stride, KV_HEADS, HEAD_DIM)
+            cache_np = rand_bf16(cache_shape, std=0.35), rand_bf16(cache_shape, std=0.35)
+            cache_t = tuple(_np_to_bf16_tensor(x, device) for x in cache_np)
 
         bench_cases = [
-            (np.arange(pos - t + 1, pos + 1, dtype=np.int32), np.zeros(t, dtype=np.int32), [0, t], True)
+            (np.arange(pos - t + 1, pos + 1, dtype=np.int32), np.zeros(t, dtype=np.int32), [0, t], True, None)
             for pos in SWA_SPLIT_BENCH_POSITIONS for t in SWA_SPLIT_BENCH_TOKENS
         ]
         edge_case = (
             np.array([0, -1, 2, 2**31 - 1], dtype=np.int32),
-            np.array([0, 0, -1, 1], dtype=np.int32), [0, 3, 4], False,
+            np.array([0, 0, -1, 1], dtype=np.int32), [0, 3, 4], False, None,
         )
-        for positions, slots, boundaries, timed in [*bench_cases, edge_case]:
+        cancellation_cases = [
+            (np.array([224], dtype=np.int32), np.zeros(1, dtype=np.int32), [0, 1], False, dominant_key)
+            for dominant_key in (False, True)
+        ] if stride == SLIDING_WINDOW else []
+        for positions, slots, boundaries, timed, dominant_key in [*bench_cases, edge_case, *cancellation_cases]:
             m = len(positions)
             max_pos = int(positions.max())
-            q_np, r_np, sink_np, gate_np = prefill_inputs(m, BM_Q)
+            cancellation_case = None
+            if dominant_key is None:
+                q_np, r_np, sink_np, gate_np = prefill_inputs(m, BM_Q)
+                proj_np, proj_t = rel_proj_np, rel_proj_t
+                k_np, v_np = cache_np
+                k_t, v_t = cache_t
+            else:
+                cancellation_case = "cancellation_key" if dominant_key else "cancellation_sink"
+                q_np, r_np, proj_np, sink_np, gate_np, k_np, v_np = swa_split_cancellation_inputs(
+                    max_pos, dominant_key=dominant_key,
+                )
+                proj_t, k_t, v_t = (_np_to_bf16_tensor(x, device) for x in (proj_np, k_np, v_np))
             ref = reference_inkling_attn(
-                q_np, r_np, rel_proj_np, sink_np, gate_np, k_np, v_np, slots, positions,
+                q_np, r_np, proj_np, sink_np, gate_np, k_np, v_np, slots, positions,
                 is_sliding=True,
             )
             q_t, r_t, sink_t, gate_t = (
@@ -1201,7 +1240,10 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                     starts, lens = build_bm5_groups(boundaries)
                     groups = len(starts)
                     group_args = [torch.tensor(x, dtype=torch.int32, device=device) for x in (starts, lens)]
-                splits = swa_attn_splits(groups, max_pos, SLIDING_WINDOW, sm_count) if timed else 8
+                if dominant_key is not None:
+                    splits = 2
+                else:
+                    splits = swa_attn_splits(groups, max_pos, SLIDING_WINDOW, sm_count) if timed else 8
                 shape = (m, splits, HEADS)
                 partials = [
                     torch.full(s, float("nan"), dtype=torch.float32, device=device)
@@ -1215,7 +1257,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 def run_split_swa():
                     driver.launch(
                         fns[kernel], (groups, splits, KV_HEADS), (128, 1, 1), 0,
-                        [q_t, r_t, rel_proj_t, sink_t, *kv_args, *partials, *sizes, splits, scale],
+                        [q_t, r_t, proj_t, sink_t, *kv_args, *partials, *sizes, splits, scale],
                         stream,
                     )
                     driver.launch(
@@ -1226,7 +1268,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 def run_direct_swa():
                     driver.launch(
                         fns[direct_kernel], (groups, KV_HEADS, 1), (128, 1, 1), 0,
-                        [q_t, r_t, rel_proj_t, sink_t, gate_t, *kv_args, direct, *sizes, scale],
+                        [q_t, r_t, proj_t, sink_t, gate_t, *kv_args, direct, *sizes, scale],
                         stream,
                     )
 
@@ -1235,6 +1277,8 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 torch.cuda.synchronize(device)
                 actual, baseline = (_bf16_tensor_to_np(x) for x in (out, direct))
                 label = f"{kernel}, T={m}, pos={max_pos}, stride={stride}, splits={splits}"
+                if cancellation_case is not None:
+                    label = f"{label}, {cancellation_case}"
                 np.testing.assert_allclose(
                     actual, ref, rtol=SWA_SPLIT_RTOL, atol=SWA_SPLIT_ATOL, equal_nan=False,
                     err_msg=label,
@@ -1251,6 +1295,8 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 if timed:
                     result["split_merge_us"] = round(_time_us(run_split_swa), 2)
                     result["unsplit_us"] = round(_time_us(run_direct_swa), 2)
+                if cancellation_case is not None:
+                    result["case"] = cancellation_case
                 results["swa_split"].append(result)
 
     return results

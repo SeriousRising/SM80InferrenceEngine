@@ -232,10 +232,12 @@ __device__ __forceinline__ void inkling_rel_attn_impl(
     // Total static shared memory:
     //   s_k: 8192 B, s_v: 8192 B, s_scores: 1536 B, s_p: 1280 B, s_r: 192 B,
     //   s_alpha/s_row_max/s_row_norm: 48 B -> 19,440 B (~19.0 KiB < 48 KiB).
+    //   Split-K SWA adds 1280 B for s_p_lo.
     __shared__ alignas(16) __nv_bfloat16 s_k[BN * D];
     __shared__ alignas(16) __nv_bfloat16 s_v[BN * D];
     __shared__ alignas(16) float s_scores[NUM_WARPS][GQA][BN];
     __shared__ alignas(16) __nv_bfloat16 s_p[16][P_STRIDE];
+    __shared__ alignas(16) __nv_bfloat16 s_p_lo[16][P_STRIDE];
     __shared__ alignas(16) float s_r[GQA][D_REL];
     __shared__ alignas(16) float s_alpha[4];
     __shared__ alignas(16) float s_row_max[4];
@@ -360,6 +362,9 @@ __device__ __forceinline__ void inkling_rel_attn_impl(
         // Zero unused padded rows of s_p[3..15][0..31] once before the loop.
         for (int pr = GQA + warp; pr < 16; pr += NUM_WARPS) {
             s_p[pr][lane] = __float2bfloat16_rn(0.0f);
+            if constexpr (IS_SWA && SPLIT_OUT) {
+                s_p_lo[pr][lane] = __float2bfloat16_rn(0.0f);
+            }
         }
 
         // Prologue: prefetch K[tile_start] and V[tile_start].
@@ -463,7 +468,11 @@ __device__ __forceinline__ void inkling_rel_attn_impl(
                 const float tile_sum = warp_reduce_sum(prob);
                 row_norm = row_norm * alpha + tile_sum;
                 row_max = next_max;
-                s_p[g][lane] = __float2bfloat16_rn(prob);
+                const __nv_bfloat16 p_hi = __float2bfloat16_rn(prob);
+                s_p[g][lane] = p_hi;
+                if constexpr (IS_SWA && SPLIT_OUT) {
+                    s_p_lo[g][lane] = __float2bfloat16_rn(prob - __bfloat162float(p_hi));
+                }
                 if (lane == 0) {
                     s_alpha[g] = alpha;
                 }
@@ -495,6 +504,13 @@ __device__ __forceinline__ void inkling_rel_attn_impl(
                     p_reg[0], p_reg[1], p_reg[2], p_reg[3],
                     smem_u32(&s_p[p_row][p_col])
                 );
+                uint32_t p_lo_reg[4];
+                if constexpr (IS_SWA && SPLIT_OUT) {
+                    ldmatrix_x4(
+                        p_lo_reg[0], p_lo_reg[1], p_lo_reg[2], p_lo_reg[3],
+                        smem_u32(&s_p_lo[p_row][p_col])
+                    );
+                }
 
                 const int v_row = k0 + (ld_mat & 1) * 8 + ld_row_in_mat;
                 #pragma unroll
@@ -507,6 +523,10 @@ __device__ __forceinline__ void inkling_rel_attn_impl(
                     ldmatrix_x4_trans(vb0_0, vb1_0, vb0_1, vb1_1, v_addr);
                     mma_m16n8k16_bf16(o_acc[nt_pair * 2 + 0], p_reg, vb0_0, vb1_0);
                     mma_m16n8k16_bf16(o_acc[nt_pair * 2 + 1], p_reg, vb0_1, vb1_1);
+                    if constexpr (IS_SWA && SPLIT_OUT) {
+                        mma_m16n8k16_bf16(o_acc[nt_pair * 2 + 0], p_lo_reg, vb0_0, vb1_0);
+                        mma_m16n8k16_bf16(o_acc[nt_pair * 2 + 1], p_lo_reg, vb0_1, vb1_1);
+                    }
                 }
             }
 
@@ -616,10 +636,12 @@ __device__ __forceinline__ void inkling_rel_attn_bm5_impl(
     //   s_k: 8192 B, s_v: 8192 B, s_scores: 7680 B, s_p: 1280 B, s_r: 960 B,
     //   s_alpha/s_row_max/s_row_norm: 192 B, s_q_pos/s_q_k_start/s_q_k_end: 96 B
     //   -> 26,592 B (~26.0 KiB < 32 KiB < 48 KiB), 0 B dynamic smem.
+    //   Split-K SWA adds 1280 B for s_p_lo.
     __shared__ alignas(16) __nv_bfloat16 s_k[BN * D];
     __shared__ alignas(16) __nv_bfloat16 s_v[BN * D];
     __shared__ alignas(16) float s_scores[NUM_WARPS][BM_ROWS][BN];
     __shared__ alignas(16) __nv_bfloat16 s_p[16][P_STRIDE];
+    __shared__ alignas(16) __nv_bfloat16 s_p_lo[16][P_STRIDE];
     __shared__ alignas(16) float s_r[BM_ROWS][D_REL];
     __shared__ alignas(16) float s_alpha[16];
     __shared__ alignas(16) float s_row_max[16];
@@ -817,6 +839,9 @@ __device__ __forceinline__ void inkling_rel_attn_bm5_impl(
         // Zero unused padded rows of s_p[active_rows..15][0..31] once before the loop.
         for (int pr = active_rows + warp; pr < 16; pr += NUM_WARPS) {
             s_p[pr][lane] = __float2bfloat16_rn(0.0f);
+            if constexpr (IS_SWA && SPLIT_OUT) {
+                s_p_lo[pr][lane] = __float2bfloat16_rn(0.0f);
+            }
         }
 
         // Prologue: prefetch K[tile_start] and V[tile_start].
@@ -937,7 +962,11 @@ __device__ __forceinline__ void inkling_rel_attn_bm5_impl(
                     const float tile_sum = warp_reduce_sum(prob);
                     row_norm[slot_w] = row_norm[slot_w] * alpha + tile_sum;
                     row_max[slot_w] = next_max;
-                    s_p[rg][lane] = __float2bfloat16_rn(prob);
+                    const __nv_bfloat16 p_hi = __float2bfloat16_rn(prob);
+                    s_p[rg][lane] = p_hi;
+                    if constexpr (IS_SWA && SPLIT_OUT) {
+                        s_p_lo[rg][lane] = __float2bfloat16_rn(prob - __bfloat162float(p_hi));
+                    }
                     if (lane == 0) {
                         s_alpha[rg] = alpha;
                     }
@@ -973,6 +1002,13 @@ __device__ __forceinline__ void inkling_rel_attn_bm5_impl(
                     p_reg[0], p_reg[1], p_reg[2], p_reg[3],
                     smem_u32(&s_p[p_row][p_col])
                 );
+                uint32_t p_lo_reg[4];
+                if constexpr (IS_SWA && SPLIT_OUT) {
+                    ldmatrix_x4(
+                        p_lo_reg[0], p_lo_reg[1], p_lo_reg[2], p_lo_reg[3],
+                        smem_u32(&s_p_lo[p_row][p_col])
+                    );
+                }
 
                 const int v_row = k0 + (ld_mat & 1) * 8 + ld_row_in_mat;
                 #pragma unroll
@@ -985,6 +1021,10 @@ __device__ __forceinline__ void inkling_rel_attn_bm5_impl(
                     ldmatrix_x4_trans(vb0_0, vb1_0, vb0_1, vb1_1, v_addr);
                     mma_m16n8k16_bf16(o_acc[nt_pair * 2 + 0], p_reg, vb0_0, vb1_0);
                     mma_m16n8k16_bf16(o_acc[nt_pair * 2 + 1], p_reg, vb0_1, vb1_1);
+                    if constexpr (IS_SWA && SPLIT_OUT) {
+                        mma_m16n8k16_bf16(o_acc[nt_pair * 2 + 0], p_lo_reg, vb0_0, vb1_0);
+                        mma_m16n8k16_bf16(o_acc[nt_pair * 2 + 1], p_lo_reg, vb0_1, vb1_1);
+                    }
                 }
             }
 
