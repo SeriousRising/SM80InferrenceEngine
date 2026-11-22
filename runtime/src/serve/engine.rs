@@ -110,6 +110,28 @@ pub struct EngineConfig {
     /// with 2-thread async speculative prefetching and parallel prefill `madvise`
     /// on rank 0 (default off).
     pub fast_ple_stage: bool,
+    /// `--inkling-full-graphs` (Unit IK3): expand `Inkling2Executor` CUDA graph buckets
+    /// from `[1, 4, 8]` to `1..=64` with 64-entry FIFO eviction (default off).
+    pub inkling_full_graphs: bool,
+    /// `--inkling-marlin-l1` (Unit IK3): request exact shared memory (~29 KB) instead of
+    /// `max_per_cta` on stock NVFP4 Marlin MoE to reclaim SM80 L1 cache (default off).
+    pub inkling_marlin_l1: bool,
+    /// `--inkling-fused-proj` (Unit IK3): fuse attention `wq_r_sink_gate`, non-core SWA `wkv`,
+    /// controller `[forget; gain]`, and `static_sconv4` residual epilogues with `0 B` extra
+    /// weight/scratch VRAM (default off).
+    pub inkling_fused_proj: bool,
+    /// `--inkling-prefill-bm5` (Units IK2/IK3): dispatch SM80 `BM_Q=5` (`15/16` MMA rows)
+    /// query-tiled FlashAttention-2 SWA & Global prefill kernels (default off).
+    pub inkling_prefill_bm5: bool,
+    /// `--inkling-prefill-last-logits` (Unit IK3): run `unembed + lm_topk_softcap` only on
+    /// sequence-final prefill rows instead of all `M=256` chunk rows (default off).
+    pub inkling_prefill_last_logits: bool,
+    /// `--dspark-cuda-graph` (Unit IK1): capture/replay CUDA graphs for `DSparkDrafter`'s
+    /// 3-layer block-8 backbone + `unembed_eff` base GEMM (default off).
+    pub dspark_cuda_graph: bool,
+    /// `--dspark-fold-cache DIR` (Unit IK1): SHA-256-verified disk cache directory for
+    /// FP64-folded `MarkovHead` weights (`<0.2 s` warm startup; default off).
+    pub dspark_fold_cache: Option<PathBuf>,
     gemm: String,
     cublaslt: Option<PathBuf>,
 }
@@ -156,6 +178,13 @@ impl Default for EngineConfig {
             adaptive_mtp_threshold: None,
             adaptive_mtp_min_drafts: None,
             fast_ple_stage: false,
+            inkling_full_graphs: false,
+            inkling_marlin_l1: false,
+            inkling_fused_proj: false,
+            inkling_prefill_bm5: false,
+            inkling_prefill_last_logits: false,
+            dspark_cuda_graph: false,
+            dspark_fold_cache: None,
             gemm: "triton".to_owned(),
             cublaslt: None,
         }
@@ -166,6 +195,13 @@ pub const ENGINE_USAGE: &str = "\
  --rank0-package FILE.qep --rank1-package FILE.qep --kernels DIR --qsa-kernels DIR --checkpoint-dir DIR\n\
  --package FILE.qep [--dspark-package FILE.qep --dspark-drafts K]  single-GPU Inkling-2 target (inkling2_loop) + optional DSpark drafter (K in 0..=7)\n\
  --inkling-moe-kernels DIR --inkling-attn-kernels DIR --inkling-ops-kernels DIR  Inkling-2 SM80 CUDA kernel packs (default to siblings under --kernels)\n\
+ --inkling-full-graphs        opt-in Inkling-2 CUDA graph buckets 1..=64 with 64-entry FIFO eviction (requires --cuda-graph; default off)\n\
+ --inkling-marlin-l1          opt-in exact ~29 KB shared-memory request on stock NVFP4 Marlin MoE to reclaim SM80 L1 cache (default off)\n\
+ --inkling-fused-proj         opt-in zero-VRAM fused Inkling-2 attention/MessageGate projections & static_sconv4 epilogues (default off)\n\
+ --inkling-prefill-bm5        opt-in SM80 BM_Q=5 query-tiled FlashAttention-2 Inkling-2 prefill kernels (default off)\n\
+ --inkling-prefill-last-logits  opt-in sequence-final-only unembed + lm_topk during Inkling-2 prefill (default off)\n\
+ --dspark-cuda-graph          opt-in CUDA graph capture/replay for DSpark 3-layer draft backbone (default off)\n\
+ --dspark-fold-cache DIR      SHA-256-verified disk cache directory for FP64-folded DSpark MarkovHead weights (default off)\n\
  --device0 N --device1 N       CUDA ordinals (defaults 0 and 1)\n\
  --eos-id N                   the only end token (default: the checkpoint's eos ids and <|im_start|>)\n\
  --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
@@ -242,12 +278,19 @@ impl EngineConfig {
             "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
             "--cublaslt-autotune-startup" => self.options.cublaslt_autotune_startup = true,
             "--adaptive-mtp" => self.adaptive_mtp = true,
+            "--inkling-full-graphs" => self.inkling_full_graphs = true,
+            "--inkling-marlin-l1" => self.inkling_marlin_l1 = true,
+            "--inkling-fused-proj" => self.inkling_fused_proj = true,
+            "--inkling-prefill-bm5" => self.inkling_prefill_bm5 = true,
+            "--inkling-prefill-last-logits" => self.inkling_prefill_last_logits = true,
+            "--dspark-cuda-graph" => self.dspark_cuda_graph = true,
             "--rank0-package"
             | "--rank1-package"
             | "--mtp-package"
             | "--package"
             | "--dspark-package"
             | "--dspark-drafts"
+            | "--dspark-fold-cache"
             | "--inkling-moe-kernels"
             | "--inkling-attn-kernels"
             | "--inkling-ops-kernels"
@@ -326,6 +369,7 @@ impl EngineConfig {
                         })?,
                 )
             }
+            "--dspark-fold-cache" => self.dspark_fold_cache = Some(PathBuf::from(value)),
             "--inkling-moe-kernels" => self.inkling_moe_kernels = Some(PathBuf::from(value)),
             "--inkling-attn-kernels" => self.inkling_attn_kernels = Some(PathBuf::from(value)),
             "--inkling-ops-kernels" => self.inkling_ops_kernels = Some(PathBuf::from(value)),
@@ -582,16 +626,10 @@ impl EngineConfig {
                 "--marlin-kernels requires --moe-backend marlin or marlin-hybrid".to_owned(),
             );
         }
-        if !inkling2
-            && !self.options.marlin_moe_fast
-            && self.options.marlin_moe_fast_kernels.is_some()
-        {
+        if !self.options.marlin_moe_fast && self.options.marlin_moe_fast_kernels.is_some() {
             return Err("--marlin-moe-fast-kernels requires --marlin-moe-fast".to_owned());
         }
-        if !inkling2
-            && !self.options.marlin_moe_fast
-            && self.options.marlin_moe_fast_config.is_some()
-        {
+        if !self.options.marlin_moe_fast && self.options.marlin_moe_fast_config.is_some() {
             return Err("--marlin-moe-fast-config requires --marlin-moe-fast".to_owned());
         }
         if !inkling2
@@ -600,6 +638,28 @@ impl EngineConfig {
         {
             return Err(
                 "--marlin-moe-fast requires --moe-backend marlin or marlin-hybrid".to_owned(),
+            );
+        }
+        if self.inkling_full_graphs && !self.options.cuda_graph {
+            return Err("--inkling-full-graphs requires --cuda-graph".to_owned());
+        }
+        if self.dspark_cuda_graph && self.options.kernel_timing {
+            return Err(
+                "--dspark-cuda-graph needs graph steps; drop --kernel-timing or --dspark-cuda-graph"
+                    .to_owned(),
+            );
+        }
+        let has_inkling_opt_flag = self.inkling_full_graphs
+            || self.inkling_marlin_l1
+            || self.inkling_fused_proj
+            || self.inkling_prefill_bm5
+            || self.inkling_prefill_last_logits
+            || self.dspark_cuda_graph
+            || self.dspark_fold_cache.is_some();
+        if !inkling2 && self.rank0_package.is_some() && has_inkling_opt_flag {
+            return Err(
+                "--inkling-* and --dspark-* flags require an Inkling-2 package (--package)"
+                    .to_owned(),
             );
         }
         if self.prefill_chunk > MAX_STEP_TOKENS {
@@ -699,6 +759,12 @@ impl EngineConfig {
         if inkling2 && self.draft_vocab_file.is_some() && drafts == 0 {
             return Err("--draft-vocab requires --dspark-drafts 1..=7 (or --mtp)".to_owned());
         }
+        if inkling2 && self.dspark_cuda_graph && drafts == 0 {
+            return Err("--dspark-cuda-graph requires --dspark-drafts 1..=7 (or --mtp)".to_owned());
+        }
+        if inkling2 && self.dspark_fold_cache.is_some() && drafts == 0 {
+            return Err("--dspark-fold-cache requires --dspark-drafts 1..=7 (or --mtp)".to_owned());
+        }
         if !self.options.fast_draft_sampling && self.options.topk_cuda_kernels.is_some() {
             return Err("--topk-cuda-kernels requires --fast-draft-sampling".to_owned());
         }
@@ -796,11 +862,21 @@ impl EngineConfig {
         if let Some(marlin) = &self.options.marlin_kernels {
             dirs.marlin_moe = marlin.clone();
         }
-        if let Some(fast) = &self.options.marlin_moe_fast_kernels {
-            dirs.marlin_moe_fast = Some(fast.clone());
-        }
-        if let Some(cfg) = &self.options.marlin_moe_fast_config {
-            dirs.marlin_moe_fast_config = Some(cfg.clone());
+        if self.options.marlin_moe_fast {
+            if let Some(fast) = &self.options.marlin_moe_fast_kernels {
+                dirs.marlin_moe_fast = Some(fast.clone());
+            } else if dirs.marlin_moe_fast.is_none() {
+                dirs.marlin_moe_fast = dirs
+                    .marlin_moe
+                    .parent()
+                    .map(|parent| parent.join("marlin_moe_fast"));
+            }
+            if let Some(cfg) = &self.options.marlin_moe_fast_config {
+                dirs.marlin_moe_fast_config = Some(cfg.clone());
+            }
+        } else {
+            dirs.marlin_moe_fast = None;
+            dirs.marlin_moe_fast_config = None;
         }
         if let Some(moe) = &self.inkling_moe_kernels {
             dirs.inkling_moe_cuda = moe.clone();

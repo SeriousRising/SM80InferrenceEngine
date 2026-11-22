@@ -27,8 +27,8 @@ use sm80_runtime::serve::tool_calls::HeaderIds;
 use sm80_runtime::serve::{
     BatchedScheduler, DpRouter, FakeBatchBackend, Inkling2Engine, MODEL_CARD_NON_THINKING,
     MODEL_CARD_THINKING, PersistentTokenizer, ServeConfig, Server, WorkerHandle,
-    load_inkling2_engine, native_inkling2_batched_engine, spawn_worker,
-    spawn_worker_batched_with_fast_ipc,
+    load_inkling2_engine_shared, native_inkling2_batched_engine, prepare_inkling2_shared_startup,
+    spawn_worker, spawn_worker_batched_with_fast_ipc,
 };
 
 struct Arguments {
@@ -599,12 +599,18 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let max_batch = arguments.max_batch;
         let slots = arguments.engine.slots();
         let fast_ipc = arguments.serve.fast_tokenizer_ipc;
+        let defer_drop = dp > 1;
+        let shared_startup = Arc::new(prepare_inkling2_shared_startup(
+            &arguments.engine,
+            defer_drop,
+        )?);
         let results: Vec<Result<WorkerHandle, String>> = std::thread::scope(|scope| {
             let joins: Vec<_> = devices
                 .into_iter()
                 .enumerate()
                 .map(|(replica_idx, device)| {
                     let config = arguments.engine.clone();
+                    let shared = Arc::clone(&shared_startup);
                     let eos = eos.clone();
                     scope.spawn(move || {
                         if batched {
@@ -613,11 +619,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 let tok_cmd_detok = tok_cmd.clone();
                                 let (loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
                                     || {
-                                        load_inkling2_engine(
+                                        load_inkling2_engine_shared(
                                             &config,
+                                            &shared,
                                             device,
                                             slots,
                                             replica_idx == 0,
+                                            defer_drop,
                                         )
                                         .map_err(|error| describe(&*error))
                                     },
@@ -661,8 +669,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 let tok_cmd_detok = tok_cmd.clone();
                                 let (loaded, tokenizer, detok_tokenizer) = load_parallel_startup(
                                     || {
-                                        load_inkling2_engine(&config, device, 1, replica_idx == 0)
-                                            .map_err(|error| describe(&*error))
+                                        load_inkling2_engine_shared(
+                                            &config,
+                                            &shared,
+                                            device,
+                                            1,
+                                            replica_idx == 0,
+                                            defer_drop,
+                                        )
+                                        .map_err(|error| describe(&*error))
                                     },
                                     move || PersistentTokenizer::new(tok_cmd),
                                     move || PersistentTokenizer::new(tok_cmd_detok),
@@ -688,6 +703,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 })
                 .collect()
         });
+        shared_startup.drop_device_only_page_cache();
+        drop(shared_startup);
         let mut handles = Vec::with_capacity(dp);
         for res in results {
             handles.push(res.map_err(Box::<dyn Error>::from)?);
@@ -1766,5 +1783,142 @@ mod tests {
         assert_eq!(auto_ink.engine.effective_dspark_drafts(), 0);
         assert_eq!(auto_ink.dp, 2);
         let _ = std::fs::remove_dir_all(&tmp);
+
+        // Unit IK4 hill-climb levers: all default OFF on baseline `ctl`.
+        let ctl = parse(&[
+            "--package",
+            "inkling2_target.qep",
+            "--dspark-package",
+            "dspark.qep",
+            "--dspark-drafts",
+            "3",
+            "--kernels",
+            "kernels_root",
+            "--cuda-graph",
+            "--dp",
+            "2",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(!ctl.engine.inkling_full_graphs);
+        assert!(!ctl.engine.inkling_marlin_l1);
+        assert!(!ctl.engine.inkling_fused_proj);
+        assert!(!ctl.engine.inkling_prefill_bm5);
+        assert!(!ctl.engine.inkling_prefill_last_logits);
+        assert!(!ctl.engine.dspark_cuda_graph);
+        assert!(ctl.engine.dspark_fold_cache.is_none());
+        assert!(
+            ctl.engine
+                .inkling2_kernel_dirs()
+                .unwrap()
+                .marlin_moe_fast
+                .is_none()
+        );
+
+        // All Unit IK4 levers enabled cleanly together.
+        let cand = parse(&[
+            "--package",
+            "inkling2_target.qep",
+            "--dspark-package",
+            "dspark.qep",
+            "--dspark-drafts",
+            "3",
+            "--marlin-kernels",
+            "/tmp/kroot/marlin_moe-final",
+            "--inkling-moe-kernels",
+            "/tmp/kroot/inkling_moe_cuda",
+            "--inkling-attn-kernels",
+            "/tmp/kroot/inkling_attn_cuda",
+            "--inkling-ops-kernels",
+            "/tmp/kroot/inkling_ops_cuda",
+            "--marlin-moe-fast",
+            "--cuda-graph",
+            "--inkling-full-graphs",
+            "--inkling-marlin-l1",
+            "--inkling-fused-proj",
+            "--inkling-prefill-bm5",
+            "--inkling-prefill-last-logits",
+            "--dspark-cuda-graph",
+            "--dspark-fold-cache",
+            "/tmp/fold-cache",
+            "--dp",
+            "2",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(cand.engine.inkling_full_graphs);
+        assert!(cand.engine.inkling_marlin_l1);
+        assert!(cand.engine.inkling_fused_proj);
+        assert!(cand.engine.inkling_prefill_bm5);
+        assert!(cand.engine.inkling_prefill_last_logits);
+        assert!(cand.engine.dspark_cuda_graph);
+        assert_eq!(
+            cand.engine.dspark_fold_cache.as_deref(),
+            Some(std::path::Path::new("/tmp/fold-cache"))
+        );
+        assert_eq!(
+            cand.engine
+                .inkling2_kernel_dirs()
+                .unwrap()
+                .marlin_moe_fast
+                .as_deref(),
+            Some(std::path::Path::new("/tmp/kroot/marlin_moe_fast"))
+        );
+
+        // Guardrails against silent no-op flags.
+        assert!(
+            parse(&[
+                "--package",
+                "inkling2_target.qep",
+                "--kernels",
+                "kernels_root",
+                "--inkling-full-graphs",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--package",
+                "inkling2_target.qep",
+                "--kernels",
+                "kernels_root",
+                "--dspark-cuda-graph",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--package",
+                "inkling2_target.qep",
+                "--kernels",
+                "kernels_root",
+                "--dspark-fold-cache",
+                "/tmp/fc",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--package",
+                "inkling2_target.qep",
+                "--kernels",
+                "kernels_root",
+                "--marlin-moe-fast-kernels",
+                "/tmp/fast",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--rank0-package",
+                "r0.qep",
+                "--rank1-package",
+                "r1.qep",
+                "--kernels",
+                "kernels_root",
+                "--inkling-marlin-l1",
+            ])
+            .is_err()
+        );
     }
 }

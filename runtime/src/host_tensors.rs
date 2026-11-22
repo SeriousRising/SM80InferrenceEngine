@@ -691,6 +691,27 @@ impl HostTensors {
             (descriptor, ranges)
         })
     }
+
+    /// Best-effort whole-file page-cache release (`POSIX_FADV_DONTNEED`, `len = 0`) across
+    /// every backing checkpoint file that holds NO host tensors (`!host_file_flags[index]`).
+    ///
+    /// Used after concurrent `DP=2` GPU uploads finish so Replica 0 does not evict `19 GB`
+    /// of safetensors pages while Replica 1 is still reading them, while still reclaiming
+    /// all device-only pages before serving traffic.
+    pub fn drop_all_device_only_page_cache(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            for (index, file) in self.files.iter().enumerate() {
+                if !self.host_file_flags[index] {
+                    // SAFETY: advisory kernel hint on a live open file descriptor (`len = 0`
+                    // advises through EOF); never mutates file contents or mappings.
+                    unsafe {
+                        let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -27,8 +27,9 @@ pub use http::{
     spawn_worker_batched_with_fast_ipc,
 };
 pub use inkling2_engine::{
-    Inkling2BatchBackend, Inkling2Engine, LoadedInkling2, load_inkling2_engine,
-    native_inkling2_batched_engine,
+    Inkling2BatchBackend, Inkling2Engine, LoadedInkling2, SharedInkling2Startup,
+    load_inkling2_engine, load_inkling2_engine_shared, native_inkling2_batched_engine,
+    prepare_inkling2_shared_startup,
 };
 pub use openai::{MODEL_CARD_NON_THINKING, MODEL_CARD_THINKING, SamplingPolicy};
 pub use thinking::ReplyFormat;

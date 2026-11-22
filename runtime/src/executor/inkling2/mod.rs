@@ -105,7 +105,10 @@ pub const MAX_STEP_TOKENS_LIMIT: usize = 256;
 pub const MESSAGE_GATE_FUSED_MAX_M: usize = 0;
 
 const CUBLAS_WORKSPACE_BYTES: usize = 32 << 20;
+#[cfg(test)]
 const UPLOAD_CHUNK_BYTES: usize = 4 << 20;
+#[cfg(not(test))]
+const UPLOAD_CHUNK_BYTES: usize = 32 << 20;
 const MAX_GRAPH_BUCKETS: usize = 64;
 const GRAPH_CAPTURE_FREE_FLOOR: usize = 1 << 30;
 const GRAPH_M_BUCKETS: [usize; 3] = [1, 4, 8];
@@ -167,6 +170,10 @@ pub struct Inkling2ExecutorOptions {
     pub cublaslt_library: Option<PathBuf>,
     pub host_dir: Option<PathBuf>,
     pub host_tensors: Option<Arc<HostTensors>>,
+    /// When `true` (e.g. concurrent `DP=2` startup), suppresses per-range `POSIX_FADV_DONTNEED`
+    /// during weight loading so Replica 0 does not evict shared checkpoint pages before
+    /// Replica 1 reads them; the caller drops device-only page cache once all replicas finish.
+    pub defer_page_cache_drop: bool,
     #[cfg(test)]
     pub use_mock_blas: bool,
 }
@@ -189,6 +196,7 @@ impl Default for Inkling2ExecutorOptions {
             cublaslt_library: None,
             host_dir: None,
             host_tensors: None,
+            defer_page_cache_drop: false,
             #[cfg(test)]
             use_mock_blas: false,
         }
@@ -900,6 +908,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             package,
             host_tensors.as_ref(),
             fused_projections_active,
+            options.defer_page_cache_drop,
         )?;
         let pools = allocate_state_pools(ctx, &stream, &options)?;
 
@@ -3634,6 +3643,7 @@ fn verify_and_read_range(
     tensor_name: &str,
     range: &crate::execution_package::DeviceRangeDescriptor,
     source: &DeviceRangeSource<'_>,
+    defer_page_cache_drop: bool,
 ) -> Result<Vec<u8>, ExecutorError> {
     let mut buf = vec![0_u8; source.byte_length];
     source
@@ -3648,7 +3658,9 @@ fn verify_and_read_range(
             tensor_name.to_owned(),
         )));
     }
-    drop_device_range_page_cache(source);
+    if !defer_page_cache_drop {
+        drop_device_range_page_cache(source);
+    }
     Ok(buf)
 }
 
@@ -3700,6 +3712,7 @@ struct TensorLoader<'a, 'ctx> {
     stream: &'a Stream<'ctx>,
     package: &'a ValidatedPackage<'a>,
     host_tensors: Option<&'a Arc<HostTensors>>,
+    defer_page_cache_drop: bool,
     uploader: ChunkUploader<'ctx>,
 }
 
@@ -3784,7 +3797,7 @@ impl<'a, 'ctx> TensorLoader<'a, 'ctx> {
             let width = std::mem::size_of::<T>();
             let mut elem_cursor = dst_elem_offset;
             for (range, source) in desc.ranges.iter().zip(&sources) {
-                let bytes = verify_and_read_range(name, range, source)?;
+                let bytes = verify_and_read_range(name, range, source, self.defer_page_cache_drop)?;
                 self.uploader
                     .upload_bytes_into(self.stream, &bytes, dst, elem_cursor)?;
                 elem_cursor += bytes.len() / width;
@@ -3809,6 +3822,7 @@ impl<'a, 'ctx> TensorLoader<'a, 'ctx> {
             self.host_tensors.map(Arc::as_ref),
             name,
             expected_shape,
+            self.defer_page_cache_drop,
         )
     }
 
@@ -3843,7 +3857,12 @@ impl<'a, 'ctx> TensorLoader<'a, 'ctx> {
             )?;
             let mut out = Vec::with_capacity(expected_elems * 4);
             for (range, source) in desc.ranges.iter().zip(&sources) {
-                out.extend_from_slice(&verify_and_read_range(name, range, source)?);
+                out.extend_from_slice(&verify_and_read_range(
+                    name,
+                    range,
+                    source,
+                    self.defer_page_cache_drop,
+                )?);
             }
             out.resize(out.len() + desc.zero_tail_bytes as usize, 0);
             out
@@ -3891,7 +3910,7 @@ impl<'a, 'ctx> TensorLoader<'a, 'ctx> {
             )?;
             // Hash-verify every backing checkpoint range before trusting `embed.weight`.
             for (range, source) in desc.ranges.iter().zip(&sources) {
-                let _ = verify_and_read_range(NAME, range, source)?;
+                let _ = verify_and_read_range(NAME, range, source, self.defer_page_cache_drop)?;
             }
             return Ok(EmbedSource::DeviceRanges {
                 host_tensors: Arc::clone(host),
@@ -3902,6 +3921,7 @@ impl<'a, 'ctx> TensorLoader<'a, 'ctx> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_and_preprocess_weights<'ctx>(
     ctx: &'ctx Context,
     stream: &Stream<'ctx>,
@@ -3910,12 +3930,14 @@ fn load_and_preprocess_weights<'ctx>(
     package: &ValidatedPackage<'_>,
     host_tensors: Option<&Arc<HostTensors>>,
     fused_projections: bool,
+    defer_page_cache_drop: bool,
 ) -> Result<ModelWeights<'ctx>, ExecutorError> {
     let mut loader = TensorLoader {
         ctx,
         stream,
         package,
         host_tensors,
+        defer_page_cache_drop,
         uploader: ChunkUploader::new(ctx)?,
     };
 
@@ -4372,6 +4394,7 @@ fn read_host_bf16_tensor(
     host_tensors: Option<&HostTensors>,
     name: &str,
     expected_shape: &[u64],
+    defer_page_cache_drop: bool,
 ) -> Result<Vec<u16>, ExecutorError> {
     let expected_elems: usize = expected_shape
         .iter()
@@ -4403,7 +4426,12 @@ fn read_host_bf16_tensor(
         )?;
         let mut out = Vec::with_capacity(expected_elems * 2);
         for (range, source) in desc.ranges.iter().zip(&sources) {
-            out.extend_from_slice(&verify_and_read_range(name, range, source)?);
+            out.extend_from_slice(&verify_and_read_range(
+                name,
+                range,
+                source,
+                defer_page_cache_drop,
+            )?);
         }
         out.resize(out.len() + desc.zero_tail_bytes as usize, 0);
         out
@@ -4432,11 +4460,22 @@ pub fn read_unembed_host_bf16(
     package: &ValidatedPackage<'_>,
     host_tensors: Option<&HostTensors>,
 ) -> Result<Vec<u16>, ExecutorError> {
+    read_unembed_host_bf16_with_drop(package, host_tensors, false)
+}
+
+/// Same as [`read_unembed_host_bf16`], optionally keeping `unembed.weight` in OS page cache
+/// while concurrent `DP=2` GPU loaders upload it to device.
+pub fn read_unembed_host_bf16_with_drop(
+    package: &ValidatedPackage<'_>,
+    host_tensors: Option<&HostTensors>,
+    defer_page_cache_drop: bool,
+) -> Result<Vec<u16>, ExecutorError> {
     read_host_bf16_tensor(
         package,
         host_tensors,
         "model.llm.unembed.weight",
         &[VOCAB_SIZE as u64, HIDDEN_SIZE as u64],
+        defer_page_cache_drop,
     )
 }
 

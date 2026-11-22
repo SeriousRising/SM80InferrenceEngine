@@ -1491,5 +1491,38 @@ mod tests {
         .unwrap()
         .to_string();
         assert!(err.contains("--mtp must be in 1..=4"), "{err}");
+
+        // Unit IK4 hill-climb flags parse cleanly in sm80-generate too.
+        let ink_fast = parse(&[
+            "--package",
+            "inkling2_target.qep",
+            "--kernels",
+            "kernels_root",
+            "--dspark-package",
+            "dspark.qep",
+            "--dspark-drafts",
+            "3",
+            "--cuda-graph",
+            "--inkling-full-graphs",
+            "--inkling-marlin-l1",
+            "--inkling-fused-proj",
+            "--inkling-prefill-bm5",
+            "--inkling-prefill-last-logits",
+            "--dspark-cuda-graph",
+            "--dspark-fold-cache",
+            "/tmp/fold-cache",
+            "--prompt-ids",
+            "1,2",
+            "--output",
+            "out.json",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(ink_fast.engine.inkling_full_graphs);
+        assert!(ink_fast.engine.inkling_marlin_l1);
+        assert!(ink_fast.engine.inkling_fused_proj);
+        assert!(ink_fast.engine.inkling_prefill_bm5);
+        assert!(ink_fast.engine.inkling_prefill_last_logits);
+        assert!(ink_fast.engine.dspark_cuda_graph);
     }
 }

@@ -20,12 +20,15 @@ use crate::cuda::{Context, CublasLtTuning, DeviceBuffer};
 use crate::execution_package::{ExecutionPackage, ExecutionShape};
 use crate::executor::dspark::{
     DSPARK_MAX_DRAFTS, DSPARK_NUM_TAPS, DSparkDraftRequest, DSparkDrafter, DSparkKernelDirs,
-    DSparkOptions, DSparkUnembed, verify_dspark_greedy, verify_dspark_sampled,
+    DSparkModelDims, DSparkOptions, DSparkUnembed, FoldedMarkovHead,
+    load_or_compute_folded_markov_head, verify_dspark_greedy, verify_dspark_sampled,
 };
+#[cfg(test)]
+use crate::executor::inkling2::read_unembed_host_bf16;
 use crate::executor::inkling2::{
     self, DEFAULT_MAX_STEP_TOKENS, HIDDEN_SIZE, Inkling2Executor, Inkling2ExecutorOptions,
     Inkling2Request, Inkling2StepRequest, MAX_STEP_TOKENS_LIMIT, TOPK_CANDIDATES, VOCAB_SIZE,
-    read_unembed_host_bf16,
+    read_unembed_host_bf16_with_drop,
 };
 use crate::executor::mtp::{AdaptiveMtpConfig, ForcedRows, forced_accept, forced_rows_of};
 use crate::executor::sample::{Proposal, Sampling, SlotSampler};
@@ -59,19 +62,46 @@ pub struct LoadedInkling2 {
     pub device: i32,
 }
 
-/// Loads a single-GPU `inkling2_loop` target executor and optional `inkling2_dspark` drafter
-/// onto `device`. Reuses `executor.unembed_device().share()` zero-copy for full-vocab DSpark
-/// (saving 883 MiB VRAM per GPU) and drops the host `unembed` buffer immediately after load.
-pub fn load_inkling2_engine(
+/// Host-side resources opened, SHA-256-verified, and FP64-folded ONCE before launching
+/// one or more `Inkling2Executor` + `DSparkDrafter` GPU replicas (`--dp 1` or `--dp 2`).
+pub struct SharedInkling2Startup {
+    mapped_target: MappedFile,
+    target_host_tensors: Option<Arc<HostTensors>>,
+    draft_vocab: Option<Arc<DraftVocab>>,
+    draft_count: usize,
+    mapped_dspark: Option<MappedFile>,
+    dspark_host_tensors: Option<Arc<HostTensors>>,
+    precomputed_fold: Option<Arc<FoldedMarkovHead>>,
+    /// Kept non-empty only when `draft_vocab.is_some()` so each replica can gather its
+    /// pruned `unembed_eff` rows; immediately empty (`0 B`) when `draft_vocab.is_none()`
+    /// because replicas share `executor.unembed_device()` zero-copy on GPU.
+    unembed_host_for_pruned: Vec<u16>,
+}
+
+impl SharedInkling2Startup {
+    /// Releases OS page cache (`POSIX_FADV_DONTNEED`) across all device-only safetensors
+    /// files once every replica has finished uploading weights to GPU.
+    pub fn drop_device_only_page_cache(&self) {
+        if let Some(host) = &self.target_host_tensors {
+            host.drop_all_device_only_page_cache();
+        }
+        if let Some(host) = &self.dspark_host_tensors {
+            host.drop_all_device_only_page_cache();
+        }
+    }
+}
+
+/// Opens and SHA-256-verifies package headers, `HostTensors`, optional pruned `DraftVocab`,
+/// and (when `draft_count > 0`) computes or loads the parallel/disk-cached FP64 `MarkovHead`
+/// fold ONCE so `sm80-serve --dp 2` never duplicates CPU folding or `HostTensors` hashing.
+pub fn prepare_inkling2_shared_startup(
     config: &EngineConfig,
-    device: i32,
-    max_slots: usize,
-    save_cublaslt_tuning: bool,
-) -> Result<LoadedInkling2, Box<dyn Error>> {
+    defer_page_cache_drop: bool,
+) -> Result<SharedInkling2Startup, Box<dyn Error>> {
     let target_path = config
         .inkling2_target_package()
         .ok_or("Inkling-2 target package (--package or --rank0-package) is required")?;
-    let kernel_dirs = config
+    let _ = config
         .inkling2_kernel_dirs()
         .map_err(Box::<dyn Error>::from)?;
     let draft_count = config.effective_dspark_drafts();
@@ -93,6 +123,73 @@ pub fn load_inkling2_engine(
         }
         None => None,
     };
+
+    let mapped_target = MappedFile::open(target_path)?;
+    let validated_target = ExecutionPackage::parse(mapped_target.bytes())?.validate()?;
+    let target_host_tensors = open_package_host_tensors(
+        validated_target.manifest(),
+        config.options.host_dir.as_deref(),
+    )?;
+
+    let (mapped_dspark, dspark_host_tensors, precomputed_fold, unembed_host_for_pruned) =
+        if draft_count > 0 {
+            let dspark_pkg_path = dspark_path.expect("checked above");
+            let mapped = MappedFile::open(dspark_pkg_path)?;
+            let validated_dspark = ExecutionPackage::parse(mapped.bytes())?.validate()?;
+            let dspark_host = open_package_host_tensors(
+                validated_dspark.manifest(),
+                config.options.host_dir.as_deref(),
+            )?;
+            let unembed_host = read_unembed_host_bf16_with_drop(
+                &validated_target,
+                target_host_tensors.as_deref(),
+                defer_page_cache_drop,
+            )?;
+            let fold = load_or_compute_folded_markov_head(
+                &validated_dspark,
+                dspark_host.as_deref(),
+                &unembed_host,
+                &DSparkModelDims::INKLING2_MINI,
+                draft_vocab.as_deref(),
+                config.dspark_fold_cache.as_deref(),
+            )?;
+            let keep_unembed = if draft_vocab.is_some() {
+                unembed_host
+            } else {
+                drop(unembed_host);
+                Vec::new()
+            };
+            (Some(mapped), dspark_host, Some(fold), keep_unembed)
+        } else {
+            (None, None, None, Vec::new())
+        };
+
+    Ok(SharedInkling2Startup {
+        mapped_target,
+        target_host_tensors,
+        draft_vocab,
+        draft_count,
+        mapped_dspark,
+        dspark_host_tensors,
+        precomputed_fold,
+        unembed_host_for_pruned,
+    })
+}
+
+/// Loads one GPU replica using pre-validated [`SharedInkling2Startup`] resources.
+pub fn load_inkling2_engine_shared(
+    config: &EngineConfig,
+    shared: &SharedInkling2Startup,
+    device: i32,
+    max_slots: usize,
+    save_cublaslt_tuning: bool,
+    defer_page_cache_drop: bool,
+) -> Result<LoadedInkling2, Box<dyn Error>> {
+    let kernel_dirs = config
+        .inkling2_kernel_dirs()
+        .map_err(Box::<dyn Error>::from)?;
+    let draft_count = shared.draft_count;
+    let draft_vocab = shared.draft_vocab.clone();
 
     let context: &'static Context = Box::leak(Box::new(Context::new(device)?));
     let info = context.device_info();
@@ -125,24 +222,24 @@ pub fn load_inkling2_engine(
         None => None,
     };
 
-    let mapped_target = MappedFile::open(target_path)?;
-    let validated_target = ExecutionPackage::parse(mapped_target.bytes())?.validate()?;
-    let target_host_tensors = open_package_host_tensors(
-        validated_target.manifest(),
-        config.options.host_dir.as_deref(),
-    )?;
-
+    let validated_target = ExecutionPackage::parse(shared.mapped_target.bytes())?.validate()?;
     let exec_options = Inkling2ExecutorOptions {
         max_slots,
         max_context,
         max_step_tokens,
         cuda_graph: config.options.cuda_graph,
+        full_graph_buckets: config.inkling_full_graphs,
+        nvfp4_exact_smem: config.inkling_marlin_l1,
+        fused_projections: config.inkling_fused_proj,
+        prefill_last_row_logits: config.inkling_prefill_last_logits,
+        prefill_bm5_attn: config.inkling_prefill_bm5,
         cublaslt_autotune_startup: config.options.cublaslt_autotune_startup,
         cublaslt_tuning,
         capture_dspark_taps: draft_count > 0,
         cublaslt_library: config.cublaslt_library().map(Path::to_path_buf),
         host_dir: config.options.host_dir.clone(),
-        host_tensors: target_host_tensors.clone(),
+        host_tensors: shared.target_host_tensors.clone(),
+        defer_page_cache_drop,
         ..Inkling2ExecutorOptions::default()
     };
 
@@ -164,18 +261,11 @@ pub fn load_inkling2_engine(
     }
 
     let drafter = if draft_count > 0 {
-        let dspark_pkg_path = dspark_path.expect("checked above");
-        let mapped_dspark = MappedFile::open(dspark_pkg_path)?;
+        let mapped_dspark = shared
+            .mapped_dspark
+            .as_ref()
+            .expect("mapped_dspark prepared when draft_count > 0");
         let validated_dspark = ExecutionPackage::parse(mapped_dspark.bytes())?.validate()?;
-        let dspark_host_tensors = open_package_host_tensors(
-            validated_dspark.manifest(),
-            config.options.host_dir.as_deref(),
-        )?;
-
-        // Read host unembed BF16 once for exact FP64 MarkovHead folding, share target's
-        // device unembed zero-copy, and drop the temporary host copy immediately after load!
-        let unembed_host =
-            read_unembed_host_bf16(&validated_target, target_host_tensors.as_deref())?;
         let dspark_dirs = DSparkKernelDirs {
             attn_dir: kernel_dirs.inkling_attn_cuda.clone(),
             ops_dir: kernel_dirs.inkling_ops_cuda.clone(),
@@ -186,8 +276,11 @@ pub fn load_inkling2_engine(
             max_batch: max_slots,
             max_drafts: draft_count,
             draft_vocab: draft_vocab.clone(),
-            host_tensors: dspark_host_tensors,
+            host_tensors: shared.dspark_host_tensors.clone(),
             cublas_library: config.cublaslt_library().map(Path::to_path_buf),
+            precomputed_fold: shared.precomputed_fold.clone(),
+            fold_cache_dir: config.dspark_fold_cache.clone(),
+            cuda_graph: config.dspark_cuda_graph && !config.options.kernel_timing,
             ..DSparkOptions::default()
         };
         let shared_device = if draft_vocab.is_none() {
@@ -200,23 +293,20 @@ pub fn load_inkling2_engine(
             &validated_dspark,
             &dspark_dirs,
             DSparkUnembed {
-                host_bf16: &unembed_host,
+                host_bf16: &shared.unembed_host_for_pruned,
                 shared_device,
             },
             dspark_opts,
         )?;
-        drop(unembed_host);
-        drop(mapped_dspark);
         eprintln!(
-            "loaded DSparkDrafter on device {device}: drafts={draft_count} ({})",
+            "loaded DSparkDrafter on device {device}: drafts={draft_count} cuda_graph={} ({})",
+            config.dspark_cuda_graph && !config.options.kernel_timing,
             drafter.vram_footprint()
         );
         Some(drafter)
     } else {
         None
     };
-
-    drop(mapped_target);
 
     Ok(LoadedInkling2 {
         executor,
@@ -225,6 +315,28 @@ pub fn load_inkling2_engine(
         draft_count,
         device,
     })
+}
+
+/// Loads a single-GPU `inkling2_loop` target executor and optional `inkling2_dspark` drafter
+/// onto `device`. Reuses `executor.unembed_device().share()` zero-copy for full-vocab DSpark
+/// (saving 883 MiB VRAM per GPU) and drops the host `unembed` buffer immediately after load.
+pub fn load_inkling2_engine(
+    config: &EngineConfig,
+    device: i32,
+    max_slots: usize,
+    save_cublaslt_tuning: bool,
+) -> Result<LoadedInkling2, Box<dyn Error>> {
+    let shared = prepare_inkling2_shared_startup(config, false)?;
+    let loaded = load_inkling2_engine_shared(
+        config,
+        &shared,
+        device,
+        max_slots,
+        save_cublaslt_tuning,
+        false,
+    )?;
+    shared.drop_device_only_page_cache();
+    Ok(loaded)
 }
 
 fn open_package_host_tensors(
