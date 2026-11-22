@@ -292,6 +292,10 @@ class Driver:
                 )
             kernels[name] = (cubin_name, warps, shared)
 
+        missing = [name for name in configs if name not in kernels]
+        if missing:
+            raise RuntimeError(f"missing kernels in manifest: {', '.join(missing)}")
+
         loaded_modules: dict[str, ctypes.c_void_p] = {}
         fns: dict[str, LoadedKernel] = {}
         for name, (cubin_name, warps, shared) in kernels.items():

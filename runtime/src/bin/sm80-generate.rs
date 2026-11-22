@@ -1317,6 +1317,77 @@ mod tests {
     use super::{arguments_from, mean, median, parse_ids, phase_summary, step_json};
 
     #[test]
+    fn inkling_wave5_flags_parse_with_their_prerequisites() {
+        let parse = |flags: &[&str]| {
+            let mut args = vec!["--kernels", "kernels_root"];
+            args.extend(["--prompt-ids", "1,2", "--output", "out.json"]);
+            args.extend_from_slice(flags);
+            arguments_from(args.into_iter().map(str::to_owned))
+        };
+        let package = ["--package", "inkling2.qep"];
+        let base = parse(&package).unwrap().unwrap().engine;
+        assert!(
+            !base.inkling_fast_ops_v2
+                && !base.inkling_prefill_bm80
+                && !base.inkling_swa_splitk_fast
+                && !base.inkling_batched_mgate
+        );
+        let flags = [
+            "--inkling-fast-ops",
+            "--inkling-fast-ops-v2",
+            "--inkling-prefill-bm80",
+            "--inkling-swa-splitk",
+            "--inkling-swa-splitk-fast",
+            "--inkling-fused-proj",
+            "--inkling-batched-mgate",
+        ];
+        let enabled = parse(&[&package[..], &flags].concat())
+            .unwrap()
+            .unwrap()
+            .engine;
+        assert!(
+            enabled.inkling_fast_ops_v2
+                && enabled.inkling_prefill_bm80
+                && enabled.inkling_swa_splitk_fast
+                && enabled.inkling_batched_mgate
+        );
+        assert!(!enabled.inkling_prefill_bm20);
+        for (flags, expected) in [
+            (
+                &["--inkling-fast-ops-v2"][..],
+                "requires --inkling-fast-ops",
+            ),
+            (
+                &["--inkling-swa-splitk-fast"][..],
+                "requires --inkling-swa-splitk",
+            ),
+            (
+                &["--inkling-batched-mgate"][..],
+                "requires --inkling-fast-ops-v2 and --inkling-fused-proj",
+            ),
+            (
+                &["--inkling-prefill-bm80", "--inkling-prefill-bm5"][..],
+                "mutually exclusive",
+            ),
+            (
+                &["--inkling-prefill-bm80", "--prefill-chunk", "1"][..],
+                "requires --prefill-chunk greater than 1",
+            ),
+        ] {
+            let error = parse(&[&package[..], flags].concat()).err().unwrap();
+            assert!(error.contains(expected), "{error}");
+        }
+        let qwen = [
+            "--rank0-package",
+            "rank0.qep",
+            "--rank1-package",
+            "rank1.qep",
+        ];
+        let error = parse(&[&qwen[..], &flags].concat()).err().unwrap();
+        assert!(error.contains("require an Inkling-2 package"), "{error}");
+    }
+
+    #[test]
     fn inkling_wave4_flags_are_opt_in_and_validate_model_and_fused_projection() {
         let parse = |flags: &[&str]| {
             let mut args = vec!["--kernels".to_owned(), "kernels_root".to_owned()];

@@ -469,10 +469,11 @@ def swa_bm20_attn_splits(
     attended = min(max_position + 1, max(sliding_window, 1))
     tiles = (attended + BN - 1) // BN
     base = max(num_groups, 1) * KV_HEADS
-    sm_count = max(sm_count, 1)
-    if tiles <= 6 or base >= sm_count * 2:
+    slot_cap = max(sm_count, 1) * 3
+    if tiles <= 6 or base >= slot_cap:
         return 1
-    return max(1, min(tiles // 4, 16, sm_count * 3 // base))
+    max_s = min(max(tiles // 6, 1), MAX_SPLITS, slot_cap // base)
+    return _wave_balanced_splits(base, max_s, slot_cap)
 
 
 def swa_fast_attn_splits(
@@ -481,11 +482,14 @@ def swa_fast_attn_splits(
     """Allow two-tile SWA decode and BM5 groups to split on underfilled grids."""
     attended = min(max_position + 1, max(sliding_window, 1))
     tiles = (attended + BN - 1) // BN
+    if tiles > 6:
+        return swa_attn_splits(tokens_or_groups, max_position, sliding_window, sm_count)
     base = max(tokens_or_groups, 1) * KV_HEADS
     sm_count = max(sm_count, 1)
     if tiles < 2 or base >= sm_count:
         return 1
-    return _wave_balanced_splits(base, min(max(tiles // 2, 2), tiles, 16), sm_count)
+    max_s = tiles if tiles <= 3 and base <= 16 else max(tiles // 2, 1)
+    return _wave_balanced_splits(base, max_s, sm_count)
 
 
 def build_prefill_groups(seq_starts: Sequence[int], group_size: int) -> tuple[list[int], list[int]]:

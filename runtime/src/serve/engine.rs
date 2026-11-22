@@ -123,13 +123,17 @@ pub struct EngineConfig {
     pub inkling_greedy_argmax: bool,
     pub inkling_fast_mgate: bool,
     pub inkling_fast_ops: bool,
+    pub inkling_fast_ops_v2: bool,
     pub inkling_prefill_bm20: bool,
+    pub inkling_prefill_bm80: bool,
     pub inkling_verify_bm5: bool,
     pub inkling_moe_e128: bool,
     pub inkling_moe_m16: bool,
     pub inkling_moe_fused_swiglu: bool,
     pub inkling_moe_fused_router: bool,
     pub inkling_swa_splitk: bool,
+    pub inkling_swa_splitk_fast: bool,
+    pub inkling_batched_mgate: bool,
     pub dspark_fast_draft: bool,
     /// `--inkling-prefill-bm5` uses five-query SWA and Global tiles for prefill.
     pub inkling_prefill_bm5: bool,
@@ -194,13 +198,17 @@ impl Default for EngineConfig {
             inkling_greedy_argmax: false,
             inkling_fast_mgate: false,
             inkling_fast_ops: false,
+            inkling_fast_ops_v2: false,
             inkling_prefill_bm20: false,
+            inkling_prefill_bm80: false,
             inkling_verify_bm5: false,
             inkling_moe_e128: false,
             inkling_moe_m16: false,
             inkling_moe_fused_swiglu: false,
             inkling_moe_fused_router: false,
             inkling_swa_splitk: false,
+            inkling_swa_splitk_fast: false,
+            inkling_batched_mgate: false,
             dspark_fast_draft: false,
             inkling_prefill_bm5: false,
             inkling_prefill_last_logits: false,
@@ -222,13 +230,17 @@ pub const ENGINE_USAGE: &str = "\
  --inkling-fast-mgate        opt-in Inkling-2 Tensor Core MessageGate, requires --inkling-fused-proj (default off)\n\
  --inkling-fused-proj         opt-in zero-VRAM fused Inkling-2 attention/MessageGate projections & static_sconv4 epilogues (default off)\n\
  --inkling-fast-ops          Use Wave 2 residual and convolution kernels (default off)\n\
+ --inkling-fast-ops-v2       Use Wave 5 residual and convolution kernels (requires --inkling-fast-ops, default off)\n\
  --inkling-prefill-bm20      Use 20-query attention tiles for prefill (default off)\n\
+ --inkling-prefill-bm80      Use BM20 SWA and BM80 Global prefill attention (default off)\n\
  --inkling-verify-bm5        Use 5-query attention tiles for speculative verification (default off)\n\
  --inkling-moe-e128          Select Marlin tiles for 128 experts (requires --marlin-moe-fast) (default off)\n\
  --inkling-moe-m16           Use 16-row MoE tiles for larger batches (requires --marlin-moe-fast) (default off)\n\
  --inkling-moe-fused-swiglu  Fuse SwiGLU into Marlin w13 (requires --marlin-moe-fast with auto tile selection) (default off)\n\
  --inkling-moe-fused-router  Fuse routing and alignment for steps of up to 16 tokens (default off)\n\
  --inkling-swa-splitk        Use Split-K sliding-window attention on eligible decode and BM5 steps (default off)\n\
+ --inkling-swa-splitk-fast   Enable short-context and BM20 SWA Split-K (requires --inkling-swa-splitk, default off)\n\
+ --inkling-batched-mgate     Batch the Q/K/V MessageGate projections (requires --inkling-fast-ops-v2 and --inkling-fused-proj, default off)\n\
  --dspark-fast-draft         Use fused DSpark projections and device-resident greedy drafting (default off)\n\
  --inkling-prefill-bm5        opt-in SM80 BM_Q=5 query-tiled FlashAttention-2 Inkling-2 prefill kernels (default off)\n\
  --inkling-prefill-last-logits  opt-in sequence-final-only unembed + lm_topk during Inkling-2 prefill (default off)\n\
@@ -316,13 +328,17 @@ impl EngineConfig {
             "--inkling-greedy-argmax" => self.inkling_greedy_argmax = true,
             "--inkling-fast-mgate" => self.inkling_fast_mgate = true,
             "--inkling-fast-ops" => self.inkling_fast_ops = true,
+            "--inkling-fast-ops-v2" => self.inkling_fast_ops_v2 = true,
             "--inkling-prefill-bm20" => self.inkling_prefill_bm20 = true,
+            "--inkling-prefill-bm80" => self.inkling_prefill_bm80 = true,
             "--inkling-verify-bm5" => self.inkling_verify_bm5 = true,
             "--inkling-moe-e128" => self.inkling_moe_e128 = true,
             "--inkling-moe-m16" => self.inkling_moe_m16 = true,
             "--inkling-moe-fused-swiglu" => self.inkling_moe_fused_swiglu = true,
             "--inkling-moe-fused-router" => self.inkling_moe_fused_router = true,
             "--inkling-swa-splitk" => self.inkling_swa_splitk = true,
+            "--inkling-swa-splitk-fast" => self.inkling_swa_splitk_fast = true,
+            "--inkling-batched-mgate" => self.inkling_batched_mgate = true,
             "--dspark-fast-draft" => self.dspark_fast_draft = true,
             "--inkling-prefill-bm5" => self.inkling_prefill_bm5 = true,
             "--inkling-prefill-last-logits" => self.inkling_prefill_last_logits = true,
@@ -689,6 +705,24 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
+        if self.inkling_prefill_bm5 && self.inkling_prefill_bm80 {
+            return Err(
+                "--inkling-prefill-bm5 and --inkling-prefill-bm80 are mutually exclusive"
+                    .to_owned(),
+            );
+        }
+        if self.inkling_fast_ops_v2 && !self.inkling_fast_ops {
+            return Err("--inkling-fast-ops-v2 requires --inkling-fast-ops".to_owned());
+        }
+        if self.inkling_swa_splitk_fast && !self.inkling_swa_splitk {
+            return Err("--inkling-swa-splitk-fast requires --inkling-swa-splitk".to_owned());
+        }
+        if self.inkling_batched_mgate && !(self.inkling_fast_ops_v2 && self.inkling_fused_proj) {
+            return Err(
+                "--inkling-batched-mgate requires --inkling-fast-ops-v2 and --inkling-fused-proj"
+                    .to_owned(),
+            );
+        }
         if self.inkling_prefill_bm5 && self.inkling_prefill_bm20 {
             return Err(
                 "--inkling-prefill-bm5 and --inkling-prefill-bm20 are mutually exclusive"
@@ -699,6 +733,7 @@ impl EngineConfig {
             for (enabled, flag) in [
                 (self.inkling_prefill_bm5, "--inkling-prefill-bm5"),
                 (self.inkling_prefill_bm20, "--inkling-prefill-bm20"),
+                (self.inkling_prefill_bm80, "--inkling-prefill-bm80"),
             ] {
                 if enabled {
                     return Err(format!("{flag} requires --prefill-chunk greater than 1"));
@@ -755,13 +790,17 @@ impl EngineConfig {
             || self.inkling_greedy_argmax
             || self.inkling_fast_mgate
             || self.inkling_fast_ops
+            || self.inkling_fast_ops_v2
             || self.inkling_prefill_bm20
+            || self.inkling_prefill_bm80
             || self.inkling_verify_bm5
             || self.inkling_moe_e128
             || self.inkling_moe_m16
             || self.inkling_moe_fused_swiglu
             || self.inkling_moe_fused_router
             || self.inkling_swa_splitk
+            || self.inkling_swa_splitk_fast
+            || self.inkling_batched_mgate
             || self.dspark_fast_draft
             || self.inkling_prefill_bm5
             || self.inkling_prefill_last_logits
@@ -6960,6 +6999,25 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn engine_accepts_bm80_with_or_without_explicit_bm20() {
+        for bm20 in [false, true] {
+            let mut config = EngineConfig {
+                package: Some(PathBuf::from("inkling2.qep")),
+                inkling_prefill_bm20: bm20,
+                ..EngineConfig::default()
+            };
+            assert!(
+                config
+                    .apply("--inkling-prefill-bm80", &mut std::iter::empty())
+                    .unwrap()
+            );
+            config.finish().unwrap();
+            assert!(config.inkling_prefill_bm80);
+            assert_eq!(config.inkling_prefill_bm20, bm20);
+        }
+    }
 
     #[test]
     fn sched_request_rejects_illegal_phase_transitions() {

@@ -859,6 +859,16 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                     lib.cuModuleGetFunction.assert_not_called()
                     lib.cuLaunchKernel.assert_not_called()
 
+            with self.subTest(error="missing final kernel"):
+                missing_name = "sconv4_advance_state_dual_cuda"
+                self.assertEqual(last["name"], missing_name)
+                path.write_text(json.dumps({**manifest, "kernels": entries[:-1]}))
+                with self.assertRaisesRegex(RuntimeError, f"missing kernels in manifest: {missing_name}"):
+                    driver.load_pack(pack)
+                lib.cuModuleLoadData.assert_not_called()
+                lib.cuModuleGetFunction.assert_not_called()
+                lib.cuLaunchKernel.assert_not_called()
+
             path.write_text(json.dumps(manifest))
             fn = driver.load_pack(pack)[name]
             self.assertEqual(lib.cuModuleLoadData.call_count, 2)

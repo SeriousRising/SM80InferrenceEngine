@@ -1256,6 +1256,10 @@ pub(crate) mod mock {
         STATE.with(|state| state.borrow_mut().record_upload_contents = true);
     }
 
+    pub(crate) fn is_capturing() -> bool {
+        STATE.with(|state| state.borrow().capturing)
+    }
+
     /// Kernel launches of the most recently ended capture, in capture order.
     pub(crate) fn captured_launches() -> Vec<LaunchRecord> {
         STATE.with(|state| {
@@ -2042,7 +2046,18 @@ pub(crate) mod mock {
                     "inkling_qkv_prep_cuda" => (21, &[12, 13, 14, 15, 16, 17, 18, 19, 20]),
                     "inkling_swa_attn_cuda" => (14, &[10, 11, 12, 13]),
                     "inkling_swa_attn_split_cuda" => (16, &[11, 12, 13, 14, 15]),
-                    "inkling_swa_prefill_bm5_split_cuda" => (18, &[13, 14, 15, 16, 17]),
+                    "inkling_swa_prefill_bm5_split_cuda"
+                    | "inkling_swa_prefill_bm20_split_cuda" => (18, &[13, 14, 15, 16, 17]),
+                    "inkling_global_prefill_bm80_cuda" | "inkling_global_prefill_bm20_cuda" => {
+                        (17, &[13, 14, 15, 16])
+                    }
+                    "static_kv_sconv4_cuda" => (16, &[12, 13, 14, 15]),
+                    "static_kv_sconv4_par_cuda" => (12, &[10, 11]),
+                    "sconv4_advance_state_dual_cuda" => (8, &[6, 7]),
+                    "static_sconv4_epilogue_64_cuda" => (14, &[9, 10, 11, 12, 13]),
+                    "static_sconv4_moe_epilogue_cuda" => (14, &[10, 11, 12, 13]),
+                    "batched_dual_rmsnorm_concat_bf16_cuda" => (8, &[3, 4, 5, 6, 7]),
+                    "message_gate_apply_fg_rmsnorm_bf16_cuda" => (11, &[5, 6, 7, 8, 9, 10]),
                     "inkling_global_attn_merge_cuda" => (6, &[5]),
                     "inkling_swa_prefill_bm5_cuda" | "inkling_swa_prefill_bm20_cuda" => {
                         (16, &[12, 13, 14, 15])

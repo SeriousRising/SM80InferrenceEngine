@@ -484,7 +484,6 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], shared_memory_bytes)
     }
 
-    #[allow(dead_code)] // The BM80 dispatch will use the manifest's dynamic shared-memory size.
     pub(crate) fn shared_memory_bytes(&self, name: &str) -> u32 {
         self.specs[name].shared_memory_bytes
     }
@@ -691,6 +690,51 @@ pub fn swa_attn_splits(
         return 1;
     }
     wave_balanced_splits(base, (tiles / 4).min(16), sm_count)
+}
+
+/// Lower the Split-K threshold for underfilled decode and BM5 grids.
+pub fn swa_fast_attn_splits(
+    tokens_or_groups: usize,
+    max_position: usize,
+    sliding_window: usize,
+    sm_count: i32,
+) -> u32 {
+    let attended = max_position.saturating_add(1).min(sliding_window.max(1));
+    let tiles = attended.div_ceil(ATTN_BN);
+    if tiles > 6 {
+        return swa_attn_splits(tokens_or_groups, max_position, sliding_window, sm_count);
+    }
+    let base = tokens_or_groups.max(1).saturating_mul(ATTN_KV_HEADS);
+    let sm_count = sm_count.max(1) as usize;
+    if tiles < 2 || base >= sm_count {
+        return 1;
+    }
+    let max_s = if tiles <= 3 && base <= 16 {
+        tiles
+    } else {
+        (tiles / 2).clamp(1, GLOBAL_ATTN_MAX_SPLITS)
+    };
+    wave_balanced_splits(base, max_s, sm_count)
+}
+
+/// Fill the three CTA slots per SM available to BM20 without starting a second wave.
+pub fn swa_bm20_attn_splits(
+    num_groups: usize,
+    max_position: usize,
+    sliding_window: usize,
+    sm_count: i32,
+) -> u32 {
+    let attended = max_position.saturating_add(1).min(sliding_window.max(1));
+    let tiles = attended.div_ceil(ATTN_BN);
+    let base = num_groups.max(1).saturating_mul(ATTN_KV_HEADS);
+    let slot_cap = (sm_count.max(1) as usize) * 3;
+    if tiles <= 6 || base >= slot_cap {
+        return 1;
+    }
+    let max_s = (tiles / 6)
+        .clamp(1, GLOBAL_ATTN_MAX_SPLITS)
+        .min(slot_cap / base);
+    wave_balanced_splits(base, max_s, slot_cap)
 }
 
 fn wave_balanced_splits(base: usize, max_s: usize, sm_count: usize) -> u32 {

@@ -21,6 +21,8 @@ pub(crate) const OP_N: i32 = 0;
 pub(crate) const OP_T: i32 = 1;
 pub(crate) const DESC_TRANSA: c_int = 3;
 pub(crate) const DESC_TRANSB: c_int = 4;
+pub(crate) const LAYOUT_BATCH_COUNT: c_int = 5;
+pub(crate) const LAYOUT_STRIDED_BATCH_OFFSET: c_int = 6;
 pub(crate) const PREF_MAX_WORKSPACE_BYTES: c_int = 1;
 pub(crate) const PREF_REDUCTION_SCHEME_MASK: c_int = 3;
 pub(crate) const ALGO_CONFIG_SPLITK_NUM: c_int = 2;
@@ -137,6 +139,7 @@ pub(crate) struct CublasLtApi {
     desc_set_attribute: SetAttribute,
     layout_create: LayoutCreate,
     layout_destroy: LayoutDestroy,
+    layout_set_attribute: Option<SetAttribute>,
     preference_create: PreferenceCreate,
     preference_destroy: PreferenceDestroy,
     preference_set_attribute: SetAttribute,
@@ -148,6 +151,40 @@ pub(crate) struct CublasLtApi {
 
 pub(crate) struct CublasLt {
     api: CublasLtApi,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct BatchedShape {
+    pub(crate) m: u32,
+    pub(crate) n: u32,
+    pub(crate) k: u32,
+    pub(crate) batch_count: u32,
+    pub(crate) stride_w: i64,
+    pub(crate) stride_x: i64,
+    pub(crate) stride_y: i64,
+}
+
+impl BatchedShape {
+    pub(crate) fn validate(self) -> Result<i32> {
+        if self.m == 0 || self.n == 0 || self.k == 0 || self.batch_count == 0 {
+            return Err(CudaError::InvalidLaunch(
+                "batched GEMM dimensions and batch count must be nonzero",
+            ));
+        }
+        let count = i32::try_from(self.batch_count)
+            .map_err(|_| CudaError::InvalidLaunch("batched GEMM batch count exceeds int32"))?;
+        if self.stride_w < 0 || self.stride_x < 0 || self.stride_y < 0 {
+            return Err(CudaError::InvalidLaunch(
+                "batched GEMM strides must be non-negative",
+            ));
+        }
+        if count > 1 && (self.stride_y as u64) < u64::from(self.m) * u64::from(self.n) {
+            return Err(CudaError::InvalidLaunch(
+                "batched GEMM output batches overlap",
+            ));
+        }
+        Ok(count)
+    }
 }
 
 /// Descriptors and the selected algorithm for one row-major `Y[M,N] = X[M,K] W[N,K]^T` shape.
@@ -227,6 +264,12 @@ impl CublasLt {
                 .symbol("cublasLtMatrixLayoutCreate", "cublasLtMatrixLayoutCreate")?,
             layout_destroy: library
                 .symbol("cublasLtMatrixLayoutDestroy", "cublasLtMatrixLayoutDestroy")?,
+            layout_set_attribute: library
+                .symbol(
+                    "cublasLtMatrixLayoutSetAttribute",
+                    "cublasLtMatrixLayoutSetAttribute",
+                )
+                .ok(),
             preference_create: library.symbol(
                 "cublasLtMatmulPreferenceCreate",
                 "cublasLtMatmulPreferenceCreate",
@@ -334,6 +377,84 @@ impl CublasLt {
         self.plan_with_output_type(handle, m, n, k, R_32F, workspace_limit)
     }
 
+    pub(crate) fn supports_strided_batch(&self) -> bool {
+        self.api.layout_set_attribute.is_some()
+    }
+
+    pub(crate) fn plan_strided_batched(
+        &self,
+        handle: Handle,
+        shape: BatchedShape,
+        workspace_limit: usize,
+    ) -> Result<Plan> {
+        self.plan_batched_with_output_type(handle, shape, R_16BF, workspace_limit)
+    }
+
+    pub(crate) fn plan_f32_strided_batched(
+        &self,
+        handle: Handle,
+        shape: BatchedShape,
+        workspace_limit: usize,
+    ) -> Result<Plan> {
+        self.plan_batched_with_output_type(handle, shape, R_32F, workspace_limit)
+    }
+
+    fn plan_batched_with_output_type(
+        &self,
+        handle: Handle,
+        shape: BatchedShape,
+        output_type: c_int,
+        workspace_limit: usize,
+    ) -> Result<Plan> {
+        let set_attribute = self
+            .api
+            .layout_set_attribute
+            .ok_or(CudaError::InvalidLaunch(
+                "strided-batched GEMM requires cublasLtMatrixLayoutSetAttribute",
+            ))?;
+        let count = shape.validate()?;
+        let mut plan = Plan::EMPTY;
+        let result = (|| {
+            self.init_descriptors_with_output_type(
+                &mut plan,
+                shape.m,
+                shape.n,
+                shape.k,
+                output_type,
+            )?;
+            for (layout, stride) in [
+                (plan.weight, shape.stride_w),
+                (plan.input, shape.stride_x),
+                (plan.output, shape.stride_y),
+            ] {
+                for (attribute, value, bytes) in [
+                    (
+                        LAYOUT_BATCH_COUNT,
+                        (&count as *const i32).cast(),
+                        size_of::<i32>(),
+                    ),
+                    (
+                        LAYOUT_STRIDED_BATCH_OFFSET,
+                        (&stride as *const i64).cast(),
+                        size_of::<i64>(),
+                    ),
+                ] {
+                    // SAFETY: the layout is live and each value has the ABI type for its attribute.
+                    self.check(
+                        unsafe { set_attribute(layout, attribute, value, bytes) },
+                        "cublasLtMatrixLayoutSetAttribute",
+                    )?;
+                }
+            }
+            self.select_plan(&mut plan, handle, workspace_limit)
+        })();
+        if let Err(error) = result {
+            let _ = self.destroy_plan(&plan);
+            return Err(error);
+        }
+        Ok(plan)
+    }
+
     fn plan_with_output_type(
         &self,
         handle: Handle,
@@ -344,7 +465,9 @@ impl CublasLt {
         workspace_limit: usize,
     ) -> Result<Plan> {
         let mut plan = Plan::EMPTY;
-        let result = self.fill_plan(&mut plan, handle, m, n, k, output_type, workspace_limit);
+        let result = self
+            .init_descriptors_with_output_type(&mut plan, m, n, k, output_type)
+            .and_then(|()| self.select_plan(&mut plan, handle, workspace_limit));
         if let Err(error) = result {
             let _ = self.destroy_plan(&plan);
             return Err(error);
@@ -499,18 +622,7 @@ impl CublasLt {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn fill_plan(
-        &self,
-        plan: &mut Plan,
-        handle: Handle,
-        m: u32,
-        n: u32,
-        k: u32,
-        output_type: c_int,
-        workspace_limit: usize,
-    ) -> Result<()> {
-        self.init_descriptors_with_output_type(plan, m, n, k, output_type)?;
+    fn select_plan(&self, plan: &mut Plan, handle: Handle, workspace_limit: usize) -> Result<()> {
         let mut preference = ptr::null_mut();
         // SAFETY: output pointer is valid.
         self.check(
@@ -935,6 +1047,7 @@ pub(crate) mod mock {
         DescSetAttribute,
         LayoutCreate,
         LayoutDestroy,
+        LayoutSetAttribute,
         PreferenceCreate,
         PreferenceDestroy,
         PreferenceSetAttribute,
@@ -962,6 +1075,12 @@ pub(crate) mod mock {
             rows: u64,
             cols: u64,
             ld: i64,
+        },
+        LayoutSetAttribute {
+            layout: usize,
+            attribute: i32,
+            value: i64,
+            bytes: usize,
         },
         LayoutDestroy,
         PreferenceCreate,
@@ -1007,6 +1126,7 @@ pub(crate) mod mock {
                 Self::DescSetAttribute { .. } => Operation::DescSetAttribute,
                 Self::LayoutCreate { .. } => Operation::LayoutCreate,
                 Self::LayoutDestroy => Operation::LayoutDestroy,
+                Self::LayoutSetAttribute { .. } => Operation::LayoutSetAttribute,
                 Self::PreferenceCreate => Operation::PreferenceCreate,
                 Self::PreferenceDestroy => Operation::PreferenceDestroy,
                 Self::PreferenceSetAttribute { .. } => Operation::PreferenceSetAttribute,
@@ -1050,6 +1170,7 @@ pub(crate) mod mock {
         reject_algorithms: HashSet<[u64; 8]>,
         fail_matmul_algorithms: HashSet<[u64; 8]>,
         matmul_algorithms: Vec<[u64; 8]>,
+        heuristics_during_capture: usize,
         next_handle: usize,
         layouts: Vec<usize>,
     }
@@ -1067,6 +1188,7 @@ pub(crate) mod mock {
                 reject_algorithms: HashSet::new(),
                 fail_matmul_algorithms: HashSet::new(),
                 matmul_algorithms: Vec::new(),
+                heuristics_during_capture: 0,
                 next_handle: 0,
                 layouts: Vec::new(),
             }
@@ -1090,7 +1212,12 @@ pub(crate) mod mock {
             let mut state = state.borrow_mut();
             state.calls.clear();
             state.matmul_algorithms.clear();
+            state.heuristics_during_capture = 0;
         });
+    }
+
+    pub(crate) fn heuristics_during_capture() -> usize {
+        STATE.with(|state| state.borrow().heuristics_during_capture)
     }
 
     pub(crate) fn matmul_algorithms() -> Vec<[u64; 8]> {
@@ -1237,6 +1364,32 @@ pub(crate) mod mock {
         record(Call::LayoutDestroy)
     }
 
+    unsafe extern "C" fn layout_set_attribute(
+        layout: MatrixLayout,
+        attribute: c_int,
+        value: *const c_void,
+        bytes: usize,
+    ) -> Status {
+        if !layouts().contains(&(layout as usize)) || value.is_null() {
+            return 7;
+        }
+        // SAFETY: the caller provides a live value with the size and type checked here.
+        let value = match (attribute, bytes) {
+            (LAYOUT_BATCH_COUNT, 4) => i64::from(unsafe { *value.cast::<i32>() }),
+            (LAYOUT_STRIDED_BATCH_OFFSET, 8) => unsafe { *value.cast::<i64>() },
+            _ => return 7,
+        };
+        if value < 0 || (attribute == LAYOUT_BATCH_COUNT && value == 0) {
+            return 7;
+        }
+        record(Call::LayoutSetAttribute {
+            layout: layout as usize,
+            attribute,
+            value,
+            bytes,
+        })
+    }
+
     unsafe extern "C" fn preference_create(output: *mut Preference) -> Status {
         let status = record(Call::PreferenceCreate);
         if status == 0 {
@@ -1289,6 +1442,9 @@ pub(crate) mod mock {
         results: *mut HeuristicResult,
         count: *mut c_int,
     ) -> Status {
+        if super::super::ffi::mock::is_capturing() {
+            STATE.with(|state| state.borrow_mut().heuristics_during_capture += 1);
+        }
         let status = record(Call::Heuristic { requested });
         if status == 0 {
             let (none, custom) = STATE.with(|state| {
@@ -1443,6 +1599,14 @@ pub(crate) mod mock {
     }
 
     pub(crate) fn library() -> Rc<CublasLt> {
+        library_with_layout_api(Some(layout_set_attribute))
+    }
+
+    pub(crate) fn library_without_layout_api() -> Rc<CublasLt> {
+        library_with_layout_api(None)
+    }
+
+    fn library_with_layout_api(layout_set_attribute: Option<SetAttribute>) -> Rc<CublasLt> {
         CublasLt::from_api(CublasLtApi {
             create,
             destroy,
@@ -1454,6 +1618,7 @@ pub(crate) mod mock {
             desc_set_attribute,
             layout_create,
             layout_destroy,
+            layout_set_attribute,
             preference_create,
             preference_destroy,
             preference_set_attribute,
@@ -1476,6 +1641,7 @@ pub(crate) mod mock {
             desc_set_attribute,
             layout_create,
             layout_destroy,
+            layout_set_attribute: Some(layout_set_attribute),
             preference_create,
             preference_destroy,
             preference_set_attribute,
@@ -1498,6 +1664,7 @@ pub(crate) mod mock {
             desc_set_attribute,
             layout_create,
             layout_destroy,
+            layout_set_attribute: Some(layout_set_attribute),
             preference_create,
             preference_destroy,
             preference_set_attribute,

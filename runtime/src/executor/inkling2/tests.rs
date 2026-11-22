@@ -3613,19 +3613,31 @@ fn weight_buffer_bytes(weights: &ModelWeights<'_>) -> usize {
         };
         total += match &layer.kv {
             LayerKvWeights::Split { wk_dv, wv_dv } => wk_dv.byte_len() + wv_dv.byte_len(),
-            LayerKvWeights::Fused { wkv } => wkv.byte_len(),
+            LayerKvWeights::Fused { wkv } | LayerKvWeights::CoreSwaStacked { wkv } => {
+                wkv.byte_len()
+            }
             LayerKvWeights::GlobalFused { wk, wv } => wk.byte_len() + wv.byte_len(),
         };
         if let Some(ctrls) = &layer.controllers {
-            for c in ctrls {
-                total += c.down.byte_len();
-                total += match &c.up {
-                    MessageGateUpWeights::Split { forget, gain } => {
-                        forget.byte_len() + gain.byte_len()
+            let controller_bytes = |c: &MessageGateDeviceWeights<'_>| {
+                c.down.byte_len()
+                    + match &c.up {
+                        MessageGateUpWeights::Split { forget, gain } => {
+                            forget.byte_len() + gain.byte_len()
+                        }
+                        MessageGateUpWeights::Fused { forget_gain } => forget_gain.byte_len(),
                     }
-                    MessageGateUpWeights::Fused { forget_gain } => forget_gain.byte_len(),
-                };
-            }
+            };
+            total += match ctrls {
+                MessageGateControllers::Separate(branches) => {
+                    branches.iter().map(controller_bytes).sum()
+                }
+                MessageGateControllers::Batched(weights) => {
+                    weights.attn_kv_down.byte_len()
+                        + weights.attn_kv_fg.byte_len()
+                        + controller_bytes(&weights.mlp)
+                }
+            };
         }
         total += match &layer.experts {
             LayerExperts::Nvfp4 {
@@ -6119,6 +6131,31 @@ fn inkling2_wave4_message_gate_uses_tensor_cores_through_m32() {
     }
 }
 
+fn export_mock_wave5_pack(dir: &Path, module: &str) {
+    let export = std::process::Command::new("python3")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
+        .args([
+            "-B",
+            "-c",
+            r#"
+import hashlib, importlib, json, pathlib, sys
+exporter = importlib.import_module("tools." + sys.argv[2])
+root = pathlib.Path(sys.argv[1])
+digests = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.glob("*.cubin")}
+(root / "manifest.json").write_text(json.dumps(exporter.manifest_for_digests(digests)))
+"#,
+        ])
+        .arg(dir)
+        .arg(module)
+        .output()
+        .unwrap();
+    assert!(
+        export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+}
+
 #[test]
 fn inkling2_executor_loads_38_and_47_entry_ops_packs() {
     let ctx = mock_context();
@@ -6146,28 +6183,7 @@ fn inkling2_executor_loads_38_and_47_entry_ops_packs() {
     };
     assert!(!load(38).kernels.has_fast_ops_v2());
 
-    // Exercise the exporter's real grids, warps and argument lists against the Rust ABI.
-    let export = std::process::Command::new("python3")
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
-        .args([
-            "-B",
-            "-c",
-            r#"
-import hashlib, json, pathlib, sys
-from tools.inkling_ops_cuda import manifest_for_digests
-root = pathlib.Path(sys.argv[1])
-digests = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.glob("*.cubin")}
-(root / "manifest.json").write_text(json.dumps(manifest_for_digests(digests)))
-"#,
-        ])
-        .arg(&dirs.inkling_ops_cuda)
-        .output()
-        .unwrap();
-    assert!(
-        export.status.success(),
-        "{}",
-        String::from_utf8_lossy(&export.stderr)
-    );
+    export_mock_wave5_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
     assert!(load(47).kernels.has_fast_ops_v2());
 
     let mut manifest: serde_json::Value =
@@ -6182,4 +6198,506 @@ digests = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.glob
     assert!(
         matches!(Inkling2Kernels::load(&ctx, &dirs), Err(ExecutorError::Manifest(msg)) if msg.contains("num_warps=2"))
     );
+}
+
+#[test]
+fn wave5_swa_split_selectors_cover_short_tiles_and_bm20_occupancy() {
+    for sms in [74, 108] {
+        for (groups, pos, splits) in [
+            (1, 31, 1),
+            (1, 32, 2),
+            (2, 95, 3),
+            (3, 95, 1),
+            (3, 96, 2),
+            (3, 191, 3),
+            (3, 192, 1),
+            (3, 255, 2),
+        ] {
+            assert_eq!(swa_fast_attn_splits(groups, pos, 1024, sms), splits);
+        }
+        assert_eq!(swa_fast_attn_splits(usize::MAX, 95, 1024, sms), 1);
+        assert_eq!(swa_fast_attn_splits(1, usize::MAX, 0, sms), 1);
+        assert_eq!(swa_bm20_attn_splits(13, 223, 1024, sms), 1);
+        assert_eq!(swa_bm20_attn_splits(13, 351, 1024, sms), 1);
+        assert_eq!(swa_bm20_attn_splits(13, 383, 1024, sms), 2);
+        assert_eq!(
+            swa_bm20_attn_splits(13, 575, 1024, sms),
+            if sms == 74 { 2 } else { 3 }
+        );
+        assert_eq!(swa_bm20_attn_splits(41, 1023, 1024, sms), 1);
+        assert_eq!(swa_bm20_attn_splits(1, usize::MAX, 4096, sms), 21);
+    }
+    assert_eq!(swa_bm20_attn_splits(1, 1023, 1024, 0), 1);
+}
+
+#[test]
+fn wave5_forward_launches_reuse_wave4_memory_and_preplan_before_capture() {
+    use crate::cuda::cublaslt::mock::Call;
+
+    let ctx = mock_context();
+    let dir = TempDir::new("wave5-forward");
+    let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
+    export_mock_wave5_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    export_mock_wave5_pack(&dirs.inkling_attn_cuda, "inkling_attn_cuda");
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let base = Inkling2ExecutorOptions {
+        fused_projections: true,
+        fast_ops: true,
+        prefill_bm20_attn: true,
+        verify_bm5_attn: true,
+        swa_splitk_attn: true,
+        max_slots: 5,
+        max_step_tokens: 256,
+        ..mock_options(&dir.0)
+    };
+    let previous = Inkling2Executor::load(&ctx, &pkg, &dirs, base.clone()).unwrap();
+    let footprint = previous.vram_footprint();
+    let baseline_allocated = mock::allocated_bytes();
+    assert_eq!(
+        weight_buffer_bytes(&previous.weights),
+        footprint.weights_bytes
+    );
+    drop(previous);
+
+    let mut exec = Inkling2Executor::load(
+        &ctx,
+        &pkg,
+        &dirs,
+        Inkling2ExecutorOptions {
+            cuda_graph: true,
+            full_graph_buckets: true,
+            fast_ops_v2: true,
+            prefill_bm80_attn: true,
+            prefill_bm20_attn: false,
+            swa_splitk_fast: true,
+            batched_message_gate: true,
+            ..base.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(exec.vram_footprint(), footprint);
+    assert_eq!(weight_buffer_bytes(&exec.weights), footprint.weights_bytes);
+    assert_eq!(
+        mock::allocated_bytes() - baseline_allocated,
+        baseline_allocated
+    );
+
+    let qkv = exec.scratch.norm_qkv_bf16.as_ref().unwrap().raw_address();
+    let logits = exec.scratch.logits_f32.raw_address();
+    let gate_up = exec.scratch.moe_gate_up_bf16.raw_address();
+    let act = exec.scratch.moe_act_bf16.raw_address();
+    let partial = exec.scratch.moe_partial_bf16.raw_address();
+    let gs = exec
+        .scratch
+        .group_starts_dev
+        .as_ref()
+        .unwrap()
+        .raw_address();
+    let gl = exec.scratch.group_lens_dev.as_ref().unwrap().raw_address();
+    let core_swa = &exec.weights.layers[CORE_START];
+    let LayerKvWeights::CoreSwaStacked { wkv } = &core_swa.kv else {
+        panic!("expected stacked core SWA KV");
+    };
+    let wkv = wkv.raw_address();
+    let Some(MessageGateControllers::Batched(weights)) = &core_swa.controllers else {
+        panic!("expected stacked controllers");
+    };
+    let down = weights.attn_kv_down.raw_address();
+    let fg = weights.attn_kv_fg.raw_address();
+    assert_eq!(weights.attn_kv_down.len(), 3 * GATE_RANK * 2 * HIDDEN_SIZE);
+    assert_eq!(weights.attn_kv_fg.len(), weights.attn_kv_down.len());
+
+    for (m, pos, verify, swa_kernel, groups, splits, parallel) in [
+        (1, 64, false, SWA_SPLIT, 0, 3, false),
+        (4, 128, true, SWA_BM5_SPLIT, 1, 2, false),
+        (40, 1024, false, SWA_BM20_SPLIT, 2, 5, true),
+        (80, 1024, false, SWA_BM20_SPLIT, 4, 5, true),
+        (256, 1024, false, SWA_BM20_SPLIT, 13, 2, true),
+    ] {
+        let req = exec.admit().unwrap();
+        exec.slots[usize::from(req.slot)].committed_pos = pos - 1;
+        let inputs = [Inkling2StepRequest {
+            request: req,
+            token_ids: vec![1; m],
+        }];
+        mock::clear_launches();
+        mock::clear_calls();
+        blas_mock::clear_calls();
+        let before_step_allocated = mock::allocated_bytes();
+        if verify {
+            exec.step_verify(&inputs).unwrap();
+        } else {
+            exec.step(&inputs).unwrap();
+        }
+        let launches = mock::launches();
+        let by_name = |name: &str| {
+            launches
+                .iter()
+                .filter(move |l| l.name == name)
+                .collect::<Vec<_>>()
+        };
+        let swa = by_name(swa_kernel);
+        assert_eq!(swa.len(), NUM_SWA_VISITS);
+        let grid_x = if groups == 0 { m as u32 } else { groups };
+        assert!(swa.iter().all(|l| l.grid == [grid_x, splits, 8]));
+        for pair in launches.windows(2).filter(|p| p[0].name == swa_kernel) {
+            assert_eq!(pair[1].name, "inkling_global_attn_merge_cuda");
+            let offset = if groups == 0 { 8 } else { 10 };
+            assert_eq!(
+                pair[1].arguments[..3],
+                pair[0].arguments[offset..offset + 3]
+            );
+        }
+
+        assert!(!by_name("attn_residual_fast_v2_cuda").is_empty());
+        assert!(!by_name("attn_residual_rmsnorm_bf16_v2_cuda").is_empty());
+        assert!(by_name("attn_residual_fast_cuda").is_empty());
+        assert!(by_name("message_gate_apply_fg_cuda").is_empty());
+        let batch_norms = by_name("batched_dual_rmsnorm_concat_bf16_cuda");
+        assert_eq!(batch_norms.len(), 2 * CORE_LEN);
+        for norm in batch_norms {
+            assert_eq!(norm.grid, [m as u32, 3, 1]);
+            assert_eq!(norm.arguments[2], gate_up);
+            assert_eq!(norm.arguments[3..6], [m as u64, HIDDEN_SIZE as u64, 3]);
+        }
+        let apply = by_name("message_gate_apply_fg_rmsnorm_bf16_cuda");
+        let (batched, mlp): (Vec<_>, Vec<_>) = apply.into_iter().partition(|l| l.grid[1] == 3);
+        assert_eq!(batched.len(), 2 * CORE_LEN);
+        assert_eq!(mlp.len(), 2 * CORE_LEN);
+        for (i, l) in batched.iter().enumerate() {
+            let global = matches!(CORE_START + i % CORE_LEN, 11 | 17);
+            assert_eq!(l.arguments[2], logits);
+            assert_eq!(l.arguments[4], qkv);
+            assert_eq!(
+                l.arguments[5..10],
+                [
+                    m as u64,
+                    HIDDEN_SIZE as u64,
+                    3,
+                    if global { m as u64 } else { 0 },
+                    if global { HIDDEN_SIZE as u64 } else { 0 },
+                ]
+            );
+        }
+        for l in mlp {
+            assert_eq!(l.grid, [m as u32, 1, 1]);
+            assert_eq!(l.arguments[4], exec.scratch.mlp_in_bf16.raw_address());
+            assert_eq!(l.arguments[7..10], [1, 0, 0]);
+        }
+
+        let blas_calls = blas_mock::calls();
+        let batch_count = |layout, count| {
+            blas_calls.iter().any(|call| {
+                matches!(call, Call::LayoutSetAttribute { layout: id, attribute: 5, value, .. }
+                if *id == layout && *value == count)
+            })
+        };
+        let shape = |weight, input, output, count| {
+            blas_calls
+                .iter()
+                .filter(|call| {
+                    matches!(call, Call::Matmul { a, b, d, a_layout, .. }
+                if *a == weight && *b == input && *d == output && batch_count(*a_layout, count))
+                })
+                .count()
+        };
+        // Each core layer uses the same plan across both passes with messages.
+        assert_eq!(shape(down, gate_up, act, 3), 2);
+        assert_eq!(shape(fg, act, logits, 3), 2);
+        assert_eq!(
+            shape(wkv, qkv + (m * HIDDEN_SIZE * 2) as u64, partial, 2),
+            2
+        );
+        assert!(
+            blas_calls
+                .iter()
+                .any(|call| matches!(call, Call::Matmul { a, d, b, a_layout, .. }
+            if *a == wkv && *d == partial && *b != qkv && !batch_count(*a_layout, 2)))
+        );
+        assert_eq!(mock::allocated_bytes(), before_step_allocated);
+
+        if parallel {
+            assert!(by_name("static_kv_sconv4_cuda").is_empty());
+            assert!(by_name("static_sconv4_moe_epilogue_cuda").is_empty());
+            assert_eq!(by_name("moe_reduce_top8_bf16_cuda").len(), NUM_VISITS);
+            assert_eq!(
+                by_name("static_sconv4_epilogue_par_cuda").len(),
+                2 * NUM_VISITS
+            );
+            assert_eq!(
+                by_name("sconv4_advance_state_dual_cuda").len(),
+                NUM_SWA_VISITS
+            );
+            let kv = by_name("static_kv_sconv4_par_cuda");
+            assert_eq!(kv.len(), NUM_SWA_VISITS);
+            assert!(kv.iter().all(|l| l.grid == [m as u32, 8, 1]));
+            for pair in launches
+                .windows(2)
+                .filter(|p| p[0].name == "static_kv_sconv4_par_cuda")
+            {
+                assert_eq!(pair[1].name, "sconv4_advance_state_dual_cuda");
+                assert_eq!(pair[1].grid, [1, 32, 1]);
+                let a = &pair[0].arguments;
+                assert_eq!(pair[1].arguments[..4], [a[0], a[4], a[1], a[5]]);
+            }
+            let global = by_name(GLOBAL_BM80);
+            assert_eq!(global.len(), NUM_GLOBAL_VISITS);
+            let global_groups = m.div_ceil(80);
+            let global_splits = global_attn_splits(global_groups, pos as usize + m - 1, 74);
+            for l in global {
+                assert_eq!(l.grid, [global_groups as u32, global_splits, 8]);
+                assert_eq!(l.shared_memory_bytes, 92_800);
+                assert_eq!(
+                    l.arguments[8..10],
+                    [gs + u64::from(groups) * 4, gl + u64::from(groups) * 4]
+                );
+            }
+            let starts = exec
+                .scratch
+                .group_starts_host
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .unwrap();
+            let lens = exec
+                .scratch
+                .group_lens_host
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .unwrap();
+            for (offset, width) in [(0, 20), (groups as usize, 80)] {
+                for i in 0..m.div_ceil(width) {
+                    assert_eq!(starts[offset + i], (i * width) as i32);
+                    assert_eq!(lens[offset + i], width.min(m - i * width) as i32);
+                }
+            }
+        } else {
+            let kv = by_name("static_kv_sconv4_cuda");
+            assert_eq!(kv.len(), NUM_SWA_VISITS);
+            assert!(kv.iter().all(|l| l.grid == [1, 32, 1]
+                && l.block == [64, 1, 1]
+                && l.arguments[15] == u64::from(verify)));
+            assert_eq!(by_name("static_sconv4_epilogue_64_cuda").len(), NUM_VISITS);
+            assert_eq!(by_name("static_sconv4_moe_epilogue_cuda").len(), NUM_VISITS);
+            assert!(by_name("moe_reduce_top8_bf16_cuda").is_empty());
+            for l in by_name("static_sconv4_moe_epilogue_cuda") {
+                assert_eq!(l.grid, [1, 36, 1]);
+                assert_eq!(l.arguments[0], partial);
+                assert_eq!(l.arguments[1], exec.scratch.topk_weights.raw_address());
+                assert_eq!(l.arguments[13], u64::from(verify));
+            }
+        }
+        if m <= FULL_GRAPH_MAX_M {
+            assert!(mock::calls().contains(&Operation::StreamBeginCapture));
+            assert_eq!(blas_mock::heuristics_during_capture(), 0);
+            assert!(
+                exec.graphs
+                    .keys()
+                    .any(|k| k.m == m && k.record_window == verify && k.swa_splits == splits)
+            );
+            if m == 1 || m == 40 {
+                mock::clear_calls();
+                blas_mock::clear_calls();
+                exec.step(&inputs).unwrap();
+                assert!(mock::calls().contains(&Operation::GraphLaunch));
+                assert!(blas_mock::calls().is_empty());
+            }
+        }
+    }
+
+    // Startup tuning uses a single MLP controller and preplans the stacked shapes.
+    blas_mock::clear_calls();
+    run_startup_cublaslt_autotune(
+        &mut exec.blas,
+        &exec.stream,
+        &exec.weights,
+        &exec.scratch,
+        &exec.options,
+        true,
+    )
+    .unwrap();
+    assert!(blas_mock::calls().iter().any(|call| matches!(
+        call,
+        Call::LayoutSetAttribute {
+            attribute: 5,
+            value: 3,
+            ..
+        }
+    )));
+
+    // Small multislot groups can exhaust the staging array. Use the BM20 groups for Global.
+    let mut tiny = Inkling2Executor::load(
+        &ctx,
+        &pkg,
+        &dirs,
+        Inkling2ExecutorOptions {
+            max_step_tokens: 3,
+            prefill_bm80_attn: true,
+            fast_ops_v2: true,
+            ..base
+        },
+    )
+    .unwrap();
+    let a = tiny.admit().unwrap();
+    let b = tiny.admit().unwrap();
+    mock::clear_launches();
+    tiny.step(&[
+        Inkling2StepRequest {
+            request: a,
+            token_ids: vec![1],
+        },
+        Inkling2StepRequest {
+            request: b,
+            token_ids: vec![1; 2],
+        },
+    ])
+    .unwrap();
+    let launches = mock::launches();
+    assert_eq!(
+        launches
+            .iter()
+            .filter(|l| l.name == "inkling_global_prefill_bm20_cuda" && l.grid[0] == 2)
+            .count(),
+        NUM_GLOBAL_VISITS
+    );
+    assert!(!launches.iter().any(|l| l.name == GLOBAL_BM80));
+    let singles: Vec<_> = launches
+        .iter()
+        .filter(|l| l.name == "message_gate_apply_fg_rmsnorm_bf16_cuda")
+        .collect();
+    assert_eq!(singles.len(), 2 * CORE_LEN * 4);
+    assert!(
+        singles
+            .iter()
+            .all(|l| l.grid == [3, 1, 1] && l.arguments[7..10] == [1, 0, 0])
+    );
+}
+
+#[test]
+fn wave5_rejects_missing_prerequisites_and_optional_kernels_before_allocating() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave5-invalid");
+    let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
+    export_mock_wave5_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    export_mock_wave5_pack(&dirs.inkling_attn_cuda, "inkling_attn_cuda");
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let base = mock_options(&dir.0);
+    let expect = |options, message: &str| {
+        assert!(
+            matches!(Inkling2Executor::load(&ctx, &pkg, &dirs, options),
+            Err(ExecutorError::Manifest(msg)) if msg.contains(message)),
+            "{message}"
+        );
+        assert_eq!(mock::allocated_bytes(), 0);
+    };
+    for (opts, message) in [
+        (
+            Inkling2ExecutorOptions {
+                fast_ops_v2: true,
+                ..base.clone()
+            },
+            "--inkling-fast-ops-v2 requires --inkling-fast-ops",
+        ),
+        (
+            Inkling2ExecutorOptions {
+                swa_splitk_fast: true,
+                ..base.clone()
+            },
+            "--inkling-swa-splitk-fast requires --inkling-swa-splitk",
+        ),
+        (
+            Inkling2ExecutorOptions {
+                fast_ops: true,
+                fast_ops_v2: true,
+                batched_message_gate: true,
+                ..base.clone()
+            },
+            "--inkling-batched-mgate requires",
+        ),
+        (
+            Inkling2ExecutorOptions {
+                prefill_bm5_attn: true,
+                prefill_bm80_attn: true,
+                ..base.clone()
+            },
+            "mutually exclusive",
+        ),
+        (
+            Inkling2ExecutorOptions {
+                prefill_bm80_attn: true,
+                max_step_tokens: 1,
+                ..base.clone()
+            },
+            "max_step_tokens > 1",
+        ),
+    ] {
+        expect(opts, message);
+    }
+
+    for (pack, name, options, flag) in [
+        (
+            &dirs.inkling_ops_cuda,
+            "sconv4_advance_state_dual_cuda",
+            Inkling2ExecutorOptions {
+                fast_ops: true,
+                fast_ops_v2: true,
+                ..base.clone()
+            },
+            "--inkling-fast-ops-v2",
+        ),
+        (
+            &dirs.inkling_ops_cuda,
+            "unpack_kv_bf16_cuda",
+            Inkling2ExecutorOptions {
+                fast_ops: true,
+                fast_ops_v2: true,
+                fused_projections: true,
+                batched_message_gate: true,
+                ..base.clone()
+            },
+            "--inkling-batched-mgate",
+        ),
+        (
+            &dirs.inkling_attn_cuda,
+            GLOBAL_BM80,
+            Inkling2ExecutorOptions {
+                prefill_bm80_attn: true,
+                ..base.clone()
+            },
+            "--inkling-prefill-bm80",
+        ),
+        (
+            &dirs.inkling_attn_cuda,
+            "inkling_global_prefill_bm20_cuda",
+            Inkling2ExecutorOptions {
+                prefill_bm80_attn: true,
+                ..base.clone()
+            },
+            "--inkling-prefill-bm80",
+        ),
+        (
+            &dirs.inkling_attn_cuda,
+            SWA_BM20_SPLIT,
+            Inkling2ExecutorOptions {
+                swa_splitk_attn: true,
+                swa_splitk_fast: true,
+                ..base.clone()
+            },
+            "--inkling-swa-splitk-fast",
+        ),
+    ] {
+        let path = pack.join("manifest.json");
+        let original = std::fs::read(&path).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        manifest["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|spec| spec["name"] != name);
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        expect(options, flag);
+        std::fs::write(&path, original).unwrap();
+    }
 }

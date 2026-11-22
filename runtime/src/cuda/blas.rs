@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
-use super::cublaslt::{Algorithm, Candidate, CublasLt, Handle, Plan};
+use super::cublaslt::{Algorithm, BatchedShape, Candidate, CublasLt, Handle, Plan};
 use super::{CaptureStatus, Context, CudaError, DeviceBuffer, Resource, Result, Stream};
 
 static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -205,6 +205,8 @@ impl CublasLtTuning {
     }
 }
 
+type BatchedPlanKey = BatchedShape;
+
 /// cuBLASLt BF16 GEMMs with FP32 accumulation, loaded at runtime like the driver.
 pub struct Blas<'ctx> {
     context: &'ctx Context,
@@ -212,6 +214,8 @@ pub struct Blas<'ctx> {
     handle: Handle,
     plans: RefCell<HashMap<[u32; 3], Plan>>,
     plans_f32: RefCell<HashMap<[u32; 3], Plan>>,
+    batched_plans: RefCell<HashMap<BatchedPlanKey, Plan>>,
+    batched_plans_f32: RefCell<HashMap<BatchedPlanKey, Plan>>,
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
 }
 
@@ -230,6 +234,8 @@ impl<'ctx> Blas<'ctx> {
             handle,
             plans: RefCell::new(HashMap::new()),
             plans_f32: RefCell::new(HashMap::new()),
+            batched_plans: RefCell::default(),
+            batched_plans_f32: RefCell::default(),
             brand: PhantomData,
         })
     }
@@ -353,6 +359,274 @@ impl<'ctx> Blas<'ctx> {
             x.allocation.pointer.get(),
             y.allocation.pointer.get(),
             workspace.allocation.pointer.get(),
+            workspace.byte_len(),
+            stream.inner.handle.get(),
+        )?;
+        stream.inner.submit([
+            Resource::Device(Rc::clone(&x.allocation)),
+            Resource::Device(Rc::clone(&w.allocation)),
+            Resource::Device(Rc::clone(&y.allocation)),
+            Resource::Device(Rc::clone(&workspace.allocation)),
+        ]);
+        Ok(())
+    }
+
+    pub fn supports_strided_batch(&self) -> bool {
+        self.library.supports_strided_batch()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn preplan_bf16_strided_batched(
+        &self,
+        workspace_limit: usize,
+        m: u32,
+        n: u32,
+        k: u32,
+        batch_count: u32,
+        stride_w: i64,
+        stride_x: i64,
+        stride_y: i64,
+    ) -> Result<()> {
+        self.preplan_strided_batched(
+            workspace_limit,
+            BatchedShape {
+                m,
+                n,
+                k,
+                batch_count,
+                stride_w,
+                stride_x,
+                stride_y,
+            },
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16_strided_batched(
+        &self,
+        stream: &Stream<'ctx>,
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, u16>,
+        x_offset: usize,
+        w_offset: usize,
+        y_offset: usize,
+        m: u32,
+        n: u32,
+        k: u32,
+        batch_count: u32,
+        stride_w: i64,
+        stride_x: i64,
+        stride_y: i64,
+    ) -> Result<()> {
+        self.gemm_strided_batched(
+            stream,
+            workspace,
+            x,
+            w,
+            y,
+            [x_offset, w_offset, y_offset],
+            BatchedShape {
+                m,
+                n,
+                k,
+                batch_count,
+                stride_w,
+                stride_x,
+                stride_y,
+            },
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn preplan_bf16_to_f32_strided_batched(
+        &self,
+        workspace_limit: usize,
+        m: u32,
+        n: u32,
+        k: u32,
+        batch_count: u32,
+        stride_w: i64,
+        stride_x: i64,
+        stride_y: i64,
+    ) -> Result<()> {
+        self.preplan_strided_batched(
+            workspace_limit,
+            BatchedShape {
+                m,
+                n,
+                k,
+                batch_count,
+                stride_w,
+                stride_x,
+                stride_y,
+            },
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16_to_f32_strided_batched(
+        &self,
+        stream: &Stream<'ctx>,
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, f32>,
+        x_offset: usize,
+        w_offset: usize,
+        y_offset: usize,
+        m: u32,
+        n: u32,
+        k: u32,
+        batch_count: u32,
+        stride_w: i64,
+        stride_x: i64,
+        stride_y: i64,
+    ) -> Result<()> {
+        self.gemm_strided_batched(
+            stream,
+            workspace,
+            x,
+            w,
+            y,
+            [x_offset, w_offset, y_offset],
+            BatchedShape {
+                m,
+                n,
+                k,
+                batch_count,
+                stride_w,
+                stride_x,
+                stride_y,
+            },
+            true,
+        )
+    }
+
+    fn batched_plans(&self, f32_output: bool) -> &RefCell<HashMap<BatchedPlanKey, Plan>> {
+        if f32_output {
+            &self.batched_plans_f32
+        } else {
+            &self.batched_plans
+        }
+    }
+
+    fn preplan_strided_batched(
+        &self,
+        workspace_limit: usize,
+        shape: BatchedShape,
+        f32_output: bool,
+    ) -> Result<()> {
+        self.context.make_current()?;
+        let mut plans = self.batched_plans(f32_output).borrow_mut();
+        if let std::collections::hash_map::Entry::Vacant(entry) = plans.entry(shape) {
+            let plan = if f32_output {
+                self.library
+                    .plan_f32_strided_batched(self.handle, shape, workspace_limit)?
+            } else {
+                self.library
+                    .plan_strided_batched(self.handle, shape, workspace_limit)?
+            };
+            entry.insert(plan);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_strided_batched<Y: super::Element>(
+        &self,
+        stream: &Stream<'ctx>,
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, Y>,
+        [x_offset, w_offset, y_offset]: [usize; 3],
+        shape: BatchedShape,
+        f32_output: bool,
+    ) -> Result<()> {
+        self.context.make_current()?;
+        let count = shape.validate()? as usize;
+        let address = |what, len, base: u64, offset, stride, rows, cols, elem_bytes| {
+            let needed = (count - 1)
+                .checked_mul(usize::try_from(stride).map_err(|_| CudaError::SizeOverflow(what))?)
+                .and_then(|tail| tail.checked_add(offset))
+                .and_then(|start| {
+                    (rows as usize)
+                        .checked_mul(cols as usize)?
+                        .checked_add(start)
+                })
+                .ok_or(CudaError::SizeOverflow(what))?;
+            if needed > len {
+                return Err(CudaError::InvalidLength {
+                    what,
+                    expected: needed,
+                    actual: len,
+                });
+            }
+            offset
+                .checked_mul(elem_bytes)
+                .and_then(|bytes| base.checked_add(bytes as u64))
+                .ok_or(CudaError::SizeOverflow(what))
+        };
+        let x_addr = address(
+            "batched GEMM input",
+            x.len(),
+            x.raw_address(),
+            x_offset,
+            shape.stride_x,
+            shape.m,
+            shape.k,
+            size_of::<u16>(),
+        )?;
+        let w_addr = address(
+            "batched GEMM weight",
+            w.len(),
+            w.raw_address(),
+            w_offset,
+            shape.stride_w,
+            shape.n,
+            shape.k,
+            size_of::<u16>(),
+        )?;
+        let y_addr = address(
+            "batched GEMM output",
+            y.len(),
+            y.raw_address(),
+            y_offset,
+            shape.stride_y,
+            shape.m,
+            shape.n,
+            size_of::<Y>(),
+        )?;
+        let plans = self.batched_plans(f32_output);
+        if !plans.borrow().contains_key(&shape) {
+            if stream.capture_status()? != CaptureStatus::None {
+                return Err(CudaError::InvalidLaunch(
+                    "strided-batched GEMM needs a preplanned shape during stream capture",
+                ));
+            }
+            self.preplan_strided_batched(workspace.byte_len(), shape, f32_output)?;
+        }
+        let plans = plans.borrow();
+        let plan = &plans[&shape];
+        if plan.workspace_bytes > workspace.byte_len() {
+            return Err(CudaError::InvalidLength {
+                what: "cuBLASLt workspace",
+                expected: plan.workspace_bytes,
+                actual: workspace.byte_len(),
+            });
+        }
+        self.library.matmul(
+            self.handle,
+            plan,
+            w_addr,
+            x_addr,
+            y_addr,
+            workspace.raw_address(),
             workspace.byte_len(),
             stream.inner.handle.get(),
         )?;
@@ -902,6 +1176,14 @@ impl Drop for Blas<'_> {
             let _ = self.library.destroy_plan(plan);
         }
         for plan in self.plans_f32.get_mut().values() {
+            let _ = self.library.destroy_plan(plan);
+        }
+        for plan in self
+            .batched_plans
+            .get_mut()
+            .values()
+            .chain(self.batched_plans_f32.get_mut().values())
+        {
             let _ = self.library.destroy_plan(plan);
         }
         let _ = self.library.destroy(self.handle);

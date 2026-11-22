@@ -40,10 +40,13 @@ use crate::host_tensors::{
 use super::{DEVICE_RESERVE_BYTES, DeviceFootprint, ExecutorError};
 
 use kernels::{
-    FUSED_ROUTER_M8, FUSED_ROUTER_M16, FUSED_ROUTER_MAX_TOKENS, Inkling2Kernels,
-    REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES, SWA_BM5_SPLIT, SWA_SPLIT,
+    FUSED_ROUTER_M8, FUSED_ROUTER_M16, FUSED_ROUTER_MAX_TOKENS, GLOBAL_BM80, Inkling2Kernels,
+    REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES, SWA_BM5_SPLIT, SWA_BM20_SPLIT, SWA_SPLIT,
 };
-pub use kernels::{Inkling2KernelDirs, global_attn_splits, swa_attn_splits};
+pub use kernels::{
+    Inkling2KernelDirs, global_attn_splits, swa_attn_splits, swa_bm20_attn_splits,
+    swa_fast_attn_splits,
+};
 
 // ---------------------------------------------------------------------------
 // Fixed Inkling-2-Mini architecture geometry
@@ -181,6 +184,7 @@ fn prefill_groups_enabled(
     kernels: &Inkling2Kernels<'_>,
 ) -> bool {
     options.prefill_bm20_attn
+        || options.prefill_bm80_attn
         || options.verify_bm5_attn
         || (options.prefill_bm5_attn && kernels.has_prefill_bm5_attn())
 }
@@ -208,13 +212,17 @@ pub struct Inkling2ExecutorOptions {
     pub fast_message_gate: bool,
     pub prefill_bm5_attn: bool,
     pub fast_ops: bool,
+    pub fast_ops_v2: bool,
+    pub batched_message_gate: bool,
     pub prefill_bm20_attn: bool,
+    pub prefill_bm80_attn: bool,
     pub verify_bm5_attn: bool,
     pub marlin_e128_select: bool,
     pub marlin_m16_moe: bool,
     pub moe_fused_swiglu: bool,
     pub moe_fused_router: bool,
     pub swa_splitk_attn: bool,
+    pub swa_splitk_fast: bool,
     pub cublaslt_autotune_startup: bool,
     pub cublaslt_tuning: Option<CublasLtTuning>,
     pub capture_dspark_taps: bool,
@@ -248,13 +256,17 @@ impl Default for Inkling2ExecutorOptions {
             fast_message_gate: false,
             prefill_bm5_attn: false,
             fast_ops: false,
+            fast_ops_v2: false,
+            batched_message_gate: false,
             prefill_bm20_attn: false,
+            prefill_bm80_attn: false,
             verify_bm5_attn: false,
             marlin_e128_select: false,
             marlin_m16_moe: false,
             moe_fused_swiglu: false,
             moe_fused_router: false,
             swa_splitk_attn: false,
+            swa_splitk_fast: false,
             cublaslt_autotune_startup: false,
             cublaslt_tuning: None,
             capture_dspark_taps: true,
@@ -271,13 +283,41 @@ impl Default for Inkling2ExecutorOptions {
 
 impl Inkling2ExecutorOptions {
     fn validate(&self) -> Result<(), ExecutorError> {
+        for (requested, requirement_met, message) in [
+            (
+                self.fast_ops_v2,
+                self.fast_ops,
+                "--inkling-fast-ops-v2 requires --inkling-fast-ops",
+            ),
+            (
+                self.swa_splitk_fast,
+                self.swa_splitk_attn,
+                "--inkling-swa-splitk-fast requires --inkling-swa-splitk",
+            ),
+            (
+                self.batched_message_gate,
+                self.fast_ops_v2 && self.fused_projections,
+                "--inkling-batched-mgate requires --inkling-fast-ops-v2 and --inkling-fused-proj",
+            ),
+            (
+                self.prefill_bm80_attn,
+                !self.prefill_bm5_attn,
+                "--inkling-prefill-bm5 and --inkling-prefill-bm80 are mutually exclusive",
+            ),
+        ] {
+            if requested && !requirement_met {
+                return Err(ExecutorError::Manifest(message.to_owned()));
+            }
+        }
         if self.prefill_bm5_attn && self.prefill_bm20_attn {
             return Err(ExecutorError::Manifest(
                 "--inkling-prefill-bm5 and --inkling-prefill-bm20 are mutually exclusive"
                     .to_owned(),
             ));
         }
-        if (self.prefill_bm5_attn || self.prefill_bm20_attn) && self.max_step_tokens <= 1 {
+        if (self.prefill_bm5_attn || self.prefill_bm20_attn || self.prefill_bm80_attn)
+            && self.max_step_tokens <= 1
+        {
             return Err(ExecutorError::Manifest(
                 "grouped prefill attention requires max_step_tokens > 1".to_owned(),
             ));
@@ -658,6 +698,26 @@ struct MessageGateDeviceWeights<'ctx> {
     up: MessageGateUpWeights<'ctx>,
 }
 
+struct BatchedMessageGateWeights<'ctx> {
+    attn_kv_down: DeviceBuffer<'ctx, u16>,
+    attn_kv_fg: DeviceBuffer<'ctx, u16>,
+    mlp: MessageGateDeviceWeights<'ctx>,
+}
+
+enum MessageGateControllers<'ctx> {
+    Separate([MessageGateDeviceWeights<'ctx>; 4]),
+    Batched(BatchedMessageGateWeights<'ctx>),
+}
+
+impl<'ctx> MessageGateControllers<'ctx> {
+    fn mlp(&self) -> &MessageGateDeviceWeights<'ctx> {
+        match self {
+            Self::Separate(branches) => &branches[3],
+            Self::Batched(weights) => &weights.mlp,
+        }
+    }
+}
+
 enum LayerQrsgWeights<'ctx> {
     Split {
         wq_du: DeviceBuffer<'ctx, u16>,     // [3072, 2304]
@@ -677,6 +737,9 @@ enum LayerKvWeights<'ctx> {
     },
     Fused {
         wkv: DeviceBuffer<'ctx, u16>, // [2048, 2304] (non-core SWA layers only)
+    },
+    CoreSwaStacked {
+        wkv: DeviceBuffer<'ctx, u16>,
     },
     GlobalFused {
         wk: DeviceBuffer<'ctx, u16>,
@@ -725,16 +788,16 @@ struct LayerWeights<'ctx> {
     norm_and_sconv: LayerNormAndSconv<'ctx>,
     qrsg: LayerQrsgWeights<'ctx>,
     kv: LayerKvWeights<'ctx>,
-    wo_ud: DeviceBuffer<'ctx, u16>,       // [2304, 3072]
-    q_scale: DeviceBuffer<'ctx, u16>,     // [24, 128]
-    rel_scale: DeviceBuffer<'ctx, u16>,   // [24, 16]
-    rel_proj: DeviceBuffer<'ctx, u16>,    // [16, 1024]
-    attn_sconv: DeviceBuffer<'ctx, u16>,  // [2304, 1, 4]
-    mlp_norm: DeviceBuffer<'ctx, u16>,    // [2304]
-    mlp_sconv: DeviceBuffer<'ctx, u16>,   // [2304, 1, 4]
-    gate_weight: DeviceBuffer<'ctx, u16>, // [128, 2304]
-    gate_bias: DeviceBuffer<'ctx, f32>,   // [128]
-    controllers: Option<[MessageGateDeviceWeights<'ctx>; 4]>, // [attn, k, v, mlp] for layers 6..18
+    wo_ud: DeviceBuffer<'ctx, u16>,                    // [2304, 3072]
+    q_scale: DeviceBuffer<'ctx, u16>,                  // [24, 128]
+    rel_scale: DeviceBuffer<'ctx, u16>,                // [24, 16]
+    rel_proj: DeviceBuffer<'ctx, u16>,                 // [16, 1024]
+    attn_sconv: DeviceBuffer<'ctx, u16>,               // [2304, 1, 4]
+    mlp_norm: DeviceBuffer<'ctx, u16>,                 // [2304]
+    mlp_sconv: DeviceBuffer<'ctx, u16>,                // [2304, 1, 4]
+    gate_weight: DeviceBuffer<'ctx, u16>,              // [128, 2304]
+    gate_bias: DeviceBuffer<'ctx, f32>,                // [128]
+    controllers: Option<MessageGateControllers<'ctx>>, // Layers 6..18
     experts: LayerExperts<'ctx>,
 }
 
@@ -944,6 +1007,9 @@ struct GraphBucketKey {
     skip_logits: bool,
     group_width: u8,
     num_groups: usize,
+    global_group_width: u8,
+    global_num_groups: usize,
+    global_group_offset: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,6 +1096,31 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 "Wave 2 inkling_ops_cuda kernels",
             ),
             (
+                options.fast_ops_v2,
+                kernels.has_fast_ops_v2(),
+                "--inkling-fast-ops-v2",
+                "Wave 5 inkling_ops_cuda kernels",
+            ),
+            (
+                options.batched_message_gate,
+                fused_projections_active,
+                "--inkling-batched-mgate",
+                "active --inkling-fused-proj",
+            ),
+            (
+                options.prefill_bm80_attn,
+                kernels.has_prefill_bm20_attn() && kernels.has_function(GLOBAL_BM80),
+                "--inkling-prefill-bm80",
+                "BM20 and Global BM80 attention kernels",
+            ),
+            (
+                options.swa_splitk_fast,
+                kernels.has_function(SWA_BM20_SPLIT)
+                    && kernels.supports_swa_slot_stride(SWA_BM20_SPLIT),
+                "--inkling-swa-splitk-fast",
+                "BM20 Split-K SWA attention with SWA ring stride support",
+            ),
+            (
                 options.prefill_bm20_attn,
                 kernels.has_prefill_bm20_attn(),
                 "--inkling-prefill-bm20",
@@ -1092,8 +1183,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 Some("inkling_swa_attn_cuda"),
                 (prefill_bm5_active || options.verify_bm5_attn)
                     .then_some("inkling_swa_prefill_bm5_cuda"),
-                options
-                    .prefill_bm20_attn
+                (options.prefill_bm20_attn || options.prefill_bm80_attn)
                     .then_some("inkling_swa_prefill_bm20_cuda"),
             ]
             .into_iter()
@@ -1163,18 +1253,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
             });
         }
 
-        let mut options = options;
-        let host_tensors = resolve_host_tensors(package, &options)?;
-        let verified_ranges = match (&options.verified_ranges, &host_tensors) {
-            (Some(shared), _) => Some(Arc::clone(shared)),
-            (None, Some(ht)) => {
-                let verified = ht
-                    .preverify_device_ranges(None)
-                    .map_err(map_host_tensor_error)?;
-                Some(Arc::new(verified))
-            }
-            (None, None) => None,
-        };
         let stream = ctx.stream()?;
         let mut blas = {
             #[cfg(test)]
@@ -1191,6 +1269,24 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
         };
 
+        if options.batched_message_gate && !blas.supports_strided_batch() {
+            return Err(ExecutorError::Manifest(
+                "--inkling-batched-mgate requires cublasLtMatrixLayoutSetAttribute".to_owned(),
+            ));
+        }
+
+        let mut options = options;
+        let host_tensors = resolve_host_tensors(package, &options)?;
+        let verified_ranges = match (&options.verified_ranges, &host_tensors) {
+            (Some(shared), _) => Some(Arc::clone(shared)),
+            (None, Some(ht)) => {
+                let verified = ht
+                    .preverify_device_ranges(None)
+                    .map_err(map_host_tensor_error)?;
+                Some(Arc::new(verified))
+            }
+            (None, None) => None,
+        };
         let scratch = allocate_scratch(ctx, &stream, &kernels, &options, m16_capacity)?;
         let weights = load_and_preprocess_weights(
             ctx,
@@ -1202,6 +1298,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             verified_ranges.as_deref(),
             fused_projections_active,
             options.fast_ops,
+            options.batched_message_gate,
             options.defer_page_cache_drop,
         )?;
         // Drop load-only range digest metadata so steady-state serving retains zero overhead.
@@ -2027,14 +2124,17 @@ impl<'ctx> Inkling2Executor<'ctx> {
             && !verify
             && (total_tokens > b || emit_req_mask.is_some_and(|mask| mask.contains(&false)));
         let group_width = match (total_tokens > b, verify) {
-            (true, false) if self.options.prefill_bm20_attn => 20,
+            (true, false) if self.options.prefill_bm20_attn || self.options.prefill_bm80_attn => 20,
             (true, false) if self.prefill_bm5_active => PREFILL_BM5_GROUP_SIZE as u8,
             (true, true) if self.options.verify_bm5_attn => PREFILL_BM5_GROUP_SIZE as u8,
             _ => 0,
         };
         let use_grouped_attn = group_width != 0;
         let mut last_rows = Vec::with_capacity(b);
-        let mut num_groups = 0_usize;
+        let mut num_groups = 0;
+        let mut global_group_width = group_width;
+        let mut global_num_groups = 0;
+        let mut global_group_offset = 0;
         {
             let embed_host = self.scratch.input_embed_host.as_mut_slice()?;
             let tok_slots = self.scratch.slot_ids_host.as_mut_slice()?;
@@ -2074,15 +2174,31 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     .as_mut()
                     .expect("group_lens_host allocated for grouped attention")
                     .as_mut_slice()?;
-                for req_i in 0..b {
-                    let mut pos = seq_starts[req_i] as usize;
-                    let end = seq_starts[req_i + 1] as usize;
-                    while pos < end {
-                        let glen = (end - pos).min(usize::from(group_width));
-                        gs_host[num_groups] = pos as i32;
-                        gl_host[num_groups] = glen as i32;
-                        num_groups += 1;
-                        pos += glen;
+                let mut stage_groups = |width: usize, mut index: usize| {
+                    for seq in seq_starts[..=b].windows(2) {
+                        let mut pos = seq[0] as usize;
+                        let end = seq[1] as usize;
+                        while pos < end {
+                            let len = (end - pos).min(width);
+                            gs_host[index] = pos as i32;
+                            gl_host[index] = len as i32;
+                            index += 1;
+                            pos += len;
+                        }
+                    }
+                    index
+                };
+                num_groups = stage_groups(usize::from(group_width), 0);
+                global_num_groups = num_groups;
+                if self.options.prefill_bm80_attn && group_width == 20 {
+                    let count = validated
+                        .iter()
+                        .map(|&(_, _, len)| len.div_ceil(80))
+                        .sum::<usize>();
+                    if num_groups + count <= self.options.max_step_tokens {
+                        global_group_width = 80;
+                        global_group_offset = num_groups;
+                        global_num_groups = stage_groups(80, num_groups) - num_groups;
                     }
                 }
             }
@@ -2127,6 +2243,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         )?;
 
         if use_grouped_attn {
+            let staged_groups = global_group_offset + global_num_groups;
             self.stream.copy_from_host_prefix_async(
                 self.scratch
                     .group_starts_host
@@ -2136,7 +2253,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     .group_starts_dev
                     .as_ref()
                     .expect("group_starts_dev"),
-                num_groups,
+                staged_groups,
             )?;
             self.stream.copy_from_host_prefix_async(
                 self.scratch
@@ -2147,7 +2264,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     .group_lens_dev
                     .as_ref()
                     .expect("group_lens_dev"),
-                num_groups,
+                staged_groups,
             )?;
         }
 
@@ -2156,9 +2273,21 @@ impl<'ctx> Inkling2Executor<'ctx> {
         } else {
             total_tokens
         };
-        let global_splits = global_attn_splits(attn_rows, max_pos, self.kernels.sms());
-        let swa_splits = if self.options.swa_splitk_attn && group_width != 20 {
-            swa_attn_splits(attn_rows, max_pos, SLIDING_WINDOW, self.kernels.sms())
+        let global_rows = if use_grouped_attn {
+            global_num_groups
+        } else {
+            total_tokens
+        };
+        let sms = self.kernels.sms();
+        let global_splits = global_attn_splits(global_rows, max_pos, sms);
+        let swa_splits = if self.options.swa_splitk_fast {
+            if group_width == 20 {
+                swa_bm20_attn_splits(num_groups, max_pos, SLIDING_WINDOW, sms)
+            } else {
+                swa_fast_attn_splits(attn_rows, max_pos, SLIDING_WINDOW, sms)
+            }
+        } else if self.options.swa_splitk_attn && group_width != 20 {
+            swa_attn_splits(attn_rows, max_pos, SLIDING_WINDOW, sms)
         } else {
             1
         };
@@ -2176,6 +2305,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
             skip_logits: logit_rows == 0,
             group_width,
             num_groups,
+            global_group_width,
+            global_num_groups,
+            global_group_offset,
         };
         let m_graphable = if self.options.full_graph_buckets {
             total_tokens <= FULL_GRAPH_MAX_M
@@ -2365,6 +2497,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 )?;
             }
         }
+        if self.options.batched_message_gate {
+            preplan_batched_message_gate(&self.blas, m32)?;
+        }
         if unembed_m != 0 {
             self.blas.preplan_bf16_to_f32(
                 CUBLAS_WORKSPACE_BYTES,
@@ -2392,6 +2527,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
             swa_splits,
             group_width,
             num_groups,
+            global_group_width,
+            global_num_groups,
+            global_group_offset,
             ..
         } = bucket;
         let m_i32 = m as i32;
@@ -2399,7 +2537,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let h_i32 = HIDDEN_SIZE as i32;
         let mh = m * HIDDEN_SIZE;
         let mh_i32 = mh as i32;
-        let attn_residual_kernel = if self.options.fast_ops {
+        let attn_residual_kernel = if self.options.fast_ops_v2 {
+            "attn_residual_fast_v2_cuda"
+        } else if self.options.fast_ops {
             "attn_residual_fast_cuda"
         } else {
             "attn_residual_cuda"
@@ -2561,8 +2701,23 @@ impl<'ctx> Inkling2Executor<'ctx> {
 
             // 2. Optional MessageGate (q, k, v branches) + input RMSNorm(s).
             let shared_swa_input = !is_global && !has_messages;
+            let controllers = if has_messages {
+                layer.controllers.as_ref()
+            } else {
+                None
+            };
             let mut packed_norm_out = None;
-            if fused_attn_norm {
+            if let Some(MessageGateControllers::Batched(weights)) = controllers {
+                let out = self.scratch.norm_qkv_bf16.as_ref().unwrap();
+                let (norm, norm_stride) = match &layer.norm_and_sconv {
+                    LayerNormAndSconv::Swa { attn_norm, .. } => (attn_norm, 0),
+                    LayerNormAndSconv::Global { packed_norm, .. } => {
+                        (packed_norm.as_ref().unwrap(), h_i32)
+                    }
+                };
+                self.enqueue_batched_message_gate(m, is_global, weights, norm, norm_stride, out)?;
+                packed_norm_out = Some(out);
+            } else if fused_attn_norm {
                 let (norm, dest) = match &layer.norm_and_sconv {
                     LayerNormAndSconv::Swa { attn_norm, .. } => {
                         (attn_norm, &self.scratch.norm_q_bf16)
@@ -2627,37 +2782,19 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     } else {
                         self.scratch.x_f32.as_arg()
                     };
-                    let normed_src = if has_messages {
-                        let controllers = layer
-                            .controllers
-                            .as_ref()
-                            .expect("core layers always carry controllers");
-                        let msg_arg = self.scratch.msg_out_f32.as_arg_at(branch * mh)?;
-                        let dst_arg = self.scratch.mg_parts_f32.as_arg_at(branch * mh)?;
-                        self.enqueue_message_gate(
+                    if let Some(MessageGateControllers::Separate(branches)) = controllers {
+                        self.enqueue_message_gate_rmsnorm(
                             m,
                             h_arg,
-                            msg_arg,
-                            &controllers[branch],
-                            dst_arg,
+                            self.scratch.msg_out_f32.as_arg_at(branch * mh)?,
+                            &branches[branch],
+                            self.scratch.mg_parts_f32.as_arg_at(branch * mh)?,
+                            norm_weights[branch],
+                            norm_outs[branch],
                         )?;
-                        self.scratch.mg_parts_f32.as_arg_at(branch * mh)?
                     } else {
-                        h_arg
-                    };
-                    self.stream.launch(
-                        self.kernels.function("rmsnorm_f32_to_bf16_cuda"),
-                        self.kernels
-                            .config("rmsnorm_f32_to_bf16_cuda", [m_u32, 1, 1], 0),
-                        &[
-                            normed_src,
-                            norm_weights[branch].as_arg(),
-                            norm_outs[branch].as_arg(),
-                            m_i32.into(),
-                            h_i32.into(),
-                            RMS_NORM_EPS.into(),
-                        ],
-                    )?;
+                        self.enqueue_norm_f32(m, h_arg, norm_weights[branch], norm_outs[branch])?;
+                    }
                 }
             }
 
@@ -2785,7 +2922,32 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         None,
                     )
                 }
-                LayerKvWeights::Fused { wkv } => {
+                LayerKvWeights::CoreSwaStacked { wkv } if !shared_swa_input => {
+                    debug_assert!(packed_norm_out.is_some());
+                    self.blas.gemm_bf16_strided_batched(
+                        &self.stream,
+                        &self.scratch.cublas_workspace,
+                        x_k,
+                        wkv,
+                        &self.scratch.moe_partial_bf16,
+                        x_k_offset,
+                        0,
+                        0,
+                        m_u32,
+                        KV_DIM as u32,
+                        HIDDEN_SIZE as u32,
+                        2,
+                        (KV_DIM * HIDDEN_SIZE) as i64,
+                        mh as i64,
+                        (m * KV_DIM) as i64,
+                    )?;
+                    (
+                        self.scratch.moe_partial_bf16.as_arg(),
+                        self.scratch.moe_partial_bf16.as_arg_at(m * KV_DIM)?,
+                        None,
+                    )
+                }
+                LayerKvWeights::Fused { wkv } | LayerKvWeights::CoreSwaStacked { wkv } => {
                     debug_assert!(shared_swa_input);
                     self.gemm_bf16(
                         x_k,
@@ -2896,34 +3058,38 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     (k_static_w, v_static_w, Some(kd_arg), Some(vd_arg))
                 }
             };
-            for (input, weight, dynamic, state, window, output) in [
-                (
-                    k_arg,
-                    kw,
-                    kd,
-                    &visit_sconv.k_state,
-                    &visit_sconv.k_window,
-                    &self.scratch.k_sconv_bf16,
-                ),
-                (
-                    v_arg,
-                    vw,
-                    vd,
-                    &visit_sconv.v_state,
-                    &visit_sconv.v_window,
-                    &self.scratch.v_sconv_bf16,
-                ),
-            ] {
-                self.enqueue_sconv(
-                    sconv_shape,
-                    KV_DIM,
-                    input,
-                    weight,
-                    dynamic,
-                    state,
-                    window,
-                    SconvOutput::Bf16(output.as_arg()),
-                )?;
+            if self.options.fast_ops_v2 && kd.is_none() {
+                self.enqueue_static_kv_sconv(sconv_shape, k_arg, v_arg, kw, vw, visit_sconv)?;
+            } else {
+                for (input, weight, dynamic, state, window, output) in [
+                    (
+                        k_arg,
+                        kw,
+                        kd,
+                        &visit_sconv.k_state,
+                        &visit_sconv.k_window,
+                        &self.scratch.k_sconv_bf16,
+                    ),
+                    (
+                        v_arg,
+                        vw,
+                        vd,
+                        &visit_sconv.v_state,
+                        &visit_sconv.v_window,
+                        &self.scratch.v_sconv_bf16,
+                    ),
+                ] {
+                    self.enqueue_sconv(
+                        sconv_shape,
+                        KV_DIM,
+                        input,
+                        weight,
+                        dynamic,
+                        state,
+                        window,
+                        SconvOutput::Bf16(output.as_arg()),
+                    )?;
+                }
             }
 
             // 5. QKV prep + KV cache scatter + Attention (40 SWA vs 8 Global visits).
@@ -2961,10 +3127,15 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     )?;
                     if swa_splits > 1 {
                         if num_groups > 0 {
+                            let split_kernel = if group_width == 20 {
+                                SWA_BM20_SPLIT
+                            } else {
+                                SWA_BM5_SPLIT
+                            };
                             self.stream.launch(
-                                self.kernels.function(SWA_BM5_SPLIT),
+                                self.kernels.function(split_kernel),
                                 self.kernels.config(
-                                    SWA_BM5_SPLIT,
+                                    split_kernel,
                                     [num_groups as u32, swa_splits, 8],
                                     0,
                                 ),
@@ -3113,16 +3284,19 @@ impl<'ctx> Inkling2Executor<'ctx> {
                             1_i32.into(),
                         ],
                     )?;
-                    if num_groups > 0 {
-                        let kernel = if group_width == 20 {
-                            "inkling_global_prefill_bm20_cuda"
-                        } else {
-                            "inkling_global_prefill_bm5_cuda"
+                    if global_num_groups > 0 {
+                        let kernel = match global_group_width {
+                            80 => GLOBAL_BM80,
+                            20 => "inkling_global_prefill_bm20_cuda",
+                            _ => "inkling_global_prefill_bm5_cuda",
                         };
                         self.stream.launch(
                             self.kernels.function(kernel),
-                            self.kernels
-                                .config(kernel, [num_groups as u32, global_splits, 8], 0),
+                            self.kernels.config(
+                                kernel,
+                                [global_num_groups as u32, global_splits, 8],
+                                self.kernels.shared_memory_bytes(kernel),
+                            ),
                             &[
                                 self.scratch.q_ready_bf16.as_arg(),
                                 self.scratch.r_ready_bf16.as_arg(),
@@ -3136,12 +3310,12 @@ impl<'ctx> Inkling2Executor<'ctx> {
                                     .group_starts_dev
                                     .as_ref()
                                     .expect("group_starts_dev")
-                                    .as_arg(),
+                                    .as_arg_at(global_group_offset)?,
                                 self.scratch
                                     .group_lens_dev
                                     .as_ref()
                                     .expect("group_lens_dev")
-                                    .as_arg(),
+                                    .as_arg_at(global_group_offset)?,
                                 self.scratch.global_partial_o.as_arg(),
                                 self.scratch.global_partial_m.as_arg(),
                                 self.scratch.global_partial_l.as_arg(),
@@ -3330,35 +3504,24 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         1_i32.into(),
                     ],
                 )?;
-                let mlp_norm_src = if has_messages {
-                    let controllers = layer
-                        .controllers
-                        .as_ref()
-                        .expect("core layers always carry controllers");
-                    self.enqueue_message_gate(
+                if let Some(controllers) = controllers {
+                    self.enqueue_message_gate_rmsnorm(
                         m,
                         self.scratch.mlp_hidden_f32.as_arg(),
                         self.scratch.msg_out_f32.as_arg_at(3 * mh)?,
-                        &controllers[3],
+                        controllers.mlp(),
                         self.scratch.mlp_gated_f32.as_arg(),
+                        &layer.mlp_norm,
+                        &self.scratch.mlp_in_bf16,
                     )?;
-                    self.scratch.mlp_gated_f32.as_arg()
                 } else {
-                    self.scratch.mlp_hidden_f32.as_arg()
-                };
-                self.stream.launch(
-                    self.kernels.function("rmsnorm_f32_to_bf16_cuda"),
-                    self.kernels
-                        .config("rmsnorm_f32_to_bf16_cuda", [m_u32, 1, 1], 0),
-                    &[
-                        mlp_norm_src,
-                        layer.mlp_norm.as_arg(),
-                        self.scratch.mlp_in_bf16.as_arg(),
-                        m_i32.into(),
-                        h_i32.into(),
-                        RMS_NORM_EPS.into(),
-                    ],
-                )?;
+                    self.enqueue_norm_f32(
+                        m,
+                        self.scratch.mlp_hidden_f32.as_arg(),
+                        &layer.mlp_norm,
+                        &self.scratch.mlp_in_bf16,
+                    )?;
+                }
             }
 
             // 8. Sigmoid top-8 router + E=128/K=8 align + NVFP4/MXFP8 Marlin MoE + SwiGLU + reduce.
@@ -3479,26 +3642,56 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 moe_block_size,
             )?;
 
-            // Deterministic rank-0..7 FP32-weighted reduction -> BF16 [M, 2304].
-            self.stream.launch(
-                self.kernels.function("moe_reduce_top8_bf16_cuda"),
-                self.kernels.config(
-                    "moe_reduce_top8_bf16_cuda",
-                    [m_u32, (HIDDEN_SIZE as u32).div_ceil(256), 1],
-                    0,
-                ),
-                &[
-                    self.scratch.moe_partial_bf16.as_arg(),
-                    self.scratch.topk_weights.as_arg(),
-                    self.scratch.moe_reduced_bf16.as_arg(),
-                    m_i32.into(),
-                    h_i32.into(),
-                    1_i32.into(),
-                ],
-            )?;
+            let fused_mlp_epilogue =
+                self.options.fast_ops_v2 && self.fused_projections_active && !sconv_shape.parallel;
+            if !fused_mlp_epilogue {
+                // Deterministic rank-0..7 FP32-weighted reduction -> BF16 [M, 2304].
+                self.stream.launch(
+                    self.kernels.function("moe_reduce_top8_bf16_cuda"),
+                    self.kernels.config(
+                        "moe_reduce_top8_bf16_cuda",
+                        [m_u32, (HIDDEN_SIZE as u32).div_ceil(256), 1],
+                        0,
+                    ),
+                    &[
+                        self.scratch.moe_partial_bf16.as_arg(),
+                        self.scratch.topk_weights.as_arg(),
+                        self.scratch.moe_reduced_bf16.as_arg(),
+                        m_i32.into(),
+                        h_i32.into(),
+                        1_i32.into(),
+                    ],
+                )?;
+            }
 
-            // 9. `mlp_sconv` + FP32->BF16 rounded residual update -> `x_f32`.
-            if self.fused_projections_active {
+            // 9. MLP short convolution and rounded residual update.
+            if fused_mlp_epilogue {
+                let kernel = "static_sconv4_moe_epilogue_cuda";
+                self.stream.launch(
+                    self.kernels.function(kernel),
+                    self.kernels.config(
+                        kernel,
+                        [b as u32, (HIDDEN_SIZE as u32).div_ceil(64), 1],
+                        0,
+                    ),
+                    &[
+                        self.scratch.moe_partial_bf16.as_arg(),
+                        self.scratch.topk_weights.as_arg(),
+                        layer.mlp_sconv.as_arg(),
+                        visit_sconv.mlp_state.as_arg(),
+                        visit_sconv.mlp_window.as_arg(),
+                        self.scratch.residual_f32.as_arg(),
+                        self.scratch.x_f32.as_arg(),
+                        self.scratch.x_bf16.as_arg(),
+                        self.scratch.req_slot_ids_dev.as_arg(),
+                        self.scratch.seq_starts_dev.as_arg(),
+                        (b as i32).into(),
+                        h_i32.into(),
+                        (SCONV_WINDOW_STRIDE as i32).into(),
+                        i32::from(record_window).into(),
+                    ],
+                )?;
+            } else if self.fused_projections_active {
                 self.enqueue_sconv(
                     sconv_shape,
                     HIDDEN_SIZE,
@@ -3704,6 +3897,85 @@ impl<'ctx> Inkling2Executor<'ctx> {
         Ok(())
     }
 
+    fn enqueue_static_kv_sconv(
+        &self,
+        shape: SconvShape,
+        k: KernelArg<'ctx, '_>,
+        v: KernelArg<'ctx, '_>,
+        kw: &DeviceBuffer<'ctx, u16>,
+        vw: &DeviceBuffer<'ctx, u16>,
+        pools: &VisitSconvPools<'ctx>,
+    ) -> Result<(), ExecutorError> {
+        let SconvShape {
+            m,
+            b,
+            record_window,
+            parallel,
+        } = shape;
+        let slots = self.scratch.req_slot_ids_dev.as_arg();
+        let starts = self.scratch.seq_starts_dev.as_arg();
+        let k_state = pools.k_state.as_arg();
+        let v_state = pools.v_state.as_arg();
+        let k_out = self.scratch.k_sconv_bf16.as_arg();
+        let v_out = self.scratch.v_sconv_bf16.as_arg();
+        let batch = KernelArg::from(b as i32);
+        let channels = KernelArg::from(KV_DIM as i32);
+        let tiles64 = 2 * (KV_DIM as u32).div_ceil(64);
+        if parallel {
+            let kernel = "static_kv_sconv4_par_cuda";
+            self.stream.launch(
+                self.kernels.function(kernel),
+                self.kernels
+                    .config(kernel, [m as u32, 2 * (KV_DIM as u32).div_ceil(256), 1], 0),
+                &[
+                    k.clone(),
+                    v.clone(),
+                    kw.as_arg(),
+                    vw.as_arg(),
+                    k_state.clone(),
+                    v_state.clone(),
+                    k_out,
+                    v_out,
+                    slots.clone(),
+                    starts.clone(),
+                    batch.clone(),
+                    channels.clone(),
+                ],
+            )?;
+            let kernel = "sconv4_advance_state_dual_cuda";
+            self.stream.launch(
+                self.kernels.function(kernel),
+                self.kernels.config(kernel, [b as u32, tiles64, 1], 0),
+                &[k, k_state, v, v_state, slots, starts, batch, channels],
+            )?;
+        } else {
+            let kernel = "static_kv_sconv4_cuda";
+            self.stream.launch(
+                self.kernels.function(kernel),
+                self.kernels.config(kernel, [b as u32, tiles64, 1], 0),
+                &[
+                    k,
+                    v,
+                    kw.as_arg(),
+                    vw.as_arg(),
+                    k_state,
+                    v_state,
+                    pools.k_window.as_arg(),
+                    pools.v_window.as_arg(),
+                    k_out,
+                    v_out,
+                    slots,
+                    starts,
+                    batch,
+                    channels,
+                    (SCONV_WINDOW_STRIDE as i32).into(),
+                    i32::from(record_window).into(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn enqueue_sconv<'a>(
         &'a self,
@@ -3722,7 +3994,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
             record_window,
             parallel,
         } = shape;
-        let channel_tiles = (channels as u32).div_ceil(256);
+        let use_epilogue_64 = self.options.fast_ops_v2
+            && !parallel
+            && matches!(&output, SconvOutput::Epilogue { .. });
+        let tile_width = if use_epilogue_64 { 64 } else { 256 };
+        let channel_tiles = (channels as u32).div_ceil(tile_width);
         let grid = [if parallel { m } else { b } as u32, channel_tiles, 1];
         let slot_ids = self.scratch.req_slot_ids_dev.as_arg();
         let starts = self.scratch.seq_starts_dev.as_arg();
@@ -3813,7 +4089,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 None,
                 false,
             ) => launch(
-                "static_sconv4_epilogue_cuda",
+                if use_epilogue_64 {
+                    "static_sconv4_epilogue_64_cuda"
+                } else {
+                    "static_sconv4_epilogue_cuda"
+                },
                 &[
                     input.clone(),
                     w,
@@ -3882,7 +4162,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
         norm: &DeviceBuffer<'ctx, u16>,
         out: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
-        let kernel = "attn_residual_rmsnorm_bf16_cuda";
+        let kernel = if self.options.fast_ops_v2 {
+            "attn_residual_rmsnorm_bf16_v2_cuda"
+        } else {
+            "attn_residual_rmsnorm_bf16_cuda"
+        };
         self.stream.launch(
             self.kernels.function(kernel),
             self.kernels.config(kernel, [m as u32, 1, 1], 0),
@@ -3946,13 +4230,16 @@ impl<'ctx> Inkling2Executor<'ctx> {
         Ok((kv.as_arg(), dynamic.as_arg()))
     }
 
-    fn enqueue_message_gate(
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_message_gate_rmsnorm(
         &self,
         m: usize,
         hidden_arg: KernelArg<'ctx, '_>,
         message_arg: KernelArg<'ctx, '_>,
         weights: &MessageGateDeviceWeights<'ctx>,
         out_arg: KernelArg<'ctx, '_>,
+        norm: &DeviceBuffer<'ctx, u16>,
+        norm_out: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
         let m_u32 = m as u32;
         let m_i32 = m as i32;
@@ -3970,7 +4257,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                             weights.down.as_arg(),
                             forget.as_arg(),
                             gain.as_arg(),
-                            out_arg,
+                            out_arg.clone(),
                             m_i32.into(),
                             h_i32.into(),
                             (GATE_RANK as i32).into(),
@@ -4031,7 +4318,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                             message_arg,
                             self.scratch.mg_forget_f32.as_arg(),
                             self.scratch.mg_gain_f32.as_arg(),
-                            out_arg,
+                            out_arg.clone(),
                             m_i32.into(),
                             h_i32.into(),
                         ],
@@ -4074,13 +4361,13 @@ impl<'ctx> Inkling2Executor<'ctx> {
                             message_arg,
                             self.scratch.mg_gate_bf16.as_arg(),
                             forget_gain.as_arg(),
-                            out_arg,
+                            out_arg.clone(),
                             m_i32.into(),
                             h_i32.into(),
                             (GATE_RANK as i32).into(),
                         ],
                     )?;
-                    return Ok(());
+                    return self.enqueue_norm_f32(m, out_arg, norm, norm_out);
                 }
                 // Reuse `logits_f32` (`[M, 201024]` FP32, dead until step 11, 0 B extra VRAM)
                 // as the packed `[M, 2*H]` FP32 `[forget, gain]` pre-activation buffer.
@@ -4094,6 +4381,18 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     (2 * HIDDEN_SIZE) as u32,
                     GATE_RANK as u32,
                 )?;
+                if self.options.fast_ops_v2 {
+                    return self.apply_message_gate_rmsnorm(
+                        m,
+                        hidden_arg,
+                        message_arg,
+                        norm,
+                        norm_out,
+                        1,
+                        0,
+                        0,
+                    );
+                }
                 self.stream.launch(
                     self.kernels.function("message_gate_apply_fg_cuda"),
                     self.kernels.config(
@@ -4105,14 +4404,145 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         hidden_arg,
                         message_arg,
                         self.scratch.logits_f32.as_arg(),
-                        out_arg,
+                        out_arg.clone(),
                         m_i32.into(),
                         h_i32.into(),
                     ],
                 )?;
             }
         }
+        self.enqueue_norm_f32(m, out_arg, norm, norm_out)
+    }
+
+    fn enqueue_norm_f32(
+        &self,
+        m: usize,
+        input: KernelArg<'ctx, '_>,
+        norm: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        let kernel = "rmsnorm_f32_to_bf16_cuda";
+        self.stream.launch(
+            self.kernels.function(kernel),
+            self.kernels.config(kernel, [m as u32, 1, 1], 0),
+            &[
+                input,
+                norm.as_arg(),
+                out.as_arg(),
+                (m as i32).into(),
+                (HIDDEN_SIZE as i32).into(),
+                RMS_NORM_EPS.into(),
+            ],
+        )?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_message_gate_rmsnorm(
+        &self,
+        m: usize,
+        hidden: KernelArg<'ctx, '_>,
+        message: KernelArg<'ctx, '_>,
+        norm: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        branches: i32,
+        hidden_stride: i32,
+        norm_stride: i32,
+    ) -> Result<(), ExecutorError> {
+        let kernel = "message_gate_apply_fg_rmsnorm_bf16_cuda";
+        self.stream.launch(
+            self.kernels.function(kernel),
+            self.kernels
+                .config(kernel, [m as u32, branches as u32, 1], 0),
+            &[
+                hidden,
+                message,
+                self.scratch.logits_f32.as_arg(),
+                norm.as_arg(),
+                out.as_arg(),
+                (m as i32).into(),
+                (HIDDEN_SIZE as i32).into(),
+                branches.into(),
+                hidden_stride.into(),
+                norm_stride.into(),
+                RMS_NORM_EPS.into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn enqueue_batched_message_gate(
+        &self,
+        m: usize,
+        is_global: bool,
+        weights: &BatchedMessageGateWeights<'ctx>,
+        norm: &DeviceBuffer<'ctx, u16>,
+        norm_stride: i32,
+        out: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        let h_branch_stride = if is_global { m as i32 } else { 0 };
+        let hidden = self.scratch.attn_res_out_f32.as_arg();
+        let message = self.scratch.msg_out_f32.as_arg();
+        let kernel = "batched_dual_rmsnorm_concat_bf16_cuda";
+        self.stream.launch(
+            self.kernels.function(kernel),
+            self.kernels.config(kernel, [m as u32, 3, 1], 0),
+            &[
+                hidden.clone(),
+                message.clone(),
+                self.scratch.moe_gate_up_bf16.as_arg(),
+                (m as i32).into(),
+                (HIDDEN_SIZE as i32).into(),
+                3_i32.into(),
+                h_branch_stride.into(),
+                RMS_NORM_EPS.into(),
+            ],
+        )?;
+        let scratch = &self.scratch;
+        self.blas.gemm_bf16_strided_batched(
+            &self.stream,
+            &scratch.cublas_workspace,
+            &scratch.moe_gate_up_bf16,
+            &weights.attn_kv_down,
+            &scratch.moe_act_bf16,
+            0,
+            0,
+            0,
+            m as u32,
+            GATE_RANK as u32,
+            (2 * HIDDEN_SIZE) as u32,
+            3,
+            (GATE_RANK * 2 * HIDDEN_SIZE) as i64,
+            (m * 2 * HIDDEN_SIZE) as i64,
+            (m * GATE_RANK) as i64,
+        )?;
+        self.blas.gemm_bf16_to_f32_strided_batched(
+            &self.stream,
+            &scratch.cublas_workspace,
+            &scratch.moe_act_bf16,
+            &weights.attn_kv_fg,
+            &scratch.logits_f32,
+            0,
+            0,
+            0,
+            m as u32,
+            (2 * HIDDEN_SIZE) as u32,
+            GATE_RANK as u32,
+            3,
+            (2 * HIDDEN_SIZE * GATE_RANK) as i64,
+            (m * GATE_RANK) as i64,
+            (m * 2 * HIDDEN_SIZE) as i64,
+        )?;
+        self.apply_message_gate_rmsnorm(
+            m,
+            hidden,
+            message,
+            norm,
+            out,
+            3,
+            h_branch_stride,
+            norm_stride,
+        )
     }
 
     fn merge_attn_partials(
@@ -5044,6 +5474,7 @@ fn load_and_preprocess_weights<'ctx>(
     verified_ranges: Option<&VerifiedDeviceRanges>,
     fused_projections: bool,
     fast_ops: bool,
+    batched_message_gate: bool,
     defer_page_cache_drop: bool,
 ) -> Result<ModelWeights<'ctx>, ExecutorError> {
     let mut loader = TensorLoader {
@@ -5322,7 +5753,10 @@ fn load_and_preprocess_weights<'ctx>(
                 wk: load_packed("k")?,
                 wv: load_packed("v")?,
             }
-        } else if fused_projections && !is_global && !is_core_layer(layer_idx) {
+        } else if fused_projections
+            && !is_global
+            && (!is_core_layer(layer_idx) || batched_message_gate)
+        {
             let wkv = ctx.allocate::<u16>(KV_PACKED_DIM * HIDDEN_SIZE)?;
             loader.load_device_into(
                 &format!("{p}.attn.wk_dv.weight"),
@@ -5340,7 +5774,11 @@ fn load_and_preprocess_weights<'ctx>(
                 &wkv,
                 KV_DIM * HIDDEN_SIZE,
             )?;
-            LayerKvWeights::Fused { wkv }
+            if is_core_layer(layer_idx) {
+                LayerKvWeights::CoreSwaStacked { wkv }
+            } else {
+                LayerKvWeights::Fused { wkv }
+            }
         } else {
             LayerKvWeights::Split {
                 wk_dv: loader.load_device(
@@ -5413,8 +5851,23 @@ fn load_and_preprocess_weights<'ctx>(
         )?;
 
         let controllers = if is_core_layer(layer_idx) {
-            let mut branches = Vec::with_capacity(4);
-            for branch in ["attn", "k", "v", "mlp"] {
+            let load_fg = |loader: &mut TensorLoader<'_, 'ctx>,
+                           branch: &str,
+                           target: &DeviceBuffer<'ctx, u16>,
+                           offset| {
+                for (i, name) in ["forget", "gain"].into_iter().enumerate() {
+                    loader.load_device_into(
+                        &format!("{p}.controllers.{branch}.{name}_weight"),
+                        DType::Bf16,
+                        &[HIDDEN_SIZE as u64, GATE_RANK as u64],
+                        Layout::RowMajor,
+                        target,
+                        offset + i * HIDDEN_SIZE * GATE_RANK,
+                    )?;
+                }
+                Ok::<_, ExecutorError>(())
+            };
+            let load_single = |loader: &mut TensorLoader<'_, 'ctx>, branch: &str| {
                 let down = loader.load_device(
                     &format!("{p}.controllers.{branch}.down_weight"),
                     DType::Bf16,
@@ -5423,22 +5876,7 @@ fn load_and_preprocess_weights<'ctx>(
                 )?;
                 let up = if fused_projections {
                     let forget_gain = ctx.allocate::<u16>(2 * HIDDEN_SIZE * GATE_RANK)?;
-                    loader.load_device_into(
-                        &format!("{p}.controllers.{branch}.forget_weight"),
-                        DType::Bf16,
-                        &[HIDDEN_SIZE as u64, GATE_RANK as u64],
-                        Layout::RowMajor,
-                        &forget_gain,
-                        0,
-                    )?;
-                    loader.load_device_into(
-                        &format!("{p}.controllers.{branch}.gain_weight"),
-                        DType::Bf16,
-                        &[HIDDEN_SIZE as u64, GATE_RANK as u64],
-                        Layout::RowMajor,
-                        &forget_gain,
-                        HIDDEN_SIZE * GATE_RANK,
-                    )?;
+                    load_fg(loader, branch, &forget_gain, 0)?;
                     MessageGateUpWeights::Fused { forget_gain }
                 } else {
                     MessageGateUpWeights::Split {
@@ -5456,9 +5894,37 @@ fn load_and_preprocess_weights<'ctx>(
                         )?,
                     }
                 };
-                branches.push(MessageGateDeviceWeights { down, up });
-            }
-            Some(branches.try_into().ok().expect("4 controller branches"))
+                Ok::<_, ExecutorError>(MessageGateDeviceWeights { down, up })
+            };
+            Some(if batched_message_gate {
+                const BRANCH_WEIGHTS: usize = GATE_RANK * 2 * HIDDEN_SIZE;
+                let attn_kv_down = ctx.allocate::<u16>(3 * BRANCH_WEIGHTS)?;
+                let attn_kv_fg = ctx.allocate::<u16>(3 * BRANCH_WEIGHTS)?;
+                for (i, branch) in ["attn", "k", "v"].into_iter().enumerate() {
+                    let offset = i * BRANCH_WEIGHTS;
+                    loader.load_device_into(
+                        &format!("{p}.controllers.{branch}.down_weight"),
+                        DType::Bf16,
+                        &[GATE_RANK as u64, (2 * HIDDEN_SIZE) as u64],
+                        Layout::RowMajor,
+                        &attn_kv_down,
+                        offset,
+                    )?;
+                    load_fg(&mut loader, branch, &attn_kv_fg, offset)?;
+                }
+                MessageGateControllers::Batched(BatchedMessageGateWeights {
+                    attn_kv_down,
+                    attn_kv_fg,
+                    mlp: load_single(&mut loader, "mlp")?,
+                })
+            } else {
+                MessageGateControllers::Separate([
+                    load_single(&mut loader, "attn")?,
+                    load_single(&mut loader, "k")?,
+                    load_single(&mut loader, "v")?,
+                    load_single(&mut loader, "mlp")?,
+                ])
+            })
         } else {
             None
         };
@@ -6115,6 +6581,32 @@ fn allocate_scratch<'ctx>(
     })
 }
 
+fn preplan_batched_message_gate(blas: &Blas<'_>, m: u32) -> Result<(), ExecutorError> {
+    for (n, k, batch) in [(GATE_RANK, 2 * HIDDEN_SIZE, 3), (KV_DIM, HIDDEN_SIZE, 2)] {
+        blas.preplan_bf16_strided_batched(
+            CUBLAS_WORKSPACE_BYTES,
+            m,
+            n as u32,
+            k as u32,
+            batch,
+            (n * k) as i64,
+            (m as usize * k) as i64,
+            (m as usize * n) as i64,
+        )?;
+    }
+    blas.preplan_bf16_to_f32_strided_batched(
+        CUBLAS_WORKSPACE_BYTES,
+        m,
+        (2 * HIDDEN_SIZE) as u32,
+        GATE_RANK as u32,
+        3,
+        (2 * HIDDEN_SIZE * GATE_RANK) as i64,
+        (m as usize * GATE_RANK) as i64,
+        (m as usize * 2 * HIDDEN_SIZE) as i64,
+    )?;
+    Ok(())
+}
+
 /// P23 startup-only cuBLASLt autotuning across all fixed Inkling-2-Mini dense shapes.
 fn run_startup_cublaslt_autotune<'ctx>(
     blas: &mut Blas<'ctx>,
@@ -6144,12 +6636,19 @@ fn run_startup_cublaslt_autotune<'ctx>(
     let LayerNormAndSconv::Global { k_weight_proj, .. } = &global_layer.norm_and_sconv else {
         unreachable!("layer 5 is global");
     };
-    let core_ctrl = &weights.layers[CORE_START]
+    let core_ctrl = match weights.layers[CORE_START]
         .controllers
         .as_ref()
-        .expect("core layer 6 has controllers")[0];
+        .expect("core layer 6 has controllers")
+    {
+        MessageGateControllers::Separate(branches) => &branches[0],
+        MessageGateControllers::Batched(weights) => &weights.mlp,
+    };
 
     for m in ms {
+        if options.batched_message_gate {
+            preplan_batched_message_gate(blas, m)?;
+        }
         // BF16 -> BF16 dense shapes
         if fused_projections {
             let LayerQrsgWeights::Fused { wqrsg } = &l0.qrsg else {
@@ -6159,7 +6658,7 @@ fn run_startup_cublaslt_autotune<'ctx>(
                 unreachable!("fused_projections always fuses non-core SWA layer 0 kv");
             };
             let (kv_w, kv_out, kv_n) = match &global_layer.kv {
-                // Core SWA visits still use separate K and V projections.
+                // Without fast ops, the Global layer uses separate KV and dynamic projections.
                 LayerKvWeights::Split { wk_dv, .. } => (wk_dv, &scratch.k_proj_bf16, KV_DIM as u32),
                 LayerKvWeights::GlobalFused { wk, .. } => {
                     (&*wk, &scratch.moe_partial_bf16, GLOBAL_KV_PACKED_DIM as u32)
@@ -6175,19 +6674,15 @@ fn run_startup_cublaslt_autotune<'ctx>(
                     HIDDEN_SIZE as u32,
                 )
             });
-            let split_core_kv = if k_weight_proj.is_none() {
-                let LayerKvWeights::Split { wk_dv, .. } = &weights.layers[CORE_START].kv else {
-                    unreachable!("core SWA must keep split KV");
-                };
-                Some((
+            let split_core_kv = match &weights.layers[CORE_START].kv {
+                LayerKvWeights::Split { wk_dv, .. } if k_weight_proj.is_none() => Some((
                     &scratch.norm_q_bf16,
                     wk_dv,
                     &scratch.k_proj_bf16,
                     KV_DIM as u32,
                     HIDDEN_SIZE as u32,
-                ))
-            } else {
-                None
+                )),
+                _ => None,
             };
             let bf16_cases = [
                 Some((
