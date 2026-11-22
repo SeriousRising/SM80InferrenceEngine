@@ -42,6 +42,7 @@ SLIDING_WINDOW = 1024
 DSPARK_BLOCK_LEN = 8
 BN = 32
 BM_Q = 5
+BM20_Q = 20
 NUM_WARPS = 4
 MAX_STATIC_SMEM_BYTES = 48 * 1024
 DEFAULT_SM_COUNT = 74
@@ -63,6 +64,8 @@ STATIC_SMEM_BUDGETS: dict[str, int] = {
     "inkling_global_attn_merge_cuda": 0,
     "inkling_swa_prefill_bm5_cuda": 26_592,
     "inkling_global_prefill_bm5_cuda": 26_592,
+    "inkling_swa_prefill_bm20_cuda": 37_104,
+    "inkling_global_prefill_bm20_cuda": 37_104,
     "dspark_ctx_kv_rope_cache_cuda": 0,
     "dspark_bidir_block_attn_cuda": 23_936,
 }
@@ -300,45 +303,22 @@ KERNEL_CONFIGS: list[
             "D": HEAD_DIM,
         },
     ),
-    (
-        "inkling_swa_prefill_bm5_cuda",
-        REL_ATTN_CUBIN,
-        SWA_PREFILL_BM5_ARGUMENTS,
-        NUM_WARPS,
-        2,
-        0,
-        "(M, 8, 1)",
-        {
-            "HEADS": HEADS,
-            "KV_HEADS": KV_HEADS,
-            "GQA": GQA,
-            "D": HEAD_DIM,
-            "D_REL": D_REL,
-            "REL_EXTENT": REL_EXTENT,
-            "SLIDING_WINDOW": SLIDING_WINDOW,
-            "BN": BN,
-            "BM_Q": BM_Q,
-        },
-    ),
-    (
-        "inkling_global_prefill_bm5_cuda",
-        REL_ATTN_CUBIN,
-        GLOBAL_PREFILL_BM5_ARGUMENTS,
-        NUM_WARPS,
-        2,
-        0,
-        "(M, N, 8)",
-        {
-            "HEADS": HEADS,
-            "KV_HEADS": KV_HEADS,
-            "GQA": GQA,
-            "D": HEAD_DIM,
-            "D_REL": D_REL,
-            "REL_EXTENT": REL_EXTENT,
-            "BN": BN,
-            "BM_Q": BM_Q,
-        },
-    ),
+    *[
+        (
+            f"inkling_{kind}_prefill_bm{group_size}_cuda", REL_ATTN_CUBIN, arguments,
+            NUM_WARPS, 2, 0, grid,
+            {
+                "HEADS": HEADS, "KV_HEADS": KV_HEADS, "GQA": GQA, "D": HEAD_DIM,
+                "D_REL": D_REL, "REL_EXTENT": REL_EXTENT, "BN": BN, "BM_Q": group_size,
+                **window,
+            },
+        )
+        for group_size in (BM_Q, BM20_Q)
+        for kind, arguments, grid, window in (
+            ("swa", SWA_PREFILL_BM5_ARGUMENTS, "(M, 8, 1)", {"SLIDING_WINDOW": SLIDING_WINDOW}),
+            ("global", GLOBAL_PREFILL_BM5_ARGUMENTS, "(M, N, 8)", {}),
+        )
+    ],
     (
         "dspark_ctx_kv_rope_cache_cuda",
         DSPARK_ATTN_CUBIN,
@@ -423,12 +403,10 @@ def global_attn_splits(
     return best_s
 
 
-def build_bm5_groups(seq_starts: Sequence[int]) -> tuple[list[int], list[int]]:
-    """Split each sequence `[seq_starts[b] .. seq_starts[b + 1])` into <= BM_Q (5) groups.
-
-    Guarantees no group crosses a sequence/slot boundary and every emitted group length
-    satisfies `1 <= q_len <= BM_Q`.
-    """
+def build_prefill_groups(seq_starts: Sequence[int], group_size: int) -> tuple[list[int], list[int]]:
+    """Tile each sequence independently so all queries in a group share a KV slot."""
+    if group_size not in (BM_Q, BM20_Q):
+        raise ValueError(f"unsupported prefill group size: {group_size}")
     starts = [int(v) for v in seq_starts]
     if len(starts) < 2:
         return [], []
@@ -445,11 +423,15 @@ def build_bm5_groups(seq_starts: Sequence[int]) -> tuple[list[int], list[int]]:
             )
         pos = seg_start
         while pos < seg_end:
-            chunk = min(BM_Q, seg_end - pos)
+            chunk = min(group_size, seg_end - pos)
             group_starts.append(pos)
             group_lens.append(chunk)
             pos += chunk
     return group_starts, group_lens
+
+
+def build_bm5_groups(seq_starts: Sequence[int]) -> tuple[list[int], list[int]]:
+    return build_prefill_groups(seq_starts, BM_Q)
 
 
 def bm5_global_attn_splits(
