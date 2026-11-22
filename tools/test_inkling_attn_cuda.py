@@ -83,6 +83,8 @@ MAX_ABS_TOL_PREP = 5e-3
 # second sequence crosses the SWA ring and the global relative-bias boundary.
 BM20_GROUP_PAIRS = ((1, 5), (6, 13), (19, 20))
 BM20_SPLITS = (1, 4, 16)
+SWA_CHUNK_RING_STRIDE = SLIDING_WINDOW + 256
+SWA_CHUNK_STARTS = (SLIDING_WINDOW - 1, 2 * SWA_CHUNK_RING_STRIDE - 1)
 
 
 def bm20_prefill_cases():
@@ -138,6 +140,11 @@ def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> 
         },
         "test_T_values": list(TEST_TS),
         "swa_boundary_positions": list(SWA_BOUNDARY_POSITIONS),
+        "swa_chunk_wrap": {
+            "ring_stride": SWA_CHUNK_RING_STRIDE,
+            "start_positions": list(SWA_CHUNK_STARTS),
+            "step_tokens": 8,
+        },
         "global_boundary_positions": list(GLOBAL_BOUNDARY_POSITIONS),
         "dist_boundaries": list(DIST_BOUNDARIES),
         "global_split_sweep": list(SPLIT_SWEEP),
@@ -288,13 +295,12 @@ def reference_qkv_prep(
     k_out_cache = k_cache.copy()
     v_out_cache = v_cache.copy()
     stride = k_out_cache.shape[1]
-    eff_win = sliding_window_size if sliding_window_size > 0 else stride
     for tok in range(q_in.shape[0]):
         slot = int(slot_ids[tok])
         pos = int(positions[tok])
         if slot < 0 or pos < 0:
             continue
-        cpos = (pos % eff_win) if is_sliding else pos
+        cpos = (pos % stride) if is_sliding else pos
         if 0 <= cpos < stride:
             k_out_cache[slot, cpos] = k[tok]
             v_out_cache[slot, cpos] = v[tok]
@@ -333,8 +339,9 @@ def reference_inkling_attn(
             continue
         if is_sliding:
             k_end = pos + 1
-            k_start = max(0, k_end - sliding_window_size)
-            cpos = np.arange(k_start, k_end, dtype=np.int64) % sliding_window_size
+            window = sliding_window_size if sliding_window_size > 0 else SLIDING_WINDOW
+            k_start = max(0, k_end - window)
+            cpos = np.arange(k_start, k_end, dtype=np.int64) % stride
         else:
             k_start = 0
             k_end = min(pos + 1, stride)
@@ -485,6 +492,79 @@ def _bf16_tensor_to_np(t) -> np.ndarray:
     return t.detach().float().cpu().numpy()
 
 
+def swa_chunk_wrap_inputs(start: int, stride: int) -> tuple[np.ndarray, np.ndarray]:
+    positions = np.arange(start, start + 8, dtype=np.int32)
+    v_cache = np.zeros((1, stride, KV_HEADS, HEAD_DIM), dtype=np.float32)
+    oldest_positions = positions - SLIDING_WINDOW + 1
+    v_cache[0, oldest_positions % stride] = 1
+    return positions, v_cache
+
+
+def check_swa_chunk_wrap(driver, fns, device, stream, scale) -> list[dict[str, Any]]:
+    import torch
+
+    results = []
+    for start in SWA_CHUNK_STARTS:
+        sequential = None
+        for stride, width in (
+            (SLIDING_WINDOW, 1),
+            (SWA_CHUNK_RING_STRIDE, 1),
+            (SWA_CHUNK_RING_STRIDE, BM_Q),
+            (SWA_CHUNK_RING_STRIDE, BM20_Q),
+        ):
+            kernel = "inkling_swa_attn_cuda" if width == 1 else f"inkling_swa_prefill_bm{width}_cuda"
+            if kernel not in fns:
+                continue
+            positions, initial_v = swa_chunk_wrap_inputs(start, stride)
+            m = len(positions)
+            pos = torch.from_numpy(positions).to(device=device)
+            slots = torch.zeros_like(pos)
+            v_cache = _np_to_bf16_tensor(initial_v, device)
+            k_cache = torch.zeros_like(v_cache)
+            q = v_cache.new_zeros((m, HEADS, HEAD_DIM))
+            r = v_cache.new_zeros((m, HEADS, D_REL))
+            r[:, :, 0] = 1
+            k = v_cache.new_zeros((m, KV_HEADS, HEAD_DIM))
+            v = torch.full_like(k, -1)
+            q_scale, rel_scale = torch.ones_like(q[0]), torch.ones_like(r[0])
+            prepared_q, prepared_r, out = torch.empty_like(q), torch.empty_like(r), torch.empty_like(q)
+            projection = v_cache.new_zeros((D_REL, REL_EXTENT))
+            # Make overwriting any query's oldest key visible in the rounded output.
+            projection[0, SLIDING_WINDOW - 1] = 16
+            sink, gate = v_cache.new_zeros((m, HEADS)), torch.zeros_like(q)
+
+            g_starts, g_lens = build_prefill_groups([0, m], width) if width != 1 else ([], [])
+            group_args = [torch.tensor(x, dtype=torch.int32, device=device) for x in (g_starts, g_lens)]
+            step = 1 if stride == SLIDING_WINDOW else m
+            for offset in range(0, m, step):
+                rows = slice(offset, offset + step)
+                driver.launch(
+                    fns["inkling_qkv_prep_cuda"], (step, 10, 1), (128, 1, 1), 0,
+                    [q[rows], r[rows], k[rows], v[rows], q_scale, rel_scale, slots[rows],
+                     pos[rows], prepared_q[rows], prepared_r[rows], k_cache, v_cache,
+                     stride, SLIDING_WINDOW, 1, 0, LOG_SCALING_ALPHA,
+                     QK_L2_CLIP_THRESHOLD, REL_L2_CLIP_THRESHOLD, RMS_NORM_EPS, 0],
+                    stream,
+                )
+                driver.launch(
+                    fns[kernel], (step if width == 1 else len(g_starts), KV_HEADS, 1), (128, 1, 1), 0,
+                    [prepared_q[rows], prepared_r[rows], projection, sink[rows], gate[rows],
+                     k_cache, v_cache, slots[rows], pos[rows],
+                     *(group_args if width != 1 else []), out[rows],
+                     stride, SLIDING_WINDOW, REL_EXTENT, scale],
+                    stream,
+                )
+            torch.cuda.synchronize(device)
+            output = _bf16_tensor_to_np(out)
+            if stride == SLIDING_WINDOW:
+                np.testing.assert_array_equal(output, 0.5)
+                sequential = output
+            else:
+                np.testing.assert_array_equal(output, sequential)
+                results.append({"start": start, "group": width, "max_abs_err": 0.0})
+    return results
+
+
 def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, Any]:
     import torch
 
@@ -512,6 +592,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         "swa_attn": [],
         "swa_prefill_bm5": [],
         "swa_prefill_bm20": [],
+        "swa_chunk_wrap": [],
         "global_prefill_bm20": [],
         "global_attn": [],
         "global_prefill_bm5": [],
@@ -522,6 +603,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
     # 1. inkling_qkv_prep_cuda + inkling_rel_logits_cuda
     for label, is_sliding, stride, positions in (
         ("swa_ring_wrap", True, SLIDING_WINDOW, np.array(SWA_BOUNDARY_POSITIONS, dtype=np.int32)),
+        ("swa_extended_ring_wrap", True, SWA_CHUNK_RING_STRIDE, np.array([1023, 1024, 1279, 1280], dtype=np.int32)),
         ("global_log_scaling", False, 10000, np.array(GLOBAL_BOUNDARY_POSITIONS, dtype=np.int32)),
     ):
         m = int(positions.shape[0])
@@ -754,6 +836,8 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 "max_abs_err": round(err, 6),
                 "us": round(us, 2),
             })
+
+    results["swa_chunk_wrap"] = check_swa_chunk_wrap(driver, fns, device, stream, scale)
 
     # 3. inkling_global_attn_split_cuda + inkling_global_attn_merge_cuda
     g_stride = 9216

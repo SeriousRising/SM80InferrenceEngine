@@ -330,6 +330,13 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         self.functions.contains_key(name)
     }
 
+    pub(crate) fn supports_swa_slot_stride(&self, name: &str) -> bool {
+        self.specs
+            .get(name)
+            .and_then(|spec| spec.constexprs.get("SWA_RING_USES_SLOT_STRIDE"))
+            == Some(&1)
+    }
+
     pub(crate) fn has_fused_projection_ops(&self) -> bool {
         self.has_function("unpack_qrsg_bf16_cuda")
             && self.has_function("unpack_kv_bf16_cuda")
@@ -873,6 +880,7 @@ fn validate_inkling_moe_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     8
                 };
                 if spec.num_warps != 8
+                    || spec.shared_memory_bytes != 0
                     || spec.constexprs.get("EXPERTS").copied() != Some(128)
                     || spec.constexprs.get("TOPK").copied() != Some(8)
                     || spec.constexprs.get("MOE_BLOCK_SIZE").copied() != Some(block)

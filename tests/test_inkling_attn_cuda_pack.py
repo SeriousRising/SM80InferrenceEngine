@@ -232,7 +232,7 @@ void write_bin(const std::string& path, const std::vector<T>& data) {
 }
 
 void run_qkv_prep(const std::string& dir,
-                  int M, int num_slots, int stride, int sliding_window,
+                  int M, int num_slots, int stride, int /*sliding_window*/,
                   int is_sliding, int n_floor, float alpha,
                   float qk_thresh, float rel_thresh, float eps, int use_vnorm) {
     auto q_in = read_bin<uint16_t>(dir + "/q_in.bin");
@@ -249,6 +249,8 @@ void run_qkv_prep(const std::string& dir,
     std::vector<uint16_t> r_out(M * HEADS * D_REL, 0);
     std::vector<uint16_t> k_cache(static_cast<size_t>(num_slots) * stride * KV_HEADS * D, 0);
     std::vector<uint16_t> v_cache(static_cast<size_t>(num_slots) * stride * KV_HEADS * D, 0);
+    if (std::ifstream(dir + "/k.bin")) k_cache = read_bin<uint16_t>(dir + "/k.bin");
+    if (std::ifstream(dir + "/v.bin")) v_cache = read_bin<uint16_t>(dir + "/v.bin");
     std::vector<uint16_t> rel_logits(M * HEADS * 1024, 0);
 
     for (int tok = 0; tok < M; ++tok) {
@@ -309,8 +311,7 @@ void run_qkv_prep(const std::string& dir,
         }
 
         if (slot < 0 || pos < 0) continue;
-        int eff_win = (sliding_window > 0) ? sliding_window : stride;
-        int cpos = (is_sliding != 0) ? (pos % eff_win) : pos;
+        int cpos = (is_sliding != 0) ? (pos % stride) : pos;
         if (cpos < 0 || cpos >= stride) continue;
 
         for (int kh = 0; kh < KV_HEADS; ++kh) {
@@ -420,7 +421,7 @@ void run_inkling_attn(const std::string& dir,
                     for (int r_i = 0; r_i < BN; ++r_i) {
                         int32_t k_pos = tile_k0 + r_i;
                         if (slot >= 0 && k_pos >= 0 && k_pos < k_end) {
-                            int32_t cpos = is_swa ? (k_pos % sliding_window) : k_pos;
+                            int32_t cpos = is_swa ? (k_pos % stride) : k_pos;
                             if (cpos >= 0 && cpos < stride) {
                                 int64_t base = ((static_cast<int64_t>(slot) * stride + cpos) * KV_HEADS + kv_head) * D;
                                 for (int d = 0; d < D; ++d) {
@@ -804,7 +805,7 @@ void run_inkling_attn_bm5(const std::string& dir,
                         for (int r_i = 0; r_i < BN; ++r_i) {
                             int32_t k_pos = tile_k0 + r_i;
                             if (slot >= 0 && k_pos >= group_k_start && k_pos < group_k_end) {
-                                int32_t cpos = is_swa ? (k_pos % eff_win) : k_pos;
+                                int32_t cpos = is_swa ? (k_pos % stride) : k_pos;
                                 if (cpos >= 0 && cpos < stride) {
                                     int64_t base = ((static_cast<int64_t>(slot) * stride + cpos) * KV_HEADS + kv_head) * D;
                                     for (int d = 0; d < D; ++d) {
@@ -1449,10 +1450,11 @@ BM20_HOST_MAIN = r"""
 dim3_stub threadIdx{}, blockIdx{}, blockDim{128, 1, 1}, gridDim{};
 int main(int argc, char** argv) {
     using device::run_block;
-    assert(argc == 5);
+    assert(argc == 5 || argc == 6);
     const std::string dir = argv[1];
     const bool swa = std::stoi(argv[2]);
     const int splits = std::stoi(argv[3]), stride = std::stoi(argv[4]);
+    const int width = argc == 6 ? std::stoi(argv[5]) : 20;
     auto read_bf = [&](const char* name) { return read_bin<__nv_bfloat16>(dir + "/" + name + ".bin"); };
     auto q = read_bf("q"), r = read_bf("r"), proj = read_bf("rel_proj"), sink = read_bf("sink");
     auto k = read_bf("k"), v = read_bf("v"), gate = read_bf("gate");
@@ -1465,7 +1467,17 @@ int main(int argc, char** argv) {
     const unsigned kh = 3;
     for (unsigned grp = 0; grp < starts.size(); ++grp) {
         for (int split = 0; split < splits; ++split) {
-            if (swa) {
+            if (swa && width == 1) {
+                blockIdx = {grp, kh, 0};
+                run_block([&] { device::inkling_swa_attn_cuda(
+                    q.data(), r.data(), proj.data(), sink.data(), gate.data(), k.data(), v.data(),
+                    slots.data(), pos.data(), out.data(), stride, 1024, 1024, scale); });
+            } else if (swa && width == 5) {
+                blockIdx = {grp, kh, 0};
+                run_block([&] { device::inkling_swa_prefill_bm5_cuda(
+                    q.data(), r.data(), proj.data(), sink.data(), gate.data(), k.data(), v.data(),
+                    slots.data(), pos.data(), starts.data(), lens.data(), out.data(), stride, 1024, 1024, scale); });
+            } else if (swa) {
                 blockIdx = {grp, kh, 0};
                 run_block([&] { device::inkling_swa_prefill_bm20_cuda(
                     q.data(), r.data(), proj.data(), sink.data(), gate.data(), k.data(), v.data(),
@@ -2127,18 +2139,16 @@ class InklingAttnCudaPackTest(unittest.TestCase):
         self.assertGreaterEqual(s_124k, 1)
         self.assertLessEqual(s_124k, inkling_attn_cuda.MAX_SPLITS)
 
-    def test_bm20_cuda_host_fragment_parity(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            d = Path(tmp)
-            # Keep the kernel bodies and entry points verbatim. Only replace the
-            # hardware operations and CUDA header stubs for this host translation.
-            cuda = inkling_attn_cuda.REL_ATTN_SOURCE.read_text()
-            first = cuda.index("__device__ __forceinline__ uint32_t smem_u32(")
-            last = cuda.index("__device__ __forceinline__ float warp_reduce_max(")
-            runtime = CUDA_RUNTIME_STUB.replace("#define __shared__", "#define __shared__ static")
-            (d / "cuda_runtime.h").write_text(runtime)
-            (d / "cuda_bf16.h").write_text(CUDA_BF16_STUB)
-            prefix = r"""
+    def _build_host_attention(self, d: Path) -> Path:
+        # Keep the kernel bodies and entry points verbatim. Only replace the
+        # hardware operations and CUDA header stubs for this host translation.
+        cuda = inkling_attn_cuda.REL_ATTN_SOURCE.read_text()
+        first = cuda.index("__device__ __forceinline__ uint32_t smem_u32(")
+        last = cuda.index("__device__ __forceinline__ float warp_reduce_max(")
+        runtime = CUDA_RUNTIME_STUB.replace("#define __shared__", "#define __shared__ static")
+        (d / "cuda_runtime.h").write_text(runtime)
+        (d / "cuda_bf16.h").write_text(CUDA_BF16_STUB)
+        prefix = r"""
 #include <cassert>
 #include <functional>
 #include <ucontext.h>
@@ -2150,15 +2160,20 @@ class InklingAttnCudaPackTest(unittest.TestCase):
 #include "cuda_bf16.h"
 namespace device {
 """
-            source = prefix + cuda[:first] + BM20_HOST_INTRINSICS + cuda[last:] + "}\n" + BM20_HOST_MAIN
-            source = source.replace("__shared__ alignas(16)", "alignas(16) __shared__")
-            (d / "host_bm20.cpp").write_text(source)
-            exe = d / "host_bm20"
-            subprocess.run([
-                "g++", "-std=c++17", "-O2", "-fno-strict-aliasing", "-I", str(d),
-                "-I", self._host_bin_dir.name, str(d / "host_bm20.cpp"), "-o", str(exe),
-            ], check=True)
+        source = prefix + cuda[:first] + BM20_HOST_INTRINSICS + cuda[last:] + "}\n" + BM20_HOST_MAIN
+        source = source.replace("__shared__ alignas(16)", "alignas(16) __shared__")
+        (d / "host_bm20.cpp").write_text(source)
+        exe = d / "host_bm20"
+        subprocess.run([
+            "g++", "-std=c++17", "-O2", "-fno-strict-aliasing", "-I", str(d),
+            "-I", self._host_bin_dir.name, str(d / "host_bm20.cpp"), "-o", str(exe),
+        ], check=True)
+        return exe
 
+    def test_bm20_cuda_host_fragment_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            exe = self._build_host_attention(d)
             rng = np.random.default_rng(820)
             def random_bf16(*shape):
                 return bf16_round(rng.standard_normal(shape, dtype=np.float32) * 0.5)
@@ -2219,6 +2234,65 @@ namespace device {
                                 np.testing.assert_array_equal(l[wrong_slot_row, 1:], 0)
                                 self.assertTrue(np.isneginf(m[l == 0]).all())
                                 np.testing.assert_array_equal(o[l == 0], 0)
+
+    def test_swa_chunk_matches_sequential_at_both_wrap_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            exe = self._build_host_attention(d)
+            window = inkling_attn_cuda.SLIDING_WINDOW
+            wide = test_inkling_attn_cuda.SWA_CHUNK_RING_STRIDE
+            projection = np.zeros((16, 1024), dtype=np.float32)
+            projection[0, window - 1] = 16
+            for name, data in (
+                ("rel_proj", projection),
+                ("q_scale", np.ones((24, 128), dtype=np.float32)),
+                ("rel_scale", np.ones((24, 16), dtype=np.float32)),
+            ):
+                _f32_to_bf16_u16(data).tofile(d / f"{name}.bin")
+            for start in test_inkling_attn_cuda.SWA_CHUNK_STARTS:
+                for stride, width in ((window, 1), (wide, 1), (wide, 5), (wide, 20)):
+                    with self.subTest(start=start, stride=stride, width=width):
+                        positions, initial_v = test_inkling_attn_cuda.swa_chunk_wrap_inputs(start, stride)
+                        _f32_to_bf16_u16(initial_v).tofile(d / "v.bin")
+                        np.zeros_like(initial_v, dtype=np.uint16).tofile(d / "k.bin")
+                        chunks = np.split(positions, len(positions)) if stride == window else [positions]
+                        outputs = []
+                        for pos in chunks:
+                            m = len(pos)
+                            q = np.zeros((m, 24, 128), dtype=np.float32)
+                            r = np.zeros((m, 24, 16), dtype=np.float32)
+                            r[:, :, 0] = 1
+                            k = np.zeros((m, 8, 128), dtype=np.float32)
+                            for name, data in (
+                                ("q_in", q), ("r_in", r), ("k_in", k), ("v_in", k - 1),
+                                ("sink", np.zeros((m, 24), dtype=np.float32)), ("gate", q),
+                            ):
+                                _f32_to_bf16_u16(data).tofile(d / f"{name}.bin")
+                            slots = np.zeros(m, dtype=np.int32)
+                            pos.tofile(d / "positions.bin")
+                            slots.tofile(d / "slot_ids.bin")
+                            self._run_host_bin([
+                                "qkv_prep", str(d), str(m), "1", str(stride), str(window),
+                                "1", "0", "0", "8", "8", "1e-5", "0",
+                            ])
+                            for dest, src in (("q", "q_out"), ("r", "r_out"), ("k", "k_cache_out"), ("v", "v_cache_out")):
+                                (d / f"{src}.bin").replace(d / f"{dest}.bin")
+                            starts, lens = (
+                                (range(m), [1] * m)
+                                if width == 1
+                                else inkling_attn_cuda.build_prefill_groups([0, m], width)
+                            )
+                            for name, data in (("slots", slots), ("pos", pos), ("starts", starts), ("lens", lens)):
+                                np.asarray(data, dtype=np.int32).tofile(d / f"{name}.bin")
+                            subprocess.run([str(exe), str(d), "1", "1", str(stride), str(width)], check=True)
+                            raw = np.fromfile(d / "out.bin", dtype=np.uint16).reshape(m, 24, 128)
+                            outputs.append(_bf16_u16_to_f32(raw[:, 9:12]))
+                        actual = np.concatenate(outputs)
+                        if stride == window:
+                            np.testing.assert_array_equal(actual, 0.5)
+                            sequential = actual
+                        else:
+                            np.testing.assert_array_equal(actual, sequential)
 
     def test_host_cpp_bm5_swa_prefill_mma_fragment_parity(self) -> None:
         rng = np.random.default_rng(505)

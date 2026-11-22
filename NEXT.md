@@ -4,7 +4,7 @@
 
 | Unit | Scope and evidence | State | Model, effort and review rounds |
 |---|---|---|---|
-| **IK10** | Integrate the IK7 residual and convolution kernels, IK8 BM20 attention, and IK9 E=128/M16 MoE. Add six opt-in flags to generate and serve. Mock CUDA verifies baseline selector compatibility, grouped-attention graph keys, one convolution commit launch, and a greedy DSpark graph with one result download and one final synchronization. | Local integration. Independent review and live SM80 validation pending. | Codex GPT-6.2 Sol, high effort. 0 independent integration review rounds in this worktree. |
+| **IK10** | Integrate the IK7 residual and convolution kernels, IK8 BM20 attention, and IK9 E=128/M16 MoE. Add six opt-in flags to generate and serve. Mock CUDA verifies baseline selector compatibility, grouped-attention graph keys, one convolution commit launch, and a greedy DSpark graph with one result download and one final synchronization. R1 fixes separate the physical SWA ring from the 1,024-token window, reject inactive or conflicting flags, and enforce zero dynamic shared memory for both E=128 aligners. Grouped SWA requires a rebuilt `inkling_attn_cuda` pack. | R1 fixes passed host parity, Rust and Python suites, and CUDA 12.9 and 13.0 compile checks. R2 review and live SM80 validation pending. | Codex GPT-6.2 Sol, high effort. R1 requested changes. |
 
 ## November 21 Inkling-2-Mini Inference Hill-Climb (`inference-optimisation` Skill, Units IK1–IK5 Complete & Qualified; `:18420` Restored)
 

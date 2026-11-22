@@ -759,7 +759,7 @@ struct SconvCommitTable<'ctx> {
 }
 
 struct StatePools<'ctx> {
-    swa_kv: Vec<KvPair<'ctx>>,          // 40 SWA-1024 KV pools
+    swa_kv: Vec<KvPair<'ctx>>,          // 40 SWA KV pools
     swa_rollback_kv: Vec<KvPair<'ctx>>, // 40 x [max_slots, 7, 1024] BF16 ring-wrap backup
     global_kv: Vec<KvPair<'ctx>>,       // 8 Global KV pools
     visit_kv_map: [VisitKvKind; NUM_VISITS],
@@ -916,6 +916,7 @@ pub struct Inkling2Executor<'ctx> {
     options: Inkling2ExecutorOptions,
     fused_projections_active: bool,
     prefill_bm5_active: bool,
+    swa_ring_stride: usize,
     max_verify_len: usize,
     footprint: Inkling2VramFootprint,
     graphs: HashMap<GraphBucketKey, GraphExec<'ctx>>,
@@ -937,7 +938,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let max_verify_len = validate_package_shape(package, &options)?;
 
         let kernels = Inkling2Kernels::load(ctx, kernel_dirs)?;
-        let m16_capacity = options.marlin_m16_moe || kernels.forced_moe_block_size() == Some(16);
+        let forced_moe_block_size = kernels.forced_moe_block_size();
+        if options.marlin_m16_moe && forced_moe_block_size == Some(8) {
+            return Err(ExecutorError::Manifest(
+                "--inkling-moe-m16 conflicts with --marlin-moe-fast-config that forces M8"
+                    .to_owned(),
+            ));
+        }
+        let m16_capacity = options.marlin_m16_moe || forced_moe_block_size == Some(16);
         for (requested, available, flag, requirement) in [
             (
                 options.fast_ops,
@@ -976,6 +984,32 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 )));
             }
         }
+        let grouped_attn = prefill_groups_enabled(&options, &kernels);
+        let prefill_bm5_active = options.prefill_bm5_attn && kernels.has_prefill_bm5_attn();
+        let swa_ring_stride = if grouped_attn {
+            for name in [
+                Some("inkling_qkv_prep_cuda"),
+                Some("inkling_swa_attn_cuda"),
+                (prefill_bm5_active || options.verify_bm5_attn)
+                    .then_some("inkling_swa_prefill_bm5_cuda"),
+                options
+                    .prefill_bm20_attn
+                    .then_some("inkling_swa_prefill_bm20_cuda"),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !kernels.supports_swa_slot_stride(name) {
+                    return Err(ExecutorError::Manifest(format!(
+                        "rebuild inkling_attn_cuda for grouped SWA: {name} must support a separate SWA ring stride"
+                    )));
+                }
+            }
+            // QKV scatters the entire step before the earliest query reads its window.
+            SLIDING_WINDOW + options.max_step_tokens
+        } else {
+            SLIDING_WINDOW
+        };
         let sms = kernels.sms();
 
         let mut footprint = Inkling2VramFootprint::estimate(
@@ -996,7 +1030,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         } else {
             0
         };
-        if prefill_groups_enabled(&options, &kernels) {
+        if grouped_attn {
             extra_scratch += 2 * m * size_of::<i32>();
         }
         if m16_capacity {
@@ -1005,9 +1039,16 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 - max_m_blocks_for(m))
                 * size_of::<i32>();
         }
+        let extra_swa_kv = NUM_SWA_VISITS
+            * 2
+            * options.max_slots
+            * (swa_ring_stride - SLIDING_WINDOW)
+            * KV_DIM
+            * 2;
+        footprint.swa_kv_bytes += extra_swa_kv;
         footprint.weights_bytes += extra_weights;
         footprint.scratch_bytes += extra_scratch;
-        footprint.total_bytes += extra_weights + extra_scratch;
+        footprint.total_bytes += extra_swa_kv + extra_weights + extra_scratch;
         let (free, total) = ctx.memory_info()?;
         if footprint.total_bytes.saturating_add(DEVICE_RESERVE_BYTES) > free {
             return Err(ExecutorError::DeviceMemory {
@@ -1047,7 +1088,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
 
         let fused_projections_active =
             options.fused_projections && kernels.has_fused_projection_ops();
-        let prefill_bm5_active = options.prefill_bm5_attn && kernels.has_prefill_bm5_attn();
 
         let scratch = allocate_scratch(ctx, &stream, &kernels, &options, m16_capacity)?;
         let weights = load_and_preprocess_weights(
@@ -1065,7 +1105,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         // Drop load-only range digest metadata so steady-state serving retains zero overhead.
         options.verified_ranges = None;
         options.host_tensors = None;
-        let pools = allocate_state_pools(ctx, &stream, &options)?;
+        let pools = allocate_state_pools(ctx, &stream, &options, swa_ring_stride)?;
 
         // Optional P23 static tuning load + startup-only cuBLASLt autotuning.
         if let Some(tuning) = &options.cublaslt_tuning {
@@ -1104,6 +1144,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             options,
             fused_projections_active,
             prefill_bm5_active,
+            swa_ring_stride,
             max_verify_len,
             footprint,
             graphs: HashMap::new(),
@@ -1314,9 +1355,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let committed_pos = self.slots[src_idx].committed_pos;
         if committed_pos >= 0 {
             let committed_len = (committed_pos + 1) as usize;
-            let swa_rows = committed_len.min(SLIDING_WINDOW);
+            let swa_rows = committed_len.min(self.swa_ring_stride);
             let swa_elems = swa_rows * KV_DIM;
-            let swa_stride = SLIDING_WINDOW * KV_DIM;
+            let swa_stride = self.swa_ring_stride * KV_DIM;
             for kv in &self.pools.swa_kv {
                 self.stream.copy_device_range(
                     &kv.k,
@@ -1545,7 +1586,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
         }
 
-        // Restore any SWA-1024 ring rows overwritten by rejected speculative draft tokens.
+        // Restore any SWA ring rows overwritten by rejected speculative draft tokens.
         for &(slot_idx, accepted, pending) in &validated {
             let keep = accepted + 1;
             if pending.swa_wrapped_saved && keep < pending.verify_len {
@@ -1693,12 +1734,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
         }
 
-        // Before speculative verify, back up any SWA-1024 ring rows that draft positions
-        // (1..len) would overwrite when wrapping past position 1024.
+        // Back up the SWA rows that speculative drafts will overwrite after the ring fills.
         let mut swa_saved_flags = vec![false; b];
         if verify {
             for (i, &(slot_idx, start_pos, len)) in validated.iter().enumerate() {
-                if len > 1 && start_pos + len > SLIDING_WINDOW {
+                if len > 1 && start_pos + len > self.swa_ring_stride {
                     self.backup_swa_draft_rows(slot_idx, start_pos, len)?;
                     swa_saved_flags[i] = true;
                 }
@@ -2566,7 +2606,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                             self.scratch.r_ready_bf16.as_arg(),
                             kv.k.as_arg(),
                             kv.v.as_arg(),
-                            (SLIDING_WINDOW as i32).into(),
+                            (self.swa_ring_stride as i32).into(),
                             (SLIDING_WINDOW as i32).into(),
                             1_i32.into(),
                             0_i32.into(),
@@ -2607,7 +2647,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                                     .expect("group_lens_dev")
                                     .as_arg(),
                                 self.scratch.attn_out_bf16.as_arg(),
-                                (SLIDING_WINDOW as i32).into(),
+                                (self.swa_ring_stride as i32).into(),
                                 (SLIDING_WINDOW as i32).into(),
                                 (REL_EXTENT as i32).into(),
                                 attn_scale.into(),
@@ -2629,7 +2669,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                                 self.scratch.slot_ids_dev.as_arg(),
                                 self.scratch.positions_dev.as_arg(),
                                 self.scratch.attn_out_bf16.as_arg(),
-                                (SLIDING_WINDOW as i32).into(),
+                                (self.swa_ring_stride as i32).into(),
                                 (SLIDING_WINDOW as i32).into(),
                                 (REL_EXTENT as i32).into(),
                                 attn_scale.into(),
@@ -3807,7 +3847,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         Ok(())
     }
 
-    /// Saves the `len - 1` SWA-1024 ring rows that speculative draft tokens `1..len` will
+    /// Saves the `len - 1` SWA ring rows that speculative draft tokens `1..len` will
     /// overwrite, so `commit(accepted)` can restore rejected ring entries in O(1).
     fn backup_swa_draft_rows(
         &self,
@@ -3816,10 +3856,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
         len: usize,
     ) -> Result<(), ExecutorError> {
         let draft_count = len - 1;
-        let first_ring = (start_pos + 1) % SLIDING_WINDOW;
-        let first_chunk = draft_count.min(SLIDING_WINDOW - first_ring);
+        let first_ring = (start_pos + 1) % self.swa_ring_stride;
+        let first_chunk = draft_count.min(self.swa_ring_stride - first_ring);
         let second_chunk = draft_count - first_chunk;
-        let swa_slot_base = slot_idx * SLIDING_WINDOW * KV_DIM;
+        let swa_slot_base = slot_idx * self.swa_ring_stride * KV_DIM;
         let bak_slot_base = slot_idx * MAX_SPEC_TOKENS * KV_DIM;
 
         for (kv, bak) in self.pools.swa_kv.iter().zip(&self.pools.swa_rollback_kv) {
@@ -3857,7 +3897,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         Ok(())
     }
 
-    /// Restores the rejected SWA-1024 ring rows `t in keep..verify_len` from backup.
+    /// Restores the rejected SWA ring rows `t in keep..verify_len` from backup.
     fn restore_swa_rejected_rows(
         &self,
         slot_idx: usize,
@@ -3868,10 +3908,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let start_pos = (pre_verify_pos + 1) as usize;
         let rejected = verify_len - keep;
         let bak_row_offset = keep - 1;
-        let first_ring = (start_pos + keep) % SLIDING_WINDOW;
-        let first_chunk = rejected.min(SLIDING_WINDOW - first_ring);
+        let first_ring = (start_pos + keep) % self.swa_ring_stride;
+        let first_chunk = rejected.min(self.swa_ring_stride - first_ring);
         let second_chunk = rejected - first_chunk;
-        let swa_slot_base = slot_idx * SLIDING_WINDOW * KV_DIM;
+        let swa_slot_base = slot_idx * self.swa_ring_stride * KV_DIM;
         let bak_slot_base = slot_idx * MAX_SPEC_TOKENS * KV_DIM;
 
         for (kv, bak) in self.pools.swa_kv.iter().zip(&self.pools.swa_rollback_kv) {
@@ -5294,9 +5334,10 @@ fn allocate_state_pools<'ctx>(
     ctx: &'ctx Context,
     stream: &Stream<'ctx>,
     options: &Inkling2ExecutorOptions,
+    swa_ring_stride: usize,
 ) -> Result<StatePools<'ctx>, ExecutorError> {
     let max_slots = options.max_slots;
-    let swa_elems = max_slots * SLIDING_WINDOW * KV_DIM;
+    let swa_elems = max_slots * swa_ring_stride * KV_DIM;
     let swa_rollback_elems = max_slots * MAX_SPEC_TOKENS * KV_DIM;
     let global_elems = max_slots * options.max_context * KV_DIM;
 

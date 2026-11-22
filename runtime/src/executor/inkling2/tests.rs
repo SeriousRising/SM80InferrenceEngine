@@ -518,6 +518,7 @@ fn write_mock_kernel_packs(root: &Path, include_fast: bool) -> Inkling2KernelDir
                 ("D", 128),
                 ("D_REL", 16),
                 ("SLIDING_WINDOW", 1024),
+                ("SWA_RING_USES_SLOT_STRIDE", 1),
             ],
         ),
         kernel_json(
@@ -544,7 +545,13 @@ fn write_mock_kernel_packs(root: &Path, include_fast: bool) -> Inkling2KernelDir
             2,
             0,
             "(M, 8, 1)",
-            &[("HEADS", 24), ("KV_HEADS", 8), ("GQA", 3), ("D", 128)],
+            &[
+                ("HEADS", 24),
+                ("KV_HEADS", 8),
+                ("GQA", 3),
+                ("D", 128),
+                ("SWA_RING_USES_SLOT_STRIDE", 1),
+            ],
         ),
         kernel_json(
             "inkling_global_attn_split_cuda",
@@ -1724,6 +1731,7 @@ fn append_bm5_optional_attn(dirs: &Inkling2KernelDirs) {
                 ("GQA", 3),
                 ("D", 128),
                 ("BM_Q", 5),
+                ("SWA_RING_USES_SLOT_STRIDE", 1),
             ],
         ),
         kernel_json(
@@ -2515,9 +2523,21 @@ fn manifest_tampering_sha256_missing_kernel_and_wrong_abi_are_rejected() {
 
 #[test]
 fn swa_ring_wrap_speculative_backup_and_restore_past_1024() {
+    check_swa_ring_rollback(false);
+}
+
+#[test]
+fn grouped_swa_forks_and_rolls_back_at_the_physical_wrap_boundary() {
+    check_swa_ring_rollback(true);
+}
+
+fn check_swa_ring_rollback(grouped: bool) {
     let ctx = mock_context();
     let dir = TempDir::new("swa-wrap");
     let kdirs = write_mock_kernel_packs(&dir.0, false);
+    if grouped {
+        append_bm5_optional_attn(&kdirs);
+    }
     let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
     let pkg = ExecutionPackage::parse(&pkg_bytes)
         .unwrap()
@@ -2527,9 +2547,32 @@ fn swa_ring_wrap_speculative_backup_and_restore_past_1024() {
     opts.max_slots = 2;
     opts.max_context = 2048;
     opts.max_step_tokens = 256;
+    opts.verify_bm5_attn = grouped;
+    let stride = if grouped { 1280 } else { 1024 };
     let mut exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts).unwrap();
 
     let req = exec.admit().unwrap();
+    let bytes_per_slot = stride * KV_DIM * size_of::<u16>();
+    assert_eq!(
+        exec.vram_footprint().swa_kv_bytes,
+        NUM_SWA_VISITS * 2 * 2 * bytes_per_slot
+    );
+    let first_k = exec.pools.swa_kv[0].k.address();
+    let check_fork = |exec: &mut Inkling2Executor<'_>, rows: usize| {
+        mock::clear_device_copies();
+        let forked = exec.fork(req).unwrap();
+        assert_eq!(
+            exec.committed_position(req).unwrap(),
+            exec.committed_position(forked).unwrap()
+        );
+        let copy = mock::device_copies()
+            .into_iter()
+            .find(|copy| copy.source == first_k)
+            .unwrap();
+        assert_eq!(copy.destination, first_k + bytes_per_slot as u64);
+        assert_eq!(copy.bytes, rows * KV_DIM * size_of::<u16>());
+        exec.release(forked).unwrap();
+    };
     // Advance to committed_pos = 1020 (next start_pos = 1021), which wraps mid-draft across 1024.
     for _ in 0..3 {
         exec.step(&[Inkling2StepRequest {
@@ -2545,8 +2588,6 @@ fn swa_ring_wrap_speculative_backup_and_restore_past_1024() {
     .unwrap();
     assert_eq!(exec.committed_position(req).unwrap(), 1020);
 
-    // Split wrap: start_pos = 1021, len = 8 -> draft positions 1022..=1028 ->
-    // first_chunk = 2 (1022, 1023), second_chunk = 5 (0..=4) -> 4 copies per SWA visit = 160!
     let bak_ranges: Vec<(u64, u64)> = exec
         .pools
         .swa_rollback_kv
@@ -2560,6 +2601,29 @@ fn swa_ring_wrap_speculative_backup_and_restore_past_1024() {
         .collect();
     let in_bak = |addr: u64| bak_ranges.iter().any(|&(lo, hi)| addr >= lo && addr < hi);
 
+    if grouped {
+        mock::clear_device_copies();
+        exec.step_verify(&[Inkling2StepRequest {
+            request: req,
+            token_ids: vec![2; MAX_VERIFY_LEN],
+        }])
+        .unwrap();
+        assert!(!mock::device_copies().iter().any(|c| in_bak(c.destination)));
+        assert!(mock::launches().iter().any(|launch| {
+            launch.name == "inkling_swa_prefill_bm5_cuda"
+                && launch.arguments[12..14] == [1280, 1024]
+        }));
+        exec.commit(&[(req, 1)]).unwrap();
+        exec.step(&[Inkling2StepRequest {
+            request: req,
+            token_ids: vec![1; 254],
+        }])
+        .unwrap();
+    }
+    assert_eq!(exec.committed_position(req).unwrap(), stride as i64 - 4);
+    check_fork(&mut exec, stride - 3);
+
+    // Split wrap: two draft rows at the end of the ring and five at the start.
     mock::clear_device_copies();
     exec.step_verify(&[Inkling2StepRequest {
         request: req,
@@ -2572,18 +2636,17 @@ fn swa_ring_wrap_speculative_backup_and_restore_past_1024() {
         .count();
     assert_eq!(bak_writes, NUM_SWA_VISITS * 4);
 
-    // Accept 1 draft token (keep = 2, rejected = 6: positions 1023 + 0..=4 -> 2 chunks = 160 restores).
+    // Accept one draft. The six rejected rows still span both sides of the wrap.
     mock::clear_device_copies();
     exec.commit(&[(req, 1)]).unwrap();
-    assert_eq!(exec.committed_position(req).unwrap(), 1022);
+    assert_eq!(exec.committed_position(req).unwrap(), stride as i64 - 2);
     let restore_reads = mock::device_copies()
         .iter()
         .filter(|c| in_bak(c.source))
         .count();
     assert_eq!(restore_reads, NUM_SWA_VISITS * 4);
 
-    // Contiguous wrap: now start_pos = 1023, len = 8 -> draft positions 1024..=1030 ->
-    // ring 0..=6 (1 contiguous chunk -> 80 backup copies).
+    // The next verify scatters all seven draft rows at the start of the ring.
     mock::clear_device_copies();
     exec.step_verify(&[Inkling2StepRequest {
         request: req,
@@ -2599,7 +2662,7 @@ fn swa_ring_wrap_speculative_backup_and_restore_past_1024() {
     // Accept 2 draft tokens (keep = 3, rejected = 5: ring 2..=6 -> 80 restore copies of 5 rows).
     mock::clear_device_copies();
     exec.commit(&[(req, 2)]).unwrap();
-    assert_eq!(exec.committed_position(req).unwrap(), 1025);
+    assert_eq!(exec.committed_position(req).unwrap(), stride as i64 + 1);
     let restore_contig: Vec<_> = mock::device_copies()
         .iter()
         .filter(|c| in_bak(c.source))
@@ -2609,6 +2672,7 @@ fn swa_ring_wrap_speculative_backup_and_restore_past_1024() {
     for copy in &restore_contig {
         assert_eq!(copy.bytes, 5 * KV_DIM * 2);
     }
+    check_fork(&mut exec, stride);
 }
 
 #[test]
@@ -4109,6 +4173,56 @@ fn verified_ranges_detects_post_preverify_file_replacement_and_in_place_mtime_re
 }
 
 #[test]
+fn inkling2_rejects_forced_m8_with_m16_enabled() {
+    let ctx = mock_context();
+    let dir = TempDir::new("inkling2-forced-m8");
+    let mut dirs = write_mock_kernel_packs(&dir.0, true);
+    append_wave2_moe(&dirs);
+    dirs.marlin_moe_fast_config = Some("marlin_nvfp4_fast_m8_k64_n128_t128_s3".to_owned());
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let options = Inkling2ExecutorOptions {
+        marlin_m16_moe: true,
+        ..mock_options(&dir.0)
+    };
+    assert!(matches!(
+        Inkling2Executor::load(&ctx, &pkg, &dirs, options),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("forces M8")
+    ));
+}
+
+#[test]
+fn inkling2_rejects_dynamic_shared_memory_on_e128_alignment_kernels() {
+    let ctx = mock_context();
+    let dir = TempDir::new("inkling2-align-smem");
+    let dirs = write_mock_kernel_packs(&dir.0, false);
+    append_wave2_moe(&dirs);
+    let path = dirs.inkling_moe_cuda.join("manifest.json");
+    let valid: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for name in ["marlin_moe_align8_e128_k8", "marlin_moe_align16_e128_k8"] {
+        let mut malformed = valid.clone();
+        let kernel = malformed["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|spec| spec["name"] == name)
+            .unwrap();
+        kernel["shared_memory_bytes"] = 4.into();
+        std::fs::write(&path, malformed.to_string()).unwrap();
+        let err = Inkling2Kernels::load(&ctx, &dirs)
+            .err()
+            .expect("malformed alignment manifest");
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(name)),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn wave2_packs_preserve_default_marlin_selection_and_opt_in_to_e128() {
     let ctx = mock_context();
     let dir = TempDir::new("wave2-moe");
@@ -4209,6 +4323,25 @@ fn wave2_dispatches_fast_ops_grouped_attention_and_m16_at_the_requested_shapes()
         marlin_m16_moe: true,
         ..mock_options(&dir.0)
     };
+    let attn_manifest = dirs.inkling_attn_cuda.join("manifest.json");
+    let rebuilt_manifest = std::fs::read(&attn_manifest).unwrap();
+    let mut legacy_manifest: serde_json::Value = serde_json::from_slice(&rebuilt_manifest).unwrap();
+    let prep = legacy_manifest["kernels"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|spec| spec["name"] == "inkling_qkv_prep_cuda")
+        .unwrap();
+    prep["constexprs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("SWA_RING_USES_SLOT_STRIDE");
+    std::fs::write(&attn_manifest, legacy_manifest.to_string()).unwrap();
+    assert!(matches!(
+        Inkling2Executor::load(&ctx, &pkg, &dirs, options.clone()),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("rebuild inkling_attn_cuda")
+            && msg.contains("inkling_qkv_prep_cuda")
+    ));
     let mut control = Inkling2Executor::load(
         &ctx,
         &pkg,
@@ -4222,6 +4355,7 @@ fn wave2_dispatches_fast_ops_grouped_attention_and_m16_at_the_requested_shapes()
         },
     )
     .unwrap();
+    std::fs::write(&attn_manifest, rebuilt_manifest).unwrap();
     let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
     assert_eq!(exec.scratch.sorted_token_ids.len(), 4096);
     assert_eq!(exec.scratch.expert_ids.len(), 528);
@@ -4240,7 +4374,11 @@ fn wave2_dispatches_fast_ops_grouped_attention_and_m16_at_the_requested_shapes()
             token_ids: vec![1],
         }])
         .unwrap();
-    let ctl_launches = mock::launches().len();
+    let control_launches = mock::launches();
+    let ctl_launches = control_launches.len();
+    assert!(control_launches.iter().any(|launch| {
+        launch.name == "inkling_swa_attn_cuda" && launch.arguments[10..12] == [1024, 1024]
+    }));
     let n_gemms = || {
         blas_mock::calls()
             .iter()
@@ -4258,6 +4396,12 @@ fn wave2_dispatches_fast_ops_grouped_attention_and_m16_at_the_requested_shapes()
     .unwrap();
     let launches = mock::launches();
     assert!(launches.len() < ctl_launches);
+    assert!(launches.iter().any(|launch| {
+        launch.name == "inkling_qkv_prep_cuda" && launch.arguments[12..15] == [1280, 1024, 1]
+    }));
+    assert!(launches.iter().any(|launch| {
+        launch.name == "inkling_swa_attn_cuda" && launch.arguments[10..12] == [1280, 1024]
+    }));
     assert_eq!(ctl_gemms - n_gemms(), 2 * NUM_GLOBAL_VISITS);
     assert!(
         launches
@@ -4288,6 +4432,9 @@ fn wave2_dispatches_fast_ops_grouped_attention_and_m16_at_the_requested_shapes()
         count("inkling_swa_prefill_bm20_cuda", [2, 8, 1]),
         NUM_SWA_VISITS
     );
+    assert!(mock::launches().iter().any(|launch| {
+        launch.name == "inkling_swa_prefill_bm20_cuda" && launch.arguments[12..14] == [1280, 1024]
+    }));
     assert_eq!(
         &exec
             .scratch

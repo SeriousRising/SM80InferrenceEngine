@@ -675,6 +675,28 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
+        if self.prefill_chunk <= 1 {
+            for (enabled, flag) in [
+                (self.inkling_prefill_bm5, "--inkling-prefill-bm5"),
+                (self.inkling_prefill_bm20, "--inkling-prefill-bm20"),
+            ] {
+                if enabled {
+                    return Err(format!("{flag} requires --prefill-chunk greater than 1"));
+                }
+            }
+        }
+        if self.inkling_moe_m16
+            && self
+                .options
+                .marlin_moe_fast_config
+                .as_deref()
+                .is_some_and(|name| name.starts_with("marlin_nvfp4_fast_m8_"))
+        {
+            return Err(
+                "--inkling-moe-m16 cannot be combined with an M8 --marlin-moe-fast-config"
+                    .to_owned(),
+            );
+        }
         for (enabled, flag) in [
             (self.inkling_moe_e128, "--inkling-moe-e128"),
             (self.inkling_moe_m16, "--inkling-moe-m16"),
@@ -745,6 +767,12 @@ impl EngineConfig {
         let drafts = self.effective_drafts();
         if inkling2 {
             let dspark_pkg = self.inkling2_dspark_package();
+            if self.inkling_verify_bm5 && (dspark_pkg.is_none() || drafts == 0) {
+                return Err(
+                    "--inkling-verify-bm5 requires a DSpark package and a positive draft count"
+                        .to_owned(),
+                );
+            }
             if drafts > 0 && dspark_pkg.is_none() {
                 return Err(
                     "--dspark-drafts / --mtp needs --dspark-package (or --mtp-package)".to_owned(),

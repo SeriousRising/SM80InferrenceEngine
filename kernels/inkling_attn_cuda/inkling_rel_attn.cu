@@ -239,7 +239,8 @@ __device__ __forceinline__ void inkling_rel_attn_impl(
     const int32_t slot = slot_ids_ptr[row];
     const int32_t pos = positions_ptr[row];
     const int32_t eff_win = (sliding_window_size > 0) ? sliding_window_size : SLIDING_WINDOW;
-    const bool pow2_win = IS_SWA && ((eff_win & (eff_win - 1)) == 0);
+    const int32_t ring_cap = kv_cache_slot_stride;
+    const bool pow2_ring = IS_SWA && ring_cap > 0 && ((ring_cap & (ring_cap - 1)) == 0);
     const int32_t eff_rel_extent = (rel_extent > 0) ? rel_extent : 0;
 
     int32_t k_start = 0;
@@ -303,7 +304,7 @@ __device__ __forceinline__ void inkling_rel_attn_impl(
             int32_t cache_pos = 0;
             if (in_range) {
                 if constexpr (IS_SWA) {
-                    cache_pos = pow2_win ? (k_pos & (eff_win - 1)) : (k_pos % eff_win);
+                    cache_pos = pow2_ring ? (k_pos & (ring_cap - 1)) : (k_pos % ring_cap);
                 } else {
                     cache_pos = k_pos;
                 }
@@ -616,7 +617,8 @@ __device__ __forceinline__ void inkling_rel_attn_bm5_impl(
 
     const int32_t slot = slot_ids_ptr[q_start];
     const int32_t eff_win = (sliding_window_size > 0) ? sliding_window_size : SLIDING_WINDOW;
-    const bool pow2_win = IS_SWA && ((eff_win & (eff_win - 1)) == 0);
+    const int32_t ring_cap = kv_cache_slot_stride;
+    const bool pow2_ring = IS_SWA && ring_cap > 0 && ((ring_cap & (ring_cap - 1)) == 0);
     const int32_t eff_rel_extent = (rel_extent > 0) ? rel_extent : 0;
 
     if (tid < BM_Q) {
@@ -725,7 +727,7 @@ __device__ __forceinline__ void inkling_rel_attn_bm5_impl(
             int32_t cache_pos = 0;
             if (in_range) {
                 if constexpr (IS_SWA) {
-                    cache_pos = pow2_win ? (k_pos & (eff_win - 1)) : (k_pos % eff_win);
+                    cache_pos = pow2_ring ? (k_pos & (ring_cap - 1)) : (k_pos % ring_cap);
                 } else {
                     cache_pos = k_pos;
                 }
@@ -1143,7 +1145,8 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
 
     const int32_t slot = slot_ids_ptr[q_start];
     const int32_t eff_win = (sliding_window_size > 0) ? sliding_window_size : SLIDING_WINDOW;
-    const bool pow2_win = IS_SWA && ((eff_win & (eff_win - 1)) == 0);
+    const int32_t ring_cap = kv_cache_slot_stride;
+    const bool pow2_ring = IS_SWA && ring_cap > 0 && ((ring_cap & (ring_cap - 1)) == 0);
     const int32_t eff_rel_extent = (rel_extent > 0) ? rel_extent : 0;
 
     if (tid < BM20_Q) {
@@ -1241,7 +1244,7 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
             int32_t cache_pos = 0;
             if (in_range) {
                 if constexpr (IS_SWA) {
-                    cache_pos = pow2_win ? (k_pos & (eff_win - 1)) : (k_pos % eff_win);
+                    cache_pos = pow2_ring ? (k_pos & (ring_cap - 1)) : (k_pos % ring_cap);
                 } else {
                     cache_pos = k_pos;
                 }

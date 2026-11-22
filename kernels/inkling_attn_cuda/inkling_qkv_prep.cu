@@ -88,7 +88,7 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 8) void inkling_qkv_prep_
     __nv_bfloat16* __restrict__ k_cache_ptr,
     __nv_bfloat16* __restrict__ v_cache_ptr,
     int32_t kv_cache_slot_stride,
-    int32_t sliding_window_size,
+    int32_t /*sliding_window_size*/,
     int32_t is_sliding,
     int32_t log_scaling_n_floor,
     float log_scaling_alpha,
@@ -180,8 +180,7 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 8) void inkling_qkv_prep_
     if (slot < 0 || pos < 0 || kv_cache_slot_stride <= 0) {
         return;
     }
-    const int32_t eff_win = (sliding_window_size > 0) ? sliding_window_size : kv_cache_slot_stride;
-    const int32_t cache_pos = (is_sliding != 0) ? (pos % eff_win) : pos;
+    const int32_t cache_pos = (is_sliding != 0) ? (pos % kv_cache_slot_stride) : pos;
     if (cache_pos < 0 || cache_pos >= kv_cache_slot_stride) {
         return;
     }

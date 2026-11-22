@@ -237,6 +237,7 @@ KERNEL_CONFIGS: list[
             "D": HEAD_DIM,
             "D_REL": D_REL,
             "SLIDING_WINDOW": SLIDING_WINDOW,
+            "SWA_RING_USES_SLOT_STRIDE": 1,
         },
     ),
     (
@@ -269,6 +270,7 @@ KERNEL_CONFIGS: list[
             "D_REL": D_REL,
             "REL_EXTENT": REL_EXTENT,
             "SLIDING_WINDOW": SLIDING_WINDOW,
+            "SWA_RING_USES_SLOT_STRIDE": 1,
             "BN": BN,
         },
     ),
@@ -315,7 +317,8 @@ KERNEL_CONFIGS: list[
         )
         for group_size in (BM_Q, BM20_Q)
         for kind, arguments, grid, window in (
-            ("swa", SWA_PREFILL_BM5_ARGUMENTS, "(M, 8, 1)", {"SLIDING_WINDOW": SLIDING_WINDOW}),
+            ("swa", SWA_PREFILL_BM5_ARGUMENTS, "(M, 8, 1)",
+             {"SLIDING_WINDOW": SLIDING_WINDOW, "SWA_RING_USES_SLOT_STRIDE": 1}),
             ("global", GLOBAL_PREFILL_BM5_ARGUMENTS, "(M, N, 8)", {}),
         )
     ],

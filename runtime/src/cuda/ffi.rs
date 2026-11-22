@@ -2037,6 +2037,11 @@ pub(crate) mod mock {
                     | "marlin_moe_align8_chunk256"
                     | "marlin_moe_align8_e128_k8"
                     | "marlin_moe_align16_e128_k8" => (7, &[4, 5, 6]),
+                    "inkling_qkv_prep_cuda" => (21, &[12, 13, 14, 15, 16, 17, 18, 19, 20]),
+                    "inkling_swa_attn_cuda" => (14, &[10, 11, 12, 13]),
+                    "inkling_swa_prefill_bm5_cuda" | "inkling_swa_prefill_bm20_cuda" => {
+                        (16, &[12, 13, 14, 15])
+                    }
                     "dspark_pack_rnn_in_cuda" => (10, &[5, 6, 7, 8, 9]),
                     "lm_topk_softcap_bf16_merge_cuda" => (9, &[6, 7, 8]),
                     "bf16_gemm_kernel" => (6, &[3, 4, 5]),

@@ -1282,6 +1282,50 @@ mod tests {
     use super::{arguments_from, mean, median, parse_ids, phase_summary, step_json};
 
     #[test]
+    fn rejects_inactive_or_conflicting_inkling_flags() {
+        for (flags, expected) in [
+            ("--inkling-verify-bm5", "--inkling-verify-bm5 requires"),
+            (
+                "--inkling-verify-bm5 --dspark-drafts 3",
+                "--inkling-verify-bm5 requires",
+            ),
+            (
+                "--inkling-verify-bm5 --dspark-package draft.qep --dspark-drafts 0",
+                "--inkling-verify-bm5 requires",
+            ),
+            (
+                "--inkling-prefill-bm5 --prefill-chunk 1",
+                "--inkling-prefill-bm5 requires",
+            ),
+            (
+                "--inkling-prefill-bm20 --prefill-chunk 1",
+                "--inkling-prefill-bm20 requires",
+            ),
+            (
+                "--inkling-moe-m16 --marlin-moe-fast --marlin-moe-fast-config \
+                 marlin_nvfp4_fast_m8_k64_n128_t128_s3",
+                "--inkling-moe-m16 cannot be combined",
+            ),
+        ] {
+            let mut args = vec![
+                "--package",
+                "inkling2_target.qep",
+                "--kernels",
+                "kernels_root",
+                "--prompt-ids",
+                "1,2",
+                "--output",
+                "out.json",
+            ];
+            args.extend(flags.split_ascii_whitespace());
+            let err = arguments_from(args.into_iter().map(str::to_owned))
+                .err()
+                .expect("invalid flag combination");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
     fn prompt_ids_and_latency_statistics_are_well_defined() {
         assert_eq!(parse_ids("1, 2  3").unwrap(), [1, 2, 3]);
         assert!(parse_ids("").is_err());
