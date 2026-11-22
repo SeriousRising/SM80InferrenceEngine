@@ -157,8 +157,11 @@ const INKLING_ATTN_REQUIRED: [&str; 4] = [
 
 pub(super) const SWA_SPLIT: &str = "inkling_swa_attn_split_cuda";
 pub(super) const SWA_BM5_SPLIT: &str = "inkling_swa_prefill_bm5_split_cuda";
+pub(super) const SWA_BM20_SPLIT: &str = "inkling_swa_prefill_bm20_split_cuda";
+pub(super) const GLOBAL_BM80: &str = "inkling_global_prefill_bm80_cuda";
+const GLOBAL_BM80_SMEM_BYTES: u32 = 92_800;
 
-const INKLING_ATTN_OPTIONAL: [&str; 9] = [
+const INKLING_ATTN_OPTIONAL: [&str; 11] = [
     "inkling_rel_logits_cuda",
     "inkling_swa_prefill_bm5_cuda",
     "inkling_global_prefill_bm5_cuda",
@@ -168,6 +171,8 @@ const INKLING_ATTN_OPTIONAL: [&str; 9] = [
     "inkling_global_prefill_bm20_cuda",
     SWA_SPLIT,
     SWA_BM5_SPLIT,
+    SWA_BM20_SPLIT,
+    GLOBAL_BM80,
 ];
 
 const INKLING_OPS_REQUIRED: [&str; 13] = [
@@ -266,7 +271,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
                 .collect::<Vec<_>>(),
             &NVFP4_OPTIONAL_ALIGN,
             validate_marlin_nvfp4_spec,
-            |name| NVFP4_GEMM_NAMES.contains(&name),
+            |spec| NVFP4_GEMM_NAMES.contains(&spec.name.as_str()),
             max_shared as u32,
         )?;
         let mut nvfp4_gemms = Vec::with_capacity(NVFP4_GEMM_NAMES.len());
@@ -300,7 +305,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
                 .collect::<Vec<_>>(),
             &INKLING_MOE_OPTIONAL,
             validate_inkling_moe_spec,
-            is_mxfp8_gemm,
+            |spec| is_mxfp8_gemm(&spec.name),
             max_shared as u32,
         )?;
         let mut mxfp8_gemms = Vec::new();
@@ -326,7 +331,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             &INKLING_ATTN_REQUIRED,
             &INKLING_ATTN_OPTIONAL,
             validate_inkling_attn_spec,
-            |_| false,
+            |spec| spec.shared_memory_bytes > 48 * 1024,
             max_shared as u32,
         )?;
         merge_pack(&mut specs, &mut functions, attn_specs, attn_fns)?;
@@ -477,6 +482,11 @@ impl<'ctx> Inkling2Kernels<'ctx> {
     ) -> LaunchConfig {
         let spec = &self.specs[name];
         LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], shared_memory_bytes)
+    }
+
+    #[allow(dead_code)] // The BM80 dispatch will use the manifest's dynamic shared-memory size.
+    pub(crate) fn shared_memory_bytes(&self, name: &str) -> u32 {
+        self.specs[name].shared_memory_bytes
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -716,7 +726,7 @@ fn load_native_pack<'ctx>(
     required: &[&str],
     optional: &[&str],
     validate_spec: fn(&KernelSpec) -> Result<(), ExecutorError>,
-    needs_optin_smem: impl Fn(&str) -> bool,
+    needs_optin_smem: impl Fn(&KernelSpec) -> bool,
     max_shared: u32,
 ) -> Result<(HashMap<String, KernelSpec>, HashMap<String, Function<'ctx>>), ExecutorError> {
     let manifest_path = directory.join("manifest.json");
@@ -740,6 +750,12 @@ fn load_native_pack<'ctx>(
             )));
         }
         validate_spec(&spec)?;
+        if needs_optin_smem(&spec) && spec.shared_memory_bytes > max_shared {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: {} B of dynamic shared memory exceeds the device limit of {} B",
+                spec.name, spec.shared_memory_bytes, max_shared
+            )));
+        }
         specs.insert(spec.name.clone(), spec);
     }
     for &name in required {
@@ -773,7 +789,7 @@ fn load_native_pack<'ctx>(
             modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin])?);
         }
         let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
-        if needs_optin_smem(&spec.name) {
+        if needs_optin_smem(spec) {
             function.set_max_dynamic_shared_memory(max_shared)?;
         }
         functions.insert(spec.name.clone(), function);
@@ -1136,7 +1152,16 @@ fn validate_inkling_moe_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
 }
 
 fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
-    if spec.num_warps != 4 || spec.shared_memory_bytes != 0 {
+    if spec.name == GLOBAL_BM80 {
+        if spec.num_warps != 8
+            || !(GLOBAL_BM80_SMEM_BYTES..=99 * 1024).contains(&spec.shared_memory_bytes)
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: expected num_warps=8 and {GLOBAL_BM80_SMEM_BYTES} B through 99 KiB of dynamic shared memory",
+                spec.name,
+            )));
+        }
+    } else if spec.num_warps != 4 || spec.shared_memory_bytes != 0 {
         return Err(ExecutorError::Manifest(format!(
             "{}: expected num_warps=4 and 0 dynamic shared memory",
             spec.name
@@ -1249,7 +1274,7 @@ fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ("rel_extent", "i32"),
             ("scale", "fp32"),
         ],
-        "inkling_global_prefill_bm5_cuda" | "inkling_global_prefill_bm20_cuda" => &[
+        "inkling_global_prefill_bm5_cuda" | "inkling_global_prefill_bm20_cuda" | GLOBAL_BM80 => &[
             ("q_ptr", "*bf16"),
             ("r_ptr", "*bf16"),
             ("rel_proj_ptr", "*bf16"),
@@ -1268,7 +1293,7 @@ fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ("num_splits", "i32"),
             ("scale", "fp32"),
         ],
-        SWA_BM5_SPLIT => &[
+        SWA_BM5_SPLIT | SWA_BM20_SPLIT => &[
             ("q_ptr", "*bf16"),
             ("r_ptr", "*bf16"),
             ("rel_proj_ptr", "*bf16"),

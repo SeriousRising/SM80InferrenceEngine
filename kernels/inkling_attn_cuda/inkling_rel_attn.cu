@@ -2,7 +2,7 @@
 // Raw SM80 CUDA BF16 Tensor-Core NoPE Banded-Relative + Dynamic Sink FlashAttention-2
 // kernels for Inkling-2-Mini (Unit I5).
 //
-// Nine entry points in one SM80 cubin (`inkling_rel_attn.cubin`):
+// Eleven entry points in one SM80 cubin (`inkling_rel_attn.cubin`):
 //   - inkling_swa_attn_cuda: Single-CTA SWA-1024 FlashAttention-2 with ring KV addressing,
 //     inline R @ rel_proj banded relative bias, dynamic sink online softmax, and fused
 //     BF16-round + sigmoid(gate_attn) epilogue. Grid = (M, 8, 1), block = 128 (4 warps).
@@ -24,6 +24,9 @@
 //     (BM_Q = 20) deep-context prefill with the BM5 ABIs and output layouts. Each of the 4 warps
 //     owns 5 queries (15/16 MMA rows) across all D = 128 dims, so one pass over the KV tiles
 //     serves 20 queries and scores, softmax and P stay in registers.
+//   - inkling_swa_prefill_bm20_split_cuda: the BM20 SWA tile with dual-BF16 Split-K partials.
+//   - inkling_global_prefill_bm80_cuda: eight warps with two 5-query tiles per warp.
+//     Grid = (num_groups, num_splits, 8), block = 256, dynamic smem = 92,800 B.
 //
 // Fixed Inkling-2-Mini geometry:
 //   HEADS = 24, KV_HEADS = 8, GQA = 3, D = 128, D_REL = 16, REL_EXTENT = 1024, BN = 32.
@@ -62,6 +65,10 @@ constexpr int BM_Q = 5;
 constexpr int BM_ROWS = BM_Q * GQA;             // 15 rows <= 16 (single m16n8k16 M-tile)
 constexpr int BM_ROWS_PER_WARP = 4;             // ceil(15 / 4) = 4 rows/warp
 constexpr int BM20_Q = 20;
+constexpr int BM80_WARPS = 8;
+constexpr int BM80_M_TILES = 2;
+constexpr int BM80_Q = BM80_WARPS * BM80_M_TILES * BM_Q;
+constexpr int BM80_THREADS = BM80_WARPS * 32;
 
 constexpr int NUM_WARPS = 4;
 constexpr int BM20_Q_PER_WARP = BM20_Q / NUM_WARPS;
@@ -1150,7 +1157,7 @@ __device__ __forceinline__ float quad_reduce_sum(float v) {
 // m16n8k16 M-tile (15 GQA head rows + zero row 15) over all D = 128 dims, so scores, the online
 // softmax and the P fragment stay in registers (no s_scores / s_p, no cross-warp reduction).
 // All 4 warps stream the same s_k / s_v tiles and always take part in every cp.async and barrier.
-template <bool IS_SWA>
+template <bool IS_SWA, bool SPLIT_OUT = !IS_SWA>
 __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
     const __nv_bfloat16* __restrict__ q_ptr,
     const __nv_bfloat16* __restrict__ r_ptr,
@@ -1174,8 +1181,8 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
     float scale
 ) {
     const int grp = static_cast<int>(blockIdx.x);
-    const int split = IS_SWA ? 0 : static_cast<int>(blockIdx.y);
-    const int kv_head = IS_SWA ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.z);
+    const int split = SPLIT_OUT ? static_cast<int>(blockIdx.y) : 0;
+    const int kv_head = SPLIT_OUT ? static_cast<int>(blockIdx.z) : static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -1255,11 +1262,11 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
     }
     const uint32_t num_keys = group_k_end > group_k_start ? group_k_end - group_k_start : 0;
     const int32_t num_tiles = (num_keys + BN - 1) / BN;
-    const int32_t eff_splits = IS_SWA ? 1 : (num_splits > 0 ? num_splits : 1);
+    const int32_t eff_splits = SPLIT_OUT && num_splits > 0 ? num_splits : 1;
     const int32_t tile_start =
-        IS_SWA ? 0 : static_cast<int32_t>((static_cast<int64_t>(split) * num_tiles) / eff_splits);
+        !SPLIT_OUT ? 0 : static_cast<int32_t>((static_cast<int64_t>(split) * num_tiles) / eff_splits);
     const int32_t tile_end =
-        IS_SWA ? num_tiles
+        !SPLIT_OUT ? num_tiles
                : static_cast<int32_t>((static_cast<int64_t>(split + 1) * num_tiles) / eff_splits);
 
     // This lane's two MMA rows of the warp's M-tile: r0 = g_id (0..7), r1 = g_id + 8 (8..15).
@@ -1279,13 +1286,13 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
     float o_acc[16][4] = {};
 
     // Quad-local online softmax state: the 4 lanes sharing g_id hold identical copies.
-    // Split 0 (and SWA) initializes (m = sink_logit * LOG2E, l = 1.0f, O = 0.0f).
+    // Split 0 (and direct output) initializes (m = sink_logit * LOG2E, l = 1.0f, O = 0.0f).
     // Splits > 0 initialize (m = -INFINITY, l = 0.0f, O = 0.0f).
     float row_max0 = -INFINITY;
     float row_norm0 = 0.0f;
     float row_max1 = -INFINITY;
     float row_norm1 = 0.0f;
-    if (IS_SWA || split == 0) {
+    if (!SPLIT_OUT || split == 0) {
         if (has_r0) {
             row_max0 = __bfloat162float(
                            sink_logits_ptr[static_cast<int64_t>(row0) * HEADS + head0]
@@ -1485,6 +1492,7 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
             //    (inactive rows have no valid column: m stays -INFINITY, alpha = 0, P = 0).
             const bool tile_needs_rel = IS_SWA ? (eff_rel_extent > 0) : (warp_has_rel || !warp_contig_pos);
             uint32_t p_reg[2][4];
+            uint32_t p_lo_reg[2][4];
             auto softmax_row = [&](int sub0, bool has, int r, int qi, int head,
                                    float& row_max, float& row_norm) {
                 const int32_t q_pos = has ? s_q_pos[qi] : -1;
@@ -1556,6 +1564,14 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
                     // Pack each row before softmax on the other row to shorten FP32 lifetimes.
                     const auto pair = __floats2bfloat162_rn(p0, p1);
                     p_reg[nt >> 1][(nt & 1) * 2 + sub0 / 2] = *reinterpret_cast<const uint32_t*>(&pair);
+                    if constexpr (IS_SWA && SPLIT_OUT) {
+                        const auto residual = __floats2bfloat162_rn(
+                            p0 - __bfloat162float(__low2bfloat16(pair)),
+                            p1 - __bfloat162float(__high2bfloat16(pair))
+                        );
+                        p_lo_reg[nt >> 1][(nt & 1) * 2 + sub0 / 2] =
+                            *reinterpret_cast<const uint32_t*>(&residual);
+                    }
                     tile_sum += p0;
                     tile_sum += p1;
                 }
@@ -1597,6 +1613,10 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
                     ldmatrix_x4_trans(vb0_0, vb1_0, vb0_1, vb1_1, v_addr);
                     mma_m16n8k16_bf16(o_acc[nt_pair * 2 + 0], p_reg[kt_p], vb0_0, vb1_0);
                     mma_m16n8k16_bf16(o_acc[nt_pair * 2 + 1], p_reg[kt_p], vb0_1, vb1_1);
+                    if constexpr (IS_SWA && SPLIT_OUT) {
+                        mma_m16n8k16_bf16(o_acc[nt_pair * 2 + 0], p_lo_reg[kt_p], vb0_0, vb1_0);
+                        mma_m16n8k16_bf16(o_acc[nt_pair * 2 + 1], p_lo_reg[kt_p], vb0_1, vb1_1);
+                    }
                 }
             }
 
@@ -1609,7 +1629,7 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
     }
 
     auto write_row = [&](int sub, int32_t row, int head, float row_max, float row_norm) {
-        if constexpr (IS_SWA) {
+        if constexpr (!SPLIT_OUT) {
             const float inv_l = row_norm > 0.0f ? 1.0f / fmaxf(row_norm, NORM_FLOOR) : 0.0f;
             const int64_t base = (static_cast<int64_t>(row) * HEADS + head) * D;
             #pragma unroll
@@ -1628,7 +1648,18 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
                     make_float2(o_acc[nt][sub], o_acc[nt][sub + 1]);
             }
             if (tid_g == 0) {
-                partial_m_ptr[idx] = (row_norm > 0.0f && isfinite(row_max)) ? row_max * LN2 : -INFINITY;
+                float m_nat = (row_norm > 0.0f && isfinite(row_max)) ? row_max * LN2 : -INFINITY;
+                if constexpr (IS_SWA) {
+                    if (split == 0 && row_norm == 1.0f) {
+                        const float sink = __bfloat162float(
+                            sink_logits_ptr[static_cast<int64_t>(row) * HEADS + head]
+                        );
+                        if (tile_start == tile_end || row_max == sink * LOG2E) {
+                            m_nat = sink;
+                        }
+                    }
+                }
+                partial_m_ptr[idx] = m_nat;
                 partial_l_ptr[idx] = row_norm;
             }
         }
@@ -1958,6 +1989,50 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 3) void inkling_swa_prefi
     );
 }
 
+extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 2) void inkling_swa_prefill_bm20_split_cuda(
+    const __nv_bfloat16* __restrict__ q_ptr,
+    const __nv_bfloat16* __restrict__ r_ptr,
+    const __nv_bfloat16* __restrict__ rel_proj_ptr,
+    const __nv_bfloat16* __restrict__ sink_logits_ptr,
+    const __nv_bfloat16* __restrict__ k_cache_ptr,
+    const __nv_bfloat16* __restrict__ v_cache_ptr,
+    const int32_t* __restrict__ slot_ids_ptr,
+    const int32_t* __restrict__ positions_ptr,
+    const int32_t* __restrict__ group_starts_ptr,
+    const int32_t* __restrict__ group_lens_ptr,
+    float* __restrict__ partial_o_ptr,
+    float* __restrict__ partial_m_ptr,
+    float* __restrict__ partial_l_ptr,
+    int32_t kv_cache_slot_stride,
+    int32_t sliding_window_size,
+    int32_t rel_extent,
+    int32_t num_splits,
+    float scale
+) {
+    inkling_rel_attn_bm20_impl<true, true>(
+        q_ptr,
+        r_ptr,
+        rel_proj_ptr,
+        sink_logits_ptr,
+        nullptr,
+        k_cache_ptr,
+        v_cache_ptr,
+        slot_ids_ptr,
+        positions_ptr,
+        group_starts_ptr,
+        group_lens_ptr,
+        nullptr,
+        partial_o_ptr,
+        partial_m_ptr,
+        partial_l_ptr,
+        kv_cache_slot_stride,
+        sliding_window_size,
+        rel_extent,
+        num_splits,
+        scale
+    );
+}
+
 extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 2) void inkling_swa_prefill_bm20_cuda(
     const __nv_bfloat16* __restrict__ q_ptr,
     const __nv_bfloat16* __restrict__ r_ptr,
@@ -2041,4 +2116,376 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 2) void inkling_global_pr
         num_splits,
         scale
     );
+}
+
+extern "C" __global__ __launch_bounds__(BM80_THREADS, 1) void inkling_global_prefill_bm80_cuda(
+    const __nv_bfloat16* __restrict__ q_ptr,
+    const __nv_bfloat16* __restrict__ r_ptr,
+    const __nv_bfloat16* __restrict__ rel_proj_ptr,
+    const __nv_bfloat16* __restrict__ sink_logits_ptr,
+    const __nv_bfloat16* __restrict__ k_cache_ptr,
+    const __nv_bfloat16* __restrict__ v_cache_ptr,
+    const int32_t* __restrict__ slot_ids_ptr,
+    const int32_t* __restrict__ positions_ptr,
+    const int32_t* __restrict__ group_starts_ptr,
+    const int32_t* __restrict__ group_lens_ptr,
+    float* __restrict__ partial_o_ptr,
+    float* __restrict__ partial_m_ptr,
+    float* __restrict__ partial_l_ptr,
+    int32_t kv_cache_slot_stride,
+    int32_t rel_extent,
+    int32_t num_splits,
+    float scale
+) {
+    const int grp = static_cast<int>(blockIdx.x);
+    const int split = static_cast<int>(blockIdx.y);
+    const int kv_head = static_cast<int>(blockIdx.z);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int r0 = lane >> 2;
+    const int r1 = r0 + 8;
+    const int tid_g = lane & 3;
+    const int ld_mat = lane >> 3;
+    const int ld_row_in_mat = lane & 7;
+    const int q_ld_row = (ld_mat & 1) * 8 + ld_row_in_mat;
+
+    const int q_start = group_starts_ptr[grp];
+    const int q_len = max(0, min(group_lens_ptr[grp], BM80_Q));
+    if (q_len == 0) {
+        return;
+    }
+
+    // All regions begin on a 16-byte boundary. The per-warp relative tile is reused
+    // once the preceding M-tile has packed its probabilities.
+    extern __shared__ __align__(16) uint8_t dyn_smem[];
+    using KvTile = __nv_bfloat16[BN * D];
+    using QueryTiles = __nv_bfloat16[BM80_WARPS][BM80_M_TILES][16][D];
+    using RelTiles = __nv_bfloat16[BM80_WARPS][16][BM20_REL_STRIDE];
+    static_assert(2 * sizeof(KvTile) + sizeof(QueryTiles) + sizeof(RelTiles) +
+                  BM80_Q * (sizeof(int32_t) + sizeof(uint32_t)) == 92'800);
+    auto* s_k = reinterpret_cast<__nv_bfloat16*>(dyn_smem);
+    auto* s_v = s_k + BN * D;
+    auto& s_q = *reinterpret_cast<QueryTiles*>(dyn_smem + 2 * sizeof(KvTile));
+    auto& s_rel = *reinterpret_cast<RelTiles*>(dyn_smem + 2 * sizeof(KvTile) + sizeof(QueryTiles));
+    auto* s_q_pos = reinterpret_cast<int32_t*>(
+        dyn_smem + 2 * sizeof(KvTile) + sizeof(QueryTiles) + sizeof(RelTiles)
+    );
+    auto* s_q_k_end = reinterpret_cast<uint32_t*>(s_q_pos + BM80_Q);
+
+    const int slot = slot_ids_ptr[q_start];
+    const int eff_rel_extent = max(rel_extent, 0);
+    if (tid < q_len) {
+        const int row = q_start + tid;
+        const int pos = positions_ptr[row];
+        s_q_pos[tid] = pos;
+        s_q_k_end[tid] = (slot >= 0 && slot_ids_ptr[row] == slot && pos >= 0 &&
+                         kv_cache_slot_stride > 0)
+            ? min(static_cast<uint32_t>(pos) + 1, static_cast<uint32_t>(kv_cache_slot_stride))
+            : 0;
+    }
+    __syncthreads();
+
+    uint32_t group_k_end = 0;
+    for (int qi = 0; qi < q_len; ++qi) {
+        group_k_end = max(group_k_end, s_q_k_end[qi]);
+    }
+    const int num_tiles = (group_k_end + BN - 1) / BN;
+    const int eff_splits = max(num_splits, 1);
+    const int tile_start = static_cast<int64_t>(split) * num_tiles / eff_splits;
+    const int tile_end = (static_cast<int64_t>(split) + 1) * num_tiles / eff_splits;
+
+    float o_acc[BM80_M_TILES][16][4] = {};
+    float row_max[BM80_M_TILES][2];
+    float row_norm[BM80_M_TILES][2];
+    const int warp_q0 = warp * BM80_M_TILES * BM_Q;
+    const int head0 = kv_head * GQA + r0 % GQA;
+    const int head1 = kv_head * GQA + r1 % GQA;
+    #pragma unroll
+    for (int m_sub = 0; m_sub < BM80_M_TILES; ++m_sub) {
+        const int sub_q0 = warp_q0 + m_sub * BM_Q;
+        const int active_rows = max(0, min(q_len - sub_q0, BM_Q)) * GQA;
+        auto init_row = [&](int r, int head, float& m, float& l) {
+            m = -INFINITY;
+            l = 0;
+            if (split == 0 && r < active_rows) {
+                const int64_t row = static_cast<int64_t>(q_start) + sub_q0 + r / GQA;
+                m = __bfloat162float(sink_logits_ptr[row * HEADS + head]) * LOG2E;
+                l = 1;
+            }
+        };
+        init_row(r0, head0, row_max[m_sub][0], row_norm[m_sub][0]);
+        init_row(r1, head1, row_max[m_sub][1], row_norm[m_sub][1]);
+        if (tile_start >= tile_end || active_rows == 0) {
+            continue;
+        }
+        auto& s_q_w = s_q[warp][m_sub];
+        // Stage this warp's Q[16, 128] M-tile into s_q (rows >= active_rows are zeros),
+        // XOR-swizzled like s_k so each kt slice loads as one ldmatrix.x4 (4 regs, not 32).
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            uint2 raw = {};
+            if (r < active_rows) {
+                const int64_t q_row_base =
+                    ((static_cast<int64_t>(q_start) + sub_q0 + r / GQA) * HEADS +
+                     (kv_head * GQA + (r % GQA))) *
+                    D;
+                raw = *reinterpret_cast<const uint2*>(q_ptr + q_row_base + lane * 4);
+            }
+            const int swiz_chunk = (lane >> 1) ^ (r & 7);
+            *reinterpret_cast<uint2*>(s_q_w[r] + swiz_chunk * 8 + (lane & 1) * 4) = raw;
+        }
+    }
+
+    auto issue_kv_async = [&](const __nv_bfloat16* cache, __nv_bfloat16* buffer, int tile) {
+        const int64_t slot_base =
+            (static_cast<int64_t>(slot) * kv_cache_slot_stride * KV_HEADS + kv_head) * D;
+        #pragma unroll
+        for (int iter = 0; iter < BN * (D / 8) / BM80_THREADS; ++iter) {
+            const int r = iter * 16 + (tid >> 4);
+            const int chunk = lane & 15;
+            const uint32_t pos = static_cast<uint32_t>(tile) * BN + r;
+            const bool valid = pos < group_k_end;
+            const int64_t cache_pos = valid ? pos : 0;
+            const auto* src = cache + slot_base + cache_pos * KV_HEADS * D + chunk * 8;
+            cp_async_cg_16_zfill(smem_u32(buffer + r * D + (chunk ^ (r & 7)) * 8), src, valid);
+        }
+        cp_async_commit();
+    };
+
+    if (tile_start < tile_end) {
+        issue_kv_async(k_cache_ptr, s_k, tile_start);
+        issue_kv_async(v_cache_ptr, s_v, tile_start);
+    }
+    for (int tile = tile_start; tile < tile_end; ++tile) {
+        const bool has_next = tile + 1 < tile_end;
+        const uint32_t tile_k0 = static_cast<uint32_t>(tile) * BN;
+        cp_async_wait<1>();
+        __syncthreads();
+
+        uint32_t p_reg[BM80_M_TILES][2][4];
+        #pragma unroll
+        for (int m_sub = 0; m_sub < BM80_M_TILES; ++m_sub) {
+            const int sub_q0 = warp_q0 + m_sub * BM_Q;
+            const int sub_q_len = max(0, min(q_len - sub_q0, BM_Q));
+            const int active_rows = sub_q_len * GQA;
+            // Both subtiles still have uniform control flow within each warp.
+            if (sub_q_len == 0) {
+                continue;
+            }
+            const int64_t sub_pos0 = s_q_pos[sub_q0];
+            bool contig = true;
+            #pragma unroll
+            for (int q = 1; q < BM_Q; ++q) {
+                if (q < sub_q_len && s_q_pos[sub_q0 + q] != sub_pos0 + q) {
+                    contig = false;
+                }
+            }
+            const int64_t d_base = sub_pos0 - (static_cast<int64_t>(tile_k0) + BN - 1);
+            const bool has_rel = contig && eff_rel_extent > 0 &&
+                d_base < eff_rel_extent && d_base + BM20_REL_DISTANCES - 1 >= 0;
+            auto& s_rel_w = s_rel[warp];
+            if (has_rel) {
+                // Directly gather the MMA A fragment. R is live only for the five bias MMAs.
+                auto load_r = [&](int r, int head, int d) -> uint32_t {
+                    if (r >= active_rows) return 0;
+                    const int64_t row = static_cast<int64_t>(q_start) + sub_q0 + r / GQA;
+                    const auto* src = r_ptr + (row * HEADS + head) * D_REL + d;
+                    return __ldg(reinterpret_cast<const uint32_t*>(src));
+                };
+                const int r_dim = 2 * tid_g;
+                const uint32_t r_frag[4] = {
+                    load_r(r0, head0, r_dim), load_r(r1, head1, r_dim),
+                    load_r(r0, head0, r_dim + 8), load_r(r1, head1, r_dim + 8),
+                };
+                // For query i and key column j, dist = d_base + i + BN - 1 - j.
+                const int64_t dist0 = d_base + lane;
+                const int64_t dist1 = dist0 + 32;
+                #pragma unroll 1
+                for (int d = 0; d < D_REL; ++d) {
+                    const int64_t proj_row = static_cast<int64_t>(d) * eff_rel_extent;
+                    s_rel_w[d][lane] = dist0 >= 0 && dist0 < eff_rel_extent
+                        ? __ldg(rel_proj_ptr + proj_row + dist0) : __nv_bfloat16{};
+                    if (lane + 32 < BM20_REL_STRIDE) {
+                        s_rel_w[d][lane + 32] = dist1 >= 0 && dist1 < eff_rel_extent
+                            ? __ldg(rel_proj_ptr + proj_row + dist1) : __nv_bfloat16{};
+                    }
+                }
+                __syncwarp();
+
+                #pragma unroll 1
+                for (int u0 = 0; u0 < BM20_REL_STRIDE; u0 += 8) {
+                    const int u = u0 + r0;
+                    const int d = 2 * tid_g;
+                    const auto b0 = __halves2bfloat162(s_rel_w[d][u], s_rel_w[d + 1][u]);
+                    const auto b1 = __halves2bfloat162(s_rel_w[d + 8][u], s_rel_w[d + 9][u]);
+                    float bias[4] = {};
+                    mma_m16n8k16_bf16(bias, r_frag, *reinterpret_cast<const uint32_t*>(&b0),
+                                        *reinterpret_cast<const uint32_t*>(&b1));
+                    // Each MMA overwrites only the eight projection columns its lanes just read.
+                    __syncwarp();
+                    const int out_u = u0 + 2 * tid_g;
+                    *reinterpret_cast<__nv_bfloat162*>(s_rel_w[r0] + out_u) =
+                        __floats2bfloat162_rn(bias[0], bias[1]);
+                    *reinterpret_cast<__nv_bfloat162*>(s_rel_w[r1] + out_u) =
+                        __floats2bfloat162_rn(bias[2], bias[3]);
+                }
+                __syncwarp();
+            }
+
+            auto& s_q_w = s_q[warp][m_sub];
+            // [16, 128] query tile times [32, 128] transposed keys.
+            float s_acc[4][4] = {};
+            #pragma unroll
+            for (int kt = 0; kt < 8; ++kt) {
+                const int q_chunk = kt * 2 + (ld_mat >> 1);
+                uint32_t q_frag[4];
+                ldmatrix_x4(
+                    q_frag[0], q_frag[1], q_frag[2], q_frag[3],
+                    smem_u32(s_q_w[q_ld_row] + (q_chunk ^ (q_ld_row & 7)) * 8)
+                );
+                const int k_chunk = kt * 2 + (ld_mat & 1);
+                #pragma unroll
+                for (int nt_pair = 0; nt_pair < 2; ++nt_pair) {
+                    const int k_row = nt_pair * 16 + ((ld_mat >> 1) * 8) + ld_row_in_mat;
+                    const int swiz_chunk = k_chunk ^ (k_row & 7);
+                    const uint32_t k_addr = smem_u32(s_k + k_row * D + swiz_chunk * 8);
+                    uint32_t b0_0, b1_0, b0_1, b1_1;
+                    ldmatrix_x4(b0_0, b1_0, b0_1, b1_1, k_addr);
+                    mma_m16n8k16_bf16(s_acc[nt_pair * 2 + 0], q_frag, b0_0, b1_0);
+                    mma_m16n8k16_bf16(s_acc[nt_pair * 2 + 1], q_frag, b0_1, b1_1);
+                }
+            }
+
+            auto softmax_row = [&](int sub, int r, int head, float& m, float& l) {
+                const int qi = sub_q0 + r / GQA;
+                const bool active = r < active_rows;
+                const int q_pos = active ? s_q_pos[qi] : -1;
+                const uint32_t q_end = active ? s_q_k_end[qi] : 0;
+                float tile_max = -INFINITY;
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int col = nt * 8 + 2 * tid_g + j;
+                        const uint32_t pos = tile_k0 + col;
+                        const bool valid = pos < q_end;
+                        float bias = 0.0f;
+                        if (valid && (has_rel || !contig)) {
+                            const int dist = q_pos - static_cast<int>(pos);
+                            if (dist < eff_rel_extent) {
+                                if (contig) {
+                                    bias = __bfloat162float(s_rel_w[r][r / GQA + BN - 1 - col]);
+                                } else {
+                                    const int64_t row = static_cast<int64_t>(q_start) + qi;
+                                    const auto* rv = r_ptr + (row * HEADS + head) * D_REL;
+                                    float dot = 0.0f;
+                                    #pragma unroll 1
+                                    for (int d = 0; d < D_REL; ++d) {
+                                        const auto rp = __ldg(rel_proj_ptr + static_cast<int64_t>(d) * eff_rel_extent + dist);
+                                        dot += __bfloat162float(__ldg(rv + d)) * __bfloat162float(rp);
+                                    }
+                                    bias = __bfloat162float(__float2bfloat16_rn(dot));
+                                }
+                            }
+                        }
+                        const float score = valid ? (s_acc[nt][sub + j] * scale + bias) * LOG2E
+                                                  : -INFINITY;
+                        s_acc[nt][sub + j] = score;
+                        tile_max = fmaxf(tile_max, score);
+                    }
+                }
+                const float next_max = fmaxf(m, quad_reduce_max(tile_max));
+                const bool finite_max = isfinite(next_max);
+                const float alpha = l > 0.0f && finite_max ? exp2f(m - next_max) : 0.0f;
+                float sum = 0.0f;
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const float p0 = finite_max ? exp2f(s_acc[nt][sub] - next_max) : 0.0f;
+                    const float p1 = finite_max ? exp2f(s_acc[nt][sub + 1] - next_max) : 0.0f;
+                    const auto pair = __floats2bfloat162_rn(p0, p1);
+                    p_reg[m_sub][nt >> 1][(nt & 1) * 2 + sub / 2] =
+                        *reinterpret_cast<const uint32_t*>(&pair);
+                    sum += p0;
+                    sum += p1;
+                }
+                l = l * alpha + quad_reduce_sum(sum);
+                m = next_max;
+                return alpha;
+            };
+            const float a0 = softmax_row(0, r0, head0, row_max[m_sub][0], row_norm[m_sub][0]);
+            const float a1 = softmax_row(2, r1, head1, row_max[m_sub][1], row_norm[m_sub][1]);
+            #pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                o_acc[m_sub][nt][0] *= a0;
+                o_acc[m_sub][nt][1] *= a0;
+                o_acc[m_sub][nt][2] *= a1;
+                o_acc[m_sub][nt][3] *= a1;
+            }
+            // The second M-tile may overwrite s_rel_w only after this warp has finished reading it.
+            if (m_sub + 1 < BM80_M_TILES && has_rel) {
+                __syncwarp();
+            }
+        }
+        __syncthreads();
+
+        if (has_next) {
+            issue_kv_async(k_cache_ptr, s_k, tile + 1);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        if (warp_q0 < q_len) {
+            #pragma unroll
+            for (int kt = 0; kt < 2; ++kt) {
+                const int v_row = kt * 16 + (ld_mat & 1) * 8 + ld_row_in_mat;
+                #pragma unroll
+                for (int pair = 0; pair < 8; ++pair) {
+                    const int chunk = pair * 2 + (ld_mat >> 1);
+                    const uint32_t addr = smem_u32(s_v + v_row * D + (chunk ^ (v_row & 7)) * 8);
+                    uint32_t v00, v10, v01, v11;
+                    ldmatrix_x4_trans(v00, v10, v01, v11, addr);
+                    #pragma unroll
+                    for (int m_sub = 0; m_sub < BM80_M_TILES; ++m_sub) {
+                        if (warp_q0 + m_sub * BM_Q < q_len) {
+                            mma_m16n8k16_bf16(o_acc[m_sub][2 * pair], p_reg[m_sub][kt], v00, v10);
+                            mma_m16n8k16_bf16(o_acc[m_sub][2 * pair + 1], p_reg[m_sub][kt], v01, v11);
+                        }
+                    }
+                }
+            }
+        }
+        if (has_next) {
+            __syncthreads();
+            issue_kv_async(v_cache_ptr, s_v, tile + 1);
+        }
+    }
+
+    #pragma unroll
+    for (int m_sub = 0; m_sub < BM80_M_TILES; ++m_sub) {
+        const int sub_q0 = warp_q0 + m_sub * BM_Q;
+        auto write_row = [&](int r, int head, int sub) {
+            const int qi = sub_q0 + r / GQA;
+            if (r >= BM_ROWS || qi >= q_len) {
+                return;
+            }
+            const int64_t row = static_cast<int64_t>(q_start) + qi;
+            const int64_t idx = (row * eff_splits + split) * HEADS + head;
+            #pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                const int d = nt * 8 + 2 * tid_g;
+                *reinterpret_cast<float2*>(partial_o_ptr + idx * D + d) =
+                    make_float2(o_acc[m_sub][nt][sub], o_acc[m_sub][nt][sub + 1]);
+            }
+            if (tid_g == 0) {
+                const float m = row_max[m_sub][sub / 2], l = row_norm[m_sub][sub / 2];
+                partial_m_ptr[idx] = l > 0.0f && isfinite(m) ? m * LN2 : -INFINITY;
+                partial_l_ptr[idx] = l;
+            }
+        };
+        write_row(r0, head0, 0);
+        write_row(r1, head1, 2);
+    }
 }

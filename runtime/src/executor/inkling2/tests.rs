@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::kernels::{Inkling2KernelDirs, mxfp8_cache_size};
+use super::kernels::{GLOBAL_BM80, Inkling2KernelDirs, SWA_BM20_SPLIT, mxfp8_cache_size};
 use super::*;
 use crate::cuda::cublaslt::mock as blas_mock;
 use crate::cuda::ffi::mock::{self, Operation};
@@ -2089,6 +2089,99 @@ fn append_wave3_attn(dirs: &Inkling2KernelDirs) {
     })
     .collect();
     append_manifest_entries(dir, &entries);
+}
+
+#[test]
+fn ik22_attention_packs_load_with_bm80_dynamic_smem_opt_in() {
+    let ctx = mock_context();
+    let dir = TempDir::new("ik22-attn");
+    let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
+    append_wave3_attn(&dirs);
+    let path = dirs.inkling_attn_cuda.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let specs = manifest["kernels"].as_array_mut().unwrap();
+    let clone_spec = |specs: &[serde_json::Value], source: &str, name: &str| {
+        let mut spec = specs
+            .iter()
+            .find(|spec| spec["name"] == source)
+            .unwrap()
+            .clone();
+        spec["name"] = name.into();
+        spec["entry_symbol"] = name.into();
+        spec
+    };
+    let mut rel_logits = clone_spec(specs, "inkling_qkv_prep_cuda", "inkling_rel_logits_cuda");
+    rel_logits["arguments"] = serde_json::json!([
+        {"name": "r_ptr", "type": "*bf16"},
+        {"name": "rel_proj_ptr", "type": "*bf16"},
+        {"name": "rel_logits_ptr", "type": "*bf16"},
+        {"name": "rel_extent", "type": "i32"},
+    ]);
+    specs.push(rel_logits);
+    assert_eq!(specs.len(), 13);
+    let mut bm20 = clone_spec(specs, SWA_BM5_SPLIT, SWA_BM20_SPLIT);
+    bm20["constexprs"]["BM_Q"] = 20.into();
+    let mut bm80 = clone_spec(specs, "inkling_global_prefill_bm20_cuda", GLOBAL_BM80);
+    bm80["constexprs"]["BM_Q"] = 80.into();
+    bm80["num_warps"] = 8.into();
+    bm80["shared_memory_bytes"] = 92_800.into();
+    std::fs::write(&path, manifest.to_string()).unwrap();
+
+    let opt_in_calls = || {
+        mock::calls()
+            .into_iter()
+            .filter(|op| *op == Operation::FunctionSetAttribute)
+            .count()
+    };
+    mock::clear_calls();
+    let legacy = Inkling2Kernels::load(&ctx, &dirs).unwrap();
+    assert!(legacy.has_prefill_bm20_attn() && legacy.has_swa_splitk_attn());
+    assert!(!legacy.has_function(SWA_BM20_SPLIT) && !legacy.has_function(GLOBAL_BM80));
+    let legacy_opt_ins = opt_in_calls();
+    drop(legacy);
+
+    manifest["kernels"]
+        .as_array_mut()
+        .unwrap()
+        .extend([bm20, bm80]);
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    mock::clear_calls();
+    let wave5 = Inkling2Kernels::load(&ctx, &dirs).unwrap();
+    assert!(wave5.supports_swa_slot_stride(SWA_BM20_SPLIT));
+    assert!(wave5.has_function(GLOBAL_BM80));
+    let config = wave5.config(
+        GLOBAL_BM80,
+        [4, 16, 8],
+        wave5.shared_memory_bytes(GLOBAL_BM80),
+    );
+    assert_eq!(config.block, [256, 1, 1]);
+    assert_eq!(config.shared_memory_bytes, 92_800);
+    assert_eq!(wave5.shared_memory_bytes(SWA_BM20_SPLIT), 0);
+    assert_eq!(opt_in_calls(), legacy_opt_ins + 1);
+
+    for (name, warps, shared) in [
+        (SWA_BM20_SPLIT, 8, 0),
+        (SWA_BM20_SPLIT, 4, 1),
+        (GLOBAL_BM80, 4, 92_800),
+        (GLOBAL_BM80, 8, 92_799),
+        (GLOBAL_BM80, 8, 99 * 1024 + 1),
+    ] {
+        let mut malformed = manifest.clone();
+        let spec = malformed["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|spec| spec["name"] == name)
+            .unwrap();
+        spec["num_warps"] = warps.into();
+        spec["shared_memory_bytes"] = shared.into();
+        std::fs::write(&path, malformed.to_string()).unwrap();
+        assert!(matches!(
+            Inkling2Kernels::load(&ctx, &dirs),
+            Err(ExecutorError::Manifest(msg)) if msg.contains(name)
+        ));
+    }
 }
 
 #[test]

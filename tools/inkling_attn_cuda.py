@@ -43,6 +43,8 @@ DSPARK_BLOCK_LEN = 8
 BN = 32
 BM_Q = 5
 BM20_Q = 20
+BM80_Q = 80
+BM80_DYNAMIC_SMEM_BYTES = 92_800
 NUM_WARPS = 4
 MAX_STATIC_SMEM_BYTES = 48 * 1024
 DEFAULT_SM_COUNT = 74
@@ -67,7 +69,9 @@ STATIC_SMEM_BUDGETS: dict[str, int] = {
     "inkling_swa_prefill_bm5_split_cuda": 27_872,
     "inkling_global_prefill_bm5_cuda": 26_592,
     "inkling_swa_prefill_bm20_cuda": 37_104,
+    "inkling_swa_prefill_bm20_split_cuda": 43_008,
     "inkling_global_prefill_bm20_cuda": 38_128,
+    "inkling_global_prefill_bm80_cuda": 0,
     "dspark_ctx_kv_rope_cache_cuda": 0,
     "dspark_bidir_block_attn_cuda": 23_936,
 }
@@ -324,6 +328,14 @@ KERNEL_CONFIGS: list[
             ("global", GLOBAL_PREFILL_BM5_ARGUMENTS, "(M, N, 8)", {}),
         )
     ],
+    (
+        "inkling_global_prefill_bm80_cuda", REL_ATTN_CUBIN, GLOBAL_PREFILL_BM5_ARGUMENTS,
+        8, 2, BM80_DYNAMIC_SMEM_BYTES, "(M, N, 8)",
+        {
+            "HEADS": HEADS, "KV_HEADS": KV_HEADS, "GQA": GQA, "D": HEAD_DIM,
+            "D_REL": D_REL, "REL_EXTENT": REL_EXTENT, "BN": BN, "BM_Q": BM80_Q,
+        },
+    ),
     *[
         (
             name, REL_ATTN_CUBIN,
@@ -339,6 +351,7 @@ KERNEL_CONFIGS: list[
         for name, args, extra in (
             ("inkling_swa_attn_split_cuda", GLOBAL_SPLIT_ARGUMENTS, {}),
             ("inkling_swa_prefill_bm5_split_cuda", GLOBAL_PREFILL_BM5_ARGUMENTS, {"BM_Q": BM_Q}),
+            ("inkling_swa_prefill_bm20_split_cuda", GLOBAL_PREFILL_BM5_ARGUMENTS, {"BM_Q": BM20_Q}),
         )
     ],
     (
@@ -446,9 +459,38 @@ def _wave_balanced_splits(base: int, max_s: int, sm_count: int) -> int:
     return best_s
 
 
+def swa_bm20_attn_splits(
+    num_groups: int,
+    max_position: int,
+    sliding_window: int = SLIDING_WINDOW,
+    sm_count: int = DEFAULT_SM_COUNT,
+) -> int:
+    """Fill one three-CTA-per-SM wave without crossing into a second wave."""
+    attended = min(max_position + 1, max(sliding_window, 1))
+    tiles = (attended + BN - 1) // BN
+    base = max(num_groups, 1) * KV_HEADS
+    sm_count = max(sm_count, 1)
+    if tiles <= 6 or base >= sm_count * 2:
+        return 1
+    return max(1, min(tiles // 4, 16, sm_count * 3 // base))
+
+
+def swa_fast_attn_splits(
+    tokens_or_groups: int, max_position: int, sliding_window: int, sm_count: int,
+) -> int:
+    """Allow two-tile SWA decode and BM5 groups to split on underfilled grids."""
+    attended = min(max_position + 1, max(sliding_window, 1))
+    tiles = (attended + BN - 1) // BN
+    base = max(tokens_or_groups, 1) * KV_HEADS
+    sm_count = max(sm_count, 1)
+    if tiles < 2 or base >= sm_count:
+        return 1
+    return _wave_balanced_splits(base, min(max(tiles // 2, 2), tiles, 16), sm_count)
+
+
 def build_prefill_groups(seq_starts: Sequence[int], group_size: int) -> tuple[list[int], list[int]]:
     """Tile each sequence independently so all queries in a group share a KV slot."""
-    if group_size not in (BM_Q, BM20_Q):
+    if group_size not in (BM_Q, BM20_Q, BM80_Q):
         raise ValueError(f"unsupported prefill group size: {group_size}")
     starts = [int(v) for v in seq_starts]
     if len(starts) < 2:
@@ -561,15 +603,25 @@ def verify_ptxas_stats(
         stores = info.get("spill_stores_bytes", 0)
         loads = info.get("spill_loads_bytes", 0)
         smem = info.get("smem_bytes", 0)
+        smem_limit = min(max_smem_bytes, STATIC_SMEM_BUDGETS.get(name, max_smem_bytes))
         if stack != 0 or stores != 0 or loads != 0:
             raise RuntimeError(
                 f"{name}: non-zero register spills detected "
                 f"(stack={stack} B, spill_stores={stores} B, spill_loads={loads} B)"
             )
-        if smem > max_smem_bytes:
+        if smem > smem_limit:
             raise RuntimeError(
-                f"{name}: static shared memory {smem} B exceeds {max_smem_bytes} B limit"
+                f"{name}: static shared memory {smem} B exceeds {smem_limit} B limit"
             )
+        if name in (
+            "inkling_swa_prefill_bm20_cuda",
+            "inkling_swa_prefill_bm20_split_cuda",
+            "inkling_global_prefill_bm20_cuda",
+            "inkling_global_prefill_bm80_cuda",
+        ):
+            limit = 255 if name == "inkling_global_prefill_bm80_cuda" else 168
+            if not 0 < info.get("registers", 0) <= limit:
+                raise RuntimeError(f"{name}: expected a register count between 1 and {limit}")
 
 
 def compile_cubin(nvcc: str, source: Path, output: Path) -> tuple[str, dict[str, dict[str, int]]]:
