@@ -27,6 +27,9 @@ from itertools import product
 from pathlib import Path
 from typing import Any
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -165,6 +168,13 @@ def bm20_prefill_cases():
             np.arange(1022, 1022 + second, dtype=np.int32),
         ))
         yield f"two_slots_{first}_{second}", seq_starts, slots, positions
+    for label, tail in (
+        ("noncontiguous_positions", [1022, 1025, 1024, 1028, 1031, 1032, 1033, 1034, 1035, 1036]),
+        ("int32_max_position", list(range(2**31 - 5, 2**31))),
+    ):
+        positions = np.array([0, 1, 2, *tail], dtype=np.int32)
+        slots = np.repeat(np.array([1, 0], dtype=np.int32), [3, len(tail)])
+        yield label, [0, 3, len(positions)], slots, positions
 
 
 def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> dict[str, Any]:

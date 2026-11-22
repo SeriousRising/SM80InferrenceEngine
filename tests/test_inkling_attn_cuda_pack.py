@@ -62,11 +62,11 @@ ptxas info    : Used 110 registers, 27872 bytes smem, 476 bytes cmem[0]
 ptxas info    : Compiling entry function 'inkling_swa_prefill_bm20_cuda' for 'sm_80'
 ptxas info    : Function properties for inkling_swa_prefill_bm20_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 161 registers, used 1 barriers, 37104 bytes smem, 464 bytes cmem[0]
+ptxas info    : Used 167 registers, used 1 barriers, 38128 bytes smem, 464 bytes cmem[0]
 ptxas info    : Compiling entry function 'inkling_global_prefill_bm20_cuda' for 'sm_80'
 ptxas info    : Function properties for inkling_global_prefill_bm20_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 167 registers, used 1 barriers, 37104 bytes smem, 472 bytes cmem[0]
+ptxas info    : Used 166 registers, used 1 barriers, 38128 bytes smem, 472 bytes cmem[0]
 """,
     inkling_attn_cuda.DSPARK_ATTN_CUBIN: """\
 ptxas info    : 0 bytes gmem
@@ -111,6 +111,7 @@ inline float2 make_float2(float x, float y) { return {x, y}; }
 inline uint4 make_uint4(uint32_t x, uint32_t y, uint32_t z, uint32_t w) { return {x, y, z, w}; }
 
 inline void __syncthreads() {}
+inline void __syncwarp() {}
 inline float __shfl_xor_sync(unsigned, float v, int) { return v; }
 inline size_t __cvta_generic_to_shared(const void* p) { return reinterpret_cast<size_t>(p); }
 inline float rsqrtf(float x) { return 1.0f / std::sqrt(x); }
@@ -1374,7 +1375,7 @@ void cp_async_cg_16_zfill(uint32_t dst, const void* src, bool valid) {
 void cp_async_commit() {}
 template<int N> void cp_async_wait() {}
 
-enum class Stop { load, load_trans, mma, shuffle, barrier, done };
+enum class Stop { load, load_trans, mma, shuffle, warp_barrier, barrier, done };
 ucontext_t scheduler, lanes[128];
 char stacks[128][32768];
 Stop stopped;
@@ -1383,6 +1384,17 @@ void pause_lane(Stop reason) {
     swapcontext(&lanes[threadIdx.x], &scheduler);
 }
 void __syncthreads() { pause_lane(Stop::barrier); }
+void __syncwarp() { pause_lane(Stop::warp_barrier); }
+
+uint16_t reference_rel_bias(const __nv_bfloat16* r, const __nv_bfloat16* proj,
+                            int extent, int64_t dist) {
+    if (dist < 0 || dist >= extent) return 0;
+    double sum = 0;
+    for (int d = 0; d < D_REL; ++d) {
+        sum += double(__bfloat162float(r[d])) * __bfloat162float(proj[d * extent + dist]);
+    }
+    return __float2bfloat16_rn(static_cast<float>(sum)).raw;
+}
 
 template<bool Trans>
 void load_matrix(uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d, uint32_t addr) {
@@ -1685,6 +1697,10 @@ class InklingAttnCudaPackTest(unittest.TestCase):
                 self.assertLessEqual(info["smem_bytes"], inkling_attn_cuda.STATIC_SMEM_BUDGETS[name])
         self.assertEqual(stats["inkling_swa_attn_split_cuda"]["smem_bytes"], 20_720)
         self.assertEqual(stats["inkling_swa_prefill_bm5_split_cuda"]["smem_bytes"], 27_872)
+        for kind in ("swa", "global"):
+            name = f"inkling_{kind}_prefill_bm20_cuda"
+            self.assertEqual(stats[name]["smem_bytes"], inkling_attn_cuda.STATIC_SMEM_BUDGETS[name])
+            self.assertLessEqual(stats[name]["registers"], 168)
 
     def test_ptxas_verifier_rejects_spills_and_oversized_smem(self) -> None:
         combined = "\n".join(SAMPLE_PTXAS_BY_CUBIN.values())
@@ -1751,10 +1767,12 @@ class InklingAttnCudaPackTest(unittest.TestCase):
             self.assertEqual({c["max_position"] for c in split_cases}, {1023, 4095})
             self.assertTrue(all(c["ring_strides"] == [1024, 1280] for c in split_cases))
             cases = payload["bm20_prefill_matrix"]
-            self.assertEqual([c["group_lengths"] for c in cases], [[1, 5], [6, 13], [19, 20]])
+            self.assertEqual([c["group_lengths"] for c in cases], [[1, 5], [6, 13], [19, 20], [3, 10], [3, 5]])
+            self.assertEqual(cases[-2]["case"], "noncontiguous_positions")
+            self.assertEqual(cases[-1]["position_range"][-1], 2**31 - 1)
             self.assertTrue(all(c["global_splits"] == [1, 4, 16] for c in cases))
             for kind in ("swa", "global"):
-                self.assertEqual(payload["static_smem_budgets_bytes"][f"inkling_{kind}_prefill_bm20_cuda"], 37_104)
+                self.assertEqual(payload["static_smem_budgets_bytes"][f"inkling_{kind}_prefill_bm20_cuda"], 38_128)
             starts, lens = inkling_attn_cuda.build_prefill_groups([0, 256, 256, 277], 20)
             self.assertEqual(lens, [20] * 12 + [16, 20, 1])
             self.assertEqual(starts[-3:], [240, 256, 276])
@@ -2230,9 +2248,8 @@ class InklingAttnCudaPackTest(unittest.TestCase):
         self.assertGreaterEqual(s_124k, 1)
         self.assertLessEqual(s_124k, inkling_attn_cuda.MAX_SPLITS)
 
-    def _build_host_attention(self, d: Path) -> Path:
-        # Keep the kernel bodies and entry points verbatim. Only replace the
-        # hardware operations and CUDA header stubs for this host translation.
+    def _build_host_attention(self, d: Path, *, verify_rel_bias: bool = False) -> Path:
+        # Compile the real kernel bodies with simulated CUDA intrinsics and optional bias assertions.
         cuda = inkling_attn_cuda.REL_ATTN_SOURCE.read_text()
         first = cuda.index("__device__ __forceinline__ uint32_t smem_u32(")
         last = cuda.index("__device__ __forceinline__ float warp_reduce_max(")
@@ -2253,10 +2270,37 @@ namespace device {
 """
         source = prefix + cuda[:first] + BM20_HOST_INTRINSICS + cuda[last:] + "}\n" + BM20_HOST_MAIN
         source = source.replace("__shared__ alignas(16)", "alignas(16) __shared__")
+        if verify_rel_bias:
+            kernel = source.index("void inkling_rel_attn_bm20_impl(")
+            lookup = source.index("const float score_log2 =", kernel)
+            source = source[:lookup] + r"""
+                        const int64_t row = q_start + qi;
+                        const int head = kv_head * GQA + r % GQA;
+                        const uint16_t expected = valid_col ? reference_rel_bias(
+                            r_ptr + (row * HEADS + head) * D_REL, rel_proj_ptr, eff_rel_extent,
+                            static_cast<int64_t>(positions_ptr[row]) - k_pos
+                        ) : 0;
+                        assert(__float2bfloat16_rn(rel_bias).raw == expected);
+                        """ + source[lookup:]
+            store = source.index("__floats2bfloat162_rn(bias[2], bias[3]);", kernel)
+            store = source.index("\n", store)
+            source = source[:store] + r"""
+                    for (int row : {r0, r1}) {
+                        for (int u : {out_u, out_u + 1}) {
+                            const int64_t q = q_start + warp_q0 + row / GQA;
+                            const int head = kv_head * GQA + row % GQA;
+                            const uint16_t expected = row < warp_active_rows ? reference_rel_bias(
+                                r_ptr + (q * HEADS + head) * D_REL, rel_proj_ptr, eff_rel_extent,
+                                static_cast<int64_t>(positions_ptr[q_start + warp_q0]) - tile_k0 - 31 + u
+                            ) : 0;
+                            assert(s_rel_w[row][u].raw == expected);
+                        }
+                    }""" + source[store:]
         (d / "host_bm20.cpp").write_text(source)
         exe = d / "host_bm20"
+        sanitize = ["-fsanitize=signed-integer-overflow", "-fno-sanitize-recover=signed-integer-overflow"]
         subprocess.run([
-            "g++", "-std=c++17", "-O2", "-fno-strict-aliasing", "-I", str(d),
+            "g++", "-std=c++17", "-O2", "-fno-strict-aliasing", *(sanitize if verify_rel_bias else []), "-I", str(d),
             "-I", self._host_bin_dir.name, str(d / "host_bm20.cpp"), "-o", str(exe),
         ], check=True)
         return exe
@@ -2264,12 +2308,13 @@ namespace device {
     def test_bm20_cuda_host_fragment_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
-            exe = self._build_host_attention(d)
+            exe = self._build_host_attention(d, verify_rel_bias=True)
             rng = np.random.default_rng(820)
             def random_bf16(*shape):
                 return bf16_round(rng.standard_normal(shape, dtype=np.float32) * 0.5)
 
-            proj = random_bf16(16, 1024)
+            # Fixed-point operands keep all 16 product terms and their partial sums exact in FP32.
+            proj = np.round(random_bf16(16, 1024) * 64) / 64
             proj[0, 1023] = 10.0  # Make the last in-band key observable.
             for swa in (True, False):
                 stride = 1024 if swa else 1042
@@ -2278,15 +2323,15 @@ namespace device {
                 for name, data in (("k", k), ("v", v), ("rel_proj", proj)):
                     _f32_to_bf16_u16(data).tofile(d / f"{name}.bin")
                 cases = list(test_inkling_attn_cuda.bm20_prefill_cases())
-                if swa:
-                    cases.append((
-                        "int32_max", [0, 3, 6], np.array([0] * 3 + [1] * 3, dtype=np.int32),
-                        np.array([0, 1, 2, 2**31 - 3, 2**31 - 2, 2**31 - 1], dtype=np.int32),
-                    ))
+                cases.append((
+                    "int32_max_noncontiguous", [0, 2, 5], np.array([0, 0, 1, 1, 1], dtype=np.int32),
+                    np.array([0, 1, 2**31 - 1, 2**31 - 3, 2**31 - 2], dtype=np.int32),
+                ))
                 for label, boundaries, slots, pos in cases:
                     starts, lens = inkling_attn_cuda.build_prefill_groups(boundaries, 20)
                     n = len(pos)
-                    q, r = random_bf16(n, 24, 128), random_bf16(n, 24, 16)
+                    q = random_bf16(n, 24, 128)
+                    r = np.round(random_bf16(n, 24, 16) * 64) / 64
                     r[:, :, 0] = 1.0
                     sink, gate = random_bf16(n, 24), random_bf16(n, 24, 128)
                     sink[::5, :] = 8
