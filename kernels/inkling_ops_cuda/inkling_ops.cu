@@ -1190,3 +1190,379 @@ extern "C" __global__ void __launch_bounds__(THREADS) static_sconv4_epilogue_cud
   st_base[1 * C + c] = h1;
   st_base[2 * C + c] = h2;
 }
+
+namespace {
+constexpr int CACHED_STATES = 8;
+constexpr int QMAX = ATTN_RES_MAX_QUERIES;
+
+struct ResidualScratch {
+  float partial[ATTN_RES_MAX_STATES][1 + QMAX][WARPS];
+  float inv[ATTN_RES_MAX_STATES];
+  float weights[QMAX][ATTN_RES_MAX_STATES];
+  float norm[QMAX][WARPS];
+  float out_inv[QMAX];
+};
+
+struct ResidualRows {
+  const float* blocks;
+  const float* partial;
+  const float* queries;
+  int M, H, nb, nq, normalize;
+
+  __device__ __forceinline__ const float* row(int s) const {
+    return s == nb ? partial : blocks + static_cast<int64_t>(s) * M * H;
+  }
+};
+
+__device__ __forceinline__ void save_warp_sum(float v, float* w) {
+  const int warp = threadIdx.x >> 5;
+  // Bit-reverse warp IDs so adjacent pairs reproduce block_reduce_sum's XOR 4,2,1.
+  const int i = ((warp & 1) << 2) | (warp & 2) | (warp >> 2);
+  const float sum = warp_reduce_sum(v);
+  if ((threadIdx.x & 31) == 0) w[i] = sum;
+}
+
+__device__ __forceinline__ float finish_warp_sums(const float* w) {
+  return ((w[0] + w[1]) + (w[2] + w[3])) + ((w[4] + w[5]) + (w[6] + w[7]));
+}
+
+__device__ __forceinline__ void add_score_terms(
+    const ResidualRows& a, int d, float v, float& sq, float (&dots)[QMAX]) {
+  sq += v * v;
+#pragma unroll
+  for (int q = 0; q < QMAX; ++q) {
+    if (q < a.nq) dots[q] += v * __ldg(a.queries + static_cast<int64_t>(q) * a.H + d);
+  }
+}
+
+template<bool Cache>
+__device__ __forceinline__ void score_state(
+    const ResidualRows& a, ResidualScratch& sm, int s, float* cached) {
+  float sq = 0.0f, dots[QMAX] = {};
+  const float* row = a.row(s);
+  if constexpr (Cache) {
+#pragma unroll
+    for (int i = 0; i < FAST_H_ELEMS; ++i) {
+      const int d = i * THREADS + threadIdx.x;
+      if (d < a.H) {
+        const float v = __ldg(row + d);
+        cached[i] = v;
+        add_score_terms(a, d, v, sq, dots);
+      }
+    }
+  } else {
+    for (int d = threadIdx.x; d < a.H; d += THREADS)
+      add_score_terms(a, d, __ldg(row + d), sq, dots);
+  }
+  save_warp_sum(sq, sm.partial[s][0]);
+#pragma unroll
+  for (int q = 0; q < QMAX; ++q)
+    if (q < a.nq) save_warp_sum(dots[q], sm.partial[s][1 + q]);
+}
+
+__device__ __forceinline__ void add_weighted_state(
+    const ResidualRows& a, const ResidualScratch& sm, int s, float v, float (&acc)[QMAX]) {
+  if (a.normalize) v *= sm.inv[s];
+#pragma unroll
+  for (int q = 0; q < QMAX; ++q)
+    if (q < a.nq) acc[q] += sm.weights[q][s] * v;
+}
+
+template<bool Cache>
+__device__ __forceinline__ void mix_column(
+    const ResidualRows& a, const ResidualScratch& sm,
+    const float (&states)[CACHED_STATES][FAST_H_ELEMS], int i, int d, float (&acc)[QMAX]) {
+  if constexpr (Cache) {
+#pragma unroll
+    for (int s = 0; s < CACHED_STATES; ++s)
+      if (s <= a.nb) add_weighted_state(a, sm, s, states[s][i], acc);
+  } else {
+    for (int s = 0; s <= a.nb; ++s)
+      add_weighted_state(a, sm, s, __ldg(a.row(s) + d), acc);
+  }
+}
+
+template<bool Fused, bool SmallH, bool Cache>
+__device__ __forceinline__ void residual_body(
+    const ResidualRows& a, ResidualScratch& sm, float* out,
+    const __nv_bfloat16* gamma, __nv_bfloat16* bfout, float eps) {
+  const int tid = threadIdx.x;
+  const int ns = a.nb + 1;
+  float states[CACHED_STATES][FAST_H_ELEMS];
+  if constexpr (Cache) {
+#pragma unroll
+    for (int s = 0; s < CACHED_STATES; ++s)
+      if (s < ns) score_state<true>(a, sm, s, states[s]);
+  } else {
+    for (int s = 0; s < ns; ++s) score_state<false>(a, sm, s, nullptr);
+  }
+  __syncthreads();
+
+  if (tid < ns * (1 + a.nq)) {
+    const int s = tid % ns, metric = tid / ns;
+    const float total = finish_warp_sums(sm.partial[s][metric]);
+    if (metric == 0) sm.inv[s] = rsqrtf(total * (1.0f / a.H) + 1e-6f);
+    else sm.weights[metric - 1][s] = total;
+  }
+  __syncthreads();
+
+  if (tid < a.nq) {
+    float* w = sm.weights[tid];
+    const float scale = rsqrtf(static_cast<float>(a.H));
+    float peak = -INFINITY;
+    for (int s = 0; s < ns; ++s) {
+      w[s] = (w[s] * sm.inv[s]) * scale;
+      peak = fmaxf(peak, w[s]);
+    }
+    float sum = 0.0f;
+    for (int s = 0; s < ns; ++s) {
+      w[s] = expf(w[s] - peak);
+      sum += w[s];
+    }
+    const float inv_sum = 1.0f / sum;
+    for (int s = 0; s < ns; ++s) w[s] *= inv_sum;
+  }
+  __syncthreads();
+
+  const int64_t pitch = static_cast<int64_t>(a.M) * a.H;
+  float values[FAST_H_ELEMS][QMAX];
+  float sq[QMAX] = {};
+  // A fixed trip count lets ptxas scalarize the fast-path caches.
+  const int elements = SmallH ? FAST_H_ELEMS : 1 + (a.H - 1) / THREADS;
+#pragma unroll
+  for (int i = 0; i < elements; ++i) {
+    const int d = i * THREADS + tid;
+    if (d >= a.H) continue;
+    float acc[QMAX] = {};
+    mix_column<Cache>(a, sm, states, i, d, acc);
+#pragma unroll
+    for (int q = 0; q < QMAX; ++q) {
+      if (q >= a.nq) continue;
+      if constexpr (Fused) {
+        sq[q] += acc[q] * acc[q];
+        if constexpr (SmallH) values[i][q] = acc[q];
+      } else {
+        out[q * pitch + d] = acc[q];
+      }
+    }
+  }
+  if constexpr (Fused) {
+#pragma unroll
+    for (int q = 0; q < QMAX; ++q)
+      if (q < a.nq) save_warp_sum(sq[q], sm.norm[q]);
+    __syncthreads();
+    if (tid < a.nq) sm.out_inv[tid] = rsqrtf(finish_warp_sums(sm.norm[tid]) / a.H + eps);
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < elements; ++i) {
+      const int d = i * THREADS + tid;
+      if (d >= a.H) continue;
+      float acc[QMAX] = {};
+      if constexpr (!SmallH) mix_column<false>(a, sm, states, i, d, acc);
+#pragma unroll
+      for (int q = 0; q < QMAX; ++q) {
+        if (q >= a.nq) continue;
+        const float v = SmallH ? values[i][q] : acc[q];
+        bfout[q * pitch + d] = f32_to_bf16((v * sm.out_inv[q]) *
+            bf16_to_f32(gamma[static_cast<int64_t>(q) * a.H + d]));
+      }
+    }
+  }
+}
+
+template<bool Fused>
+__device__ __forceinline__ void residual_token(
+    const float* blocks, const float* partial, const float* queries, float* out,
+    const __nv_bfloat16* gamma, __nv_bfloat16* bfout,
+    int M, int H, int nb, int nq, int normalize, float eps) {
+  const int token = blockIdx.x;
+  if (token >= M || H <= 0 || nb < 0 || nb >= ATTN_RES_MAX_STATES || nq <= 0 || nq > QMAX)
+    return;
+  const int64_t offset = static_cast<int64_t>(token) * H;
+  ResidualRows a{nb ? blocks + offset : nullptr, partial + offset, queries, M, H, nb, nq, normalize};
+  if constexpr (Fused) bfout += offset;
+  else out += offset;
+  __shared__ ResidualScratch sm;
+  if (H > FAST_H_MAX) residual_body<Fused, false, false>(a, sm, out, gamma, bfout, eps);
+  else if (nb < CACHED_STATES) residual_body<Fused, true, true>(a, sm, out, gamma, bfout, eps);
+  else residual_body<Fused, true, false>(a, sm, out, gamma, bfout, eps);
+}
+} // namespace
+
+extern "C" __global__ void __launch_bounds__(THREADS) attn_residual_fast_cuda(
+    const float* __restrict__ blocks_ptr, const float* __restrict__ partial_ptr,
+    const float* __restrict__ queries_ptr, float* __restrict__ out_ptr,
+    int32_t M, int32_t H, int32_t num_blocks, int32_t num_queries, int32_t normalize_values) {
+  residual_token<false>(blocks_ptr, partial_ptr, queries_ptr, out_ptr, nullptr, nullptr,
+                        M, H, num_blocks, num_queries, normalize_values, 0.0f);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) attn_residual_rmsnorm_bf16_cuda(
+    const float* __restrict__ blocks_ptr, const float* __restrict__ partial_ptr,
+    const float* __restrict__ queries_ptr, const __nv_bfloat16* __restrict__ norm_w_ptr,
+    __nv_bfloat16* __restrict__ out_bf16_ptr, int32_t M, int32_t H, int32_t num_blocks,
+    int32_t num_queries, int32_t normalize_values, float eps) {
+  residual_token<true>(blocks_ptr, partial_ptr, queries_ptr, nullptr, norm_w_ptr, out_bf16_ptr,
+                       M, H, num_blocks, num_queries, normalize_values, eps);
+}
+
+namespace {
+struct FirTaps {
+  float h0, h1, h2, xt;
+
+  __device__ __forceinline__ __nv_bfloat16 static_output(const __nv_bfloat16* w) const {
+    const float conv = h0 * bf16_to_f32(w[0]) + h1 * bf16_to_f32(w[1]) +
+                       h2 * bf16_to_f32(w[2]) + xt * bf16_to_f32(w[3]);
+    return f32_to_bf16((conv + xt) * rsqrtf(5.0f));
+  }
+};
+
+// All token CTAs see the entry state. Advance it in stream order after the reads.
+__device__ __forceinline__ bool load_taps(
+    const __nv_bfloat16* x, const float* state, const int32_t* slots,
+    const int32_t* starts, int B, int C, int tok, int c, FirTaps& taps) {
+  if (c >= C || B <= 0 || tok >= starts[B]) return false;
+  int lo = 0, hi = B;
+  while (lo + 1 < hi) {
+    const int mid = lo + (hi - lo) / 2;
+    if (starts[mid] <= tok) lo = mid;
+    else hi = mid;
+  }
+  const int slot = slots[lo], t = tok - starts[lo];
+  if (slot < 0 || t < 0) return false;
+  const float* st = state + static_cast<int64_t>(slot) * 3 * C + c;
+  const __nv_bfloat16* cur = x + static_cast<int64_t>(tok) * C + c;
+  taps.xt = bf16_to_f32(*cur);
+  taps.h2 = t >= 1 ? bf16_to_f32(cur[-C]) : st[2LL * C];
+  taps.h1 = t >= 2 ? bf16_to_f32(cur[-2LL * C]) : st[(1LL + t) * C];
+  taps.h0 = t >= 3 ? bf16_to_f32(cur[-3LL * C]) : st[static_cast<int64_t>(t) * C];
+  return true;
+}
+} // namespace
+
+extern "C" __global__ void __launch_bounds__(THREADS) static_sconv4_par_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr, const __nv_bfloat16* __restrict__ weight_ptr,
+    const float* __restrict__ state_ptr, __nv_bfloat16* __restrict__ out_ptr,
+    const int32_t* __restrict__ slot_ids_ptr, const int32_t* __restrict__ seq_starts_ptr,
+    int32_t B, int32_t C) {
+  const int tok = blockIdx.x, c = blockIdx.y * THREADS + threadIdx.x;
+  FirTaps taps;
+  if (!load_taps(x_ptr, state_ptr, slot_ids_ptr, seq_starts_ptr, B, C, tok, c, taps)) return;
+  out_ptr[static_cast<int64_t>(tok) * C + c] = taps.static_output(weight_ptr + 4LL * c);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) static_sconv4_epilogue_par_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr, const __nv_bfloat16* __restrict__ weight_ptr,
+    const float* __restrict__ state_ptr, const float* residual_in_ptr, float* residual_out_ptr,
+    __nv_bfloat16* __restrict__ x_bf16_out_ptr, const int32_t* __restrict__ slot_ids_ptr,
+    const int32_t* __restrict__ seq_starts_ptr, int32_t B, int32_t C, int32_t epilogue_mode) {
+  const int tok = blockIdx.x, c = blockIdx.y * THREADS + threadIdx.x;
+  FirTaps taps;
+  if (epilogue_mode < 1 || epilogue_mode > 3 ||
+      !load_taps(x_ptr, state_ptr, slot_ids_ptr, seq_starts_ptr, B, C, tok, c, taps)) return;
+  const int64_t idx = static_cast<int64_t>(tok) * C + c;
+  float y = bf16_to_f32(taps.static_output(weight_ptr + 4LL * c));
+  if (epilogue_mode != 1) y = residual_in_ptr[idx] + y;
+  if (epilogue_mode == 3) {
+    const __nv_bfloat16 xb = f32_to_bf16(y);
+    x_bf16_out_ptr[idx] = xb;
+    y = bf16_to_f32(xb);
+  }
+  residual_out_ptr[idx] = y;
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) dynamic_sconv4_par_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr, const __nv_bfloat16* __restrict__ static_w_ptr,
+    const __nv_bfloat16* __restrict__ dynamic_ptr, const float* __restrict__ state_ptr,
+    __nv_bfloat16* __restrict__ out_ptr, const int32_t* __restrict__ slot_ids_ptr,
+    const int32_t* __restrict__ seq_starts_ptr, int32_t B, int32_t C, int32_t head_dim) {
+  const int tok = blockIdx.x, c = blockIdx.y * THREADS + threadIdx.x;
+  FirTaps taps;
+  if (head_dim <= 0 || C % head_dim != 0 ||
+      !load_taps(x_ptr, state_ptr, slot_ids_ptr, seq_starts_ptr, B, C, tok, c, taps)) return;
+  const __nv_bfloat16* dyn = dynamic_ptr +
+      (static_cast<int64_t>(tok) * (C / head_dim) + c / head_dim) * 4;
+  float w[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    w[i] = bf16_to_f32(static_w_ptr[static_cast<int64_t>(i) * C + c]) + bf16_to_f32(dyn[i]);
+  const float conv = taps.xt * w[0] + taps.h2 * w[1] + taps.h1 * w[2] + taps.h0 * w[3];
+  out_ptr[static_cast<int64_t>(tok) * C + c] = f32_to_bf16((conv + taps.xt) * rsqrtf(9.0f));
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) sconv4_advance_state_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr, float* __restrict__ state_ptr,
+    const int32_t* __restrict__ slot_ids_ptr, const int32_t* __restrict__ seq_starts_ptr,
+    int32_t B, int32_t C) {
+  const int b = blockIdx.x, c = blockIdx.y * THREADS + threadIdx.x;
+  if (b >= B || c >= C) return;
+  const int end = seq_starts_ptr[b + 1], len = end - seq_starts_ptr[b], slot = slot_ids_ptr[b];
+  if (len <= 0 || slot < 0) return;
+  float* st = state_ptr + static_cast<int64_t>(slot) * 3 * C + c;
+  const __nv_bfloat16* last = x_ptr + static_cast<int64_t>(end - 1) * C + c;
+  const float h0 = len >= 3 ? bf16_to_f32(last[-2LL * C]) : st[static_cast<int64_t>(len) * C];
+  const float h1 = len >= 2 ? bf16_to_f32(last[-C]) : st[2LL * C];
+  st[0] = h0;
+  st[C] = h1;
+  st[2LL * C] = bf16_to_f32(*last);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) sconv4_commit_batched_cuda(
+    const uint8_t* __restrict__ pool_ptrs_bytes, const int32_t* __restrict__ pool_channels_ptr,
+    const int32_t* __restrict__ slot_ids_ptr, const int32_t* __restrict__ accepted_ptr,
+    int32_t B, int32_t num_pools, int32_t window_stride) {
+  const int b = blockIdx.x, c = blockIdx.y * THREADS + threadIdx.x, p = blockIdx.z;
+  if (b >= B || p >= num_pools) return;
+  const int C = pool_channels_ptr[p], slot = slot_ids_ptr[b], acc = accepted_ptr[b];
+  const int64_t keep = static_cast<int64_t>(acc) + 1;
+  if (c >= C || slot < 0 || acc < 0 || keep + 3 > window_stride) return;
+  const uint64_t* table = reinterpret_cast<const uint64_t*>(pool_ptrs_bytes);
+  const float* src = reinterpret_cast<const float*>(table[2 * p]) +
+      (static_cast<int64_t>(slot) * window_stride + keep) * C + c;
+  float* dst = reinterpret_cast<float*>(table[2 * p + 1]) + static_cast<int64_t>(slot) * 3 * C + c;
+#pragma unroll
+  for (int i = 0; i < 3; ++i) dst[static_cast<int64_t>(i) * C] = src[static_cast<int64_t>(i) * C];
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) dspark_pack_rnn_in_cuda(
+    const __nv_bfloat16* __restrict__ state_ptr, const __nv_bfloat16* __restrict__ markov_w1_ptr,
+    const int32_t* __restrict__ prev_tokens_ptr, const __nv_bfloat16* __restrict__ final_x_step_ptr,
+    __nv_bfloat16* __restrict__ rnn_in_aug_ptr, int32_t B, int32_t rank, int32_t H,
+    int32_t rnn_in_aug_stride, int32_t vocab_size) {
+  const int b = blockIdx.x, col = blockIdx.y * THREADS + threadIdx.x;
+  if (b >= B || col >= 2LL * rank + H || col >= rnn_in_aug_stride) return;
+  __nv_bfloat16 value;
+  if (col < rank) {
+    value = state_ptr[static_cast<int64_t>(b) * rank + col];
+  } else if (col < 2LL * rank) {
+    const int tok = prev_tokens_ptr[b];
+    value = tok >= 0 && tok < vocab_size
+        ? markov_w1_ptr[static_cast<int64_t>(tok) * rank + (col - rank)] : f32_to_bf16(0.0f);
+  } else {
+    value = final_x_step_ptr[static_cast<int64_t>(b) * H + (col - 2LL * rank)];
+  }
+  rnn_in_aug_ptr[static_cast<int64_t>(b) * rnn_in_aug_stride + col] = value;
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) dspark_markov_rnn_step_aug_cuda(
+    const __nv_bfloat16* state_in_ptr, const __nv_bfloat16* __restrict__ raw_ptr,
+    __nv_bfloat16* state_out_ptr, __nv_bfloat16* __restrict__ latent_aug_out_ptr,
+    int32_t B, int32_t rank, int32_t rank_aug_stride) {
+  const int b = blockIdx.x, r = blockIdx.y * THREADS + threadIdx.x;
+  if (b >= B || r >= rank_aug_stride) return;
+  const int64_t idx = static_cast<int64_t>(b) * rank_aug_stride + r;
+  if (r >= rank) {
+    latent_aug_out_ptr[idx] = f32_to_bf16(r == rank ? 1.0f : 0.0f);
+    return;
+  }
+  const int64_t sr = static_cast<int64_t>(b) * rank + r;
+  const __nv_bfloat16* raw = raw_ptr + static_cast<int64_t>(b) * 3 * rank + r;
+  const float prev = bf16_to_f32(state_in_ptr[sr]);
+  const float gate = bf16_to_f32(f32_to_bf16(sigmoid_f32(bf16_to_f32(raw[0]))));
+  const float cand = bf16_to_f32(f32_to_bf16(tanhf(bf16_to_f32(raw[rank]))));
+  const float complement = bf16_to_f32(f32_to_bf16(1.0f - gate));
+  const float term1 = bf16_to_f32(f32_to_bf16(gate * prev));
+  const float term2 = bf16_to_f32(f32_to_bf16(complement * cand));
+  state_out_ptr[sr] = f32_to_bf16(term1 + term2);
+  latent_aug_out_ptr[idx] = f32_to_bf16(tanhf(bf16_to_f32(raw[2LL * rank])));
+}

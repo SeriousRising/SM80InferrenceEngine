@@ -2,7 +2,7 @@
 
 Default behavior is a dry run (writes no files, requires no GPU/nvcc/torch).
 Pass --execute in an approved SM80 GPU window to compile both cubins, verify
-exact parity against tools/reference_inkling2.py across all 24 kernels, and
+parity against NumPy references across all 33 kernels, and
 measure GPU latency per case.
 """
 
@@ -319,6 +319,222 @@ class Driver:
             ),
             "cuLaunchKernel",
         )
+
+
+ATTENTION_IK7 = {
+    "group": "ik7_attention",
+    "kernels": ["attn_residual_fast_cuda", "attn_residual_rmsnorm_bf16_cuda"],
+    "cases": [
+        {"m": 2, "h": h, "num_blocks": nb, "num_queries": nq, "normalize_values": nv}
+        for h, nb, nq, nv in (
+            (31, 0, 1, 0), (2304, 5, 3, 1), (2303, 7, 4, 0),
+            (2304, 8, 3, 0), (2304, 15, 4, 1), (2311, 5, 1, 1), (4609, 15, 3, 0),
+        )
+    ],
+}
+FIR_IK7 = {
+    "group": "ik7_parallel_fir",
+    "kernels": ["static_sconv4_par_cuda", "static_sconv4_epilogue_par_cuda",
+                "dynamic_sconv4_par_cuda", "sconv4_advance_state_cuda"],
+    "cases": [{"seq_lens": [0, 1, 2, 0, 3, 17, 256, 3, 0], "c": 272,
+               "head_dim": 16, "epilogue_modes": [1, 2, 3]}],
+}
+COMMIT_IK7 = {
+    "group": "ik7_batched_commit", "kernels": ["sconv4_commit_batched_cuda"],
+    "cases": [{"num_pools": 192, "channels": [1, 257, 1024, 2304], "window_stride": 11}],
+}
+DSPARK_IK7 = {
+    "group": "ik7_markov",
+    "kernels": ["dspark_pack_rnn_in_cuda", "dspark_markov_rnn_step_aug_cuda"],
+    "cases": [{"rank": 256, "h": 2304, "rank_aug_stride": stride} for stride in (256, 272)],
+}
+DEFAULT_CASES.extend([ATTENTION_IK7, FIR_IK7, COMMIT_IK7, DSPARK_IK7])
+
+
+def _bf16_bits(values: np.ndarray) -> np.ndarray:
+    return (ref.bf16_round(values).view(np.uint32) >> 16).astype(np.uint16)
+
+
+class GpuParity:
+    """Run the same NumPy fixtures as the host CUDA simulator, using raw BF16 storage."""
+
+    def __init__(self, torch: Any, device: Any, driver: Driver, fns: dict, stream: Any):
+        self.torch, self.device = torch, device
+        self.driver, self.fns, self.stream = driver, fns, stream
+
+    def upload(self, array: np.ndarray) -> Any:
+        return self.torch.from_numpy(np.ascontiguousarray(array)).to(device=self.device)
+
+    @staticmethod
+    def download(tensor: Any) -> np.ndarray:
+        return tensor.cpu().numpy()
+
+    @staticmethod
+    def address(tensor: Any) -> int:
+        return tensor.data_ptr()
+
+    def launch(self, name: str, grid: tuple, *args: Any) -> None:
+        packed = [
+            ctypes.c_int32(a) if isinstance(a, int) else
+            ctypes.c_float(a) if isinstance(a, float) else ctypes.c_void_p(a.data_ptr())
+            for a in args
+        ]
+        self.driver.launch(self.fns[name], grid, (256, 1, 1), self.stream, *packed)
+
+
+def check_ik7_attention(io: Any, case: dict) -> None:
+    rng = np.random.default_rng(7001)
+    m, h, nb, nq, nv = (case[k] for k in ("m", "h", "num_blocks", "num_queries", "normalize_values"))
+    blocks = rng.standard_normal((max(1, nb), m, h), dtype=np.float32)
+    partial = rng.standard_normal((m, h), dtype=np.float32)
+    queries = rng.standard_normal((nq, h), dtype=np.float32)
+    gamma = _bf16_bits(rng.uniform(.2, 2, (nq, h)))
+    expected = ref._attention_residual(list(blocks[:nb]), partial, queries, bool(nv)).swapaxes(0, 1)
+    inputs = [io.upload(x) for x in (blocks, partial, queries)]
+    fast, ctl = (io.upload(np.full((nq, m, h), np.nan, np.float32)) for _ in range(2))
+    fused, norm_ctl = (io.upload(np.full((nq, m, h), 0x7fc0, np.uint16)) for _ in range(2))
+    gamma_d = io.upload(gamma)
+    eps = 0.03125  # Distinguish output norm epsilon from AttentionResidual's fixed 1e-6.
+    grid = (m, 1, 1)
+    args = (m, h, nb, nq, nv)
+    io.launch("attn_residual_cuda", grid, *inputs, ctl, *args)
+    io.launch("attn_residual_fast_cuda", grid, *inputs, fast, *args)
+    io.launch("attn_residual_rmsnorm_bf16_cuda", grid, *inputs, gamma_d, fused, *args, eps)
+    for q in range(nq):
+        io.launch("rmsnorm_f32_to_bf16_cuda", grid, ctl[q], gamma_d[q], norm_ctl[q], m, h, eps)
+
+    got = io.download(fast)
+    np.testing.assert_array_equal(got.view(np.uint32), io.download(ctl).view(np.uint32))
+    np.testing.assert_allclose(got, expected, rtol=2e-5, atol=1e-5)
+    got_bits = io.download(fused)
+    np.testing.assert_array_equal(got_bits, io.download(norm_ctl))
+    norm_ref = ref.rms_norm(expected, ref.bf16_to_float32(gamma)[:, None, :], eps)
+    np.testing.assert_allclose(ref.bf16_to_float32(got_bits), norm_ref, rtol=.004, atol=2e-5)
+
+
+def check_ik7_fir(io: Any, case: dict) -> None:
+    rng = np.random.default_rng(7002)
+    lens, c, hd = case["seq_lens"], case["c"], case["head_dim"]
+    slots = np.array([2, 8, 1, 5, 6, 3, 4, -1, 0], np.int32)
+    starts = np.array([0, *np.cumsum(lens)], np.int32)
+    m, b = int(starts[-1]), len(lens)
+
+    def samples(shape: tuple) -> np.ndarray:
+        return rng.integers(-32, 33, size=shape).astype(np.float32) / 16
+
+    x, weights, dyn = samples((m, c)), samples((c, 4)), samples((m, c // hd, 4))
+    init, residual = samples((b, 3, c)), samples((m, c))
+    x_d, w_d, dyn_d, sw_d = [io.upload(_bf16_bits(a)) for a in (x, weights, dyn, weights.T)]
+    slots_d, starts_d, st, res = [io.upload(a) for a in (slots, starts, init, residual)]
+    metadata = slots_d, starts_d, b, c
+    grid = (m, cdiv(c, 256), 1)
+    static_y, dynamic_y = (np.full_like(x, -99) for _ in range(2))
+    final = init.copy()
+    active = np.zeros(m, bool)
+    for b_idx, slot in enumerate(slots):
+        lo, hi = starts[b_idx:b_idx + 2]
+        if slot < 0 or hi == lo:
+            continue
+        active[lo:hi] = True
+        ctx = np.concatenate([init[slot], x[lo:hi]])
+        final[slot] = ctx[-3:]
+        static_sum, dynamic_sum = np.zeros_like(x[lo:hi]), np.zeros_like(x[lo:hi])
+        for j in range(4):
+            static_sum += ctx[j:j + hi - lo] * weights[:, j]
+            w = weights[:, j] + dyn[lo:hi, :, j].repeat(hd, axis=1)
+            dynamic_sum += ctx[3 - j:3 - j + hi - lo] * w
+        static_y[lo:hi] = ref.bf16_round((static_sum + x[lo:hi]) / np.sqrt(np.float32(5)))
+        dynamic_y[lo:hi] = ref.bf16_round((dynamic_sum + x[lo:hi]) / np.float32(3))
+
+    for name, operands, expected in [
+        ("static_sconv4_par_cuda", (x_d, w_d), static_y),
+        ("dynamic_sconv4_par_cuda", (x_d, sw_d, dyn_d), dynamic_y),
+    ]:
+        out = io.upload(_bf16_bits(np.full_like(x, -99)))
+        tail = (hd,) if name.startswith("dynamic") else ()
+        io.launch(name, grid, *operands, st, out, *metadata, *tail)
+        np.testing.assert_array_equal(io.download(out), _bf16_bits(expected))
+        np.testing.assert_array_equal(io.download(st), init)
+
+    for mode in case["epilogue_modes"]:
+        exp_res, exp_xb = np.full_like(x, -99), np.full_like(x, -99)
+        out = io.upload(exp_res)
+        xb = io.upload(_bf16_bits(exp_xb))
+        exp_res[active] = static_y[active]
+        if mode >= 2:
+            exp_res[active] += residual[active]
+        if mode == 3:
+            exp_res[active] = exp_xb[active] = ref.bf16_round(exp_res[active])
+        io.launch("static_sconv4_epilogue_par_cuda", grid, x_d, w_d, st, res, out, xb, *metadata, mode)
+        np.testing.assert_array_equal(io.download(out), exp_res)
+        np.testing.assert_array_equal(io.download(xb), _bf16_bits(exp_xb))
+        np.testing.assert_array_equal(io.download(st), init)
+    io.launch("sconv4_advance_state_cuda", (b, grid[1], 1), x_d, st, *metadata)
+    np.testing.assert_array_equal(io.download(st), final)
+
+
+def check_ik7_commit(io: Any, case: dict) -> None:
+    rng = np.random.default_rng(7003)
+    pools, stride = case["num_pools"], case["window_stride"]
+    channels = np.resize(np.array(case["channels"], np.int32), pools)
+    slots = np.array([4, 0, -1, 1, 2, 3], np.int32)
+    accepted = np.array([7, 0, 3, -1, 8, 2], np.int32)
+    b = len(slots)
+    # Pack all pools into two allocations. Every pool has its own stride and addresses.
+    win_offsets = np.r_[0, np.cumsum(channels, dtype=np.int64) * b * stride]
+    st_offsets = np.r_[0, np.cumsum(channels, dtype=np.int64) * b * 3]
+    windows = rng.standard_normal(win_offsets[-1], dtype=np.float32)
+    expected = np.full(st_offsets[-1], -99, np.float32)
+    win, st = io.upload(windows), io.upload(expected)
+    pointers = np.empty((pools, 2), np.uint64)
+    pointers[:, 0] = io.address(win) + win_offsets[:-1] * 4
+    pointers[:, 1] = io.address(st) + st_offsets[:-1] * 4
+    for p, c in enumerate(channels):
+        src = windows[win_offsets[p]:win_offsets[p + 1]].reshape(b, stride, c)
+        dst = expected[st_offsets[p]:st_offsets[p + 1]].reshape(b, 3, c)
+        for slot, acc in zip(slots, accepted):
+            if slot >= 0 and acc >= 0 and acc + 4 <= stride:
+                dst[slot] = src[slot, acc + 1:acc + 4]
+    io.launch("sconv4_commit_batched_cuda", (b, cdiv(int(max(channels)), 256), pools),
+              io.upload(pointers.view(np.uint8)), io.upload(channels), io.upload(slots),
+              io.upload(accepted), b, pools, stride)
+    np.testing.assert_array_equal(io.download(st), expected)
+
+
+def check_ik7_markov(io: Any, case: dict) -> None:
+    rng = np.random.default_rng(7004)
+    rank, h, stride = case["rank"], case["h"], case["rank_aug_stride"]
+    tokens = np.array([3, -1, 4, 0], np.int32)
+    b, vocab = len(tokens), 4
+    state, w1, hidden, raw = [_bf16_bits(rng.standard_normal(shape)) for shape in
+                              [(b, rank), (vocab, rank), (b, h), (b, 3 * rank)]]
+    width = 2 * rank + h
+    packed = rng.integers(0, 65536, size=(b, width + 23), dtype=np.uint16)
+    out = io.upload(packed)
+    state_d = io.upload(state)
+    io.launch("dspark_pack_rnn_in_cuda", (b, cdiv(width, 256), 1), state_d, io.upload(w1),
+              io.upload(tokens), io.upload(hidden), out, b, rank, h, packed.shape[1], vocab)
+    packed[:, :rank] = state
+    packed[:, rank:2 * rank] = 0
+    valid = (tokens >= 0) & (tokens < vocab)
+    packed[valid, rank:2 * rank] = w1[tokens[valid]]
+    packed[:, 2 * rank:width] = hidden
+    np.testing.assert_array_equal(io.download(out), packed)
+
+    new_state, latent = reference_markov_rnn_step(ref.bf16_to_float32(state), ref.bf16_to_float32(raw))
+    augmented = np.zeros((b, stride), np.uint16)
+    augmented[:, :rank] = _bf16_bits(latent)
+    if rank < stride:
+        augmented[:, rank] = 0x3f80
+    latent_d = io.upload(np.full_like(augmented, 0xbeef))
+    io.launch("dspark_markov_rnn_step_aug_cuda", (b, cdiv(stride, 256), 1), state_d, io.upload(raw),
+              state_d, latent_d, b, rank, stride)
+    np.testing.assert_array_equal(io.download(state_d), _bf16_bits(new_state))
+    np.testing.assert_array_equal(io.download(latent_d), augmented)
+
+
+IK7_CHECKS = [(ATTENTION_IK7, check_ik7_attention), (FIR_IK7, check_ik7_fir),
+              (COMMIT_IK7, check_ik7_commit), (DSPARK_IK7, check_ik7_markov)]
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1034,6 +1250,13 @@ def run_gpu(args: argparse.Namespace) -> dict[str, Any]:
             results.append(rec)
             print(json.dumps(rec))
 
+        io = GpuParity(torch, device, driver, fns, stream_ptr)
+        for group, check in IK7_CHECKS:
+            for case in group["cases"]:
+                check(io, case)
+                rec = {"group": group["group"], **case, "parity": "passed"}
+                results.append(rec)
+                print(json.dumps(rec))
         return {"device": args.device, "results": results}
     finally:
         if tmp_ctx is not None:
