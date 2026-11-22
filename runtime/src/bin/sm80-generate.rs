@@ -470,6 +470,7 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
                 .dspark_taps_device()
                 .ok_or("Inkling2Executor did not capture DSpark taps")?;
             drafter.absorb_committed(&[slot_idx], &[0, chunk.len() as i32], taps)?;
+            loaded.executor.order_after_dspark_absorb(drafter)?;
             if is_last && arguments.max_tokens > 1 {
                 loaded
                     .executor
@@ -586,6 +587,7 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
                         .copy_dspark_taps_rows(&[(0, keep)], scratch)?;
                     drafter.absorb_committed(&[slot_idx], &[0, keep as i32], scratch)?;
                 }
+                loaded.executor.order_after_dspark_absorb(drafter)?;
                 loaded
                     .executor
                     .embed_normed_host_row(outcome.bonus, &mut anchor_embed)?;
@@ -1491,6 +1493,36 @@ mod tests {
         .unwrap()
         .to_string();
         assert!(err.contains("--mtp must be in 1..=4"), "{err}");
+
+        let wave2 = parse(&[
+            "--package",
+            "inkling2_target.qep",
+            "--kernels",
+            "kernels_root",
+            "--dspark-package",
+            "dspark.qep",
+            "--dspark-drafts",
+            "3",
+            "--prompt-ids",
+            "1,2",
+            "--output",
+            "out.json",
+            "--marlin-moe-fast",
+            "--inkling-fast-ops",
+            "--inkling-prefill-bm20",
+            "--inkling-verify-bm5",
+            "--inkling-moe-e128",
+            "--inkling-moe-m16",
+            "--dspark-fast-draft",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(wave2.engine.inkling_fast_ops);
+        assert!(wave2.engine.inkling_prefill_bm20);
+        assert!(wave2.engine.inkling_verify_bm5);
+        assert!(wave2.engine.inkling_moe_e128);
+        assert!(wave2.engine.inkling_moe_m16);
+        assert!(wave2.engine.dspark_fast_draft);
 
         // Unit IK4 hill-climb flags parse cleanly in sm80-generate too.
         let ink_fast = parse(&[

@@ -16,7 +16,7 @@
 //! - Final `AttentionResidual` + `norm` + FP32-output `unembed` GEMM +
 //!   `lm_topk_softcap_f32_{split,merge}_cuda`, plus DSpark taps `[5, 23, 41, 48]`.
 
-mod kernels;
+pub(super) mod kernels;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -75,6 +75,8 @@ pub const QK_L2_CLIP_THRESHOLD: f32 = 22.627_417;
 pub const REL_L2_CLIP_THRESHOLD: f32 = 8.0;
 pub const RMS_NORM_EPS: f32 = 1e-6;
 pub const SCONV_K: usize = 4;
+const DYNAMIC_SCONV_DIM: usize = KV_HEADS * SCONV_K;
+const GLOBAL_KV_PACKED_DIM: usize = KV_DIM + DYNAMIC_SCONV_DIM;
 pub const SCONV_STATE_LEN: usize = SCONV_K - 1; // 3
 pub const MAX_SPEC_TOKENS: usize = 7;
 pub const MAX_VERIFY_LEN: usize = MAX_SPEC_TOKENS + 1; // 8
@@ -146,6 +148,27 @@ pub const fn max_m_blocks_for(max_step_tokens: usize) -> usize {
     max_tokens_padded_for(max_step_tokens) / 8
 }
 
+fn align_tokens_capacity(m: usize, m16: bool) -> usize {
+    if m16 {
+        m * TOP_K + NUM_EXPERTS * 16
+    } else {
+        max_tokens_padded_for(m)
+    }
+}
+
+fn align_blocks_capacity(m: usize, m16: bool) -> usize {
+    align_tokens_capacity(m, m16) / 8 + if m16 { 16 } else { 0 }
+}
+
+fn prefill_groups_enabled(
+    options: &Inkling2ExecutorOptions,
+    kernels: &Inkling2Kernels<'_>,
+) -> bool {
+    options.prefill_bm20_attn
+        || options.verify_bm5_attn
+        || (options.prefill_bm5_attn && kernels.has_prefill_bm5_attn())
+}
+
 fn marlin_c_tmp_elements(sms: i32, max_step_tokens: usize) -> usize {
     let max_padded = max_tokens_padded_for(max_step_tokens);
     (2 * HIDDEN_SIZE * max_padded).min(sms.max(1) as usize * 4 * 16 * 256)
@@ -166,6 +189,11 @@ pub struct Inkling2ExecutorOptions {
     pub fused_projections: bool,
     pub prefill_last_row_logits: bool,
     pub prefill_bm5_attn: bool,
+    pub fast_ops: bool,
+    pub prefill_bm20_attn: bool,
+    pub verify_bm5_attn: bool,
+    pub marlin_e128_select: bool,
+    pub marlin_m16_moe: bool,
     pub cublaslt_autotune_startup: bool,
     pub cublaslt_tuning: Option<CublasLtTuning>,
     pub capture_dspark_taps: bool,
@@ -196,6 +224,11 @@ impl Default for Inkling2ExecutorOptions {
             fused_projections: false,
             prefill_last_row_logits: false,
             prefill_bm5_attn: false,
+            fast_ops: false,
+            prefill_bm20_attn: false,
+            verify_bm5_attn: false,
+            marlin_e128_select: false,
+            marlin_m16_moe: false,
             cublaslt_autotune_startup: false,
             cublaslt_tuning: None,
             capture_dspark_taps: true,
@@ -212,6 +245,12 @@ impl Default for Inkling2ExecutorOptions {
 
 impl Inkling2ExecutorOptions {
     fn validate(&self) -> Result<(), ExecutorError> {
+        if self.prefill_bm5_attn && self.prefill_bm20_attn {
+            return Err(ExecutorError::Manifest(
+                "--inkling-prefill-bm5 and --inkling-prefill-bm20 are mutually exclusive"
+                    .to_owned(),
+            ));
+        }
         if !(1..=MAX_SLOTS_LIMIT).contains(&self.max_slots) {
             return Err(ExecutorError::InvalidPackage(format!(
                 "max_slots must be in 1..={MAX_SLOTS_LIMIT}, got {}",
@@ -603,6 +642,10 @@ enum LayerKvWeights<'ctx> {
     Fused {
         wkv: DeviceBuffer<'ctx, u16>, // [2048, 2304] (non-core SWA layers only)
     },
+    GlobalFused {
+        wk: DeviceBuffer<'ctx, u16>,
+        wv: DeviceBuffer<'ctx, u16>,
+    },
 }
 
 enum LayerNormAndSconv<'ctx> {
@@ -612,13 +655,14 @@ enum LayerNormAndSconv<'ctx> {
         v_sconv: DeviceBuffer<'ctx, u16>,   // [1024, 1, 4]
     },
     Global {
-        q_norm: DeviceBuffer<'ctx, u16>,        // [2304]
-        k_norm: DeviceBuffer<'ctx, u16>,        // [2304]
-        v_norm: DeviceBuffer<'ctx, u16>,        // [2304]
-        k_static_w: DeviceBuffer<'ctx, u16>,    // [4, 1024]
-        k_weight_proj: DeviceBuffer<'ctx, u16>, // [32, 2304]
-        v_static_w: DeviceBuffer<'ctx, u16>,    // [4, 1024]
-        v_weight_proj: DeviceBuffer<'ctx, u16>, // [32, 2304]
+        packed_norm: Option<DeviceBuffer<'ctx, u16>>,
+        q_norm: DeviceBuffer<'ctx, u16>,     // [2304]
+        k_norm: DeviceBuffer<'ctx, u16>,     // [2304]
+        v_norm: DeviceBuffer<'ctx, u16>,     // [2304]
+        k_static_w: DeviceBuffer<'ctx, u16>, // [4, 1024]
+        k_weight_proj: Option<DeviceBuffer<'ctx, u16>>,
+        v_static_w: DeviceBuffer<'ctx, u16>, // [4, 1024]
+        v_weight_proj: Option<DeviceBuffer<'ctx, u16>>,
     },
 }
 
@@ -691,12 +735,36 @@ enum VisitKvKind {
     Global(usize),
 }
 
+#[derive(Clone, Copy)]
+struct SconvShape {
+    m: usize,
+    b: usize,
+    record_window: bool,
+    parallel: bool,
+}
+
+enum SconvOutput<'ctx, 'a> {
+    Bf16(KernelArg<'ctx, 'a>),
+    Epilogue {
+        residual_in: KernelArg<'ctx, 'a>,
+        residual_out: KernelArg<'ctx, 'a>,
+        bf16_out: KernelArg<'ctx, 'a>,
+        mode: i32,
+    },
+}
+
+struct SconvCommitTable<'ctx> {
+    ptrs: DeviceBuffer<'ctx, u8>,
+    channels: DeviceBuffer<'ctx, i32>,
+}
+
 struct StatePools<'ctx> {
     swa_kv: Vec<KvPair<'ctx>>,          // 40 SWA-1024 KV pools
     swa_rollback_kv: Vec<KvPair<'ctx>>, // 40 x [max_slots, 7, 1024] BF16 ring-wrap backup
     global_kv: Vec<KvPair<'ctx>>,       // 8 Global KV pools
     visit_kv_map: [VisitKvKind; NUM_VISITS],
     sconv: Vec<VisitSconvPools<'ctx>>, // 48 visits x 4 states + 4 windows
+    sconv_commit: Option<SconvCommitTable<'ctx>>,
     sconv_zero_src: DeviceBuffer<'ctx, f32>, // [3, 2304] zeroed once at load
 }
 
@@ -726,6 +794,7 @@ struct StepScratch<'ctx> {
     mg_forget_f32: DeviceBuffer<'ctx, f32>,    // [max_step_tokens, H]
     mg_gain_f32: DeviceBuffer<'ctx, f32>,      // [max_step_tokens, H]
 
+    norm_qkv_bf16: Option<DeviceBuffer<'ctx, u16>>,
     norm_q_bf16: DeviceBuffer<'ctx, u16>,
     norm_k_bf16: DeviceBuffer<'ctx, u16>,
     norm_v_bf16: DeviceBuffer<'ctx, u16>,
@@ -781,8 +850,8 @@ struct StepScratch<'ctx> {
     seq_starts_dev: DeviceBuffer<'ctx, i32>,
     commit_slot_ids_dev: DeviceBuffer<'ctx, i32>,
     commit_accepted_dev: DeviceBuffer<'ctx, i32>,
-    bm5_group_starts_dev: Option<DeviceBuffer<'ctx, i32>>,
-    bm5_group_lens_dev: Option<DeviceBuffer<'ctx, i32>>,
+    group_starts_dev: Option<DeviceBuffer<'ctx, i32>>,
+    group_lens_dev: Option<DeviceBuffer<'ctx, i32>>,
 
     // Reusable pinned host staging buffers.
     input_embed_host: PinnedBuffer<'ctx, u16>,
@@ -792,8 +861,8 @@ struct StepScratch<'ctx> {
     seq_starts_host: PinnedBuffer<'ctx, i32>,
     commit_slot_ids_host: PinnedBuffer<'ctx, i32>,
     commit_accepted_host: PinnedBuffer<'ctx, i32>,
-    bm5_group_starts_host: Option<PinnedBuffer<'ctx, i32>>,
-    bm5_group_lens_host: Option<PinnedBuffer<'ctx, i32>>,
+    group_starts_host: Option<PinnedBuffer<'ctx, i32>>,
+    group_lens_host: Option<PinnedBuffer<'ctx, i32>>,
     topk_logits_host: PinnedBuffer<'ctx, f32>,
     topk_ids_host: PinnedBuffer<'ctx, i32>,
     argmax_host: PinnedBuffer<'ctx, i32>,
@@ -827,7 +896,8 @@ struct GraphBucketKey {
     record_window: bool,
     global_splits: u32,
     last_row_only: bool,
-    bm5_groups: usize,
+    group_width: u8,
+    num_groups: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -867,15 +937,77 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let max_verify_len = validate_package_shape(package, &options)?;
 
         let kernels = Inkling2Kernels::load(ctx, kernel_dirs)?;
+        let m16_capacity = options.marlin_m16_moe || kernels.forced_moe_block_size() == Some(16);
+        for (requested, available, flag, requirement) in [
+            (
+                options.fast_ops,
+                kernels.has_fast_ops(),
+                "--inkling-fast-ops",
+                "Wave 2 inkling_ops_cuda kernels",
+            ),
+            (
+                options.prefill_bm20_attn,
+                kernels.has_prefill_bm20_attn(),
+                "--inkling-prefill-bm20",
+                "both BM20 attention kernels",
+            ),
+            (
+                options.verify_bm5_attn,
+                kernels.has_prefill_bm5_attn(),
+                "--inkling-verify-bm5",
+                "both BM5 attention kernels",
+            ),
+            (
+                options.marlin_e128_select,
+                kernels.has_marlin_moe_fast(),
+                "--inkling-moe-e128",
+                "--marlin-moe-fast",
+            ),
+            (
+                m16_capacity,
+                kernels.has_marlin_moe_fast() && kernels.has_m16_moe(),
+                "--inkling-moe-m16 or a forced M16 Marlin tile",
+                "--marlin-moe-fast and Wave 2 align16, NVFP4 and MXFP8 kernels",
+            ),
+        ] {
+            if requested && !available {
+                return Err(ExecutorError::Manifest(format!(
+                    "{flag} requires {requirement}"
+                )));
+            }
+        }
         let sms = kernels.sms();
 
-        let footprint = Inkling2VramFootprint::estimate(
+        let mut footprint = Inkling2VramFootprint::estimate(
             options.max_slots,
             options.max_context,
             options.max_step_tokens,
             sms,
             options.capture_dspark_taps,
         )?;
+        let m = options.max_step_tokens;
+        let extra_weights = if options.fast_ops {
+            4 * 3 * HIDDEN_SIZE * 2
+        } else {
+            0
+        };
+        let mut extra_scratch = if options.fast_ops {
+            3 * m * HIDDEN_SIZE * 2 + NUM_VISITS * 4 * (2 * size_of::<u64>() + size_of::<i32>())
+        } else {
+            0
+        };
+        if prefill_groups_enabled(&options, &kernels) {
+            extra_scratch += 2 * m * size_of::<i32>();
+        }
+        if m16_capacity {
+            extra_scratch += (align_tokens_capacity(m, true) - max_tokens_padded_for(m)
+                + align_blocks_capacity(m, true)
+                - max_m_blocks_for(m))
+                * size_of::<i32>();
+        }
+        footprint.weights_bytes += extra_weights;
+        footprint.scratch_bytes += extra_scratch;
+        footprint.total_bytes += extra_weights + extra_scratch;
         let (free, total) = ctx.memory_info()?;
         if footprint.total_bytes.saturating_add(DEVICE_RESERVE_BYTES) > free {
             return Err(ExecutorError::DeviceMemory {
@@ -917,7 +1049,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             options.fused_projections && kernels.has_fused_projection_ops();
         let prefill_bm5_active = options.prefill_bm5_attn && kernels.has_prefill_bm5_attn();
 
-        let scratch = allocate_scratch(ctx, &stream, &kernels, &options, prefill_bm5_active)?;
+        let scratch = allocate_scratch(ctx, &stream, &kernels, &options, m16_capacity)?;
         let weights = load_and_preprocess_weights(
             ctx,
             &stream,
@@ -927,6 +1059,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             host_tensors.as_ref(),
             verified_ranges.as_deref(),
             fused_projections_active,
+            options.fast_ops,
             options.defer_page_cache_drop,
         )?;
         // Drop load-only range digest metadata so steady-state serving retains zero overhead.
@@ -1022,6 +1155,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
     /// CUDA context that owns this executor's device buffers and stream.
     pub fn context(&self) -> &'ctx Context {
         self.context
+    }
+
+    /// Protects target tap buffers from reuse while DSpark's absorb stream reads them.
+    pub fn order_after_dspark_absorb(
+        &self,
+        drafter: &super::dspark::DSparkDrafter<'ctx>,
+    ) -> Result<(), ExecutorError> {
+        drafter.wait_for_absorb_on(&self.stream)
     }
 
     /// Resident target `model.llm.unembed.weight` (`[201024, 2304]` BF16) on device,
@@ -1273,8 +1414,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
     }
 
     /// Commits `accepted` speculative draft tokens (`0..=verify_len - 1`) per request:
-    /// updates `committed_pos = pre_verify_pos + accepted + 1`, launches `sconv4_commit_cuda`
-    /// across all `48 x 4` `sconv4` pools, and restores any wrapped SWA ring rows overwritten by
+    /// updates `committed_pos = pre_verify_pos + accepted + 1`, commits all `48 x 4`
+    /// `sconv4` pools, and restores any wrapped SWA ring rows overwritten by
     /// rejected draft tokens.
     pub fn commit(&mut self, commits: &[(Inkling2Request, usize)]) -> Result<(), ExecutorError> {
         if commits.is_empty() {
@@ -1323,59 +1464,84 @@ impl<'ctx> Inkling2Executor<'ctx> {
             b,
         )?;
 
-        let commit_fn = self.kernels.function("sconv4_commit_cuda");
-        let b_i32 = b as i32;
-        let win_stride_i32 = SCONV_WINDOW_STRIDE as i32;
-        let kv_cfg = self.kernels.config(
-            "sconv4_commit_cuda",
-            [b as u32, (KV_DIM as u32).div_ceil(256), 1],
-            0,
-        );
-        let h_cfg = self.kernels.config(
-            "sconv4_commit_cuda",
-            [b as u32, (HIDDEN_SIZE as u32).div_ceil(256), 1],
-            0,
-        );
-        for visit_sconv in &self.pools.sconv {
-            for (window, state, cfg, c_i32) in [
-                (
-                    &visit_sconv.k_window,
-                    &visit_sconv.k_state,
-                    kv_cfg,
-                    KV_DIM as i32,
-                ),
-                (
-                    &visit_sconv.v_window,
-                    &visit_sconv.v_state,
-                    kv_cfg,
-                    KV_DIM as i32,
-                ),
-                (
-                    &visit_sconv.attn_window,
-                    &visit_sconv.attn_state,
-                    h_cfg,
-                    HIDDEN_SIZE as i32,
-                ),
-                (
-                    &visit_sconv.mlp_window,
-                    &visit_sconv.mlp_state,
-                    h_cfg,
-                    HIDDEN_SIZE as i32,
-                ),
-            ] {
-                self.stream.launch(
-                    commit_fn,
-                    cfg,
-                    &[
-                        window.as_arg(),
-                        state.as_arg(),
-                        self.scratch.commit_slot_ids_dev.as_arg(),
-                        self.scratch.commit_accepted_dev.as_arg(),
-                        b_i32.into(),
-                        c_i32.into(),
-                        win_stride_i32.into(),
+        if let Some(table) = &self.pools.sconv_commit {
+            let kernel = "sconv4_commit_batched_cuda";
+            self.stream.launch(
+                self.kernels.function(kernel),
+                self.kernels.config(
+                    kernel,
+                    [
+                        b as u32,
+                        (HIDDEN_SIZE as u32).div_ceil(256),
+                        (NUM_VISITS * 4) as u32,
                     ],
-                )?;
+                    0,
+                ),
+                &[
+                    table.ptrs.as_arg(),
+                    table.channels.as_arg(),
+                    self.scratch.commit_slot_ids_dev.as_arg(),
+                    self.scratch.commit_accepted_dev.as_arg(),
+                    (b as i32).into(),
+                    ((NUM_VISITS * 4) as i32).into(),
+                    (SCONV_WINDOW_STRIDE as i32).into(),
+                ],
+            )?;
+        } else {
+            let commit_fn = self.kernels.function("sconv4_commit_cuda");
+            let b_i32 = b as i32;
+            let win_stride_i32 = SCONV_WINDOW_STRIDE as i32;
+            let kv_cfg = self.kernels.config(
+                "sconv4_commit_cuda",
+                [b as u32, (KV_DIM as u32).div_ceil(256), 1],
+                0,
+            );
+            let h_cfg = self.kernels.config(
+                "sconv4_commit_cuda",
+                [b as u32, (HIDDEN_SIZE as u32).div_ceil(256), 1],
+                0,
+            );
+            for visit_sconv in &self.pools.sconv {
+                for (window, state, cfg, c_i32) in [
+                    (
+                        &visit_sconv.k_window,
+                        &visit_sconv.k_state,
+                        kv_cfg,
+                        KV_DIM as i32,
+                    ),
+                    (
+                        &visit_sconv.v_window,
+                        &visit_sconv.v_state,
+                        kv_cfg,
+                        KV_DIM as i32,
+                    ),
+                    (
+                        &visit_sconv.attn_window,
+                        &visit_sconv.attn_state,
+                        h_cfg,
+                        HIDDEN_SIZE as i32,
+                    ),
+                    (
+                        &visit_sconv.mlp_window,
+                        &visit_sconv.mlp_state,
+                        h_cfg,
+                        HIDDEN_SIZE as i32,
+                    ),
+                ] {
+                    self.stream.launch(
+                        commit_fn,
+                        cfg,
+                        &[
+                            window.as_arg(),
+                            state.as_arg(),
+                            self.scratch.commit_slot_ids_dev.as_arg(),
+                            self.scratch.commit_accepted_dev.as_arg(),
+                            b_i32.into(),
+                            c_i32.into(),
+                            win_stride_i32.into(),
+                        ],
+                    )?;
+                }
             }
         }
 
@@ -1467,9 +1633,15 @@ impl<'ctx> Inkling2Executor<'ctx> {
         // Gather token embeddings + metadata into pinned host staging.
         let b = validated.len();
         let prefill_last_row = self.options.prefill_last_row_logits && !verify && total_tokens > b;
-        let use_bm5 = self.prefill_bm5_active && !verify && total_tokens > b;
+        let group_width = match (total_tokens > b, verify) {
+            (true, false) if self.options.prefill_bm20_attn => 20,
+            (true, false) if self.prefill_bm5_active => PREFILL_BM5_GROUP_SIZE as u8,
+            (true, true) if self.options.verify_bm5_attn => PREFILL_BM5_GROUP_SIZE as u8,
+            _ => 0,
+        };
+        let use_grouped_attn = group_width != 0;
         let mut last_rows = Vec::with_capacity(b);
-        let mut bm5_groups = 0_usize;
+        let mut num_groups = 0_usize;
         {
             let embed_host = self.scratch.input_embed_host.as_mut_slice()?;
             let tok_slots = self.scratch.slot_ids_host.as_mut_slice()?;
@@ -1494,27 +1666,27 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 last_rows.push(cursor - 1);
             }
 
-            if use_bm5 {
+            if use_grouped_attn {
                 let gs_host = self
                     .scratch
-                    .bm5_group_starts_host
+                    .group_starts_host
                     .as_mut()
-                    .expect("bm5_group_starts_host allocated when prefill_bm5_active")
+                    .expect("group_starts_host allocated for grouped attention")
                     .as_mut_slice()?;
                 let gl_host = self
                     .scratch
-                    .bm5_group_lens_host
+                    .group_lens_host
                     .as_mut()
-                    .expect("bm5_group_lens_host allocated when prefill_bm5_active")
+                    .expect("group_lens_host allocated for grouped attention")
                     .as_mut_slice()?;
                 for req_i in 0..b {
                     let mut pos = seq_starts[req_i] as usize;
                     let end = seq_starts[req_i + 1] as usize;
                     while pos < end {
-                        let glen = (end - pos).min(PREFILL_BM5_GROUP_SIZE);
-                        gs_host[bm5_groups] = pos as i32;
-                        gl_host[bm5_groups] = glen as i32;
-                        bm5_groups += 1;
+                        let glen = (end - pos).min(usize::from(group_width));
+                        gs_host[num_groups] = pos as i32;
+                        gl_host[num_groups] = glen as i32;
+                        num_groups += 1;
                         pos += glen;
                     }
                 }
@@ -1560,33 +1732,33 @@ impl<'ctx> Inkling2Executor<'ctx> {
             b + 1,
         )?;
 
-        if use_bm5 {
+        if use_grouped_attn {
             self.stream.copy_from_host_prefix_async(
                 self.scratch
-                    .bm5_group_starts_host
+                    .group_starts_host
                     .as_ref()
-                    .expect("bm5_group_starts_host"),
+                    .expect("group_starts_host"),
                 self.scratch
-                    .bm5_group_starts_dev
+                    .group_starts_dev
                     .as_ref()
-                    .expect("bm5_group_starts_dev"),
-                bm5_groups,
+                    .expect("group_starts_dev"),
+                num_groups,
             )?;
             self.stream.copy_from_host_prefix_async(
                 self.scratch
-                    .bm5_group_lens_host
+                    .group_lens_host
                     .as_ref()
-                    .expect("bm5_group_lens_host"),
+                    .expect("group_lens_host"),
                 self.scratch
-                    .bm5_group_lens_dev
+                    .group_lens_dev
                     .as_ref()
-                    .expect("bm5_group_lens_dev"),
-                bm5_groups,
+                    .expect("group_lens_dev"),
+                num_groups,
             )?;
         }
 
-        let global_splits = if use_bm5 {
-            global_attn_splits(bm5_groups, max_pos, self.kernels.sms())
+        let global_splits = if use_grouped_attn {
+            global_attn_splits(num_groups, max_pos, self.kernels.sms())
         } else {
             global_attn_splits(total_tokens, max_pos, self.kernels.sms())
         };
@@ -1598,7 +1770,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
             record_window: verify,
             global_splits,
             last_row_only: prefill_last_row,
-            bm5_groups,
+            group_width,
+            num_groups,
         };
         let m_graphable = if self.options.full_graph_buckets {
             total_tokens <= FULL_GRAPH_MAX_M
@@ -1633,7 +1806,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     verify,
                     global_splits,
                     prefill_last_rows,
-                    bm5_groups,
+                    group_width,
+                    num_groups,
                 );
                 let graph = match self.stream.end_capture() {
                     Ok(graph) => graph,
@@ -1655,7 +1829,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     verify,
                     global_splits,
                     prefill_last_rows,
-                    bm5_groups,
+                    group_width,
+                    num_groups,
                 )?;
             }
         } else {
@@ -1665,7 +1840,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 verify,
                 global_splits,
                 prefill_last_rows,
-                bm5_groups,
+                group_width,
+                num_groups,
             )?;
         }
 
@@ -1759,7 +1935,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 (QRSG_DIM as u32, HIDDEN_SIZE as u32),
                 (KV_PACKED_DIM as u32, HIDDEN_SIZE as u32),
                 (KV_DIM as u32, HIDDEN_SIZE as u32),
-                ((KV_HEADS * SCONV_K) as u32, HIDDEN_SIZE as u32),
+                (
+                    if self.options.fast_ops {
+                        GLOBAL_KV_PACKED_DIM
+                    } else {
+                        DYNAMIC_SCONV_DIM
+                    } as u32,
+                    HIDDEN_SIZE as u32,
+                ),
                 (NUM_EXPERTS as u32, HIDDEN_SIZE as u32),
                 (HIDDEN_SIZE as u32, Q_DIM as u32),
             ] {
@@ -1825,14 +2008,31 @@ impl<'ctx> Inkling2Executor<'ctx> {
         record_window: bool,
         global_splits: u32,
         prefill_last_rows: Option<&[usize]>,
-        bm5_groups: usize,
+        group_width: u8,
+        num_groups: usize,
     ) -> Result<(), ExecutorError> {
         let m_i32 = m as i32;
         let m_u32 = m as u32;
         let h_i32 = HIDDEN_SIZE as i32;
         let mh = m * HIDDEN_SIZE;
         let mh_i32 = mh as i32;
-        let rec_win_i32 = i32::from(record_window);
+        let attn_residual_kernel = if self.options.fast_ops {
+            "attn_residual_fast_cuda"
+        } else {
+            "attn_residual_cuda"
+        };
+        let moe_block_size = self.kernels.forced_moe_block_size().unwrap_or(
+            if self.options.marlin_m16_moe && m >= 32 {
+                16
+            } else {
+                8
+            },
+        );
+        let align_kernel = if moe_block_size == 16 {
+            "marlin_moe_align16_e128_k8"
+        } else {
+            "marlin_moe_align8_e128_k8"
+        };
 
         // 0. Embed RMSNorm (BF16 -> BF16 -> FP32 into `x_f32`).
         self.stream.launch(
@@ -1918,8 +2118,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
             {
                 let rel_l = layer_idx - CORE_START;
                 self.stream.launch(
-                    self.kernels.function("attn_residual_cuda"),
-                    self.kernels.config("attn_residual_cuda", [m_u32, 1, 1], 0),
+                    self.kernels.function(attn_residual_kernel),
+                    self.kernels.config(attn_residual_kernel, [m_u32, 1, 1], 0),
                     &[
                         self.scratch.prev_blocks_f32.as_arg(),
                         self.scratch.prev_partial_f32.as_arg(),
@@ -1955,10 +2155,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
 
             // 1. Attention input AttentionResidual (layers 1..23; layer 0 uses `x_f32` directly).
             let attn_num_q = if is_global { 3_i32 } else { 1_i32 };
-            if let Some(attn_q) = &layer.attn_query {
+            let fused_attn_norm =
+                self.options.fast_ops && !has_messages && layer.attn_query.is_some();
+            if let Some(attn_q) = &layer.attn_query
+                && !fused_attn_norm
+            {
                 self.stream.launch(
-                    self.kernels.function("attn_residual_cuda"),
-                    self.kernels.config("attn_residual_cuda", [m_u32, 1, 1], 0),
+                    self.kernels.function(attn_residual_kernel),
+                    self.kernels.config(attn_residual_kernel, [m_u32, 1, 1], 0),
                     &[
                         self.scratch.blocks_f32.as_arg(),
                         self.scratch.x_f32.as_arg(),
@@ -1975,7 +2179,28 @@ impl<'ctx> Inkling2Executor<'ctx> {
 
             // 2. Optional MessageGate (q, k, v branches) + input RMSNorm(s).
             let shared_swa_input = !is_global && !has_messages;
-            if shared_swa_input {
+            let mut packed_norm_out = None;
+            if fused_attn_norm {
+                let (norm, dest) = match &layer.norm_and_sconv {
+                    LayerNormAndSconv::Swa { attn_norm, .. } => {
+                        (attn_norm, &self.scratch.norm_q_bf16)
+                    }
+                    LayerNormAndSconv::Global { packed_norm, .. } => {
+                        let out = self.scratch.norm_qkv_bf16.as_ref().unwrap();
+                        packed_norm_out = Some(out);
+                        (packed_norm.as_ref().unwrap(), out)
+                    }
+                };
+                self.enqueue_residual_norm(
+                    m,
+                    num_blocks,
+                    attn_num_q,
+                    &self.scratch.x_f32,
+                    layer.attn_query.as_ref().unwrap(),
+                    norm,
+                    dest,
+                )?;
+            } else if shared_swa_input {
                 let LayerNormAndSconv::Swa { attn_norm, .. } = &layer.norm_and_sconv else {
                     unreachable!("SWA layer must hold SWA norms");
                 };
@@ -2054,16 +2279,13 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 }
             }
 
-            let x_q = &self.scratch.norm_q_bf16;
-            let x_k = if shared_swa_input {
-                &self.scratch.norm_q_bf16
+            let x_q = packed_norm_out.unwrap_or(&self.scratch.norm_q_bf16);
+            let (x_k, x_k_offset, x_v, x_v_offset) = if packed_norm_out.is_some() {
+                (x_q, mh, x_q, 2 * mh)
+            } else if shared_swa_input {
+                (x_q, 0, x_q, 0)
             } else {
-                &self.scratch.norm_k_bf16
-            };
-            let x_v = if shared_swa_input {
-                &self.scratch.norm_q_bf16
-            } else {
-                &self.scratch.norm_v_bf16
+                (&self.scratch.norm_k_bf16, 0, &self.scratch.norm_v_bf16, 0)
             };
 
             // 3. Attention projections: Q, K, V, R, sink, gate_attn.
@@ -2155,18 +2377,20 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 }
             };
 
-            let (k_arg, v_arg) = match &layer.kv {
+            let (k_arg, v_arg, packed_dynamic) = match &layer.kv {
                 LayerKvWeights::Split { wk_dv, wv_dv } => {
-                    self.gemm_bf16(
+                    self.gemm_bf16_with_input_offset(
                         x_k,
+                        x_k_offset,
                         wk_dv,
                         &self.scratch.k_proj_bf16,
                         m,
                         KV_DIM,
                         HIDDEN_SIZE,
                     )?;
-                    self.gemm_bf16(
+                    self.gemm_bf16_with_input_offset(
                         x_v,
+                        x_v_offset,
                         wv_dv,
                         &self.scratch.v_proj_bf16,
                         m,
@@ -2176,6 +2400,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     (
                         self.scratch.k_proj_bf16.as_arg(),
                         self.scratch.v_proj_bf16.as_arg(),
+                        None,
                     )
                 }
                 LayerKvWeights::Fused { wkv } => {
@@ -2192,6 +2417,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         (
                             self.scratch.moe_partial_bf16.as_arg_at(0)?,
                             self.scratch.moe_partial_bf16.as_arg_at(KV_DIM)?,
+                            None,
                         )
                     } else {
                         self.stream.launch(
@@ -2213,53 +2439,45 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         (
                             self.scratch.k_proj_bf16.as_arg(),
                             self.scratch.v_proj_bf16.as_arg(),
+                            None,
                         )
                     }
+                }
+                LayerKvWeights::GlobalFused { wk, wv } => {
+                    let (k, kd) = self.enqueue_global_projection(
+                        m,
+                        x_k,
+                        x_k_offset,
+                        wk,
+                        &self.scratch.moe_partial_bf16,
+                        &self.scratch.k_proj_bf16,
+                        &self.scratch.k_dyn_bf16,
+                    )?;
+                    let (v, vd) = self.enqueue_global_projection(
+                        m,
+                        x_v,
+                        x_v_offset,
+                        wv,
+                        &self.scratch.moe_act_bf16,
+                        &self.scratch.v_proj_bf16,
+                        &self.scratch.v_dyn_bf16,
+                    )?;
+                    (k, v, Some((kd, vd)))
                 }
             };
 
             // 4. K & V short convolutions (static on SWA visits, dynamic on Global visits).
             let visit_sconv = &self.pools.sconv[visit_idx];
-            let sconv_kv_grid = [b as u32, (KV_DIM as u32).div_ceil(256), 1];
-            match &layer.norm_and_sconv {
+            let sconv_shape = SconvShape {
+                m,
+                b,
+                record_window,
+                parallel: self.options.fast_ops && !record_window && m > b,
+            };
+            let (kw, vw, kd, vd) = match &layer.norm_and_sconv {
                 LayerNormAndSconv::Swa {
                     k_sconv, v_sconv, ..
-                } => {
-                    self.stream.launch(
-                        self.kernels.function("static_sconv4_cuda"),
-                        self.kernels.config("static_sconv4_cuda", sconv_kv_grid, 0),
-                        &[
-                            k_arg,
-                            k_sconv.as_arg(),
-                            visit_sconv.k_state.as_arg(),
-                            visit_sconv.k_window.as_arg(),
-                            self.scratch.k_sconv_bf16.as_arg(),
-                            self.scratch.req_slot_ids_dev.as_arg(),
-                            self.scratch.seq_starts_dev.as_arg(),
-                            (b as i32).into(),
-                            (KV_DIM as i32).into(),
-                            (SCONV_WINDOW_STRIDE as i32).into(),
-                            rec_win_i32.into(),
-                        ],
-                    )?;
-                    self.stream.launch(
-                        self.kernels.function("static_sconv4_cuda"),
-                        self.kernels.config("static_sconv4_cuda", sconv_kv_grid, 0),
-                        &[
-                            v_arg,
-                            v_sconv.as_arg(),
-                            visit_sconv.v_state.as_arg(),
-                            visit_sconv.v_window.as_arg(),
-                            self.scratch.v_sconv_bf16.as_arg(),
-                            self.scratch.req_slot_ids_dev.as_arg(),
-                            self.scratch.seq_starts_dev.as_arg(),
-                            (b as i32).into(),
-                            (KV_DIM as i32).into(),
-                            (SCONV_WINDOW_STRIDE as i32).into(),
-                            rec_win_i32.into(),
-                        ],
-                    )?;
-                }
+                } => (k_sconv, v_sconv, None, None),
                 LayerNormAndSconv::Global {
                     k_static_w,
                     k_weight_proj,
@@ -2267,61 +2485,63 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     v_weight_proj,
                     ..
                 } => {
-                    self.gemm_bf16(
-                        x_k,
-                        k_weight_proj,
-                        &self.scratch.k_dyn_bf16,
-                        m,
-                        KV_HEADS * SCONV_K,
-                        HIDDEN_SIZE,
-                    )?;
-                    self.gemm_bf16(
-                        x_v,
-                        v_weight_proj,
-                        &self.scratch.v_dyn_bf16,
-                        m,
-                        KV_HEADS * SCONV_K,
-                        HIDDEN_SIZE,
-                    )?;
-                    self.stream.launch(
-                        self.kernels.function("dynamic_sconv4_cuda"),
-                        self.kernels.config("dynamic_sconv4_cuda", sconv_kv_grid, 0),
-                        &[
-                            k_arg,
-                            k_static_w.as_arg(),
+                    let (kd_arg, vd_arg) = if let Some(args) = packed_dynamic {
+                        args
+                    } else {
+                        self.gemm_bf16_with_input_offset(
+                            x_k,
+                            x_k_offset,
+                            k_weight_proj.as_ref().unwrap(),
+                            &self.scratch.k_dyn_bf16,
+                            m,
+                            DYNAMIC_SCONV_DIM,
+                            HIDDEN_SIZE,
+                        )?;
+                        self.gemm_bf16_with_input_offset(
+                            x_v,
+                            x_v_offset,
+                            v_weight_proj.as_ref().unwrap(),
+                            &self.scratch.v_dyn_bf16,
+                            m,
+                            DYNAMIC_SCONV_DIM,
+                            HIDDEN_SIZE,
+                        )?;
+                        (
                             self.scratch.k_dyn_bf16.as_arg(),
-                            visit_sconv.k_state.as_arg(),
-                            visit_sconv.k_window.as_arg(),
-                            self.scratch.k_sconv_bf16.as_arg(),
-                            self.scratch.req_slot_ids_dev.as_arg(),
-                            self.scratch.seq_starts_dev.as_arg(),
-                            (b as i32).into(),
-                            (KV_DIM as i32).into(),
-                            (HEAD_DIM as i32).into(),
-                            (SCONV_WINDOW_STRIDE as i32).into(),
-                            rec_win_i32.into(),
-                        ],
-                    )?;
-                    self.stream.launch(
-                        self.kernels.function("dynamic_sconv4_cuda"),
-                        self.kernels.config("dynamic_sconv4_cuda", sconv_kv_grid, 0),
-                        &[
-                            v_arg,
-                            v_static_w.as_arg(),
                             self.scratch.v_dyn_bf16.as_arg(),
-                            visit_sconv.v_state.as_arg(),
-                            visit_sconv.v_window.as_arg(),
-                            self.scratch.v_sconv_bf16.as_arg(),
-                            self.scratch.req_slot_ids_dev.as_arg(),
-                            self.scratch.seq_starts_dev.as_arg(),
-                            (b as i32).into(),
-                            (KV_DIM as i32).into(),
-                            (HEAD_DIM as i32).into(),
-                            (SCONV_WINDOW_STRIDE as i32).into(),
-                            rec_win_i32.into(),
-                        ],
-                    )?;
+                        )
+                    };
+                    (k_static_w, v_static_w, Some(kd_arg), Some(vd_arg))
                 }
+            };
+            for (input, weight, dynamic, state, window, output) in [
+                (
+                    k_arg,
+                    kw,
+                    kd,
+                    &visit_sconv.k_state,
+                    &visit_sconv.k_window,
+                    &self.scratch.k_sconv_bf16,
+                ),
+                (
+                    v_arg,
+                    vw,
+                    vd,
+                    &visit_sconv.v_state,
+                    &visit_sconv.v_window,
+                    &self.scratch.v_sconv_bf16,
+                ),
+            ] {
+                self.enqueue_sconv(
+                    sconv_shape,
+                    KV_DIM,
+                    input,
+                    weight,
+                    dynamic,
+                    state,
+                    window,
+                    SconvOutput::Bf16(output.as_arg()),
+                )?;
             }
 
             // 5. QKV prep + KV cache scatter + Attention (40 SWA vs 8 Global visits).
@@ -2357,14 +2577,15 @@ impl<'ctx> Inkling2Executor<'ctx> {
                             1_i32.into(),
                         ],
                     )?;
-                    if bm5_groups > 0 {
+                    if num_groups > 0 {
+                        let kernel = if group_width == 20 {
+                            "inkling_swa_prefill_bm20_cuda"
+                        } else {
+                            "inkling_swa_prefill_bm5_cuda"
+                        };
                         self.stream.launch(
-                            self.kernels.function("inkling_swa_prefill_bm5_cuda"),
-                            self.kernels.config(
-                                "inkling_swa_prefill_bm5_cuda",
-                                [bm5_groups as u32, 8, 1],
-                                0,
-                            ),
+                            self.kernels.function(kernel),
+                            self.kernels.config(kernel, [num_groups as u32, 8, 1], 0),
                             &[
                                 self.scratch.q_ready_bf16.as_arg(),
                                 self.scratch.r_ready_bf16.as_arg(),
@@ -2376,14 +2597,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
                                 self.scratch.slot_ids_dev.as_arg(),
                                 self.scratch.positions_dev.as_arg(),
                                 self.scratch
-                                    .bm5_group_starts_dev
+                                    .group_starts_dev
                                     .as_ref()
-                                    .expect("bm5_group_starts_dev")
+                                    .expect("group_starts_dev")
                                     .as_arg(),
                                 self.scratch
-                                    .bm5_group_lens_dev
+                                    .group_lens_dev
                                     .as_ref()
-                                    .expect("bm5_group_lens_dev")
+                                    .expect("group_lens_dev")
                                     .as_arg(),
                                 self.scratch.attn_out_bf16.as_arg(),
                                 (SLIDING_WINDOW as i32).into(),
@@ -2447,14 +2668,16 @@ impl<'ctx> Inkling2Executor<'ctx> {
                             1_i32.into(),
                         ],
                     )?;
-                    if bm5_groups > 0 {
+                    if num_groups > 0 {
+                        let kernel = if group_width == 20 {
+                            "inkling_global_prefill_bm20_cuda"
+                        } else {
+                            "inkling_global_prefill_bm5_cuda"
+                        };
                         self.stream.launch(
-                            self.kernels.function("inkling_global_prefill_bm5_cuda"),
-                            self.kernels.config(
-                                "inkling_global_prefill_bm5_cuda",
-                                [bm5_groups as u32, global_splits, 8],
-                                0,
-                            ),
+                            self.kernels.function(kernel),
+                            self.kernels
+                                .config(kernel, [num_groups as u32, global_splits, 8], 0),
                             &[
                                 self.scratch.q_ready_bf16.as_arg(),
                                 self.scratch.r_ready_bf16.as_arg(),
@@ -2465,14 +2688,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
                                 self.scratch.slot_ids_dev.as_arg(),
                                 self.scratch.positions_dev.as_arg(),
                                 self.scratch
-                                    .bm5_group_starts_dev
+                                    .group_starts_dev
                                     .as_ref()
-                                    .expect("bm5_group_starts_dev")
+                                    .expect("group_starts_dev")
                                     .as_arg(),
                                 self.scratch
-                                    .bm5_group_lens_dev
+                                    .group_lens_dev
                                     .as_ref()
-                                    .expect("bm5_group_lens_dev")
+                                    .expect("group_lens_dev")
                                     .as_arg(),
                                 self.scratch.global_partial_o.as_arg(),
                                 self.scratch.global_partial_m.as_arg(),
@@ -2535,7 +2758,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 HIDDEN_SIZE,
                 Q_DIM,
             )?;
-            let sconv_h_grid = [b as u32, (HIDDEN_SIZE as u32).div_ceil(256), 1];
             if self.fused_projections_active {
                 if is_block_boundary {
                     self.stream.copy_device_range(
@@ -2546,67 +2768,48 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         mh,
                     )?;
                     num_blocks += 1;
-                    self.stream.launch(
-                        self.kernels.function("static_sconv4_epilogue_cuda"),
-                        self.kernels
-                            .config("static_sconv4_epilogue_cuda", sconv_h_grid, 0),
-                        &[
-                            self.scratch.o_proj_bf16.as_arg(),
-                            layer.attn_sconv.as_arg(),
-                            visit_sconv.attn_state.as_arg(),
-                            visit_sconv.attn_window.as_arg(),
-                            self.scratch.dummy_f32.as_arg(),
-                            self.scratch.residual_f32.as_arg(),
-                            self.scratch.dummy_bf16.as_arg(),
-                            self.scratch.req_slot_ids_dev.as_arg(),
-                            self.scratch.seq_starts_dev.as_arg(),
-                            (b as i32).into(),
-                            h_i32.into(),
-                            (SCONV_WINDOW_STRIDE as i32).into(),
-                            rec_win_i32.into(),
-                            1_i32.into(),
-                        ],
+                    self.enqueue_sconv(
+                        sconv_shape,
+                        HIDDEN_SIZE,
+                        self.scratch.o_proj_bf16.as_arg(),
+                        &layer.attn_sconv,
+                        None,
+                        &visit_sconv.attn_state,
+                        &visit_sconv.attn_window,
+                        SconvOutput::Epilogue {
+                            residual_in: self.scratch.dummy_f32.as_arg(),
+                            residual_out: self.scratch.residual_f32.as_arg(),
+                            bf16_out: self.scratch.dummy_bf16.as_arg(),
+                            mode: 1,
+                        },
                     )?;
                 } else {
-                    self.stream.launch(
-                        self.kernels.function("static_sconv4_epilogue_cuda"),
-                        self.kernels
-                            .config("static_sconv4_epilogue_cuda", sconv_h_grid, 0),
-                        &[
-                            self.scratch.o_proj_bf16.as_arg(),
-                            layer.attn_sconv.as_arg(),
-                            visit_sconv.attn_state.as_arg(),
-                            visit_sconv.attn_window.as_arg(),
-                            self.scratch.x_f32.as_arg(),
-                            self.scratch.residual_f32.as_arg(),
-                            self.scratch.dummy_bf16.as_arg(),
-                            self.scratch.req_slot_ids_dev.as_arg(),
-                            self.scratch.seq_starts_dev.as_arg(),
-                            (b as i32).into(),
-                            h_i32.into(),
-                            (SCONV_WINDOW_STRIDE as i32).into(),
-                            rec_win_i32.into(),
-                            2_i32.into(),
-                        ],
+                    self.enqueue_sconv(
+                        sconv_shape,
+                        HIDDEN_SIZE,
+                        self.scratch.o_proj_bf16.as_arg(),
+                        &layer.attn_sconv,
+                        None,
+                        &visit_sconv.attn_state,
+                        &visit_sconv.attn_window,
+                        SconvOutput::Epilogue {
+                            residual_in: self.scratch.x_f32.as_arg(),
+                            residual_out: self.scratch.residual_f32.as_arg(),
+                            bf16_out: self.scratch.dummy_bf16.as_arg(),
+                            mode: 2,
+                        },
                     )?;
                 }
             } else {
-                self.stream.launch(
-                    self.kernels.function("static_sconv4_cuda"),
-                    self.kernels.config("static_sconv4_cuda", sconv_h_grid, 0),
-                    &[
-                        self.scratch.o_proj_bf16.as_arg(),
-                        layer.attn_sconv.as_arg(),
-                        visit_sconv.attn_state.as_arg(),
-                        visit_sconv.attn_window.as_arg(),
-                        self.scratch.attn_sconv_bf16.as_arg(),
-                        self.scratch.req_slot_ids_dev.as_arg(),
-                        self.scratch.seq_starts_dev.as_arg(),
-                        (b as i32).into(),
-                        h_i32.into(),
-                        (SCONV_WINDOW_STRIDE as i32).into(),
-                        rec_win_i32.into(),
-                    ],
+                self.enqueue_sconv(
+                    sconv_shape,
+                    HIDDEN_SIZE,
+                    self.scratch.o_proj_bf16.as_arg(),
+                    &layer.attn_sconv,
+                    None,
+                    &visit_sconv.attn_state,
+                    &visit_sconv.attn_window,
+                    SconvOutput::Bf16(self.scratch.attn_sconv_bf16.as_arg()),
                 )?;
 
                 if is_block_boundary {
@@ -2668,50 +2871,62 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
 
             // 7. MLP AttentionResidual + optional MLP MessageGate + `mlp_norm`.
-            self.stream.launch(
-                self.kernels.function("attn_residual_cuda"),
-                self.kernels.config("attn_residual_cuda", [m_u32, 1, 1], 0),
-                &[
-                    self.scratch.blocks_f32.as_arg(),
-                    self.scratch.residual_f32.as_arg(),
-                    layer.mlp_query.as_arg(),
-                    self.scratch.mlp_hidden_f32.as_arg(),
-                    m_i32.into(),
-                    h_i32.into(),
-                    (num_blocks as i32).into(),
-                    1_i32.into(),
-                    1_i32.into(),
-                ],
-            )?;
-            let mlp_norm_src = if has_messages {
-                let controllers = layer
-                    .controllers
-                    .as_ref()
-                    .expect("core layers always carry controllers");
-                self.enqueue_message_gate(
+            if self.options.fast_ops && !has_messages {
+                self.enqueue_residual_norm(
                     m,
-                    self.scratch.mlp_hidden_f32.as_arg(),
-                    self.scratch.msg_out_f32.as_arg_at(3 * mh)?,
-                    &controllers[3],
-                    self.scratch.mlp_gated_f32.as_arg(),
+                    num_blocks,
+                    1,
+                    &self.scratch.residual_f32,
+                    &layer.mlp_query,
+                    &layer.mlp_norm,
+                    &self.scratch.mlp_in_bf16,
                 )?;
-                self.scratch.mlp_gated_f32.as_arg()
             } else {
-                self.scratch.mlp_hidden_f32.as_arg()
-            };
-            self.stream.launch(
-                self.kernels.function("rmsnorm_f32_to_bf16_cuda"),
-                self.kernels
-                    .config("rmsnorm_f32_to_bf16_cuda", [m_u32, 1, 1], 0),
-                &[
-                    mlp_norm_src,
-                    layer.mlp_norm.as_arg(),
-                    self.scratch.mlp_in_bf16.as_arg(),
-                    m_i32.into(),
-                    h_i32.into(),
-                    RMS_NORM_EPS.into(),
-                ],
-            )?;
+                self.stream.launch(
+                    self.kernels.function(attn_residual_kernel),
+                    self.kernels.config(attn_residual_kernel, [m_u32, 1, 1], 0),
+                    &[
+                        self.scratch.blocks_f32.as_arg(),
+                        self.scratch.residual_f32.as_arg(),
+                        layer.mlp_query.as_arg(),
+                        self.scratch.mlp_hidden_f32.as_arg(),
+                        m_i32.into(),
+                        h_i32.into(),
+                        (num_blocks as i32).into(),
+                        1_i32.into(),
+                        1_i32.into(),
+                    ],
+                )?;
+                let mlp_norm_src = if has_messages {
+                    let controllers = layer
+                        .controllers
+                        .as_ref()
+                        .expect("core layers always carry controllers");
+                    self.enqueue_message_gate(
+                        m,
+                        self.scratch.mlp_hidden_f32.as_arg(),
+                        self.scratch.msg_out_f32.as_arg_at(3 * mh)?,
+                        &controllers[3],
+                        self.scratch.mlp_gated_f32.as_arg(),
+                    )?;
+                    self.scratch.mlp_gated_f32.as_arg()
+                } else {
+                    self.scratch.mlp_hidden_f32.as_arg()
+                };
+                self.stream.launch(
+                    self.kernels.function("rmsnorm_f32_to_bf16_cuda"),
+                    self.kernels
+                        .config("rmsnorm_f32_to_bf16_cuda", [m_u32, 1, 1], 0),
+                    &[
+                        mlp_norm_src,
+                        layer.mlp_norm.as_arg(),
+                        self.scratch.mlp_in_bf16.as_arg(),
+                        m_i32.into(),
+                        h_i32.into(),
+                        RMS_NORM_EPS.into(),
+                    ],
+                )?;
+            }
 
             // 8. Sigmoid top-8 router + E=128/K=8 align + NVFP4/MXFP8 Marlin MoE + SwiGLU + reduce.
             self.gemm_bf16(
@@ -2740,17 +2955,16 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 ],
             )?;
             self.stream.launch(
-                self.kernels.function("marlin_moe_align8_e128_k8"),
-                self.kernels
-                    .config("marlin_moe_align8_e128_k8", [1, 1, 1], 0),
+                self.kernels.function(align_kernel),
+                self.kernels.config(align_kernel, [1, 1, 1], 0),
                 &[
                     self.scratch.topk_ids.as_arg(),
                     self.scratch.sorted_token_ids.as_arg(),
                     self.scratch.expert_ids.as_arg(),
                     self.scratch.total_tokens_post_pad.as_arg(),
                     m_i32.into(),
-                    (max_tokens_padded_for(self.options.max_step_tokens) as i32).into(),
-                    (max_m_blocks_for(self.options.max_step_tokens) as i32).into(),
+                    (self.scratch.sorted_token_ids.len() as i32).into(),
+                    (self.scratch.expert_ids.len() as i32).into(),
                 ],
             )?;
 
@@ -2765,6 +2979,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 HIDDEN_SIZE as u32,
                 TOP_K as u32,
                 0,
+                moe_block_size,
             )?;
 
             // Interleaved SoftcappedSwiGLU ([M * 8, 2304] -> [M * 8, 1152]).
@@ -2799,6 +3014,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 INTERMEDIATE_SIZE as u32,
                 1,
                 0,
+                moe_block_size,
             )?;
 
             // Deterministic rank-0..7 FP32-weighted reduction -> BF16 [M, 2304].
@@ -2821,44 +3037,31 @@ impl<'ctx> Inkling2Executor<'ctx> {
 
             // 9. `mlp_sconv` + FP32->BF16 rounded residual update -> `x_f32`.
             if self.fused_projections_active {
-                self.stream.launch(
-                    self.kernels.function("static_sconv4_epilogue_cuda"),
-                    self.kernels
-                        .config("static_sconv4_epilogue_cuda", sconv_h_grid, 0),
-                    &[
-                        self.scratch.moe_reduced_bf16.as_arg(),
-                        layer.mlp_sconv.as_arg(),
-                        visit_sconv.mlp_state.as_arg(),
-                        visit_sconv.mlp_window.as_arg(),
-                        self.scratch.residual_f32.as_arg(),
-                        self.scratch.x_f32.as_arg(),
-                        self.scratch.x_bf16.as_arg(),
-                        self.scratch.req_slot_ids_dev.as_arg(),
-                        self.scratch.seq_starts_dev.as_arg(),
-                        (b as i32).into(),
-                        h_i32.into(),
-                        (SCONV_WINDOW_STRIDE as i32).into(),
-                        rec_win_i32.into(),
-                        3_i32.into(),
-                    ],
+                self.enqueue_sconv(
+                    sconv_shape,
+                    HIDDEN_SIZE,
+                    self.scratch.moe_reduced_bf16.as_arg(),
+                    &layer.mlp_sconv,
+                    None,
+                    &visit_sconv.mlp_state,
+                    &visit_sconv.mlp_window,
+                    SconvOutput::Epilogue {
+                        residual_in: self.scratch.residual_f32.as_arg(),
+                        residual_out: self.scratch.x_f32.as_arg(),
+                        bf16_out: self.scratch.x_bf16.as_arg(),
+                        mode: 3,
+                    },
                 )?;
             } else {
-                self.stream.launch(
-                    self.kernels.function("static_sconv4_cuda"),
-                    self.kernels.config("static_sconv4_cuda", sconv_h_grid, 0),
-                    &[
-                        self.scratch.moe_reduced_bf16.as_arg(),
-                        layer.mlp_sconv.as_arg(),
-                        visit_sconv.mlp_state.as_arg(),
-                        visit_sconv.mlp_window.as_arg(),
-                        self.scratch.mlp_sconv_bf16.as_arg(),
-                        self.scratch.req_slot_ids_dev.as_arg(),
-                        self.scratch.seq_starts_dev.as_arg(),
-                        (b as i32).into(),
-                        h_i32.into(),
-                        (SCONV_WINDOW_STRIDE as i32).into(),
-                        rec_win_i32.into(),
-                    ],
+                self.enqueue_sconv(
+                    sconv_shape,
+                    HIDDEN_SIZE,
+                    self.scratch.moe_reduced_bf16.as_arg(),
+                    &layer.mlp_sconv,
+                    None,
+                    &visit_sconv.mlp_state,
+                    &visit_sconv.mlp_window,
+                    SconvOutput::Bf16(self.scratch.mlp_sconv_bf16.as_arg()),
                 )?;
                 self.stream.launch(
                     self.kernels.function("bf16_to_f32_cuda"),
@@ -2899,34 +3102,46 @@ impl<'ctx> Inkling2Executor<'ctx> {
 
         // 10. Final AttentionResidual(output_query) + RMSNorm(norm.weight) + DSpark tap 48.
         debug_assert_eq!(num_blocks, MAX_ATTN_RES_BLOCKS);
-        self.stream.launch(
-            self.kernels.function("attn_residual_cuda"),
-            self.kernels.config("attn_residual_cuda", [m_u32, 1, 1], 0),
-            &[
-                self.scratch.blocks_f32.as_arg(),
-                self.scratch.x_f32.as_arg(),
-                self.weights.output_query.as_arg(),
-                self.scratch.final_pre_norm_f32.as_arg(),
-                m_i32.into(),
-                h_i32.into(),
-                (num_blocks as i32).into(),
-                1_i32.into(),
-                1_i32.into(),
-            ],
-        )?;
-        self.stream.launch(
-            self.kernels.function("rmsnorm_f32_to_bf16_cuda"),
-            self.kernels
-                .config("rmsnorm_f32_to_bf16_cuda", [m_u32, 1, 1], 0),
-            &[
-                self.scratch.final_pre_norm_f32.as_arg(),
-                self.weights.norm.as_arg(),
-                self.scratch.final_normed_bf16.as_arg(),
-                m_i32.into(),
-                h_i32.into(),
-                RMS_NORM_EPS.into(),
-            ],
-        )?;
+        if self.options.fast_ops {
+            self.enqueue_residual_norm(
+                m,
+                num_blocks,
+                1,
+                &self.scratch.x_f32,
+                &self.weights.output_query,
+                &self.weights.norm,
+                &self.scratch.final_normed_bf16,
+            )?;
+        } else {
+            self.stream.launch(
+                self.kernels.function(attn_residual_kernel),
+                self.kernels.config(attn_residual_kernel, [m_u32, 1, 1], 0),
+                &[
+                    self.scratch.blocks_f32.as_arg(),
+                    self.scratch.x_f32.as_arg(),
+                    self.weights.output_query.as_arg(),
+                    self.scratch.final_pre_norm_f32.as_arg(),
+                    m_i32.into(),
+                    h_i32.into(),
+                    (num_blocks as i32).into(),
+                    1_i32.into(),
+                    1_i32.into(),
+                ],
+            )?;
+            self.stream.launch(
+                self.kernels.function("rmsnorm_f32_to_bf16_cuda"),
+                self.kernels
+                    .config("rmsnorm_f32_to_bf16_cuda", [m_u32, 1, 1], 0),
+                &[
+                    self.scratch.final_pre_norm_f32.as_arg(),
+                    self.weights.norm.as_arg(),
+                    self.scratch.final_normed_bf16.as_arg(),
+                    m_i32.into(),
+                    h_i32.into(),
+                    RMS_NORM_EPS.into(),
+                ],
+            )?;
+        }
         if let Some(taps_buf) = &self.scratch.dspark_taps_bf16 {
             self.stream.copy_device_strided(
                 &self.scratch.final_normed_bf16,
@@ -3000,6 +3215,248 @@ impl<'ctx> Inkling2Executor<'ctx> {
             ],
         )?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_sconv<'a>(
+        &'a self,
+        shape: SconvShape,
+        channels: usize,
+        input: KernelArg<'ctx, 'a>,
+        weight: &'a DeviceBuffer<'ctx, u16>,
+        dynamic: Option<KernelArg<'ctx, 'a>>,
+        state: &'a DeviceBuffer<'ctx, f32>,
+        window: &'a DeviceBuffer<'ctx, f32>,
+        output: SconvOutput<'ctx, 'a>,
+    ) -> Result<(), ExecutorError> {
+        let SconvShape {
+            m,
+            b,
+            record_window,
+            parallel,
+        } = shape;
+        let channel_tiles = (channels as u32).div_ceil(256);
+        let grid = [if parallel { m } else { b } as u32, channel_tiles, 1];
+        let slot_ids = self.scratch.req_slot_ids_dev.as_arg();
+        let starts = self.scratch.seq_starts_dev.as_arg();
+        let batch = KernelArg::from(b as i32);
+        let c = KernelArg::from(channels as i32);
+        let stride = (SCONV_WINDOW_STRIDE as i32).into();
+        let record = i32::from(record_window).into();
+        let w = weight.as_arg();
+        let st = state.as_arg();
+        let prev = window.as_arg();
+        let launch = |name, args: &[KernelArg<'ctx, '_>]| {
+            self.stream.launch(
+                self.kernels.function(name),
+                self.kernels.config(name, grid, 0),
+                args,
+            )
+        };
+        match (output, dynamic, parallel) {
+            (SconvOutput::Bf16(out), None, false) => launch(
+                "static_sconv4_cuda",
+                &[
+                    input.clone(),
+                    w,
+                    st.clone(),
+                    prev,
+                    out,
+                    slot_ids.clone(),
+                    starts.clone(),
+                    batch.clone(),
+                    c.clone(),
+                    stride,
+                    record,
+                ],
+            )?,
+            (SconvOutput::Bf16(out), None, true) => launch(
+                "static_sconv4_par_cuda",
+                &[
+                    input.clone(),
+                    w,
+                    st.clone(),
+                    out,
+                    slot_ids.clone(),
+                    starts.clone(),
+                    batch.clone(),
+                    c.clone(),
+                ],
+            )?,
+            (SconvOutput::Bf16(out), Some(dynamic), false) => launch(
+                "dynamic_sconv4_cuda",
+                &[
+                    input.clone(),
+                    w,
+                    dynamic,
+                    st.clone(),
+                    prev,
+                    out,
+                    slot_ids.clone(),
+                    starts.clone(),
+                    batch.clone(),
+                    c.clone(),
+                    (HEAD_DIM as i32).into(),
+                    stride,
+                    record,
+                ],
+            )?,
+            (SconvOutput::Bf16(out), Some(dynamic), true) => launch(
+                "dynamic_sconv4_par_cuda",
+                &[
+                    input.clone(),
+                    w,
+                    dynamic,
+                    st.clone(),
+                    out,
+                    slot_ids.clone(),
+                    starts.clone(),
+                    batch.clone(),
+                    c.clone(),
+                    (HEAD_DIM as i32).into(),
+                ],
+            )?,
+            (
+                SconvOutput::Epilogue {
+                    residual_in,
+                    residual_out,
+                    bf16_out,
+                    mode,
+                },
+                None,
+                false,
+            ) => launch(
+                "static_sconv4_epilogue_cuda",
+                &[
+                    input.clone(),
+                    w,
+                    st.clone(),
+                    prev,
+                    residual_in,
+                    residual_out,
+                    bf16_out,
+                    slot_ids.clone(),
+                    starts.clone(),
+                    batch.clone(),
+                    c.clone(),
+                    stride,
+                    record,
+                    mode.into(),
+                ],
+            )?,
+            (
+                SconvOutput::Epilogue {
+                    residual_in,
+                    residual_out,
+                    bf16_out,
+                    mode,
+                },
+                None,
+                true,
+            ) => launch(
+                "static_sconv4_epilogue_par_cuda",
+                &[
+                    input.clone(),
+                    w,
+                    st.clone(),
+                    residual_in,
+                    residual_out,
+                    bf16_out,
+                    slot_ids.clone(),
+                    starts.clone(),
+                    batch.clone(),
+                    c.clone(),
+                    mode.into(),
+                ],
+            )?,
+            (SconvOutput::Epilogue { .. }, Some(_), _) => {
+                unreachable!("dynamic convolution has no epilogue")
+            }
+        }
+        if parallel {
+            let name = "sconv4_advance_state_cuda";
+            self.stream.launch(
+                self.kernels.function(name),
+                self.kernels.config(name, [b as u32, channel_tiles, 1], 0),
+                &[input, st, slot_ids, starts, batch, c],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_residual_norm(
+        &self,
+        m: usize,
+        blocks: usize,
+        queries: i32,
+        partial: &DeviceBuffer<'ctx, f32>,
+        query: &DeviceBuffer<'ctx, f32>,
+        norm: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        let kernel = "attn_residual_rmsnorm_bf16_cuda";
+        self.stream.launch(
+            self.kernels.function(kernel),
+            self.kernels.config(kernel, [m as u32, 1, 1], 0),
+            &[
+                self.scratch.blocks_f32.as_arg(),
+                partial.as_arg(),
+                query.as_arg(),
+                norm.as_arg(),
+                out.as_arg(),
+                (m as i32).into(),
+                (HIDDEN_SIZE as i32).into(),
+                (blocks as i32).into(),
+                queries.into(),
+                1_i32.into(),
+                RMS_NORM_EPS.into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_global_projection<'a>(
+        &self,
+        m: usize,
+        x: &DeviceBuffer<'ctx, u16>,
+        x_offset: usize,
+        weights: &DeviceBuffer<'ctx, u16>,
+        packed: &'a DeviceBuffer<'ctx, u16>,
+        kv: &'a DeviceBuffer<'ctx, u16>,
+        dynamic: &'a DeviceBuffer<'ctx, u16>,
+    ) -> Result<(KernelArg<'ctx, 'a>, KernelArg<'ctx, 'a>), ExecutorError> {
+        self.gemm_bf16_with_input_offset(
+            x,
+            x_offset,
+            weights,
+            packed,
+            m,
+            GLOBAL_KV_PACKED_DIM,
+            HIDDEN_SIZE,
+        )?;
+        if m == 1 {
+            return Ok((packed.as_arg(), packed.as_arg_at(KV_DIM)?));
+        }
+        let kernel = "unpack_kv_bf16_cuda";
+        self.stream.launch(
+            self.kernels.function(kernel),
+            self.kernels.config(
+                kernel,
+                [m as u32, (GLOBAL_KV_PACKED_DIM as u32).div_ceil(2048), 1],
+                0,
+            ),
+            &[
+                packed.as_arg(),
+                kv.as_arg(),
+                dynamic.as_arg(),
+                (m as i32).into(),
+                (KV_DIM as i32).into(),
+                (DYNAMIC_SCONV_DIM as i32).into(),
+            ],
+        )?;
+        Ok((kv.as_arg(), dynamic.as_arg()))
     }
 
     fn enqueue_message_gate(
@@ -3161,7 +3618,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
         prob_k: u32,
         top_k: u32,
         mul_topk_weights: i32,
+        moe_block_size: u32,
     ) -> Result<(), ExecutorError> {
+        let e128_select = self.options.marlin_e128_select || self.options.marlin_m16_moe;
         let (selected, weight_arg, scales_arg, global_arg) = match experts {
             LayerExperts::Nvfp4 {
                 w13_weight,
@@ -3177,6 +3636,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     prob_k,
                     top_k,
                     self.options.nvfp4_exact_smem,
+                    e128_select,
+                    moe_block_size,
                 )?;
                 if is_w13 {
                     (
@@ -3200,7 +3661,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 w2_weight,
                 w2_scale,
             } => {
-                let launch = self.kernels.select_mxfp8(prob_m, prob_n, prob_k, top_k)?;
+                let launch = self.kernels.select_mxfp8(
+                    prob_m,
+                    prob_n,
+                    prob_k,
+                    top_k,
+                    e128_select,
+                    moe_block_size,
+                )?;
                 if is_w13 {
                     (
                         launch,
@@ -3264,10 +3732,25 @@ impl<'ctx> Inkling2Executor<'ctx> {
         n: usize,
         k: usize,
     ) -> Result<(), ExecutorError> {
-        self.blas.gemm_bf16(
+        self.gemm_bf16_with_input_offset(x, 0, w, y, m, n, k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_bf16_with_input_offset(
+        &self,
+        x: &DeviceBuffer<'ctx, u16>,
+        x_offset: usize,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, u16>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), ExecutorError> {
+        self.blas.gemm_bf16_with_input_offset(
             &self.stream,
             &self.scratch.cublas_workspace,
             x,
+            x_offset,
             w,
             y,
             m as u32,
@@ -4013,6 +4496,7 @@ fn load_and_preprocess_weights<'ctx>(
     host_tensors: Option<&Arc<HostTensors>>,
     verified_ranges: Option<&VerifiedDeviceRanges>,
     fused_projections: bool,
+    fast_ops: bool,
     defer_page_cache_drop: bool,
 ) -> Result<ModelWeights<'ctx>, ExecutorError> {
     let mut loader = TensorLoader {
@@ -4108,8 +4592,42 @@ fn load_and_preprocess_weights<'ctx>(
             Layout::RowMajor,
         )?;
 
+        let fuse_global_projections = is_global && fused_projections && fast_ops;
         let norm_and_sconv = if is_global {
+            let packed_norm = if fast_ops {
+                let packed = ctx.allocate::<u16>(3 * HIDDEN_SIZE)?;
+                for (branch, name) in ["q", "k", "v"].into_iter().enumerate() {
+                    loader.load_device_into(
+                        &format!("{p}.{name}_input_norm.weight"),
+                        DType::Bf16,
+                        &[HIDDEN_SIZE as u64],
+                        Layout::RowMajor,
+                        &packed,
+                        branch * HIDDEN_SIZE,
+                    )?;
+                }
+                Some(packed)
+            } else {
+                None
+            };
+            let mut load_dynamic_proj = |branch| {
+                if fuse_global_projections {
+                    Ok(None)
+                } else {
+                    loader
+                        .load_device(
+                            &format!("{p}.attn.{branch}_sconv.weight_proj"),
+                            DType::Bf16,
+                            &[DYNAMIC_SCONV_DIM as u64, HIDDEN_SIZE as u64],
+                            Layout::RowMajor,
+                        )
+                        .map(Some)
+                }
+            };
+            let k_weight_proj = load_dynamic_proj("k")?;
+            let v_weight_proj = load_dynamic_proj("v")?;
             LayerNormAndSconv::Global {
+                packed_norm,
                 q_norm: loader.load_device(
                     &format!("{p}.q_input_norm.weight"),
                     DType::Bf16,
@@ -4134,24 +4652,14 @@ fn load_and_preprocess_weights<'ctx>(
                     &[SCONV_K as u64, KV_DIM as u64],
                     Layout::RowMajor,
                 )?,
-                k_weight_proj: loader.load_device(
-                    &format!("{p}.attn.k_sconv.weight_proj"),
-                    DType::Bf16,
-                    &[(KV_HEADS * SCONV_K) as u64, HIDDEN_SIZE as u64],
-                    Layout::RowMajor,
-                )?,
+                k_weight_proj,
                 v_static_w: loader.load_device(
                     &format!("{p}.attn.v_sconv.static_w"),
                     DType::Bf16,
                     &[SCONV_K as u64, KV_DIM as u64],
                     Layout::RowMajor,
                 )?,
-                v_weight_proj: loader.load_device(
-                    &format!("{p}.attn.v_sconv.weight_proj"),
-                    DType::Bf16,
-                    &[(KV_HEADS * SCONV_K) as u64, HIDDEN_SIZE as u64],
-                    Layout::RowMajor,
-                )?,
+                v_weight_proj,
             }
         } else {
             LayerNormAndSconv::Swa {
@@ -4239,10 +4747,35 @@ fn load_and_preprocess_weights<'ctx>(
                 )?,
             }
         };
-        // Non-core SWA layers always share `x_k == x_v == norm_q_bf16`, so `[wk_dv; wv_dv]`
-        // fuses cleanly with 0 B extra weight VRAM. Core SWA passes 1-2 & Global layers have
-        // distinct `x_k` and `x_v` inputs, so they stay split with 0 B extra weight VRAM.
-        let kv = if fused_projections && !is_global && !is_core_layer(layer_idx) {
+        // Global K and V each share an input with their dynamic convolution projection.
+        // Non-core SWA instead shares one input across K and V.
+        let kv = if fuse_global_projections {
+            let mut load_packed = |branch| {
+                let packed = ctx.allocate::<u16>(GLOBAL_KV_PACKED_DIM * HIDDEN_SIZE)?;
+                for (name, rows, offset) in [
+                    (format!("{p}.attn.w{branch}_dv.weight"), KV_DIM, 0),
+                    (
+                        format!("{p}.attn.{branch}_sconv.weight_proj"),
+                        DYNAMIC_SCONV_DIM,
+                        KV_DIM,
+                    ),
+                ] {
+                    loader.load_device_into(
+                        &name,
+                        DType::Bf16,
+                        &[rows as u64, HIDDEN_SIZE as u64],
+                        Layout::RowMajor,
+                        &packed,
+                        offset * HIDDEN_SIZE,
+                    )?;
+                }
+                Ok::<_, ExecutorError>(packed)
+            };
+            LayerKvWeights::GlobalFused {
+                wk: load_packed("k")?,
+                wv: load_packed("v")?,
+            }
+        } else if fused_projections && !is_global && !is_core_layer(layer_idx) {
             let wkv = ctx.allocate::<u16>(KV_PACKED_DIM * HIDDEN_SIZE)?;
             loader.load_device_into(
                 &format!("{p}.attn.wk_dv.weight"),
@@ -4814,12 +5347,46 @@ fn allocate_state_pools<'ctx>(
     let sconv_zero_src = ctx.allocate::<f32>(SCONV_STATE_LEN * HIDDEN_SIZE)?;
     stream.copy_from_host(&sconv_zero_host, &sconv_zero_src)?;
 
+    let sconv_commit = if options.fast_ops {
+        let count = NUM_VISITS * 4;
+        let ptrs = ctx.allocate::<u8>(count * 2 * size_of::<u64>())?;
+        let channels = ctx.allocate::<i32>(count)?;
+        let mut ptrs_host = ctx.allocate_pinned::<u8>(ptrs.len())?;
+        let mut channels_host = ctx.allocate_pinned::<i32>(channels.len())?;
+        let addr = ptrs_host.as_mut_slice()?;
+        let widths = channels_host.as_mut_slice()?;
+        for (visit, pool) in sconv.iter().enumerate() {
+            for (branch, (window, state, c)) in [
+                (&pool.k_window, &pool.k_state, KV_DIM),
+                (&pool.v_window, &pool.v_state, KV_DIM),
+                (&pool.attn_window, &pool.attn_state, HIDDEN_SIZE),
+                (&pool.mlp_window, &pool.mlp_state, HIDDEN_SIZE),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let idx = visit * 4 + branch;
+                let offset = idx * 2 * size_of::<u64>();
+                addr[offset..offset + 8].copy_from_slice(&window.raw_address().to_le_bytes());
+                addr[offset + 8..offset + 16].copy_from_slice(&state.raw_address().to_le_bytes());
+                widths[idx] = c as i32;
+            }
+        }
+        stream.copy_from_host_async(&ptrs_host, &ptrs)?;
+        stream.copy_from_host_async(&channels_host, &channels)?;
+        stream.synchronize()?;
+        Some(SconvCommitTable { ptrs, channels })
+    } else {
+        None
+    };
+
     Ok(StatePools {
         swa_kv,
         swa_rollback_kv,
         global_kv,
         visit_kv_map,
         sconv,
+        sconv_commit,
         sconv_zero_src,
     })
 }
@@ -4829,11 +5396,12 @@ fn allocate_scratch<'ctx>(
     stream: &Stream<'ctx>,
     kernels: &Inkling2Kernels<'ctx>,
     options: &Inkling2ExecutorOptions,
-    prefill_bm5_active: bool,
+    m16_capacity: bool,
 ) -> Result<StepScratch<'ctx>, ExecutorError> {
     let m = options.max_step_tokens;
     let max_slots = options.max_slots;
     let sms = kernels.sms();
+    let grouped_attn = prefill_groups_enabled(options, kernels);
 
     let marlin_locks = ctx.allocate::<i32>(sms as usize * 4)?;
     let marlin_scale_max = ctx.allocate::<u32>(1)?;
@@ -4889,6 +5457,11 @@ fn allocate_scratch<'ctx>(
         mg_forget_f32: ctx.allocate(m * HIDDEN_SIZE)?,
         mg_gain_f32: ctx.allocate(m * HIDDEN_SIZE)?,
 
+        norm_qkv_bf16: if options.fast_ops {
+            Some(ctx.allocate(3 * m * HIDDEN_SIZE)?)
+        } else {
+            None
+        },
         norm_q_bf16: ctx.allocate(m * HIDDEN_SIZE)?,
         norm_k_bf16: ctx.allocate(m * HIDDEN_SIZE)?,
         norm_v_bf16: ctx.allocate(m * HIDDEN_SIZE)?,
@@ -4918,8 +5491,8 @@ fn allocate_scratch<'ctx>(
         router_logits_bf16: ctx.allocate(m * NUM_EXPERTS)?,
         topk_ids: ctx.allocate(m * TOP_K)?,
         topk_weights: ctx.allocate(m * TOP_K)?,
-        sorted_token_ids: ctx.allocate(max_tokens_padded_for(m))?,
-        expert_ids: ctx.allocate(max_m_blocks_for(m))?,
+        sorted_token_ids: ctx.allocate(align_tokens_capacity(m, m16_capacity))?,
+        expert_ids: ctx.allocate(align_blocks_capacity(m, m16_capacity))?,
         total_tokens_post_pad: ctx.allocate(1)?,
         moe_gate_up_bf16: ctx.allocate(m * TOP_K * W13_OUT)?,
         moe_act_bf16: ctx.allocate(m * TOP_K * INTERMEDIATE_SIZE)?,
@@ -4943,12 +5516,12 @@ fn allocate_scratch<'ctx>(
         seq_starts_dev: ctx.allocate(max_slots + 1)?,
         commit_slot_ids_dev: ctx.allocate(max_slots)?,
         commit_accepted_dev: ctx.allocate(max_slots)?,
-        bm5_group_starts_dev: if prefill_bm5_active {
+        group_starts_dev: if grouped_attn {
             Some(ctx.allocate(m)?)
         } else {
             None
         },
-        bm5_group_lens_dev: if prefill_bm5_active {
+        group_lens_dev: if grouped_attn {
             Some(ctx.allocate(m)?)
         } else {
             None
@@ -4961,12 +5534,12 @@ fn allocate_scratch<'ctx>(
         seq_starts_host: ctx.allocate_pinned(max_slots + 1)?,
         commit_slot_ids_host: ctx.allocate_pinned(max_slots)?,
         commit_accepted_host: ctx.allocate_pinned(max_slots)?,
-        bm5_group_starts_host: if prefill_bm5_active {
+        group_starts_host: if grouped_attn {
             Some(ctx.allocate_pinned(m)?)
         } else {
             None
         },
-        bm5_group_lens_host: if prefill_bm5_active {
+        group_lens_host: if grouped_attn {
             Some(ctx.allocate_pinned(m)?)
         } else {
             None
@@ -5025,60 +5598,71 @@ fn run_startup_cublaslt_autotune<'ctx>(
             let LayerKvWeights::Fused { wkv } = &l0.kv else {
                 unreachable!("fused_projections always fuses non-core SWA layer 0 kv");
             };
-            let LayerKvWeights::Split { wk_dv, .. } = &global_layer.kv else {
-                unreachable!("global layer 5 always keeps kv split");
+            let (kv_w, kv_out, kv_n) = match &global_layer.kv {
+                // Core SWA visits still use separate K and V projections.
+                LayerKvWeights::Split { wk_dv, .. } => (wk_dv, &scratch.k_proj_bf16, KV_DIM as u32),
+                LayerKvWeights::GlobalFused { wk, .. } => {
+                    (&*wk, &scratch.moe_partial_bf16, GLOBAL_KV_PACKED_DIM as u32)
+                }
+                _ => unreachable!("global projection layout"),
             };
-            let bf16_cases: [(
-                &DeviceBuffer<'ctx, u16>,
-                &DeviceBuffer<'ctx, u16>,
-                &DeviceBuffer<'ctx, u16>,
-                u32,
-                u32,
-            ); 6] = [
+            let split_dynamic = k_weight_proj.as_ref().map(|w| {
                 (
                     &scratch.norm_q_bf16,
-                    wqrsg,
-                    &scratch.moe_gate_up_bf16,
-                    QRSG_DIM as u32,
+                    w,
+                    &scratch.k_dyn_bf16,
+                    DYNAMIC_SCONV_DIM as u32,
                     HIDDEN_SIZE as u32,
-                ),
-                (
-                    &scratch.norm_q_bf16,
-                    wkv,
-                    &scratch.moe_partial_bf16,
-                    KV_PACKED_DIM as u32,
-                    HIDDEN_SIZE as u32,
-                ),
-                (
+                )
+            });
+            let split_core_kv = if k_weight_proj.is_none() {
+                let LayerKvWeights::Split { wk_dv, .. } = &weights.layers[CORE_START].kv else {
+                    unreachable!("core SWA must keep split KV");
+                };
+                Some((
                     &scratch.norm_q_bf16,
                     wk_dv,
                     &scratch.k_proj_bf16,
                     KV_DIM as u32,
                     HIDDEN_SIZE as u32,
-                ),
-                (
+                ))
+            } else {
+                None
+            };
+            let bf16_cases = [
+                Some((
                     &scratch.norm_q_bf16,
-                    k_weight_proj,
-                    &scratch.k_dyn_bf16,
-                    (KV_HEADS * SCONV_K) as u32,
+                    wqrsg,
+                    &scratch.moe_gate_up_bf16,
+                    QRSG_DIM as u32,
                     HIDDEN_SIZE as u32,
-                ),
-                (
+                )),
+                Some((
+                    &scratch.norm_q_bf16,
+                    wkv,
+                    &scratch.moe_partial_bf16,
+                    KV_PACKED_DIM as u32,
+                    HIDDEN_SIZE as u32,
+                )),
+                Some((&scratch.norm_q_bf16, kv_w, kv_out, kv_n, HIDDEN_SIZE as u32)),
+                split_dynamic,
+                split_core_kv,
+                Some((
                     &scratch.mlp_in_bf16,
                     &l0.gate_weight,
                     &scratch.router_logits_bf16,
                     NUM_EXPERTS as u32,
                     HIDDEN_SIZE as u32,
-                ),
-                (
+                )),
+                Some((
                     &scratch.attn_out_bf16,
                     &l0.wo_ud,
                     &scratch.o_proj_bf16,
                     HIDDEN_SIZE as u32,
                     Q_DIM as u32,
-                ),
+                )),
             ];
-            for (x, w, y, n, k) in bf16_cases {
+            for (x, w, y, n, k) in bf16_cases.into_iter().flatten() {
                 if !blas.has_plan(m, n, k) {
                     blas.autotune_shape(stream, &scratch.cublas_workspace, x, w, y, m, n, k)?;
                 }
@@ -5133,7 +5717,7 @@ fn run_startup_cublaslt_autotune<'ctx>(
                 ),
                 (
                     &scratch.norm_q_bf16,
-                    k_weight_proj,
+                    k_weight_proj.as_ref().unwrap(),
                     &scratch.k_dyn_bf16,
                     (KV_HEADS * SCONV_K) as u32,
                     HIDDEN_SIZE as u32,

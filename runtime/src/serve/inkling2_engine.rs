@@ -249,6 +249,11 @@ pub fn load_inkling2_engine_shared(
         nvfp4_exact_smem: config.inkling_marlin_l1,
         fused_projections: config.inkling_fused_proj,
         prefill_last_row_logits: config.inkling_prefill_last_logits,
+        fast_ops: config.inkling_fast_ops,
+        prefill_bm20_attn: config.inkling_prefill_bm20,
+        verify_bm5_attn: config.inkling_verify_bm5,
+        marlin_e128_select: config.inkling_moe_e128,
+        marlin_m16_moe: config.inkling_moe_m16,
         prefill_bm5_attn: config.inkling_prefill_bm5,
         cublaslt_autotune_startup: config.options.cublaslt_autotune_startup,
         cublaslt_tuning,
@@ -313,6 +318,7 @@ pub fn load_inkling2_engine_shared(
             max_context,
             max_batch: max_slots,
             max_drafts: draft_count,
+            fast_draft: config.dspark_fast_draft,
             draft_vocab: draft_vocab.clone(),
             host_tensors: shared.dspark_host_tensors.clone(),
             verified_ranges: Some(Arc::clone(&shared.verified_ranges)),
@@ -678,6 +684,9 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
             drafter
                 .absorb_committed(&absorb_slots, &seq_starts, taps)
                 .map_err(internal_err)?;
+            self.executor
+                .order_after_dspark_absorb(drafter)
+                .map_err(internal_err)?;
         }
 
         // Draft the first speculative block for requests finishing prefill with want_drafts.
@@ -918,6 +927,10 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
                 .absorb_committed(&absorb_slots, &absorb_seq_starts, scratch)
                 .map_err(internal_err)?;
         }
+
+        self.executor
+            .order_after_dspark_absorb(self.drafter.as_ref().expect("checked drafter"))
+            .map_err(internal_err)?;
 
         // 5. Immediately draft the next round anchored on each request's newly emitted `bonus`.
         let mut anchors = Vec::with_capacity(inputs.len());

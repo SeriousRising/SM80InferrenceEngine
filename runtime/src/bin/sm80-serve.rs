@@ -862,6 +862,59 @@ mod tests {
     }
 
     #[test]
+    fn inkling_wave2_flags_are_opt_in_and_validate_dependencies() {
+        let base = [
+            "--package",
+            "inkling2_target.qep",
+            "--kernels",
+            "kernels_root",
+        ];
+        let flags = |cfg: &super::EngineConfig| {
+            [
+                cfg.inkling_fast_ops,
+                cfg.inkling_prefill_bm20,
+                cfg.inkling_verify_bm5,
+                cfg.inkling_moe_e128,
+                cfg.inkling_moe_m16,
+                cfg.dspark_fast_draft,
+            ]
+        };
+        assert_eq!(flags(&parse(&base).unwrap().unwrap().engine), [false; 6]);
+        let mut candidate = base.to_vec();
+        candidate.extend([
+            "--dspark-package",
+            "dspark.qep",
+            "--dspark-drafts",
+            "3",
+            "--marlin-moe-fast",
+            "--inkling-fast-ops",
+            "--inkling-prefill-bm20",
+            "--inkling-verify-bm5",
+            "--inkling-moe-e128",
+            "--inkling-moe-m16",
+            "--dspark-fast-draft",
+        ]);
+        assert_eq!(
+            flags(&parse(&candidate).unwrap().unwrap().engine),
+            [true; 6]
+        );
+
+        for (extras, diagnostic) in [
+            (
+                &["--inkling-prefill-bm5", "--inkling-prefill-bm20"][..],
+                "mutually exclusive",
+            ),
+            (&["--inkling-moe-e128"][..], "requires --marlin-moe-fast"),
+            (&["--inkling-moe-m16"][..], "requires --marlin-moe-fast"),
+            (&["--dspark-fast-draft"][..], "requires --dspark-drafts"),
+        ] {
+            let args = [base.as_slice(), extras].concat();
+            let err = parse(&args).err().expect("invalid speed flags");
+            assert!(err.contains(diagnostic), "{err}");
+        }
+    }
+
+    #[test]
     fn mock_flag_relaxes_package_requirement_native_does_not() {
         let mock = parse(&["--mock-engine"]).unwrap().unwrap();
         assert!(mock.mock_engine);

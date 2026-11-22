@@ -1,5 +1,11 @@
 # Next steps
 
+## November 21 Inkling-2-Mini Wave 2 integration
+
+| Unit | Scope and evidence | State | Model, effort and review rounds |
+|---|---|---|---|
+| **IK10** | Integrate the IK7 residual and convolution kernels, IK8 BM20 attention, and IK9 E=128/M16 MoE. Add six opt-in flags to generate and serve. Mock CUDA verifies baseline selector compatibility, grouped-attention graph keys, one convolution commit launch, and a greedy DSpark graph with one result download and one final synchronization. | Local integration. Independent review and live SM80 validation pending. | Codex GPT-6.2 Sol, high effort. 0 independent integration review rounds in this worktree. |
+
 ## November 21 Inkling-2-Mini Inference Hill-Climb (`inference-optimisation` Skill, Units IK1–IK5 Complete & Qualified; `:18420` Restored)
 
 Experiment workspace: `.local/hillclimb-inkling2/` (`THEORY.md`, `PLAN.md`, `best-config.json`, `results/ledger.jsonl` across 23 interleaved `DP=2` runs, `results/phase_a/summary.json`, and `scripts/launch_sm80_serve.sh` defaulting to `SM80_LIVE=0` dry-run). Qualified benchmark record: [`baselines/2026-11-21-inkling2-hillclimb.json`](baselines/2026-11-21-inkling2-hillclimb.json). Installed `sybil-solutions/inference-optimisation-skill` across all 80 local agent skill directories plus `vm131:~/.agents/skills/inference-optimisation`.

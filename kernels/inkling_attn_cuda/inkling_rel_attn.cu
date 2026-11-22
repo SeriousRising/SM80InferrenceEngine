@@ -1139,7 +1139,7 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
     __shared__ alignas(16) float s_r[NUM_WARPS][D_REL][16];
     __shared__ alignas(16) int32_t s_q_pos[BM20_Q];
     __shared__ alignas(16) int32_t s_q_k_start[BM20_Q];
-    __shared__ alignas(16) int32_t s_q_k_end[BM20_Q];
+    __shared__ alignas(16) uint32_t s_q_k_end[BM20_Q];
 
     const int32_t slot = slot_ids_ptr[q_start];
     const int32_t eff_win = (sliding_window_size > 0) ? sliding_window_size : SLIDING_WINDOW;
@@ -1149,17 +1149,17 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
     if (tid < BM20_Q) {
         int32_t pos_i = -1;
         int32_t ks_i = 0;
-        int32_t ke_i = 0;
+        int64_t ke_i = 0;
         if (tid < q_len) {
             const int32_t row_i = q_start + tid;
             const int32_t slot_i = slot_ids_ptr[row_i];
             pos_i = positions_ptr[row_i];
             if (slot >= 0 && slot_i == slot && pos_i >= 0 && kv_cache_slot_stride > 0) {
                 if constexpr (IS_SWA) {
-                    ke_i = pos_i + 1;
+                    ke_i = static_cast<int64_t>(pos_i) + 1;
                     ks_i = (ke_i > eff_win) ? (ke_i - eff_win) : 0;
                 } else {
-                    ke_i = pos_i + 1;
+                    ke_i = static_cast<int64_t>(pos_i) + 1;
                     if (ke_i > kv_cache_slot_stride) {
                         ke_i = kv_cache_slot_stride;
                     }
@@ -1174,16 +1174,16 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
     __syncthreads();
 
     int32_t group_k_start = INT32_MAX;
-    int32_t group_k_end = 0;
+    int64_t group_k_end = 0;
     for (int qi = 0; qi < q_len; ++qi) {
         const int32_t ks = s_q_k_start[qi];
-        const int32_t ke = s_q_k_end[qi];
+        const int64_t ke = s_q_k_end[qi];
         if (ks < ke) {
             group_k_start = (ks < group_k_start) ? ks : group_k_start;
             group_k_end = (ke > group_k_end) ? ke : group_k_end;
         }
     }
-    const int32_t num_keys = (group_k_end > group_k_start) ? (group_k_end - group_k_start) : 0;
+    const int64_t num_keys = (group_k_end > group_k_start) ? (group_k_end - group_k_start) : 0;
     const int32_t num_tiles = (num_keys + BN - 1) / BN;
     const int32_t eff_splits = IS_SWA ? 1 : (num_splits > 0 ? num_splits : 1);
     const int32_t tile_start =
@@ -1231,12 +1231,12 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
     }
 
     auto issue_kv_async = [&](const __nv_bfloat16* cache_ptr, __nv_bfloat16* smem_buf, int32_t tile) {
-        const int32_t tile_k0 = group_k_start + tile * BN;
+        const int64_t tile_k0 = group_k_start + static_cast<int64_t>(tile) * BN;
         #pragma unroll
         for (int iter = 0; iter < 4; ++iter) {
             const int r = iter * 8 + warp * 2 + (lane >> 4);
             const int chunk = lane & 15;
-            const int32_t k_pos = tile_k0 + r;
+            const int64_t k_pos = tile_k0 + r;
             const bool in_range = (slot >= 0) && (k_pos >= group_k_start) && (k_pos < group_k_end);
             int32_t cache_pos = 0;
             if (in_range) {
@@ -1343,13 +1343,13 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
             //    of rows r0 (sub0 = 0) and r1 (sub0 = 2); its quad holds all BN = 32 columns.
             //    Runs unconditionally for both rows so every lane executes every shuffle
             //    (inactive rows have no valid column: m stays -INFINITY, alpha = 0, P = 0).
-            const int32_t tile_k0 = group_k_start + tile * BN;
+            const int64_t tile_k0 = group_k_start + static_cast<int64_t>(tile) * BN;
             auto softmax_row = [&](int sub0, bool has, int r, int qi, float& row_max, float& row_norm) {
                 const int32_t q_pos = has ? s_q_pos[qi] : -1;
                 const int32_t q_ks = has ? s_q_k_start[qi] : 0;
-                const int32_t q_ke = has ? s_q_k_end[qi] : 0;
-                const int32_t tile_dist_min = q_pos - (tile_k0 + BN - 1);
-                const int32_t tile_dist_max = q_pos - tile_k0;
+                const int64_t q_ke = has ? s_q_k_end[qi] : 0;
+                const int64_t tile_dist_min = q_pos - (tile_k0 + BN - 1);
+                const int64_t tile_dist_max = q_pos - tile_k0;
                 const bool tile_has_rel = (eff_rel_extent > 0) &&
                                           (tile_dist_min < eff_rel_extent) &&
                                           (tile_dist_max >= 0);
@@ -1359,11 +1359,11 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
                 for (int nt = 0; nt < 4; ++nt) {
                     #pragma unroll
                     for (int sub = 0; sub < 2; ++sub) {
-                        const int32_t k_pos = tile_k0 + nt * 8 + 2 * tid_g + sub;
+                        const int64_t k_pos = tile_k0 + nt * 8 + 2 * tid_g + sub;
                         const bool valid_col = (k_pos >= q_ks) && (k_pos < q_ke);
                         float rel_bias = 0.0f;
                         if (tile_has_rel) {
-                            const int32_t dist = q_pos - k_pos;
+                            const int64_t dist = q_pos - k_pos;
                             if (valid_col && dist >= 0 && dist < eff_rel_extent) {
                                 float rel_acc = 0.0f;
                                 #pragma unroll

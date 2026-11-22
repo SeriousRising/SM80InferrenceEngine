@@ -469,8 +469,39 @@ impl<'ctx> Blas<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<()> {
+        self.gemm_bf16_with_input_offset(stream, workspace, x, 0, w, y, m, n, k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gemm_bf16_with_input_offset(
+        &self,
+        stream: &Stream<'ctx>,
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, u16>,
+        x_offset: usize,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<()> {
         self.context.make_current()?;
         Self::validate_buffers(x, w, y, m, n, k)?;
+        let x_addr = if x_offset == 0 {
+            x.raw_address()
+        } else {
+            let x_end = x_offset
+                .checked_add(m as usize * k as usize)
+                .ok_or(CudaError::SizeOverflow("cuBLASLt input range"))?;
+            if x_end > x.len() {
+                return Err(CudaError::InvalidLength {
+                    what: "cuBLASLt input range",
+                    expected: x_end,
+                    actual: x.len(),
+                });
+            }
+            x.raw_address() + (x_offset * size_of::<u16>()) as u64
+        };
         let key = [m, n, k];
         if !self.plans.borrow().contains_key(&key) {
             let plan = self
@@ -491,7 +522,7 @@ impl<'ctx> Blas<'ctx> {
             self.handle,
             plan,
             w.allocation.pointer.get(),
-            x.allocation.pointer.get(),
+            x_addr,
             y.allocation.pointer.get(),
             workspace.allocation.pointer.get(),
             workspace.byte_len(),

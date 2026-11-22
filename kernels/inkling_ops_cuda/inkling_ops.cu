@@ -1490,6 +1490,8 @@ extern "C" __global__ void __launch_bounds__(THREADS) dynamic_sconv4_par_cuda(
   out_ptr[static_cast<int64_t>(tok) * C + c] = f32_to_bf16((conv + taps.xt) * rsqrtf(9.0f));
 }
 
+// Active items (len > 0 && slot >= 0) must use distinct slots in a launch.
+// Inkling2Executor::run_step_impl enforces this before staging.
 extern "C" __global__ void __launch_bounds__(THREADS) sconv4_advance_state_cuda(
     const __nv_bfloat16* __restrict__ x_ptr, float* __restrict__ state_ptr,
     const int32_t* __restrict__ slot_ids_ptr, const int32_t* __restrict__ seq_starts_ptr,

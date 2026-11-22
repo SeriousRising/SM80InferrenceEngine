@@ -2017,7 +2017,7 @@ pub(crate) mod mock {
                     value
                         if value.starts_with("marlin_nvfp4_m8_")
                             || value.starts_with("marlin_nvfp4_fast_")
-                            || value.starts_with("marlin_mxfp8_m8_") =>
+                            || value.starts_with("marlin_mxfp8_m") =>
                     {
                         (22, &[13, 14, 15, 16, 17, 19, 20, 21])
                     }
@@ -2034,7 +2034,11 @@ pub(crate) mod mock {
                     }
                     "marlin_moe_align8"
                     | "marlin_moe_align8_warp"
-                    | "marlin_moe_align8_chunk256" => (7, &[4, 5, 6]),
+                    | "marlin_moe_align8_chunk256"
+                    | "marlin_moe_align8_e128_k8"
+                    | "marlin_moe_align16_e128_k8" => (7, &[4, 5, 6]),
+                    "dspark_pack_rnn_in_cuda" => (10, &[5, 6, 7, 8, 9]),
+                    "lm_topk_softcap_bf16_merge_cuda" => (9, &[6, 7, 8]),
                     "bf16_gemm_kernel" => (6, &[3, 4, 5]),
                     // Triton expert projections, for the hybrid backend's
                     // original-vs-repacked weight pointer checks.

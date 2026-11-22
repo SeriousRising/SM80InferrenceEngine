@@ -516,6 +516,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         "global_attn": [],
         "global_prefill_bm5": [],
         "dspark_attn": [],
+        "skipped_kernels": [],
     }
 
     # 1. inkling_qkv_prep_cuda + inkling_rel_logits_cuda
@@ -702,7 +703,8 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
     ]
     for group_size in (BM_Q, BM20_Q):
         kernel_name = f"inkling_swa_prefill_bm{group_size}_cuda"
-        if group_size == BM_Q and kernel_name not in fns:
+        if kernel_name not in fns:
+            results["skipped_kernels"].append(kernel_name)
             continue
         projection_np, projection_t = projections[group_size]
         swa_cases = bm5_swa_cases if group_size == BM_Q else bm20_prefill_cases()
@@ -864,7 +866,8 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
     ]
     for group_size in (BM_Q, BM20_Q):
         kernel_name = f"inkling_global_prefill_bm{group_size}_cuda"
-        if group_size == BM_Q and kernel_name not in fns:
+        if kernel_name not in fns:
+            results["skipped_kernels"].append(kernel_name)
             continue
         projection_np, projection_t = projections[group_size]
         global_cases = bm5_global_cases if group_size == BM_Q else (

@@ -30,14 +30,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cuda::{
-    Blas, CaptureMode, Context, DeviceBuffer, Function, GraphExec, LaunchConfig, PinnedBuffer,
-    Stream,
+    Blas, CaptureMode, Context, DeviceBuffer, Event, Function, GraphExec, KernelArg, LaunchConfig,
+    PinnedBuffer, Stream,
 };
 use crate::execution_package::{
     DType, ExecutionShape, Layout, PackageError, ValidatedPackage, sha256,
 };
 use crate::host_tensors::{HostTensors, VerifiedDeviceRanges, drop_device_range_page_cache};
 
+use super::inkling2::kernels::validate_inkling_ops_spec;
 use super::manifest::{KernelManifest, KernelSpec};
 use super::mtp::{AdaptiveMtpConfig, ForcedRows, forced_accept, should_stop_adaptive};
 use super::sample::{self, Proposal, Sampling, TOP_K_MAX};
@@ -98,6 +99,9 @@ const K_DFLARE_MIX_NORM: &str = "dflare_mix_norm_cuda";
 const K_FUSED_ADD_RMSNORM: &str = "fused_add_rmsnorm_bf16_cuda";
 const K_RMSNORM_BF16: &str = "rmsnorm_bf16_to_bf16_cuda";
 const K_SILU_MUL: &str = "silu_mul_bf16_cuda";
+const K_UNPACK_KV: &str = "unpack_kv_bf16_cuda";
+const K_PACK_RNN_IN: &str = "dspark_pack_rnn_in_cuda";
+const K_MARKOV_RNN_STEP_AUG: &str = "dspark_markov_rnn_step_aug_cuda";
 const K_MARKOV_RNN_STEP: &str = "dspark_markov_rnn_step_cuda";
 const K_ADD_BIAS_SOFTCAP: &str = "dspark_add_bias_softcap_bf16_cuda";
 const K_TOPK_BF16_SPLIT: &str = "lm_topk_softcap_bf16_split_cuda";
@@ -980,6 +984,7 @@ pub struct DSparkKernelDirs {
 /// Runtime options for [`DSparkDrafter`].
 #[derive(Clone, Debug)]
 pub struct DSparkOptions {
+    pub fast_draft: bool,
     /// Maximum concurrent slots (`1..=32`, default `16`).
     pub max_slots: usize,
     /// Maximum committed context length per slot for the Global layer (`L1`, default `8192`).
@@ -1019,6 +1024,7 @@ pub struct DSparkOptions {
 impl Default for DSparkOptions {
     fn default() -> Self {
         Self {
+            fast_draft: false,
             max_slots: DSPARK_DEFAULT_MAX_SLOTS,
             max_context: DSPARK_DEFAULT_MAX_CONTEXT,
             max_batch: DSPARK_DEFAULT_MAX_BATCH,
@@ -1254,7 +1260,14 @@ impl DSparkVramFootprint {
             + 3 * inter * h) // gate_proj, up_proj, down_proj
             * 2;
         let markov_weights_bytes = (h + rnn_out * rnn_in_aug) * 2;
-        let weights_bytes = top_bytes + DSPARK_NUM_LAYERS * per_layer_bytes + markov_weights_bytes;
+        let weights_bytes = top_bytes
+            + DSPARK_NUM_LAYERS * per_layer_bytes
+            + markov_weights_bytes
+            + if options.fast_draft {
+                dims.vocab_size * rank * 2
+            } else {
+                0
+            };
 
         // 2. Folded head + effective unembed
         let fold_weight_aug_bytes = v_eff * rank_aug * 2;
@@ -1301,7 +1314,13 @@ impl DSparkVramFootprint {
             + absorb_scratch_bytes
             + block_scratch_bytes
             + markov_scratch_bytes
-            + topk_scratch_bytes;
+            + topk_scratch_bytes
+            + if options.fast_draft {
+                4 * (m_abs * kv).max(m_block * inter.max(kv))
+                    + 4 * b_max * (1 + k_max * (1 + TOP_K_MAX))
+            } else {
+                0
+            };
 
         let total_bytes =
             weights_bytes + folded_head_bytes + swa_kv_bytes + global_kv_bytes + scratch_bytes;
@@ -1508,7 +1527,14 @@ impl<'ctx> LoadedKernel<'ctx> {
     }
 }
 
+struct DSparkFastKernels<'ctx> {
+    unpack: LoadedKernel<'ctx>,
+    pack_rnn_in: LoadedKernel<'ctx>,
+    markov_rnn_step_aug: LoadedKernel<'ctx>,
+}
+
 struct DSparkKernels<'ctx> {
+    fast: Option<DSparkFastKernels<'ctx>>,
     ctx_kv_rope_cache: LoadedKernel<'ctx>,
     bidir_block_attn: LoadedKernel<'ctx>,
     dflare_mix_norm: LoadedKernel<'ctx>,
@@ -1522,12 +1548,37 @@ struct DSparkKernels<'ctx> {
 }
 
 impl<'ctx> DSparkKernels<'ctx> {
-    fn load(ctx: &'ctx Context, dirs: &DSparkKernelDirs) -> Result<Self, ExecutorError> {
-        let mut attn =
-            load_required_kernels(ctx, &dirs.attn_dir, "inkling_attn_cuda", ATTN_KERNEL_SPECS)?;
-        let mut ops =
-            load_required_kernels(ctx, &dirs.ops_dir, "inkling_ops_cuda", OPS_KERNEL_SPECS)?;
+    fn load(
+        ctx: &'ctx Context,
+        dirs: &DSparkKernelDirs,
+        fast_draft: bool,
+    ) -> Result<Self, ExecutorError> {
+        let mut attn = load_required_kernels(
+            ctx,
+            &dirs.attn_dir,
+            "inkling_attn_cuda",
+            ATTN_KERNEL_SPECS,
+            &[],
+        )?;
+        let extra = if fast_draft {
+            &[K_UNPACK_KV, K_PACK_RNN_IN, K_MARKOV_RNN_STEP_AUG][..]
+        } else {
+            &[]
+        };
+        let mut ops = load_required_kernels(
+            ctx,
+            &dirs.ops_dir,
+            "inkling_ops_cuda",
+            OPS_KERNEL_SPECS,
+            extra,
+        )?;
+        let fast = fast_draft.then(|| DSparkFastKernels {
+            unpack: ops.remove(K_UNPACK_KV).expect("validated"),
+            pack_rnn_in: ops.remove(K_PACK_RNN_IN).expect("validated"),
+            markov_rnn_step_aug: ops.remove(K_MARKOV_RNN_STEP_AUG).expect("validated"),
+        });
         Ok(Self {
+            fast,
             ctx_kv_rope_cache: attn.remove(K_CTX_KV_ROPE_CACHE).expect("validated"),
             bidir_block_attn: attn.remove(K_BIDIR_BLOCK_ATTN).expect("validated"),
             dflare_mix_norm: ops.remove(K_DFLARE_MIX_NORM).expect("validated"),
@@ -1547,6 +1598,7 @@ fn load_required_kernels<'ctx>(
     directory: &Path,
     pack_label: &str,
     required: &[(&str, u32, &[(&str, &str)])],
+    fast_ops: &[&str],
 ) -> Result<HashMap<String, LoadedKernel<'ctx>>, ExecutorError> {
     let manifest_path = directory.join("manifest.json");
     let text = std::fs::read_to_string(&manifest_path).map_err(|source| ExecutorError::Io {
@@ -1601,6 +1653,16 @@ fn load_required_kernels<'ctx>(
         validated.push(spec);
     }
 
+    for &name in fast_ops {
+        let spec = by_name.get(name).ok_or_else(|| {
+            ExecutorError::Manifest(format!(
+                "--dspark-fast-draft requires {name} in {pack_label}"
+            ))
+        })?;
+        validate_inkling_ops_spec(spec)?;
+        validated.push(spec);
+    }
+
     // Verify SHA-256 of EVERY required cubin BEFORE loading ANY CUDA module.
     let mut images: HashMap<String, Vec<u8>> = HashMap::new();
     for spec in &validated {
@@ -1638,21 +1700,32 @@ fn load_required_kernels<'ctx>(
     Ok(loaded)
 }
 
+enum ProjectionPair<'ctx> {
+    Split(DeviceBuffer<'ctx, u16>, DeviceBuffer<'ctx, u16>),
+    Fused(DeviceBuffer<'ctx, u16>),
+}
+
+impl ProjectionPair<'_> {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Split(a, b) => a.byte_len() + b.byte_len(),
+            Self::Fused(packed) => packed.byte_len(),
+        }
+    }
+}
+
 struct DSparkLayerWeights<'ctx> {
     dflare_norm: DeviceBuffer<'ctx, u16>,
     input_layernorm: DeviceBuffer<'ctx, u16>,
     post_attention_layernorm: DeviceBuffer<'ctx, u16>,
     q_proj: DeviceBuffer<'ctx, u16>,
-    k_proj: DeviceBuffer<'ctx, u16>,
-    v_proj: DeviceBuffer<'ctx, u16>,
-    k_proj_ctx: DeviceBuffer<'ctx, u16>,
-    v_proj_ctx: DeviceBuffer<'ctx, u16>,
+    block_kv: ProjectionPair<'ctx>,
+    context_kv: ProjectionPair<'ctx>,
     o_proj: DeviceBuffer<'ctx, u16>,
     q_norm: DeviceBuffer<'ctx, u16>,
     k_norm: DeviceBuffer<'ctx, u16>,
     k_norm_ctx: DeviceBuffer<'ctx, u16>,
-    gate_proj: DeviceBuffer<'ctx, u16>,
-    up_proj: DeviceBuffer<'ctx, u16>,
+    gate_up: ProjectionPair<'ctx>,
     down_proj: DeviceBuffer<'ctx, u16>,
 }
 
@@ -1662,16 +1735,13 @@ impl<'ctx> DSparkLayerWeights<'ctx> {
             + self.input_layernorm.byte_len()
             + self.post_attention_layernorm.byte_len()
             + self.q_proj.byte_len()
-            + self.k_proj.byte_len()
-            + self.v_proj.byte_len()
-            + self.k_proj_ctx.byte_len()
-            + self.v_proj_ctx.byte_len()
+            + self.block_kv.byte_len()
+            + self.context_kv.byte_len()
             + self.o_proj.byte_len()
             + self.q_norm.byte_len()
             + self.k_norm.byte_len()
             + self.k_norm_ctx.byte_len()
-            + self.gate_proj.byte_len()
-            + self.up_proj.byte_len()
+            + self.gate_up.byte_len()
             + self.down_proj.byte_len()
     }
 }
@@ -1683,6 +1753,7 @@ struct DSparkWeights<'ctx> {
     norm: DeviceBuffer<'ctx, u16>,
     layers: [DSparkLayerWeights<'ctx>; DSPARK_NUM_LAYERS],
     markov_dflare_norm: DeviceBuffer<'ctx, u16>,
+    markov_w1_dev: Option<DeviceBuffer<'ctx, u16>>,
     /// `[3*rank, rnn_in_aug]` BF16 with `rnn_proj.bias` stored at column `rnn_in_dim`.
     markov_rnn_proj_aug: DeviceBuffer<'ctx, u16>,
     /// `[V_eff, rank_aug]` BF16 with FP64-folded `fold_bias` stored at column `rank`.
@@ -1740,6 +1811,7 @@ impl<'ctx> DSparkKvCache<'ctx> {
 
 struct DSparkScratch<'ctx> {
     cublas_workspace: DeviceBuffer<'ctx, u8>,
+    packed_projection: Option<DeviceBuffer<'ctx, u16>>,
     /// Last committed token's 4 target taps per slot `[max_slots, 4, H]` BF16.
     slot_last_taps: DeviceBuffer<'ctx, u16>,
 
@@ -1785,11 +1857,27 @@ struct DSparkScratch<'ctx> {
     topk_logits: DeviceBuffer<'ctx, f32>,
     topk_ids: DeviceBuffer<'ctx, i32>,
     topk_argmax: DeviceBuffer<'ctx, i32>,
+    fast: Option<FastDraftScratch<'ctx>>,
+}
+
+struct FastDraftScratch<'ctx> {
+    anchor_tokens: DeviceBuffer<'ctx, i32>,
+    anchor_tokens_host: PinnedBuffer<'ctx, i32>,
+    // The first k * B words are argmax IDs. The remaining words hold FP32 logits.
+    topk_steps: DeviceBuffer<'ctx, i32>,
+    topk_steps_host: PinnedBuffer<'ctx, i32>,
 }
 
 impl<'ctx> DSparkScratch<'ctx> {
     fn byte_len(&self) -> usize {
         self.cublas_workspace.byte_len()
+            + self
+                .packed_projection
+                .as_ref()
+                .map_or(0, DeviceBuffer::byte_len)
+            + self.fast.as_ref().map_or(0, |fast| {
+                fast.anchor_tokens.byte_len() + fast.topk_steps.byte_len()
+            })
             + self.slot_last_taps.byte_len()
             + self.ctx_normed.byte_len()
             + self.k_ctx.byte_len()
@@ -1853,6 +1941,7 @@ struct SlotState {
 struct DSparkGraphKey {
     batch: usize,
     draft_count: usize,
+    device_rnn: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1864,7 +1953,7 @@ struct DSparkGraphKey {
 pub struct DSparkDrafter<'ctx> {
     context: &'ctx Context,
     stream: Stream<'ctx>,
-    /// LRU-ordered CUDA graph cache keyed on `(batch, draft_count)` (capped at 32 entries).
+    /// LRU-ordered CUDA graph cache keyed on batch, draft count, and device recurrence.
     /// Declared before `weights`, `kv_cache`, and `scratch` so graphs are always destroyed
     /// before any device buffer they reference.
     draft_graphs: Vec<(DSparkGraphKey, GraphExec<'ctx>)>,
@@ -1876,6 +1965,7 @@ pub struct DSparkDrafter<'ctx> {
     kv_cache: DSparkKvCache<'ctx>,
     scratch: DSparkScratch<'ctx>,
     pinned: DSparkPinned<'ctx>,
+    pending_absorb: Option<Event<'ctx>>,
     /// Host-resident `markov_head.markov_w1.weight` `[vocab_size, rank]` BF16 for fast per-step
     /// full-vocabulary token gathers without a full-vocab GPU gather kernel.
     markov_w1_host: Vec<u16>,
@@ -1938,8 +2028,8 @@ impl<'ctx> DSparkDrafter<'ctx> {
         }
         options.validate(&dims)?;
 
-        // 2. Load & strictly validate ONLY the 10 required DSpark CUDA kernels (ABI + SHA-256).
-        let kernels = DSparkKernels::load(ctx, kernel_dirs)?;
+        // Validate only the baseline kernels and any requested fast-draft kernels.
+        let kernels = DSparkKernels::load(ctx, kernel_dirs, options.fast_draft)?;
 
         // 3. Create CUDA stream & cuBLASLt handle.
         let stream = ctx.stream()?;
@@ -2012,34 +2102,49 @@ impl<'ctx> DSparkDrafter<'ctx> {
         let mut layers_vec = Vec::with_capacity(DSPARK_NUM_LAYERS);
         for l in 0..DSPARK_NUM_LAYERS {
             let p = format!("layers.{l}");
+            let read_t = |suffix: &str, shape: &[usize]| {
+                read_bf16_tensor_with_drop(
+                    package,
+                    host,
+                    verified_ranges,
+                    &format!("{p}.{suffix}"),
+                    shape,
+                    defer_drop,
+                )
+            };
             let load_t =
-                |suffix: &str, shape: &[usize]| -> Result<DeviceBuffer<'ctx, u16>, ExecutorError> {
-                    let name = format!("{p}.{suffix}");
-                    let data = read_bf16_tensor_with_drop(
-                        package,
-                        host,
-                        verified_ranges,
-                        &name,
-                        shape,
-                        defer_drop,
-                    )?;
-                    upload_u16(ctx, &stream, &data)
-                };
+                |suffix: &str, shape: &[usize]| upload_u16(ctx, &stream, &read_t(suffix, shape)?);
+            let load_pair = |left: &str, right: &str, rows: usize| {
+                let shape = [rows, h];
+                if options.fast_draft {
+                    let mut packed = read_t(left, &shape)?;
+                    packed.extend(read_t(right, &shape)?);
+                    Ok::<_, ExecutorError>(ProjectionPair::Fused(upload_u16(
+                        ctx, &stream, &packed,
+                    )?))
+                } else {
+                    Ok(ProjectionPair::Split(
+                        load_t(left, &shape)?,
+                        load_t(right, &shape)?,
+                    ))
+                }
+            };
             layers_vec.push(DSparkLayerWeights {
                 dflare_norm: load_t("dflare_norm.weight", &[h])?,
                 input_layernorm: load_t("input_layernorm.weight", &[h])?,
                 post_attention_layernorm: load_t("post_attention_layernorm.weight", &[h])?,
                 q_proj: load_t("self_attn.q_proj.weight", &[q, h])?,
-                k_proj: load_t("self_attn.k_proj.weight", &[kv, h])?,
-                v_proj: load_t("self_attn.v_proj.weight", &[kv, h])?,
-                k_proj_ctx: load_t("self_attn.k_proj_ctx.weight", &[kv, h])?,
-                v_proj_ctx: load_t("self_attn.v_proj_ctx.weight", &[kv, h])?,
+                block_kv: load_pair("self_attn.k_proj.weight", "self_attn.v_proj.weight", kv)?,
+                context_kv: load_pair(
+                    "self_attn.k_proj_ctx.weight",
+                    "self_attn.v_proj_ctx.weight",
+                    kv,
+                )?,
                 o_proj: load_t("self_attn.o_proj.weight", &[h, q])?,
                 q_norm: load_t("self_attn.q_norm.weight", &[head_dim])?,
                 k_norm: load_t("self_attn.k_norm.weight", &[head_dim])?,
                 k_norm_ctx: load_t("self_attn.k_norm_ctx.weight", &[head_dim])?,
-                gate_proj: load_t("mlp.gate_proj.weight", &[inter, h])?,
-                up_proj: load_t("mlp.up_proj.weight", &[inter, h])?,
+                gate_up: load_pair("mlp.gate_proj.weight", "mlp.up_proj.weight", inter)?,
                 down_proj: load_t("mlp.down_proj.weight", &[h, inter])?,
             });
         }
@@ -2210,12 +2315,18 @@ impl<'ctx> DSparkDrafter<'ctx> {
             },
         };
 
+        let markov_w1_dev = if options.fast_draft {
+            Some(upload_u16(ctx, &stream, &markov_w1_host)?)
+        } else {
+            None
+        };
         let weights = DSparkWeights {
             fuse_weight,
             mask_embed,
             norm,
             layers,
             markov_dflare_norm,
+            markov_w1_dev,
             markov_rnn_proj_aug,
             fold_weight_aug,
             unembed_eff,
@@ -2248,6 +2359,11 @@ impl<'ctx> DSparkDrafter<'ctx> {
 
         let scratch = DSparkScratch {
             cublas_workspace: ctx.allocate(options.cublas_workspace_bytes)?,
+            packed_projection: if options.fast_draft {
+                Some(ctx.allocate(2 * (m_abs * kv).max(m_block * inter.max(kv)))?)
+            } else {
+                None
+            },
             slot_last_taps: ctx.allocate(options.max_slots * DSPARK_NUM_TAPS * h)?,
             ctx_normed: ctx.allocate(m_abs * h)?,
             k_ctx: ctx.allocate(m_abs * kv)?,
@@ -2284,6 +2400,17 @@ impl<'ctx> DSparkDrafter<'ctx> {
             topk_logits: ctx.allocate(b_max * TOP_K_MAX)?,
             topk_ids: ctx.allocate(b_max * TOP_K_MAX)?,
             topk_argmax: ctx.allocate(b_max)?,
+            fast: if options.fast_draft {
+                let words = b_max * k_max * (1 + TOP_K_MAX);
+                Some(FastDraftScratch {
+                    anchor_tokens: ctx.allocate(b_max)?,
+                    anchor_tokens_host: ctx.allocate_pinned(b_max)?,
+                    topk_steps: ctx.allocate(words)?,
+                    topk_steps_host: ctx.allocate_pinned(words)?,
+                })
+            } else {
+                None
+            },
         };
 
         // 8. Allocate reusable pinned staging buffers and pre-populate mask_embed slots 1..8.
@@ -2319,6 +2446,10 @@ impl<'ctx> DSparkDrafter<'ctx> {
                 .map(DSparkLayerWeights::byte_len)
                 .sum::<usize>()
             + weights.markov_dflare_norm.byte_len()
+            + weights
+                .markov_w1_dev
+                .as_ref()
+                .map_or(0, DeviceBuffer::byte_len)
             + weights.markov_rnn_proj_aug.byte_len();
         let folded_head_bytes = weights.fold_weight_aug.byte_len()
             + weights.id_map.as_ref().map_or(0, DeviceBuffer::byte_len)
@@ -2361,6 +2492,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
             kv_cache,
             scratch,
             pinned,
+            pending_absorb: None,
             markov_w1_host,
             v_eff,
             v_active,
@@ -2506,6 +2638,9 @@ impl<'ctx> DSparkDrafter<'ctx> {
     /// - `seq_starts`: prefix-sum token boundaries (`len == slots.len() + 1`, `seq_starts[0] == 0`).
     /// - `target_taps_bf16`: packed `[total_tokens, 4, hidden_size]` BF16 target hidden taps at
     ///   `target_layer_ids = [5, 23, 41, 48]`.
+    ///
+    /// A fast single-chunk absorb may still be reading taps on return. Before writing to
+    /// them from another stream, call [`Self::wait_for_absorb_on`] with that stream.
     pub fn absorb_committed(
         &mut self,
         slots: &[usize],
@@ -2572,6 +2707,11 @@ impl<'ctx> DSparkDrafter<'ctx> {
                 "target_taps_bf16 has {} elements, need at least {needed_elems}",
                 target_taps_bf16.len()
             )));
+        }
+
+        if let Some(event) = &self.pending_absorb {
+            event.synchronize()?;
+            self.pending_absorb = None;
         }
 
         // Build flat per-token slot_ids and absolute positions.
@@ -2643,26 +2783,13 @@ impl<'ctx> DSparkDrafter<'ctx> {
                     ],
                 )?;
 
-                // 2. Context K/V projections via cuBLASLt BF16 GEMM
-                self.blas.gemm_bf16(
-                    &self.stream,
-                    &self.scratch.cublas_workspace,
+                let (k, v) = self.enqueue_projection_pair(
+                    &self.weights.layers[layer].context_kv,
                     &self.scratch.ctx_normed,
-                    &self.weights.layers[layer].k_proj_ctx,
                     &self.scratch.k_ctx,
-                    chunk_len as u32,
-                    kv as u32,
-                    h as u32,
-                )?;
-                self.blas.gemm_bf16(
-                    &self.stream,
-                    &self.scratch.cublas_workspace,
-                    &self.scratch.ctx_normed,
-                    &self.weights.layers[layer].v_proj_ctx,
                     &self.scratch.v_ctx,
-                    chunk_len as u32,
-                    kv as u32,
-                    h as u32,
+                    chunk_len,
+                    kv,
                 )?;
 
                 // 3. k_norm_ctx + NeoX RoPE + write persistent KV cache (SWA ring or Global linear)
@@ -2672,8 +2799,8 @@ impl<'ctx> DSparkDrafter<'ctx> {
                         .ctx_kv_rope_cache
                         .config([chunk_len as u32, 2, 1]),
                     &[
-                        self.scratch.k_ctx.as_arg(),
-                        self.scratch.v_ctx.as_arg(),
+                        k,
+                        v,
                         self.weights.layers[layer].k_norm_ctx.as_arg(),
                         self.scratch.absorb_slot_ids.as_arg(),
                         self.scratch.absorb_positions.as_arg(),
@@ -2688,12 +2815,16 @@ impl<'ctx> DSparkDrafter<'ctx> {
                 )?;
             }
 
-            // Reclaim pinned staging buffers before next chunk / return.
-            self.stream.record_event()?.synchronize()?;
+            let event = self.stream.record_event()?;
+            if self.options.fast_draft && total_tokens <= chunk_cap {
+                self.pending_absorb = Some(event);
+            } else {
+                event.synchronize()?;
+            }
             chunk_start += chunk_len;
         }
 
-        // Advance committed context lengths only after stream succeeds.
+        // Later commands on the drafter stream observe the queued KV writes in order.
         for (b, &slot) in slots.iter().enumerate() {
             self.slots[slot].ctx_len += seq_lens[b];
             if seq_lens[b] > 0 {
@@ -2792,6 +2923,29 @@ impl<'ctx> DSparkDrafter<'ctx> {
             )));
         }
 
+        let device_rnn = self.options.fast_draft
+            && requests
+                .iter()
+                .all(|r| r.sampling.is_none_or(|s| s.is_greedy()))
+            && adaptive.is_none()
+            && self.options.draft_vocab.is_none();
+        if device_rnn {
+            let fast = self.scratch.fast.as_mut().expect("fast draft scratch");
+            for (dest, req) in fast
+                .anchor_tokens_host
+                .as_mut_slice()?
+                .iter_mut()
+                .zip(requests)
+            {
+                *dest = req.anchor_token;
+            }
+            self.stream.copy_from_host_prefix_async(
+                &fast.anchor_tokens_host,
+                &fast.anchor_tokens,
+                batch,
+            )?;
+        }
+
         // 1. Stage [B, 8, H] block input (pos 0 = anchor_embed, pos 1..8 = pre-filled mask_embed)
         //    plus per-request slot_ids and committed ctx_kv_lens.
         {
@@ -2841,11 +2995,13 @@ impl<'ctx> DSparkDrafter<'ctx> {
             }
         };
 
-        // 2-4. Run 3 dense BF16 block-8 layers + final norm/gather + parallel base unembed GEMM +
-        //      MarkovHead setup (DFlare row-3 mix -> f_rnn -> rnn_in_aug + zero RNN state),
-        //      using cached CUDA graph capture/replay when opted in and `anchor_taps_bf16.is_none()`.
+        // The graph uses fixed scratch addresses for staged taps, anchor IDs, and draft results.
         if self.options.cuda_graph && anchor_taps_bf16.is_none() {
-            let key = DSparkGraphKey { batch, draft_count };
+            let key = DSparkGraphKey {
+                batch,
+                draft_count,
+                device_rnn,
+            };
             if let Some(pos) = self.draft_graphs.iter().position(|(k, _)| *k == key) {
                 let last = self.draft_graphs.len() - 1;
                 if pos != last {
@@ -2857,10 +3013,14 @@ impl<'ctx> DSparkDrafter<'ctx> {
             } else {
                 let (free, _) = self.context.memory_info()?;
                 if free >= DSPARK_GRAPH_CAPTURE_FREE_FLOOR {
-                    self.preplan_draft_backbone(batch, draft_count)?;
+                    self.preplan_draft(batch, draft_count, device_rnn)?;
                     self.stream.begin_capture(CaptureMode::ThreadLocal)?;
-                    let capture_result =
-                        self.enqueue_draft_backbone(batch, draft_count, &self.scratch.anchor_taps);
+                    let capture_result = self.enqueue_draft(
+                        batch,
+                        draft_count,
+                        &self.scratch.anchor_taps,
+                        device_rnn,
+                    );
                     let graph = match self.stream.end_capture() {
                         Ok(graph) => graph,
                         Err(end_err) => {
@@ -2877,16 +3037,19 @@ impl<'ctx> DSparkDrafter<'ctx> {
                     }
                     self.draft_graphs.push((key, exec));
                 } else {
-                    self.enqueue_draft_backbone(batch, draft_count, &self.scratch.anchor_taps)?;
+                    self.enqueue_draft(batch, draft_count, &self.scratch.anchor_taps, device_rnn)?;
                 }
             }
         } else {
-            self.enqueue_draft_backbone(batch, draft_count, taps_buf)?;
+            self.enqueue_draft(batch, draft_count, taps_buf, device_rnn)?;
         }
 
-        // 5. MarkovHead autoregressive recurrence for step = 0..draft_count.
-        let topk_splits = topk_splits_for_vocab(self.v_active);
-        let mapped_flag = i32::from(self.weights.id_map.is_some());
+        if device_rnn {
+            return self.download_device_drafts(batch, draft_count);
+        }
+
+        // 5. MarkovHead recurrence for sampling, adaptive stopping, or pruned vocab.
+
         let mut prev_tokens: Vec<i32> = requests.iter().map(|r| r.anchor_token).collect();
         let mut cum_conf = vec![1.0_f32; batch];
         let mut step_probs_batch = vec![0.0_f32; batch];
@@ -2985,75 +3148,11 @@ impl<'ctx> DSparkDrafter<'ctx> {
                 rank,
                 batch,
             )?;
-            self.blas.gemm_bf16(
-                &self.stream,
-                &self.scratch.cublas_workspace,
-                &self.scratch.latent_aug,
-                &self.weights.fold_weight_aug,
-                &self.scratch.bias_step,
-                batch as u32,
-                self.v_eff as u32,
-                rank_aug as u32,
-            )?;
-
-            // logits_step = bf16(cap * tanh(bf16(base_step + bias_step) / cap)) over 0..v_active.
-            // Softcap is applied ONCE here; lm_topk_softcap_bf16_split_cuda gets cap = 0.0.
-            let base_step_arg = self
-                .scratch
-                .base_logits
-                .as_arg_at(step * batch * self.v_eff)?;
-            self.stream.launch(
-                &self.kernels.add_bias_softcap.function,
-                self.kernels.add_bias_softcap.config([
-                    batch as u32,
-                    self.v_active.div_ceil(256) as u32,
-                    1,
-                ]),
-                &[
-                    base_step_arg,
-                    self.scratch.bias_step.as_arg(),
-                    self.scratch.logits_step.as_arg(),
-                    (batch as i32).into(),
-                    (self.v_eff as i32).into(),
-                    (self.v_active as i32).into(),
-                    self.dims.final_logit_softcapping.into(),
-                ],
-            )?;
-
-            // Split-V top-64 + argmax over softcapped BF16 logits (cap = 0.0 -> no double softcap!).
-            self.stream.launch(
-                &self.kernels.topk_bf16_split.function,
-                self.kernels
-                    .topk_bf16_split
-                    .config([topk_splits as u32, batch as u32, 1]),
-                &[
-                    self.scratch.logits_step.as_arg(),
-                    self.scratch.topk_part_keys.as_arg(),
-                    self.scratch.topk_part_nan.as_arg(),
-                    (self.v_eff as i32).into(),
-                    (self.v_active as i32).into(),
-                    0.0_f32.into(),
-                ],
-            )?;
-
-            let map_arg = match &self.weights.id_map {
-                Some(map) => map.as_arg(),
-                None => self.scratch.draft_slot_ids.as_arg(),
-            };
-            self.stream.launch(
-                &self.kernels.topk_bf16_merge.function,
-                self.kernels.topk_bf16_merge.config([batch as u32, 1, 1]),
-                &[
-                    self.scratch.topk_part_keys.as_arg(),
-                    self.scratch.topk_part_nan.as_arg(),
-                    self.scratch.topk_logits.as_arg(),
-                    self.scratch.topk_ids.as_arg(),
-                    self.scratch.topk_argmax.as_arg(),
-                    map_arg,
-                    (topk_splits as i32).into(),
-                    (self.v_active as i32).into(),
-                    mapped_flag.into(),
-                ],
+            self.enqueue_draft_topk(
+                batch,
+                step,
+                self.scratch.topk_logits.as_arg(),
+                self.scratch.topk_argmax.as_arg(),
             )?;
 
             // Download argmax + top-64 candidates and synchronize this RNN step.
@@ -3076,6 +3175,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
                 batch * TOP_K_MAX,
             )?;
             self.stream.record_event()?.synchronize()?;
+            self.pending_absorb = None;
 
             let argmax_slice = &self.pinned.argmax.as_slice()?[..batch];
             let logits_slice = &self.pinned.topk_logits.as_slice()?[..batch * TOP_K_MAX];
@@ -3142,12 +3242,306 @@ impl<'ctx> DSparkDrafter<'ctx> {
         Ok(results)
     }
 
-    /// Pre-populates all cuBLASLt BF16 GEMM plans executed by [`Self::enqueue_draft_backbone`]
-    /// so stream capture never invokes `cublasLtMatmulAlgoGetHeuristic`.
-    fn preplan_draft_backbone(
+    fn enqueue_draft(
         &self,
         batch: usize,
         draft_count: usize,
+        taps: &DeviceBuffer<'ctx, u16>,
+        device_rnn: bool,
+    ) -> Result<(), ExecutorError> {
+        self.enqueue_draft_backbone(batch, draft_count, taps)?;
+        if device_rnn {
+            self.enqueue_device_rnn(batch, draft_count)?;
+        }
+        Ok(())
+    }
+
+    fn enqueue_device_rnn(&self, batch: usize, draft_count: usize) -> Result<(), ExecutorError> {
+        let fast = self.scratch.fast.as_ref().expect("fast draft scratch");
+        let kernels = self.kernels.fast.as_ref().expect("fast draft kernels");
+        let w1 = self
+            .weights
+            .markov_w1_dev
+            .as_ref()
+            .expect("device Markov weights");
+        let rank = self.dims.markov_rank;
+        let h = self.dims.hidden_size;
+        let rnn_in = self.dims.rnn_in_aug();
+        let rank_aug = self.dims.markov_rank_aug();
+        let logits_base = batch * draft_count;
+        for step in 0..draft_count {
+            let prev_tokens = if step == 0 {
+                fast.anchor_tokens.as_arg()
+            } else {
+                fast.topk_steps.as_arg_at((step - 1) * batch)?
+            };
+            self.stream.launch(
+                &kernels.pack_rnn_in.function,
+                kernels
+                    .pack_rnn_in
+                    .config([batch as u32, (2 * rank + h).div_ceil(256) as u32, 1]),
+                &[
+                    self.scratch.state.as_arg(),
+                    w1.as_arg(),
+                    prev_tokens,
+                    self.scratch
+                        .final_x_step_major
+                        .as_arg_at(step * batch * h)?,
+                    self.scratch.rnn_in_aug.as_arg(),
+                    (batch as i32).into(),
+                    (rank as i32).into(),
+                    (h as i32).into(),
+                    (rnn_in as i32).into(),
+                    (self.dims.vocab_size as i32).into(),
+                ],
+            )?;
+            self.blas.gemm_bf16(
+                &self.stream,
+                &self.scratch.cublas_workspace,
+                &self.scratch.rnn_in_aug,
+                &self.weights.markov_rnn_proj_aug,
+                &self.scratch.rnn_raw,
+                batch as u32,
+                self.dims.rnn_out_dim() as u32,
+                rnn_in as u32,
+            )?;
+            self.stream.launch(
+                &kernels.markov_rnn_step_aug.function,
+                kernels.markov_rnn_step_aug.config([
+                    batch as u32,
+                    rank_aug.div_ceil(256) as u32,
+                    1,
+                ]),
+                &[
+                    self.scratch.state.as_arg(),
+                    self.scratch.rnn_raw.as_arg(),
+                    self.scratch.state.as_arg(),
+                    self.scratch.latent_aug.as_arg(),
+                    (batch as i32).into(),
+                    (rank as i32).into(),
+                    (rank_aug as i32).into(),
+                ],
+            )?;
+            self.enqueue_draft_topk(
+                batch,
+                step,
+                fast.topk_steps
+                    .as_arg_at(logits_base + step * batch * TOP_K_MAX)?,
+                fast.topk_steps.as_arg_at(step * batch)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn enqueue_draft_topk(
+        &self,
+        batch: usize,
+        step: usize,
+        logits: KernelArg<'ctx, '_>,
+        argmax: KernelArg<'ctx, '_>,
+    ) -> Result<(), ExecutorError> {
+        let rank_aug = self.dims.markov_rank_aug();
+        let topk_splits = topk_splits_for_vocab(self.v_active);
+        let mapped_flag = i32::from(self.weights.id_map.is_some());
+        self.blas.gemm_bf16(
+            &self.stream,
+            &self.scratch.cublas_workspace,
+            &self.scratch.latent_aug,
+            &self.weights.fold_weight_aug,
+            &self.scratch.bias_step,
+            batch as u32,
+            self.v_eff as u32,
+            rank_aug as u32,
+        )?;
+
+        // logits_step = bf16(cap * tanh(bf16(base_step + bias_step) / cap)) over 0..v_active.
+        // Softcap is applied ONCE here; lm_topk_softcap_bf16_split_cuda gets cap = 0.0.
+        let base_step_arg = self
+            .scratch
+            .base_logits
+            .as_arg_at(step * batch * self.v_eff)?;
+        self.stream.launch(
+            &self.kernels.add_bias_softcap.function,
+            self.kernels.add_bias_softcap.config([
+                batch as u32,
+                self.v_active.div_ceil(256) as u32,
+                1,
+            ]),
+            &[
+                base_step_arg,
+                self.scratch.bias_step.as_arg(),
+                self.scratch.logits_step.as_arg(),
+                (batch as i32).into(),
+                (self.v_eff as i32).into(),
+                (self.v_active as i32).into(),
+                self.dims.final_logit_softcapping.into(),
+            ],
+        )?;
+
+        // Split-V top-64 + argmax over softcapped BF16 logits (cap = 0.0 -> no double softcap!).
+        self.stream.launch(
+            &self.kernels.topk_bf16_split.function,
+            self.kernels
+                .topk_bf16_split
+                .config([topk_splits as u32, batch as u32, 1]),
+            &[
+                self.scratch.logits_step.as_arg(),
+                self.scratch.topk_part_keys.as_arg(),
+                self.scratch.topk_part_nan.as_arg(),
+                (self.v_eff as i32).into(),
+                (self.v_active as i32).into(),
+                0.0_f32.into(),
+            ],
+        )?;
+
+        let map_arg = match &self.weights.id_map {
+            Some(map) => map.as_arg(),
+            None => self.scratch.draft_slot_ids.as_arg(),
+        };
+        self.stream.launch(
+            &self.kernels.topk_bf16_merge.function,
+            self.kernels.topk_bf16_merge.config([batch as u32, 1, 1]),
+            &[
+                self.scratch.topk_part_keys.as_arg(),
+                self.scratch.topk_part_nan.as_arg(),
+                logits,
+                self.scratch.topk_ids.as_arg(),
+                argmax,
+                map_arg,
+                (topk_splits as i32).into(),
+                (self.v_active as i32).into(),
+                mapped_flag.into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn download_device_drafts(
+        &mut self,
+        batch: usize,
+        draft_count: usize,
+    ) -> Result<Vec<DSparkDraftResult>, ExecutorError> {
+        let fast = self.scratch.fast.as_ref().expect("fast draft scratch");
+        let rows = draft_count * batch;
+        self.stream.copy_to_host_range_len_async(
+            &fast.topk_steps,
+            0,
+            &fast.topk_steps_host,
+            rows * (1 + TOP_K_MAX),
+        )?;
+        self.stream.synchronize()?;
+        self.pending_absorb = None;
+        let (tokens, logits) =
+            fast.topk_steps_host.as_slice()?[..rows * (1 + TOP_K_MAX)].split_at(rows);
+        let mut results: Vec<_> = (0..batch)
+            .map(|_| DSparkDraftResult {
+                tokens: Vec::with_capacity(draft_count),
+                proposals: Vec::new(),
+                step_probs: Vec::with_capacity(draft_count),
+            })
+            .collect();
+        for (row, &next_tok) in tokens.iter().enumerate() {
+            if next_tok < 0 || (next_tok as usize) >= self.dims.unpadded_vocab_size {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "draft step {} produced out-of-range active token id {next_tok}",
+                    row / batch
+                )));
+            }
+            let row_bits = &logits[row * TOP_K_MAX..(row + 1) * TOP_K_MAX];
+            let row_logits: [f32; TOP_K_MAX] =
+                std::array::from_fn(|i| f32::from_bits(row_bits[i] as u32));
+            let result = &mut results[row % batch];
+            result.tokens.push(next_tok);
+            result
+                .step_probs
+                .push(sample::top1_softmax_prob(&row_logits));
+        }
+        Ok(results)
+    }
+
+    /// Orders a producer stream's reuse of the input taps after the queued absorb.
+    pub fn wait_for_absorb_on(&self, producer: &Stream<'ctx>) -> Result<(), ExecutorError> {
+        if let Some(event) = &self.pending_absorb {
+            producer.wait_event(event)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_projection_pair<'a>(
+        &'a self,
+        weights: &'a ProjectionPair<'ctx>,
+        input: &DeviceBuffer<'ctx, u16>,
+        left: &'a DeviceBuffer<'ctx, u16>,
+        right: &'a DeviceBuffer<'ctx, u16>,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(KernelArg<'ctx, 'a>, KernelArg<'ctx, 'a>), ExecutorError> {
+        let h = self.dims.hidden_size as u32;
+        match weights {
+            ProjectionPair::Split(a, b) => {
+                for (w, out) in [(a, left), (b, right)] {
+                    self.blas.gemm_bf16(
+                        &self.stream,
+                        &self.scratch.cublas_workspace,
+                        input,
+                        w,
+                        out,
+                        rows as u32,
+                        dim as u32,
+                        h,
+                    )?;
+                }
+            }
+            ProjectionPair::Fused(weights) => {
+                let packed = self
+                    .scratch
+                    .packed_projection
+                    .as_ref()
+                    .expect("fast draft scratch");
+                self.blas.gemm_bf16(
+                    &self.stream,
+                    &self.scratch.cublas_workspace,
+                    input,
+                    weights,
+                    packed,
+                    rows as u32,
+                    (2 * dim) as u32,
+                    h,
+                )?;
+                if rows == 1 {
+                    return Ok((packed.as_arg(), packed.as_arg_at(dim)?));
+                }
+                let unpack = &self
+                    .kernels
+                    .fast
+                    .as_ref()
+                    .expect("validated fast draft")
+                    .unpack;
+                self.stream.launch(
+                    &unpack.function,
+                    unpack.config([rows as u32, (2 * dim).div_ceil(2048) as u32, 1]),
+                    &[
+                        packed.as_arg(),
+                        left.as_arg(),
+                        right.as_arg(),
+                        (rows as i32).into(),
+                        (dim as i32).into(),
+                        (dim as i32).into(),
+                    ],
+                )?;
+            }
+        }
+        Ok((left.as_arg(), right.as_arg()))
+    }
+
+    /// Pre-populates all cuBLASLt BF16 GEMM plans executed by [`Self::enqueue_draft_backbone`]
+    /// so stream capture never invokes `cublasLtMatmulAlgoGetHeuristic`.
+    fn preplan_draft(
+        &self,
+        batch: usize,
+        draft_count: usize,
+        device_rnn: bool,
     ) -> Result<(), ExecutorError> {
         let ws = self.scratch.cublas_workspace.byte_len();
         let m_block = (batch * DSPARK_BLOCK_SIZE) as u32;
@@ -3155,15 +3549,30 @@ impl<'ctx> DSparkDrafter<'ctx> {
         let q = self.dims.q_dim() as u32;
         let kv = self.dims.kv_dim() as u32;
         let inter = self.dims.intermediate_size as u32;
+        let projection_width = if self.options.fast_draft { 2 } else { 1 };
         for (m, n, k) in [
             (m_block, q, h),
-            (m_block, kv, h),
+            (m_block, projection_width * kv, h),
             (m_block, h, q),
-            (m_block, inter, h),
+            (m_block, projection_width * inter, h),
             (m_block, h, inter),
             ((draft_count * batch) as u32, self.v_eff as u32, h),
         ] {
             self.blas.preplan_bf16(ws, m, n, k)?;
+        }
+        if device_rnn {
+            self.blas.preplan_bf16(
+                ws,
+                batch as u32,
+                self.dims.rnn_out_dim() as u32,
+                self.dims.rnn_in_aug() as u32,
+            )?;
+            self.blas.preplan_bf16(
+                ws,
+                batch as u32,
+                self.v_eff as u32,
+                self.dims.markov_rank_aug() as u32,
+            )?;
         }
         Ok(())
     }
@@ -3237,25 +3646,13 @@ impl<'ctx> DSparkDrafter<'ctx> {
                 q as u32,
                 h as u32,
             )?;
-            self.blas.gemm_bf16(
-                &self.stream,
-                &self.scratch.cublas_workspace,
+            let (k, v) = self.enqueue_projection_pair(
+                &lw.block_kv,
                 &self.scratch.normed,
-                &lw.k_proj,
                 &self.scratch.block_k,
-                m_block as u32,
-                kv as u32,
-                h as u32,
-            )?;
-            self.blas.gemm_bf16(
-                &self.stream,
-                &self.scratch.cublas_workspace,
-                &self.scratch.normed,
-                &lw.v_proj,
                 &self.scratch.block_v,
-                m_block as u32,
-                kv as u32,
-                h as u32,
+                m_block,
+                kv,
             )?;
 
             // Bidirectional block-8 FlashAttention-2 over [committed ctx KV] + [block KV]
@@ -3269,8 +3666,8 @@ impl<'ctx> DSparkDrafter<'ctx> {
                 ]),
                 &[
                     self.scratch.q.as_arg(),
-                    self.scratch.block_k.as_arg(),
-                    self.scratch.block_v.as_arg(),
+                    k,
+                    v,
                     lw.q_norm.as_arg(),
                     lw.k_norm.as_arg(),
                     self.kv_cache.k[layer].as_arg(),
@@ -3320,25 +3717,13 @@ impl<'ctx> DSparkDrafter<'ctx> {
             )?;
 
             // Dense SiLU MLP (gate_proj, up_proj, silu_mul_bf16_cuda, down_proj)
-            self.blas.gemm_bf16(
-                &self.stream,
-                &self.scratch.cublas_workspace,
+            let (gate, up) = self.enqueue_projection_pair(
+                &lw.gate_up,
                 &self.scratch.normed,
-                &lw.gate_proj,
                 &self.scratch.mlp_gate,
-                m_block as u32,
-                inter as u32,
-                h as u32,
-            )?;
-            self.blas.gemm_bf16(
-                &self.stream,
-                &self.scratch.cublas_workspace,
-                &self.scratch.normed,
-                &lw.up_proj,
                 &self.scratch.mlp_up,
-                m_block as u32,
-                inter as u32,
-                h as u32,
+                m_block,
+                inter,
             )?;
             let mlp_elems = m_block * inter;
             self.stream.launch(
@@ -3347,8 +3732,8 @@ impl<'ctx> DSparkDrafter<'ctx> {
                     .silu_mul
                     .config([mlp_elems.div_ceil(256) as u32, 1, 1]),
                 &[
-                    self.scratch.mlp_gate.as_arg(),
-                    self.scratch.mlp_up.as_arg(),
+                    gate,
+                    up,
                     self.scratch.mlp_act.as_arg(),
                     (mlp_elems as i32).into(),
                 ],
@@ -3669,6 +4054,10 @@ mod tests {
     /// Creates synthetic `inkling_attn_cuda` and `inkling_ops_cuda` directories containing all 10
     /// DSpark kernels PLUS unrelated target kernels (which DSparkDrafter must ignore!).
     fn create_mock_kernel_dirs(root: &Path) -> DSparkKernelDirs {
+        create_mock_kernel_dirs_with_fast_draft(root, false)
+    }
+
+    fn create_mock_kernel_dirs_with_fast_draft(root: &Path, fast: bool) -> DSparkKernelDirs {
         let attn_dir = root.join("inkling_attn_cuda");
         let ops_dir = root.join("inkling_ops_cuda");
         std::fs::create_dir_all(&attn_dir).unwrap();
@@ -3724,6 +4113,13 @@ mod tests {
                 (name, cubin, warps, args, digest)
             })
             .collect();
+        if fast {
+            ops_entries.extend(
+                super::super::inkling2::tests::DSPARK_FAST_TEST_ABIS
+                    .iter()
+                    .map(|&(name, args)| (name, "inkling_ops.cubin", 8, args, ops_sha.as_str())),
+            );
+        }
         ops_entries.push((
             "attn_residual_cuda",
             "nonexistent_target_ops.cubin",
@@ -3987,6 +4383,7 @@ mod tests {
 
         // max_absorb_tokens > sliding_window must be rejected to prevent SWA ring-buffer CTA races.
         let mut bad_opts = DSparkOptions {
+            fast_draft: false,
             max_slots: 4,
             max_context: 32,
             max_batch: 2,
@@ -5476,5 +5873,230 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+    #[test]
+    fn fast_dspark_absorb_and_full_draft_graph_use_one_download_and_no_mid_draft_sync() {
+        use crate::cuda::ffi::mock::Operation;
+        cuda_mock::reset();
+        blas_mock::reset();
+        assert!(!DSparkOptions::default().fast_draft);
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let dims = tiny_dims();
+        let root = temp_test_dir("fast-draft");
+        let dirs = create_mock_kernel_dirs_with_fast_draft(&root, false);
+        let bytes = build_synthetic_dspark_package(&dims, 213);
+        let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+        let weights = vec![BF16_ONE_BITS; dims.vocab_size * dims.hidden_size];
+        let opts = DSparkOptions {
+            max_slots: 2,
+            max_context: 32,
+            max_batch: 2,
+            max_drafts: 7,
+            max_absorb_tokens: 8,
+            cublas_workspace_bytes: 4096,
+            cuda_graph: true,
+            fast_draft: true,
+            mock_cublas: true,
+            ..DSparkOptions::default()
+        };
+        let load = |dirs: &DSparkKernelDirs, opts| {
+            DSparkDrafter::load_with_dims(
+                &ctx,
+                &pkg,
+                dirs,
+                DSparkUnembed {
+                    host_bf16: &weights,
+                    shared_device: None,
+                },
+                dims,
+                opts,
+            )
+        };
+        assert!(
+            matches!(load(&dirs, opts.clone()), Err(ExecutorError::Manifest(msg)) if msg.contains("--dspark-fast-draft"))
+        );
+        let dirs = create_mock_kernel_dirs_with_fast_draft(&root, true);
+        let mut ctl = load(
+            &dirs,
+            DSparkOptions {
+                fast_draft: false,
+                ..opts.clone()
+            },
+        )
+        .unwrap();
+        let mut fast = load(&dirs, opts.clone()).unwrap();
+        assert_eq!(
+            fast.vram_footprint(),
+            DSparkVramFootprint::estimate(&dims, &opts, false)
+        );
+        let w1_bytes = dims.vocab_size * dims.markov_rank * 2;
+        assert_eq!(
+            fast.vram_footprint().weights_bytes - ctl.vram_footprint().weights_bytes,
+            w1_bytes
+        );
+
+        let taps = ctx
+            .allocate::<u16>(2 * DSPARK_NUM_TAPS * dims.hidden_size)
+            .unwrap();
+        let matmuls = || {
+            blas_mock::calls()
+                .iter()
+                .filter(|c| matches!(c, blas_mock::Call::Matmul { .. }))
+                .count()
+        };
+        let count = |op| {
+            cuda_mock::calls()
+                .iter()
+                .filter(|&&call| call == op)
+                .count()
+        };
+        for drafter in [&mut ctl, &mut fast] {
+            drafter.admit_slot(0).unwrap();
+            drafter.admit_slot(1).unwrap();
+        }
+        cuda_mock::clear_calls();
+        blas_mock::clear_calls();
+        ctl.absorb_committed(&[0], &[0, 1], &taps).unwrap();
+        ctl.absorb_committed(&[1], &[0, 1], &taps).unwrap();
+        assert_eq!(matmuls(), 12);
+        assert_eq!(count(Operation::EventSynchronize), 2);
+
+        cuda_mock::clear_calls();
+        blas_mock::clear_calls();
+        fast.absorb_committed(&[0], &[0, 1], &taps).unwrap();
+        assert_eq!(count(Operation::EventSynchronize), 0);
+        assert_eq!(matmuls(), 3);
+        let producer = ctx.stream().unwrap();
+        fast.wait_for_absorb_on(&producer).unwrap();
+        assert_eq!(count(Operation::StreamWaitEvent), 1);
+        fast.absorb_committed(&[1], &[0, 1], &taps).unwrap();
+        assert_eq!(count(Operation::EventSynchronize), 1);
+        assert_eq!(matmuls(), 6);
+
+        let embedding = vec![BF16_ONE_BITS; dims.hidden_size];
+        let reqs = [0, 1].map(|slot| DSparkDraftRequest {
+            slot,
+            anchor_token: 5 + slot as i32,
+            anchor_embed_bf16: &embedding,
+            sampling: None,
+            first_draft_position: 1,
+        });
+        let tokens = [7_i32, 8, 9, 10, 11, 12];
+        let logits: Vec<[f32; TOP_K_MAX]> = (0..6)
+            .map(|row| {
+                let mut logits = [f32::NEG_INFINITY; TOP_K_MAX];
+                logits[0] = row as f32;
+                logits[1] = 0.0;
+                logits
+            })
+            .collect();
+        for step in 0..3 {
+            cuda_mock::queue_download_contents(
+                ctl.scratch.topk_argmax.address(),
+                tokens[step * 2..step * 2 + 2]
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect(),
+            );
+            cuda_mock::queue_download_contents(
+                ctl.scratch.topk_logits.address(),
+                logits[step * 2..step * 2 + 2]
+                    .iter()
+                    .flatten()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect(),
+            );
+        }
+        blas_mock::clear_calls();
+        let expected = ctl.draft_block(&reqs, 3, None, None).unwrap();
+        let ctl_matmuls = matmuls();
+
+        cuda_mock::clear_calls();
+        cuda_mock::clear_graph_launches();
+        cuda_mock::clear_launches();
+        blas_mock::clear_calls();
+        let result_address = fast.scratch.fast.as_ref().unwrap().topk_steps.address();
+        let result_bytes: Vec<_> = tokens
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .chain(logits.iter().flatten().flat_map(|x| x.to_le_bytes()))
+            .collect();
+        cuda_mock::queue_download_contents(result_address, result_bytes.clone());
+        let actual = fast.draft_block(&reqs, 3, None, None).unwrap();
+        for (got, want) in actual.iter().zip(&expected) {
+            assert_eq!(got.tokens, want.tokens);
+            assert_eq!(got.step_probs, want.step_probs);
+            assert!(got.proposals.is_empty());
+        }
+        assert_eq!(actual[0].tokens, [7, 9, 11]);
+        assert_eq!(actual[1].tokens, [8, 10, 12]);
+        assert_eq!(ctl_matmuls - matmuls(), 6);
+        assert_eq!(count(Operation::CopyDeviceToHost), 1);
+        assert_eq!(count(Operation::EventSynchronize), 0);
+        assert_eq!(count(Operation::StreamSynchronize), 1);
+        assert_eq!(cuda_mock::graph_launch_count(), 1);
+        assert!(fast.pending_absorb.is_none());
+        let captured = cuda_mock::captured_launches();
+        assert_eq!(captured.iter().filter(|l| l.name == K_UNPACK_KV).count(), 6);
+        assert_eq!(
+            captured
+                .iter()
+                .filter(|l| l.name == K_MARKOV_RNN_STEP_AUG)
+                .count(),
+            3
+        );
+        let pack: Vec<_> = captured
+            .iter()
+            .filter(|l| l.name == K_PACK_RNN_IN)
+            .collect();
+        let merge: Vec<_> = captured
+            .iter()
+            .filter(|l| l.name == K_TOPK_BF16_MERGE)
+            .collect();
+        assert_eq!(pack.len(), 3);
+        assert_eq!(merge.len(), 3);
+        assert_eq!(pack[1].arguments[2], merge[0].arguments[4]);
+        assert_eq!(pack[2].arguments[2], merge[1].arguments[4]);
+        assert_eq!(merge[0].arguments[2], result_address + 6 * 4);
+        assert_eq!(
+            cuda_mock::captured_copies().len(),
+            5,
+            "only backbone copies"
+        );
+
+        cuda_mock::clear_calls();
+        cuda_mock::queue_download_contents(result_address, result_bytes);
+        let second = fast.draft_block(&reqs, 3, None, None).unwrap();
+        assert_eq!(second[0].tokens, actual[0].tokens);
+        assert_eq!(count(Operation::StreamBeginCapture), 0);
+        assert_eq!(count(Operation::CopyDeviceToHost), 1);
+
+        cuda_mock::clear_calls();
+        cuda_mock::clear_launches();
+        fast.draft_block(
+            &reqs,
+            3,
+            None,
+            Some(AdaptiveMtpConfig {
+                min_drafts: 1,
+                threshold: 0.5,
+            }),
+        )
+        .unwrap();
+        assert_eq!(count(Operation::StreamBeginCapture), 1);
+        assert!(count(Operation::EventSynchronize) > 0);
+        assert!(
+            cuda_mock::launches()
+                .iter()
+                .any(|l| l.name == K_MARKOV_RNN_STEP)
+        );
+        assert!(
+            !cuda_mock::launches()
+                .iter()
+                .any(|l| l.name == K_PACK_RNN_IN)
+        );
+        assert_eq!(fast.draft_graphs.len(), 2);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -120,8 +120,13 @@ pub struct EngineConfig {
     /// controller `[forget; gain]`, and `static_sconv4` residual epilogues with `0 B` extra
     /// weight/scratch VRAM (default off).
     pub inkling_fused_proj: bool,
-    /// `--inkling-prefill-bm5` (Units IK2/IK3): dispatch SM80 `BM_Q=5` (`15/16` MMA rows)
-    /// query-tiled FlashAttention-2 SWA & Global prefill kernels (default off).
+    pub inkling_fast_ops: bool,
+    pub inkling_prefill_bm20: bool,
+    pub inkling_verify_bm5: bool,
+    pub inkling_moe_e128: bool,
+    pub inkling_moe_m16: bool,
+    pub dspark_fast_draft: bool,
+    /// `--inkling-prefill-bm5` uses five-query SWA and Global tiles for prefill.
     pub inkling_prefill_bm5: bool,
     /// `--inkling-prefill-last-logits` (Unit IK3): run `unembed + lm_topk_softcap` only on
     /// sequence-final prefill rows instead of all `M=256` chunk rows (default off).
@@ -181,6 +186,12 @@ impl Default for EngineConfig {
             inkling_full_graphs: false,
             inkling_marlin_l1: false,
             inkling_fused_proj: false,
+            inkling_fast_ops: false,
+            inkling_prefill_bm20: false,
+            inkling_verify_bm5: false,
+            inkling_moe_e128: false,
+            inkling_moe_m16: false,
+            dspark_fast_draft: false,
             inkling_prefill_bm5: false,
             inkling_prefill_last_logits: false,
             dspark_cuda_graph: false,
@@ -198,6 +209,12 @@ pub const ENGINE_USAGE: &str = "\
  --inkling-full-graphs        opt-in Inkling-2 CUDA graph buckets 1..=64 with 64-entry FIFO eviction (requires --cuda-graph; default off)\n\
  --inkling-marlin-l1          opt-in exact ~29 KB shared-memory request on stock NVFP4 Marlin MoE to reclaim SM80 L1 cache (default off)\n\
  --inkling-fused-proj         opt-in zero-VRAM fused Inkling-2 attention/MessageGate projections & static_sconv4 epilogues (default off)\n\
+ --inkling-fast-ops          Use Wave 2 residual and convolution kernels (default off)\n\
+ --inkling-prefill-bm20      Use 20-query attention tiles for prefill (default off)\n\
+ --inkling-verify-bm5        Use 5-query attention tiles for speculative verification (default off)\n\
+ --inkling-moe-e128          Select Marlin tiles for 128 experts (requires --marlin-moe-fast) (default off)\n\
+ --inkling-moe-m16           Use 16-row MoE tiles for larger batches (requires --marlin-moe-fast) (default off)\n\
+ --dspark-fast-draft         Use fused DSpark projections and device-resident greedy drafting (default off)\n\
  --inkling-prefill-bm5        opt-in SM80 BM_Q=5 query-tiled FlashAttention-2 Inkling-2 prefill kernels (default off)\n\
  --inkling-prefill-last-logits  opt-in sequence-final-only unembed + lm_topk during Inkling-2 prefill (default off)\n\
  --dspark-cuda-graph          opt-in CUDA graph capture/replay for DSpark 3-layer draft backbone (default off)\n\
@@ -281,6 +298,12 @@ impl EngineConfig {
             "--inkling-full-graphs" => self.inkling_full_graphs = true,
             "--inkling-marlin-l1" => self.inkling_marlin_l1 = true,
             "--inkling-fused-proj" => self.inkling_fused_proj = true,
+            "--inkling-fast-ops" => self.inkling_fast_ops = true,
+            "--inkling-prefill-bm20" => self.inkling_prefill_bm20 = true,
+            "--inkling-verify-bm5" => self.inkling_verify_bm5 = true,
+            "--inkling-moe-e128" => self.inkling_moe_e128 = true,
+            "--inkling-moe-m16" => self.inkling_moe_m16 = true,
+            "--dspark-fast-draft" => self.dspark_fast_draft = true,
             "--inkling-prefill-bm5" => self.inkling_prefill_bm5 = true,
             "--inkling-prefill-last-logits" => self.inkling_prefill_last_logits = true,
             "--dspark-cuda-graph" => self.dspark_cuda_graph = true,
@@ -646,6 +669,20 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
+        if self.inkling_prefill_bm5 && self.inkling_prefill_bm20 {
+            return Err(
+                "--inkling-prefill-bm5 and --inkling-prefill-bm20 are mutually exclusive"
+                    .to_owned(),
+            );
+        }
+        for (enabled, flag) in [
+            (self.inkling_moe_e128, "--inkling-moe-e128"),
+            (self.inkling_moe_m16, "--inkling-moe-m16"),
+        ] {
+            if enabled && !self.options.marlin_moe_fast {
+                return Err(format!("{flag} requires --marlin-moe-fast"));
+            }
+        }
         if self.inkling_full_graphs && !self.options.cuda_graph {
             return Err("--inkling-full-graphs requires --cuda-graph".to_owned());
         }
@@ -658,6 +695,12 @@ impl EngineConfig {
         let has_inkling_opt_flag = self.inkling_full_graphs
             || self.inkling_marlin_l1
             || self.inkling_fused_proj
+            || self.inkling_fast_ops
+            || self.inkling_prefill_bm20
+            || self.inkling_verify_bm5
+            || self.inkling_moe_e128
+            || self.inkling_moe_m16
+            || self.dspark_fast_draft
             || self.inkling_prefill_bm5
             || self.inkling_prefill_last_logits
             || self.dspark_cuda_graph
@@ -764,6 +807,9 @@ impl EngineConfig {
         }
         if inkling2 && self.draft_vocab_file.is_some() && drafts == 0 {
             return Err("--draft-vocab requires --dspark-drafts 1..=7 (or --mtp)".to_owned());
+        }
+        if self.dspark_fast_draft && drafts == 0 {
+            return Err("--dspark-fast-draft requires --dspark-drafts 1..=7 (or --mtp)".to_owned());
         }
         if self.dspark_cuda_graph && drafts == 0 {
             return Err("--dspark-cuda-graph requires --dspark-drafts 1..=7 (or --mtp)".to_owned());

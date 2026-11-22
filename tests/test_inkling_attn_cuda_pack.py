@@ -2171,7 +2171,13 @@ namespace device {
                 v = random_bf16(2, stride, 8, 128)
                 for name, data in (("k", k), ("v", v), ("rel_proj", proj)):
                     _f32_to_bf16_u16(data).tofile(d / f"{name}.bin")
-                for label, boundaries, slots, pos in test_inkling_attn_cuda.bm20_prefill_cases():
+                cases = list(test_inkling_attn_cuda.bm20_prefill_cases())
+                if swa:
+                    cases.append((
+                        "int32_max", [0, 3, 6], np.array([0] * 3 + [1] * 3, dtype=np.int32),
+                        np.array([0, 1, 2, 2**31 - 3, 2**31 - 2, 2**31 - 1], dtype=np.int32),
+                    ))
+                for label, boundaries, slots, pos in cases:
                     starts, lens = inkling_attn_cuda.build_prefill_groups(boundaries, 20)
                     n = len(pos)
                     q, r = random_bf16(n, 24, 128), random_bf16(n, 24, 16)
