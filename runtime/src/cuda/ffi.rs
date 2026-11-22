@@ -2037,8 +2037,13 @@ pub(crate) mod mock {
                     | "marlin_moe_align8_chunk256"
                     | "marlin_moe_align8_e128_k8"
                     | "marlin_moe_align16_e128_k8" => (7, &[4, 5, 6]),
+                    "router_sigmoid_top8_align8_e128_k8_cuda"
+                    | "router_sigmoid_top8_align16_e128_k8_cuda" => (12, &[7, 8, 9, 10, 11]),
                     "inkling_qkv_prep_cuda" => (21, &[12, 13, 14, 15, 16, 17, 18, 19, 20]),
                     "inkling_swa_attn_cuda" => (14, &[10, 11, 12, 13]),
+                    "inkling_swa_attn_split_cuda" => (16, &[11, 12, 13, 14, 15]),
+                    "inkling_swa_prefill_bm5_split_cuda" => (18, &[13, 14, 15, 16, 17]),
+                    "inkling_global_attn_merge_cuda" => (6, &[5]),
                     "inkling_swa_prefill_bm5_cuda" | "inkling_swa_prefill_bm20_cuda" => {
                         (16, &[12, 13, 14, 15])
                     }

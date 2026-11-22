@@ -31,6 +31,12 @@ pub(crate) const KERNEL_NAMES: [&str; 9] = [
     "marlin_nvfp4_fast_m16_k64_n256_t128_s3",
     "marlin_nvfp4_fast_m16_k64_n128_t128_s3",
 ];
+pub(crate) const SWIGLU_KERNEL_NAMES: [&str; 4] = [
+    "marlin_nvfp4_fast_m8_k64_n128_t128_s3_swiglu",
+    "marlin_nvfp4_fast_m8_k64_n256_t128_s3_swiglu",
+    "marlin_nvfp4_fast_m16_k64_n256_t128_s3_swiglu",
+    "marlin_nvfp4_fast_m16_k64_n128_t128_s3_swiglu",
+];
 
 struct FastGemmConfig {
     spec: KernelSpec,
@@ -85,10 +91,16 @@ impl<'ctx> MarlinFastBackend<'ctx> {
                 ));
             }
         }
-        let names = if specs.len() == LEGACY_KERNEL_COUNT {
-            &KERNEL_NAMES[..LEGACY_KERNEL_COUNT]
-        } else {
-            &KERNEL_NAMES[..]
+        let all_names = [KERNEL_NAMES.as_slice(), SWIGLU_KERNEL_NAMES.as_slice()].concat();
+        let names = match specs.len() {
+            LEGACY_KERNEL_COUNT => &KERNEL_NAMES[..LEGACY_KERNEL_COUNT],
+            count if count == KERNEL_NAMES.len() => KERNEL_NAMES.as_slice(),
+            count if count == all_names.len() => all_names.as_slice(),
+            count => {
+                return Err(ExecutorError::Manifest(format!(
+                    "marlin_moe_fast kernel set has {count} entries; expected 7, 9, or 13"
+                )));
+            }
         };
         for &name in names {
             if !specs.contains_key(name) {
@@ -162,7 +174,24 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         prob_k: u32,
         top_k: u32,
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
-        self.select_impl(prob_m, prob_n, prob_k, top_k, None, 8)
+        self.select_with_swiglu(prob_m, prob_n, prob_k, top_k, false)
+    }
+
+    pub fn select_with_swiglu(
+        &self,
+        prob_m: u32,
+        prob_n: u32,
+        prob_k: u32,
+        top_k: u32,
+        fuse_swiglu: bool,
+    ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
+        self.select_impl(prob_m, prob_n, prob_k, top_k, None, 8, fuse_swiglu)
+    }
+
+    pub fn has_swiglu_kernels(&self) -> bool {
+        SWIGLU_KERNEL_NAMES
+            .iter()
+            .all(|name| self.functions.contains_key(*name))
     }
 
     pub fn has_m16_kernels(&self) -> bool {
@@ -188,6 +217,28 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         num_experts: u32,
         moe_block_size: u32,
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
+        self.select_for_experts_with_swiglu(
+            prob_m,
+            prob_n,
+            prob_k,
+            top_k,
+            num_experts,
+            moe_block_size,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_for_experts_with_swiglu(
+        &self,
+        prob_m: u32,
+        prob_n: u32,
+        prob_k: u32,
+        top_k: u32,
+        num_experts: u32,
+        moe_block_size: u32,
+        fuse_swiglu: bool,
+    ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
         if num_experts == 0 || prob_m == 0 || prob_n == 0 || prob_k == 0 || top_k == 0 {
             return Err(ExecutorError::Manifest(
                 "empty marlin_moe_fast launch shape".to_owned(),
@@ -200,9 +251,11 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             top_k,
             Some(num_experts),
             moe_block_size,
+            fuse_swiglu,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select_impl(
         &self,
         prob_m: u32,
@@ -211,6 +264,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         top_k: u32,
         num_experts: Option<u32>,
         moe_block_size: u32,
+        fuse_swiglu: bool,
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
         let mut best: Option<((bool, bool, bool, u32, u32, u32), MarlinLaunch<'_, 'ctx>)> = None;
         let est_active = prob_m
@@ -218,6 +272,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             .min(num_experts.unwrap_or(EXPERTS as u32));
         for config in &self.gemms {
             if config.spec.constexprs["MOE_BLOCK_SIZE"] != moe_block_size
+                || (config.spec.constexprs.get("FUSE_SWIGLU") == Some(&1)) != fuse_swiglu
                 || self
                     .forced_config
                     .as_ref()
@@ -264,7 +319,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         }
         best.map(|(_, launch)| launch).ok_or_else(|| {
             ExecutorError::Manifest(format!(
-                "no marlin_moe_fast config supports M={prob_m} N={prob_n} K={prob_k} MOE_BLOCK_SIZE={moe_block_size} (override {:?})", self.forced_config
+                "no marlin_moe_fast config supports M={prob_m} N={prob_n} K={prob_k} MOE_BLOCK_SIZE={moe_block_size} FUSE_SWIGLU={} (override {:?})", u32::from(fuse_swiglu), self.forced_config
             ))
         })
     }
@@ -353,6 +408,7 @@ pub(crate) fn kernel_cache_size(
 
 fn expected_config(name: &str) -> Option<(u32, u32, u32, u32, u32)> {
     // Returns (thread_k, thread_n, threads, stages, moe_block_size).
+    let name = name.strip_suffix("_swiglu").unwrap_or(name);
     match name {
         "marlin_nvfp4_fast_m8_k64_n128_t128_s3" => Some((64, 128, 128, 3, 8)),
         "marlin_nvfp4_fast_m8_k128_n128_t256_s3" => Some((128, 128, 256, 3, 8)),
@@ -376,7 +432,7 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
             spec.name
         )));
     };
-    let expected_constexprs: BTreeMap<String, u32> = [
+    let mut expected_constexprs: BTreeMap<String, u32> = [
         ("GROUP_BLOCKS", 1),
         ("MOE_BLOCK_SIZE", block_size),
         ("STAGES", expected_stages),
@@ -387,6 +443,11 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
     .collect();
+    if spec.name.ends_with("_swiglu") {
+        expected_constexprs.insert("FUSE_SWIGLU".to_owned(), 1);
+    } else if spec.constexprs.get("FUSE_SWIGLU") == Some(&0) {
+        expected_constexprs.insert("FUSE_SWIGLU".to_owned(), 0);
+    }
     if spec.constexprs != expected_constexprs || spec.num_warps * 32 != expected_threads {
         return Err(ExecutorError::Manifest(format!(
             "invalid marlin_moe_fast config for {}",
@@ -404,7 +465,10 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
 }
 
 fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
-    if spec.entry_symbol != spec.name || !KERNEL_NAMES.contains(&spec.name.as_str()) {
+    if spec.entry_symbol != spec.name
+        || !(KERNEL_NAMES.contains(&spec.name.as_str())
+            || SWIGLU_KERNEL_NAMES.contains(&spec.name.as_str()))
+    {
         return Err(ExecutorError::Manifest(format!(
             "unknown marlin_moe_fast kernel {}",
             spec.name
@@ -458,6 +522,14 @@ pub(crate) fn write_mock_pack(directory: &Path) {
 }
 
 #[cfg(test)]
+pub(crate) fn write_mock_swiglu_pack(directory: &Path) {
+    write_mock_pack_with_names(
+        directory,
+        &[KERNEL_NAMES.as_slice(), SWIGLU_KERNEL_NAMES.as_slice()].concat(),
+    );
+}
+
+#[cfg(test)]
 fn write_mock_pack_with_names(directory: &Path, names: &[&str]) {
     use std::fmt::Write as _;
 
@@ -507,12 +579,17 @@ fn write_mock_pack_with_names(directory: &Path, names: &[&str]) {
     for (idx, name) in names.iter().enumerate() {
         let (tk, tn, threads, stages, block_size) = expected_config(name).unwrap();
         let shared = kernel_cache_size(tk, tn, stages, block_size);
+        let fuse_constexpr = if name.ends_with("_swiglu") {
+            ", \"FUSE_SWIGLU\": 1"
+        } else {
+            ""
+        };
         if idx > 0 {
             json.push_str(",\n");
         }
         let _ = write!(
             json,
-            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{\"MOE_BLOCK_SIZE\": {block_size}, \"THREAD_K\": {tk}, \"THREAD_N\": {tn}, \"THREADS\": {threads}, \"STAGES\": {stages}, \"GROUP_BLOCKS\": 1}}, \"num_warps\": {}, \"num_stages\": {stages}, \"shared_memory_bytes\": {shared}, \"grid\": \"(1, 1, 1)\", \"cubin\": \"marlin_moe_fast.cubin\", \"sha256\": \"{digest}\"}}",
+            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{\"MOE_BLOCK_SIZE\": {block_size}, \"THREAD_K\": {tk}, \"THREAD_N\": {tn}, \"THREADS\": {threads}, \"STAGES\": {stages}, \"GROUP_BLOCKS\": 1{fuse_constexpr}}}, \"num_warps\": {}, \"num_stages\": {stages}, \"shared_memory_bytes\": {shared}, \"grid\": \"(1, 1, 1)\", \"cubin\": \"marlin_moe_fast.cubin\", \"sha256\": \"{digest}\"}}",
             threads / 32
         );
     }
@@ -640,6 +717,55 @@ mod tests {
         assert!(MarlinFastBackend::load(&ctx, &valid.0, Some(name)).is_err());
         write_mock_pack_with_names(&valid.0, &KERNEL_NAMES[..LEGACY_KERNEL_COUNT + 1]);
         assert!(MarlinFastBackend::load(&ctx, &valid.0, None).is_err());
+    }
+
+    #[test]
+    fn wave3_pack_keeps_fused_tiles_out_of_default_and_forced_selection() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let dir = TempDir::new("wave3");
+        write_mock_swiglu_pack(&dir.0);
+        let backend = MarlinFastBackend::load(&ctx, &dir.0, Some("auto")).unwrap();
+        assert!(backend.has_swiglu_kernels());
+        for m in 1..=256 {
+            let plain = backend.select(m, 2304, 2304, 8).unwrap();
+            let fused = backend.select_with_swiglu(m, 2304, 2304, 8, true).unwrap();
+            assert_eq!(plain.spec.name, KERNEL_NAMES[4]);
+            assert_eq!(fused.spec.name, SWIGLU_KERNEL_NAMES[1]);
+            for block in [8, 16] {
+                let plain = backend
+                    .select_for_experts(m, 2304, 2304, 8, 128, block)
+                    .unwrap();
+                let fused = backend
+                    .select_for_experts_with_swiglu(m, 2304, 2304, 8, 128, block, true)
+                    .unwrap();
+                assert!(!plain.spec.name.ends_with("_swiglu"));
+                let expected = match (block, m >= 192) {
+                    (8, _) => SWIGLU_KERNEL_NAMES[1],
+                    (16, false) => SWIGLU_KERNEL_NAMES[2],
+                    (16, true) => SWIGLU_KERNEL_NAMES[3],
+                    _ => unreachable!(),
+                };
+                assert_eq!(fused.spec.name, expected);
+            }
+        }
+        assert!(MarlinFastBackend::load(&ctx, &dir.0, Some(SWIGLU_KERNEL_NAMES[0])).is_err());
+        let manifest = dir.0.join("manifest.json");
+        let original = std::fs::read_to_string(&manifest).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&original).unwrap();
+        json["kernels"][0]["constexprs"]["FUSE_SWIGLU"] = 0.into();
+        std::fs::write(&manifest, json.to_string()).unwrap();
+        assert!(MarlinFastBackend::load(&ctx, &dir.0, None).is_ok());
+        json["kernels"][0]["constexprs"]["FUSE_SWIGLU"] = 1.into();
+        std::fs::write(&manifest, json.to_string()).unwrap();
+        assert!(MarlinFastBackend::load(&ctx, &dir.0, None).is_err());
+        json["kernels"][0]["constexprs"]["FUSE_SWIGLU"] = 0.into();
+        json["kernels"][KERNEL_NAMES.len()]["constexprs"]["FUSE_SWIGLU"] = 0.into();
+        std::fs::write(&manifest, json.to_string()).unwrap();
+        assert!(MarlinFastBackend::load(&ctx, &dir.0, None).is_err());
+        let unknown = original.replace(SWIGLU_KERNEL_NAMES[0], "unknown_swiglu");
+        std::fs::write(&manifest, unknown).unwrap();
+        assert!(MarlinFastBackend::load(&ctx, &dir.0, None).is_err());
     }
 
     #[test]

@@ -862,6 +862,76 @@ mod tests {
     }
 
     #[test]
+    fn inkling_wave3_flags_are_opt_in_and_reject_qwen_and_forced_swiglu() {
+        let parse = |flags: &[&str]| {
+            let mut args: Vec<_> = flags.iter().map(|s| (*s).to_owned()).collect();
+            args.extend(["--kernels", "kernels_root"].map(str::to_owned));
+            arguments_from(args.into_iter())
+        };
+        let base = ["--package", "inkling2_target.qep"];
+        let base_config = parse(&base).unwrap().unwrap().engine;
+        assert!(!base_config.inkling_moe_fused_swiglu);
+        assert!(!base_config.inkling_moe_fused_router);
+        assert!(!base_config.inkling_swa_splitk);
+
+        let flags = [
+            "--inkling-moe-fused-swiglu",
+            "--inkling-moe-fused-router",
+            "--inkling-swa-splitk",
+        ];
+        let valid = [
+            base.as_slice(),
+            &flags,
+            &[
+                "--marlin-moe-fast",
+                "--marlin-moe-fast-config",
+                "auto",
+                "--inkling-prefill-bm20",
+                "--inkling-verify-bm5",
+                "--dspark-package",
+                "draft.qep",
+                "--dspark-drafts",
+                "3",
+            ],
+        ]
+        .concat();
+        let enabled = parse(&valid).unwrap().unwrap().engine;
+        assert!(enabled.inkling_moe_fused_swiglu);
+        assert!(enabled.inkling_moe_fused_router);
+        assert!(enabled.inkling_swa_splitk);
+        for (args, expected) in [
+            (&[flags[0]][..], "requires --marlin-moe-fast"),
+            (
+                &[
+                    flags[0],
+                    "--marlin-moe-fast",
+                    "--marlin-moe-fast-config",
+                    "marlin_nvfp4_fast_m16_k64_n128_t128_s3",
+                ][..],
+                "requires --marlin-moe-fast-config auto",
+            ),
+        ] {
+            let error = parse(&[base.as_slice(), args].concat()).err().unwrap();
+            assert!(error.contains(expected), "{error}");
+        }
+        for flag in flags {
+            let error = parse(&[
+                "--rank0-package",
+                "rank0.qep",
+                "--rank1-package",
+                "rank1.qep",
+                "--moe-backend",
+                "marlin",
+                "--marlin-moe-fast",
+                flag,
+            ])
+            .err()
+            .unwrap();
+            assert!(error.contains("require an Inkling-2 package"), "{error}");
+        }
+    }
+
+    #[test]
     fn rejects_inactive_or_conflicting_inkling_flags() {
         for (flags, expected) in [
             ("--inkling-verify-bm5", "--inkling-verify-bm5 requires"),

@@ -107,12 +107,28 @@ pub(crate) const MXFP8_GEMM_NAMES: [&str; 3] = [
     "marlin_mxfp8_m8_k128_n64_t128",
 ];
 
-const INKLING_MOE_OPTIONAL: [&str; 5] = [
+const MXFP8_SWIGLU_NAMES: [&str; 4] = [
+    "marlin_mxfp8_m8_k64_n128_t128_swiglu",
+    "marlin_mxfp8_m8_k64_n256_t128_s3_swiglu",
+    "marlin_mxfp8_m16_k64_n256_t128_s3_swiglu",
+    "marlin_mxfp8_m16_k64_n128_t128_s3_swiglu",
+];
+
+pub(super) const FUSED_ROUTER_M8: &str = "router_sigmoid_top8_align8_e128_k8_cuda";
+pub(super) const FUSED_ROUTER_M16: &str = "router_sigmoid_top8_align16_e128_k8_cuda";
+
+const INKLING_MOE_OPTIONAL: [&str; 11] = [
     "marlin_moe_align16_e128_k8",
     "marlin_mxfp8_m8_k64_n256_t128_s3",
     "marlin_mxfp8_m8_k64_n128_t128_s3",
     "marlin_mxfp8_m16_k64_n256_t128_s3",
     "marlin_mxfp8_m16_k64_n128_t128_s3",
+    MXFP8_SWIGLU_NAMES[0],
+    MXFP8_SWIGLU_NAMES[1],
+    MXFP8_SWIGLU_NAMES[2],
+    MXFP8_SWIGLU_NAMES[3],
+    FUSED_ROUTER_M8,
+    FUSED_ROUTER_M16,
 ];
 
 fn is_mxfp8_gemm(name: &str) -> bool {
@@ -136,7 +152,10 @@ const INKLING_ATTN_REQUIRED: [&str; 4] = [
     "inkling_global_attn_merge_cuda",
 ];
 
-const INKLING_ATTN_OPTIONAL: [&str; 7] = [
+pub(super) const SWA_SPLIT: &str = "inkling_swa_attn_split_cuda";
+pub(super) const SWA_BM5_SPLIT: &str = "inkling_swa_prefill_bm5_split_cuda";
+
+const INKLING_ATTN_OPTIONAL: [&str; 9] = [
     "inkling_rel_logits_cuda",
     "inkling_swa_prefill_bm5_cuda",
     "inkling_global_prefill_bm5_cuda",
@@ -144,6 +163,8 @@ const INKLING_ATTN_OPTIONAL: [&str; 7] = [
     "dspark_bidir_block_attn_cuda",
     "inkling_swa_prefill_bm20_cuda",
     "inkling_global_prefill_bm20_cuda",
+    SWA_SPLIT,
+    SWA_BM5_SPLIT,
 ];
 
 const INKLING_OPS_REQUIRED: [&str; 13] = [
@@ -265,8 +286,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             is_mxfp8_gemm,
             max_shared as u32,
         )?;
-        let mut mxfp8_gemms =
-            Vec::with_capacity(MXFP8_GEMM_NAMES.len() + INKLING_MOE_OPTIONAL.len() - 1);
+        let mut mxfp8_gemms = Vec::new();
         for name in MXFP8_GEMM_NAMES.into_iter().chain(
             INKLING_MOE_OPTIONAL
                 .into_iter()
@@ -368,16 +388,41 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             && self.has_function("inkling_global_prefill_bm20_cuda")
     }
 
+    pub(crate) fn has_swa_splitk_attn(&self) -> bool {
+        [
+            "inkling_qkv_prep_cuda",
+            "inkling_swa_attn_cuda",
+            SWA_SPLIT,
+            SWA_BM5_SPLIT,
+        ]
+        .into_iter()
+        .all(|name| self.supports_swa_slot_stride(name))
+    }
+
+    pub(crate) fn has_moe_fused_swiglu(&self, marlin_m16: bool) -> bool {
+        self.nvfp4_fast
+            .as_ref()
+            .is_some_and(MarlinFastBackend::has_swiglu_kernels)
+            && MXFP8_SWIGLU_NAMES
+                .iter()
+                .filter(|name| marlin_m16 || name.starts_with("marlin_mxfp8_m8_"))
+                .all(|name| self.has_function(name))
+    }
+
+    pub(crate) fn has_moe_fused_router(&self, marlin_m16: bool) -> bool {
+        self.has_function(FUSED_ROUTER_M8) && (!marlin_m16 || self.has_function(FUSED_ROUTER_M16))
+    }
+
     pub(crate) fn has_m16_moe(&self) -> bool {
         self.has_function("marlin_moe_align16_e128_k8")
             && self
                 .nvfp4_fast
                 .as_ref()
                 .is_none_or(MarlinFastBackend::has_m16_kernels)
-            && self
-                .mxfp8_gemms
-                .iter()
-                .any(|config| config.spec.constexprs["MOE_BLOCK_SIZE"] == 16)
+            && self.mxfp8_gemms.iter().any(|config| {
+                config.spec.constexprs["MOE_BLOCK_SIZE"] == 16
+                    && config.spec.constexprs.get("FUSE_SWIGLU") != Some(&1)
+            })
     }
 
     pub(crate) fn forced_moe_block_size(&self) -> Option<u32> {
@@ -400,6 +445,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], shared_memory_bytes)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_nvfp4(
         &self,
         prob_m: u32,
@@ -409,14 +455,32 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         exact_cache_smem: bool,
         e128_select: bool,
         moe_block_size: u32,
+        fuse_swiglu: bool,
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
         if let Some(fast) = &self.nvfp4_fast {
             let moe_block_size = fast.forced_moe_block_size().unwrap_or(moe_block_size);
             return if e128_select || moe_block_size == 16 {
-                fast.select_for_experts(prob_m, prob_n, prob_k, top_k, 128, moe_block_size)
+                if fuse_swiglu {
+                    fast.select_for_experts_with_swiglu(
+                        prob_m,
+                        prob_n,
+                        prob_k,
+                        top_k,
+                        128,
+                        moe_block_size,
+                        true,
+                    )
+                } else {
+                    fast.select_for_experts(prob_m, prob_n, prob_k, top_k, 128, moe_block_size)
+                }
             } else {
-                fast.select(prob_m, prob_n, prob_k, top_k)
+                fast.select_with_swiglu(prob_m, prob_n, prob_k, top_k, fuse_swiglu)
             };
+        }
+        if fuse_swiglu {
+            return Err(ExecutorError::Manifest(
+                "NVFP4 fused SwiGLU requires --marlin-moe-fast".to_owned(),
+            ));
         }
         self.select_from(
             self.nvfp4_gemms.iter(),
@@ -428,6 +492,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_mxfp8(
         &self,
         prob_m: u32,
@@ -436,9 +501,11 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         top_k: u32,
         e128_select: bool,
         moe_block_size: u32,
+        fuse_swiglu: bool,
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
         let configs = self.mxfp8_gemms.iter().filter(|config| {
             config.spec.constexprs["MOE_BLOCK_SIZE"] == moe_block_size
+                && (config.spec.constexprs.get("FUSE_SWIGLU") == Some(&1)) == fuse_swiglu
                 && (e128_select
                     || moe_block_size == 16
                     || config.spec.constexprs["STAGES"] == MXFP8_STAGES)
@@ -556,6 +623,27 @@ pub fn global_attn_splits(tokens: usize, max_position: usize, sm_count: i32) -> 
     let base = tokens * ATTN_KV_HEADS;
     let min_tiles_per_split = if base < sm_count { 4 } else { 8 };
     let max_s = (tiles / min_tiles_per_split).clamp(1, GLOBAL_ATTN_MAX_SPLITS);
+    wave_balanced_splits(base, max_s, sm_count)
+}
+
+/// Exact Rust port of `tools/inkling_attn_cuda.py:swa_attn_splits`.
+pub fn swa_attn_splits(
+    tokens_or_groups: usize,
+    max_position: usize,
+    sliding_window: usize,
+    sm_count: i32,
+) -> u32 {
+    let attended = max_position.saturating_add(1).min(sliding_window.max(1));
+    let tiles = attended.div_ceil(ATTN_BN);
+    let base = tokens_or_groups.max(1).saturating_mul(ATTN_KV_HEADS);
+    let sm_count = sm_count.max(1) as usize;
+    if tiles <= 6 || base >= sm_count {
+        return 1;
+    }
+    wave_balanced_splits(base, (tiles / 4).min(16), sm_count)
+}
+
+fn wave_balanced_splits(base: usize, max_s: usize, sm_count: usize) -> u32 {
     if max_s == 1 {
         return 1;
     }
@@ -571,7 +659,7 @@ pub fn global_attn_splits(tokens: usize, max_position: usize, sm_count: i32) -> 
         if ctas * 100 >= slots * 94 {
             return s as u32;
         }
-        if ctas * best_den > best_num * slots {
+        if ctas as u128 * best_den as u128 > best_num as u128 * slots as u128 {
             best_s = s;
             best_num = ctas;
             best_den = slots;
@@ -748,7 +836,8 @@ fn validate_nvfp4_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), 
 }
 
 fn validate_mxfp8_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), ExecutorError> {
-    let (expected_k, expected_n, expected_threads, stages, block) = match spec.name.as_str() {
+    let name = spec.name.strip_suffix("_swiglu").unwrap_or(&spec.name);
+    let (expected_k, expected_n, expected_threads, stages, block) = match name {
         "marlin_mxfp8_m8_k128_n128_t256" => (128, 128, 256, 4, 8),
         "marlin_mxfp8_m8_k64_n128_t128" => (64, 128, 128, 4, 8),
         "marlin_mxfp8_m8_k128_n64_t128" => (128, 64, 128, 4, 8),
@@ -763,7 +852,7 @@ fn validate_mxfp8_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), 
             )));
         }
     };
-    let expected: BTreeMap<String, u32> = [
+    let mut expected: BTreeMap<String, u32> = [
         ("GROUP_BLOCKS", MXFP8_GROUP_BLOCKS),
         ("MOE_BLOCK_SIZE", block),
         ("STAGES", stages),
@@ -774,6 +863,11 @@ fn validate_mxfp8_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), 
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
     .collect();
+    if spec.name.ends_with("_swiglu") {
+        expected.insert("FUSE_SWIGLU".to_owned(), 1);
+    } else if spec.constexprs.get("FUSE_SWIGLU") == Some(&0) {
+        expected.insert("FUSE_SWIGLU".to_owned(), 0);
+    }
     if spec.constexprs != expected || spec.num_warps * 32 != expected_threads {
         return Err(ExecutorError::Manifest(format!(
             "invalid MXFP8 Marlin config for {}",
@@ -932,6 +1026,35 @@ fn validate_inkling_moe_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     ("tokens", "i32"),
                 ]
             }
+            FUSED_ROUTER_M8 | FUSED_ROUTER_M16 => {
+                let block = if spec.name == FUSED_ROUTER_M16 { 16 } else { 8 };
+                if spec.num_warps != 8
+                    || spec.shared_memory_bytes != 0
+                    || spec.constexprs.get("EXPERTS") != Some(&128)
+                    || spec.constexprs.get("TOPK") != Some(&8)
+                    || spec.constexprs.get("MAX_TOKENS") != Some(&16)
+                    || spec.constexprs.get("MOE_BLOCK_SIZE") != Some(&block)
+                {
+                    return Err(ExecutorError::Manifest(format!(
+                        "{} geometry mismatch",
+                        spec.name
+                    )));
+                }
+                &[
+                    ("logits", "*bf16"),
+                    ("bias", "*fp32"),
+                    ("topk_ids", "*i32"),
+                    ("topk_weights", "*fp32"),
+                    ("sorted_token_ids", "*i32"),
+                    ("expert_ids", "*i32"),
+                    ("total_tokens_post_pad", "*i32"),
+                    ("route_scale", "fp32"),
+                    ("logits_stride", "i32"),
+                    ("tokens", "i32"),
+                    ("max_num_tokens_padded", "i32"),
+                    ("max_num_m_blocks", "i32"),
+                ]
+            }
             "softcapped_swiglu_interleaved_cuda" => {
                 if spec.num_warps != 4 {
                     return Err(ExecutorError::Manifest(
@@ -1042,6 +1165,24 @@ fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ("num_splits", "i32"),
             ("scale", "fp32"),
         ],
+        SWA_SPLIT => &[
+            ("q_ptr", "*bf16"),
+            ("r_ptr", "*bf16"),
+            ("rel_proj_ptr", "*bf16"),
+            ("sink_logits_ptr", "*bf16"),
+            ("k_cache_ptr", "*bf16"),
+            ("v_cache_ptr", "*bf16"),
+            ("slot_ids_ptr", "*i32"),
+            ("positions_ptr", "*i32"),
+            ("partial_o_ptr", "*fp32"),
+            ("partial_m_ptr", "*fp32"),
+            ("partial_l_ptr", "*fp32"),
+            ("kv_cache_slot_stride", "i32"),
+            ("sliding_window_size", "i32"),
+            ("rel_extent", "i32"),
+            ("num_splits", "i32"),
+            ("scale", "fp32"),
+        ],
         "inkling_global_attn_merge_cuda" => &[
             ("partial_o_ptr", "*fp32"),
             ("partial_m_ptr", "*fp32"),
@@ -1083,6 +1224,26 @@ fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ("partial_m_ptr", "*fp32"),
             ("partial_l_ptr", "*fp32"),
             ("kv_cache_slot_stride", "i32"),
+            ("rel_extent", "i32"),
+            ("num_splits", "i32"),
+            ("scale", "fp32"),
+        ],
+        SWA_BM5_SPLIT => &[
+            ("q_ptr", "*bf16"),
+            ("r_ptr", "*bf16"),
+            ("rel_proj_ptr", "*bf16"),
+            ("sink_logits_ptr", "*bf16"),
+            ("k_cache_ptr", "*bf16"),
+            ("v_cache_ptr", "*bf16"),
+            ("slot_ids_ptr", "*i32"),
+            ("positions_ptr", "*i32"),
+            ("group_starts_ptr", "*i32"),
+            ("group_lens_ptr", "*i32"),
+            ("partial_o_ptr", "*fp32"),
+            ("partial_m_ptr", "*fp32"),
+            ("partial_l_ptr", "*fp32"),
+            ("kv_cache_slot_stride", "i32"),
+            ("sliding_window_size", "i32"),
             ("rel_extent", "i32"),
             ("num_splits", "i32"),
             ("scale", "fp32"),

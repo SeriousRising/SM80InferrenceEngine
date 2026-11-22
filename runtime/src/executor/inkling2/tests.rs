@@ -1995,6 +1995,102 @@ fn append_bm20_optional_attn(dirs: &Inkling2KernelDirs) {
     append_manifest_entries(dir, &entries);
 }
 
+fn append_wave3_moe(dirs: &Inkling2KernelDirs) {
+    append_wave2_moe(dirs);
+    super::super::marlin_fast::write_mock_swiglu_pack(dirs.marlin_moe_fast.as_ref().unwrap());
+    let dir = &dirs.inkling_moe_cuda;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+    let mut entries: Vec<_> = [
+        "marlin_mxfp8_m8_k64_n128_t128",
+        "marlin_mxfp8_m8_k64_n256_t128_s3",
+        "marlin_mxfp8_m16_k64_n256_t128_s3",
+        "marlin_mxfp8_m16_k64_n128_t128_s3",
+    ]
+    .into_iter()
+    .map(|name| {
+        let mut spec = manifest["kernels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|spec| spec["name"] == name)
+            .unwrap()
+            .clone();
+        let fused = format!("{name}_swiglu");
+        spec["name"] = fused.clone().into();
+        spec["entry_symbol"] = fused.into();
+        spec["constexprs"]["FUSE_SWIGLU"] = 1.into();
+        spec.to_string()
+    })
+    .collect();
+    let cubin = "inkling_moe.cubin";
+    let digest = sha256(&std::fs::read(dir.join(cubin)).unwrap()).hex();
+    for (name, block) in [(FUSED_ROUTER_M8, 8), (FUSED_ROUTER_M16, 16)] {
+        entries.push(kernel_json(
+            name,
+            cubin,
+            &digest,
+            &[
+                ("logits", "*bf16"),
+                ("bias", "*fp32"),
+                ("topk_ids", "*i32"),
+                ("topk_weights", "*fp32"),
+                ("sorted_token_ids", "*i32"),
+                ("expert_ids", "*i32"),
+                ("total_tokens_post_pad", "*i32"),
+                ("route_scale", "fp32"),
+                ("logits_stride", "i32"),
+                ("tokens", "i32"),
+                ("max_num_tokens_padded", "i32"),
+                ("max_num_m_blocks", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(1, 1, 1)",
+            &[
+                ("EXPERTS", 128),
+                ("TOPK", 8),
+                ("MAX_TOKENS", 16),
+                ("MOE_BLOCK_SIZE", block),
+            ],
+        ));
+    }
+    append_manifest_entries(dir, &entries);
+}
+
+fn append_wave3_attn(dirs: &Inkling2KernelDirs) {
+    append_bm5_optional_attn(dirs);
+    append_bm20_optional_attn(dirs);
+    let dir = &dirs.inkling_attn_cuda;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+    let entries: Vec<_> = [
+        ("inkling_global_attn_split_cuda", SWA_SPLIT, 12),
+        ("inkling_global_prefill_bm5_cuda", SWA_BM5_SPLIT, 14),
+    ]
+    .into_iter()
+    .map(|(source, name, window_arg)| {
+        let mut spec = manifest["kernels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|spec| spec["name"] == source)
+            .unwrap()
+            .clone();
+        spec["name"] = name.into();
+        spec["entry_symbol"] = name.into();
+        spec["constexprs"]["SWA_RING_USES_SLOT_STRIDE"] = 1.into();
+        spec["arguments"].as_array_mut().unwrap().insert(
+            window_arg,
+            serde_json::json!({"name": "sliding_window_size", "type": "i32"}),
+        );
+        spec.to_string()
+    })
+    .collect();
+    append_manifest_entries(dir, &entries);
+}
+
 #[test]
 fn vram_footprint_accounting_is_exact_and_validates_memory_limit() {
     let fp = Inkling2VramFootprint::estimate(16, 8192, 80, 74, true).unwrap();
@@ -4511,22 +4607,28 @@ fn wave2_packs_preserve_default_marlin_selection_and_opt_in_to_e128() {
         (32, 2304, 2304, 8),
         (256, 2304, 1152, 1),
     ] {
-        let a = baseline.select_mxfp8(m, n, k, top_k, false, 8).unwrap();
-        let b = wave2.select_mxfp8(m, n, k, top_k, false, 8).unwrap();
+        let a = baseline
+            .select_mxfp8(m, n, k, top_k, false, 8, false)
+            .unwrap();
+        let b = wave2.select_mxfp8(m, n, k, top_k, false, 8, false).unwrap();
         assert_eq!(
             (&a.spec.name, a.grid, a.shared_memory),
             (&b.spec.name, b.grid, b.shared_memory)
         );
         let a = baseline
-            .select_nvfp4(m, n, k, top_k, false, false, 8)
+            .select_nvfp4(m, n, k, top_k, false, false, 8, false)
             .unwrap();
-        let b = wave2.select_nvfp4(m, n, k, top_k, false, false, 8).unwrap();
+        let b = wave2
+            .select_nvfp4(m, n, k, top_k, false, false, 8, false)
+            .unwrap();
         assert_eq!(
             (&a.spec.name, a.grid, a.shared_memory),
             (&b.spec.name, b.grid, b.shared_memory)
         );
         for block in [8, 16] {
-            let selected = wave2.select_mxfp8(m, n, k, top_k, true, block).unwrap();
+            let selected = wave2
+                .select_mxfp8(m, n, k, top_k, true, block, false)
+                .unwrap();
             assert_eq!(
                 selected.spec.name,
                 format!("marlin_mxfp8_m{block}_k64_n256_t128_s3")
@@ -4783,5 +4885,456 @@ fn wave2_dispatches_fast_ops_grouped_attention_and_m16_at_the_requested_shapes()
         !mock::launches()
             .iter()
             .any(|l| l.name == "sconv4_commit_cuda")
+    );
+}
+
+#[test]
+fn inkling2_wave3_selects_fused_w13_tiles_without_changing_unfused_selection() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave3-selection");
+    let dirs = write_mock_kernel_packs(&dir.0, true);
+    let baseline = Inkling2Kernels::load(&ctx, &dirs).unwrap();
+    append_wave3_moe(&dirs);
+    let wave3 = Inkling2Kernels::load(&ctx, &dirs).unwrap();
+    assert!(wave3.has_moe_fused_swiglu(false));
+    assert!(wave3.has_moe_fused_swiglu(true));
+    for m in 1..=256 {
+        for block in [8, 16] {
+            for e128 in [false, true] {
+                for fused in [false, true] {
+                    for selected in [
+                        wave3.select_nvfp4(m, 2304, 2304, 8, false, e128, block, fused),
+                        wave3.select_mxfp8(m, 2304, 2304, 8, e128, block, fused),
+                    ] {
+                        let selected = selected.unwrap();
+                        assert_eq!(selected.spec.name.ends_with("_swiglu"), fused);
+                        assert_eq!(selected.spec.constexprs["MOE_BLOCK_SIZE"], block);
+                        assert!(selected.grid > 0);
+                    }
+                }
+            }
+        }
+        let before = baseline
+            .select_mxfp8(m, 2304, 1152, 1, false, 8, false)
+            .unwrap();
+        let after = wave3
+            .select_mxfp8(m, 2304, 1152, 1, false, 8, false)
+            .unwrap();
+        assert_eq!(
+            (&before.spec.name, before.grid, before.shared_memory),
+            (&after.spec.name, after.grid, after.shared_memory)
+        );
+    }
+}
+
+#[test]
+fn inkling2_wave3_moe_fusions_dispatch_only_on_eligible_gemms_and_rows() {
+    use crate::cuda::ffi::mock::LaunchRecord;
+
+    let ctx = mock_context();
+    let dir = TempDir::new("wave3-moe");
+    let mut dirs = write_mock_kernel_packs(&dir.0, true);
+    append_wave3_moe(&dirs);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let opts = mock_options(&dir.0);
+    let step = |exec: &mut Inkling2Executor<'_>, req, m| {
+        mock::clear_launches();
+        exec.step(&[Inkling2StepRequest {
+            request: req,
+            token_ids: vec![1; m],
+        }])
+        .unwrap();
+        mock::launches()
+    };
+    let count =
+        |launches: &[LaunchRecord], name: &str| launches.iter().filter(|l| l.name == name).count();
+
+    let mut baseline = Inkling2Executor::load(&ctx, &pkg, &dirs, opts.clone()).unwrap();
+    let req = baseline.admit().unwrap();
+    assert!(baseline.scratch.moe_swiglu_caps_f32.is_none());
+    let baseline_16 = step(&mut baseline, req, 16);
+    let baseline_32 = step(&mut baseline, req, 32);
+    let baseline_vram = baseline.vram_footprint();
+    drop(baseline);
+
+    let mut swiglu = Inkling2Executor::load(
+        &ctx,
+        &pkg,
+        &dirs,
+        Inkling2ExecutorOptions {
+            moe_fused_swiglu: true,
+            ..opts.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        swiglu.vram_footprint().scratch_bytes,
+        baseline_vram.scratch_bytes + 8
+    );
+    assert_eq!(
+        swiglu.vram_footprint().total_bytes,
+        baseline_vram.total_bytes + 8
+    );
+    let caps = swiglu.scratch.moe_swiglu_caps_f32.as_ref().unwrap();
+    assert_eq!(caps.len(), 2);
+    let caps_ptr = caps.raw_address();
+    assert!(
+        mock::uploads()
+            .iter()
+            .any(|upload| upload.destination == caps_ptr && upload.bytes == 8)
+    );
+    let act_ptr = swiglu.scratch.moe_act_bf16.raw_address();
+    let dummy_ptr = swiglu.scratch.dummy_f32.raw_address();
+    let req = swiglu.admit().unwrap();
+    let launches = step(&mut swiglu, req, 16);
+    assert_eq!(baseline_16.len() - launches.len(), NUM_VISITS);
+    assert_eq!(count(&launches, "softcapped_swiglu_interleaved_cuda"), 0);
+    let gemms: Vec<_> = launches
+        .iter()
+        .filter(|l| {
+            l.name.starts_with("marlin_nvfp4_fast_") || l.name.starts_with("marlin_mxfp8_m")
+        })
+        .collect();
+    assert_eq!(gemms.len(), 2 * NUM_VISITS);
+    assert!(
+        gemms
+            .iter()
+            .any(|l| l.name.starts_with("marlin_nvfp4_fast_"))
+    );
+    assert!(gemms.iter().any(|l| l.name.starts_with("marlin_mxfp8_m")));
+    for visit in gemms.chunks_exact(2) {
+        let [w13, w2] = visit else { unreachable!() };
+        assert!(w13.name.ends_with("_swiglu"));
+        assert_eq!(w13.arguments[2], act_ptr);
+        assert_eq!(w13.arguments[5], caps_ptr);
+        assert_eq!(w13.arguments[13..18], [8, 0, 16, 2304, 2304]);
+        assert!(!w2.name.ends_with("_swiglu"));
+        assert_eq!(w2.arguments[0], act_ptr);
+        assert_eq!(w2.arguments[5], dummy_ptr);
+        assert_eq!(w2.arguments[13..18], [1, 0, 128, 2304, 1152]);
+    }
+    drop(swiglu);
+
+    for (forced, fused, align) in [
+        (None, FUSED_ROUTER_M8, "marlin_moe_align8_e128_k8"),
+        (
+            Some("marlin_nvfp4_fast_m16_k64_n128_t128_s3"),
+            FUSED_ROUTER_M16,
+            "marlin_moe_align16_e128_k8",
+        ),
+    ] {
+        dirs.marlin_moe_fast_config = forced.map(str::to_owned);
+        let mut router = Inkling2Executor::load(
+            &ctx,
+            &pkg,
+            &dirs,
+            Inkling2ExecutorOptions {
+                moe_fused_router: true,
+                ..opts.clone()
+            },
+        )
+        .unwrap();
+        let req = router.admit().unwrap();
+        let launches = step(&mut router, req, 16);
+        assert_eq!(baseline_16.len() - launches.len(), NUM_VISITS);
+        assert_eq!(count(&launches, align), 0);
+        assert_eq!(count(&launches, "router_sigmoid_top8_bf16_cuda"), 0);
+        let fused_launches: Vec<_> = launches.iter().filter(|l| l.name == fused).collect();
+        assert_eq!(fused_launches.len(), NUM_VISITS);
+        for launch in fused_launches {
+            assert_eq!(launch.grid, [1, 1, 1]);
+            assert_eq!(launch.block, [256, 1, 1]);
+            assert_eq!(launch.shared_memory_bytes, 0);
+            assert_eq!(
+                launch.arguments[0],
+                router.scratch.router_logits_bf16.raw_address()
+            );
+            assert_eq!(
+                launch.arguments[2..7],
+                [
+                    router.scratch.topk_ids.raw_address(),
+                    router.scratch.topk_weights.raw_address(),
+                    router.scratch.sorted_token_ids.raw_address(),
+                    router.scratch.expert_ids.raw_address(),
+                    router.scratch.total_tokens_post_pad.raw_address(),
+                ]
+            );
+            assert_eq!(
+                launch.arguments[7..12],
+                [
+                    ROUTE_SCALE.to_bits() as u64,
+                    NUM_EXPERTS as u64,
+                    16,
+                    router.scratch.sorted_token_ids.len() as u64,
+                    router.scratch.expert_ids.len() as u64,
+                ]
+            );
+        }
+        let launches = step(&mut router, req, 32);
+        assert_eq!(launches.len(), baseline_32.len());
+        assert_eq!(count(&launches, fused), 0);
+        assert_eq!(count(&launches, align), NUM_VISITS);
+        assert_eq!(
+            count(&launches, "router_sigmoid_top8_bf16_cuda"),
+            NUM_VISITS
+        );
+    }
+}
+
+#[test]
+fn inkling2_wave3_swa_splitk_dispatch_and_graph_buckets() {
+    use crate::cuda::ffi::mock::LaunchRecord;
+
+    assert_eq!(swa_attn_splits(1, 191, 1024, 74), 1);
+    assert_eq!(swa_attn_splits(1, 223, 1024, 74), 1);
+    assert_eq!(swa_attn_splits(1, 224, 1024, 74), 2);
+    assert_eq!(swa_attn_splits(10, 1023, 1024, 74), 1);
+    assert_eq!(swa_attn_splits(1, 2048, 1024, 74), 8);
+    assert_eq!(swa_attn_splits(1, 2048, 192, 74), 1);
+    assert_eq!(swa_attn_splits(120_795_955, 2047, 2048, i32::MAX), 11);
+    let ctx = mock_context();
+    let dir = TempDir::new("wave3-swa");
+    let dirs = write_mock_kernel_packs(&dir.0, false);
+    append_wave3_attn(&dirs);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let options = Inkling2ExecutorOptions {
+        max_slots: 10,
+        prefill_bm20_attn: true,
+        verify_bm5_attn: true,
+        cuda_graph: true,
+        full_graph_buckets: true,
+        ..mock_options(&dir.0)
+    };
+    let mut baseline = Inkling2Executor::load(&ctx, &pkg, &dirs, options.clone()).unwrap();
+    let mut exec = Inkling2Executor::load(
+        &ctx,
+        &pkg,
+        &dirs,
+        Inkling2ExecutorOptions {
+            swa_splitk_attn: true,
+            ..options.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        exec.swa_ring_stride,
+        SLIDING_WINDOW + options.max_step_tokens
+    );
+    assert_eq!(
+        exec.vram_footprint().total_bytes,
+        baseline.vram_footprint().total_bytes
+    );
+    let base_reqs: Vec<_> = (0..10).map(|_| baseline.admit().unwrap()).collect();
+    let reqs: Vec<_> = (0..10).map(|_| exec.admit().unwrap()).collect();
+    let step =
+        |exec: &mut Inkling2Executor<'_>, requests: &[Inkling2Request], pos: i64, rows, verify| {
+            let batch: Vec<_> = requests
+                .iter()
+                .map(|&request| {
+                    exec.slots[usize::from(request.slot)].committed_pos = pos - 1;
+                    Inkling2StepRequest {
+                        request,
+                        token_ids: vec![1; rows],
+                    }
+                })
+                .collect();
+            mock::clear_launches();
+            if verify {
+                exec.step_verify(&batch).unwrap();
+            } else {
+                exec.step(&batch).unwrap();
+            }
+            mock::launches()
+        };
+    let count =
+        |launches: &[LaunchRecord], name: &str| launches.iter().filter(|l| l.name == name).count();
+    for (batch, rows, pos, verify, groups, swas, expected) in [
+        (1, 1, 191, false, 0, 1, "inkling_swa_attn_cuda"),
+        (1, 1, 1024, false, 0, 8, SWA_SPLIT),
+        (10, 1, 1024, false, 0, 1, "inkling_swa_attn_cuda"),
+        (1, 32, 1024, false, 2, 1, "inkling_swa_prefill_bm20_cuda"),
+        (1, 8, 1024, true, 2, 8, SWA_BM5_SPLIT),
+    ] {
+        let control = step(&mut baseline, &base_reqs[..batch], pos, rows, verify);
+        let actual = step(&mut exec, &reqs[..batch], pos, rows, verify);
+        assert_eq!(count(&actual, expected), NUM_SWA_VISITS);
+        let splits = swas > 1;
+        let added_launches = if splits { NUM_SWA_VISITS } else { 0 };
+        assert_eq!(actual.len(), control.len() + added_launches);
+        assert_eq!(
+            count(&actual, "inkling_global_attn_merge_cuda"),
+            NUM_GLOBAL_VISITS + added_launches
+        );
+        if splits {
+            for pair in actual.windows(2).filter(|pair| pair[0].name == expected) {
+                let partial_offset = if groups == 0 { 8 } else { 10 };
+                assert_eq!(
+                    pair[0].grid,
+                    [if groups == 0 { rows as u32 } else { groups }, swas, 8]
+                );
+                assert_eq!(pair[0].shared_memory_bytes, 0);
+                assert_eq!(
+                    pair[0].arguments[partial_offset + 3..partial_offset + 7],
+                    [
+                        exec.swa_ring_stride as u64,
+                        SLIDING_WINDOW as u64,
+                        REL_EXTENT as u64,
+                        swas as u64
+                    ]
+                );
+                assert_eq!(pair[1].name, "inkling_global_attn_merge_cuda");
+                assert_eq!(pair[1].grid, [rows as u32, 6, 1]);
+                assert_eq!(pair[1].shared_memory_bytes, 0);
+                assert_eq!(
+                    pair[1].arguments[0..3],
+                    pair[0].arguments[partial_offset..partial_offset + 3]
+                );
+                assert_eq!(
+                    pair[1].arguments[4],
+                    exec.scratch.attn_out_bf16.raw_address()
+                );
+                assert_eq!(pair[1].arguments[5], swas as u64);
+            }
+        }
+        assert!(exec.graphs.keys().any(|k| k.m == batch * rows
+            && k.batch_seqs == batch
+            && k.num_groups == groups as usize
+            && k.record_window == verify
+            && k.swa_splits == swas));
+    }
+    assert_eq!(exec.graph_bucket_count(), 5);
+    let split_decode = *exec
+        .graphs
+        .keys()
+        .find(|key| key.m == 1 && key.swa_splits == 8)
+        .unwrap();
+    assert!(!exec.graphs.contains_key(&GraphBucketKey {
+        swa_splits: 1,
+        ..split_decode
+    }));
+    exec.commit(&[(reqs[0], 0)]).unwrap();
+    let replay = step(&mut exec, &reqs[..1], 1025, 1, false);
+    assert!(replay.is_empty());
+    assert_eq!(exec.graph_bucket_count(), 5);
+}
+
+#[test]
+fn inkling2_wave3_rejects_stale_packs_and_forced_swiglu_config_before_allocating() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave3-stale");
+    let mut dirs = write_mock_kernel_packs(&dir.0, true);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let opts = mock_options(&dir.0);
+    let swiglu = Inkling2ExecutorOptions {
+        moe_fused_swiglu: true,
+        ..opts.clone()
+    };
+    let check = |dirs: &Inkling2KernelDirs, options, expected: &str| {
+        assert!(
+            matches!(
+                Inkling2Executor::load(&ctx, &pkg, dirs, options),
+                Err(ExecutorError::Manifest(msg)) if msg.contains(expected)
+            ),
+            "{expected}"
+        );
+    };
+    check(&dirs, swiglu.clone(), "Wave 3 marlin_moe_fast");
+    check(
+        &dirs,
+        Inkling2ExecutorOptions {
+            moe_fused_router: true,
+            ..opts.clone()
+        },
+        "fused router kernels",
+    );
+    check(
+        &dirs,
+        Inkling2ExecutorOptions {
+            swa_splitk_attn: true,
+            ..opts
+        },
+        "split SWA kernels",
+    );
+
+    let mut no_fast = dirs.clone();
+    no_fast.marlin_moe_fast = None;
+    check(&no_fast, swiglu.clone(), "requires --marlin-moe-fast");
+    dirs.marlin_moe_fast_config = Some("marlin_nvfp4_fast_m8_k64_n128_t128_s3".to_owned());
+    check(&dirs, swiglu, "requires --marlin-moe-fast-config auto");
+}
+
+#[test]
+fn inkling2_wave3_manifest_checks_optional_abis_shared_memory_and_stride() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave3-manifest");
+    let dirs = write_mock_kernel_packs(&dir.0, true);
+    append_wave3_moe(&dirs);
+    append_wave3_attn(&dirs);
+    for (pack, names) in [
+        (&dirs.inkling_moe_cuda, [FUSED_ROUTER_M8, FUSED_ROUTER_M16]),
+        (&dirs.inkling_attn_cuda, [SWA_SPLIT, SWA_BM5_SPLIT]),
+    ] {
+        let path = pack.join("manifest.json");
+        let original = std::fs::read_to_string(&path).unwrap();
+        for name in names {
+            let mut manifest: serde_json::Value = serde_json::from_str(&original).unwrap();
+            let spec = manifest["kernels"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|spec| spec["name"] == name)
+                .unwrap();
+            let valid = spec.clone();
+            spec["arguments"].as_array_mut().unwrap().pop();
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            assert!(matches!(
+                Inkling2Kernels::load(&ctx, &dirs),
+                Err(ExecutorError::KernelArgumentMismatch(kernel)) if kernel == name
+            ));
+
+            let spec = manifest["kernels"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|spec| spec["name"] == name)
+                .unwrap();
+            *spec = valid;
+            spec["shared_memory_bytes"] = 4.into();
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            assert!(matches!(
+                Inkling2Kernels::load(&ctx, &dirs),
+                Err(ExecutorError::Manifest(message)) if message.contains(name)
+            ));
+        }
+        std::fs::write(&path, original).unwrap();
+    }
+
+    let path = dirs.inkling_attn_cuda.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let spec = manifest["kernels"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|spec| spec["name"] == SWA_BM5_SPLIT)
+        .unwrap();
+    spec["constexprs"]["SWA_RING_USES_SLOT_STRIDE"] = 0.into();
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    assert!(
+        !Inkling2Kernels::load(&ctx, &dirs)
+            .unwrap()
+            .has_swa_splitk_attn()
     );
 }

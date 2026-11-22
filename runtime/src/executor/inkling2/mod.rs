@@ -39,8 +39,11 @@ use crate::host_tensors::{
 
 use super::{DEVICE_RESERVE_BYTES, DeviceFootprint, ExecutorError};
 
-pub use kernels::{Inkling2KernelDirs, global_attn_splits};
-use kernels::{Inkling2Kernels, REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES};
+use kernels::{
+    FUSED_ROUTER_M8, FUSED_ROUTER_M16, Inkling2Kernels, REPACK_MXFP8_SHARED_BYTES,
+    REPACK_NVFP4_SHARED_BYTES, SWA_BM5_SPLIT, SWA_SPLIT,
+};
+pub use kernels::{Inkling2KernelDirs, global_attn_splits, swa_attn_splits};
 
 // ---------------------------------------------------------------------------
 // Fixed Inkling-2-Mini architecture geometry
@@ -194,6 +197,9 @@ pub struct Inkling2ExecutorOptions {
     pub verify_bm5_attn: bool,
     pub marlin_e128_select: bool,
     pub marlin_m16_moe: bool,
+    pub moe_fused_swiglu: bool,
+    pub moe_fused_router: bool,
+    pub swa_splitk_attn: bool,
     pub cublaslt_autotune_startup: bool,
     pub cublaslt_tuning: Option<CublasLtTuning>,
     pub capture_dspark_taps: bool,
@@ -229,6 +235,9 @@ impl Default for Inkling2ExecutorOptions {
             verify_bm5_attn: false,
             marlin_e128_select: false,
             marlin_m16_moe: false,
+            moe_fused_swiglu: false,
+            moe_fused_router: false,
+            swa_splitk_attn: false,
             cublaslt_autotune_startup: false,
             cublaslt_tuning: None,
             capture_dspark_taps: true,
@@ -838,6 +847,7 @@ struct StepScratch<'ctx> {
     expert_ids: DeviceBuffer<'ctx, i32>,
     total_tokens_post_pad: DeviceBuffer<'ctx, i32>,
     moe_gate_up_bf16: DeviceBuffer<'ctx, u16>,
+    moe_swiglu_caps_f32: Option<DeviceBuffer<'ctx, f32>>,
     moe_act_bf16: DeviceBuffer<'ctx, u16>,
     moe_partial_bf16: DeviceBuffer<'ctx, u16>,
     moe_reduced_bf16: DeviceBuffer<'ctx, u16>,
@@ -911,6 +921,7 @@ struct GraphBucketKey {
     batch_seqs: usize,
     record_window: bool,
     global_splits: u32,
+    swa_splits: u32,
     last_row_only: bool,
     group_width: u8,
     num_groups: usize,
@@ -953,6 +964,22 @@ impl<'ctx> Inkling2Executor<'ctx> {
         options.validate()?;
         let max_verify_len = validate_package_shape(package, &options)?;
 
+        if options.moe_fused_swiglu {
+            if kernel_dirs.marlin_moe_fast.is_none() {
+                return Err(ExecutorError::Manifest(
+                    "--inkling-moe-fused-swiglu requires --marlin-moe-fast".to_owned(),
+                ));
+            }
+            if kernel_dirs
+                .marlin_moe_fast_config
+                .as_deref()
+                .is_some_and(|name| name != "auto")
+            {
+                return Err(ExecutorError::Manifest(
+                    "--inkling-moe-fused-swiglu requires --marlin-moe-fast-config auto".to_owned(),
+                ));
+            }
+        }
         let kernels = Inkling2Kernels::load(ctx, kernel_dirs)?;
         let forced_moe_block_size = kernels.forced_moe_block_size();
         if options.marlin_m16_moe && forced_moe_block_size == Some(8) {
@@ -993,6 +1020,24 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 "--inkling-moe-m16 or a forced M16 Marlin tile",
                 "--marlin-moe-fast and Wave 2 align16, NVFP4 and MXFP8 kernels",
             ),
+            (
+                options.moe_fused_swiglu,
+                kernels.has_moe_fused_swiglu(m16_capacity),
+                "--inkling-moe-fused-swiglu",
+                "Wave 3 marlin_moe_fast and inkling_moe_cuda SwiGLU kernels",
+            ),
+            (
+                options.moe_fused_router,
+                kernels.has_moe_fused_router(m16_capacity),
+                "--inkling-moe-fused-router",
+                "Wave 3 inkling_moe_cuda fused router kernels for the enabled tile sizes",
+            ),
+            (
+                options.swa_splitk_attn,
+                kernels.has_swa_splitk_attn(),
+                "--inkling-swa-splitk",
+                "both Wave 3 split SWA kernels and SWA ring stride support",
+            ),
         ] {
             if requested && !available {
                 return Err(ExecutorError::Manifest(format!(
@@ -1024,12 +1069,13 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 }
             }
         }
-        let swa_ring_stride = if options.max_step_tokens > 1 && base_swa_stride_ok {
-            // QKV scatters the entire step before the earliest query reads its window.
-            SLIDING_WINDOW + options.max_step_tokens
-        } else {
-            SLIDING_WINDOW
-        };
+        let swa_ring_stride =
+            if (options.max_step_tokens > 1 || options.swa_splitk_attn) && base_swa_stride_ok {
+                // QKV scatters the entire step before the earliest query reads its window.
+                SLIDING_WINDOW + options.max_step_tokens
+            } else {
+                SLIDING_WINDOW
+            };
         let sms = kernels.sms();
 
         let mut footprint = Inkling2VramFootprint::estimate(
@@ -1058,6 +1104,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 + align_blocks_capacity(m, true)
                 - max_m_blocks_for(m))
                 * size_of::<i32>();
+        }
+        if options.moe_fused_swiglu {
+            extra_scratch += 2 * size_of::<f32>();
         }
         let extra_swa_kv = NUM_SWA_VISITS
             * 2
@@ -1983,10 +2032,16 @@ impl<'ctx> Inkling2Executor<'ctx> {
             )?;
         }
 
-        let global_splits = if use_grouped_attn {
-            global_attn_splits(num_groups, max_pos, self.kernels.sms())
+        let attn_rows = if use_grouped_attn {
+            num_groups
         } else {
-            global_attn_splits(total_tokens, max_pos, self.kernels.sms())
+            total_tokens
+        };
+        let global_splits = global_attn_splits(attn_rows, max_pos, self.kernels.sms());
+        let swa_splits = if self.options.swa_splitk_attn && group_width != 20 {
+            swa_attn_splits(attn_rows, max_pos, SLIDING_WINDOW, self.kernels.sms())
+        } else {
+            1
         };
         let prefill_last_rows = prefill_last_row.then_some(last_rows.as_slice());
 
@@ -1995,6 +2050,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             batch_seqs: b,
             record_window: verify,
             global_splits,
+            swa_splits,
             last_row_only: prefill_last_row,
             group_width,
             num_groups,
@@ -2026,15 +2082,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 }
                 self.preplan_blas_for_step(total_tokens, unembed_m)?;
                 self.stream.begin_capture(CaptureMode::ThreadLocal)?;
-                let capture_result = self.enqueue_forward_48_visits(
-                    total_tokens,
-                    b,
-                    verify,
-                    global_splits,
-                    prefill_last_rows,
-                    group_width,
-                    num_groups,
-                );
+                let capture_result = self.enqueue_forward_48_visits(bucket_key, prefill_last_rows);
                 let graph = match self.stream.end_capture() {
                     Ok(graph) => graph,
                     Err(end_err) => {
@@ -2049,26 +2097,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 self.graphs.insert(bucket_key, exec);
                 self.graph_order.push_back(bucket_key);
             } else {
-                self.enqueue_forward_48_visits(
-                    total_tokens,
-                    b,
-                    verify,
-                    global_splits,
-                    prefill_last_rows,
-                    group_width,
-                    num_groups,
-                )?;
+                self.enqueue_forward_48_visits(bucket_key, prefill_last_rows)?;
             }
         } else {
-            self.enqueue_forward_48_visits(
-                total_tokens,
-                b,
-                verify,
-                global_splits,
-                prefill_last_rows,
-                group_width,
-                num_groups,
-            )?;
+            self.enqueue_forward_48_visits(bucket_key, prefill_last_rows)?;
         }
 
         // Download top-64 logits, ids, and argmax in one synchronized fence.
@@ -2229,14 +2261,19 @@ impl<'ctx> Inkling2Executor<'ctx> {
     /// 100% CUDA-graph capturable (no host sync, no dynamic allocations).
     fn enqueue_forward_48_visits(
         &self,
-        m: usize,
-        b: usize,
-        record_window: bool,
-        global_splits: u32,
+        bucket: GraphBucketKey,
         prefill_last_rows: Option<&[usize]>,
-        group_width: u8,
-        num_groups: usize,
     ) -> Result<(), ExecutorError> {
+        let GraphBucketKey {
+            m,
+            batch_seqs: b,
+            record_window,
+            global_splits,
+            swa_splits,
+            group_width,
+            num_groups,
+            ..
+        } = bucket;
         let m_i32 = m as i32;
         let m_u32 = m as u32;
         let h_i32 = HIDDEN_SIZE as i32;
@@ -2258,6 +2295,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
             "marlin_moe_align16_e128_k8"
         } else {
             "marlin_moe_align8_e128_k8"
+        };
+        let fused_router_kernel = if moe_block_size == 16 {
+            FUSED_ROUTER_M16
+        } else {
+            FUSED_ROUTER_M8
         };
 
         // 0. Embed RMSNorm (BF16 -> BF16 -> FP32 into `x_f32`).
@@ -2803,7 +2845,70 @@ impl<'ctx> Inkling2Executor<'ctx> {
                             1_i32.into(),
                         ],
                     )?;
-                    if num_groups > 0 {
+                    if swa_splits > 1 {
+                        if num_groups > 0 {
+                            self.stream.launch(
+                                self.kernels.function(SWA_BM5_SPLIT),
+                                self.kernels.config(
+                                    SWA_BM5_SPLIT,
+                                    [num_groups as u32, swa_splits, 8],
+                                    0,
+                                ),
+                                &[
+                                    self.scratch.q_ready_bf16.as_arg(),
+                                    self.scratch.r_ready_bf16.as_arg(),
+                                    layer.rel_proj.as_arg(),
+                                    sink_arg,
+                                    kv.k.as_arg(),
+                                    kv.v.as_arg(),
+                                    self.scratch.slot_ids_dev.as_arg(),
+                                    self.scratch.positions_dev.as_arg(),
+                                    self.scratch
+                                        .group_starts_dev
+                                        .as_ref()
+                                        .expect("group_starts_dev")
+                                        .as_arg(),
+                                    self.scratch
+                                        .group_lens_dev
+                                        .as_ref()
+                                        .expect("group_lens_dev")
+                                        .as_arg(),
+                                    self.scratch.global_partial_o.as_arg(),
+                                    self.scratch.global_partial_m.as_arg(),
+                                    self.scratch.global_partial_l.as_arg(),
+                                    (self.swa_ring_stride as i32).into(),
+                                    (SLIDING_WINDOW as i32).into(),
+                                    (REL_EXTENT as i32).into(),
+                                    (swa_splits as i32).into(),
+                                    attn_scale.into(),
+                                ],
+                            )?;
+                        } else {
+                            self.stream.launch(
+                                self.kernels.function(SWA_SPLIT),
+                                self.kernels.config(SWA_SPLIT, [m_u32, swa_splits, 8], 0),
+                                &[
+                                    self.scratch.q_ready_bf16.as_arg(),
+                                    self.scratch.r_ready_bf16.as_arg(),
+                                    layer.rel_proj.as_arg(),
+                                    sink_arg,
+                                    kv.k.as_arg(),
+                                    kv.v.as_arg(),
+                                    self.scratch.slot_ids_dev.as_arg(),
+                                    self.scratch.positions_dev.as_arg(),
+                                    self.scratch.global_partial_o.as_arg(),
+                                    self.scratch.global_partial_m.as_arg(),
+                                    self.scratch.global_partial_l.as_arg(),
+                                    (self.swa_ring_stride as i32).into(),
+                                    (SLIDING_WINDOW as i32).into(),
+                                    (REL_EXTENT as i32).into(),
+                                    (swa_splits as i32).into(),
+                                    attn_scale.into(),
+                                ],
+                            )?;
+                        }
+                        self.merge_attn_partials(m_u32, swa_splits, gate_arg)?;
+                    } else if num_groups > 0 {
                         let kernel = if group_width == 20 {
                             "inkling_swa_prefill_bm20_cuda"
                         } else {
@@ -2959,19 +3064,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                             ],
                         )?;
                     }
-                    self.stream.launch(
-                        self.kernels.function("inkling_global_attn_merge_cuda"),
-                        self.kernels
-                            .config("inkling_global_attn_merge_cuda", [m_u32, 6, 1], 0),
-                        &[
-                            self.scratch.global_partial_o.as_arg(),
-                            self.scratch.global_partial_m.as_arg(),
-                            self.scratch.global_partial_l.as_arg(),
-                            gate_arg,
-                            self.scratch.attn_out_bf16.as_arg(),
-                            (global_splits as i32).into(),
-                        ],
-                    )?;
+                    self.merge_attn_partials(m_u32, global_splits, gate_arg)?;
                 }
             }
 
@@ -3163,43 +3256,68 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 NUM_EXPERTS,
                 HIDDEN_SIZE,
             )?;
-            self.stream.launch(
-                self.kernels.function("router_sigmoid_top8_bf16_cuda"),
-                self.kernels.config(
-                    "router_sigmoid_top8_bf16_cuda",
-                    [m_u32.div_ceil(4), 1, 1],
-                    0,
-                ),
-                &[
-                    self.scratch.router_logits_bf16.as_arg(),
-                    layer.gate_bias.as_arg(),
-                    self.scratch.topk_ids.as_arg(),
-                    self.scratch.topk_weights.as_arg(),
-                    ROUTE_SCALE.into(),
-                    (NUM_EXPERTS as i32).into(),
-                    m_i32.into(),
-                ],
-            )?;
-            self.stream.launch(
-                self.kernels.function(align_kernel),
-                self.kernels.config(align_kernel, [1, 1, 1], 0),
-                &[
-                    self.scratch.topk_ids.as_arg(),
-                    self.scratch.sorted_token_ids.as_arg(),
-                    self.scratch.expert_ids.as_arg(),
-                    self.scratch.total_tokens_post_pad.as_arg(),
-                    m_i32.into(),
-                    (self.scratch.sorted_token_ids.len() as i32).into(),
-                    (self.scratch.expert_ids.len() as i32).into(),
-                ],
-            )?;
+            if self.options.moe_fused_router && m <= 16 {
+                self.stream.launch(
+                    self.kernels.function(fused_router_kernel),
+                    self.kernels.config(fused_router_kernel, [1, 1, 1], 0),
+                    &[
+                        self.scratch.router_logits_bf16.as_arg(),
+                        layer.gate_bias.as_arg(),
+                        self.scratch.topk_ids.as_arg(),
+                        self.scratch.topk_weights.as_arg(),
+                        self.scratch.sorted_token_ids.as_arg(),
+                        self.scratch.expert_ids.as_arg(),
+                        self.scratch.total_tokens_post_pad.as_arg(),
+                        ROUTE_SCALE.into(),
+                        (NUM_EXPERTS as i32).into(),
+                        m_i32.into(),
+                        (self.scratch.sorted_token_ids.len() as i32).into(),
+                        (self.scratch.expert_ids.len() as i32).into(),
+                    ],
+                )?;
+            } else {
+                self.stream.launch(
+                    self.kernels.function("router_sigmoid_top8_bf16_cuda"),
+                    self.kernels.config(
+                        "router_sigmoid_top8_bf16_cuda",
+                        [m_u32.div_ceil(4), 1, 1],
+                        0,
+                    ),
+                    &[
+                        self.scratch.router_logits_bf16.as_arg(),
+                        layer.gate_bias.as_arg(),
+                        self.scratch.topk_ids.as_arg(),
+                        self.scratch.topk_weights.as_arg(),
+                        ROUTE_SCALE.into(),
+                        (NUM_EXPERTS as i32).into(),
+                        m_i32.into(),
+                    ],
+                )?;
+                self.stream.launch(
+                    self.kernels.function(align_kernel),
+                    self.kernels.config(align_kernel, [1, 1, 1], 0),
+                    &[
+                        self.scratch.topk_ids.as_arg(),
+                        self.scratch.sorted_token_ids.as_arg(),
+                        self.scratch.expert_ids.as_arg(),
+                        self.scratch.total_tokens_post_pad.as_arg(),
+                        m_i32.into(),
+                        (self.scratch.sorted_token_ids.len() as i32).into(),
+                        (self.scratch.expert_ids.len() as i32).into(),
+                    ],
+                )?;
+            }
 
             // Marlin Stage 1 (`w13`: [M, 2304] -> [M * 8, 2304] interleaved [g0, u0, ...]).
             self.launch_marlin_moe(
                 &layer.experts,
                 true,
                 &self.scratch.mlp_in_bf16,
-                &self.scratch.moe_gate_up_bf16,
+                if self.options.moe_fused_swiglu {
+                    &self.scratch.moe_act_bf16
+                } else {
+                    &self.scratch.moe_gate_up_bf16
+                },
                 m_u32,
                 W13_OUT as u32,
                 HIDDEN_SIZE as u32,
@@ -3208,24 +3326,25 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 moe_block_size,
             )?;
 
-            // Interleaved SoftcappedSwiGLU ([M * 8, 2304] -> [M * 8, 1152]).
             let pairs_u32 = (m * TOP_K) as u32;
-            self.stream.launch(
-                self.kernels.function("softcapped_swiglu_interleaved_cuda"),
-                self.kernels.config(
-                    "softcapped_swiglu_interleaved_cuda",
-                    [pairs_u32, (INTERMEDIATE_SIZE as u32).div_ceil(256), 1],
-                    0,
-                ),
-                &[
-                    self.scratch.moe_gate_up_bf16.as_arg(),
-                    self.scratch.moe_act_bf16.as_arg(),
-                    (pairs_u32 as i32).into(),
-                    (INTERMEDIATE_SIZE as i32).into(),
-                    MLP_GATE_SOFTCAP.into(),
-                    MLP_UP_SOFTCAP.into(),
-                ],
-            )?;
+            if !self.options.moe_fused_swiglu {
+                self.stream.launch(
+                    self.kernels.function("softcapped_swiglu_interleaved_cuda"),
+                    self.kernels.config(
+                        "softcapped_swiglu_interleaved_cuda",
+                        [pairs_u32, (INTERMEDIATE_SIZE as u32).div_ceil(256), 1],
+                        0,
+                    ),
+                    &[
+                        self.scratch.moe_gate_up_bf16.as_arg(),
+                        self.scratch.moe_act_bf16.as_arg(),
+                        (pairs_u32 as i32).into(),
+                        (INTERMEDIATE_SIZE as i32).into(),
+                        MLP_GATE_SOFTCAP.into(),
+                        MLP_UP_SOFTCAP.into(),
+                    ],
+                )?;
+            }
 
             // Marlin Stage 2 (`w2`: [M * 8, 1152] -> [M * 8, 2304], unweighted so NVFP4 keeps full
             // FP32 global_scale rescaling before BF16 conversion and `moe_reduce_top8_bf16_cuda`
@@ -3832,6 +3951,28 @@ impl<'ctx> Inkling2Executor<'ctx> {
         Ok(())
     }
 
+    fn merge_attn_partials(
+        &self,
+        rows: u32,
+        splits: u32,
+        gate_arg: KernelArg<'ctx, '_>,
+    ) -> Result<(), ExecutorError> {
+        self.stream.launch(
+            self.kernels.function("inkling_global_attn_merge_cuda"),
+            self.kernels
+                .config("inkling_global_attn_merge_cuda", [rows, 6, 1], 0),
+            &[
+                self.scratch.global_partial_o.as_arg(),
+                self.scratch.global_partial_m.as_arg(),
+                self.scratch.global_partial_l.as_arg(),
+                gate_arg,
+                self.scratch.attn_out_bf16.as_arg(),
+                (splits as i32).into(),
+            ],
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn launch_marlin_moe(
         &self,
@@ -3847,6 +3988,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         moe_block_size: u32,
     ) -> Result<(), ExecutorError> {
         let e128_select = self.options.marlin_e128_select || moe_block_size == 16;
+        let fuse_swiglu = is_w13 && self.options.moe_fused_swiglu;
         let (selected, weight_arg, scales_arg, global_arg) = match experts {
             LayerExperts::Nvfp4 {
                 w13_weight,
@@ -3864,6 +4006,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     self.options.nvfp4_exact_smem,
                     e128_select,
                     moe_block_size,
+                    fuse_swiglu,
                 )?;
                 if is_w13 {
                     (
@@ -3894,6 +4037,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     top_k,
                     e128_select,
                     moe_block_size,
+                    fuse_swiglu,
                 )?;
                 if is_w13 {
                     (
@@ -3927,7 +4071,15 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 output.as_arg(),
                 self.scratch.marlin_c_tmp.as_arg(),
                 self.scratch.dummy_bf16.as_arg(),
-                self.scratch.dummy_f32.as_arg(),
+                if fuse_swiglu {
+                    self.scratch
+                        .moe_swiglu_caps_f32
+                        .as_ref()
+                        .expect("SwiGLU caps")
+                        .as_arg()
+                } else {
+                    self.scratch.dummy_f32.as_arg()
+                },
                 scales_arg,
                 global_arg,
                 self.scratch.dummy_u8.as_arg(),
@@ -5657,6 +5809,17 @@ fn allocate_scratch<'ctx>(
     stream.copy_from_host_async(&const_twenty_host, &const_twenty_f32)?;
     stream.synchronize()?;
 
+    let moe_swiglu_caps_f32 = if options.moe_fused_swiglu {
+        let mut caps_host = ctx.allocate_pinned::<f32>(2)?;
+        caps_host
+            .as_mut_slice()?
+            .copy_from_slice(&[MLP_GATE_SOFTCAP, MLP_UP_SOFTCAP]);
+        let caps = ctx.allocate(2)?;
+        stream.copy_from_host(&caps_host, &caps)?;
+        Some(caps)
+    } else {
+        None
+    };
     let dspark_taps_bf16 = if options.capture_dspark_taps {
         Some(ctx.allocate::<u16>(m * 4 * HIDDEN_SIZE)?)
     } else {
@@ -5727,6 +5890,7 @@ fn allocate_scratch<'ctx>(
         expert_ids: ctx.allocate(align_blocks_capacity(m, m16_capacity))?,
         total_tokens_post_pad: ctx.allocate(1)?,
         moe_gate_up_bf16: ctx.allocate(m * TOP_K * W13_OUT)?,
+        moe_swiglu_caps_f32,
         moe_act_bf16: ctx.allocate(m * TOP_K * INTERMEDIATE_SIZE)?,
         moe_partial_bf16: ctx.allocate(m * TOP_K * HIDDEN_SIZE)?,
         moe_reduced_bf16: ctx.allocate(m * HIDDEN_SIZE)?,

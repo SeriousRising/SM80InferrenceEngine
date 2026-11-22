@@ -125,6 +125,9 @@ pub struct EngineConfig {
     pub inkling_verify_bm5: bool,
     pub inkling_moe_e128: bool,
     pub inkling_moe_m16: bool,
+    pub inkling_moe_fused_swiglu: bool,
+    pub inkling_moe_fused_router: bool,
+    pub inkling_swa_splitk: bool,
     pub dspark_fast_draft: bool,
     /// `--inkling-prefill-bm5` uses five-query SWA and Global tiles for prefill.
     pub inkling_prefill_bm5: bool,
@@ -191,6 +194,9 @@ impl Default for EngineConfig {
             inkling_verify_bm5: false,
             inkling_moe_e128: false,
             inkling_moe_m16: false,
+            inkling_moe_fused_swiglu: false,
+            inkling_moe_fused_router: false,
+            inkling_swa_splitk: false,
             dspark_fast_draft: false,
             inkling_prefill_bm5: false,
             inkling_prefill_last_logits: false,
@@ -214,6 +220,9 @@ pub const ENGINE_USAGE: &str = "\
  --inkling-verify-bm5        Use 5-query attention tiles for speculative verification (default off)\n\
  --inkling-moe-e128          Select Marlin tiles for 128 experts (requires --marlin-moe-fast) (default off)\n\
  --inkling-moe-m16           Use 16-row MoE tiles for larger batches (requires --marlin-moe-fast) (default off)\n\
+ --inkling-moe-fused-swiglu  Fuse SwiGLU into Marlin w13 (requires --marlin-moe-fast with auto tile selection) (default off)\n\
+ --inkling-moe-fused-router  Fuse routing and alignment for steps of up to 16 tokens (default off)\n\
+ --inkling-swa-splitk        Use Split-K sliding-window attention on eligible decode and BM5 steps (default off)\n\
  --dspark-fast-draft         Use fused DSpark projections and device-resident greedy drafting (default off)\n\
  --inkling-prefill-bm5        opt-in SM80 BM_Q=5 query-tiled FlashAttention-2 Inkling-2 prefill kernels (default off)\n\
  --inkling-prefill-last-logits  opt-in sequence-final-only unembed + lm_topk during Inkling-2 prefill (default off)\n\
@@ -303,6 +312,9 @@ impl EngineConfig {
             "--inkling-verify-bm5" => self.inkling_verify_bm5 = true,
             "--inkling-moe-e128" => self.inkling_moe_e128 = true,
             "--inkling-moe-m16" => self.inkling_moe_m16 = true,
+            "--inkling-moe-fused-swiglu" => self.inkling_moe_fused_swiglu = true,
+            "--inkling-moe-fused-router" => self.inkling_moe_fused_router = true,
+            "--inkling-swa-splitk" => self.inkling_swa_splitk = true,
             "--dspark-fast-draft" => self.dspark_fast_draft = true,
             "--inkling-prefill-bm5" => self.inkling_prefill_bm5 = true,
             "--inkling-prefill-last-logits" => self.inkling_prefill_last_logits = true,
@@ -700,10 +712,22 @@ impl EngineConfig {
         for (enabled, flag) in [
             (self.inkling_moe_e128, "--inkling-moe-e128"),
             (self.inkling_moe_m16, "--inkling-moe-m16"),
+            (self.inkling_moe_fused_swiglu, "--inkling-moe-fused-swiglu"),
         ] {
             if enabled && !self.options.marlin_moe_fast {
                 return Err(format!("{flag} requires --marlin-moe-fast"));
             }
+        }
+        if self.inkling_moe_fused_swiglu
+            && self
+                .options
+                .marlin_moe_fast_config
+                .as_deref()
+                .is_some_and(|name| name != "auto")
+        {
+            return Err(
+                "--inkling-moe-fused-swiglu requires --marlin-moe-fast-config auto".to_owned(),
+            );
         }
         if self.inkling_full_graphs && !self.options.cuda_graph {
             return Err("--inkling-full-graphs requires --cuda-graph".to_owned());
@@ -722,6 +746,9 @@ impl EngineConfig {
             || self.inkling_verify_bm5
             || self.inkling_moe_e128
             || self.inkling_moe_m16
+            || self.inkling_moe_fused_swiglu
+            || self.inkling_moe_fused_router
+            || self.inkling_swa_splitk
             || self.dspark_fast_draft
             || self.inkling_prefill_bm5
             || self.inkling_prefill_last_logits
