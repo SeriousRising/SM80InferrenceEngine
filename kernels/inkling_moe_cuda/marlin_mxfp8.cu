@@ -35,18 +35,23 @@
 #include "kernel.h"
 #include "marlin_template.h"
 
-#define MARLIN_MXFP8_ENTRY(symbol, threads, n_blocks, k_blocks, m8, stages)    \
-  extern "C" __global__ void symbol(MARLIN_KERNEL_PARAMS) {                    \
+#define MARLIN_MXFP8_ENTRY(symbol, threads, n_blocks, k_blocks, m8, stages, fuse) \
+  MARLIN_GEMM_ENTRY(symbol, m8, fuse)(MARLIN_KERNEL_PARAMS) {                  \
     marlin_moe_fast_wna16::MarlinDevice<                                       \
         vllm::kBFloat16.id(), vllm::kFE4M3fn.id(), vllm::kBFloat16.id(),       \
         vllm::kFE8M0fnu.id(), threads, 1, n_blocks, k_blocks, m8, stages, 2,   \
-        false>(MARLIN_KERNEL_ARGS);                                            \
+        false, fuse>(MARLIN_KERNEL_ARGS);                                      \
   }
 
-MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k128_n128_t256, 256, 8, 8, true, 4)
-MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n128_t128, 128, 8, 4, true, 4)
-MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k128_n64_t128, 128, 4, 8, true, 4)
-MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n256_t128_s3, 128, 16, 4, true, 3)
-MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n128_t128_s3, 128, 8, 4, true, 3)
-MARLIN_MXFP8_ENTRY(marlin_mxfp8_m16_k64_n256_t128_s3, 128, 16, 4, false, 3)
-MARLIN_MXFP8_ENTRY(marlin_mxfp8_m16_k64_n128_t128_s3, 128, 8, 4, false, 3)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k128_n128_t256, 256, 8, 8, true, 4, false)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n128_t128, 128, 8, 4, true, 4, false)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k128_n64_t128, 128, 4, 8, true, 4, false)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n256_t128_s3, 128, 16, 4, true, 3, false)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n128_t128_s3, 128, 8, 4, true, 3, false)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m16_k64_n256_t128_s3, 128, 16, 4, false, 3, false)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m16_k64_n128_t128_s3, 128, 8, 4, false, 3, false)
+
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n128_t128_swiglu, 128, 8, 4, true, 4, true)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n256_t128_s3_swiglu, 128, 16, 4, true, 3, true)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m16_k64_n256_t128_s3_swiglu, 128, 16, 4, false, 3, true)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m16_k64_n128_t128_s3_swiglu, 128, 8, 4, false, 3, true)

@@ -22,7 +22,7 @@ MXFP8_GROUP_SIZE = 32
 MXFP8_GROUP_BLOCKS = 2
 MXFP8_STAGES = 4
 REPACK_MXFP8_SHARED_BYTES = 8192  # 8 stages * 64 int4s/stage * 16 B
-ALIGN_E128_K8_STATIC_SMEM_BYTES = 8724  # counts[64][32] + offsets[129] + warp_sums[4]
+ALIGN_E128_K8_STATIC_SMEM_BYTES = 16_928  # warp_counts + offsets + warp_sums + 12 B of ptxas alignment
 
 MARLIN_MXFP8_CUBIN = "marlin_mxfp8.cubin"
 REPACK_MXFP8_CUBIN = "repack_mxfp8.cubin"
@@ -81,6 +81,12 @@ MXFP8_GEMM_CONFIGS = [
     ("marlin_mxfp8_m8_k64_n128_t128_s3", 64, 128, 128, 3, 8),
     ("marlin_mxfp8_m16_k64_n256_t128_s3", 64, 256, 128, 3, 16),
     ("marlin_mxfp8_m16_k64_n128_t128_s3", 64, 128, 128, 3, 16),
+]
+
+MXFP8_SWIGLU_CONFIGS = [
+    (name + "_swiglu", tk, tn, threads, stages, block_size)
+    for name, tk, tn, threads, stages, block_size in MXFP8_GEMM_CONFIGS
+    if tk == 64 and (tn == 256 or stages == 4 or block_size == 16)
 ]
 
 # (name, arguments, warps, shared_bytes, grid, num_stages, constexprs)
@@ -212,6 +218,23 @@ INKLING_MOE_CONFIGS: list[
 ]
 
 
+for block_size in (8, 16):
+    INKLING_MOE_CONFIGS.append(
+        (
+            f"router_sigmoid_top8_align{block_size}_e128_k8_cuda",
+            [
+                ("logits", "*bf16"), ("bias", "*fp32"), ("topk_ids", "*i32"),
+                ("topk_weights", "*fp32"), ("sorted_token_ids", "*i32"),
+                ("expert_ids", "*i32"), ("total_tokens_post_pad", "*i32"),
+                ("route_scale", "fp32"), ("logits_stride", "i32"), ("tokens", "i32"),
+                ("max_num_tokens_padded", "i32"), ("max_num_m_blocks", "i32"),
+            ],
+            8, 0, "(1, 1, 1)", 1,
+            {"EXPERTS": 128, "TOPK": 8, "MAX_TOKENS": 16, "MOE_BLOCK_SIZE": block_size},
+        )
+    )
+
+
 def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
     return [{"name": name, "type": kind} for name, kind in values]
 
@@ -305,7 +328,7 @@ def manifest_for_digests(
 ) -> dict[str, Any]:
     stats = ptxas_stats or {}
     kernels: list[dict[str, Any]] = []
-    for name, thread_k, thread_n, threads, stages, block_size in MXFP8_GEMM_CONFIGS:
+    for name, thread_k, thread_n, threads, stages, block_size in MXFP8_GEMM_CONFIGS + MXFP8_SWIGLU_CONFIGS:
         kernels.append(
             kernel_entry(
                 name,
@@ -323,6 +346,7 @@ def manifest_for_digests(
                     "THREADS": threads,
                     "STAGES": stages,
                     "GROUP_BLOCKS": MXFP8_GROUP_BLOCKS,
+                    **({"FUSE_SWIGLU": 1} if name.endswith("_swiglu") else {}),
                 },
                 ptxas=stats.get(name),
             )
@@ -360,7 +384,7 @@ def manifest_for_digests(
     return {
         "format": "sm80-cuda-kernels/v1",
         "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
-        "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472-unit-ik9",
+        "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472-unit-ik13",
         "kernels": kernels,
     }
 

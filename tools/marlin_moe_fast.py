@@ -77,13 +77,21 @@ M16_GEMM_CONFIGS = [
 ]
 
 
+# The fused epilogue uses the same tile and launch allocation as its w13 entry.
+SWIGLU_GEMM_CONFIGS = [
+    (name + "_swiglu", tk, tn, threads, stages, shared)
+    for name, tk, tn, threads, stages, shared in GEMM_CONFIGS + M16_GEMM_CONFIGS
+    if (tk, threads, stages) == (64, 128, 3)
+]
+
+
 def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
     return [{"name": name, "type": kind} for name, kind in values]
 
 
 def manifest_for_digest(digest: str) -> dict[str, Any]:
     kernels = []
-    for name, thread_k, thread_n, threads, stages, shared in GEMM_CONFIGS + M16_GEMM_CONFIGS:
+    for name, thread_k, thread_n, threads, stages, shared in GEMM_CONFIGS + M16_GEMM_CONFIGS + SWIGLU_GEMM_CONFIGS:
         kernels.append(
             {
                 "name": name,
@@ -97,6 +105,7 @@ def manifest_for_digest(digest: str) -> dict[str, Any]:
                     "THREADS": threads,
                     "STAGES": stages,
                     "GROUP_BLOCKS": 1,
+                    **({"FUSE_SWIGLU": 1} if name.endswith("_swiglu") else {}),
                 },
                 "num_warps": threads // 32,
                 "num_stages": stages,
@@ -109,7 +118,7 @@ def manifest_for_digest(digest: str) -> dict[str, Any]:
     return {
         "format": "sm80-cuda-kernels/v1",
         "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
-        "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472-unit-ik9",
+        "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472-unit-ik13",
         "kernels": kernels,
     }
 

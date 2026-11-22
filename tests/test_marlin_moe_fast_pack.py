@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -8,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tools import build_kernels, marlin_moe_fast, test_marlin_moe_fast
+from tools import build_kernels, marlin_moe, marlin_moe_fast, test_marlin_moe_fast
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -139,7 +140,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / marlin_moe_fast.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 9)
+            self.assertEqual(len(manifest["kernels"]), 13)
             expected_names = [
                 "marlin_nvfp4_fast_m8_k64_n128_t128_s3",
                 "marlin_nvfp4_fast_m8_k128_n128_t256_s3",
@@ -150,13 +151,18 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 "marlin_nvfp4_fast_m8_k128_n128_t256_s4",
                 "marlin_nvfp4_fast_m16_k64_n256_t128_s3",
                 "marlin_nvfp4_fast_m16_k64_n128_t128_s3",
+                "marlin_nvfp4_fast_m8_k64_n128_t128_s3_swiglu",
+                "marlin_nvfp4_fast_m8_k64_n256_t128_s3_swiglu",
+                "marlin_nvfp4_fast_m16_k64_n256_t128_s3_swiglu",
+                "marlin_nvfp4_fast_m16_k64_n128_t128_s3_swiglu",
             ]
             self.assertEqual([k["name"] for k in manifest["kernels"]], expected_names)
             for kernel, (_, tk, tn, threads, stages, shared) in zip(
-                manifest["kernels"], marlin_moe_fast.GEMM_CONFIGS + marlin_moe_fast.M16_GEMM_CONFIGS, strict=True
+                manifest["kernels"], marlin_moe_fast.GEMM_CONFIGS + marlin_moe_fast.M16_GEMM_CONFIGS
+                + marlin_moe_fast.SWIGLU_GEMM_CONFIGS, strict=True
             ):
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
-                self.assertEqual(len(kernel["arguments"]), 22)
+                self.assertEqual(kernel["arguments"], marlin_moe.arguments(marlin_moe.GEMM_ARGUMENTS))
                 self.assertEqual(kernel["hidden_arguments"], [])
                 self.assertEqual(kernel["num_warps"], threads // 32)
                 self.assertEqual(kernel["num_stages"], stages)
@@ -170,6 +176,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                         "THREADS": threads,
                         "STAGES": stages,
                         "GROUP_BLOCKS": 1,
+                        **({"FUSE_SWIGLU": 1} if kernel["name"].endswith("_swiglu") else {}),
                     },
                 )
                 self.assertEqual(kernel["cubin"], marlin_moe_fast.CUBIN_NAME)
@@ -194,9 +201,138 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 9 kernels", proc.stdout)
+            self.assertIn("wrote 13 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
+
+    @unittest.skipUnless(shutil.which("g++"), "requires a C++17 compiler")
+    def test_swiglu_fragment_reshuffle_matches_standalone(self):
+        # Run the production write_result on synthetic SM80 MMA fragments. This
+        # exercises the producer and both consumers of the padded shared rows.
+        from tests.test_inkling_moe_cuda_pack import CPP17_SHIM_HEADER, _extract_inkling_moe_source_for_host
+
+        template = (ROOT / "kernels/marlin_moe_fast/marlin_template.h").read_text()
+        write_result = template.split("  auto write_result = ", 1)[1].split("\n  };", 1)[0]
+        simulator = r'''
+#include "shim.hpp"
+#include "inkling.inc"
+
+struct TestType {
+  int id;
+  constexpr int size_bits() const { return 4; }
+  constexpr bool operator==(TestType x) const { return id == x.id; }
+};
+namespace vllm { constexpr TestType kFE2M1f{1}, kFE4M3fn{2}; }
+struct Cdtype {
+  static auto float2num(float f) { return __float2bfloat16_rn(f); }
+  static auto nums2num2(nv_bfloat16 a, nv_bfloat16 b) { return __halves2bfloat162(a, b); }
+  static auto num2num2(nv_bfloat16 a) { return __halves2bfloat162(a, a); }
+};
+static nv_bfloat162 __hadd2(nv_bfloat162 a, nv_bfloat162 b) {
+  return {Cdtype::float2num(__bfloat162float(a.x) + __bfloat162float(b.x)),
+          Cdtype::float2num(__bfloat162float(a.y) + __bfloat162float(b.y))};
+}
+static void atomicAdd(nv_bfloat162*, nv_bfloat162) { std::abort(); }
+using marlin::div_ceil;
+
+template<bool m_block_size_8, int thread_n_blocks, bool fuse_swiglu>
+void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num_valid_tokens,
+              int slice_col, bool has_bias) {
+  using scalar_t = nv_bfloat16;
+  using c_scalar_t = nv_bfloat16;
+  using c_scalar_t2 = nv_bfloat162;
+  using FragS = nv_bfloat162[1];
+  constexpr int threads = 128, thread_m_blocks = 1, tb_n_warps = thread_n_blocks / 4;
+  constexpr int moe_block_size = m_block_size_8 ? 8 : 16;
+  constexpr bool is_a_8bit = false, has_zp = false, dequant_skip_flop = false;
+  constexpr auto b_type = vllm::kFE2M1f, s_type = vllm::kFE4M3fn;
+  constexpr int group_blocks = 1, slice_count = 1;
+  constexpr bool mul_topk_weights = false, use_atomic_add = false;
+  constexpr float global_scale_f32 = 0.6875f, gate_cap = 3.25f, up_cap = 9.75f;
+  constexpr int sh_red_size = (2 * thread_n_blocks + 1) * 16, sh_b_size = sh_red_size;
+  int4 sh_red[sh_red_size], sh_bias[thread_n_blocks * 2];
+  c_scalar_t2* sh_block_topk_weights = nullptr;
+  auto* bias = reinterpret_cast<nv_bfloat16*>(sh_bias);
+  for (int col = 0; col < thread_n_blocks * 16; ++col) {
+    bias[col] = Cdtype::float2num((col - 32) / 16.f);
+  }
+  launch_grid({1, 1, 1}, {threads, 1, 1}, [&] {
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    const int bias_sh_rd = (warp % tb_n_warps) * 8 + (m_block_size_8 ? lane / 8 : lane % 4);
+    FragS frag_s[2][4]{}, frag_bias[2][4]{};
+    for (int group = 0; group < 2; ++group) {
+      std::memcpy(frag_bias[group], &sh_bias[bias_sh_rd + 4 * group], sizeof(int4));
+    }
+    float frag_c[1][4][2][4]{};
+    for (int j = 0; j < 4; ++j) {
+      for (int half = 0; half < (m_block_size_8 ? 1 : 2); ++half) {
+        for (int elem = 0; elem < 4; ++elem) {
+          int row = m_block_size_8 ? 2 * (lane % 4) + elem % 2 : lane / 4 + 8 * (elem / 2);
+          int col = warp * 64 + 16 * j + (m_block_size_8 ? lane / 4 + 8 * (elem / 2)
+                                                         : 2 * (lane % 4) + 8 * half + elem % 2);
+          frag_c[0][j][half][elem] = ((row * 71 + col * 17) % 307 - 153) * 0.0741f;
+        }
+      }
+    }
+    auto write_result = WRITE_RESULT;
+    write_result(true);
+  });
+}
+
+template<bool m8, int nblocks>
+void check() {
+  constexpr int rows = m8 ? 8 : 16, tile_n = nblocks * 16, n = 3 * tile_n, inter = n / 2;
+  int sorted[rows];
+  for (int i = 0; i < rows; ++i) sorted[i] = (rows - 1 - i) * 2;
+  for (int valid : {0, 1, rows - 1, rows}) {
+    for (bool bias : {false, true}) {
+      constexpr uint16_t poison = 0x7fc1;
+      std::vector<uint16_t> raw(rows * 2 * n, poison), got(rows * 2 * inter, poison);
+      simulate<m8, nblocks, false>(reinterpret_cast<int4*>(raw.data()), n, sorted, valid, 1, bias);
+      simulate<m8, nblocks, true>(reinterpret_cast<int4*>(got.data()), n, sorted, valid, 1, bias);
+      for (int row = 0; row < rows * 2; ++row) {
+        int tile_row = rows - 1 - row / 2;
+        for (int col = 0; col < n; ++col) {
+          uint16_t expected = poison;
+          if (row % 2 == 0 && tile_row < valid && col >= tile_n && col < 2 * tile_n) {
+            int c = col - tile_n;
+            float x = ((tile_row * 71 + c * 17) % 307 - 153) * 0.0741f;
+            auto y = Cdtype::float2num(x * 0.6875f);
+            if (bias) {
+              int p = (c & ~63) + (c & 32) + ((c & 6) << 2) + ((c & 24) >> 2) + (c & 1);
+              y = Cdtype::float2num(__bfloat162float(y) + (p - 32) / 16.f);
+            }
+            expected = y.raw;
+          }
+          assert(raw[row * n + col] == expected);
+        }
+        for (int col = 0; col < inter; ++col) {
+          uint16_t expected = poison;
+          if (row % 2 == 0 && tile_row < valid && col >= tile_n/2 && col < tile_n) {
+            auto* pair = reinterpret_cast<const nv_bfloat16*>(&raw[row * n + 2 * col]);
+            float y = sm80_moe::softcapped_swiglu_scalar(
+                __bfloat162float(pair[0]), __bfloat162float(pair[1]), 3.25f, 9.75f);
+            expected = Cdtype::float2num(y).raw;
+          }
+          assert(got[row * inter + col] == expected);
+        }
+      }
+    }
+  }
+}
+int main() {
+  check<true, 8>(); check<true, 16>();
+  check<false, 8>(); check<false, 16>();
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "shim.hpp").write_text(CPP17_SHIM_HEADER)
+            (path / "inkling.inc").write_text(_extract_inkling_moe_source_for_host())
+            (path / "test.cpp").write_text(simulator.replace("WRITE_RESULT", write_result + "\n  }"))
+            subprocess.run(["g++", "-std=c++17", "-O2", "-fno-strict-aliasing", "-pthread",
+                            "test.cpp", "-o", "test"], cwd=path, check=True, timeout=60)
+            subprocess.run(["./test"], cwd=path, check=True, timeout=60)
 
     def test_test_marlin_moe_fast_default_dry_run_writes_no_files(self):
         with tempfile.TemporaryDirectory() as tmp:

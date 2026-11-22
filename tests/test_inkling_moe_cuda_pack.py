@@ -47,7 +47,7 @@ ptxas info    : Used 24 registers, 0 bytes smem, 376 bytes cmem[0]
 ptxas info    : Compiling entry function 'marlin_moe_align8_e128_k8' for 'sm_80'
 ptxas info    : Function properties for marlin_moe_align8_e128_k8
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 36 registers, 8724 bytes smem, 400 bytes cmem[0]
+ptxas info    : Used 36 registers, 16928 bytes smem, 400 bytes cmem[0]
 ptxas info    : Compiling entry function 'router_sigmoid_top8_bf16_cuda' for 'sm_80'
 ptxas info    : Function properties for router_sigmoid_top8_bf16_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
@@ -321,13 +321,13 @@ def _extract_repack_source_for_host() -> str:
     src = (ROOT / "kernels" / "inkling_moe_cuda" / "repack_mxfp8.cu").read_text(encoding="utf-8")
     src = src.replace('#include "marlin.cuh"', "")
     src = src.replace("extern __shared__ int4 sh[];", "int4* sh = g_dynamic_smem;")
-    return src
+    return src.replace("../marlin_moe_fast/kernel.h", str(ROOT / "kernels/marlin_moe_fast/kernel.h"))
 
 
 def _extract_inkling_moe_source_for_host() -> str:
     src = (ROOT / "kernels" / "inkling_moe_cuda" / "inkling_moe.cu").read_text(encoding="utf-8")
     src = src.replace("#include <cuda_bf16.h>", "")
-    return src
+    return src.replace("../marlin_moe_fast/kernel.h", str(ROOT / "kernels/marlin_moe_fast/kernel.h"))
 
 
 def _validate_rust_grid_grammar(grid_text: str) -> None:
@@ -441,6 +441,10 @@ class InklingMoeCudaPackTest(unittest.TestCase):
                 "marlin_mxfp8_m8_k64_n128_t128_s3",
                 "marlin_mxfp8_m16_k64_n256_t128_s3",
                 "marlin_mxfp8_m16_k64_n128_t128_s3",
+                "marlin_mxfp8_m8_k64_n128_t128_swiglu",
+                "marlin_mxfp8_m8_k64_n256_t128_s3_swiglu",
+                "marlin_mxfp8_m16_k64_n256_t128_s3_swiglu",
+                "marlin_mxfp8_m16_k64_n128_t128_s3_swiglu",
                 "marlin_repack_mxfp8",
                 "marlin_mxfp8_process_scales",
                 "marlin_moe_align8_e128_k8",
@@ -449,6 +453,8 @@ class InklingMoeCudaPackTest(unittest.TestCase):
                 "router_sigmoid_top8_f32_cuda",
                 "softcapped_swiglu_interleaved_cuda",
                 "moe_reduce_top8_bf16_cuda",
+                "router_sigmoid_top8_align8_e128_k8_cuda",
+                "router_sigmoid_top8_align16_e128_k8_cuda",
             ]
             self.assertEqual([k["name"] for k in manifest["kernels"]], expected_names)
 
@@ -465,11 +471,19 @@ class InklingMoeCudaPackTest(unittest.TestCase):
                     self.assertEqual(kernel["ptxas"]["spill_stores_bytes"], 0)
                     self.assertEqual(kernel["ptxas"]["spill_loads_bytes"], 0)
                 if kernel["name"].startswith("marlin_mxfp8_m"):
-                    self.assertEqual(len(kernel["arguments"]), 22)
+                    self.assertEqual(kernel["arguments"], inkling_moe_cuda.arguments(inkling_moe_cuda.GEMM_ARGUMENTS))
+                    self.assertEqual(kernel["constexprs"].get("FUSE_SWIGLU", 0), int(kernel["name"].endswith("_swiglu")))
                     self.assertEqual(kernel["constexprs"]["GROUP_BLOCKS"], 2)
                     block_size = 16 if "_m16_" in kernel["name"] else 8
                     self.assertEqual(kernel["constexprs"]["MOE_BLOCK_SIZE"], block_size)
-                    self.assertEqual(kernel["constexprs"]["STAGES"], 3 if kernel["name"].endswith("_s3") else 4)
+                    self.assertEqual(kernel["constexprs"]["STAGES"], 3 if "_s3" in kernel["name"] else 4)
+                if kernel["name"].startswith("router_sigmoid_top8_align"):
+                    self.assertEqual([arg["name"] for arg in kernel["arguments"]], [
+                        "logits", "bias", "topk_ids", "topk_weights", "sorted_token_ids",
+                        "expert_ids", "total_tokens_post_pad", "route_scale", "logits_stride",
+                        "tokens", "max_num_tokens_padded", "max_num_m_blocks",
+                    ])
+                    self.assertEqual((kernel["num_warps"], kernel["shared_memory_bytes"]), (8, 0))
                 if kernel["name"].startswith("marlin_moe_align"):
                     self.assertEqual(kernel["constexprs"]["MOE_BLOCK_SIZE"], 16 if "align16" in kernel["name"] else 8)
 
@@ -526,7 +540,7 @@ class InklingMoeCudaPackTest(unittest.TestCase):
             )
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(len(payload["kernels"]), 15)
+            self.assertEqual(len(payload["kernels"]), 21)
             self.assertEqual(payload["parity_m_values"], [1, 5, 8, 16, 32, 80, 256])
             self.assertEqual(payload["shapes"]["E"], 128)
             self.assertEqual(payload["shapes"]["TOPK"], 8)
@@ -565,7 +579,6 @@ class InklingMoeCudaPackTest(unittest.TestCase):
 
     def test_cuda_source_and_dequant_h_mxfp8_invariants(self):
         mxfp8_cu = (ROOT / "kernels" / "inkling_moe_cuda" / "marlin_mxfp8.cu").read_text(encoding="utf-8")
-        repack_cu = (ROOT / "kernels" / "inkling_moe_cuda" / "repack_mxfp8.cu").read_text(encoding="utf-8")
         inkling_cu = (ROOT / "kernels" / "inkling_moe_cuda" / "inkling_moe.cu").read_text(encoding="utf-8")
         dequant_h = (ROOT / "kernels" / "marlin_moe_fast" / "dequant.h").read_text(encoding="utf-8")
         template_h = (ROOT / "kernels" / "marlin_moe_fast" / "marlin_template.h").read_text(encoding="utf-8")
@@ -582,12 +595,7 @@ class InklingMoeCudaPackTest(unittest.TestCase):
         self.assertIn("b_type == vllm::kFE4M3fn && s_type == vllm::kFE8M0fnu", template_h)
         self.assertIn("(b_type == vllm::kFE4M3fn && !(s_type == vllm::kFE8M0fnu))", template_h)
 
-        # Verify static smem for align8_e128_k8 is 8,724 B (< 16 KiB).
-        self.assertIn("constexpr int experts = 128;", repack_cu)
-        self.assertIn("constexpr int topk = 8;", repack_cu)
-        self.assertIn("constexpr int max_warps = 64;", repack_cu)
-        self.assertEqual(inkling_moe_cuda.ALIGN_E128_K8_STATIC_SMEM_BYTES, 64 * 32 * 4 + 129 * 4 + 4 * 4)
-        self.assertLess(inkling_moe_cuda.ALIGN_E128_K8_STATIC_SMEM_BYTES, 16 * 1024)
+        self.assertEqual(inkling_moe_cuda.ALIGN_E128_K8_STATIC_SMEM_BYTES, 64 * 128 * 2 + 129 * 4 + 4 * 4 + 12)
 
         # Verify all extern "C" symbols exist in inkling_moe.cu.
         for sym in (
@@ -885,7 +893,7 @@ int main() {
   std::mt19937 rng(20261121);
   int cases = 0;
 
-  for (int tokens : {0, 1, 3, 5, 8, 16, 32, 33, 64, 80, 128, 255, 256}) {
+  for (int tokens : {0, 1, 3, 4, 5, 8, 16, 32, 33, 64, 80, 128, 255, 256}) {
     for (int pattern = 0; pattern < 6; ++pattern) {
       const int pairs = tokens * topk;
       std::vector<int32_t> ids(pairs);
@@ -955,7 +963,7 @@ int main() {
                 [str(root / "test_align")], capture_output=True, text=True, timeout=120
             )
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            self.assertEqual(run.stdout.strip(), "PASS 156 alignment layouts")
+            self.assertEqual(run.stdout.strip(), "PASS 168 alignment layouts")
 
     def test_cpp17_host_router_swiglu_and_reduce_parity(self):
         """Compile real inkling_moe.cu with g++ -std=c++17 -O2 and verify exact parity vs reference_inkling2."""
@@ -1009,6 +1017,7 @@ int main() {
         cpp_main = r'''
 #include "cpp17_shim.hpp"
 #include "inkling_moe_body.inc"
+#include "repack_body.inc"
 #include <fstream>
 #include <string>
 
@@ -1100,6 +1109,47 @@ int main(int argc, char** argv) {
     assert(std::isnan(nb_w[i]));
   }
 
+  // Exercise the same warp router and both align paths, including the second
+  // token per warp. Compare every byte, including NaN payloads and poison tails.
+  std::vector<__nv_bfloat16> routed_logits(16 * STRIDE);
+  for (int t = 0; t < 16; ++t) {
+    for (int e = 0; e < 128; ++e) {
+      float x = t % 5 == 0 ? 0.0f : static_cast<float>((t * 31 + e * 17) % 251);
+      if (t % 5 == 1 && e == 19) x = NAN;
+      if (t % 5 == 2 && e == 65) x = INFINITY;
+      if (t % 5 == 3 && e == 97) x = -INFINITY;
+      routed_logits[t * STRIDE + e] = __float2bfloat16_rn(x / 32.0f);
+    }
+  }
+  for (int m : {0, 1, 4, 8, 9, 16}) {
+    std::vector<int> ref_ids(129, -1);
+    std::vector<float> ref_weights(129, -1);
+    launch_grid({(m + 3) / 4, 1, 1}, {128, 1, 1}, [&]() {
+      router_sigmoid_top8_bf16_cuda(routed_logits.data(), zero_bias.data(),
+          ref_ids.data(), ref_weights.data(), 8.0f, STRIDE, m);
+    });
+    for (int block : {8, 16}) {
+      int capacity = m * 8 + 128 * (block - 1);
+      std::vector<int> ids(129, -1), sorted(capacity, -1), experts(capacity / block, -1);
+      std::vector<int> ref_sorted = sorted, ref_experts = experts;
+      std::vector<float> weights(129, -1);
+      int total = -1, ref_total = -2;
+      launch_grid({1, 1, 1}, {256, 1, 1}, [&]() {
+        auto align = block == 8 ? marlin_moe_align8_e128_k8 : marlin_moe_align16_e128_k8;
+        align(ref_ids.data(), ref_sorted.data(), ref_experts.data(), &ref_total,
+              m, capacity, capacity / block);
+      });
+      launch_grid({1, 1, 1}, {256, 1, 1}, [&]() {
+        auto fused = block == 8 ? router_sigmoid_top8_align8_e128_k8_cuda
+                                : router_sigmoid_top8_align16_e128_k8_cuda;
+        fused(routed_logits.data(), zero_bias.data(), ids.data(), weights.data(),
+              sorted.data(), experts.data(), &total, 8.0f, STRIDE, m, capacity, capacity / block);
+      });
+      assert(ids == ref_ids && total == ref_total && sorted == ref_sorted && experts == ref_experts);
+      assert(std::memcmp(weights.data(), ref_weights.data(), weights.size() * sizeof(float)) == 0);
+    }
+  }
+
   // 4. SoftcappedSwiGLU even (5, 1152) and odd (3, 17).
   std::vector<__nv_bfloat16> sw_even_in(5 * 2 * 1152), sw_even_out(5 * 1152);
   read_bin(dir + "/sw_even_in.bin", sw_even_in.data(), sw_even_in.size() * 2);
@@ -1152,6 +1202,7 @@ int main(int argc, char** argv) {
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "cpp17_shim.hpp").write_text(CPP17_SHIM_HEADER, encoding="utf-8")
+            (root / "repack_body.inc").write_text(_extract_repack_source_for_host(), encoding="utf-8")
             (root / "inkling_moe_body.inc").write_text(_extract_inkling_moe_source_for_host(), encoding="utf-8")
             (root / "test_inkling_moe.cpp").write_text(cpp_main, encoding="utf-8")
 

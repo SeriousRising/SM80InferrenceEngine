@@ -13,6 +13,7 @@
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <math.h>
+#include "../marlin_moe_fast/kernel.h"
 
 namespace {
 
@@ -24,7 +25,7 @@ __device__ inline float load_router_logit(const float* row, int idx) {
   return row[idx];
 }
 
-template <typename LogitT>
+template <typename LogitT, bool save_shared = false>
 __device__ inline void router_sigmoid_top8_impl(
     const LogitT* __restrict__ logits,
     const float* __restrict__ bias,
@@ -32,13 +33,18 @@ __device__ inline void router_sigmoid_top8_impl(
     float* __restrict__ weights,
     float route_scale,
     int32_t logits_stride,
-    int32_t tokens) {
-  const int warp_id = threadIdx.x >> 5;
+    int32_t tokens, int token, int32_t* shared_ids = nullptr) {
   const int lane = threadIdx.x & 31;
-  const int token = static_cast<int>(blockIdx.x) * 4 + warp_id;
   if (token >= tokens) {
     return;
   }
+
+  auto store = [&](int expert, float weight) {
+    const int64_t index = static_cast<int64_t>(token) * 8 + lane;
+    ids[index] = expert;
+    weights[index] = weight;
+    if constexpr (save_shared) shared_ids[index] = expert;
+  };
 
   const LogitT* row =
       logits + static_cast<int64_t>(token) * static_cast<int64_t>(logits_stride);
@@ -67,9 +73,7 @@ __device__ inline void router_sigmoid_top8_impl(
   // weights; emit safe in-bounds IDs 0..7 and propagate quiet NaN weights.
   if (__any_sync(0xffffffffu, bad_local != 0u) || !isfinite(route_scale)) {
     if (lane < 8) {
-      const int64_t out_idx = static_cast<int64_t>(token) * 8 + lane;
-      ids[out_idx] = lane;
-      weights[out_idx] = __int_as_float(0x7fc00000);
+      store(lane, __int_as_float(0x7fc00000));
     }
     return;
   }
@@ -124,24 +128,13 @@ __device__ inline void router_sigmoid_top8_impl(
   }
 
   if (lane < 8) {
-    const int64_t out_idx = static_cast<int64_t>(token) * 8 + lane;
     const float denom = selected_score_sum + 1e-20f;
     if (invalid_pick || !isfinite(denom) || !(denom > 0.0f)) {
-      ids[out_idx] = lane;
-      weights[out_idx] = __int_as_float(0x7fc00000);
+      store(lane, __int_as_float(0x7fc00000));
     } else {
-      ids[out_idx] = my_id;
-      weights[out_idx] = (my_score / denom) * route_scale;
+      store(my_id, (my_score / denom) * route_scale);
     }
   }
-}
-
-__device__ inline float softcapped_swiglu_scalar(
-    float gate, float up, float gate_cap, float up_cap) {
-  const float g_cap = tanhf(gate / gate_cap) * gate_cap;
-  const float sig = 1.0f / (1.0f + expf(-gate));
-  const float u_cap = tanhf(up / up_cap) * up_cap;
-  return (g_cap * sig) * u_cap;
 }
 
 }  // namespace
@@ -156,7 +149,7 @@ extern "C" __global__ void router_sigmoid_top8_bf16_cuda(
     int32_t logits_stride,
     int32_t tokens) {
   router_sigmoid_top8_impl(logits, bias, ids, weights, route_scale,
-                           logits_stride, tokens);
+                           logits_stride, tokens, blockIdx.x * 4 + threadIdx.x / 32);
 }
 
 // Grid: (cdiv(tokens, 4), 1, 1), Block: (128, 1, 1), 0 smem.
@@ -169,7 +162,48 @@ extern "C" __global__ void router_sigmoid_top8_f32_cuda(
     int32_t logits_stride,
     int32_t tokens) {
   router_sigmoid_top8_impl(logits, bias, ids, weights, route_scale,
-                           logits_stride, tokens);
+                           logits_stride, tokens, blockIdx.x * 4 + threadIdx.x / 32);
+}
+
+// A single CTA routes two waves of eight tokens and aligns their shared IDs.
+template <int block_size>
+__device__ __forceinline__ void router_align(
+    const __nv_bfloat16* logits, const float* bias, int32_t* topk_ids,
+    float* topk_weights, int32_t* sorted_token_ids, int32_t* expert_ids,
+    int32_t* total_tokens_post_pad, float route_scale, int logits_stride,
+    int tokens, int max_num_tokens_padded, int max_num_m_blocks) {
+  if (tokens < 0 || tokens > 16 || blockDim.x != 256) __trap();
+  __shared__ int32_t shared_ids[16 * 8];
+  #pragma unroll 1
+  for (int token = threadIdx.x / 32; token < tokens; token += 8) {
+    router_sigmoid_top8_impl<__nv_bfloat16, true>(
+        logits, bias, topk_ids, topk_weights, route_scale, logits_stride,
+        tokens, token, shared_ids);
+  }
+  __syncthreads();
+  sm80_moe::marlin_moe_align_e128_k8_impl<block_size, 4>(
+      shared_ids, sorted_token_ids, expert_ids, total_tokens_post_pad, tokens,
+      max_num_tokens_padded, max_num_m_blocks);
+}
+
+extern "C" __global__ void router_sigmoid_top8_align8_e128_k8_cuda(
+    const __nv_bfloat16* logits, const float* bias, int32_t* topk_ids,
+    float* topk_weights, int32_t* sorted_token_ids, int32_t* expert_ids,
+    int32_t* total_tokens_post_pad, float route_scale, int logits_stride,
+    int tokens, int max_num_tokens_padded, int max_num_m_blocks) {
+  router_align<8>(logits, bias, topk_ids, topk_weights, sorted_token_ids,
+      expert_ids, total_tokens_post_pad, route_scale, logits_stride, tokens,
+      max_num_tokens_padded, max_num_m_blocks);
+}
+
+extern "C" __global__ void router_sigmoid_top8_align16_e128_k8_cuda(
+    const __nv_bfloat16* logits, const float* bias, int32_t* topk_ids,
+    float* topk_weights, int32_t* sorted_token_ids, int32_t* expert_ids,
+    int32_t* total_tokens_post_pad, float route_scale, int logits_stride,
+    int tokens, int max_num_tokens_padded, int max_num_m_blocks) {
+  router_align<16>(logits, bias, topk_ids, topk_weights, sorted_token_ids,
+      expert_ids, total_tokens_post_pad, route_scale, logits_stride, tokens,
+      max_num_tokens_padded, max_num_m_blocks);
 }
 
 // Reads interleaved BF16 [rows, 2 * inter] where row[2*i] = gate, row[2*i+1] = up.
@@ -203,8 +237,8 @@ extern "C" __global__ void softcapped_swiglu_interleaved_cuda(
     }
     const float2 p0 = __bfloat1622float2(x2[pair_col * 2 + 0]);
     const float2 p1 = __bfloat1622float2(x2[pair_col * 2 + 1]);
-    const float y0 = softcapped_swiglu_scalar(p0.x, p0.y, gate_cap, up_cap);
-    const float y1 = softcapped_swiglu_scalar(p1.x, p1.y, gate_cap, up_cap);
+    const float y0 = sm80_moe::softcapped_swiglu_scalar(p0.x, p0.y, gate_cap, up_cap);
+    const float y1 = sm80_moe::softcapped_swiglu_scalar(p1.x, p1.y, gate_cap, up_cap);
     __nv_bfloat162* out2 =
         reinterpret_cast<__nv_bfloat162*>(out + row_out_base);
     out2[pair_col] =
@@ -216,11 +250,11 @@ extern "C" __global__ void softcapped_swiglu_interleaved_cuda(
     }
     const float2 p0 = __bfloat1622float2(x2[col0]);
     out[row_out_base + col0] = __float2bfloat16_rn(
-        softcapped_swiglu_scalar(p0.x, p0.y, gate_cap, up_cap));
+        sm80_moe::softcapped_swiglu_scalar(p0.x, p0.y, gate_cap, up_cap));
     if (col0 + 1 < inter) {
       const float2 p1 = __bfloat1622float2(x2[col0 + 1]);
       out[row_out_base + col0 + 1] = __float2bfloat16_rn(
-          softcapped_swiglu_scalar(p1.x, p1.y, gate_cap, up_cap));
+          sm80_moe::softcapped_swiglu_scalar(p1.x, p1.y, gate_cap, up_cap));
     }
   }
 }

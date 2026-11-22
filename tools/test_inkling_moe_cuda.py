@@ -16,7 +16,7 @@ import json
 import math
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -37,7 +37,8 @@ GATE_CAP = 4.0
 UP_CAP = 25.0
 
 PARITY_MS = (1, 5, 8, 16, 32, 80, 256)
-ALIGN_MS = (0, 1, 5, 8, 16, 32, 80, 160, 256)
+ALIGN_MS = (0, 1, 4, 5, 8, 16, 32, 33, 80, 160, 256)
+ROUTER_ALIGN_MS = (0, 1, 4, 8, 9, 16)
 ROUTER_STRIDES = (EXPERTS, 192, 257)
 ROUTER_WEIGHT_TOL = 1e-6
 
@@ -208,7 +209,7 @@ def reference_moe_reduce_top8(
 
 def dry_run_plan(kernels_dir: Path | None) -> dict[str, Any]:
     all_kernels = (
-        [name for name, *_ in inkling_moe_cuda.MXFP8_GEMM_CONFIGS]
+        [name for name, *_ in inkling_moe_cuda.MXFP8_GEMM_CONFIGS + inkling_moe_cuda.MXFP8_SWIGLU_CONFIGS]
         + [name for name, *_ in inkling_moe_cuda.REPACK_CONFIGS]
         + [name for name, *_ in inkling_moe_cuda.INKLING_MOE_CONFIGS]
     )
@@ -231,10 +232,11 @@ def dry_run_plan(kernels_dir: Path | None) -> dict[str, Any]:
         },
         "mxfp8_shared_memory_bytes": {
             name: inkling_moe_cuda.kernel_cache_size_mxfp8(tk, tn, stages, block_size)
-            for name, tk, tn, _, stages, block_size in inkling_moe_cuda.MXFP8_GEMM_CONFIGS
+            for name, tk, tn, _, stages, block_size in inkling_moe_cuda.MXFP8_GEMM_CONFIGS + inkling_moe_cuda.MXFP8_SWIGLU_CONFIGS
         },
         "parity_m_values": list(PARITY_MS),
         "align_m_values": list(ALIGN_MS),
+        "router_align_m_values": list(ROUTER_ALIGN_MS),
         "router_strides": list(ROUTER_STRIDES),
         "router_weight_tolerance": ROUTER_WEIGHT_TOL,
     }
@@ -249,6 +251,9 @@ class Driver:
             ctypes.POINTER(ctypes.c_void_p),
             ctypes.c_void_p,
             ctypes.c_char_p,
+        ]
+        self.lib.cuOccupancyMaxActiveBlocksPerMultiprocessor.argtypes = [
+            ctypes.POINTER(ctypes.c_int), ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t
         ]
         self.lib.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         self.lib.cuFuncGetAttribute.argtypes = [
@@ -309,9 +314,11 @@ class Driver:
         self.check(self.lib.cuDeviceGetAttribute(ctypes.byref(value), attribute, device))
         return value.value
 
-    def registers(self, function: ctypes.c_void_p) -> int:
+    def active_blocks(self, function: ctypes.c_void_p, threads: int, shared: int) -> int:
         value = ctypes.c_int()
-        self.check(self.lib.cuFuncGetAttribute(ctypes.byref(value), 4, function))
+        self.check(self.lib.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+            ctypes.byref(value), function, threads, shared
+        ))
         return value.value
 
     def set_max_dynamic_smem(self, function: ctypes.c_void_p, size_bytes: int) -> None:
@@ -362,6 +369,26 @@ def _f32_np_to_bf16_tensor(arr: np.ndarray, device: Any) -> Any:
     return torch.from_numpy(u16.view(np.int16)).to(device=device).view(torch.bfloat16)
 
 
+def _graph_time_us(launch: Callable[[int], None], iterations: int = 32) -> float:
+    """Time consecutive launches on a single stream without Python gaps."""
+    import torch
+
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.graph(graph, stream=stream):
+        for _ in range(iterations):
+            launch(stream.cuda_stream)
+    graph.replay()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    graph.replay()
+    end.record()
+    end.synchronize()
+    return start.elapsed_time(end) * 1000.0 / iterations
+
+
 def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, Any]:
     import torch
 
@@ -380,7 +407,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
     sms = driver.attribute(device_idx, 16)
     max_shared = driver.attribute(device_idx, 97)
 
-    for name, *_ in inkling_moe_cuda.MXFP8_GEMM_CONFIGS:
+    for name, *_ in inkling_moe_cuda.MXFP8_GEMM_CONFIGS + inkling_moe_cuda.MXFP8_SWIGLU_CONFIGS:
         driver.set_max_dynamic_smem(functions[name][1], max_shared)
 
     rng = np.random.default_rng(20261121)
@@ -430,6 +457,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
 
     # 2. E=128/K=8 aligners bit-exact parity across M = 0..256 + poison tail.
     poison = -777
+    timings_us: dict[str, dict[str, float]] = {}
     for block_size in (8, 16):
         for m in ALIGN_MS:
             pairs = m * TOPK
@@ -447,14 +475,16 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 sorted_dev = torch.full((max(max_padded, 1),), poison, dtype=torch.int32, device=device)
                 experts_dev = torch.full((max(max_blocks, 1),), poison, dtype=torch.int32, device=device)
                 total_dev = torch.full((1,), poison, dtype=torch.int32, device=device)
-                driver.launch(
-                    functions[f"marlin_moe_align{block_size}_e128_k8"],
-                    (1, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    [ids_dev, sorted_dev, experts_dev, total_dev, m, max_padded, max_blocks],
-                    stream,
-                )
+
+                def launch_align(cuda_stream: int) -> None:
+                    driver.launch(
+                        functions[f"marlin_moe_align{block_size}_e128_k8"],
+                        (1, 1, 1), (256, 1, 1), 0,
+                        [ids_dev, sorted_dev, experts_dev, total_dev, m, max_padded, max_blocks],
+                        cuda_stream,
+                    )
+
+                launch_align(stream)
                 torch.cuda.synchronize(device)
                 got_total = int(total_dev.item())
                 assert got_total == ref_total, f"align M={m} pat={pat_idx}: total {got_total} != {ref_total}"
@@ -464,6 +494,60 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                     assert bool((sorted_dev[got_total:] == poison).all())
                 if got_total // block_size < experts_dev.numel():
                     assert bool((experts_dev[got_total // block_size :] == poison).all())
+
+                if pat_idx == 0 and m in (1, 16, 256):
+                    timings_us[f"align{block_size}_m{m}"] = {"align": _graph_time_us(launch_align)}
+
+    # Compare all five outputs against the two standalone CUDA entry points.
+    for m in ROUTER_ALIGN_MS:
+        stride = 193
+        logits = rng.standard_normal((m, stride)).astype(np.float32)
+        logits[::8] = 0.0
+        logits[1::8, 3] = np.nan
+        logits[2::8, 89] = np.inf
+        logits[3::8, 121] = -np.inf
+        bias = torch.zeros(EXPERTS, device=device)
+        for block_size in (8, 16):
+            logits_dev = _f32_np_to_bf16_tensor(logits, device)
+            capacity = m * TOPK + EXPERTS * (block_size - 1)
+            blocks = capacity // block_size
+            reference = [
+                torch.full((m * TOPK + 1,), poison, dtype=dtype, device=device)
+                for dtype in (torch.int32, torch.float32)
+            ] + [
+                torch.full((n,), poison, dtype=torch.int32, device=device)
+                for n in (capacity, blocks, 1)
+            ]
+            fused = [tensor.clone() for tensor in reference]
+
+            def launch_two(cuda_stream: int) -> None:
+                if m:
+                    driver.launch(functions["router_sigmoid_top8_bf16_cuda"],
+                                  ((m + 3) // 4, 1, 1), (128, 1, 1), 0,
+                                  [logits_dev, bias, *reference[:2], ROUTE_SCALE, stride, m], cuda_stream)
+                driver.launch(functions[f"marlin_moe_align{block_size}_e128_k8"],
+                              (1, 1, 1), (256, 1, 1), 0,
+                              [reference[0], *reference[2:], m, capacity, blocks], cuda_stream)
+
+            def launch_router_align(cuda_stream: int) -> None:
+                driver.launch(functions[f"router_sigmoid_top8_align{block_size}_e128_k8_cuda"],
+                              (1, 1, 1), (256, 1, 1), 0,
+                              [logits_dev, bias, *fused, ROUTE_SCALE, stride, m, capacity, blocks],
+                              cuda_stream)
+
+            launch_two(stream)
+            launch_router_align(stream)
+            for ref_tensor, got in zip(reference, fused, strict=True):
+                assert torch.equal(ref_tensor.view(torch.int32), got.view(torch.int32)), (
+                    f"router_align{block_size} M={m}"
+                )
+            if m:
+                # Use normal finite routing for timing. The non-finite guard exits early.
+                logits_dev.copy_(_f32_np_to_bf16_tensor(rng.standard_normal((m, stride)), device))
+                timings_us[f"router_align{block_size}_m{m}"] = {
+                    "router_then_align": _graph_time_us(launch_two),
+                    "fused": _graph_time_us(launch_router_align),
+                }
 
     # 3. Router sigmoid top-8 (BF16 & F32) parity + ties + non-finite guards.
     max_router_w_diff = 0.0
@@ -678,6 +762,8 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
     )
     dummy_ptr = torch.zeros(1, dtype=torch.float32, device=device)
 
+    caps = torch.tensor([GATE_CAP, UP_CAP], dtype=torch.float32, device=device)
+    fused_names = {name for name, *_ in inkling_moe_cuda.MXFP8_SWIGLU_CONFIGS}
     tile_max_err: dict[str, float] = {}
 
     for m in PARITY_MS:
@@ -727,33 +813,49 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
             act_dev.fill_(float("nan"))
             down_dev.fill_(float("nan"))
             final_dev.fill_(float("nan"))
-            _, fn = functions[tile_name]
-            regs = driver.registers(fn)
-            allow = max(1, min(255 * 1024 // (max(regs, 1) * threads * 4), max_shared // (shared_bytes + 1536), 4))
-            grid = sms * allow
+            fused_name = tile_name + "_swiglu"
+            names = [tile_name, fused_name] if fused_name in fused_names else [tile_name]
+            # Split-K reduction order depends on the grid. Use an identical resident
+            # grid for both entry points so parity isolates the epilogue.
+            resident = min(driver.active_blocks(functions[name][1], threads, shared_bytes)
+                           for name in names)
+            grid = sms * min(4, resident)
+            assert grid > 0
+
+            def launch_w13(name: str, output: Any, cuda_stream: int) -> None:
+                driver.launch(
+                    functions[name], (grid, 1, 1), (threads, 1, 1), shared_bytes,
+                    [x_dev, w13_marlin, output, c_tmp, dummy_ptr, caps,
+                     s13_marlin, dummy_ptr, dummy_ptr, sorted_ids, expert_ids,
+                     padded_buf, weights_dev, TOPK, 0, m, W13_N, HIDDEN, locks, 0, 0, 1],
+                    cuda_stream,
+                )
+
+            def launch_unfused(cuda_stream: int) -> None:
+                launch_w13(tile_name, gate_up_dev, cuda_stream)
+                driver.launch(
+                    functions["softcapped_swiglu_interleaved_cuda"],
+                    (pairs, (INTER + 255) // 256, 1), (128, 1, 1), 0,
+                    [gate_up_dev, act_dev, pairs, INTER, GATE_CAP, UP_CAP], cuda_stream,
+                )
 
             locks.zero_()
-            driver.launch(
-                functions[tile_name],
-                (grid, 1, 1),
-                (threads, 1, 1),
-                shared_bytes,
-                [
-                    x_dev, w13_marlin, gate_up_dev, c_tmp, dummy_ptr, dummy_ptr,
-                    s13_marlin, dummy_ptr, dummy_ptr, sorted_ids, expert_ids,
-                    padded_buf, weights_dev, TOPK, 0, m, W13_N, HIDDEN, locks,
-                    0, 0, 1,
-                ],
-                stream,
-            )
-            driver.launch(
-                functions["softcapped_swiglu_interleaved_cuda"],
-                (pairs, (INTER + 255) // 256, 1),
-                (128, 1, 1),
-                0,
-                [gate_up_dev, act_dev, pairs, INTER, GATE_CAP, UP_CAP],
-                stream,
-            )
+            launch_unfused(stream)
+            if fused_name in fused_names:
+                fused_act = torch.full_like(act_dev, float("nan"))
+
+                def launch_fused(cuda_stream: int) -> None:
+                    launch_w13(fused_name, fused_act, cuda_stream)
+
+                launch_fused(stream)
+                assert torch.equal(act_dev.view(torch.int16), fused_act.view(torch.int16)), (
+                    f"{fused_name} M={m} differed from BF16 w13 + standalone SwiGLU"
+                )
+                if m in (1, 16, 256):
+                    timings_us[f"{fused_name}_m{m}"] = {
+                        "w13_then_swiglu": _graph_time_us(launch_unfused),
+                        "fused": _graph_time_us(launch_fused),
+                    }
 
             def launch_down(activations: Any) -> None:
                 locks.zero_()
@@ -814,6 +916,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         "max_router_weight_diff": max_router_w_diff,
         "max_swiglu_diff": max_swiglu_diff,
         "max_reduce_diff": max_reduce_diff,
+        "microbench_us": timings_us,
         "tile_max_final_diff": tile_max_err,
     }
 

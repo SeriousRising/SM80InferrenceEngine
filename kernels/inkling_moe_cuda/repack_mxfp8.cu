@@ -25,8 +25,9 @@
 // - marlin_mxfp8_process_scales matches vLLM marlin_permute_scales(group_size=32) +
 //   mxfp8_marlin_process_scales ([0, 2, 1, 3] interleave) on raw uint8_t UE8M0 scales.
 // - marlin_moe_align8_e128_k8 aligns up to 256 tokens (2,048 pairs = 64 warps) across
-//   128 experts in one 256-thread CTA using 8,724 B static shared memory (< 16 KiB).
+//   128 experts in one 256-thread CTA with an exclusive warp prefix per expert.
 #include "marlin.cuh"
+#include "../marlin_moe_fast/kernel.h"
 #include <cstdint>
 
 extern "C" __global__ void marlin_repack_mxfp8(
@@ -100,21 +101,14 @@ extern "C" __global__ void marlin_repack_mxfp8(
     const uint32_t* sh_stage_int_ptr =
         reinterpret_cast<const uint32_t*>(sh_stage_ptr);
     uint32_t vals[8];
-    uint32_t b1_vals[tile_ints];
-    uint32_t b2_vals[tile_ints];
-
-#pragma unroll
-    for (int i = 0; i < tile_ints; ++i) {
-      b1_vals[i] = sh_stage_int_ptr[cur_n + sh_stride * i];
-      b2_vals[i] = sh_stage_int_ptr[cur_n + 8 + sh_stride * i];
-    }
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int cur_elem = tc_row + tc_offsets[i];
       const int cur_int = cur_elem / pack_factor;
       const int cur_pos = cur_elem % pack_factor;
-      vals[i] = (b1_vals[cur_int] >> (cur_pos * 8)) & 0xffu;
-      vals[4 + i] = (b2_vals[cur_int] >> (cur_pos * 8)) & 0xffu;
+      const uint32_t* words = sh_stage_int_ptr + cur_n + sh_stride * cur_int;
+      vals[i] = (words[0] >> (cur_pos * 8)) & 0xffu;
+      vals[4 + i] = (words[8] >> (cur_pos * 8)) & 0xffu;
     }
 
     constexpr int tile_size =
@@ -175,119 +169,16 @@ extern "C" __global__ void marlin_mxfp8_process_scales(
   const int64_t expert = static_cast<int64_t>(blockIdx.y);
   if (index >= expert_stride) return;
 
-  constexpr int interleave[4] = {0, 2, 1, 3};
-  const int64_t permuted_index =
-      (index & ~static_cast<int64_t>(3)) + interleave[index & 3];
-  const int64_t block64 = permuted_index / 64;
-  const int local = static_cast<int>(permuted_index % 64);
-  const int scale_perm = (local / 8) + 8 * (local % 8);
-  const int64_t src_flat = block64 * 64 + scale_perm;
+  // Transpose the 8x8 block after swapping the two low column bits
+  // ([0, 2, 1, 3]). Only the six in-block bits participate.
+  const int local = static_cast<int>(index & 63);
+  const int col = (local & 4) | ((local & 1) << 1) | ((local & 2) >> 1);
+  const int64_t src_flat = (index & ~int64_t{63}) + (local >> 3) + 8 * col;
   const int64_t src_g = src_flat / size_n;
   const int64_t src_n = src_flat % size_n;
   output[expert * expert_stride + index] =
       input[expert * expert_stride + src_n * static_cast<int64_t>(groups) +
             src_g];
-}
-
-// 1-CTA deterministic MoE token aligner for Inkling-2-Mini (EXPERTS=128, TOPK=8,
-// MOE_BLOCK_SIZE=8 or 16, tokens in 0..256 -> pairs <= 2048 = 64 warps).
-// Static smem: counts[64][32] (8,192 B) + offsets[129] (516 B) + warp_sums[4] (16 B)
-// = 8,724 B (< 16 KiB). Dynamic smem: 0 B.
-// Grid: (1, 1, 1), Block: (256, 1, 1).
-template <int moe_block_size>
-__device__ __forceinline__ void marlin_moe_align_e128_k8_impl(
-    const int32_t* __restrict__ topk_ids,
-    int32_t* __restrict__ sorted_token_ids,
-    int32_t* __restrict__ expert_ids,
-    int32_t* __restrict__ total_tokens_post_pad, int tokens,
-    int max_num_tokens_padded, int max_num_m_blocks) {
-  constexpr int experts = 128;
-  constexpr int topk = 8;
-  constexpr int max_warps = 64;  // 256 * 8 / 32
-  __shared__ uint32_t counts[max_warps][experts / 4];
-  __shared__ int offsets[experts + 1];
-  __shared__ int warp_sums[4];
-  if (tokens < 0 || tokens > (max_warps * 32) / topk || blockDim.x != 256) __trap();
-  const int pairs = tokens * topk;
-  const int warps = (pairs + 31) / 32;
-  const int tid = threadIdx.x;
-  const int lane = tid % 32;
-  (void)max_num_tokens_padded;
-  (void)max_num_m_blocks;
-
-  uint32_t* const flat_counts = &counts[0][0];
-  const int count_words = warps * (experts / 4);
-  for (int i = tid; i < count_words; i += 256) flat_counts[i] = 0;
-  __syncthreads();
-
-  for (int base = 0; base < pairs; base += 256) {
-    const int pair = base + tid;
-    const int expert = pair < pairs ? topk_ids[pair] : -1;
-    const unsigned peers = __match_any_sync(0xffffffffu, expert);
-    if (expert >= 0 && expert < experts && lane == __ffs(peers) - 1) {
-      // Each byte holds <= 32, so atomicAdd cannot carry across byte lanes.
-      atomicAdd(&counts[pair / 32][expert / 4],
-                static_cast<unsigned>(__popc(peers)) << ((expert & 3) * 8));
-    }
-  }
-  __syncthreads();
-
-  int padded = 0;
-  int inclusive = 0;
-  if (tid < experts) {
-    const int col = tid / 4;
-    const int shift = (tid & 3) * 8;
-    int count = 0;
-    for (int w = 0; w < warps; ++w) {
-      count += (counts[w][col] >> shift) & 0xff;
-    }
-    padded = marlin::div_ceil(count, moe_block_size) * moe_block_size;
-    inclusive = padded;
-#pragma unroll
-    for (int delta = 1; delta < 32; delta *= 2) {
-      const int previous = __shfl_up_sync(0xffffffffu, inclusive, delta);
-      if (lane >= delta) inclusive += previous;
-    }
-    if (lane == 31) warp_sums[tid / 32] = inclusive;
-  }
-  __syncthreads();
-
-  if (tid < experts) {
-    int offset = inclusive - padded;
-    for (int w = 0; w < tid / 32; ++w) offset += warp_sums[w];
-    offsets[tid] = offset;
-    if (tid == experts - 1) {
-      offsets[experts] = offset + padded;
-      *total_tokens_post_pad = offset + padded;
-    }
-  }
-  __syncthreads();
-
-  const int total = offsets[experts];
-  for (int index = tid; index < total; index += 256) {
-    sorted_token_ids[index] = pairs;
-  }
-  if (tid < experts) {
-    for (int index = offsets[tid]; index < offsets[tid + 1]; index += moe_block_size) {
-      expert_ids[index / moe_block_size] = tid;
-    }
-  }
-  __syncthreads();
-
-  for (int base = 0; base < pairs; base += 256) {
-    const int pair = base + tid;
-    const int expert = pair < pairs ? topk_ids[pair] : -1;
-    const unsigned peers = __match_any_sync(0xffffffffu, expert);
-    if (expert >= 0 && expert < experts) {
-      int rank = __popc(peers & ((1u << lane) - 1));
-      const int col = expert / 4;
-      const int shift = (expert & 3) * 8;
-      for (int w = 0; w < pair / 32; ++w) {
-        rank += (counts[w][col] >> shift) & 0xff;
-      }
-      sorted_token_ids[offsets[expert] + rank] = pair;
-    }
-  }
 }
 
 extern "C" __global__ void marlin_moe_align8_e128_k8(
@@ -296,7 +187,7 @@ extern "C" __global__ void marlin_moe_align8_e128_k8(
     int32_t* __restrict__ expert_ids,
     int32_t* __restrict__ total_tokens_post_pad, int tokens,
     int max_num_tokens_padded, int max_num_m_blocks) {
-  marlin_moe_align_e128_k8_impl<8>(topk_ids, sorted_token_ids, expert_ids,
+  sm80_moe::marlin_moe_align_e128_k8_impl<8, 64>(topk_ids, sorted_token_ids, expert_ids,
       total_tokens_post_pad, tokens, max_num_tokens_padded, max_num_m_blocks);
 }
 
@@ -306,6 +197,6 @@ extern "C" __global__ void marlin_moe_align16_e128_k8(
     int32_t* __restrict__ expert_ids,
     int32_t* __restrict__ total_tokens_post_pad, int tokens,
     int max_num_tokens_padded, int max_num_m_blocks) {
-  marlin_moe_align_e128_k8_impl<16>(topk_ids, sorted_token_ids, expert_ids,
+  sm80_moe::marlin_moe_align_e128_k8_impl<16, 64>(topk_ids, sorted_token_ids, expert_ids,
       total_tokens_post_pad, tokens, max_num_tokens_padded, max_num_m_blocks);
 }
