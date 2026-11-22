@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from dataclasses import dataclass
 from functools import partial
 import hashlib
 import json
@@ -41,6 +42,7 @@ from tools.inkling_ops_cuda import (
     TOPK_MAX_SPLITS,
     UNPADDED_VOCAB_SIZE,
     VOCAB_SIZE,
+    arguments,
     build_inkling_ops_cuda,
 )
 
@@ -218,6 +220,14 @@ def reference_markov_rnn_step(
     return state_out, latent_out
 
 
+@dataclass(frozen=True)
+class LoadedKernel:
+    name: str
+    handle: ctypes.c_void_p
+    block: tuple[int, int, int]
+    shared_memory_bytes: int
+
+
 class Driver:
     """Minimal libcuda driver loader with per-kernel SHA-256 verification."""
 
@@ -248,17 +258,26 @@ class Driver:
         if status != 0:
             raise RuntimeError(f"CUDA driver call {label} failed with status {status}")
 
-    def load_pack(self, pack_dir: Path) -> dict[str, ctypes.c_void_p]:
+    def load_pack(self, pack_dir: Path) -> dict[str, LoadedKernel]:
         manifest = json.loads((pack_dir / "manifest.json").read_text(encoding="utf-8"))
         if manifest.get("format") != "sm80-cuda-kernels/v1":
             raise RuntimeError(f"unexpected manifest format: {manifest.get('format')!r}")
 
         loaded_modules: dict[str, ctypes.c_void_p] = {}
         cubin_digests: dict[str, str] = {}
-        fns: dict[str, ctypes.c_void_p] = {}
+        fns: dict[str, LoadedKernel] = {}
+        configs = {cfg[0]: cfg for cfg in KERNEL_CONFIGS}
 
         for entry in manifest["kernels"]:
             name = entry["name"]
+            if name not in configs:
+                raise RuntimeError(f"unknown kernel {name!r}")
+            _, _, args, warps, shared, _, _ = configs[name]
+            for field, expected in (("entry_symbol", name), ("arguments", arguments(args)),
+                                    ("num_warps", warps), ("shared_memory_bytes", shared)):
+                value = entry.get(field)
+                if type(value) is not type(expected) or value != expected:
+                    raise RuntimeError(f"{name}: expected {field}={expected!r}, got {value!r}")
             cubin_name = entry["cubin"]
             expected_sha = entry["sha256"]
             if cubin_name not in cubin_digests:
@@ -295,28 +314,33 @@ class Driver:
                 ),
                 f"cuModuleGetFunction({name})",
             )
-            fns[name] = fn
+            fns[name] = LoadedKernel(name, fn, (warps * 32, 1, 1), shared)
         return fns
 
     def launch(
         self,
-        fn: ctypes.c_void_p,
+        fn: LoadedKernel,
         grid: tuple[int, int, int],
         block: tuple[int, int, int],
         stream_ptr: ctypes.c_void_p,
         *args: Any,
+        shared_mem: int = 0,
     ) -> None:
+        if block != fn.block:
+            raise RuntimeError(f"{fn.name}: expected block {fn.block}, got {block}")
+        if shared_mem != fn.shared_memory_bytes:
+            raise RuntimeError(f"{fn.name}: expected {fn.shared_memory_bytes} shared bytes, got {shared_mem}")
         arr = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
         self._check(
             self.lib.cuLaunchKernel(
-                fn,
+                fn.handle,
                 grid[0],
                 grid[1],
                 grid[2],
                 block[0],
                 block[1],
                 block[2],
-                0,
+                shared_mem,
                 stream_ptr,
                 arr,
                 None,
@@ -359,9 +383,6 @@ def _bf16_bits(values: np.ndarray) -> np.ndarray:
     return (ref.bf16_round(values).view(np.uint32) >> 16).astype(np.uint16)
 
 
-BLOCK_THREADS = {cfg[0]: 32 * cfg[3] for cfg in KERNEL_CONFIGS}
-
-
 class GpuParity:
     """Run the same NumPy fixtures as the host CUDA simulator, using raw BF16 storage."""
 
@@ -387,7 +408,8 @@ class GpuParity:
             for a in args
         ]
         stream = ctypes.c_void_p(self.torch.cuda.current_stream(self.device).cuda_stream)
-        self.driver.launch(self.fns[name], grid, (BLOCK_THREADS[name], 1, 1), stream, *packed)
+        fn = self.fns[name]
+        self.driver.launch(fn, grid, fn.block, stream, *packed)
 
 
 def check_ik7_attention(io: Any, case: dict) -> None:
@@ -728,7 +750,7 @@ def check_ik21_attention(io: Any, case: dict) -> dict:
         storage[offset:] = a.ravel()
         return io.upload(storage)[offset:].reshape(a.shape)
 
-    blocks = io.upload(states[:max(1, nb)])
+    blocks = io.upload(states[:nb] if nb else np.full(1, np.nan, np.float32))
     inputs = blocks, upload_offset(states[-1], off), io.upload(queries)
     bf16_offset = case.get("bf16_offset", 0)
     gamma = upload_offset(_bf16_bits(rng.uniform(.2, 2, (nq, h))), bf16_offset)

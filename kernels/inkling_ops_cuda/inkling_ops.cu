@@ -2100,8 +2100,9 @@ __device__ __forceinline__ void static_fir_channel(
     } else {
       xt = bf16_to_f32(x_ptr[idx]);
     }
-    if (record_window != 0 && (3 + t) < window_stride) {
-      win_base[static_cast<int64_t>(3 + t) * C + c] = xt;
+    const int64_t win_row = static_cast<int64_t>(t) + 3;
+    if (record_window != 0 && win_row < static_cast<int64_t>(window_stride)) {
+      win_base[win_row * C + c] = xt;
     }
     const float conv = h0 * w0 + h1 * w1 + h2 * w2 + xt * w3;
     const __nv_bfloat16 y_bf16 = f32_to_bf16((conv + xt) * inv_scale);

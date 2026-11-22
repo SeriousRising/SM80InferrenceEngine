@@ -4,7 +4,7 @@
 
 | Unit | Implementation evidence | State | Implementer and review |
 |---|---|---|---|
-| IK21 | Added nine optional ops to the 38-entry SM80 pack. All 47 compile with zero stack and spills. All 38 legacy kernel text sections match the baseline byte for byte. The FP32 and fused BF16 AttnRes v2 sections measure 17,024 and 29,952 bytes. | Host parity and executor pack loading verified. Device parity and timings pending. | GPT-6.2 Astra, high effort, 0 independent review rounds at implementation handoff. |
+| IK21 | Added nine optional ops to the 38-entry SM80 pack. All 47 compile with zero stack and spills. All 38 legacy kernel text sections match the baseline byte for byte. The FP32 and fused BF16 AttnRes v2 sections measure 17,024 and 29,952 bytes. | Host parity and executor pack loading verified. Device parity and timings pending. | GPT-6.2 Astra, high effort. Addressed all three findings from independent review round 1. |
 
 ## November 22 Inkling-2-Mini Wave-4 (`IK17`–`IK20`) SM80 Kernel & Executor Hill-Climb Complete (`main` `02371e5`; Colab A100 Qualified, VM131 `:18420` Untouched)
 

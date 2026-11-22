@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -822,6 +823,45 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
                 driver.load_pack(pack_dir)
 
+    def test_driver_enforces_kernel_launch_contract(self) -> None:
+        name = "static_kv_sconv4_cuda"
+        raw = b"test cubin"
+        digest = hashlib.sha256(raw).hexdigest()
+        manifest = inkling_ops_cuda.manifest_for_digests(
+            {cubin: digest for _, cubin, *_ in inkling_ops_cuda.KERNEL_CONFIGS})
+        entry = next(k for k in manifest["kernels"] if k["name"] == name)
+        lib = Mock()
+        lib.cuModuleLoadData.return_value = 0
+        lib.cuModuleGetFunction.return_value = 0
+        lib.cuLaunchKernel.return_value = 0
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ctypes, "CDLL", return_value=lib):
+            pack = Path(tmp)
+            (pack / entry["cubin"]).write_bytes(raw)
+            path = pack / "manifest.json"
+            driver = test_inkling_ops_cuda.Driver()
+            for field, value in (("num_warps", 8), ("shared_memory_bytes", 4096),
+                                 ("entry_symbol", "static_sconv4_cuda"),
+                                 ("arguments", entry["arguments"][::-1])):
+                with self.subTest(field=field):
+                    path.write_text(json.dumps(dict(manifest, kernels=[{**entry, field: value}])))
+                    with self.assertRaisesRegex(RuntimeError, field):
+                        driver.load_pack(pack)
+                    lib.cuLaunchKernel.assert_not_called()
+
+            path.write_text(json.dumps(dict(manifest, kernels=[entry])))
+            fn = driver.load_pack(pack)[name]
+            grid, stream = (1, 1, 1), ctypes.c_void_p()
+            for block in ((256, 1, 1), (32, 2, 1), (64, 1, 2)):
+                with self.subTest(block=block):
+                    with self.assertRaisesRegex(RuntimeError, "block"):
+                        driver.launch(fn, grid, block, stream)
+                    lib.cuLaunchKernel.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "shared"):
+                driver.launch(fn, grid, (64, 1, 1), stream, shared_mem=4096)
+            lib.cuLaunchKernel.assert_not_called()
+            driver.launch(fn, grid, (64, 1, 1), stream)
+            lib.cuLaunchKernel.assert_called_once()
+
 
 def _host_wrappers(source: Path, cubin: str) -> str:
     """Compile calls with manifest argument types against the actual CUDA definitions."""
@@ -946,6 +986,26 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
             for case in group["cases"]:
                 with self.subTest(group=group["group"], case=case):
                     self.assertCountEqual(check(io, case), group["kernels"])
+
+    def test_wave5_zero_blocks_uses_only_partial(self) -> None:
+        io = HostParity(self._lib)
+        h = 2304
+        partial = np.ones(h, np.float32)
+        partial[::2] = -1
+        queries = np.ones(h, np.float32)
+        gamma = test_inkling_ops_cuda._bf16_bits(queries)
+        poison = np.full(2, np.nan, np.float32)[1:]
+        self.assertNotEqual(poison.ctypes.data % 16, 0)
+        fast, fused = test_inkling_ops_cuda.ATTENTION_IK21["kernels"]
+        for label, blocks in (("nullptr", None), ("misaligned NaN", poison)):
+            with self.subTest(blocks=label):
+                out = np.full(h, np.nan, np.float32)
+                norm_out = np.full(h, 0x7fc0, np.uint16)
+                io.launch(fast, (1, 1, 1), blocks, partial, queries, out, 1, h, 0, 1, 0)
+                io.launch(fused, (1, 1, 1), blocks, partial, queries, gamma, norm_out,
+                          1, h, 0, 1, 0, 1e-6)
+                np.testing.assert_array_equal(out, partial)
+                np.testing.assert_array_equal(norm_out, test_inkling_ops_cuda._bf16_bits(partial))
 
     def test_gate_invalid_shapes_and_strides(self) -> None:
         io = HostParity(self._lib)
