@@ -1612,3 +1612,115 @@ extern "C" __global__ void __launch_bounds__(THREADS) dspark_markov_rnn_step_aug
   state_out_ptr[sr] = f32_to_bf16(term1 + term2);
   latent_aug_out_ptr[idx] = f32_to_bf16(tanhf(bf16_to_f32(raw[2LL * rank])));
 }
+
+namespace {
+
+// Each 32-bit word holds two adjacent K values. A warp reading four words
+// from each of eight rows hits a different shared-memory bank in every lane.
+__device__ __forceinline__ int gate_word(int row, int pair) {
+  return pair ^ ((row & 7) * 4);
+}
+
+template <int Rows>
+__device__ __forceinline__ void stage_gate_rows(
+    uint32_t (&tile)[Rows][32], const __nv_bfloat16* src, int first, int limit) {
+  const int lane = threadIdx.x % 32;
+#pragma unroll
+  for (int row = threadIdx.x / 32; row < Rows; row += WARPS) {
+    uint32_t bits = 0;
+    if (first + row < limit) {
+      // A BF16 subview may start on a two-byte boundary.
+      const __nv_bfloat16* pair = src + size_t(first + row) * 64 + lane * 2;
+      if ((reinterpret_cast<uintptr_t>(src) & 3) == 0) {
+        bits = *reinterpret_cast<const uint32_t*>(pair);
+      } else {
+        bits = uint32_t(__bfloat16_as_ushort(pair[0])) |
+               (uint32_t(__bfloat16_as_ushort(pair[1])) << 16);
+      }
+    }
+    tile[row][gate_word(row, lane)] = bits;
+  }
+}
+
+__device__ __forceinline__ void gate_mma(
+    float (&acc)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#ifdef INKLING_HOST_MMA
+  INKLING_HOST_MMA(acc, a0, a1, a2, a3, b0, b1);
+#else
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+
+} // namespace
+
+extern "C" __global__ void __launch_bounds__(THREADS, 4) message_gate_up_apply_tc_cuda(
+    const float* hidden_ptr, const float* message_ptr, const __nv_bfloat16* gate_bf16_ptr,
+    const __nv_bfloat16* forget_gain_w_ptr, float* out_ptr, int32_t M, int32_t H, int32_t rank) {
+  if (rank <= 0 || M <= 0 || H <= 0) return;
+  const int m0 = blockIdx.y * 16;
+  const int d0 = blockIdx.x * 32;
+  const int tid = threadIdx.x;
+  __shared__ float pre[2][16][36];
+
+  if (rank == 64) {
+    __shared__ uint32_t gate[16][32];
+    __shared__ uint32_t weights[2][32][32];
+    stage_gate_rows(gate, gate_bf16_ptr, m0, M);
+    stage_gate_rows(weights[0], forget_gain_w_ptr, d0, H);
+    stage_gate_rows(weights[1], forget_gain_w_ptr + size_t(H) * 64, d0, H);
+    __syncthreads();
+
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    const int group = lane / 4;
+    const int col0 = (warp % 4) * 8;
+    const int wrow = col0 + group;
+    const auto& w = weights[warp / 4][wrow];
+    float acc[4] = {};
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+      const int pair = step * 8 + lane % 4;
+      const int a = gate_word(group, pair);
+      const int b = gate_word(wrow, pair);
+      gate_mma(acc, gate[group][a], gate[group + 8][a],
+               gate[group][a ^ 4], gate[group + 8][a ^ 4], w[b], w[b ^ 4]);
+    }
+    const int col = col0 + 2 * (lane % 4);
+    auto& out = pre[warp / 4];
+    out[group][col] = acc[0];
+    out[group][col + 1] = acc[1];
+    out[group + 8][col] = acc[2];
+    out[group + 8][col + 1] = acc[3];
+    __syncthreads();
+  }
+
+  const int col = tid % 32;
+  const int d = d0 + col;
+  if (d >= H) return;
+#pragma unroll
+  for (int row = tid / 32; row < 16; row += WARPS) {
+    const int m = m0 + row;
+    if (m >= M) continue;
+    float f = 0.0f, g = 0.0f;
+    if (rank == 64) {
+      f = pre[0][row][col];
+      g = pre[1][row][col];
+    } else {
+      const __nv_bfloat16* gate = gate_bf16_ptr + size_t(m) * rank;
+      const __nv_bfloat16* forget = forget_gain_w_ptr + size_t(d) * rank;
+      const __nv_bfloat16* gain = forget + size_t(H) * rank;
+      for (int r = 0; r < rank; ++r) {
+        const float x = bf16_to_f32(gate[r]);
+        f = fmaf(x, bf16_to_f32(forget[r]), f);
+        g = fmaf(x, bf16_to_f32(gain[r]), g);
+      }
+    }
+    const size_t idx = size_t(m) * H + d;
+    out_ptr[idx] = (1.0f - tanhf(f)) * hidden_ptr[idx] + tanhf(g) * message_ptr[idx];
+  }
+}

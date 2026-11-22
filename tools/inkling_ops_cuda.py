@@ -641,6 +641,37 @@ KERNEL_CONFIGS: list[
         "(B, cdiv(N, 256), 1)",
         {"MARKOV_RANK": MARKOV_RANK},
     ),
+    (
+        "lm_argmax_softcap_f32_split_cuda", TOPK_CUBIN_NAME,
+        [("logits_ptr", "*fp32"), ("part_keys_ptr", "*u64"), ("part_nan_ptr", "*i32"),
+         ("V_stride", "i32"), ("V_active", "i32"), ("cap", "fp32")],
+        NUM_WARPS, 0, "(64, M, 1)", {},
+    ),
+    (
+        "lm_argmax_softcap_f32_merge_cuda", TOPK_CUBIN_NAME,
+        [("part_keys_ptr", "*u64"), ("part_nan_ptr", "*i32"), ("out_argmax_ptr", "*i32"),
+         ("map_ptr", "*i32"), ("splits", "i32"), ("V_active", "i32"), ("mapped", "i32")],
+        NUM_WARPS, 0, "(M, 1, 1)", {},
+    ),
+    (
+        "dspark_add_bias_softcap_argmax_bf16_split_cuda", TOPK_CUBIN_NAME,
+        [("base_ptr", "*bf16"), ("bias_ptr", "*bf16"), ("part_keys_ptr", "*u64"),
+         ("part_nan_ptr", "*i32"), ("V_stride", "i32"), ("V_active", "i32"), ("cap", "fp32")],
+        NUM_WARPS, 0, "(64, B, 1)", {},
+    ),
+    (
+        "lm_argmax_softcap_bf16_merge_cuda", TOPK_CUBIN_NAME,
+        [("part_keys_ptr", "*u64"), ("part_nan_ptr", "*i32"), ("out_argmax_ptr", "*i32"),
+         ("map_ptr", "*i32"), ("splits", "i32"), ("V_active", "i32"), ("mapped", "i32")],
+        NUM_WARPS, 0, "(B, 1, 1)", {},
+    ),
+    (
+        "message_gate_up_apply_tc_cuda", OPS_CUBIN_NAME,
+        [("hidden_ptr", "*fp32"), ("message_ptr", "*fp32"), ("gate_bf16_ptr", "*bf16"),
+         ("forget_gain_w_ptr", "*bf16"), ("out_ptr", "*fp32"), ("M", "i32"),
+         ("H", "i32"), ("rank", "i32")],
+        NUM_WARPS, 0, "(cdiv(N, 32), cdiv(M, 16), 1)", {},
+    ),
 ]
 
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")

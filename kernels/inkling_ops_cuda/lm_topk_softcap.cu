@@ -521,3 +521,124 @@ extern "C" __global__ void __launch_bounds__(THREADS) lm_topk_softcap_bf16_merge
     out_argmax_ptr[row] = (mapped != 0) ? map_ptr[argmax_id] : argmax_id;
   }
 }
+
+namespace {
+
+// A split needs only its highest ordered candidate and its earliest NaN.
+struct ArgmaxPartial {
+  uint64_t best;
+  int32_t nan;
+
+  __device__ __forceinline__ void combine(uint64_t candidate, int32_t first_nan) {
+    if (candidate > best) best = candidate;
+    if (first_nan < nan) nan = first_nan;
+  }
+
+  template <int Width>
+  __device__ __forceinline__ void reduce_warp() {
+#pragma unroll
+    for (int offset = Width / 2; offset; offset >>= 1) {
+      const uint64_t other = __shfl_xor_sync(0xffffffffu, best, offset);
+      const int32_t other_nan = __shfl_xor_sync(0xffffffffu, nan, offset);
+      combine(other, other_nan);
+    }
+  }
+};
+
+template <typename T>
+__device__ __forceinline__ void argmax_split(
+    const T* base, const uint16_t* bias, uint64_t* part_keys, int32_t* part_nan,
+    int32_t stride, int32_t active, float cap) {
+  if (active <= 0 || stride < active) return;
+  const unsigned splits = gridDim.x;
+  const unsigned split = blockIdx.x;
+  const unsigned chunk = 1u + (active - 1u) / splits;
+  const unsigned start = split * chunk;
+  const unsigned end = start + chunk < unsigned(active) ? start + chunk : unsigned(active);
+  const size_t row_offset = size_t(blockIdx.y) * stride;
+  ArgmaxPartial p{0, active};
+  if (start < unsigned(active)) {
+    for (unsigned idx = start + threadIdx.x; idx < end; idx += THREADS) {
+      bool is_nan;
+      uint64_t candidate;
+      if constexpr (sizeof(T) == sizeof(float)) {
+        float x = base[row_offset + idx];
+        if (cap > 0.0f) x = cap * tanhf(x / cap);
+        candidate = pack_candidate_u32(f32_to_order_key(x, is_nan), idx);
+      } else {
+        const float x = __uint_as_float(uint32_t(base[row_offset + idx]) << 16);
+        const float b = __uint_as_float(uint32_t(bias[row_offset + idx]) << 16);
+        uint16_t bits = f32_to_bf16_bits_rn(x + b);
+        if (cap > 0.0f && (bits & 0x7fffu) <= 0x7f80u) {
+          const float sum = __uint_as_float(uint32_t(bits) << 16);
+          bits = f32_to_bf16_bits_rn(cap * tanhf(sum / cap));
+        }
+        candidate = pack_candidate_u16(bf16_to_order_key_p1(bits, is_nan), idx);
+      }
+      p.combine(candidate, is_nan ? int32_t(idx) : active);
+    }
+  }
+
+  const unsigned warp = threadIdx.x / 32;
+  const unsigned lane = threadIdx.x % 32;
+  __shared__ uint64_t keys[WARPS];
+  __shared__ int32_t nans[WARPS];
+  p.reduce_warp<32>();
+  if (lane == 0) {
+    keys[warp] = p.best;
+    nans[warp] = p.nan;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    p = {lane < WARPS ? keys[lane] : 0ull, lane < WARPS ? nans[lane] : active};
+    p.reduce_warp<WARPS>();
+    if (lane == 0) {
+      const size_t out = size_t(blockIdx.y) * splits + split;
+      part_keys[out] = p.best;
+      part_nan[out] = p.nan;
+    }
+  }
+}
+
+__device__ __forceinline__ void argmax_merge(
+    const uint64_t* part_keys, const int32_t* part_nan, int32_t* out, const int32_t* map,
+    int32_t splits, int32_t active, int32_t mapped) {
+  if (threadIdx.x >= 32) return;
+  const size_t offset = size_t(blockIdx.x) * splits;
+  ArgmaxPartial p{0, active};
+  for (unsigned s = threadIdx.x; s < unsigned(splits); s += 32) {
+    p.combine(part_keys[offset + s], part_nan[offset + s]);
+  }
+  p.reduce_warp<32>();
+  if (threadIdx.x == 0) {
+    const int32_t pick = p.best ? int32_t(0xffffffffu - uint32_t(p.best)) : 0;
+    const int32_t id = p.nan < active ? p.nan : pick;
+    out[blockIdx.x] = mapped ? map[id] : id;
+  }
+}
+
+} // namespace
+
+extern "C" __global__ void __launch_bounds__(THREADS) lm_argmax_softcap_f32_split_cuda(
+    const float* logits_ptr, uint64_t* part_keys_ptr, int32_t* part_nan_ptr,
+    int32_t V_stride, int32_t V_active, float cap) {
+  argmax_split(logits_ptr, nullptr, part_keys_ptr, part_nan_ptr, V_stride, V_active, cap);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) lm_argmax_softcap_f32_merge_cuda(
+    const uint64_t* part_keys_ptr, const int32_t* part_nan_ptr, int32_t* out_argmax_ptr,
+    const int32_t* map_ptr, int32_t splits, int32_t V_active, int32_t mapped) {
+  argmax_merge(part_keys_ptr, part_nan_ptr, out_argmax_ptr, map_ptr, splits, V_active, mapped);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) dspark_add_bias_softcap_argmax_bf16_split_cuda(
+    const uint16_t* base_ptr, const uint16_t* bias_ptr, uint64_t* part_keys_ptr,
+    int32_t* part_nan_ptr, int32_t V_stride, int32_t V_active, float cap) {
+  argmax_split(base_ptr, bias_ptr, part_keys_ptr, part_nan_ptr, V_stride, V_active, cap);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) lm_argmax_softcap_bf16_merge_cuda(
+    const uint64_t* part_keys_ptr, const int32_t* part_nan_ptr, int32_t* out_argmax_ptr,
+    const int32_t* map_ptr, int32_t splits, int32_t V_active, int32_t mapped) {
+  argmax_merge(part_keys_ptr, part_nan_ptr, out_argmax_ptr, map_ptr, splits, V_active, mapped);
+}

@@ -2,7 +2,7 @@
 
 Default behavior is a dry run (writes no files, requires no GPU/nvcc/torch).
 Pass --execute in an approved SM80 GPU window to compile both cubins, verify
-parity against NumPy references across all 33 kernels, and
+parity against NumPy references across all 38 kernels, and
 measure GPU latency per case.
 """
 
@@ -17,6 +17,9 @@ from pathlib import Path
 import sys
 import tempfile
 from typing import Any
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
 
 import numpy as np
 
@@ -358,9 +361,9 @@ def _bf16_bits(values: np.ndarray) -> np.ndarray:
 class GpuParity:
     """Run the same NumPy fixtures as the host CUDA simulator, using raw BF16 storage."""
 
-    def __init__(self, torch: Any, device: Any, driver: Driver, fns: dict, stream: Any):
+    def __init__(self, torch: Any, device: Any, driver: Driver, fns: dict):
         self.torch, self.device = torch, device
-        self.driver, self.fns, self.stream = driver, fns, stream
+        self.driver, self.fns = driver, fns
 
     def upload(self, array: np.ndarray) -> Any:
         return self.torch.from_numpy(np.ascontiguousarray(array)).to(device=self.device)
@@ -379,7 +382,8 @@ class GpuParity:
             ctypes.c_float(a) if isinstance(a, float) else ctypes.c_void_p(a.data_ptr())
             for a in args
         ]
-        self.driver.launch(self.fns[name], grid, (256, 1, 1), self.stream, *packed)
+        stream = ctypes.c_void_p(self.torch.cuda.current_stream(self.device).cuda_stream)
+        self.driver.launch(self.fns[name], grid, (256, 1, 1), stream, *packed)
 
 
 def check_ik7_attention(io: Any, case: dict) -> None:
@@ -535,6 +539,143 @@ def check_ik7_markov(io: Any, case: dict) -> None:
 
 IK7_CHECKS = [(ATTENTION_IK7, check_ik7_attention), (FIR_IK7, check_ik7_fir),
               (COMMIT_IK7, check_ik7_commit), (DSPARK_IK7, check_ik7_markov)]
+
+
+ARGMAX_IK17 = {
+    "group": "greedy_argmax",
+    "kernels": ["lm_argmax_softcap_f32_split_cuda", "lm_argmax_softcap_f32_merge_cuda",
+                "dspark_add_bias_softcap_argmax_bf16_split_cuda", "lm_argmax_softcap_bf16_merge_cuda"],
+    "cases": [
+        {"dtype": dtype, "m": m, "v_active": active, "v_stride": stride, "splits": splits, "cap": cap}
+        for dtype in ("f32", "bf16")
+        for m, active, stride, splits, cap in (
+            (1, UNPADDED_VOCAB_SIZE, VOCAB_SIZE, 64, SOFTCAP),
+            (8, UNPADDED_VOCAB_SIZE, VOCAB_SIZE, 64, SOFTCAP), (8, 65000, 65536, 32, SOFTCAP),
+            (8, 8201, 8209, 1, 0.0), (8, 19, 27, 67, SOFTCAP),
+        )
+    ],
+}
+GATE_IK17 = {
+    "group": "message_gate_up_apply",
+    "kernels": ["message_gate_up_apply_tc_cuda"],
+    "cases": [
+        {"m": m, "h": h, "rank": rank}
+        for m, h, rank in ([(m, HIDDEN_SIZE, 64) for m in (1, 4, 8, 15, 16, 32)]
+                           + [(17, 37, 64), (17, 37, 19)])
+    ],
+}
+DEFAULT_CASES.extend([ARGMAX_IK17, GATE_IK17])
+
+
+def check_greedy_argmax(io: Any, case: dict, *, compare_topk: bool = False) -> dict:
+    """Return individual launches for timing after checking active rows and vocab mapping."""
+    active, stride, splits, cap = (case[k] for k in ("v_active", "v_stride", "splits", "cap"))
+    dtype = case["dtype"]
+    bf16 = dtype == "bf16"
+    rows = case.get("m", 8)
+    rng = np.random.default_rng(1701)
+    base = rng.standard_normal((8, stride), dtype=np.float32)
+    bias = rng.standard_normal((8, stride), dtype=np.float32) if bf16 else np.zeros_like(base)
+    base[0, active - 1] = 15
+    base[1, [3, active - 1]] = [5000, 10000]  # Tie only after softcap.
+    base[2, :] = -1
+    base[2, [1, active - 1]] = [-0.0, +0.0]
+    bias[2, :] = -0.0
+    base[3, [4, active - 1]] = np.nan
+    base[4, :active] = np.nan
+    (bias if bf16 else base)[5, [2, active - 1]] = np.nan
+    base[6, :] = -np.inf
+    base[6, [7, active - 1]] = np.inf
+    base[7, :] = -10
+    bias[7, :] = 0
+    base[7, [0, active - 1]] = 1
+    bias[7, active - 1] = 2**-8 if bf16 else 0  # Half a BF16 ULP rounds back to one.
+    base[:, active:] = np.resize(np.array([np.inf, 1e30, np.nan], np.float32), stride - active)
+
+    base, bias = base[:rows], bias[:rows]
+    base_d = io.upload(_bf16_bits(base) if bf16 else base)
+    split_inputs = [base_d]
+    logits = base.copy()
+    if bf16:
+        bias_d = io.upload(_bf16_bits(bias))
+        split_inputs.append(bias_d)
+        logits = ref.bf16_round(ref.bf16_round(base) + ref.bf16_round(bias))
+    expected = np.array([
+        reference_softcap_topk_row(row, v_active=active, cap=cap, bf16_mode=bf16, topk=1)[2]
+        for row in logits
+    ], dtype=np.int32)
+    vocab = rng.permutation(active).astype(np.int32) + 17
+    vocab_d = io.upload(vocab)
+    keys = io.upload(np.zeros((rows, splits), np.int64))
+    nans = io.upload(np.full((rows, splits), -1, np.int32))
+    out = io.upload(np.full(rows, -1, np.int32))
+    split_name = ("dspark_add_bias_softcap_argmax_bf16_split_cuda" if bf16
+                  else "lm_argmax_softcap_f32_split_cuda")
+    merge_name = f"lm_argmax_softcap_{dtype}_merge_cuda"
+
+    def split():
+        io.launch(split_name, (splits, rows, 1), *split_inputs, keys, nans, stride, active, cap)
+
+    def merge(mapped=0):
+        io.launch(merge_name, (rows, 1, 1), keys, nans, out, vocab_d, splits, active, mapped)
+
+    split()
+    if compare_topk:
+        legacy_logits = base_d
+        if bf16:
+            legacy_logits = io.upload(np.zeros(base.shape, np.uint16))
+            io.launch("dspark_add_bias_softcap_bf16_cuda", (rows, cdiv(active, 256), 1),
+                      *split_inputs, legacy_logits, rows, stride, active, cap)
+        # The retained reference has 16 slots per thread and 64 merge candidates per split.
+        old_splits = min(64, max(splits, cdiv(active, 4096)))
+        old_keys = io.upload(np.zeros((rows, old_splits, 64), np.int64))
+        old_nans = io.upload(np.full((rows, old_splits), -1, np.int32))
+        old_out = io.upload(np.full(rows, -1, np.int32))
+        old_values = io.upload(np.zeros((rows, 64), np.float32))
+        old_ids = io.upload(np.zeros((rows, 64), np.int32))
+        io.launch(f"lm_topk_softcap_{dtype}_split_cuda", (old_splits, rows, 1), legacy_logits,
+                  old_keys, old_nans, stride, active, 0.0 if bf16 else cap)
+        if old_splits == splits:
+            np.testing.assert_array_equal(io.download(keys), io.download(old_keys)[:, :, 0])
+            np.testing.assert_array_equal(io.download(nans), io.download(old_nans))
+
+    for mapped in (0, 1):
+        merge(mapped)
+        got = io.download(out)
+        np.testing.assert_array_equal(got, vocab[expected] if mapped else expected)
+        if compare_topk:
+            io.launch(f"lm_topk_softcap_{dtype}_merge_cuda", (rows, 1, 1), old_keys, old_nans,
+                      old_values, old_ids, old_out, vocab_d, old_splits, active, mapped)
+            np.testing.assert_array_equal(got, io.download(old_out))
+    return {split_name: split, merge_name: merge}
+
+
+def check_gate_up_apply(io: Any, case: dict) -> dict:
+    m, h, rank = (case[k] for k in ("m", "h", "rank"))
+    rng = np.random.default_rng(1702)
+    gate = ref.bf16_round(rng.standard_normal((m, rank), dtype=np.float32) * 0.25)
+    weights = ref.bf16_round(rng.standard_normal((2*h, rank), dtype=np.float32) * 0.25)
+    hidden = rng.standard_normal((m, h), dtype=np.float32)
+    message = rng.standard_normal((m, h), dtype=np.float32)
+    f, g = np.split(gate @ weights.T, 2, axis=1)
+    expected = (1 - np.tanh(f)) * hidden + np.tanh(g) * message
+    gate_d = io.upload(_bf16_bits(gate))
+    weights_d = io.upload(_bf16_bits(weights))
+    name = "message_gate_up_apply_tc_cuda"
+
+    def launch(hidden_d, message_d, out_d):
+        io.launch(name, (cdiv(h, 32), cdiv(m, 16), 1), hidden_d, message_d,
+                  gate_d, weights_d, out_d, m, h, rank)
+
+    # Use fresh inputs for each alias and time the out-of-place path with stable values.
+    for alias in ("hidden", "message", "separate"):
+        hidden_d = io.upload(hidden)
+        message_d = io.upload(message)
+        out_d = (hidden_d if alias == "hidden" else message_d if alias == "message"
+                 else io.upload(np.full_like(hidden, np.nan)))
+        launch(hidden_d, message_d, out_d)
+        np.testing.assert_allclose(io.download(out_d), expected, atol=1e-5, rtol=1e-5)
+    return {name: lambda: launch(hidden_d, message_d, out_d)}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1250,13 +1391,26 @@ def run_gpu(args: argparse.Namespace) -> dict[str, Any]:
             results.append(rec)
             print(json.dumps(rec))
 
-        io = GpuParity(torch, device, driver, fns, stream_ptr)
+        io = GpuParity(torch, device, driver, fns)
         for group, check in IK7_CHECKS:
             for case in group["cases"]:
                 check(io, case)
                 rec = {"group": group["group"], **case, "parity": "passed"}
                 results.append(rec)
                 print(json.dumps(rec))
+        from tools.test_inkling_moe_cuda import _graph_time_us
+
+        for group in (ARGMAX_IK17, GATE_IK17):
+            for case in group["cases"]:
+                launches = (check_greedy_argmax(io, case, compare_topk=True)
+                            if group is ARGMAX_IK17 else check_gate_up_apply(io, case))
+                for name, launch in launches.items():
+                    for _ in range(args.warmup):
+                        launch()
+                    us = _graph_time_us(lambda _: launch(), max(1, args.iters))
+                    rec = {"kernel": name, **case, "parity": "passed", "cuda_graph_us": round(us, 2)}
+                    results.append(rec)
+                    print(json.dumps(rec))
         return {"device": args.device, "results": results}
     finally:
         if tmp_ctx is not None:
