@@ -130,6 +130,19 @@ DEFAULT_CASES: list[dict[str, Any]] = [
             {"name": "dspark_bf16_nocap", "dtype": "bf16", "m": 2, "v_stride": VOCAB_SIZE, "v_active": UNPADDED_VOCAB_SIZE, "cap": 0.0, "mapped": 0, "special": "normal"},
         ],
     },
+    {
+        "group": "fused_projections_ik3",
+        "kernels": [
+            "unpack_qrsg_bf16_cuda",
+            "unpack_kv_bf16_cuda",
+            "message_gate_apply_fg_cuda",
+            "static_sconv4_epilogue_cuda",
+        ],
+        "cases": [
+            {"m": 1, "b": 1, "h": HIDDEN_SIZE, "q_dim": 3072, "r_dim": 384, "s_dim": 24, "g_dim": 3072, "kv_dim": KV_CHANNELS},
+            {"m": 16, "b": 4, "h": HIDDEN_SIZE, "q_dim": 3072, "r_dim": 384, "s_dim": 24, "g_dim": 3072, "kv_dim": KV_CHANNELS},
+        ],
+    },
 ]
 
 
@@ -887,6 +900,137 @@ def run_gpu(args: argparse.Namespace) -> dict[str, Any]:
 
             us = _time_launch(torch, device, launch_topk, args.warmup, args.iters)
             rec = {"case": case["name"], "dtype": case["dtype"], "m": m, "v_active": v_active, "splits": splits, "cuda_us": us, "exact": True}
+            results.append(rec)
+            print(json.dumps(rec))
+
+        # 7. Unit IK3 fused projection & sconv4 epilogue kernels
+        for case in DEFAULT_CASES[6]["cases"]:
+            m = case["m"]
+            b = case["b"]
+            h = case["h"]
+            qd, rd, sd, gd, kvd = case["q_dim"], case["r_dim"], case["s_dim"], case["g_dim"], case["kv_dim"]
+
+            # unpack_qrsg_bf16_cuda
+            packed_qrsg_np = ref.bf16_round(rng.normal(0.0, 1.0, size=(m, qd + rd + sd + gd)).astype(np.float32))
+            packed_qrsg_d = to_bf16_gpu(packed_qrsg_np)
+            q_d = torch.empty((m, qd), dtype=torch.bfloat16, device=device)
+            r_d = torch.empty((m, rd), dtype=torch.bfloat16, device=device)
+            s_d = torch.empty((m, sd), dtype=torch.bfloat16, device=device)
+            g_d = torch.empty((m, gd), dtype=torch.bfloat16, device=device)
+            driver.launch(
+                fns["unpack_qrsg_bf16_cuda"],
+                (m, cdiv(qd + rd + sd + gd, 2048), 1), (256, 1, 1), stream_ptr,
+                ctypes.c_void_p(packed_qrsg_d.data_ptr()),
+                ctypes.c_void_p(q_d.data_ptr()),
+                ctypes.c_void_p(r_d.data_ptr()),
+                ctypes.c_void_p(s_d.data_ptr()),
+                ctypes.c_void_p(g_d.data_ptr()),
+                ctypes.c_int32(m), ctypes.c_int32(qd), ctypes.c_int32(rd), ctypes.c_int32(sd), ctypes.c_int32(gd),
+            )
+
+            # unpack_kv_bf16_cuda
+            packed_kv_np = ref.bf16_round(rng.normal(0.0, 1.0, size=(m, 2 * kvd)).astype(np.float32))
+            packed_kv_d = to_bf16_gpu(packed_kv_np)
+            k_d = torch.empty((m, kvd), dtype=torch.bfloat16, device=device)
+            v_d = torch.empty((m, kvd), dtype=torch.bfloat16, device=device)
+            driver.launch(
+                fns["unpack_kv_bf16_cuda"],
+                (m, cdiv(2 * kvd, 2048), 1), (256, 1, 1), stream_ptr,
+                ctypes.c_void_p(packed_kv_d.data_ptr()),
+                ctypes.c_void_p(k_d.data_ptr()),
+                ctypes.c_void_p(v_d.data_ptr()),
+                ctypes.c_int32(m), ctypes.c_int32(kvd), ctypes.c_int32(kvd),
+            )
+
+            # message_gate_apply_fg_cuda
+            hid_np = rng.normal(0.0, 0.8, size=(m, h)).astype(np.float32)
+            msg_np = rng.normal(0.0, 0.8, size=(m, h)).astype(np.float32)
+            fg_np = rng.normal(0.0, 1.0, size=(m, 2 * h)).astype(np.float32)
+            hid_d, msg_d, fg_d = to_f32_gpu(hid_np), to_f32_gpu(msg_np), to_f32_gpu(fg_np)
+            fg_out_d = torch.empty((m, h), dtype=torch.float32, device=device)
+            ref_out_d = torch.empty((m, h), dtype=torch.float32, device=device)
+            f_sep_d = to_f32_gpu(fg_np[:, :h])
+            g_sep_d = to_f32_gpu(fg_np[:, h:])
+            driver.launch(
+                fns["message_gate_apply_fg_cuda"],
+                (m, cdiv(h, 256), 1), (256, 1, 1), stream_ptr,
+                ctypes.c_void_p(hid_d.data_ptr()),
+                ctypes.c_void_p(msg_d.data_ptr()),
+                ctypes.c_void_p(fg_d.data_ptr()),
+                ctypes.c_void_p(fg_out_d.data_ptr()),
+                ctypes.c_int32(m), ctypes.c_int32(h),
+            )
+            driver.launch(
+                fns["message_gate_apply_cuda"],
+                (m, cdiv(h, 256), 1), (256, 1, 1), stream_ptr,
+                ctypes.c_void_p(hid_d.data_ptr()),
+                ctypes.c_void_p(msg_d.data_ptr()),
+                ctypes.c_void_p(f_sep_d.data_ptr()),
+                ctypes.c_void_p(g_sep_d.data_ptr()),
+                ctypes.c_void_p(ref_out_d.data_ptr()),
+                ctypes.c_int32(m), ctypes.c_int32(h),
+            )
+            torch.cuda.synchronize(device)
+            assert np.array_equal(q_d.float().cpu().numpy(), packed_qrsg_np[:, :qd])
+            assert np.array_equal(r_d.float().cpu().numpy(), packed_qrsg_np[:, qd : qd + rd])
+            assert np.array_equal(s_d.float().cpu().numpy(), packed_qrsg_np[:, qd + rd : qd + rd + sd])
+            assert np.array_equal(g_d.float().cpu().numpy(), packed_qrsg_np[:, qd + rd + sd :])
+            assert np.array_equal(k_d.float().cpu().numpy(), packed_kv_np[:, :kvd])
+            assert np.array_equal(v_d.float().cpu().numpy(), packed_kv_np[:, kvd:])
+            assert np.array_equal(fg_out_d.cpu().numpy(), ref_out_d.cpu().numpy())
+
+            # static_sconv4_epilogue_cuda modes 1, 2, 3 bit-exact vs multi-kernel path
+            win_stride = 3 + 8
+            slot_ids = np.arange(b, dtype=np.int32)
+            starts = np.linspace(0, m, b + 1, dtype=np.int32)
+            x_np = ref.bf16_round(rng.normal(0.0, 0.6, size=(m, h)).astype(np.float32))
+            w_np = ref.bf16_round(rng.normal(0.0, 0.3, size=(h, 4)).astype(np.float32))
+            res_in_np = rng.normal(0.0, 0.8, size=(m, h)).astype(np.float32)
+            init_st = rng.normal(0.0, 0.5, size=(b, 3, h)).astype(np.float32)
+            x_d, w_d, res_in_d = to_bf16_gpu(x_np), to_bf16_gpu(w_np), to_f32_gpu(res_in_np)
+            slots_d = torch.from_numpy(slot_ids).to(device=device)
+            starts_d = torch.from_numpy(starts).to(device=device)
+            for mode in (1, 2, 3):
+                st_epi = to_f32_gpu(init_st)
+                win_epi = torch.zeros((b, win_stride, h), dtype=torch.float32, device=device)
+                res_out_epi = torch.empty((m, h), dtype=torch.float32, device=device)
+                xb_out_epi = torch.empty((m, h), dtype=torch.bfloat16, device=device)
+                driver.launch(
+                    fns["static_sconv4_epilogue_cuda"],
+                    (b, cdiv(h, 256), 1), (256, 1, 1), stream_ptr,
+                    ctypes.c_void_p(x_d.data_ptr()), ctypes.c_void_p(w_d.data_ptr()),
+                    ctypes.c_void_p(st_epi.data_ptr()), ctypes.c_void_p(win_epi.data_ptr()),
+                    ctypes.c_void_p(res_in_d.data_ptr()), ctypes.c_void_p(res_out_epi.data_ptr()),
+                    ctypes.c_void_p(xb_out_epi.data_ptr()),
+                    ctypes.c_void_p(slots_d.data_ptr()), ctypes.c_void_p(starts_d.data_ptr()),
+                    ctypes.c_int32(b), ctypes.c_int32(h), ctypes.c_int32(win_stride),
+                    ctypes.c_int32(1), ctypes.c_int32(mode),
+                )
+                st_ref = to_f32_gpu(init_st)
+                win_ref = torch.zeros((b, win_stride, h), dtype=torch.float32, device=device)
+                y_bf16_ref = torch.empty((m, h), dtype=torch.bfloat16, device=device)
+                driver.launch(
+                    fns["static_sconv4_cuda"],
+                    (b, cdiv(h, 256), 1), (256, 1, 1), stream_ptr,
+                    ctypes.c_void_p(x_d.data_ptr()), ctypes.c_void_p(w_d.data_ptr()),
+                    ctypes.c_void_p(st_ref.data_ptr()), ctypes.c_void_p(win_ref.data_ptr()),
+                    ctypes.c_void_p(y_bf16_ref.data_ptr()),
+                    ctypes.c_void_p(slots_d.data_ptr()), ctypes.c_void_p(starts_d.data_ptr()),
+                    ctypes.c_int32(b), ctypes.c_int32(h), ctypes.c_int32(win_stride), ctypes.c_int32(1),
+                )
+                torch.cuda.synchronize(device)
+                assert np.array_equal(st_epi.cpu().numpy(), st_ref.cpu().numpy())
+                assert np.array_equal(win_epi.cpu().numpy(), win_ref.cpu().numpy())
+                y_f32_ref = y_bf16_ref.float().cpu().numpy()
+                if mode == 1:
+                    assert np.array_equal(res_out_epi.cpu().numpy(), y_f32_ref)
+                elif mode == 2:
+                    assert np.array_equal(res_out_epi.cpu().numpy(), res_in_np + y_f32_ref)
+                else:
+                    xb_exp = ref.bf16_round(res_in_np + y_f32_ref)
+                    assert np.array_equal(xb_out_epi.float().cpu().numpy(), xb_exp)
+                    assert np.array_equal(res_out_epi.cpu().numpy(), xb_exp)
+            rec = {"kernel": "fused_projections_ik3", "m": m, "b": b, "exact": True}
             results.append(rec)
             print(json.dumps(rec))
 

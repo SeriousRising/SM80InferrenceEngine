@@ -124,8 +124,10 @@ const INKLING_ATTN_REQUIRED: [&str; 4] = [
     "inkling_global_attn_merge_cuda",
 ];
 
-const INKLING_ATTN_OPTIONAL: [&str; 3] = [
+const INKLING_ATTN_OPTIONAL: [&str; 5] = [
     "inkling_rel_logits_cuda",
+    "inkling_swa_prefill_bm5_cuda",
+    "inkling_global_prefill_bm5_cuda",
     "dspark_ctx_kv_rope_cache_cuda",
     "dspark_bidir_block_attn_cuda",
 ];
@@ -146,7 +148,7 @@ const INKLING_OPS_REQUIRED: [&str; 13] = [
     "lm_topk_softcap_f32_merge_cuda",
 ];
 
-const INKLING_OPS_OPTIONAL: [&str; 7] = [
+const INKLING_OPS_OPTIONAL: [&str; 11] = [
     "dflare_mix_norm_cuda",
     "fused_add_rmsnorm_bf16_cuda",
     "silu_mul_bf16_cuda",
@@ -154,6 +156,10 @@ const INKLING_OPS_OPTIONAL: [&str; 7] = [
     "dspark_add_bias_softcap_bf16_cuda",
     "lm_topk_softcap_bf16_split_cuda",
     "lm_topk_softcap_bf16_merge_cuda",
+    "unpack_qrsg_bf16_cuda",
+    "unpack_kv_bf16_cuda",
+    "message_gate_apply_fg_cuda",
+    "static_sconv4_epilogue_cuda",
 ];
 
 struct MarlinGemmConfig {
@@ -290,6 +296,22 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         &self.functions[name]
     }
 
+    pub(crate) fn has_function(&self, name: &str) -> bool {
+        self.functions.contains_key(name)
+    }
+
+    pub(crate) fn has_fused_projection_ops(&self) -> bool {
+        self.has_function("unpack_qrsg_bf16_cuda")
+            && self.has_function("unpack_kv_bf16_cuda")
+            && self.has_function("message_gate_apply_fg_cuda")
+            && self.has_function("static_sconv4_epilogue_cuda")
+    }
+
+    pub(crate) fn has_prefill_bm5_attn(&self) -> bool {
+        self.has_function("inkling_swa_prefill_bm5_cuda")
+            && self.has_function("inkling_global_prefill_bm5_cuda")
+    }
+
     pub(crate) fn config(
         &self,
         name: &str,
@@ -306,11 +328,19 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         prob_n: u32,
         prob_k: u32,
         top_k: u32,
+        exact_cache_smem: bool,
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
         if let Some(fast) = &self.nvfp4_fast {
             return fast.select(prob_m, prob_n, prob_k, top_k);
         }
-        self.select_from(&self.nvfp4_gemms, prob_m, prob_n, prob_k, top_k, false)
+        self.select_from(
+            &self.nvfp4_gemms,
+            prob_m,
+            prob_n,
+            prob_k,
+            top_k,
+            exact_cache_smem,
+        )
     }
 
     pub(crate) fn select_mxfp8(
@@ -872,6 +902,43 @@ fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ("out_ptr", "*bf16"),
             ("num_splits", "i32"),
         ],
+        "inkling_swa_prefill_bm5_cuda" => &[
+            ("q_ptr", "*bf16"),
+            ("r_ptr", "*bf16"),
+            ("rel_proj_ptr", "*bf16"),
+            ("sink_logits_ptr", "*bf16"),
+            ("gate_attn_ptr", "*bf16"),
+            ("k_cache_ptr", "*bf16"),
+            ("v_cache_ptr", "*bf16"),
+            ("slot_ids_ptr", "*i32"),
+            ("positions_ptr", "*i32"),
+            ("group_starts_ptr", "*i32"),
+            ("group_lens_ptr", "*i32"),
+            ("out_ptr", "*bf16"),
+            ("kv_cache_slot_stride", "i32"),
+            ("sliding_window_size", "i32"),
+            ("rel_extent", "i32"),
+            ("scale", "fp32"),
+        ],
+        "inkling_global_prefill_bm5_cuda" => &[
+            ("q_ptr", "*bf16"),
+            ("r_ptr", "*bf16"),
+            ("rel_proj_ptr", "*bf16"),
+            ("sink_logits_ptr", "*bf16"),
+            ("k_cache_ptr", "*bf16"),
+            ("v_cache_ptr", "*bf16"),
+            ("slot_ids_ptr", "*i32"),
+            ("positions_ptr", "*i32"),
+            ("group_starts_ptr", "*i32"),
+            ("group_lens_ptr", "*i32"),
+            ("partial_o_ptr", "*fp32"),
+            ("partial_m_ptr", "*fp32"),
+            ("partial_l_ptr", "*fp32"),
+            ("kv_cache_slot_stride", "i32"),
+            ("rel_extent", "i32"),
+            ("num_splits", "i32"),
+            ("scale", "fp32"),
+        ],
         "dspark_ctx_kv_rope_cache_cuda" => &[
             ("k_ctx_in_ptr", "*bf16"),
             ("v_ctx_in_ptr", "*bf16"),
@@ -1111,6 +1178,50 @@ fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ("splits", "i32"),
             ("V_active", "i32"),
             ("mapped", "i32"),
+        ],
+        "unpack_qrsg_bf16_cuda" => &[
+            ("packed_ptr", "*bf16"),
+            ("q_out_ptr", "*bf16"),
+            ("r_out_ptr", "*bf16"),
+            ("sink_out_ptr", "*bf16"),
+            ("gate_out_ptr", "*bf16"),
+            ("M", "i32"),
+            ("q_dim", "i32"),
+            ("r_dim", "i32"),
+            ("s_dim", "i32"),
+            ("g_dim", "i32"),
+        ],
+        "unpack_kv_bf16_cuda" => &[
+            ("packed_kv_ptr", "*bf16"),
+            ("k_out_ptr", "*bf16"),
+            ("v_out_ptr", "*bf16"),
+            ("M", "i32"),
+            ("k_dim", "i32"),
+            ("v_dim", "i32"),
+        ],
+        "message_gate_apply_fg_cuda" => &[
+            ("hidden_ptr", "*fp32"),
+            ("message_ptr", "*fp32"),
+            ("fg_pre_ptr", "*fp32"),
+            ("out_ptr", "*fp32"),
+            ("M", "i32"),
+            ("H", "i32"),
+        ],
+        "static_sconv4_epilogue_cuda" => &[
+            ("x_ptr", "*bf16"),
+            ("weight_ptr", "*bf16"),
+            ("state_ptr", "*fp32"),
+            ("window_ptr", "*fp32"),
+            ("residual_in_ptr", "*fp32"),
+            ("residual_out_ptr", "*fp32"),
+            ("x_bf16_out_ptr", "*bf16"),
+            ("slot_ids_ptr", "*i32"),
+            ("seq_starts_ptr", "*i32"),
+            ("B", "i32"),
+            ("C", "i32"),
+            ("window_stride", "i32"),
+            ("record_window", "i32"),
+            ("epilogue_mode", "i32"),
         ],
         other => {
             return Err(ExecutorError::Manifest(format!(
