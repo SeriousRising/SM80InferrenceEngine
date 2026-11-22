@@ -31,6 +31,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.inkling_attn_cuda import (
+    BM_Q,
     BN,
     CUBIN_SOURCES,
     DEFAULT_SM_COUNT,
@@ -50,6 +51,8 @@ from tools.inkling_attn_cuda import (
     RMS_NORM_EPS,
     SLIDING_WINDOW,
     STATIC_SMEM_BUDGETS,
+    bm5_global_attn_splits,
+    build_bm5_groups,
     global_attn_splits,
 )
 from tools.reference_inkling2 import (
@@ -75,7 +78,10 @@ MAX_ABS_TOL_PREP = 5e-3
 
 def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> dict[str, Any]:
     global_matrix = []
+    bm5_prefill_matrix = []
     for t_len in TEST_TS:
+        g_starts, _ = build_bm5_groups([0, t_len])
+        num_groups = len(g_starts)
         for max_pos in (1023, 1024, 2048, 8192, 16384):
             splits = global_attn_splits(t_len, max_pos, sm_count)
             global_matrix.append({
@@ -83,6 +89,14 @@ def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> 
                 "max_position": max_pos,
                 "splits": splits,
                 "ctas": t_len * KV_HEADS * splits,
+            })
+            bm5_splits = bm5_global_attn_splits(num_groups, max_pos, sm_count)
+            bm5_prefill_matrix.append({
+                "T": t_len,
+                "num_groups": num_groups,
+                "max_position": max_pos,
+                "splits": bm5_splits,
+                "ctas": num_groups * KV_HEADS * bm5_splits,
             })
     return {
         "mode": "dry-run",
@@ -100,6 +114,7 @@ def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> 
             "SLIDING_WINDOW": SLIDING_WINDOW,
             "DSPARK_BLOCK_LEN": DSPARK_BLOCK_LEN,
             "BN": BN,
+            "BM_Q": BM_Q,
         },
         "test_T_values": list(TEST_TS),
         "swa_boundary_positions": list(SWA_BOUNDARY_POSITIONS),
@@ -107,6 +122,7 @@ def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> 
         "dist_boundaries": list(DIST_BOUNDARIES),
         "global_split_sweep": list(SPLIT_SWEEP),
         "global_matrix": global_matrix,
+        "bm5_prefill_matrix": bm5_prefill_matrix,
         "dspark_ctx_lens": list(DSPARK_CTX_LENS),
         "dspark_batch_sizes": list(DSPARK_BATCH_SIZES),
         "tolerances": {
@@ -464,7 +480,9 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         "sm_count": sm_count,
         "qkv_prep": [],
         "swa_attn": [],
+        "swa_prefill_bm5": [],
         "global_attn": [],
+        "global_prefill_bm5": [],
         "dspark_attn": [],
     }
 
@@ -609,6 +627,81 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         us = _time_us(run_swa)
         results["swa_attn"].append({"case": label, "m": m, "max_abs_err": round(err, 6), "us": round(us, 2)})
 
+    # 2b. inkling_swa_prefill_bm5_cuda (q_len 1..5, causal intra-group, SWA ring wrap, multi-slot)
+    if "inkling_swa_prefill_bm5_cuda" in fns:
+        bm5_swa_cases = [
+            (f"qlen_{ql}_causal", [0, ql], np.zeros((ql,), dtype=np.int32), np.arange(100, 100 + ql, dtype=np.int32))
+            for ql in range(1, BM_Q + 1)
+        ] + [
+            (
+                "ring_wrap_bm5",
+                [0, 5],
+                np.zeros((5,), dtype=np.int32),
+                np.array([1022, 1023, 1024, 1025, 1026], dtype=np.int32),
+            ),
+            (
+                "multi_slot_batch",
+                [0, 7, 12],
+                np.array([0] * 7 + [1] * 5, dtype=np.int32),
+                np.array([98, 99, 100, 101, 102, 103, 104, 1022, 1023, 1024, 1025, 1026], dtype=np.int32),
+            ),
+            (
+                "T256_prefill_bm5",
+                [0, 256],
+                np.zeros((256,), dtype=np.int32),
+                np.arange(900, 1156, dtype=np.int32),
+            ),
+        ]
+        for label, seq_starts, slots, positions in bm5_swa_cases:
+            m = int(positions.shape[0])
+            g_starts, g_lens = build_bm5_groups(seq_starts)
+            num_groups = len(g_starts)
+            q_np = rand_bf16((m, HEADS, HEAD_DIM), std=0.35)
+            r_np = rand_bf16((m, HEADS, D_REL), std=0.35)
+            sink_np = rand_bf16((m, HEADS), std=1.5)
+            gate_np = rand_bf16((m, HEADS, HEAD_DIM), std=0.8)
+            ref = reference_inkling_attn(
+                q_np, r_np, rel_proj_np, sink_np, gate_np, swa_k_np, swa_v_np, slots, positions,
+                is_sliding=True,
+            )
+            out_t = torch.empty((m, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
+            q_t = _np_to_bf16_tensor(q_np, device)
+            r_t = _np_to_bf16_tensor(r_np, device)
+            sink_t = _np_to_bf16_tensor(sink_np, device)
+            gate_t = _np_to_bf16_tensor(gate_np, device)
+            slots_t = torch.from_numpy(slots).to(device=device)
+            pos_t = torch.from_numpy(positions).to(device=device)
+            gs_t = torch.tensor(g_starts, dtype=torch.int32, device=device)
+            gl_t = torch.tensor(g_lens, dtype=torch.int32, device=device)
+
+            def run_swa_bm5():
+                driver.launch(
+                    fns["inkling_swa_prefill_bm5_cuda"],
+                    (num_groups, KV_HEADS, 1),
+                    (128, 1, 1),
+                    0,
+                    [
+                        q_t, r_t, rel_proj_t, sink_t, gate_t, swa_k_t, swa_v_t,
+                        slots_t, pos_t, gs_t, gl_t, out_t,
+                        SLIDING_WINDOW, SLIDING_WINDOW, REL_EXTENT, scale,
+                    ],
+                    stream,
+                )
+
+            run_swa_bm5()
+            torch.cuda.synchronize(device)
+            err = float(np.max(np.abs(_bf16_tensor_to_np(out_t) - ref)))
+            if err > MAX_ABS_TOL_BF16:
+                raise AssertionError(f"swa_prefill_bm5 {label}: max_abs_err={err}")
+            us = _time_us(run_swa_bm5)
+            results["swa_prefill_bm5"].append({
+                "case": label,
+                "m": m,
+                "num_groups": num_groups,
+                "max_abs_err": round(err, 6),
+                "us": round(us, 2),
+            })
+
     # 3. inkling_global_attn_split_cuda + inkling_global_attn_merge_cuda
     g_stride = 9216
     gk_np = rand_bf16((1, g_stride, KV_HEADS, HEAD_DIM), std=0.35)
@@ -679,6 +772,108 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 "max_abs_err": round(err, 6),
                 "us": round(us, 2),
             })
+
+    # 3b. inkling_global_prefill_bm5_cuda + inkling_global_attn_merge_cuda
+    if "inkling_global_prefill_bm5_cuda" in fns:
+        gk2_np = rand_bf16((2, g_stride, KV_HEADS, HEAD_DIM), std=0.35)
+        gv2_np = rand_bf16((2, g_stride, KV_HEADS, HEAD_DIM), std=0.35)
+        gk2_t = _np_to_bf16_tensor(gk2_np, device)
+        gv2_t = _np_to_bf16_tensor(gv2_np, device)
+
+        bm5_global_cases = [
+            (
+                f"qlen_{ql}_causal",
+                [0, ql],
+                np.zeros((ql,), dtype=np.int32),
+                np.arange(100, 100 + ql, dtype=np.int32),
+                (1, 4),
+            )
+            for ql in range(1, BM_Q + 1)
+        ] + [
+            (
+                "dist1024_empty_splits",
+                [0, 6],
+                np.zeros((6,), dtype=np.int32),
+                np.array([0, 1, 1023, 1024, 1055, 1299], dtype=np.int32),
+                (1, 4, 8),
+            ),
+            (
+                "multi_slot_batch",
+                [0, 7, 13],
+                np.array([0] * 7 + [1] * 6, dtype=np.int32),
+                np.array([100, 101, 102, 103, 104, 105, 106, 1022, 1023, 1024, 1025, 1026, 1027], dtype=np.int32),
+                (1, 4),
+            ),
+            (
+                "T256_prefill_2048_bm5",
+                [0, 256],
+                np.zeros((256,), dtype=np.int32),
+                np.arange(1792, 2048, dtype=np.int32),
+                (1, bm5_global_attn_splits(len(build_bm5_groups([0, 256])[0]), 2047, sm_count)),
+            ),
+        ]
+        for label, seq_starts, slots, positions, splits_list in bm5_global_cases:
+            m = int(positions.shape[0])
+            g_starts, g_lens = build_bm5_groups(seq_starts)
+            num_groups = len(g_starts)
+            q_np = rand_bf16((m, HEADS, HEAD_DIM), std=0.35)
+            r_np = rand_bf16((m, HEADS, D_REL), std=0.35)
+            sink_np = rand_bf16((m, HEADS), std=1.5)
+            gate_np = rand_bf16((m, HEADS, HEAD_DIM), std=0.8)
+            ref = reference_inkling_attn(
+                q_np, r_np, rel_proj_np, sink_np, gate_np, gk2_np, gv2_np, slots, positions,
+                is_sliding=False,
+            )
+            q_t = _np_to_bf16_tensor(q_np, device)
+            r_t = _np_to_bf16_tensor(r_np, device)
+            sink_t = _np_to_bf16_tensor(sink_np, device)
+            gate_t = _np_to_bf16_tensor(gate_np, device)
+            slots_t = torch.from_numpy(slots).to(device=device)
+            pos_t = torch.from_numpy(positions).to(device=device)
+            gs_t = torch.tensor(g_starts, dtype=torch.int32, device=device)
+            gl_t = torch.tensor(g_lens, dtype=torch.int32, device=device)
+
+            for splits in splits_list:
+                p_o = torch.empty((m, splits, HEADS, HEAD_DIM), dtype=torch.float32, device=device)
+                p_m = torch.empty((m, splits, HEADS), dtype=torch.float32, device=device)
+                p_l = torch.empty((m, splits, HEADS), dtype=torch.float32, device=device)
+                out_t = torch.empty((m, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
+
+                def run_global_bm5(s=splits):
+                    driver.launch(
+                        fns["inkling_global_prefill_bm5_cuda"],
+                        (num_groups, s, KV_HEADS),
+                        (128, 1, 1),
+                        0,
+                        [
+                            q_t, r_t, rel_proj_t, sink_t, gk2_t, gv2_t, slots_t, pos_t,
+                            gs_t, gl_t, p_o, p_m, p_l, g_stride, REL_EXTENT, s, scale,
+                        ],
+                        stream,
+                    )
+                    driver.launch(
+                        fns["inkling_global_attn_merge_cuda"],
+                        (m, HEADS // 4, 1),
+                        (128, 1, 1),
+                        0,
+                        [p_o, p_m, p_l, gate_t, out_t, s],
+                        stream,
+                    )
+
+                run_global_bm5()
+                torch.cuda.synchronize(device)
+                err = float(np.max(np.abs(_bf16_tensor_to_np(out_t) - ref)))
+                if err > MAX_ABS_TOL_BF16:
+                    raise AssertionError(f"global_prefill_bm5 {label} splits={splits}: max_abs_err={err}")
+                us = _time_us(run_global_bm5)
+                results["global_prefill_bm5"].append({
+                    "case": label,
+                    "m": m,
+                    "num_groups": num_groups,
+                    "splits": splits,
+                    "max_abs_err": round(err, 6),
+                    "us": round(us, 2),
+                })
 
     # 4. dspark_ctx_kv_rope_cache_cuda + dspark_bidir_block_attn_cuda
     for is_sliding, stride, ctx_lens in (
