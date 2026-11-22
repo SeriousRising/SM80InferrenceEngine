@@ -188,6 +188,7 @@ fn graph_exec_kernel_params_and_update() {
 
 #[test]
 fn graph_capture_errors_propagate() {
+    const CUDA_ERROR_STREAM_CAPTURE_INVALIDATED: i32 = 901;
     let context = context();
     let stream = context.stream().unwrap();
     mock::fail_once(Operation::StreamBeginCapture);
@@ -195,9 +196,36 @@ fn graph_capture_errors_propagate() {
         stream.begin_capture(CaptureMode::ThreadLocal),
         "cuStreamBeginCapture",
     );
+    assert!(!context.is_capturing());
     stream.begin_capture(CaptureMode::ThreadLocal).unwrap();
-    mock::fail_once(Operation::StreamEndCapture);
-    expect_driver_error(stream.end_capture().map(|_| ()), "cuStreamEndCapture");
+    assert!(context.is_capturing());
+    mock::fail_once_with(
+        Operation::StreamEndCapture,
+        CUDA_ERROR_STREAM_CAPTURE_INVALIDATED,
+    );
+    assert!(matches!(
+        stream.end_capture(),
+        Err(CudaError::Driver {
+            operation: "cuStreamEndCapture",
+            code: CUDA_ERROR_STREAM_CAPTURE_INVALIDATED,
+            ..
+        })
+    ));
+    assert!(!context.is_capturing());
+}
+
+#[test]
+fn capture_tracking_clears_when_streams_close() {
+    let context = context();
+    let stream = context.stream().unwrap();
+    let other = context.stream().unwrap();
+    stream.begin_capture(CaptureMode::Relaxed).unwrap();
+    other.begin_capture(CaptureMode::Relaxed).unwrap();
+
+    stream.close().unwrap();
+    assert!(context.is_capturing());
+    drop(other);
+    assert!(!context.is_capturing());
 }
 
 #[test]
@@ -525,6 +553,7 @@ fn explicit_release_errors_propagate() {
 mod blas {
     use std::path::Path;
 
+    use super::super::blas::{StridedBytes, strided_intervals_overlap};
     use super::super::cublaslt::mock::{self as blas_mock, ALGORITHM, Call, HEURISTIC_WORKSPACE};
     use super::super::cublaslt::{self, CublasLt};
     use super::super::{Blas, Context, CudaError, DeviceBuffer, Stream};
@@ -878,9 +907,104 @@ mod blas {
     }
 
     #[test]
+    fn strided_intervals_overlap_matches_brute_force() {
+        let mut regions = Vec::new();
+        for base in [0, 1, 5, 10, u64::MAX - 1, u64::MAX] {
+            for stride in [0, 1, 2, 3, 7, u64::MAX - 1, u64::MAX] {
+                for len in 1..=4 {
+                    for count in 0..=4 {
+                        regions.push(StridedBytes {
+                            base,
+                            stride,
+                            len,
+                            count,
+                        });
+                    }
+                }
+            }
+        }
+        let start = |region: StridedBytes, index| {
+            u128::from(region.base) + u128::from(region.stride) * u128::from(index)
+        };
+        for &a in &regions {
+            for &b in &regions {
+                let expected = (0..a.count).any(|i| {
+                    let a_start = start(a, i);
+                    (0..b.count).any(|j| {
+                        let b_start = start(b, j);
+                        a_start < b_start + u128::from(b.len)
+                            && b_start < a_start + u128::from(a.len)
+                    })
+                });
+                assert_eq!(strided_intervals_overlap(a, b), expected, "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn strided_batched_gemm_accepts_disjoint_interleaved_matrices() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        let blas = blas(&context);
+        let shared = context.allocate::<u16>(32).unwrap();
+        let w = context.allocate::<u16>(64).unwrap();
+        let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
+        let gemm = |y_offset| {
+            blas.gemm_bf16_strided_batched(
+                &stream, &workspace, &shared, &w, &shared, 0, 0, y_offset, 1, 8, 8, 2, 0, 16, 16,
+            )
+        };
+        gemm(8).unwrap();
+        assert!(matches!(
+            gemm(4),
+            Err(CudaError::InvalidLaunch(
+                "strided-batched GEMM output overlaps input or weight buffer"
+            ))
+        ));
+        assert_eq!(blas_mock::matmul_algorithms().len(), 1);
+    }
+
+    #[test]
+    fn strided_batched_gemm_checks_unequal_strides_at_large_batch_count() {
+        const BATCHES: u32 = 1_000_000;
+        let context = context();
+        let stream = context.stream().unwrap();
+        let blas = blas(&context);
+        let shared = context.allocate::<u16>(48 * BATCHES as usize).unwrap();
+        let w = context.allocate::<u16>(64).unwrap();
+        let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
+        let gemm = |y_offset| {
+            blas.gemm_bf16_strided_batched(
+                &stream, &workspace, &shared, &w, &shared, 0, 0, y_offset, 1, 8, 8, BATCHES, 0, 32,
+                48,
+            )
+        };
+        gemm(8).unwrap();
+        assert!(matches!(
+            gemm(16),
+            Err(CudaError::InvalidLaunch(
+                "strided-batched GEMM output overlaps input or weight buffer"
+            ))
+        ));
+        assert_eq!(blas_mock::matmul_algorithms().len(), 1);
+    }
+
+    #[test]
+    fn strided_batched_gemm_uses_disjoint_mock_allocations_by_default() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        let blas = blas(&context);
+        let Buffers { x, w, y, workspace } = buffers(&context, 64, 8, 8);
+        blas.gemm_bf16_strided_batched(
+            &stream, &workspace, &x, &w, &y, 0, 0, 0, 64, 8, 8, 1, 0, 512, 512,
+        )
+        .unwrap();
+        assert_eq!(blas_mock::matmul_algorithms().len(), 1);
+    }
+
+    #[test]
     fn strided_batched_gemm_rejects_overlapping_device_ranges() {
         let context = context();
-        mock::use_disjoint_device_addresses();
         let stream = context.stream().unwrap();
         let blas = blas(&context);
         let shared = context.allocate::<u16>(3 * 16384).unwrap();
@@ -918,24 +1042,22 @@ mod blas {
         blas.preplan_bf16_strided_batched(WORKSPACE, 1, 8, 8, 2, 0, 8, 8)
             .unwrap();
         blas_mock::clear_calls();
-        assert!(matches!(
+        let gemm = |y_offset| {
             blas.gemm_bf16_strided_batched(
-                &stream,
-                &workspace,
-                &x,
-                &w,
-                &y,
-                0,
-                0,
-                HEURISTIC_WORKSPACE / 2,
-                1,
-                8,
-                8,
-                2,
-                0,
-                8,
-                8,
-            ),
+                &stream, &workspace, &x, &w, &y, 0, 0, y_offset, 1, 8, 8, 2, 0, 8, 8,
+            )
+        };
+        gemm(2048).unwrap();
+        assert!(matches!(
+            blas_mock::calls().as_slice(),
+            [Call::Matmul {
+                workspace_bytes: 4096,
+                ..
+            }]
+        ));
+        blas_mock::clear_calls();
+        assert!(matches!(
+            gemm(2040),
             Err(CudaError::InvalidLaunch(
                 "strided-batched GEMM workspace overlaps a matrix buffer"
             ))
@@ -946,7 +1068,6 @@ mod blas {
     #[test]
     fn strided_batched_gemm_uses_16_byte_alignment() {
         let context = context();
-        mock::use_disjoint_device_addresses();
         let stream = context.stream().unwrap();
         let blas = blas(&context);
         let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
@@ -1010,6 +1131,80 @@ mod blas {
             Err(CudaError::InvalidLaunch(_))
         ));
         assert!(blas_mock::calls().is_empty());
+    }
+
+    #[test]
+    fn strided_batched_gemm_aligns_only_workspace_used_by_the_plan() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        let blas = blas(&context);
+        let Buffers { x, w, y, workspace } = buffers(&context, 1, 8, 8);
+        let base = workspace.raw_address();
+        let misaligned = base + 256 + 16;
+        let gemm = |stride_x| {
+            workspace.allocation.pointer.set(misaligned);
+            let result = blas.gemm_bf16_strided_batched(
+                &stream, &workspace, &x, &w, &y, 0, 0, 0, 1, 8, 8, 1, 0, stride_x, 8,
+            );
+            workspace.allocation.pointer.set(base);
+            result
+        };
+        blas.preplan_bf16_strided_batched(WORKSPACE, 1, 8, 8, 1, 0, 8, 8)
+            .unwrap();
+        blas_mock::clear_calls();
+        assert!(matches!(
+            gemm(8),
+            Err(CudaError::InvalidLaunch(
+                "strided-batched GEMM workspace address must be 256-byte aligned"
+            ))
+        ));
+        assert!(blas_mock::calls().is_empty());
+        blas_mock::set_heuristic_results(vec![blas_mock::MockHeuristicResult::valid(0xA1, 0)]);
+        blas.preplan_bf16_strided_batched(WORKSPACE, 1, 8, 8, 1, 0, 0, 8)
+            .unwrap();
+        blas_mock::clear_calls();
+        gemm(0).unwrap();
+        assert!(matches!(
+            blas_mock::calls().as_slice(),
+            [Call::Matmul {
+                workspace: 0,
+                workspace_bytes: 0,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn explicit_strided_batched_preplan_preserves_cached_plans_during_capture() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        let blas = blas(&context);
+        let bf16 = |limit| blas.preplan_bf16_strided_batched(limit, 1, 8, 8, 2, 0, 8, 8);
+        let f32 = |limit| blas.preplan_bf16_to_f32_strided_batched(limit, 1, 8, 8, 2, 0, 8, 8);
+        bf16(WORKSPACE).unwrap();
+        f32(WORKSPACE).unwrap();
+        blas_mock::set_heuristic_results(vec![blas_mock::MockHeuristicResult::valid(0xA1, 16)]);
+        blas_mock::clear_calls();
+
+        for mode in [super::CaptureMode::Global, super::CaptureMode::ThreadLocal] {
+            stream.begin_capture(mode).unwrap();
+            for result in [bf16(16), f32(16)] {
+                assert!(matches!(
+                    result,
+                    Err(CudaError::InvalidLaunch(
+                        "strided-batched GEMM cannot plan or replan during stream capture"
+                    ))
+                ));
+            }
+            bf16(WORKSPACE).unwrap();
+            f32(WORKSPACE).unwrap();
+            let _graph = stream.end_capture().unwrap();
+            assert!(blas_mock::calls().is_empty());
+        }
+        bf16(16).unwrap();
+        f32(16).unwrap();
+        let calls = blas_mock::calls();
+        assert_eq!(calls.iter().filter(|c| **c == Call::DescDestroy).count(), 2);
     }
 
     #[test]

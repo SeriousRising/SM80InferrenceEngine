@@ -174,6 +174,7 @@ fn note_current_context(handle: ffi::ContextHandle) {
 struct ContextInner {
     driver: Rc<Driver>,
     handle: Cell<ffi::ContextHandle>,
+    active_captures: Cell<usize>,
 }
 
 impl ContextInner {
@@ -240,6 +241,7 @@ impl Context {
             inner: Rc::new(ContextInner {
                 driver,
                 handle: Cell::new(handle),
+                active_captures: Cell::new(0),
             }),
             info: DeviceInfo {
                 ordinal,
@@ -251,6 +253,10 @@ impl Context {
 
     pub fn make_current(&self) -> Result<()> {
         self.inner.make_current()
+    }
+
+    pub(crate) fn is_capturing(&self) -> bool {
+        self.inner.active_captures.get() != 0
     }
 
     pub(crate) fn raw_handle(&self) -> usize {
@@ -308,6 +314,7 @@ impl Context {
             inner: Rc::new(StreamInner {
                 context: Rc::clone(&self.inner),
                 handle: Cell::new(handle),
+                capturing: Cell::new(false),
                 in_flight: RefCell::new(VecDeque::new()),
                 pending: RefCell::new(Vec::new()),
                 spare_events: RefCell::new(Vec::new()),
@@ -1005,6 +1012,7 @@ struct InFlight {
 struct StreamInner {
     context: Rc<ContextInner>,
     handle: Cell<ffi::StreamHandle>,
+    capturing: Cell<bool>,
     in_flight: RefCell<VecDeque<InFlight>>,
     /// Resources of work enqueued since the last recorded event, which covers them. Submissions
     /// record no event of their own: event create + record per copy or launch dominated enqueue.
@@ -1090,7 +1098,15 @@ impl StreamInner {
         reclaim_resources(pending).and(recorded)
     }
 
+    fn clear_capture(&self) {
+        if self.capturing.replace(false) {
+            let active = &self.context.active_captures;
+            active.set(active.get() - 1);
+        }
+    }
+
     fn close(&self) -> Result<()> {
+        self.clear_capture();
         if self.handle.get().is_null() {
             return Ok(());
         }
@@ -1762,7 +1778,12 @@ impl<'ctx> Stream<'ctx> {
         self.inner
             .context
             .driver
-            .stream_begin_capture(self.inner.handle.get(), mode as i32)
+            .stream_begin_capture(self.inner.handle.get(), mode as i32)?;
+        if !self.inner.capturing.replace(true) {
+            let active = &self.inner.context.active_captures;
+            active.set(active.get() + 1);
+        }
+        Ok(())
     }
 
     /// Ends the capture and returns its graph. Always call this after a successful
@@ -1774,7 +1795,10 @@ impl<'ctx> Stream<'ctx> {
             .inner
             .context
             .driver
-            .stream_end_capture(self.inner.handle.get())?;
+            .stream_end_capture(self.inner.handle.get());
+        // cuStreamEndCapture also ends an invalidated capture.
+        self.inner.clear_capture();
+        let handle = handle?;
         Ok(Graph {
             context: Rc::clone(&self.inner.context),
             driver: Rc::clone(&self.inner.context.driver),

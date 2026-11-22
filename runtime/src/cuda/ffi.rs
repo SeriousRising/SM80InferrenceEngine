@@ -1058,7 +1058,7 @@ pub(crate) mod mock {
         context_history: Vec<usize>,
         resource_contexts: HashMap<usize, usize>,
         next_handle: usize,
-        next_device_address: Option<DevicePointer>,
+        next_device_offset: DevicePointer,
         host_allocations: Vec<Box<[u8]>>,
         functions: HashMap<usize, String>,
         launches: Vec<LaunchRecord>,
@@ -1184,14 +1184,6 @@ pub(crate) mod mock {
 
     pub(crate) fn allocations() -> Vec<(DevicePointer, usize)> {
         STATE.with(|state| state.borrow().allocations.clone())
-    }
-
-    pub(crate) fn use_disjoint_device_addresses() {
-        STATE.with(|state| {
-            let mut state = state.borrow_mut();
-            assert!(state.allocations.is_empty());
-            state.next_device_address = Some(1 << 32);
-        });
     }
 
     pub(crate) fn set_memory_info(free: usize, total: usize) {
@@ -1706,20 +1698,19 @@ pub(crate) mod mock {
     ) -> DriverResult {
         let result = record(Operation::MemoryAllocate);
         if result == 0 {
-            let mock_handle = handle() as DevicePointer;
+            const DEVICE_BASE: u64 = 1 << 32;
             let address = STATE.with(|state| {
                 let mut state = state.borrow_mut();
-                let address = if let Some(next) = &mut state.next_device_address {
-                    let address = *next;
-                    *next += (bytes as u64).next_multiple_of(256);
-                    address
-                } else {
-                    mock_handle
-                };
+                let address = DEVICE_BASE + state.next_device_offset;
+                let span = (bytes.max(1) as u64).checked_next_multiple_of(256)?;
+                state.next_device_offset = address.checked_add(span)? - DEVICE_BASE;
                 state.allocated_bytes += bytes;
                 state.allocations.push((address, bytes));
-                address
+                Some(address)
             });
+            let Some(address) = address else {
+                return 2; // CUDA_ERROR_OUT_OF_MEMORY
+            };
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe { *pointer = address };
             register(address as usize);

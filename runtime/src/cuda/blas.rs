@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::marker::PhantomData;
-use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +14,116 @@ use super::cublaslt::{
 use super::{CaptureStatus, Context, CudaError, DeviceBuffer, Resource, Result, Stream};
 
 static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StridedBytes {
+    pub(super) base: u64,
+    pub(super) stride: u64,
+    pub(super) len: u64,
+    pub(super) count: u64,
+}
+
+impl StridedBytes {
+    fn end(self) -> u128 {
+        u128::from(self.base)
+            + u128::from(self.count - 1) * u128::from(self.stride)
+            + u128::from(self.len)
+    }
+}
+
+pub(super) fn strided_intervals_overlap(mut a: StridedBytes, mut b: StridedBytes) -> bool {
+    if a.count == 0 || b.count == 0 {
+        return false;
+    }
+    if a.stride == 0 {
+        a.count = 1;
+    }
+    if b.stride == 0 {
+        b.count = 1;
+    }
+    let a_end = a.end();
+    let b_end = b.end();
+    if u128::from(a.base) >= b_end || u128::from(b.base) >= a_end {
+        return false;
+    }
+    if a.count == 1 {
+        return b.count == 1 || single_interval_overlap(a, b);
+    }
+    if b.count == 1 {
+        return single_interval_overlap(b, a);
+    }
+    if a.stride == b.stride {
+        let stride = i128::from(a.stride);
+        let delta = i128::from(a.base) - i128::from(b.base);
+        let closest = (-delta).div_euclid(stride);
+        let min_index = 1 - i128::from(b.count);
+        let max_index = i128::from(a.count) - 1;
+        return [closest, closest + 1].into_iter().any(|index| {
+            let distance = delta + index.clamp(min_index, max_index) * stride;
+            -i128::from(a.len) < distance && distance < i128::from(b.len)
+        });
+    }
+
+    // Count b starts before a ends, then exclude b intervals that end before or at a starts.
+    count_start_pairs(a, a.len - 1, b, 0) > count_start_pairs(a, 0, b, b.len)
+}
+
+fn single_interval_overlap(single: StridedBytes, series: StridedBytes) -> bool {
+    let base = u128::from(series.base);
+    let stride = u128::from(series.stride);
+    let first_end = base + u128::from(series.len);
+    let start = u128::from(single.base);
+    let index = if start < first_end {
+        0
+    } else {
+        (start - first_end) / stride + 1
+    };
+    index < u128::from(series.count) && base + index * stride < single.end()
+}
+
+// Count pairs of shifted starts with b_start <= a_start.
+fn count_start_pairs(a: StridedBytes, a_shift: u64, b: StridedBytes, b_shift: u64) -> u128 {
+    let a_base = u128::from(a.base) + u128::from(a_shift);
+    let b_base = u128::from(b.base) + u128::from(b_shift);
+    let a_stride = u128::from(a.stride);
+    let b_stride = u128::from(b.stride);
+    let a_count = u128::from(a.count);
+    let b_count = u128::from(b.count);
+    let first_a_at_or_after = |address: u128| {
+        address
+            .saturating_sub(a_base)
+            .div_ceil(a_stride)
+            .min(a_count)
+    };
+    let first = first_a_at_or_after(b_base);
+    let full = first_a_at_or_after(b_base + (b_count - 1) * b_stride);
+    let middle_count = full - first;
+    let full_pairs = (a_count - full) * b_count;
+    if middle_count == 0 {
+        return full_pairs;
+    }
+
+    let offset = a_base + first * a_stride - b_base;
+    full_pairs + middle_count + floor_sum(middle_count, b_stride, a_stride, offset)
+}
+
+// Sum floor((slope * i + offset) / divisor) for 0 <= i < count by Euclidean reduction.
+fn floor_sum(mut count: u128, mut divisor: u128, mut slope: u128, mut offset: u128) -> u128 {
+    let mut sum = 0;
+    loop {
+        sum += count * (count - 1) / 2 * (slope / divisor);
+        sum += count * (offset / divisor);
+        slope %= divisor;
+        offset %= divisor;
+        let top = slope * count + offset;
+        if top < divisor {
+            return sum;
+        }
+        count = top / divisor;
+        offset = top % divisor;
+        std::mem::swap(&mut slope, &mut divisor);
+    }
+}
 
 /// Static cuBLASLt tuning table format identifier (`--cublaslt-tuning` / `--save-cublaslt-tuning`).
 pub const CUBLASLT_TUNING_FORMAT: &str = "sm80-cublaslt-tuning/v1";
@@ -530,7 +639,6 @@ impl<'ctx> Blas<'ctx> {
             size_of::<u16>()
         };
         shape.validate(out_elem_bytes)?;
-        self.context.make_current()?;
         let plans = self.batched_plans(f32_output);
         if plans
             .borrow()
@@ -539,6 +647,12 @@ impl<'ctx> Blas<'ctx> {
         {
             return Ok(());
         }
+        if self.context.is_capturing() {
+            return Err(CudaError::InvalidLaunch(
+                "strided-batched GEMM cannot plan or replan during stream capture",
+            ));
+        }
+        self.context.make_current()?;
         let plan = if f32_output {
             self.library
                 .plan_f32_strided_batched(self.handle, shape, workspace_limit)?
@@ -566,15 +680,19 @@ impl<'ctx> Blas<'ctx> {
     ) -> Result<()> {
         self.context.make_current()?;
         let count = shape.validate(size_of::<Y>())? as usize;
-        let address_range = |what, len, base: u64, offset, stride, rows, cols, elem_bytes| {
+        let strided_bytes = |what, len, base: u64, offset, stride, rows, cols, elem_bytes| {
+            let matrix_elems = (rows as usize)
+                .checked_mul(cols as usize)
+                .ok_or(CudaError::SizeOverflow(what))?;
+            let stride = if count == 1 {
+                0
+            } else {
+                usize::try_from(stride).map_err(|_| CudaError::SizeOverflow(what))?
+            };
             let needed = (count - 1)
-                .checked_mul(usize::try_from(stride).map_err(|_| CudaError::SizeOverflow(what))?)
+                .checked_mul(stride)
                 .and_then(|tail| tail.checked_add(offset))
-                .and_then(|start| {
-                    (rows as usize)
-                        .checked_mul(cols as usize)?
-                        .checked_add(start)
-                })
+                .and_then(|start| start.checked_add(matrix_elems))
                 .ok_or(CudaError::SizeOverflow(what))?;
             if needed > len {
                 return Err(CudaError::InvalidLength {
@@ -583,15 +701,18 @@ impl<'ctx> Blas<'ctx> {
                     actual: len,
                 });
             }
-            let address_at = |index: usize| {
-                index
-                    .checked_mul(elem_bytes)
-                    .and_then(|bytes| base.checked_add(bytes as u64))
-                    .ok_or(CudaError::SizeOverflow(what))
-            };
-            Ok(address_at(offset)?..address_at(needed)?)
+            needed
+                .checked_mul(elem_bytes)
+                .and_then(|bytes| base.checked_add(bytes as u64))
+                .ok_or(CudaError::SizeOverflow(what))?;
+            Ok(StridedBytes {
+                base: base + (offset * elem_bytes) as u64,
+                stride: (stride * elem_bytes) as u64,
+                len: (matrix_elems * elem_bytes) as u64,
+                count: count as u64,
+            })
         };
-        let x_range = address_range(
+        let x_bytes = strided_bytes(
             "batched GEMM input",
             x.len(),
             x.raw_address(),
@@ -601,7 +722,7 @@ impl<'ctx> Blas<'ctx> {
             shape.k,
             size_of::<u16>(),
         )?;
-        let w_range = address_range(
+        let w_bytes = strided_bytes(
             "batched GEMM weight",
             w.len(),
             w.raw_address(),
@@ -611,7 +732,7 @@ impl<'ctx> Blas<'ctx> {
             shape.k,
             size_of::<u16>(),
         )?;
-        let y_range = address_range(
+        let y_bytes = strided_bytes(
             "batched GEMM output",
             y.len(),
             y.raw_address(),
@@ -621,61 +742,81 @@ impl<'ctx> Blas<'ctx> {
             shape.n,
             size_of::<Y>(),
         )?;
-        let workspace_addr = workspace.raw_address();
-        let workspace_bytes = workspace.byte_len();
-        let aligned = |addr| addr % u64::from(STRIDED_BATCH_ALIGNMENT_BYTES) == 0;
-        if ![x_range.start, w_range.start, y_range.start]
-            .into_iter()
-            .all(aligned)
-            || (workspace_bytes > 0 && !aligned(workspace_addr))
+        if strided_intervals_overlap(y_bytes, x_bytes)
+            || strided_intervals_overlap(y_bytes, w_bytes)
+        {
+            return Err(CudaError::InvalidLaunch(
+                "strided-batched GEMM output overlaps input or weight buffer",
+            ));
+        }
+        if [x_bytes, w_bytes, y_bytes]
+            .iter()
+            .any(|region| region.base % u64::from(STRIDED_BATCH_ALIGNMENT_BYTES) != 0)
         {
             return Err(CudaError::InvalidLaunch(
                 "strided-batched GEMM device addresses must be 16-byte aligned",
             ));
         }
-        let overlaps = |a: &Range<u64>, b: &Range<u64>| a.start < b.end && b.start < a.end;
-        if overlaps(&y_range, &x_range) || overlaps(&y_range, &w_range) {
-            return Err(CudaError::InvalidLaunch(
-                "strided-batched GEMM output overlaps input or weight buffer",
-            ));
-        }
+        let workspace_capacity = workspace.byte_len();
         let plans = self.batched_plans(f32_output);
         let needs_plan = plans
             .borrow()
             .get(&shape)
-            .is_none_or(|plan| plan.workspace_bytes > workspace_bytes);
+            .is_none_or(|plan| plan.workspace_bytes > workspace_capacity);
         if needs_plan {
             if stream.capture_status()? != CaptureStatus::None {
                 return Err(CudaError::InvalidLaunch(
                     "strided-batched GEMM needs a preplanned shape during stream capture",
                 ));
             }
-            self.preplan_strided_batched(workspace_bytes, shape, f32_output)?;
+            self.preplan_strided_batched(workspace_capacity, shape, f32_output)?;
         }
         let plans = plans.borrow();
         let plan = &plans[&shape];
-        if plan.workspace_bytes > 0 {
-            let workspace_end = workspace_addr
-                .checked_add(workspace_bytes as u64)
+        if plan.workspace_bytes > workspace_capacity {
+            return Err(CudaError::InvalidLength {
+                what: "cuBLASLt workspace",
+                expected: plan.workspace_bytes,
+                actual: workspace_capacity,
+            });
+        }
+        let active_ws_bytes = plan.workspace_bytes;
+        let workspace_addr = if active_ws_bytes == 0 {
+            0
+        } else {
+            let address = workspace.raw_address();
+            if address % 256 != 0 {
+                return Err(CudaError::InvalidLaunch(
+                    "strided-batched GEMM workspace address must be 256-byte aligned",
+                ));
+            }
+            address
+                .checked_add(active_ws_bytes as u64)
                 .ok_or(CudaError::SizeOverflow("cuBLASLt workspace"))?;
-            let workspace_range = workspace_addr..workspace_end;
-            if [&x_range, &w_range, &y_range]
+            let workspace_region = StridedBytes {
+                base: address,
+                stride: 0,
+                len: active_ws_bytes as u64,
+                count: 1,
+            };
+            if [x_bytes, w_bytes, y_bytes]
                 .into_iter()
-                .any(|range| overlaps(&workspace_range, range))
+                .any(|region| strided_intervals_overlap(workspace_region, region))
             {
                 return Err(CudaError::InvalidLaunch(
                     "strided-batched GEMM workspace overlaps a matrix buffer",
                 ));
             }
-        }
+            address
+        };
         self.library.matmul(
             self.handle,
             plan,
-            w_range.start,
-            x_range.start,
-            y_range.start,
+            w_bytes.base,
+            x_bytes.base,
+            y_bytes.base,
             workspace_addr,
-            workspace_bytes,
+            active_ws_bytes,
             stream.inner.handle.get(),
         )?;
         stream.inner.submit([

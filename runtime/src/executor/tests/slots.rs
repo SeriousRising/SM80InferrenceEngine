@@ -13,7 +13,7 @@ fn fnv(text: &str) -> u64 {
 /// allocation (handle and bytes, in order), every launch with its grid and
 /// arguments, every device and peer copy, every upload's destination and
 /// size, the upload contents recorded since they were enabled, and every
-/// download size. Device pointers are mock handles handed out in
+/// download size. Mock device addresses are assigned in
 /// allocation order, so equal traces also mean equal allocation order.
 fn driver_trace() -> String {
     format!(
@@ -163,6 +163,7 @@ fn drafter_scenario(drafter: &mut mtp::BatchedMtpDrafter<'_>) -> Observed {
 /// GPUs): the scratch allocation's size and, on select launches, the shared memory and the
 /// `scratch_stride` argument are the only trace inputs that changed (the re-review reproduced
 /// both sets of digests from the two sets of constants).
+/// Recorded again when mock device addresses moved to disjoint, size-dependent ranges.
 #[test]
 fn default_slots_keep_the_driver_trace_recorded_before_slots_were_a_choice() {
     let mut digests = Vec::new();
@@ -183,10 +184,10 @@ fn default_slots_keep_the_driver_trace_recorded_before_slots_were_a_choice() {
     assert_eq!(
         digests,
         [
-            18041193562508612545,
-            14296198241571662810,
-            15069992994299339896,
-            7405524779453606727
+            18146544115923218003,
+            4940693305312763360,
+            14149832144072457192,
+            2485819015652036793
         ]
     );
 }
@@ -399,6 +400,7 @@ fn footprint_and_memory_check_follow_the_slot_count() {
 
 /// One generator run: what the client observed and everything the driver
 /// recorded, apart from allocations.
+#[derive(Debug, Eq, PartialEq)]
 struct Run {
     observed: Observed,
     launches: Vec<mock::LaunchRecord>,
@@ -406,6 +408,49 @@ struct Run {
     uploads: Vec<mock::Upload>,
     contents: Vec<Vec<u8>>,
     downloads: Vec<usize>,
+}
+
+impl Run {
+    fn recorded(observed: Observed) -> Self {
+        Self {
+            observed,
+            launches: mock::launches(),
+            copies: mock::device_copies(),
+            uploads: mock::uploads(),
+            contents: mock::upload_contents(),
+            downloads: mock::downloads(),
+        }
+    }
+
+    fn normalize_device_addresses(&mut self) {
+        const ALLOCATION_SPACING: u64 = 1 << 40;
+        let allocations = mock::allocations();
+        let normalize = |address| {
+            let after = allocations.partition_point(|&(base, _)| base <= address);
+            if after == 0 {
+                return address;
+            }
+            let (base, bytes) = allocations[after - 1];
+            let offset = address - base;
+            if offset >= bytes as u64 {
+                return address;
+            }
+            assert!(offset < ALLOCATION_SPACING);
+            after as u64 * ALLOCATION_SPACING + offset
+        };
+        for launch in &mut self.launches {
+            for argument in &mut launch.arguments {
+                *argument = normalize(*argument);
+            }
+        }
+        for copy in &mut self.copies {
+            copy.source = normalize(copy.source);
+            copy.destination = normalize(copy.destination);
+        }
+        for upload in &mut self.uploads {
+            upload.destination = normalize(upload.destination);
+        }
+    }
 }
 
 /// Index of the conv kernels' `num_cache_lines` argument (the mock records
@@ -432,14 +477,7 @@ fn generator_run(slots: Option<usize>, mut inspect: impl FnMut(&Layer0Executor<'
     let observed = generator_scenario(&mut generator);
     inspect(generator.rank0_executor());
     inspect(generator.rank1_executor());
-    Run {
-        observed,
-        launches: mock::launches(),
-        copies: mock::device_copies(),
-        uploads: mock::uploads(),
-        contents: mock::upload_contents(),
-        downloads: mock::downloads(),
-    }
+    Run::recorded(observed)
 }
 
 /// The same four requests give the same tokens and positions with four
@@ -447,8 +485,10 @@ fn generator_run(slots: Option<usize>, mut inspect: impl FnMut(&Layer0Executor<'
 /// only the conv kernels' line count differs, and it is slots + 1.
 #[test]
 fn four_requests_run_the_same_with_four_slots_as_with_sixteen() {
-    let sixteen = generator_run(None, |_| {});
+    let mut sixteen = generator_run(None, |_| {});
+    sixteen.normalize_device_addresses();
     let mut four = generator_run(Some(4), |_| {});
+    four.normalize_device_addresses();
     assert_eq!(four.observed, sixteen.observed);
     assert!(four.observed.0.len() >= 8 && four.observed.1.len() == 4);
     let lines = |run: &Run| -> HashSet<u64> {
@@ -746,17 +786,12 @@ fn the_drafter_runs_the_same_with_four_slots_as_with_sixteen() {
         mock::clear_launches();
         mock::clear_device_copies();
         let observed = drafter_scenario(&mut drafter);
-        (
-            observed,
-            mock::launches(),
-            mock::device_copies(),
-            mock::uploads(),
-            mock::upload_contents(),
-            mock::downloads(),
-        )
+        let mut run = Run::recorded(observed);
+        run.normalize_device_addresses();
+        run
     };
     let sixteen = run(None);
-    assert!(!sixteen.1.is_empty() && !sixteen.2.is_empty());
+    assert!(!sixteen.launches.is_empty() && !sixteen.copies.is_empty());
     assert_eq!(run(Some(4)), sixteen);
 }
 

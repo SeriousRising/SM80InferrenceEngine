@@ -6235,7 +6235,6 @@ fn wave5_forward_launches_reuse_wave4_memory_and_preplan_before_capture() {
     use crate::cuda::cublaslt::mock::Call;
 
     let ctx = mock_context();
-    mock::use_disjoint_device_addresses();
     let dir = TempDir::new("wave5-forward");
     let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
     export_mock_wave5_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
