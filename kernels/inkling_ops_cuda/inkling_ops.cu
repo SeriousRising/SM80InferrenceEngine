@@ -1800,7 +1800,7 @@ __device__ __forceinline__ void stage_states(StagedResidual& staged, const float
 // Each 64-thread group computes one (state, metric). Four vector components
 // carry four adjacent legacy lanes through the original XOR reduction tree.
 __device__ __forceinline__ void staged_weights(StagedResidual& r, const float4* queries,
-                                              int ns, int nq) {
+                                              int ns, int nq, int H) {
   const int tid = threadIdx.x, lane = tid % 64;
 #pragma unroll 1
   for (int job = tid / 64; job < ns * (1 + nq); job += 4) {
@@ -1832,12 +1832,12 @@ __device__ __forceinline__ void staged_weights(StagedResidual& r, const float4* 
   if (tid < ns * (1 + nq)) {
     const int s = tid % ns, metric = tid / ns;
     const float total = finish_warp_sums(r.sm.partial[s][metric]);
-    if (metric == 0) r.sm.inv[s] = rsqrtf(total * (1.0f / FAST_H_MAX) + 1e-6f);
+    if (metric == 0) r.sm.inv[s] = rsqrtf(total * (1.0f / static_cast<float>(H)) + 1e-6f);
     else r.sm.weights[metric - 1][s] = total;
   }
   __syncthreads();
   if (tid < nq) {
-    residual_softmax(r.sm.weights[tid], r.sm.inv, ns, rsqrtf(float(FAST_H_MAX)));
+    residual_softmax(r.sm.weights[tid], r.sm.inv, ns, rsqrtf(static_cast<float>(H)));
   }
   __syncthreads();
 }
@@ -1867,7 +1867,7 @@ __device__ __forceinline__ void staged_output(const StagedResidual& r, float4* o
 }
 
 __device__ __forceinline__ void staged_norm(StagedResidual& r, const __nv_bfloat16* gamma,
-    __nv_bfloat16* out, int64_t pitch, int ns, int normalize, int nq, float eps) {
+    __nv_bfloat16* out, int64_t pitch, int ns, int normalize, int nq, int H, float eps) {
   const int tid = threadIdx.x;
   float acc[QMAX][FAST_H_ELEMS]{};
 #pragma unroll 1
@@ -1890,7 +1890,7 @@ __device__ __forceinline__ void staged_norm(StagedResidual& r, const __nv_bfloat
     save_warp_sum(sq, r.sm.norm[q]);
   }
   __syncthreads();
-  if (tid < nq) r.sm.out_inv[tid] = rsqrtf(finish_warp_sums(r.sm.norm[tid]) / FAST_H_MAX + eps);
+  if (tid < nq) r.sm.out_inv[tid] = rsqrtf(finish_warp_sums(r.sm.norm[tid]) / static_cast<float>(H) + eps);
   __syncthreads();
 #pragma unroll
   for (int q = 0; q < QMAX; ++q) if (q < nq) {
@@ -1918,12 +1918,14 @@ __device__ __forceinline__ void residual_v2(const float* blocks, const float* pa
                                 M, H, nb, nq, normalize, eps, workspace.fallback);
     return;
   }
+  // Keep runtime H opaque to ptxas constant propagation so MUFU.RSQ/FDIV match residual_token bit-for-bit.
+  const int h_rt = H + (static_cast<int>(threadIdx.x) >> 31);
   auto& r = workspace.staged;
   stage_states(r, blocks, partial, M, nb, token);
-  staged_weights(r, reinterpret_cast<const float4*>(queries), nb + 1, nq);
+  staged_weights(r, reinterpret_cast<const float4*>(queries), nb + 1, nq, h_rt);
   if constexpr (Fused) {
     staged_norm(r, gamma, bfout + int64_t(token) * H, int64_t(M) * H,
-                      nb + 1, normalize, nq, eps);
+                      nb + 1, normalize, nq, h_rt, eps);
   } else {
     staged_output(r, reinterpret_cast<float4*>(out) + int64_t(token) * ROW4,
                   int64_t(M) * ROW4, nb + 1, nq, normalize);
