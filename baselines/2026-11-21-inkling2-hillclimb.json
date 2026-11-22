@@ -1,0 +1,198 @@
+{
+  "date": "2026-11-21",
+  "host": "vm131",
+  "gpus": "2x NVIDIA GA100 CMP 170HX (64 GiB HBM2e, 74 SMs, 175 W enforced cap, SM80)",
+  "cpu": "16x Intel Xeon E5-2697 v4 @ 2.30 GHz (Broadwell AVX2, no SHA-NI), 104 GiB RAM",
+  "model": "thinkingmachines/Inkling-2-Mini",
+  "checkpoint_path": "/mnt/cmpmodel/Inkling-2-Mini",
+  "git_commit": "ea43d4c",
+  "methodology": "sybil-solutions/inference-optimisation-skill (THEORY.md ceilings, interleaved ctl -> cand -> ctl queue.sh/bench.py, 23-run ledger.jsonl, repeat winner confirmation, 122K 3-needle & 122 GiB MemWatch gates)",
+  "packages": {
+    "format": "sm80-exec/v3",
+    "target_sha256": "07aad3312b64014fbffa4c9a919d0d6bf7b641750d25d27b5003336a036bc27e",
+    "dspark_sha256": "49704bdb4233e93cdfae30daf4faf628f7ff2746b52d7eb2cb4b6f2f44666d16"
+  },
+  "kernels_verified_sm80": {
+    "status": "PASS",
+    "total_inkling2_kernels": 43,
+    "spills_bytes": 0,
+    "stack_frame_bytes": 0,
+    "inkling_moe_cuda": {"kernels": 10, "status": "PASS"},
+    "inkling_attn_cuda": {
+      "kernels": 9,
+      "cubin_sha256": "75418a1ae8f8062398023abe49613c6852e2cc3f3ff1fb55e5b28ce89f23b9e3",
+      "swa_t256_bm1_us": 631.91,
+      "swa_t256_bm5_us": 433.8,
+      "swa_bm5_regs": 108,
+      "swa_bm5_smem_bytes": 26528,
+      "global_bm5_regs": 110,
+      "global_bm5_smem_bytes": 26592,
+      "max_abs_err": 0.000244
+    },
+    "inkling_ops_cuda": {
+      "kernels": 24,
+      "cubin_sha256": "9e0990b89330adc798f8d94717af904a230dd3773809cdae4e8c9154465f5a58",
+      "fused_projections_ik3_exact": true
+    }
+  },
+  "qualified_winning_flags": [
+    "--marlin-moe-fast",
+    "--marlin-moe-fast-kernels build/kernels/marlin_moe_fast",
+    "--inkling-prefill-bm5",
+    "--inkling-prefill-last-logits",
+    "--inkling-fused-proj",
+    "--dspark-fold-cache .local/hillclimb-inkling2/fold-cache"
+  ],
+  "rejected_levers": {
+    "draft_vocab_pruning_16k_32k_64k": {
+      "dp2_c1_tok_s": 76.62,
+      "dp2_c28_tok_s": 758.18,
+      "vs_flanking_ctl_pct": -33.4,
+      "reason": "Inkling-2 SuperBPE partitions subwords (0..67999), multi-digit numbers (68000..89999), indentation (149860..149875), and space-prefixed words/symbols (149876..199997), while unpruned rank-256 MarkovHead takes only 2.24 ms/round."
+    },
+    "full_graph_buckets_1_to_64_and_dspark_graph": {
+      "dp2_c28_tok_s": 1056.5,
+      "vram_delta_gib": 0.9,
+      "ttft_short_ms": 67.0,
+      "reason": "Lazy mid-request CUDA graph captures across draining c28 batch sizes (M=56..12) stalled initial waves, added +0.90 GiB VRAM, and missed right-hand control (1080.47 tok/s)."
+    },
+    "stock_marlin_l1_only": {
+      "dp2_c28_tok_s": 1069.33,
+      "reason": "Superseded by --marlin-moe-fast (1092.38 tok/s), which combines exact smem L1 carveout with SM80 fast tiles."
+    }
+  },
+  "single_gpu_sm80_generate": {
+    "k0_dijkstra_256": {
+      "ctl_tok_s": 78.04,
+      "ctl_median_ms": 12.814,
+      "winner_tok_s": 86.12,
+      "winner_median_ms": 11.612,
+      "gain_pct": 10.35,
+      "first_diff_idx": 43
+    },
+    "k3_dijkstra_256": {
+      "ctl_tok_s": 126.95,
+      "winner_tok_s": 132.68,
+      "gain_pct": 4.51,
+      "mean_emitted": 2.429
+    },
+    "k7_math_99_eos": {
+      "i10_baseline_tok_s": 180.96,
+      "same_session_ctl_tok_s": 175.94,
+      "winner_tok_s": 193.03,
+      "winner_median_round_ms": 20.056,
+      "mean_emitted": 4.083,
+      "gain_vs_ctl_pct": 9.71,
+      "gain_vs_i10_pct": 6.67
+    },
+    "cold_prefill_1gpu": {
+      "15k_14983_ctl_tok_s": 1853.6,
+      "15k_14983_winner_tok_s": 2268.5,
+      "15k_gain_pct": 22.38,
+      "32k_32768_ctl_tok_s": 1544.6,
+      "32k_32768_winner_tok_s": 2047.8,
+      "32k_gain_pct": 32.58
+    }
+  },
+  "dp2_serve_8k_16slot_k3": {
+    "bench_py_interleaved": {
+      "controls_n10_median": {
+        "c1_decode_tok_s": 115.12,
+        "c28_aggregate_tok_s": 1055.99,
+        "prefill_8192_tok_s": 2066.8,
+        "startup_s": 138.1,
+        "mem_peak_gib": 51.87
+      },
+      "immediate_flanking_controls_mean": {
+        "c1_decode_tok_s": 114.18,
+        "c28_aggregate_tok_s": 1045.7,
+        "prefill_8192_tok_s": 2068.05
+      },
+      "winner_run1": {
+        "c1_decode_tok_s": 124.93,
+        "c28_aggregate_tok_s": 1119.39,
+        "prefill_8192_tok_s": 2395.2,
+        "ttft_short_ms": 55.0,
+        "startup_s": 140.1,
+        "mem_peak_gib": 51.81,
+        "flags": []
+      },
+      "winner_run2_repeat": {
+        "c1_decode_tok_s": 123.3,
+        "c28_aggregate_tok_s": 1135.45,
+        "prefill_8192_tok_s": 2406.1,
+        "ttft_short_ms": 55.1,
+        "startup_s": 140.1,
+        "mem_peak_gib": 51.81,
+        "flags": []
+      },
+      "winner_mean_gain_vs_flanking_pct": {
+        "c1_decode": 8.7,
+        "c28_aggregate": 7.82,
+        "prefill_8192": 16.08
+      }
+    },
+    "concurrency_sweep_256tok": {
+      "functional_checks": {
+        "thinking_split": "PASS",
+        "json_tool_call": "PASS",
+        "prefix_cache_1280_of_1518": "PASS"
+      },
+      "ctl_greedy": {"c1": 116.81, "c2": 206.26, "c8": 494.95, "c16": 790.86, "c28": 1053.15},
+      "winner_greedy": {"c1": 126.29, "c2": 213.77, "c8": 532.97, "c16": 814.27, "c28": 1130.98},
+      "ctl_sampled": {"c1": 126.84, "c2": 219.53, "c8": 479.61, "c16": 755.52, "c28": 1077.1},
+      "winner_sampled": {"c1": 113.86, "c2": 225.58, "c8": 514.85, "c16": 809.38, "c28": 1114.38}
+    }
+  },
+  "dp2_serve_131k_4slot_k3": {
+    "flanking_controls": {
+      "left": {
+        "c4_aggregate_tok_s": 327.65,
+        "prefill_15k_tok_s": 1867.5,
+        "prefill_60k_tok_s": 1208.7,
+        "long_122k_tokens": 121849,
+        "long_122k_ttft_s": 155.4,
+        "long_122k_prefill_tok_s": 784.0,
+        "long_122k_decode_tok_s": 88.44,
+        "retrieval": "3/3",
+        "mem_peak_gib": 74.48
+      },
+      "right": {
+        "c4_aggregate_tok_s": 323.01,
+        "prefill_15k_tok_s": 1841.4,
+        "prefill_60k_tok_s": 1189.3,
+        "long_122k_tokens": 121849,
+        "long_122k_ttft_s": 158.8,
+        "long_122k_prefill_tok_s": 767.4,
+        "long_122k_decode_tok_s": 79.09,
+        "retrieval": "3/3",
+        "mem_peak_gib": 74.5
+      }
+    },
+    "winner": {
+      "c4_aggregate_tok_s": 367.38,
+      "c4_gain_pct": 12.93,
+      "prefill_15k_tok_s": 2259.7,
+      "prefill_15k_gain_pct": 21.85,
+      "prefill_60k_tok_s": 1748.7,
+      "prefill_60k_gain_pct": 45.85,
+      "long_122k_tokens": 121849,
+      "long_122k_ttft_s": 92.7,
+      "long_122k_ttft_saved_s": 64.4,
+      "long_122k_prefill_tok_s": 1314.5,
+      "long_122k_prefill_gain_pct": 69.46,
+      "long_122k_decode_tok_s": 91.11,
+      "retrieval": "3/3",
+      "mem_peak_gib": 74.4,
+      "flags": [],
+      "warm_prefix_cache_124k": {
+        "prompt_tokens": 123600,
+        "cold_ttft_s": 99.616,
+        "cold_prefill_tok_s": 1240.8,
+        "warm_ttft_s": 0.715,
+        "warm_cached_tokens": 123392,
+        "needle_exact": true
+      }
+    }
+  }
+}
