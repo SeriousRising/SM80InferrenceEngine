@@ -945,6 +945,36 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
                       keys, nans, out, vocab, splits, active, 1)
             np.testing.assert_array_equal(out, vocab[[317, 23]])
 
+    def test_ik17_invalid_argmax_shapes_do_not_read_stale_scratch_or_oob_map(self) -> None:
+        io = HostParity(self._lib)
+        splits = 4
+        # Oversized map where indices >= 4 hold poison -999 so any stale lookup fails loudly.
+        vocab = np.array([100, 101, 102, 103] + [-999] * 32, dtype=np.int32)
+        stale_key = (np.uint64(0xFF80) << np.uint64(32)) | np.uint64(0xFFFFFFFF - 19)
+        f32_buf = np.zeros(16, dtype=np.float32)
+        bf16_buf = np.zeros(16, dtype=np.uint16)
+        for dtype in ("f32", "bf16"):
+            for active, stride, expected in ((0, 0, 0), (-1, 0, 0), (4, 3, 100)):
+                keys = np.full((2, splits), stale_key, dtype=np.uint64)
+                nans = np.full((2, splits), 19, dtype=np.int32)
+                out = np.full(2, -7, dtype=np.int32)
+                if dtype == "f32":
+                    io.launch("lm_argmax_softcap_f32_split_cuda", (splits, 2, 1),
+                              f32_buf, keys, nans, stride, active, 30.0)
+                else:
+                    io.launch("dspark_add_bias_softcap_argmax_bf16_split_cuda", (splits, 2, 1),
+                              bf16_buf, bf16_buf, keys, nans, stride, active, 30.0)
+                io.launch(f"lm_argmax_softcap_{dtype}_merge_cuda", (2, 1, 1),
+                          keys, nans, out, vocab, splits, active, 1)
+                np.testing.assert_array_equal(out, [expected, expected])
+            # Also guard merge called standalone with stale winner >= active or negative nan.
+            keys = np.full((2, splits), stale_key, dtype=np.uint64)
+            nans = np.array([[-5, 19, 19, 19], [19, 19, 19, 19]], dtype=np.int32)
+            out = np.full(2, -7, dtype=np.int32)
+            io.launch(f"lm_argmax_softcap_{dtype}_merge_cuda", (2, 1, 1),
+                      keys, nans, out, vocab, splits, 4, 1)
+            np.testing.assert_array_equal(out, [100, 100])
+
     def test_ik17_gate_mma_lanes_and_aliases(self) -> None:
         io = HostParity(self._lib)
         for m in (1, 4, 8, 15, 16, 32):

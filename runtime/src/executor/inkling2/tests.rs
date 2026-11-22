@@ -5459,3 +5459,161 @@ fn inkling2_wave3_manifest_checks_optional_abis_shared_memory_and_stride() {
             .has_swa_splitk_attn()
     );
 }
+
+#[test]
+fn inkling2_ik17_ops_manifest_loads_legacy_and_extended_packs() {
+    let ctx = mock_context();
+    let dir = TempDir::new("ik17-ops-manifest");
+    let dirs = write_mock_kernel_packs(&dir.0, true);
+    // Legacy pack without IK17 optional symbols still loads cleanly.
+    Inkling2Kernels::load(&ctx, &dirs).unwrap();
+
+    let ops_sha = sha256(b"mock inkling_ops cubin").hex();
+    let topk_sha = sha256(b"mock lm_topk_softcap cubin").hex();
+    let ik17_specs = [
+        kernel_json(
+            "lm_argmax_softcap_f32_split_cuda",
+            "lm_topk_softcap.cubin",
+            &topk_sha,
+            &[
+                ("logits_ptr", "*fp32"),
+                ("part_keys_ptr", "*u64"),
+                ("part_nan_ptr", "*i32"),
+                ("V_stride", "i32"),
+                ("V_active", "i32"),
+                ("cap", "fp32"),
+            ],
+            8,
+            1,
+            0,
+            "(64, M, 1)",
+            &[],
+        ),
+        kernel_json(
+            "lm_argmax_softcap_f32_merge_cuda",
+            "lm_topk_softcap.cubin",
+            &topk_sha,
+            &[
+                ("part_keys_ptr", "*u64"),
+                ("part_nan_ptr", "*i32"),
+                ("out_argmax_ptr", "*i32"),
+                ("map_ptr", "*i32"),
+                ("splits", "i32"),
+                ("V_active", "i32"),
+                ("mapped", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(M, 1, 1)",
+            &[],
+        ),
+        kernel_json(
+            "dspark_add_bias_softcap_argmax_bf16_split_cuda",
+            "lm_topk_softcap.cubin",
+            &topk_sha,
+            &[
+                ("base_ptr", "*bf16"),
+                ("bias_ptr", "*bf16"),
+                ("part_keys_ptr", "*u64"),
+                ("part_nan_ptr", "*i32"),
+                ("V_stride", "i32"),
+                ("V_active", "i32"),
+                ("cap", "fp32"),
+            ],
+            8,
+            1,
+            0,
+            "(64, B, 1)",
+            &[],
+        ),
+        kernel_json(
+            "lm_argmax_softcap_bf16_merge_cuda",
+            "lm_topk_softcap.cubin",
+            &topk_sha,
+            &[
+                ("part_keys_ptr", "*u64"),
+                ("part_nan_ptr", "*i32"),
+                ("out_argmax_ptr", "*i32"),
+                ("map_ptr", "*i32"),
+                ("splits", "i32"),
+                ("V_active", "i32"),
+                ("mapped", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(B, 1, 1)",
+            &[],
+        ),
+        kernel_json(
+            "message_gate_up_apply_tc_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("hidden_ptr", "*fp32"),
+                ("message_ptr", "*fp32"),
+                ("gate_bf16_ptr", "*bf16"),
+                ("forget_gain_w_ptr", "*bf16"),
+                ("out_ptr", "*fp32"),
+                ("M", "i32"),
+                ("H", "i32"),
+                ("rank", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(cdiv(N, 32), cdiv(M, 16), 1)",
+            &[],
+        ),
+    ];
+
+    let path = dirs.inkling_ops_cuda.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for entry in &ik17_specs {
+        manifest["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::from_str(entry).unwrap());
+    }
+    let extended = serde_json::to_string_pretty(&manifest).unwrap();
+    std::fs::write(&path, &extended).unwrap();
+    Inkling2Kernels::load(&ctx, &dirs).unwrap();
+
+    for name in [
+        "lm_argmax_softcap_f32_split_cuda",
+        "lm_argmax_softcap_f32_merge_cuda",
+        "dspark_add_bias_softcap_argmax_bf16_split_cuda",
+        "lm_argmax_softcap_bf16_merge_cuda",
+        "message_gate_up_apply_tc_cuda",
+    ] {
+        let mut bad: serde_json::Value = serde_json::from_str(&extended).unwrap();
+        let spec = bad["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|spec| spec["name"] == name)
+            .unwrap();
+        spec["arguments"].as_array_mut().unwrap().pop();
+        std::fs::write(&path, bad.to_string()).unwrap();
+        assert!(matches!(
+            Inkling2Kernels::load(&ctx, &dirs),
+            Err(ExecutorError::KernelArgumentMismatch(kernel)) if kernel == name
+        ));
+
+        let mut bad_smem: serde_json::Value = serde_json::from_str(&extended).unwrap();
+        let spec = bad_smem["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|spec| spec["name"] == name)
+            .unwrap();
+        spec["shared_memory_bytes"] = 8.into();
+        std::fs::write(&path, bad_smem.to_string()).unwrap();
+        assert!(matches!(
+            Inkling2Kernels::load(&ctx, &dirs),
+            Err(ExecutorError::Manifest(msg)) if msg.contains(name)
+        ));
+    }
+}

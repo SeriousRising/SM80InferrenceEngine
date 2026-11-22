@@ -1665,7 +1665,7 @@ extern "C" __global__ void __launch_bounds__(THREADS, 4) message_gate_up_apply_t
   const int m0 = blockIdx.y * 16;
   const int d0 = blockIdx.x * 32;
   const int tid = threadIdx.x;
-  __shared__ float pre[2][16][36];
+  __shared__ float pre[2][16][40];
 
   if (rank == 64) {
     __shared__ uint32_t gate[16][32];

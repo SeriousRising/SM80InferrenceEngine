@@ -184,7 +184,7 @@ const INKLING_OPS_REQUIRED: [&str; 13] = [
     "lm_topk_softcap_f32_merge_cuda",
 ];
 
-const INKLING_OPS_OPTIONAL: [&str; 20] = [
+const INKLING_OPS_OPTIONAL: [&str; 25] = [
     "dflare_mix_norm_cuda",
     "fused_add_rmsnorm_bf16_cuda",
     "silu_mul_bf16_cuda",
@@ -205,6 +205,11 @@ const INKLING_OPS_OPTIONAL: [&str; 20] = [
     "sconv4_commit_batched_cuda",
     "dspark_pack_rnn_in_cuda",
     "dspark_markov_rnn_step_aug_cuda",
+    "lm_argmax_softcap_f32_split_cuda",
+    "lm_argmax_softcap_f32_merge_cuda",
+    "dspark_add_bias_softcap_argmax_bf16_split_cuda",
+    "lm_argmax_softcap_bf16_merge_cuda",
+    "message_gate_up_apply_tc_cuda",
 ];
 
 struct MarlinGemmConfig {
@@ -1614,6 +1619,42 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             ("B", "i32"),
             ("rank", "i32"),
             ("rank_aug_stride", "i32"),
+        ],
+        "lm_argmax_softcap_f32_split_cuda" => &[
+            ("logits_ptr", "*fp32"),
+            ("part_keys_ptr", "*u64"),
+            ("part_nan_ptr", "*i32"),
+            ("V_stride", "i32"),
+            ("V_active", "i32"),
+            ("cap", "fp32"),
+        ],
+        "lm_argmax_softcap_f32_merge_cuda" | "lm_argmax_softcap_bf16_merge_cuda" => &[
+            ("part_keys_ptr", "*u64"),
+            ("part_nan_ptr", "*i32"),
+            ("out_argmax_ptr", "*i32"),
+            ("map_ptr", "*i32"),
+            ("splits", "i32"),
+            ("V_active", "i32"),
+            ("mapped", "i32"),
+        ],
+        "dspark_add_bias_softcap_argmax_bf16_split_cuda" => &[
+            ("base_ptr", "*bf16"),
+            ("bias_ptr", "*bf16"),
+            ("part_keys_ptr", "*u64"),
+            ("part_nan_ptr", "*i32"),
+            ("V_stride", "i32"),
+            ("V_active", "i32"),
+            ("cap", "fp32"),
+        ],
+        "message_gate_up_apply_tc_cuda" => &[
+            ("hidden_ptr", "*fp32"),
+            ("message_ptr", "*fp32"),
+            ("gate_bf16_ptr", "*bf16"),
+            ("forget_gain_w_ptr", "*bf16"),
+            ("out_ptr", "*fp32"),
+            ("M", "i32"),
+            ("H", "i32"),
+            ("rank", "i32"),
         ],
         other => {
             return Err(ExecutorError::Manifest(format!(

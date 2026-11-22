@@ -549,7 +549,14 @@ template <typename T>
 __device__ __forceinline__ void argmax_split(
     const T* base, const uint16_t* bias, uint64_t* part_keys, int32_t* part_nan,
     int32_t stride, int32_t active, float cap) {
-  if (active <= 0 || stride < active) return;
+  if (active <= 0 || stride < active) {
+    if (threadIdx.x == 0) {
+      const size_t out = size_t(blockIdx.y) * gridDim.x + blockIdx.x;
+      part_keys[out] = 0ull;
+      part_nan[out] = active > 0 ? active : 0;
+    }
+    return;
+  }
   const unsigned splits = gridDim.x;
   const unsigned split = blockIdx.x;
   const unsigned chunk = 1u + (active - 1u) / splits;
@@ -603,6 +610,10 @@ __device__ __forceinline__ void argmax_split(
 __device__ __forceinline__ void argmax_merge(
     const uint64_t* part_keys, const int32_t* part_nan, int32_t* out, const int32_t* map,
     int32_t splits, int32_t active, int32_t mapped) {
+  if (splits <= 0 || active <= 0) {
+    if (threadIdx.x == 0) out[blockIdx.x] = 0;
+    return;
+  }
   if (threadIdx.x >= 32) return;
   const size_t offset = size_t(blockIdx.x) * splits;
   ArgmaxPartial p{0, active};
@@ -611,8 +622,9 @@ __device__ __forceinline__ void argmax_merge(
   }
   p.reduce_warp<32>();
   if (threadIdx.x == 0) {
-    const int32_t pick = p.best ? int32_t(0xffffffffu - uint32_t(p.best)) : 0;
-    const int32_t id = p.nan < active ? p.nan : pick;
+    const int32_t raw_pick = p.best ? int32_t(0xffffffffu - uint32_t(p.best)) : 0;
+    const int32_t pick = (raw_pick >= 0 && raw_pick < active) ? raw_pick : 0;
+    const int32_t id = (p.nan >= 0 && p.nan < active) ? p.nan : pick;
     out[blockIdx.x] = mapped ? map[id] : id;
   }
 }
