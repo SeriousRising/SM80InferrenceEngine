@@ -60,9 +60,11 @@ STATIC_SMEM_BUDGETS: dict[str, int] = {
     "inkling_qkv_prep_cuda": 0,
     "inkling_rel_logits_cuda": 64,
     "inkling_swa_attn_cuda": 19_440,
+    "inkling_swa_attn_split_cuda": 20_720,
     "inkling_global_attn_split_cuda": 19_440,
     "inkling_global_attn_merge_cuda": 0,
     "inkling_swa_prefill_bm5_cuda": 26_592,
+    "inkling_swa_prefill_bm5_split_cuda": 27_872,
     "inkling_global_prefill_bm5_cuda": 26_592,
     "inkling_swa_prefill_bm20_cuda": 37_104,
     "inkling_global_prefill_bm20_cuda": 37_104,
@@ -322,6 +324,23 @@ KERNEL_CONFIGS: list[
             ("global", GLOBAL_PREFILL_BM5_ARGUMENTS, "(M, N, 8)", {}),
         )
     ],
+    *[
+        (
+            name, REL_ATTN_CUBIN,
+            [*args[:-3], ("sliding_window_size", "i32"), *args[-3:]],
+            NUM_WARPS, 2, 0, "(M, N, 8)",
+            {
+                "HEADS": HEADS, "KV_HEADS": KV_HEADS, "GQA": GQA, "D": HEAD_DIM,
+                "D_REL": D_REL, "REL_EXTENT": REL_EXTENT, "BN": BN,
+                "SLIDING_WINDOW": SLIDING_WINDOW, "SWA_RING_USES_SLOT_STRIDE": 1,
+                **extra,
+            },
+        )
+        for name, args, extra in (
+            ("inkling_swa_attn_split_cuda", GLOBAL_SPLIT_ARGUMENTS, {}),
+            ("inkling_swa_prefill_bm5_split_cuda", GLOBAL_PREFILL_BM5_ARGUMENTS, {"BM_Q": BM_Q}),
+        )
+    ],
     (
         "dspark_ctx_kv_rope_cache_cuda",
         DSPARK_ATTN_CUBIN,
@@ -385,6 +404,27 @@ def global_attn_splits(
     base = tokens * KV_HEADS
     min_tiles_per_split = 4 if base < sm_count else 8
     max_s = max(1, min(MAX_SPLITS, tiles // min_tiles_per_split))
+    return _wave_balanced_splits(base, max_s, sm_count)
+
+
+def swa_attn_splits(
+    tokens_or_groups: int,
+    max_position: int,
+    sliding_window: int,
+    sm_count: int,
+) -> int:
+    """Choose a Split-K count for SWA decode rows or BM5 query groups."""
+    attended = min(max(0, max_position) + 1, max(1, sliding_window))
+    tiles = (attended + BN - 1) // BN
+    base = max(1, tokens_or_groups) * KV_HEADS
+    sm_count = max(1, sm_count)
+    if tiles <= 6 or base >= sm_count:
+        return 1
+    # Seven tiles also fall back to one split because two need at least eight.
+    return _wave_balanced_splits(base, min(tiles // 4, 16), sm_count)
+
+
+def _wave_balanced_splits(base: int, max_s: int, sm_count: int) -> int:
     if max_s == 1:
         return 1
     target_ctas = sm_count * 4
