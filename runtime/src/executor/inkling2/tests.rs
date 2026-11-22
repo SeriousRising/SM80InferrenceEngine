@@ -1586,7 +1586,183 @@ fn mock_options(checkpoint_dir: &Path) -> Inkling2ExecutorOptions {
         host_dir: Some(checkpoint_dir.to_path_buf()),
         host_tensors: None,
         use_mock_blas: true,
+        ..Inkling2ExecutorOptions::default()
     }
+}
+
+fn append_ik3_optional_ops(dirs: &Inkling2KernelDirs) {
+    let ops_sha =
+        sha256(&std::fs::read(dirs.inkling_ops_cuda.join("inkling_ops.cubin")).unwrap()).hex();
+    let extra = vec![
+        kernel_json(
+            "unpack_qrsg_bf16_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("packed_ptr", "*bf16"),
+                ("q_out_ptr", "*bf16"),
+                ("r_out_ptr", "*bf16"),
+                ("sink_out_ptr", "*bf16"),
+                ("gate_out_ptr", "*bf16"),
+                ("M", "i32"),
+                ("q_dim", "i32"),
+                ("r_dim", "i32"),
+                ("s_dim", "i32"),
+                ("g_dim", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(M, cdiv(N, 2048), 1)",
+            &[
+                ("Q_DIM", 3072),
+                ("R_DIM", 384),
+                ("S_DIM", 24),
+                ("G_DIM", 3072),
+            ],
+        ),
+        kernel_json(
+            "unpack_kv_bf16_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("packed_kv_ptr", "*bf16"),
+                ("k_out_ptr", "*bf16"),
+                ("v_out_ptr", "*bf16"),
+                ("M", "i32"),
+                ("k_dim", "i32"),
+                ("v_dim", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(M, cdiv(N, 2048), 1)",
+            &[("K_DIM", 1024), ("V_DIM", 1024)],
+        ),
+        kernel_json(
+            "message_gate_apply_fg_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("hidden_ptr", "*fp32"),
+                ("message_ptr", "*fp32"),
+                ("fg_pre_ptr", "*fp32"),
+                ("out_ptr", "*fp32"),
+                ("M", "i32"),
+                ("H", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(M, cdiv(N, 256), 1)",
+            &[("H", 2304)],
+        ),
+        kernel_json(
+            "static_sconv4_epilogue_cuda",
+            "inkling_ops.cubin",
+            &ops_sha,
+            &[
+                ("x_ptr", "*bf16"),
+                ("weight_ptr", "*bf16"),
+                ("state_ptr", "*fp32"),
+                ("window_ptr", "*fp32"),
+                ("residual_in_ptr", "*fp32"),
+                ("residual_out_ptr", "*fp32"),
+                ("x_bf16_out_ptr", "*bf16"),
+                ("slot_ids_ptr", "*i32"),
+                ("seq_starts_ptr", "*i32"),
+                ("B", "i32"),
+                ("C", "i32"),
+                ("window_stride", "i32"),
+                ("record_window", "i32"),
+                ("epilogue_mode", "i32"),
+            ],
+            8,
+            1,
+            0,
+            "(B, cdiv(N, 256), 1)",
+            &[("SCONV_K", 4), ("H", 2304)],
+        ),
+    ];
+    append_manifest_entries(&dirs.inkling_ops_cuda, &extra);
+}
+
+fn append_bm5_optional_attn(dirs: &Inkling2KernelDirs) {
+    let rel_sha =
+        sha256(&std::fs::read(dirs.inkling_attn_cuda.join("inkling_rel_attn.cubin")).unwrap())
+            .hex();
+    let extra = vec![
+        kernel_json(
+            "inkling_swa_prefill_bm5_cuda",
+            "inkling_rel_attn.cubin",
+            &rel_sha,
+            &[
+                ("q_ptr", "*bf16"),
+                ("r_ptr", "*bf16"),
+                ("rel_proj_ptr", "*bf16"),
+                ("sink_logits_ptr", "*bf16"),
+                ("gate_attn_ptr", "*bf16"),
+                ("k_cache_ptr", "*bf16"),
+                ("v_cache_ptr", "*bf16"),
+                ("slot_ids_ptr", "*i32"),
+                ("positions_ptr", "*i32"),
+                ("group_starts_ptr", "*i32"),
+                ("group_lens_ptr", "*i32"),
+                ("out_ptr", "*bf16"),
+                ("kv_cache_slot_stride", "i32"),
+                ("sliding_window_size", "i32"),
+                ("rel_extent", "i32"),
+                ("scale", "fp32"),
+            ],
+            4,
+            2,
+            0,
+            "(M, 8, 1)",
+            &[
+                ("HEADS", 24),
+                ("KV_HEADS", 8),
+                ("GQA", 3),
+                ("D", 128),
+                ("BM_Q", 5),
+            ],
+        ),
+        kernel_json(
+            "inkling_global_prefill_bm5_cuda",
+            "inkling_rel_attn.cubin",
+            &rel_sha,
+            &[
+                ("q_ptr", "*bf16"),
+                ("r_ptr", "*bf16"),
+                ("rel_proj_ptr", "*bf16"),
+                ("sink_logits_ptr", "*bf16"),
+                ("k_cache_ptr", "*bf16"),
+                ("v_cache_ptr", "*bf16"),
+                ("slot_ids_ptr", "*i32"),
+                ("positions_ptr", "*i32"),
+                ("group_starts_ptr", "*i32"),
+                ("group_lens_ptr", "*i32"),
+                ("partial_o_ptr", "*fp32"),
+                ("partial_m_ptr", "*fp32"),
+                ("partial_l_ptr", "*fp32"),
+                ("kv_cache_slot_stride", "i32"),
+                ("rel_extent", "i32"),
+                ("num_splits", "i32"),
+                ("scale", "fp32"),
+            ],
+            4,
+            2,
+            0,
+            "(M, N, 8)",
+            &[
+                ("HEADS", 24),
+                ("KV_HEADS", 8),
+                ("GQA", 3),
+                ("D", 128),
+                ("BM_Q", 5),
+            ],
+        ),
+    ];
+    append_manifest_entries(&dirs.inkling_attn_cuda, &extra);
 }
 
 #[test]
@@ -2327,4 +2503,774 @@ fn gemm_bf16_to_f32_uses_fp32_output_layout() {
         })
         .collect();
     assert_eq!(matmuls, vec![(w.address(), x.address(), y.address())]);
+}
+
+#[test]
+fn full_graph_buckets_captures_m1_to_64_evicts_oldest_and_expands_autotune() {
+    let ctx = mock_context();
+    let dir = TempDir::new("full-graphs");
+    let kdirs = write_mock_kernel_packs(&dir.0, false);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+
+    // 1. Verify expanded STARTUP_AUTOTUNE_MS_FULL covers M=2,6,56 when full_graph_buckets=true.
+    let mut tune_opts = mock_options(&dir.0);
+    tune_opts.max_step_tokens = 64;
+    tune_opts.full_graph_buckets = true;
+    tune_opts.cublaslt_autotune_startup = true;
+    let tuned = Inkling2Executor::load(&ctx, &pkg, &kdirs, tune_opts).unwrap();
+    let exported = tuned.export_cublaslt_tuning();
+    for expected_m in [1_u32, 2, 4, 6, 8, 16, 32, 56, 64] {
+        assert!(
+            exported.entries.iter().any(|e| e.m == expected_m),
+            "expected M={expected_m} in expanded startup autotune table"
+        );
+    }
+    drop(tuned);
+
+    // 2. Verify M=3,5,6,7,16,32,56,64 capture & replay, M=65 skips graph, and >64 buckets evicts oldest.
+    let mut opts = mock_options(&dir.0);
+    opts.cuda_graph = true;
+    opts.full_graph_buckets = true;
+    opts.max_slots = 16;
+    opts.max_context = 512;
+    opts.max_step_tokens = 80;
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts).unwrap();
+
+    let mut slots = Vec::new();
+    for _ in 0..16 {
+        slots.push(exec.admit().unwrap());
+    }
+
+    // Single-stream verify shapes k=2,4,5,6 -> M=3,5,6,7 (all dropped into eager in baseline!).
+    for m in [3_usize, 5, 6, 7] {
+        mock::clear_calls();
+        exec.step_verify(&[Inkling2StepRequest {
+            request: slots[0],
+            token_ids: vec![1; m],
+        }])
+        .unwrap();
+        assert!(mock::calls().contains(&Operation::StreamBeginCapture));
+        exec.commit(&[(slots[0], 0)]).unwrap();
+
+        mock::clear_calls();
+        exec.step_verify(&[Inkling2StepRequest {
+            request: slots[0],
+            token_ids: vec![1; m],
+        }])
+        .unwrap();
+        assert!(!mock::calls().contains(&Operation::StreamBeginCapture));
+        exec.commit(&[(slots[0], 0)]).unwrap();
+    }
+    assert_eq!(exec.graph_bucket_count(), 4);
+
+    // Batched verify M=16 (4x4), M=32 (8x4), M=56 (14x4), M=64 (16x4) all capture and replay!
+    for &(batch_seqs, per_req) in &[(4_usize, 4_usize), (8, 4), (14, 4), (16, 4)] {
+        let reqs: Vec<_> = slots[..batch_seqs]
+            .iter()
+            .map(|&r| Inkling2StepRequest {
+                request: r,
+                token_ids: vec![2; per_req],
+            })
+            .collect();
+        mock::clear_calls();
+        exec.step_verify(&reqs).unwrap();
+        assert!(
+            mock::calls().contains(&Operation::StreamBeginCapture),
+            "expected capture for M={}",
+            batch_seqs * per_req
+        );
+        let commits: Vec<_> = slots[..batch_seqs].iter().map(|&r| (r, 0)).collect();
+        exec.commit(&commits).unwrap();
+
+        mock::clear_calls();
+        exec.step_verify(&reqs).unwrap();
+        assert!(
+            !mock::calls().contains(&Operation::StreamBeginCapture),
+            "expected replay for M={}",
+            batch_seqs * per_req
+        );
+        exec.commit(&commits).unwrap();
+    }
+    assert_eq!(exec.graph_bucket_count(), 8);
+
+    // M = 65 (> 64) skips CUDA graph capture.
+    mock::clear_calls();
+    exec.step(&[Inkling2StepRequest {
+        request: slots[15],
+        token_ids: vec![3; 65],
+    }])
+    .unwrap();
+    assert!(!mock::calls().contains(&Operation::StreamBeginCapture));
+    assert_eq!(exec.graph_bucket_count(), 8);
+
+    // Fill past MAX_GRAPH_BUCKETS (64) using distinct (batch_seqs, m) verify buckets,
+    // verify bucket count stays capped at 64, and oldest bucket (b=1, m=3) was evicted!
+    let mut added = 0_usize;
+    'outer: for batch_seqs in 1..=16 {
+        for per_req in 1..=4 {
+            let m = batch_seqs * per_req;
+            if m > FULL_GRAPH_MAX_M || (batch_seqs == 1 && m == 3) {
+                continue;
+            }
+            let reqs: Vec<_> = slots[..batch_seqs]
+                .iter()
+                .map(|&r| Inkling2StepRequest {
+                    request: r,
+                    token_ids: vec![4; per_req],
+                })
+                .collect();
+            exec.step_verify(&reqs).unwrap();
+            let commits: Vec<_> = slots[..batch_seqs].iter().map(|&r| (r, 0)).collect();
+            exec.commit(&commits).unwrap();
+            added += 1;
+            if added >= 60 {
+                break 'outer;
+            }
+        }
+    }
+    assert_eq!(exec.graph_bucket_count(), MAX_GRAPH_BUCKETS);
+
+    // Re-running the oldest bucket (b=1, m=3, verify=true) must recapture because it was evicted.
+    mock::clear_calls();
+    exec.step_verify(&[Inkling2StepRequest {
+        request: slots[0],
+        token_ids: vec![1; 3],
+    }])
+    .unwrap();
+    assert!(mock::calls().contains(&Operation::StreamBeginCapture));
+    assert_eq!(exec.graph_bucket_count(), MAX_GRAPH_BUCKETS);
+    exec.commit(&[(slots[0], 0)]).unwrap();
+}
+
+#[test]
+fn nvfp4_exact_smem_reclaims_l1_on_stock_marlin_nvfp4() {
+    let ctx = mock_context();
+    let dir = TempDir::new("nvfp4-smem");
+    let kdirs = write_mock_kernel_packs(&dir.0, false);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+
+    // Baseline (`nvfp4_exact_smem = false`): launches with `max_per_cta` > exact cache bytes.
+    let mut base_exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, mock_options(&dir.0)).unwrap();
+    let req0 = base_exec.admit().unwrap();
+    mock::clear_launches();
+    base_exec
+        .step(&[Inkling2StepRequest {
+            request: req0,
+            token_ids: vec![1],
+        }])
+        .unwrap();
+    let base_nvfp4: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name.starts_with("marlin_nvfp4_m8_"))
+        .collect();
+    assert_eq!(base_nvfp4.len(), 88);
+    let base_smem = base_nvfp4[0].shared_memory_bytes;
+    assert!(
+        base_smem > 28_928,
+        "expected baseline max_per_cta > 28928, got {base_smem}"
+    );
+    drop(base_exec);
+
+    // Opt-in (`nvfp4_exact_smem = true`): launches with exact tile `cache` bytes (28,928 B).
+    let mut opts = mock_options(&dir.0);
+    opts.nvfp4_exact_smem = true;
+    let mut exact_exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts).unwrap();
+    let req1 = exact_exec.admit().unwrap();
+    mock::clear_launches();
+    exact_exec
+        .step(&[Inkling2StepRequest {
+            request: req1,
+            token_ids: vec![1],
+        }])
+        .unwrap();
+    let exact_nvfp4: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name.starts_with("marlin_nvfp4_m8_"))
+        .collect();
+    assert_eq!(exact_nvfp4.len(), 88);
+    for launch in &exact_nvfp4 {
+        assert_eq!(
+            launch.shared_memory_bytes, 28_928,
+            "expected exact cache smem 28928 for {}, got {}",
+            launch.name, launch.shared_memory_bytes
+        );
+        assert!(launch.shared_memory_bytes < base_smem);
+    }
+}
+
+#[test]
+fn fused_projections_reduces_launches_zero_weight_vram_delta_and_graceful_fallback() {
+    let ctx = mock_context();
+    let dir = TempDir::new("fused-proj");
+    let kdirs_old = write_mock_kernel_packs(&dir.0, false);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+
+    // 1. Old kernel pack without optional IK3 kernels falls back cleanly without panicking.
+    let mut fallback_opts = mock_options(&dir.0);
+    fallback_opts.fused_projections = true;
+    let mut fallback_exec = Inkling2Executor::load(&ctx, &pkg, &kdirs_old, fallback_opts).unwrap();
+    assert!(!fallback_exec.fused_projections_active);
+    let r_fb = fallback_exec.admit().unwrap();
+    fallback_exec
+        .step(&[Inkling2StepRequest {
+            request: r_fb,
+            token_ids: vec![1],
+        }])
+        .unwrap();
+    let base_weight_bytes = weight_buffer_bytes(&fallback_exec.weights);
+    let base_fp = fallback_exec.vram_footprint();
+    drop(fallback_exec);
+
+    // 2. Pack with IK3 optional ops kernels activates fused_projections with 0 B weight delta.
+    let dir_new = TempDir::new("fused-proj-new");
+    let kdirs = write_mock_kernel_packs(&dir_new.0, false);
+    append_ik3_optional_ops(&kdirs);
+
+    let mut opts = mock_options(&dir.0);
+    opts.fused_projections = true;
+    opts.cublaslt_autotune_startup = true;
+    opts.max_step_tokens = 16;
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts).unwrap();
+    assert!(exec.fused_projections_active);
+    assert_eq!(weight_buffer_bytes(&exec.weights), base_weight_bytes);
+    assert_eq!(exec.vram_footprint().weights_bytes, base_fp.weights_bytes);
+
+    // Startup autotune covered fused QRSG (6552x2304) and KV (2048x2304) shapes.
+    let exported = exec.export_cublaslt_tuning();
+    assert!(exported.entries.iter().any(|e| e.n == QRSG_DIM as u32));
+    assert!(exported.entries.iter().any(|e| e.n == KV_PACKED_DIM as u32));
+
+    let req = exec.admit().unwrap();
+
+    // M = 1 decode: zero-copy QRSG & KV offsets (0 unpack launches!), fused sconv4 epilogues,
+    // and packed MessageGate apply_fg.
+    mock::clear_launches();
+    blas_mock::clear_calls();
+    exec.step(&[Inkling2StepRequest {
+        request: req,
+        token_ids: vec![10],
+    }])
+    .unwrap();
+    let launches_m1 = mock::launches();
+    let count_m1 = |name: &str| launches_m1.iter().filter(|l| l.name == name).count();
+    assert_eq!(count_m1("unpack_qrsg_bf16_cuda"), 0);
+    assert_eq!(count_m1("unpack_kv_bf16_cuda"), 0);
+    assert_eq!(count_m1("message_gate_apply_fg_cuda"), 96);
+    assert_eq!(count_m1("message_gate_apply_cuda"), 0);
+    assert_eq!(count_m1("static_sconv4_epilogue_cuda"), 96); // 48 attn + 48 mlp
+    assert_eq!(count_m1("static_sconv4_cuda"), 80); // 40 SWA K+V only
+    assert_eq!(count_m1("bf16_to_f32_cuda"), 1); // embed_norm cast only!
+    assert_eq!(count_m1("residual_add_f32_to_bf16_cuda"), 0);
+    // GEMM count: 48 QRSG + 10 fused KV + 38*2 split KV + 8*2 dyn_w + 48 wo_ud + 48 router
+    //             + 96*2 MessageGate (down + fg) + 1 unembed = 439 (vs 689 baseline = -250 GEMMs!).
+    let gemm_count = blas_mock::calls()
+        .iter()
+        .filter(|c| matches!(c, blas_mock::Call::Matmul { .. }))
+        .count();
+    assert_eq!(gemm_count, 439);
+
+    // M = 8 speculative verify: launches unpack_qrsg (48) + unpack_kv (10), epilogue (96),
+    // and commits cleanly with 192 sconv4_commit_cuda launches.
+    mock::clear_launches();
+    exec.step_verify(&[Inkling2StepRequest {
+        request: req,
+        token_ids: vec![11; 8],
+    }])
+    .unwrap();
+    let launches_m8 = mock::launches();
+    let count_m8 = |name: &str| launches_m8.iter().filter(|l| l.name == name).count();
+    assert_eq!(count_m8("unpack_qrsg_bf16_cuda"), 48);
+    assert_eq!(count_m8("unpack_kv_bf16_cuda"), 10);
+    assert_eq!(count_m8("message_gate_apply_fg_cuda"), 96);
+    assert_eq!(count_m8("static_sconv4_epilogue_cuda"), 96);
+    mock::clear_launches();
+    exec.commit(&[(req, 4)]).unwrap();
+    assert_eq!(
+        mock::launches()
+            .iter()
+            .filter(|l| l.name == "sconv4_commit_cuda")
+            .count(),
+        NUM_VISITS * 4
+    );
+}
+
+fn weight_buffer_bytes(weights: &ModelWeights<'_>) -> usize {
+    let mut total = weights.embed_norm.byte_len()
+        + weights.norm.byte_len()
+        + weights.unembed.byte_len()
+        + weights.output_query.byte_len()
+        + weights.message_queries.byte_len();
+    for layer in &weights.layers {
+        if let Some(q) = &layer.attn_query {
+            total += q.byte_len();
+        }
+        total += layer.mlp_query.byte_len()
+            + layer.wo_ud.byte_len()
+            + layer.q_scale.byte_len()
+            + layer.rel_scale.byte_len()
+            + layer.rel_proj.byte_len()
+            + layer.attn_sconv.byte_len()
+            + layer.mlp_norm.byte_len()
+            + layer.mlp_sconv.byte_len()
+            + layer.gate_weight.byte_len()
+            + layer.gate_bias.byte_len();
+        total += match &layer.norm_and_sconv {
+            LayerNormAndSconv::Swa {
+                attn_norm,
+                k_sconv,
+                v_sconv,
+            } => attn_norm.byte_len() + k_sconv.byte_len() + v_sconv.byte_len(),
+            LayerNormAndSconv::Global {
+                q_norm,
+                k_norm,
+                v_norm,
+                k_static_w,
+                k_weight_proj,
+                v_static_w,
+                v_weight_proj,
+            } => {
+                q_norm.byte_len()
+                    + k_norm.byte_len()
+                    + v_norm.byte_len()
+                    + k_static_w.byte_len()
+                    + k_weight_proj.byte_len()
+                    + v_static_w.byte_len()
+                    + v_weight_proj.byte_len()
+            }
+        };
+        total += match &layer.qrsg {
+            LayerQrsgWeights::Split {
+                wq_du,
+                wr_du,
+                sink_proj,
+                gate_attn,
+            } => wq_du.byte_len() + wr_du.byte_len() + sink_proj.byte_len() + gate_attn.byte_len(),
+            LayerQrsgWeights::Fused { wqrsg } => wqrsg.byte_len(),
+        };
+        total += match &layer.kv {
+            LayerKvWeights::Split { wk_dv, wv_dv } => wk_dv.byte_len() + wv_dv.byte_len(),
+            LayerKvWeights::Fused { wkv } => wkv.byte_len(),
+        };
+        if let Some(ctrls) = &layer.controllers {
+            for c in ctrls {
+                total += c.down.byte_len();
+                total += match &c.up {
+                    MessageGateUpWeights::Split { forget, gain } => {
+                        forget.byte_len() + gain.byte_len()
+                    }
+                    MessageGateUpWeights::Fused { forget_gain } => forget_gain.byte_len(),
+                };
+            }
+        }
+        total += match &layer.experts {
+            LayerExperts::Nvfp4 {
+                w13_weight,
+                w13_scale,
+                w13_global,
+                w2_weight,
+                w2_scale,
+                w2_global,
+            } => {
+                w13_weight.byte_len()
+                    + w13_scale.byte_len()
+                    + w13_global.byte_len()
+                    + w2_weight.byte_len()
+                    + w2_scale.byte_len()
+                    + w2_global.byte_len()
+            }
+            LayerExperts::Mxfp8 {
+                w13_weight,
+                w13_scale,
+                w2_weight,
+                w2_scale,
+            } => {
+                w13_weight.byte_len()
+                    + w13_scale.byte_len()
+                    + w2_weight.byte_len()
+                    + w2_scale.byte_len()
+            }
+        };
+    }
+    total
+}
+
+#[test]
+fn prefill_last_row_logits_gathers_only_sequence_finals_and_preserves_verify_and_decode() {
+    let ctx = mock_context();
+    let dir = TempDir::new("last-row-logits");
+    let kdirs = write_mock_kernel_packs(&dir.0, false);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+
+    let mut opts = mock_options(&dir.0);
+    opts.prefill_last_row_logits = true;
+    opts.cuda_graph = true;
+    opts.full_graph_buckets = true;
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts).unwrap();
+
+    let r0 = exec.admit().unwrap();
+    let r1 = exec.admit().unwrap();
+    let r2 = exec.admit().unwrap();
+
+    // Multi-sequence prefill: lens [4, 7, 5] -> total_tokens = 16, last_rows = [3, 10, 15].
+    // Queue distinct non-zero download payloads for the 3 sequence-final rows so we verify
+    // exact scatter into rows [3, 10, 15] and zero-fill of all non-final rows!
+    let mut mock_logits_bytes = Vec::with_capacity(3 * TOPK_CANDIDATES * 4);
+    let mut mock_ids_bytes = Vec::with_capacity(3 * TOPK_CANDIDATES * 4);
+    let mut mock_argmax_bytes = Vec::with_capacity(3 * 4);
+    for seq_i in 0..3_i32 {
+        for k in 0..TOPK_CANDIDATES as i32 {
+            mock_logits_bytes
+                .extend_from_slice(&((seq_i + 1) as f32 * 10.0 + k as f32).to_le_bytes());
+            mock_ids_bytes.extend_from_slice(&((seq_i + 1) * 1000 + k).to_le_bytes());
+        }
+        mock_argmax_bytes.extend_from_slice(&((seq_i + 1) * 1000).to_le_bytes());
+    }
+    mock::queue_download_contents(exec.scratch.topk_out_logits.address(), mock_logits_bytes);
+    mock::queue_download_contents(exec.scratch.topk_out_ids.address(), mock_ids_bytes);
+    mock::queue_download_contents(exec.scratch.argmax_out.address(), mock_argmax_bytes);
+
+    mock::clear_launches();
+    mock::clear_device_copies();
+    mock::clear_calls();
+    blas_mock::clear_calls();
+    let out = exec
+        .step(&[
+            Inkling2StepRequest {
+                request: r0,
+                token_ids: vec![1; 4],
+            },
+            Inkling2StepRequest {
+                request: r1,
+                token_ids: vec![2; 7],
+            },
+            Inkling2StepRequest {
+                request: r2,
+                token_ids: vec![3; 5],
+            },
+        ])
+        .unwrap();
+    assert_eq!(out.tokens, 16);
+    assert_eq!(out.topk_logits.len(), 16 * TOPK_CANDIDATES);
+    assert_eq!(out.topk_ids.len(), 16 * TOPK_CANDIDATES);
+    assert_eq!(out.argmax.len(), 16);
+    // Verify exact scatter placement at rows [3, 10, 15] and zero-fill on all other rows.
+    for row in 0..16 {
+        let expected_seq = match row {
+            3 => Some(1_i32),
+            10 => Some(2_i32),
+            15 => Some(3_i32),
+            _ => None,
+        };
+        if let Some(seq_num) = expected_seq {
+            assert_eq!(out.argmax[row], seq_num * 1000);
+            assert_eq!(out.topk_ids[row * TOPK_CANDIDATES], seq_num * 1000);
+            assert_eq!(
+                out.topk_logits[row * TOPK_CANDIDATES],
+                seq_num as f32 * 10.0
+            );
+        } else {
+            assert_eq!(out.argmax[row], 0);
+            assert!(
+                out.topk_ids[row * TOPK_CANDIDATES..(row + 1) * TOPK_CANDIDATES]
+                    .iter()
+                    .all(|&id| id == 0)
+            );
+            assert!(
+                out.topk_logits[row * TOPK_CANDIDATES..(row + 1) * TOPK_CANDIDATES]
+                    .iter()
+                    .all(|&v| v == 0.0)
+            );
+        }
+    }
+    // Multi-sequence prefill with variable last_row offsets must skip graph capture.
+    assert!(!mock::calls().contains(&Operation::StreamBeginCapture));
+
+    // Verify topk split/merge grids ran on ONLY b = 3 rows (not 16)!
+    let launches = mock::launches();
+    let split = launches
+        .iter()
+        .find(|l| l.name == "lm_topk_softcap_f32_split_cuda")
+        .unwrap();
+    let merge = launches
+        .iter()
+        .find(|l| l.name == "lm_topk_softcap_f32_merge_cuda")
+        .unwrap();
+    assert_eq!(split.grid, [TOPK_SPLITS as u32, 3, 1]);
+    assert_eq!(merge.grid, [3, 1, 1]);
+
+    // Verify exact 3 single-row gather D2D copies from final_normed_bf16[last_row] -> o_proj_bf16[req_i].
+    let fn_addr = exec.scratch.final_normed_bf16.address();
+    let o_addr = exec.scratch.o_proj_bf16.address();
+    let row_bytes = (HIDDEN_SIZE * 2) as u64;
+    let gathers: Vec<(u64, u64, usize)> = mock::device_copies()
+        .into_iter()
+        .filter(|c| {
+            c.rows == 1
+                && c.bytes == HIDDEN_SIZE * 2
+                && c.source >= fn_addr
+                && c.source < fn_addr + 16 * row_bytes
+                && c.destination >= o_addr
+                && c.destination < o_addr + 16 * row_bytes
+        })
+        .map(|c| {
+            (
+                (c.source - fn_addr) / row_bytes,
+                (c.destination - o_addr) / row_bytes,
+                c.bytes,
+            )
+        })
+        .collect();
+    assert_eq!(
+        gathers,
+        vec![
+            (3, 0, HIDDEN_SIZE * 2),
+            (10, 1, HIDDEN_SIZE * 2),
+            (15, 2, HIDDEN_SIZE * 2),
+        ]
+    );
+
+    // Verify unembed matmul used o_proj_bf16 (not final_normed_bf16).
+    let unembed_addr = exec.weights.unembed.address();
+    let unembed_calls: Vec<_> = blas_mock::calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            blas_mock::Call::Matmul { a, b, .. } if a == unembed_addr => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(unembed_calls, vec![o_addr]);
+
+    // Verify speculative verify STILL runs unembed + topk on ALL tokens (8 rows, not 2).
+    mock::clear_launches();
+    exec.step_verify(&[
+        Inkling2StepRequest {
+            request: r0,
+            token_ids: vec![4; 4],
+        },
+        Inkling2StepRequest {
+            request: r1,
+            token_ids: vec![5; 4],
+        },
+    ])
+    .unwrap();
+    let v_launches = mock::launches();
+    let v_merge = v_launches
+        .iter()
+        .find(|l| l.name == "lm_topk_softcap_f32_merge_cuda")
+        .unwrap();
+    assert_eq!(v_merge.grid, [8, 1, 1]);
+    exec.commit(&[(r0, 1), (r1, 2)]).unwrap();
+
+    // Verify decode (total_tokens == b == 3) runs on all 3 rows directly from final_normed_bf16.
+    mock::clear_launches();
+    blas_mock::clear_calls();
+    exec.step(&[
+        Inkling2StepRequest {
+            request: r0,
+            token_ids: vec![6],
+        },
+        Inkling2StepRequest {
+            request: r1,
+            token_ids: vec![7],
+        },
+        Inkling2StepRequest {
+            request: r2,
+            token_ids: vec![8],
+        },
+    ])
+    .unwrap();
+    let d_merge = mock::launches()
+        .into_iter()
+        .find(|l| l.name == "lm_topk_softcap_f32_merge_cuda")
+        .unwrap();
+    assert_eq!(d_merge.grid, [3, 1, 1]);
+    assert!(blas_mock::calls().iter().any(|c| matches!(
+        c,
+        blas_mock::Call::Matmul { a, b, .. } if *a == unembed_addr && *b == fn_addr
+    )));
+}
+
+#[test]
+fn prefill_bm5_attn_partitions_groups_dispatches_on_prefill_and_validates_abi() {
+    let ctx = mock_context();
+    let dir = TempDir::new("prefill-bm5");
+    let kdirs = write_mock_kernel_packs(&dir.0, false);
+    append_bm5_optional_attn(&kdirs);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+
+    let mut opts = mock_options(&dir.0);
+    opts.prefill_bm5_attn = true;
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts).unwrap();
+    assert!(exec.prefill_bm5_active);
+
+    let r0 = exec.admit().unwrap();
+    let r1 = exec.admit().unwrap();
+
+    // Multi-sequence prefill: lens [7, 11] -> total_tokens = 18.
+    // Groups of <= 5 per sequence: (0,5), (5,2), (7,5), (12,5), (17,1) => 5 groups!
+    mock::clear_launches();
+    exec.step(&[
+        Inkling2StepRequest {
+            request: r0,
+            token_ids: vec![1; 7],
+        },
+        Inkling2StepRequest {
+            request: r1,
+            token_ids: vec![2; 11],
+        },
+    ])
+    .unwrap();
+    assert_eq!(
+        &exec
+            .scratch
+            .bm5_group_starts_host
+            .as_ref()
+            .unwrap()
+            .as_slice()
+            .unwrap()[..5],
+        &[0, 5, 7, 12, 17]
+    );
+    assert_eq!(
+        &exec
+            .scratch
+            .bm5_group_lens_host
+            .as_ref()
+            .unwrap()
+            .as_slice()
+            .unwrap()[..5],
+        &[5, 2, 5, 5, 1]
+    );
+
+    let launches = mock::launches();
+    let swa_bm5: Vec<_> = launches
+        .iter()
+        .filter(|l| l.name == "inkling_swa_prefill_bm5_cuda")
+        .collect();
+    let glob_bm5: Vec<_> = launches
+        .iter()
+        .filter(|l| l.name == "inkling_global_prefill_bm5_cuda")
+        .collect();
+    let glob_merge: Vec<_> = launches
+        .iter()
+        .filter(|l| l.name == "inkling_global_attn_merge_cuda")
+        .collect();
+    assert_eq!(swa_bm5.len(), NUM_SWA_VISITS);
+    assert_eq!(glob_bm5.len(), NUM_GLOBAL_VISITS);
+    assert_eq!(glob_merge.len(), NUM_GLOBAL_VISITS);
+    assert_eq!(
+        launches
+            .iter()
+            .filter(|l| l.name == "inkling_swa_attn_cuda")
+            .count(),
+        0
+    );
+    assert_eq!(
+        launches
+            .iter()
+            .filter(|l| l.name == "inkling_global_attn_split_cuda")
+            .count(),
+        0
+    );
+    let expected_splits = global_attn_splits(5, 10, exec.kernels.sms());
+    for l in &swa_bm5 {
+        assert_eq!(l.grid, [5, 8, 1]);
+    }
+    for l in &glob_bm5 {
+        assert_eq!(l.grid, [5, expected_splits, 8]);
+    }
+    for l in &glob_merge {
+        assert_eq!(l.grid, [18, 6, 1]);
+    }
+
+    // Decode (total_tokens == b) and speculative verify must NOT use BM5 kernels!
+    mock::clear_launches();
+    exec.step(&[
+        Inkling2StepRequest {
+            request: r0,
+            token_ids: vec![3],
+        },
+        Inkling2StepRequest {
+            request: r1,
+            token_ids: vec![4],
+        },
+    ])
+    .unwrap();
+    let dec_launches = mock::launches();
+    assert_eq!(
+        dec_launches
+            .iter()
+            .filter(|l| l.name == "inkling_swa_prefill_bm5_cuda")
+            .count(),
+        0
+    );
+    assert_eq!(
+        dec_launches
+            .iter()
+            .filter(|l| l.name == "inkling_swa_attn_cuda")
+            .count(),
+        NUM_SWA_VISITS
+    );
+
+    mock::clear_launches();
+    exec.step_verify(&[Inkling2StepRequest {
+        request: r0,
+        token_ids: vec![5; 8],
+    }])
+    .unwrap();
+    let ver_launches = mock::launches();
+    assert_eq!(
+        ver_launches
+            .iter()
+            .filter(|l| l.name == "inkling_swa_prefill_bm5_cuda")
+            .count(),
+        0
+    );
+    assert_eq!(
+        ver_launches
+            .iter()
+            .filter(|l| l.name == "inkling_global_prefill_bm5_cuda")
+            .count(),
+        0
+    );
+    exec.commit(&[(r0, 2)]).unwrap();
+
+    // Corrupting a BM5 kernel ABI in manifest.json must be rejected at load time.
+    let manifest_path = kdirs.inkling_attn_cuda.join("manifest.json");
+    let text = std::fs::read_to_string(&manifest_path).unwrap();
+    std::fs::write(
+        &manifest_path,
+        text.replacen(
+            "\"name\": \"group_lens_ptr\", \"type\": \"*i32\"",
+            "\"name\": \"group_lens_ptr\", \"type\": \"*fp32\"",
+            1,
+        ),
+    )
+    .unwrap();
+    let err = Inkling2Executor::load(&ctx, &pkg, &kdirs, mock_options(&dir.0))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, ExecutorError::KernelArgumentMismatch(ref name) if name == "inkling_swa_prefill_bm5_cuda"),
+        "{err}"
+    );
 }

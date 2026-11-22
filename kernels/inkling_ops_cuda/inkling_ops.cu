@@ -924,3 +924,269 @@ extern "C" __global__ void __launch_bounds__(THREADS) dspark_add_bias_softcap_bf
     out_ptr[idx] = sum_bf16;
   }
 }
+
+// ---------------------------------------------------------------------------
+// 6. Inkling2Executor Speed Levers (Unit IK3):
+//    - unpack_qrsg_bf16_cuda / unpack_kv_bf16_cuda (L2-resident uint4 unpack)
+//    - message_gate_apply_fg_cuda (zero-unpack packed [M, 2*H] FP32 apply)
+//    - static_sconv4_epilogue_cuda (fused sconv4 + BF16/FP32 residual epilogue)
+// ---------------------------------------------------------------------------
+
+// Splits packed [M, q_dim + r_dim + s_dim + g_dim] BF16 -> separate [M, q_dim],
+// [M, r_dim], [M, s_dim], [M, g_dim] BF16 buffers in one L2-resident pass.
+// Inkling-2-Mini: 3072 + 384 + 24 + 3072 = 6552 (every slice is 8-BF16 / 16-byte aligned).
+// Grid: (M, cdiv(q_dim + r_dim + s_dim + g_dim, 2048), 1), Block: (256, 1, 1), Static smem: 0 B.
+extern "C" __global__ void __launch_bounds__(THREADS) unpack_qrsg_bf16_cuda(
+    const __nv_bfloat16* __restrict__ packed_ptr,
+    __nv_bfloat16* __restrict__ q_out_ptr,
+    __nv_bfloat16* __restrict__ r_out_ptr,
+    __nv_bfloat16* __restrict__ sink_out_ptr,
+    __nv_bfloat16* __restrict__ gate_out_ptr,
+    int32_t M,
+    int32_t q_dim,
+    int32_t r_dim,
+    int32_t s_dim,
+    int32_t g_dim) {
+  const int token = static_cast<int>(blockIdx.x);
+  const int vec_idx = static_cast<int>(blockIdx.y) * THREADS + static_cast<int>(threadIdx.x);
+  if (token >= M || q_dim <= 0 || r_dim <= 0 || s_dim <= 0 || g_dim <= 0) {
+    return;
+  }
+
+  const int32_t qr_dim = q_dim + r_dim;
+  const int32_t qrs_dim = qr_dim + s_dim;
+  const int32_t total_dim = qrs_dim + g_dim;
+  const bool aligned16 =
+      (((q_dim | r_dim | s_dim | g_dim) & 7) == 0) &&
+      (((reinterpret_cast<uintptr_t>(packed_ptr) |
+         reinterpret_cast<uintptr_t>(q_out_ptr) |
+         reinterpret_cast<uintptr_t>(r_out_ptr) |
+         reinterpret_cast<uintptr_t>(sink_out_ptr) |
+         reinterpret_cast<uintptr_t>(gate_out_ptr)) &
+        15u) == 0u);
+
+  if (aligned16) {
+    const int total_v = total_dim >> 3;
+    if (vec_idx >= total_v) {
+      return;
+    }
+    const int q_v = q_dim >> 3;
+    const int r_v = r_dim >> 3;
+    const int s_v = s_dim >> 3;
+    const int g_v = g_dim >> 3;
+    const int qr_v = q_v + r_v;
+    const int qrs_v = qr_v + s_v;
+    const int64_t tok = static_cast<int64_t>(token);
+    const uint4 val = reinterpret_cast<const uint4*>(packed_ptr)[tok * total_v + vec_idx];
+    if (vec_idx < q_v) {
+      reinterpret_cast<uint4*>(q_out_ptr)[tok * q_v + vec_idx] = val;
+    } else if (vec_idx < qr_v) {
+      reinterpret_cast<uint4*>(r_out_ptr)[tok * r_v + (vec_idx - q_v)] = val;
+    } else if (vec_idx < qrs_v) {
+      reinterpret_cast<uint4*>(sink_out_ptr)[tok * s_v + (vec_idx - qr_v)] = val;
+    } else {
+      reinterpret_cast<uint4*>(gate_out_ptr)[tok * g_v + (vec_idx - qrs_v)] = val;
+    }
+    return;
+  }
+
+  const int base = vec_idx * 8;
+  if (base >= total_dim) {
+    return;
+  }
+  const int64_t tok = static_cast<int64_t>(token);
+  const __nv_bfloat16* src = packed_ptr + tok * total_dim;
+  __nv_bfloat16* q_row = q_out_ptr + tok * q_dim;
+  __nv_bfloat16* r_row = r_out_ptr + tok * r_dim;
+  __nv_bfloat16* s_row = sink_out_ptr + tok * s_dim;
+  __nv_bfloat16* g_row = gate_out_ptr + tok * g_dim;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int col = base + i;
+    if (col < total_dim) {
+      const __nv_bfloat16 v = src[col];
+      if (col < q_dim) {
+        q_row[col] = v;
+      } else if (col < qr_dim) {
+        r_row[col - q_dim] = v;
+      } else if (col < qrs_dim) {
+        s_row[col - qr_dim] = v;
+      } else {
+        g_row[col - qrs_dim] = v;
+      }
+    }
+  }
+}
+
+// Splits packed [M, k_dim + v_dim] BF16 -> separate [M, k_dim] and [M, v_dim] BF16 buffers.
+// Inkling-2-Mini: 1024 + 1024 = 2048 (1 CTA per token with 128-bit uint4 loads/stores).
+// Grid: (M, cdiv(k_dim + v_dim, 2048), 1), Block: (256, 1, 1), Static smem: 0 B.
+extern "C" __global__ void __launch_bounds__(THREADS) unpack_kv_bf16_cuda(
+    const __nv_bfloat16* __restrict__ packed_kv_ptr,
+    __nv_bfloat16* __restrict__ k_out_ptr,
+    __nv_bfloat16* __restrict__ v_out_ptr,
+    int32_t M,
+    int32_t k_dim,
+    int32_t v_dim) {
+  const int token = static_cast<int>(blockIdx.x);
+  const int vec_idx = static_cast<int>(blockIdx.y) * THREADS + static_cast<int>(threadIdx.x);
+  if (token >= M || k_dim <= 0 || v_dim <= 0) {
+    return;
+  }
+
+  const int32_t total_dim = k_dim + v_dim;
+  const bool aligned16 =
+      (((k_dim | v_dim) & 7) == 0) &&
+      (((reinterpret_cast<uintptr_t>(packed_kv_ptr) |
+         reinterpret_cast<uintptr_t>(k_out_ptr) |
+         reinterpret_cast<uintptr_t>(v_out_ptr)) &
+        15u) == 0u);
+
+  if (aligned16) {
+    const int total_v = total_dim >> 3;
+    if (vec_idx >= total_v) {
+      return;
+    }
+    const int k_v = k_dim >> 3;
+    const int v_v = v_dim >> 3;
+    const int64_t tok = static_cast<int64_t>(token);
+    const uint4 val = reinterpret_cast<const uint4*>(packed_kv_ptr)[tok * total_v + vec_idx];
+    if (vec_idx < k_v) {
+      reinterpret_cast<uint4*>(k_out_ptr)[tok * k_v + vec_idx] = val;
+    } else {
+      reinterpret_cast<uint4*>(v_out_ptr)[tok * v_v + (vec_idx - k_v)] = val;
+    }
+    return;
+  }
+
+  const int base = vec_idx * 8;
+  if (base >= total_dim) {
+    return;
+  }
+  const int64_t tok = static_cast<int64_t>(token);
+  const __nv_bfloat16* src = packed_kv_ptr + tok * total_dim;
+  __nv_bfloat16* k_row = k_out_ptr + tok * k_dim;
+  __nv_bfloat16* v_row = v_out_ptr + tok * v_dim;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int col = base + i;
+    if (col < total_dim) {
+      const __nv_bfloat16 v = src[col];
+      if (col < k_dim) {
+        k_row[col] = v;
+      } else {
+        v_row[col - k_dim] = v;
+      }
+    }
+  }
+}
+
+// Elementwise MessageGate apply reading packed [M, 2*H] FP32 [forget, gain] pre-activations
+// directly with zero unpack copy. Bit-exact identical to `message_gate_apply_cuda`.
+// Grid: (M, cdiv(H, 256), 1), Block: (256, 1, 1), Static smem: 0 B.
+extern "C" __global__ void __launch_bounds__(THREADS) message_gate_apply_fg_cuda(
+    const float* __restrict__ hidden_ptr,
+    const float* __restrict__ message_ptr,
+    const float* __restrict__ fg_pre_ptr,
+    float* __restrict__ out_ptr,
+    int32_t M,
+    int32_t H) {
+  const int token = static_cast<int>(blockIdx.x);
+  const int d = static_cast<int>(blockIdx.y) * THREADS + static_cast<int>(threadIdx.x);
+  if (token >= M || d >= H || H <= 0) {
+    return;
+  }
+  const int64_t idx = static_cast<int64_t>(token) * H + d;
+  const int64_t fg_base = static_cast<int64_t>(token) * (2 * static_cast<int64_t>(H)) + d;
+  const float forget = tanhf(fg_pre_ptr[fg_base]);
+  const float gain = tanhf(fg_pre_ptr[fg_base + H]);
+  out_ptr[idx] = (1.0f - forget) * hidden_ptr[idx] + gain * message_ptr[idx];
+}
+
+// Static K=4 depthwise causal short convolution with fused BF16/FP32 residual epilogue.
+// Preserves exact `static_sconv4_cuda` state, `sconv4_commit_cuda` rollback windows, and
+// bit-exact BF16/FP32 rounding across all three modes:
+//   mode 1 (block-boundary attn_sconv): residual_out = f32(y_bf16)
+//   mode 2 (non-boundary attn_sconv):   residual_out = residual_in + f32(y_bf16)
+//   mode 3 (mlp_sconv):                 xb = bf16(residual_in + f32(y_bf16));
+//                                       x_bf16_out = xb; residual_out = f32(xb)
+// Grid: (B, cdiv(C, 256), 1), Block: (256, 1, 1), Static smem: 0 B.
+extern "C" __global__ void __launch_bounds__(THREADS) static_sconv4_epilogue_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const __nv_bfloat16* __restrict__ weight_ptr,
+    float* __restrict__ state_ptr,
+    float* __restrict__ window_ptr,
+    const float* __restrict__ residual_in_ptr,
+    float* __restrict__ residual_out_ptr,
+    __nv_bfloat16* __restrict__ x_bf16_out_ptr,
+    const int32_t* __restrict__ slot_ids_ptr,
+    const int32_t* __restrict__ seq_starts_ptr,
+    int32_t B,
+    int32_t C,
+    int32_t window_stride,
+    int32_t record_window,
+    int32_t epilogue_mode) {
+  const int b = static_cast<int>(blockIdx.x);
+  const int c = static_cast<int>(blockIdx.y) * THREADS + static_cast<int>(threadIdx.x);
+  if (b >= B || c >= C || epilogue_mode < 1 || epilogue_mode > 3) {
+    return;
+  }
+
+  const int32_t slot = slot_ids_ptr[b];
+  const int32_t tok_start = seq_starts_ptr[b];
+  const int32_t tok_end = seq_starts_ptr[b + 1];
+  const int32_t len = tok_end - tok_start;
+  if (slot < 0 || len <= 0) {
+    return;
+  }
+
+  float* st_base = state_ptr + static_cast<int64_t>(slot) * 3 * C;
+  float h0 = st_base[0 * C + c];
+  float h1 = st_base[1 * C + c];
+  float h2 = st_base[2 * C + c];
+
+  float* win_base = nullptr;
+  if (record_window != 0) {
+    win_base = window_ptr + static_cast<int64_t>(slot) * window_stride * C;
+    if (window_stride >= 3) {
+      win_base[0 * C + c] = h0;
+      win_base[1 * C + c] = h1;
+      win_base[2 * C + c] = h2;
+    }
+  }
+
+  const __nv_bfloat16* w_row = weight_ptr + static_cast<int64_t>(c) * 4;
+  const float w0 = bf16_to_f32(w_row[0]);
+  const float w1 = bf16_to_f32(w_row[1]);
+  const float w2 = bf16_to_f32(w_row[2]);
+  const float w3 = bf16_to_f32(w_row[3]);
+  const float inv_scale = rsqrtf(5.0f);
+
+  for (int t = 0; t < len; ++t) {
+    const int64_t tok = static_cast<int64_t>(tok_start + t);
+    const int64_t idx = tok * C + c;
+    const float xt = bf16_to_f32(x_ptr[idx]);
+    if (record_window != 0 && (3 + t) < window_stride) {
+      win_base[static_cast<int64_t>(3 + t) * C + c] = xt;
+    }
+    const float conv = h0 * w0 + h1 * w1 + h2 * w2 + xt * w3;
+    const __nv_bfloat16 y_bf16 = f32_to_bf16((conv + xt) * inv_scale);
+    const float y_f32 = bf16_to_f32(y_bf16);
+    if (epilogue_mode == 1) {
+      residual_out_ptr[idx] = y_f32;
+    } else if (epilogue_mode == 2) {
+      residual_out_ptr[idx] = residual_in_ptr[idx] + y_f32;
+    } else {
+      const __nv_bfloat16 xb = f32_to_bf16(residual_in_ptr[idx] + y_f32);
+      x_bf16_out_ptr[idx] = xb;
+      residual_out_ptr[idx] = bf16_to_f32(xb);
+    }
+    h0 = h1;
+    h1 = h2;
+    h2 = xt;
+  }
+
+  st_base[0 * C + c] = h0;
+  st_base[1 * C + c] = h1;
+  st_base[2 * C + c] = h2;
+}

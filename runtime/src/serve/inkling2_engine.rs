@@ -143,8 +143,7 @@ pub fn load_inkling2_engine(
         cublaslt_library: config.cublaslt_library().map(Path::to_path_buf),
         host_dir: config.options.host_dir.clone(),
         host_tensors: target_host_tensors.clone(),
-        #[cfg(test)]
-        use_mock_blas: false,
+        ..Inkling2ExecutorOptions::default()
     };
 
     let executor = Inkling2Executor::load(context, &validated_target, &kernel_dirs, exec_options)?;
