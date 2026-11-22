@@ -118,7 +118,7 @@ inline __nv_bfloat162 __halves2bfloat162(__nv_bfloat16 a, __nv_bfloat16 b) { ret
 
 # Standalone C++17 host implementation mirroring the exact math, rounding, tiling,
 # XOR-swizzle indexing, online exp2f/LOG2E softmax, split-K merge, and NeoX RoPE
-# of all 7 CUDA kernels in `kernels/inkling_attn_cuda/`.
+# of all 9 CUDA kernels in `kernels/inkling_attn_cuda/`.
 HOST_MATH_HARNESS_CPP = r"""
 #include <algorithm>
 #include <cmath>

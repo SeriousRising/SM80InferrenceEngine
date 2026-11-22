@@ -3,12 +3,12 @@
 
 Default behavior is a safe dry-run that touches no GPU, writes no files, and prints
 the planned parity matrix, boundary coverage, and static shared-memory budgets as JSON.
-Pass `--execute --kernels DIR` on an SM80 GPU host (VM131) to compare all 7 CUDA kernels
+Pass `--execute --kernels DIR` on an SM80 GPU host (VM131) to compare all 9 CUDA kernels
 against the exact mathematical oracles in `tools/reference_inkling2.py`:
   - `inkling_qkv_prep_cuda` + `inkling_rel_logits_cuda` (SWA wrap, Global `pos > 8192` tau)
-  - `inkling_swa_attn_cuda` (SWA-1024 ring wrap, `dist` boundaries 0/1/1023/1024, dynamic sink)
-  - `inkling_global_attn_split_cuda` + `inkling_global_attn_merge_cuda` (split-K, `pos > 8192`,
-    empty splits, `T=1/4/8/256`)
+  - `inkling_swa_attn_cuda` + `inkling_swa_prefill_bm5_cuda` (SWA-1024 ring wrap, `BM_Q=5`, dynamic sink)
+  - `inkling_global_attn_split_cuda` + `inkling_global_prefill_bm5_cuda` + `inkling_global_attn_merge_cuda`
+    (split-K, `BM_Q=5`, `pos > 8192`, empty splits, `T=1/4/8/256`)
   - `dspark_ctx_kv_rope_cache_cuda` + `dspark_bidir_block_attn_cuda` (NeoX RoPE, SWA ring +
     Global persistent KV, bidirectional block-8 unmasked attention)
 """

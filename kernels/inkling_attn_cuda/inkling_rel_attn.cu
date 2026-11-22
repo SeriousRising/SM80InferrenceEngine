@@ -30,7 +30,9 @@
 //     0 bank conflicts on cp.async, ldmatrix.x4, and ldmatrix.x4.trans.
 //   - Inline R @ rel_proj reads only the active BN = 32 distance columns via coalesced `__ldg`
 //     (and skips rel_proj completely for global tiles with dist >= rel_extent).
-//   - Total static smem = 19,440 B (~19.0 KiB < 48 KiB), 0 B dynamic smem, 4 CTAs/SM.
+//   - BM=1 decode/small-M static smem = 19,440 B (~19.0 KiB < 48 KiB), 0 B dynamic smem, 4 CTAs/SM.
+//   - BM_Q=5 prefill static smem = 26,592 B (~26.0 KiB < 48 KiB), 0 B dynamic smem, 3 CTAs/SM;
+//     every group [q_start, q_start + q_len) must belong to a single KV cache slot.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -617,7 +619,7 @@ __device__ __forceinline__ void inkling_rel_attn_bm5_impl(
             const int32_t row_i = q_start + tid;
             const int32_t slot_i = slot_ids_ptr[row_i];
             pos_i = positions_ptr[row_i];
-            if (slot_i >= 0 && pos_i >= 0 && kv_cache_slot_stride > 0) {
+            if (slot >= 0 && slot_i == slot && pos_i >= 0 && kv_cache_slot_stride > 0) {
                 if constexpr (IS_SWA) {
                     ke_i = pos_i + 1;
                     ks_i = (ke_i > eff_win) ? (ke_i - eff_win) : 0;
