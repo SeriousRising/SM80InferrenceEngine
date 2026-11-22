@@ -1818,19 +1818,52 @@ class InklingAttnCudaPackTest(unittest.TestCase):
                         driver.load_pack(pack_dir)
                     self.assertEqual(driver.lib.mock_calls, [])
 
-    def test_driver_rejects_invalid_bm80_launch_geometry(self) -> None:
-        driver = test_inkling_attn_cuda.Driver.__new__(test_inkling_attn_cuda.Driver)
-        driver.lib = Mock()
-        driver.lib.cuFuncSetAttribute.return_value = 0
-        driver.lib.cuLaunchKernel.return_value = 0
-        driver._opted_in_smem = {}
-        entry = {"name": "inkling_global_prefill_bm80_cuda", "arguments": []}, ctypes.c_void_p(1)
-        with patch.dict(sys.modules, {"torch": object()}):
-            for block, shared in (((128, 1, 1), 92_800), ((256, 1, 1), 92_799)):
-                with self.subTest(block=block, shared=shared):
-                    with self.assertRaisesRegex(RuntimeError, "inkling_global_prefill_bm80_cuda"):
-                        driver.launch(entry, (4, 1, 8), block, shared, [], 0)
-        self.assertEqual(driver.lib.mock_calls, [])
+    def test_driver_rejects_invalid_loaded_kernel_launch_geometry(self) -> None:
+        bm80 = "inkling_global_prefill_bm80_cuda"
+        bm20 = "inkling_swa_prefill_bm20_split_cuda"
+        lib = Mock()
+        lib.cuInit.return_value = 0
+        lib.cuModuleLoadData.return_value = 0
+        lib.cuFuncSetAttribute.return_value = 0
+        lib.cuLaunchKernel.return_value = 0
+        handles = iter((1, 2))
+
+        def get_function(fn_ptr, _module, _symbol):
+            ctypes.cast(fn_ptr, ctypes.POINTER(ctypes.c_void_p))[0] = next(handles)
+            return 0
+
+        lib.cuModuleGetFunction.side_effect = get_function
+        with tempfile.TemporaryDirectory() as tmp:
+            pack_dir = Path(tmp)
+            digests = {}
+            for cubin_name, _ in inkling_attn_cuda.CUBIN_SOURCES:
+                raw = cubin_name.encode()
+                (pack_dir / cubin_name).write_bytes(raw)
+                digests[cubin_name] = hashlib.sha256(raw).hexdigest()
+            manifest = inkling_attn_cuda.manifest_for_digests(digests)
+            manifest["kernels"] = [spec for spec in manifest["kernels"] if spec["name"] in (bm80, bm20)]
+            (pack_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            with patch.object(ctypes, "CDLL", return_value=lib):
+                driver = test_inkling_attn_cuda.Driver()
+                entries = driver.load_pack(pack_dir)
+
+        cases = (
+            (bm80, (64, 1, 1), 92_800),
+            (bm80, (256, 1, 1), 128),
+            (bm80, (256, 1, 1), 92_799),
+            (bm80, (256, 1, 1), 92_801),
+            (bm20, (64, 1, 1), 0),
+            (bm20, (128, 1, 1), 128),
+        )
+        lib.reset_mock()
+        with patch.dict(sys.modules, {"torch": Mock(Tensor=type(None))}):
+            for name, block, shared in cases:
+                with self.subTest(name=name, block=block, shared=shared):
+                    entry = entries[name]
+                    args = [0] * len(entry[0]["arguments"])
+                    with self.assertRaisesRegex(RuntimeError, f"{name}.*expected block"):
+                        driver.launch(entry, (4, 1, 8), block, shared, args, 0)
+        self.assertEqual(lib.mock_calls, [])
 
     def test_driver_opts_in_before_the_first_large_shared_memory_launch(self) -> None:
         calls = []
@@ -1846,6 +1879,7 @@ class InklingAttnCudaPackTest(unittest.TestCase):
 
         driver = test_inkling_attn_cuda.Driver.__new__(test_inkling_attn_cuda.Driver)
         driver.lib = FakeLib()
+        driver._launch_geometry = {1: ((256, 1, 1), 92_800)}
         driver._opted_in_smem = {}
         entry = {"name": "inkling_global_prefill_bm80_cuda", "arguments": []}, ctypes.c_void_p(1)
         with patch.dict(sys.modules, {"torch": object()}):
@@ -2659,10 +2693,39 @@ namespace device {
                         # Floor partitioning assigns a one-tile sequence to the last split.
                         sink_only = invalid | ((splits > 1) & first_tile)
                         if width == inkling_attn_cuda.BM_Q:
-                            # BM5 can round-trip an invalid row's sink through log2 space.
-                            np.testing.assert_allclose(
-                                m[sink_only, 0], sink[sink_only, heads], rtol=np.finfo(np.float32).eps, atol=0,
-                            )
+                            sink_only = np.zeros(rows, dtype=bool)
+                            effective_window = window or inkling_attn_cuda.SLIDING_WINDOW
+                            bn = inkling_attn_cuda.BN
+                            log2e = np.float32(1.4426950408889634)
+                            ln2 = np.float32(0.6931471805599453)
+                            for start, length in zip(starts, lens, strict=True):
+                                group = slice(start, start + length)
+                                group_slot = slots[start]
+                                valid = (
+                                    (group_slot >= 0) & (slots[group] == group_slot) & (pos[group] >= 0)
+                                )
+                                key_positions = pos[group][valid]
+                                num_tiles = 0
+                                if key_positions.size:
+                                    key_start = max(0, int(key_positions.min()) + 1 - effective_window)
+                                    key_end = int(key_positions.max()) + 1
+                                    num_tiles = (key_end - key_start + bn - 1) // bn
+
+                                # Split 0 starts at tile 0 and ends at floor(num_tiles / splits).
+                                tile_end = num_tiles // splits
+                                sink_f32 = sink[group, heads]
+                                actual_m = m[group, 0]
+                                if tile_end == 0:
+                                    sink_only[group] = True
+                                    np.testing.assert_array_equal(
+                                        actual_m.view(np.uint32), sink_f32.view(np.uint32),
+                                    )
+                                else:
+                                    sink_only[group] = ~valid
+                                    round_trip = (sink_f32[~valid] * log2e) * ln2
+                                    np.testing.assert_array_equal(
+                                        actual_m[~valid].view(np.uint32), round_trip.view(np.uint32),
+                                    )
                         else:
                             np.testing.assert_array_equal(m[sink_only, 0], sink[sink_only, heads])
                         np.testing.assert_array_equal(l[sink_only, 0], 1)

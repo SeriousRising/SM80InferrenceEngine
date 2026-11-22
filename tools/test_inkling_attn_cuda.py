@@ -40,7 +40,6 @@ if str(ROOT) not in sys.path:
 from tools.inkling_attn_cuda import (
     BM_Q,
     BM20_Q,
-    BM80_DYNAMIC_SMEM_BYTES,
     BM80_Q,
     BN,
     CUBIN_SOURCES,
@@ -321,6 +320,7 @@ class Driver:
             ctypes.c_char_p,
         ]
         self.lib.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        self._launch_geometry: dict[int, tuple[tuple[int, int, int], int]] = {}
         self._opted_in_smem: dict[int, int] = {}
         self.lib.cuLaunchKernel.argtypes = [
             ctypes.c_void_p,
@@ -368,6 +368,7 @@ class Driver:
         digests: dict[str, str] = {}
         modules: dict[str, ctypes.c_void_p] = {}
         functions: dict[str, tuple[dict[str, Any], ctypes.c_void_p]] = {}
+        launch_geometry = {}
         for spec in manifest["kernels"]:
             cubin_name = spec["cubin"]
             if cubin_name not in modules:
@@ -389,6 +390,8 @@ class Driver:
                 )
             )
             functions[spec["name"]] = (spec, fn)
+            launch_geometry[fn.value] = ((spec["num_warps"] * 32, 1, 1), spec["shared_memory_bytes"])
+        self._launch_geometry.update(launch_geometry)
         return functions
 
     def launch(
@@ -401,12 +404,12 @@ class Driver:
         stream: int,
     ) -> None:
         spec, fn = entry
-        if spec["name"] == BM80_KERNEL and (
-            block != (256, 1, 1) or not BM80_DYNAMIC_SMEM_BYTES <= shared <= BM80_MAX_DYNAMIC_SMEM_BYTES
-        ):
+        expected_block, expected_shared = self._launch_geometry[fn.value]
+        block, shared = tuple(block), int(shared)
+        if block != expected_block or shared != expected_shared:
             raise RuntimeError(
-                f"{BM80_KERNEL}: expected block (256, 1, 1) and shared_memory_bytes in "
-                f"[{BM80_DYNAMIC_SMEM_BYTES}, {BM80_MAX_DYNAMIC_SMEM_BYTES}], got {block} and {shared}"
+                f"{spec['name']}: expected block {expected_block} and shared_memory_bytes={expected_shared}, "
+                f"got {block} and {shared}"
             )
 
         import torch
