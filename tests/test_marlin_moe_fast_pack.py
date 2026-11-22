@@ -109,6 +109,10 @@ class MarlinMoeFastPackTest(unittest.TestCase):
         self.assertEqual(marlin_moe_fast.kernel_cache_size(128, 64, 3), 27_904)
         self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 256, 3), 37_120)
 
+        # m16 reserves 256 bytes of metadata, 16 BF16 rows per stage and one byte per scale.
+        self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 256, 3, 16), 34_048)
+        self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 128, 3, 16), 20_224)
+
     def test_build_marlin_moe_fast_and_build_kernels_dispatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -135,7 +139,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / marlin_moe_fast.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 7)
+            self.assertEqual(len(manifest["kernels"]), 9)
             expected_names = [
                 "marlin_nvfp4_fast_m8_k64_n128_t128_s3",
                 "marlin_nvfp4_fast_m8_k128_n128_t256_s3",
@@ -144,10 +148,12 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 "marlin_nvfp4_fast_m8_k64_n256_t128_s3",
                 "marlin_nvfp4_fast_m8_k64_n128_t128_s4",
                 "marlin_nvfp4_fast_m8_k128_n128_t256_s4",
+                "marlin_nvfp4_fast_m16_k64_n256_t128_s3",
+                "marlin_nvfp4_fast_m16_k64_n128_t128_s3",
             ]
             self.assertEqual([k["name"] for k in manifest["kernels"]], expected_names)
             for kernel, (_, tk, tn, threads, stages, shared) in zip(
-                manifest["kernels"], marlin_moe_fast.GEMM_CONFIGS, strict=True
+                manifest["kernels"], marlin_moe_fast.GEMM_CONFIGS + marlin_moe_fast.M16_GEMM_CONFIGS, strict=True
             ):
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(len(kernel["arguments"]), 22)
@@ -158,7 +164,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 self.assertEqual(
                     kernel["constexprs"],
                     {
-                        "MOE_BLOCK_SIZE": 8,
+                        "MOE_BLOCK_SIZE": 16 if "_m16_" in kernel["name"] else 8,
                         "THREAD_K": tk,
                         "THREAD_N": tn,
                         "THREADS": threads,
@@ -188,7 +194,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 7 kernels", proc.stdout)
+            self.assertIn("wrote 9 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 

@@ -42,7 +42,7 @@ GEMM_ARGUMENTS = [
 ]
 
 
-def kernel_cache_size(thread_k: int, thread_n: int, stages: int) -> int:
+def kernel_cache_size(thread_k: int, thread_n: int, stages: int, moe_block_size: int = 8) -> int:
     """Shared-memory allocation formula matching marlin_template.h (sh_a, sh_b, sh_s, sh_red, block_meta)."""
     tb_groups = (thread_k + GROUP_SIZE - 1) // GROUP_SIZE
     sh_b = stages * (thread_k * thread_n // 8) * 4
@@ -50,7 +50,10 @@ def kernel_cache_size(thread_k: int, thread_n: int, stages: int) -> int:
     sh_red = 16 * (thread_n + 8) * 2
     sh_bias = thread_n * 2
     tmp = max(sh_b, sh_red, min(sh_b, sh_red) + sh_bias)
-    sh_s = tb_groups * thread_n * 2 * stages
+    # Legacy m8 manifests reserve 16 rows and two bytes per FP8 scale.
+    # Preserve their launch occupancy. The m16 packs use byte-wide scales.
+    scale_bytes = 2 if moe_block_size == 8 else 1
+    sh_s = tb_groups * thread_n * scale_bytes * stages
     block_meta = 16 * 16
     return tmp + sh_a + sh_s + block_meta
 
@@ -67,13 +70,20 @@ GEMM_CONFIGS: list[tuple[str, int, int, int, int, int]] = [
 ]
 
 
+# The Qwen parity harness imports GEMM_CONFIGS and supplies only align8 layouts.
+M16_GEMM_CONFIGS = [
+    ("marlin_nvfp4_fast_m16_k64_n256_t128_s3", 64, 256, 128, 3, kernel_cache_size(64, 256, 3, 16)),
+    ("marlin_nvfp4_fast_m16_k64_n128_t128_s3", 64, 128, 128, 3, kernel_cache_size(64, 128, 3, 16)),
+]
+
+
 def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
     return [{"name": name, "type": kind} for name, kind in values]
 
 
 def manifest_for_digest(digest: str) -> dict[str, Any]:
     kernels = []
-    for name, thread_k, thread_n, threads, stages, shared in GEMM_CONFIGS:
+    for name, thread_k, thread_n, threads, stages, shared in GEMM_CONFIGS + M16_GEMM_CONFIGS:
         kernels.append(
             {
                 "name": name,
@@ -81,7 +91,7 @@ def manifest_for_digest(digest: str) -> dict[str, Any]:
                 "arguments": arguments(GEMM_ARGUMENTS),
                 "hidden_arguments": [],
                 "constexprs": {
-                    "MOE_BLOCK_SIZE": 8,
+                    "MOE_BLOCK_SIZE": 16 if name.startswith("marlin_nvfp4_fast_m16_") else 8,
                     "THREAD_K": thread_k,
                     "THREAD_N": thread_n,
                     "THREADS": threads,
@@ -99,7 +109,7 @@ def manifest_for_digest(digest: str) -> dict[str, Any]:
     return {
         "format": "sm80-cuda-kernels/v1",
         "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
-        "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472-unit-p11",
+        "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472-unit-ik9",
         "kernels": kernels,
     }
 

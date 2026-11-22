@@ -16,6 +16,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "inkling_moe_cuda"
 MARLIN_INCLUDE_DIR = ROOT / "kernels" / "marlin_moe"
+MARLIN_FAST_INCLUDE_DIR = ROOT / "kernels" / "marlin_moe_fast"
 
 MXFP8_GROUP_SIZE = 32
 MXFP8_GROUP_BLOCKS = 2
@@ -56,55 +57,30 @@ GEMM_ARGUMENTS: list[tuple[str, str]] = [
 
 
 def kernel_cache_size_mxfp8(
-    thread_k: int, thread_n: int, stages: int = MXFP8_STAGES
+    thread_k: int, thread_n: int, stages: int = MXFP8_STAGES, moe_block_size: int = 8
 ) -> int:
-    """Exact SM80 dynamic shared-memory bytes for marlin_template.h with
-    BF16 A, FP8 E4M3 B (pack_factor=4), UE8M0 scales (is_8bit_scale=true,
-    group_size=32), m_block_size_8=true, has_zp=false.
-
-    Breakdown (matching marlin_template.h lines 408-416, 824-844, 885-896):
-      - sh_meta: 8 int4s = 128 B (moe_block_size = 8 -> sh_new = sh + 8)
-      - sh_b: stages * (thread_k * thread_n / 4) * 4 = stages * thread_k * thread_n B
-      - sh_red: 16 * (thread_n + 8) * 2 B; sh_bias: thread_n * 2 B
-      - tmp = max(sh_b, sh_red, min(sh_b, sh_red) + sh_bias)
-      - sh_s: stages * ceil(thread_k / 32) * thread_n * 1 B (is_8bit_scale = true)
-      - sh_a: (stages * 8 + 8) * thread_k * 2 B (covers all stages of 8 active rows
-        plus the 8 predicated-off rows on pipe = stages - 1).
-    """
+    """Dynamic shared bytes for BF16 input, FP8 weights, and byte-wide group-32 scales."""
     tb_groups = (thread_k + MXFP8_GROUP_SIZE - 1) // MXFP8_GROUP_SIZE
-    sh_meta = 128
+    sh_meta = moe_block_size * 16
     sh_b = stages * thread_k * thread_n
     sh_red = 16 * (thread_n + 8) * 2
     sh_bias = thread_n * 2
     tmp = max(sh_b, sh_red, min(sh_b, sh_red) + sh_bias)
     sh_s = stages * tb_groups * thread_n
-    sh_a = (stages * 8 + 8) * thread_k * 2
+    # The last stage addresses a full 16-row MMA tile, including predicated lanes.
+    sh_a = ((stages - 1) * moe_block_size + 16) * thread_k * 2
     return sh_meta + tmp + sh_s + sh_a
 
 
-# (name, thread_k, thread_n, threads, shared_memory_bytes)
-MXFP8_GEMM_CONFIGS: list[tuple[str, int, int, int, int]] = [
-    (
-        "marlin_mxfp8_m8_k128_n128_t256",
-        128,
-        128,
-        256,
-        kernel_cache_size_mxfp8(128, 128, MXFP8_STAGES),
-    ),
-    (
-        "marlin_mxfp8_m8_k64_n128_t128",
-        64,
-        128,
-        128,
-        kernel_cache_size_mxfp8(64, 128, MXFP8_STAGES),
-    ),
-    (
-        "marlin_mxfp8_m8_k128_n64_t128",
-        128,
-        64,
-        128,
-        kernel_cache_size_mxfp8(128, 64, MXFP8_STAGES),
-    ),
+# (name, thread_k, thread_n, threads, stages, moe_block_size)
+MXFP8_GEMM_CONFIGS = [
+    ("marlin_mxfp8_m8_k128_n128_t256", 128, 128, 256, 4, 8),
+    ("marlin_mxfp8_m8_k64_n128_t128", 64, 128, 128, 4, 8),
+    ("marlin_mxfp8_m8_k128_n64_t128", 128, 64, 128, 4, 8),
+    ("marlin_mxfp8_m8_k64_n256_t128_s3", 64, 256, 128, 3, 8),
+    ("marlin_mxfp8_m8_k64_n128_t128_s3", 64, 128, 128, 3, 8),
+    ("marlin_mxfp8_m16_k64_n256_t128_s3", 64, 256, 128, 3, 16),
+    ("marlin_mxfp8_m16_k64_n128_t128_s3", 64, 128, 128, 3, 16),
 ]
 
 # (name, arguments, warps, shared_bytes, grid, num_stages, constexprs)
@@ -141,24 +117,27 @@ REPACK_CONFIGS: list[
         1,
         {"GROUP_SIZE": 32},
     ),
-    (
-        "marlin_moe_align8_e128_k8",
-        [
-            ("topk_ids", "*i32"),
-            ("sorted_token_ids", "*i32"),
-            ("expert_ids", "*i32"),
-            ("total_tokens_post_pad", "*i32"),
-            ("tokens", "i32"),
-            ("max_num_tokens_padded", "i32"),
-            ("max_num_m_blocks", "i32"),
-        ],
-        8,
-        0,
-        "(1, 1, 1)",
-        1,
-        {"EXPERTS": 128, "TOPK": 8, "MAX_TOKENS": 256, "MOE_BLOCK_SIZE": 8},
-    ),
 ]
+for block_size in (8, 16):
+    REPACK_CONFIGS.append(
+        (
+            f"marlin_moe_align{block_size}_e128_k8",
+            [
+                ("topk_ids", "*i32"),
+                ("sorted_token_ids", "*i32"),
+                ("expert_ids", "*i32"),
+                ("total_tokens_post_pad", "*i32"),
+                ("tokens", "i32"),
+                ("max_num_tokens_padded", "i32"),
+                ("max_num_m_blocks", "i32"),
+            ],
+            8,
+            0,
+            "(1, 1, 1)",
+            1,
+            {"EXPERTS": 128, "TOPK": 8, "MAX_TOKENS": 256, "MOE_BLOCK_SIZE": block_size},
+        )
+    )
 
 # (name, arguments, warps, shared_bytes, grid, num_stages, constexprs)
 INKLING_MOE_CONFIGS: list[
@@ -276,7 +255,7 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> dict[str, dict[str, 
             "-arch=sm_80",
             "-cubin",
             "--ptxas-options=-v",
-            f"-I{MARLIN_INCLUDE_DIR}",
+            f"-I{MARLIN_FAST_INCLUDE_DIR if source.stem == 'marlin_mxfp8' else MARLIN_INCLUDE_DIR}",
             f"-I{SOURCE_DIR}",
             "-o",
             str(output),
@@ -326,7 +305,7 @@ def manifest_for_digests(
 ) -> dict[str, Any]:
     stats = ptxas_stats or {}
     kernels: list[dict[str, Any]] = []
-    for name, thread_k, thread_n, threads, shared in MXFP8_GEMM_CONFIGS:
+    for name, thread_k, thread_n, threads, stages, block_size in MXFP8_GEMM_CONFIGS:
         kernels.append(
             kernel_entry(
                 name,
@@ -334,15 +313,15 @@ def manifest_for_digests(
                 digests[MARLIN_MXFP8_CUBIN],
                 GEMM_ARGUMENTS,
                 threads // 32,
-                shared,
+                kernel_cache_size_mxfp8(thread_k, thread_n, stages, block_size),
                 "(1, 1, 1)",
-                MXFP8_STAGES,
+                stages,
                 {
-                    "MOE_BLOCK_SIZE": 8,
+                    "MOE_BLOCK_SIZE": block_size,
                     "THREAD_K": thread_k,
                     "THREAD_N": thread_n,
                     "THREADS": threads,
-                    "STAGES": MXFP8_STAGES,
+                    "STAGES": stages,
                     "GROUP_BLOCKS": MXFP8_GROUP_BLOCKS,
                 },
                 ptxas=stats.get(name),
@@ -381,7 +360,7 @@ def manifest_for_digests(
     return {
         "format": "sm80-cuda-kernels/v1",
         "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
-        "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472-unit-i4",
+        "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472-unit-ik9",
         "kernels": kernels,
     }
 

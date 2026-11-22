@@ -29,10 +29,16 @@
       prob_m, prob_n, prob_k, locks, has_bias, use_atomic_add,               \
       use_fp32_reduce
 
-#define MARLIN_NVFP4_FAST_ENTRY(symbol, threads, n_blocks, k_blocks, stages)   \
+#define MARLIN_NVFP4_TILE(symbol, threads, n_blocks, k_blocks, m8, stages)     \
   extern "C" __global__ void symbol(MARLIN_KERNEL_PARAMS) {                    \
     marlin_moe_fast_wna16::MarlinDevice<                                       \
         vllm::kBFloat16.id(), vllm::kFE2M1f.id(), vllm::kBFloat16.id(),        \
-        vllm::kFE4M3fn.id(), threads, 1, n_blocks, k_blocks, true, stages, 1,  \
+        vllm::kFE4M3fn.id(), threads, 1, n_blocks, k_blocks, m8, stages, 1,    \
         false>(MARLIN_KERNEL_ARGS);                                            \
   }
+
+#define MARLIN_NVFP4_FAST_ENTRY(symbol, threads, n_blocks, k_blocks, stages) \
+  MARLIN_NVFP4_TILE(symbol, threads, n_blocks, k_blocks, true, stages)
+
+#define MARLIN_NVFP4_FAST_M16_ENTRY(symbol, threads, n_blocks, k_blocks, stages) \
+  MARLIN_NVFP4_TILE(symbol, threads, n_blocks, k_blocks, false, stages)

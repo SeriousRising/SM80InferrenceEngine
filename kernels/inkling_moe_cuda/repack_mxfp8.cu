@@ -190,11 +190,12 @@ extern "C" __global__ void marlin_mxfp8_process_scales(
 }
 
 // 1-CTA deterministic MoE token aligner for Inkling-2-Mini (EXPERTS=128, TOPK=8,
-// MOE_BLOCK_SIZE=8, tokens in 0..256 -> pairs <= 2048 = 64 warps).
+// MOE_BLOCK_SIZE=8 or 16, tokens in 0..256 -> pairs <= 2048 = 64 warps).
 // Static smem: counts[64][32] (8,192 B) + offsets[129] (516 B) + warp_sums[4] (16 B)
 // = 8,724 B (< 16 KiB). Dynamic smem: 0 B.
 // Grid: (1, 1, 1), Block: (256, 1, 1).
-extern "C" __global__ void marlin_moe_align8_e128_k8(
+template <int moe_block_size>
+__device__ __forceinline__ void marlin_moe_align_e128_k8_impl(
     const int32_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
     int32_t* __restrict__ expert_ids,
@@ -240,7 +241,7 @@ extern "C" __global__ void marlin_moe_align8_e128_k8(
     for (int w = 0; w < warps; ++w) {
       count += (counts[w][col] >> shift) & 0xff;
     }
-    padded = (count + 7) / 8 * 8;
+    padded = marlin::div_ceil(count, moe_block_size) * moe_block_size;
     inclusive = padded;
 #pragma unroll
     for (int delta = 1; delta < 32; delta *= 2) {
@@ -267,8 +268,8 @@ extern "C" __global__ void marlin_moe_align8_e128_k8(
     sorted_token_ids[index] = pairs;
   }
   if (tid < experts) {
-    for (int index = offsets[tid]; index < offsets[tid + 1]; index += 8) {
-      expert_ids[index / 8] = tid;
+    for (int index = offsets[tid]; index < offsets[tid + 1]; index += moe_block_size) {
+      expert_ids[index / moe_block_size] = tid;
     }
   }
   __syncthreads();
@@ -287,4 +288,24 @@ extern "C" __global__ void marlin_moe_align8_e128_k8(
       sorted_token_ids[offsets[expert] + rank] = pair;
     }
   }
+}
+
+extern "C" __global__ void marlin_moe_align8_e128_k8(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ total_tokens_post_pad, int tokens,
+    int max_num_tokens_padded, int max_num_m_blocks) {
+  marlin_moe_align_e128_k8_impl<8>(topk_ids, sorted_token_ids, expert_ids,
+      total_tokens_post_pad, tokens, max_num_tokens_padded, max_num_m_blocks);
+}
+
+extern "C" __global__ void marlin_moe_align16_e128_k8(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ total_tokens_post_pad, int tokens,
+    int max_num_tokens_padded, int max_num_m_blocks) {
+  marlin_moe_align_e128_k8_impl<16>(topk_ids, sorted_token_ids, expert_ids,
+      total_tokens_post_pad, tokens, max_num_tokens_padded, max_num_m_blocks);
 }
