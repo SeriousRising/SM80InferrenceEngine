@@ -26,7 +26,7 @@
 //   b_type_id      = vllm::kFE4M3fn.id()    (8-bit FP8 E4M3FN, pack_factor = 4)
 //   c_type_id      = vllm::kBFloat16.id()
 //   s_type_id      = vllm::kFE8M0fnu.id()   (8-bit UE8M0, is_8bit_scale = true)
-//   thread_m_blocks = 1, m_block_size_8 = true, stages = 4, group_blocks = 2 (GS=32),
+//   thread_m_blocks = 1, group_blocks = 2 (GS=32),
 //   is_zp_float = false.
 //
 // Note: marlin_template.h sets dequant_skip_flop = false for (kFE4M3fn, kFE8M0fnu),
@@ -35,14 +35,18 @@
 #include "kernel.h"
 #include "marlin_template.h"
 
-#define MARLIN_MXFP8_ENTRY(symbol, threads, n_blocks, k_blocks)                \
+#define MARLIN_MXFP8_ENTRY(symbol, threads, n_blocks, k_blocks, m8, stages)    \
   extern "C" __global__ void symbol(MARLIN_KERNEL_PARAMS) {                    \
-    marlin_moe_wna16::MarlinDevice<                                            \
+    marlin_moe_fast_wna16::MarlinDevice<                                       \
         vllm::kBFloat16.id(), vllm::kFE4M3fn.id(), vllm::kBFloat16.id(),       \
-        vllm::kFE8M0fnu.id(), threads, 1, n_blocks, k_blocks, true, 4, 2,      \
+        vllm::kFE8M0fnu.id(), threads, 1, n_blocks, k_blocks, m8, stages, 2,   \
         false>(MARLIN_KERNEL_ARGS);                                            \
   }
 
-MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k128_n128_t256, 256, 8, 8)
-MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n128_t128, 128, 8, 4)
-MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k128_n64_t128, 128, 4, 8)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k128_n128_t256, 256, 8, 8, true, 4)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n128_t128, 128, 8, 4, true, 4)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k128_n64_t128, 128, 4, 8, true, 4)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n256_t128_s3, 128, 16, 4, true, 3)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n128_t128_s3, 128, 8, 4, true, 3)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m16_k64_n256_t128_s3, 128, 16, 4, false, 3)
+MARLIN_MXFP8_ENTRY(marlin_mxfp8_m16_k64_n128_t128_s3, 128, 8, 4, false, 3)

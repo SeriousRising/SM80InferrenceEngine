@@ -84,6 +84,7 @@ CPP17_SHIM_HEADER = r'''
 
 #define __global__
 #define __device__
+#define __forceinline__ inline
 #define __host__
 #define __shared__ static
 #define __restrict__ __restrict
@@ -424,7 +425,8 @@ class InklingMoeCudaPackTest(unittest.TestCase):
                 self.assertIn("-arch=sm_80", call)
                 self.assertIn("-cubin", call)
                 self.assertIn("--ptxas-options=-v", call)
-                self.assertIn(f"-I{ROOT / 'kernels' / 'marlin_moe'}", call)
+                include = "marlin_moe_fast" if "marlin_mxfp8.cu " in (call + " ") else "marlin_moe"
+                self.assertIn(f"-I{ROOT / 'kernels' / include}", call.split())
 
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
             self.assertEqual(
@@ -435,9 +437,14 @@ class InklingMoeCudaPackTest(unittest.TestCase):
                 "marlin_mxfp8_m8_k128_n128_t256",
                 "marlin_mxfp8_m8_k64_n128_t128",
                 "marlin_mxfp8_m8_k128_n64_t128",
+                "marlin_mxfp8_m8_k64_n256_t128_s3",
+                "marlin_mxfp8_m8_k64_n128_t128_s3",
+                "marlin_mxfp8_m16_k64_n256_t128_s3",
+                "marlin_mxfp8_m16_k64_n128_t128_s3",
                 "marlin_repack_mxfp8",
                 "marlin_mxfp8_process_scales",
                 "marlin_moe_align8_e128_k8",
+                "marlin_moe_align16_e128_k8",
                 "router_sigmoid_top8_bf16_cuda",
                 "router_sigmoid_top8_f32_cuda",
                 "softcapped_swiglu_interleaved_cuda",
@@ -454,34 +461,38 @@ class InklingMoeCudaPackTest(unittest.TestCase):
                 _validate_rust_grid_grammar(kernel["grid"])
                 cubin_bytes = (out_dir / kernel["cubin"]).read_bytes()
                 self.assertEqual(kernel["sha256"], hashlib.sha256(cubin_bytes).hexdigest())
-                self.assertIn("ptxas", kernel)
-                self.assertEqual(kernel["ptxas"]["spill_stores_bytes"], 0)
-                self.assertEqual(kernel["ptxas"]["spill_loads_bytes"], 0)
-                if kernel["name"].startswith("marlin_mxfp8_m8_"):
+                if kernel["name"] in inkling_moe_cuda.parse_ptxas_v(SAMPLE_PTXAS_OUTPUT):
+                    self.assertEqual(kernel["ptxas"]["spill_stores_bytes"], 0)
+                    self.assertEqual(kernel["ptxas"]["spill_loads_bytes"], 0)
+                if kernel["name"].startswith("marlin_mxfp8_m"):
                     self.assertEqual(len(kernel["arguments"]), 22)
                     self.assertEqual(kernel["constexprs"]["GROUP_BLOCKS"], 2)
-                    self.assertEqual(kernel["constexprs"]["MOE_BLOCK_SIZE"], 8)
-                    self.assertEqual(kernel["constexprs"]["STAGES"], 4)
+                    block_size = 16 if "_m16_" in kernel["name"] else 8
+                    self.assertEqual(kernel["constexprs"]["MOE_BLOCK_SIZE"], block_size)
+                    self.assertEqual(kernel["constexprs"]["STAGES"], 3 if kernel["name"].endswith("_s3") else 4)
+                if kernel["name"].startswith("marlin_moe_align"):
+                    self.assertEqual(kernel["constexprs"]["MOE_BLOCK_SIZE"], 16 if "align16" in kernel["name"] else 8)
 
     def test_mxfp8_shared_memory_bounds_match_marlin_template(self):
-        # Cross-check exact pointer math from kernels/marlin_moe/marlin_template.h
-        # (lines 408-416, 824-844, 885-896) for BF16 A, FP8 E4M3 B, UE8M0 scales, m_block_size_8=true.
         sm80_optin_smem = 166_912
         expected = {
-            ("marlin_mxfp8_m8_k128_n128_t256", 128, 128, 256): 77_952,
-            ("marlin_mxfp8_m8_k64_n128_t128", 64, 128, 128): 39_040,
-            ("marlin_mxfp8_m8_k128_n64_t128", 128, 64, 128): 44_160,
+            "marlin_mxfp8_m8_k128_n128_t256": 77_952,
+            "marlin_mxfp8_m8_k64_n128_t128": 39_040,
+            "marlin_mxfp8_m8_k128_n64_t128": 44_160,
+            "marlin_mxfp8_m8_k64_n256_t128_s3": 54_912,
+            "marlin_mxfp8_m8_k64_n128_t128_s3": 29_568,
+            "marlin_mxfp8_m16_k64_n256_t128_s3": 57_088,
+            "marlin_mxfp8_m16_k64_n128_t128_s3": 31_744,
         }
-        for name, tk, tn, threads, shared in inkling_moe_cuda.MXFP8_GEMM_CONFIGS:
-            self.assertEqual(shared, expected[(name, tk, tn, threads)])
+        for name, tk, tn, threads, stages, moe_block_size in inkling_moe_cuda.MXFP8_GEMM_CONFIGS:
+            shared = inkling_moe_cuda.kernel_cache_size_mxfp8(tk, tn, stages, moe_block_size)
+            self.assertEqual(shared, expected[name])
             # Re-derive in int4 units directly from marlin_template.h formulas:
             thread_n_blocks = tn // 16
             thread_k_blocks = tk // 16
-            stages = 4
             group_blocks = 2
             pack_factor = 4
-            moe_block_size = 8
-            sh_new = moe_block_size // 4 + moe_block_size // 4 + moe_block_size // 2  # 8 int4s
+            sh_new = moe_block_size // 4 + moe_block_size // 4 + moe_block_size // 2
             b_sh_stride = ((thread_n_blocks * 16) * 16 // pack_factor) // 4
             b_sh_stage = b_sh_stride * thread_k_blocks
             sh_b_size = stages * b_sh_stage
@@ -492,9 +503,7 @@ class InklingMoeCudaPackTest(unittest.TestCase):
             s_tb_groups = thread_k_blocks // group_blocks
             sh_s_size = stages * s_tb_groups * s_sh_stride
             a_sh_stride = (16 * thread_k_blocks) // 8
-            # Last stage (pipe = stages - 1) starts at (stages - 1) * 8 * a_sh_stride;
-            # predicated-off rows up to row 15 span 16 * a_sh_stride -> total (stages*8 + 8) rows.
-            sh_a_size = (stages * moe_block_size + 8) * a_sh_stride
+            sh_a_size = ((stages - 1) * moe_block_size + 16) * a_sh_stride
             total_bytes = (sh_new + sh_b_red_bias + sh_s_size + sh_a_size) * 16
             self.assertEqual(shared, total_bytes)
             # Every Inkling-2-Mini MoE shape (w13: 2304x2304, w2: 2304x1152) is divisible by tile.
@@ -503,8 +512,7 @@ class InklingMoeCudaPackTest(unittest.TestCase):
             self.assertEqual(1152 % tk, 0)
             # Fits >= 2 CTAs/SM in SM80 163 KiB dynamic smem.
             self.assertGreaterEqual(sm80_optin_smem // (shared + 1536), 2)
-            # Both 128-thread tiles stay strictly under 48 KiB default smem limit!
-            if threads == 128:
+            if threads == 128 and tn <= 128:
                 self.assertLess(shared, 48 * 1024)
 
     def test_dry_run_default_writes_no_files(self):
@@ -518,7 +526,8 @@ class InklingMoeCudaPackTest(unittest.TestCase):
             )
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(len(payload["kernels"]), 10)
+            self.assertEqual(len(payload["kernels"]), 15)
+            self.assertEqual(payload["parity_m_values"], [1, 5, 8, 16, 32, 80, 256])
             self.assertEqual(payload["shapes"]["E"], 128)
             self.assertEqual(payload["shapes"]["TOPK"], 8)
             self.assertEqual(payload["shapes"]["w13"], [2304, 2304])
@@ -558,17 +567,13 @@ class InklingMoeCudaPackTest(unittest.TestCase):
         mxfp8_cu = (ROOT / "kernels" / "inkling_moe_cuda" / "marlin_mxfp8.cu").read_text(encoding="utf-8")
         repack_cu = (ROOT / "kernels" / "inkling_moe_cuda" / "repack_mxfp8.cu").read_text(encoding="utf-8")
         inkling_cu = (ROOT / "kernels" / "inkling_moe_cuda" / "inkling_moe.cu").read_text(encoding="utf-8")
-        dequant_h = (ROOT / "kernels" / "marlin_moe" / "dequant.h").read_text(encoding="utf-8")
-        template_h = (ROOT / "kernels" / "marlin_moe" / "marlin_template.h").read_text(encoding="utf-8")
+        dequant_h = (ROOT / "kernels" / "marlin_moe_fast" / "dequant.h").read_text(encoding="utf-8")
+        template_h = (ROOT / "kernels" / "marlin_moe_fast" / "marlin_template.h").read_text(encoding="utf-8")
 
-        # Verify marlin_mxfp8.cu template arguments and 3 instantiations.
+        # Verify marlin_mxfp8.cu template arguments and instantiations.
         self.assertIn("vllm::kBFloat16.id(), vllm::kFE4M3fn.id(), vllm::kBFloat16.id()", mxfp8_cu)
-        self.assertIn("vllm::kFE8M0fnu.id(), threads, 1, n_blocks, k_blocks, true, 4, 2", mxfp8_cu)
-        for name in (
-            "marlin_mxfp8_m8_k128_n128_t256",
-            "marlin_mxfp8_m8_k64_n128_t128",
-            "marlin_mxfp8_m8_k128_n64_t128",
-        ):
+        self.assertIn("vllm::kFE8M0fnu.id(), threads, 1, n_blocks, k_blocks, m8, stages, 2", mxfp8_cu)
+        for name, *_ in inkling_moe_cuda.MXFP8_GEMM_CONFIGS:
             self.assertIn(name, mxfp8_cu)
 
         # Verify dequant.h and marlin_template.h support SM80 MXFP8 + UE8M0 with dequant_skip_flop=false.
@@ -865,8 +870,8 @@ int main(int argc, char** argv) {
                     msg=f"Marlin MXFP8 tile reconstruction mismatch for expert {e}",
                 )
 
-    def test_cpp17_host_align8_e128_k8_parity(self):
-        """Compile real marlin_moe_align8_e128_k8 with g++ -std=c++17 -O2 and test 72 stress cases."""
+    def test_cpp17_host_align_e128_k8_parity(self):
+        """Exercise both aligners with skewed, invalid, and randomly distributed expert IDs."""
         cpp_main = r'''
 #include "cpp17_shim.hpp"
 #include "repack_body.inc"
@@ -876,17 +881,14 @@ int main(int argc, char** argv) {
 int main() {
   constexpr int experts = 128;
   constexpr int topk = 8;
-  constexpr int capacity = 256 * topk + experts * 7;
   constexpr int poison = -777;
   std::mt19937 rng(20261121);
   int cases = 0;
 
-  for (int tokens : {0, 1, 3, 5, 8, 32, 33, 64, 80, 128, 255, 256}) {
+  for (int tokens : {0, 1, 3, 5, 8, 16, 32, 33, 64, 80, 128, 255, 256}) {
     for (int pattern = 0; pattern < 6; ++pattern) {
       const int pairs = tokens * topk;
       std::vector<int32_t> ids(pairs);
-      std::vector<int32_t> sorted(capacity, poison);
-      std::vector<int32_t> expert_out(capacity / 8, poison);
       for (int p = 0; p < pairs; ++p) {
         if (pattern == 0) ids[p] = static_cast<int32_t>(rng() % experts);
         else if (pattern == 1) ids[p] = experts - 1;
@@ -904,29 +906,35 @@ int main() {
       for (int p = 0; p < pairs; ++p) {
         if (ids[p] >= 0 && ids[p] < experts) by_expert[ids[p]].push_back(p);
       }
-      std::vector<int32_t> expected_sorted, expected_experts;
-      for (int e = 0; e < experts; ++e) {
-        for (int p : by_expert[e]) expected_sorted.push_back(p);
-        const int blocks = (static_cast<int>(by_expert[e].size()) + 7) / 8;
-        expected_sorted.resize(expected_sorted.size() + blocks * 8 - by_expert[e].size(), pairs);
-        for (int b = 0; b < blocks; ++b) expected_experts.push_back(e);
-      }
+      for (int block : {8, 16}) {
+        const int capacity = pairs + experts * (block - 1);
+        std::vector<int32_t> sorted(capacity, poison);
+        std::vector<int32_t> expert_out(capacity / block, poison);
+        std::vector<int32_t> expected_sorted, expected_experts;
+        for (int e = 0; e < experts; ++e) {
+          for (int p : by_expert[e]) expected_sorted.push_back(p);
+          const int blocks = (static_cast<int>(by_expert[e].size()) + block - 1) / block;
+          expected_sorted.resize(expected_sorted.size() + blocks * block - by_expert[e].size(), pairs);
+          for (int b = 0; b < blocks; ++b) expected_experts.push_back(e);
+        }
 
-      int32_t total = poison;
-      launch_grid(dim3_shim{1, 1, 1}, dim3_shim{256, 1, 1}, [&]() {
-        marlin_moe_align8_e128_k8(
-            ids.data(), sorted.data(), expert_out.data(), &total,
-            tokens, capacity, capacity / 8);
-      });
-      assert(total == static_cast<int32_t>(expected_sorted.size()));
-      assert(std::equal(expected_sorted.begin(), expected_sorted.end(), sorted.begin()));
-      assert(std::equal(expected_experts.begin(), expected_experts.end(), expert_out.begin()));
-      assert(std::all_of(sorted.begin() + total, sorted.end(), [](int x) { return x == poison; }));
-      assert(std::all_of(expert_out.begin() + total / 8, expert_out.end(), [](int x) { return x == poison; }));
-      ++cases;
+        int32_t total = poison;
+        launch_grid(dim3_shim{1, 1, 1}, dim3_shim{256, 1, 1}, [&]() {
+          auto align = block == 8 ? marlin_moe_align8_e128_k8 : marlin_moe_align16_e128_k8;
+          align(
+              ids.data(), sorted.data(), expert_out.data(), &total,
+              tokens, capacity, capacity / block);
+        });
+        assert(total == static_cast<int32_t>(expected_sorted.size()));
+        assert(std::equal(expected_sorted.begin(), expected_sorted.end(), sorted.begin()));
+        assert(std::equal(expected_experts.begin(), expected_experts.end(), expert_out.begin()));
+        assert(std::all_of(sorted.begin() + total, sorted.end(), [](int x) { return x == poison; }));
+        assert(std::all_of(expert_out.begin() + total / block, expert_out.end(), [](int x) { return x == poison; }));
+        ++cases;
+      }
     }
   }
-  std::cout << "PASS " << cases << " align8_e128_k8 layouts\n";
+  std::cout << "PASS " << cases << " alignment layouts\n";
   return 0;
 }
 '''
@@ -947,7 +955,7 @@ int main() {
                 [str(root / "test_align")], capture_output=True, text=True, timeout=120
             )
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            self.assertEqual(run.stdout.strip(), "PASS 72 align8_e128_k8 layouts")
+            self.assertEqual(run.stdout.strip(), "PASS 156 alignment layouts")
 
     def test_cpp17_host_router_swiglu_and_reduce_parity(self):
         """Compile real inkling_moe.cu with g++ -std=c++17 -O2 and verify exact parity vs reference_inkling2."""

@@ -36,8 +36,8 @@ ROUTE_SCALE = 8.0
 GATE_CAP = 4.0
 UP_CAP = 25.0
 
-PARITY_MS = (1, 5, 8, 32, 80)
-ALIGN_MS = (0, 1, 5, 8, 32, 80, 160, 256)
+PARITY_MS = (1, 5, 8, 16, 32, 80, 256)
+ALIGN_MS = (0, 1, 5, 8, 16, 32, 80, 160, 256)
 ROUTER_STRIDES = (EXPERTS, 192, 257)
 ROUTER_WEIGHT_TOL = 1e-6
 
@@ -115,8 +115,8 @@ def reference_process_mxfp8_scales(scales_u8: np.ndarray) -> np.ndarray:
     return out
 
 
-def reference_align8_e128_k8(topk_ids: list[int]) -> tuple[list[int], list[int], int]:
-    """Exact pure-Python reference for stable 8-row-padded E=128/K=8 alignment."""
+def reference_align_e128_k8(topk_ids: list[int], block_size: int) -> tuple[list[int], list[int], int]:
+    """Exact pure-Python reference for stable block-padded E=128/K=8 alignment."""
     pairs = len(topk_ids)
     by_expert: list[list[int]] = [[] for _ in range(EXPERTS)]
     for pair, expert in enumerate(topk_ids):
@@ -127,9 +127,9 @@ def reference_align8_e128_k8(topk_ids: list[int]) -> tuple[list[int], list[int],
     for expert, members in enumerate(by_expert):
         if not members:
             continue
-        blocks = (len(members) + 7) // 8
+        blocks = (len(members) + block_size - 1) // block_size
         sorted_ids.extend(members)
-        sorted_ids.extend([pairs] * (blocks * 8 - len(members)))
+        sorted_ids.extend([pairs] * (blocks * block_size - len(members)))
         expert_ids.extend([expert] * blocks)
     return sorted_ids, expert_ids, len(sorted_ids)
 
@@ -230,7 +230,8 @@ def dry_run_plan(kernels_dir: Path | None) -> dict[str, Any]:
             "up_cap": UP_CAP,
         },
         "mxfp8_shared_memory_bytes": {
-            name: shared for name, _tk, _tn, _th, shared in inkling_moe_cuda.MXFP8_GEMM_CONFIGS
+            name: inkling_moe_cuda.kernel_cache_size_mxfp8(tk, tn, stages, block_size)
+            for name, tk, tn, _, stages, block_size in inkling_moe_cuda.MXFP8_GEMM_CONFIGS
         },
         "parity_m_values": list(PARITY_MS),
         "align_m_values": list(ALIGN_MS),
@@ -427,41 +428,42 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         got_s = s_out.cpu().numpy().reshape(-1)
         assert np.array_equal(got_s, ref_s), f"process_scales mismatch on {label}"
 
-    # 2. Align8 E=128/K=8 bit-exact parity across M = 0..256 + poison tail.
+    # 2. E=128/K=8 aligners bit-exact parity across M = 0..256 + poison tail.
     poison = -777
-    for m in ALIGN_MS:
-        pairs = m * TOPK
-        max_padded = pairs + EXPERTS * 7
-        max_blocks = max_padded // 8
-        patterns = [
-            rng.integers(0, EXPERTS, size=(pairs,), dtype=np.int32).tolist(),
-            [EXPERTS - 1] * pairs,
-            [p % 4 for p in range(pairs)],
-            [-1 if (p % 5 == 0) else (EXPERTS if p % 7 == 0 else (p * 19) % EXPERTS) for p in range(pairs)],
-        ]
-        for pat_idx, host_ids in enumerate(patterns):
-            ref_sorted, ref_experts, ref_total = reference_align8_e128_k8(host_ids)
-            ids_dev = torch.tensor(host_ids, dtype=torch.int32, device=device)
-            sorted_dev = torch.full((max(max_padded, 1),), poison, dtype=torch.int32, device=device)
-            experts_dev = torch.full((max(max_blocks, 1),), poison, dtype=torch.int32, device=device)
-            total_dev = torch.full((1,), poison, dtype=torch.int32, device=device)
-            driver.launch(
-                functions["marlin_moe_align8_e128_k8"],
-                (1, 1, 1),
-                (256, 1, 1),
-                0,
-                [ids_dev, sorted_dev, experts_dev, total_dev, m, max_padded, max_blocks],
-                stream,
-            )
-            torch.cuda.synchronize(device)
-            got_total = int(total_dev.item())
-            assert got_total == ref_total, f"align M={m} pat={pat_idx}: total {got_total} != {ref_total}"
-            assert sorted_dev[:got_total].cpu().tolist() == ref_sorted
-            assert experts_dev[: got_total // 8].cpu().tolist() == ref_experts
-            if got_total < sorted_dev.numel():
-                assert bool((sorted_dev[got_total:] == poison).all())
-            if got_total // 8 < experts_dev.numel():
-                assert bool((experts_dev[got_total // 8 :] == poison).all())
+    for block_size in (8, 16):
+        for m in ALIGN_MS:
+            pairs = m * TOPK
+            max_padded = pairs + EXPERTS * (block_size - 1)
+            max_blocks = max_padded // block_size
+            patterns = [
+                rng.integers(0, EXPERTS, size=(pairs,), dtype=np.int32).tolist(),
+                [EXPERTS - 1] * pairs,
+                [p % 4 for p in range(pairs)],
+                [-1 if (p % 5 == 0) else (EXPERTS if p % 7 == 0 else (p * 19) % EXPERTS) for p in range(pairs)],
+            ]
+            for pat_idx, host_ids in enumerate(patterns):
+                ref_sorted, ref_experts, ref_total = reference_align_e128_k8(host_ids, block_size)
+                ids_dev = torch.tensor(host_ids, dtype=torch.int32, device=device)
+                sorted_dev = torch.full((max(max_padded, 1),), poison, dtype=torch.int32, device=device)
+                experts_dev = torch.full((max(max_blocks, 1),), poison, dtype=torch.int32, device=device)
+                total_dev = torch.full((1,), poison, dtype=torch.int32, device=device)
+                driver.launch(
+                    functions[f"marlin_moe_align{block_size}_e128_k8"],
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    [ids_dev, sorted_dev, experts_dev, total_dev, m, max_padded, max_blocks],
+                    stream,
+                )
+                torch.cuda.synchronize(device)
+                got_total = int(total_dev.item())
+                assert got_total == ref_total, f"align M={m} pat={pat_idx}: total {got_total} != {ref_total}"
+                assert sorted_dev[:got_total].cpu().tolist() == ref_sorted
+                assert experts_dev[: got_total // block_size].cpu().tolist() == ref_experts
+                if got_total < sorted_dev.numel():
+                    assert bool((sorted_dev[got_total:] == poison).all())
+                if got_total // block_size < experts_dev.numel():
+                    assert bool((experts_dev[got_total // block_size :] == poison).all())
 
     # 3. Router sigmoid top-8 (BF16 & F32) parity + ties + non-finite guards.
     max_router_w_diff = 0.0
@@ -608,7 +610,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                     f"reduce M={m} H={h_dim} apply_w={apply_w} diff={diff}"
                 )
 
-    # 6. End-to-end MXFP8 Marlin MoE parity across all 3 tiles on Inkling-2-Mini shapes.
+    # 6. End-to-end MXFP8 Marlin MoE parity across all tiles on Inkling-2-Mini shapes.
     w13_np = rng.integers(0, 256, size=(EXPERTS, W13_N, HIDDEN), dtype=np.uint8)
     w13_np = np.where((w13_np & 0x7F) == 0x7F, np.uint8(0x7E), w13_np)
     # Include UE8M0 exponents both <128 and >=128 to exercise bit-7 unsigned scale shift on SM80.
@@ -663,8 +665,8 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
     torch.cuda.synchronize(device)
 
     max_pairs = max(PARITY_MS) * TOPK
-    max_padded = max_pairs + EXPERTS * 7
-    max_blocks = max_padded // 8
+    max_padded = max_pairs + EXPERTS * 15
+    max_blocks = (max_pairs + EXPERTS * 7) // 8
     sorted_ids = torch.empty(max_padded, dtype=torch.int32, device=device)
     expert_ids = torch.empty(max_blocks, dtype=torch.int32, device=device)
     padded_buf = torch.zeros(1, dtype=torch.int32, device=device)
@@ -676,7 +678,6 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
     )
     dummy_ptr = torch.zeros(1, dtype=torch.float32, device=device)
 
-    deq_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     tile_max_err: dict[str, float] = {}
 
     for m in PARITY_MS:
@@ -689,46 +690,44 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         ref_w13_out = np.empty((m, TOPK, W13_N), dtype=np.float32)
         ref_act = np.empty((m, TOPK, INTER), dtype=np.float32)
         ref_w2_out = np.empty((m, TOPK, HIDDEN), dtype=np.float32)
-        for t in range(m):
-            for k_idx in range(TOPK):
-                eid = int(ids_np[t, k_idx])
-                if eid not in deq_cache:
-                    deq_cache[eid] = (
-                        ref.dequantize_mxfp8(w13_np[eid], s13_np[eid]),
-                        ref.dequantize_mxfp8(w2_np[eid], s2_np[eid]),
-                    )
-                dw13, dw2 = deq_cache[eid]
-                y13 = ref.bf16_round((x_np[t].astype(np.float64) @ dw13.astype(np.float64).T).astype(np.float32))
-                ref_w13_out[t, k_idx] = y13
-                act = reference_softcapped_swiglu_interleaved(y13, GATE_CAP, UP_CAP)
-                ref_act[t, k_idx] = act
-                y2 = ref.bf16_round((act.astype(np.float64) @ dw2.astype(np.float64).T).astype(np.float32))
-                ref_w2_out[t, k_idx] = y2
+        for eid in np.unique(ids_np):
+            tokens, ranks = np.where(ids_np == eid)
+            dw13 = ref.dequantize_mxfp8(w13_np[eid], s13_np[eid]).astype(np.float64)
+            dw2 = ref.dequantize_mxfp8(w2_np[eid], s2_np[eid]).astype(np.float64)
+            y13 = ref.bf16_round((x_np[tokens].astype(np.float64) @ dw13.T).astype(np.float32))
+            act = reference_softcapped_swiglu_interleaved(y13, GATE_CAP, UP_CAP)
+            ref_w13_out[tokens, ranks] = y13
+            ref_act[tokens, ranks] = act
+            ref_w2_out[tokens, ranks] = ref.bf16_round(
+                (act.astype(np.float64) @ dw2.T).astype(np.float32)
+            )
         ref_final = reference_moe_reduce_top8(ref_w2_out, weights_np, True)
 
         x_dev = _f32_np_to_bf16_tensor(x_np, device)
         ids_dev = torch.from_numpy(ids_np.reshape(-1)).to(device=device)
         weights_dev = torch.from_numpy(weights_np.reshape(-1)).to(device=device)
-        driver.launch(
-            functions["marlin_moe_align8_e128_k8"],
-            (1, 1, 1),
-            (256, 1, 1),
-            0,
-            [ids_dev, sorted_ids, expert_ids, padded_buf, m, max_padded, max_blocks],
-            stream,
-        )
 
         gate_up_dev = torch.empty((pairs, W13_N), dtype=torch.bfloat16, device=device)
         act_dev = torch.empty((pairs, INTER), dtype=torch.bfloat16, device=device)
         down_dev = torch.empty((pairs, HIDDEN), dtype=torch.bfloat16, device=device)
         final_dev = torch.empty((m, HIDDEN), dtype=torch.bfloat16, device=device)
 
-        for tile_name, _tk, _tn, threads, shared_bytes in inkling_moe_cuda.MXFP8_GEMM_CONFIGS:
+        ref_act_dev = _f32_np_to_bf16_tensor(ref_act.reshape(pairs, INTER), device)
+        for tile_name, tk, tn, threads, stages, block_size in inkling_moe_cuda.MXFP8_GEMM_CONFIGS:
+            shared_bytes = inkling_moe_cuda.kernel_cache_size_mxfp8(tk, tn, stages, block_size)
+            driver.launch(
+                functions[f"marlin_moe_align{block_size}_e128_k8"],
+                (1, 1, 1),
+                (256, 1, 1),
+                0,
+                [ids_dev, sorted_ids, expert_ids, padded_buf, m, max_padded, max_blocks],
+                stream,
+            )
             gate_up_dev.fill_(float("nan"))
             act_dev.fill_(float("nan"))
             down_dev.fill_(float("nan"))
             final_dev.fill_(float("nan"))
-            spec, fn = functions[tile_name]
+            _, fn = functions[tile_name]
             regs = driver.registers(fn)
             allow = max(1, min(255 * 1024 // (max(regs, 1) * threads * 4), max_shared // (shared_bytes + 1536), 4))
             grid = sms * allow
@@ -755,20 +754,24 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 [gate_up_dev, act_dev, pairs, INTER, GATE_CAP, UP_CAP],
                 stream,
             )
-            locks.zero_()
-            driver.launch(
-                functions[tile_name],
-                (grid, 1, 1),
-                (threads, 1, 1),
-                shared_bytes,
-                [
-                    act_dev, w2_marlin, down_dev, c_tmp, dummy_ptr, dummy_ptr,
-                    s2_marlin, dummy_ptr, dummy_ptr, sorted_ids, expert_ids,
-                    padded_buf, weights_dev, 1, 0, pairs, HIDDEN, INTER, locks,
-                    0, 0, 1,
-                ],
-                stream,
-            )
+
+            def launch_down(activations: Any) -> None:
+                locks.zero_()
+                driver.launch(
+                    functions[tile_name],
+                    (grid, 1, 1),
+                    (threads, 1, 1),
+                    shared_bytes,
+                    [
+                        activations, w2_marlin, down_dev, c_tmp, dummy_ptr, dummy_ptr,
+                        s2_marlin, dummy_ptr, dummy_ptr, sorted_ids, expert_ids,
+                        padded_buf, weights_dev, 1, 0, pairs, HIDDEN, INTER, locks,
+                        0, 0, 1,
+                    ],
+                    stream,
+                )
+
+            launch_down(act_dev)
             driver.launch(
                 functions["moe_reduce_top8_bf16_cuda"],
                 (m, (HIDDEN + 255) // 256, 1),
@@ -792,6 +795,14 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
             final_tol = 0.1 + 0.03 * np.maximum(np.abs(ref_final), expert_scale)
             assert bool((final_diff <= final_tol).all()), (
                 f"{tile_name} M={m} final max_abs={float(final_diff.max()):.6g}"
+            )
+            # Isolate the down projection from differences introduced by w13 and SwiGLU.
+            down_dev.fill_(float("nan"))
+            launch_down(ref_act_dev)
+            got_w2 = _bf16_tensor_to_f32_np(down_dev).reshape(m, TOPK, HIDDEN)
+            w2_diff = np.abs(got_w2 - ref_w2_out)
+            assert bool((w2_diff <= 0.05 + 0.02 * np.abs(ref_w2_out)).all()), (
+                f"{tile_name} M={m} w2 max_abs={float(w2_diff.max()):.6g}"
             )
             tile_max_err[tile_name] = max(tile_max_err.get(tile_name, 0.0), float(final_diff.max()))
 
