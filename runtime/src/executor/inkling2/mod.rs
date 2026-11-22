@@ -40,8 +40,8 @@ use crate::host_tensors::{
 use super::{DEVICE_RESERVE_BYTES, DeviceFootprint, ExecutorError};
 
 use kernels::{
-    FUSED_ROUTER_M8, FUSED_ROUTER_M16, Inkling2Kernels, REPACK_MXFP8_SHARED_BYTES,
-    REPACK_NVFP4_SHARED_BYTES, SWA_BM5_SPLIT, SWA_SPLIT,
+    FUSED_ROUTER_M8, FUSED_ROUTER_M16, FUSED_ROUTER_MAX_TOKENS, Inkling2Kernels,
+    REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES, SWA_BM5_SPLIT, SWA_SPLIT,
 };
 pub use kernels::{Inkling2KernelDirs, global_attn_splits, swa_attn_splits};
 
@@ -149,6 +149,18 @@ pub const fn max_tokens_padded_for(max_step_tokens: usize) -> usize {
 
 pub const fn max_m_blocks_for(max_step_tokens: usize) -> usize {
     max_tokens_padded_for(max_step_tokens) / 8
+}
+
+fn moe_block_size_for_m(forced_block: Option<u32>, marlin_m16_moe: bool, m: usize) -> u32 {
+    forced_block.unwrap_or(if marlin_m16_moe && m >= 32 { 16 } else { 8 })
+}
+
+fn fused_router_kernel(moe_block_size: u32) -> &'static str {
+    if moe_block_size == 16 {
+        FUSED_ROUTER_M16
+    } else {
+        FUSED_ROUTER_M8
+    }
 }
 
 fn align_tokens_capacity(m: usize, m16: bool) -> usize {
@@ -1028,7 +1040,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
             ),
             (
                 options.moe_fused_router,
-                kernels.has_moe_fused_router(m16_capacity),
+                (1..=options.max_step_tokens.min(FUSED_ROUTER_MAX_TOKENS)).all(|m| {
+                    let block =
+                        moe_block_size_for_m(forced_moe_block_size, options.marlin_m16_moe, m);
+                    kernels.has_function(fused_router_kernel(block))
+                }),
                 "--inkling-moe-fused-router",
                 "Wave 3 inkling_moe_cuda fused router kernels for the enabled tile sizes",
             ),
@@ -1069,13 +1085,12 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 }
             }
         }
-        let swa_ring_stride =
-            if (options.max_step_tokens > 1 || options.swa_splitk_attn) && base_swa_stride_ok {
-                // QKV scatters the entire step before the earliest query reads its window.
-                SLIDING_WINDOW + options.max_step_tokens
-            } else {
-                SLIDING_WINDOW
-            };
+        let swa_ring_stride = if options.max_step_tokens > 1 && base_swa_stride_ok {
+            // QKV scatters the entire step before the earliest query reads its window.
+            SLIDING_WINDOW + options.max_step_tokens
+        } else {
+            SLIDING_WINDOW
+        };
         let sms = kernels.sms();
 
         let mut footprint = Inkling2VramFootprint::estimate(
@@ -2284,23 +2299,17 @@ impl<'ctx> Inkling2Executor<'ctx> {
         } else {
             "attn_residual_cuda"
         };
-        let moe_block_size = self.kernels.forced_moe_block_size().unwrap_or(
-            if self.options.marlin_m16_moe && m >= 32 {
-                16
-            } else {
-                8
-            },
+        let moe_block_size = moe_block_size_for_m(
+            self.kernels.forced_moe_block_size(),
+            self.options.marlin_m16_moe,
+            m,
         );
         let align_kernel = if moe_block_size == 16 {
             "marlin_moe_align16_e128_k8"
         } else {
             "marlin_moe_align8_e128_k8"
         };
-        let fused_router_kernel = if moe_block_size == 16 {
-            FUSED_ROUTER_M16
-        } else {
-            FUSED_ROUTER_M8
-        };
+        let fused_router = fused_router_kernel(moe_block_size);
 
         // 0. Embed RMSNorm (BF16 -> BF16 -> FP32 into `x_f32`).
         self.stream.launch(
@@ -3256,10 +3265,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 NUM_EXPERTS,
                 HIDDEN_SIZE,
             )?;
-            if self.options.moe_fused_router && m <= 16 {
+            if self.options.moe_fused_router && m <= FUSED_ROUTER_MAX_TOKENS {
                 self.stream.launch(
-                    self.kernels.function(fused_router_kernel),
-                    self.kernels.config(fused_router_kernel, [1, 1, 1], 0),
+                    self.kernels.function(fused_router),
+                    self.kernels.config(fused_router, [1, 1, 1], 0),
                     &[
                         self.scratch.router_logits_bf16.as_arg(),
                         layer.gate_bias.as_arg(),

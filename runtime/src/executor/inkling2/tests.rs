@@ -5086,6 +5086,127 @@ fn inkling2_wave3_moe_fusions_dispatch_only_on_eligible_gemms_and_rows() {
 }
 
 #[test]
+fn inkling2_wave3_fused_router_requires_only_the_reachable_symbol() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave3-router-symbols");
+    let mut dirs = write_mock_kernel_packs(&dir.0, true);
+    append_wave3_moe(&dirs);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let path = dirs.inkling_moe_cuda.join("manifest.json");
+    let original: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (config, marlin_m16_moe, required, unused) in [
+        ("auto", true, FUSED_ROUTER_M8, FUSED_ROUTER_M16),
+        (
+            "marlin_nvfp4_fast_m16_k64_n128_t128_s3",
+            false,
+            FUSED_ROUTER_M16,
+            FUSED_ROUTER_M8,
+        ),
+    ] {
+        dirs.marlin_moe_fast_config = Some(config.to_owned());
+        let options = Inkling2ExecutorOptions {
+            marlin_m16_moe,
+            moe_fused_router: true,
+            ..mock_options(&dir.0)
+        };
+        let omit = |name: &str| {
+            let mut manifest = original.clone();
+            manifest["kernels"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|spec| spec["name"] != name);
+            std::fs::write(&path, manifest.to_string()).unwrap();
+        };
+
+        omit(unused);
+        let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options.clone()).unwrap();
+        let request = exec.admit().unwrap();
+        mock::clear_launches();
+        exec.step(&[Inkling2StepRequest {
+            request,
+            token_ids: vec![1; 16],
+        }])
+        .unwrap();
+        assert_eq!(
+            mock::launches()
+                .iter()
+                .filter(|l| l.name == required)
+                .count(),
+            NUM_VISITS,
+            "{config}"
+        );
+        drop(exec);
+
+        omit(required);
+        assert!(
+            matches!(
+                Inkling2Executor::load(&ctx, &pkg, &dirs, options),
+                Err(ExecutorError::Manifest(msg)) if msg.contains("--inkling-moe-fused-router")
+            ),
+            "{config} must reject a pack missing {required}"
+        );
+    }
+}
+
+#[test]
+fn inkling2_wave3_swa_splitk_ring_stride_matches_step_capacity() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave3-swa-stride");
+    let dirs = write_mock_kernel_packs(&dir.0, false);
+    append_wave3_attn(&dirs);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let max_slots = 2;
+    for (max_step_tokens, stride) in [(1, 1024), (4, 1028)] {
+        let options = Inkling2ExecutorOptions {
+            max_slots,
+            max_step_tokens,
+            swa_splitk_attn: true,
+            ..mock_options(&dir.0)
+        };
+        let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+        assert_eq!(exec.swa_ring_stride, stride);
+        assert_eq!(exec.pools.swa_kv[0].k.len(), max_slots * stride * KV_DIM);
+        assert_eq!(
+            exec.vram_footprint().swa_kv_bytes,
+            NUM_SWA_VISITS * 2 * max_slots * stride * KV_DIM * size_of::<u16>()
+        );
+
+        let request = exec.admit().unwrap();
+        exec.slots[request.slot_index()].committed_pos = SLIDING_WINDOW as i64 - 1;
+        mock::clear_launches();
+        exec.step(&[Inkling2StepRequest {
+            request,
+            token_ids: vec![1; max_step_tokens],
+        }])
+        .unwrap();
+        let launches = mock::launches();
+        for (name, stride_arg) in [("inkling_qkv_prep_cuda", 12), (SWA_SPLIT, 11)] {
+            let swa: Vec<_> = launches
+                .iter()
+                .filter(|l| {
+                    l.name == name && (name != "inkling_qkv_prep_cuda" || l.arguments[14] == 1)
+                })
+                .collect();
+            assert_eq!(swa.len(), NUM_SWA_VISITS, "{name}");
+            assert!(
+                swa.iter().all(|l| l.arguments[stride_arg..stride_arg + 2]
+                    == [stride as u64, SLIDING_WINDOW as u64]),
+                "{name} must use stride {stride}"
+            );
+        }
+    }
+}
+
+#[test]
 fn inkling2_wave3_swa_splitk_dispatch_and_graph_buckets() {
     use crate::cuda::ffi::mock::LaunchRecord;
 

@@ -114,6 +114,7 @@ const MXFP8_SWIGLU_NAMES: [&str; 4] = [
     "marlin_mxfp8_m16_k64_n128_t128_s3_swiglu",
 ];
 
+pub(super) const FUSED_ROUTER_MAX_TOKENS: usize = 16;
 pub(super) const FUSED_ROUTER_M8: &str = "router_sigmoid_top8_align8_e128_k8_cuda";
 pub(super) const FUSED_ROUTER_M16: &str = "router_sigmoid_top8_align16_e128_k8_cuda";
 
@@ -407,10 +408,6 @@ impl<'ctx> Inkling2Kernels<'ctx> {
                 .iter()
                 .filter(|name| marlin_m16 || name.starts_with("marlin_mxfp8_m8_"))
                 .all(|name| self.has_function(name))
-    }
-
-    pub(crate) fn has_moe_fused_router(&self, marlin_m16: bool) -> bool {
-        self.has_function(FUSED_ROUTER_M8) && (!marlin_m16 || self.has_function(FUSED_ROUTER_M16))
     }
 
     pub(crate) fn has_m16_moe(&self) -> bool {
@@ -1032,7 +1029,7 @@ fn validate_inkling_moe_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     || spec.shared_memory_bytes != 0
                     || spec.constexprs.get("EXPERTS") != Some(&128)
                     || spec.constexprs.get("TOPK") != Some(&8)
-                    || spec.constexprs.get("MAX_TOKENS") != Some(&16)
+                    || spec.constexprs.get("MAX_TOKENS") != Some(&(FUSED_ROUTER_MAX_TOKENS as u32))
                     || spec.constexprs.get("MOE_BLOCK_SIZE") != Some(&block)
                 {
                     return Err(ExecutorError::Manifest(format!(
