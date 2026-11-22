@@ -239,15 +239,23 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             let enough_tiles = est_mn_tiles >= launch.grid;
             let active_threads = allow * threads;
             // Single-K-warp configs have red_off == threads / thread_n == 0 (no thread_block_reduce).
-            // Measured on VM131 SM80 across Qwen w13/w2 M=5,20,40,80: m8_k64_n256_t128_s3
-            // beats all other variants on every shape when L1-preserving grid caps apply.
+            // Measured on SM80: m8_k64_n256_t128_s3 wins at M < 192, while at M >= 192 with m16
+            // (pairs >= 1536), m16_k64_n128_t128_s3 sustains higher SM warp occupancy (387 us vs
+            // 439 us on w13 and 216 us vs 235 us on w2 on A100 SM80).
             let no_tb_reduce = threads < thread_n;
+            let dense_m16_prefill = moe_block_size == 16 && prob_m.saturating_mul(top_k) >= 1536;
+            let prefer_n256 = !dense_m16_prefill && no_tb_reduce;
+            let n_rank = if dense_m16_prefill {
+                u32::MAX - thread_n
+            } else {
+                thread_n
+            };
             let key = (
                 stages == 3,
-                no_tb_reduce,
+                prefer_n256,
                 enough_tiles,
                 active_threads,
-                thread_n,
+                n_rank,
                 thread_k,
             );
             if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
@@ -576,15 +584,22 @@ mod tests {
                     let launch = backend
                         .select_for_experts(m, 2304, 2304, 8, 128, block)
                         .unwrap();
-                    assert_eq!(
-                        launch.spec.name,
-                        format!("marlin_nvfp4_fast_m{block}_k64_n256_t128_s3")
-                    );
-                    assert_eq!(launch.grid, grid as u32);
                     let down = backend
                         .select_for_experts(m * 8, 2304, 1152, 1, 128, block)
                         .unwrap();
-                    assert_eq!(down.grid, (9 * (m * 8).min(128)).min(3 * sms as u32));
+                    if block == 16 && m == 256 {
+                        assert_eq!(launch.spec.name, "marlin_nvfp4_fast_m16_k64_n128_t128_s3");
+                        assert_eq!(launch.grid, 3 * sms as u32);
+                        assert_eq!(down.spec.name, "marlin_nvfp4_fast_m16_k64_n128_t128_s3");
+                        assert_eq!(down.grid, 3 * sms as u32);
+                    } else {
+                        assert_eq!(
+                            launch.spec.name,
+                            format!("marlin_nvfp4_fast_m{block}_k64_n256_t128_s3")
+                        );
+                        assert_eq!(launch.grid, grid as u32);
+                        assert_eq!(down.grid, (9 * (m * 8).min(128)).min(3 * sms as u32));
+                    }
                 }
             }
             assert_eq!(

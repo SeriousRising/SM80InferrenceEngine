@@ -1192,7 +1192,6 @@ extern "C" __global__ void __launch_bounds__(THREADS) static_sconv4_epilogue_cud
 }
 
 namespace {
-constexpr int CACHED_STATES = 8;
 constexpr int QMAX = ATTN_RES_MAX_QUERIES;
 
 struct ResidualScratch {
@@ -1201,17 +1200,6 @@ struct ResidualScratch {
   float weights[QMAX][ATTN_RES_MAX_STATES];
   float norm[QMAX][WARPS];
   float out_inv[QMAX];
-};
-
-struct ResidualRows {
-  const float* blocks;
-  const float* partial;
-  const float* queries;
-  int M, H, nb, nq, normalize;
-
-  __device__ __forceinline__ const float* row(int s) const {
-    return s == nb ? partial : blocks + static_cast<int64_t>(s) * M * H;
-  }
 };
 
 __device__ __forceinline__ void save_warp_sum(float v, float* w) {
@@ -1226,89 +1214,64 @@ __device__ __forceinline__ float finish_warp_sums(const float* w) {
   return ((w[0] + w[1]) + (w[2] + w[3])) + ((w[4] + w[5]) + (w[6] + w[7]));
 }
 
-__device__ __forceinline__ void add_score_terms(
-    const ResidualRows& a, int d, float v, float& sq, float (&dots)[QMAX]) {
-  sq += v * v;
-#pragma unroll
-  for (int q = 0; q < QMAX; ++q) {
-    if (q < a.nq) dots[q] += v * __ldg(a.queries + static_cast<int64_t>(q) * a.H + d);
-  }
-}
+// Compact `#pragma unroll 1` state loops keep the kernel instruction footprint under 2.5 KB
+// (REG 32 / 48, 0 spills), eliminating cold L1 I-cache stalls across the 48-visit graph while
+// reducing barrier count from up to 80 down to 3 (5 when fused with RMSNorm).
+template<bool Fused, int FixedNq>
+__device__ __forceinline__ void residual_compact(
+    const float* __restrict__ blocks, const float* __restrict__ partial,
+    const float* __restrict__ queries, float* __restrict__ out,
+    const __nv_bfloat16* __restrict__ gamma, __nv_bfloat16* __restrict__ bfout,
+    ResidualScratch& sm, int M, int H, int nb, int nq_rt, int normalize, float eps) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int nq = (FixedNq > 0) ? FixedNq : nq_rt;
+  const int ns = nb + 1;
+  const int64_t pitch = static_cast<int64_t>(M) * H;
 
-template<bool Cache>
-__device__ __forceinline__ void score_state(
-    const ResidualRows& a, ResidualScratch& sm, int s, float* cached) {
-  float sq = 0.0f, dots[QMAX] = {};
-  const float* row = a.row(s);
-  if constexpr (Cache) {
+#pragma unroll 1
+  for (int s = 0; s < ns; ++s) {
+    const float* row = (s < nb) ? (blocks + static_cast<int64_t>(s) * pitch) : partial;
+    float sq = 0.0f;
+    float dots[QMAX] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int d = tid; d < H; d += THREADS) {
+      const float v = __ldg(row + d);
+      sq += v * v;
+      if constexpr (FixedNq > 0) {
 #pragma unroll
-    for (int i = 0; i < FAST_H_ELEMS; ++i) {
-      const int d = i * THREADS + threadIdx.x;
-      if (d < a.H) {
-        const float v = __ldg(row + d);
-        cached[i] = v;
-        add_score_terms(a, d, v, sq, dots);
+        for (int q = 0; q < FixedNq; ++q) {
+          dots[q] += v * __ldg(queries + static_cast<int64_t>(q) * H + d);
+        }
+      } else {
+#pragma unroll
+        for (int q = 0; q < QMAX; ++q) {
+          if (q < nq) dots[q] += v * __ldg(queries + static_cast<int64_t>(q) * H + d);
+        }
       }
     }
-  } else {
-    for (int d = threadIdx.x; d < a.H; d += THREADS)
-      add_score_terms(a, d, __ldg(row + d), sq, dots);
-  }
-  save_warp_sum(sq, sm.partial[s][0]);
+    save_warp_sum(sq, sm.partial[s][0]);
+    if constexpr (FixedNq > 0) {
 #pragma unroll
-  for (int q = 0; q < QMAX; ++q)
-    if (q < a.nq) save_warp_sum(dots[q], sm.partial[s][1 + q]);
-}
-
-__device__ __forceinline__ void add_weighted_state(
-    const ResidualRows& a, const ResidualScratch& sm, int s, float v, float (&acc)[QMAX]) {
-  if (a.normalize) v *= sm.inv[s];
+      for (int q = 0; q < FixedNq; ++q) save_warp_sum(dots[q], sm.partial[s][1 + q]);
+    } else {
 #pragma unroll
-  for (int q = 0; q < QMAX; ++q)
-    if (q < a.nq) acc[q] += sm.weights[q][s] * v;
-}
-
-template<bool Cache>
-__device__ __forceinline__ void mix_column(
-    const ResidualRows& a, const ResidualScratch& sm,
-    const float (&states)[CACHED_STATES][FAST_H_ELEMS], int i, int d, float (&acc)[QMAX]) {
-  if constexpr (Cache) {
-#pragma unroll
-    for (int s = 0; s < CACHED_STATES; ++s)
-      if (s <= a.nb) add_weighted_state(a, sm, s, states[s][i], acc);
-  } else {
-    for (int s = 0; s <= a.nb; ++s)
-      add_weighted_state(a, sm, s, __ldg(a.row(s) + d), acc);
-  }
-}
-
-template<bool Fused, bool SmallH, bool Cache>
-__device__ __forceinline__ void residual_body(
-    const ResidualRows& a, ResidualScratch& sm, float* out,
-    const __nv_bfloat16* gamma, __nv_bfloat16* bfout, float eps) {
-  const int tid = threadIdx.x;
-  const int ns = a.nb + 1;
-  float states[CACHED_STATES][FAST_H_ELEMS];
-  if constexpr (Cache) {
-#pragma unroll
-    for (int s = 0; s < CACHED_STATES; ++s)
-      if (s < ns) score_state<true>(a, sm, s, states[s]);
-  } else {
-    for (int s = 0; s < ns; ++s) score_state<false>(a, sm, s, nullptr);
+      for (int q = 0; q < QMAX; ++q) {
+        if (q < nq) save_warp_sum(dots[q], sm.partial[s][1 + q]);
+      }
+    }
   }
   __syncthreads();
 
-  if (tid < ns * (1 + a.nq)) {
+  if (tid < ns * (1 + nq)) {
     const int s = tid % ns, metric = tid / ns;
     const float total = finish_warp_sums(sm.partial[s][metric]);
-    if (metric == 0) sm.inv[s] = rsqrtf(total * (1.0f / a.H) + 1e-6f);
+    if (metric == 0) sm.inv[s] = rsqrtf(total * (1.0f / static_cast<float>(H)) + 1e-6f);
     else sm.weights[metric - 1][s] = total;
   }
   __syncthreads();
 
-  if (tid < a.nq) {
+  if (tid < nq) {
     float* w = sm.weights[tid];
-    const float scale = rsqrtf(static_cast<float>(a.H));
+    const float scale = rsqrtf(static_cast<float>(H));
     float peak = -INFINITY;
     for (int s = 0; s < ns; ++s) {
       w[s] = (w[s] * sm.inv[s]) * scale;
@@ -1324,47 +1287,124 @@ __device__ __forceinline__ void residual_body(
   }
   __syncthreads();
 
-  const int64_t pitch = static_cast<int64_t>(a.M) * a.H;
-  float values[FAST_H_ELEMS][QMAX];
-  float sq[QMAX] = {};
-  // A fixed trip count lets ptxas scalarize the fast-path caches.
-  const int elements = SmallH ? FAST_H_ELEMS : 1 + (a.H - 1) / THREADS;
+  if constexpr (!Fused) {
+    for (int d = tid; d < H; d += THREADS) {
+      float acc[QMAX] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 1
+      for (int s = 0; s < ns; ++s) {
+        const float* row = (s < nb) ? (blocks + static_cast<int64_t>(s) * pitch) : partial;
+        float v = __ldg(row + d);
+        if (normalize) v *= sm.inv[s];
+        if constexpr (FixedNq > 0) {
 #pragma unroll
-  for (int i = 0; i < elements; ++i) {
-    const int d = i * THREADS + tid;
-    if (d >= a.H) continue;
-    float acc[QMAX] = {};
-    mix_column<Cache>(a, sm, states, i, d, acc);
+          for (int q = 0; q < FixedNq; ++q) acc[q] += sm.weights[q][s] * v;
+        } else {
 #pragma unroll
-    for (int q = 0; q < QMAX; ++q) {
-      if (q >= a.nq) continue;
-      if constexpr (Fused) {
-        sq[q] += acc[q] * acc[q];
-        if constexpr (SmallH) values[i][q] = acc[q];
+          for (int q = 0; q < QMAX; ++q) if (q < nq) acc[q] += sm.weights[q][s] * v;
+        }
+      }
+      if constexpr (FixedNq > 0) {
+#pragma unroll
+        for (int q = 0; q < FixedNq; ++q) out[q * pitch + d] = acc[q];
       } else {
-        out[q * pitch + d] = acc[q];
+#pragma unroll
+        for (int q = 0; q < QMAX; ++q) if (q < nq) out[q * pitch + d] = acc[q];
       }
     }
-  }
-  if constexpr (Fused) {
+  } else if constexpr (FixedNq == 1) {
+    if (H <= FAST_H_MAX) {
+      float vals[FAST_H_ELEMS];
+      float sq0 = 0.0f;
 #pragma unroll
-    for (int q = 0; q < QMAX; ++q)
-      if (q < a.nq) save_warp_sum(sq[q], sm.norm[q]);
-    __syncthreads();
-    if (tid < a.nq) sm.out_inv[tid] = rsqrtf(finish_warp_sums(sm.norm[tid]) / a.H + eps);
-    __syncthreads();
+      for (int i = 0; i < FAST_H_ELEMS; ++i) {
+        const int d = i * THREADS + tid;
+        float a0 = 0.0f;
+        if (d < H) {
+#pragma unroll 1
+          for (int s = 0; s < ns; ++s) {
+            const float* row = (s < nb) ? (blocks + static_cast<int64_t>(s) * pitch) : partial;
+            float v = __ldg(row + d);
+            if (normalize) v *= sm.inv[s];
+            a0 += sm.weights[0][s] * v;
+          }
+          sq0 += a0 * a0;
+        }
+        vals[i] = a0;
+      }
+      save_warp_sum(sq0, sm.norm[0]);
+      __syncthreads();
+      if (tid == 0) sm.out_inv[0] = rsqrtf(finish_warp_sums(sm.norm[0]) / static_cast<float>(H) + eps);
+      __syncthreads();
+      const float inv = sm.out_inv[0];
 #pragma unroll
-    for (int i = 0; i < elements; ++i) {
-      const int d = i * THREADS + tid;
-      if (d >= a.H) continue;
-      float acc[QMAX] = {};
-      if constexpr (!SmallH) mix_column<false>(a, sm, states, i, d, acc);
+      for (int i = 0; i < FAST_H_ELEMS; ++i) {
+        const int d = i * THREADS + tid;
+        if (d < H) bfout[d] = f32_to_bf16((vals[i] * inv) * bf16_to_f32(gamma[d]));
+      }
+    } else {
+      float sq0 = 0.0f;
+      for (int d = tid; d < H; d += THREADS) {
+        float a0 = 0.0f;
+        for (int s = 0; s < ns; ++s) {
+          const float* row = (s < nb) ? (blocks + static_cast<int64_t>(s) * pitch) : partial;
+          float v = __ldg(row + d);
+          if (normalize) v *= sm.inv[s];
+          a0 += sm.weights[0][s] * v;
+        }
+        sq0 += a0 * a0;
+      }
+      save_warp_sum(sq0, sm.norm[0]);
+      __syncthreads();
+      if (tid == 0) sm.out_inv[0] = rsqrtf(finish_warp_sums(sm.norm[0]) / static_cast<float>(H) + eps);
+      __syncthreads();
+      const float inv = sm.out_inv[0];
+      for (int d = tid; d < H; d += THREADS) {
+        float a0 = 0.0f;
+        for (int s = 0; s < ns; ++s) {
+          const float* row = (s < nb) ? (blocks + static_cast<int64_t>(s) * pitch) : partial;
+          float v = __ldg(row + d);
+          if (normalize) v *= sm.inv[s];
+          a0 += sm.weights[0][s] * v;
+        }
+        bfout[d] = f32_to_bf16((a0 * inv) * bf16_to_f32(gamma[d]));
+      }
+    }
+  } else {
+    float sq[QMAX] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int d = tid; d < H; d += THREADS) {
+      float acc[QMAX] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 1
+      for (int s = 0; s < ns; ++s) {
+        const float* row = (s < nb) ? (blocks + static_cast<int64_t>(s) * pitch) : partial;
+        float v = __ldg(row + d);
+        if (normalize) v *= sm.inv[s];
+#pragma unroll
+        for (int q = 0; q < QMAX; ++q) if (q < nq) acc[q] += sm.weights[q][s] * v;
+      }
+#pragma unroll
+      for (int q = 0; q < QMAX; ++q) if (q < nq) sq[q] += acc[q] * acc[q];
+    }
+#pragma unroll
+    for (int q = 0; q < QMAX; ++q) if (q < nq) save_warp_sum(sq[q], sm.norm[q]);
+    __syncthreads();
+    if (tid < nq) sm.out_inv[tid] = rsqrtf(finish_warp_sums(sm.norm[tid]) / static_cast<float>(H) + eps);
+    __syncthreads();
+    for (int d = tid; d < H; d += THREADS) {
+      float acc[QMAX] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 1
+      for (int s = 0; s < ns; ++s) {
+        const float* row = (s < nb) ? (blocks + static_cast<int64_t>(s) * pitch) : partial;
+        float v = __ldg(row + d);
+        if (normalize) v *= sm.inv[s];
+#pragma unroll
+        for (int q = 0; q < QMAX; ++q) if (q < nq) acc[q] += sm.weights[q][s] * v;
+      }
 #pragma unroll
       for (int q = 0; q < QMAX; ++q) {
-        if (q >= a.nq) continue;
-        const float v = SmallH ? values[i][q] : acc[q];
-        bfout[q * pitch + d] = f32_to_bf16((v * sm.out_inv[q]) *
-            bf16_to_f32(gamma[static_cast<int64_t>(q) * a.H + d]));
+        if (q < nq) {
+          bfout[q * pitch + d] = f32_to_bf16(
+              (acc[q] * sm.out_inv[q]) * bf16_to_f32(gamma[static_cast<int64_t>(q) * H + d]));
+        }
       }
     }
   }
@@ -1379,13 +1419,16 @@ __device__ __forceinline__ void residual_token(
   if (token >= M || H <= 0 || nb < 0 || nb >= ATTN_RES_MAX_STATES || nq <= 0 || nq > QMAX)
     return;
   const int64_t offset = static_cast<int64_t>(token) * H;
-  ResidualRows a{nb ? blocks + offset : nullptr, partial + offset, queries, M, H, nb, nq, normalize};
+  const float* b_tok = nb ? (blocks + offset) : nullptr;
+  const float* p_tok = partial + offset;
   if constexpr (Fused) bfout += offset;
   else out += offset;
   __shared__ ResidualScratch sm;
-  if (H > FAST_H_MAX) residual_body<Fused, false, false>(a, sm, out, gamma, bfout, eps);
-  else if (nb < CACHED_STATES) residual_body<Fused, true, true>(a, sm, out, gamma, bfout, eps);
-  else residual_body<Fused, true, false>(a, sm, out, gamma, bfout, eps);
+  if (nq == 1) {
+    residual_compact<Fused, 1>(b_tok, p_tok, queries, out, gamma, bfout, sm, M, H, nb, 1, normalize, eps);
+  } else {
+    residual_compact<Fused, 0>(b_tok, p_tok, queries, out, gamma, bfout, sm, M, H, nb, nq, normalize, eps);
+  }
 }
 } // namespace
 

@@ -3846,7 +3846,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         mul_topk_weights: i32,
         moe_block_size: u32,
     ) -> Result<(), ExecutorError> {
-        let e128_select = self.options.marlin_e128_select || self.options.marlin_m16_moe;
+        let e128_select = self.options.marlin_e128_select || moe_block_size == 16;
         let (selected, weight_arg, scales_arg, global_arg) = match experts {
             LayerExperts::Nvfp4 {
                 w13_weight,
