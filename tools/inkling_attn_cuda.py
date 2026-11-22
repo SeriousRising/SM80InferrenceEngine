@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,7 @@ REL_EXTENT = 1024
 SLIDING_WINDOW = 1024
 DSPARK_BLOCK_LEN = 8
 BN = 32
+BM_Q = 5
 NUM_WARPS = 4
 MAX_STATIC_SMEM_BYTES = 48 * 1024
 DEFAULT_SM_COUNT = 74
@@ -59,6 +61,8 @@ STATIC_SMEM_BUDGETS: dict[str, int] = {
     "inkling_swa_attn_cuda": 19_440,
     "inkling_global_attn_split_cuda": 19_440,
     "inkling_global_attn_merge_cuda": 0,
+    "inkling_swa_prefill_bm5_cuda": 26_592,
+    "inkling_global_prefill_bm5_cuda": 26_592,
     "dspark_ctx_kv_rope_cache_cuda": 0,
     "dspark_bidir_block_attn_cuda": 23_936,
 }
@@ -136,6 +140,45 @@ GLOBAL_MERGE_ARGUMENTS: list[tuple[str, str]] = [
     ("gate_attn_ptr", "*bf16"),
     ("out_ptr", "*bf16"),
     ("num_splits", "i32"),
+]
+
+SWA_PREFILL_BM5_ARGUMENTS: list[tuple[str, str]] = [
+    ("q_ptr", "*bf16"),
+    ("r_ptr", "*bf16"),
+    ("rel_proj_ptr", "*bf16"),
+    ("sink_logits_ptr", "*bf16"),
+    ("gate_attn_ptr", "*bf16"),
+    ("k_cache_ptr", "*bf16"),
+    ("v_cache_ptr", "*bf16"),
+    ("slot_ids_ptr", "*i32"),
+    ("positions_ptr", "*i32"),
+    ("group_starts_ptr", "*i32"),
+    ("group_lens_ptr", "*i32"),
+    ("out_ptr", "*bf16"),
+    ("kv_cache_slot_stride", "i32"),
+    ("sliding_window_size", "i32"),
+    ("rel_extent", "i32"),
+    ("scale", "fp32"),
+]
+
+GLOBAL_PREFILL_BM5_ARGUMENTS: list[tuple[str, str]] = [
+    ("q_ptr", "*bf16"),
+    ("r_ptr", "*bf16"),
+    ("rel_proj_ptr", "*bf16"),
+    ("sink_logits_ptr", "*bf16"),
+    ("k_cache_ptr", "*bf16"),
+    ("v_cache_ptr", "*bf16"),
+    ("slot_ids_ptr", "*i32"),
+    ("positions_ptr", "*i32"),
+    ("group_starts_ptr", "*i32"),
+    ("group_lens_ptr", "*i32"),
+    ("partial_o_ptr", "*fp32"),
+    ("partial_m_ptr", "*fp32"),
+    ("partial_l_ptr", "*fp32"),
+    ("kv_cache_slot_stride", "i32"),
+    ("rel_extent", "i32"),
+    ("num_splits", "i32"),
+    ("scale", "fp32"),
 ]
 
 DSPARK_CTX_KV_ARGUMENTS: list[tuple[str, str]] = [
@@ -258,6 +301,45 @@ KERNEL_CONFIGS: list[
         },
     ),
     (
+        "inkling_swa_prefill_bm5_cuda",
+        REL_ATTN_CUBIN,
+        SWA_PREFILL_BM5_ARGUMENTS,
+        NUM_WARPS,
+        2,
+        0,
+        "(M, 8, 1)",
+        {
+            "HEADS": HEADS,
+            "KV_HEADS": KV_HEADS,
+            "GQA": GQA,
+            "D": HEAD_DIM,
+            "D_REL": D_REL,
+            "REL_EXTENT": REL_EXTENT,
+            "SLIDING_WINDOW": SLIDING_WINDOW,
+            "BN": BN,
+            "BM_Q": BM_Q,
+        },
+    ),
+    (
+        "inkling_global_prefill_bm5_cuda",
+        REL_ATTN_CUBIN,
+        GLOBAL_PREFILL_BM5_ARGUMENTS,
+        NUM_WARPS,
+        2,
+        0,
+        "(M, N, 8)",
+        {
+            "HEADS": HEADS,
+            "KV_HEADS": KV_HEADS,
+            "GQA": GQA,
+            "D": HEAD_DIM,
+            "D_REL": D_REL,
+            "REL_EXTENT": REL_EXTENT,
+            "BN": BN,
+            "BM_Q": BM_Q,
+        },
+    ),
+    (
         "dspark_ctx_kv_rope_cache_cuda",
         DSPARK_ATTN_CUBIN,
         DSPARK_CTX_KV_ARGUMENTS,
@@ -339,6 +421,44 @@ def global_attn_splits(
             best_num = ctas
             best_den = slots
     return best_s
+
+
+def build_bm5_groups(seq_starts: Sequence[int]) -> tuple[list[int], list[int]]:
+    """Split each sequence `[seq_starts[b] .. seq_starts[b + 1])` into <= BM_Q (5) groups.
+
+    Guarantees no group crosses a sequence/slot boundary and every emitted group length
+    satisfies `1 <= q_len <= BM_Q`.
+    """
+    starts = [int(v) for v in seq_starts]
+    if len(starts) < 2:
+        return [], []
+    if starts[0] < 0:
+        raise ValueError(f"seq_starts entries must be non-negative, got {starts[0]}")
+    group_starts: list[int] = []
+    group_lens: list[int] = []
+    for idx in range(len(starts) - 1):
+        seg_start = starts[idx]
+        seg_end = starts[idx + 1]
+        if seg_end < seg_start:
+            raise ValueError(
+                f"seq_starts must be non-decreasing at index {idx}: {seg_start} > {seg_end}"
+            )
+        pos = seg_start
+        while pos < seg_end:
+            chunk = min(BM_Q, seg_end - pos)
+            group_starts.append(pos)
+            group_lens.append(chunk)
+            pos += chunk
+    return group_starts, group_lens
+
+
+def bm5_global_attn_splits(
+    num_groups: int,
+    max_position: int,
+    sm_count: int = DEFAULT_SM_COUNT,
+) -> int:
+    """Choose wave-balanced Split-K count for `inkling_global_prefill_bm5_cuda`."""
+    return global_attn_splits(num_groups, max_position, sm_count)
 
 
 def parse_ptxas_v(output: str) -> dict[str, dict[str, int]]:
