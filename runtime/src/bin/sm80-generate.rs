@@ -454,7 +454,7 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
     for (index, chunk) in chunks.iter().enumerate() {
         let is_last = index + 1 == chunks.len();
         let started = Instant::now();
-        let out = loaded.executor.step(&[Inkling2StepRequest {
+        let out = loaded.executor.step_prefill(&[Inkling2StepRequest {
             request: req,
             token_ids: chunk.to_vec(),
         }])?;

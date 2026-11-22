@@ -1115,6 +1115,10 @@ pub(crate) fn build_synthetic_inkling2_package_for_tests(checkpoint_dir: &Path) 
 /// canonical `model.llm.*` tensors (40 inline NVFP4 `weight_scale_2` + 742 `device_tensor`
 /// referencing a tiny 4 KiB checkpoint shard + `zero_tail_bytes`).
 fn build_synthetic_inkling2_package(checkpoint_dir: &Path) -> Vec<u8> {
+    build_synthetic_inkling2_package_with_spec(checkpoint_dir, 7)
+}
+
+fn build_synthetic_inkling2_package_with_spec(checkpoint_dir: &Path, max_spec: u8) -> Vec<u8> {
     const SHARD: &str = "model-00001-of-00001.safetensors";
     let shard_data = vec![0_u8; 4096];
     std::fs::write(checkpoint_dir.join(SHARD), &shard_data).unwrap();
@@ -1495,7 +1499,7 @@ fn build_synthetic_inkling2_package(checkpoint_dir: &Path) -> Vec<u8> {
             format!("checkpoint {SHARD} {}", sha256(&shard_data).hex()),
             format!("kernel inkling2 synthetic {}", "00".repeat(32)),
             "exporter export_inkling2.py v3".to_owned(),
-            "shape inkling2_loop 0..23 visits 48 batch 1..32 spec 7".to_owned(),
+            format!("shape inkling2_loop 0..23 visits 48 batch 1..32 spec {max_spec}"),
             "alignment 256".to_owned(),
             format!("file_bytes {file_bytes}"),
         ];
@@ -2527,8 +2531,277 @@ fn swa_ring_wrap_speculative_backup_and_restore_past_1024() {
 }
 
 #[test]
+fn default_bm1_swa_uses_wide_ring_for_multitoken_steps() {
+    let ctx = mock_context();
+    let dir = TempDir::new("swa-bm1-stride");
+    let dirs = write_mock_kernel_packs(&dir.0, false);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let opts = mock_options(&dir.0);
+    let stride = SLIDING_WINDOW + opts.max_step_tokens;
+    let max_slots = opts.max_slots;
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, opts).unwrap();
+    assert_eq!(exec.swa_ring_stride, stride);
+    assert_eq!(exec.pools.swa_kv[0].k.len(), max_slots * stride * KV_DIM);
+    assert_eq!(
+        exec.vram_footprint().swa_kv_bytes,
+        NUM_SWA_VISITS * 2 * max_slots * stride * KV_DIM * size_of::<u16>()
+    );
+    let req = exec.admit().unwrap();
+    exec.slots[req.slot_index()].committed_pos = SLIDING_WINDOW as i64 - 2;
+    mock::clear_launches();
+    assert_eq!(
+        exec.step(&[Inkling2StepRequest {
+            request: req,
+            token_ids: vec![1, 2],
+        }])
+        .unwrap()
+        .tokens,
+        2
+    );
+    let launches = mock::launches();
+    for (name, stride_arg) in [("inkling_qkv_prep_cuda", 12), ("inkling_swa_attn_cuda", 10)] {
+        let swa: Vec<_> = launches
+            .iter()
+            .filter(|l| l.name == name && (stride_arg != 12 || l.arguments[14] == 1))
+            .collect();
+        assert_eq!(swa.len(), NUM_SWA_VISITS, "{name}");
+        assert!(
+            swa.iter().all(|l| l.grid[0] == 2
+                && l.arguments[stride_arg..stride_arg + 2]
+                    == [stride as u64, SLIDING_WINDOW as u64]),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn direct_load_rejects_unreachable_grouped_attention() {
+    let ctx = mock_context();
+    let dir = TempDir::new("inactive-grouped-attn");
+    let dirs = write_mock_kernel_packs(&dir.0, false);
+    append_bm5_optional_attn(&dirs);
+    append_bm20_optional_attn(&dirs);
+    for (
+        prefill_bm5_attn,
+        prefill_bm20_attn,
+        verify_bm5_attn,
+        max_step_tokens,
+        max_spec,
+        message,
+    ) in [
+        (true, false, false, 1, 7, "max_step_tokens"),
+        (false, true, false, 1, 7, "max_step_tokens"),
+        (false, false, true, 80, 0, "max_speculative_tokens"),
+    ] {
+        let bytes = build_synthetic_inkling2_package_with_spec(&dir.0, max_spec);
+        let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+        let opts = Inkling2ExecutorOptions {
+            prefill_bm5_attn,
+            prefill_bm20_attn,
+            verify_bm5_attn,
+            max_step_tokens,
+            ..mock_options(&dir.0)
+        };
+        assert!(
+            matches!(Inkling2Executor::load(&ctx, &pkg, &dirs, opts),
+            Err(ExecutorError::Manifest(msg)) if msg.contains(message)),
+            "expected {message} error"
+        );
+    }
+}
+
+#[test]
 fn grouped_swa_forks_and_rolls_back_at_the_physical_wrap_boundary() {
     check_swa_ring_rollback(true);
+}
+
+#[test]
+fn legacy_swa_splits_prefill_and_reassembles_logits_and_taps() {
+    let ctx = mock_context();
+    let dir = TempDir::new("legacy-swa-wrap");
+    let dirs = write_mock_kernel_packs(&dir.0, false);
+    let path = dirs.inkling_attn_cuda.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for spec in manifest["kernels"].as_array_mut().unwrap() {
+        spec["constexprs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("SWA_RING_USES_SLOT_STRIDE");
+    }
+    std::fs::write(path, manifest.to_string()).unwrap();
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let tap_row_bytes = (4 * HIDDEN_SIZE * size_of::<u16>()) as u64;
+
+    for (last_only, long_first, keep_token_rows) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let opts = Inkling2ExecutorOptions {
+            prefill_last_row_logits: last_only,
+            max_context: SLIDING_WINDOW + 2,
+            max_step_tokens: 6,
+            ..mock_options(&dir.0)
+        };
+        let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, opts).unwrap();
+        assert_eq!(exec.swa_ring_stride, SLIDING_WINDOW);
+        let short = exec.admit().unwrap();
+        let long = exec.admit().unwrap();
+        let long_committed = SLIDING_WINDOW as i64 - 3;
+        exec.slots[long.slot_index()].committed_pos = long_committed;
+        let mut batch = [
+            Inkling2StepRequest {
+                request: short,
+                token_ids: vec![11],
+            },
+            Inkling2StepRequest {
+                request: long,
+                token_ids: vec![21, 22, 23, 24],
+            },
+        ];
+        if long_first {
+            batch.swap(0, 1);
+        }
+        let long_idx = usize::from(!long_first);
+
+        mock::clear_launches();
+        assert!(
+            matches!(exec.step_verify(&batch), Err(ExecutorError::Manifest(msg))
+            if msg.contains("legacy 1024-row SWA ring cannot run multi-token step_verify past position 1024"))
+        );
+        let mut invalid = batch.clone();
+        invalid[long_idx].token_ids.push(25);
+        assert!(
+            matches!(exec.step(&invalid), Err(ExecutorError::InvalidBatch(msg))
+            if msg.contains("max_context"))
+        );
+        assert!(
+            matches!(exec.step_verify(&invalid), Err(ExecutorError::InvalidBatch(msg))
+            if msg.contains("max_context"))
+        );
+        invalid[long_idx].token_ids.pop();
+        invalid[long_idx].token_ids[3] = -1;
+        assert!(
+            matches!(exec.step(&invalid), Err(ExecutorError::InvalidBatch(msg))
+            if msg.contains("negative token id"))
+        );
+        assert!(mock::launches().is_empty());
+        assert_eq!(exec.committed_position(short).unwrap(), -1);
+        assert_eq!(exec.committed_position(long).unwrap(), long_committed);
+        assert!(exec.slots[long.slot_index()].pending_verify.is_none());
+
+        let initial_ids: &[i32] = match (last_only, long_first) {
+            (false, false) => &[11, 21, 22],
+            (false, true) => &[21, 22, 11],
+            (true, false) => &[11, 22],
+            (true, true) => &[22, 11],
+        };
+        for ids in [initial_ids, &[23], &[24]] {
+            mock::queue_download_contents(
+                exec.scratch.topk_out_logits.address(),
+                ids.iter()
+                    .flat_map(|&id| {
+                        (0..TOPK_CANDIDATES)
+                            .flat_map(move |rank| (id as f32 + rank as f32 / 128.0).to_le_bytes())
+                    })
+                    .collect(),
+            );
+            mock::queue_download_contents(
+                exec.scratch.topk_out_ids.address(),
+                ids.iter()
+                    .flat_map(|&id| {
+                        (0..TOPK_CANDIDATES)
+                            .flat_map(move |rank| (id * 100 + rank as i32).to_le_bytes())
+                    })
+                    .collect(),
+            );
+            mock::queue_download_contents(
+                exec.scratch.argmax_out.address(),
+                ids.iter().flat_map(|id| id.to_le_bytes()).collect(),
+            );
+        }
+        mock::clear_device_copies();
+        let out = if keep_token_rows {
+            exec.step_prefill(&batch)
+        } else {
+            exec.step(&batch)
+        }
+        .unwrap();
+        let expected: &[i32] = match (last_only, long_first, keep_token_rows) {
+            (false, false, _) => &[11, 21, 22, 23, 24],
+            (false, true, _) => &[21, 22, 23, 24, 11],
+            (true, false, _) => &[11, 24],
+            (true, true, false) => &[24, 11],
+            (true, true, true) => &[0, 0, 0, 24, 11],
+        };
+        assert_eq!(out.tokens, expected.len());
+        assert_eq!(out.argmax, expected);
+        for (row, &id) in expected.iter().enumerate() {
+            for rank in 0..TOPK_CANDIDATES {
+                let i = row * TOPK_CANDIDATES + rank;
+                let expected_logit = if id == 0 {
+                    0.0
+                } else {
+                    id as f32 + rank as f32 / 128.0
+                };
+                let expected_id = if id == 0 { 0 } else { id * 100 + rank as i32 };
+                assert_eq!(out.topk_logits[i], expected_logit);
+                assert_eq!(out.topk_ids[i], expected_id);
+            }
+        }
+        assert_eq!(exec.committed_position(short).unwrap(), 0);
+        assert_eq!(exec.committed_position(long).unwrap(), long_committed + 4);
+        let launches = mock::launches();
+        let qkv: Vec<_> = launches
+            .iter()
+            .filter(|l| l.name == "inkling_qkv_prep_cuda" && l.arguments[14] == 1)
+            .collect();
+        assert_eq!(qkv.len(), 3 * NUM_SWA_VISITS);
+        assert_eq!(
+            qkv.iter()
+                .step_by(NUM_SWA_VISITS)
+                .map(|l| l.grid[0])
+                .collect::<Vec<_>>(),
+            [3, 1, 1]
+        );
+        assert!(qkv.iter().all(|l| l.arguments[12] == SLIDING_WINDOW as u64));
+
+        assert!(out.dspark_taps_captured);
+        let taps = exec.dspark_taps_device().unwrap().address();
+        let copies = mock::device_copies();
+        let restored = copies.last().unwrap();
+        assert_eq!(restored.destination, taps);
+        assert_eq!(restored.bytes as u64, out.tokens as u64 * tap_row_bytes);
+        let staged = restored.source;
+        let moves: Vec<_> = copies
+            .iter()
+            .filter(|c| {
+                c.source >= taps
+                    && c.source < taps + 3 * tap_row_bytes
+                    && c.destination >= staged
+                    && c.destination < staged + restored.bytes as u64
+            })
+            .map(|c| {
+                (
+                    (c.source - taps) / tap_row_bytes,
+                    (c.destination - staged) / tap_row_bytes,
+                    c.bytes as u64 / tap_row_bytes,
+                )
+            })
+            .collect();
+        let expected_moves: &[(u64, u64, u64)] = match (last_only && !keep_token_rows, long_first) {
+            (false, false) => &[(0, 0, 1), (1, 1, 2), (0, 3, 1), (0, 4, 1)],
+            (false, true) => &[(0, 0, 2), (2, 4, 1), (0, 2, 1), (0, 3, 1)],
+            (true, false) => &[(0, 0, 1), (0, 1, 1)],
+            (true, true) => &[(2, 1, 1), (0, 0, 1)],
+        };
+        assert_eq!(moves, expected_moves);
+    }
 }
 
 fn check_swa_ring_rollback(grouped: bool) {
@@ -2548,7 +2821,7 @@ fn check_swa_ring_rollback(grouped: bool) {
     opts.max_context = 2048;
     opts.max_step_tokens = 256;
     opts.verify_bm5_attn = grouped;
-    let stride = if grouped { 1280 } else { 1024 };
+    let stride = SLIDING_WINDOW + opts.max_step_tokens;
     let mut exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts).unwrap();
 
     let req = exec.admit().unwrap();
@@ -2601,25 +2874,26 @@ fn check_swa_ring_rollback(grouped: bool) {
         .collect();
     let in_bak = |addr: u64| bak_ranges.iter().any(|&(lo, hi)| addr >= lo && addr < hi);
 
-    if grouped {
-        mock::clear_device_copies();
-        exec.step_verify(&[Inkling2StepRequest {
-            request: req,
-            token_ids: vec![2; MAX_VERIFY_LEN],
-        }])
-        .unwrap();
-        assert!(!mock::device_copies().iter().any(|c| in_bak(c.destination)));
-        assert!(mock::launches().iter().any(|launch| {
+    mock::clear_device_copies();
+    exec.step_verify(&[Inkling2StepRequest {
+        request: req,
+        token_ids: vec![2; MAX_VERIFY_LEN],
+    }])
+    .unwrap();
+    assert!(!mock::device_copies().iter().any(|c| in_bak(c.destination)));
+    assert_eq!(
+        mock::launches().iter().any(|launch| {
             launch.name == "inkling_swa_prefill_bm5_cuda"
-                && launch.arguments[12..14] == [1280, 1024]
-        }));
-        exec.commit(&[(req, 1)]).unwrap();
-        exec.step(&[Inkling2StepRequest {
-            request: req,
-            token_ids: vec![1; 254],
-        }])
-        .unwrap();
-    }
+                && launch.arguments[12..14] == [stride as u64, SLIDING_WINDOW as u64]
+        }),
+        grouped
+    );
+    exec.commit(&[(req, 1)]).unwrap();
+    exec.step(&[Inkling2StepRequest {
+        request: req,
+        token_ids: vec![1; 254],
+    }])
+    .unwrap();
     assert_eq!(exec.committed_position(req).unwrap(), stride as i64 - 4);
     check_fork(&mut exec, stride - 3);
 

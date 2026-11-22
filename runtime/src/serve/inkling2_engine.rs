@@ -647,7 +647,10 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
             });
         }
 
-        let out = self.executor.step(&step_reqs).map_err(internal_err)?;
+        let out = self
+            .executor
+            .step_prefill(&step_reqs)
+            .map_err(internal_err)?;
 
         // Compute each request's predicted next token from the last row of its chunk.
         let mut next_tokens = Vec::with_capacity(inputs.len());

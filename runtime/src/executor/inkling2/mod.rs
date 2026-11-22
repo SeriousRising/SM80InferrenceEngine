@@ -251,6 +251,11 @@ impl Inkling2ExecutorOptions {
                     .to_owned(),
             ));
         }
+        if (self.prefill_bm5_attn || self.prefill_bm20_attn) && self.max_step_tokens <= 1 {
+            return Err(ExecutorError::Manifest(
+                "grouped prefill attention requires max_step_tokens > 1".to_owned(),
+            ));
+        }
         if !(1..=MAX_SLOTS_LIMIT).contains(&self.max_slots) {
             return Err(ExecutorError::InvalidPackage(format!(
                 "max_slots must be in 1..={MAX_SLOTS_LIMIT}, got {}",
@@ -566,13 +571,7 @@ enum EmbedSource {
 }
 
 impl EmbedSource {
-    fn read_row(&self, token_id: i32, dst: &mut [u16]) -> Result<(), ExecutorError> {
-        if dst.len() != HIDDEN_SIZE {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "embed row destination must have {HIDDEN_SIZE} elements, got {}",
-                dst.len()
-            )));
-        }
+    fn token_index(token_id: i32) -> Result<usize, ExecutorError> {
         let idx = usize::try_from(token_id)
             .map_err(|_| ExecutorError::InvalidBatch(format!("negative token id {token_id}")))?;
         if idx >= VOCAB_SIZE {
@@ -580,6 +579,17 @@ impl EmbedSource {
                 "token id {token_id} out of range 0..{VOCAB_SIZE}"
             )));
         }
+        Ok(idx)
+    }
+
+    fn read_row(&self, token_id: i32, dst: &mut [u16]) -> Result<(), ExecutorError> {
+        if dst.len() != HIDDEN_SIZE {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "embed row destination must have {HIDDEN_SIZE} elements, got {}",
+                dst.len()
+            )));
+        }
+        let idx = Self::token_index(token_id)?;
         match self {
             Self::Inline(data) => {
                 let start = idx * HIDDEN_SIZE;
@@ -889,6 +899,12 @@ struct SlotState {
     pending_verify: Option<PendingVerify>,
 }
 
+struct ValidatedStep {
+    sequences: Vec<(usize, usize, usize)>, // (slot index, start position, token count)
+    total_tokens: usize,
+    max_pos: usize,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct GraphBucketKey {
     m: usize,
@@ -986,7 +1002,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
         }
         let grouped_attn = prefill_groups_enabled(&options, &kernels);
         let prefill_bm5_active = options.prefill_bm5_attn && kernels.has_prefill_bm5_attn();
-        let swa_ring_stride = if grouped_attn {
+        let base_swa_stride_ok = kernels.supports_swa_slot_stride("inkling_qkv_prep_cuda")
+            && kernels.supports_swa_slot_stride("inkling_swa_attn_cuda");
+        if grouped_attn {
             for name in [
                 Some("inkling_qkv_prep_cuda"),
                 Some("inkling_swa_attn_cuda"),
@@ -1005,6 +1023,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     )));
                 }
             }
+        }
+        let swa_ring_stride = if options.max_step_tokens > 1 && base_swa_stride_ok {
             // QKV scatters the entire step before the earliest query reads its window.
             SLIDING_WINDOW + options.max_step_tokens
         } else {
@@ -1438,11 +1458,22 @@ impl<'ctx> Inkling2Executor<'ctx> {
     }
 
     /// Runs a normal prefill or decode step, advancing each request's committed position.
+    /// Legacy wrap-split prefill with `prefill_last_row_logits` returns one logit row and one
+    /// captured tap row per request, in request order.
     pub fn step(
         &mut self,
         requests: &[Inkling2StepRequest],
     ) -> Result<Inkling2StepOutput, ExecutorError> {
-        self.run_step_impl(requests, false)
+        self.step_normal(requests, false)
+    }
+
+    /// Runs prefill with one output row per input token, preserving all taps for DSpark absorb.
+    /// With `prefill_last_row_logits`, only sequence-final logit rows are populated.
+    pub fn step_prefill(
+        &mut self,
+        requests: &[Inkling2StepRequest],
+    ) -> Result<Inkling2StepOutput, ExecutorError> {
+        self.step_normal(requests, true)
     }
 
     /// Runs a speculative verification step (up to 8 tokens per request: 1 bonus/seed + up to 7
@@ -1451,7 +1482,13 @@ impl<'ctx> Inkling2Executor<'ctx> {
         &mut self,
         requests: &[Inkling2StepRequest],
     ) -> Result<Inkling2StepOutput, ExecutorError> {
-        self.run_step_impl(requests, true)
+        let batch = self.validate_step(requests, true)?;
+        if self.requires_legacy_swa_split(&batch) {
+            return Err(ExecutorError::Manifest(
+                "rebuild inkling_attn_cuda: legacy 1024-row SWA ring cannot run multi-token step_verify past position 1024".to_owned(),
+            ));
+        }
+        self.run_step_impl(requests, batch, true)
     }
 
     /// Commits `accepted` speculative draft tokens (`0..=verify_len - 1`) per request:
@@ -1613,11 +1650,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
     // Internal step orchestration, forward schedule, and CUDA graphs
     // -----------------------------------------------------------------------
 
-    fn run_step_impl(
-        &mut self,
+    fn validate_step(
+        &self,
         requests: &[Inkling2StepRequest],
         verify: bool,
-    ) -> Result<Inkling2StepOutput, ExecutorError> {
+    ) -> Result<ValidatedStep, ExecutorError> {
         if requests.is_empty() {
             return Err(ExecutorError::InvalidBatch(
                 "step batch must not be empty".to_owned(),
@@ -1626,7 +1663,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let mut seen = HashSet::with_capacity(requests.len());
         let mut total_tokens = 0_usize;
         let mut max_pos = 0_usize;
-        let mut validated = Vec::with_capacity(requests.len());
+        let mut sequences = Vec::with_capacity(requests.len());
 
         for req in requests {
             let slot_idx = self.validate_live_request(req.request)?;
@@ -1668,8 +1705,157 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 )));
             }
             max_pos = max_pos.max((end_pos - 1) as usize);
-            validated.push((slot_idx, start_pos as usize, len));
+            sequences.push((slot_idx, start_pos as usize, len));
         }
+        Ok(ValidatedStep {
+            sequences,
+            total_tokens,
+            max_pos,
+        })
+    }
+
+    fn requires_legacy_swa_split(&self, batch: &ValidatedStep) -> bool {
+        self.swa_ring_stride == SLIDING_WINDOW
+            && batch
+                .sequences
+                .iter()
+                .any(|&(_, start_pos, len)| len > 1 && start_pos + len > SLIDING_WINDOW)
+    }
+
+    fn step_normal(
+        &mut self,
+        requests: &[Inkling2StepRequest],
+        keep_token_rows: bool,
+    ) -> Result<Inkling2StepOutput, ExecutorError> {
+        let batch = self.validate_step(requests, false)?;
+        if self.requires_legacy_swa_split(&batch) {
+            self.step_legacy_swa(requests, &batch, keep_token_rows)
+        } else {
+            self.run_step_impl(requests, batch, false)
+        }
+    }
+
+    fn step_legacy_swa(
+        &mut self,
+        requests: &[Inkling2StepRequest],
+        batch: &ValidatedStep,
+        keep_token_rows: bool,
+    ) -> Result<Inkling2StepOutput, ExecutorError> {
+        for req in requests {
+            for &token in &req.token_ids {
+                EmbedSource::token_index(token)?;
+            }
+        }
+
+        let b = requests.len();
+        let last_row_only = self.options.prefill_last_row_logits && batch.total_tokens > b;
+        let compact = last_row_only && !keep_token_rows;
+        let tokens = if compact { b } else { batch.total_tokens };
+        let capture_taps = self.scratch.dspark_taps_bf16.is_some();
+        let mut output = Inkling2StepOutput {
+            tokens,
+            topk_logits: vec![0.0; tokens * TOPK_CANDIDATES],
+            topk_ids: vec![0; tokens * TOPK_CANDIDATES],
+            argmax: vec![0; tokens],
+            dspark_taps_captured: capture_taps,
+        };
+        let tap_stride = 4 * HIDDEN_SIZE;
+        // Each launch overwrites the graph's fixed tap scratch, so accumulate rows separately.
+        let staged_taps = capture_taps
+            .then(|| self.context.allocate(tokens * tap_stride))
+            .transpose()?;
+
+        let mut processed = vec![0; b];
+        let mut processed_tokens = 0;
+        while processed_tokens < batch.total_tokens {
+            let mut sub_reqs = Vec::with_capacity(b);
+            let mut destinations = Vec::with_capacity(b);
+            let mut request_row = 0;
+            for (i, req) in requests.iter().enumerate() {
+                let (_, start_pos, len) = batch.sequences[i];
+                let offset = processed[i];
+                if offset < len {
+                    let pos = start_pos + offset;
+                    let remaining = len - offset;
+                    let count = if pos < SLIDING_WINDOW {
+                        (SLIDING_WINDOW - pos).min(remaining)
+                    } else {
+                        1
+                    };
+                    sub_reqs.push(Inkling2StepRequest {
+                        request: req.request,
+                        token_ids: req.token_ids[offset..offset + count].to_vec(),
+                    });
+                    destinations.push((i, request_row + offset, count, count == remaining));
+                    processed[i] += count;
+                    processed_tokens += count;
+                }
+                request_row += len;
+            }
+
+            let sub_batch = self.validate_step(&sub_reqs, false)?;
+            let sub_output = self.run_step_impl(&sub_reqs, sub_batch, false)?;
+            let mut source_row = 0;
+            for (i, dest_row, count, final_chunk) in destinations {
+                let all_rows = (source_row, dest_row, count);
+                let logit_rows = if last_row_only {
+                    let dst_last = if compact { i } else { dest_row + count - 1 };
+                    final_chunk.then_some((source_row + count - 1, dst_last, 1))
+                } else {
+                    Some(all_rows)
+                };
+                if let Some((src, dst, rows)) = logit_rows {
+                    let src_topk = src * TOPK_CANDIDATES..(src + rows) * TOPK_CANDIDATES;
+                    let dst_topk = dst * TOPK_CANDIDATES..(dst + rows) * TOPK_CANDIDATES;
+                    output.topk_logits[dst_topk.clone()]
+                        .copy_from_slice(&sub_output.topk_logits[src_topk.clone()]);
+                    output.topk_ids[dst_topk].copy_from_slice(&sub_output.topk_ids[src_topk]);
+                    output.argmax[dst..dst + rows]
+                        .copy_from_slice(&sub_output.argmax[src..src + rows]);
+                }
+                let tap_rows = if compact { logit_rows } else { Some(all_rows) };
+                if let Some((src, dst, rows)) = tap_rows
+                    && let Some((taps, staged)) = self
+                        .scratch
+                        .dspark_taps_bf16
+                        .as_ref()
+                        .zip(staged_taps.as_ref())
+                {
+                    self.stream.copy_device_range(
+                        taps,
+                        src * tap_stride,
+                        staged,
+                        dst * tap_stride,
+                        rows * tap_stride,
+                    )?;
+                }
+                source_row += count;
+            }
+        }
+        if let Some((taps, staged)) = self
+            .scratch
+            .dspark_taps_bf16
+            .as_ref()
+            .zip(staged_taps.as_ref())
+        {
+            self.stream
+                .copy_device_range(staged, 0, taps, 0, tokens * tap_stride)?;
+            self.stream.record_event()?.synchronize()?;
+        }
+        Ok(output)
+    }
+
+    fn run_step_impl(
+        &mut self,
+        requests: &[Inkling2StepRequest],
+        batch: ValidatedStep,
+        verify: bool,
+    ) -> Result<Inkling2StepOutput, ExecutorError> {
+        let ValidatedStep {
+            sequences: validated,
+            total_tokens,
+            max_pos,
+        } = batch;
 
         // Gather token embeddings + metadata into pinned host staging.
         let b = validated.len();
@@ -3974,6 +4160,11 @@ fn validate_package_shape(
             }
             let max_verify_len =
                 (usize::from(shape.max_speculative_tokens) + 1).min(MAX_VERIFY_LEN);
+            if options.verify_bm5_attn && max_verify_len <= 1 {
+                return Err(ExecutorError::Manifest(
+                    "--inkling-verify-bm5 requires package max_speculative_tokens > 0".to_owned(),
+                ));
+            }
             Ok(max_verify_len)
         }
         other => Err(ExecutorError::InvalidPackage(format!(

@@ -2250,12 +2250,18 @@ namespace device {
             ):
                 _f32_to_bf16_u16(data).tofile(d / f"{name}.bin")
             for start in test_inkling_attn_cuda.SWA_CHUNK_STARTS:
-                for stride, width in ((window, 1), (wide, 1), (wide, 5), (wide, 20)):
-                    with self.subTest(start=start, stride=stride, width=width):
+                for stride, width, sequential_run in (
+                    (window, 1, True),
+                    (wide, 1, False),
+                    (wide, 5, False),
+                    (wide, 20, False),
+                    (window, 1, False),
+                ):
+                    with self.subTest(start=start, stride=stride, width=width, sequential=sequential_run):
                         positions, initial_v = test_inkling_attn_cuda.swa_chunk_wrap_inputs(start, stride)
                         _f32_to_bf16_u16(initial_v).tofile(d / "v.bin")
                         np.zeros_like(initial_v, dtype=np.uint16).tofile(d / "k.bin")
-                        chunks = np.split(positions, len(positions)) if stride == window else [positions]
+                        chunks = np.split(positions, len(positions)) if sequential_run else [positions]
                         outputs = []
                         for pos in chunks:
                             m = len(pos)
@@ -2288,9 +2294,13 @@ namespace device {
                             raw = np.fromfile(d / "out.bin", dtype=np.uint16).reshape(m, 24, 128)
                             outputs.append(_bf16_u16_to_f32(raw[:, 9:12]))
                         actual = np.concatenate(outputs)
-                        if stride == window:
+                        if sequential_run:
                             np.testing.assert_array_equal(actual, 0.5)
                             sequential = actual
+                        elif stride == window:
+                            # The next token overwrites the oldest visible row for each earlier query.
+                            np.testing.assert_array_equal(actual[:-1], -0.5)
+                            np.testing.assert_array_equal(actual[-1:], 0.5)
                         else:
                             np.testing.assert_array_equal(actual, sequential)
 
