@@ -829,27 +829,40 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
         digest = hashlib.sha256(raw).hexdigest()
         manifest = inkling_ops_cuda.manifest_for_digests(
             {cubin: digest for _, cubin, *_ in inkling_ops_cuda.KERNEL_CONFIGS})
-        entry = next(k for k in manifest["kernels"] if k["name"] == name)
+        entries = manifest["kernels"]
+        self.assertEqual(len(entries), 47)
+        last = entries[-1]
         lib = Mock()
         lib.cuModuleLoadData.return_value = 0
         lib.cuModuleGetFunction.return_value = 0
         lib.cuLaunchKernel.return_value = 0
         with tempfile.TemporaryDirectory() as tmp, patch.object(ctypes, "CDLL", return_value=lib):
             pack = Path(tmp)
-            (pack / entry["cubin"]).write_bytes(raw)
+            for cubin in {entry["cubin"] for entry in entries}:
+                (pack / cubin).write_bytes(raw)
             path = pack / "manifest.json"
             driver = test_inkling_ops_cuda.Driver()
-            for field, value in (("num_warps", 8), ("shared_memory_bytes", 4096),
-                                 ("entry_symbol", "static_sconv4_cuda"),
-                                 ("arguments", entry["arguments"][::-1])):
-                with self.subTest(field=field):
-                    path.write_text(json.dumps(dict(manifest, kernels=[{**entry, field: value}])))
-                    with self.assertRaisesRegex(RuntimeError, field):
+            for change, error in (
+                ({"entry_symbol": name}, "entry_symbol"),
+                ({"arguments": last["arguments"][::-1]}, "arguments"),
+                ({"num_warps": last["num_warps"] + 1}, "num_warps"),
+                ({"shared_memory_bytes": last["shared_memory_bytes"] + 1}, "shared_memory_bytes"),
+                ({"sha256": "0" * 64}, "SHA-256 mismatch"),
+                (entries[0], "duplicate kernel"),
+                ({"name": "unknown_cuda"}, "unknown kernel"),
+            ):
+                with self.subTest(error=error), patch.dict(last, change):
+                    path.write_text(json.dumps(manifest))
+                    with self.assertRaisesRegex(RuntimeError, error):
                         driver.load_pack(pack)
+                    lib.cuModuleLoadData.assert_not_called()
+                    lib.cuModuleGetFunction.assert_not_called()
                     lib.cuLaunchKernel.assert_not_called()
 
-            path.write_text(json.dumps(dict(manifest, kernels=[entry])))
+            path.write_text(json.dumps(manifest))
             fn = driver.load_pack(pack)[name]
+            self.assertEqual(lib.cuModuleLoadData.call_count, 2)
+            self.assertEqual(lib.cuModuleGetFunction.call_count, len(entries))
             grid, stream = (1, 1, 1), ctypes.c_void_p()
             for block in ((256, 1, 1), (32, 2, 1), (64, 1, 2)):
                 with self.subTest(block=block):

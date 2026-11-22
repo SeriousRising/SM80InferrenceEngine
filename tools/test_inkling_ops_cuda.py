@@ -263,15 +263,16 @@ class Driver:
         if manifest.get("format") != "sm80-cuda-kernels/v1":
             raise RuntimeError(f"unexpected manifest format: {manifest.get('format')!r}")
 
-        loaded_modules: dict[str, ctypes.c_void_p] = {}
-        cubin_digests: dict[str, str] = {}
-        fns: dict[str, LoadedKernel] = {}
+        cubins: dict[str, tuple[bytes, str]] = {}
+        kernels: dict[str, tuple[str, int, int]] = {}
         configs = {cfg[0]: cfg for cfg in KERNEL_CONFIGS}
 
         for entry in manifest["kernels"]:
             name = entry["name"]
             if name not in configs:
                 raise RuntimeError(f"unknown kernel {name!r}")
+            if name in kernels:
+                raise RuntimeError(f"duplicate kernel {name!r}")
             _, _, args, warps, shared, _, _ = configs[name]
             for field, expected in (("entry_symbol", name), ("arguments", arguments(args)),
                                     ("num_warps", warps), ("shared_memory_bytes", shared)):
@@ -280,37 +281,36 @@ class Driver:
                     raise RuntimeError(f"{name}: expected {field}={expected!r}, got {value!r}")
             cubin_name = entry["cubin"]
             expected_sha = entry["sha256"]
-            if cubin_name not in cubin_digests:
+            if cubin_name not in cubins:
                 raw_bytes = (pack_dir / cubin_name).read_bytes()
-                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-                if actual_sha != expected_sha:
-                    raise RuntimeError(
-                        f"SHA-256 mismatch for kernel {name} ({cubin_name}): "
-                        f"expected {expected_sha}, got {actual_sha}"
-                    )
-                cubin_digests[cubin_name] = actual_sha
+                cubins[cubin_name] = (raw_bytes, hashlib.sha256(raw_bytes).hexdigest())
+            _, actual_sha = cubins[cubin_name]
+            if actual_sha != expected_sha:
+                raise RuntimeError(
+                    f"SHA-256 mismatch for kernel {name} ({cubin_name}): "
+                    f"expected {expected_sha}, got {actual_sha}"
+                )
+            kernels[name] = (cubin_name, warps, shared)
+
+        loaded_modules: dict[str, ctypes.c_void_p] = {}
+        fns: dict[str, LoadedKernel] = {}
+        for name, (cubin_name, warps, shared) in kernels.items():
+            if cubin_name not in loaded_modules:
                 mod = ctypes.c_void_p()
-                buf = ctypes.create_string_buffer(raw_bytes)
+                buf = ctypes.create_string_buffer(cubins[cubin_name][0])
                 self._check(
                     self.lib.cuModuleLoadData(ctypes.byref(mod), ctypes.cast(buf, ctypes.c_void_p)),
                     f"cuModuleLoadData({cubin_name})",
                 )
                 loaded_modules[cubin_name] = mod
                 self._modules.append(mod)
-            else:
-                actual_sha = cubin_digests[cubin_name]
-                if actual_sha != expected_sha:
-                    raise RuntimeError(
-                        f"SHA-256 mismatch for kernel {name} ({cubin_name}): "
-                        f"expected {expected_sha}, got {actual_sha}"
-                    )
 
             fn = ctypes.c_void_p()
             self._check(
                 self.lib.cuModuleGetFunction(
                     ctypes.byref(fn),
                     loaded_modules[cubin_name],
-                    entry["entry_symbol"].encode("utf-8"),
+                    name.encode("utf-8"),
                 ),
                 f"cuModuleGetFunction({name})",
             )
