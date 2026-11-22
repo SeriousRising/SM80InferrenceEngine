@@ -2,7 +2,7 @@
 
 Default behavior is a dry run (writes no files, requires no GPU/nvcc/torch).
 Pass --execute in an approved SM80 GPU window to compile both cubins, verify
-exact parity against tools/reference_inkling2.py across all 20 kernels, and
+exact parity against tools/reference_inkling2.py across all 24 kernels, and
 measure GPU latency per case.
 """
 

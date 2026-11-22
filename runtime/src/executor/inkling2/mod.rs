@@ -1567,6 +1567,18 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 self.stream.launch_graph(exec)?;
             } else if self.can_capture_graph()? {
                 let unembed_m = if prefill_last_row { b } else { total_tokens };
+                // Every prior step synchronized `self.stream` before returning, so evicting
+                // the oldest instantiated graph before `begin_capture` reclaims graph memory
+                // upfront and never peaks above `MAX_GRAPH_BUCKETS`.
+                if self.options.full_graph_buckets {
+                    while self.graphs.len() >= MAX_GRAPH_BUCKETS {
+                        if let Some(oldest) = self.graph_order.pop_front() {
+                            self.graphs.remove(&oldest);
+                        } else {
+                            break;
+                        }
+                    }
+                }
                 self.preplan_blas_for_step(total_tokens, unembed_m)?;
                 self.stream.begin_capture(CaptureMode::ThreadLocal)?;
                 let capture_result = self.enqueue_forward_48_visits(
@@ -1588,15 +1600,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 capture_result?;
                 let exec = graph.instantiate()?;
                 self.stream.launch_graph(&exec)?;
-                if self.options.full_graph_buckets {
-                    while self.graphs.len() >= MAX_GRAPH_BUCKETS {
-                        if let Some(oldest) = self.graph_order.pop_front() {
-                            self.graphs.remove(&oldest);
-                        } else {
-                            break;
-                        }
-                    }
-                }
                 self.graphs.insert(bucket_key, exec);
                 self.graph_order.push_back(bucket_key);
             } else {

@@ -1723,7 +1723,7 @@ fn append_bm5_optional_attn(dirs: &Inkling2KernelDirs) {
                 ("KV_HEADS", 8),
                 ("GQA", 3),
                 ("D", 128),
-                ("BM", 5),
+                ("BM_Q", 5),
             ],
         ),
         kernel_json(
@@ -1758,7 +1758,7 @@ fn append_bm5_optional_attn(dirs: &Inkling2KernelDirs) {
                 ("KV_HEADS", 8),
                 ("GQA", 3),
                 ("D", 128),
-                ("BM", 5),
+                ("BM_Q", 5),
             ],
         ),
     ];
