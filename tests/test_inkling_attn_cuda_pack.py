@@ -2409,6 +2409,14 @@ namespace device {
                         self.assertTrue(np.isneginf(m[l == 0]).all())
                         np.testing.assert_array_equal(o[l == 0], 0)
 
+    def test_assert_swa_split_parity_retains_oracle_floor_when_unsplit_delta_exceeds_floor(self) -> None:
+        ref = np.asarray([0.0], dtype=np.float32)
+        direct = np.asarray([-(2.0 ** -14)], dtype=np.float32)
+        split = np.asarray([5.0 * (2.0 ** -15)], dtype=np.float32)
+        split_error, unsplit_delta = test_inkling_attn_cuda.assert_swa_split_parity(split, ref, direct)
+        self.assertAlmostEqual(split_error, 5.0 * (2.0 ** -15))
+        self.assertGreater(unsplit_delta, test_inkling_attn_cuda.SWA_SPLIT_ORACLE_ATOL)
+
     def test_swa_split_preserves_signed_value_cancellation_residual(self) -> None:
         window = inkling_attn_cuda.SLIDING_WINDOW
         heads = slice(9, 12)

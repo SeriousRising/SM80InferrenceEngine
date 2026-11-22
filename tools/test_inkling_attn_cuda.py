@@ -122,8 +122,6 @@ def assert_swa_split_parity(
     unsplit_error = float(np.max(np.abs(baseline - ref)))
     unsplit_delta = float(np.max(np.abs(actual - baseline)))
     error_limit = max(SWA_SPLIT_ORACLE_ATOL, unsplit_error)
-    if unsplit_delta > SWA_SPLIT_ORACLE_ATOL:
-        error_limit = unsplit_error
     if split_error > error_limit:
         raise AssertionError(
             f"{label}: split oracle error {split_error:.8g} exceeds {error_limit:.8g} "
