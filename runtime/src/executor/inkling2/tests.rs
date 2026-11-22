@@ -4939,6 +4939,34 @@ fn inkling2_wave3_selects_fused_and_unfused_w13_tiles() {
             );
         }
     }
+
+    // Removing only `m8_n128_s3` still selects `m8_n256_s3` for compatible N=2304 and falls back
+    // to 4-stage `m8_n128` when N=128 is not divisible by 256.
+    let moe_manifest = dirs.inkling_moe_cuda.join("manifest.json");
+    let mut partial: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&moe_manifest).unwrap()).unwrap();
+    partial["kernels"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|spec| spec["name"] != "marlin_mxfp8_m8_k64_n128_t128_s3");
+    std::fs::write(&moe_manifest, partial.to_string()).unwrap();
+    let partial_kernels = Inkling2Kernels::load(&ctx, &dirs).unwrap();
+    assert_eq!(
+        partial_kernels
+            .select_mxfp8(1, 2304, 2304, 8, false, 8, false)
+            .unwrap()
+            .spec
+            .name,
+        "marlin_mxfp8_m8_k64_n256_t128_s3"
+    );
+    assert_eq!(
+        partial_kernels
+            .select_mxfp8(1, 128, 2304, 8, false, 8, false)
+            .unwrap()
+            .spec
+            .name,
+        "marlin_mxfp8_m8_k128_n128_t256"
+    );
 }
 
 #[test]

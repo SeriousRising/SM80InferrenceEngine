@@ -667,12 +667,13 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
             .map_err(internal_err)?;
 
         // Compute each request's predicted next token from the last row of its chunk.
+        let skip_intermediate = self.executor.options().prefill_last_row_logits;
         let mut next_tokens = Vec::with_capacity(inputs.len());
         for (i, input) in inputs.iter().enumerate() {
             let len = input.token_ids.len();
             let last_row = (seq_starts[i + 1] as usize) - 1;
             let slot = input.slot.slot_index();
-            let next_token = if !emit_last[i] {
+            let next_token = if !emit_last[i] && skip_intermediate {
                 if let Some(sampler) = self.slot_samplers[slot].as_mut() {
                     sampler.commit(input.token_ids, start_positions[i]);
                 }
@@ -2152,6 +2153,23 @@ mod tests {
         );
 
         backend.release(slot).unwrap();
+
+        // With default flags off (`prefill_last_row_logits == false`), intermediate `prefill_chunk_mtp`
+        // preserves the computed final-row prediction instead of substituting `0`.
+        let greedy_slot = backend.admit().unwrap();
+        cuda_mock::queue_download_contents(
+            backend.executor().scratch_argmax_address_for_tests(),
+            [11_i32, 77_i32]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect(),
+        );
+        let (mid_tok, mid_drafts) = backend
+            .prefill_chunk_mtp(greedy_slot, &[1, 2], Some(3), false)
+            .unwrap();
+        assert_eq!(mid_tok, 77);
+        assert!(mid_drafts.is_empty());
+        backend.release(greedy_slot).unwrap();
 
         // Now wrap the same backend in single-stream `Inkling2Engine` and run `Engine::generate`.
         let mut engine = Inkling2Engine::from_backend(backend, 4, 128);

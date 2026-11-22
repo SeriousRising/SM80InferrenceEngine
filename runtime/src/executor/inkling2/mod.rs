@@ -1540,6 +1540,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn scratch_argmax_address_for_tests(&self) -> u64 {
+        self.scratch.argmax_out.address()
+    }
+
     /// Runs a normal prefill or decode step, advancing each request's committed position.
     /// Legacy wrap-split prefill with `prefill_last_row_logits` returns one logit row and one
     /// captured tap row per request, in request order.
@@ -1952,7 +1957,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 let all_rows = (source_row, dest_row, count);
                 let logit_rows = if last_row_only {
                     let dst_last = if compact { i } else { dest_row + count - 1 };
-                    final_chunk.then_some((source_row + count - 1, dst_last, 1))
+                    (final_chunk && emit_req_mask.is_none_or(|mask| mask[i])).then_some((
+                        source_row + count - 1,
+                        dst_last,
+                        1,
+                    ))
                 } else {
                     Some(all_rows)
                 };

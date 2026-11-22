@@ -401,6 +401,19 @@ fn phase_summary(steps: &[Value]) -> Value {
     }
 }
 
+fn prefill_chunk_token(
+    out_argmax: &[i32],
+    last_row: usize,
+    is_last: bool,
+    prefill_last_row_logits: bool,
+) -> Option<i32> {
+    if is_last || !prefill_last_row_logits {
+        Some(out_argmax[last_row])
+    } else {
+        None
+    }
+}
+
 fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
     let prompt_ids = prompt_ids(arguments)?;
     let eos = eos_ids(&arguments.engine)?;
@@ -466,7 +479,12 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
         let elapsed = started.elapsed().as_secs_f64();
         prefill_seconds += elapsed;
         let last_row = chunk.len() - 1;
-        let next_token = if is_last { out.argmax[last_row] } else { 0 };
+        let chunk_token = prefill_chunk_token(
+            &out.argmax,
+            last_row,
+            is_last,
+            loaded.executor.options().prefill_last_row_logits,
+        );
 
         if let Some(drafter) = loaded.drafter.as_mut() {
             let d_started = Instant::now();
@@ -477,6 +495,7 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
             drafter.absorb_committed(&[slot_idx], &[0, chunk.len() as i32], taps)?;
             loaded.executor.order_after_dspark_absorb(drafter)?;
             if is_last && arguments.max_tokens > 1 {
+                let next_token = chunk_token.expect("final prefill chunk emits a token");
                 loaded
                     .executor
                     .embed_normed_host_row(next_token, &mut anchor_embed)?;
@@ -501,11 +520,12 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
         steps.push(json!({
             "phase": "prefill",
             "input_tokens": chunk.len(),
-            "generated_token": next_token,
+            "generated_token": chunk_token,
             "wall_ms": milliseconds(elapsed),
         }));
 
         if is_last {
+            let next_token = chunk_token.expect("final prefill chunk emits a token");
             generated_ids.push(next_token);
             if arguments.record_margins {
                 let row_logits =
@@ -1727,6 +1747,23 @@ mod tests {
         assert_eq!(
             ink_fast.engine.dspark_fold_cache.as_deref(),
             Some(std::path::Path::new("/tmp/fold-cache"))
+        );
+    }
+
+    #[test]
+    fn prefill_chunk_receipt_preserves_default_prediction_and_marks_skipped_logits_null() {
+        assert_eq!(
+            super::prefill_chunk_token(&[11, 77], 1, false, false),
+            Some(77)
+        );
+        assert_eq!(super::prefill_chunk_token(&[0, 0], 1, false, true), None);
+        assert_eq!(
+            super::prefill_chunk_token(&[0, 42], 1, true, true),
+            Some(42)
+        );
+        assert_eq!(
+            super::prefill_chunk_token(&[11, 42], 1, true, false),
+            Some(42)
         );
     }
 }

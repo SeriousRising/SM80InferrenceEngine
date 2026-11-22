@@ -3082,7 +3082,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
             .map(|_| DSparkDraftResult {
                 tokens: Vec::with_capacity(draft_count),
                 proposals: Vec::new(),
-                step_probs: Vec::with_capacity(draft_count),
+                step_probs: Vec::with_capacity(if argmax_only { 0 } else { draft_count }),
             })
             .collect();
 
@@ -3208,7 +3208,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
 
             for (b, req) in requests.iter().enumerate() {
                 let (next_tok, step_prob) = if argmax_only {
-                    (argmax_slice[b], 1.0)
+                    (argmax_slice[b], None)
                 } else {
                     let row_logits = &logits_slice[b * TOP_K_MAX..(b + 1) * TOP_K_MAX];
                     let row_raw_ids = &raw_ids_slice[b * TOP_K_MAX..(b + 1) * TOP_K_MAX];
@@ -3226,7 +3226,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
                         None => row_raw_ids.to_vec(),
                     };
 
-                    match req.sampling.filter(|s| !s.is_greedy()) {
+                    let (tok, prob) = match req.sampling.filter(|s| !s.is_greedy()) {
                         Some(sampling) => {
                             let pos = req.first_draft_position + step as u64;
                             if let Some(proposal) =
@@ -3241,7 +3241,8 @@ impl<'ctx> DSparkDrafter<'ctx> {
                             }
                         }
                         None => (argmax_slice[b], sample::top1_softmax_prob(row_logits)),
-                    }
+                    };
+                    (tok, Some(prob))
                 };
 
                 if next_tok < 0 || (next_tok as usize) >= self.dims.unpadded_vocab_size {
@@ -3250,9 +3251,11 @@ impl<'ctx> DSparkDrafter<'ctx> {
                     )));
                 }
                 results[b].tokens.push(next_tok);
-                results[b].step_probs.push(step_prob);
+                if let Some(prob) = step_prob {
+                    results[b].step_probs.push(prob);
+                    step_probs_batch[b] = prob;
+                }
                 prev_tokens[b] = next_tok;
-                step_probs_batch[b] = step_prob;
             }
 
             if let Some(cfg) = adaptive
@@ -3530,7 +3533,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
             .map(|_| DSparkDraftResult {
                 tokens: Vec::with_capacity(draft_count),
                 proposals: Vec::new(),
-                step_probs: Vec::with_capacity(draft_count),
+                step_probs: Vec::with_capacity(if argmax_only { 0 } else { draft_count }),
             })
             .collect();
         for (row, &next_tok) in tokens.iter().enumerate() {
@@ -3540,17 +3543,16 @@ impl<'ctx> DSparkDrafter<'ctx> {
                     row / batch
                 )));
             }
-            let step_prob = if argmax_only {
-                1.0
-            } else {
+            let result = &mut results[row % batch];
+            result.tokens.push(next_tok);
+            if !argmax_only {
                 let row_bits = &logits[row * TOP_K_MAX..(row + 1) * TOP_K_MAX];
                 let row_logits: [f32; TOP_K_MAX] =
                     std::array::from_fn(|i| f32::from_bits(row_bits[i] as u32));
-                sample::top1_softmax_prob(&row_logits)
-            };
-            let result = &mut results[row % batch];
-            result.tokens.push(next_tok);
-            result.step_probs.push(step_prob);
+                result
+                    .step_probs
+                    .push(sample::top1_softmax_prob(&row_logits));
+            }
         }
         Ok(results)
     }
@@ -6091,7 +6093,7 @@ mod tests {
                         .copied()
                         .collect::<Vec<_>>()
                 );
-                assert_eq!(row.step_probs, [1.0; 3]);
+                assert!(row.step_probs.is_empty());
                 assert!(row.proposals.is_empty());
             }
             let launches = cuda_mock::launches();

@@ -512,10 +512,16 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         moe_block_size: u32,
         fuse_swiglu: bool,
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
-        let has_s3_m8 = self.has_function("marlin_mxfp8_m8_k64_n256_t128_s3")
-            && self.has_function("marlin_mxfp8_m8_k64_n128_t128_s3");
-        let fast_mxfp8 =
-            e128_select || moe_block_size == 16 || (self.has_marlin_moe_fast() && has_s3_m8);
+        let has_compatible_s3 = self.mxfp8_gemms.iter().any(|config| {
+            config.spec.constexprs["MOE_BLOCK_SIZE"] == moe_block_size
+                && (config.spec.constexprs.get("FUSE_SWIGLU") == Some(&1)) == fuse_swiglu
+                && config.spec.constexprs["STAGES"] == 3
+                && prob_k.is_multiple_of(config.spec.constexprs["THREAD_K"])
+                && prob_n.is_multiple_of(config.spec.constexprs["THREAD_N"])
+        });
+        let fast_mxfp8 = e128_select
+            || moe_block_size == 16
+            || (self.has_marlin_moe_fast() && has_compatible_s3);
         let configs = self.mxfp8_gemms.iter().filter(|config| {
             config.spec.constexprs["MOE_BLOCK_SIZE"] == moe_block_size
                 && (config.spec.constexprs.get("FUSE_SWIGLU") == Some(&1)) == fuse_swiglu
