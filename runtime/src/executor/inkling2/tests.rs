@@ -5064,15 +5064,20 @@ fn inkling2_wave3_moe_fusions_dispatch_only_on_eligible_gemms_and_rows() {
     // faster on 32K A100 prefill than unfused MXFP8 + separate SwiGLU kernel).
     let launches = step(&mut swiglu, req, 256);
     assert_eq!(count(&launches, "softcapped_swiglu_interleaved_cuda"), 0);
+    let mut mxfp8_w13 = 0_usize;
+    let mut nvfp4_w13 = 0_usize;
     for launch in &launches {
-        if (launch.name.starts_with("marlin_mxfp8_m")
-            || launch.name.starts_with("marlin_nvfp4_fast_"))
-            && launch.arguments[13] == 8
-        {
+        if launch.name.starts_with("marlin_mxfp8_m") && launch.arguments[13] == 8 {
+            mxfp8_w13 += 1;
+            assert!(launch.name.ends_with("_swiglu"));
+            assert_eq!(launch.arguments[2], act_ptr);
+        } else if launch.name.starts_with("marlin_nvfp4_fast_") && launch.arguments[13] == 8 {
+            nvfp4_w13 += 1;
             assert!(launch.name.ends_with("_swiglu"));
             assert_eq!(launch.arguments[2], act_ptr);
         }
     }
+    assert_eq!((nvfp4_w13, mxfp8_w13), (44, 4));
     drop(swiglu);
 
     assert_eq!(FUSED_ROUTER_MAX_TOKENS, 8);

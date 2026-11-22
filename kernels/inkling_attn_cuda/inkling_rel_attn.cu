@@ -39,8 +39,9 @@
 //   - BM=1 decode/small-M static smem = 19,440 B (~19.0 KiB < 48 KiB), 0 B dynamic smem, 4 CTAs/SM.
 //   - BM_Q=5 prefill static smem = 26,592 B (~26.0 KiB < 48 KiB), 0 B dynamic smem, 3 CTAs/SM;
 //     every group [q_start, q_start + q_len) must belong to a single KV cache slot.
-//   - BM_Q=20 prefill static smem = 38,128 B, 0 B dynamic smem. Each warp computes the
-//     relative bias for contiguous queries over a shared band of distances using Tensor Cores.
+//   - BM_Q=20 prefill static smem = 37,104 B (SWA) / 38,128 B (Global), 0 B dynamic smem,
+//     3 CTAs/SM (<= 168 regs). SWA stages float s_r[4][16][16] for L1-cached unrolled dot
+//     products; Global uses s_rel[4][16][40] + 5 BF16 Tensor Core MMAs per in-band tile.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
