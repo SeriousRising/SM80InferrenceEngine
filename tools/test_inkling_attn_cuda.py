@@ -22,8 +22,9 @@ import ctypes
 import hashlib
 import json
 import math
-from pathlib import Path
 import sys
+from itertools import product
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -95,17 +96,52 @@ SWA_SPLIT_KERNELS = (
     ("inkling_swa_prefill_bm5_split_cuda", "inkling_swa_prefill_bm5_cuda", BM_Q),
 )
 SWA_SPLIT_RTOL = 2e-2
-SWA_SPLIT_ATOL = 2e-4
+SWA_SPLIT_ORACLE_ATOL = 2e-4
+SWA_SPLIT_VS_UNSPLIT_ATOL = 2e-3
+SWA_SPLIT_CANCELLATION_CASES = tuple(product(
+    (0, 1, 224, 1023, 2**31 - 1),
+    (False, True),  # Dominant sink or key.
+    (0.4375, 0.875, 1.296875),
+))
 
 
-def swa_split_cancellation_inputs(position: int, *, dominant_key: bool) -> tuple[np.ndarray, ...]:
+def assert_swa_split_parity(
+    actual: np.ndarray, ref: np.ndarray, baseline: np.ndarray, *, label: str = "SWA Split-K",
+) -> tuple[float, float]:
+    np.testing.assert_allclose(
+        actual, ref, rtol=SWA_SPLIT_RTOL, atol=SWA_SPLIT_ORACLE_ATOL,
+        equal_nan=False, err_msg=f"{label}: split vs FP32 oracle",
+    )
+    # Unsplit rounds P to one BF16 value. Split uses p_hi + p_lo, so signed-V
+    # cancellation can make split more accurate even when the two outputs differ.
+    np.testing.assert_allclose(
+        actual, baseline, rtol=SWA_SPLIT_RTOL, atol=SWA_SPLIT_VS_UNSPLIT_ATOL,
+        equal_nan=False, err_msg=f"{label}: split vs unsplit",
+    )
+    split_error = float(np.max(np.abs(actual - ref)))
+    unsplit_error = float(np.max(np.abs(baseline - ref)))
+    unsplit_delta = float(np.max(np.abs(actual - baseline)))
+    error_limit = max(SWA_SPLIT_ORACLE_ATOL, unsplit_error)
+    if unsplit_delta > SWA_SPLIT_ORACLE_ATOL:
+        error_limit = unsplit_error
+    if split_error > error_limit:
+        raise AssertionError(
+            f"{label}: split oracle error {split_error:.8g} exceeds {error_limit:.8g} "
+            f"(unsplit oracle error {unsplit_error:.8g}, split vs unsplit delta {unsplit_delta:.8g})"
+        )
+    return split_error, unsplit_delta
+
+
+def swa_split_cancellation_inputs(
+    position: int, *, dominant_key: bool, dominant_logit: float,
+) -> tuple[np.ndarray, ...]:
     q = np.zeros((1, HEADS, HEAD_DIM), dtype=np.float32)
     r = np.zeros((1, HEADS, D_REL), dtype=np.float32)
     r[:, :, 0] = 1
     proj = np.zeros((D_REL, REL_EXTENT), dtype=np.float32)
     proj[0] = -8
     proj[0, :2] = [-0.0625, 0]
-    sink = np.full((1, HEADS), -10 if dominant_key else 0.4375, dtype=np.float32)
+    sink = np.full((1, HEADS), -10 if dominant_key else dominant_logit, dtype=np.float32)
     k = np.zeros((1, SLIDING_WINDOW, KV_HEADS, HEAD_DIM), dtype=np.float32)
     v = np.zeros_like(k)
     if position > 0:
@@ -113,11 +149,12 @@ def swa_split_cancellation_inputs(position: int, *, dominant_key: bool) -> tuple
         v[:, position % SLIDING_WINDOW] = -1
     else:
         v[:, 0] = 1 + np.arange(HEAD_DIM, dtype=np.float32) / HEAD_DIM
-    if dominant_key and position > 0:
+    if dominant_key:
         oldest_dist = min(position, SLIDING_WINDOW - 1)
-        proj[0, oldest_dist] = 0.4375
+        proj[0, oldest_dist] = dominant_logit
         # At position 1 the oldest key also occupies the first signed-value slot.
-        v[:, (position - oldest_dist) % SLIDING_WINDOW] = 0
+        if position == 1:
+            v[:, 0] = 0
     return q, r, proj, sink, np.zeros_like(q), k, v
 
 
@@ -212,7 +249,8 @@ def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> 
             "prep_max_abs": MAX_ABS_TOL_PREP,
             "attn_max_abs": MAX_ABS_TOL_BF16,
             "swa_split_rtol": SWA_SPLIT_RTOL,
-            "swa_split_atol": SWA_SPLIT_ATOL,
+            "swa_split_atol": SWA_SPLIT_ORACLE_ATOL,
+            "swa_split_vs_unsplit_atol": SWA_SPLIT_VS_UNSPLIT_ATOL,
         },
     }
 
@@ -1202,22 +1240,23 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
             np.array([0, 0, -1, 1], dtype=np.int32), [0, 3, 4], False, None,
         )
         cancellation_cases = [
-            (np.array([224], dtype=np.int32), np.zeros(1, dtype=np.int32), [0, 1], False, dominant_key)
-            for dominant_key in (False, True)
+            (np.array([pos], dtype=np.int32), np.zeros(1, dtype=np.int32), [0, 1], False, (dominant_key, logit))
+            for pos, dominant_key, logit in SWA_SPLIT_CANCELLATION_CASES
         ] if stride == SLIDING_WINDOW else []
-        for positions, slots, boundaries, timed, dominant_key in [*bench_cases, edge_case, *cancellation_cases]:
+        for positions, slots, boundaries, timed, cancellation in [*bench_cases, edge_case, *cancellation_cases]:
             m = len(positions)
             max_pos = int(positions.max())
             cancellation_case = None
-            if dominant_key is None:
+            if cancellation is None:
                 q_np, r_np, sink_np, gate_np = prefill_inputs(m, BM_Q)
                 proj_np, proj_t = rel_proj_np, rel_proj_t
                 k_np, v_np = cache_np
                 k_t, v_t = cache_t
             else:
+                dominant_key, dominant_logit = cancellation
                 cancellation_case = "cancellation_key" if dominant_key else "cancellation_sink"
                 q_np, r_np, proj_np, sink_np, gate_np, k_np, v_np = swa_split_cancellation_inputs(
-                    max_pos, dominant_key=dominant_key,
+                    max_pos, dominant_key=dominant_key, dominant_logit=dominant_logit,
                 )
                 proj_t, k_t, v_t = (_np_to_bf16_tensor(x, device) for x in (proj_np, k_np, v_np))
             ref = reference_inkling_attn(
@@ -1240,7 +1279,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                     starts, lens = build_bm5_groups(boundaries)
                     groups = len(starts)
                     group_args = [torch.tensor(x, dtype=torch.int32, device=device) for x in (starts, lens)]
-                if dominant_key is not None:
+                if cancellation is not None:
                     splits = 2
                 else:
                     splits = swa_attn_splits(groups, max_pos, SLIDING_WINDOW, sm_count) if timed else 8
@@ -1278,25 +1317,19 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 actual, baseline = (_bf16_tensor_to_np(x) for x in (out, direct))
                 label = f"{kernel}, T={m}, pos={max_pos}, stride={stride}, splits={splits}"
                 if cancellation_case is not None:
-                    label = f"{label}, {cancellation_case}"
-                np.testing.assert_allclose(
-                    actual, ref, rtol=SWA_SPLIT_RTOL, atol=SWA_SPLIT_ATOL, equal_nan=False,
-                    err_msg=label,
-                )
-                np.testing.assert_allclose(
-                    actual, baseline, rtol=SWA_SPLIT_RTOL, atol=SWA_SPLIT_ATOL, equal_nan=False,
-                    err_msg=label,
-                )
+                    label = f"{label}, {cancellation_case}, dominant_logit={dominant_logit}"
+                split_error, unsplit_delta = assert_swa_split_parity(actual, ref, baseline, label=label)
                 result = {
                     "kernel": kernel, "T": m, "max_position": max_pos, "ring_stride": stride,
-                    "splits": splits, "max_abs_err": float(np.max(np.abs(actual - ref))),
-                    "max_abs_delta_vs_unsplit": float(np.max(np.abs(actual - baseline))),
+                    "splits": splits, "max_abs_err": split_error,
+                    "max_abs_delta_vs_unsplit": unsplit_delta,
                 }
                 if timed:
                     result["split_merge_us"] = round(_time_us(run_split_swa), 2)
                     result["unsplit_us"] = round(_time_us(run_direct_swa), 2)
                 if cancellation_case is not None:
                     result["case"] = cancellation_case
+                    result["dominant_logit"] = dominant_logit
                 results["swa_split"].append(result)
 
     return results

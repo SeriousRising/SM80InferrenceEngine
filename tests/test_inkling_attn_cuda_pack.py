@@ -2392,6 +2392,7 @@ namespace device {
                             outputs.append(_bf16_u16_to_f32(raw).reshape(rows, 24, 128)[:, heads])
                         direct, merged = outputs
                         self.assertTrue(np.isfinite(merged).all() and np.isfinite(direct).all())
+                        test_inkling_attn_cuda.assert_swa_split_parity(merged, ref, direct)
                         self.assertLessEqual(_max_bf16_ulp(merged, direct), 1)
                         self.assertLessEqual(_max_bf16_ulp(merged, ref), 1)
                         np.testing.assert_array_equal(merged[invalid], 0)
@@ -2417,40 +2418,37 @@ namespace device {
             for name, data in (("starts", [0]), ("lens", [1]), ("slots", [0])):
                 np.asarray(data, dtype=np.int32).tofile(d / f"{name}.bin")
 
-            for position in (0, 1, 224, 1023, np.iinfo(np.int32).max):
+            for position, dominant_key, dominant_logit in test_inkling_attn_cuda.SWA_SPLIT_CANCELLATION_CASES:
                 pos = np.asarray([position], dtype=np.int32)
                 pos.tofile(d / "pos.bin")
                 splits = 8 if position < 2 else inkling_attn_cuda.swa_attn_splits(1, position, window, 74)
-                for dominant_key in (False, True):
-                    q, r, proj, sink, gate, k, v = test_inkling_attn_cuda.swa_split_cancellation_inputs(
-                        position, dominant_key=dominant_key,
-                    )
-                    for name, data in (
-                        ("q", q), ("r", r), ("rel_proj", proj), ("sink", sink),
-                        ("gate", gate), ("k", k), ("v", v),
+                q, r, proj, sink, gate, k, v = test_inkling_attn_cuda.swa_split_cancellation_inputs(
+                    position, dominant_key=dominant_key, dominant_logit=dominant_logit,
+                )
+                for name, data in (
+                    ("q", q), ("r", r), ("rel_proj", proj), ("sink", sink),
+                    ("gate", gate), ("k", k), ("v", v),
+                ):
+                    _f32_to_bf16_u16(data).tofile(d / f"{name}.bin")
+                ref = test_inkling_attn_cuda.reference_inkling_attn(
+                    q[:, heads], r[:, heads], proj, sink[:, heads], gate[:, heads],
+                    k[:, :, 3:4], v[:, :, 3:4], [0], pos, is_sliding=True,
+                )
+                for width in (1, inkling_attn_cuda.BM_Q):
+                    with self.subTest(
+                        position=position, dominant_key=dominant_key, dominant_logit=dominant_logit,
+                        width=width, splits=splits,
                     ):
-                        _f32_to_bf16_u16(data).tofile(d / f"{name}.bin")
-                    ref = test_inkling_attn_cuda.reference_inkling_attn(
-                        q[:, heads], r[:, heads], proj, sink[:, heads], gate[:, heads],
-                        k[:, :, 3:4], v[:, :, 3:4], [0], pos, is_sliding=True,
-                    )
-                    for width in (1, inkling_attn_cuda.BM_Q):
-                        with self.subTest(position=position, dominant_key=dominant_key, width=width, splits=splits):
-                            outputs = []
-                            for mode, count in ((1, 1), (2, splits)):
-                                subprocess.run(
-                                    [str(exe), str(d), str(mode), str(count), str(window), str(width)],
-                                    check=True,
-                                )
-                                raw = np.fromfile(d / "out.bin", dtype=np.uint16)
-                                outputs.append(_bf16_u16_to_f32(raw).reshape(q.shape)[:, heads])
-                            direct, merged = outputs
-                            for name, expected in (("oracle", ref), ("direct", direct)):
-                                np.testing.assert_allclose(
-                                    merged, expected, rtol=test_inkling_attn_cuda.SWA_SPLIT_RTOL,
-                                    atol=test_inkling_attn_cuda.SWA_SPLIT_ATOL, equal_nan=False,
-                                    err_msg=f"split vs {name}",
-                                )
+                        outputs = []
+                        for mode, count in ((1, 1), (2, splits)):
+                            subprocess.run(
+                                [str(exe), str(d), str(mode), str(count), str(window), str(width)],
+                                check=True,
+                            )
+                            raw = np.fromfile(d / "out.bin", dtype=np.uint16)
+                            outputs.append(_bf16_u16_to_f32(raw).reshape(q.shape)[:, heads])
+                        direct, merged = outputs
+                        test_inkling_attn_cuda.assert_swa_split_parity(merged, ref, direct)
 
     def test_swa_chunk_matches_sequential_at_both_wrap_boundaries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
