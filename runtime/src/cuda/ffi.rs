@@ -2049,6 +2049,12 @@ pub(crate) mod mock {
                     }
                     "dspark_pack_rnn_in_cuda" => (10, &[5, 6, 7, 8, 9]),
                     "lm_topk_softcap_bf16_merge_cuda" => (9, &[6, 7, 8]),
+                    "lm_argmax_softcap_f32_split_cuda" => (6, &[3, 4, 5]),
+                    "dspark_add_bias_softcap_argmax_bf16_split_cuda" => (7, &[4, 5, 6]),
+                    "lm_argmax_softcap_f32_merge_cuda" | "lm_argmax_softcap_bf16_merge_cuda" => {
+                        (7, &[4, 5, 6])
+                    }
+                    "message_gate_up_apply_tc_cuda" => (8, &[5, 6, 7]),
                     "bf16_gemm_kernel" => (6, &[3, 4, 5]),
                     // Triton expert projections, for the hybrid backend's
                     // original-vs-repacked weight pointer checks.

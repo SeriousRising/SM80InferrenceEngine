@@ -964,6 +964,9 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
                 else:
                     io.launch("dspark_add_bias_softcap_argmax_bf16_split_cuda", (splits, 2, 1),
                               bf16_buf, bf16_buf, keys, nans, stride, active, 30.0)
+                np.testing.assert_array_equal(keys, np.zeros_like(keys))
+                expected_nan = active if active > 0 else 0
+                np.testing.assert_array_equal(nans, np.full_like(nans, expected_nan))
                 io.launch(f"lm_argmax_softcap_{dtype}_merge_cuda", (2, 1, 1),
                           keys, nans, out, vocab, splits, active, 1)
                 np.testing.assert_array_equal(out, [expected, expected])

@@ -114,7 +114,9 @@ const MXFP8_SWIGLU_NAMES: [&str; 4] = [
     "marlin_mxfp8_m16_k64_n128_t128_s3_swiglu",
 ];
 
-pub(super) const FUSED_ROUTER_MAX_TOKENS: usize = 16;
+// The pack ABI still advertises the kernel capacity. Dispatch uses the measured crossover.
+const FUSED_ROUTER_CAPACITY: u32 = 16;
+pub(super) const FUSED_ROUTER_MAX_TOKENS: usize = 8;
 pub(super) const FUSED_ROUTER_M8: &str = "router_sigmoid_top8_align8_e128_k8_cuda";
 pub(super) const FUSED_ROUTER_M16: &str = "router_sigmoid_top8_align16_e128_k8_cuda";
 
@@ -363,6 +365,11 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             == Some(&1)
     }
 
+    pub(super) fn has_greedy_argmax_ops(&self) -> bool {
+        self.has_function("lm_argmax_softcap_f32_split_cuda")
+            && self.has_function("lm_argmax_softcap_f32_merge_cuda")
+    }
+
     pub(crate) fn has_fused_projection_ops(&self) -> bool {
         self.has_function("unpack_qrsg_bf16_cuda")
             && self.has_function("unpack_kv_bf16_cuda")
@@ -505,14 +512,16 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         moe_block_size: u32,
         fuse_swiglu: bool,
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
+        let has_s3_m8 = self.has_function("marlin_mxfp8_m8_k64_n256_t128_s3")
+            && self.has_function("marlin_mxfp8_m8_k64_n128_t128_s3");
+        let fast_mxfp8 =
+            e128_select || moe_block_size == 16 || (self.has_marlin_moe_fast() && has_s3_m8);
         let configs = self.mxfp8_gemms.iter().filter(|config| {
             config.spec.constexprs["MOE_BLOCK_SIZE"] == moe_block_size
                 && (config.spec.constexprs.get("FUSE_SWIGLU") == Some(&1)) == fuse_swiglu
-                && (e128_select
-                    || moe_block_size == 16
-                    || config.spec.constexprs["STAGES"] == MXFP8_STAGES)
+                && (fast_mxfp8 || config.spec.constexprs["STAGES"] == MXFP8_STAGES)
         });
-        if !e128_select && moe_block_size == 8 {
+        if !fast_mxfp8 && moe_block_size == 8 {
             return self.select_from(configs, prob_m, prob_n, prob_k, top_k, true);
         }
         let sms = self.sms as u32;
@@ -1034,7 +1043,7 @@ fn validate_inkling_moe_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     || spec.shared_memory_bytes != 0
                     || spec.constexprs.get("EXPERTS") != Some(&128)
                     || spec.constexprs.get("TOPK") != Some(&8)
-                    || spec.constexprs.get("MAX_TOKENS") != Some(&(FUSED_ROUTER_MAX_TOKENS as u32))
+                    || spec.constexprs.get("MAX_TOKENS") != Some(&FUSED_ROUTER_CAPACITY)
                     || spec.constexprs.get("MOE_BLOCK_SIZE") != Some(&block)
                 {
                     return Err(ExecutorError::Manifest(format!(

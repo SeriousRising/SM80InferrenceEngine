@@ -248,6 +248,8 @@ pub fn load_inkling2_engine_shared(
         full_graph_buckets: config.inkling_full_graphs,
         nvfp4_exact_smem: config.inkling_marlin_l1,
         fused_projections: config.inkling_fused_proj,
+        greedy_argmax_fast: config.inkling_greedy_argmax,
+        fast_message_gate: config.inkling_fast_mgate,
         prefill_last_row_logits: config.inkling_prefill_last_logits,
         fast_ops: config.inkling_fast_ops,
         prefill_bm20_attn: config.inkling_prefill_bm20,
@@ -322,6 +324,7 @@ pub fn load_inkling2_engine_shared(
             max_batch: max_slots,
             max_drafts: draft_count,
             fast_draft: config.dspark_fast_draft,
+            greedy_argmax_fast: config.inkling_greedy_argmax,
             draft_vocab: draft_vocab.clone(),
             host_tensors: shared.dspark_host_tensors.clone(),
             verified_ranges: Some(Arc::clone(&shared.verified_ranges)),
@@ -650,9 +653,17 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
             });
         }
 
+        let emit_last: Vec<_> = inputs
+            .iter()
+            .map(|input| input.next_first.is_none())
+            .collect();
+        let greedy_only = self.executor.options().greedy_argmax_fast
+            && inputs.iter().zip(&emit_last).all(|(input, &emit)| {
+                !emit || self.slot_samplers[input.slot.slot_index()].is_none()
+            });
         let out = self
             .executor
-            .step_prefill(&step_reqs)
+            .step_prefill_with_emit(&step_reqs, &emit_last, greedy_only)
             .map_err(internal_err)?;
 
         // Compute each request's predicted next token from the last row of its chunk.
@@ -661,7 +672,12 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
             let len = input.token_ids.len();
             let last_row = (seq_starts[i + 1] as usize) - 1;
             let slot = input.slot.slot_index();
-            let next_token = if let Some(sampler) = self.slot_samplers[slot].as_mut() {
+            let next_token = if !emit_last[i] {
+                if let Some(sampler) = self.slot_samplers[slot].as_mut() {
+                    sampler.commit(input.token_ids, start_positions[i]);
+                }
+                0
+            } else if let Some(sampler) = self.slot_samplers[slot].as_mut() {
                 let logits =
                     &out.topk_logits[last_row * TOPK_CANDIDATES..(last_row + 1) * TOPK_CANDIDATES];
                 let ids =
@@ -813,10 +829,16 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
         }
 
         // 1. Run target speculative verify step (`[anchor, d_0, ..., d_{k-1}]`).
-        let verify_out = self
-            .executor
-            .step_verify(&step_reqs)
-            .map_err(internal_err)?;
+        let greedy_only = self.executor.options().greedy_argmax_fast
+            && inputs
+                .iter()
+                .all(|(req, _, _)| self.slot_samplers[req.slot_index()].is_none());
+        let verify_out = if greedy_only {
+            self.executor.step_verify_greedy(&step_reqs)
+        } else {
+            self.executor.step_verify(&step_reqs)
+        }
+        .map_err(internal_err)?;
 
         // 2. Verify each request (greedy or lossless `--draft-sampling` rejection sampling),
         //    honoring `ForcedRows` (`--thinking-budget` / tool headers) and per-slot sampling.
@@ -1026,14 +1048,17 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
     }
 
     fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
-        let input = BatchPrefillInput {
-            slot,
-            token_ids,
-            next_first: None,
-            want_drafts: false,
-        };
-        let mut out = self.prefill_chunks(std::slice::from_ref(&input))?;
-        Ok(out.pop().expect("one prefill outcome").next_token)
+        self.prefill_chunk_with_next(slot, token_ids, None)
+    }
+
+    fn prefill_chunk_with_next(
+        &mut self,
+        slot: Self::Slot,
+        token_ids: &[i64],
+        next_first: Option<i64>,
+    ) -> Result<i32, ApiError> {
+        self.prefill_chunk_mtp(slot, token_ids, next_first, false)
+            .map(|(next_token, _)| next_token)
     }
 
     fn prefill_chunk_mtp(
@@ -1110,7 +1135,16 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
             });
         }
 
-        let out = self.executor.step(&step_reqs).map_err(internal_err)?;
+        let greedy_only = self.executor.options().greedy_argmax_fast
+            && inputs
+                .iter()
+                .all(|(req, _)| self.slot_samplers[req.slot_index()].is_none());
+        let out = if greedy_only {
+            self.executor.step_greedy(&step_reqs)
+        } else {
+            self.executor.step(&step_reqs)
+        }
+        .map_err(internal_err)?;
         let mut results = Vec::with_capacity(inputs.len());
         for (i, &(req, token_i64)) in inputs.iter().enumerate() {
             let slot = req.slot_index();
@@ -1317,9 +1351,14 @@ impl<'ctx> Inkling2Engine<'ctx> {
                     drafts = first_drafts;
                 }
             } else {
-                let next = self.backend.prefill_chunk(slot, chunk)?;
+                let outcomes = self.backend.prefill_chunks(&[BatchPrefillInput {
+                    slot,
+                    token_ids: chunk,
+                    next_first,
+                    want_drafts: false,
+                }])?;
                 if is_last {
-                    last_token = next;
+                    last_token = outcomes[0].next_token;
                 }
             }
         }
@@ -1616,11 +1655,15 @@ mod tests {
         tmp: &Path,
         max_slots: usize,
         draft_count: usize,
+        wave4: bool,
     ) -> Inkling2BatchBackend<'ctx> {
         let kernels_root = tmp.join("kernels");
         let ckpt = tmp.join("ckpt");
         std::fs::create_dir_all(&ckpt).unwrap();
         let kernel_dirs = inkling2_tests::write_mock_kernel_packs_with_dspark(&kernels_root);
+        if wave4 {
+            inkling2_tests::append_ik17_optional_ops(&kernel_dirs.inkling_ops_cuda);
+        }
         let target_pkg = inkling2_tests::build_synthetic_inkling2_package_for_tests(&ckpt);
         let validated_target = ExecutionPackage::parse(&target_pkg)
             .unwrap()
@@ -1638,6 +1681,8 @@ mod tests {
                 max_context: 128,
                 max_step_tokens: 64,
                 capture_dspark_taps: draft_count > 0,
+                greedy_argmax_fast: wave4,
+                prefill_last_row_logits: wave4,
                 host_dir: Some(ckpt.clone()),
                 host_tensors: target_host.clone(),
                 use_mock_blas: true,
@@ -1676,6 +1721,7 @@ mod tests {
                         max_context: 128,
                         max_batch: max_slots,
                         max_drafts: draft_count,
+                        greedy_argmax_fast: wave4,
                         draft_vocab: Some(vocab),
                         host_tensors: dspark_host,
                         max_absorb_tokens: 64,
@@ -1694,12 +1740,158 @@ mod tests {
     }
 
     #[test]
+    fn inkling2_wave4_serving_uses_topk_when_an_emitting_slot_has_a_sampler() {
+        cuda_mock::reset();
+        blas_mock::reset();
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let tmp = TempDir::new("wave4-sampled");
+        let mut backend = load_mock_backend(&ctx, &tmp.0, 2, 1, true);
+        let greedy = backend.admit().unwrap();
+        let sampled = backend.admit().unwrap();
+        backend
+            .set_sampling(
+                sampled,
+                Sampling {
+                    presence_penalty: 0.2,
+                    ..Sampling::GREEDY
+                },
+                0,
+            )
+            .unwrap();
+
+        let assert_head = |kind, rows| {
+            let launches = cuda_mock::launches();
+            let heads: Vec<_> = launches
+                .iter()
+                .filter(|l| {
+                    l.name == "lm_argmax_softcap_f32_merge_cuda"
+                        || l.name == "lm_topk_softcap_f32_merge_cuda"
+                })
+                .collect();
+            assert_eq!(heads.len(), 1);
+            assert_eq!(heads[0].name, format!("lm_{kind}_softcap_f32_merge_cuda"));
+            assert_eq!(heads[0].grid, [rows, 1, 1]);
+        };
+
+        let inputs = |sampled_next_first| {
+            [
+                BatchPrefillInput {
+                    slot: greedy,
+                    token_ids: &[1, 2],
+                    next_first: None,
+                    want_drafts: false,
+                },
+                BatchPrefillInput {
+                    slot: sampled,
+                    token_ids: &[3, 3],
+                    next_first: sampled_next_first,
+                    want_drafts: false,
+                },
+            ]
+        };
+        cuda_mock::clear_launches();
+        let outcome = backend.prefill_chunks(&inputs(Some(3))).unwrap();
+        assert_eq!(outcome[1].next_token, 0);
+        assert_head("argmax", 1);
+        assert_eq!(
+            backend.slot_samplers[sampled.slot_index()]
+                .as_ref()
+                .unwrap()
+                .committed_count(3),
+            2
+        );
+        assert_eq!(
+            backend
+                .drafter()
+                .unwrap()
+                .slot_ctx_len(sampled.slot_index())
+                .unwrap(),
+            2
+        );
+
+        cuda_mock::clear_launches();
+        backend.prefill_chunks(&inputs(None)).unwrap();
+        assert_head("topk", 2);
+        assert_eq!(
+            backend
+                .drafter()
+                .unwrap()
+                .slot_ctx_len(sampled.slot_index())
+                .unwrap(),
+            4
+        );
+
+        cuda_mock::clear_launches();
+        backend
+            .decode_step(&[(greedy, 1), (sampled, 3)], &[])
+            .unwrap();
+        assert_head("topk", 2);
+        cuda_mock::clear_launches();
+        backend.decode_step(&[(greedy, 1)], &[]).unwrap();
+        assert_head("argmax", 1);
+
+        cuda_mock::clear_launches();
+        backend
+            .run_verify_subbatch(&[(greedy, 1, vec![0]), (sampled, 3, vec![0])], &[])
+            .unwrap();
+        assert_head("topk", 4);
+        cuda_mock::clear_launches();
+        backend
+            .run_verify_subbatch(&[(greedy, 1, vec![0])], &[])
+            .unwrap();
+        assert_head("argmax", 2);
+    }
+
+    #[test]
+    fn inkling2_wave4_target_only_serving_skips_intermediate_logits() {
+        cuda_mock::reset();
+        blas_mock::reset();
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let tmp = TempDir::new("wave4-target-only");
+        let backend = load_mock_backend(&ctx, &tmp.0, 1, 0, true);
+        let mut engine = Inkling2Engine::from_backend(backend, 2, 128);
+        let mut emitted = Vec::new();
+        cuda_mock::clear_launches();
+        let outcome = engine
+            .generate(&[1, 2, 3, 4, 5], 1, &[999], &mut |tokens| {
+                emitted.extend_from_slice(tokens);
+                true
+            })
+            .unwrap();
+        assert_eq!(outcome, GenerateOutcome::Finished { stop: false });
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(
+            cuda_mock::launches()
+                .iter()
+                .filter(|l| l.name == "lm_argmax_softcap_f32_merge_cuda")
+                .count(),
+            1
+        );
+
+        let mut scheduler = BatchedScheduler::new(engine.backend, 1, 2, 128, vec![999]);
+        cuda_mock::clear_launches();
+        scheduler.submit(1, vec![1, 2, 3, 4, 5], 1).unwrap();
+        let mut events = Vec::new();
+        for _ in 0..3 {
+            scheduler.step(&mut events).unwrap();
+        }
+        assert!(scheduler.is_idle());
+        assert_eq!(
+            cuda_mock::launches()
+                .iter()
+                .filter(|l| l.name == "lm_argmax_softcap_f32_merge_cuda")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn mock_cuda_prefill_decode_fork_retain_and_release() {
         cuda_mock::reset();
         blas_mock::reset();
         let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
         let tmp = TempDir::new("basic");
-        let mut backend = load_mock_backend(&ctx, &tmp.0, 4, 0);
+        let mut backend = load_mock_backend(&ctx, &tmp.0, 4, 0, false);
 
         assert_eq!(backend.slots(), 4);
         assert_eq!(backend.draft_count(), 0);
@@ -1756,7 +1948,7 @@ mod tests {
             blas_mock::reset();
             let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
             let tmp = TempDir::new(&format!("dspark-k{k}"));
-            let mut backend = load_mock_backend(&ctx, &tmp.0, 4, k);
+            let mut backend = load_mock_backend(&ctx, &tmp.0, 4, k, false);
 
             assert_eq!(backend.draft_count(), k);
             let s0 = backend.admit().unwrap();
@@ -1921,7 +2113,7 @@ mod tests {
         blas_mock::reset();
         let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
         let tmp = TempDir::new("draft-sampling");
-        let mut backend = load_mock_backend(&ctx, &tmp.0, 2, 3).with_draft_sampling(true);
+        let mut backend = load_mock_backend(&ctx, &tmp.0, 2, 3, false).with_draft_sampling(true);
 
         let slot = backend.admit().unwrap();
         let sampling = Sampling {

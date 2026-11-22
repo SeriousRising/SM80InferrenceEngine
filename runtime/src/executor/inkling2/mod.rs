@@ -110,6 +110,8 @@ pub const MAX_STEP_TOKENS_LIMIT: usize = 256;
 /// `message_gate_apply_cuda`) beats the 1-CTA/token `message_gate_fused_cuda` (`304 us`
 /// at M=1..8 x 96 calls/step = ~29 ms) across all M >= 1 on SM80.
 pub const MESSAGE_GATE_FUSED_MAX_M: usize = 0;
+const MESSAGE_GATE_TC_MAX_M: usize = 32;
+const MXFP8_FUSED_SWIGLU_MAX_M: usize = 127;
 
 const CUBLAS_WORKSPACE_BYTES: usize = 32 << 20;
 #[cfg(test)]
@@ -203,6 +205,8 @@ pub struct Inkling2ExecutorOptions {
     pub nvfp4_exact_smem: bool,
     pub fused_projections: bool,
     pub prefill_last_row_logits: bool,
+    pub greedy_argmax_fast: bool,
+    pub fast_message_gate: bool,
     pub prefill_bm5_attn: bool,
     pub fast_ops: bool,
     pub prefill_bm20_attn: bool,
@@ -241,6 +245,8 @@ impl Default for Inkling2ExecutorOptions {
             nvfp4_exact_smem: false,
             fused_projections: false,
             prefill_last_row_logits: false,
+            greedy_argmax_fast: false,
+            fast_message_gate: false,
             prefill_bm5_attn: false,
             fast_ops: false,
             prefill_bm20_attn: false,
@@ -569,11 +575,11 @@ pub struct Inkling2StepRequest {
 #[derive(Clone, Debug)]
 pub struct Inkling2StepOutput {
     pub tokens: usize,
-    /// Softcapped top-64 FP32 logits per token (`[tokens, 64]`).
+    /// Softcapped top-64 FP32 logits per token (`[tokens, 64]`). Empty in argmax-only mode.
     pub topk_logits: Vec<f32>,
-    /// Vocabulary indices matching `topk_logits` (`[tokens, 64]`).
+    /// Vocabulary indices matching `topk_logits` (`[tokens, 64]`). Empty in argmax-only mode.
     pub topk_ids: Vec<i32>,
-    /// Greedy argmax vocabulary index per token (`[tokens]`).
+    /// Greedy argmax vocabulary index per token (`[tokens]`). Unemitted prefill rows are zero.
     pub argmax: Vec<i32>,
     /// Whether `dspark_taps_device()` was populated with `[tokens, 4, 2304]` BF16 taps `[5, 23, 41, 48]`.
     pub dspark_taps_captured: bool,
@@ -935,6 +941,8 @@ struct GraphBucketKey {
     global_splits: u32,
     swa_splits: u32,
     last_row_only: bool,
+    argmax_only: bool,
+    skip_logits: bool,
     group_width: u8,
     num_groups: usize,
 }
@@ -993,6 +1001,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
         }
         let kernels = Inkling2Kernels::load(ctx, kernel_dirs)?;
+        let fused_projections_active =
+            options.fused_projections && kernels.has_fused_projection_ops();
         let forced_moe_block_size = kernels.forced_moe_block_size();
         if options.marlin_m16_moe && forced_moe_block_size == Some(8) {
             return Err(ExecutorError::Manifest(
@@ -1002,6 +1012,18 @@ impl<'ctx> Inkling2Executor<'ctx> {
         }
         let m16_capacity = options.marlin_m16_moe || forced_moe_block_size == Some(16);
         for (requested, available, flag, requirement) in [
+            (
+                options.greedy_argmax_fast,
+                kernels.has_greedy_argmax_ops(),
+                "--inkling-greedy-argmax",
+                "both Wave 4 FP32 argmax kernels in inkling_ops_cuda",
+            ),
+            (
+                options.fast_message_gate,
+                fused_projections_active && kernels.has_function("message_gate_up_apply_tc_cuda"),
+                "--inkling-fast-mgate",
+                "--inkling-fused-proj and the Wave 4 MessageGate kernel in inkling_ops_cuda",
+            ),
             (
                 options.fast_ops,
                 kernels.has_fast_ops(),
@@ -1169,9 +1191,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 Blas::new(ctx, options.cublaslt_library.as_deref())?
             }
         };
-
-        let fused_projections_active =
-            options.fused_projections && kernels.has_fused_projection_ops();
 
         let scratch = allocate_scratch(ctx, &stream, &kernels, &options, m16_capacity)?;
         let weights = load_and_preprocess_weights(
@@ -1528,7 +1547,15 @@ impl<'ctx> Inkling2Executor<'ctx> {
         &mut self,
         requests: &[Inkling2StepRequest],
     ) -> Result<Inkling2StepOutput, ExecutorError> {
-        self.step_normal(requests, false)
+        self.step_normal(requests, None, false)
+    }
+
+    /// Runs a normal step, returning only argmax when the fast path is enabled.
+    pub fn step_greedy(
+        &mut self,
+        requests: &[Inkling2StepRequest],
+    ) -> Result<Inkling2StepOutput, ExecutorError> {
+        self.step_normal(requests, None, true)
     }
 
     /// Runs prefill with one output row per input token, preserving all taps for DSpark absorb.
@@ -1537,7 +1564,23 @@ impl<'ctx> Inkling2Executor<'ctx> {
         &mut self,
         requests: &[Inkling2StepRequest],
     ) -> Result<Inkling2StepOutput, ExecutorError> {
-        self.step_normal(requests, true)
+        self.step_prefill_with_emit(requests, &vec![true; requests.len()], false)
+    }
+
+    /// Preserves one output/tap row per token. With last-row logits enabled, only
+    /// requests marked for emission populate their final logit row.
+    pub fn step_prefill_with_emit(
+        &mut self,
+        requests: &[Inkling2StepRequest],
+        emit_last: &[bool],
+        greedy_only: bool,
+    ) -> Result<Inkling2StepOutput, ExecutorError> {
+        if emit_last.len() != requests.len() {
+            return Err(ExecutorError::InvalidBatch(
+                "prefill emit mask must contain one entry per request".to_owned(),
+            ));
+        }
+        self.step_normal(requests, Some(emit_last), greedy_only)
     }
 
     /// Runs a speculative verification step (up to 8 tokens per request: 1 bonus/seed + up to 7
@@ -1546,13 +1589,35 @@ impl<'ctx> Inkling2Executor<'ctx> {
         &mut self,
         requests: &[Inkling2StepRequest],
     ) -> Result<Inkling2StepOutput, ExecutorError> {
+        self.step_verify_impl(requests, false)
+    }
+
+    /// Runs a speculative verification step with the optional argmax-only path.
+    pub fn step_verify_greedy(
+        &mut self,
+        requests: &[Inkling2StepRequest],
+    ) -> Result<Inkling2StepOutput, ExecutorError> {
+        self.step_verify_impl(requests, true)
+    }
+
+    fn step_verify_impl(
+        &mut self,
+        requests: &[Inkling2StepRequest],
+        greedy_only: bool,
+    ) -> Result<Inkling2StepOutput, ExecutorError> {
         let batch = self.validate_step(requests, true)?;
         if self.requires_legacy_swa_split(&batch) {
             return Err(ExecutorError::Manifest(
                 "rebuild inkling_attn_cuda: legacy 1024-row SWA ring cannot run multi-token step_verify past position 1024".to_owned(),
             ));
         }
-        self.run_step_impl(requests, batch, true)
+        self.run_step_impl(
+            requests,
+            batch,
+            true,
+            None,
+            greedy_only && self.options.greedy_argmax_fast,
+        )
     }
 
     /// Commits `accepted` speculative draft tokens (`0..=verify_len - 1`) per request:
@@ -1789,13 +1854,15 @@ impl<'ctx> Inkling2Executor<'ctx> {
     fn step_normal(
         &mut self,
         requests: &[Inkling2StepRequest],
-        keep_token_rows: bool,
+        emit_req_mask: Option<&[bool]>,
+        greedy_only: bool,
     ) -> Result<Inkling2StepOutput, ExecutorError> {
         let batch = self.validate_step(requests, false)?;
+        let argmax_only = greedy_only && self.options.greedy_argmax_fast;
         if self.requires_legacy_swa_split(&batch) {
-            self.step_legacy_swa(requests, &batch, keep_token_rows)
+            self.step_legacy_swa(requests, &batch, emit_req_mask, argmax_only)
         } else {
-            self.run_step_impl(requests, batch, false)
+            self.run_step_impl(requests, batch, false, emit_req_mask, argmax_only)
         }
     }
 
@@ -1803,7 +1870,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
         &mut self,
         requests: &[Inkling2StepRequest],
         batch: &ValidatedStep,
-        keep_token_rows: bool,
+        emit_req_mask: Option<&[bool]>,
+        argmax_only: bool,
     ) -> Result<Inkling2StepOutput, ExecutorError> {
         for req in requests {
             for &token in &req.token_ids {
@@ -1813,13 +1881,21 @@ impl<'ctx> Inkling2Executor<'ctx> {
 
         let b = requests.len();
         let last_row_only = self.options.prefill_last_row_logits && batch.total_tokens > b;
-        let compact = last_row_only && !keep_token_rows;
+        let compact = last_row_only && emit_req_mask.is_none();
         let tokens = if compact { b } else { batch.total_tokens };
         let capture_taps = self.scratch.dspark_taps_bf16.is_some();
         let mut output = Inkling2StepOutput {
             tokens,
-            topk_logits: vec![0.0; tokens * TOPK_CANDIDATES],
-            topk_ids: vec![0; tokens * TOPK_CANDIDATES],
+            topk_logits: if argmax_only {
+                Vec::new()
+            } else {
+                vec![0.0; tokens * TOPK_CANDIDATES]
+            },
+            topk_ids: if argmax_only {
+                Vec::new()
+            } else {
+                vec![0; tokens * TOPK_CANDIDATES]
+            },
             argmax: vec![0; tokens],
             dspark_taps_captured: capture_taps,
         };
@@ -1858,7 +1934,19 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
 
             let sub_batch = self.validate_step(&sub_reqs, false)?;
-            let sub_output = self.run_step_impl(&sub_reqs, sub_batch, false)?;
+            let sub_emit_mask: Option<Vec<_>> = emit_req_mask.map(|mask| {
+                destinations
+                    .iter()
+                    .map(|&(i, _, _, final_chunk)| final_chunk && mask[i])
+                    .collect()
+            });
+            let sub_output = self.run_step_impl(
+                &sub_reqs,
+                sub_batch,
+                false,
+                sub_emit_mask.as_deref(),
+                argmax_only,
+            )?;
             let mut source_row = 0;
             for (i, dest_row, count, final_chunk) in destinations {
                 let all_rows = (source_row, dest_row, count);
@@ -1869,11 +1957,13 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     Some(all_rows)
                 };
                 if let Some((src, dst, rows)) = logit_rows {
-                    let src_topk = src * TOPK_CANDIDATES..(src + rows) * TOPK_CANDIDATES;
-                    let dst_topk = dst * TOPK_CANDIDATES..(dst + rows) * TOPK_CANDIDATES;
-                    output.topk_logits[dst_topk.clone()]
-                        .copy_from_slice(&sub_output.topk_logits[src_topk.clone()]);
-                    output.topk_ids[dst_topk].copy_from_slice(&sub_output.topk_ids[src_topk]);
+                    if !argmax_only {
+                        let src_topk = src * TOPK_CANDIDATES..(src + rows) * TOPK_CANDIDATES;
+                        let dst_topk = dst * TOPK_CANDIDATES..(dst + rows) * TOPK_CANDIDATES;
+                        output.topk_logits[dst_topk.clone()]
+                            .copy_from_slice(&sub_output.topk_logits[src_topk.clone()]);
+                        output.topk_ids[dst_topk].copy_from_slice(&sub_output.topk_ids[src_topk]);
+                    }
                     output.argmax[dst..dst + rows]
                         .copy_from_slice(&sub_output.argmax[src..src + rows]);
                 }
@@ -1914,6 +2004,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
         requests: &[Inkling2StepRequest],
         batch: ValidatedStep,
         verify: bool,
+        emit_req_mask: Option<&[bool]>,
+        argmax_only: bool,
     ) -> Result<Inkling2StepOutput, ExecutorError> {
         let ValidatedStep {
             sequences: validated,
@@ -1923,7 +2015,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
 
         // Gather token embeddings + metadata into pinned host staging.
         let b = validated.len();
-        let prefill_last_row = self.options.prefill_last_row_logits && !verify && total_tokens > b;
+        let prefill_last_row = self.options.prefill_last_row_logits
+            && !verify
+            && (total_tokens > b || emit_req_mask.is_some_and(|mask| mask.contains(&false)));
         let group_width = match (total_tokens > b, verify) {
             (true, false) if self.options.prefill_bm20_attn => 20,
             (true, false) if self.prefill_bm5_active => PREFILL_BM5_GROUP_SIZE as u8,
@@ -1954,7 +2048,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     cursor += 1;
                 }
                 seq_starts[req_i + 1] = cursor as i32;
-                last_rows.push(cursor - 1);
+                if prefill_last_row && emit_req_mask.is_none_or(|mask| mask[req_i]) {
+                    last_rows.push(cursor - 1);
+                }
             }
 
             if use_grouped_attn {
@@ -2059,6 +2155,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             1
         };
         let prefill_last_rows = prefill_last_row.then_some(last_rows.as_slice());
+        let logit_rows = prefill_last_rows.map_or(total_tokens, <[usize]>::len);
 
         let bucket_key = GraphBucketKey {
             m: total_tokens,
@@ -2067,6 +2164,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
             global_splits,
             swa_splits,
             last_row_only: prefill_last_row,
+            argmax_only,
+            skip_logits: logit_rows == 0,
             group_width,
             num_groups,
         };
@@ -2082,7 +2181,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
             if let Some(exec) = self.graphs.get(&bucket_key) {
                 self.stream.launch_graph(exec)?;
             } else if self.can_capture_graph()? {
-                let unembed_m = if prefill_last_row { b } else { total_tokens };
                 // Every prior step synchronized `self.stream` before returning, so evicting
                 // the oldest instantiated graph before `begin_capture` reclaims graph memory
                 // upfront and never peaks above `MAX_GRAPH_BUCKETS`.
@@ -2095,7 +2193,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         }
                     }
                 }
-                self.preplan_blas_for_step(total_tokens, unembed_m)?;
+                self.preplan_blas_for_step(total_tokens, logit_rows)?;
                 self.stream.begin_capture(CaptureMode::ThreadLocal)?;
                 let capture_result = self.enqueue_forward_48_visits(bucket_key, prefill_last_rows);
                 let graph = match self.stream.end_capture() {
@@ -2118,54 +2216,49 @@ impl<'ctx> Inkling2Executor<'ctx> {
             self.enqueue_forward_48_visits(bucket_key, prefill_last_rows)?;
         }
 
-        // Download top-64 logits, ids, and argmax in one synchronized fence.
-        let logit_rows = if prefill_last_row { b } else { total_tokens };
-        self.stream.copy_to_host_range_len_async(
-            &self.scratch.topk_out_logits,
-            0,
-            &self.scratch.topk_logits_host,
-            logit_rows * TOPK_CANDIDATES,
-        )?;
-        self.stream.copy_to_host_range_len_async(
-            &self.scratch.topk_out_ids,
-            0,
-            &self.scratch.topk_ids_host,
-            logit_rows * TOPK_CANDIDATES,
-        )?;
-        self.stream.copy_to_host_range_len_async(
-            &self.scratch.argmax_out,
-            0,
-            &self.scratch.argmax_host,
-            logit_rows,
-        )?;
+        // Fence even without logits so tap reads and pinned staging reuse stay ordered.
+        if logit_rows != 0 {
+            if !argmax_only {
+                self.stream.copy_to_host_range_len_async(
+                    &self.scratch.topk_out_logits,
+                    0,
+                    &self.scratch.topk_logits_host,
+                    logit_rows * TOPK_CANDIDATES,
+                )?;
+                self.stream.copy_to_host_range_len_async(
+                    &self.scratch.topk_out_ids,
+                    0,
+                    &self.scratch.topk_ids_host,
+                    logit_rows * TOPK_CANDIDATES,
+                )?;
+            }
+            self.stream.copy_to_host_range_len_async(
+                &self.scratch.argmax_out,
+                0,
+                &self.scratch.argmax_host,
+                logit_rows,
+            )?;
+        }
         self.stream.record_event()?.synchronize()?;
 
-        let (topk_logits, topk_ids, argmax) = if prefill_last_row {
-            let mut out_logits = vec![0.0_f32; total_tokens * TOPK_CANDIDATES];
-            let mut out_ids = vec![0_i32; total_tokens * TOPK_CANDIDATES];
-            let mut out_argmax = vec![0_i32; total_tokens];
-            let src_logits = self.scratch.topk_logits_host.as_slice()?;
-            let src_ids = self.scratch.topk_ids_host.as_slice()?;
-            let src_argmax = self.scratch.argmax_host.as_slice()?;
-            for (req_i, &last_row) in last_rows.iter().enumerate() {
-                out_logits[last_row * TOPK_CANDIDATES..(last_row + 1) * TOPK_CANDIDATES]
-                    .copy_from_slice(
-                        &src_logits[req_i * TOPK_CANDIDATES..(req_i + 1) * TOPK_CANDIDATES],
-                    );
-                out_ids[last_row * TOPK_CANDIDATES..(last_row + 1) * TOPK_CANDIDATES]
-                    .copy_from_slice(
-                        &src_ids[req_i * TOPK_CANDIDATES..(req_i + 1) * TOPK_CANDIDATES],
-                    );
-                out_argmax[last_row] = src_argmax[req_i];
+        let src_argmax = &self.scratch.argmax_host.as_slice()?[..logit_rows];
+        let candidate_count = if argmax_only { 0 } else { TOPK_CANDIDATES };
+        let src_logits = &self.scratch.topk_logits_host.as_slice()?[..logit_rows * candidate_count];
+        let src_ids = &self.scratch.topk_ids_host.as_slice()?[..logit_rows * candidate_count];
+        let (topk_logits, topk_ids, argmax) = if let Some(rows) = prefill_last_rows {
+            let mut out_logits = vec![0.0; total_tokens * candidate_count];
+            let mut out_ids = vec![0; total_tokens * candidate_count];
+            let mut out_argmax = vec![0; total_tokens];
+            for (src, &dst) in rows.iter().enumerate() {
+                let src_topk = src * candidate_count..(src + 1) * candidate_count;
+                let dst_topk = dst * candidate_count..(dst + 1) * candidate_count;
+                out_logits[dst_topk.clone()].copy_from_slice(&src_logits[src_topk.clone()]);
+                out_ids[dst_topk].copy_from_slice(&src_ids[src_topk]);
+                out_argmax[dst] = src_argmax[src];
             }
             (out_logits, out_ids, out_argmax)
         } else {
-            (
-                self.scratch.topk_logits_host.as_slice()?[..total_tokens * TOPK_CANDIDATES]
-                    .to_vec(),
-                self.scratch.topk_ids_host.as_slice()?[..total_tokens * TOPK_CANDIDATES].to_vec(),
-                self.scratch.argmax_host.as_slice()?[..total_tokens].to_vec(),
-            )
+            (src_logits.to_vec(), src_ids.to_vec(), src_argmax.to_vec())
         };
 
         // Update slot positions / pending verify state after successful completion.
@@ -2228,12 +2321,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     GATE_RANK as u32,
                     (2 * HIDDEN_SIZE) as u32,
                 )?;
-                self.blas.preplan_bf16_to_f32(
-                    CUBLAS_WORKSPACE_BYTES,
-                    m32,
-                    (2 * HIDDEN_SIZE) as u32,
-                    GATE_RANK as u32,
-                )?;
+                if !self.options.fast_message_gate || m > MESSAGE_GATE_TC_MAX_M {
+                    self.blas.preplan_bf16_to_f32(
+                        CUBLAS_WORKSPACE_BYTES,
+                        m32,
+                        (2 * HIDDEN_SIZE) as u32,
+                        GATE_RANK as u32,
+                    )?;
+                }
             }
         } else {
             for (n, k) in [
@@ -2262,12 +2357,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 )?;
             }
         }
-        self.blas.preplan_bf16_to_f32(
-            CUBLAS_WORKSPACE_BYTES,
-            unembed_m as u32,
-            VOCAB_SIZE as u32,
-            HIDDEN_SIZE as u32,
-        )?;
+        if unembed_m != 0 {
+            self.blas.preplan_bf16_to_f32(
+                CUBLAS_WORKSPACE_BYTES,
+                unembed_m as u32,
+                VOCAB_SIZE as u32,
+                HIDDEN_SIZE as u32,
+            )?;
+        }
         Ok(())
     }
 
@@ -3318,11 +3415,15 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
 
             // Marlin Stage 1 (`w13`: [M, 2304] -> [M * 8, 2304] interleaved [g0, u0, ...]).
+            let fuse_swiglu = self.options.moe_fused_swiglu
+                && (m <= MXFP8_FUSED_SWIGLU_MAX_M
+                    || matches!(&layer.experts, LayerExperts::Nvfp4 { .. }));
             self.launch_marlin_moe(
                 &layer.experts,
                 true,
+                fuse_swiglu,
                 &self.scratch.mlp_in_bf16,
-                if self.options.moe_fused_swiglu {
+                if fuse_swiglu {
                     &self.scratch.moe_act_bf16
                 } else {
                     &self.scratch.moe_gate_up_bf16
@@ -3336,7 +3437,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             )?;
 
             let pairs_u32 = (m * TOP_K) as u32;
-            if !self.options.moe_fused_swiglu {
+            if !fuse_swiglu {
                 self.stream.launch(
                     self.kernels.function("softcapped_swiglu_interleaved_cuda"),
                     self.kernels.config(
@@ -3360,6 +3461,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             // applies FP32 `topk_weights` once during rank-0..7 reduction).
             self.launch_marlin_moe(
                 &layer.experts,
+                false,
                 false,
                 &self.scratch.moe_act_bf16,
                 &self.scratch.moe_partial_bf16,
@@ -3456,6 +3558,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
 
         // 10. Final AttentionResidual(output_query) + RMSNorm(norm.weight) + DSpark tap 48.
         debug_assert_eq!(num_blocks, MAX_ATTN_RES_BLOCKS);
+        if bucket.skip_logits && self.scratch.dspark_taps_bf16.is_none() {
+            return Ok(());
+        }
         if self.options.fast_ops {
             self.enqueue_residual_norm(
                 m,
@@ -3509,9 +3614,12 @@ impl<'ctx> Inkling2Executor<'ctx> {
             )?;
         }
 
-        // 11. Unembed (BF16 x BF16 -> FP32 [unembed_m, 201024]) + softcapped Split-V top-64 + argmax.
-        //     When `prefill_last_rows` is Some, gather only the `b` sequence-final rows into
-        //     `o_proj_bf16` (dead after step 6, 0 B extra VRAM) and run unembed/topk on `b` rows.
+        if bucket.skip_logits {
+            return Ok(());
+        }
+
+        // 11. Gather emitting prefill rows into the now-unused projection scratch before the
+        // vocabulary GEMM and softcapped selection.
         let (unembed_in, unembed_m_u32) = if let Some(last_rows) = prefill_last_rows {
             for (req_i, &last_row) in last_rows.iter().enumerate() {
                 self.stream.copy_device_range(
@@ -3536,13 +3644,15 @@ impl<'ctx> Inkling2Executor<'ctx> {
             VOCAB_SIZE as u32,
             HIDDEN_SIZE as u32,
         )?;
+        let split = if bucket.argmax_only {
+            "lm_argmax_softcap_f32_split_cuda"
+        } else {
+            "lm_topk_softcap_f32_split_cuda"
+        };
         self.stream.launch(
-            self.kernels.function("lm_topk_softcap_f32_split_cuda"),
-            self.kernels.config(
-                "lm_topk_softcap_f32_split_cuda",
-                [TOPK_SPLITS as u32, unembed_m_u32, 1],
-                0,
-            ),
+            self.kernels.function(split),
+            self.kernels
+                .config(split, [TOPK_SPLITS as u32, unembed_m_u32, 1], 0),
             &[
                 self.scratch.logits_f32.as_arg(),
                 self.scratch.topk_part_keys.as_arg(),
@@ -3552,6 +3662,23 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 FINAL_LOGIT_SOFTCAP.into(),
             ],
         )?;
+        if bucket.argmax_only {
+            let merge = "lm_argmax_softcap_f32_merge_cuda";
+            self.stream.launch(
+                self.kernels.function(merge),
+                self.kernels.config(merge, [unembed_m_u32, 1, 1], 0),
+                &[
+                    self.scratch.topk_part_keys.as_arg(),
+                    self.scratch.topk_part_nan.as_arg(),
+                    self.scratch.argmax_out.as_arg(),
+                    self.scratch.dummy_i32.as_arg(),
+                    (TOPK_SPLITS as i32).into(),
+                    (UNPADDED_VOCAB_SIZE as i32).into(),
+                    0_i32.into(),
+                ],
+            )?;
+            return Ok(());
+        }
         self.stream.launch(
             self.kernels.function("lm_topk_softcap_f32_merge_cuda"),
             self.kernels
@@ -3927,6 +4054,28 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     GATE_RANK,
                     2 * HIDDEN_SIZE,
                 )?;
+                if self.options.fast_message_gate && m <= MESSAGE_GATE_TC_MAX_M {
+                    let kernel = "message_gate_up_apply_tc_cuda";
+                    self.stream.launch(
+                        self.kernels.function(kernel),
+                        self.kernels.config(
+                            kernel,
+                            [(HIDDEN_SIZE as u32).div_ceil(32), m_u32.div_ceil(16), 1],
+                            0,
+                        ),
+                        &[
+                            hidden_arg,
+                            message_arg,
+                            self.scratch.mg_gate_bf16.as_arg(),
+                            forget_gain.as_arg(),
+                            out_arg,
+                            m_i32.into(),
+                            h_i32.into(),
+                            (GATE_RANK as i32).into(),
+                        ],
+                    )?;
+                    return Ok(());
+                }
                 // Reuse `logits_f32` (`[M, 201024]` FP32, dead until step 11, 0 B extra VRAM)
                 // as the packed `[M, 2*H]` FP32 `[forget, gain]` pre-activation buffer.
                 self.blas.gemm_bf16_to_f32(
@@ -3987,6 +4136,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         &self,
         experts: &LayerExperts<'ctx>,
         is_w13: bool,
+        fuse_swiglu: bool,
         input: &DeviceBuffer<'ctx, u16>,
         output: &DeviceBuffer<'ctx, u16>,
         prob_m: u32,
@@ -3997,7 +4147,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
         moe_block_size: u32,
     ) -> Result<(), ExecutorError> {
         let e128_select = self.options.marlin_e128_select || moe_block_size == 16;
-        let fuse_swiglu = is_w13 && self.options.moe_fused_swiglu;
         let (selected, weight_arg, scales_arg, global_arg) = match experts {
             LayerExperts::Nvfp4 {
                 w13_weight,
@@ -6174,6 +6323,8 @@ fn run_startup_cublaslt_autotune<'ctx>(
                         GATE_RANK as u32,
                     )?;
                 }
+                MessageGateUpWeights::Fused { .. }
+                    if options.fast_message_gate && (m as usize) <= MESSAGE_GATE_TC_MAX_M => {}
                 MessageGateUpWeights::Fused { forget_gain } => {
                     blas.autotune_shape_f32(
                         stream,

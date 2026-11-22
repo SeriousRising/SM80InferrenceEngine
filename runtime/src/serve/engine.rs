@@ -120,6 +120,8 @@ pub struct EngineConfig {
     /// controller `[forget; gain]`, and `static_sconv4` residual epilogues with `0 B` extra
     /// weight/scratch VRAM (default off).
     pub inkling_fused_proj: bool,
+    pub inkling_greedy_argmax: bool,
+    pub inkling_fast_mgate: bool,
     pub inkling_fast_ops: bool,
     pub inkling_prefill_bm20: bool,
     pub inkling_verify_bm5: bool,
@@ -189,6 +191,8 @@ impl Default for EngineConfig {
             inkling_full_graphs: false,
             inkling_marlin_l1: false,
             inkling_fused_proj: false,
+            inkling_greedy_argmax: false,
+            inkling_fast_mgate: false,
             inkling_fast_ops: false,
             inkling_prefill_bm20: false,
             inkling_verify_bm5: false,
@@ -214,6 +218,8 @@ pub const ENGINE_USAGE: &str = "\
  --inkling-moe-kernels DIR --inkling-attn-kernels DIR --inkling-ops-kernels DIR  Inkling-2 SM80 CUDA kernel packs (default to siblings under --kernels)\n\
  --inkling-full-graphs        opt-in Inkling-2 CUDA graph buckets 1..=64 with 64-entry FIFO eviction (requires --cuda-graph; default off)\n\
  --inkling-marlin-l1          opt-in exact ~29 KB shared-memory request on stock NVFP4 Marlin MoE to reclaim SM80 L1 cache (default off)\n\
+ --inkling-greedy-argmax      opt-in Inkling-2 greedy argmax kernels (default off)\n\
+ --inkling-fast-mgate        opt-in Inkling-2 Tensor Core MessageGate, requires --inkling-fused-proj (default off)\n\
  --inkling-fused-proj         opt-in zero-VRAM fused Inkling-2 attention/MessageGate projections & static_sconv4 epilogues (default off)\n\
  --inkling-fast-ops          Use Wave 2 residual and convolution kernels (default off)\n\
  --inkling-prefill-bm20      Use 20-query attention tiles for prefill (default off)\n\
@@ -307,6 +313,8 @@ impl EngineConfig {
             "--inkling-full-graphs" => self.inkling_full_graphs = true,
             "--inkling-marlin-l1" => self.inkling_marlin_l1 = true,
             "--inkling-fused-proj" => self.inkling_fused_proj = true,
+            "--inkling-greedy-argmax" => self.inkling_greedy_argmax = true,
+            "--inkling-fast-mgate" => self.inkling_fast_mgate = true,
             "--inkling-fast-ops" => self.inkling_fast_ops = true,
             "--inkling-prefill-bm20" => self.inkling_prefill_bm20 = true,
             "--inkling-verify-bm5" => self.inkling_verify_bm5 = true,
@@ -738,9 +746,14 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
+        if self.inkling_fast_mgate && !self.inkling_fused_proj {
+            return Err("--inkling-fast-mgate requires --inkling-fused-proj".to_owned());
+        }
         let has_inkling_opt_flag = self.inkling_full_graphs
             || self.inkling_marlin_l1
             || self.inkling_fused_proj
+            || self.inkling_greedy_argmax
+            || self.inkling_fast_mgate
             || self.inkling_fast_ops
             || self.inkling_prefill_bm20
             || self.inkling_verify_bm5
@@ -2142,6 +2155,15 @@ pub trait BatchBackend {
     ) -> Result<(), ApiError>;
     /// Steps one prefill chunk and returns the token after its last row.
     fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError>;
+    /// Steps one target-only chunk when the next prompt token is known.
+    fn prefill_chunk_with_next(
+        &mut self,
+        slot: Self::Slot,
+        token_ids: &[i64],
+        _next_first: Option<i64>,
+    ) -> Result<i32, ApiError> {
+        self.prefill_chunk(slot, token_ids)
+    }
     /// Steps every `(slot, token)` pair as one batch; next tokens in order.
     ///
     /// `forced`, here and in the MTP rounds, is empty or holds one entry
@@ -5280,18 +5302,20 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             };
             let held = self.in_group(id);
             let chunk: Vec<i64> = self.requests[index].prompt[start..end].to_vec();
+            let request = &self.requests[index];
+            let is_last = end == request.prompt.len();
+            let next_first = (!is_last).then(|| request.prompt[end]);
             let (next, drafts) = if self.backend.draft_count() > 0 {
-                // The drafter absorbs every chunk; the last one also
-                // drafts the first round unless the first token already
-                // ends the request (cap 1), as in the serial engine.
-                let request = &self.requests[index];
-                let is_last = end == request.prompt.len();
-                let next_first = (!is_last).then(|| request.prompt[end]);
+                // The last chunk drafts the first round if there is room beyond the first token.
                 let want_drafts = is_last && request.max_tokens > 1;
                 self.backend
                     .prefill_chunk_mtp(slot, &chunk, next_first, want_drafts)?
             } else {
-                (self.backend.prefill_chunk(slot, &chunk)?, Vec::new())
+                (
+                    self.backend
+                        .prefill_chunk_with_next(slot, &chunk, next_first)?,
+                    Vec::new(),
+                )
             };
             let request = &mut self.requests[index];
             request.advance_prefill(end)?;

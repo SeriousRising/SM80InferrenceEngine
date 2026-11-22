@@ -862,6 +862,43 @@ mod tests {
     }
 
     #[test]
+    fn inkling_wave4_flags_are_opt_in_and_validate_model_and_fused_projection() {
+        let parse = |flags: &[&str]| {
+            let mut args = vec!["--kernels".to_owned(), "kernels_root".to_owned()];
+            args.extend(flags.iter().map(|s| (*s).to_owned()));
+            arguments_from(args.into_iter())
+        };
+        let inkling2 = ["--package", "inkling2_target.qep"];
+        let baseline = parse(&inkling2).unwrap().unwrap().engine;
+        assert!(!baseline.inkling_greedy_argmax);
+        assert!(!baseline.inkling_fast_mgate);
+        let argmax = ["--inkling-greedy-argmax"];
+        let gate = ["--inkling-fast-mgate", "--inkling-fused-proj"];
+        let enabled = parse(&[&inkling2[..], &argmax, &gate].concat())
+            .unwrap()
+            .unwrap()
+            .engine;
+        assert!(enabled.inkling_greedy_argmax);
+        assert!(enabled.inkling_fast_mgate);
+        let error = parse(&[&inkling2[..], &gate[..1]].concat()).err().unwrap();
+        assert!(
+            error.contains("--inkling-fast-mgate requires --inkling-fused-proj"),
+            "{error}"
+        );
+
+        let qwen = [
+            "--rank0-package",
+            "rank0.qep",
+            "--rank1-package",
+            "rank1.qep",
+        ];
+        for flags in [&argmax[..], &gate[..]] {
+            let error = parse(&[&qwen[..], flags].concat()).err().unwrap();
+            assert!(error.contains("require an Inkling-2 package"), "{error}");
+        }
+    }
+
+    #[test]
     fn inkling_wave3_flags_are_opt_in_and_reject_qwen_and_forced_swiglu() {
         let parse = |flags: &[&str]| {
             let mut args: Vec<_> = flags.iter().map(|s| (*s).to_owned()).collect();

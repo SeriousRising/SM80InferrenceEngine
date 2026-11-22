@@ -1,5 +1,11 @@
 # Next steps
 
+## November 22 Inkling-2-Mini Wave 4
+
+| Unit | Scope and evidence | State | Implementation and review |
+|---|---|---|---|
+| **IK18** | Integrated the reviewed IK17 and IK19 CUDA packs. Added opt-in greedy argmax for the target and DSpark, Tensor Core MessageGate through 32 rows, intermediate-chunk logit skipping with DSpark tap retention, and the router and MXFP8 dispatch calibrations. Formatting passed. Rust passed 877 tests with 21 ignored. Python passed 326 tests with 41 skipped. | Verified locally | Codex GPT-6.2 Sol high, 0 independent review rounds |
+
 ## November 22 Inkling-2-Mini Wave-2 (`IK12`) & Wave-3 (`IK13`–`IK16`) Live SM80 Qualification Complete (`main` `744c22d`; VM131 `:18420` Restored)
 
 Experiment workspace: `.local/hillclimb-inkling2/` (`THEORY.md`, `PLAN.md`, `best-config.json`, `results/ledger-vm131.jsonl` across 39 interleaved `DP=2` runs, `results/wave2-vm131/`, and `results/wave3-vm131/`). Committed VM131 `2×` CMP 170HX (`74` SMs, `175 W`) receipt: [`baselines/2026-11-22-inkling2-wave2-wave3-vm131.json`](baselines/2026-11-22-inkling2-wave2-wave3-vm131.json) (kept distinct from Colab A100 `108`-SM `400 W` receipt [`baselines/2026-11-21-inkling2-wave2-a100.json`](baselines/2026-11-21-inkling2-wave2-a100.json) per [`docs/colab-a100-dev.md`](docs/colab-a100-dev.md)). Zero Colab sessions are active (`0.00 CU/hr`), and VM131 production `:18420` (`sm80-serve-all21`, `pid 3738679`, `qwen3.8-flash-next`, `60,436 / 60,064 MiB`) is restored and verified healthy.

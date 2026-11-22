@@ -106,6 +106,8 @@ const K_MARKOV_RNN_STEP: &str = "dspark_markov_rnn_step_cuda";
 const K_ADD_BIAS_SOFTCAP: &str = "dspark_add_bias_softcap_bf16_cuda";
 const K_TOPK_BF16_SPLIT: &str = "lm_topk_softcap_bf16_split_cuda";
 const K_TOPK_BF16_MERGE: &str = "lm_topk_softcap_bf16_merge_cuda";
+const K_ARGMAX_BF16_SPLIT: &str = "dspark_add_bias_softcap_argmax_bf16_split_cuda";
+const K_ARGMAX_BF16_MERGE: &str = "lm_argmax_softcap_bf16_merge_cuda";
 
 type KernelAbiSpec = (&'static str, u32, &'static [(&'static str, &'static str)]);
 
@@ -985,6 +987,7 @@ pub struct DSparkKernelDirs {
 #[derive(Clone, Debug)]
 pub struct DSparkOptions {
     pub fast_draft: bool,
+    pub greedy_argmax_fast: bool,
     /// Maximum concurrent slots (`1..=32`, default `16`).
     pub max_slots: usize,
     /// Maximum committed context length per slot for the Global layer (`L1`, default `8192`).
@@ -1025,6 +1028,7 @@ impl Default for DSparkOptions {
     fn default() -> Self {
         Self {
             fast_draft: false,
+            greedy_argmax_fast: false,
             max_slots: DSPARK_DEFAULT_MAX_SLOTS,
             max_context: DSPARK_DEFAULT_MAX_CONTEXT,
             max_batch: DSPARK_DEFAULT_MAX_BATCH,
@@ -1379,8 +1383,8 @@ pub struct DSparkDraftResult {
     pub tokens: Vec<i32>,
     /// Per-step proposal distributions when `--draft-sampling` is active (empty when greedy).
     pub proposals: Vec<Proposal>,
-    /// Per-step confidence probabilities (`top1_softmax_prob` in greedy mode, `q(drawn)` in
-    /// sampled mode) for `--adaptive-mtp`.
+    /// Per-step probabilities for `--adaptive-mtp`: greedy top-1 confidence or sampled
+    /// `q(drawn)`. Argmax-only steps use 1.0 because adaptive stopping is disabled.
     pub step_probs: Vec<f32>,
 }
 
@@ -1534,6 +1538,7 @@ struct DSparkFastKernels<'ctx> {
 }
 
 struct DSparkKernels<'ctx> {
+    greedy_argmax: Option<(LoadedKernel<'ctx>, LoadedKernel<'ctx>)>,
     fast: Option<DSparkFastKernels<'ctx>>,
     ctx_kv_rope_cache: LoadedKernel<'ctx>,
     bidir_block_attn: LoadedKernel<'ctx>,
@@ -1551,7 +1556,7 @@ impl<'ctx> DSparkKernels<'ctx> {
     fn load(
         ctx: &'ctx Context,
         dirs: &DSparkKernelDirs,
-        fast_draft: bool,
+        options: &DSparkOptions,
     ) -> Result<Self, ExecutorError> {
         let mut attn = load_required_kernels(
             ctx,
@@ -1560,24 +1565,32 @@ impl<'ctx> DSparkKernels<'ctx> {
             ATTN_KERNEL_SPECS,
             &[],
         )?;
-        let extra = if fast_draft {
-            &[K_UNPACK_KV, K_PACK_RNN_IN, K_MARKOV_RNN_STEP_AUG][..]
-        } else {
-            &[]
-        };
+        let mut extra = Vec::new();
+        if options.fast_draft {
+            extra.extend([K_UNPACK_KV, K_PACK_RNN_IN, K_MARKOV_RNN_STEP_AUG]);
+        }
+        if options.greedy_argmax_fast {
+            extra.extend([K_ARGMAX_BF16_SPLIT, K_ARGMAX_BF16_MERGE]);
+        }
         let mut ops = load_required_kernels(
             ctx,
             &dirs.ops_dir,
             "inkling_ops_cuda",
             OPS_KERNEL_SPECS,
-            extra,
+            &extra,
         )?;
-        let fast = fast_draft.then(|| DSparkFastKernels {
+        let fast = options.fast_draft.then(|| DSparkFastKernels {
             unpack: ops.remove(K_UNPACK_KV).expect("validated"),
             pack_rnn_in: ops.remove(K_PACK_RNN_IN).expect("validated"),
             markov_rnn_step_aug: ops.remove(K_MARKOV_RNN_STEP_AUG).expect("validated"),
         });
         Ok(Self {
+            greedy_argmax: options.greedy_argmax_fast.then(|| {
+                (
+                    ops.remove(K_ARGMAX_BF16_SPLIT).expect("validated"),
+                    ops.remove(K_ARGMAX_BF16_MERGE).expect("validated"),
+                )
+            }),
             fast,
             ctx_kv_rope_cache: attn.remove(K_CTX_KV_ROPE_CACHE).expect("validated"),
             bidir_block_attn: attn.remove(K_BIDIR_BLOCK_ATTN).expect("validated"),
@@ -1598,7 +1611,7 @@ fn load_required_kernels<'ctx>(
     directory: &Path,
     pack_label: &str,
     required: &[(&str, u32, &[(&str, &str)])],
-    fast_ops: &[&str],
+    optional_required: &[&str],
 ) -> Result<HashMap<String, LoadedKernel<'ctx>>, ExecutorError> {
     let manifest_path = directory.join("manifest.json");
     let text = std::fs::read_to_string(&manifest_path).map_err(|source| ExecutorError::Io {
@@ -1653,11 +1666,13 @@ fn load_required_kernels<'ctx>(
         validated.push(spec);
     }
 
-    for &name in fast_ops {
+    for &name in optional_required {
         let spec = by_name.get(name).ok_or_else(|| {
-            ExecutorError::Manifest(format!(
-                "--dspark-fast-draft requires {name} in {pack_label}"
-            ))
+            let flag = match name {
+                K_ARGMAX_BF16_SPLIT | K_ARGMAX_BF16_MERGE => "--inkling-greedy-argmax",
+                _ => "--dspark-fast-draft",
+            };
+            ExecutorError::Manifest(format!("{flag} requires {name} in {pack_label}"))
         })?;
         validate_inkling_ops_spec(spec)?;
         validated.push(spec);
@@ -1942,6 +1957,7 @@ struct DSparkGraphKey {
     batch: usize,
     draft_count: usize,
     device_rnn: bool,
+    argmax_only: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2029,7 +2045,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
         options.validate(&dims)?;
 
         // Validate only the baseline kernels and any requested fast-draft kernels.
-        let kernels = DSparkKernels::load(ctx, kernel_dirs, options.fast_draft)?;
+        let kernels = DSparkKernels::load(ctx, kernel_dirs, &options)?;
 
         // 3. Create CUDA stream & cuBLASLt handle.
         let stream = ctx.stream()?;
@@ -2923,12 +2939,13 @@ impl<'ctx> DSparkDrafter<'ctx> {
             )));
         }
 
-        let device_rnn = self.options.fast_draft
+        let greedy_fixed_count = adaptive.is_none()
             && requests
                 .iter()
-                .all(|r| r.sampling.is_none_or(|s| s.is_greedy()))
-            && adaptive.is_none()
-            && self.options.draft_vocab.is_none();
+                .all(|r| r.sampling.is_none_or(|s| s.is_greedy()));
+        let device_rnn =
+            self.options.fast_draft && greedy_fixed_count && self.options.draft_vocab.is_none();
+        let argmax_only = self.options.greedy_argmax_fast && greedy_fixed_count;
         if device_rnn {
             let fast = self.scratch.fast.as_mut().expect("fast draft scratch");
             for (dest, req) in fast
@@ -3001,6 +3018,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
                 batch,
                 draft_count,
                 device_rnn,
+                argmax_only,
             };
             if let Some(pos) = self.draft_graphs.iter().position(|(k, _)| *k == key) {
                 let last = self.draft_graphs.len() - 1;
@@ -3020,6 +3038,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
                         draft_count,
                         &self.scratch.anchor_taps,
                         device_rnn,
+                        argmax_only,
                     );
                     let graph = match self.stream.end_capture() {
                         Ok(graph) => graph,
@@ -3037,15 +3056,21 @@ impl<'ctx> DSparkDrafter<'ctx> {
                     }
                     self.draft_graphs.push((key, exec));
                 } else {
-                    self.enqueue_draft(batch, draft_count, &self.scratch.anchor_taps, device_rnn)?;
+                    self.enqueue_draft(
+                        batch,
+                        draft_count,
+                        &self.scratch.anchor_taps,
+                        device_rnn,
+                        argmax_only,
+                    )?;
                 }
             }
         } else {
-            self.enqueue_draft(batch, draft_count, taps_buf, device_rnn)?;
+            self.enqueue_draft(batch, draft_count, taps_buf, device_rnn, argmax_only)?;
         }
 
         if device_rnn {
-            return self.download_device_drafts(batch, draft_count);
+            return self.download_device_drafts(batch, draft_count, argmax_only);
         }
 
         // 5. MarkovHead recurrence for sampling, adaptive stopping, or pruned vocab.
@@ -3148,31 +3173,31 @@ impl<'ctx> DSparkDrafter<'ctx> {
                 rank,
                 batch,
             )?;
-            self.enqueue_draft_topk(
-                batch,
-                step,
-                self.scratch.topk_logits.as_arg(),
-                self.scratch.topk_argmax.as_arg(),
-            )?;
+            let argmax = self.scratch.topk_argmax.as_arg();
+            if argmax_only {
+                self.enqueue_draft_argmax(batch, step, argmax)?;
+            } else {
+                self.enqueue_draft_topk(batch, step, self.scratch.topk_logits.as_arg(), argmax)?;
+                self.stream.copy_to_host_range_len_async(
+                    &self.scratch.topk_logits,
+                    0,
+                    &self.pinned.topk_logits,
+                    batch * TOP_K_MAX,
+                )?;
+                self.stream.copy_to_host_range_len_async(
+                    &self.scratch.topk_ids,
+                    0,
+                    &self.pinned.topk_ids,
+                    batch * TOP_K_MAX,
+                )?;
+            }
 
-            // Download argmax + top-64 candidates and synchronize this RNN step.
+            // Fence the downloads before feeding the chosen token into the next RNN step.
             self.stream.copy_to_host_range_len_async(
                 &self.scratch.topk_argmax,
                 0,
                 &self.pinned.argmax,
                 batch,
-            )?;
-            self.stream.copy_to_host_range_len_async(
-                &self.scratch.topk_logits,
-                0,
-                &self.pinned.topk_logits,
-                batch * TOP_K_MAX,
-            )?;
-            self.stream.copy_to_host_range_len_async(
-                &self.scratch.topk_ids,
-                0,
-                &self.pinned.topk_ids,
-                batch * TOP_K_MAX,
             )?;
             self.stream.record_event()?.synchronize()?;
             self.pending_absorb = None;
@@ -3182,37 +3207,41 @@ impl<'ctx> DSparkDrafter<'ctx> {
             let raw_ids_slice = &self.pinned.topk_ids.as_slice()?[..batch * TOP_K_MAX];
 
             for (b, req) in requests.iter().enumerate() {
-                let row_logits = &logits_slice[b * TOP_K_MAX..(b + 1) * TOP_K_MAX];
-                let row_raw_ids = &raw_ids_slice[b * TOP_K_MAX..(b + 1) * TOP_K_MAX];
-                let mapped_ids: Vec<i32> = match &self.options.draft_vocab {
-                    Some(vocab) => row_raw_ids
-                        .iter()
-                        .map(|&row| {
-                            vocab
-                                .ids()
-                                .get(row as usize)
-                                .copied()
-                                .unwrap_or(vocab.ids()[0])
-                        })
-                        .collect(),
-                    None => row_raw_ids.to_vec(),
-                };
+                let (next_tok, step_prob) = if argmax_only {
+                    (argmax_slice[b], 1.0)
+                } else {
+                    let row_logits = &logits_slice[b * TOP_K_MAX..(b + 1) * TOP_K_MAX];
+                    let row_raw_ids = &raw_ids_slice[b * TOP_K_MAX..(b + 1) * TOP_K_MAX];
+                    let mapped_ids: Vec<i32> = match &self.options.draft_vocab {
+                        Some(vocab) => row_raw_ids
+                            .iter()
+                            .map(|&row| {
+                                vocab
+                                    .ids()
+                                    .get(row as usize)
+                                    .copied()
+                                    .unwrap_or(vocab.ids()[0])
+                            })
+                            .collect(),
+                        None => row_raw_ids.to_vec(),
+                    };
 
-                let (next_tok, step_prob) = match req.sampling.filter(|s| !s.is_greedy()) {
-                    Some(sampling) => {
-                        let pos = req.first_draft_position + step as u64;
-                        if let Some(proposal) =
-                            sample::draft(row_logits, &mapped_ids, &sampling, pos)
-                        {
-                            let tok = proposal.token;
-                            let prob = proposal.drawn_prob();
-                            results[b].proposals.push(proposal);
-                            (tok, prob)
-                        } else {
-                            (argmax_slice[b], sample::top1_softmax_prob(row_logits))
+                    match req.sampling.filter(|s| !s.is_greedy()) {
+                        Some(sampling) => {
+                            let pos = req.first_draft_position + step as u64;
+                            if let Some(proposal) =
+                                sample::draft(row_logits, &mapped_ids, &sampling, pos)
+                            {
+                                let tok = proposal.token;
+                                let prob = proposal.drawn_prob();
+                                results[b].proposals.push(proposal);
+                                (tok, prob)
+                            } else {
+                                (argmax_slice[b], sample::top1_softmax_prob(row_logits))
+                            }
                         }
+                        None => (argmax_slice[b], sample::top1_softmax_prob(row_logits)),
                     }
-                    None => (argmax_slice[b], sample::top1_softmax_prob(row_logits)),
                 };
 
                 if next_tok < 0 || (next_tok as usize) >= self.dims.unpadded_vocab_size {
@@ -3248,15 +3277,21 @@ impl<'ctx> DSparkDrafter<'ctx> {
         draft_count: usize,
         taps: &DeviceBuffer<'ctx, u16>,
         device_rnn: bool,
+        argmax_only: bool,
     ) -> Result<(), ExecutorError> {
         self.enqueue_draft_backbone(batch, draft_count, taps)?;
         if device_rnn {
-            self.enqueue_device_rnn(batch, draft_count)?;
+            self.enqueue_device_rnn(batch, draft_count, argmax_only)?;
         }
         Ok(())
     }
 
-    fn enqueue_device_rnn(&self, batch: usize, draft_count: usize) -> Result<(), ExecutorError> {
+    fn enqueue_device_rnn(
+        &self,
+        batch: usize,
+        draft_count: usize,
+        argmax_only: bool,
+    ) -> Result<(), ExecutorError> {
         let fast = self.scratch.fast.as_ref().expect("fast draft scratch");
         let kernels = self.kernels.fast.as_ref().expect("fast draft kernels");
         let w1 = self
@@ -3322,14 +3357,77 @@ impl<'ctx> DSparkDrafter<'ctx> {
                     (rank_aug as i32).into(),
                 ],
             )?;
-            self.enqueue_draft_topk(
-                batch,
-                step,
-                fast.topk_steps
-                    .as_arg_at(logits_base + step * batch * TOP_K_MAX)?,
-                fast.topk_steps.as_arg_at(step * batch)?,
-            )?;
+            let argmax = fast.topk_steps.as_arg_at(step * batch)?;
+            if argmax_only {
+                self.enqueue_draft_argmax(batch, step, argmax)?;
+            } else {
+                self.enqueue_draft_topk(
+                    batch,
+                    step,
+                    fast.topk_steps
+                        .as_arg_at(logits_base + step * batch * TOP_K_MAX)?,
+                    argmax,
+                )?;
+            }
         }
+        Ok(())
+    }
+
+    fn enqueue_draft_bias(&self, batch: usize) -> Result<(), ExecutorError> {
+        self.blas.gemm_bf16(
+            &self.stream,
+            &self.scratch.cublas_workspace,
+            &self.scratch.latent_aug,
+            &self.weights.fold_weight_aug,
+            &self.scratch.bias_step,
+            batch as u32,
+            self.v_eff as u32,
+            self.dims.markov_rank_aug() as u32,
+        )?;
+        Ok(())
+    }
+
+    fn enqueue_draft_argmax(
+        &self,
+        batch: usize,
+        step: usize,
+        argmax: KernelArg<'ctx, '_>,
+    ) -> Result<(), ExecutorError> {
+        let (split, merge) = self.kernels.greedy_argmax.as_ref().expect("argmax kernels");
+        let topk_splits = topk_splits_for_vocab(self.v_active);
+        self.enqueue_draft_bias(batch)?;
+        self.stream.launch(
+            &split.function,
+            split.config([topk_splits as u32, batch as u32, 1]),
+            &[
+                self.scratch
+                    .base_logits
+                    .as_arg_at(step * batch * self.v_eff)?,
+                self.scratch.bias_step.as_arg(),
+                self.scratch.topk_part_keys.as_arg(),
+                self.scratch.topk_part_nan.as_arg(),
+                (self.v_eff as i32).into(),
+                (self.v_active as i32).into(),
+                self.dims.final_logit_softcapping.into(),
+            ],
+        )?;
+        let (map_arg, mapped_flag) = match &self.weights.id_map {
+            Some(map) => (map.as_arg(), 1_i32),
+            None => (self.scratch.draft_slot_ids.as_arg(), 0_i32),
+        };
+        self.stream.launch(
+            &merge.function,
+            merge.config([batch as u32, 1, 1]),
+            &[
+                self.scratch.topk_part_keys.as_arg(),
+                self.scratch.topk_part_nan.as_arg(),
+                argmax,
+                map_arg,
+                (topk_splits as i32).into(),
+                (self.v_active as i32).into(),
+                mapped_flag.into(),
+            ],
+        )?;
         Ok(())
     }
 
@@ -3340,19 +3438,9 @@ impl<'ctx> DSparkDrafter<'ctx> {
         logits: KernelArg<'ctx, '_>,
         argmax: KernelArg<'ctx, '_>,
     ) -> Result<(), ExecutorError> {
-        let rank_aug = self.dims.markov_rank_aug();
         let topk_splits = topk_splits_for_vocab(self.v_active);
         let mapped_flag = i32::from(self.weights.id_map.is_some());
-        self.blas.gemm_bf16(
-            &self.stream,
-            &self.scratch.cublas_workspace,
-            &self.scratch.latent_aug,
-            &self.weights.fold_weight_aug,
-            &self.scratch.bias_step,
-            batch as u32,
-            self.v_eff as u32,
-            rank_aug as u32,
-        )?;
+        self.enqueue_draft_bias(batch)?;
 
         // logits_step = bf16(cap * tanh(bf16(base_step + bias_step) / cap)) over 0..v_active.
         // Softcap is applied ONCE here; lm_topk_softcap_bf16_split_cuda gets cap = 0.0.
@@ -3420,19 +3508,24 @@ impl<'ctx> DSparkDrafter<'ctx> {
         &mut self,
         batch: usize,
         draft_count: usize,
+        argmax_only: bool,
     ) -> Result<Vec<DSparkDraftResult>, ExecutorError> {
         let fast = self.scratch.fast.as_ref().expect("fast draft scratch");
         let rows = draft_count * batch;
+        let words = if argmax_only {
+            rows
+        } else {
+            rows * (1 + TOP_K_MAX)
+        };
         self.stream.copy_to_host_range_len_async(
             &fast.topk_steps,
             0,
             &fast.topk_steps_host,
-            rows * (1 + TOP_K_MAX),
+            words,
         )?;
         self.stream.synchronize()?;
         self.pending_absorb = None;
-        let (tokens, logits) =
-            fast.topk_steps_host.as_slice()?[..rows * (1 + TOP_K_MAX)].split_at(rows);
+        let (tokens, logits) = fast.topk_steps_host.as_slice()?[..words].split_at(rows);
         let mut results: Vec<_> = (0..batch)
             .map(|_| DSparkDraftResult {
                 tokens: Vec::with_capacity(draft_count),
@@ -3447,14 +3540,17 @@ impl<'ctx> DSparkDrafter<'ctx> {
                     row / batch
                 )));
             }
-            let row_bits = &logits[row * TOP_K_MAX..(row + 1) * TOP_K_MAX];
-            let row_logits: [f32; TOP_K_MAX] =
-                std::array::from_fn(|i| f32::from_bits(row_bits[i] as u32));
+            let step_prob = if argmax_only {
+                1.0
+            } else {
+                let row_bits = &logits[row * TOP_K_MAX..(row + 1) * TOP_K_MAX];
+                let row_logits: [f32; TOP_K_MAX] =
+                    std::array::from_fn(|i| f32::from_bits(row_bits[i] as u32));
+                sample::top1_softmax_prob(&row_logits)
+            };
             let result = &mut results[row % batch];
             result.tokens.push(next_tok);
-            result
-                .step_probs
-                .push(sample::top1_softmax_prob(&row_logits));
+            result.step_probs.push(step_prob);
         }
         Ok(results)
     }
@@ -4384,6 +4480,7 @@ mod tests {
         // max_absorb_tokens > sliding_window must be rejected to prevent SWA ring-buffer CTA races.
         let mut bad_opts = DSparkOptions {
             fast_draft: false,
+            greedy_argmax_fast: false,
             max_slots: 4,
             max_context: 32,
             max_batch: 2,
@@ -5875,6 +5972,220 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
     #[test]
+    fn dspark_wave4_argmax_dispatch_downloads_and_full_topk_fallback() {
+        use crate::cuda::ffi::mock::Operation;
+        use crate::executor::inkling2::tests::append_ik17_optional_ops;
+
+        cuda_mock::reset();
+        blas_mock::reset();
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let dims = tiny_dims();
+        let root = temp_test_dir("wave4-draft");
+        let dirs = create_mock_kernel_dirs_with_fast_draft(&root, true);
+        let bytes = build_synthetic_dspark_package(&dims, 213);
+        let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+        let weights = vec![BF16_ONE_BITS; dims.vocab_size * dims.hidden_size];
+        let opts = DSparkOptions {
+            max_slots: 2,
+            max_context: 32,
+            max_batch: 2,
+            max_drafts: 3,
+            max_absorb_tokens: 8,
+            cublas_workspace_bytes: 4096,
+            cuda_graph: true,
+            fast_draft: true,
+            greedy_argmax_fast: true,
+            mock_cublas: true,
+            ..DSparkOptions::default()
+        };
+        let load = |opts| {
+            DSparkDrafter::load_with_dims(
+                &ctx,
+                &pkg,
+                &dirs,
+                DSparkUnembed {
+                    host_bf16: &weights,
+                    shared_device: None,
+                },
+                dims,
+                opts,
+            )
+        };
+        cuda_mock::clear_calls();
+        assert!(matches!(load(opts.clone()),
+            Err(ExecutorError::Manifest(msg)) if msg.contains("--inkling-greedy-argmax")));
+        assert!(!cuda_mock::calls().contains(&Operation::MemoryAllocate));
+        assert!(!cuda_mock::calls().contains(&Operation::MemoryAllocateHost));
+        append_ik17_optional_ops(&dirs.ops_dir);
+
+        let embedding = vec![BF16_ONE_BITS; dims.hidden_size];
+        let reqs = [0, 1].map(|slot| DSparkDraftRequest {
+            slot,
+            anchor_token: 5 + slot as i32,
+            anchor_embed_bf16: &embedding,
+            sampling: (slot == 1).then_some(Sampling::GREEDY),
+            first_draft_position: 1,
+        });
+        let taps = ctx
+            .allocate::<u16>(2 * DSPARK_NUM_TAPS * dims.hidden_size)
+            .unwrap();
+        let tokens = [8_i32, 10, 12, 14, 16, 18];
+
+        for pruned in [false, true] {
+            let opts = DSparkOptions {
+                draft_vocab: pruned.then(|| {
+                    Arc::new(DraftVocab::new((0..128).map(|row| row * 2 % 249).collect()).unwrap())
+                }),
+                ..opts.clone()
+            };
+            let mut drafter = load(opts.clone()).unwrap();
+            assert_eq!(
+                drafter.vram_footprint(),
+                DSparkVramFootprint::estimate(&dims, &opts, false)
+            );
+            assert_eq!(
+                drafter.vram_footprint(),
+                DSparkVramFootprint::estimate(
+                    &dims,
+                    &DSparkOptions {
+                        greedy_argmax_fast: false,
+                        ..opts
+                    },
+                    false
+                )
+            );
+            for slot in 0..2 {
+                drafter.admit_slot(slot).unwrap();
+            }
+            drafter
+                .absorb_committed(&[0, 1], &[0, 1, 2], &taps)
+                .unwrap();
+            let mut download_start = cuda_mock::downloads().len();
+            let result_address = if pruned {
+                let addr = drafter.scratch.topk_argmax.address();
+                for step in tokens.chunks_exact(2) {
+                    cuda_mock::queue_download_contents(
+                        addr,
+                        step.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                    );
+                }
+                addr
+            } else {
+                let addr = drafter.scratch.fast.as_ref().unwrap().topk_steps.address();
+                cuda_mock::queue_download_contents(
+                    addr,
+                    tokens.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                );
+                addr
+            };
+
+            cuda_mock::clear_launches();
+            let result = drafter.draft_block(&reqs, 3, None, None).unwrap();
+            for (slot, row) in result.iter().enumerate() {
+                assert_eq!(
+                    row.tokens,
+                    tokens
+                        .iter()
+                        .skip(slot)
+                        .step_by(2)
+                        .copied()
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(row.step_probs, [1.0; 3]);
+                assert!(row.proposals.is_empty());
+            }
+            let launches = cuda_mock::launches();
+            for kernel in [K_ADD_BIAS_SOFTCAP, K_TOPK_BF16_SPLIT, K_TOPK_BF16_MERGE] {
+                assert!(!launches.iter().any(|l| l.name == kernel));
+            }
+            let splits: Vec<_> = launches
+                .iter()
+                .filter(|l| l.name == K_ARGMAX_BF16_SPLIT)
+                .collect();
+            let merges: Vec<_> = launches
+                .iter()
+                .filter(|l| l.name == K_ARGMAX_BF16_MERGE)
+                .collect();
+            assert_eq!(splits.len(), 3);
+            assert_eq!(merges.len(), 3);
+            for (step, (split, merge)) in splits.iter().zip(&merges).enumerate() {
+                assert_eq!(
+                    split.grid,
+                    [topk_splits_for_vocab(drafter.v_active) as u32, 2, 1]
+                );
+                assert_eq!(
+                    split.arguments[0],
+                    drafter.scratch.base_logits.address() + (step * 2 * drafter.v_eff * 2) as u64
+                );
+                assert_eq!(
+                    split.arguments[4..6],
+                    [drafter.v_eff as u64, drafter.v_active as u64]
+                );
+                assert_eq!(merge.grid, [2, 1, 1]);
+                assert_eq!(
+                    merge.arguments[2],
+                    result_address + if pruned { 0 } else { (step * 2 * 4) as u64 }
+                );
+                assert_eq!(merge.arguments[6], u64::from(pruned));
+                if let Some(map) = &drafter.weights.id_map {
+                    assert_eq!(merge.arguments[3], map.address());
+                }
+            }
+
+            let downloads = cuda_mock::downloads();
+            assert_eq!(
+                &downloads[download_start..],
+                if pruned { &[8, 8, 8][..] } else { &[24][..] }
+            );
+            let key = drafter.draft_graphs[0].0;
+            assert_eq!(key.device_rnn, !pruned);
+            assert!(key.argmax_only);
+
+            let mut sampled = reqs.clone();
+            sampled[1].sampling = Some(Sampling {
+                temperature: 1.0,
+                top_k: 1,
+                ..Sampling::GREEDY
+            });
+            for (requests, adaptive) in [
+                (&sampled, None),
+                (
+                    &reqs,
+                    Some(AdaptiveMtpConfig {
+                        min_drafts: 1,
+                        threshold: 0.5,
+                    }),
+                ),
+            ] {
+                cuda_mock::clear_launches();
+                download_start = cuda_mock::downloads().len();
+                let result = drafter.draft_block(requests, 3, None, adaptive).unwrap();
+                let steps = result[0].tokens.len();
+                let launches = cuda_mock::launches();
+                for kernel in [K_ADD_BIAS_SOFTCAP, K_TOPK_BF16_SPLIT, K_TOPK_BF16_MERGE] {
+                    assert_eq!(launches.iter().filter(|l| l.name == kernel).count(), steps);
+                }
+                assert!(!launches.iter().any(|l| l.name == K_ARGMAX_BF16_MERGE));
+                assert_eq!(
+                    &cuda_mock::downloads()[download_start..],
+                    [2 * TOP_K_MAX * 4, 2 * TOP_K_MAX * 4, 8].repeat(steps)
+                );
+                assert!(result[0].step_probs.iter().all(|&p| p < 1.0));
+                if adaptive.is_none() {
+                    assert_eq!(result[1].proposals.len(), steps);
+                }
+            }
+            assert!(
+                drafter
+                    .draft_graphs
+                    .iter()
+                    .any(|(key, _)| !key.argmax_only && !key.device_rnn)
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn fast_dspark_absorb_and_full_draft_graph_use_one_download_and_no_mid_draft_sync() {
         use crate::cuda::ffi::mock::Operation;
         cuda_mock::reset();
@@ -6022,7 +6333,12 @@ mod tests {
             .chain(logits.iter().flatten().flat_map(|x| x.to_le_bytes()))
             .collect();
         cuda_mock::queue_download_contents(result_address, result_bytes.clone());
+        let download_start = cuda_mock::downloads().len();
         let actual = fast.draft_block(&reqs, 3, None, None).unwrap();
+        assert_eq!(
+            &cuda_mock::downloads()[download_start..],
+            &[6 * (1 + TOP_K_MAX) * 4]
+        );
         for (got, want) in actual.iter().zip(&expected) {
             assert_eq!(got.tokens, want.tokens);
             assert_eq!(got.step_probs, want.step_probs);

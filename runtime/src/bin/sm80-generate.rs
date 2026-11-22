@@ -449,19 +449,24 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
     let mut drafts: Vec<i32> = Vec::new();
     let mut anchor_embed = vec![0_u16; INKLING2_HIDDEN_SIZE];
 
+    let greedy_only = loaded.executor.options().greedy_argmax_fast && !arguments.record_margins;
     let chunks: Vec<&[i32]> = prompt_i32.chunks(arguments.engine.prefill_chunk).collect();
     let prefill_with_absorb_started = Instant::now();
     for (index, chunk) in chunks.iter().enumerate() {
         let is_last = index + 1 == chunks.len();
         let started = Instant::now();
-        let out = loaded.executor.step_prefill(&[Inkling2StepRequest {
-            request: req,
-            token_ids: chunk.to_vec(),
-        }])?;
+        let out = loaded.executor.step_prefill_with_emit(
+            &[Inkling2StepRequest {
+                request: req,
+                token_ids: chunk.to_vec(),
+            }],
+            &[is_last],
+            greedy_only,
+        )?;
         let elapsed = started.elapsed().as_secs_f64();
         prefill_seconds += elapsed;
         let last_row = chunk.len() - 1;
-        let next_token = out.argmax[last_row];
+        let next_token = if is_last { out.argmax[last_row] } else { 0 };
 
         if let Some(drafter) = loaded.drafter.as_mut() {
             let d_started = Instant::now();
@@ -534,10 +539,15 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
             verify_tokens.extend_from_slice(&verified_drafts);
 
             let started = Instant::now();
-            let v_out = loaded.executor.step_verify(&[Inkling2StepRequest {
+            let requests = [Inkling2StepRequest {
                 request: req,
                 token_ids: verify_tokens,
-            }])?;
+            }];
+            let v_out = if greedy_only {
+                loaded.executor.step_verify_greedy(&requests)
+            } else {
+                loaded.executor.step_verify(&requests)
+            }?;
             let outcome = verify_dspark_greedy(&verified_drafts, &v_out.argmax, &[])?;
             loaded.executor.commit(&[(req, outcome.accepted)])?;
             let verify_seconds = started.elapsed().as_secs_f64();
@@ -638,10 +648,15 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
         while generated_ids.len() < arguments.max_tokens && !stopped_on_eos {
             let cur = *generated_ids.last().expect("prefill emitted one token");
             let started = Instant::now();
-            let out = loaded.executor.step(&[Inkling2StepRequest {
+            let requests = [Inkling2StepRequest {
                 request: req,
                 token_ids: vec![cur],
-            }])?;
+            }];
+            let out = if greedy_only {
+                loaded.executor.step_greedy(&requests)
+            } else {
+                loaded.executor.step(&requests)
+            }?;
             let elapsed = started.elapsed().as_secs_f64();
             decode_wall_seconds.push(elapsed);
             let next_token = out.argmax[0];
@@ -1280,6 +1295,44 @@ mod tests {
     use sm80_runtime::executor::generate::{PpPayloadMode, TwoRankStep};
 
     use super::{arguments_from, mean, median, parse_ids, phase_summary, step_json};
+
+    #[test]
+    fn inkling_wave4_flags_are_opt_in_and_validate_model_and_fused_projection() {
+        let parse = |flags: &[&str]| {
+            let mut args = vec!["--kernels".to_owned(), "kernels_root".to_owned()];
+            args.extend(["--prompt-ids", "1,2", "--output", "out.json"].map(str::to_owned));
+            args.extend(flags.iter().map(|s| (*s).to_owned()));
+            arguments_from(args.into_iter())
+        };
+        let inkling2 = ["--package", "inkling2_target.qep"];
+        let baseline = parse(&inkling2).unwrap().unwrap().engine;
+        assert!(!baseline.inkling_greedy_argmax);
+        assert!(!baseline.inkling_fast_mgate);
+        let argmax = ["--inkling-greedy-argmax"];
+        let gate = ["--inkling-fast-mgate", "--inkling-fused-proj"];
+        let enabled = parse(&[&inkling2[..], &argmax, &gate].concat())
+            .unwrap()
+            .unwrap()
+            .engine;
+        assert!(enabled.inkling_greedy_argmax);
+        assert!(enabled.inkling_fast_mgate);
+        let error = parse(&[&inkling2[..], &gate[..1]].concat()).err().unwrap();
+        assert!(
+            error.contains("--inkling-fast-mgate requires --inkling-fused-proj"),
+            "{error}"
+        );
+
+        let qwen = [
+            "--rank0-package",
+            "rank0.qep",
+            "--rank1-package",
+            "rank1.qep",
+        ];
+        for flags in [&argmax[..], &gate[..]] {
+            let error = parse(&[&qwen[..], flags].concat()).err().unwrap();
+            assert!(error.contains("require an Inkling-2 package"), "{error}");
+        }
+    }
 
     #[test]
     fn inkling_wave3_flags_are_opt_in_and_reject_qwen_and_forced_swiglu() {
