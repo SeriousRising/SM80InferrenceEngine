@@ -21,19 +21,19 @@ use crate::execution_package::{ExecutionPackage, ExecutionShape};
 use crate::executor::dspark::{
     DSPARK_MAX_DRAFTS, DSPARK_NUM_TAPS, DSparkDraftRequest, DSparkDrafter, DSparkKernelDirs,
     DSparkModelDims, DSparkOptions, DSparkUnembed, FoldedMarkovHead,
-    load_or_compute_folded_markov_head_with_drop, verify_dspark_greedy, verify_dspark_sampled,
+    load_or_compute_folded_markov_head_verified, verify_dspark_greedy, verify_dspark_sampled,
 };
 #[cfg(test)]
 use crate::executor::inkling2::read_unembed_host_bf16;
 use crate::executor::inkling2::{
     self, DEFAULT_MAX_STEP_TOKENS, HIDDEN_SIZE, Inkling2Executor, Inkling2ExecutorOptions,
     Inkling2Request, Inkling2StepRequest, MAX_STEP_TOKENS_LIMIT, TOPK_CANDIDATES, VOCAB_SIZE,
-    read_unembed_host_bf16_with_drop,
+    read_unembed_host_bf16_verified,
 };
 use crate::executor::mtp::{AdaptiveMtpConfig, ForcedRows, forced_accept, forced_rows_of};
 use crate::executor::sample::{Proposal, Sampling, SlotSampler};
 use crate::executor::{DraftVocab, ExecutorError};
-use crate::host_tensors::{HostTensors, MappedFile};
+use crate::host_tensors::{HostTensors, MappedFile, VerifiedDeviceRanges};
 
 use super::engine::{
     BatchBackend, BatchPrefillInput, BatchPrefillOutcome, BatchedEngine, BatchedScheduler, Engine,
@@ -67,6 +67,7 @@ pub struct LoadedInkling2 {
 pub struct SharedInkling2Startup {
     mapped_target: MappedFile,
     target_host_tensors: Option<Arc<HostTensors>>,
+    verified_ranges: Arc<VerifiedDeviceRanges>,
     draft_vocab: Option<Arc<DraftVocab>>,
     draft_count: usize,
     mapped_dspark: Option<MappedFile>,
@@ -91,9 +92,10 @@ impl SharedInkling2Startup {
     }
 }
 
-/// Opens and SHA-256-verifies package headers, `HostTensors`, optional pruned `DraftVocab`,
+/// Opens and SHA-256-verifies package headers, `HostTensors`, external checkpoint device
+/// ranges (via parallel 16-thread + AVX2 8-way `sha256_mb`), optional pruned `DraftVocab`,
 /// and (when `draft_count > 0`) computes or loads the parallel/disk-cached FP64 `MarkovHead`
-/// fold ONCE so `sm80-serve --dp 2` never duplicates CPU folding or `HostTensors` hashing.
+/// fold ONCE so `sm80-serve --dp 2` never duplicates CPU folding or checkpoint SHA-256 hashing.
 pub fn prepare_inkling2_shared_startup(
     config: &EngineConfig,
     defer_page_cache_drop: bool,
@@ -131,6 +133,11 @@ pub fn prepare_inkling2_shared_startup(
         config.options.host_dir.as_deref(),
     )?;
 
+    let mut verified = VerifiedDeviceRanges::new();
+    if let Some(host) = target_host_tensors.as_deref() {
+        host.preverify_device_ranges_into(&mut verified)?;
+    }
+
     let (mapped_dspark, dspark_host_tensors, precomputed_fold, unembed_host_for_pruned) =
         if draft_count > 0 {
             let dspark_pkg_path = dspark_path.expect("checked above");
@@ -140,21 +147,26 @@ pub fn prepare_inkling2_shared_startup(
                 validated_dspark.manifest(),
                 config.options.host_dir.as_deref(),
             )?;
+            if let Some(host) = dspark_host.as_deref() {
+                host.preverify_device_ranges_into(&mut verified)?;
+            }
             // Always keep `unembed.weight` and `hidden_out.*` in OS page cache during
             // `prepare_inkling2_shared_startup` so subsequent replica GPU uploads read warm
             // RAM pages; `drop_device_only_page_cache()` releases them once loading finishes.
-            let unembed_host = read_unembed_host_bf16_with_drop(
+            let unembed_host = read_unembed_host_bf16_verified(
                 &validated_target,
                 target_host_tensors.as_deref(),
+                Some(&verified),
                 true,
             )?;
-            let fold = load_or_compute_folded_markov_head_with_drop(
+            let fold = load_or_compute_folded_markov_head_verified(
                 &validated_dspark,
                 dspark_host.as_deref(),
                 &unembed_host,
                 &DSparkModelDims::INKLING2_MINI,
                 draft_vocab.as_deref(),
                 config.dspark_fold_cache.as_deref(),
+                Some(&verified),
                 defer_page_cache_drop,
             )?;
             let keep_unembed = if draft_vocab.is_some() {
@@ -171,6 +183,7 @@ pub fn prepare_inkling2_shared_startup(
     Ok(SharedInkling2Startup {
         mapped_target,
         target_host_tensors,
+        verified_ranges: Arc::new(verified),
         draft_vocab,
         draft_count,
         mapped_dspark,
@@ -243,6 +256,7 @@ pub fn load_inkling2_engine_shared(
         cublaslt_library: config.cublaslt_library().map(Path::to_path_buf),
         host_dir: config.options.host_dir.clone(),
         host_tensors: shared.target_host_tensors.clone(),
+        verified_ranges: Some(Arc::clone(&shared.verified_ranges)),
         defer_page_cache_drop,
         ..Inkling2ExecutorOptions::default()
     };
@@ -301,6 +315,7 @@ pub fn load_inkling2_engine_shared(
             max_drafts: draft_count,
             draft_vocab: draft_vocab.clone(),
             host_tensors: shared.dspark_host_tensors.clone(),
+            verified_ranges: Some(Arc::clone(&shared.verified_ranges)),
             cublas_library: config.cublaslt_library().map(Path::to_path_buf),
             precomputed_fold: shared.precomputed_fold.clone(),
             fold_cache_dir: config.dspark_fold_cache.clone(),
@@ -1939,5 +1954,122 @@ mod tests {
         assert_eq!(outcome, GenerateOutcome::Finished { stop: false });
         assert_eq!(emitted.len(), 6);
         assert_eq!(engine.backend.executor().active_slots(), 0);
+    }
+
+    #[test]
+    fn shared_startup_preverifies_target_and_dspark_ranges_once_and_dspark_catches_corruption() {
+        cuda_mock::reset();
+        blas_mock::reset();
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let tmp = TempDir::new("shared-startup-ik6");
+        let kernels_root = tmp.0.join("kernels");
+        let ckpt = tmp.0.join("ckpt");
+        std::fs::create_dir_all(&ckpt).unwrap();
+
+        let kernel_dirs = inkling2_tests::write_mock_kernel_packs_with_dspark(&kernels_root);
+        let target_pkg_bytes = inkling2_tests::build_synthetic_inkling2_package_for_tests(&ckpt);
+        let dspark_pkg_bytes = build_synthetic_dspark_ref_package(&ckpt);
+        let target_pkg_path = tmp.0.join("target.ref.qep");
+        let dspark_pkg_path = tmp.0.join("dspark.ref.qep");
+        std::fs::write(&target_pkg_path, &target_pkg_bytes).unwrap();
+        std::fs::write(&dspark_pkg_path, &dspark_pkg_bytes).unwrap();
+
+        let vocab_path = tmp.0.join("draft_vocab_64.json");
+        let ids_json: Vec<String> = (0..64).map(|i| i.to_string()).collect();
+        std::fs::write(&vocab_path, format!("[{}]", ids_json.join(","))).unwrap();
+
+        let mut cfg = EngineConfig::default();
+        cfg.rank0_package = Some(target_pkg_path);
+        cfg.dspark_package = Some(dspark_pkg_path);
+        cfg.dspark_drafts = Some(3);
+        cfg.draft_vocab_file = Some(vocab_path);
+        cfg.kernels = Some(kernels_root);
+        cfg.options.host_dir = Some(ckpt.clone());
+
+        let shared = prepare_inkling2_shared_startup(&cfg, true).unwrap();
+        // 2 unique target ranges (`256` & `512`) + 2 unique DSpark ranges (`16` for fuse_weight & `256`).
+        assert_eq!(shared.verified_ranges.len(), 4);
+        assert_eq!(Arc::strong_count(&shared.verified_ranges), 1);
+
+        // Verify DSparkDrafter::load reuses `shared.verified_ranges` and drops its clone on return.
+        let validated_dspark = ExecutionPackage::parse(&dspark_pkg_bytes)
+            .unwrap()
+            .validate()
+            .unwrap();
+        let dspark_dirs = DSparkKernelDirs {
+            attn_dir: kernel_dirs.inkling_attn_cuda.clone(),
+            ops_dir: kernel_dirs.inkling_ops_cuda.clone(),
+        };
+        let drafter = DSparkDrafter::load(
+            &ctx,
+            &validated_dspark,
+            &dspark_dirs,
+            DSparkUnembed {
+                host_bf16: &shared.unembed_host_for_pruned,
+                shared_device: None,
+            },
+            DSparkOptions {
+                max_slots: 2,
+                max_context: 128,
+                max_batch: 2,
+                max_drafts: 3,
+                draft_vocab: shared.draft_vocab.clone(),
+                host_tensors: shared.dspark_host_tensors.clone(),
+                verified_ranges: Some(Arc::clone(&shared.verified_ranges)),
+                precomputed_fold: shared.precomputed_fold.clone(),
+                max_absorb_tokens: 64,
+                cublas_workspace_bytes: 1 << 20,
+                defer_page_cache_drop: true,
+                mock_cublas: true,
+                ..DSparkOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(drafter.options().verified_ranges.is_none());
+        assert_eq!(Arc::strong_count(&shared.verified_ranges), 1);
+        drop(drafter);
+        shared.drop_device_only_page_cache();
+
+        // Corrupting `mtp.safetensors` by 1 bit causes standalone DSparkDrafter auto-preverify
+        // to reject with `PackageError::HashMismatch("fuse_weight")` (first DSpark tensor).
+        let mtp_path = ckpt.join("mtp.safetensors");
+        let mut mtp_bytes = std::fs::read(&mtp_path).unwrap();
+        mtp_bytes[0] ^= 0x01;
+        std::fs::write(&mtp_path, &mtp_bytes).unwrap();
+        let bad_dspark_ht =
+            open_package_host_tensors(validated_dspark.manifest(), Some(&ckpt)).unwrap();
+        let err = match DSparkDrafter::load(
+            &ctx,
+            &validated_dspark,
+            &dspark_dirs,
+            DSparkUnembed {
+                host_bf16: &shared.unembed_host_for_pruned,
+                shared_device: None,
+            },
+            DSparkOptions {
+                max_slots: 2,
+                max_context: 128,
+                max_batch: 2,
+                max_drafts: 3,
+                draft_vocab: shared.draft_vocab.clone(),
+                host_tensors: bad_dspark_ht,
+                precomputed_fold: shared.precomputed_fold.clone(),
+                max_absorb_tokens: 64,
+                cublas_workspace_bytes: 1 << 20,
+                mock_cublas: true,
+                ..DSparkOptions::default()
+            },
+        ) {
+            Ok(_) => panic!("expected HashMismatch on corrupted mtp.safetensors"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                ExecutorError::Package(crate::execution_package::PackageError::HashMismatch(ref name))
+                    if name == "fuse_weight"
+            ),
+            "expected HashMismatch(fuse_weight), got {err:?}"
+        );
     }
 }

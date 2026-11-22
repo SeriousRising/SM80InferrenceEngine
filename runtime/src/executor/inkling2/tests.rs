@@ -3274,3 +3274,363 @@ fn prefill_bm5_attn_partitions_groups_dispatches_on_prefill_and_validates_abi() 
         "{err}"
     );
 }
+
+/// Rewrites every `device_range` in a synthetic `inkling2_loop` package so all 742 device
+/// tensors occupy distinct non-overlapping slices in `model-00001-of-00001.safetensors`,
+/// grouped into equal-length buckets (`256`, `512`, `768`, `1024` bytes) that exercise
+/// multi-batch AVX2 8-way `preverify_device_ranges`. Returns `(pkg_bytes, shard_bytes, range_map)`.
+fn build_distinct_range_inkling2_package(
+    checkpoint_dir: &Path,
+) -> (Vec<u8>, Vec<u8>, HashMap<String, (usize, usize)>) {
+    let base_pkg = build_synthetic_inkling2_package(checkpoint_dir);
+    let parsed = ExecutionPackage::parse(&base_pkg)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let manifest = parsed.manifest();
+    let shard_name = "model-00001-of-00001.safetensors";
+
+    let mut range_map: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut shard_bytes: Vec<u8> = Vec::new();
+    let mut dev_lines: Vec<String> = Vec::new();
+
+    for (idx, desc) in manifest.device_tensors.iter().enumerate() {
+        let total_bytes: u64 = desc
+            .ranges
+            .iter()
+            .map(|r| r.byte_length)
+            .sum::<u64>()
+            .saturating_add(desc.zero_tail_bytes);
+        let desired_len: u64 = if desc.name.ends_with(".w13_weight") {
+            1024
+        } else if desc.name.ends_with(".wq_du.weight") {
+            768
+        } else if total_bytes >= 512 {
+            512
+        } else {
+            256
+        };
+        let range_len = desired_len.min(total_bytes) as usize;
+        let zero_tail = total_bytes - range_len as u64;
+        let offset = shard_bytes.len();
+        for b in 0..range_len {
+            let v = (((idx + 1).wrapping_mul(131) ^ b.wrapping_mul(17) ^ 0xa3) & 0xff) as u8;
+            shard_bytes.push(v);
+        }
+        let digest = sha256(&shard_bytes[offset..offset + range_len]).hex();
+        range_map.insert(desc.name.clone(), (offset, range_len));
+
+        let dt_str = match desc.dtype {
+            DType::U8 => "u8",
+            DType::Fp8E4m3 => "fp8e4m3",
+            DType::Bf16 => "bf16",
+            DType::F32 => "f32",
+            other => panic!("unexpected dtype {other:?}"),
+        };
+        let layout_str = match desc.layout {
+            Layout::RowMajor => "row-major",
+            Layout::ModeloptNvfp4WeightV1 => "modelopt-nvfp4-weight-v1",
+            Layout::ModeloptNvfp4BlockScaleV1 => "modelopt-nvfp4-block-scale-v1",
+            Layout::Mxfp8E4m3WeightV1 => "mxfp8-e4m3-weight-v1",
+            Layout::Mxfp8Ue8m0ScaleV1 => "mxfp8-ue8m0-scale-v1",
+            other => panic!("unexpected layout {other:?}"),
+        };
+        let shape_str = desc
+            .shape
+            .iter()
+            .map(|d| d.get().to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        dev_lines.push(format!(
+            "device_tensor {} {dt_str} {shape_str} {layout_str} 1 {zero_tail}",
+            desc.name
+        ));
+        dev_lines.push(format!(
+            "device_range {} {shard_name} {offset} {range_len} {digest}",
+            desc.name
+        ));
+    }
+    std::fs::write(checkpoint_dir.join(shard_name), &shard_bytes).unwrap();
+
+    // Rebuild package bytes preserving inline NVFP4 scale_2 payloads and updating header + offsets.
+    let inline_payloads: Vec<(&crate::execution_package::TensorDescriptor, Vec<u8>)> = manifest
+        .tensors
+        .iter()
+        .map(|td| {
+            let (_, bytes) = parsed.tensor(&td.name).unwrap();
+            (td, bytes.to_vec())
+        })
+        .collect();
+    let zero_sha = "0".repeat(64);
+    let mut offsets = vec![0usize; inline_payloads.len()];
+    let mut file_bytes = 0usize;
+    let header_str = loop {
+        let mut lines = vec![
+            "sm80-exec/v3".to_owned(),
+            "model thinkingmachines/Inkling-2-Mini".to_owned(),
+            format!("config_sha256 {zero_sha}"),
+            format!("checkpoint {shard_name} {zero_sha}"),
+            format!("kernel marlin_moe v1 {zero_sha}"),
+            format!("kernel inkling_moe_cuda v1 {zero_sha}"),
+            format!("kernel inkling_attn_cuda v1 {zero_sha}"),
+            format!("kernel inkling_ops_cuda v1 {zero_sha}"),
+            "exporter export_inkling2.py v3".to_owned(),
+            "shape inkling2_loop 0..23 visits 48 batch 1..32 spec 7".to_owned(),
+            "alignment 256".to_owned(),
+            format!("file_bytes {file_bytes}"),
+        ];
+        for (state_name, dt) in [
+            ("swa_key", "bf16"),
+            ("swa_value", "bf16"),
+            ("global_key", "bf16"),
+            ("global_value", "bf16"),
+            ("sconv_k", "f32"),
+            ("sconv_v", "f32"),
+            ("sconv_attn", "f32"),
+            ("sconv_mlp", "f32"),
+            ("position", "i64"),
+        ] {
+            lines.push(format!("state {state_name} {dt} 1 row-major"));
+        }
+        for tol in ["layer_output", "attention", "sconv", "logits"] {
+            lines.push(format!("tolerance {tol} 0.02 0.02"));
+        }
+        lines.push(format!("tensor_count {}", inline_payloads.len()));
+        for (idx, (td, payload)) in inline_payloads.iter().enumerate() {
+            let s = td
+                .shape
+                .iter()
+                .map(|d| d.get().to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            lines.push(format!(
+                "tensor {} f32 {s} modelopt-nvfp4-global-scale-v1 {} {} {}",
+                td.name,
+                offsets[idx],
+                payload.len(),
+                td.sha256.hex()
+            ));
+        }
+        lines.extend(dev_lines.iter().cloned());
+        for (td, _) in &inline_payloads {
+            lines.push(format!(
+                "provenance {} amax-div-outer-scale-denom synthetic",
+                td.name
+            ));
+        }
+        for desc in &manifest.device_tensors {
+            lines.push(format!("provenance {} copy {}", desc.name, desc.name));
+        }
+        lines.push("end".to_owned());
+        let candidate = lines.join("\n") + "\n";
+
+        let mut cursor = candidate.len().next_multiple_of(256);
+        let mut next_offsets = Vec::with_capacity(inline_payloads.len());
+        for (_, payload) in &inline_payloads {
+            next_offsets.push(cursor);
+            cursor = (cursor + payload.len()).next_multiple_of(256);
+        }
+        if next_offsets == offsets && cursor == file_bytes {
+            break candidate;
+        }
+        offsets = next_offsets;
+        file_bytes = cursor;
+    };
+
+    let mut out = vec![0u8; file_bytes];
+    out[..header_str.len()].copy_from_slice(header_str.as_bytes());
+    for (idx, (_, payload)) in inline_payloads.iter().enumerate() {
+        out[offsets[idx]..offsets[idx] + payload.len()].copy_from_slice(payload);
+    }
+    (out, shard_bytes, range_map)
+}
+
+#[test]
+fn parallel_avx2_preverify_shares_dp2_cache_releases_arcs_and_reports_exact_corrupt_tensor() {
+    let ctx = mock_context();
+    let dir = TempDir::new("ik6-preverify");
+    let kdirs = write_mock_kernel_packs(&dir.0, false);
+    let (pkg_bytes, base_shard, range_map) = build_distinct_range_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let shard_path = dir.0.join("model-00001-of-00001.safetensors");
+
+    // 1. Pre-verify once and share across 2 replicas (`DP=2`), verifying both replicas
+    //    release `options.verified_ranges` and `options.host_tensors` after load completes.
+    let shared_ht = Arc::new(
+        HostTensors::open_with_device(
+            &pkg.manifest().host_tensors,
+            &pkg.manifest().device_tensors,
+            &dir.0,
+        )
+        .unwrap(),
+    );
+    let shared_verified = Arc::new(shared_ht.preverify_device_ranges(None).unwrap());
+    assert_eq!(shared_verified.len(), pkg.manifest().device_tensors.len());
+
+    let mut opts0 = mock_options(&dir.0);
+    opts0.host_tensors = Some(Arc::clone(&shared_ht));
+    opts0.verified_ranges = Some(Arc::clone(&shared_verified));
+    opts0.defer_page_cache_drop = true;
+    let exec0 = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts0).unwrap();
+
+    let mut opts1 = mock_options(&dir.0);
+    opts1.host_tensors = Some(Arc::clone(&shared_ht));
+    opts1.verified_ranges = Some(Arc::clone(&shared_verified));
+    opts1.defer_page_cache_drop = true;
+    let exec1 = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts1).unwrap();
+
+    assert!(exec0.options().verified_ranges.is_none());
+    assert!(exec1.options().verified_ranges.is_none());
+    assert_eq!(
+        Arc::strong_count(&shared_verified),
+        1,
+        "loaded executors must drop verified_ranges Arcs so steady-state retains zero metadata"
+    );
+    drop(exec0);
+    drop(exec1);
+    drop(shared_ht);
+
+    // 2. Flipping 1 bit in any tensor across embed, host bf16, host f32, or equal-length
+    //    AVX2-batched device projections reports the exact `HashMismatch(tensor_name)`.
+    for target_tensor in [
+        "model.llm.embed.weight",
+        "model.llm.embed_norm.weight",
+        "model.llm.middle_cycle_cross_pass_queries",
+        "model.llm.layers.13.mlp.experts.w13_weight",
+        "model.llm.layers.21.mlp.experts.w13_weight",
+    ] {
+        let &(off, len) = range_map.get(target_tensor).unwrap();
+        let mut mutated = base_shard.clone();
+        mutated[off + len / 2] ^= 0x04;
+        std::fs::write(&shard_path, &mutated).unwrap();
+
+        let err = Inkling2Executor::load(&ctx, &pkg, &kdirs, mock_options(&dir.0))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                err,
+                ExecutorError::Package(PackageError::HashMismatch(ref name)) if name == target_tensor
+            ),
+            "expected HashMismatch({target_tensor}), got {err:?}"
+        );
+    }
+
+    // 3. Corrupting two layers simultaneously still deterministically reports the earlier
+    //    tensor in canonical load order (`layers.4` before `layers.19`).
+    let mut two_corrupt = base_shard.clone();
+    let &(off4, _) = range_map
+        .get("model.llm.layers.4.mlp.experts.w13_weight")
+        .unwrap();
+    let &(off19, _) = range_map
+        .get("model.llm.layers.19.mlp.experts.w13_weight")
+        .unwrap();
+    two_corrupt[off4 + 7] ^= 0x01;
+    two_corrupt[off19 + 7] ^= 0x01;
+    std::fs::write(&shard_path, &two_corrupt).unwrap();
+    let err = Inkling2Executor::load(&ctx, &pkg, &kdirs, mock_options(&dir.0))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            err,
+            ExecutorError::Package(PackageError::HashMismatch(ref name))
+                if name == "model.llm.layers.4.mlp.experts.w13_weight"
+        ),
+        "expected deterministic HashMismatch on layers.4, got {err:?}"
+    );
+}
+
+#[test]
+fn verified_ranges_detects_post_preverify_file_replacement_and_in_place_modification() {
+    use std::time::Duration;
+
+    let ctx = mock_context();
+    let dir = TempDir::new("ik6-invalidation");
+    let kdirs = write_mock_kernel_packs(&dir.0, false);
+    let (pkg_bytes, base_shard, range_map) = build_distinct_range_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let shard_path = dir.0.join("model-00001-of-00001.safetensors");
+
+    let ht_initial = Arc::new(
+        HostTensors::open_with_device(
+            &pkg.manifest().host_tensors,
+            &pkg.manifest().device_tensors,
+            &dir.0,
+        )
+        .unwrap(),
+    );
+    let preverified = Arc::new(ht_initial.preverify_device_ranges(None).unwrap());
+
+    // 1. Atomically replace backing file on disk (new inode) with 1-bit flip in layers.7.wq_du,
+    //    then load with `verified_ranges = Some(preverified)`: FileIdentity misses and fallback
+    //    re-hash catches the exact corrupted tensor!
+    let &(wq_off, _) = range_map
+        .get("model.llm.layers.7.attn.wq_du.weight")
+        .unwrap();
+    let mut replaced = base_shard.clone();
+    replaced[wq_off + 19] ^= 0x20;
+    let tmp_path = dir.0.join("model.safetensors.tmp");
+    std::fs::write(&tmp_path, &replaced).unwrap();
+    std::fs::rename(&tmp_path, &shard_path).unwrap();
+
+    let mut opts_replaced = mock_options(&dir.0);
+    opts_replaced.verified_ranges = Some(Arc::clone(&preverified));
+    let err_replaced = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts_replaced)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            err_replaced,
+            ExecutorError::Package(PackageError::HashMismatch(ref name))
+                if name == "model.llm.layers.7.attn.wq_du.weight"
+        ),
+        "expected HashMismatch after atomic file replace, got {err_replaced:?}"
+    );
+
+    // 2. Restore clean file, pre-verify on a live open `HostTensors`, then modify `embed.weight`
+    //    IN PLACE on that exact inode and load using the SAME `Arc<HostTensors>` + `verified_ranges`:
+    //    `load_embed_source` sees the `FileIdentity` mtime change, misses cache, re-reads + hashes,
+    //    and rejects `model.llm.embed.weight`!
+    std::fs::write(&shard_path, &base_shard).unwrap();
+    let ht_live = Arc::new(
+        HostTensors::open_with_device(
+            &pkg.manifest().host_tensors,
+            &pkg.manifest().device_tensors,
+            &dir.0,
+        )
+        .unwrap(),
+    );
+    let verified_live = Arc::new(ht_live.preverify_device_ranges(None).unwrap());
+    let &(embed_off, _) = range_map.get("model.llm.embed.weight").unwrap();
+    {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&shard_path)
+            .unwrap();
+        let old_mtime = f.metadata().unwrap().modified().unwrap();
+        f.write_all_at(&[base_shard[embed_off + 3] ^ 0x01], (embed_off + 3) as u64)
+            .unwrap();
+        f.set_modified(old_mtime + Duration::from_secs(2)).unwrap();
+    }
+    let mut opts_live = mock_options(&dir.0);
+    opts_live.host_tensors = Some(ht_live);
+    opts_live.verified_ranges = Some(verified_live);
+    let err_live = Inkling2Executor::load(&ctx, &pkg, &kdirs, opts_live)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            err_live,
+            ExecutorError::Package(PackageError::HashMismatch(ref name))
+                if name == "model.llm.embed.weight"
+        ),
+        "expected HashMismatch on in-place modified embed.weight, got {err_live:?}"
+    );
+}

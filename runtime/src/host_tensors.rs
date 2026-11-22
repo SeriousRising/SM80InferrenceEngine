@@ -2,16 +2,18 @@
 //! mappings; unchanged device weights use checked `pread` from the same validated files instead
 //! of being duplicated in the package or accessed through truncation-unsafe device-range mappings.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ffi::c_void;
 use std::fmt;
 use std::fs::File;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use crate::execution_package::{
@@ -76,6 +78,14 @@ pub const DEVICE_RANGE_DONTNEED_MIN_BYTES: usize = 64 * 1024;
 const HOST_HASH_MAX_BATCH: usize = 8;
 const LARGE_RUN_TAIL_SPLIT_MIN_BYTES: usize = 64 * 1024 * 1024;
 const LARGE_RUN_TAIL_CHUNK: usize = 1;
+
+/// Maximum total in-flight buffer bytes (`3 GiB`) allocated simultaneously across all
+/// worker threads during [`HostTensors::preverify_device_ranges`].
+pub const DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES: usize = 3 * 1024 * 1024 * 1024;
+
+const DEVICE_PREVERIFY_MAX_WORKERS: usize = 16;
+const DEVICE_PREVERIFY_MAX_BATCH: usize = 8;
+const DEVICE_PREVERIFY_STREAM_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
 /// Asks the kernel to page `bytes` in without blocking (`MADV_WILLNEED`).
 /// Best-effort: a hint for a mapped range about to be read, so the later
@@ -300,7 +310,7 @@ pub struct HostTensorRef {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct FileIdentity {
+pub struct FileIdentity {
     path: PathBuf,
     len: u64,
     modified: Option<SystemTime>,
@@ -311,7 +321,7 @@ struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn from_open_file(path: &Path, file: &File) -> std::io::Result<Self> {
+    pub fn from_open_file(path: &Path, file: &File) -> std::io::Result<Self> {
         let metadata = file.metadata()?;
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         Ok(Self {
@@ -327,6 +337,314 @@ impl FileIdentity {
 }
 
 type CacheKey = (FileIdentity, u64, u64);
+
+/// Plans `(active_workers, batch_items)` for an equal-length tier of `group_count`
+/// device ranges of size `byte_length` under a strict [`DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES`]
+/// (`3 GiB`) host RAM cap across at most `min(max_workers, 16)` threads and up to 8-wide
+/// AVX2 multi-buffer SHA-256 batches.
+pub(crate) fn plan_device_preverify_tier(
+    byte_length: usize,
+    group_count: usize,
+    max_workers: usize,
+) -> (usize, usize) {
+    if group_count == 0 {
+        return (0, 0);
+    }
+    let workers_cap = max_workers.clamp(1, DEVICE_PREVERIFY_MAX_WORKERS);
+    if byte_length == 0 {
+        let batch_width = group_count.min(DEVICE_PREVERIFY_MAX_BATCH);
+        let num_batches = group_count.div_ceil(batch_width);
+        return (workers_cap.min(num_batches), batch_width);
+    }
+    let max_total_items = DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES / byte_length;
+    if max_total_items == 0 {
+        // Single range exceeds 3 GiB: stream-hash 1 range at a time in 64 MiB chunks.
+        return (1, 1);
+    }
+    let batch_width = group_count
+        .min(DEVICE_PREVERIFY_MAX_BATCH)
+        .min(max_total_items);
+    let num_batches = group_count.div_ceil(batch_width);
+    let max_workers_by_mem = (max_total_items / batch_width).max(1);
+    let active_workers = workers_cap.min(num_batches).min(max_workers_by_mem);
+    (active_workers, batch_width)
+}
+
+/// Thread-safe (`Send + Sync`) cache of actual SHA-256 digests computed from external
+/// checkpoint device ranges (`(FileIdentity, offset, byte_length) -> Sha256`).
+///
+/// Stores the actual computed `Sha256` digest of the disk bytes even when it mismatches
+/// a descriptor's expected `sha256` so subsequent deterministic tensor loads report the
+/// exact same `PackageError::HashMismatch(tensor_name)` in canonical load order, while
+/// `DP=2` replicas share verified range digests with zero duplicate SHA-256 work.
+#[derive(Clone, Debug, Default)]
+pub struct VerifiedDeviceRanges {
+    entries: HashMap<CacheKey, Sha256>,
+}
+
+impl VerifiedDeviceRanges {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, identity: &FileIdentity, offset: u64, byte_length: u64) -> Option<Sha256> {
+        self.entries
+            .get(&(identity.clone(), offset, byte_length))
+            .copied()
+    }
+
+    pub fn get_for_source(&self, source: &DeviceRangeSource<'_>) -> Option<Sha256> {
+        let len_u64 = u64::try_from(source.byte_length).ok()?;
+        let identity = FileIdentity::from_open_file(source.path, source.file).ok()?;
+        self.entries
+            .get(&(identity, source.offset, len_u64))
+            .copied()
+    }
+}
+
+struct DevicePreverifyItem {
+    file_idx: usize,
+    offset: u64,
+    byte_length: usize,
+    key: CacheKey,
+}
+
+fn stream_hash_large_range(
+    file: &File,
+    path: &Path,
+    offset: u64,
+    byte_length: usize,
+    chunk_buf: &mut [u8],
+) -> Result<Sha256, HostTensorError> {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    let mut remaining = byte_length;
+    let mut pos = offset;
+    while remaining > 0 {
+        let step = remaining.min(chunk_buf.len());
+        file.read_exact_at(&mut chunk_buf[..step], pos)
+            .map_err(|source| HostTensorError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        hasher.update(&chunk_buf[..step]);
+        remaining -= step;
+        pos += step as u64;
+    }
+    Ok(Sha256::from_bytes(hasher.finalize().into()))
+}
+
+fn hash_device_batches(
+    files: &[File],
+    paths: &[PathBuf],
+    batches: &[&[DevicePreverifyItem]],
+    active_workers: usize,
+    max_batch_bytes: usize,
+    io_parallelism: usize,
+    out_entries: &mut HashMap<CacheKey, Sha256>,
+) -> Result<(), HostTensorError> {
+    if batches.is_empty() {
+        return Ok(());
+    }
+    if active_workers <= 1 {
+        let mut scratch = vec![0u8; max_batch_bytes];
+        for batch in batches {
+            let byte_len = batch[0].byte_length;
+            if byte_len == 0 {
+                for item in *batch {
+                    files[item.file_idx]
+                        .read_exact_at(&mut [], item.offset)
+                        .map_err(|source| HostTensorError::Io {
+                            path: paths[item.file_idx].clone(),
+                            source,
+                        })?;
+                }
+                let empty_slices: Vec<&[u8]> = vec![&[]; batch.len()];
+                let digests = sha256_equal_batch(&empty_slices);
+                for (item, digest) in batch.iter().zip(digests) {
+                    out_entries.insert(item.key.clone(), digest);
+                }
+                continue;
+            }
+
+            let used = &mut scratch[..batch.len() * byte_len];
+            if batch.len() > 1 && io_parallelism > 1 && byte_len >= 16 * 1024 * 1024 {
+                let mut lane_err: Option<(usize, HostTensorError)> = None;
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = used
+                        .chunks_exact_mut(byte_len)
+                        .zip(batch.iter())
+                        .enumerate()
+                        .map(|(lane_idx, (dst, item))| {
+                            let file = &files[item.file_idx];
+                            let path = &paths[item.file_idx];
+                            let offset = item.offset;
+                            scope.spawn(move || {
+                                file.read_exact_at(dst, offset).map_err(|source| {
+                                    (
+                                        lane_idx,
+                                        HostTensorError::Io {
+                                            path: path.clone(),
+                                            source,
+                                        },
+                                    )
+                                })
+                            })
+                        })
+                        .collect();
+                    for handle in handles {
+                        if let Err((idx, err)) = handle.join().expect("pread lane panicked")
+                            && lane_err.as_ref().is_none_or(|(prev, _)| idx < *prev)
+                        {
+                            lane_err = Some((idx, err));
+                        }
+                    }
+                });
+                if let Some((_, err)) = lane_err {
+                    return Err(err);
+                }
+            } else {
+                for (dst, item) in used.chunks_exact_mut(byte_len).zip(batch.iter()) {
+                    files[item.file_idx]
+                        .read_exact_at(dst, item.offset)
+                        .map_err(|source| HostTensorError::Io {
+                            path: paths[item.file_idx].clone(),
+                            source,
+                        })?;
+                }
+            }
+            let slices: Vec<&[u8]> = used.chunks_exact(byte_len).collect();
+            let digests = sha256_equal_batch(&slices);
+            for (item, digest) in batch.iter().zip(digests) {
+                out_entries.insert(item.key.clone(), digest);
+            }
+        }
+        return Ok(());
+    }
+
+    let workers = active_workers.min(batches.len());
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let (earliest_err, all_verified) = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let failed = &failed;
+                scope.spawn(move || {
+                    let mut scratch = vec![0u8; max_batch_bytes];
+                    let mut local_out: Vec<(CacheKey, Sha256)> = Vec::new();
+                    let mut worker_err: Option<(usize, usize, HostTensorError)> = None;
+                    while !failed.load(Ordering::Relaxed) {
+                        let batch_idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(batch) = batches.get(batch_idx) else {
+                            break;
+                        };
+                        let byte_len = batch[0].byte_length;
+                        if byte_len == 0 {
+                            let mut io_failed = false;
+                            for (lane_idx, item) in batch.iter().enumerate() {
+                                if let Err(source) =
+                                    files[item.file_idx].read_exact_at(&mut [], item.offset)
+                                {
+                                    failed.store(true, Ordering::Relaxed);
+                                    worker_err = Some((
+                                        batch_idx,
+                                        lane_idx,
+                                        HostTensorError::Io {
+                                            path: paths[item.file_idx].clone(),
+                                            source,
+                                        },
+                                    ));
+                                    io_failed = true;
+                                    break;
+                                }
+                            }
+                            if io_failed {
+                                break;
+                            }
+                            let empty_slices: Vec<&[u8]> = vec![&[]; batch.len()];
+                            let digests = sha256_equal_batch(&empty_slices);
+                            for (item, digest) in batch.iter().zip(digests) {
+                                local_out.push((item.key.clone(), digest));
+                            }
+                            continue;
+                        }
+
+                        let used = &mut scratch[..batch.len() * byte_len];
+                        let mut io_failed = false;
+                        for (lane_idx, (dst, item)) in used
+                            .chunks_exact_mut(byte_len)
+                            .zip(batch.iter())
+                            .enumerate()
+                        {
+                            if let Err(source) =
+                                files[item.file_idx].read_exact_at(dst, item.offset)
+                            {
+                                failed.store(true, Ordering::Relaxed);
+                                worker_err = Some((
+                                    batch_idx,
+                                    lane_idx,
+                                    HostTensorError::Io {
+                                        path: paths[item.file_idx].clone(),
+                                        source,
+                                    },
+                                ));
+                                io_failed = true;
+                                break;
+                            }
+                        }
+                        if io_failed {
+                            break;
+                        }
+                        let mut slices: [&[u8]; DEVICE_PREVERIFY_MAX_BATCH] =
+                            [&[]; DEVICE_PREVERIFY_MAX_BATCH];
+                        for (slot, chunk) in slices.iter_mut().zip(used.chunks_exact(byte_len)) {
+                            *slot = chunk;
+                        }
+                        let digests = sha256_equal_batch(&slices[..batch.len()]);
+                        for (item, digest) in batch.iter().zip(digests) {
+                            local_out.push((item.key.clone(), digest));
+                        }
+                    }
+                    (worker_err, local_out)
+                })
+            })
+            .collect();
+
+        let mut earliest: Option<(usize, usize, HostTensorError)> = None;
+        let mut combined: Vec<(CacheKey, Sha256)> = Vec::new();
+        for handle in handles {
+            let (err, local_out) = handle.join().expect("device preverify worker panicked");
+            if let Some(candidate) = err {
+                let take = match &earliest {
+                    None => true,
+                    Some((b_idx, l_idx, _)) => (candidate.0, candidate.1) < (*b_idx, *l_idx),
+                };
+                if take {
+                    earliest = Some(candidate);
+                }
+            }
+            combined.extend(local_out);
+        }
+        (earliest, combined)
+    });
+
+    if let Some((_, _, err)) = earliest_err {
+        return Err(err);
+    }
+    for (key, digest) in all_verified {
+        out_entries.insert(key, digest);
+    }
+    Ok(())
+}
 
 /// Process-local cache of SHA-256 digests already verified against immutable
 /// checkpoint files during startup (e.g. `rank0` -> `rank1` -> `drafter`).
@@ -711,6 +1029,173 @@ impl HostTensors {
                 }
             }
         }
+    }
+
+    /// Pre-reads and SHA-256 hashes all unique `(file, offset, byte_length)` device ranges
+    /// across `self.device_tensors` not already present in `existing`, grouping equal-length
+    /// ranges into up to 8-wide AVX2 multi-buffer SHA-256 batches across up to 16 worker
+    /// threads under a strict [`DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES`] (`<= 3 GiB`) RAM cap.
+    ///
+    /// Never calls `POSIX_FADV_DONTNEED` so OS page cache stays warm for subsequent GPU
+    /// uploads, and stores actual computed disk digests even when a range mismatches its
+    /// descriptor's expected `sha256` so downstream deterministic tensor loads report the
+    /// exact same `PackageError::HashMismatch(tensor_name)`.
+    pub fn preverify_device_ranges(
+        &self,
+        existing: Option<&VerifiedDeviceRanges>,
+    ) -> Result<VerifiedDeviceRanges, HostTensorError> {
+        let mut verified = existing.cloned().unwrap_or_default();
+        self.preverify_device_ranges_into(&mut verified)?;
+        Ok(verified)
+    }
+
+    /// Same as [`Self::preverify_device_ranges`], inserting newly computed range digests into
+    /// `verified` and returning the number of newly hashed unique ranges.
+    pub fn preverify_device_ranges_into(
+        &self,
+        verified: &mut VerifiedDeviceRanges,
+    ) -> Result<usize, HostTensorError> {
+        if self.device_tensors.is_empty() {
+            return Ok(0);
+        }
+        let mut identities = Vec::with_capacity(self.files.len());
+        for (path, file) in self.paths.iter().zip(&self.files) {
+            let id =
+                FileIdentity::from_open_file(path, file).map_err(|source| HostTensorError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            identities.push(id);
+        }
+
+        let mut seen: HashSet<(usize, u64, usize)> = HashSet::new();
+        let mut items: Vec<DevicePreverifyItem> = Vec::new();
+        for (descriptor, indices) in self.device_tensors.values() {
+            for (range, &file_idx) in descriptor.ranges.iter().zip(indices) {
+                let byte_length = usize::try_from(range.byte_length).map_err(|_| {
+                    HostTensorError::Package(PackageError::TensorOutOfBounds(
+                        descriptor.name.clone(),
+                    ))
+                })?;
+                if !seen.insert((file_idx, range.offset, byte_length)) {
+                    continue;
+                }
+                let key = (
+                    identities[file_idx].clone(),
+                    range.offset,
+                    range.byte_length,
+                );
+                if verified.entries.contains_key(&key) {
+                    continue;
+                }
+                items.push(DevicePreverifyItem {
+                    file_idx,
+                    offset: range.offset,
+                    byte_length,
+                    key,
+                });
+            }
+        }
+        if items.is_empty() {
+            return Ok(0);
+        }
+
+        let hashed_count = items.len();
+        items.sort_by_key(|item| (Reverse(item.byte_length), item.file_idx, item.offset));
+
+        let max_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, DEVICE_PREVERIFY_MAX_WORKERS);
+        let small_tier_max_bytes =
+            DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES / (max_workers * DEVICE_PREVERIFY_MAX_BATCH);
+        let split_idx = items.partition_point(|item| item.byte_length > small_tier_max_bytes);
+
+        // 1. Large equal-length tiers (`byte_length > small_tier_max_bytes`): run one tier at
+        //    a time with memory-bounded `(active_workers, batch_width)` so peak concurrent
+        //    buffers never exceed `3 GiB`.
+        let large_items = &items[..split_idx];
+        let mut run_start = 0usize;
+        while run_start < large_items.len() {
+            let byte_len = large_items[run_start].byte_length;
+            let mut run_end = run_start + 1;
+            while run_end < large_items.len() && large_items[run_end].byte_length == byte_len {
+                run_end += 1;
+            }
+            let run = &large_items[run_start..run_end];
+            if byte_len > DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES {
+                let mut stream_buf = vec![0u8; DEVICE_PREVERIFY_STREAM_CHUNK_BYTES];
+                for item in run {
+                    let digest = stream_hash_large_range(
+                        &self.files[item.file_idx],
+                        &self.paths[item.file_idx],
+                        item.offset,
+                        item.byte_length,
+                        &mut stream_buf,
+                    )?;
+                    verified.entries.insert(item.key.clone(), digest);
+                }
+            } else {
+                let (active_workers, batch_width) =
+                    plan_device_preverify_tier(byte_len, run.len(), max_workers);
+                debug_assert!(
+                    active_workers
+                        .saturating_mul(batch_width)
+                        .saturating_mul(byte_len)
+                        <= DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES
+                );
+                let batches: Vec<&[DevicePreverifyItem]> = run.chunks(batch_width).collect();
+                hash_device_batches(
+                    &self.files,
+                    &self.paths,
+                    &batches,
+                    active_workers,
+                    batch_width * byte_len,
+                    max_workers,
+                    &mut verified.entries,
+                )?;
+            }
+            run_start = run_end;
+        }
+
+        // 2. Small/medium equal-length tiers (`byte_length <= small_tier_max_bytes`): batch
+        //    each equal-length run up to 8-wide and dispatch all batches across one scoped
+        //    worker pool (`workers * 8 * max_small_len <= 3 GiB`).
+        let small_items = &items[split_idx..];
+        if !small_items.is_empty() {
+            let max_small_len = small_items[0].byte_length;
+            let mut batches: Vec<&[DevicePreverifyItem]> = Vec::new();
+            let mut pos = 0usize;
+            while pos < small_items.len() {
+                let target_len = small_items[pos].byte_length;
+                let mut end = pos + 1;
+                while end < small_items.len() && small_items[end].byte_length == target_len {
+                    end += 1;
+                }
+                for chunk in small_items[pos..end].chunks(DEVICE_PREVERIFY_MAX_BATCH) {
+                    batches.push(chunk);
+                }
+                pos = end;
+            }
+            let active_workers = max_workers.min(batches.len());
+            debug_assert!(
+                active_workers
+                    .saturating_mul(DEVICE_PREVERIFY_MAX_BATCH)
+                    .saturating_mul(max_small_len)
+                    <= DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES
+            );
+            hash_device_batches(
+                &self.files,
+                &self.paths,
+                &batches,
+                active_workers,
+                DEVICE_PREVERIFY_MAX_BATCH * max_small_len,
+                max_workers,
+                &mut verified.entries,
+            )?;
+        }
+
+        Ok(hashed_count)
     }
 }
 
@@ -1332,6 +1817,262 @@ mod tests {
         assert_eq!(
             opened.get("embed_tokens.weight").unwrap().1,
             &shared_bytes[..4096]
+        );
+
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn plan_device_preverify_tier_enforces_strict_3gib_ram_bound() {
+        assert_eq!(plan_device_preverify_tier(4096, 0, 16), (0, 0));
+        assert_eq!(plan_device_preverify_tier(0, 20, 16), (3, 8));
+
+        // 4 KiB small ranges: full 16 workers x 8-way AVX2 batching (512 KiB << 3 GiB).
+        let (w_4k, b_4k) = plan_device_preverify_tier(4 * 1024, 256, 16);
+        assert_eq!((w_4k, b_4k), (16, 8));
+        assert!(w_4k * b_4k * 4 * 1024 <= DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES);
+
+        // Exact 24 MiB threshold: 16 workers x 8 items x 24 MiB == 3 GiB exact.
+        let (w_24m, b_24m) = plan_device_preverify_tier(24 * 1024 * 1024, 128, 16);
+        assert_eq!((w_24m, b_24m), (16, 8));
+        assert_eq!(
+            w_24m * b_24m * 24 * 1024 * 1024,
+            DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES
+        );
+
+        // 340 MiB NVFP4 w13 ranges (20 layers): 1 worker x 8-way AVX2 = 2,720 MiB <= 3,072 MiB.
+        let len_340m = 340 * 1024 * 1024;
+        let (w_340m, b_340m) = plan_device_preverify_tier(len_340m, 20, 16);
+        assert_eq!((w_340m, b_340m), (1, 8));
+        assert!(w_340m * b_340m * len_340m <= DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES);
+
+        // 162 MiB NVFP4 w2 ranges (20 layers): 2 workers x 8-way AVX2 = 2,592 MiB <= 3,072 MiB.
+        let len_162m = 162 * 1024 * 1024;
+        let (w_162m, b_162m) = plan_device_preverify_tier(len_162m, 20, 16);
+        assert_eq!((w_162m, b_162m), (2, 8));
+        assert!(w_162m * b_162m * len_162m <= DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES);
+
+        // Oversized > 3 GiB single range falls back to (1, 1) streaming mode.
+        let len_4g = 4 * 1024 * 1024 * 1024;
+        assert_eq!(plan_device_preverify_tier(len_4g, 2, 16), (1, 1));
+
+        // Exhaustive sweep across sizes, counts, and host thread counts (>16 clamped to 16).
+        for &byte_len in &[
+            1usize,
+            4096,
+            65536,
+            14 * 1024 * 1024,
+            24 * 1024 * 1024,
+            25 * 1024 * 1024,
+            41 * 1024 * 1024,
+            162 * 1024 * 1024,
+            324 * 1024 * 1024,
+            340 * 1024 * 1024,
+            648 * 1024 * 1024,
+            884 * 1024 * 1024,
+            2 * 1024 * 1024 * 1024,
+            DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES,
+        ] {
+            for &count in &[1usize, 2, 4, 7, 8, 9, 20, 128] {
+                for &workers in &[1usize, 2, 4, 16, 64] {
+                    let (active_w, batch_w) = plan_device_preverify_tier(byte_len, count, workers);
+                    assert!((1..=DEVICE_PREVERIFY_MAX_WORKERS).contains(&active_w));
+                    assert!((1..=DEVICE_PREVERIFY_MAX_BATCH).contains(&batch_w));
+                    assert!(
+                        active_w
+                            .checked_mul(batch_w)
+                            .and_then(|n| n.checked_mul(byte_len))
+                            .is_some_and(|total| total <= DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES),
+                        "exceeded 3 GiB bound for len={byte_len}, count={count}, workers={workers}: ({active_w}, {batch_w})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preverify_device_ranges_batches_equal_lengths_deduplicates_and_detects_bit_flip() {
+        use crate::execution_package::DeviceRangeDescriptor;
+
+        let directory = std::env::temp_dir().join(format!(
+            "sm80-device-preverify-batch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let mut shard: Vec<u8> = (0usize..256 * 1024)
+            .map(|i| ((i.wrapping_mul(73) ^ (i >> 5) ^ 0x5a) & 0xff) as u8)
+            .collect();
+        let shard_path = directory.join("model.safetensors");
+        std::fs::write(&shard_path, &shard).unwrap();
+
+        let mut device_descs = Vec::new();
+        // 20 equal-length 4096-byte ranges (2x8 + 1x4 AVX2 batches)
+        for idx in 0..20usize {
+            let offset = idx * 4096;
+            device_descs.push(DeviceTensorDescriptor {
+                name: format!("layers.{idx}.w13"),
+                dtype: DType::U8,
+                shape: vec![NonZeroU64::new(4096).unwrap()],
+                layout: Layout::RowMajor,
+                range_count: 1,
+                zero_tail_bytes: 0,
+                ranges: vec![DeviceRangeDescriptor {
+                    file: "model.safetensors".to_owned(),
+                    offset: offset as u64,
+                    byte_length: 4096,
+                    sha256: sha256(&shard[offset..offset + 4096]),
+                }],
+            });
+        }
+        // 9 equal-length 513-byte unaligned ranges + 1 duplicate alias of layers.0.w13
+        let base_unaligned = 100 * 1024usize;
+        for idx in 0..9usize {
+            let offset = base_unaligned + idx * 521;
+            device_descs.push(DeviceTensorDescriptor {
+                name: format!("layers.{idx}.unaligned"),
+                dtype: DType::U8,
+                shape: vec![NonZeroU64::new(513).unwrap()],
+                layout: Layout::RowMajor,
+                range_count: 1,
+                zero_tail_bytes: 0,
+                ranges: vec![DeviceRangeDescriptor {
+                    file: "model.safetensors".to_owned(),
+                    offset: offset as u64,
+                    byte_length: 513,
+                    sha256: sha256(&shard[offset..offset + 513]),
+                }],
+            });
+        }
+        device_descs.push(DeviceTensorDescriptor {
+            name: "tied_alias".to_owned(),
+            dtype: DType::U8,
+            shape: vec![NonZeroU64::new(4096).unwrap()],
+            layout: Layout::RowMajor,
+            range_count: 1,
+            zero_tail_bytes: 0,
+            ranges: vec![DeviceRangeDescriptor {
+                file: "model.safetensors".to_owned(),
+                offset: 0,
+                byte_length: 4096,
+                sha256: sha256(&shard[..4096]),
+            }],
+        });
+
+        let ht = HostTensors::open_with_device(&[], &device_descs, &directory).unwrap();
+        let mut verified = VerifiedDeviceRanges::new();
+        let newly_hashed = ht.preverify_device_ranges_into(&mut verified).unwrap();
+        // 20 + 9 unique ranges (tied_alias shares offset=0, len=4096).
+        assert_eq!(newly_hashed, 29);
+        assert_eq!(verified.len(), 29);
+
+        // Second call (e.g. DP=2 Replica 1 or incremental DSpark merge) hashes 0 duplicates.
+        assert_eq!(ht.preverify_device_ranges_into(&mut verified).unwrap(), 0);
+
+        for desc in &device_descs {
+            let (_, sources) = ht.device(&desc.name).unwrap();
+            assert_eq!(
+                verified.get_for_source(&sources[0]),
+                Some(desc.ranges[0].sha256),
+                "digest mismatch for {}",
+                desc.name
+            );
+        }
+
+        // Flip 1 bit in layers.13.w13 on disk before opening + pre-verifying:
+        // preverify_device_ranges stores the mutated disk digest so downstream load
+        // catches the exact mismatch only on layers.13.w13.
+        shard[13 * 4096 + 777] ^= 0x01;
+        std::fs::write(&shard_path, &shard).unwrap();
+        let ht_corrupt = HostTensors::open_with_device(&[], &device_descs, &directory).unwrap();
+        let verified_corrupt = ht_corrupt.preverify_device_ranges(None).unwrap();
+        for desc in &device_descs {
+            let (_, sources) = ht_corrupt.device(&desc.name).unwrap();
+            let actual = verified_corrupt.get_for_source(&sources[0]).unwrap();
+            if desc.name == "layers.13.w13" {
+                assert_ne!(actual, desc.ranges[0].sha256);
+                assert_eq!(actual, sha256(&shard[13 * 4096..14 * 4096]));
+            } else {
+                assert_eq!(actual, desc.ranges[0].sha256);
+            }
+        }
+
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn preverify_device_ranges_invalidates_when_backing_file_replaced_or_modified() {
+        use crate::execution_package::DeviceRangeDescriptor;
+        use std::time::Duration;
+
+        let directory = std::env::temp_dir().join(format!(
+            "sm80-device-preverify-inval-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let shard_path = directory.join("weights.safetensors");
+        let original: Vec<u8> = (0usize..16 * 1024)
+            .map(|i| ((i.wrapping_mul(29) ^ 0x11) & 0xff) as u8)
+            .collect();
+        std::fs::write(&shard_path, &original).unwrap();
+
+        let device_descs = vec![DeviceTensorDescriptor {
+            name: "layers.0.wq".to_owned(),
+            dtype: DType::U8,
+            shape: vec![NonZeroU64::new(8192).unwrap()],
+            layout: Layout::RowMajor,
+            range_count: 1,
+            zero_tail_bytes: 0,
+            ranges: vec![DeviceRangeDescriptor {
+                file: "weights.safetensors".to_owned(),
+                offset: 0,
+                byte_length: 8192,
+                sha256: sha256(&original[..8192]),
+            }],
+        }];
+
+        let ht1 = HostTensors::open_with_device(&[], &device_descs, &directory).unwrap();
+        let verified = ht1.preverify_device_ranges(None).unwrap();
+        let (_, src1) = ht1.device("layers.0.wq").unwrap();
+        assert_eq!(
+            verified.get_for_source(&src1[0]),
+            Some(device_descs[0].ranges[0].sha256)
+        );
+
+        // 1. Atomic replacement via rename (same length, new inode, 1-bit flip).
+        let tmp_path = directory.join("weights.safetensors.tmp");
+        let mut replaced = original.clone();
+        replaced[42] ^= 0x80;
+        std::fs::write(&tmp_path, &replaced).unwrap();
+        std::fs::rename(&tmp_path, &shard_path).unwrap();
+
+        let ht2 = HostTensors::open_with_device(&[], &device_descs, &directory).unwrap();
+        let (_, src2) = ht2.device("layers.0.wq").unwrap();
+        assert_eq!(
+            verified.get_for_source(&src2[0]),
+            None,
+            "replaced file with new inode must miss VerifiedDeviceRanges"
+        );
+
+        // 2. In-place modification on the open file (same inode, same length, bumped mtime).
+        let verified2 = ht2.preverify_device_ranges(None).unwrap();
+        assert!(verified2.get_for_source(&src2[0]).is_some());
+        {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&shard_path)
+                .unwrap();
+            let old_mtime = f.metadata().unwrap().modified().unwrap();
+            f.write_all_at(&[replaced[0] ^ 0x01], 0).unwrap();
+            f.set_modified(old_mtime + Duration::from_secs(2)).unwrap();
+        }
+        assert_eq!(
+            verified2.get_for_source(&src2[0]),
+            None,
+            "in-place modified file must miss VerifiedDeviceRanges on live FD"
         );
 
         std::fs::remove_dir_all(&directory).unwrap();

@@ -33,7 +33,9 @@ use crate::cuda::{
 use crate::execution_package::{
     DType, DeviceTensorDescriptor, ExecutionShape, Layout, PackageError, ValidatedPackage, sha256,
 };
-use crate::host_tensors::{DeviceRangeSource, HostTensors, drop_device_range_page_cache};
+use crate::host_tensors::{
+    DeviceRangeSource, HostTensors, VerifiedDeviceRanges, drop_device_range_page_cache,
+};
 
 use super::{DEVICE_RESERVE_BYTES, DeviceFootprint, ExecutorError};
 
@@ -170,6 +172,10 @@ pub struct Inkling2ExecutorOptions {
     pub cublaslt_library: Option<PathBuf>,
     pub host_dir: Option<PathBuf>,
     pub host_tensors: Option<Arc<HostTensors>>,
+    /// Optional pre-verified external device-range SHA-256 digests shared across `DP=2`
+    /// replicas (default `None`; when `None` and external checkpoint ranges are used,
+    /// [`Inkling2Executor::load`] pre-verifies `HostTensors` in parallel automatically).
+    pub verified_ranges: Option<Arc<VerifiedDeviceRanges>>,
     /// When `true` (e.g. concurrent `DP=2` startup), suppresses per-range `POSIX_FADV_DONTNEED`
     /// during weight loading so Replica 0 does not evict shared checkpoint pages before
     /// Replica 1 reads them; the caller drops device-only page cache once all replicas finish.
@@ -196,6 +202,7 @@ impl Default for Inkling2ExecutorOptions {
             cublaslt_library: None,
             host_dir: None,
             host_tensors: None,
+            verified_ranges: None,
             defer_page_cache_drop: false,
             #[cfg(test)]
             use_mock_blas: false,
@@ -878,7 +885,18 @@ impl<'ctx> Inkling2Executor<'ctx> {
             });
         }
 
+        let mut options = options;
         let host_tensors = resolve_host_tensors(package, &options)?;
+        let verified_ranges = match (&options.verified_ranges, &host_tensors) {
+            (Some(shared), _) => Some(Arc::clone(shared)),
+            (None, Some(ht)) => {
+                let verified = ht
+                    .preverify_device_ranges(None)
+                    .map_err(map_host_tensor_error)?;
+                Some(Arc::new(verified))
+            }
+            (None, None) => None,
+        };
         let stream = ctx.stream()?;
         let mut blas = {
             #[cfg(test)]
@@ -907,9 +925,13 @@ impl<'ctx> Inkling2Executor<'ctx> {
             &scratch.marlin_scale_max,
             package,
             host_tensors.as_ref(),
+            verified_ranges.as_deref(),
             fused_projections_active,
             options.defer_page_cache_drop,
         )?;
+        // Drop load-only range digest metadata so steady-state serving retains zero overhead.
+        options.verified_ranges = None;
+        options.host_tensors = None;
         let pools = allocate_state_pools(ctx, &stream, &options)?;
 
         // Optional P23 static tuning load + startup-only cuBLASLt autotuning.
@@ -3654,10 +3676,20 @@ fn check_tensor_meta(
     Ok(())
 }
 
+fn map_host_tensor_error(err: crate::host_tensors::HostTensorError) -> ExecutorError {
+    match err {
+        crate::host_tensors::HostTensorError::Io { path, source } => {
+            ExecutorError::Io { path, source }
+        }
+        crate::host_tensors::HostTensorError::Package(pkg) => ExecutorError::Package(pkg),
+    }
+}
+
 fn verify_and_read_range(
     tensor_name: &str,
     range: &crate::execution_package::DeviceRangeDescriptor,
     source: &DeviceRangeSource<'_>,
+    verified_ranges: Option<&VerifiedDeviceRanges>,
     defer_page_cache_drop: bool,
 ) -> Result<Vec<u8>, ExecutorError> {
     let mut buf = vec![0_u8; source.byte_length];
@@ -3668,7 +3700,11 @@ fn verify_and_read_range(
             path: source.path.to_path_buf(),
             source: err,
         })?;
-    if sha256(&buf) != range.sha256 {
+    let actual = match verified_ranges.and_then(|vr| vr.get_for_source(source)) {
+        Some(cached_digest) => cached_digest,
+        None => sha256(&buf),
+    };
+    if actual != range.sha256 {
         return Err(ExecutorError::Package(PackageError::HashMismatch(
             tensor_name.to_owned(),
         )));
@@ -3727,6 +3763,7 @@ struct TensorLoader<'a, 'ctx> {
     stream: &'a Stream<'ctx>,
     package: &'a ValidatedPackage<'a>,
     host_tensors: Option<&'a Arc<HostTensors>>,
+    verified_ranges: Option<&'a VerifiedDeviceRanges>,
     defer_page_cache_drop: bool,
     uploader: ChunkUploader<'ctx>,
 }
@@ -3812,7 +3849,13 @@ impl<'a, 'ctx> TensorLoader<'a, 'ctx> {
             let width = std::mem::size_of::<T>();
             let mut elem_cursor = dst_elem_offset;
             for (range, source) in desc.ranges.iter().zip(&sources) {
-                let bytes = verify_and_read_range(name, range, source, self.defer_page_cache_drop)?;
+                let bytes = verify_and_read_range(
+                    name,
+                    range,
+                    source,
+                    self.verified_ranges,
+                    self.defer_page_cache_drop,
+                )?;
                 self.uploader
                     .upload_bytes_into(self.stream, &bytes, dst, elem_cursor)?;
                 elem_cursor += bytes.len() / width;
@@ -3835,6 +3878,7 @@ impl<'a, 'ctx> TensorLoader<'a, 'ctx> {
         read_host_bf16_tensor(
             self.package,
             self.host_tensors.map(Arc::as_ref),
+            self.verified_ranges,
             name,
             expected_shape,
             self.defer_page_cache_drop,
@@ -3876,6 +3920,7 @@ impl<'a, 'ctx> TensorLoader<'a, 'ctx> {
                     name,
                     range,
                     source,
+                    self.verified_ranges,
                     self.defer_page_cache_drop,
                 )?);
             }
@@ -3924,8 +3969,27 @@ impl<'a, 'ctx> TensorLoader<'a, 'ctx> {
                 Layout::RowMajor,
             )?;
             // Hash-verify every backing checkpoint range before trusting `embed.weight`.
+            // When `verified_ranges` already hashed this open-FD range, check the cached
+            // digest directly without allocating and reading 926 MB into a throwaway Vec<u8>.
             for (range, source) in desc.ranges.iter().zip(&sources) {
-                let _ = verify_and_read_range(NAME, range, source, self.defer_page_cache_drop)?;
+                if let Some(cached_digest) = self
+                    .verified_ranges
+                    .and_then(|vr| vr.get_for_source(source))
+                {
+                    if cached_digest != range.sha256 {
+                        return Err(ExecutorError::Package(PackageError::HashMismatch(
+                            NAME.to_owned(),
+                        )));
+                    }
+                } else {
+                    let _ = verify_and_read_range(
+                        NAME,
+                        range,
+                        source,
+                        None,
+                        self.defer_page_cache_drop,
+                    )?;
+                }
             }
             return Ok(EmbedSource::DeviceRanges {
                 host_tensors: Arc::clone(host),
@@ -3944,6 +4008,7 @@ fn load_and_preprocess_weights<'ctx>(
     scale_max: &DeviceBuffer<'ctx, u32>,
     package: &ValidatedPackage<'_>,
     host_tensors: Option<&Arc<HostTensors>>,
+    verified_ranges: Option<&VerifiedDeviceRanges>,
     fused_projections: bool,
     defer_page_cache_drop: bool,
 ) -> Result<ModelWeights<'ctx>, ExecutorError> {
@@ -3952,6 +4017,7 @@ fn load_and_preprocess_weights<'ctx>(
         stream,
         package,
         host_tensors,
+        verified_ranges,
         defer_page_cache_drop,
         uploader: ChunkUploader::new(ctx)?,
     };
@@ -4407,6 +4473,7 @@ fn load_and_preprocess_weights<'ctx>(
 fn read_host_bf16_tensor(
     package: &ValidatedPackage<'_>,
     host_tensors: Option<&HostTensors>,
+    verified_ranges: Option<&VerifiedDeviceRanges>,
     name: &str,
     expected_shape: &[u64],
     defer_page_cache_drop: bool,
@@ -4445,6 +4512,7 @@ fn read_host_bf16_tensor(
                 name,
                 range,
                 source,
+                verified_ranges,
                 defer_page_cache_drop,
             )?);
         }
@@ -4485,9 +4553,21 @@ pub fn read_unembed_host_bf16_with_drop(
     host_tensors: Option<&HostTensors>,
     defer_page_cache_drop: bool,
 ) -> Result<Vec<u16>, ExecutorError> {
+    read_unembed_host_bf16_verified(package, host_tensors, None, defer_page_cache_drop)
+}
+
+/// Same as [`read_unembed_host_bf16_with_drop`], reusing pre-verified external checkpoint
+/// range digests from `verified_ranges` when present.
+pub fn read_unembed_host_bf16_verified(
+    package: &ValidatedPackage<'_>,
+    host_tensors: Option<&HostTensors>,
+    verified_ranges: Option<&VerifiedDeviceRanges>,
+    defer_page_cache_drop: bool,
+) -> Result<Vec<u16>, ExecutorError> {
     read_host_bf16_tensor(
         package,
         host_tensors,
+        verified_ranges,
         "model.llm.unembed.weight",
         &[VOCAB_SIZE as u64, HIDDEN_SIZE as u64],
         defer_page_cache_drop,

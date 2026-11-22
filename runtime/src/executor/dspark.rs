@@ -36,7 +36,7 @@ use crate::cuda::{
 use crate::execution_package::{
     DType, ExecutionShape, Layout, PackageError, ValidatedPackage, sha256,
 };
-use crate::host_tensors::{HostTensors, drop_device_range_page_cache};
+use crate::host_tensors::{HostTensors, VerifiedDeviceRanges, drop_device_range_page_cache};
 
 use super::manifest::{KernelManifest, KernelSpec};
 use super::mtp::{AdaptiveMtpConfig, ForcedRows, forced_accept, should_stop_adaptive};
@@ -600,6 +600,29 @@ pub fn load_or_compute_folded_markov_head_with_drop(
     cache_dir: Option<&Path>,
     defer_page_cache_drop: bool,
 ) -> Result<Arc<FoldedMarkovHead>, ExecutorError> {
+    load_or_compute_folded_markov_head_verified(
+        package,
+        host_tensors,
+        unembed_host_bf16,
+        dims,
+        draft_vocab,
+        cache_dir,
+        None,
+        defer_page_cache_drop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn load_or_compute_folded_markov_head_verified(
+    package: &ValidatedPackage<'_>,
+    host_tensors: Option<&HostTensors>,
+    unembed_host_bf16: &[u16],
+    dims: &DSparkModelDims,
+    draft_vocab: Option<&DraftVocab>,
+    cache_dir: Option<&Path>,
+    verified_ranges: Option<&VerifiedDeviceRanges>,
+    defer_page_cache_drop: bool,
+) -> Result<Arc<FoldedMarkovHead>, ExecutorError> {
     if dims.vocab_size == 0 || dims.hidden_size == 0 || dims.markov_rank == 0 {
         return Err(ExecutorError::InvalidPackage(
             "load_or_compute_folded_markov_head dimensions must be nonzero".to_owned(),
@@ -608,6 +631,7 @@ pub fn load_or_compute_folded_markov_head_with_drop(
     let hidden_out_w_host = read_bf16_tensor_with_drop(
         package,
         host_tensors,
+        verified_ranges,
         "markov_head.hidden_out.weight",
         &[dims.hidden_size, dims.markov_rank],
         defer_page_cache_drop,
@@ -615,6 +639,7 @@ pub fn load_or_compute_folded_markov_head_with_drop(
     let hidden_out_b_host = read_bf16_tensor_with_drop(
         package,
         host_tensors,
+        verified_ranges,
         "markov_head.hidden_out.bias",
         &[dims.hidden_size],
         defer_page_cache_drop,
@@ -967,6 +992,9 @@ pub struct DSparkOptions {
     pub draft_vocab: Option<Arc<DraftVocab>>,
     /// Host/checkpoint tensor store for `--reference-weights` `device_tensor` records.
     pub host_tensors: Option<Arc<HostTensors>>,
+    /// Optional pre-verified external device-range SHA-256 digests shared across `DP=2`
+    /// replicas (default `None`; pre-verified in parallel automatically on load when `None`).
+    pub verified_ranges: Option<Arc<VerifiedDeviceRanges>>,
     /// Optional explicit path to `libcublasLt.so`.
     pub cublas_library: Option<PathBuf>,
     /// Maximum tokens absorbed per internal chunk in `absorb_committed` (default `512`).
@@ -997,6 +1025,7 @@ impl Default for DSparkOptions {
             max_drafts: DSPARK_MAX_DRAFTS,
             draft_vocab: None,
             host_tensors: None,
+            verified_ranges: None,
             cublas_library: None,
             max_absorb_tokens: DSPARK_DEFAULT_MAX_ABSORB_TOKENS,
             cublas_workspace_bytes: DSPARK_CUBLAS_WORKSPACE_BYTES,
@@ -1925,7 +1954,19 @@ impl<'ctx> DSparkDrafter<'ctx> {
 
         let mut options = options;
         let defer_drop = options.defer_page_cache_drop;
+        if options.verified_ranges.is_none()
+            && let Some(ht) = options.host_tensors.as_deref()
+        {
+            let verified = ht.preverify_device_ranges(None).map_err(|err| match err {
+                crate::host_tensors::HostTensorError::Io { path, source } => {
+                    ExecutorError::Io { path, source }
+                }
+                crate::host_tensors::HostTensorError::Package(pkg) => ExecutorError::Package(pkg),
+            })?;
+            options.verified_ranges = Some(Arc::new(verified));
+        }
         let host = options.host_tensors.as_deref();
+        let verified_ranges = options.verified_ranges.as_deref();
         let h = dims.hidden_size;
         let q = dims.q_dim();
         let kv = dims.kv_dim();
@@ -1942,13 +1983,27 @@ impl<'ctx> DSparkDrafter<'ctx> {
         let fuse_weight_host = read_bf16_tensor_with_drop(
             package,
             host,
+            verified_ranges,
             "fuse_weight",
             &[DSPARK_NUM_LAYERS + 1, DSPARK_NUM_TAPS],
             defer_drop,
         )?;
-        let mask_embed_host =
-            read_bf16_tensor_with_drop(package, host, "mask_embed", &[h], defer_drop)?;
-        let norm_host = read_bf16_tensor_with_drop(package, host, "norm.weight", &[h], defer_drop)?;
+        let mask_embed_host = read_bf16_tensor_with_drop(
+            package,
+            host,
+            verified_ranges,
+            "mask_embed",
+            &[h],
+            defer_drop,
+        )?;
+        let norm_host = read_bf16_tensor_with_drop(
+            package,
+            host,
+            verified_ranges,
+            "norm.weight",
+            &[h],
+            defer_drop,
+        )?;
 
         let fuse_weight = upload_u16(ctx, &stream, &fuse_weight_host)?;
         let mask_embed = upload_u16(ctx, &stream, &mask_embed_host)?;
@@ -1960,7 +2015,14 @@ impl<'ctx> DSparkDrafter<'ctx> {
             let load_t =
                 |suffix: &str, shape: &[usize]| -> Result<DeviceBuffer<'ctx, u16>, ExecutorError> {
                     let name = format!("{p}.{suffix}");
-                    let data = read_bf16_tensor_with_drop(package, host, &name, shape, defer_drop)?;
+                    let data = read_bf16_tensor_with_drop(
+                        package,
+                        host,
+                        verified_ranges,
+                        &name,
+                        shape,
+                        defer_drop,
+                    )?;
                     upload_u16(ctx, &stream, &data)
                 };
             layers_vec.push(DSparkLayerWeights {
@@ -1989,6 +2051,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
         let markov_dflare_norm_host = read_bf16_tensor_with_drop(
             package,
             host,
+            verified_ranges,
             "markov_head.dflare_norm.weight",
             &[h],
             defer_drop,
@@ -1996,6 +2059,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
         let markov_w1_host = read_bf16_tensor_with_drop(
             package,
             host,
+            verified_ranges,
             "markov_head.markov_w1.weight",
             &[dims.vocab_size, rank],
             defer_drop,
@@ -2003,6 +2067,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
         let rnn_proj_w_host = read_bf16_tensor_with_drop(
             package,
             host,
+            verified_ranges,
             "markov_head.rnn_proj.weight",
             &[rnn_out, rnn_in],
             defer_drop,
@@ -2010,6 +2075,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
         let rnn_proj_b_host = read_bf16_tensor_with_drop(
             package,
             host,
+            verified_ranges,
             "markov_head.rnn_proj.bias",
             &[rnn_out],
             defer_drop,
@@ -2017,6 +2083,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
         let hidden_out_w_host = read_bf16_tensor_with_drop(
             package,
             host,
+            verified_ranges,
             "markov_head.hidden_out.weight",
             &[h, rank],
             defer_drop,
@@ -2024,6 +2091,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
         let hidden_out_b_host = read_bf16_tensor_with_drop(
             package,
             host,
+            verified_ranges,
             "markov_head.hidden_out.bias",
             &[h],
             defer_drop,
@@ -2275,10 +2343,11 @@ impl<'ctx> DSparkDrafter<'ctx> {
         };
 
         let slots = vec![SlotState::default(); options.max_slots];
-        // Release load-only host Arcs (`~412 MiB` precomputed_fold + DSpark HostTensors) so
-        // live serving retains zero temporary host weight memory.
+        // Release load-only host Arcs (`~412 MiB` precomputed_fold + DSpark HostTensors +
+        // VerifiedDeviceRanges) so live serving retains zero temporary host weight metadata.
         options.precomputed_fold = None;
         options.host_tensors = None;
+        options.verified_ranges = None;
 
         Ok(Self {
             context: ctx,
@@ -3394,6 +3463,7 @@ fn topk_splits_for_vocab(v_active: usize) -> usize {
 fn read_bf16_tensor_with_drop(
     package: &ValidatedPackage<'_>,
     host: Option<&HostTensors>,
+    verified_ranges: Option<&VerifiedDeviceRanges>,
     name: &str,
     expected_shape: &[usize],
     defer_page_cache_drop: bool,
@@ -3420,7 +3490,11 @@ fn read_bf16_tensor_with_drop(
                         path: source.path.to_path_buf(),
                         source: err,
                     })?;
-                if sha256(&assembled[start..]) != range_desc.sha256 {
+                let actual = match verified_ranges.and_then(|vr| vr.get_for_source(source)) {
+                    Some(cached_digest) => cached_digest,
+                    None => sha256(&assembled[start..]),
+                };
+                if actual != range_desc.sha256 {
                     return Err(ExecutorError::Package(PackageError::HashMismatch(
                         name.to_owned(),
                     )));
@@ -3919,6 +3993,7 @@ mod tests {
             max_drafts: 7,
             draft_vocab: None,
             host_tensors: None,
+            verified_ranges: None,
             cublas_library: None,
             max_absorb_tokens: dims.sliding_window + 1,
             cublas_workspace_bytes: 4096,
