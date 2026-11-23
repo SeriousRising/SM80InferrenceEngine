@@ -1,5 +1,11 @@
 # Next steps
 
+## November 22 DSpark MarkovHead
+
+| Unit | Scope and evidence | State | Subagent model, effort and review rounds |
+|---|---|---|---|
+| **IK26** | Documented and tested the FP32 warp-tree dot and conditioned FP64 comparison. Added single-row tap gather coverage and no-op rejection for all nine cases. The SM80 build reports 0 B stack and spills for all 49 `inkling_ops_cuda` kernels and 64 registers for the fused head. | Round 1 fixes prepared for review. SM80 execution pending. | Codex GPT-6.2 Sol high for the Round 1 fixes. One review round received. |
+
 ## November 22 Inkling-2-Mini Wave-5 (`IK21`–`IK24`) SM80 Kernel & Strided-Batched Executor Hill-Climb Complete (`main` `8d7cdb8`; Colab A100 Qualified, VM131 `:18420` Untouched)
 
 Experiment workspace: `.local/hillclimb-inkling2/` (`THEORY.md`, `scripts/run_wave5_a100_qualify.py` defaulting to dry-run, `results/wave5-a100/ledger-wave5-a100.jsonl` across 67 runs: 27 interleaved `sm80-generate` + 6 interleaved `sm80-serve` + 2 `nsys` + 32 Round-1 screening runs, plus 4 `nsys` node traces). Committed Colab A100 (`40 GiB` HBM2 `1,555 GB/s`, `108` SMs, `400 W`, `dp=1`) receipt: [`baselines/2026-11-22-inkling2-wave5-a100.json`](baselines/2026-11-22-inkling2-wave5-a100.json) (recorded separately from VM131 `2×` CMP 170HX `74`-SM `175 W` `DP=2` receipt [`baselines/2026-11-22-inkling2-wave2-wave3-vm131.json`](baselines/2026-11-22-inkling2-wave2-wave3-vm131.json) and Wave-4 `80 GiB` HBM2e receipt [`baselines/2026-11-22-inkling2-wave4-a100.json`](baselines/2026-11-22-inkling2-wave4-a100.json) per [`docs/colab-a100-dev.md`](docs/colab-a100-dev.md)). Zero Colab sessions are active (`Active assignments: 0`, `0.00/hr`), and VM131 production `:18420` (`sm80-serve-all21`, `pid 3738679`) remained untouched.

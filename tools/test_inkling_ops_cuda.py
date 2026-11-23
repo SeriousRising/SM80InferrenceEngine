@@ -2,7 +2,7 @@
 
 Default behavior is a dry run (writes no files, requires no GPU/nvcc/torch).
 Pass --execute in an approved SM80 GPU window to compile both cubins, verify
-parity against NumPy references across all 47 kernels, and
+parity against NumPy references across all 49 kernels, and
 measure GPU latency per case.
 """
 
@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools import reference_inkling2 as ref
+from tools.reference_layer0 import bf16_ulp
 from tools.inkling_ops_cuda import (
     DSPARK_INTERMEDIATE,
     GATE_RANK,
@@ -877,6 +878,303 @@ IK21_CHECKS = ((ATTENTION_IK21, check_ik21_attention), (GATES_IK21, check_ik21_g
                (FIR_IK21, check_ik21_fir))
 
 
+MARKOV_IK26 = {
+    "group": "ik26_markov_head",
+    "kernels": ["dspark_markov_head_argmax_split_cuda"],
+    "cases": [
+        {"b": b, "v_active": active, "v_stride": stride, "splits": splits,
+         "rank_aug": rank_aug, "cap": cap}
+        for b, active, stride, splits, rank_aug, cap in (
+            (1, UNPADDED_VOCAB_SIZE, VOCAB_SIZE, 64, 264, SOFTCAP),
+            (3, UNPADDED_VOCAB_SIZE, VOCAB_SIZE, 64, 264, SOFTCAP),
+            (4, UNPADDED_VOCAB_SIZE, VOCAB_SIZE, 64, 264, SOFTCAP),
+            (5, UNPADDED_VOCAB_SIZE, VOCAB_SIZE, 128, 264, SOFTCAP),
+            (8, UNPADDED_VOCAB_SIZE, VOCAB_SIZE, 216, 264, 0.0),
+            (14, UNPADDED_VOCAB_SIZE, VOCAB_SIZE, 64, 264, SOFTCAP),
+            (14, UNPADDED_VOCAB_SIZE, VOCAB_SIZE, 32, 257, SOFTCAP),
+            (1, UNPADDED_VOCAB_SIZE, VOCAB_SIZE, 128, 257, 0.0),
+            (8, 65000, 65536, 32, 264, SOFTCAP), (5, 65000, 65536, 216, 257, 0.0),
+        )
+    ],
+}
+TAPS_IK26 = {
+    "group": "ik26_gather_taps",
+    "kernels": ["dspark_gather_taps_cuda"],
+    "cases": [
+        {"num_rows": n, "row_elems": elems, "use_dst_rows": scatter, "offset": offset}
+        for n, elems, scatter, offset in (
+            (1, 9216, 0, 0), (8, 9216, 0, 0), (8, 9216, 1, 0), (14, 9216, 1, 0),
+            (8, 9216, 0, 1), (5, 30, 0, 0), (5, 30, 1, 0), (0, 9216, 0, 0), (0, 30, 1, 0),
+        )
+    ],
+}
+DEFAULT_CASES.extend([MARKOV_IK26, TAPS_IK26])
+
+
+def _markov_dot(latent: np.ndarray, fold: np.ndarray, active: int, *, absolute: bool = False) -> np.ndarray:
+    """FP64 dot including col 256, optionally using absolute values for sum |x * w|."""
+    rank = MARKOV_RANK
+    lat = ref.bf16_to_float32(latent[:, :rank + 1]).astype(np.float64)
+    if absolute:
+        np.abs(lat, out=lat)
+    out = np.empty((latent.shape[0], active))
+    with np.errstate(invalid="ignore"):
+        for lo in range(0, active, 16384):
+            w = ref.bf16_to_float32(fold[lo:min(lo + 16384, active), :rank + 1]).astype(np.float64)
+            if absolute:
+                np.abs(w, out=w)
+            out[:, lo:lo + len(w)] = lat[:, :rank] @ w[:, :rank].T + lat[:, rank:rank + 1] * w[:, rank]
+    return out
+
+
+def _markov_dot_warp_f32(latent_aug_u16: np.ndarray, fold_weight_aug_u16: np.ndarray,
+                         v_active: int) -> np.ndarray:
+    """FP32 lane FMAs for k = lane*8 + [0..7], XOR adds at 16, 8, 4, 2, 1, then col-256 FMA.
+
+    The epilogue rounds this dot to BF16, adds BF16 base in FP32, rounds again to
+    BF16, and applies softcap with a final BF16 rounding. All rounding is ties-to-even.
+    """
+    rank = MARKOV_RANK
+    b = len(latent_aug_u16)
+    latent = ref.bf16_to_float32(latent_aug_u16[:, :rank + 1]).astype(np.float64)
+    x = latent[:, :rank].reshape(b, 1, 32, 8)
+    lanes = np.arange(32)
+    out = np.empty((b, v_active), np.float32)
+    with np.errstate(invalid="ignore", over="ignore", under="ignore"):
+        for lo in range(0, v_active, 4096):
+            fold = fold_weight_aug_u16[lo:min(lo + 4096, v_active), :rank + 1]
+            weights = ref.bf16_to_float32(fold).astype(np.float64)
+            w = weights[:, :rank].reshape(1, len(weights), 32, 8)
+            acc = np.zeros((b, len(weights), 32), np.float32)
+            # A BF16 product has at most 16 significant bits. The FP64 sum has enough
+            # precision for FP32 rounding, including at FP32 subnormal midpoints.
+            for k in range(8):
+                np.add(acc, x[..., k] * w[..., k], dtype=np.float64, out=acc)
+            for offset in (16, 8, 4, 2, 1):
+                acc += acc[..., lanes ^ offset]
+            np.add(acc[..., 0], latent[:, rank:rank + 1] * weights[:, rank],
+                   dtype=np.float64, out=out[:, lo:lo + len(weights)])
+    return out
+
+
+def _check_markov_fp64(latent: np.ndarray, fold: np.ndarray, dot: np.ndarray,
+                       out_argmax: np.ndarray) -> None:
+    """Check the conditioned dot tolerance and require the FP64 winner at a clear margin."""
+    active = dot.shape[1]
+    fp64 = _markov_dot(latent, fold, active)
+    l1_abs_products = _markov_dot(latent, fold, active, absolute=True)
+    tol = np.maximum(bf16_ulp(fp64), 8 * 2.0**-24 * l1_abs_products)
+    for values in (dot, ref.bf16_round(dot)):
+        np.testing.assert_array_equal(np.abs(values - fp64) <= tol, True,
+                                      err_msg="pre-softcap dot exceeds the conditioned tolerance")
+    if active > 1:
+        runner_up, winner = np.partition(fp64, -2, axis=1)[:, -2:].T
+        # Use the largest per-logit tolerance so the margin covers every competitor.
+        clear = winner - runner_up > 2 * tol.max(axis=1)
+        np.testing.assert_array_equal(out_argmax[clear], np.argmax(fp64, axis=1)[clear])
+
+
+def _fold_bits(fold: np.ndarray) -> np.ndarray:
+    """BF16 bits of a full fold_weight_aug, converted in row blocks to bound peak host memory."""
+    return np.concatenate([_bf16_bits(rows) for rows in np.array_split(fold, cdiv(len(fold), 16384))])
+
+
+def _upload_offset(io: Any, bits: np.ndarray, pad: int) -> Any:
+    """Upload flat BF16 behind `pad` leading elements, so pad=1 breaks 16-byte alignment."""
+    return io.upload(np.concatenate([np.zeros(pad, np.uint16), bits.ravel()]))[pad:]
+
+
+def _check_markov_fixture(io: Any, case: dict, latent: np.ndarray, fold: np.ndarray,
+                          base: np.ndarray) -> tuple[Any, np.ndarray, np.ndarray]:
+    """Match warp-tree dots through the unfused epilogue, then check the merged IDs."""
+    b, active, stride, splits, rank_aug, cap = (
+        case[k] for k in ("b", "v_active", "v_stride", "splits", "rank_aug", "cap"))
+    pad = case.get("fold_offset", 0)
+
+    def scratch() -> tuple[Any, Any]:
+        return (io.upload(np.full((b, splits), -1, np.int64)),
+                io.upload(np.full((b, splits), -1, np.int32)))
+
+    dot = _markov_dot_warp_f32(latent, fold, active)
+    bias_bits = np.zeros((b, stride), np.uint16)
+    bias_bits[:, :active] = _bf16_bits(dot)
+    logits = ref.bf16_round(ref.bf16_to_float32(base[:, :active]) + ref.bf16_round(dot))
+    expected = np.array([
+        reference_softcap_topk_row(row, v_active=active, cap=cap, bf16_mode=True, topk=1)[2]
+        for row in logits
+    ], dtype=np.int32)
+
+    base_d, latent_d = io.upload(base), io.upload(latent)
+    fold_d = _upload_offset(io, fold, pad)
+    keys, nans = scratch()
+
+    def split() -> None:
+        io.launch("dspark_markov_head_argmax_split_cuda", (splits, cdiv(b, 4), 1),
+                  base_d, latent_d, fold_d, keys, nans,
+                  b, stride, active, rank_aug, cap)
+
+    split()
+    old_keys, old_nans = scratch()
+    io.launch("dspark_add_bias_softcap_argmax_bf16_split_cuda", (splits, b, 1), base_d,
+              io.upload(bias_bits), old_keys, old_nans, stride, active, cap)
+    np.testing.assert_array_equal(io.download(keys), io.download(old_keys))
+    np.testing.assert_array_equal(io.download(nans), io.download(old_nans))
+    vocab = np.arange(active, 0, -1, dtype=np.int32) + 17
+    vocab_d, out = io.upload(vocab), io.upload(np.full(b, -1, np.int32))
+    for mapped in (1, 0):
+        io.launch("lm_argmax_softcap_bf16_merge_cuda", (b, 1, 1), keys, nans, out, vocab_d,
+                  splits, active, mapped)
+        np.testing.assert_array_equal(io.download(out), vocab[expected] if mapped else expected)
+    return split, dot, io.download(out)
+
+
+def check_ik26_markov_head(io: Any, case: dict) -> dict:
+    """Check the FP32 warp tree and BF16 epilogue, with a conditioned FP64 dot check."""
+    b, active, stride, rank_aug = (case[k] for k in ("b", "v_active", "v_stride", "rank_aug"))
+    rank = MARKOV_RANK
+    rng = np.random.default_rng(2601)
+
+    # Dyadic inputs keep every partial sum exact in FP32, so any summation order gives one dot.
+    # NaN fills the columns past 256, which must not be read. Vocab rows past V_active keep a
+    # zero bias, so reading one would let the base padding below win its split.
+    latent = np.full((14, rank_aug), np.nan, np.float32)
+    latent[:, :rank] = rng.integers(-8, 9, (14, rank)) / 8
+    latent[:, rank] = 1
+    fold = np.full((stride, rank_aug), np.nan, np.float32)
+    fold[active:, :rank + 1] = 0
+    fold[:active, :rank + 1] = rng.integers(-16, 17, (active, rank + 1), dtype=np.int8)
+    fold[:active, :rank + 1] /= 16
+    base = rng.standard_normal((14, stride), dtype=np.float32)
+    base[1, [3, active - 1]] = [5000, 10000]  # Tie only after softcap.
+    latent[2, :rank + 1] = 0
+    base[2, :] = -1
+    base[2, [1, active - 1]] = [-0.0, +0.0]
+    base[3, [4, active - 1]] = np.nan
+    latent[4, 17] = np.nan
+    base[5, :] = -np.inf
+    base[5, [7, active - 1]] = np.inf
+    latent[6, rank] = 2
+    base[:, active:] = np.resize(np.array([np.inf, 1e30, np.nan], np.float32), stride - active)
+
+    latent_bits, fold_bits, base_bits = _bf16_bits(latent[:b]), _fold_bits(fold), _bf16_bits(base[:b])
+    split, _, _ = _check_markov_fixture(io, case, latent_bits, fold_bits, base_bits)
+
+    # Zero base and cap expose the rounded dot in the split keys.
+    latent = np.zeros((b, rank_aug), np.float32)
+    latent[:, :rank] = np.tanh(rng.standard_normal((b, rank)))
+    latent[:, rank] = 1
+    fold[:active, :rank + 1] = rng.standard_normal((active, rank + 1), dtype=np.float32) / 4
+    latent_bits, fold_bits = _bf16_bits(latent), _fold_bits(fold)
+    _, dot, out = _check_markov_fixture(io, dict(case, cap=0.0), latent_bits, fold_bits,
+                                        np.zeros_like(base_bits))
+    _check_markov_fp64(latent_bits, fold_bits, dot, out)
+    return {"dspark_markov_head_argmax_split_cuda": split}
+
+
+def check_ik26_markov_cancellation(io: Any) -> None:
+    """Check cancellation within a lane and across the first XOR pair, with both signs."""
+    rank_aug = MARKOV_RANK + 1
+    case = dict(b=2, v_active=2, v_stride=2, splits=3, rank_aug=rank_aug, cap=0.0)
+    latent = np.ones((2, rank_aug), np.float32)
+    latent[1] = -1
+    latent_bits = _bf16_bits(latent)
+    base_bits = np.zeros((2, 2), np.uint16)
+    for columns, residual, winners in (
+        ([0, 1, 2], 0.0, [0, 1]),
+        ([0, 8, 128], 2.0**-27, [1, 0]),
+    ):
+        fold = np.zeros((2, rank_aug), np.float32)
+        fold[0, 0] = 2.0**-28
+        fold[1, columns] = [0.25, 2.0**-27, -0.25]
+        fold_bits = _bf16_bits(fold)
+        _, dot, out = _check_markov_fixture(io, case, latent_bits, fold_bits, base_bits)
+        np.testing.assert_array_equal(dot, [[2.0**-28, residual], [-2.0**-28, -residual]])
+        np.testing.assert_array_equal(out, winners)
+        _check_markov_fp64(latent_bits, fold_bits, dot, out)
+
+    # The intermediate product would overflow if either FP32 FMA were split into a multiply and add.
+    latent[:, [1, MARKOV_RANK]] *= np.float32(2.0**64)
+    fold = np.zeros((2, rank_aug), np.float32)
+    fold[:, 0] = -(2.0**127)
+    fold[0, 1] = fold[1, MARKOV_RANK] = 2.0**64
+    latent_bits, fold_bits = _bf16_bits(latent), _bf16_bits(fold)
+    _, dot, out = _check_markov_fixture(io, case, latent_bits, fold_bits, base_bits)
+    np.testing.assert_array_equal(dot, [[2.0**127, 2.0**127], [-(2.0**127), -(2.0**127)]])
+    np.testing.assert_array_equal(out, [0, 0])
+    _check_markov_fp64(latent_bits, fold_bits, dot, out)
+
+
+def check_ik26_markov_invalid(io: Any) -> None:
+    """Invalid shapes read nothing and leave merge-safe sentinels for rows below B only."""
+    splits, rows = 3, 6
+    poison = io.upload(np.full(8, 0x7fc0, np.uint16))
+    vocab = io.upload(np.array([100, 101, 102, 103] + [-999] * 32, np.int32))
+    for b, stride, active, rank_aug in ((5, 4, 4, 256), (5, 3, 4, 264), (5, 0, 0, 264),
+                                        (5, 0, -1, 264), (0, 8, 4, 264), (-3, 8, 4, 264)):
+        keys = io.upload(np.full((rows, splits), 77, np.int64))
+        nans = io.upload(np.full((rows, splits), 19, np.int32))
+        io.launch("dspark_markov_head_argmax_split_cuda", (splits, 2, 1), poison, poison, poison,
+                  keys, nans, b, stride, active, rank_aug, SOFTCAP)
+        expected_keys = np.full((rows, splits), 77, np.int64)
+        expected_nans = np.full((rows, splits), 19, np.int32)
+        expected_keys[:max(b, 0)] = 0
+        expected_nans[:max(b, 0)] = max(active, 0)
+        np.testing.assert_array_equal(io.download(keys), expected_keys)
+        np.testing.assert_array_equal(io.download(nans), expected_nans)
+        out = io.upload(np.full(rows, -7, np.int32))
+        io.launch("lm_argmax_softcap_bf16_merge_cuda", (rows, 1, 1), keys, nans, out, vocab,
+                  splits, active, 1)
+        np.testing.assert_array_equal(io.download(out), 100 if active > 0 else 0)
+
+
+def check_ik26_gather_taps(io: Any, case: dict) -> dict:
+    """Check gather and scatter rows, zero-fill for bad src rows and skips for bad dst rows."""
+    n, elems, scatter = (case[k] for k in ("num_rows", "row_elems", "use_dst_rows"))
+    pad = case.get("offset", 0)
+    rng = np.random.default_rng(2602)
+    # Rows at or past each limit exist in the buffers: src ones must not be copied, dst ones
+    # must not be written.
+    src_limit = 11
+    dst_limit = max(n - 1, 1)
+    copy_rows = max(n, 1)
+    src = rng.integers(0, 65536, (src_limit + 2, elems), dtype=np.uint16)
+    dst = np.full((n + 3, elems), 0xbeef, np.uint16)
+    src_rows = rng.integers(0, src_limit, copy_rows).astype(np.int32)
+    dst_rows = np.full(copy_rows, -1, np.int32)
+    if scatter:
+        if n >= 4:
+            dst_rows[1:n - 1] = rng.permutation(dst_limit)[:n - 2]
+            dst_rows[n - 1] = dst_limit
+        else:
+            dst_rows[:] = rng.permutation(copy_rows)
+    if n >= 4:
+        src_rows[[1, n - 2]] = [-1, src_limit]
+    expected = dst.copy()
+    for i in range(copy_rows):
+        d = int(dst_rows[i]) if scatter else i
+        if 0 <= d < dst_limit:
+            expected[d] = src[src_rows[i]] if 0 <= src_rows[i] < src_limit else 0
+
+    src_d, dst_d = _upload_offset(io, src, pad), _upload_offset(io, dst, pad)
+    src_rows_d, dst_rows_d = io.upload(src_rows), io.upload(dst_rows)
+
+    def launch(rows: int) -> None:
+        # One extra grid row checks the num_rows guard, and gives num_rows = 0 a valid grid.
+        io.launch("dspark_gather_taps_cuda", (rows + 1, cdiv(elems, 2048), 1), src_d, dst_d,
+                  src_rows_d, dst_rows_d, rows, elems, src_limit, dst_limit, scatter)
+
+    if n == 0:
+        launch(0)
+        np.testing.assert_array_equal(io.download(dst_d).reshape(dst.shape), dst)
+    # The zero-row fixture also checks a positive copy using the same buffers.
+    launch(copy_rows)
+    np.testing.assert_array_equal(io.download(dst_d).reshape(dst.shape), expected)
+    return {"dspark_gather_taps_cuda": partial(launch, n)}
+
+
+IK26_CHECKS = ((MARKOV_IK26, check_ik26_markov_head), (TAPS_IK26, check_ik26_gather_taps))
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", action="store_true")
@@ -1599,8 +1897,10 @@ def run_gpu(args: argparse.Namespace) -> dict[str, Any]:
                 print(json.dumps(rec))
         from tools.test_inkling_moe_cuda import _graph_time_us
 
+        check_ik26_markov_invalid(io)
+        check_ik26_markov_cancellation(io)
         timed_checks = ((ARGMAX_IK17, partial(check_greedy_argmax, compare_topk=True)),
-                        (GATE_IK17, check_gate_up_apply), *IK21_CHECKS)
+                        (GATE_IK17, check_gate_up_apply), *IK21_CHECKS, *IK26_CHECKS)
         for group, check in timed_checks:
             for case in group["cases"]:
                 for name, launch in check(io, case).items():

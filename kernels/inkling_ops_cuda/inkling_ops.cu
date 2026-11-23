@@ -2218,3 +2218,34 @@ extern "C" __global__ void __launch_bounds__(64) sconv4_advance_state_dual_cuda(
   advance_channel(blockIdx.x, c, v ? x1_ptr : x0_ptr, v ? st1_ptr : st0_ptr,
                   slot_ids_ptr, seq_starts_ptr, B, C);
 }
+
+// Copies src row src_rows[i] to dst row (use_dst_rows ? dst_rows[i] : i) of [*, row_elems] BF16
+// tap buffers. A src row outside 0..src_limit zero-fills, a dst row outside 0..dst_limit is skipped.
+// Scattered dst rows must be distinct, and no row may be both read and written.
+// Grid: (num_rows, cdiv(row_elems, 2048), 1), Block: (256, 1, 1), Static smem: 0 B.
+extern "C" __global__ void __launch_bounds__(THREADS) dspark_gather_taps_cuda(
+    const __nv_bfloat16* __restrict__ src_ptr, __nv_bfloat16* __restrict__ dst_ptr,
+    const int32_t* __restrict__ src_rows_ptr, const int32_t* __restrict__ dst_rows_ptr,
+    int32_t num_rows, int32_t row_elems, int32_t src_limit, int32_t dst_limit,
+    int32_t use_dst_rows) {
+  const int i = blockIdx.x;
+  const int64_t col = (static_cast<int64_t>(blockIdx.y) * THREADS + threadIdx.x) * 8;
+  if (i >= num_rows || col >= row_elems) return;
+  const int dst_row = use_dst_rows ? dst_rows_ptr[i] : i;
+  if (dst_row < 0 || dst_row >= dst_limit) return;
+  const int src_row = src_rows_ptr[i];
+  const bool has_src = src_row >= 0 && src_row < src_limit;
+  __nv_bfloat16* dst = dst_ptr + static_cast<int64_t>(dst_row) * row_elems + col;
+  const __nv_bfloat16* src = src_ptr + static_cast<int64_t>(has_src ? src_row : 0) * row_elems + col;
+  const bool aligned16 = (row_elems & 7) == 0 &&
+      ((reinterpret_cast<uintptr_t>(src_ptr) | reinterpret_cast<uintptr_t>(dst_ptr)) & 15u) == 0u;
+  if (aligned16) {
+    *reinterpret_cast<uint4*>(dst) =
+        has_src ? *reinterpret_cast<const uint4*>(src) : uint4{0u, 0u, 0u, 0u};
+    return;
+  }
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    if (col + k < row_elems) dst[k] = has_src ? src[k] : f32_to_bf16(0.0f);
+  }
+}

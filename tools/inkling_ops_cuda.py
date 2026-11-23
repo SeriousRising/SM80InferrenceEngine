@@ -744,6 +744,22 @@ KERNEL_CONFIGS: list[
          ("slot_ids_ptr", "*i32"), ("seq_starts_ptr", "*i32"), ("B", "i32"), ("C", "i32")],
         2, 0, "(B, 2 * cdiv(N, 64), 1)", {"SCONV_K": SCONV_K},
     ),
+    # The fused head binds M to draft rows and tiles four per CTA. The gather binds M to copied
+    # rows and N to row_elems.
+    (
+        "dspark_markov_head_argmax_split_cuda", TOPK_CUBIN_NAME,
+        [("base_ptr", "*bf16"), ("latent_aug_ptr", "*bf16"), ("fold_weight_aug_ptr", "*bf16"),
+         ("part_keys_ptr", "*u64"), ("part_nan_ptr", "*i32"), ("B", "i32"), ("V_stride", "i32"),
+         ("V_active", "i32"), ("rank_aug", "i32"), ("cap", "fp32")],
+        NUM_WARPS, 0, "(64, cdiv(M, 4), 1)", {"MARKOV_RANK": MARKOV_RANK, "TILE_B": 4},
+    ),
+    (
+        "dspark_gather_taps_cuda", OPS_CUBIN_NAME,
+        [("src_ptr", "*bf16"), ("dst_ptr", "*bf16"), ("src_rows_ptr", "*i32"),
+         ("dst_rows_ptr", "*i32"), ("num_rows", "i32"), ("row_elems", "i32"),
+         ("src_limit", "i32"), ("dst_limit", "i32"), ("use_dst_rows", "i32")],
+        NUM_WARPS, 0, "(M, cdiv(N, 2048), 1)", {},
+    ),
 ]
 
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
