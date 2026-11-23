@@ -2945,6 +2945,7 @@ template<bool Batched>
 __device__ __forceinline__ void dual_norm_scalar(
     const float* h, const float* m, __nv_bfloat16* out, int H, float eps, float* reduce) {
   const int tid = threadIdx.x;
+  const int64_t h64 = H;
   const bool cached = Batched && H <= FAST_H_MAX;
   float hv[FAST_H_ELEMS], mv[FAST_H_ELEMS];
   float sh = 0, sm = 0;
@@ -2958,7 +2959,7 @@ __device__ __forceinline__ void dual_norm_scalar(
       sm += mv[i] * mv[i];
     }
   } else {
-    for (int d = tid; d < H; d += THREADS) {
+    for (int64_t d = tid; d < h64; d += THREADS) {
       sh += h[d] * h[d];
       sm += m[d] * m[d];
     }
@@ -2976,9 +2977,9 @@ __device__ __forceinline__ void dual_norm_scalar(
       }
     }
   } else {
-    for (int d = tid; d < H; d += THREADS) {
+    for (int64_t d = tid; d < h64; d += THREADS) {
       out[d] = f32_to_bf16(h[d] * ih);
-      out[H + d] = f32_to_bf16(m[d] * im);
+      out[h64 + d] = f32_to_bf16(m[d] * im);
     }
   }
 }
@@ -3024,9 +3025,11 @@ extern "C" __global__ void __launch_bounds__(THREADS, 5) dual_rmsnorm_concat_vec
     __nv_bfloat16* __restrict__ out_ptr, int32_t M, int32_t H, float eps) {
   const int token = blockIdx.x;
   if (token >= M || H <= 0) return;
-  const float* h = hidden_ptr + int64_t(token) * H;
-  const float* m = message_ptr + int64_t(token) * H;
-  __nv_bfloat16* out = out_ptr + int64_t(token) * (2 * H);
+  const int64_t h64 = H;
+  const int64_t row = token;
+  const float* h = hidden_ptr + row * h64;
+  const float* m = message_ptr + row * h64;
+  __nv_bfloat16* out = out_ptr + row * (2 * h64);
   __shared__ float reduce[2 * WARPS];
   if (norm_vec4_eligible(h, m, out, H)) {
     dual_norm_vec4(h, m, out, H, eps, reduce);
@@ -3040,10 +3043,11 @@ extern "C" __global__ void __launch_bounds__(THREADS, 5) batched_dual_rmsnorm_co
     int32_t M, int32_t H, int32_t branches, int32_t h_branch_stride, float eps) {
   const int token = blockIdx.x, b = blockIdx.y;
   if (token >= M || b >= branches || H <= 0 || h_branch_stride < 0) return;
+  const int64_t h64 = H;
   const int64_t row = int64_t(b) * M + token;
-  const float* h = hidden_ptr + (int64_t(b) * h_branch_stride + token) * H;
-  const float* m = message_ptr + row * H;
-  __nv_bfloat16* out = out_ptr + row * (2LL * H);
+  const float* h = hidden_ptr + (int64_t(b) * h_branch_stride + token) * h64;
+  const float* m = message_ptr + row * h64;
+  __nv_bfloat16* out = out_ptr + row * (2 * h64);
   __shared__ float reduce[2 * WARPS];
   if ((h_branch_stride & 3) == 0 && norm_vec4_eligible(h, m, out, H)) {
     dual_norm_vec4(h, m, out, H, eps, reduce);
@@ -3058,12 +3062,13 @@ extern "C" __global__ void __launch_bounds__(THREADS, 5) message_gate_apply_fg_r
     int32_t branches, int32_t h_branch_stride, int32_t w_branch_stride, float eps) {
   const int token = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
   if (token >= M || b >= branches || H <= 0 || h_branch_stride < 0 || w_branch_stride < 0) return;
+  const int64_t h64 = H;
   const int64_t row = int64_t(b) * M + token;
-  const float* h = hidden_ptr + (int64_t(b) * h_branch_stride + token) * H;
-  const float* m = message_ptr + row * H;
-  const float* fg = fg_pre_ptr + row * (2LL * H);
+  const float* h = hidden_ptr + (int64_t(b) * h_branch_stride + token) * h64;
+  const float* m = message_ptr + row * h64;
+  const float* fg = fg_pre_ptr + row * (2 * h64);
   const __nv_bfloat16* w = w_ptr + int64_t(b) * w_branch_stride;
-  __nv_bfloat16* out = out_ptr + row * H;
+  __nv_bfloat16* out = out_ptr + row * h64;
   __shared__ float reduce[WARPS + 1];
   if (((h_branch_stride | w_branch_stride) & 3) == 0 && norm_vec4_eligible(h, m, out, H) &&
       aligned_16(fg) && (reinterpret_cast<uintptr_t>(w) & 7) == 0) {
@@ -3079,8 +3084,8 @@ extern "C" __global__ void __launch_bounds__(THREADS, 5) message_gate_apply_fg_r
       sq += vals[i] * vals[i];
     }
   } else {
-    for (int d = tid; d < H; d += THREADS) {
-      const float v = apply_gate(h[d], m[d], fg[d], fg[H + d]);
+    for (int64_t d = tid; d < h64; d += THREADS) {
+      const float v = apply_gate(h[d], m[d], fg[d], fg[h64 + d]);
       sq += v * v;
     }
   }
@@ -3092,7 +3097,7 @@ extern "C" __global__ void __launch_bounds__(THREADS, 5) message_gate_apply_fg_r
       if (d < H) out[d] = f32_to_bf16((vals[i] * inv) * bf16_to_f32(w[d]));
     }
   } else {
-    for (int d = tid; d < H; d += THREADS)
-      out[d] = f32_to_bf16((apply_gate(h[d], m[d], fg[d], fg[H + d]) * inv) * bf16_to_f32(w[d]));
+    for (int64_t d = tid; d < h64; d += THREADS)
+      out[d] = f32_to_bf16((apply_gate(h[d], m[d], fg[d], fg[h64 + d]) * inv) * bf16_to_f32(w[d]));
   }
 }

@@ -1569,6 +1569,7 @@ GATES_IK38 = {
         dict(h=2304, h_stride=0),
         dict(h=2304, w_stride=0),
         dict(h=2304, h_stride=0, w_stride=0),
+        dict(h=2308, offset=0, h_stride=0, w_stride=0),
         dict(h=2300, offset="hidden"),
         dict(h=2303),
         dict(h=4096),
