@@ -1862,6 +1862,16 @@ mod blas {
             Err(CudaError::InvalidLaunch(_))
         ));
 
+        assert!(matches!(
+            blas.autotune_shape(&stream, &workspace, &shared, &shared, &distinct, 4, 4, 4),
+            Err(CudaError::InvalidLaunch(_))
+        ));
+        let f32_out = context.allocate::<f32>(64).unwrap();
+        assert!(matches!(
+            blas.autotune_shape_f32(&stream, &workspace, &shared, &shared, &f32_out, 4, 4, 4),
+            Err(CudaError::InvalidLaunch(_))
+        ));
+
         stream
             .begin_capture(super::CaptureMode::ThreadLocal)
             .unwrap();

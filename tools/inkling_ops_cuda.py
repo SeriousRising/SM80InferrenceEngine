@@ -822,6 +822,18 @@ KERNEL_CONFIGS: list[
     ),
 ]
 
+# IK38 uses the legacy launch contracts so callers can select either implementation.
+NORM_VEC4_LEGACY = {
+    "dual_rmsnorm_concat_vec4_cuda": "dual_rmsnorm_concat_bf16_cuda",
+    "batched_dual_rmsnorm_concat_vec4_cuda": "batched_dual_rmsnorm_concat_bf16_cuda",
+    "message_gate_apply_fg_rmsnorm_vec4_cuda": "message_gate_apply_fg_rmsnorm_bf16_cuda",
+}
+_legacy_configs = {name: config for name, *config in KERNEL_CONFIGS}
+KERNEL_CONFIGS.extend(
+    (name, *_legacy_configs[legacy]) for name, legacy in NORM_VEC4_LEGACY.items()
+)
+
+
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
 _RE_PROPS = re.compile(r"Function properties for ([^\s:]+)")
 _RE_SPILLS = re.compile(
@@ -920,6 +932,8 @@ def verify_ptxas_stats(
             raise RuntimeError(
                 f"{name}: static shared memory {smem} B exceeds {max_smem_bytes} B limit"
             )
+        if name in NORM_VEC4_LEGACY and info["registers"] > 48:
+            raise RuntimeError(f"{name}: register count exceeds 48")
         if name in (
             "attn_residual_fast_v2_cuda", "attn_residual_rmsnorm_bf16_v2_cuda",
             "attn_residual_fast_v3_cuda", "attn_residual_rmsnorm_bf16_v3_cuda",

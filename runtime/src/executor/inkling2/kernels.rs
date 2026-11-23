@@ -179,12 +179,15 @@ const INKLING_ATTN_REQUIRED: [&str; 4] = [
 
 pub(super) const SWA_SPLIT: &str = "inkling_swa_attn_split_cuda";
 pub(super) const SWA_BM5_SPLIT: &str = "inkling_swa_prefill_bm5_split_cuda";
+pub(super) const SWA_BM20_TC: &str = "inkling_swa_prefill_bm20_tc_cuda";
+pub(super) const SWA_BM20_TC_SPLIT: &str = "inkling_swa_prefill_bm20_tc_split_cuda";
+pub(super) const FAST_ATTN_MERGE: &str = "inkling_global_attn_merge_fast_cuda";
 pub(super) const SWA_BM20_SPLIT: &str = "inkling_swa_prefill_bm20_split_cuda";
 pub(super) const GLOBAL_BM20_WEIGHTED: &str = "inkling_global_prefill_bm20_weighted_cuda";
 pub(super) const GLOBAL_BM80: &str = "inkling_global_prefill_bm80_cuda";
 const GLOBAL_BM80_SMEM_BYTES: u32 = 92_800;
 
-const INKLING_ATTN_OPTIONAL: [&str; 12] = [
+const INKLING_ATTN_OPTIONAL: [&str; 15] = [
     "inkling_rel_logits_cuda",
     "inkling_swa_prefill_bm5_cuda",
     "inkling_global_prefill_bm5_cuda",
@@ -196,6 +199,9 @@ const INKLING_ATTN_OPTIONAL: [&str; 12] = [
     SWA_SPLIT,
     SWA_BM5_SPLIT,
     SWA_BM20_SPLIT,
+    SWA_BM20_TC,
+    SWA_BM20_TC_SPLIT,
+    FAST_ATTN_MERGE,
     GLOBAL_BM80,
 ];
 
@@ -225,7 +231,11 @@ pub(super) const MOE_SCONV_TILE_TOKENS: usize = 32;
 pub(super) const ATTN_RESIDUAL_V3: &str = "attn_residual_fast_v3_cuda";
 pub(super) const ATTN_RESIDUAL_NORM_V3: &str = "attn_residual_rmsnorm_bf16_v3_cuda";
 
-const INKLING_OPS_OPTIONAL: [&str; 44] = [
+pub(super) const DUAL_RMSNORM_VEC4: &str = "dual_rmsnorm_concat_vec4_cuda";
+pub(super) const BATCHED_DUAL_RMSNORM_VEC4: &str = "batched_dual_rmsnorm_concat_vec4_cuda";
+pub(super) const MGATE_RMSNORM_VEC4: &str = "message_gate_apply_fg_rmsnorm_vec4_cuda";
+
+const INKLING_OPS_OPTIONAL: [&str; 47] = [
     "dflare_mix_norm_cuda",
     "fused_add_rmsnorm_bf16_cuda",
     "silu_mul_bf16_cuda",
@@ -270,6 +280,9 @@ const INKLING_OPS_OPTIONAL: [&str; 44] = [
     MOE_SCONV_ADVANCE,
     ATTN_RESIDUAL_V3,
     ATTN_RESIDUAL_NORM_V3,
+    DUAL_RMSNORM_VEC4,
+    BATCHED_DUAL_RMSNORM_VEC4,
+    MGATE_RMSNORM_VEC4,
 ];
 
 struct MarlinGemmConfig {
@@ -1462,7 +1475,7 @@ fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ("num_splits", "i32"),
             ("scale", "fp32"),
         ],
-        "inkling_global_attn_merge_cuda" => &[
+        "inkling_global_attn_merge_cuda" | FAST_ATTN_MERGE => &[
             ("partial_o_ptr", "*fp32"),
             ("partial_m_ptr", "*fp32"),
             ("partial_l_ptr", "*fp32"),
@@ -1470,7 +1483,7 @@ fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ("out_ptr", "*bf16"),
             ("num_splits", "i32"),
         ],
-        "inkling_swa_prefill_bm5_cuda" | "inkling_swa_prefill_bm20_cuda" => &[
+        "inkling_swa_prefill_bm5_cuda" | "inkling_swa_prefill_bm20_cuda" | SWA_BM20_TC => &[
             ("q_ptr", "*bf16"),
             ("r_ptr", "*bf16"),
             ("rel_proj_ptr", "*bf16"),
@@ -1510,7 +1523,7 @@ fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ("num_splits", "i32"),
             ("scale", "fp32"),
         ],
-        SWA_BM5_SPLIT | SWA_BM20_SPLIT => &[
+        SWA_BM5_SPLIT | SWA_BM20_SPLIT | SWA_BM20_TC_SPLIT => &[
             ("q_ptr", "*bf16"),
             ("r_ptr", "*bf16"),
             ("rel_proj_ptr", "*bf16"),
@@ -1621,7 +1634,7 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             ("num_queries", "i32"),
             ("normalize_values", "i32"),
         ],
-        "dual_rmsnorm_concat_bf16_cuda" => &[
+        "dual_rmsnorm_concat_bf16_cuda" | DUAL_RMSNORM_VEC4 => &[
             ("hidden_ptr", "*fp32"),
             ("message_ptr", "*fp32"),
             ("out_ptr", "*bf16"),
@@ -2001,7 +2014,7 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             ("H", "i32"),
             ("rank", "i32"),
         ],
-        "batched_dual_rmsnorm_concat_bf16_cuda" => &[
+        "batched_dual_rmsnorm_concat_bf16_cuda" | BATCHED_DUAL_RMSNORM_VEC4 => &[
             ("hidden_ptr", "*fp32"),
             ("message_ptr", "*fp32"),
             ("out_ptr", "*bf16"),
@@ -2011,7 +2024,7 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             ("h_branch_stride", "i32"),
             ("eps", "fp32"),
         ],
-        "message_gate_apply_fg_rmsnorm_bf16_cuda" => &[
+        "message_gate_apply_fg_rmsnorm_bf16_cuda" | MGATE_RMSNORM_VEC4 => &[
             ("hidden_ptr", "*fp32"),
             ("message_ptr", "*fp32"),
             ("fg_pre_ptr", "*fp32"),

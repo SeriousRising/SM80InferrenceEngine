@@ -1009,6 +1009,8 @@ pub struct DSparkOptions {
     pub verified_ranges: Option<Arc<VerifiedDeviceRanges>>,
     /// Optional explicit path to `libcublasLt.so`.
     pub cublas_library: Option<PathBuf>,
+    /// Benchmark the draft cuBLASLt plans at load time.
+    pub autotune_cublaslt: bool,
     /// Maximum tokens absorbed per internal chunk in `absorb_committed` (default `512`).
     pub max_absorb_tokens: usize,
     /// Workspace size in bytes reserved for cuBLASLt (default `32 MiB`).
@@ -1042,6 +1044,7 @@ impl Default for DSparkOptions {
             host_tensors: None,
             verified_ranges: None,
             cublas_library: None,
+            autotune_cublaslt: false,
             max_absorb_tokens: DSPARK_DEFAULT_MAX_ABSORB_TOKENS,
             cublas_workspace_bytes: DSPARK_CUBLAS_WORKSPACE_BYTES,
             precomputed_fold: None,
@@ -2527,7 +2530,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
         options.host_tensors = None;
         options.verified_ranges = None;
 
-        Ok(Self {
+        let mut drafter = Self {
             context: ctx,
             stream,
             draft_graphs: Vec::new(),
@@ -2546,7 +2549,81 @@ impl<'ctx> DSparkDrafter<'ctx> {
             v_active,
             slots,
             footprint,
-        })
+        };
+        if drafter.options.autotune_cublaslt {
+            drafter.autotune_cublaslt()?;
+        }
+        Ok(drafter)
+    }
+
+    fn autotune_cublaslt(&mut self) -> Result<(), ExecutorError> {
+        let max_batch = self.options.max_batch;
+        let batches = [1, 4, 8, 14, max_batch].map(|b| b.min(max_batch));
+        let dims = self.dims;
+        let s = &self.scratch;
+        let w = &self.weights;
+        let layer = &w.layers[0];
+        let h = dims.hidden_size;
+        let q = dims.q_dim();
+        let inter = dims.intermediate_size;
+        let packed_output = s.packed_projection.as_ref();
+        let kv = match &layer.block_kv {
+            ProjectionPair::Split(k, _) => (k, &s.block_k, dims.kv_dim()),
+            ProjectionPair::Fused(kv) => (kv, packed_output.unwrap(), 2 * dims.kv_dim()),
+        };
+        let gate_up = match &layer.gate_up {
+            ProjectionPair::Split(gate, _) => (gate, &s.mlp_gate, inter),
+            ProjectionPair::Fused(gate_up) => (gate_up, packed_output.unwrap(), 2 * inter),
+        };
+        let mut tuned = HashSet::new();
+        for batch in batches {
+            let block_rows = batch * DSPARK_BLOCK_SIZE;
+            for (x, w, y, m, n, k) in [
+                (&s.normed, &layer.q_proj, &s.q, block_rows, q, h),
+                (&s.normed, kv.0, kv.1, block_rows, kv.2, h),
+                (&s.attn_proj, &layer.o_proj, &s.x, block_rows, h, q),
+                (&s.normed, gate_up.0, gate_up.1, block_rows, gate_up.2, h),
+                (&s.mlp_act, &layer.down_proj, &s.x, block_rows, h, inter),
+                (
+                    &s.final_x_step_major,
+                    &w.unembed_eff,
+                    &s.base_logits,
+                    batch * self.options.max_drafts,
+                    self.v_eff,
+                    h,
+                ),
+                (
+                    &s.rnn_in_aug,
+                    &w.markov_rnn_proj_aug,
+                    &s.rnn_raw,
+                    batch,
+                    dims.rnn_out_dim(),
+                    dims.rnn_in_aug(),
+                ),
+                (
+                    &s.latent_aug,
+                    &w.fold_weight_aug,
+                    &s.bias_step,
+                    batch,
+                    self.v_eff,
+                    dims.markov_rank_aug(),
+                ),
+            ] {
+                if tuned.insert([m, n, k]) {
+                    self.blas.autotune_shape(
+                        &self.stream,
+                        &s.cublas_workspace,
+                        x,
+                        w,
+                        y,
+                        m as u32,
+                        n as u32,
+                        k as u32,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn dims(&self) -> &DSparkModelDims {
@@ -4616,6 +4693,7 @@ mod tests {
             host_tensors: None,
             verified_ranges: None,
             cublas_library: None,
+            autotune_cublaslt: false,
             max_absorb_tokens: dims.sliding_window + 1,
             cublas_workspace_bytes: 4096,
             precomputed_fold: None,
@@ -5048,6 +5126,98 @@ mod tests {
     // -----------------------------------------------------------------------
     // Test 5: Production Inkling-2-Mini VRAM footprint accounting
     // -----------------------------------------------------------------------
+    #[test]
+    fn wave9_autotunes_dspark_backbone_and_markov_shapes_at_load() {
+        cuda_mock::reset();
+        blas_mock::reset();
+        let dims = tiny_dims();
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let bytes = build_synthetic_dspark_package(&dims, 39);
+        let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+        let mut rng = SplitMix64(39);
+        let unembed = rng.vec_bf16_u16(dims.vocab_size * dims.hidden_size, 0.3);
+
+        for (fast, max_batch, batches) in
+            [(false, 3, &[1, 3][..]), (true, 16, &[1, 4, 8, 14, 16][..])]
+        {
+            let tmp = temp_test_dir("wave9-autotune");
+            let dirs = create_mock_kernel_dirs_with_fast_draft(&tmp, fast);
+            let base = DSparkOptions {
+                max_slots: max_batch,
+                max_batch,
+                max_context: 64,
+                max_drafts: 3,
+                max_absorb_tokens: dims.sliding_window,
+                fast_draft: fast,
+                cublas_workspace_bytes: 4096,
+                mock_cublas: true,
+                ..DSparkOptions::default()
+            };
+            let baseline = DSparkVramFootprint::estimate(&dims, &base, false);
+            assert!(!base.autotune_cublaslt);
+
+            let load = |options| {
+                blas_mock::clear_calls();
+                cuda_mock::clear_calls();
+                let before = cuda_mock::allocated_bytes();
+                let drafter = DSparkDrafter::load_with_dims(
+                    &ctx,
+                    &pkg,
+                    &dirs,
+                    DSparkUnembed {
+                        host_bf16: &unembed,
+                        shared_device: None,
+                    },
+                    dims,
+                    options,
+                )
+                .unwrap();
+                assert_eq!(drafter.vram_footprint().total_bytes, baseline.total_bytes);
+                assert_eq!(cuda_mock::resident_bytes(), baseline.total_bytes);
+                let allocated = cuda_mock::allocated_bytes() - before;
+                drop(drafter);
+                assert_eq!(cuda_mock::resident_bytes(), 0);
+                (allocated, blas_mock::startup_autotune_shapes())
+            };
+            let (allocated, plans) = load(base.clone());
+            assert!(plans.is_empty());
+            let (tuned_allocated, actual) = load(DSparkOptions {
+                autotune_cublaslt: true,
+                ..base
+            });
+            assert_eq!(tuned_allocated, allocated);
+            assert!(cuda_mock::calls().contains(&cuda_mock::Operation::EventElapsedTime));
+            let h = dims.hidden_size as u64;
+            let q = dims.q_dim() as u64;
+            let kv = dims.kv_dim() as u64;
+            let inter = dims.intermediate_size as u64;
+            let v = dims.vocab_size as u64;
+            let packing = if fast { 2 } else { 1 };
+            let mut expected = HashSet::new();
+            for &b in batches {
+                let block = b * 8;
+                expected.extend([
+                    (block, q, h, false),
+                    (block, packing * kv, h, false),
+                    (block, h, q, false),
+                    (block, packing * inter, h, false),
+                    (block, h, inter, false),
+                    (b * 3, v, h, false),
+                    (
+                        b,
+                        (3 * dims.markov_rank) as u64,
+                        dims.rnn_in_aug() as u64,
+                        false,
+                    ),
+                    (b, v, dims.markov_rank_aug() as u64, false),
+                ]);
+            }
+            assert_eq!(actual.len(), expected.len(), "{actual:?}");
+            assert_eq!(actual.into_iter().collect::<HashSet<_>>(), expected);
+            std::fs::remove_dir_all(tmp).unwrap();
+        }
+    }
+
     #[test]
     fn vram_footprint_inkling2_mini_exact_accounting() {
         let dims = DSparkModelDims::INKLING2_MINI;

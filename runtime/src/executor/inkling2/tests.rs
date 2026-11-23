@@ -6246,6 +6246,12 @@ const WAVE8_OPS: [&str; 5] = [
     ATTN_RESIDUAL_NORM_V3,
 ];
 
+const WAVE9_OPS: [&str; 3] = [
+    DUAL_RMSNORM_VEC4,
+    BATCHED_DUAL_RMSNORM_VEC4,
+    MGATE_RMSNORM_VEC4,
+];
+
 fn without_pack_entries(path: &Path, omitted: &[&str]) -> Vec<u8> {
     let fresh = std::fs::read(path).unwrap();
     let mut manifest: serde_json::Value = serde_json::from_slice(&fresh).unwrap();
@@ -6258,7 +6264,7 @@ fn without_pack_entries(path: &Path, omitted: &[&str]) -> Vec<u8> {
 }
 
 #[test]
-fn inkling2_executor_loads_38_47_49_52_and_57_entry_ops_packs() {
+fn inkling2_executor_loads_38_47_49_52_57_and_60_entry_ops_packs() {
     let ctx = mock_context();
     let dir = TempDir::new("ik21-ops");
     let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
@@ -6285,6 +6291,12 @@ fn inkling2_executor_loads_38_47_49_52_and_57_entry_ops_packs() {
     assert!(!load(38).kernels.has_fast_ops_v2());
 
     export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    let wave9 = load(60);
+    for name in WAVE9_OPS {
+        assert!(wave9.kernels.has_function(name));
+    }
+    drop(wave9);
+    without_pack_entries(&path, &WAVE9_OPS);
     let wave8 = load(57);
     for name in WAVE8_OPS {
         assert!(wave8.kernels.has_function(name));
@@ -8052,4 +8064,341 @@ fn serving_graphs_warm_uniform_verify_skip_prefill_and_keep_hot_buckets() {
     assert_eq!(executor.graph_bucket_count(), MAX_GRAPH_BUCKETS);
     assert!(executor.graphs.contains_key(&hot));
     assert!(!executor.graphs.contains_key(&cold));
+}
+
+#[test]
+fn wave9_kernels_are_required_before_device_allocation() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave9-stale");
+    let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
+    export_mock_kernel_pack(&dirs.inkling_attn_cuda, "inkling_attn_cuda");
+    export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let options = Inkling2ExecutorOptions {
+        prefill_bm20_attn: true,
+        fast_ops: true,
+        swa_bm20_tc: true,
+        fast_attn_merge: true,
+        mgate_vec4: true,
+        ..mock_options(&dir.0)
+    };
+    for (path, flag, kernels) in [
+        (
+            &dirs.inkling_attn_cuda,
+            "--inkling-swa-bm20-tc",
+            &[SWA_BM20_TC, SWA_BM20_TC_SPLIT][..],
+        ),
+        (
+            &dirs.inkling_attn_cuda,
+            "--inkling-fast-attn-merge",
+            &[FAST_ATTN_MERGE],
+        ),
+        (&dirs.inkling_ops_cuda, "--inkling-mgate-vec4", &WAVE9_OPS),
+    ] {
+        let path = path.join("manifest.json");
+        for &name in kernels {
+            let full = without_pack_entries(&path, &[name]);
+            mock::clear_calls();
+            let error = Inkling2Executor::load(&ctx, &pkg, &dirs, options.clone())
+                .err()
+                .expect("missing Wave 9 kernel must be rejected");
+            assert!(matches!(error, ExecutorError::Manifest(message) if message.contains(flag)));
+            assert!(
+                !mock::calls().contains(&Operation::MemoryAllocate),
+                "{name}"
+            );
+            std::fs::write(&path, full).unwrap();
+        }
+    }
+}
+
+#[test]
+fn wave9_eager_and_graph_dispatch_preserve_wave8_launch_contracts() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave9-dispatch");
+    let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
+    export_mock_kernel_pack(&dirs.inkling_attn_cuda, "inkling_attn_cuda");
+    export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let options = Inkling2ExecutorOptions {
+        prefill_bm20_attn: true,
+        swa_splitk_attn: true,
+        swa_splitk_fast: true,
+        verify_bm5_attn: true,
+        fast_ops: true,
+        fast_ops_v2: true,
+        fused_projections: true,
+        batched_message_gate: true,
+        ..mock_options(&dir.0)
+    };
+    assert!(!options.swa_bm20_tc && !options.fast_attn_merge && !options.mgate_vec4);
+    let mut eager = Inkling2Executor::load(&ctx, &pkg, &dirs, options.clone()).unwrap();
+    let mut wave9 = Inkling2Executor::load(
+        &ctx,
+        &pkg,
+        &dirs,
+        Inkling2ExecutorOptions {
+            swa_bm20_tc: true,
+            fast_attn_merge: true,
+            mgate_vec4: true,
+            ..options
+        },
+    )
+    .unwrap();
+    assert_eq!(eager.vram_footprint(), wave9.vram_footprint());
+
+    let mut graph = Inkling2Executor::load(
+        &ctx,
+        &pkg,
+        &dirs,
+        Inkling2ExecutorOptions {
+            cuda_graph: true,
+            full_graph_buckets: true,
+            ..wave9.options.clone()
+        },
+    )
+    .unwrap();
+    let requests = [
+        eager.admit().unwrap(),
+        wave9.admit().unwrap(),
+        graph.admit().unwrap(),
+    ];
+    let cases = [
+        (1, 1100, false, 0, 8),
+        (4, 1100, true, 5, 8),
+        (21, 16, false, 20, 1),
+        (21, 1100, false, 20, 5),
+    ];
+    let mut bm20_graphs = Vec::new();
+    for (m, pos, verify, width, splits) in cases {
+        let run = |exec: &mut Inkling2Executor<'_>, request| {
+            exec.slots[0].committed_pos = pos;
+            let input = [Inkling2StepRequest {
+                request,
+                token_ids: vec![7; m],
+            }];
+            if verify {
+                exec.step_verify(&input).unwrap();
+                exec.commit(&[(request, 0)]).unwrap();
+            } else {
+                exec.step(&input).unwrap();
+            }
+        };
+        mock::clear_launches();
+        run(&mut eager, requests[0]);
+        let legacy = mock::launches();
+        mock::clear_launches();
+        run(&mut wave9, requests[1]);
+        let upgraded = mock::launches();
+        assert_eq!(legacy.len(), upgraded.len());
+
+        let mut counts = [0; 6];
+        for (before, after) in legacy.iter().zip(&upgraded) {
+            let upgrade = match before.name.as_str() {
+                "inkling_swa_prefill_bm20_cuda" => Some((0, SWA_BM20_TC, 16)),
+                SWA_BM20_SPLIT => Some((1, SWA_BM20_TC_SPLIT, 18)),
+                "inkling_global_attn_merge_cuda" => Some((2, FAST_ATTN_MERGE, 6)),
+                "dual_rmsnorm_concat_bf16_cuda" => Some((3, DUAL_RMSNORM_VEC4, 6)),
+                "batched_dual_rmsnorm_concat_bf16_cuda" => Some((4, BATCHED_DUAL_RMSNORM_VEC4, 8)),
+                "message_gate_apply_fg_rmsnorm_bf16_cuda" => Some((5, MGATE_RMSNORM_VEC4, 11)),
+                _ => None,
+            };
+            if let Some((index, name, args)) = upgrade {
+                counts[index] += 1;
+                assert_eq!(after.name, name);
+                assert_eq!(after.arguments.len(), args);
+                let scalar_offset = [12, 13, 5, 3, 3, 5][index];
+                assert_eq!(
+                    after.arguments[scalar_offset..],
+                    before.arguments[scalar_offset..]
+                );
+                match index {
+                    0 => assert_eq!(after.grid, [2, 8, 1]),
+                    1 => assert_eq!(after.grid, [2, splits, 8]),
+                    2 => assert_eq!(after.grid, [m as u32, 6, 1]),
+                    3 => assert_eq!(after.grid, [m as u32, 1, 1]),
+                    4 => assert_eq!(after.grid, [m as u32, 3, 1]),
+                    5 => assert_eq!(after.grid, [m as u32, after.arguments[7] as u32, 1]),
+                    _ => unreachable!(),
+                }
+            } else {
+                assert_eq!(before.name, after.name);
+            }
+            assert_eq!(before.grid, after.grid);
+            assert_eq!(before.block, after.block);
+            assert_eq!(before.shared_memory_bytes, after.shared_memory_bytes);
+        }
+        let swa_visits = NUM_VISITS - NUM_GLOBAL_VISITS;
+        let message_visits = CORE_LEN * (NUM_PASSES - 1);
+        assert_eq!(
+            counts,
+            [
+                if width == 20 && splits == 1 {
+                    swa_visits
+                } else {
+                    0
+                },
+                if width == 20 && splits > 1 {
+                    swa_visits
+                } else {
+                    0
+                },
+                if splits == 1 {
+                    NUM_GLOBAL_VISITS
+                } else {
+                    NUM_VISITS
+                },
+                message_visits,
+                message_visits,
+                2 * message_visits,
+            ]
+        );
+
+        mock::clear_calls();
+        blas_mock::clear_calls();
+        run(&mut graph, requests[2]);
+        assert!(mock::calls().contains(&Operation::StreamBeginCapture));
+        assert_eq!(blas_mock::heuristics_during_capture(), 0);
+        let handle = *mock::graph_launches().last().unwrap();
+        let captured = mock::captured_launches();
+        let is_wave9 = |launch: &&mock::LaunchRecord| {
+            [
+                SWA_BM20_TC,
+                SWA_BM20_TC_SPLIT,
+                FAST_ATTN_MERGE,
+                DUAL_RMSNORM_VEC4,
+                BATCHED_DUAL_RMSNORM_VEC4,
+                MGATE_RMSNORM_VEC4,
+            ]
+            .contains(&launch.name.as_str())
+        };
+        let signature =
+            |k: &mock::LaunchRecord| (k.name.clone(), k.grid, k.block, k.arguments.len());
+        assert!(
+            captured
+                .iter()
+                .filter(is_wave9)
+                .map(signature)
+                .eq(upgraded.iter().filter(is_wave9).map(signature))
+        );
+        assert!(graph.graphs.keys().any(|key| key.m == m
+            && key.group_width == width
+            && key.swa_splits == splits
+            && key.record_window == verify));
+        if width == 20 {
+            bm20_graphs.push(handle);
+        }
+
+        mock::clear_calls();
+        run(&mut graph, requests[2]);
+        assert!(!mock::calls().contains(&Operation::StreamBeginCapture));
+        assert_eq!(mock::graph_launches().last(), Some(&handle));
+    }
+    assert_ne!(bm20_graphs[0], bm20_graphs[1]);
+}
+
+#[test]
+fn wave9_autotunes_loaded_inkling_shapes_without_device_allocations() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave9-autotune");
+    let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
+    export_mock_kernel_pack(&dirs.inkling_moe_cuda, "inkling_moe_cuda");
+    export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let base = mock_options(&dir.0);
+    assert!(!base.autotune_cublaslt);
+
+    let h = HIDDEN_SIZE as u64;
+    let rank = GATE_RANK as u64;
+    for options in [
+        Inkling2ExecutorOptions {
+            max_step_tokens: 32,
+            ..base.clone()
+        },
+        Inkling2ExecutorOptions {
+            max_slots: 1,
+            max_step_tokens: 512,
+            prefill_last_row_logits: true,
+            fused_projections: true,
+            fast_ops: true,
+            fast_ops_v2: true,
+            batched_message_gate: true,
+            fast_router_gemm: true,
+            ..base
+        },
+    ] {
+        let max_verify_len = validate_package_shape(&pkg, &options).unwrap();
+        let baseline =
+            Inkling2VramFootprint::estimate_for_options(&options, 74, true, max_verify_len)
+                .unwrap();
+        let estimated = Inkling2VramFootprint::estimate_for_options(
+            &Inkling2ExecutorOptions {
+                autotune_cublaslt: true,
+                ..options.clone()
+            },
+            74,
+            true,
+            max_verify_len,
+        )
+        .unwrap();
+        assert_eq!(estimated, baseline);
+        blas_mock::clear_calls();
+        let before = mock::allocated_bytes();
+        let exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+        let allocated_without_tuning = mock::allocated_bytes() - before;
+        assert!(blas_mock::startup_autotune_shapes().is_empty());
+        assert_eq!(exec.vram_footprint(), baseline);
+        assert_eq!(mock::resident_bytes(), baseline.total_bytes);
+        let options = Inkling2ExecutorOptions {
+            autotune_cublaslt: true,
+            ..exec.options.clone()
+        };
+        drop(exec);
+        assert_eq!(mock::resident_bytes(), 0);
+
+        blas_mock::clear_calls();
+        mock::clear_calls();
+        let before = mock::allocated_bytes();
+        let exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+        assert!(mock::calls().contains(&Operation::EventElapsedTime));
+        assert_eq!(mock::resident_bytes(), estimated.total_bytes);
+        assert_eq!(mock::allocated_bytes() - before, allocated_without_tuning);
+        assert_eq!(exec.vram_footprint(), estimated);
+        let actual = blas_mock::startup_autotune_shapes();
+        let fused = exec.fused_projections_active();
+        let rows = if fused {
+            &[1, 4, 8, 16, 32, 56, 512][..]
+        } else {
+            &[1, 4, 8, 16, 32][..]
+        };
+        let projections = if fused {
+            &[QRSG_DIM, KV_DIM, KV_PACKED_DIM, GLOBAL_KV_PACKED_DIM][..]
+        } else {
+            &[Q_DIM, R_DIM, HEADS, KV_DIM, DYNAMIC_SCONV_DIM][..]
+        };
+        let mut expected = HashSet::new();
+        for &m in rows {
+            expected.extend(projections.iter().map(|&n| (m, n as u64, h, false)));
+            expected.insert((m, h, Q_DIM as u64, false));
+            if !fused || m > 16 {
+                expected.insert((m, NUM_EXPERTS as u64, h, false));
+            }
+            expected.insert((m, rank, 2 * h, false));
+            expected.insert((m, if fused { 2 * h } else { h }, rank, true));
+        }
+        let unembed_rows = if fused { &[1, 4, 8][..] } else { rows };
+        expected.extend(
+            unembed_rows
+                .iter()
+                .map(|&m| (m, VOCAB_SIZE as u64, h, true)),
+        );
+        assert_eq!(actual.len(), expected.len(), "{actual:?}");
+        assert_eq!(actual.into_iter().collect::<HashSet<_>>(), expected);
+        assert_eq!(blas_mock::heuristics_during_capture(), 0);
+        drop(exec);
+        assert_eq!(mock::resident_bytes(), 0);
+    }
 }

@@ -1039,6 +1039,69 @@ mod tests {
     }
 
     #[test]
+    fn wave9_flags_are_opt_in_and_validate_prerequisites() {
+        let parse = |flags: &[&str]| {
+            let mut args = vec!["--kernels", "kernels_root"];
+            args.extend_from_slice(flags);
+            parse(&args)
+        };
+        let package = ["--package", "inkling2.qep"];
+        let flags = [
+            "--inkling-swa-bm20-tc",
+            "--inkling-fast-attn-merge",
+            "--inkling-mgate-vec4",
+            "--inkling-autotune-cublaslt",
+        ];
+        let enabled = |options: &super::EngineConfig| {
+            [
+                options.inkling_swa_bm20_tc,
+                options.inkling_fast_attn_merge,
+                options.inkling_mgate_vec4,
+                options.inkling_autotune_cublaslt,
+            ]
+        };
+        assert_eq!(
+            enabled(&parse(&package).unwrap().unwrap().engine),
+            [false; 4]
+        );
+        for (idx, (flag, prerequisite)) in flags
+            .into_iter()
+            .zip([
+                &["--inkling-prefill-bm20"][..],
+                &[],
+                &["--inkling-fast-ops"],
+                &["--gemm", "cublas"],
+            ])
+            .enumerate()
+        {
+            let error = parse(&[
+                "--rank0-package",
+                "rank0.qep",
+                "--rank1-package",
+                "rank1.qep",
+                flag,
+            ])
+            .err()
+            .unwrap();
+            assert!(error.contains("require an Inkling-2 package"), "{error}");
+            if !prerequisite.is_empty() {
+                let error = parse(&[package.as_slice(), &[flag]].concat())
+                    .err()
+                    .unwrap();
+                let requirement = prerequisite.join(" ");
+                assert!(
+                    error.contains(&format!("{flag} requires {requirement}")),
+                    "{error}"
+                );
+            }
+            let args = [package.as_slice(), &[flag], prerequisite].concat();
+            let mut expected = [false; 4];
+            expected[idx] = true;
+            assert_eq!(enabled(&parse(&args).unwrap().unwrap().engine), expected);
+        }
+    }
+
+    #[test]
     fn wave8_flags_parse_and_require_an_inkling_package() {
         let parse = |flags: &[&str]| {
             let mut args = vec!["--kernels", "kernels_root"];

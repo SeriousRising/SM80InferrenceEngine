@@ -2122,7 +2122,8 @@ pub(crate) mod mock {
                     "inkling_swa_attn_cuda" => (14, &[10, 11, 12, 13]),
                     "inkling_swa_attn_split_cuda" => (16, &[11, 12, 13, 14, 15]),
                     "inkling_swa_prefill_bm5_split_cuda"
-                    | "inkling_swa_prefill_bm20_split_cuda" => (18, &[13, 14, 15, 16, 17]),
+                    | "inkling_swa_prefill_bm20_split_cuda"
+                    | "inkling_swa_prefill_bm20_tc_split_cuda" => (18, &[13, 14, 15, 16, 17]),
                     "inkling_global_prefill_bm80_cuda"
                     | "inkling_global_prefill_bm20_cuda"
                     | "inkling_global_prefill_bm20_weighted_cuda" => (17, &[13, 14, 15, 16]),
@@ -2141,12 +2142,19 @@ pub(crate) mod mock {
                     "attn_residual_rmsnorm_bf16_cuda" | "attn_residual_rmsnorm_bf16_v3_cuda" => {
                         (11, &[5, 6, 7, 8, 9, 10])
                     }
-                    "batched_dual_rmsnorm_concat_bf16_cuda" => (8, &[3, 4, 5, 6, 7]),
-                    "message_gate_apply_fg_rmsnorm_bf16_cuda" => (11, &[5, 6, 7, 8, 9, 10]),
-                    "inkling_global_attn_merge_cuda" => (6, &[5]),
-                    "inkling_swa_prefill_bm5_cuda" | "inkling_swa_prefill_bm20_cuda" => {
-                        (16, &[12, 13, 14, 15])
+                    "dual_rmsnorm_concat_bf16_cuda" | "dual_rmsnorm_concat_vec4_cuda" => {
+                        (6, &[3, 4, 5])
                     }
+                    "batched_dual_rmsnorm_concat_bf16_cuda"
+                    | "batched_dual_rmsnorm_concat_vec4_cuda" => (8, &[3, 4, 5, 6, 7]),
+                    "message_gate_apply_fg_rmsnorm_bf16_cuda"
+                    | "message_gate_apply_fg_rmsnorm_vec4_cuda" => (11, &[5, 6, 7, 8, 9, 10]),
+                    "inkling_global_attn_merge_cuda" | "inkling_global_attn_merge_fast_cuda" => {
+                        (6, &[5])
+                    }
+                    "inkling_swa_prefill_bm5_cuda"
+                    | "inkling_swa_prefill_bm20_cuda"
+                    | "inkling_swa_prefill_bm20_tc_cuda" => (16, &[12, 13, 14, 15]),
                     "dspark_pack_rnn_in_cuda" => (10, &[5, 6, 7, 8, 9]),
                     "lm_topk_softcap_bf16_merge_cuda" => (9, &[6, 7, 8]),
                     "lm_argmax_softcap_f32_split_cuda" => (6, &[3, 4, 5]),

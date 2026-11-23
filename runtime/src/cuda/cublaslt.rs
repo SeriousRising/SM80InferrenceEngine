@@ -1283,6 +1283,75 @@ pub(crate) mod mock {
         });
     }
 
+    /// Read the startup plan shapes from the mock descriptors and check each benchmark's buffers.
+    pub(crate) fn startup_autotune_shapes() -> Vec<(u64, u64, u64, bool)> {
+        let allocations = crate::cuda::ffi::mock::allocations();
+        let mut layouts = Vec::new();
+        let mut shapes = Vec::new();
+        let mut shape = None;
+        for call in calls() {
+            match call {
+                Call::DescCreate { .. } => {
+                    layouts.clear();
+                    shape = None;
+                }
+                Call::LayoutCreate {
+                    data_type,
+                    rows,
+                    cols,
+                    ..
+                } => {
+                    layouts.push((data_type, rows, cols));
+                }
+                Call::Heuristic { requested } if requested > 1 => {
+                    let &[
+                        (R_16BF, k, n),
+                        (R_16BF, input_k, m),
+                        (output, output_n, output_m),
+                    ] = layouts.as_slice()
+                    else {
+                        panic!("unexpected autotune layouts: {layouts:?}");
+                    };
+                    assert_eq!((k, n, m), (input_k, output_n, output_m));
+                    assert!(matches!(output, R_16BF | R_32F));
+                    let current = (m, n, k, output == R_32F);
+                    shapes.push(current);
+                    shape = Some(current);
+                }
+                Call::Matmul {
+                    a,
+                    b,
+                    c,
+                    d,
+                    workspace,
+                    workspace_bytes,
+                    ..
+                } => {
+                    let (m, n, k, f32_output) = shape.expect("matmul without an autotune plan");
+                    assert_eq!(c, d);
+                    let mut ranges = [
+                        (a, 2 * n * k),
+                        (b, 2 * m * k),
+                        (d, if f32_output { 4 } else { 2 } * m * n),
+                        (workspace, workspace_bytes as u64),
+                    ];
+                    ranges.sort_unstable();
+                    for (address, bytes) in ranges {
+                        assert!(
+                            allocations.iter().any(|&(base, len)| {
+                                base <= address && address + bytes <= base + len as u64
+                            }),
+                            "{address:#x} + {bytes} exceeds its allocation for {shape:?}"
+                        );
+                    }
+                    assert!(ranges.windows(2).all(|p| p[0].0 + p[0].1 <= p[1].0));
+                }
+                _ => {}
+            }
+        }
+        shapes
+    }
+
     pub(crate) fn heuristics_during_capture() -> usize {
         STATE.with(|state| state.borrow().heuristics_during_capture)
     }

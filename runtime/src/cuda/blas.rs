@@ -397,6 +397,37 @@ impl<'ctx> Blas<'ctx> {
         Ok(())
     }
 
+    fn validate_autotune_buffers<Y: super::Element>(
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, Y>,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<()> {
+        Self::validate_buffers(x, w, y, m, n, k)?;
+        let mut ranges = [
+            (workspace.raw_address(), workspace.byte_len()),
+            (x.raw_address(), x.byte_len()),
+            (w.raw_address(), w.byte_len()),
+            (y.raw_address(), y.byte_len()),
+        ];
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            let (start, len) = pair[0];
+            let end = start
+                .checked_add(len as u64)
+                .ok_or(CudaError::SizeOverflow("cuBLASLt startup autotune buffer"))?;
+            if end > pair[1].0 {
+                return Err(CudaError::InvalidLaunch(
+                    "cuBLASLt startup autotuning requires disjoint input, weight, output and workspace buffers",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Pre-populates the cached BF16-output plan for `(m, n, k)` outside stream capture.
     pub fn preplan_bf16(&self, workspace_limit: usize, m: u32, n: u32, k: u32) -> Result<()> {
         self.context.make_current()?;
@@ -842,15 +873,7 @@ impl<'ctx> Blas<'ctx> {
         k: u32,
     ) -> Result<AutotuneRecord> {
         self.context.make_current()?;
-        Self::validate_buffers(x, w, y, m, n, k)?;
-        let x_ptr = x.allocation.pointer.get();
-        let w_ptr = w.allocation.pointer.get();
-        let y_ptr = y.allocation.pointer.get();
-        if y_ptr == x_ptr || y_ptr == w_ptr {
-            return Err(CudaError::InvalidLaunch(
-                "cuBLASLt startup autotuning requires non-aliased output buffer",
-            ));
-        }
+        Self::validate_autotune_buffers(workspace, x, w, y, m, n, k)?;
         if stream.capture_status()? != CaptureStatus::None {
             return Err(CudaError::InvalidLaunch(
                 "cuBLASLt startup autotuning cannot run during CUDA stream capture",
@@ -1017,15 +1040,7 @@ impl<'ctx> Blas<'ctx> {
         k: u32,
     ) -> Result<AutotuneRecord> {
         self.context.make_current()?;
-        Self::validate_buffers(x, w, y, m, n, k)?;
-        let x_ptr = x.allocation.pointer.get();
-        let w_ptr = w.allocation.pointer.get();
-        let y_ptr = y.allocation.pointer.get();
-        if y_ptr == x_ptr || y_ptr == w_ptr {
-            return Err(CudaError::InvalidLaunch(
-                "cuBLASLt startup autotuning requires non-aliased output buffer",
-            ));
-        }
+        Self::validate_autotune_buffers(workspace, x, w, y, m, n, k)?;
         if stream.capture_status()? != CaptureStatus::None {
             return Err(CudaError::InvalidLaunch(
                 "cuBLASLt startup autotuning cannot run during CUDA stream capture",
