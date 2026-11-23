@@ -2615,6 +2615,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let logit_rows = prefill_last_rows.map_or(total_tokens, <[usize]>::len);
         // Equal token and batch counts can still yield different tiled launch grids.
         let moe_sconv_tiles = if self.options.fused_moe_sconv_v2
+            && self.fused_projections_active
+            && total_tokens <= FULL_GRAPH_MAX_M
             && self.sconv_shape(total_tokens, b, verify).parallel
         {
             validated
@@ -2882,7 +2884,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let mh = m * HIDDEN_SIZE;
         let mh_i32 = mh as i32;
         let sconv_shape = self.sconv_shape(m, b, record_window);
-        let attn_residual_kernel = if self.options.attnres_v3 {
+        let attn_residual_kernel = if self.options.attnres_v3 && m <= FULL_GRAPH_MAX_M {
             ATTN_RESIDUAL_V3
         } else if self.options.fast_ops_v2 {
             "attn_residual_fast_v2_cuda"
@@ -3975,7 +3977,12 @@ impl<'ctx> Inkling2Executor<'ctx> {
             // avoids per-CTA token serialization and SM underfill (-123..991 us/step on A100).
             let single_token_sconv =
                 self.fused_projections_active && !sconv_shape.parallel && m == b;
-            let fused_mlp_v2 = self.options.fused_moe_sconv_v2 && self.fused_projections_active;
+            // Live SM80 A100 screening (`IK36`): `MOE_SCONV_VEC8` improves `m > b` verify, while
+            // above `FULL_GRAPH_MAX_M` (`M = 256..1024` prefill) `MOE_REDUCE_VEC8` + parallel
+            // `sconv4` avoids two-launch `MOE_SCONV_TILED` halo re-reads (`+2.35%` at `32K`).
+            let fused_mlp_v2 = self.options.fused_moe_sconv_v2
+                && self.fused_projections_active
+                && (!sconv_shape.parallel || m <= FULL_GRAPH_MAX_M);
             let wide_mlp_epilogue = self.options.fused_moe_sconv && single_token_sconv;
             let fused_mlp_epilogue = fused_mlp_v2
                 || wide_mlp_epilogue
@@ -4537,7 +4544,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
     ) -> Result<(), ExecutorError> {
         // Keep 48-reg, 5-CTA/SM `attn_residual_rmsnorm_bf16_cuda` (14.61 us avg on A100 vs
         // 16.71 us for 64-reg, 47 KB smem `v2` across the RMSNorm reduction barrier).
-        let kernel = if self.options.attnres_v3 {
+        let kernel = if self.options.attnres_v3 && m <= FULL_GRAPH_MAX_M {
             ATTN_RESIDUAL_NORM_V3
         } else {
             "attn_residual_rmsnorm_bf16_cuda"
