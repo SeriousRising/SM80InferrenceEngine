@@ -2,7 +2,7 @@
 
 Default behavior is a dry run (writes no files, requires no GPU/nvcc/torch).
 Pass --execute in an approved SM80 GPU window to compile both cubins, verify
-parity against NumPy references across all 52 kernels, and
+parity against NumPy references and legacy paths across the 57-entry pack, and
 measure GPU latency per case.
 """
 
@@ -739,7 +739,7 @@ for tokens in (4, 256):
 DEFAULT_CASES.extend((ATTENTION_IK21, GATES_IK21, FIR_IK21))
 
 
-def check_ik21_attention(io: Any, case: dict) -> dict:
+def check_ik21_attention(io: Any, case: dict, *, version: int = 2) -> dict:
     rng = np.random.default_rng(2101)
     m, h, nb, nq, norm, off = (case[k] for k in ("m", "h", "nb", "nq", "normalize", "offset"))
     states = rng.uniform(-1, 1, (nb + 1, m, h)).astype(np.float32)
@@ -762,13 +762,14 @@ def check_ik21_attention(io: Any, case: dict) -> dict:
     gamma = upload_offset(_bf16_bits(rng.uniform(.2, 2, (nq, h))), bf16_offset)
     grid, scalars = (m, 1, 1), (m, h, nb, nq, norm)
     launches = {}
-    for fused, name in enumerate(ATTENTION_IK21["kernels"]):
+    for fused, v2_name in enumerate(ATTENTION_IK21["kernels"]):
+        name = v2_name.replace("_v2_cuda", f"_v{version}_cuda")
         template = np.full((nq, m, h), 0x7fc0 if fused else np.nan, np.uint16 if fused else np.float32)
         actual = upload_offset(template, bf16_offset if fused else off)
         expected = io.upload(template)
         buffers = (*inputs, gamma) if fused else inputs
         tail = (*scalars, .03125) if fused else scalars
-        io.launch(name.replace("_v2_cuda", "_cuda"), grid, *buffers, expected, *tail)
+        io.launch(v2_name.replace("_v2_cuda", "_cuda"), grid, *buffers, expected, *tail)
         run = partial(io.launch, name, grid, *buffers, actual, *tail)
         run()
         got = io.download(actual)
@@ -1387,6 +1388,124 @@ def check_ik30_invalid(io: Any) -> None:
 
 IK30_CHECKS = ((ROUTER_IK30, check_ik30_router), (REDUCE_IK30, check_ik30_reduce), (FIR_IK30, check_ik30_fir))
 DEFAULT_CASES.extend(group for group, _ in IK30_CHECKS)
+
+
+ATTENTION_IK34 = {
+    "group": "ik34_attention",
+    "kernels": ["attn_residual_fast_v3_cuda", "attn_residual_rmsnorm_bf16_v3_cuda"],
+    "cases": [
+        dict(m=1, h=2304, nb=nb, nq=nq, normalize=norm, offset=0)
+        for nb in range(8) for nq in (1, 2, 3) for norm in (0, 1)
+    ] + [
+        dict(m=3, h=2304, nb=7, nq=3, normalize=1, offset=0, bf16_offset=1),
+        dict(m=2, h=2304, nb=7, nq=4, normalize=1, offset=0),
+        dict(m=2, h=2304, nb=7, nq=3, normalize=1, offset=1, bf16_offset=1),
+        dict(m=2, h=2304, nb=8, nq=3, normalize=0, offset=0),
+        dict(m=2, h=37, nb=7, nq=2, normalize=1, offset=0),
+        dict(m=1024, h=2304, nb=7, nq=3, normalize=1, offset=0, gpu_only=True),
+    ],
+}
+
+FIR_IK34 = {
+    "group": "ik34_moe_fir",
+    "kernels": ["static_sconv4_moe_epilogue_vec8_cuda", "static_sconv4_moe_epilogue_tiled_cuda",
+                "sconv4_advance_state_moe_cuda"],
+    "cases": [
+        dict(lens=[length] + [1] * ((length - 1) % 8), c=16, tiled=False)
+        for length in range(1, 17)
+    ] + [
+        dict(lens=[1, 0, 4, 2, 7], c=17, inactive=[2], tiled=False),
+        dict(lens=[3, 4], c=32, src_offset=1, tiled=False, stride=2),
+        dict(lens=[3, 4], c=32, out_offset=1, tiled=False, stride=5),
+        dict(lens=[1, 0, 2, 3, 31, 32, 33, 65], c=16, inactive=[4], tiled=True),
+        dict(lens=[33, 1, 2, 7], c=17, inactive=[3], src_offset=1, out_offset=1, tiled=True),
+        dict(lens=[64, 129, 257], c=16, tiled=True),
+        dict(lens=[1024], c=16, tiled=True),
+        dict(lens=[8] * 16, c=2304, tiled=False, gpu_only=True),
+        dict(lens=[1024], c=2304, tiled=True, gpu_only=True),
+    ],
+}
+
+
+def check_ik34_fir(io: Any, case: dict) -> None:
+    lens, c, tiled = (case[key] for key in ("lens", "c", "tiled"))
+    b, tokens = len(lens), sum(lens)
+    stride = case.get("stride", 3 + max(lens))
+    src_offset, out_offset = case.get("src_offset", 0), case.get("out_offset", 0)
+    rng = np.random.default_rng(3401)
+    slots = np.arange(b - 1, -1, -1, dtype=np.int32)
+    slots[case.get("inactive", [])] = -1
+    values, topk = _ik30_moe_fixture(tokens, c)
+    partials = _upload_offset(io, values, src_offset)
+    weights = io.upload(_bf16_bits(rng.standard_normal((c, 4), dtype=np.float32)))
+    residual = io.upload(rng.standard_normal((tokens, c), dtype=np.float32))
+    state = rng.standard_normal((b, 3, c), dtype=np.float32)
+    window = np.full((b, stride, c), -999, np.float32) if not tiled else None
+    res_initial = np.full(tokens * c + 8, -999, np.float32)
+    bf_initial = np.full(tokens * c + 8, 0xbeef, np.uint16)
+    meta = (io.upload(slots), io.upload(np.array([0, *np.cumsum(lens)], np.int32)), b, c)
+    seq_grid = (b + 1, cdiv(c, 16), 1)
+    ref_grid = (b, cdiv(c, 256), 1)
+    tile_grid = (sum(cdiv(length, 32) for length in lens) + 1, seq_grid[1], 1)
+    token_grid = (tokens, ref_grid[1], 1)
+
+    def upload_outputs(offset: int) -> tuple[Any, Any]:
+        out = io.upload(np.concatenate([np.zeros(offset, np.float32), res_initial]))[offset:]
+        return out, _upload_offset(io, bf_initial, offset)
+
+    def equal(actual: Any, expected: Any) -> None:
+        got, want = io.download(actual), io.download(expected)
+        dtype = np.uint32 if got.dtype == np.float32 else np.uint16
+        np.testing.assert_array_equal(got.view(dtype), want.view(dtype), err_msg=str(case))
+
+    for apply in (0, 1):
+        routing = io.upload(topk) if apply else None
+        reduced = io.upload(np.full((tokens, c), 0xbeef, np.uint16))
+        io.launch("moe_reduce_top8_vec8_bf16_cuda", (tokens, cdiv(c, 1024), 1),
+                  partials, routing, reduced, tokens, c, apply)
+        for mode in range(0 if tiled else 1, 4):
+            res = residual if mode >= 2 else None
+            if tiled:
+                want, got = upload_outputs(0), upload_outputs(out_offset)
+                control, actual = io.upload(state), io.upload(state)
+                io.launch("static_sconv4_moe_epilogue_tiled_cuda", tile_grid,
+                          partials, routing, weights, actual, None, res, *got, *meta, 0, 0, apply, mode)
+                np.testing.assert_array_equal(io.download(actual).view(np.uint32), state.view(np.uint32))
+                if mode == 0:
+                    io.launch("static_sconv4_par_cuda", token_grid, reduced, weights,
+                              control, want[1], *meta)
+                else:
+                    io.launch("static_sconv4_epilogue_par_cuda", token_grid, reduced, weights,
+                              control, res, *want, *meta, mode)
+                io.launch("sconv4_advance_state_cuda", ref_grid, reduced, control, *meta)
+                io.launch("sconv4_advance_state_moe_cuda", seq_grid, partials, routing, actual,
+                          *meta, apply)
+                equal(actual, control)
+                for a, e in zip(got, want):
+                    equal(a, e)
+                continue
+
+            for record in (0, 1):
+                want, got, legacy = upload_outputs(0), upload_outputs(out_offset), upload_outputs(0)
+                control, actual, w16 = (io.upload(state) for _ in range(3))
+                win_expected, win_actual, win_w16 = (io.upload(window) for _ in range(3))
+                io.launch("static_sconv4_epilogue_cuda", ref_grid, reduced, weights, control,
+                          win_expected, res, *want, *meta, stride, record, mode)
+                io.launch("static_sconv4_moe_epilogue_w16_cuda", seq_grid, partials, routing,
+                          weights, w16, win_w16, res, *legacy, *meta, stride, record, apply, mode)
+                io.launch("static_sconv4_moe_epilogue_vec8_cuda", seq_grid, partials, routing,
+                          weights, actual, win_actual, res, *got, *meta, stride, record, apply, mode)
+                for a, e, w in zip((actual, win_actual, *got), (control, win_expected, *want),
+                                   (w16, win_w16, *legacy)):
+                    equal(a, e)
+                    equal(a, w)
+
+
+IK34_CHECKS = (
+    (ATTENTION_IK34, partial(check_ik21_attention, version=3)),
+    (FIR_IK34, check_ik34_fir),
+)
+DEFAULT_CASES.extend(group for group, _ in IK34_CHECKS)
 
 
 def _load_ik30_moe_reference(driver: Driver, build_dir: Path) -> LoadedKernel:
@@ -2145,6 +2264,12 @@ def run_gpu(args: argparse.Namespace) -> dict[str, Any]:
                     check(io, case)
                 else:
                     check(io, case, compare_legacy=True)
+                rec = {"group": group["group"], **case, "parity": "passed"}
+                results.append(rec)
+                print(json.dumps(rec))
+        for group, check in IK34_CHECKS:
+            for case in group["cases"]:
+                check(io, case)
                 rec = {"group": group["group"], **case, "parity": "passed"}
                 results.append(rec)
                 print(json.dumps(rec))

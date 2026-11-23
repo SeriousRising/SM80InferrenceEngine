@@ -2426,3 +2426,462 @@ extern "C" __global__ void __launch_bounds__(128) moe_reduce_top8_vec8_bf16_cuda
     moe_reduce_vec8<false>(src, nullptr, dst, hidden, col, aligned16);
   }
 }
+
+namespace {
+constexpr int MOE_FIR_CHANNELS = 16;
+constexpr int MOE_FIR_TILE = 32;
+
+struct MoeFirScratch {
+  alignas(16) float partial[2][8][MOE_FIR_CHANNELS];
+};
+
+struct MoeTokenPair {
+  float first, second;
+};
+
+__device__ __forceinline__ bool aligned_16(const void* ptr) {
+  return (reinterpret_cast<uintptr_t>(ptr) & 15) == 0;
+}
+
+template<bool Staged, bool ApplyWeights>
+__device__ __forceinline__ float moe_fir_reduce(const __nv_bfloat16* partial,
+    const float* weights, const MoeFirScratch& scratch, int tok, int token_in_pair, int C, int c) {
+  const int64_t row = int64_t(tok) * 8;
+  float acc = 0.0f;
+#pragma unroll
+  for (int rank = 0; rank < 8; ++rank) {
+    const float v = Staged ? scratch.partial[token_in_pair][rank][threadIdx.x]
+                           : bf16_to_f32(partial[(row + rank) * C + c]);
+    const float w = ApplyWeights ? weights[row + rank] : 0.0f;
+    acc = moe_rank_accumulate<ApplyWeights>(acc, v, w);
+  }
+  return bf16_to_f32(f32_to_bf16(acc));
+}
+
+template<bool Staged>
+__device__ __forceinline__ MoeTokenPair moe_fir_reduce_pair(const __nv_bfloat16* partial,
+    const float* weights, MoeFirScratch& scratch, int tok, int count, int C, int c0,
+    bool apply_weights) {
+  const int lane = threadIdx.x;
+  const int c = c0 + lane;
+  if constexpr (Staged) {
+    const int token_in_pair = lane / 16;
+    const int rank = (lane & 15) / 2, channel = (lane & 1) * 8;
+    if (token_in_pair < count) {
+      const int64_t row = (int64_t(tok) + token_in_pair) * 8 + rank;
+      const uint4 packed = *reinterpret_cast<const uint4*>(partial + row * C + c0 + channel);
+      const uint32_t pairs[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        scratch.partial[token_in_pair][rank][channel + 2 * i] = packed_bf16_lo(pairs[i]);
+        scratch.partial[token_in_pair][rank][channel + 2 * i + 1] = packed_bf16_hi(pairs[i]);
+      }
+    }
+    __syncwarp();
+  }
+  MoeTokenPair out{};
+  if (lane < MOE_FIR_CHANNELS && c < C) {
+    if (apply_weights) {
+      out.first = moe_fir_reduce<Staged, true>(partial, weights, scratch, tok, 0, C, c);
+      if (count == 2)
+        out.second = moe_fir_reduce<Staged, true>(partial, weights, scratch, tok + 1, 1, C, c);
+    } else {
+      out.first = moe_fir_reduce<Staged, false>(partial, nullptr, scratch, tok, 0, C, c);
+      if (count == 2)
+        out.second = moe_fir_reduce<Staged, false>(partial, nullptr, scratch, tok + 1, 1, C, c);
+    }
+  }
+  if constexpr (Staged) __syncwarp();
+  return out;
+}
+
+__device__ __forceinline__ MoeTokenPair moe_fir_pair(const __nv_bfloat16* partial,
+    const float* weights, MoeFirScratch& scratch, int tok, int count, int C, int c0,
+    bool vector_load, bool apply_weights) {
+  if (vector_load)
+    return moe_fir_reduce_pair<true>(partial, weights, scratch, tok, count, C, c0, apply_weights);
+  return moe_fir_reduce_pair<false>(partial, weights, scratch, tok, count, C, c0, apply_weights);
+}
+
+__device__ __forceinline__ void moe_fir_output(MoeFirScratch& scratch, FirTaps& h,
+    float xt, float4 w, const float* residual_in, float* residual_out, __nv_bfloat16* bfout,
+    float* window, int tok, int64_t win_row, int C, int c0, int mode,
+    bool bf16_vector, bool residual_vector) {
+  const int lane = threadIdx.x, c = c0 + lane;
+  const int64_t base = int64_t(tok) * C + c0;
+  // Both reductions have consumed their partials before the warp packs the output.
+  float* packed_output = scratch.partial[0][0];
+  if (lane < MOE_FIR_CHANNELS && c < C) {
+    if (window) window[win_row * C + c] = xt;
+    const float conv = h.h0 * w.x + h.h1 * w.y + h.h2 * w.z + xt * w.w;
+    __nv_bfloat16 y = f32_to_bf16((conv + xt) * rsqrtf(5.0f));
+    float residual = bf16_to_f32(y);
+    if (mode >= 2) residual = residual_in[base + lane] + residual;
+    if (mode == 3) {
+      y = f32_to_bf16(residual);
+      residual = bf16_to_f32(y);
+    }
+    if ((mode == 0 || mode == 3) && !bf16_vector) bfout[base + lane] = y;
+    if (mode != 0 && !residual_vector) residual_out[base + lane] = residual;
+    if (bf16_vector || residual_vector) packed_output[lane] = residual;
+    h.h0 = h.h1;
+    h.h1 = h.h2;
+    h.h2 = xt;
+  }
+  if (bf16_vector || residual_vector) {
+    __syncwarp();
+    if (bf16_vector && lane < 2) {
+      const float* y = packed_output + lane * 8;
+      store_bf16_vec8(bfout + base + lane * 8,
+          uint4{pack_bf16_pair(y[0], y[1]), pack_bf16_pair(y[2], y[3]),
+                pack_bf16_pair(y[4], y[5]), pack_bf16_pair(y[6], y[7])});
+    }
+    if (residual_vector && lane < 4) {
+      auto* dst = reinterpret_cast<float4*>(residual_out + base);
+      dst[lane] = reinterpret_cast<const float4*>(packed_output)[lane];
+    }
+    __syncwarp();
+  }
+}
+
+template<bool Tiled>
+__device__ __forceinline__ void moe_fir_sequence(const __nv_bfloat16* partial,
+    const float* weights, const __nv_bfloat16* fir_weights, const float* state, float* state_out,
+    float* window, const float* residual_in, float* residual_out, __nv_bfloat16* bfout,
+    int slot, int start, int len, int t0, int C, int window_stride, int mode, bool apply_weights) {
+  const int c0 = blockIdx.y * MOE_FIR_CHANNELS;
+  const int lane = threadIdx.x, c = c0 + lane;
+  if (c0 >= C) return;
+  const bool full_row = (C & 15) == 0;
+  const bool vector_load = full_row && aligned_16(partial);
+  const bool bf16_vector = (mode == 0 || mode == 3) && full_row && aligned_16(bfout);
+  const bool residual_vector = mode != 0 && full_row && aligned_16(residual_out);
+  const bool channel_valid = lane < MOE_FIR_CHANNELS && c < C;
+  __shared__ MoeFirScratch scratch;
+
+  FirTaps h{};
+  const int64_t state_base = int64_t(slot) * 3 * C;
+  if (t0 == 0) {
+    if (channel_valid) {
+      h.h0 = state[state_base + c];
+      h.h1 = state[state_base + C + c];
+      h.h2 = state[state_base + 2LL * C + c];
+      if (window && window_stride >= 3) {
+        window[c] = h.h0;
+        window[C + c] = h.h1;
+        window[2LL * C + c] = h.h2;
+      }
+    }
+  } else {
+    // Noninitial tiles begin at a multiple of 32, so their full FIR halo is in this sequence.
+    const auto halo = moe_fir_pair(partial, weights, scratch, start + t0 - 3, 2, C, c0,
+                                  vector_load, apply_weights);
+    h.h0 = halo.first;
+    h.h1 = halo.second;
+    h.h2 = moe_fir_pair(partial, weights, scratch, start + t0 - 1, 1, C, c0,
+                        vector_load, apply_weights).first;
+  }
+  float4 w{};
+  if (channel_valid) {
+    const auto* row = fir_weights + 4LL * c;
+    w = float4{bf16_to_f32(row[0]), bf16_to_f32(row[1]), bf16_to_f32(row[2]), bf16_to_f32(row[3])};
+  }
+  const int end = Tiled && len - t0 > MOE_FIR_TILE ? t0 + MOE_FIR_TILE : len;
+  for (int t = t0; t < end;) {
+    const int count = end - t >= 2 ? 2 : 1;
+    const auto x = moe_fir_pair(partial, weights, scratch, start + t, count, C, c0,
+                                vector_load, apply_weights);
+    const int64_t row = int64_t(t) + 3;
+    moe_fir_output(scratch, h, x.first, w, residual_in, residual_out, bfout,
+                   row < window_stride ? window : nullptr, start + t, row, C, c0, mode,
+                   bf16_vector, residual_vector);
+    if (count == 2) {
+      moe_fir_output(scratch, h, x.second, w, residual_in, residual_out, bfout,
+                     row + 1 < window_stride ? window : nullptr, start + t + 1, row + 1, C, c0,
+                     mode, bf16_vector, residual_vector);
+    }
+    t += count;
+  }
+  if constexpr (!Tiled) {
+    if (channel_valid) {
+      state_out[state_base + c] = h.h0;
+      state_out[state_base + C + c] = h.h1;
+      state_out[state_base + 2LL * C + c] = h.h2;
+    }
+  }
+}
+} // namespace
+
+extern "C" __global__ void __launch_bounds__(32) static_sconv4_moe_epilogue_vec8_cuda(
+    const __nv_bfloat16* moe_partial_ptr, const float* topk_weights_ptr,
+    const __nv_bfloat16* weight_ptr, float* state_ptr, float* window_ptr,
+    const float* residual_in_ptr, float* residual_out_ptr, __nv_bfloat16* x_bf16_out_ptr,
+    const int32_t* slot_ids_ptr, const int32_t* seq_starts_ptr,
+    int32_t B, int32_t C, int32_t window_stride, int32_t record_window,
+    int32_t apply_weights, int32_t epilogue_mode) {
+  const int b = blockIdx.x;
+  if (b >= B || epilogue_mode < 1 || epilogue_mode > 3) return;
+  const int start = seq_starts_ptr[b], len = seq_starts_ptr[b + 1] - start, slot = slot_ids_ptr[b];
+  if (len <= 0 || slot < 0) return;
+  float* window = record_window ? window_ptr + int64_t(slot) * window_stride * C : nullptr;
+  moe_fir_sequence<false>(moe_partial_ptr, topk_weights_ptr, weight_ptr, state_ptr, state_ptr,
+      window, residual_in_ptr, residual_out_ptr, x_bf16_out_ptr, slot, start, len, 0, C,
+      window_stride, epilogue_mode, apply_weights != 0);
+}
+
+extern "C" __global__ void __launch_bounds__(32) static_sconv4_moe_epilogue_tiled_cuda(
+    const __nv_bfloat16* moe_partial_ptr, const float* topk_weights_ptr,
+    const __nv_bfloat16* weight_ptr, const float* state_ptr, float* /*window_ptr*/,
+    const float* residual_in_ptr, float* residual_out_ptr, __nv_bfloat16* x_bf16_out_ptr,
+    const int32_t* slot_ids_ptr, const int32_t* seq_starts_ptr,
+    int32_t B, int32_t C, int32_t /*window_stride*/, int32_t record_window,
+    int32_t apply_weights, int32_t epilogue_mode) {
+  if (record_window != 0 || epilogue_mode < 0 || epilogue_mode > 3) return;
+  unsigned tile = blockIdx.x;
+  for (int b = 0; b < B; ++b) {
+    const int start = seq_starts_ptr[b], len = seq_starts_ptr[b + 1] - start;
+    if (len <= 0) continue;
+    const unsigned tiles = 1 + (len - 1) / MOE_FIR_TILE;
+    if (tile < tiles) {
+      const int slot = slot_ids_ptr[b];
+      if (slot >= 0)
+        moe_fir_sequence<true>(moe_partial_ptr, topk_weights_ptr, weight_ptr, state_ptr, nullptr,
+            nullptr, residual_in_ptr, residual_out_ptr, x_bf16_out_ptr, slot, start, len,
+            tile * MOE_FIR_TILE, C, 0, epilogue_mode, apply_weights != 0);
+      return;
+    }
+    tile -= tiles;
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(32) sconv4_advance_state_moe_cuda(
+    const __nv_bfloat16* moe_partial_ptr, const float* topk_weights_ptr, float* state_ptr,
+    const int32_t* slot_ids_ptr, const int32_t* seq_starts_ptr,
+    int32_t B, int32_t C, int32_t apply_weights) {
+  const int b = blockIdx.x, c0 = blockIdx.y * MOE_FIR_CHANNELS;
+  if (b >= B || c0 >= C) return;
+  const int end = seq_starts_ptr[b + 1], len = end - seq_starts_ptr[b], slot = slot_ids_ptr[b];
+  if (len <= 0 || slot < 0) return;
+  const bool vector_load = (C & 15) == 0 && aligned_16(moe_partial_ptr);
+  __shared__ MoeFirScratch scratch;
+  const int count = len >= 2 ? 2 : 1;
+  const auto last = moe_fir_pair(moe_partial_ptr, topk_weights_ptr, scratch, end - count,
+                                 count, C, c0, vector_load, apply_weights != 0);
+  float third = 0.0f;
+  if (len >= 3)
+    third = moe_fir_pair(moe_partial_ptr, topk_weights_ptr, scratch, end - 3, 1, C, c0,
+                         vector_load, apply_weights != 0).first;
+  const int lane = threadIdx.x, c = c0 + lane;
+  if (lane < MOE_FIR_CHANNELS && c < C) {
+    float* st = state_ptr + int64_t(slot) * 3 * C + c;
+    st[0] = len >= 3 ? third : st[int64_t(len) * C];
+    st[C] = len >= 2 ? last.first : st[2LL * C];
+    st[2LL * C] = len >= 2 ? last.second : last.first;
+  }
+}
+
+namespace {
+constexpr int V3_STATES = 8;
+constexpr int V3_STAGED = 5;
+
+struct StagedResidualV3 {
+  float4 states[V3_STAGED][ROW4];
+  struct {
+    float partial[V3_STATES][1 + QMAX][WARPS];
+    float inv[V3_STATES];
+    float weights[QMAX][V3_STATES];
+    float out_inv[QMAX];
+  } sm;
+};
+
+union ResidualWorkspaceV3 {
+  StagedResidualV3 staged;
+  ResidualScratch fallback;
+};
+static_assert(sizeof(ResidualWorkspaceV3) <= 47616);
+static_assert(QMAX <= V3_STAGED && QMAX <= V3_STATES);
+
+struct ResidualRowsV3 {
+  const float4* blocks;
+  const float4* partial;
+  int64_t pitch;
+  int nb;
+
+  __device__ __forceinline__ const float4* row(int s) const {
+    return s == nb ? partial : blocks + s * pitch;
+  }
+
+  __device__ __forceinline__ float4 load(const StagedResidualV3& r, int s, int d) const {
+    return s < V3_STAGED ? r.states[s][d] : __ldg(row(s) + d);
+  }
+};
+
+__device__ __forceinline__ void stage_states_v3(StagedResidualV3& r, ResidualRowsV3 rows) {
+  const int tid = threadIdx.x;
+#pragma unroll 1
+  for (int s = 0; s < V3_STAGED && s <= rows.nb; ++s) {
+    const auto* src = rows.row(s);
+    auto* dst = r.states[s];
+    stage_vector(dst + tid, src + tid);
+    stage_vector(dst + THREADS + tid, src + THREADS + tid);
+    if (tid < 64) stage_vector(dst + 2 * THREADS + tid, src + 2 * THREADS + tid);
+  }
+#ifdef __CUDA_ARCH__
+  asm volatile("cp.async.commit_group;\n\tcp.async.wait_group 0;" ::: "memory");
+#endif
+  __syncthreads();
+}
+
+__device__ __forceinline__ void staged_weights_v3(StagedResidualV3& r, ResidualRowsV3 rows,
+                                                  const float4* queries, int nq, int H) {
+  const int ns = rows.nb + 1;
+  const int tid = threadIdx.x, lane = tid % 64;
+  const int metrics = 1 + nq;
+#pragma unroll 1
+  for (int job = tid / 64; job < ns * metrics; job += 4) {
+    const int s = job / metrics, metric = job % metrics;
+    float4 sum{};
+#pragma unroll 1
+    for (int d = lane; d < ROW4; d += 64) {
+      const float4 v = rows.load(r, s, d);
+      const float4 q = metric ? __ldg(queries + (metric - 1) * ROW4 + d) : v;
+      sum.x += v.x * q.x;
+      sum.y += v.y * q.y;
+      sum.z += v.z * q.z;
+      sum.w += v.w * q.w;
+    }
+#pragma unroll 1
+    for (int mask = 4; mask; mask >>= 1) {
+      sum.x += __shfl_xor_sync(0xffffffff, sum.x, mask);
+      sum.y += __shfl_xor_sync(0xffffffff, sum.y, mask);
+      sum.z += __shfl_xor_sync(0xffffffff, sum.z, mask);
+      sum.w += __shfl_xor_sync(0xffffffff, sum.w, mask);
+    }
+    if (lane % 8 == 0) {
+      const int warp = lane / 8;
+      const int i = ((warp & 1) << 2) | (warp & 2) | (warp >> 2);
+      r.sm.partial[s][metric][i] = (sum.x + sum.z) + (sum.y + sum.w);
+    }
+  }
+  __syncthreads();
+  if (tid < ns * metrics) {
+    const int s = tid % ns, metric = tid / ns;
+    const float total = finish_warp_sums(r.sm.partial[s][metric]);
+    if (metric == 0) r.sm.inv[s] = rsqrtf(total * (1.0f / static_cast<float>(H)) + 1e-6f);
+    else r.sm.weights[metric - 1][s] = total;
+  }
+  __syncthreads();
+  if (tid < nq)
+    residual_softmax(r.sm.weights[tid], r.sm.inv, ns, rsqrtf(static_cast<float>(H)));
+  __syncthreads();
+}
+
+template<bool Fused>
+__device__ __forceinline__ void staged_output_v3(StagedResidualV3& r, ResidualRowsV3 rows,
+    float4* out, int nq, int normalize) {
+#pragma unroll 1
+  for (int d = threadIdx.x; d < ROW4; d += THREADS) {
+    float4 acc[QMAX]{};
+#pragma unroll 1
+    for (int s = 0; s <= rows.nb; ++s) {
+      float4 v = rows.load(r, s, d);
+      if (normalize) {
+        const float inv = r.sm.inv[s];
+        v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
+      }
+#pragma unroll
+      for (int q = 0; q < QMAX; ++q) if (q < nq) {
+        const float w = r.sm.weights[q][s];
+        acc[q].x += w * v.x; acc[q].y += w * v.y;
+        acc[q].z += w * v.z; acc[q].w += w * v.w;
+      }
+    }
+#pragma unroll
+    for (int q = 0; q < QMAX; ++q) if (q < nq) {
+      // Only this thread reads state column d after the weights barrier.
+      if constexpr (Fused) r.states[q][d] = acc[q];
+      else out[q * rows.pitch + d] = acc[q];
+    }
+  }
+}
+
+__device__ __forceinline__ void output_norm_v3(StagedResidualV3& r, const __nv_bfloat16* gamma,
+    __nv_bfloat16* out, int64_t pitch, int H, int nq, float eps) {
+  __syncthreads();
+  const int tid = threadIdx.x;
+  // The norm uses the original scalar lane assignment and square-sum order.
+#pragma unroll
+  for (int q = 0; q < QMAX; ++q) if (q < nq) {
+    const auto* row = reinterpret_cast<const float*>(r.states[q]);
+    float sq = 0.0f;
+#pragma unroll
+    for (int i = 0; i < FAST_H_ELEMS; ++i) {
+      const float x = row[i * THREADS + tid];
+      sq += x * x;
+    }
+    // The query weights have consumed the state reduction scratch.
+    save_warp_sum(sq, r.sm.partial[q][0]);
+  }
+  __syncthreads();
+  if (tid < nq)
+    r.sm.out_inv[tid] = rsqrtf(finish_warp_sums(r.sm.partial[tid][0]) / static_cast<float>(H) + eps);
+  __syncthreads();
+#pragma unroll
+  for (int q = 0; q < QMAX; ++q) if (q < nq) {
+    const auto* row = reinterpret_cast<const float*>(r.states[q]);
+    const float inv = r.sm.out_inv[q];
+#pragma unroll
+    for (int i = 0; i < FAST_H_ELEMS; ++i) {
+      const int d = i * THREADS + tid;
+      out[q * pitch + d] = f32_to_bf16((row[d] * inv) * bf16_to_f32(__ldg(gamma + q * FAST_H_MAX + d)));
+    }
+  }
+}
+
+template<bool Fused>
+__device__ __forceinline__ void residual_v3(const float* blocks, const float* partial,
+    const float* queries, float* out, const __nv_bfloat16* gamma, __nv_bfloat16* bfout,
+    int M, int H, int nb, int nq, int normalize, float eps) {
+  const int token = blockIdx.x;
+  if (token >= M || nq <= 0 || nq > QMAX) return;
+  __shared__ ResidualWorkspaceV3 workspace;
+  if (H != FAST_H_MAX || nb < 0 || nb >= V3_STATES ||
+      (nb > 0 && !aligned_16(blocks)) || !aligned_16(partial) ||
+      !aligned_16(queries) || !aligned_16(out)) {
+    residual_token<Fused, true>(blocks, partial, queries, out, gamma, bfout,
+                                M, H, nb, nq, normalize, eps, workspace.fallback);
+    return;
+  }
+
+  // Keep the runtime reciprocal and rsqrt code generation used by residual_token.
+  const int h_rt = H + (static_cast<int>(threadIdx.x) >> 31);
+  const int64_t vec_offset = int64_t(token) * ROW4;
+  const ResidualRowsV3 rows{
+      nb > 0 ? reinterpret_cast<const float4*>(blocks) + vec_offset : nullptr,
+      reinterpret_cast<const float4*>(partial) + vec_offset, int64_t(M) * ROW4, nb};
+  auto& r = workspace.staged;
+  stage_states_v3(r, rows);
+  staged_weights_v3(r, rows, reinterpret_cast<const float4*>(queries), nq, h_rt);
+  if constexpr (Fused) {
+    staged_output_v3<true>(r, rows, nullptr, nq, normalize);
+    output_norm_v3(r, gamma, bfout + int64_t(token) * H, int64_t(M) * H, h_rt, nq, eps);
+  } else {
+    staged_output_v3<false>(r, rows, reinterpret_cast<float4*>(out) + vec_offset, nq, normalize);
+  }
+}
+} // namespace
+
+extern "C" __global__ void __launch_bounds__(THREADS, 3) attn_residual_fast_v3_cuda(
+    const float* blocks_ptr, const float* partial_ptr, const float* queries_ptr, float* out_ptr,
+    int32_t M, int32_t H, int32_t num_blocks, int32_t num_queries, int32_t normalize_values) {
+  residual_v3<false>(blocks_ptr, partial_ptr, queries_ptr, out_ptr, nullptr, nullptr,
+                     M, H, num_blocks, num_queries, normalize_values, 0.0f);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 3) attn_residual_rmsnorm_bf16_v3_cuda(
+    const float* blocks_ptr, const float* partial_ptr, const float* queries_ptr,
+    const __nv_bfloat16* norm_w_ptr, __nv_bfloat16* out_bf16_ptr, int32_t M, int32_t H,
+    int32_t num_blocks, int32_t num_queries, int32_t normalize_values, float eps) {
+  residual_v3<true>(blocks_ptr, partial_ptr, queries_ptr, nullptr, norm_w_ptr, out_bf16_ptr,
+                    M, H, num_blocks, num_queries, normalize_values, eps);
+}

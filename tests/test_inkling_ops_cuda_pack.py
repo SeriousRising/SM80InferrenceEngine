@@ -180,6 +180,10 @@ inline void __syncthreads() {
   pthread_barrier_wait(blockDim.x == CudaSimState::MAX_THREADS ? &sim.cta_barrier : &sim.half_cta_barrier);
 }
 
+inline void __syncwarp() {
+  pthread_barrier_wait(&sim_state().warp_barriers[threadIdx.x / 32]);
+}
+
 template <typename T>
 inline T __shfl_xor_sync(uint32_t /*mask*/, T val, int lane_mask) {
   auto& st = sim_state();
@@ -652,13 +656,15 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
             topk_sha = hashlib.sha256((out_dir / inkling_ops_cuda.TOPK_CUBIN_NAME).read_bytes()).hexdigest()
             self.assertNotEqual(ops_sha, topk_sha)
 
-            self.assertEqual(len(manifest["kernels"]), 52)
+            self.assertEqual(len(manifest["kernels"]), 57)
             seen_names = set()
             warps_by_kernel = {
                 "static_sconv4_moe_epilogue_cuda": 2, "static_sconv4_epilogue_64_cuda": 2,
                 "static_kv_sconv4_cuda": 2, "sconv4_advance_state_dual_cuda": 2,
                 "router_gemm_bf16_cuda": 4, "static_sconv4_moe_epilogue_w16_cuda": 1,
                 "moe_reduce_top8_vec8_bf16_cuda": 4,
+                "static_sconv4_moe_epilogue_vec8_cuda": 1, "static_sconv4_moe_epilogue_tiled_cuda": 1,
+                "sconv4_advance_state_moe_cuda": 1,
             }
             for kernel in manifest["kernels"]:
                 name = kernel["name"]
@@ -713,7 +719,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                 for group, _ in test_inkling_ops_cuda.IK21_CHECKS:
                     for name in group["kernels"]:
                         self.assertLess(sizes[name], 32 * 1024, name)
-        self.assertEqual(len(manifest["kernels"]), 52)
+        self.assertEqual(len(manifest["kernels"]), 57)
         self.assertEqual(set(manifest["ptxas"]), {k["name"] for k in manifest["kernels"]})
         for kernel in manifest["kernels"]:
             stats = kernel["ptxas"]
@@ -726,6 +732,10 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
         self.assertEqual(manifest["ptxas"]["router_gemm_bf16_cuda"]["smem_bytes"], 256)
         for name in ("static_sconv4_moe_epilogue_w16_cuda", "moe_reduce_top8_vec8_bf16_cuda"):
             self.assertEqual(manifest["ptxas"][name]["smem_bytes"], 0)
+        for name in test_inkling_ops_cuda.ATTENTION_IK34["kernels"]:
+            stats = manifest["ptxas"][name]
+            self.assertLessEqual(stats["registers"], 80, name)
+            self.assertLessEqual(stats["smem_bytes"], 47616, name)
 
     def test_ik7_launch_contracts(self) -> None:
         expected_grids = {
@@ -809,6 +819,20 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
             with self.subTest(kernel=name):
                 self.assertEqual(configs[name][1:6], (inkling_ops_cuda.OPS_CUBIN_NAME, args, warps, 0, grid))
 
+    def test_ik34_launch_contracts(self) -> None:
+        configs = {cfg[0]: cfg for cfg in inkling_ops_cuda.KERNEL_CONFIGS}
+        vec, tiled, advance = test_inkling_ops_cuda.FIR_IK34["kernels"]
+        seq_grid, tile_grid = "(B, cdiv(N, 16), 1)", "(M, cdiv(N, 16), 1)"
+        fir_args = configs["static_sconv4_moe_epilogue_w16_cuda"][2]
+        advance_args = fir_args[:2] + fir_args[3:4] + fir_args[8:12] + fir_args[14:15]
+        for name, grid, args in ((vec, seq_grid, fir_args), (tiled, tile_grid, fir_args),
+                                 (advance, seq_grid, advance_args)):
+            self.assertEqual(configs[name][1:6], (inkling_ops_cuda.OPS_CUBIN_NAME, args, 1, 0, grid))
+        self.assertEqual(configs[tiled][-1]["TILE_T"], 32)
+        for name in test_inkling_ops_cuda.ATTENTION_IK34["kernels"]:
+            self.assertEqual(configs[name][1:6], configs[name.replace("_v3_cuda", "_cuda")][1:6])
+            self.assertEqual(configs[name][-1]["MAX_STATES"], 8)
+
     def test_ptxas_verifier_rejects_spills_smem_and_missing(self) -> None:
         combined = _sample_ptxas_for_cubin(inkling_ops_cuda.OPS_CUBIN_NAME) + _sample_ptxas_for_cubin(
             inkling_ops_cuda.TOPK_CUBIN_NAME
@@ -844,7 +868,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
             )
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(len(payload["kernels"]), 52)
+            self.assertEqual(len(payload["kernels"]), 57)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self) -> None:
@@ -898,7 +922,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
         manifest = inkling_ops_cuda.manifest_for_digests(
             {cubin: digest for _, cubin, *_ in inkling_ops_cuda.KERNEL_CONFIGS})
         entries = manifest["kernels"]
-        self.assertEqual(len(entries), 52)
+        self.assertEqual(len(entries), 57)
         last = entries[-1]
         lib = Mock()
         lib.cuModuleLoadData.return_value = 0
@@ -928,8 +952,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                     lib.cuLaunchKernel.assert_not_called()
 
             with self.subTest(error="missing final kernel"):
-                missing_name = "moe_reduce_top8_vec8_bf16_cuda"
-                self.assertEqual(last["name"], missing_name)
+                missing_name = last["name"]
                 path.write_text(json.dumps({**manifest, "kernels": entries[:-1]}))
                 with self.assertRaisesRegex(RuntimeError, f"missing kernels in manifest: {missing_name}"):
                     driver.load_pack(pack)
@@ -961,7 +984,9 @@ def _host_wrappers(source: Path, cubin: str) -> str:
     groups.extend(g for g, _ in test_inkling_ops_cuda.IK21_CHECKS)
     groups.extend(g for g, _ in test_inkling_ops_cuda.IK26_CHECKS)
     groups.extend(g for g, _ in test_inkling_ops_cuda.IK30_CHECKS)
+    groups.extend(g for g, _ in test_inkling_ops_cuda.IK34_CHECKS)
     names = {name for group in groups for name in group["kernels"]}
+    warp_fir = set(test_inkling_ops_cuda.FIR_IK34["kernels"])
     names.update(["attn_residual_cuda", "rmsnorm_f32_to_bf16_cuda", "dspark_add_bias_softcap_bf16_cuda"])
     names.update(["message_gate_apply_fg_cuda", "dual_rmsnorm_concat_bf16_cuda",
                   "static_sconv4_cuda", "static_sconv4_epilogue_cuda"])
@@ -975,7 +1000,8 @@ def _host_wrappers(source: Path, cubin: str) -> str:
         if name in names and pack == cubin:
             params = ", ".join(f"{types[t]} {a}" for a, t in args)
             passed = ", ".join(a for a, _ in args)
-            parallel = (pack == inkling_ops_cuda.TOPK_CUBIN_NAME or name.startswith(("attn_", "rmsnorm_"))
+            parallel = (pack == inkling_ops_cuda.TOPK_CUBIN_NAME or name in warp_fir
+                        or name.startswith(("attn_", "rmsnorm_"))
                         or name in {"message_gate_up_apply_tc_cuda", "dual_rmsnorm_concat_bf16_cuda",
                                     "batched_dual_rmsnorm_concat_bf16_cuda", "message_gate_apply_fg_rmsnorm_bf16_cuda",
                                     "router_gemm_bf16_cuda"})
@@ -1086,6 +1112,14 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
             for case in group["cases"]:
                 with self.subTest(group=group["group"], case=case):
                     check(io, case)
+
+    def test_ik34_kernel_parity(self) -> None:
+        io = HostParity(self._lib)
+        for group, check in test_inkling_ops_cuda.IK34_CHECKS:
+            for case in group["cases"]:
+                if not case.get("gpu_only"):
+                    with self.subTest(group=group["group"], case=case):
+                        check(io, case)
 
     def test_ik30_weighted_reduction_rounds_each_fma_once(self) -> None:
         values = np.array([[[-1.0], [1.5], [-1.0], [0], [0], [0], [0], [0]]], np.float32)
