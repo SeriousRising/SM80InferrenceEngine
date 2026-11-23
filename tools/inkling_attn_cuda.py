@@ -37,6 +37,9 @@ KV_HEADS = 8
 GQA = HEADS // KV_HEADS  # 3
 HEAD_DIM = 128
 D_REL = 16
+QRSG_WIDTHS = (HEADS * HEAD_DIM, HEADS * D_REL, HEADS, HEADS * HEAD_DIM)
+PACKED_QRSG_DIM = sum(QRSG_WIDTHS)
+PACKED_QKV_PREP_GROUPS = 13
 REL_EXTENT = 1024
 SLIDING_WINDOW = 1024
 DSPARK_BLOCK_LEN = 8
@@ -60,6 +63,7 @@ DSPARK_ROPE_THETA = 1_000_000.0
 # Static shared memory budgets (bytes) derived from each kernel's __shared__ declarations.
 STATIC_SMEM_BUDGETS: dict[str, int] = {
     "inkling_qkv_prep_cuda": 0,
+    "inkling_qkv_prep_packed_cuda": 0,
     "inkling_rel_logits_cuda": 64,
     "inkling_swa_attn_cuda": 19_440,
     "inkling_swa_attn_split_cuda": 20_720,
@@ -109,6 +113,32 @@ REL_LOGITS_ARGUMENTS: list[tuple[str, str]] = [
     ("rel_proj_ptr", "*bf16"),
     ("rel_logits_ptr", "*bf16"),
     ("rel_extent", "i32"),
+]
+
+QKV_PREP_PACKED_ARGUMENTS: list[tuple[str, str]] = [
+    ("packed_qrsg_ptr", "*bf16"),
+    ("k_in_ptr", "*bf16"),
+    ("v_in_ptr", "*bf16"),
+    ("q_scale_ptr", "*bf16"),
+    ("rel_scale_ptr", "*bf16"),
+    ("slot_ids_ptr", "*i32"),
+    ("positions_ptr", "*i32"),
+    ("q_out_ptr", "*bf16"),
+    ("r_out_ptr", "*bf16"),
+    ("sink_out_ptr", "*bf16"),
+    ("gate_out_ptr", "*bf16"),
+    ("k_cache_ptr", "*bf16"),
+    ("v_cache_ptr", "*bf16"),
+    ("M", "i32"),
+    ("kv_cache_slot_stride", "i32"),
+    ("sliding_window_size", "i32"),
+    ("is_sliding", "i32"),
+    ("log_scaling_n_floor", "i32"),
+    ("log_scaling_alpha", "fp32"),
+    ("qk_clip_thresh", "fp32"),
+    ("rel_clip_thresh", "fp32"),
+    ("rms_norm_eps", "fp32"),
+    ("use_value_norm", "i32"),
 ]
 
 SWA_ATTN_ARGUMENTS: list[tuple[str, str]] = [
@@ -246,6 +276,24 @@ KERNEL_CONFIGS: list[
             "KV_HEADS": KV_HEADS,
             "D": HEAD_DIM,
             "D_REL": D_REL,
+            "SLIDING_WINDOW": SLIDING_WINDOW,
+            "SWA_RING_USES_SLOT_STRIDE": 1,
+        },
+    ),
+    (
+        "inkling_qkv_prep_packed_cuda",
+        QKV_PREP_CUBIN,
+        QKV_PREP_PACKED_ARGUMENTS,
+        NUM_WARPS,
+        1,
+        0,
+        f"(M, {PACKED_QKV_PREP_GROUPS}, 1)",
+        {
+            "HEADS": HEADS,
+            "KV_HEADS": KV_HEADS,
+            "D": HEAD_DIM,
+            "D_REL": D_REL,
+            "PACKED_QRSG_DIM": PACKED_QRSG_DIM,
             "SLIDING_WINDOW": SLIDING_WINDOW,
             "SWA_RING_USES_SLOT_STRIDE": 1,
         },
