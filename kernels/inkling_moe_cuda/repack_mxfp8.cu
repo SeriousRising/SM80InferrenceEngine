@@ -210,3 +210,42 @@ extern "C" __global__ void marlin_moe_align32_e128_k8(
   sm80_moe::marlin_moe_align_e128_k8_impl<32, 1024>(topk_ids, sorted_token_ids, expert_ids,
       total_tokens_post_pad, tokens, max_num_tokens_padded, max_num_m_blocks);
 }
+
+#ifdef __CUDACC__
+// Keep the legacy capacity ABI. Callers provision the full padded output.
+extern "C" __global__ void __launch_bounds__(1024)
+marlin_moe_align8_fast_e128_k8(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ total_tokens_post_pad, int tokens,
+    int max_num_tokens_padded, int max_num_m_blocks) {
+  if (tokens < 0 || tokens > 1024 || blockDim.x != 1024) __trap();
+  sm80_moe::marlin_moe_align_fast_e128_k8_impl<8, 8>(
+      topk_ids, sorted_token_ids, expert_ids, total_tokens_post_pad, tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+marlin_moe_align16_fast_e128_k8(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ total_tokens_post_pad, int tokens,
+    int max_num_tokens_padded, int max_num_m_blocks) {
+  if (tokens < 0 || tokens > 1024 || blockDim.x != 1024) __trap();
+  sm80_moe::marlin_moe_align_fast_e128_k8_impl<16, 8>(
+      topk_ids, sorted_token_ids, expert_ids, total_tokens_post_pad, tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+marlin_moe_align32_fast_e128_k8(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ total_tokens_post_pad, int tokens,
+    int max_num_tokens_padded, int max_num_m_blocks) {
+  if (tokens < 0 || tokens > 1024 || blockDim.x != 1024) __trap();
+  sm80_moe::marlin_moe_align_fast_e128_k8_impl<32, 8>(
+      topk_ids, sorted_token_ids, expert_ids, total_tokens_post_pad, tokens);
+}
+#endif

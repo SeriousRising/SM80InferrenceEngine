@@ -955,39 +955,39 @@ impl<'ctx> Blas<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<()> {
-        self.gemm_bf16_with_input_offset(stream, workspace, x, 0, w, y, m, n, k)
+        self.gemm_bf16_with_offsets(stream, workspace, x, w, y, [0, 0], m, n, k)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn gemm_bf16_with_input_offset(
+    pub(crate) fn gemm_bf16_with_offsets(
         &self,
         stream: &Stream<'ctx>,
         workspace: &DeviceBuffer<'ctx, u8>,
         x: &DeviceBuffer<'ctx, u16>,
-        x_offset: usize,
         w: &DeviceBuffer<'ctx, u16>,
         y: &DeviceBuffer<'ctx, u16>,
+        [x_offset, w_offset]: [usize; 2],
         m: u32,
         n: u32,
         k: u32,
     ) -> Result<()> {
         self.context.make_current()?;
         Self::validate_buffers(x, w, y, m, n, k)?;
-        let x_addr = if x_offset == 0 {
-            x.raw_address()
-        } else {
-            let x_end = x_offset
-                .checked_add(m as usize * k as usize)
-                .ok_or(CudaError::SizeOverflow("cuBLASLt input range"))?;
-            if x_end > x.len() {
+        let address = |buffer: &DeviceBuffer<'ctx, u16>, offset, rows: u32, what| {
+            let end = (rows as usize * k as usize)
+                .checked_add(offset)
+                .ok_or(CudaError::SizeOverflow(what))?;
+            if end > buffer.len() {
                 return Err(CudaError::InvalidLength {
-                    what: "cuBLASLt input range",
-                    expected: x_end,
-                    actual: x.len(),
+                    what,
+                    expected: end,
+                    actual: buffer.len(),
                 });
             }
-            x.raw_address() + (x_offset * size_of::<u16>()) as u64
+            Ok(buffer.raw_address() + (offset * size_of::<u16>()) as u64)
         };
+        let x_addr = address(x, x_offset, m, "cuBLASLt input range")?;
+        let w_addr = address(w, w_offset, n, "cuBLASLt weight range")?;
         let key = [m, n, k];
         if !self.plans.borrow().contains_key(&key) {
             let plan = self
@@ -1007,7 +1007,7 @@ impl<'ctx> Blas<'ctx> {
         self.library.matmul(
             self.handle,
             plan,
-            w.allocation.pointer.get(),
+            w_addr,
             x_addr,
             y.allocation.pointer.get(),
             workspace.allocation.pointer.get(),

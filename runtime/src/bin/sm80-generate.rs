@@ -1317,6 +1317,61 @@ mod tests {
     use super::{arguments_from, mean, median, parse_ids, phase_summary, step_json};
 
     #[test]
+    fn inkling_wave10_flags_parse_with_their_prerequisites() {
+        let parse = |flags: &[&str]| {
+            let mut args = vec!["--kernels", "kernels_root", "--package", "inkling2.qep"];
+            args.extend(["--prompt-ids", "1,2", "--output", "out.json"]);
+            args.extend_from_slice(flags);
+            arguments_from(args.into_iter().map(str::to_owned))
+        };
+        let base = parse(&[]).unwrap().unwrap().engine;
+        assert!(
+            !base.inkling_fast_moe_align
+                && !base.inkling_packed_qkv_prep
+                && !base.inkling_fast_sconv_v3
+        );
+
+        let enabled = parse(&[
+            "--inkling-fast-moe-align",
+            "--inkling-packed-qkv-prep",
+            "--inkling-fast-sconv-v3",
+            "--inkling-fast-ops",
+            "--inkling-fast-ops-v2",
+            "--inkling-fused-proj",
+        ])
+        .unwrap()
+        .unwrap()
+        .engine;
+        assert!(
+            enabled.inkling_fast_moe_align
+                && enabled.inkling_packed_qkv_prep
+                && enabled.inkling_fast_sconv_v3
+        );
+
+        for (flags, message) in [
+            (
+                &["--inkling-packed-qkv-prep"][..],
+                "--inkling-packed-qkv-prep requires --inkling-fused-proj",
+            ),
+            (
+                &["--inkling-fast-sconv-v3", "--inkling-fused-proj"][..],
+                "--inkling-fast-sconv-v3 requires --inkling-fast-ops-v2 and --inkling-fused-proj",
+            ),
+            (
+                &[
+                    "--inkling-fast-sconv-v3",
+                    "--inkling-fast-ops",
+                    "--inkling-fast-ops-v2",
+                ][..],
+                "--inkling-fast-sconv-v3 requires --inkling-fast-ops-v2 and --inkling-fused-proj",
+            ),
+        ] {
+            let error = parse(flags).err().unwrap();
+            assert!(error.contains(message), "{error}");
+        }
+    }
+
+    #[test]
     fn inkling_wave5_flags_parse_with_their_prerequisites() {
         let parse = |flags: &[&str]| {
             let mut args = vec!["--kernels", "kernels_root"];

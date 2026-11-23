@@ -33,6 +33,10 @@ ptxas info    : Compiling entry function 'inkling_qkv_prep_cuda' for 'sm_80'
 ptxas info    : Function properties for inkling_qkv_prep_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 32 registers, 0 bytes smem, 448 bytes cmem[0]
+ptxas info    : Compiling entry function 'inkling_qkv_prep_packed_cuda' for 'sm_80'
+ptxas info    : Function properties for inkling_qkv_prep_packed_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, 0 bytes smem, 496 bytes cmem[0]
 ptxas info    : Compiling entry function 'inkling_rel_logits_cuda' for 'sm_80'
 ptxas info    : Function properties for inkling_rel_logits_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
@@ -1698,9 +1702,10 @@ class InklingAttnCudaPackTest(unittest.TestCase):
                 manifest["target"],
                 {"backend": "cuda", "architecture": 80, "warp_size": 32},
             )
-            self.assertEqual(len(manifest["kernels"]), 19)
+            self.assertEqual(len(manifest["kernels"]), 20)
             expected_names = [
                 "inkling_qkv_prep_cuda",
+                "inkling_qkv_prep_packed_cuda",
                 "inkling_rel_logits_cuda",
                 "inkling_swa_attn_cuda",
                 "inkling_global_attn_split_cuda",
@@ -1790,16 +1795,58 @@ class InklingAttnCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 19 kernels", proc.stdout)
+            self.assertIn("wrote 20 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
+
+    def test_packed_qkv_prep_manifest_schema(self) -> None:
+        cubin = inkling_attn_cuda.QKV_PREP_CUBIN
+        stats = inkling_attn_cuda.parse_ptxas_v(SAMPLE_PTXAS_BY_CUBIN[cubin])
+        manifest = inkling_attn_cuda.manifest_for_digests(
+            {name: "0" * 64 for name, _ in inkling_attn_cuda.CUBIN_SOURCES}, stats,
+        )
+        packed = {kernel["name"]: kernel for kernel in manifest["kernels"]}["inkling_qkv_prep_packed_cuda"]
+        self.assertEqual(packed["cubin"], cubin)
+        self.assertEqual(packed["grid"], "(M, 13, 1)")
+        self.assertEqual(packed["num_warps"] * manifest["target"]["warp_size"], 128)
+        self.assertEqual(packed["shared_memory_bytes"], 0)
+        self.assertEqual(packed["ptxas"]["smem_bytes"], 0)
+        self.assertEqual(packed["ptxas"]["registers"], 32)
+        self.assertEqual(
+            [(arg["name"], arg["type"]) for arg in packed["arguments"]],
+            [
+                ("packed_qrsg_ptr", "*bf16"),
+                ("k_in_ptr", "*bf16"),
+                ("v_in_ptr", "*bf16"),
+                ("q_scale_ptr", "*bf16"),
+                ("rel_scale_ptr", "*bf16"),
+                ("slot_ids_ptr", "*i32"),
+                ("positions_ptr", "*i32"),
+                ("q_out_ptr", "*bf16"),
+                ("r_out_ptr", "*bf16"),
+                ("sink_out_ptr", "*bf16"),
+                ("gate_out_ptr", "*bf16"),
+                ("k_cache_ptr", "*bf16"),
+                ("v_cache_ptr", "*bf16"),
+                ("M", "i32"),
+                ("kv_cache_slot_stride", "i32"),
+                ("sliding_window_size", "i32"),
+                ("is_sliding", "i32"),
+                ("log_scaling_n_floor", "i32"),
+                ("log_scaling_alpha", "fp32"),
+                ("qk_clip_thresh", "fp32"),
+                ("rel_clip_thresh", "fp32"),
+                ("rms_norm_eps", "fp32"),
+                ("use_value_norm", "i32"),
+            ],
+        )
 
     @unittest.skipUnless(os.environ.get("NVCC"), "set NVCC to compile the SM80 pack")
     def test_nvcc_build_has_no_spills_or_stack_frames(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             manifest = inkling_attn_cuda.build_inkling_attn_cuda(Path(tmp))
         stats = manifest["ptxas"]
-        self.assertEqual(len(stats), 19)
+        self.assertEqual(len(stats), 20)
         self.assertEqual(set(stats), {kernel["name"] for kernel in manifest["kernels"]})
         for name, info in stats.items():
             with self.subTest(kernel=name):
@@ -1848,6 +1895,10 @@ class InklingAttnCudaPackTest(unittest.TestCase):
                     )
                     if baseline.returncode:
                         self.skipTest(f"baseline commit {commit} is unavailable in this checkout")
+                    added_sections = {
+                        inkling_attn_cuda.QKV_PREP_CUBIN: {".text.inkling_qkv_prep_packed_cuda"},
+                        inkling_attn_cuda.REL_ATTN_CUBIN: {f".text.{name}" for name in added_names},
+                    }
                     compared = 0
                     for cubin, source in inkling_attn_cuda.CUBIN_SOURCES:
                         old_source = d / source.name
@@ -1857,8 +1908,7 @@ class InklingAttnCudaPackTest(unittest.TestCase):
                         old_cubin = d / f"baseline-{cubin}"
                         inkling_attn_cuda.compile_cubin(nvcc, old_source, old_cubin)
                         before, after = text_sections(old_cubin), text_sections(d / cubin)
-                        added = {f".text.{name}" for name in added_names} if cubin == inkling_attn_cuda.REL_ATTN_CUBIN else set()
-                        self.assertEqual(set(after), set(before) | added)
+                        self.assertEqual(set(after), set(before) | added_sections.get(cubin, set()))
                         for name, old_text in before.items():
                             self.assertTrue(old_text and after[name] == old_text, f"{cubin}: {name} changed")
                         compared += len(before)
@@ -2032,7 +2082,7 @@ class InklingAttnCudaPackTest(unittest.TestCase):
             )
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(len(payload["kernels"]), 19)
+            self.assertEqual(len(payload["kernels"]), 20)
             self.assertEqual(payload["fast_merge_splits"], [*range(1, 33), 33, 64])
             self.assertIn("cancellation_keys", payload["swa_bm20_tc"]["cases"])
             self.assertIn("int32_max_position", payload["swa_bm20_tc"]["cases"])

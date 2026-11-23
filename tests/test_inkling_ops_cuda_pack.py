@@ -659,7 +659,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
             topk_sha = hashlib.sha256((out_dir / inkling_ops_cuda.TOPK_CUBIN_NAME).read_bytes()).hexdigest()
             self.assertNotEqual(ops_sha, topk_sha)
 
-            self.assertEqual(len(manifest["kernels"]), 60)
+            self.assertEqual(len(manifest["kernels"]), 65)
             seen_names = set()
             warps_by_kernel = {
                 "static_sconv4_moe_epilogue_cuda": 2, "static_sconv4_epilogue_64_cuda": 2,
@@ -668,6 +668,8 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                 "moe_reduce_top8_vec8_bf16_cuda": 4,
                 "static_sconv4_moe_epilogue_vec8_cuda": 1, "static_sconv4_moe_epilogue_tiled_cuda": 1,
                 "sconv4_advance_state_moe_cuda": 1,
+                "static_sconv4_epilogue_vec8_cuda": 1, "static_kv_sconv4_strided_vec8_cuda": 1,
+                "sconv4_advance_state_dual_strided_cuda": 2,
             }
             for kernel in manifest["kernels"]:
                 name = kernel["name"]
@@ -676,6 +678,8 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                 self.assertEqual(kernel["entry_symbol"], name)
                 self.assertEqual(kernel["hidden_arguments"], [])
                 self.assertEqual(kernel["num_warps"], warps_by_kernel.get(name, 8))
+                if name in inkling_ops_cuda.FIR_IK43_LEGACY:
+                    self.assertEqual(kernel["ptxas"], manifest["ptxas"][name])
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
                 expected_sha = (
                     ops_sha if kernel["cubin"] == inkling_ops_cuda.OPS_CUBIN_NAME else topk_sha
@@ -722,7 +726,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                 for group, _ in test_inkling_ops_cuda.IK21_CHECKS:
                     for name in group["kernels"]:
                         self.assertLess(sizes[name], 32 * 1024, name)
-        self.assertEqual(len(manifest["kernels"]), 60)
+        self.assertEqual(len(manifest["kernels"]), 65)
         self.assertEqual(set(manifest["ptxas"]), {k["name"] for k in manifest["kernels"]})
         for kernel in manifest["kernels"]:
             stats = kernel["ptxas"]
@@ -958,7 +962,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
             )
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(len(payload["kernels"]), 60)
+            self.assertEqual(len(payload["kernels"]), 65)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self) -> None:
@@ -1012,7 +1016,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
         manifest = inkling_ops_cuda.manifest_for_digests(
             {cubin: digest for _, cubin, *_ in inkling_ops_cuda.KERNEL_CONFIGS})
         entries = manifest["kernels"]
-        self.assertEqual(len(entries), 60)
+        self.assertEqual(len(entries), 65)
         last = entries[-1]
         lib = Mock()
         lib.cuModuleLoadData.return_value = 0

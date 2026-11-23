@@ -2115,12 +2115,21 @@ pub(crate) mod mock {
                     | "marlin_moe_align8_chunk256"
                     | "marlin_moe_align8_e128_k8"
                     | "marlin_moe_align16_e128_k8"
-                    | "marlin_moe_align32_e128_k8" => (7, &[4, 5, 6]),
+                    | "marlin_moe_align32_e128_k8"
+                    | "marlin_moe_align8_fast_e128_k8"
+                    | "marlin_moe_align16_fast_e128_k8"
+                    | "marlin_moe_align32_fast_e128_k8" => (7, &[4, 5, 6]),
                     "router_sigmoid_top8_align8_e128_k8_cuda"
-                    | "router_sigmoid_top8_align16_e128_k8_cuda" => (12, &[7, 8, 9, 10, 11]),
+                    | "router_sigmoid_top8_align16_e128_k8_cuda"
+                    | "router_sigmoid_top8_align8_m64_e128_k8_cuda"
+                    | "router_sigmoid_top8_align16_m64_e128_k8_cuda" => (12, &[7, 8, 9, 10, 11]),
                     "inkling_qkv_prep_cuda" => (21, &[12, 13, 14, 15, 16, 17, 18, 19, 20]),
+                    "inkling_qkv_prep_packed_cuda" => {
+                        (23, &[13, 14, 15, 16, 17, 18, 19, 20, 21, 22])
+                    }
                     "inkling_swa_attn_cuda" => (14, &[10, 11, 12, 13]),
                     "inkling_swa_attn_split_cuda" => (16, &[11, 12, 13, 14, 15]),
+                    "inkling_global_attn_split_cuda" => (15, &[11, 12, 13, 14]),
                     "inkling_swa_prefill_bm5_split_cuda"
                     | "inkling_swa_prefill_bm20_split_cuda"
                     | "inkling_swa_prefill_bm20_tc_split_cuda" => (18, &[13, 14, 15, 16, 17]),
@@ -2130,7 +2139,16 @@ pub(crate) mod mock {
                     "static_kv_sconv4_cuda" => (16, &[12, 13, 14, 15]),
                     "static_kv_sconv4_par_cuda" => (12, &[10, 11]),
                     "sconv4_advance_state_dual_cuda" => (8, &[6, 7]),
-                    "static_sconv4_epilogue_64_cuda" => (14, &[9, 10, 11, 12, 13]),
+                    "static_kv_sconv4_strided_vec8_cuda" => (17, &[12, 13, 14, 15, 16]),
+                    "static_kv_sconv4_strided_par_cuda" => (13, &[10, 11, 12]),
+                    "sconv4_advance_state_dual_strided_cuda" => (9, &[6, 7, 8]),
+                    "sconv4_advance_state_cuda" => (6, &[4, 5]),
+                    "static_sconv4_epilogue_64_cuda"
+                    | "static_sconv4_epilogue_cuda"
+                    | "static_sconv4_epilogue_vec8_cuda" => (14, &[9, 10, 11, 12, 13]),
+                    "static_sconv4_epilogue_par_cuda" | "static_sconv4_epilogue_par_vec4_cuda" => {
+                        (11, &[7, 8, 9, 10])
+                    }
                     "static_sconv4_moe_epilogue_cuda" => (14, &[10, 11, 12, 13]),
                     "static_sconv4_moe_epilogue_w16_cuda"
                     | "static_sconv4_moe_epilogue_vec8_cuda"

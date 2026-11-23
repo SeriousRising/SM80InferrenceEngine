@@ -29,6 +29,14 @@ INKLING_MOE_CUBIN = "inkling_moe.cubin"
 
 SOURCE_STEMS = ("marlin_mxfp8", "repack_mxfp8", "inkling_moe")
 
+STATIC_SMEM_BUDGETS = {
+    "marlin_moe_align8_fast_e128_k8": 8_992,
+    "marlin_moe_align16_fast_e128_k8": 8_992,
+    "marlin_moe_align32_fast_e128_k8": 8_992,
+    "router_sigmoid_top8_align8_m64_e128_k8_cuda": 11_028,
+    "router_sigmoid_top8_align16_m64_e128_k8_cuda": 11_028,
+}
+
 GEMM_ARGUMENTS: list[tuple[str, str]] = [
     ("A", "*bf16"),
     ("B", "*u8"),
@@ -238,6 +246,26 @@ for block_size in (8, 16):
     )
 
 
+for block_size in (8, 16, 32):
+    legacy_name = f"marlin_moe_align{block_size}_e128_k8"
+    _, args, _, shared, grid, stages, constexprs = next(
+        cfg for cfg in REPACK_CONFIGS if cfg[0] == legacy_name
+    )
+    REPACK_CONFIGS.append(
+        (f"marlin_moe_align{block_size}_fast_e128_k8", args, 32, shared, grid, stages, constexprs)
+    )
+
+for block_size in (8, 16):
+    legacy_name = f"router_sigmoid_top8_align{block_size}_e128_k8_cuda"
+    _, args, _, shared, grid, stages, constexprs = next(
+        cfg for cfg in INKLING_MOE_CONFIGS if cfg[0] == legacy_name
+    )
+    INKLING_MOE_CONFIGS.append(
+        (f"router_sigmoid_top8_align{block_size}_m64_e128_k8_cuda", args, 32,
+         shared, grid, stages, {**constexprs, "MAX_TOKENS": 64})
+    )
+
+
 def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
     return [{"name": name, "type": kind} for name, kind in values]
 
@@ -292,7 +320,22 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> dict[str, dict[str, 
         text=True,
         check=True,
     )
-    return parse_ptxas_v(proc.stdout + "\n" + proc.stderr)
+    stats = parse_ptxas_v(proc.stdout + "\n" + proc.stderr)
+    configs = {"repack_mxfp8": REPACK_CONFIGS, "inkling_moe": INKLING_MOE_CONFIGS}
+    for name, _, warps, *_ in configs.get(source.stem, ()):
+        entry = stats.get(name, {})
+        if warps == 32:
+            for key in ("stack_frame_bytes", "spill_stores_bytes", "spill_loads_bytes"):
+                if entry.get(key) != 0:
+                    raise RuntimeError(f"{name}: expected {key}=0 from ptxas, got {entry.get(key)}")
+        smem_budget = STATIC_SMEM_BUDGETS.get(name)
+        if smem_budget is not None:
+            smem_bytes = entry.get("smem_bytes")
+            if smem_bytes is None or smem_bytes > smem_budget:
+                raise RuntimeError(
+                    f"{name}: expected smem_bytes <= {smem_budget} from ptxas, got {smem_bytes}"
+                )
+    return stats
 
 
 def kernel_entry(

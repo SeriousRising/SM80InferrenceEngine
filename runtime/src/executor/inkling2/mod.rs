@@ -43,17 +43,22 @@ use super::{DEVICE_RESERVE_BYTES, DeviceFootprint, ExecutorError};
 
 use kernels::{
     ATTN_RESIDUAL_NORM_V3, ATTN_RESIDUAL_V3, BATCHED_DUAL_RMSNORM_VEC4, DUAL_RMSNORM_VEC4,
-    FAST_ATTN_MERGE, FUSED_ROUTER_M8, FUSED_ROUTER_M16, FUSED_ROUTER_MAX_TOKENS,
-    GLOBAL_BM20_WEIGHTED, GLOBAL_BM80, Inkling2Kernels, MGATE_RMSNORM_VEC4, MOE_REDUCE_VEC8,
-    MOE_SCONV_ADVANCE, MOE_SCONV_TILE_TOKENS, MOE_SCONV_TILED, MOE_SCONV_VEC8, MOE_SCONV_W16,
-    REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES, ROUTER_GEMM, SWA_BM5_SPLIT,
-    SWA_BM20_SPLIT, SWA_BM20_TC, SWA_BM20_TC_SPLIT, SWA_SPLIT, global_bm20_multiwave_splits,
-    moe_align_kernel, swa_bm20_multiwave_splits,
+    FAST_ATTN_MERGE, FAST_MOE_ALIGN, FAST_SCONV_V3, FUSED_ROUTER_M8, FUSED_ROUTER_M8_M64,
+    FUSED_ROUTER_M16, FUSED_ROUTER_M16_M64, FUSED_ROUTER_M64_MAX_TOKENS, FUSED_ROUTER_MAX_TOKENS,
+    GLOBAL_BM20_WEIGHTED, GLOBAL_BM80, Inkling2Kernels, KV_SCONV_ADVANCE_STRIDED,
+    KV_SCONV_STRIDED_PAR, MGATE_RMSNORM_VEC4, MOE_REDUCE_VEC8, MOE_SCONV_ADVANCE,
+    MOE_SCONV_TILE_TOKENS, MOE_SCONV_TILED, MOE_SCONV_VEC8, MOE_SCONV_W16, PACKED_QKV_PREP,
+    REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES, ROUTER_GEMM, SCONV_EPILOGUE_PAR_VEC4,
+    SWA_BM5_SPLIT, SWA_BM20_SPLIT, SWA_BM20_TC, SWA_BM20_TC_SPLIT, SWA_SPLIT,
+    fast_moe_align_kernel, global_bm20_multiwave_splits, moe_align_kernel,
+    swa_bm20_multiwave_splits,
 };
 pub use kernels::{
     Inkling2KernelDirs, global_attn_splits, swa_attn_splits, swa_bm20_attn_splits,
     swa_fast_attn_splits,
 };
+#[cfg(test)]
+use kernels::{KV_SCONV_STRIDED_VEC8, SCONV_EPILOGUE_VEC8};
 
 // ---------------------------------------------------------------------------
 // Fixed Inkling-2-Mini architecture geometry
@@ -258,6 +263,9 @@ pub struct Inkling2ExecutorOptions {
     pub prefill_bm5_attn: bool,
     pub fast_ops: bool,
     pub fast_ops_v2: bool,
+    pub fast_moe_align: bool,
+    pub packed_qkv_prep: bool,
+    pub fast_sconv_v3: bool,
     pub attnres_v3: bool,
     pub batched_message_gate: bool,
     pub prefill_bm20_attn: bool,
@@ -316,6 +324,9 @@ impl Default for Inkling2ExecutorOptions {
             prefill_bm5_attn: false,
             fast_ops: false,
             fast_ops_v2: false,
+            fast_moe_align: false,
+            packed_qkv_prep: false,
+            fast_sconv_v3: false,
             attnres_v3: false,
             batched_message_gate: false,
             prefill_bm20_attn: false,
@@ -380,6 +391,16 @@ impl Inkling2ExecutorOptions {
                 self.fast_ops_v2,
                 self.fast_ops,
                 "--inkling-fast-ops-v2 requires --inkling-fast-ops",
+            ),
+            (
+                self.packed_qkv_prep,
+                self.fused_projections,
+                "--inkling-packed-qkv-prep requires --inkling-fused-proj",
+            ),
+            (
+                self.fast_sconv_v3,
+                self.fast_ops_v2 && self.fused_projections,
+                "--inkling-fast-sconv-v3 requires --inkling-fast-ops-v2 and --inkling-fused-proj",
             ),
             (
                 self.attnres_v3,
@@ -1270,6 +1291,43 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
         }
         let mut kernels = Inkling2Kernels::load(ctx, kernel_dirs)?;
+        for (enabled, flag, pack, names) in [
+            (
+                options.fast_moe_align,
+                "--inkling-fast-moe-align",
+                "inkling_moe_cuda",
+                &FAST_MOE_ALIGN[..],
+            ),
+            (
+                options.fast_moe_align && options.moe_fused_router,
+                "--inkling-fast-moe-align with --inkling-moe-fused-router",
+                "inkling_moe_cuda",
+                &[FUSED_ROUTER_M8_M64, FUSED_ROUTER_M16_M64][..],
+            ),
+            (
+                options.packed_qkv_prep,
+                "--inkling-packed-qkv-prep",
+                "inkling_attn_cuda",
+                &[PACKED_QKV_PREP][..],
+            ),
+            (
+                options.fast_sconv_v3,
+                "--inkling-fast-sconv-v3",
+                "inkling_ops_cuda",
+                &FAST_SCONV_V3[..],
+            ),
+        ] {
+            if enabled && let Some(name) = names.iter().find(|name| !kernels.has_function(name)) {
+                return Err(ExecutorError::Manifest(format!(
+                    "{flag} requires {name}; rebuild {pack}"
+                )));
+            }
+        }
+        if options.packed_qkv_prep && !kernels.supports_swa_slot_stride(PACKED_QKV_PREP) {
+            return Err(ExecutorError::Manifest(format!(
+                "{PACKED_QKV_PREP} requires SWA ring stride support"
+            )));
+        }
         let fused_projections_active =
             options.fused_projections && kernels.has_fused_projection_ops();
         let forced_moe_block_size = kernels.forced_moe_block_size();
@@ -1316,6 +1374,18 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 fused_projections_active,
                 "--inkling-batched-mgate",
                 "active --inkling-fused-proj",
+            ),
+            (
+                options.packed_qkv_prep,
+                fused_projections_active,
+                "--inkling-packed-qkv-prep",
+                "active --inkling-fused-proj with the fused projection kernels in inkling_ops_cuda",
+            ),
+            (
+                options.fast_sconv_v3,
+                fused_projections_active,
+                "--inkling-fast-sconv-v3",
+                "active --inkling-fused-proj with the fused projection kernels in inkling_ops_cuda",
             ),
             (
                 options.prefill_bm80_attn,
@@ -2895,8 +2965,26 @@ impl<'ctx> Inkling2Executor<'ctx> {
         };
         let moe_block_size =
             moe_block_size_for_m(self.kernels.forced_moe_block_size(), &self.options, m);
-        let align_kernel = moe_align_kernel(moe_block_size);
-        let fused_router = fused_router_kernel(moe_block_size);
+        let align_kernel = if self.options.fast_moe_align {
+            fast_moe_align_kernel(moe_block_size)
+        } else {
+            moe_align_kernel(moe_block_size)
+        };
+        let fused_router = if self.options.moe_fused_router && moe_block_size < 32 {
+            if m <= FUSED_ROUTER_MAX_TOKENS {
+                Some(fused_router_kernel(moe_block_size))
+            } else if self.options.fast_moe_align && m <= FUSED_ROUTER_M64_MAX_TOKENS {
+                Some(if moe_block_size == 16 {
+                    FUSED_ROUTER_M16_M64
+                } else {
+                    FUSED_ROUTER_M8_M64
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         // 0. Embed RMSNorm (BF16 -> BF16 -> FP32 into `x_f32`).
         self.stream.launch(
@@ -3149,15 +3237,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 (&self.scratch.norm_k_bf16, 0, &self.scratch.norm_v_bf16, 0)
             };
 
-            // 3. Attention projections: Q, K, V, R, sink, gate_attn.
-            //    When `fused_projections` is active:
-            //    - `[wq_du; wr_du; sink_proj; gate_attn]` runs as 1 GEMM (`N=6552`) into
-            //      `moe_gate_up_bf16` (dead until step 8); `m == 1` uses zero-copy offsets,
-            //      `m > 1` unpacks via `unpack_qrsg_bf16_cuda`.
-            //    - Non-core SWA layers fuse `[wk_dv; wv_dv]` as 1 GEMM (`N=2048`) into
-            //      `moe_partial_bf16` (dead until step 8); `m == 1` uses zero-copy offsets,
-            //      `m > 1` unpacks via `unpack_kv_bf16_cuda`.
-            let (q_arg, r_arg, sink_arg, gate_arg) = match &layer.qrsg {
+            // QRSG and fused SWA KV reuse MoE scratch until step 8.
+            let (qr_args, sink_arg, gate_arg) = match &layer.qrsg {
                 LayerQrsgWeights::Split {
                     wq_du,
                     wr_du,
@@ -3183,8 +3264,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         HIDDEN_SIZE,
                     )?;
                     (
-                        self.scratch.q_proj_bf16.as_arg(),
-                        self.scratch.r_proj_bf16.as_arg(),
+                        Some((
+                            self.scratch.q_proj_bf16.as_arg(),
+                            self.scratch.r_proj_bf16.as_arg(),
+                        )),
                         self.scratch.sink_bf16.as_arg(),
                         self.scratch.gate_attn_bf16.as_arg(),
                     )
@@ -3200,12 +3283,20 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     )?;
                     if m == 1 {
                         (
-                            self.scratch.moe_gate_up_bf16.as_arg_at(0)?,
-                            self.scratch.moe_gate_up_bf16.as_arg_at(Q_DIM)?,
+                            Some((
+                                self.scratch.moe_gate_up_bf16.as_arg(),
+                                self.scratch.moe_gate_up_bf16.as_arg_at(Q_DIM)?,
+                            )),
                             self.scratch.moe_gate_up_bf16.as_arg_at(Q_DIM + R_DIM)?,
                             self.scratch
                                 .moe_gate_up_bf16
                                 .as_arg_at(Q_DIM + R_DIM + HEADS)?,
+                        )
+                    } else if self.options.packed_qkv_prep && self.fused_projections_active {
+                        (
+                            None,
+                            self.scratch.sink_bf16.as_arg(),
+                            self.scratch.gate_attn_bf16.as_arg(),
                         )
                     } else {
                         self.stream.launch(
@@ -3229,8 +3320,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
                             ],
                         )?;
                         (
-                            self.scratch.q_proj_bf16.as_arg(),
-                            self.scratch.r_proj_bf16.as_arg(),
+                            Some((
+                                self.scratch.q_proj_bf16.as_arg(),
+                                self.scratch.r_proj_bf16.as_arg(),
+                            )),
                             self.scratch.sink_bf16.as_arg(),
                             self.scratch.gate_attn_bf16.as_arg(),
                         )
@@ -3238,7 +3331,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 }
             };
 
-            let (k_arg, v_arg, packed_dynamic) = match &layer.kv {
+            let (k_arg, v_arg, packed_dynamic, kv_in_stride) = match &layer.kv {
                 LayerKvWeights::Split { wk_dv, wv_dv } => {
                     self.gemm_bf16_with_input_offset(
                         x_k,
@@ -3262,6 +3355,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         self.scratch.k_proj_bf16.as_arg(),
                         self.scratch.v_proj_bf16.as_arg(),
                         None,
+                        KV_DIM as i32,
                     )
                 }
                 LayerKvWeights::Fused { wkv } => {
@@ -3274,11 +3368,12 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         KV_PACKED_DIM,
                         HIDDEN_SIZE,
                     )?;
-                    if m == 1 {
+                    if m == 1 || (self.options.fast_sconv_v3 && sconv_shape.parallel) {
                         (
                             self.scratch.moe_partial_bf16.as_arg_at(0)?,
                             self.scratch.moe_partial_bf16.as_arg_at(KV_DIM)?,
                             None,
+                            KV_PACKED_DIM as i32,
                         )
                     } else {
                         self.stream.launch(
@@ -3301,6 +3396,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                             self.scratch.k_proj_bf16.as_arg(),
                             self.scratch.v_proj_bf16.as_arg(),
                             None,
+                            KV_DIM as i32,
                         )
                     }
                 }
@@ -3323,7 +3419,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         &self.scratch.v_proj_bf16,
                         &self.scratch.v_dyn_bf16,
                     )?;
-                    (k, v, Some((kd, vd)))
+                    (k, v, Some((kd, vd)), KV_DIM as i32)
                 }
             };
 
@@ -3370,7 +3466,15 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 }
             };
             if self.options.fast_ops_v2 && kd.is_none() {
-                self.enqueue_static_kv_sconv(sconv_shape, k_arg, v_arg, kw, vw, visit_sconv)?;
+                self.enqueue_static_kv_sconv(
+                    sconv_shape,
+                    k_arg,
+                    v_arg,
+                    kw,
+                    vw,
+                    visit_sconv,
+                    kv_in_stride,
+                )?;
             } else {
                 for (input, weight, dynamic, state, window, output) in [
                     (
@@ -3404,38 +3508,96 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
 
             // 5. QKV prep + KV cache scatter + Attention (40 SWA vs 8 Global visits).
+            let visit_kv = self.pools.visit_kv_map[visit_idx];
+            let (k_cache, v_cache, cache_stride, sliding_window, is_sliding, log_floor) =
+                match visit_kv {
+                    VisitKvKind::Swa(idx) => {
+                        let kv = &self.pools.swa_kv[idx];
+                        (
+                            &kv.k,
+                            &kv.v,
+                            self.swa_ring_stride as i32,
+                            SLIDING_WINDOW as i32,
+                            1_i32,
+                            0_i32,
+                        )
+                    }
+                    VisitKvKind::Global(idx) => {
+                        let kv = &self.pools.global_kv[idx];
+                        (
+                            &kv.k,
+                            &kv.v,
+                            self.options.max_context as i32,
+                            0_i32,
+                            0_i32,
+                            LOG_SCALING_N_FLOOR,
+                        )
+                    }
+                };
+            if let Some((q_arg, r_arg)) = qr_args {
+                self.stream.launch(
+                    self.kernels.function("inkling_qkv_prep_cuda"),
+                    self.kernels
+                        .config("inkling_qkv_prep_cuda", [m_u32, 10, 1], 0),
+                    &[
+                        q_arg,
+                        r_arg,
+                        self.scratch.k_sconv_bf16.as_arg(),
+                        self.scratch.v_sconv_bf16.as_arg(),
+                        layer.q_scale.as_arg(),
+                        layer.rel_scale.as_arg(),
+                        self.scratch.slot_ids_dev.as_arg(),
+                        self.scratch.positions_dev.as_arg(),
+                        self.scratch.q_ready_bf16.as_arg(),
+                        self.scratch.r_ready_bf16.as_arg(),
+                        k_cache.as_arg(),
+                        v_cache.as_arg(),
+                        cache_stride.into(),
+                        sliding_window.into(),
+                        is_sliding.into(),
+                        log_floor.into(),
+                        LOG_SCALING_ALPHA.into(),
+                        QK_L2_CLIP_THRESHOLD.into(),
+                        REL_L2_CLIP_THRESHOLD.into(),
+                        RMS_NORM_EPS.into(),
+                        1_i32.into(),
+                    ],
+                )?;
+            } else {
+                self.stream.launch(
+                    self.kernels.function(PACKED_QKV_PREP),
+                    self.kernels.config(PACKED_QKV_PREP, [m_u32, 13, 1], 0),
+                    &[
+                        self.scratch.moe_gate_up_bf16.as_arg(),
+                        self.scratch.k_sconv_bf16.as_arg(),
+                        self.scratch.v_sconv_bf16.as_arg(),
+                        layer.q_scale.as_arg(),
+                        layer.rel_scale.as_arg(),
+                        self.scratch.slot_ids_dev.as_arg(),
+                        self.scratch.positions_dev.as_arg(),
+                        self.scratch.q_ready_bf16.as_arg(),
+                        self.scratch.r_ready_bf16.as_arg(),
+                        sink_arg.clone(),
+                        gate_arg.clone(),
+                        k_cache.as_arg(),
+                        v_cache.as_arg(),
+                        m_i32.into(),
+                        cache_stride.into(),
+                        sliding_window.into(),
+                        is_sliding.into(),
+                        log_floor.into(),
+                        LOG_SCALING_ALPHA.into(),
+                        QK_L2_CLIP_THRESHOLD.into(),
+                        REL_L2_CLIP_THRESHOLD.into(),
+                        RMS_NORM_EPS.into(),
+                        1_i32.into(),
+                    ],
+                )?;
+            }
             let attn_scale = (HEAD_DIM as f32).sqrt().recip();
-            match self.pools.visit_kv_map[visit_idx] {
+            match visit_kv {
                 VisitKvKind::Swa(swa_idx) => {
                     let kv = &self.pools.swa_kv[swa_idx];
-                    self.stream.launch(
-                        self.kernels.function("inkling_qkv_prep_cuda"),
-                        self.kernels
-                            .config("inkling_qkv_prep_cuda", [m_u32, 10, 1], 0),
-                        &[
-                            q_arg,
-                            r_arg,
-                            self.scratch.k_sconv_bf16.as_arg(),
-                            self.scratch.v_sconv_bf16.as_arg(),
-                            layer.q_scale.as_arg(),
-                            layer.rel_scale.as_arg(),
-                            self.scratch.slot_ids_dev.as_arg(),
-                            self.scratch.positions_dev.as_arg(),
-                            self.scratch.q_ready_bf16.as_arg(),
-                            self.scratch.r_ready_bf16.as_arg(),
-                            kv.k.as_arg(),
-                            kv.v.as_arg(),
-                            (self.swa_ring_stride as i32).into(),
-                            (SLIDING_WINDOW as i32).into(),
-                            1_i32.into(),
-                            0_i32.into(),
-                            LOG_SCALING_ALPHA.into(),
-                            QK_L2_CLIP_THRESHOLD.into(),
-                            REL_L2_CLIP_THRESHOLD.into(),
-                            RMS_NORM_EPS.into(),
-                            1_i32.into(),
-                        ],
-                    )?;
                     if swa_splits > 1 {
                         if num_groups > 0 {
                             let split_kernel = match group_width {
@@ -3566,35 +3728,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 }
                 VisitKvKind::Global(global_idx) => {
                     let kv = &self.pools.global_kv[global_idx];
-                    let ctx_stride = self.options.max_context as i32;
-                    self.stream.launch(
-                        self.kernels.function("inkling_qkv_prep_cuda"),
-                        self.kernels
-                            .config("inkling_qkv_prep_cuda", [m_u32, 10, 1], 0),
-                        &[
-                            q_arg,
-                            r_arg,
-                            self.scratch.k_sconv_bf16.as_arg(),
-                            self.scratch.v_sconv_bf16.as_arg(),
-                            layer.q_scale.as_arg(),
-                            layer.rel_scale.as_arg(),
-                            self.scratch.slot_ids_dev.as_arg(),
-                            self.scratch.positions_dev.as_arg(),
-                            self.scratch.q_ready_bf16.as_arg(),
-                            self.scratch.r_ready_bf16.as_arg(),
-                            kv.k.as_arg(),
-                            kv.v.as_arg(),
-                            ctx_stride.into(),
-                            0_i32.into(),
-                            0_i32.into(),
-                            LOG_SCALING_N_FLOOR.into(),
-                            LOG_SCALING_ALPHA.into(),
-                            QK_L2_CLIP_THRESHOLD.into(),
-                            REL_L2_CLIP_THRESHOLD.into(),
-                            RMS_NORM_EPS.into(),
-                            1_i32.into(),
-                        ],
-                    )?;
+                    let ctx_stride = cache_stride;
                     if global_num_groups > 0 {
                         let kernel = match global_group_width {
                             80 => GLOBAL_BM80,
@@ -3861,8 +3995,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     HIDDEN_SIZE,
                 )?;
             }
-            if self.options.moe_fused_router && moe_block_size < 32 && m <= FUSED_ROUTER_MAX_TOKENS
-            {
+            if let Some(fused_router) = fused_router {
                 self.stream.launch(
                     self.kernels.function(fused_router),
                     self.kernels.config(fused_router, [1, 1, 1], 0),
@@ -4277,6 +4410,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_static_kv_sconv(
         &self,
         shape: SconvShape,
@@ -4285,6 +4419,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         kw: &DeviceBuffer<'ctx, u16>,
         vw: &DeviceBuffer<'ctx, u16>,
         pools: &VisitSconvPools<'ctx>,
+        kv_in_stride: i32,
     ) -> Result<(), ExecutorError> {
         let SconvShape {
             m,
@@ -4300,13 +4435,27 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let v_out = self.scratch.v_sconv_bf16.as_arg();
         let batch = KernelArg::from(b as i32);
         let channels = KernelArg::from(KV_DIM as i32);
+        // Keep 0-smem static_kv_sconv4_cuda on serial decode/verify (!parallel), where
+        // 512 B smem + CTA barrier staging in vec8 added +150..930 us/step on A100 screen;
+        // 0-smem strided token-parallel prefill saved -40.5 ms at 32K.
+        let strided = self.options.fast_sconv_v3 && parallel;
         let tiles64 = 2 * (KV_DIM as u32).div_ceil(64);
-        if parallel {
-            let kernel = "static_kv_sconv4_par_cuda";
+        let launch = |kernel, grid, args: &[KernelArg<'ctx, '_>]| {
             self.stream.launch(
                 self.kernels.function(kernel),
-                self.kernels
-                    .config(kernel, [m as u32, 2 * (KV_DIM as u32).div_ceil(256), 1], 0),
+                self.kernels.config(kernel, grid, 0),
+                &args[..args.len() - usize::from(!strided)],
+            )
+        };
+        if parallel {
+            let (kernel, tile_width) = if strided {
+                (KV_SCONV_STRIDED_PAR, 1024)
+            } else {
+                ("static_kv_sconv4_par_cuda", 256)
+            };
+            launch(
+                kernel,
+                [m as u32, 2 * (KV_DIM as u32).div_ceil(tile_width), 1],
                 &[
                     k.clone(),
                     v.clone(),
@@ -4320,19 +4469,33 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     starts.clone(),
                     batch.clone(),
                     channels.clone(),
+                    kv_in_stride.into(),
                 ],
             )?;
-            let kernel = "sconv4_advance_state_dual_cuda";
-            self.stream.launch(
-                self.kernels.function(kernel),
-                self.kernels.config(kernel, [b as u32, tiles64, 1], 0),
-                &[k, k_state, v, v_state, slots, starts, batch, channels],
+            let kernel = if strided {
+                KV_SCONV_ADVANCE_STRIDED
+            } else {
+                "sconv4_advance_state_dual_cuda"
+            };
+            launch(
+                kernel,
+                [b as u32, tiles64, 1],
+                &[
+                    k,
+                    k_state,
+                    v,
+                    v_state,
+                    slots,
+                    starts,
+                    batch,
+                    channels,
+                    kv_in_stride.into(),
+                ],
             )?;
         } else {
-            let kernel = "static_kv_sconv4_cuda";
-            self.stream.launch(
-                self.kernels.function(kernel),
-                self.kernels.config(kernel, [b as u32, tiles64, 1], 0),
+            launch(
+                "static_kv_sconv4_cuda",
+                [b as u32, tiles64, 1],
                 &[
                     k,
                     v,
@@ -4350,6 +4513,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     channels,
                     (SCONV_WINDOW_STRIDE as i32).into(),
                     i32::from(record_window).into(),
+                    kv_in_stride.into(),
                 ],
             )?;
         }
@@ -4374,10 +4538,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
             record_window,
             parallel,
         } = shape;
-        // 256-thread `[b, 9, 1]` `static_sconv4_epilogue_cuda` beats 64-thread `[b, 36, 1]`
-        // `static_sconv4_epilogue_64_cuda` on SM80 (3.17 us min / 4.66 us med vs 3.90 / 6.03 us).
-        let use_epilogue_64 = false;
-        let tile_width = if use_epilogue_64 { 64 } else { 256 };
+        let vector_epilogue = self.options.fast_sconv_v3
+            && parallel
+            && matches!(&output, SconvOutput::Epilogue { .. });
+        let tile_width = if vector_epilogue { 1024 } else { 256 };
         let channel_tiles = (channels as u32).div_ceil(tile_width);
         let grid = [if parallel { m } else { b } as u32, channel_tiles, 1];
         let slot_ids = self.scratch.req_slot_ids_dev.as_arg();
@@ -4469,11 +4633,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 None,
                 false,
             ) => launch(
-                if use_epilogue_64 {
-                    "static_sconv4_epilogue_64_cuda"
-                } else {
-                    "static_sconv4_epilogue_cuda"
-                },
+                "static_sconv4_epilogue_cuda",
                 &[
                     input.clone(),
                     w,
@@ -4501,7 +4661,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 None,
                 true,
             ) => launch(
-                "static_sconv4_epilogue_par_cuda",
+                if vector_epilogue {
+                    SCONV_EPILOGUE_PAR_VEC4
+                } else {
+                    "static_sconv4_epilogue_par_cuda"
+                },
                 &[
                     input.clone(),
                     w,
@@ -4524,7 +4688,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
             let name = "sconv4_advance_state_cuda";
             self.stream.launch(
                 self.kernels.function(name),
-                self.kernels.config(name, [b as u32, channel_tiles, 1], 0),
+                self.kernels
+                    .config(name, [b as u32, (channels as u32).div_ceil(256), 1], 0),
                 &[input, st, slot_ids, starts, batch, c],
             )?;
         }
@@ -5142,13 +5307,13 @@ impl<'ctx> Inkling2Executor<'ctx> {
         n: usize,
         k: usize,
     ) -> Result<(), ExecutorError> {
-        self.blas.gemm_bf16_with_input_offset(
+        self.blas.gemm_bf16_with_offsets(
             &self.stream,
             &self.scratch.cublas_workspace,
             x,
-            x_offset,
             w,
             y,
+            [x_offset, 0],
             m as u32,
             n as u32,
             k as u32,

@@ -343,3 +343,44 @@ extern "C" __global__ void moe_reduce_top8_bf16_cuda(
     }
   }
 }
+
+#ifdef __CUDACC__
+template <int block_size>
+__device__ __forceinline__ void router_align_m64(
+    const __nv_bfloat16* logits, const float* bias, int32_t* topk_ids,
+    float* topk_weights, int32_t* sorted_token_ids, int32_t* expert_ids,
+    int32_t* total_tokens_post_pad, float route_scale, int logits_stride,
+    int tokens) {
+  if (tokens < 0 || tokens > 64 || blockDim.x != 1024) __trap();
+  __shared__ int32_t shared_ids[64 * 8];
+#pragma unroll 1
+  for (int token = threadIdx.x / 32; token < tokens; token += 32) {
+    router_sigmoid_top8_impl<__nv_bfloat16, true>(
+        logits, bias, topk_ids, topk_weights, route_scale, logits_stride,
+        tokens, token, shared_ids);
+  }
+  __syncthreads();
+  sm80_moe::marlin_moe_align_fast_e128_k8_impl<block_size, 1>(
+      shared_ids, sorted_token_ids, expert_ids, total_tokens_post_pad, tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+router_sigmoid_top8_align8_m64_e128_k8_cuda(
+    const __nv_bfloat16* logits, const float* bias, int32_t* topk_ids,
+    float* topk_weights, int32_t* sorted_token_ids, int32_t* expert_ids,
+    int32_t* total_tokens_post_pad, float route_scale, int logits_stride,
+    int tokens, int max_num_tokens_padded, int max_num_m_blocks) {
+  router_align_m64<8>(logits, bias, topk_ids, topk_weights, sorted_token_ids,
+      expert_ids, total_tokens_post_pad, route_scale, logits_stride, tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+router_sigmoid_top8_align16_m64_e128_k8_cuda(
+    const __nv_bfloat16* logits, const float* bias, int32_t* topk_ids,
+    float* topk_weights, int32_t* sorted_token_ids, int32_t* expert_ids,
+    int32_t* total_tokens_post_pad, float route_scale, int logits_stride,
+    int tokens, int max_num_tokens_padded, int max_num_m_blocks) {
+  router_align_m64<16>(logits, bias, topk_ids, topk_weights, sorted_token_ids,
+      expert_ids, total_tokens_post_pad, route_scale, logits_stride, tokens);
+}
+#endif

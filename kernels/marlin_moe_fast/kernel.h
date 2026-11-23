@@ -201,4 +201,148 @@ __device__ __forceinline__ void marlin_moe_align_e128_k8_impl(
   }
 }
 
+#ifdef __CUDACC__
+template <int moe_block_size, int pairs_per_lane>
+__device__ __forceinline__ void marlin_moe_align_fast_e128_k8_impl(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ total_tokens_post_pad, int tokens) {
+  constexpr int experts = 128;
+  constexpr int threads = 1024;
+  constexpr int warp_pairs = 32 * pairs_per_lane;
+  __shared__ uint16_t warp_counts[32][132];
+  __shared__ int offsets[experts + 1];
+  __shared__ int warp_sums[4];
+
+  const int tid = threadIdx.x;
+  if (tokens == 0) {
+    if (tid == 0) *total_tokens_post_pad = 0;
+    return;
+  }
+  const int pairs = tokens * 8;
+  const int active_warps = (pairs + warp_pairs - 1) / warp_pairs;
+  const int lane = tid & 31;
+  const int warp = tid / 32;
+  const int warp_base = warp * warp_pairs;
+  int e_reg[pairs_per_lane];
+  uint8_t r_reg[pairs_per_lane];
+
+  if (warp < active_warps) {
+    if constexpr (pairs_per_lane == 1) {
+      e_reg[0] = tid < pairs ? topk_ids[tid] : -1;
+    } else {
+#pragma unroll
+      for (int base_step = 0; base_step < pairs_per_lane; base_step += 4) {
+        const int base = warp_base + base_step * 32;
+        if ((reinterpret_cast<uintptr_t>(topk_ids) & 15u) == 0 && base + 128 <= pairs) {
+          const int4 ids = reinterpret_cast<const int4*>(topk_ids + base)[lane];
+          // Redistribute the vector loads into consecutive 32-pair steps.
+#pragma unroll
+          for (int step = 0; step < 4; ++step) {
+            const int src = step * 8 + lane / 4;
+            const int x = __shfl_sync(0xffffffffu, ids.x, src);
+            const int y = __shfl_sync(0xffffffffu, ids.y, src);
+            const int z = __shfl_sync(0xffffffffu, ids.z, src);
+            const int w = __shfl_sync(0xffffffffu, ids.w, src);
+            const int component = lane & 3;
+            e_reg[base_step + step] = component < 2
+                ? (component == 0 ? x : y) : (component == 2 ? z : w);
+          }
+        } else {
+#pragma unroll
+          for (int step = 0; step < 4; ++step) {
+            const int pair = base + step * 32 + lane;
+            e_reg[base_step + step] = pair < pairs ? topk_ids[pair] : -1;
+          }
+        }
+      }
+    }
+
+    // Each warp owns its row until the CTA barrier below.
+#pragma unroll
+    for (int e = lane; e < experts; e += 32) warp_counts[warp][e] = 0;
+    __syncwarp();
+#pragma unroll
+    for (int step = 0; step < pairs_per_lane; ++step) {
+      const int expert = e_reg[step];
+      const unsigned peers = __match_any_sync(0xffffffffu, expert);
+      const bool valid = static_cast<unsigned>(expert) < experts;
+      const int prior = pairs_per_lane > 1 && valid ? warp_counts[warp][expert] : 0;
+      // The last pair's warp-local rank is at most 255, while its count can reach 256.
+      r_reg[step] = prior + __popc(peers & ((1u << lane) - 1));
+      // Every lane reads the old count before its peer leader updates it.
+      if constexpr (pairs_per_lane > 1) __syncwarp();
+      if (valid && lane == __ffs(peers) - 1) {
+        warp_counts[warp][expert] = prior + __popc(peers);
+      }
+      if (step + 1 < pairs_per_lane) __syncwarp();
+    }
+  }
+  __syncthreads();
+
+  int padded = 0;
+  int inclusive = 0;
+  if (tid < experts) {
+    int count = 0;
+    for (int w = 0; w < active_warps; ++w) {
+      const int next = count + warp_counts[w][tid];
+      warp_counts[w][tid] = count;
+      count = next;
+    }
+    padded = (count + moe_block_size - 1) / moe_block_size * moe_block_size;
+    inclusive = padded;
+#pragma unroll
+    for (int delta = 1; delta < 32; delta *= 2) {
+      const int previous = __shfl_up_sync(0xffffffffu, inclusive, delta);
+      if (lane >= delta) inclusive += previous;
+    }
+    if (lane == 31) warp_sums[warp] = inclusive;
+  }
+  __syncthreads();
+
+  if (tid < experts) {
+    int offset = inclusive - padded;
+    for (int w = 0; w < warp; ++w) offset += warp_sums[w];
+    offsets[tid] = offset;
+    if (tid == experts - 1) {
+      offsets[experts] = offset + padded;
+      *total_tokens_post_pad = offset + padded;
+    }
+  }
+  __syncthreads();
+
+  const int total = offsets[experts];
+  const int misalignment = (reinterpret_cast<uintptr_t>(sorted_token_ids) / sizeof(int32_t)) & 3u;
+  const int to_alignment = (4 - misalignment) & 3;
+  const int head = total < to_alignment ? total : to_alignment;
+  const int vectors = (total - head) / 4;
+  if (tid < head) sorted_token_ids[tid] = pairs;
+#pragma unroll 1
+  for (int i = tid; i < vectors; i += threads) {
+    reinterpret_cast<int4*>(sorted_token_ids + head)[i] = make_int4(pairs, pairs, pairs, pairs);
+  }
+  const int tail = head + vectors * 4 + tid;
+  if (tail < total) sorted_token_ids[tail] = pairs;
+  if (tid < experts) {
+    for (int index = offsets[tid]; index < offsets[tid + 1]; index += moe_block_size) {
+      expert_ids[index / moe_block_size] = tid;
+    }
+  }
+  __syncthreads();
+
+  if (warp < active_warps) {
+    // The expert's order is lexicographic in (warp, step, lane), as is pair order.
+#pragma unroll
+    for (int step = 0; step < pairs_per_lane; ++step) {
+      const int expert = e_reg[step];
+      if (static_cast<unsigned>(expert) < experts) {
+        const int index = offsets[expert] + warp_counts[warp][expert] + r_reg[step];
+        sorted_token_ids[index] = warp_base + step * 32 + lane;
+      }
+    }
+  }
+}
+#endif
+
 }  // namespace sm80_moe

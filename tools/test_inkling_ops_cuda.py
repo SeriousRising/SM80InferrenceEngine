@@ -2,8 +2,9 @@
 
 Default behavior is a dry run (writes no files, requires no GPU/nvcc/torch).
 Pass --execute in an approved SM80 GPU window to compile both cubins, verify
-parity against NumPy references and legacy paths across the 60-entry pack, and
+parity against NumPy references and legacy paths across the 65-entry pack, and
 measure GPU latency per case.
+Pass --host-ik43 to run the IK43 fixtures against the C++17 UBSan CUDA shim.
 """
 
 from __future__ import annotations
@@ -36,12 +37,14 @@ from tools import reference_inkling2 as ref
 from tools.reference_layer0 import bf16_ulp
 from tools.inkling_ops_cuda import (
     DSPARK_INTERMEDIATE,
+    FIR_IK43_LEGACY,
     GATE_RANK,
     HIDDEN_SIZE,
     KERNEL_CONFIGS,
     KV_CHANNELS,
     MARKOV_RANK,
     NORM_VEC4_LEGACY,
+    OPS_SOURCE_FILE,
     SCONV_K,
     TOPK_CANDIDATES,
     TOPK_MAX_SPLITS,
@@ -1502,24 +1505,24 @@ def check_ik34_fir(io: Any, case: dict) -> None:
                     equal(a, w)
 
 
+FIR_CANCELLATION_CASES = (
+    ("first pair", (1 + 2**-23, -1.5, 0), (1.5, 1, 0, 0), 0, 0x33ac),
+    ("third tap", (-1.5, 0, 1 + 2**-23), (1, 0, 1.5, 0), 0, 0x33ac),
+    # xt*w3 overflows if rounded before cancellation with pair012.
+    ("fourth tap", (-np.finfo(np.float32).max, 0, 0), (1, 0, 0, 2**28), 2**100, 0x72f3),
+    # conv rounds a tie before adding xt and multiplying by the scale.
+    ("conv plus xt", (3 * 2**-25, 0, 0), (1, 0, 0, -1), 1, 0x3365),
+)
+
+
 def check_ik34_fir_cancellation(io: Any, *, compare_legacy: bool) -> None:
     """Make the rounding at each FIR accumulation step visible after BF16 conversion."""
     c = 16
     meta = (io.upload(np.array([0], np.int32)), io.upload(np.array([0, 1], np.int32)), 1, c)
-    one_plus_ulp = 1 + 2**-23
-    cases = (
-        ("first pair", (one_plus_ulp, -1.5, 0), (1.5, 1, 0, 0), 0, 0x33ac),
-        ("third tap", (-1.5, 0, one_plus_ulp), (1, 0, 1.5, 0), 0, 0x33ac),
-        # xt*w3 overflows if rounded before cancellation with pair012.
-        ("fourth tap", (-np.finfo(np.float32).max, 0, 0), (1, 0, 0, 2**28), 2**100, 0x72f3),
-        # conv rounds a tie before adding xt and multiplying by the scale.
-        ("conv plus xt", (3 * 2**-25, 0, 0), (1, 0, 0, -1), 1, 0x3365),
-    )
-
     def widen(bits: np.ndarray) -> np.ndarray:
         return (bits.astype(np.uint32) << 16).view(np.float32)
 
-    for stage, history, taps, xt, expected in cases:
+    for stage, history, taps, xt, expected in FIR_CANCELLATION_CASES:
         state = np.broadcast_to(np.array(history, np.float32)[:, None], (3, c))
         weights = np.broadcast_to(np.array(taps, np.float32), (c, 4))
         x_bits = _bf16_bits(np.full((1, c), xt, np.float32))
@@ -1672,6 +1675,260 @@ def check_ik38_invalid(io: Any) -> None:
     np.testing.assert_array_equal(io.download(buf), out)
 
 
+FIR_IK43 = {
+    "group": "ik43_strided_fir",
+    "kernels": list(FIR_IK43_LEGACY),
+    "cases": [
+        dict(c=2304, lengths=[0, 1, 2, 3, 4, 8, 64, 2], window=67),
+        dict(c=1024, lengths=[64], window=8, kv_stride=2048),
+        dict(c=2308, lengths=[1, 3, 8, 2], window=5),
+        dict(c=19, lengths=[0, 1, 2, 4, 2], window=3, kv_stride=41),
+        dict(c=1024, lengths=[3, 8, 2], window=2, offset=1, kv_stride=2048),
+        dict(c=16, lengths=[0], window=4, kv_stride=32),
+        dict(c=16, lengths=[4, 2], window=7, kv_stride=33),
+        dict(c=16, lengths=[4, 2], window=7, kv_stride=17),
+    ],
+}
+DEFAULT_CASES.append(FIR_IK43)
+
+
+def check_ik43_fir(io: Any, case: dict) -> None:
+    rng = np.random.default_rng(4300)
+    c, lengths, window_stride = (case[key] for key in ("c", "lengths", "window"))
+    offset = case.get("offset", 0)
+    stride = case.get("kv_stride", c)
+    starts = np.array([0, *np.cumsum(lengths)], np.int32)
+    b, m = len(lengths), int(starts[-1])
+    slots = np.arange(b - 1, -1, -1, dtype=np.int32)
+    if b > 1:
+        slots[-1] = -1
+    meta = (io.upload(slots), io.upload(starts), b, c)
+
+    def sample(shape: tuple) -> np.ndarray:
+        return rng.integers(-16384, 16385, shape).astype(np.float32) / 8192
+
+    def padded(values: np.ndarray, fill: int | float) -> tuple[Any, Any]:
+        raw = np.full(values.size + offset + 16, fill, values.dtype)
+        raw[offset:offset + values.size] = values.ravel()
+        data = io.upload(raw)
+        return data, data[offset:offset + values.size]
+
+    def same(actual: tuple, expected: tuple, context: str) -> None:
+        for got, want in zip(actual, expected, strict=True):
+            np.testing.assert_array_equal(io.download(got[0]).view(np.uint8),
+                                          io.download(want[0]).view(np.uint8), err_msg=context)
+
+    x = [_bf16_bits(sample((m, c))) for _ in range(2)]
+    inputs = [padded(v, 0xbeef)[1] for v in x]
+    if stride >= 2 * c:
+        packed = np.full((m, stride), 0x7fc0, np.uint16)
+        packed[:, :c], packed[:, c:2 * c] = x
+        packed_d = padded(packed, 0xbeef)[1]
+        strided = (packed_d, packed_d[c:])
+    elif stride > c:
+        strided = [padded(np.pad(v, ((0, 0), (0, stride - c)),
+                                 constant_values=0x7fc0), 0xbeef)[1] for v in x]
+    else:
+        strided = inputs
+    weights = [padded(_bf16_bits(sample((c, 4))), 0xbeef)[1] for _ in range(2)]
+    init = [sample((b, 3, c)) for _ in range(2)]
+    residual = padded(sample((m, c)), -99)[1]
+
+    def buffers(slot_state: np.ndarray) -> tuple:
+        return (padded(slot_state, -88),
+                padded(np.full((b, window_stride, c), -7, np.float32), -77),
+                padded(np.full((m, c), -6, np.float32), -66),
+                padded(np.full((m, c), 0xbeef, np.uint16), 0xdead))
+
+    attn, kv, kv_par, advance, attn_par = FIR_IK43["kernels"]
+    for mode in (1, 2, 3):
+        for record in (0, 1):
+            want, got = buffers(init[0]), buffers(init[0])
+            for name, width, fixture in ((FIR_IK43_LEGACY[attn], 256, want), (attn, 16, got)):
+                st, win, out, bfout = (v[1] for v in fixture)
+                io.launch(name, (b, cdiv(c, width), 1), inputs[0], weights[0], st,
+                          win if record else None, residual if mode >= 2 else None, out,
+                          bfout if mode == 3 else None, *meta, window_stride, record, mode)
+            same(got, want, f"attention sequence mode={mode}, record={record}")
+
+        want, got = buffers(init[0]), buffers(init[0])
+        for name, width, fixture in ((FIR_IK43_LEGACY[attn_par], 256, want), (attn_par, 1024, got)):
+            st, _, out, bfout = (v[1] for v in fixture)
+            io.launch(name, (m + 1, cdiv(c, width), 1), inputs[0], weights[0], st,
+                      residual if mode >= 2 else None, out, bfout if mode == 3 else None, *meta, mode)
+        same(got, want, f"attention prefill mode={mode}")
+
+    def kv_args(fixtures: list, record: int | None = None) -> tuple:
+        states, windows, _, outputs = zip(*[[v[1] for v in entry] for entry in fixtures])
+        if record is None:
+            return (*weights, *states, *outputs, *meta)
+        return (*weights, *states, *(windows if record else (None, None)), *outputs,
+                *meta, window_stride, record)
+
+    for record in (0, 1):
+        want, got = [[buffers(st) for st in init] for _ in range(2)]
+        io.launch(FIR_IK43_LEGACY[kv], (b, 2 * cdiv(c, 64), 1), *inputs, *kv_args(want, record))
+        io.launch(kv, (b, 2 * cdiv(c, 16), 1), *strided, *kv_args(got, record), stride)
+        for actual, expected in zip(got, want, strict=True):
+            same(actual, expected, f"KV sequence record={record}")
+
+    want, got = [[buffers(st) for st in init] for _ in range(2)]
+    io.launch(FIR_IK43_LEGACY[kv_par], (m + 1, 2 * cdiv(c, 256), 1), *inputs, *kv_args(want))
+    io.launch(kv_par, (m + 1, 2 * cdiv(c, 1024), 1), *strided, *kv_args(got), stride)
+    for actual, expected in zip(got, want, strict=True):
+        same(actual, expected, "KV prefill, state stays constant")
+    for name, xs, fixtures, args in ((FIR_IK43_LEGACY[advance], inputs, want, ()),
+                                     (advance, strided, got, (stride,))):
+        io.launch(name, (b, 2 * cdiv(c, 64), 1), xs[0], fixtures[0][0][1],
+                  xs[1], fixtures[1][0][1], *meta, *args)
+    for actual, expected in zip(got, want, strict=True):
+        same(actual, expected, "KV prefill after state advance")
+
+    if c == 16 and m:
+        grid = (1, 2, 1)
+        io.launch(kv, grid, *([None] * 12), 1, c, 7, 1, c - 1)
+        io.launch(kv_par, grid, *([None] * 10), 1, c, c - 1)
+        io.launch(advance, grid, *([None] * 6), 1, c, c - 1)
+
+
+def check_ik43_cancellation(io: Any, *, compare_legacy: bool) -> None:
+    c = 16
+    grid = (1, 1, 1)
+    meta = (io.upload(np.array([0], np.int32)), io.upload(np.array([0, 1], np.int32)), 1, c)
+    attn, kv, kv_par, _, attn_par = FIR_IK43["kernels"]
+    for stage, history, taps, xt, expected in FIR_CANCELLATION_CASES:
+        st = np.broadcast_to(np.array(history, np.float32)[:, None], (3, c))
+        x = io.upload(_bf16_bits(np.full(c, xt, np.float32)))
+        w = io.upload(_bf16_bits(np.broadcast_to(np.array(taps, np.float32), (c, 4))))
+        y_bits = np.full(c, expected, np.uint16)
+        y = ref.bf16_to_float32(y_bits)
+        residual = np.nextafter(-y, np.float32(0))
+        for mode in (1, 2, 3):
+            r = io.upload(residual) if mode >= 2 else None
+            want = y if mode == 1 else residual + y
+            want_bf = _bf16_bits(want) if mode == 3 else np.full(c, 0xbeef, np.uint16)
+            if mode == 3:
+                want = ref.bf16_to_float32(want_bf)
+            for name, sequential in ((attn, True), (attn_par, False)):
+                names = (name, FIR_IK43_LEGACY[name]) if compare_legacy else (name,)
+                for symbol in names:
+                    out = io.upload(np.full(c, -999, np.float32))
+                    bfout = io.upload(np.full(c, 0xbeef, np.uint16))
+                    io.launch(symbol, grid, x, w, io.upload(st), *((None,) if sequential else ()),
+                              r, out, bfout, *meta, *((0, 0) if sequential else ()), mode)
+                    np.testing.assert_array_equal(io.download(out).view(np.uint32), want.view(np.uint32),
+                                                  err_msg=f"{symbol}, {stage}, mode={mode}")
+                    np.testing.assert_array_equal(io.download(bfout), want_bf)
+        for name, sequential in ((kv, True), (kv_par, False)):
+            names = (name, FIR_IK43_LEGACY[name]) if compare_legacy else (name,)
+            for symbol in names:
+                out = io.upload(np.full(c, 0xbeef, np.uint16))
+                io.launch(symbol, grid, x, None, w, None, io.upload(st), None,
+                          *((None, None) if sequential else ()), out, None, *meta,
+                          *((0, 0) if sequential else ()), *((c,) if symbol == name else ()))
+                np.testing.assert_array_equal(io.download(out), y_bits, err_msg=f"{symbol}, {stage}")
+
+
+def check_ik43_large_offsets(io: Any) -> None:
+    import mmap
+
+    c, m, stride, window_stride = 16, 4, 1 << 30, 7
+    slot = (1 << 31) // (3 * c) + 1
+    state_at = slot * 3 * c
+    window_at = slot * window_stride * c
+    x = _bf16_bits(np.arange(2 * m * c, dtype=np.float32).reshape(m, 2, c) / 32)
+    w = io.upload(_bf16_bits(np.full((c, 4), 0.5, np.float32)))
+
+    with (mmap.mmap(-1, 2 * ((m - 1) * stride + 2 * c)) as x_map,
+          mmap.mmap(-1, 4 * (state_at + 3 * c)) as state_map,
+          mmap.mmap(-1, 4 * (window_at + window_stride * c)) as window_map):
+        packed = np.ndarray((m, 2, c), np.uint16, buffer=x_map, strides=(2 * stride, 2 * c, 2))
+        packed[:] = x
+        raw = np.ndarray(((m - 1) * stride + 2 * c,), np.uint16, buffer=x_map)
+        state = np.ndarray((state_at + 3 * c,), np.float32, buffer=state_map)
+        window = np.ndarray((window_at + window_stride * c,), np.float32, buffer=window_map)
+        state[state_at:] = 1
+        init = np.ones(3 * c, np.float32)
+        meta = (io.upload(np.array([slot], np.int32)), io.upload(np.array([0, m], np.int32)), 1, c)
+        small_meta = (io.upload(np.array([0], np.int32)), *meta[1:])
+        attn, kv, kv_par, advance, _ = FIR_IK43["kernels"]
+        want, got = [io.upload(np.full((2, m, c), 0xbeef, np.uint16)) for _ in range(2)]
+        small_state = io.upload(init)
+        v = io.upload(x[:, 1, :])
+        scratch_state = io.upload(init)
+        io.launch(FIR_IK43_LEGACY[kv_par], (m, 2, 1), v, v, w, w, small_state,
+                  scratch_state, want[0], want[1], *small_meta)
+        io.launch(kv_par, (m, 2, 1), raw[c:], raw[c:], w, w, state, state,
+                  got[0], got[1], *meta, stride)
+        np.testing.assert_array_equal(got, want)
+        io.launch(advance, (1, 1, 1), raw[c:], state, None, None, *meta, stride)
+        np.testing.assert_array_equal(state[state_at:], ref.bf16_to_float32(x[1:, 1]).ravel())
+
+        state[state_at:] = init
+        win_ref = io.upload(np.zeros(window_stride * c, np.float32))
+        io.launch(FIR_IK43_LEGACY[kv], (1, 1, 1), v, None, w, None, small_state, None,
+                  win_ref, None, want[0], None, *small_meta, window_stride, 1)
+        io.launch(kv, (1, 1, 1), raw[c:], None, w, None, state, None, window, None,
+                  got[0], None, *meta, window_stride, 1, stride)
+        np.testing.assert_array_equal(got[0], want[0])
+        np.testing.assert_array_equal(state[state_at:], small_state)
+        np.testing.assert_array_equal(window[window_at:], win_ref)
+
+        # Reuse the third sparse input row as a late token in a dense C-wide sequence.
+        late_row = 2 * stride
+        late_token = late_row // c
+        late_meta = (small_meta[0], io.upload(np.array([late_token, late_token + 1], np.int32)), 1, c)
+        one_meta = (small_meta[0], io.upload(np.array([0, 1], np.int32)), 1, c)
+        with mmap.mmap(-1, 4 * (late_row + c)) as out_map:
+            out = np.ndarray((late_row + c,), np.float32, buffer=out_map)
+            expected = io.upload(np.zeros(c, np.float32))
+            io.launch(FIR_IK43_LEGACY[attn], (1, 1, 1), io.upload(x[2, 0]), w, io.upload(init),
+                      None, None, expected, None, *one_meta, 0, 0, 1)
+            io.launch(attn, (1, 1, 1), raw, w, io.upload(init), None, None, out, None,
+                      *late_meta, 0, 0, 1)
+            np.testing.assert_array_equal(out[late_row:], expected)
+
+
+def run_ik43_host() -> None:
+    import runpy
+    import subprocess
+
+    host = runpy.run_path(str(ROOT / "tests" / "test_inkling_ops_cuda_pack.py"))
+    names = {*FIR_IK43_LEGACY, *FIR_IK43_LEGACY.values()}
+    parallel = {"static_sconv4_epilogue_vec8_cuda", "static_kv_sconv4_strided_vec8_cuda"}
+    types = {"*fp32": "float*", "*bf16": "__nv_bfloat16*", "*i32": "int32_t*", "i32": "int32_t"}
+    cpp = [f'#include "{OPS_SOURCE_FILE}"']
+    for name, _, args, warps, *_ in KERNEL_CONFIGS:
+        if name not in names:
+            continue
+        params = ", ".join(f"{types[t]} {arg}" for arg, t in args)
+        passed = ", ".join(arg for arg, _ in args)
+        mode = "parallel" if name in parallel else "serial"
+        cpp.append(f'extern "C" void sim_{name}(int gx, int gy, int gz, {params}) {{'
+                   f'  sim_state().run_{mode}(dim3(gx, gy, gz), [=]() {{ {name}({passed}); }}, {32 * warps});'
+                   f'}}')
+    with tempfile.TemporaryDirectory(prefix="ik43-ubsan-") as tmp:
+        root = Path(tmp)
+        # Only the two one-warp sequence kernels need parallel host simulation.
+        (root / "cuda_runtime.h").write_text(
+            host["MOCK_CUDA_RUNTIME_H"].replace("MAX_THREADS = 256", "MAX_THREADS = 32"))
+        (root / "cuda_bf16.h").write_text(host["MOCK_CUDA_BF16_H"])
+        (root / "sim.cpp").write_text("\n".join(cpp))
+        lib = root / "sim.so"
+        subprocess.run(["g++", "-std=c++17", "-O2", "-fPIC", "-shared", "-pthread",
+                        "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas",
+                        "-fsanitize=undefined", "-fno-sanitize-recover=undefined", f"-I{root}",
+                        str(root / "sim.cpp"), "-o", str(lib)], check=True)
+        io = host["HostParity"](ctypes.CDLL(str(lib)))
+        for case in FIR_IK43["cases"]:
+            check_ik43_fir(io, case)
+            print(json.dumps({"group": FIR_IK43["group"], **case, "host_ubsan": "passed"}), flush=True)
+        check_ik43_cancellation(io, compare_legacy=False)
+        print(json.dumps({"group": FIR_IK43["group"], "cancellation_ubsan": "passed"}), flush=True)
+        check_ik43_large_offsets(io)
+        print(json.dumps({"group": FIR_IK43["group"], "large_offsets_ubsan": "passed"}))
+
+
 def _load_ik30_moe_reference(driver: Driver, build_dir: Path) -> LoadedKernel:
     from tools import inkling_moe_cuda
 
@@ -1686,7 +1943,9 @@ def _load_ik30_moe_reference(driver: Driver, build_dir: Path) -> LoadedKernel:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--execute", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true")
+    mode.add_argument("--host-ik43", action="store_true")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iters", type=int, default=50)
@@ -2447,6 +2706,15 @@ def run_gpu(args: argparse.Namespace) -> dict[str, Any]:
             rec = {"group": GATES_IK38["group"], **case, "parity": "passed"}
             results.append(rec)
             print(json.dumps(rec))
+        for case in FIR_IK43["cases"]:
+            check_ik43_fir(io, case)
+            rec = {"group": FIR_IK43["group"], **case, "parity": "passed"}
+            results.append(rec)
+            print(json.dumps(rec))
+        check_ik43_cancellation(io, compare_legacy=True)
+        rec = {"group": FIR_IK43["group"], "case": "cancellation", "parity": "passed"}
+        results.append(rec)
+        print(json.dumps(rec))
         return {"device": args.device, "results": results}
     finally:
         if tmp_ctx is not None:
@@ -2455,6 +2723,9 @@ def run_gpu(args: argparse.Namespace) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.host_ik43:
+        run_ik43_host()
+        return 0
     if not args.execute:
         payload = {
             "mode": "dry-run",
