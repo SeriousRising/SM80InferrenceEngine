@@ -3,9 +3,12 @@
 
 Default behavior is a safe dry-run that touches no GPU, writes no files, and prints
 the planned parity matrix, boundary coverage, and static shared-memory budgets as JSON.
-Pass `--execute --kernels DIR` on an SM80 GPU host to compare all 19 CUDA kernels
+Pass `--host-check` for the packed QKV differential check with a C++ warp simulator.
+Pass `--execute --kernels DIR` on an SM80 GPU host to compare all 20 CUDA kernels
 against the exact mathematical oracles in `tools/reference_inkling2.py`:
   - `inkling_qkv_prep_cuda` + `inkling_rel_logits_cuda` (SWA wrap, Global `pos > 8192` tau)
+  - `inkling_qkv_prep_packed_cuda` (bit-exact against unpack + legacy QKV prep,
+    with `--ops-kernels DIR` or a sibling `inkling_ops_cuda` pack)
   - `inkling_swa_attn_cuda` + `inkling_swa_prefill_bm5_cuda` (SWA-1024 ring wrap, `BM_Q=5`, dynamic sink)
   - `inkling_swa_attn_split_cuda` + `inkling_swa_prefill_bm5_split_cuda` with the global merge
   - `inkling_global_attn_split_cuda` + `inkling_global_prefill_bm5_cuda` + `inkling_global_attn_merge_cuda`
@@ -27,7 +30,10 @@ import ctypes
 import hashlib
 import json
 import math
+import runpy
+import subprocess
 import sys
+import tempfile
 from itertools import product
 from pathlib import Path
 from typing import Any
@@ -58,7 +64,11 @@ from tools.inkling_attn_cuda import (
     KV_HEADS,
     LOG_SCALING_ALPHA,
     LOG_SCALING_N_FLOOR,
+    PACKED_QRSG_DIM,
+    PACKED_QKV_PREP_GROUPS,
     QK_L2_CLIP_THRESHOLD,
+    QKV_PREP_SOURCE,
+    QRSG_WIDTHS,
     REL_EXTENT,
     REL_L2_CLIP_THRESHOLD,
     RMS_NORM_EPS,
@@ -71,6 +81,7 @@ from tools.inkling_attn_cuda import (
     swa_bm20_attn_splits,
     swa_fast_attn_splits,
 )
+from tools.inkling_ops_cuda import KERNEL_CONFIGS as OPS_KERNEL_CONFIGS, OPS_SOURCE_FILE
 from tools.reference_inkling2 import (
     apply_rope_neox,
     bf16_round,
@@ -90,6 +101,10 @@ DSPARK_CTX_LENS = (0, 1, 37, 1024, 1025, 1500)
 DSPARK_BATCH_SIZES = (1, 4, 8)
 MAX_ABS_TOL_BF16 = 2e-2
 MAX_ABS_TOL_PREP = 5e-3
+PACKED_PREP = "inkling_qkv_prep_packed_cuda"
+LEGACY_PREP = "inkling_qkv_prep_cuda"
+UNPACK_QRSG = "unpack_qrsg_bf16_cuda"
+PACKED_PREP_BATCHES = (1, 2, 5, 17, 64)
 
 
 # Each pair is a two-slot launch. Small positions produce empty splits and the
@@ -304,6 +319,14 @@ def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> 
             "BM80_Q": BM80_Q,
         },
         "test_T_values": list(TEST_TS),
+        "packed_qkv_prep": {
+            "batch_sizes": list(PACKED_PREP_BATCHES),
+            "is_sliding": [False, True],
+            "use_value_norm": [False, True],
+            "clip": [False, True],
+            "unaligned": [False, True],
+            "max_abs_err": 0.0,
+        },
         "swa_boundary_positions": list(SWA_BOUNDARY_POSITIONS),
         "swa_chunk_wrap": {
             "ring_stride": SWA_CHUNK_RING_STRIDE,
@@ -409,14 +432,16 @@ class Driver:
         if manifest.get("format") != "sm80-cuda-kernels/v1":
             raise RuntimeError(f"unexpected manifest format: {manifest.get('format')}")
         configs = {
-            name: (args, warps, shared)
-            for name, _, args, warps, _, shared, _, _ in KERNEL_CONFIGS
+            name: (args, warps, shared, grid)
+            for name, _, args, warps, _, shared, grid, _ in KERNEL_CONFIGS
         }
         for spec in manifest["kernels"]:
             name = spec["name"]
             if name not in configs:
                 raise RuntimeError(f"unknown inkling_attn_cuda kernel {name}")
-            expected_args, expected_warps, min_shared = configs[name]
+            expected_args, expected_warps, min_shared, expected_grid = configs[name]
+            if name == PACKED_PREP and spec.get("grid") != expected_grid:
+                raise RuntimeError(f"{name}: expected grid {expected_grid}")
             max_shared = BM80_MAX_DYNAMIC_SMEM_BYTES if name == BM80_KERNEL else min_shared
             warps = spec.get("num_warps")
             if type(warps) is not int or warps != expected_warps:
@@ -480,12 +505,18 @@ class Driver:
                 f"{spec['name']}: expected block {expected_block} and shared_memory_bytes={expected_shared}, "
                 f"got {block} and {shared}"
             )
-
-        import torch
-
         assert len(arguments) == len(spec["arguments"]), (
             f"{spec['name']}: expected {len(spec['arguments'])} args, got {len(arguments)}"
         )
+        if spec["name"] == PACKED_PREP:
+            m = arguments[13]  # Explicit M in the packed QKV ABI.
+            if grid != (m, PACKED_QKV_PREP_GROUPS, 1) or m <= 0:
+                raise RuntimeError(
+                    f"{PACKED_PREP}: expected grid (M, {PACKED_QKV_PREP_GROUPS}, 1) with M > 0"
+                )
+
+        import torch
+
         values = []
         for value, arg in zip(arguments, spec["arguments"], strict=True):
             if arg["type"].startswith("*"):
@@ -745,6 +776,242 @@ def _bf16_tensor_to_np(t) -> np.ndarray:
     return t.detach().float().cpu().numpy()
 
 
+def bf16_bits(array: np.ndarray) -> np.ndarray:
+    return (bf16_round(array).view(np.uint32) >> 16).astype(np.uint16)
+
+
+def from_bf16_bits(bits: np.ndarray) -> np.ndarray:
+    return (bits.astype(np.uint32) << 16).view(np.float32)
+
+
+def check_packed_qkv_prep(upload, download, launch) -> list[dict[str, Any]]:
+    """Use identical BF16 fixtures for the host simulator and SM80 differential tests."""
+    results = []
+    q_dim, r_dim, sink_dim, _ = QRSG_WIDTHS
+    for m, sliding, value_norm, clip, unaligned in product(
+        PACKED_PREP_BATCHES, (False, True), (False, True), (False, True), (False, True)
+    ):
+        rng = np.random.default_rng(42 + m)
+        case = dict(m=m, is_sliding=sliding, use_value_norm=value_norm, clip=clip, unaligned=unaligned)
+        stride = 80
+        floor = 32
+        positions = np.arange(m, dtype=np.int32) + (stride - 2 if sliding else 12)
+        slots = np.arange(m, dtype=np.int32) % 2
+        if m > 1:
+            slots[1] = -1
+            positions[1] = stride + 10
+        if m > 2:
+            positions[2] = -1
+            if not sliding:
+                positions[3] = stride
+        if m == 1 and value_norm:
+            positions[0] = stride if sliding else 56
+
+        packed = bf16_bits(rng.standard_normal((m, PACKED_QRSG_DIM), dtype=np.float32))
+        q_bits, r_bits, sink_bits, gate_bits = np.split(
+            packed, (q_dim, q_dim + r_dim, q_dim + r_dim + sink_dim), axis=1
+        )
+        sink_bits[:, 0] = 0x8000
+        gate_bits[:, -1] = 0x8000
+        kv_shape = (m, KV_HEADS, HEAD_DIM)
+        k_bits, v_bits = (bf16_bits(rng.standard_normal(kv_shape, dtype=np.float32)) for _ in range(2))
+        v_bits[:, 0, 0] = 0x8000
+        scale_q = bf16_bits(rng.uniform(0.5, 1.5, (HEADS, HEAD_DIM)).astype(np.float32))
+        scale_r = bf16_bits(rng.uniform(0.5, 1.5, (HEADS, D_REL)).astype(np.float32))
+        cache = np.full((2, stride, KV_HEADS, HEAD_DIM), 0xC130, dtype=np.uint16)
+        out_shapes = ((m, q_dim), (m, r_dim), (m, sink_dim), (m, q_dim))
+        initial = [np.full(shape, 0xC130, dtype=np.uint16) for shape in out_shapes] + [cache, cache]
+
+        packed_d = upload(packed, unaligned)
+        meta = [upload(slots, False), upload(positions, False)]
+        prep_inputs = (k_bits, v_bits, scale_q, scale_r)
+        legacy_inputs = [upload(bits, False) for bits in prep_inputs]
+        fused_inputs = [upload(bits, True) for bits in prep_inputs] if unaligned else legacy_inputs
+        legacy = [upload(bits, False) for bits in initial]
+        fused = [upload(bits, unaligned) for bits in initial]
+        unpacked_q, unpacked_r = [upload(bits, False) for bits in initial[:2]]
+        qk_clip = 1.75 if clip else 64.0
+        rel_clip = 0.75 if clip else 64.0
+        params = (
+            stride, SLIDING_WINDOW, int(sliding), floor, LOG_SCALING_ALPHA, qk_clip, rel_clip,
+            RMS_NORM_EPS, int(value_norm),
+        )
+        launch(UNPACK_QRSG, (m, (PACKED_QRSG_DIM + 2047) // 2048, 1), (256, 1, 1),
+               packed_d, unpacked_q, unpacked_r, *legacy[2:4], m, *QRSG_WIDTHS)
+        launch(LEGACY_PREP, (m, 10, 1), (128, 1, 1),
+               unpacked_q, unpacked_r, *legacy_inputs, *meta, *legacy[:2], *legacy[4:], *params)
+        launch(PACKED_PREP, (m, PACKED_QKV_PREP_GROUPS, 1), (128, 1, 1),
+               packed_d, *fused_inputs, *meta, *fused, m, *params)
+
+        ref_q, ref_r, ref_k, ref_v = reference_qkv_prep(
+            from_bf16_bits(q_bits).reshape(m, HEADS, HEAD_DIM),
+            from_bf16_bits(r_bits).reshape(m, HEADS, D_REL),
+            *(from_bf16_bits(bits) for bits in prep_inputs),
+            slots, positions, from_bf16_bits(cache), from_bf16_bits(cache),
+            sliding_window_size=SLIDING_WINDOW, is_sliding=sliding, log_scaling_n_floor=floor,
+            qk_clip_thresh=qk_clip, rel_clip_thresh=rel_clip, use_value_norm=value_norm,
+        )
+        numpy_ref = (ref_q.reshape(m, q_dim), ref_r.reshape(m, r_dim),
+                     from_bf16_bits(sink_bits), from_bf16_bits(gate_bits), ref_k, ref_v)
+        errors = {}
+        for name, actual, expected, oracle in zip(
+            ("q_out", "r_out", "sink_out", "gate_out", "k_cache", "v_cache"),
+            fused, legacy, numpy_ref, strict=True,
+        ):
+            actual_bits, expected_bits = download(actual), download(expected)
+            np.testing.assert_array_equal(actual_bits, expected_bits, err_msg=f"{case} {name} BF16 bits")
+            actual_fp32, expected_fp32 = from_bf16_bits(actual_bits), from_bf16_bits(expected_bits)
+            errors[name] = float(np.max(np.abs(actual_fp32 - expected_fp32)))
+            assert errors[name] == 0.0, (case, name, errors[name])
+            if name in ("sink_out", "gate_out") or (name == "v_cache" and not value_norm):
+                np.testing.assert_array_equal(actual_bits, bf16_bits(oracle), err_msg=f"{case} {name} NumPy")
+            else:
+                # The NumPy oracle uses different FP32 reductions and transcendental routines.
+                np.testing.assert_allclose(actual_fp32, oracle, rtol=1 / 128, atol=1e-6,
+                                           err_msg=f"{case} {name} NumPy")
+        results.append(dict(case, max_abs_err=errors))
+    return results
+
+
+PACKED_PREP_HOST_WARPS = r"""
+#include <cassert>
+#include <ucontext.h>
+#include "cuda_runtime.h"
+
+dim3_stub blockIdx{}, threadIdx{};
+ucontext_t scheduler, lanes[32];
+alignas(16) char stacks[32][16384];
+float values[32];
+float received[32];
+int stops[32];
+
+float __shfl_xor_sync(unsigned mask, float value, int offset) {
+    assert(mask == UINT32_MAX);
+    const unsigned lane = threadIdx.x % 32;
+    values[lane] = value;
+    stops[lane] = offset;
+    swapcontext(&lanes[lane], &scheduler);
+    return received[lane ^ offset];
+}
+
+template <typename Kernel>
+void run_block(Kernel kernel, unsigned threads) {
+    static const Kernel* active;
+    active = &kernel;
+    for (unsigned warp = 0; warp < threads; warp += 32) {
+        for (unsigned lane = 0; lane < 32; ++lane) {
+            getcontext(&lanes[lane]);
+            lanes[lane].uc_stack.ss_sp = stacks[lane];
+            lanes[lane].uc_stack.ss_size = sizeof(stacks[lane]);
+            lanes[lane].uc_link = &scheduler;
+            makecontext(&lanes[lane], +[] {
+                (*active)();
+                stops[threadIdx.x % 32] = 0;
+            }, 0);
+        }
+        do {
+            for (unsigned lane = 0; lane < 32; ++lane) {
+                threadIdx.x = warp + lane;
+                swapcontext(&scheduler, &lanes[lane]);
+                assert(stops[lane] == stops[0]);
+            }
+            std::copy_n(values, 32, received);
+        } while (stops[0] != 0);
+    }
+}
+"""
+
+
+def check_packed_qkv_prep_host() -> list[dict[str, Any]]:
+    stubs = runpy.run_path(str(ROOT / "tests" / "test_inkling_attn_cuda_pack.py"))
+    runtime = stubs["CUDA_RUNTIME_STUB"].replace(
+        "inline float __shfl_xor_sync(unsigned, float v, int) { return v; }",
+        "float __shfl_xor_sync(unsigned, float, int);",
+    ).replace("struct uint2", "struct alignas(8) uint2").replace("struct uint4", "struct alignas(16) uint4")
+    bf16 = stubs["CUDA_BF16_STUB"].replace("struct __nv_bfloat162", "struct alignas(4) __nv_bfloat162")
+    ops = OPS_SOURCE_FILE.read_text(encoding="utf-8")
+    start = ops.rindex('extern "C"', 0, ops.index(f" {UNPACK_QRSG}("))
+    unpack = ops[start:ops.index("\n}", start) + 2]
+    source = [PACKED_PREP_HOST_WARPS, f'#include "{QKV_PREP_SOURCE.name}"',
+              "namespace { constexpr int THREADS = 256; }", unpack]
+    signatures = {name: args for name, _, args, *_ in (*KERNEL_CONFIGS, *OPS_KERNEL_CONFIGS)}
+    c_type = {"*bf16": "__nv_bfloat16*", "*i32": "int32_t*", "i32": "int32_t", "fp32": "float"}
+    ffi_type = {"*bf16": ctypes.c_void_p, "*i32": ctypes.c_void_p, "i32": ctypes.c_int32, "fp32": ctypes.c_float}
+    names = (PACKED_PREP, LEGACY_PREP, UNPACK_QRSG)
+    for name in names:
+        params = ", ".join(f"{c_type[kind]} {arg}" for arg, kind in signatures[name])
+        args = ", ".join(arg for arg, _ in signatures[name])
+        source.append(f"""
+extern "C" void launch_{name}(unsigned x, unsigned y, unsigned threads, {params}) {{
+    for (blockIdx.x = 0; blockIdx.x < x; ++blockIdx.x) {{
+        for (blockIdx.y = 0; blockIdx.y < y; ++blockIdx.y) {{
+            run_block([&] {{ {name}({args}); }}, threads);
+        }}
+    }}
+}}
+""")
+
+    with tempfile.TemporaryDirectory(prefix="packed-qkv-host-") as temp:
+        work = Path(temp)
+        (work / "cuda_runtime.h").write_text(runtime)
+        (work / "cuda_bf16.h").write_text(bf16)
+        cpp, library = work / "packed_qkv.cpp", work / "packed_qkv.so"
+        cpp.write_text("\n".join(source))
+        subprocess.run([
+            "g++", "-std=c++17", "-O2", "-fno-strict-aliasing", "-fPIC", "-shared",
+            "-fsanitize=undefined", "-fno-sanitize-recover=undefined",
+            "-I", str(work), "-I", str(QKV_PREP_SOURCE.parent), str(cpp), "-o", str(library),
+        ], check=True)
+        host = ctypes.CDLL(str(library))
+        functions = {name: getattr(host, f"launch_{name}") for name in names}
+        for name, fn in functions.items():
+            fn.restype = None
+            fn.argtypes = [ctypes.c_uint] * 3 + [ffi_type[kind] for _, kind in signatures[name]]
+
+        def upload(array, unaligned):
+            offset = int(unaligned)
+            storage = np.empty(array.size + offset, dtype=array.dtype)
+            view = storage[offset:].reshape(array.shape)
+            assert view.ctypes.data % 16 == offset * array.itemsize
+            view[:] = array
+            return view
+
+        def launch(name, grid, block, *args):
+            # Overlaunch by one row on the host to exercise the explicit M guard.
+            functions[name](grid[0] + (name == PACKED_PREP), grid[1], block[0],
+                            *(a.ctypes.data if isinstance(a, np.ndarray) else a for a in args))
+
+        return check_packed_qkv_prep(upload, lambda array: array, launch)
+
+
+def check_packed_qkv_prep_device(driver, fns, ops_kernels, device, stream) -> list[dict[str, Any]]:
+    import torch
+    from tools.test_inkling_ops_cuda import Driver as OpsDriver
+
+    ops_driver = OpsDriver()
+    unpack = ops_driver.load_pack(ops_kernels)[UNPACK_QRSG]
+
+    def upload(array, unaligned):
+        source = torch.from_numpy(np.ascontiguousarray(array)).to(device=device)
+        if not unaligned:
+            assert source.data_ptr() % 16 == 0
+            return source
+        storage = torch.empty(array.size + 1, device=device, dtype=source.dtype)
+        view = storage[1:].reshape(array.shape)
+        assert view.data_ptr() % 16 == array.itemsize
+        return view.copy_(source)
+
+    def launch(name, grid, block, *args):
+        if name == UNPACK_QRSG:
+            ops_driver.launch(unpack, grid, block, ctypes.c_void_p(stream), *(
+                ctypes.c_int32(a) if isinstance(a, int) else ctypes.c_uint64(a.data_ptr()) for a in args
+            ))
+        else:
+            driver.launch(fns[name], grid, block, 0, list(args), stream)
+
+    return check_packed_qkv_prep(upload, lambda array: array.cpu().numpy(), launch)
+
+
 def swa_chunk_wrap_inputs(start: int, stride: int) -> tuple[np.ndarray, np.ndarray]:
     positions = np.arange(start, start + 8, dtype=np.int32)
     v_cache = np.zeros((1, stride, KV_HEADS, HEAD_DIM), dtype=np.float32)
@@ -928,7 +1195,9 @@ def check_fast_merge(driver, fns, device, stream) -> list[dict[str, int]]:
     return results
 
 
-def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, Any]:
+def execute_device_checks(
+    kernels_dir: Path, device_idx: int = 0, *, ops_kernels: Path | None = None,
+) -> dict[str, Any]:
     import torch
 
     if not torch.cuda.is_available():
@@ -952,6 +1221,9 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         "device": device_idx,
         "sm_count": sm_count,
         "qkv_prep": [],
+        "packed_qkv_prep": check_packed_qkv_prep_device(
+            driver, fns, ops_kernels or kernels_dir.with_name("inkling_ops_cuda"), device, stream,
+        ),
         "swa_attn": [],
         "swa_prefill_bm5": [],
         "swa_prefill_bm20": [],
@@ -1670,19 +1942,27 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="directory built by tools/inkling_attn_cuda.py",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--execute",
         action="store_true",
         help="run live SM80 CUDA parity and microbenchmark checks (default: dry run)",
     )
+    mode.add_argument("--host-check", action="store_true", help="run C++ packed QKV parity on the CPU")
+    parser.add_argument("--ops-kernels", type=Path, help="inkling_ops_cuda pack for the legacy unpack")
     parser.add_argument("--device", type=int, default=0, help="CUDA device ordinal")
     args = parser.parse_args(argv)
+    if args.host_check:
+        checks = check_packed_qkv_prep_host()
+        print(json.dumps({"mode": "host-check", "status": "PASS", "packed_qkv_prep": checks}, indent=2))
+        return 0
     if not args.execute:
         print(json.dumps(dry_run_plan(args.kernels), indent=2, sort_keys=True))
         return 0
     if args.kernels is None:
         parser.error("--execute requires --kernels DIR")
-    print(json.dumps(execute_device_checks(args.kernels, args.device), indent=2, sort_keys=True))
+    report = execute_device_checks(args.kernels, args.device, ops_kernels=args.ops_kernels)
+    print(json.dumps(report, indent=2, sort_keys=True))
     return 0
 
 
