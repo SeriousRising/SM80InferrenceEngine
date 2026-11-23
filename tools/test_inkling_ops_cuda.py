@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from ctypes.util import find_library
 from dataclasses import dataclass
 from functools import partial
 import hashlib
@@ -1197,7 +1198,7 @@ ROUTER_IK30 = {
     "cases": [dict(m=m, n=128, k=2304) for m in (1, 4, 8, 16)] + [
         dict(m=4, n=7, k=257), dict(m=8, n=5, k=272, x_pad=1),
         dict(m=16, n=5, k=256, w_pad=1), dict(m=1, n=5, k=256, out_pad=1),
-        dict(m=1, n=3, k=1),
+        dict(m=1, n=3, k=1), dict(m=1, n=1, k=1024),
     ],
 }
 REDUCE_IK30 = {
@@ -1242,7 +1243,8 @@ def check_ik30_router(io: Any, case: dict) -> None:
         x[0] = 1
         w[:2] = 0
         w[0, np.array([0, 16, 8]) * width] = [2**24, -2**24, 1]
-        w[1, np.array([0, 32, 64, 96]) * width] = [2**24, -2**24, 1, 0]
+        if n > 1:
+            w[1, np.array([0, 32, 64, 96]) * width] = [2**24, -2**24, 1, 0]
     x_bits, w_bits = _bf16_bits(x), _bf16_bits(w)
     x = ref.bf16_to_float32(x_bits).astype(np.float64)
     w = ref.bf16_to_float32(w_bits).astype(np.float64)
@@ -1285,12 +1287,18 @@ def _ik30_moe_fixture(tokens: int, hidden: int) -> tuple[np.ndarray, np.ndarray]
 def _ik30_moe_oracle(values: np.ndarray, weights: np.ndarray | None) -> np.ndarray:
     partials = ref.bf16_to_float32(values)
     acc = np.zeros_like(partials[:, 0])
+    if weights is not None:
+        # fmaf rounds directly to FP32, including sums near a rounding midpoint.
+        fmaf = ctypes.CDLL(find_library("m")).fmaf
+        fmaf.argtypes = (ctypes.c_float,) * 3
+        fmaf.restype = ctypes.c_float
+        fused_step = np.vectorize(fmaf, otypes=[np.float32])
     for rank in range(8):
         v = partials[:, rank]
         if weights is None:
             acc += v
         else:
-            acc[:] = v.astype(np.float64) * weights[:, rank, None] + acc
+            acc = fused_step(v, weights[:, rank, None], acc)
     return _bf16_bits(acc)
 
 

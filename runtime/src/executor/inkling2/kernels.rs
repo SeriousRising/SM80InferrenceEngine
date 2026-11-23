@@ -109,6 +109,8 @@ pub(crate) const MXFP8_GEMM_NAMES: [&str; 3] = [
 
 const MXFP8_M8_S3: &str = "marlin_mxfp8_m8_k64_n128_t128_s3";
 const MXFP8_M32_S3: &str = "marlin_mxfp8_m32_k64_n128_t128_s3";
+const MXFP8_M32_N256: &str = "marlin_mxfp8_m32_k64_n256_t128_s3";
+const MXFP8_M32_N256_SWIGLU: &str = "marlin_mxfp8_m32_k64_n256_t128_s3_swiglu";
 
 const MXFP8_SWIGLU_NAMES: [&str; 6] = [
     "marlin_mxfp8_m8_k64_n128_t128_swiglu",
@@ -125,12 +127,14 @@ pub(super) const FUSED_ROUTER_MAX_TOKENS: usize = 8;
 pub(super) const FUSED_ROUTER_M8: &str = "router_sigmoid_top8_align8_e128_k8_cuda";
 pub(super) const FUSED_ROUTER_M16: &str = "router_sigmoid_top8_align16_e128_k8_cuda";
 
-const INKLING_MOE_OPTIONAL: [&str; 15] = [
+const INKLING_MOE_OPTIONAL: [&str; 17] = [
     "marlin_moe_align16_e128_k8",
     "marlin_moe_align32_e128_k8",
     "marlin_mxfp8_m8_k64_n256_t128_s3",
     MXFP8_M8_S3,
     MXFP8_M32_S3,
+    MXFP8_M32_N256,
+    MXFP8_M32_N256_SWIGLU,
     "marlin_mxfp8_m16_k64_n256_t128_s3",
     "marlin_mxfp8_m16_k64_n128_t128_s3",
     MXFP8_SWIGLU_NAMES[0],
@@ -209,7 +213,11 @@ const INKLING_OPS_REQUIRED: [&str; 13] = [
     "lm_topk_softcap_f32_merge_cuda",
 ];
 
-const INKLING_OPS_OPTIONAL: [&str; 36] = [
+pub(super) const ROUTER_GEMM: &str = "router_gemm_bf16_cuda";
+pub(super) const MOE_SCONV_W16: &str = "static_sconv4_moe_epilogue_w16_cuda";
+pub(super) const MOE_REDUCE_VEC8: &str = "moe_reduce_top8_vec8_bf16_cuda";
+
+const INKLING_OPS_OPTIONAL: [&str; 39] = [
     "dflare_mix_norm_cuda",
     "fused_add_rmsnorm_bf16_cuda",
     "silu_mul_bf16_cuda",
@@ -246,6 +254,9 @@ const INKLING_OPS_OPTIONAL: [&str; 36] = [
     "static_kv_sconv4_cuda",
     "static_kv_sconv4_par_cuda",
     "sconv4_advance_state_dual_cuda",
+    ROUTER_GEMM,
+    MOE_SCONV_W16,
+    MOE_REDUCE_VEC8,
 ];
 
 struct MarlinGemmConfig {
@@ -501,6 +512,21 @@ impl<'ctx> Inkling2Kernels<'ctx> {
                 .is_some_and(MarlinFastBackend::has_m32_swiglu_kernel)
     }
 
+    pub(super) fn has_m32_n256_moe(&self, fuse_swiglu: bool) -> bool {
+        self.has_function(MXFP8_M32_N256)
+            && (!fuse_swiglu || self.has_function(MXFP8_M32_N256_SWIGLU))
+            && self
+                .nvfp4_fast
+                .as_ref()
+                .is_some_and(|fast| fast.has_m32_n256_kernels(fuse_swiglu))
+    }
+
+    pub(super) fn enable_m32_n256_moe(&mut self) {
+        if let Some(fast) = &mut self.nvfp4_fast {
+            fast.prefer_m32_n256 = true;
+        }
+    }
+
     pub(crate) fn has_mxfp8_s3(&self, fuse_swiglu: bool) -> bool {
         self.has_function(MXFP8_M8_S3) && (!fuse_swiglu || self.has_function(MXFP8_SWIGLU_NAMES[4]))
     }
@@ -594,10 +620,17 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         fuse_swiglu: bool,
         mxfp8_s3_moe: bool,
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
+        let m32_n256_enabled = self
+            .nvfp4_fast
+            .as_ref()
+            .is_some_and(MarlinFastBackend::m32_n256_enabled);
         let compatible = self.mxfp8_gemms.iter().filter(|config| {
             config.spec.constexprs["MOE_BLOCK_SIZE"] == moe_block_size
                 && (config.spec.constexprs.get("FUSE_SWIGLU") == Some(&1)) == fuse_swiglu
                 && (mxfp8_s3_moe || config.spec.name != MXFP8_SWIGLU_NAMES[4])
+                && (m32_n256_enabled
+                    || moe_block_size != 32
+                    || config.spec.constexprs["THREAD_N"] != 256)
         });
         if moe_block_size == 8 && mxfp8_s3_moe {
             let configs = compatible.filter(|config| {
@@ -647,7 +680,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
                 return None;
             }
             let grid = if single_k_warp { (sms * allow).min(tiles) } else { sms * allow };
-            let key = (stages == 3, threads < n, tiles >= grid, grid / sms * threads, n, k);
+            let key = (moe_block_size == 32 && n == 256, stages == 3, threads < n, tiles >= grid, grid / sms * threads, n, k);
             Some((key, MarlinLaunch {
                 spec: &config.spec,
                 function: &self.functions[&config.spec.name],
@@ -793,22 +826,72 @@ pub fn swa_bm20_attn_splits(
 }
 
 fn wave_balanced_splits(base: usize, max_s: usize, sm_count: usize) -> u32 {
-    if max_s == 1 {
+    let desired = (sm_count * 4).div_ceil(base).clamp(1, max_s);
+    scan_split_waves(base, desired, max_s, sm_count)
+}
+
+pub(super) fn swa_bm20_multiwave_splits(
+    num_groups: usize,
+    max_position: usize,
+    sliding_window: usize,
+    sm_count: i32,
+) -> u32 {
+    let tiles = max_position
+        .saturating_add(1)
+        .min(sliding_window.max(1))
+        .div_ceil(ATTN_BN);
+    if tiles <= 6 {
         return 1;
     }
-    let target_ctas = sm_count * 4;
-    let desired = target_ctas.div_ceil(base).clamp(1, max_s);
+    let base = num_groups.max(1).saturating_mul(ATTN_KV_HEADS);
+    let slot_cap = sm_count.max(1) as usize * 3;
+    let max_s = (tiles / 6)
+        .clamp(1, GLOBAL_ATTN_MAX_SPLITS)
+        .min(slot_cap * 4 / base)
+        .max(1);
+    let desired = if base < slot_cap {
+        // Include a candidate that almost fills the first wave.
+        slot_cap / base
+    } else if base < slot_cap * 2 {
+        (slot_cap * 3).div_ceil(base)
+    } else {
+        (slot_cap * 4).div_ceil(base)
+    }
+    .clamp(1, max_s);
+    scan_split_waves(base, desired, max_s, slot_cap)
+}
+
+pub(super) fn global_bm20_multiwave_splits(
+    num_groups: usize,
+    max_position: usize,
+    sm_count: i32,
+) -> u32 {
+    let tiles = max_position.saturating_add(1).div_ceil(ATTN_BN);
+    if tiles <= 8 {
+        return global_attn_splits(num_groups, max_position, sm_count);
+    }
+    let base = num_groups.max(1).saturating_mul(ATTN_KV_HEADS);
+    let slot_cap = sm_count.max(1) as usize * 3;
+    let max_s = (tiles / 8).clamp(1, GLOBAL_ATTN_MAX_SPLITS);
+    let desired = (slot_cap * 3).div_ceil(base).max(2).min(max_s);
+    scan_split_waves(base, desired, max_s, slot_cap)
+}
+
+fn scan_split_waves(base: usize, desired: usize, max_s: usize, slot_cap: usize) -> u32 {
+    if desired == max_s {
+        return desired as u32;
+    }
     let mut best_s = desired;
-    let mut best_num = 0_usize;
-    let mut best_den = 1_usize;
+    let mut best_num = 0;
+    let mut best_den = 1;
     for s in desired..=max_s {
-        let ctas = base * s;
-        let waves = ctas.div_ceil(sm_count);
-        let slots = waves * sm_count;
+        let ctas = base as u128 * s as u128;
+        let waves = ctas.div_ceil(slot_cap as u128);
+        let slots = waves * slot_cap as u128;
         if ctas * 100 >= slots * 94 {
             return s as u32;
         }
-        if ctas as u128 * best_den as u128 > best_num as u128 * slots as u128 {
+        if ctas * best_den > best_num * slots {
             best_s = s;
             best_num = ctas;
             best_den = slots;
@@ -1002,6 +1085,7 @@ fn validate_mxfp8_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), 
         "marlin_mxfp8_m16_k64_n256_t128_s3" => (64, 256, 128, 3, 16),
         "marlin_mxfp8_m16_k64_n128_t128_s3" => (64, 128, 128, 3, 16),
         MXFP8_M32_S3 => (64, 128, 128, 3, 32),
+        MXFP8_M32_N256 => (64, 256, 128, 3, 32),
         _ => {
             return Err(ExecutorError::Manifest(format!(
                 "unknown MXFP8 Marlin kernel {}",
@@ -1140,7 +1224,8 @@ fn validate_inkling_moe_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     || spec.constexprs.get("EXPERTS") != Some(&128)
                     || spec.constexprs.get("TOPK") != Some(&8)
                     || spec.constexprs.get("MOE_BLOCK_SIZE") != Some(&block)
-                    || !(max_tokens == Some(&512) || (block < 32 && max_tokens == Some(&256)))
+                    || !(matches!(max_tokens, Some(512 | 1024))
+                        || (block < 32 && max_tokens == Some(&256)))
                 {
                     return Err(ExecutorError::Manifest(format!(
                         "{} geometry mismatch",
@@ -1463,7 +1548,27 @@ fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
 }
 
 pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
+    const MOE_SCONV_ARGS: &[(&str, &str)] = &[
+        ("moe_partial_ptr", "*bf16"),
+        ("topk_weights_ptr", "*fp32"),
+        ("weight_ptr", "*bf16"),
+        ("state_ptr", "*fp32"),
+        ("window_ptr", "*fp32"),
+        ("residual_in_ptr", "*fp32"),
+        ("residual_out_ptr", "*fp32"),
+        ("x_bf16_out_ptr", "*bf16"),
+        ("slot_ids_ptr", "*i32"),
+        ("seq_starts_ptr", "*i32"),
+        ("B", "i32"),
+        ("C", "i32"),
+        ("window_stride", "i32"),
+        ("record_window", "i32"),
+        ("apply_weights", "i32"),
+        ("epilogue_mode", "i32"),
+    ];
     let warps = match spec.name.as_str() {
+        MOE_SCONV_W16 => 1,
+        ROUTER_GEMM | MOE_REDUCE_VEC8 => 4,
         "static_sconv4_moe_epilogue_cuda"
         | "static_sconv4_epilogue_64_cuda"
         | "static_kv_sconv4_cuda"
@@ -1889,21 +1994,30 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             ("w_branch_stride", "i32"),
             ("eps", "fp32"),
         ],
-        "static_sconv4_moe_epilogue_cuda" => &[
-            ("moe_partial_ptr", "*bf16"),
-            ("topk_weights_ptr", "*fp32"),
-            ("weight_ptr", "*bf16"),
-            ("state_ptr", "*fp32"),
-            ("window_ptr", "*fp32"),
-            ("residual_in_ptr", "*fp32"),
-            ("residual_out_ptr", "*fp32"),
-            ("x_bf16_out_ptr", "*bf16"),
-            ("slot_ids_ptr", "*i32"),
-            ("seq_starts_ptr", "*i32"),
-            ("B", "i32"),
-            ("C", "i32"),
-            ("window_stride", "i32"),
-            ("record_window", "i32"),
+        "static_sconv4_moe_epilogue_cuda" => &MOE_SCONV_ARGS[..14],
+        MOE_SCONV_W16 => MOE_SCONV_ARGS,
+        ROUTER_GEMM => {
+            if spec.constexprs.get("MAX_M") != Some(&16) {
+                return Err(ExecutorError::Manifest(format!(
+                    "{ROUTER_GEMM}: expected MAX_M=16"
+                )));
+            }
+            &[
+                ("x_ptr", "*bf16"),
+                ("w_ptr", "*bf16"),
+                ("out_ptr", "*bf16"),
+                ("M", "i32"),
+                ("N", "i32"),
+                ("K", "i32"),
+            ]
+        }
+        MOE_REDUCE_VEC8 => &[
+            ("partial", "*bf16"),
+            ("topk_weights", "*fp32"),
+            ("out", "*bf16"),
+            ("tokens", "i32"),
+            ("hidden", "i32"),
+            ("apply_weights", "i32"),
         ],
         "static_kv_sconv4_cuda" => &[
             ("k_in_ptr", "*bf16"),

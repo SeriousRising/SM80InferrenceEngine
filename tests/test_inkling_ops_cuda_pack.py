@@ -1087,6 +1087,13 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
                 with self.subTest(group=group["group"], case=case):
                     check(io, case)
 
+    def test_ik30_weighted_reduction_rounds_each_fma_once(self) -> None:
+        values = np.array([[[-1.0], [1.5], [-1.0], [0], [0], [0], [0], [0]]], np.float32)
+        weights = np.array([[2**-55, 1.0 + 2**-23, 1.5 + 2**-22, 0, 0, 0, 0, 0]], np.float32)
+        bits = test_inkling_ops_cuda._bf16_bits(values)
+        reduced = test_inkling_ops_cuda._ik30_moe_oracle(bits, weights)
+        np.testing.assert_array_equal(reduced, [[0xb400]])
+
     def test_ik30_invalid_shapes_leave_output_untouched(self) -> None:
         test_inkling_ops_cuda.check_ik30_invalid(HostParity(self._lib))
 

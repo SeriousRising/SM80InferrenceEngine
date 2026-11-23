@@ -42,6 +42,10 @@ pub(crate) const M32_KERNEL_NAMES: [&str; 2] = [
     "marlin_nvfp4_fast_m32_k64_n128_t128_s3",
     "marlin_nvfp4_fast_m32_k64_n128_t128_s3_swiglu",
 ];
+pub(crate) const M32_N256_KERNEL_NAMES: [&str; 2] = [
+    "marlin_nvfp4_fast_m32_k64_n256_t128_s3",
+    "marlin_nvfp4_fast_m32_k64_n256_t128_s3_swiglu",
+];
 
 struct FastGemmConfig {
     spec: KernelSpec,
@@ -54,6 +58,7 @@ pub(crate) struct MarlinFastBackend<'ctx> {
     sms: i32,
     max_shared: i32,
     forced_config: Option<String>,
+    pub(crate) prefer_m32_n256: bool,
 }
 
 impl<'ctx> MarlinFastBackend<'ctx> {
@@ -65,12 +70,19 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         let forced_config = match config_override {
             None | Some("auto") => None,
             Some(name) => {
-                if !KERNEL_NAMES.contains(&name) && name != M32_KERNEL_NAMES[0] {
+                if !KERNEL_NAMES.contains(&name)
+                    && name != M32_KERNEL_NAMES[0]
+                    && name != M32_N256_KERNEL_NAMES[0]
+                {
                     return Err(ExecutorError::Manifest(format!(
                         "unknown --marlin-moe-fast-config {name}; expected auto or one of {}",
-                        [KERNEL_NAMES.as_slice(), &M32_KERNEL_NAMES[..1]]
-                            .concat()
-                            .join(", ")
+                        [
+                            KERNEL_NAMES.as_slice(),
+                            &M32_KERNEL_NAMES[..1],
+                            &M32_N256_KERNEL_NAMES[..1]
+                        ]
+                        .concat()
+                        .join(", ")
                     )));
                 }
                 Some(name.to_owned())
@@ -102,16 +114,18 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             KERNEL_NAMES.as_slice(),
             SWIGLU_KERNEL_NAMES.as_slice(),
             M32_KERNEL_NAMES.as_slice(),
+            M32_N256_KERNEL_NAMES.as_slice(),
         ]
         .concat();
         let names = match specs.len() {
             LEGACY_KERNEL_COUNT => &KERNEL_NAMES[..LEGACY_KERNEL_COUNT],
             count if count == KERNEL_NAMES.len() => KERNEL_NAMES.as_slice(),
             13 => &all_names[..13],
-            15 => &all_names,
+            15 => &all_names[..15],
+            17 => &all_names,
             count => {
                 return Err(ExecutorError::Manifest(format!(
-                    "marlin_moe_fast kernel set has {count} entries; expected 7, 9, 13, or 15"
+                    "marlin_moe_fast kernel set has {count} entries; expected 7, 9, 13, 15, or 17"
                 )));
             }
         };
@@ -177,6 +191,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             sms,
             max_shared,
             forced_config,
+            prefer_m32_n256: false,
         })
     }
 
@@ -219,6 +234,15 @@ impl<'ctx> MarlinFastBackend<'ctx> {
 
     pub fn has_m32_swiglu_kernel(&self) -> bool {
         self.has_m32_kernels() && self.functions.contains_key(M32_KERNEL_NAMES[1])
+    }
+
+    pub fn has_m32_n256_kernels(&self, fuse_swiglu: bool) -> bool {
+        self.functions.contains_key(M32_N256_KERNEL_NAMES[0])
+            && (!fuse_swiglu || self.functions.contains_key(M32_N256_KERNEL_NAMES[1]))
+    }
+
+    pub fn m32_n256_enabled(&self) -> bool {
+        self.prefer_m32_n256 || self.forced_config.as_deref() == Some(M32_N256_KERNEL_NAMES[0])
     }
 
     pub fn forced_moe_block_size(&self) -> Option<u32> {
@@ -287,7 +311,8 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         moe_block_size: u32,
         fuse_swiglu: bool,
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
-        let mut best: Option<((bool, bool, bool, u32, u32, u32), MarlinLaunch<'_, 'ctx>)> = None;
+        let mut best = None;
+        let m32_n256_enabled = self.m32_n256_enabled();
         let est_active = prob_m
             .saturating_mul(top_k)
             .min(num_experts.unwrap_or(EXPERTS as u32));
@@ -303,6 +328,10 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             }
             let thread_k = config.spec.constexprs["THREAD_K"];
             let thread_n = config.spec.constexprs["THREAD_N"];
+            let m32_n256 = moe_block_size == 32 && thread_n == 256;
+            if m32_n256 && !m32_n256_enabled {
+                continue;
+            }
             let threads = config.spec.constexprs["THREADS"];
             let stages = config.spec.constexprs["STAGES"];
             let est_mn_tiles = est_active.saturating_mul(prob_n / thread_n);
@@ -327,6 +356,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
                 thread_n
             };
             let key = (
+                m32_n256,
                 stages == 3,
                 prefer_n256,
                 enough_tiles,
@@ -442,6 +472,7 @@ fn expected_config(name: &str) -> Option<(u32, u32, u32, u32, u32)> {
         "marlin_nvfp4_fast_m16_k64_n256_t128_s3" => Some((64, 256, 128, 3, 16)),
         "marlin_nvfp4_fast_m16_k64_n128_t128_s3" => Some((64, 128, 128, 3, 16)),
         "marlin_nvfp4_fast_m32_k64_n128_t128_s3" => Some((64, 128, 128, 3, 32)),
+        "marlin_nvfp4_fast_m32_k64_n256_t128_s3" => Some((64, 256, 128, 3, 32)),
         _ => None,
     }
 }
@@ -491,7 +522,8 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
     if spec.entry_symbol != spec.name
         || !(KERNEL_NAMES.contains(&spec.name.as_str())
             || SWIGLU_KERNEL_NAMES.contains(&spec.name.as_str())
-            || M32_KERNEL_NAMES.contains(&spec.name.as_str()))
+            || M32_KERNEL_NAMES.contains(&spec.name.as_str())
+            || M32_N256_KERNEL_NAMES.contains(&spec.name.as_str()))
     {
         return Err(ExecutorError::Manifest(format!(
             "unknown marlin_moe_fast kernel {}",
@@ -554,11 +586,16 @@ pub(crate) fn write_mock_swiglu_pack(directory: &Path) {
 }
 
 #[cfg(test)]
-pub(crate) fn write_mock_m32_pack(directory: &Path) {
+pub(crate) fn write_mock_m32_pack(directory: &Path, include_n256: bool) {
     let names = [
         KERNEL_NAMES.as_slice(),
         SWIGLU_KERNEL_NAMES.as_slice(),
         M32_KERNEL_NAMES.as_slice(),
+        if include_n256 {
+            &M32_N256_KERNEL_NAMES
+        } else {
+            &[]
+        },
     ]
     .concat();
     write_mock_pack_with_names(directory, &names);

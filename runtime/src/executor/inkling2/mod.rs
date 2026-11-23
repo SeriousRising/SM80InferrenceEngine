@@ -42,8 +42,9 @@ use super::{DEVICE_RESERVE_BYTES, DeviceFootprint, ExecutorError};
 
 use kernels::{
     FUSED_ROUTER_M8, FUSED_ROUTER_M16, FUSED_ROUTER_MAX_TOKENS, GLOBAL_BM80, Inkling2Kernels,
-    REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES, SWA_BM5_SPLIT, SWA_BM20_SPLIT, SWA_SPLIT,
-    moe_align_kernel,
+    MOE_REDUCE_VEC8, MOE_SCONV_W16, REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES,
+    ROUTER_GEMM, SWA_BM5_SPLIT, SWA_BM20_SPLIT, SWA_SPLIT, global_bm20_multiwave_splits,
+    moe_align_kernel, swa_bm20_multiwave_splits,
 };
 pub use kernels::{
     Inkling2KernelDirs, global_attn_splits, swa_attn_splits, swa_bm20_attn_splits,
@@ -110,7 +111,7 @@ pub const MAX_SLOTS_LIMIT: usize = 32;
 pub const DEFAULT_MAX_CONTEXT: usize = 8192;
 pub const MAX_CONTEXT_LIMIT: usize = 1_048_576;
 pub const DEFAULT_MAX_STEP_TOKENS: usize = 80;
-pub const MAX_STEP_TOKENS_LIMIT: usize = 512;
+pub const MAX_STEP_TOKENS_LIMIT: usize = 1024;
 /// Split cuBLASLt MessageGate (`dual_rmsnorm_concat_bf16_cuda` + 3 cuBLASLt GEMMs +
 /// `message_gate_apply_cuda`) beats the 1-CTA/token `message_gate_fused_cuda` (`304 us`
 /// at M=1..8 x 96 calls/step = ~29 ms) across all M >= 1 on SM80.
@@ -245,14 +246,18 @@ pub struct Inkling2ExecutorOptions {
     pub fast_ops_v2: bool,
     pub batched_message_gate: bool,
     pub prefill_bm20_attn: bool,
+    pub bm20_multiwave_attn: bool,
     pub prefill_bm80_attn: bool,
     pub verify_bm5_attn: bool,
     pub marlin_e128_select: bool,
     pub marlin_m16_moe: bool,
     pub marlin_m32_moe: bool,
+    pub marlin_m32_n256_moe: bool,
     pub mxfp8_s3_moe: bool,
     pub moe_fused_swiglu: bool,
     pub moe_fused_router: bool,
+    pub fast_router_gemm: bool,
+    pub fused_moe_sconv: bool,
     pub swa_splitk_attn: bool,
     pub swa_splitk_fast: bool,
     pub cublaslt_autotune_startup: bool,
@@ -292,14 +297,18 @@ impl Default for Inkling2ExecutorOptions {
             fast_ops_v2: false,
             batched_message_gate: false,
             prefill_bm20_attn: false,
+            bm20_multiwave_attn: false,
             prefill_bm80_attn: false,
             verify_bm5_attn: false,
             marlin_e128_select: false,
             marlin_m16_moe: false,
             marlin_m32_moe: false,
+            marlin_m32_n256_moe: false,
             mxfp8_s3_moe: false,
             moe_fused_swiglu: false,
             moe_fused_router: false,
+            fast_router_gemm: false,
+            fused_moe_sconv: false,
             swa_splitk_attn: false,
             swa_splitk_fast: false,
             cublaslt_autotune_startup: false,
@@ -348,6 +357,16 @@ impl Inkling2ExecutorOptions {
                 self.prefill_bm80_attn,
                 !self.prefill_bm5_attn,
                 "--inkling-prefill-bm5 and --inkling-prefill-bm80 are mutually exclusive",
+            ),
+            (
+                self.marlin_m32_n256_moe,
+                self.marlin_m32_moe,
+                "--inkling-moe-m32-n256 requires --inkling-moe-m32",
+            ),
+            (
+                self.bm20_multiwave_attn,
+                self.prefill_bm20_attn,
+                "--inkling-bm20-multiwave requires --inkling-prefill-bm20",
             ),
         ] {
             if requested && !requirement_met {
@@ -1114,7 +1133,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 ));
             }
         }
-        let kernels = Inkling2Kernels::load(ctx, kernel_dirs)?;
+        let mut kernels = Inkling2Kernels::load(ctx, kernel_dirs)?;
         let fused_projections_active =
             options.fused_projections && kernels.has_fused_projection_ops();
         let forced_moe_block_size = kernels.forced_moe_block_size();
@@ -1220,6 +1239,24 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 "Wave 6 M8 N128 3-stage MXFP8 kernels for the enabled epilogues",
             ),
             (
+                options.marlin_m32_n256_moe,
+                kernels.has_m32_n256_moe(options.moe_fused_swiglu),
+                "--inkling-moe-m32-n256",
+                "Wave 7 M32 N256 NVFP4 and MXFP8 kernels for the enabled epilogues",
+            ),
+            (
+                options.fast_router_gemm,
+                kernels.has_function(ROUTER_GEMM),
+                "--inkling-fast-router-gemm",
+                ROUTER_GEMM,
+            ),
+            (
+                options.fused_moe_sconv,
+                kernels.has_function(MOE_SCONV_W16) && kernels.has_function(MOE_REDUCE_VEC8),
+                "--inkling-fused-moe-sconv",
+                "static_sconv4_moe_epilogue_w16_cuda and moe_reduce_top8_vec8_bf16_cuda",
+            ),
+            (
                 options.moe_fused_swiglu,
                 kernels.has_moe_fused_swiglu(m16_capacity),
                 "--inkling-moe-fused-swiglu",
@@ -1247,10 +1284,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 )));
             }
         }
-        for block in [8, 16, 32] {
-            if (1..=options.max_step_tokens)
-                .any(|m| moe_block_size_for_m(forced_moe_block_size, &options, m) == block)
-            {
+        if options.marlin_m32_n256_moe {
+            kernels.enable_m32_n256_moe();
+        }
+        for (block, enabled) in [(8, true), (16, m16_capacity), (32, m32_capacity)] {
+            if enabled {
                 let capacity = kernels.max_align_tokens(block);
                 if options.max_step_tokens > capacity {
                     return Err(ExecutorError::Manifest(format!(
@@ -2404,11 +2442,20 @@ impl<'ctx> Inkling2Executor<'ctx> {
             total_tokens
         };
         let sms = self.kernels.sms();
-        let global_splits = global_attn_splits(global_rows, max_pos, sms);
+        let global_splits = if self.options.bm20_multiwave_attn && global_group_width == 20 {
+            global_bm20_multiwave_splits(global_rows, max_pos, sms)
+        } else {
+            global_attn_splits(global_rows, max_pos, sms)
+        };
         // Live SM80 A100 profiling: BM20 Split-K cuts 32K prefill by -538 ms (+7.0%), while
         // keeping Wave-3 tiles > 6 threshold on BM1/BM5 preserves short-window speculative
         // acceptance (1.570 / 3.125) without adding merge-kernel overhead at <= 6 tiles.
-        let swa_splits = if self.options.swa_splitk_fast && group_width == 20 {
+        let swa_splits = if self.options.bm20_multiwave_attn
+            && self.options.swa_splitk_fast
+            && group_width == 20
+        {
+            swa_bm20_multiwave_splits(num_groups, max_pos, SLIDING_WINDOW, sms)
+        } else if self.options.swa_splitk_fast && group_width == 20 {
             swa_bm20_attn_splits(num_groups, max_pos, SLIDING_WINDOW, sms)
         } else if self.options.swa_splitk_attn && group_width != 20 {
             swa_attn_splits(attn_rows, max_pos, SLIDING_WINDOW, sms)
@@ -3627,14 +3674,30 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
 
             // 8. Sigmoid top-8 router + E=128/K=8 align + NVFP4/MXFP8 Marlin MoE + SwiGLU + reduce.
-            self.gemm_bf16(
-                &self.scratch.mlp_in_bf16,
-                &layer.gate_weight,
-                &self.scratch.router_logits_bf16,
-                m,
-                NUM_EXPERTS,
-                HIDDEN_SIZE,
-            )?;
+            if self.options.fast_router_gemm && m <= 16 {
+                self.stream.launch(
+                    self.kernels.function(ROUTER_GEMM),
+                    self.kernels
+                        .config(ROUTER_GEMM, [NUM_EXPERTS as u32, 1, 1], 0),
+                    &[
+                        self.scratch.mlp_in_bf16.as_arg(),
+                        layer.gate_weight.as_arg(),
+                        self.scratch.router_logits_bf16.as_arg(),
+                        m_i32.into(),
+                        (NUM_EXPERTS as i32).into(),
+                        h_i32.into(),
+                    ],
+                )?;
+            } else {
+                self.gemm_bf16(
+                    &self.scratch.mlp_in_bf16,
+                    &layer.gate_weight,
+                    &self.scratch.router_logits_bf16,
+                    m,
+                    NUM_EXPERTS,
+                    HIDDEN_SIZE,
+                )?;
+            }
             if self.options.moe_fused_router && moe_block_size < 32 && m <= FUSED_ROUTER_MAX_TOKENS
             {
                 self.stream.launch(
@@ -3749,18 +3812,25 @@ impl<'ctx> Inkling2Executor<'ctx> {
             // 1-token-per-slot batches (`m == b`) that saturate all SMs (`b * 36 >= sms`); at
             // `m > b` (speculative verify) or small `b`, `[m, 9, 1]` 256-thread reduce + sconv
             // avoids per-CTA token serialization and SM underfill (-123..991 us/step on A100).
-            let fused_mlp_epilogue = self.options.fast_ops_v2
-                && self.fused_projections_active
-                && !sconv_shape.parallel
-                && m == b
-                && b * HIDDEN_SIZE.div_ceil(64) >= self.kernels.sms().max(1) as usize;
+            let single_token_sconv =
+                self.fused_projections_active && !sconv_shape.parallel && m == b;
+            let wide_mlp_epilogue = self.options.fused_moe_sconv && single_token_sconv;
+            let fused_mlp_epilogue = wide_mlp_epilogue
+                || (self.options.fast_ops_v2
+                    && single_token_sconv
+                    && b * HIDDEN_SIZE.div_ceil(64) >= self.kernels.sms().max(1) as usize);
             if !fused_mlp_epilogue {
                 // Deterministic rank-0..7 FP32-weighted reduction -> BF16 [M, 2304].
+                let (kernel, cols_per_block) = if self.options.fused_moe_sconv {
+                    (MOE_REDUCE_VEC8, 1024)
+                } else {
+                    ("moe_reduce_top8_bf16_cuda", 256)
+                };
                 self.stream.launch(
-                    self.kernels.function("moe_reduce_top8_bf16_cuda"),
+                    self.kernels.function(kernel),
                     self.kernels.config(
-                        "moe_reduce_top8_bf16_cuda",
-                        [m_u32, (HIDDEN_SIZE as u32).div_ceil(256), 1],
+                        kernel,
+                        [m_u32, (HIDDEN_SIZE as u32).div_ceil(cols_per_block), 1],
                         0,
                     ),
                     &[
@@ -3776,30 +3846,41 @@ impl<'ctx> Inkling2Executor<'ctx> {
 
             // 9. MLP short convolution and rounded residual update.
             if fused_mlp_epilogue {
-                let kernel = "static_sconv4_moe_epilogue_cuda";
+                let (kernel, cols_per_block) = if wide_mlp_epilogue {
+                    (MOE_SCONV_W16, 16)
+                } else {
+                    ("static_sconv4_moe_epilogue_cuda", 64)
+                };
+                let args = [
+                    self.scratch.moe_partial_bf16.as_arg(),
+                    self.scratch.topk_weights.as_arg(),
+                    layer.mlp_sconv.as_arg(),
+                    visit_sconv.mlp_state.as_arg(),
+                    visit_sconv.mlp_window.as_arg(),
+                    self.scratch.residual_f32.as_arg(),
+                    self.scratch.x_f32.as_arg(),
+                    self.scratch.x_bf16.as_arg(),
+                    self.scratch.req_slot_ids_dev.as_arg(),
+                    self.scratch.seq_starts_dev.as_arg(),
+                    (b as i32).into(),
+                    h_i32.into(),
+                    (SCONV_WINDOW_STRIDE as i32).into(),
+                    i32::from(record_window).into(),
+                    1_i32.into(),
+                    3_i32.into(),
+                ];
                 self.stream.launch(
                     self.kernels.function(kernel),
                     self.kernels.config(
                         kernel,
-                        [b as u32, (HIDDEN_SIZE as u32).div_ceil(64), 1],
+                        [b as u32, (HIDDEN_SIZE as u32).div_ceil(cols_per_block), 1],
                         0,
                     ),
-                    &[
-                        self.scratch.moe_partial_bf16.as_arg(),
-                        self.scratch.topk_weights.as_arg(),
-                        layer.mlp_sconv.as_arg(),
-                        visit_sconv.mlp_state.as_arg(),
-                        visit_sconv.mlp_window.as_arg(),
-                        self.scratch.residual_f32.as_arg(),
-                        self.scratch.x_f32.as_arg(),
-                        self.scratch.x_bf16.as_arg(),
-                        self.scratch.req_slot_ids_dev.as_arg(),
-                        self.scratch.seq_starts_dev.as_arg(),
-                        (b as i32).into(),
-                        h_i32.into(),
-                        (SCONV_WINDOW_STRIDE as i32).into(),
-                        i32::from(record_window).into(),
-                    ],
+                    if wide_mlp_epilogue {
+                        &args
+                    } else {
+                        &args[..14]
+                    },
                 )?;
             } else if self.fused_projections_active {
                 self.enqueue_sconv(

@@ -2115,6 +2115,7 @@ pub(crate) mod mock {
                     "sconv4_advance_state_dual_cuda" => (8, &[6, 7]),
                     "static_sconv4_epilogue_64_cuda" => (14, &[9, 10, 11, 12, 13]),
                     "static_sconv4_moe_epilogue_cuda" => (14, &[10, 11, 12, 13]),
+                    "static_sconv4_moe_epilogue_w16_cuda" => (16, &[10, 11, 12, 13, 14, 15]),
                     "batched_dual_rmsnorm_concat_bf16_cuda" => (8, &[3, 4, 5, 6, 7]),
                     "message_gate_apply_fg_rmsnorm_bf16_cuda" => (11, &[5, 6, 7, 8, 9, 10]),
                     "inkling_global_attn_merge_cuda" => (6, &[5]),
@@ -2130,7 +2131,7 @@ pub(crate) mod mock {
                         (7, &[4, 5, 6])
                     }
                     "message_gate_up_apply_tc_cuda" => (8, &[5, 6, 7]),
-                    "bf16_gemm_kernel" => (6, &[3, 4, 5]),
+                    "bf16_gemm_kernel" | "router_gemm_bf16_cuda" => (6, &[3, 4, 5]),
                     // Triton expert projections, for the hybrid backend's
                     // original-vs-repacked weight pointer checks.
                     "nvfp4_gate_up_kernel" => (10, &[9]),
@@ -2186,7 +2187,9 @@ pub(crate) mod mock {
                     "router_top10_cuda" => (5, &[3, 4]),
                     "silu_and_mul_strided_bf16" => (4, &[2, 3]),
                     "moe_reduce_shared_gate_strided_bf16" => (6, &[4, 5]),
-                    "moe_reduce_top8_bf16_cuda" => (6, &[3, 4, 5]),
+                    "moe_reduce_top8_bf16_cuda" | "moe_reduce_top8_vec8_bf16_cuda" => {
+                        (6, &[3, 4, 5])
+                    }
                     "split_ba_bf16" | "split_hc_down_bf16" => (4, &[3]),
                     _ => (0, &[]),
                 };

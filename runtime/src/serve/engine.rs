@@ -127,11 +127,15 @@ pub struct EngineConfig {
     pub inkling_fast_ops: bool,
     pub inkling_fast_ops_v2: bool,
     pub inkling_prefill_bm20: bool,
+    pub inkling_bm20_multiwave: bool,
     pub inkling_prefill_bm80: bool,
     pub inkling_verify_bm5: bool,
     pub inkling_moe_e128: bool,
     pub inkling_moe_m16: bool,
     pub inkling_moe_m32: bool,
+    pub inkling_moe_m32_n256: bool,
+    pub inkling_fast_router_gemm: bool,
+    pub inkling_fused_moe_sconv: bool,
     pub inkling_mxfp8_s3: bool,
     pub inkling_moe_fused_swiglu: bool,
     pub inkling_moe_fused_router: bool,
@@ -206,11 +210,15 @@ impl Default for EngineConfig {
             inkling_fast_ops: false,
             inkling_fast_ops_v2: false,
             inkling_prefill_bm20: false,
+            inkling_bm20_multiwave: false,
             inkling_prefill_bm80: false,
             inkling_verify_bm5: false,
             inkling_moe_e128: false,
             inkling_moe_m16: false,
             inkling_moe_m32: false,
+            inkling_moe_m32_n256: false,
+            inkling_fast_router_gemm: false,
+            inkling_fused_moe_sconv: false,
             inkling_mxfp8_s3: false,
             inkling_moe_fused_swiglu: false,
             inkling_moe_fused_router: false,
@@ -288,8 +296,12 @@ pub const ENGINE_USAGE: &str = "\
  --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
  --pp-split S                 rank 0 runs layers 0..S-1, rank 1 runs S..47 + head (2..=47, default 24)\n\
  --phase-timing               per-round wall-clock phase breakdown (no extra syncs)\n\
- --prefill-chunk N            prompt tokens per step (default 5, max 256 on Qwen or 512 on Inkling-2)\n\
+ --prefill-chunk N            prompt tokens per step (default 5, max 256 on Qwen or 1024 on Inkling-2)\n\
  --inkling-moe-m32         use M32 MoE tiles at 384+ tokens (requires --marlin-moe-fast; default off)\n\
+ --inkling-moe-m32-n256    prefer N256 for M32 MoE tiles (requires --inkling-moe-m32; default off)\n\
+ --inkling-bm20-multiwave  use multiwave BM20 attention splits (requires --inkling-prefill-bm20; default off)\n\
+ --inkling-fast-router-gemm  use the dedicated BF16 router GEMM at M <= 16 (default off)\n\
+ --inkling-fused-moe-sconv   use wide fused MoE sconv and vectorized MoE reduction (default off)\n\
  --inkling-mxfp8-s3        use M8 N128 3-stage MXFP8 MoE kernels (default off)\n\
                            takes precedence over --inkling-moe-e128 for M8 MXFP8\n\
  --inkling-serve-graphs    capture decode and uniform verify graphs (requires --cuda-graph; default off)\n\
@@ -345,11 +357,15 @@ impl EngineConfig {
             "--inkling-fast-ops" => self.inkling_fast_ops = true,
             "--inkling-fast-ops-v2" => self.inkling_fast_ops_v2 = true,
             "--inkling-prefill-bm20" => self.inkling_prefill_bm20 = true,
+            "--inkling-bm20-multiwave" => self.inkling_bm20_multiwave = true,
             "--inkling-prefill-bm80" => self.inkling_prefill_bm80 = true,
             "--inkling-verify-bm5" => self.inkling_verify_bm5 = true,
             "--inkling-moe-e128" => self.inkling_moe_e128 = true,
             "--inkling-moe-m16" => self.inkling_moe_m16 = true,
             "--inkling-moe-m32" => self.inkling_moe_m32 = true,
+            "--inkling-moe-m32-n256" => self.inkling_moe_m32_n256 = true,
+            "--inkling-fast-router-gemm" => self.inkling_fast_router_gemm = true,
+            "--inkling-fused-moe-sconv" => self.inkling_fused_moe_sconv = true,
             "--inkling-mxfp8-s3" => self.inkling_mxfp8_s3 = true,
             "--inkling-moe-fused-swiglu" => self.inkling_moe_fused_swiglu = true,
             "--inkling-moe-fused-router" => self.inkling_moe_fused_router = true,
@@ -857,11 +873,15 @@ impl EngineConfig {
             || self.inkling_fast_ops
             || self.inkling_fast_ops_v2
             || self.inkling_prefill_bm20
+            || self.inkling_bm20_multiwave
             || self.inkling_prefill_bm80
             || self.inkling_verify_bm5
             || self.inkling_moe_e128
             || self.inkling_moe_m16
             || self.inkling_moe_m32
+            || self.inkling_moe_m32_n256
+            || self.inkling_fast_router_gemm
+            || self.inkling_fused_moe_sconv
             || self.inkling_mxfp8_s3
             || self.inkling_moe_fused_swiglu
             || self.inkling_moe_fused_router
@@ -879,6 +899,12 @@ impl EngineConfig {
                 "--inkling-* and --dspark-* flags require an Inkling-2 package (--package)"
                     .to_owned(),
             );
+        }
+        if self.inkling_moe_m32_n256 && !self.inkling_moe_m32 {
+            return Err("--inkling-moe-m32-n256 requires --inkling-moe-m32".to_owned());
+        }
+        if self.inkling_bm20_multiwave && !self.inkling_prefill_bm20 {
+            return Err("--inkling-bm20-multiwave requires --inkling-prefill-bm20".to_owned());
         }
         if self.prefill_chunk > MAX_STEP_TOKENS {
             self.options.max_step_tokens = Some(self.prefill_chunk.max(MAX_STEP_TOKENS));
@@ -7301,6 +7327,78 @@ mod tests {
     }
 
     #[test]
+    fn wave7_flags_require_inkling_and_validate_prefill_chunk() {
+        let parse = |flags: &[&str]| {
+            let mut config = EngineConfig::default();
+            let mut args = flags.iter().map(|flag| (*flag).to_owned());
+            while let Some(flag) = args.next() {
+                assert!(config.apply(&flag, &mut args)?);
+            }
+            config.finish().map(|()| config)
+        };
+        let default = parse(&[]).unwrap();
+        assert!(!default.inkling_moe_m32_n256);
+        assert!(!default.inkling_bm20_multiwave);
+        assert!(!default.inkling_fast_router_gemm);
+        assert!(!default.inkling_fused_moe_sconv);
+        for flag in [
+            "--inkling-moe-m32-n256",
+            "--inkling-bm20-multiwave",
+            "--inkling-fast-router-gemm",
+            "--inkling-fused-moe-sconv",
+        ] {
+            assert!(ENGINE_USAGE.contains(flag));
+            assert!(
+                parse(&[flag])
+                    .err()
+                    .unwrap()
+                    .contains("require an Inkling-2")
+            );
+        }
+        for (flag, prerequisite) in [
+            ("--inkling-moe-m32-n256", "--inkling-moe-m32"),
+            ("--inkling-bm20-multiwave", "--inkling-prefill-bm20"),
+        ] {
+            assert_eq!(
+                parse(&["--package", "inkling.qep", flag]).err().unwrap(),
+                format!("{flag} requires {prerequisite}")
+            );
+        }
+        let wave7 = parse(&[
+            "--package",
+            "inkling.qep",
+            "--prefill-chunk",
+            "1024",
+            "--marlin-moe-fast",
+            "--moe-backend",
+            "marlin",
+            "--inkling-moe-m32",
+            "--inkling-moe-m32-n256",
+            "--inkling-prefill-bm20",
+            "--inkling-bm20-multiwave",
+            "--inkling-fast-router-gemm",
+            "--inkling-fused-moe-sconv",
+        ])
+        .unwrap();
+        assert_eq!(wave7.prefill_chunk, 1024);
+        assert_eq!(wave7.options.max_step_tokens, Some(1024));
+        assert!(wave7.inkling_moe_m32_n256);
+        assert!(wave7.inkling_bm20_multiwave);
+        assert!(wave7.inkling_fast_router_gemm);
+        assert!(wave7.inkling_fused_moe_sconv);
+        assert_eq!(
+            parse(&["--package", "inkling.qep", "--prefill-chunk", "1025"])
+                .err()
+                .unwrap(),
+            "--prefill-chunk must be in 1..=1024"
+        );
+        assert_eq!(
+            parse(&["--prefill-chunk", "1024"]).err().unwrap(),
+            "--prefill-chunk must be in 1..=256"
+        );
+    }
+
+    #[test]
     fn wave6_flags_are_opt_in_and_prefill_limit_depends_on_package() {
         let parse = |flags: &[&str]| {
             let mut config = EngineConfig::default();
@@ -7492,7 +7590,7 @@ mod tests {
             assert!(EngineConfig::default().apply(&flag, &mut args).is_err());
         }
         assert!(!EngineConfig::default().pp_overlap_prefill);
-        for invalid in ["0", "513", "many"] {
+        for invalid in ["0", "1025", "many"] {
             let mut args = ["--prefill-chunk", invalid].into_iter().map(str::to_owned);
             let flag = args.next().unwrap();
             assert!(EngineConfig::default().apply(&flag, &mut args).is_err());
