@@ -1,10 +1,11 @@
 # Next steps
 
-## November 22 DSpark MarkovHead
+## November 22 Inkling-2 Wave-6 kernels and runtime
 
 | Unit | Scope and evidence | State | Subagent model, effort and review rounds |
 |---|---|---|---|
 | **IK26** | Documented and tested the FP32 warp-tree dot and conditioned FP64 comparison. Added single-row tap gather coverage and no-op rejection for all nine cases. The SM80 build reports 0 B stack and spills for all 49 `inkling_ops_cuda` kernels and 64 registers for the fused head. | Round 1 fixes prepared for review. SM80 execution pending. | Codex GPT-6.2 Sol high for the Round 1 fixes. One review round received. |
+| **IK27** | Integrates 512-token Inkling-2 prefill, M32 and M8 stage-3 Marlin dispatch, serving graph LRU, fused DSpark greedy head, and async verify tap handoff. Mock CUDA covers manifest limits, Wave-5 allocation parity, capture ordering, and greedy dispatch. | Local implementation. Live SM80 qualification remains open. | GPT-6.2 Sol, high, 0 independent review rounds at handoff |
 
 ## November 22 Inkling-2-Mini Wave-5 (`IK21`–`IK24`) SM80 Kernel & Strided-Batched Executor Hill-Climb Complete (`main` `8d7cdb8`; Colab A100 Qualified, VM131 `:18420` Untouched)
 

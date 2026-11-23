@@ -246,6 +246,7 @@ pub fn load_inkling2_engine_shared(
         max_step_tokens,
         cuda_graph: config.options.cuda_graph,
         full_graph_buckets: config.inkling_full_graphs,
+        serve_graph_buckets: config.inkling_serve_graphs,
         nvfp4_exact_smem: config.inkling_marlin_l1,
         fused_projections: config.inkling_fused_proj,
         greedy_argmax_fast: config.inkling_greedy_argmax,
@@ -259,6 +260,8 @@ pub fn load_inkling2_engine_shared(
         verify_bm5_attn: config.inkling_verify_bm5,
         marlin_e128_select: config.inkling_moe_e128,
         marlin_m16_moe: config.inkling_moe_m16,
+        marlin_m32_moe: config.inkling_moe_m32,
+        mxfp8_s3_moe: config.inkling_mxfp8_s3,
         moe_fused_swiglu: config.inkling_moe_fused_swiglu,
         moe_fused_router: config.inkling_moe_fused_router,
         swa_splitk_attn: config.inkling_swa_splitk,
@@ -328,6 +331,7 @@ pub fn load_inkling2_engine_shared(
             max_batch: max_slots,
             max_drafts: draft_count,
             fast_draft: config.dspark_fast_draft,
+            fused_head: config.dspark_fused_head,
             greedy_argmax_fast: config.inkling_greedy_argmax,
             draft_vocab: draft_vocab.clone(),
             host_tensors: shared.dspark_host_tensors.clone(),
@@ -950,14 +954,18 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
                 .committed_taps_scratch
                 .as_ref()
                 .ok_or_else(|| ApiError::internal("missing committed_taps_scratch buffer"))?;
-            let copied = self
+            let (copied, ready) = self
                 .executor
-                .copy_dspark_taps_rows(&copy_ranges, scratch)
+                .copy_dspark_taps_rows_async(&copy_ranges, scratch)
                 .map_err(internal_err)?;
             debug_assert_eq!(copied, total_committed_rows);
-            self.drafter
-                .as_mut()
-                .expect("checked drafter")
+            let drafter = self.drafter.as_mut().expect("checked drafter");
+            if let Some(event) = &ready {
+                drafter
+                    .wait_for_external_event(event)
+                    .map_err(internal_err)?;
+            }
+            drafter
                 .absorb_committed(&absorb_slots, &absorb_seq_starts, scratch)
                 .map_err(internal_err)?;
         }
@@ -2089,7 +2097,10 @@ mod tests {
 
             // Verify round with partial rejection on s0 (forced row 0 -> accepted=0, 1 committed row)
             // and full acceptance on s1 (mock argmax == mock draft 0 -> accepted=k, k+1 committed rows).
+            use crate::cuda::ffi::mock::{Operation, StreamOp};
             cuda_mock::clear_launches();
+            cuda_mock::clear_calls();
+            cuda_mock::clear_stream_log();
             let round = backend
                 .mtp_round(
                     &[
@@ -2107,6 +2118,49 @@ mod tests {
                     &[vec![(0, 42)], vec![]],
                 )
                 .unwrap();
+
+            let calls = cuda_mock::calls();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|&&call| call == Operation::EventSynchronize)
+                    .count(),
+                3 + k,
+                "only target verify, target commit, drafter absorb and draft downloads"
+            );
+            let streams = cuda_mock::launch_streams();
+            let stream_for =
+                |kernel: &str| streams.iter().find(|(name, _)| name == kernel).unwrap().1;
+            let target = stream_for("sconv4_commit_cuda");
+            let draft = stream_for("dspark_ctx_kv_rope_cache_cuda");
+            let trace = cuda_mock::stream_log();
+            let [(wait_stream, event)] = cuda_mock::stream_waits()[..] else {
+                panic!("expected one asynchronous tap handoff");
+            };
+            assert_eq!(wait_stream, draft);
+            let recorded = trace
+                .iter()
+                .position(|op| {
+                    *op == StreamOp::Record {
+                        stream: target,
+                        event,
+                    }
+                })
+                .unwrap();
+            let waited = trace
+                .iter()
+                .position(|op| {
+                    *op == StreamOp::Wait {
+                        stream: draft,
+                        event,
+                    }
+                })
+                .unwrap();
+            let absorb = trace
+                .iter()
+                .position(|op| *op == StreamOp::Launch { stream: draft })
+                .unwrap();
+            assert!(recorded < waited && waited < absorb);
 
             // s0 rejected at row 0 -> accepted=0, emitted=[42], committed_pos += 1, DSpark ctx_len += 1 (ZERO KV pollution!)
             assert_eq!(round[0].accepted, 0);

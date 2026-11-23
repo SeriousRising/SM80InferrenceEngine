@@ -38,6 +38,11 @@ pub(crate) const SWIGLU_KERNEL_NAMES: [&str; 4] = [
     "marlin_nvfp4_fast_m16_k64_n128_t128_s3_swiglu",
 ];
 
+pub(crate) const M32_KERNEL_NAMES: [&str; 2] = [
+    "marlin_nvfp4_fast_m32_k64_n128_t128_s3",
+    "marlin_nvfp4_fast_m32_k64_n128_t128_s3_swiglu",
+];
+
 struct FastGemmConfig {
     spec: KernelSpec,
     registers: i32,
@@ -60,10 +65,12 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         let forced_config = match config_override {
             None | Some("auto") => None,
             Some(name) => {
-                if !KERNEL_NAMES.contains(&name) {
+                if !KERNEL_NAMES.contains(&name) && name != M32_KERNEL_NAMES[0] {
                     return Err(ExecutorError::Manifest(format!(
                         "unknown --marlin-moe-fast-config {name}; expected auto or one of {}",
-                        KERNEL_NAMES.join(", ")
+                        [KERNEL_NAMES.as_slice(), &M32_KERNEL_NAMES[..1]]
+                            .concat()
+                            .join(", ")
                     )));
                 }
                 Some(name.to_owned())
@@ -91,14 +98,20 @@ impl<'ctx> MarlinFastBackend<'ctx> {
                 ));
             }
         }
-        let all_names = [KERNEL_NAMES.as_slice(), SWIGLU_KERNEL_NAMES.as_slice()].concat();
+        let all_names = [
+            KERNEL_NAMES.as_slice(),
+            SWIGLU_KERNEL_NAMES.as_slice(),
+            M32_KERNEL_NAMES.as_slice(),
+        ]
+        .concat();
         let names = match specs.len() {
             LEGACY_KERNEL_COUNT => &KERNEL_NAMES[..LEGACY_KERNEL_COUNT],
             count if count == KERNEL_NAMES.len() => KERNEL_NAMES.as_slice(),
-            count if count == all_names.len() => all_names.as_slice(),
+            13 => &all_names[..13],
+            15 => &all_names,
             count => {
                 return Err(ExecutorError::Manifest(format!(
-                    "marlin_moe_fast kernel set has {count} entries; expected 7, 9, or 13"
+                    "marlin_moe_fast kernel set has {count} entries; expected 7, 9, 13, or 15"
                 )));
             }
         };
@@ -200,6 +213,14 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             .any(|cfg| cfg.spec.constexprs["MOE_BLOCK_SIZE"] == 16)
     }
 
+    pub fn has_m32_kernels(&self) -> bool {
+        self.functions.contains_key(M32_KERNEL_NAMES[0])
+    }
+
+    pub fn has_m32_swiglu_kernel(&self) -> bool {
+        self.has_m32_kernels() && self.functions.contains_key(M32_KERNEL_NAMES[1])
+    }
+
     pub fn forced_moe_block_size(&self) -> Option<u32> {
         let name = self.forced_config.as_ref()?;
         self.gemms
@@ -298,9 +319,9 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             // (pairs >= 1536), m16_k64_n128_t128_s3 sustains higher SM warp occupancy (387 us vs
             // 439 us on w13 and 216 us vs 235 us on w2 on A100 SM80).
             let no_tb_reduce = threads < thread_n;
-            let dense_m16_prefill = moe_block_size == 16 && prob_m.saturating_mul(top_k) >= 1536;
-            let prefer_n256 = !dense_m16_prefill && no_tb_reduce;
-            let n_rank = if dense_m16_prefill {
+            let dense_prefill = moe_block_size >= 16 && prob_m.saturating_mul(top_k) >= 1536;
+            let prefer_n256 = !dense_prefill && no_tb_reduce;
+            let n_rank = if dense_prefill {
                 u32::MAX - thread_n
             } else {
                 thread_n
@@ -342,7 +363,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         let cache = config.spec.shared_memory_bytes;
         let reg_size = config.registers.max(1) as u32 * threads * 4;
         // Clamp to <= 4 CTAs/SM so grid <= sms * 4, matching MarlinBackend's
-        // shared locks (sms * 4) and c_tmp (sms * 4 * 16 * 256) buffers.
+        // shared locks and c_tmp scratch slots.
         let single_k_warp = thread_n == 256 && threads == 128;
         let pairs = prob_m.saturating_mul(top_k);
         let large_prefill = if tile_limit.is_some() {
@@ -395,14 +416,15 @@ pub(crate) fn kernel_cache_size(
 ) -> u32 {
     let tb_groups = thread_k.div_ceil(GROUP_SIZE);
     let sh_b = stages * (thread_k * thread_n / 8) * 4;
-    let sh_a = stages * 16 * thread_k * 2;
-    let sh_red = 16 * (thread_n + 8) * 2;
+    let m_rows = moe_block_size.max(16);
+    let sh_a = stages * m_rows * thread_k * 2;
+    let sh_red = m_rows * (thread_n + 8) * 2;
     let sh_bias = thread_n * 2;
     let tmp = sh_b.max(sh_red).max(sh_b.min(sh_red) + sh_bias);
     // Match the conservative byte count of legacy m8 manifests and their occupancy.
     let scale_bytes = if moe_block_size == 8 { 2 } else { 1 };
     let sh_s = tb_groups * thread_n * scale_bytes * stages;
-    let block_meta = 16 * 16;
+    let block_meta = m_rows * 16;
     tmp + sh_a + sh_s + block_meta
 }
 
@@ -419,6 +441,7 @@ fn expected_config(name: &str) -> Option<(u32, u32, u32, u32, u32)> {
         "marlin_nvfp4_fast_m8_k128_n128_t256_s4" => Some((128, 128, 256, 4, 8)),
         "marlin_nvfp4_fast_m16_k64_n256_t128_s3" => Some((64, 256, 128, 3, 16)),
         "marlin_nvfp4_fast_m16_k64_n128_t128_s3" => Some((64, 128, 128, 3, 16)),
+        "marlin_nvfp4_fast_m32_k64_n128_t128_s3" => Some((64, 128, 128, 3, 32)),
         _ => None,
     }
 }
@@ -467,7 +490,8 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
 fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
     if spec.entry_symbol != spec.name
         || !(KERNEL_NAMES.contains(&spec.name.as_str())
-            || SWIGLU_KERNEL_NAMES.contains(&spec.name.as_str()))
+            || SWIGLU_KERNEL_NAMES.contains(&spec.name.as_str())
+            || M32_KERNEL_NAMES.contains(&spec.name.as_str()))
     {
         return Err(ExecutorError::Manifest(format!(
             "unknown marlin_moe_fast kernel {}",
@@ -527,6 +551,17 @@ pub(crate) fn write_mock_swiglu_pack(directory: &Path) {
         directory,
         &[KERNEL_NAMES.as_slice(), SWIGLU_KERNEL_NAMES.as_slice()].concat(),
     );
+}
+
+#[cfg(test)]
+pub(crate) fn write_mock_m32_pack(directory: &Path) {
+    let names = [
+        KERNEL_NAMES.as_slice(),
+        SWIGLU_KERNEL_NAMES.as_slice(),
+        M32_KERNEL_NAMES.as_slice(),
+    ]
+    .concat();
+    write_mock_pack_with_names(directory, &names);
 }
 
 #[cfg(test)]

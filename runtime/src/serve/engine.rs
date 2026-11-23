@@ -20,6 +20,7 @@ use crate::executor::generate::{
     PendingVerify, PpPayloadMode, PpPeerRequest, PrefillAbsorb, PrefillStepInput, TwoRankGenerator,
     absorb_prefill, draft_with_async_prefetch,
 };
+use crate::executor::inkling2::MAX_STEP_TOKENS_LIMIT as MAX_INKLING2_STEP_TOKENS;
 use crate::executor::inkling2::{Inkling2KernelDirs, MAX_SLOTS_LIMIT as INKLING2_MAX_SLOTS};
 use crate::executor::mtp::{
     AdaptiveMtpConfig, BatchedMtpDrafter, DEFAULT_ADAPTIVE_MTP_MIN_DRAFTS,
@@ -113,6 +114,7 @@ pub struct EngineConfig {
     /// `--inkling-full-graphs` (Unit IK3): expand `Inkling2Executor` CUDA graph buckets
     /// from `[1, 4, 8]` to `1..=64` with 64-entry FIFO eviction (default off).
     pub inkling_full_graphs: bool,
+    pub inkling_serve_graphs: bool,
     /// `--inkling-marlin-l1` (Unit IK3): request exact shared memory (~29 KB) instead of
     /// `max_per_cta` on stock NVFP4 Marlin MoE to reclaim SM80 L1 cache (default off).
     pub inkling_marlin_l1: bool,
@@ -129,12 +131,15 @@ pub struct EngineConfig {
     pub inkling_verify_bm5: bool,
     pub inkling_moe_e128: bool,
     pub inkling_moe_m16: bool,
+    pub inkling_moe_m32: bool,
+    pub inkling_mxfp8_s3: bool,
     pub inkling_moe_fused_swiglu: bool,
     pub inkling_moe_fused_router: bool,
     pub inkling_swa_splitk: bool,
     pub inkling_swa_splitk_fast: bool,
     pub inkling_batched_mgate: bool,
     pub dspark_fast_draft: bool,
+    pub dspark_fused_head: bool,
     /// `--inkling-prefill-bm5` uses five-query SWA and Global tiles for prefill.
     pub inkling_prefill_bm5: bool,
     /// `--inkling-prefill-last-logits` (Unit IK3): run `unembed + lm_topk_softcap` only on
@@ -193,6 +198,7 @@ impl Default for EngineConfig {
             adaptive_mtp_min_drafts: None,
             fast_ple_stage: false,
             inkling_full_graphs: false,
+            inkling_serve_graphs: false,
             inkling_marlin_l1: false,
             inkling_fused_proj: false,
             inkling_greedy_argmax: false,
@@ -204,12 +210,15 @@ impl Default for EngineConfig {
             inkling_verify_bm5: false,
             inkling_moe_e128: false,
             inkling_moe_m16: false,
+            inkling_moe_m32: false,
+            inkling_mxfp8_s3: false,
             inkling_moe_fused_swiglu: false,
             inkling_moe_fused_router: false,
             inkling_swa_splitk: false,
             inkling_swa_splitk_fast: false,
             inkling_batched_mgate: false,
             dspark_fast_draft: false,
+            dspark_fused_head: false,
             inkling_prefill_bm5: false,
             inkling_prefill_last_logits: false,
             dspark_cuda_graph: false,
@@ -279,7 +288,11 @@ pub const ENGINE_USAGE: &str = "\
  --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
  --pp-split S                 rank 0 runs layers 0..S-1, rank 1 runs S..47 + head (2..=47, default 24)\n\
  --phase-timing               per-round wall-clock phase breakdown (no extra syncs)\n\
- --prefill-chunk N            prompt tokens per step, 1..=256 (default 5; values >80 scale prefill scratch; decode/MTP stays at 5)\n\
+ --prefill-chunk N            prompt tokens per step (default 5, max 256 on Qwen or 512 on Inkling-2)\n\
+ --inkling-moe-m32         use M32 MoE tiles at 384+ tokens (requires --marlin-moe-fast; default off)\n\
+ --inkling-mxfp8-s3        use M8 N128 3-stage MXFP8 MoE kernels (default off)\n\
+ --inkling-serve-graphs    capture decode and uniform verify graphs (requires --cuda-graph; default off)\n\
+ --dspark-fused-head       fuse the Markov projection and greedy argmax (requires --inkling-greedy-argmax; default off)\n\
  --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
  --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
@@ -323,6 +336,7 @@ impl EngineConfig {
             "--cublaslt-autotune-startup" => self.options.cublaslt_autotune_startup = true,
             "--adaptive-mtp" => self.adaptive_mtp = true,
             "--inkling-full-graphs" => self.inkling_full_graphs = true,
+            "--inkling-serve-graphs" => self.inkling_serve_graphs = true,
             "--inkling-marlin-l1" => self.inkling_marlin_l1 = true,
             "--inkling-fused-proj" => self.inkling_fused_proj = true,
             "--inkling-greedy-argmax" => self.inkling_greedy_argmax = true,
@@ -334,12 +348,15 @@ impl EngineConfig {
             "--inkling-verify-bm5" => self.inkling_verify_bm5 = true,
             "--inkling-moe-e128" => self.inkling_moe_e128 = true,
             "--inkling-moe-m16" => self.inkling_moe_m16 = true,
+            "--inkling-moe-m32" => self.inkling_moe_m32 = true,
+            "--inkling-mxfp8-s3" => self.inkling_mxfp8_s3 = true,
             "--inkling-moe-fused-swiglu" => self.inkling_moe_fused_swiglu = true,
             "--inkling-moe-fused-router" => self.inkling_moe_fused_router = true,
             "--inkling-swa-splitk" => self.inkling_swa_splitk = true,
             "--inkling-swa-splitk-fast" => self.inkling_swa_splitk_fast = true,
             "--inkling-batched-mgate" => self.inkling_batched_mgate = true,
             "--dspark-fast-draft" => self.dspark_fast_draft = true,
+            "--dspark-fused-head" => self.dspark_fused_head = true,
             "--inkling-prefill-bm5" => self.inkling_prefill_bm5 = true,
             "--inkling-prefill-last-logits" => self.inkling_prefill_last_logits = true,
             "--dspark-cuda-graph" => self.dspark_cuda_graph = true,
@@ -451,9 +468,9 @@ impl EngineConfig {
                 self.prefill_chunk = value
                     .parse::<usize>()
                     .ok()
-                    .filter(|count| (1..=MAX_LARGE_STEP_TOKENS).contains(count))
+                    .filter(|count| (1..=MAX_INKLING2_STEP_TOKENS).contains(count))
                     .ok_or_else(|| {
-                        format!("--prefill-chunk must be in 1..={MAX_LARGE_STEP_TOKENS}")
+                        format!("--prefill-chunk must be in 1..={MAX_INKLING2_STEP_TOKENS}")
                     })?
             }
             "--mtp" => {
@@ -616,6 +633,14 @@ impl EngineConfig {
     /// Cross-flag checks both binaries share; resolves `--gemm`.
     pub fn finish(&mut self) -> Result<(), String> {
         let inkling2 = self.is_inkling2();
+        let prefill_limit = if inkling2 {
+            MAX_INKLING2_STEP_TOKENS
+        } else {
+            MAX_LARGE_STEP_TOKENS
+        };
+        if !(1..=prefill_limit).contains(&self.prefill_chunk) {
+            return Err(format!("--prefill-chunk must be in 1..={prefill_limit}"));
+        }
         if self.package.is_some() && self.rank0_package.is_some() {
             return Err("--package cannot be combined with --rank0-package".to_owned());
         }
@@ -752,9 +777,27 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
+        let fast_config = self.options.marlin_moe_fast_config.as_deref();
+        if self.inkling_moe_m32
+            && fast_config.is_some_and(|name| {
+                name.starts_with("marlin_nvfp4_fast_m8_")
+                    || name.starts_with("marlin_nvfp4_fast_m16_")
+            })
+        {
+            return Err(
+                "--inkling-moe-m32 conflicts with an M8/M16 --marlin-moe-fast-config".to_owned(),
+            );
+        }
+        if !inkling2 && fast_config.is_some_and(|name| name.starts_with("marlin_nvfp4_fast_m32_")) {
+            return Err(
+                "an M32 --marlin-moe-fast-config requires an Inkling-2 package (--package)"
+                    .to_owned(),
+            );
+        }
         for (enabled, flag) in [
             (self.inkling_moe_e128, "--inkling-moe-e128"),
             (self.inkling_moe_m16, "--inkling-moe-m16"),
+            (self.inkling_moe_m32, "--inkling-moe-m32"),
             (self.inkling_moe_fused_swiglu, "--inkling-moe-fused-swiglu"),
         ] {
             if enabled && !self.options.marlin_moe_fast {
@@ -775,6 +818,18 @@ impl EngineConfig {
         if self.inkling_full_graphs && !self.options.cuda_graph {
             return Err("--inkling-full-graphs requires --cuda-graph".to_owned());
         }
+        if self.inkling_serve_graphs && !self.options.cuda_graph {
+            return Err("--inkling-serve-graphs requires --cuda-graph".to_owned());
+        }
+        if self.inkling_serve_graphs && self.inkling_full_graphs {
+            return Err(
+                "--inkling-serve-graphs and --inkling-full-graphs are mutually exclusive"
+                    .to_owned(),
+            );
+        }
+        if self.dspark_fused_head && !self.inkling_greedy_argmax {
+            return Err("--dspark-fused-head requires --inkling-greedy-argmax".to_owned());
+        }
         if self.dspark_cuda_graph && self.options.kernel_timing {
             return Err(
                 "--dspark-cuda-graph needs graph steps; drop --kernel-timing or --dspark-cuda-graph"
@@ -785,6 +840,7 @@ impl EngineConfig {
             return Err("--inkling-fast-mgate requires --inkling-fused-proj".to_owned());
         }
         let has_inkling_opt_flag = self.inkling_full_graphs
+            || self.inkling_serve_graphs
             || self.inkling_marlin_l1
             || self.inkling_fused_proj
             || self.inkling_greedy_argmax
@@ -796,12 +852,15 @@ impl EngineConfig {
             || self.inkling_verify_bm5
             || self.inkling_moe_e128
             || self.inkling_moe_m16
+            || self.inkling_moe_m32
+            || self.inkling_mxfp8_s3
             || self.inkling_moe_fused_swiglu
             || self.inkling_moe_fused_router
             || self.inkling_swa_splitk
             || self.inkling_swa_splitk_fast
             || self.inkling_batched_mgate
             || self.dspark_fast_draft
+            || self.dspark_fused_head
             || self.inkling_prefill_bm5
             || self.inkling_prefill_last_logits
             || self.dspark_cuda_graph
@@ -7233,6 +7292,117 @@ mod tests {
     }
 
     #[test]
+    fn wave6_flags_are_opt_in_and_prefill_limit_depends_on_package() {
+        let parse = |flags: &[&str]| {
+            let mut config = EngineConfig::default();
+            let mut args = flags.iter().map(|flag| (*flag).to_owned());
+            while let Some(flag) = args.next() {
+                assert!(config.apply(&flag, &mut args).unwrap(), "{flag}");
+            }
+            config.finish().map(|()| config)
+        };
+        let default = parse(&[]).unwrap();
+        assert!(!default.inkling_moe_m32);
+        assert!(!default.inkling_mxfp8_s3);
+        assert!(!default.inkling_serve_graphs);
+        assert!(!default.dspark_fused_head);
+        for m in ["257", "512"] {
+            assert_eq!(
+                parse(&["--prefill-chunk", m]).err().unwrap(),
+                "--prefill-chunk must be in 1..=256"
+            );
+        }
+        assert_eq!(
+            parse(&["--prefill-chunk", "256"])
+                .unwrap()
+                .options
+                .max_step_tokens,
+            Some(256)
+        );
+        let wave6 = parse(&[
+            "--package",
+            "inkling.qep",
+            "--prefill-chunk",
+            "512",
+            "--marlin-moe-fast",
+            "--moe-backend",
+            "marlin",
+            "--inkling-moe-m32",
+            "--inkling-mxfp8-s3",
+            "--cuda-graph",
+            "--inkling-serve-graphs",
+            "--dspark-package",
+            "dspark.qep",
+            "--dspark-drafts",
+            "3",
+            "--inkling-greedy-argmax",
+            "--dspark-fused-head",
+        ])
+        .unwrap();
+        assert_eq!(wave6.prefill_chunk, 512);
+        assert!(
+            wave6.inkling_moe_m32
+                && wave6.inkling_mxfp8_s3
+                && wave6.inkling_serve_graphs
+                && wave6.dspark_fused_head
+        );
+        assert!(
+            parse(&["--package", "inkling.qep", "--inkling-moe-m32"])
+                .err()
+                .unwrap()
+                .contains("requires --marlin-moe-fast")
+        );
+        for tile in [
+            "marlin_nvfp4_fast_m8_k64_n128_t128_s3",
+            "marlin_nvfp4_fast_m16_k64_n128_t128_s3",
+        ] {
+            assert!(
+                parse(&[
+                    "--package",
+                    "inkling.qep",
+                    "--marlin-moe-fast",
+                    "--inkling-moe-m32",
+                    "--marlin-moe-fast-config",
+                    tile
+                ])
+                .err()
+                .unwrap()
+                .contains("conflicts with an M8/M16")
+            );
+        }
+        assert!(
+            parse(&["--inkling-mxfp8-s3"])
+                .err()
+                .unwrap()
+                .contains("require an Inkling-2")
+        );
+        assert!(
+            parse(&["--package", "inkling.qep", "--inkling-serve-graphs"])
+                .err()
+                .unwrap()
+                .contains("requires --cuda-graph")
+        );
+        assert!(
+            parse(&[
+                "--package",
+                "inkling.qep",
+                "--cuda-graph",
+                "--inkling-serve-graphs",
+                "--inkling-full-graphs",
+            ])
+            .err()
+            .unwrap()
+            .contains("mutually exclusive")
+        );
+        assert!(
+            parse(&["--package", "inkling.qep", "--dspark-fused-head"])
+                .err()
+                .unwrap()
+                .contains("requires --inkling-greedy-argmax")
+        );
+    }
+
+    #[test]
     fn engine_flags_parse_and_cross_check() {
         let mut config = EngineConfig::default();
         let mut args = [
@@ -7286,7 +7456,7 @@ mod tests {
             assert!(EngineConfig::default().apply(&flag, &mut args).is_err());
         }
         assert!(!EngineConfig::default().pp_overlap_prefill);
-        for invalid in ["0", "257", "many"] {
+        for invalid in ["0", "513", "many"] {
             let mut args = ["--prefill-chunk", invalid].into_iter().map(str::to_owned);
             let flag = args.next().unwrap();
             assert!(EngineConfig::default().apply(&flag, &mut args).is_err());

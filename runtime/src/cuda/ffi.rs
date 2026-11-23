@@ -2074,7 +2074,8 @@ pub(crate) mod mock {
                     | "marlin_moe_align8_warp"
                     | "marlin_moe_align8_chunk256"
                     | "marlin_moe_align8_e128_k8"
-                    | "marlin_moe_align16_e128_k8" => (7, &[4, 5, 6]),
+                    | "marlin_moe_align16_e128_k8"
+                    | "marlin_moe_align32_e128_k8" => (7, &[4, 5, 6]),
                     "router_sigmoid_top8_align8_e128_k8_cuda"
                     | "router_sigmoid_top8_align16_e128_k8_cuda" => (12, &[7, 8, 9, 10, 11]),
                     "inkling_qkv_prep_cuda" => (21, &[12, 13, 14, 15, 16, 17, 18, 19, 20]),
@@ -2100,6 +2101,7 @@ pub(crate) mod mock {
                     "lm_topk_softcap_bf16_merge_cuda" => (9, &[6, 7, 8]),
                     "lm_argmax_softcap_f32_split_cuda" => (6, &[3, 4, 5]),
                     "dspark_add_bias_softcap_argmax_bf16_split_cuda" => (7, &[4, 5, 6]),
+                    "dspark_markov_head_argmax_split_cuda" => (10, &[5, 6, 7, 8, 9]),
                     "lm_argmax_softcap_f32_merge_cuda" | "lm_argmax_softcap_bf16_merge_cuda" => {
                         (7, &[4, 5, 6])
                     }

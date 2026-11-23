@@ -107,11 +107,16 @@ pub(crate) const MXFP8_GEMM_NAMES: [&str; 3] = [
     "marlin_mxfp8_m8_k128_n64_t128",
 ];
 
-const MXFP8_SWIGLU_NAMES: [&str; 4] = [
+const MXFP8_M8_S3: &str = "marlin_mxfp8_m8_k64_n128_t128_s3";
+const MXFP8_M32_S3: &str = "marlin_mxfp8_m32_k64_n128_t128_s3";
+
+const MXFP8_SWIGLU_NAMES: [&str; 6] = [
     "marlin_mxfp8_m8_k64_n128_t128_swiglu",
     "marlin_mxfp8_m8_k64_n256_t128_s3_swiglu",
     "marlin_mxfp8_m16_k64_n256_t128_s3_swiglu",
     "marlin_mxfp8_m16_k64_n128_t128_s3_swiglu",
+    "marlin_mxfp8_m8_k64_n128_t128_s3_swiglu",
+    "marlin_mxfp8_m32_k64_n128_t128_s3_swiglu",
 ];
 
 // The pack ABI still advertises the kernel capacity. Dispatch uses the measured crossover.
@@ -120,19 +125,32 @@ pub(super) const FUSED_ROUTER_MAX_TOKENS: usize = 8;
 pub(super) const FUSED_ROUTER_M8: &str = "router_sigmoid_top8_align8_e128_k8_cuda";
 pub(super) const FUSED_ROUTER_M16: &str = "router_sigmoid_top8_align16_e128_k8_cuda";
 
-const INKLING_MOE_OPTIONAL: [&str; 11] = [
+const INKLING_MOE_OPTIONAL: [&str; 15] = [
     "marlin_moe_align16_e128_k8",
+    "marlin_moe_align32_e128_k8",
     "marlin_mxfp8_m8_k64_n256_t128_s3",
-    "marlin_mxfp8_m8_k64_n128_t128_s3",
+    MXFP8_M8_S3,
+    MXFP8_M32_S3,
     "marlin_mxfp8_m16_k64_n256_t128_s3",
     "marlin_mxfp8_m16_k64_n128_t128_s3",
     MXFP8_SWIGLU_NAMES[0],
     MXFP8_SWIGLU_NAMES[1],
     MXFP8_SWIGLU_NAMES[2],
     MXFP8_SWIGLU_NAMES[3],
+    MXFP8_SWIGLU_NAMES[4],
+    MXFP8_SWIGLU_NAMES[5],
     FUSED_ROUTER_M8,
     FUSED_ROUTER_M16,
 ];
+
+pub(super) fn moe_align_kernel(block_size: u32) -> &'static str {
+    match block_size {
+        8 => "marlin_moe_align8_e128_k8",
+        16 => "marlin_moe_align16_e128_k8",
+        32 => "marlin_moe_align32_e128_k8",
+        _ => unreachable!("validated Inkling MoE block size"),
+    }
+}
 
 fn is_mxfp8_gemm(name: &str) -> bool {
     name.starts_with("marlin_mxfp8_m")
@@ -191,7 +209,7 @@ const INKLING_OPS_REQUIRED: [&str; 13] = [
     "lm_topk_softcap_f32_merge_cuda",
 ];
 
-const INKLING_OPS_OPTIONAL: [&str; 34] = [
+const INKLING_OPS_OPTIONAL: [&str; 36] = [
     "dflare_mix_norm_cuda",
     "fused_add_rmsnorm_bf16_cuda",
     "silu_mul_bf16_cuda",
@@ -216,6 +234,8 @@ const INKLING_OPS_OPTIONAL: [&str; 34] = [
     "lm_argmax_softcap_f32_merge_cuda",
     "dspark_add_bias_softcap_argmax_bf16_split_cuda",
     "lm_argmax_softcap_bf16_merge_cuda",
+    "dspark_markov_head_argmax_split_cuda",
+    "dspark_gather_taps_cuda",
     "message_gate_up_apply_tc_cuda",
     "attn_residual_fast_v2_cuda",
     "attn_residual_rmsnorm_bf16_v2_cuda",
@@ -446,7 +466,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         self.nvfp4_fast
             .as_ref()
             .is_some_and(MarlinFastBackend::has_swiglu_kernels)
-            && MXFP8_SWIGLU_NAMES
+            && MXFP8_SWIGLU_NAMES[..4]
                 .iter()
                 .filter(|name| marlin_m16 || name.starts_with("marlin_mxfp8_m8_"))
                 .all(|name| self.has_function(name))
@@ -462,6 +482,33 @@ impl<'ctx> Inkling2Kernels<'ctx> {
                 config.spec.constexprs["MOE_BLOCK_SIZE"] == 16
                     && config.spec.constexprs.get("FUSE_SWIGLU") != Some(&1)
             })
+    }
+
+    pub(crate) fn has_m32_moe(&self) -> bool {
+        self.max_align_tokens(32) != 0
+            && self.has_function(MXFP8_M32_S3)
+            && self
+                .nvfp4_fast
+                .as_ref()
+                .is_some_and(MarlinFastBackend::has_m32_kernels)
+    }
+
+    pub(crate) fn has_m32_moe_swiglu(&self) -> bool {
+        self.has_function(MXFP8_SWIGLU_NAMES[5])
+            && self
+                .nvfp4_fast
+                .as_ref()
+                .is_some_and(MarlinFastBackend::has_m32_swiglu_kernel)
+    }
+
+    pub(crate) fn has_mxfp8_s3(&self, fuse_swiglu: bool) -> bool {
+        self.has_function(MXFP8_M8_S3) && (!fuse_swiglu || self.has_function(MXFP8_SWIGLU_NAMES[4]))
+    }
+
+    pub(crate) fn max_align_tokens(&self, block_size: u32) -> usize {
+        self.specs
+            .get(moe_align_kernel(block_size))
+            .map_or(0, |spec| spec.constexprs["MAX_TOKENS"] as usize)
     }
 
     pub(crate) fn forced_moe_block_size(&self) -> Option<u32> {
@@ -502,7 +549,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
         if let Some(fast) = &self.nvfp4_fast {
             let moe_block_size = fast.forced_moe_block_size().unwrap_or(moe_block_size);
-            return if e128_select || moe_block_size == 16 {
+            return if e128_select || moe_block_size >= 16 {
                 if fuse_swiglu {
                     fast.select_for_experts_with_swiglu(
                         prob_m,
@@ -545,23 +592,31 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         e128_select: bool,
         moe_block_size: u32,
         fuse_swiglu: bool,
+        mxfp8_s3_moe: bool,
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
-        let has_compatible_s3 = self.mxfp8_gemms.iter().any(|config| {
+        let compatible = self.mxfp8_gemms.iter().filter(|config| {
             config.spec.constexprs["MOE_BLOCK_SIZE"] == moe_block_size
                 && (config.spec.constexprs.get("FUSE_SWIGLU") == Some(&1)) == fuse_swiglu
-                && config.spec.constexprs["STAGES"] == 3
+                && (mxfp8_s3_moe || config.spec.name != MXFP8_SWIGLU_NAMES[4])
+        });
+        if moe_block_size == 8 && !e128_select && mxfp8_s3_moe {
+            let configs = compatible.filter(|config| {
+                config.spec.constexprs["STAGES"] == 3 && config.spec.constexprs["THREAD_N"] == 128
+            });
+            return self.select_from(configs, prob_m, prob_n, prob_k, top_k, true);
+        }
+        let has_compatible_s3 = compatible.clone().any(|config| {
+            config.spec.constexprs["STAGES"] == 3
                 && prob_k.is_multiple_of(config.spec.constexprs["THREAD_K"])
                 && prob_n.is_multiple_of(config.spec.constexprs["THREAD_N"])
         });
-        let fast_mxfp8 = moe_block_size == 16 || (e128_select && has_compatible_s3);
-        let configs = self.mxfp8_gemms.iter().filter(|config| {
-            config.spec.constexprs["MOE_BLOCK_SIZE"] == moe_block_size
-                && (config.spec.constexprs.get("FUSE_SWIGLU") == Some(&1)) == fuse_swiglu
-                && (fast_mxfp8 || config.spec.constexprs["STAGES"] == MXFP8_STAGES)
-        });
-        if !fast_mxfp8 && moe_block_size == 8 {
+        let fast_mxfp8 = moe_block_size >= 16 || (e128_select && has_compatible_s3);
+        if !fast_mxfp8 {
+            let configs =
+                compatible.filter(|config| config.spec.constexprs["STAGES"] == MXFP8_STAGES);
             return self.select_from(configs, prob_m, prob_n, prob_k, top_k, true);
         }
+        let configs = compatible;
         let sms = self.sms as u32;
         let pairs = prob_m.saturating_mul(top_k);
         configs.filter_map(|config| {
@@ -894,11 +949,12 @@ pub(crate) fn mxfp8_cache_size(thread_k: u32, thread_n: u32, stages: u32, block:
     let tb_groups = thread_k.div_ceil(MXFP8_GROUP_SIZE);
     let sh_meta = block * 16;
     let sh_b = stages * thread_k * thread_n;
-    let sh_red = 16 * (thread_n + 8) * 2;
+    let m_rows = block.max(16);
+    let sh_red = m_rows * (thread_n + 8) * 2;
     let sh_bias = thread_n * 2;
     let tmp = sh_b.max(sh_red).max(sh_b.min(sh_red) + sh_bias);
     let sh_s = stages * tb_groups * thread_n;
-    let sh_a = ((stages - 1) * block + 16) * thread_k * 2;
+    let sh_a = ((stages - 1) * block + m_rows) * thread_k * 2;
     sh_meta + tmp + sh_s + sh_a
 }
 
@@ -945,6 +1001,7 @@ fn validate_mxfp8_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), 
         "marlin_mxfp8_m8_k64_n128_t128_s3" => (64, 128, 128, 3, 8),
         "marlin_mxfp8_m16_k64_n256_t128_s3" => (64, 256, 128, 3, 16),
         "marlin_mxfp8_m16_k64_n128_t128_s3" => (64, 128, 128, 3, 16),
+        MXFP8_M32_S3 => (64, 128, 128, 3, 32),
         _ => {
             return Err(ExecutorError::Manifest(format!(
                 "unknown MXFP8 Marlin kernel {}",
@@ -1067,17 +1124,23 @@ fn validate_inkling_moe_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     ("size_n", "i32"),
                 ]
             }
-            "marlin_moe_align8_e128_k8" | "marlin_moe_align16_e128_k8" => {
-                let block = if spec.name == "marlin_moe_align16_e128_k8" {
+            "marlin_moe_align8_e128_k8"
+            | "marlin_moe_align16_e128_k8"
+            | "marlin_moe_align32_e128_k8" => {
+                let block = if spec.name == moe_align_kernel(32) {
+                    32
+                } else if spec.name == moe_align_kernel(16) {
                     16
                 } else {
                     8
                 };
+                let max_tokens = spec.constexprs.get("MAX_TOKENS");
                 if spec.num_warps != 8
                     || spec.shared_memory_bytes != 0
-                    || spec.constexprs.get("EXPERTS").copied() != Some(128)
-                    || spec.constexprs.get("TOPK").copied() != Some(8)
-                    || spec.constexprs.get("MOE_BLOCK_SIZE").copied() != Some(block)
+                    || spec.constexprs.get("EXPERTS") != Some(&128)
+                    || spec.constexprs.get("TOPK") != Some(&8)
+                    || spec.constexprs.get("MOE_BLOCK_SIZE") != Some(&block)
+                    || !(max_tokens == Some(&512) || (block < 32 && max_tokens == Some(&256)))
                 {
                     return Err(ExecutorError::Manifest(format!(
                         "{} geometry mismatch",
@@ -1759,6 +1822,39 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             ("V_stride", "i32"),
             ("V_active", "i32"),
             ("cap", "fp32"),
+        ],
+        "dspark_markov_head_argmax_split_cuda" => {
+            if spec.constexprs.get("MARKOV_RANK") != Some(&256)
+                || spec.constexprs.get("TILE_B") != Some(&4)
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "{} geometry mismatch",
+                    spec.name
+                )));
+            }
+            &[
+                ("base_ptr", "*bf16"),
+                ("latent_aug_ptr", "*bf16"),
+                ("fold_weight_aug_ptr", "*bf16"),
+                ("part_keys_ptr", "*u64"),
+                ("part_nan_ptr", "*i32"),
+                ("B", "i32"),
+                ("V_stride", "i32"),
+                ("V_active", "i32"),
+                ("rank_aug", "i32"),
+                ("cap", "fp32"),
+            ]
+        }
+        "dspark_gather_taps_cuda" => &[
+            ("src_ptr", "*bf16"),
+            ("dst_ptr", "*bf16"),
+            ("src_rows_ptr", "*i32"),
+            ("dst_rows_ptr", "*i32"),
+            ("num_rows", "i32"),
+            ("row_elems", "i32"),
+            ("src_limit", "i32"),
+            ("dst_limit", "i32"),
+            ("use_dst_rows", "i32"),
         ],
         "message_gate_up_apply_tc_cuda" => &[
             ("hidden_ptr", "*fp32"),

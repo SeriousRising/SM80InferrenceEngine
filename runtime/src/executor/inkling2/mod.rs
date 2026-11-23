@@ -22,16 +22,17 @@ pub(crate) mod tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::cuda::{
-    Blas, CaptureMode, Context, CublasLtTuning, DeviceBuffer, GraphExec, KernelArg, LaunchConfig,
-    PinnedBuffer, Stream,
+    Blas, CaptureMode, Context, CublasLtTuning, DeviceBuffer, Event, GraphExec, KernelArg,
+    LaunchConfig, PinnedBuffer, Stream,
 };
 use crate::execution_package::{
-    DType, DeviceTensorDescriptor, ExecutionShape, Layout, PackageError, ValidatedPackage, sha256,
+    DType, ExecutionShape, Layout, PackageError, ValidatedPackage, sha256,
 };
 use crate::host_tensors::{
     DeviceRangeSource, HostTensors, VerifiedDeviceRanges, drop_device_range_page_cache,
@@ -42,6 +43,7 @@ use super::{DEVICE_RESERVE_BYTES, DeviceFootprint, ExecutorError};
 use kernels::{
     FUSED_ROUTER_M8, FUSED_ROUTER_M16, FUSED_ROUTER_MAX_TOKENS, GLOBAL_BM80, Inkling2Kernels,
     REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES, SWA_BM5_SPLIT, SWA_BM20_SPLIT, SWA_SPLIT,
+    moe_align_kernel,
 };
 pub use kernels::{
     Inkling2KernelDirs, global_attn_splits, swa_attn_splits, swa_bm20_attn_splits,
@@ -108,7 +110,7 @@ pub const MAX_SLOTS_LIMIT: usize = 32;
 pub const DEFAULT_MAX_CONTEXT: usize = 8192;
 pub const MAX_CONTEXT_LIMIT: usize = 1_048_576;
 pub const DEFAULT_MAX_STEP_TOKENS: usize = 80;
-pub const MAX_STEP_TOKENS_LIMIT: usize = 256;
+pub const MAX_STEP_TOKENS_LIMIT: usize = 512;
 /// Split cuBLASLt MessageGate (`dual_rmsnorm_concat_bf16_cuda` + 3 cuBLASLt GEMMs +
 /// `message_gate_apply_cuda`) beats the 1-CTA/token `message_gate_fused_cuda` (`304 us`
 /// at M=1..8 x 96 calls/step = ~29 ms) across all M >= 1 on SM80.
@@ -124,6 +126,8 @@ const MAX_GRAPH_BUCKETS: usize = 64;
 const GRAPH_CAPTURE_FREE_FLOOR: usize = 1 << 30;
 const GRAPH_M_BUCKETS: [usize; 3] = [1, 4, 8];
 const FULL_GRAPH_MAX_M: usize = 64;
+const SERVE_GRAPH_WARMUP_MS: [usize; 11] = [1, 2, 4, 8, 12, 16, 24, 32, 48, 56, 64];
+const M32_MIN_TOKENS: usize = 384;
 const PREFILL_BM5_GROUP_SIZE: usize = 5;
 const STARTUP_AUTOTUNE_MS: [u32; 7] = [1, 4, 8, 16, 32, 64, 80];
 const STARTUP_AUTOTUNE_MS_FULL: [u32; 11] = [1, 2, 4, 6, 8, 16, 32, 56, 64, 80, 256];
@@ -155,8 +159,18 @@ pub const fn max_m_blocks_for(max_step_tokens: usize) -> usize {
     max_tokens_padded_for(max_step_tokens) / 8
 }
 
-fn moe_block_size_for_m(forced_block: Option<u32>, marlin_m16_moe: bool, m: usize) -> u32 {
-    forced_block.unwrap_or(if marlin_m16_moe && m >= 32 { 16 } else { 8 })
+fn moe_block_size_for_m(
+    forced_block: Option<u32>,
+    options: &Inkling2ExecutorOptions,
+    m: usize,
+) -> u32 {
+    forced_block.unwrap_or(if options.marlin_m32_moe && m >= M32_MIN_TOKENS {
+        32
+    } else if options.marlin_m16_moe && m >= 32 {
+        16
+    } else {
+        8
+    })
 }
 
 fn fused_router_kernel(moe_block_size: u32) -> &'static str {
@@ -167,16 +181,16 @@ fn fused_router_kernel(moe_block_size: u32) -> &'static str {
     }
 }
 
-fn align_tokens_capacity(m: usize, m16: bool) -> usize {
-    if m16 {
-        m * TOP_K + NUM_EXPERTS * 16
+fn align_tokens_capacity(m: usize, max_block: u32) -> usize {
+    if max_block >= 16 {
+        m * TOP_K + NUM_EXPERTS * max_block as usize
     } else {
         max_tokens_padded_for(m)
     }
 }
 
-fn align_blocks_capacity(m: usize, m16: bool) -> usize {
-    align_tokens_capacity(m, m16) / 8 + if m16 { 16 } else { 0 }
+fn align_blocks_capacity(m: usize, max_block: u32) -> usize {
+    align_tokens_capacity(m, max_block) / 8 + if max_block >= 16 { 16 } else { 0 }
 }
 
 fn prefill_groups_enabled(
@@ -189,9 +203,24 @@ fn prefill_groups_enabled(
         || (options.prefill_bm5_attn && kernels.has_prefill_bm5_attn())
 }
 
-fn marlin_c_tmp_elements(sms: i32, max_step_tokens: usize) -> usize {
+fn marlin_c_tmp_elements(sms: i32, max_step_tokens: usize, max_block: u32) -> usize {
+    let lock_slots = sms.max(1) as usize * 4;
+    if max_block == 32 {
+        return lock_slots * 32 * 256;
+    }
     let max_padded = max_tokens_padded_for(max_step_tokens);
-    (2 * HIDDEN_SIZE * max_padded).min(sms.max(1) as usize * 4 * 16 * 256)
+    (2 * HIDDEN_SIZE * max_padded).min(lock_slots * 16 * 256)
+}
+
+fn logits_f32_elements(options: &Inkling2ExecutorOptions, max_verify_len: usize) -> usize {
+    let m = options.max_step_tokens;
+    if options.prefill_last_row_logits && m > 256 {
+        let max_logit_rows = (options.max_slots * max_verify_len).min(m);
+        // The batched MessageGate reuses this buffer for three [M, 2H] results.
+        (max_logit_rows * VOCAB_SIZE).max(6 * m * HIDDEN_SIZE)
+    } else {
+        m * VOCAB_SIZE
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +234,7 @@ pub struct Inkling2ExecutorOptions {
     pub max_step_tokens: usize,
     pub cuda_graph: bool,
     pub full_graph_buckets: bool,
+    pub serve_graph_buckets: bool,
     pub nvfp4_exact_smem: bool,
     pub fused_projections: bool,
     pub prefill_last_row_logits: bool,
@@ -219,6 +249,8 @@ pub struct Inkling2ExecutorOptions {
     pub verify_bm5_attn: bool,
     pub marlin_e128_select: bool,
     pub marlin_m16_moe: bool,
+    pub marlin_m32_moe: bool,
+    pub mxfp8_s3_moe: bool,
     pub moe_fused_swiglu: bool,
     pub moe_fused_router: bool,
     pub swa_splitk_attn: bool,
@@ -249,6 +281,7 @@ impl Default for Inkling2ExecutorOptions {
             max_step_tokens: DEFAULT_MAX_STEP_TOKENS,
             cuda_graph: false,
             full_graph_buckets: false,
+            serve_graph_buckets: false,
             nvfp4_exact_smem: false,
             fused_projections: false,
             prefill_last_row_logits: false,
@@ -263,6 +296,8 @@ impl Default for Inkling2ExecutorOptions {
             verify_bm5_attn: false,
             marlin_e128_select: false,
             marlin_m16_moe: false,
+            marlin_m32_moe: false,
+            mxfp8_s3_moe: false,
             moe_fused_swiglu: false,
             moe_fused_router: false,
             swa_splitk_attn: false,
@@ -284,6 +319,16 @@ impl Default for Inkling2ExecutorOptions {
 impl Inkling2ExecutorOptions {
     fn validate(&self) -> Result<(), ExecutorError> {
         for (requested, requirement_met, message) in [
+            (
+                self.serve_graph_buckets,
+                self.cuda_graph,
+                "--inkling-serve-graphs requires --cuda-graph",
+            ),
+            (
+                self.serve_graph_buckets,
+                !self.full_graph_buckets,
+                "--inkling-serve-graphs and --inkling-full-graphs are mutually exclusive",
+            ),
             (
                 self.fast_ops_v2,
                 self.fast_ops,
@@ -466,7 +511,7 @@ impl Inkling2VramFootprint {
         )?;
 
         let m = max_step_tokens;
-        let marlin_c_tmp_bytes = marlin_c_tmp_elements(sms, m) * 4;
+        let marlin_c_tmp_bytes = marlin_c_tmp_elements(sms, m, 8) * 4;
         let marlin_locks_bytes = sms.max(1) as usize * 4 * 4;
         let marlin_scale_max_bytes = 4;
         let swa_rollback_bytes = mul(
@@ -631,9 +676,16 @@ pub struct Inkling2StepOutput {
 enum EmbedSource {
     Inline(Vec<u16>),
     DeviceRanges {
-        host_tensors: Arc<HostTensors>,
-        name: String,
+        sources: Vec<EmbedRange>,
+        zero_tail_bytes: u64,
     },
+}
+
+struct EmbedRange {
+    file: Arc<File>,
+    path: PathBuf,
+    offset: u64,
+    byte_length: usize,
 }
 
 impl EmbedSource {
@@ -662,15 +714,15 @@ impl EmbedSource {
                 dst.copy_from_slice(&data[start..start + HIDDEN_SIZE]);
                 Ok(())
             }
-            Self::DeviceRanges { host_tensors, name } => {
-                let (desc, sources) = host_tensors
-                    .device(name)
-                    .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
+            Self::DeviceRanges {
+                sources,
+                zero_tail_bytes,
+            } => {
                 let row_bytes = HIDDEN_SIZE * 2;
                 let mut row_buf = [0_u8; HIDDEN_SIZE * 2];
                 read_device_tensor_slice(
-                    desc,
-                    &sources,
+                    sources,
+                    *zero_tail_bytes,
                     (idx as u64) * (row_bytes as u64),
                     &mut row_buf,
                 )?;
@@ -1072,7 +1124,20 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     .to_owned(),
             ));
         }
+        if options.marlin_m32_moe && matches!(forced_moe_block_size, Some(8 | 16)) {
+            return Err(ExecutorError::Manifest(
+                "--inkling-moe-m32 conflicts with an M8/M16 --marlin-moe-fast-config".to_owned(),
+            ));
+        }
         let m16_capacity = options.marlin_m16_moe || forced_moe_block_size == Some(16);
+        let m32_capacity = options.marlin_m32_moe || forced_moe_block_size == Some(32);
+        let max_align_block = if m32_capacity {
+            32
+        } else if m16_capacity {
+            16
+        } else {
+            8
+        };
         for (requested, available, flag, requirement) in [
             (
                 options.greedy_argmax_fast,
@@ -1142,6 +1207,19 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 "--marlin-moe-fast and Wave 2 align16, NVFP4 and MXFP8 kernels",
             ),
             (
+                m32_capacity,
+                kernels.has_m32_moe()
+                    && (!options.moe_fused_swiglu || kernels.has_m32_moe_swiglu()),
+                "--inkling-moe-m32 or a forced M32 Marlin tile",
+                "--marlin-moe-fast and Wave 6 align32, NVFP4 and MXFP8 kernels for the enabled epilogues",
+            ),
+            (
+                options.mxfp8_s3_moe,
+                kernels.has_mxfp8_s3(options.moe_fused_swiglu),
+                "--inkling-mxfp8-s3",
+                "Wave 6 M8 N128 3-stage MXFP8 kernels for the enabled epilogues",
+            ),
+            (
                 options.moe_fused_swiglu,
                 kernels.has_moe_fused_swiglu(m16_capacity),
                 "--inkling-moe-fused-swiglu",
@@ -1150,9 +1228,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
             (
                 options.moe_fused_router,
                 (1..=options.max_step_tokens.min(FUSED_ROUTER_MAX_TOKENS)).all(|m| {
-                    let block =
-                        moe_block_size_for_m(forced_moe_block_size, options.marlin_m16_moe, m);
-                    kernels.has_function(fused_router_kernel(block))
+                    let block = moe_block_size_for_m(forced_moe_block_size, &options, m);
+                    block == 32 || kernels.has_function(fused_router_kernel(block))
                 }),
                 "--inkling-moe-fused-router",
                 "Wave 3 inkling_moe_cuda fused router kernels for the enabled tile sizes",
@@ -1168,6 +1245,20 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 return Err(ExecutorError::Manifest(format!(
                     "{flag} requires {requirement}"
                 )));
+            }
+        }
+        for block in [8, 16, 32] {
+            if (1..=options.max_step_tokens)
+                .any(|m| moe_block_size_for_m(forced_moe_block_size, &options, m) == block)
+            {
+                let capacity = kernels.max_align_tokens(block);
+                if options.max_step_tokens > capacity {
+                    return Err(ExecutorError::Manifest(format!(
+                        "{} MAX_TOKENS={capacity} cannot support max_step_tokens={}; rebuild inkling_moe_cuda",
+                        moe_align_kernel(block),
+                        options.max_step_tokens
+                    )));
+                }
             }
         }
         let grouped_attn = prefill_groups_enabled(&options, &kernels);
@@ -1222,12 +1313,15 @@ impl<'ctx> Inkling2Executor<'ctx> {
         if grouped_attn {
             extra_scratch += 2 * m * size_of::<i32>();
         }
-        if m16_capacity {
-            extra_scratch += (align_tokens_capacity(m, true) - max_tokens_padded_for(m)
-                + align_blocks_capacity(m, true)
-                - max_m_blocks_for(m))
-                * size_of::<i32>();
-        }
+        extra_scratch += (align_tokens_capacity(m, max_align_block) - max_tokens_padded_for(m)
+            + align_blocks_capacity(m, max_align_block)
+            - max_m_blocks_for(m))
+            * size_of::<i32>();
+        extra_scratch += (marlin_c_tmp_elements(sms, m, max_align_block)
+            - marlin_c_tmp_elements(sms, m, 8))
+            * size_of::<f32>();
+        let logits_elements = logits_f32_elements(&options, max_verify_len);
+        let saved_logits_bytes = (m * VOCAB_SIZE - logits_elements) * size_of::<f32>();
         if options.moe_fused_swiglu {
             extra_scratch += 2 * size_of::<f32>();
         }
@@ -1239,8 +1333,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
             * 2;
         footprint.swa_kv_bytes += extra_swa_kv;
         footprint.weights_bytes += extra_weights;
-        footprint.scratch_bytes += extra_scratch;
-        footprint.total_bytes += extra_swa_kv + extra_weights + extra_scratch;
+        footprint.scratch_bytes = footprint.scratch_bytes + extra_scratch - saved_logits_bytes;
+        footprint.total_bytes =
+            footprint.total_bytes + extra_swa_kv + extra_weights + extra_scratch
+                - saved_logits_bytes;
         let (free, total) = ctx.memory_info()?;
         if footprint.total_bytes.saturating_add(DEVICE_RESERVE_BYTES) > free {
             return Err(ExecutorError::DeviceMemory {
@@ -1284,7 +1380,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
             (None, None) => None,
         };
-        let scratch = allocate_scratch(ctx, &stream, &kernels, &options, m16_capacity)?;
+        let scratch = allocate_scratch(
+            ctx,
+            &stream,
+            &kernels,
+            &options,
+            max_align_block,
+            logits_elements,
+        )?;
         let weights = load_and_preprocess_weights(
             ctx,
             &stream,
@@ -1328,7 +1431,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             options.max_slots
         ];
 
-        Ok(Self {
+        let executor = Self {
             context: ctx,
             stream,
             blas,
@@ -1345,7 +1448,15 @@ impl<'ctx> Inkling2Executor<'ctx> {
             footprint,
             graphs: HashMap::new(),
             graph_order: VecDeque::new(),
-        })
+        };
+        if executor.options.serve_graph_buckets {
+            for m in SERVE_GRAPH_WARMUP_MS {
+                if m <= executor.options.max_step_tokens {
+                    executor.preplan_blas_for_step(m, m)?;
+                }
+            }
+        }
+        Ok(executor)
     }
 
     pub fn vram_footprint(&self) -> Inkling2VramFootprint {
@@ -1447,6 +1558,19 @@ impl<'ctx> Inkling2Executor<'ctx> {
         ranges: &[(usize, usize)],
         dst: &DeviceBuffer<'ctx, u16>,
     ) -> Result<usize, ExecutorError> {
+        let (rows, ready) = self.copy_dspark_taps_rows_async(ranges, dst)?;
+        if let Some(event) = ready {
+            event.synchronize()?;
+        }
+        Ok(rows)
+    }
+
+    /// Packs tap rows on the executor stream. A consumer on another stream must wait on the event.
+    pub fn copy_dspark_taps_rows_async(
+        &self,
+        ranges: &[(usize, usize)],
+        dst: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(usize, Option<Event<'ctx>>), ExecutorError> {
         let taps = self.scratch.dspark_taps_bf16.as_ref().ok_or_else(|| {
             ExecutorError::InvalidBatch("capture_dspark_taps is disabled".to_owned())
         })?;
@@ -1484,10 +1608,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
             )?;
             dst_row = dst_end;
         }
-        if dst_row > 0 {
-            self.stream.record_event()?.synchronize()?;
-        }
-        Ok(dst_row)
+        let ready = (dst_row > 0)
+            .then(|| self.stream.record_event())
+            .transpose()?;
+        Ok((dst_row, ready))
     }
 
     pub fn committed_position(&self, request: Inkling2Request) -> Result<i64, ExecutorError> {
@@ -2305,7 +2429,16 @@ impl<'ctx> Inkling2Executor<'ctx> {
             global_num_groups,
             global_group_offset,
         };
-        let m_graphable = if self.options.full_graph_buckets {
+        let evict_graphs = self.options.full_graph_buckets || self.options.serve_graph_buckets;
+        let m_graphable = if self.options.serve_graph_buckets {
+            total_tokens <= FULL_GRAPH_MAX_M
+                && emit_req_mask.is_none()
+                && !prefill_last_row
+                && (total_tokens == b
+                    || (verify
+                        && total_tokens.is_multiple_of(b)
+                        && validated.iter().all(|&(_, _, len)| len == total_tokens / b)))
+        } else if self.options.full_graph_buckets {
             total_tokens <= FULL_GRAPH_MAX_M
         } else {
             GRAPH_M_BUCKETS.contains(&total_tokens)
@@ -2315,19 +2448,18 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let use_graph = self.options.cuda_graph && m_graphable && !(prefill_last_row && b > 1);
         if use_graph {
             if let Some(exec) = self.graphs.get(&bucket_key) {
+                if evict_graphs {
+                    self.graph_order.retain(|key| *key != bucket_key);
+                    self.graph_order.push_back(bucket_key);
+                }
                 self.stream.launch_graph(exec)?;
             } else if self.can_capture_graph()? {
                 // Every prior step synchronized `self.stream` before returning, so evicting
                 // the oldest instantiated graph before `begin_capture` reclaims graph memory
                 // upfront and never peaks above `MAX_GRAPH_BUCKETS`.
-                if self.options.full_graph_buckets {
-                    while self.graphs.len() >= MAX_GRAPH_BUCKETS {
-                        if let Some(oldest) = self.graph_order.pop_front() {
-                            self.graphs.remove(&oldest);
-                        } else {
-                            break;
-                        }
-                    }
+                if evict_graphs && self.graphs.len() >= MAX_GRAPH_BUCKETS {
+                    let oldest = self.graph_order.pop_front().expect("graph cache order");
+                    self.graphs.remove(&oldest);
                 }
                 self.preplan_blas_for_step(total_tokens, logit_rows)?;
                 self.stream.begin_capture(CaptureMode::ThreadLocal)?;
@@ -2421,7 +2553,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
     }
 
     fn can_capture_graph(&self) -> Result<bool, ExecutorError> {
-        if !self.options.full_graph_buckets && self.graphs.len() >= MAX_GRAPH_BUCKETS {
+        if !(self.options.full_graph_buckets || self.options.serve_graph_buckets)
+            && self.graphs.len() >= MAX_GRAPH_BUCKETS
+        {
             return Ok(false);
         }
         let (free, _) = self.context.memory_info()?;
@@ -2540,16 +2674,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
         } else {
             "attn_residual_cuda"
         };
-        let moe_block_size = moe_block_size_for_m(
-            self.kernels.forced_moe_block_size(),
-            self.options.marlin_m16_moe,
-            m,
-        );
-        let align_kernel = if moe_block_size == 16 {
-            "marlin_moe_align16_e128_k8"
-        } else {
-            "marlin_moe_align8_e128_k8"
-        };
+        let moe_block_size =
+            moe_block_size_for_m(self.kernels.forced_moe_block_size(), &self.options, m);
+        let align_kernel = moe_align_kernel(moe_block_size);
         let fused_router = fused_router_kernel(moe_block_size);
 
         // 0. Embed RMSNorm (BF16 -> BF16 -> FP32 into `x_f32`).
@@ -3504,7 +3631,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 NUM_EXPERTS,
                 HIDDEN_SIZE,
             )?;
-            if self.options.moe_fused_router && m <= FUSED_ROUTER_MAX_TOKENS {
+            if self.options.moe_fused_router && moe_block_size < 32 && m <= FUSED_ROUTER_MAX_TOKENS
+            {
                 self.stream.launch(
                     self.kernels.function(fused_router),
                     self.kernels.config(fused_router, [1, 1, 1], 0),
@@ -4634,6 +4762,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     e128_select,
                     moe_block_size,
                     fuse_swiglu,
+                    self.options.mxfp8_s3_moe,
                 )?;
                 if is_w13 {
                     (
@@ -5178,8 +5307,8 @@ fn verify_and_read_range(
 }
 
 fn read_device_tensor_slice(
-    desc: &DeviceTensorDescriptor,
-    sources: &[DeviceRangeSource<'_>],
+    sources: &[EmbedRange],
+    zero_tail_bytes: u64,
     mut byte_offset: u64,
     dst: &mut [u8],
 ) -> Result<(), ExecutorError> {
@@ -5208,12 +5337,11 @@ fn read_device_tensor_slice(
     }
     if dst_pos < dst.len() {
         let remaining = dst.len() - dst_pos;
-        let zero_end = cursor + desc.zero_tail_bytes;
+        let zero_end = cursor + zero_tail_bytes;
         if byte_offset + (remaining as u64) > zero_end {
-            return Err(ExecutorError::InvalidPackage(format!(
-                "{}: out-of-bounds host slice read",
-                desc.name
-            )));
+            return Err(ExecutorError::InvalidPackage(
+                "model.llm.embed.weight: out-of-bounds host slice read".to_owned(),
+            ));
         }
         dst[dst_pos..].fill(0);
     }
@@ -5456,9 +5584,24 @@ impl<'a, 'ctx> TensorLoader<'a, 'ctx> {
                     )?;
                 }
             }
+            let sources = sources
+                .into_iter()
+                .map(|source| {
+                    let file = source.file.try_clone().map_err(|err| ExecutorError::Io {
+                        path: source.path.to_path_buf(),
+                        source: err,
+                    })?;
+                    Ok(EmbedRange {
+                        file: Arc::new(file),
+                        path: source.path.to_path_buf(),
+                        offset: source.offset,
+                        byte_length: source.byte_length,
+                    })
+                })
+                .collect::<Result<_, ExecutorError>>()?;
             return Ok(EmbedSource::DeviceRanges {
-                host_tensors: Arc::clone(host),
-                name: NAME.to_owned(),
+                sources,
+                zero_tail_bytes: desc.zero_tail_bytes,
             });
         }
         Err(ExecutorError::MissingTensor(NAME.to_owned()))
@@ -6405,7 +6548,8 @@ fn allocate_scratch<'ctx>(
     stream: &Stream<'ctx>,
     kernels: &Inkling2Kernels<'ctx>,
     options: &Inkling2ExecutorOptions,
-    m16_capacity: bool,
+    max_align_block: u32,
+    logits_elements: usize,
 ) -> Result<StepScratch<'ctx>, ExecutorError> {
     let m = options.max_step_tokens;
     let max_slots = options.max_slots;
@@ -6454,7 +6598,7 @@ fn allocate_scratch<'ctx>(
     Ok(StepScratch {
         cublas_workspace: ctx.allocate(CUBLAS_WORKSPACE_BYTES)?,
         marlin_locks,
-        marlin_c_tmp: ctx.allocate(marlin_c_tmp_elements(sms, m))?,
+        marlin_c_tmp: ctx.allocate(marlin_c_tmp_elements(sms, m, max_align_block))?,
         marlin_scale_max,
 
         const_zeros_f32,
@@ -6511,8 +6655,8 @@ fn allocate_scratch<'ctx>(
         router_logits_bf16: ctx.allocate(m * NUM_EXPERTS)?,
         topk_ids: ctx.allocate(m * TOP_K)?,
         topk_weights: ctx.allocate(m * TOP_K)?,
-        sorted_token_ids: ctx.allocate(align_tokens_capacity(m, m16_capacity))?,
-        expert_ids: ctx.allocate(align_blocks_capacity(m, m16_capacity))?,
+        sorted_token_ids: ctx.allocate(align_tokens_capacity(m, max_align_block))?,
+        expert_ids: ctx.allocate(align_blocks_capacity(m, max_align_block))?,
         total_tokens_post_pad: ctx.allocate(1)?,
         moe_gate_up_bf16: ctx.allocate(m * TOP_K * W13_OUT)?,
         moe_swiglu_caps_f32,
@@ -6524,7 +6668,7 @@ fn allocate_scratch<'ctx>(
 
         final_pre_norm_f32: ctx.allocate(m * HIDDEN_SIZE)?,
         final_normed_bf16: ctx.allocate(m * HIDDEN_SIZE)?,
-        logits_f32: ctx.allocate(m * VOCAB_SIZE)?,
+        logits_f32: ctx.allocate(logits_elements)?,
         topk_part_keys: ctx.allocate(m * TOPK_SPLITS * TOPK_CANDIDATES)?,
         topk_part_nan: ctx.allocate(m * TOPK_SPLITS)?,
         topk_out_logits: ctx.allocate(m * TOPK_CANDIDATES)?,
@@ -6853,7 +6997,7 @@ fn run_startup_cublaslt_autotune<'ctx>(
             &scratch.final_normed_bf16,
             &weights.unembed,
             &scratch.logits_f32,
-            m,
+            m.min((scratch.logits_f32.len() / VOCAB_SIZE) as u32),
             VOCAB_SIZE as u32,
             HIDDEN_SIZE as u32,
         )?;

@@ -2643,12 +2643,20 @@ fn prefill_chunk_up_to_256_works_and_rejects_above_limit_or_context() {
         }]),
         Err(ExecutorError::InvalidBatch(_))
     ));
-    // Options > 256 max_step_tokens rejected at load time.
+    // The stale 256-token aligner is rejected before allocating model buffers.
     let mut bad_opts = mock_options(&dir.0);
     bad_opts.max_step_tokens = 257;
+    mock::clear_calls();
+    assert!(matches!(
+        Inkling2Executor::load(&ctx, &pkg, &kdirs, bad_opts.clone()),
+        Err(ExecutorError::Manifest(msg))
+            if msg.contains("marlin_moe_align8_e128_k8 MAX_TOKENS=256")
+    ));
+    assert!(!mock::calls().contains(&Operation::MemoryAllocate));
+    bad_opts.max_step_tokens = 513;
     assert!(matches!(
         Inkling2Executor::load(&ctx, &pkg, &kdirs, bad_opts),
-        Err(ExecutorError::InvalidPackage(_))
+        Err(ExecutorError::InvalidPackage(msg)) if msg.contains("1..=512")
     ));
 }
 
@@ -3220,6 +3228,33 @@ fn embed_host_row_reads_exact_bf16_and_rejects_invalid_token_id() {
         exec.embed_host_row(0, &mut short),
         Err(ExecutorError::InvalidBatch(_))
     ));
+}
+
+#[test]
+fn cached_embed_row_spans_checkpoint_ranges_and_zero_tail() {
+    let dir = TempDir::new("embed-ranges");
+    let path = dir.0.join("embed");
+    std::fs::write(&path, [0x99, 0x34, 0x99, 0x12, 0x78, 0x56, 0x99]).unwrap();
+    let file = Arc::new(File::open(&path).unwrap());
+    let sources = [(1, 1), (3, 3)]
+        .into_iter()
+        .map(|(offset, byte_length)| EmbedRange {
+            file: Arc::clone(&file),
+            path: path.clone(),
+            offset,
+            byte_length,
+        })
+        .collect();
+    let source = EmbedSource::DeviceRanges {
+        sources,
+        zero_tail_bytes: (VOCAB_SIZE * HIDDEN_SIZE * 2 - 4) as u64,
+    };
+    let mut row = [u16::MAX; HIDDEN_SIZE];
+    source.read_row(0, &mut row).unwrap();
+    assert_eq!(row[..2], [0x1234, 0x5678]);
+    assert!(row[2..].iter().all(|&word| word == 0));
+    source.read_row(VOCAB_SIZE as i32 - 1, &mut row).unwrap();
+    assert_eq!(row, [0; HIDDEN_SIZE]);
 }
 
 #[test]
@@ -4716,9 +4751,11 @@ fn wave2_packs_preserve_default_marlin_selection_and_opt_in_to_e128() {
         (256, 2304, 1152, 1),
     ] {
         let a = baseline
-            .select_mxfp8(m, n, k, top_k, false, 8, false)
+            .select_mxfp8(m, n, k, top_k, false, 8, false, false)
             .unwrap();
-        let b = wave2.select_mxfp8(m, n, k, top_k, false, 8, false).unwrap();
+        let b = wave2
+            .select_mxfp8(m, n, k, top_k, false, 8, false, false)
+            .unwrap();
         assert_eq!(
             (&a.spec.name, a.grid, a.shared_memory),
             (&b.spec.name, b.grid, b.shared_memory)
@@ -4735,7 +4772,7 @@ fn wave2_packs_preserve_default_marlin_selection_and_opt_in_to_e128() {
         );
         for block in [8, 16] {
             let selected = wave2
-                .select_mxfp8(m, n, k, top_k, true, block, false)
+                .select_mxfp8(m, n, k, top_k, true, block, false, false)
                 .unwrap();
             assert_eq!(
                 selected.spec.name,
@@ -5011,7 +5048,7 @@ fn inkling2_wave3_selects_fused_and_unfused_w13_tiles() {
                 for fused in [false, true] {
                     for selected in [
                         wave3.select_nvfp4(m, 2304, 2304, 8, false, e128, block, fused),
-                        wave3.select_mxfp8(m, 2304, 2304, 8, e128, block, fused),
+                        wave3.select_mxfp8(m, 2304, 2304, 8, e128, block, fused, false),
                     ] {
                         let selected = selected.unwrap();
                         assert_eq!(selected.spec.name.ends_with("_swiglu"), fused);
@@ -5025,13 +5062,15 @@ fn inkling2_wave3_selects_fused_and_unfused_w13_tiles() {
             // Default `e128_select = false, moe_block_size = 8` preserves Wave-3 4-stage MXFP8
             // selection so greedy MTP ties stay bit-identical; `e128_select = true` selects `s3`.
             let default_sel = wave3
-                .select_mxfp8(m, 2304, 2304, 8, false, 8, true)
+                .select_mxfp8(m, 2304, 2304, 8, false, 8, true, false)
                 .unwrap();
             assert_eq!(
                 default_sel.spec.name,
                 "marlin_mxfp8_m8_k64_n128_t128_swiglu"
             );
-            let e128_sel = wave3.select_mxfp8(m, 2304, 2304, 8, true, 8, true).unwrap();
+            let e128_sel = wave3
+                .select_mxfp8(m, 2304, 2304, 8, true, 8, true, false)
+                .unwrap();
             assert_eq!(
                 e128_sel.spec.name,
                 "marlin_mxfp8_m8_k64_n256_t128_s3_swiglu"
@@ -5052,7 +5091,7 @@ fn inkling2_wave3_selects_fused_and_unfused_w13_tiles() {
     let partial_kernels = Inkling2Kernels::load(&ctx, &dirs).unwrap();
     assert_eq!(
         partial_kernels
-            .select_mxfp8(1, 2304, 2304, 8, true, 8, false)
+            .select_mxfp8(1, 2304, 2304, 8, true, 8, false, false)
             .unwrap()
             .spec
             .name,
@@ -5060,7 +5099,7 @@ fn inkling2_wave3_selects_fused_and_unfused_w13_tiles() {
     );
     assert_eq!(
         partial_kernels
-            .select_mxfp8(1, 128, 2304, 8, true, 8, false)
+            .select_mxfp8(1, 128, 2304, 8, true, 8, false, false)
             .unwrap()
             .spec
             .name,
@@ -6129,7 +6168,7 @@ fn inkling2_wave4_message_gate_uses_tensor_cores_through_m32() {
     }
 }
 
-fn export_mock_wave5_pack(dir: &Path, module: &str) {
+pub(crate) fn export_mock_kernel_pack(dir: &Path, module: &str) {
     let export = std::process::Command::new("python3")
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
         .args([
@@ -6155,7 +6194,7 @@ digests = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.glob
 }
 
 #[test]
-fn inkling2_executor_loads_38_and_47_entry_ops_packs() {
+fn inkling2_executor_loads_38_47_and_49_entry_ops_packs() {
     let ctx = mock_context();
     let dir = TempDir::new("ik21-ops");
     let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
@@ -6181,11 +6220,28 @@ fn inkling2_executor_loads_38_and_47_entry_ops_packs() {
     };
     assert!(!load(38).kernels.has_fast_ops_v2());
 
-    export_mock_wave5_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
-    assert!(load(47).kernels.has_fast_ops_v2());
+    export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    let wave6 = load(49);
+    assert!(wave6.kernels.has_fast_ops_v2());
+    assert!(
+        wave6
+            .kernels
+            .has_function("dspark_markov_head_argmax_split_cuda")
+    );
+    assert!(wave6.kernels.has_function("dspark_gather_taps_cuda"));
+    drop(wave6);
 
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    entries.retain(|spec| {
+        !matches!(
+            spec["name"].as_str(),
+            Some("dspark_markov_head_argmax_split_cuda" | "dspark_gather_taps_cuda")
+        )
+    });
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    assert!(load(47).kernels.has_fast_ops_v2());
     let entries = manifest["kernels"].as_array_mut().unwrap();
     let entry = entries
         .iter_mut()
@@ -6235,8 +6291,8 @@ fn wave5_forward_launches_reuse_wave4_memory_and_preplan_before_capture() {
     let ctx = mock_context();
     let dir = TempDir::new("wave5-forward");
     let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
-    export_mock_wave5_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
-    export_mock_wave5_pack(&dirs.inkling_attn_cuda, "inkling_attn_cuda");
+    export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    export_mock_kernel_pack(&dirs.inkling_attn_cuda, "inkling_attn_cuda");
     let bytes = build_synthetic_inkling2_package(&dir.0);
     let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
     let base = Inkling2ExecutorOptions {
@@ -6628,8 +6684,8 @@ fn wave5_rejects_missing_prerequisites_and_optional_kernels_before_allocating() 
     let ctx = mock_context();
     let dir = TempDir::new("wave5-invalid");
     let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
-    export_mock_wave5_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
-    export_mock_wave5_pack(&dirs.inkling_attn_cuda, "inkling_attn_cuda");
+    export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    export_mock_kernel_pack(&dirs.inkling_attn_cuda, "inkling_attn_cuda");
     let bytes = build_synthetic_inkling2_package(&dir.0);
     let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
     let base = mock_options(&dir.0);
@@ -6748,4 +6804,272 @@ fn wave5_rejects_missing_prerequisites_and_optional_kernels_before_allocating() 
         expect(options, flag);
         std::fs::write(&path, original).unwrap();
     }
+}
+
+#[test]
+fn wave6_moe_packs_preserve_wave5_vram_and_dispatch_m32_and_m8_s3() {
+    use crate::executor::marlin_fast::{M32_KERNEL_NAMES, write_mock_m32_pack};
+
+    let ctx = mock_context();
+    let dir = TempDir::new("wave6-moe");
+    let mut dirs = write_mock_kernel_packs_with_dspark(&dir.0);
+    // The DSpark fixture omits the optional fast NVFP4 pack.
+    let fast_dir = dir.0.join("marlin_moe_fast");
+    dirs.marlin_moe_fast = Some(fast_dir.clone());
+    append_wave3_moe(&dirs);
+    export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    export_mock_kernel_pack(&dirs.inkling_attn_cuda, "inkling_attn_cuda");
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+
+    let base = mock_options(&dir.0);
+    assert!(!base.marlin_m32_moe && !base.mxfp8_s3_moe && !base.serve_graph_buckets);
+    let wave5 = Inkling2ExecutorOptions {
+        max_step_tokens: 256,
+        max_context: 1024,
+        marlin_m16_moe: true,
+        moe_fused_swiglu: true,
+        fused_projections: true,
+        fast_ops: true,
+        fast_ops_v2: true,
+        batched_message_gate: true,
+        prefill_bm20_attn: true,
+        verify_bm5_attn: true,
+        greedy_argmax_fast: true,
+        prefill_last_row_logits: true,
+        ..base.clone()
+    };
+    let footprint = |options| {
+        let before = mock::allocated_bytes();
+        let executor = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+        (executor.vram_footprint(), mock::allocated_bytes() - before)
+    };
+    let before_default = footprint(base.clone());
+    let before_wave5 = footprint(wave5.clone());
+    assert!(matches!(
+        Inkling2Executor::load(&ctx, &pkg, &dirs, Inkling2ExecutorOptions {
+            marlin_m32_moe: true, ..wave5.clone()
+        }),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--inkling-moe-m32")
+    ));
+    assert!(matches!(
+        Inkling2Executor::load(&ctx, &pkg, &dirs, Inkling2ExecutorOptions {
+            mxfp8_s3_moe: true, ..wave5.clone()
+        }),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--inkling-mxfp8-s3")
+    ));
+
+    export_mock_kernel_pack(&dirs.inkling_moe_cuda, "inkling_moe_cuda");
+    write_mock_m32_pack(&fast_dir);
+    for (path, count) in [(&dirs.inkling_moe_cuda, 25), (&fast_dir, 15)] {
+        let manifest = std::fs::read_to_string(path.join("manifest.json")).unwrap();
+        assert_eq!(
+            crate::executor::KernelManifest::parse_any(&manifest)
+                .unwrap()
+                .kernels
+                .len(),
+            count
+        );
+    }
+    assert_eq!(footprint(base), before_default);
+    assert_eq!(footprint(wave5.clone()), before_wave5);
+
+    let mut wide = Inkling2ExecutorOptions {
+        max_step_tokens: 512,
+        marlin_m32_moe: true,
+        mxfp8_s3_moe: true,
+        prefill_last_row_logits: false,
+        ..wave5
+    };
+    let manifest_path = dirs.inkling_moe_cuda.join("manifest.json");
+    let fresh = std::fs::read_to_string(&manifest_path).unwrap();
+    let mut stale: serde_json::Value = serde_json::from_str(&fresh).unwrap();
+    stale["kernels"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|spec| spec["name"] == "marlin_moe_align16_e128_k8")
+        .unwrap()["constexprs"]["MAX_TOKENS"] = 256.into();
+    std::fs::write(&manifest_path, stale.to_string()).unwrap();
+    mock::clear_calls();
+    assert!(matches!(
+        Inkling2Executor::load(&ctx, &pkg, &dirs, wide.clone()),
+        Err(ExecutorError::Manifest(msg))
+            if msg.contains("marlin_moe_align16_e128_k8 MAX_TOKENS=256")
+    ));
+    assert!(!mock::calls().contains(&Operation::MemoryAllocate));
+    std::fs::write(&manifest_path, fresh).unwrap();
+
+    let full = footprint(wide.clone());
+    wide.prefill_last_row_logits = true;
+    let before = mock::allocated_bytes();
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, wide.clone()).unwrap();
+    let saved = (512 * VOCAB_SIZE - logits_f32_elements(&wide, exec.max_verify_len)) * 4;
+    assert!(saved > 0);
+    assert_eq!(
+        full.0.total_bytes - exec.vram_footprint().total_bytes,
+        saved
+    );
+    assert_eq!(full.1 - (mock::allocated_bytes() - before), saved);
+    assert_eq!(
+        exec.scratch.marlin_c_tmp.len(),
+        exec.kernels.sms() as usize * 4 * 32 * 256
+    );
+    assert_eq!(exec.kernels.max_align_tokens(32), 512);
+    assert_eq!(moe_block_size_for_m(None, &wide, 31), 8);
+    assert_eq!(moe_block_size_for_m(None, &wide, 383), 16);
+    assert_eq!(moe_block_size_for_m(None, &wide, 384), 32);
+
+    let request = exec.admit().unwrap();
+    mock::clear_launches();
+    exec.step_prefill(&[Inkling2StepRequest {
+        request,
+        token_ids: vec![7; 512],
+    }])
+    .unwrap();
+    let launches = mock::launches();
+    let count = |name: &str| launches.iter().filter(|l| l.name == name).count();
+    assert_eq!(count("marlin_moe_align32_e128_k8"), NUM_VISITS);
+    assert_eq!(count(M32_KERNEL_NAMES[1]), NUM_VISITS - 4);
+    assert_eq!(count("marlin_mxfp8_m32_k64_n128_t128_s3_swiglu"), 4);
+    assert_eq!(count("marlin_mxfp8_m32_k64_n128_t128_s3"), 4);
+    assert!(
+        launches
+            .iter()
+            .filter(|l| l.name == "marlin_moe_align32_e128_k8")
+            .all(|l| l.arguments[4] == 512
+                && l.arguments[5] == exec.scratch.sorted_token_ids.len() as u64)
+    );
+
+    mock::clear_launches();
+    exec.step_greedy(&[Inkling2StepRequest {
+        request,
+        token_ids: vec![8],
+    }])
+    .unwrap();
+    for suffix in ["", "_swiglu"] {
+        let name = format!("marlin_mxfp8_m8_k64_n128_t128_s3{suffix}");
+        let matches: Vec<_> = mock::launches()
+            .into_iter()
+            .filter(|l| l.name == name)
+            .collect();
+        assert_eq!(matches.len(), 4);
+        assert!(
+            matches
+                .iter()
+                .all(|l| l.shared_memory_bytes == mxfp8_cache_size(64, 128, 3, 8))
+        );
+    }
+    drop(exec);
+    dirs.marlin_moe_fast_config = Some(M32_KERNEL_NAMES[0].to_owned());
+    let forced = Inkling2Executor::load(
+        &ctx,
+        &pkg,
+        &dirs,
+        Inkling2ExecutorOptions {
+            moe_fused_swiglu: false,
+            marlin_m32_moe: false,
+            ..wide
+        },
+    )
+    .unwrap();
+    assert_eq!(forced.kernels.forced_moe_block_size(), Some(32));
+}
+
+#[test]
+fn serving_graphs_warm_uniform_verify_skip_prefill_and_keep_hot_buckets() {
+    use crate::cuda::cublaslt::mock::Call;
+
+    let ctx = mock_context();
+    let dir = TempDir::new("serve-graphs");
+    let dirs = write_mock_kernel_packs(&dir.0, false);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let plain = Inkling2ExecutorOptions {
+        max_slots: 16,
+        max_context: 512,
+        cuda_graph: true,
+        ..mock_options(&dir.0)
+    };
+    let baseline = Inkling2Executor::load(&ctx, &pkg, &dirs, plain.clone()).unwrap();
+    let before = mock::allocated_bytes();
+    let mut executor = Inkling2Executor::load(
+        &ctx,
+        &pkg,
+        &dirs,
+        Inkling2ExecutorOptions {
+            serve_graph_buckets: true,
+            ..plain
+        },
+    )
+    .unwrap();
+    assert_eq!(executor.vram_footprint(), baseline.vram_footprint());
+    assert_eq!(mock::allocated_bytes() - before, before);
+    drop(baseline);
+
+    let slots: Vec<_> = (0..16).map(|_| executor.admit().unwrap()).collect();
+    let requests = |batch: usize, width: usize| -> Vec<_> {
+        slots[..batch]
+            .iter()
+            .map(|&request| Inkling2StepRequest {
+                request,
+                token_ids: vec![1; width],
+            })
+            .collect()
+    };
+    let verify = |executor: &mut Inkling2Executor<'_>, reqs: &[Inkling2StepRequest]| {
+        executor.step_verify(reqs).unwrap();
+        let commits: Vec<_> = reqs.iter().map(|r| (r.request, 0)).collect();
+        executor.commit(&commits).unwrap();
+    };
+    for width in [1, 4] {
+        mock::clear_calls();
+        executor.step_prefill(&requests(4, width)).unwrap();
+        assert!(!mock::calls().contains(&Operation::StreamBeginCapture));
+    }
+    let mut ragged = requests(4, 4);
+    ragged[0].token_ids.pop();
+    ragged[1].token_ids.push(1);
+    mock::clear_calls();
+    verify(&mut executor, &ragged);
+    assert_eq!(executor.graph_bucket_count(), 0);
+    let decode = requests(4, 1);
+    executor.step(&decode).unwrap();
+    let hot = *executor.graph_order.back().unwrap();
+    for batch in [4, 8, 14] {
+        mock::clear_calls();
+        blas_mock::clear_calls();
+        verify(&mut executor, &requests(batch, 4));
+        assert!(mock::calls().contains(&Operation::StreamBeginCapture));
+        assert_eq!(blas_mock::heuristics_during_capture(), 0);
+        assert!(
+            !blas_mock::calls()
+                .iter()
+                .any(|call| matches!(call, Call::Heuristic { .. }))
+        );
+    }
+
+    executor.step(&decode).unwrap();
+    assert_eq!(executor.graph_order.back(), Some(&hot));
+    for batch in 1..=16 {
+        for width in 1..=4 {
+            if executor.graph_bucket_count() == MAX_GRAPH_BUCKETS {
+                break;
+            }
+            verify(&mut executor, &requests(batch, width));
+        }
+    }
+    assert_eq!(executor.graph_bucket_count(), MAX_GRAPH_BUCKETS);
+    assert_eq!(executor.graph_order.front(), Some(&hot));
+
+    // Refresh decode just before the next insertion so its old neighbor is evicted.
+    mock::clear_calls();
+    executor.step(&decode).unwrap();
+    assert!(!mock::calls().contains(&Operation::StreamBeginCapture));
+    assert_eq!(executor.graph_order.back(), Some(&hot));
+    let cold = *executor.graph_order.front().unwrap();
+    verify(&mut executor, &requests(7, 7));
+    assert_eq!(executor.graph_bucket_count(), MAX_GRAPH_BUCKETS);
+    assert!(executor.graphs.contains_key(&hot));
+    assert!(!executor.graphs.contains_key(&cold));
 }
