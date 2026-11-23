@@ -199,6 +199,8 @@ inline uint32_t __float_as_uint(float v) {
   return u;
 }
 
+inline float __fmaf_rn(float a, float b, float c) { return std::fma(a, b, c); }
+
 inline float __uint_as_float(uint32_t u) {
   float v = 0.0f;
   std::memcpy(&v, &u, sizeof(v));
@@ -711,6 +713,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                               stats["spill_loads_bytes"]), (0, 0, 0), kernel["name"])
         self.assertLessEqual(manifest["ptxas"]["message_gate_up_apply_tc_cuda"]["smem_bytes"],
                              16 * 1024)
+        self.assertLessEqual(manifest["ptxas"]["dspark_markov_head_argmax_split_cuda"]["registers"], 64)
 
     def test_ik7_launch_contracts(self) -> None:
         expected_grids = {
@@ -1144,12 +1147,22 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
     def test_ik26_markov_head_invalid_shapes_write_sentinels_below_b_only(self) -> None:
         test_inkling_ops_cuda.check_ik26_markov_invalid(HostParity(self._lib))
 
+    def test_ik26_markov_head_signed_cancellation(self) -> None:
+        test_inkling_ops_cuda.check_ik26_markov_cancellation(HostParity(self._lib))
+
     def test_ik26_gather_taps_parity(self) -> None:
         io = HostParity(self._lib)
         for case in test_inkling_ops_cuda.TAPS_IK26["cases"]:
             with self.subTest(case=case):
                 self.assertCountEqual(test_inkling_ops_cuda.check_ik26_gather_taps(io, case),
                                       test_inkling_ops_cuda.TAPS_IK26["kernels"])
+
+    def test_ik26_gather_taps_rejects_noop_launcher_in_every_case(self) -> None:
+        io = HostParity(self._lib)
+        with patch.object(io, "launch"):
+            for case in test_inkling_ops_cuda.TAPS_IK26["cases"]:
+                with self.subTest(case=case), self.assertRaises(AssertionError):
+                    test_inkling_ops_cuda.check_ik26_gather_taps(io, case)
 
     def test_ik17_gate_mma_lanes_and_aliases(self) -> None:
         io = HostParity(self._lib)

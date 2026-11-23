@@ -643,6 +643,10 @@ constexpr int MARKOV_TILE_B = 4;
 
 // One CTA reads its vocab rows of fold_weight_aug once for up to TB batch rows. Each lane keeps
 // its 8 latent columns per batch row in registers, and lane tb finishes batch row b0 + tb.
+// Each lane starts at +0 and uses FP32 FMA for k = lane * 8 through lane * 8 + 7.
+// The warp adds the FP32 lane sums by XOR at offsets 16, 8, 4, 2, 1, then uses FP32 FMA
+// to add fold[256] * latent[256]. Round the dot to BF16, add base in FP32, round to BF16,
+// and apply softcap with a final BF16 rounding. All rounding is nearest, ties to even.
 template <int TB>
 __device__ __forceinline__ void markov_head_tile(
     const uint16_t* base, const uint16_t* latent, const uint16_t* fold, ArgmaxPartial& p,
@@ -684,7 +688,7 @@ __device__ __forceinline__ void markov_head_tile(
     for (int k = 0; k < 8; ++k) {
       const float w = bf16_bits_to_f32((pairs[k / 2] >> (16 * (k % 2))) & 0xffffu);
 #pragma unroll
-      for (int tb = 0; tb < TB; ++tb) acc[tb] += w * lat[tb][k];
+      for (int tb = 0; tb < TB; ++tb) acc[tb] = __fmaf_rn(w, lat[tb][k], acc[tb]);
     }
 #pragma unroll
     for (int offset = 16; offset; offset >>= 1) {
@@ -697,7 +701,7 @@ __device__ __forceinline__ void markov_head_tile(
       for (int tb = 1; tb < TB; ++tb) {
         if (lane == unsigned(tb)) dot = acc[tb];
       }
-      dot += bf16_bits_to_f32(fold_row[MARKOV_RANK]) * bias_scale;
+      dot = __fmaf_rn(bf16_bits_to_f32(fold_row[MARKOV_RANK]), bias_scale, dot);
       bool is_nan;
       const uint64_t candidate = biased_softcap_candidate(
           bf16_bits_to_f32(base[row * stride + v]), bf16_bits_to_f32(f32_to_bf16_bits_rn(dot)),
@@ -734,7 +738,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) lm_argmax_softcap_bf16_mer
 }
 
 // Fused MarkovHead: latent_aug @ fold_weight_aug^T + base -> softcap -> Split-V argmax partials,
-// with no [B, V] bias buffer. Columns 0..256 are the latent, column 256 the bias multiplier.
+// with no [B, V] bias buffer. Columns 0..255 are the latent, column 256 the bias multiplier.
 // Feeds lm_argmax_softcap_bf16_merge_cuda like dspark_add_bias_softcap_argmax_bf16_split_cuda.
 // Grid: (splits, cdiv(B, 4), 1), Block: (256, 1, 1), Static smem: 384 B.
 extern "C" __global__ void __launch_bounds__(THREADS) dspark_markov_head_argmax_split_cuda(
