@@ -8506,6 +8506,23 @@ fn wave10_rejects_missing_prerequisites_and_each_missing_kernel_before_allocatio
         }
     }
 
+    let path = dirs.inkling_ops_cuda.join("manifest.json");
+    let complete = without_pack_entries(&path, &["unpack_qrsg_bf16_cuda"]);
+    for (packed_qkv_prep, fast_sconv_v3, flag) in [
+        (true, false, "--inkling-packed-qkv-prep"),
+        (false, true, "--inkling-fast-sconv-v3"),
+    ] {
+        reject(
+            Inkling2ExecutorOptions {
+                packed_qkv_prep,
+                fast_sconv_v3,
+                ..base.clone()
+            },
+            &format!("{flag} requires active --inkling-fused-proj"),
+        );
+    }
+    std::fs::write(&path, complete).unwrap();
+
     let path = dirs.inkling_moe_cuda.join("manifest.json");
     without_pack_entries(&path, &[FUSED_ROUTER_M8_M64, FUSED_ROUTER_M16_M64]);
     let standalone = Inkling2ExecutorOptions {
@@ -8619,11 +8636,72 @@ fn wave10_dispatch_preserves_wave9_defaults_and_reuses_scratch_in_eager_and_grap
     drop(legacy);
     assert_eq!(mock::resident_bytes(), 0);
 
-    let (mut exec, allocated) = load(wave10);
+    let global_tuned_rows = || {
+        blas_mock::startup_autotune_shapes()
+            .into_iter()
+            .filter_map(|(m, n, k, f32_output)| {
+                (n == GLOBAL_KV_PACKED_DIM as u64 && k == HIDDEN_SIZE as u64 && !f32_output)
+                    .then_some(m)
+            })
+            .collect::<Vec<_>>()
+    };
+    blas_mock::clear_calls();
+    let (startup, _) = load(Inkling2ExecutorOptions {
+        cublaslt_autotune_startup: true,
+        ..wave10.clone()
+    });
+    assert_eq!(
+        global_tuned_rows(),
+        [1, 2, 4, 6, 8, 16, 32, 56, 64, 80, 256, 1024]
+    );
+    drop(startup);
+
+    blas_mock::clear_calls();
+    let first_layout = blas_mock::layouts().len();
+    let (mut exec, allocated) = load(Inkling2ExecutorOptions {
+        autotune_cublaslt: true,
+        ..wave10
+    });
     assert_eq!(allocated, legacy_allocated);
     assert_eq!(mock::resident_bytes(), footprint.total_bytes);
+    assert_eq!(global_tuned_rows(), [1, 4, 8, 16, 32, 56, 1024]);
+    let global_tuned_layouts: HashMap<_, _> = blas_mock::calls()
+        .into_iter()
+        .filter(|call| matches!(call, blas_mock::Call::LayoutCreate { .. }))
+        .zip(blas_mock::layouts().into_iter().skip(first_layout))
+        .filter_map(|(call, layout)| match call {
+            blas_mock::Call::LayoutCreate { rows, cols, .. }
+                if rows == GLOBAL_KV_PACKED_DIM as u64 =>
+            {
+                Some((cols as usize, layout))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(global_tuned_layouts.len(), 7);
+    let scratch = &exec.scratch;
+    let global_packed = [
+        scratch.moe_partial_bf16.address(),
+        scratch.moe_act_bf16.address(),
+    ];
+    let global_dynamic = [scratch.k_dyn_bf16.address(), scratch.v_dyn_bf16.address()];
+    let global_projections: Vec<_> = LAYER_SCHEDULE
+        .iter()
+        .filter_map(|&idx| match &exec.weights.layers[idx].kv {
+            LayerKvWeights::GlobalFused { wk, wv } => Some([wk, wv]),
+            _ => None,
+        })
+        .flat_map(|pair| pair.into_iter().zip(global_packed))
+        .map(|(w, packed)| (w.address(), packed))
+        .collect();
+    assert_eq!(global_projections.len(), 2 * NUM_GLOBAL_VISITS);
     let requests: Vec<_> = (0..8).map(|_| exec.admit().unwrap()).collect();
     exec.options.full_graph_buckets = true;
+    let k = HIDDEN_SIZE as u32;
+    assert!(!exec.blas.has_plan(9, GLOBAL_KV_PACKED_DIM as u32, k));
+    exec.preplan_blas_for_step(9, 1).unwrap();
+    assert!(exec.blas.has_plan(9, GLOBAL_KV_PACKED_DIM as u32, k));
+    assert!(!exec.blas.has_plan(9, DYNAMIC_SCONV_DIM as u32, k));
     let trace = |launches: Vec<mock::LaunchRecord>| {
         launches
             .into_iter()
@@ -8637,6 +8715,7 @@ fn wave10_dispatch_preserves_wave9_defaults_and_reuses_scratch_in_eager_and_grap
                             | FUSED_ROUTER_M16_M64
                             | PACKED_QKV_PREP
                             | "inkling_qkv_prep_cuda"
+                            | "unpack_kv_bf16_cuda"
                             | "sconv4_advance_state_cuda"
                     )
             })
@@ -8681,35 +8760,27 @@ fn wave10_dispatch_preserves_wave9_defaults_and_reuses_scratch_in_eager_and_grap
         let launches = mock::launches();
         let all = |name| launches.iter().filter(move |l| l.name == name);
         assert_eq!(all("unpack_qrsg_bf16_cuda").count(), 0);
-        assert_eq!(all("unpack_kv_bf16_cuda").count(), 0);
-        let dynamic_gemms: Vec<_> = blas_mock::calls()
+        assert_eq!(
+            all("unpack_kv_bf16_cuda").count(),
+            if m == 1 { 0 } else { 2 * NUM_GLOBAL_VISITS },
+            "M={m} Global K/V unpack count"
+        );
+        let global_gemms: Vec<_> = blas_mock::calls()
             .iter()
             .filter_map(|call| match call {
-                blas_mock::Call::Matmul { a, d, .. }
-                    if [
-                        exec.scratch.k_dyn_bf16.address(),
-                        exec.scratch.v_dyn_bf16.address(),
-                    ]
-                    .contains(d) =>
+                blas_mock::Call::Matmul { a, d, d_layout, .. }
+                    if global_projections.iter().any(|(weight, _)| weight == a)
+                        || global_dynamic.contains(d) =>
                 {
-                    Some(*a)
+                    if let Some(layout) = global_tuned_layouts.get(&m) {
+                        assert_eq!(d_layout, layout, "M={m} Global GEMM skipped its tuned plan");
+                    }
+                    Some((*a, *d))
                 }
                 _ => None,
             })
             .collect();
-        let dynamic_weights: Vec<_> = LAYER_SCHEDULE
-            .iter()
-            .filter_map(|&idx| match &exec.weights.layers[idx].kv {
-                LayerKvWeights::GlobalFused { wk, wv } => Some([wk, wv]),
-                _ => None,
-            })
-            .flatten()
-            .map(|w| w.address() + (2 * KV_DIM * HIDDEN_SIZE) as u64)
-            .collect();
-        assert_eq!(
-            dynamic_gemms,
-            if m == 1 { Vec::new() } else { dynamic_weights }
-        );
+        assert_eq!(global_gemms, global_projections, "M={m}");
 
         let check = |name, count, grid, threads, nargs| {
             let actual: Vec<_> = all(name).collect();
@@ -8869,12 +8940,14 @@ fn wave10_dispatch_preserves_wave9_defaults_and_reuses_scratch_in_eager_and_grap
             check(KV_SCONV_STRIDED_PAR, NUM_SWA_VISITS, [mu, 2, 1], 256, 13);
             check(KV_SCONV_ADVANCE_STRIDED, NUM_SWA_VISITS, [bu, 32, 1], 64, 9);
             check(SCONV_EPILOGUE_PAR_VEC4, 2 * NUM_VISITS, [mu, 3, 1], 256, 11);
-            assert_eq!(
-                all("sconv4_advance_state_cuda")
-                    .filter(|l| l.grid == [bu, 36, 1])
-                    .count(),
-                2 * NUM_VISITS
-            );
+            let advances: Vec<_> = all("sconv4_advance_state_cuda")
+                .filter(|l| l.arguments.last() == Some(&(HIDDEN_SIZE as u64)))
+                .collect();
+            assert_eq!(advances.len(), 2 * NUM_VISITS);
+            for l in advances {
+                assert_eq!(l.grid, [bu, 9, 1]);
+                assert_eq!(l.block, [256, 1, 1]);
+            }
             KV_SCONV_STRIDED_PAR
         } else {
             check(KV_SCONV_STRIDED_VEC8, NUM_SWA_VISITS, [bu, 128, 1], 32, 17);
@@ -8885,11 +8958,7 @@ fn wave10_dispatch_preserves_wave9_defaults_and_reuses_scratch_in_eager_and_grap
         let mut fused_visits = 0;
         for l in all(kv_kernel) {
             let fused = l.arguments[0] == packed_kv;
-            let stride = if fused && m > 1 {
-                KV_PACKED_DIM
-            } else {
-                KV_DIM
-            };
+            let stride = if fused { KV_PACKED_DIM } else { KV_DIM };
             assert_eq!(l.arguments.last(), Some(&(stride as u64)));
             if fused {
                 fused_visits += 1;

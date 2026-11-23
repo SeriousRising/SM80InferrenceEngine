@@ -1374,6 +1374,18 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 "active --inkling-fused-proj",
             ),
             (
+                options.packed_qkv_prep,
+                fused_projections_active,
+                "--inkling-packed-qkv-prep",
+                "active --inkling-fused-proj with the fused projection kernels in inkling_ops_cuda",
+            ),
+            (
+                options.fast_sconv_v3,
+                fused_projections_active,
+                "--inkling-fast-sconv-v3",
+                "active --inkling-fused-proj with the fused projection kernels in inkling_ops_cuda",
+            ),
+            (
                 options.prefill_bm80_attn,
                 kernels.has_prefill_bm20_attn() && kernels.has_function(GLOBAL_BM80),
                 "--inkling-prefill-bm80",
@@ -2843,7 +2855,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 (KV_PACKED_DIM as u32, HIDDEN_SIZE as u32),
                 (KV_DIM as u32, HIDDEN_SIZE as u32),
                 (
-                    if self.options.fast_ops && !(self.options.fast_sconv_v3 && m > 1) {
+                    if self.options.fast_ops {
                         GLOBAL_KV_PACKED_DIM
                     } else {
                         DYNAMIC_SCONV_DIM
@@ -3359,7 +3371,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                             self.scratch.moe_partial_bf16.as_arg_at(0)?,
                             self.scratch.moe_partial_bf16.as_arg_at(KV_DIM)?,
                             None,
-                            if m == 1 { KV_DIM } else { KV_PACKED_DIM } as i32,
+                            KV_PACKED_DIM as i32,
                         )
                     } else {
                         self.stream.launch(
@@ -4681,14 +4693,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
         }
         if parallel {
             let name = "sconv4_advance_state_cuda";
-            let advance_width = if vector_epilogue { 64 } else { 256 };
             self.stream.launch(
                 self.kernels.function(name),
-                self.kernels.config(
-                    name,
-                    [b as u32, (channels as u32).div_ceil(advance_width), 1],
-                    0,
-                ),
+                self.kernels
+                    .config(name, [b as u32, (channels as u32).div_ceil(256), 1], 0),
                 &[input, st, slot_ids, starts, batch, c],
             )?;
         }
@@ -4744,26 +4752,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
         kv: &'a DeviceBuffer<'ctx, u16>,
         dynamic: &'a DeviceBuffer<'ctx, u16>,
     ) -> Result<(KernelArg<'ctx, 'a>, KernelArg<'ctx, 'a>), ExecutorError> {
-        if self.options.fast_sconv_v3 && m > 1 {
-            // Global dynamic sconv requires separate contiguous KV and FIR coefficient rows.
-            for (w_offset, out, width) in [
-                (0, kv, KV_DIM),
-                (KV_DIM * HIDDEN_SIZE, dynamic, DYNAMIC_SCONV_DIM),
-            ] {
-                self.blas.gemm_bf16_with_offsets(
-                    &self.stream,
-                    &self.scratch.cublas_workspace,
-                    x,
-                    weights,
-                    out,
-                    [x_offset, w_offset],
-                    m as u32,
-                    width as u32,
-                    HIDDEN_SIZE as u32,
-                )?;
-            }
-            return Ok((kv.as_arg(), dynamic.as_arg()));
-        }
         self.gemm_bf16_with_input_offset(
             x,
             x_offset,
@@ -7284,30 +7272,23 @@ fn run_startup_cublaslt_autotune<'ctx>(
             let LayerKvWeights::Fused { wkv } = &l0.kv else {
                 unreachable!("fused_projections always fuses non-core SWA layer 0 kv");
             };
-            let split_global = options.fast_sconv_v3 && m > 1;
             let (kv_w, kv_out, kv_n) = match &global_layer.kv {
                 // Without fast ops, the Global layer uses separate KV and dynamic projections.
                 LayerKvWeights::Split { wk_dv, .. } => (wk_dv, &scratch.k_proj_bf16, KV_DIM as u32),
-                LayerKvWeights::GlobalFused { wk, .. } if split_global => {
-                    (&*wk, &scratch.k_proj_bf16, KV_DIM as u32)
-                }
                 LayerKvWeights::GlobalFused { wk, .. } => {
                     (&*wk, &scratch.moe_partial_bf16, GLOBAL_KV_PACKED_DIM as u32)
                 }
                 _ => unreachable!("global projection layout"),
             };
-            let split_dynamic = k_weight_proj
-                .as_ref()
-                .or(split_global.then_some(kv_w))
-                .map(|w| {
-                    (
-                        &scratch.norm_q_bf16,
-                        w,
-                        &scratch.k_dyn_bf16,
-                        DYNAMIC_SCONV_DIM as u32,
-                        HIDDEN_SIZE as u32,
-                    )
-                });
+            let split_dynamic = k_weight_proj.as_ref().map(|w| {
+                (
+                    &scratch.norm_q_bf16,
+                    w,
+                    &scratch.k_dyn_bf16,
+                    DYNAMIC_SCONV_DIM as u32,
+                    HIDDEN_SIZE as u32,
+                )
+            });
             let split_core_kv = match &weights.layers[CORE_START].kv {
                 LayerKvWeights::Split { wk_dv, .. } if k_weight_proj.is_none() => Some((
                     &scratch.norm_q_bf16,
