@@ -24,8 +24,8 @@
 //   [E, size_n, size_k / 4] with zero intermediate transpose. Dynamic smem = 8,192 B.
 // - marlin_mxfp8_process_scales matches vLLM marlin_permute_scales(group_size=32) +
 //   mxfp8_marlin_process_scales ([0, 2, 1, 3] interleave) on raw uint8_t UE8M0 scales.
-// - marlin_moe_align8_e128_k8 aligns up to 256 tokens (2,048 pairs = 64 warps) across
-//   128 experts in one 256-thread CTA with an exclusive warp prefix per expert.
+// - marlin_moe_align{8,16,32}_e128_k8 align up to 1024 tokens across 128 experts
+//   in one 256-thread CTA with an exclusive prefix per expert across passes.
 #include "marlin.cuh"
 #include "../marlin_moe_fast/kernel.h"
 #include <cstdint>
@@ -187,7 +187,7 @@ extern "C" __global__ void marlin_moe_align8_e128_k8(
     int32_t* __restrict__ expert_ids,
     int32_t* __restrict__ total_tokens_post_pad, int tokens,
     int max_num_tokens_padded, int max_num_m_blocks) {
-  sm80_moe::marlin_moe_align_e128_k8_impl<8, 128>(topk_ids, sorted_token_ids, expert_ids,
+  sm80_moe::marlin_moe_align_e128_k8_impl<8, 1024>(topk_ids, sorted_token_ids, expert_ids,
       total_tokens_post_pad, tokens, max_num_tokens_padded, max_num_m_blocks);
 }
 
@@ -197,7 +197,7 @@ extern "C" __global__ void marlin_moe_align16_e128_k8(
     int32_t* __restrict__ expert_ids,
     int32_t* __restrict__ total_tokens_post_pad, int tokens,
     int max_num_tokens_padded, int max_num_m_blocks) {
-  sm80_moe::marlin_moe_align_e128_k8_impl<16, 128>(topk_ids, sorted_token_ids, expert_ids,
+  sm80_moe::marlin_moe_align_e128_k8_impl<16, 1024>(topk_ids, sorted_token_ids, expert_ids,
       total_tokens_post_pad, tokens, max_num_tokens_padded, max_num_m_blocks);
 }
 
@@ -207,6 +207,6 @@ extern "C" __global__ void marlin_moe_align32_e128_k8(
     int32_t* __restrict__ expert_ids,
     int32_t* __restrict__ total_tokens_post_pad, int tokens,
     int max_num_tokens_padded, int max_num_m_blocks) {
-  sm80_moe::marlin_moe_align_e128_k8_impl<32, 128>(topk_ids, sorted_token_ids, expert_ids,
+  sm80_moe::marlin_moe_align_e128_k8_impl<32, 1024>(topk_ids, sorted_token_ids, expert_ids,
       total_tokens_post_pad, tokens, max_num_tokens_padded, max_num_m_blocks);
 }

@@ -181,7 +181,7 @@ __device__ __forceinline__ void router_align(
         tokens, token, shared_ids);
   }
   __syncthreads();
-  sm80_moe::marlin_moe_align_e128_k8_impl<block_size, 4>(
+  sm80_moe::marlin_moe_align_e128_k8_impl<block_size, 16>(
       shared_ids, sorted_token_ids, expert_ids, total_tokens_post_pad, tokens,
       max_num_tokens_padded, max_num_m_blocks);
 }
