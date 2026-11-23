@@ -22,7 +22,6 @@ MXFP8_GROUP_SIZE = 32
 MXFP8_GROUP_BLOCKS = 2
 MXFP8_STAGES = 4
 REPACK_MXFP8_SHARED_BYTES = 8192  # 8 stages * 64 int4s/stage * 16 B
-ALIGN_E128_K8_STATIC_SMEM_BYTES = 33_312  # warp_counts + offsets + warp_sums + 12 B of ptxas alignment
 
 MARLIN_MXFP8_CUBIN = "marlin_mxfp8.cubin"
 REPACK_MXFP8_CUBIN = "repack_mxfp8.cubin"
@@ -84,6 +83,7 @@ MXFP8_GEMM_CONFIGS = [
     ("marlin_mxfp8_m16_k64_n256_t128_s3", 64, 256, 128, 3, 16),
     ("marlin_mxfp8_m16_k64_n128_t128_s3", 64, 128, 128, 3, 16),
     ("marlin_mxfp8_m32_k64_n128_t128_s3", 64, 128, 128, 3, 32),
+    ("marlin_mxfp8_m32_k64_n256_t128_s3", 64, 256, 128, 3, 32),
 ]
 
 MXFP8_SWIGLU_CONFIGS = [
@@ -144,7 +144,7 @@ for block_size in (8, 16, 32):
             0,
             "(1, 1, 1)",
             1,
-            {"EXPERTS": 128, "TOPK": 8, "MAX_TOKENS": 512, "MOE_BLOCK_SIZE": block_size},
+            {"EXPERTS": 128, "TOPK": 8, "MAX_TOKENS": 1024, "MOE_BLOCK_SIZE": block_size},
         )
     )
 

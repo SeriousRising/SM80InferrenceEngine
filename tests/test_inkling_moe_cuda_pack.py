@@ -50,7 +50,7 @@ ptxas info    : Used 24 registers, 0 bytes smem, 376 bytes cmem[0]
 ptxas info    : Compiling entry function 'marlin_moe_align8_e128_k8' for 'sm_80'
 ptxas info    : Function properties for marlin_moe_align8_e128_k8
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 36 registers, 33312 bytes smem, 400 bytes cmem[0]
+ptxas info    : Used 31 registers, 18976 bytes smem, 400 bytes cmem[0]
 ptxas info    : Compiling entry function 'router_sigmoid_top8_bf16_cuda' for 'sm_80'
 ptxas info    : Function properties for router_sigmoid_top8_bf16_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
@@ -445,12 +445,14 @@ class InklingMoeCudaPackTest(unittest.TestCase):
                 "marlin_mxfp8_m16_k64_n256_t128_s3",
                 "marlin_mxfp8_m16_k64_n128_t128_s3",
                 "marlin_mxfp8_m32_k64_n128_t128_s3",
+                "marlin_mxfp8_m32_k64_n256_t128_s3",
                 "marlin_mxfp8_m8_k64_n128_t128_swiglu",
                 "marlin_mxfp8_m8_k64_n256_t128_s3_swiglu",
                 "marlin_mxfp8_m8_k64_n128_t128_s3_swiglu",
                 "marlin_mxfp8_m16_k64_n256_t128_s3_swiglu",
                 "marlin_mxfp8_m16_k64_n128_t128_s3_swiglu",
                 "marlin_mxfp8_m32_k64_n128_t128_s3_swiglu",
+                "marlin_mxfp8_m32_k64_n256_t128_s3_swiglu",
                 "marlin_repack_mxfp8",
                 "marlin_mxfp8_process_scales",
                 "marlin_moe_align8_e128_k8",
@@ -491,23 +493,28 @@ class InklingMoeCudaPackTest(unittest.TestCase):
                         "tokens", "max_num_tokens_padded", "max_num_m_blocks",
                     ])
                     self.assertEqual((kernel["num_warps"], kernel["shared_memory_bytes"]), (8, 0))
+                    self.assertEqual(kernel["constexprs"]["MAX_TOKENS"], 16)
                 if kernel["name"].startswith("marlin_moe_align"):
                     block_size = next(m for m in (8, 16, 32) if f"align{m}_" in kernel["name"])
                     self.assertEqual(kernel["constexprs"]["MOE_BLOCK_SIZE"], block_size)
-                    self.assertEqual(kernel["constexprs"]["MAX_TOKENS"], 512)
+                    self.assertEqual(kernel["constexprs"]["MAX_TOKENS"], 1024)
+                    self.assertEqual((kernel["num_warps"], kernel["shared_memory_bytes"]), (8, 0))
 
     @unittest.skipUnless(os.environ.get("NVCC"), "set NVCC to compile for SM80 and read ptxas -v")
     def test_sm80_build_has_no_spills_or_stack_frame(self):
         with tempfile.TemporaryDirectory() as tmp:
             manifest = inkling_moe_cuda.build_inkling_moe_cuda(Path(tmp))
-        self.assertEqual(len(manifest["kernels"]), 25)
+        self.assertEqual(len(manifest["kernels"]), 27)
         for kernel in manifest["kernels"]:
             stats = kernel["ptxas"]
             self.assertEqual(
                 (stats["stack_frame_bytes"], stats["spill_stores_bytes"], stats["spill_loads_bytes"]),
                 (0, 0, 0), kernel["name"])
             if kernel["name"].startswith("marlin_moe_align"):
-                self.assertEqual(stats["smem_bytes"], inkling_moe_cuda.ALIGN_E128_K8_STATIC_SMEM_BYTES)
+                self.assertLessEqual(stats["smem_bytes"], 24 * 1024)
+                self.assertEqual(kernel["shared_memory_bytes"], 0)
+            if kernel["name"].startswith("marlin_mxfp8_m32_"):
+                self.assertLessEqual(stats["smem_bytes"] + kernel["shared_memory_bytes"], 99 * 1024)
 
     def test_mxfp8_shared_memory_bounds_match_marlin_template(self):
         sm80_optin_smem = 166_912
@@ -520,6 +527,7 @@ class InklingMoeCudaPackTest(unittest.TestCase):
             "marlin_mxfp8_m16_k64_n256_t128_s3": 57_088,
             "marlin_mxfp8_m16_k64_n128_t128_s3": 31_744,
             "marlin_mxfp8_m32_k64_n128_t128_s3": 38_144,
+            "marlin_mxfp8_m32_k64_n256_t128_s3": 63_488,
         }
         for name, tk, tn, threads, stages, moe_block_size in inkling_moe_cuda.MXFP8_GEMM_CONFIGS:
             shared = inkling_moe_cuda.kernel_cache_size_mxfp8(tk, tn, stages, moe_block_size)
@@ -565,9 +573,9 @@ class InklingMoeCudaPackTest(unittest.TestCase):
             )
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(len(payload["kernels"]), 25)
-            self.assertEqual(payload["parity_m_values"], [1, 5, 8, 16, 32, 80, 256, 512])
-            self.assertEqual(payload["align_m_values"][-3:], [257, 384, 512])
+            self.assertEqual(len(payload["kernels"]), 27)
+            self.assertEqual(payload["parity_m_values"], [1, 5, 8, 16, 32, 80, 256, 512, 513, 777, 1024])
+            self.assertTrue({0, 1, 16, 32, 256, 513, 777, 1024}.issubset(payload["align_m_values"]))
             self.assertEqual(payload["align_block_sizes"], [8, 16, 32])
             self.assertIn("marlin_mxfp8_m8_k64_n128_t128_s3_swiglu", payload["mxfp8_shared_memory_bytes"])
             self.assertEqual(payload["shapes"]["E"], 128)
@@ -655,8 +663,8 @@ class InklingMoeCudaPackTest(unittest.TestCase):
         result = test_inkling_moe_cuda.check_nvfp4_fused(
             driver, ("stock", "fast"), "standalone", "cpu", stream, 74, np.random.default_rng(5))
         self.assertEqual(set(result), {f"marlin_nvfp4_fast_m{m}_k64_n{n}_t128_s3_swiglu"
-                                       for m, n in ((8, 128), (8, 256), (16, 128), (16, 256), (32, 128))})
-        self.assertEqual(len(launches), 20)
+                                       for m in (8, 16, 32) for n in (128, 256)})
+        self.assertEqual(len(launches), 24)
         for reference, candidate in zip(launches[::2], launches[1::2], strict=True):
             self.assertEqual(candidate, (reference[0] + "_swiglu", *reference[1:]))
         for name, cases in result.items():
@@ -736,8 +744,6 @@ class InklingMoeCudaPackTest(unittest.TestCase):
         self.assertIn("dequant_fp8_scales<nv_bfloat162, vllm::kFE8M0fnu.id()>", dequant_h)
         self.assertIn("b_type == vllm::kFE4M3fn && s_type == vllm::kFE8M0fnu", template_h)
         self.assertIn("(b_type == vllm::kFE4M3fn && !(s_type == vllm::kFE8M0fnu))", template_h)
-
-        self.assertEqual(inkling_moe_cuda.ALIGN_E128_K8_STATIC_SMEM_BYTES, 128 * 128 * 2 + 129 * 4 + 4 * 4 + 12)
 
         # Verify all extern "C" symbols exist in inkling_moe.cu.
         for sym in (
@@ -1039,17 +1045,18 @@ int main(int argc, char** argv) {
          : block == 16 ? marlin_moe_align16_e128_k8 : marlin_moe_align32_e128_k8;
   };
   if (argc > 1) {
-    // One token past the 512-token limit must trap before any write.
-    std::vector<int32_t> ids(513 * topk, 0), sorted(513 * topk + experts * 31), expert_out(sorted.size() / 8);
+    // One token past the limit must trap before any write.
+    constexpr int tokens = 1025;
+    std::vector<int32_t> ids(tokens * topk, 0), sorted(tokens * topk + experts * 31), expert_out(sorted.size() / 8);
     int32_t total = poison;
     launch_grid(dim3_shim{1, 1, 1}, dim3_shim{256, 1, 1}, [&]() {
       aligner(std::atoi(argv[1]))(
-          ids.data(), sorted.data(), expert_out.data(), &total, 513, sorted.size(), expert_out.size());
+          ids.data(), sorted.data(), expert_out.data(), &total, tokens, sorted.size(), expert_out.size());
     });
     return 0;
   }
 
-  for (int tokens : {0, 1, 3, 4, 5, 8, 16, 32, 33, 64, 80, 128, 255, 256, 257, 384, 512}) {
+  for (int tokens : {0, 1, 3, 4, 5, 8, 16, 32, 33, 64, 80, 128, 255, 256, 257, 384, 512, 513, 777, 1024}) {
     for (int pattern = 0; pattern < 6; ++pattern) {
       const int pairs = tokens * topk;
       std::vector<int32_t> ids(pairs);
@@ -1118,7 +1125,7 @@ int main(int argc, char** argv) {
                 [str(root / "test_align")], capture_output=True, text=True, timeout=120
             )
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            self.assertEqual(run.stdout.strip(), "PASS 306 alignment layouts")
+            self.assertEqual(run.stdout.strip(), "PASS 360 alignment layouts")
             for block in ("8", "16", "32"):
                 trapped = subprocess.run([str(root / "test_align"), block], capture_output=True, timeout=120)
                 self.assertEqual(trapped.returncode, -signal.SIGABRT, block)

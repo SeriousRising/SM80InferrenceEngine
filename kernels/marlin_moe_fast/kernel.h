@@ -33,9 +33,9 @@
 // The smallest pre-fusion m8 entry used 119 registers with the offline SM80
 // toolchain. Keep that ceiling while eliminating its 32-byte local bias array.
 // At 128 registers, a fused 128-thread tile fits four CTAs in an SM80 register file.
-// An m32 tile (m_blocks == 2) holds twice the FragC accumulators of m16. Unfused
-// it needs 207 registers. Fused, NVFP4 fits the 168 that keeps three CTAs per
-// SM, while MXFP8 spills there, so each format passes its own fused m32 cap.
+// An m32 tile (m_blocks == 2) holds twice the FragC accumulators of m16.
+// Fused NVFP4 fits within 168 registers, which allows three CTAs per SM.
+// MXFP8 needs a higher cap to avoid spilling.
 #define MARLIN_GEMM_ENTRY_M(symbol, m_blocks, m8, fuse, m32_fuse_maxnreg)      \
   extern "C" __global__ void __maxnreg__(                                      \
       (m_blocks) == 2 ? (fuse ? m32_fuse_maxnreg : 255)                        \
@@ -73,9 +73,7 @@ __device__ inline float softcapped_swiglu_scalar(
   return (g_cap * sig) * u_cap;
 }
 
-// One warp leader owns each (warp, expert) count. The per-expert scan replaces
-// it with the exclusive prefix for the final stable scatter.
-template <int moe_block_size, int max_warps>
+template <int moe_block_size, int max_tokens>
 __device__ __forceinline__ void marlin_moe_align_e128_k8_impl(
     const int32_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
@@ -84,39 +82,75 @@ __device__ __forceinline__ void marlin_moe_align_e128_k8_impl(
     int max_num_tokens_padded, int max_num_m_blocks) {
   constexpr int experts = 128;
   constexpr int topk = 8;
-  __shared__ uint16_t warp_counts[max_warps][experts];
+  constexpr int threads = 256;
+  // The fused router fits in one pass and can retain each warp's counts.
+  constexpr bool use_passes = max_tokens * topk > threads;
+  constexpr int partition_size = use_passes ? threads : 32;
+  constexpr int max_partitions = (max_tokens * topk + partition_size - 1) / partition_size;
+  __shared__ uint16_t partition_counts[max_partitions][experts];
+  __shared__ uint8_t pair_local_rank[max_tokens * topk];
   __shared__ int offsets[experts + 1];
   __shared__ int warp_sums[4];
-  if (tokens < 0 || tokens > (max_warps * 32) / topk || blockDim.x != 256) __trap();
+  if (tokens < 0 || tokens > max_tokens || blockDim.x != threads) __trap();
   const int pairs = tokens * topk;
-  const int warps = (pairs + 31) / 32;
+  const int partitions = (pairs + partition_size - 1) / partition_size;
   const int tid = threadIdx.x;
   const int lane = tid % 32;
+  const int warp = tid / 32;
   (void)max_num_tokens_padded;
   (void)max_num_m_blocks;
 
-  for (int i = tid; i < warps * experts; i += 256) {
-    warp_counts[i / experts][i % experts] = 0;
-  }
-  __syncthreads();
+  if constexpr (use_passes) {
+    __shared__ uint16_t warp_counts[threads / 32][experts];
+    for (int pass = 0; pass < partitions; ++pass) {
+      for (int i = tid; i < (threads / 32) * experts; i += threads) {
+        warp_counts[i / experts][i % experts] = 0;
+      }
+      __syncthreads();
 
-  for (int base = 0; base < pairs; base += 256) {
-    const int pair = base + tid;
-    const int expert = pair < pairs ? topk_ids[pair] : -1;
+      const int pair = pass * threads + tid;
+      const int expert = pair < pairs ? topk_ids[pair] : -1;
+      const unsigned peers = __match_any_sync(0xffffffffu, expert);
+      const bool valid = expert >= 0 && expert < experts;
+      if (valid && lane == __ffs(peers) - 1) warp_counts[warp][expert] = __popc(peers);
+      __syncthreads();
+
+      if (tid < experts) {
+        int count = 0;
+#pragma unroll
+        for (int w = 0; w < threads / 32; ++w) count += warp_counts[w][tid];
+        partition_counts[pass][tid] = count;
+      }
+      if (valid) {
+        // A pass can contain 256 matches, but its last pair has rank 255.
+        int rank = __popc(peers & ((1u << lane) - 1));
+        for (int w = 0; w < warp; ++w) rank += warp_counts[w][expert];
+        pair_local_rank[pair] = rank;
+      }
+      __syncthreads();
+    }
+  } else {
+    for (int i = tid; i < partitions * experts; i += threads) {
+      partition_counts[i / experts][i % experts] = 0;
+    }
+    __syncthreads();
+
+    const int expert = tid < pairs ? topk_ids[tid] : -1;
     const unsigned peers = __match_any_sync(0xffffffffu, expert);
     if (expert >= 0 && expert < experts && lane == __ffs(peers) - 1) {
-      warp_counts[pair / 32][expert] = __popc(peers);
+      partition_counts[warp][expert] = __popc(peers);
     }
+    __syncthreads();
   }
-  __syncthreads();
 
   int padded = 0;
   int inclusive = 0;
   if (tid < experts) {
+    // Turn partition counts into exclusive prefixes for stable scatter.
     int count = 0;
-    for (int w = 0; w < warps; ++w) {
-      const int next = count + warp_counts[w][tid];
-      warp_counts[w][tid] = count;
+    for (int part = 0; part < partitions; ++part) {
+      const int next = count + partition_counts[part][tid];
+      partition_counts[part][tid] = count;
       count = next;
     }
     padded = (count + moe_block_size - 1) / moe_block_size * moe_block_size;
@@ -142,7 +176,7 @@ __device__ __forceinline__ void marlin_moe_align_e128_k8_impl(
   __syncthreads();
 
   const int total = offsets[experts];
-  for (int index = tid; index < total; index += 256) {
+  for (int index = tid; index < total; index += threads) {
     sorted_token_ids[index] = pairs;
   }
   if (tid < experts) {
@@ -152,13 +186,17 @@ __device__ __forceinline__ void marlin_moe_align_e128_k8_impl(
   }
   __syncthreads();
 
-  for (int base = 0; base < pairs; base += 256) {
+  for (int base = 0; base < pairs; base += threads) {
     const int pair = base + tid;
     const int expert = pair < pairs ? topk_ids[pair] : -1;
-    const unsigned peers = __match_any_sync(0xffffffffu, expert);
+    int rank = 0;
+    if constexpr (!use_passes) {
+      const unsigned peers = __match_any_sync(0xffffffffu, expert);
+      rank = __popc(peers & ((1u << lane) - 1));
+    }
     if (expert >= 0 && expert < experts) {
-      const int rank = __popc(peers & ((1u << lane) - 1));
-      sorted_token_ids[offsets[expert] + warp_counts[pair / 32][expert] + rank] = pair;
+      if constexpr (use_passes) rank = pair_local_rank[pair];
+      sorted_token_ids[offsets[expert] + partition_counts[pair / partition_size][expert] + rank] = pair;
     }
   }
 }

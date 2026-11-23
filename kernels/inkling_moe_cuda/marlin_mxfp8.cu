@@ -55,6 +55,7 @@ MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n128_t128_s3, 128, 8, 4, true, 3, false)
 MARLIN_MXFP8_ENTRY(marlin_mxfp8_m16_k64_n256_t128_s3, 128, 16, 4, false, 3, false)
 MARLIN_MXFP8_ENTRY(marlin_mxfp8_m16_k64_n128_t128_s3, 128, 8, 4, false, 3, false)
 MARLIN_MXFP8_ENTRY_M(marlin_mxfp8_m32_k64_n128_t128_s3, 128, 2, 8, 4, false, 3, false)
+MARLIN_MXFP8_ENTRY_M(marlin_mxfp8_m32_k64_n256_t128_s3, 128, 2, 16, 4, false, 3, false)
 
 MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n128_t128_swiglu, 128, 8, 4, true, 4, true)
 MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n256_t128_s3_swiglu, 128, 16, 4, true, 3, true)
@@ -62,3 +63,4 @@ MARLIN_MXFP8_ENTRY(marlin_mxfp8_m8_k64_n128_t128_s3_swiglu, 128, 8, 4, true, 3, 
 MARLIN_MXFP8_ENTRY(marlin_mxfp8_m16_k64_n256_t128_s3_swiglu, 128, 16, 4, false, 3, true)
 MARLIN_MXFP8_ENTRY(marlin_mxfp8_m16_k64_n128_t128_s3_swiglu, 128, 8, 4, false, 3, true)
 MARLIN_MXFP8_ENTRY_M(marlin_mxfp8_m32_k64_n128_t128_s3_swiglu, 128, 2, 8, 4, false, 3, true)
+MARLIN_MXFP8_ENTRY_M(marlin_mxfp8_m32_k64_n256_t128_s3_swiglu, 128, 2, 16, 4, false, 3, true)

@@ -68,6 +68,7 @@ EDGE_CASES: list[str] = [
     "m8_exact_block",
     "single_expert_m1_part1_zero",
     "single_expert_m8_multi_block",
+    "all_pairs_one_expert_m32",
     "all_tokens_one_expert_m40",
     "part1_boundary_grid_plus_1",
     "part1_gt_zero_m40_skewed",
@@ -492,6 +493,7 @@ def execute_suite(
         ("m8_exact_block", 8, skewed_topk_ids(8, 32, seed=101)),
         ("single_expert_m1_part1_zero", 1, [7] * TOPK),
         ("single_expert_m8_multi_block", 8, [3] * (8 * TOPK)),
+        ("all_pairs_one_expert_m32", 32, [42] * (32 * TOPK)),
         ("all_tokens_one_expert_m40", 40, [42] * (40 * TOPK)),
         # ~30 active experts on w13 n128 (n_tiles=10) -> 300 tiles vs grid=296 (part1 boundary!)
         ("part1_boundary_grid_plus_1", 10, skewed_topk_ids(10, 30, seed=202)),

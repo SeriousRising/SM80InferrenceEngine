@@ -37,8 +37,8 @@ ROUTE_SCALE = 8.0
 GATE_CAP = 4.0
 UP_CAP = 25.0
 
-PARITY_MS = (1, 5, 8, 16, 32, 80, 256, 512)
-ALIGN_MS = (0, 1, 4, 5, 8, 16, 32, 33, 80, 160, 256, 257, 384, 512)
+PARITY_MS = (1, 5, 8, 16, 32, 80, 256, 512, 513, 777, 1024)
+ALIGN_MS = (0, 1, 4, 5, 8, 16, 32, 33, 80, 160, 256, 257, 384, 512, 513, 777, 1024)
 ALIGN_BLOCK_SIZES = (8, 16, 32)
 ROUTER_ALIGN_MS = (0, 1, 4, 8, 9, 16)
 ROUTER_STRIDES = (EXPERTS, 192, 257)
@@ -597,8 +597,8 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
         got_s = s_out.cpu().numpy().reshape(-1)
         assert np.array_equal(got_s, ref_s), f"process_scales mismatch on {label}"
 
-    # 2. E=128/K=8 aligners bit-exact parity across M = 0..512 + poison tail.
-    # M = 513 traps and would poison the CUDA context, so the host test covers it.
+    # 2. Check the E=128/K=8 aligners, including the untouched tail. The host
+    # test covers M = 1025 because a trap invalidates the CUDA context.
     poison = -777
     timings_us: dict[str, dict[str, float]] = {}
     for block_size in ALIGN_BLOCK_SIZES:
@@ -638,7 +638,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
                 if got_total // block_size < experts_dev.numel():
                     assert bool((experts_dev[got_total // block_size :] == poison).all())
 
-                if pat_idx == 0 and m in (1, 16, 256, 512):
+                if pat_idx == 0 and m in (1, 16, 256, 512, 1024):
                     timings_us[f"align{block_size}_m{m}"] = {"align": _graph_time_us(launch_align)}
 
     # Compare all five outputs against the two standalone CUDA entry points.

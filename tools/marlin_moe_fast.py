@@ -81,9 +81,10 @@ M16_GEMM_CONFIGS = [
     ("marlin_nvfp4_fast_m16_k64_n128_t128_s3", 64, 128, 128, 3, kernel_cache_size(64, 128, 3, 16)),
 ]
 
-# Prefill chunks up to M = 512 pair with the align32 layout.
+# Prefill chunks up to M = 1024 pair with the align32 layout.
 M32_GEMM_CONFIGS = [
     ("marlin_nvfp4_fast_m32_k64_n128_t128_s3", 64, 128, 128, 3, kernel_cache_size(64, 128, 3, 32)),
+    ("marlin_nvfp4_fast_m32_k64_n256_t128_s3", 64, 256, 128, 3, kernel_cache_size(64, 256, 3, 32)),
 ]
 
 
