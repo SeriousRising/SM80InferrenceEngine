@@ -386,8 +386,10 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 8) void inkling_qkv_prep_
         const bool apply_tau = (is_sliding == 0) && (log_scaling_n_floor > 0);
         float tau = 1.0f;
         if (apply_tau) {
-            const float pos_1based = (pos >= 0) ? static_cast<float>(pos + 1) : 1.0f;
-            const float ratio = fmaxf(pos_1based / static_cast<float>(log_scaling_n_floor), 1.0f);
+            const int64_t pos_1based = static_cast<int64_t>(pos) + 1;
+            const float ratio = pos_1based > static_cast<int64_t>(log_scaling_n_floor)
+                ? static_cast<float>(pos_1based) / static_cast<float>(log_scaling_n_floor)
+                : 1.0f;
             tau = 1.0f + log_scaling_alpha * logf(ratio);
         }
 

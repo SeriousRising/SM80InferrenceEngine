@@ -105,6 +105,7 @@ PACKED_PREP = "inkling_qkv_prep_packed_cuda"
 LEGACY_PREP = "inkling_qkv_prep_cuda"
 UNPACK_QRSG = "unpack_qrsg_bf16_cuda"
 PACKED_PREP_BATCHES = (1, 2, 5, 17, 64)
+PACKED_PREP_MAX_POSITION = int(np.iinfo(np.int32).max)
 
 
 # Each pair is a two-slot launch. Small positions produce empty splits and the
@@ -326,6 +327,7 @@ def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> 
             "clip": [False, True],
             "unaligned": [False, True],
             "max_abs_err": 0.0,
+            "global_log_scaling_boundary": PACKED_PREP_MAX_POSITION,
         },
         "swa_boundary_positions": list(SWA_BOUNDARY_POSITIONS),
         "swa_chunk_wrap": {
@@ -870,6 +872,30 @@ def check_packed_qkv_prep(upload, download, launch) -> list[dict[str, Any]]:
                 np.testing.assert_allclose(actual_fp32, oracle, rtol=1 / 128, atol=1e-6,
                                            err_msg=f"{case} {name} NumPy")
         results.append(dict(case, max_abs_err=errors))
+
+    position = PACKED_PREP_MAX_POSITION
+    floor = LOG_SCALING_N_FLOOR
+    q_value, r_value = 1.0, -0.5
+    qrsg = np.zeros((1, PACKED_QRSG_DIM), dtype=np.float32)
+    qrsg[:, :q_dim] = q_value
+    qrsg[:, q_dim:q_dim + r_dim] = r_value
+    packed = upload(bf16_bits(qrsg), False)
+    k, v = [upload(np.zeros((1, KV_HEADS, HEAD_DIM), dtype=np.uint16), False) for _ in range(2)]
+    q_scale, r_scale = [upload(np.full((1, width), 0x3F80, dtype=np.uint16), False)
+                        for width in (q_dim, r_dim)]
+    slot, pos = [upload(np.array([value], dtype=np.int32), False) for value in (0, position)]
+    outputs = [upload(np.zeros((1, width), dtype=np.uint16), False) for width in (q_dim, r_dim, sink_dim, q_dim)]
+    caches = [upload(np.zeros((1, 1, KV_HEADS, HEAD_DIM), dtype=np.uint16), False) for _ in range(2)]
+    launch(PACKED_PREP, (1, PACKED_QKV_PREP_GROUPS, 1), (128, 1, 1),
+           packed, k, v, q_scale, r_scale, slot, pos, *outputs, *caches,
+           1, 1, SLIDING_WINDOW, 0, floor, LOG_SCALING_ALPHA, 64.0, 64.0, RMS_NORM_EPS, 0)
+
+    tau = 1.0 + LOG_SCALING_ALPHA * math.log((np.int64(position) + 1) / floor)
+    expected = bf16_bits(np.array([q_value * tau, r_value * tau], dtype=np.float32))
+    for name, actual, bits in zip(("q_out", "r_out"), outputs[:2], expected, strict=True):
+        np.testing.assert_array_equal(download(actual), bits, err_msg=f"position={position} {name} BF16 bits")
+    results.append(dict(m=1, position=position, is_sliding=False, log_scaling_n_floor=floor,
+                        expected_bf16_bits=expected.tolist(), max_abs_err=dict(q_out=0.0, r_out=0.0)))
     return results
 
 
