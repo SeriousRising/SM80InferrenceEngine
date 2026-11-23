@@ -2888,3 +2888,211 @@ extern "C" __global__ void __launch_bounds__(THREADS, 3) attn_residual_rmsnorm_b
   residual_v3<true>(blocks_ptr, partial_ptr, queries_ptr, nullptr, norm_w_ptr, out_bf16_ptr,
                     M, H, num_blocks, num_queries, normalize_values, eps);
 }
+
+namespace {
+constexpr int NORM_VEC_CHUNKS = 3;
+constexpr int NORM_VEC_MAX_H = 4 * THREADS * NORM_VEC_CHUNKS;
+
+__device__ __forceinline__ bool norm_vec4_eligible(
+    const float* h, const float* m, const __nv_bfloat16* out, int H) {
+  return H <= NORM_VEC_MAX_H && (H & 3) == 0 &&
+         aligned_16(h) && aligned_16(m) && (reinterpret_cast<uintptr_t>(out) & 7) == 0;
+}
+
+__device__ __forceinline__ float accumulate_squares(float sum, float4 v) {
+  sum += v.x * v.x;
+  sum += v.y * v.y;
+  sum += v.z * v.z;
+  return sum + v.w * v.w;
+}
+
+__device__ __forceinline__ void store_norm_vec4(__nv_bfloat16* out, float4 v) {
+  const uint2 bits{pack_bf16_pair(v.x, v.y), pack_bf16_pair(v.z, v.w)};
+  *reinterpret_cast<uint2*>(out) = bits;
+}
+
+__device__ __forceinline__ void dual_norm_vec4(
+    const float* h, const float* m, __nv_bfloat16* out, int H, float eps, float* reduce) {
+  const int tid = threadIdx.x;
+  float4 hv[NORM_VEC_CHUNKS], mv[NORM_VEC_CHUNKS];
+  float sh = 0, sm = 0;
+#pragma unroll
+  for (int k = 0; k < NORM_VEC_CHUNKS; ++k) {
+    const int d = 4 * (k * THREADS + tid);
+    hv[k] = d < H ? __ldg(reinterpret_cast<const float4*>(h + d)) : float4{};
+    mv[k] = d < H ? __ldg(reinterpret_cast<const float4*>(m + d)) : float4{};
+    sh = accumulate_squares(sh, hv[k]);
+    sm = accumulate_squares(sm, mv[k]);
+  }
+  save_warp_sum(sh, reduce);
+  save_warp_sum(sm, reduce + WARPS);
+  __syncthreads();
+  const float inv_dim = 1.0f / float(H);
+  const float ih = rsqrtf(finish_warp_sums(reduce) * inv_dim + eps);
+  const float im = rsqrtf(finish_warp_sums(reduce + WARPS) * inv_dim + eps);
+#pragma unroll
+  for (int k = 0; k < NORM_VEC_CHUNKS; ++k) {
+    const int d = 4 * (k * THREADS + tid);
+    if (d < H) {
+      const float4 a = hv[k], b = mv[k];
+      store_norm_vec4(out + d, {a.x * ih, a.y * ih, a.z * ih, a.w * ih});
+      store_norm_vec4(out + H + d, {b.x * im, b.y * im, b.z * im, b.w * im});
+    }
+  }
+}
+
+template<bool Batched>
+__device__ __forceinline__ void dual_norm_scalar(
+    const float* h, const float* m, __nv_bfloat16* out, int H, float eps, float* reduce) {
+  const int tid = threadIdx.x;
+  const bool cached = Batched && H <= FAST_H_MAX;
+  float hv[FAST_H_ELEMS], mv[FAST_H_ELEMS];
+  float sh = 0, sm = 0;
+  if (cached) {
+#pragma unroll
+    for (int i = 0; i < FAST_H_ELEMS; ++i) {
+      const int d = i * THREADS + tid;
+      hv[i] = d < H ? h[d] : 0;
+      mv[i] = d < H ? m[d] : 0;
+      sh += hv[i] * hv[i];
+      sm += mv[i] * mv[i];
+    }
+  } else {
+    for (int d = tid; d < H; d += THREADS) {
+      sh += h[d] * h[d];
+      sm += m[d] * m[d];
+    }
+  }
+  const float inv_dim = 1.0f / float(H);
+  const float ih = rsqrtf(block_reduce_sum(sh, reduce) * inv_dim + eps);
+  const float im = rsqrtf(block_reduce_sum(sm, reduce) * inv_dim + eps);
+  if (cached) {
+#pragma unroll
+    for (int i = 0; i < FAST_H_ELEMS; ++i) {
+      const int d = i * THREADS + tid;
+      if (d < H) {
+        out[d] = f32_to_bf16(hv[i] * ih);
+        out[H + d] = f32_to_bf16(mv[i] * im);
+      }
+    }
+  } else {
+    for (int d = tid; d < H; d += THREADS) {
+      out[d] = f32_to_bf16(h[d] * ih);
+      out[H + d] = f32_to_bf16(m[d] * im);
+    }
+  }
+}
+
+__device__ __forceinline__ void message_gate_norm_vec4(
+    const float* h, const float* m, const float* fg, const __nv_bfloat16* w,
+    __nv_bfloat16* out, int H, float eps, float* reduce) {
+  const int tid = threadIdx.x;
+  float4 vals[NORM_VEC_CHUNKS];
+  float sq = 0;
+#pragma unroll
+  for (int k = 0; k < NORM_VEC_CHUNKS; ++k) {
+    const int d = 4 * (k * THREADS + tid);
+    float4 v{};
+    if (d < H) {
+      const float4 hv = __ldg(reinterpret_cast<const float4*>(h + d));
+      const float4 mv = __ldg(reinterpret_cast<const float4*>(m + d));
+      const float4 forget = __ldg(reinterpret_cast<const float4*>(fg + d));
+      const float4 gain = __ldg(reinterpret_cast<const float4*>(fg + H + d));
+      v = {apply_gate(hv.x, mv.x, forget.x, gain.x), apply_gate(hv.y, mv.y, forget.y, gain.y),
+           apply_gate(hv.z, mv.z, forget.z, gain.z), apply_gate(hv.w, mv.w, forget.w, gain.w)};
+    }
+    vals[k] = v;
+    sq = accumulate_squares(sq, v);
+  }
+  const float inv = rsqrtf(block_reduce_sum(sq, reduce) / float(H) + eps);
+#pragma unroll
+  for (int k = 0; k < NORM_VEC_CHUNKS; ++k) {
+    const int d = 4 * (k * THREADS + tid);
+    if (d < H) {
+      const uint2 weight = __ldg(reinterpret_cast<const uint2*>(w + d));
+      const float4 v = vals[k];
+      store_norm_vec4(out + d, {
+          (v.x * inv) * packed_bf16_lo(weight.x), (v.y * inv) * packed_bf16_hi(weight.x),
+          (v.z * inv) * packed_bf16_lo(weight.y), (v.w * inv) * packed_bf16_hi(weight.y)});
+    }
+  }
+}
+} // namespace
+
+extern "C" __global__ void __launch_bounds__(THREADS, 5) dual_rmsnorm_concat_vec4_cuda(
+    const float* __restrict__ hidden_ptr, const float* __restrict__ message_ptr,
+    __nv_bfloat16* __restrict__ out_ptr, int32_t M, int32_t H, float eps) {
+  const int token = blockIdx.x;
+  if (token >= M || H <= 0) return;
+  const float* h = hidden_ptr + int64_t(token) * H;
+  const float* m = message_ptr + int64_t(token) * H;
+  __nv_bfloat16* out = out_ptr + int64_t(token) * (2 * H);
+  __shared__ float reduce[2 * WARPS];
+  if (norm_vec4_eligible(h, m, out, H)) {
+    dual_norm_vec4(h, m, out, H, eps, reduce);
+  } else {
+    dual_norm_scalar<false>(h, m, out, H, eps, reduce);
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 5) batched_dual_rmsnorm_concat_vec4_cuda(
+    const float* hidden_ptr, const float* message_ptr, __nv_bfloat16* out_ptr,
+    int32_t M, int32_t H, int32_t branches, int32_t h_branch_stride, float eps) {
+  const int token = blockIdx.x, b = blockIdx.y;
+  if (token >= M || b >= branches || H <= 0 || h_branch_stride < 0) return;
+  const int64_t row = int64_t(b) * M + token;
+  const float* h = hidden_ptr + (int64_t(b) * h_branch_stride + token) * H;
+  const float* m = message_ptr + row * H;
+  __nv_bfloat16* out = out_ptr + row * (2LL * H);
+  __shared__ float reduce[2 * WARPS];
+  if ((h_branch_stride & 3) == 0 && norm_vec4_eligible(h, m, out, H)) {
+    dual_norm_vec4(h, m, out, H, eps, reduce);
+  } else {
+    dual_norm_scalar<true>(h, m, out, H, eps, reduce);
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 5) message_gate_apply_fg_rmsnorm_vec4_cuda(
+    const float* hidden_ptr, const float* message_ptr, const float* fg_pre_ptr,
+    const __nv_bfloat16* w_ptr, __nv_bfloat16* out_ptr, int32_t M, int32_t H,
+    int32_t branches, int32_t h_branch_stride, int32_t w_branch_stride, float eps) {
+  const int token = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
+  if (token >= M || b >= branches || H <= 0 || h_branch_stride < 0 || w_branch_stride < 0) return;
+  const int64_t row = int64_t(b) * M + token;
+  const float* h = hidden_ptr + (int64_t(b) * h_branch_stride + token) * H;
+  const float* m = message_ptr + row * H;
+  const float* fg = fg_pre_ptr + row * (2LL * H);
+  const __nv_bfloat16* w = w_ptr + int64_t(b) * w_branch_stride;
+  __nv_bfloat16* out = out_ptr + row * H;
+  __shared__ float reduce[WARPS + 1];
+  if (((h_branch_stride | w_branch_stride) & 3) == 0 && norm_vec4_eligible(h, m, out, H) &&
+      aligned_16(fg) && (reinterpret_cast<uintptr_t>(w) & 7) == 0) {
+    message_gate_norm_vec4(h, m, fg, w, out, H, eps, reduce);
+    return;
+  }
+  float vals[FAST_H_ELEMS], sq = 0;
+  if (H <= FAST_H_MAX) {
+#pragma unroll
+    for (int i = 0; i < FAST_H_ELEMS; ++i) {
+      const int d = i * THREADS + tid;
+      vals[i] = d < H ? apply_gate(h[d], m[d], fg[d], fg[H + d]) : 0;
+      sq += vals[i] * vals[i];
+    }
+  } else {
+    for (int d = tid; d < H; d += THREADS) {
+      const float v = apply_gate(h[d], m[d], fg[d], fg[H + d]);
+      sq += v * v;
+    }
+  }
+  const float inv = rsqrtf(block_reduce_sum(sq, reduce) / float(H) + eps);
+  if (H <= FAST_H_MAX) {
+#pragma unroll
+    for (int i = 0; i < FAST_H_ELEMS; ++i) {
+      const int d = i * THREADS + tid;
+      if (d < H) out[d] = f32_to_bf16((vals[i] * inv) * bf16_to_f32(w[d]));
+    }
+  } else {
+    for (int d = tid; d < H; d += THREADS)
+      out[d] = f32_to_bf16((apply_gate(h[d], m[d], fg[d], fg[H + d]) * inv) * bf16_to_f32(w[d]));
+  }
+}
