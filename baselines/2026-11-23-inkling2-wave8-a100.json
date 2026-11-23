@@ -1,0 +1,153 @@
+{
+  "date": "2026-11-23",
+  "environment_scope": "colab_a100_single_gpu_dev_and_sm80_wave8_qualification",
+  "host": "colab-a100-sxm4-80gb (dp=1 qualification) + colab-a100-sxm4-40gb (dp=1 28-run screening); VM131 production :18420 pid 3738679 untouched",
+  "gpus": "1x NVIDIA A100-SXM4-80GB (80 GiB HBM2e @ 2,039 GB/s nominal / 1,593 MHz mem, 108 SMs, 400 W cap, SM80, CUDA 13.0) for interleaved qualification; 1x NVIDIA A100-SXM4-40GB (40 GiB HBM2 @ 1,555 GB/s, 108 SMs, 400 W) for 28-run single-lever screening",
+  "hardware_separation_note": "Per docs/colab-a100-dev.md and AGENTS.md, this receipt records 108-SM 400W Colab A100 single-GPU SM80 Wave-8 screening (40 GiB HBM2) and interleaved Wave-7 vs Wave-8 qualification (80 GiB HBM2e) separately from VM131 2x CMP 170HX 74-SM 175W DP=2 receipts (baselines/2026-11-22-inkling2-wave2-wave3-vm131.json) and 40 GiB Wave-7 receipts (baselines/2026-11-23-inkling2-wave7-a100.json). Frozen Wave-7 (297175c / 02f7ff2) binaries and 122-entry kernel packs were re-measured live in immediate w7_frozen -> w8_qual -> w7_frozen brackets on the exact same 80 GiB A100-SXM4-80GB instance before keeping inkling-w8 warm for immediate Wave-9 staging.",
+  "model": "thinkingmachines/Inkling-2-Mini",
+  "baseline_wave7_commit": "297175c46768f375ebf060d82b19651a60e6d20d",
+  "baseline_wave7_code_commit": "02f7ff20fee170beb481b5f1a19d40743d98e3a0",
+  "wave8_code_commit": "216d944b30cdaaac154c284a56b474fc9ebf1dee",
+  "merged_units": {
+    "IK33": "a7691409a8925a0ce4f86b2b10afee60f03e3193",
+    "IK34": "74140bd7279d0c6b2eca117f2b792ea83ae72ce3",
+    "IK35": "eecb3103d8f6e506dd7b47628311a964b5818e7d",
+    "IK36": "216d944b30cdaaac154c284a56b474fc9ebf1dee"
+  },
+  "methodology": "sybil-solutions/inference-optimisation-skill + colab-operator: 28-run single-lever screening pass on A100-SXM4-40GB + M<=64 regime calibration (216d944) followed by frozen Wave-7 (297175c) vs calibrated Wave-8 (216d944) interleaved w7_frozen -> w8_qual -> w7_frozen qualification across 27 sm80-generate runs + 6 sm80-serve --dp 1 trials (8K/16-slot & 122K/3-slot) + 2 nsys node traces on A100-SXM4-80GB (63 total Wave-8 ledger runs)",
+  "kernels_verified_sm80": {
+    "status": "PASS",
+    "total_manifest_entries": 128,
+    "spills_bytes": 0,
+    "stack_frame_bytes": 0,
+    "marlin_moe": { "manifest_entries": 11, "spills_bytes": 0 },
+    "marlin_moe_fast": { "manifest_entries": 17, "spills_bytes": 0 },
+    "inkling_moe_cuda": { "manifest_entries": 27, "spills_bytes": 0, "execute_parity": "PASS" },
+    "inkling_attn_cuda": {
+      "manifest_entries": 16,
+      "spills_bytes": 0,
+      "execute_parity": "PASS",
+      "added_in_ik33": {
+        "inkling_global_prefill_bm20_weighted_cuda": {
+          "regs": 166,
+          "smem_bytes": 38912,
+          "ctas_per_sm": 3,
+          "pre32k_total_ms": 690.42,
+          "pre32k_w7_unweighted_ms": 715.94
+        }
+      }
+    },
+    "inkling_ops_cuda": {
+      "manifest_entries": 57,
+      "spills_bytes": 0,
+      "execute_parity": "PASS (57/57 passed)",
+      "added_in_ik34": {
+        "static_sconv4_moe_epilogue_vec8_cuda": { "regs": 60, "smem_bytes": 1024, "k3_avg_us": 8.62, "default_enabled": false },
+        "static_sconv4_moe_epilogue_tiled_cuda": { "regs": 53, "smem_bytes": 1024, "m47_avg_us": 49.44, "default_enabled": false },
+        "sconv4_advance_state_moe_cuda": { "regs": 41, "smem_bytes": 1024, "m47_avg_us": 4.88, "default_enabled": false },
+        "attn_residual_fast_v3_cuda": { "regs": 48, "smem_bytes": 47536, "ctas_per_sm": 3, "k3_avg_us": 12.52 },
+        "attn_residual_rmsnorm_bf16_v3_cuda": { "regs": 48, "smem_bytes": 47536, "ctas_per_sm": 3, "k3_avg_us": 13.33 }
+      }
+    }
+  },
+  "qualified_winning_flags": {
+    "common": [
+      "--marlin-moe-fast",
+      "--marlin-moe-fast-kernels build/kernels/marlin_moe_fast",
+      "--inkling-prefill-bm20",
+      "--inkling-bm20-multiwave",
+      "--inkling-bm20-weighted",
+      "--inkling-verify-bm5",
+      "--inkling-prefill-last-logits",
+      "--inkling-greedy-argmax",
+      "--inkling-fused-proj",
+      "--inkling-fast-ops",
+      "--inkling-fast-ops-v2",
+      "--inkling-attnres-v3",
+      "--inkling-moe-m16",
+      "--inkling-moe-m32",
+      "--inkling-moe-m32-n256",
+      "--inkling-moe-fused-swiglu",
+      "--inkling-moe-fused-router",
+      "--inkling-fused-moe-sconv",
+      "--inkling-swa-splitk",
+      "--inkling-swa-splitk-fast",
+      "--inkling-batched-mgate",
+      "--inkling-serve-graphs",
+      "--dspark-cuda-graph",
+      "--dspark-fast-draft",
+      "--dspark-fold-cache .local/hillclimb-inkling2/fold-cache"
+    ],
+    "long_context_and_prefill_chunk": 1024,
+    "serve_8k_16slot_prefill_chunk": 256
+  },
+  "single_lever_screen_40gb_hbm2": {
+    "w7_frozen_flanking_mean": {
+      "k0_short_tok_s": 92.48,
+      "k3_short_tok_s": 150.51,
+      "k7_math_tok_s": 215.28,
+      "pre32k_tok_s": 6653.7
+    },
+    "w8_bm20_weighted_only": {
+      "k0_short_tok_s": 92.61,
+      "pre32k_tok_s": 6694.8,
+      "pre32k_gain_pct": 0.62
+    },
+    "w8_attnres_v3_only": {
+      "k3_short_tok_s": 150.82,
+      "k7_math_tok_s": 219.26,
+      "k7_math_median_ms": 17.925,
+      "k7_gain_pct": 1.85,
+      "pre32k_tok_s": 6630.2
+    },
+    "w8_moe_sconv_v2_only": {
+      "k3_short_tok_s": 151.43,
+      "k7_math_tok_s": 215.78,
+      "pre32k_tok_s": 6500.5
+    }
+  },
+  "rejected_or_calibrated_levers": {
+    "inkling_fused_moe_sconv_v2": {
+      "flag": "--inkling-fused-moe-sconv-v2",
+      "default": false,
+      "reason": "Gating MOE_SCONV_TILED to M<=64 eliminated the -2.30% M=1024 32K prefill drag, but nsys_w8_k3_nodes on 80GB HBM2e showed MOE_SCONV_TILED + sconv4_advance_state_moe still ran 54.3 us/visit at M=32..64 (vs 7.5 us/visit for moe_reduce_top8_vec8 + static_sconv4_epilogue_par), causing -3.21% on serve_c8 (612.2 -> 592.5 tok/s), while MOE_SCONV_VEC8 at m==b (M=1) added +2 us/visit vs 0-smem MOE_SCONV_W16 (-1.02% on k=0). Pruned from the forward Wave-9 base stack; kept opt-in default=false."
+    }
+  },
+  "interleaved_qualification_80gb_hbm2e": {
+    "sm80_serve_8k_16slot": {
+      "vram_mib": 27318,
+      "vram_delta_vs_w7_mib": 0,
+      "rss_mib": 668.5,
+      "c1": { "w7_flanking_tok_s": [170.76, 166.66], "w7_mean_tok_s": 168.71, "w8_tok_s": 176.51, "gain_pct": 4.62, "w8_med_decode_tok_s": 181.62, "pct_of_ceiling": 49.58 },
+      "c4": { "w7_flanking_tok_s": [349.47, 376.58], "w7_mean_tok_s": 363.02, "w8_tok_s": 371.25, "gain_pct": 2.27, "pct_of_ceiling": 52.77 },
+      "c8": { "w7_flanking_tok_s": [620.17, 604.17], "w7_mean_tok_s": 612.17, "w8_tok_s": 592.54, "gain_pct": -3.21, "pct_of_ceiling": 55.74 },
+      "c14": { "w7_flanking_tok_s": [886.94, 904.68], "w7_mean_tok_s": 895.81, "w8_tok_s": 883.76, "gain_pct": -1.35, "pct_of_ceiling": 54.45 },
+      "mixed_c8": { "w7_flanking_tok_s": [576.65, 567.27], "w7_mean_tok_s": 571.96, "w8_tok_s": 572.0, "gain_pct": 0.01 }
+    },
+    "sm80_serve_122k_3needle": {
+      "vram_mib": 34426,
+      "vram_delta_vs_w7_mib": 0,
+      "prompt_tokens": 121902,
+      "needles_found": "3/3",
+      "w7_flanking_ttft_s": [22.9, 22.944],
+      "w7_mean_ttft_s": 22.922,
+      "w8_ttft_s": 22.808,
+      "w7_mean_prefill_tok_s": 5318.2,
+      "w8_prefill_tok_s": 5344.8,
+      "gain_vs_w7_pct": 0.5,
+      "speedup_vs_i10_x": 6.51,
+      "pct_of_ceiling": 82.65,
+      "warm_cached_tokens": 121856,
+      "warm_ttft_s": 0.605
+    },
+    "sm80_generate": {
+      "k0_short": { "w7_mean_tok_s": 99.42, "w8_tok_s": 98.41, "w7_med_ms": 10.0585, "w8_med_ms": 10.162, "first_diff_vs_w7": null, "pct_of_ceiling": 34.29 },
+      "k3_short": { "w7_mean_tok_s": 165.34, "w8_tok_s": 164.89, "w7_med_ms": 14.435, "w8_med_ms": 14.535, "mean_accepted": 1.481 },
+      "k7_math": { "w7_flanking_tok_s": [240.96, 235.68], "w7_mean_tok_s": 238.32, "w8_tok_s": 237.34, "w7_mean_med_ms": 16.53, "w8_med_ms": 16.407, "mean_accepted": 3.125, "first_diff_vs_w7": null, "pct_of_ceiling": 72.8 },
+      "pre_15k": { "w7_mean_tok_s": 7040.4, "w8_tok_s": 7028.3, "top1_token": 200008, "speedup_vs_i10_x": 4.03, "pct_of_ceiling": 69.05 },
+      "pre_32k": { "w7_mean_tok_s": 6916.7, "w8_tok_s": 6922.6, "top1_token": 200008, "speedup_vs_w0_x": 3.13, "pct_of_ceiling": 73.59 },
+      "pre_64k": { "w7_flanking_tok_s": [6265.5, 6259.4], "w7_mean_tok_s": 6262.45, "w8_tok_s": 6316.0, "gain_pct": 0.85, "top1_token": 200008, "pct_of_ceiling": 75.64 },
+      "pre_122k": { "w7_flanking_tok_s": [5284.6, 5279.1], "w7_mean_tok_s": 5281.85, "w8_tok_s": 5310.9, "gain_pct": 0.55, "top1_token": 200008, "pct_of_ceiling": 82.12 }
+    }
+  }
+}
