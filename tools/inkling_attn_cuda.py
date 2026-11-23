@@ -65,11 +65,14 @@ STATIC_SMEM_BUDGETS: dict[str, int] = {
     "inkling_swa_attn_split_cuda": 20_720,
     "inkling_global_attn_split_cuda": 19_440,
     "inkling_global_attn_merge_cuda": 0,
+    "inkling_global_attn_merge_fast_cuda": 0,
     "inkling_swa_prefill_bm5_cuda": 26_592,
     "inkling_swa_prefill_bm5_split_cuda": 27_872,
     "inkling_global_prefill_bm5_cuda": 26_592,
     "inkling_swa_prefill_bm20_cuda": 37_104,
     "inkling_swa_prefill_bm20_split_cuda": 43_008,
+    "inkling_swa_prefill_bm20_tc_cuda": 38_912,
+    "inkling_swa_prefill_bm20_tc_split_cuda": 38_912,
     "inkling_global_prefill_bm20_cuda": 38_128,
     "inkling_global_prefill_bm20_weighted_cuda": 38_912,
     "inkling_global_prefill_bm80_cuda": 0,
@@ -299,19 +302,11 @@ KERNEL_CONFIGS: list[
             "BN": BN,
         },
     ),
-    (
-        "inkling_global_attn_merge_cuda",
-        REL_ATTN_CUBIN,
-        GLOBAL_MERGE_ARGUMENTS,
-        NUM_WARPS,
-        1,
-        0,
-        "(M, 6, 1)",
-        {
-            "HEADS": HEADS,
-            "D": HEAD_DIM,
-        },
-    ),
+    *[
+        (name, REL_ATTN_CUBIN, GLOBAL_MERGE_ARGUMENTS, NUM_WARPS, 1, 0,
+         "(M, 6, 1)", {"HEADS": HEADS, "D": HEAD_DIM})
+        for name in ("inkling_global_attn_merge_cuda", "inkling_global_attn_merge_fast_cuda")
+    ],
     *[
         (
             f"inkling_{kind}_prefill_bm{group_size}_cuda", REL_ATTN_CUBIN, arguments,
@@ -329,6 +324,15 @@ KERNEL_CONFIGS: list[
             ("global", GLOBAL_PREFILL_BM5_ARGUMENTS, "(M, N, 8)", {}),
         )
     ],
+    (
+        "inkling_swa_prefill_bm20_tc_cuda", REL_ATTN_CUBIN, SWA_PREFILL_BM5_ARGUMENTS,
+        NUM_WARPS, 2, 0, "(M, 8, 1)",
+        {
+            "HEADS": HEADS, "KV_HEADS": KV_HEADS, "GQA": GQA, "D": HEAD_DIM,
+            "D_REL": D_REL, "REL_EXTENT": REL_EXTENT, "BN": BN, "BM_Q": BM20_Q,
+            "SLIDING_WINDOW": SLIDING_WINDOW, "SWA_RING_USES_SLOT_STRIDE": 1,
+        },
+    ),
     (
         "inkling_global_prefill_bm20_weighted_cuda", REL_ATTN_CUBIN, GLOBAL_PREFILL_BM5_ARGUMENTS,
         NUM_WARPS, 2, 0, "(M, N, 8)",
@@ -361,6 +365,7 @@ KERNEL_CONFIGS: list[
             ("inkling_swa_attn_split_cuda", GLOBAL_SPLIT_ARGUMENTS, {}),
             ("inkling_swa_prefill_bm5_split_cuda", GLOBAL_PREFILL_BM5_ARGUMENTS, {"BM_Q": BM_Q}),
             ("inkling_swa_prefill_bm20_split_cuda", GLOBAL_PREFILL_BM5_ARGUMENTS, {"BM_Q": BM20_Q}),
+            ("inkling_swa_prefill_bm20_tc_split_cuda", GLOBAL_PREFILL_BM5_ARGUMENTS, {"BM_Q": BM20_Q}),
         )
     ],
     (
@@ -629,6 +634,8 @@ def verify_ptxas_stats(
         if name in (
             "inkling_swa_prefill_bm20_cuda",
             "inkling_swa_prefill_bm20_split_cuda",
+            "inkling_swa_prefill_bm20_tc_cuda",
+            "inkling_swa_prefill_bm20_tc_split_cuda",
             "inkling_global_prefill_bm20_cuda",
             "inkling_global_prefill_bm20_weighted_cuda",
             "inkling_global_prefill_bm80_cuda",

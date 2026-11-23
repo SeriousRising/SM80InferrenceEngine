@@ -3,7 +3,7 @@
 
 Default behavior is a safe dry-run that touches no GPU, writes no files, and prints
 the planned parity matrix, boundary coverage, and static shared-memory budgets as JSON.
-Pass `--execute --kernels DIR` on an SM80 GPU host to compare all 15 CUDA kernels
+Pass `--execute --kernels DIR` on an SM80 GPU host to compare all 19 CUDA kernels
 against the exact mathematical oracles in `tools/reference_inkling2.py`:
   - `inkling_qkv_prep_cuda` + `inkling_rel_logits_cuda` (SWA wrap, Global `pos > 8192` tau)
   - `inkling_swa_attn_cuda` + `inkling_swa_prefill_bm5_cuda` (SWA-1024 ring wrap, `BM_Q=5`, dynamic sink)
@@ -13,6 +13,9 @@ against the exact mathematical oracles in `tools/reference_inkling2.py`:
   - `inkling_{swa,global}_prefill_bm20_cuda` (four query-owning warps, partial groups and splits)
   - `inkling_global_prefill_bm20_weighted_cuda` (weighted splits, reversed query groups)
   - `inkling_swa_prefill_bm20_split_cuda` + `inkling_global_prefill_bm80_cuda`
+  - `inkling_swa_prefill_bm20_tc_cuda` + `inkling_swa_prefill_bm20_tc_split_cuda`
+    (Tensor Core relative bias, with a scalar path for non-contiguous positions)
+  - `inkling_global_attn_merge_fast_cuda` (bit-exact merge across the warp and two-pass paths)
   - `dspark_ctx_kv_rope_cache_cuda` + `dspark_bidir_block_attn_cuda` (NeoX RoPE, SWA ring +
     Global persistent KV, bidirectional block-8 unmasked attention)
 """
@@ -96,6 +99,11 @@ BM20_SPLITS = (1, 4, 16)
 BM20_WEIGHTED_KERNEL = "inkling_global_prefill_bm20_weighted_cuda"
 BM20_WEIGHTED_SPLITS = (1, 2, 3, 4, 6, 8, 16)
 BM20_WEIGHTED_REL_EXTENTS = (0, REL_EXTENT)
+SWA_BM20_TC_KERNEL = "inkling_swa_prefill_bm20_tc_cuda"
+SWA_BM20_TC_SPLIT_KERNEL = "inkling_swa_prefill_bm20_tc_split_cuda"
+SWA_BM20_TC_REL_EXTENTS = (0, 17, REL_EXTENT)
+FAST_MERGE_KERNEL = "inkling_global_attn_merge_fast_cuda"
+FAST_MERGE_SPLITS = (*range(1, 33), 33, 64)
 EMPTY_SPLIT_SINK = 0.0439453125  # BF16 value that loses a float32 ULP in the log-base round trip.
 BM80_KERNEL = "inkling_global_prefill_bm80_cuda"
 BM80_MAX_DYNAMIC_SMEM_BYTES = 99 * 1024
@@ -188,6 +196,32 @@ def bm20_prefill_cases():
         positions = np.array([0, 1, 2, *tail], dtype=np.int32)
         slots = np.repeat(np.array([1, 0], dtype=np.int32), [3, len(tail)])
         yield label, [0, 3, len(positions)], slots, positions
+
+
+def fast_merge_inputs(rng: np.random.Generator, splits: int) -> tuple[np.ndarray, ...]:
+    shape = (2, splits, HEADS)
+    o = rng.standard_normal((*shape, HEAD_DIM), dtype=np.float32)
+    m = rng.standard_normal(shape, dtype=np.float32) * 3
+    l = rng.uniform(0.5, 64, size=shape).astype(np.float32)
+    gate = bf16_round(rng.standard_normal((shape[0], HEADS, HEAD_DIM), dtype=np.float32))
+    l[0, 1::3, 1::2] = -1
+    l[1, ::2, :] = 0
+    l[1, :, 1::2] = 0  # Entirely empty heads.
+    l[1, 0, 0] = np.nan
+    m[l > 0] -= 4
+    if splits >= 2:
+        # A normalization close to a BF16 midpoint distinguishes a fused add.
+        l[0, :, 0] = 0
+        l[0, :2, 0] = [5.0296903, 8.86554]
+        m[0, :2, 0] = [0, -1]
+        o[0, 0, 0] = 8.323527
+        o[0, 1, 0] = 0
+        gate[0, 0] = 0
+        m[0, -1, 2] = np.inf
+    empty = ~(l > 0)
+    m[empty] = np.nan
+    o[empty] = np.nan
+    return o, m, l, gate
 
 
 def bm80_prefill_cases():
@@ -303,6 +337,13 @@ def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> 
             }
             for label, seq_starts, _, positions in bm20_prefill_cases()
         ],
+        "swa_bm20_tc": {
+            "kernels": [SWA_BM20_TC_KERNEL, SWA_BM20_TC_SPLIT_KERNEL],
+            "cases": [case[0] for case in bm20_prefill_cases()] + ["cancellation_keys"],
+            "splits": list(BM20_SPLITS),
+            "rel_extents": list(SWA_BM20_TC_REL_EXTENTS),
+        },
+        "fast_merge_splits": list(FAST_MERGE_SPLITS),
         "bm20_weighted_prefill_matrix": [
             {
                 "case": label,
@@ -774,6 +815,116 @@ def check_swa_chunk_wrap(driver, fns, device, stream, scale) -> list[dict[str, A
             else:
                 np.testing.assert_array_equal(output, sequential)
                 results.append({"start": start, "group": width, "max_abs_err": 0.0})
+    return results
+
+
+def check_swa_bm20_tc(driver, fns, device, stream, scale) -> list[dict[str, Any]]:
+    import torch
+
+    rng = np.random.default_rng(3701)
+    stride = SWA_CHUNK_RING_STRIDE
+
+    def random_bf16(shape, std):
+        return bf16_round(rng.standard_normal(shape, dtype=np.float32) * np.float32(std))
+
+    def cases():
+        k = random_bf16((2, stride, KV_HEADS, HEAD_DIM), 0.35)
+        v = random_bf16(k.shape, 0.35)
+        proj = random_bf16((D_REL, REL_EXTENT), 0.3)
+        proj[0, -1] = 10
+        for label, seq_starts, slots, pos in bm20_prefill_cases():
+            shape = (len(pos), HEADS)
+            q = random_bf16((*shape, HEAD_DIM), 0.35)
+            r = random_bf16((*shape, D_REL), 0.35)
+            r[:, :, 0] = 1
+            sink = random_bf16(shape, 1.5)
+            sink[pos < BN] = EMPTY_SPLIT_SINK
+            gate = random_bf16(q.shape, 0.8)
+            for extent in SWA_BM20_TC_REL_EXTENTS:
+                yield label, seq_starts, slots, pos, extent, (q, r, proj[:, :extent], sink, gate, k, v)
+        for position, dominant_key, logit in SWA_SPLIT_CANCELLATION_CASES:
+            data = swa_split_cancellation_inputs(position, dominant_key=dominant_key,
+                                                 dominant_logit=logit, stride=stride)
+            label = f"cancellation_keys_{position}_{dominant_key}_{logit}"
+            yield label, [0, 1], np.zeros(1, np.int32), np.array([position], np.int32), REL_EXTENT, data
+
+    results = []
+    for label, seq_starts, slots, pos, extent, data in cases():
+        q, r, proj, sink, gate, k, v = data
+        ref = reference_inkling_attn(q, r, proj, sink, gate, k, v, slots, pos, is_sliding=True,
+                                    rel_extent=extent, scale=scale)
+        # A non-null device pointer keeps the launch ABI valid for an unused extent-zero projection.
+        proj_arg = proj if extent else np.zeros(1, dtype=np.float32)
+        q_t, r_t, p_t, sink_t, gate_t, k_t, v_t = (
+            _np_to_bf16_tensor(arr, device) for arr in (q, r, proj_arg, sink, gate, k, v)
+        )
+        starts, lens = build_prefill_groups(seq_starts, BM20_Q)
+        indices = [torch.tensor(a, dtype=torch.int32, device=device) for a in (slots, pos, starts, lens)]
+        kv = [k_t, v_t, *indices]
+        sizes = [stride, SLIDING_WINDOW, extent]
+        block = (128, 1, 1)
+        out = torch.full(q.shape, float("nan"), dtype=torch.bfloat16, device=device)
+        driver.launch(fns[SWA_BM20_TC_KERNEL], (len(starts), KV_HEADS, 1), block, 0,
+                      [q_t, r_t, p_t, sink_t, gate_t, *kv, out, *sizes, scale], stream)
+        torch.cuda.synchronize(device)
+        direct = _bf16_tensor_to_np(out)
+        np.testing.assert_allclose(direct, ref, rtol=SWA_SPLIT_RTOL, atol=SWA_SPLIT_VS_UNSPLIT_ATOL,
+                                   equal_nan=False, err_msg=f"{label}, extent={extent}: TC direct")
+        small_group_rows = []
+        for start, length in zip(starts, lens, strict=True):
+            if pos[start:start + length].max() < BN:
+                small_group_rows.extend(range(start, start + length))
+        for splits in BM20_SPLITS:
+            shape = (len(pos), splits, HEADS)
+            partials = [torch.full(s, float("nan"), dtype=torch.float32, device=device)
+                        for s in ((*shape, HEAD_DIM), shape, shape)]
+            driver.launch(fns[SWA_BM20_TC_SPLIT_KERNEL], (len(starts), splits, KV_HEADS), block, 0,
+                          [q_t, r_t, p_t, sink_t, *kv, *partials, *sizes, splits, scale], stream)
+            merge = fns.get(FAST_MERGE_KERNEL, fns["inkling_global_attn_merge_cuda"])
+            out.fill_(float("nan"))
+            driver.launch(merge, (len(pos), HEADS // 4, 1), block, 0,
+                          [*partials, gate_t, out, splits], stream)
+            torch.cuda.synchronize(device)
+            merged = _bf16_tensor_to_np(out)
+            context = f"{label}, extent={extent}, splits={splits}"
+            if label.startswith("cancellation_keys"):
+                assert_swa_split_parity(merged, ref, direct, label=context)
+            else:
+                np.testing.assert_allclose(merged, ref, rtol=SWA_SPLIT_RTOL, atol=SWA_SPLIT_ORACLE_ATOL,
+                                           equal_nan=False, err_msg=context)
+            if splits > 1 and small_group_rows:
+                o, m, l = (tensor.cpu().numpy()[small_group_rows] for tensor in partials)
+                np.testing.assert_array_equal(m[:, 0].view(np.uint32), sink[small_group_rows].view(np.uint32))
+                np.testing.assert_array_equal(l[:, 0], 1)
+                np.testing.assert_array_equal(o[:, 0], 0)
+                np.testing.assert_array_equal(l[:, 1:-1], 0)
+            results.append({"case": label, "rel_extent": extent, "splits": splits,
+                            "max_abs_err": float(np.max(np.abs(merged - ref)))})
+    return results
+
+
+def check_fast_merge(driver, fns, device, stream) -> list[dict[str, int]]:
+    import torch
+
+    rng = np.random.default_rng(3702)
+    results = []
+    for splits in FAST_MERGE_SPLITS:
+        o, m, l, gate = fast_merge_inputs(rng, splits)
+        args = [torch.from_numpy(arr).to(device) for arr in (o, m, l)]
+        args.append(_np_to_bf16_tensor(gate, device))
+        outputs = []
+        for kernel in ("inkling_global_attn_merge_cuda", FAST_MERGE_KERNEL):
+            out = torch.full(gate.shape, float("nan"), dtype=torch.bfloat16, device=device)
+            driver.launch(fns[kernel], (gate.shape[0], HEADS // 4, 1), (128, 1, 1), 0,
+                          [*args, out, splits], stream)
+            outputs.append(out)
+        torch.cuda.synchronize(device)
+        before, after = (_bf16_tensor_to_np(out) for out in outputs)
+        if not np.isfinite(after).all():
+            raise AssertionError(f"nonfinite merge output for {splits} splits")
+        np.testing.assert_array_equal(after.view(np.uint32), before.view(np.uint32),
+                                      err_msg=f"fast merge with {splits} splits")
+        results.append({"splits": splits, "max_bf16_ulp": 0})
     return results
 
 
@@ -1498,6 +1649,16 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                     result["dominant_logit"] = dominant_logit
                 results["swa_split"].append(result)
 
+    if SWA_BM20_TC_KERNEL in fns and SWA_BM20_TC_SPLIT_KERNEL in fns:
+        results["swa_bm20_tc"] = check_swa_bm20_tc(driver, fns, device, stream, scale)
+    else:
+        results["skipped_kernels"].extend(
+            name for name in (SWA_BM20_TC_KERNEL, SWA_BM20_TC_SPLIT_KERNEL) if name not in fns
+        )
+    if FAST_MERGE_KERNEL in fns:
+        results["fast_merge"] = check_fast_merge(driver, fns, device, stream)
+    else:
+        results["skipped_kernels"].append(FAST_MERGE_KERNEL)
     return results
 
 
