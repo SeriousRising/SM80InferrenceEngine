@@ -3101,3 +3101,333 @@ extern "C" __global__ void __launch_bounds__(THREADS, 5) message_gate_apply_fg_r
       out[d] = f32_to_bf16((apply_gate(h[d], m[d], fg[d], fg[h64 + d]) * inv) * bf16_to_f32(w[d]));
   }
 }
+
+namespace {
+constexpr int FIR_WARP_CHANNELS = 16;
+constexpr int FIR_PREFILL_CHANNELS = THREADS * 4;
+
+__device__ __forceinline__ float4 fir_unpack4(uint2 bits) {
+  return {packed_bf16_lo(bits.x), packed_bf16_hi(bits.x),
+          packed_bf16_lo(bits.y), packed_bf16_hi(bits.y)};
+}
+
+__device__ __forceinline__ uint32_t fir_bf16_pair(float lo, float hi) {
+  return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u);
+}
+
+__device__ __forceinline__ uint2 fir_pack4(float4 v) {
+  return {fir_bf16_pair(v.x, v.y), fir_bf16_pair(v.z, v.w)};
+}
+
+__device__ __forceinline__ float4 fir_load4(const __nv_bfloat16* p) {
+  return fir_unpack4(*reinterpret_cast<const uint2*>(p));
+}
+
+// Keep vector stores when ptxas schedules the four channels independently.
+__device__ __forceinline__ void fir_store4(__nv_bfloat16* p, float4 v) {
+  const uint2 bits = fir_pack4(v);
+#if defined(__CUDA_ARCH__)
+  asm volatile("st.global.v2.u32 [%0], {%1, %2};"
+               :: "l"(__cvta_generic_to_global(p)), "r"(bits.x), "r"(bits.y) : "memory");
+#else
+  *reinterpret_cast<uint2*>(p) = bits;
+#endif
+}
+
+__device__ __forceinline__ void fir_store4(float* p, float4 v) {
+#if defined(__CUDA_ARCH__)
+  asm volatile("st.global.v4.f32 [%0], {%1, %2, %3, %4};"
+               :: "l"(__cvta_generic_to_global(p)), "f"(v.x), "f"(v.y),
+                  "f"(v.z), "f"(v.w) : "memory");
+#else
+  *reinterpret_cast<float4*>(p) = v;
+#endif
+}
+
+__device__ __forceinline__ float fir_epilogue(FirTaps taps, float4 w, float residual, int mode) {
+  const auto [h0, h1, h2, xt] = taps;
+  // The scalar SM80 kernels round tap 1's product, then fuse taps 0, 2 and 3.
+  const float conv01 = __fmaf_rn(h0, w.x, __fmul_rn(h1, w.y));
+  const float conv012 = __fmaf_rn(h2, w.z, conv01);
+  const float conv = __fmaf_rn(xt, w.w, conv012);
+  float y = bf16_to_f32(f32_to_bf16(__fmul_rn(__fadd_rn(conv, xt), rsqrtf(5.0f))));
+  if (mode >= 2) y = __fadd_rn(residual, y);
+  if (mode == 3) y = bf16_to_f32(f32_to_bf16(y));
+  return y;
+}
+
+__device__ __forceinline__ float4 fir_scalar_weights(const __nv_bfloat16* w) {
+  return {bf16_to_f32(w[0]), bf16_to_f32(w[1]), bf16_to_f32(w[2]), bf16_to_f32(w[3])};
+}
+
+template<int Channels>
+__device__ __forceinline__ bool fir_kv_tile(int C, bool& value, int64_t& c0) {
+  if (C <= 0) return false;
+  const unsigned tiles = 1 + (C - 1) / Channels;
+  value = blockIdx.y >= tiles;
+  const unsigned tile = blockIdx.y - (value ? tiles : 0);
+  c0 = int64_t(tile) * Channels;
+  return tile < tiles;
+}
+
+struct FirWarpTile {
+  float4 state[3][4];
+  uint2 weights[FIR_WARP_CHANNELS];
+  float4 input[4], residual[4], output[4];
+};
+
+__device__ __forceinline__ float fir_lane(const float4* tile, int lane) {
+  return reinterpret_cast<const float*>(tile)[lane];
+}
+
+__device__ __forceinline__ void fir_set_lane(float4* tile, int lane, float value) {
+  reinterpret_cast<float*>(tile)[lane] = value;
+}
+
+template<bool Kv>
+__device__ __forceinline__ void fir_sequence(
+    const __nv_bfloat16* x, const __nv_bfloat16* weights, float* state, float* window,
+    const float* residual, float* out, __nv_bfloat16* bfout, const int32_t* slots,
+    const int32_t* starts, int B, int C, int64_t c0, int stride, int window_stride,
+    int record_window, int mode) {
+  const int64_t b = blockIdx.x;
+  if (b >= B || c0 >= C) return;
+  const int64_t start = starts[b], end = starts[b + 1];
+  const int slot = slots[b];
+  if (end <= start || slot < 0) return;
+
+  state += int64_t(slot) * 3 * C + c0;
+  window = record_window && window_stride >= 3
+      ? window + int64_t(slot) * window_stride * C + c0 : nullptr;
+  weights += 4 * c0;
+  const int lane = threadIdx.x;
+  const bool vector = (C & 15) == 0 && (stride & 7) == 0 &&
+      aligned_16(x) && aligned_16(weights) && aligned_16(state) && aligned_16(window) &&
+      (Kv ? aligned_16(bfout) : aligned_16(out) &&
+       (mode == 1 || aligned_16(residual)) && (mode != 3 || aligned_16(bfout)));
+  if (!vector) {
+    if (lane >= FIR_WARP_CHANNELS || c0 + lane >= C) return;
+    FirTaps h{state[lane], state[int64_t(C) + lane], state[2LL * C + lane], 0.0f};
+    if (window) {
+      window[lane] = h.h0;
+      window[int64_t(C) + lane] = h.h1;
+      window[2LL * C + lane] = h.h2;
+    }
+    const float4 w = fir_scalar_weights(weights + 4 * lane);
+#pragma unroll 1
+    for (int64_t tok = start; tok < end; ++tok) {
+      const int64_t c = c0 + lane, idx = tok * C + c, row = tok - start + 3;
+      h.xt = bf16_to_f32(x[tok * stride + c]);
+      if (window && row < window_stride) window[row * C + lane] = h.xt;
+      const float y = fir_epilogue(h, w, !Kv && mode >= 2 ? residual[idx] : 0.0f, mode);
+      if (Kv || mode == 3) bfout[idx] = f32_to_bf16(y);
+      if constexpr (!Kv) out[idx] = y;
+      h = {h.h1, h.h2, h.xt, 0.0f};
+    }
+    state[lane] = h.h0;
+    state[int64_t(C) + lane] = h.h1;
+    state[2LL * C + lane] = h.h2;
+    return;
+  }
+
+  __shared__ FirWarpTile tile;
+  if (lane < 8) {
+    const auto w = reinterpret_cast<const uint4*>(weights)[lane];
+    tile.weights[2 * lane] = {w.x, w.y};
+    tile.weights[2 * lane + 1] = {w.z, w.w};
+  }
+  if (lane < 4) {
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+      const float4 h = reinterpret_cast<const float4*>(state + int64_t(i) * C)[lane];
+      tile.state[i][lane] = h;
+      if (window) reinterpret_cast<float4*>(window + int64_t(i) * C)[lane] = h;
+    }
+  }
+  __syncwarp();
+
+  FirTaps h{};
+  float4 w{};
+  if (lane < FIR_WARP_CHANNELS) {
+    h = {fir_lane(tile.state[0], lane), fir_lane(tile.state[1], lane),
+         fir_lane(tile.state[2], lane), 0.0f};
+    w = fir_unpack4(tile.weights[lane]);
+  }
+  for (int64_t tok = start; tok < end; ++tok) {
+    const int64_t idx = tok * C + c0, row = tok - start + 3;
+    if (lane < 2) {
+      const auto bits = reinterpret_cast<const uint4*>(x + tok * stride + c0)[lane];
+      const float4 lo = fir_unpack4({bits.x, bits.y}), hi = fir_unpack4({bits.z, bits.w});
+      tile.input[2 * lane] = lo;
+      tile.input[2 * lane + 1] = hi;
+      if (window && row < window_stride) {
+        auto* dst = reinterpret_cast<float4*>(window + row * C);
+        dst[2 * lane] = lo;
+        dst[2 * lane + 1] = hi;
+      }
+    }
+    if (!Kv && mode >= 2 && lane < 4)
+      tile.residual[lane] = reinterpret_cast<const float4*>(residual + idx)[lane];
+    __syncwarp();
+    if (lane < FIR_WARP_CHANNELS) {
+      h.xt = fir_lane(tile.input, lane);
+      const float r = !Kv && mode >= 2 ? fir_lane(tile.residual, lane) : 0.0f;
+      fir_set_lane(tile.output, lane, fir_epilogue(h, w, r, mode));
+      h = {h.h1, h.h2, h.xt, 0.0f};
+    }
+    __syncwarp();
+    if (!Kv && lane < 4)
+      reinterpret_cast<float4*>(out + idx)[lane] = tile.output[lane];
+    if ((Kv || mode == 3) && lane < 2) {
+      const uint2 lo = fir_pack4(tile.output[2 * lane]), hi = fir_pack4(tile.output[2 * lane + 1]);
+      store_bf16_vec8(bfout + idx + 8 * lane, {lo.x, lo.y, hi.x, hi.y});
+    }
+  }
+  if (lane < FIR_WARP_CHANNELS) {
+    fir_set_lane(tile.state[0], lane, h.h0);
+    fir_set_lane(tile.state[1], lane, h.h1);
+    fir_set_lane(tile.state[2], lane, h.h2);
+  }
+  __syncwarp();
+  if (lane < 4) {
+#pragma unroll
+    for (int i = 0; i < 3; ++i)
+      reinterpret_cast<float4*>(state + int64_t(i) * C)[lane] = tile.state[i][lane];
+  }
+}
+
+template<bool Kv>
+__device__ __forceinline__ void fir_token(
+    const __nv_bfloat16* x, const __nv_bfloat16* weights, const float* state, const float* residual,
+    float* out, __nv_bfloat16* bfout, const int32_t* slots, const int32_t* starts,
+    int B, int C, int64_t c0, int stride, int mode) {
+  const int64_t tok = blockIdx.x;
+  if (c0 >= C || B <= 0 || tok >= starts[B]) return;
+  int lo = 0, hi = B;
+  while (lo + 1 < hi) {
+    const int mid = lo + (hi - lo) / 2;
+    if (starts[mid] <= tok) lo = mid;
+    else hi = mid;
+  }
+  const int slot = slots[lo];
+  const int64_t t = tok - starts[lo];
+  if (slot < 0 || t < 0) return;
+
+  const auto* cur = x + tok * stride + c0;
+  const auto* st = state + int64_t(slot) * 3 * C + c0;
+  const auto* w = weights + 4 * c0;
+  const int64_t idx = tok * C + c0;
+
+  const bool vector = (C & 3) == 0 && (stride & 3) == 0 &&
+      (reinterpret_cast<uintptr_t>(x) & 7) == 0 &&
+      aligned_16(state) && aligned_16(weights) &&
+      (Kv || (aligned_16(out) && (mode == 1 || aligned_16(residual)))) &&
+      (!(Kv || mode == 3) || (reinterpret_cast<uintptr_t>(bfout) & 7) == 0);
+  if (vector) {
+    const float4 xt = fir_load4(cur);
+    const float4 h2 = t >= 1 ? fir_load4(cur - stride)
+                             : *reinterpret_cast<const float4*>(st + 2LL * C);
+    const float4 h1 = t >= 2 ? fir_load4(cur - 2LL * stride)
+                             : *reinterpret_cast<const float4*>(st + (1 + t) * C);
+    const float4 h0 = t >= 3 ? fir_load4(cur - 3LL * stride)
+                             : *reinterpret_cast<const float4*>(st + t * C);
+    const auto w01 = reinterpret_cast<const uint4*>(w)[0];
+    const auto w23 = reinterpret_cast<const uint4*>(w)[1];
+    const float4 r = !Kv && mode >= 2 ? *reinterpret_cast<const float4*>(residual + idx) : float4{};
+    const float4 y{
+        fir_epilogue({h0.x, h1.x, h2.x, xt.x}, fir_unpack4({w01.x, w01.y}), r.x, mode),
+        fir_epilogue({h0.y, h1.y, h2.y, xt.y}, fir_unpack4({w01.z, w01.w}), r.y, mode),
+        fir_epilogue({h0.z, h1.z, h2.z, xt.z}, fir_unpack4({w23.x, w23.y}), r.z, mode),
+        fir_epilogue({h0.w, h1.w, h2.w, xt.w}, fir_unpack4({w23.z, w23.w}), r.w, mode)};
+    if (Kv || mode == 3) fir_store4(bfout + idx, y);
+    if constexpr (!Kv) fir_store4(out + idx, y);
+    return;
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    if (c0 + i >= C) break;
+    const FirTaps taps{
+        t >= 3 ? bf16_to_f32(cur[i - 3LL * stride]) : st[t * C + i],
+        t >= 2 ? bf16_to_f32(cur[i - 2LL * stride]) : st[(1 + t) * C + i],
+        t >= 1 ? bf16_to_f32(cur[i - int64_t(stride)]) : st[2LL * C + i],
+        bf16_to_f32(cur[i])};
+    const float r = !Kv && mode >= 2 ? residual[idx + i] : 0.0f;
+    const float y = fir_epilogue(taps, fir_scalar_weights(w + 4 * i), r, mode);
+    if (Kv || mode == 3) bfout[idx + i] = f32_to_bf16(y);
+    if constexpr (!Kv) out[idx + i] = y;
+  }
+}
+} // namespace
+
+extern "C" __global__ void __launch_bounds__(32) static_sconv4_epilogue_vec8_cuda(
+    const __nv_bfloat16* x_ptr, const __nv_bfloat16* weight_ptr, float* state_ptr, float* window_ptr,
+    const float* residual_in_ptr, float* residual_out_ptr, __nv_bfloat16* x_bf16_out_ptr,
+    const int32_t* slot_ids_ptr, const int32_t* seq_starts_ptr,
+    int32_t B, int32_t C, int32_t window_stride, int32_t record_window, int32_t epilogue_mode) {
+  if (epilogue_mode < 1 || epilogue_mode > 3) return;
+  fir_sequence<false>(x_ptr, weight_ptr, state_ptr, window_ptr, residual_in_ptr, residual_out_ptr,
+      x_bf16_out_ptr, slot_ids_ptr, seq_starts_ptr, B, C, int64_t(blockIdx.y) * FIR_WARP_CHANNELS,
+      C, window_stride, record_window, epilogue_mode);
+}
+
+extern "C" __global__ void __launch_bounds__(32) static_kv_sconv4_strided_vec8_cuda(
+    const __nv_bfloat16* k_in_ptr, const __nv_bfloat16* v_in_ptr,
+    const __nv_bfloat16* k_weight_ptr, const __nv_bfloat16* v_weight_ptr,
+    float* k_state_ptr, float* v_state_ptr, float* k_window_ptr, float* v_window_ptr,
+    __nv_bfloat16* k_out_ptr, __nv_bfloat16* v_out_ptr,
+    const int32_t* slot_ids_ptr, const int32_t* seq_starts_ptr,
+    int32_t B, int32_t C, int32_t window_stride, int32_t record_window, int32_t kv_in_stride) {
+  bool v;
+  int64_t c0;
+  if (kv_in_stride < C || !fir_kv_tile<FIR_WARP_CHANNELS>(C, v, c0)) return;
+  fir_sequence<true>(v ? v_in_ptr : k_in_ptr, v ? v_weight_ptr : k_weight_ptr,
+      v ? v_state_ptr : k_state_ptr, v ? v_window_ptr : k_window_ptr, nullptr, nullptr,
+      v ? v_out_ptr : k_out_ptr, slot_ids_ptr, seq_starts_ptr, B, C, c0,
+      kv_in_stride, window_stride, record_window, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) static_kv_sconv4_strided_par_cuda(
+    const __nv_bfloat16* k_in_ptr, const __nv_bfloat16* v_in_ptr,
+    const __nv_bfloat16* k_weight_ptr, const __nv_bfloat16* v_weight_ptr,
+    const float* k_state_ptr, const float* v_state_ptr,
+    __nv_bfloat16* k_out_ptr, __nv_bfloat16* v_out_ptr,
+    const int32_t* slot_ids_ptr, const int32_t* seq_starts_ptr, int32_t B, int32_t C,
+    int32_t kv_in_stride) {
+  bool v;
+  int64_t c0;
+  if (kv_in_stride < C || !fir_kv_tile<FIR_PREFILL_CHANNELS>(C, v, c0)) return;
+  fir_token<true>(v ? v_in_ptr : k_in_ptr, v ? v_weight_ptr : k_weight_ptr,
+      v ? v_state_ptr : k_state_ptr, nullptr, nullptr, v ? v_out_ptr : k_out_ptr,
+      slot_ids_ptr, seq_starts_ptr, B, C, c0 + 4LL * threadIdx.x, kv_in_stride, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(64) sconv4_advance_state_dual_strided_cuda(
+    const __nv_bfloat16* x0_ptr, float* st0_ptr, const __nv_bfloat16* x1_ptr, float* st1_ptr,
+    const int32_t* slot_ids_ptr, const int32_t* seq_starts_ptr, int32_t B, int32_t C,
+    int32_t kv_in_stride) {
+  bool v;
+  int64_t c0;
+  const int64_t b = blockIdx.x;
+  if (b >= B || kv_in_stride < C || !fir_kv_tile<64>(C, v, c0)) return;
+  const int64_t c = c0 + threadIdx.x;
+  if (c >= C) return;
+  const int64_t end = seq_starts_ptr[b + 1], len = end - seq_starts_ptr[b];
+  const int slot = slot_ids_ptr[b];
+  if (len <= 0 || slot < 0) return;
+  float* st = (v ? st1_ptr : st0_ptr) + int64_t(slot) * 3 * C + c;
+  const auto* last = (v ? x1_ptr : x0_ptr) + (end - 1) * kv_in_stride + c;
+  st[0] = len >= 3 ? bf16_to_f32(last[-2LL * kv_in_stride]) : st[len * C];
+  st[C] = len >= 2 ? bf16_to_f32(last[-int64_t(kv_in_stride)]) : st[2LL * C];
+  st[2LL * C] = bf16_to_f32(*last);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) static_sconv4_epilogue_par_vec4_cuda(
+    const __nv_bfloat16* x_ptr, const __nv_bfloat16* weight_ptr, const float* state_ptr,
+    const float* residual_in_ptr, float* residual_out_ptr, __nv_bfloat16* x_bf16_out_ptr,
+    const int32_t* slot_ids_ptr, const int32_t* seq_starts_ptr, int32_t B, int32_t C,
+    int32_t epilogue_mode) {
+  if (epilogue_mode < 1 || epilogue_mode > 3) return;
+  fir_token<false>(x_ptr, weight_ptr, state_ptr, residual_in_ptr, residual_out_ptr, x_bf16_out_ptr,
+      slot_ids_ptr, seq_starts_ptr, B, C,
+      int64_t(blockIdx.y) * FIR_PREFILL_CHANNELS + 4LL * threadIdx.x, C, epilogue_mode);
+}

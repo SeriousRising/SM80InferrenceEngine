@@ -833,6 +833,25 @@ KERNEL_CONFIGS.extend(
     (name, *_legacy_configs[legacy]) for name, legacy in NORM_VEC4_LEGACY.items()
 )
 
+FIR_IK43_LEGACY = {
+    "static_sconv4_epilogue_vec8_cuda": "static_sconv4_epilogue_cuda",
+    "static_kv_sconv4_strided_vec8_cuda": "static_kv_sconv4_cuda",
+    "static_kv_sconv4_strided_par_cuda": "static_kv_sconv4_par_cuda",
+    "sconv4_advance_state_dual_strided_cuda": "sconv4_advance_state_dual_cuda",
+    "static_sconv4_epilogue_par_vec4_cuda": "static_sconv4_epilogue_par_cuda",
+}
+for _name, _warps, _grid in (
+    ("static_sconv4_epilogue_vec8_cuda", 1, "(B, cdiv(N, 16), 1)"),
+    ("static_kv_sconv4_strided_vec8_cuda", 1, "(B, 2 * cdiv(N, 16), 1)"),
+    ("static_kv_sconv4_strided_par_cuda", 8, "(M, 2 * cdiv(N, 1024), 1)"),
+    ("sconv4_advance_state_dual_strided_cuda", 2, "(B, 2 * cdiv(N, 64), 1)"),
+    ("static_sconv4_epilogue_par_vec4_cuda", 8, "(M, cdiv(N, 1024), 1)"),
+):
+    _cubin, _args, _, _shared, _, _constexprs = _legacy_configs[FIR_IK43_LEGACY[_name]]
+    if "_strided" in _name:
+        _args = [*_args, ("kv_in_stride", "i32")]
+    KERNEL_CONFIGS.append((_name, _cubin, _args, _warps, _shared, _grid, _constexprs))
+
 
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
 _RE_PROPS = re.compile(r"Function properties for ([^\s:]+)")
