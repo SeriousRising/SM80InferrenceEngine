@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.marlin_moe_fast import CUBIN_NAME, GEMM_CONFIGS, SOURCE_FILE
+from tools.marlin_moe_fast import CUBIN_NAME, GEMM_CONFIGS, M32_GEMM_CONFIGS, SOURCE_FILE
 
 EXPERTS = 512
 TOPK = 10
@@ -41,6 +41,7 @@ W2_N, W2_K = 2560, 640
 MAX_PAIRS = 800
 MAX_PADDED = MAX_PAIRS + EXPERTS * 7
 MAX_BLOCKS = MAX_PADDED // 8
+M32_MAX_PADDED = MAX_PAIRS + EXPERTS * 31
 STOCK_BASELINE_KERNEL = "marlin_nvfp4_m8_k64_n128_t128"
 
 # Target active-expert counts measured on Qwen 3.8 Flash Next (E=512, top_k=10).
@@ -159,6 +160,10 @@ def dry_run_plan(kernels_dir: Path | None, stock_dir: Path | None) -> dict[str, 
                 "shared_memory_bytes": shared,
             }
             for name, thread_k, thread_n, threads, stages, shared in GEMM_CONFIGS
+        ],
+        # Edge-case parity only, on a host block-32 layout. The sweep stays on align8.
+        "m32_variants": [
+            {"name": name, "shared_memory_bytes": shared} for name, *_, shared in M32_GEMM_CONFIGS
         ],
         "projections": PROJECTIONS,
         "bench_shapes": [
@@ -309,7 +314,7 @@ def execute_suite(
         f"{'kernel':42s} {'regs':>4s} {'smem':>6s} {'max_cta':>7s} {'warps/SM':>8s}",
         flush=True,
     )
-    for name, *_ in GEMM_CONFIGS:
+    for name, *_ in GEMM_CONFIGS + M32_GEMM_CONFIGS:
         spec, fn = fast_fns[name]
         driver.set_max_dynamic_shared(fn, max_shared)
         regs = driver.num_registers(fn)
@@ -379,11 +384,12 @@ def execute_suite(
         "w13": repack(w13, s13, g13, W13_N, W13_K),
         "w2": repack(w2, s2, g2, W2_N, W2_K),
     }
-    sorted_ids = torch.empty(MAX_PADDED, dtype=torch.int32, device=device)
+    sorted_ids = torch.empty(M32_MAX_PADDED, dtype=torch.int32, device=device)
     expert_ids = torch.empty(MAX_BLOCKS, dtype=torch.int32, device=device)
     padded = torch.zeros(1, dtype=torch.int32, device=device)
     locks = torch.zeros(sms * 4, dtype=torch.int32, device=device)
-    c_tmp = torch.empty(min(2560 * MAX_PADDED, sms * 4 * 8 * 256 * 2), dtype=torch.float32, device=device)
+    # One 32-row, 256-column FP32 tile per lock slot covers every Split-K entry.
+    c_tmp = torch.empty(min(2560 * M32_MAX_PADDED, sms * 4 * 32 * 256), dtype=torch.float32, device=device)
     torch.cuda.synchronize()
 
     def align(ids_tensor, tokens: int) -> int:
@@ -396,6 +402,20 @@ def execute_suite(
         )
         torch.cuda.synchronize()
         return int(padded.item())
+
+    def align32_host(ids_list: list[int]) -> None:
+        """Write the block-32 layout from the host: the stock pack ships only align8."""
+        pairs = len(ids_list)
+        sorted_host: list[int] = []
+        experts_host: list[int] = []
+        for expert in sorted(set(ids_list)):
+            members = [pair for pair, routed in enumerate(ids_list) if routed == expert]
+            blocks = (len(members) + 31) // 32
+            sorted_host += members + [pairs] * (blocks * 32 - len(members))
+            experts_host += [expert] * blocks
+        sorted_ids[: len(sorted_host)] = torch.tensor(sorted_host, dtype=torch.int32, device=device)
+        expert_ids[: len(experts_host)] = torch.tensor(experts_host, dtype=torch.int32, device=device)
+        padded[0] = len(sorted_host)
 
     def stock_launch_params(prob_m: int, prob_n: int, prob_k: int, top_k: int) -> tuple[int, int]:
         spec, fn = stock_fns[STOCK_BASELINE_KERNEL]
@@ -498,7 +518,10 @@ def execute_suite(
                 ptk, pmul, prob_m, pn, pk, 0, 1,
             )
             torch.cuda.synchronize()
-            for vname, *_ in GEMM_CONFIGS:
+            for vname, *_ in GEMM_CONFIGS + M32_GEMM_CONFIGS:
+                if vname == M32_GEMM_CONFIGS[0][0]:
+                    # Output rows are keyed by pair, so the align8 stock reference still applies.
+                    align32_host(ids_list)
                 meta = variant_meta[vname]
                 for mode_label, use_atomic, use_fp32_red in REDUCE_MODES:
                     out.fill_(float("nan"))
@@ -514,9 +537,10 @@ def execute_suite(
                         f"{case_name} {pname} {vname} {mode_label}",
                         use_atomic, use_fp32_red,
                     )
+            align(ids_t, m_val)
         print(
             f"PASS edge {case_name:30s} (M={m_val:2d}, padded={total_padded:4d}): "
-            f"all {len(GEMM_CONFIGS)} variants x {len(REDUCE_MODES)} modes matched stock",
+            f"all {len(GEMM_CONFIGS + M32_GEMM_CONFIGS)} variants x {len(REDUCE_MODES)} modes matched stock",
             flush=True,
         )
 

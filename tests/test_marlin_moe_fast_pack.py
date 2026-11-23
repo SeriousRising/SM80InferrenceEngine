@@ -114,6 +114,11 @@ class MarlinMoeFastPackTest(unittest.TestCase):
         self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 256, 3, 16), 34_048)
         self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 128, 3, 16), 20_224)
 
+        # m32 doubles the metadata, the BF16 rows per stage and the reduction rows.
+        # In int4 units from marlin_template.h: sh_new 32, max(sh_b 768, sh_red 544) 768,
+        # sh_s 96, sh_a 3 * 32 * 8 = 768.
+        self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 128, 3, 32), (32 + 768 + 96 + 768) * 16)
+
     def test_build_marlin_moe_fast_and_build_kernels_dispatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -140,7 +145,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / marlin_moe_fast.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 13)
+            self.assertEqual(len(manifest["kernels"]), 15)
             expected_names = [
                 "marlin_nvfp4_fast_m8_k64_n128_t128_s3",
                 "marlin_nvfp4_fast_m8_k128_n128_t256_s3",
@@ -151,15 +156,17 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 "marlin_nvfp4_fast_m8_k128_n128_t256_s4",
                 "marlin_nvfp4_fast_m16_k64_n256_t128_s3",
                 "marlin_nvfp4_fast_m16_k64_n128_t128_s3",
+                "marlin_nvfp4_fast_m32_k64_n128_t128_s3",
                 "marlin_nvfp4_fast_m8_k64_n128_t128_s3_swiglu",
                 "marlin_nvfp4_fast_m8_k64_n256_t128_s3_swiglu",
                 "marlin_nvfp4_fast_m16_k64_n256_t128_s3_swiglu",
                 "marlin_nvfp4_fast_m16_k64_n128_t128_s3_swiglu",
+                "marlin_nvfp4_fast_m32_k64_n128_t128_s3_swiglu",
             ]
             self.assertEqual([k["name"] for k in manifest["kernels"]], expected_names)
             for kernel, (_, tk, tn, threads, stages, shared) in zip(
                 manifest["kernels"], marlin_moe_fast.GEMM_CONFIGS + marlin_moe_fast.M16_GEMM_CONFIGS
-                + marlin_moe_fast.SWIGLU_GEMM_CONFIGS, strict=True
+                + marlin_moe_fast.M32_GEMM_CONFIGS + marlin_moe_fast.SWIGLU_GEMM_CONFIGS, strict=True
             ):
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["arguments"], marlin_moe.arguments(marlin_moe.GEMM_ARGUMENTS))
@@ -170,7 +177,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 self.assertEqual(
                     kernel["constexprs"],
                     {
-                        "MOE_BLOCK_SIZE": 16 if "_m16_" in kernel["name"] else 8,
+                        "MOE_BLOCK_SIZE": next(m for m in (8, 16, 32) if f"_m{m}_" in kernel["name"]),
                         "THREAD_K": tk,
                         "THREAD_N": tn,
                         "THREADS": threads,
@@ -201,9 +208,23 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 13 kernels", proc.stdout)
+            self.assertIn("wrote 15 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
+
+    @unittest.skipUnless(os.environ.get("NVCC"), "set NVCC to compile for SM80 and read ptxas -v")
+    def test_sm80_build_has_no_spills_or_stack_frame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = marlin_moe_fast.build_marlin_fast(Path(tmp))
+        self.assertEqual(len(manifest["kernels"]), 15)
+        for kernel in manifest["kernels"]:
+            stats = kernel["ptxas"]
+            self.assertEqual(
+                (stats["stack_frame_bytes"], stats["spill_stores_bytes"], stats["spill_loads_bytes"]),
+                (0, 0, 0), kernel["name"])
+            # A 128-thread CTA fits four per SM at 128 registers and three at 168.
+            if kernel["name"].endswith("_swiglu"):
+                self.assertLessEqual(stats["registers"], 168 if "_m32_" in kernel["name"] else 128)
 
     @unittest.skipUnless(shutil.which("g++"), "requires a C++17 compiler")
     def test_swiglu_fragment_reshuffle_matches_standalone(self):
@@ -240,24 +261,24 @@ float partial(int row, int col, int slice) {
   return ((row * 71 + col * 17 + slice * 43) % 307 - 153) * 0.0741f;
 }
 
-template<bool m_block_size_8, int thread_n_blocks, bool fuse_swiglu>
+template<int moe_block_size, int thread_n_blocks, bool fuse_swiglu>
 void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num_valid_tokens,
               int slice_col, bool has_bias, int slice_count, float global_scale_f32) {
   using scalar_t = nv_bfloat16;
   using c_scalar_t = nv_bfloat16;
   using c_scalar_t2 = nv_bfloat162;
   using FragS = nv_bfloat162[1];
-  constexpr int threads = 128, thread_m_blocks = 1, tb_n_warps = thread_n_blocks / 4;
-  constexpr int moe_block_size = m_block_size_8 ? 8 : 16;
+  constexpr bool m_block_size_8 = moe_block_size == 8;
+  constexpr int threads = 128, thread_m_blocks = moe_block_size / 32 + 1, tb_n_warps = thread_n_blocks / 4;
   constexpr bool is_a_8bit = false, has_zp = false, dequant_skip_flop = false;
   constexpr auto b_type = vllm::kFE2M1f, s_type = vllm::kFE4M3fn;
   constexpr int group_blocks = 1, locks_off = 0;
   constexpr bool mul_topk_weights = false, use_atomic_add = false;
   constexpr float gate_cap = 3.25f, up_cap = 9.75f;
-  constexpr int sh_red_size = (2 * thread_n_blocks + 1) * 16, sh_b_size = sh_red_size;
+  constexpr int sh_red_size = (2 * thread_n_blocks + 1) * 16 * thread_m_blocks, sh_b_size = sh_red_size;
   int4 sh_red[sh_red_size], sh_bias[thread_n_blocks * 2];
   c_scalar_t2* sh_block_topk_weights = nullptr;
-  int4 C_tmp[16 * (thread_n_blocks * 16) / 4];
+  int4 C_tmp[16 * thread_m_blocks * (thread_n_blocks * 16) / 4];
   std::memset(C_tmp, 0xff, sizeof(C_tmp));  // FP32 NaN, fresh for each launch
   auto* bias = reinterpret_cast<nv_bfloat16*>(sh_bias);
   for (int col = 0; col < thread_n_blocks * 16; ++col) {
@@ -270,16 +291,18 @@ void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num
     for (int group = 0; group < 2; ++group) {
       std::memcpy(frag_bias[group], &sh_bias[bias_sh_rd + 4 * group], sizeof(int4));
     }
-    float frag_c[1][4][2][4]{};
+    float frag_c[thread_m_blocks][4][2][4]{};
     auto global_reduce_fp32 = REDUCER;
     for (int slice = 0; slice < slice_count; ++slice) {
-      for (int j = 0; j < 4; ++j) {
-        for (int half = 0; half < (m_block_size_8 ? 1 : 2); ++half) {
-          for (int elem = 0; elem < 4; ++elem) {
-            int row = m_block_size_8 ? 2 * (lane % 4) + elem % 2 : lane / 4 + 8 * (elem / 2);
-            int col = warp * 64 + 16 * j + (m_block_size_8 ? lane / 4 + 8 * (elem / 2)
-                                                           : 2 * (lane % 4) + 8 * half + elem % 2);
-            frag_c[0][j][half][elem] = partial(row, col, slice);
+      for (int i = 0; i < thread_m_blocks; ++i) {
+        for (int j = 0; j < 4; ++j) {
+          for (int half = 0; half < (m_block_size_8 ? 1 : 2); ++half) {
+            for (int elem = 0; elem < 4; ++elem) {
+              int row = m_block_size_8 ? 2 * (lane % 4) + elem % 2 : 16 * i + lane / 4 + 8 * (elem / 2);
+              int col = warp * 64 + 16 * j + (m_block_size_8 ? lane / 4 + 8 * (elem / 2)
+                                                             : 2 * (lane % 4) + 8 * half + elem % 2);
+              frag_c[i][j][half][elem] = partial(row, col, slice);
+            }
           }
         }
       }
@@ -291,17 +314,17 @@ void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num
   });
 }
 
-template<bool m8, int nblocks>
+template<int rows, int nblocks>
 void check(int slices, float scale) {
-  constexpr int rows = m8 ? 8 : 16, tile_n = nblocks * 16, n = 3 * tile_n, inter = n / 2;
+  constexpr int tile_n = nblocks * 16, n = 3 * tile_n, inter = n / 2;
   int sorted[rows];
   for (int i = 0; i < rows; ++i) sorted[i] = (rows - 1 - i) * 2;
-  for (int valid : {0, 1, rows - 1, rows}) {
+  for (int valid : {0, 1, rows / 2 + 1, rows - 1, rows}) {
     for (bool bias : {false, true}) {
       constexpr uint16_t poison = 0x7fc1;
       std::vector<uint16_t> raw(rows * 2 * n, poison), got(rows * 2 * inter, poison);
-      simulate<m8, nblocks, false>(reinterpret_cast<int4*>(raw.data()), n, sorted, valid, 1, bias, slices, scale);
-      simulate<m8, nblocks, true>(reinterpret_cast<int4*>(got.data()), n, sorted, valid, 1, bias, slices, scale);
+      simulate<rows, nblocks, false>(reinterpret_cast<int4*>(raw.data()), n, sorted, valid, 1, bias, slices, scale);
+      simulate<rows, nblocks, true>(reinterpret_cast<int4*>(got.data()), n, sorted, valid, 1, bias, slices, scale);
       for (int row = 0; row < rows * 2; ++row) {
         int tile_row = rows - 1 - row / 2;
         for (int col = 0; col < n; ++col) {
@@ -335,8 +358,9 @@ void check(int slices, float scale) {
 }
 int main() {
   for (int slices : {1, 2, 3, 5}) {
-    check<true, 8>(slices, 0.6875f); check<true, 16>(slices, 1.125f);
-    check<false, 8>(slices, 1.125f); check<false, 16>(slices, 0.6875f);
+    check<8, 8>(slices, 0.6875f); check<8, 16>(slices, 1.125f);
+    check<16, 8>(slices, 1.125f); check<16, 16>(slices, 0.6875f);
+    check<32, 8>(slices, 0.6875f);
   }
 }
 '''
@@ -363,6 +387,8 @@ int main() {
             self.assertEqual(payload["mode"], "dry-run")
             self.assertEqual(payload["stock_baseline"], "marlin_nvfp4_m8_k64_n128_t128")
             self.assertEqual(len(payload["variants"]), 7)
+            self.assertEqual(payload["m32_variants"], [
+                {"name": "marlin_nvfp4_fast_m32_k64_n128_t128_s3", "shared_memory_bytes": 26_624}])
             self.assertEqual([s["m"] for s in payload["bench_shapes"]], [5, 20, 40, 80])
             self.assertEqual(list(Path(tmp).iterdir()), [])
 

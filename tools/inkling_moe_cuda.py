@@ -22,7 +22,7 @@ MXFP8_GROUP_SIZE = 32
 MXFP8_GROUP_BLOCKS = 2
 MXFP8_STAGES = 4
 REPACK_MXFP8_SHARED_BYTES = 8192  # 8 stages * 64 int4s/stage * 16 B
-ALIGN_E128_K8_STATIC_SMEM_BYTES = 16_928  # warp_counts + offsets + warp_sums + 12 B of ptxas alignment
+ALIGN_E128_K8_STATIC_SMEM_BYTES = 33_312  # warp_counts + offsets + warp_sums + 12 B of ptxas alignment
 
 MARLIN_MXFP8_CUBIN = "marlin_mxfp8.cubin"
 REPACK_MXFP8_CUBIN = "repack_mxfp8.cubin"
@@ -63,12 +63,14 @@ def kernel_cache_size_mxfp8(
     tb_groups = (thread_k + MXFP8_GROUP_SIZE - 1) // MXFP8_GROUP_SIZE
     sh_meta = moe_block_size * 16
     sh_b = stages * thread_k * thread_n
-    sh_red = 16 * (thread_n + 8) * 2
+    # A tile holds 16 rows per thread_m_blocks: 16 for m8 and m16, 32 for m32.
+    m_rows = max(16, moe_block_size)
+    sh_red = m_rows * (thread_n + 8) * 2
     sh_bias = thread_n * 2
     tmp = max(sh_b, sh_red, min(sh_b, sh_red) + sh_bias)
     sh_s = stages * tb_groups * thread_n
-    # The last stage addresses a full 16-row MMA tile, including predicated lanes.
-    sh_a = ((stages - 1) * moe_block_size + 16) * thread_k * 2
+    # The last stage addresses a full MMA tile, including predicated lanes.
+    sh_a = ((stages - 1) * moe_block_size + m_rows) * thread_k * 2
     return sh_meta + tmp + sh_s + sh_a
 
 
@@ -81,12 +83,13 @@ MXFP8_GEMM_CONFIGS = [
     ("marlin_mxfp8_m8_k64_n128_t128_s3", 64, 128, 128, 3, 8),
     ("marlin_mxfp8_m16_k64_n256_t128_s3", 64, 256, 128, 3, 16),
     ("marlin_mxfp8_m16_k64_n128_t128_s3", 64, 128, 128, 3, 16),
+    ("marlin_mxfp8_m32_k64_n128_t128_s3", 64, 128, 128, 3, 32),
 ]
 
 MXFP8_SWIGLU_CONFIGS = [
     (name + "_swiglu", tk, tn, threads, stages, block_size)
     for name, tk, tn, threads, stages, block_size in MXFP8_GEMM_CONFIGS
-    if tk == 64 and (tn == 256 or stages == 4 or block_size == 16)
+    if tk == 64
 ]
 
 # (name, arguments, warps, shared_bytes, grid, num_stages, constexprs)
@@ -124,7 +127,7 @@ REPACK_CONFIGS: list[
         {"GROUP_SIZE": 32},
     ),
 ]
-for block_size in (8, 16):
+for block_size in (8, 16, 32):
     REPACK_CONFIGS.append(
         (
             f"marlin_moe_align{block_size}_e128_k8",
@@ -141,7 +144,7 @@ for block_size in (8, 16):
             0,
             "(1, 1, 1)",
             1,
-            {"EXPERTS": 128, "TOPK": 8, "MAX_TOKENS": 256, "MOE_BLOCK_SIZE": block_size},
+            {"EXPERTS": 128, "TOPK": 8, "MAX_TOKENS": 512, "MOE_BLOCK_SIZE": block_size},
         )
     )
 

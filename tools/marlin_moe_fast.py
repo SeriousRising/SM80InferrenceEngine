@@ -8,7 +8,10 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from typing import Any
+
+from tools.inkling_moe_cuda import parse_ptxas_v
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "marlin_moe_fast"
@@ -46,15 +49,17 @@ def kernel_cache_size(thread_k: int, thread_n: int, stages: int, moe_block_size:
     """Shared-memory allocation formula matching marlin_template.h (sh_a, sh_b, sh_s, sh_red, block_meta)."""
     tb_groups = (thread_k + GROUP_SIZE - 1) // GROUP_SIZE
     sh_b = stages * (thread_k * thread_n // 8) * 4
-    sh_a = stages * 16 * thread_k * 2
-    sh_red = 16 * (thread_n + 8) * 2
+    # A tile holds 16 rows per thread_m_blocks: 16 for m8 and m16, 32 for m32.
+    m_rows = max(16, moe_block_size)
+    sh_a = stages * m_rows * thread_k * 2
+    sh_red = m_rows * (thread_n + 8) * 2
     sh_bias = thread_n * 2
     tmp = max(sh_b, sh_red, min(sh_b, sh_red) + sh_bias)
     # Legacy m8 manifests reserve 16 rows and two bytes per FP8 scale.
-    # Preserve their launch occupancy. The m16 packs use byte-wide scales.
+    # Preserve their launch occupancy. The m16 and m32 packs use byte-wide scales.
     scale_bytes = 2 if moe_block_size == 8 else 1
     sh_s = tb_groups * thread_n * scale_bytes * stages
-    block_meta = 16 * 16
+    block_meta = m_rows * 16
     return tmp + sh_a + sh_s + block_meta
 
 
@@ -76,11 +81,20 @@ M16_GEMM_CONFIGS = [
     ("marlin_nvfp4_fast_m16_k64_n128_t128_s3", 64, 128, 128, 3, kernel_cache_size(64, 128, 3, 16)),
 ]
 
+# Prefill chunks up to M = 512 pair with the align32 layout.
+M32_GEMM_CONFIGS = [
+    ("marlin_nvfp4_fast_m32_k64_n128_t128_s3", 64, 128, 128, 3, kernel_cache_size(64, 128, 3, 32)),
+]
+
+
+def block_size_of(name: str) -> int:
+    return int(name.removeprefix("marlin_nvfp4_fast_m").split("_", 1)[0])
+
 
 # The fused epilogue uses the same tile and launch allocation as its w13 entry.
 SWIGLU_GEMM_CONFIGS = [
     (name + "_swiglu", tk, tn, threads, stages, shared)
-    for name, tk, tn, threads, stages, shared in GEMM_CONFIGS + M16_GEMM_CONFIGS
+    for name, tk, tn, threads, stages, shared in GEMM_CONFIGS + M16_GEMM_CONFIGS + M32_GEMM_CONFIGS
     if (tk, threads, stages) == (64, 128, 3)
 ]
 
@@ -89,9 +103,14 @@ def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
     return [{"name": name, "type": kind} for name, kind in values]
 
 
-def manifest_for_digest(digest: str) -> dict[str, Any]:
+def manifest_for_digest(
+    digest: str, ptxas_stats: dict[str, dict[str, int]] | None = None
+) -> dict[str, Any]:
+    stats = ptxas_stats or {}
     kernels = []
-    for name, thread_k, thread_n, threads, stages, shared in GEMM_CONFIGS + M16_GEMM_CONFIGS + SWIGLU_GEMM_CONFIGS:
+    for name, thread_k, thread_n, threads, stages, shared in (
+        GEMM_CONFIGS + M16_GEMM_CONFIGS + M32_GEMM_CONFIGS + SWIGLU_GEMM_CONFIGS
+    ):
         kernels.append(
             {
                 "name": name,
@@ -99,7 +118,7 @@ def manifest_for_digest(digest: str) -> dict[str, Any]:
                 "arguments": arguments(GEMM_ARGUMENTS),
                 "hidden_arguments": [],
                 "constexprs": {
-                    "MOE_BLOCK_SIZE": 16 if name.startswith("marlin_nvfp4_fast_m16_") else 8,
+                    "MOE_BLOCK_SIZE": block_size_of(name),
                     "THREAD_K": thread_k,
                     "THREAD_N": thread_n,
                     "THREADS": threads,
@@ -113,6 +132,7 @@ def manifest_for_digest(digest: str) -> dict[str, Any]:
                 "grid": "(1, 1, 1)",
                 "cubin": CUBIN_NAME,
                 "sha256": digest,
+                **({"ptxas": stats[name]} if name in stats else {}),
             }
         )
     return {
@@ -123,8 +143,8 @@ def manifest_for_digest(digest: str) -> dict[str, Any]:
     }
 
 
-def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
-    subprocess.run(
+def compile_cubin(nvcc: str, source: Path, output: Path) -> dict[str, dict[str, int]]:
+    proc = subprocess.run(
         [
             nvcc,
             "-std=c++17",
@@ -132,14 +152,20 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
             "-O3",
             "-arch=sm_80",
             "-cubin",
+            "--ptxas-options=-v",
             f"-I{SOURCE_DIR}",
             "-o",
             str(output),
             str(source),
         ],
         cwd=ROOT,
-        check=True,
+        capture_output=True,
+        text=True,
     )
+    if proc.returncode:
+        sys.stderr.write(proc.stdout + proc.stderr)
+        proc.check_returncode()
+    return parse_ptxas_v(proc.stdout + "\n" + proc.stderr)
 
 
 def build_marlin_fast(out: Path, nvcc: str | None = None) -> dict[str, Any]:
@@ -150,9 +176,9 @@ def build_marlin_fast(out: Path, nvcc: str | None = None) -> dict[str, Any]:
         )
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
-    compile_cubin(nvcc, SOURCE_FILE, cubin)
+    ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-    manifest = manifest_for_digest(digest)
+    manifest = manifest_for_digest(digest, ptxas_stats)
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",

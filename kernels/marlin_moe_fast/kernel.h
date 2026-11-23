@@ -33,16 +33,28 @@
 // The smallest pre-fusion m8 entry used 119 registers with the offline SM80
 // toolchain. Keep that ceiling while eliminating its 32-byte local bias array.
 // At 128 registers, a fused 128-thread tile fits four CTAs in an SM80 register file.
-#define MARLIN_GEMM_ENTRY(symbol, m8, fuse)                                    \
-  extern "C" __global__ void __maxnreg__(fuse ? 128 : (m8 ? 119 : 255)) symbol
+// An m32 tile (m_blocks == 2) holds twice the FragC accumulators of m16. Unfused
+// it needs 207 registers. Fused, NVFP4 fits the 168 that keeps three CTAs per
+// SM, while MXFP8 spills there, so each format passes its own fused m32 cap.
+#define MARLIN_GEMM_ENTRY_M(symbol, m_blocks, m8, fuse, m32_fuse_maxnreg)      \
+  extern "C" __global__ void __maxnreg__(                                      \
+      (m_blocks) == 2 ? (fuse ? m32_fuse_maxnreg : 255)                        \
+                      : (fuse ? 128 : (m8 ? 119 : 255))) symbol
 
-#define MARLIN_NVFP4_TILE(symbol, threads, n_blocks, k_blocks, m8, stages, fuse) \
-  MARLIN_GEMM_ENTRY(symbol, m8, fuse)(MARLIN_KERNEL_PARAMS) {                  \
+#define MARLIN_GEMM_ENTRY(symbol, m8, fuse)                                    \
+  MARLIN_GEMM_ENTRY_M(symbol, 1, m8, fuse, 128)
+
+#define MARLIN_NVFP4_TILE_M(symbol, threads, m_blocks, n_blocks, k_blocks, m8, \
+                            stages, fuse)                                      \
+  MARLIN_GEMM_ENTRY_M(symbol, m_blocks, m8, fuse, 168)(MARLIN_KERNEL_PARAMS) { \
     marlin_moe_fast_wna16::MarlinDevice<                                       \
         vllm::kBFloat16.id(), vllm::kFE2M1f.id(), vllm::kBFloat16.id(),        \
-        vllm::kFE4M3fn.id(), threads, 1, n_blocks, k_blocks, m8, stages, 1,    \
-        false, fuse>(MARLIN_KERNEL_ARGS);                                      \
+        vllm::kFE4M3fn.id(), threads, m_blocks, n_blocks, k_blocks, m8,        \
+        stages, 1, false, fuse>(MARLIN_KERNEL_ARGS);                           \
   }
+
+#define MARLIN_NVFP4_TILE(symbol, threads, n_blocks, k_blocks, m8, stages, fuse) \
+  MARLIN_NVFP4_TILE_M(symbol, threads, 1, n_blocks, k_blocks, m8, stages, fuse)
 
 #define MARLIN_NVFP4_FAST_ENTRY(symbol, threads, n_blocks, k_blocks, stages) \
   MARLIN_NVFP4_TILE(symbol, threads, n_blocks, k_blocks, true, stages, false)

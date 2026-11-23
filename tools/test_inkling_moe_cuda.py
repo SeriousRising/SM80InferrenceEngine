@@ -37,8 +37,9 @@ ROUTE_SCALE = 8.0
 GATE_CAP = 4.0
 UP_CAP = 25.0
 
-PARITY_MS = (1, 5, 8, 16, 32, 80, 256)
-ALIGN_MS = (0, 1, 4, 5, 8, 16, 32, 33, 80, 160, 256)
+PARITY_MS = (1, 5, 8, 16, 32, 80, 256, 512)
+ALIGN_MS = (0, 1, 4, 5, 8, 16, 32, 33, 80, 160, 256, 257, 384, 512)
+ALIGN_BLOCK_SIZES = (8, 16, 32)
 ROUTER_ALIGN_MS = (0, 1, 4, 8, 9, 16)
 ROUTER_STRIDES = (EXPERTS, 192, 257)
 ROUTER_WEIGHT_TOL = 1e-6
@@ -238,6 +239,7 @@ def dry_run_plan(kernels_dir: Path | None) -> dict[str, Any]:
         "nvfp4_fused_symbols": [name for name, *_ in marlin_moe_fast.SWIGLU_GEMM_CONFIGS],
         "parity_m_values": list(PARITY_MS),
         "align_m_values": list(ALIGN_MS),
+        "align_block_sizes": list(ALIGN_BLOCK_SIZES),
         "router_align_m_values": list(ROUTER_ALIGN_MS),
         "router_strides": list(ROUTER_STRIDES),
         "router_weight_tolerance": ROUTER_WEIGHT_TOL,
@@ -500,7 +502,8 @@ def check_nvfp4_fused(driver, packs, standalone, device, stream, sms, rng):
             # Four K tiles per MN tile divide evenly across one or two CTAs.
             grid = mn_tiles * slices
             locks = torch.empty(grid, dtype=torch.int32, device=device)
-            scratch = torch.empty(grid * 16 * tile_n, dtype=torch.float32, device=device)
+            # Each lock slot holds one full tile: 16 rows for m8 and m16, 32 for m32.
+            scratch = torch.empty(grid * max(16, tile_m) * tile_n, dtype=torch.float32, device=device)
 
             def gemm(name, out, cuda_stream):
                 driver.launch(fast[name], (grid, 1, 1), (threads, 1, 1), shared,
@@ -594,10 +597,11 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
         got_s = s_out.cpu().numpy().reshape(-1)
         assert np.array_equal(got_s, ref_s), f"process_scales mismatch on {label}"
 
-    # 2. E=128/K=8 aligners bit-exact parity across M = 0..256 + poison tail.
+    # 2. E=128/K=8 aligners bit-exact parity across M = 0..512 + poison tail.
+    # M = 513 traps and would poison the CUDA context, so the host test covers it.
     poison = -777
     timings_us: dict[str, dict[str, float]] = {}
-    for block_size in (8, 16):
+    for block_size in ALIGN_BLOCK_SIZES:
         for m in ALIGN_MS:
             pairs = m * TOPK
             max_padded = pairs + EXPERTS * (block_size - 1)
@@ -634,7 +638,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
                 if got_total // block_size < experts_dev.numel():
                     assert bool((experts_dev[got_total // block_size :] == poison).all())
 
-                if pat_idx == 0 and m in (1, 16, 256):
+                if pat_idx == 0 and m in (1, 16, 256, 512):
                     timings_us[f"align{block_size}_m{m}"] = {"align": _graph_time_us(launch_align)}
 
     # Compare all five outputs against the two standalone CUDA entry points.
@@ -888,14 +892,15 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
     torch.cuda.synchronize(device)
 
     max_pairs = max(PARITY_MS) * TOPK
-    max_padded = max_pairs + EXPERTS * 15
+    max_padded = max_pairs + EXPERTS * (max(ALIGN_BLOCK_SIZES) - 1)
     max_blocks = (max_pairs + EXPERTS * 7) // 8
     sorted_ids = torch.empty(max_padded, dtype=torch.int32, device=device)
     expert_ids = torch.empty(max_blocks, dtype=torch.int32, device=device)
     padded_buf = torch.zeros(1, dtype=torch.int32, device=device)
     locks = torch.zeros(sms * 4, dtype=torch.int32, device=device)
     c_tmp = torch.empty(
-        min(2 * W13_N * max_padded, sms * 4 * 8 * 256 * 2),
+        # One 32-row, 256-column FP32 tile per lock slot covers every Split-K entry.
+        min(2 * W13_N * max_padded, sms * 4 * 32 * 256),
         dtype=torch.float32,
         device=device,
     )
@@ -992,7 +997,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
                     grid = resident_grid
                 check_fused_w13(f"{fused_name} M={m}", launch_unfused, launch_fused,
                                 stream, locks, c_tmp, gate_up_dev, act_dev, fused_act)
-                if m in (1, 16, 256):
+                if m in (1, 16, 256, 512):
                     timings_us[f"{fused_name}_m{m}"] = {
                         "w13_then_swiglu": _graph_time_us(launch_unfused),
                         "fused": _graph_time_us(launch_fused),

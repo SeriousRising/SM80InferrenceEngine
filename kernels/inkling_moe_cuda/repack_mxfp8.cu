@@ -187,7 +187,7 @@ extern "C" __global__ void marlin_moe_align8_e128_k8(
     int32_t* __restrict__ expert_ids,
     int32_t* __restrict__ total_tokens_post_pad, int tokens,
     int max_num_tokens_padded, int max_num_m_blocks) {
-  sm80_moe::marlin_moe_align_e128_k8_impl<8, 64>(topk_ids, sorted_token_ids, expert_ids,
+  sm80_moe::marlin_moe_align_e128_k8_impl<8, 128>(topk_ids, sorted_token_ids, expert_ids,
       total_tokens_post_pad, tokens, max_num_tokens_padded, max_num_m_blocks);
 }
 
@@ -197,6 +197,16 @@ extern "C" __global__ void marlin_moe_align16_e128_k8(
     int32_t* __restrict__ expert_ids,
     int32_t* __restrict__ total_tokens_post_pad, int tokens,
     int max_num_tokens_padded, int max_num_m_blocks) {
-  sm80_moe::marlin_moe_align_e128_k8_impl<16, 64>(topk_ids, sorted_token_ids, expert_ids,
+  sm80_moe::marlin_moe_align_e128_k8_impl<16, 128>(topk_ids, sorted_token_ids, expert_ids,
+      total_tokens_post_pad, tokens, max_num_tokens_padded, max_num_m_blocks);
+}
+
+extern "C" __global__ void marlin_moe_align32_e128_k8(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ total_tokens_post_pad, int tokens,
+    int max_num_tokens_padded, int max_num_m_blocks) {
+  sm80_moe::marlin_moe_align_e128_k8_impl<32, 128>(topk_ids, sorted_token_ids, expert_ids,
       total_tokens_post_pad, tokens, max_num_tokens_padded, max_num_m_blocks);
 }
