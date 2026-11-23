@@ -291,6 +291,7 @@ pub const ENGINE_USAGE: &str = "\
  --prefill-chunk N            prompt tokens per step (default 5, max 256 on Qwen or 512 on Inkling-2)\n\
  --inkling-moe-m32         use M32 MoE tiles at 384+ tokens (requires --marlin-moe-fast; default off)\n\
  --inkling-mxfp8-s3        use M8 N128 3-stage MXFP8 MoE kernels (default off)\n\
+                           takes precedence over --inkling-moe-e128 for M8 MXFP8\n\
  --inkling-serve-graphs    capture decode and uniform verify graphs (requires --cuda-graph; default off)\n\
  --dspark-fused-head       fuse the Markov projection and greedy argmax (requires --inkling-greedy-argmax; default off)\n\
  --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
@@ -827,8 +828,16 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
-        if self.dspark_fused_head && !self.inkling_greedy_argmax {
-            return Err("--dspark-fused-head requires --inkling-greedy-argmax".to_owned());
+        if self.dspark_fused_head {
+            if !self.inkling_greedy_argmax {
+                return Err("--dspark-fused-head requires --inkling-greedy-argmax".to_owned());
+            }
+            if self.effective_dspark_drafts() == 0 || self.inkling2_dspark_package().is_none() {
+                return Err(
+                    "--dspark-fused-head requires a DSpark package and a positive draft count"
+                        .to_owned(),
+                );
+            }
         }
         if self.dspark_cuda_graph && self.options.kernel_timing {
             return Err(
@@ -7400,6 +7409,33 @@ mod tests {
                 .unwrap()
                 .contains("requires --inkling-greedy-argmax")
         );
+    }
+
+    #[test]
+    fn dspark_fused_head_requires_an_enabled_drafter() {
+        for extra in [
+            &[][..],
+            &["--dspark-drafts", "3"][..],
+            &["--dspark-package", "dspark.qep", "--dspark-drafts", "0"][..],
+        ] {
+            let mut config = EngineConfig::default();
+            let mut args = [
+                "--package",
+                "inkling.qep",
+                "--inkling-greedy-argmax",
+                "--dspark-fused-head",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(str::to_owned);
+            while let Some(flag) = args.next() {
+                assert!(config.apply(&flag, &mut args).unwrap(), "{flag}");
+            }
+            assert_eq!(
+                config.finish().unwrap_err(),
+                "--dspark-fused-head requires a DSpark package and a positive draft count"
+            );
+        }
     }
 
     #[test]

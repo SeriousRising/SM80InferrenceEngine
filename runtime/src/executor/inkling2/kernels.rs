@@ -599,7 +599,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
                 && (config.spec.constexprs.get("FUSE_SWIGLU") == Some(&1)) == fuse_swiglu
                 && (mxfp8_s3_moe || config.spec.name != MXFP8_SWIGLU_NAMES[4])
         });
-        if moe_block_size == 8 && !e128_select && mxfp8_s3_moe {
+        if moe_block_size == 8 && mxfp8_s3_moe {
             let configs = compatible.filter(|config| {
                 config.spec.constexprs["STAGES"] == 3 && config.spec.constexprs["THREAD_N"] == 128
             });

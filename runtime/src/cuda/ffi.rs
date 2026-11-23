@@ -1055,6 +1055,7 @@ pub(crate) mod mock {
     struct State {
         calls: Vec<Operation>,
         failures: HashMap<Operation, DriverResult>,
+        stream_failures: HashMap<(Operation, usize), DriverResult>,
         context_history: Vec<usize>,
         resource_contexts: HashMap<usize, usize>,
         device_contexts: HashMap<DevicePointer, usize>,
@@ -1403,11 +1404,34 @@ pub(crate) mod mock {
         });
     }
 
+    pub(crate) fn fail_once_on_stream(operation: Operation, stream: usize) {
+        STATE.with(|state| {
+            state
+                .borrow_mut()
+                .stream_failures
+                .insert((operation, stream), 999);
+        });
+    }
+
     fn record(operation: Operation) -> DriverResult {
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             state.calls.push(operation);
             state.failures.remove(&operation).unwrap_or(0)
+        })
+    }
+
+    fn record_on_stream(operation: Operation, stream: StreamHandle) -> DriverResult {
+        let result = record(operation);
+        if result != 0 {
+            return result;
+        }
+        STATE.with(|state| {
+            state
+                .borrow_mut()
+                .stream_failures
+                .remove(&(operation, stream as usize))
+                .unwrap_or(0)
         })
     }
 
@@ -1594,7 +1618,7 @@ pub(crate) mod mock {
 
     unsafe extern "C" fn stream_synchronize(stream: StreamHandle) -> DriverResult {
         pass_synchronize_gate(stream as usize, None);
-        let result = record(Operation::StreamSynchronize);
+        let result = record_on_stream(Operation::StreamSynchronize, stream);
         if result == 0 {
             check_resource(stream as usize)
         } else {
@@ -1607,7 +1631,7 @@ pub(crate) mod mock {
         event: EventHandle,
         _: c_uint,
     ) -> DriverResult {
-        let result = record(Operation::StreamWaitEvent);
+        let result = record_on_stream(Operation::StreamWaitEvent, stream);
         if result == 0 {
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
@@ -1650,7 +1674,7 @@ pub(crate) mod mock {
     }
 
     unsafe extern "C" fn event_record(event: EventHandle, stream: StreamHandle) -> DriverResult {
-        let result = record(Operation::EventRecord);
+        let result = record_on_stream(Operation::EventRecord, stream);
         if result == 0 {
             STATE.with(|state| {
                 state.borrow_mut().stream_log.push(StreamOp::Record {

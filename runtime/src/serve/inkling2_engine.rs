@@ -576,6 +576,62 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
         self.drafter.as_ref()
     }
 
+    fn check_dspark_ready(&self) -> Result<(), ApiError> {
+        if let Some(drafter) = &self.drafter {
+            drafter.check_not_poisoned().map_err(internal_err)?;
+        }
+        Ok(())
+    }
+
+    fn absorb_target_taps(
+        &mut self,
+        slots: &[usize],
+        seq_starts: &[i32],
+        copy_ranges: Option<&[(usize, usize)]>,
+    ) -> Result<(), ApiError> {
+        let drafter = self.drafter.as_mut().expect("checked drafter");
+        let result = (|| {
+            let taps = if let Some(ranges) = copy_ranges {
+                let scratch = self
+                    .committed_taps_scratch
+                    .as_ref()
+                    .expect("drafter requires committed tap scratch");
+                let (copied, ready) = self
+                    .executor
+                    .copy_dspark_taps_rows_async(ranges, scratch)
+                    .map_err(internal_err)?;
+                debug_assert_eq!(
+                    copied,
+                    *seq_starts.last().expect("absorb row count") as usize
+                );
+                if let Some(event) = &ready {
+                    drafter
+                        .wait_for_external_event(event)
+                        .map_err(internal_err)?;
+                }
+                scratch
+            } else {
+                self.executor.dspark_taps_device().ok_or_else(|| {
+                    ApiError::internal("Inkling2Executor did not capture DSpark taps")
+                })?
+            };
+            drafter
+                .absorb_committed(slots, seq_starts, taps)
+                .map_err(internal_err)?;
+            self.executor
+                .order_after_dspark_absorb(drafter)
+                .map_err(internal_err)
+        })();
+        if result.is_err() {
+            // A failed handoff can leave either stream using the shared tap buffers.
+            if self.executor.synchronize_stream().is_err() {
+                drafter.poison();
+            }
+            drafter.drain_after_error();
+        }
+        result
+    }
+
     /// Runs `DSparkDrafter::draft_block` for `(slot, anchor_token, first_draft_position)` entries
     /// and stores any `--draft-sampling` proposals per slot.
     fn draft_for_anchors(
@@ -709,16 +765,8 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
         }
 
         // Absorb all committed prefill rows directly into DSpark (already contiguous).
-        if let Some(drafter) = self.drafter.as_mut() {
-            let taps = self.executor.dspark_taps_device().ok_or_else(|| {
-                ApiError::internal("Inkling2Executor did not capture DSpark taps")
-            })?;
-            drafter
-                .absorb_committed(&absorb_slots, &seq_starts, taps)
-                .map_err(internal_err)?;
-            self.executor
-                .order_after_dspark_absorb(drafter)
-                .map_err(internal_err)?;
+        if self.drafter.is_some() {
+            self.absorb_target_taps(&absorb_slots, &seq_starts, None)?;
         }
 
         // Draft the first speculative block for requests finishing prefill with want_drafts.
@@ -938,41 +986,11 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
             absorb_seq_starts.push(prev + keep as i32);
         }
 
-        if total_committed_rows == total_verify_rows {
-            // Fast path: 100% accepted across the batch -> taps buffer is already contiguous!
-            let taps = self.executor.dspark_taps_device().ok_or_else(|| {
-                ApiError::internal("Inkling2Executor did not capture DSpark taps")
-            })?;
-            self.drafter
-                .as_mut()
-                .expect("checked drafter")
-                .absorb_committed(&absorb_slots, &absorb_seq_starts, taps)
-                .map_err(internal_err)?;
-        } else {
-            // Pack only committed slices `[row_start .. row_start + accepted + 1]` on device.
-            let scratch = self
-                .committed_taps_scratch
-                .as_ref()
-                .ok_or_else(|| ApiError::internal("missing committed_taps_scratch buffer"))?;
-            let (copied, ready) = self
-                .executor
-                .copy_dspark_taps_rows_async(&copy_ranges, scratch)
-                .map_err(internal_err)?;
-            debug_assert_eq!(copied, total_committed_rows);
-            let drafter = self.drafter.as_mut().expect("checked drafter");
-            if let Some(event) = &ready {
-                drafter
-                    .wait_for_external_event(event)
-                    .map_err(internal_err)?;
-            }
-            drafter
-                .absorb_committed(&absorb_slots, &absorb_seq_starts, scratch)
-                .map_err(internal_err)?;
-        }
-
-        self.executor
-            .order_after_dspark_absorb(self.drafter.as_ref().expect("checked drafter"))
-            .map_err(internal_err)?;
+        self.absorb_target_taps(
+            &absorb_slots,
+            &absorb_seq_starts,
+            (total_committed_rows != total_verify_rows).then_some(copy_ranges.as_slice()),
+        )?;
 
         // 5. Immediately draft the next round anchored on each request's newly emitted `bonus`.
         let mut anchors = Vec::with_capacity(inputs.len());
@@ -1008,6 +1026,7 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
     }
 
     fn admit(&mut self) -> Result<Self::Slot, ApiError> {
+        self.check_dspark_ready()?;
         let req = self.executor.admit().map_err(internal_err)?;
         let slot = req.slot_index();
         if let Some(drafter) = self.drafter.as_mut()
@@ -1022,6 +1041,7 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
     }
 
     fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
+        self.check_dspark_ready()?;
         let dst = self.executor.fork(source).map_err(internal_err)?;
         let src_idx = source.slot_index();
         let dst_idx = dst.slot_index();
@@ -1097,6 +1117,7 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
         &mut self,
         inputs: &[BatchPrefillInput<'_, Self::Slot>],
     ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        self.check_dspark_ready()?;
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
@@ -1130,6 +1151,7 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
         inputs: &[(Self::Slot, i64)],
         forced: &[ForcedRows],
     ) -> Result<Vec<(i32, Option<i32>)>, ApiError> {
+        self.check_dspark_ready()?;
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
@@ -1211,6 +1233,7 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
         inputs: &[(Self::Slot, i64, Vec<i32>)],
         forced: &[ForcedRows],
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
+        self.check_dspark_ready()?;
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
@@ -2009,6 +2032,101 @@ mod tests {
         backend.release(retained).unwrap();
         backend.release(s0).unwrap();
         assert_eq!(backend.executor().active_slots(), 0);
+    }
+
+    #[test]
+    fn mock_cuda_dspark_verify_drains_or_poisons_after_handoff_failure() {
+        use cuda_mock::Operation::{EventRecord, StreamSynchronize, StreamWaitEvent};
+
+        for (failure, drafter_sync_fails, executor_sync_fails) in [
+            (EventRecord, false, false),
+            (EventRecord, true, false),
+            (EventRecord, false, true),
+            (StreamWaitEvent, false, false),
+        ] {
+            cuda_mock::reset();
+            blas_mock::reset();
+            let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+            let tmp = TempDir::new("dspark-verify-event-failure");
+            let mut backend = load_mock_backend(&ctx, &tmp.0, 2, 1, false);
+            cuda_mock::clear_launches();
+            let failed_slot = backend.admit().unwrap();
+            let next_slot = backend.admit().unwrap();
+            let failed_anchor = backend.prefill_chunk(failed_slot, &[10]).unwrap();
+            let next_anchor = backend.prefill_chunk(next_slot, &[11]).unwrap();
+            let launches = cuda_mock::launch_streams();
+            let draft_stream = launches
+                .iter()
+                .find(|(name, _)| name == "dspark_ctx_kv_rope_cache_cuda")
+                .unwrap()
+                .1;
+            let target_stream = launches
+                .iter()
+                .find(|(_, stream)| *stream != draft_stream)
+                .unwrap()
+                .1;
+
+            cuda_mock::clear_calls();
+            cuda_mock::fail_once_on_stream(failure, draft_stream);
+            if drafter_sync_fails {
+                cuda_mock::fail_once_on_stream(StreamSynchronize, draft_stream);
+            }
+            if executor_sync_fails {
+                cuda_mock::fail_once_on_stream(StreamSynchronize, target_stream);
+            }
+            // Partial acceptance packs committed taps on the target stream before absorb.
+            let forced = [vec![(0, 42)]];
+            let error = backend
+                .mtp_round(&[(failed_slot, i64::from(failed_anchor), vec![0])], &forced)
+                .err()
+                .unwrap();
+            let failed_call = if failure == EventRecord {
+                "cuEventRecord"
+            } else {
+                "cuStreamWaitEvent"
+            };
+            assert!(error.message.contains(failed_call), "{}", error.message);
+            assert!(
+                cuda_mock::calls()
+                    .iter()
+                    .filter(|&&op| op == StreamSynchronize)
+                    .count()
+                    >= 2
+            );
+
+            cuda_mock::clear_calls();
+            // The scheduler retires the failed request. Another admitted request can continue
+            // using the shared tap buffers only if the cleanup drained both streams.
+            let result =
+                backend.mtp_round(&[(next_slot, i64::from(next_anchor), vec![0])], &forced);
+            if drafter_sync_fails || executor_sync_fails {
+                let error = result.err().unwrap();
+                assert!(
+                    error.message.contains("DSpark drafter is poisoned"),
+                    "{}",
+                    error.message
+                );
+                assert!(cuda_mock::calls().is_empty());
+                assert!(
+                    backend
+                        .decode_step(&[(next_slot, i64::from(next_anchor))], &[])
+                        .is_err()
+                );
+                assert!(cuda_mock::calls().is_empty());
+            } else {
+                let result = result.unwrap();
+                assert_eq!(result[0].emitted, [42]);
+                assert_eq!(result[0].next_drafts.len(), 1);
+                assert_eq!(
+                    backend
+                        .drafter()
+                        .unwrap()
+                        .slot_ctx_len(next_slot.slot_index())
+                        .unwrap(),
+                    2
+                );
+            }
+        }
     }
 
     #[test]

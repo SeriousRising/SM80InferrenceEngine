@@ -2012,6 +2012,7 @@ pub struct DSparkDrafter<'ctx> {
     scratch: DSparkScratch<'ctx>,
     pinned: DSparkPinned<'ctx>,
     pending_absorb: Option<Event<'ctx>>,
+    poisoned: bool,
     /// Host-resident `markov_head.markov_w1.weight` `[vocab_size, rank]` BF16 for fast per-step
     /// full-vocabulary token gathers without a full-vocab GPU gather kernel.
     markov_w1_host: Vec<u16>,
@@ -2539,6 +2540,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
             scratch,
             pinned,
             pending_absorb: None,
+            poisoned: false,
             markov_w1_host,
             v_eff,
             v_active,
@@ -2567,11 +2569,31 @@ impl<'ctx> DSparkDrafter<'ctx> {
         self.v_active
     }
 
+    pub(crate) fn check_not_poisoned(&self) -> Result<(), ExecutorError> {
+        if self.poisoned {
+            return Err(ExecutorError::DSparkPoisoned);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drain_after_error(&mut self) {
+        if self.stream.synchronize().is_err() {
+            self.poison();
+        } else {
+            self.pending_absorb = None;
+        }
+    }
+
+    pub(crate) fn poison(&mut self) {
+        self.poisoned = true;
+    }
+
     // -----------------------------------------------------------------------
     // Slot lifecycle & zero-host-round-trip device prefix fork
     // -----------------------------------------------------------------------
 
     pub fn admit_slot(&mut self, slot: usize) -> Result<(), ExecutorError> {
+        self.check_not_poisoned()?;
         let entry = self
             .slots
             .get_mut(slot)
@@ -2588,6 +2610,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
     }
 
     pub fn release_slot(&mut self, slot: usize) -> Result<(), ExecutorError> {
+        self.check_not_poisoned()?;
         let entry = self
             .slots
             .get_mut(slot)
@@ -2614,6 +2637,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
     /// Copies committed `ctx_len`, last-tap cache, and all 3 layers' committed persistent KV
     /// caches from `src_slot` to `dst_slot` entirely on device (zero host round-trip).
     pub fn fork_slot(&mut self, src_slot: usize, dst_slot: usize) -> Result<(), ExecutorError> {
+        self.check_not_poisoned()?;
         if src_slot == dst_slot
             || src_slot >= self.options.max_slots
             || dst_slot >= self.options.max_slots
@@ -2693,6 +2717,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
         seq_starts: &[i32],
         target_taps_bf16: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
+        self.check_not_poisoned()?;
         if slots.is_empty() || slots.len() > self.options.max_batch {
             return Err(ExecutorError::InvalidBatch(format!(
                 "absorb_committed batch size must be in 1..={}, got {}",
@@ -2755,6 +2780,22 @@ impl<'ctx> DSparkDrafter<'ctx> {
             )));
         }
 
+        let result = self.submit_absorb(slots, seq_starts, &seq_lens, target_taps_bf16);
+        if result.is_err() {
+            self.drain_after_error();
+        }
+        result
+    }
+
+    fn submit_absorb(
+        &mut self,
+        slots: &[usize],
+        seq_starts: &[i32],
+        seq_lens: &[usize],
+        target_taps_bf16: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        let total_tokens = seq_starts[slots.len()] as usize;
+        let tap_stride = DSPARK_NUM_TAPS * self.dims.hidden_size;
         if let Some(event) = &self.pending_absorb {
             event.synchronize()?;
             self.pending_absorb = None;
@@ -2901,6 +2942,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
         anchor_taps_bf16: Option<&DeviceBuffer<'ctx, u16>>,
         adaptive: Option<AdaptiveMtpConfig>,
     ) -> Result<Vec<DSparkDraftResult>, ExecutorError> {
+        self.check_not_poisoned()?;
         let batch = requests.len();
         if batch == 0 || batch > self.options.max_batch {
             return Err(ExecutorError::InvalidBatch(format!(
@@ -2919,10 +2961,6 @@ impl<'ctx> DSparkDrafter<'ctx> {
         }
 
         let h = self.dims.hidden_size;
-        let rank = self.dims.markov_rank;
-        let rank_aug = self.dims.markov_rank_aug();
-        let rnn_out = self.dims.rnn_out_dim();
-        let rnn_in_aug = self.dims.rnn_in_aug();
         let tap_stride = DSPARK_NUM_TAPS * h;
 
         let mut seen = HashSet::with_capacity(batch);
@@ -2968,6 +3006,28 @@ impl<'ctx> DSparkDrafter<'ctx> {
                 batch * tap_stride
             )));
         }
+
+        let result = self.submit_draft(requests, draft_count, anchor_taps_bf16, adaptive);
+        if result.is_err() {
+            self.drain_after_error();
+        }
+        result
+    }
+
+    fn submit_draft(
+        &mut self,
+        requests: &[DSparkDraftRequest<'_>],
+        draft_count: usize,
+        anchor_taps_bf16: Option<&DeviceBuffer<'ctx, u16>>,
+        adaptive: Option<AdaptiveMtpConfig>,
+    ) -> Result<Vec<DSparkDraftResult>, ExecutorError> {
+        let batch = requests.len();
+        let h = self.dims.hidden_size;
+        let rank = self.dims.markov_rank;
+        let rank_aug = self.dims.markov_rank_aug();
+        let rnn_out = self.dims.rnn_out_dim();
+        let rnn_in_aug = self.dims.rnn_in_aug();
+        let tap_stride = DSPARK_NUM_TAPS * h;
 
         let greedy_fixed_count = adaptive.is_none()
             && requests
@@ -3613,12 +3673,14 @@ impl<'ctx> DSparkDrafter<'ctx> {
 
     /// Waits for another stream to finish staging taps before reading them.
     pub fn wait_for_external_event(&self, event: &Event<'ctx>) -> Result<(), ExecutorError> {
+        self.check_not_poisoned()?;
         self.stream.wait_event(event)?;
         Ok(())
     }
 
     /// Orders a producer stream's reuse of the input taps after the queued absorb.
     pub fn wait_for_absorb_on(&self, producer: &Stream<'ctx>) -> Result<(), ExecutorError> {
+        self.check_not_poisoned()?;
         if let Some(event) = &self.pending_absorb {
             producer.wait_event(event)?;
         }
@@ -6403,6 +6465,97 @@ mod tests {
             assert_eq!(heuristic_counts[0], heuristic_counts[1] + 1);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mock_cuda_dspark_drains_or_poisons_after_event_record_failure() {
+        use cuda_mock::Operation::{EventRecord, StreamSynchronize};
+
+        cuda_mock::reset();
+        blas_mock::reset();
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let dims = tiny_dims();
+        let root = temp_test_dir("event-record-failure");
+        let dirs = create_mock_kernel_dirs(&root);
+        let bytes = build_synthetic_dspark_package(&dims, 213);
+        let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+        let weights = vec![BF16_ONE_BITS; dims.vocab_size * dims.hidden_size];
+        let options = DSparkOptions {
+            max_slots: 2,
+            max_context: 32,
+            max_batch: 2,
+            max_drafts: 1,
+            max_absorb_tokens: 8,
+            cublas_workspace_bytes: 4096,
+            mock_cublas: true,
+            ..DSparkOptions::default()
+        };
+        let mut drafter = DSparkDrafter::load_with_dims(
+            &ctx,
+            &pkg,
+            &dirs,
+            DSparkUnembed {
+                host_bf16: &weights,
+                shared_device: None,
+            },
+            dims,
+            options,
+        )
+        .unwrap();
+        let taps = ctx
+            .allocate::<u16>(DSPARK_NUM_TAPS * dims.hidden_size)
+            .unwrap();
+        let producer = ctx.stream().unwrap();
+        let ready = producer.record_event().unwrap();
+        let anchor = vec![BF16_ONE_BITS; dims.hidden_size];
+        let requests = [DSparkDraftRequest {
+            slot: 0,
+            anchor_token: 0,
+            anchor_embed_bf16: &anchor,
+            sampling: None,
+            first_draft_position: 1,
+        }];
+        std::fs::remove_dir_all(root).unwrap();
+        drafter.admit_slot(0).unwrap();
+
+        cuda_mock::fail_once(EventRecord);
+        let error = drafter.absorb_committed(&[0], &[0, 1], &taps).unwrap_err();
+        assert!(error.to_string().contains("cuEventRecord"));
+        assert_eq!(drafter.slot_ctx_len(0).unwrap(), 0);
+        drafter.absorb_committed(&[0], &[0, 1], &taps).unwrap();
+        assert_eq!(drafter.slot_ctx_len(0).unwrap(), 1);
+
+        cuda_mock::fail_once(EventRecord);
+        let error = drafter
+            .draft_block(&requests, 1, Some(&taps), None)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("cuEventRecord"));
+        let drafts = drafter
+            .draft_block(&requests, 1, Some(&taps), None)
+            .unwrap();
+        assert_eq!(drafts[0].tokens.len(), 1);
+
+        cuda_mock::fail_once(EventRecord);
+        cuda_mock::fail_once(StreamSynchronize);
+        let error = drafter.absorb_committed(&[0], &[0, 1], &taps).unwrap_err();
+        assert!(error.to_string().contains("cuEventRecord"));
+        cuda_mock::clear_calls();
+        for error in [
+            drafter.admit_slot(1).unwrap_err(),
+            drafter.release_slot(0).unwrap_err(),
+            drafter.fork_slot(0, 1).unwrap_err(),
+            drafter.absorb_committed(&[0], &[0, 1], &taps).unwrap_err(),
+            drafter
+                .draft_block(&requests, 1, Some(&taps), None)
+                .err()
+                .unwrap(),
+            drafter.wait_for_absorb_on(&producer).unwrap_err(),
+            drafter.wait_for_external_event(&ready).unwrap_err(),
+        ] {
+            assert!(matches!(error, ExecutorError::DSparkPoisoned), "{error}");
+        }
+        assert!(cuda_mock::calls().is_empty());
     }
 
     #[test]

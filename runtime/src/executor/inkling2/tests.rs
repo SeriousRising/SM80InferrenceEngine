@@ -6807,6 +6807,25 @@ fn wave5_rejects_missing_prerequisites_and_optional_kernels_before_allocating() 
 }
 
 #[test]
+fn wave6_mxfp8_m8_s3_takes_precedence_over_e128() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave6-mxfp8-s3-e128");
+    let dirs = write_mock_kernel_packs(&dir.0, true);
+    export_mock_kernel_pack(&dirs.inkling_moe_cuda, "inkling_moe_cuda");
+    let kernels = Inkling2Kernels::load(&ctx, &dirs).unwrap();
+
+    for (fused, name) in [
+        (false, "marlin_mxfp8_m8_k64_n128_t128_s3"),
+        (true, "marlin_mxfp8_m8_k64_n128_t128_s3_swiglu"),
+    ] {
+        let selected = kernels
+            .select_mxfp8(1, 2304, 2304, 8, true, 8, fused, true)
+            .unwrap();
+        assert_eq!(selected.spec.name, name);
+    }
+}
+
+#[test]
 fn wave6_moe_packs_preserve_wave5_vram_and_dispatch_m32_and_m8_s3() {
     use crate::executor::marlin_fast::{M32_KERNEL_NAMES, write_mock_m32_pack};
 

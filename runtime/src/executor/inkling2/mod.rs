@@ -1513,6 +1513,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
         drafter.wait_for_absorb_on(&self.stream)
     }
 
+    pub(crate) fn synchronize_stream(&self) -> Result<(), ExecutorError> {
+        Ok(self.stream.synchronize()?)
+    }
+
     /// Resident target `model.llm.unembed.weight` (`[201024, 2304]` BF16) on device,
     /// shareable zero-copy with `DSparkDrafter` via `.share()` (`883 MiB` VRAM savings).
     pub fn unembed_device(&self) -> &DeviceBuffer<'ctx, u16> {

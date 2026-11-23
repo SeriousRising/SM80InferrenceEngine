@@ -1391,6 +1391,7 @@ pub enum ExecutorError {
     SlotExhausted,
     DoubleRelease,
     InvalidRequest,
+    DSparkPoisoned,
     StepPending,
     NoStep,
     InvalidAcceptance {
@@ -1437,6 +1438,12 @@ impl fmt::Display for ExecutorError {
                 formatter,
                 "request handle is stale or belongs to another executor"
             ),
+            Self::DSparkPoisoned => {
+                write!(
+                    formatter,
+                    "DSpark drafter is poisoned after CUDA stream cleanup failed"
+                )
+            }
             Self::StepPending => write!(formatter, "request has an uncommitted step"),
             Self::NoStep => write!(formatter, "request has no step to commit"),
             Self::InvalidAcceptance { maximum } => {
