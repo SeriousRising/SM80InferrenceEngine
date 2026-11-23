@@ -781,6 +781,45 @@ KERNEL_CONFIGS: list[
          ("tokens", "i32"), ("hidden", "i32"), ("apply_weights", "i32")],
         4, 0, "(M, cdiv(N, 1024), 1)", {},
     ),
+    *(
+        (
+            name, OPS_CUBIN_NAME,
+            [("moe_partial_ptr", "*bf16"), ("topk_weights_ptr", "*fp32"), ("weight_ptr", "*bf16"),
+             ("state_ptr", "*fp32"), ("window_ptr", "*fp32"), ("residual_in_ptr", "*fp32"),
+             ("residual_out_ptr", "*fp32"), ("x_bf16_out_ptr", "*bf16"), ("slot_ids_ptr", "*i32"),
+             ("seq_starts_ptr", "*i32"), ("B", "i32"), ("C", "i32"), ("window_stride", "i32"),
+             ("record_window", "i32"), ("apply_weights", "i32"), ("epilogue_mode", "i32")],
+            1, 0, grid, constexprs,
+        )
+        for name, grid, constexprs in (
+            ("static_sconv4_moe_epilogue_vec8_cuda", "(B, cdiv(N, 16), 1)", {"SCONV_K": SCONV_K}),
+            # The launcher binds M to sum(ceil_div(seq_len, 32)).
+            ("static_sconv4_moe_epilogue_tiled_cuda", "(M, cdiv(N, 16), 1)",
+             {"SCONV_K": SCONV_K, "TILE_T": 32}),
+        )
+    ),
+    (
+        "sconv4_advance_state_moe_cuda", OPS_CUBIN_NAME,
+        [("moe_partial_ptr", "*bf16"), ("topk_weights_ptr", "*fp32"), ("state_ptr", "*fp32"),
+         ("slot_ids_ptr", "*i32"), ("seq_starts_ptr", "*i32"), ("B", "i32"), ("C", "i32"),
+         ("apply_weights", "i32")],
+        1, 0, "(B, cdiv(N, 16), 1)", {"SCONV_K": SCONV_K},
+    ),
+    (
+        "attn_residual_fast_v3_cuda", OPS_CUBIN_NAME,
+        [("blocks_ptr", "*fp32"), ("partial_ptr", "*fp32"), ("queries_ptr", "*fp32"),
+         ("out_ptr", "*fp32"), ("M", "i32"), ("H", "i32"), ("num_blocks", "i32"),
+         ("num_queries", "i32"), ("normalize_values", "i32")],
+        8, 0, "(M, 1, 1)", {"H": HIDDEN_SIZE, "STAGED_STATES": 5, "MAX_STATES": 8, "MAX_QUERIES": 4},
+    ),
+    (
+        "attn_residual_rmsnorm_bf16_v3_cuda", OPS_CUBIN_NAME,
+        [("blocks_ptr", "*fp32"), ("partial_ptr", "*fp32"), ("queries_ptr", "*fp32"),
+         ("norm_w_ptr", "*bf16"), ("out_bf16_ptr", "*bf16"), ("M", "i32"), ("H", "i32"),
+         ("num_blocks", "i32"), ("num_queries", "i32"), ("normalize_values", "i32"),
+         ("eps", "fp32")],
+        8, 0, "(M, 1, 1)", {"H": HIDDEN_SIZE, "STAGED_STATES": 5, "MAX_STATES": 8, "MAX_QUERIES": 4},
+    ),
 ]
 
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
@@ -881,7 +920,10 @@ def verify_ptxas_stats(
             raise RuntimeError(
                 f"{name}: static shared memory {smem} B exceeds {max_smem_bytes} B limit"
             )
-        if name in ("attn_residual_fast_v2_cuda", "attn_residual_rmsnorm_bf16_v2_cuda") and smem > 47616:
+        if name in (
+            "attn_residual_fast_v2_cuda", "attn_residual_rmsnorm_bf16_v2_cuda",
+            "attn_residual_fast_v3_cuda", "attn_residual_rmsnorm_bf16_v3_cuda",
+        ) and smem > 47616:
             raise RuntimeError(f"{name}: staged residual workspace exceeds 47,616 bytes")
 
 
