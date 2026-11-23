@@ -39,10 +39,10 @@ ROUTE_SCALE = 8.0
 GATE_CAP = 4.0
 UP_CAP = 25.0
 
-PARITY_MS = (1, 5, 8, 16, 32, 80, 256, 512, 513, 777, 1024)
-ALIGN_MS = (0, 1, 4, 5, 7, 8, 16, 17, 31, 32, 33, 56, 63, 64, 80, 128, 160,
+PARITY_MS = (1, 5, 8, 16, 32, 65, 80, 256, 512, 513, 777, 1024)
+ALIGN_MS = (0, 1, 4, 5, 7, 8, 16, 17, 31, 32, 33, 56, 63, 64, 65, 80, 128, 160,
             255, 256, 257, 384, 512, 513, 777, 1023, 1024)
-ALIGN_BLOCK_SIZES = (8, 16, 32)
+ALIGN_BLOCK_SIZES = (8, 16, 32, 64)
 ROUTER_ALIGN_MS = (0, 1, 4, 7, 8, 9, 16, 17, 31, 32, 33, 56, 63, 64)
 ROUTER_STRIDES = (EXPERTS, 192, 257)
 ROUTER_WEIGHT_TOL = 1e-6
@@ -60,7 +60,7 @@ class StaticSmemBudgetTest(unittest.TestCase):
 
         cases = {
             "repack_mxfp8": {
-                f"marlin_moe_align{block_size}_fast_e128_k8": 8_992 for block_size in (8, 16, 32)
+                f"marlin_moe_align{block_size}_fast_e128_k8": 8_992 for block_size in ALIGN_BLOCK_SIZES
             },
             "inkling_moe": {
                 f"router_sigmoid_top8_align{block_size}_m64_e128_k8_cuda": 11_028
@@ -647,7 +647,7 @@ def check_nvfp4_fused(driver, packs, standalone, device, stream, sms, rng):
             # Four K tiles per MN tile divide evenly across one or two CTAs.
             grid = mn_tiles * slices
             locks = torch.empty(grid, dtype=torch.int32, device=device)
-            # Each lock slot holds one full tile: 16 rows for m8 and m16, 32 for m32.
+            # Each lock slot holds one full MMA tile.
             scratch = torch.empty(grid * max(16, tile_m) * tile_n, dtype=torch.float32, device=device)
 
             def gemm(name, out, cuda_stream):
@@ -742,7 +742,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
         got_s = s_out.cpu().numpy().reshape(-1)
         assert np.array_equal(got_s, ref_s), f"process_scales mismatch on {label}"
 
-    # 2. Check the E=128/K=8 aligners, including the untouched tail. The host
+    # 2. Check the E=128/K=8 layouts and unused slots. The host
     # test covers M = 1025 because a trap invalidates the CUDA context.
     poison = POISON
     timings_us: dict[str, dict[str, float]] = {}
@@ -766,16 +766,18 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
                         cuda_stream,
                     )
 
-                launch_align(stream)
-                torch.cuda.synchronize(device)
-                got_total = int(total_dev.item())
-                assert got_total == ref_total, f"align M={m} pat={pat_idx}: total {got_total} != {ref_total}"
-                assert sorted_dev[:got_total].cpu().tolist() == ref_sorted
-                assert experts_dev[: got_total // block_size].cpu().tolist() == ref_experts
-                if got_total < sorted_dev.numel():
-                    assert bool((sorted_dev[got_total:] == poison).all())
-                if got_total // block_size < experts_dev.numel():
-                    assert bool((experts_dev[got_total // block_size :] == poison).all())
+                if block_size == 64:
+                    sorted_dev[:ref_total] = torch.tensor(ref_sorted, dtype=torch.int32, device=device)
+                    experts_dev[:len(ref_experts)] = torch.tensor(ref_experts, dtype=torch.int32, device=device)
+                    experts_dev[len(ref_experts):max_blocks].fill_(-1)
+                    total_dev.fill_(ref_total)
+                else:
+                    launch_align(stream)
+                    assert total_dev.item() == ref_total, f"align M={m} pat={pat_idx}"
+                    assert sorted_dev[:ref_total].cpu().tolist() == ref_sorted
+                    assert experts_dev[:len(ref_experts)].cpu().tolist() == ref_experts
+                    assert bool((sorted_dev[ref_total:] == poison).all())
+                    assert bool((experts_dev[len(ref_experts):] == poison).all())
 
                 for offset in (0, 1 + pat_idx % 3):
                     input_storage = torch.tensor([poison] * offset + host_ids + [poison],
@@ -801,10 +803,10 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
                         assert torch.equal(actual, expected), (m, block_size, pat_idx, offset)
                         assert bool((storage[:offset] == poison).all()) and storage[-1].item() == poison
                     if offset == 0 and pat_idx == 0 and m in (1, 16, 256, 512, 1024):
-                        timings_us[f"align{block_size}_m{m}"] = {
-                            "align": _graph_time_us(launch_align),
-                            "fast": _graph_time_us(launch_fast),
-                        }
+                        timing = {"fast": _graph_time_us(launch_fast)}
+                        if block_size != 64:
+                            timing["align"] = _graph_time_us(launch_align)
+                        timings_us[f"align{block_size}_m{m}"] = timing
 
     # Compare all five outputs against the two standalone CUDA entry points.
     for m in ROUTER_ALIGN_MS:
@@ -1072,8 +1074,8 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
     padded_buf = torch.zeros(1, dtype=torch.int32, device=device)
     locks = torch.zeros(sms * 4, dtype=torch.int32, device=device)
     c_tmp = torch.empty(
-        # One 32-row, 256-column FP32 tile per lock slot covers every Split-K entry.
-        min(2 * W13_N * max_padded, sms * 4 * 32 * 256),
+        # Each lock slot can hold a full 64-row, 256-column FP32 tile.
+        min(2 * W13_N * max_padded, sms * 4 * max(ALIGN_BLOCK_SIZES) * 256),
         dtype=torch.float32,
         device=device,
     )
@@ -1086,7 +1088,12 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
     for m in PARITY_MS:
         pairs = m * TOPK
         x_np = ref.bf16_round((rng.standard_normal((m, HIDDEN)) * 0.25).astype(np.float32))
-        ids_np = np.stack([rng.choice(EXPERTS, size=TOPK, replace=False) for _ in range(m)]).astype(np.int32)
+        if m == 65:
+            # Put the full m64 tiles last so the Split-K tail includes all 64 rows.
+            ids_np = np.tile(np.arange(TOPK, dtype=np.int32), (m, 1))
+            ids_np[:-1] += TOPK
+        else:
+            ids_np = np.stack([rng.choice(EXPERTS, size=TOPK, replace=False) for _ in range(m)]).astype(np.int32)
         weights_np = (rng.random((m, TOPK)).astype(np.float32) * 0.5 + 0.5)
 
         # Compute exact NumPy oracle from tools/reference_inkling2.py.
@@ -1105,6 +1112,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
                 (act.astype(np.float64) @ dw2.T).astype(np.float32)
             )
         ref_final = reference_moe_reduce_top8(ref_w2_out, weights_np, True)
+        w13_tol = 0.05 + 0.02 * np.abs(ref_w13_out)
 
         x_dev = _f32_np_to_bf16_tensor(x_np, device)
         ids_dev = torch.from_numpy(ids_np.reshape(-1)).to(device=device)
@@ -1119,9 +1127,9 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
         for tile_name, tk, tn, threads, stages, block_size in inkling_moe_cuda.MXFP8_GEMM_CONFIGS:
             shared_bytes = inkling_moe_cuda.kernel_cache_size_mxfp8(tk, tn, stages, block_size)
             driver.launch(
-                functions[f"marlin_moe_align{block_size}_e128_k8"],
+                functions[f"marlin_moe_align{block_size}{'_fast' if block_size == 64 else ''}_e128_k8"],
                 (1, 1, 1),
-                (256, 1, 1),
+                (1024 if block_size == 64 else 256, 1, 1),
                 0,
                 [ids_dev, sorted_ids, expert_ids, padded_buf, m, max_padded, max_blocks],
                 stream,
@@ -1160,13 +1168,17 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
                 def launch_fused(cuda_stream: int) -> None:
                     launch_w13(fused_name, fused_act, cuda_stream)
 
-                if m == 1:
-                    # Eight distinct experts give 72 or 144 MN tiles. Five CTAs
-                    # split the tail across K even when the resident grid changes.
+                if m == 1 or (m == 65 and block_size == 64):
+                    # Five CTAs split the tail MN tiles across K at either N width.
                     resident_grid = grid
                     grid = 5
                     check_fused_w13(f"{fused_name} forced Split-K", launch_unfused, launch_fused,
                                     stream, locks, c_tmp, gate_up_dev, act_dev, fused_act, split_k=True)
+                    if m == 65:
+                        split_w13 = _bf16_tensor_to_f32_np(gate_up_dev).reshape(m, TOPK, W13_N)
+                        assert bool((np.abs(split_w13 - ref_w13_out) <= w13_tol).all()), (
+                            f"{fused_name} M={m} forced Split-K disagrees with the W13 oracle"
+                        )
                     grid = resident_grid
                 check_fused_w13(f"{fused_name} M={m}", launch_unfused, launch_fused,
                                 stream, locks, c_tmp, gate_up_dev, act_dev, fused_act)
@@ -1212,7 +1224,6 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
             got_final = _bf16_tensor_to_f32_np(final_dev)
             assert bool(np.isfinite(got_w13).all()) and bool(np.isfinite(got_final).all())
             w13_diff = np.abs(got_w13 - ref_w13_out)
-            w13_tol = 0.05 + 0.02 * np.abs(ref_w13_out)
             assert bool((w13_diff <= w13_tol).all()), (
                 f"{tile_name} M={m} w13 max_abs={float(w13_diff.max()):.6g}"
             )

@@ -46,17 +46,16 @@ GEMM_ARGUMENTS = [
 
 
 def kernel_cache_size(thread_k: int, thread_n: int, stages: int, moe_block_size: int = 8) -> int:
-    """Shared-memory allocation formula matching marlin_template.h (sh_a, sh_b, sh_s, sh_red, block_meta)."""
+    """Shared-memory allocation matching the Marlin pipeline, aliased epilogue, and block metadata."""
     tb_groups = (thread_k + GROUP_SIZE - 1) // GROUP_SIZE
     sh_b = stages * (thread_k * thread_n // 8) * 4
-    # A tile holds 16 rows per thread_m_blocks: 16 for m8 and m16, 32 for m32.
     m_rows = max(16, moe_block_size)
     sh_a = stages * m_rows * thread_k * 2
     sh_red = m_rows * (thread_n + 8) * 2
     sh_bias = thread_n * 2
     tmp = max(sh_b, sh_red, min(sh_b, sh_red) + sh_bias)
     # Legacy m8 manifests reserve 16 rows and two bytes per FP8 scale.
-    # Preserve their launch occupancy. The m16 and m32 packs use byte-wide scales.
+    # Preserve their launch occupancy. Larger blocks use byte-wide scales.
     scale_bytes = 2 if moe_block_size == 8 else 1
     sh_s = tb_groups * thread_n * scale_bytes * stages
     block_meta = m_rows * 16
@@ -87,6 +86,11 @@ M32_GEMM_CONFIGS = [
     ("marlin_nvfp4_fast_m32_k64_n256_t128_s3", 64, 256, 128, 3, kernel_cache_size(64, 256, 3, 32)),
 ]
 
+M64_GEMM_CONFIGS = [
+    ("marlin_nvfp4_fast_m64_k64_n128_t128_s3", 64, 128, 128, 3, kernel_cache_size(64, 128, 3, 64)),
+    ("marlin_nvfp4_fast_m64_k64_n256_t256_s3", 64, 256, 256, 3, kernel_cache_size(64, 256, 3, 64)),
+]
+
 
 def block_size_of(name: str) -> int:
     return int(name.removeprefix("marlin_nvfp4_fast_m").split("_", 1)[0])
@@ -97,7 +101,7 @@ SWIGLU_GEMM_CONFIGS = [
     (name + "_swiglu", tk, tn, threads, stages, shared)
     for name, tk, tn, threads, stages, shared in GEMM_CONFIGS + M16_GEMM_CONFIGS + M32_GEMM_CONFIGS
     if (tk, threads, stages) == (64, 128, 3)
-]
+] + [(name + "_swiglu", *config) for name, *config in M64_GEMM_CONFIGS]
 
 
 def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
@@ -110,7 +114,7 @@ def manifest_for_digest(
     stats = ptxas_stats or {}
     kernels = []
     for name, thread_k, thread_n, threads, stages, shared in (
-        GEMM_CONFIGS + M16_GEMM_CONFIGS + M32_GEMM_CONFIGS + SWIGLU_GEMM_CONFIGS
+        GEMM_CONFIGS + M16_GEMM_CONFIGS + M32_GEMM_CONFIGS + M64_GEMM_CONFIGS + SWIGLU_GEMM_CONFIGS
     ):
         kernels.append(
             {

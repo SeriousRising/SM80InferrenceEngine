@@ -26,11 +26,13 @@
 // Ported from vLLM a5a30471ff2bb7f0824f2da10e358af98d304472,
 // csrc/libtorch_stable/moe/marlin_moe_wna16/marlin_template.h.
 // Torch dispatch was removed; the compute body is called by extern-C SM80 entries.
+#ifndef MARLIN_MOE_M64
 #include "marlin.cuh"
 #include "marlin_dtypes.cuh"
 #include "dequant.h"
 #include "marlin_mma.h"
 #include "scalar_type.hpp"
+#endif
 
 #define STATIC_ASSERT_SCALAR_TYPE_VALID(scalar_t)               \
   static_assert(std::is_same<scalar_t, half>::value ||          \
@@ -85,6 +87,7 @@ __device__ inline void MarlinDevice(
 
 #else
 
+#ifndef MARLIN_MOE_M64
 // Instruction for loading a full 16x16 matrix fragment of operand A from shared
 // memory, directly in tensor core layout.
 template <int count, vllm::ScalarTypeId type_id>
@@ -207,6 +210,29 @@ __device__ inline void wait_negative_and_add(int* lock) {
   }
   __syncthreads();
 }
+#endif
+
+// Keep the legacy preprocessed expressions intact for byte-identical SASS.
+#undef MARLIN_MOE_DEVICE
+#ifdef MARLIN_MOE_M64
+#define MARLIN_MOE_DEVICE MarlinDeviceM64
+#define MARLIN_MMA_THREADS warp_group_threads
+#define MARLIN_MMA_THREAD mma_thread
+#define MARLIN_MMA_ROW(row) (mma_row + (row))
+#define MARLIN_MMA_M_BLOCKS warp_m_blocks
+#define MARLIN_MMA_ACTIVE_THREADS threads
+#define MARLIN_MMA_WRITER true
+#define MARLIN_B_LOAD_ITERS b_sh_load_iters
+#else
+#define MARLIN_MOE_DEVICE MarlinDevice
+#define MARLIN_MMA_THREADS threads
+#define MARLIN_MMA_THREAD threadIdx.x
+#define MARLIN_MMA_ROW(row) row
+#define MARLIN_MMA_M_BLOCKS thread_m_blocks
+#define MARLIN_MMA_ACTIVE_THREADS 32 * tb_n_warps
+#define MARLIN_MMA_WRITER threadIdx.x / 32 < tb_n_warps
+#define MARLIN_B_LOAD_ITERS b_sh_wr_iters
+#endif
 
 template <const vllm::ScalarTypeId a_type_id,  // A ScalarType id
           const vllm::ScalarTypeId b_type_id,  // B ScalarType id
@@ -227,7 +253,7 @@ template <const vllm::ScalarTypeId a_type_id,  // A ScalarType id
           const bool is_zp_float,  // is zero point of float16 type?
           const bool fuse_swiglu = false
           >
-__device__ inline void MarlinDevice(
+__device__ inline void MARLIN_MOE_DEVICE(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
     const int4* __restrict__ B,  // 4bit quantized weight matrix of shape kxn
     int4* __restrict__ C,        // fp16 output buffer of shape mxn
@@ -679,7 +705,12 @@ __device__ inline void MarlinDevice(
   constexpr int b_sh_wr_delta = threads * b_thread_vecs;
   constexpr int b_sh_stage =
       b_sh_stride * thread_k_blocks / (is_a_8bit ? 2 : 1);
+#ifdef MARLIN_MOE_M64
+  constexpr int b_sh_load_iters = b_sh_stage / b_sh_wr_delta;
+  constexpr int b_sh_wr_iters = 2 * b_sh_load_iters;
+#else
   constexpr int b_sh_wr_iters = b_sh_stage / b_sh_wr_delta;
+#endif
 
   // Scale sizes/strides
   int s_gl_stride = prob_n / (is_8bit_scale ? 16 : 8);
@@ -692,6 +723,15 @@ __device__ inline void MarlinDevice(
   int s_gl_rd_delta = s_gl_stride;
 
   constexpr int tb_n_warps = thread_n_blocks / (is_a_8bit ? 2 : 4);
+#ifdef MARLIN_MOE_M64
+  // Two groups of warps share each staged B tile and own distinct halves of m64.
+  constexpr int warp_m_blocks = thread_m_blocks / 2;
+  constexpr int warp_group_threads = threads / 2;
+  static_assert(thread_m_blocks == 4 && !is_a_8bit && !has_zp &&
+                group_blocks > 0 && warp_group_threads == 32 * tb_n_warps);
+  const int mma_thread = threadIdx.x % warp_group_threads;
+  const int mma_row = threadIdx.x / warp_group_threads * (16 * warp_m_blocks);
+#endif
 
   // Zero-points sizes/strides
   int zp_gl_stride = is_zp_float ? prob_n / 8 : (prob_n / pack_factor) / 4;
@@ -712,7 +752,11 @@ __device__ inline void MarlinDevice(
   int a_sh_rd =
       a_sh_stride * ((threadIdx.x % 32) % (16 / (m_block_size_8 ? 2 : 1))) +
       (threadIdx.x % 32) / (16 / (m_block_size_8 ? 2 : 1));
+#ifdef MARLIN_MOE_M64
+  a_sh_rd += mma_row * a_sh_stride;
+#else
   a_sh_rd += 2 * ((threadIdx.x / 32) / tb_n_warps) * b_sh_wr_iters;
+#endif
 
   int b_gl_rd;
   if (threads <= b_sh_stride) {
@@ -724,7 +768,7 @@ __device__ inline void MarlinDevice(
 
   b_gl_rd += B_expert_off + b_sh_stride * slice_col;
   b_gl_rd += b_gl_rd_delta_o * slice_row;
-  auto b_sh_rd = threadIdx.x * b_thread_vecs;
+  auto b_sh_rd = MARLIN_MMA_THREAD * b_thread_vecs;
   b_sh_rd += b_sh_rd / b_sh_stride * (b_sh_stride * (b_sh_wr_iters - 1));
 
   int s_gl_rd;
@@ -823,11 +867,11 @@ __device__ inline void MarlinDevice(
   #pragma unroll
   for (int i = 0; i < a_sh_wr_iters; i++)
     a_sh_wr_trans[i] = transform_a(a_sh_wr_delta * i + a_sh_wr);
-  int a_sh_rd_trans[b_sh_wr_iters][thread_m_blocks];
+  int a_sh_rd_trans[b_sh_wr_iters][MARLIN_MMA_M_BLOCKS];
   #pragma unroll
   for (int i = 0; i < b_sh_wr_iters; i++) {
   #pragma unroll
-    for (int j = 0; j < thread_m_blocks; j++)
+    for (int j = 0; j < MARLIN_MMA_M_BLOCKS; j++)
       a_sh_rd_trans[i][j] = transform_a(2 * i + a_sh_rd_delta_i * j + a_sh_rd);
   }
 
@@ -859,10 +903,10 @@ __device__ inline void MarlinDevice(
   int4* sh_a = sh_s + sh_s_size;
 
   // Register storage for double buffer of shared memory reads.
-  FragA frag_a[2][thread_m_blocks];
+  FragA frag_a[2][MARLIN_MMA_M_BLOCKS];
   I4 frag_b_quant[2][b_thread_vecs];
-  FragC frag_c[thread_m_blocks][is_a_8bit ? 2 : 4][2];
-  FragC frag_c_tmp[thread_m_blocks][is_a_8bit ? 2 : 4][2];
+  FragC frag_c[MARLIN_MMA_M_BLOCKS][is_a_8bit ? 2 : 4][2];
+  FragC frag_c_tmp[MARLIN_MMA_M_BLOCKS][is_a_8bit ? 2 : 4][2];
   FragS frag_s[2][4];
   FragS frag_bias[2][4];
   int frag_qzp[2][num_ints_per_thread];  // Zero-points
@@ -890,7 +934,7 @@ __device__ inline void MarlinDevice(
   // Zero accumulators.
   auto zero_accums = [&]() {
   #pragma unroll
-    for (int i = 0; i < thread_m_blocks * 4 * 2 * 4; i++)
+    for (int i = 0; i < MARLIN_MMA_M_BLOCKS * 4 * 2 * 4; i++)
       reinterpret_cast<float*>(frag_c)[i] = 0;
   };
 
@@ -913,7 +957,7 @@ __device__ inline void MarlinDevice(
 
       int4* sh_b_stage = sh_b + b_sh_stage * pipe;
   #pragma unroll
-      for (int i = 0; i < (b_sh_wr_iters * b_thread_vecs); i++) {
+      for (int i = 0; i < (MARLIN_B_LOAD_ITERS * b_thread_vecs); i++) {
         constexpr int count = div_ceil(b_sh_stride, threads);
         int b_gl_idx =
             b_gl_rd + (i % count) * threads +
@@ -980,7 +1024,7 @@ __device__ inline void MarlinDevice(
   auto fetch_to_registers = [&](int k, int pipe) {
     int4* sh_a_stage = sh_a + moe_block_size * a_sh_stride * pipe;
   #pragma unroll
-    for (int i = 0; i < thread_m_blocks; i++)
+    for (int i = 0; i < MARLIN_MMA_M_BLOCKS; i++)
       ldsm<m_block_size_8 ? 2 : 4, a_type_id>(
           frag_a[k % 2][i], &sh_a_stage[a_sh_rd_trans[k % b_sh_wr_iters][i]]);
     int4* sh_b_stage = sh_b + b_sh_stage * pipe;
@@ -1016,7 +1060,7 @@ __device__ inline void MarlinDevice(
         }
       }
     } else if (group_blocks2 < b_sh_wr_iters || k % b_sh_wr_iters == 0) {
-      auto warp_id = threadIdx.x / 32;
+      auto warp_id = MARLIN_MMA_THREAD / 32;
       int warp_row = warp_id / tb_n_warps;
 
       int k_blocks = b_sh_wr_iters * warp_row + k % b_sh_wr_iters;
@@ -1222,7 +1266,7 @@ __device__ inline void MarlinDevice(
       }
 
   #pragma unroll
-      for (int i = 0; i < thread_m_blocks; i++) {
+      for (int i = 0; i < MARLIN_MMA_M_BLOCKS; i++) {
         if constexpr (m_block_size_8) {
           mma_trans<a_type_id, use_fp16_accum>(frag_a[k2][i], frag_b0, frag_b1,
                                                frag_c[i][j][0]);
@@ -1348,7 +1392,7 @@ __device__ inline void MarlinDevice(
   // multiple warps that accumulate their partial sums of the same output
   // location; which we have to reduce over in the end. We do in shared memory.
   auto thread_block_reduce = [&]() {
-    constexpr int red_off = threads / b_sh_stride_threads / 2;
+    constexpr int red_off = MARLIN_MMA_THREADS / b_sh_stride_threads / 2;
     if constexpr (red_off >= 1) {
       auto red_idx = threadIdx.x / b_sh_stride_threads;
       constexpr int red_sh_stride =
@@ -1417,7 +1461,7 @@ __device__ inline void MarlinDevice(
     // We are very careful here to reduce directly in the output buffer to
     // maximize L2 cache utilization in this step. To do this, we write out
     // results in FP16 (but still reduce with FP32 compute).
-    constexpr int active_threads = 32 * tb_n_warps;
+    constexpr int active_threads = MARLIN_MMA_ACTIVE_THREADS;
     bool is_th_active = threadIdx.x < active_threads;
     if (!is_th_active) {
       return;
@@ -1425,15 +1469,19 @@ __device__ inline void MarlinDevice(
 
     int c_gl_stride = prob_n / 8 * (is_a_8bit ? 2 : 1);
     int c_gl_wr_delta_o = 8 * c_gl_stride;
+#ifdef MARLIN_MOE_M64
+    int c_gl_wr_delta_i = 4 * tb_n_warps;
+#else
     int c_gl_wr_delta_i = 4 * (active_threads / 32);
+#endif
     int c_gl_wr;
     if constexpr (m_block_size_8) {
       c_gl_wr = c_gl_stride * ((threadIdx.x % 4) * 2) + 4 * (threadIdx.x / 32) +
                 (threadIdx.x % 32) / 8;
       c_gl_wr += (2 * thread_n_blocks) * slice_col;
     } else {
-      c_gl_wr = c_gl_stride * ((threadIdx.x % 32) / 4) +
-                4 * (threadIdx.x / 32) + threadIdx.x % 4;
+      c_gl_wr = c_gl_stride * (MARLIN_MMA_ROW((threadIdx.x % 32) / 4)) +
+                4 * (MARLIN_MMA_THREAD / 32) + threadIdx.x % 4;
       c_gl_wr += (2 * thread_n_blocks) * slice_col * (is_a_8bit ? 2 : 1);
     }
     constexpr int c_sh_wr_delta = active_threads;
@@ -1442,7 +1490,7 @@ __device__ inline void MarlinDevice(
     if (!first) {
 
   #pragma unroll
-      for (int i = 0; i < (m_block_size_8 ? 2 : thread_m_blocks * 4); i++) {
+      for (int i = 0; i < (m_block_size_8 ? 2 : MARLIN_MMA_M_BLOCKS * 4); i++) {
         int c_idx;
         if constexpr (m_block_size_8)
           c_idx = c_gl_wr + i * c_gl_stride +
@@ -1465,7 +1513,7 @@ __device__ inline void MarlinDevice(
     }
 
   #pragma unroll
-    for (int i = 0; i < (m_block_size_8 ? 2 : thread_m_blocks * 4); i++) {
+    for (int i = 0; i < (m_block_size_8 ? 2 : MARLIN_MMA_M_BLOCKS * 4); i++) {
       int2 tmp2;
       int4 tmp4;
       if (!first) {
@@ -1531,10 +1579,10 @@ __device__ inline void MarlinDevice(
 
     constexpr int c_size = tb_m * tb_n * sizeof(float) / 16;
 
-    constexpr int active_threads = 32 * tb_n_warps;
+    constexpr int active_threads = MARLIN_MMA_ACTIVE_THREADS;
     bool is_th_active = threadIdx.x < active_threads;
 
-    constexpr int num_floats = thread_m_blocks * (is_a_8bit ? 2 : 4) * 2 * 4;
+    constexpr int num_floats = MARLIN_MMA_M_BLOCKS * (is_a_8bit ? 2 : 4) * 2 * 4;
     constexpr int th_size = num_floats * sizeof(float) / 16;
 
     int c_cur_offset = locks_off * c_size;
@@ -1550,7 +1598,7 @@ __device__ inline void MarlinDevice(
         if constexpr (m_block_size_8) {
           if (k % 2) continue;
         } else {
-          if (k / 8 * 16 + (threadIdx.x % 32) / 4 >= block_num_valid_tokens)
+          if (MARLIN_MMA_ROW(k / 8 * 16 + (threadIdx.x % 32) / 4) >= block_num_valid_tokens)
             continue;
         }
 
@@ -1572,7 +1620,7 @@ __device__ inline void MarlinDevice(
         if constexpr (m_block_size_8) {
           if (k % 2) continue;
         } else {
-          if (k / 8 * 16 + (threadIdx.x % 32) / 4 >= block_num_valid_tokens)
+          if (MARLIN_MMA_ROW(k / 8 * 16 + (threadIdx.x % 32) / 4) >= block_num_valid_tokens)
             continue;
         }
 
@@ -1601,8 +1649,8 @@ __device__ inline void MarlinDevice(
       c_sh_wr += 64 * (threadIdx.x / 32);
     } else {
       c_sh_wr =
-          (4 * c_sh_stride) * ((threadIdx.x % 32) / 4) + (threadIdx.x % 32) % 4;
-      c_sh_wr += (is_a_8bit ? 16 : 32) * (threadIdx.x / 32);
+          (4 * c_sh_stride) * (MARLIN_MMA_ROW((threadIdx.x % 32) / 4)) + (threadIdx.x % 32) % 4;
+      c_sh_wr += (is_a_8bit ? 16 : 32) * (MARLIN_MMA_THREAD / 32);
     }
 
     int c_sh_rd = c_sh_stride * (threadIdx.x / (2 * thread_n_blocks)) +
@@ -1658,9 +1706,9 @@ __device__ inline void MarlinDevice(
       }
     };
 
-    if (threadIdx.x / 32 < tb_n_warps) {
+    if (MARLIN_MMA_WRITER) {
   #pragma unroll
-      for (int i = 0; i < thread_m_blocks; i++) {
+      for (int i = 0; i < MARLIN_MMA_M_BLOCKS; i++) {
   #pragma unroll
         for (int j = 0; j < (is_a_8bit ? 2 : 4); j++) {
           if constexpr (m_block_size_8) {
@@ -2049,6 +2097,14 @@ __device__ inline void MarlinDevice(
     }
   }
 }
+
+#undef MARLIN_MMA_THREADS
+#undef MARLIN_MMA_THREAD
+#undef MARLIN_MMA_ROW
+#undef MARLIN_MMA_M_BLOCKS
+#undef MARLIN_MMA_ACTIVE_THREADS
+#undef MARLIN_MMA_WRITER
+#undef MARLIN_B_LOAD_ITERS
 
 }  // namespace MARLIN_NAMESPACE_NAME
 
