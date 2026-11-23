@@ -480,6 +480,7 @@ pub struct Inkling2BatchBackend<'ctx> {
     draft_sampling: bool,
     slot_samplers: Vec<Option<SlotSampler>>,
     slot_proposals: Vec<Vec<Proposal>>,
+    slot_retired: Vec<bool>,
     anchor_embeds_scratch: Vec<Vec<u16>>,
     stats: MtpAcceptanceStats,
     logged_stats: MtpAcceptanceStats,
@@ -541,6 +542,7 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
             draft_sampling: false,
             slot_samplers: vec![None; max_slots],
             slot_proposals: vec![Vec::new(); max_slots],
+            slot_retired: vec![false; max_slots],
             anchor_embeds_scratch: Vec::new(),
             stats: MtpAcceptanceStats::default(),
             logged_stats: MtpAcceptanceStats::default(),
@@ -579,6 +581,16 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
     fn check_dspark_ready(&self) -> Result<(), ApiError> {
         if let Some(drafter) = &self.drafter {
             drafter.check_not_poisoned().map_err(internal_err)?;
+        }
+        Ok(())
+    }
+
+    fn check_slot_not_retired(&self, request: Inkling2Request) -> Result<(), ApiError> {
+        let slot = request.slot_index();
+        if self.slot_retired.get(slot) == Some(&true) {
+            return Err(ApiError::internal(format!(
+                "Inkling-2 slot {slot} is retired after a failed DSpark tap handoff; release it before reuse"
+            )));
         }
         Ok(())
     }
@@ -623,6 +635,10 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
                 .map_err(internal_err)
         })();
         if result.is_err() {
+            // The target already committed these rows, so the slot may be out of sync with DSpark.
+            for &slot in slots {
+                self.slot_retired[slot] = true;
+            }
             // A failed handoff can leave either stream using the shared tap buffers.
             if self.executor.synchronize_stream().is_err() {
                 drafter.poison();
@@ -697,6 +713,7 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
         let mut absorb_slots = Vec::with_capacity(inputs.len());
 
         for input in inputs {
+            self.check_slot_not_retired(input.slot)?;
             let start_pos = (self
                 .executor
                 .committed_position(input.slot)
@@ -858,6 +875,7 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
         let mut verify_slices: Vec<&[i32]> = Vec::with_capacity(inputs.len());
 
         for &(req, anchor_i64, ref drafts) in inputs {
+            self.check_slot_not_retired(req)?;
             let anchor = checked_token_i32(anchor_i64)?;
             let slice = match uniform_k {
                 Some(k) => &drafts[..k],
@@ -1037,10 +1055,12 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
         }
         self.slot_samplers[slot] = None;
         self.slot_proposals[slot].clear();
+        self.slot_retired[slot] = false;
         Ok(req)
     }
 
     fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
+        self.check_slot_not_retired(source)?;
         self.check_dspark_ready()?;
         let dst = self.executor.fork(source).map_err(internal_err)?;
         let src_idx = source.slot_index();
@@ -1058,6 +1078,7 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
         }
         self.slot_samplers[dst_idx] = None;
         self.slot_proposals[dst_idx].clear();
+        self.slot_retired[dst_idx] = false;
         Ok(dst)
     }
 
@@ -1071,6 +1092,7 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
         sampling: Sampling,
         reply_start: usize,
     ) -> Result<(), ApiError> {
+        self.check_slot_not_retired(slot)?;
         let _ = self
             .executor
             .committed_position(slot)
@@ -1126,6 +1148,9 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
         if total <= max_step {
             return self.run_prefill_subbatch(inputs);
         }
+        for input in inputs {
+            self.check_slot_not_retired(input.slot)?;
+        }
         // Sub-batch safely when caller passes more tokens than `max_step_tokens`.
         let mut outcomes = Vec::with_capacity(inputs.len());
         let mut start = 0;
@@ -1158,6 +1183,7 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
         let mut step_reqs = Vec::with_capacity(inputs.len());
         let mut start_positions = Vec::with_capacity(inputs.len());
         for &(slot, token) in inputs {
+            self.check_slot_not_retired(slot)?;
             let tok_i32 = checked_token_i32(token)?;
             let start_pos = (self
                 .executor
@@ -1213,6 +1239,7 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
         if idx < self.slot_samplers.len() {
             self.slot_samplers[idx] = None;
             self.slot_proposals[idx].clear();
+            self.slot_retired[idx] = false;
         }
         if let Some(d) = self.drafter.as_mut() {
             d.release_slot(idx).map_err(internal_err)?;
@@ -1241,6 +1268,9 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
         let total: usize = inputs.iter().map(|(_, _, d)| 1 + d.len()).sum();
         if total <= max_step {
             return self.run_verify_subbatch(inputs, forced);
+        }
+        for &(slot, _, _) in inputs {
+            self.check_slot_not_retired(slot)?;
         }
         let mut outcomes = Vec::with_capacity(inputs.len());
         let mut start = 0;
@@ -2048,7 +2078,7 @@ mod tests {
             blas_mock::reset();
             let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
             let tmp = TempDir::new("dspark-verify-event-failure");
-            let mut backend = load_mock_backend(&ctx, &tmp.0, 2, 1, false);
+            let mut backend = load_mock_backend(&ctx, &tmp.0, 3, 1, false);
             cuda_mock::clear_launches();
             let failed_slot = backend.admit().unwrap();
             let next_slot = backend.admit().unwrap();
@@ -2095,8 +2125,17 @@ mod tests {
             );
 
             cuda_mock::clear_calls();
-            // The scheduler retires the failed request. Another admitted request can continue
-            // using the shared tap buffers only if the cleanup drained both streams.
+            if !drafter_sync_fails && !executor_sync_fails {
+                let error = backend
+                    .mtp_round(&[(failed_slot, i64::from(failed_anchor), vec![0])], &forced)
+                    .err()
+                    .expect("retired slot was accepted for MTP");
+                assert!(error.message.contains("retired"), "{}", error.message);
+                let error = backend.fork(failed_slot).unwrap_err();
+                assert!(error.message.contains("retired"), "{}", error.message);
+                assert!(cuda_mock::calls().is_empty());
+            }
+
             let result =
                 backend.mtp_round(&[(next_slot, i64::from(next_anchor), vec![0])], &forced);
             if drafter_sync_fails || executor_sync_fails {
@@ -2125,8 +2164,101 @@ mod tests {
                         .unwrap(),
                     2
                 );
+
+                backend.release(failed_slot).unwrap();
+                let readmitted = backend.admit().unwrap();
+                assert_eq!(readmitted.slot_index(), failed_slot.slot_index());
+                let anchor = backend.prefill_chunk(readmitted, &[12]).unwrap();
+                let reused = backend
+                    .mtp_round(&[(readmitted, i64::from(anchor), vec![0])], &forced)
+                    .unwrap();
+                assert_eq!(reused[0].emitted, [42]);
+                assert_eq!(
+                    backend
+                        .drafter()
+                        .unwrap()
+                        .slot_ctx_len(readmitted.slot_index())
+                        .unwrap(),
+                    2
+                );
             }
         }
+    }
+
+    #[test]
+    fn mock_cuda_dspark_prefill_retires_every_slot_in_failed_absorb() {
+        use cuda_mock::Operation::EventRecord;
+
+        cuda_mock::reset();
+        blas_mock::reset();
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let tmp = TempDir::new("dspark-prefill-absorb-failure");
+        let mut backend = load_mock_backend(&ctx, &tmp.0, 3, 1, false);
+        let healthy = backend.admit().unwrap();
+        backend.prefill_chunk(healthy, &[10]).unwrap();
+        let draft_stream = cuda_mock::launch_streams()
+            .into_iter()
+            .find(|(name, _)| name == "dspark_ctx_kv_rope_cache_cuda")
+            .unwrap()
+            .1;
+        let failed = [backend.admit().unwrap(), backend.admit().unwrap()];
+        let input = |slot| BatchPrefillInput {
+            slot,
+            token_ids: &[11],
+            next_first: None,
+            want_drafts: false,
+        };
+
+        cuda_mock::fail_once_on_stream(EventRecord, draft_stream);
+        let error = backend.prefill_chunks(&failed.map(input)).err().unwrap();
+        assert!(error.message.contains("cuEventRecord"), "{}", error.message);
+
+        cuda_mock::clear_calls();
+        for slot in failed {
+            for error in [
+                backend.prefill_chunk(slot, &[12]).unwrap_err(),
+                backend.decode_step(&[(slot, 12)], &[]).unwrap_err(),
+                backend.set_sampling(slot, Sampling::GREEDY, 1).unwrap_err(),
+                backend.retain(slot).unwrap_err(),
+            ] {
+                assert_eq!(error.status, 500);
+                assert!(error.message.contains("retired"), "{}", error.message);
+            }
+        }
+        let full_chunk = vec![12; backend.executor().options().max_step_tokens];
+        let error = backend
+            .prefill_chunks(&[
+                BatchPrefillInput {
+                    token_ids: &full_chunk,
+                    ..input(healthy)
+                },
+                input(failed[0]),
+            ])
+            .err()
+            .unwrap();
+        assert!(error.message.contains("retired"), "{}", error.message);
+        assert!(cuda_mock::calls().is_empty());
+        assert_eq!(backend.executor().committed_position(healthy).unwrap(), 0);
+    }
+
+    #[test]
+    fn mock_cuda_dspark_backend_releases_poisoned_slot() {
+        cuda_mock::reset();
+        blas_mock::reset();
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let tmp = TempDir::new("dspark-poisoned-release");
+        let mut backend = load_mock_backend(&ctx, &tmp.0, 1, 1, false);
+        let slot = backend.admit().unwrap();
+        let idx = slot.slot_index();
+        let drafter = backend.drafter.as_mut().unwrap();
+        assert!(drafter.is_slot_admitted(idx));
+        drafter.poison();
+
+        cuda_mock::clear_calls();
+        backend.release(slot).unwrap();
+        assert_eq!(backend.executor().active_slots(), 0);
+        assert!(!backend.drafter().unwrap().is_slot_admitted(idx));
+        assert!(cuda_mock::calls().is_empty());
     }
 
     #[test]

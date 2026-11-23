@@ -2610,7 +2610,6 @@ impl<'ctx> DSparkDrafter<'ctx> {
     }
 
     pub fn release_slot(&mut self, slot: usize) -> Result<(), ExecutorError> {
-        self.check_not_poisoned()?;
         let entry = self
             .slots
             .get_mut(slot)
@@ -6543,7 +6542,6 @@ mod tests {
         cuda_mock::clear_calls();
         for error in [
             drafter.admit_slot(1).unwrap_err(),
-            drafter.release_slot(0).unwrap_err(),
             drafter.fork_slot(0, 1).unwrap_err(),
             drafter.absorb_committed(&[0], &[0, 1], &taps).unwrap_err(),
             drafter
@@ -6555,6 +6553,8 @@ mod tests {
         ] {
             assert!(matches!(error, ExecutorError::DSparkPoisoned), "{error}");
         }
+        drafter.release_slot(0).unwrap();
+        assert!(!drafter.is_slot_admitted(0));
         assert!(cuda_mock::calls().is_empty());
     }
 
