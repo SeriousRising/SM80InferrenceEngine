@@ -36,18 +36,23 @@
 // An m32 tile (m_blocks == 2) holds twice the FragC accumulators of m16.
 // Fused NVFP4 fits within 168 registers, which allows three CTAs per SM.
 // MXFP8 needs a higher cap to avoid spilling.
-#define MARLIN_GEMM_ENTRY_M(symbol, m_blocks, m8, fuse, m32_fuse_maxnreg)      \
+#define MARLIN_GEMM_ENTRY_M(symbol, m_blocks, m8, fuse, m32_fuse_maxnreg,      \
+                            m64_maxnreg)                                      \
   extern "C" __global__ void __maxnreg__(                                      \
-      (m_blocks) == 2 ? (fuse ? m32_fuse_maxnreg : 255)                        \
-                      : (fuse ? 128 : (m8 ? 119 : 255))) symbol
+      (m_blocks) == 4 ? m64_maxnreg                                           \
+      : (m_blocks) == 2 ? (fuse ? m32_fuse_maxnreg : 255)                      \
+                        : (fuse ? 128 : (m8 ? 119 : 255))) symbol
 
 #define MARLIN_GEMM_ENTRY(symbol, m8, fuse)                                    \
-  MARLIN_GEMM_ENTRY_M(symbol, 1, m8, fuse, 128)
+  MARLIN_GEMM_ENTRY_M(symbol, 1, m8, fuse, 128, 255)
 
+// The wide m64 tile spills at 128 registers even with the split across M.
 #define MARLIN_NVFP4_TILE_M(symbol, threads, m_blocks, n_blocks, k_blocks, m8, \
                             stages, fuse)                                      \
-  MARLIN_GEMM_ENTRY_M(symbol, m_blocks, m8, fuse, 168)(MARLIN_KERNEL_PARAMS) { \
-    marlin_moe_fast_wna16::MarlinDevice<                                       \
+  MARLIN_GEMM_ENTRY_M(symbol, m_blocks, m8, fuse, 168,                           \
+                      (fuse) ? 168 : ((threads) == 128 ? 174 : 176))            \
+  (MARLIN_KERNEL_PARAMS) {                                                     \
+    marlin_moe_fast_wna16::MARLIN_MOE_DEVICE<                                   \
         vllm::kBFloat16.id(), vllm::kFE2M1f.id(), vllm::kBFloat16.id(),        \
         vllm::kFE4M3fn.id(), threads, m_blocks, n_blocks, k_blocks, m8,        \
         stages, 1, false, fuse>(MARLIN_KERNEL_ARGS);                           \

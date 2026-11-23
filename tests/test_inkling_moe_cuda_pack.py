@@ -25,10 +25,11 @@ from tools import inkling_moe_cuda, reference_inkling2 as ref, test_inkling_moe_
 
 ROOT = Path(__file__).resolve().parents[1]
 
-IK41_PTXAS_RESOURCES = {
+ALIGN_PTXAS_RESOURCES = {
     "marlin_moe_align8_fast_e128_k8": (46, 8_992),
     "marlin_moe_align16_fast_e128_k8": (46, 8_992),
     "marlin_moe_align32_fast_e128_k8": (46, 8_992),
+    "marlin_moe_align64_fast_e128_k8": (46, 8_992),
     "router_sigmoid_top8_align8_m64_e128_k8_cuda": (41, 11_028),
     "router_sigmoid_top8_align16_m64_e128_k8_cuda": (41, 11_028),
 }
@@ -83,7 +84,7 @@ ptxas info    : Function properties for moe_reduce_top8_bf16_cuda
 ptxas info    : Used 26 registers, 0 bytes smem, 384 bytes cmem[0]
 """ + "".join(
     PTXAS_RECORD.format(name=name, registers=registers, smem_bytes=smem_bytes)
-    for name, (registers, smem_bytes) in IK41_PTXAS_RESOURCES.items()
+    for name, (registers, smem_bytes) in ALIGN_PTXAS_RESOURCES.items()
 )
 
 # Minimal C++17 barrier + CUDA intrinsic shims (compiled with g++ -std=c++17 -O2 -pthread).
@@ -463,6 +464,8 @@ class InklingMoeCudaPackTest(unittest.TestCase):
                 "marlin_mxfp8_m16_k64_n128_t128_s3",
                 "marlin_mxfp8_m32_k64_n128_t128_s3",
                 "marlin_mxfp8_m32_k64_n256_t128_s3",
+                "marlin_mxfp8_m64_k64_n128_t128_s3",
+                "marlin_mxfp8_m64_k64_n256_t256_s3",
                 "marlin_mxfp8_m8_k64_n128_t128_swiglu",
                 "marlin_mxfp8_m8_k64_n256_t128_s3_swiglu",
                 "marlin_mxfp8_m8_k64_n128_t128_s3_swiglu",
@@ -470,6 +473,8 @@ class InklingMoeCudaPackTest(unittest.TestCase):
                 "marlin_mxfp8_m16_k64_n128_t128_s3_swiglu",
                 "marlin_mxfp8_m32_k64_n128_t128_s3_swiglu",
                 "marlin_mxfp8_m32_k64_n256_t128_s3_swiglu",
+                "marlin_mxfp8_m64_k64_n128_t128_s3_swiglu",
+                "marlin_mxfp8_m64_k64_n256_t256_s3_swiglu",
                 "marlin_repack_mxfp8",
                 "marlin_mxfp8_process_scales",
                 "marlin_moe_align8_e128_k8",
@@ -478,6 +483,7 @@ class InklingMoeCudaPackTest(unittest.TestCase):
                 "marlin_moe_align8_fast_e128_k8",
                 "marlin_moe_align16_fast_e128_k8",
                 "marlin_moe_align32_fast_e128_k8",
+                "marlin_moe_align64_fast_e128_k8",
                 "router_sigmoid_top8_bf16_cuda",
                 "router_sigmoid_top8_f32_cuda",
                 "softcapped_swiglu_interleaved_cuda",
@@ -494,7 +500,7 @@ class InklingMoeCudaPackTest(unittest.TestCase):
 
             sample_ptxas = inkling_moe_cuda.parse_ptxas_v(SAMPLE_PTXAS_OUTPUT)
             for kernel in manifest["kernels"]:
-                ik41 = kernel["name"] in IK41_PTXAS_RESOURCES
+                fast_align = kernel["name"] in ALIGN_PTXAS_RESOURCES
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["hidden_arguments"], [])
                 _validate_rust_grid_grammar(kernel["grid"])
@@ -507,7 +513,7 @@ class InklingMoeCudaPackTest(unittest.TestCase):
                     self.assertEqual(kernel["arguments"], inkling_moe_cuda.arguments(inkling_moe_cuda.GEMM_ARGUMENTS))
                     self.assertEqual(kernel["constexprs"].get("FUSE_SWIGLU", 0), int(kernel["name"].endswith("_swiglu")))
                     self.assertEqual(kernel["constexprs"]["GROUP_BLOCKS"], 2)
-                    block_size = next(m for m in (8, 16, 32) if f"_m{m}_" in kernel["name"])
+                    block_size = next(m for m in (8, 16, 32, 64) if f"_m{m}_" in kernel["name"])
                     self.assertEqual(kernel["constexprs"]["MOE_BLOCK_SIZE"], block_size)
                     self.assertEqual(kernel["constexprs"]["STAGES"], 3 if "_s3" in kernel["name"] else 4)
                 if kernel["name"].startswith("router_sigmoid_top8_align"):
@@ -516,17 +522,17 @@ class InklingMoeCudaPackTest(unittest.TestCase):
                         "expert_ids", "total_tokens_post_pad", "route_scale", "logits_stride",
                         "tokens", "max_num_tokens_padded", "max_num_m_blocks",
                     ])
-                    self.assertEqual((kernel["num_warps"], kernel["shared_memory_bytes"]), (32 if ik41 else 8, 0))
-                    self.assertEqual(kernel["constexprs"]["MAX_TOKENS"], 64 if ik41 else 16)
+                    self.assertEqual((kernel["num_warps"], kernel["shared_memory_bytes"]), (32 if fast_align else 8, 0))
+                    self.assertEqual(kernel["constexprs"]["MAX_TOKENS"], 64 if fast_align else 16)
                 if kernel["name"].startswith("marlin_moe_align"):
-                    block_size = next(m for m in (8, 16, 32) if f"align{m}_" in kernel["name"])
+                    block_size = next(m for m in (8, 16, 32, 64) if f"align{m}_" in kernel["name"])
                     self.assertEqual(kernel["constexprs"]["MOE_BLOCK_SIZE"], block_size)
                     self.assertEqual(kernel["constexprs"]["MAX_TOKENS"], 1024)
-                    self.assertEqual((kernel["num_warps"], kernel["shared_memory_bytes"]), (32 if ik41 else 8, 0))
+                    self.assertEqual((kernel["num_warps"], kernel["shared_memory_bytes"]), (32 if fast_align else 8, 0))
 
-    def test_ik41_static_shared_memory_budgets(self):
+    def test_fast_alignment_static_shared_memory_budgets(self):
         with mock.patch.object(inkling_moe_cuda.subprocess, "run") as run:
-            for name, (registers, budget) in IK41_PTXAS_RESOURCES.items():
+            for name, (registers, budget) in ALIGN_PTXAS_RESOURCES.items():
                 with self.subTest(kernel=name):
                     source = Path("repack_mxfp8.cu" if name.startswith("marlin_") else "inkling_moe.cu")
                     run.return_value = subprocess.CompletedProcess([], 0, "", SAMPLE_PTXAS_OUTPUT)
@@ -545,7 +551,7 @@ class InklingMoeCudaPackTest(unittest.TestCase):
     def test_sm80_build_has_no_spills_or_stack_frame(self):
         with tempfile.TemporaryDirectory() as tmp:
             manifest = inkling_moe_cuda.build_inkling_moe_cuda(Path(tmp))
-        self.assertEqual(len(manifest["kernels"]), 32)
+        self.assertEqual(len(manifest["kernels"]), 37)
         for kernel in manifest["kernels"]:
             stats = kernel["ptxas"]
             self.assertEqual(
@@ -554,7 +560,7 @@ class InklingMoeCudaPackTest(unittest.TestCase):
             if kernel["name"].startswith("marlin_moe_align"):
                 self.assertLessEqual(stats["smem_bytes"], 24 * 1024)
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
-            if kernel["name"].startswith("marlin_mxfp8_m32_"):
+            if kernel["name"].startswith(("marlin_mxfp8_m32_", "marlin_mxfp8_m64_")):
                 self.assertLessEqual(stats["smem_bytes"] + kernel["shared_memory_bytes"], 99 * 1024)
 
     def test_mxfp8_shared_memory_bounds_match_marlin_template(self):
@@ -569,6 +575,8 @@ class InklingMoeCudaPackTest(unittest.TestCase):
             "marlin_mxfp8_m16_k64_n128_t128_s3": 31_744,
             "marlin_mxfp8_m32_k64_n128_t128_s3": 38_144,
             "marlin_mxfp8_m32_k64_n256_t128_s3": 63_488,
+            "marlin_mxfp8_m64_k64_n128_t128_s3": 50_944,
+            "marlin_mxfp8_m64_k64_n256_t256_s3": 76_288,
         }
         for name, tk, tn, threads, stages, moe_block_size in inkling_moe_cuda.MXFP8_GEMM_CONFIGS:
             shared = inkling_moe_cuda.kernel_cache_size_mxfp8(tk, tn, stages, moe_block_size)
@@ -600,7 +608,7 @@ class InklingMoeCudaPackTest(unittest.TestCase):
             self.assertEqual(1152 % tk, 0)
             # Fits >= 2 CTAs/SM in SM80 163 KiB dynamic smem.
             self.assertGreaterEqual(sm80_optin_smem // (shared + 1536), 2)
-            if threads == 128 and tn <= 128:
+            if threads == 128 and tn <= 128 and moe_block_size < 64:
                 self.assertLess(shared, 48 * 1024)
 
     def test_dry_run_default_writes_no_files(self):
@@ -614,10 +622,10 @@ class InklingMoeCudaPackTest(unittest.TestCase):
             )
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(len(payload["kernels"]), 32)
-            self.assertEqual(payload["parity_m_values"], [1, 5, 8, 16, 32, 80, 256, 512, 513, 777, 1024])
-            self.assertTrue({0, 1, 16, 32, 256, 513, 777, 1024}.issubset(payload["align_m_values"]))
-            self.assertEqual(payload["align_block_sizes"], [8, 16, 32])
+            self.assertEqual(len(payload["kernels"]), 37)
+            self.assertEqual(payload["parity_m_values"], [1, 5, 8, 16, 32, 65, 80, 256, 512, 513, 777, 1024])
+            self.assertTrue({0, 1, 31, 63, 64, 65, 512, 1024}.issubset(payload["align_m_values"]))
+            self.assertEqual(payload["align_block_sizes"], [8, 16, 32, 64])
             self.assertIn("marlin_mxfp8_m8_k64_n128_t128_s3_swiglu", payload["mxfp8_shared_memory_bytes"])
             self.assertEqual(payload["shapes"]["E"], 128)
             self.assertEqual(payload["shapes"]["TOPK"], 8)
@@ -703,9 +711,11 @@ class InklingMoeCudaPackTest(unittest.TestCase):
         driver.launch.side_effect = launch
         result = test_inkling_moe_cuda.check_nvfp4_fused(
             driver, ("stock", "fast"), "standalone", "cpu", stream, 74, np.random.default_rng(5))
-        self.assertEqual(set(result), {f"marlin_nvfp4_fast_m{m}_k64_n{n}_t128_s3_swiglu"
-                                       for m in (8, 16, 32) for n in (128, 256)})
-        self.assertEqual(len(launches), 24)
+        self.assertEqual(set(result), {
+            f"marlin_nvfp4_fast_m{m}_k64_n{n}_t{n if m == 64 else 128}_s3_swiglu"
+            for m in (8, 16, 32, 64) for n in (128, 256)
+        })
+        self.assertEqual(len(launches), 32)
         for reference, candidate in zip(launches[::2], launches[1::2], strict=True):
             self.assertEqual(candidate, (reference[0] + "_swiglu", *reference[1:]))
         for name, cases in result.items():
