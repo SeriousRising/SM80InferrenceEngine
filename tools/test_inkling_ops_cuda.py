@@ -1501,6 +1501,56 @@ def check_ik34_fir(io: Any, case: dict) -> None:
                     equal(a, w)
 
 
+def check_ik34_fir_cancellation(io: Any, *, compare_legacy: bool) -> None:
+    """Make the rounding at each FIR accumulation step visible after BF16 conversion."""
+    c = 16
+    meta = (io.upload(np.array([0], np.int32)), io.upload(np.array([0, 1], np.int32)), 1, c)
+    one_plus_ulp = 1 + 2**-23
+    cases = (
+        ("first pair", (one_plus_ulp, -1.5, 0), (1.5, 1, 0, 0), 0, 0x33ac),
+        ("third tap", (-1.5, 0, one_plus_ulp), (1, 0, 1.5, 0), 0, 0x33ac),
+        # xt*w3 overflows if rounded before cancellation with pair012.
+        ("fourth tap", (-np.finfo(np.float32).max, 0, 0), (1, 0, 0, 2**28), 2**100, 0x72f3),
+        # conv rounds a tie before adding xt and multiplying by the scale.
+        ("conv plus xt", (3 * 2**-25, 0, 0), (1, 0, 0, -1), 1, 0x3365),
+    )
+
+    def widen(bits: np.ndarray) -> np.ndarray:
+        return (bits.astype(np.uint32) << 16).view(np.float32)
+
+    for stage, history, taps, xt, expected in cases:
+        state = np.broadcast_to(np.array(history, np.float32)[:, None], (3, c))
+        weights = np.broadcast_to(np.array(taps, np.float32), (c, 4))
+        x_bits = _bf16_bits(np.full((1, c), xt, np.float32))
+        partials = np.zeros((1, 8, c), np.uint16)
+        partials[:, 0] = x_bits
+        partial_d, x_d, w_d = map(io.upload, (partials, x_bits, _bf16_bits(weights)))
+        y = widen(np.full((1, c), expected, np.uint16))
+        residual = np.nextafter(-y, np.float32(0))
+        for mode in (1, 2, 3):
+            res_d = io.upload(residual) if mode >= 2 else None
+            want = y if mode == 1 else residual + y
+            want_bf = _bf16_bits(want) if mode == 3 else np.full((1, c), 0xbeef, np.uint16)
+            if mode == 3:
+                want = widen(want_bf)
+
+            def check(name: str, inputs: tuple, window: tuple, flags: tuple) -> None:
+                out = io.upload(np.full((1, c), -999, np.float32))
+                bfout = io.upload(np.full((1, c), 0xbeef, np.uint16))
+                io.launch(name, (1, 1, 1), *inputs, w_d, io.upload(state), *window,
+                          res_d, out, bfout, *meta, *flags, mode)
+                label = f"{name}, {stage}, mode={mode}"
+                np.testing.assert_array_equal(io.download(out).view(np.uint32), want.view(np.uint32),
+                                              err_msg=label)
+                np.testing.assert_array_equal(io.download(bfout), want_bf, err_msg=label)
+
+            for name in FIR_IK34["kernels"][:2]:
+                check(name, (partial_d, None), (None,), (0, 0, 0))
+            if compare_legacy:
+                check("static_sconv4_epilogue_cuda", (x_d,), (None,), (0, 0))
+                check("static_sconv4_epilogue_par_cuda", (x_d,), (), ())
+
+
 IK34_CHECKS = (
     (ATTENTION_IK34, partial(check_ik21_attention, version=3)),
     (FIR_IK34, check_ik34_fir),
@@ -2273,6 +2323,10 @@ def run_gpu(args: argparse.Namespace) -> dict[str, Any]:
                 rec = {"group": group["group"], **case, "parity": "passed"}
                 results.append(rec)
                 print(json.dumps(rec))
+        check_ik34_fir_cancellation(io, compare_legacy=True)
+        rec = {"group": FIR_IK34["group"], "case": "cancellation", "parity": "passed"}
+        results.append(rec)
+        print(json.dumps(rec))
         return {"device": args.device, "results": results}
     finally:
         if tmp_ctx is not None:

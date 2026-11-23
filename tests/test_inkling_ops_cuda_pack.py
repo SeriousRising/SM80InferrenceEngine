@@ -208,6 +208,8 @@ inline uint32_t __float_as_uint(float v) {
 }
 
 inline float __fmaf_rn(float a, float b, float c) { return std::fma(a, b, c); }
+inline float __fmul_rn(float a, float b) { return a * b; }
+inline float __fadd_rn(float a, float b) { return a + b; }
 
 inline float __uint_as_float(uint32_t u) {
   float v = 0.0f;
@@ -737,6 +739,83 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
             self.assertLessEqual(stats["registers"], 80, name)
             self.assertLessEqual(stats["smem_bytes"], 47616, name)
 
+    def test_ik34_sm80_fir_contraction(self) -> None:
+        nvcc = os.environ.get("NVCC") or shutil.which("nvcc")
+        if not nvcc:
+            self.skipTest("nvcc unavailable")
+        cuda_path = os.pathsep.join([str(Path(nvcc).parent), os.environ.get("PATH", "")])
+        cuobjdump = shutil.which("cuobjdump", path=cuda_path)
+        if not cuobjdump or not (shutil.which("nvdisasm", path=cuda_path) or os.environ.get("NVDISASM_PATH")):
+            self.skipTest("cuobjdump and nvdisasm are required")
+        if "release 12.9," not in subprocess.check_output([nvcc, "--version"], text=True):
+            self.skipTest("instruction shape is checked against the CUDA 12.9 SM80 baseline")
+        with tempfile.TemporaryDirectory() as tmp:
+            source = inkling_ops_cuda.OPS_SOURCE_FILE
+            cubin, ptx = Path(tmp) / "ops.cubin", Path(tmp) / "ops.ptx"
+            inkling_ops_cuda.compile_cubin(nvcc, source, cubin)
+            subprocess.run([nvcc, "-std=c++17", "--expt-relaxed-constexpr", "-O3", "-arch=sm_80",
+                            "-ptx", str(source), "-o", str(ptx)], check=True)
+            sass = subprocess.check_output([cuobjdump, "--dump-sass", cubin], text=True,
+                                           env={**os.environ, "PATH": cuda_path})
+            ptx_text = ptx.read_text()
+
+        def weight_registers(body: str, load: str, reg: str, addr: str,
+                             offsets: tuple[str, ...], widen: str) -> list[str]:
+            # A single channel's four adjacent BF16 loads identify the taps by weight offset.
+            loads = "\n".join(
+                rf"{load} ({reg}), \[{address}{offset}\]"
+                for address, offset in zip((rf"(?P<base>{addr})", r"(?P=base)", r"(?P=base)", r"(?P=base)"),
+                                           ("", *offsets))
+            )
+            row = re.search(loads, body)
+            self.assertIsNotNone(row, "missing four adjacent FIR weights")
+            regs = []
+            for raw in row.group(1, 3, 4, 5):
+                widened = re.search(widen.format(raw=raw), body[row.end():])
+                self.assertIsNotNone(widened, f"missing BF16 widening for {raw}")
+                regs.append(widened[1])
+            return regs
+
+        def check_chains(body: str, weights: list[str], ops: tuple[str, ...],
+                         scales: list[str]) -> None:
+            mul, fma, add, bf16 = ops
+            instructions = [(op, args.replace(".reuse", "").split(", "))
+                            for op, args in re.findall(r"^([\w.]+) (.+)$", body, re.MULTILINE)
+                            if op in ops]
+            scale_sites = [i for i, (op, args) in enumerate(instructions)
+                           if op == mul and any(s in args[1:] for s in scales)]
+            self.assertGreaterEqual(len(scale_sites), 2, "expected both tokens of a pair")
+            for i in scale_sites:
+                chain = instructions[i - 5:i + 2]
+                self.assertEqual([op for op, _ in chain], [mul, fma, fma, fma, add, mul, bf16])
+                first, tap0, tap2, tap3, summed, scaled, rounded = [args for _, args in chain]
+                for prod, weight in zip((first, tap0, tap2, tap3), (1, 0, 2, 3)):
+                    self.assertIn(weights[weight], prod[1:3])
+                xt, = set(tap3[1:3]) - {weights[3]}
+                self.assertEqual([tap0[3], tap2[3], tap3[3]], [first[0], tap0[0], tap2[0]])
+                self.assertCountEqual(summed[1:], [tap3[0], xt])
+                self.assertIn(summed[0], scaled[1:])
+                self.assertEqual(rounded[-1], scaled[0])
+
+        for name in test_inkling_ops_cuda.FIR_IK34["kernels"][:2]:
+            with self.subTest(kernel=name, assembly="PTX"):
+                body = ptx_text.split(f".visible .entry {name}(", 1)[1].split(".visible .entry ", 1)[0]
+                body = "\n".join(re.findall(r"^\s*(?:\{\s*)?([\w.]+[ \t]+[^;\n]+);", body, re.MULTILINE))
+                body = "\n".join(" ".join(line.split()) for line in body.splitlines())
+                weights = weight_registers(body, r"ld\.global\.u16", r"%rs\d+", r"%rd\d+",
+                                           (r"\+2", r"\+4", r"\+6"), r"mov\.b32 (%f\d+), {{0,{raw}}}")
+                scales = re.findall(r"mov\.f32 (%f\d+), 0f40A00000\nrsqrt\.approx\.f32 (%f\d+), \1", body)
+                check_chains(body, weights, ("mul.rn.f32", "fma.rn.f32", "add.rn.f32", "cvt.rn.bf16.f32"),
+                             [scale for _, scale in scales])
+            with self.subTest(kernel=name, assembly="SASS"):
+                body = sass.split(f"Function : {name}\n", 1)[1].split("Function : ", 1)[0]
+                body = "\n".join(re.findall(r"/\*[\da-f]+\*/\s+(?:@!?P\d+\s+)?([^;\n]+?)\s*;", body))
+                weights = weight_registers(body, r"LDG\.E\.U16", r"R\d+", r"R\d+\.64",
+                                           (r"\+0x2", r"\+0x4", r"\+0x6"), r"PRMT (R\d+), RZ, 0x5410, {raw}\b")
+                self.assertNotIn("MUFU.RSQ", body)
+                check_chains(body, weights, ("FMUL", "FFMA", "FADD", "F2FP.BF16.PACK_AB"),
+                             ["0.44721359014511108398"])
+
     def test_ik7_launch_contracts(self) -> None:
         expected_grids = {
             "attn_residual_fast_cuda": "(M, 1, 1)",
@@ -1120,6 +1199,10 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
                 if not case.get("gpu_only"):
                     with self.subTest(group=group["group"], case=case):
                         check(io, case)
+
+    def test_ik34_fir_cancellation(self) -> None:
+        # The C++17 legacy expressions do not model nvcc's implicit contraction.
+        test_inkling_ops_cuda.check_ik34_fir_cancellation(HostParity(self._lib), compare_legacy=False)
 
     def test_ik30_weighted_reduction_rounds_each_fma_once(self) -> None:
         values = np.array([[[-1.0], [1.5], [-1.0], [0], [0], [0], [0], [0]]], np.float32)

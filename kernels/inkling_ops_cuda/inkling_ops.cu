@@ -2513,10 +2513,13 @@ __device__ __forceinline__ void moe_fir_output(MoeFirScratch& scratch, FirTaps& 
   float* packed_output = scratch.partial[0][0];
   if (lane < MOE_FIR_CHANNELS && c < C) {
     if (window) window[win_row * C + c] = xt;
-    const float conv = h.h0 * w.x + h.h1 * w.y + h.h2 * w.z + xt * w.w;
-    __nv_bfloat16 y = f32_to_bf16((conv + xt) * rsqrtf(5.0f));
+    // Both legacy epilogues round h1*w1 first, then fuse taps 0, 2 and 3 in order.
+    const float pair01 = __fmaf_rn(h.h0, w.x, __fmul_rn(h.h1, w.y));
+    const float pair012 = __fmaf_rn(h.h2, w.z, pair01);
+    const float conv = __fmaf_rn(xt, w.w, pair012);
+    __nv_bfloat16 y = f32_to_bf16(__fmul_rn(__fadd_rn(conv, xt), rsqrtf(5.0f)));
     float residual = bf16_to_f32(y);
-    if (mode >= 2) residual = residual_in[base + lane] + residual;
+    if (mode >= 2) residual = __fadd_rn(residual_in[base + lane], residual);
     if (mode == 3) {
       y = f32_to_bf16(residual);
       residual = bf16_to_f32(y);
