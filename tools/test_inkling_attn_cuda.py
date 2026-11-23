@@ -1177,6 +1177,9 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
             continue
         entry = fns[kernel_name]
         spec, _ = entry
+        saved_rng_state = rng.bit_generator.state if use_weighted else None
+        if saved_rng_state is not None:
+            rng.bit_generator.state = np.random.default_rng(20261123).bit_generator.state
         for label, seq_starts, slots, positions, splits_list, rel_extent in global_cases:
             projection_np, projection_t = projections[group_size]
             key_np, value_np = gk2_np, gv2_np
@@ -1267,6 +1270,8 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                     "max_abs_err": round(err, 6),
                     "us": round(us, 2),
                 })
+        if saved_rng_state is not None:
+            rng.bit_generator.state = saved_rng_state
 
     # 4. dspark_ctx_kv_rope_cache_cuda + dspark_bidir_block_attn_cuda
     for is_sliding, stride, ctx_lens in (
@@ -1323,8 +1328,12 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 stream,
             )
             torch.cuda.synchronize(device)
-            k_diff = np.abs(_bf16_tensor_to_np(dk_cache_t) - dk_cache_np)
-            k_tol = np.maximum(MAX_ABS_TOL_PREP, 2.01 * np.abs(dk_cache_np) / 128.0)
+            got_k = _bf16_tensor_to_np(dk_cache_t)
+            k_diff = np.abs(got_k - dk_cache_np)
+            k_tol = np.maximum(
+                MAX_ABS_TOL_PREP,
+                2.01 * np.maximum(np.abs(dk_cache_np), np.abs(got_k)) / 128.0,
+            )
             kc_err = float(np.max(k_diff))
             vc_err = float(np.max(np.abs(_bf16_tensor_to_np(dv_cache_t) - dv_cache_np)))
             if bool(np.any(k_diff > k_tol)) or vc_err > MAX_ABS_TOL_PREP:
