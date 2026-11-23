@@ -4,7 +4,7 @@
 
 | Unit | Scope and evidence | State | Subagent model, effort and review rounds |
 |---|---|---|---|
-| **IK26** | Documented and tested the FP32 warp-tree dot and conditioned FP64 comparison. Added single-row tap gather coverage and no-op rejection for all nine cases. The SM80 build reports 0 B stack and spills for all 49 `inkling_ops_cuda` kernels and 64 registers for the fused head. | Round 1 fixes prepared for review. SM80 execution pending. | Codex GPT-6.2 Sol high for the Round 1 fixes. One review round received. |
+| **IK26** | Documented and tested the FP32 warp-tree dot. The FP64 check accounts for 13 FP32 roundings and the BF16 conversion. A late-XOR regression checks bit-exact host parity at a `22 × 2^-24` FP64 difference. Added single-row tap gather coverage and no-op rejection for all nine cases. The SM80 build reports 0 B stack and spills for all 49 `inkling_ops_cuda` kernels and 64 registers for the fused head. | Round 2 fix ready for review. | Codex GPT-6.2 Sol high for the Round 1 and Round 2 fixes. Two review rounds received. |
 
 ## November 22 Inkling-2-Mini Wave-5 (`IK21`–`IK24`) SM80 Kernel & Strided-Batched Executor Hill-Climb Complete (`main` `8d7cdb8`; Colab A100 Qualified, VM131 `:18420` Untouched)
 
