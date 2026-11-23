@@ -545,6 +545,20 @@ struct ArgmaxPartial {
   }
 };
 
+__device__ __forceinline__ float bf16_bits_to_f32(uint32_t bits) {
+  return __uint_as_float(bits << 16);
+}
+
+// The DSpark draft logit: bf16(base + bias), softcapped in BF16, as an ordered candidate.
+__device__ __forceinline__ uint64_t biased_softcap_candidate(
+    float base, float bias, float cap, unsigned idx, bool& is_nan) {
+  uint16_t bits = f32_to_bf16_bits_rn(base + bias);
+  if (cap > 0.0f && (bits & 0x7fffu) <= 0x7f80u) {
+    bits = f32_to_bf16_bits_rn(cap * tanhf(bf16_bits_to_f32(bits) / cap));
+  }
+  return pack_candidate_u16(bf16_to_order_key_p1(bits, is_nan), idx);
+}
+
 template <typename T>
 __device__ __forceinline__ void argmax_split(
     const T* base, const uint16_t* bias, uint64_t* part_keys, int32_t* part_nan,
@@ -573,14 +587,9 @@ __device__ __forceinline__ void argmax_split(
         if (cap > 0.0f) x = cap * tanhf(x / cap);
         candidate = pack_candidate_u32(f32_to_order_key(x, is_nan), idx);
       } else {
-        const float x = __uint_as_float(uint32_t(base[row_offset + idx]) << 16);
-        const float b = __uint_as_float(uint32_t(bias[row_offset + idx]) << 16);
-        uint16_t bits = f32_to_bf16_bits_rn(x + b);
-        if (cap > 0.0f && (bits & 0x7fffu) <= 0x7f80u) {
-          const float sum = __uint_as_float(uint32_t(bits) << 16);
-          bits = f32_to_bf16_bits_rn(cap * tanhf(sum / cap));
-        }
-        candidate = pack_candidate_u16(bf16_to_order_key_p1(bits, is_nan), idx);
+        candidate = biased_softcap_candidate(
+            bf16_bits_to_f32(base[row_offset + idx]), bf16_bits_to_f32(bias[row_offset + idx]),
+            cap, idx, is_nan);
       }
       p.combine(candidate, is_nan ? int32_t(idx) : active);
     }
@@ -629,6 +638,75 @@ __device__ __forceinline__ void argmax_merge(
   }
 }
 
+constexpr int MARKOV_RANK = 256; // 32 lanes, 8 BF16 each
+constexpr int MARKOV_TILE_B = 4;
+
+// One CTA reads its vocab rows of fold_weight_aug once for up to TB batch rows. Each lane keeps
+// its 8 latent columns per batch row in registers, and lane tb finishes batch row b0 + tb.
+template <int TB>
+__device__ __forceinline__ void markov_head_tile(
+    const uint16_t* base, const uint16_t* latent, const uint16_t* fold, ArgmaxPartial& p,
+    unsigned start, unsigned end, int32_t stride, int32_t active, int32_t rank_aug, float cap) {
+  const unsigned warp = threadIdx.x / 32;
+  const unsigned lane = threadIdx.x % 32;
+  const size_t b0 = size_t(blockIdx.y) * MARKOV_TILE_B;
+  const size_t row = b0 + lane;
+  const bool finisher = lane < unsigned(TB);
+  float lat[TB][8];
+#pragma unroll
+  for (int tb = 0; tb < TB; ++tb) {
+    const uint16_t* src = latent + (b0 + tb) * rank_aug + lane * 8;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) lat[tb][k] = bf16_bits_to_f32(src[k]);
+  }
+  const float bias_scale =
+      finisher ? bf16_bits_to_f32(latent[row * rank_aug + MARKOV_RANK]) : 0.0f;
+  const bool aligned = ((reinterpret_cast<uintptr_t>(fold) & 15u) | (rank_aug & 7)) == 0;
+
+  for (unsigned v = start + warp; v < end; v += WARPS) {
+    const uint16_t* fold_row = fold + size_t(v) * rank_aug;
+    const uint16_t* src = fold_row + lane * 8;
+    uint32_t pairs[4];
+    if (aligned) {
+      const uint4 q = *reinterpret_cast<const uint4*>(src);
+      pairs[0] = q.x;
+      pairs[1] = q.y;
+      pairs[2] = q.z;
+      pairs[3] = q.w;
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) pairs[i] = src[2 * i] | uint32_t(src[2 * i + 1]) << 16;
+    }
+    float acc[TB];
+#pragma unroll
+    for (int tb = 0; tb < TB; ++tb) acc[tb] = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float w = bf16_bits_to_f32((pairs[k / 2] >> (16 * (k % 2))) & 0xffffu);
+#pragma unroll
+      for (int tb = 0; tb < TB; ++tb) acc[tb] += w * lat[tb][k];
+    }
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1) {
+#pragma unroll
+      for (int tb = 0; tb < TB; ++tb) acc[tb] += __shfl_xor_sync(0xffffffffu, acc[tb], offset);
+    }
+    if (finisher) {
+      float dot = acc[0];
+#pragma unroll
+      for (int tb = 1; tb < TB; ++tb) {
+        if (lane == unsigned(tb)) dot = acc[tb];
+      }
+      dot += bf16_bits_to_f32(fold_row[MARKOV_RANK]) * bias_scale;
+      bool is_nan;
+      const uint64_t candidate = biased_softcap_candidate(
+          bf16_bits_to_f32(base[row * stride + v]), bf16_bits_to_f32(f32_to_bf16_bits_rn(dot)),
+          cap, v, is_nan);
+      p.combine(candidate, is_nan ? int32_t(v) : active);
+    }
+  }
+}
+
 } // namespace
 
 extern "C" __global__ void __launch_bounds__(THREADS) lm_argmax_softcap_f32_split_cuda(
@@ -653,4 +731,61 @@ extern "C" __global__ void __launch_bounds__(THREADS) lm_argmax_softcap_bf16_mer
     const uint64_t* part_keys_ptr, const int32_t* part_nan_ptr, int32_t* out_argmax_ptr,
     const int32_t* map_ptr, int32_t splits, int32_t V_active, int32_t mapped) {
   argmax_merge(part_keys_ptr, part_nan_ptr, out_argmax_ptr, map_ptr, splits, V_active, mapped);
+}
+
+// Fused MarkovHead: latent_aug @ fold_weight_aug^T + base -> softcap -> Split-V argmax partials,
+// with no [B, V] bias buffer. Columns 0..256 are the latent, column 256 the bias multiplier.
+// Feeds lm_argmax_softcap_bf16_merge_cuda like dspark_add_bias_softcap_argmax_bf16_split_cuda.
+// Grid: (splits, cdiv(B, 4), 1), Block: (256, 1, 1), Static smem: 384 B.
+extern "C" __global__ void __launch_bounds__(THREADS) dspark_markov_head_argmax_split_cuda(
+    const uint16_t* base_ptr, const uint16_t* latent_aug_ptr, const uint16_t* fold_weight_aug_ptr,
+    uint64_t* part_keys_ptr, int32_t* part_nan_ptr, int32_t B, int32_t V_stride,
+    int32_t V_active, int32_t rank_aug, float cap) {
+  const unsigned splits = gridDim.x;
+  const unsigned split = blockIdx.x;
+  const unsigned warp = threadIdx.x / 32;
+  const unsigned lane = threadIdx.x % 32;
+  const int64_t b0 = int64_t(blockIdx.y) * MARKOV_TILE_B;
+  if (b0 >= B) return;
+  const unsigned tile_b = B - b0 < MARKOV_TILE_B ? unsigned(B - b0) : MARKOV_TILE_B;
+
+  // An invalid shape reads nothing and reports the same sentinels as argmax_split.
+  ArgmaxPartial p{0, V_active > 0 ? V_active : 0};
+  if (V_active > 0 && V_stride >= V_active && rank_aug > MARKOV_RANK) {
+    const unsigned chunk = 1u + (V_active - 1u) / splits;
+    const unsigned start = split * chunk;
+    const unsigned end = start + chunk < unsigned(V_active) ? start + chunk : unsigned(V_active);
+    if (start < unsigned(V_active)) {
+      switch (tile_b) {
+        case 1: markov_head_tile<1>(base_ptr, latent_aug_ptr, fold_weight_aug_ptr, p, start, end,
+                                    V_stride, V_active, rank_aug, cap); break;
+        case 2: markov_head_tile<2>(base_ptr, latent_aug_ptr, fold_weight_aug_ptr, p, start, end,
+                                    V_stride, V_active, rank_aug, cap); break;
+        case 3: markov_head_tile<3>(base_ptr, latent_aug_ptr, fold_weight_aug_ptr, p, start, end,
+                                    V_stride, V_active, rank_aug, cap); break;
+        default: markov_head_tile<4>(base_ptr, latent_aug_ptr, fold_weight_aug_ptr, p, start, end,
+                                     V_stride, V_active, rank_aug, cap); break;
+      }
+    }
+  }
+
+  __shared__ uint64_t keys[MARKOV_TILE_B][WARPS];
+  __shared__ int32_t nans[MARKOV_TILE_B][WARPS];
+  if (lane < tile_b) {
+    keys[lane][warp] = p.best;
+    nans[lane][warp] = p.nan;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    // Lanes 8 * tb .. 8 * tb + 7 reduce the eight warps of batch row b0 + tb.
+    const unsigned tb = lane / WARPS;
+    const bool used = tb < tile_b;
+    p = {used ? keys[tb][lane % WARPS] : 0ull, used ? nans[tb][lane % WARPS] : 0};
+    p.reduce_warp<WARPS>();
+    if (used && lane % WARPS == 0) {
+      const size_t out = size_t(b0 + tb) * splits + split;
+      part_keys_ptr[out] = p.best;
+      part_nan_ptr[out] = p.nan;
+    }
+  }
 }
