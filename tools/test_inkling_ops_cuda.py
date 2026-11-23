@@ -2,7 +2,7 @@
 
 Default behavior is a dry run (writes no files, requires no GPU/nvcc/torch).
 Pass --execute in an approved SM80 GPU window to compile both cubins, verify
-parity against NumPy references and legacy paths across the 57-entry pack, and
+parity against NumPy references and legacy paths across the 60-entry pack, and
 measure GPU latency per case.
 """
 
@@ -41,6 +41,7 @@ from tools.inkling_ops_cuda import (
     KERNEL_CONFIGS,
     KV_CHANNELS,
     MARKOV_RANK,
+    NORM_VEC4_LEGACY,
     SCONV_K,
     TOPK_CANDIDATES,
     TOPK_MAX_SPLITS,
@@ -1558,6 +1559,119 @@ IK34_CHECKS = (
 DEFAULT_CASES.extend(group for group, _ in IK34_CHECKS)
 
 
+GATES_IK38 = {
+    "group": "ik38_gate",
+    "kernels": list(NORM_VEC4_LEGACY),
+    "cases": [
+        dict(h=h, dyadic=dyadic)
+        for h in (1536, 2304, 3072) for dyadic in (False, True)
+    ] + [
+        dict(h=2304, h_stride=0),
+        dict(h=2304, w_stride=0),
+        dict(h=2304, h_stride=0, w_stride=0),
+        dict(h=2308, offset=0, h_stride=0, w_stride=0),
+        dict(h=2300, offset="hidden"),
+        dict(h=2303),
+        dict(h=4096),
+        dict(h=2304, h_stride=3),
+        dict(h=2304, w_stride=2305),
+        *(dict(h=2304, offset=buf) for buf in ("hidden", "message", "fg", "weight", "out")),
+    ],
+}
+DEFAULT_CASES.append(GATES_IK38)
+
+
+def check_ik38_gates(io: Any, case: dict) -> None:
+    rng = np.random.default_rng(3801)
+    m, branches, h = 2, 2, case["h"]
+    hs, ws = case.get("h_stride", 4), case.get("w_stride", h + (-h % 4))
+    dyadic, offset = case.get("dyadic", False), case.get("offset")
+    eps = 0.0 if dyadic else EPS
+    hidden = rng.uniform(-2, 2, ((branches - 1) * hs + m, h)).astype(np.float32)
+    message = rng.uniform(-2, 2, (branches, m, h)).astype(np.float32)
+    fg = rng.uniform(-0.75, 0.75, (branches, m, 2 * h)).astype(np.float32)
+    weight = _bf16_bits(rng.uniform(0.25, 2, (branches - 1) * ws + h))
+    if dyadic:
+        hidden[:] = np.copysign(1, hidden)
+        message[:] = np.copysign(2, message)
+        fg.fill(0)
+    h_rows = hidden[np.arange(branches)[:, None] * hs + np.arange(m)]
+    if not dyadic:
+        # Equal signs avoid cancellation in the FP64 comparison.
+        message[:] = np.copysign(np.abs(message), h_rows * fg[..., h:])
+
+    def upload(key, values):
+        pad = int(offset == key)
+        buf = io.upload(np.pad(values.ravel(), (pad, 0)))[pad:]
+        alignment = 16 if values.dtype == np.float32 else 8
+        assert io.address(buf) % alignment == pad * values.itemsize, (case, key)
+        return buf
+
+    def rms(values):
+        return values / np.sqrt(np.mean(values * values, axis=-1, keepdims=True) + eps)
+
+    def ordered(bits):
+        mag = (bits & 0x7fff).astype(np.int32)
+        return np.where(bits & 0x8000, -mag, mag)
+
+    h64, m64 = h_rows.astype(np.float64), message.astype(np.float64)
+    fg64 = fg.astype(np.float64)
+    gate = (1 - np.tanh(fg64[..., :h])) * h64 + np.tanh(fg64[..., h:]) * m64
+    w_rows = ref.bf16_to_float32(weight)[np.arange(branches)[:, None] * ws + np.arange(h)]
+    concat = np.concatenate((rms(h64), rms(m64)), axis=-1)
+    h_d, m_d, fg_d, w_d = (upload(key, value) for key, value in
+                           (("hidden", hidden), ("message", message), ("fg", fg), ("weight", weight)))
+
+    single, batched, fused = GATES_IK38["kernels"]
+    vec4 = h <= 3072 and h % 4 == 0 and offset not in ("hidden", "message", "out")
+    batched_vec4 = vec4 and hs % 4 == 0
+    gate_vec4 = batched_vec4 and ws % 4 == 0 and offset not in ("fg", "weight")
+    for name, inputs, dims, grid, expected, fast in (
+        (single, (h_d, m_d), (m, h), (m, 1, 1), concat[0], vec4),
+        (batched, (h_d, m_d), (m, h, branches, hs), (m, branches, 1), concat, batched_vec4),
+        (fused, (h_d, m_d, fg_d, w_d), (m, h, branches, hs, ws), (m, branches, 1),
+         rms(gate) * w_rows[:, None, :], gate_vec4),
+    ):
+        initial = np.full(expected.size + 4, 0xbeef, np.uint16)
+        legacy = NORM_VEC4_LEGACY[name]
+        got, want = (upload("out", initial) for _ in range(2))
+        io.launch(name, grid, *inputs, got, *dims, eps)
+        io.launch(legacy, grid, *inputs, want, *dims, eps)
+        got, want = io.download(got), io.download(want)
+        context = f"{name}: {case}"
+        np.testing.assert_array_equal(got[-4:], initial[-4:], err_msg=context)
+        got, want = got[:-4], want[:-4]
+        ref_bits = _bf16_bits(expected.ravel())
+        if dyadic or not fast:
+            np.testing.assert_array_equal(got, want, err_msg=context)
+        if dyadic:
+            np.testing.assert_array_equal(got, ref_bits, err_msg=context)
+        else:
+            for target in (want, ref_bits):
+                delta = np.max(np.abs(ordered(got) - ordered(target)))
+                assert delta <= 1, f"{context}: {delta} BF16 ULP"
+
+
+def check_ik38_invalid(io: Any) -> None:
+    out = np.full(8, 0xbeef, np.uint16)
+    buf = io.upload(out)
+    single, batched, fused = GATES_IK38["kernels"]
+    for m, h, branches, hs, ws in (
+        (0, 4, 1, 0, 0),
+        (1, 0, 1, 0, 0),
+        (1, 4, 0, 0, 0),
+        (1, 4, 1, -1, 0),
+        (1, 4, 1, 0, -1),
+    ):
+        grid = (1, 1, 1)
+        if m == 0 or h == 0:
+            io.launch(single, grid, None, None, buf, m, h, EPS)
+        if ws >= 0:
+            io.launch(batched, grid, None, None, buf, m, h, branches, hs, EPS)
+        io.launch(fused, grid, None, None, None, None, buf, m, h, branches, hs, ws, EPS)
+    np.testing.assert_array_equal(io.download(buf), out)
+
+
 def _load_ik30_moe_reference(driver: Driver, build_dir: Path) -> LoadedKernel:
     from tools import inkling_moe_cuda
 
@@ -2327,6 +2441,12 @@ def run_gpu(args: argparse.Namespace) -> dict[str, Any]:
         rec = {"group": FIR_IK34["group"], "case": "cancellation", "parity": "passed"}
         results.append(rec)
         print(json.dumps(rec))
+        check_ik38_invalid(io)
+        for case in GATES_IK38["cases"]:
+            check_ik38_gates(io, case)
+            rec = {"group": GATES_IK38["group"], **case, "parity": "passed"}
+            results.append(rec)
+            print(json.dumps(rec))
         return {"device": args.device, "results": results}
     finally:
         if tmp_ctx is not None:
