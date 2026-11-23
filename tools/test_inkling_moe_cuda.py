@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """SM80 raw-CUDA Inkling-2-Mini MXFP8 Marlin MoE + support kernel verification.
 
-Default mode is a dry run that requires no GPU, writes no files, and prints
-the planned verification matrix. Pass --execute --kernels DIR on an SM80 GPU
+Default mode runs CPU parity, writes no files, and prints the verification
+matrix. Pass --execute --kernels DIR on an SM80 GPU
 host to load the compiled cubins and verify parity against
 tools/reference_inkling2.py. A sibling marlin_moe_fast pack enables NVFP4
 fused parity and requires a sibling marlin_moe-final or marlin_moe pack.
@@ -38,11 +38,13 @@ GATE_CAP = 4.0
 UP_CAP = 25.0
 
 PARITY_MS = (1, 5, 8, 16, 32, 80, 256, 512, 513, 777, 1024)
-ALIGN_MS = (0, 1, 4, 5, 8, 16, 32, 33, 80, 160, 256, 257, 384, 512, 513, 777, 1024)
+ALIGN_MS = (0, 1, 4, 5, 7, 8, 16, 17, 32, 33, 56, 64, 80, 128, 160, 255, 256,
+            257, 384, 512, 513, 777, 1023, 1024)
 ALIGN_BLOCK_SIZES = (8, 16, 32)
-ROUTER_ALIGN_MS = (0, 1, 4, 8, 9, 16)
+ROUTER_ALIGN_MS = (0, 1, 4, 7, 8, 9, 16, 17, 32, 33, 56, 64)
 ROUTER_STRIDES = (EXPERTS, 192, 257)
 ROUTER_WEIGHT_TOL = 1e-6
+POISON = -777
 
 
 def float32_to_bf16_u16(values: np.ndarray) -> np.ndarray:
@@ -175,6 +177,111 @@ def reference_router_sigmoid_top8(
         ids_out[t] = order
         weights_out[t] = (sel_scores / denom * np.float32(route_scale)).astype(np.float32)
     return ids_out, weights_out
+
+
+def align_patterns(rng: np.random.Generator, pairs: int) -> list[list[int]]:
+    return [
+        rng.integers(0, EXPERTS, size=pairs, dtype=np.int32).tolist(),
+        [EXPERTS - 1] * pairs,
+        [p % 4 for p in range(pairs)],
+        [-1 if p % 5 == 0 else EXPERTS if p % 7 == 0 else (p * 19) % EXPERTS
+         for p in range(pairs)],
+        [-2**31 if p % 2 == 0 else 2**31 - 1 for p in range(pairs)],
+    ]
+
+
+def router_align_logits(rng: np.random.Generator, tokens: int, stride: int) -> np.ndarray:
+    logits = rng.standard_normal((tokens, stride)).astype(np.float32)
+    logits[::8, :EXPERTS] = 0.0
+    logits[1::8, 3] = np.nan
+    logits[2::8, 89] = np.inf
+    logits[3::8, 121] = -np.inf
+    return logits
+
+
+def check_host_fast_align(
+    ids: list[int], block_size: int, steps: int, pointer_offset: int
+) -> None:
+    """Simulate vector loads, warp matches, prefix offsets and stable scatter."""
+    pairs = len(ids)
+    warp_pairs = 32 * steps
+    counts = [[0] * EXPERTS for _ in range((pairs + warp_pairs - 1) // warp_pairs)]
+    ranked_pairs = []
+    for warp, histogram in enumerate(counts):
+        warp_base = warp * warp_pairs
+        for step in range(steps):
+            base = warp_base + step * 32
+            vector_base = warp_base + (step // 4) * 128
+            if steps == 8 and pointer_offset == 0 and vector_base + 128 <= pairs:
+                loads = np.asarray(ids[vector_base:vector_base + 128]).reshape(32, 4)
+                lanes = [int(loads[(step % 4) * 8 + lane // 4, lane % 4]) for lane in range(32)]
+            else:
+                lanes = ids[base:base + 32]
+            masks: dict[int, int] = {}
+            for lane, expert in enumerate(lanes):
+                if 0 <= expert < EXPERTS:
+                    masks[expert] = masks.get(expert, 0) | (1 << lane)
+            for lane, expert in enumerate(lanes):
+                if expert in masks:
+                    rank = histogram[expert] + (masks[expert] & ((1 << lane) - 1)).bit_count()
+                    assert 0 <= rank <= 255
+                    ranked_pairs.append((warp, expert, rank, base + lane))
+            for expert, mask in masks.items():
+                histogram[expert] += mask.bit_count()
+
+    offsets = [0]
+    expert_ids = []
+    for expert in range(EXPERTS):
+        count = 0
+        for hist in counts:
+            hist[expert], count = count, count + hist[expert]
+        blocks = (count + block_size - 1) // block_size
+        offsets.append(offsets[-1] + blocks * block_size)
+        expert_ids.extend([expert] * blocks)
+
+    total = offsets[-1]
+    storage = np.full(pointer_offset + pairs + EXPERTS * (block_size - 1) + 1, POISON, dtype=np.int32)
+    expected = storage.copy()
+    sorted_ids = storage[pointer_offset:]
+    head = min(total, -pointer_offset % 4)
+    vector_end = total - (total - head) % 4
+    sorted_ids[:head] = pairs
+    sorted_ids[head:vector_end].reshape(-1, 4)[:] = pairs
+    sorted_ids[vector_end:total] = pairs
+    for warp, expert, rank, pair in ranked_pairs:
+        sorted_ids[offsets[expert] + counts[warp][expert] + rank] = pair
+
+    ref_sorted, ref_experts, ref_total = reference_align_e128_k8(ids, block_size)
+    expected[pointer_offset:pointer_offset + ref_total] = ref_sorted
+    assert storage.tobytes() == expected.tobytes(), (pairs, block_size, steps, pointer_offset)
+    assert np.asarray(expert_ids, dtype=np.int32).tobytes() == np.asarray(ref_experts, dtype=np.int32).tobytes()
+    assert total == ref_total
+
+
+def host_parity_checks() -> dict[str, int]:
+    rng = np.random.default_rng(41)
+    cases = {"fast_align": 0, "router_align_m64": 0}
+    for m in ALIGN_MS:
+        for ids in align_patterns(rng, m * TOPK):
+            for block_size in ALIGN_BLOCK_SIZES:
+                for pointer_offset in range(4):
+                    check_host_fast_align(ids, block_size, 8, pointer_offset)
+                    cases["fast_align"] += 1
+    for m in ROUTER_ALIGN_MS:
+        logits = ref.bf16_round(router_align_logits(rng, m, 193)[:, :EXPERTS])
+        bias = np.zeros(EXPERTS, dtype=np.float32)
+        ids, weights = reference_router_sigmoid_top8(logits, bias)
+        wave_ids, wave_weights = np.empty_like(ids), np.empty_like(weights)
+        for base in range(0, m, 32):
+            wave_ids[base:base + 32], wave_weights[base:base + 32] = reference_router_sigmoid_top8(
+                logits[base:base + 32], bias
+            )
+        assert ids.tobytes() == wave_ids.tobytes()
+        assert weights.tobytes() == wave_weights.tobytes()
+        for block_size in (8, 16):
+            check_host_fast_align(wave_ids.reshape(-1).tolist(), block_size, 1, m % 4)
+            cases["router_align_m64"] += 1
+    return cases
 
 
 def reference_softcapped_swiglu_interleaved(
@@ -599,20 +706,14 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
 
     # 2. Check the E=128/K=8 aligners, including the untouched tail. The host
     # test covers M = 1025 because a trap invalidates the CUDA context.
-    poison = -777
+    poison = POISON
     timings_us: dict[str, dict[str, float]] = {}
     for block_size in ALIGN_BLOCK_SIZES:
         for m in ALIGN_MS:
             pairs = m * TOPK
             max_padded = pairs + EXPERTS * (block_size - 1)
             max_blocks = max_padded // block_size
-            patterns = [
-                rng.integers(0, EXPERTS, size=(pairs,), dtype=np.int32).tolist(),
-                [EXPERTS - 1] * pairs,
-                [p % 4 for p in range(pairs)],
-                [-1 if (p % 5 == 0) else (EXPERTS if p % 7 == 0 else (p * 19) % EXPERTS) for p in range(pairs)],
-            ]
-            for pat_idx, host_ids in enumerate(patterns):
+            for pat_idx, host_ids in enumerate(align_patterns(rng, pairs)):
                 ref_sorted, ref_experts, ref_total = reference_align_e128_k8(host_ids, block_size)
                 ids_dev = torch.tensor(host_ids, dtype=torch.int32, device=device)
                 sorted_dev = torch.full((max(max_padded, 1),), poison, dtype=torch.int32, device=device)
@@ -638,17 +739,39 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
                 if got_total // block_size < experts_dev.numel():
                     assert bool((experts_dev[got_total // block_size :] == poison).all())
 
-                if pat_idx == 0 and m in (1, 16, 256, 512, 1024):
-                    timings_us[f"align{block_size}_m{m}"] = {"align": _graph_time_us(launch_align)}
+                for offset in (0, 1 + pat_idx % 3):
+                    input_storage = torch.tensor([poison] * offset + host_ids + [poison],
+                                                 dtype=torch.int32, device=device)
+                    input_view = input_storage[offset:offset + pairs]
+                    out_storage = [
+                        torch.full((n + offset + 1,), poison, dtype=torch.int32, device=device)
+                        for n in (sorted_dev.numel(), experts_dev.numel(), 1)
+                    ]
+                    outputs = [buf[offset:-1] for buf in out_storage]
+
+                    def launch_fast(cuda_stream: int) -> None:
+                        driver.launch(
+                            functions[f"marlin_moe_align{block_size}_fast_e128_k8"],
+                            (1, 1, 1), (1024, 1, 1), 0,
+                            [input_view, *outputs, m, max_padded, max_blocks], cuda_stream,
+                        )
+
+                    launch_fast(stream)
+                    for actual, storage, expected in zip(
+                        outputs, out_storage, (sorted_dev, experts_dev, total_dev), strict=True
+                    ):
+                        assert torch.equal(actual, expected), (m, block_size, pat_idx, offset)
+                        assert bool((storage[:offset] == poison).all()) and storage[-1].item() == poison
+                    if offset == 0 and pat_idx == 0 and m in (1, 16, 256, 512, 1024):
+                        timings_us[f"align{block_size}_m{m}"] = {
+                            "align": _graph_time_us(launch_align),
+                            "fast": _graph_time_us(launch_fast),
+                        }
 
     # Compare all five outputs against the two standalone CUDA entry points.
     for m in ROUTER_ALIGN_MS:
         stride = 193
-        logits = rng.standard_normal((m, stride)).astype(np.float32)
-        logits[::8] = 0.0
-        logits[1::8, 3] = np.nan
-        logits[2::8, 89] = np.inf
-        logits[3::8, 121] = -np.inf
+        logits = router_align_logits(rng, m, stride)
         bias = torch.zeros(EXPERTS, device=device)
         for block_size in (8, 16):
             logits_dev = _f32_np_to_bf16_tensor(logits, device)
@@ -661,7 +784,6 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
                 torch.full((n,), poison, dtype=torch.int32, device=device)
                 for n in (capacity, blocks, 1)
             ]
-            fused = [tensor.clone() for tensor in reference]
 
             def launch_two(cuda_stream: int) -> None:
                 if m:
@@ -672,24 +794,37 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
                               (1, 1, 1), (256, 1, 1), 0,
                               [reference[0], *reference[2:], m, capacity, blocks], cuda_stream)
 
-            def launch_router_align(cuda_stream: int) -> None:
-                driver.launch(functions[f"router_sigmoid_top8_align{block_size}_e128_k8_cuda"],
-                              (1, 1, 1), (256, 1, 1), 0,
-                              [logits_dev, bias, *fused, ROUTE_SCALE, stride, m, capacity, blocks],
-                              cuda_stream)
-
             launch_two(stream)
-            launch_router_align(stream)
-            for ref_tensor, got in zip(reference, fused, strict=True):
-                assert torch.equal(ref_tensor.view(torch.int32), got.view(torch.int32)), (
-                    f"router_align{block_size} M={m}"
-                )
+            variants = [("fused_m64", "_m64", 1024, 1)]
+            if m <= 16:
+                variants.append(("fused", "", 256, 0))
+            fused_launches = {}
+            for label, suffix, threads, offset in variants:
+                out_storage = [
+                    torch.full((t.numel() + offset,), poison, dtype=t.dtype, device=device)
+                    for t in reference
+                ]
+                fused = [t[offset:] for t in out_storage]
+                fn = functions[f"router_sigmoid_top8_align{block_size}{suffix}_e128_k8_cuda"]
+
+                def launch_router_align(cuda_stream: int, fn=fn, threads=threads, fused=fused) -> None:
+                    driver.launch(fn, (1, 1, 1), (threads, 1, 1), 0,
+                                  [logits_dev, bias, *fused, ROUTE_SCALE, stride, m, capacity, blocks],
+                                  cuda_stream)
+
+                launch_router_align(stream)
+                for ref_tensor, got, storage in zip(reference, fused, out_storage, strict=True):
+                    assert torch.equal(ref_tensor.view(torch.int32), got.view(torch.int32)), (
+                        f"router_align{block_size} M={m} {label}"
+                    )
+                    assert bool((storage[:offset] == poison).all())
+                fused_launches[label] = launch_router_align
             if m:
-                # Use normal finite routing for timing. The non-finite guard exits early.
+                # Use the same finite fixture for each timed entry.
                 logits_dev.copy_(_f32_np_to_bf16_tensor(rng.standard_normal((m, stride)), device))
                 timings_us[f"router_align{block_size}_m{m}"] = {
                     "router_then_align": _graph_time_us(launch_two),
-                    "fused": _graph_time_us(launch_router_align),
+                    **{label: _graph_time_us(launch) for label, launch in fused_launches.items()},
                 }
 
     # 3. Router sigmoid top-8 (BF16 & F32) parity + ties + non-finite guards.
@@ -1098,7 +1233,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="NVFP4 fused and unfused GEMM pack (default sibling marlin_moe_fast)")
     args = parser.parse_args(argv)
     if not args.execute:
-        print(json.dumps(dry_run_plan(args.kernels), indent=2, sort_keys=True))
+        plan = dry_run_plan(args.kernels)
+        plan["host_parity_cases"] = host_parity_checks()
+        print(json.dumps(plan, indent=2, sort_keys=True))
         return 0
     if args.kernels is None:
         parser.error("--execute requires --kernels DIR")
