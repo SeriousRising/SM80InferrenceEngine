@@ -41,10 +41,12 @@ use crate::host_tensors::{
 use super::{DEVICE_RESERVE_BYTES, DeviceFootprint, ExecutorError};
 
 use kernels::{
-    FUSED_ROUTER_M8, FUSED_ROUTER_M16, FUSED_ROUTER_MAX_TOKENS, GLOBAL_BM80, Inkling2Kernels,
-    MOE_REDUCE_VEC8, MOE_SCONV_W16, REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES,
-    ROUTER_GEMM, SWA_BM5_SPLIT, SWA_BM20_SPLIT, SWA_SPLIT, global_bm20_multiwave_splits,
-    moe_align_kernel, swa_bm20_multiwave_splits,
+    ATTN_RESIDUAL_NORM_V3, ATTN_RESIDUAL_V3, FUSED_ROUTER_M8, FUSED_ROUTER_M16,
+    FUSED_ROUTER_MAX_TOKENS, GLOBAL_BM20_WEIGHTED, GLOBAL_BM80, Inkling2Kernels, MOE_REDUCE_VEC8,
+    MOE_SCONV_ADVANCE, MOE_SCONV_TILE_TOKENS, MOE_SCONV_TILED, MOE_SCONV_VEC8, MOE_SCONV_W16,
+    REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES, ROUTER_GEMM, SWA_BM5_SPLIT,
+    SWA_BM20_SPLIT, SWA_SPLIT, global_bm20_multiwave_splits, moe_align_kernel,
+    swa_bm20_multiwave_splits,
 };
 pub use kernels::{
     Inkling2KernelDirs, global_attn_splits, swa_attn_splits, swa_bm20_attn_splits,
@@ -250,9 +252,11 @@ pub struct Inkling2ExecutorOptions {
     pub prefill_bm5_attn: bool,
     pub fast_ops: bool,
     pub fast_ops_v2: bool,
+    pub attnres_v3: bool,
     pub batched_message_gate: bool,
     pub prefill_bm20_attn: bool,
     pub bm20_multiwave_attn: bool,
+    pub bm20_weighted_attn: bool,
     pub prefill_bm80_attn: bool,
     pub verify_bm5_attn: bool,
     pub marlin_e128_select: bool,
@@ -264,6 +268,7 @@ pub struct Inkling2ExecutorOptions {
     pub moe_fused_router: bool,
     pub fast_router_gemm: bool,
     pub fused_moe_sconv: bool,
+    pub fused_moe_sconv_v2: bool,
     pub swa_splitk_attn: bool,
     pub swa_splitk_fast: bool,
     pub cublaslt_autotune_startup: bool,
@@ -301,9 +306,11 @@ impl Default for Inkling2ExecutorOptions {
             prefill_bm5_attn: false,
             fast_ops: false,
             fast_ops_v2: false,
+            attnres_v3: false,
             batched_message_gate: false,
             prefill_bm20_attn: false,
             bm20_multiwave_attn: false,
+            bm20_weighted_attn: false,
             prefill_bm80_attn: false,
             verify_bm5_attn: false,
             marlin_e128_select: false,
@@ -315,6 +322,7 @@ impl Default for Inkling2ExecutorOptions {
             moe_fused_router: false,
             fast_router_gemm: false,
             fused_moe_sconv: false,
+            fused_moe_sconv_v2: false,
             swa_splitk_attn: false,
             swa_splitk_fast: false,
             cublaslt_autotune_startup: false,
@@ -360,6 +368,11 @@ impl Inkling2ExecutorOptions {
                 "--inkling-fast-ops-v2 requires --inkling-fast-ops",
             ),
             (
+                self.attnres_v3,
+                self.fast_ops,
+                "--inkling-attnres-v3 requires --inkling-fast-ops",
+            ),
+            (
                 self.swa_splitk_fast,
                 self.swa_splitk_attn,
                 "--inkling-swa-splitk-fast requires --inkling-swa-splitk",
@@ -383,6 +396,11 @@ impl Inkling2ExecutorOptions {
                 self.bm20_multiwave_attn,
                 self.prefill_bm20_attn,
                 "--inkling-bm20-multiwave requires --inkling-prefill-bm20",
+            ),
+            (
+                self.bm20_weighted_attn,
+                self.prefill_bm20_attn,
+                "--inkling-bm20-weighted requires --inkling-prefill-bm20",
             ),
         ] {
             if requested && !requirement_met {
@@ -1161,6 +1179,7 @@ struct GraphBucketKey {
     m: usize,
     batch_seqs: usize,
     record_window: bool,
+    moe_sconv_tiles: u32,
     global_splits: u32,
     swa_splits: u32,
     last_row_only: bool,
@@ -1341,6 +1360,33 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 kernels.has_function(MOE_SCONV_W16) && kernels.has_function(MOE_REDUCE_VEC8),
                 "--inkling-fused-moe-sconv",
                 "static_sconv4_moe_epilogue_w16_cuda and moe_reduce_top8_vec8_bf16_cuda",
+            ),
+            (
+                options.bm20_weighted_attn,
+                kernels.has_function(GLOBAL_BM20_WEIGHTED),
+                "--inkling-bm20-weighted",
+                GLOBAL_BM20_WEIGHTED,
+            ),
+            (
+                options.fused_moe_sconv_v2,
+                [MOE_SCONV_VEC8, MOE_SCONV_TILED, MOE_SCONV_ADVANCE]
+                    .into_iter()
+                    .all(|name| kernels.has_function(name)),
+                "--inkling-fused-moe-sconv-v2",
+                "the Wave 8 MoE sconv epilogue and state advance kernels (rebuild inkling_ops_cuda)",
+            ),
+            (
+                options.fused_moe_sconv_v2 && !fused_projections_active,
+                kernels.has_function(MOE_REDUCE_VEC8),
+                "--inkling-fused-moe-sconv-v2",
+                "moe_reduce_top8_vec8_bf16_cuda when fused projections are inactive",
+            ),
+            (
+                options.attnres_v3,
+                kernels.has_function(ATTN_RESIDUAL_V3)
+                    && kernels.has_function(ATTN_RESIDUAL_NORM_V3),
+                "--inkling-attnres-v3",
+                "both Wave 8 AttnRes v3 kernels (rebuild inkling_ops_cuda)",
             ),
             (
                 options.moe_fused_swiglu,
@@ -2308,6 +2354,15 @@ impl<'ctx> Inkling2Executor<'ctx> {
         Ok(output)
     }
 
+    fn sconv_shape(&self, m: usize, b: usize, record_window: bool) -> SconvShape {
+        SconvShape {
+            m,
+            b,
+            record_window,
+            parallel: self.options.fast_ops && !record_window && m > b,
+        }
+    }
+
     fn run_step_impl(
         &mut self,
         requests: &[Inkling2StepRequest],
@@ -2505,11 +2560,24 @@ impl<'ctx> Inkling2Executor<'ctx> {
         };
         let prefill_last_rows = prefill_last_row.then_some(last_rows.as_slice());
         let logit_rows = prefill_last_rows.map_or(total_tokens, <[usize]>::len);
+        // Equal token and batch counts can still yield different tiled launch grids.
+        let moe_sconv_tiles = if self.options.fused_moe_sconv_v2
+            && self.sconv_shape(total_tokens, b, verify).parallel
+        {
+            validated
+                .iter()
+                .map(|&(_, _, len)| len.div_ceil(MOE_SCONV_TILE_TOKENS) as u32)
+                .sum::<u32>()
+                .max(1)
+        } else {
+            0
+        };
 
         let bucket_key = GraphBucketKey {
             m: total_tokens,
             batch_seqs: b,
             record_window: verify,
+            moe_sconv_tiles,
             global_splits,
             swa_splits,
             last_row_only: prefill_last_row,
@@ -2745,6 +2813,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             m,
             batch_seqs: b,
             record_window,
+            moe_sconv_tiles,
             global_splits,
             swa_splits,
             group_width,
@@ -2759,7 +2828,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let h_i32 = HIDDEN_SIZE as i32;
         let mh = m * HIDDEN_SIZE;
         let mh_i32 = mh as i32;
-        let attn_residual_kernel = if self.options.fast_ops_v2 {
+        let sconv_shape = self.sconv_shape(m, b, record_window);
+        let attn_residual_kernel = if self.options.attnres_v3 {
+            ATTN_RESIDUAL_V3
+        } else if self.options.fast_ops_v2 {
             "attn_residual_fast_v2_cuda"
         } else if self.options.fast_ops {
             "attn_residual_fast_cuda"
@@ -3202,12 +3274,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
 
             // 4. K & V short convolutions (static on SWA visits, dynamic on Global visits).
             let visit_sconv = &self.pools.sconv[visit_idx];
-            let sconv_shape = SconvShape {
-                m,
-                b,
-                record_window,
-                parallel: self.options.fast_ops && !record_window && m > b,
-            };
             let (kw, vw, kd, vd) = match &layer.norm_and_sconv {
                 LayerNormAndSconv::Swa {
                     k_sconv, v_sconv, ..
@@ -3477,6 +3543,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     if global_num_groups > 0 {
                         let kernel = match global_group_width {
                             80 => GLOBAL_BM80,
+                            20 if self.options.bm20_weighted_attn => GLOBAL_BM20_WEIGHTED,
                             20 => "inkling_global_prefill_bm20_cuda",
                             _ => "inkling_global_prefill_bm5_cuda",
                         };
@@ -3484,7 +3551,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                             self.kernels.function(kernel),
                             self.kernels.config(
                                 kernel,
-                                [global_num_groups as u32, global_splits, 8],
+                                [global_num_groups as u32, global_splits, KV_HEADS as u32],
                                 self.kernels.shared_memory_bytes(kernel),
                             ),
                             &[
@@ -3849,24 +3916,27 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 moe_block_size,
             )?;
 
-            // Only fuse MoE top-8 reduction into the 64-thread `[b, 36, 1]` MLP sconv CTA on
+            // The legacy 64-thread `[b, 36, 1]` MLP sconv epilogue only fuses MoE reduction on
             // 1-token-per-slot batches (`m == b`) that saturate all SMs (`b * 36 >= sms`); at
             // `m > b` (speculative verify) or small `b`, `[m, 9, 1]` 256-thread reduce + sconv
             // avoids per-CTA token serialization and SM underfill (-123..991 us/step on A100).
             let single_token_sconv =
                 self.fused_projections_active && !sconv_shape.parallel && m == b;
+            let fused_mlp_v2 = self.options.fused_moe_sconv_v2 && self.fused_projections_active;
             let wide_mlp_epilogue = self.options.fused_moe_sconv && single_token_sconv;
-            let fused_mlp_epilogue = wide_mlp_epilogue
+            let fused_mlp_epilogue = fused_mlp_v2
+                || wide_mlp_epilogue
                 || (self.options.fast_ops_v2
                     && single_token_sconv
                     && b * HIDDEN_SIZE.div_ceil(64) >= self.kernels.sms().max(1) as usize);
             if !fused_mlp_epilogue {
                 // Deterministic rank-0..7 FP32-weighted reduction -> BF16 [M, 2304].
-                let (kernel, cols_per_block) = if self.options.fused_moe_sconv {
-                    (MOE_REDUCE_VEC8, 1024)
-                } else {
-                    ("moe_reduce_top8_bf16_cuda", 256)
-                };
+                let (kernel, cols_per_block) =
+                    if self.options.fused_moe_sconv || self.options.fused_moe_sconv_v2 {
+                        (MOE_REDUCE_VEC8, 1024)
+                    } else {
+                        ("moe_reduce_top8_bf16_cuda", 256)
+                    };
                 self.stream.launch(
                     self.kernels.function(kernel),
                     self.kernels.config(
@@ -3887,10 +3957,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
 
             // 9. MLP short convolution and rounded residual update.
             if fused_mlp_epilogue {
-                let (kernel, cols_per_block) = if wide_mlp_epilogue {
-                    (MOE_SCONV_W16, 16)
+                let (kernel, grid_x, cols_per_block) = if fused_mlp_v2 && sconv_shape.parallel {
+                    (MOE_SCONV_TILED, moe_sconv_tiles, 16)
+                } else if fused_mlp_v2 {
+                    (MOE_SCONV_VEC8, b as u32, 16)
+                } else if wide_mlp_epilogue {
+                    (MOE_SCONV_W16, b as u32, 16)
                 } else {
-                    ("static_sconv4_moe_epilogue_cuda", 64)
+                    ("static_sconv4_moe_epilogue_cuda", b as u32, 64)
                 };
                 let args = [
                     self.scratch.moe_partial_bf16.as_arg(),
@@ -3910,19 +3984,33 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     1_i32.into(),
                     3_i32.into(),
                 ];
+                let channel_tiles = (HIDDEN_SIZE as u32).div_ceil(cols_per_block);
                 self.stream.launch(
                     self.kernels.function(kernel),
-                    self.kernels.config(
-                        kernel,
-                        [b as u32, (HIDDEN_SIZE as u32).div_ceil(cols_per_block), 1],
-                        0,
-                    ),
-                    if wide_mlp_epilogue {
+                    self.kernels.config(kernel, [grid_x, channel_tiles, 1], 0),
+                    if fused_mlp_v2 || wide_mlp_epilogue {
                         &args
                     } else {
                         &args[..14]
                     },
                 )?;
+                if kernel == MOE_SCONV_TILED {
+                    self.stream.launch(
+                        self.kernels.function(MOE_SCONV_ADVANCE),
+                        self.kernels
+                            .config(MOE_SCONV_ADVANCE, [b as u32, channel_tiles, 1], 0),
+                        &[
+                            self.scratch.moe_partial_bf16.as_arg(),
+                            self.scratch.topk_weights.as_arg(),
+                            visit_sconv.mlp_state.as_arg(),
+                            self.scratch.req_slot_ids_dev.as_arg(),
+                            self.scratch.seq_starts_dev.as_arg(),
+                            (b as i32).into(),
+                            h_i32.into(),
+                            1_i32.into(),
+                        ],
+                    )?;
+                }
             } else if self.fused_projections_active {
                 self.enqueue_sconv(
                     sconv_shape,
@@ -4396,7 +4484,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
     ) -> Result<(), ExecutorError> {
         // Keep 48-reg, 5-CTA/SM `attn_residual_rmsnorm_bf16_cuda` (14.61 us avg on A100 vs
         // 16.71 us for 64-reg, 47 KB smem `v2` across the RMSNorm reduction barrier).
-        let kernel = "attn_residual_rmsnorm_bf16_cuda";
+        let kernel = if self.options.attnres_v3 {
+            ATTN_RESIDUAL_NORM_V3
+        } else {
+            "attn_residual_rmsnorm_bf16_cuda"
+        };
         self.stream.launch(
             self.kernels.function(kernel),
             self.kernels.config(kernel, [m as u32, 1, 1], 0),

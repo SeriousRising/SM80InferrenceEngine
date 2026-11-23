@@ -218,8 +218,14 @@ const INKLING_OPS_REQUIRED: [&str; 13] = [
 pub(super) const ROUTER_GEMM: &str = "router_gemm_bf16_cuda";
 pub(super) const MOE_SCONV_W16: &str = "static_sconv4_moe_epilogue_w16_cuda";
 pub(super) const MOE_REDUCE_VEC8: &str = "moe_reduce_top8_vec8_bf16_cuda";
+pub(super) const MOE_SCONV_VEC8: &str = "static_sconv4_moe_epilogue_vec8_cuda";
+pub(super) const MOE_SCONV_TILED: &str = "static_sconv4_moe_epilogue_tiled_cuda";
+pub(super) const MOE_SCONV_ADVANCE: &str = "sconv4_advance_state_moe_cuda";
+pub(super) const MOE_SCONV_TILE_TOKENS: usize = 32;
+pub(super) const ATTN_RESIDUAL_V3: &str = "attn_residual_fast_v3_cuda";
+pub(super) const ATTN_RESIDUAL_NORM_V3: &str = "attn_residual_rmsnorm_bf16_v3_cuda";
 
-const INKLING_OPS_OPTIONAL: [&str; 39] = [
+const INKLING_OPS_OPTIONAL: [&str; 44] = [
     "dflare_mix_norm_cuda",
     "fused_add_rmsnorm_bf16_cuda",
     "silu_mul_bf16_cuda",
@@ -259,6 +265,11 @@ const INKLING_OPS_OPTIONAL: [&str; 39] = [
     ROUTER_GEMM,
     MOE_SCONV_W16,
     MOE_REDUCE_VEC8,
+    MOE_SCONV_VEC8,
+    MOE_SCONV_TILED,
+    MOE_SCONV_ADVANCE,
+    ATTN_RESIDUAL_V3,
+    ATTN_RESIDUAL_NORM_V3,
 ];
 
 struct MarlinGemmConfig {
@@ -1581,7 +1592,7 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
         ("epilogue_mode", "i32"),
     ];
     let warps = match spec.name.as_str() {
-        MOE_SCONV_W16 => 1,
+        MOE_SCONV_W16 | MOE_SCONV_VEC8 | MOE_SCONV_TILED | MOE_SCONV_ADVANCE => 1,
         ROUTER_GEMM | MOE_REDUCE_VEC8 => 4,
         "static_sconv4_moe_epilogue_cuda"
         | "static_sconv4_epilogue_64_cuda"
@@ -1596,7 +1607,10 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
         )));
     }
     let expected: &[(&str, &str)] = match spec.name.as_str() {
-        "attn_residual_cuda" | "attn_residual_fast_cuda" | "attn_residual_fast_v2_cuda" => &[
+        "attn_residual_cuda"
+        | "attn_residual_fast_cuda"
+        | "attn_residual_fast_v2_cuda"
+        | ATTN_RESIDUAL_V3 => &[
             ("blocks_ptr", "*fp32"),
             ("partial_ptr", "*fp32"),
             ("queries_ptr", "*fp32"),
@@ -1830,7 +1844,9 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             ("record_window", "i32"),
             ("epilogue_mode", "i32"),
         ],
-        "attn_residual_rmsnorm_bf16_cuda" | "attn_residual_rmsnorm_bf16_v2_cuda" => &[
+        "attn_residual_rmsnorm_bf16_cuda"
+        | "attn_residual_rmsnorm_bf16_v2_cuda"
+        | ATTN_RESIDUAL_NORM_V3 => &[
             ("blocks_ptr", "*fp32"),
             ("partial_ptr", "*fp32"),
             ("queries_ptr", "*fp32"),
@@ -2009,7 +2025,25 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             ("eps", "fp32"),
         ],
         "static_sconv4_moe_epilogue_cuda" => &MOE_SCONV_ARGS[..14],
-        MOE_SCONV_W16 => MOE_SCONV_ARGS,
+        MOE_SCONV_W16 | MOE_SCONV_VEC8 => MOE_SCONV_ARGS,
+        MOE_SCONV_TILED => {
+            if spec.constexprs.get("TILE_T") != Some(&(MOE_SCONV_TILE_TOKENS as u32)) {
+                return Err(ExecutorError::Manifest(format!(
+                    "{MOE_SCONV_TILED}: expected TILE_T={MOE_SCONV_TILE_TOKENS}"
+                )));
+            }
+            MOE_SCONV_ARGS
+        }
+        MOE_SCONV_ADVANCE => &[
+            ("moe_partial_ptr", "*bf16"),
+            ("topk_weights_ptr", "*fp32"),
+            ("state_ptr", "*fp32"),
+            ("slot_ids_ptr", "*i32"),
+            ("seq_starts_ptr", "*i32"),
+            ("B", "i32"),
+            ("C", "i32"),
+            ("apply_weights", "i32"),
+        ],
         ROUTER_GEMM => {
             if spec.constexprs.get("MAX_M") != Some(&16) {
                 return Err(ExecutorError::Manifest(format!(

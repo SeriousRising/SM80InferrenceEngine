@@ -1039,6 +1039,54 @@ mod tests {
     }
 
     #[test]
+    fn wave8_flags_parse_and_require_an_inkling_package() {
+        let parse = |flags: &[&str]| {
+            let mut args = vec!["--kernels", "kernels_root"];
+            args.extend_from_slice(flags);
+            parse(&args)
+        };
+        let package = ["--package", "inkling2.qep"];
+        let flags = [
+            "--inkling-bm20-weighted",
+            "--inkling-fused-moe-sconv-v2",
+            "--inkling-attnres-v3",
+        ];
+        let enabled = |options: &super::EngineConfig| {
+            [
+                options.inkling_bm20_weighted,
+                options.inkling_fused_moe_sconv_v2,
+                options.inkling_attnres_v3,
+            ]
+        };
+        assert_eq!(
+            enabled(&parse(&package).unwrap().unwrap().engine),
+            [false; 3]
+        );
+        let configured = [
+            package.as_slice(),
+            &["--inkling-prefill-bm20", "--inkling-fast-ops"],
+            &flags,
+        ]
+        .concat();
+        assert_eq!(
+            enabled(&parse(&configured).unwrap().unwrap().engine),
+            [true; 3]
+        );
+        for flag in flags {
+            let error = parse(&[
+                "--rank0-package",
+                "rank0.qep",
+                "--rank1-package",
+                "rank1.qep",
+                flag,
+            ])
+            .err()
+            .unwrap();
+            assert!(error.contains("require an Inkling-2 package"), "{error}");
+        }
+    }
+
+    #[test]
     fn rejects_inactive_or_conflicting_inkling_flags() {
         for (flags, expected) in [
             ("--inkling-verify-bm5", "--inkling-verify-bm5 requires"),

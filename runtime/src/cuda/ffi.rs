@@ -2123,15 +2123,24 @@ pub(crate) mod mock {
                     "inkling_swa_attn_split_cuda" => (16, &[11, 12, 13, 14, 15]),
                     "inkling_swa_prefill_bm5_split_cuda"
                     | "inkling_swa_prefill_bm20_split_cuda" => (18, &[13, 14, 15, 16, 17]),
-                    "inkling_global_prefill_bm80_cuda" | "inkling_global_prefill_bm20_cuda" => {
-                        (17, &[13, 14, 15, 16])
-                    }
+                    "inkling_global_prefill_bm80_cuda"
+                    | "inkling_global_prefill_bm20_cuda"
+                    | "inkling_global_prefill_bm20_weighted_cuda" => (17, &[13, 14, 15, 16]),
                     "static_kv_sconv4_cuda" => (16, &[12, 13, 14, 15]),
                     "static_kv_sconv4_par_cuda" => (12, &[10, 11]),
                     "sconv4_advance_state_dual_cuda" => (8, &[6, 7]),
                     "static_sconv4_epilogue_64_cuda" => (14, &[9, 10, 11, 12, 13]),
                     "static_sconv4_moe_epilogue_cuda" => (14, &[10, 11, 12, 13]),
-                    "static_sconv4_moe_epilogue_w16_cuda" => (16, &[10, 11, 12, 13, 14, 15]),
+                    "static_sconv4_moe_epilogue_w16_cuda"
+                    | "static_sconv4_moe_epilogue_vec8_cuda"
+                    | "static_sconv4_moe_epilogue_tiled_cuda" => (16, &[10, 11, 12, 13, 14, 15]),
+                    "sconv4_advance_state_moe_cuda" => (8, &[5, 6, 7]),
+                    "attn_residual_fast_v2_cuda" | "attn_residual_fast_v3_cuda" => {
+                        (9, &[4, 5, 6, 7, 8])
+                    }
+                    "attn_residual_rmsnorm_bf16_cuda" | "attn_residual_rmsnorm_bf16_v3_cuda" => {
+                        (11, &[5, 6, 7, 8, 9, 10])
+                    }
                     "batched_dual_rmsnorm_concat_bf16_cuda" => (8, &[3, 4, 5, 6, 7]),
                     "message_gate_apply_fg_rmsnorm_bf16_cuda" => (11, &[5, 6, 7, 8, 9, 10]),
                     "inkling_global_attn_merge_cuda" => (6, &[5]),

@@ -3,9 +3,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::kernels::{
-    GLOBAL_BM20_WEIGHTED, GLOBAL_BM80, Inkling2KernelDirs, SWA_BM20_SPLIT, mxfp8_cache_size,
-};
+use super::kernels::{GLOBAL_BM80, Inkling2KernelDirs, SWA_BM20_SPLIT, mxfp8_cache_size};
 use super::*;
 use crate::cuda::cublaslt::mock as blas_mock;
 use crate::cuda::ffi::mock::{self, Operation};
@@ -6240,8 +6238,27 @@ digests = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.glob
     );
 }
 
+const WAVE8_OPS: [&str; 5] = [
+    MOE_SCONV_VEC8,
+    MOE_SCONV_TILED,
+    MOE_SCONV_ADVANCE,
+    ATTN_RESIDUAL_V3,
+    ATTN_RESIDUAL_NORM_V3,
+];
+
+fn without_pack_entries(path: &Path, omitted: &[&str]) -> Vec<u8> {
+    let fresh = std::fs::read(path).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&fresh).unwrap();
+    manifest["kernels"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|spec| !omitted.contains(&spec["name"].as_str().unwrap()));
+    std::fs::write(path, manifest.to_string()).unwrap();
+    fresh
+}
+
 #[test]
-fn inkling2_executor_loads_38_47_49_and_52_entry_ops_packs() {
+fn inkling2_executor_loads_38_47_49_52_and_57_entry_ops_packs() {
     let ctx = mock_context();
     let dir = TempDir::new("ik21-ops");
     let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
@@ -6268,6 +6285,12 @@ fn inkling2_executor_loads_38_47_49_and_52_entry_ops_packs() {
     assert!(!load(38).kernels.has_fast_ops_v2());
 
     export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    let wave8 = load(57);
+    for name in WAVE8_OPS {
+        assert!(wave8.kernels.has_function(name));
+    }
+    drop(wave8);
+    without_pack_entries(&path, &WAVE8_OPS);
     let wave7 = load(52);
     for name in [ROUTER_GEMM, MOE_SCONV_W16, MOE_REDUCE_VEC8] {
         assert!(wave7.kernels.has_function(name));
@@ -7316,7 +7339,7 @@ fn wave7_chunk_1024_checks_align_packs_and_keeps_n256_opt_in() {
 }
 
 #[test]
-fn wave7_vram_estimate_matches_resident_mock_allocations() {
+fn wave7_and_wave8_vram_estimates_match_resident_mock_allocations() {
     use crate::executor::marlin_fast::write_mock_m32_pack;
 
     let ctx = mock_context();
@@ -7367,6 +7390,20 @@ fn wave7_vram_estimate_matches_resident_mock_allocations() {
     assert_eq!(footprint, exec.vram_footprint());
     assert_eq!(footprint.weights_bytes, weight_buffer_bytes(&exec.weights));
     assert_eq!(footprint.total_bytes, mock::resident_bytes());
+    let wave8 = Inkling2ExecutorOptions {
+        bm20_weighted_attn: true,
+        fused_moe_sconv_v2: true,
+        attnres_v3: true,
+        ..exec.options.clone()
+    };
+    drop(exec);
+    assert_eq!(mock::resident_bytes(), 0);
+    let wave8_footprint =
+        Inkling2VramFootprint::estimate_for_options(&wave8, 74, true, max_verify_len).unwrap();
+    assert_eq!(wave8_footprint, footprint);
+    let exec = Inkling2Executor::load(&ctx, &pkg, &dirs, wave8).unwrap();
+    assert_eq!(wave8_footprint, exec.vram_footprint());
+    assert_eq!(wave8_footprint.total_bytes, mock::resident_bytes());
     drop(exec);
     assert_eq!(mock::resident_bytes(), 0);
 }
@@ -7541,6 +7578,333 @@ fn wave7_ops_dispatch_and_capture_with_serving_graphs() {
             assert!(!mock::calls().contains(&Operation::StreamBeginCapture));
         }
     }
+}
+
+#[test]
+fn wave8_flags_reject_missing_pack_entries_before_allocating() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave8-stale");
+    let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
+    export_mock_kernel_pack(&dirs.inkling_attn_cuda, "inkling_attn_cuda");
+    export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let base = mock_options(&dir.0);
+    let weighted = Inkling2ExecutorOptions {
+        bm20_weighted_attn: true,
+        prefill_bm20_attn: true,
+        ..base.clone()
+    };
+    let moe = Inkling2ExecutorOptions {
+        fused_moe_sconv_v2: true,
+        ..base.clone()
+    };
+    let attnres = Inkling2ExecutorOptions {
+        fast_ops: true,
+        attnres_v3: true,
+        ..base
+    };
+    let reject = |options, expected: &str| {
+        mock::clear_calls();
+        let result = Inkling2Executor::load(&ctx, &pkg, &dirs, options);
+        assert!(
+            matches!(&result, Err(ExecutorError::Manifest(msg)) if msg.contains(expected)),
+            "expected {expected:?}, got {:?}",
+            result.err()
+        );
+        assert!(!mock::calls().contains(&Operation::MemoryAllocate));
+    };
+    reject(
+        Inkling2ExecutorOptions {
+            prefill_bm20_attn: false,
+            ..weighted.clone()
+        },
+        "--inkling-bm20-weighted requires --inkling-prefill-bm20",
+    );
+    reject(
+        Inkling2ExecutorOptions {
+            fast_ops: false,
+            ..attnres.clone()
+        },
+        "--inkling-attnres-v3 requires --inkling-fast-ops",
+    );
+
+    let attn_path = dirs.inkling_attn_cuda.join("manifest.json");
+    without_pack_entries(&attn_path, &[GLOBAL_BM20_WEIGHTED]);
+    reject(weighted, "--inkling-bm20-weighted requires");
+    let ops_path = dirs.inkling_ops_cuda.join("manifest.json");
+    let fresh = without_pack_entries(&ops_path, &WAVE8_OPS);
+    reject(moe.clone(), "--inkling-fused-moe-sconv-v2 requires");
+    reject(attnres.clone(), "--inkling-attnres-v3 requires");
+    std::fs::write(&ops_path, fresh).unwrap();
+    for (missing, options, flag) in [
+        (MOE_SCONV_VEC8, &moe, "--inkling-fused-moe-sconv-v2"),
+        (MOE_SCONV_TILED, &moe, "--inkling-fused-moe-sconv-v2"),
+        (MOE_SCONV_ADVANCE, &moe, "--inkling-fused-moe-sconv-v2"),
+        (MOE_REDUCE_VEC8, &moe, "--inkling-fused-moe-sconv-v2"),
+        (ATTN_RESIDUAL_V3, &attnres, "--inkling-attnres-v3"),
+        (ATTN_RESIDUAL_NORM_V3, &attnres, "--inkling-attnres-v3"),
+    ] {
+        let fresh = without_pack_entries(&ops_path, &[missing]);
+        reject(options.clone(), flag);
+        std::fs::write(&ops_path, fresh).unwrap();
+    }
+}
+
+#[test]
+fn wave8_attention_dispatch_preserves_the_wave7_trace_by_default() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave8-attention");
+    let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
+    export_mock_kernel_pack(&dirs.inkling_attn_cuda, "inkling_attn_cuda");
+    export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let options = Inkling2ExecutorOptions {
+        fast_ops: true,
+        fast_ops_v2: true,
+        fused_projections: true,
+        fused_moe_sconv: true,
+        prefill_bm20_attn: true,
+        bm20_multiwave_attn: true,
+        ..mock_options(&dir.0)
+    };
+    assert!(!options.bm20_weighted_attn && !options.attnres_v3 && !options.fused_moe_sconv_v2);
+    let trace = |options| {
+        let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+        let request = exec.admit().unwrap();
+        exec.slots[usize::from(request.slot)].committed_pos = 1100;
+        mock::clear_launches();
+        exec.step_prefill(&[Inkling2StepRequest {
+            request,
+            token_ids: vec![7; 21],
+        }])
+        .unwrap();
+        mock::launches()
+    };
+    let attn_path = dirs.inkling_attn_cuda.join("manifest.json");
+    let ops_path = dirs.inkling_ops_cuda.join("manifest.json");
+    let fresh_attn = without_pack_entries(&attn_path, &[GLOBAL_BM20_WEIGHTED]);
+    let fresh_ops = without_pack_entries(&ops_path, &WAVE8_OPS);
+    let wave7 = trace(options.clone());
+    std::fs::write(attn_path, fresh_attn).unwrap();
+    std::fs::write(ops_path, fresh_ops).unwrap();
+    let default = trace(options.clone());
+    let signature = |launch: &mock::LaunchRecord| {
+        (
+            launch.name.clone(),
+            launch.grid,
+            launch.block,
+            launch.shared_memory_bytes,
+        )
+    };
+    assert!(
+        wave7
+            .iter()
+            .map(signature)
+            .eq(default.iter().map(signature))
+    );
+
+    let enabled = trace(Inkling2ExecutorOptions {
+        bm20_weighted_attn: true,
+        attnres_v3: true,
+        ..options
+    });
+    assert_eq!(wave7.len(), enabled.len());
+    let mut counts = (0, 0, 0);
+    for (before, after) in wave7.iter().zip(&enabled) {
+        let (expected, scalar_at) = match before.name.as_str() {
+            "inkling_global_prefill_bm20_cuda" => {
+                counts.0 += 1;
+                assert_eq!(after.grid[0], 2);
+                assert_eq!(after.grid[2], KV_HEADS as u32);
+                assert!(after.grid[1] > 1);
+                (GLOBAL_BM20_WEIGHTED, 13)
+            }
+            "attn_residual_fast_v2_cuda" => {
+                counts.1 += 1;
+                (ATTN_RESIDUAL_V3, 4)
+            }
+            "attn_residual_rmsnorm_bf16_cuda" => {
+                counts.2 += 1;
+                (ATTN_RESIDUAL_NORM_V3, 5)
+            }
+            other => (other, before.arguments.len()),
+        };
+        assert_eq!(after.name, expected);
+        assert_eq!(after.grid, before.grid);
+        assert_eq!(after.block, before.block);
+        assert_eq!(after.shared_memory_bytes, before.shared_memory_bytes);
+        assert_eq!(after.arguments[scalar_at..], before.arguments[scalar_at..]);
+    }
+    assert_eq!(counts.0, NUM_GLOBAL_VISITS);
+    let message_visits = CORE_LEN * (NUM_PASSES - 1);
+    assert_eq!(counts.1, message_visits * 3);
+    assert_eq!(counts.2, (NUM_VISITS - message_visits) * 2);
+}
+
+#[test]
+fn wave8_moe_sconv_capture_uses_the_sequence_tile_count() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave8-moe-sconv");
+    let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
+    export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let options = Inkling2ExecutorOptions {
+        cuda_graph: true,
+        full_graph_buckets: true,
+        fast_ops: true,
+        fused_projections: true,
+        fused_moe_sconv: true,
+        fused_moe_sconv_v2: true,
+        ..mock_options(&dir.0)
+    };
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options.clone()).unwrap();
+    let requests = [exec.admit().unwrap(), exec.admit().unwrap()];
+
+    for (lengths, verify, tiles) in [
+        (&[1][..], false, 0),
+        (&[4][..], true, 0),
+        (&[8][..], true, 0),
+        (&[4, 4][..], true, 0),
+        (&[1, 33][..], false, 3),
+        (&[16, 18][..], false, 2),
+        (&[1, 63][..], false, 3),
+        (&[32, 32][..], false, 2),
+    ] {
+        let b = lengths.len();
+        let m = lengths.iter().sum::<usize>();
+        let inputs: Vec<_> = requests
+            .iter()
+            .zip(lengths)
+            .map(|(&request, &len)| Inkling2StepRequest {
+                request,
+                token_ids: vec![7; len],
+            })
+            .collect();
+        let mut step = || {
+            if verify {
+                exec.step_verify(&inputs).unwrap();
+                let accepted: Vec<_> = requests[..b].iter().map(|&request| (request, 0)).collect();
+                exec.commit(&accepted).unwrap();
+            } else {
+                exec.step(&inputs).unwrap();
+            }
+        };
+
+        mock::clear_calls();
+        step();
+        assert!(mock::calls().contains(&Operation::StreamBeginCapture));
+        let graph = *mock::graph_launches().last().unwrap();
+        let captured = mock::captured_launches();
+        assert!(captured.iter().all(|launch| {
+            !launch.name.starts_with("moe_reduce_top8") && launch.name != MOE_SCONV_W16
+        }));
+        let (kernel, grid_x) = if tiles > 0 {
+            (MOE_SCONV_TILED, tiles)
+        } else {
+            (MOE_SCONV_VEC8, b as u32)
+        };
+        let launches: Vec<_> = captured
+            .iter()
+            .enumerate()
+            .filter(|(_, launch)| launch.name == kernel)
+            .collect();
+        assert_eq!(launches.len(), NUM_VISITS, "lengths={lengths:?}");
+        for (index, launch) in launches {
+            assert_eq!(launch.grid, [grid_x, 144, 1]);
+            assert_eq!(launch.block, [32, 1, 1]);
+            assert_eq!(
+                launch.arguments[10..],
+                [
+                    b as u64,
+                    HIDDEN_SIZE as u64,
+                    SCONV_WINDOW_STRIDE as u64,
+                    u64::from(verify),
+                    1,
+                    3
+                ]
+            );
+            if tiles > 0 {
+                let advance = &captured[index + 1];
+                assert_eq!(advance.name, MOE_SCONV_ADVANCE);
+                assert_eq!(advance.grid, [b as u32, 144, 1]);
+                assert_eq!(advance.block, [32, 1, 1]);
+                assert_eq!(
+                    advance.arguments,
+                    [0, 1, 3, 8, 9, 10, 11, 14].map(|i| launch.arguments[i])
+                );
+            }
+        }
+        assert_eq!(
+            captured
+                .iter()
+                .filter(|launch| launch.name == MOE_SCONV_ADVANCE)
+                .count(),
+            if tiles > 0 { NUM_VISITS } else { 0 }
+        );
+        mock::clear_calls();
+        step();
+        assert!(!mock::calls().contains(&Operation::StreamBeginCapture));
+        assert_eq!(mock::graph_launches().last(), Some(&graph));
+        assert!(exec.graphs.keys().any(|key| {
+            key.m == m
+                && key.batch_seqs == b
+                && key.record_window == verify
+                && key.moe_sconv_tiles == tiles
+        }));
+    }
+    for m in [34, 64] {
+        let key = *exec
+            .graphs
+            .keys()
+            .find(|key| key.m == m && key.moe_sconv_tiles == 3)
+            .unwrap();
+        assert!(exec.graphs.contains_key(&GraphBucketKey {
+            moe_sconv_tiles: 2,
+            ..key
+        }));
+    }
+
+    let mut fallback = Inkling2Executor::load(
+        &ctx,
+        &pkg,
+        &dirs,
+        Inkling2ExecutorOptions {
+            cuda_graph: false,
+            full_graph_buckets: false,
+            fused_projections: false,
+            fused_moe_sconv: false,
+            ..options
+        },
+    )
+    .unwrap();
+    let request = fallback.admit().unwrap();
+    mock::clear_launches();
+    fallback
+        .step(&[Inkling2StepRequest {
+            request,
+            token_ids: vec![7],
+        }])
+        .unwrap();
+    let launches = mock::launches();
+    assert_eq!(
+        launches
+            .iter()
+            .filter(|launch| launch.name == MOE_REDUCE_VEC8 && launch.grid == [1, 3, 1])
+            .count(),
+        NUM_VISITS
+    );
+    assert!(launches.iter().all(|launch| {
+        ![
+            MOE_SCONV_VEC8,
+            MOE_SCONV_TILED,
+            MOE_SCONV_ADVANCE,
+            "moe_reduce_top8_bf16_cuda",
+        ]
+        .contains(&launch.name.as_str())
+    }));
 }
 
 #[test]

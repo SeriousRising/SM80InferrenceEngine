@@ -126,8 +126,10 @@ pub struct EngineConfig {
     pub inkling_fast_mgate: bool,
     pub inkling_fast_ops: bool,
     pub inkling_fast_ops_v2: bool,
+    pub inkling_attnres_v3: bool,
     pub inkling_prefill_bm20: bool,
     pub inkling_bm20_multiwave: bool,
+    pub inkling_bm20_weighted: bool,
     pub inkling_prefill_bm80: bool,
     pub inkling_verify_bm5: bool,
     pub inkling_moe_e128: bool,
@@ -136,6 +138,7 @@ pub struct EngineConfig {
     pub inkling_moe_m32_n256: bool,
     pub inkling_fast_router_gemm: bool,
     pub inkling_fused_moe_sconv: bool,
+    pub inkling_fused_moe_sconv_v2: bool,
     pub inkling_mxfp8_s3: bool,
     pub inkling_moe_fused_swiglu: bool,
     pub inkling_moe_fused_router: bool,
@@ -209,8 +212,10 @@ impl Default for EngineConfig {
             inkling_fast_mgate: false,
             inkling_fast_ops: false,
             inkling_fast_ops_v2: false,
+            inkling_attnres_v3: false,
             inkling_prefill_bm20: false,
             inkling_bm20_multiwave: false,
+            inkling_bm20_weighted: false,
             inkling_prefill_bm80: false,
             inkling_verify_bm5: false,
             inkling_moe_e128: false,
@@ -219,6 +224,7 @@ impl Default for EngineConfig {
             inkling_moe_m32_n256: false,
             inkling_fast_router_gemm: false,
             inkling_fused_moe_sconv: false,
+            inkling_fused_moe_sconv_v2: false,
             inkling_mxfp8_s3: false,
             inkling_moe_fused_swiglu: false,
             inkling_moe_fused_router: false,
@@ -302,6 +308,9 @@ pub const ENGINE_USAGE: &str = "\
  --inkling-bm20-multiwave  use multiwave BM20 attention splits (requires --inkling-prefill-bm20; default off)\n\
  --inkling-fast-router-gemm  use the dedicated BF16 router GEMM at M <= 16 (default off)\n\
  --inkling-fused-moe-sconv   use wide fused MoE sconv and vectorized MoE reduction (default off)\n\
+ --inkling-bm20-weighted  use cost-weighted global BM20 splits (requires --inkling-prefill-bm20, default off)\n\
+ --inkling-fused-moe-sconv-v2  fuse MoE reduction and sconv with active --inkling-fused-proj (default off)\n\
+ --inkling-attnres-v3     use staged AttnRes v3 (requires --inkling-fast-ops, default off)\n\
  --inkling-mxfp8-s3        use M8 N128 3-stage MXFP8 MoE kernels (default off)\n\
                            takes precedence over --inkling-moe-e128 for M8 MXFP8\n\
  --inkling-serve-graphs    capture decode and uniform verify graphs (requires --cuda-graph; default off)\n\
@@ -356,8 +365,10 @@ impl EngineConfig {
             "--inkling-fast-mgate" => self.inkling_fast_mgate = true,
             "--inkling-fast-ops" => self.inkling_fast_ops = true,
             "--inkling-fast-ops-v2" => self.inkling_fast_ops_v2 = true,
+            "--inkling-attnres-v3" => self.inkling_attnres_v3 = true,
             "--inkling-prefill-bm20" => self.inkling_prefill_bm20 = true,
             "--inkling-bm20-multiwave" => self.inkling_bm20_multiwave = true,
+            "--inkling-bm20-weighted" => self.inkling_bm20_weighted = true,
             "--inkling-prefill-bm80" => self.inkling_prefill_bm80 = true,
             "--inkling-verify-bm5" => self.inkling_verify_bm5 = true,
             "--inkling-moe-e128" => self.inkling_moe_e128 = true,
@@ -366,6 +377,7 @@ impl EngineConfig {
             "--inkling-moe-m32-n256" => self.inkling_moe_m32_n256 = true,
             "--inkling-fast-router-gemm" => self.inkling_fast_router_gemm = true,
             "--inkling-fused-moe-sconv" => self.inkling_fused_moe_sconv = true,
+            "--inkling-fused-moe-sconv-v2" => self.inkling_fused_moe_sconv_v2 = true,
             "--inkling-mxfp8-s3" => self.inkling_mxfp8_s3 = true,
             "--inkling-moe-fused-swiglu" => self.inkling_moe_fused_swiglu = true,
             "--inkling-moe-fused-router" => self.inkling_moe_fused_router = true,
@@ -872,8 +884,10 @@ impl EngineConfig {
             || self.inkling_fast_mgate
             || self.inkling_fast_ops
             || self.inkling_fast_ops_v2
+            || self.inkling_attnres_v3
             || self.inkling_prefill_bm20
             || self.inkling_bm20_multiwave
+            || self.inkling_bm20_weighted
             || self.inkling_prefill_bm80
             || self.inkling_verify_bm5
             || self.inkling_moe_e128
@@ -882,6 +896,7 @@ impl EngineConfig {
             || self.inkling_moe_m32_n256
             || self.inkling_fast_router_gemm
             || self.inkling_fused_moe_sconv
+            || self.inkling_fused_moe_sconv_v2
             || self.inkling_mxfp8_s3
             || self.inkling_moe_fused_swiglu
             || self.inkling_moe_fused_router
@@ -905,6 +920,12 @@ impl EngineConfig {
         }
         if self.inkling_bm20_multiwave && !self.inkling_prefill_bm20 {
             return Err("--inkling-bm20-multiwave requires --inkling-prefill-bm20".to_owned());
+        }
+        if self.inkling_bm20_weighted && !self.inkling_prefill_bm20 {
+            return Err("--inkling-bm20-weighted requires --inkling-prefill-bm20".to_owned());
+        }
+        if self.inkling_attnres_v3 && !self.inkling_fast_ops {
+            return Err("--inkling-attnres-v3 requires --inkling-fast-ops".to_owned());
         }
         if self.prefill_chunk > MAX_STEP_TOKENS {
             self.options.max_step_tokens = Some(self.prefill_chunk.max(MAX_STEP_TOKENS));
@@ -7327,7 +7348,7 @@ mod tests {
     }
 
     #[test]
-    fn wave7_flags_require_inkling_and_validate_prefill_chunk() {
+    fn wave7_and_wave8_flags_require_inkling_and_validate_prefill_chunk() {
         let parse = |flags: &[&str]| {
             let mut config = EngineConfig::default();
             let mut args = flags.iter().map(|flag| (*flag).to_owned());
@@ -7341,11 +7362,17 @@ mod tests {
         assert!(!default.inkling_bm20_multiwave);
         assert!(!default.inkling_fast_router_gemm);
         assert!(!default.inkling_fused_moe_sconv);
+        assert!(!default.inkling_bm20_weighted);
+        assert!(!default.inkling_fused_moe_sconv_v2);
+        assert!(!default.inkling_attnres_v3);
         for flag in [
             "--inkling-moe-m32-n256",
             "--inkling-bm20-multiwave",
             "--inkling-fast-router-gemm",
             "--inkling-fused-moe-sconv",
+            "--inkling-bm20-weighted",
+            "--inkling-fused-moe-sconv-v2",
+            "--inkling-attnres-v3",
         ] {
             assert!(ENGINE_USAGE.contains(flag));
             assert!(
@@ -7358,6 +7385,8 @@ mod tests {
         for (flag, prerequisite) in [
             ("--inkling-moe-m32-n256", "--inkling-moe-m32"),
             ("--inkling-bm20-multiwave", "--inkling-prefill-bm20"),
+            ("--inkling-bm20-weighted", "--inkling-prefill-bm20"),
+            ("--inkling-attnres-v3", "--inkling-fast-ops"),
         ] {
             assert_eq!(
                 parse(&["--package", "inkling.qep", flag]).err().unwrap(),
