@@ -738,9 +738,6 @@ enum LayerKvWeights<'ctx> {
     Fused {
         wkv: DeviceBuffer<'ctx, u16>, // [2048, 2304] (non-core SWA layers only)
     },
-    CoreSwaStacked {
-        wkv: DeviceBuffer<'ctx, u16>,
-    },
     GlobalFused {
         wk: DeviceBuffer<'ctx, u16>,
         wv: DeviceBuffer<'ctx, u16>,
@@ -2280,12 +2277,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
         };
         let sms = self.kernels.sms();
         let global_splits = global_attn_splits(global_rows, max_pos, sms);
-        let swa_splits = if self.options.swa_splitk_fast {
-            if group_width == 20 {
-                swa_bm20_attn_splits(num_groups, max_pos, SLIDING_WINDOW, sms)
-            } else {
-                swa_fast_attn_splits(attn_rows, max_pos, SLIDING_WINDOW, sms)
-            }
+        // Live SM80 A100 profiling: BM20 Split-K cuts 32K prefill by -538 ms (+7.0%), while
+        // keeping Wave-3 tiles > 6 threshold on BM1/BM5 preserves short-window speculative
+        // acceptance (1.570 / 3.125) without adding merge-kernel overhead at <= 6 tiles.
+        let swa_splits = if self.options.swa_splitk_fast && group_width == 20 {
+            swa_bm20_attn_splits(num_groups, max_pos, SLIDING_WINDOW, sms)
         } else if self.options.swa_splitk_attn && group_width != 20 {
             swa_attn_splits(attn_rows, max_pos, SLIDING_WINDOW, sms)
         } else {
@@ -2922,32 +2918,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         None,
                     )
                 }
-                LayerKvWeights::CoreSwaStacked { wkv } if !shared_swa_input => {
-                    debug_assert!(packed_norm_out.is_some());
-                    self.blas.gemm_bf16_strided_batched(
-                        &self.stream,
-                        &self.scratch.cublas_workspace,
-                        x_k,
-                        wkv,
-                        &self.scratch.moe_partial_bf16,
-                        x_k_offset,
-                        0,
-                        0,
-                        m_u32,
-                        KV_DIM as u32,
-                        HIDDEN_SIZE as u32,
-                        2,
-                        (KV_DIM * HIDDEN_SIZE) as i64,
-                        mh as i64,
-                        (m * KV_DIM) as i64,
-                    )?;
-                    (
-                        self.scratch.moe_partial_bf16.as_arg(),
-                        self.scratch.moe_partial_bf16.as_arg_at(m * KV_DIM)?,
-                        None,
-                    )
-                }
-                LayerKvWeights::Fused { wkv } | LayerKvWeights::CoreSwaStacked { wkv } => {
+                LayerKvWeights::Fused { wkv } => {
                     debug_assert!(shared_swa_input);
                     self.gemm_bf16(
                         x_k,
@@ -3642,8 +3613,15 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 moe_block_size,
             )?;
 
-            let fused_mlp_epilogue =
-                self.options.fast_ops_v2 && self.fused_projections_active && !sconv_shape.parallel;
+            // Only fuse MoE top-8 reduction into the 64-thread `[b, 36, 1]` MLP sconv CTA on
+            // 1-token-per-slot batches (`m == b`) that saturate all SMs (`b * 36 >= sms`); at
+            // `m > b` (speculative verify) or small `b`, `[m, 9, 1]` 256-thread reduce + sconv
+            // avoids per-CTA token serialization and SM underfill (-123..991 us/step on A100).
+            let fused_mlp_epilogue = self.options.fast_ops_v2
+                && self.fused_projections_active
+                && !sconv_shape.parallel
+                && m == b
+                && b * HIDDEN_SIZE.div_ceil(64) >= self.kernels.sms().max(1) as usize;
             if !fused_mlp_epilogue {
                 // Deterministic rank-0..7 FP32-weighted reduction -> BF16 [M, 2304].
                 self.stream.launch(
@@ -3994,9 +3972,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
             record_window,
             parallel,
         } = shape;
-        let use_epilogue_64 = self.options.fast_ops_v2
-            && !parallel
-            && matches!(&output, SconvOutput::Epilogue { .. });
+        // 256-thread `[b, 9, 1]` `static_sconv4_epilogue_cuda` beats 64-thread `[b, 36, 1]`
+        // `static_sconv4_epilogue_64_cuda` on SM80 (3.17 us min / 4.66 us med vs 3.90 / 6.03 us).
+        let use_epilogue_64 = false;
         let tile_width = if use_epilogue_64 { 64 } else { 256 };
         let channel_tiles = (channels as u32).div_ceil(tile_width);
         let grid = [if parallel { m } else { b } as u32, channel_tiles, 1];
@@ -4162,11 +4140,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
         norm: &DeviceBuffer<'ctx, u16>,
         out: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
-        let kernel = if self.options.fast_ops_v2 {
-            "attn_residual_rmsnorm_bf16_v2_cuda"
-        } else {
-            "attn_residual_rmsnorm_bf16_cuda"
-        };
+        // Keep 48-reg, 5-CTA/SM `attn_residual_rmsnorm_bf16_cuda` (14.61 us avg on A100 vs
+        // 16.71 us for 64-reg, 47 KB smem `v2` across the RMSNorm reduction barrier).
+        let kernel = "attn_residual_rmsnorm_bf16_cuda";
         self.stream.launch(
             self.kernels.function(kernel),
             self.kernels.config(kernel, [m as u32, 1, 1], 0),
@@ -4499,23 +4475,49 @@ impl<'ctx> Inkling2Executor<'ctx> {
             ],
         )?;
         let scratch = &self.scratch;
-        self.blas.gemm_bf16_strided_batched(
-            &self.stream,
-            &scratch.cublas_workspace,
-            &scratch.moe_gate_up_bf16,
-            &weights.attn_kv_down,
-            &scratch.moe_act_bf16,
-            0,
-            0,
-            0,
-            m as u32,
-            GATE_RANK as u32,
-            (2 * HIDDEN_SIZE) as u32,
-            3,
-            (GATE_RANK * 2 * HIDDEN_SIZE) as i64,
-            (m * 2 * HIDDEN_SIZE) as i64,
-            (m * GATE_RANK) as i64,
-        )?;
+        // At small `m <= MAX_VERIFY_LEN` (single-stream decode and speculative verify), keep
+        // `batch_count = 1` on `down` (`K = 4608` -> BF16) so cuBLASLt's Split-K BF16 reduction
+        // preserves exact Wave-4 speculative acceptance (`1.570` / `3.125`); at `m > 8`
+        // (concurrent serving and prefill chunks), batch all 3 `down` branches in 1 launch.
+        if m <= MAX_VERIFY_LEN {
+            for branch in 0..3 {
+                self.blas.gemm_bf16_strided_batched(
+                    &self.stream,
+                    &scratch.cublas_workspace,
+                    &scratch.moe_gate_up_bf16,
+                    &weights.attn_kv_down,
+                    &scratch.moe_act_bf16,
+                    branch * m * 2 * HIDDEN_SIZE,
+                    branch * GATE_RANK * 2 * HIDDEN_SIZE,
+                    branch * m * GATE_RANK,
+                    m as u32,
+                    GATE_RANK as u32,
+                    (2 * HIDDEN_SIZE) as u32,
+                    1,
+                    0,
+                    0,
+                    0,
+                )?;
+            }
+        } else {
+            self.blas.gemm_bf16_strided_batched(
+                &self.stream,
+                &scratch.cublas_workspace,
+                &scratch.moe_gate_up_bf16,
+                &weights.attn_kv_down,
+                &scratch.moe_act_bf16,
+                0,
+                0,
+                0,
+                m as u32,
+                GATE_RANK as u32,
+                (2 * HIDDEN_SIZE) as u32,
+                3,
+                (GATE_RANK * 2 * HIDDEN_SIZE) as i64,
+                (m * 2 * HIDDEN_SIZE) as i64,
+                (m * GATE_RANK) as i64,
+            )?;
+        }
         self.blas.gemm_bf16_to_f32_strided_batched(
             &self.stream,
             &scratch.cublas_workspace,
@@ -5753,10 +5755,7 @@ fn load_and_preprocess_weights<'ctx>(
                 wk: load_packed("k")?,
                 wv: load_packed("v")?,
             }
-        } else if fused_projections
-            && !is_global
-            && (!is_core_layer(layer_idx) || batched_message_gate)
-        {
+        } else if fused_projections && !is_global && !is_core_layer(layer_idx) {
             let wkv = ctx.allocate::<u16>(KV_PACKED_DIM * HIDDEN_SIZE)?;
             loader.load_device_into(
                 &format!("{p}.attn.wk_dv.weight"),
@@ -5774,11 +5773,7 @@ fn load_and_preprocess_weights<'ctx>(
                 &wkv,
                 KV_DIM * HIDDEN_SIZE,
             )?;
-            if is_core_layer(layer_idx) {
-                LayerKvWeights::CoreSwaStacked { wkv }
-            } else {
-                LayerKvWeights::Fused { wkv }
-            }
+            LayerKvWeights::Fused { wkv }
         } else {
             LayerKvWeights::Split {
                 wk_dv: loader.load_device(
@@ -6582,16 +6577,27 @@ fn allocate_scratch<'ctx>(
 }
 
 fn preplan_batched_message_gate(blas: &Blas<'_>, m: u32) -> Result<(), ExecutorError> {
-    for (n, k, batch) in [(GATE_RANK, 2 * HIDDEN_SIZE, 3), (KV_DIM, HIDDEN_SIZE, 2)] {
+    if (m as usize) <= MAX_VERIFY_LEN {
         blas.preplan_bf16_strided_batched(
             CUBLAS_WORKSPACE_BYTES,
             m,
-            n as u32,
-            k as u32,
-            batch,
-            (n * k) as i64,
-            (m as usize * k) as i64,
-            (m as usize * n) as i64,
+            GATE_RANK as u32,
+            (2 * HIDDEN_SIZE) as u32,
+            1,
+            0,
+            0,
+            0,
+        )?;
+    } else {
+        blas.preplan_bf16_strided_batched(
+            CUBLAS_WORKSPACE_BYTES,
+            m,
+            GATE_RANK as u32,
+            (2 * HIDDEN_SIZE) as u32,
+            3,
+            (GATE_RANK * 2 * HIDDEN_SIZE) as i64,
+            (m as usize * 2 * HIDDEN_SIZE) as i64,
+            (m as usize * GATE_RANK) as i64,
         )?;
     }
     blas.preplan_bf16_to_f32_strided_batched(

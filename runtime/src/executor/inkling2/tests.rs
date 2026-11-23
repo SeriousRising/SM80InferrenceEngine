@@ -3613,9 +3613,7 @@ fn weight_buffer_bytes(weights: &ModelWeights<'_>) -> usize {
         };
         total += match &layer.kv {
             LayerKvWeights::Split { wk_dv, wv_dv } => wk_dv.byte_len() + wv_dv.byte_len(),
-            LayerKvWeights::Fused { wkv } | LayerKvWeights::CoreSwaStacked { wkv } => {
-                wkv.byte_len()
-            }
+            LayerKvWeights::Fused { wkv } => wkv.byte_len(),
             LayerKvWeights::GlobalFused { wk, wv } => wk.byte_len() + wv.byte_len(),
         };
         if let Some(ctrls) = &layer.controllers {
@@ -6296,10 +6294,7 @@ fn wave5_forward_launches_reuse_wave4_memory_and_preplan_before_capture() {
         .raw_address();
     let gl = exec.scratch.group_lens_dev.as_ref().unwrap().raw_address();
     let core_swa = &exec.weights.layers[CORE_START];
-    let LayerKvWeights::CoreSwaStacked { wkv } = &core_swa.kv else {
-        panic!("expected stacked core SWA KV");
-    };
-    let wkv = wkv.raw_address();
+    assert!(matches!(core_swa.kv, LayerKvWeights::Split { .. }));
     let Some(MessageGateControllers::Batched(weights)) = &core_swa.controllers else {
         panic!("expected stacked controllers");
     };
@@ -6309,8 +6304,8 @@ fn wave5_forward_launches_reuse_wave4_memory_and_preplan_before_capture() {
     assert_eq!(weights.attn_kv_fg.len(), weights.attn_kv_down.len());
 
     for (m, pos, verify, swa_kernel, groups, splits, parallel) in [
-        (1, 64, false, SWA_SPLIT, 0, 3, false),
-        (4, 128, true, SWA_BM5_SPLIT, 1, 2, false),
+        (1, 256, false, SWA_SPLIT, 0, 2, false),
+        (4, 256, true, SWA_BM5_SPLIT, 1, 2, false),
         (40, 1024, false, SWA_BM20_SPLIT, 2, 5, true),
         (80, 1024, false, SWA_BM20_SPLIT, 4, 5, true),
         (256, 1024, false, SWA_BM20_SPLIT, 13, 2, true),
@@ -6351,7 +6346,8 @@ fn wave5_forward_launches_reuse_wave4_memory_and_preplan_before_capture() {
         }
 
         assert!(!by_name("attn_residual_fast_v2_cuda").is_empty());
-        assert!(!by_name("attn_residual_rmsnorm_bf16_v2_cuda").is_empty());
+        assert!(!by_name("attn_residual_rmsnorm_bf16_cuda").is_empty());
+        assert!(by_name("attn_residual_rmsnorm_bf16_v2_cuda").is_empty());
         assert!(by_name("attn_residual_fast_cuda").is_empty());
         assert!(by_name("message_gate_apply_fg_cuda").is_empty());
         let batch_norms = by_name("batched_dual_rmsnorm_concat_bf16_cuda");
@@ -6403,18 +6399,22 @@ fn wave5_forward_launches_reuse_wave4_memory_and_preplan_before_capture() {
                 .count()
         };
         // Each core layer uses the same plan across both passes with messages.
-        assert_eq!(shape(down, gate_up, act, 3), 2);
+        if m <= MAX_VERIFY_LEN {
+            for bi in 0..3 {
+                assert_eq!(
+                    shape(
+                        down + (bi * GATE_RANK * 2 * HIDDEN_SIZE * 2) as u64,
+                        gate_up + (bi * m * 2 * HIDDEN_SIZE * 2) as u64,
+                        act + (bi * m * GATE_RANK * 2) as u64,
+                        1,
+                    ),
+                    2
+                );
+            }
+        } else {
+            assert_eq!(shape(down, gate_up, act, 3), 2);
+        }
         assert_eq!(shape(fg, act, logits, 3), 2);
-        assert_eq!(
-            shape(wkv, qkv + (m * HIDDEN_SIZE * 2) as u64, partial, 2),
-            2
-        );
-        assert!(
-            blas_calls
-                .iter()
-                .any(|call| matches!(call, Call::Matmul { a, d, b, a_layout, .. }
-            if *a == wkv && *d == partial && *b != qkv && !batch_count(*a_layout, 2)))
-        );
         assert_eq!(mock::allocated_bytes(), before_step_allocated);
 
         if parallel {
@@ -6479,15 +6479,10 @@ fn wave5_forward_launches_reuse_wave4_memory_and_preplan_before_capture() {
             assert!(kv.iter().all(|l| l.grid == [1, 32, 1]
                 && l.block == [64, 1, 1]
                 && l.arguments[15] == u64::from(verify)));
-            assert_eq!(by_name("static_sconv4_epilogue_64_cuda").len(), NUM_VISITS);
-            assert_eq!(by_name("static_sconv4_moe_epilogue_cuda").len(), NUM_VISITS);
-            assert!(by_name("moe_reduce_top8_bf16_cuda").is_empty());
-            for l in by_name("static_sconv4_moe_epilogue_cuda") {
-                assert_eq!(l.grid, [1, 36, 1]);
-                assert_eq!(l.arguments[0], partial);
-                assert_eq!(l.arguments[1], exec.scratch.topk_weights.raw_address());
-                assert_eq!(l.arguments[13], u64::from(verify));
-            }
+            assert!(by_name("static_sconv4_epilogue_64_cuda").is_empty());
+            assert!(by_name("static_sconv4_moe_epilogue_cuda").is_empty());
+            assert_eq!(by_name("static_sconv4_epilogue_cuda").len(), 2 * NUM_VISITS);
+            assert_eq!(by_name("moe_reduce_top8_bf16_cuda").len(), NUM_VISITS);
         }
         if m <= FULL_GRAPH_MAX_M {
             assert!(mock::calls().contains(&Operation::StreamBeginCapture));
@@ -6505,6 +6500,59 @@ fn wave5_forward_launches_reuse_wave4_memory_and_preplan_before_capture() {
                 assert!(blas_mock::calls().is_empty());
             }
         }
+        if verify {
+            exec.commit(&[(req, 0)]).unwrap();
+        }
+        exec.release(req).unwrap();
+    }
+
+    // 3-slot 1-token-per-slot decode (`b = 3, m = 3`, `3 * 36 = 108 >= 74` SMs) activates
+    // `static_sconv4_moe_epilogue_cuda` and keeps non-split SWA at short `pos < 192`.
+    let r0 = exec.admit().unwrap();
+    let r1 = exec.admit().unwrap();
+    let r2 = exec.admit().unwrap();
+    mock::clear_launches();
+    exec.step(&[
+        Inkling2StepRequest {
+            request: r0,
+            token_ids: vec![1],
+        },
+        Inkling2StepRequest {
+            request: r1,
+            token_ids: vec![2],
+        },
+        Inkling2StepRequest {
+            request: r2,
+            token_ids: vec![3],
+        },
+    ])
+    .unwrap();
+    let multi_launches = mock::launches();
+    assert_eq!(
+        multi_launches
+            .iter()
+            .filter(|l| l.name == "inkling_swa_attn_cuda" && l.grid == [3, 8, 1])
+            .count(),
+        NUM_SWA_VISITS
+    );
+    let moe_epi: Vec<_> = multi_launches
+        .iter()
+        .filter(|l| l.name == "static_sconv4_moe_epilogue_cuda")
+        .collect();
+    assert_eq!(moe_epi.len(), NUM_VISITS);
+    for l in moe_epi {
+        assert_eq!(l.grid, [3, 36, 1]);
+        assert_eq!(l.arguments[0], partial);
+        assert_eq!(l.arguments[1], exec.scratch.topk_weights.raw_address());
+        assert_eq!(l.arguments[13], 0);
+    }
+    assert!(
+        !multi_launches
+            .iter()
+            .any(|l| l.name == "moe_reduce_top8_bf16_cuda")
+    );
+    for r in [r0, r1, r2] {
+        exec.release(r).unwrap();
     }
 
     // Startup tuning uses a single MLP controller and preplans the stacked shapes.
