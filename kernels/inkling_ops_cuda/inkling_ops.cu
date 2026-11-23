@@ -2047,7 +2047,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) message_gate_apply_fg_rmsn
 }
 
 namespace {
-template<bool ReduceMoE>
+template<bool ReduceMoE, bool ApplyMoEWeights = true>
 __device__ __forceinline__ void static_fir_channel(
     int b, int c, const __nv_bfloat16* x_ptr, const float* topk_weights,
     const __nv_bfloat16* weight_ptr, float* state_ptr, float* window_ptr,
@@ -2096,7 +2096,12 @@ __device__ __forceinline__ void static_fir_channel(
       float acc = 0;
 #pragma unroll
       for (int rank = 0; rank < 8; ++rank) {
-        acc = fmaf(bf16_to_f32(x_ptr[(tok * 8 + rank) * C + c]), topk_weights[tok * 8 + rank], acc);
+        const float partial = bf16_to_f32(x_ptr[(tok * 8 + rank) * C + c]);
+        if constexpr (ApplyMoEWeights) {
+          acc = fmaf(partial, topk_weights[tok * 8 + rank], acc);
+        } else {
+          acc += partial;
+        }
       }
       xt = bf16_to_f32(f32_to_bf16(acc));
     } else {
@@ -2247,5 +2252,177 @@ extern "C" __global__ void __launch_bounds__(THREADS) dspark_gather_taps_cuda(
 #pragma unroll
   for (int k = 0; k < 8; ++k) {
     if (col + k < row_elems) dst[k] = has_src ? src[k] : f32_to_bf16(0.0f);
+  }
+}
+
+namespace {
+__device__ __forceinline__ float packed_bf16_lo(uint32_t pair) {
+  return __uint_as_float(pair << 16);
+}
+
+__device__ __forceinline__ float packed_bf16_hi(uint32_t pair) {
+  return __uint_as_float(pair & 0xffff0000u);
+}
+
+__device__ __forceinline__ uint32_t pack_bf16_pair(float lo, float hi) {
+  return static_cast<uint32_t>(__bfloat16_as_ushort(f32_to_bf16(lo))) |
+         (static_cast<uint32_t>(__bfloat16_as_ushort(f32_to_bf16(hi))) << 16);
+}
+
+__device__ __forceinline__ void store_bf16_vec8(__nv_bfloat16* out, uint4 packed) {
+#if defined(__CUDA_ARCH__)
+  // NVCC scalarizes the uint4 assignment when the four words are computed separately.
+  asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};"
+               :: "l"(__cvta_generic_to_global(out)), "r"(packed.x), "r"(packed.y),
+                  "r"(packed.z), "r"(packed.w) : "memory");
+#else
+  *reinterpret_cast<uint4*>(out) = packed;
+#endif
+}
+} // namespace
+
+extern "C" __global__ void __launch_bounds__(128) router_gemm_bf16_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr, const __nv_bfloat16* __restrict__ w_ptr,
+    __nv_bfloat16* __restrict__ out_ptr, int32_t M, int32_t N, int32_t K) {
+  const int n = blockIdx.x;
+  const int tid = threadIdx.x;
+  if (M <= 0 || M > 16 || N <= 0 || K <= 0 || n >= N) return;
+
+  const __nv_bfloat16* w = w_ptr + static_cast<int64_t>(n) * K;
+  const bool aligned16 = (K & 7) == 0 &&
+      ((reinterpret_cast<uintptr_t>(x_ptr) | reinterpret_cast<uintptr_t>(w_ptr) |
+        reinterpret_cast<uintptr_t>(out_ptr)) & 15u) == 0u;
+  float acc[16] = {};
+  if (aligned16) {
+    const int chunks = K / 8;
+    const auto* w_vec = reinterpret_cast<const uint4*>(w);
+    const auto* x_vec = reinterpret_cast<const uint4*>(x_ptr);
+    for (int chunk = tid; chunk < chunks; chunk += 128) {
+      const uint4 packed_w = w_vec[chunk];
+      const uint32_t wp[4] = {packed_w.x, packed_w.y, packed_w.z, packed_w.w};
+#pragma unroll
+      for (int m = 0; m < 16; ++m) {
+        if (m < M) {
+          const uint4 packed_x = __ldg(x_vec + static_cast<int64_t>(m) * chunks + chunk);
+          const uint32_t xp[4] = {packed_x.x, packed_x.y, packed_x.z, packed_x.w};
+#pragma unroll
+          for (int p = 0; p < 4; ++p) {
+            acc[m] = __fmaf_rn(packed_bf16_lo(xp[p]), packed_bf16_lo(wp[p]), acc[m]);
+            acc[m] = __fmaf_rn(packed_bf16_hi(xp[p]), packed_bf16_hi(wp[p]), acc[m]);
+          }
+        }
+      }
+    }
+  } else {
+    for (int64_t col = tid; col < K; col += 128) {
+      const float weight = bf16_to_f32(w[col]);
+#pragma unroll
+      for (int m = 0; m < 16; ++m) {
+        if (m < M) {
+          const float x = bf16_to_f32(x_ptr[static_cast<int64_t>(m) * K + col]);
+          acc[m] = __fmaf_rn(x, weight, acc[m]);
+        }
+      }
+    }
+  }
+
+  // Each warp folds lanes with XOR offsets 16, 8, 4, 2, 1. Warp 0 then
+  // folds the leaders in pairs, ((w0 + w1) + (w2 + w3)), entirely in the CTA.
+  __shared__ float smem[4][16];
+#pragma unroll
+  for (int m = 0; m < 16; ++m) {
+    if (m < M) {
+      const float sum = warp_reduce_sum(acc[m]);
+      if ((tid & 31) == 0) smem[tid / 32][m] = sum;
+    }
+  }
+  __syncthreads();
+  if (tid < M) {
+    const float sum = (smem[0][tid] + smem[1][tid]) + (smem[2][tid] + smem[3][tid]);
+    out_ptr[static_cast<int64_t>(tid) * N + n] = f32_to_bf16(sum);
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(32) static_sconv4_moe_epilogue_w16_cuda(
+    const __nv_bfloat16* moe_partial_ptr, const float* topk_weights_ptr,
+    const __nv_bfloat16* weight_ptr, float* state_ptr, float* window_ptr,
+    const float* residual_in_ptr, float* residual_out_ptr, __nv_bfloat16* x_bf16_out_ptr,
+    const int32_t* slot_ids_ptr, const int32_t* seq_starts_ptr,
+    int32_t B, int32_t C, int32_t window_stride, int32_t record_window,
+    int32_t apply_weights, int32_t epilogue_mode) {
+  if (threadIdx.x >= 16 || epilogue_mode < 1 || epilogue_mode > 3) return;
+  const int c = blockIdx.y * 16 + threadIdx.x;
+  if (apply_weights) {
+    static_fir_channel<true>(blockIdx.x, c, moe_partial_ptr, topk_weights_ptr,
+        weight_ptr, state_ptr, window_ptr, residual_in_ptr, residual_out_ptr, x_bf16_out_ptr,
+        slot_ids_ptr, seq_starts_ptr, B, C, window_stride, record_window, epilogue_mode);
+  } else {
+    static_fir_channel<true, false>(blockIdx.x, c, moe_partial_ptr, nullptr,
+        weight_ptr, state_ptr, window_ptr, residual_in_ptr, residual_out_ptr, x_bf16_out_ptr,
+        slot_ids_ptr, seq_starts_ptr, B, C, window_stride, record_window, epilogue_mode);
+  }
+}
+
+namespace {
+template<bool ApplyWeights>
+__device__ __forceinline__ float moe_rank_accumulate(float acc, float value, float weight) {
+  // The legacy reducer contracts each weighted rank into one FP32 FMA.
+  if constexpr (ApplyWeights) return __fmaf_rn(value, weight, acc);
+  return acc + value;
+}
+
+template<bool ApplyWeights>
+__device__ __forceinline__ void moe_reduce_vec8(
+    const __nv_bfloat16* partial, const float* weights, __nv_bfloat16* out,
+    int hidden, int64_t col, bool aligned16) {
+  if (aligned16) {
+    const auto* ranks = reinterpret_cast<const uint4*>(partial);
+    float lo[4] = {}, hi[4] = {};
+#pragma unroll
+    for (int rank = 0; rank < 8; ++rank) {
+      const float weight = ApplyWeights ? weights[rank] : 1.0f;
+      const uint4 packed = ranks[static_cast<int64_t>(rank) * (hidden / 8)];
+      const uint32_t pairs[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        lo[p] = moe_rank_accumulate<ApplyWeights>(lo[p], packed_bf16_lo(pairs[p]), weight);
+        hi[p] = moe_rank_accumulate<ApplyWeights>(hi[p], packed_bf16_hi(pairs[p]), weight);
+      }
+    }
+    store_bf16_vec8(out, uint4{
+        pack_bf16_pair(lo[0], hi[0]), pack_bf16_pair(lo[1], hi[1]),
+        pack_bf16_pair(lo[2], hi[2]), pack_bf16_pair(lo[3], hi[3])});
+  } else {
+#pragma unroll 1
+    for (int k = 0; k < 8 && col + k < hidden; ++k) {
+      float acc = 0.0f;
+#pragma unroll
+      for (int rank = 0; rank < 8; ++rank) {
+        const float weight = ApplyWeights ? weights[rank] : 1.0f;
+        const float value = bf16_to_f32(partial[static_cast<int64_t>(rank) * hidden + k]);
+        acc = moe_rank_accumulate<ApplyWeights>(acc, value, weight);
+      }
+      out[k] = f32_to_bf16(acc);
+    }
+  }
+}
+} // namespace
+
+extern "C" __global__ void __launch_bounds__(128) moe_reduce_top8_vec8_bf16_cuda(
+    const __nv_bfloat16* __restrict__ partial, const float* __restrict__ topk_weights,
+    __nv_bfloat16* __restrict__ out, int32_t tokens, int32_t hidden, int32_t apply_weights) {
+  const int tok = blockIdx.x;
+  const int64_t col = (static_cast<int64_t>(blockIdx.y) * 128 + threadIdx.x) * 8;
+  if (tok >= tokens || col >= hidden) return;
+
+  const int64_t row = static_cast<int64_t>(tok) * hidden;
+  const bool aligned16 = (hidden & 7) == 0 &&
+      ((reinterpret_cast<uintptr_t>(partial) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0u;
+  const __nv_bfloat16* src = partial + row * 8 + col;
+  __nv_bfloat16* dst = out + row + col;
+  if (apply_weights) {
+    moe_reduce_vec8<true>(src, topk_weights + static_cast<int64_t>(tok) * 8, dst, hidden, col, aligned16);
+  } else {
+    moe_reduce_vec8<false>(src, nullptr, dst, hidden, col, aligned16);
   }
 }

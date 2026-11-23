@@ -2,7 +2,7 @@
 
 Default behavior is a dry run (writes no files, requires no GPU/nvcc/torch).
 Pass --execute in an approved SM80 GPU window to compile both cubins, verify
-parity against NumPy references across all 49 kernels, and
+parity against NumPy references across all 52 kernels, and
 measure GPU latency per case.
 """
 
@@ -15,7 +15,9 @@ from functools import partial
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 from typing import Any
@@ -259,6 +261,20 @@ class Driver:
         if status != 0:
             raise RuntimeError(f"CUDA driver call {label} failed with status {status}")
 
+    def load_module(self, raw: bytes, name: str) -> ctypes.c_void_p:
+        mod = ctypes.c_void_p()
+        buf = ctypes.create_string_buffer(raw)
+        self._check(self.lib.cuModuleLoadData(ctypes.byref(mod), ctypes.cast(buf, ctypes.c_void_p)),
+                    f"cuModuleLoadData({name})")
+        self._modules.append(mod)
+        return mod
+
+    def get_function(self, mod: ctypes.c_void_p, name: str, warps: int, shared: int) -> LoadedKernel:
+        fn = ctypes.c_void_p()
+        self._check(self.lib.cuModuleGetFunction(ctypes.byref(fn), mod, name.encode("utf-8")),
+                    f"cuModuleGetFunction({name})")
+        return LoadedKernel(name, fn, (warps * 32, 1, 1), shared)
+
     def load_pack(self, pack_dir: Path) -> dict[str, LoadedKernel]:
         manifest = json.loads((pack_dir / "manifest.json").read_text(encoding="utf-8"))
         if manifest.get("format") != "sm80-cuda-kernels/v1":
@@ -301,25 +317,8 @@ class Driver:
         fns: dict[str, LoadedKernel] = {}
         for name, (cubin_name, warps, shared) in kernels.items():
             if cubin_name not in loaded_modules:
-                mod = ctypes.c_void_p()
-                buf = ctypes.create_string_buffer(cubins[cubin_name][0])
-                self._check(
-                    self.lib.cuModuleLoadData(ctypes.byref(mod), ctypes.cast(buf, ctypes.c_void_p)),
-                    f"cuModuleLoadData({cubin_name})",
-                )
-                loaded_modules[cubin_name] = mod
-                self._modules.append(mod)
-
-            fn = ctypes.c_void_p()
-            self._check(
-                self.lib.cuModuleGetFunction(
-                    ctypes.byref(fn),
-                    loaded_modules[cubin_name],
-                    name.encode("utf-8"),
-                ),
-                f"cuModuleGetFunction({name})",
-            )
-            fns[name] = LoadedKernel(name, fn, (warps * 32, 1, 1), shared)
+                loaded_modules[cubin_name] = self.load_module(cubins[cubin_name][0], cubin_name)
+            fns[name] = self.get_function(loaded_modules[cubin_name], name, warps, shared)
         return fns
 
     def launch(
@@ -409,7 +408,8 @@ class GpuParity:
     def launch(self, name: str, grid: tuple, *args: Any) -> None:
         packed = [
             ctypes.c_int32(a) if isinstance(a, int) else
-            ctypes.c_float(a) if isinstance(a, float) else ctypes.c_void_p(a.data_ptr())
+            ctypes.c_float(a) if isinstance(a, float) else
+            ctypes.c_void_p(None if a is None else a.data_ptr())
             for a in args
         ]
         stream = ctypes.c_void_p(self.torch.cuda.current_stream(self.device).cuda_stream)
@@ -1192,6 +1192,207 @@ def check_ik26_gather_taps(io: Any, case: dict) -> dict:
 IK26_CHECKS = ((MARKOV_IK26, check_ik26_markov_head), (TAPS_IK26, check_ik26_gather_taps))
 
 
+ROUTER_IK30 = {
+    "group": "ik30_router_gemm", "kernels": ["router_gemm_bf16_cuda"],
+    "cases": [dict(m=m, n=128, k=2304) for m in (1, 4, 8, 16)] + [
+        dict(m=4, n=7, k=257), dict(m=8, n=5, k=272, x_pad=1),
+        dict(m=16, n=5, k=256, w_pad=1), dict(m=1, n=5, k=256, out_pad=1),
+        dict(m=1, n=3, k=1),
+    ],
+}
+REDUCE_IK30 = {
+    "group": "ik30_moe_reduce", "kernels": ["moe_reduce_top8_vec8_bf16_cuda"],
+    "cases": [dict(tokens=t, hidden=h, src_pad=src, out_pad=out) for t, h, src, out in (
+        (4, 2304, 0, 0), (512, 2304, 0, 0), (3, 256, 0, 0), (3, 257, 0, 0),
+        (3, 2304, 1, 0), (3, 256, 0, 1), (3, 257, 1, 1), (1, 1, 0, 0),
+    )],
+}
+FIR_IK30 = {
+    "group": "ik30_moe_fir", "kernels": ["static_sconv4_moe_epilogue_w16_cuda"],
+    "cases": [dict(b=b, length=length, c=2304 if length in (1, 4, 8) else 19)
+              for b in range(1, 5) for length in range(1, 9)],
+}
+
+
+def _router_tree(x: np.ndarray, w: np.ndarray, width: int) -> np.ndarray:
+    m, k = x.shape
+    n = w.shape[0]
+    lanes = np.zeros((m, n, 128), np.float32)
+    for tile in range(0, k, 128 * width):
+        for within_chunk in range(width):
+            cols = slice(tile + within_chunk, tile + 128 * width, width)
+            prod = x[:, None, cols] * w[None, :, cols]
+            acc = lanes[..., :prod.shape[-1]]
+            acc[:] = prod + acc  # Round the FP64 expression once to model FP32 FMA.
+    warps = lanes.reshape(m, n, 4, 32)
+    for offset in (16, 8, 4, 2, 1):
+        warps = warps[..., :offset] + warps[..., offset:]
+    w0, w1, w2, w3 = (warps[..., i, 0] for i in range(4))
+    return (w0 + w1) + (w2 + w3)
+
+
+def check_ik30_router(io: Any, case: dict) -> None:
+    m, n, k = (case[key] for key in ("m", "n", "k"))
+    pads = [case.get(key, 0) for key in ("x_pad", "w_pad", "out_pad")]
+    width = 8 if k % 8 == 0 and not any(pads) else 1
+    rng = np.random.default_rng(3000)
+    x = rng.standard_normal((m, k), dtype=np.float32)
+    w = rng.standard_normal((n, k), dtype=np.float32)
+    if k > 96 * width:
+        x[0] = 1
+        w[:2] = 0
+        w[0, np.array([0, 16, 8]) * width] = [2**24, -2**24, 1]
+        w[1, np.array([0, 32, 64, 96]) * width] = [2**24, -2**24, 1, 0]
+    x_bits, w_bits = _bf16_bits(x), _bf16_bits(w)
+    x = ref.bf16_to_float32(x_bits).astype(np.float64)
+    w = ref.bf16_to_float32(w_bits).astype(np.float64)
+    tree = _router_tree(x, w, width)
+    if k > 96 * width:
+        np.testing.assert_array_equal(tree[0, :2], 1.0)
+    eps = 2**-24
+    depth = width * cdiv(k, 128 * width) + 7
+    gamma = depth * eps / (1 - depth * eps)
+    dot = x @ w.T
+    bound = gamma * (np.abs(x) @ np.abs(w).T)
+    assert np.all(np.abs(tree - dot) <= bound)
+
+    out = np.full(m * n + 7, 0xbeef, np.uint16)
+    x_d, w_d, out_d = (_upload_offset(io, bits, pad)
+                       for bits, pad in zip((x_bits, w_bits, out), pads))
+    for tensor, pad in zip((x_d, w_d, out_d), pads):
+        assert io.address(tensor) % 16 == 2 * pad
+    io.launch("router_gemm_bf16_cuda", (n + 1, 1, 1), x_d, w_d, out_d, m, n, k)
+    actual = io.download(out_d)
+    actual_bits = actual[:m * n].reshape(m, n)
+    np.testing.assert_array_equal(actual_bits, _bf16_bits(tree))
+    np.testing.assert_array_equal(actual[m * n:], out[m * n:])
+    rounded = ref.bf16_to_float32(actual_bits)
+    assert np.all(np.abs(rounded - dot) <= bound + 0.5 * bf16_ulp(tree))
+
+
+def _ik30_moe_fixture(tokens: int, hidden: int) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(3001)
+    values = rng.standard_normal((tokens, 8, hidden), dtype=np.float32)
+    weights = rng.standard_normal((tokens, 8), dtype=np.float32)
+    # A two-rank cancellation exposes a multiply rounded before the sum.
+    values[0, :, 0] = [1, 1 + 2**-7, 0, 0, 0, 0, 0, 0]
+    weights[0, :2] = [-np.float32((1 + 2**-7) * (1 + 2**-23)), 1 + 2**-23]
+    if hidden > 1:
+        values[0, :, -1] = [2**24, 1, -2**24, 2, 0, 0, 0, 0]
+    return _bf16_bits(values), weights
+
+
+def _ik30_moe_oracle(values: np.ndarray, weights: np.ndarray | None) -> np.ndarray:
+    partials = ref.bf16_to_float32(values)
+    acc = np.zeros_like(partials[:, 0])
+    for rank in range(8):
+        v = partials[:, rank]
+        if weights is None:
+            acc += v
+        else:
+            acc[:] = v.astype(np.float64) * weights[:, rank, None] + acc
+    return _bf16_bits(acc)
+
+
+def _ik30_reduced(io: Any, values: np.ndarray, weights: np.ndarray | None, compare_legacy: bool) -> Any:
+    expected = _ik30_moe_oracle(values, weights)
+    if not compare_legacy:
+        return io.upload(expected)
+    tokens, hidden = expected.shape
+    out = io.upload(np.full(expected.shape, 0xbeef, np.uint16))
+    io.launch("moe_reduce_top8_bf16_cuda", (tokens, cdiv(hidden, 256), 1), io.upload(values),
+              None if weights is None else io.upload(weights), out, tokens, hidden, int(weights is not None))
+    np.testing.assert_array_equal(io.download(out), expected)
+    return out
+
+
+def check_ik30_reduce(io: Any, case: dict, *, compare_legacy: bool = False) -> None:
+    tokens, hidden, src_pad, out_pad = (case[key] for key in ("tokens", "hidden", "src_pad", "out_pad"))
+    values, weights = _ik30_moe_fixture(tokens, hidden)
+    src = _upload_offset(io, values, src_pad)
+    assert io.address(src) % 16 == src_pad * 2
+    initial = np.full(tokens * hidden + 7, 0xbeef, np.uint16)
+    for apply in (0, 1):
+        w = weights if apply else None
+        reduced = _ik30_reduced(io, values, w, compare_legacy)
+        dst = _upload_offset(io, initial, out_pad)
+        assert io.address(dst) % 16 == out_pad * 2
+        io.launch("moe_reduce_top8_vec8_bf16_cuda", (tokens + 1, cdiv(hidden, 1024), 1), src,
+                  None if w is None else io.upload(w), dst, tokens, hidden, apply)
+        actual = io.download(dst)
+        np.testing.assert_array_equal(actual[:tokens * hidden], io.download(reduced).ravel())
+        np.testing.assert_array_equal(actual[tokens * hidden:], initial[tokens * hidden:])
+        if apply:
+            assert actual[0] == _bf16_bits(np.array(2**-30, np.float32))
+        elif hidden > 1:
+            assert actual[hidden - 1] == _bf16_bits(np.array(2, np.float32))
+
+
+def check_ik30_fir(io: Any, case: dict, *, compare_legacy: bool = False) -> None:
+    b, length, c = (case[key] for key in ("b", "length", "c"))
+    lens = [max(1, length - i) for i in range(b)]
+    slots = (2 * np.arange(b, dtype=np.int32))[::-1].copy()
+    tokens, stride = sum(lens), 3 + length - (length % 2)
+    rng = np.random.default_rng(3002)
+    values, topk = _ik30_moe_fixture(tokens, c)
+    partials = io.upload(values)
+    weights = io.upload(_bf16_bits(rng.standard_normal((c, 4), dtype=np.float32)))
+    residual = io.upload(rng.standard_normal((tokens, c), dtype=np.float32))
+    state = rng.standard_normal((2 * b, 3, c), dtype=np.float32)
+    window = np.full((2 * b, stride, c), -999, np.float32)
+    res_out = np.full((tokens, c), -999, np.float32)
+    xb_out = np.full((tokens, c), 0xbeef, np.uint16)
+    meta = (io.upload(slots), io.upload(np.array([0, *np.cumsum(lens)], np.int32)), b, c, stride)
+
+    for apply in (0, 1):
+        w = topk if apply else None
+        reduced = _ik30_reduced(io, values, w, compare_legacy)
+        w_d = None if w is None else io.upload(w)
+        for record in (0, 1):
+            for mode in (1, 2, 3):
+                initial = (state, window, res_out, xb_out)
+                expected = tuple(io.upload(a) for a in initial)
+                actual = tuple(io.upload(a) for a in initial)
+                res = residual if mode != 1 else None
+                io.launch("static_sconv4_epilogue_cuda", (b, cdiv(c, 256), 1), reduced, weights,
+                          *expected[:2], res, *expected[2:], *meta, record, mode)
+                io.launch("static_sconv4_moe_epilogue_w16_cuda", (b, cdiv(c, 16), 1), partials,
+                          w_d, weights, *actual[:2], res, *actual[2:], *meta, record, apply, mode)
+                for got, want in zip(actual, expected):
+                    got, want = io.download(got), io.download(want)
+                    storage = np.uint32 if got.dtype == np.float32 else np.uint16
+                    np.testing.assert_array_equal(got.view(storage), want.view(storage),
+                                                  err_msg=f"{case=} {apply=} {record=} {mode=}")
+
+
+def check_ik30_invalid(io: Any) -> None:
+    out = io.upload(np.full(8, 0xbeef, np.uint16))
+    for m, n, k in ((0, 1, 1), (17, 1, 1), (1, 0, 1), (1, 1, 0)):
+        io.launch("router_gemm_bf16_cuda", (1, 1, 1), None, None, out, m, n, k)
+    for tokens, hidden in ((0, 8), (1, 0), (1, -1)):
+        io.launch("moe_reduce_top8_vec8_bf16_cuda", (1, 1, 1), None, None, out, tokens, hidden, 1)
+    for mode in (0, 4):
+        io.launch("static_sconv4_moe_epilogue_w16_cuda", (1, 1, 1), *([None] * 7), out,
+                  None, None, 1, 8, 4, 1, 1, mode)
+    np.testing.assert_array_equal(io.download(out), 0xbeef)
+
+
+IK30_CHECKS = ((ROUTER_IK30, check_ik30_router), (REDUCE_IK30, check_ik30_reduce), (FIR_IK30, check_ik30_fir))
+DEFAULT_CASES.extend(group for group, _ in IK30_CHECKS)
+
+
+def _load_ik30_moe_reference(driver: Driver, build_dir: Path) -> LoadedKernel:
+    from tools import inkling_moe_cuda
+
+    nvcc = os.environ.get("NVCC") or shutil.which("nvcc")
+    if nvcc is None:
+        raise RuntimeError("nvcc is required to compile the legacy MoE reducer")
+    cubin = build_dir / "ik30_reference_inkling_moe.cubin"
+    inkling_moe_cuda.compile_cubin(nvcc, inkling_moe_cuda.SOURCE_DIR / "inkling_moe.cu", cubin)
+    mod = driver.load_module(cubin.read_bytes(), cubin.name)
+    return driver.get_function(mod, "moe_reduce_top8_bf16_cuda", 4, 0)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", action="store_true")
@@ -1927,6 +2128,18 @@ def run_gpu(args: argparse.Namespace) -> dict[str, Any]:
                     rec = {"kernel": name, **case, "parity": "passed", "cuda_graph_us": round(us, 2)}
                     results.append(rec)
                     print(json.dumps(rec))
+        legacy_moe = _load_ik30_moe_reference(driver, build_dir)
+        fns[legacy_moe.name] = legacy_moe
+        check_ik30_invalid(io)
+        for group, check in IK30_CHECKS:
+            for case in group["cases"]:
+                if group is ROUTER_IK30:
+                    check(io, case)
+                else:
+                    check(io, case, compare_legacy=True)
+                rec = {"group": group["group"], **case, "parity": "passed"}
+                results.append(rec)
+                print(json.dumps(rec))
         return {"device": args.device, "results": results}
     finally:
         if tmp_ctx is not None:
