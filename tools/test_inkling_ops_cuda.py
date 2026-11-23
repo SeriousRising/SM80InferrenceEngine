@@ -962,15 +962,25 @@ def _check_markov_fp64(latent: np.ndarray, fold: np.ndarray, dot: np.ndarray,
     """Check the conditioned dot tolerance and require the FP64 winner at a clear margin."""
     active = dot.shape[1]
     fp64 = _markov_dot(latent, fold, active)
+    # The first BF16 product in each lane has at most 16 significant bits and
+    # is exact in FP32 for these inputs. The longest path has 7 more lane FMAs,
+    # 5 XOR adds, and 1 bias FMA. Higham's gamma_d bounds each product's relative
+    # perturbation along that path. The L1 sum includes the col-256 bias product.
     l1_abs_products = _markov_dot(latent, fold, active, absolute=True)
-    tol = np.maximum(bf16_ulp(fp64), 8 * 2.0**-24 * l1_abs_products)
-    for values in (dot, ref.bf16_round(dot)):
-        np.testing.assert_array_equal(np.abs(values - fp64) <= tol, True,
-                                      err_msg="pre-softcap dot exceeds the conditioned tolerance")
+    depth_times_u = 13 * 2.0**-24
+    dot_err = (depth_times_u / (1.0 - depth_times_u)) * l1_abs_products
+    np.testing.assert_array_equal(np.abs(dot - fp64) <= dot_err, True,
+                                  err_msg="FP32 dot exceeds the conditioned tolerance")
+
+    # Only the FP32 endpoint is rounded to BF16. Use the largest possible ULP
+    # at that endpoint, with bf16_ulp already flooring the subnormal spacing.
+    rounded_err = dot_err + 0.5 * bf16_ulp(np.abs(fp64) + dot_err)
+    np.testing.assert_array_equal(np.abs(ref.bf16_round(dot) - fp64) <= rounded_err, True,
+                                  err_msg="BF16 dot exceeds the conditioned tolerance")
     if active > 1:
         runner_up, winner = np.partition(fp64, -2, axis=1)[:, -2:].T
-        # Use the largest per-logit tolerance so the margin covers every competitor.
-        clear = winner - runner_up > 2 * tol.max(axis=1)
+        # The zero-base argmax uses BF16 dots. Cover both logits in every comparison.
+        clear = winner - runner_up > 2 * rounded_err.max(axis=1)
         np.testing.assert_array_equal(out_argmax[clear], np.argmax(fp64, axis=1)[clear])
 
 
@@ -1028,8 +1038,13 @@ def _check_markov_fixture(io: Any, case: dict, latent: np.ndarray, fold: np.ndar
     return split, dot, io.download(out)
 
 
-def check_ik26_markov_head(io: Any, case: dict) -> dict:
-    """Check the FP32 warp tree and BF16 epilogue, with a conditioned FP64 dot check."""
+def check_ik26_markov_head(
+    io: Any, case: dict, *, fp64_fixture: tuple[np.ndarray, np.ndarray] | None = None,
+) -> dict:
+    """Check the FP32 warp tree and BF16 epilogue against the NumPy references.
+
+    The optional fp64_fixture supplies BF16 latent and fold bits for the zero-base check.
+    """
     b, active, stride, rank_aug = (case[k] for k in ("b", "v_active", "v_stride", "rank_aug"))
     rank = MARKOV_RANK
     rng = np.random.default_rng(2601)
@@ -1060,11 +1075,13 @@ def check_ik26_markov_head(io: Any, case: dict) -> dict:
     split, _, _ = _check_markov_fixture(io, case, latent_bits, fold_bits, base_bits)
 
     # Zero base and cap expose the rounded dot in the split keys.
-    latent = np.zeros((b, rank_aug), np.float32)
-    latent[:, :rank] = np.tanh(rng.standard_normal((b, rank)))
-    latent[:, rank] = 1
-    fold[:active, :rank + 1] = rng.standard_normal((active, rank + 1), dtype=np.float32) / 4
-    latent_bits, fold_bits = _bf16_bits(latent), _fold_bits(fold)
+    if fp64_fixture is None:
+        latent = np.zeros((b, rank_aug), np.float32)
+        latent[:, :rank] = np.tanh(rng.standard_normal((b, rank)))
+        latent[:, rank] = 1
+        fold[:active, :rank + 1] = rng.standard_normal((active, rank + 1), dtype=np.float32) / 4
+        fp64_fixture = _bf16_bits(latent), _fold_bits(fold)
+    latent_bits, fold_bits = fp64_fixture
     _, dot, out = _check_markov_fixture(io, dict(case, cap=0.0), latent_bits, fold_bits,
                                         np.zeros_like(base_bits))
     _check_markov_fp64(latent_bits, fold_bits, dot, out)

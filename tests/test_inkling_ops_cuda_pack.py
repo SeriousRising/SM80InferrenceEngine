@@ -1150,6 +1150,33 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
     def test_ik26_markov_head_signed_cancellation(self) -> None:
         test_inkling_ops_cuda.check_ik26_markov_cancellation(HostParity(self._lib))
 
+    def test_ik26_markov_head_late_xor_cancellation(self) -> None:
+        u = 2.0**-24
+        active, rank_aug = 9, test_inkling_ops_cuda.MARKOV_RANK + 1
+        case = dict(b=1, v_active=active, v_stride=active, splits=active, rank_aug=rank_aug, cap=0.0)
+        latent = test_inkling_ops_cuda._bf16_bits(np.ones((1, rank_aug), np.float32))
+        fold = np.zeros((active, rank_aug), np.float32)
+        # Lanes 0 and 1 each lose seven half-ULPs in the FMAs and four more
+        # in the XOR adds before their opposite partials cancel at offset 1.
+        fold[0, :16] = u
+        fold[0, [0, 8]] = [1 + 2.0**-7, -(1 + 2.0**-7)]
+        for offset in (16, 8, 4, 2):
+            fold[0, [8 * offset, 8 * (offset + 1)]] = u
+        fold[1, -1] = 1
+        fold_bits = test_inkling_ops_cuda._bf16_bits(fold)
+
+        dot = test_inkling_ops_cuda._markov_dot_warp_f32(latent, fold_bits, active)
+        fp64 = test_inkling_ops_cuda._markov_dot(latent, fold_bits, active)
+        self.assertEqual(dot[0, 0].view(np.uint32), 0)
+        self.assertEqual(fp64[0, 0] - dot[0, 0], 22 * u)
+        # One logit per split checks each BF16 dot's key bit-for-bit against the warp oracle.
+        self.assertCountEqual(
+            test_inkling_ops_cuda.check_ik26_markov_head(
+                HostParity(self._lib), case, fp64_fixture=(latent, fold_bits),
+            ),
+            test_inkling_ops_cuda.MARKOV_IK26["kernels"],
+        )
+
     def test_ik26_gather_taps_parity(self) -> None:
         io = HostParity(self._lib)
         for case in test_inkling_ops_cuda.TAPS_IK26["cases"]:
