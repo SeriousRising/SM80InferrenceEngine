@@ -2,7 +2,7 @@
 
 Default behavior is a dry run (writes no files, requires no GPU/nvcc/torch).
 Pass --execute in an approved SM80 GPU window to compile both cubins, verify
-parity against NumPy references and legacy paths across the 65-entry pack, and
+parity against NumPy references and legacy paths across the 69-entry pack, and
 measure GPU latency per case.
 Pass --host-ik43 to run the IK43 fixtures against the C++17 UBSan CUDA shim.
 """
@@ -1929,6 +1929,105 @@ def run_ik43_host() -> None:
         print(json.dumps({"group": FIR_IK43["group"], "large_offsets_ubsan": "passed"}))
 
 
+ATTENTION_IK47 = {
+    "group": "ik47_attention",
+    "kernels": ["attn_residual_fast_vec4_cuda", "attn_residual_rmsnorm_vec4_cuda"],
+    "cases": [
+        dict(m=m, h=h, nb=nb, nq=nq, normalize=normalize, pad=pad)
+        for m, h, pad in ((2, 2304, 0), (2, 2308, 1))
+        for nb in range(8) for nq in range(1, 5) for normalize in (0, 1)
+    ] + [
+        dict(m=2, h=2304, nb=7, nq=4, normalize=1, pad=0, bf16_pad=1),
+        dict(m=2, h=2304, nb=7, nq=3, normalize=0, pad=1),
+        dict(m=2, h=2304, nb=15, nq=4, normalize=1, pad=0),
+        dict(m=1024, h=2304, nb=7, nq=3, normalize=1, pad=0),
+    ],
+}
+
+FIR_IK47 = {
+    "group": "ik47_moe_fir",
+    "kernels": ["static_sconv4_moe_epilogue_par8_cuda", "sconv4_advance_state_moe_vec8_cuda"],
+    "cases": [
+        dict(lens=[0, 1, 2, 3, 4, 9, 64, 2], c=2304, pad=0),
+        dict(lens=[0, 1, 2, 3, 4, 9, 64, 2], c=19, pad=1),
+        dict(lens=[3, 0, 7, 1, 3, 4], c=72, pad=0, inactive=[2]),
+        dict(lens=[9, 0, 1], c=64, pad=1, start=2),
+    ],
+}
+
+
+def check_ik47_attention(io: Any, case: dict) -> None:
+    """Compare both new entries with the v3 reduction and output trees bit for bit."""
+    m, h, nb, nq, normalize, pad = (case[k] for k in ("m", "h", "nb", "nq", "normalize", "pad"))
+    bf16_pad = case.get("bf16_pad", pad)
+    rng = np.random.default_rng(4701)
+
+    def upload(a: np.ndarray, offset: int) -> Any:
+        return io.upload(np.pad(a.ravel(), (offset, 0)))[offset:]
+
+    states = rng.standard_normal((nb + 1, m, h), dtype=np.float32)
+    queries = rng.standard_normal((nq, h), dtype=np.float32)
+    gamma = _bf16_bits(rng.uniform(.2, 2, (nq, h)).astype(np.float32))
+    inputs = (upload(states[:nb], pad) if nb else None, upload(states[-1], pad), upload(queries, pad))
+    args = (m, h, nb, nq, normalize)
+    grid = (m, 1, 1)
+    for fused, (name, legacy) in enumerate(zip(ATTENTION_IK47["kernels"], ATTENTION_IK34["kernels"])):
+        sentinel = np.full(nq * m * h + 8, 0x7fc0 if fused else np.nan, np.uint16 if fused else np.float32)
+        dtype = np.uint16 if fused else np.uint32
+        offset = bf16_pad if fused else pad
+        got, want = (upload(sentinel, offset) for _ in range(2))
+        buffers = (*inputs, upload(gamma, bf16_pad)) if fused else inputs
+        tail = (*args, EPS) if fused else args
+        io.launch(legacy, grid, *buffers, want, *tail)
+        io.launch(name, grid, *buffers, got, *tail)
+        np.testing.assert_array_equal(io.download(got).view(dtype), io.download(want).view(dtype),
+                                      err_msg=f"{name}, {case}")
+
+
+def check_ik47_fir(io: Any, case: dict) -> None:
+    lens, c, pad = (case[k] for k in ("lens", "c", "pad"))
+    starts = np.cumsum([case.get("start", 0), *lens], dtype=np.int32)
+    b, m = len(lens), int(starts[-1])
+    rng = np.random.default_rng(4702)
+    slots = np.arange(b - 1, -1, -1, dtype=np.int32)
+    slots[case.get("inactive", [])] = -1
+    partials, topk = _ik30_moe_fixture(m, c)
+    src = _upload_offset(io, partials, pad)
+    weights = io.upload(_bf16_bits(rng.standard_normal((c, 4), dtype=np.float32)))
+    residual = io.upload(rng.standard_normal((m, c), dtype=np.float32))
+    state = rng.standard_normal((b, 3, c), dtype=np.float32)
+    meta = (io.upload(slots), io.upload(starts), b, c)
+    init = (np.full(m * c + 8, -999, np.float32), np.full(m * c + 8, 0xbeef, np.uint16))
+    fused, advance = FIR_IK47["kernels"]
+    tile_grid = (cdiv(m, 8), cdiv(c, 64), 1)
+    seq_grid = (b, cdiv(c, 64), 1)
+
+    for apply in (0, 1):
+        routing = io.upload(topk) if apply else None
+        reduced = io.upload(np.full((m, c), 0xbeef, np.uint16))
+        io.launch("moe_reduce_top8_vec8_bf16_cuda", (m, cdiv(c, 1024), 1), src, routing, reduced, m, c, apply)
+        want_state, got_state = io.upload(state), io.upload(state)
+        for mode in (1, 2, 3):
+            want = tuple(io.upload(a) for a in init)
+            got = tuple(io.upload(a) for a in init)
+            res = residual if mode >= 2 else None
+            io.launch("static_sconv4_epilogue_par_vec4_cuda", (m, cdiv(c, 1024), 1),
+                      reduced, weights, want_state, res, *want, *meta, mode)
+            io.launch(fused, tile_grid, src, routing, weights, got_state, res, *got, *meta, apply, mode)
+            for a, e, dtype in zip(got, want, (np.uint32, np.uint16)):
+                np.testing.assert_array_equal(io.download(a).view(dtype), io.download(e).view(dtype),
+                                              err_msg=f"{fused}, {case}, apply={apply}, mode={mode}")
+            np.testing.assert_array_equal(io.download(got_state).view(np.uint32), state.view(np.uint32))
+        io.launch("sconv4_advance_state_cuda", (b, cdiv(c, 256), 1), reduced, want_state, *meta)
+        io.launch(advance, seq_grid, src, routing, got_state, *meta, apply)
+        np.testing.assert_array_equal(io.download(got_state).view(np.uint32), io.download(want_state).view(np.uint32),
+                                      err_msg=f"{advance}, {case}, apply={apply}")
+
+
+IK47_CHECKS = ((ATTENTION_IK47, check_ik47_attention), (FIR_IK47, check_ik47_fir))
+DEFAULT_CASES.extend(group for group, _ in IK47_CHECKS)
+
+
 def _load_ik30_moe_reference(driver: Driver, build_dir: Path) -> LoadedKernel:
     from tools import inkling_moe_cuda
 
@@ -2715,6 +2814,12 @@ def run_gpu(args: argparse.Namespace) -> dict[str, Any]:
         rec = {"group": FIR_IK43["group"], "case": "cancellation", "parity": "passed"}
         results.append(rec)
         print(json.dumps(rec))
+        for group, check in IK47_CHECKS:
+            for case in group["cases"]:
+                check(io, case)
+                rec = {"group": group["group"], **case, "parity": "passed"}
+                results.append(rec)
+                print(json.dumps(rec))
         return {"device": args.device, "results": results}
     finally:
         if tmp_ctx is not None:
