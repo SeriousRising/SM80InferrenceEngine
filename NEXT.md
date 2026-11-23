@@ -1,5 +1,11 @@
 # Next steps
 
+## November 22 Inkling-2-Mini Wave 7 kernel implementation
+
+| Unit | Scope & Verified Evidence | State | Subagent model, effort and review rounds |
+|---|---|---|---|
+| **IK30** | Added Split-K-free BF16 router GEMM, 16-channel fused MoE sconv, and 128-bit MoE reduction. SM80 compilation found zero stack or spills across 52 entries and byte-identical `.text` across the original 49. Host tests cover the router reduction tree and bit-exact MoE output, state, and window behavior. | Local implementation verified. Rust pack registration and SM80 execution pending. | Codex GPT-6.2 Sol high implementation, 0 independent review rounds at handoff |
+
 ## November 22 Inkling-2-Mini Wave-6 (`IK25`–`IK28`) SM80 `m32` Chunk-512 Prefill & Concurrent Serve-Graph Hill-Climb Complete (`main` `e17a8d0`; Colab A100 Qualified, VM131 `:18420` Untouched)
 
 Experiment workspace: `.local/hillclimb-inkling2/` (`THEORY.md`, `scripts/run_wave6_a100_qualify.py` defaulting to dry-run, `results/wave6-a100/wave6-qualify/ledger-wave6-a100.jsonl` across 64 runs: 28 single-lever screening + 2 `nsys` + 27 interleaved `sm80-generate` + 7 interleaved `sm80-serve` trials, plus `nsys` kernel summaries and `roofline_wave6_vs_baseline.json`). Committed Colab A100 (`40 GiB` HBM2 `1,555 GB/s`, `108` SMs, `400 W`, `dp=1`) receipt: [`baselines/2026-11-22-inkling2-wave6-a100.json`](baselines/2026-11-22-inkling2-wave6-a100.json) (recorded separately from VM131 `2×` CMP 170HX `74`-SM `175 W` `DP=2` receipt [`baselines/2026-11-22-inkling2-wave2-wave3-vm131.json`](baselines/2026-11-22-inkling2-wave2-wave3-vm131.json) per [`docs/colab-a100-dev.md`](docs/colab-a100-dev.md)). Zero Colab sessions are active (`Active assignments: 0`, `0.00/hr`), and VM131 production `:18420` (`sm80-serve-all21`, `pid 3738679`) remained untouched.

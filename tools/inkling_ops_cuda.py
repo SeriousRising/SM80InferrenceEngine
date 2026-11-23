@@ -760,6 +760,27 @@ KERNEL_CONFIGS: list[
          ("src_limit", "i32"), ("dst_limit", "i32"), ("use_dst_rows", "i32")],
         NUM_WARPS, 0, "(M, cdiv(N, 2048), 1)", {},
     ),
+    (
+        "router_gemm_bf16_cuda", OPS_CUBIN_NAME,
+        [("x_ptr", "*bf16"), ("w_ptr", "*bf16"), ("out_ptr", "*bf16"),
+         ("M", "i32"), ("N", "i32"), ("K", "i32")],
+        4, 0, "(N, 1, 1)", {"MAX_M": 16},
+    ),
+    (
+        "static_sconv4_moe_epilogue_w16_cuda", OPS_CUBIN_NAME,
+        [("moe_partial_ptr", "*bf16"), ("topk_weights_ptr", "*fp32"), ("weight_ptr", "*bf16"),
+         ("state_ptr", "*fp32"), ("window_ptr", "*fp32"), ("residual_in_ptr", "*fp32"),
+         ("residual_out_ptr", "*fp32"), ("x_bf16_out_ptr", "*bf16"), ("slot_ids_ptr", "*i32"),
+         ("seq_starts_ptr", "*i32"), ("B", "i32"), ("C", "i32"), ("window_stride", "i32"),
+         ("record_window", "i32"), ("apply_weights", "i32"), ("epilogue_mode", "i32")],
+        1, 0, "(B, cdiv(N, 16), 1)", {"SCONV_K": SCONV_K},
+    ),
+    (
+        "moe_reduce_top8_vec8_bf16_cuda", OPS_CUBIN_NAME,
+        [("partial", "*bf16"), ("topk_weights", "*fp32"), ("out", "*bf16"),
+         ("tokens", "i32"), ("hidden", "i32"), ("apply_weights", "i32")],
+        4, 0, "(M, cdiv(N, 1024), 1)", {},
+    ),
 ]
 
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
