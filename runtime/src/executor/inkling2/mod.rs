@@ -16,6 +16,7 @@
 //! - Final `AttentionResidual` + `norm` + FP32-output `unembed` GEMM +
 //!   `lm_topk_softcap_f32_{split,merge}_cuda`, plus DSpark taps `[5, 23, 41, 48]`.
 
+mod autotune;
 pub(super) mod kernels;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -41,12 +42,13 @@ use crate::host_tensors::{
 use super::{DEVICE_RESERVE_BYTES, DeviceFootprint, ExecutorError};
 
 use kernels::{
-    ATTN_RESIDUAL_NORM_V3, ATTN_RESIDUAL_V3, FUSED_ROUTER_M8, FUSED_ROUTER_M16,
-    FUSED_ROUTER_MAX_TOKENS, GLOBAL_BM20_WEIGHTED, GLOBAL_BM80, Inkling2Kernels, MOE_REDUCE_VEC8,
+    ATTN_RESIDUAL_NORM_V3, ATTN_RESIDUAL_V3, BATCHED_DUAL_RMSNORM_VEC4, DUAL_RMSNORM_VEC4,
+    FAST_ATTN_MERGE, FUSED_ROUTER_M8, FUSED_ROUTER_M16, FUSED_ROUTER_MAX_TOKENS,
+    GLOBAL_BM20_WEIGHTED, GLOBAL_BM80, Inkling2Kernels, MGATE_RMSNORM_VEC4, MOE_REDUCE_VEC8,
     MOE_SCONV_ADVANCE, MOE_SCONV_TILE_TOKENS, MOE_SCONV_TILED, MOE_SCONV_VEC8, MOE_SCONV_W16,
     REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES, ROUTER_GEMM, SWA_BM5_SPLIT,
-    SWA_BM20_SPLIT, SWA_SPLIT, global_bm20_multiwave_splits, moe_align_kernel,
-    swa_bm20_multiwave_splits,
+    SWA_BM20_SPLIT, SWA_BM20_TC, SWA_BM20_TC_SPLIT, SWA_SPLIT, global_bm20_multiwave_splits,
+    moe_align_kernel, swa_bm20_multiwave_splits,
 };
 pub use kernels::{
     Inkling2KernelDirs, global_attn_splits, swa_attn_splits, swa_bm20_attn_splits,
@@ -221,15 +223,19 @@ fn marlin_c_tmp_elements(sms: i32, max_step_tokens: usize, max_block: u32) -> us
     (2 * HIDDEN_SIZE * max_padded).min(lock_slots * 16 * 256)
 }
 
-fn logits_f32_elements(options: &Inkling2ExecutorOptions, max_verify_len: usize) -> usize {
+fn max_logit_rows(options: &Inkling2ExecutorOptions, max_verify_len: usize) -> usize {
     let m = options.max_step_tokens;
     if options.prefill_last_row_logits && m > 256 {
-        let max_logit_rows = options.max_slots.saturating_mul(max_verify_len).min(m);
-        // The batched MessageGate reuses this buffer for three [M, 2H] results.
-        (max_logit_rows * VOCAB_SIZE).max(6 * m * HIDDEN_SIZE)
+        options.max_slots.saturating_mul(max_verify_len).min(m)
     } else {
-        m * VOCAB_SIZE
+        m
     }
+}
+
+fn logits_f32_elements(options: &Inkling2ExecutorOptions, max_verify_len: usize) -> usize {
+    // The batched MessageGate also uses this buffer for three [M, 2H] results.
+    (max_logit_rows(options, max_verify_len) * VOCAB_SIZE)
+        .max(6 * options.max_step_tokens * HIDDEN_SIZE)
 }
 
 // ---------------------------------------------------------------------------
@@ -257,6 +263,10 @@ pub struct Inkling2ExecutorOptions {
     pub prefill_bm20_attn: bool,
     pub bm20_multiwave_attn: bool,
     pub bm20_weighted_attn: bool,
+    pub swa_bm20_tc: bool,
+    pub fast_attn_merge: bool,
+    pub mgate_vec4: bool,
+    pub autotune_cublaslt: bool,
     pub prefill_bm80_attn: bool,
     pub verify_bm5_attn: bool,
     pub marlin_e128_select: bool,
@@ -311,6 +321,10 @@ impl Default for Inkling2ExecutorOptions {
             prefill_bm20_attn: false,
             bm20_multiwave_attn: false,
             bm20_weighted_attn: false,
+            swa_bm20_tc: false,
+            fast_attn_merge: false,
+            mgate_vec4: false,
+            autotune_cublaslt: false,
             prefill_bm80_attn: false,
             verify_bm5_attn: false,
             marlin_e128_select: false,
@@ -401,6 +415,16 @@ impl Inkling2ExecutorOptions {
                 self.bm20_weighted_attn,
                 self.prefill_bm20_attn,
                 "--inkling-bm20-weighted requires --inkling-prefill-bm20",
+            ),
+            (
+                self.swa_bm20_tc,
+                self.prefill_bm20_attn,
+                "--inkling-swa-bm20-tc requires --inkling-prefill-bm20",
+            ),
+            (
+                self.mgate_vec4,
+                self.fast_ops,
+                "--inkling-mgate-vec4 requires --inkling-fast-ops",
             ),
         ] {
             if requested && !requirement_met {
@@ -1362,6 +1386,32 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 "static_sconv4_moe_epilogue_w16_cuda and moe_reduce_top8_vec8_bf16_cuda",
             ),
             (
+                options.swa_bm20_tc,
+                [SWA_BM20_TC, SWA_BM20_TC_SPLIT]
+                    .into_iter()
+                    .all(|name| kernels.supports_swa_slot_stride(name)),
+                "--inkling-swa-bm20-tc",
+                "both Tensor Core SWA BM20 kernels with ring stride support (rebuild inkling_attn_cuda)",
+            ),
+            (
+                options.fast_attn_merge,
+                kernels.has_function(FAST_ATTN_MERGE),
+                "--inkling-fast-attn-merge",
+                FAST_ATTN_MERGE,
+            ),
+            (
+                options.mgate_vec4,
+                [
+                    DUAL_RMSNORM_VEC4,
+                    BATCHED_DUAL_RMSNORM_VEC4,
+                    MGATE_RMSNORM_VEC4,
+                ]
+                .into_iter()
+                .all(|name| kernels.has_function(name)),
+                "--inkling-mgate-vec4",
+                "all three vec4 MessageGate kernels (rebuild inkling_ops_cuda)",
+            ),
+            (
                 options.bm20_weighted_attn,
                 kernels.has_function(GLOBAL_BM20_WEIGHTED),
                 "--inkling-bm20-weighted",
@@ -1535,7 +1585,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         if let Some(tuning) = &options.cublaslt_tuning {
             blas.load_tuning(tuning, CUBLAS_WORKSPACE_BYTES)?;
         }
-        if options.cublaslt_autotune_startup {
+        if options.cublaslt_autotune_startup && !options.autotune_cublaslt {
             run_startup_cublaslt_autotune(
                 &mut blas,
                 &stream,
@@ -1556,7 +1606,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             options.max_slots
         ];
 
-        let executor = Self {
+        let mut executor = Self {
             context: ctx,
             stream,
             blas,
@@ -1574,6 +1624,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
             graphs: HashMap::new(),
             graph_order: VecDeque::new(),
         };
+        if executor.options.autotune_cublaslt {
+            executor.autotune_cublaslt()?;
+        }
         if executor.options.serve_graph_buckets {
             for m in SERVE_GRAPH_WARMUP_MS {
                 if m <= executor.options.max_step_tokens {
@@ -3383,10 +3436,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     )?;
                     if swa_splits > 1 {
                         if num_groups > 0 {
-                            let split_kernel = if group_width == 20 {
-                                SWA_BM20_SPLIT
-                            } else {
-                                SWA_BM5_SPLIT
+                            let split_kernel = match group_width {
+                                20 if self.options.swa_bm20_tc => SWA_BM20_TC_SPLIT,
+                                20 => SWA_BM20_SPLIT,
+                                _ => SWA_BM5_SPLIT,
                             };
                             self.stream.launch(
                                 self.kernels.function(split_kernel),
@@ -3450,10 +3503,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         }
                         self.merge_attn_partials(m_u32, swa_splits, gate_arg)?;
                     } else if num_groups > 0 {
-                        let kernel = if group_width == 20 {
-                            "inkling_swa_prefill_bm20_cuda"
-                        } else {
-                            "inkling_swa_prefill_bm5_cuda"
+                        let kernel = match group_width {
+                            20 if self.options.swa_bm20_tc => SWA_BM20_TC,
+                            20 => "inkling_swa_prefill_bm20_cuda",
+                            _ => "inkling_swa_prefill_bm5_cuda",
                         };
                         self.stream.launch(
                             self.kernels.function(kernel),
@@ -4566,6 +4619,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let m_u32 = m as u32;
         let m_i32 = m as i32;
         let h_i32 = HIDDEN_SIZE as i32;
+        let concat_kernel = if self.options.mgate_vec4 {
+            DUAL_RMSNORM_VEC4
+        } else {
+            "dual_rmsnorm_concat_bf16_cuda"
+        };
         match &weights.up {
             MessageGateUpWeights::Split { forget, gain } => {
                 if m <= MESSAGE_GATE_FUSED_MAX_M {
@@ -4588,9 +4646,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     )?;
                 } else {
                     self.stream.launch(
-                        self.kernels.function("dual_rmsnorm_concat_bf16_cuda"),
-                        self.kernels
-                            .config("dual_rmsnorm_concat_bf16_cuda", [m_u32, 1, 1], 0),
+                        self.kernels.function(concat_kernel),
+                        self.kernels.config(concat_kernel, [m_u32, 1, 1], 0),
                         &[
                             hidden_arg.clone(),
                             message_arg.clone(),
@@ -4649,9 +4706,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
             MessageGateUpWeights::Fused { forget_gain } => {
                 self.stream.launch(
-                    self.kernels.function("dual_rmsnorm_concat_bf16_cuda"),
-                    self.kernels
-                        .config("dual_rmsnorm_concat_bf16_cuda", [m_u32, 1, 1], 0),
+                    self.kernels.function(concat_kernel),
+                    self.kernels.config(concat_kernel, [m_u32, 1, 1], 0),
                     &[
                         hidden_arg.clone(),
                         message_arg.clone(),
@@ -4771,7 +4827,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
         hidden_stride: i32,
         norm_stride: i32,
     ) -> Result<(), ExecutorError> {
-        let kernel = "message_gate_apply_fg_rmsnorm_bf16_cuda";
+        let kernel = if self.options.mgate_vec4 {
+            MGATE_RMSNORM_VEC4
+        } else {
+            "message_gate_apply_fg_rmsnorm_bf16_cuda"
+        };
         self.stream.launch(
             self.kernels.function(kernel),
             self.kernels
@@ -4805,7 +4865,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let h_branch_stride = if is_global { m as i32 } else { 0 };
         let hidden = self.scratch.attn_res_out_f32.as_arg();
         let message = self.scratch.msg_out_f32.as_arg();
-        let kernel = "batched_dual_rmsnorm_concat_bf16_cuda";
+        let kernel = if self.options.mgate_vec4 {
+            BATCHED_DUAL_RMSNORM_VEC4
+        } else {
+            "batched_dual_rmsnorm_concat_bf16_cuda"
+        };
         self.stream.launch(
             self.kernels.function(kernel),
             self.kernels.config(kernel, [m as u32, 3, 1], 0),
@@ -4899,10 +4963,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
         splits: u32,
         gate_arg: KernelArg<'ctx, '_>,
     ) -> Result<(), ExecutorError> {
+        let kernel = if self.options.fast_attn_merge {
+            FAST_ATTN_MERGE
+        } else {
+            "inkling_global_attn_merge_cuda"
+        };
         self.stream.launch(
-            self.kernels.function("inkling_global_attn_merge_cuda"),
-            self.kernels
-                .config("inkling_global_attn_merge_cuda", [rows, 6, 1], 0),
+            self.kernels.function(kernel),
+            self.kernels.config(kernel, [rows, 6, 1], 0),
             &[
                 self.scratch.global_partial_o.as_arg(),
                 self.scratch.global_partial_m.as_arg(),

@@ -130,6 +130,10 @@ pub struct EngineConfig {
     pub inkling_prefill_bm20: bool,
     pub inkling_bm20_multiwave: bool,
     pub inkling_bm20_weighted: bool,
+    pub inkling_swa_bm20_tc: bool,
+    pub inkling_fast_attn_merge: bool,
+    pub inkling_mgate_vec4: bool,
+    pub inkling_autotune_cublaslt: bool,
     pub inkling_prefill_bm80: bool,
     pub inkling_verify_bm5: bool,
     pub inkling_moe_e128: bool,
@@ -216,6 +220,10 @@ impl Default for EngineConfig {
             inkling_prefill_bm20: false,
             inkling_bm20_multiwave: false,
             inkling_bm20_weighted: false,
+            inkling_swa_bm20_tc: false,
+            inkling_fast_attn_merge: false,
+            inkling_mgate_vec4: false,
+            inkling_autotune_cublaslt: false,
             inkling_prefill_bm80: false,
             inkling_verify_bm5: false,
             inkling_moe_e128: false,
@@ -309,6 +317,10 @@ pub const ENGINE_USAGE: &str = "\
  --inkling-fast-router-gemm  use the dedicated BF16 router GEMM at M <= 16 (default off)\n\
  --inkling-fused-moe-sconv   use wide fused MoE sconv and vectorized MoE reduction (default off)\n\
  --inkling-bm20-weighted  use cost-weighted global BM20 splits (requires --inkling-prefill-bm20, default off)\n\
+ --inkling-swa-bm20-tc  use Tensor Core SWA BM20 attention (requires --inkling-prefill-bm20, default off)\n\
+ --inkling-fast-attn-merge  use the fast split attention merge (default off)\n\
+ --inkling-mgate-vec4  use vectorized MessageGate normalization (requires --inkling-fast-ops, default off)\n\
+ --inkling-autotune-cublaslt  tune Inkling-2 and DSpark GEMMs at startup (requires --gemm cublas, default off)\n\
  --inkling-fused-moe-sconv-v2  fuse MoE reduction and sconv with active --inkling-fused-proj (default off)\n\
  --inkling-attnres-v3     use staged AttnRes v3 (requires --inkling-fast-ops, default off)\n\
  --inkling-mxfp8-s3        use M8 N128 3-stage MXFP8 MoE kernels (default off)\n\
@@ -369,6 +381,10 @@ impl EngineConfig {
             "--inkling-prefill-bm20" => self.inkling_prefill_bm20 = true,
             "--inkling-bm20-multiwave" => self.inkling_bm20_multiwave = true,
             "--inkling-bm20-weighted" => self.inkling_bm20_weighted = true,
+            "--inkling-swa-bm20-tc" => self.inkling_swa_bm20_tc = true,
+            "--inkling-fast-attn-merge" => self.inkling_fast_attn_merge = true,
+            "--inkling-mgate-vec4" => self.inkling_mgate_vec4 = true,
+            "--inkling-autotune-cublaslt" => self.inkling_autotune_cublaslt = true,
             "--inkling-prefill-bm80" => self.inkling_prefill_bm80 = true,
             "--inkling-verify-bm5" => self.inkling_verify_bm5 = true,
             "--inkling-moe-e128" => self.inkling_moe_e128 = true,
@@ -888,6 +904,10 @@ impl EngineConfig {
             || self.inkling_prefill_bm20
             || self.inkling_bm20_multiwave
             || self.inkling_bm20_weighted
+            || self.inkling_swa_bm20_tc
+            || self.inkling_fast_attn_merge
+            || self.inkling_mgate_vec4
+            || self.inkling_autotune_cublaslt
             || self.inkling_prefill_bm80
             || self.inkling_verify_bm5
             || self.inkling_moe_e128
@@ -923,6 +943,27 @@ impl EngineConfig {
         }
         if self.inkling_bm20_weighted && !self.inkling_prefill_bm20 {
             return Err("--inkling-bm20-weighted requires --inkling-prefill-bm20".to_owned());
+        }
+        for (requested, requirement_met, message) in [
+            (
+                self.inkling_swa_bm20_tc,
+                self.inkling_prefill_bm20,
+                "--inkling-swa-bm20-tc requires --inkling-prefill-bm20",
+            ),
+            (
+                self.inkling_mgate_vec4,
+                self.inkling_fast_ops,
+                "--inkling-mgate-vec4 requires --inkling-fast-ops",
+            ),
+            (
+                self.inkling_autotune_cublaslt,
+                matches!(self.options.gemm, GemmBackend::Cublas { .. }),
+                "--inkling-autotune-cublaslt requires --gemm cublas",
+            ),
+        ] {
+            if requested && !requirement_met {
+                return Err(message.to_owned());
+            }
         }
         if self.inkling_attnres_v3 && !self.inkling_fast_ops {
             return Err("--inkling-attnres-v3 requires --inkling-fast-ops".to_owned());

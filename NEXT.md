@@ -1,5 +1,15 @@
 # Next steps
 
+## November 23 Inkling-2-Mini Wave 9
+
+| Unit | Scope and verified evidence | State | Model, effort and review rounds |
+|---|---|---|---|
+| **IK39** | Integrated Tensor Core SWA BM20, fast split attention merge, vec4 MessageGate, and startup cuBLASLt tuning as four opt-ins in both CLIs. Mock CUDA verified stale-pack rejection before allocation, eager and captured launch contracts, graph replay, and zero additional device allocation bytes for tuning on both executors. | Local branch `t3/ik39-wave9-rust-integration`. Real GPU qualification pending. | GPT-6.2 Sol, high, 0 independent review rounds |
+
+On Inkling-2, `--inkling-autotune-cublaslt` selects the Wave 9 shape buckets when both startup tuning flags are present. DSpark also tunes the base unembed for its configured draft count.
+
+Local checks passed. Rust passed 929 tests with 21 ignored. Python passed 353 tests with 47 skipped. Rust formatting passed.
+
 ## November 23 Inkling-2-Mini Wave-7 (`IK29`–`IK32`) SM80 `m32_n256` Chunk-1024 & Multi-Wave `BM20` Hill-Climb Complete (`main` `02f7ff2`; Colab A100 Qualified, VM131 `:18420` Untouched)
 
 Experiment workspace: `.local/hillclimb-inkling2/` (`THEORY.md`, `scripts/run_wave7_a100_qualify.py` defaulting to dry-run, `results/wave7-a100/ledger-wave7-a100.jsonl` across 75 runs: 40 single-lever screening + 2 `nsys` + 6 interleaved `sm80-serve` + 27 interleaved `sm80-generate`, plus `nsys` kernel summaries and `roofline_wave7_vs_baseline.json`). Committed Colab A100 (`40 GiB` HBM2 `1,555 GB/s`, `108` SMs, `400 W`, `dp=1`) receipt: [`baselines/2026-11-23-inkling2-wave7-a100.json`](baselines/2026-11-23-inkling2-wave7-a100.json) (recorded separately from VM131 `2×` CMP 170HX `74`-SM `175 W` `DP=2` receipt [`baselines/2026-11-22-inkling2-wave2-wave3-vm131.json`](baselines/2026-11-22-inkling2-wave2-wave3-vm131.json) per [`docs/colab-a100-dev.md`](docs/colab-a100-dev.md)). Zero Colab sessions are active (`Active assignments: 0`, `0.00/hr`), and VM131 production `:18420` (`sm80-serve-all21`, `pid 3738679`) remained untouched.
