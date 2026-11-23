@@ -1194,9 +1194,9 @@ extern "C" __global__ void __launch_bounds__(THREADS) static_sconv4_epilogue_cud
 namespace {
 constexpr int QMAX = ATTN_RES_MAX_QUERIES;
 
-template<int States>
+template<int States, int PartialStates = States>
 struct ResidualStorage {
-  float partial[States][1 + QMAX][WARPS];
+  float partial[PartialStates][1 + QMAX][WARPS];
   float inv[States];
   float weights[QMAX][States];
   float norm[QMAX][WARPS];
@@ -1239,57 +1239,65 @@ __device__ __forceinline__ void residual_softmax(float* w, const float* inv, int
 // 171,776 -> 44,928 B (fused) and registers from 128 -> 32 / 48 (0 spills), cutting M=1
 // 48-visit graphed decode median from 13.84 -> 11.55 ms on A100 SM80 while preserving the
 // 3-barrier (fast) and 5-barrier (fused) structure.
-template<bool Fused, int FixedNq, bool CompactFallback = false>
+template<bool Fused, int FixedNq, bool CompactFallback = false, int PartialStates = ATTN_RES_MAX_STATES>
 __device__ __forceinline__ void residual_compact(
     const float* __restrict__ blocks, const float* __restrict__ partial,
     const float* __restrict__ queries, float* __restrict__ out,
     const __nv_bfloat16* __restrict__ gamma, __nv_bfloat16* __restrict__ bfout,
-    ResidualScratch& sm, int M, int H, int nb, int nq_rt, int normalize, float eps) {
+    ResidualStorage<ATTN_RES_MAX_STATES, PartialStates>& sm,
+    int M, int H, int nb, int nq_rt, int normalize, float eps) {
   const int tid = static_cast<int>(threadIdx.x);
   const int nq = (FixedNq > 0) ? FixedNq : nq_rt;
   const int ns = nb + 1;
   const int64_t pitch = static_cast<int64_t>(M) * H;
 
+  // v4 reuses its eight-state workspace when the scalar fallback has more states.
 #pragma unroll 1
-  for (int s = 0; s < ns; ++s) {
-    const float* row = (s < nb) ? (blocks + static_cast<int64_t>(s) * pitch) : partial;
-    float sq = 0.0f;
-    float dots[QMAX] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int d = tid; d < H; d += THREADS) {
-      const float v = __ldg(row + d);
-      sq += v * v;
+  for (int first = 0; first < ns; first += PartialStates) {
+    const int count = PartialStates == ATTN_RES_MAX_STATES || ns - first < PartialStates
+        ? ns - first : PartialStates;
+#pragma unroll 1
+    for (int s = first; s < first + count; ++s) {
+      const float* row = (s < nb) ? (blocks + static_cast<int64_t>(s) * pitch) : partial;
+      float sq = 0.0f;
+      float dots[QMAX] = {0.0f, 0.0f, 0.0f, 0.0f};
+      for (int d = tid; d < H; d += THREADS) {
+        const float v = __ldg(row + d);
+        sq += v * v;
+        if constexpr (FixedNq > 0) {
+#pragma unroll
+          for (int q = 0; q < FixedNq; ++q) {
+            dots[q] += v * __ldg(queries + static_cast<int64_t>(q) * H + d);
+          }
+        } else {
+#pragma unroll
+          for (int q = 0; q < QMAX; ++q) {
+            if (q < nq) dots[q] += v * __ldg(queries + static_cast<int64_t>(q) * H + d);
+          }
+        }
+      }
+      save_warp_sum(sq, sm.partial[s - first][0]);
       if constexpr (FixedNq > 0) {
 #pragma unroll
-        for (int q = 0; q < FixedNq; ++q) {
-          dots[q] += v * __ldg(queries + static_cast<int64_t>(q) * H + d);
-        }
+        for (int q = 0; q < FixedNq; ++q) save_warp_sum(dots[q], sm.partial[s - first][1 + q]);
       } else {
 #pragma unroll
         for (int q = 0; q < QMAX; ++q) {
-          if (q < nq) dots[q] += v * __ldg(queries + static_cast<int64_t>(q) * H + d);
+          if (q < nq) save_warp_sum(dots[q], sm.partial[s - first][1 + q]);
         }
       }
     }
-    save_warp_sum(sq, sm.partial[s][0]);
-    if constexpr (FixedNq > 0) {
-#pragma unroll
-      for (int q = 0; q < FixedNq; ++q) save_warp_sum(dots[q], sm.partial[s][1 + q]);
-    } else {
-#pragma unroll
-      for (int q = 0; q < QMAX; ++q) {
-        if (q < nq) save_warp_sum(dots[q], sm.partial[s][1 + q]);
-      }
-    }
-  }
-  __syncthreads();
+    __syncthreads();
 
-  if (tid < ns * (1 + nq)) {
-    const int s = tid % ns, metric = tid / ns;
-    const float total = finish_warp_sums(sm.partial[s][metric]);
-    if (metric == 0) sm.inv[s] = rsqrtf(total * (1.0f / static_cast<float>(H)) + 1e-6f);
-    else sm.weights[metric - 1][s] = total;
+    if (tid < count * (1 + nq)) {
+      const int s = first + tid % count, metric = tid / count;
+      const float total = finish_warp_sums(sm.partial[s - first][metric]);
+      if (metric == 0) sm.inv[s] = rsqrtf(total * (1.0f / static_cast<float>(H)) + 1e-6f);
+      else sm.weights[metric - 1][s] = total;
+    }
+    __syncthreads();
+    if constexpr (PartialStates == ATTN_RES_MAX_STATES) break;
   }
-  __syncthreads();
 
   if constexpr (CompactFallback) {
     if (tid < nq) residual_softmax(sm.weights[tid], sm.inv, ns, rsqrtf(float(H)));
@@ -1434,11 +1442,12 @@ __device__ __forceinline__ void residual_compact(
   }
 }
 
-template<bool Fused, bool CompactFallback = false>
+template<bool Fused, bool CompactFallback = false, int PartialStates = ATTN_RES_MAX_STATES>
 __device__ __forceinline__ void residual_token(
     const float* blocks, const float* partial, const float* queries, float* out,
     const __nv_bfloat16* gamma, __nv_bfloat16* bfout,
-    int M, int H, int nb, int nq, int normalize, float eps, ResidualScratch& sm) {
+    int M, int H, int nb, int nq, int normalize, float eps,
+    ResidualStorage<ATTN_RES_MAX_STATES, PartialStates>& sm) {
   const int token = blockIdx.x;
   if (token >= M || H <= 0 || nb < 0 || nb >= ATTN_RES_MAX_STATES || nq <= 0 || nq > QMAX)
     return;
@@ -2735,7 +2744,8 @@ __device__ __forceinline__ void stage_states_v3(StagedResidualV3& r, ResidualRow
   __syncthreads();
 }
 
-__device__ __forceinline__ void staged_weights_v3(StagedResidualV3& r, ResidualRowsV3 rows,
+template<class Workspace, class Rows>
+__device__ __forceinline__ void staged_weights_v3(Workspace& r, Rows rows,
                                                   const float4* queries, int nq, int H) {
   const int ns = rows.nb + 1;
   const int tid = threadIdx.x, lane = tid % 64;
@@ -3430,4 +3440,337 @@ extern "C" __global__ void __launch_bounds__(THREADS) static_sconv4_epilogue_par
   fir_token<false>(x_ptr, weight_ptr, state_ptr, residual_in_ptr, residual_out_ptr, x_bf16_out_ptr,
       slot_ids_ptr, seq_starts_ptr, B, C,
       int64_t(blockIdx.y) * FIR_PREFILL_CHANNELS + 4LL * threadIdx.x, C, epilogue_mode);
+}
+
+namespace {
+struct ResidualVec4Workspace {
+  ResidualStorage<ATTN_RES_MAX_STATES, V3_STATES> sm;
+};
+static_assert(sizeof(ResidualVec4Workspace) <= 2048);
+
+struct ResidualVec4Rows : ResidualRowsV3 {
+  __device__ __forceinline__ float4 load(const ResidualVec4Workspace&, int s, int d) const {
+    return __ldg(row(s) + d);
+  }
+};
+
+template<int Queries>
+__device__ __forceinline__ void residual_vec4_accumulate(
+    const ResidualVec4Workspace& r, ResidualVec4Rows rows, int d, int nq,
+    int normalize, float4 (&acc)[Queries]) {
+#pragma unroll 1
+  for (int s = 0; s <= rows.nb; ++s) {
+    float4 v = rows.load(r, s, d);
+    if (normalize) {
+      const float inv = r.sm.inv[s];
+      v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
+    }
+#pragma unroll
+    for (int q = 0; q < Queries; ++q) if (Queries == 1 || q < nq) {
+      const float w = r.sm.weights[q][s];
+      acc[q].x += w * v.x; acc[q].y += w * v.y;
+      acc[q].z += w * v.z; acc[q].w += w * v.w;
+    }
+  }
+}
+
+// Exchange the 4x4 matrix of vector components and eight-lane groups.
+__device__ __forceinline__ float4 residual_transpose4(float4 v, int quarter) {
+  const bool odd = quarter & 1;
+  const float a = __shfl_xor_sync(0xffffffff, odd ? v.x : v.y, 8);
+  const float b = __shfl_xor_sync(0xffffffff, odd ? v.z : v.w, 8);
+  v = odd ? float4{a, v.y, b, v.w} : float4{v.x, a, v.z, b};
+  const bool high = quarter & 2;
+  const float c = __shfl_xor_sync(0xffffffff, high ? v.x : v.z, 16);
+  const float d = __shfl_xor_sync(0xffffffff, high ? v.y : v.w, 16);
+  return high ? float4{c, d, v.z, v.w} : float4{v.x, v.y, c, d};
+}
+
+template<int Queries>
+__device__ __forceinline__ void residual_vec4_norm(
+    ResidualVec4Workspace& r, ResidualVec4Rows rows, const __nv_bfloat16* gamma,
+    __nv_bfloat16* out, int nq, int normalize, int H, float eps) {
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  // Keep the four 256-scalar strides in one warp so the nine legacy terms
+  // can be summed in order. This permutes the owners of the same 576 vectors.
+  const int d0 = (lane % 8) + 8 * warp + 64 * (lane / 8);
+  const int quarter = lane / 8;
+  float tail[Queries]{};
+  {
+    float4 tail4[Queries]{};
+    if (quarter == 0)
+      residual_vec4_accumulate(r, rows, d0 + 2 * THREADS, nq, normalize, tail4);
+    // Distribute the third vector's components across the warp to keep nine floats per query.
+#pragma unroll
+    for (int q = 0; q < Queries; ++q) if (Queries == 1 || q < nq) {
+      const auto v = tail4[q];
+      const int mask = quarter * 8;
+      const float x = __shfl_xor_sync(0xffffffff, v.x, mask);
+      const float y = __shfl_xor_sync(0xffffffff, v.y, mask);
+      const float z = __shfl_xor_sync(0xffffffff, v.z, mask);
+      const float w = __shfl_xor_sync(0xffffffff, v.w, mask);
+      tail[q] = quarter == 0 ? x : quarter == 1 ? y : quarter == 2 ? z : w;
+    }
+  }
+
+  float4 acc[2][Queries]{};
+  residual_vec4_accumulate(r, rows, d0, nq, normalize, acc[0]);
+  residual_vec4_accumulate(r, rows, d0 + THREADS, nq, normalize, acc[1]);
+#pragma unroll
+  for (int q = 0; q < Queries; ++q) if (Queries == 1 || q < nq) {
+    float sq = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const float4 v = residual_transpose4(acc[i][q], quarter);
+      sq += v.x * v.x;
+      sq += v.y * v.y;
+      sq += v.z * v.z;
+      sq += v.w * v.w;
+    }
+    sq += tail[q] * tail[q];
+#pragma unroll
+    for (int mask = 4; mask; mask >>= 1) sq += __shfl_xor_sync(0xffffffff, sq, mask);
+    sq += __shfl_xor_sync(0xffffffff, sq, 16);
+    sq += __shfl_xor_sync(0xffffffff, sq, 8);
+    const int i = ((warp & 1) << 2) | (warp & 2) | (warp >> 2);
+    if (lane == 0) r.sm.norm[q][i] = sq;
+  }
+  __syncthreads();
+  if (tid < nq) r.sm.out_inv[tid] = rsqrtf(finish_warp_sums(r.sm.norm[tid]) / float(H) + eps);
+  __syncthreads();
+#pragma unroll
+  for (int q = 0; q < Queries; ++q) if (Queries == 1 || q < nq) {
+    const float inv = r.sm.out_inv[q];
+    const float4 tail4{tail[q], __shfl_xor_sync(0xffffffff, tail[q], 8),
+                       __shfl_xor_sync(0xffffffff, tail[q], 16),
+                       __shfl_xor_sync(0xffffffff, tail[q], 24)};
+#pragma unroll
+    for (int i = 0; i < 3; ++i) if (i < 2 || quarter == 0) {
+      const int d = 4 * (d0 + i * THREADS);
+      const auto* g = reinterpret_cast<const uint2*>(gamma + q * FAST_H_MAX + d);
+      const auto w = __ldg(g);
+      const float4 v = i < 2 ? acc[i][q] : tail4;
+      store_norm_vec4(out + q * rows.pitch * 4 + d, {
+          (v.x * inv) * packed_bf16_lo(w.x), (v.y * inv) * packed_bf16_hi(w.x),
+          (v.z * inv) * packed_bf16_lo(w.y), (v.w * inv) * packed_bf16_hi(w.y)});
+    }
+  }
+}
+
+template<bool Fused>
+__device__ __forceinline__ void residual_vec4(
+    const float* blocks, const float* partial, const float* queries, float* out,
+    const __nv_bfloat16* gamma, __nv_bfloat16* bfout,
+    int M, int H, int nb, int nq, int normalize, float eps) {
+  const int token = blockIdx.x;
+  if (token >= M || nq < 1 || nq > QMAX) return;
+  __shared__ ResidualVec4Workspace r;
+  const uintptr_t addr = (nb > 0 ? reinterpret_cast<uintptr_t>(blocks) : 0) |
+      reinterpret_cast<uintptr_t>(partial) | reinterpret_cast<uintptr_t>(queries) |
+      reinterpret_cast<uintptr_t>(out);
+  const uintptr_t bfaddr = reinterpret_cast<uintptr_t>(gamma) | reinterpret_cast<uintptr_t>(bfout);
+  if (H != FAST_H_MAX || nb < 0 || nb >= V3_STATES || (addr & 15) || (Fused && (bfaddr & 7))) {
+    residual_token<Fused, true>(blocks, partial, queries, out, gamma, bfout,
+                               M, H, nb, nq, normalize, eps, r.sm);
+    return;
+  }
+
+  const int64_t offset = int64_t(token) * ROW4;
+  const ResidualVec4Rows rows{{nb ? reinterpret_cast<const float4*>(blocks) + offset : nullptr,
+                              reinterpret_cast<const float4*>(partial) + offset,
+                              int64_t(M) * ROW4, nb}};
+  // Keep the runtime reciprocal and rsqrt rounding used by v3 and the scalar fallback.
+  const int h_rt = H + (int(threadIdx.x) >> 31);
+  staged_weights_v3(r, rows, reinterpret_cast<const float4*>(queries), nq, h_rt);
+  if constexpr (Fused) {
+    if (nq == 1) residual_vec4_norm<1>(r, rows, gamma, bfout + 4 * offset, 1, normalize, h_rt, eps);
+    else residual_vec4_norm<QMAX>(r, rows, gamma, bfout + 4 * offset, nq, normalize, h_rt, eps);
+  } else {
+    auto* dst = reinterpret_cast<float4*>(out) + offset;
+#pragma unroll 1
+    for (int d = threadIdx.x; d < ROW4; d += THREADS) {
+      float4 acc[QMAX]{};
+      residual_vec4_accumulate(r, rows, d, nq, normalize, acc);
+#pragma unroll
+      for (int q = 0; q < QMAX; ++q) if (q < nq) dst[q * rows.pitch + d] = acc[q];
+    }
+  }
+}
+} // namespace
+
+extern "C" __global__ void __launch_bounds__(THREADS, 5) attn_residual_fast_vec4_cuda(
+    const float* __restrict__ blocks_ptr, const float* __restrict__ partial_ptr,
+    const float* __restrict__ queries_ptr, float* __restrict__ out_ptr,
+    int32_t M, int32_t H, int32_t num_blocks, int32_t num_queries, int32_t normalize_values) {
+  residual_vec4<false>(blocks_ptr, partial_ptr, queries_ptr, out_ptr, nullptr, nullptr,
+                       M, H, num_blocks, num_queries, normalize_values, 0.0f);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 4) attn_residual_rmsnorm_vec4_cuda(
+    const float* __restrict__ blocks_ptr, const float* __restrict__ partial_ptr,
+    const float* __restrict__ queries_ptr, const __nv_bfloat16* __restrict__ norm_w_ptr,
+    __nv_bfloat16* __restrict__ out_bf16_ptr, int32_t M, int32_t H, int32_t num_blocks,
+    int32_t num_queries, int32_t normalize_values, float eps) {
+  residual_vec4<true>(blocks_ptr, partial_ptr, queries_ptr, nullptr, norm_w_ptr, out_bf16_ptr,
+                      M, H, num_blocks, num_queries, normalize_values, eps);
+}
+
+namespace {
+constexpr int MOE_PAR_TOKENS = 8;
+constexpr int MOE_PAR_CHANNELS = 64;
+constexpr int FIR_HISTORY = 3;
+
+struct MoeFirTile {
+  float xt[MOE_PAR_TOKENS + FIR_HISTORY][MOE_PAR_CHANNELS];
+  int starts[MOE_PAR_TOKENS];
+  int slots[MOE_PAR_TOKENS];
+};
+static_assert(sizeof(MoeFirTile) <= 4096);
+
+template<bool ApplyWeights, int Width>
+__device__ __forceinline__ void moe_fir_input(
+    const __nv_bfloat16* partial, const float* weights, float* dst,
+    int64_t tok, int64_t c, int C) {
+  const auto* src = partial + tok * 8 * C + c;
+  float acc[Width]{};
+#pragma unroll
+  for (int rank = 0; rank < 8; ++rank) {
+    const float w = ApplyWeights ? weights[tok * 8 + rank] : 0.0f;
+    const auto* row = src + int64_t(rank) * C;
+    if constexpr (Width == 8) {
+      const auto packed = __ldg(reinterpret_cast<const uint4*>(row));
+      const uint32_t pairs[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        acc[2 * p] = moe_rank_accumulate<ApplyWeights>(acc[2 * p], packed_bf16_lo(pairs[p]), w);
+        acc[2 * p + 1] = moe_rank_accumulate<ApplyWeights>(acc[2 * p + 1], packed_bf16_hi(pairs[p]), w);
+      }
+    } else {
+      acc[0] = moe_rank_accumulate<ApplyWeights>(acc[0], bf16_to_f32(__ldg(row)), w);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < Width; ++i) dst[i] = bf16_to_f32(f32_to_bf16(acc[i]));
+}
+
+template<int Width>
+__device__ __forceinline__ void moe_fir_stage_tile(
+    MoeFirTile& tile, const __nv_bfloat16* partial, const float* weights,
+    int64_t t0, int64_t c0, int C, bool apply_weights) {
+  constexpr int Chunks = MOE_PAR_CHANNELS / Width;
+  constexpr int Rows = MOE_PAR_TOKENS + FIR_HISTORY;
+  for (int i = threadIdx.x; i < Rows * Chunks; i += THREADS) {
+    const int row = i / Chunks, token = row - FIR_HISTORY;
+    const int channel = (i % Chunks) * Width;
+    const int64_t tok = t0 + token, c = c0 + channel;
+    // The left halo can only belong to the sequence containing t0.
+    const int owner = token < 0 ? 0 : token;
+    if (tile.slots[owner] < 0 || tok < tile.starts[owner] || c >= C) continue;
+    auto* dst = tile.xt[row] + channel;
+    if (apply_weights) moe_fir_input<true, Width>(partial, weights, dst, tok, c, C);
+    else moe_fir_input<false, Width>(partial, nullptr, dst, tok, c, C);
+  }
+}
+
+template<int Width>
+__device__ __forceinline__ void moe_fir_advance(
+    const __nv_bfloat16* partial, const float* weights, float* state,
+    int64_t end, int len, int64_t c0, int C, bool apply_weights) {
+  constexpr int Chunks = MOE_PAR_CHANNELS / Width;
+  const int count = len < FIR_HISTORY ? len : FIR_HISTORY;
+  // A short sequence retains old history. Shift it before assigning independent token rows.
+  if (len < FIR_HISTORY) {
+    const int i = threadIdx.x;
+    if (i < MOE_PAR_CHANNELS && c0 + i < C) {
+#pragma unroll
+      for (int h = 0; h < FIR_HISTORY - 1; ++h)
+        if (h < FIR_HISTORY - len) state[int64_t(h) * C + i] = state[int64_t(h + len) * C + i];
+    }
+    __syncthreads();
+  }
+  const int token = threadIdx.x / Chunks;
+  const int channel = (threadIdx.x % Chunks) * Width;
+  const int64_t c = c0 + channel;
+  if (token >= count || c >= C) return;
+  const int64_t tok = end - count + token;
+  auto* dst = state + int64_t(FIR_HISTORY - count + token) * C + channel;
+  if (apply_weights) moe_fir_input<true, Width>(partial, weights, dst, tok, c, C);
+  else moe_fir_input<false, Width>(partial, nullptr, dst, tok, c, C);
+}
+} // namespace
+
+extern "C" __global__ void __launch_bounds__(THREADS, 4) static_sconv4_moe_epilogue_par8_cuda(
+    const __nv_bfloat16* moe_partial_ptr, const float* topk_weights_ptr,
+    const __nv_bfloat16* weight_ptr, const float* state_ptr, const float* residual_in_ptr,
+    float* residual_out_ptr, __nv_bfloat16* x_bf16_out_ptr, const int32_t* slot_ids_ptr,
+    const int32_t* seq_starts_ptr, int32_t B, int32_t C, int32_t apply_weights,
+    int32_t epilogue_mode) {
+  const int64_t t0 = int64_t(blockIdx.x) * MOE_PAR_TOKENS;
+  const int64_t c0 = int64_t(blockIdx.y) * MOE_PAR_CHANNELS;
+  if (B <= 0 || c0 >= C || epilogue_mode < 1 || epilogue_mode > 3) return;
+  const int end = seq_starts_ptr[B];
+  if (t0 >= end) return;
+
+  __shared__ MoeFirTile tile;
+  const int tid = threadIdx.x;
+  if (tid < MOE_PAR_TOKENS) {
+    const int64_t tok = t0 + tid;
+    if (tok < end && tok >= seq_starts_ptr[0]) {
+      int lo = 0, hi = B;
+      while (lo + 1 < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (seq_starts_ptr[mid] <= tok) lo = mid;
+        else hi = mid;
+      }
+      tile.starts[tid] = seq_starts_ptr[lo];
+      tile.slots[tid] = slot_ids_ptr[lo];
+    } else {
+      tile.starts[tid] = end;
+      tile.slots[tid] = -1;
+    }
+  }
+  __syncthreads();
+
+  if ((C & 7) == 0 && aligned_16(moe_partial_ptr))
+    moe_fir_stage_tile<8>(tile, moe_partial_ptr, topk_weights_ptr, t0, c0, C, apply_weights != 0);
+  else
+    moe_fir_stage_tile<1>(tile, moe_partial_ptr, topk_weights_ptr, t0, c0, C, apply_weights != 0);
+  __syncthreads();
+
+  const int token = tid / 32, slot = tile.slots[token];
+  if (slot < 0) return;
+  const int64_t tok = t0 + token, t = tok - tile.starts[token];
+  const float* st = state_ptr + int64_t(slot) * FIR_HISTORY * C;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int channel = tid % 32 + 32 * i;
+    const int64_t c = c0 + channel;
+    if (c >= C) continue;
+    const int row = token + FIR_HISTORY;
+    const FirTaps taps{
+        t >= 3 ? tile.xt[row - 3][channel] : st[t * C + c],
+        t >= 2 ? tile.xt[row - 2][channel] : st[(1 + t) * C + c],
+        t >= 1 ? tile.xt[row - 1][channel] : st[2LL * C + c],
+        tile.xt[row][channel]};
+    const int64_t idx = tok * C + c;
+    const float residual = epilogue_mode >= 2 ? residual_in_ptr[idx] : 0.0f;
+    const float y = fir_epilogue(taps, fir_scalar_weights(weight_ptr + 4 * c), residual, epilogue_mode);
+    residual_out_ptr[idx] = y;
+    if (epilogue_mode == 3) x_bf16_out_ptr[idx] = f32_to_bf16(y);
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 4) sconv4_advance_state_moe_vec8_cuda(
+    const __nv_bfloat16* moe_partial_ptr, const float* topk_weights_ptr, float* state_ptr,
+    const int32_t* slot_ids_ptr, const int32_t* seq_starts_ptr,
+    int32_t B, int32_t C, int32_t apply_weights) {
+  const int64_t b = blockIdx.x, c0 = int64_t(blockIdx.y) * MOE_PAR_CHANNELS;
+  if (b >= B || c0 >= C) return;
+  const int end = seq_starts_ptr[b + 1], len = end - seq_starts_ptr[b], slot = slot_ids_ptr[b];
+  if (len <= 0 || slot < 0) return;
+  float* st = state_ptr + int64_t(slot) * FIR_HISTORY * C + c0;
+  if ((C & 7) == 0 && aligned_16(moe_partial_ptr))
+    moe_fir_advance<8>(moe_partial_ptr, topk_weights_ptr, st, end, len, c0, C, apply_weights != 0);
+  else
+    moe_fir_advance<1>(moe_partial_ptr, topk_weights_ptr, st, end, len, c0, C, apply_weights != 0);
 }

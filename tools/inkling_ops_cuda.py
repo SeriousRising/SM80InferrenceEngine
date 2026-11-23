@@ -852,6 +852,37 @@ for _name, _warps, _grid in (
         _args = [*_args, ("kv_in_stride", "i32")]
     KERNEL_CONFIGS.append((_name, _cubin, _args, _warps, _shared, _grid, _constexprs))
 
+KERNEL_CONFIGS.extend([
+    *(
+        (name, OPS_CUBIN_NAME, _legacy_configs[legacy][1], NUM_WARPS, 0,
+         "(M, 1, 1)", {"H": HIDDEN_SIZE, "MAX_STATES": 8, "MAX_QUERIES": 4})
+        for name, legacy in (
+            ("attn_residual_fast_vec4_cuda", "attn_residual_fast_cuda"),
+            ("attn_residual_rmsnorm_vec4_cuda", "attn_residual_rmsnorm_bf16_cuda"),
+        )
+    ),
+    (
+        "static_sconv4_moe_epilogue_par8_cuda", OPS_CUBIN_NAME,
+        [("moe_partial_ptr", "*bf16"), ("topk_weights_ptr", "*fp32"), ("weight_ptr", "*bf16"),
+         ("state_ptr", "*fp32"), ("residual_in_ptr", "*fp32"), ("residual_out_ptr", "*fp32"),
+         ("x_bf16_out_ptr", "*bf16"), ("slot_ids_ptr", "*i32"), ("seq_starts_ptr", "*i32"),
+         ("B", "i32"), ("C", "i32"), ("apply_weights", "i32"), ("epilogue_mode", "i32")],
+        NUM_WARPS, 0, "(cdiv(M, 8), cdiv(N, 64), 1)", {"SCONV_K": SCONV_K, "TILE_T": 8},
+    ),
+    (
+        "sconv4_advance_state_moe_vec8_cuda", OPS_CUBIN_NAME,
+        _legacy_configs["sconv4_advance_state_moe_cuda"][1],
+        NUM_WARPS, 0, "(B, cdiv(N, 64), 1)", {"SCONV_K": SCONV_K},
+    ),
+])
+
+IK47_RESOURCE_LIMITS = {
+    "attn_residual_fast_vec4_cuda": (48, 2048),
+    "attn_residual_rmsnorm_vec4_cuda": (64, 2048),
+    "static_sconv4_moe_epilogue_par8_cuda": (64, 4096),
+    "sconv4_advance_state_moe_vec8_cuda": (64, 1024),
+}
+
 
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
 _RE_PROPS = re.compile(r"Function properties for ([^\s:]+)")
@@ -953,6 +984,10 @@ def verify_ptxas_stats(
             )
         if name in NORM_VEC4_LEGACY and info["registers"] > 48:
             raise RuntimeError(f"{name}: register count exceeds 48")
+        if name in IK47_RESOURCE_LIMITS:
+            max_regs, max_smem = IK47_RESOURCE_LIMITS[name]
+            if info["registers"] > max_regs or smem > max_smem:
+                raise RuntimeError(f"{name}: exceeds {max_regs} registers or {max_smem} B static shared memory")
         if name in (
             "attn_residual_fast_v2_cuda", "attn_residual_rmsnorm_bf16_v2_cuda",
             "attn_residual_fast_v3_cuda", "attn_residual_rmsnorm_bf16_v3_cuda",
