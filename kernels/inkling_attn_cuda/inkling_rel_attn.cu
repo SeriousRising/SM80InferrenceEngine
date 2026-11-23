@@ -2,7 +2,7 @@
 // Raw SM80 CUDA BF16 Tensor-Core NoPE Banded-Relative + Dynamic Sink FlashAttention-2
 // kernels for Inkling-2-Mini (Unit I5).
 //
-// Eleven entry points in one SM80 cubin (`inkling_rel_attn.cubin`):
+// Twelve entry points in one SM80 cubin (`inkling_rel_attn.cubin`):
 //   - inkling_swa_attn_cuda: Single-CTA SWA-1024 FlashAttention-2 with ring KV addressing,
 //     inline R @ rel_proj banded relative bias, dynamic sink online softmax, and fused
 //     BF16-round + sigmoid(gate_attn) epilogue. Grid = (M, 8, 1), block = 128 (4 warps).
@@ -25,6 +25,8 @@
 //     owns 5 queries (15/16 MMA rows) across all D = 128 dims, so one pass over the KV tiles
 //     serves 20 queries and scores, softmax and P stay in registers.
 //   - inkling_swa_prefill_bm20_split_cuda: the BM20 SWA tile with dual-BF16 Split-K partials.
+//   - inkling_global_prefill_bm20_weighted_cuda: the global BM20 ABI with cost-weighted
+//     Split-K and reverse query-group scheduling.
 //   - inkling_global_prefill_bm80_cuda: eight warps with two 5-query tiles per warp.
 //     Grid = (num_groups, num_splits, 8), block = 256, dynamic smem = 92,800 B.
 //
@@ -1157,7 +1159,22 @@ __device__ __forceinline__ float quad_reduce_sum(float v) {
 // m16n8k16 M-tile (15 GQA head rows + zero row 15) over all D = 128 dims, so scores, the online
 // softmax and the P fragment stay in registers (no s_scores / s_p, no cross-warp reduction).
 // All 4 warps stream the same s_k / s_v tiles and always take part in every cp.async and barrier.
-template <bool IS_SWA, bool SPLIT_OUT = !IS_SWA>
+__device__ __forceinline__ int32_t bm20_weighted_tile_boundary(
+    int32_t split, int32_t eff_splits, int32_t num_tiles, int32_t rel_first_tile
+) {
+    constexpr int W_OUT = 4;
+    constexpr int W_REL = 9;
+    const int64_t w_cut = static_cast<int64_t>(rel_first_tile) * W_OUT;
+    const int64_t w_total = w_cut + static_cast<int64_t>(num_tiles - rel_first_tile) * W_REL;
+    // Divide the large weight first when the full product could exceed INT64_MAX.
+    const int64_t target_w = w_total <= INT64_MAX / INT32_MAX
+        ? split * w_total / eff_splits
+        : split * (w_total / eff_splits) + split * (w_total % eff_splits) / eff_splits;
+    return target_w <= w_cut ? static_cast<int32_t>(target_w / W_OUT)
+                            : rel_first_tile + static_cast<int32_t>((target_w - w_cut) / W_REL);
+}
+
+template <bool IS_SWA, bool SPLIT_OUT = !IS_SWA, bool WEIGHTED_LPT = false>
 __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
     const __nv_bfloat16* __restrict__ q_ptr,
     const __nv_bfloat16* __restrict__ r_ptr,
@@ -1180,7 +1197,12 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
     int32_t num_splits,
     float scale
 ) {
-    const int grp = static_cast<int>(blockIdx.x);
+    static_assert(!WEIGHTED_LPT || (!IS_SWA && SPLIT_OUT));
+    const int grp = WEIGHTED_LPT ? static_cast<int>(gridDim.x - 1u - blockIdx.x)
+                                 : static_cast<int>(blockIdx.x);
+    if constexpr (WEIGHTED_LPT) {
+        if (grp < 0) return;
+    }
     const int split = SPLIT_OUT ? static_cast<int>(blockIdx.y) : 0;
     const int kv_head = SPLIT_OUT ? static_cast<int>(blockIdx.z) : static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -1252,6 +1274,7 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
 
     uint32_t group_k_start = IS_SWA ? INT32_MAX : 0;
     uint32_t group_k_end = 0;
+    int32_t min_q_pos = INT32_MAX;
     for (int qi = 0; qi < q_len; ++qi) {
         const uint32_t ke = s_q_k_end[qi];
         if constexpr (IS_SWA) {
@@ -1259,15 +1282,29 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
             if (ks < ke && ks < group_k_start) group_k_start = ks;
         }
         if (ke > group_k_end) group_k_end = ke;
+        if constexpr (WEIGHTED_LPT) {
+            if (ke != 0 && s_q_pos[qi] < min_q_pos) min_q_pos = s_q_pos[qi];
+        }
     }
     const uint32_t num_keys = group_k_end > group_k_start ? group_k_end - group_k_start : 0;
     const int32_t num_tiles = (num_keys + BN - 1) / BN;
     const int32_t eff_splits = SPLIT_OUT && num_splits > 0 ? num_splits : 1;
-    const int32_t tile_start =
-        !SPLIT_OUT ? 0 : static_cast<int32_t>((static_cast<int64_t>(split) * num_tiles) / eff_splits);
-    const int32_t tile_end =
-        !SPLIT_OUT ? num_tiles
-               : static_cast<int32_t>((static_cast<int64_t>(split + 1) * num_tiles) / eff_splits);
+    int32_t tile_start, tile_end;
+    if constexpr (WEIGHTED_LPT) {
+        int32_t rel_first_tile = num_tiles;
+        if (eff_rel_extent > 0 && num_tiles > 0) {
+            const int32_t first_key = min_q_pos - (eff_rel_extent - 1);
+            rel_first_tile = min(num_tiles, max(0, first_key) / BN);
+        }
+        tile_start = bm20_weighted_tile_boundary(split, eff_splits, num_tiles, rel_first_tile);
+        tile_end = bm20_weighted_tile_boundary(split + 1, eff_splits, num_tiles, rel_first_tile);
+    } else {
+        tile_start =
+            !SPLIT_OUT ? 0 : static_cast<int32_t>((static_cast<int64_t>(split) * num_tiles) / eff_splits);
+        tile_end =
+            !SPLIT_OUT ? num_tiles
+                   : static_cast<int32_t>((static_cast<int64_t>(split + 1) * num_tiles) / eff_splits);
+    }
 
     // This lane's two MMA rows of the warp's M-tile: r0 = g_id (0..7), r1 = g_id + 8 (8..15).
     const int r0 = g_id;
@@ -1657,6 +1694,12 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_impl(
                         if (tile_start == tile_end || row_max == sink * LOG2E) {
                             m_nat = sink;
                         }
+                    }
+                } else if constexpr (WEIGHTED_LPT) {
+                    if (split == 0 && tile_start == tile_end) {
+                        m_nat = __bfloat162float(
+                            sink_logits_ptr[static_cast<int64_t>(row) * HEADS + head]
+                        );
                     }
                 }
                 partial_m_ptr[idx] = m_nat;
@@ -2488,4 +2531,47 @@ extern "C" __global__ __launch_bounds__(BM80_THREADS, 1) void inkling_global_pre
         write_row(r0, head0, 0);
         write_row(r1, head1, 2);
     }
+}
+
+extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 3) void inkling_global_prefill_bm20_weighted_cuda(
+    const __nv_bfloat16* __restrict__ q_ptr,
+    const __nv_bfloat16* __restrict__ r_ptr,
+    const __nv_bfloat16* __restrict__ rel_proj_ptr,
+    const __nv_bfloat16* __restrict__ sink_logits_ptr,
+    const __nv_bfloat16* __restrict__ k_cache_ptr,
+    const __nv_bfloat16* __restrict__ v_cache_ptr,
+    const int32_t* __restrict__ slot_ids_ptr,
+    const int32_t* __restrict__ positions_ptr,
+    const int32_t* __restrict__ group_starts_ptr,
+    const int32_t* __restrict__ group_lens_ptr,
+    float* __restrict__ partial_o_ptr,
+    float* __restrict__ partial_m_ptr,
+    float* __restrict__ partial_l_ptr,
+    int32_t kv_cache_slot_stride,
+    int32_t rel_extent,
+    int32_t num_splits,
+    float scale
+) {
+    inkling_rel_attn_bm20_impl<false, true, true>(
+        q_ptr,
+        r_ptr,
+        rel_proj_ptr,
+        sink_logits_ptr,
+        nullptr,
+        k_cache_ptr,
+        v_cache_ptr,
+        slot_ids_ptr,
+        positions_ptr,
+        group_starts_ptr,
+        group_lens_ptr,
+        nullptr,
+        partial_o_ptr,
+        partial_m_ptr,
+        partial_l_ptr,
+        kv_cache_slot_stride,
+        0,
+        rel_extent,
+        num_splits,
+        scale
+    );
 }

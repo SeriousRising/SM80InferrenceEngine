@@ -3,7 +3,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::kernels::{GLOBAL_BM80, Inkling2KernelDirs, SWA_BM20_SPLIT, mxfp8_cache_size};
+use super::kernels::{
+    GLOBAL_BM20_WEIGHTED, GLOBAL_BM80, Inkling2KernelDirs, SWA_BM20_SPLIT, mxfp8_cache_size,
+};
 use super::*;
 use crate::cuda::cublaslt::mock as blas_mock;
 use crate::cuda::ffi::mock::{self, Operation};
@@ -2092,7 +2094,7 @@ fn append_wave3_attn(dirs: &Inkling2KernelDirs) {
 }
 
 #[test]
-fn ik22_attention_packs_load_with_bm80_dynamic_smem_opt_in() {
+fn attention_packs_load_optional_bm20_and_bm80_variants() {
     let ctx = mock_context();
     let dir = TempDir::new("ik22-attn");
     let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
@@ -2122,6 +2124,11 @@ fn ik22_attention_packs_load_with_bm80_dynamic_smem_opt_in() {
     assert_eq!(specs.len(), 13);
     let mut bm20 = clone_spec(specs, SWA_BM5_SPLIT, SWA_BM20_SPLIT);
     bm20["constexprs"]["BM_Q"] = 20.into();
+    let weighted = clone_spec(
+        specs,
+        "inkling_global_prefill_bm20_cuda",
+        GLOBAL_BM20_WEIGHTED,
+    );
     let mut bm80 = clone_spec(specs, "inkling_global_prefill_bm20_cuda", GLOBAL_BM80);
     bm80["constexprs"]["BM_Q"] = 80.into();
     bm80["num_warps"] = 8.into();
@@ -2138,18 +2145,20 @@ fn ik22_attention_packs_load_with_bm80_dynamic_smem_opt_in() {
     let legacy = Inkling2Kernels::load(&ctx, &dirs).unwrap();
     assert!(legacy.has_prefill_bm20_attn() && legacy.has_swa_splitk_attn());
     assert!(!legacy.has_function(SWA_BM20_SPLIT) && !legacy.has_function(GLOBAL_BM80));
+    assert!(!legacy.has_function(GLOBAL_BM20_WEIGHTED));
     let legacy_opt_ins = opt_in_calls();
     drop(legacy);
 
     manifest["kernels"]
         .as_array_mut()
         .unwrap()
-        .extend([bm20, bm80]);
+        .extend([bm20, bm80, weighted]);
     std::fs::write(&path, manifest.to_string()).unwrap();
     mock::clear_calls();
     let wave5 = Inkling2Kernels::load(&ctx, &dirs).unwrap();
     assert!(wave5.supports_swa_slot_stride(SWA_BM20_SPLIT));
     assert!(wave5.has_function(GLOBAL_BM80));
+    assert!(wave5.has_function(GLOBAL_BM20_WEIGHTED));
     let config = wave5.config(
         GLOBAL_BM80,
         [4, 16, 8],
@@ -2163,6 +2172,7 @@ fn ik22_attention_packs_load_with_bm80_dynamic_smem_opt_in() {
     for (name, warps, shared) in [
         (SWA_BM20_SPLIT, 8, 0),
         (SWA_BM20_SPLIT, 4, 1),
+        (GLOBAL_BM20_WEIGHTED, 8, 0),
         (GLOBAL_BM80, 4, 92_800),
         (GLOBAL_BM80, 8, 92_799),
         (GLOBAL_BM80, 8, 99 * 1024 + 1),

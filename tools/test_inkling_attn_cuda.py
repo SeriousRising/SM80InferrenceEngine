@@ -11,6 +11,7 @@ against the exact mathematical oracles in `tools/reference_inkling2.py`:
   - `inkling_global_attn_split_cuda` + `inkling_global_prefill_bm5_cuda` + `inkling_global_attn_merge_cuda`
     (split-K, `BM_Q=5`, `pos > 8192`, empty splits, `T=1/4/8/256`)
   - `inkling_{swa,global}_prefill_bm20_cuda` (four query-owning warps, partial groups and splits)
+  - `inkling_global_prefill_bm20_weighted_cuda` (weighted splits, reversed query groups)
   - `inkling_swa_prefill_bm20_split_cuda` + `inkling_global_prefill_bm80_cuda`
   - `dspark_ctx_kv_rope_cache_cuda` + `dspark_bidir_block_attn_cuda` (NeoX RoPE, SWA ring +
     Global persistent KV, bidirectional block-8 unmasked attention)
@@ -92,6 +93,10 @@ MAX_ABS_TOL_PREP = 5e-3
 # second sequence crosses the SWA ring and the global relative-bias boundary.
 BM20_GROUP_PAIRS = ((1, 5), (6, 13), (19, 20))
 BM20_SPLITS = (1, 4, 16)
+BM20_WEIGHTED_KERNEL = "inkling_global_prefill_bm20_weighted_cuda"
+BM20_WEIGHTED_SPLITS = (1, 2, 3, 4, 6, 8, 16)
+BM20_WEIGHTED_REL_EXTENTS = (0, REL_EXTENT)
+EMPTY_SPLIT_SINK = 0.0439453125  # BF16 value that loses a float32 ULP in the log-base round trip.
 BM80_KERNEL = "inkling_global_prefill_bm80_cuda"
 BM80_MAX_DYNAMIC_SMEM_BYTES = 99 * 1024
 BM80_SPLITS = (1, 4, 16)
@@ -201,6 +206,19 @@ def bm80_prefill_cases():
            np.array([1033, 1030, 1032, 1036, 1040, *range(2**31 - 5, 2**31), 1023], dtype=np.int32))
 
 
+def bm20_weighted_prefill_cases():
+    yield from bm20_prefill_cases()
+    yield ("mixed_band_multiple_groups", [0, 21], np.zeros(21, dtype=np.int32),
+           np.arange(2046, 2067, dtype=np.int32))
+    yield ("cancellation_keys", [0, 1], np.zeros(1, dtype=np.int32), np.array([1056], dtype=np.int32))
+
+
+def bm20_weighted_cancellation_inputs():
+    return swa_split_cancellation_inputs(
+        1056, dominant_key=False, dominant_logit=EMPTY_SPLIT_SINK, stride=1057,
+    )
+
+
 def swa_splits_for_width(width: int, groups: int, pos: int, sm_count: int) -> int:
     choose_splits = swa_bm20_attn_splits if width == BM20_Q else swa_fast_attn_splits
     return choose_splits(groups, pos, SLIDING_WINDOW, sm_count)
@@ -284,6 +302,16 @@ def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> 
                 "global_splits": list(BM20_SPLITS),
             }
             for label, seq_starts, _, positions in bm20_prefill_cases()
+        ],
+        "bm20_weighted_prefill_matrix": [
+            {
+                "case": label,
+                "group_lengths": build_prefill_groups(seq_starts, BM20_Q)[1],
+                "position_range": [int(positions.min()), int(positions.max())],
+                "global_splits": list(BM20_WEIGHTED_SPLITS),
+                "rel_extents": list(BM20_WEIGHTED_REL_EXTENTS),
+            }
+            for label, seq_starts, _, positions in bm20_weighted_prefill_cases()
         ],
         "bm80_prefill_matrix": [
             {
@@ -510,7 +538,7 @@ def reference_inkling_attn(
     m, heads, d = q.shape
     kv_heads = k_cache.shape[2]
     group = heads // kv_heads
-    rel_logits = bf16_round(
+    rel_logits = None if rel_extent <= 0 else bf16_round(
         (r.astype(np.float64) @ rel_proj.astype(np.float64)).astype(np.float32)
     )
     out = np.zeros((m, heads, d), dtype=np.float32)
@@ -539,9 +567,10 @@ def reference_inkling_attn(
                 (q[row, h].astype(np.float64) @ k_seq[:, kh].astype(np.float64).T).astype(np.float32)
                 * np.float32(scale)
             ).astype(np.float32)
-            in_band = (dists >= 0) & (dists < rel_extent)
-            bias = np.where(in_band, rel_logits[row, h, np.clip(dists, 0, rel_extent - 1)], np.float32(0.0))
-            scores = (scores + bias).astype(np.float32)
+            if rel_logits is not None:
+                in_band = (dists >= 0) & (dists < rel_extent)
+                bias = np.where(in_band, rel_logits[row, h, np.clip(dists, 0, rel_extent - 1)], np.float32(0.0))
+                scores = (scores + bias).astype(np.float32)
             all_scores = np.concatenate([scores, np.array([sink_logits[row, h]], dtype=np.float32)])
             probs = softmax_f32(all_scores, axis=-1)[:s_len]
             attn_h = bf16_round((probs.astype(np.float64) @ v_seq[:, kh].astype(np.float64)).astype(np.float32))
@@ -778,6 +807,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         "swa_chunk_wrap": [],
         "swa_split": [],
         "global_prefill_bm20": [],
+        "global_prefill_bm20_weighted": [],
         "global_prefill_bm80": [],
         "global_attn": [],
         "global_prefill_bm5": [],
@@ -1134,19 +1164,21 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
             (1, bm5_global_attn_splits(len(build_bm5_groups([0, 256])[0]), 2047, sm_count)),
         ),
     ]
-    for group_size, global_cases in (
-        (BM_Q, bm5_global_cases),
-        (BM20_Q, ((*case, BM20_SPLITS) for case in bm20_prefill_cases())),
-        (BM80_Q, ((*case, BM80_SPLITS) for case in bm80_prefill_cases())),
+    for group_size, use_weighted, global_cases in (
+        (BM_Q, False, ((*case, REL_EXTENT) for case in bm5_global_cases)),
+        (BM20_Q, False, ((*case, BM20_SPLITS, REL_EXTENT) for case in bm20_prefill_cases())),
+        (BM80_Q, False, ((*case, BM80_SPLITS, REL_EXTENT) for case in bm80_prefill_cases())),
+        (BM20_Q, True, ((*case, BM20_WEIGHTED_SPLITS, extent)
+                       for case, extent in product(bm20_weighted_prefill_cases(), BM20_WEIGHTED_REL_EXTENTS))),
     ):
-        kernel_name = f"inkling_global_prefill_bm{group_size}_cuda"
+        kernel_name = BM20_WEIGHTED_KERNEL if use_weighted else f"inkling_global_prefill_bm{group_size}_cuda"
         if kernel_name not in fns:
             results["skipped_kernels"].append(kernel_name)
             continue
-        projection_np, projection_t = projections[group_size]
         entry = fns[kernel_name]
         spec, _ = entry
-        for label, seq_starts, slots, positions, splits_list in global_cases:
+        for label, seq_starts, slots, positions, splits_list, rel_extent in global_cases:
+            projection_np, projection_t = projections[group_size]
             key_np, value_np = gk2_np, gv2_np
             key_t, value_t = gk2_t, gv2_t
             stride = g_stride
@@ -1159,9 +1191,15 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
             g_starts, g_lens = build_prefill_groups(seq_starts, group_size)
             num_groups = len(g_starts)
             q_np, r_np, sink_np, gate_np = prefill_inputs(m, group_size)
+            if use_weighted and positions[:g_lens[0]].max() < BN:
+                sink_np[:g_lens[0]] = EMPTY_SPLIT_SINK
+            if label == "cancellation_keys":
+                q_np, r_np, projection_np, sink_np, gate_np, key_np, value_np = bm20_weighted_cancellation_inputs()
+                stride = key_np.shape[1]
+                projection_t, key_t, value_t = (_np_to_bf16_tensor(x, device) for x in (projection_np, key_np, value_np))
             ref = reference_inkling_attn(
                 q_np, r_np, projection_np, sink_np, gate_np, key_np, value_np, slots, positions,
-                is_sliding=False,
+                is_sliding=False, rel_extent=rel_extent,
             )
             q_t = _np_to_bf16_tensor(q_np, device)
             r_t = _np_to_bf16_tensor(r_np, device)
@@ -1186,7 +1224,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                         spec["shared_memory_bytes"],
                         [
                             q_t, r_t, projection_t, sink_t, key_t, value_t, slots_t, pos_t,
-                            gs_t, gl_t, p_o, p_m, p_l, stride, REL_EXTENT, s, scale,
+                            gs_t, gl_t, p_o, p_m, p_l, stride, rel_extent, s, scale,
                         ],
                         stream,
                     )
@@ -1202,23 +1240,30 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 run_global_prefill()
                 torch.cuda.synchronize(device)
                 err = float(np.max(np.abs(_bf16_tensor_to_np(out_t) - ref)))
-                if not err <= MAX_ABS_TOL_BF16:
+                tol = 2e-4 if label == "cancellation_keys" else MAX_ABS_TOL_BF16
+                if not err <= tol:
                     raise AssertionError(f"{kernel_name} {label} splits={splits}: max_abs_err={err}")
                 if group_size in (BM20_Q, BM80_Q) and splits > 1 and positions[:g_lens[0]].max() < BN:
                     # The short slot has only one KV tile. Splits 1..s-2 are
                     # empty and split 0 owns the sink even when it owns no tile.
                     rows = slice(0, g_lens[0])
                     np.testing.assert_array_equal(p_l[rows, 0].cpu().numpy(), 1)
-                    np.testing.assert_allclose(p_m[rows, 0].cpu().numpy(), sink_np[rows], atol=1e-6)
+                    sink_max = p_m[rows, 0].cpu().numpy()
+                    if use_weighted:
+                        np.testing.assert_array_equal(sink_max, sink_np[rows])
+                    else:
+                        np.testing.assert_allclose(sink_max, sink_np[rows], atol=1e-6)
                     np.testing.assert_array_equal(p_l[rows, 1:-1].cpu().numpy(), 0)
                     np.testing.assert_array_equal(p_m[rows, 1:-1].cpu().numpy(), -np.inf)
                     np.testing.assert_array_equal(p_o[rows, :-1].cpu().numpy(), 0)
                 us = _time_us(run_global_prefill)
-                results[f"global_prefill_bm{group_size}"].append({
+                result_key = "global_prefill_bm20_weighted" if use_weighted else f"global_prefill_bm{group_size}"
+                results[result_key].append({
                     "case": label,
                     "m": m,
                     "num_groups": num_groups,
                     "splits": splits,
+                    "rel_extent": rel_extent,
                     "max_abs_err": round(err, 6),
                     "us": round(us, 2),
                 })

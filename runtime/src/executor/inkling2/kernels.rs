@@ -180,10 +180,11 @@ const INKLING_ATTN_REQUIRED: [&str; 4] = [
 pub(super) const SWA_SPLIT: &str = "inkling_swa_attn_split_cuda";
 pub(super) const SWA_BM5_SPLIT: &str = "inkling_swa_prefill_bm5_split_cuda";
 pub(super) const SWA_BM20_SPLIT: &str = "inkling_swa_prefill_bm20_split_cuda";
+pub(super) const GLOBAL_BM20_WEIGHTED: &str = "inkling_global_prefill_bm20_weighted_cuda";
 pub(super) const GLOBAL_BM80: &str = "inkling_global_prefill_bm80_cuda";
 const GLOBAL_BM80_SMEM_BYTES: u32 = 92_800;
 
-const INKLING_ATTN_OPTIONAL: [&str; 11] = [
+const INKLING_ATTN_OPTIONAL: [&str; 12] = [
     "inkling_rel_logits_cuda",
     "inkling_swa_prefill_bm5_cuda",
     "inkling_global_prefill_bm5_cuda",
@@ -191,6 +192,7 @@ const INKLING_ATTN_OPTIONAL: [&str; 11] = [
     "dspark_bidir_block_attn_cuda",
     "inkling_swa_prefill_bm20_cuda",
     "inkling_global_prefill_bm20_cuda",
+    GLOBAL_BM20_WEIGHTED,
     SWA_SPLIT,
     SWA_BM5_SPLIT,
     SWA_BM20_SPLIT,
@@ -1475,7 +1477,10 @@ fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ("rel_extent", "i32"),
             ("scale", "fp32"),
         ],
-        "inkling_global_prefill_bm5_cuda" | "inkling_global_prefill_bm20_cuda" | GLOBAL_BM80 => &[
+        "inkling_global_prefill_bm5_cuda"
+        | "inkling_global_prefill_bm20_cuda"
+        | GLOBAL_BM20_WEIGHTED
+        | GLOBAL_BM80 => &[
             ("q_ptr", "*bf16"),
             ("r_ptr", "*bf16"),
             ("rel_proj_ptr", "*bf16"),

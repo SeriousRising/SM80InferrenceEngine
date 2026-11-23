@@ -71,6 +71,7 @@ STATIC_SMEM_BUDGETS: dict[str, int] = {
     "inkling_swa_prefill_bm20_cuda": 37_104,
     "inkling_swa_prefill_bm20_split_cuda": 43_008,
     "inkling_global_prefill_bm20_cuda": 38_128,
+    "inkling_global_prefill_bm20_weighted_cuda": 38_912,
     "inkling_global_prefill_bm80_cuda": 0,
     "dspark_ctx_kv_rope_cache_cuda": 0,
     "dspark_bidir_block_attn_cuda": 23_936,
@@ -328,6 +329,14 @@ KERNEL_CONFIGS: list[
             ("global", GLOBAL_PREFILL_BM5_ARGUMENTS, "(M, N, 8)", {}),
         )
     ],
+    (
+        "inkling_global_prefill_bm20_weighted_cuda", REL_ATTN_CUBIN, GLOBAL_PREFILL_BM5_ARGUMENTS,
+        NUM_WARPS, 2, 0, "(M, N, 8)",
+        {
+            "HEADS": HEADS, "KV_HEADS": KV_HEADS, "GQA": GQA, "D": HEAD_DIM,
+            "D_REL": D_REL, "REL_EXTENT": REL_EXTENT, "BN": BN, "BM_Q": BM20_Q,
+        },
+    ),
     (
         "inkling_global_prefill_bm80_cuda", REL_ATTN_CUBIN, GLOBAL_PREFILL_BM5_ARGUMENTS,
         8, 2, BM80_DYNAMIC_SMEM_BYTES, "(M, N, 8)",
@@ -621,6 +630,7 @@ def verify_ptxas_stats(
             "inkling_swa_prefill_bm20_cuda",
             "inkling_swa_prefill_bm20_split_cuda",
             "inkling_global_prefill_bm20_cuda",
+            "inkling_global_prefill_bm20_weighted_cuda",
             "inkling_global_prefill_bm80_cuda",
         ):
             limit = 255 if name == "inkling_global_prefill_bm80_cuda" else 168

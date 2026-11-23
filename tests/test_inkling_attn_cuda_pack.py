@@ -18,6 +18,7 @@ from tools import inkling_attn_cuda, test_inkling_attn_cuda
 from tools.reference_inkling2 import bf16_round
 
 ROOT = Path(__file__).resolve().parents[1]
+PRE_IK33_BASELINE = "297175c46768f375ebf060d82b19651a60e6d20d"
 
 SAMPLE_PTXAS_BY_CUBIN = {
     inkling_attn_cuda.QKV_PREP_CUBIN: """\
@@ -67,6 +68,10 @@ ptxas info    : Function properties for inkling_swa_prefill_bm20_cuda
 ptxas info    : Used 167 registers, used 1 barriers, 37104 bytes smem, 464 bytes cmem[0]
 ptxas info    : Compiling entry function 'inkling_global_prefill_bm20_cuda' for 'sm_80'
 ptxas info    : Function properties for inkling_global_prefill_bm20_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 166 registers, used 1 barriers, 38128 bytes smem, 472 bytes cmem[0]
+ptxas info    : Compiling entry function 'inkling_global_prefill_bm20_weighted_cuda' for 'sm_80'
+ptxas info    : Function properties for inkling_global_prefill_bm20_weighted_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 166 registers, used 1 barriers, 38128 bytes smem, 472 bytes cmem[0]
 ptxas info    : Compiling entry function 'inkling_swa_prefill_bm20_split_cuda' for 'sm_80'
@@ -1492,7 +1497,8 @@ int main(int argc, char** argv) {
     assert(argc >= 5 && argc <= 7);
     const std::string dir = argv[1];
     const int mode = std::stoi(argv[2]);
-    const bool swa = mode != 0, split_out = mode != 1;
+    const bool weighted = mode == 3;
+    const bool swa = mode == 1 || mode == 2, split_out = mode != 1;
     const int splits = std::stoi(argv[3]), stride = std::stoi(argv[4]);
     const int width = argc >= 6 ? std::stoi(argv[5]) : 20;
     const int window = argc == 7 ? std::stoi(argv[6]) : 1024;
@@ -1501,6 +1507,7 @@ int main(int argc, char** argv) {
     auto k = read_bf("k"), v = read_bf("v"), gate = read_bf("gate");
     auto slots = read_bin<int>(dir + "/slots.bin"), pos = read_bin<int>(dir + "/pos.bin");
     auto starts = read_bin<int>(dir + "/starts.bin"), lens = read_bin<int>(dir + "/lens.bin");
+    gridDim.x = static_cast<unsigned>(starts.size());
     std::vector<__nv_bfloat16> out(q.size(), {0x7fc0});
     std::vector<float> o(q.size() * splits, NAN), m(sink.size() * splits, NAN), l(m.size(), NAN);
     const float scale = 1.0f / std::sqrt(128.0f);
@@ -1542,12 +1549,18 @@ int main(int argc, char** argv) {
             } else {
                 blockIdx = {grp, static_cast<unsigned>(split), kh};
                 assert(width == 20 || width == 80);
-                auto fn = width == 80 ? device::inkling_global_prefill_bm80_cuda
-                                      : device::inkling_global_prefill_bm20_cuda;
+                auto fn = weighted ? device::inkling_global_prefill_bm20_weighted_cuda
+                                   : width == 80 ? device::inkling_global_prefill_bm80_cuda
+                                                 : device::inkling_global_prefill_bm20_cuda;
                 run_block([&] { fn(
                     q.data(), r.data(), proj.data(), sink.data(), k.data(), v.data(), slots.data(),
-                    pos.data(), starts.data(), lens.data(), o.data(), m.data(), l.data(), stride, 1024, splits, scale);
+                    pos.data(), starts.data(), lens.data(), o.data(), m.data(), l.data(),
+                    stride, weighted ? window : 1024, splits, scale);
                 }, width == 80 ? 256 : 128);
+                if (weighted && grp == 0 && split == 0 && starts.size() > 1) {
+                    assert(std::isnan(l[starts.front() * splits * 24 + kh * 3]));
+                    assert(!std::isnan(l[starts.back() * splits * 24 + kh * 3]));
+                }
             }
         }
     }
@@ -1629,7 +1642,7 @@ class InklingAttnCudaPackTest(unittest.TestCase):
                 manifest["target"],
                 {"backend": "cuda", "architecture": 80, "warp_size": 32},
             )
-            self.assertEqual(len(manifest["kernels"]), 15)
+            self.assertEqual(len(manifest["kernels"]), 16)
             expected_names = [
                 "inkling_qkv_prep_cuda",
                 "inkling_rel_logits_cuda",
@@ -1640,6 +1653,7 @@ class InklingAttnCudaPackTest(unittest.TestCase):
                 "inkling_global_prefill_bm5_cuda",
                 "inkling_swa_prefill_bm20_cuda",
                 "inkling_global_prefill_bm20_cuda",
+                "inkling_global_prefill_bm20_weighted_cuda",
                 "inkling_global_prefill_bm80_cuda",
                 "inkling_swa_attn_split_cuda",
                 "inkling_swa_prefill_bm5_split_cuda",
@@ -1675,6 +1689,9 @@ class InklingAttnCudaPackTest(unittest.TestCase):
 
             bm80 = kernels["inkling_global_prefill_bm80_cuda"]
             bm20 = kernels["inkling_global_prefill_bm20_cuda"]
+            weighted = kernels["inkling_global_prefill_bm20_weighted_cuda"]
+            for field in ("arguments", "grid", "constexprs", "cubin"):
+                self.assertEqual(weighted[field], bm20[field])
             self.assertEqual(bm80["arguments"], bm20["arguments"])
             self.assertEqual(bm80["grid"], bm20["grid"])
             self.assertEqual(bm80["constexprs"], dict(bm20["constexprs"], BM_Q=80))
@@ -1711,7 +1728,7 @@ class InklingAttnCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 15 kernels", proc.stdout)
+            self.assertIn("wrote 16 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -1720,7 +1737,7 @@ class InklingAttnCudaPackTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             manifest = inkling_attn_cuda.build_inkling_attn_cuda(Path(tmp))
         stats = manifest["ptxas"]
-        self.assertEqual(len(stats), 15)
+        self.assertEqual(len(stats), 16)
         self.assertEqual(set(stats), {kernel["name"] for kernel in manifest["kernels"]})
         for name, info in stats.items():
             with self.subTest(kernel=name):
@@ -1736,7 +1753,46 @@ class InklingAttnCudaPackTest(unittest.TestCase):
             self.assertEqual(stats[name]["smem_bytes"], inkling_attn_cuda.STATIC_SMEM_BUDGETS[name])
             self.assertLessEqual(stats[name]["registers"], 168)
         self.assertLessEqual(stats["inkling_swa_prefill_bm20_split_cuda"]["registers"], 168)
+        weighted = stats["inkling_global_prefill_bm20_weighted_cuda"]
+        self.assertLessEqual(weighted["registers"], 168)
+        self.assertLessEqual(weighted["smem_bytes"], 38_912)
         self.assertLessEqual(stats["inkling_global_prefill_bm80_cuda"]["registers"], 255)
+
+    @unittest.skipUnless(os.environ.get("NVCC"), "set NVCC to compile the SM80 pack")
+    def test_nvcc_preserves_all_pre_ik33_kernel_text_sections(self) -> None:
+        def text_sections(cubin: Path) -> dict[str, bytes]:
+            report = subprocess.check_output(["readelf", "-SW", str(cubin)], text=True, stderr=subprocess.PIPE)
+            image = cubin.read_bytes()
+            sections = {}
+            for name, offset, size in re.findall(r"\]\s+((?:\.text\.)\S+)\s+PROGBITS\s+\w+\s+(\w+)\s+(\w+)", report):
+                start = int(offset, 16)
+                sections[name] = image[start:start + int(size, 16)]
+            return sections
+
+        baseline_commit = subprocess.run(
+            ["git", "cat-file", "-e", f"{PRE_IK33_BASELINE}^{{commit}}"], cwd=ROOT, capture_output=True,
+        )
+        if baseline_commit.returncode:
+            self.skipTest(f"pre-IK33 baseline commit {PRE_IK33_BASELINE} is unavailable in this checkout")
+        nvcc = os.environ["NVCC"]
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            inkling_attn_cuda.build_inkling_attn_cuda(d, nvcc=nvcc)
+            compared = 0
+            for cubin, source in inkling_attn_cuda.CUBIN_SOURCES:
+                old_source = d / source.name
+                old_source.write_bytes(subprocess.check_output(
+                    ["git", "show", f"{PRE_IK33_BASELINE}:{source.relative_to(ROOT)}"], cwd=ROOT,
+                ))
+                old_cubin = d / f"baseline-{cubin}"
+                inkling_attn_cuda.compile_cubin(nvcc, old_source, old_cubin)
+                before, after = text_sections(old_cubin), text_sections(d / cubin)
+                added = {f".text.{test_inkling_attn_cuda.BM20_WEIGHTED_KERNEL}"} if cubin == inkling_attn_cuda.REL_ATTN_CUBIN else set()
+                self.assertEqual(set(after), set(before) | added)
+                for name, old_text in before.items():
+                    self.assertTrue(old_text and after[name] == old_text, f"{cubin}: {name} changed")
+                compared += len(before)
+            self.assertEqual(compared, 15)
 
     def test_ptxas_verifier_rejects_spills_and_oversized_smem(self) -> None:
         combined = "\n".join(SAMPLE_PTXAS_BY_CUBIN.values())
@@ -1900,7 +1956,7 @@ class InklingAttnCudaPackTest(unittest.TestCase):
             )
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(len(payload["kernels"]), 15)
+            self.assertEqual(len(payload["kernels"]), 16)
             self.assertEqual(payload["geometry"]["BM_Q"], 5)
             self.assertIn("bm5_prefill_matrix", payload)
             split_cases = payload["swa_split_bench_matrix"]
@@ -1913,6 +1969,10 @@ class InklingAttnCudaPackTest(unittest.TestCase):
             self.assertEqual(cases[-2]["case"], "noncontiguous_positions")
             self.assertEqual(cases[-1]["position_range"][-1], 2**31 - 1)
             self.assertTrue(all(c["global_splits"] == [1, 4, 16] for c in cases))
+            weighted_cases = payload["bm20_weighted_prefill_matrix"]
+            self.assertTrue(all(c["global_splits"] == [1, 2, 3, 4, 6, 8, 16] for c in weighted_cases))
+            self.assertTrue(all(c["rel_extents"] == [0, 1024] for c in weighted_cases))
+            self.assertEqual(weighted_cases[-1]["case"], "cancellation_keys")
             bm80_cases = payload["bm80_prefill_matrix"]
             self.assertEqual([c["group_lengths"] for c in bm80_cases[:6]], [[1], [5], [17], [40], [79], [80]])
             self.assertEqual(bm80_cases[6]["slots"], [0, 33, 113])
@@ -2011,6 +2071,7 @@ class InklingAttnCudaPackTest(unittest.TestCase):
             if name in (
                 "inkling_swa_attn_split_cuda", "inkling_swa_prefill_bm5_split_cuda",
                 "inkling_swa_prefill_bm20_split_cuda", "inkling_global_prefill_bm80_cuda",
+                "inkling_global_prefill_bm20_weighted_cuda",
             ):
                 types = {
                     "*bf16": "const __nv_bfloat16* __restrict__",
@@ -2489,6 +2550,118 @@ namespace device {
             "-I", self._host_bin_dir.name, str(d / "host_bm20.cpp"), "-o", str(exe),
         ], check=True)
         return exe
+
+    def test_bm20_weighted_partition_covers_each_tile_exactly_once(self) -> None:
+        cuda = inkling_attn_cuda.REL_ATTN_SOURCE.read_text()
+        start = cuda.index("__device__ __forceinline__ int32_t bm20_weighted_tile_boundary(")
+        end = cuda.index("\n}\n", start) + 3
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            src, exe = d / "partition.cpp", d / "partition"
+            src.write_text(
+                "#include <cassert>\n#include <cstdint>\n#include <initializer_list>\n"
+                "#define __device__\n#define __forceinline__\n" + cuda[start:end] + r"""
+int expected(int split, int splits, int tiles, int first_rel) {
+    const int64_t cut = int64_t{first_rel} * 4;
+    const int64_t total = cut + int64_t{tiles - first_rel} * 9;
+    const __int128 target = static_cast<__int128>(split) * total / splits;
+    return target <= cut ? int(target / 4) : first_rel + int((target - cut) / 9);
+}
+
+int main() {
+    for (int tiles = 0; tiles <= 96; ++tiles) {
+        for (int first_rel = 0; first_rel <= tiles; ++first_rel) {
+            for (int splits = 1; splits <= 40; ++splits) {
+                int previous = bm20_weighted_tile_boundary(0, splits, tiles, first_rel);
+                assert(previous == 0);
+                for (int split = 1; split <= splits; ++split) {
+                    const int next = bm20_weighted_tile_boundary(split, splits, tiles, first_rel);
+                    assert(previous <= next && next <= tiles);
+                    assert(next == expected(split, splits, tiles, first_rel));
+                    previous = next;
+                }
+                assert(previous == tiles);
+            }
+        }
+    }
+    for (int tiles : {0, 1, INT32_MAX / 2, INT32_MAX - 1, INT32_MAX}) {
+        for (int first_rel : {0, tiles / 2, tiles}) {
+            for (int splits : {1, 16, INT32_MAX / 2, INT32_MAX - 1, INT32_MAX}) {
+                for (int split : {0, 1, splits / 2, splits - 1, splits}) {
+                    assert(bm20_weighted_tile_boundary(split, splits, tiles, first_rel) ==
+                           expected(split, splits, tiles, first_rel));
+                }
+            }
+        }
+    }
+}
+""",
+            )
+            subprocess.run([
+                "g++", "-std=c++17", "-O2", "-fsanitize=signed-integer-overflow",
+                "-fno-sanitize-recover=signed-integer-overflow", str(src), "-o", str(exe),
+            ], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_bm20_weighted_host_split_partials_and_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            exe = self._build_host_attention(d, verify_rel_bias=True)
+            splits_to_test = test_inkling_attn_cuda.BM20_WEIGHTED_SPLITS
+            heads = slice(9, 12)
+            for cancellation in (False, True):
+                if cancellation:
+                    q, r, proj, sink, gate, k, v = test_inkling_attn_cuda.bm20_weighted_cancellation_inputs()
+                    pos = np.array([1056], dtype=np.int32)
+                else:
+                    pos = np.array([0, 2, 1, 2047, 2052, 2046, *range(2053, 2070), 2**31 - 2, 2**31 - 1],
+                                   dtype=np.int32)
+                    q = gate = np.zeros((len(pos), 24, 128), dtype=np.float32)
+                    r = np.zeros((len(pos), 24, 16), dtype=np.float32)
+                    proj = np.zeros((16, 1024), dtype=np.float32)
+                    sink = np.zeros((len(pos), 24), dtype=np.float32)
+                    sink[:3] = test_inkling_attn_cuda.EMPTY_SPLIT_SINK
+                    k = np.zeros((1, 2100, 8, 128), dtype=np.float32)
+                    v = np.ones_like(k)
+                stride = k.shape[1]
+                slots = np.zeros_like(pos)
+                starts, lens = inkling_attn_cuda.build_prefill_groups([0, len(pos)] if cancellation else [0, 3, len(pos)], 20)
+                for name, data in (("q", q), ("r", r), ("rel_proj", proj), ("sink", sink), ("gate", gate), ("k", k), ("v", v)):
+                    _f32_to_bf16_u16(data).tofile(d / f"{name}.bin")
+                for name, data in (("starts", starts), ("lens", lens), ("pos", pos), ("slots", slots)):
+                    np.asarray(data, dtype=np.int32).tofile(d / f"{name}.bin")
+
+                for extent in test_inkling_attn_cuda.BM20_WEIGHTED_REL_EXTENTS:
+                    ref = test_inkling_attn_cuda.reference_inkling_attn(
+                        q[:, heads], r[:, heads], proj, sink[:, heads], gate[:, heads],
+                        k[:, :, 3:4], v[:, :, 3:4], slots, pos, is_sliding=False, rel_extent=extent,
+                    )
+                    for splits in splits_to_test:
+                        with self.subTest(cancellation=cancellation, extent=extent, splits=splits):
+                            subprocess.run([str(exe), str(d), "3", str(splits), str(stride), "20", str(extent)], check=True)
+                            out = _bf16_u16_to_f32(np.fromfile(d / "out.bin", dtype=np.uint16)).reshape(q.shape)
+                            np.testing.assert_allclose(out[:, heads], ref, rtol=0, atol=2e-4 if cancellation else 4e-3)
+                            if cancellation:
+                                continue
+                            shape = (len(pos), splits, 24)
+                            norms = np.fromfile(d / "l.bin", np.float32).reshape(shape)[:, :, heads]
+                            if splits > 1:
+                                maxima = np.fromfile(d / "m.bin", np.float32).reshape(shape)
+                                partials = np.fromfile(d / "o.bin", np.float32).reshape(*shape, 128)
+                                np.testing.assert_array_equal(maxima[:3, 0, heads], sink[:3, heads])
+                                np.testing.assert_array_equal(norms[:3, 0], 1.0)
+                                np.testing.assert_array_equal(partials[:3, 0, heads], 0.0)
+                            for start, length in zip(starts[1:], lens[1:]):
+                                positions = pos[start:start + length].astype(np.int64)
+                                key_ends = np.minimum(positions + 1, stride)
+                                tiles = (int(key_ends.max()) + 31) // 32
+                                first_rel = min(tiles, max(0, int(positions.min()) - (extent - 1)) // 32) if extent else tiles
+                                weight = np.cumsum([0, *([4] * first_rel), *([9] * (tiles - first_rel))])
+                                targets = np.arange(splits + 1) * weight[-1] // splits
+                                cuts = 32 * (np.searchsorted(weight, targets, side="right") - 1)
+                                expected = np.diff(np.minimum(key_ends[:, None], cuts), axis=1)
+                                expected[:, 0] += 1  # All logits equal zero, including the sink.
+                                np.testing.assert_array_equal(norms[start:start + length], np.repeat(expected[..., None], 3, axis=2))
 
     def test_bm20_cuda_host_fragment_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
