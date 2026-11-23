@@ -1,5 +1,11 @@
 # Next steps
 
+## Inkling-2-Mini Wave 11
+
+| Unit | Scope & Verified Evidence | State | Subagent model, effort and review rounds |
+|---|---|---|---|
+| **IK46** | The m64 Marlin MoE aligner traps before writing on insufficient output capacity and fills unused expert slots with `-1`, including at `M=0`. NVCC 12.9 reports 47 registers and 8,992 B static shared memory for the aligner, zero stack and spills across 58 entries, and 49 legacy `.text` matches against `75c3f6cf`. | Round 1 fix verified locally. Device execution pending. | Codex GPT-6.2 Sol high for the fix. One review round received. |
+
 ## November 23 Inkling-2-Mini Wave-9 (`IK37`–`IK40`) Fast Split-K Merge, `vec4` `MessageGate` & Startup `cuBLASLt` Autotune Complete (`main` `d1dc40f`; Colab A100 Qualified, Wave 10 Active)
 
 Experiment workspace: `.local/hillclimb-inkling2/` (`THEORY.md`, `scripts/run_wave9_a100_qualify.py` defaulting to dry-run, `results/wave9-a100/` across 65 runs: 28 single-lever screening + 2 calibration probes + 2 `nsys` + 6 interleaved `sm80-serve` + 27 interleaved `sm80-generate` on `NVIDIA A100-SXM4-80GB`). Committed Colab A100 (`80 GiB` HBM2e, `108` SMs, `400 W`, `dp=1`) receipt: [`baselines/2026-11-23-inkling2-wave9-a100.json`](baselines/2026-11-23-inkling2-wave9-a100.json) (recorded separately from VM131 `2×` CMP 170HX `74`-SM `175 W` `DP=2` receipt [`baselines/2026-11-22-inkling2-wave2-wave3-vm131.json`](baselines/2026-11-22-inkling2-wave2-wave3-vm131.json) and 40 GiB Wave-7 receipt [`baselines/2026-11-23-inkling2-wave7-a100.json`](baselines/2026-11-23-inkling2-wave7-a100.json) per [`docs/colab-a100-dev.md`](docs/colab-a100-dev.md)). VM131 production `:18420` (`sm80-serve-all21`, `pid 3738679`) remained untouched.

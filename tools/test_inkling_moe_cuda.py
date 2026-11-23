@@ -742,7 +742,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
         got_s = s_out.cpu().numpy().reshape(-1)
         assert np.array_equal(got_s, ref_s), f"process_scales mismatch on {label}"
 
-    # 2. Check the E=128/K=8 aligners, including the untouched tail. The host
+    # 2. Check the E=128/K=8 layouts and unused slots. The host
     # test covers M = 1025 because a trap invalidates the CUDA context.
     poison = POISON
     timings_us: dict[str, dict[str, float]] = {}
@@ -769,6 +769,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
                 if block_size == 64:
                     sorted_dev[:ref_total] = torch.tensor(ref_sorted, dtype=torch.int32, device=device)
                     experts_dev[:len(ref_experts)] = torch.tensor(ref_experts, dtype=torch.int32, device=device)
+                    experts_dev[len(ref_experts):max_blocks].fill_(-1)
                     total_dev.fill_(ref_total)
                 else:
                     launch_align(stream)

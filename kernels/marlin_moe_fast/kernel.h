@@ -207,12 +207,13 @@ __device__ __forceinline__ void marlin_moe_align_e128_k8_impl(
 }
 
 #ifdef __CUDACC__
-template <int moe_block_size, int pairs_per_lane>
+template <int moe_block_size, int pairs_per_lane, bool validate_capacity_and_fill_unused = false>
 __device__ __forceinline__ void marlin_moe_align_fast_e128_k8_impl(
     const int32_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
     int32_t* __restrict__ expert_ids,
-    int32_t* __restrict__ total_tokens_post_pad, int tokens) {
+    int32_t* __restrict__ total_tokens_post_pad, int tokens,
+    int max_num_tokens_padded = 0, int max_num_m_blocks = 0) {
   constexpr int experts = 128;
   constexpr int threads = 1024;
   constexpr int warp_pairs = 32 * pairs_per_lane;
@@ -221,9 +222,11 @@ __device__ __forceinline__ void marlin_moe_align_fast_e128_k8_impl(
   __shared__ int warp_sums[4];
 
   const int tid = threadIdx.x;
-  if (tokens == 0) {
-    if (tid == 0) *total_tokens_post_pad = 0;
-    return;
+  if constexpr (!validate_capacity_and_fill_unused) {
+    if (tokens == 0) {
+      if (tid == 0) *total_tokens_post_pad = 0;
+      return;
+    }
   }
   const int pairs = tokens * 8;
   const int active_warps = (pairs + warp_pairs - 1) / warp_pairs;
@@ -312,12 +315,22 @@ __device__ __forceinline__ void marlin_moe_align_fast_e128_k8_impl(
     offsets[tid] = offset;
     if (tid == experts - 1) {
       offsets[experts] = offset + padded;
-      *total_tokens_post_pad = offset + padded;
+      if constexpr (!validate_capacity_and_fill_unused) {
+        *total_tokens_post_pad = offset + padded;
+      }
     }
   }
   __syncthreads();
 
   const int total = offsets[experts];
+  if constexpr (validate_capacity_and_fill_unused) {
+    const int total_m_blocks = total / moe_block_size;
+    if (total > max_num_tokens_padded || total_m_blocks > max_num_m_blocks) __trap();
+    if (tid == 0) *total_tokens_post_pad = total;
+    for (unsigned b = total_m_blocks + tid; b < static_cast<unsigned>(max_num_m_blocks); b += threads) {
+      expert_ids[b] = -1;
+    }
+  }
   const int misalignment = (reinterpret_cast<uintptr_t>(sorted_token_ids) / sizeof(int32_t)) & 3u;
   const int to_alignment = (4 - misalignment) & 3;
   const int head = total < to_alignment ? total : to_alignment;

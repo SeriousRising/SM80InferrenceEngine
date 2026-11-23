@@ -256,8 +256,10 @@ marlin_moe_align64_fast_e128_k8(
     int32_t* __restrict__ expert_ids,
     int32_t* __restrict__ total_tokens_post_pad, int tokens,
     int max_num_tokens_padded, int max_num_m_blocks) {
-  if (tokens < 0 || tokens > 1024 || blockDim.x != 1024) __trap();
-  sm80_moe::marlin_moe_align_fast_e128_k8_impl<64, 8>(
-      topk_ids, sorted_token_ids, expert_ids, total_tokens_post_pad, tokens);
+  if (tokens < 0 || tokens > 1024 || blockDim.x != 1024 ||
+      max_num_tokens_padded < 0 || max_num_m_blocks < 0) __trap();
+  sm80_moe::marlin_moe_align_fast_e128_k8_impl<64, 8, true>(
+      topk_ids, sorted_token_ids, expert_ids, total_tokens_post_pad, tokens,
+      max_num_tokens_padded, max_num_m_blocks);
 }
 #endif
