@@ -7876,7 +7876,7 @@ fn wave8_moe_sconv_capture_uses_the_sequence_tile_count() {
             full_graph_buckets: false,
             fused_projections: false,
             fused_moe_sconv: false,
-            ..options
+            ..options.clone()
         },
     )
     .unwrap();
@@ -7904,6 +7904,55 @@ fn wave8_moe_sconv_capture_uses_the_sequence_tile_count() {
             "moe_reduce_top8_bf16_cuda",
         ]
         .contains(&launch.name.as_str())
+    }));
+
+    // Above FULL_GRAPH_MAX_M (prefill chunks), Wave 8 keeps weighted BM20 while routing MoE sconv
+    // and AttnRes through the higher-throughput M > 64 prefill paths.
+    export_mock_kernel_pack(&dirs.inkling_attn_cuda, "inkling_attn_cuda");
+    let mut prefill_exec = Inkling2Executor::load(
+        &ctx,
+        &pkg,
+        &dirs,
+        Inkling2ExecutorOptions {
+            cuda_graph: false,
+            full_graph_buckets: false,
+            fast_ops_v2: true,
+            attnres_v3: true,
+            prefill_bm20_attn: true,
+            bm20_weighted_attn: true,
+            ..options
+        },
+    )
+    .unwrap();
+    let req = prefill_exec.admit().unwrap();
+    mock::clear_launches();
+    prefill_exec
+        .step_prefill(&[Inkling2StepRequest {
+            request: req,
+            token_ids: vec![7; 80],
+        }])
+        .unwrap();
+    let prefill_launches = mock::launches();
+    assert!(
+        prefill_launches
+            .iter()
+            .any(|l| l.name == GLOBAL_BM20_WEIGHTED)
+    );
+    assert_eq!(
+        prefill_launches
+            .iter()
+            .filter(|l| l.name == MOE_REDUCE_VEC8)
+            .count(),
+        NUM_VISITS
+    );
+    assert!(prefill_launches.iter().all(|l| {
+        ![
+            MOE_SCONV_TILED,
+            MOE_SCONV_ADVANCE,
+            ATTN_RESIDUAL_V3,
+            ATTN_RESIDUAL_NORM_V3,
+        ]
+        .contains(&l.name.as_str())
     }));
 }
 
