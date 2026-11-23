@@ -127,7 +127,16 @@ pub(super) const FUSED_ROUTER_MAX_TOKENS: usize = 8;
 pub(super) const FUSED_ROUTER_M8: &str = "router_sigmoid_top8_align8_e128_k8_cuda";
 pub(super) const FUSED_ROUTER_M16: &str = "router_sigmoid_top8_align16_e128_k8_cuda";
 
-const INKLING_MOE_OPTIONAL: [&str; 17] = [
+pub(super) const FUSED_ROUTER_M64_MAX_TOKENS: usize = 64;
+pub(super) const FUSED_ROUTER_M8_M64: &str = "router_sigmoid_top8_align8_m64_e128_k8_cuda";
+pub(super) const FUSED_ROUTER_M16_M64: &str = "router_sigmoid_top8_align16_m64_e128_k8_cuda";
+pub(super) const FAST_MOE_ALIGN: [&str; 3] = [
+    "marlin_moe_align8_fast_e128_k8",
+    "marlin_moe_align16_fast_e128_k8",
+    "marlin_moe_align32_fast_e128_k8",
+];
+
+const INKLING_MOE_OPTIONAL: [&str; 22] = [
     "marlin_moe_align16_e128_k8",
     "marlin_moe_align32_e128_k8",
     "marlin_mxfp8_m8_k64_n256_t128_s3",
@@ -145,6 +154,11 @@ const INKLING_MOE_OPTIONAL: [&str; 17] = [
     MXFP8_SWIGLU_NAMES[5],
     FUSED_ROUTER_M8,
     FUSED_ROUTER_M16,
+    FUSED_ROUTER_M8_M64,
+    FUSED_ROUTER_M16_M64,
+    FAST_MOE_ALIGN[0],
+    FAST_MOE_ALIGN[1],
+    FAST_MOE_ALIGN[2],
 ];
 
 pub(super) fn moe_align_kernel(block_size: u32) -> &'static str {
@@ -152,6 +166,15 @@ pub(super) fn moe_align_kernel(block_size: u32) -> &'static str {
         8 => "marlin_moe_align8_e128_k8",
         16 => "marlin_moe_align16_e128_k8",
         32 => "marlin_moe_align32_e128_k8",
+        _ => unreachable!("validated Inkling MoE block size"),
+    }
+}
+
+pub(super) fn fast_moe_align_kernel(block_size: u32) -> &'static str {
+    match block_size {
+        8 => FAST_MOE_ALIGN[0],
+        16 => FAST_MOE_ALIGN[1],
+        32 => FAST_MOE_ALIGN[2],
         _ => unreachable!("validated Inkling MoE block size"),
     }
 }
@@ -187,7 +210,10 @@ pub(super) const GLOBAL_BM20_WEIGHTED: &str = "inkling_global_prefill_bm20_weigh
 pub(super) const GLOBAL_BM80: &str = "inkling_global_prefill_bm80_cuda";
 const GLOBAL_BM80_SMEM_BYTES: u32 = 92_800;
 
-const INKLING_ATTN_OPTIONAL: [&str; 15] = [
+pub(super) const PACKED_QKV_PREP: &str = "inkling_qkv_prep_packed_cuda";
+
+const INKLING_ATTN_OPTIONAL: [&str; 16] = [
+    PACKED_QKV_PREP,
     "inkling_rel_logits_cuda",
     "inkling_swa_prefill_bm5_cuda",
     "inkling_global_prefill_bm5_cuda",
@@ -235,7 +261,25 @@ pub(super) const DUAL_RMSNORM_VEC4: &str = "dual_rmsnorm_concat_vec4_cuda";
 pub(super) const BATCHED_DUAL_RMSNORM_VEC4: &str = "batched_dual_rmsnorm_concat_vec4_cuda";
 pub(super) const MGATE_RMSNORM_VEC4: &str = "message_gate_apply_fg_rmsnorm_vec4_cuda";
 
-const INKLING_OPS_OPTIONAL: [&str; 47] = [
+pub(super) const SCONV_EPILOGUE_VEC8: &str = "static_sconv4_epilogue_vec8_cuda";
+pub(super) const KV_SCONV_STRIDED_VEC8: &str = "static_kv_sconv4_strided_vec8_cuda";
+pub(super) const KV_SCONV_STRIDED_PAR: &str = "static_kv_sconv4_strided_par_cuda";
+pub(super) const KV_SCONV_ADVANCE_STRIDED: &str = "sconv4_advance_state_dual_strided_cuda";
+pub(super) const SCONV_EPILOGUE_PAR_VEC4: &str = "static_sconv4_epilogue_par_vec4_cuda";
+pub(super) const FAST_SCONV_V3: [&str; 5] = [
+    SCONV_EPILOGUE_VEC8,
+    KV_SCONV_STRIDED_VEC8,
+    KV_SCONV_STRIDED_PAR,
+    KV_SCONV_ADVANCE_STRIDED,
+    SCONV_EPILOGUE_PAR_VEC4,
+];
+
+const INKLING_OPS_OPTIONAL: [&str; 52] = [
+    SCONV_EPILOGUE_VEC8,
+    KV_SCONV_STRIDED_VEC8,
+    KV_SCONV_STRIDED_PAR,
+    KV_SCONV_ADVANCE_STRIDED,
+    SCONV_EPILOGUE_PAR_VEC4,
     "dflare_mix_norm_cuda",
     "fused_add_rmsnorm_bf16_cuda",
     "silu_mul_bf16_cuda",
@@ -1245,22 +1289,35 @@ fn validate_inkling_moe_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             }
             "marlin_moe_align8_e128_k8"
             | "marlin_moe_align16_e128_k8"
-            | "marlin_moe_align32_e128_k8" => {
-                let block = if spec.name == moe_align_kernel(32) {
-                    32
-                } else if spec.name == moe_align_kernel(16) {
-                    16
-                } else {
-                    8
-                };
+            | "marlin_moe_align32_e128_k8"
+            | "marlin_moe_align8_fast_e128_k8"
+            | "marlin_moe_align16_fast_e128_k8"
+            | "marlin_moe_align32_fast_e128_k8" => {
+                let fast = FAST_MOE_ALIGN.contains(&spec.name.as_str());
+                let block = [8, 16, 32]
+                    .into_iter()
+                    .find(|&block| {
+                        spec.name
+                            == if fast {
+                                fast_moe_align_kernel(block)
+                            } else {
+                                moe_align_kernel(block)
+                            }
+                    })
+                    .expect("known MoE alignment kernel");
                 let max_tokens = spec.constexprs.get("MAX_TOKENS");
-                if spec.num_warps != 8
+                let valid_capacity = if fast {
+                    max_tokens == Some(&1024)
+                } else {
+                    matches!(max_tokens, Some(512 | 1024))
+                        || (block < 32 && max_tokens == Some(&256))
+                };
+                if spec.num_warps != if fast { 32 } else { 8 }
                     || spec.shared_memory_bytes != 0
                     || spec.constexprs.get("EXPERTS") != Some(&128)
                     || spec.constexprs.get("TOPK") != Some(&8)
                     || spec.constexprs.get("MOE_BLOCK_SIZE") != Some(&block)
-                    || !(matches!(max_tokens, Some(512 | 1024))
-                        || (block < 32 && max_tokens == Some(&256)))
+                    || !valid_capacity
                 {
                     return Err(ExecutorError::Manifest(format!(
                         "{} geometry mismatch",
@@ -1309,13 +1366,26 @@ fn validate_inkling_moe_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     ("tokens", "i32"),
                 ]
             }
-            FUSED_ROUTER_M8 | FUSED_ROUTER_M16 => {
-                let block = if spec.name == FUSED_ROUTER_M16 { 16 } else { 8 };
-                if spec.num_warps != 8
+            FUSED_ROUTER_M8 | FUSED_ROUTER_M16 | FUSED_ROUTER_M8_M64 | FUSED_ROUTER_M16_M64 => {
+                let block = if matches!(spec.name.as_str(), FUSED_ROUTER_M16 | FUSED_ROUTER_M16_M64)
+                {
+                    16
+                } else {
+                    8
+                };
+                let (warps, capacity) = if matches!(
+                    spec.name.as_str(),
+                    FUSED_ROUTER_M8_M64 | FUSED_ROUTER_M16_M64
+                ) {
+                    (32, FUSED_ROUTER_M64_MAX_TOKENS as u32)
+                } else {
+                    (8, FUSED_ROUTER_CAPACITY)
+                };
+                if spec.num_warps != warps
                     || spec.shared_memory_bytes != 0
                     || spec.constexprs.get("EXPERTS") != Some(&128)
                     || spec.constexprs.get("TOPK") != Some(&8)
-                    || spec.constexprs.get("MAX_TOKENS") != Some(&FUSED_ROUTER_CAPACITY)
+                    || spec.constexprs.get("MAX_TOKENS") != Some(&capacity)
                     || spec.constexprs.get("MOE_BLOCK_SIZE") != Some(&block)
                 {
                     return Err(ExecutorError::Manifest(format!(
@@ -1408,6 +1478,31 @@ fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ("r_out_ptr", "*bf16"),
             ("k_cache_ptr", "*bf16"),
             ("v_cache_ptr", "*bf16"),
+            ("kv_cache_slot_stride", "i32"),
+            ("sliding_window_size", "i32"),
+            ("is_sliding", "i32"),
+            ("log_scaling_n_floor", "i32"),
+            ("log_scaling_alpha", "fp32"),
+            ("qk_clip_thresh", "fp32"),
+            ("rel_clip_thresh", "fp32"),
+            ("rms_norm_eps", "fp32"),
+            ("use_value_norm", "i32"),
+        ],
+        PACKED_QKV_PREP => &[
+            ("packed_qrsg_ptr", "*bf16"),
+            ("k_in_ptr", "*bf16"),
+            ("v_in_ptr", "*bf16"),
+            ("q_scale_ptr", "*bf16"),
+            ("rel_scale_ptr", "*bf16"),
+            ("slot_ids_ptr", "*i32"),
+            ("positions_ptr", "*i32"),
+            ("q_out_ptr", "*bf16"),
+            ("r_out_ptr", "*bf16"),
+            ("sink_out_ptr", "*bf16"),
+            ("gate_out_ptr", "*bf16"),
+            ("k_cache_ptr", "*bf16"),
+            ("v_cache_ptr", "*bf16"),
+            ("M", "i32"),
             ("kv_cache_slot_stride", "i32"),
             ("sliding_window_size", "i32"),
             ("is_sliding", "i32"),
@@ -1605,12 +1700,18 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
         ("epilogue_mode", "i32"),
     ];
     let warps = match spec.name.as_str() {
-        MOE_SCONV_W16 | MOE_SCONV_VEC8 | MOE_SCONV_TILED | MOE_SCONV_ADVANCE => 1,
+        MOE_SCONV_W16
+        | MOE_SCONV_VEC8
+        | MOE_SCONV_TILED
+        | MOE_SCONV_ADVANCE
+        | SCONV_EPILOGUE_VEC8
+        | KV_SCONV_STRIDED_VEC8 => 1,
         ROUTER_GEMM | MOE_REDUCE_VEC8 => 4,
         "static_sconv4_moe_epilogue_cuda"
         | "static_sconv4_epilogue_64_cuda"
         | "static_kv_sconv4_cuda"
-        | "sconv4_advance_state_dual_cuda" => 2,
+        | "sconv4_advance_state_dual_cuda"
+        | KV_SCONV_ADVANCE_STRIDED => 2,
         _ => 8,
     };
     if spec.num_warps != warps || spec.shared_memory_bytes != 0 {
@@ -1841,22 +1942,24 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             ("M", "i32"),
             ("H", "i32"),
         ],
-        "static_sconv4_epilogue_cuda" | "static_sconv4_epilogue_64_cuda" => &[
-            ("x_ptr", "*bf16"),
-            ("weight_ptr", "*bf16"),
-            ("state_ptr", "*fp32"),
-            ("window_ptr", "*fp32"),
-            ("residual_in_ptr", "*fp32"),
-            ("residual_out_ptr", "*fp32"),
-            ("x_bf16_out_ptr", "*bf16"),
-            ("slot_ids_ptr", "*i32"),
-            ("seq_starts_ptr", "*i32"),
-            ("B", "i32"),
-            ("C", "i32"),
-            ("window_stride", "i32"),
-            ("record_window", "i32"),
-            ("epilogue_mode", "i32"),
-        ],
+        "static_sconv4_epilogue_cuda" | "static_sconv4_epilogue_64_cuda" | SCONV_EPILOGUE_VEC8 => {
+            &[
+                ("x_ptr", "*bf16"),
+                ("weight_ptr", "*bf16"),
+                ("state_ptr", "*fp32"),
+                ("window_ptr", "*fp32"),
+                ("residual_in_ptr", "*fp32"),
+                ("residual_out_ptr", "*fp32"),
+                ("x_bf16_out_ptr", "*bf16"),
+                ("slot_ids_ptr", "*i32"),
+                ("seq_starts_ptr", "*i32"),
+                ("B", "i32"),
+                ("C", "i32"),
+                ("window_stride", "i32"),
+                ("record_window", "i32"),
+                ("epilogue_mode", "i32"),
+            ]
+        }
         "attn_residual_rmsnorm_bf16_cuda"
         | "attn_residual_rmsnorm_bf16_v2_cuda"
         | ATTN_RESIDUAL_NORM_V3 => &[
@@ -1882,7 +1985,7 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             ("B", "i32"),
             ("C", "i32"),
         ],
-        "static_sconv4_epilogue_par_cuda" => &[
+        "static_sconv4_epilogue_par_cuda" | SCONV_EPILOGUE_PAR_VEC4 => &[
             ("x_ptr", "*bf16"),
             ("weight_ptr", "*bf16"),
             ("state_ptr", "*fp32"),
@@ -2080,7 +2183,7 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             ("hidden", "i32"),
             ("apply_weights", "i32"),
         ],
-        "static_kv_sconv4_cuda" => &[
+        "static_kv_sconv4_cuda" | KV_SCONV_STRIDED_VEC8 => &[
             ("k_in_ptr", "*bf16"),
             ("v_in_ptr", "*bf16"),
             ("k_weight_ptr", "*bf16"),
@@ -2098,7 +2201,7 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             ("window_stride", "i32"),
             ("record_window", "i32"),
         ],
-        "static_kv_sconv4_par_cuda" => &[
+        "static_kv_sconv4_par_cuda" | KV_SCONV_STRIDED_PAR => &[
             ("k_in_ptr", "*bf16"),
             ("v_in_ptr", "*bf16"),
             ("k_weight_ptr", "*bf16"),
@@ -2112,7 +2215,7 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             ("B", "i32"),
             ("C", "i32"),
         ],
-        "sconv4_advance_state_dual_cuda" => &[
+        "sconv4_advance_state_dual_cuda" | KV_SCONV_ADVANCE_STRIDED => &[
             ("x0_ptr", "*bf16"),
             ("st0_ptr", "*fp32"),
             ("x1_ptr", "*bf16"),
@@ -2128,5 +2231,14 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             )));
         }
     };
-    check_arguments(spec, expected)
+    if matches!(
+        spec.name.as_str(),
+        KV_SCONV_STRIDED_VEC8 | KV_SCONV_STRIDED_PAR | KV_SCONV_ADVANCE_STRIDED
+    ) {
+        let mut strided_args = expected.to_vec();
+        strided_args.push(("kv_in_stride", "i32"));
+        check_arguments(spec, &strided_args)
+    } else {
+        check_arguments(spec, expected)
+    }
 }

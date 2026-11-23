@@ -1686,6 +1686,7 @@ FIR_IK43 = {
         dict(c=1024, lengths=[3, 8, 2], window=2, offset=1, kv_stride=2048),
         dict(c=16, lengths=[0], window=4, kv_stride=32),
         dict(c=16, lengths=[4, 2], window=7, kv_stride=33),
+        dict(c=16, lengths=[4, 2], window=7, kv_stride=17),
     ],
 }
 DEFAULT_CASES.append(FIR_IK43)
@@ -1719,11 +1720,14 @@ def check_ik43_fir(io: Any, case: dict) -> None:
 
     x = [_bf16_bits(sample((m, c))) for _ in range(2)]
     inputs = [padded(v, 0xbeef)[1] for v in x]
-    if stride != c:
+    if stride >= 2 * c:
         packed = np.full((m, stride), 0x7fc0, np.uint16)
         packed[:, :c], packed[:, c:2 * c] = x
         packed_d = padded(packed, 0xbeef)[1]
         strided = (packed_d, packed_d[c:])
+    elif stride > c:
+        strided = [padded(np.pad(v, ((0, 0), (0, stride - c)),
+                                 constant_values=0x7fc0), 0xbeef)[1] for v in x]
     else:
         strided = inputs
     weights = [padded(_bf16_bits(sample((c, 4))), 0xbeef)[1] for _ in range(2)]

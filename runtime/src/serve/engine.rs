@@ -126,6 +126,9 @@ pub struct EngineConfig {
     pub inkling_fast_mgate: bool,
     pub inkling_fast_ops: bool,
     pub inkling_fast_ops_v2: bool,
+    pub inkling_fast_moe_align: bool,
+    pub inkling_packed_qkv_prep: bool,
+    pub inkling_fast_sconv_v3: bool,
     pub inkling_attnres_v3: bool,
     pub inkling_prefill_bm20: bool,
     pub inkling_bm20_multiwave: bool,
@@ -216,6 +219,9 @@ impl Default for EngineConfig {
             inkling_fast_mgate: false,
             inkling_fast_ops: false,
             inkling_fast_ops_v2: false,
+            inkling_fast_moe_align: false,
+            inkling_packed_qkv_prep: false,
+            inkling_fast_sconv_v3: false,
             inkling_attnres_v3: false,
             inkling_prefill_bm20: false,
             inkling_bm20_multiwave: false,
@@ -262,6 +268,9 @@ pub const ENGINE_USAGE: &str = "\
  --inkling-fused-proj         opt-in zero-VRAM fused Inkling-2 attention/MessageGate projections & static_sconv4 epilogues (default off)\n\
  --inkling-fast-ops          Use Wave 2 residual and convolution kernels (default off)\n\
  --inkling-fast-ops-v2       Use Wave 5 residual and convolution kernels (requires --inkling-fast-ops, default off)\n\
+ --inkling-fast-moe-align   Use fast MoE alignment and extend eligible fused routing to 64 tokens (default off)\n\
+ --inkling-packed-qkv-prep  Prepare QKV directly from fused QRSG output (requires --inkling-fused-proj, default off)\n\
+ --inkling-fast-sconv-v3    Use vectorized convolution epilogues and strided SWA KV (requires --inkling-fast-ops-v2 and --inkling-fused-proj, default off)\n\
  --inkling-prefill-bm20      Use 20-query attention tiles for prefill (default off)\n\
  --inkling-prefill-bm80      Use BM20 SWA and BM80 Global prefill attention (default off)\n\
  --inkling-verify-bm5        Use 5-query attention tiles for speculative verification (default off)\n\
@@ -377,6 +386,9 @@ impl EngineConfig {
             "--inkling-fast-mgate" => self.inkling_fast_mgate = true,
             "--inkling-fast-ops" => self.inkling_fast_ops = true,
             "--inkling-fast-ops-v2" => self.inkling_fast_ops_v2 = true,
+            "--inkling-fast-moe-align" => self.inkling_fast_moe_align = true,
+            "--inkling-packed-qkv-prep" => self.inkling_packed_qkv_prep = true,
+            "--inkling-fast-sconv-v3" => self.inkling_fast_sconv_v3 = true,
             "--inkling-attnres-v3" => self.inkling_attnres_v3 = true,
             "--inkling-prefill-bm20" => self.inkling_prefill_bm20 = true,
             "--inkling-bm20-multiwave" => self.inkling_bm20_multiwave = true,
@@ -784,6 +796,15 @@ impl EngineConfig {
         if self.inkling_fast_ops_v2 && !self.inkling_fast_ops {
             return Err("--inkling-fast-ops-v2 requires --inkling-fast-ops".to_owned());
         }
+        if self.inkling_packed_qkv_prep && !self.inkling_fused_proj {
+            return Err("--inkling-packed-qkv-prep requires --inkling-fused-proj".to_owned());
+        }
+        if self.inkling_fast_sconv_v3 && !(self.inkling_fast_ops_v2 && self.inkling_fused_proj) {
+            return Err(
+                "--inkling-fast-sconv-v3 requires --inkling-fast-ops-v2 and --inkling-fused-proj"
+                    .to_owned(),
+            );
+        }
         if self.inkling_swa_splitk_fast && !self.inkling_swa_splitk {
             return Err("--inkling-swa-splitk-fast requires --inkling-swa-splitk".to_owned());
         }
@@ -900,6 +921,9 @@ impl EngineConfig {
             || self.inkling_fast_mgate
             || self.inkling_fast_ops
             || self.inkling_fast_ops_v2
+            || self.inkling_fast_moe_align
+            || self.inkling_packed_qkv_prep
+            || self.inkling_fast_sconv_v3
             || self.inkling_attnres_v3
             || self.inkling_prefill_bm20
             || self.inkling_bm20_multiwave
@@ -7386,6 +7410,35 @@ mod tests {
             }
         );
         assert_eq!(timing.take_interval(), MtpTimingInterval::default());
+    }
+
+    #[test]
+    fn wave10_flags_are_listed_and_require_an_inkling_package() {
+        for (flag, prerequisites) in [
+            ("--inkling-fast-moe-align", &[][..]),
+            ("--inkling-packed-qkv-prep", &["--inkling-fused-proj"][..]),
+            (
+                "--inkling-fast-sconv-v3",
+                &[
+                    "--inkling-fast-ops",
+                    "--inkling-fast-ops-v2",
+                    "--inkling-fused-proj",
+                ][..],
+            ),
+        ] {
+            assert!(ENGINE_USAGE.contains(flag));
+            let mut config = EngineConfig::default();
+            let mut unused = std::iter::empty();
+            for flag in [flag].into_iter().chain(prerequisites.iter().copied()) {
+                assert!(config.apply(flag, &mut unused).unwrap());
+            }
+            assert!(
+                config
+                    .finish()
+                    .unwrap_err()
+                    .contains("require an Inkling-2")
+            );
+        }
     }
 
     #[test]

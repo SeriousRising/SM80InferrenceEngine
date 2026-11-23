@@ -1,5 +1,15 @@
 # Next steps
 
+## November 23 Inkling-2-Mini Wave 10
+
+| Unit | Scope and verified evidence | State | Model, effort and review rounds |
+|---|---|---|---|
+| **IK44** | Integrated fast MoE alignment, packed QKV prep, and fast sconv v3 as opt-ins in both CLIs. Mock CUDA verified rejection for each of the 11 missing kernel entries, eager and graph dispatch, and a 0 B device allocation delta. | Local branch `t3/ik44-wave10-rust-integration`. SM80 execution and performance qualification pending. | GPT-6.2 Sol, high, 0 independent review rounds |
+
+Graph tests cover capture and replay through 64 tokens. The 512- and 1024-token prefill tests cover eager dispatch. Multi-token Global K/V uses separate GEMMs over the existing packed weights for contiguous convolution inputs. Single-token decode keeps fused projections and offset views.
+
+Rust formatting passed. The offline Rust suite passed 934 tests with 21 ignored and zero failures. Each Python run discovered 402 tests with zero failures or errors. The default run passed 355 and skipped 47. The NVCC PATH run passed 356 and skipped 46. With CUDA 12.9 and NVDisasm enabled explicitly, 361 passed and 41 skipped. The IK43 host UBSan run passed the independent K/V case with 16 channels and stride 17.
+
 ## November 23 Inkling-2-Mini Wave 9
 
 | Unit | Scope and verified evidence | State | Model, effort and review rounds |
