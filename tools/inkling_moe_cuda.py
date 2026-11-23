@@ -29,6 +29,14 @@ INKLING_MOE_CUBIN = "inkling_moe.cubin"
 
 SOURCE_STEMS = ("marlin_mxfp8", "repack_mxfp8", "inkling_moe")
 
+STATIC_SMEM_BUDGETS = {
+    "marlin_moe_align8_fast_e128_k8": 8_992,
+    "marlin_moe_align16_fast_e128_k8": 8_992,
+    "marlin_moe_align32_fast_e128_k8": 8_992,
+    "router_sigmoid_top8_align8_m64_e128_k8_cuda": 11_028,
+    "router_sigmoid_top8_align16_m64_e128_k8_cuda": 11_028,
+}
+
 GEMM_ARGUMENTS: list[tuple[str, str]] = [
     ("A", "*bf16"),
     ("B", "*u8"),
@@ -315,11 +323,18 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> dict[str, dict[str, 
     stats = parse_ptxas_v(proc.stdout + "\n" + proc.stderr)
     configs = {"repack_mxfp8": REPACK_CONFIGS, "inkling_moe": INKLING_MOE_CONFIGS}
     for name, _, warps, *_ in configs.get(source.stem, ()):
+        entry = stats.get(name, {})
         if warps == 32:
-            entry = stats.get(name, {})
             for key in ("stack_frame_bytes", "spill_stores_bytes", "spill_loads_bytes"):
                 if entry.get(key) != 0:
                     raise RuntimeError(f"{name}: expected {key}=0 from ptxas, got {entry.get(key)}")
+        smem_budget = STATIC_SMEM_BUDGETS.get(name)
+        if smem_budget is not None:
+            smem_bytes = entry.get("smem_bytes")
+            if smem_bytes is None or smem_bytes > smem_budget:
+                raise RuntimeError(
+                    f"{name}: expected smem_bytes <= {smem_budget} from ptxas, got {smem_bytes}"
+                )
     return stats
 
 

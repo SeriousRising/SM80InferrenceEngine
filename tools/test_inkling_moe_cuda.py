@@ -18,6 +18,8 @@ import math
 from pathlib import Path
 import sys
 from typing import Any, Callable
+import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -38,13 +40,49 @@ GATE_CAP = 4.0
 UP_CAP = 25.0
 
 PARITY_MS = (1, 5, 8, 16, 32, 80, 256, 512, 513, 777, 1024)
-ALIGN_MS = (0, 1, 4, 5, 7, 8, 16, 17, 32, 33, 56, 64, 80, 128, 160, 255, 256,
-            257, 384, 512, 513, 777, 1023, 1024)
+ALIGN_MS = (0, 1, 4, 5, 7, 8, 16, 17, 31, 32, 33, 56, 63, 64, 80, 128, 160,
+            255, 256, 257, 384, 512, 513, 777, 1023, 1024)
 ALIGN_BLOCK_SIZES = (8, 16, 32)
-ROUTER_ALIGN_MS = (0, 1, 4, 7, 8, 9, 16, 17, 32, 33, 56, 64)
+ROUTER_ALIGN_MS = (0, 1, 4, 7, 8, 9, 16, 17, 31, 32, 33, 56, 63, 64)
 ROUTER_STRIDES = (EXPERTS, 192, 257)
 ROUTER_WEIGHT_TOL = 1e-6
 POISON = -777
+
+
+class StaticSmemBudgetTest(unittest.TestCase):
+    def test_compile_accepts_budget_and_rejects_one_byte_over(self):
+        def ptxas_record(name: str, smem_bytes: int) -> str:
+            return (
+                f"ptxas info    : Compiling entry function '{name}' for 'sm_80'\n"
+                "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+                f"ptxas info    : Used 32 registers, {smem_bytes} bytes smem\n"
+            )
+
+        cases = {
+            "repack_mxfp8": {
+                f"marlin_moe_align{block_size}_fast_e128_k8": 8_992 for block_size in (8, 16, 32)
+            },
+            "inkling_moe": {
+                f"router_sigmoid_top8_align{block_size}_m64_e128_k8_cuda": 11_028
+                for block_size in (8, 16)
+            },
+        }
+        with mock.patch.object(inkling_moe_cuda.subprocess, "run") as nvcc:
+            nvcc.return_value.stdout = ""
+            for stem, budgets in cases.items():
+                source = inkling_moe_cuda.SOURCE_DIR / f"{stem}.cu"
+                output = Path(f"{stem}.cubin")
+                at_budget = "".join(ptxas_record(name, limit) for name, limit in budgets.items())
+                nvcc.return_value.stderr = at_budget
+                stats = inkling_moe_cuda.compile_cubin("nvcc", source, output)
+                for name, limit in budgets.items():
+                    with self.subTest(kernel=name, limit=limit):
+                        self.assertEqual(stats[name]["smem_bytes"], limit)
+                        nvcc.return_value.stderr = at_budget.replace(
+                            ptxas_record(name, limit), ptxas_record(name, limit + 1)
+                        )
+                        with self.assertRaisesRegex(RuntimeError, name):
+                            inkling_moe_cuda.compile_cubin("nvcc", source, output)
 
 
 def float32_to_bf16_u16(values: np.ndarray) -> np.ndarray:
