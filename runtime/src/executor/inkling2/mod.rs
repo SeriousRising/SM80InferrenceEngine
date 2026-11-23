@@ -194,14 +194,20 @@ fn align_blocks_capacity(m: usize, max_block: u32) -> usize {
     align_tokens_capacity(m, max_block) / 8 + if max_block >= 16 { 16 } else { 0 }
 }
 
-fn prefill_groups_enabled(
-    options: &Inkling2ExecutorOptions,
-    kernels: &Inkling2Kernels<'_>,
-) -> bool {
+fn prefill_groups_enabled(options: &Inkling2ExecutorOptions) -> bool {
     options.prefill_bm20_attn
         || options.prefill_bm80_attn
         || options.verify_bm5_attn
-        || (options.prefill_bm5_attn && kernels.has_prefill_bm5_attn())
+        || options.prefill_bm5_attn
+}
+
+fn swa_ring_stride(max_step_tokens: usize, slot_stride_supported: bool) -> usize {
+    if slot_stride_supported && max_step_tokens > 1 {
+        // QKV scatters the entire step before the earliest query reads its window.
+        SLIDING_WINDOW + max_step_tokens
+    } else {
+        SLIDING_WINDOW
+    }
 }
 
 fn marlin_c_tmp_elements(sms: i32, max_step_tokens: usize, max_block: u32) -> usize {
@@ -216,7 +222,7 @@ fn marlin_c_tmp_elements(sms: i32, max_step_tokens: usize, max_block: u32) -> us
 fn logits_f32_elements(options: &Inkling2ExecutorOptions, max_verify_len: usize) -> usize {
     let m = options.max_step_tokens;
     if options.prefill_last_row_logits && m > 256 {
-        let max_logit_rows = (options.max_slots * max_verify_len).min(m);
+        let max_logit_rows = options.max_slots.saturating_mul(max_verify_len).min(m);
         // The batched MessageGate reuses this buffer for three [M, 2H] results.
         (max_logit_rows * VOCAB_SIZE).max(6 * m * HIDDEN_SIZE)
     } else {
@@ -326,6 +332,16 @@ impl Default for Inkling2ExecutorOptions {
 }
 
 impl Inkling2ExecutorOptions {
+    fn max_moe_align_block(&self) -> u32 {
+        if self.marlin_m32_moe {
+            32
+        } else if self.marlin_m16_moe {
+            16
+        } else {
+            8
+        }
+    }
+
     fn validate(&self) -> Result<(), ExecutorError> {
         for (requested, requirement_met, message) in [
             (
@@ -484,13 +500,53 @@ impl Inkling2VramFootprint {
         top_bf16 + top_f32 + all_common + swa_only + global_only + controllers + nvfp4 + mxfp8
     }
 
-    /// Computes exact deterministic device byte totals for the given runtime configuration.
+    /// Computes deterministic baseline device byte totals assuming legacy 1024-row SWA rings,
+    /// m8 MoE scratch, and full M-row FP32 logits. Use [Self::estimate_for_options] for
+    /// exact option- and pack-aware totals.
     pub fn estimate(
         max_slots: usize,
         max_context: usize,
         max_step_tokens: usize,
         sms: i32,
         capture_dspark_taps: bool,
+    ) -> Result<Self, ExecutorError> {
+        Self::estimate_with_layout(
+            &Inkling2ExecutorOptions {
+                max_slots,
+                max_context,
+                max_step_tokens,
+                capture_dspark_taps,
+                ..Inkling2ExecutorOptions::default()
+            },
+            sms,
+            SLIDING_WINDOW,
+            1,
+        )
+    }
+
+    /// Computes exact resident device bytes for the executor's weights, state, and scratch.
+    /// Pass pack-resolved options, including the MoE capacity of any forced Marlin tile
+    /// and whether optional BM5 prefill is available, plus the package's verify length.
+    pub fn estimate_for_options(
+        options: &Inkling2ExecutorOptions,
+        sms: i32,
+        swa_slot_stride_supported: bool,
+        max_verify_len: usize,
+    ) -> Result<Self, ExecutorError> {
+        options.validate()?;
+        Self::estimate_with_layout(
+            options,
+            sms,
+            swa_ring_stride(options.max_step_tokens, swa_slot_stride_supported),
+            max_verify_len,
+        )
+    }
+
+    fn estimate_with_layout(
+        options: &Inkling2ExecutorOptions,
+        sms: i32,
+        swa_ring_stride: usize,
+        max_verify_len: usize,
     ) -> Result<Self, ExecutorError> {
         let mul = |a: usize, b: usize| -> Result<usize, ExecutorError> {
             a.checked_mul(b).ok_or_else(|| {
@@ -503,16 +559,24 @@ impl Inkling2VramFootprint {
             })
         };
 
-        let weights_bytes = Self::model_weights_bytes();
-        // 40 SWA-1024 visits x 2 (K, V) x [max_slots, 1024, 8, 128] BF16
+        let max_slots = options.max_slots;
+        // Fused projections and batched MessageGate pack existing weights at their original size.
+        // Fast ops additionally retain a packed copy of the three norms in each Global layer.
+        let packed_norm_bytes = if options.fast_ops {
+            (NUM_LAYERS / ATTN_RES_BLOCK_SIZE) * 3 * HIDDEN_SIZE * size_of::<u16>()
+        } else {
+            0
+        };
+        let weights_bytes = Self::model_weights_bytes() + packed_norm_bytes;
+        // 40 SWA visits x 2 (K, V) x [max_slots, swa_ring_stride, 8, 128] BF16
         let swa_kv_bytes = mul(
             NUM_SWA_VISITS * 2,
-            mul(max_slots, SLIDING_WINDOW * KV_DIM * 2)?,
+            mul(max_slots, swa_ring_stride * KV_DIM * 2)?,
         )?;
         // 8 Global visits x 2 (K, V) x [max_slots, max_context, 8, 128] BF16
         let global_kv_bytes = mul(
             NUM_GLOBAL_VISITS * 2,
-            mul(max_slots, mul(max_context, KV_DIM * 2)?)?,
+            mul(max_slots, mul(options.max_context, KV_DIM * 2)?)?,
         )?;
         // 48 visits x [max_slots, 3, 2*1024 + 2*2304] FP32
         let sconv_channels_per_visit = 2 * KV_DIM + 2 * HIDDEN_SIZE;
@@ -529,8 +593,8 @@ impl Inkling2VramFootprint {
             )?,
         )?;
 
-        let m = max_step_tokens;
-        let marlin_c_tmp_bytes = marlin_c_tmp_elements(sms, m, 8) * 4;
+        let m = options.max_step_tokens;
+        let max_block = options.max_moe_align_block();
         let marlin_locks_bytes = sms.max(1) as usize * 4 * 4;
         let marlin_scale_max_bytes = 4;
         let swa_rollback_bytes = mul(
@@ -538,54 +602,77 @@ impl Inkling2VramFootprint {
             mul(max_slots, MAX_SPEC_TOKENS * KV_DIM * 2)?,
         )?;
         let sconv_zero_src_bytes = SCONV_STATE_LEN * HIDDEN_SIZE * 4;
-        let dspark_taps_bytes = if capture_dspark_taps {
-            m * 4 * HIDDEN_SIZE * 2
+        let dspark_taps_per_token = if options.capture_dspark_taps {
+            DSPARK_TAP_VISITS.len() * HIDDEN_SIZE * size_of::<u16>()
         } else {
             0
         };
-        let step_scratch_bytes =
+        let packed_norm_per_token = if options.fast_ops {
+            3 * HIDDEN_SIZE * size_of::<u16>()
+        } else {
+            0
+        };
+        let group_bytes_per_token = if prefill_groups_enabled(options) {
+            2 * size_of::<i32>()
+        } else {
+            0
+        };
+        let step_scratch_per_token =
             // input_embed, x_bf16, norm_q/k/v, o_proj, attn_sconv, mlp_in, moe_reduced,
             // mlp_sconv, final_normed (11 x [M, H] bf16)
-            11 * m * HIDDEN_SIZE * 2
+            11 * HIDDEN_SIZE * 2
             // x_f32, residual_f32, pre_loop_x, prev_blocks, prev_partial, mg_forget, mg_gain,
             // attn_sconv_f32, mlp_hidden, mlp_gated, mlp_sconv_f32, final_pre_norm,
             // const_zeros, const_twenty (14 x [M, H] f32)
-            + 14 * m * HIDDEN_SIZE * 4
+            + 14 * HIDDEN_SIZE * 4
             // blocks_f32 (4), attn_res_out (3), msg_out (4), mg_parts (3) = 14 x [M, H] f32
-            + (MAX_ATTN_RES_BLOCKS + 3 + 4 + 3) * m * HIDDEN_SIZE * 4
+            + (MAX_ATTN_RES_BLOCKS + 3 + 4 + 3) * HIDDEN_SIZE * 4
             // mg_cat [M, 2*H] bf16 + mg_gate [M, 64] bf16
-            + m * (2 * HIDDEN_SIZE + GATE_RANK) * 2
+            + (2 * HIDDEN_SIZE + GATE_RANK) * 2
             // q_proj, q_ready, gate_attn, attn_out (4 x [M, Q_DIM] bf16)
-            + 4 * m * Q_DIM * 2
+            + 4 * Q_DIM * 2
             // k_proj, k_sconv, v_proj, v_sconv (4 x [M, KV_DIM] bf16)
-            + 4 * m * KV_DIM * 2
+            + 4 * KV_DIM * 2
             // k_dyn, v_dyn (2 x [M, 32] bf16)
-            + 2 * m * KV_HEADS * SCONV_K * 2
+            + 2 * KV_HEADS * SCONV_K * 2
             // r_proj, r_ready (2 x [M, R_DIM] bf16)
-            + 2 * m * R_DIM * 2
+            + 2 * R_DIM * 2
             // sink [M, 24] bf16
-            + m * HEADS * 2
+            + HEADS * 2
             // global split partials O, m, l
-            + m * GLOBAL_ATTN_MAX_SPLITS * HEADS * (HEAD_DIM + 2) * 4
+            + GLOBAL_ATTN_MAX_SPLITS * HEADS * (HEAD_DIM + 2) * 4
             // router_logits [M, 128] bf16 + topk_ids/weights [M, 8] (i32+f32)
-            + m * NUM_EXPERTS * 2
-            + 2 * m * TOP_K * 4
-            // Marlin align buffers
-            + max_tokens_padded_for(m) * 4
-            + max_m_blocks_for(m) * 4
-            + 4
+            + NUM_EXPERTS * 2
+            + 2 * TOP_K * 4
             // MoE intermediates: gate_up [M*8, 2304], act [M*8, 1152], partial [M*8, 2304] bf16
-            + m * TOP_K * (W13_OUT + INTERMEDIATE_SIZE + HIDDEN_SIZE) * 2
-            // Final FP32 logits [M, VOCAB_SIZE]
-            + m * VOCAB_SIZE * 4
+            + TOP_K * (W13_OUT + INTERMEDIATE_SIZE + HIDDEN_SIZE) * 2
             // Softcapped top-64 split/merge scratch + outputs
-            + m * TOPK_SPLITS * TOPK_CANDIDATES * 8
-            + m * TOPK_SPLITS * 4
-            + 2 * m * TOPK_CANDIDATES * 4
-            + m * 4
-            // Staged step/commit metadata + dummy non-null buffers
-            + (2 * m + 4 * max_slots + 1) * 4
-            + 1 + 2 + 4 + 4;
+            + TOPK_SPLITS * TOPK_CANDIDATES * 8
+            + TOPK_SPLITS * 4
+            + 2 * TOPK_CANDIDATES * 4
+            + 4
+            // Staged token slot IDs and positions
+            + 2 * size_of::<i32>()
+            + dspark_taps_per_token + packed_norm_per_token + group_bytes_per_token;
+        let step_scratch_bytes = mul(m, step_scratch_per_token)?;
+        let logits_bytes = mul(
+            logits_f32_elements(options, max_verify_len),
+            size_of::<f32>(),
+        )?;
+        let marlin_c_tmp_bytes = marlin_c_tmp_elements(sms, m, max_block) * size_of::<f32>();
+        let align_bytes =
+            (align_tokens_capacity(m, max_block) + align_blocks_capacity(m, max_block) + 1)
+                * size_of::<i32>();
+        let commit_table_bytes = if options.fast_ops {
+            NUM_VISITS * 4 * (2 * size_of::<u64>() + size_of::<i32>())
+        } else {
+            0
+        };
+        let swiglu_caps_bytes = if options.moe_fused_swiglu {
+            2 * size_of::<f32>()
+        } else {
+            0
+        };
 
         let mut scratch_bytes = CUBLAS_WORKSPACE_BYTES;
         for part in [
@@ -594,8 +681,14 @@ impl Inkling2VramFootprint {
             marlin_scale_max_bytes,
             swa_rollback_bytes,
             sconv_zero_src_bytes,
-            dspark_taps_bytes,
             step_scratch_bytes,
+            logits_bytes,
+            align_bytes,
+            commit_table_bytes,
+            swiglu_caps_bytes,
+            // Request/commit metadata and dummy non-null buffers.
+            (4 * max_slots + 1) * 4,
+            1 + 2 + 4 + 4,
         ] {
             scratch_bytes = add(scratch_bytes, part)?;
         }
@@ -1150,13 +1243,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
         }
         let m16_capacity = options.marlin_m16_moe || forced_moe_block_size == Some(16);
         let m32_capacity = options.marlin_m32_moe || forced_moe_block_size == Some(32);
-        let max_align_block = if m32_capacity {
-            32
-        } else if m16_capacity {
-            16
-        } else {
-            8
-        };
         for (requested, available, flag, requirement) in [
             (
                 options.greedy_argmax_fast,
@@ -1299,8 +1385,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 }
             }
         }
-        let grouped_attn = prefill_groups_enabled(&options, &kernels);
         let prefill_bm5_active = options.prefill_bm5_attn && kernels.has_prefill_bm5_attn();
+        let allocation_options = Inkling2ExecutorOptions {
+            prefill_bm5_attn: prefill_bm5_active,
+            marlin_m16_moe: m16_capacity,
+            marlin_m32_moe: m32_capacity,
+            ..options.clone()
+        };
+        let grouped_attn = prefill_groups_enabled(&allocation_options);
         let base_swa_stride_ok = kernels.supports_swa_slot_stride("inkling_qkv_prep_cuda")
             && kernels.supports_swa_slot_stride("inkling_swa_attn_cuda");
         if grouped_attn {
@@ -1322,59 +1414,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 }
             }
         }
-        let swa_ring_stride = if options.max_step_tokens > 1 && base_swa_stride_ok {
-            // QKV scatters the entire step before the earliest query reads its window.
-            SLIDING_WINDOW + options.max_step_tokens
-        } else {
-            SLIDING_WINDOW
-        };
+        let swa_ring_stride = swa_ring_stride(options.max_step_tokens, base_swa_stride_ok);
         let sms = kernels.sms();
-
-        let mut footprint = Inkling2VramFootprint::estimate(
-            options.max_slots,
-            options.max_context,
-            options.max_step_tokens,
+        let footprint = Inkling2VramFootprint::estimate_for_options(
+            &allocation_options,
             sms,
-            options.capture_dspark_taps,
+            base_swa_stride_ok,
+            max_verify_len,
         )?;
-        let m = options.max_step_tokens;
-        let extra_weights = if options.fast_ops {
-            4 * 3 * HIDDEN_SIZE * 2
-        } else {
-            0
-        };
-        let mut extra_scratch = if options.fast_ops {
-            3 * m * HIDDEN_SIZE * 2 + NUM_VISITS * 4 * (2 * size_of::<u64>() + size_of::<i32>())
-        } else {
-            0
-        };
-        if grouped_attn {
-            extra_scratch += 2 * m * size_of::<i32>();
-        }
-        extra_scratch += (align_tokens_capacity(m, max_align_block) - max_tokens_padded_for(m)
-            + align_blocks_capacity(m, max_align_block)
-            - max_m_blocks_for(m))
-            * size_of::<i32>();
-        extra_scratch += (marlin_c_tmp_elements(sms, m, max_align_block)
-            - marlin_c_tmp_elements(sms, m, 8))
-            * size_of::<f32>();
-        let logits_elements = logits_f32_elements(&options, max_verify_len);
-        let saved_logits_bytes = (m * VOCAB_SIZE - logits_elements) * size_of::<f32>();
-        if options.moe_fused_swiglu {
-            extra_scratch += 2 * size_of::<f32>();
-        }
-        let extra_swa_kv = NUM_SWA_VISITS
-            * 2
-            * options.max_slots
-            * (swa_ring_stride - SLIDING_WINDOW)
-            * KV_DIM
-            * 2;
-        footprint.swa_kv_bytes += extra_swa_kv;
-        footprint.weights_bytes += extra_weights;
-        footprint.scratch_bytes = footprint.scratch_bytes + extra_scratch - saved_logits_bytes;
-        footprint.total_bytes =
-            footprint.total_bytes + extra_swa_kv + extra_weights + extra_scratch
-                - saved_logits_bytes;
         let (free, total) = ctx.memory_info()?;
         if footprint.total_bytes.saturating_add(DEVICE_RESERVE_BYTES) > free {
             return Err(ExecutorError::DeviceMemory {
@@ -1418,14 +1465,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
             (None, None) => None,
         };
-        let scratch = allocate_scratch(
-            ctx,
-            &stream,
-            &kernels,
-            &options,
-            max_align_block,
-            logits_elements,
-        )?;
+        let scratch =
+            allocate_scratch(ctx, &stream, &kernels, &allocation_options, max_verify_len)?;
         let weights = load_and_preprocess_weights(
             ctx,
             &stream,
@@ -6633,13 +6674,13 @@ fn allocate_scratch<'ctx>(
     stream: &Stream<'ctx>,
     kernels: &Inkling2Kernels<'ctx>,
     options: &Inkling2ExecutorOptions,
-    max_align_block: u32,
-    logits_elements: usize,
+    max_verify_len: usize,
 ) -> Result<StepScratch<'ctx>, ExecutorError> {
     let m = options.max_step_tokens;
     let max_slots = options.max_slots;
     let sms = kernels.sms();
-    let grouped_attn = prefill_groups_enabled(options, kernels);
+    let grouped_attn = prefill_groups_enabled(options);
+    let max_align_block = options.max_moe_align_block();
 
     let marlin_locks = ctx.allocate::<i32>(sms as usize * 4)?;
     let marlin_scale_max = ctx.allocate::<u32>(1)?;
@@ -6753,7 +6794,7 @@ fn allocate_scratch<'ctx>(
 
         final_pre_norm_f32: ctx.allocate(m * HIDDEN_SIZE)?,
         final_normed_bf16: ctx.allocate(m * HIDDEN_SIZE)?,
-        logits_f32: ctx.allocate(logits_elements)?,
+        logits_f32: ctx.allocate(logits_f32_elements(options, max_verify_len))?,
         topk_part_keys: ctx.allocate(m * TOPK_SPLITS * TOPK_CANDIDATES)?,
         topk_part_nan: ctx.allocate(m * TOPK_SPLITS)?,
         topk_out_logits: ctx.allocate(m * TOPK_CANDIDATES)?,

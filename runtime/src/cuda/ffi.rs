@@ -951,7 +951,7 @@ unsafe extern "C" {
 pub(crate) mod mock {
     use super::*;
     use std::cell::{Cell, RefCell};
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1073,6 +1073,7 @@ pub(crate) mod mock {
         allocated_bytes: usize,
         /// Every cuMemAlloc since the last reset, in order: (pointer, bytes).
         allocations: Vec<(DevicePointer, usize)>,
+        freed_allocations: HashSet<DevicePointer>,
         /// (free, total) reported by cuMemGetInfo; None means 64 GiB free of 64 GiB.
         memory_info: Option<(usize, usize)>,
         uploads: Vec<Upload>,
@@ -1182,6 +1183,18 @@ pub(crate) mod mock {
     /// Bytes requested from cuMemAlloc since the last reset (frees are not subtracted).
     pub(crate) fn allocated_bytes() -> usize {
         STATE.with(|state| state.borrow().allocated_bytes)
+    }
+
+    pub(crate) fn resident_bytes() -> usize {
+        STATE.with(|state| {
+            let state = state.borrow();
+            state
+                .allocations
+                .iter()
+                .filter(|(pointer, _)| !state.freed_allocations.contains(pointer))
+                .map(|(_, bytes)| bytes)
+                .sum()
+        })
     }
 
     pub(crate) fn allocations() -> Vec<(DevicePointer, usize)> {
@@ -1769,11 +1782,14 @@ pub(crate) mod mock {
 
     unsafe extern "C" fn memory_free(pointer: DevicePointer) -> DriverResult {
         let result = record(Operation::MemoryFree);
-        if result == 0 {
-            check_device(pointer)
-        } else {
-            result
+        if result != 0 {
+            return result;
         }
+        let result = check_device(pointer);
+        if result == 0 {
+            STATE.with(|state| state.borrow_mut().freed_allocations.insert(pointer));
+        }
+        result
     }
 
     unsafe extern "C" fn memory_allocate_host(

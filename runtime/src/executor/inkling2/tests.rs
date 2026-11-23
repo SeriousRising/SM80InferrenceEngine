@@ -5411,6 +5411,43 @@ fn inkling2_wave3_swa_splitk_ring_stride_matches_step_capacity() {
 }
 
 #[test]
+fn attention_splits_handle_extreme_inputs() {
+    for (tokens, position, sms) in [
+        (usize::MAX / 8 + 1, 128, 108),
+        (usize::MAX, usize::MAX, i32::MAX),
+        (0, 0, 0),
+        (1, 0, -1),
+        (1, usize::MAX, i32::MIN),
+    ] {
+        for (name, splits) in [
+            (
+                "global_bm20_multiwave",
+                global_bm20_multiwave_splits(tokens, position, sms),
+            ),
+            ("global", global_attn_splits(tokens, position, sms)),
+            ("swa", swa_attn_splits(tokens, position, usize::MAX, sms)),
+            (
+                "swa_fast",
+                swa_fast_attn_splits(tokens, position, usize::MAX, sms),
+            ),
+            (
+                "swa_bm20",
+                swa_bm20_attn_splits(tokens, position, usize::MAX, sms),
+            ),
+            (
+                "swa_bm20_multiwave",
+                swa_bm20_multiwave_splits(tokens, position, usize::MAX, sms),
+            ),
+        ] {
+            assert!(
+                (1..=GLOBAL_ATTN_MAX_SPLITS as u32).contains(&splits),
+                "{name} returned {splits} for ({tokens}, {position}, {sms})"
+            );
+        }
+    }
+}
+
+#[test]
 fn inkling2_wave3_swa_splitk_dispatch_and_graph_buckets() {
     use crate::cuda::ffi::mock::LaunchRecord;
 
@@ -7266,6 +7303,62 @@ fn wave7_chunk_1024_checks_align_packs_and_keeps_n256_opt_in() {
             .constexprs["THREAD_N"],
         256,
     );
+}
+
+#[test]
+fn wave7_vram_estimate_matches_resident_mock_allocations() {
+    use crate::executor::marlin_fast::write_mock_m32_pack;
+
+    let ctx = mock_context();
+    let dir = TempDir::new("wave7-vram");
+    let mut dirs = write_mock_kernel_packs_with_dspark(&dir.0);
+    let fast_dir = dir.0.join("marlin_moe_fast");
+    write_mock_m32_pack(&fast_dir, true);
+    dirs.marlin_moe_fast = Some(fast_dir);
+    export_mock_kernel_pack(&dirs.inkling_moe_cuda, "inkling_moe_cuda");
+    export_mock_kernel_pack(&dirs.inkling_attn_cuda, "inkling_attn_cuda");
+    export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let options = Inkling2ExecutorOptions {
+        max_slots: 2,
+        max_context: 32768,
+        max_step_tokens: 1024,
+        fused_projections: true,
+        fast_ops: true,
+        fast_ops_v2: true,
+        batched_message_gate: true,
+        prefill_bm20_attn: true,
+        bm20_multiwave_attn: true,
+        swa_splitk_attn: true,
+        swa_splitk_fast: true,
+        marlin_m16_moe: true,
+        marlin_m32_moe: true,
+        marlin_m32_n256_moe: true,
+        moe_fused_swiglu: true,
+        fast_router_gemm: true,
+        fused_moe_sconv: true,
+        prefill_last_row_logits: true,
+        ..mock_options(&dir.0)
+    };
+
+    let max_verify_len = validate_package_shape(&pkg, &options).unwrap();
+    let footprint =
+        Inkling2VramFootprint::estimate_for_options(&options, 74, true, max_verify_len).unwrap();
+    assert_eq!(footprint.swa_kv_bytes, 640 << 20);
+    assert_eq!(
+        Inkling2VramFootprint::estimate(2, 32768, 1024, 74, true)
+            .unwrap()
+            .swa_kv_bytes,
+        320 << 20
+    );
+    assert_eq!(mock::resident_bytes(), 0);
+    let exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+    assert_eq!(footprint, exec.vram_footprint());
+    assert_eq!(footprint.weights_bytes, weight_buffer_bytes(&exec.weights));
+    assert_eq!(footprint.total_bytes, mock::resident_bytes());
+    drop(exec);
+    assert_eq!(mock::resident_bytes(), 0);
 }
 
 #[test]

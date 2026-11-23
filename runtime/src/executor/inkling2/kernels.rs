@@ -757,7 +757,7 @@ pub fn global_attn_splits(tokens: usize, max_position: usize, sm_count: i32) -> 
     if tiles <= 4 {
         return 1;
     }
-    let base = tokens * ATTN_KV_HEADS;
+    let base = tokens.saturating_mul(ATTN_KV_HEADS);
     let min_tiles_per_split = if base < sm_count { 4 } else { 8 };
     let max_s = (tiles / min_tiles_per_split).clamp(1, GLOBAL_ATTN_MAX_SPLITS);
     wave_balanced_splits(base, max_s, sm_count)
@@ -815,18 +815,22 @@ pub fn swa_bm20_attn_splits(
     let attended = max_position.saturating_add(1).min(sliding_window.max(1));
     let tiles = attended.div_ceil(ATTN_BN);
     let base = num_groups.max(1).saturating_mul(ATTN_KV_HEADS);
-    let slot_cap = (sm_count.max(1) as usize) * 3;
+    let slot_cap = (sm_count.max(1) as usize).saturating_mul(3);
     if tiles <= 6 || base >= slot_cap {
         return 1;
     }
     let max_s = (tiles / 6)
         .clamp(1, GLOBAL_ATTN_MAX_SPLITS)
-        .min(slot_cap / base);
+        .min(slot_cap / base.max(1));
     wave_balanced_splits(base, max_s, slot_cap)
 }
 
 fn wave_balanced_splits(base: usize, max_s: usize, sm_count: usize) -> u32 {
-    let desired = (sm_count * 4).div_ceil(base).clamp(1, max_s);
+    let max_s = max_s.clamp(1, GLOBAL_ATTN_MAX_SPLITS);
+    let desired = sm_count
+        .saturating_mul(4)
+        .div_ceil(base.max(1))
+        .clamp(1, max_s);
     scan_split_waves(base, desired, max_s, sm_count)
 }
 
@@ -844,18 +848,19 @@ pub(super) fn swa_bm20_multiwave_splits(
         return 1;
     }
     let base = num_groups.max(1).saturating_mul(ATTN_KV_HEADS);
-    let slot_cap = sm_count.max(1) as usize * 3;
+    let slot_cap = (sm_count.max(1) as usize).saturating_mul(3);
+    let four_waves = slot_cap.saturating_mul(4);
     let max_s = (tiles / 6)
         .clamp(1, GLOBAL_ATTN_MAX_SPLITS)
-        .min(slot_cap * 4 / base)
+        .min(four_waves / base.max(1))
         .max(1);
     let desired = if base < slot_cap {
         // Include a candidate that almost fills the first wave.
-        slot_cap / base
-    } else if base < slot_cap * 2 {
-        (slot_cap * 3).div_ceil(base)
+        slot_cap / base.max(1)
+    } else if base < slot_cap.saturating_mul(2) {
+        slot_cap.saturating_mul(3).div_ceil(base.max(1))
     } else {
-        (slot_cap * 4).div_ceil(base)
+        four_waves.div_ceil(base.max(1))
     }
     .clamp(1, max_s);
     scan_split_waves(base, desired, max_s, slot_cap)
@@ -871,9 +876,13 @@ pub(super) fn global_bm20_multiwave_splits(
         return global_attn_splits(num_groups, max_position, sm_count);
     }
     let base = num_groups.max(1).saturating_mul(ATTN_KV_HEADS);
-    let slot_cap = sm_count.max(1) as usize * 3;
+    let slot_cap = (sm_count.max(1) as usize).saturating_mul(3);
     let max_s = (tiles / 8).clamp(1, GLOBAL_ATTN_MAX_SPLITS);
-    let desired = (slot_cap * 3).div_ceil(base).max(2).min(max_s);
+    let desired = slot_cap
+        .saturating_mul(3)
+        .div_ceil(base.max(1))
+        .max(2)
+        .min(max_s);
     scan_split_waves(base, desired, max_s, slot_cap)
 }
 
@@ -881,20 +890,20 @@ fn scan_split_waves(base: usize, desired: usize, max_s: usize, slot_cap: usize) 
     if desired == max_s {
         return desired as u32;
     }
-    let mut best_s = desired;
-    let mut best_num = 0;
-    let mut best_den = 1;
+    let base = base.max(1) as u128;
+    let slot_cap = slot_cap.max(1) as u128;
+    let mut best_s = 0;
+    let mut best_slots = 1;
     for s in desired..=max_s {
-        let ctas = base as u128 * s as u128;
-        let waves = ctas.div_ceil(slot_cap as u128);
-        let slots = waves * slot_cap as u128;
+        let ctas = base * s as u128;
+        let slots = ctas.div_ceil(slot_cap) * slot_cap;
         if ctas * 100 >= slots * 94 {
             return s as u32;
         }
-        if ctas * best_den > best_num * slots {
+        // Cancel the common base in the ratio comparison to bound the products.
+        if s as u128 * best_slots > best_s as u128 * slots {
             best_s = s;
-            best_num = ctas;
-            best_den = slots;
+            best_slots = slots;
         }
     }
     best_s as u32
