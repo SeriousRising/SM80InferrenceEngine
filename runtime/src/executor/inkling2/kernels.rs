@@ -434,13 +434,25 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             options.swa_bm20_split_fast || options.global_bm20_fast || options.fast_router_m64;
         let wave13 = options.skinny_bf16_gemm || options.attnres_smallm;
         let read_manifest = |directory: &Path, pack| {
-            KernelManifest::read_native(directory, pack).map_err(|error| match error {
-                ExecutorError::Manifest(_) => error,
-                _ if wave11 || wave12 || wave13 => {
-                    ExecutorError::Manifest(format!("{pack}: {error}"))
-                }
-                _ => error,
-            })
+            let manifest =
+                KernelManifest::read_native(directory, pack).map_err(|error| match error {
+                    ExecutorError::Manifest(_) => error,
+                    _ if wave11 || wave12 || wave13 => {
+                        ExecutorError::Manifest(format!("{pack}: {error}"))
+                    }
+                    _ => error,
+                })?;
+            if let Some(spec) = manifest
+                .kernels
+                .iter()
+                .find(|spec| !spec.variants.is_empty())
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "{pack} kernel {} does not support variants",
+                    spec.name
+                )));
+            }
+            Ok(manifest)
         };
         let nvfp4_manifest = read_manifest(&dirs.marlin_moe, "marlin_moe")?;
         let fast_manifest = dirs
@@ -451,6 +463,16 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         let moe_manifest = read_manifest(&dirs.inkling_moe_cuda, "inkling_moe_cuda")?;
         let attn_manifest = read_manifest(&dirs.inkling_attn_cuda, "inkling_attn_cuda")?;
         let ops_manifest = read_manifest(&dirs.inkling_ops_cuda, "inkling_ops_cuda")?;
+        let forced_block = fast_manifest
+            .as_ref()
+            .zip(
+                dirs.marlin_moe_fast_config
+                    .as_deref()
+                    .filter(|&name| name != "auto"),
+            )
+            .and_then(|(manifest, name)| manifest.kernels.iter().find(|spec| spec.name == name))
+            .and_then(|spec| spec.constexprs.get("MOE_BLOCK_SIZE"))
+            .copied();
         validate_wave11_manifests(
             options,
             fast_manifest.as_ref(),
@@ -468,8 +490,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
 
         let (moe_images, attn_images) = validate_wave12_manifests(
             options,
-            dirs.marlin_moe_fast_config.as_deref(),
-            fast_manifest.as_ref(),
+            forced_block,
             &dirs.inkling_moe_cuda,
             &moe_manifest,
             &dirs.inkling_attn_cuda,
@@ -557,6 +578,25 @@ impl<'ctx> Inkling2Kernels<'ctx> {
                     "duplicate kernel {} across Inkling2 kernel packs",
                     spec.name
                 )));
+            }
+        }
+
+        for (block, enabled) in [
+            (8, true),
+            (16, options.marlin_m16_moe || forced_block == Some(16)),
+            (32, options.marlin_m32_moe || forced_block == Some(32)),
+        ] {
+            let name = moe_align_kernel(block);
+            if enabled
+                && let Some(spec) = moe_manifest.kernels.iter().find(|spec| spec.name == name)
+            {
+                let capacity = spec.constexprs["MAX_TOKENS"] as usize;
+                if options.max_step_tokens > capacity {
+                    return Err(ExecutorError::Manifest(format!(
+                        "{name} MAX_TOKENS={capacity} cannot support max_step_tokens={}; rebuild inkling_moe_cuda",
+                        options.max_step_tokens
+                    )));
+                }
             }
         }
 
@@ -1209,8 +1249,7 @@ fn validate_wave11_manifests(
 #[allow(clippy::too_many_arguments)]
 fn validate_wave12_manifests(
     options: &Inkling2ExecutorOptions,
-    marlin_config: Option<&str>,
-    fast: Option<&KernelManifest>,
+    forced_block: Option<u32>,
     moe_dir: &Path,
     moe: &KernelManifest,
     attn_dir: &Path,
@@ -1253,11 +1292,6 @@ fn validate_wave12_manifests(
     }
     if options.fast_router_m64 {
         let flag = "--inkling-fast-router-m64";
-        let forced_block = fast
-            .zip(marlin_config.filter(|&name| name != "auto"))
-            .and_then(|(manifest, name)| manifest.kernels.iter().find(|spec| spec.name == name))
-            .and_then(|spec| spec.constexprs.get("MOE_BLOCK_SIZE"))
-            .copied();
         if let Some(block) = forced_block.filter(|&block| block >= 32) {
             return Err(ExecutorError::Manifest(format!(
                 "{flag} conflicts with --marlin-moe-fast-config forcing MOE_BLOCK_SIZE={block}"

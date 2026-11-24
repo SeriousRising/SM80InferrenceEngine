@@ -1620,18 +1620,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
         if options.marlin_m32_n256_moe {
             kernels.enable_m32_n256_moe();
         }
-        for (block, enabled) in [(8, true), (16, m16_capacity), (32, m32_capacity)] {
-            if enabled {
-                let capacity = kernels.max_align_tokens(block);
-                if options.max_step_tokens > capacity {
-                    return Err(ExecutorError::Manifest(format!(
-                        "{} MAX_TOKENS={capacity} cannot support max_step_tokens={}; rebuild inkling_moe_cuda",
-                        moe_align_kernel(block),
-                        options.max_step_tokens
-                    )));
-                }
-            }
-        }
         let prefill_bm5_active = options.prefill_bm5_attn && kernels.has_prefill_bm5_attn();
         let allocation_options = Inkling2ExecutorOptions {
             prefill_bm5_attn: prefill_bm5_active,

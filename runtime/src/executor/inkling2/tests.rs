@@ -10327,6 +10327,88 @@ fn wave13_preflight_validates_all_packs_before_the_first_module_load() {
 }
 
 #[test]
+fn wave13_preflight_rejects_insufficient_moe_token_capacity() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave13-moe-token-capacity");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let options = Inkling2ExecutorOptions {
+        max_step_tokens: 512,
+        skinny_bf16_gemm: true,
+        ..mock_options(&dir.0)
+    };
+    let path = dirs.inkling_moe_cuda.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["kernels"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|spec| spec["name"] == "marlin_moe_align8_e128_k8")
+        .unwrap()["constexprs"]["MAX_TOKENS"] = 256.into();
+    std::fs::write(&path, manifest.to_string()).unwrap();
+
+    mock::clear_calls();
+    mock::fail_once_with(Operation::ModuleLoadData, 2);
+    let error = Inkling2Executor::load(&ctx, &pkg, &dirs, options)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, ExecutorError::Manifest(message) if message == "marlin_moe_align8_e128_k8 MAX_TOKENS=256 cannot support max_step_tokens=512; rebuild inkling_moe_cuda"),
+        "{error:?}"
+    );
+    assert_wave13_preflight_cuda_idle();
+}
+
+#[test]
+fn wave13_preflight_rejects_native_kernel_variants() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave13-native-variants");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let options = Inkling2ExecutorOptions {
+        skinny_bf16_gemm: true,
+        ..mock_options(&dir.0)
+    };
+    for (label, pack) in [
+        ("inkling_ops_cuda", &dirs.inkling_ops_cuda),
+        ("inkling_attn_cuda", &dirs.inkling_attn_cuda),
+        ("inkling_moe_cuda", &dirs.inkling_moe_cuda),
+        ("marlin_moe", &dirs.marlin_moe),
+        ("marlin_moe_fast", dirs.marlin_moe_fast.as_ref().unwrap()),
+    ] {
+        let path = pack.join("manifest.json");
+        let complete = std::fs::read(&path).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_slice(&complete).unwrap();
+        let spec = &mut manifest["kernels"][0];
+        let expected = format!(
+            "{label} kernel {} does not support variants",
+            spec["name"].as_str().unwrap()
+        );
+        let mut variant = spec.clone();
+        variant["name"] = "unexpected-variant".into();
+        variant["sha256"] = "0".repeat(64).into();
+        variant["shared_memory_bytes"] = 1_000_000.into();
+        spec["variants"] = serde_json::json!([variant]);
+        std::fs::write(&path, manifest.to_string()).unwrap();
+
+        mock::clear_calls();
+        mock::fail_once_with(Operation::ModuleLoadData, 2);
+        let error = Inkling2Executor::load(&ctx, &pkg, &dirs, options.clone())
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&error, ExecutorError::Manifest(message) if message == &expected),
+            "{error:?}"
+        );
+        assert_wave13_preflight_cuda_idle();
+        std::fs::write(&path, complete).unwrap();
+    }
+}
+
+#[test]
 fn wave13_preflight_rejects_wrong_cubin_with_valid_digest() {
     let ctx = mock_context();
     let dir = TempDir::new("wave13-cubin-mapping");
