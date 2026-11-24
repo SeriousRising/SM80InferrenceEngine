@@ -2,15 +2,14 @@
 //! selectors for `Inkling2Executor` (`marlin_moe`, optional `marlin_moe_fast`,
 //! `inkling_moe_cuda`, `inkling_attn_cuda`, and `inkling_ops_cuda`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::cuda::{Context, Function, LaunchConfig};
-use crate::execution_package::sha256;
 
 use super::super::ExecutorError;
 use super::super::grid::Grid;
-use super::super::manifest::{KernelManifest, KernelSpec};
+use super::super::manifest::{KernelManifest, KernelSpec, VerifiedCubins, verify_cubins};
 use super::super::marlin::MarlinLaunch;
 use super::super::marlin_fast::{M64_KERNEL_NAMES, MarlinFastBackend, m64_ctas_per_sm};
 
@@ -500,14 +499,8 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             &INKLING_OPS_REQUIRED,
             &INKLING_OPS_OPTIONAL,
             validate_inkling_ops_spec,
-            |_| false,
             max_shared as u32,
         )?;
-
-        let mut specs = HashMap::new();
-        let mut functions = HashMap::new();
-
-        // 1. Load & verify `marlin_moe` (NVFP4).
         let nvfp4_images = prepare_native_pack(
             &dirs.marlin_moe,
             "marlin_moe",
@@ -519,10 +512,55 @@ impl<'ctx> Inkling2Kernels<'ctx> {
                 .collect::<Vec<_>>(),
             &NVFP4_OPTIONAL_ALIGN,
             validate_marlin_nvfp4_spec,
-            |spec| NVFP4_GEMM_NAMES.contains(&spec.name.as_str()),
             max_shared as u32,
         )?;
-        let (nvfp4_specs, nvfp4_fns) = load_native_pack(
+        for spec in &nvfp4_manifest.kernels {
+            if NVFP4_GEMM_NAMES.contains(&spec.name.as_str()) {
+                validate_nvfp4_gemm_config(spec, max_shared - 512)?;
+            }
+        }
+        let fast = dirs
+            .marlin_moe_fast
+            .as_ref()
+            .zip(fast_manifest)
+            .map(|(dir, manifest)| {
+                MarlinFastBackend::prepare(
+                    dir,
+                    dirs.marlin_moe_fast_config.as_deref(),
+                    manifest,
+                    max_shared,
+                )
+            })
+            .transpose()?;
+        let moe_images = match moe_images {
+            Some(images) => images,
+            None => prepare_moe_images(&dirs.inkling_moe_cuda, &moe_manifest, max_shared as u32)?,
+        };
+        let attn_images = match attn_images {
+            Some(images) => images,
+            None => {
+                prepare_attn_images(&dirs.inkling_attn_cuda, &attn_manifest, max_shared as u32)?
+            }
+        };
+        let mut names = HashSet::new();
+        for spec in [
+            &nvfp4_manifest,
+            &moe_manifest,
+            &attn_manifest,
+            &ops_manifest,
+        ]
+        .into_iter()
+        .flat_map(|manifest| &manifest.kernels)
+        {
+            if !names.insert(&spec.name) {
+                return Err(ExecutorError::Manifest(format!(
+                    "duplicate kernel {} across Inkling2 kernel packs",
+                    spec.name
+                )));
+            }
+        }
+
+        let (mut specs, mut functions) = load_native_pack(
             ctx,
             nvfp4_manifest,
             nvfp4_images,
@@ -531,29 +569,13 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         )?;
         let mut nvfp4_gemms = Vec::with_capacity(NVFP4_GEMM_NAMES.len());
         for name in NVFP4_GEMM_NAMES {
-            let spec = nvfp4_specs[name].clone();
-            validate_nvfp4_gemm_config(&spec, max_shared - 512)?;
-            let registers = nvfp4_fns[name].num_registers()?;
+            let spec = specs[name].clone();
+            let registers = functions[name].num_registers()?;
             nvfp4_gemms.push(MarlinGemmConfig { spec, registers });
         }
-        merge_pack(&mut specs, &mut functions, nvfp4_specs, nvfp4_fns)?;
-
-        // 2. Optional `marlin_moe_fast` (NVFP4 fast tiles).
-        let nvfp4_fast = match dirs.marlin_moe_fast.as_ref().zip(fast_manifest) {
-            Some((dir, manifest)) => Some(MarlinFastBackend::load_manifest(
-                ctx,
-                dir,
-                dirs.marlin_moe_fast_config.as_deref(),
-                manifest,
-            )?),
-            None => None,
-        };
-
-        // 3. Load & verify `inkling_moe_cuda` (MXFP8 + E=128 align + router + SwiGLU + reduce).
-        let moe_images = match moe_images {
-            Some(images) => images,
-            None => prepare_moe_images(&dirs.inkling_moe_cuda, &moe_manifest, max_shared as u32)?,
-        };
+        let nvfp4_fast = fast
+            .map(|prepared| MarlinFastBackend::load_prepared(ctx, prepared, sms))
+            .transpose()?;
         let (moe_specs, moe_fns) = load_native_pack(
             ctx,
             moe_manifest,
@@ -573,15 +595,9 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             let registers = moe_fns[name].num_registers()?;
             mxfp8_gemms.push(MarlinGemmConfig { spec, registers });
         }
-        merge_pack(&mut specs, &mut functions, moe_specs, moe_fns)?;
+        specs.extend(moe_specs);
+        functions.extend(moe_fns);
 
-        // 4. Load & verify `inkling_attn_cuda`.
-        let attn_images = match attn_images {
-            Some(images) => images,
-            None => {
-                prepare_attn_images(&dirs.inkling_attn_cuda, &attn_manifest, max_shared as u32)?
-            }
-        };
         let (attn_specs, attn_fns) = load_native_pack(
             ctx,
             attn_manifest,
@@ -589,12 +605,13 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             needs_attn_optin_smem,
             max_shared as u32,
         )?;
-        merge_pack(&mut specs, &mut functions, attn_specs, attn_fns)?;
+        specs.extend(attn_specs);
+        functions.extend(attn_fns);
 
-        // 5. Load & verify `inkling_ops_cuda`.
         let (ops_specs, ops_fns) =
             load_native_pack(ctx, ops_manifest, ops_images, |_| false, max_shared as u32)?;
-        merge_pack(&mut specs, &mut functions, ops_specs, ops_fns)?;
+        specs.extend(ops_specs);
+        functions.extend(ops_fns);
 
         Ok(Self {
             sms,
@@ -1300,8 +1317,6 @@ fn require_entries(
     Ok(())
 }
 
-type VerifiedCubins = HashMap<String, (Vec<u8>, [u8; 32])>;
-
 fn needs_moe_optin_smem(spec: &KernelSpec) -> bool {
     is_mxfp8_gemm(&spec.name)
 }
@@ -1326,7 +1341,6 @@ fn prepare_moe_images(
             .collect::<Vec<_>>(),
         &INKLING_MOE_OPTIONAL,
         validate_inkling_moe_spec,
-        needs_moe_optin_smem,
         max_shared,
     )?;
     let max_mxfp8_shared = i32::try_from(max_shared).unwrap_or(i32::MAX) - 512;
@@ -1350,12 +1364,10 @@ fn prepare_attn_images(
         &INKLING_ATTN_REQUIRED,
         &INKLING_ATTN_OPTIONAL,
         validate_inkling_attn_spec,
-        needs_attn_optin_smem,
         max_shared,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prepare_native_pack(
     directory: &Path,
     pack_label: &str,
@@ -1363,7 +1375,6 @@ fn prepare_native_pack(
     required: &[&str],
     optional: &[&str],
     validate_spec: fn(&KernelSpec) -> Result<(), ExecutorError>,
-    needs_optin_smem: impl Fn(&KernelSpec) -> bool,
     max_shared: u32,
 ) -> Result<VerifiedCubins, ExecutorError> {
     for spec in &manifest.kernels {
@@ -1374,7 +1385,7 @@ fn prepare_native_pack(
             )));
         }
         validate_spec(spec)?;
-        if needs_optin_smem(spec) && spec.shared_memory_bytes > max_shared {
+        if spec.shared_memory_bytes > max_shared {
             return Err(ExecutorError::Manifest(format!(
                 "{}: {} B of dynamic shared memory exceeds the device limit of {} B",
                 spec.name, spec.shared_memory_bytes, max_shared
@@ -1389,22 +1400,7 @@ fn prepare_native_pack(
         }
     }
 
-    let mut images = VerifiedCubins::new();
-    for spec in &manifest.kernels {
-        if !images.contains_key(&spec.cubin) {
-            let cubin_path = directory.join(&spec.cubin);
-            let image = std::fs::read(&cubin_path).map_err(|source| ExecutorError::Io {
-                path: cubin_path,
-                source,
-            })?;
-            let digest = *sha256(&image).as_bytes();
-            images.insert(spec.cubin.clone(), (image, digest));
-        }
-        if images[&spec.cubin].1 != spec.sha256 {
-            return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));
-        }
-    }
-    Ok(images)
+    verify_cubins(directory, &manifest.kernels)
 }
 
 fn load_native_pack<'ctx>(
@@ -1429,25 +1425,6 @@ fn load_native_pack<'ctx>(
         specs.insert(spec.name.clone(), spec);
     }
     Ok((specs, functions))
-}
-
-fn merge_pack<'ctx>(
-    all_specs: &mut HashMap<String, KernelSpec>,
-    all_functions: &mut HashMap<String, Function<'ctx>>,
-    specs: HashMap<String, KernelSpec>,
-    functions: HashMap<String, Function<'ctx>>,
-) -> Result<(), ExecutorError> {
-    for (name, spec) in specs {
-        if all_specs.insert(name.clone(), spec).is_some() {
-            return Err(ExecutorError::Manifest(format!(
-                "duplicate kernel {name} across Inkling2 kernel packs"
-            )));
-        }
-    }
-    for (name, func) in functions {
-        all_functions.insert(name, func);
-    }
-    Ok(())
 }
 
 fn check_arguments(spec: &KernelSpec, expected: &[(&str, &str)]) -> Result<(), ExecutorError> {
@@ -1503,13 +1480,17 @@ fn validate_nvfp4_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), 
     let thread_k = get("THREAD_K")?;
     let thread_n = get("THREAD_N")?;
     let threads = get("THREADS")?;
+    let expected_tile = match spec.name.as_str() {
+        "marlin_nvfp4_m8_k128_n128_t256" => (128, 128, 256),
+        "marlin_nvfp4_m8_k64_n128_t128" => (64, 128, 128),
+        "marlin_nvfp4_m8_k128_n64_t128" => (128, 64, 128),
+        _ => unreachable!("validated stock NVFP4 kernel name"),
+    };
     if get("MOE_BLOCK_SIZE")? != 8
         || get("STAGES")? != NVFP4_STAGES
         || get("GROUP_BLOCKS")? != 1
         || spec.num_warps * 32 != threads
-        || thread_k < 64
-        || !(64..=256).contains(&thread_n)
-        || threads < 128
+        || (thread_k, thread_n, threads) != expected_tile
     {
         return Err(ExecutorError::Manifest(format!(
             "invalid NVFP4 Marlin config for {}",
@@ -2108,6 +2089,21 @@ fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
 }
 
 pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
+    let expected_cubin = match spec.name.as_str() {
+        SKINNY_BF16 | SKINNY_F32 | SKINNY_BATCHED_SMALLN | SKINNY_BATCHED_K64 => {
+            Some("bf16_gemm_skinny.cubin")
+        }
+        ATTN_RESIDUAL_SMALLM | ATTN_RESIDUAL_NORM_SMALLM => Some("attn_residual_smallm.cubin"),
+        _ => None,
+    };
+    if let Some(expected) = expected_cubin
+        && spec.cubin != expected
+    {
+        return Err(ExecutorError::Manifest(format!(
+            "{}: expected CUBIN {expected}, got {}",
+            spec.name, spec.cubin
+        )));
+    }
     const MOE_SCONV_ARGS: &[(&str, &str)] = &[
         ("moe_partial_ptr", "*bf16"),
         ("topk_weights_ptr", "*fp32"),

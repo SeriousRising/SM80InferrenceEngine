@@ -395,6 +395,14 @@ impl Default for Inkling2ExecutorOptions {
 }
 
 impl Inkling2ExecutorOptions {
+    fn use_skinny_gemm(&self, m: usize) -> bool {
+        self.skinny_bf16_gemm && (1..=MAX_VERIFY_LEN).contains(&m)
+    }
+
+    fn use_fast_router_gemm(&self, m: usize) -> bool {
+        self.fast_router_gemm && m <= 16
+    }
+
     fn max_moe_align_block(&self) -> u32 {
         if self.moe_m64 && self.max_step_tokens >= M64_MIN_TOKENS {
             64
@@ -2659,70 +2667,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
         }
 
-        // Back up the SWA rows that speculative drafts will overwrite after the ring fills.
-        let mut swa_saved_flags = vec![false; b];
-        if verify {
-            for (i, &(slot_idx, start_pos, len)) in validated.iter().enumerate() {
-                if len > 1 && start_pos + len > self.swa_ring_stride {
-                    self.backup_swa_draft_rows(slot_idx, start_pos, len)?;
-                    swa_saved_flags[i] = true;
-                }
-            }
-        }
-
-        // Upload staged inputs to fixed device buffers.
-        self.stream.copy_from_host_prefix_async(
-            &self.scratch.input_embed_host,
-            &self.scratch.input_embed_bf16,
-            total_tokens * HIDDEN_SIZE,
-        )?;
-        self.stream.copy_from_host_prefix_async(
-            &self.scratch.slot_ids_host,
-            &self.scratch.slot_ids_dev,
-            total_tokens,
-        )?;
-        self.stream.copy_from_host_prefix_async(
-            &self.scratch.positions_host,
-            &self.scratch.positions_dev,
-            total_tokens,
-        )?;
-        self.stream.copy_from_host_prefix_async(
-            &self.scratch.req_slot_ids_host,
-            &self.scratch.req_slot_ids_dev,
-            b,
-        )?;
-        self.stream.copy_from_host_prefix_async(
-            &self.scratch.seq_starts_host,
-            &self.scratch.seq_starts_dev,
-            b + 1,
-        )?;
-
-        if use_grouped_attn {
-            let staged_groups = global_group_offset + global_num_groups;
-            self.stream.copy_from_host_prefix_async(
-                self.scratch
-                    .group_starts_host
-                    .as_ref()
-                    .expect("group_starts_host"),
-                self.scratch
-                    .group_starts_dev
-                    .as_ref()
-                    .expect("group_starts_dev"),
-                staged_groups,
-            )?;
-            self.stream.copy_from_host_prefix_async(
-                self.scratch
-                    .group_lens_host
-                    .as_ref()
-                    .expect("group_lens_host"),
-                self.scratch
-                    .group_lens_dev
-                    .as_ref()
-                    .expect("group_lens_dev"),
-                staged_groups,
-            )?;
-        }
-
         let attn_rows = if use_grouped_attn {
             num_groups
         } else {
@@ -2804,41 +2748,99 @@ impl<'ctx> Inkling2Executor<'ctx> {
         // Multi-sequence `prefill_last_row_logits` gathers variable per-request `last_row` offsets
         // via D2D copies, so run eager when `prefill_last_row && b > 1`.
         let use_graph = self.options.cuda_graph && m_graphable && !(prefill_last_row && b > 1);
-        if use_graph {
-            if let Some(exec) = self.graphs.get(&bucket_key) {
-                if evict_graphs {
-                    self.graph_order.retain(|key| *key != bucket_key);
-                    self.graph_order.push_back(bucket_key);
-                }
-                self.stream.launch_graph(exec)?;
-            } else if self.can_capture_graph()? {
-                // Every prior step synchronized `self.stream` before returning, so evicting
-                // the oldest instantiated graph before `begin_capture` reclaims graph memory
-                // upfront and never peaks above `MAX_GRAPH_BUCKETS`.
-                if evict_graphs && self.graphs.len() >= MAX_GRAPH_BUCKETS {
-                    let oldest = self.graph_order.pop_front().expect("graph cache order");
-                    self.graphs.remove(&oldest);
-                }
-                self.preplan_blas_for_step(total_tokens, logit_rows)?;
-                self.stream.begin_capture(CaptureMode::ThreadLocal)?;
-                let capture_result =
-                    self.enqueue_forward_48_visits(bucket_key, prefill_last_rows, true);
-                let graph = match self.stream.end_capture() {
-                    Ok(graph) => graph,
-                    Err(end_err) => {
-                        return Err(capture_result
-                            .err()
-                            .unwrap_or_else(|| ExecutorError::Cuda(end_err)));
-                    }
-                };
-                capture_result?;
-                let exec = graph.instantiate()?;
-                self.stream.launch_graph(&exec)?;
-                self.graphs.insert(bucket_key, exec);
-                self.graph_order.push_back(bucket_key);
-            } else {
-                self.enqueue_forward_48_visits(bucket_key, prefill_last_rows, false)?;
+        if use_graph && !self.graphs.contains_key(&bucket_key) && self.can_capture_graph()? {
+            self.preplan_blas_for_step(total_tokens, logit_rows)?;
+            // Evict before capture to keep peak memory within the graph cache limit.
+            if evict_graphs && self.graphs.len() >= MAX_GRAPH_BUCKETS {
+                let oldest = self.graph_order.pop_front().expect("graph cache order");
+                self.graphs.remove(&oldest);
             }
+            self.stream.begin_capture(CaptureMode::ThreadLocal)?;
+            let capture_result =
+                self.enqueue_forward_48_visits(bucket_key, prefill_last_rows, true);
+            let graph = match self.stream.end_capture() {
+                Ok(graph) => graph,
+                Err(end_err) => {
+                    return Err(capture_result
+                        .err()
+                        .unwrap_or_else(|| ExecutorError::Cuda(end_err)));
+                }
+            };
+            capture_result?;
+            self.graphs.insert(bucket_key, graph.instantiate()?);
+            self.graph_order.push_back(bucket_key);
+        }
+
+        // Back up the SWA rows that speculative drafts will overwrite after the ring fills.
+        let mut swa_saved_flags = vec![false; b];
+        if verify {
+            for (i, &(slot_idx, start_pos, len)) in validated.iter().enumerate() {
+                if len > 1 && start_pos + len > self.swa_ring_stride {
+                    self.backup_swa_draft_rows(slot_idx, start_pos, len)?;
+                    swa_saved_flags[i] = true;
+                }
+            }
+        }
+
+        // Upload staged inputs to fixed device buffers.
+        self.stream.copy_from_host_prefix_async(
+            &self.scratch.input_embed_host,
+            &self.scratch.input_embed_bf16,
+            total_tokens * HIDDEN_SIZE,
+        )?;
+        self.stream.copy_from_host_prefix_async(
+            &self.scratch.slot_ids_host,
+            &self.scratch.slot_ids_dev,
+            total_tokens,
+        )?;
+        self.stream.copy_from_host_prefix_async(
+            &self.scratch.positions_host,
+            &self.scratch.positions_dev,
+            total_tokens,
+        )?;
+        self.stream.copy_from_host_prefix_async(
+            &self.scratch.req_slot_ids_host,
+            &self.scratch.req_slot_ids_dev,
+            b,
+        )?;
+        self.stream.copy_from_host_prefix_async(
+            &self.scratch.seq_starts_host,
+            &self.scratch.seq_starts_dev,
+            b + 1,
+        )?;
+
+        if use_grouped_attn {
+            let staged_groups = global_group_offset + global_num_groups;
+            self.stream.copy_from_host_prefix_async(
+                self.scratch
+                    .group_starts_host
+                    .as_ref()
+                    .expect("group_starts_host"),
+                self.scratch
+                    .group_starts_dev
+                    .as_ref()
+                    .expect("group_starts_dev"),
+                staged_groups,
+            )?;
+            self.stream.copy_from_host_prefix_async(
+                self.scratch
+                    .group_lens_host
+                    .as_ref()
+                    .expect("group_lens_host"),
+                self.scratch
+                    .group_lens_dev
+                    .as_ref()
+                    .expect("group_lens_dev"),
+                staged_groups,
+            )?;
+        }
+
+        if let Some(exec) = use_graph.then(|| self.graphs.get(&bucket_key)).flatten() {
+            if evict_graphs {
+                self.graph_order.retain(|key| *key != bucket_key);
+                self.graph_order.push_back(bucket_key);
+            }
+            self.stream.launch_graph(exec)?;
         } else {
             self.enqueue_forward_48_visits(bucket_key, prefill_last_rows, false)?;
         }
@@ -2924,7 +2926,26 @@ impl<'ctx> Inkling2Executor<'ctx> {
     /// Pre-populates all cuBLASLt plans used by a forward pass of `m` tokens so stream
     /// capture never calls `cublasLtMatmulAlgoGetHeuristic`.
     fn preplan_blas_for_step(&self, m: usize, unembed_m: usize) -> Result<(), ExecutorError> {
+        if unembed_m != 0 && !self.options.use_skinny_gemm(unembed_m) {
+            self.blas.preplan_bf16_to_f32(
+                CUBLAS_WORKSPACE_BYTES,
+                unembed_m as u32,
+                VOCAB_SIZE as u32,
+                HIDDEN_SIZE as u32,
+            )?;
+        }
+        if self.options.use_skinny_gemm(m) {
+            return Ok(());
+        }
         let m32 = m as u32;
+        if !self.options.use_fast_router_gemm(m) {
+            self.blas.preplan_bf16(
+                CUBLAS_WORKSPACE_BYTES,
+                m32,
+                NUM_EXPERTS as u32,
+                HIDDEN_SIZE as u32,
+            )?;
+        }
         if self.fused_projections_active {
             for (n, k) in [
                 (QRSG_DIM as u32, HIDDEN_SIZE as u32),
@@ -2938,7 +2959,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     } as u32,
                     HIDDEN_SIZE as u32,
                 ),
-                (NUM_EXPERTS as u32, HIDDEN_SIZE as u32),
                 (HIDDEN_SIZE as u32, Q_DIM as u32),
             ] {
                 self.blas.preplan_bf16(CUBLAS_WORKSPACE_BYTES, m32, n, k)?;
@@ -2966,7 +2986,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 (R_DIM as u32, HIDDEN_SIZE as u32),
                 (HEADS as u32, HIDDEN_SIZE as u32),
                 ((KV_HEADS * SCONV_K) as u32, HIDDEN_SIZE as u32),
-                (NUM_EXPERTS as u32, HIDDEN_SIZE as u32),
                 (HIDDEN_SIZE as u32, Q_DIM as u32),
             ] {
                 self.blas.preplan_bf16(CUBLAS_WORKSPACE_BYTES, m32, n, k)?;
@@ -2988,14 +3007,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
         }
         if self.options.batched_message_gate {
             preplan_batched_message_gate(&self.blas, m32)?;
-        }
-        if unembed_m != 0 {
-            self.blas.preplan_bf16_to_f32(
-                CUBLAS_WORKSPACE_BYTES,
-                unembed_m as u32,
-                VOCAB_SIZE as u32,
-                HIDDEN_SIZE as u32,
-            )?;
         }
         Ok(())
     }
@@ -4057,7 +4068,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
 
             // 8. Sigmoid top-8 router + E=128/K=8 align + NVFP4/MXFP8 Marlin MoE + SwiGLU + reduce.
-            if self.options.fast_router_gemm && m <= 16 {
+            if self.options.use_fast_router_gemm(m) {
                 self.stream.launch(
                     self.kernels.function(ROUTER_GEMM),
                     self.kernels
@@ -5163,7 +5174,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             ],
         )?;
         let scratch = &self.scratch;
-        if self.use_skinny_gemm(m) {
+        if self.options.use_skinny_gemm(m) {
             self.launch_skinny_gemm(
                 SKINNY_BATCHED_SMALLN,
                 &scratch.moe_gate_up_bf16,
@@ -5443,7 +5454,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         n: usize,
         k: usize,
     ) -> Result<(), ExecutorError> {
-        if self.use_skinny_gemm(m) && n != 0 && k >= 256 {
+        if self.options.use_skinny_gemm(m) && n != 0 && k >= 256 {
             let kernel = if n >= 256 {
                 SKINNY_BF16
             } else {
@@ -5472,7 +5483,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         y: &DeviceBuffer<'ctx, f32>,
         [m, n, k]: [usize; 3],
     ) -> Result<(), ExecutorError> {
-        if self.use_skinny_gemm(m) {
+        if self.options.use_skinny_gemm(m) {
             let kernel = if k == GATE_RANK {
                 SKINNY_BATCHED_K64
             } else {
@@ -5491,10 +5502,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
             k as u32,
         )?;
         Ok(())
-    }
-
-    fn use_skinny_gemm(&self, m: usize) -> bool {
-        self.options.skinny_bf16_gemm && (1..=MAX_VERIFY_LEN).contains(&m)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7494,6 +7501,9 @@ fn run_startup_cublaslt_autotune<'ctx>(
     };
 
     for m in ms {
+        if options.use_skinny_gemm(m as usize) {
+            continue;
+        }
         if options.batched_message_gate {
             preplan_batched_message_gate(blas, m)?;
         }
@@ -7550,7 +7560,7 @@ fn run_startup_cublaslt_autotune<'ctx>(
                 Some((&scratch.norm_q_bf16, kv_w, kv_out, kv_n, HIDDEN_SIZE as u32)),
                 split_dynamic,
                 split_core_kv,
-                Some((
+                (!options.use_fast_router_gemm(m as usize)).then_some((
                     &scratch.mlp_in_bf16,
                     &l0.gate_weight,
                     &scratch.router_logits_bf16,
@@ -7641,6 +7651,9 @@ fn run_startup_cublaslt_autotune<'ctx>(
                 ),
             ];
             for (x, w, y, n, k) in bf16_cases {
+                if n as usize == NUM_EXPERTS && options.use_fast_router_gemm(m as usize) {
+                    continue;
+                }
                 if !blas.has_plan(m, n, k) {
                     blas.autotune_shape(stream, &scratch.cublas_workspace, x, w, y, m, n, k)?;
                 }
@@ -7688,17 +7701,19 @@ fn run_startup_cublaslt_autotune<'ctx>(
                 }
             }
         }
-        // Unembed (BF16 x BF16 -> FP32)
-        blas.autotune_shape_f32(
-            stream,
-            &scratch.cublas_workspace,
-            &scratch.final_normed_bf16,
-            &weights.unembed,
-            &scratch.logits_f32,
-            m.min((scratch.logits_f32.len() / VOCAB_SIZE) as u32),
-            VOCAB_SIZE as u32,
-            HIDDEN_SIZE as u32,
-        )?;
+        let unembed_m = m.min((scratch.logits_f32.len() / VOCAB_SIZE) as u32);
+        if !options.use_skinny_gemm(unembed_m as usize) {
+            blas.autotune_shape_f32(
+                stream,
+                &scratch.cublas_workspace,
+                &scratch.final_normed_bf16,
+                &weights.unembed,
+                &scratch.logits_f32,
+                unembed_m,
+                VOCAB_SIZE as u32,
+                HIDDEN_SIZE as u32,
+            )?;
+        }
     }
     Ok(())
 }

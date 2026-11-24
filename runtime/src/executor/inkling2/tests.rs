@@ -10212,15 +10212,6 @@ fn wave13_rejects_each_malformed_kernel_before_cuda_module_load() {
                     matches!(&error, ExecutorError::KernelHashMismatch(kernel) if kernel == name),
                     "{error:?}"
                 ),
-                "/cubin" => assert!(
-                    matches!(
-                        &error,
-                        ExecutorError::Io { path, source }
-                            if path == &dirs.inkling_ops_cuda.join("missing.cubin")
-                                && source.kind() == std::io::ErrorKind::NotFound
-                    ),
-                    "{error:?}"
-                ),
                 _ => assert!(
                     matches!(&error, ExecutorError::Manifest(message) if message.contains(name)),
                     "{error:?}"
@@ -10253,6 +10244,246 @@ fn wave13_rejects_each_malformed_kernel_before_cuda_module_load() {
         }))
     ));
     Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+}
+
+#[test]
+fn wave13_preflight_validates_all_packs_before_the_first_module_load() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave13-all-pack-preflight");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let wave13 = Inkling2ExecutorOptions {
+        skinny_bf16_gemm: true,
+        attnres_smallm: true,
+        ..mock_options(&dir.0)
+    };
+    let stacked = Inkling2ExecutorOptions {
+        skinny_bf16_gemm: true,
+        attnres_smallm: true,
+        moe_m64: true,
+        ..enable_wave12(wave12_options(&dir.0))
+    };
+    for (pack, name, field, value, options) in [
+        (
+            &dirs.inkling_attn_cuda,
+            "inkling_swa_attn_cuda",
+            "/sha256",
+            "0".repeat(64).into(),
+            &wave13,
+        ),
+        (
+            &dirs.inkling_moe_cuda,
+            "marlin_mxfp8_m8_k128_n128_t256",
+            "/sha256",
+            "0".repeat(64).into(),
+            &wave13,
+        ),
+        (
+            &dirs.marlin_moe,
+            "marlin_nvfp4_m8_k128_n128_t256",
+            "/constexprs/THREAD_K",
+            32.into(),
+            &stacked,
+        ),
+        (
+            dirs.marlin_moe_fast.as_ref().unwrap(),
+            M64_KERNEL_NAMES[3],
+            "/sha256",
+            "0".repeat(64).into(),
+            &stacked,
+        ),
+    ] {
+        let path = pack.join("manifest.json");
+        let complete = std::fs::read(&path).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_slice(&complete).unwrap();
+        let spec = manifest["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|spec| spec["name"] == name)
+            .unwrap();
+        *spec.pointer_mut(field).unwrap() = value;
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        mock::clear_calls();
+        mock::fail_once_with(Operation::ModuleLoadData, 2);
+        let error = Inkling2Executor::load(&ctx, &pkg, &dirs, options.clone())
+            .err()
+            .unwrap();
+        if field == "/sha256" {
+            assert!(
+                matches!(&error, ExecutorError::KernelHashMismatch(kernel) if kernel == name),
+                "{error:?}"
+            );
+        } else {
+            assert!(
+                matches!(&error, ExecutorError::Manifest(message) if message.contains("invalid NVFP4 Marlin config") && message.contains(name)),
+                "{error:?}"
+            );
+        }
+        assert_wave13_preflight_cuda_idle();
+        std::fs::write(&path, complete).unwrap();
+    }
+}
+
+#[test]
+fn wave13_preflight_rejects_wrong_cubin_with_valid_digest() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave13-cubin-mapping");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let options = Inkling2ExecutorOptions {
+        skinny_bf16_gemm: true,
+        attnres_smallm: true,
+        ..mock_options(&dir.0)
+    };
+    let path = dirs.inkling_ops_cuda.join("manifest.json");
+    let complete = std::fs::read(&path).unwrap();
+    let stock = "inkling_ops.cubin";
+    let digest = sha256(&std::fs::read(dirs.inkling_ops_cuda.join(stock)).unwrap()).hex();
+    for (name, expected) in [
+        (SKINNY_BF16, "bf16_gemm_skinny.cubin"),
+        (ATTN_RESIDUAL_SMALLM, "attn_residual_smallm.cubin"),
+    ] {
+        let mut manifest: serde_json::Value = serde_json::from_slice(&complete).unwrap();
+        let spec = manifest["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|spec| spec["name"] == name)
+            .unwrap();
+        spec["cubin"] = stock.into();
+        spec["sha256"] = digest.clone().into();
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        mock::clear_calls();
+        mock::fail_once_with(Operation::ModuleLoadData, 2);
+        let error = Inkling2Executor::load(&ctx, &pkg, &dirs, options.clone())
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&error, ExecutorError::Manifest(message) if message.contains(name) && message.contains(expected)),
+            "{error:?}"
+        );
+        assert_wave13_preflight_cuda_idle();
+    }
+}
+
+fn assert_wave13_preflight_cuda_idle() {
+    let calls = mock::calls();
+    for op in [
+        Operation::ModuleLoadData,
+        Operation::ModuleGetFunction,
+        Operation::MemoryAllocate,
+    ] {
+        assert!(!calls.contains(&op), "{op:?}");
+    }
+    assert_eq!(mock::allocated_bytes(), 0);
+}
+
+#[test]
+fn wave13_skinny_shapes_skip_cublaslt_during_startup_and_graph_execution() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave13-skinny-planning");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let h = HIDDEN_SIZE as u64;
+    let rank = GATE_RANK as u64;
+    let forbidden = [1, 4, 8].into_iter().flat_map(|m| {
+        [
+            [m, VOCAB_SIZE as u64, h],
+            [m, QRSG_DIM as u64, h],
+            [m, rank, 2 * h],
+            [m, 2 * h, rank],
+        ]
+    });
+    blas_mock::reject_heuristic_shapes(forbidden);
+    for (startup, batched) in [(false, false), (false, true), (true, false), (true, true)] {
+        blas_mock::clear_calls();
+        let options = Inkling2ExecutorOptions {
+            max_step_tokens: 16,
+            cuda_graph: true,
+            full_graph_buckets: true,
+            prefill_last_row_logits: false,
+            skinny_bf16_gemm: true,
+            batched_message_gate: batched,
+            autotune_cublaslt: startup && batched,
+            cublaslt_autotune_startup: startup && !batched,
+            ..wave11_options(&dir.0)
+        };
+        let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+        let tuned = blas_mock::startup_autotune_shapes();
+        assert_eq!(tuned.contains(&(16, VOCAB_SIZE as u64, h, true)), startup);
+        assert!(tuned.iter().all(|&(m, _, _, _)| m > MAX_VERIFY_LEN as u64));
+        let request = exec.admit().unwrap();
+        for m in [1, 4, 8] {
+            blas_mock::clear_calls();
+            mock::clear_calls();
+            let input = [Inkling2StepRequest {
+                request,
+                token_ids: vec![7; m],
+            }];
+            assert_eq!(exec.step(&input).unwrap().tokens, m);
+            assert!(mock::calls().contains(&Operation::GraphLaunch));
+            assert!(mock::calls().contains(&Operation::StreamBeginCapture));
+            assert!(
+                !blas_mock::calls()
+                    .iter()
+                    .any(|c| matches!(c, blas_mock::Call::Heuristic { .. }))
+            );
+        }
+    }
+}
+
+#[test]
+fn wave13_graph_planning_error_leaves_inputs_ready_for_retry() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave13-plan-retry");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let options = Inkling2ExecutorOptions {
+        cuda_graph: true,
+        full_graph_buckets: true,
+        prefill_last_row_logits: false,
+        skinny_bf16_gemm: true,
+        ..wave11_options(&dir.0)
+    };
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+    let request = exec.admit().unwrap();
+    let m = MAX_VERIFY_LEN + 1;
+    let input = [Inkling2StepRequest {
+        request,
+        token_ids: vec![7; m],
+    }];
+    blas_mock::reject_heuristic_shapes([[m as u64, QRSG_DIM as u64, HIDDEN_SIZE as u64]]);
+    mock::clear_calls();
+    let error = exec.step(&input).unwrap_err();
+    assert!(
+        error.to_string().contains("cublasLtMatmulAlgoGetHeuristic"),
+        "{error:?}"
+    );
+    assert!(!mock::calls().contains(&Operation::CopyHostToDevice));
+
+    blas_mock::reject_heuristic_shapes([]);
+    mock::clear_calls();
+    mock::fail_once_with(Operation::GraphInstantiate, 2);
+    let error = exec.step(&input).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ExecutorError::Cuda(CudaError::Driver {
+                operation: "cuGraphInstantiateWithFlags",
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    assert!(!mock::calls().contains(&Operation::CopyHostToDevice));
+
+    assert_eq!(exec.step(&input).unwrap().tokens, m);
+    assert!(mock::calls().contains(&Operation::GraphLaunch));
 }
 
 #[test]

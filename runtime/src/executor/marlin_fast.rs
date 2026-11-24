@@ -7,14 +7,13 @@
 //! repack cost.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::cuda::{Context, Function};
-use crate::execution_package::sha256;
 
 use super::ExecutorError;
 use super::grid::Grid;
-use super::manifest::{KernelManifest, KernelSpec};
+use super::manifest::{KernelManifest, KernelSpec, VerifiedCubins, verify_cubins};
 use super::marlin::{EXPERTS, MarlinLaunch};
 
 const GROUP_SIZE: u32 = 16;
@@ -67,6 +66,13 @@ struct FastGemmConfig {
     registers: i32,
 }
 
+pub(super) struct PreparedMarlinFast {
+    specs: Vec<KernelSpec>,
+    images: VerifiedCubins,
+    max_shared: i32,
+    forced_config: Option<String>,
+}
+
 pub(crate) struct MarlinFastBackend<'ctx> {
     gemms: Vec<FastGemmConfig>,
     functions: HashMap<String, Function<'ctx>>,
@@ -83,15 +89,23 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         config_override: Option<&str>,
     ) -> Result<Self, ExecutorError> {
         let manifest = KernelManifest::read_native(directory, "marlin_moe_fast")?;
-        Self::load_manifest(ctx, directory, config_override, manifest)
+        let sms = ctx.multi_processor_count()?;
+        let max_shared = ctx.max_shared_memory_per_block_optin()?;
+        if sms <= 0 || max_shared <= 0 {
+            return Err(ExecutorError::Manifest(
+                "invalid SM/shared-memory device attributes".to_owned(),
+            ));
+        }
+        let prepared = Self::prepare(directory, config_override, manifest, max_shared)?;
+        Self::load_prepared(ctx, prepared, sms)
     }
 
-    pub(super) fn load_manifest(
-        ctx: &'ctx Context,
+    pub(super) fn prepare(
         directory: &Path,
         config_override: Option<&str>,
         manifest: KernelManifest,
-    ) -> Result<Self, ExecutorError> {
+        max_shared: i32,
+    ) -> Result<PreparedMarlinFast, ExecutorError> {
         let forced_config = match config_override {
             None | Some("auto") => None,
             Some(name) => {
@@ -161,51 +175,56 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             )));
         }
 
-        let names: Vec<_> = legacy_names.iter().copied().chain(m64_names).collect();
-        let sms = ctx.multi_processor_count()?;
-        let max_shared = ctx.max_shared_memory_per_block_optin()?;
-        if sms <= 0 || max_shared <= 0 {
-            return Err(ExecutorError::Manifest(
-                "invalid SM/shared-memory device attributes".to_owned(),
-            ));
+        let specs: Vec<_> = legacy_names
+            .iter()
+            .copied()
+            .chain(m64_names)
+            .map(|name| {
+                specs
+                    .remove(name)
+                    .expect("validated fast Marlin kernel set")
+            })
+            .collect();
+        for spec in &specs {
+            validate_gemm_config(spec, max_shared - 512)?;
         }
+        let images = verify_cubins(directory, &specs)?;
+        Ok(PreparedMarlinFast {
+            specs,
+            images,
+            max_shared,
+            forced_config,
+        })
+    }
 
-        let mut images = HashMap::new();
+    pub(super) fn load_prepared(
+        ctx: &'ctx Context,
+        prepared: PreparedMarlinFast,
+        sms: i32,
+    ) -> Result<Self, ExecutorError> {
+        let PreparedMarlinFast {
+            specs,
+            images,
+            max_shared,
+            forced_config,
+        } = prepared;
         let mut modules = HashMap::new();
         let mut functions = HashMap::new();
-        for &name in &names {
-            let spec = &specs[name];
-            validate_gemm_config(spec, max_shared - 512)?;
-            if !images.contains_key(&spec.cubin) {
-                let cubin_path: PathBuf = directory.join(&spec.cubin);
-                let image = std::fs::read(&cubin_path).map_err(|source| ExecutorError::Io {
-                    path: cubin_path.clone(),
-                    source,
-                })?;
-                images.insert(spec.cubin.clone(), image);
-            }
-            let image = &images[&spec.cubin];
-            if sha256(image).as_bytes() != &spec.sha256 {
-                return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));
-            }
+        let mut gemms = Vec::with_capacity(specs.len());
+        for spec in specs {
             if !modules.contains_key(&spec.cubin) {
-                modules.insert(spec.cubin.clone(), ctx.load_module(image)?);
+                modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
             }
             let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
-            if M64_KERNEL_NAMES.contains(&name) {
+            if M64_KERNEL_NAMES.contains(&spec.name.as_str()) {
                 if spec.shared_memory_bytes > 48 * 1024 {
                     function.set_max_dynamic_shared_memory(spec.shared_memory_bytes)?;
                 }
             } else {
                 function.set_max_dynamic_shared_memory(max_shared as u32)?;
             }
+            let registers = function.num_registers()?;
             functions.insert(spec.name.clone(), function);
-        }
-
-        let mut gemms = Vec::with_capacity(names.len());
-        for &name in &names {
-            let spec = specs[name].clone();
-            let registers = functions[name].num_registers()?;
             gemms.push(FastGemmConfig { spec, registers });
         }
 
@@ -638,6 +657,7 @@ pub(crate) fn write_mock_m32_pack(directory: &Path, include_n256: bool) {
 
 #[cfg(test)]
 fn write_mock_pack_with_names(directory: &Path, names: &[&str]) {
+    use crate::execution_package::sha256;
     use std::fmt::Write as _;
 
     std::fs::create_dir_all(directory).unwrap();
@@ -708,6 +728,7 @@ fn write_mock_pack_with_names(directory: &Path, names: &[&str]) {
 mod tests {
     use super::*;
     use crate::cuda::ffi::mock;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);

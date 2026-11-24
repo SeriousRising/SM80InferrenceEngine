@@ -13,7 +13,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
 
         let s = &self.scratch;
         let h = HIDDEN_SIZE;
-        for m in rows {
+        for m in rows
+            .into_iter()
+            .filter(|&m| !self.options.use_skinny_gemm(m))
+        {
             let mut bf16_shapes = HashSet::new();
             let mut fp32_shapes = HashSet::new();
             let mut tune_bf16 =
@@ -97,7 +100,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     h,
                     Q_DIM,
                 )?;
-                if !self.options.fast_router_gemm || m > 16 {
+                if !self.options.use_fast_router_gemm(m) {
                     tune_bf16(
                         &mut self.blas,
                         &s.mlp_in_bf16,
@@ -153,7 +156,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
         }
 
         let max_rows = max_logit_rows(&self.options, self.max_verify_len);
-        for m in buckets.into_iter().filter(|&m| m <= max_rows) {
+        for m in buckets
+            .into_iter()
+            .filter(|&m| m <= max_rows && !self.options.use_skinny_gemm(m))
+        {
             self.blas.autotune_shape_f32(
                 &self.stream,
                 &s.cublas_workspace,
