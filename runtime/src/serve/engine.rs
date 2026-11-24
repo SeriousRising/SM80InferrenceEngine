@@ -136,7 +136,9 @@ pub struct EngineConfig {
     pub inkling_prefill_bm20: bool,
     pub inkling_bm20_multiwave: bool,
     pub inkling_bm20_weighted: bool,
+    pub inkling_global_bm20_fast: bool,
     pub inkling_swa_bm20_tc: bool,
+    pub inkling_swa_bm20_split_fast: bool,
     pub inkling_fast_attn_merge: bool,
     pub inkling_mgate_vec4: bool,
     pub inkling_autotune_cublaslt: bool,
@@ -152,6 +154,7 @@ pub struct EngineConfig {
     pub inkling_mxfp8_s3: bool,
     pub inkling_moe_fused_swiglu: bool,
     pub inkling_moe_fused_router: bool,
+    pub inkling_fast_router_m64: bool,
     pub inkling_swa_splitk: bool,
     pub inkling_swa_splitk_fast: bool,
     pub inkling_batched_mgate: bool,
@@ -232,7 +235,9 @@ impl Default for EngineConfig {
             inkling_prefill_bm20: false,
             inkling_bm20_multiwave: false,
             inkling_bm20_weighted: false,
+            inkling_global_bm20_fast: false,
             inkling_swa_bm20_tc: false,
+            inkling_swa_bm20_split_fast: false,
             inkling_fast_attn_merge: false,
             inkling_mgate_vec4: false,
             inkling_autotune_cublaslt: false,
@@ -248,6 +253,7 @@ impl Default for EngineConfig {
             inkling_mxfp8_s3: false,
             inkling_moe_fused_swiglu: false,
             inkling_moe_fused_router: false,
+            inkling_fast_router_m64: false,
             inkling_swa_splitk: false,
             inkling_swa_splitk_fast: false,
             inkling_batched_mgate: false,
@@ -280,15 +286,18 @@ pub const ENGINE_USAGE: &str = "\
  --inkling-fast-moe-align   Use fast MoE alignment and extend eligible fused routing to 64 tokens (default off)\n\
  --inkling-packed-qkv-prep  Prepare QKV directly from fused QRSG output (requires --inkling-fused-proj, default off)\n\
  --inkling-fast-sconv-v3    Use vectorized convolution epilogues and strided SWA KV (requires --inkling-fast-ops-v2 and --inkling-fused-proj, default off)\n\
+ --inkling-swa-bm20-split-fast  Use the fast BM20 SWA Split-K kernel (requires --inkling-prefill-bm20, --inkling-swa-splitk-fast, and --inkling-bm20-multiwave, conflicts with --inkling-swa-bm20-tc, default off)\n\
+ --inkling-global-bm20-fast  Use the fast weighted Global BM20 kernel (requires --inkling-prefill-bm20 and --inkling-bm20-weighted, conflicts with --inkling-prefill-bm80, default off)\n\
+ --inkling-fast-router-m64   Use the eight-warp fused router for 9..=64-token steps with MOE_BLOCK_SIZE < 32 (requires --inkling-moe-fused-router and --inkling-fast-moe-align, conflicts with --marlin-moe-fast-config overrides forcing MOE_BLOCK_SIZE >= 32, default off)\n\
  --inkling-prefill-bm20      Use 20-query attention tiles for prefill (default off)\n\
  --inkling-prefill-bm80      Use BM20 SWA and BM80 Global prefill attention (default off)\n\
  --inkling-verify-bm5        Use 5-query attention tiles for speculative verification (default off)\n\
  --inkling-moe-e128          Select Marlin tiles for 128 experts (requires --marlin-moe-fast) (default off)\n\
  --inkling-moe-m16           Use 16-row MoE tiles for larger batches (requires --marlin-moe-fast) (default off)\n\
  --inkling-moe-fused-swiglu  Fuse SwiGLU into Marlin w13 (requires --marlin-moe-fast with auto tile selection) (default off)\n\
- --inkling-moe-fused-router  Fuse routing and alignment for steps of up to 16 tokens (default off)\n\
+ --inkling-moe-fused-router  Fuse routing and alignment for eligible steps of up to 8 tokens (default off)\n\
  --inkling-swa-splitk        Use Split-K sliding-window attention on eligible decode and BM5 steps (default off)\n\
- --inkling-swa-splitk-fast   Enable short-context and BM20 SWA Split-K (requires --inkling-swa-splitk, default off)\n\
+ --inkling-swa-splitk-fast   Enable fast BM20 SWA Split-K (requires --inkling-swa-splitk unless --inkling-swa-bm20-split-fast is set, default off)\n\
  --inkling-batched-mgate     Batch the Q/K/V MessageGate projections (requires --inkling-fast-ops-v2 and --inkling-fused-proj, default off)\n\
  --dspark-fast-draft         Use fused DSpark projections and device-resident greedy drafting (default off)\n\
  --inkling-prefill-bm5        opt-in SM80 BM_Q=5 query-tiled FlashAttention-2 Inkling-2 prefill kernels (default off)\n\
@@ -405,7 +414,9 @@ impl EngineConfig {
             "--inkling-prefill-bm20" => self.inkling_prefill_bm20 = true,
             "--inkling-bm20-multiwave" => self.inkling_bm20_multiwave = true,
             "--inkling-bm20-weighted" => self.inkling_bm20_weighted = true,
+            "--inkling-global-bm20-fast" => self.inkling_global_bm20_fast = true,
             "--inkling-swa-bm20-tc" => self.inkling_swa_bm20_tc = true,
+            "--inkling-swa-bm20-split-fast" => self.inkling_swa_bm20_split_fast = true,
             "--inkling-fast-attn-merge" => self.inkling_fast_attn_merge = true,
             "--inkling-mgate-vec4" => self.inkling_mgate_vec4 = true,
             "--inkling-autotune-cublaslt" => self.inkling_autotune_cublaslt = true,
@@ -421,6 +432,7 @@ impl EngineConfig {
             "--inkling-mxfp8-s3" => self.inkling_mxfp8_s3 = true,
             "--inkling-moe-fused-swiglu" => self.inkling_moe_fused_swiglu = true,
             "--inkling-moe-fused-router" => self.inkling_moe_fused_router = true,
+            "--inkling-fast-router-m64" => self.inkling_fast_router_m64 = true,
             "--inkling-swa-splitk" => self.inkling_swa_splitk = true,
             "--inkling-swa-splitk-fast" => self.inkling_swa_splitk_fast = true,
             "--inkling-batched-mgate" => self.inkling_batched_mgate = true,
@@ -817,7 +829,9 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
-        if self.inkling_swa_splitk_fast && !self.inkling_swa_splitk {
+        if self.inkling_swa_splitk_fast
+            && !(self.inkling_swa_splitk || self.inkling_swa_bm20_split_fast)
+        {
             return Err("--inkling-swa-splitk-fast requires --inkling-swa-splitk".to_owned());
         }
         if self.inkling_batched_mgate && !(self.inkling_fast_ops_v2 && self.inkling_fused_proj) {
@@ -944,7 +958,9 @@ impl EngineConfig {
             || self.inkling_prefill_bm20
             || self.inkling_bm20_multiwave
             || self.inkling_bm20_weighted
+            || self.inkling_global_bm20_fast
             || self.inkling_swa_bm20_tc
+            || self.inkling_swa_bm20_split_fast
             || self.inkling_fast_attn_merge
             || self.inkling_mgate_vec4
             || self.inkling_autotune_cublaslt
@@ -960,6 +976,7 @@ impl EngineConfig {
             || self.inkling_mxfp8_s3
             || self.inkling_moe_fused_swiglu
             || self.inkling_moe_fused_router
+            || self.inkling_fast_router_m64
             || self.inkling_swa_splitk
             || self.inkling_swa_splitk_fast
             || self.inkling_batched_mgate
@@ -987,10 +1004,39 @@ impl EngineConfig {
         if self.inkling_bm20_multiwave && !self.inkling_prefill_bm20 {
             return Err("--inkling-bm20-multiwave requires --inkling-prefill-bm20".to_owned());
         }
-        if self.inkling_bm20_weighted && !self.inkling_prefill_bm20 {
-            return Err("--inkling-bm20-weighted requires --inkling-prefill-bm20".to_owned());
-        }
         for (requested, requirement_met, message) in [
+            (
+                self.inkling_swa_bm20_split_fast,
+                self.inkling_prefill_bm20
+                    && self.inkling_swa_splitk_fast
+                    && self.inkling_bm20_multiwave,
+                "--inkling-swa-bm20-split-fast requires --inkling-prefill-bm20, --inkling-swa-splitk-fast, and --inkling-bm20-multiwave",
+            ),
+            (
+                self.inkling_global_bm20_fast,
+                !self.inkling_prefill_bm80,
+                "--inkling-global-bm20-fast conflicts with --inkling-prefill-bm80",
+            ),
+            (
+                self.inkling_global_bm20_fast,
+                self.inkling_prefill_bm20 && self.inkling_bm20_weighted,
+                "--inkling-global-bm20-fast requires --inkling-prefill-bm20 and --inkling-bm20-weighted",
+            ),
+            (
+                self.inkling_fast_router_m64,
+                self.inkling_moe_fused_router && self.inkling_fast_moe_align,
+                "--inkling-fast-router-m64 requires --inkling-moe-fused-router and --inkling-fast-moe-align",
+            ),
+            (
+                self.inkling_swa_bm20_split_fast,
+                !self.inkling_swa_bm20_tc,
+                "--inkling-swa-bm20-split-fast conflicts with --inkling-swa-bm20-tc",
+            ),
+            (
+                self.inkling_bm20_weighted,
+                self.inkling_prefill_bm20,
+                "--inkling-bm20-weighted requires --inkling-prefill-bm20",
+            ),
             (
                 self.inkling_swa_bm20_tc,
                 self.inkling_prefill_bm20,

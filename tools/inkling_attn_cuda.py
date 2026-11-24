@@ -46,6 +46,9 @@ DSPARK_BLOCK_LEN = 8
 BN = 32
 BM_Q = 5
 BM20_Q = 20
+SWA_BM20_FAST_KERNEL = "inkling_swa_prefill_bm20_split_fast_cuda"
+GLOBAL_BM20_FAST_KERNEL = "inkling_global_prefill_bm20_fast_cuda"
+BM20_FAST_DYNAMIC_SMEM_BYTES = 54_512
 BM80_Q = 80
 BM80_DYNAMIC_SMEM_BYTES = 92_800
 NUM_WARPS = 4
@@ -79,6 +82,8 @@ STATIC_SMEM_BUDGETS: dict[str, int] = {
     "inkling_swa_prefill_bm20_tc_split_cuda": 38_912,
     "inkling_global_prefill_bm20_cuda": 38_128,
     "inkling_global_prefill_bm20_weighted_cuda": 38_912,
+    SWA_BM20_FAST_KERNEL: 43_248,
+    GLOBAL_BM20_FAST_KERNEL: 0,
     "inkling_global_prefill_bm80_cuda": 0,
     "dspark_ctx_kv_rope_cache_cuda": 0,
     "dspark_bidir_block_attn_cuda": 23_936,
@@ -381,14 +386,20 @@ KERNEL_CONFIGS: list[
             "SLIDING_WINDOW": SLIDING_WINDOW, "SWA_RING_USES_SLOT_STRIDE": 1,
         },
     ),
-    (
-        "inkling_global_prefill_bm20_weighted_cuda", REL_ATTN_CUBIN, GLOBAL_PREFILL_BM5_ARGUMENTS,
-        NUM_WARPS, 2, 0, "(M, N, 8)",
-        {
-            "HEADS": HEADS, "KV_HEADS": KV_HEADS, "GQA": GQA, "D": HEAD_DIM,
-            "D_REL": D_REL, "REL_EXTENT": REL_EXTENT, "BN": BN, "BM_Q": BM20_Q,
-        },
-    ),
+    *[
+        (
+            name, REL_ATTN_CUBIN, GLOBAL_PREFILL_BM5_ARGUMENTS,
+            NUM_WARPS, 2, shared, "(M, N, 8)",
+            {
+                "HEADS": HEADS, "KV_HEADS": KV_HEADS, "GQA": GQA, "D": HEAD_DIM,
+                "D_REL": D_REL, "REL_EXTENT": REL_EXTENT, "BN": BN, "BM_Q": BM20_Q,
+            },
+        )
+        for name, shared in (
+            ("inkling_global_prefill_bm20_weighted_cuda", 0),
+            (GLOBAL_BM20_FAST_KERNEL, BM20_FAST_DYNAMIC_SMEM_BYTES),
+        )
+    ],
     (
         "inkling_global_prefill_bm80_cuda", REL_ATTN_CUBIN, GLOBAL_PREFILL_BM5_ARGUMENTS,
         8, 2, BM80_DYNAMIC_SMEM_BYTES, "(M, N, 8)",
@@ -414,6 +425,7 @@ KERNEL_CONFIGS: list[
             ("inkling_swa_prefill_bm5_split_cuda", GLOBAL_PREFILL_BM5_ARGUMENTS, {"BM_Q": BM_Q}),
             ("inkling_swa_prefill_bm20_split_cuda", GLOBAL_PREFILL_BM5_ARGUMENTS, {"BM_Q": BM20_Q}),
             ("inkling_swa_prefill_bm20_tc_split_cuda", GLOBAL_PREFILL_BM5_ARGUMENTS, {"BM_Q": BM20_Q}),
+            (SWA_BM20_FAST_KERNEL, GLOBAL_PREFILL_BM5_ARGUMENTS, {"BM_Q": BM20_Q}),
         )
     ],
     (
@@ -686,6 +698,8 @@ def verify_ptxas_stats(
             "inkling_swa_prefill_bm20_tc_split_cuda",
             "inkling_global_prefill_bm20_cuda",
             "inkling_global_prefill_bm20_weighted_cuda",
+            SWA_BM20_FAST_KERNEL,
+            GLOBAL_BM20_FAST_KERNEL,
             "inkling_global_prefill_bm80_cuda",
         ):
             limit = 255 if name == "inkling_global_prefill_bm80_cuda" else 168

@@ -36,6 +36,8 @@ STATIC_SMEM_BUDGETS = {
     "marlin_moe_align64_fast_e128_k8": 8_992,
     "router_sigmoid_top8_align8_m64_e128_k8_cuda": 11_028,
     "router_sigmoid_top8_align16_m64_e128_k8_cuda": 11_028,
+    "router_sigmoid_top8_align8_m64_fast_e128_k8_cuda": 11_028,
+    "router_sigmoid_top8_align16_m64_fast_e128_k8_cuda": 11_028,
 }
 
 GEMM_ARGUMENTS: list[tuple[str, str]] = [
@@ -267,6 +269,16 @@ for block_size in (8, 16):
          shared, grid, stages, {**constexprs, "MAX_TOKENS": 64})
     )
 
+for block_size in (8, 16):
+    legacy_name = f"router_sigmoid_top8_align{block_size}_m64_e128_k8_cuda"
+    _, args, _, shared, grid, stages, constexprs = next(
+        cfg for cfg in INKLING_MOE_CONFIGS if cfg[0] == legacy_name
+    )
+    INKLING_MOE_CONFIGS.append(
+        (f"router_sigmoid_top8_align{block_size}_m64_fast_e128_k8_cuda",
+         args, 8, shared, grid, stages, constexprs)
+    )
+
 
 def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
     return [{"name": name, "type": kind} for name, kind in values]
@@ -324,14 +336,13 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> dict[str, dict[str, 
     )
     stats = parse_ptxas_v(proc.stdout + "\n" + proc.stderr)
     configs = {"repack_mxfp8": REPACK_CONFIGS, "inkling_moe": INKLING_MOE_CONFIGS}
-    for name, _, warps, *_ in configs.get(source.stem, ()):
+    for name, *_ in configs.get(source.stem, ()):
         entry = stats.get(name, {})
-        if warps == 32:
+        smem_budget = STATIC_SMEM_BUDGETS.get(name)
+        if smem_budget is not None:
             for key in ("stack_frame_bytes", "spill_stores_bytes", "spill_loads_bytes"):
                 if entry.get(key) != 0:
                     raise RuntimeError(f"{name}: expected {key}=0 from ptxas, got {entry.get(key)}")
-        smem_budget = STATIC_SMEM_BUDGETS.get(name)
-        if smem_budget is not None:
             smem_bytes = entry.get("smem_bytes")
             if smem_bytes is None or smem_bytes > smem_budget:
                 raise RuntimeError(

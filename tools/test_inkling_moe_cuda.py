@@ -43,7 +43,7 @@ PARITY_MS = (1, 5, 8, 16, 32, 65, 80, 256, 512, 513, 777, 1024)
 ALIGN_MS = (0, 1, 4, 5, 7, 8, 16, 17, 31, 32, 33, 56, 63, 64, 65, 80, 128, 160,
             255, 256, 257, 384, 512, 513, 777, 1023, 1024)
 ALIGN_BLOCK_SIZES = (8, 16, 32, 64)
-ROUTER_ALIGN_MS = (0, 1, 4, 7, 8, 9, 16, 17, 31, 32, 33, 56, 63, 64)
+ROUTER_ALIGN_MS = (0, 1, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 56, 63, 64)
 ROUTER_STRIDES = (EXPERTS, 192, 257)
 ROUTER_WEIGHT_TOL = 1e-6
 POISON = -777
@@ -63,8 +63,8 @@ class StaticSmemBudgetTest(unittest.TestCase):
                 f"marlin_moe_align{block_size}_fast_e128_k8": 8_992 for block_size in ALIGN_BLOCK_SIZES
             },
             "inkling_moe": {
-                f"router_sigmoid_top8_align{block_size}_m64_e128_k8_cuda": 11_028
-                for block_size in (8, 16)
+                f"router_sigmoid_top8_align{block_size}_m64{suffix}_e128_k8_cuda": 11_028
+                for block_size in (8, 16) for suffix in ("", "_fast")
             },
         }
         with mock.patch.object(inkling_moe_cuda.subprocess, "run") as nvcc:
@@ -670,7 +670,8 @@ def check_nvfp4_fused(driver, packs, standalone, device, stream, sms, rng):
 
 def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
                           marlin_kernels: Path | None = None,
-                          marlin_fast_kernels: Path | None = None) -> dict[str, Any]:
+                          marlin_fast_kernels: Path | None = None,
+                          router_m64_1warp_kernels: Path | None = None) -> dict[str, Any]:
     packs = resolve_nvfp4_packs(kernels_dir, marlin_kernels, marlin_fast_kernels)
     import torch
 
@@ -686,6 +687,17 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
     stream = torch.cuda.current_stream(device).cuda_stream
     driver = Driver()
     functions = driver.load_pack(kernels_dir)
+    one_warp_routers = {}
+    if router_m64_1warp_kernels is not None:
+        baseline = driver.load_pack(router_m64_1warp_kernels)
+        for block_size in (8, 16):
+            name = f"router_sigmoid_top8_align{block_size}_m64_e128_k8_cuda"
+            spec, fn = baseline[name]
+            if (spec["num_warps"], spec["shared_memory_bytes"]) != (1, 0) or (
+                spec["arguments"] != functions[name][0]["arguments"]
+            ):
+                raise ValueError(f"{name}: expected a 1-warp, 0-dynamic-smem baseline with the legacy ABI")
+            one_warp_routers[block_size] = (spec, fn)
     sms = driver.attribute(device_idx, 16)
     max_shared = driver.attribute(device_idx, 97)
 
@@ -835,29 +847,44 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0, *,
                               [reference[0], *reference[2:], m, capacity, blocks], cuda_stream)
 
             launch_two(stream)
-            variants = [("fused_m64", "_m64", 1024, 1)]
+            active_blocks = reference[4].item() // block_size
+            filled_experts = reference[3].clone()
+            filled_experts[active_blocks:].fill_(-1)
+            stem = f"router_sigmoid_top8_align{block_size}"
+            variants = [
+                ("fused_m64", functions[f"{stem}_m64_e128_k8_cuda"], 1),
+                ("fused_m64_fast_8warp", functions[f"{stem}_m64_fast_e128_k8_cuda"], m % 4),
+            ]
+            if one_warp_routers and m:
+                variants.append(("fused_m64_1warp", one_warp_routers[block_size], 0))
             if m <= 16:
-                variants.append(("fused", "", 256, 0))
+                variants.append(("fused", functions[f"{stem}_e128_k8_cuda"], 0))
             fused_launches = {}
-            for label, suffix, threads, offset in variants:
+            for label, fn, offset in variants:
                 out_storage = [
-                    torch.full((t.numel() + offset,), poison, dtype=t.dtype, device=device)
+                    torch.full((t.numel() + offset + 1,), poison, dtype=t.dtype, device=device)
                     for t in reference
                 ]
-                fused = [t[offset:] for t in out_storage]
-                fn = functions[f"router_sigmoid_top8_align{block_size}{suffix}_e128_k8_cuda"]
+                fused = [t[offset:-1] for t in out_storage]
+                aligned = [t[:r.numel()] for t, r in zip(out_storage, reference, strict=True)]
+                threads = fn[0]["num_warps"] * 32
 
-                def launch_router_align(cuda_stream: int, fn=fn, threads=threads, fused=fused) -> None:
+                def launch_router_align(cuda_stream: int, fn=fn, threads=threads, outputs=aligned) -> None:
                     driver.launch(fn, (1, 1, 1), (threads, 1, 1), 0,
-                                  [logits_dev, bias, *fused, ROUTE_SCALE, stride, m, capacity, blocks],
+                                  [logits_dev, bias, *outputs, ROUTE_SCALE, stride, m, capacity, blocks],
                                   cuda_stream)
 
-                launch_router_align(stream)
-                for ref_tensor, got, storage in zip(reference, fused, out_storage, strict=True):
+                launch_router_align(stream, outputs=fused)
+                expected = reference.copy()
+                if label == "fused_m64_fast_8warp":
+                    expected[3] = filled_experts
+                for index, (ref_tensor, got, storage) in enumerate(zip(expected, fused, out_storage, strict=True)):
+                    if index == 3 and label == "fused_m64_1warp":
+                        ref_tensor, got = ref_tensor[:active_blocks], got[:active_blocks]
                     assert torch.equal(ref_tensor.view(torch.int32), got.view(torch.int32)), (
-                        f"router_align{block_size} M={m} {label}"
+                        f"router_align{block_size} M={m} {label}, output {index}"
                     )
-                    assert bool((storage[:offset] == poison).all())
+                    assert bool((storage[:offset] == poison).all()) and storage[-1].item() == poison
                 fused_launches[label] = launch_router_align
             if m:
                 # Use the same finite fixture for each timed entry.
@@ -1280,6 +1307,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="NVFP4 repack and scale pack (default sibling marlin_moe-final or marlin_moe)")
     parser.add_argument("--marlin-fast-kernels", type=Path,
                         help="NVFP4 fused and unfused GEMM pack (default sibling marlin_moe_fast)")
+    parser.add_argument("--router-m64-1warp-kernels", type=Path,
+                        help="optional archived 32-thread m64 router pack for CUDA graph timing")
     args = parser.parse_args(argv)
     if not args.execute:
         plan = dry_run_plan(args.kernels)
@@ -1289,7 +1318,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.kernels is None:
         parser.error("--execute requires --kernels DIR")
     result = execute_device_checks(args.kernels, device_idx=args.device, marlin_kernels=args.marlin_kernels,
-                                   marlin_fast_kernels=args.marlin_fast_kernels)
+                                   marlin_fast_kernels=args.marlin_fast_kernels,
+                                   router_m64_1warp_kernels=args.router_m64_1warp_kernels)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 
