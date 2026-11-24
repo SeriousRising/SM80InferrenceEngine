@@ -1,4 +1,7 @@
-"""Build the raw-CUDA SM80 Inkling-2-Mini & DSpark ops and softcapped top-k kernels (Unit I6)."""
+"""Build the raw-CUDA SM80 Inkling-2-Mini and DSpark pack.
+
+Pass --execute on an approved SM80 GPU to check the small-M AttentionResidual kernels.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +24,15 @@ OPS_CUBIN_NAME = "inkling_ops.cubin"
 
 TOPK_SOURCE_FILE = SOURCE_DIR / "lm_topk_softcap.cu"
 TOPK_CUBIN_NAME = "lm_topk_softcap.cubin"
+
+SMALLM_SOURCE_FILE = SOURCE_DIR / "attn_residual_smallm.cu"
+SMALLM_CUBIN_NAME = "attn_residual_smallm.cubin"
+
+CUBIN_SOURCES = {
+    OPS_CUBIN_NAME: OPS_SOURCE_FILE,
+    TOPK_CUBIN_NAME: TOPK_SOURCE_FILE,
+    SMALLM_CUBIN_NAME: SMALLM_SOURCE_FILE,
+}
 
 # Inkling-2-Mini & DSpark fixed dimensions
 HIDDEN_SIZE = 2304
@@ -883,6 +896,35 @@ IK47_RESOURCE_LIMITS = {
     "sconv4_advance_state_moe_vec8_cuda": (64, 1024),
 }
 
+IK55_LEGACY = {
+    "attn_residual_fast_smallm_cuda": "attn_residual_fast_v3_cuda",
+    "attn_residual_rmsnorm_smallm_cuda": "attn_residual_rmsnorm_bf16_v3_cuda",
+}
+KERNEL_CONFIGS.extend(
+    (name, SMALLM_CUBIN_NAME, _legacy_configs[legacy][1], 18, 0, "(M, 1, 1)",
+     {"H": HIDDEN_SIZE, "FAST_STATES": 5, "FAST_QUERIES": 3, "MAX_STATES": 16, "MAX_QUERIES": 4})
+    for name, legacy in IK55_LEGACY.items()
+)
+IK55_RESOURCE_LIMITS = dict.fromkeys(IK55_LEGACY, (113, 2048))
+RESOURCE_LIMITS = IK47_RESOURCE_LIMITS | IK55_RESOURCE_LIMITS
+
+IK55_CASES = [
+    dict(m=1, h=HIDDEN_SIZE, nb=nb, nq=nq, normalize=normalize)
+    for nb in range(5) for nq in range(1, 4) for normalize in (0, 1)
+] + [
+    dict(m=4, h=HIDDEN_SIZE, nb=4, nq=3, normalize=1),
+    dict(m=8, h=HIDDEN_SIZE, nb=1, nq=2, normalize=0),
+    dict(m=16, h=HIDDEN_SIZE, nb=3, nq=2, normalize=1),
+    dict(m=64, h=HIDDEN_SIZE, nb=4, nq=3, normalize=0),
+    dict(m=1, h=HIDDEN_SIZE, nb=2, nq=1, normalize=1, mixed_signs=True),
+    dict(m=1, h=HIDDEN_SIZE, nb=5, nq=3, normalize=1),
+    dict(m=1, h=512, nb=4, nq=3, normalize=0),
+    dict(m=1, h=HIDDEN_SIZE, nb=4, nq=4, normalize=0),
+    dict(m=1, h=HIDDEN_SIZE, nb=4, nq=3, normalize=1, fp32_pad=1),
+    dict(m=1, h=HIDDEN_SIZE, nb=4, nq=3, normalize=0, bf16_pad=1),
+    dict(m=1, h=2305, nb=15, nq=4, normalize=1, fp32_pad=1, bf16_pad=1),
+]
+
 
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
 _RE_PROPS = re.compile(r"Function properties for ([^\s:]+)")
@@ -984,8 +1026,8 @@ def verify_ptxas_stats(
             )
         if name in NORM_VEC4_LEGACY and info["registers"] > 48:
             raise RuntimeError(f"{name}: register count exceeds 48")
-        if name in IK47_RESOURCE_LIMITS:
-            max_regs, max_smem = IK47_RESOURCE_LIMITS[name]
+        if name in RESOURCE_LIMITS:
+            max_regs, max_smem = RESOURCE_LIMITS[name]
             if info["registers"] > max_regs or smem > max_smem:
                 raise RuntimeError(f"{name}: exceeds {max_regs} registers or {max_smem} B static shared memory")
         if name in (
@@ -1064,20 +1106,16 @@ def build_inkling_ops_cuda(
             "nvcc is required for inkling_ops_cuda (serving image: /usr/local/cuda/bin/nvcc)"
         )
     out.mkdir(parents=True, exist_ok=True)
-    ops_cubin = out / OPS_CUBIN_NAME
-    topk_cubin = out / TOPK_CUBIN_NAME
-
-    _, ops_stats = compile_cubin(nvcc, OPS_SOURCE_FILE, ops_cubin)
-    _, topk_stats = compile_cubin(nvcc, TOPK_SOURCE_FILE, topk_cubin)
-
-    ptxas_stats = {**ops_stats, **topk_stats}
+    ptxas_stats = {}
+    digests = {}
+    for cubin, source in CUBIN_SOURCES.items():
+        output = (out / cubin).resolve()
+        _, stats = compile_cubin(nvcc, source, output)
+        ptxas_stats.update(stats)
+        digests[cubin] = hashlib.sha256(output.read_bytes()).hexdigest()
     if check_spills:
         verify_ptxas_stats(ptxas_stats, require_all_kernels=True)
 
-    digests = {
-        OPS_CUBIN_NAME: hashlib.sha256(ops_cubin.read_bytes()).hexdigest(),
-        TOPK_CUBIN_NAME: hashlib.sha256(topk_cubin.read_bytes()).hexdigest(),
-    }
     manifest = manifest_for_digests(digests, ptxas_stats or None)
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
@@ -1087,11 +1125,82 @@ def build_inkling_ops_cuda(
     return manifest
 
 
+def check_ik55_attention(
+    io: Any, *, m: int, h: int, nb: int, nq: int, normalize: int,
+    fp32_pad: int = 0, bf16_pad: int = 0, mixed_signs: bool = False,
+) -> None:
+    import numpy as np
+    from tools import reference_inkling2 as ref
+
+    rng = np.random.default_rng(5501)
+    states = rng.standard_normal((nb + 1, m, h), dtype=np.float32)
+    if not mixed_signs:
+        # Shared feature signs avoid near-zero cancellation in the full shape matrix.
+        states = (0.125 + np.abs(states)) * np.where(states[-1] < 0, np.float32(-1), np.float32(1))
+    states[0] *= np.float32(1e-3)
+    queries = rng.standard_normal((nq, h), dtype=np.float32)
+    gamma = ref.bf16_round(rng.uniform(-2, 2, (nq, h)).astype(np.float32))
+    gamma_bits = (gamma.view(np.uint32) >> 16).astype(np.uint16)
+    expected = ref._attention_residual(list(states[:-1]), states[-1], queries, bool(normalize)).swapaxes(0, 1)
+    eps = 0.03125
+
+    def upload(values: np.ndarray, pad: int) -> Any:
+        return io.upload(np.pad(values.ravel(), (pad, 0)))[pad:]
+
+    inputs = (upload(states[:-1], fp32_pad) if nb else None,
+              upload(states[-1], fp32_pad), upload(queries, fp32_pad))
+    grid, dims = (m, 1, 1), (m, h, nb, nq, normalize)
+    count = m * nq * h
+    for fused, (name, legacy) in enumerate(IK55_LEGACY.items()):
+        pad = bf16_pad if fused else fp32_pad
+        sentinel = np.full(count + 4, 0x7fc0 if fused else np.nan,
+                           dtype=np.uint16 if fused else np.float32)
+        out, ctl = (upload(sentinel, pad) for _ in range(2))
+        args = (*inputs, upload(gamma_bits, bf16_pad)) if fused else inputs
+        tail = (*dims, eps) if fused else dims
+        io.launch(name, grid, *args, out, *tail)
+        io.launch(legacy, grid, *args, ctl, *tail)
+        actual, baseline = io.download(out), io.download(ctl)
+        np.testing.assert_array_equal(actual[count:], sentinel[count:])
+        actual, baseline = (x[:count].reshape(nq, m, h) for x in (actual, baseline))
+        if fused:
+            expected_bf16 = ref.bf16_round(ref.rms_norm(expected, gamma[:, None, :], eps))
+            actual = ref.bf16_to_float32(actual)
+            baseline = ref.bf16_to_float32(baseline)
+            assert np.isfinite(actual).all() and np.isfinite(baseline).all(), name
+            # BF16 values are exactly 2**16 FP32 bit steps apart.
+            for target in (expected_bf16, baseline):
+                np.testing.assert_array_max_ulp(actual, target, maxulp=1 << 16)
+        else:
+            for target in (expected, baseline):
+                np.testing.assert_allclose(actual, target, atol=1e-5, rtol=0, equal_nan=False)
+
+
+def execute_ik55(pack: Path, device_index: int) -> None:
+    import torch
+
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from tools.test_inkling_ops_cuda import Driver, GpuParity
+
+    torch.cuda.set_device(device_index)
+    device = torch.device("cuda", device_index)
+    if torch.cuda.get_device_capability(device) != (8, 0):
+        raise RuntimeError("IK55 parity requires an SM80 device")
+    driver = Driver()
+    io = GpuParity(torch, device, driver, driver.load_pack(pack))
+    for case in IK55_CASES:
+        check_ik55_attention(io, **case)
+        print(json.dumps({"group": "ik55_attention", **case, "parity": "passed"}))
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", "--build-dir", type=Path, required=True)
     parser.add_argument("--nvcc", type=str, default=None)
     parser.add_argument("--no-check-spills", action="store_true")
+    parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--device", type=int, default=0)
     return parser.parse_args(argv)
 
 
@@ -1103,6 +1212,8 @@ def main(argv: list[str] | None = None) -> int:
         check_spills=not args.no_check_spills,
     )
     print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
+    if args.execute:
+        execute_ik55(args.out, args.device)
     return 0
 
 
