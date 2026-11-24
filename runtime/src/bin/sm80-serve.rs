@@ -862,6 +862,43 @@ mod tests {
     }
 
     #[test]
+    fn inkling_wave11_flags_are_opt_in_and_require_their_backends() {
+        let parse = |flags: &[&str]| {
+            let mut args = vec!["--kernels", "kernels_root", "--package", "inkling2.qep"];
+            args.extend_from_slice(flags);
+            arguments_from(args.into_iter().map(str::to_owned))
+        };
+        let base = parse(&[]).unwrap().unwrap().engine;
+        assert!(
+            !base.inkling_moe_m64 && !base.inkling_attnres_vec4 && !base.inkling_moe_sconv_par8
+        );
+
+        let enabled = parse(&[
+            "--inkling-moe-m64",
+            "--inkling-attnres-vec4",
+            "--inkling-moe-sconv-par8",
+            "--marlin-moe-fast",
+            "--inkling-fused-proj",
+        ])
+        .unwrap()
+        .unwrap()
+        .engine;
+        assert!(
+            enabled.inkling_moe_m64
+                && enabled.inkling_attnres_vec4
+                && enabled.inkling_moe_sconv_par8
+        );
+
+        for (flag, backend) in [
+            ("--inkling-moe-m64", "--marlin-moe-fast"),
+            ("--inkling-moe-sconv-par8", "--inkling-fused-proj"),
+        ] {
+            let expected = format!("{flag} requires {backend}");
+            assert!(matches!(parse(&[flag]), Err(error) if error.contains(&expected)));
+        }
+    }
+
+    #[test]
     fn inkling_wave10_flags_parse_with_their_prerequisites() {
         let parse = |flags: &[&str]| {
             let mut args = vec!["--kernels", "kernels_root", "--package", "inkling2.qep"];

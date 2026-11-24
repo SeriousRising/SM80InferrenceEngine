@@ -12,7 +12,7 @@ use super::super::ExecutorError;
 use super::super::grid::Grid;
 use super::super::manifest::{KernelManifest, KernelSpec};
 use super::super::marlin::MarlinLaunch;
-use super::super::marlin_fast::MarlinFastBackend;
+use super::super::marlin_fast::{M64_KERNEL_NAMES, MarlinFastBackend, m64_ctas_per_sm};
 
 const NVFP4_GROUP_SIZE: u32 = 16;
 const NVFP4_STAGES: u32 = 4;
@@ -112,6 +112,13 @@ const MXFP8_M32_S3: &str = "marlin_mxfp8_m32_k64_n128_t128_s3";
 const MXFP8_M32_N256: &str = "marlin_mxfp8_m32_k64_n256_t128_s3";
 const MXFP8_M32_N256_SWIGLU: &str = "marlin_mxfp8_m32_k64_n256_t128_s3_swiglu";
 
+pub(super) const MXFP8_M64_KERNEL_NAMES: [&str; 4] = [
+    "marlin_mxfp8_m64_k64_n128_t128_s3",
+    "marlin_mxfp8_m64_k64_n256_t256_s3",
+    "marlin_mxfp8_m64_k64_n128_t128_s3_swiglu",
+    "marlin_mxfp8_m64_k64_n256_t256_s3_swiglu",
+];
+
 const MXFP8_SWIGLU_NAMES: [&str; 6] = [
     "marlin_mxfp8_m8_k64_n128_t128_swiglu",
     "marlin_mxfp8_m8_k64_n256_t128_s3_swiglu",
@@ -136,7 +143,9 @@ pub(super) const FAST_MOE_ALIGN: [&str; 3] = [
     "marlin_moe_align32_fast_e128_k8",
 ];
 
-const INKLING_MOE_OPTIONAL: [&str; 22] = [
+pub(super) const FAST_MOE_ALIGN64: &str = "marlin_moe_align64_fast_e128_k8";
+
+const INKLING_MOE_OPTIONAL: [&str; 27] = [
     "marlin_moe_align16_e128_k8",
     "marlin_moe_align32_e128_k8",
     "marlin_mxfp8_m8_k64_n256_t128_s3",
@@ -159,6 +168,11 @@ const INKLING_MOE_OPTIONAL: [&str; 22] = [
     FAST_MOE_ALIGN[0],
     FAST_MOE_ALIGN[1],
     FAST_MOE_ALIGN[2],
+    FAST_MOE_ALIGN64,
+    MXFP8_M64_KERNEL_NAMES[0],
+    MXFP8_M64_KERNEL_NAMES[1],
+    MXFP8_M64_KERNEL_NAMES[2],
+    MXFP8_M64_KERNEL_NAMES[3],
 ];
 
 pub(super) fn moe_align_kernel(block_size: u32) -> &'static str {
@@ -175,6 +189,7 @@ pub(super) fn fast_moe_align_kernel(block_size: u32) -> &'static str {
         8 => FAST_MOE_ALIGN[0],
         16 => FAST_MOE_ALIGN[1],
         32 => FAST_MOE_ALIGN[2],
+        64 => FAST_MOE_ALIGN64,
         _ => unreachable!("validated Inkling MoE block size"),
     }
 }
@@ -274,7 +289,12 @@ pub(super) const FAST_SCONV_V3: [&str; 5] = [
     SCONV_EPILOGUE_PAR_VEC4,
 ];
 
-const INKLING_OPS_OPTIONAL: [&str; 52] = [
+pub(super) const ATTN_RESIDUAL_VEC4: &str = "attn_residual_fast_vec4_cuda";
+pub(super) const ATTN_RESIDUAL_NORM_VEC4: &str = "attn_residual_rmsnorm_vec4_cuda";
+pub(super) const MOE_SCONV_PAR8: &str = "static_sconv4_moe_epilogue_par8_cuda";
+pub(super) const MOE_SCONV_ADVANCE_VEC8: &str = "sconv4_advance_state_moe_vec8_cuda";
+
+const INKLING_OPS_OPTIONAL: [&str; 56] = [
     SCONV_EPILOGUE_VEC8,
     KV_SCONV_STRIDED_VEC8,
     KV_SCONV_STRIDED_PAR,
@@ -324,6 +344,10 @@ const INKLING_OPS_OPTIONAL: [&str; 52] = [
     MOE_SCONV_ADVANCE,
     ATTN_RESIDUAL_V3,
     ATTN_RESIDUAL_NORM_V3,
+    ATTN_RESIDUAL_VEC4,
+    ATTN_RESIDUAL_NORM_VEC4,
+    MOE_SCONV_PAR8,
+    MOE_SCONV_ADVANCE_VEC8,
     DUAL_RMSNORM_VEC4,
     BATCHED_DUAL_RMSNORM_VEC4,
     MGATE_RMSNORM_VEC4,
@@ -591,6 +615,29 @@ impl<'ctx> Inkling2Kernels<'ctx> {
                 .is_some_and(|fast| fast.has_m32_n256_kernels(fuse_swiglu))
     }
 
+    pub(super) fn validate_m64_moe(&self, fuse_swiglu: bool) -> Result<(), ExecutorError> {
+        let required_count = if fuse_swiglu { 4 } else { 2 };
+        for &name in &M64_KERNEL_NAMES[..required_count] {
+            if !self
+                .nvfp4_fast
+                .as_ref()
+                .is_some_and(|fast| fast.has_kernel(name))
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "--inkling-moe-m64 requires {name}; rebuild marlin_moe_fast"
+                )));
+            }
+        }
+        for &name in &MXFP8_M64_KERNEL_NAMES[..required_count] {
+            if !self.has_function(name) {
+                return Err(ExecutorError::Manifest(format!(
+                    "--inkling-moe-m64 requires {name}; rebuild inkling_moe_cuda"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn enable_m32_n256_moe(&mut self) {
         if let Some(fast) = &mut self.nvfp4_fast {
             fast.prefer_m32_n256 = true;
@@ -644,7 +691,11 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         fuse_swiglu: bool,
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
         if let Some(fast) = &self.nvfp4_fast {
-            let moe_block_size = fast.forced_moe_block_size().unwrap_or(moe_block_size);
+            let moe_block_size = if moe_block_size == 64 {
+                64
+            } else {
+                fast.forced_moe_block_size().unwrap_or(moe_block_size)
+            };
             return if e128_select || moe_block_size >= 16 {
                 if fuse_swiglu {
                     fast.select_for_experts_with_swiglu(
@@ -694,12 +745,19 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             .nvfp4_fast
             .as_ref()
             .is_some_and(MarlinFastBackend::m32_n256_enabled);
+        let m64_n256_enabled = self
+            .nvfp4_fast
+            .as_ref()
+            .is_some_and(|fast| fast.prefer_m32_n256);
         let compatible = self.mxfp8_gemms.iter().filter(|config| {
             config.spec.constexprs["MOE_BLOCK_SIZE"] == moe_block_size
                 && (config.spec.constexprs.get("FUSE_SWIGLU") == Some(&1)) == fuse_swiglu
                 && (mxfp8_s3_moe || config.spec.name != MXFP8_SWIGLU_NAMES[4])
                 && (m32_n256_enabled
                     || moe_block_size != 32
+                    || config.spec.constexprs["THREAD_N"] != 256)
+                && (m64_n256_enabled
+                    || moe_block_size != 64
                     || config.spec.constexprs["THREAD_N"] != 256)
         });
         if moe_block_size == 8 && mxfp8_s3_moe {
@@ -742,7 +800,12 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             let tiles_n = prob_n / n;
             let tiles = pairs.min(128).saturating_mul(tiles_n);
             let work = pairs.saturating_mul(tiles_n).saturating_mul(4);
-            let allow = (255 * 1024 / reg_size)
+            let register_limit = if moe_block_size == 64 {
+                m64_ctas_per_sm(config.registers, threads)
+            } else {
+                255 * 1024 / reg_size
+            };
+            let allow = register_limit
                 .min(max_shared / (cache + 1536))
                 .min(work / sms)
                 .clamp(1, cap);
@@ -750,7 +813,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
                 return None;
             }
             let grid = if single_k_warp { (sms * allow).min(tiles) } else { sms * allow };
-            let key = (moe_block_size == 32 && n == 256, stages == 3, threads < n, tiles >= grid, grid / sms * threads, n, k);
+            let key = (moe_block_size >= 32 && n == 256, stages == 3, threads < n, tiles >= grid, grid / sms * threads, n, k);
             Some((key, MarlinLaunch {
                 spec: &config.spec,
                 function: &self.functions[&config.spec.name],
@@ -1165,6 +1228,8 @@ fn validate_mxfp8_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), 
         "marlin_mxfp8_m16_k64_n128_t128_s3" => (64, 128, 128, 3, 16),
         MXFP8_M32_S3 => (64, 128, 128, 3, 32),
         MXFP8_M32_N256 => (64, 256, 128, 3, 32),
+        "marlin_mxfp8_m64_k64_n128_t128_s3" => (64, 128, 128, 3, 64),
+        "marlin_mxfp8_m64_k64_n256_t256_s3" => (64, 256, 256, 3, 64),
         _ => {
             return Err(ExecutorError::Manifest(format!(
                 "unknown MXFP8 Marlin kernel {}",
@@ -1292,19 +1357,25 @@ fn validate_inkling_moe_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             | "marlin_moe_align32_e128_k8"
             | "marlin_moe_align8_fast_e128_k8"
             | "marlin_moe_align16_fast_e128_k8"
-            | "marlin_moe_align32_fast_e128_k8" => {
-                let fast = FAST_MOE_ALIGN.contains(&spec.name.as_str());
-                let block = [8, 16, 32]
-                    .into_iter()
-                    .find(|&block| {
-                        spec.name
-                            == if fast {
-                                fast_moe_align_kernel(block)
-                            } else {
-                                moe_align_kernel(block)
-                            }
-                    })
-                    .expect("known MoE alignment kernel");
+            | "marlin_moe_align32_fast_e128_k8"
+            | FAST_MOE_ALIGN64 => {
+                let fast =
+                    FAST_MOE_ALIGN.contains(&spec.name.as_str()) || spec.name == FAST_MOE_ALIGN64;
+                let block = if spec.name == FAST_MOE_ALIGN64 {
+                    64
+                } else {
+                    [8, 16, 32]
+                        .into_iter()
+                        .find(|&block| {
+                            spec.name
+                                == if fast {
+                                    fast_moe_align_kernel(block)
+                                } else {
+                                    moe_align_kernel(block)
+                                }
+                        })
+                        .expect("known MoE alignment kernel")
+                };
                 let max_tokens = spec.constexprs.get("MAX_TOKENS");
                 let valid_capacity = if fast {
                     max_tokens == Some(&1024)
@@ -1724,7 +1795,8 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
         "attn_residual_cuda"
         | "attn_residual_fast_cuda"
         | "attn_residual_fast_v2_cuda"
-        | ATTN_RESIDUAL_V3 => &[
+        | ATTN_RESIDUAL_V3
+        | ATTN_RESIDUAL_VEC4 => &[
             ("blocks_ptr", "*fp32"),
             ("partial_ptr", "*fp32"),
             ("queries_ptr", "*fp32"),
@@ -1962,7 +2034,8 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
         }
         "attn_residual_rmsnorm_bf16_cuda"
         | "attn_residual_rmsnorm_bf16_v2_cuda"
-        | ATTN_RESIDUAL_NORM_V3 => &[
+        | ATTN_RESIDUAL_NORM_V3
+        | ATTN_RESIDUAL_NORM_VEC4 => &[
             ("blocks_ptr", "*fp32"),
             ("partial_ptr", "*fp32"),
             ("queries_ptr", "*fp32"),
@@ -2150,7 +2223,22 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             }
             MOE_SCONV_ARGS
         }
-        MOE_SCONV_ADVANCE => &[
+        MOE_SCONV_PAR8 => &[
+            ("moe_partial_ptr", "*bf16"),
+            ("topk_weights_ptr", "*fp32"),
+            ("weight_ptr", "*bf16"),
+            ("state_ptr", "*fp32"),
+            ("residual_in_ptr", "*fp32"),
+            ("residual_out_ptr", "*fp32"),
+            ("x_bf16_out_ptr", "*bf16"),
+            ("slot_ids_ptr", "*i32"),
+            ("seq_starts_ptr", "*i32"),
+            ("B", "i32"),
+            ("C", "i32"),
+            ("apply_weights", "i32"),
+            ("epilogue_mode", "i32"),
+        ],
+        MOE_SCONV_ADVANCE | MOE_SCONV_ADVANCE_VEC8 => &[
             ("moe_partial_ptr", "*bf16"),
             ("topk_weights_ptr", "*fp32"),
             ("state_ptr", "*fp32"),

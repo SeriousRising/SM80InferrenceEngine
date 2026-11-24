@@ -3,11 +3,14 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::kernels::{GLOBAL_BM80, Inkling2KernelDirs, SWA_BM20_SPLIT, mxfp8_cache_size};
+use super::kernels::{
+    GLOBAL_BM80, Inkling2KernelDirs, MXFP8_M64_KERNEL_NAMES, SWA_BM20_SPLIT, mxfp8_cache_size,
+};
 use super::*;
 use crate::cuda::cublaslt::mock as blas_mock;
 use crate::cuda::ffi::mock::{self, Operation};
 use crate::execution_package::{ExecutionPackage, sha256};
+use crate::executor::marlin_fast::M64_KERNEL_NAMES;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -6224,7 +6227,9 @@ import hashlib, importlib, json, pathlib, sys
 exporter = importlib.import_module("tools." + sys.argv[2])
 root = pathlib.Path(sys.argv[1])
 digests = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.glob("*.cubin")}
-(root / "manifest.json").write_text(json.dumps(exporter.manifest_for_digests(digests)))
+manifest = (exporter.manifest_for_digest(digests[exporter.CUBIN_NAME])
+            if sys.argv[2] == "marlin_moe_fast" else exporter.manifest_for_digests(digests))
+(root / "manifest.json").write_text(json.dumps(manifest))
 "#,
         ])
         .arg(dir)
@@ -6237,6 +6242,21 @@ digests = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.glob
         String::from_utf8_lossy(&export.stderr)
     );
 }
+
+const WAVE11_OPS: [&str; 4] = [
+    ATTN_RESIDUAL_VEC4,
+    ATTN_RESIDUAL_NORM_VEC4,
+    MOE_SCONV_PAR8,
+    MOE_SCONV_ADVANCE_VEC8,
+];
+
+const WAVE11_MOE: [&str; 5] = [
+    FAST_MOE_ALIGN64,
+    MXFP8_M64_KERNEL_NAMES[0],
+    MXFP8_M64_KERNEL_NAMES[1],
+    MXFP8_M64_KERNEL_NAMES[2],
+    MXFP8_M64_KERNEL_NAMES[3],
+];
 
 const WAVE10_MOE: [&str; 5] = [
     FAST_MOE_ALIGN[0],
@@ -6299,6 +6319,7 @@ fn inkling2_executor_loads_38_47_49_52_57_60_and_65_entry_ops_packs() {
     assert!(!load(38).kernels.has_fast_ops_v2());
 
     export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    without_pack_entries(&path, &WAVE11_OPS);
     let wave10 = load(65);
     for name in FAST_SCONV_V3 {
         assert!(wave10.kernels.has_function(name));
@@ -6989,7 +7010,7 @@ fn wave6_moe_packs_preserve_wave5_vram_and_dispatch_m32_and_m8_s3() {
     export_mock_kernel_pack(&dirs.inkling_moe_cuda, "inkling_moe_cuda");
     write_mock_m32_pack(&fast_dir, false);
     let manifest_path = dirs.inkling_moe_cuda.join("manifest.json");
-    without_pack_entries(&manifest_path, &WAVE10_MOE);
+    without_pack_entries(&manifest_path, &[WAVE11_MOE, WAVE10_MOE].concat());
     let mut wave6: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
     let entries = wave6["kernels"].as_array_mut().unwrap();
@@ -7183,7 +7204,7 @@ fn wave7_chunk_1024_checks_align_packs_and_keeps_n256_opt_in() {
         "--inkling-bm20-multiwave requires --inkling-prefill-bm20",
     );
     let align_manifest = dirs.inkling_moe_cuda.join("manifest.json");
-    without_pack_entries(&align_manifest, &WAVE10_MOE);
+    without_pack_entries(&align_manifest, &[WAVE11_MOE, WAVE10_MOE].concat());
     let fresh = std::fs::read(&align_manifest).unwrap();
     let older_options = [
         mock_options(&dir.0),
@@ -8430,6 +8451,16 @@ fn wave10_mock_packs(dir: &Path) -> Inkling2KernelDirs {
         (&dirs.inkling_ops_cuda, "inkling_ops_cuda", 65),
     ] {
         export_mock_kernel_pack(path, pack);
+        let manifest = path.join("manifest.json");
+        match pack {
+            "inkling_moe_cuda" => {
+                without_pack_entries(&manifest, &WAVE11_MOE);
+            }
+            "inkling_ops_cuda" => {
+                without_pack_entries(&manifest, &WAVE11_OPS);
+            }
+            _ => {}
+        }
         let text = std::fs::read_to_string(path.join("manifest.json")).unwrap();
         assert_eq!(
             crate::executor::KernelManifest::parse_any(&text)
@@ -9018,4 +9049,384 @@ fn wave10_dispatch_preserves_wave9_defaults_and_reuses_scratch_in_eager_and_grap
         }
     }
     assert_eq!(mock::resident_bytes(), footprint.total_bytes);
+}
+
+fn wave11_mock_packs(dir: &Path) -> Inkling2KernelDirs {
+    let mut dirs = write_mock_kernel_packs_with_dspark(dir);
+    let fast = dir.join("marlin_moe_fast");
+    crate::executor::marlin_fast::write_mock_m32_pack(&fast, true);
+    for (path, pack) in [
+        (&fast, "marlin_moe_fast"),
+        (&dirs.inkling_moe_cuda, "inkling_moe_cuda"),
+        (&dirs.inkling_attn_cuda, "inkling_attn_cuda"),
+        (&dirs.inkling_ops_cuda, "inkling_ops_cuda"),
+    ] {
+        export_mock_kernel_pack(path, pack);
+    }
+    dirs.marlin_moe_fast = Some(fast);
+    for name in M64_KERNEL_NAMES.into_iter().chain(MXFP8_M64_KERNEL_NAMES) {
+        mock::set_function_registers(name, 180);
+    }
+    dirs
+}
+
+fn wave11_options(dir: &Path) -> Inkling2ExecutorOptions {
+    Inkling2ExecutorOptions {
+        max_slots: 8,
+        max_step_tokens: 1024,
+        fused_projections: true,
+        fast_ops: true,
+        fast_ops_v2: true,
+        attnres_v3: true,
+        marlin_m16_moe: true,
+        marlin_m32_moe: true,
+        moe_fused_swiglu: true,
+        prefill_last_row_logits: true,
+        ..mock_options(dir)
+    }
+}
+
+#[test]
+fn wave11_rejects_each_missing_kernel_and_prerequisite_before_allocation() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave11-missing");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let base = Inkling2ExecutorOptions {
+        moe_m64: true,
+        attnres_vec4: true,
+        moe_sconv_par8: true,
+        ..wave11_options(&dir.0)
+    };
+    let reject = |dirs: &Inkling2KernelDirs, options, expected: &str| {
+        mock::clear_calls();
+        let result = Inkling2Executor::load(&ctx, &pkg, dirs, options);
+        assert!(
+            matches!(result, Err(ExecutorError::Manifest(ref msg)) if msg.contains(expected)),
+            "expected a manifest error containing {expected}"
+        );
+        assert!(!mock::calls().contains(&Operation::MemoryAllocate));
+    };
+    reject(
+        &Inkling2KernelDirs {
+            marlin_moe_fast: None,
+            ..dirs.clone()
+        },
+        base.clone(),
+        "--inkling-moe-m64 requires --marlin-moe-fast",
+    );
+    reject(
+        &dirs,
+        Inkling2ExecutorOptions {
+            fused_projections: false,
+            ..base.clone()
+        },
+        "--inkling-moe-sconv-par8 requires --inkling-fused-proj",
+    );
+    for (directory, names) in [
+        (
+            dirs.marlin_moe_fast.as_ref().unwrap(),
+            M64_KERNEL_NAMES.as_slice(),
+        ),
+        (&dirs.inkling_moe_cuda, MXFP8_M64_KERNEL_NAMES.as_slice()),
+        (&dirs.inkling_moe_cuda, &[FAST_MOE_ALIGN64][..]),
+        (&dirs.inkling_ops_cuda, WAVE11_OPS.as_slice()),
+        (&dirs.inkling_ops_cuda, &["unpack_qrsg_bf16_cuda"][..]),
+    ] {
+        let manifest = directory.join("manifest.json");
+        for &name in names {
+            let complete = without_pack_entries(&manifest, &[name]);
+            let expected = if name == "unpack_qrsg_bf16_cuda" {
+                "--inkling-moe-sconv-par8 requires active --inkling-fused-proj"
+            } else {
+                name
+            };
+            reject(&dirs, base.clone(), expected);
+            std::fs::write(&manifest, complete).unwrap();
+        }
+    }
+
+    let nvfp4_manifest = dirs.marlin_moe_fast.as_ref().unwrap().join("manifest.json");
+    let mxfp8_manifest = dirs.inkling_moe_cuda.join("manifest.json");
+    without_pack_entries(&nvfp4_manifest, &M64_KERNEL_NAMES[2..]);
+    without_pack_entries(&mxfp8_manifest, &MXFP8_M64_KERNEL_NAMES[2..]);
+    let non_fused = Inkling2ExecutorOptions {
+        moe_fused_swiglu: false,
+        ..base
+    };
+    Inkling2Executor::load(&ctx, &pkg, &dirs, non_fused).unwrap();
+}
+
+#[test]
+fn wave11_vram_estimate_matches_workspace_allocations_at_each_chunk_size() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave11-vram");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    for max_step_tokens in [256, 512, 1024] {
+        let mut footprints = Vec::new();
+        for enabled in [false, true] {
+            let options = Inkling2ExecutorOptions {
+                max_step_tokens,
+                moe_m64: enabled,
+                attnres_vec4: enabled,
+                moe_sconv_par8: enabled,
+                ..wave11_options(&dir.0)
+            };
+            let estimated =
+                Inkling2VramFootprint::estimate_for_options(&options, 74, true, MAX_VERIFY_LEN)
+                    .unwrap();
+            let exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+            assert_eq!(estimated, exec.vram_footprint());
+            assert_eq!(estimated.total_bytes, mock::resident_bytes());
+            if enabled && max_step_tokens == 1024 {
+                let scratch = &exec.scratch;
+                assert_eq!(scratch.sorted_token_ids.len(), 16_256);
+                assert_eq!(scratch.expert_ids.len(), 879);
+                assert_eq!(scratch.marlin_c_tmp.len(), 74 * 4 * 64 * 256);
+            }
+            footprints.push(estimated.total_bytes);
+        }
+        let expected_delta = if max_step_tokens == 1024 {
+            let sizes_m64 = 16_256 + 879 + 74 * 4 * 64 * 256;
+            let sizes_m32 = 12_288 + 1552 + 74 * 4 * 32 * 256;
+            (sizes_m64 - sizes_m32) * 4
+        } else {
+            0
+        };
+        assert_eq!(footprints[1] - footprints[0], expected_delta);
+    }
+}
+
+#[test]
+fn wave11_eager_prefill_uses_vec4_par8_and_the_requested_marlin_tiles() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave11-prefill");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    for n256 in [false, true] {
+        let options = Inkling2ExecutorOptions {
+            moe_m64: true,
+            attnres_vec4: true,
+            moe_sconv_par8: true,
+            marlin_m32_n256_moe: n256,
+            ..wave11_options(&dir.0)
+        };
+        let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+        let b = 2;
+        let requests: Vec<_> = (0..b).map(|_| exec.admit().unwrap()).collect();
+        for m in [512, 1024] {
+            let batch: Vec<_> = requests
+                .iter()
+                .map(|&request| Inkling2StepRequest {
+                    request,
+                    token_ids: vec![7; m / b],
+                })
+                .collect();
+            mock::clear_launches();
+            assert_eq!(exec.step_prefill(&batch).unwrap().tokens, m);
+            let launches = mock::launches();
+            let all = |name| launches.iter().filter(move |l| l.name == name);
+            assert!(
+                !launches
+                    .iter()
+                    .any(|l| l.name.starts_with("moe_reduce_top8_"))
+            );
+            for (name, nargs, m_index) in
+                [(ATTN_RESIDUAL_VEC4, 9, 4), (ATTN_RESIDUAL_NORM_VEC4, 11, 5)]
+            {
+                let found: Vec<_> = all(name).collect();
+                assert!(!found.is_empty(), "M={m} did not launch {name}");
+                for l in found {
+                    assert_eq!(l.grid, [m as u32, 1, 1]);
+                    assert_eq!(l.block, [256, 1, 1]);
+                    assert_eq!(l.shared_memory_bytes, 0);
+                    assert_eq!(l.arguments.len(), nargs);
+                    assert_eq!(
+                        l.arguments[m_index..m_index + 2],
+                        [m as u64, HIDDEN_SIZE as u64]
+                    );
+                }
+            }
+            let scratch = &exec.scratch;
+            let par8: Vec<_> = launches
+                .windows(2)
+                .filter(|pair| pair[0].name == MOE_SCONV_PAR8)
+                .collect();
+            assert_eq!(par8.len(), NUM_VISITS);
+            for (visit, pair) in par8.into_iter().enumerate() {
+                let [fir, advance] = pair else { unreachable!() };
+                let partial = scratch.moe_partial_bf16.address();
+                let weights = scratch.topk_weights.address();
+                let state = exec.pools.sconv[visit].mlp_state.address();
+                let slots = scratch.req_slot_ids_dev.address();
+                let starts = scratch.seq_starts_dev.address();
+                let h = HIDDEN_SIZE as u64;
+                assert_eq!(fir.grid, [(m as u32).div_ceil(8), 36, 1]);
+                assert_eq!(advance.grid, [b as u32, 36, 1]);
+                assert_eq!(advance.name, MOE_SCONV_ADVANCE_VEC8);
+                for launch in pair {
+                    assert_eq!(launch.block, [256, 1, 1]);
+                    assert_eq!(launch.shared_memory_bytes, 0);
+                }
+                assert_eq!(
+                    fir.arguments,
+                    [
+                        partial,
+                        weights,
+                        exec.weights.layers[LAYER_SCHEDULE[visit]]
+                            .mlp_sconv
+                            .address(),
+                        state,
+                        scratch.residual_f32.address(),
+                        scratch.x_f32.address(),
+                        scratch.x_bf16.address(),
+                        slots,
+                        starts,
+                        b as u64,
+                        h,
+                        1,
+                        3,
+                    ]
+                );
+                assert_eq!(
+                    advance.arguments,
+                    [partial, weights, state, slots, starts, b as u64, h, 1]
+                );
+            }
+            let gemms: Vec<_> = launches
+                .iter()
+                .filter(|l| {
+                    l.name.starts_with("marlin_nvfp4_fast_m")
+                        || l.name.starts_with("marlin_mxfp8_m")
+                })
+                .collect();
+            assert_eq!(gemms.len(), 2 * NUM_VISITS);
+            if m == 512 {
+                assert_eq!(all(moe_align_kernel(32)).count(), NUM_VISITS);
+                assert!(gemms.iter().all(|l| l.name.contains("_m32_")));
+            } else {
+                let align: Vec<_> = all(FAST_MOE_ALIGN64).collect();
+                assert_eq!(align.len(), NUM_VISITS);
+                for l in align {
+                    assert_eq!(l.grid, [1, 1, 1]);
+                    assert_eq!(l.block, [1024, 1, 1]);
+                    assert_eq!(l.shared_memory_bytes, 0);
+                    assert_eq!(
+                        l.arguments,
+                        [
+                            scratch.topk_ids.address(),
+                            scratch.sorted_token_ids.address(),
+                            scratch.expert_ids.address(),
+                            scratch.total_tokens_post_pad.address(),
+                            m as u64,
+                            16_256,
+                            879,
+                        ]
+                    );
+                }
+                let n = usize::from(n256);
+                let mxfp8_visits = LAYER_SCHEDULE
+                    .iter()
+                    .filter(|&&layer| {
+                        matches!(
+                            exec.weights.layers[layer].experts,
+                            LayerExperts::Mxfp8 { .. }
+                        )
+                    })
+                    .count();
+                assert!(mxfp8_visits > 0 && mxfp8_visits < NUM_VISITS);
+                for (names, count, shared) in [
+                    (
+                        M64_KERNEL_NAMES,
+                        NUM_VISITS - mxfp8_visits,
+                        [44_544, 62_464],
+                    ),
+                    (MXFP8_M64_KERNEL_NAMES, mxfp8_visits, [50_944, 76_288]),
+                ] {
+                    for name in [names[n], names[n + 2]] {
+                        let found: Vec<_> = all(name).collect();
+                        assert_eq!(found.len(), count, "{name}");
+                        for l in found {
+                            assert_eq!(l.grid, [if n256 { 74 } else { 148 }, 1, 1]);
+                            assert_eq!(l.block, [if n256 { 256 } else { 128 }, 1, 1]);
+                            assert_eq!(l.shared_memory_bytes, shared[n]);
+                            assert_eq!(l.arguments[3], scratch.marlin_c_tmp.address());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wave11_keeps_small_decode_and_verify_graph_launches() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave11-graphs");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let run = |enabled| {
+        let options = Inkling2ExecutorOptions {
+            max_step_tokens: 256,
+            cuda_graph: true,
+            full_graph_buckets: true,
+            moe_m64: enabled,
+            attnres_vec4: enabled,
+            moe_sconv_par8: enabled,
+            ..wave11_options(&dir.0)
+        };
+        let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+        let requests: Vec<_> = (0..8).map(|_| exec.admit().unwrap()).collect();
+        let mut traces = Vec::new();
+        for (m, b, verify) in [
+            (1, 1, false),
+            (4, 4, false),
+            (8, 1, true),
+            (64, 8, true),
+            (64, 1, false),
+        ] {
+            let batch: Vec<_> = requests[..b]
+                .iter()
+                .map(|&request| Inkling2StepRequest {
+                    request,
+                    token_ids: vec![7; m / b],
+                })
+                .collect();
+            let before = mock::graph_launch_count();
+            let output = if verify {
+                let output = exec.step_verify(&batch).unwrap();
+                exec.commit(&requests[..b].iter().map(|&r| (r, 0)).collect::<Vec<_>>())
+                    .unwrap();
+                output
+            } else {
+                exec.step(&batch).unwrap()
+            };
+            assert_eq!(output.tokens, m);
+            assert!(
+                mock::graph_launch_count() > before,
+                "no graph launch at M={m}"
+            );
+            let trace: Vec<_> = mock::captured_launches()
+                .into_iter()
+                .map(|l| {
+                    (
+                        l.name,
+                        l.grid,
+                        l.block,
+                        l.shared_memory_bytes,
+                        l.arguments.len(),
+                    )
+                })
+                .collect();
+            assert!(trace.iter().any(|l| l.0 == ATTN_RESIDUAL_NORM_V3));
+            traces.push(trace);
+        }
+        traces
+    };
+    assert_eq!(run(false), run(true));
 }
