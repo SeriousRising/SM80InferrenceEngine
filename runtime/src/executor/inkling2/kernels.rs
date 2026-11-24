@@ -522,7 +522,6 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             let Some(spec) = moe_specs.get(name).cloned() else {
                 continue;
             };
-            validate_mxfp8_gemm_config(&spec, max_shared - 512)?;
             let registers = moe_fns[name].num_registers()?;
             mxfp8_gemms.push(MarlinGemmConfig { spec, registers });
         }
@@ -1278,7 +1277,7 @@ fn prepare_moe_images(
     manifest: &KernelManifest,
     max_shared: u32,
 ) -> Result<VerifiedCubins, ExecutorError> {
-    prepare_native_pack(
+    let images = prepare_native_pack(
         directory,
         "inkling_moe_cuda",
         manifest,
@@ -1291,7 +1290,14 @@ fn prepare_moe_images(
         validate_inkling_moe_spec,
         needs_moe_optin_smem,
         max_shared,
-    )
+    )?;
+    let max_mxfp8_shared = i32::try_from(max_shared).unwrap_or(i32::MAX) - 512;
+    for spec in &manifest.kernels {
+        if is_mxfp8_gemm(&spec.name) {
+            validate_mxfp8_gemm_config(spec, max_mxfp8_shared)?;
+        }
+    }
+    Ok(images)
 }
 
 fn prepare_attn_images(

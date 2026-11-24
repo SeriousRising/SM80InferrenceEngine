@@ -9857,6 +9857,16 @@ fn wave12_rejects_missing_or_invalid_specs_and_prerequisites_before_cuda_load() 
         },
         "inkling_global_prefill_bm20_fast_cuda: 54512 B of dynamic shared memory exceeds the device limit of 54511 B",
     );
+    mock::set_max_shared_memory_per_block_optin(Some(77_952));
+    reject(
+        &dirs,
+        Inkling2ExecutorOptions {
+            swa_bm20_split_fast: false,
+            global_bm20_fast: false,
+            ..base.clone()
+        },
+        "wrong MXFP8 Marlin shared-memory size",
+    );
     mock::set_max_shared_memory_per_block_optin(None);
 
     assert!(matches!(
