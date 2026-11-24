@@ -193,27 +193,11 @@ pub fn prepare_inkling2_shared_startup(
     })
 }
 
-/// Loads one GPU replica using pre-validated [`SharedInkling2Startup`] resources.
-pub fn load_inkling2_engine_shared(
+fn inkling2_executor_options(
     config: &EngineConfig,
-    shared: &SharedInkling2Startup,
-    device: i32,
     max_slots: usize,
-    save_cublaslt_tuning: bool,
-    defer_page_cache_drop: bool,
-) -> Result<LoadedInkling2, Box<dyn Error>> {
-    let kernel_dirs = config
-        .inkling2_kernel_dirs()
-        .map_err(Box::<dyn Error>::from)?;
-    let draft_count = shared.draft_count;
-    let draft_vocab = shared.draft_vocab.clone();
-
-    let context: &'static Context = Box::leak(Box::new(Context::new(device)?));
-    let info = context.device_info();
-    if (info.compute_capability_major, info.compute_capability_minor) != (8, 0) {
-        return Err(format!("device {} is not SM80", info.ordinal).into());
-    }
-
+    draft_count: usize,
+) -> Inkling2ExecutorOptions {
     let max_context = config.max_context();
     let verify_step_need = if draft_count > 0 {
         max_slots.saturating_mul(draft_count + 1)
@@ -226,21 +210,7 @@ pub fn load_inkling2_engine_shared(
         .max(verify_step_need)
         .min(MAX_STEP_TOKENS_LIMIT);
 
-    let cublaslt_tuning = match &config.options.cublaslt_tuning {
-        Some(path) => {
-            let text = std::fs::read_to_string(path).map_err(|error| {
-                format!(
-                    "failed to read --cublaslt-tuning {}: {error}",
-                    path.display()
-                )
-            })?;
-            Some(CublasLtTuning::parse(&text)?)
-        }
-        None => None,
-    };
-
-    let validated_target = ExecutionPackage::parse(shared.mapped_target.bytes())?.validate()?;
-    let exec_options = Inkling2ExecutorOptions {
+    Inkling2ExecutorOptions {
         max_slots,
         max_context,
         max_step_tokens,
@@ -257,6 +227,8 @@ pub fn load_inkling2_engine_shared(
         fast_moe_align: config.inkling_fast_moe_align,
         moe_m64: config.inkling_moe_m64,
         attnres_vec4: config.inkling_attnres_vec4,
+        skinny_bf16_gemm: config.inkling_skinny_bf16_gemm,
+        attnres_smallm: config.inkling_attnres_smallm,
         moe_sconv_par8: config.inkling_moe_sconv_par8,
         packed_qkv_prep: config.inkling_packed_qkv_prep,
         fast_sconv_v3: config.inkling_fast_sconv_v3,
@@ -288,15 +260,57 @@ pub fn load_inkling2_engine_shared(
         swa_splitk_fast: config.inkling_swa_splitk_fast,
         prefill_bm5_attn: config.inkling_prefill_bm5,
         cublaslt_autotune_startup: config.options.cublaslt_autotune_startup,
-        cublaslt_tuning,
         capture_dspark_taps: draft_count > 0,
         cublaslt_library: config.cublaslt_library().map(Path::to_path_buf),
         host_dir: config.options.host_dir.clone(),
+        ..Inkling2ExecutorOptions::default()
+    }
+}
+
+/// Loads one GPU replica using pre-validated [`SharedInkling2Startup`] resources.
+pub fn load_inkling2_engine_shared(
+    config: &EngineConfig,
+    shared: &SharedInkling2Startup,
+    device: i32,
+    max_slots: usize,
+    save_cublaslt_tuning: bool,
+    defer_page_cache_drop: bool,
+) -> Result<LoadedInkling2, Box<dyn Error>> {
+    let kernel_dirs = config
+        .inkling2_kernel_dirs()
+        .map_err(Box::<dyn Error>::from)?;
+    let draft_count = shared.draft_count;
+    let draft_vocab = shared.draft_vocab.clone();
+
+    let context: &'static Context = Box::leak(Box::new(Context::new(device)?));
+    let info = context.device_info();
+    if (info.compute_capability_major, info.compute_capability_minor) != (8, 0) {
+        return Err(format!("device {} is not SM80", info.ordinal).into());
+    }
+
+    let cublaslt_tuning = match &config.options.cublaslt_tuning {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|error| {
+                format!(
+                    "failed to read --cublaslt-tuning {}: {error}",
+                    path.display()
+                )
+            })?;
+            Some(CublasLtTuning::parse(&text)?)
+        }
+        None => None,
+    };
+
+    let validated_target = ExecutionPackage::parse(shared.mapped_target.bytes())?.validate()?;
+    let exec_options = Inkling2ExecutorOptions {
+        cublaslt_tuning,
         host_tensors: shared.target_host_tensors.clone(),
         verified_ranges: Some(Arc::clone(&shared.verified_ranges)),
         defer_page_cache_drop,
-        ..Inkling2ExecutorOptions::default()
+        ..inkling2_executor_options(config, max_slots, draft_count)
     };
+    let max_context = exec_options.max_context;
+    let max_step_tokens = exec_options.max_step_tokens;
 
     let executor = Inkling2Executor::load(context, &validated_target, &kernel_dirs, exec_options)?;
     if config.inkling_fused_proj && !executor.fused_projections_active() {
@@ -1584,6 +1598,29 @@ mod tests {
     use crate::executor::inkling2::tests as inkling2_tests;
 
     static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn wave13_flags_forward_independently_to_executor_options() {
+        for (skinny_bf16_gemm, attnres_smallm) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let mut config = EngineConfig::default();
+            for (flag, enabled) in [
+                ("--inkling-skinny-bf16-gemm", skinny_bf16_gemm),
+                ("--inkling-attnres-smallm", attnres_smallm),
+                ("--inkling-attnres-vec4", true),
+                ("--inkling-global-bm20-fast", true),
+            ] {
+                if enabled {
+                    assert!(config.apply(flag, &mut std::iter::empty()).unwrap());
+                }
+            }
+            let options = inkling2_executor_options(&config, 1, 0);
+            assert_eq!(options.skinny_bf16_gemm, skinny_bf16_gemm);
+            assert_eq!(options.attnres_smallm, attnres_smallm);
+            assert!(options.attnres_vec4 && options.global_bm20_fast);
+        }
+    }
 
     struct TempDir(PathBuf);
 

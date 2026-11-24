@@ -1,5 +1,7 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+
+use crate::execution_package::sha256;
 
 use super::ExecutorError;
 use super::grid::Grid;
@@ -24,6 +26,28 @@ pub(crate) struct KernelSpec {
     pub variants: Vec<KernelSpec>,
     /// Integer compile-time constants, plus strictly checked boolean flags for optional QSA builds.
     pub constexprs: BTreeMap<String, u32>,
+}
+
+pub(super) type VerifiedCubins = HashMap<String, (Vec<u8>, [u8; 32])>;
+
+pub(super) fn verify_cubins<'a>(
+    directory: &Path,
+    specs: impl IntoIterator<Item = &'a KernelSpec>,
+) -> Result<VerifiedCubins, ExecutorError> {
+    let mut images = VerifiedCubins::new();
+    for spec in specs {
+        if !images.contains_key(&spec.cubin) {
+            let path = directory.join(&spec.cubin);
+            let image =
+                std::fs::read(&path).map_err(|source| ExecutorError::Io { path, source })?;
+            let digest = *sha256(&image).as_bytes();
+            images.insert(spec.cubin.clone(), (image, digest));
+        }
+        if images[&spec.cubin].1 != spec.sha256 {
+            return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));
+        }
+    }
+    Ok(images)
 }
 
 /// Tuning-table name for a kernel's top-level build.

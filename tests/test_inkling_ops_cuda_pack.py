@@ -3,6 +3,8 @@
 Compiles the ACTUAL CUDA source files:
   - kernels/inkling_ops_cuda/inkling_ops.cu
   - kernels/inkling_ops_cuda/lm_topk_softcap.cu
+  - kernels/inkling_ops_cuda/bf16_gemm_skinny.cu
+  - kernels/inkling_ops_cuda/attn_residual_smallm.cu
 directly with `g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread` against a minimal
 CUDA runtime / warp-shuffle / CTA-barrier host simulator, then verifies numerical
 parity of EVERY single kernel against tools/reference_inkling2.py.
@@ -12,8 +14,10 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+from itertools import combinations
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import re
@@ -39,6 +43,7 @@ MOCK_CUDA_RUNTIME_H = r"""
 #pragma once
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <pthread.h>
@@ -80,35 +85,41 @@ inline thread_local dim3 blockDim{1, 1, 1};
 inline thread_local dim3 gridDim{1, 1, 1};
 
 struct CudaSimState {
-  static constexpr int MAX_THREADS = 256;
-  static constexpr int MAX_WARPS = MAX_THREADS / 32;
+  static constexpr int MAX_WARPS = 18;
 
+  const unsigned int worker_count;
   pthread_barrier_t cta_barrier;
   pthread_barrier_t half_cta_barrier;
   pthread_barrier_t start_barrier;
   pthread_barrier_t done_barrier;
   pthread_barrier_t warp_barriers[MAX_WARPS];
+  pthread_barrier_t octet_barriers[MAX_WARPS * 4];
   uint64_t warp_shfl[MAX_WARPS][32];
 
   std::function<void()> current_fn;
   dim3 cur_grid{1, 1, 1};
-  dim3 cur_block{MAX_THREADS, 1, 1};
+  dim3 cur_block;
   bool stop = false;
   bool initialized = false;
   std::vector<std::thread> workers;
 
+  explicit CudaSimState(unsigned int count) : worker_count(count), cur_block(count, 1, 1) {}
+
   void init() {
     if (initialized) return;
     initialized = true;
-    pthread_barrier_init(&cta_barrier, nullptr, MAX_THREADS);
-    pthread_barrier_init(&half_cta_barrier, nullptr, MAX_THREADS / 2);
-    pthread_barrier_init(&start_barrier, nullptr, MAX_THREADS + 1);
-    pthread_barrier_init(&done_barrier, nullptr, MAX_THREADS + 1);
-    for (int w = 0; w < MAX_WARPS; ++w) {
+    pthread_barrier_init(&cta_barrier, nullptr, worker_count);
+    pthread_barrier_init(&half_cta_barrier, nullptr, worker_count / 2);
+    pthread_barrier_init(&start_barrier, nullptr, worker_count + 1);
+    pthread_barrier_init(&done_barrier, nullptr, worker_count + 1);
+    for (unsigned int w = 0; w < worker_count / 32; ++w) {
       pthread_barrier_init(&warp_barriers[w], nullptr, 32);
     }
-    workers.reserve(MAX_THREADS);
-    for (int t = 0; t < MAX_THREADS; ++t) {
+    for (unsigned int o = 0; o < worker_count / 8; ++o) {
+      pthread_barrier_init(&octet_barriers[o], nullptr, 8);
+    }
+    workers.reserve(worker_count);
+    for (unsigned int t = 0; t < worker_count; ++t) {
       workers.emplace_back([this, t]() {
         for (;;) {
           pthread_barrier_wait(&start_barrier);
@@ -140,12 +151,15 @@ struct CudaSimState {
     pthread_barrier_destroy(&half_cta_barrier);
     pthread_barrier_destroy(&start_barrier);
     pthread_barrier_destroy(&done_barrier);
-    for (int w = 0; w < MAX_WARPS; ++w) {
+    for (unsigned int w = 0; w < worker_count / 32; ++w) {
       pthread_barrier_destroy(&warp_barriers[w]);
+    }
+    for (unsigned int o = 0; o < worker_count / 8; ++o) {
+      pthread_barrier_destroy(&octet_barriers[o]);
     }
   }
 
-  void run_parallel(dim3 grid, std::function<void()> fn, unsigned threads = MAX_THREADS) {
+  void run_parallel(dim3 grid, std::function<void()> fn, unsigned threads = 256) {
     init();
     cur_grid = grid;
     cur_block = dim3(threads, 1, 1);
@@ -154,7 +168,7 @@ struct CudaSimState {
     pthread_barrier_wait(&done_barrier);
   }
 
-  void run_serial(dim3 grid, std::function<void()> fn, unsigned threads = MAX_THREADS) {
+  void run_serial(dim3 grid, std::function<void()> fn, unsigned threads = 256) {
     blockDim = dim3(threads, 1, 1);
     gridDim = grid;
     for (unsigned int bz = 0; bz < grid.z; ++bz) {
@@ -171,14 +185,14 @@ struct CudaSimState {
   }
 };
 
-inline CudaSimState& sim_state() {
-  static CudaSimState s;
-  return s;
+inline CudaSimState& sim_state(unsigned int threads = blockDim.x) {
+  static CudaSimState legacy(256), smallm(576);
+  return threads == 576 ? smallm : legacy;
 }
 
 inline void __syncthreads() {
   auto& sim = sim_state();
-  pthread_barrier_wait(blockDim.x == CudaSimState::MAX_THREADS ? &sim.cta_barrier : &sim.half_cta_barrier);
+  pthread_barrier_wait(blockDim.x == sim.worker_count ? &sim.cta_barrier : &sim.half_cta_barrier);
 }
 
 inline void __syncwarp() {
@@ -186,7 +200,7 @@ inline void __syncwarp() {
 }
 
 template <typename T>
-inline T __shfl_xor_sync(uint32_t /*mask*/, T val, int lane_mask) {
+inline T __shfl_xor_sync(uint32_t mask, T val, int lane_mask) {
   auto& st = sim_state();
   const int tid = static_cast<int>(threadIdx.x);
   const int warp_id = tid >> 5;
@@ -194,9 +208,13 @@ inline T __shfl_xor_sync(uint32_t /*mask*/, T val, int lane_mask) {
   uint64_t bits = 0;
   std::memcpy(&bits, &val, sizeof(T));
   st.warp_shfl[warp_id][lane_id] = bits;
-  pthread_barrier_wait(&st.warp_barriers[warp_id]);
+  auto* barrier = mask == 0xffffffffu ? &st.warp_barriers[warp_id] : &st.octet_barriers[tid / 8];
+  if (mask != 0xffffffffu && (mask != (0xffu << (lane_id & 24)) || lane_mask >= 8)) {
+    std::abort();
+  }
+  pthread_barrier_wait(barrier);
   const uint64_t other = st.warp_shfl[warp_id][lane_id ^ lane_mask];
-  pthread_barrier_wait(&st.warp_barriers[warp_id]);
+  pthread_barrier_wait(barrier);
   T out{};
   std::memcpy(&out, &other, sizeof(T));
   return out;
@@ -591,6 +609,8 @@ def _sample_ptxas_for_cubin(cubin_name: str) -> str:
         if cubin != cubin_name:
             continue
         smem = 16932 if name == "message_gate_fused_cuda" else (612 if name == "attn_residual_cuda" else 108)
+        if cubin == inkling_ops_cuda.SKINNY_CUBIN_NAME:
+            _, smem = inkling_ops_cuda.IK54_RESOURCE_LIMITS[name]
         lines.extend(
             [
                 f"ptxas info    : Compiling entry function '{name}' for 'sm_80'",
@@ -603,9 +623,8 @@ def _sample_ptxas_for_cubin(cubin_name: str) -> str:
 
 
 def _validate_rust_grid_syntax(grid: str) -> None:
-    """Validate grid string matches runtime/src/executor/grid.rs grammar."""
+    """Validate the pack grid variables and operators."""
     assert grid.startswith("(") and grid.endswith(")"), f"bad grid parens: {grid}"
-    # Strip balanced cdiv(...) calls and check only M, B, N, digits, '*', ',', spaces remain.
     inner = grid[1:-1]
     tokens = re.findall(r"[A-Za-z_]+|\d+|[^\s]", inner)
     for tok in tokens:
@@ -618,10 +637,8 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
     def test_build_manifest_schema_sha256_and_grid_grammar(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            ops_ptxas = _sample_ptxas_for_cubin(inkling_ops_cuda.OPS_CUBIN_NAME)
-            topk_ptxas = _sample_ptxas_for_cubin(inkling_ops_cuda.TOPK_CUBIN_NAME)
-            (tmp_path / "ops.ptxas").write_text(ops_ptxas, encoding="utf-8")
-            (tmp_path / "topk.ptxas").write_text(topk_ptxas, encoding="utf-8")
+            for cubin in inkling_ops_cuda.CUBIN_SOURCES:
+                (tmp_path / f"{cubin}.ptxas").write_text(_sample_ptxas_for_cubin(cubin), encoding="utf-8")
 
             fake_nvcc = tmp_path / "fake_nvcc.sh"
             fake_nvcc.write_text(
@@ -632,17 +649,10 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                 "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
                 "  src=\"$1\"; shift\n"
                 "done\n"
-                "case \"$src\" in\n"
-                "  *inkling_ops.cu)\n"
-                "    printf 'FAKE_SM80_CUBIN_INKLING_OPS' > \"$out\"\n"
-                f"    cat '{tmp_path / 'ops.ptxas'}' >&2\n"
-                "    ;;\n"
-                "  *lm_topk_softcap.cu)\n"
-                "    printf 'FAKE_SM80_CUBIN_LM_TOPK_SOFTCAP' > \"$out\"\n"
-                f"    cat '{tmp_path / 'topk.ptxas'}' >&2\n"
-                "    ;;\n"
-                "  *) exit 2 ;;\n"
-                "esac\n",
+                "name=${src##*/}\n"
+                "cubin=${name%.cu}.cubin\n"
+                "printf 'FAKE_SM80_CUBIN_%s' \"$name\" > \"$out\"\n"
+                f"cat '{tmp_path}'/\"$cubin.ptxas\" >&2\n",
                 encoding="utf-8",
             )
             fake_nvcc.chmod(fake_nvcc.stat().st_mode | stat.S_IEXEC)
@@ -655,11 +665,10 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                 manifest["target"],
                 {"backend": "cuda", "architecture": 80, "warp_size": 32},
             )
-            ops_sha = hashlib.sha256((out_dir / inkling_ops_cuda.OPS_CUBIN_NAME).read_bytes()).hexdigest()
-            topk_sha = hashlib.sha256((out_dir / inkling_ops_cuda.TOPK_CUBIN_NAME).read_bytes()).hexdigest()
-            self.assertNotEqual(ops_sha, topk_sha)
-
-            self.assertEqual(len(manifest["kernels"]), 69)
+            digests = {cubin: hashlib.sha256((out_dir / cubin).read_bytes()).hexdigest()
+                       for cubin in inkling_ops_cuda.CUBIN_SOURCES}
+            self.assertEqual(len(set(digests.values())), 4)
+            self.assertEqual(len(manifest["kernels"]), 75)
             seen_names = set()
             warps_by_kernel = {
                 "static_sconv4_moe_epilogue_cuda": 2, "static_sconv4_epilogue_64_cuda": 2,
@@ -670,7 +679,9 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                 "sconv4_advance_state_moe_cuda": 1,
                 "static_sconv4_epilogue_vec8_cuda": 1, "static_kv_sconv4_strided_vec8_cuda": 1,
                 "sconv4_advance_state_dual_strided_cuda": 2,
+                **dict.fromkeys(inkling_ops_cuda.IK55_LEGACY, 18),
             }
+            warps_by_kernel.update(dict.fromkeys(inkling_ops_cuda.SKINNY_LAYOUTS, 4))
             for kernel in manifest["kernels"]:
                 name = kernel["name"]
                 self.assertNotIn(name, seen_names)
@@ -681,10 +692,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                 if name in inkling_ops_cuda.FIR_IK43_LEGACY:
                     self.assertEqual(kernel["ptxas"], manifest["ptxas"][name])
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
-                expected_sha = (
-                    ops_sha if kernel["cubin"] == inkling_ops_cuda.OPS_CUBIN_NAME else topk_sha
-                )
-                self.assertEqual(kernel["sha256"], expected_sha)
+                self.assertEqual(kernel["sha256"], digests[kernel["cubin"]])
                 _validate_rust_grid_syntax(kernel["grid"])
                 self.assertEqual(kernel["ptxas"]["stack_frame_bytes"], 0)
                 self.assertEqual(kernel["ptxas"]["spill_stores_bytes"], 0)
@@ -699,10 +707,10 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
             self.assertEqual(saved, manifest)
 
             # Verify every manifest kernel symbol exists as `extern "C" __global__ void ... <name>(` in its .cu file.
-            ops_src = inkling_ops_cuda.OPS_SOURCE_FILE.read_text(encoding="utf-8")
-            topk_src = inkling_ops_cuda.TOPK_SOURCE_FILE.read_text(encoding="utf-8")
+            sources = {cubin: path.read_text(encoding="utf-8")
+                       for cubin, path in inkling_ops_cuda.CUBIN_SOURCES.items()}
             for name, cubin, args, *_ in inkling_ops_cuda.KERNEL_CONFIGS:
-                src = ops_src if cubin == inkling_ops_cuda.OPS_CUBIN_NAME else topk_src
+                src = sources[cubin]
                 m = re.search(rf'extern\s+"C"\s+__global__\s+void\b[^{{]*\b{re.escape(name)}\s*\(([^)]*)\)', src)
                 self.assertIsNotNone(m, f"missing kernel definition for {name} in {cubin}")
                 param_list = [p.strip() for p in m.group(1).split(",") if p.strip()]
@@ -726,7 +734,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                 for group, _ in test_inkling_ops_cuda.IK21_CHECKS:
                     for name in group["kernels"]:
                         self.assertLess(sizes[name], 32 * 1024, name)
-        self.assertEqual(len(manifest["kernels"]), 69)
+        self.assertEqual(len(manifest["kernels"]), 75)
         self.assertEqual(set(manifest["ptxas"]), {k["name"] for k in manifest["kernels"]})
         for kernel in manifest["kernels"]:
             stats = kernel["ptxas"]
@@ -743,7 +751,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
             stats = manifest["ptxas"][name]
             self.assertLessEqual(stats["registers"], 80, name)
             self.assertLessEqual(stats["smem_bytes"], 47616, name)
-        for name, (max_regs, max_smem) in inkling_ops_cuda.IK47_RESOURCE_LIMITS.items():
+        for name, (max_regs, max_smem) in inkling_ops_cuda.RESOURCE_LIMITS.items():
             self.assertLessEqual(manifest["ptxas"][name]["registers"], max_regs, name)
             self.assertLessEqual(manifest["ptxas"][name]["smem_bytes"], max_smem, name)
 
@@ -941,10 +949,55 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
         self.assertEqual(configs[advance][1:6], (inkling_ops_cuda.OPS_CUBIN_NAME,
                          configs["sconv4_advance_state_moe_cuda"][2], 8, 0, "(B, cdiv(N, 64), 1)"))
 
+    def test_ik54_launch_contracts(self) -> None:
+        configs = {cfg[0]: cfg[1:] for cfg in inkling_ops_cuda.KERNEL_CONFIGS}
+        shapes = [
+            ("bf16_gemm_skinny_bf16_cuda", "*bf16", "(cdiv(N, 4), 1, 1)", False),
+            ("bf16_gemm_skinny_f32_cuda", "*fp32", "(cdiv(N, 4), 1, 1)", False),
+            ("bf16_gemm_skinny_batched_smalln_bf16_cuda", "*bf16", "(N, B, 1)", True),
+            ("bf16_gemm_skinny_batched_k64_f32_cuda", "*fp32", "(cdiv(N, 16), B, 1)", True),
+        ]
+        self.assertCountEqual(inkling_ops_cuda.IK54_RESOURCE_LIMITS, (name for name, *_ in shapes))
+        for name, out, grid, batched in shapes:
+            with self.subTest(kernel=name):
+                args = [("x_ptr", "*bf16"), ("w_ptr", "*bf16"), ("out_ptr", out),
+                        ("M", "i32"), ("N", "i32"), ("K", "i32")]
+                if batched:
+                    args += [("batch_count", "i32"), ("x_stride", "i64"),
+                             ("w_stride", "i64"), ("out_stride", "i64")]
+                self.assertEqual(configs[name], ("bf16_gemm_skinny.cubin", args, 4, 0, grid, {}))
+
+                registers, smem = inkling_ops_cuda.IK54_RESOURCE_LIMITS[name]
+                for stats in ({"registers": registers + 1, "smem_bytes": smem},
+                              {"registers": registers, "smem_bytes": smem + 1}):
+                    with self.assertRaisesRegex(RuntimeError, name):
+                        inkling_ops_cuda.verify_ptxas_stats({name: stats})
+
+    def test_ik54_execute_flag(self) -> None:
+        build_dir = Path("build")
+        manifest = {"kernels": []}
+        with (patch.object(inkling_ops_cuda, "build_inkling_ops_cuda", return_value=manifest),
+              patch.object(inkling_ops_cuda, "run_skinny_gpu_parity") as execute_ik54,
+              patch.object(inkling_ops_cuda, "execute_ik55") as execute_ik55,
+              patch("builtins.print")):
+            inkling_ops_cuda.main(["--out", str(build_dir)])
+            execute_ik54.assert_not_called()
+            execute_ik55.assert_not_called()
+            inkling_ops_cuda.main(["--build-dir", str(build_dir), "--execute", "--device", "2"])
+            execute_ik54.assert_called_once_with(build_dir, 2)
+            execute_ik55.assert_called_once_with(build_dir, 2)
+
+    def test_ik55_launch_contracts(self) -> None:
+        configs = {cfg[0]: cfg for cfg in inkling_ops_cuda.KERNEL_CONFIGS}
+        for name, legacy in inkling_ops_cuda.IK55_LEGACY.items():
+            _, cubin, args, warps, shared, grid, limits = configs[name]
+            self.assertEqual((cubin, args, warps, shared, grid),
+                             ("attn_residual_smallm.cubin", configs[legacy][2], 18, 0, "(M, 1, 1)"))
+            self.assertEqual(limits, {"H": 2304, "FAST_STATES": 5, "FAST_QUERIES": 3,
+                                      "MAX_STATES": 16, "MAX_QUERIES": 4})
+
     def test_ptxas_verifier_rejects_spills_smem_and_missing(self) -> None:
-        combined = _sample_ptxas_for_cubin(inkling_ops_cuda.OPS_CUBIN_NAME) + _sample_ptxas_for_cubin(
-            inkling_ops_cuda.TOPK_CUBIN_NAME
-        )
+        combined = "".join(_sample_ptxas_for_cubin(c) for c in inkling_ops_cuda.CUBIN_SOURCES)
         parsed = inkling_ops_cuda.parse_ptxas_v(combined)
         inkling_ops_cuda.verify_ptxas_stats(parsed, require_all_kernels=True)
 
@@ -964,6 +1017,12 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "register count exceeds 48"):
             inkling_ops_cuda.verify_ptxas_stats({name: {**parsed[name], "registers": 49}})
 
+        for name in inkling_ops_cuda.IK55_LEGACY:
+            for excess in (dict(registers=114), dict(smem_bytes=2049)):
+                with self.subTest(kernel=name, excess=excess):
+                    with self.assertRaisesRegex(RuntimeError, "exceeds 113 registers or 2048 B"):
+                        inkling_ops_cuda.verify_ptxas_stats({name: {**parsed[name], **excess}})
+
         subset = dict(parsed)
         subset.pop("attn_residual_cuda")
         with self.assertRaisesRegex(RuntimeError, "missing ptxas -v stats"):
@@ -980,7 +1039,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
             )
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(len(payload["kernels"]), 69)
+            self.assertEqual(len(payload["kernels"]), 75)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self) -> None:
@@ -997,16 +1056,12 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             pack_dir = Path(tmp)
-            ops_bytes = b"FAKE_OPS"
-            topk_bytes = b"FAKE_TOPK"
-            (pack_dir / inkling_ops_cuda.OPS_CUBIN_NAME).write_bytes(ops_bytes)
-            (pack_dir / inkling_ops_cuda.TOPK_CUBIN_NAME).write_bytes(topk_bytes)
-            manifest = inkling_ops_cuda.manifest_for_digests(
-                {
-                    inkling_ops_cuda.OPS_CUBIN_NAME: hashlib.sha256(ops_bytes).hexdigest(),
-                    inkling_ops_cuda.TOPK_CUBIN_NAME: hashlib.sha256(topk_bytes).hexdigest(),
-                }
-            )
+            digests = {}
+            for cubin in inkling_ops_cuda.CUBIN_SOURCES:
+                raw = cubin.encode()
+                (pack_dir / cubin).write_bytes(raw)
+                digests[cubin] = hashlib.sha256(raw).hexdigest()
+            manifest = inkling_ops_cuda.manifest_for_digests(digests)
             # First kernel entry mismatch must fail BEFORE cuModuleLoadData is called.
             bad_first = json.loads(json.dumps(manifest))
             bad_first["kernels"][0]["sha256"] = "0" * 64
@@ -1034,7 +1089,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
         manifest = inkling_ops_cuda.manifest_for_digests(
             {cubin: digest for _, cubin, *_ in inkling_ops_cuda.KERNEL_CONFIGS})
         entries = manifest["kernels"]
-        self.assertEqual(len(entries), 69)
+        self.assertEqual(len(entries), 75)
         last = entries[-1]
         lib = Mock()
         lib.cuModuleLoadData.return_value = 0
@@ -1074,7 +1129,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
 
             path.write_text(json.dumps(manifest))
             fn = driver.load_pack(pack)[name]
-            self.assertEqual(lib.cuModuleLoadData.call_count, 2)
+            self.assertEqual(lib.cuModuleLoadData.call_count, 4)
             self.assertEqual(lib.cuModuleGetFunction.call_count, len(entries))
             grid, stream = (1, 1, 1), ctypes.c_void_p()
             for block in ((256, 1, 1), (32, 2, 1), (64, 1, 2)):
@@ -1105,9 +1160,11 @@ def _host_wrappers(source: Path, cubin: str) -> str:
     names.update(["message_gate_apply_fg_cuda", "dual_rmsnorm_concat_bf16_cuda",
                   "static_sconv4_cuda", "static_sconv4_epilogue_cuda",
                   "static_sconv4_epilogue_par_vec4_cuda"])
+    names.update(inkling_ops_cuda.IK55_LEGACY)
     names.update(cfg[0] for cfg in inkling_ops_cuda.KERNEL_CONFIGS if cfg[0].startswith("lm_topk_"))
+    names.update(inkling_ops_cuda.SKINNY_LAYOUTS)
     types = {"*fp32": "float*", "*bf16": "__nv_bfloat16*", "*i32": "int32_t*",
-             "*u8": "uint8_t*", "*u64": "uint64_t*", "i32": "int32_t", "fp32": "float"}
+             "*u8": "uint8_t*", "*u64": "uint64_t*", "i32": "int32_t", "i64": "int64_t", "fp32": "float"}
     if cubin == inkling_ops_cuda.TOPK_CUBIN_NAME:
         types["*bf16"] = "uint16_t*"
     wrappers = [f'#include "{source}"']
@@ -1115,7 +1172,8 @@ def _host_wrappers(source: Path, cubin: str) -> str:
         if name in names and pack == cubin:
             params = ", ".join(f"{types[t]} {a}" for a, t in args)
             passed = ", ".join(a for a, _ in args)
-            parallel = (pack == inkling_ops_cuda.TOPK_CUBIN_NAME or name in warp_fir
+            parallel = (pack in (inkling_ops_cuda.TOPK_CUBIN_NAME, inkling_ops_cuda.SKINNY_CUBIN_NAME)
+                        or name in warp_fir
                         or name.startswith(("attn_", "rmsnorm_"))
                         or name in test_inkling_ops_cuda.FIR_IK47["kernels"]
                         or name in inkling_ops_cuda.NORM_VEC4_LEGACY
@@ -1125,7 +1183,7 @@ def _host_wrappers(source: Path, cubin: str) -> str:
             mode = "parallel" if parallel else "serial"
             wrappers.append(
                 f'extern "C" void sim_{name}(int gx, int gy, int gz, {params}) {{'
-                f'  sim_state().run_{mode}(dim3(gx, gy, gz), [=]() {{ {name}({passed}); }}, {32 * warps});'
+                f'  sim_state({32 * warps}).run_{mode}(dim3(gx, gy, gz), [=]() {{ {name}({passed}); }}, {32 * warps});'
                 f'}}'
             )
     return "\n".join(wrappers)
@@ -1148,10 +1206,12 @@ class HostParity:
         return array.ctypes.data
 
     def launch(self, name: str, grid: tuple, *args) -> None:
+        wide_strides = name in inkling_ops_cuda.SKINNY_LAYOUTS and inkling_ops_cuda.SKINNY_LAYOUTS[name][2]
         packed = [
+            ctypes.c_int64(a) if wide_strides and i >= 7 else
             ctypes.c_int32(a) if isinstance(a, int) else
             ctypes.c_float(a) if isinstance(a, float) else _ptr(a)
-            for a in args
+            for i, a in enumerate(args)
         ]
         getattr(self.lib, "sim_" + name)(*grid, *packed)
 
@@ -1173,12 +1233,6 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
         dispatch_cpp = tmp / "dispatch.cpp"
         dispatch_cpp.write_text(HOST_DISPATCH_CPP, encoding="utf-8")
 
-        sim_ops = tmp / "sim_ops.cpp"
-        sim_ops.write_text(_host_wrappers(inkling_ops_cuda.OPS_SOURCE_FILE, inkling_ops_cuda.OPS_CUBIN_NAME))
-        sim_topk = tmp / "sim_topk.cpp"
-        sim_topk.write_text(_host_wrappers(inkling_ops_cuda.TOPK_SOURCE_FILE, inkling_ops_cuda.TOPK_CUBIN_NAME))
-        ops_obj = tmp / "inkling_ops.o"
-        topk_obj = tmp / "lm_topk_softcap.o"
         disp_obj = tmp / "dispatch.o"
         so_path = tmp / "libinkling_ops_host.so"
 
@@ -1194,20 +1248,19 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
             f"-I{inc}",
         ]
         # Compile each .cu as its own C++17 translation unit (catches any syntax/warning/ABI issues).
-        subprocess.run(
-            [*common_flags, "-x", "c++", "-c", str(sim_ops), "-o", str(ops_obj)],
-            check=True,
-        )
-        subprocess.run(
-            [*common_flags, "-x", "c++", "-c", str(sim_topk), "-o", str(topk_obj)],
-            check=True,
-        )
+        objects = []
+        for cubin, source in inkling_ops_cuda.CUBIN_SOURCES.items():
+            wrapper = tmp / f"{source.stem}_sim.cpp"
+            wrapper.write_text(_host_wrappers(source, cubin))
+            obj = wrapper.with_suffix(".o")
+            subprocess.run([*common_flags, "-c", str(wrapper), "-o", str(obj)], check=True)
+            objects.append(str(obj))
         subprocess.run(
             [*common_flags, "-c", str(dispatch_cpp), "-o", str(disp_obj)],
             check=True,
         )
         subprocess.run(
-            ["g++", "-shared", "-pthread", str(ops_obj), str(topk_obj), str(disp_obj), "-o", str(so_path)],
+            ["g++", "-shared", "-pthread", *objects, str(disp_obj), "-o", str(so_path)],
             check=True,
         )
         cls._lib = ctypes.CDLL(str(so_path))
@@ -1215,6 +1268,50 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls._tmp_ctx.cleanup()
+
+    def test_ik54_skinny_gemm_exact_parity(self) -> None:
+        io = HostParity(self._lib)
+        for name, case in inkling_ops_cuda.skinny_parity_cases():
+            with self.subTest(kernel=name, **case):
+                inkling_ops_cuda.check_skinny_gemm(io, name, sample_model=True, **case)
+
+    def test_ik54_invalid_shapes_leave_output_untouched(self) -> None:
+        io = HostParity(self._lib)
+        for name in inkling_ops_cuda.SKINNY_LAYOUTS:
+            with self.subTest(kernel=name):
+                inkling_ops_cuda.check_skinny_guards(io, name)
+
+    def test_ik54_batch_strides_above_u32(self) -> None:
+        io = HostParity(self._lib)
+        xs, ws, ys = (1 << 32) + 8, (1 << 32) + 16, (1 << 32) + 3
+        for name, (output_type, _, batched) in inkling_ops_cuda.SKINNY_LAYOUTS.items():
+            if not batched:
+                continue
+            dtype = np.dtype(np.uint16 if output_type == "bf16" else np.float32)
+            with (self.subTest(kernel=name),
+                  mmap.mmap(-1, 2 * (xs + 1)) as x_map,
+                  mmap.mmap(-1, 2 * (ws + 1)) as w_map,
+                  mmap.mmap(-1, dtype.itemsize * (ys + 1)) as y_map):
+                x = np.ndarray(xs + 1, np.uint16, buffer=x_map)
+                w = np.ndarray(ws + 1, np.uint16, buffer=w_map)
+                out = np.ndarray(ys + 1, dtype, buffer=y_map)
+                x[0], x[xs] = 0x3f80, 0x4000  # 1, 2
+                w[0], w[ws] = 0x4040, 0x4080  # 3, 4
+                out[3], out[ys] = 1000, 1000
+                io.launch(name, (1, 2, 1), x, w, out, 1, 1, 1, 2, xs, ws, ys)
+                expected = [0x4040, 0x4100] if output_type == "bf16" else [3.0, 8.0]
+                np.testing.assert_array_equal(out[[0, ys]], expected)
+                self.assertEqual(out[3], 1000)
+
+    def test_ik54_smalln_uses_pairwise_warp_fold(self) -> None:
+        io = HostParity(self._lib)
+        x = np.full(1024, 0x3f80, np.uint16)
+        w = np.zeros_like(x)
+        w[::256] = [0x4b80, 0x3f80, 0xcb80, 0x3f80]  # 2**24, 1, -2**24, 1
+        out = np.zeros(1, np.uint16)
+        io.launch("bf16_gemm_skinny_batched_smalln_bf16_cuda", (1, 1, 1),
+                  x, w, out, 1, 1, 1024, 1, 0, 0, 0)
+        self.assertEqual(out[0], 0x3f80)
 
     def test_wave5_kernel_parity(self) -> None:
         io = HostParity(self._lib)
@@ -1261,6 +1358,98 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
         for case in test_inkling_ops_cuda.FIR_IK47["cases"][1:]:
             with self.subTest(case=case):
                 fir(io, case)
+
+    def test_ik55_kernel_parity(self) -> None:
+        io = HostParity(self._lib)
+        for case in inkling_ops_cuda.IK55_CASES:
+            with self.subTest(**case):
+                inkling_ops_cuda.check_ik55_attention(io, **case)
+
+    def test_ik55_invalid_shapes_leave_output_untouched(self) -> None:
+        io = HostParity(self._lib)
+        for fused, name in enumerate(inkling_ops_cuda.IK55_LEGACY):
+            sentinel = np.full(8, 42, dtype=np.uint16 if fused else np.float32)
+            out = io.upload(sentinel)
+            inputs = (None,) * (4 if fused else 3)
+            for dims in ((0, 2304, 0, 1), (1, 0, 0, 1), (1, 2304, -1, 1),
+                         (1, 2304, 16, 1), (1, 2304, 0, 0), (1, 2304, 0, 5)):
+                with self.subTest(kernel=name, dims=dims):
+                    args = (*dims, 1, 1e-6) if fused else (*dims, 1)
+                    io.launch(name, (1, 1, 1), *inputs, out, *args)
+                    np.testing.assert_array_equal(io.download(out), sentinel)
+
+    def test_ik55_nonfinite_softmax_matches_v3(self) -> None:
+        io = HostParity(self._lib)
+        for h in (2304, 512):
+            partial = io.upload(np.ones(h, np.float32))
+            queries = np.zeros((3, h), np.float32)
+            queries[:, 0] = (np.inf, -np.inf, np.nan)
+            inputs = (None, partial, io.upload(queries))
+            for fused, (name, legacy) in enumerate(inkling_ops_cuda.IK55_LEGACY.items()):
+                with self.subTest(h=h, kernel=name):
+                    args = (*inputs, io.upload(np.full(3 * h, 0x3f80, np.uint16))) if fused else inputs
+                    dims = (1, h, 0, 3, 0, 1e-6) if fused else (1, h, 0, 3, 0)
+                    for kernel in (name, legacy):
+                        out = io.upload(np.zeros(3 * h, np.uint16 if fused else np.float32))
+                        io.launch(kernel, (1, 1, 1), *args, out, *dims)
+                        values = io.download(out)
+                        if fused:
+                            values = ref.bf16_to_float32(values)
+                        self.assertTrue(np.isnan(values).all(), kernel)
+
+    def test_ik55_finite_cancellation(self) -> None:
+        io = HostParity(self._lib)
+        for h, indices in ((2304, (0, 1, 2, 3)), (2304, (0, 1, 4, 5)),
+                           (833, (0, 576, 256, 832))):
+            ones = np.ones(h, np.float32)
+            partial = io.upload(ones)
+            gamma = io.upload(np.full(h, 0x3f80, np.uint16))
+            for positive in combinations(indices, 2):
+                queries = np.zeros(h, np.float32)
+                queries[list(indices)] = -2e38
+                queries[list(positive)] = 2e38
+                inputs = (None, partial, io.upload(queries))
+                for fused, (name, legacy) in enumerate(inkling_ops_cuda.IK55_LEGACY.items()):
+                    args = (*inputs, gamma) if fused else inputs
+                    dims = (1, h, 0, 1, 0, 1e-6) if fused else (1, h, 0, 1, 0)
+                    # v3's reduction order also overflows for some other sign permutations.
+                    kernels = (legacy, name) if positive == indices[:2] else (name,)
+                    for kernel in kernels:
+                        with self.subTest(h=h, indices=indices, positive=positive, kernel=kernel):
+                            sentinel = np.full(h, 0x7fc0 if fused else np.nan,
+                                               dtype=np.uint16 if fused else np.float32)
+                            out = io.upload(sentinel)
+                            io.launch(kernel, (1, 1, 1), *args, out, *dims)
+                            values = io.download(out)
+                            np.testing.assert_array_equal(
+                                ref.bf16_to_float32(values) if fused else values, ones)
+
+    def test_ik55_two_state_exact_cancellation(self) -> None:
+        io = HostParity(self._lib)
+        eps = 0.03125
+        for h, terms in ((2304, (2**30, -2**30 + 128, -128)),
+                         (3, (2**30, -128, -2**30 + 128))):
+            row = np.ones((1, h), np.float32)
+            queries = np.zeros((1, h), np.float32)
+            queries[0, :3] = terms
+            expected = ref._attention_residual([row], -row, queries, False)[0]
+            gamma = np.ones_like(row)
+            inputs = (row, -row, queries)
+            dims = (1, h, 1, 1, 0)
+            np.testing.assert_array_equal(expected, np.zeros_like(row))
+            for fused, kernels in enumerate(inkling_ops_cuda.IK55_LEGACY.items()):
+                target = ref.bf16_round(ref.rms_norm(expected, gamma, eps)) if fused else expected
+                for kernel in kernels:
+                    with self.subTest(h=h, kernel=kernel):
+                        if fused:
+                            out = np.full_like(row, 0x7fc0, dtype=np.uint16)
+                            io.launch(kernel, (1, 1, 1), *inputs, _f32_to_bf16_u16(gamma),
+                                      out, *dims, eps)
+                            values = ref.bf16_to_float32(out)
+                        else:
+                            values = np.full_like(row, np.nan)
+                            io.launch(kernel, (1, 1, 1), *inputs, values, *dims)
+                        np.testing.assert_array_equal(values, target)
 
     def test_ik30_weighted_reduction_rounds_each_fma_once(self) -> None:
         values = np.array([[[-1.0], [1.5], [-1.0], [0], [0], [0], [0], [0]]], np.float32)

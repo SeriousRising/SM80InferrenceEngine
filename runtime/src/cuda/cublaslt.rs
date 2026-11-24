@@ -1229,6 +1229,7 @@ pub(crate) mod mock {
     struct State {
         calls: Vec<Call>,
         failures: HashMap<Operation, Status>,
+        rejected_heuristic_shapes: HashSet<[u64; 3]>,
         no_algorithm: bool,
         version: usize,
         heuristic_results: Option<Vec<MockHeuristicResult>>,
@@ -1239,7 +1240,7 @@ pub(crate) mod mock {
         matmul_algorithms: Vec<[u64; 8]>,
         heuristics_during_capture: usize,
         next_handle: usize,
-        layouts: Vec<usize>,
+        layouts: Vec<(usize, u64, u64)>,
     }
 
     impl Default for State {
@@ -1247,6 +1248,7 @@ pub(crate) mod mock {
             Self {
                 calls: Vec::new(),
                 failures: HashMap::new(),
+                rejected_heuristic_shapes: HashSet::new(),
                 no_algorithm: false,
                 version: MOCK_VERSION,
                 heuristic_results: None,
@@ -1362,7 +1364,20 @@ pub(crate) mod mock {
 
     /// Layout handles in creation order, to identify which descriptor each matmul operand used.
     pub(crate) fn layouts() -> Vec<usize> {
-        STATE.with(|state| state.borrow().layouts.clone())
+        STATE.with(|state| {
+            state
+                .borrow()
+                .layouts
+                .iter()
+                .map(|&(id, _, _)| id)
+                .collect()
+        })
+    }
+
+    pub(crate) fn reject_heuristic_shapes(shapes: impl IntoIterator<Item = [u64; 3]>) {
+        STATE.with(|state| {
+            state.borrow_mut().rejected_heuristic_shapes = shapes.into_iter().collect()
+        });
     }
 
     pub(crate) fn fail_once(operation: Operation) {
@@ -1489,7 +1504,12 @@ pub(crate) mod mock {
         });
         if status == 0 {
             let layout = handle();
-            STATE.with(|state| state.borrow_mut().layouts.push(layout as usize));
+            STATE.with(|state| {
+                state
+                    .borrow_mut()
+                    .layouts
+                    .push((layout as usize, rows, cols))
+            });
             // SAFETY: mock receives the same valid output pointer as the real library.
             unsafe { *output = layout };
         }
@@ -1573,8 +1593,8 @@ pub(crate) mod mock {
     unsafe extern "C" fn heuristic(
         _: Handle,
         _: MatmulDesc,
-        _: MatrixLayout,
-        _: MatrixLayout,
+        a: MatrixLayout,
+        b: MatrixLayout,
         _: MatrixLayout,
         _: MatrixLayout,
         _: Preference,
@@ -1586,6 +1606,28 @@ pub(crate) mod mock {
             STATE.with(|state| state.borrow_mut().heuristics_during_capture += 1);
         }
         let status = record(Call::Heuristic { requested });
+        let rejected = STATE.with(|state| {
+            let state = state.borrow();
+            if state.rejected_heuristic_shapes.is_empty() {
+                return false;
+            }
+            let &(_, k, n) = state
+                .layouts
+                .iter()
+                .rev()
+                .find(|&&(id, _, _)| id == a as usize)
+                .unwrap();
+            let &(_, _, m) = state
+                .layouts
+                .iter()
+                .rev()
+                .find(|&&(id, _, _)| id == b as usize)
+                .unwrap();
+            state.rejected_heuristic_shapes.contains(&[m, n, k])
+        });
+        if rejected {
+            return 7;
+        }
         if status == 0 {
             let (none, custom) = STATE.with(|state| {
                 let state = state.borrow();

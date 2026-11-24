@@ -1317,6 +1317,48 @@ mod tests {
     use super::{arguments_from, mean, median, parse_ids, phase_summary, step_json};
 
     #[test]
+    fn inkling_wave13_flags_are_independent_and_default_off() {
+        let parse = |flags: &[&str]| {
+            let mut args = vec!["--kernels", "kernels_root", "--package", "inkling2.qep"];
+            args.extend(["--prompt-ids", "1,2", "--output", "out.json"]);
+            args.extend_from_slice(flags);
+            arguments_from(args.into_iter().map(str::to_owned))
+                .unwrap()
+                .unwrap()
+                .engine
+        };
+        let skinny = "--inkling-skinny-bf16-gemm";
+        let smallm = "--inkling-attnres-smallm";
+        for (flags, expected) in [
+            (&[][..], (false, false)),
+            (&[skinny][..], (true, false)),
+            (&[smallm][..], (false, true)),
+            (
+                &[skinny, smallm, "--inkling-attnres-vec4"][..],
+                (true, true),
+            ),
+        ] {
+            let engine = parse(flags);
+            assert_eq!(
+                (
+                    engine.inkling_skinny_bf16_gemm,
+                    engine.inkling_attnres_smallm
+                ),
+                expected,
+            );
+        }
+        for flag in [skinny, smallm] {
+            assert!(super::ENGINE_USAGE.lines().any(|line| {
+                line.trim_start().starts_with(flag) && line.contains("default off")
+            }));
+            assert!(matches!(
+                arguments_from([flag.to_owned()]),
+                Err(error) if error.contains("require an Inkling-2 package")
+            ));
+        }
+    }
+
+    #[test]
     fn inkling_wave12_flags_default_off_and_validate_prerequisites() {
         let parse = |flags: &[&str]| {
             let mut args = vec!["--kernels", "kernels_root", "--package", "inkling2.qep"];
