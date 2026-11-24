@@ -1065,6 +1065,7 @@ pub(crate) mod mock {
         functions: HashMap<usize, String>,
         function_registers: HashMap<String, c_int>,
         multiprocessor_count: Option<c_int>,
+        max_shared_memory_per_block_optin: Option<c_int>,
         launches: Vec<LaunchRecord>,
         launch_streams: Vec<(String, usize)>,
         device_copies: Vec<DeviceCopy>,
@@ -1173,6 +1174,10 @@ pub(crate) mod mock {
 
     pub(crate) fn set_multiprocessor_count(count: c_int) {
         STATE.with(|state| state.borrow_mut().multiprocessor_count = Some(count));
+    }
+
+    pub(crate) fn set_max_shared_memory_per_block_optin(bytes: Option<c_int>) {
+        STATE.with(|state| state.borrow_mut().max_shared_memory_per_block_optin = bytes);
     }
 
     pub(crate) fn clear_calls() {
@@ -1587,7 +1592,12 @@ pub(crate) mod mock {
                     DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT => {
                         STATE.with(|state| state.borrow().multiprocessor_count.unwrap_or(74))
                     }
-                    DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => 163_900,
+                    DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => STATE.with(|state| {
+                        state
+                            .borrow()
+                            .max_shared_memory_per_block_optin
+                            .unwrap_or(163_900)
+                    }),
                     _ => 0,
                 }
             };

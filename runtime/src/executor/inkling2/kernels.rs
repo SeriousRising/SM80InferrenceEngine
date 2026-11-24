@@ -437,14 +437,6 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             &ops_manifest,
         )?;
 
-        validate_wave12_manifests(
-            options,
-            dirs.marlin_moe_fast_config.as_deref(),
-            fast_manifest.as_ref(),
-            &moe_manifest,
-            &attn_manifest,
-        )?;
-
         let sms = ctx.multi_processor_count()?;
         let max_shared = ctx.max_shared_memory_per_block_optin()?;
         if sms <= 0 || max_shared <= 0 {
@@ -453,15 +445,25 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             ));
         }
 
+        let (moe_images, attn_images) = validate_wave12_manifests(
+            options,
+            dirs.marlin_moe_fast_config.as_deref(),
+            fast_manifest.as_ref(),
+            &dirs.inkling_moe_cuda,
+            &moe_manifest,
+            &dirs.inkling_attn_cuda,
+            &attn_manifest,
+            max_shared as u32,
+        )?;
+
         let mut specs = HashMap::new();
         let mut functions = HashMap::new();
 
         // 1. Load & verify `marlin_moe` (NVFP4).
-        let (nvfp4_specs, nvfp4_fns) = load_native_pack(
-            ctx,
+        let nvfp4_images = prepare_native_pack(
             &dirs.marlin_moe,
             "marlin_moe",
-            nvfp4_manifest,
+            &nvfp4_manifest,
             &NVFP4_GEMM_NAMES
                 .iter()
                 .chain(&NVFP4_REQUIRED_PREPROCESS)
@@ -469,6 +471,13 @@ impl<'ctx> Inkling2Kernels<'ctx> {
                 .collect::<Vec<_>>(),
             &NVFP4_OPTIONAL_ALIGN,
             validate_marlin_nvfp4_spec,
+            |spec| NVFP4_GEMM_NAMES.contains(&spec.name.as_str()),
+            max_shared as u32,
+        )?;
+        let (nvfp4_specs, nvfp4_fns) = load_native_pack(
+            ctx,
+            nvfp4_manifest,
+            nvfp4_images,
             |spec| NVFP4_GEMM_NAMES.contains(&spec.name.as_str()),
             max_shared as u32,
         )?;
@@ -493,19 +502,15 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         };
 
         // 3. Load & verify `inkling_moe_cuda` (MXFP8 + E=128 align + router + SwiGLU + reduce).
+        let moe_images = match moe_images {
+            Some(images) => images,
+            None => prepare_moe_images(&dirs.inkling_moe_cuda, &moe_manifest, max_shared as u32)?,
+        };
         let (moe_specs, moe_fns) = load_native_pack(
             ctx,
-            &dirs.inkling_moe_cuda,
-            "inkling_moe_cuda",
             moe_manifest,
-            &MXFP8_GEMM_NAMES
-                .iter()
-                .chain(&INKLING_MOE_REQUIRED)
-                .copied()
-                .collect::<Vec<_>>(),
-            &INKLING_MOE_OPTIONAL,
-            validate_inkling_moe_spec,
-            |spec| is_mxfp8_gemm(&spec.name),
+            moe_images,
+            needs_moe_optin_smem,
             max_shared as u32,
         )?;
         let mut mxfp8_gemms = Vec::new();
@@ -524,31 +529,34 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         merge_pack(&mut specs, &mut functions, moe_specs, moe_fns)?;
 
         // 4. Load & verify `inkling_attn_cuda`.
+        let attn_images = match attn_images {
+            Some(images) => images,
+            None => {
+                prepare_attn_images(&dirs.inkling_attn_cuda, &attn_manifest, max_shared as u32)?
+            }
+        };
         let (attn_specs, attn_fns) = load_native_pack(
             ctx,
-            &dirs.inkling_attn_cuda,
-            "inkling_attn_cuda",
             attn_manifest,
-            &INKLING_ATTN_REQUIRED,
-            &INKLING_ATTN_OPTIONAL,
-            validate_inkling_attn_spec,
-            |spec| spec.shared_memory_bytes > 48 * 1024,
+            attn_images,
+            needs_attn_optin_smem,
             max_shared as u32,
         )?;
         merge_pack(&mut specs, &mut functions, attn_specs, attn_fns)?;
 
         // 5. Load & verify `inkling_ops_cuda`.
-        let (ops_specs, ops_fns) = load_native_pack(
-            ctx,
+        let ops_images = prepare_native_pack(
             &dirs.inkling_ops_cuda,
             "inkling_ops_cuda",
-            ops_manifest,
+            &ops_manifest,
             &INKLING_OPS_REQUIRED,
             &INKLING_OPS_OPTIONAL,
             validate_inkling_ops_spec,
             |_| false,
             max_shared as u32,
         )?;
+        let (ops_specs, ops_fns) =
+            load_native_pack(ctx, ops_manifest, ops_images, |_| false, max_shared as u32)?;
         merge_pack(&mut specs, &mut functions, ops_specs, ops_fns)?;
 
         Ok(Self {
@@ -1144,13 +1152,17 @@ fn validate_wave11_manifests(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_wave12_manifests(
     options: &Inkling2ExecutorOptions,
     marlin_config: Option<&str>,
     fast: Option<&KernelManifest>,
+    moe_dir: &Path,
     moe: &KernelManifest,
+    attn_dir: &Path,
     attn: &KernelManifest,
-) -> Result<(), ExecutorError> {
+    max_shared: u32,
+) -> Result<(Option<VerifiedCubins>, Option<VerifiedCubins>), ExecutorError> {
     let validate_attn = |name, flag, require_stride| {
         let spec = required_spec(attn, name, flag, "inkling_attn_cuda")?;
         validate_inkling_attn_spec(spec)?;
@@ -1208,7 +1220,15 @@ fn validate_wave12_manifests(
             validate_inkling_moe_spec(required_spec(moe, name, flag, "inkling_moe_cuda")?)?;
         }
     }
-    Ok(())
+    // Keep the verified bytes for module loading, even if a pack's files change in between.
+    let moe_images = options
+        .fast_router_m64
+        .then(|| prepare_moe_images(moe_dir, moe, max_shared))
+        .transpose()?;
+    let attn_images = (options.swa_bm20_split_fast || options.global_bm20_fast)
+        .then(|| prepare_attn_images(attn_dir, attn, max_shared))
+        .transpose()?;
+    Ok((moe_images, attn_images))
 }
 
 fn required_spec<'a>(
@@ -1243,70 +1263,126 @@ fn require_entries(
     Ok(())
 }
 
+type VerifiedCubins = HashMap<String, (Vec<u8>, [u8; 32])>;
+
+fn needs_moe_optin_smem(spec: &KernelSpec) -> bool {
+    is_mxfp8_gemm(&spec.name)
+}
+
+fn needs_attn_optin_smem(spec: &KernelSpec) -> bool {
+    spec.shared_memory_bytes > 48 * 1024
+}
+
+fn prepare_moe_images(
+    directory: &Path,
+    manifest: &KernelManifest,
+    max_shared: u32,
+) -> Result<VerifiedCubins, ExecutorError> {
+    prepare_native_pack(
+        directory,
+        "inkling_moe_cuda",
+        manifest,
+        &MXFP8_GEMM_NAMES
+            .iter()
+            .chain(&INKLING_MOE_REQUIRED)
+            .copied()
+            .collect::<Vec<_>>(),
+        &INKLING_MOE_OPTIONAL,
+        validate_inkling_moe_spec,
+        needs_moe_optin_smem,
+        max_shared,
+    )
+}
+
+fn prepare_attn_images(
+    directory: &Path,
+    manifest: &KernelManifest,
+    max_shared: u32,
+) -> Result<VerifiedCubins, ExecutorError> {
+    prepare_native_pack(
+        directory,
+        "inkling_attn_cuda",
+        manifest,
+        &INKLING_ATTN_REQUIRED,
+        &INKLING_ATTN_OPTIONAL,
+        validate_inkling_attn_spec,
+        needs_attn_optin_smem,
+        max_shared,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
-fn load_native_pack<'ctx>(
-    ctx: &'ctx Context,
+fn prepare_native_pack(
     directory: &Path,
     pack_label: &str,
-    manifest: KernelManifest,
+    manifest: &KernelManifest,
     required: &[&str],
     optional: &[&str],
     validate_spec: fn(&KernelSpec) -> Result<(), ExecutorError>,
     needs_optin_smem: impl Fn(&KernelSpec) -> bool,
     max_shared: u32,
-) -> Result<(HashMap<String, KernelSpec>, HashMap<String, Function<'ctx>>), ExecutorError> {
-    let mut specs = HashMap::new();
-    for spec in manifest.kernels {
+) -> Result<VerifiedCubins, ExecutorError> {
+    for spec in &manifest.kernels {
         if !required.contains(&spec.name.as_str()) && !optional.contains(&spec.name.as_str()) {
             return Err(ExecutorError::Manifest(format!(
                 "{pack_label} kernel set has unexpected entry {}",
                 spec.name
             )));
         }
-        validate_spec(&spec)?;
-        if needs_optin_smem(&spec) && spec.shared_memory_bytes > max_shared {
+        validate_spec(spec)?;
+        if needs_optin_smem(spec) && spec.shared_memory_bytes > max_shared {
             return Err(ExecutorError::Manifest(format!(
                 "{}: {} B of dynamic shared memory exceeds the device limit of {} B",
                 spec.name, spec.shared_memory_bytes, max_shared
             )));
         }
-        specs.insert(spec.name.clone(), spec);
     }
     for &name in required {
-        if !specs.contains_key(name) {
+        if !manifest.kernels.iter().any(|spec| spec.name == name) {
             return Err(ExecutorError::Manifest(format!(
                 "{pack_label} kernel set is missing {name}"
             )));
         }
     }
 
-    // Verify SHA-256 of EVERY cubin BEFORE `ctx.load_module`.
-    let mut images: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut modules = HashMap::new();
-    let mut functions = HashMap::new();
-    for spec in specs.values() {
+    let mut images = VerifiedCubins::new();
+    for spec in &manifest.kernels {
         if !images.contains_key(&spec.cubin) {
             let cubin_path = directory.join(&spec.cubin);
             let image = std::fs::read(&cubin_path).map_err(|source| ExecutorError::Io {
-                path: cubin_path.clone(),
+                path: cubin_path,
                 source,
             })?;
-            images.insert(spec.cubin.clone(), image);
+            let digest = *sha256(&image).as_bytes();
+            images.insert(spec.cubin.clone(), (image, digest));
         }
-        let image = &images[&spec.cubin];
-        if sha256(image).as_bytes() != &spec.sha256 {
+        if images[&spec.cubin].1 != spec.sha256 {
             return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));
         }
     }
-    for spec in specs.values() {
+    Ok(images)
+}
+
+fn load_native_pack<'ctx>(
+    ctx: &'ctx Context,
+    manifest: KernelManifest,
+    images: VerifiedCubins,
+    needs_optin_smem: impl Fn(&KernelSpec) -> bool,
+    max_shared: u32,
+) -> Result<(HashMap<String, KernelSpec>, HashMap<String, Function<'ctx>>), ExecutorError> {
+    let mut specs = HashMap::new();
+    let mut modules = HashMap::new();
+    let mut functions = HashMap::new();
+    for spec in manifest.kernels {
         if !modules.contains_key(&spec.cubin) {
-            modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin])?);
+            modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
         }
         let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
-        if needs_optin_smem(spec) {
+        if needs_optin_smem(&spec) {
             function.set_max_dynamic_shared_memory(max_shared)?;
         }
         functions.insert(spec.name.clone(), function);
+        specs.insert(spec.name.clone(), spec);
     }
     Ok((specs, functions))
 }

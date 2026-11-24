@@ -9572,18 +9572,12 @@ fn wave12_rejects_missing_or_invalid_specs_and_prerequisites_before_cuda_load() 
     let bytes = build_synthetic_inkling2_package(&dir.0);
     let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
     let base = enable_wave12(wave12_options(&dir.0));
-    let reject = |dirs: &Inkling2KernelDirs, options, expected: &str| {
+    let load_rejected = |dirs: &Inkling2KernelDirs, options, case: &str| {
         mock::clear_calls();
-        let result = Inkling2Executor::load(&ctx, &pkg, dirs, options);
-        assert!(
-            matches!(
-                &result,
-                Err(ExecutorError::Manifest(msg) | ExecutorError::KernelArgumentMismatch(msg))
-                    if msg.contains(expected)
-            ),
-            "expected a manifest error containing {expected}, got {:?}",
-            result.err()
-        );
+        mock::fail_once_with(Operation::ModuleLoadData, 2);
+        let error = Inkling2Executor::load(&ctx, &pkg, dirs, options)
+            .err()
+            .unwrap_or_else(|| panic!("expected rejection for {case}"));
         let calls = mock::calls();
         for operation in [
             Operation::ModuleLoadData,
@@ -9592,12 +9586,23 @@ fn wave12_rejects_missing_or_invalid_specs_and_prerequisites_before_cuda_load() 
         ] {
             assert!(
                 !calls.contains(&operation),
-                "{operation:?} called before rejecting {expected}"
+                "{operation:?} called before rejecting {case}: {error:?}"
             );
         }
+        error
+    };
+    let reject = |dirs: &Inkling2KernelDirs, options, expected: &str| {
+        let error = load_rejected(dirs, options, expected);
+        assert!(
+            matches!(
+                &error,
+                ExecutorError::Manifest(msg) | ExecutorError::KernelArgumentMismatch(msg)
+                    if msg.contains(expected)
+            ),
+            "expected a manifest error containing {expected}, got {error:?}"
+        );
     };
 
-    mock::fail_once_with(Operation::ModuleLoadData, 2);
     for (options, expected) in [
         (
             Inkling2ExecutorOptions {
@@ -9751,6 +9756,22 @@ fn wave12_rejects_missing_or_invalid_specs_and_prerequisites_before_cuda_load() 
         ),
         (&attn, GLOBAL_BM20_FAST, "/shared_memory_bytes", 0.into()),
         (&attn, GLOBAL_BM20_FAST, "/constexprs/BM_Q", 5.into()),
+        (&attn, GLOBAL_BM20_FAST, "/sha256", "0".repeat(64).into()),
+        (&attn, SWA_BM20_SPLIT_FAST, "/sha256", "0".repeat(64).into()),
+        (
+            &moe,
+            FUSED_ROUTER_M16_M64_FAST,
+            "/sha256",
+            "0".repeat(64).into(),
+        ),
+        (&attn, GLOBAL_BM20_FAST, "/cubin", "missing.cubin".into()),
+        (&attn, GLOBAL_BM80, "/name", "unexpected_attn_cuda".into()),
+        (
+            &moe,
+            FUSED_ROUTER_M16,
+            "/name",
+            "unexpected_moe_cuda".into(),
+        ),
         (&moe, FUSED_ROUTER_M8_M64_FAST, "/num_warps", 32.into()),
         (
             &moe,
@@ -9781,7 +9802,26 @@ fn wave12_rejects_missing_or_invalid_specs_and_prerequisites_before_cuda_load() 
             .unwrap();
         *spec.pointer_mut(key).unwrap() = replacement;
         std::fs::write(path, manifest.to_string()).unwrap();
-        if matches!(
+        if key == "/sha256" {
+            let error = load_rejected(&dirs, base.clone(), name);
+            assert!(
+                matches!(&error, ExecutorError::KernelHashMismatch(kernel) if kernel == name),
+                "expected a hash mismatch for {name}, got {error:?}"
+            );
+        } else if key == "/cubin" {
+            let error = load_rejected(&dirs, base.clone(), name);
+            assert!(
+                matches!(
+                    &error,
+                    ExecutorError::Io { path, source }
+                        if path == &dirs.inkling_attn_cuda.join("missing.cubin")
+                            && source.kind() == std::io::ErrorKind::NotFound
+                ),
+                "expected a missing CUBIN for {name}, got {error:?}"
+            );
+        } else if key == "/name" {
+            reject(&dirs, base.clone(), "kernel set has unexpected entry");
+        } else if matches!(
             name,
             "inkling_qkv_prep_cuda" | "inkling_swa_attn_cuda" | "inkling_swa_prefill_bm20_cuda"
         ) {
@@ -9806,6 +9846,18 @@ fn wave12_rejects_missing_or_invalid_specs_and_prerequisites_before_cuda_load() 
         }
         std::fs::write(path, complete).unwrap();
     }
+
+    mock::set_max_shared_memory_per_block_optin(Some(54_511));
+    reject(
+        &dirs,
+        Inkling2ExecutorOptions {
+            fast_router_m64: false,
+            swa_bm20_split_fast: false,
+            ..base.clone()
+        },
+        "inkling_global_prefill_bm20_fast_cuda: 54512 B of dynamic shared memory exceeds the device limit of 54511 B",
+    );
+    mock::set_max_shared_memory_per_block_optin(None);
 
     assert!(matches!(
         Inkling2Executor::load(&ctx, &pkg, &dirs, base.clone()),
