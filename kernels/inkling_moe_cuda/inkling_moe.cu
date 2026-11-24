@@ -384,3 +384,162 @@ router_sigmoid_top8_align16_m64_e128_k8_cuda(
       expert_ids, total_tokens_post_pad, route_scale, logits_stride, tokens);
 }
 #endif
+
+namespace {
+
+template <int block_size>
+__device__ __forceinline__ void align_m64_fast(
+    const int32_t* shared_ids, int32_t* sorted_token_ids, int32_t* expert_ids,
+    int32_t* total_tokens_post_pad, int pairs, int max_num_tokens_padded,
+    int max_num_m_blocks) {
+  constexpr int threads = 256;
+  constexpr int experts = 128;
+  constexpr int warp_pairs = 64;
+  __shared__ uint16_t warp_counts[8][experts];
+  __shared__ int offsets[experts];
+  __shared__ int warp_sums[4];
+
+  const int tid = threadIdx.x;
+  const int warp = tid / 32;
+  const int lane = tid % 32;
+  const int active_warps = (pairs + warp_pairs - 1) / warp_pairs;
+  const int warp_base = warp * warp_pairs;
+  int ids[2];
+  int ranks[2];
+
+  // Regroup interleaved rows into contiguous pair ranges for stable scatter.
+  if (warp < active_warps) {
+#pragma unroll
+    for (int e = lane; e < experts; e += 32) warp_counts[warp][e] = 0;
+    __syncwarp();
+#pragma unroll
+    for (int step = 0; step < 2; ++step) {
+      const int pair = warp_base + step * 32 + lane;
+      const int expert = pair < pairs ? shared_ids[pair] : -1;
+      const unsigned peers = __match_any_sync(0xffffffffu, expert);
+      const int prior = step == 1 && expert >= 0 ? warp_counts[warp][expert] : 0;
+      ids[step] = expert;
+      ranks[step] = prior + __popc(peers & ((1u << lane) - 1));
+      if (step == 1) __syncwarp();
+      if (expert >= 0 && lane == __ffs(peers) - 1) {
+        warp_counts[warp][expert] = prior + __popc(peers);
+      }
+      if (step == 0) __syncwarp();
+    }
+  }
+  __syncthreads();
+
+  int padded = 0;
+  int inclusive = 0;
+  if (tid < experts) {
+    int count = 0;
+    for (int w = 0; w < active_warps; ++w) {
+      const int next = count + warp_counts[w][tid];
+      warp_counts[w][tid] = count;
+      count = next;
+    }
+    padded = (count + block_size - 1) / block_size * block_size;
+    inclusive = padded;
+#pragma unroll
+    for (int delta = 1; delta < 32; delta *= 2) {
+      const int previous = __shfl_up_sync(0xffffffffu, inclusive, delta);
+      if (lane >= delta) inclusive += previous;
+    }
+    if (lane == 31) warp_sums[warp] = inclusive;
+  }
+  __syncthreads();
+
+  const int total = warp_sums[0] + warp_sums[1] + warp_sums[2] + warp_sums[3];
+  const int total_m_blocks = total / block_size;
+  if (total > max_num_tokens_padded || total_m_blocks > max_num_m_blocks) __trap();
+
+  if (tid == 0) *total_tokens_post_pad = total;
+  for (unsigned b = total_m_blocks + tid; b < static_cast<unsigned>(max_num_m_blocks); b += threads) {
+    expert_ids[b] = -1;
+  }
+  if (tid < experts) {
+    int offset = inclusive - padded;
+    for (int w = 0; w < warp; ++w) offset += warp_sums[w];
+    offsets[tid] = offset;
+    for (int index = offset; index < offset + padded; index += block_size) {
+      expert_ids[index / block_size] = tid;
+    }
+  }
+
+  const int misalignment = (reinterpret_cast<uintptr_t>(sorted_token_ids) / sizeof(int32_t)) & 3u;
+  const int to_alignment = (4 - misalignment) & 3;
+  const int head = total < to_alignment ? total : to_alignment;
+  const int vectors = (total - head) / 4;
+  if (tid < head) sorted_token_ids[tid] = pairs;
+#pragma unroll 1
+  for (int i = tid; i < vectors; i += threads) {
+    reinterpret_cast<int4*>(sorted_token_ids + head)[i] = make_int4(pairs, pairs, pairs, pairs);
+  }
+  const int tail = head + vectors * 4 + tid;
+  if (tail < total) sorted_token_ids[tail] = pairs;
+  __syncthreads();
+
+  if (warp < active_warps) {
+#pragma unroll
+    for (int step = 0; step < 2; ++step) {
+      const int expert = ids[step];
+      if (expert >= 0) {
+        const int index = offsets[expert] + warp_counts[warp][expert] + ranks[step];
+        sorted_token_ids[index] = warp_base + step * 32 + lane;
+      }
+    }
+  }
+}
+
+template <int block_size>
+__device__ __forceinline__ void router_align_m64_fast(
+    const __nv_bfloat16* logits, const float* bias, int32_t* topk_ids,
+    float* topk_weights, int32_t* sorted_token_ids, int32_t* expert_ids,
+    int32_t* total_tokens_post_pad, float route_scale, int logits_stride,
+    int tokens, int max_num_tokens_padded, int max_num_m_blocks) {
+  constexpr int max_tokens = 64;
+  if (tokens < 0 || tokens > max_tokens || blockDim.x != 256 ||
+      max_num_tokens_padded < 0 || max_num_m_blocks < 0) __trap();
+  __shared__ int32_t shared_ids[max_tokens * 8];
+  __shared__ float shared_weights[max_tokens * 8];
+#pragma unroll 1
+  for (int token = threadIdx.x / 32; token < tokens; token += 8) {
+    router_sigmoid_top8_impl(logits, bias, shared_ids, shared_weights, route_scale,
+                             logits_stride, tokens, token);
+  }
+  __syncthreads();
+
+  const int pairs = tokens * 8;
+  align_m64_fast<block_size>(shared_ids, sorted_token_ids, expert_ids,
+      total_tokens_post_pad, pairs, max_num_tokens_padded, max_num_m_blocks);
+
+  // The aligner validates both capacities before any result is published.
+  for (int pair = threadIdx.x; pair < pairs; pair += 256) {
+    topk_ids[pair] = shared_ids[pair];
+    topk_weights[pair] = shared_weights[pair];
+  }
+}
+
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(256)
+router_sigmoid_top8_align8_m64_fast_e128_k8_cuda(
+    const __nv_bfloat16* logits, const float* bias, int32_t* topk_ids,
+    float* topk_weights, int32_t* sorted_token_ids, int32_t* expert_ids,
+    int32_t* total_tokens_post_pad, float route_scale, int logits_stride,
+    int tokens, int max_num_tokens_padded, int max_num_m_blocks) {
+  router_align_m64_fast<8>(logits, bias, topk_ids, topk_weights, sorted_token_ids,
+      expert_ids, total_tokens_post_pad, route_scale, logits_stride, tokens,
+      max_num_tokens_padded, max_num_m_blocks);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+router_sigmoid_top8_align16_m64_fast_e128_k8_cuda(
+    const __nv_bfloat16* logits, const float* bias, int32_t* topk_ids,
+    float* topk_weights, int32_t* sorted_token_ids, int32_t* expert_ids,
+    int32_t* total_tokens_post_pad, float route_scale, int logits_stride,
+    int tokens, int max_num_tokens_padded, int max_num_m_blocks) {
+  router_align_m64_fast<16>(logits, bias, topk_ids, topk_weights, sorted_token_ids,
+      expert_ids, total_tokens_post_pad, route_scale, logits_stride, tokens,
+      max_num_tokens_padded, max_num_m_blocks);
+}

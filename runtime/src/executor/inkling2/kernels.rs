@@ -14,7 +14,7 @@ use super::super::manifest::{KernelManifest, KernelSpec};
 use super::super::marlin::MarlinLaunch;
 use super::super::marlin_fast::{M64_KERNEL_NAMES, MarlinFastBackend, m64_ctas_per_sm};
 
-use super::Inkling2ExecutorOptions;
+use super::{Inkling2ExecutorOptions, fused_router_kernel};
 
 const NVFP4_GROUP_SIZE: u32 = 16;
 const NVFP4_STAGES: u32 = 4;
@@ -139,6 +139,10 @@ pub(super) const FUSED_ROUTER_M16: &str = "router_sigmoid_top8_align16_e128_k8_c
 pub(super) const FUSED_ROUTER_M64_MAX_TOKENS: usize = 64;
 pub(super) const FUSED_ROUTER_M8_M64: &str = "router_sigmoid_top8_align8_m64_e128_k8_cuda";
 pub(super) const FUSED_ROUTER_M16_M64: &str = "router_sigmoid_top8_align16_m64_e128_k8_cuda";
+pub(super) const FUSED_ROUTER_M8_M64_FAST: &str =
+    "router_sigmoid_top8_align8_m64_fast_e128_k8_cuda";
+pub(super) const FUSED_ROUTER_M16_M64_FAST: &str =
+    "router_sigmoid_top8_align16_m64_fast_e128_k8_cuda";
 pub(super) const FAST_MOE_ALIGN: [&str; 3] = [
     "marlin_moe_align8_fast_e128_k8",
     "marlin_moe_align16_fast_e128_k8",
@@ -147,7 +151,7 @@ pub(super) const FAST_MOE_ALIGN: [&str; 3] = [
 
 pub(super) const FAST_MOE_ALIGN64: &str = "marlin_moe_align64_fast_e128_k8";
 
-const INKLING_MOE_OPTIONAL: [&str; 27] = [
+const INKLING_MOE_OPTIONAL: [&str; 29] = [
     "marlin_moe_align16_e128_k8",
     "marlin_moe_align32_e128_k8",
     "marlin_mxfp8_m8_k64_n256_t128_s3",
@@ -167,6 +171,8 @@ const INKLING_MOE_OPTIONAL: [&str; 27] = [
     FUSED_ROUTER_M16,
     FUSED_ROUTER_M8_M64,
     FUSED_ROUTER_M16_M64,
+    FUSED_ROUTER_M8_M64_FAST,
+    FUSED_ROUTER_M16_M64_FAST,
     FAST_MOE_ALIGN[0],
     FAST_MOE_ALIGN[1],
     FAST_MOE_ALIGN[2],
@@ -223,25 +229,37 @@ pub(super) const SWA_BM20_TC: &str = "inkling_swa_prefill_bm20_tc_cuda";
 pub(super) const SWA_BM20_TC_SPLIT: &str = "inkling_swa_prefill_bm20_tc_split_cuda";
 pub(super) const FAST_ATTN_MERGE: &str = "inkling_global_attn_merge_fast_cuda";
 pub(super) const SWA_BM20_SPLIT: &str = "inkling_swa_prefill_bm20_split_cuda";
+pub(super) const SWA_BM20_SPLIT_FAST: &str = "inkling_swa_prefill_bm20_split_fast_cuda";
+pub(super) const GLOBAL_BM20_FAST: &str = "inkling_global_prefill_bm20_fast_cuda";
+const GLOBAL_BM20_FAST_SMEM_BYTES: u32 = 54_512;
 pub(super) const GLOBAL_BM20_WEIGHTED: &str = "inkling_global_prefill_bm20_weighted_cuda";
 pub(super) const GLOBAL_BM80: &str = "inkling_global_prefill_bm80_cuda";
 const GLOBAL_BM80_SMEM_BYTES: u32 = 92_800;
 
 pub(super) const PACKED_QKV_PREP: &str = "inkling_qkv_prep_packed_cuda";
 
-const INKLING_ATTN_OPTIONAL: [&str; 16] = [
+const BM20_PREFILL_KERNELS: [&str; 2] = [
+    "inkling_swa_prefill_bm20_cuda",
+    "inkling_global_prefill_bm20_cuda",
+];
+const SWA_BASE_STRIDE_KERNELS: [&str; 2] = ["inkling_qkv_prep_cuda", "inkling_swa_attn_cuda"];
+const SWA_SPLITK_STRIDE_KERNELS: [&str; 2] = [SWA_SPLIT, SWA_BM5_SPLIT];
+
+const INKLING_ATTN_OPTIONAL: [&str; 18] = [
     PACKED_QKV_PREP,
     "inkling_rel_logits_cuda",
     "inkling_swa_prefill_bm5_cuda",
     "inkling_global_prefill_bm5_cuda",
     "dspark_ctx_kv_rope_cache_cuda",
     "dspark_bidir_block_attn_cuda",
-    "inkling_swa_prefill_bm20_cuda",
-    "inkling_global_prefill_bm20_cuda",
+    BM20_PREFILL_KERNELS[0],
+    BM20_PREFILL_KERNELS[1],
     GLOBAL_BM20_WEIGHTED,
+    GLOBAL_BM20_FAST,
     SWA_SPLIT,
     SWA_BM5_SPLIT,
     SWA_BM20_SPLIT,
+    SWA_BM20_SPLIT_FAST,
     SWA_BM20_TC,
     SWA_BM20_TC_SPLIT,
     FAST_ATTN_MERGE,
@@ -394,10 +412,12 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         options: &Inkling2ExecutorOptions,
     ) -> Result<Self, ExecutorError> {
         let wave11 = options.moe_m64 || options.attnres_vec4 || options.moe_sconv_par8;
+        let wave12 =
+            options.swa_bm20_split_fast || options.global_bm20_fast || options.fast_router_m64;
         let read_manifest = |directory: &Path, pack| {
             KernelManifest::read_native(directory, pack).map_err(|error| match error {
                 ExecutorError::Manifest(_) => error,
-                _ if wave11 => ExecutorError::Manifest(format!("{pack}: {error}")),
+                _ if wave11 || wave12 => ExecutorError::Manifest(format!("{pack}: {error}")),
                 _ => error,
             })
         };
@@ -425,15 +445,25 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             ));
         }
 
+        let (moe_images, attn_images) = validate_wave12_manifests(
+            options,
+            dirs.marlin_moe_fast_config.as_deref(),
+            fast_manifest.as_ref(),
+            &dirs.inkling_moe_cuda,
+            &moe_manifest,
+            &dirs.inkling_attn_cuda,
+            &attn_manifest,
+            max_shared as u32,
+        )?;
+
         let mut specs = HashMap::new();
         let mut functions = HashMap::new();
 
         // 1. Load & verify `marlin_moe` (NVFP4).
-        let (nvfp4_specs, nvfp4_fns) = load_native_pack(
-            ctx,
+        let nvfp4_images = prepare_native_pack(
             &dirs.marlin_moe,
             "marlin_moe",
-            nvfp4_manifest,
+            &nvfp4_manifest,
             &NVFP4_GEMM_NAMES
                 .iter()
                 .chain(&NVFP4_REQUIRED_PREPROCESS)
@@ -441,6 +471,13 @@ impl<'ctx> Inkling2Kernels<'ctx> {
                 .collect::<Vec<_>>(),
             &NVFP4_OPTIONAL_ALIGN,
             validate_marlin_nvfp4_spec,
+            |spec| NVFP4_GEMM_NAMES.contains(&spec.name.as_str()),
+            max_shared as u32,
+        )?;
+        let (nvfp4_specs, nvfp4_fns) = load_native_pack(
+            ctx,
+            nvfp4_manifest,
+            nvfp4_images,
             |spec| NVFP4_GEMM_NAMES.contains(&spec.name.as_str()),
             max_shared as u32,
         )?;
@@ -465,19 +502,15 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         };
 
         // 3. Load & verify `inkling_moe_cuda` (MXFP8 + E=128 align + router + SwiGLU + reduce).
+        let moe_images = match moe_images {
+            Some(images) => images,
+            None => prepare_moe_images(&dirs.inkling_moe_cuda, &moe_manifest, max_shared as u32)?,
+        };
         let (moe_specs, moe_fns) = load_native_pack(
             ctx,
-            &dirs.inkling_moe_cuda,
-            "inkling_moe_cuda",
             moe_manifest,
-            &MXFP8_GEMM_NAMES
-                .iter()
-                .chain(&INKLING_MOE_REQUIRED)
-                .copied()
-                .collect::<Vec<_>>(),
-            &INKLING_MOE_OPTIONAL,
-            validate_inkling_moe_spec,
-            |spec| is_mxfp8_gemm(&spec.name),
+            moe_images,
+            needs_moe_optin_smem,
             max_shared as u32,
         )?;
         let mut mxfp8_gemms = Vec::new();
@@ -489,38 +522,40 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             let Some(spec) = moe_specs.get(name).cloned() else {
                 continue;
             };
-            validate_mxfp8_gemm_config(&spec, max_shared - 512)?;
             let registers = moe_fns[name].num_registers()?;
             mxfp8_gemms.push(MarlinGemmConfig { spec, registers });
         }
         merge_pack(&mut specs, &mut functions, moe_specs, moe_fns)?;
 
         // 4. Load & verify `inkling_attn_cuda`.
+        let attn_images = match attn_images {
+            Some(images) => images,
+            None => {
+                prepare_attn_images(&dirs.inkling_attn_cuda, &attn_manifest, max_shared as u32)?
+            }
+        };
         let (attn_specs, attn_fns) = load_native_pack(
             ctx,
-            &dirs.inkling_attn_cuda,
-            "inkling_attn_cuda",
             attn_manifest,
-            &INKLING_ATTN_REQUIRED,
-            &INKLING_ATTN_OPTIONAL,
-            validate_inkling_attn_spec,
-            |spec| spec.shared_memory_bytes > 48 * 1024,
+            attn_images,
+            needs_attn_optin_smem,
             max_shared as u32,
         )?;
         merge_pack(&mut specs, &mut functions, attn_specs, attn_fns)?;
 
         // 5. Load & verify `inkling_ops_cuda`.
-        let (ops_specs, ops_fns) = load_native_pack(
-            ctx,
+        let ops_images = prepare_native_pack(
             &dirs.inkling_ops_cuda,
             "inkling_ops_cuda",
-            ops_manifest,
+            &ops_manifest,
             &INKLING_OPS_REQUIRED,
             &INKLING_OPS_OPTIONAL,
             validate_inkling_ops_spec,
             |_| false,
             max_shared as u32,
         )?;
+        let (ops_specs, ops_fns) =
+            load_native_pack(ctx, ops_manifest, ops_images, |_| false, max_shared as u32)?;
         merge_pack(&mut specs, &mut functions, ops_specs, ops_fns)?;
 
         Ok(Self {
@@ -590,19 +625,16 @@ impl<'ctx> Inkling2Kernels<'ctx> {
     }
 
     pub(crate) fn has_prefill_bm20_attn(&self) -> bool {
-        self.has_function("inkling_swa_prefill_bm20_cuda")
-            && self.has_function("inkling_global_prefill_bm20_cuda")
+        BM20_PREFILL_KERNELS
+            .into_iter()
+            .all(|name| self.has_function(name))
     }
 
     pub(crate) fn has_swa_splitk_attn(&self) -> bool {
-        [
-            "inkling_qkv_prep_cuda",
-            "inkling_swa_attn_cuda",
-            SWA_SPLIT,
-            SWA_BM5_SPLIT,
-        ]
-        .into_iter()
-        .all(|name| self.supports_swa_slot_stride(name))
+        SWA_BASE_STRIDE_KERNELS
+            .into_iter()
+            .chain(SWA_SPLITK_STRIDE_KERNELS)
+            .all(|name| self.supports_swa_slot_stride(name))
     }
 
     pub(crate) fn has_moe_fused_swiglu(&self, marlin_m16: bool) -> bool {
@@ -1119,6 +1151,100 @@ fn validate_wave11_manifests(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn validate_wave12_manifests(
+    options: &Inkling2ExecutorOptions,
+    marlin_config: Option<&str>,
+    fast: Option<&KernelManifest>,
+    moe_dir: &Path,
+    moe: &KernelManifest,
+    attn_dir: &Path,
+    attn: &KernelManifest,
+    max_shared: u32,
+) -> Result<(Option<VerifiedCubins>, Option<VerifiedCubins>), ExecutorError> {
+    let validate_attn = |name, flag, require_stride| {
+        let spec = required_spec(attn, name, flag, "inkling_attn_cuda")?;
+        validate_inkling_attn_spec(spec)?;
+        if require_stride && spec.constexprs.get("SWA_RING_USES_SLOT_STRIDE") != Some(&1) {
+            return Err(ExecutorError::Manifest(format!(
+                "{flag} requires SWA ring stride support in {name}; rebuild inkling_attn_cuda"
+            )));
+        }
+        Ok(())
+    };
+    if options.swa_bm20_split_fast {
+        let flag = "--inkling-swa-bm20-split-fast";
+        for name in SWA_SPLITK_STRIDE_KERNELS
+            .into_iter()
+            .chain([SWA_BM20_SPLIT, SWA_BM20_SPLIT_FAST])
+        {
+            validate_attn(name, flag, true)?;
+        }
+    }
+    if options.global_bm20_fast {
+        let flag = "--inkling-global-bm20-fast";
+        for name in [GLOBAL_BM20_WEIGHTED, GLOBAL_BM20_FAST] {
+            validate_attn(name, flag, false)?;
+        }
+    }
+    if options.swa_bm20_split_fast || options.global_bm20_fast {
+        let flag = "--inkling-prefill-bm20";
+        for name in SWA_BASE_STRIDE_KERNELS {
+            validate_attn(name, flag, true)?;
+        }
+        for name in BM20_PREFILL_KERNELS {
+            validate_attn(name, flag, name == "inkling_swa_prefill_bm20_cuda")?;
+        }
+    }
+    if options.fast_router_m64 {
+        let flag = "--inkling-fast-router-m64";
+        let forced_block = fast
+            .zip(marlin_config.filter(|&name| name != "auto"))
+            .and_then(|(manifest, name)| manifest.kernels.iter().find(|spec| spec.name == name))
+            .and_then(|spec| spec.constexprs.get("MOE_BLOCK_SIZE"))
+            .copied();
+        if let Some(block) = forced_block.filter(|&block| block >= 32) {
+            return Err(ExecutorError::Manifest(format!(
+                "{flag} conflicts with --marlin-moe-fast-config forcing MOE_BLOCK_SIZE={block}"
+            )));
+        }
+        for name in FAST_MOE_ALIGN.into_iter().chain([
+            FUSED_ROUTER_M8_M64,
+            FUSED_ROUTER_M16_M64,
+            FUSED_ROUTER_M8_M64_FAST,
+            FUSED_ROUTER_M16_M64_FAST,
+            "router_sigmoid_top8_bf16_cuda",
+            fused_router_kernel(forced_block.unwrap_or(8)),
+        ]) {
+            validate_inkling_moe_spec(required_spec(moe, name, flag, "inkling_moe_cuda")?)?;
+        }
+    }
+    // Keep the verified bytes for module loading, even if a pack's files change in between.
+    let moe_images = options
+        .fast_router_m64
+        .then(|| prepare_moe_images(moe_dir, moe, max_shared))
+        .transpose()?;
+    let attn_images = (options.swa_bm20_split_fast || options.global_bm20_fast)
+        .then(|| prepare_attn_images(attn_dir, attn, max_shared))
+        .transpose()?;
+    Ok((moe_images, attn_images))
+}
+
+fn required_spec<'a>(
+    manifest: &'a KernelManifest,
+    name: &str,
+    requirement: &str,
+    pack: &str,
+) -> Result<&'a KernelSpec, ExecutorError> {
+    manifest
+        .kernels
+        .iter()
+        .find(|spec| spec.name == name)
+        .ok_or_else(|| {
+            ExecutorError::Manifest(format!("{requirement} requires {name}; rebuild {pack}"))
+        })
+}
+
 fn require_entries(
     manifest: &KernelManifest,
     names: &[&str],
@@ -1136,70 +1262,133 @@ fn require_entries(
     Ok(())
 }
 
+type VerifiedCubins = HashMap<String, (Vec<u8>, [u8; 32])>;
+
+fn needs_moe_optin_smem(spec: &KernelSpec) -> bool {
+    is_mxfp8_gemm(&spec.name)
+}
+
+fn needs_attn_optin_smem(spec: &KernelSpec) -> bool {
+    spec.shared_memory_bytes > 48 * 1024
+}
+
+fn prepare_moe_images(
+    directory: &Path,
+    manifest: &KernelManifest,
+    max_shared: u32,
+) -> Result<VerifiedCubins, ExecutorError> {
+    let images = prepare_native_pack(
+        directory,
+        "inkling_moe_cuda",
+        manifest,
+        &MXFP8_GEMM_NAMES
+            .iter()
+            .chain(&INKLING_MOE_REQUIRED)
+            .copied()
+            .collect::<Vec<_>>(),
+        &INKLING_MOE_OPTIONAL,
+        validate_inkling_moe_spec,
+        needs_moe_optin_smem,
+        max_shared,
+    )?;
+    let max_mxfp8_shared = i32::try_from(max_shared).unwrap_or(i32::MAX) - 512;
+    for spec in &manifest.kernels {
+        if is_mxfp8_gemm(&spec.name) {
+            validate_mxfp8_gemm_config(spec, max_mxfp8_shared)?;
+        }
+    }
+    Ok(images)
+}
+
+fn prepare_attn_images(
+    directory: &Path,
+    manifest: &KernelManifest,
+    max_shared: u32,
+) -> Result<VerifiedCubins, ExecutorError> {
+    prepare_native_pack(
+        directory,
+        "inkling_attn_cuda",
+        manifest,
+        &INKLING_ATTN_REQUIRED,
+        &INKLING_ATTN_OPTIONAL,
+        validate_inkling_attn_spec,
+        needs_attn_optin_smem,
+        max_shared,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
-fn load_native_pack<'ctx>(
-    ctx: &'ctx Context,
+fn prepare_native_pack(
     directory: &Path,
     pack_label: &str,
-    manifest: KernelManifest,
+    manifest: &KernelManifest,
     required: &[&str],
     optional: &[&str],
     validate_spec: fn(&KernelSpec) -> Result<(), ExecutorError>,
     needs_optin_smem: impl Fn(&KernelSpec) -> bool,
     max_shared: u32,
-) -> Result<(HashMap<String, KernelSpec>, HashMap<String, Function<'ctx>>), ExecutorError> {
-    let mut specs = HashMap::new();
-    for spec in manifest.kernels {
+) -> Result<VerifiedCubins, ExecutorError> {
+    for spec in &manifest.kernels {
         if !required.contains(&spec.name.as_str()) && !optional.contains(&spec.name.as_str()) {
             return Err(ExecutorError::Manifest(format!(
                 "{pack_label} kernel set has unexpected entry {}",
                 spec.name
             )));
         }
-        validate_spec(&spec)?;
-        if needs_optin_smem(&spec) && spec.shared_memory_bytes > max_shared {
+        validate_spec(spec)?;
+        if needs_optin_smem(spec) && spec.shared_memory_bytes > max_shared {
             return Err(ExecutorError::Manifest(format!(
                 "{}: {} B of dynamic shared memory exceeds the device limit of {} B",
                 spec.name, spec.shared_memory_bytes, max_shared
             )));
         }
-        specs.insert(spec.name.clone(), spec);
     }
     for &name in required {
-        if !specs.contains_key(name) {
+        if !manifest.kernels.iter().any(|spec| spec.name == name) {
             return Err(ExecutorError::Manifest(format!(
                 "{pack_label} kernel set is missing {name}"
             )));
         }
     }
 
-    // Verify SHA-256 of EVERY cubin BEFORE `ctx.load_module`.
-    let mut images: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut modules = HashMap::new();
-    let mut functions = HashMap::new();
-    for spec in specs.values() {
+    let mut images = VerifiedCubins::new();
+    for spec in &manifest.kernels {
         if !images.contains_key(&spec.cubin) {
             let cubin_path = directory.join(&spec.cubin);
             let image = std::fs::read(&cubin_path).map_err(|source| ExecutorError::Io {
-                path: cubin_path.clone(),
+                path: cubin_path,
                 source,
             })?;
-            images.insert(spec.cubin.clone(), image);
+            let digest = *sha256(&image).as_bytes();
+            images.insert(spec.cubin.clone(), (image, digest));
         }
-        let image = &images[&spec.cubin];
-        if sha256(image).as_bytes() != &spec.sha256 {
+        if images[&spec.cubin].1 != spec.sha256 {
             return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));
         }
     }
-    for spec in specs.values() {
+    Ok(images)
+}
+
+fn load_native_pack<'ctx>(
+    ctx: &'ctx Context,
+    manifest: KernelManifest,
+    images: VerifiedCubins,
+    needs_optin_smem: impl Fn(&KernelSpec) -> bool,
+    max_shared: u32,
+) -> Result<(HashMap<String, KernelSpec>, HashMap<String, Function<'ctx>>), ExecutorError> {
+    let mut specs = HashMap::new();
+    let mut modules = HashMap::new();
+    let mut functions = HashMap::new();
+    for spec in manifest.kernels {
         if !modules.contains_key(&spec.cubin) {
-            modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin])?);
+            modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
         }
         let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
-        if needs_optin_smem(spec) {
+        if needs_optin_smem(&spec) {
             function.set_max_dynamic_shared_memory(max_shared)?;
         }
         functions.insert(spec.name.clone(), function);
+        specs.insert(spec.name.clone(), spec);
     }
     Ok((specs, functions))
 }
@@ -1520,20 +1709,35 @@ fn validate_inkling_moe_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     ("tokens", "i32"),
                 ]
             }
-            FUSED_ROUTER_M8 | FUSED_ROUTER_M16 | FUSED_ROUTER_M8_M64 | FUSED_ROUTER_M16_M64 => {
-                let block = if matches!(spec.name.as_str(), FUSED_ROUTER_M16 | FUSED_ROUTER_M16_M64)
-                {
+            FUSED_ROUTER_M8
+            | FUSED_ROUTER_M16
+            | FUSED_ROUTER_M8_M64
+            | FUSED_ROUTER_M16_M64
+            | FUSED_ROUTER_M8_M64_FAST
+            | FUSED_ROUTER_M16_M64_FAST => {
+                let name = spec.name.as_str();
+                let block = if matches!(
+                    name,
+                    FUSED_ROUTER_M16 | FUSED_ROUTER_M16_M64 | FUSED_ROUTER_M16_M64_FAST
+                ) {
                     16
                 } else {
                     8
                 };
-                let (warps, capacity) = if matches!(
-                    spec.name.as_str(),
-                    FUSED_ROUTER_M8_M64 | FUSED_ROUTER_M16_M64
-                ) {
-                    (32, FUSED_ROUTER_M64_MAX_TOKENS as u32)
-                } else {
-                    (8, FUSED_ROUTER_CAPACITY)
+                let (warps, capacity) = match name {
+                    FUSED_ROUTER_M8_M64 | FUSED_ROUTER_M16_M64 => {
+                        (32, FUSED_ROUTER_M64_MAX_TOKENS as u32)
+                    }
+                    FUSED_ROUTER_M8_M64_FAST | FUSED_ROUTER_M16_M64_FAST => {
+                        if spec.constexprs.len() != 4 || spec.grid != Grid::parse("(1, 1, 1)")? {
+                            return Err(ExecutorError::Manifest(format!(
+                                "{} geometry mismatch",
+                                spec.name
+                            )));
+                        }
+                        (8, FUSED_ROUTER_M64_MAX_TOKENS as u32)
+                    }
+                    _ => (8, FUSED_ROUTER_CAPACITY),
                 };
                 if spec.num_warps != warps
                     || spec.shared_memory_bytes != 0
@@ -1612,11 +1816,41 @@ fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 spec.name,
             )));
         }
-    } else if spec.num_warps != 4 || spec.shared_memory_bytes != 0 {
-        return Err(ExecutorError::Manifest(format!(
-            "{}: expected num_warps=4 and 0 dynamic shared memory",
-            spec.name
-        )));
+    } else {
+        let shared = if spec.name == GLOBAL_BM20_FAST {
+            GLOBAL_BM20_FAST_SMEM_BYTES
+        } else {
+            0
+        };
+        if spec.num_warps != 4 || spec.shared_memory_bytes != shared {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: expected num_warps=4 and {shared} B of dynamic shared memory",
+                spec.name
+            )));
+        }
+    }
+    if matches!(spec.name.as_str(), GLOBAL_BM20_FAST | SWA_BM20_SPLIT_FAST) {
+        // The Global entry hardwires weighted Split-K and reverse group order in CUDA.
+        let mut constexprs = BTreeMap::from([
+            ("HEADS".to_owned(), 24),
+            ("KV_HEADS".to_owned(), 8),
+            ("GQA".to_owned(), 3),
+            ("D".to_owned(), 128),
+            ("D_REL".to_owned(), 16),
+            ("REL_EXTENT".to_owned(), 1024),
+            ("BN".to_owned(), 32),
+            ("BM_Q".to_owned(), 20),
+        ]);
+        if spec.name == SWA_BM20_SPLIT_FAST {
+            constexprs.insert("SLIDING_WINDOW".to_owned(), 1024);
+            constexprs.insert("SWA_RING_USES_SLOT_STRIDE".to_owned(), 1);
+        }
+        if spec.constexprs != constexprs || spec.grid != Grid::parse("(M, N, 8)")? {
+            return Err(ExecutorError::Manifest(format!(
+                "{} geometry mismatch",
+                spec.name
+            )));
+        }
     }
     let expected: &[(&str, &str)] = match spec.name.as_str() {
         "inkling_qkv_prep_cuda" => &[
@@ -1753,6 +1987,7 @@ fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         "inkling_global_prefill_bm5_cuda"
         | "inkling_global_prefill_bm20_cuda"
         | GLOBAL_BM20_WEIGHTED
+        | GLOBAL_BM20_FAST
         | GLOBAL_BM80 => &[
             ("q_ptr", "*bf16"),
             ("r_ptr", "*bf16"),
@@ -1772,7 +2007,7 @@ fn validate_inkling_attn_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ("num_splits", "i32"),
             ("scale", "fp32"),
         ],
-        SWA_BM5_SPLIT | SWA_BM20_SPLIT | SWA_BM20_TC_SPLIT => &[
+        SWA_BM5_SPLIT | SWA_BM20_SPLIT | SWA_BM20_SPLIT_FAST | SWA_BM20_TC_SPLIT => &[
             ("q_ptr", "*bf16"),
             ("r_ptr", "*bf16"),
             ("rel_proj_ptr", "*bf16"),

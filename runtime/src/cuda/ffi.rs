@@ -1064,6 +1064,8 @@ pub(crate) mod mock {
         host_allocations: Vec<Box<[u8]>>,
         functions: HashMap<usize, String>,
         function_registers: HashMap<String, c_int>,
+        multiprocessor_count: Option<c_int>,
+        max_shared_memory_per_block_optin: Option<c_int>,
         launches: Vec<LaunchRecord>,
         launch_streams: Vec<(String, usize)>,
         device_copies: Vec<DeviceCopy>,
@@ -1168,6 +1170,14 @@ pub(crate) mod mock {
                 .function_registers
                 .insert(name.to_owned(), registers)
         });
+    }
+
+    pub(crate) fn set_multiprocessor_count(count: c_int) {
+        STATE.with(|state| state.borrow_mut().multiprocessor_count = Some(count));
+    }
+
+    pub(crate) fn set_max_shared_memory_per_block_optin(bytes: Option<c_int>) {
+        STATE.with(|state| state.borrow_mut().max_shared_memory_per_block_optin = bytes);
     }
 
     pub(crate) fn clear_calls() {
@@ -1579,8 +1589,15 @@ pub(crate) mod mock {
             unsafe {
                 *value = match attribute {
                     DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR => 8,
-                    DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT => 74,
-                    DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => 163_900,
+                    DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT => {
+                        STATE.with(|state| state.borrow().multiprocessor_count.unwrap_or(74))
+                    }
+                    DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => STATE.with(|state| {
+                        state
+                            .borrow()
+                            .max_shared_memory_per_block_optin
+                            .unwrap_or(163_900)
+                    }),
                     _ => 0,
                 }
             };
@@ -2142,7 +2159,11 @@ pub(crate) mod mock {
                     "router_sigmoid_top8_align8_e128_k8_cuda"
                     | "router_sigmoid_top8_align16_e128_k8_cuda"
                     | "router_sigmoid_top8_align8_m64_e128_k8_cuda"
-                    | "router_sigmoid_top8_align16_m64_e128_k8_cuda" => (12, &[7, 8, 9, 10, 11]),
+                    | "router_sigmoid_top8_align16_m64_e128_k8_cuda"
+                    | "router_sigmoid_top8_align8_m64_fast_e128_k8_cuda"
+                    | "router_sigmoid_top8_align16_m64_fast_e128_k8_cuda" => {
+                        (12, &[7, 8, 9, 10, 11])
+                    }
                     "inkling_qkv_prep_cuda" => (21, &[12, 13, 14, 15, 16, 17, 18, 19, 20]),
                     "inkling_qkv_prep_packed_cuda" => {
                         (23, &[13, 14, 15, 16, 17, 18, 19, 20, 21, 22])
@@ -2152,10 +2173,12 @@ pub(crate) mod mock {
                     "inkling_global_attn_split_cuda" => (15, &[11, 12, 13, 14]),
                     "inkling_swa_prefill_bm5_split_cuda"
                     | "inkling_swa_prefill_bm20_split_cuda"
+                    | "inkling_swa_prefill_bm20_split_fast_cuda"
                     | "inkling_swa_prefill_bm20_tc_split_cuda" => (18, &[13, 14, 15, 16, 17]),
                     "inkling_global_prefill_bm80_cuda"
                     | "inkling_global_prefill_bm20_cuda"
-                    | "inkling_global_prefill_bm20_weighted_cuda" => (17, &[13, 14, 15, 16]),
+                    | "inkling_global_prefill_bm20_weighted_cuda"
+                    | "inkling_global_prefill_bm20_fast_cuda" => (17, &[13, 14, 15, 16]),
                     "static_kv_sconv4_cuda" => (16, &[12, 13, 14, 15]),
                     "static_kv_sconv4_par_cuda" => (12, &[10, 11]),
                     "sconv4_advance_state_dual_cuda" => (8, &[6, 7]),
