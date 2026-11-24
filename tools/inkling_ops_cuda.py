@@ -1,8 +1,9 @@
-"""Build the raw-CUDA SM80 Inkling-2-Mini & DSpark ops and softcapped top-k kernels (Unit I6)."""
+"""Build the raw-CUDA SM80 Inkling-2-Mini & DSpark pack and optionally check skinny GEMM parity."""
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 import hashlib
 import json
 import os
@@ -20,6 +21,15 @@ OPS_CUBIN_NAME = "inkling_ops.cubin"
 
 TOPK_SOURCE_FILE = SOURCE_DIR / "lm_topk_softcap.cu"
 TOPK_CUBIN_NAME = "lm_topk_softcap.cubin"
+
+SKINNY_SOURCE_FILE = SOURCE_DIR / "bf16_gemm_skinny.cu"
+SKINNY_CUBIN_NAME = "bf16_gemm_skinny.cubin"
+
+CUBIN_SOURCES = {
+    OPS_CUBIN_NAME: OPS_SOURCE_FILE,
+    TOPK_CUBIN_NAME: TOPK_SOURCE_FILE,
+    SKINNY_CUBIN_NAME: SKINNY_SOURCE_FILE,
+}
 
 # Inkling-2-Mini & DSpark fixed dimensions
 HIDDEN_SIZE = 2304
@@ -876,6 +886,32 @@ KERNEL_CONFIGS.extend([
     ),
 ])
 
+# Output type, output columns per CTA, batched ABI.
+SKINNY_LAYOUTS = {
+    "bf16_gemm_skinny_bf16_cuda": ("bf16", 4, False),
+    "bf16_gemm_skinny_f32_cuda": ("fp32", 4, False),
+    "bf16_gemm_skinny_batched_smalln_bf16_cuda": ("bf16", 1, True),
+    "bf16_gemm_skinny_batched_k64_f32_cuda": ("fp32", 16, True),
+}
+for _name, (_output, _columns, _batched) in SKINNY_LAYOUTS.items():
+    _args = [
+        ("x_ptr", "*bf16"), ("w_ptr", "*bf16"), ("out_ptr", f"*{_output}"),
+        ("M", "i32"), ("N", "i32"), ("K", "i32"),
+    ]
+    if _batched:
+        _args += [("batch_count", "i32"), ("x_stride", "i64"),
+                  ("w_stride", "i64"), ("out_stride", "i64")]
+    _grid_x = "N" if _columns == 1 else f"cdiv(N, {_columns})"
+    _grid_y = "batch_count" if _batched else "1"
+    KERNEL_CONFIGS.append((_name, SKINNY_CUBIN_NAME, _args, 4, 0, f"({_grid_x}, {_grid_y}, 1)", {}))
+
+IK54_RESOURCE_LIMITS = {
+    "bf16_gemm_skinny_bf16_cuda": (80, 0),
+    "bf16_gemm_skinny_f32_cuda": (80, 0),
+    "bf16_gemm_skinny_batched_smalln_bf16_cuda": (80, 128),
+    "bf16_gemm_skinny_batched_k64_f32_cuda": (64, 0),
+}
+
 IK47_RESOURCE_LIMITS = {
     "attn_residual_fast_vec4_cuda": (48, 2048),
     "attn_residual_rmsnorm_vec4_cuda": (64, 2048),
@@ -984,8 +1020,9 @@ def verify_ptxas_stats(
             )
         if name in NORM_VEC4_LEGACY and info["registers"] > 48:
             raise RuntimeError(f"{name}: register count exceeds 48")
-        if name in IK47_RESOURCE_LIMITS:
-            max_regs, max_smem = IK47_RESOURCE_LIMITS[name]
+        limits = IK47_RESOURCE_LIMITS.get(name) or IK54_RESOURCE_LIMITS.get(name)
+        if limits is not None:
+            max_regs, max_smem = limits
             if info["registers"] > max_regs or smem > max_smem:
                 raise RuntimeError(f"{name}: exceeds {max_regs} registers or {max_smem} B static shared memory")
         if name in (
@@ -1064,20 +1101,16 @@ def build_inkling_ops_cuda(
             "nvcc is required for inkling_ops_cuda (serving image: /usr/local/cuda/bin/nvcc)"
         )
     out.mkdir(parents=True, exist_ok=True)
-    ops_cubin = out / OPS_CUBIN_NAME
-    topk_cubin = out / TOPK_CUBIN_NAME
-
-    _, ops_stats = compile_cubin(nvcc, OPS_SOURCE_FILE, ops_cubin)
-    _, topk_stats = compile_cubin(nvcc, TOPK_SOURCE_FILE, topk_cubin)
-
-    ptxas_stats = {**ops_stats, **topk_stats}
+    ptxas_stats = {}
+    digests = {}
+    for name, source in CUBIN_SOURCES.items():
+        cubin = out / name
+        _, stats = compile_cubin(nvcc, source, cubin)
+        ptxas_stats.update(stats)
+        digests[name] = hashlib.sha256(cubin.read_bytes()).hexdigest()
     if check_spills:
         verify_ptxas_stats(ptxas_stats, require_all_kernels=True)
 
-    digests = {
-        OPS_CUBIN_NAME: hashlib.sha256(ops_cubin.read_bytes()).hexdigest(),
-        TOPK_CUBIN_NAME: hashlib.sha256(topk_cubin.read_bytes()).hexdigest(),
-    }
     manifest = manifest_for_digests(digests, ptxas_stats or None)
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
@@ -1087,9 +1120,134 @@ def build_inkling_ops_cuda(
     return manifest
 
 
+def skinny_parity_cases() -> Iterator[tuple[str, dict[str, int | bool]]]:
+    model_shapes = {
+        "bf16_gemm_skinny_bf16_cuda": ((6552, 2304), (2304, 3072), (2048, 2304), (1056, 2304)),
+        "bf16_gemm_skinny_f32_cuda": ((201024, 2304),),
+        "bf16_gemm_skinny_batched_smalln_bf16_cuda": ((64, 4608),),
+        "bf16_gemm_skinny_batched_k64_f32_cuda": ((4608, 64),),
+    }
+    for name, (_, columns, batched) in SKINNY_LAYOUTS.items():
+        for n, k in model_shapes[name]:
+            for batch in ((1, 3) if batched else (1,)):
+                yield name, {"m": 4, "n": n, "k": k, "batch": batch, "model_shape": True}
+        for m in range(1, 9):
+            yield name, {"m": m, "n": columns + 1, "k": 64, "batch": 3 if batched else 1}
+        for k, x_offset, w_offset, stride_pad in (
+            (7, 0, 0, 8), (65, 0, 0, 8), (64, 1, 0, 8), (64, 0, 1, 8),
+            (64, 0, 0, 1), (72, 0, 0, 8), (2056, 0, 0, 8),
+        ):
+            yield name, {
+                "m": 7, "n": columns + 1, "k": k, "batch": 3 if batched else 1,
+                "x_offset": x_offset, "w_offset": w_offset, "stride_pad": stride_pad,
+            }
+
+
+def check_skinny_gemm(
+    io: Any, name: str, *, m: int, n: int, k: int, batch: int,
+    x_offset: int = 0, w_offset: int = 0, stride_pad: int = 8,
+    model_shape: bool = False, sample_model: bool = False,
+) -> None:
+    import numpy as np
+
+    from tools.test_inkling_ops_cuda import _bf16_bits
+
+    output_type, columns, batched = SKINNY_LAYOUTS[name]
+    gx = (n + columns - 1) // columns
+    if model_shape and sample_model:
+        gx = min(gx, 2)
+    rows = min(n, gx * columns)
+    x_stride, w_stride, out_stride = m * k + stride_pad, n * k + stride_pad, m * n + 11
+    x = np.zeros(x_offset + (batch - 1) * x_stride + m * k, dtype=np.uint16)
+    w = np.zeros(w_offset + (batch - 1) * w_stride + rows * k, dtype=np.uint16)
+    dtype = np.uint16 if output_type == "bf16" else np.float32
+    out = np.full(batch * out_stride, 1000, dtype=dtype)
+    expected = out.copy()
+    rng = np.random.default_rng(54)
+
+    for b in range(batch):
+        # Every product and partial sum is exactly representable in FP32.
+        x_values = rng.integers(-31, 32, (m, k)).astype(np.float32) / 32
+        w_values = rng.integers(-31, 32, (min(rows, 19), k)).astype(np.float32) / 32
+        x_start, w_start = x_offset + b * x_stride, w_offset + b * w_stride
+        x[x_start:x_start + m * k] = _bf16_bits(x_values).ravel()
+        weights = w[w_start:w_start + rows * k].reshape(rows, k)
+        pattern = _bf16_bits(w_values)
+        whole, tail = divmod(rows, len(pattern))
+        weights[:whole * len(pattern)].reshape(whole, *pattern.shape)[:] = pattern
+        weights[whole * len(pattern):] = pattern[:tail]
+
+        values = (x_values @ w_values.T)[:, np.arange(rows) % len(pattern)]
+        out_start = b * out_stride
+        view = expected[out_start:out_start + m * n].reshape(m, n)
+        view[:, :rows] = _bf16_bits(values) if output_type == "bf16" else values
+
+    xd, wd, yd = io.upload(x)[x_offset:], io.upload(w)[w_offset:], io.upload(out)
+    tail = (batch, x_stride, w_stride, out_stride) if batched else ()
+    # For small fixtures, include an extra x block and batch to check the guards.
+    grid = (gx + (not model_shape), batch + (batched and not model_shape), 1)
+    io.launch(name, grid, xd, wd, yd, m, n, k, *tail)
+    bits = np.uint16 if output_type == "bf16" else np.uint32
+    np.testing.assert_array_equal(io.download(yd).view(bits), expected.view(bits))
+
+
+def check_skinny_guards(io: Any, name: str) -> None:
+    import numpy as np
+
+    output_type, _, batched = SKINNY_LAYOUTS[name]
+    dtype = np.uint16 if output_type == "bf16" else np.float32
+    values = io.upload(np.full(9, 0x3f80, dtype=np.uint16))
+    sentinel = np.full(9, 1000, dtype=dtype)
+    out = io.upload(sentinel)
+    cases = [(0, 1, 1, 1), (-1, 1, 1, 1), (9, 1, 1, 1), (1, 0, 1, 1), (1, 1, 0, 1)]
+    if batched:
+        cases += [(1, 1, 1, 0), (1, 1, 1, -1)]
+    for m, n, k, b in cases:
+        tail = (b, 9, 9, 9) if batched else ()
+        io.launch(name, (1, 1, 1), values, values, out, m, n, k, *tail)
+        np.testing.assert_array_equal(io.download(out), sentinel)
+
+
+def run_skinny_gpu_parity(out: Path, device_index: int) -> None:
+    import ctypes
+    import sys
+
+    import torch
+
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from tools.test_inkling_ops_cuda import Driver, GpuParity
+
+    device = torch.device(f"cuda:{device_index}")
+    if torch.cuda.get_device_capability(device) != (8, 0):
+        raise RuntimeError("skinny GEMM parity requires an SM80 CUDA device")
+    torch.cuda.set_device(device)
+    stream = ctypes.c_void_p(torch.cuda.current_stream(device).cuda_stream)
+
+    class SkinnyGpuParity(GpuParity):
+        def launch(self, name: str, grid: tuple, x, w, y, m, n, k, *batch_args) -> None:
+            fn = self.fns[name]
+            packed = [ctypes.c_void_p(self.address(buf)) for buf in (x, w, y)]
+            packed.extend(ctypes.c_int32(value) for value in (m, n, k, *batch_args[:1]))
+            packed.extend(ctypes.c_int64(value) for value in batch_args[1:])
+            self.driver.launch(fn, grid, fn.block, stream, *packed)
+
+    driver = Driver()
+    io = SkinnyGpuParity(torch, device, driver, driver.load_pack(out))
+    counts = dict.fromkeys(SKINNY_LAYOUTS, 0)
+    for name, case in skinny_parity_cases():
+        check_skinny_gemm(io, name, **case)
+        counts[name] += 1
+    for name, count in counts.items():
+        check_skinny_guards(io, name)
+        print(f"{name}: {count} exact parity cases and invalid-dimension guards passed")
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", "--build-dir", type=Path, required=True)
+    parser.add_argument("--execute", action="store_true", help="run the skinny GEMM parity cases on SM80")
+    parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--nvcc", type=str, default=None)
     parser.add_argument("--no-check-spills", action="store_true")
     return parser.parse_args(argv)
@@ -1103,6 +1261,8 @@ def main(argv: list[str] | None = None) -> int:
         check_spills=not args.no_check_spills,
     )
     print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
+    if args.execute:
+        run_skinny_gpu_parity(args.out, args.device)
     return 0
 
 
