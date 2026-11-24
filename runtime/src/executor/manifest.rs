@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
 use super::ExecutorError;
 use super::grid::Grid;
@@ -35,6 +36,21 @@ pub(crate) struct KernelArgument {
 }
 
 impl KernelManifest {
+    pub(super) fn read_native(directory: &Path, pack: &str) -> Result<Self, ExecutorError> {
+        let path = directory.join("manifest.json");
+        let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let manifest = Self::parse_any(&text)?;
+        if !manifest.is_native_cuda() {
+            return Err(ExecutorError::Manifest(format!(
+                "{pack} kernel set must use sm80-cuda-kernels/v1 format"
+            )));
+        }
+        Ok(manifest)
+    }
+
     pub(super) fn is_native_cuda(&self) -> bool {
         self.native_cuda
     }

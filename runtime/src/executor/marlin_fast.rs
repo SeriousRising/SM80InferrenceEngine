@@ -47,6 +47,21 @@ pub(crate) const M32_N256_KERNEL_NAMES: [&str; 2] = [
     "marlin_nvfp4_fast_m32_k64_n256_t128_s3_swiglu",
 ];
 
+pub(crate) const M64_KERNEL_NAMES: [&str; 4] = [
+    "marlin_nvfp4_fast_m64_k64_n128_t128_s3",
+    "marlin_nvfp4_fast_m64_k64_n256_t256_s3",
+    "marlin_nvfp4_fast_m64_k64_n128_t128_s3_swiglu",
+    "marlin_nvfp4_fast_m64_k64_n256_t256_s3_swiglu",
+];
+
+pub(super) fn m64_ctas_per_sm(registers: i32, threads: u32) -> u32 {
+    // SM80 allocates registers in units of 256 per warp.
+    let registers_per_thread = (registers.max(1) as u32).next_multiple_of(8);
+    let register_limit = 65_536 / (registers_per_thread * threads);
+    // Keep the M64 Split-K launch to two N128 CTAs or one N256 CTA per SM.
+    register_limit.min(256 / threads)
+}
+
 struct FastGemmConfig {
     spec: KernelSpec,
     registers: i32,
@@ -66,6 +81,16 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         ctx: &'ctx Context,
         directory: &Path,
         config_override: Option<&str>,
+    ) -> Result<Self, ExecutorError> {
+        let manifest = KernelManifest::read_native(directory, "marlin_moe_fast")?;
+        Self::load_manifest(ctx, directory, config_override, manifest)
+    }
+
+    pub(super) fn load_manifest(
+        ctx: &'ctx Context,
+        directory: &Path,
+        config_override: Option<&str>,
+        manifest: KernelManifest,
     ) -> Result<Self, ExecutorError> {
         let forced_config = match config_override {
             None | Some("auto") => None,
@@ -89,18 +114,6 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             }
         };
 
-        let path = directory.join("manifest.json");
-        let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        let manifest = KernelManifest::parse_any(&text)?;
-        if !manifest.is_native_cuda() {
-            return Err(ExecutorError::Manifest(
-                "marlin_moe_fast kernel set must use sm80-cuda-kernels/v1 format".to_owned(),
-            ));
-        }
-
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
             validate_abi(&spec)?;
@@ -117,7 +130,11 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             M32_N256_KERNEL_NAMES.as_slice(),
         ]
         .concat();
-        let names = match specs.len() {
+        let m64_names: Vec<_> = M64_KERNEL_NAMES
+            .into_iter()
+            .filter(|name| specs.contains_key(*name))
+            .collect();
+        let legacy_names = match specs.len() - m64_names.len() {
             LEGACY_KERNEL_COUNT => &KERNEL_NAMES[..LEGACY_KERNEL_COUNT],
             count if count == KERNEL_NAMES.len() => KERNEL_NAMES.as_slice(),
             13 => &all_names[..13],
@@ -125,11 +142,11 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             17 => &all_names,
             count => {
                 return Err(ExecutorError::Manifest(format!(
-                    "marlin_moe_fast kernel set has {count} entries; expected 7, 9, 13, 15, or 17"
+                    "marlin_moe_fast kernel set has {count} pre-M64 entries; expected 7, 9, 13, 15, or 17"
                 )));
             }
         };
-        for &name in names {
+        for &name in legacy_names {
             if !specs.contains_key(name) {
                 return Err(ExecutorError::Manifest(format!(
                     "marlin_moe_fast kernel set is missing {name}"
@@ -144,6 +161,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             )));
         }
 
+        let names: Vec<_> = legacy_names.iter().copied().chain(m64_names).collect();
         let sms = ctx.multi_processor_count()?;
         let max_shared = ctx.max_shared_memory_per_block_optin()?;
         if sms <= 0 || max_shared <= 0 {
@@ -155,8 +173,9 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         let mut images = HashMap::new();
         let mut modules = HashMap::new();
         let mut functions = HashMap::new();
-        for &name in names {
+        for &name in &names {
             let spec = &specs[name];
+            validate_gemm_config(spec, max_shared - 512)?;
             if !images.contains_key(&spec.cubin) {
                 let cubin_path: PathBuf = directory.join(&spec.cubin);
                 let image = std::fs::read(&cubin_path).map_err(|source| ExecutorError::Io {
@@ -173,14 +192,19 @@ impl<'ctx> MarlinFastBackend<'ctx> {
                 modules.insert(spec.cubin.clone(), ctx.load_module(image)?);
             }
             let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
-            function.set_max_dynamic_shared_memory(max_shared as u32)?;
+            if M64_KERNEL_NAMES.contains(&name) {
+                if spec.shared_memory_bytes > 48 * 1024 {
+                    function.set_max_dynamic_shared_memory(spec.shared_memory_bytes)?;
+                }
+            } else {
+                function.set_max_dynamic_shared_memory(max_shared as u32)?;
+            }
             functions.insert(spec.name.clone(), function);
         }
 
         let mut gemms = Vec::with_capacity(names.len());
-        for &name in names {
+        for &name in &names {
             let spec = specs[name].clone();
-            validate_gemm_config(&spec, max_shared - 512)?;
             let registers = functions[name].num_registers()?;
             gemms.push(FastGemmConfig { spec, registers });
         }
@@ -319,17 +343,20 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         for config in &self.gemms {
             if config.spec.constexprs["MOE_BLOCK_SIZE"] != moe_block_size
                 || (config.spec.constexprs.get("FUSE_SWIGLU") == Some(&1)) != fuse_swiglu
-                || self
-                    .forced_config
-                    .as_ref()
-                    .is_some_and(|forced| *forced != config.spec.name)
+                || moe_block_size != 64
+                    && self
+                        .forced_config
+                        .as_ref()
+                        .is_some_and(|forced| *forced != config.spec.name)
             {
                 continue;
             }
             let thread_k = config.spec.constexprs["THREAD_K"];
             let thread_n = config.spec.constexprs["THREAD_N"];
             let m32_n256 = moe_block_size == 32 && thread_n == 256;
-            if m32_n256 && !m32_n256_enabled {
+            if (m32_n256 && !m32_n256_enabled)
+                || (moe_block_size == 64 && thread_n == 256 && !self.prefer_m32_n256)
+            {
                 continue;
             }
             let threads = config.spec.constexprs["THREADS"];
@@ -356,7 +383,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
                 thread_n
             };
             let key = (
-                m32_n256,
+                m32_n256 || (moe_block_size == 64 && thread_n == 256),
                 stages == 3,
                 prefer_n256,
                 enough_tiles,
@@ -406,7 +433,12 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             (true, false) => 3,
             (false, _) => 4,
         };
-        let mut allow = (255 * 1024 / reg_size)
+        let register_limit = if config.spec.constexprs["MOE_BLOCK_SIZE"] == 64 {
+            m64_ctas_per_sm(config.registers, threads)
+        } else {
+            255 * 1024 / reg_size
+        };
+        let mut allow = register_limit
             .min(self.max_shared as u32 / (cache + 1536))
             .clamp(1, max_ctas_per_sm);
         let work = (prob_n / thread_n).saturating_mul(pairs).saturating_mul(4);
@@ -473,6 +505,8 @@ fn expected_config(name: &str) -> Option<(u32, u32, u32, u32, u32)> {
         "marlin_nvfp4_fast_m16_k64_n128_t128_s3" => Some((64, 128, 128, 3, 16)),
         "marlin_nvfp4_fast_m32_k64_n128_t128_s3" => Some((64, 128, 128, 3, 32)),
         "marlin_nvfp4_fast_m32_k64_n256_t128_s3" => Some((64, 256, 128, 3, 32)),
+        "marlin_nvfp4_fast_m64_k64_n128_t128_s3" => Some((64, 128, 128, 3, 64)),
+        "marlin_nvfp4_fast_m64_k64_n256_t256_s3" => Some((64, 256, 256, 3, 64)),
         _ => None,
     }
 }
@@ -523,7 +557,8 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
         || !(KERNEL_NAMES.contains(&spec.name.as_str())
             || SWIGLU_KERNEL_NAMES.contains(&spec.name.as_str())
             || M32_KERNEL_NAMES.contains(&spec.name.as_str())
-            || M32_N256_KERNEL_NAMES.contains(&spec.name.as_str()))
+            || M32_N256_KERNEL_NAMES.contains(&spec.name.as_str())
+            || M64_KERNEL_NAMES.contains(&spec.name.as_str()))
     {
         return Err(ExecutorError::Manifest(format!(
             "unknown marlin_moe_fast kernel {}",
@@ -709,6 +744,38 @@ mod tests {
         assert_eq!(kernel_cache_size(64, 256, 3, 8), 37_120);
         assert_eq!(kernel_cache_size(64, 256, 3, 16), 34_048);
         assert_eq!(kernel_cache_size(64, 128, 3, 16), 20_224);
+    }
+
+    #[test]
+    fn m64_tiles_use_exact_smem_and_cap_the_split_k_grid() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let dir = TempDir::new("m64");
+        let names: Vec<_> = KERNEL_NAMES.into_iter().chain(M64_KERNEL_NAMES).collect();
+        write_mock_pack_with_names(&dir.0, &names);
+        for (name, regs) in M64_KERNEL_NAMES.into_iter().zip([174, 176, 168, 168]) {
+            mock::set_function_registers(name, regs);
+        }
+        mock::clear_calls();
+        let mut backend = MarlinFastBackend::load(&ctx, &dir.0, None).unwrap();
+        let opt_ins = mock::calls()
+            .into_iter()
+            .filter(|op| *op == mock::Operation::FunctionSetAttribute)
+            .count();
+        assert_eq!(opt_ins, KERNEL_NAMES.len() + 2);
+
+        for (prefer_n256, sms_grid, smem) in [(false, 148, 44_544), (true, 74, 62_464)] {
+            backend.prefer_m32_n256 = prefer_n256;
+            for fused in [false, true] {
+                let launch = backend
+                    .select_for_experts_with_swiglu(1024, 2304, 2304, 8, 128, 64, fused)
+                    .unwrap();
+                let name_idx = usize::from(prefer_n256) + 2 * usize::from(fused);
+                assert_eq!(launch.spec.name, M64_KERNEL_NAMES[name_idx]);
+                assert_eq!(launch.grid, sms_grid);
+                assert_eq!(launch.shared_memory, smem);
+            }
+        }
     }
 
     #[test]

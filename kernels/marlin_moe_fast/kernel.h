@@ -36,18 +36,23 @@
 // An m32 tile (m_blocks == 2) holds twice the FragC accumulators of m16.
 // Fused NVFP4 fits within 168 registers, which allows three CTAs per SM.
 // MXFP8 needs a higher cap to avoid spilling.
-#define MARLIN_GEMM_ENTRY_M(symbol, m_blocks, m8, fuse, m32_fuse_maxnreg)      \
+#define MARLIN_GEMM_ENTRY_M(symbol, m_blocks, m8, fuse, m32_fuse_maxnreg,      \
+                            m64_maxnreg)                                      \
   extern "C" __global__ void __maxnreg__(                                      \
-      (m_blocks) == 2 ? (fuse ? m32_fuse_maxnreg : 255)                        \
-                      : (fuse ? 128 : (m8 ? 119 : 255))) symbol
+      (m_blocks) == 4 ? m64_maxnreg                                           \
+      : (m_blocks) == 2 ? (fuse ? m32_fuse_maxnreg : 255)                      \
+                        : (fuse ? 128 : (m8 ? 119 : 255))) symbol
 
 #define MARLIN_GEMM_ENTRY(symbol, m8, fuse)                                    \
-  MARLIN_GEMM_ENTRY_M(symbol, 1, m8, fuse, 128)
+  MARLIN_GEMM_ENTRY_M(symbol, 1, m8, fuse, 128, 255)
 
+// The wide m64 tile spills at 128 registers even with the split across M.
 #define MARLIN_NVFP4_TILE_M(symbol, threads, m_blocks, n_blocks, k_blocks, m8, \
                             stages, fuse)                                      \
-  MARLIN_GEMM_ENTRY_M(symbol, m_blocks, m8, fuse, 168)(MARLIN_KERNEL_PARAMS) { \
-    marlin_moe_fast_wna16::MarlinDevice<                                       \
+  MARLIN_GEMM_ENTRY_M(symbol, m_blocks, m8, fuse, 168,                           \
+                      (fuse) ? 168 : ((threads) == 128 ? 174 : 176))            \
+  (MARLIN_KERNEL_PARAMS) {                                                     \
+    marlin_moe_fast_wna16::MARLIN_MOE_DEVICE<                                   \
         vllm::kBFloat16.id(), vllm::kFE2M1f.id(), vllm::kBFloat16.id(),        \
         vllm::kFE4M3fn.id(), threads, m_blocks, n_blocks, k_blocks, m8,        \
         stages, 1, false, fuse>(MARLIN_KERNEL_ARGS);                           \
@@ -202,12 +207,13 @@ __device__ __forceinline__ void marlin_moe_align_e128_k8_impl(
 }
 
 #ifdef __CUDACC__
-template <int moe_block_size, int pairs_per_lane>
+template <int moe_block_size, int pairs_per_lane, bool validate_capacity_and_fill_unused = false>
 __device__ __forceinline__ void marlin_moe_align_fast_e128_k8_impl(
     const int32_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
     int32_t* __restrict__ expert_ids,
-    int32_t* __restrict__ total_tokens_post_pad, int tokens) {
+    int32_t* __restrict__ total_tokens_post_pad, int tokens,
+    int max_num_tokens_padded = 0, int max_num_m_blocks = 0) {
   constexpr int experts = 128;
   constexpr int threads = 1024;
   constexpr int warp_pairs = 32 * pairs_per_lane;
@@ -216,9 +222,11 @@ __device__ __forceinline__ void marlin_moe_align_fast_e128_k8_impl(
   __shared__ int warp_sums[4];
 
   const int tid = threadIdx.x;
-  if (tokens == 0) {
-    if (tid == 0) *total_tokens_post_pad = 0;
-    return;
+  if constexpr (!validate_capacity_and_fill_unused) {
+    if (tokens == 0) {
+      if (tid == 0) *total_tokens_post_pad = 0;
+      return;
+    }
   }
   const int pairs = tokens * 8;
   const int active_warps = (pairs + warp_pairs - 1) / warp_pairs;
@@ -307,12 +315,22 @@ __device__ __forceinline__ void marlin_moe_align_fast_e128_k8_impl(
     offsets[tid] = offset;
     if (tid == experts - 1) {
       offsets[experts] = offset + padded;
-      *total_tokens_post_pad = offset + padded;
+      if constexpr (!validate_capacity_and_fill_unused) {
+        *total_tokens_post_pad = offset + padded;
+      }
     }
   }
   __syncthreads();
 
   const int total = offsets[experts];
+  if constexpr (validate_capacity_and_fill_unused) {
+    const int total_m_blocks = total / moe_block_size;
+    if (total > max_num_tokens_padded || total_m_blocks > max_num_m_blocks) __trap();
+    if (tid == 0) *total_tokens_post_pad = total;
+    for (unsigned b = total_m_blocks + tid; b < static_cast<unsigned>(max_num_m_blocks); b += threads) {
+      expert_ids[b] = -1;
+    }
+  }
   const int misalignment = (reinterpret_cast<uintptr_t>(sorted_token_ids) / sizeof(int32_t)) & 3u;
   const int to_alignment = (4 - misalignment) & 3;
   const int head = total < to_alignment ? total : to_alignment;

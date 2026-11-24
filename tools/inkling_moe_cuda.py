@@ -33,6 +33,7 @@ STATIC_SMEM_BUDGETS = {
     "marlin_moe_align8_fast_e128_k8": 8_992,
     "marlin_moe_align16_fast_e128_k8": 8_992,
     "marlin_moe_align32_fast_e128_k8": 8_992,
+    "marlin_moe_align64_fast_e128_k8": 8_992,
     "router_sigmoid_top8_align8_m64_e128_k8_cuda": 11_028,
     "router_sigmoid_top8_align16_m64_e128_k8_cuda": 11_028,
 }
@@ -70,7 +71,6 @@ def kernel_cache_size_mxfp8(
     tb_groups = (thread_k + MXFP8_GROUP_SIZE - 1) // MXFP8_GROUP_SIZE
     sh_meta = moe_block_size * 16
     sh_b = stages * thread_k * thread_n
-    # A tile holds 16 rows per thread_m_blocks: 16 for m8 and m16, 32 for m32.
     m_rows = max(16, moe_block_size)
     sh_red = m_rows * (thread_n + 8) * 2
     sh_bias = thread_n * 2
@@ -92,6 +92,8 @@ MXFP8_GEMM_CONFIGS = [
     ("marlin_mxfp8_m16_k64_n128_t128_s3", 64, 128, 128, 3, 16),
     ("marlin_mxfp8_m32_k64_n128_t128_s3", 64, 128, 128, 3, 32),
     ("marlin_mxfp8_m32_k64_n256_t128_s3", 64, 256, 128, 3, 32),
+    ("marlin_mxfp8_m64_k64_n128_t128_s3", 64, 128, 128, 3, 64),
+    ("marlin_mxfp8_m64_k64_n256_t256_s3", 64, 256, 256, 3, 64),
 ]
 
 MXFP8_SWIGLU_CONFIGS = [
@@ -135,24 +137,27 @@ REPACK_CONFIGS: list[
         {"GROUP_SIZE": 32},
     ),
 ]
+ALIGN_ARGUMENTS = [
+    ("topk_ids", "*i32"),
+    ("sorted_token_ids", "*i32"),
+    ("expert_ids", "*i32"),
+    ("total_tokens_post_pad", "*i32"),
+    ("tokens", "i32"),
+    ("max_num_tokens_padded", "i32"),
+    ("max_num_m_blocks", "i32"),
+]
+ALIGN_CONSTEXPRS = {"EXPERTS": 128, "TOPK": 8, "MAX_TOKENS": 1024}
+
 for block_size in (8, 16, 32):
     REPACK_CONFIGS.append(
         (
             f"marlin_moe_align{block_size}_e128_k8",
-            [
-                ("topk_ids", "*i32"),
-                ("sorted_token_ids", "*i32"),
-                ("expert_ids", "*i32"),
-                ("total_tokens_post_pad", "*i32"),
-                ("tokens", "i32"),
-                ("max_num_tokens_padded", "i32"),
-                ("max_num_m_blocks", "i32"),
-            ],
+            ALIGN_ARGUMENTS,
             8,
             0,
             "(1, 1, 1)",
             1,
-            {"EXPERTS": 128, "TOPK": 8, "MAX_TOKENS": 1024, "MOE_BLOCK_SIZE": block_size},
+            {**ALIGN_CONSTEXPRS, "MOE_BLOCK_SIZE": block_size},
         )
     )
 
@@ -246,13 +251,10 @@ for block_size in (8, 16):
     )
 
 
-for block_size in (8, 16, 32):
-    legacy_name = f"marlin_moe_align{block_size}_e128_k8"
-    _, args, _, shared, grid, stages, constexprs = next(
-        cfg for cfg in REPACK_CONFIGS if cfg[0] == legacy_name
-    )
+for block_size in (8, 16, 32, 64):
     REPACK_CONFIGS.append(
-        (f"marlin_moe_align{block_size}_fast_e128_k8", args, 32, shared, grid, stages, constexprs)
+        (f"marlin_moe_align{block_size}_fast_e128_k8", ALIGN_ARGUMENTS, 32, 0, "(1, 1, 1)", 1,
+         {**ALIGN_CONSTEXPRS, "MOE_BLOCK_SIZE": block_size})
     )
 
 for block_size in (8, 16):

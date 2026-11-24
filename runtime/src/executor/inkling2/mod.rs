@@ -42,11 +42,12 @@ use crate::host_tensors::{
 use super::{DEVICE_RESERVE_BYTES, DeviceFootprint, ExecutorError};
 
 use kernels::{
-    ATTN_RESIDUAL_NORM_V3, ATTN_RESIDUAL_V3, BATCHED_DUAL_RMSNORM_VEC4, DUAL_RMSNORM_VEC4,
-    FAST_ATTN_MERGE, FAST_MOE_ALIGN, FAST_SCONV_V3, FUSED_ROUTER_M8, FUSED_ROUTER_M8_M64,
-    FUSED_ROUTER_M16, FUSED_ROUTER_M16_M64, FUSED_ROUTER_M64_MAX_TOKENS, FUSED_ROUTER_MAX_TOKENS,
-    GLOBAL_BM20_WEIGHTED, GLOBAL_BM80, Inkling2Kernels, KV_SCONV_ADVANCE_STRIDED,
-    KV_SCONV_STRIDED_PAR, MGATE_RMSNORM_VEC4, MOE_REDUCE_VEC8, MOE_SCONV_ADVANCE,
+    ATTN_RESIDUAL_NORM_V3, ATTN_RESIDUAL_NORM_VEC4, ATTN_RESIDUAL_V3, ATTN_RESIDUAL_VEC4,
+    BATCHED_DUAL_RMSNORM_VEC4, DUAL_RMSNORM_VEC4, FAST_ATTN_MERGE, FAST_MOE_ALIGN, FAST_SCONV_V3,
+    FUSED_ROUTER_M8, FUSED_ROUTER_M8_M64, FUSED_ROUTER_M16, FUSED_ROUTER_M16_M64,
+    FUSED_ROUTER_M64_MAX_TOKENS, FUSED_ROUTER_MAX_TOKENS, GLOBAL_BM20_WEIGHTED, GLOBAL_BM80,
+    Inkling2Kernels, KV_SCONV_ADVANCE_STRIDED, KV_SCONV_STRIDED_PAR, MGATE_RMSNORM_VEC4,
+    MOE_REDUCE_VEC8, MOE_SCONV_ADVANCE, MOE_SCONV_ADVANCE_VEC8, MOE_SCONV_PAR8,
     MOE_SCONV_TILE_TOKENS, MOE_SCONV_TILED, MOE_SCONV_VEC8, MOE_SCONV_W16, PACKED_QKV_PREP,
     REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES, ROUTER_GEMM, SCONV_EPILOGUE_PAR_VEC4,
     SWA_BM5_SPLIT, SWA_BM20_SPLIT, SWA_BM20_TC, SWA_BM20_TC_SPLIT, SWA_SPLIT,
@@ -138,6 +139,7 @@ const GRAPH_M_BUCKETS: [usize; 3] = [1, 4, 8];
 const FULL_GRAPH_MAX_M: usize = 64;
 const SERVE_GRAPH_WARMUP_MS: [usize; 11] = [1, 2, 4, 8, 12, 16, 24, 32, 48, 56, 64];
 const M32_MIN_TOKENS: usize = 384;
+const M64_MIN_TOKENS: usize = 768;
 const PREFILL_BM5_GROUP_SIZE: usize = 5;
 const STARTUP_AUTOTUNE_MS: [u32; 7] = [1, 4, 8, 16, 32, 64, 80];
 const STARTUP_AUTOTUNE_MS_FULL: [u32; 11] = [1, 2, 4, 6, 8, 16, 32, 56, 64, 80, 256];
@@ -174,6 +176,9 @@ fn moe_block_size_for_m(
     options: &Inkling2ExecutorOptions,
     m: usize,
 ) -> u32 {
+    if options.moe_m64 && m >= M64_MIN_TOKENS {
+        return 64;
+    }
     forced_block.unwrap_or(if options.marlin_m32_moe && m >= M32_MIN_TOKENS {
         32
     } else if options.marlin_m16_moe && m >= 32 {
@@ -192,7 +197,9 @@ fn fused_router_kernel(moe_block_size: u32) -> &'static str {
 }
 
 fn align_tokens_capacity(m: usize, max_block: u32) -> usize {
-    if max_block >= 16 {
+    if max_block == 64 {
+        (m * TOP_K + NUM_EXPERTS * 63).next_multiple_of(64)
+    } else if max_block >= 16 {
         m * TOP_K + NUM_EXPERTS * max_block as usize
     } else {
         max_tokens_padded_for(m)
@@ -200,7 +207,12 @@ fn align_tokens_capacity(m: usize, max_block: u32) -> usize {
 }
 
 fn align_blocks_capacity(m: usize, max_block: u32) -> usize {
-    align_tokens_capacity(m, max_block) / 8 + if max_block >= 16 { 16 } else { 0 }
+    if max_block == 64 {
+        // M8 can still use more expert entries than M64 below the crossover.
+        (align_tokens_capacity(m, max_block) / 64).max(max_m_blocks_for(M64_MIN_TOKENS - 1))
+    } else {
+        align_tokens_capacity(m, max_block) / 8 + if max_block >= 16 { 16 } else { 0 }
+    }
 }
 
 fn prefill_groups_enabled(options: &Inkling2ExecutorOptions) -> bool {
@@ -221,8 +233,8 @@ fn swa_ring_stride(max_step_tokens: usize, slot_stride_supported: bool) -> usize
 
 fn marlin_c_tmp_elements(sms: i32, max_step_tokens: usize, max_block: u32) -> usize {
     let lock_slots = sms.max(1) as usize * 4;
-    if max_block == 32 {
-        return lock_slots * 32 * 256;
+    if max_block >= 32 {
+        return lock_slots * max_block as usize * 256;
     }
     let max_padded = max_tokens_padded_for(max_step_tokens);
     (2 * HIDDEN_SIZE * max_padded).min(lock_slots * 16 * 256)
@@ -264,6 +276,9 @@ pub struct Inkling2ExecutorOptions {
     pub fast_ops: bool,
     pub fast_ops_v2: bool,
     pub fast_moe_align: bool,
+    pub moe_m64: bool,
+    pub attnres_vec4: bool,
+    pub moe_sconv_par8: bool,
     pub packed_qkv_prep: bool,
     pub fast_sconv_v3: bool,
     pub attnres_v3: bool,
@@ -325,6 +340,9 @@ impl Default for Inkling2ExecutorOptions {
             fast_ops: false,
             fast_ops_v2: false,
             fast_moe_align: false,
+            moe_m64: false,
+            attnres_vec4: false,
+            moe_sconv_par8: false,
             packed_qkv_prep: false,
             fast_sconv_v3: false,
             attnres_v3: false,
@@ -366,7 +384,9 @@ impl Default for Inkling2ExecutorOptions {
 
 impl Inkling2ExecutorOptions {
     fn max_moe_align_block(&self) -> u32 {
-        if self.marlin_m32_moe {
+        if self.moe_m64 && self.max_step_tokens >= M64_MIN_TOKENS {
+            64
+        } else if self.marlin_m32_moe {
             32
         } else if self.marlin_m16_moe {
             16
@@ -386,6 +406,16 @@ impl Inkling2ExecutorOptions {
                 self.serve_graph_buckets,
                 !self.full_graph_buckets,
                 "--inkling-serve-graphs and --inkling-full-graphs are mutually exclusive",
+            ),
+            (
+                self.moe_sconv_par8,
+                self.fused_projections,
+                "--inkling-moe-sconv-par8 requires --inkling-fused-proj",
+            ),
+            (
+                self.moe_sconv_par8,
+                self.fast_ops,
+                "--inkling-moe-sconv-par8 requires --inkling-fast-ops",
             ),
             (
                 self.fast_ops_v2,
@@ -1274,6 +1304,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
         options.validate()?;
         let max_verify_len = validate_package_shape(package, &options)?;
 
+        if options.moe_m64 && kernel_dirs.marlin_moe_fast.is_none() {
+            return Err(ExecutorError::Manifest(
+                "--inkling-moe-m64 requires --marlin-moe-fast".to_owned(),
+            ));
+        }
         if options.moe_fused_swiglu {
             if kernel_dirs.marlin_moe_fast.is_none() {
                 return Err(ExecutorError::Manifest(
@@ -1290,7 +1325,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 ));
             }
         }
-        let mut kernels = Inkling2Kernels::load(ctx, kernel_dirs)?;
+        let mut kernels = Inkling2Kernels::load(ctx, kernel_dirs, &options)?;
         for (enabled, flag, pack, names) in [
             (
                 options.fast_moe_align,
@@ -1344,6 +1379,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         }
         let m16_capacity = options.marlin_m16_moe || forced_moe_block_size == Some(16);
         let m32_capacity = options.marlin_m32_moe || forced_moe_block_size == Some(32);
+        let fast_ops_available = kernels.has_fast_ops();
         for (requested, available, flag, requirement) in [
             (
                 options.greedy_argmax_fast,
@@ -1359,7 +1395,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             ),
             (
                 options.fast_ops,
-                kernels.has_fast_ops(),
+                fast_ops_available,
                 "--inkling-fast-ops",
                 "Wave 2 inkling_ops_cuda kernels",
             ),
@@ -2748,7 +2784,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 }
                 self.preplan_blas_for_step(total_tokens, logit_rows)?;
                 self.stream.begin_capture(CaptureMode::ThreadLocal)?;
-                let capture_result = self.enqueue_forward_48_visits(bucket_key, prefill_last_rows);
+                let capture_result =
+                    self.enqueue_forward_48_visits(bucket_key, prefill_last_rows, true);
                 let graph = match self.stream.end_capture() {
                     Ok(graph) => graph,
                     Err(end_err) => {
@@ -2763,10 +2800,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 self.graphs.insert(bucket_key, exec);
                 self.graph_order.push_back(bucket_key);
             } else {
-                self.enqueue_forward_48_visits(bucket_key, prefill_last_rows)?;
+                self.enqueue_forward_48_visits(bucket_key, prefill_last_rows, false)?;
             }
         } else {
-            self.enqueue_forward_48_visits(bucket_key, prefill_last_rows)?;
+            self.enqueue_forward_48_visits(bucket_key, prefill_last_rows, false)?;
         }
 
         // Fence even without logits so tap reads and pinned staging reuse stay ordered.
@@ -2933,6 +2970,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         &self,
         bucket: GraphBucketKey,
         prefill_last_rows: Option<&[usize]>,
+        capturing_graph: bool,
     ) -> Result<(), ExecutorError> {
         let GraphBucketKey {
             m,
@@ -2954,7 +2992,13 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let mh = m * HIDDEN_SIZE;
         let mh_i32 = mh as i32;
         let sconv_shape = self.sconv_shape(m, b, record_window);
-        let attn_residual_kernel = if self.options.attnres_v3 && m <= FULL_GRAPH_MAX_M {
+        let fused_mlp_par8 = self.options.moe_sconv_par8
+            && self.fused_projections_active
+            && sconv_shape.parallel
+            && !capturing_graph;
+        let attn_residual_kernel = if self.options.attnres_vec4 && m > FULL_GRAPH_MAX_M {
+            ATTN_RESIDUAL_VEC4
+        } else if self.options.attnres_v3 && m <= FULL_GRAPH_MAX_M {
             ATTN_RESIDUAL_V3
         } else if self.options.fast_ops_v2 {
             "attn_residual_fast_v2_cuda"
@@ -2965,7 +3009,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         };
         let moe_block_size =
             moe_block_size_for_m(self.kernels.forced_moe_block_size(), &self.options, m);
-        let align_kernel = if self.options.fast_moe_align {
+        let align_kernel = if moe_block_size == 64 || self.options.fast_moe_align {
             fast_moe_align_kernel(moe_block_size)
         } else {
             moe_align_kernel(moe_block_size)
@@ -4117,7 +4161,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 && self.fused_projections_active
                 && (!sconv_shape.parallel || m <= FULL_GRAPH_MAX_M);
             let wide_mlp_epilogue = self.options.fused_moe_sconv && single_token_sconv;
-            let fused_mlp_epilogue = fused_mlp_v2
+            let fused_mlp_epilogue = fused_mlp_par8
+                || fused_mlp_v2
                 || wide_mlp_epilogue
                 || (self.options.fast_ops_v2
                     && single_token_sconv
@@ -4149,7 +4194,29 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
 
             // 9. MLP short convolution and rounded residual update.
-            if fused_mlp_epilogue {
+            if fused_mlp_par8 {
+                let channel_tiles = (HIDDEN_SIZE as u32).div_ceil(64);
+                self.stream.launch(
+                    self.kernels.function(MOE_SCONV_PAR8),
+                    self.kernels
+                        .config(MOE_SCONV_PAR8, [m_u32.div_ceil(8), channel_tiles, 1], 0),
+                    &[
+                        self.scratch.moe_partial_bf16.as_arg(),
+                        self.scratch.topk_weights.as_arg(),
+                        layer.mlp_sconv.as_arg(),
+                        visit_sconv.mlp_state.as_arg(),
+                        self.scratch.residual_f32.as_arg(),
+                        self.scratch.x_f32.as_arg(),
+                        self.scratch.x_bf16.as_arg(),
+                        self.scratch.req_slot_ids_dev.as_arg(),
+                        self.scratch.seq_starts_dev.as_arg(),
+                        (b as i32).into(),
+                        h_i32.into(),
+                        1_i32.into(),
+                        3_i32.into(),
+                    ],
+                )?;
+            } else if fused_mlp_epilogue {
                 let (kernel, grid_x, cols_per_block) = if fused_mlp_v2 && sconv_shape.parallel {
                     (MOE_SCONV_TILED, moe_sconv_tiles, 16)
                 } else if fused_mlp_v2 {
@@ -4187,23 +4254,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         &args[..14]
                     },
                 )?;
-                if kernel == MOE_SCONV_TILED {
-                    self.stream.launch(
-                        self.kernels.function(MOE_SCONV_ADVANCE),
-                        self.kernels
-                            .config(MOE_SCONV_ADVANCE, [b as u32, channel_tiles, 1], 0),
-                        &[
-                            self.scratch.moe_partial_bf16.as_arg(),
-                            self.scratch.topk_weights.as_arg(),
-                            visit_sconv.mlp_state.as_arg(),
-                            self.scratch.req_slot_ids_dev.as_arg(),
-                            self.scratch.seq_starts_dev.as_arg(),
-                            (b as i32).into(),
-                            h_i32.into(),
-                            1_i32.into(),
-                        ],
-                    )?;
-                }
             } else if self.fused_projections_active {
                 self.enqueue_sconv(
                     sconv_shape,
@@ -4263,6 +4313,32 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         self.scratch.x_bf16.as_arg(),
                         self.scratch.x_f32.as_arg(),
                         mh_i32.into(),
+                    ],
+                )?;
+            }
+            if let Some((kernel, cols_per_block)) = if fused_mlp_par8 {
+                Some((MOE_SCONV_ADVANCE_VEC8, 64))
+            } else if fused_mlp_v2 && sconv_shape.parallel {
+                Some((MOE_SCONV_ADVANCE, 16))
+            } else {
+                None
+            } {
+                self.stream.launch(
+                    self.kernels.function(kernel),
+                    self.kernels.config(
+                        kernel,
+                        [b as u32, (HIDDEN_SIZE as u32).div_ceil(cols_per_block), 1],
+                        0,
+                    ),
+                    &[
+                        self.scratch.moe_partial_bf16.as_arg(),
+                        self.scratch.topk_weights.as_arg(),
+                        visit_sconv.mlp_state.as_arg(),
+                        self.scratch.req_slot_ids_dev.as_arg(),
+                        self.scratch.seq_starts_dev.as_arg(),
+                        (b as i32).into(),
+                        h_i32.into(),
+                        1_i32.into(),
                     ],
                 )?;
             }
@@ -4709,7 +4785,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
     ) -> Result<(), ExecutorError> {
         // Keep 48-reg, 5-CTA/SM `attn_residual_rmsnorm_bf16_cuda` (14.61 us avg on A100 vs
         // 16.71 us for 64-reg, 47 KB smem `v2` across the RMSNorm reduction barrier).
-        let kernel = if self.options.attnres_v3 && m <= FULL_GRAPH_MAX_M {
+        let kernel = if self.options.attnres_vec4 && m > FULL_GRAPH_MAX_M {
+            ATTN_RESIDUAL_NORM_VEC4
+        } else if self.options.attnres_v3 && m <= FULL_GRAPH_MAX_M {
             ATTN_RESIDUAL_NORM_V3
         } else {
             "attn_residual_rmsnorm_bf16_cuda"

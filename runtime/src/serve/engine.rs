@@ -127,6 +127,9 @@ pub struct EngineConfig {
     pub inkling_fast_ops: bool,
     pub inkling_fast_ops_v2: bool,
     pub inkling_fast_moe_align: bool,
+    pub inkling_moe_m64: bool,
+    pub inkling_attnres_vec4: bool,
+    pub inkling_moe_sconv_par8: bool,
     pub inkling_packed_qkv_prep: bool,
     pub inkling_fast_sconv_v3: bool,
     pub inkling_attnres_v3: bool,
@@ -220,6 +223,9 @@ impl Default for EngineConfig {
             inkling_fast_ops: false,
             inkling_fast_ops_v2: false,
             inkling_fast_moe_align: false,
+            inkling_moe_m64: false,
+            inkling_attnres_vec4: false,
+            inkling_moe_sconv_par8: false,
             inkling_packed_qkv_prep: false,
             inkling_fast_sconv_v3: false,
             inkling_attnres_v3: false,
@@ -268,6 +274,9 @@ pub const ENGINE_USAGE: &str = "\
  --inkling-fused-proj         opt-in zero-VRAM fused Inkling-2 attention/MessageGate projections & static_sconv4 epilogues (default off)\n\
  --inkling-fast-ops          Use Wave 2 residual and convolution kernels (default off)\n\
  --inkling-fast-ops-v2       Use Wave 5 residual and convolution kernels (requires --inkling-fast-ops, default off)\n\
+ --inkling-moe-m64          Use M64 Marlin MoE at 768 tokens or more (requires --marlin-moe-fast, default off)\n\
+ --inkling-attnres-vec4     Use vec4 attention residual kernels above 64 tokens (default off)\n\
+ --inkling-moe-sconv-par8   Fuse MoE reduction into parallel FIR during eager prefill (requires --inkling-fused-proj and --inkling-fast-ops, default off)\n\
  --inkling-fast-moe-align   Use fast MoE alignment and extend eligible fused routing to 64 tokens (default off)\n\
  --inkling-packed-qkv-prep  Prepare QKV directly from fused QRSG output (requires --inkling-fused-proj, default off)\n\
  --inkling-fast-sconv-v3    Use vectorized convolution epilogues and strided SWA KV (requires --inkling-fast-ops-v2 and --inkling-fused-proj, default off)\n\
@@ -387,6 +396,9 @@ impl EngineConfig {
             "--inkling-fast-ops" => self.inkling_fast_ops = true,
             "--inkling-fast-ops-v2" => self.inkling_fast_ops_v2 = true,
             "--inkling-fast-moe-align" => self.inkling_fast_moe_align = true,
+            "--inkling-moe-m64" => self.inkling_moe_m64 = true,
+            "--inkling-attnres-vec4" => self.inkling_attnres_vec4 = true,
+            "--inkling-moe-sconv-par8" => self.inkling_moe_sconv_par8 = true,
             "--inkling-packed-qkv-prep" => self.inkling_packed_qkv_prep = true,
             "--inkling-fast-sconv-v3" => self.inkling_fast_sconv_v3 = true,
             "--inkling-attnres-v3" => self.inkling_attnres_v3 = true,
@@ -864,6 +876,7 @@ impl EngineConfig {
             (self.inkling_moe_e128, "--inkling-moe-e128"),
             (self.inkling_moe_m16, "--inkling-moe-m16"),
             (self.inkling_moe_m32, "--inkling-moe-m32"),
+            (self.inkling_moe_m64, "--inkling-moe-m64"),
             (self.inkling_moe_fused_swiglu, "--inkling-moe-fused-swiglu"),
         ] {
             if enabled && !self.options.marlin_moe_fast {
@@ -922,6 +935,9 @@ impl EngineConfig {
             || self.inkling_fast_ops
             || self.inkling_fast_ops_v2
             || self.inkling_fast_moe_align
+            || self.inkling_moe_m64
+            || self.inkling_attnres_vec4
+            || self.inkling_moe_sconv_par8
             || self.inkling_packed_qkv_prep
             || self.inkling_fast_sconv_v3
             || self.inkling_attnres_v3
@@ -958,6 +974,12 @@ impl EngineConfig {
                 "--inkling-* and --dspark-* flags require an Inkling-2 package (--package)"
                     .to_owned(),
             );
+        }
+        if self.inkling_moe_sconv_par8 && !self.inkling_fused_proj {
+            return Err("--inkling-moe-sconv-par8 requires --inkling-fused-proj".to_owned());
+        }
+        if self.inkling_moe_sconv_par8 && !self.inkling_fast_ops {
+            return Err("--inkling-moe-sconv-par8 requires --inkling-fast-ops".to_owned());
         }
         if self.inkling_moe_m32_n256 && !self.inkling_moe_m32 {
             return Err("--inkling-moe-m32-n256 requires --inkling-moe-m32".to_owned());

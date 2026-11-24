@@ -46,3 +46,12 @@ MARLIN_NVFP4_TILE(marlin_nvfp4_fast_m16_k64_n128_t128_s3_swiglu, 128, 8, 4, fals
 MARLIN_NVFP4_TILE(marlin_nvfp4_fast_m16_k64_n256_t128_s3_swiglu, 128, 16, 4, false, 3, true)
 MARLIN_NVFP4_TILE_M(marlin_nvfp4_fast_m32_k64_n128_t128_s3_swiglu, 128, 2, 8, 4, false, 3, true)
 MARLIN_NVFP4_TILE_M(marlin_nvfp4_fast_m32_k64_n256_t128_s3_swiglu, 128, 2, 16, 4, false, 3, true)
+
+#define MARLIN_MOE_M64
+#include "marlin_template.h"
+#undef MARLIN_MOE_M64
+
+MARLIN_NVFP4_TILE_M(marlin_nvfp4_fast_m64_k64_n128_t128_s3, 128, 4, 8, 4, false, 3, false)
+MARLIN_NVFP4_TILE_M(marlin_nvfp4_fast_m64_k64_n256_t256_s3, 256, 4, 16, 4, false, 3, false)
+MARLIN_NVFP4_TILE_M(marlin_nvfp4_fast_m64_k64_n128_t128_s3_swiglu, 128, 4, 8, 4, false, 3, true)
+MARLIN_NVFP4_TILE_M(marlin_nvfp4_fast_m64_k64_n256_t256_s3_swiglu, 256, 4, 16, 4, false, 3, true)

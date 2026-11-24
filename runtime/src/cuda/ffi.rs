@@ -1063,6 +1063,7 @@ pub(crate) mod mock {
         next_device_offset: DevicePointer,
         host_allocations: Vec<Box<[u8]>>,
         functions: HashMap<usize, String>,
+        function_registers: HashMap<String, c_int>,
         launches: Vec<LaunchRecord>,
         launch_streams: Vec<(String, usize)>,
         device_copies: Vec<DeviceCopy>,
@@ -1158,6 +1159,15 @@ pub(crate) mod mock {
 
     pub(crate) fn calls() -> Vec<Operation> {
         STATE.with(|state| state.borrow().calls.clone())
+    }
+
+    pub(crate) fn set_function_registers(name: &str, registers: c_int) {
+        STATE.with(|state| {
+            state
+                .borrow_mut()
+                .function_registers
+                .insert(name.to_owned(), registers)
+        });
     }
 
     pub(crate) fn clear_calls() {
@@ -2053,8 +2063,17 @@ pub(crate) mod mock {
             if function_result != 0 {
                 return function_result;
             }
+            let registers = STATE.with(|state| {
+                let state = state.borrow();
+                state
+                    .functions
+                    .get(&(function as usize))
+                    .and_then(|name| state.function_registers.get(name))
+                    .copied()
+                    .unwrap_or(128)
+            });
             // SAFETY: mock receives the same valid output pointer as the real driver.
-            unsafe { *value = 128 };
+            unsafe { *value = registers };
         }
         result
     }
@@ -2118,7 +2137,8 @@ pub(crate) mod mock {
                     | "marlin_moe_align32_e128_k8"
                     | "marlin_moe_align8_fast_e128_k8"
                     | "marlin_moe_align16_fast_e128_k8"
-                    | "marlin_moe_align32_fast_e128_k8" => (7, &[4, 5, 6]),
+                    | "marlin_moe_align32_fast_e128_k8"
+                    | "marlin_moe_align64_fast_e128_k8" => (7, &[4, 5, 6]),
                     "router_sigmoid_top8_align8_e128_k8_cuda"
                     | "router_sigmoid_top8_align16_e128_k8_cuda"
                     | "router_sigmoid_top8_align8_m64_e128_k8_cuda"
@@ -2153,13 +2173,16 @@ pub(crate) mod mock {
                     "static_sconv4_moe_epilogue_w16_cuda"
                     | "static_sconv4_moe_epilogue_vec8_cuda"
                     | "static_sconv4_moe_epilogue_tiled_cuda" => (16, &[10, 11, 12, 13, 14, 15]),
-                    "sconv4_advance_state_moe_cuda" => (8, &[5, 6, 7]),
-                    "attn_residual_fast_v2_cuda" | "attn_residual_fast_v3_cuda" => {
-                        (9, &[4, 5, 6, 7, 8])
+                    "static_sconv4_moe_epilogue_par8_cuda" => (13, &[9, 10, 11, 12]),
+                    "sconv4_advance_state_moe_cuda" | "sconv4_advance_state_moe_vec8_cuda" => {
+                        (8, &[5, 6, 7])
                     }
-                    "attn_residual_rmsnorm_bf16_cuda" | "attn_residual_rmsnorm_bf16_v3_cuda" => {
-                        (11, &[5, 6, 7, 8, 9, 10])
-                    }
+                    "attn_residual_fast_v2_cuda"
+                    | "attn_residual_fast_v3_cuda"
+                    | "attn_residual_fast_vec4_cuda" => (9, &[4, 5, 6, 7, 8]),
+                    "attn_residual_rmsnorm_bf16_cuda"
+                    | "attn_residual_rmsnorm_bf16_v3_cuda"
+                    | "attn_residual_rmsnorm_vec4_cuda" => (11, &[5, 6, 7, 8, 9, 10]),
                     "dual_rmsnorm_concat_bf16_cuda" | "dual_rmsnorm_concat_vec4_cuda" => {
                         (6, &[3, 4, 5])
                     }

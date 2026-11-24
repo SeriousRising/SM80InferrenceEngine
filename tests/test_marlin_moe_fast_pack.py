@@ -120,6 +120,9 @@ class MarlinMoeFastPackTest(unittest.TestCase):
         self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 128, 3, 32), (32 + 768 + 96 + 768) * 16)
         self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 256, 3, 32), 40_448)
 
+        self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 128, 3, 64), 44_544)
+        self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 256, 3, 64), 62_464)
+
     def test_build_marlin_moe_fast_and_build_kernels_dispatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -146,7 +149,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / marlin_moe_fast.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 17)
+            self.assertEqual(len(manifest["kernels"]), 21)
             expected_names = [
                 "marlin_nvfp4_fast_m8_k64_n128_t128_s3",
                 "marlin_nvfp4_fast_m8_k128_n128_t256_s3",
@@ -159,17 +162,22 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 "marlin_nvfp4_fast_m16_k64_n128_t128_s3",
                 "marlin_nvfp4_fast_m32_k64_n128_t128_s3",
                 "marlin_nvfp4_fast_m32_k64_n256_t128_s3",
+                "marlin_nvfp4_fast_m64_k64_n128_t128_s3",
+                "marlin_nvfp4_fast_m64_k64_n256_t256_s3",
                 "marlin_nvfp4_fast_m8_k64_n128_t128_s3_swiglu",
                 "marlin_nvfp4_fast_m8_k64_n256_t128_s3_swiglu",
                 "marlin_nvfp4_fast_m16_k64_n256_t128_s3_swiglu",
                 "marlin_nvfp4_fast_m16_k64_n128_t128_s3_swiglu",
                 "marlin_nvfp4_fast_m32_k64_n128_t128_s3_swiglu",
                 "marlin_nvfp4_fast_m32_k64_n256_t128_s3_swiglu",
+                "marlin_nvfp4_fast_m64_k64_n128_t128_s3_swiglu",
+                "marlin_nvfp4_fast_m64_k64_n256_t256_s3_swiglu",
             ]
             self.assertEqual([k["name"] for k in manifest["kernels"]], expected_names)
             for kernel, (_, tk, tn, threads, stages, shared) in zip(
                 manifest["kernels"], marlin_moe_fast.GEMM_CONFIGS + marlin_moe_fast.M16_GEMM_CONFIGS
-                + marlin_moe_fast.M32_GEMM_CONFIGS + marlin_moe_fast.SWIGLU_GEMM_CONFIGS, strict=True
+                + marlin_moe_fast.M32_GEMM_CONFIGS + marlin_moe_fast.M64_GEMM_CONFIGS
+                + marlin_moe_fast.SWIGLU_GEMM_CONFIGS, strict=True
             ):
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["arguments"], marlin_moe.arguments(marlin_moe.GEMM_ARGUMENTS))
@@ -180,7 +188,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 self.assertEqual(
                     kernel["constexprs"],
                     {
-                        "MOE_BLOCK_SIZE": next(m for m in (8, 16, 32) if f"_m{m}_" in kernel["name"]),
+                        "MOE_BLOCK_SIZE": next(m for m in (8, 16, 32, 64) if f"_m{m}_" in kernel["name"]),
                         "THREAD_K": tk,
                         "THREAD_N": tn,
                         "THREADS": threads,
@@ -211,7 +219,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 17 kernels", proc.stdout)
+            self.assertIn("wrote 21 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -219,14 +227,20 @@ class MarlinMoeFastPackTest(unittest.TestCase):
     def test_sm80_build_has_no_spills_or_stack_frame(self):
         with tempfile.TemporaryDirectory() as tmp:
             manifest = marlin_moe_fast.build_marlin_fast(Path(tmp))
-        self.assertEqual(len(manifest["kernels"]), 17)
+        self.assertEqual(len(manifest["kernels"]), 21)
         for kernel in manifest["kernels"]:
             stats = kernel["ptxas"]
             self.assertEqual(
                 (stats["stack_frame_bytes"], stats["spill_stores_bytes"], stats["spill_loads_bytes"]),
                 (0, 0, 0), kernel["name"])
             # A 128-thread CTA fits four per SM at 128 registers and three at 168.
-            if kernel["name"].endswith("_swiglu"):
+            if "_m64_" in kernel["name"]:
+                reg_cap = 168 if kernel["name"].endswith("_swiglu") else (
+                    174 if kernel["num_warps"] == 4 else 176
+                )
+                self.assertLessEqual(stats["registers"], reg_cap, kernel["name"])
+                self.assertLessEqual(stats["smem_bytes"] + kernel["shared_memory_bytes"], 166_912)
+            elif kernel["name"].endswith("_swiglu"):
                 self.assertLessEqual(stats["registers"], 168 if "_m32_" in kernel["name"] else 128)
             if "_m32_" in kernel["name"]:
                 self.assertLessEqual(stats["smem_bytes"] + kernel["shared_memory_bytes"], 99 * 1024)
@@ -263,7 +277,13 @@ static nv_bfloat162 __hadd2(nv_bfloat162 a, nv_bfloat162 b) {
 static void atomicAdd(nv_bfloat162*, nv_bfloat162) { std::abort(); }
 using marlin::div_ceil;
 
-float partials[5][32][256];
+float partials[5][64][256];
+
+#define MARLIN_MMA_ACTIVE_THREADS active_mma_threads
+#define MARLIN_MMA_M_BLOCKS warp_m_blocks
+#define MARLIN_MMA_ROW(row) (mma_row + (row))
+#define MARLIN_MMA_THREAD mma_thread
+#define MARLIN_MMA_WRITER (tid < active_mma_threads)
 
 template<int moe_block_size, int thread_n_blocks, bool fuse_swiglu, bool nvfp4>
 void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num_valid_tokens,
@@ -273,7 +293,12 @@ void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num
   using c_scalar_t2 = nv_bfloat162;
   using FragS = nv_bfloat162[1];
   constexpr bool m_block_size_8 = moe_block_size == 8;
-  constexpr int threads = 128, thread_m_blocks = moe_block_size / 32 + 1, tb_n_warps = thread_n_blocks / 4;
+  constexpr bool m64 = moe_block_size == 64;
+  constexpr int threads = m64 ? thread_n_blocks * 16 : 128;
+  constexpr int thread_m_blocks = moe_block_size < 16 ? 1 : moe_block_size / 16;
+  constexpr int warp_m_blocks = m64 ? 2 : thread_m_blocks;
+  constexpr int tb_n_warps = thread_n_blocks / 4;
+  constexpr int active_mma_threads = m64 ? threads : 32 * tb_n_warps;
   constexpr bool is_a_8bit = false, has_zp = false, dequant_skip_flop = false;
   constexpr auto b_type = nvfp4 ? vllm::kFE2M1f : vllm::kFE4M3fn;
   constexpr auto s_type = nvfp4 ? vllm::kFE4M3fn : vllm::kFE8M0fnu;
@@ -291,20 +316,22 @@ void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num
   }
   launch_grid({1, 1, 1}, {threads, 1, 1}, [&] {
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    const int mma_thread = m64 ? tid % (threads / 2) : tid;
+    const int mma_row = m64 ? tid / (threads / 2) * 32 : 0;
     const int bias_sh_rd = (warp % tb_n_warps) * 8 + (m_block_size_8 ? lane / 8 : lane % 4);
     FragS frag_s[2][4]{}, frag_bias[2][4]{};
     for (int group = 0; group < 2; ++group) {
       std::memcpy(frag_bias[group], &sh_bias[bias_sh_rd + 4 * group], sizeof(int4));
     }
-    float frag_c[thread_m_blocks][4][2][4]{};
+    float frag_c[warp_m_blocks][4][2][4]{};
     auto global_reduce_fp32 = REDUCER;
     for (int slice = 0; slice < slice_count; ++slice) {
-      for (int i = 0; i < thread_m_blocks; ++i) {
+      for (int i = 0; i < warp_m_blocks; ++i) {
         for (int j = 0; j < 4; ++j) {
           for (int half = 0; half < (m_block_size_8 ? 1 : 2); ++half) {
             for (int elem = 0; elem < 4; ++elem) {
-              int row = m_block_size_8 ? 2 * (lane % 4) + elem % 2 : 16 * i + lane / 4 + 8 * (elem / 2);
-              int col = warp * 64 + 16 * j + (m_block_size_8 ? lane / 4 + 8 * (elem / 2)
+              int row = m_block_size_8 ? 2 * (lane % 4) + elem % 2 : mma_row + 16 * i + lane / 4 + 8 * (elem / 2);
+              int col = (mma_thread / 32) * 64 + 16 * j + (m_block_size_8 ? lane / 4 + 8 * (elem / 2)
                                                              : 2 * (lane % 4) + 8 * half + elem % 2);
               frag_c[i][j][half][elem] = partials[slice][row][col];
             }
@@ -375,6 +402,10 @@ int main() {
     check<32, 8>(slices, 0.6875f);
     check<32, 16>(slices, 0.6875f);
     check<32, 16, false>(slices, 0.6875f);
+  }
+  for (int slices : {1, 3}) {
+    check<64, 8>(slices, 0.6875f); check<64, 16>(slices, 1.125f);
+    check<64, 8, false>(slices, 0.6875f); check<64, 16, false>(slices, 1.125f);
   }
 }
 '''
