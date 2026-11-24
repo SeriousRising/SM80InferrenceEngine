@@ -12,6 +12,8 @@ constexpr int FastQueries = 3;
 constexpr int MaxStates = 16;
 constexpr int MaxQueries = 4;
 constexpr int FallbackBatch = 4;
+// A power of two leaves large query significands intact while adding headroom for the sum.
+constexpr float DotPrescale = 1.0f / 64.0f;
 
 template<int States, int Queries, int Batch = States>
 struct Scratch {
@@ -53,11 +55,11 @@ __device__ __forceinline__ void finish_metrics(
   }
 }
 
-__device__ __forceinline__ void softmax(float* weights, const float* inv, int ns) {
+__device__ __forceinline__ void softmax(float* weights, const float* inv, int ns, float logit_scale) {
   float peak = -INFINITY;
 #pragma unroll 1
   for (int s = 0; s < ns; ++s) {
-    weights[s] *= inv[s];
+    weights[s] *= inv[s] * logit_scale;
     peak = fmaxf(peak, weights[s]);
   }
   float sum = 0.0f;
@@ -110,12 +112,10 @@ __device__ __forceinline__ void fast_path(
     Scratch<FastStates, FastQueries>& sm, int64_t pitch4, int nb, int nq,
     int normalize, float eps) {
   const int d = threadIdx.x;
-  const float scale = rsqrtf(float(Hidden));
   float4 qv[FastQueries];
-  // Scale before dot accumulation so large terms can cancel without overflowing first.
 #pragma unroll
   for (int q = 0; q < FastQueries; ++q)
-    if (q < nq) qv[q] = scale4(__ldg(queries + q * Threads + d), scale);
+    if (q < nq) qv[q] = scale4(__ldg(queries + q * Threads + d), DotPrescale);
 
   // Both state loops must unroll so these vectors stay individually addressable in registers.
   float4 v[FastStates];
@@ -133,7 +133,7 @@ __device__ __forceinline__ void fast_path(
   __syncthreads();
   finish_metrics(sm, 0, nb + 1, nq, 1.0f / float(Hidden));
   __syncthreads();
-  if (d < nq) softmax(sm.weights[d], sm.inv, nb + 1);
+  if (d < nq) softmax(sm.weights[d], sm.inv, nb + 1, (1.0f / DotPrescale) * rsqrtf(float(Hidden)));
   __syncthreads();
 
   float4 acc[FastQueries]{};
@@ -181,7 +181,6 @@ __device__ __forceinline__ void fallback_path(
     int nb, int nq, int normalize, float eps) {
   const int tid = threadIdx.x, ns = nb + 1;
   const float reciprocal_h = 1.0f / float(H);
-  const float scale = rsqrtf(float(H));
 #pragma unroll 1
   for (int first = 0; first < ns; first += FallbackBatch) {
     const int count = ns - first < FallbackBatch ? ns - first : FallbackBatch;
@@ -196,7 +195,7 @@ __device__ __forceinline__ void fallback_path(
 #pragma unroll
         for (int q = 0; q < MaxQueries; ++q) {
           if (q < nq) {
-            const float query = __ldg(queries + int64_t(q) * H + d) * scale;
+            const float query = __ldg(queries + int64_t(q) * H + d) * DotPrescale;
             dots[q] = __fmaf_rn(v, query, dots[q]);
           }
         }
@@ -211,7 +210,7 @@ __device__ __forceinline__ void fallback_path(
     __syncthreads();
   }
 
-  if (tid < nq) softmax(sm.weights[tid], sm.inv, ns);
+  if (tid < nq) softmax(sm.weights[tid], sm.inv, ns, (1.0f / DotPrescale) * rsqrtf(float(H)));
   __syncthreads();
 
   // Arbitrary H can exceed the number of accumulators a thread can retain.

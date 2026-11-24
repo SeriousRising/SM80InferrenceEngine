@@ -1323,6 +1323,33 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
                             np.testing.assert_array_equal(
                                 ref.bf16_to_float32(values) if fused else values, ones)
 
+    def test_ik55_two_state_exact_cancellation(self) -> None:
+        io = HostParity(self._lib)
+        eps = 0.03125
+        for h, terms in ((2304, (2**30, -2**30 + 128, -128)),
+                         (3, (2**30, -128, -2**30 + 128))):
+            row = np.ones((1, h), np.float32)
+            queries = np.zeros((1, h), np.float32)
+            queries[0, :3] = terms
+            expected = ref._attention_residual([row], -row, queries, False)[0]
+            gamma = np.ones_like(row)
+            inputs = (row, -row, queries)
+            dims = (1, h, 1, 1, 0)
+            np.testing.assert_array_equal(expected, np.zeros_like(row))
+            for fused, kernels in enumerate(inkling_ops_cuda.IK55_LEGACY.items()):
+                target = ref.bf16_round(ref.rms_norm(expected, gamma, eps)) if fused else expected
+                for kernel in kernels:
+                    with self.subTest(h=h, kernel=kernel):
+                        if fused:
+                            out = np.full_like(row, 0x7fc0, dtype=np.uint16)
+                            io.launch(kernel, (1, 1, 1), *inputs, _f32_to_bf16_u16(gamma),
+                                      out, *dims, eps)
+                            values = ref.bf16_to_float32(out)
+                        else:
+                            values = np.full_like(row, np.nan)
+                            io.launch(kernel, (1, 1, 1), *inputs, values, *dims)
+                        np.testing.assert_array_equal(values, target)
+
     def test_ik30_weighted_reduction_rounds_each_fma_once(self) -> None:
         values = np.array([[[-1.0], [1.5], [-1.0], [0], [0], [0], [0], [0]]], np.float32)
         weights = np.array([[2**-55, 1.0 + 2**-23, 1.5 + 2**-22, 0, 0, 0, 0, 0]], np.float32)
