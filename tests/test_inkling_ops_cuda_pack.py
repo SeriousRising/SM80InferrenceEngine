@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+from itertools import combinations
 import json
 import math
 import os
@@ -1294,6 +1295,33 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
                         if fused:
                             values = ref.bf16_to_float32(values)
                         self.assertTrue(np.isnan(values).all(), kernel)
+
+    def test_ik55_finite_cancellation(self) -> None:
+        io = HostParity(self._lib)
+        for h, indices in ((2304, (0, 1, 2, 3)), (2304, (0, 1, 4, 5)),
+                           (833, (0, 576, 256, 832))):
+            ones = np.ones(h, np.float32)
+            partial = io.upload(ones)
+            gamma = io.upload(np.full(h, 0x3f80, np.uint16))
+            for positive in combinations(indices, 2):
+                queries = np.zeros(h, np.float32)
+                queries[list(indices)] = -2e38
+                queries[list(positive)] = 2e38
+                inputs = (None, partial, io.upload(queries))
+                for fused, (name, legacy) in enumerate(inkling_ops_cuda.IK55_LEGACY.items()):
+                    args = (*inputs, gamma) if fused else inputs
+                    dims = (1, h, 0, 1, 0, 1e-6) if fused else (1, h, 0, 1, 0)
+                    # v3's reduction order also overflows for some other sign permutations.
+                    kernels = (legacy, name) if positive == indices[:2] else (name,)
+                    for kernel in kernels:
+                        with self.subTest(h=h, indices=indices, positive=positive, kernel=kernel):
+                            sentinel = np.full(h, 0x7fc0 if fused else np.nan,
+                                               dtype=np.uint16 if fused else np.float32)
+                            out = io.upload(sentinel)
+                            io.launch(kernel, (1, 1, 1), *args, out, *dims)
+                            values = io.download(out)
+                            np.testing.assert_array_equal(
+                                ref.bf16_to_float32(values) if fused else values, ones)
 
     def test_ik30_weighted_reduction_rounds_each_fma_once(self) -> None:
         values = np.array([[[-1.0], [1.5], [-1.0], [0], [0], [0], [0], [0]]], np.float32)

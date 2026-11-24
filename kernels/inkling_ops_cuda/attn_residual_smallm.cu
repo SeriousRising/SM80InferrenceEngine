@@ -53,11 +53,11 @@ __device__ __forceinline__ void finish_metrics(
   }
 }
 
-__device__ __forceinline__ void softmax(float* weights, const float* inv, int ns, float scale) {
+__device__ __forceinline__ void softmax(float* weights, const float* inv, int ns) {
   float peak = -INFINITY;
 #pragma unroll 1
   for (int s = 0; s < ns; ++s) {
-    weights[s] = (weights[s] * inv[s]) * scale;
+    weights[s] *= inv[s];
     peak = fmaxf(peak, weights[s]);
   }
   float sum = 0.0f;
@@ -110,10 +110,12 @@ __device__ __forceinline__ void fast_path(
     Scratch<FastStates, FastQueries>& sm, int64_t pitch4, int nb, int nq,
     int normalize, float eps) {
   const int d = threadIdx.x;
+  const float scale = rsqrtf(float(Hidden));
   float4 qv[FastQueries];
+  // Scale before dot accumulation so large terms can cancel without overflowing first.
 #pragma unroll
   for (int q = 0; q < FastQueries; ++q)
-    if (q < nq) qv[q] = __ldg(queries + q * Threads + d);
+    if (q < nq) qv[q] = scale4(__ldg(queries + q * Threads + d), scale);
 
   // Both state loops must unroll so these vectors stay individually addressable in registers.
   float4 v[FastStates];
@@ -131,7 +133,7 @@ __device__ __forceinline__ void fast_path(
   __syncthreads();
   finish_metrics(sm, 0, nb + 1, nq, 1.0f / float(Hidden));
   __syncthreads();
-  if (d < nq) softmax(sm.weights[d], sm.inv, nb + 1, rsqrtf(float(Hidden)));
+  if (d < nq) softmax(sm.weights[d], sm.inv, nb + 1);
   __syncthreads();
 
   float4 acc[FastQueries]{};
@@ -179,6 +181,7 @@ __device__ __forceinline__ void fallback_path(
     int nb, int nq, int normalize, float eps) {
   const int tid = threadIdx.x, ns = nb + 1;
   const float reciprocal_h = 1.0f / float(H);
+  const float scale = rsqrtf(float(H));
 #pragma unroll 1
   for (int first = 0; first < ns; first += FallbackBatch) {
     const int count = ns - first < FallbackBatch ? ns - first : FallbackBatch;
@@ -191,8 +194,12 @@ __device__ __forceinline__ void fallback_path(
         const float v = __ldg(row + d);
         sq = __fmaf_rn(v, v, sq);
 #pragma unroll
-        for (int q = 0; q < MaxQueries; ++q)
-          if (q < nq) dots[q] = __fmaf_rn(v, __ldg(queries + int64_t(q) * H + d), dots[q]);
+        for (int q = 0; q < MaxQueries; ++q) {
+          if (q < nq) {
+            const float query = __ldg(queries + int64_t(q) * H + d) * scale;
+            dots[q] = __fmaf_rn(v, query, dots[q]);
+          }
+        }
       }
       save_sum(sq, sm.partial[i][0]);
 #pragma unroll
@@ -204,7 +211,7 @@ __device__ __forceinline__ void fallback_path(
     __syncthreads();
   }
 
-  if (tid < nq) softmax(sm.weights[tid], sm.inv, ns, rsqrtf(float(H)));
+  if (tid < nq) softmax(sm.weights[tid], sm.inv, ns);
   __syncthreads();
 
   // Arbitrary H can exceed the number of accumulators a thread can retain.
