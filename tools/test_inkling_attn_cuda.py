@@ -274,6 +274,31 @@ def bm20_weighted_cancellation_inputs():
     )
 
 
+def bm20_negative_score_overflow_inputs():
+    positions = np.array([3 * BN - 1], dtype=np.int32)
+    q = np.zeros((1, HEADS, HEAD_DIM), dtype=np.float32)
+    r = np.zeros((1, HEADS, D_REL), dtype=np.float32)
+    proj = np.zeros((D_REL, REL_EXTENT), dtype=np.float32)
+    sink = np.zeros((1, HEADS), dtype=np.float32)
+    k = np.zeros((1, 3 * BN, KV_HEADS, HEAD_DIM), dtype=np.float32)
+    v = np.zeros_like(k)
+    # Split 1 begins with a full tile whose dot products overflow FP32.
+    q[..., 0] = 2.0**70
+    k[:, BN:2 * BN, :, 0] = -(2.0**70)
+    v[:, BN:2 * BN] = -1
+    v[:, 2 * BN:] = 2
+    return positions, (q, r, proj, sink, np.zeros_like(q), k, v)
+
+
+def assert_bm20_overflow_recovery(out, ref, o, m, l):
+    np.testing.assert_array_equal(out, ref)
+    np.testing.assert_array_equal(m, 0)
+    np.testing.assert_array_equal(l[:, 0], BN + 1)
+    np.testing.assert_array_equal(l[:, 1], BN)
+    np.testing.assert_array_equal(o[:, 0], 0)
+    np.testing.assert_array_equal(o[:, 1], 2 * BN)
+
+
 def swa_splits_for_width(width: int, groups: int, pos: int, sm_count: int) -> int:
     choose_splits = swa_bm20_attn_splits if width == BM20_Q else swa_fast_attn_splits
     return choose_splits(groups, pos, SLIDING_WINDOW, sm_count)
@@ -378,6 +403,9 @@ def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> 
             "cases": [case[0] for case in bm20_weighted_prefill_cases()],
             "splits": list(BM20_SPLITS),
             "rel_extents": list(SWA_BM20_TC_REL_EXTENTS),
+            "negative_score_overflow": {
+                "tiles": 3, "splits": 2, "swa_rel_extents": [0, REL_EXTENT], "global_rel_extents": [0],
+            },
             "max_abs_err": BM20_FAST_ORACLE_ATOL,
             "timed_queries": 256,
             "timed_swa_positions": list(SWA_SPLIT_BENCH_POSITIONS),
@@ -1260,20 +1288,34 @@ def check_bm20_fast(driver, fns, device, stream, scale, sm_count) -> dict[str, A
         k, v = (random_bf16((2, stride, KV_HEADS, HEAD_DIM)) for _ in range(2))
         cache = tuple(_np_to_bf16_tensor(a, device) for a in (k, v))
         projection = random_bf16((D_REL, REL_EXTENT))
-        for label, boundaries, slots, positions in bm20_weighted_prefill_cases():
+        overflow_positions, overflow_inputs = bm20_negative_score_overflow_inputs()
+        cases = [
+            *bm20_weighted_prefill_cases(),
+            ("negative_score_overflow", [0, 1], np.zeros_like(overflow_positions), overflow_positions),
+        ]
+        for label, boundaries, slots, positions in cases:
             q, r, sink, gate = inputs(len(positions))
             case_proj, case_k, case_v, case_cache = projection, k, v, cache
             if label == "cancellation_keys":
                 q, r, case_proj, sink, gate, case_k, case_v = bm20_weighted_cancellation_inputs()
                 case_cache = tuple(_np_to_bf16_tensor(a, device) for a in (case_k, case_v))
-            for extent in SWA_BM20_TC_REL_EXTENTS:
-                if label == "cancellation_keys" and extent != REL_EXTENT:
-                    continue
+            overflow = label == "negative_score_overflow"
+            extents = SWA_BM20_TC_REL_EXTENTS
+            split_cases = BM20_SPLITS
+            if overflow:
+                q, r, case_proj, sink, gate, case_k, case_v = overflow_inputs
+                case_cache = tuple(_np_to_bf16_tensor(a, device) for a in (case_k, case_v))
+                extents = (0, REL_EXTENT) if is_swa else (0,)
+                split_cases = (2,)
+            elif label == "cancellation_keys":
+                extents = (REL_EXTENT,)
+            for extent in extents:
                 proj = case_proj[:, :extent]
-                ref = reference_inkling_attn(q, r, proj, sink, gate, case_k, case_v, slots, positions,
-                                            is_sliding=is_swa, rel_extent=extent, scale=scale)
+                with np.errstate(over="ignore"):
+                    ref = reference_inkling_attn(q, r, proj, sink, gate, case_k, case_v, slots, positions,
+                                                is_sliding=is_swa, rel_extent=extent, scale=scale)
                 out = torch.empty_like(_np_to_bf16_tensor(q, device))
-                for splits in BM20_SPLITS:
+                for splits in split_cases:
                     launch, partials, gate_t, lengths = prepare(
                         boundaries, slots, positions, (q, r, proj, sink, gate), case_cache,
                         case_k.shape[1], extent, splits,
@@ -1288,7 +1330,10 @@ def check_bm20_fast(driver, fns, device, stream, scale, sm_count) -> dict[str, A
                                       (len(positions), HEADS // 4, 1), block, 0,
                                       [*partials, gate_t, out, splits], stream)
                         torch.cuda.synchronize(device)
-                        err = float(np.max(np.abs(_bf16_tensor_to_np(out) - ref)))
+                        actual = _bf16_tensor_to_np(out)
+                        if overflow:
+                            assert_bm20_overflow_recovery(actual, ref, *(p.cpu().numpy() for p in partials))
+                        err = float(np.max(np.abs(actual - ref)))
                         if not err <= BM20_FAST_ORACLE_ATOL:
                             raise AssertionError(f"{name}: {label}, extent={extent}, splits={splits}, max_abs_err={err}")
                         errors[name] = err

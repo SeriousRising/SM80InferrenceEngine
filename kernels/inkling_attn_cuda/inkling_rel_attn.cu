@@ -2118,9 +2118,9 @@ __device__ __forceinline__ void inkling_rel_attn_bm20_fast_impl(
                 }
                 tile_max = quad_reduce_max(tile_max);
                 const float next_max = fmaxf(row_max, tile_max);
-                const bool finite_max = UNMASKED || isfinite(next_max);
+                const bool finite_max = isfinite(next_max);
                 const float alpha =
-                    (UNMASKED || (row_norm > 0.0f && finite_max)) ? exp2f(row_max - next_max) : 0.0f;
+                    (finite_max && (UNMASKED || row_norm > 0.0f)) ? exp2f(row_max - next_max) : 0.0f;
                 float tile_sum = 0.0f;
                 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {

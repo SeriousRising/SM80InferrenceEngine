@@ -1561,7 +1561,7 @@ void merge_outputs(const std::vector<float>& o, const std::vector<float>& m,
 
 int main(int argc, char** argv) {
     using device::run_block;
-    assert(argc >= 5 && argc <= 7);
+    assert(argc >= 5 && argc <= 8);
     const std::string dir = argv[1];
     const int mode = std::stoi(argv[2]);
     const bool weighted = mode == 3 || mode == 8;
@@ -1570,7 +1570,8 @@ int main(int argc, char** argv) {
     const bool split_out = mode != 1 && mode != 4;
     const int splits = std::stoi(argv[3]), stride = std::stoi(argv[4]);
     const int width = argc >= 6 ? std::stoi(argv[5]) : 20;
-    const int window = argc == 7 ? std::stoi(argv[6]) : 1024;
+    const int window = argc >= 7 ? std::stoi(argv[6]) : 1024;
+    const int rel_extent = argc == 8 ? std::stoi(argv[7]) : (weighted ? window : 1024);
     auto read_bf = [&](const char* name) { return read_bin<__nv_bfloat16>(dir + "/" + name + ".bin"); };
     if (mode == 6) {
         auto o = read_bin<float>(dir + "/o.bin"), m = read_bin<float>(dir + "/m.bin"),
@@ -1610,7 +1611,7 @@ int main(int argc, char** argv) {
                     run_block([&] { fn(
                         q.data(), r.data(), proj.data(), sink.data(), k.data(), v.data(), slots.data(),
                         pos.data(), starts.data(), lens.data(), o.data(), m.data(), l.data(),
-                        stride, window, 1024, splits, scale); });
+                        stride, window, rel_extent, splits, scale); });
                 }
             } else if (swa && width == 1) {
                 blockIdx = {grp, kh, 0};
@@ -1639,7 +1640,7 @@ int main(int argc, char** argv) {
                 run_block([&] { fn(
                     q.data(), r.data(), proj.data(), sink.data(), k.data(), v.data(), slots.data(),
                     pos.data(), starts.data(), lens.data(), o.data(), m.data(), l.data(),
-                    stride, weighted ? window : 1024, splits, scale);
+                    stride, rel_extent, splits, scale);
                 }, width == 80 ? 256 : 128);
                 if (weighted && grp == 0 && split == 0 && starts.size() > 1) {
                     assert(std::isnan(l[starts.front() * splits * 24 + kh * 3]));
@@ -2916,6 +2917,41 @@ int main() {
                                 np.testing.assert_array_equal(l[wrong_slot_row, 1:], 0)
                                 self.assertTrue(np.isneginf(m[l == 0]).all())
                                 np.testing.assert_array_equal(o[l == 0], 0)
+
+    def test_bm20_split_recovers_after_negative_score_overflow(self) -> None:
+        pos, (q, r, proj, sink, gate, k, v) = test_inkling_attn_cuda.bm20_negative_score_overflow_inputs()
+        slots = np.zeros_like(pos)
+        heads = slice(9, 12)
+        splits = 2
+        shape = (len(pos), splits, 24)
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            exe = self._build_host_attention(d)
+            for name, data in (("q", q), ("r", r), ("rel_proj", proj), ("sink", sink),
+                               ("gate", gate), ("k", k), ("v", v)):
+                _f32_to_bf16_u16(data).tofile(d / f"{name}.bin")
+            for name, data in (("slots", slots), ("pos", pos), ("starts", [0]), ("lens", [len(pos)])):
+                np.asarray(data, dtype=np.int32).tofile(d / f"{name}.bin")
+
+            for is_swa, extent, modes in ((True, 0, (2, 7)), (True, 1024, (2, 7)), (False, 0, (3, 8))):
+                with np.errstate(over="ignore"):
+                    ref = test_inkling_attn_cuda.reference_inkling_attn(
+                        q[:, heads], r[:, heads], proj, sink[:, heads], gate[:, heads],
+                        k[:, :, 3:4], v[:, :, 3:4], slots, pos, is_sliding=is_swa, rel_extent=extent,
+                    )
+                for mode in modes:
+                    with self.subTest(is_swa=is_swa, extent=extent, mode=mode):
+                        subprocess.run(
+                            [str(exe), str(d), str(mode), str(splits), str(k.shape[1]),
+                             "20", "1024", str(extent)], check=True,
+                        )
+                        out = _bf16_u16_to_f32(np.fromfile(d / "out.bin", dtype=np.uint16)).reshape(q.shape)
+                        o = np.fromfile(d / "o.bin", np.float32).reshape(*shape, 128)
+                        m = np.fromfile(d / "m.bin", np.float32).reshape(shape)
+                        l = np.fromfile(d / "l.bin", np.float32).reshape(shape)
+                        test_inkling_attn_cuda.assert_bm20_overflow_recovery(
+                            out[:, heads], ref, o[:, :, heads], m[:, :, heads], l[:, :, heads],
+                        )
 
     def test_bm80_cuda_host_fragment_and_merge_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
