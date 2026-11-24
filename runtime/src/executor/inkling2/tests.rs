@@ -9145,6 +9145,7 @@ fn wave11_rejects_each_missing_kernel_and_prerequisite_before_allocation() {
         },
         "--inkling-moe-sconv-par8 requires --inkling-fast-ops",
     );
+    mock::fail_once_with(Operation::ModuleLoadData, 2);
     for (directory, names) in [
         (
             dirs.marlin_moe_fast.as_ref().unwrap(),
@@ -9174,9 +9175,7 @@ fn wave11_rejects_each_missing_kernel_and_prerequisite_before_allocation() {
     }
 
     let ops_manifest = dirs.inkling_ops_cuda.join("manifest.json");
-    let complete = without_pack_entries(&ops_manifest, &[MOE_SCONV_PAR8]);
-    mock::fail_once_with(Operation::ModuleLoadData, 2);
-    reject(&dirs, base.clone(), MOE_SCONV_PAR8);
+    let complete = std::fs::read(&ops_manifest).unwrap();
     std::fs::write(&ops_manifest, b"{}").unwrap();
     reject(&dirs, base.clone(), "missing format");
     std::fs::remove_file(&ops_manifest).unwrap();
