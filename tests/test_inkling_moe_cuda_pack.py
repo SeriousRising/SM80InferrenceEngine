@@ -32,6 +32,8 @@ ALIGN_PTXAS_RESOURCES = {
     "marlin_moe_align64_fast_e128_k8": (46, 8_992),
     "router_sigmoid_top8_align8_m64_e128_k8_cuda": (41, 11_028),
     "router_sigmoid_top8_align16_m64_e128_k8_cuda": (41, 11_028),
+    "router_sigmoid_top8_align8_m64_fast_e128_k8_cuda": (48, 11_028),
+    "router_sigmoid_top8_align16_m64_fast_e128_k8_cuda": (48, 11_028),
 }
 PTXAS_RECORD = """\
 ptxas info    : Compiling entry function '{name}' for 'sm_80'
@@ -104,6 +106,7 @@ CPP17_SHIM_HEADER = r'''
 #include <vector>
 
 #define __global__
+#define __launch_bounds__(threads)
 #define __device__
 #define __forceinline__ inline
 #define __host__
@@ -222,6 +225,8 @@ alignas(16) int4 g_dynamic_smem[4096];
 
 static inline void __trap() { std::abort(); }
 static inline void __syncthreads() { g_block_barrier->arrive_and_wait(); }
+static inline void __syncwarp() { g_warp_barriers[threadIdx.x / 32]->arrive_and_wait(); }
+static inline int4 make_int4(int x, int y, int z, int w) { return {x, y, z, w}; }
 
 static inline unsigned atomicAdd(uint32_t* p, unsigned x) {
   return __atomic_fetch_add(p, x, __ATOMIC_RELAXED);
@@ -492,6 +497,8 @@ class InklingMoeCudaPackTest(unittest.TestCase):
                 "router_sigmoid_top8_align16_e128_k8_cuda",
                 "router_sigmoid_top8_align8_m64_e128_k8_cuda",
                 "router_sigmoid_top8_align16_m64_e128_k8_cuda",
+                "router_sigmoid_top8_align8_m64_fast_e128_k8_cuda",
+                "router_sigmoid_top8_align16_m64_fast_e128_k8_cuda",
             ]
             self.assertEqual([k["name"] for k in manifest["kernels"]], expected_names)
 
@@ -522,8 +529,9 @@ class InklingMoeCudaPackTest(unittest.TestCase):
                         "expert_ids", "total_tokens_post_pad", "route_scale", "logits_stride",
                         "tokens", "max_num_tokens_padded", "max_num_m_blocks",
                     ])
-                    self.assertEqual((kernel["num_warps"], kernel["shared_memory_bytes"]), (32 if fast_align else 8, 0))
-                    self.assertEqual(kernel["constexprs"]["MAX_TOKENS"], 64 if fast_align else 16)
+                    warps = 32 if "_m64_e128_" in kernel["name"] else 8
+                    self.assertEqual((kernel["num_warps"], kernel["shared_memory_bytes"]), (warps, 0))
+                    self.assertEqual(kernel["constexprs"]["MAX_TOKENS"], 64 if "_m64_" in kernel["name"] else 16)
                 if kernel["name"].startswith("marlin_moe_align"):
                     block_size = next(m for m in (8, 16, 32, 64) if f"align{m}_" in kernel["name"])
                     self.assertEqual(kernel["constexprs"]["MOE_BLOCK_SIZE"], block_size)
@@ -551,12 +559,14 @@ class InklingMoeCudaPackTest(unittest.TestCase):
     def test_sm80_build_has_no_spills_or_stack_frame(self):
         with tempfile.TemporaryDirectory() as tmp:
             manifest = inkling_moe_cuda.build_inkling_moe_cuda(Path(tmp))
-        self.assertEqual(len(manifest["kernels"]), 37)
+        self.assertEqual(len(manifest["kernels"]), 39)
         for kernel in manifest["kernels"]:
             stats = kernel["ptxas"]
             self.assertEqual(
                 (stats["stack_frame_bytes"], stats["spill_stores_bytes"], stats["spill_loads_bytes"]),
                 (0, 0, 0), kernel["name"])
+            if "_m64_fast_e128_k8_cuda" in kernel["name"]:
+                self.assertLessEqual(stats["smem_bytes"], 11_028)
             if kernel["name"].startswith("marlin_moe_align"):
                 self.assertLessEqual(stats["smem_bytes"], 24 * 1024)
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
@@ -622,7 +632,7 @@ class InklingMoeCudaPackTest(unittest.TestCase):
             )
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(len(payload["kernels"]), 37)
+            self.assertEqual(len(payload["kernels"]), 39)
             self.assertEqual(payload["parity_m_values"], [1, 5, 8, 16, 32, 65, 80, 256, 512, 513, 777, 1024])
             self.assertTrue({0, 1, 31, 63, 64, 65, 512, 1024}.issubset(payload["align_m_values"]))
             self.assertEqual(payload["align_block_sizes"], [8, 16, 32, 64])
@@ -661,9 +671,11 @@ class InklingMoeCudaPackTest(unittest.TestCase):
                                    return_value={}) as execute, mock.patch("builtins.print"):
                 test_inkling_moe_cuda.main(["--execute", "--device", "3", "--kernels", str(ink),
                                             "--marlin-kernels", str(stock),
-                                            "--marlin-fast-kernels", str(renamed)])
+                                            "--marlin-fast-kernels", str(renamed),
+                                            "--router-m64-1warp-kernels", str(root / "archive")])
                 execute.assert_called_once_with(ink, device_idx=3, marlin_kernels=stock,
-                                                marlin_fast_kernels=renamed)
+                                                marlin_fast_kernels=renamed,
+                                                router_m64_1warp_kernels=root / "archive")
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "requires CPU PyTorch tensors")
     def test_nvfp4_launch_pairs_match_grids_and_repoison_scratch(self):
@@ -1181,6 +1193,182 @@ int main(int argc, char** argv) {
                 trapped = subprocess.run([str(root / "test_align"), block], capture_output=True, timeout=120)
                 self.assertEqual(trapped.returncode, -signal.SIGABRT, block)
 
+    def test_cpp17_host_router_align_m64_fast_differential(self):
+        cpp_main = r'''
+constexpr int stride = 193;
+constexpr int experts = 128;
+constexpr int topk = 8;
+constexpr int poison = -777;
+constexpr float route_scale = 6.375f;
+
+struct Outputs {
+  std::array<int32_t, 64 * topk + 1> ids;
+  std::array<float, 64 * topk + 1> weights;
+  alignas(16) std::array<int32_t, 64 * topk + experts * 15 + 4> sorted;
+  std::array<int32_t, 64 + experts + 1> blocks;
+  int32_t total;
+
+  Outputs() : total(poison) {
+    ids.fill(poison);
+    weights.fill(poison);
+    sorted.fill(poison);
+    blocks.fill(poison);
+  }
+
+  void check(const Outputs& ref) const {
+    assert(ids == ref.ids);
+    assert(std::memcmp(weights.data(), ref.weights.data(), weights.size() * sizeof(float)) == 0);
+    assert(sorted == ref.sorted);
+    assert(blocks == ref.blocks);
+    assert(total == ref.total);
+  }
+};
+
+void reference_router(const __nv_bfloat16* logits, const float* bias, int m, Outputs& ref) {
+  for (int row = 0; row < m; ++row) {
+    std::array<float, experts> scores, biased;
+    std::array<int, experts> order;
+    bool finite = true;
+    for (int e = 0; e < experts; ++e) {
+      const float x = __bfloat162float(logits[row * stride + e]);
+      scores[e] = 1.0f / (1.0f + expf(-x));
+      biased[e] = scores[e] + bias[e];
+      order[e] = e;
+      finite &= isfinite(x) && isfinite(biased[e]);
+    }
+    if (finite) {
+      std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return biased[a] > biased[b];
+      });
+    }
+    float sum = 0;
+    for (int rank = 0; rank < topk; ++rank) sum += scores[order[rank]];
+    for (int rank = 0; rank < topk; ++rank) {
+      const int pair = row * topk + rank;
+      ref.ids[pair] = order[rank];
+      ref.weights[pair] = finite ? (scores[order[rank]] / (sum + 1e-20f)) * route_scale
+                                 : __int_as_float(0x7fc00000);
+    }
+  }
+}
+
+void reference_align(int pairs, int tile, int offset, int max_blocks, Outputs& ref) {
+  int pos = 0;
+  for (int expert = 0; expert < experts; ++expert) {
+    const int start = pos;
+    for (int pair = 0; pair < pairs; ++pair) {
+      if (ref.ids[pair] == expert) ref.sorted[offset + pos++] = pair;
+    }
+    while (pos % tile) ref.sorted[offset + pos++] = pairs;
+    for (int i = start; i < pos; i += tile) ref.blocks[i / tile] = expert;
+  }
+  ref.total = pos;
+  std::fill(ref.blocks.begin() + pos / tile, ref.blocks.begin() + max_blocks, -1);
+}
+
+int main() {
+  std::array<__nv_bfloat16, 64 * stride> logits;
+  std::array<float, experts> bias{};
+  for (int row = 0; row < 64; ++row) {
+    for (int e = 0; e < stride; ++e) {
+      float x = row == 0 ? 0.0f : ((row * 37 + e * 13 + row * e * 3) % 257 - 128) / 16.0f;
+      logits[row * stride + e] = __float2bfloat16_rn(e < experts ? x : INFINITY);
+    }
+  }
+  logits[stride + 33] = __float2bfloat16_rn(NAN);
+  logits[2 * stride + 9] = __float2bfloat16_rn(-INFINITY);
+
+  int parity_cases = 0;
+  int trap_cases = 0;
+  for (int tile : {8, 16}) {
+    const auto kernel = tile == 8 ? router_sigmoid_top8_align8_m64_fast_e128_k8_cuda
+                                  : router_sigmoid_top8_align16_m64_fast_e128_k8_cuda;
+    auto launch = [&](int m, int capacity, int max_blocks, int offset, int threads, bool trap) {
+      Outputs got;
+      std::atomic<int> trapped{0};
+      launch_grid({1, 1, 1}, {threads, 1, 1}, [&]() {
+        try {
+          kernel(logits.data(), bias.data(), got.ids.data(), got.weights.data(),
+                 got.sorted.data() + offset, got.blocks.data(), &got.total,
+                 route_scale, stride, m, capacity, max_blocks);
+        } catch (const CudaTrap&) {
+          ++trapped;
+        }
+      });
+      assert(trapped == (trap ? threads : 0));
+      if (trap) {
+        got.check(Outputs{});
+        ++trap_cases;
+      }
+      return got;
+    };
+
+    constexpr int m_values[] = {0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 56, 63, 64};
+    for (int i = 0; i < 13; ++i) {
+      const int m = m_values[i], offset = i % 4;
+      Outputs ref;
+      reference_router(logits.data(), bias.data(), m, ref);
+      if (m) {
+        for (int rank = 0; rank < topk; ++rank) assert(ref.ids[rank] == rank);
+      }
+      const int max_blocks = m == 64 ? 64 + experts : 145;
+      reference_align(m * topk, tile, offset, max_blocks, ref);
+      launch(m, ref.total, max_blocks, offset, 256, false).check(ref);
+      ++parity_cases;
+      if (m == 64) {
+        launch(m, ref.total - 1, max_blocks, offset, 256, true);
+        launch(m, ref.total, ref.total / tile - 1, offset, 256, true);
+        std::fill(ref.blocks.begin() + ref.total / tile, ref.blocks.end(), poison);
+        launch(m, ref.total, ref.total / tile, offset, 256, false).check(ref);
+        ++parity_cases;
+      }
+    }
+    launch(-1, 0, 0, 0, 256, true);
+    launch(65, 0, 0, 0, 256, true);
+    launch(1, 0, 0, 0, 128, true);
+    launch(0, -1, 0, 0, 256, true);
+    launch(0, 0, -1, 0, 256, true);
+
+    // The router emits distinct experts per row. Exercise 512 equal IDs at the aligner boundary.
+    Outputs ref;
+    std::fill_n(ref.ids.begin(), 512, 127);
+    Outputs got = ref;
+    reference_align(512, tile, 3, 128, ref);
+    launch_grid({1, 1, 1}, {256, 1, 1}, [&]() {
+      if (tile == 8) {
+        align_m64_fast<8>(got.ids.data(), got.sorted.data() + 3, got.blocks.data(),
+                          &got.total, 512, 512, 128);
+      } else {
+        align_m64_fast<16>(got.ids.data(), got.sorted.data() + 3, got.blocks.data(),
+                           &got.total, 512, 512, 128);
+      }
+    });
+    got.check(ref);
+    ++parity_cases;
+  }
+  std::cout << parity_cases << " parity cases, " << trap_cases << " trap cases\n";
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "router_align_m64_fast.cpp"
+            executable = source.with_suffix("")
+            source.write_text(
+                CPP17_SHIM_HEADER + "\n#include <iostream>\n"
+                "struct CudaTrap {};\n#define __trap() throw CudaTrap{}\n"
+                + _extract_inkling_moe_source_for_host() + cpp_main,
+                encoding="utf-8",
+            )
+            comp = subprocess.run(
+                ["g++", "-std=c++17", "-O2", "-pthread", "-fno-pie", "-no-pie",
+                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                 str(source), "-o", str(executable)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+            run = subprocess.run([str(executable)], capture_output=True, text=True, timeout=240)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertEqual(run.stdout.strip(), "30 parity cases, 14 trap cases")
+
     def test_cpp17_host_align64_checks_capacity_and_fills_unused_experts(self):
         cpp_main = r'''
 #include "cpp17_shim.hpp"
@@ -1188,9 +1376,6 @@ int main(int argc, char** argv) {
 #include <sys/mman.h>
 #include <unistd.h>
 
-static void __syncwarp() {
-  g_warp_barriers[threadIdx.x / 32]->arrive_and_wait();
-}
 static int __shfl_sync(unsigned mask, int value, int lane) {
   assert(mask == 0xffffffffu);
   const int warp_base = threadIdx.x & ~31;
@@ -1200,8 +1385,6 @@ static int __shfl_sync(unsigned mask, int value, int lane) {
   __syncwarp();
   return result;
 }
-static int4 make_int4(int x, int y, int z, int w) { return {x, y, z, w}; }
-#define __launch_bounds__(threads)
 #define __CUDACC__
 #include "repack_body.inc"
 
