@@ -902,7 +902,7 @@ for _name, (_output, _columns, _batched) in SKINNY_LAYOUTS.items():
         _args += [("batch_count", "i32"), ("x_stride", "i64"),
                   ("w_stride", "i64"), ("out_stride", "i64")]
     _grid_x = "N" if _columns == 1 else f"cdiv(N, {_columns})"
-    _grid_y = "batch_count" if _batched else "1"
+    _grid_y = "B" if _batched else "1"
     KERNEL_CONFIGS.append((_name, SKINNY_CUBIN_NAME, _args, 4, 0, f"({_grid_x}, {_grid_y}, 1)", {}))
 
 IK54_RESOURCE_LIMITS = {

@@ -624,7 +624,7 @@ def _validate_rust_grid_syntax(grid: str) -> None:
     inner = grid[1:-1]
     tokens = re.findall(r"[A-Za-z_]+|\d+|[^\s]", inner)
     for tok in tokens:
-        if tok in ("cdiv", "M", "B", "N", "batch_count", "(", ")", ",", "*"):
+        if tok in ("cdiv", "M", "B", "N", "(", ")", ",", "*"):
             continue
         assert tok.isdigit() and int(tok) > 0, f"invalid grid token {tok!r} in {grid}"
 
@@ -958,8 +958,8 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
         shapes = [
             ("bf16_gemm_skinny_bf16_cuda", "*bf16", "(cdiv(N, 4), 1, 1)", False),
             ("bf16_gemm_skinny_f32_cuda", "*fp32", "(cdiv(N, 4), 1, 1)", False),
-            ("bf16_gemm_skinny_batched_smalln_bf16_cuda", "*bf16", "(N, batch_count, 1)", True),
-            ("bf16_gemm_skinny_batched_k64_f32_cuda", "*fp32", "(cdiv(N, 16), batch_count, 1)", True),
+            ("bf16_gemm_skinny_batched_smalln_bf16_cuda", "*bf16", "(N, B, 1)", True),
+            ("bf16_gemm_skinny_batched_k64_f32_cuda", "*fp32", "(cdiv(N, 16), B, 1)", True),
         ]
         self.assertCountEqual(inkling_ops_cuda.IK54_RESOURCE_LIMITS, (name for name, *_ in shapes))
         for name, out, grid, batched in shapes:
