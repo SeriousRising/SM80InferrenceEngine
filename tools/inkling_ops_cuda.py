@@ -1,6 +1,6 @@
 """Build the raw-CUDA SM80 Inkling-2-Mini & DSpark pack.
 
-Pass --execute on an approved SM80 GPU to check the Wave-13 skinny GEMM and small-M AttentionResidual kernels.
+Pass --execute on an approved SM80 GPU to check the skinny GEMM and small-M AttentionResidual kernels.
 """
 
 from __future__ import annotations
@@ -31,12 +31,14 @@ SKINNY_CUBIN_NAME = "bf16_gemm_skinny.cubin"
 
 SMALLM_SOURCE_FILE = SOURCE_DIR / "attn_residual_smallm.cu"
 SMALLM_CUBIN_NAME = "attn_residual_smallm.cubin"
+TC_REG_CUBIN_NAME = "bf16_gemm_tc_reg.cubin"
 
 CUBIN_SOURCES = {
     OPS_CUBIN_NAME: OPS_SOURCE_FILE,
     TOPK_CUBIN_NAME: TOPK_SOURCE_FILE,
     SKINNY_CUBIN_NAME: SKINNY_SOURCE_FILE,
     SMALLM_CUBIN_NAME: SMALLM_SOURCE_FILE,
+    TC_REG_CUBIN_NAME: SOURCE_DIR / "bf16_gemm_tc_reg.cu",
 }
 
 # Inkling-2-Mini & DSpark fixed dimensions
@@ -937,7 +939,21 @@ KERNEL_CONFIGS.extend(
     for name, legacy in IK55_LEGACY.items()
 )
 IK55_RESOURCE_LIMITS = dict.fromkeys(IK55_LEGACY, (113, 2048))
-RESOURCE_LIMITS = IK47_RESOURCE_LIMITS | IK54_RESOURCE_LIMITS | IK55_RESOURCE_LIMITS
+
+TC_REG_LAYOUTS = {
+    "bf16_gemm_tc_reg_bf16_cuda": ("bf16", 8, False),
+    "bf16_gemm_tc_reg_f32_cuda": ("fp32", 8, False),
+}
+for _name, (_output, _columns, _) in TC_REG_LAYOUTS.items():
+    _args = [
+        ("x_ptr", "*bf16"), ("w_ptr", "*bf16"), ("out_ptr", f"*{_output}"),
+        ("M", "i32"), ("N", "i32"), ("K", "i32"),
+    ]
+    KERNEL_CONFIGS.append((_name, TC_REG_CUBIN_NAME, _args, 1, 0, f"(cdiv(N, {_columns}), 1, 1)", {}))
+
+IK61_RESOURCE_LIMITS = dict.fromkeys(TC_REG_LAYOUTS, (64, 0))
+RESOURCE_LIMITS = IK47_RESOURCE_LIMITS | IK54_RESOURCE_LIMITS | IK55_RESOURCE_LIMITS | IK61_RESOURCE_LIMITS
+GEMM_LAYOUTS = SKINNY_LAYOUTS | TC_REG_LAYOUTS
 
 IK55_CASES = [
     dict(m=1, h=HIDDEN_SIZE, nb=nb, nq=nq, normalize=normalize)
@@ -1179,6 +1195,19 @@ def skinny_parity_cases() -> Iterator[tuple[str, dict[str, int | bool]]]:
             }
 
 
+def tc_reg_parity_cases() -> Iterator[tuple[str, dict[str, int | bool]]]:
+    for name in TC_REG_LAYOUTS:
+        for m, n, k in ((1, 1024, 2304), (4, 2304, 3072), (8, 6552, 2304), (16, 200704, 272)):
+            yield name, dict(m=m, n=n, k=k, batch=1, model_shape=True)
+        for m, n, k in (
+            (1, 1, 16), (4, 7, 32), (5, 257, 272), (8, 8, 64), (9, 17, 48),
+            (16, 9, 80), (9, 257, 264), (16, 3, 7),
+        ):
+            yield name, dict(m=m, n=n, k=k, batch=1)
+        for x_offset, w_offset in ((1, 0), (0, 1)):
+            yield name, dict(m=9, n=11, k=64, batch=1, x_offset=x_offset, w_offset=w_offset)
+
+
 def check_skinny_gemm(
     io: Any, name: str, *, m: int, n: int, k: int, batch: int,
     x_offset: int = 0, w_offset: int = 0, stride_pad: int = 8,
@@ -1188,7 +1217,7 @@ def check_skinny_gemm(
 
     from tools.test_inkling_ops_cuda import _bf16_bits
 
-    output_type, columns, batched = SKINNY_LAYOUTS[name]
+    output_type, columns, batched = GEMM_LAYOUTS[name]
     gx = (n + columns - 1) // columns
     if model_shape and sample_model:
         gx = min(gx, 2)
@@ -1230,12 +1259,13 @@ def check_skinny_gemm(
 def check_skinny_guards(io: Any, name: str) -> None:
     import numpy as np
 
-    output_type, _, batched = SKINNY_LAYOUTS[name]
+    output_type, _, batched = GEMM_LAYOUTS[name]
     dtype = np.uint16 if output_type == "bf16" else np.float32
     values = io.upload(np.full(9, 0x3f80, dtype=np.uint16))
     sentinel = np.full(9, 1000, dtype=dtype)
     out = io.upload(sentinel)
-    cases = [(0, 1, 1, 1), (-1, 1, 1, 1), (9, 1, 1, 1), (1, 0, 1, 1), (1, 1, 0, 1)]
+    invalid_m = 17 if name in TC_REG_LAYOUTS else 9
+    cases = [(0, 1, 1, 1), (-1, 1, 1, 1), (invalid_m, 1, 1, 1), (1, 0, 1, 1), (1, 1, 0, 1)]
     if batched:
         cases += [(1, 1, 1, 0), (1, 1, 1, -1)]
     for m, n, k, b in cases:
@@ -1268,10 +1298,11 @@ def run_skinny_gpu_parity(out: Path, device_index: int) -> None:
 
     driver = Driver()
     io = SkinnyGpuParity(torch, device, driver, driver.load_pack(out))
-    counts = dict.fromkeys(SKINNY_LAYOUTS, 0)
-    for name, case in skinny_parity_cases():
-        check_skinny_gemm(io, name, **case)
-        counts[name] += 1
+    counts = dict.fromkeys(GEMM_LAYOUTS, 0)
+    for cases in (skinny_parity_cases(), tc_reg_parity_cases()):
+        for name, case in cases:
+            check_skinny_gemm(io, name, **case)
+            counts[name] += 1
     for name, count in counts.items():
         check_skinny_guards(io, name)
         print(f"{name}: {count} exact parity cases and invalid-dimension guards passed")
@@ -1351,7 +1382,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out", "--build-dir", type=Path, required=True)
     parser.add_argument("--nvcc", type=str, default=None)
     parser.add_argument("--no-check-spills", action="store_true")
-    parser.add_argument("--execute", action="store_true", help="run Wave-13 skinny GEMM and small-M AttnRes parity on SM80")
+    parser.add_argument("--execute", action="store_true", help="run skinny GEMM and small-M AttnRes parity on SM80")
     parser.add_argument("--device", type=int, default=0)
     return parser.parse_args(argv)
 
