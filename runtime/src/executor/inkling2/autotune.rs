@@ -5,6 +5,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let buckets = [1, 4, 8, 16, 32, 56];
         let mut rows = buckets
             .into_iter()
+            .map(|m| m as usize)
             .filter(|&m| m <= self.options.max_step_tokens)
             .collect::<Vec<_>>();
         if rows.last() != Some(&self.options.max_step_tokens) {
@@ -163,26 +164,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
         }
 
-        let max_rows = max_startup_logit_rows(&self.options, self.max_verify_len);
-        let mut logit_rows: Vec<_> = buckets.into_iter().filter(|&m| m <= max_rows).collect();
-        if self.options.prefill_last_row_logits && logit_rows.last() != Some(&max_rows) {
-            logit_rows.push(max_rows);
-        }
-        for m in logit_rows {
-            if self
-                .options
-                .skinny_gemm_kernel([m, VOCAB_SIZE, h], GemmOutput::F32)
-                .is_some()
-            {
-                continue;
-            }
+        for m in startup_autotune_logit_rows(&self.options, self.max_verify_len, &buckets) {
             self.blas.autotune_shape_f32(
                 &self.stream,
                 &s.cublas_workspace,
                 &s.final_normed_bf16,
                 &self.weights.unembed,
                 &s.logits_f32,
-                m as u32,
+                m,
                 VOCAB_SIZE as u32,
                 h as u32,
             )?;

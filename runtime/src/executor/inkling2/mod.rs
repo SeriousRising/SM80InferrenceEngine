@@ -252,19 +252,51 @@ fn max_logit_rows(options: &Inkling2ExecutorOptions, max_verify_len: usize) -> u
     }
 }
 
-fn max_startup_logit_rows(options: &Inkling2ExecutorOptions, max_verify_len: usize) -> usize {
-    if !options.prefill_last_row_logits {
-        return options.max_step_tokens;
+fn startup_logit_rows(
+    options: &Inkling2ExecutorOptions,
+    max_verify_len: usize,
+    serve_graph_only: bool,
+) -> impl DoubleEndedIterator<Item = usize> + Clone {
+    let mut max_rows = max_logit_rows(options, max_verify_len);
+    if serve_graph_only {
+        max_rows = max_rows.min(FULL_GRAPH_MAX_M);
     }
-    // Last-row prefill and decode emit at most one row per slot. Verify can emit more.
-    let verify_rows = options
+    let max_verify_rows = options
         .startup_max_verify_rows
         .unwrap_or(max_verify_len)
         .min(max_verify_len);
-    options
-        .max_slots
-        .saturating_mul(verify_rows.max(1))
-        .min(options.max_step_tokens)
+    let min_verify_rows = options
+        .startup_min_verify_rows
+        .or(options.startup_max_verify_rows)
+        .unwrap_or(2)
+        .max(2);
+    let slots = options.max_slots;
+    (1..=max_rows).filter(move |&m| {
+        if (!serve_graph_only && !options.prefill_last_row_logits) || m <= slots {
+            return true;
+        }
+        // Standalone verify accepts mixed lengths. Serve graphs capture uniform batches only.
+        if !serve_graph_only && options.startup_max_verify_rows.is_none() {
+            return m <= slots.saturating_mul(max_verify_rows);
+        }
+        (min_verify_rows..=max_verify_rows).any(|len| m.is_multiple_of(len) && m / len <= slots)
+    })
+}
+
+fn startup_autotune_logit_rows<'a>(
+    options: &'a Inkling2ExecutorOptions,
+    max_verify_len: usize,
+    buckets: &'a [u32],
+) -> impl Iterator<Item = u32> + 'a {
+    let rows = startup_logit_rows(options, max_verify_len, false);
+    let max_rows = rows.clone().next_back();
+    rows.filter_map(move |m| {
+        ((Some(m) == max_rows || buckets.contains(&(m as u32)))
+            && options
+                .skinny_gemm_kernel([m, VOCAB_SIZE, HIDDEN_SIZE], GemmOutput::F32)
+                .is_none())
+        .then_some(m as u32)
+    })
 }
 
 fn logits_f32_elements(options: &Inkling2ExecutorOptions, max_verify_len: usize) -> usize {
@@ -288,9 +320,11 @@ pub struct Inkling2ExecutorOptions {
     pub nvfp4_exact_smem: bool,
     pub fused_projections: bool,
     pub prefill_last_row_logits: bool,
-    /// Caller-configured verify rows per slot, used to bound startup LM-head planning.
-    /// Defaults to the package limit. Set to one when drafting is disabled.
+    /// Fixed verify rows per slot, or the upper bound for adaptive drafting.
+    /// Set to one when drafting is disabled. `None` allows standalone mixed-length verify.
     pub startup_max_verify_rows: Option<usize>,
+    /// Lower bound for adaptive verify rows per slot, including the anchor.
+    pub startup_min_verify_rows: Option<usize>,
     pub greedy_argmax_fast: bool,
     pub fast_message_gate: bool,
     pub prefill_bm5_attn: bool,
@@ -364,6 +398,7 @@ impl Default for Inkling2ExecutorOptions {
             fused_projections: false,
             prefill_last_row_logits: false,
             startup_max_verify_rows: None,
+            startup_min_verify_rows: None,
             greedy_argmax_fast: false,
             fast_message_gate: false,
             prefill_bm5_attn: false,
@@ -1843,10 +1878,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
             executor.autotune_cublaslt()?;
         }
         if executor.options.serve_graph_buckets {
-            let max_logits = max_startup_logit_rows(&executor.options, max_verify_len);
+            let graph_logits: HashSet<_> =
+                startup_logit_rows(&executor.options, max_verify_len, true).collect();
             for m in SERVE_GRAPH_WARMUP_MS {
                 if m <= executor.options.max_step_tokens {
-                    let logit_rows = if m <= max_logits { m } else { 0 };
+                    let logit_rows = if graph_logits.contains(&m) { m } else { 0 };
                     executor.preplan_blas_for_step(m, logit_rows)?;
                 }
             }
@@ -7774,27 +7810,17 @@ fn run_startup_cublaslt_autotune<'ctx>(
         }
     }
 
-    let max_logits = max_startup_logit_rows(options, max_verify_len) as u32;
-    ms.retain(|&m| m <= max_logits);
-    if ms.last() != Some(&max_logits) {
-        ms.push(max_logits);
-    }
-    for m in ms {
-        if options
-            .skinny_gemm_kernel([m as usize, VOCAB_SIZE, HIDDEN_SIZE], GemmOutput::F32)
-            .is_none()
-        {
-            blas.autotune_shape_f32(
-                stream,
-                &scratch.cublas_workspace,
-                &scratch.final_normed_bf16,
-                &weights.unembed,
-                &scratch.logits_f32,
-                m,
-                VOCAB_SIZE as u32,
-                HIDDEN_SIZE as u32,
-            )?;
-        }
+    for m in startup_autotune_logit_rows(options, max_verify_len, base_ms) {
+        blas.autotune_shape_f32(
+            stream,
+            &scratch.cublas_workspace,
+            &scratch.final_normed_bf16,
+            &weights.unembed,
+            &scratch.logits_f32,
+            m,
+            VOCAB_SIZE as u32,
+            HIDDEN_SIZE as u32,
+        )?;
     }
     Ok(())
 }

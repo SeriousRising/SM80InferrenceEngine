@@ -11341,7 +11341,7 @@ fn wave15_autotune_and_warmup_only_plan_reachable_lm_head_rows() {
             (1, 0, 80, &[][..]),
             (4, 0, 512, &[][..]),
             (4, 1, 80, if modern { &[8][..] } else { &[6, 8][..] }),
-            (4, 3, 5, &[5][..]),
+            (4, 3, 5, &[][..]),
         ] {
             // M4-only returns dense and MessageGate GEMMs above M=4 to cuBLASLt.
             let max_head = (slots * (drafts + 1)).min(max_step);
@@ -11414,6 +11414,132 @@ fn wave15_autotune_and_warmup_only_plan_reachable_lm_head_rows() {
         }
         drop(exec);
     }
+}
+
+#[test]
+fn wave15_fixed_draft_startup_skips_unreachable_lm_head_rows() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave15-fixed-draft-startup");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    blas_mock::reject_heuristic_shapes([[8, VOCAB_SIZE as u64, HIDDEN_SIZE as u64]]);
+
+    for (legacy, modern, serve_graphs) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let options = Inkling2ExecutorOptions {
+            max_slots: 5,
+            startup_max_verify_rows: Some(3),
+            max_step_tokens: 80,
+            cuda_graph: serve_graphs,
+            serve_graph_buckets: serve_graphs,
+            prefill_last_row_logits: true,
+            skinny_bf16_gemm: true,
+            skinny_bf16_m4: true,
+            autotune_cublaslt: modern,
+            cublaslt_autotune_startup: legacy,
+            ..wave11_options(&dir.0)
+        };
+        Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap_or_else(|error| {
+            panic!("legacy={legacy} modern={modern} serve_graphs={serve_graphs}: {error}")
+        });
+    }
+}
+
+#[test]
+fn wave15_startup_rows_allow_shorter_adaptive_and_standalone_verify() {
+    let mut options = Inkling2ExecutorOptions {
+        max_slots: 5,
+        max_step_tokens: 14,
+        prefill_last_row_logits: true,
+        startup_max_verify_rows: Some(3),
+        startup_min_verify_rows: Some(2),
+        ..Inkling2ExecutorOptions::default()
+    };
+    let uniform_rows = [1, 2, 3, 4, 5, 6, 8, 9, 10, 12];
+    for serve_graph_only in [false, true] {
+        assert_eq!(
+            startup_logit_rows(&options, 3, serve_graph_only).collect::<Vec<_>>(),
+            uniform_rows,
+        );
+    }
+
+    options.startup_max_verify_rows = None;
+    options.startup_min_verify_rows = None;
+    assert!(startup_logit_rows(&options, 3, false).eq(1..=14));
+    assert!(startup_logit_rows(&options, 3, true).eq(uniform_rows));
+}
+
+#[test]
+fn wave15_serve_graph_warmup_skips_eager_only_lm_head_rows() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave15-serve-graph-startup");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    blas_mock::reject_heuristic_shapes([[24, VOCAB_SIZE as u64, HIDDEN_SIZE as u64]]);
+    let options = Inkling2ExecutorOptions {
+        max_slots: 1,
+        startup_max_verify_rows: Some(1),
+        max_step_tokens: 80,
+        cuda_graph: true,
+        serve_graph_buckets: true,
+        prefill_last_row_logits: false,
+        ..wave11_options(&dir.0)
+    };
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+    let request = exec.admit().unwrap();
+    blas_mock::clear_calls();
+    let output = exec
+        .step(&[Inkling2StepRequest {
+            request,
+            token_ids: vec![7],
+        }])
+        .unwrap();
+    assert_eq!(output.tokens, 1);
+    assert_eq!(exec.graph_bucket_count(), 1);
+    assert!(
+        !blas_mock::calls()
+            .iter()
+            .any(|call| matches!(call, blas_mock::Call::Heuristic { .. }))
+    );
+}
+
+#[test]
+fn wave15_modern_autotune_caches_max_full_row_lm_head() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave15-max-lm-head");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let options = Inkling2ExecutorOptions {
+        max_step_tokens: 80,
+        prefill_last_row_logits: false,
+        skinny_bf16_tc_reg: true,
+        autotune_cublaslt: true,
+        ..wave11_options(&dir.0)
+    };
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+    let tuned = blas_mock::startup_autotune_shapes();
+    blas_mock::clear_calls();
+    blas_mock::return_no_algorithm();
+    let request = exec.admit().unwrap();
+    let output = exec
+        .step(&[Inkling2StepRequest {
+            request,
+            token_ids: vec![7; 80],
+        }])
+        .unwrap();
+    assert_eq!(output.tokens, 80);
+    assert!(tuned.contains(&(80, VOCAB_SIZE as u64, HIDDEN_SIZE as u64, true)));
+    assert!(
+        !blas_mock::calls()
+            .iter()
+            .any(|call| matches!(call, blas_mock::Call::Heuristic { .. }))
+    );
 }
 
 #[test]

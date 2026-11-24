@@ -223,6 +223,10 @@ fn inkling2_executor_options(
         fast_message_gate: config.inkling_fast_mgate,
         prefill_last_row_logits: config.inkling_prefill_last_logits,
         startup_max_verify_rows: Some(draft_count + 1),
+        startup_min_verify_rows: config
+            .adaptive_mtp_config()
+            .filter(|_| draft_count > 0)
+            .map(|adaptive| adaptive.min_drafts + 1),
         fast_ops: config.inkling_fast_ops,
         fast_ops_v2: config.inkling_fast_ops_v2,
         fast_moe_align: config.inkling_fast_moe_align,
@@ -1621,7 +1625,13 @@ mod tests {
             assert!(options.skinny_bf16_tc_reg);
             assert!(options.skinny_bf16_tc_reg_m4);
             assert_eq!(options.startup_max_verify_rows, Some(drafts + 1));
+            assert_eq!(options.startup_min_verify_rows, None);
         }
+        config.adaptive_mtp = true;
+        config.adaptive_mtp_min_drafts = Some(1);
+        let options = inkling2_executor_options(&config, 5, 2);
+        assert_eq!(options.startup_max_verify_rows, Some(3));
+        assert_eq!(options.startup_min_verify_rows, Some(2));
     }
 
     #[test]
