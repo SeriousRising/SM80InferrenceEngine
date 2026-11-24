@@ -82,6 +82,16 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         directory: &Path,
         config_override: Option<&str>,
     ) -> Result<Self, ExecutorError> {
+        let manifest = KernelManifest::read_native(directory, "marlin_moe_fast")?;
+        Self::load_manifest(ctx, directory, config_override, manifest)
+    }
+
+    pub(super) fn load_manifest(
+        ctx: &'ctx Context,
+        directory: &Path,
+        config_override: Option<&str>,
+        manifest: KernelManifest,
+    ) -> Result<Self, ExecutorError> {
         let forced_config = match config_override {
             None | Some("auto") => None,
             Some(name) => {
@@ -103,18 +113,6 @@ impl<'ctx> MarlinFastBackend<'ctx> {
                 Some(name.to_owned())
             }
         };
-
-        let path = directory.join("manifest.json");
-        let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        let manifest = KernelManifest::parse_any(&text)?;
-        if !manifest.is_native_cuda() {
-            return Err(ExecutorError::Manifest(
-                "marlin_moe_fast kernel set must use sm80-cuda-kernels/v1 format".to_owned(),
-            ));
-        }
 
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
@@ -252,10 +250,6 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         self.gemms
             .iter()
             .any(|cfg| cfg.spec.constexprs["MOE_BLOCK_SIZE"] == 16)
-    }
-
-    pub fn has_kernel(&self, name: &str) -> bool {
-        self.functions.contains_key(name)
     }
 
     pub fn has_m32_kernels(&self) -> bool {

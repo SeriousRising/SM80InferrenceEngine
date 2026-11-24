@@ -14,6 +14,8 @@ use super::super::manifest::{KernelManifest, KernelSpec};
 use super::super::marlin::MarlinLaunch;
 use super::super::marlin_fast::{M64_KERNEL_NAMES, MarlinFastBackend, m64_ctas_per_sm};
 
+use super::Inkling2ExecutorOptions;
+
 const NVFP4_GROUP_SIZE: u32 = 16;
 const NVFP4_STAGES: u32 = 4;
 const MXFP8_GROUP_SIZE: u32 = 32;
@@ -294,6 +296,23 @@ pub(super) const ATTN_RESIDUAL_NORM_VEC4: &str = "attn_residual_rmsnorm_vec4_cud
 pub(super) const MOE_SCONV_PAR8: &str = "static_sconv4_moe_epilogue_par8_cuda";
 pub(super) const MOE_SCONV_ADVANCE_VEC8: &str = "sconv4_advance_state_moe_vec8_cuda";
 
+const FUSED_PROJECTION_OPS: [&str; 4] = [
+    "unpack_qrsg_bf16_cuda",
+    "unpack_kv_bf16_cuda",
+    "message_gate_apply_fg_cuda",
+    "static_sconv4_epilogue_cuda",
+];
+
+const FAST_OPS: [&str; 7] = [
+    "attn_residual_fast_cuda",
+    "attn_residual_rmsnorm_bf16_cuda",
+    "static_sconv4_par_cuda",
+    "static_sconv4_epilogue_par_cuda",
+    "dynamic_sconv4_par_cuda",
+    "sconv4_advance_state_cuda",
+    "sconv4_commit_batched_cuda",
+];
+
 const INKLING_OPS_OPTIONAL: [&str; 56] = [
     SCONV_EPILOGUE_VEC8,
     KV_SCONV_STRIDED_VEC8,
@@ -372,7 +391,32 @@ impl<'ctx> Inkling2Kernels<'ctx> {
     pub(crate) fn load(
         ctx: &'ctx Context,
         dirs: &Inkling2KernelDirs,
+        options: &Inkling2ExecutorOptions,
     ) -> Result<Self, ExecutorError> {
+        let wave11 = options.moe_m64 || options.attnres_vec4 || options.moe_sconv_par8;
+        let read_manifest = |directory: &Path, pack| {
+            KernelManifest::read_native(directory, pack).map_err(|error| match error {
+                ExecutorError::Manifest(_) => error,
+                _ if wave11 => ExecutorError::Manifest(format!("{pack}: {error}")),
+                _ => error,
+            })
+        };
+        let nvfp4_manifest = read_manifest(&dirs.marlin_moe, "marlin_moe")?;
+        let fast_manifest = dirs
+            .marlin_moe_fast
+            .as_ref()
+            .map(|dir| read_manifest(dir, "marlin_moe_fast"))
+            .transpose()?;
+        let moe_manifest = read_manifest(&dirs.inkling_moe_cuda, "inkling_moe_cuda")?;
+        let attn_manifest = read_manifest(&dirs.inkling_attn_cuda, "inkling_attn_cuda")?;
+        let ops_manifest = read_manifest(&dirs.inkling_ops_cuda, "inkling_ops_cuda")?;
+        validate_wave11_manifests(
+            options,
+            fast_manifest.as_ref(),
+            &moe_manifest,
+            &ops_manifest,
+        )?;
+
         let sms = ctx.multi_processor_count()?;
         let max_shared = ctx.max_shared_memory_per_block_optin()?;
         if sms <= 0 || max_shared <= 0 {
@@ -389,6 +433,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             ctx,
             &dirs.marlin_moe,
             "marlin_moe",
+            nvfp4_manifest,
             &NVFP4_GEMM_NAMES
                 .iter()
                 .chain(&NVFP4_REQUIRED_PREPROCESS)
@@ -409,11 +454,12 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         merge_pack(&mut specs, &mut functions, nvfp4_specs, nvfp4_fns)?;
 
         // 2. Optional `marlin_moe_fast` (NVFP4 fast tiles).
-        let nvfp4_fast = match &dirs.marlin_moe_fast {
-            Some(dir) => Some(MarlinFastBackend::load(
+        let nvfp4_fast = match dirs.marlin_moe_fast.as_ref().zip(fast_manifest) {
+            Some((dir, manifest)) => Some(MarlinFastBackend::load_manifest(
                 ctx,
                 dir,
                 dirs.marlin_moe_fast_config.as_deref(),
+                manifest,
             )?),
             None => None,
         };
@@ -423,6 +469,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             ctx,
             &dirs.inkling_moe_cuda,
             "inkling_moe_cuda",
+            moe_manifest,
             &MXFP8_GEMM_NAMES
                 .iter()
                 .chain(&INKLING_MOE_REQUIRED)
@@ -453,6 +500,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             ctx,
             &dirs.inkling_attn_cuda,
             "inkling_attn_cuda",
+            attn_manifest,
             &INKLING_ATTN_REQUIRED,
             &INKLING_ATTN_OPTIONAL,
             validate_inkling_attn_spec,
@@ -466,6 +514,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             ctx,
             &dirs.inkling_ops_cuda,
             "inkling_ops_cuda",
+            ops_manifest,
             &INKLING_OPS_REQUIRED,
             &INKLING_OPS_OPTIONAL,
             validate_inkling_ops_spec,
@@ -510,10 +559,9 @@ impl<'ctx> Inkling2Kernels<'ctx> {
     }
 
     pub(crate) fn has_fused_projection_ops(&self) -> bool {
-        self.has_function("unpack_qrsg_bf16_cuda")
-            && self.has_function("unpack_kv_bf16_cuda")
-            && self.has_function("message_gate_apply_fg_cuda")
-            && self.has_function("static_sconv4_epilogue_cuda")
+        FUSED_PROJECTION_OPS
+            .into_iter()
+            .all(|name| self.has_function(name))
     }
 
     pub(crate) fn has_prefill_bm5_attn(&self) -> bool {
@@ -522,17 +570,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
     }
 
     pub(crate) fn has_fast_ops(&self) -> bool {
-        [
-            "attn_residual_fast_cuda",
-            "attn_residual_rmsnorm_bf16_cuda",
-            "static_sconv4_par_cuda",
-            "static_sconv4_epilogue_par_cuda",
-            "dynamic_sconv4_par_cuda",
-            "sconv4_advance_state_cuda",
-            "sconv4_commit_batched_cuda",
-        ]
-        .into_iter()
-        .all(|name| self.has_function(name))
+        FAST_OPS.into_iter().all(|name| self.has_function(name))
     }
 
     pub(crate) fn has_fast_ops_v2(&self) -> bool {
@@ -613,29 +651,6 @@ impl<'ctx> Inkling2Kernels<'ctx> {
                 .nvfp4_fast
                 .as_ref()
                 .is_some_and(|fast| fast.has_m32_n256_kernels(fuse_swiglu))
-    }
-
-    pub(super) fn validate_m64_moe(&self, fuse_swiglu: bool) -> Result<(), ExecutorError> {
-        let required_count = if fuse_swiglu { 4 } else { 2 };
-        for &name in &M64_KERNEL_NAMES[..required_count] {
-            if !self
-                .nvfp4_fast
-                .as_ref()
-                .is_some_and(|fast| fast.has_kernel(name))
-            {
-                return Err(ExecutorError::Manifest(format!(
-                    "--inkling-moe-m64 requires {name}; rebuild marlin_moe_fast"
-                )));
-            }
-        }
-        for &name in &MXFP8_M64_KERNEL_NAMES[..required_count] {
-            if !self.has_function(name) {
-                return Err(ExecutorError::Manifest(format!(
-                    "--inkling-moe-m64 requires {name}; rebuild inkling_moe_cuda"
-                )));
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn enable_m32_n256_moe(&mut self) {
@@ -1042,29 +1057,97 @@ fn scan_split_waves(base: usize, desired: usize, max_s: usize, slot_cap: usize) 
     best_s as u32
 }
 
+fn validate_wave11_manifests(
+    options: &Inkling2ExecutorOptions,
+    fast: Option<&KernelManifest>,
+    moe: &KernelManifest,
+    ops: &KernelManifest,
+) -> Result<(), ExecutorError> {
+    if options.moe_m64 {
+        let fast = fast.ok_or_else(|| {
+            ExecutorError::Manifest("--inkling-moe-m64 requires --marlin-moe-fast".to_owned())
+        })?;
+        let required_count = if options.moe_fused_swiglu { 4 } else { 2 };
+        require_entries(
+            fast,
+            &M64_KERNEL_NAMES[..required_count],
+            "--inkling-moe-m64 requires",
+            "marlin_moe_fast",
+        )?;
+        require_entries(
+            moe,
+            &MXFP8_M64_KERNEL_NAMES[..required_count],
+            "--inkling-moe-m64 requires",
+            "inkling_moe_cuda",
+        )?;
+        require_entries(
+            moe,
+            &[FAST_MOE_ALIGN64],
+            "--inkling-moe-m64 requires",
+            "inkling_moe_cuda",
+        )?;
+    }
+    if options.attnres_vec4 {
+        require_entries(
+            ops,
+            &[ATTN_RESIDUAL_VEC4, ATTN_RESIDUAL_NORM_VEC4],
+            "--inkling-attnres-vec4 requires",
+            "inkling_ops_cuda",
+        )?;
+    }
+    if options.moe_sconv_par8 {
+        let pack = "inkling_ops_cuda";
+        require_entries(
+            ops,
+            &[MOE_SCONV_PAR8, MOE_SCONV_ADVANCE_VEC8],
+            "--inkling-moe-sconv-par8 requires",
+            pack,
+        )?;
+        require_entries(
+            ops,
+            &FAST_OPS,
+            "--inkling-moe-sconv-par8 requires active --inkling-fast-ops with",
+            pack,
+        )?;
+        require_entries(
+            ops,
+            &FUSED_PROJECTION_OPS,
+            "--inkling-moe-sconv-par8 requires active --inkling-fused-proj with",
+            pack,
+        )?;
+    }
+    Ok(())
+}
+
+fn require_entries(
+    manifest: &KernelManifest,
+    names: &[&str],
+    requirement: &str,
+    pack: &str,
+) -> Result<(), ExecutorError> {
+    if let Some(name) = names
+        .iter()
+        .find(|&&name| !manifest.kernels.iter().any(|spec| spec.name == name))
+    {
+        return Err(ExecutorError::Manifest(format!(
+            "{requirement} {name}; rebuild {pack}"
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_native_pack<'ctx>(
     ctx: &'ctx Context,
     directory: &Path,
     pack_label: &str,
+    manifest: KernelManifest,
     required: &[&str],
     optional: &[&str],
     validate_spec: fn(&KernelSpec) -> Result<(), ExecutorError>,
     needs_optin_smem: impl Fn(&KernelSpec) -> bool,
     max_shared: u32,
 ) -> Result<(HashMap<String, KernelSpec>, HashMap<String, Function<'ctx>>), ExecutorError> {
-    let manifest_path = directory.join("manifest.json");
-    let text = std::fs::read_to_string(&manifest_path).map_err(|source| ExecutorError::Io {
-        path: manifest_path.clone(),
-        source,
-    })?;
-    let manifest = KernelManifest::parse_any(&text)?;
-    if !manifest.is_native_cuda() {
-        return Err(ExecutorError::Manifest(format!(
-            "{pack_label} kernel set must use sm80-cuda-kernels/v1 format"
-        )));
-    }
-
     let mut specs = HashMap::new();
     for spec in manifest.kernels {
         if !required.contains(&spec.name.as_str()) && !optional.contains(&spec.name.as_str()) {

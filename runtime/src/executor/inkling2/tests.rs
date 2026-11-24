@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::kernels::{
-    GLOBAL_BM80, Inkling2KernelDirs, MXFP8_M64_KERNEL_NAMES, SWA_BM20_SPLIT, mxfp8_cache_size,
+    FAST_MOE_ALIGN64, GLOBAL_BM80, Inkling2KernelDirs, MXFP8_M64_KERNEL_NAMES, SWA_BM20_SPLIT,
+    mxfp8_cache_size,
 };
 use super::*;
 use crate::cuda::cublaslt::mock as blas_mock;
@@ -2143,7 +2144,7 @@ fn attention_packs_load_optional_bm20_and_bm80_variants() {
             .count()
     };
     mock::clear_calls();
-    let legacy = Inkling2Kernels::load(&ctx, &dirs).unwrap();
+    let legacy = Inkling2Kernels::load(&ctx, &dirs, &Default::default()).unwrap();
     assert!(legacy.has_prefill_bm20_attn() && legacy.has_swa_splitk_attn());
     assert!(!legacy.has_function(SWA_BM20_SPLIT) && !legacy.has_function(GLOBAL_BM80));
     assert!(!legacy.has_function(GLOBAL_BM20_WEIGHTED));
@@ -2156,7 +2157,7 @@ fn attention_packs_load_optional_bm20_and_bm80_variants() {
         .extend([bm20, bm80, weighted]);
     std::fs::write(&path, manifest.to_string()).unwrap();
     mock::clear_calls();
-    let wave5 = Inkling2Kernels::load(&ctx, &dirs).unwrap();
+    let wave5 = Inkling2Kernels::load(&ctx, &dirs, &Default::default()).unwrap();
     assert!(wave5.supports_swa_slot_stride(SWA_BM20_SPLIT));
     assert!(wave5.has_function(GLOBAL_BM80));
     assert!(wave5.has_function(GLOBAL_BM20_WEIGHTED));
@@ -2189,7 +2190,7 @@ fn attention_packs_load_optional_bm20_and_bm80_variants() {
         spec["shared_memory_bytes"] = shared.into();
         std::fs::write(&path, malformed.to_string()).unwrap();
         assert!(matches!(
-            Inkling2Kernels::load(&ctx, &dirs),
+            Inkling2Kernels::load(&ctx, &dirs, &Default::default()),
             Err(ExecutorError::Manifest(msg)) if msg.contains(name)
         ));
     }
@@ -4736,7 +4737,7 @@ fn inkling2_rejects_dynamic_shared_memory_on_e128_alignment_kernels() {
             .unwrap();
         kernel["shared_memory_bytes"] = 4.into();
         std::fs::write(&path, malformed.to_string()).unwrap();
-        let err = Inkling2Kernels::load(&ctx, &dirs)
+        let err = Inkling2Kernels::load(&ctx, &dirs, &Default::default())
             .err()
             .expect("malformed alignment manifest");
         assert!(
@@ -4751,10 +4752,10 @@ fn wave2_packs_preserve_default_marlin_selection_and_opt_in_to_e128() {
     let ctx = mock_context();
     let dir = TempDir::new("wave2-moe");
     let dirs = write_mock_kernel_packs(&dir.0, true);
-    let baseline = Inkling2Kernels::load(&ctx, &dirs).unwrap();
+    let baseline = Inkling2Kernels::load(&ctx, &dirs, &Default::default()).unwrap();
     assert!(!baseline.has_m16_moe());
     append_wave2_moe(&dirs);
-    let wave2 = Inkling2Kernels::load(&ctx, &dirs).unwrap();
+    let wave2 = Inkling2Kernels::load(&ctx, &dirs, &Default::default()).unwrap();
     assert!(wave2.has_m16_moe());
     for (m, n, k, top_k) in [
         (1, 2304, 2304, 8),
@@ -5050,7 +5051,7 @@ fn inkling2_wave3_selects_fused_and_unfused_w13_tiles() {
     let dir = TempDir::new("wave3-selection");
     let dirs = write_mock_kernel_packs(&dir.0, true);
     append_wave3_moe(&dirs);
-    let wave3 = Inkling2Kernels::load(&ctx, &dirs).unwrap();
+    let wave3 = Inkling2Kernels::load(&ctx, &dirs, &Default::default()).unwrap();
     assert!(wave3.has_moe_fused_swiglu(false));
     assert!(wave3.has_moe_fused_swiglu(true));
     for m in 1..=256 {
@@ -5099,7 +5100,7 @@ fn inkling2_wave3_selects_fused_and_unfused_w13_tiles() {
         .unwrap()
         .retain(|spec| spec["name"] != "marlin_mxfp8_m8_k64_n128_t128_s3");
     std::fs::write(&moe_manifest, partial.to_string()).unwrap();
-    let partial_kernels = Inkling2Kernels::load(&ctx, &dirs).unwrap();
+    let partial_kernels = Inkling2Kernels::load(&ctx, &dirs, &Default::default()).unwrap();
     assert_eq!(
         partial_kernels
             .select_mxfp8(1, 2304, 2304, 8, true, 8, false, false)
@@ -5673,7 +5674,7 @@ fn inkling2_wave3_manifest_checks_optional_abis_shared_memory_and_stride() {
             spec["arguments"].as_array_mut().unwrap().pop();
             std::fs::write(&path, manifest.to_string()).unwrap();
             assert!(matches!(
-                Inkling2Kernels::load(&ctx, &dirs),
+                Inkling2Kernels::load(&ctx, &dirs, &Default::default()),
                 Err(ExecutorError::KernelArgumentMismatch(kernel)) if kernel == name
             ));
 
@@ -5687,7 +5688,7 @@ fn inkling2_wave3_manifest_checks_optional_abis_shared_memory_and_stride() {
             spec["shared_memory_bytes"] = 4.into();
             std::fs::write(&path, manifest.to_string()).unwrap();
             assert!(matches!(
-                Inkling2Kernels::load(&ctx, &dirs),
+                Inkling2Kernels::load(&ctx, &dirs, &Default::default()),
                 Err(ExecutorError::Manifest(message)) if message.contains(name)
             ));
         }
@@ -5706,7 +5707,7 @@ fn inkling2_wave3_manifest_checks_optional_abis_shared_memory_and_stride() {
     spec["constexprs"]["SWA_RING_USES_SLOT_STRIDE"] = 0.into();
     std::fs::write(&path, manifest.to_string()).unwrap();
     assert!(
-        !Inkling2Kernels::load(&ctx, &dirs)
+        !Inkling2Kernels::load(&ctx, &dirs, &Default::default())
             .unwrap()
             .has_swa_splitk_attn()
     );
@@ -5830,12 +5831,12 @@ fn inkling2_ik17_ops_manifest_loads_legacy_and_extended_packs() {
     let dir = TempDir::new("ik17-ops-manifest");
     let dirs = write_mock_kernel_packs(&dir.0, true);
     // Legacy pack without IK17 optional symbols still loads cleanly.
-    Inkling2Kernels::load(&ctx, &dirs).unwrap();
+    Inkling2Kernels::load(&ctx, &dirs, &Default::default()).unwrap();
 
     append_ik17_optional_ops(&dirs.inkling_ops_cuda);
     let path = dirs.inkling_ops_cuda.join("manifest.json");
     let extended = std::fs::read_to_string(&path).unwrap();
-    Inkling2Kernels::load(&ctx, &dirs).unwrap();
+    Inkling2Kernels::load(&ctx, &dirs, &Default::default()).unwrap();
 
     for name in [
         "lm_argmax_softcap_f32_split_cuda",
@@ -5854,7 +5855,7 @@ fn inkling2_ik17_ops_manifest_loads_legacy_and_extended_packs() {
         spec["arguments"].as_array_mut().unwrap().pop();
         std::fs::write(&path, bad.to_string()).unwrap();
         assert!(matches!(
-            Inkling2Kernels::load(&ctx, &dirs),
+            Inkling2Kernels::load(&ctx, &dirs, &Default::default()),
             Err(ExecutorError::KernelArgumentMismatch(kernel)) if kernel == name
         ));
 
@@ -5868,7 +5869,7 @@ fn inkling2_ik17_ops_manifest_loads_legacy_and_extended_packs() {
         spec["shared_memory_bytes"] = 8.into();
         std::fs::write(&path, bad_smem.to_string()).unwrap();
         assert!(matches!(
-            Inkling2Kernels::load(&ctx, &dirs),
+            Inkling2Kernels::load(&ctx, &dirs, &Default::default()),
             Err(ExecutorError::Manifest(msg)) if msg.contains(name)
         ));
     }
@@ -6379,7 +6380,7 @@ fn inkling2_executor_loads_38_47_49_52_57_60_and_65_entry_ops_packs() {
     entry["num_warps"] = 8.into();
     std::fs::write(&path, manifest.to_string()).unwrap();
     assert!(
-        matches!(Inkling2Kernels::load(&ctx, &dirs), Err(ExecutorError::Manifest(msg)) if msg.contains("num_warps=2"))
+        matches!(Inkling2Kernels::load(&ctx, &dirs, &Default::default()), Err(ExecutorError::Manifest(msg)) if msg.contains("num_warps=2"))
     );
 }
 
@@ -6941,7 +6942,7 @@ fn wave6_mxfp8_m8_s3_takes_precedence_over_e128() {
     let dir = TempDir::new("wave6-mxfp8-s3-e128");
     let dirs = write_mock_kernel_packs(&dir.0, true);
     export_mock_kernel_pack(&dirs.inkling_moe_cuda, "inkling_moe_cuda");
-    let kernels = Inkling2Kernels::load(&ctx, &dirs).unwrap();
+    let kernels = Inkling2Kernels::load(&ctx, &dirs, &Default::default()).unwrap();
 
     for (fused, name) in [
         (false, "marlin_mxfp8_m8_k64_n128_t128_s3"),
@@ -9106,7 +9107,17 @@ fn wave11_rejects_each_missing_kernel_and_prerequisite_before_allocation() {
             matches!(result, Err(ExecutorError::Manifest(ref msg)) if msg.contains(expected)),
             "expected a manifest error containing {expected}"
         );
-        assert!(!mock::calls().contains(&Operation::MemoryAllocate));
+        let calls = mock::calls();
+        for operation in [
+            Operation::ModuleLoadData,
+            Operation::ModuleGetFunction,
+            Operation::MemoryAllocate,
+        ] {
+            assert!(
+                !calls.contains(&operation),
+                "{operation:?} called before rejecting {expected}"
+            );
+        }
     };
     reject(
         &Inkling2KernelDirs {
@@ -9162,6 +9173,16 @@ fn wave11_rejects_each_missing_kernel_and_prerequisite_before_allocation() {
         }
     }
 
+    let ops_manifest = dirs.inkling_ops_cuda.join("manifest.json");
+    let complete = without_pack_entries(&ops_manifest, &[MOE_SCONV_PAR8]);
+    mock::fail_once_with(Operation::ModuleLoadData, 2);
+    reject(&dirs, base.clone(), MOE_SCONV_PAR8);
+    std::fs::write(&ops_manifest, b"{}").unwrap();
+    reject(&dirs, base.clone(), "missing format");
+    std::fs::remove_file(&ops_manifest).unwrap();
+    reject(&dirs, base.clone(), "manifest.json");
+    std::fs::write(&ops_manifest, complete).unwrap();
+
     let nvfp4_manifest = dirs.marlin_moe_fast.as_ref().unwrap().join("manifest.json");
     let mxfp8_manifest = dirs.inkling_moe_cuda.join("manifest.json");
     without_pack_entries(&nvfp4_manifest, &M64_KERNEL_NAMES[2..]);
@@ -9170,6 +9191,14 @@ fn wave11_rejects_each_missing_kernel_and_prerequisite_before_allocation() {
         moe_fused_swiglu: false,
         ..base
     };
+    assert!(matches!(
+        Inkling2Executor::load(&ctx, &pkg, &dirs, non_fused.clone()),
+        Err(ExecutorError::Cuda(crate::cuda::CudaError::Driver {
+            operation: "cuModuleLoadData",
+            code: 2,
+            ..
+        }))
+    ));
     Inkling2Executor::load(&ctx, &pkg, &dirs, non_fused).unwrap();
 }
 

@@ -43,16 +43,16 @@ use super::{DEVICE_RESERVE_BYTES, DeviceFootprint, ExecutorError};
 
 use kernels::{
     ATTN_RESIDUAL_NORM_V3, ATTN_RESIDUAL_NORM_VEC4, ATTN_RESIDUAL_V3, ATTN_RESIDUAL_VEC4,
-    BATCHED_DUAL_RMSNORM_VEC4, DUAL_RMSNORM_VEC4, FAST_ATTN_MERGE, FAST_MOE_ALIGN,
-    FAST_MOE_ALIGN64, FAST_SCONV_V3, FUSED_ROUTER_M8, FUSED_ROUTER_M8_M64, FUSED_ROUTER_M16,
-    FUSED_ROUTER_M16_M64, FUSED_ROUTER_M64_MAX_TOKENS, FUSED_ROUTER_MAX_TOKENS,
-    GLOBAL_BM20_WEIGHTED, GLOBAL_BM80, Inkling2Kernels, KV_SCONV_ADVANCE_STRIDED,
-    KV_SCONV_STRIDED_PAR, MGATE_RMSNORM_VEC4, MOE_REDUCE_VEC8, MOE_SCONV_ADVANCE,
-    MOE_SCONV_ADVANCE_VEC8, MOE_SCONV_PAR8, MOE_SCONV_TILE_TOKENS, MOE_SCONV_TILED, MOE_SCONV_VEC8,
-    MOE_SCONV_W16, PACKED_QKV_PREP, REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES,
-    ROUTER_GEMM, SCONV_EPILOGUE_PAR_VEC4, SWA_BM5_SPLIT, SWA_BM20_SPLIT, SWA_BM20_TC,
-    SWA_BM20_TC_SPLIT, SWA_SPLIT, fast_moe_align_kernel, global_bm20_multiwave_splits,
-    moe_align_kernel, swa_bm20_multiwave_splits,
+    BATCHED_DUAL_RMSNORM_VEC4, DUAL_RMSNORM_VEC4, FAST_ATTN_MERGE, FAST_MOE_ALIGN, FAST_SCONV_V3,
+    FUSED_ROUTER_M8, FUSED_ROUTER_M8_M64, FUSED_ROUTER_M16, FUSED_ROUTER_M16_M64,
+    FUSED_ROUTER_M64_MAX_TOKENS, FUSED_ROUTER_MAX_TOKENS, GLOBAL_BM20_WEIGHTED, GLOBAL_BM80,
+    Inkling2Kernels, KV_SCONV_ADVANCE_STRIDED, KV_SCONV_STRIDED_PAR, MGATE_RMSNORM_VEC4,
+    MOE_REDUCE_VEC8, MOE_SCONV_ADVANCE, MOE_SCONV_ADVANCE_VEC8, MOE_SCONV_PAR8,
+    MOE_SCONV_TILE_TOKENS, MOE_SCONV_TILED, MOE_SCONV_VEC8, MOE_SCONV_W16, PACKED_QKV_PREP,
+    REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES, ROUTER_GEMM, SCONV_EPILOGUE_PAR_VEC4,
+    SWA_BM5_SPLIT, SWA_BM20_SPLIT, SWA_BM20_TC, SWA_BM20_TC_SPLIT, SWA_SPLIT,
+    fast_moe_align_kernel, global_bm20_multiwave_splits, moe_align_kernel,
+    swa_bm20_multiwave_splits,
 };
 pub use kernels::{
     Inkling2KernelDirs, global_attn_splits, swa_attn_splits, swa_bm20_attn_splits,
@@ -1325,29 +1325,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 ));
             }
         }
-        let mut kernels = Inkling2Kernels::load(ctx, kernel_dirs)?;
-        if options.moe_m64 {
-            kernels.validate_m64_moe(options.moe_fused_swiglu)?;
-        }
+        let mut kernels = Inkling2Kernels::load(ctx, kernel_dirs, &options)?;
         for (enabled, flag, pack, names) in [
-            (
-                options.moe_m64,
-                "--inkling-moe-m64",
-                "inkling_moe_cuda",
-                &[FAST_MOE_ALIGN64][..],
-            ),
-            (
-                options.attnres_vec4,
-                "--inkling-attnres-vec4",
-                "inkling_ops_cuda",
-                &[ATTN_RESIDUAL_VEC4, ATTN_RESIDUAL_NORM_VEC4][..],
-            ),
-            (
-                options.moe_sconv_par8,
-                "--inkling-moe-sconv-par8",
-                "inkling_ops_cuda",
-                &[MOE_SCONV_PAR8, MOE_SCONV_ADVANCE_VEC8][..],
-            ),
             (
                 options.fast_moe_align,
                 "--inkling-fast-moe-align",
@@ -1415,12 +1394,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 "--inkling-fused-proj and the Wave 4 MessageGate kernel in inkling_ops_cuda",
             ),
             (
-                options.moe_sconv_par8,
-                fast_ops_available,
-                "--inkling-moe-sconv-par8",
-                "active --inkling-fast-ops with the Wave 2 kernels in inkling_ops_cuda",
-            ),
-            (
                 options.fast_ops,
                 fast_ops_available,
                 "--inkling-fast-ops",
@@ -1442,12 +1415,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 options.packed_qkv_prep,
                 fused_projections_active,
                 "--inkling-packed-qkv-prep",
-                "active --inkling-fused-proj with the fused projection kernels in inkling_ops_cuda",
-            ),
-            (
-                options.moe_sconv_par8,
-                fused_projections_active,
-                "--inkling-moe-sconv-par8",
                 "active --inkling-fused-proj with the fused projection kernels in inkling_ops_cuda",
             ),
             (
