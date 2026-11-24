@@ -405,8 +405,13 @@ impl Inkling2ExecutorOptions {
         for (requested, requirement_met, message) in [
             (
                 self.swa_bm20_split_fast,
-                self.prefill_bm20_attn && self.swa_splitk_fast,
-                "--inkling-swa-bm20-split-fast requires --inkling-prefill-bm20 and --inkling-swa-splitk-fast",
+                self.prefill_bm20_attn && self.swa_splitk_fast && self.bm20_multiwave_attn,
+                "--inkling-swa-bm20-split-fast requires --inkling-prefill-bm20, --inkling-swa-splitk-fast, and --inkling-bm20-multiwave",
+            ),
+            (
+                self.global_bm20_fast,
+                !self.prefill_bm80_attn,
+                "--inkling-global-bm20-fast conflicts with --inkling-prefill-bm80",
             ),
             (
                 self.global_bm20_fast,
@@ -465,7 +470,7 @@ impl Inkling2ExecutorOptions {
             ),
             (
                 self.swa_splitk_fast,
-                self.swa_splitk_attn,
+                self.swa_splitk_attn || self.swa_bm20_split_fast,
                 "--inkling-swa-splitk-fast requires --inkling-swa-splitk",
             ),
             (

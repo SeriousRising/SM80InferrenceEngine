@@ -1064,6 +1064,7 @@ pub(crate) mod mock {
         host_allocations: Vec<Box<[u8]>>,
         functions: HashMap<usize, String>,
         function_registers: HashMap<String, c_int>,
+        multiprocessor_count: Option<c_int>,
         launches: Vec<LaunchRecord>,
         launch_streams: Vec<(String, usize)>,
         device_copies: Vec<DeviceCopy>,
@@ -1168,6 +1169,10 @@ pub(crate) mod mock {
                 .function_registers
                 .insert(name.to_owned(), registers)
         });
+    }
+
+    pub(crate) fn set_multiprocessor_count(count: c_int) {
+        STATE.with(|state| state.borrow_mut().multiprocessor_count = Some(count));
     }
 
     pub(crate) fn clear_calls() {
@@ -1579,7 +1584,9 @@ pub(crate) mod mock {
             unsafe {
                 *value = match attribute {
                     DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR => 8,
-                    DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT => 74,
+                    DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT => {
+                        STATE.with(|state| state.borrow().multiprocessor_count.unwrap_or(74))
+                    }
                     DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => 163_900,
                     _ => 0,
                 }

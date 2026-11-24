@@ -242,12 +242,8 @@ const BM20_PREFILL_KERNELS: [&str; 2] = [
     "inkling_swa_prefill_bm20_cuda",
     "inkling_global_prefill_bm20_cuda",
 ];
-const SWA_SPLITK_STRIDE_KERNELS: [&str; 4] = [
-    "inkling_qkv_prep_cuda",
-    "inkling_swa_attn_cuda",
-    SWA_SPLIT,
-    SWA_BM5_SPLIT,
-];
+const SWA_BASE_STRIDE_KERNELS: [&str; 2] = ["inkling_qkv_prep_cuda", "inkling_swa_attn_cuda"];
+const SWA_SPLITK_STRIDE_KERNELS: [&str; 2] = [SWA_SPLIT, SWA_BM5_SPLIT];
 
 const INKLING_ATTN_OPTIONAL: [&str; 18] = [
     PACKED_QKV_PREP,
@@ -628,8 +624,9 @@ impl<'ctx> Inkling2Kernels<'ctx> {
     }
 
     pub(crate) fn has_swa_splitk_attn(&self) -> bool {
-        SWA_SPLITK_STRIDE_KERNELS
+        SWA_BASE_STRIDE_KERNELS
             .into_iter()
+            .chain(SWA_SPLITK_STRIDE_KERNELS)
             .all(|name| self.supports_swa_slot_stride(name))
     }
 
@@ -1180,28 +1177,34 @@ fn validate_wave12_manifests(
         }
     }
     if options.swa_bm20_split_fast || options.global_bm20_fast {
+        let flag = "--inkling-prefill-bm20";
+        for name in SWA_BASE_STRIDE_KERNELS {
+            validate_attn(name, flag, true)?;
+        }
         for name in BM20_PREFILL_KERNELS {
-            validate_attn(name, "--inkling-prefill-bm20", false)?;
+            validate_attn(name, flag, name == "inkling_swa_prefill_bm20_cuda")?;
         }
     }
     if options.fast_router_m64 {
         let flag = "--inkling-fast-router-m64";
+        let forced_block = fast
+            .zip(marlin_config.filter(|&name| name != "auto"))
+            .and_then(|(manifest, name)| manifest.kernels.iter().find(|spec| spec.name == name))
+            .and_then(|spec| spec.constexprs.get("MOE_BLOCK_SIZE"))
+            .copied();
+        if let Some(block) = forced_block.filter(|&block| block >= 32) {
+            return Err(ExecutorError::Manifest(format!(
+                "{flag} conflicts with --marlin-moe-fast-config forcing MOE_BLOCK_SIZE={block}"
+            )));
+        }
         for name in FAST_MOE_ALIGN.into_iter().chain([
             FUSED_ROUTER_M8_M64,
             FUSED_ROUTER_M16_M64,
             FUSED_ROUTER_M8_M64_FAST,
             FUSED_ROUTER_M16_M64_FAST,
             "router_sigmoid_top8_bf16_cuda",
+            fused_router_kernel(forced_block.unwrap_or(8)),
         ]) {
-            validate_inkling_moe_spec(required_spec(moe, name, flag, "inkling_moe_cuda")?)?;
-        }
-        let forced_block = fast
-            .zip(marlin_config)
-            .and_then(|(manifest, name)| manifest.kernels.iter().find(|spec| spec.name == name))
-            .and_then(|spec| spec.constexprs.get("MOE_BLOCK_SIZE"))
-            .copied();
-        if forced_block != Some(32) {
-            let name = fused_router_kernel(forced_block.unwrap_or(8));
             validate_inkling_moe_spec(required_spec(moe, name, flag, "inkling_moe_cuda")?)?;
         }
     }

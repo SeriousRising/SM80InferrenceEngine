@@ -877,33 +877,20 @@ mod tests {
         let global = "--inkling-global-bm20-fast";
         let router = "--inkling-fast-router-m64";
         let bm20 = "--inkling-prefill-bm20";
-        let swa_split = "--inkling-swa-splitk";
+        let multiwave = "--inkling-bm20-multiwave";
         let swa_fast = "--inkling-swa-splitk-fast";
         let weighted = "--inkling-bm20-weighted";
         let fused_router = "--inkling-moe-fused-router";
         let fast_align = "--inkling-fast-moe-align";
         let swa_tc = "--inkling-swa-bm20-tc";
-        let enabled = parse(&[
-            swa,
-            global,
-            router,
-            bm20,
-            swa_split,
-            swa_fast,
-            weighted,
-            fused_router,
-            fast_align,
-        ])
-        .unwrap()
-        .unwrap()
-        .engine;
-        assert!(enabled.inkling_swa_bm20_split_fast);
-        assert!(enabled.inkling_global_bm20_fast);
-        assert!(enabled.inkling_fast_router_m64);
+        let valid = |flags: &[&str]| parse(flags).unwrap().unwrap().engine;
+        assert!(valid(&[swa, bm20, swa_fast, multiwave]).inkling_swa_bm20_split_fast);
+        assert!(valid(&[global, bm20, weighted]).inkling_global_bm20_fast);
+        assert!(valid(&[router, fused_router, fast_align]).inkling_fast_router_m64);
 
         for (flag, flags) in [
-            (swa, &[swa, bm20][..]),
-            (swa, &[swa, swa_split, swa_fast]),
+            (swa, &[swa, bm20, multiwave][..]),
+            (swa, &[swa, swa_fast]),
             (global, &[global, bm20]),
             (global, &[global, weighted]),
             (router, &[router, fused_router]),
@@ -915,8 +902,16 @@ mod tests {
             ));
         }
         assert!(matches!(
-            parse(&[swa, swa_tc, bm20, swa_split, swa_fast]),
+            parse(&[swa, bm20, swa_fast]),
+            Err(error) if error.starts_with(swa) && error.contains(multiwave)
+        ));
+        assert!(matches!(
+            parse(&[swa, swa_tc, bm20, multiwave, swa_fast]),
             Err(error) if error.contains("conflicts with --inkling-swa-bm20-tc")
+        ));
+        assert!(matches!(
+            parse(&[global, bm20, weighted, "--inkling-prefill-bm80"]),
+            Err(error) if error == "--inkling-global-bm20-fast conflicts with --inkling-prefill-bm80"
         ));
     }
 
