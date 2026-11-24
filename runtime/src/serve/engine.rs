@@ -276,7 +276,7 @@ pub const ENGINE_USAGE: &str = "\
  --inkling-fast-ops-v2       Use Wave 5 residual and convolution kernels (requires --inkling-fast-ops, default off)\n\
  --inkling-moe-m64          Use M64 Marlin MoE at 768 tokens or more (requires --marlin-moe-fast, default off)\n\
  --inkling-attnres-vec4     Use vec4 attention residual kernels above 64 tokens (default off)\n\
- --inkling-moe-sconv-par8   Fuse MoE reduction into parallel FIR above 64 tokens (requires --inkling-fused-proj, default off)\n\
+ --inkling-moe-sconv-par8   Fuse MoE reduction into parallel FIR during eager prefill (requires --inkling-fused-proj and --inkling-fast-ops, default off)\n\
  --inkling-fast-moe-align   Use fast MoE alignment and extend eligible fused routing to 64 tokens (default off)\n\
  --inkling-packed-qkv-prep  Prepare QKV directly from fused QRSG output (requires --inkling-fused-proj, default off)\n\
  --inkling-fast-sconv-v3    Use vectorized convolution epilogues and strided SWA KV (requires --inkling-fast-ops-v2 and --inkling-fused-proj, default off)\n\
@@ -977,6 +977,9 @@ impl EngineConfig {
         }
         if self.inkling_moe_sconv_par8 && !self.inkling_fused_proj {
             return Err("--inkling-moe-sconv-par8 requires --inkling-fused-proj".to_owned());
+        }
+        if self.inkling_moe_sconv_par8 && !self.inkling_fast_ops {
+            return Err("--inkling-moe-sconv-par8 requires --inkling-fast-ops".to_owned());
         }
         if self.inkling_moe_m32_n256 && !self.inkling_moe_m32 {
             return Err("--inkling-moe-m32-n256 requires --inkling-moe-m32".to_owned());

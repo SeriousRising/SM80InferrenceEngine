@@ -9124,6 +9124,16 @@ fn wave11_rejects_each_missing_kernel_and_prerequisite_before_allocation() {
         },
         "--inkling-moe-sconv-par8 requires --inkling-fused-proj",
     );
+    reject(
+        &dirs,
+        Inkling2ExecutorOptions {
+            fast_ops: false,
+            fast_ops_v2: false,
+            attnres_v3: false,
+            ..base.clone()
+        },
+        "--inkling-moe-sconv-par8 requires --inkling-fast-ops",
+    );
     for (directory, names) in [
         (
             dirs.marlin_moe_fast.as_ref().unwrap(),
@@ -9133,14 +9143,19 @@ fn wave11_rejects_each_missing_kernel_and_prerequisite_before_allocation() {
         (&dirs.inkling_moe_cuda, &[FAST_MOE_ALIGN64][..]),
         (&dirs.inkling_ops_cuda, WAVE11_OPS.as_slice()),
         (&dirs.inkling_ops_cuda, &["unpack_qrsg_bf16_cuda"][..]),
+        (&dirs.inkling_ops_cuda, &["static_sconv4_par_cuda"][..]),
     ] {
         let manifest = directory.join("manifest.json");
         for &name in names {
             let complete = without_pack_entries(&manifest, &[name]);
-            let expected = if name == "unpack_qrsg_bf16_cuda" {
-                "--inkling-moe-sconv-par8 requires active --inkling-fused-proj"
-            } else {
-                name
+            let expected = match name {
+                "unpack_qrsg_bf16_cuda" => {
+                    "--inkling-moe-sconv-par8 requires active --inkling-fused-proj"
+                }
+                "static_sconv4_par_cuda" => {
+                    "--inkling-moe-sconv-par8 requires active --inkling-fast-ops"
+                }
+                _ => name,
             };
             reject(&dirs, base.clone(), expected);
             std::fs::write(&manifest, complete).unwrap();
@@ -9364,6 +9379,47 @@ fn wave11_eager_prefill_uses_vec4_par8_and_the_requested_marlin_tiles() {
 }
 
 #[test]
+fn wave11_short_eager_prefill_uses_par8_with_or_without_graphs_enabled() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave11-short-prefill");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    for cuda_graph in [false, true] {
+        let options = Inkling2ExecutorOptions {
+            max_step_tokens: 64,
+            cuda_graph,
+            serve_graph_buckets: cuda_graph,
+            moe_sconv_par8: true,
+            ..wave11_options(&dir.0)
+        };
+        let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+        let batch = [Inkling2StepRequest {
+            request: exec.admit().unwrap(),
+            token_ids: vec![7; 64],
+        }];
+        mock::clear_launches();
+        mock::clear_graph_launches();
+        assert_eq!(exec.step_prefill(&batch).unwrap().tokens, 64);
+        assert!(mock::graph_launches().is_empty());
+        let launches = mock::launches();
+        for name in [MOE_SCONV_PAR8, MOE_SCONV_ADVANCE_VEC8] {
+            assert_eq!(
+                launches.iter().filter(|l| l.name == name).count(),
+                NUM_VISITS,
+                "{name} at M=64, B=1, cuda_graph={cuda_graph}"
+            );
+        }
+        assert!(
+            !launches
+                .iter()
+                .any(|l| l.name.starts_with("moe_reduce_top8_")),
+            "separate MoE reduction at M=64, B=1, cuda_graph={cuda_graph}"
+        );
+    }
+}
+
+#[test]
 fn wave11_keeps_small_decode_and_verify_graph_launches() {
     let ctx = mock_context();
     let dir = TempDir::new("wave11-graphs");
@@ -9397,20 +9453,25 @@ fn wave11_keeps_small_decode_and_verify_graph_launches() {
                     token_ids: vec![7; m / b],
                 })
                 .collect();
-            let before = mock::graph_launch_count();
-            let output = if verify {
-                let output = exec.step_verify(&batch).unwrap();
-                exec.commit(&requests[..b].iter().map(|&r| (r, 0)).collect::<Vec<_>>())
-                    .unwrap();
-                output
-            } else {
-                exec.step(&batch).unwrap()
+            let run_step = |exec: &mut Inkling2Executor<'_>| {
+                let output = if verify {
+                    let output = exec.step_verify(&batch).unwrap();
+                    exec.commit(&requests[..b].iter().map(|&r| (r, 0)).collect::<Vec<_>>())
+                        .unwrap();
+                    output
+                } else {
+                    exec.step(&batch).unwrap()
+                };
+                assert_eq!(output.tokens, m);
             };
-            assert_eq!(output.tokens, m);
+            mock::clear_calls();
+            mock::clear_graph_launches();
+            run_step(&mut exec);
             assert!(
-                mock::graph_launch_count() > before,
-                "no graph launch at M={m}"
+                mock::calls().contains(&Operation::StreamBeginCapture),
+                "no graph capture at M={m}, B={b}, verify={verify}"
             );
+            let graph = mock::graph_launches()[0];
             let trace: Vec<_> = mock::captured_launches()
                 .into_iter()
                 .map(|l| {
@@ -9424,7 +9485,17 @@ fn wave11_keeps_small_decode_and_verify_graph_launches() {
                 })
                 .collect();
             assert!(trace.iter().any(|l| l.0 == ATTN_RESIDUAL_NORM_V3));
+            assert!(
+                !trace
+                    .iter()
+                    .any(|l| l.0 == MOE_SCONV_PAR8 || l.0 == MOE_SCONV_ADVANCE_VEC8)
+            );
             traces.push(trace);
+
+            mock::clear_calls();
+            run_step(&mut exec);
+            assert!(!mock::calls().contains(&Operation::StreamBeginCapture));
+            assert_eq!(mock::graph_launches(), [graph, graph]);
         }
         traces
     };

@@ -1335,6 +1335,7 @@ mod tests {
             "--inkling-moe-sconv-par8",
             "--marlin-moe-fast",
             "--inkling-fused-proj",
+            "--inkling-fast-ops",
         ])
         .unwrap()
         .unwrap()
@@ -1352,6 +1353,10 @@ mod tests {
             let expected = format!("{flag} requires {backend}");
             assert!(matches!(parse(&[flag]), Err(error) if error.contains(&expected)));
         }
+        assert!(matches!(
+            parse(&["--inkling-moe-sconv-par8", "--inkling-fused-proj"]),
+            Err(error) if error.contains("--inkling-moe-sconv-par8 requires --inkling-fast-ops")
+        ));
     }
 
     #[test]

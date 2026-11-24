@@ -408,6 +408,16 @@ impl Inkling2ExecutorOptions {
                 "--inkling-serve-graphs and --inkling-full-graphs are mutually exclusive",
             ),
             (
+                self.moe_sconv_par8,
+                self.fused_projections,
+                "--inkling-moe-sconv-par8 requires --inkling-fused-proj",
+            ),
+            (
+                self.moe_sconv_par8,
+                self.fast_ops,
+                "--inkling-moe-sconv-par8 requires --inkling-fast-ops",
+            ),
+            (
                 self.fast_ops_v2,
                 self.fast_ops,
                 "--inkling-fast-ops-v2 requires --inkling-fast-ops",
@@ -421,11 +431,6 @@ impl Inkling2ExecutorOptions {
                 self.fast_sconv_v3,
                 self.fast_ops_v2 && self.fused_projections,
                 "--inkling-fast-sconv-v3 requires --inkling-fast-ops-v2 and --inkling-fused-proj",
-            ),
-            (
-                self.moe_sconv_par8,
-                self.fused_projections,
-                "--inkling-moe-sconv-par8 requires --inkling-fused-proj",
             ),
             (
                 self.attnres_v3,
@@ -1395,6 +1400,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         }
         let m16_capacity = options.marlin_m16_moe || forced_moe_block_size == Some(16);
         let m32_capacity = options.marlin_m32_moe || forced_moe_block_size == Some(32);
+        let fast_ops_available = kernels.has_fast_ops();
         for (requested, available, flag, requirement) in [
             (
                 options.greedy_argmax_fast,
@@ -1409,8 +1415,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 "--inkling-fused-proj and the Wave 4 MessageGate kernel in inkling_ops_cuda",
             ),
             (
+                options.moe_sconv_par8,
+                fast_ops_available,
+                "--inkling-moe-sconv-par8",
+                "active --inkling-fast-ops with the Wave 2 kernels in inkling_ops_cuda",
+            ),
+            (
                 options.fast_ops,
-                kernels.has_fast_ops(),
+                fast_ops_available,
                 "--inkling-fast-ops",
                 "Wave 2 inkling_ops_cuda kernels",
             ),
@@ -2805,7 +2817,8 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 }
                 self.preplan_blas_for_step(total_tokens, logit_rows)?;
                 self.stream.begin_capture(CaptureMode::ThreadLocal)?;
-                let capture_result = self.enqueue_forward_48_visits(bucket_key, prefill_last_rows);
+                let capture_result =
+                    self.enqueue_forward_48_visits(bucket_key, prefill_last_rows, true);
                 let graph = match self.stream.end_capture() {
                     Ok(graph) => graph,
                     Err(end_err) => {
@@ -2820,10 +2833,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 self.graphs.insert(bucket_key, exec);
                 self.graph_order.push_back(bucket_key);
             } else {
-                self.enqueue_forward_48_visits(bucket_key, prefill_last_rows)?;
+                self.enqueue_forward_48_visits(bucket_key, prefill_last_rows, false)?;
             }
         } else {
-            self.enqueue_forward_48_visits(bucket_key, prefill_last_rows)?;
+            self.enqueue_forward_48_visits(bucket_key, prefill_last_rows, false)?;
         }
 
         // Fence even without logits so tap reads and pinned staging reuse stay ordered.
@@ -2990,6 +3003,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         &self,
         bucket: GraphBucketKey,
         prefill_last_rows: Option<&[usize]>,
+        capturing_graph: bool,
     ) -> Result<(), ExecutorError> {
         let GraphBucketKey {
             m,
@@ -3011,6 +3025,10 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let mh = m * HIDDEN_SIZE;
         let mh_i32 = mh as i32;
         let sconv_shape = self.sconv_shape(m, b, record_window);
+        let fused_mlp_par8 = self.options.moe_sconv_par8
+            && self.fused_projections_active
+            && sconv_shape.parallel
+            && !capturing_graph;
         let attn_residual_kernel = if self.options.attnres_vec4 && m > FULL_GRAPH_MAX_M {
             ATTN_RESIDUAL_VEC4
         } else if self.options.attnres_v3 && m <= FULL_GRAPH_MAX_M {
@@ -4176,11 +4194,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 && self.fused_projections_active
                 && (!sconv_shape.parallel || m <= FULL_GRAPH_MAX_M);
             let wide_mlp_epilogue = self.options.fused_moe_sconv && single_token_sconv;
-            let fused_mlp_par8 = self.options.moe_sconv_par8
-                && self.fused_projections_active
-                && sconv_shape.parallel
-                && !record_window
-                && m > FULL_GRAPH_MAX_M;
             let fused_mlp_epilogue = fused_mlp_par8
                 || fused_mlp_v2
                 || wide_mlp_epilogue
