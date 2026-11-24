@@ -44,15 +44,15 @@ use super::{DEVICE_RESERVE_BYTES, DeviceFootprint, ExecutorError};
 use kernels::{
     ATTN_RESIDUAL_NORM_V3, ATTN_RESIDUAL_NORM_VEC4, ATTN_RESIDUAL_V3, ATTN_RESIDUAL_VEC4,
     BATCHED_DUAL_RMSNORM_VEC4, DUAL_RMSNORM_VEC4, FAST_ATTN_MERGE, FAST_MOE_ALIGN, FAST_SCONV_V3,
-    FUSED_ROUTER_M8, FUSED_ROUTER_M8_M64, FUSED_ROUTER_M16, FUSED_ROUTER_M16_M64,
-    FUSED_ROUTER_M64_MAX_TOKENS, FUSED_ROUTER_MAX_TOKENS, GLOBAL_BM20_WEIGHTED, GLOBAL_BM80,
-    Inkling2Kernels, KV_SCONV_ADVANCE_STRIDED, KV_SCONV_STRIDED_PAR, MGATE_RMSNORM_VEC4,
-    MOE_REDUCE_VEC8, MOE_SCONV_ADVANCE, MOE_SCONV_ADVANCE_VEC8, MOE_SCONV_PAR8,
-    MOE_SCONV_TILE_TOKENS, MOE_SCONV_TILED, MOE_SCONV_VEC8, MOE_SCONV_W16, PACKED_QKV_PREP,
-    REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES, ROUTER_GEMM, SCONV_EPILOGUE_PAR_VEC4,
-    SWA_BM5_SPLIT, SWA_BM20_SPLIT, SWA_BM20_TC, SWA_BM20_TC_SPLIT, SWA_SPLIT,
-    fast_moe_align_kernel, global_bm20_multiwave_splits, moe_align_kernel,
-    swa_bm20_multiwave_splits,
+    FUSED_ROUTER_M8, FUSED_ROUTER_M8_M64, FUSED_ROUTER_M8_M64_FAST, FUSED_ROUTER_M16,
+    FUSED_ROUTER_M16_M64, FUSED_ROUTER_M16_M64_FAST, FUSED_ROUTER_M64_MAX_TOKENS,
+    FUSED_ROUTER_MAX_TOKENS, GLOBAL_BM20_FAST, GLOBAL_BM20_WEIGHTED, GLOBAL_BM80, Inkling2Kernels,
+    KV_SCONV_ADVANCE_STRIDED, KV_SCONV_STRIDED_PAR, MGATE_RMSNORM_VEC4, MOE_REDUCE_VEC8,
+    MOE_SCONV_ADVANCE, MOE_SCONV_ADVANCE_VEC8, MOE_SCONV_PAR8, MOE_SCONV_TILE_TOKENS,
+    MOE_SCONV_TILED, MOE_SCONV_VEC8, MOE_SCONV_W16, PACKED_QKV_PREP, REPACK_MXFP8_SHARED_BYTES,
+    REPACK_NVFP4_SHARED_BYTES, ROUTER_GEMM, SCONV_EPILOGUE_PAR_VEC4, SWA_BM5_SPLIT, SWA_BM20_SPLIT,
+    SWA_BM20_SPLIT_FAST, SWA_BM20_TC, SWA_BM20_TC_SPLIT, SWA_SPLIT, fast_moe_align_kernel,
+    global_bm20_multiwave_splits, moe_align_kernel, swa_bm20_multiwave_splits,
 };
 pub use kernels::{
     Inkling2KernelDirs, global_attn_splits, swa_attn_splits, swa_bm20_attn_splits,
@@ -286,7 +286,9 @@ pub struct Inkling2ExecutorOptions {
     pub prefill_bm20_attn: bool,
     pub bm20_multiwave_attn: bool,
     pub bm20_weighted_attn: bool,
+    pub global_bm20_fast: bool,
     pub swa_bm20_tc: bool,
+    pub swa_bm20_split_fast: bool,
     pub fast_attn_merge: bool,
     pub mgate_vec4: bool,
     pub autotune_cublaslt: bool,
@@ -299,6 +301,7 @@ pub struct Inkling2ExecutorOptions {
     pub mxfp8_s3_moe: bool,
     pub moe_fused_swiglu: bool,
     pub moe_fused_router: bool,
+    pub fast_router_m64: bool,
     pub fast_router_gemm: bool,
     pub fused_moe_sconv: bool,
     pub fused_moe_sconv_v2: bool,
@@ -350,7 +353,9 @@ impl Default for Inkling2ExecutorOptions {
             prefill_bm20_attn: false,
             bm20_multiwave_attn: false,
             bm20_weighted_attn: false,
+            global_bm20_fast: false,
             swa_bm20_tc: false,
+            swa_bm20_split_fast: false,
             fast_attn_merge: false,
             mgate_vec4: false,
             autotune_cublaslt: false,
@@ -363,6 +368,7 @@ impl Default for Inkling2ExecutorOptions {
             mxfp8_s3_moe: false,
             moe_fused_swiglu: false,
             moe_fused_router: false,
+            fast_router_m64: false,
             fast_router_gemm: false,
             fused_moe_sconv: false,
             fused_moe_sconv_v2: false,
@@ -397,6 +403,26 @@ impl Inkling2ExecutorOptions {
 
     fn validate(&self) -> Result<(), ExecutorError> {
         for (requested, requirement_met, message) in [
+            (
+                self.swa_bm20_split_fast,
+                self.prefill_bm20_attn && self.swa_splitk_fast,
+                "--inkling-swa-bm20-split-fast requires --inkling-prefill-bm20 and --inkling-swa-splitk-fast",
+            ),
+            (
+                self.global_bm20_fast,
+                self.prefill_bm20_attn && self.bm20_weighted_attn,
+                "--inkling-global-bm20-fast requires --inkling-prefill-bm20 and --inkling-bm20-weighted",
+            ),
+            (
+                self.fast_router_m64,
+                self.moe_fused_router && self.fast_moe_align,
+                "--inkling-fast-router-m64 requires --inkling-moe-fused-router and --inkling-fast-moe-align",
+            ),
+            (
+                self.swa_bm20_split_fast,
+                !self.swa_bm20_tc,
+                "--inkling-swa-bm20-split-fast conflicts with --inkling-swa-bm20-tc",
+            ),
             (
                 self.serve_graph_buckets,
                 self.cuda_graph,
@@ -3018,10 +3044,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
             if m <= FUSED_ROUTER_MAX_TOKENS {
                 Some(fused_router_kernel(moe_block_size))
             } else if self.options.fast_moe_align && m <= FUSED_ROUTER_M64_MAX_TOKENS {
-                Some(if moe_block_size == 16 {
-                    FUSED_ROUTER_M16_M64
-                } else {
-                    FUSED_ROUTER_M8_M64
+                Some(match (moe_block_size, self.options.fast_router_m64) {
+                    (16, true) => FUSED_ROUTER_M16_M64_FAST,
+                    (16, false) => FUSED_ROUTER_M16_M64,
+                    (_, true) => FUSED_ROUTER_M8_M64_FAST,
+                    (_, false) => FUSED_ROUTER_M8_M64,
                 })
             } else {
                 None
@@ -3646,6 +3673,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         if num_groups > 0 {
                             let split_kernel = match group_width {
                                 20 if self.options.swa_bm20_tc => SWA_BM20_TC_SPLIT,
+                                20 if self.options.swa_bm20_split_fast => SWA_BM20_SPLIT_FAST,
                                 20 => SWA_BM20_SPLIT,
                                 _ => SWA_BM5_SPLIT,
                             };
@@ -3776,6 +3804,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     if global_num_groups > 0 {
                         let kernel = match global_group_width {
                             80 => GLOBAL_BM80,
+                            20 if self.options.global_bm20_fast => GLOBAL_BM20_FAST,
                             20 if self.options.bm20_weighted_attn => GLOBAL_BM20_WEIGHTED,
                             20 => "inkling_global_prefill_bm20_cuda",
                             _ => "inkling_global_prefill_bm5_cuda",

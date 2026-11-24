@@ -2142,7 +2142,11 @@ pub(crate) mod mock {
                     "router_sigmoid_top8_align8_e128_k8_cuda"
                     | "router_sigmoid_top8_align16_e128_k8_cuda"
                     | "router_sigmoid_top8_align8_m64_e128_k8_cuda"
-                    | "router_sigmoid_top8_align16_m64_e128_k8_cuda" => (12, &[7, 8, 9, 10, 11]),
+                    | "router_sigmoid_top8_align16_m64_e128_k8_cuda"
+                    | "router_sigmoid_top8_align8_m64_fast_e128_k8_cuda"
+                    | "router_sigmoid_top8_align16_m64_fast_e128_k8_cuda" => {
+                        (12, &[7, 8, 9, 10, 11])
+                    }
                     "inkling_qkv_prep_cuda" => (21, &[12, 13, 14, 15, 16, 17, 18, 19, 20]),
                     "inkling_qkv_prep_packed_cuda" => {
                         (23, &[13, 14, 15, 16, 17, 18, 19, 20, 21, 22])
@@ -2152,10 +2156,12 @@ pub(crate) mod mock {
                     "inkling_global_attn_split_cuda" => (15, &[11, 12, 13, 14]),
                     "inkling_swa_prefill_bm5_split_cuda"
                     | "inkling_swa_prefill_bm20_split_cuda"
+                    | "inkling_swa_prefill_bm20_split_fast_cuda"
                     | "inkling_swa_prefill_bm20_tc_split_cuda" => (18, &[13, 14, 15, 16, 17]),
                     "inkling_global_prefill_bm80_cuda"
                     | "inkling_global_prefill_bm20_cuda"
-                    | "inkling_global_prefill_bm20_weighted_cuda" => (17, &[13, 14, 15, 16]),
+                    | "inkling_global_prefill_bm20_weighted_cuda"
+                    | "inkling_global_prefill_bm20_fast_cuda" => (17, &[13, 14, 15, 16]),
                     "static_kv_sconv4_cuda" => (16, &[12, 13, 14, 15]),
                     "static_kv_sconv4_par_cuda" => (12, &[10, 11]),
                     "sconv4_advance_state_dual_cuda" => (8, &[6, 7]),

@@ -862,6 +862,65 @@ mod tests {
     }
 
     #[test]
+    fn inkling_wave12_flags_default_off_and_validate_prerequisites() {
+        let parse = |flags: &[&str]| {
+            let mut args = vec!["--kernels", "kernels_root", "--package", "inkling2.qep"];
+            args.extend_from_slice(flags);
+            arguments_from(args.into_iter().map(str::to_owned))
+        };
+        let base = parse(&[]).unwrap().unwrap().engine;
+        assert!(!base.inkling_swa_bm20_split_fast);
+        assert!(!base.inkling_global_bm20_fast);
+        assert!(!base.inkling_fast_router_m64);
+
+        let swa = "--inkling-swa-bm20-split-fast";
+        let global = "--inkling-global-bm20-fast";
+        let router = "--inkling-fast-router-m64";
+        let bm20 = "--inkling-prefill-bm20";
+        let swa_split = "--inkling-swa-splitk";
+        let swa_fast = "--inkling-swa-splitk-fast";
+        let weighted = "--inkling-bm20-weighted";
+        let fused_router = "--inkling-moe-fused-router";
+        let fast_align = "--inkling-fast-moe-align";
+        let swa_tc = "--inkling-swa-bm20-tc";
+        let enabled = parse(&[
+            swa,
+            global,
+            router,
+            bm20,
+            swa_split,
+            swa_fast,
+            weighted,
+            fused_router,
+            fast_align,
+        ])
+        .unwrap()
+        .unwrap()
+        .engine;
+        assert!(enabled.inkling_swa_bm20_split_fast);
+        assert!(enabled.inkling_global_bm20_fast);
+        assert!(enabled.inkling_fast_router_m64);
+
+        for (flag, flags) in [
+            (swa, &[swa, bm20][..]),
+            (swa, &[swa, swa_split, swa_fast]),
+            (global, &[global, bm20]),
+            (global, &[global, weighted]),
+            (router, &[router, fused_router]),
+            (router, &[router, fast_align]),
+        ] {
+            assert!(matches!(
+                parse(flags),
+                Err(error) if error.contains(&format!("{flag} requires "))
+            ));
+        }
+        assert!(matches!(
+            parse(&[swa, swa_tc, bm20, swa_split, swa_fast]),
+            Err(error) if error.contains("conflicts with --inkling-swa-bm20-tc")
+        ));
+    }
+
+    #[test]
     fn inkling_wave11_flags_are_opt_in_and_require_their_backends() {
         let parse = |flags: &[&str]| {
             let mut args = vec!["--kernels", "kernels_root", "--package", "inkling2.qep"];
