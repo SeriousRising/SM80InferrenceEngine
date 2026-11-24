@@ -130,6 +130,9 @@ pub struct EngineConfig {
     pub inkling_moe_m64: bool,
     pub inkling_attnres_vec4: bool,
     pub inkling_skinny_bf16_gemm: bool,
+    pub inkling_skinny_bf16_m4: bool,
+    pub inkling_skinny_bf16_tc_reg: bool,
+    pub inkling_skinny_bf16_tc_reg_m4: bool,
     pub inkling_attnres_smallm: bool,
     pub inkling_moe_sconv_par8: bool,
     pub inkling_packed_qkv_prep: bool,
@@ -231,6 +234,9 @@ impl Default for EngineConfig {
             inkling_moe_m64: false,
             inkling_attnres_vec4: false,
             inkling_skinny_bf16_gemm: false,
+            inkling_skinny_bf16_m4: false,
+            inkling_skinny_bf16_tc_reg: false,
+            inkling_skinny_bf16_tc_reg_m4: false,
             inkling_attnres_smallm: false,
             inkling_moe_sconv_par8: false,
             inkling_packed_qkv_prep: false,
@@ -287,6 +293,9 @@ pub const ENGINE_USAGE: &str = "\
  --inkling-moe-m64          Use M64 Marlin MoE at 768 tokens or more (requires --marlin-moe-fast, default off)\n\
  --inkling-attnres-vec4     Use vec4 attention residual kernels above 64 tokens (default off)\n\
  --inkling-skinny-bf16-gemm Use skinny BF16 GEMM kernels for up to 8 rows (default off)\n\
+ --inkling-skinny-bf16-m4 Cap scalar skinny BF16 GEMMs at 4 rows (requires --inkling-skinny-bf16-gemm, default off)\n\
+ --inkling-skinny-bf16-tc-reg Use register-direct BF16 GEMMs through M=16 for dense N,K >= 256 (starts at M=5 with scalar, default off)\n\
+ --inkling-skinny-bf16-tc-reg-m4 Start register-direct BF16 GEMMs at 4 rows (requires both scalar and register-direct flags, default off)\n\
  --inkling-attnres-smallm   Use 576-thread attention residual kernels for up to 64 tokens (default off)\n\
  --inkling-moe-sconv-par8   Fuse MoE reduction into parallel FIR during eager prefill (requires --inkling-fused-proj and --inkling-fast-ops, default off)\n\
  --inkling-fast-moe-align   Use fast MoE alignment and extend eligible fused routing to 64 tokens (default off)\n\
@@ -414,6 +423,9 @@ impl EngineConfig {
             "--inkling-moe-m64" => self.inkling_moe_m64 = true,
             "--inkling-attnres-vec4" => self.inkling_attnres_vec4 = true,
             "--inkling-skinny-bf16-gemm" => self.inkling_skinny_bf16_gemm = true,
+            "--inkling-skinny-bf16-m4" => self.inkling_skinny_bf16_m4 = true,
+            "--inkling-skinny-bf16-tc-reg" => self.inkling_skinny_bf16_tc_reg = true,
+            "--inkling-skinny-bf16-tc-reg-m4" => self.inkling_skinny_bf16_tc_reg_m4 = true,
             "--inkling-attnres-smallm" => self.inkling_attnres_smallm = true,
             "--inkling-moe-sconv-par8" => self.inkling_moe_sconv_par8 = true,
             "--inkling-packed-qkv-prep" => self.inkling_packed_qkv_prep = true,
@@ -960,6 +972,9 @@ impl EngineConfig {
             || self.inkling_moe_m64
             || self.inkling_attnres_vec4
             || self.inkling_skinny_bf16_gemm
+            || self.inkling_skinny_bf16_m4
+            || self.inkling_skinny_bf16_tc_reg
+            || self.inkling_skinny_bf16_tc_reg_m4
             || self.inkling_attnres_smallm
             || self.inkling_moe_sconv_par8
             || self.inkling_packed_qkv_prep
@@ -1015,6 +1030,16 @@ impl EngineConfig {
             return Err("--inkling-bm20-multiwave requires --inkling-prefill-bm20".to_owned());
         }
         for (requested, requirement_met, message) in [
+            (
+                self.inkling_skinny_bf16_m4,
+                self.inkling_skinny_bf16_gemm,
+                "--inkling-skinny-bf16-m4 requires --inkling-skinny-bf16-gemm",
+            ),
+            (
+                self.inkling_skinny_bf16_tc_reg_m4,
+                self.inkling_skinny_bf16_gemm && self.inkling_skinny_bf16_tc_reg,
+                "--inkling-skinny-bf16-tc-reg-m4 requires --inkling-skinny-bf16-gemm and --inkling-skinny-bf16-tc-reg",
+            ),
             (
                 self.inkling_swa_bm20_split_fast,
                 self.inkling_prefill_bm20

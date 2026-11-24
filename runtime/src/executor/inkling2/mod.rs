@@ -52,8 +52,9 @@ use kernels::{
     MOE_SCONV_ADVANCE_VEC8, MOE_SCONV_PAR8, MOE_SCONV_TILE_TOKENS, MOE_SCONV_TILED, MOE_SCONV_VEC8,
     MOE_SCONV_W16, PACKED_QKV_PREP, REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES,
     ROUTER_GEMM, SCONV_EPILOGUE_PAR_VEC4, SKINNY_BATCHED_K64, SKINNY_BATCHED_SMALLN, SKINNY_BF16,
-    SKINNY_F32, SWA_BM5_SPLIT, SWA_BM20_SPLIT, SWA_BM20_SPLIT_FAST, SWA_BM20_TC, SWA_BM20_TC_SPLIT,
-    SWA_SPLIT, fast_moe_align_kernel, global_bm20_multiwave_splits, moe_align_kernel,
+    SKINNY_F32, SKINNY_TC_REG_BF16, SKINNY_TC_REG_F32, SKINNY_TC_REG_TILE_N, SWA_BM5_SPLIT,
+    SWA_BM20_SPLIT, SWA_BM20_SPLIT_FAST, SWA_BM20_TC, SWA_BM20_TC_SPLIT, SWA_SPLIT,
+    fast_moe_align_kernel, global_bm20_multiwave_splits, moe_align_kernel,
     swa_bm20_multiwave_splits,
 };
 pub use kernels::{
@@ -251,6 +252,21 @@ fn max_logit_rows(options: &Inkling2ExecutorOptions, max_verify_len: usize) -> u
     }
 }
 
+fn max_startup_logit_rows(options: &Inkling2ExecutorOptions, max_verify_len: usize) -> usize {
+    if !options.prefill_last_row_logits {
+        return options.max_step_tokens;
+    }
+    // Last-row prefill and decode emit at most one row per slot. Verify can emit more.
+    let verify_rows = options
+        .startup_max_verify_rows
+        .unwrap_or(max_verify_len)
+        .min(max_verify_len);
+    options
+        .max_slots
+        .saturating_mul(verify_rows.max(1))
+        .min(options.max_step_tokens)
+}
+
 fn logits_f32_elements(options: &Inkling2ExecutorOptions, max_verify_len: usize) -> usize {
     // The batched MessageGate also uses this buffer for three [M, 2H] results.
     (max_logit_rows(options, max_verify_len) * VOCAB_SIZE)
@@ -272,6 +288,9 @@ pub struct Inkling2ExecutorOptions {
     pub nvfp4_exact_smem: bool,
     pub fused_projections: bool,
     pub prefill_last_row_logits: bool,
+    /// Caller-configured verify rows per slot, used to bound startup LM-head planning.
+    /// Defaults to the package limit. Set to one when drafting is disabled.
+    pub startup_max_verify_rows: Option<usize>,
     pub greedy_argmax_fast: bool,
     pub fast_message_gate: bool,
     pub prefill_bm5_attn: bool,
@@ -281,6 +300,9 @@ pub struct Inkling2ExecutorOptions {
     pub moe_m64: bool,
     pub attnres_vec4: bool,
     pub skinny_bf16_gemm: bool,
+    pub skinny_bf16_m4: bool,
+    pub skinny_bf16_tc_reg: bool,
+    pub skinny_bf16_tc_reg_m4: bool,
     pub attnres_smallm: bool,
     pub moe_sconv_par8: bool,
     pub packed_qkv_prep: bool,
@@ -341,6 +363,7 @@ impl Default for Inkling2ExecutorOptions {
             nvfp4_exact_smem: false,
             fused_projections: false,
             prefill_last_row_logits: false,
+            startup_max_verify_rows: None,
             greedy_argmax_fast: false,
             fast_message_gate: false,
             prefill_bm5_attn: false,
@@ -350,6 +373,9 @@ impl Default for Inkling2ExecutorOptions {
             moe_m64: false,
             attnres_vec4: false,
             skinny_bf16_gemm: false,
+            skinny_bf16_m4: false,
+            skinny_bf16_tc_reg: false,
+            skinny_bf16_tc_reg_m4: false,
             attnres_smallm: false,
             moe_sconv_par8: false,
             packed_qkv_prep: false,
@@ -394,9 +420,48 @@ impl Default for Inkling2ExecutorOptions {
     }
 }
 
+#[derive(Clone, Copy)]
+enum GemmOutput {
+    Bf16,
+    F32,
+}
+
 impl Inkling2ExecutorOptions {
-    fn use_skinny_gemm(&self, m: usize) -> bool {
-        self.skinny_bf16_gemm && (1..=MAX_VERIFY_LEN).contains(&m)
+    fn skinny_gemm_kernel(
+        &self,
+        [m, n, k]: [usize; 3],
+        output: GemmOutput,
+    ) -> Option<&'static str> {
+        let scalar_max_rows = if !self.skinny_bf16_gemm {
+            0
+        } else if self.skinny_bf16_tc_reg_m4 {
+            3
+        } else if self.skinny_bf16_m4 || self.skinny_bf16_tc_reg {
+            4
+        } else {
+            8
+        };
+        let scalar = (1..=scalar_max_rows).contains(&m);
+        match (output, n, k) {
+            (GemmOutput::F32, _, GATE_RANK) => scalar.then_some(SKINNY_BATCHED_K64),
+            (GemmOutput::Bf16, 1..=255, 256..) => scalar.then_some(SKINNY_BATCHED_SMALLN),
+            (output, 256.., 256..) => {
+                if scalar {
+                    Some(match output {
+                        GemmOutput::Bf16 => SKINNY_BF16,
+                        GemmOutput::F32 => SKINNY_F32,
+                    })
+                } else if self.skinny_bf16_tc_reg && (1..=16).contains(&m) {
+                    Some(match output {
+                        GemmOutput::Bf16 => SKINNY_TC_REG_BF16,
+                        GemmOutput::F32 => SKINNY_TC_REG_F32,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 
     fn use_fast_router_gemm(&self, m: usize) -> bool {
@@ -417,6 +482,16 @@ impl Inkling2ExecutorOptions {
 
     fn validate(&self) -> Result<(), ExecutorError> {
         for (requested, requirement_met, message) in [
+            (
+                self.skinny_bf16_m4,
+                self.skinny_bf16_gemm,
+                "--inkling-skinny-bf16-m4 requires --inkling-skinny-bf16-gemm",
+            ),
+            (
+                self.skinny_bf16_tc_reg_m4,
+                self.skinny_bf16_gemm && self.skinny_bf16_tc_reg,
+                "--inkling-skinny-bf16-tc-reg-m4 requires --inkling-skinny-bf16-gemm and --inkling-skinny-bf16-tc-reg",
+            ),
             (
                 self.swa_bm20_split_fast,
                 self.prefill_bm20_attn && self.swa_splitk_fast && self.bm20_multiwave_attn,
@@ -1732,6 +1807,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 &scratch,
                 &options,
                 fused_projections_active,
+                max_verify_len,
             )?;
         }
 
@@ -1767,9 +1843,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
             executor.autotune_cublaslt()?;
         }
         if executor.options.serve_graph_buckets {
+            let max_logits = max_startup_logit_rows(&executor.options, max_verify_len);
             for m in SERVE_GRAPH_WARMUP_MS {
                 if m <= executor.options.max_step_tokens {
-                    executor.preplan_blas_for_step(m, m)?;
+                    let logit_rows = if m <= max_logits { m } else { 0 };
+                    executor.preplan_blas_for_step(m, logit_rows)?;
                 }
             }
         }
@@ -2914,89 +2992,67 @@ impl<'ctx> Inkling2Executor<'ctx> {
     /// Pre-populates all cuBLASLt plans used by a forward pass of `m` tokens so stream
     /// capture never calls `cublasLtMatmulAlgoGetHeuristic`.
     fn preplan_blas_for_step(&self, m: usize, unembed_m: usize) -> Result<(), ExecutorError> {
-        if unembed_m != 0 && !self.options.use_skinny_gemm(unembed_m) {
-            self.blas.preplan_bf16_to_f32(
-                CUBLAS_WORKSPACE_BYTES,
-                unembed_m as u32,
-                VOCAB_SIZE as u32,
-                HIDDEN_SIZE as u32,
-            )?;
-        }
-        if self.options.use_skinny_gemm(m) {
-            return Ok(());
-        }
-        let m32 = m as u32;
-        if !self.options.use_fast_router_gemm(m) {
-            self.blas.preplan_bf16(
-                CUBLAS_WORKSPACE_BYTES,
-                m32,
-                NUM_EXPERTS as u32,
-                HIDDEN_SIZE as u32,
-            )?;
-        }
-        if self.fused_projections_active {
-            for (n, k) in [
-                (QRSG_DIM as u32, HIDDEN_SIZE as u32),
-                (KV_PACKED_DIM as u32, HIDDEN_SIZE as u32),
-                (KV_DIM as u32, HIDDEN_SIZE as u32),
-                (
-                    if self.options.fast_ops {
-                        GLOBAL_KV_PACKED_DIM
-                    } else {
-                        DYNAMIC_SCONV_DIM
-                    } as u32,
-                    HIDDEN_SIZE as u32,
-                ),
-                (HIDDEN_SIZE as u32, Q_DIM as u32),
-            ] {
-                self.blas.preplan_bf16(CUBLAS_WORKSPACE_BYTES, m32, n, k)?;
-            }
-            if m > MESSAGE_GATE_FUSED_MAX_M {
-                self.blas.preplan_bf16(
-                    CUBLAS_WORKSPACE_BYTES,
-                    m32,
-                    GATE_RANK as u32,
-                    (2 * HIDDEN_SIZE) as u32,
-                )?;
-                if !self.options.fast_message_gate || m > MESSAGE_GATE_TC_MAX_M {
-                    self.blas.preplan_bf16_to_f32(
-                        CUBLAS_WORKSPACE_BYTES,
-                        m32,
-                        (2 * HIDDEN_SIZE) as u32,
-                        GATE_RANK as u32,
-                    )?;
-                }
-            }
-        } else {
-            for (n, k) in [
-                (Q_DIM as u32, HIDDEN_SIZE as u32),
-                (KV_DIM as u32, HIDDEN_SIZE as u32),
-                (R_DIM as u32, HIDDEN_SIZE as u32),
-                (HEADS as u32, HIDDEN_SIZE as u32),
-                ((KV_HEADS * SCONV_K) as u32, HIDDEN_SIZE as u32),
-                (HIDDEN_SIZE as u32, Q_DIM as u32),
-            ] {
-                self.blas.preplan_bf16(CUBLAS_WORKSPACE_BYTES, m32, n, k)?;
-            }
-            if m > MESSAGE_GATE_FUSED_MAX_M {
-                self.blas.preplan_bf16(
-                    CUBLAS_WORKSPACE_BYTES,
-                    m32,
-                    GATE_RANK as u32,
-                    (2 * HIDDEN_SIZE) as u32,
-                )?;
+        let plan_f32 = |rows, n, k| -> Result<(), ExecutorError> {
+            if rows != 0
+                && self
+                    .options
+                    .skinny_gemm_kernel([rows, n, k], GemmOutput::F32)
+                    .is_none()
+            {
                 self.blas.preplan_bf16_to_f32(
                     CUBLAS_WORKSPACE_BYTES,
-                    m32,
-                    HIDDEN_SIZE as u32,
-                    GATE_RANK as u32,
+                    rows as u32,
+                    n as u32,
+                    k as u32,
                 )?;
             }
+            Ok(())
+        };
+        let plan_bf16 = |n, k| -> Result<(), ExecutorError> {
+            if self
+                .options
+                .skinny_gemm_kernel([m, n, k], GemmOutput::Bf16)
+                .is_none()
+            {
+                self.blas
+                    .preplan_bf16(CUBLAS_WORKSPACE_BYTES, m as u32, n as u32, k as u32)?;
+            }
+            Ok(())
+        };
+        plan_f32(unembed_m, VOCAB_SIZE, HIDDEN_SIZE)?;
+        if !self.options.use_fast_router_gemm(m) {
+            plan_bf16(NUM_EXPERTS, HIDDEN_SIZE)?;
         }
-        if self.options.batched_message_gate {
-            preplan_batched_message_gate(&self.blas, m32)?;
+        let input_cols: &[usize] = if self.fused_projections_active {
+            &[
+                QRSG_DIM,
+                KV_PACKED_DIM,
+                KV_DIM,
+                if self.options.fast_ops {
+                    GLOBAL_KV_PACKED_DIM
+                } else {
+                    DYNAMIC_SCONV_DIM
+                },
+            ]
+        } else {
+            &[Q_DIM, KV_DIM, R_DIM, HEADS, DYNAMIC_SCONV_DIM]
+        };
+        for &n in input_cols {
+            plan_bf16(n, HIDDEN_SIZE)?;
         }
-        Ok(())
+        plan_bf16(HIDDEN_SIZE, Q_DIM)?;
+        if m > MESSAGE_GATE_FUSED_MAX_M {
+            plan_bf16(GATE_RANK, 2 * HIDDEN_SIZE)?;
+            if !self.options.fast_message_gate || m > MESSAGE_GATE_TC_MAX_M {
+                let n = if self.fused_projections_active {
+                    2 * HIDDEN_SIZE
+                } else {
+                    HIDDEN_SIZE
+                };
+                plan_f32(m, n, GATE_RANK)?;
+            }
+        }
+        preplan_batched_message_gate(&self.blas, &self.options, m)
     }
 
     /// Enqueues the complete 48-visit Inkling-2-Mini forward pass, final AttentionResidual +
@@ -5162,9 +5218,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
             ],
         )?;
         let scratch = &self.scratch;
-        if self.options.use_skinny_gemm(m) {
+        if let (Some(down), Some(up)) = (
+            self.options
+                .skinny_gemm_kernel([m, GATE_RANK, 2 * HIDDEN_SIZE], GemmOutput::Bf16),
+            self.options
+                .skinny_gemm_kernel([m, 2 * HIDDEN_SIZE, GATE_RANK], GemmOutput::F32),
+        ) {
             self.launch_skinny_gemm(
-                SKINNY_BATCHED_SMALLN,
+                down,
                 &scratch.moe_gate_up_bf16,
                 0,
                 &weights.attn_kv_down,
@@ -5173,7 +5234,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 3,
             )?;
             self.launch_skinny_gemm(
-                SKINNY_BATCHED_K64,
+                up,
                 &scratch.moe_act_bf16,
                 0,
                 &weights.attn_kv_fg,
@@ -5442,12 +5503,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         n: usize,
         k: usize,
     ) -> Result<(), ExecutorError> {
-        if self.options.use_skinny_gemm(m) && n != 0 && k >= 256 {
-            let kernel = if n >= 256 {
-                SKINNY_BF16
-            } else {
-                SKINNY_BATCHED_SMALLN
-            };
+        if let Some(kernel) = self.options.skinny_gemm_kernel([m, n, k], GemmOutput::Bf16) {
             return self.launch_skinny_gemm(kernel, x, x_offset, w, y, [m, n, k], 1);
         }
         self.blas.gemm_bf16_with_offsets(
@@ -5471,12 +5527,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         y: &DeviceBuffer<'ctx, f32>,
         [m, n, k]: [usize; 3],
     ) -> Result<(), ExecutorError> {
-        if self.options.use_skinny_gemm(m) {
-            let kernel = if k == GATE_RANK {
-                SKINNY_BATCHED_K64
-            } else {
-                SKINNY_F32
-            };
+        if let Some(kernel) = self.options.skinny_gemm_kernel([m, n, k], GemmOutput::F32) {
             return self.launch_skinny_gemm(kernel, x, 0, w, y, [m, n, k], 1);
         }
         self.blas.gemm_bf16_to_f32(
@@ -5530,6 +5581,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let (cols_per_cta, arg_count) = match kernel {
             SKINNY_BATCHED_SMALLN => (1, 10),
             SKINNY_BATCHED_K64 => (16, 10),
+            SKINNY_TC_REG_BF16 | SKINNY_TC_REG_F32 => (SKINNY_TC_REG_TILE_N, 6),
             _ => (4, 6),
         };
         let args = [
@@ -7413,7 +7465,19 @@ fn allocate_scratch<'ctx>(
     })
 }
 
-fn preplan_batched_message_gate(blas: &Blas<'_>, m: u32) -> Result<(), ExecutorError> {
+fn preplan_batched_message_gate(
+    blas: &Blas<'_>,
+    options: &Inkling2ExecutorOptions,
+    m: usize,
+) -> Result<(), ExecutorError> {
+    if !options.batched_message_gate
+        || options
+            .skinny_gemm_kernel([m, GATE_RANK, 2 * HIDDEN_SIZE], GemmOutput::Bf16)
+            .is_some()
+    {
+        return Ok(());
+    }
+    let m = m as u32;
     if (m as usize) <= MAX_VERIFY_LEN {
         blas.preplan_bf16_strided_batched(
             CUBLAS_WORKSPACE_BYTES,
@@ -7458,6 +7522,7 @@ fn run_startup_cublaslt_autotune<'ctx>(
     scratch: &StepScratch<'ctx>,
     options: &Inkling2ExecutorOptions,
     fused_projections: bool,
+    max_verify_len: usize,
 ) -> Result<(), ExecutorError> {
     let base_ms: &[u32] = if options.full_graph_buckets || options.fused_projections {
         &STARTUP_AUTOTUNE_MS_FULL
@@ -7488,13 +7553,8 @@ fn run_startup_cublaslt_autotune<'ctx>(
         MessageGateControllers::Batched(weights) => &weights.mlp,
     };
 
-    for m in ms {
-        if options.use_skinny_gemm(m as usize) {
-            continue;
-        }
-        if options.batched_message_gate {
-            preplan_batched_message_gate(blas, m)?;
-        }
+    for &m in &ms {
+        preplan_batched_message_gate(blas, options, m as usize)?;
         // BF16 -> BF16 dense shapes
         if fused_projections {
             let LayerQrsgWeights::Fused { wqrsg } = &l0.qrsg else {
@@ -7564,7 +7624,11 @@ fn run_startup_cublaslt_autotune<'ctx>(
                 )),
             ];
             for (x, w, y, n, k) in bf16_cases.into_iter().flatten() {
-                if !blas.has_plan(m, n, k) {
+                if options
+                    .skinny_gemm_kernel([m as usize, n as usize, k as usize], GemmOutput::Bf16)
+                    .is_none()
+                    && !blas.has_plan(m, n, k)
+                {
                     blas.autotune_shape(stream, &scratch.cublas_workspace, x, w, y, m, n, k)?;
                 }
             }
@@ -7642,13 +7706,21 @@ fn run_startup_cublaslt_autotune<'ctx>(
                 if n as usize == NUM_EXPERTS && options.use_fast_router_gemm(m as usize) {
                     continue;
                 }
-                if !blas.has_plan(m, n, k) {
+                if options
+                    .skinny_gemm_kernel([m as usize, n as usize, k as usize], GemmOutput::Bf16)
+                    .is_none()
+                    && !blas.has_plan(m, n, k)
+                {
                     blas.autotune_shape(stream, &scratch.cublas_workspace, x, w, y, m, n, k)?;
                 }
             }
         }
         if (m as usize) > MESSAGE_GATE_FUSED_MAX_M {
-            if !blas.has_plan(m, GATE_RANK as u32, (2 * HIDDEN_SIZE) as u32) {
+            if options
+                .skinny_gemm_kernel([m as usize, GATE_RANK, 2 * HIDDEN_SIZE], GemmOutput::Bf16)
+                .is_none()
+                && !blas.has_plan(m, GATE_RANK as u32, (2 * HIDDEN_SIZE) as u32)
+            {
                 blas.autotune_shape(
                     stream,
                     &scratch.cublas_workspace,
@@ -7661,7 +7733,11 @@ fn run_startup_cublaslt_autotune<'ctx>(
                 )?;
             }
             match &core_ctrl.up {
-                MessageGateUpWeights::Split { forget, .. } => {
+                MessageGateUpWeights::Split { forget, .. }
+                    if options
+                        .skinny_gemm_kernel([m as usize, HIDDEN_SIZE, GATE_RANK], GemmOutput::F32)
+                        .is_none() =>
+                {
                     blas.autotune_shape_f32(
                         stream,
                         &scratch.cublas_workspace,
@@ -7673,9 +7749,15 @@ fn run_startup_cublaslt_autotune<'ctx>(
                         GATE_RANK as u32,
                     )?;
                 }
-                MessageGateUpWeights::Fused { .. }
-                    if options.fast_message_gate && (m as usize) <= MESSAGE_GATE_TC_MAX_M => {}
-                MessageGateUpWeights::Fused { forget_gain } => {
+                MessageGateUpWeights::Fused { forget_gain }
+                    if (!options.fast_message_gate || m as usize > MESSAGE_GATE_TC_MAX_M)
+                        && options
+                            .skinny_gemm_kernel(
+                                [m as usize, 2 * HIDDEN_SIZE, GATE_RANK],
+                                GemmOutput::F32,
+                            )
+                            .is_none() =>
+                {
                     blas.autotune_shape_f32(
                         stream,
                         &scratch.cublas_workspace,
@@ -7687,17 +7769,28 @@ fn run_startup_cublaslt_autotune<'ctx>(
                         GATE_RANK as u32,
                     )?;
                 }
+                _ => {}
             }
         }
-        let unembed_m = m.min((scratch.logits_f32.len() / VOCAB_SIZE) as u32);
-        if !options.use_skinny_gemm(unembed_m as usize) {
+    }
+
+    let max_logits = max_startup_logit_rows(options, max_verify_len) as u32;
+    ms.retain(|&m| m <= max_logits);
+    if ms.last() != Some(&max_logits) {
+        ms.push(max_logits);
+    }
+    for m in ms {
+        if options
+            .skinny_gemm_kernel([m as usize, VOCAB_SIZE, HIDDEN_SIZE], GemmOutput::F32)
+            .is_none()
+        {
             blas.autotune_shape_f32(
                 stream,
                 &scratch.cublas_workspace,
                 &scratch.final_normed_bf16,
                 &weights.unembed,
                 &scratch.logits_f32,
-                unembed_m,
+                m,
                 VOCAB_SIZE as u32,
                 HIDDEN_SIZE as u32,
             )?;

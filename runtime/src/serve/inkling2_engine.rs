@@ -222,12 +222,16 @@ fn inkling2_executor_options(
         greedy_argmax_fast: config.inkling_greedy_argmax,
         fast_message_gate: config.inkling_fast_mgate,
         prefill_last_row_logits: config.inkling_prefill_last_logits,
+        startup_max_verify_rows: Some(draft_count + 1),
         fast_ops: config.inkling_fast_ops,
         fast_ops_v2: config.inkling_fast_ops_v2,
         fast_moe_align: config.inkling_fast_moe_align,
         moe_m64: config.inkling_moe_m64,
         attnres_vec4: config.inkling_attnres_vec4,
         skinny_bf16_gemm: config.inkling_skinny_bf16_gemm,
+        skinny_bf16_m4: config.inkling_skinny_bf16_m4,
+        skinny_bf16_tc_reg: config.inkling_skinny_bf16_tc_reg,
+        skinny_bf16_tc_reg_m4: config.inkling_skinny_bf16_tc_reg_m4,
         attnres_smallm: config.inkling_attnres_smallm,
         moe_sconv_par8: config.inkling_moe_sconv_par8,
         packed_qkv_prep: config.inkling_packed_qkv_prep,
@@ -1598,6 +1602,27 @@ mod tests {
     use crate::executor::inkling2::tests as inkling2_tests;
 
     static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn wave15_flags_and_configured_verify_rows_reach_executor_options() {
+        let mut config = EngineConfig::default();
+        for flag in [
+            "--inkling-skinny-bf16-gemm",
+            "--inkling-skinny-bf16-m4",
+            "--inkling-skinny-bf16-tc-reg",
+            "--inkling-skinny-bf16-tc-reg-m4",
+        ] {
+            assert!(config.apply(flag, &mut std::iter::empty()).unwrap());
+        }
+        for drafts in [0, 3] {
+            let options = inkling2_executor_options(&config, 4, drafts);
+            assert!(options.skinny_bf16_gemm);
+            assert!(options.skinny_bf16_m4);
+            assert!(options.skinny_bf16_tc_reg);
+            assert!(options.skinny_bf16_tc_reg_m4);
+            assert_eq!(options.startup_max_verify_rows, Some(drafts + 1));
+        }
+    }
 
     #[test]
     fn wave13_flags_forward_independently_to_executor_options() {

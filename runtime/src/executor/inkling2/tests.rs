@@ -6219,7 +6219,11 @@ fn inkling2_wave4_message_gate_uses_tensor_cores_through_m32() {
 
 pub(crate) fn export_mock_kernel_pack(dir: &Path, module: &str) {
     if module == "inkling_ops_cuda" {
-        for cubin in ["bf16_gemm_skinny.cubin", "attn_residual_smallm.cubin"] {
+        for cubin in [
+            "bf16_gemm_skinny.cubin",
+            "attn_residual_smallm.cubin",
+            "bf16_gemm_tc_reg.cubin",
+        ] {
             std::fs::write(dir.join(cubin), cubin.as_bytes()).unwrap();
         }
     }
@@ -6251,6 +6255,7 @@ manifest = (exporter.manifest_for_digest(digests[exporter.CUBIN_NAME])
 
 const WAVE12_MOE: [&str; 2] = [FUSED_ROUTER_M8_M64_FAST, FUSED_ROUTER_M16_M64_FAST];
 const WAVE12_ATTN: [&str; 2] = [SWA_BM20_SPLIT_FAST, GLOBAL_BM20_FAST];
+const WAVE15_OPS: [&str; 2] = [SKINNY_TC_REG_BF16, SKINNY_TC_REG_F32];
 const WAVE13_OPS: [&str; 6] = [
     SKINNY_BF16,
     SKINNY_F32,
@@ -6336,6 +6341,12 @@ fn inkling2_executor_loads_legacy_and_current_ops_packs_with_default_flags() {
     assert!(!load(38).kernels.has_fast_ops_v2());
 
     export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    let wave15 = load(77);
+    for name in WAVE15_OPS {
+        assert!(wave15.kernels.has_function(name));
+    }
+    drop(wave15);
+    without_pack_entries(&path, &WAVE15_OPS);
     let wave13 = load(75);
     assert!(!wave13.options().skinny_bf16_gemm && !wave13.options().attnres_smallm);
     for name in WAVE13_OPS {
@@ -6778,6 +6789,7 @@ fn wave5_forward_launches_reuse_wave4_memory_and_preplan_before_capture() {
         &exec.scratch,
         &exec.options,
         true,
+        exec.max_verify_len,
     )
     .unwrap();
     assert!(blas_mock::calls().iter().any(|call| matches!(
@@ -8495,7 +8507,10 @@ fn wave10_mock_packs(dir: &Path) -> Inkling2KernelDirs {
                 without_pack_entries(&manifest, &WAVE12_ATTN);
             }
             "inkling_ops_cuda" => {
-                without_pack_entries(&manifest, &[WAVE11_OPS.as_slice(), &WAVE13_OPS].concat());
+                without_pack_entries(
+                    &manifest,
+                    &[WAVE11_OPS.as_slice(), &WAVE13_OPS, &WAVE15_OPS].concat(),
+                );
             }
             _ => {}
         }
@@ -11008,4 +11023,457 @@ fn wave13_skinny_lm_head_keys_off_emitting_rows_in_long_prefill() {
             matches!(call, blas_mock::Call::Matmul { a, .. } if a == exec.weights.unembed.address())
         }));
     }
+}
+
+#[test]
+fn wave15_tc_reg_pack_preflights_before_any_cuda_load_or_allocation() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave15-preflight");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let options = Inkling2ExecutorOptions {
+        skinny_bf16_tc_reg: true,
+        ..mock_options(&dir.0)
+    };
+    let assert_rejected = |expected: &[&str]| {
+        mock::clear_calls();
+        mock::fail_once_with(Operation::ModuleLoadData, 2);
+        mock::fail_once_with(Operation::MemoryAllocate, 2);
+        let error = Inkling2Executor::load(&ctx, &pkg, &dirs, options.clone())
+            .err()
+            .expect("the invalid pack must be rejected");
+        for text in expected {
+            assert!(error.to_string().contains(text), "{text}: {error:?}");
+        }
+        assert_wave13_preflight_cuda_idle();
+    };
+
+    let path = dirs.inkling_ops_cuda.join("manifest.json");
+    let complete = without_pack_entries(&path, &WAVE15_OPS);
+    assert_rejected(&[
+        "--inkling-skinny-bf16-tc-reg",
+        SKINNY_TC_REG_BF16,
+        SKINNY_TC_REG_F32,
+    ]);
+    without_pack_entries(&path, &WAVE13_OPS);
+    assert_rejected(&[
+        "--inkling-skinny-bf16-tc-reg",
+        SKINNY_TC_REG_BF16,
+        SKINNY_TC_REG_F32,
+    ]);
+
+    for name in WAVE15_OPS {
+        let stock = "inkling_ops.cubin";
+        let stock_digest = sha256(&std::fs::read(dirs.inkling_ops_cuda.join(stock)).unwrap()).hex();
+        for (field, value, message) in [
+            ("grid", "(cdiv(N, 4), 1, 1)".into(), "expected grid"),
+            ("num_warps", 2.into(), "num_warps=1"),
+            ("shared_memory_bytes", 4.into(), "0 dynamic shared memory"),
+            ("entry_symbol", SKINNY_BF16.into(), "entry_symbol"),
+            ("cubin", stock.into(), "bf16_gemm_tc_reg.cubin"),
+            ("sha256", "0".repeat(64).into(), "SHA-256 mismatch"),
+            (
+                "variants",
+                serde_json::Value::Null,
+                "does not support variants",
+            ),
+        ] {
+            let mut manifest: serde_json::Value = serde_json::from_slice(&complete).unwrap();
+            let spec = manifest["kernels"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|spec| spec["name"] == name)
+                .unwrap();
+            if field == "variants" {
+                let mut variant = spec.clone();
+                variant["name"] = "unexpected-variant".into();
+                spec[field] = serde_json::json!([variant]);
+            } else {
+                spec[field] = value;
+            }
+            if field == "cubin" {
+                spec["sha256"] = stock_digest.clone().into();
+            }
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            assert_rejected(&[name, message]);
+        }
+    }
+    std::fs::write(&path, complete).unwrap();
+    for pack in [
+        &dirs.marlin_moe,
+        dirs.marlin_moe_fast.as_ref().unwrap(),
+        &dirs.inkling_moe_cuda,
+        &dirs.inkling_attn_cuda,
+        &dirs.inkling_ops_cuda,
+    ] {
+        let path = pack.join("manifest.json");
+        let valid = std::fs::read(&path).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+        let spec = &mut manifest["kernels"][0];
+        let name = spec["name"].as_str().unwrap().to_owned();
+        spec["sha256"] = "0".repeat(64).into();
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        assert_rejected(&[&name, "SHA-256 mismatch"]);
+        std::fs::write(&path, valid).unwrap();
+    }
+}
+
+#[test]
+fn wave15_dispatches_dense_lm_head_and_message_gate_in_graphs_without_extra_vram() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave15-dispatch");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let mut wave13_footprint = None;
+    let h = HIDDEN_SIZE as u64;
+    let r = GATE_RANK as u64;
+
+    for (scalar, m4, tc_reg, tc_reg_m4, scalar_max) in [
+        (true, false, false, false, 8),
+        (true, true, false, false, 4),
+        (true, false, true, false, 4),
+        (true, false, true, true, 3),
+        (false, false, true, false, 0),
+    ] {
+        let options = Inkling2ExecutorOptions {
+            cuda_graph: true,
+            full_graph_buckets: true,
+            max_step_tokens: 17,
+            prefill_last_row_logits: false,
+            batched_message_gate: true,
+            skinny_bf16_gemm: scalar,
+            skinny_bf16_m4: m4,
+            skinny_bf16_tc_reg: tc_reg,
+            skinny_bf16_tc_reg_m4: tc_reg_m4,
+            ..wave11_options(&dir.0)
+        };
+        let limit = validate_package_shape(&pkg, &options).unwrap();
+        let estimated =
+            Inkling2VramFootprint::estimate_for_options(&options, 74, true, limit).unwrap();
+        let before = mock::allocated_bytes();
+        let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+        let allocation = (
+            estimated,
+            exec.vram_footprint(),
+            mock::allocated_bytes() - before,
+        );
+        assert_eq!(allocation, *wave13_footprint.get_or_insert(allocation));
+
+        let request = exec.admit().unwrap();
+        for m in 1..=17_u64 {
+            let scalar = m <= scalar_max;
+            let tc = tc_reg && (scalar_max + 1..=16).contains(&m);
+            let mut forbidden = Vec::new();
+            if scalar || tc {
+                forbidden.extend([[m, QRSG_DIM as u64, h], [m, VOCAB_SIZE as u64, h]]);
+            }
+            if scalar {
+                forbidden.extend([[m, r, 2 * h], [m, 2 * h, r]]);
+            }
+            blas_mock::reject_heuristic_shapes(forbidden);
+            blas_mock::clear_calls();
+            mock::clear_launches();
+            mock::clear_calls();
+            let before_step = mock::allocated_bytes();
+            let input = [Inkling2StepRequest {
+                request,
+                token_ids: vec![7; m as usize],
+            }];
+            assert_eq!(exec.step(&input).unwrap().tokens, m as usize);
+            assert!(
+                mock::calls().contains(&Operation::StreamBeginCapture),
+                "M={m}"
+            );
+            assert!(mock::calls().contains(&Operation::GraphLaunch), "M={m}");
+            assert_eq!(blas_mock::heuristics_during_capture(), 0);
+            assert_eq!(mock::allocated_bytes(), before_step);
+
+            let launches = mock::launches();
+            let count = |name: &str, grid: [u32; 3]| {
+                launches
+                    .iter()
+                    .filter(|l| l.name == name && l.grid == grid)
+                    .count()
+            };
+            for (name, grid, expected) in [
+                (
+                    SKINNY_BF16,
+                    [(QRSG_DIM as u32).div_ceil(4), 1, 1],
+                    NUM_VISITS * usize::from(scalar),
+                ),
+                (
+                    SKINNY_F32,
+                    [(VOCAB_SIZE as u32).div_ceil(4), 1, 1],
+                    usize::from(scalar),
+                ),
+                (
+                    SKINNY_TC_REG_BF16,
+                    [(QRSG_DIM as u32).div_ceil(8), 1, 1],
+                    NUM_VISITS * usize::from(tc),
+                ),
+                (
+                    SKINNY_TC_REG_F32,
+                    [(VOCAB_SIZE as u32).div_ceil(8), 1, 1],
+                    usize::from(tc),
+                ),
+                (
+                    SKINNY_BATCHED_SMALLN,
+                    [GATE_RANK as u32, 3, 1],
+                    2 * CORE_LEN * usize::from(scalar),
+                ),
+                (
+                    SKINNY_BATCHED_K64,
+                    [(2 * HIDDEN_SIZE as u32).div_ceil(16), 3, 1],
+                    2 * CORE_LEN * usize::from(scalar),
+                ),
+                (
+                    SKINNY_BATCHED_SMALLN,
+                    [GATE_RANK as u32, 1, 1],
+                    2 * CORE_LEN * usize::from(scalar),
+                ),
+                (
+                    SKINNY_BATCHED_K64,
+                    [(2 * HIDDEN_SIZE as u32).div_ceil(16), 1, 1],
+                    2 * CORE_LEN * usize::from(scalar),
+                ),
+            ] {
+                assert_eq!(count(name, grid), expected, "{name} M={m} {grid:?}");
+            }
+            for launch in launches
+                .iter()
+                .filter(|l| WAVE15_OPS.contains(&l.name.as_str()))
+            {
+                assert_eq!(
+                    launch.grid,
+                    [(launch.arguments[4] as u32).div_ceil(8), 1, 1]
+                );
+                assert_eq!(launch.block, [32, 1, 1]);
+                assert_eq!(launch.shared_memory_bytes, 0);
+                assert_eq!(launch.arguments[3], m);
+                assert!(launch.arguments[4] >= 256 && launch.arguments[5] >= 256);
+            }
+            let LayerQrsgWeights::Fused { wqrsg } = &exec.weights.layers[0].qrsg else {
+                unreachable!()
+            };
+            if tc {
+                let dense_args = launches
+                    .iter()
+                    .find(|l| l.name == SKINNY_TC_REG_BF16 && l.arguments[1] == wqrsg.address())
+                    .unwrap();
+                assert_eq!(
+                    dense_args.arguments,
+                    [
+                        exec.scratch.norm_q_bf16.address(),
+                        wqrsg.address(),
+                        exec.scratch.moe_gate_up_bf16.address(),
+                        m,
+                        QRSG_DIM as u64,
+                        h,
+                    ]
+                );
+                let head = launches
+                    .iter()
+                    .find(|l| l.name == SKINNY_TC_REG_F32)
+                    .unwrap();
+                assert_eq!(
+                    head.arguments,
+                    [
+                        exec.scratch.final_normed_bf16.address(),
+                        exec.weights.unembed.address(),
+                        exec.scratch.logits_f32.address(),
+                        m,
+                        VOCAB_SIZE as u64,
+                        h,
+                    ]
+                );
+            }
+
+            let Some(MessageGateControllers::Batched(gate)) =
+                &exec.weights.layers[CORE_START].controllers
+            else {
+                unreachable!()
+            };
+            let MessageGateUpWeights::Fused { forget_gain } = &gate.mlp.up else {
+                unreachable!()
+            };
+            let matmul_weights: HashSet<_> = blas_mock::calls()
+                .into_iter()
+                .filter_map(|call| match call {
+                    blas_mock::Call::Matmul { a, .. } => Some(a),
+                    _ => None,
+                })
+                .collect();
+            for w in [wqrsg, &exec.weights.unembed] {
+                assert_eq!(
+                    matmul_weights.contains(&w.address()),
+                    !scalar && !tc,
+                    "M={m}"
+                );
+            }
+            for w in [
+                &gate.attn_kv_down,
+                &gate.attn_kv_fg,
+                &gate.mlp.down,
+                forget_gain,
+            ] {
+                assert_eq!(matmul_weights.contains(&w.address()), !scalar, "M={m}");
+            }
+        }
+    }
+}
+
+#[test]
+fn wave15_autotune_and_warmup_only_plan_reachable_lm_head_rows() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave15-startup-plans");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let h = HIDDEN_SIZE as u64;
+    let v = VOCAB_SIZE as u64;
+    let r = GATE_RANK as u64;
+
+    for modern in [false, true] {
+        for (slots, drafts, max_step, expected_head) in [
+            (1, 0, 80, &[][..]),
+            (4, 0, 512, &[][..]),
+            (4, 1, 80, if modern { &[8][..] } else { &[6, 8][..] }),
+            (4, 3, 5, &[5][..]),
+        ] {
+            // M4-only returns dense and MessageGate GEMMs above M=4 to cuBLASLt.
+            let max_head = (slots * (drafts + 1)).min(max_step);
+            let forbidden = (1..=max_step as u64).flat_map(|m| {
+                let mut shapes = Vec::new();
+                if m <= 4 || m > max_head as u64 {
+                    shapes.push([m, v, h]);
+                }
+                if m <= 4 {
+                    shapes.extend([[m, QRSG_DIM as u64, h], [m, r, 2 * h], [m, 2 * h, r]]);
+                }
+                shapes
+            });
+            blas_mock::reject_heuristic_shapes(forbidden);
+            blas_mock::clear_calls();
+            let options = Inkling2ExecutorOptions {
+                max_slots: slots,
+                startup_max_verify_rows: Some(drafts + 1),
+                max_step_tokens: max_step,
+                cuda_graph: true,
+                serve_graph_buckets: true,
+                prefill_last_row_logits: true,
+                batched_message_gate: true,
+                skinny_bf16_gemm: true,
+                skinny_bf16_m4: true,
+                autotune_cublaslt: modern,
+                cublaslt_autotune_startup: !modern,
+                ..wave11_options(&dir.0)
+            };
+            let exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+            let tuned = blas_mock::startup_autotune_shapes();
+            let head_rows: Vec<_> = tuned
+                .iter()
+                .filter_map(|&(m, n, k, f32)| (n == v && k == h && f32).then_some(m))
+                .collect();
+            assert_eq!(
+                head_rows, expected_head,
+                "modern={modern} slots={slots} drafts={drafts}"
+            );
+            let m = (max_step.min(8)) as u64;
+            assert!(tuned.contains(&(m, QRSG_DIM as u64, h, false)));
+            assert!(tuned.contains(&(m, r, 2 * h, false)));
+            drop(exec);
+        }
+
+        // Even when both dense output types use TC-reg, batched and small-N projections still
+        // need cuBLASLt plans at these rows.
+        blas_mock::reject_heuristic_shapes(
+            (1..=16).flat_map(|m| [[m, QRSG_DIM as u64, h], [m, v, h]]),
+        );
+        blas_mock::clear_calls();
+        let options = Inkling2ExecutorOptions {
+            max_step_tokens: 16,
+            cuda_graph: true,
+            serve_graph_buckets: true,
+            prefill_last_row_logits: false,
+            batched_message_gate: true,
+            skinny_bf16_gemm: true,
+            skinny_bf16_tc_reg: true,
+            skinny_bf16_tc_reg_m4: true,
+            autotune_cublaslt: modern,
+            cublaslt_autotune_startup: !modern,
+            ..wave11_options(&dir.0)
+        };
+        let exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+        let tuned = blas_mock::startup_autotune_shapes();
+        for m in [4, 8, 16] {
+            assert!(tuned.contains(&(m, r, 2 * h, false)));
+            assert!(tuned.contains(&(m, 2 * h, r, true)));
+        }
+        drop(exec);
+    }
+}
+
+#[test]
+fn wave15_tc_reg_requires_dense_shape_and_preserves_input_offsets() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave15-abi");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let options = Inkling2ExecutorOptions {
+        skinny_bf16_tc_reg: true,
+        ..mock_options(&dir.0)
+    };
+    let exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+    let (m, n, k) = (5, 257, 256);
+    let x = ctx.allocate::<u16>(m * k + 3).unwrap();
+    let w = ctx.allocate::<u16>(n * k).unwrap();
+    let y = ctx.allocate::<u16>(m * n).unwrap();
+    let logits = ctx.allocate::<f32>(m * n).unwrap();
+
+    mock::clear_launches();
+    blas_mock::clear_calls();
+    exec.gemm_bf16_with_input_offset(&x, 3, &w, &y, m, n, k)
+        .unwrap();
+    exec.gemm_bf16_to_f32(&x, &w, &logits, [m, n, k]).unwrap();
+    for (n, k) in [(255, k), (n, 255)] {
+        exec.gemm_bf16_with_input_offset(&x, 3, &w, &y, m, n, k)
+            .unwrap();
+        exec.gemm_bf16_to_f32(&x, &w, &logits, [m, n, k]).unwrap();
+    }
+    let launches = mock::launches();
+    assert_eq!(launches.len(), 2);
+    for (launch, name, input, out) in [
+        (
+            &launches[0],
+            SKINNY_TC_REG_BF16,
+            x.address() + 6,
+            y.address(),
+        ),
+        (
+            &launches[1],
+            SKINNY_TC_REG_F32,
+            x.address(),
+            logits.address(),
+        ),
+    ] {
+        assert_eq!(launch.name, name);
+        assert_eq!(
+            launch.arguments,
+            [input, w.address(), out, m as u64, n as u64, k as u64]
+        );
+        assert_eq!(launch.grid, [33, 1, 1]);
+        assert_eq!(launch.block, [32, 1, 1]);
+        assert_eq!(launch.shared_memory_bytes, 0);
+    }
+    assert_eq!(
+        blas_mock::calls()
+            .iter()
+            .filter(|call| matches!(call, blas_mock::Call::Matmul { .. }))
+            .count(),
+        4
+    );
 }

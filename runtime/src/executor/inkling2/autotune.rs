@@ -13,15 +13,18 @@ impl<'ctx> Inkling2Executor<'ctx> {
 
         let s = &self.scratch;
         let h = HIDDEN_SIZE;
-        for m in rows
-            .into_iter()
-            .filter(|&m| !self.options.use_skinny_gemm(m))
-        {
+        for m in rows {
+            preplan_batched_message_gate(&self.blas, &self.options, m)?;
             let mut bf16_shapes = HashSet::new();
             let mut fp32_shapes = HashSet::new();
             let mut tune_bf16 =
                 |blas: &mut Blas<'ctx>, x, w, y, n, k| -> Result<(), ExecutorError> {
-                    if bf16_shapes.insert([n, k]) {
+                    if self
+                        .options
+                        .skinny_gemm_kernel([m, n, k], GemmOutput::Bf16)
+                        .is_none()
+                        && bf16_shapes.insert([n, k])
+                    {
                         blas.autotune_shape(
                             &self.stream,
                             &s.cublas_workspace,
@@ -37,7 +40,12 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 };
             let mut tune_fp32 =
                 |blas: &mut Blas<'ctx>, x, w, y, n, k| -> Result<(), ExecutorError> {
-                    if fp32_shapes.insert([n, k]) {
+                    if self
+                        .options
+                        .skinny_gemm_kernel([m, n, k], GemmOutput::F32)
+                        .is_none()
+                        && fp32_shapes.insert([n, k])
+                    {
                         blas.autotune_shape_f32(
                             &self.stream,
                             &s.cublas_workspace,
@@ -155,11 +163,19 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
         }
 
-        let max_rows = max_logit_rows(&self.options, self.max_verify_len);
-        for m in buckets
-            .into_iter()
-            .filter(|&m| m <= max_rows && !self.options.use_skinny_gemm(m))
-        {
+        let max_rows = max_startup_logit_rows(&self.options, self.max_verify_len);
+        let mut logit_rows: Vec<_> = buckets.into_iter().filter(|&m| m <= max_rows).collect();
+        if self.options.prefill_last_row_logits && logit_rows.last() != Some(&max_rows) {
+            logit_rows.push(max_rows);
+        }
+        for m in logit_rows {
+            if self
+                .options
+                .skinny_gemm_kernel([m, VOCAB_SIZE, h], GemmOutput::F32)
+                .is_some()
+            {
+                continue;
+            }
             self.blas.autotune_shape_f32(
                 &self.stream,
                 &s.cublas_workspace,
