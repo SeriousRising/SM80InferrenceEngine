@@ -29,8 +29,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::cuda::{
-    Blas, CaptureMode, Context, CublasLtTuning, DeviceBuffer, Event, GraphExec, KernelArg,
-    LaunchConfig, PinnedBuffer, Stream,
+    Blas, CaptureMode, Context, CublasLtTuning, CudaError, DeviceBuffer, Element, Event, GraphExec,
+    KernelArg, LaunchConfig, PinnedBuffer, Stream,
 };
 use crate::execution_package::{
     DType, ExecutionShape, Layout, PackageError, ValidatedPackage, sha256,
@@ -42,17 +42,19 @@ use crate::host_tensors::{
 use super::{DEVICE_RESERVE_BYTES, DeviceFootprint, ExecutorError};
 
 use kernels::{
-    ATTN_RESIDUAL_NORM_V3, ATTN_RESIDUAL_NORM_VEC4, ATTN_RESIDUAL_V3, ATTN_RESIDUAL_VEC4,
-    BATCHED_DUAL_RMSNORM_VEC4, DUAL_RMSNORM_VEC4, FAST_ATTN_MERGE, FAST_MOE_ALIGN, FAST_SCONV_V3,
-    FUSED_ROUTER_M8, FUSED_ROUTER_M8_M64, FUSED_ROUTER_M8_M64_FAST, FUSED_ROUTER_M16,
-    FUSED_ROUTER_M16_M64, FUSED_ROUTER_M16_M64_FAST, FUSED_ROUTER_M64_MAX_TOKENS,
-    FUSED_ROUTER_MAX_TOKENS, GLOBAL_BM20_FAST, GLOBAL_BM20_WEIGHTED, GLOBAL_BM80, Inkling2Kernels,
-    KV_SCONV_ADVANCE_STRIDED, KV_SCONV_STRIDED_PAR, MGATE_RMSNORM_VEC4, MOE_REDUCE_VEC8,
-    MOE_SCONV_ADVANCE, MOE_SCONV_ADVANCE_VEC8, MOE_SCONV_PAR8, MOE_SCONV_TILE_TOKENS,
-    MOE_SCONV_TILED, MOE_SCONV_VEC8, MOE_SCONV_W16, PACKED_QKV_PREP, REPACK_MXFP8_SHARED_BYTES,
-    REPACK_NVFP4_SHARED_BYTES, ROUTER_GEMM, SCONV_EPILOGUE_PAR_VEC4, SWA_BM5_SPLIT, SWA_BM20_SPLIT,
-    SWA_BM20_SPLIT_FAST, SWA_BM20_TC, SWA_BM20_TC_SPLIT, SWA_SPLIT, fast_moe_align_kernel,
-    global_bm20_multiwave_splits, moe_align_kernel, swa_bm20_multiwave_splits,
+    ATTN_RESIDUAL_NORM_SMALLM, ATTN_RESIDUAL_NORM_V3, ATTN_RESIDUAL_NORM_VEC4,
+    ATTN_RESIDUAL_SMALLM, ATTN_RESIDUAL_V3, ATTN_RESIDUAL_VEC4, BATCHED_DUAL_RMSNORM_VEC4,
+    DUAL_RMSNORM_VEC4, FAST_ATTN_MERGE, FAST_MOE_ALIGN, FAST_SCONV_V3, FUSED_ROUTER_M8,
+    FUSED_ROUTER_M8_M64, FUSED_ROUTER_M8_M64_FAST, FUSED_ROUTER_M16, FUSED_ROUTER_M16_M64,
+    FUSED_ROUTER_M16_M64_FAST, FUSED_ROUTER_M64_MAX_TOKENS, FUSED_ROUTER_MAX_TOKENS,
+    GLOBAL_BM20_FAST, GLOBAL_BM20_WEIGHTED, GLOBAL_BM80, Inkling2Kernels, KV_SCONV_ADVANCE_STRIDED,
+    KV_SCONV_STRIDED_PAR, MGATE_RMSNORM_VEC4, MOE_REDUCE_VEC8, MOE_SCONV_ADVANCE,
+    MOE_SCONV_ADVANCE_VEC8, MOE_SCONV_PAR8, MOE_SCONV_TILE_TOKENS, MOE_SCONV_TILED, MOE_SCONV_VEC8,
+    MOE_SCONV_W16, PACKED_QKV_PREP, REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES,
+    ROUTER_GEMM, SCONV_EPILOGUE_PAR_VEC4, SKINNY_BATCHED_K64, SKINNY_BATCHED_SMALLN, SKINNY_BF16,
+    SKINNY_F32, SWA_BM5_SPLIT, SWA_BM20_SPLIT, SWA_BM20_SPLIT_FAST, SWA_BM20_TC, SWA_BM20_TC_SPLIT,
+    SWA_SPLIT, fast_moe_align_kernel, global_bm20_multiwave_splits, moe_align_kernel,
+    swa_bm20_multiwave_splits,
 };
 pub use kernels::{
     Inkling2KernelDirs, global_attn_splits, swa_attn_splits, swa_bm20_attn_splits,
@@ -278,6 +280,8 @@ pub struct Inkling2ExecutorOptions {
     pub fast_moe_align: bool,
     pub moe_m64: bool,
     pub attnres_vec4: bool,
+    pub skinny_bf16_gemm: bool,
+    pub attnres_smallm: bool,
     pub moe_sconv_par8: bool,
     pub packed_qkv_prep: bool,
     pub fast_sconv_v3: bool,
@@ -345,6 +349,8 @@ impl Default for Inkling2ExecutorOptions {
             fast_moe_align: false,
             moe_m64: false,
             attnres_vec4: false,
+            skinny_bf16_gemm: false,
+            attnres_smallm: false,
             moe_sconv_par8: false,
             packed_qkv_prep: false,
             fast_sconv_v3: false,
@@ -3027,7 +3033,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
             && self.fused_projections_active
             && sconv_shape.parallel
             && !capturing_graph;
-        let attn_residual_kernel = if self.options.attnres_vec4 && m > FULL_GRAPH_MAX_M {
+        let attn_residual_kernel = if self.options.attnres_smallm && m <= FULL_GRAPH_MAX_M {
+            ATTN_RESIDUAL_SMALLM
+        } else if self.options.attnres_vec4 && m > FULL_GRAPH_MAX_M {
             ATTN_RESIDUAL_VEC4
         } else if self.options.attnres_v3 && m <= FULL_GRAPH_MAX_M {
             ATTN_RESIDUAL_V3
@@ -4456,15 +4464,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
         } else {
             (&self.scratch.final_normed_bf16, m_u32)
         };
-        self.blas.gemm_bf16_to_f32(
-            &self.stream,
-            &self.scratch.cublas_workspace,
+        self.gemm_bf16_to_f32(
             unembed_in,
             &self.weights.unembed,
             &self.scratch.logits_f32,
-            unembed_m_u32,
-            VOCAB_SIZE as u32,
-            HIDDEN_SIZE as u32,
+            [unembed_m_u32 as usize, VOCAB_SIZE, HIDDEN_SIZE],
         )?;
         let split = if bucket.argmax_only {
             "lm_argmax_softcap_f32_split_cuda"
@@ -4819,7 +4823,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
     ) -> Result<(), ExecutorError> {
         // Keep 48-reg, 5-CTA/SM `attn_residual_rmsnorm_bf16_cuda` (14.61 us avg on A100 vs
         // 16.71 us for 64-reg, 47 KB smem `v2` across the RMSNorm reduction barrier).
-        let kernel = if self.options.attnres_vec4 && m > FULL_GRAPH_MAX_M {
+        let kernel = if self.options.attnres_smallm && m <= FULL_GRAPH_MAX_M {
+            ATTN_RESIDUAL_NORM_SMALLM
+        } else if self.options.attnres_vec4 && m > FULL_GRAPH_MAX_M {
             ATTN_RESIDUAL_NORM_VEC4
         } else if self.options.attnres_v3 && m <= FULL_GRAPH_MAX_M {
             ATTN_RESIDUAL_NORM_V3
@@ -4949,25 +4955,17 @@ impl<'ctx> Inkling2Executor<'ctx> {
                         GATE_RANK,
                         2 * HIDDEN_SIZE,
                     )?;
-                    self.blas.gemm_bf16_to_f32(
-                        &self.stream,
-                        &self.scratch.cublas_workspace,
+                    self.gemm_bf16_to_f32(
                         &self.scratch.mg_gate_bf16,
                         forget,
                         &self.scratch.mg_forget_f32,
-                        m_u32,
-                        HIDDEN_SIZE as u32,
-                        GATE_RANK as u32,
+                        [m, HIDDEN_SIZE, GATE_RANK],
                     )?;
-                    self.blas.gemm_bf16_to_f32(
-                        &self.stream,
-                        &self.scratch.cublas_workspace,
+                    self.gemm_bf16_to_f32(
                         &self.scratch.mg_gate_bf16,
                         gain,
                         &self.scratch.mg_gain_f32,
-                        m_u32,
-                        HIDDEN_SIZE as u32,
-                        GATE_RANK as u32,
+                        [m, HIDDEN_SIZE, GATE_RANK],
                     )?;
                     self.stream.launch(
                         self.kernels.function("message_gate_apply_cuda"),
@@ -5033,15 +5031,11 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 }
                 // Reuse `logits_f32` (`[M, 201024]` FP32, dead until step 11, 0 B extra VRAM)
                 // as the packed `[M, 2*H]` FP32 `[forget, gain]` pre-activation buffer.
-                self.blas.gemm_bf16_to_f32(
-                    &self.stream,
-                    &self.scratch.cublas_workspace,
+                self.gemm_bf16_to_f32(
                     &self.scratch.mg_gate_bf16,
                     forget_gain,
                     &self.scratch.logits_f32,
-                    m_u32,
-                    (2 * HIDDEN_SIZE) as u32,
-                    GATE_RANK as u32,
+                    [m, 2 * HIDDEN_SIZE, GATE_RANK],
                 )?;
                 if self.options.fast_ops_v2 {
                     return self.apply_message_gate_rmsnorm(
@@ -5169,6 +5163,36 @@ impl<'ctx> Inkling2Executor<'ctx> {
             ],
         )?;
         let scratch = &self.scratch;
+        if self.use_skinny_gemm(m) {
+            self.launch_skinny_gemm(
+                SKINNY_BATCHED_SMALLN,
+                &scratch.moe_gate_up_bf16,
+                0,
+                &weights.attn_kv_down,
+                &scratch.moe_act_bf16,
+                [m, GATE_RANK, 2 * HIDDEN_SIZE],
+                3,
+            )?;
+            self.launch_skinny_gemm(
+                SKINNY_BATCHED_K64,
+                &scratch.moe_act_bf16,
+                0,
+                &weights.attn_kv_fg,
+                &scratch.logits_f32,
+                [m, 2 * HIDDEN_SIZE, GATE_RANK],
+                3,
+            )?;
+            return self.apply_message_gate_rmsnorm(
+                m,
+                hidden,
+                message,
+                norm,
+                out,
+                3,
+                h_branch_stride,
+                norm_stride,
+            );
+        }
         // At small `m <= MAX_VERIFY_LEN` (single-stream decode and speculative verify), keep
         // `batch_count = 1` on `down` (`K = 4608` -> BF16) so cuBLASLt's Split-K BF16 reduction
         // preserves exact Wave-4 speculative acceptance (`1.570` / `3.125`); at `m > 8`
@@ -5419,6 +5443,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
         n: usize,
         k: usize,
     ) -> Result<(), ExecutorError> {
+        if self.use_skinny_gemm(m) && n != 0 && k >= 256 {
+            let kernel = if n >= 256 {
+                SKINNY_BF16
+            } else {
+                SKINNY_BATCHED_SMALLN
+            };
+            return self.launch_skinny_gemm(kernel, x, x_offset, w, y, [m, n, k], 1);
+        }
         self.blas.gemm_bf16_with_offsets(
             &self.stream,
             &self.scratch.cublas_workspace,
@@ -5429,6 +5461,102 @@ impl<'ctx> Inkling2Executor<'ctx> {
             m as u32,
             n as u32,
             k as u32,
+        )?;
+        Ok(())
+    }
+
+    fn gemm_bf16_to_f32(
+        &self,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, f32>,
+        [m, n, k]: [usize; 3],
+    ) -> Result<(), ExecutorError> {
+        if self.use_skinny_gemm(m) {
+            let kernel = if k == GATE_RANK {
+                SKINNY_BATCHED_K64
+            } else {
+                SKINNY_F32
+            };
+            return self.launch_skinny_gemm(kernel, x, 0, w, y, [m, n, k], 1);
+        }
+        self.blas.gemm_bf16_to_f32(
+            &self.stream,
+            &self.scratch.cublas_workspace,
+            x,
+            w,
+            y,
+            m as u32,
+            n as u32,
+            k as u32,
+        )?;
+        Ok(())
+    }
+
+    fn use_skinny_gemm(&self, m: usize) -> bool {
+        self.options.skinny_bf16_gemm && (1..=MAX_VERIFY_LEN).contains(&m)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_skinny_gemm<T: Element>(
+        &self,
+        kernel: &str,
+        x: &DeviceBuffer<'ctx, u16>,
+        x_offset: usize,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, T>,
+        [m, n, k]: [usize; 3],
+        batches: u32,
+    ) -> Result<(), ExecutorError> {
+        let dim = |value| {
+            i32::try_from(value).map_err(|_| CudaError::SizeOverflow("skinny GEMM dimension"))
+        };
+        let (m_i32, n_i32, k_i32) = (dim(m)?, dim(n)?, dim(k)?);
+        let stride = |rows: usize, cols, offset, actual, what| {
+            let stride = rows
+                .checked_mul(cols)
+                .ok_or(CudaError::SizeOverflow(what))?;
+            let expected = stride
+                .checked_mul(batches as usize)
+                .and_then(|len| len.checked_add(offset))
+                .ok_or(CudaError::SizeOverflow(what))?;
+            if expected > actual {
+                return Err(CudaError::InvalidLength {
+                    what,
+                    expected,
+                    actual,
+                });
+            }
+            Ok(if batches == 1 { 0 } else { stride as i64 })
+        };
+        let x_stride = stride(m, k, x_offset, x.len(), "skinny GEMM input range")?;
+        let w_stride = stride(n, k, 0, w.len(), "skinny GEMM weight range")?;
+        let out_stride = stride(m, n, 0, y.len(), "skinny GEMM output range")?;
+        let (cols_per_cta, arg_count) = match kernel {
+            SKINNY_BATCHED_SMALLN => (1, 10),
+            SKINNY_BATCHED_K64 => (16, 10),
+            _ => (4, 6),
+        };
+        let args = [
+            x.as_arg_at(x_offset)?,
+            w.as_arg(),
+            y.as_arg(),
+            m_i32.into(),
+            n_i32.into(),
+            k_i32.into(),
+            (batches as i32).into(),
+            x_stride.into(),
+            w_stride.into(),
+            out_stride.into(),
+        ];
+        self.stream.launch(
+            self.kernels.function(kernel),
+            self.kernels.config(
+                kernel,
+                [(n_i32 as u32).div_ceil(cols_per_cta), batches, 1],
+                0,
+            ),
+            &args[..arg_count],
         )?;
         Ok(())
     }

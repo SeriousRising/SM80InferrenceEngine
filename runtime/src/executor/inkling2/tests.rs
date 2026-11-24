@@ -6218,6 +6218,11 @@ fn inkling2_wave4_message_gate_uses_tensor_cores_through_m32() {
 }
 
 pub(crate) fn export_mock_kernel_pack(dir: &Path, module: &str) {
+    if module == "inkling_ops_cuda" {
+        for cubin in ["bf16_gemm_skinny.cubin", "attn_residual_smallm.cubin"] {
+            std::fs::write(dir.join(cubin), cubin.as_bytes()).unwrap();
+        }
+    }
     let export = std::process::Command::new("python3")
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
         .args([
@@ -6246,6 +6251,14 @@ manifest = (exporter.manifest_for_digest(digests[exporter.CUBIN_NAME])
 
 const WAVE12_MOE: [&str; 2] = [FUSED_ROUTER_M8_M64_FAST, FUSED_ROUTER_M16_M64_FAST];
 const WAVE12_ATTN: [&str; 2] = [SWA_BM20_SPLIT_FAST, GLOBAL_BM20_FAST];
+const WAVE13_OPS: [&str; 6] = [
+    SKINNY_BF16,
+    SKINNY_F32,
+    SKINNY_BATCHED_SMALLN,
+    SKINNY_BATCHED_K64,
+    ATTN_RESIDUAL_SMALLM,
+    ATTN_RESIDUAL_NORM_SMALLM,
+];
 
 const WAVE11_OPS: [&str; 4] = [
     ATTN_RESIDUAL_VEC4,
@@ -6296,7 +6309,7 @@ fn without_pack_entries(path: &Path, omitted: &[&str]) -> Vec<u8> {
 }
 
 #[test]
-fn inkling2_executor_loads_38_47_49_52_57_60_and_65_entry_ops_packs() {
+fn inkling2_executor_loads_legacy_and_current_ops_packs_with_default_flags() {
     let ctx = mock_context();
     let dir = TempDir::new("ik21-ops");
     let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
@@ -6323,6 +6336,18 @@ fn inkling2_executor_loads_38_47_49_52_57_60_and_65_entry_ops_packs() {
     assert!(!load(38).kernels.has_fast_ops_v2());
 
     export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    let wave13 = load(75);
+    assert!(!wave13.options().skinny_bf16_gemm && !wave13.options().attnres_smallm);
+    for name in WAVE13_OPS {
+        assert!(wave13.kernels.has_function(name));
+    }
+    drop(wave13);
+    without_pack_entries(&path, &WAVE13_OPS);
+    let wave11 = load(69);
+    for name in WAVE13_OPS {
+        assert!(!wave11.kernels.has_function(name));
+    }
+    drop(wave11);
     without_pack_entries(&path, &WAVE11_OPS);
     let wave10 = load(65);
     for name in FAST_SCONV_V3 {
@@ -8470,7 +8495,7 @@ fn wave10_mock_packs(dir: &Path) -> Inkling2KernelDirs {
                 without_pack_entries(&manifest, &WAVE12_ATTN);
             }
             "inkling_ops_cuda" => {
-                without_pack_entries(&manifest, &WAVE11_OPS);
+                without_pack_entries(&manifest, &[WAVE11_OPS.as_slice(), &WAVE13_OPS].concat());
             }
             _ => {}
         }
@@ -10120,5 +10145,554 @@ fn check_wave12_router_dispatch(marlin_m32_moe: bool, moe_m64: bool) {
             );
             assert_eq!(mock::graph_launches(), [graph, graph]);
         }
+    }
+}
+
+#[test]
+fn wave13_rejects_each_malformed_kernel_before_cuda_module_load() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave13-preflight");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let path = dirs.inkling_ops_cuda.join("manifest.json");
+    let complete = std::fs::read(&path).unwrap();
+
+    for name in WAVE13_OPS {
+        let skinny = name.starts_with("bf16_gemm_skinny");
+        let options = Inkling2ExecutorOptions {
+            skinny_bf16_gemm: skinny,
+            attnres_smallm: !skinny,
+            ..mock_options(&dir.0)
+        };
+        for (field, value) in [
+            ("missing", serde_json::Value::Null),
+            ("unexpected", format!("unexpected_{name}").into()),
+            ("/num_warps", if skinny { 18.into() } else { 4.into() }),
+            ("/shared_memory_bytes", 128.into()),
+            ("/arguments/0/type", "*i32".into()),
+            ("/arguments", serde_json::json!([])),
+            ("/entry_symbol", "other_kernel".into()),
+            ("/sha256", "0".repeat(64).into()),
+            ("/cubin", "missing.cubin".into()),
+        ] {
+            let mut manifest: serde_json::Value = serde_json::from_slice(&complete).unwrap();
+            let specs = manifest["kernels"].as_array_mut().unwrap();
+            let index = specs.iter().position(|spec| spec["name"] == name).unwrap();
+            if field == "missing" {
+                specs.remove(index);
+            } else if field == "unexpected" {
+                let mut unexpected = specs[index].clone();
+                unexpected["name"] = value.clone();
+                unexpected["entry_symbol"] = value;
+                specs.push(unexpected);
+            } else {
+                *specs[index].pointer_mut(field).unwrap() = value;
+            }
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            mock::clear_calls();
+            mock::fail_once_with(Operation::ModuleLoadData, 2);
+            let error = Inkling2Executor::load(&ctx, &pkg, &dirs, options.clone())
+                .err()
+                .unwrap_or_else(|| panic!("accepted {name} with invalid {field}"));
+            match field {
+                "unexpected" => assert!(
+                    matches!(
+                        &error,
+                        ExecutorError::Manifest(message)
+                            if message.contains("kernel set has unexpected entry")
+                    ),
+                    "{error:?}"
+                ),
+                "/arguments" | "/arguments/0/type" => assert!(
+                    matches!(&error, ExecutorError::KernelArgumentMismatch(kernel) if kernel == name),
+                    "{error:?}"
+                ),
+                "/sha256" => assert!(
+                    matches!(&error, ExecutorError::KernelHashMismatch(kernel) if kernel == name),
+                    "{error:?}"
+                ),
+                "/cubin" => assert!(
+                    matches!(
+                        &error,
+                        ExecutorError::Io { path, source }
+                            if path == &dirs.inkling_ops_cuda.join("missing.cubin")
+                                && source.kind() == std::io::ErrorKind::NotFound
+                    ),
+                    "{error:?}"
+                ),
+                _ => assert!(
+                    matches!(&error, ExecutorError::Manifest(message) if message.contains(name)),
+                    "{error:?}"
+                ),
+            }
+            let calls = mock::calls();
+            for op in [
+                Operation::ModuleLoadData,
+                Operation::ModuleGetFunction,
+                Operation::MemoryAllocate,
+            ] {
+                assert!(!calls.contains(&op), "{name} {field}: {op:?}");
+            }
+            assert_eq!(mock::allocated_bytes(), 0);
+        }
+    }
+
+    std::fs::write(&path, complete).unwrap();
+    let options = Inkling2ExecutorOptions {
+        skinny_bf16_gemm: true,
+        attnres_smallm: true,
+        ..mock_options(&dir.0)
+    };
+    assert!(matches!(
+        Inkling2Executor::load(&ctx, &pkg, &dirs, options.clone()),
+        Err(ExecutorError::Cuda(CudaError::Driver {
+            operation: "cuModuleLoadData",
+            code: 2,
+            ..
+        }))
+    ));
+    Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+}
+
+#[test]
+fn wave13_skinny_bf16_checks_input_offset_and_operand_extents_before_launch() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave13-bf16-bounds");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let options = Inkling2ExecutorOptions {
+        skinny_bf16_gemm: true,
+        ..mock_options(&dir.0)
+    };
+    let exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+    let x = ctx.allocate::<u16>(9 * 256 + 1).unwrap();
+    let w = ctx.allocate::<u16>(256 * 256).unwrap();
+    let y = ctx.allocate::<u16>(9 * 256).unwrap();
+    let short_w = ctx.allocate::<u16>(256 * 256 - 1).unwrap();
+    let short_y = ctx.allocate::<u16>(4 * 256 - 1).unwrap();
+    mock::clear_launches();
+    blas_mock::clear_calls();
+    for (x_offset, w, y, what, expected) in [
+        (
+            x.len() - 4 * 256 + 1,
+            &w,
+            &y,
+            "skinny GEMM input range",
+            x.len() + 1,
+        ),
+        (1, &short_w, &y, "skinny GEMM weight range", w.len()),
+        (1, &w, &short_y, "skinny GEMM output range", 4 * 256),
+    ] {
+        assert!(matches!(
+            exec.gemm_bf16_with_input_offset(&x, x_offset, w, y, 4, 256, 256),
+            Err(ExecutorError::Cuda(CudaError::InvalidLength {
+                what: label,
+                expected: count,
+                ..
+            })) if label == what && count == expected
+        ));
+    }
+    assert!(matches!(
+        exec.gemm_bf16_with_input_offset(&x, usize::MAX, &w, &y, 4, 256, 256),
+        Err(ExecutorError::Cuda(CudaError::SizeOverflow(
+            "skinny GEMM input range"
+        )))
+    ));
+    let short_logits = ctx.allocate::<f32>(4 * 256 - 1).unwrap();
+    assert!(matches!(
+        exec.gemm_bf16_to_f32(&x, &w, &short_logits, [4, 256, 256]),
+        Err(ExecutorError::Cuda(CudaError::InvalidLength {
+            what: "skinny GEMM output range",
+            expected: 1024,
+            actual: 1023,
+        }))
+    ));
+    assert!(mock::launches().is_empty());
+    assert!(blas_mock::calls().is_empty());
+
+    for (m, n, k) in [(4, 256, 256), (4, 255, 256), (4, 256, 255), (9, 256, 256)] {
+        exec.gemm_bf16_with_input_offset(&x, 1, &w, &y, m, n, k)
+            .unwrap();
+    }
+    let kernels: Vec<_> = mock::launches()
+        .into_iter()
+        .map(|launch| (launch.name, launch.grid))
+        .collect();
+    assert_eq!(
+        kernels,
+        [
+            (SKINNY_BF16.to_owned(), [64, 1, 1]),
+            (SKINNY_BATCHED_SMALLN.to_owned(), [255, 1, 1]),
+        ]
+    );
+    assert_eq!(
+        blas_mock::calls()
+            .into_iter()
+            .filter(|call| matches!(call, blas_mock::Call::Matmul { .. }))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn wave13_dispatches_in_eager_steps_and_serve_graphs_without_device_allocations() {
+    let ctx = mock_context();
+    mock::set_multiprocessor_count(108);
+    let dir = TempDir::new("wave13-steps");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+
+    let mut baseline = Vec::new();
+    let mut baseline_footprint = None;
+    for enabled in [false, true] {
+        let options = Inkling2ExecutorOptions {
+            cuda_graph: true,
+            serve_graph_buckets: true,
+            prefill_last_row_logits: false,
+            attnres_vec4: true,
+            batched_message_gate: true,
+            skinny_bf16_gemm: enabled,
+            attnres_smallm: enabled,
+            ..enable_wave12(wave12_options(&dir.0))
+        };
+        let allocated = mock::allocated_bytes();
+        let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+        let allocation = (exec.vram_footprint(), mock::allocated_bytes() - allocated);
+        if enabled {
+            assert_eq!(baseline_footprint, Some(allocation));
+        } else {
+            baseline_footprint = Some(allocation);
+        }
+
+        let mut cases: Vec<_> = (1..=8).map(|m| (m, m, false)).collect();
+        cases.extend([
+            (4, 1, true),
+            (8, 1, true),
+            (9, 3, true),
+            (64, 8, true),
+            (1024, 1, false),
+        ]);
+        for (index, (m, b, verify)) in cases.into_iter().enumerate() {
+            let slots: Vec<_> = (0..b).map(|_| exec.admit().unwrap()).collect();
+            let input: Vec<_> = slots
+                .iter()
+                .map(|&request| Inkling2StepRequest {
+                    request,
+                    token_ids: vec![7; m / b],
+                })
+                .collect();
+            let commit: Vec<_> = slots.iter().map(|&request| (request, 0)).collect();
+            let step = |exec: &mut Inkling2Executor<'_>| {
+                let output = if verify {
+                    let output = exec.step_verify(&input).unwrap();
+                    exec.commit(&commit).unwrap();
+                    output
+                } else {
+                    exec.step(&input).unwrap()
+                };
+                assert_eq!(output.tokens, m);
+            };
+            let vram_before_step = mock::allocated_bytes();
+            exec.options.cuda_graph = false;
+            mock::clear_launches();
+            blas_mock::clear_calls();
+            step(&mut exec);
+            let eager = mock::launches();
+            let count = |name| eager.iter().filter(|launch| launch.name == name).count();
+            let gemms: Vec<_> = blas_mock::calls()
+                .into_iter()
+                .filter_map(|call| match call {
+                    blas_mock::Call::Matmul { a, b, d, .. } => Some((a, b, d)),
+                    _ => None,
+                })
+                .collect();
+            let small_gemm = enabled && m <= MAX_VERIFY_LEN;
+            let lm_heads: Vec<_> = gemms
+                .iter()
+                .filter(|&&(weight, _, _)| weight == exec.weights.unembed.address())
+                .collect();
+            assert_eq!(count(SKINNY_F32), usize::from(small_gemm), "M={m}");
+            assert_eq!(lm_heads.len(), usize::from(!small_gemm), "M={m}");
+            for &&(_, input, output) in &lm_heads {
+                assert_eq!(input, exec.scratch.final_normed_bf16.address());
+                assert_eq!(output, exec.scratch.logits_f32.address());
+            }
+
+            let (residual, residual_norm) = match (m <= FULL_GRAPH_MAX_M, enabled) {
+                (true, true) => (ATTN_RESIDUAL_SMALLM, ATTN_RESIDUAL_NORM_SMALLM),
+                (true, false) => (ATTN_RESIDUAL_V3, ATTN_RESIDUAL_NORM_V3),
+                (false, _) => (ATTN_RESIDUAL_VEC4, ATTN_RESIDUAL_NORM_VEC4),
+            };
+            let residual_counts = (count(residual), count(residual_norm));
+            assert!(residual_counts.0 > 0 && residual_counts.1 > 0);
+            assert_eq!(
+                count(ATTN_RESIDUAL_SMALLM) + count(ATTN_RESIDUAL_NORM_SMALLM),
+                if enabled && m <= FULL_GRAPH_MAX_M {
+                    residual_counts.0 + residual_counts.1
+                } else {
+                    0
+                },
+                "M={m}"
+            );
+            if enabled && m <= FULL_GRAPH_MAX_M {
+                assert_eq!(count(ATTN_RESIDUAL_V3) + count(ATTN_RESIDUAL_NORM_V3), 0);
+                for launch in eager
+                    .iter()
+                    .filter(|l| l.name == residual || l.name == residual_norm)
+                {
+                    assert_eq!(launch.grid, [m as u32, 1, 1]);
+                    assert_eq!(launch.block, [576, 1, 1]);
+                    assert_eq!(launch.shared_memory_bytes, 0);
+                }
+            }
+
+            let batched_down = eager
+                .iter()
+                .filter(|l| l.name == SKINNY_BATCHED_SMALLN && l.grid == [64, 3, 1])
+                .count();
+            let batched_fg = eager
+                .iter()
+                .filter(|l| l.name == SKINNY_BATCHED_K64 && l.grid == [288, 3, 1])
+                .count();
+            for actual in [batched_down, batched_fg] {
+                assert_eq!(actual, if small_gemm { 2 * CORE_LEN } else { 0 }, "M={m}");
+            }
+
+            let skinny_launches = &WAVE13_OPS[..4];
+            let skinny_count: usize = skinny_launches.iter().copied().map(count).sum();
+            if small_gemm {
+                for n in [QRSG_DIM, HIDDEN_SIZE] {
+                    assert_eq!(
+                        eager
+                            .iter()
+                            .filter(|l| l.name == SKINNY_BF16
+                                && l.grid == [(n as u32).div_ceil(4), 1, 1])
+                            .count(),
+                        NUM_VISITS
+                    );
+                }
+                let lm_head = eager.iter().find(|l| l.name == SKINNY_F32).unwrap();
+                assert_eq!(lm_head.grid, [50_256, 1, 1]);
+                for launch in eager
+                    .iter()
+                    .filter(|l| skinny_launches.contains(&l.name.as_str()))
+                {
+                    assert_eq!(launch.block, [128, 1, 1]);
+                    assert_eq!(launch.shared_memory_bytes, 0);
+                }
+            } else {
+                assert_eq!(skinny_count, 0, "M={m}");
+            }
+            if m == 1024 {
+                assert_eq!(count(SWA_BM20_SPLIT_FAST), NUM_SWA_VISITS);
+                assert_eq!(count(GLOBAL_BM20_FAST), NUM_GLOBAL_VISITS);
+            }
+            if enabled {
+                let (legacy_gemms, legacy_residual_counts) = baseline[index];
+                assert_eq!(legacy_residual_counts, residual_counts, "M={m}");
+                assert_eq!(
+                    legacy_gemms,
+                    gemms.len() + skinny_count + 2 * batched_down,
+                    "M={m}"
+                );
+            } else {
+                baseline.push((gemms.len(), residual_counts));
+            }
+
+            exec.options.cuda_graph = true;
+            mock::clear_calls();
+            mock::clear_graph_launches();
+            mock::clear_launches();
+            blas_mock::clear_calls();
+            step(&mut exec);
+            if m <= FULL_GRAPH_MAX_M {
+                assert!(
+                    mock::calls().contains(&Operation::StreamBeginCapture),
+                    "M={m}"
+                );
+                assert_eq!(blas_mock::heuristics_during_capture(), 0);
+                let trace = |launches: Vec<mock::LaunchRecord>| {
+                    launches
+                        .into_iter()
+                        .filter(|l| {
+                            l.name == residual
+                                || l.name == residual_norm
+                                || skinny_launches.contains(&l.name.as_str())
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(trace(mock::captured_launches()), trace(eager), "M={m}");
+                let graph = mock::graph_launches()[0];
+                mock::clear_calls();
+                step(&mut exec);
+                assert!(
+                    !mock::calls().contains(&Operation::StreamBeginCapture),
+                    "M={m}"
+                );
+                assert_eq!(mock::graph_launches(), [graph, graph]);
+            } else {
+                assert!(!mock::calls().contains(&Operation::StreamBeginCapture));
+                assert!(mock::graph_launches().is_empty());
+                assert_eq!(
+                    mock::launches()
+                        .into_iter()
+                        .filter(|l| l.name == residual_norm)
+                        .count(),
+                    residual_counts.1
+                );
+            }
+            assert_eq!(mock::allocated_bytes(), vram_before_step, "M={m}");
+            for slot in slots {
+                exec.release(slot).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn wave13_skinny_gemm_replaces_split_and_fused_message_gate_projections() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave13-message-gate");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+
+    for (fused_projections, fast_message_gate) in [(false, false), (true, false), (true, true)] {
+        let options = Inkling2ExecutorOptions {
+            skinny_bf16_gemm: true,
+            fused_projections,
+            fast_message_gate,
+            ..mock_options(&dir.0)
+        };
+        let exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+        let layer = &exec.weights.layers[CORE_START];
+        let Some(MessageGateControllers::Separate(branches)) = &layer.controllers else {
+            panic!("expected separate MessageGate controllers");
+        };
+        for m in [1, 4, 8, 9] {
+            mock::clear_launches();
+            blas_mock::clear_calls();
+            exec.enqueue_message_gate_rmsnorm(
+                m,
+                exec.scratch.x_f32.as_arg(),
+                exec.scratch.msg_out_f32.as_arg(),
+                &branches[3],
+                exec.scratch.mlp_hidden_f32.as_arg(),
+                &layer.mlp_norm,
+                &exec.scratch.mlp_in_bf16,
+            )
+            .unwrap();
+            let mut skinny = vec![];
+            let mut tc = 0;
+            for launch in mock::launches() {
+                match launch.name.as_str() {
+                    SKINNY_BATCHED_SMALLN | SKINNY_BATCHED_K64 => {
+                        skinny.push((launch.name, launch.grid));
+                    }
+                    "message_gate_up_apply_tc_cuda" => tc += 1,
+                    _ => (),
+                }
+            }
+            let up = if fused_projections { 1 } else { 2 };
+            let columns = if fused_projections { 288 } else { 144 };
+            let mut expected = vec![];
+            if m <= MAX_VERIFY_LEN {
+                expected.push((SKINNY_BATCHED_SMALLN.to_owned(), [64, 1, 1]));
+                if !fast_message_gate {
+                    expected.extend(std::iter::repeat_n(
+                        (SKINNY_BATCHED_K64.to_owned(), [columns, 1, 1]),
+                        up,
+                    ));
+                }
+            }
+            assert_eq!(skinny, expected, "M={m}");
+            assert_eq!(tc, usize::from(fast_message_gate), "M={m}");
+            assert_eq!(
+                blas_mock::calls()
+                    .into_iter()
+                    .filter(|call| matches!(call, blas_mock::Call::Matmul { .. }))
+                    .count(),
+                if m <= MAX_VERIFY_LEN {
+                    0
+                } else if fast_message_gate {
+                    1
+                } else {
+                    1 + up
+                },
+                "M={m}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wave13_skinny_lm_head_keys_off_emitting_rows_in_long_prefill() {
+    let ctx = mock_context();
+    let dir = TempDir::new("wave13-prefill-lm-head");
+    let dirs = wave11_mock_packs(&dir.0);
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let options = Inkling2ExecutorOptions {
+        skinny_bf16_gemm: true,
+        attnres_smallm: true,
+        attnres_vec4: true,
+        greedy_argmax_fast: true,
+        capture_dspark_taps: false,
+        ..wave11_options(&dir.0)
+    };
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, options).unwrap();
+    let request = exec.admit().unwrap();
+    let input = [Inkling2StepRequest {
+        request,
+        token_ids: vec![7; 1024],
+    }];
+    for emit in [true, false] {
+        mock::clear_launches();
+        mock::clear_device_copies();
+        blas_mock::clear_calls();
+        let output = exec.step_prefill_with_emit(&input, &[emit], true).unwrap();
+        assert_eq!(output.tokens, 1024);
+        let launches = mock::launches();
+        let skinny: Vec<_> = launches
+            .iter()
+            .filter(|l| WAVE13_OPS.contains(&l.name.as_str()))
+            .map(|l| (l.name.as_str(), l.grid))
+            .collect();
+        assert_eq!(
+            skinny,
+            if emit {
+                vec![(SKINNY_F32, [50_256, 1, 1])]
+            } else {
+                vec![]
+            }
+        );
+        assert!(launches.iter().any(|l| l.name == ATTN_RESIDUAL_NORM_VEC4));
+        if emit {
+            let final_norm = launches
+                .iter()
+                .rfind(|l| l.name == ATTN_RESIDUAL_NORM_VEC4)
+                .unwrap();
+            assert_eq!(
+                final_norm.arguments[4],
+                exec.scratch.final_normed_bf16.address()
+            );
+            assert!(mock::device_copies().iter().any(|copy| {
+                copy.source
+                    == exec.scratch.final_normed_bf16.address() + (1023 * HIDDEN_SIZE * 2) as u64
+                    && copy.destination == exec.scratch.o_proj_bf16.address()
+                    && copy.bytes == HIDDEN_SIZE * 2
+            }));
+            let argmax = launches
+                .iter()
+                .find(|l| l.name == "lm_argmax_softcap_f32_split_cuda")
+                .unwrap();
+            assert_eq!(argmax.arguments[0], exec.scratch.logits_f32.address());
+        }
+        assert!(!blas_mock::calls().into_iter().any(|call| {
+            matches!(call, blas_mock::Call::Matmul { a, .. } if a == exec.weights.unembed.address())
+        }));
     }
 }

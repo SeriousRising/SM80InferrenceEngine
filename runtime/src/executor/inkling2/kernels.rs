@@ -311,6 +311,19 @@ pub(super) const FAST_SCONV_V3: [&str; 5] = [
 
 pub(super) const ATTN_RESIDUAL_VEC4: &str = "attn_residual_fast_vec4_cuda";
 pub(super) const ATTN_RESIDUAL_NORM_VEC4: &str = "attn_residual_rmsnorm_vec4_cuda";
+pub(super) const ATTN_RESIDUAL_SMALLM: &str = "attn_residual_fast_smallm_cuda";
+pub(super) const ATTN_RESIDUAL_NORM_SMALLM: &str = "attn_residual_rmsnorm_smallm_cuda";
+pub(super) const SKINNY_BF16: &str = "bf16_gemm_skinny_bf16_cuda";
+pub(super) const SKINNY_F32: &str = "bf16_gemm_skinny_f32_cuda";
+pub(super) const SKINNY_BATCHED_SMALLN: &str = "bf16_gemm_skinny_batched_smalln_bf16_cuda";
+pub(super) const SKINNY_BATCHED_K64: &str = "bf16_gemm_skinny_batched_k64_f32_cuda";
+const SKINNY_GEMMS: [&str; 4] = [
+    SKINNY_BF16,
+    SKINNY_F32,
+    SKINNY_BATCHED_SMALLN,
+    SKINNY_BATCHED_K64,
+];
+const SMALLM_ATTN_RESIDUALS: [&str; 2] = [ATTN_RESIDUAL_SMALLM, ATTN_RESIDUAL_NORM_SMALLM];
 pub(super) const MOE_SCONV_PAR8: &str = "static_sconv4_moe_epilogue_par8_cuda";
 pub(super) const MOE_SCONV_ADVANCE_VEC8: &str = "sconv4_advance_state_moe_vec8_cuda";
 
@@ -331,7 +344,7 @@ const FAST_OPS: [&str; 7] = [
     "sconv4_commit_batched_cuda",
 ];
 
-const INKLING_OPS_OPTIONAL: [&str; 56] = [
+const INKLING_OPS_OPTIONAL: [&str; 62] = [
     SCONV_EPILOGUE_VEC8,
     KV_SCONV_STRIDED_VEC8,
     KV_SCONV_STRIDED_PAR,
@@ -383,6 +396,12 @@ const INKLING_OPS_OPTIONAL: [&str; 56] = [
     ATTN_RESIDUAL_NORM_V3,
     ATTN_RESIDUAL_VEC4,
     ATTN_RESIDUAL_NORM_VEC4,
+    ATTN_RESIDUAL_SMALLM,
+    ATTN_RESIDUAL_NORM_SMALLM,
+    SKINNY_BF16,
+    SKINNY_F32,
+    SKINNY_BATCHED_SMALLN,
+    SKINNY_BATCHED_K64,
     MOE_SCONV_PAR8,
     MOE_SCONV_ADVANCE_VEC8,
     DUAL_RMSNORM_VEC4,
@@ -414,10 +433,13 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         let wave11 = options.moe_m64 || options.attnres_vec4 || options.moe_sconv_par8;
         let wave12 =
             options.swa_bm20_split_fast || options.global_bm20_fast || options.fast_router_m64;
+        let wave13 = options.skinny_bf16_gemm || options.attnres_smallm;
         let read_manifest = |directory: &Path, pack| {
             KernelManifest::read_native(directory, pack).map_err(|error| match error {
                 ExecutorError::Manifest(_) => error,
-                _ if wave11 || wave12 => ExecutorError::Manifest(format!("{pack}: {error}")),
+                _ if wave11 || wave12 || wave13 => {
+                    ExecutorError::Manifest(format!("{pack}: {error}"))
+                }
                 _ => error,
             })
         };
@@ -453,6 +475,32 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             &moe_manifest,
             &dirs.inkling_attn_cuda,
             &attn_manifest,
+            max_shared as u32,
+        )?;
+        for (enabled, names, requirement) in [
+            (
+                options.skinny_bf16_gemm,
+                SKINNY_GEMMS.as_slice(),
+                "--inkling-skinny-bf16-gemm requires",
+            ),
+            (
+                options.attnres_smallm,
+                SMALLM_ATTN_RESIDUALS.as_slice(),
+                "--inkling-attnres-smallm requires",
+            ),
+        ] {
+            if enabled {
+                require_entries(&ops_manifest, names, requirement, "inkling_ops_cuda")?;
+            }
+        }
+        let ops_images = prepare_native_pack(
+            &dirs.inkling_ops_cuda,
+            "inkling_ops_cuda",
+            &ops_manifest,
+            &INKLING_OPS_REQUIRED,
+            &INKLING_OPS_OPTIONAL,
+            validate_inkling_ops_spec,
+            |_| false,
             max_shared as u32,
         )?;
 
@@ -544,16 +592,6 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         merge_pack(&mut specs, &mut functions, attn_specs, attn_fns)?;
 
         // 5. Load & verify `inkling_ops_cuda`.
-        let ops_images = prepare_native_pack(
-            &dirs.inkling_ops_cuda,
-            "inkling_ops_cuda",
-            &ops_manifest,
-            &INKLING_OPS_REQUIRED,
-            &INKLING_OPS_OPTIONAL,
-            validate_inkling_ops_spec,
-            |_| false,
-            max_shared as u32,
-        )?;
         let (ops_specs, ops_fns) =
             load_native_pack(ctx, ops_manifest, ops_images, |_| false, max_shared as u32)?;
         merge_pack(&mut specs, &mut functions, ops_specs, ops_fns)?;
@@ -2095,7 +2133,13 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
         | MOE_SCONV_ADVANCE
         | SCONV_EPILOGUE_VEC8
         | KV_SCONV_STRIDED_VEC8 => 1,
-        ROUTER_GEMM | MOE_REDUCE_VEC8 => 4,
+        ROUTER_GEMM
+        | MOE_REDUCE_VEC8
+        | SKINNY_BF16
+        | SKINNY_F32
+        | SKINNY_BATCHED_SMALLN
+        | SKINNY_BATCHED_K64 => 4,
+        ATTN_RESIDUAL_SMALLM | ATTN_RESIDUAL_NORM_SMALLM => 18,
         "static_sconv4_moe_epilogue_cuda"
         | "static_sconv4_epilogue_64_cuda"
         | "static_kv_sconv4_cuda"
@@ -2110,11 +2154,37 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
         )));
     }
     let expected: &[(&str, &str)] = match spec.name.as_str() {
+        SKINNY_BF16 | SKINNY_F32 | SKINNY_BATCHED_SMALLN | SKINNY_BATCHED_K64 => {
+            let out_type = if matches!(spec.name.as_str(), SKINNY_F32 | SKINNY_BATCHED_K64) {
+                "*fp32"
+            } else {
+                "*bf16"
+            };
+            let args = [
+                ("x_ptr", "*bf16"),
+                ("w_ptr", "*bf16"),
+                ("out_ptr", out_type),
+                ("M", "i32"),
+                ("N", "i32"),
+                ("K", "i32"),
+                ("batch_count", "i32"),
+                ("x_stride", "i64"),
+                ("w_stride", "i64"),
+                ("out_stride", "i64"),
+            ];
+            let len = if matches!(spec.name.as_str(), SKINNY_BF16 | SKINNY_F32) {
+                6
+            } else {
+                10
+            };
+            return check_arguments(spec, &args[..len]);
+        }
         "attn_residual_cuda"
         | "attn_residual_fast_cuda"
         | "attn_residual_fast_v2_cuda"
         | ATTN_RESIDUAL_V3
-        | ATTN_RESIDUAL_VEC4 => &[
+        | ATTN_RESIDUAL_VEC4
+        | ATTN_RESIDUAL_SMALLM => &[
             ("blocks_ptr", "*fp32"),
             ("partial_ptr", "*fp32"),
             ("queries_ptr", "*fp32"),
@@ -2353,7 +2423,8 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
         "attn_residual_rmsnorm_bf16_cuda"
         | "attn_residual_rmsnorm_bf16_v2_cuda"
         | ATTN_RESIDUAL_NORM_V3
-        | ATTN_RESIDUAL_NORM_VEC4 => &[
+        | ATTN_RESIDUAL_NORM_VEC4
+        | ATTN_RESIDUAL_NORM_SMALLM => &[
             ("blocks_ptr", "*fp32"),
             ("partial_ptr", "*fp32"),
             ("queries_ptr", "*fp32"),
