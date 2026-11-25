@@ -1317,6 +1317,45 @@ mod tests {
     use super::{arguments_from, mean, median, parse_ids, phase_summary, step_json};
 
     #[test]
+    fn inkling_wave15_flags_default_off_and_validate_dependencies() {
+        let parse = |flags: &[&str]| {
+            let mut args = vec!["--kernels", "kernels_root", "--package", "inkling2.qep"];
+            args.extend(["--prompt-ids", "1,2", "--output", "out.json"]);
+            args.extend_from_slice(flags);
+            arguments_from(args.into_iter().map(str::to_owned))
+        };
+        let scalar = "--inkling-skinny-bf16-gemm";
+        let m4 = "--inkling-skinny-bf16-m4";
+        let tc_reg = "--inkling-skinny-bf16-tc-reg";
+        let tc_reg_m4 = "--inkling-skinny-bf16-tc-reg-m4";
+        for (flags, expected) in [
+            (&[][..], (false, false, false)),
+            (&[scalar, m4][..], (true, false, false)),
+            (&[tc_reg][..], (false, true, false)),
+            (&[scalar, tc_reg, tc_reg_m4][..], (false, true, true)),
+        ] {
+            let engine = parse(flags).unwrap().unwrap().engine;
+            assert_eq!(
+                (
+                    engine.inkling_skinny_bf16_m4,
+                    engine.inkling_skinny_bf16_tc_reg,
+                    engine.inkling_skinny_bf16_tc_reg_m4
+                ),
+                expected,
+            );
+        }
+        assert!(matches!(parse(&[m4]), Err(e) if e.contains(scalar)));
+        for flag in [scalar, tc_reg] {
+            assert!(matches!(parse(&[flag, tc_reg_m4]), Err(e)
+                if e.contains(scalar) && e.contains(tc_reg)));
+        }
+        for flag in [m4, tc_reg, tc_reg_m4] {
+            assert!(matches!(arguments_from([flag.to_owned()]), Err(e)
+                if e.contains("require an Inkling-2 package")));
+        }
+    }
+
+    #[test]
     fn inkling_wave13_flags_are_independent_and_default_off() {
         let parse = |flags: &[&str]| {
             let mut args = vec!["--kernels", "kernels_root", "--package", "inkling2.qep"];

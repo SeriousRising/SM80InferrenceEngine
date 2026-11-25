@@ -316,6 +316,10 @@ pub(super) const SKINNY_BF16: &str = "bf16_gemm_skinny_bf16_cuda";
 pub(super) const SKINNY_F32: &str = "bf16_gemm_skinny_f32_cuda";
 pub(super) const SKINNY_BATCHED_SMALLN: &str = "bf16_gemm_skinny_batched_smalln_bf16_cuda";
 pub(super) const SKINNY_BATCHED_K64: &str = "bf16_gemm_skinny_batched_k64_f32_cuda";
+pub(super) const SKINNY_TC_REG_BF16: &str = "bf16_gemm_tc_reg_bf16_cuda";
+pub(super) const SKINNY_TC_REG_F32: &str = "bf16_gemm_tc_reg_f32_cuda";
+pub(super) const SKINNY_TC_REG_TILE_N: u32 = 8;
+const SKINNY_TC_REG_GEMMS: [&str; 2] = [SKINNY_TC_REG_BF16, SKINNY_TC_REG_F32];
 const SKINNY_GEMMS: [&str; 4] = [
     SKINNY_BF16,
     SKINNY_F32,
@@ -343,7 +347,7 @@ const FAST_OPS: [&str; 7] = [
     "sconv4_commit_batched_cuda",
 ];
 
-const INKLING_OPS_OPTIONAL: [&str; 62] = [
+const INKLING_OPS_OPTIONAL: [&str; 64] = [
     SCONV_EPILOGUE_VEC8,
     KV_SCONV_STRIDED_VEC8,
     KV_SCONV_STRIDED_PAR,
@@ -401,6 +405,8 @@ const INKLING_OPS_OPTIONAL: [&str; 62] = [
     SKINNY_F32,
     SKINNY_BATCHED_SMALLN,
     SKINNY_BATCHED_K64,
+    SKINNY_TC_REG_BF16,
+    SKINNY_TC_REG_F32,
     MOE_SCONV_PAR8,
     MOE_SCONV_ADVANCE_VEC8,
     DUAL_RMSNORM_VEC4,
@@ -437,7 +443,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             let manifest =
                 KernelManifest::read_native(directory, pack).map_err(|error| match error {
                     ExecutorError::Manifest(_) => error,
-                    _ if wave11 || wave12 || wave13 => {
+                    _ if wave11 || wave12 || wave13 || options.skinny_bf16_tc_reg => {
                         ExecutorError::Manifest(format!("{pack}: {error}"))
                     }
                     _ => error,
@@ -463,6 +469,14 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         let moe_manifest = read_manifest(&dirs.inkling_moe_cuda, "inkling_moe_cuda")?;
         let attn_manifest = read_manifest(&dirs.inkling_attn_cuda, "inkling_attn_cuda")?;
         let ops_manifest = read_manifest(&dirs.inkling_ops_cuda, "inkling_ops_cuda")?;
+        if options.skinny_bf16_tc_reg {
+            require_entries(
+                &ops_manifest,
+                &SKINNY_TC_REG_GEMMS,
+                "--inkling-skinny-bf16-tc-reg requires",
+                "inkling_ops_cuda",
+            )?;
+        }
         let forced_block = fast_manifest
             .as_ref()
             .zip(
@@ -1340,12 +1354,15 @@ fn require_entries(
     requirement: &str,
     pack: &str,
 ) -> Result<(), ExecutorError> {
-    if let Some(name) = names
+    let missing: Vec<_> = names
         .iter()
-        .find(|&&name| !manifest.kernels.iter().any(|spec| spec.name == name))
-    {
+        .copied()
+        .filter(|&name| !manifest.kernels.iter().any(|spec| spec.name == name))
+        .collect();
+    if !missing.is_empty() {
         return Err(ExecutorError::Manifest(format!(
-            "{requirement} {name}; rebuild {pack}"
+            "{requirement} {}; rebuild {pack}",
+            missing.join(", ")
         )));
     }
     Ok(())
@@ -2127,6 +2144,7 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
         SKINNY_BF16 | SKINNY_F32 | SKINNY_BATCHED_SMALLN | SKINNY_BATCHED_K64 => {
             Some("bf16_gemm_skinny.cubin")
         }
+        SKINNY_TC_REG_BF16 | SKINNY_TC_REG_F32 => Some("bf16_gemm_tc_reg.cubin"),
         ATTN_RESIDUAL_SMALLM | ATTN_RESIDUAL_NORM_SMALLM => Some("attn_residual_smallm.cubin"),
         _ => None,
     };
@@ -2137,6 +2155,15 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
             "{}: expected CUBIN {expected}, got {}",
             spec.name, spec.cubin
         )));
+    }
+    if SKINNY_TC_REG_GEMMS.contains(&spec.name.as_str()) {
+        let grid = format!("(cdiv(N, {SKINNY_TC_REG_TILE_N}), 1, 1)");
+        if spec.grid != Grid::parse(&grid)? {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: expected grid {grid}",
+                spec.name
+            )));
+        }
     }
     const MOE_SCONV_ARGS: &[(&str, &str)] = &[
         ("moe_partial_ptr", "*bf16"),
@@ -2162,6 +2189,8 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
         | MOE_SCONV_TILED
         | MOE_SCONV_ADVANCE
         | SCONV_EPILOGUE_VEC8
+        | SKINNY_TC_REG_BF16
+        | SKINNY_TC_REG_F32
         | KV_SCONV_STRIDED_VEC8 => 1,
         ROUTER_GEMM
         | MOE_REDUCE_VEC8
@@ -2184,8 +2213,16 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
         )));
     }
     let expected: &[(&str, &str)] = match spec.name.as_str() {
-        SKINNY_BF16 | SKINNY_F32 | SKINNY_BATCHED_SMALLN | SKINNY_BATCHED_K64 => {
-            let out_type = if matches!(spec.name.as_str(), SKINNY_F32 | SKINNY_BATCHED_K64) {
+        SKINNY_BF16
+        | SKINNY_F32
+        | SKINNY_BATCHED_SMALLN
+        | SKINNY_BATCHED_K64
+        | SKINNY_TC_REG_BF16
+        | SKINNY_TC_REG_F32 => {
+            let out_type = if matches!(
+                spec.name.as_str(),
+                SKINNY_F32 | SKINNY_BATCHED_K64 | SKINNY_TC_REG_F32
+            ) {
                 "*fp32"
             } else {
                 "*bf16"
@@ -2202,10 +2239,13 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
                 ("w_stride", "i64"),
                 ("out_stride", "i64"),
             ];
-            let len = if matches!(spec.name.as_str(), SKINNY_BF16 | SKINNY_F32) {
-                6
-            } else {
+            let len = if matches!(
+                spec.name.as_str(),
+                SKINNY_BATCHED_SMALLN | SKINNY_BATCHED_K64
+            ) {
                 10
+            } else {
+                6
             };
             return check_arguments(spec, &args[..len]);
         }
