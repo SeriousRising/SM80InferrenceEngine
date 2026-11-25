@@ -13,7 +13,9 @@ use super::super::manifest::{KernelManifest, KernelSpec, VerifiedCubins, verify_
 use super::super::marlin::MarlinLaunch;
 use super::super::marlin_fast::{M64_KERNEL_NAMES, MarlinFastBackend, m64_ctas_per_sm};
 
-use super::{Inkling2ExecutorOptions, fused_router_kernel};
+use super::{
+    Inkling2ExecutorOptions, TOPK_SPLITS, UNPADDED_VOCAB_SIZE, VOCAB_SIZE, fused_router_kernel,
+};
 
 const NVFP4_GROUP_SIZE: u32 = 16;
 const NVFP4_STAGES: u32 = 4;
@@ -347,7 +349,13 @@ const FAST_OPS: [&str; 7] = [
     "sconv4_commit_batched_cuda",
 ];
 
-const INKLING_OPS_OPTIONAL: [&str; 64] = [
+pub(crate) const LOOP_CD_STATS: &str = "loop_cd_logits_stats_split_f32_cuda";
+pub(crate) const LOOP_CD_APPLY: &str = "loop_cd_logits_apply_f32_cuda";
+const LOOP_CD_KERNELS: [&str; 2] = [LOOP_CD_STATS, LOOP_CD_APPLY];
+
+const INKLING_OPS_OPTIONAL: [&str; 66] = [
+    LOOP_CD_STATS,
+    LOOP_CD_APPLY,
     SCONV_EPILOGUE_VEC8,
     KV_SCONV_STRIDED_VEC8,
     KV_SCONV_STRIDED_PAR,
@@ -468,7 +476,15 @@ impl<'ctx> Inkling2Kernels<'ctx> {
             .transpose()?;
         let moe_manifest = read_manifest(&dirs.inkling_moe_cuda, "inkling_moe_cuda")?;
         let attn_manifest = read_manifest(&dirs.inkling_attn_cuda, "inkling_attn_cuda")?;
-        let ops_manifest = read_manifest(&dirs.inkling_ops_cuda, "inkling_ops_cuda")?;
+        let mut ops_manifest = read_manifest(&dirs.inkling_ops_cuda, "inkling_ops_cuda")?;
+        if options.loop_cd_logits {
+            require_entries(
+                &ops_manifest,
+                &LOOP_CD_KERNELS,
+                "--inkling-loop-cd-logits requires",
+                "inkling_ops_cuda",
+            )?;
+        }
         if options.skinny_bf16_tc_reg {
             require_entries(
                 &ops_manifest,
@@ -662,6 +678,11 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         specs.extend(attn_specs);
         functions.extend(attn_fns);
 
+        if !options.loop_cd_logits {
+            ops_manifest
+                .kernels
+                .retain(|spec| !LOOP_CD_KERNELS.contains(&spec.name.as_str()));
+        }
         let (ops_specs, ops_fns) =
             load_native_pack(ctx, ops_manifest, ops_images, |_| false, max_shared as u32)?;
         specs.extend(ops_specs);
@@ -2146,6 +2167,7 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
         }
         SKINNY_TC_REG_BF16 | SKINNY_TC_REG_F32 => Some("bf16_gemm_tc_reg.cubin"),
         ATTN_RESIDUAL_SMALLM | ATTN_RESIDUAL_NORM_SMALLM => Some("attn_residual_smallm.cubin"),
+        LOOP_CD_STATS | LOOP_CD_APPLY => Some("loop_cd.cubin"),
         _ => None,
     };
     if let Some(expected) = expected_cubin
@@ -2164,6 +2186,20 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
                 spec.name
             )));
         }
+    }
+    if LOOP_CD_KERNELS.contains(&spec.name.as_str())
+        && (spec.grid != Grid::parse("(64, M, 1)")?
+            || spec.constexprs
+                != BTreeMap::from([
+                    ("MAX_SPLITS".to_owned(), TOPK_SPLITS as u32),
+                    ("VOCAB".to_owned(), VOCAB_SIZE as u32),
+                    ("UNPADDED_VOCAB".to_owned(), UNPADDED_VOCAB_SIZE as u32),
+                ]))
+    {
+        return Err(ExecutorError::Manifest(format!(
+            "{}: LoopCD geometry mismatch",
+            spec.name
+        )));
     }
     const MOE_SCONV_ARGS: &[(&str, &str)] = &[
         ("moe_partial_ptr", "*bf16"),
@@ -2213,6 +2249,30 @@ pub(crate) fn validate_inkling_ops_spec(spec: &KernelSpec) -> Result<(), Executo
         )));
     }
     let expected: &[(&str, &str)] = match spec.name.as_str() {
+        LOOP_CD_STATS => &[
+            ("z3_ptr", "*fp32"),
+            ("row_active_mask_ptr", "*u8"),
+            ("part_stats_ptr", "*fp32"),
+            ("splits", "i32"),
+            ("M", "i32"),
+            ("V_stride", "i32"),
+            ("V_active", "i32"),
+            ("cap", "fp32"),
+        ],
+        LOOP_CD_APPLY => &[
+            ("z3_ptr", "*fp32"),
+            ("z1_ptr", "*fp32"),
+            ("control_mask_bits_ptr", "*u32"),
+            ("row_active_mask_ptr", "*u8"),
+            ("part_stats_ptr", "*fp32"),
+            ("omega_max", "fp32"),
+            ("adaptive", "i32"),
+            ("cap", "fp32"),
+            ("splits", "i32"),
+            ("M", "i32"),
+            ("V_stride", "i32"),
+            ("V_active", "i32"),
+        ],
         SKINNY_BF16
         | SKINNY_F32
         | SKINNY_BATCHED_SMALLN

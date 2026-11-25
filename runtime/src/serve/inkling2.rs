@@ -124,6 +124,55 @@ impl Inkling2TokenIds {
     pub fn is_reasoning_exit(&self, token: i32) -> bool {
         self.exit_ids.contains(&token)
     }
+
+    pub fn step_in_thinking(&self, in_thinking: bool, token: i32) -> bool {
+        if in_thinking {
+            !self.is_reasoning_exit(token)
+        } else {
+            token == self.content_thinking
+        }
+    }
+
+    pub fn advance_thinking(&self, in_thinking: bool, tokens: &[i32]) -> bool {
+        tokens.iter().fold(in_thinking, |state, &token| {
+            self.step_in_thinking(state, token)
+        })
+    }
+
+    pub fn extend_loop_cd_row_mask(
+        &self,
+        mut in_thinking: bool,
+        tokens: &[i32],
+        mask: &mut Vec<bool>,
+    ) {
+        mask.extend(tokens.iter().map(|&token| {
+            in_thinking = self.step_in_thinking(in_thinking, token);
+            !in_thinking
+        }));
+    }
+}
+
+/// The tokenizer protocol supports lookup by spelling. These are Inkling-2's structural markers.
+pub fn control_token_ids(tokenizer: &mut dyn Tokenizer) -> Vec<i32> {
+    let mut ids: Vec<_> = [
+        RAW_MESSAGE_MODEL,
+        RAW_MESSAGE_USER,
+        RAW_END_OF_TEXT,
+        RAW_CONTENT_THINKING,
+        RAW_CONTENT_TEXT,
+        RAW_CONTENT_INVOKE_TOOL_JSON,
+        RAW_CONTENT_INVOKE_TOOL_TEXT,
+        RAW_CONTENT_TOOL_ERROR,
+        RAW_END_MESSAGE,
+        RAW_CONTENT_MODEL_END_SAMPLING,
+    ]
+    .into_iter()
+    .filter_map(|marker| tokenizer.token_ids(marker, &[]).ok()?.0)
+    .filter_map(|id| i32::try_from(id).ok())
+    .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 /// Resolves Inkling-2 stop token ids (`<|content_model_end_sampling|>`,
@@ -411,6 +460,59 @@ mod tests {
 
     use super::*;
     use crate::serve::openai::PrefixDetokenizer;
+
+    #[test]
+    fn loop_cd_resolves_all_control_markers_and_follows_block_transitions() {
+        use crate::serve::tokenizer::*;
+
+        let mut tokenizer = MockTokenizer::inkling2();
+        assert_eq!(
+            control_token_ids(&mut tokenizer),
+            vec![
+                MOCK_INKLING2_MESSAGE_MODEL,
+                MOCK_INKLING2_CONTENT_THINKING,
+                MOCK_INKLING2_CONTENT_TEXT,
+                MOCK_INKLING2_CONTENT_INVOKE_TOOL_JSON,
+                MOCK_INKLING2_CONTENT_INVOKE_TOOL_TEXT,
+                MOCK_INKLING2_CONTENT_TOOL_ERROR,
+                MOCK_INKLING2_END_MESSAGE,
+                MOCK_INKLING2_END_SAMPLING,
+                MOCK_INKLING2_EOT,
+                MOCK_INKLING2_MESSAGE_USER,
+            ]
+        );
+        assert!(control_token_ids(&mut MockTokenizer::default()).is_empty());
+        let ids = Inkling2TokenIds::resolve(&mut tokenizer).unwrap();
+        assert!(ids.step_in_thinking(false, MOCK_INKLING2_CONTENT_THINKING));
+        assert!(ids.step_in_thinking(true, 42));
+        assert!(!ids.step_in_thinking(false, 42));
+        for exit in [
+            MOCK_INKLING2_MESSAGE_MODEL,
+            MOCK_INKLING2_CONTENT_TEXT,
+            MOCK_INKLING2_CONTENT_INVOKE_TOOL_JSON,
+            MOCK_INKLING2_CONTENT_INVOKE_TOOL_TEXT,
+            MOCK_INKLING2_CONTENT_TOOL_ERROR,
+            MOCK_INKLING2_END_MESSAGE,
+            MOCK_INKLING2_END_SAMPLING,
+        ] {
+            assert!(!ids.step_in_thinking(true, exit));
+        }
+        let mut mask = Vec::new();
+        ids.extend_loop_cd_row_mask(
+            false,
+            &[
+                MOCK_INKLING2_CONTENT_THINKING,
+                42,
+                MOCK_INKLING2_CONTENT_INVOKE_TOOL_JSON,
+                43,
+                MOCK_INKLING2_CONTENT_THINKING,
+                MOCK_INKLING2_CONTENT_TEXT,
+                44,
+            ],
+            &mut mask,
+        );
+        assert_eq!(mask, [false, false, true, true, false, true, true]);
+    }
 
     fn tools() -> Vec<Value> {
         vec![json!({

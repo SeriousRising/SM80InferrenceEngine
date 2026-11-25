@@ -46,6 +46,12 @@ use crate::executor::sample::{Proposal, Sampling, draft, verify};
 /// Every engine flag shared by `sm80-generate` and `sm80-serve`.
 #[derive(Clone)]
 pub struct EngineConfig {
+    pub inkling_loop_cd_logits: bool,
+    pub inkling_loop_cd_omega: f32,
+    pub inkling_loop_cd_adaptive: bool,
+    pub inkling_loop_cd_non_thinking_only: bool,
+    pub inkling_loop_cd_preserve_control_tokens: bool,
+    inkling_loop_cd_cli: LoopCdCli,
     pub rank0_package: Option<PathBuf>,
     pub rank1_package: Option<PathBuf>,
     pub mtp_package: Option<PathBuf>,
@@ -226,6 +232,12 @@ impl Default for EngineConfig {
             inkling_serve_graphs: false,
             inkling_marlin_l1: false,
             inkling_fused_proj: false,
+            inkling_loop_cd_logits: false,
+            inkling_loop_cd_omega: 0.0,
+            inkling_loop_cd_adaptive: true,
+            inkling_loop_cd_non_thinking_only: true,
+            inkling_loop_cd_preserve_control_tokens: true,
+            inkling_loop_cd_cli: LoopCdCli::default(),
             inkling_greedy_argmax: false,
             inkling_fast_mgate: false,
             inkling_fast_ops: false,
@@ -301,6 +313,11 @@ pub const ENGINE_USAGE: &str = "\
  --inkling-fast-moe-align   Use fast MoE alignment and extend eligible fused routing to 64 tokens (default off)\n\
  --inkling-packed-qkv-prep  Prepare QKV directly from fused QRSG output (requires --inkling-fused-proj, default off)\n\
  --inkling-fast-sconv-v3    Use vectorized convolution epilogues and strided SWA KV (requires --inkling-fast-ops-v2 and --inkling-fused-proj, default off)\n\
+ --inkling-loop-cd-logits     Enable Inkling-2 LoopCD logits during decode and verify (default off)\n\
+ --inkling-loop-cd-omega N    Maximum contrast weight in 0..=2 (default 0.5 when enabled)\n\
+ --inkling-loop-cd-adaptive | --inkling-loop-cd-fixed (default adaptive)\n\
+ --inkling-loop-cd-non-thinking-only | --inkling-loop-cd-all-blocks (default non-thinking-only)\n\
+ --inkling-loop-cd-preserve-control-tokens | --inkling-loop-cd-no-preserve-control-tokens (default preserve)\n\
  --inkling-swa-bm20-split-fast  Use the fast BM20 SWA Split-K kernel (requires --inkling-prefill-bm20, --inkling-swa-splitk-fast, and --inkling-bm20-multiwave, conflicts with --inkling-swa-bm20-tc, default off)\n\
  --inkling-global-bm20-fast  Use the fast weighted Global BM20 kernel (requires --inkling-prefill-bm20 and --inkling-bm20-weighted, conflicts with --inkling-prefill-bm80, default off)\n\
  --inkling-fast-router-m64   Use the eight-warp fused router for 9..=64-token steps with MOE_BLOCK_SIZE < 32 (requires --inkling-moe-fused-router and --inkling-fast-moe-align, conflicts with --marlin-moe-fast-config overrides forcing MOE_BLOCK_SIZE >= 32, default off)\n\
@@ -381,6 +398,37 @@ pub const ENGINE_USAGE: &str = "\
  --moe-zero-copy-overlap      zero-copy strided splits, 1-warp CUDA router, and secondary-stream shared-expert overlap (opt-in)\n\
  --router-cuda-kernels DIR    build_kernels.py --set router_cuda output (defaults to sibling router_cuda when present)";
 
+#[derive(Clone, Debug, Default)]
+struct LoopCdCli {
+    omega: bool,
+    adaptive: Option<bool>,
+    non_thinking_only: Option<bool>,
+    preserve_control_tokens: Option<bool>,
+}
+
+impl LoopCdCli {
+    fn used(&self) -> bool {
+        self.omega
+            || self.adaptive.is_some()
+            || self.non_thinking_only.is_some()
+            || self.preserve_control_tokens.is_some()
+    }
+
+    fn mode(
+        selected: &mut Option<bool>,
+        argument: &str,
+        positive: &str,
+        negative: &str,
+    ) -> Result<bool, String> {
+        let value = argument == positive;
+        if selected.is_some_and(|previous| previous != value) {
+            return Err(format!("{positive} conflicts with {negative}"));
+        }
+        *selected = Some(value);
+        Ok(value)
+    }
+}
+
 impl EngineConfig {
     /// Consumes one engine flag (and its value, if any) from `args`.
     /// Returns false when `argument` is not an engine flag so the caller
@@ -415,6 +463,50 @@ impl EngineConfig {
             "--inkling-serve-graphs" => self.inkling_serve_graphs = true,
             "--inkling-marlin-l1" => self.inkling_marlin_l1 = true,
             "--inkling-fused-proj" => self.inkling_fused_proj = true,
+            "--inkling-loop-cd-logits" => {
+                self.inkling_loop_cd_logits = true;
+                if !self.inkling_loop_cd_cli.omega {
+                    self.inkling_loop_cd_omega = 0.5;
+                }
+            }
+            "--inkling-loop-cd-omega" => {
+                self.inkling_loop_cd_omega = args
+                    .next()
+                    .ok_or("--inkling-loop-cd-omega needs a value")?
+                    .parse()
+                    .map_err(|_| "--inkling-loop-cd-omega must be finite and in 0.0..=2.0")?;
+                if !(0.0..=2.0).contains(&self.inkling_loop_cd_omega) {
+                    return Err(
+                        "--inkling-loop-cd-omega must be finite and in 0.0..=2.0".to_owned()
+                    );
+                }
+                self.inkling_loop_cd_cli.omega = true;
+            }
+            "--inkling-loop-cd-adaptive" | "--inkling-loop-cd-fixed" => {
+                self.inkling_loop_cd_adaptive = LoopCdCli::mode(
+                    &mut self.inkling_loop_cd_cli.adaptive,
+                    argument,
+                    "--inkling-loop-cd-adaptive",
+                    "--inkling-loop-cd-fixed",
+                )?;
+            }
+            "--inkling-loop-cd-non-thinking-only" | "--inkling-loop-cd-all-blocks" => {
+                self.inkling_loop_cd_non_thinking_only = LoopCdCli::mode(
+                    &mut self.inkling_loop_cd_cli.non_thinking_only,
+                    argument,
+                    "--inkling-loop-cd-non-thinking-only",
+                    "--inkling-loop-cd-all-blocks",
+                )?;
+            }
+            "--inkling-loop-cd-preserve-control-tokens"
+            | "--inkling-loop-cd-no-preserve-control-tokens" => {
+                self.inkling_loop_cd_preserve_control_tokens = LoopCdCli::mode(
+                    &mut self.inkling_loop_cd_cli.preserve_control_tokens,
+                    argument,
+                    "--inkling-loop-cd-preserve-control-tokens",
+                    "--inkling-loop-cd-no-preserve-control-tokens",
+                )?;
+            }
             "--inkling-greedy-argmax" => self.inkling_greedy_argmax = true,
             "--inkling-fast-mgate" => self.inkling_fast_mgate = true,
             "--inkling-fast-ops" => self.inkling_fast_ops = true,
@@ -960,7 +1052,9 @@ impl EngineConfig {
         if self.inkling_fast_mgate && !self.inkling_fused_proj {
             return Err("--inkling-fast-mgate requires --inkling-fused-proj".to_owned());
         }
-        let has_inkling_opt_flag = self.inkling_full_graphs
+        let has_inkling_opt_flag = self.inkling_loop_cd_logits
+            || self.inkling_loop_cd_cli.used()
+            || self.inkling_full_graphs
             || self.inkling_serve_graphs
             || self.inkling_marlin_l1
             || self.inkling_fused_proj
@@ -1016,6 +1110,18 @@ impl EngineConfig {
                 "--inkling-* and --dspark-* flags require an Inkling-2 package (--package)"
                     .to_owned(),
             );
+        }
+        if self.inkling_loop_cd_logits || self.inkling_loop_cd_cli.used() {
+            let target = self.inkling2_target_package();
+            if target.is_none_or(|path| {
+                super::inkling2_engine::peek_package_shape(path)
+                    .is_ok_and(|shape| !matches!(shape, ExecutionShape::Inkling2Loop(_)))
+            }) {
+                return Err("--inkling-loop-cd-* flags require an Inkling-2 package".to_owned());
+            }
+        }
+        if self.inkling_loop_cd_cli.used() && !self.inkling_loop_cd_logits {
+            return Err("LoopCD option flags require --inkling-loop-cd-logits".to_owned());
         }
         if self.inkling_moe_sconv_par8 && !self.inkling_fused_proj {
             return Err("--inkling-moe-sconv-par8 requires --inkling-fused-proj".to_owned());
@@ -1352,6 +1458,33 @@ impl EngineConfig {
                 .as_deref()
                 .ok_or_else(|| "--kernels is required".to_owned())?,
         ))
+    }
+
+    pub fn resolve_inkling_loop_cd_tokens(
+        &self,
+        tokenizer: &mut dyn super::Tokenizer,
+    ) -> Result<(Option<super::inkling2::Inkling2TokenIds>, Vec<i32>), String> {
+        use super::inkling2::{Inkling2TokenIds, control_token_ids};
+
+        let ids = if self.inkling_loop_cd_logits && self.inkling_loop_cd_non_thinking_only {
+            Some(Inkling2TokenIds::resolve(tokenizer).ok_or(
+                "LoopCD non-thinking-only mode requires Inkling-2 thinking markers from the tokenizer",
+            )?)
+        } else {
+            None
+        };
+        let control_ids = if self.inkling_loop_cd_logits
+            && self.inkling_loop_cd_preserve_control_tokens
+        {
+            let ids = control_token_ids(tokenizer);
+            if ids.is_empty() {
+                return Err("LoopCD control-token preservation requires Inkling-2 control token IDs from the tokenizer".to_owned());
+            }
+            ids
+        } else {
+            Vec::new()
+        };
+        Ok((ids, control_ids))
     }
 
     pub fn tokenizer_command(&self) -> Result<TokenizerCommand, String> {

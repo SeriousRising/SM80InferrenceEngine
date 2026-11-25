@@ -14,6 +14,7 @@ use sm80_runtime::executor::inkling2::{
     VOCAB_SIZE as INKLING2_VOCAB_SIZE,
 };
 use sm80_runtime::executor::mtp::draft_next_round_with_hook;
+use sm80_runtime::serve::PersistentTokenizer;
 use sm80_runtime::serve::engine::{ENGINE_USAGE, EngineConfig, eos_ids, load_engine};
 use sm80_runtime::serve::inkling2_engine::{inkling2_margin_from_topk, load_inkling2_engine};
 
@@ -415,8 +416,35 @@ fn prefill_chunk_token(
 }
 
 fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
-    let prompt_ids = prompt_ids(arguments)?;
-    let eos = eos_ids(&arguments.engine)?;
+    let config = &arguments.engine;
+    let loop_cd_needs_tokenizer = config.inkling_loop_cd_logits
+        && (config.inkling_loop_cd_non_thinking_only
+            || config.inkling_loop_cd_preserve_control_tokens);
+    let without_tokenizer = config.inkling_loop_cd_logits
+        && config.options.host_dir.is_none()
+        && config.tokenizer_command.is_none();
+    if without_tokenizer && loop_cd_needs_tokenizer {
+        return Err("LoopCD requires a tokenizer in non-thinking-only or preserve-control-tokens mode. Pass --tokenizer-command with --checkpoint-dir, or use --inkling-loop-cd-all-blocks --inkling-loop-cd-no-preserve-control-tokens with --prompt-ids".into());
+    }
+    let (inkling2_ids, control_ids) = if loop_cd_needs_tokenizer {
+        let mut tokenizer = PersistentTokenizer::new(config.tokenizer_command()?)?;
+        config.resolve_inkling_loop_cd_tokens(&mut tokenizer)?
+    } else {
+        (None, Vec::new())
+    };
+    let prompt_ids = if without_tokenizer {
+        arguments
+            .prompt_ids
+            .clone()
+            .ok_or("--prompt needs a tokenizer; use --prompt-ids")?
+    } else {
+        prompt_ids(arguments)?
+    };
+    let eos = if without_tokenizer {
+        config.eos_id.into_iter().collect()
+    } else {
+        eos_ids(config)?
+    };
     let draft_count = arguments.engine.effective_dspark_drafts();
     let max_context = arguments.engine.max_context();
     let reserve = draft_count.max((2 * draft_count).saturating_sub(2));
@@ -438,7 +466,14 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
         })
         .collect::<Result<_, _>>()?;
 
-    let mut loaded = load_inkling2_engine(&arguments.engine, arguments.engine.device0, 1, true)?;
+    let mut loaded = load_inkling2_engine(config, config.device0, 1, true)?;
+    if !control_ids.is_empty() {
+        loaded
+            .executor
+            .set_loop_cd_control_token_ids(&control_ids)?;
+    }
+    let mut in_thinking = false;
+    let mut row_active = Vec::new();
     let adaptive = arguments.engine.adaptive_mtp_config();
     let req = loaded.executor.admit()?;
     let slot_idx = req.slot_index();
@@ -476,6 +511,9 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
             &[is_last],
             greedy_only,
         )?;
+        if let Some(ids) = &inkling2_ids {
+            in_thinking = ids.advance_thinking(in_thinking, chunk);
+        }
         let elapsed = started.elapsed().as_secs_f64();
         prefill_seconds += elapsed;
         let last_row = chunk.len() - 1;
@@ -563,13 +601,21 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
                 request: req,
                 token_ids: verify_tokens,
             }];
-            let v_out = if greedy_only {
-                loaded.executor.step_verify_greedy(&requests)
-            } else {
-                loaded.executor.step_verify(&requests)
-            }?;
+            let mask = inkling2_ids.as_ref().map(|ids| {
+                row_active.clear();
+                ids.extend_loop_cd_row_mask(in_thinking, &requests[0].token_ids, &mut row_active);
+                row_active.as_slice()
+            });
+            let v_out =
+                loaded
+                    .executor
+                    .step_verify_with_loop_cd_mask(&requests, mask, greedy_only)?;
             let outcome = verify_dspark_greedy(&verified_drafts, &v_out.argmax, &[])?;
             loaded.executor.commit(&[(req, outcome.accepted)])?;
+            if let Some(ids) = &inkling2_ids {
+                in_thinking =
+                    ids.advance_thinking(in_thinking, &requests[0].token_ids[..=outcome.accepted]);
+            }
             let verify_seconds = started.elapsed().as_secs_f64();
 
             drafted_counts.push(round_drafts);
@@ -672,11 +718,18 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
                 request: req,
                 token_ids: vec![cur],
             }];
-            let out = if greedy_only {
-                loaded.executor.step_greedy(&requests)
-            } else {
-                loaded.executor.step(&requests)
-            }?;
+            let next_in_thinking = inkling2_ids
+                .as_ref()
+                .map(|ids| ids.step_in_thinking(in_thinking, cur));
+            let mask = next_in_thinking.map(|thinking| [!thinking]);
+            let out = loaded.executor.step_with_loop_cd_mask(
+                &requests,
+                mask.as_ref().map(|mask| mask.as_slice()),
+                greedy_only,
+            )?;
+            if let Some(next) = next_in_thinking {
+                in_thinking = next;
+            }
             let elapsed = started.elapsed().as_secs_f64();
             decode_wall_seconds.push(elapsed);
             let next_token = out.argmax[0];
@@ -713,12 +766,20 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
         .map(|id| id.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    let text = tokenizer_call(arguments, "--decode-ids", &text_ids)?["text"]
-        .as_str()
-        .ok_or("tokenizer helper returned no text")?
-        .to_owned();
+    let text = if without_tokenizer {
+        None
+    } else {
+        Some(
+            tokenizer_call(arguments, "--decode-ids", &text_ids)?["text"]
+                .as_str()
+                .ok_or("tokenizer helper returned no text")?
+                .to_owned(),
+        )
+    };
     println!("generated ids: {text_ids}");
-    println!("generated text: {text}");
+    if let Some(text) = &text {
+        println!("generated text: {text}");
+    }
     println!(
         "prefill_ms={:.3} prefill_including_absorb_ms={:.3} decode_mean_ms={} decode_median_ms={}",
         milliseconds(prefill_seconds),
@@ -735,6 +796,12 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
     let report = json!({
         "format": "sm80-generation/v1",
         "architecture": "inkling2_loop",
+        "loop_cd": config.inkling_loop_cd_logits.then(|| json!({
+            "omega": config.inkling_loop_cd_omega,
+            "adaptive": config.inkling_loop_cd_adaptive,
+            "non_thinking_only": config.inkling_loop_cd_non_thinking_only,
+            "preserve_control_tokens": config.inkling_loop_cd_preserve_control_tokens,
+        })),
         "device": loaded.device,
         "prompt_ids": prompt_ids,
         "generated_ids": generated_ids,
@@ -1315,6 +1382,134 @@ mod tests {
     use sm80_runtime::executor::generate::{PpPayloadMode, TwoRankStep};
 
     use super::{arguments_from, mean, median, parse_ids, phase_summary, step_json};
+
+    #[test]
+    fn loop_cd_cli_defaults_and_rejects_invalid_combinations() {
+        let parse = |inkling, flags: &[&str]| {
+            let mut args = Vec::from([
+                "--kernels",
+                "kernels",
+                "--prompt-ids",
+                "1",
+                "--output",
+                "out.json",
+            ]);
+            if inkling {
+                args.extend(["--package", "inkling2.qep"]);
+            } else {
+                args.extend([
+                    "--rank0-package",
+                    "qwen0.qep",
+                    "--rank1-package",
+                    "qwen1.qep",
+                ]);
+            }
+            args.extend_from_slice(flags);
+            arguments_from(args.into_iter().map(str::to_owned))
+        };
+        let enable = "--inkling-loop-cd-logits";
+        let omega = "--inkling-loop-cd-omega";
+        let modes = [
+            ("--inkling-loop-cd-adaptive", "--inkling-loop-cd-fixed"),
+            (
+                "--inkling-loop-cd-non-thinking-only",
+                "--inkling-loop-cd-all-blocks",
+            ),
+            (
+                "--inkling-loop-cd-preserve-control-tokens",
+                "--inkling-loop-cd-no-preserve-control-tokens",
+            ),
+        ];
+        let off = parse(true, &[]).unwrap().unwrap().engine;
+        assert!(!off.inkling_loop_cd_logits);
+        assert_eq!(off.inkling_loop_cd_omega, 0.0);
+        let on = parse(true, &[enable]).unwrap().unwrap().engine;
+        assert!(on.inkling_loop_cd_logits);
+        assert_eq!(on.inkling_loop_cd_omega, 0.5);
+        assert!(
+            on.inkling_loop_cd_adaptive
+                && on.inkling_loop_cd_non_thinking_only
+                && on.inkling_loop_cd_preserve_control_tokens
+        );
+        let custom = parse(
+            true,
+            &[omega, "1.25", modes[0].1, modes[1].1, enable, modes[2].1],
+        )
+        .unwrap()
+        .unwrap()
+        .engine;
+        assert_eq!(custom.inkling_loop_cd_omega, 1.25);
+        assert!(
+            !custom.inkling_loop_cd_adaptive
+                && !custom.inkling_loop_cd_non_thinking_only
+                && !custom.inkling_loop_cd_preserve_control_tokens
+        );
+        assert_eq!(
+            parse(true, &[omega, "0", enable])
+                .unwrap()
+                .unwrap()
+                .engine
+                .inkling_loop_cd_omega,
+            0.0
+        );
+        for invalid in ["nan", "inf", "-0.01", "2.01", "text"] {
+            assert!(
+                matches!(parse(true, &[enable, omega, invalid]), Err(e) if e.contains("finite"))
+            );
+        }
+        assert!(matches!(parse(true, &[omega]), Err(e) if e.contains("needs a value")));
+        assert!(matches!(parse(true, &[omega, "0"]), Err(e) if e.contains(enable)));
+        assert!(
+            matches!(parse(false, &[enable]), Err(e) if e.contains("require an Inkling-2 package"))
+        );
+        assert!(
+            matches!(parse(false, &[omega, "1"]), Err(e) if e.contains("require an Inkling-2 package"))
+        );
+        let qwen = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tiny.qep");
+        assert!(matches!(
+            arguments_from(["--prompt-ids", "1", "--output", "out.json", "--kernels", "kernels"].into_iter().chain(["--package", qwen, enable]).map(str::to_owned)),
+            Err(e) if e.contains("require an Inkling-2 package")
+        ));
+        for (positive, negative) in modes {
+            for flags in [[enable, positive, negative], [negative, enable, positive]] {
+                assert!(matches!(parse(true, &flags), Err(e) if e.contains("conflicts")));
+            }
+            for flag in [positive, negative] {
+                assert!(matches!(parse(true, &[flag]), Err(e) if e.contains(enable)));
+                assert!(
+                    matches!(parse(false, &[flag]), Err(e) if e.contains("require an Inkling-2 package"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn loop_cd_generation_checks_for_a_tokenizer_before_loading_the_model() {
+        let args = arguments_from(
+            [
+                "--package",
+                "inkling2.qep",
+                "--kernels",
+                "kernels",
+                "--prompt-ids",
+                "1",
+                "--output",
+                "out.json",
+                "--inkling-loop-cd-logits",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+        let error = super::run_inkling2(&args).unwrap_err().to_string();
+        assert!(error.contains("--tokenizer-command"));
+        assert!(
+            error.contains(
+                "--inkling-loop-cd-all-blocks --inkling-loop-cd-no-preserve-control-tokens"
+            )
+        );
+    }
 
     #[test]
     fn inkling_wave15_flags_default_off_and_validate_dependencies() {

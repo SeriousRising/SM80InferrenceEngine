@@ -40,6 +40,7 @@ use super::engine::{
     EngineConfig, GenerateOutcome, MtpAcceptanceStats, MtpRoundOutcome, ThinkingBudget,
     load_draft_vocab,
 };
+use super::inkling2::Inkling2TokenIds;
 use super::openai::ApiError;
 use super::tool_calls::HeaderIds;
 
@@ -219,6 +220,11 @@ fn inkling2_executor_options(
         serve_graph_buckets: config.inkling_serve_graphs,
         nvfp4_exact_smem: config.inkling_marlin_l1,
         fused_projections: config.inkling_fused_proj,
+        loop_cd_logits: config.inkling_loop_cd_logits,
+        loop_cd_omega: config.inkling_loop_cd_omega,
+        loop_cd_adaptive: config.inkling_loop_cd_adaptive,
+        loop_cd_non_thinking_only: config.inkling_loop_cd_non_thinking_only,
+        loop_cd_preserve_control_tokens: config.inkling_loop_cd_preserve_control_tokens,
         greedy_argmax_fast: config.inkling_greedy_argmax,
         fast_message_gate: config.inkling_fast_mgate,
         prefill_last_row_logits: config.inkling_prefill_last_logits,
@@ -467,11 +473,13 @@ pub fn native_inkling2_batched_engine(
     eos_ids: Vec<i64>,
     header: Option<HeaderIds>,
     budget: Option<ThinkingBudget>,
+    inkling2_ids: Option<Inkling2TokenIds>,
 ) -> Result<Box<dyn BatchedEngine>, String> {
     let mut backend =
         Inkling2BatchBackend::new(loaded.executor, loaded.drafter, loaded.draft_count)
             .map_err(|error| error.to_string())?
-            .with_draft_sampling(config.draft_sampling);
+            .with_draft_sampling(config.draft_sampling)
+            .with_inkling2_token_ids(inkling2_ids);
     if loaded.draft_count > 0
         && let Some(adaptive) = config.adaptive_mtp_config()
     {
@@ -524,6 +532,8 @@ pub struct Inkling2BatchBackend<'ctx> {
     slot_samplers: Vec<Option<SlotSampler>>,
     slot_proposals: Vec<Vec<Proposal>>,
     slot_retired: Vec<bool>,
+    inkling2_ids: Option<Inkling2TokenIds>,
+    slot_in_thinking: Vec<bool>,
     anchor_embeds_scratch: Vec<Vec<u16>>,
     stats: MtpAcceptanceStats,
     logged_stats: MtpAcceptanceStats,
@@ -586,6 +596,8 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
             slot_samplers: vec![None; max_slots],
             slot_proposals: vec![Vec::new(); max_slots],
             slot_retired: vec![false; max_slots],
+            inkling2_ids: None,
+            slot_in_thinking: vec![false; max_slots],
             anchor_embeds_scratch: Vec::new(),
             stats: MtpAcceptanceStats::default(),
             logged_stats: MtpAcceptanceStats::default(),
@@ -607,6 +619,35 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
     pub fn with_draft_sampling(mut self, enabled: bool) -> Self {
         self.draft_sampling = enabled;
         self
+    }
+
+    pub fn with_inkling2_token_ids(mut self, ids: Option<Inkling2TokenIds>) -> Self {
+        self.inkling2_ids = ids;
+        self
+    }
+
+    fn loop_cd_row_mask(&self, requests: &[Inkling2StepRequest]) -> Option<Vec<bool>> {
+        let options = self.executor.options();
+        if !options.loop_cd_logits || !options.loop_cd_non_thinking_only {
+            return None;
+        }
+        let ids = self.inkling2_ids.as_ref()?;
+        let mut mask = Vec::with_capacity(requests.iter().map(|req| req.token_ids.len()).sum());
+        for req in requests {
+            ids.extend_loop_cd_row_mask(
+                self.slot_in_thinking[req.request.slot_index()],
+                &req.token_ids,
+                &mut mask,
+            );
+        }
+        Some(mask)
+    }
+
+    fn commit_thinking(&mut self, request: &Inkling2StepRequest, keep: usize) {
+        if let Some(ids) = &self.inkling2_ids {
+            let state = &mut self.slot_in_thinking[request.request.slot_index()];
+            *state = ids.advance_thinking(*state, &request.token_ids[..keep]);
+        }
     }
 
     pub fn stats(&self) -> MtpAcceptanceStats {
@@ -792,6 +833,10 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
             .step_prefill_with_emit(&step_reqs, &emit_last, greedy_only)
             .map_err(internal_err)?;
 
+        for req in &step_reqs {
+            self.commit_thinking(req, req.token_ids.len());
+        }
+
         // Compute each request's predicted next token from the last row of its chunk.
         let mut next_tokens = Vec::with_capacity(inputs.len());
         for (i, input) in inputs.iter().enumerate() {
@@ -952,12 +997,11 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
             && inputs
                 .iter()
                 .all(|(req, _, _)| self.slot_samplers[req.slot_index()].is_none());
-        let verify_out = if greedy_only {
-            self.executor.step_verify_greedy(&step_reqs)
-        } else {
-            self.executor.step_verify(&step_reqs)
-        }
-        .map_err(internal_err)?;
+        let row_active = self.loop_cd_row_mask(&step_reqs);
+        let verify_out = self
+            .executor
+            .step_verify_with_loop_cd_mask(&step_reqs, row_active.as_deref(), greedy_only)
+            .map_err(internal_err)?;
 
         // 2. Verify each request (greedy or lossless `--draft-sampling` rejection sampling),
         //    honoring `ForcedRows` (`--thinking-budget` / tool headers) and per-slot sampling.
@@ -1031,6 +1075,9 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
 
         // 3. Commit accepted counts on target (`sconv4_commit_cuda` + SWA ring restore).
         self.executor.commit(&commits).map_err(internal_err)?;
+        for (req, v) in step_reqs.iter().zip(&verified) {
+            self.commit_thinking(req, v.accepted + 1);
+        }
 
         // 4. Absorb ONLY committed target rows `0..=accepted` per request into DSpark
         //    (zero KV pollution on rejected drafts!).
@@ -1099,6 +1146,7 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
         self.slot_samplers[slot] = None;
         self.slot_proposals[slot].clear();
         self.slot_retired[slot] = false;
+        self.slot_in_thinking[slot] = false;
         Ok(req)
     }
 
@@ -1122,6 +1170,7 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
         self.slot_samplers[dst_idx] = None;
         self.slot_proposals[dst_idx].clear();
         self.slot_retired[dst_idx] = false;
+        self.slot_in_thinking[dst_idx] = self.slot_in_thinking[src_idx];
         Ok(dst)
     }
 
@@ -1244,12 +1293,14 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
             && inputs
                 .iter()
                 .all(|(req, _)| self.slot_samplers[req.slot_index()].is_none());
-        let out = if greedy_only {
-            self.executor.step_greedy(&step_reqs)
-        } else {
-            self.executor.step(&step_reqs)
+        let row_active = self.loop_cd_row_mask(&step_reqs);
+        let out = self
+            .executor
+            .step_with_loop_cd_mask(&step_reqs, row_active.as_deref(), greedy_only)
+            .map_err(internal_err)?;
+        for req in &step_reqs {
+            self.commit_thinking(req, 1);
         }
-        .map_err(internal_err)?;
         let mut results = Vec::with_capacity(inputs.len());
         for (i, &(req, token_i64)) in inputs.iter().enumerate() {
             let slot = req.slot_index();
@@ -1283,6 +1334,7 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
             self.slot_samplers[idx] = None;
             self.slot_proposals[idx].clear();
             self.slot_retired[idx] = false;
+            self.slot_in_thinking[idx] = false;
         }
         if let Some(d) = self.drafter.as_mut() {
             d.release_slot(idx).map_err(internal_err)?;
@@ -1362,10 +1414,15 @@ impl<'ctx> Inkling2Engine<'ctx> {
 }
 
 impl Inkling2Engine<'static> {
-    pub fn from_loaded(loaded: LoadedInkling2, config: &EngineConfig) -> Result<Self, String> {
+    pub fn from_loaded(
+        loaded: LoadedInkling2,
+        config: &EngineConfig,
+        inkling2_ids: Option<Inkling2TokenIds>,
+    ) -> Result<Self, String> {
         let mut backend =
             Inkling2BatchBackend::new(loaded.executor, loaded.drafter, loaded.draft_count)
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| error.to_string())?
+                .with_inkling2_token_ids(inkling2_ids);
         if loaded.draft_count > 0
             && let Some(adaptive) = config.adaptive_mtp_config()
         {
@@ -1828,12 +1885,38 @@ mod tests {
         wave4: bool,
         prefill_last_row_logits: bool,
     ) -> Inkling2BatchBackend<'ctx> {
+        load_mock_backend_with_loop_cd(
+            ctx,
+            tmp,
+            max_slots,
+            draft_count,
+            wave4,
+            prefill_last_row_logits,
+            false,
+        )
+    }
+
+    fn load_mock_backend_with_loop_cd<'ctx>(
+        ctx: &'ctx Context,
+        tmp: &Path,
+        max_slots: usize,
+        draft_count: usize,
+        wave4: bool,
+        prefill_last_row_logits: bool,
+        loop_cd: bool,
+    ) -> Inkling2BatchBackend<'ctx> {
         let kernels_root = tmp.join("kernels");
         let ckpt = tmp.join("ckpt");
         std::fs::create_dir_all(&ckpt).unwrap();
         let kernel_dirs = inkling2_tests::write_mock_kernel_packs_with_dspark(&kernels_root);
         if wave4 {
             inkling2_tests::append_ik17_optional_ops(&kernel_dirs.inkling_ops_cuda);
+        }
+        if loop_cd {
+            inkling2_tests::export_mock_kernel_pack(
+                &kernel_dirs.inkling_ops_cuda,
+                "inkling_ops_cuda",
+            );
         }
         let target_pkg = inkling2_tests::build_synthetic_inkling2_package_for_tests(&ckpt);
         let validated_target = ExecutionPackage::parse(&target_pkg)
@@ -1851,6 +1934,8 @@ mod tests {
                 max_slots,
                 max_context: 128,
                 max_step_tokens: 64,
+                loop_cd_logits: loop_cd,
+                loop_cd_omega: if loop_cd { 0.5 } else { 0.0 },
                 capture_dspark_taps: draft_count > 0,
                 greedy_argmax_fast: wave4,
                 prefill_last_row_logits,
@@ -2099,6 +2184,100 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn loop_cd_executor_options_propagate_to_replica_setup() {
+        let mut config = EngineConfig::default();
+        config.inkling_loop_cd_logits = true;
+        config.inkling_loop_cd_omega = 1.25;
+        config.inkling_loop_cd_adaptive = false;
+        config.inkling_loop_cd_non_thinking_only = false;
+        config.inkling_loop_cd_preserve_control_tokens = false;
+        let options = inkling2_executor_options(&config, 4, 3);
+        assert!(options.loop_cd_logits);
+        assert_eq!(options.loop_cd_omega, 1.25);
+        assert!(!options.loop_cd_adaptive && !options.loop_cd_non_thinking_only);
+        assert!(!options.loop_cd_preserve_control_tokens);
+        assert!(options.loop_cd_control_token_ids.is_empty());
+    }
+
+    #[test]
+    fn loop_cd_serving_preserves_prefix_thinking_and_discards_rejected_transitions() {
+        use crate::serve::tokenizer::{
+            MOCK_INKLING2_CONTENT_TEXT, MOCK_INKLING2_CONTENT_THINKING, MockTokenizer,
+        };
+
+        cuda_mock::reset();
+        blas_mock::reset();
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let tmp = TempDir::new("loop-cd-serving");
+        let ids = Inkling2TokenIds::resolve(&mut MockTokenizer::inkling2()).unwrap();
+        let mut backend = load_mock_backend_with_loop_cd(&ctx, &tmp.0, 4, 3, false, false, true)
+            .with_inkling2_token_ids(Some(ids));
+        let thinking = MOCK_INKLING2_CONTENT_THINKING;
+        let text = MOCK_INKLING2_CONTENT_TEXT;
+        let s0 = backend.admit().unwrap();
+        cuda_mock::clear_launches();
+        backend
+            .prefill_chunk(s0, &[33, i64::from(thinking), 34])
+            .unwrap();
+        assert!(backend.slot_in_thinking[s0.slot_index()]);
+        assert!(
+            !cuda_mock::launches()
+                .iter()
+                .any(|l| l.name.starts_with("loop_cd"))
+        );
+
+        let retained = backend.retain(s0).unwrap();
+        let s1 = backend.fork(retained).unwrap();
+        assert!(backend.slot_in_thinking[retained.slot_index()]);
+        assert!(backend.slot_in_thinking[s1.slot_index()]);
+        let drafts = vec![0, text, thinking];
+        let inputs = [(s1, 35, drafts), (s0, i64::from(text), vec![thinking])];
+        let verify_reqs = [
+            Inkling2StepRequest {
+                request: s1,
+                token_ids: vec![35, 0, text, thinking],
+            },
+            Inkling2StepRequest {
+                request: s0,
+                token_ids: vec![text, thinking],
+            },
+        ];
+        let expected_mask = [false, false, true, false, true, false];
+        assert_eq!(
+            backend.loop_cd_row_mask(&verify_reqs).unwrap(),
+            expected_mask
+        );
+        cuda_mock::clear_uploads();
+        cuda_mock::enable_upload_contents();
+        let round = backend.run_verify_subbatch(&inputs, &[]).unwrap();
+        assert!(cuda_mock::upload_contents().contains(&expected_mask.map(u8::from).to_vec()));
+        assert_eq!(round[0].accepted, 1);
+        assert_eq!(round[1].accepted, 0);
+        assert!(backend.slot_in_thinking[s1.slot_index()]);
+        assert!(!backend.slot_in_thinking[s0.slot_index()]);
+
+        cuda_mock::clear_launches();
+        backend.decode_step(&[(s1, 36)], &[]).unwrap();
+        assert!(
+            !cuda_mock::launches()
+                .iter()
+                .any(|l| l.name.starts_with("loop_cd"))
+        );
+        backend.decode_step(&[(s1, i64::from(text))], &[]).unwrap();
+        assert!(
+            cuda_mock::launches()
+                .iter()
+                .any(|l| l.name == "loop_cd_logits_apply_f32_cuda")
+        );
+        assert!(!backend.slot_in_thinking[s1.slot_index()]);
+
+        backend.release(retained).unwrap();
+        let reused = backend.admit().unwrap();
+        assert_eq!(reused.slot_index(), retained.slot_index());
+        assert!(!backend.slot_in_thinking[reused.slot_index()]);
     }
 
     #[test]

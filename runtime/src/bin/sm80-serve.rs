@@ -617,7 +617,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             spawn_worker_batched_with_fast_ipc(fast_ipc, move || {
                                 let tok_cmd = config.tokenizer_command()?;
                                 let tok_cmd_detok = tok_cmd.clone();
-                                let (loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
+                                let (mut loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
                                     || {
                                         load_inkling2_engine_shared(
                                             &config,
@@ -632,6 +632,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                     move || PersistentTokenizer::new(tok_cmd),
                                     move || PersistentTokenizer::new(tok_cmd_detok),
                                 )?;
+                                let (inkling2_ids, control_ids) = config.resolve_inkling_loop_cd_tokens(&mut tokenizer)?;
+                                if !control_ids.is_empty() {
+                                    loaded.executor.set_loop_cd_control_token_ids(&control_ids)
+                                        .map_err(|error| error.to_string())?;
+                                }
                                 if !sm80_runtime::serve::inkling2::is_inkling2_tokenizer(
                                     &mut tokenizer,
                                 ) {
@@ -654,6 +659,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                     eos,
                                     header,
                                     budget,
+                                    inkling2_ids,
                                 )?;
                                 Ok((
                                     engine,
@@ -667,7 +673,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             spawn_worker(eos, move || {
                                 let tok_cmd = config.tokenizer_command()?;
                                 let tok_cmd_detok = tok_cmd.clone();
-                                let (loaded, tokenizer, detok_tokenizer) = load_parallel_startup(
+                                let (mut loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
                                     || {
                                         load_inkling2_engine_shared(
                                             &config,
@@ -682,7 +688,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                     move || PersistentTokenizer::new(tok_cmd),
                                     move || PersistentTokenizer::new(tok_cmd_detok),
                                 )?;
-                                let engine = Inkling2Engine::from_loaded(loaded, &config)?;
+                                let (inkling2_ids, control_ids) = config.resolve_inkling_loop_cd_tokens(&mut tokenizer)?;
+                                if !control_ids.is_empty() {
+                                    loaded.executor.set_loop_cd_control_token_ids(&control_ids)
+                                        .map_err(|error| error.to_string())?;
+                                }
+                                let engine = Inkling2Engine::from_loaded(loaded, &config, inkling2_ids)?;
                                 Ok((
                                     Box::new(engine) as Box<dyn sm80_runtime::serve::Engine>,
                                     Box::new(tokenizer)
@@ -859,6 +870,99 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Option<super::Arguments>, String> {
         arguments_from(args.iter().map(|arg| (*arg).to_owned()))
+    }
+
+    #[test]
+    fn loop_cd_cli_defaults_and_rejects_invalid_combinations() {
+        let parse = |inkling, flags: &[&str]| {
+            let mut args = Vec::from(["--kernels", "kernels"]);
+            if inkling {
+                args.extend(["--package", "inkling2.qep"]);
+            } else {
+                args.extend([
+                    "--rank0-package",
+                    "qwen0.qep",
+                    "--rank1-package",
+                    "qwen1.qep",
+                ]);
+            }
+            args.extend_from_slice(flags);
+            arguments_from(args.into_iter().map(str::to_owned))
+        };
+        let enable = "--inkling-loop-cd-logits";
+        let omega = "--inkling-loop-cd-omega";
+        let modes = [
+            ("--inkling-loop-cd-adaptive", "--inkling-loop-cd-fixed"),
+            (
+                "--inkling-loop-cd-non-thinking-only",
+                "--inkling-loop-cd-all-blocks",
+            ),
+            (
+                "--inkling-loop-cd-preserve-control-tokens",
+                "--inkling-loop-cd-no-preserve-control-tokens",
+            ),
+        ];
+        let off = parse(true, &[]).unwrap().unwrap().engine;
+        assert!(!off.inkling_loop_cd_logits);
+        assert_eq!(off.inkling_loop_cd_omega, 0.0);
+        let on = parse(true, &[enable]).unwrap().unwrap().engine;
+        assert!(on.inkling_loop_cd_logits);
+        assert_eq!(on.inkling_loop_cd_omega, 0.5);
+        assert!(
+            on.inkling_loop_cd_adaptive
+                && on.inkling_loop_cd_non_thinking_only
+                && on.inkling_loop_cd_preserve_control_tokens
+        );
+        let custom = parse(
+            true,
+            &[omega, "1.25", modes[0].1, modes[1].1, enable, modes[2].1],
+        )
+        .unwrap()
+        .unwrap()
+        .engine;
+        assert_eq!(custom.inkling_loop_cd_omega, 1.25);
+        assert!(
+            !custom.inkling_loop_cd_adaptive
+                && !custom.inkling_loop_cd_non_thinking_only
+                && !custom.inkling_loop_cd_preserve_control_tokens
+        );
+        assert_eq!(
+            parse(true, &[omega, "0", enable])
+                .unwrap()
+                .unwrap()
+                .engine
+                .inkling_loop_cd_omega,
+            0.0
+        );
+        for invalid in ["nan", "inf", "-0.01", "2.01", "text"] {
+            assert!(
+                matches!(parse(true, &[enable, omega, invalid]), Err(e) if e.contains("finite"))
+            );
+        }
+        assert!(matches!(parse(true, &[omega]), Err(e) if e.contains("needs a value")));
+        assert!(matches!(parse(true, &[omega, "0"]), Err(e) if e.contains(enable)));
+        assert!(
+            matches!(parse(false, &[enable]), Err(e) if e.contains("require an Inkling-2 package"))
+        );
+        assert!(
+            matches!(parse(false, &[omega, "1"]), Err(e) if e.contains("require an Inkling-2 package"))
+        );
+        let qwen = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tiny.qep");
+        assert!(matches!(
+            arguments_from(["--kernels", "kernels"].into_iter().chain(["--package", qwen, enable]).map(str::to_owned)),
+            Err(e) if e.contains("require an Inkling-2 package")
+        ));
+        for (positive, negative) in modes {
+            for flags in [[enable, positive, negative], [negative, enable, positive]] {
+                assert!(matches!(parse(true, &flags), Err(e) if e.contains("conflicts")));
+            }
+            for flag in [positive, negative] {
+                assert!(matches!(parse(true, &[flag]), Err(e) if e.contains(enable)));
+                assert!(
+                    matches!(parse(false, &[flag]), Err(e) if e.contains("require an Inkling-2 package"))
+                );
+            }
+        }
     }
 
     #[test]

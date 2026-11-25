@@ -6223,6 +6223,7 @@ pub(crate) fn export_mock_kernel_pack(dir: &Path, module: &str) {
             "bf16_gemm_skinny.cubin",
             "attn_residual_smallm.cubin",
             "bf16_gemm_tc_reg.cubin",
+            "loop_cd.cubin",
         ] {
             std::fs::write(dir.join(cubin), cubin.as_bytes()).unwrap();
         }
@@ -6341,6 +6342,11 @@ fn inkling2_executor_loads_legacy_and_current_ops_packs_with_default_flags() {
     assert!(!load(38).kernels.has_fast_ops_v2());
 
     export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    let current = load(79);
+    assert!(!current.kernels.has_function(LOOP_CD_STATS));
+    assert!(!current.kernels.has_function(LOOP_CD_APPLY));
+    drop(current);
+    without_pack_entries(&path, &[LOOP_CD_STATS, LOOP_CD_APPLY]);
     let wave15 = load(77);
     for name in WAVE15_OPS {
         assert!(wave15.kernels.has_function(name));
@@ -8509,7 +8515,13 @@ fn wave10_mock_packs(dir: &Path) -> Inkling2KernelDirs {
             "inkling_ops_cuda" => {
                 without_pack_entries(
                     &manifest,
-                    &[WAVE11_OPS.as_slice(), &WAVE13_OPS, &WAVE15_OPS].concat(),
+                    &[
+                        WAVE11_OPS.as_slice(),
+                        &WAVE13_OPS,
+                        &WAVE15_OPS,
+                        &[LOOP_CD_STATS, LOOP_CD_APPLY],
+                    ]
+                    .concat(),
                 );
             }
             _ => {}
@@ -11602,4 +11614,521 @@ fn wave15_tc_reg_requires_dense_shape_and_preserves_input_offsets() {
             .count(),
         4
     );
+}
+
+#[test]
+fn loop_cd_compiled_sm80_pack_only_loads_its_module_when_enabled() {
+    use std::process::Command;
+
+    let nvcc = std::env::var_os("NVCC").unwrap_or_else(|| "nvcc".into());
+    if !Command::new(&nvcc)
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        eprintln!("skipped compiled LoopCD pack check: nvcc unavailable");
+        return;
+    }
+    let ctx = mock_context();
+    let dir = TempDir::new("loop-cd-compiled");
+    let mut dirs = write_mock_kernel_packs(&dir.0, false);
+    dirs.inkling_ops_cuda = dir.0.join("compiled-ops");
+    let output = Command::new("python3")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
+        .args(["-B", "-m", "tools.inkling_ops_cuda", "--out"])
+        .arg(&dirs.inkling_ops_cuda)
+        .arg("--nvcc")
+        .arg(&nvcc)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let manifest = dirs.inkling_ops_cuda.join("manifest.json");
+    let complete = without_pack_entries(&manifest, &[LOOP_CD_STATS, LOOP_CD_APPLY]);
+    assert_eq!(
+        crate::executor::KernelManifest::parse_any(std::str::from_utf8(&complete).unwrap())
+            .unwrap()
+            .kernels
+            .len(),
+        79
+    );
+    let opts = mock_options(&dir.0);
+    let on = Inkling2ExecutorOptions {
+        loop_cd_logits: true,
+        ..opts.clone()
+    };
+    assert!(matches!(
+        Inkling2Kernels::load(&ctx, &dirs, &on),
+        Err(ExecutorError::Manifest(message)) if message.contains("rebuild inkling_ops_cuda")
+    ));
+    let trace = |options: &Inkling2ExecutorOptions| {
+        mock::clear_calls();
+        let kernels = Inkling2Kernels::load(&ctx, &dirs, options).unwrap();
+        for name in [LOOP_CD_STATS, LOOP_CD_APPLY] {
+            assert_eq!(kernels.has_function(name), options.loop_cd_logits);
+        }
+        let calls = mock::calls();
+        let count = |op| calls.iter().filter(|&&call| call == op).count();
+        (
+            count(Operation::ModuleLoadData),
+            count(Operation::ModuleGetFunction),
+        )
+    };
+    let baseline = trace(&opts);
+    std::fs::write(&manifest, &complete).unwrap();
+    assert_eq!(trace(&opts), baseline);
+    assert_eq!(trace(&on), (baseline.0 + 1, baseline.1 + 2));
+
+    // Even the disabled path verifies the optional CUBIN before any module loads.
+    std::fs::write(dirs.inkling_ops_cuda.join("loop_cd.cubin"), b"bad image").unwrap();
+    mock::clear_calls();
+    assert!(matches!(
+        Inkling2Kernels::load(&ctx, &dirs, &opts),
+        Err(ExecutorError::KernelHashMismatch(name)) if name == LOOP_CD_STATS || name == LOOP_CD_APPLY
+    ));
+    assert!(!mock::calls().contains(&Operation::ModuleLoadData));
+}
+
+#[test]
+fn loop_cd_options_enforce_omega_control_ids_and_padded_ring() {
+    let ctx = mock_context();
+    let dir = TempDir::new("loop-cd-options");
+    let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
+    export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let mut opts = mock_options(&dir.0);
+    let reject = |opts: &Inkling2ExecutorOptions, message: &str| {
+        assert!(
+            matches!(opts.validate(), Err(ExecutorError::Manifest(detail)) if detail.contains(message))
+        );
+    };
+    opts.loop_cd_omega = 0.5;
+    reject(&opts, "requires --inkling-loop-cd-logits");
+    opts.loop_cd_logits = true;
+    for omega in [f32::NAN, f32::INFINITY, -0.01, 2.01] {
+        opts.loop_cd_omega = omega;
+        reject(&opts, "finite");
+    }
+    opts.loop_cd_omega = 2.0;
+    for id in [-1, VOCAB_SIZE as i32] {
+        opts.loop_cd_control_token_ids = vec![id];
+        reject(&opts, "outside the vocabulary");
+    }
+    opts.loop_cd_control_token_ids = vec![VOCAB_SIZE as i32 - 1];
+    assert!(opts.validate().is_ok());
+    opts.max_step_tokens = 1;
+    mock::clear_calls();
+    assert!(matches!(
+        Inkling2Executor::load(&ctx, &pkg, &dirs, opts.clone()),
+        Err(ExecutorError::Manifest(message)) if message.contains("set max_step_tokens above 1")
+    ));
+    assert!(!mock::calls().contains(&Operation::MemoryAllocate));
+
+    let path = dirs.inkling_attn_cuda.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for spec in manifest["kernels"].as_array_mut().unwrap() {
+        spec["constexprs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("SWA_RING_USES_SLOT_STRIDE");
+    }
+    std::fs::write(path, manifest.to_string()).unwrap();
+    opts.max_step_tokens = 80;
+    mock::clear_calls();
+    assert!(matches!(
+        Inkling2Executor::load(&ctx, &pkg, &dirs, opts),
+        Err(ExecutorError::Manifest(message)) if message.contains("rebuild inkling_attn_cuda")
+    ));
+    assert!(!mock::calls().contains(&Operation::MemoryAllocate));
+}
+
+#[test]
+fn loop_cd_scratch_footprint_matches_mock_resident_bytes() {
+    let ctx = mock_context();
+    let dir = TempDir::new("loop-cd-bytes");
+    let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
+    export_mock_kernel_pack(&dirs.inkling_moe_cuda, "inkling_moe_cuda");
+    export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let mut opts = mock_options(&dir.0);
+    // Last-row prefill capacity differs from max_step_tokens at this size.
+    opts.max_step_tokens = 512;
+    opts.prefill_last_row_logits = true;
+    let baseline = Inkling2Executor::load(&ctx, &pkg, &dirs, opts.clone()).unwrap();
+    let off = Inkling2VramFootprint::estimate_for_options(
+        &opts,
+        baseline.kernels.sms(),
+        true,
+        baseline.max_verify_len,
+    )
+    .unwrap();
+    assert!(baseline.scratch.loop_cd.is_none());
+    assert_eq!(mock::resident_bytes(), off.total_bytes);
+    drop(baseline);
+
+    opts.loop_cd_logits = true;
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &dirs, opts.clone()).unwrap();
+    let on = Inkling2VramFootprint::estimate_for_options(
+        &opts,
+        exec.kernels.sms(),
+        true,
+        exec.max_verify_len,
+    )
+    .unwrap();
+    let lc = exec.scratch.loop_cd.as_ref().unwrap();
+    let f32_floats = lc.pass0_block2_f32.len()
+        + lc.pass0_x_f32.len()
+        + lc.pass2_block2_f32.len()
+        + lc.pass2_x_f32.len()
+        + lc.logits_ref_f32.len()
+        + lc.part_stats_f32.len()
+        + lc.coda_sconv_backup
+            .iter()
+            .map(|b| b.k_state.len() + b.v_state.len() + b.attn_state.len() + b.mlp_state.len())
+            .sum::<usize>();
+    let scratch_delta = f32_floats * size_of::<f32>()
+        + lc.row_active_mask_dev.len()
+        + lc.control_mask_bits_dev.len() * size_of::<u32>();
+    assert_eq!(on.swa_kv_bytes, off.swa_kv_bytes);
+    assert_eq!(on.global_kv_bytes, off.global_kv_bytes);
+    assert_eq!(on.scratch_bytes - off.scratch_bytes, scratch_delta);
+    assert_eq!(on.total_bytes - off.total_bytes, scratch_delta);
+    assert_eq!(mock::resident_bytes(), on.total_bytes);
+    assert_eq!(lc.logits_ref_f32.len(), exec.scratch.logits_f32.len());
+    assert_eq!(
+        lc.part_stats_f32.len(),
+        max_logit_rows(&opts, exec.max_verify_len) * TOPK_SPLITS * 4
+    );
+
+    mock::clear_uploads();
+    mock::enable_upload_contents();
+    exec.set_loop_cd_control_token_ids(&[
+        0,
+        31,
+        32,
+        UNPADDED_VOCAB_SIZE as i32 - 1,
+        VOCAB_SIZE as i32 - 1,
+    ])
+    .unwrap();
+    let mut mask = vec![0_u32; LOOP_CD_CONTROL_WORDS];
+    mask[0] = 0x8000_0001;
+    mask[1] = 1;
+    mask[LOOP_CD_CONTROL_WORDS - 1] = 1 << ((UNPADDED_VOCAB_SIZE - 1) % 32);
+    assert_eq!(
+        mock::upload_contents(),
+        [mask
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>()]
+    );
+}
+
+#[test]
+fn loop_cd_graphs_reuse_the_disabled_trace_and_capture_coda_rollback() {
+    use mock::CapturedNode::{Copy, Kernel};
+
+    let ctx = mock_context();
+    let dir = TempDir::new("loop-cd-graph");
+    let dirs = write_mock_kernel_packs_with_dspark(&dir.0);
+    export_mock_kernel_pack(&dirs.inkling_ops_cuda, "inkling_ops_cuda");
+    let bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&bytes).unwrap().validate().unwrap();
+    let opts = Inkling2ExecutorOptions {
+        cuda_graph: true,
+        full_graph_buckets: true,
+        greedy_argmax_fast: true,
+        skinny_bf16_gemm: true,
+        ..mock_options(&dir.0)
+    };
+    let trace_shape = || {
+        mock::captured_nodes()
+            .iter()
+            .map(|node| match node {
+                Kernel { record, .. } => (record.name.clone(), record.grid, record.block, 0, 0),
+                Copy(copy) => (String::new(), [0; 3], [0; 3], copy.row_bytes, copy.rows),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut baseline = Inkling2Executor::load(&ctx, &pkg, &dirs, opts.clone()).unwrap();
+    let req = baseline.admit().unwrap();
+    baseline
+        .step(&[Inkling2StepRequest {
+            request: req,
+            token_ids: vec![42],
+        }])
+        .unwrap();
+    let disabled_trace = trace_shape();
+    assert!(!disabled_trace.is_empty());
+    drop(baseline);
+
+    for adaptive in [false, true] {
+        let mut exec = Inkling2Executor::load(
+            &ctx,
+            &pkg,
+            &dirs,
+            Inkling2ExecutorOptions {
+                loop_cd_logits: true,
+                loop_cd_omega: 0.5,
+                loop_cd_adaptive: adaptive,
+                loop_cd_preserve_control_tokens: adaptive,
+                ..opts.clone()
+            },
+        )
+        .unwrap();
+        let req = exec.admit().unwrap();
+        let decode = [Inkling2StepRequest {
+            request: req,
+            token_ids: vec![42],
+        }];
+        assert!(matches!(
+            exec.step_with_loop_cd_mask(&decode, Some(&[]), false),
+            Err(ExecutorError::InvalidBatch(message)) if message.contains("row mask")
+        ));
+        assert_eq!(exec.committed_position(req).unwrap(), -1);
+        mock::clear_calls();
+        exec.step_with_loop_cd_mask(&decode, Some(&[false]), false)
+            .unwrap();
+        assert_eq!(trace_shape(), disabled_trace);
+        let calls = mock::calls();
+        let fast_uploads = calls
+            .iter()
+            .filter(|&&call| call == Operation::CopyHostToDevice)
+            .count();
+        assert!(calls.contains(&Operation::GraphLaunch));
+        assert!(exec.graphs.keys().any(|key| !key.loop_cd_active));
+
+        mock::clear_calls();
+        exec.step_prefill(&decode).unwrap();
+        let calls = mock::calls();
+        assert!(calls.contains(&Operation::GraphLaunch));
+        assert!(!calls.contains(&Operation::StreamBeginCapture));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|&&call| call == Operation::CopyHostToDevice)
+                .count(),
+            fast_uploads
+        );
+
+        for verify in [false, true] {
+            let mask: &[bool] = if verify { &[false, true] } else { &[true] };
+            mock::clear_calls();
+            mock::clear_uploads();
+            mock::enable_upload_contents();
+            if verify {
+                exec.slots[req.slot_index()].committed_pos = exec.swa_ring_stride as i64 - 2;
+                let block = [Inkling2StepRequest {
+                    request: req,
+                    token_ids: vec![42, 43],
+                }];
+                assert!(matches!(
+                    exec.step_verify_with_loop_cd_mask(&block, Some(&[true]), true),
+                    Err(ExecutorError::InvalidBatch(message)) if message.contains("row mask")
+                ));
+                exec.step_verify_with_loop_cd_mask(&block, Some(mask), true)
+                    .unwrap();
+            } else {
+                exec.step_with_loop_cd_mask(&decode, Some(mask), false)
+                    .unwrap();
+            }
+            let uploaded: Vec<u8> = mask.iter().map(|&active| u8::from(active)).collect();
+            assert_eq!(mock::upload_contents().last(), Some(&uploaded));
+            let calls = mock::calls();
+            for operation in [
+                Operation::StreamBeginCapture,
+                Operation::StreamEndCapture,
+                Operation::GraphLaunch,
+            ] {
+                assert!(calls.contains(&operation), "{operation:?}");
+            }
+            assert!(
+                exec.graphs
+                    .keys()
+                    .any(|key| key.loop_cd_active && key.record_window == verify)
+            );
+            let trace = mock::captured_nodes();
+            let launches = |name: &str| {
+                trace
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, node)| match node {
+                        Kernel { record, .. } if record.name == name => Some((i, record)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let copies = |src, dst| {
+                trace
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, node)| match node {
+                        Copy(copy) if copy.source == src && copy.destination == dst => {
+                            Some((i, copy))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let lc = exec.scratch.loop_cd.as_ref().unwrap();
+            let mh = mask.len() * HIDDEN_SIZE;
+            let block2 = exec.scratch.blocks_f32.address() + (2 * mh * size_of::<f32>()) as u64;
+            let x = exec.scratch.x_f32.address();
+            let qkv = launches("inkling_qkv_prep_cuda");
+            assert_eq!(qkv.len(), NUM_VISITS + NUM_VISITS - CODA_START);
+            for coda in 0..(NUM_VISITS - CODA_START) {
+                let args = |i: usize| &qkv[i].1.arguments[6..14];
+                assert_eq!(args(CODA_START + coda), args(NUM_VISITS + coda));
+            }
+
+            let single_copy = |src, dst, bytes| {
+                let both = copies(src, dst);
+                assert_eq!(both.len(), 1, "{src:#x} -> {dst:#x}");
+                assert_eq!(both[0].1.bytes, bytes);
+                both[0].0
+            };
+            for (state, pass0, pass2) in [
+                (block2, &lc.pass0_block2_f32, &lc.pass2_block2_f32),
+                (x, &lc.pass0_x_f32, &lc.pass2_x_f32),
+            ] {
+                let bytes = mh * size_of::<f32>();
+                let snap0 = single_copy(state, pass0.address(), bytes);
+                let snap2 = single_copy(state, pass2.address(), bytes);
+                let load0 = single_copy(pass0.address(), state, bytes);
+                let load2 = single_copy(pass2.address(), state, bytes);
+                assert!(qkv[17].0 < snap0 && snap0 < qkv[18].0);
+                assert!(
+                    qkv[CODA_START - 1].0 < snap2 && snap2 < load0 && load0 < qkv[CODA_START].0
+                );
+                assert!(qkv[NUM_VISITS - 1].0 < load2 && load2 < qkv[NUM_VISITS].0);
+            }
+
+            let heads = launches(SKINNY_F32);
+            assert_eq!(heads.len(), 2);
+            assert_eq!(heads[0].1.arguments[2], lc.logits_ref_f32.address());
+            assert_eq!(heads[1].1.arguments[2], exec.scratch.logits_f32.address());
+            assert!(qkv[NUM_VISITS - 1].0 < heads[0].0);
+            assert!(qkv.last().unwrap().0 < heads[1].0);
+            let taps = exec.scratch.dspark_taps_bf16.as_ref().unwrap();
+            let tap48 = single_copy(
+                exec.scratch.final_normed_bf16.address(),
+                taps.address() + (3 * HIDDEN_SIZE * size_of::<u16>()) as u64,
+                mh * size_of::<u16>(),
+            );
+            assert!(qkv.last().unwrap().0 < tap48 && tap48 < heads[1].0);
+
+            for (state, backup) in exec.pools.sconv[CODA_START..]
+                .iter()
+                .zip(&lc.coda_sconv_backup)
+            {
+                for (buffer, saved) in [
+                    (&state.k_state, &backup.k_state),
+                    (&state.v_state, &backup.v_state),
+                    (&state.attn_state, &backup.attn_state),
+                    (&state.mlp_state, &backup.mlp_state),
+                ] {
+                    let bytes = buffer.len() * size_of::<f32>();
+                    let snap = single_copy(buffer.address(), saved.address(), bytes);
+                    let restore = single_copy(saved.address(), buffer.address(), bytes);
+                    assert!(qkv[CODA_START - 1].0 < snap && snap < qkv[CODA_START].0);
+                    assert!(heads[0].0 < restore && restore < qkv[NUM_VISITS].0);
+                    let records: Vec<_> = trace
+                        .iter()
+                        .filter_map(|node| {
+                            let Kernel { record, .. } = node else {
+                                return None;
+                            };
+                            let state_arg = match record.name.as_str() {
+                                "static_sconv4_cuda" => 2,
+                                "dynamic_sconv4_cuda" => 3,
+                                _ => return None,
+                            };
+                            (record.arguments[state_arg] == buffer.address())
+                                .then(|| *record.arguments.last().unwrap())
+                        })
+                        .collect();
+                    assert_eq!(records, [0, u64::from(verify)]);
+                }
+            }
+
+            let stats = launches(LOOP_CD_STATS);
+            assert_eq!(stats.len(), usize::from(adaptive));
+            let apply = launches(LOOP_CD_APPLY);
+            assert_eq!(apply.len(), 1);
+            let (apply_i, apply) = apply[0];
+            assert_eq!(apply.grid, [TOPK_SPLITS as u32, mask.len() as u32, 1]);
+            assert_eq!(apply.block, [256, 1, 1]);
+            assert_eq!(apply.shared_memory_bytes, 0);
+            assert_eq!(
+                apply.arguments,
+                [
+                    exec.scratch.logits_f32.address(),
+                    lc.logits_ref_f32.address(),
+                    if adaptive {
+                        lc.control_mask_bits_dev.address()
+                    } else {
+                        0
+                    },
+                    lc.row_active_mask_dev.address(),
+                    if adaptive {
+                        lc.part_stats_f32.address()
+                    } else {
+                        0
+                    },
+                    0.5_f32.to_bits() as u64,
+                    u64::from(adaptive),
+                    FINAL_LOGIT_SOFTCAP.to_bits() as u64,
+                    TOPK_SPLITS as u64,
+                    mask.len() as u64,
+                    VOCAB_SIZE as u64,
+                    UNPADDED_VOCAB_SIZE as u64,
+                ]
+            );
+            assert!(heads[1].0 < apply_i);
+            if adaptive {
+                let (stats_i, stats) = stats[0];
+                assert!(heads[1].0 < stats_i && stats_i < apply_i);
+                assert_eq!(stats.grid, apply.grid);
+                assert_eq!(
+                    stats.arguments,
+                    [
+                        apply.arguments[0],
+                        apply.arguments[3],
+                        apply.arguments[4],
+                        apply.arguments[8],
+                        apply.arguments[9],
+                        apply.arguments[10],
+                        apply.arguments[11],
+                        apply.arguments[7],
+                    ]
+                );
+            }
+            let split = launches(if verify {
+                "lm_argmax_softcap_f32_split_cuda"
+            } else {
+                "lm_topk_softcap_f32_split_cuda"
+            });
+            assert_eq!(split.len(), 1);
+            assert!(apply_i < split[0].0);
+            assert_eq!(split[0].1.arguments[5], 0);
+
+            if verify {
+                exec.commit(&[(req, 0)]).unwrap();
+            } else {
+                // An all-active replay must upload a fresh mask and reuse the active graph.
+                mock::clear_calls();
+                mock::clear_uploads();
+                exec.step_with_loop_cd_mask(&decode, None, false).unwrap();
+                assert_eq!(mock::upload_contents().last(), Some(&vec![1]));
+                assert!(!mock::calls().contains(&Operation::StreamBeginCapture));
+                assert!(mock::calls().contains(&Operation::GraphLaunch));
+            }
+        }
+    }
 }

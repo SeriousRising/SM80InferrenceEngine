@@ -1043,7 +1043,7 @@ pub(crate) mod mock {
     }
 
     #[derive(Clone, Debug)]
-    enum CapturedNode {
+    pub(crate) enum CapturedNode {
         Kernel {
             function: usize,
             record: LaunchRecord,
@@ -1294,6 +1294,17 @@ pub(crate) mod mock {
 
     pub(crate) fn is_capturing() -> bool {
         STATE.with(|state| state.borrow().capturing)
+    }
+
+    pub(crate) fn captured_nodes() -> Vec<CapturedNode> {
+        STATE.with(|state| {
+            let state = state.borrow();
+            state
+                .graphs
+                .get(&state.last_graph)
+                .cloned()
+                .unwrap_or_default()
+        })
     }
 
     /// Kernel launches of the most recently ended capture, in capture order.
@@ -2179,6 +2190,8 @@ pub(crate) mod mock {
                     | "inkling_global_prefill_bm20_cuda"
                     | "inkling_global_prefill_bm20_weighted_cuda"
                     | "inkling_global_prefill_bm20_fast_cuda" => (17, &[13, 14, 15, 16]),
+                    "static_sconv4_cuda" => (11, &[7, 8, 9, 10]),
+                    "dynamic_sconv4_cuda" => (13, &[8, 9, 10, 11, 12]),
                     "static_kv_sconv4_cuda" => (16, &[12, 13, 14, 15]),
                     "static_kv_sconv4_par_cuda" => (12, &[10, 11]),
                     "sconv4_advance_state_dual_cuda" => (8, &[6, 7]),
@@ -2221,13 +2234,18 @@ pub(crate) mod mock {
                     | "inkling_swa_prefill_bm20_tc_cuda" => (16, &[12, 13, 14, 15]),
                     "dspark_pack_rnn_in_cuda" => (10, &[5, 6, 7, 8, 9]),
                     "lm_topk_softcap_bf16_merge_cuda" => (9, &[6, 7, 8]),
-                    "lm_argmax_softcap_f32_split_cuda" => (6, &[3, 4, 5]),
+                    "lm_argmax_softcap_f32_split_cuda" | "lm_topk_softcap_f32_split_cuda" => {
+                        (6, &[3, 4, 5])
+                    }
+                    "loop_cd_logits_stats_split_f32_cuda" => (8, &[3, 4, 5, 6, 7]),
+                    "loop_cd_logits_apply_f32_cuda" => (12, &[5, 6, 7, 8, 9, 10, 11]),
                     "dspark_add_bias_softcap_argmax_bf16_split_cuda" => (7, &[4, 5, 6]),
                     "dspark_markov_head_argmax_split_cuda" => (10, &[5, 6, 7, 8, 9]),
                     "lm_argmax_softcap_f32_merge_cuda" | "lm_argmax_softcap_bf16_merge_cuda" => {
                         (7, &[4, 5, 6])
                     }
                     "message_gate_up_apply_tc_cuda" => (8, &[5, 6, 7]),
+                    "bf16_gemm_skinny_f32_cuda" => (6, &[3, 4, 5]),
                     "bf16_gemm_kernel"
                     | "router_gemm_bf16_cuda"
                     | "bf16_gemm_tc_reg_bf16_cuda"

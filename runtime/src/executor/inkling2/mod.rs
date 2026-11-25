@@ -48,14 +48,14 @@ use kernels::{
     FUSED_ROUTER_M8_M64, FUSED_ROUTER_M8_M64_FAST, FUSED_ROUTER_M16, FUSED_ROUTER_M16_M64,
     FUSED_ROUTER_M16_M64_FAST, FUSED_ROUTER_M64_MAX_TOKENS, FUSED_ROUTER_MAX_TOKENS,
     GLOBAL_BM20_FAST, GLOBAL_BM20_WEIGHTED, GLOBAL_BM80, Inkling2Kernels, KV_SCONV_ADVANCE_STRIDED,
-    KV_SCONV_STRIDED_PAR, MGATE_RMSNORM_VEC4, MOE_REDUCE_VEC8, MOE_SCONV_ADVANCE,
-    MOE_SCONV_ADVANCE_VEC8, MOE_SCONV_PAR8, MOE_SCONV_TILE_TOKENS, MOE_SCONV_TILED, MOE_SCONV_VEC8,
-    MOE_SCONV_W16, PACKED_QKV_PREP, REPACK_MXFP8_SHARED_BYTES, REPACK_NVFP4_SHARED_BYTES,
-    ROUTER_GEMM, SCONV_EPILOGUE_PAR_VEC4, SKINNY_BATCHED_K64, SKINNY_BATCHED_SMALLN, SKINNY_BF16,
-    SKINNY_F32, SKINNY_TC_REG_BF16, SKINNY_TC_REG_F32, SKINNY_TC_REG_TILE_N, SWA_BM5_SPLIT,
-    SWA_BM20_SPLIT, SWA_BM20_SPLIT_FAST, SWA_BM20_TC, SWA_BM20_TC_SPLIT, SWA_SPLIT,
-    fast_moe_align_kernel, global_bm20_multiwave_splits, moe_align_kernel,
-    swa_bm20_multiwave_splits,
+    KV_SCONV_STRIDED_PAR, LOOP_CD_APPLY, LOOP_CD_STATS, MGATE_RMSNORM_VEC4, MOE_REDUCE_VEC8,
+    MOE_SCONV_ADVANCE, MOE_SCONV_ADVANCE_VEC8, MOE_SCONV_PAR8, MOE_SCONV_TILE_TOKENS,
+    MOE_SCONV_TILED, MOE_SCONV_VEC8, MOE_SCONV_W16, PACKED_QKV_PREP, REPACK_MXFP8_SHARED_BYTES,
+    REPACK_NVFP4_SHARED_BYTES, ROUTER_GEMM, SCONV_EPILOGUE_PAR_VEC4, SKINNY_BATCHED_K64,
+    SKINNY_BATCHED_SMALLN, SKINNY_BF16, SKINNY_F32, SKINNY_TC_REG_BF16, SKINNY_TC_REG_F32,
+    SKINNY_TC_REG_TILE_N, SWA_BM5_SPLIT, SWA_BM20_SPLIT, SWA_BM20_SPLIT_FAST, SWA_BM20_TC,
+    SWA_BM20_TC_SPLIT, SWA_SPLIT, fast_moe_align_kernel, global_bm20_multiwave_splits,
+    moe_align_kernel, swa_bm20_multiwave_splits,
 };
 pub use kernels::{
     Inkling2KernelDirs, global_attn_splits, swa_attn_splits, swa_bm20_attn_splits,
@@ -76,6 +76,8 @@ pub const NUM_GLOBAL_VISITS: usize = 8;
 pub const CORE_START: usize = 6;
 pub const CORE_END: usize = 18;
 pub const CORE_LEN: usize = CORE_END - CORE_START; // 12
+const CODA_START: usize = CORE_START + NUM_PASSES * CORE_LEN;
+const LOOP_CD_CONTROL_WORDS: usize = UNPADDED_VOCAB_SIZE.div_ceil(32);
 pub const NUM_PASSES: usize = 3;
 pub const GATE_RANK: usize = 64;
 pub const ATTN_RES_BLOCK_SIZE: usize = 6;
@@ -325,6 +327,12 @@ pub struct Inkling2ExecutorOptions {
     pub startup_max_verify_rows: Option<usize>,
     /// Lower bound for adaptive verify rows per slot, including the anchor.
     pub startup_min_verify_rows: Option<usize>,
+    pub loop_cd_logits: bool,
+    pub loop_cd_omega: f32,
+    pub loop_cd_adaptive: bool,
+    pub loop_cd_non_thinking_only: bool,
+    pub loop_cd_preserve_control_tokens: bool,
+    pub loop_cd_control_token_ids: Vec<i32>,
     pub greedy_argmax_fast: bool,
     pub fast_message_gate: bool,
     pub prefill_bm5_attn: bool,
@@ -399,6 +407,12 @@ impl Default for Inkling2ExecutorOptions {
             prefill_last_row_logits: false,
             startup_max_verify_rows: None,
             startup_min_verify_rows: None,
+            loop_cd_logits: false,
+            loop_cd_omega: 0.0,
+            loop_cd_adaptive: true,
+            loop_cd_non_thinking_only: true,
+            loop_cd_preserve_control_tokens: true,
+            loop_cd_control_token_ids: Vec::new(),
             greedy_argmax_fast: false,
             fast_message_gate: false,
             prefill_bm5_attn: false,
@@ -516,6 +530,18 @@ impl Inkling2ExecutorOptions {
     }
 
     fn validate(&self) -> Result<(), ExecutorError> {
+        if !(0.0..=2.0).contains(&self.loop_cd_omega) {
+            return Err(ExecutorError::Manifest(
+                "LoopCD omega must be finite and in 0.0..=2.0".to_owned(),
+            ));
+        }
+        if !self.loop_cd_logits && self.loop_cd_omega != 0.0 {
+            return Err(ExecutorError::Manifest(
+                "LoopCD omega requires --inkling-loop-cd-logits".to_owned(),
+            ));
+        }
+        validate_loop_cd_control_ids(&self.loop_cd_control_token_ids)?;
+
         for (requested, requirement_met, message) in [
             (
                 self.skinny_bf16_m4,
@@ -922,6 +948,33 @@ impl Inkling2VramFootprint {
             0
         };
 
+        let loop_cd_bytes = if options.loop_cd_logits {
+            let residual_bytes = mul(m, 4 * HIDDEN_SIZE * size_of::<f32>())?;
+            let coda_state_bytes = mul(
+                max_slots,
+                (NUM_VISITS - CODA_START)
+                    * SCONV_STATE_LEN
+                    * (2 * KV_DIM + 2 * HIDDEN_SIZE)
+                    * size_of::<f32>(),
+            )?;
+            let stats_bytes = mul(
+                max_logit_rows(options, max_verify_len),
+                TOPK_SPLITS * 4 * size_of::<f32>(),
+            )?;
+            [
+                residual_bytes,
+                coda_state_bytes,
+                logits_bytes,
+                stats_bytes,
+                m,
+                LOOP_CD_CONTROL_WORDS * size_of::<u32>(),
+            ]
+            .into_iter()
+            .try_fold(0, add)?
+        } else {
+            0
+        };
+
         let mut scratch_bytes = CUBLAS_WORKSPACE_BYTES;
         for part in [
             marlin_c_tmp_bytes,
@@ -934,6 +987,7 @@ impl Inkling2VramFootprint {
             align_bytes,
             commit_table_bytes,
             swiglu_caps_bytes,
+            loop_cd_bytes,
             // Request/commit metadata and dummy non-null buffers.
             (4 * max_slots + 1) * 4,
             1 + 2 + 4 + 4,
@@ -1276,7 +1330,58 @@ struct StatePools<'ctx> {
     sconv_zero_src: DeviceBuffer<'ctx, f32>, // [3, 2304] zeroed once at load
 }
 
+struct CodaSconvBackup<'ctx> {
+    k_state: DeviceBuffer<'ctx, f32>,
+    v_state: DeviceBuffer<'ctx, f32>,
+    attn_state: DeviceBuffer<'ctx, f32>,
+    mlp_state: DeviceBuffer<'ctx, f32>,
+}
+
+struct LoopCdScratch<'ctx> {
+    pass0_block2_f32: DeviceBuffer<'ctx, f32>,
+    pass0_x_f32: DeviceBuffer<'ctx, f32>,
+    pass2_block2_f32: DeviceBuffer<'ctx, f32>,
+    pass2_x_f32: DeviceBuffer<'ctx, f32>,
+    coda_sconv_backup: Vec<CodaSconvBackup<'ctx>>,
+    logits_ref_f32: DeviceBuffer<'ctx, f32>,
+    part_stats_f32: DeviceBuffer<'ctx, f32>,
+    row_active_mask_dev: DeviceBuffer<'ctx, u8>,
+    row_active_mask_host: PinnedBuffer<'ctx, u8>,
+    control_mask_bits_dev: DeviceBuffer<'ctx, u32>,
+}
+
+fn validate_loop_cd_control_ids(ids: &[i32]) -> Result<(), ExecutorError> {
+    if let Some(&id) = ids
+        .iter()
+        .find(|&&id| !(0..VOCAB_SIZE as i32).contains(&id))
+    {
+        return Err(ExecutorError::Manifest(format!(
+            "LoopCD control token ID {id} is outside the vocabulary"
+        )));
+    }
+    Ok(())
+}
+
+fn upload_loop_cd_control_mask<'ctx>(
+    ctx: &'ctx Context,
+    stream: &Stream<'ctx>,
+    mask: &DeviceBuffer<'ctx, u32>,
+    ids: &[i32],
+) -> Result<(), ExecutorError> {
+    let mut host = ctx.allocate_pinned::<u32>(LOOP_CD_CONTROL_WORDS)?;
+    let words = host.as_mut_slice()?;
+    for &id in ids {
+        let id = id as usize;
+        if id < UNPADDED_VOCAB_SIZE {
+            words[id / 32] |= 1 << (id % 32);
+        }
+    }
+    stream.copy_from_host(&host, mask)?;
+    Ok(())
+}
+
 struct StepScratch<'ctx> {
+    loop_cd: Option<LoopCdScratch<'ctx>>,
     cublas_workspace: DeviceBuffer<'ctx, u8>,
     marlin_locks: DeviceBuffer<'ctx, i32>,
     marlin_c_tmp: DeviceBuffer<'ctx, f32>,
@@ -1415,6 +1520,7 @@ struct GraphBucketKey {
     last_row_only: bool,
     argmax_only: bool,
     skip_logits: bool,
+    loop_cd_active: bool,
     group_width: u8,
     num_groups: usize,
     global_group_width: u8,
@@ -1760,6 +1866,16 @@ impl<'ctx> Inkling2Executor<'ctx> {
             }
         }
         let swa_ring_stride = swa_ring_stride(options.max_step_tokens, base_swa_stride_ok);
+        if options.loop_cd_logits && swa_ring_stride < SLIDING_WINDOW + options.max_step_tokens {
+            let remedy = if base_swa_stride_ok {
+                "set max_step_tokens above 1"
+            } else {
+                "rebuild inkling_attn_cuda with padded SWA ring support"
+            };
+            return Err(ExecutorError::Manifest(format!(
+                "--inkling-loop-cd-logits requires an SWA ring stride of at least SLIDING_WINDOW + max_step_tokens; {remedy}"
+            )));
+        }
         let sms = kernels.sms();
         let footprint = Inkling2VramFootprint::estimate_for_options(
             &allocation_options,
@@ -2204,7 +2320,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         &mut self,
         requests: &[Inkling2StepRequest],
     ) -> Result<Inkling2StepOutput, ExecutorError> {
-        self.step_normal(requests, None, false)
+        self.step_with_loop_cd_mask(requests, None, false)
     }
 
     /// Runs a normal step, returning only argmax when the fast path is enabled.
@@ -2212,7 +2328,31 @@ impl<'ctx> Inkling2Executor<'ctx> {
         &mut self,
         requests: &[Inkling2StepRequest],
     ) -> Result<Inkling2StepOutput, ExecutorError> {
-        self.step_normal(requests, None, true)
+        self.step_with_loop_cd_mask(requests, None, true)
+    }
+
+    /// Applies LoopCD to selected decode rows when enabled. The mask follows flattened token order.
+    pub fn step_with_loop_cd_mask(
+        &mut self,
+        requests: &[Inkling2StepRequest],
+        row_active: Option<&[bool]>,
+        greedy_only: bool,
+    ) -> Result<Inkling2StepOutput, ExecutorError> {
+        self.step_normal(requests, None, row_active, greedy_only)
+    }
+
+    pub fn set_loop_cd_control_token_ids(&mut self, ids: &[i32]) -> Result<(), ExecutorError> {
+        validate_loop_cd_control_ids(ids)?;
+        if let Some(lc) = &self.scratch.loop_cd {
+            upload_loop_cd_control_mask(
+                self.context,
+                &self.stream,
+                &lc.control_mask_bits_dev,
+                ids,
+            )?;
+        }
+        self.options.loop_cd_control_token_ids = ids.to_vec();
+        Ok(())
     }
 
     /// Runs prefill with one output row per input token, preserving all taps for DSpark absorb.
@@ -2237,7 +2377,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 "prefill emit mask must contain one entry per request".to_owned(),
             ));
         }
-        self.step_normal(requests, Some(emit_last), greedy_only)
+        self.step_normal(requests, Some(emit_last), None, greedy_only)
     }
 
     /// Runs a speculative verification step (up to 8 tokens per request: 1 bonus/seed + up to 7
@@ -2246,7 +2386,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         &mut self,
         requests: &[Inkling2StepRequest],
     ) -> Result<Inkling2StepOutput, ExecutorError> {
-        self.step_verify_impl(requests, false)
+        self.step_verify_with_loop_cd_mask(requests, None, false)
     }
 
     /// Runs a speculative verification step with the optional argmax-only path.
@@ -2254,12 +2394,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
         &mut self,
         requests: &[Inkling2StepRequest],
     ) -> Result<Inkling2StepOutput, ExecutorError> {
-        self.step_verify_impl(requests, true)
+        self.step_verify_with_loop_cd_mask(requests, None, true)
     }
 
-    fn step_verify_impl(
+    /// Verifies a speculative block with a mask over flattened anchor and draft inputs.
+    pub fn step_verify_with_loop_cd_mask(
         &mut self,
         requests: &[Inkling2StepRequest],
+        row_active: Option<&[bool]>,
         greedy_only: bool,
     ) -> Result<Inkling2StepOutput, ExecutorError> {
         let batch = self.validate_step(requests, true)?;
@@ -2274,6 +2416,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             true,
             None,
             greedy_only && self.options.greedy_argmax_fast,
+            row_active,
         )
     }
 
@@ -2512,14 +2655,23 @@ impl<'ctx> Inkling2Executor<'ctx> {
         &mut self,
         requests: &[Inkling2StepRequest],
         emit_req_mask: Option<&[bool]>,
+        row_active: Option<&[bool]>,
         greedy_only: bool,
     ) -> Result<Inkling2StepOutput, ExecutorError> {
         let batch = self.validate_step(requests, false)?;
         let argmax_only = greedy_only && self.options.greedy_argmax_fast;
         if self.requires_legacy_swa_split(&batch) {
+            Self::validate_loop_cd_row_mask(row_active, batch.total_tokens)?;
             self.step_legacy_swa(requests, &batch, emit_req_mask, argmax_only)
         } else {
-            self.run_step_impl(requests, batch, false, emit_req_mask, argmax_only)
+            self.run_step_impl(
+                requests,
+                batch,
+                false,
+                emit_req_mask,
+                argmax_only,
+                row_active,
+            )
         }
     }
 
@@ -2603,6 +2755,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 false,
                 sub_emit_mask.as_deref(),
                 argmax_only,
+                None,
             )?;
             let mut source_row = 0;
             for (i, dest_row, count, final_chunk) in destinations {
@@ -2669,6 +2822,21 @@ impl<'ctx> Inkling2Executor<'ctx> {
         }
     }
 
+    fn validate_loop_cd_row_mask(
+        row_active: Option<&[bool]>,
+        total_tokens: usize,
+    ) -> Result<(), ExecutorError> {
+        if let Some(mask) = row_active
+            && mask.len() != total_tokens
+        {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "LoopCD row mask has {} entries for {total_tokens} input tokens",
+                mask.len()
+            )));
+        }
+        Ok(())
+    }
+
     fn run_step_impl(
         &mut self,
         requests: &[Inkling2StepRequest],
@@ -2676,12 +2844,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
         verify: bool,
         emit_req_mask: Option<&[bool]>,
         argmax_only: bool,
+        row_active: Option<&[bool]>,
     ) -> Result<Inkling2StepOutput, ExecutorError> {
         let ValidatedStep {
             sequences: validated,
             total_tokens,
             max_pos,
         } = batch;
+        Self::validate_loop_cd_row_mask(row_active, total_tokens)?;
 
         // Gather token embeddings + metadata into pinned host staging.
         let b = validated.len();
@@ -2802,6 +2972,12 @@ impl<'ctx> Inkling2Executor<'ctx> {
         };
         let prefill_last_rows = prefill_last_row.then_some(last_rows.as_slice());
         let logit_rows = prefill_last_rows.map_or(total_tokens, <[usize]>::len);
+        let loop_cd_active = self.options.loop_cd_logits
+            && self.options.loop_cd_omega > 0.0
+            && emit_req_mask.is_none()
+            && !prefill_last_row
+            && logit_rows > 0
+            && row_active.is_none_or(|mask| mask.contains(&true));
         // Equal token and batch counts can still yield different tiled launch grids.
         let moe_sconv_tiles = if self.options.fused_moe_sconv_v2
             && self.fused_projections_active
@@ -2827,6 +3003,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             last_row_only: prefill_last_row,
             argmax_only,
             skip_logits: logit_rows == 0,
+            loop_cd_active,
             group_width,
             num_groups,
             global_group_width,
@@ -2937,6 +3114,26 @@ impl<'ctx> Inkling2Executor<'ctx> {
             )?;
         }
 
+        if loop_cd_active {
+            let lc = self
+                .scratch
+                .loop_cd
+                .as_mut()
+                .expect("LoopCD scratch allocated");
+            let host = &mut lc.row_active_mask_host.as_mut_slice()?[..total_tokens];
+            if let Some(mask) = row_active {
+                for (dst, &active) in host.iter_mut().zip(mask) {
+                    *dst = u8::from(active);
+                }
+            } else {
+                host.fill(1);
+            }
+            self.stream.copy_from_host_prefix_async(
+                &lc.row_active_mask_host,
+                &lc.row_active_mask_dev,
+                total_tokens,
+            )?;
+        }
         if let Some(exec) = use_graph.then(|| self.graphs.get(&bucket_key)).flatten() {
             if evict_graphs {
                 self.graph_order.retain(|key| *key != bucket_key);
@@ -3120,10 +3317,6 @@ impl<'ctx> Inkling2Executor<'ctx> {
         let mh = m * HIDDEN_SIZE;
         let mh_i32 = mh as i32;
         let sconv_shape = self.sconv_shape(m, b, record_window);
-        let fused_mlp_par8 = self.options.moe_sconv_par8
-            && self.fused_projections_active
-            && sconv_shape.parallel
-            && !capturing_graph;
         let attn_residual_kernel = if self.options.attnres_smallm && m <= FULL_GRAPH_MAX_M {
             ATTN_RESIDUAL_SMALLM
         } else if self.options.attnres_vec4 && m > FULL_GRAPH_MAX_M {
@@ -3186,99 +3379,20 @@ impl<'ctx> Inkling2Executor<'ctx> {
             ],
         )?;
 
-        let mut num_blocks: usize = 0;
-        let mut pre_loop_blocks_len: Option<usize> = None;
-        let mut prev_blocks_count: Option<usize> = None;
-
-        for (visit_idx, &layer_idx) in LAYER_SCHEDULE.iter().enumerate() {
+        let enqueue_visit = |visit_idx: usize,
+                             mut num_blocks: usize,
+                             has_messages: bool,
+                             sconv_shape: SconvShape|
+         -> Result<usize, ExecutorError> {
+            let layer_idx = LAYER_SCHEDULE[visit_idx];
             let layer = &self.weights.layers[layer_idx];
             let is_global = is_global_layer(layer_idx);
             let is_block_boundary = layer_idx.is_multiple_of(ATTN_RES_BLOCK_SIZE);
-
-            // Handle `pre_loop` snapshot (pass 0, layer 6) & reset (passes 1..2, layer 6).
-            if layer_idx == CORE_START {
-                if let Some(pl_len) = pre_loop_blocks_len {
-                    // `previous = (blocks[pl_len + 1 .. num_blocks], x)`
-                    let prev_count = num_blocks - (pl_len + 1);
-                    debug_assert_eq!(prev_count, 1);
-                    self.stream.copy_device_range(
-                        &self.scratch.blocks_f32,
-                        (pl_len + 1) * mh,
-                        &self.scratch.prev_blocks_f32,
-                        0,
-                        prev_count * mh,
-                    )?;
-                    self.stream.copy_device_range(
-                        &self.scratch.x_f32,
-                        0,
-                        &self.scratch.prev_partial_f32,
-                        0,
-                        mh,
-                    )?;
-                    prev_blocks_count = Some(prev_count);
-                    // Reset `(x, blocks)` to `(pre_loop_x, pre_loop_blocks)` (`blocks[0..pl_len]`
-                    // is untouched at the start of `blocks_f32`).
-                    self.stream.copy_device_range(
-                        &self.scratch.pre_loop_x_f32,
-                        0,
-                        &self.scratch.x_f32,
-                        0,
-                        mh,
-                    )?;
-                    num_blocks = pl_len;
-                } else {
-                    self.stream.copy_device_range(
-                        &self.scratch.x_f32,
-                        0,
-                        &self.scratch.pre_loop_x_f32,
-                        0,
-                        mh,
-                    )?;
-                    pre_loop_blocks_len = Some(num_blocks);
-                }
-            }
-
-            // Cross-pass MessageAttentionResidual on passes 1 & 2 for core layers (`6..18`).
-            let has_messages = prev_blocks_count.is_some() && is_core_layer(layer_idx);
-            if let Some(prev_count) = prev_blocks_count
-                && is_core_layer(layer_idx)
-            {
-                let rel_l = layer_idx - CORE_START;
-                self.stream.launch(
-                    self.kernels.function(attn_residual_kernel),
-                    self.kernels.config(attn_residual_kernel, [m_u32, 1, 1], 0),
-                    &[
-                        self.scratch.prev_blocks_f32.as_arg(),
-                        self.scratch.prev_partial_f32.as_arg(),
-                        self.weights
-                            .message_queries
-                            .as_arg_at(rel_l * 4 * HIDDEN_SIZE)?,
-                        self.scratch.msg_out_f32.as_arg(),
-                        m_i32.into(),
-                        h_i32.into(),
-                        (prev_count as i32).into(),
-                        4_i32.into(),
-                        1_i32.into(),
-                    ],
-                )?;
-            }
-
-            // Capture DSpark taps entering visits 5, 23, 41 (none of these is layer 6, so
-            // `x_bf16` holds the exact BF16-rounded hidden entering the visit).
-            if let Some(taps_buf) = &self.scratch.dspark_taps_bf16
-                && let Some(tap_slot) = DSPARK_TAP_VISITS[..3].iter().position(|&v| v == visit_idx)
-            {
-                self.stream.copy_device_strided(
-                    &self.scratch.x_bf16,
-                    0,
-                    HIDDEN_SIZE,
-                    taps_buf,
-                    tap_slot * HIDDEN_SIZE,
-                    4 * HIDDEN_SIZE,
-                    HIDDEN_SIZE,
-                    m,
-                )?;
-            }
+            let record_window = sconv_shape.record_window;
+            let fused_mlp_par8 = self.options.moe_sconv_par8
+                && self.fused_projections_active
+                && sconv_shape.parallel
+                && !capturing_graph;
 
             // 1. Attention input AttentionResidual (layers 1..23; layer 0 uses `x_f32` directly).
             let attn_num_q = if is_global { 3_i32 } else { 1_i32 };
@@ -4475,6 +4589,176 @@ impl<'ctx> Inkling2Executor<'ctx> {
                     ],
                 )?;
             }
+            Ok(num_blocks)
+        };
+
+        let lc = bucket.loop_cd_active.then(|| {
+            self.scratch
+                .loop_cd
+                .as_ref()
+                .expect("LoopCD scratch allocated")
+        });
+        let mut num_blocks: usize = 0;
+        let mut pre_loop_blocks_len: Option<usize> = None;
+        let mut prev_blocks_count: Option<usize> = None;
+
+        for (visit_idx, &layer_idx) in LAYER_SCHEDULE.iter().enumerate() {
+            // Handle `pre_loop` snapshot (pass 0, layer 6) & reset (passes 1..2, layer 6).
+            if layer_idx == CORE_START {
+                if let Some(pl_len) = pre_loop_blocks_len {
+                    if let Some(lc) = lc.filter(|_| prev_blocks_count.is_none()) {
+                        debug_assert_eq!(num_blocks, 3);
+                        self.stream.copy_device_range(
+                            &self.scratch.blocks_f32,
+                            2 * mh,
+                            &lc.pass0_block2_f32,
+                            0,
+                            mh,
+                        )?;
+                        self.stream.copy_device_range(
+                            &self.scratch.x_f32,
+                            0,
+                            &lc.pass0_x_f32,
+                            0,
+                            mh,
+                        )?;
+                    }
+                    // `previous = (blocks[pl_len + 1 .. num_blocks], x)`
+                    let prev_count = num_blocks - (pl_len + 1);
+                    debug_assert_eq!(prev_count, 1);
+                    self.stream.copy_device_range(
+                        &self.scratch.blocks_f32,
+                        (pl_len + 1) * mh,
+                        &self.scratch.prev_blocks_f32,
+                        0,
+                        prev_count * mh,
+                    )?;
+                    self.stream.copy_device_range(
+                        &self.scratch.x_f32,
+                        0,
+                        &self.scratch.prev_partial_f32,
+                        0,
+                        mh,
+                    )?;
+                    prev_blocks_count = Some(prev_count);
+                    // Reset `(x, blocks)` to `(pre_loop_x, pre_loop_blocks)` (`blocks[0..pl_len]`
+                    // is untouched at the start of `blocks_f32`).
+                    self.stream.copy_device_range(
+                        &self.scratch.pre_loop_x_f32,
+                        0,
+                        &self.scratch.x_f32,
+                        0,
+                        mh,
+                    )?;
+                    num_blocks = pl_len;
+                } else {
+                    self.stream.copy_device_range(
+                        &self.scratch.x_f32,
+                        0,
+                        &self.scratch.pre_loop_x_f32,
+                        0,
+                        mh,
+                    )?;
+                    pre_loop_blocks_len = Some(num_blocks);
+                }
+            }
+
+            // Cross-pass MessageAttentionResidual on passes 1 & 2 for core layers (`6..18`).
+            let has_messages = prev_blocks_count.is_some() && is_core_layer(layer_idx);
+            if let Some(prev_count) = prev_blocks_count
+                && is_core_layer(layer_idx)
+            {
+                let rel_l = layer_idx - CORE_START;
+                self.stream.launch(
+                    self.kernels.function(attn_residual_kernel),
+                    self.kernels.config(attn_residual_kernel, [m_u32, 1, 1], 0),
+                    &[
+                        self.scratch.prev_blocks_f32.as_arg(),
+                        self.scratch.prev_partial_f32.as_arg(),
+                        self.weights
+                            .message_queries
+                            .as_arg_at(rel_l * 4 * HIDDEN_SIZE)?,
+                        self.scratch.msg_out_f32.as_arg(),
+                        m_i32.into(),
+                        h_i32.into(),
+                        (prev_count as i32).into(),
+                        4_i32.into(),
+                        1_i32.into(),
+                    ],
+                )?;
+            }
+
+            // Capture DSpark taps entering visits 5, 23, 41 (none of these is layer 6, so
+            // `x_bf16` holds the exact BF16-rounded hidden entering the visit).
+            if let Some(taps_buf) = &self.scratch.dspark_taps_bf16
+                && let Some(tap_slot) = DSPARK_TAP_VISITS[..3].iter().position(|&v| v == visit_idx)
+            {
+                self.stream.copy_device_strided(
+                    &self.scratch.x_bf16,
+                    0,
+                    HIDDEN_SIZE,
+                    taps_buf,
+                    tap_slot * HIDDEN_SIZE,
+                    4 * HIDDEN_SIZE,
+                    HIDDEN_SIZE,
+                    m,
+                )?;
+            }
+
+            if let Some(lc) = lc.filter(|_| visit_idx == CODA_START) {
+                debug_assert_eq!(num_blocks, 3);
+                debug_assert!(!bucket.last_row_only && prefill_last_rows.is_none());
+                self.stream.copy_device_range(
+                    &self.scratch.blocks_f32,
+                    2 * mh,
+                    &lc.pass2_block2_f32,
+                    0,
+                    mh,
+                )?;
+                self.stream
+                    .copy_device_range(&self.scratch.x_f32, 0, &lc.pass2_x_f32, 0, mh)?;
+                self.copy_coda_sconv(lc, false)?;
+                self.stream.copy_device_range(
+                    &lc.pass0_block2_f32,
+                    0,
+                    &self.scratch.blocks_f32,
+                    2 * mh,
+                    mh,
+                )?;
+                self.stream
+                    .copy_device_range(&lc.pass0_x_f32, 0, &self.scratch.x_f32, 0, mh)?;
+
+                // Keep the real coda's kernels and positions. The padded SWA ring keeps its
+                // live history disjoint from the new rows, which the real coda overwrites.
+                let reference_shape = SconvShape {
+                    record_window: false,
+                    ..sconv_shape
+                };
+                let mut reference_blocks = num_blocks;
+                for coda_visit in CODA_START..NUM_VISITS {
+                    reference_blocks =
+                        enqueue_visit(coda_visit, reference_blocks, false, reference_shape)?;
+                }
+                self.enqueue_final_norm(m, reference_blocks, attn_residual_kernel)?;
+                self.gemm_bf16_to_f32(
+                    &self.scratch.final_normed_bf16,
+                    &self.weights.unembed,
+                    &lc.logits_ref_f32,
+                    [m, VOCAB_SIZE, HIDDEN_SIZE],
+                )?;
+
+                self.copy_coda_sconv(lc, true)?;
+                self.stream.copy_device_range(
+                    &lc.pass2_block2_f32,
+                    0,
+                    &self.scratch.blocks_f32,
+                    2 * mh,
+                    mh,
+                )?;
+                self.stream
+                    .copy_device_range(&lc.pass2_x_f32, 0, &self.scratch.x_f32, 0, mh)?;
+            }
+            num_blocks = enqueue_visit(visit_idx, num_blocks, has_messages, sconv_shape)?;
         }
 
         // 10. Final AttentionResidual(output_query) + RMSNorm(norm.weight) + DSpark tap 48.
@@ -4482,6 +4766,142 @@ impl<'ctx> Inkling2Executor<'ctx> {
         if bucket.skip_logits && self.scratch.dspark_taps_bf16.is_none() {
             return Ok(());
         }
+        self.enqueue_final_norm(m, num_blocks, attn_residual_kernel)?;
+        if let Some(taps_buf) = &self.scratch.dspark_taps_bf16 {
+            self.stream.copy_device_strided(
+                &self.scratch.final_normed_bf16,
+                0,
+                HIDDEN_SIZE,
+                taps_buf,
+                3 * HIDDEN_SIZE,
+                4 * HIDDEN_SIZE,
+                HIDDEN_SIZE,
+                m,
+            )?;
+        }
+
+        if bucket.skip_logits {
+            return Ok(());
+        }
+
+        // 11. Gather emitting prefill rows into the now-unused projection scratch before the
+        // vocabulary GEMM and softcapped selection.
+        let (unembed_in, unembed_m_u32) = if let Some(last_rows) = prefill_last_rows {
+            for (req_i, &last_row) in last_rows.iter().enumerate() {
+                self.stream.copy_device_range(
+                    &self.scratch.final_normed_bf16,
+                    last_row * HIDDEN_SIZE,
+                    &self.scratch.o_proj_bf16,
+                    req_i * HIDDEN_SIZE,
+                    HIDDEN_SIZE,
+                )?;
+            }
+            (&self.scratch.o_proj_bf16, last_rows.len() as u32)
+        } else {
+            (&self.scratch.final_normed_bf16, m_u32)
+        };
+        self.gemm_bf16_to_f32(
+            unembed_in,
+            &self.weights.unembed,
+            &self.scratch.logits_f32,
+            [unembed_m_u32 as usize, VOCAB_SIZE, HIDDEN_SIZE],
+        )?;
+        let topk_cap = if let Some(lc) = lc {
+            self.enqueue_loop_cd_logits(lc, unembed_m_u32)?;
+            0.0
+        } else {
+            FINAL_LOGIT_SOFTCAP
+        };
+        let split = if bucket.argmax_only {
+            "lm_argmax_softcap_f32_split_cuda"
+        } else {
+            "lm_topk_softcap_f32_split_cuda"
+        };
+        self.stream.launch(
+            self.kernels.function(split),
+            self.kernels
+                .config(split, [TOPK_SPLITS as u32, unembed_m_u32, 1], 0),
+            &[
+                self.scratch.logits_f32.as_arg(),
+                self.scratch.topk_part_keys.as_arg(),
+                self.scratch.topk_part_nan.as_arg(),
+                (VOCAB_SIZE as i32).into(),
+                (UNPADDED_VOCAB_SIZE as i32).into(),
+                topk_cap.into(),
+            ],
+        )?;
+        if bucket.argmax_only {
+            let merge = "lm_argmax_softcap_f32_merge_cuda";
+            self.stream.launch(
+                self.kernels.function(merge),
+                self.kernels.config(merge, [unembed_m_u32, 1, 1], 0),
+                &[
+                    self.scratch.topk_part_keys.as_arg(),
+                    self.scratch.topk_part_nan.as_arg(),
+                    self.scratch.argmax_out.as_arg(),
+                    self.scratch.dummy_i32.as_arg(),
+                    (TOPK_SPLITS as i32).into(),
+                    (UNPADDED_VOCAB_SIZE as i32).into(),
+                    0_i32.into(),
+                ],
+            )?;
+            return Ok(());
+        }
+        self.stream.launch(
+            self.kernels.function("lm_topk_softcap_f32_merge_cuda"),
+            self.kernels
+                .config("lm_topk_softcap_f32_merge_cuda", [unembed_m_u32, 1, 1], 0),
+            &[
+                self.scratch.topk_part_keys.as_arg(),
+                self.scratch.topk_part_nan.as_arg(),
+                self.scratch.topk_out_logits.as_arg(),
+                self.scratch.topk_out_ids.as_arg(),
+                self.scratch.argmax_out.as_arg(),
+                self.scratch.dummy_i32.as_arg(),
+                (TOPK_SPLITS as i32).into(),
+                (UNPADDED_VOCAB_SIZE as i32).into(),
+                0_i32.into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn copy_coda_sconv(
+        &self,
+        lc: &LoopCdScratch<'ctx>,
+        restore: bool,
+    ) -> Result<(), ExecutorError> {
+        for (pools, backup) in self.pools.sconv[CODA_START..]
+            .iter()
+            .zip(&lc.coda_sconv_backup)
+        {
+            for (state, saved) in [
+                (&pools.k_state, &backup.k_state),
+                (&pools.v_state, &backup.v_state),
+                (&pools.attn_state, &backup.attn_state),
+                (&pools.mlp_state, &backup.mlp_state),
+            ] {
+                let (src, dst) = if restore {
+                    (saved, state)
+                } else {
+                    (state, saved)
+                };
+                self.stream.copy_device_range(src, 0, dst, 0, src.len())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn enqueue_final_norm(
+        &self,
+        m: usize,
+        num_blocks: usize,
+        attn_residual_kernel: &str,
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(num_blocks, MAX_ATTN_RES_BLOCKS);
+        let m_i32 = m as i32;
+        let m_u32 = m as u32;
+        let h_i32 = HIDDEN_SIZE as i32;
         if self.options.fast_ops {
             self.enqueue_residual_norm(
                 m,
@@ -4522,94 +4942,59 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 ],
             )?;
         }
-        if let Some(taps_buf) = &self.scratch.dspark_taps_bf16 {
-            self.stream.copy_device_strided(
-                &self.scratch.final_normed_bf16,
-                0,
-                HIDDEN_SIZE,
-                taps_buf,
-                3 * HIDDEN_SIZE,
-                4 * HIDDEN_SIZE,
-                HIDDEN_SIZE,
-                m,
-            )?;
-        }
+        Ok(())
+    }
 
-        if bucket.skip_logits {
-            return Ok(());
-        }
-
-        // 11. Gather emitting prefill rows into the now-unused projection scratch before the
-        // vocabulary GEMM and softcapped selection.
-        let (unembed_in, unembed_m_u32) = if let Some(last_rows) = prefill_last_rows {
-            for (req_i, &last_row) in last_rows.iter().enumerate() {
-                self.stream.copy_device_range(
-                    &self.scratch.final_normed_bf16,
-                    last_row * HIDDEN_SIZE,
-                    &self.scratch.o_proj_bf16,
-                    req_i * HIDDEN_SIZE,
-                    HIDDEN_SIZE,
-                )?;
-            }
-            (&self.scratch.o_proj_bf16, last_rows.len() as u32)
-        } else {
-            (&self.scratch.final_normed_bf16, m_u32)
-        };
-        self.gemm_bf16_to_f32(
-            unembed_in,
-            &self.weights.unembed,
-            &self.scratch.logits_f32,
-            [unembed_m_u32 as usize, VOCAB_SIZE, HIDDEN_SIZE],
-        )?;
-        let split = if bucket.argmax_only {
-            "lm_argmax_softcap_f32_split_cuda"
-        } else {
-            "lm_topk_softcap_f32_split_cuda"
-        };
-        self.stream.launch(
-            self.kernels.function(split),
-            self.kernels
-                .config(split, [TOPK_SPLITS as u32, unembed_m_u32, 1], 0),
-            &[
-                self.scratch.logits_f32.as_arg(),
-                self.scratch.topk_part_keys.as_arg(),
-                self.scratch.topk_part_nan.as_arg(),
-                (VOCAB_SIZE as i32).into(),
-                (UNPADDED_VOCAB_SIZE as i32).into(),
-                FINAL_LOGIT_SOFTCAP.into(),
-            ],
-        )?;
-        if bucket.argmax_only {
-            let merge = "lm_argmax_softcap_f32_merge_cuda";
+    fn enqueue_loop_cd_logits(
+        &self,
+        lc: &LoopCdScratch<'ctx>,
+        m: u32,
+    ) -> Result<(), ExecutorError> {
+        let grid = [TOPK_SPLITS as u32, m, 1];
+        let splits = TOPK_SPLITS as i32;
+        let rows = m as i32;
+        let stride = VOCAB_SIZE as i32;
+        let active = UNPADDED_VOCAB_SIZE as i32;
+        let stats = if self.options.loop_cd_adaptive {
             self.stream.launch(
-                self.kernels.function(merge),
-                self.kernels.config(merge, [unembed_m_u32, 1, 1], 0),
+                self.kernels.function(LOOP_CD_STATS),
+                self.kernels.config(LOOP_CD_STATS, grid, 0),
                 &[
-                    self.scratch.topk_part_keys.as_arg(),
-                    self.scratch.topk_part_nan.as_arg(),
-                    self.scratch.argmax_out.as_arg(),
-                    self.scratch.dummy_i32.as_arg(),
-                    (TOPK_SPLITS as i32).into(),
-                    (UNPADDED_VOCAB_SIZE as i32).into(),
-                    0_i32.into(),
+                    self.scratch.logits_f32.as_arg(),
+                    lc.row_active_mask_dev.as_arg(),
+                    lc.part_stats_f32.as_arg(),
+                    splits.into(),
+                    rows.into(),
+                    stride.into(),
+                    active.into(),
+                    FINAL_LOGIT_SOFTCAP.into(),
                 ],
             )?;
-            return Ok(());
-        }
+            lc.part_stats_f32.as_arg()
+        } else {
+            0_u64.into()
+        };
+        let control_bits = if self.options.loop_cd_preserve_control_tokens {
+            lc.control_mask_bits_dev.as_arg()
+        } else {
+            0_u64.into()
+        };
         self.stream.launch(
-            self.kernels.function("lm_topk_softcap_f32_merge_cuda"),
-            self.kernels
-                .config("lm_topk_softcap_f32_merge_cuda", [unembed_m_u32, 1, 1], 0),
+            self.kernels.function(LOOP_CD_APPLY),
+            self.kernels.config(LOOP_CD_APPLY, grid, 0),
             &[
-                self.scratch.topk_part_keys.as_arg(),
-                self.scratch.topk_part_nan.as_arg(),
-                self.scratch.topk_out_logits.as_arg(),
-                self.scratch.topk_out_ids.as_arg(),
-                self.scratch.argmax_out.as_arg(),
-                self.scratch.dummy_i32.as_arg(),
-                (TOPK_SPLITS as i32).into(),
-                (UNPADDED_VOCAB_SIZE as i32).into(),
-                0_i32.into(),
+                self.scratch.logits_f32.as_arg(),
+                lc.logits_ref_f32.as_arg(),
+                control_bits,
+                lc.row_active_mask_dev.as_arg(),
+                stats,
+                self.options.loop_cd_omega.into(),
+                i32::from(self.options.loop_cd_adaptive).into(),
+                FINAL_LOGIT_SOFTCAP.into(),
+                splits.into(),
+                rows.into(),
+                stride.into(),
+                active.into(),
             ],
         )?;
         Ok(())
@@ -7376,7 +7761,44 @@ fn allocate_scratch<'ctx>(
         None
     };
 
+    let loop_cd = if options.loop_cd_logits {
+        let coda_sconv_backup = (CODA_START..NUM_VISITS)
+            .map(|_| {
+                let slots = options.max_slots * SCONV_STATE_LEN;
+                Ok::<_, CudaError>(CodaSconvBackup {
+                    k_state: ctx.allocate(slots * KV_DIM)?,
+                    v_state: ctx.allocate(slots * KV_DIM)?,
+                    attn_state: ctx.allocate(slots * HIDDEN_SIZE)?,
+                    mlp_state: ctx.allocate(slots * HIDDEN_SIZE)?,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let control_mask_bits_dev = ctx.allocate(LOOP_CD_CONTROL_WORDS)?;
+        upload_loop_cd_control_mask(
+            ctx,
+            stream,
+            &control_mask_bits_dev,
+            &options.loop_cd_control_token_ids,
+        )?;
+        Some(LoopCdScratch {
+            pass0_block2_f32: ctx.allocate(m * HIDDEN_SIZE)?,
+            pass0_x_f32: ctx.allocate(m * HIDDEN_SIZE)?,
+            pass2_block2_f32: ctx.allocate(m * HIDDEN_SIZE)?,
+            pass2_x_f32: ctx.allocate(m * HIDDEN_SIZE)?,
+            coda_sconv_backup,
+            logits_ref_f32: ctx.allocate(logits_f32_elements(options, max_verify_len))?,
+            part_stats_f32: ctx
+                .allocate(max_logit_rows(options, max_verify_len) * TOPK_SPLITS * 4)?,
+            row_active_mask_dev: ctx.allocate(m)?,
+            row_active_mask_host: ctx.allocate_pinned(m)?,
+            control_mask_bits_dev,
+        })
+    } else {
+        None
+    };
+
     Ok(StepScratch {
+        loop_cd,
         cublas_workspace: ctx.allocate(CUBLAS_WORKSPACE_BYTES)?,
         marlin_locks,
         marlin_c_tmp: ctx.allocate(marlin_c_tmp_elements(sms, m, max_align_block))?,
