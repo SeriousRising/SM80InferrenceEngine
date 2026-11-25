@@ -677,6 +677,10 @@ def serve_one(tokenizer, line, prefix_cache=None):
         if op == "decode_marked":
             ids = valid_ids(request.get("ids"), allow_empty=True)
             return {"text": decode(tokenizer, ids)}
+        if op == "special_token_ids":
+            ids = {int(i) for i in tokenizer.all_special_ids}
+            ids.update(int(i) for i, token in tokenizer.added_tokens_decoder.items() if token.special)
+            return {"ids": sorted(ids)}
         if op == "token_ids":  # asked once at start by sm80-serve --tool-call-header-newline / --thinking-budget / Inkling-2 stop tokens
             added, plain = request.get("added"), request.get("plain")
             if not isinstance(added, str) or not isinstance(plain, list) or not all(isinstance(t, str) for t in plain):

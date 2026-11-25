@@ -1466,23 +1466,22 @@ impl EngineConfig {
     ) -> Result<(Option<super::inkling2::Inkling2TokenIds>, Vec<i32>), String> {
         use super::inkling2::{Inkling2TokenIds, control_token_ids};
 
+        let control_ids =
+            if self.inkling_loop_cd_logits && self.inkling_loop_cd_preserve_control_tokens {
+                control_token_ids(tokenizer).map_err(|error| {
+                    format!("LoopCD control-token preservation requires tokenizer IDs: {error}")
+                })?
+            } else {
+                Vec::new()
+            };
         let ids = if self.inkling_loop_cd_logits && self.inkling_loop_cd_non_thinking_only {
-            Some(Inkling2TokenIds::resolve(tokenizer).ok_or(
-                "LoopCD non-thinking-only mode requires Inkling-2 thinking markers from the tokenizer",
-            )?)
+            Some(
+                Inkling2TokenIds::resolve_strict(tokenizer).map_err(|error| {
+                    format!("LoopCD non-thinking-only mode requires tokenizer IDs: {error}")
+                })?,
+            )
         } else {
             None
-        };
-        let control_ids = if self.inkling_loop_cd_logits
-            && self.inkling_loop_cd_preserve_control_tokens
-        {
-            let ids = control_token_ids(tokenizer);
-            if ids.is_empty() {
-                return Err("LoopCD control-token preservation requires Inkling-2 control token IDs from the tokenizer".to_owned());
-            }
-            ids
-        } else {
-            Vec::new()
         };
         Ok((ids, control_ids))
     }

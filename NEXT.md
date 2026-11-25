@@ -1,5 +1,11 @@
 # Next steps
 
+## LoopCD logits
+
+| Unit | Scope | State | Subagent model, effort and review rounds |
+|---|---|---|---|
+| LC3 | Require Inkling-2 markers at startup, protect all tokenizer special IDs, and allow ID-only generation with referenced weights. | Round 1 findings fixed. Round 2 review pending. | Codex GPT-6.2 Sol high for the Round 1 fixes. One review round received. |
+
 ## November 25 Inkling-2-Mini Wave-18 (`IK72`–`IK74`) Screened on `A100-SXM4-40GB` (`main` Held at Wave-15 `d03edf8`; Kernel Plateau Reached Across Waves 16–18)
 
 Experiment workspace: `.local/hillclimb-inkling2/` (`results/wave18-a100/qualify/`). Wave-18 (`IK72` `477f0ca1` `APPROVE` R2 + `IK73` `5fba0ac9` `APPROVE` R2) compiled `173/173` SM80 entries (`0 B` spills/stack), passed all local checks (`984` Rust + `173`-entry compiled-pack ELF64 preflight + `36/36` NVCC attention tests), and passed live SM80 `--execute` parity (`test_inkling_attn_cuda.py`) on Colab `NVIDIA A100-SXM4-40GB` (`inkling-w8` auto-stopped cleanly at `Active assignments: 0`, `0.00/hr`, `3,217.18` CUs; VM131 `:18420` untouched). In the 20-run 3-lever flanking screen, `w18_global_bm5_fast` (`-0.54%` `k3_short`) and `w18_batched_m8` (`-1.65%` vs `k7_math` mean) were pruned, `w18_swa_bm5_fast` won `+0.50%` on `k3_short` (`-71 µs`) but hit a `~750 µs` (`4.5%`) non-deterministic `M=8` startup `--inkling-autotune-cublaslt` jitter draw (`17.599` vs `16.834 ms` on identical `w15_frozen` controls!), and Wave 18 auto-aborted cleanly (`main` held at Wave-15 `d03edf8`).

@@ -20,6 +20,7 @@ use sm80_runtime::serve::inkling2_engine::{inkling2_margin_from_topk, load_inkli
 
 struct Arguments {
     record_margins: bool,
+    decode_text: bool,
     prompt: Option<String>,
     prompt_ids: Option<Vec<i64>>,
     max_tokens: usize,
@@ -54,6 +55,7 @@ fn arguments() -> Result<Option<Arguments>, String> {
 
 fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<Arguments>, String> {
     let mut record_margins = false;
+    let mut decode_text = false;
     let mut prompt = None;
     let mut prompt_ids = None;
     let mut max_tokens = 64;
@@ -67,6 +69,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                     "usage: sm80-generate --output FILE (--prompt TEXT | --prompt-ids IDS) [OPTIONS]\n\
                      --prompt TEXT                apply chat template with enable_thinking=false\n\
                      --prompt-ids IDS             pre-templated comma/space-separated ids, or @FILE holding them\n\
+                     --decode-text                decode text for Inkling-2 --prompt-ids output\n\
                      --max-tokens N               maximum greedy output tokens (default 64)\n\
                      --record-margins             per-token top-2 logit margins in the report (diagnostic; perturbs timing)\n\
                      Engine flags (shared with sm80-serve):\n{ENGINE_USAGE}"
@@ -74,6 +77,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                 return Ok(None);
             }
             "--record-margins" => record_margins = true,
+            "--decode-text" => decode_text = true,
             "--prompt" | "--prompt-ids" | "--max-tokens" | "--output" => {
                 let value = args
                     .next()
@@ -119,6 +123,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     }
     Ok(Some(Arguments {
         record_margins,
+        decode_text,
         prompt,
         prompt_ids,
         max_tokens,
@@ -158,10 +163,12 @@ fn tokenizer_call(arguments: &Arguments, flag: &str, value: &str) -> Result<Valu
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-fn prompt_ids(arguments: &Arguments) -> Result<Vec<i64>, Box<dyn Error>> {
+fn prompt_ids(arguments: &Arguments, decode_text: bool) -> Result<Vec<i64>, Box<dyn Error>> {
     if let Some(ids) = &arguments.prompt_ids {
         // The helper is first needed for the reply text, after the whole run: fail now instead.
-        tokenizer_call(arguments, "--decode-ids", &ids[0].to_string())?;
+        if decode_text {
+            tokenizer_call(arguments, "--decode-ids", &ids[0].to_string())?;
+        }
         return Ok(ids.clone());
     }
     let value = tokenizer_call(
@@ -417,13 +424,11 @@ fn prefill_chunk_token(
 
 fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
     let config = &arguments.engine;
+    let decode_text = arguments.prompt.is_some() || arguments.decode_text;
     let loop_cd_needs_tokenizer = config.inkling_loop_cd_logits
         && (config.inkling_loop_cd_non_thinking_only
             || config.inkling_loop_cd_preserve_control_tokens);
-    let without_tokenizer = config.inkling_loop_cd_logits
-        && config.options.host_dir.is_none()
-        && config.tokenizer_command.is_none();
-    if without_tokenizer && loop_cd_needs_tokenizer {
+    if loop_cd_needs_tokenizer && config.options.host_dir.is_none() {
         return Err("LoopCD requires a tokenizer in non-thinking-only or preserve-control-tokens mode. Pass --tokenizer-command with --checkpoint-dir, or use --inkling-loop-cd-all-blocks --inkling-loop-cd-no-preserve-control-tokens with --prompt-ids".into());
     }
     let (inkling2_ids, control_ids) = if loop_cd_needs_tokenizer {
@@ -432,15 +437,8 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
     } else {
         (None, Vec::new())
     };
-    let prompt_ids = if without_tokenizer {
-        arguments
-            .prompt_ids
-            .clone()
-            .ok_or("--prompt needs a tokenizer; use --prompt-ids")?
-    } else {
-        prompt_ids(arguments)?
-    };
-    let eos = if without_tokenizer {
+    let prompt_ids = prompt_ids(arguments, decode_text)?;
+    let eos = if config.options.host_dir.is_none() {
         config.eos_id.into_iter().collect()
     } else {
         eos_ids(config)?
@@ -766,15 +764,15 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
         .map(|id| id.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    let text = if without_tokenizer {
-        None
-    } else {
+    let text = if decode_text {
         Some(
             tokenizer_call(arguments, "--decode-ids", &text_ids)?["text"]
                 .as_str()
                 .ok_or("tokenizer helper returned no text")?
                 .to_owned(),
         )
+    } else {
+        None
     };
     println!("generated ids: {text_ids}");
     if let Some(text) = &text {
@@ -871,7 +869,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     if arguments.engine.is_inkling2() {
         return run_inkling2(&arguments);
     }
-    let prompt_ids = prompt_ids(&arguments)?;
+    let prompt_ids = prompt_ids(&arguments, true)?;
     let eos = eos_ids(&arguments.engine)?;
     // MTP verify/draft steps also touch up to `mtp` speculative positions
     // past the last emitted token, so reserve them in the context too.
@@ -1508,6 +1506,46 @@ mod tests {
             error.contains(
                 "--inkling-loop-cd-all-blocks --inkling-loop-cd-no-preserve-control-tokens"
             )
+        );
+    }
+
+    #[test]
+    fn loop_cd_id_only_startup_skips_tokenizer_with_checkpoint_dir() {
+        let flags = [
+            "--package",
+            "inkling2.qep",
+            "--kernels",
+            "kernels",
+            "--prompt-ids",
+            "1,2",
+            "--output",
+            "out.json",
+            "--checkpoint-dir",
+            "/nonexistent",
+            "--tokenizer-command",
+            "/nonexistent/tokenizer",
+            "--eos-id",
+            "200006",
+            "--max-tokens",
+            "1000000",
+            "--inkling-loop-cd-logits",
+            "--inkling-loop-cd-all-blocks",
+            "--inkling-loop-cd-no-preserve-control-tokens",
+        ];
+        let run = |extra: Option<&str>| {
+            let args = arguments_from(flags.into_iter().chain(extra).map(str::to_owned))
+                .unwrap()
+                .unwrap();
+            super::run_inkling2(&args).unwrap_err()
+        };
+        let error = run(None).to_string();
+        assert!(error.contains("prompt (2) plus max tokens"), "{error}");
+        let error = run(Some("--decode-text"));
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotFound)
         );
     }
 

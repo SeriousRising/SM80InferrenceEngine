@@ -407,6 +407,20 @@ class TokenizeTests(unittest.TestCase):
                     {"op": "token_ids", "added": "<tool_call>", "plain": [1]}):
             self.assertIn("error", tokenize.serve_one(MarkerTokenizer(), json.dumps(bad)), bad)
 
+    def test_serve_special_token_ids_unions_named_and_added_specials(self):
+        tokenizer = types.SimpleNamespace(
+            all_special_ids=[200057, 200002, 200002],
+            added_tokens_decoder={
+                199998: types.SimpleNamespace(special=True),
+                200002: types.SimpleNamespace(special=True),
+                200050: types.SimpleNamespace(special=False),
+            },
+        )
+        self.assertEqual(
+            tokenize.serve_one(tokenizer, '{"op": "special_token_ids"}'),
+            {"ids": [199998, 200002, 200057]},
+        )
+
     def test_serve_bad_requests_return_error_and_survive(self):
         tokenizer = Tokenizer()
         for line in ("not json", '{"op": "nope"}',

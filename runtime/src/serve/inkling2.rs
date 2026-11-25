@@ -19,6 +19,8 @@
 
 use serde_json::Value;
 
+use crate::executor::inkling2::VOCAB_SIZE;
+
 use super::thinking::Part;
 use super::tokenizer::{ESCAPE, MARK, Tokenizer, unmark};
 use super::tool_calls::ToolCall;
@@ -26,14 +28,48 @@ use super::tool_calls::ToolCall;
 /// Raw Inkling-2 special token spellings (for `token_ids` lookups).
 pub const RAW_MESSAGE_MODEL: &str = "<|message_model|>";
 pub const RAW_MESSAGE_USER: &str = "<|message_user|>";
+pub const RAW_MESSAGE_SYSTEM: &str = "<|message_system|>";
+pub const RAW_MESSAGE_TOOL: &str = "<|message_tool|>";
 pub const RAW_END_OF_TEXT: &str = "<|endoftext|>";
+pub const RAW_BEGIN_OF_TEXT: &str = "<|begin_of_text|>";
 pub const RAW_CONTENT_THINKING: &str = "<|content_thinking|>";
 pub const RAW_CONTENT_TEXT: &str = "<|content_text|>";
+pub const RAW_CONTENT_IMAGE: &str = "<|content_image|>";
+pub const RAW_CONTENT_XML: &str = "<|content_xml|>";
 pub const RAW_CONTENT_INVOKE_TOOL_JSON: &str = "<|content_invoke_tool_json|>";
 pub const RAW_CONTENT_INVOKE_TOOL_TEXT: &str = "<|content_invoke_tool_text|>";
 pub const RAW_CONTENT_TOOL_ERROR: &str = "<|content_tool_error|>";
 pub const RAW_END_MESSAGE: &str = "<|end_message|>";
 pub const RAW_CONTENT_MODEL_END_SAMPLING: &str = "<|content_model_end_sampling|>";
+
+const INKLING2_CONTROL_MARKERS: [&str; 15] = [
+    RAW_MESSAGE_MODEL,
+    RAW_MESSAGE_USER,
+    RAW_MESSAGE_SYSTEM,
+    RAW_MESSAGE_TOOL,
+    RAW_END_OF_TEXT,
+    RAW_BEGIN_OF_TEXT,
+    RAW_CONTENT_THINKING,
+    RAW_CONTENT_TEXT,
+    RAW_CONTENT_IMAGE,
+    RAW_CONTENT_XML,
+    RAW_CONTENT_INVOKE_TOOL_JSON,
+    RAW_CONTENT_INVOKE_TOOL_TEXT,
+    RAW_CONTENT_TOOL_ERROR,
+    RAW_END_MESSAGE,
+    RAW_CONTENT_MODEL_END_SAMPLING,
+];
+
+const REASONING_MARKERS: [&str; 8] = [
+    RAW_CONTENT_THINKING,
+    RAW_END_MESSAGE,
+    RAW_CONTENT_MODEL_END_SAMPLING,
+    RAW_MESSAGE_MODEL,
+    RAW_CONTENT_TEXT,
+    RAW_CONTENT_TOOL_ERROR,
+    RAW_CONTENT_INVOKE_TOOL_TEXT,
+    RAW_CONTENT_INVOKE_TOOL_JSON,
+];
 
 /// Marked Inkling-2 special tokens as emitted by `decode_marked`.
 pub const MESSAGE_MODEL: &str = "\u{fdd1}|message_model|>";
@@ -93,21 +129,14 @@ pub struct Inkling2TokenIds {
 
 impl Inkling2TokenIds {
     pub fn resolve(tokenizer: &mut dyn Tokenizer) -> Option<Self> {
+        let [thinking_marker, exit_markers @ ..] = REASONING_MARKERS;
         let content_thinking = tokenizer
-            .token_ids(RAW_CONTENT_THINKING, &[])
+            .token_ids(thinking_marker, &[])
             .ok()?
             .0
             .and_then(|id| i32::try_from(id).ok())?;
         let mut exit_ids = Vec::with_capacity(7);
-        for token in [
-            RAW_END_MESSAGE,
-            RAW_CONTENT_MODEL_END_SAMPLING,
-            RAW_MESSAGE_MODEL,
-            RAW_CONTENT_TEXT,
-            RAW_CONTENT_TOOL_ERROR,
-            RAW_CONTENT_INVOKE_TOOL_TEXT,
-            RAW_CONTENT_INVOKE_TOOL_JSON,
-        ] {
+        for token in exit_markers {
             if let Ok((Some(id), _)) = tokenizer.token_ids(token, &[])
                 && let Ok(id32) = i32::try_from(id)
                 && !exit_ids.contains(&id32)
@@ -118,6 +147,15 @@ impl Inkling2TokenIds {
         Some(Self {
             content_thinking,
             exit_ids,
+        })
+    }
+
+    pub fn resolve_strict(tokenizer: &mut dyn Tokenizer) -> Result<Self, String> {
+        let [content_thinking, exit_ids @ ..] =
+            resolve_required_markers(tokenizer, REASONING_MARKERS)?;
+        Ok(Self {
+            content_thinking,
+            exit_ids: exit_ids.to_vec(),
         })
     }
 
@@ -152,27 +190,51 @@ impl Inkling2TokenIds {
     }
 }
 
-/// The tokenizer protocol supports lookup by spelling. These are Inkling-2's structural markers.
-pub fn control_token_ids(tokenizer: &mut dyn Tokenizer) -> Vec<i32> {
-    let mut ids: Vec<_> = [
-        RAW_MESSAGE_MODEL,
-        RAW_MESSAGE_USER,
-        RAW_END_OF_TEXT,
-        RAW_CONTENT_THINKING,
-        RAW_CONTENT_TEXT,
-        RAW_CONTENT_INVOKE_TOOL_JSON,
-        RAW_CONTENT_INVOKE_TOOL_TEXT,
-        RAW_CONTENT_TOOL_ERROR,
-        RAW_END_MESSAGE,
-        RAW_CONTENT_MODEL_END_SAMPLING,
-    ]
-    .into_iter()
-    .filter_map(|marker| tokenizer.token_ids(marker, &[]).ok()?.0)
-    .filter_map(|id| i32::try_from(id).ok())
-    .collect();
+fn vocab_token_id(id: i64) -> Option<i32> {
+    i32::try_from(id)
+        .ok()
+        .filter(|id| (0..VOCAB_SIZE as i32).contains(id))
+}
+
+fn resolve_required_markers<const N: usize>(
+    tokenizer: &mut dyn Tokenizer,
+    markers: [&str; N],
+) -> Result<[i32; N], String> {
+    let mut ids = [0; N];
+    let mut missing = Vec::new();
+    for (marker, id) in markers.into_iter().zip(&mut ids) {
+        match tokenizer
+            .token_ids(marker, &[])
+            .ok()
+            .and_then(|(id, _)| id)
+            .and_then(vocab_token_id)
+        {
+            Some(resolved) => *id = resolved,
+            None => missing.push(marker),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "missing or invalid Inkling-2 tokenizer markers: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(ids)
+}
+
+/// Resolve the required Inkling-2 markers and protect all specials in the model vocabulary.
+pub fn control_token_ids(tokenizer: &mut dyn Tokenizer) -> Result<Vec<i32>, String> {
+    let mut ids = Vec::from(resolve_required_markers(
+        tokenizer,
+        INKLING2_CONTROL_MARKERS,
+    )?);
+    let specials = tokenizer
+        .special_token_ids()
+        .map_err(|error| format!("cannot list Inkling-2 special token IDs: {error}"))?;
+    ids.extend(specials.into_iter().filter_map(vocab_token_id));
     ids.sort_unstable();
     ids.dedup();
-    ids
+    Ok(ids)
 }
 
 /// Resolves Inkling-2 stop token ids (`<|content_model_end_sampling|>`,
@@ -459,15 +521,63 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::serve::engine::EngineConfig;
     use crate::serve::openai::PrefixDetokenizer;
+
+    #[test]
+    fn loop_cd_startup_rejects_partial_thinking_markers() {
+        use crate::serve::tokenizer::{MOCK_INKLING2_CONTENT_THINKING, MockTokenizer};
+
+        let mut config = EngineConfig::default();
+        config.inkling_loop_cd_logits = true;
+        config.inkling_loop_cd_preserve_control_tokens = false;
+        let mut tokenizer = MockTokenizer::inkling2();
+        tokenizer
+            .specials
+            .retain(|&id, _| id == MOCK_INKLING2_CONTENT_THINKING);
+        let error = config
+            .resolve_inkling_loop_cd_tokens(&mut tokenizer)
+            .unwrap_err();
+        for marker in &REASONING_MARKERS[1..] {
+            assert!(error.contains(marker), "{error}");
+        }
+        assert!(!error.contains(RAW_CONTENT_THINKING), "{error}");
+    }
+
+    #[test]
+    fn loop_cd_startup_rejects_partial_control_markers() {
+        use crate::serve::tokenizer::{
+            MOCK_INKLING2_CONTENT_XML, MOCK_INKLING2_MESSAGE_SYSTEM, MockTokenizer,
+        };
+
+        let mut config = EngineConfig::default();
+        config.inkling_loop_cd_logits = true;
+        let mut tokenizer = MockTokenizer::inkling2();
+        tokenizer.specials.remove(&MOCK_INKLING2_MESSAGE_SYSTEM);
+        tokenizer.specials.remove(&MOCK_INKLING2_CONTENT_XML);
+        tokenizer
+            .specials
+            .insert(VOCAB_SIZE as i32, RAW_CONTENT_XML.to_owned());
+        let error = config
+            .resolve_inkling_loop_cd_tokens(&mut tokenizer)
+            .unwrap_err();
+        assert!(error.contains(RAW_MESSAGE_SYSTEM), "{error}");
+        assert!(error.contains(RAW_CONTENT_XML), "{error}");
+        assert!(!error.contains(RAW_MESSAGE_MODEL), "{error}");
+    }
 
     #[test]
     fn loop_cd_resolves_all_control_markers_and_follows_block_transitions() {
         use crate::serve::tokenizer::*;
 
         let mut tokenizer = MockTokenizer::inkling2();
+        tokenizer.specials.insert(199998, "<|reserved|>".to_owned());
+        tokenizer.specials.insert(-1, "negative".to_owned());
+        tokenizer
+            .specials
+            .insert(VOCAB_SIZE as i32, "out-of-vocabulary".to_owned());
         assert_eq!(
-            control_token_ids(&mut tokenizer),
+            control_token_ids(&mut tokenizer).unwrap(),
             vec![
                 MOCK_INKLING2_MESSAGE_MODEL,
                 MOCK_INKLING2_CONTENT_THINKING,
@@ -479,10 +589,15 @@ mod tests {
                 MOCK_INKLING2_END_SAMPLING,
                 MOCK_INKLING2_EOT,
                 MOCK_INKLING2_MESSAGE_USER,
+                MOCK_INKLING2_MESSAGE_SYSTEM,
+                MOCK_INKLING2_MESSAGE_TOOL,
+                MOCK_INKLING2_CONTENT_IMAGE,
+                MOCK_INKLING2_CONTENT_XML,
+                MOCK_INKLING2_BEGIN_OF_TEXT,
+                199998,
             ]
         );
-        assert!(control_token_ids(&mut MockTokenizer::default()).is_empty());
-        let ids = Inkling2TokenIds::resolve(&mut tokenizer).unwrap();
+        let ids = Inkling2TokenIds::resolve_strict(&mut tokenizer).unwrap();
         assert!(ids.step_in_thinking(false, MOCK_INKLING2_CONTENT_THINKING));
         assert!(ids.step_in_thinking(true, 42));
         assert!(!ids.step_in_thinking(false, 42));

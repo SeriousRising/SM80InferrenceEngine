@@ -82,6 +82,11 @@ pub trait Tokenizer {
             "this tokenizer cannot look up token ids",
         ))
     }
+
+    /// IDs registered as special by the tokenizer, including added special tokens.
+    fn special_token_ids(&mut self) -> Result<Vec<i64>, TokenizerError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Stands for the `<` of a real tag token in decoded text. A Unicode
@@ -515,6 +520,16 @@ impl Tokenizer for PersistentTokenizer {
             .ok_or_else(malformed)?;
         Ok((response["added"].as_i64(), ids))
     }
+
+    fn special_token_ids(&mut self) -> Result<Vec<i64>, TokenizerError> {
+        let response = self.call(&json!({"op": "special_token_ids"}), parse_response)?;
+        response["ids"]
+            .as_array()
+            .and_then(|ids| ids.iter().map(Value::as_i64).collect())
+            .ok_or_else(|| {
+                TokenizerError::unavailable("tokenizer helper returned invalid special token IDs")
+            })
+    }
 }
 
 /// Byte-level mock: token ids 0..=255 are raw bytes, `SPECIAL_BASE + n`
@@ -563,6 +578,11 @@ pub const MOCK_INKLING2_END_MESSAGE: i32 = 276;
 pub const MOCK_INKLING2_END_SAMPLING: i32 = 277;
 pub const MOCK_INKLING2_EOT: i32 = 278;
 pub const MOCK_INKLING2_MESSAGE_USER: i32 = 279;
+pub const MOCK_INKLING2_MESSAGE_SYSTEM: i32 = 280;
+pub const MOCK_INKLING2_MESSAGE_TOOL: i32 = 281;
+pub const MOCK_INKLING2_CONTENT_IMAGE: i32 = 282;
+pub const MOCK_INKLING2_CONTENT_XML: i32 = 283;
+pub const MOCK_INKLING2_BEGIN_OF_TEXT: i32 = 284;
 
 const MOCK_INKLING2_TAGS: [(i32, &str); 8] = [
     (MOCK_INKLING2_MESSAGE_MODEL, super::inkling2::MESSAGE_MODEL),
@@ -592,21 +612,26 @@ const MOCK_INKLING2_TAGS: [(i32, &str); 8] = [
 
 impl MockTokenizer {
     pub fn inkling2() -> Self {
+        use super::inkling2;
+
+        let specials = MOCK_INKLING2_TAGS
+            .into_iter()
+            .map(|(id, marked)| (id, marked.replace(MARK, "<")))
+            .chain(
+                [
+                    (MOCK_INKLING2_EOT, inkling2::RAW_END_OF_TEXT),
+                    (MOCK_INKLING2_MESSAGE_USER, inkling2::RAW_MESSAGE_USER),
+                    (MOCK_INKLING2_MESSAGE_SYSTEM, inkling2::RAW_MESSAGE_SYSTEM),
+                    (MOCK_INKLING2_MESSAGE_TOOL, inkling2::RAW_MESSAGE_TOOL),
+                    (MOCK_INKLING2_CONTENT_IMAGE, inkling2::RAW_CONTENT_IMAGE),
+                    (MOCK_INKLING2_CONTENT_XML, inkling2::RAW_CONTENT_XML),
+                    (MOCK_INKLING2_BEGIN_OF_TEXT, inkling2::RAW_BEGIN_OF_TEXT),
+                ]
+                .map(|(id, raw)| (id, raw.to_owned())),
+            )
+            .collect();
         Self {
-            specials: HashMap::from([
-                (
-                    MOCK_INKLING2_END_SAMPLING,
-                    super::inkling2::RAW_CONTENT_MODEL_END_SAMPLING.to_owned(),
-                ),
-                (
-                    MOCK_INKLING2_EOT,
-                    super::inkling2::RAW_END_OF_TEXT.to_owned(),
-                ),
-                (
-                    MOCK_INKLING2_MESSAGE_USER,
-                    super::inkling2::RAW_MESSAGE_USER.to_owned(),
-                ),
-            ]),
+            specials,
             inkling2: true,
             ..Self::default()
         }
@@ -710,16 +735,10 @@ impl Tokenizer for MockTokenizer {
         plain: &[&str],
     ) -> Result<(Option<i64>, Vec<Vec<i64>>), TokenizerError> {
         let tag = if self.inkling2 {
-            MOCK_INKLING2_TAGS
+            self.specials
                 .iter()
-                .find(|(_, marked)| marked.replace(MARK, "<") == added)
+                .find(|(_, raw)| raw.as_str() == added)
                 .map(|(id, _)| i64::from(*id))
-                .or_else(|| {
-                    self.specials
-                        .iter()
-                        .find(|(_, raw)| raw.as_str() == added)
-                        .map(|(id, _)| i64::from(*id))
-                })
         } else {
             MOCK_TAGS
                 .iter()
@@ -734,6 +753,12 @@ impl Tokenizer for MockTokenizer {
             })
             .collect();
         Ok((tag, ids))
+    }
+
+    fn special_token_ids(&mut self) -> Result<Vec<i64>, TokenizerError> {
+        let mut ids: Vec<_> = self.specials.keys().copied().map(i64::from).collect();
+        ids.sort_unstable();
+        Ok(ids)
     }
 }
 
@@ -1016,6 +1041,7 @@ mod tests {
              \x20   out={'prompt_ids':[4,5]} if op=='encode_chat' else {'text':'ok'}\n\
              \x20   if op=='decode': out={'error':'this server must ask for decode_marked'}\n\
              \x20   if op=='token_ids': out={'added':7 if r['added']=='<tool_call>' else None,'plain':[[1],[2,3]]}\n\
+             \x20   if op=='special_token_ids': out={'ids':[7,199998]}\n\
              \x20   if r.get('ids')==[2]: out={'text':'a\\ufdd1/think>\\ufdd21\\ufdd22'}\n\
              \x20   if r.get('tools'): out={'prompt_ids':list(json.dumps([r['messages'],r['tools']]).encode())}\n\
              \x20   if r.get('bad'): out={'error':'template blew up'}\n\
@@ -1073,6 +1099,7 @@ mod tests {
         );
         assert_eq!(tokenizer.token_ids("x", &["a", "b"]).unwrap().0, None);
         assert!(tokenizer.token_ids("<tool_call>", &["a"]).is_err());
+        assert_eq!(tokenizer.special_token_ids().unwrap(), [7, 199998]);
         let error = tokenizer
             .call(
                 &json!({"op": "decode_marked", "ids": [1], "bad": true}),
