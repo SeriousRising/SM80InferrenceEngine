@@ -42,6 +42,9 @@ from tools.inkling_ops_cuda import (
     HIDDEN_SIZE,
     KERNEL_CONFIGS,
     KV_CHANNELS,
+    LOOP_CD_APPLY,
+    LOOP_CD_CASES,
+    LOOP_CD_STATS,
     MARKOV_RANK,
     NORM_VEC4_LEGACY,
     OPS_SOURCE_FILE,
@@ -52,6 +55,7 @@ from tools.inkling_ops_cuda import (
     VOCAB_SIZE,
     arguments,
     build_inkling_ops_cuda,
+    loop_cd_parity,
 )
 
 SOFTCAP = 30.0
@@ -2026,6 +2030,11 @@ def check_ik47_fir(io: Any, case: dict) -> None:
 
 IK47_CHECKS = ((ATTENTION_IK47, check_ik47_attention), (FIR_IK47, check_ik47_fir))
 DEFAULT_CASES.extend(group for group, _ in IK47_CHECKS)
+DEFAULT_CASES.append({
+    "group": "loop_cd_logits",
+    "kernels": [LOOP_CD_STATS, LOOP_CD_APPLY],
+    "cases": [*LOOP_CD_CASES, {"case": "invalid_dimensions"}],
+})
 
 
 def _load_ik30_moe_reference(driver: Driver, build_dir: Path) -> LoadedKernel:
@@ -2820,6 +2829,9 @@ def run_gpu(args: argparse.Namespace) -> dict[str, Any]:
                 rec = {"group": group["group"], **case, "parity": "passed"}
                 results.append(rec)
                 print(json.dumps(rec))
+        for rec in loop_cd_parity(io):
+            results.append(rec)
+            print(json.dumps(rec))
         return {"device": args.device, "results": results}
     finally:
         if tmp_ctx is not None:

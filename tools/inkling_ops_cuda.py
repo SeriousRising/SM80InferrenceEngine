@@ -1,6 +1,6 @@
 """Build the raw-CUDA SM80 Inkling-2-Mini & DSpark pack.
 
-Pass --execute on an approved SM80 GPU to check the skinny GEMM and small-M AttentionResidual kernels.
+Pass --execute on an approved SM80 GPU to check skinny GEMM, small-M AttentionResidual, and LoopCD.
 """
 
 from __future__ import annotations
@@ -32,6 +32,8 @@ SKINNY_CUBIN_NAME = "bf16_gemm_skinny.cubin"
 SMALLM_SOURCE_FILE = SOURCE_DIR / "attn_residual_smallm.cu"
 SMALLM_CUBIN_NAME = "attn_residual_smallm.cubin"
 TC_REG_CUBIN_NAME = "bf16_gemm_tc_reg.cubin"
+LOOP_CD_SOURCE_FILE = SOURCE_DIR / "loop_cd.cu"
+LOOP_CD_CUBIN_NAME = "loop_cd.cubin"
 
 CUBIN_SOURCES = {
     OPS_CUBIN_NAME: OPS_SOURCE_FILE,
@@ -39,6 +41,7 @@ CUBIN_SOURCES = {
     SKINNY_CUBIN_NAME: SKINNY_SOURCE_FILE,
     SMALLM_CUBIN_NAME: SMALLM_SOURCE_FILE,
     TC_REG_CUBIN_NAME: SOURCE_DIR / "bf16_gemm_tc_reg.cu",
+    LOOP_CD_CUBIN_NAME: LOOP_CD_SOURCE_FILE,
 }
 
 # Inkling-2-Mini & DSpark fixed dimensions
@@ -52,6 +55,7 @@ VOCAB_SIZE = 201024
 UNPADDED_VOCAB_SIZE = 200058
 TOPK_CANDIDATES = 64
 TOPK_MAX_SPLITS = 64
+LOOP_CD_MAX_SPLITS = 64
 NUM_WARPS = 8
 MAX_STATIC_SMEM_BYTES = 48 * 1024
 
@@ -952,7 +956,32 @@ for _name, (_output, _columns, _) in TC_REG_LAYOUTS.items():
     KERNEL_CONFIGS.append((_name, TC_REG_CUBIN_NAME, _args, 1, 0, f"(cdiv(N, {_columns}), 1, 1)", {}))
 
 IK61_RESOURCE_LIMITS = dict.fromkeys(TC_REG_LAYOUTS, (64, 0))
-RESOURCE_LIMITS = IK47_RESOURCE_LIMITS | IK54_RESOURCE_LIMITS | IK55_RESOURCE_LIMITS | IK61_RESOURCE_LIMITS
+LOOP_CD_STATS = "loop_cd_logits_stats_split_f32_cuda"
+LOOP_CD_APPLY = "loop_cd_logits_apply_f32_cuda"
+LOOP_CD_CONSTEXPRS = {
+    "MAX_SPLITS": LOOP_CD_MAX_SPLITS, "VOCAB": VOCAB_SIZE, "UNPADDED_VOCAB": UNPADDED_VOCAB_SIZE,
+}
+KERNEL_CONFIGS.extend([
+    (
+        LOOP_CD_STATS, LOOP_CD_CUBIN_NAME,
+        [("z3_ptr", "*fp32"), ("row_active_mask_ptr", "*u8"), ("part_stats_ptr", "*fp32"),
+         ("M", "i32"), ("V_stride", "i32"), ("V_active", "i32"), ("cap", "fp32")],
+        NUM_WARPS, 0, "(splits, M, 1)", LOOP_CD_CONSTEXPRS,
+    ),
+    (
+        LOOP_CD_APPLY, LOOP_CD_CUBIN_NAME,
+        [("z3_ptr", "*fp32"), ("z1_ptr", "*fp32"), ("control_mask_bits_ptr", "*u32"),
+         ("row_active_mask_ptr", "*u8"), ("part_stats_ptr", "*fp32"), ("omega_max", "fp32"),
+         ("adaptive", "i32"), ("cap", "fp32"), ("splits", "i32"), ("M", "i32"),
+         ("V_stride", "i32"), ("V_active", "i32")],
+        NUM_WARPS, 0, "(splits, M, 1)", LOOP_CD_CONSTEXPRS,
+    ),
+])
+LOOP_CD_RESOURCE_LIMITS = dict.fromkeys((LOOP_CD_STATS, LOOP_CD_APPLY), (48, 512))
+RESOURCE_LIMITS = (
+    IK47_RESOURCE_LIMITS | IK54_RESOURCE_LIMITS | IK55_RESOURCE_LIMITS | IK61_RESOURCE_LIMITS
+    | LOOP_CD_RESOURCE_LIMITS
+)
 GEMM_LAYOUTS = SKINNY_LAYOUTS | TC_REG_LAYOUTS
 
 IK55_CASES = [
@@ -1377,12 +1406,197 @@ def execute_ik55(pack: Path, device_index: int) -> None:
         print(json.dumps({"group": "ik55_attention", **case, "parity": "passed"}))
 
 
+LOOP_CD_CASES = (
+    dict(case="full_vocab", m=4, active=UNPADDED_VOCAB_SIZE, stride=VOCAB_SIZE, splits=64),
+    dict(case="tied_top_two", active=3, splits=4),
+    dict(case="sharp_peak", active=3, splits=4, cap=0.0),
+    dict(case="single_token", active=1, splits=4),
+    dict(case="fixed_null_stats", active=7, splits=2, adaptive=0),
+    dict(case="null_adaptive_stats", active=7, splits=2, have_stats=False),
+    dict(case="wide_logits", active=1025, splits=2, cap=0.0),
+    dict(case="nan", active=65, splits=4),
+    dict(case="infinity_without_cap", active=19, splits=2, cap=0.0),
+    dict(case="infinity_with_cap", active=19, splits=2),
+    dict(case="zero_omega", active=7, splits=2, cap=0.0, omega_max=0.0, have_stats=False),
+)
+
+
+def _loop_cd_softcap(values: Any, cap: float) -> Any:
+    import numpy as np
+
+    return np.float32(cap) * np.tanh(values / np.float32(cap)) if cap > 0.0 else values
+
+
+def check_loop_cd_logits(
+    io: Any, *, case: str, active: int, splits: int, m: int = 1, stride: int | None = None,
+    cap: float = 30.0, omega_max: float = 0.5, adaptive: int = 1, have_stats: bool = True,
+    host_softcap: Any = None,
+) -> None:
+    import numpy as np
+
+    stride = active + 5 if stride is None else stride
+    rng = np.random.default_rng(20261125)
+    z3 = rng.normal(0.0, 3.0, (m, stride)).astype(np.float32)
+    z1 = rng.normal(0.0, 3.0, (m, stride)).astype(np.float32)
+    row_mask = ctrl_bits = None
+    enabled = np.ones(m, dtype=bool)
+    controls = np.zeros(active, dtype=bool)
+    if case == "full_vocab":
+        enabled[[0, 3]] = False
+        controls[[0, 31, 32, 199999, 200057]] = True
+        row_mask = io.upload(enabled.astype(np.uint8))
+        packed = np.zeros((active + 31) // 32, dtype=np.uint32)
+        for token in np.flatnonzero(controls):
+            packed[token // 32] |= np.uint32(1 << (int(token) % 32))
+        ctrl_bits = io.upload(packed.view(np.int32))
+    elif case == "tied_top_two":
+        z3[0, :active] = [5.0, -3.0, 5.0]
+    elif case == "sharp_peak":
+        z3[0, :active] = [0.0, 200.0, -200.0]
+    elif case == "wide_logits":
+        z3[0, :active] = np.linspace(-200.0, 200.0, active, dtype=np.float32)
+    elif case == "nan":
+        z3.view(np.uint32)[0, [19, 60]] = [0x7FC00123, 0xFFC00456]
+    elif case.startswith("infinity_"):
+        z3[0, active - 1] = np.inf
+        if cap > 0.0:
+            z3[0, 0] = 1000.0  # Tie at the cap with a finite input.
+
+    grid = (splits, m, 1)
+    shape = (m, stride, active)
+    input_d = io.upload(z3)
+    part_d = None
+    s3 = _loop_cd_softcap(z3[:, :active], cap)
+    if adaptive and have_stats:
+        sentinels = np.full((m, splits, 4), -999, dtype=np.float32)
+        part_d = io.upload(sentinels)
+        io.launch(LOOP_CD_STATS, grid, input_d, row_mask, part_d, *shape, cap)
+        parts = io.download(part_d)
+        np.testing.assert_array_equal(parts[~enabled], sentinels[~enabled])
+        chunk = (active + splits - 1) // splits
+        for split in range(splits):
+            segment = s3[enabled, split * chunk:(split + 1) * chunk]
+            np.testing.assert_array_equal(parts[enabled, split, 3], np.any(~np.isfinite(segment), axis=1))
+            if segment.shape[1] == 0:
+                empty = np.broadcast_to(np.array([-np.inf, -np.inf, 0, 0], np.float32),
+                                        parts[enabled, split].shape)
+                np.testing.assert_array_equal(parts[enabled, split], empty)
+
+    expected_omega = np.zeros(m, dtype=np.float32)
+    if not adaptive:
+        expected_omega[enabled] = omega_max
+    elif have_stats:
+        for row in np.flatnonzero(enabled):
+            values = s3[row]
+            if not np.all(np.isfinite(values)):
+                continue
+            top = np.partition(values, -2)[-2:] if active > 1 else values
+            maximum = top[-1]
+            total = np.sum(np.exp(values - maximum), dtype=np.float32)
+            p1 = np.float32(1.0) / total
+            p2 = np.exp(top[0] - maximum) / total if active > 1 else np.float32(0.0)
+            margin = np.clip(p1 - p2, np.float32(0.0), np.float32(1.0))
+            expected_omega[row] = np.float32(omega_max) * (np.float32(1.0) - margin)
+
+    # A single output with z3=0 and z1=-1 exposes the exact weight computed from the row's stats.
+    probe = io.upload(np.zeros((m, 1), dtype=np.float32))
+    neg_one = io.upload(np.full((m, 1), -1.0, dtype=np.float32))
+    io.launch(LOOP_CD_APPLY, (1, m, 1), probe, neg_one, None, row_mask, part_d,
+              omega_max, adaptive, 0.0, splits, m, 1, 1)
+    actual_omega = io.download(probe)[:, 0]
+    np.testing.assert_allclose(actual_omega, expected_omega, atol=2e-6, rtol=0)
+    np.testing.assert_array_max_ulp(actual_omega, expected_omega, maxulp=2)
+
+    z1_d = io.upload(z1) if np.any(expected_omega > 0) else None
+    io.launch(LOOP_CD_APPLY, grid, input_d, z1_d, ctrl_bits, row_mask, part_d,
+              omega_max, adaptive, cap, splits, *shape)
+    got = io.download(input_d)
+    contrast = (expected_omega[:, None] > 0) & ~controls[None, :]
+    s1 = _loop_cd_softcap(z1[:, :active], cap)
+    # At ±200 one output ULP can exceed 1e-5. Check the FMA at the separately verified weight.
+    weights = actual_omega if case == "wide_logits" else expected_omega
+    weight = np.broadcast_to(weights[:, None], s3.shape)[contrast]
+    delta = s3[contrast] - s1[contrast]
+    # Round once after the multiply-add, as fmaf does with FP32 operands.
+    expected = (weight.astype(np.float64) * delta + s3[contrast]).astype(np.float32)
+    np.testing.assert_allclose(got[:, :active][contrast], expected, atol=1e-5, rtol=0)
+    np.testing.assert_array_equal(got[:, active:].view(np.uint32), z3[:, active:].view(np.uint32))
+    if np.any(~contrast):
+        if host_softcap is not None:
+            capped = host_softcap(z3[:, :active], cap)
+        else:
+            cap_only = io.upload(z3)
+            io.launch(LOOP_CD_APPLY, grid, cap_only, None, None, None, None, 0.0, 0, cap, splits, *shape)
+            capped = io.download(cap_only)[:, :active]
+        np.testing.assert_allclose(got[:, :active][~contrast], s3[~contrast], atol=1e-5, rtol=0)
+        np.testing.assert_array_equal(got[:, :active][~contrast].view(np.uint32),
+                                      capped[~contrast].view(np.uint32))
+    if case == "nan":
+        np.testing.assert_array_equal(got.view(np.uint32)[0, [19, 60]], [0x7FC00123, 0xFFC00456])
+
+
+def check_loop_cd_guards(io: Any) -> None:
+    import numpy as np
+
+    sentinels = np.full((1, 65, 4), -999, dtype=np.float32)
+    parts = io.upload(sentinels)
+    logits = io.upload(sentinels)
+    for m, stride, active, splits in ((0, 2, 2, 1), (1, 2, 0, 1), (1, 1, 2, 1),
+                                      (1, 2, 2, 0), (1, 2, 2, 65)):
+        if splits > 0:  # CUDA disallows a zero-width grid.
+            io.launch(LOOP_CD_STATS, (splits, 1, 1), None, None, parts, m, stride, active, 30.0)
+        io.launch(LOOP_CD_APPLY, (max(splits, 1), 1, 1), logits, None, None, None, None,
+                  0.5, 0, 30.0, splits, m, stride, active)
+    np.testing.assert_array_equal(io.download(parts), sentinels)
+    np.testing.assert_array_equal(io.download(logits), sentinels)
+
+    logits = io.upload(np.full(8, 2.0, dtype=np.float32))
+    io.launch(LOOP_CD_STATS, (1, 2, 1), logits, None, parts, 1, 4, 2, 0.0)
+    want = sentinels.copy()
+    want[0, 0] = [2.0, 2.0, 2.0, 0.0]
+    np.testing.assert_array_equal(io.download(parts), want)
+    io.launch(LOOP_CD_APPLY, (2, 2, 1), logits, None, None, None, None,
+              0.0, 0, 1.0, 1, 1, 4, 2)
+    out = io.download(logits)
+    np.testing.assert_allclose(out[:2], np.tanh(np.float32(2.0)), atol=1e-7, rtol=0)
+    np.testing.assert_array_equal(out[2:], np.float32(2.0))
+
+    for omega in (0.0, -0.5, float("nan"), float("inf")):
+        io.launch(LOOP_CD_APPLY, (1, 1, 1), None, None, None, None, None,
+                  omega, 0, 0.0, 1, 1, 1, 1)
+
+
+def loop_cd_parity(io: Any) -> Iterator[dict[str, Any]]:
+    for case in LOOP_CD_CASES:
+        check_loop_cd_logits(io, **case)
+        yield {"group": "loop_cd_logits", **case, "parity": "passed"}
+    check_loop_cd_guards(io)
+    yield {"group": "loop_cd_logits", "case": "invalid_dimensions", "parity": "passed"}
+
+
+def execute_loop_cd(pack: Path, device_index: int) -> None:
+    import torch
+
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from tools.test_inkling_ops_cuda import Driver, GpuParity
+
+    torch.cuda.set_device(device_index)
+    device = torch.device("cuda", device_index)
+    if torch.cuda.get_device_capability(device) != (8, 0):
+        raise RuntimeError("LoopCD parity requires an SM80 device")
+    driver = Driver()
+    io = GpuParity(torch, device, driver, driver.load_pack(pack))
+    for result in loop_cd_parity(io):
+        print(json.dumps(result))
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", "--build-dir", type=Path, required=True)
     parser.add_argument("--nvcc", type=str, default=None)
     parser.add_argument("--no-check-spills", action="store_true")
-    parser.add_argument("--execute", action="store_true", help="run skinny GEMM and small-M AttnRes parity on SM80")
+    parser.add_argument("--execute", action="store_true", help="run skinny GEMM, small-M AttnRes, and LoopCD parity on SM80")
     parser.add_argument("--device", type=int, default=0)
     return parser.parse_args(argv)
 
@@ -1398,6 +1612,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.execute:
         run_skinny_gpu_parity(args.out, args.device)
         execute_ik55(args.out, args.device)
+        execute_loop_cd(args.out, args.device)
     return 0
 
 
