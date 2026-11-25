@@ -4,7 +4,7 @@
 
 | Unit | Scope | State | Subagent model, effort and review rounds |
 |---|---|---|---|
-| LC3 | Require Inkling-2 markers at startup, protect all tokenizer special IDs, and allow ID-only generation with referenced weights. | Round 1 findings fixed. Round 2 review pending. | Codex GPT-6.2 Sol high for the Round 1 fixes. One review round received. |
+| LC3 | Require Inkling-2 markers at startup, protect special IDs in the unpadded vocabulary, and allow ID-only generation with referenced weights when LoopCD needs no tokenizer. | Fixed both Round 2 findings. Restored default text decoding with LoopCD off and rejected required markers mapped to padding IDs. Round 3 review pending. | Codex GPT-6.2 Sol high for the Round 1 and Round 2 fixes. Two review rounds received. |
 
 ## November 25 Inkling-2-Mini Wave-18 (`IK72`–`IK74`) Screened on `A100-SXM4-40GB` (`main` Held at Wave-15 `d03edf8`; Kernel Plateau Reached Across Waves 16–18)
 

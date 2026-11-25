@@ -19,7 +19,7 @@
 
 use serde_json::Value;
 
-use crate::executor::inkling2::VOCAB_SIZE;
+use crate::executor::inkling2::UNPADDED_VOCAB_SIZE;
 
 use super::thinking::Part;
 use super::tokenizer::{ESCAPE, MARK, Tokenizer, unmark};
@@ -190,10 +190,10 @@ impl Inkling2TokenIds {
     }
 }
 
-fn vocab_token_id(id: i64) -> Option<i32> {
+fn unpadded_token_id(id: i64) -> Option<i32> {
     i32::try_from(id)
         .ok()
-        .filter(|id| (0..VOCAB_SIZE as i32).contains(id))
+        .filter(|id| (0..UNPADDED_VOCAB_SIZE as i32).contains(id))
 }
 
 fn resolve_required_markers<const N: usize>(
@@ -201,28 +201,27 @@ fn resolve_required_markers<const N: usize>(
     markers: [&str; N],
 ) -> Result<[i32; N], String> {
     let mut ids = [0; N];
-    let mut missing = Vec::new();
+    let mut unresolved = Vec::new();
     for (marker, id) in markers.into_iter().zip(&mut ids) {
-        match tokenizer
-            .token_ids(marker, &[])
-            .ok()
-            .and_then(|(id, _)| id)
-            .and_then(vocab_token_id)
-        {
+        let raw_id = tokenizer.token_ids(marker, &[]).ok().and_then(|(id, _)| id);
+        match raw_id.and_then(unpadded_token_id) {
             Some(resolved) => *id = resolved,
-            None => missing.push(marker),
+            None => unresolved.push(match raw_id {
+                Some(id) => format!("{marker} (ID {id} outside 0..{UNPADDED_VOCAB_SIZE})"),
+                None => marker.to_owned(),
+            }),
         }
     }
-    if !missing.is_empty() {
+    if !unresolved.is_empty() {
         return Err(format!(
             "missing or invalid Inkling-2 tokenizer markers: {}",
-            missing.join(", ")
+            unresolved.join(", ")
         ));
     }
     Ok(ids)
 }
 
-/// Resolve the required Inkling-2 markers and protect all specials in the model vocabulary.
+/// Resolve the required Inkling-2 markers and protect all specials in the unpadded vocabulary.
 pub fn control_token_ids(tokenizer: &mut dyn Tokenizer) -> Result<Vec<i32>, String> {
     let mut ids = Vec::from(resolve_required_markers(
         tokenizer,
@@ -231,7 +230,7 @@ pub fn control_token_ids(tokenizer: &mut dyn Tokenizer) -> Result<Vec<i32>, Stri
     let specials = tokenizer
         .special_token_ids()
         .map_err(|error| format!("cannot list Inkling-2 special token IDs: {error}"))?;
-    ids.extend(specials.into_iter().filter_map(vocab_token_id));
+    ids.extend(specials.into_iter().filter_map(unpadded_token_id));
     ids.sort_unstable();
     ids.dedup();
     Ok(ids)
@@ -546,6 +545,7 @@ mod tests {
 
     #[test]
     fn loop_cd_startup_rejects_partial_control_markers() {
+        use crate::executor::inkling2::VOCAB_SIZE;
         use crate::serve::tokenizer::{
             MOCK_INKLING2_CONTENT_XML, MOCK_INKLING2_MESSAGE_SYSTEM, MockTokenizer,
         };
@@ -567,15 +567,40 @@ mod tests {
     }
 
     #[test]
+    fn loop_cd_strict_resolvers_reject_a_required_marker_in_vocab_padding() {
+        use crate::serve::tokenizer::{MOCK_INKLING2_END_MESSAGE, MockTokenizer};
+
+        let mut tokenizer = MockTokenizer::inkling2();
+        tokenizer.specials.remove(&MOCK_INKLING2_END_MESSAGE);
+        tokenizer
+            .specials
+            .insert(UNPADDED_VOCAB_SIZE as i32, RAW_END_MESSAGE.to_owned());
+
+        let thinking_error = Inkling2TokenIds::resolve_strict(&mut tokenizer).unwrap_err();
+        let control_error = control_token_ids(&mut tokenizer).unwrap_err();
+        for error in [thinking_error, control_error] {
+            assert!(
+                error.contains(&format!(
+                    "{RAW_END_MESSAGE} (ID {UNPADDED_VOCAB_SIZE} outside 0..{UNPADDED_VOCAB_SIZE})"
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn loop_cd_resolves_all_control_markers_and_follows_block_transitions() {
         use crate::serve::tokenizer::*;
 
         let mut tokenizer = MockTokenizer::inkling2();
-        tokenizer.specials.insert(199998, "<|reserved|>".to_owned());
+        let last_token = UNPADDED_VOCAB_SIZE as i32 - 1;
+        tokenizer
+            .specials
+            .insert(last_token, "<|reserved|>".to_owned());
         tokenizer.specials.insert(-1, "negative".to_owned());
         tokenizer
             .specials
-            .insert(VOCAB_SIZE as i32, "out-of-vocabulary".to_owned());
+            .insert(UNPADDED_VOCAB_SIZE as i32, "padding".to_owned());
         assert_eq!(
             control_token_ids(&mut tokenizer).unwrap(),
             vec![
@@ -594,7 +619,7 @@ mod tests {
                 MOCK_INKLING2_CONTENT_IMAGE,
                 MOCK_INKLING2_CONTENT_XML,
                 MOCK_INKLING2_BEGIN_OF_TEXT,
-                199998,
+                last_token,
             ]
         );
         let ids = Inkling2TokenIds::resolve_strict(&mut tokenizer).unwrap();

@@ -424,7 +424,8 @@ fn prefill_chunk_token(
 
 fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
     let config = &arguments.engine;
-    let decode_text = arguments.prompt.is_some() || arguments.decode_text;
+    let decode_text =
+        !config.inkling_loop_cd_logits || arguments.prompt.is_some() || arguments.decode_text;
     let loop_cd_needs_tokenizer = config.inkling_loop_cd_logits
         && (config.inkling_loop_cd_non_thinking_only
             || config.inkling_loop_cd_preserve_control_tokens);
@@ -1510,7 +1511,7 @@ mod tests {
     }
 
     #[test]
-    fn loop_cd_id_only_startup_skips_tokenizer_with_checkpoint_dir() {
+    fn inkling2_prompt_ids_startup_decodes_by_default_except_in_loop_cd() {
         let flags = [
             "--package",
             "inkling2.qep",
@@ -1528,25 +1529,37 @@ mod tests {
             "200006",
             "--max-tokens",
             "1000000",
+        ];
+        let loop_cd = [
             "--inkling-loop-cd-logits",
             "--inkling-loop-cd-all-blocks",
             "--inkling-loop-cd-no-preserve-control-tokens",
         ];
-        let run = |extra: Option<&str>| {
-            let args = arguments_from(flags.into_iter().chain(extra).map(str::to_owned))
-                .unwrap()
-                .unwrap();
+        let run = |extra: &[&str]| {
+            let args = arguments_from(
+                flags
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .map(str::to_owned),
+            )
+            .unwrap()
+            .unwrap();
             super::run_inkling2(&args).unwrap_err()
         };
-        let error = run(None).to_string();
+        let error = run(&loop_cd).to_string();
         assert!(error.contains("prompt (2) plus max tokens"), "{error}");
-        let error = run(Some("--decode-text"));
-        assert_eq!(
-            error
-                .downcast_ref::<std::io::Error>()
-                .map(std::io::Error::kind),
-            Some(std::io::ErrorKind::NotFound)
-        );
+        let mut loop_cd_with_decode = loop_cd.to_vec();
+        loop_cd_with_decode.push("--decode-text");
+        for extra in [&[][..], &loop_cd_with_decode] {
+            let error = run(extra);
+            assert_eq!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind),
+                Some(std::io::ErrorKind::NotFound),
+                "{extra:?}: {error}"
+            );
+        }
     }
 
     #[test]

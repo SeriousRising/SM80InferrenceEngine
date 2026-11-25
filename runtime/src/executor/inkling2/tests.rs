@@ -11719,7 +11719,7 @@ fn loop_cd_options_enforce_omega_control_ids_and_padded_ring() {
         opts.loop_cd_control_token_ids = vec![id];
         reject(&opts, "outside the vocabulary");
     }
-    opts.loop_cd_control_token_ids = vec![VOCAB_SIZE as i32 - 1];
+    opts.loop_cd_control_token_ids = vec![UNPADDED_VOCAB_SIZE as i32, VOCAB_SIZE as i32 - 1];
     assert!(opts.validate().is_ok());
     opts.max_step_tokens = 1;
     mock::clear_calls();
@@ -11814,6 +11814,7 @@ fn loop_cd_scratch_footprint_matches_mock_resident_bytes() {
         31,
         32,
         UNPADDED_VOCAB_SIZE as i32 - 1,
+        UNPADDED_VOCAB_SIZE as i32,
         VOCAB_SIZE as i32 - 1,
     ])
     .unwrap();
