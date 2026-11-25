@@ -165,13 +165,12 @@ class Inkling2LoopCDTest(unittest.TestCase):
             [0, -log2, -log2, -2 * log2],
         ], dtype=np.float32)
         z1 = np.ones_like(z3)
-        z = np.float32(2.25)
-        margin = np.float32(1) / z - np.float32(0.5) / z
-        strength = np.float32(0.5) * np.float32(1.0 - float(margin))
+        strength = np.float32(0.5 * (1.0 - 0.5 / 2.25))
         out = apply_loop_cd_logits(z3, z1)
         self._assert_bits(out[0], z3[0])
-        self._assert_bits(out[1], z3[1] + np.float32(0.5) * (z3[1] - z1[1]))
-        self._assert_bits(out[2], z3[2] + strength * (z3[2] - z1[2]))
+        self._assert_bits(out[1], np.array([2.5, -0.5, 2.5, -3.5], dtype=np.float32))
+        row = z3[2].astype(np.float64)
+        self._assert_bits(out[2], (row + np.float64(strength) * (row - 1.0)).astype(np.float32))
 
         singleton = np.array([[-0.0]], dtype=np.float32)
         self._assert_bits(apply_loop_cd_logits(singleton, np.full_like(singleton, np.nan)), singleton)
@@ -179,22 +178,68 @@ class Inkling2LoopCDTest(unittest.TestCase):
         self._assert_bits(apply_loop_cd_logits(empty_vocab, empty_vocab), empty_vocab)
 
     def test_adaptive_preserves_nonfinite_rows(self):
-        z3 = np.array([[0.0, -0.0], [np.inf, 1.0], [-np.inf, -0.0]], dtype=np.float32)
+        z3 = np.array([[0.0, -0.0], [np.inf, 1.0], [-np.inf, -0.0], [-np.inf, -np.inf]], dtype=np.float32)
         z3.view(np.uint32)[0, 0] = 0x7FC0ABCD
-        self._assert_bits(apply_loop_cd_logits(z3, np.ones_like(z3)), z3)
+        with np.errstate(invalid="raise", over="raise"):
+            self._assert_bits(apply_loop_cd_logits(z3, np.ones_like(z3)), z3)
+
+    def test_adaptive_contrasts_finite_logits_with_negative_infinity_in_row(self):
+        z3 = np.array([[0.0, -np.inf, 0.0], [0.0, -np.inf, -1.0]], dtype=np.float32)
+        omega = np.float32(0.5 * (1.0 - (1.0 - math.exp(-1.0)) / (1.0 + math.exp(-1.0))))
+        expected = np.array(
+            [[-0.5, -np.inf, -0.5], [-omega, -np.inf, -1.0 - 2.0 * float(omega)]], dtype=np.float32
+        )
+        with np.errstate(invalid="raise", over="raise"):
+            self._assert_bits(apply_loop_cd_logits(z3, np.ones_like(z3)), expected)
+
+    def test_contrast_preserves_entries_with_nonfinite_logits(self):
+        z3 = np.array([[-0.0, 2.0, 2.0, 1.0]], dtype=np.float32)
+        z1 = np.array([[np.nan, np.inf, -np.inf, 0.0]], dtype=np.float32)
+        expected = np.array([[-0.0, 2.0, 2.0, 1.5]], dtype=np.float32)
+        with np.errstate(invalid="raise", over="raise"):
+            self._assert_bits(apply_loop_cd_logits(z3[:, :3], z1[:, :3]), z3[:, :3])
+            self._assert_bits(apply_loop_cd_logits(z3, z1), expected)
+
+    def test_fixed_strength_preserves_protected_infinities(self):
+        z3 = np.array([[np.inf, -np.inf, 0.0]], dtype=np.float32)
+        z1 = np.array([[np.inf, -np.inf, 1.0]], dtype=np.float32)
+        expected = np.array([[np.inf, -np.inf, -0.5]], dtype=np.float32)
+        with np.errstate(invalid="raise", over="raise"):
+            self._assert_bits(apply_loop_cd_logits(z3, z1, adaptive=False, control_ids=[0]), expected)
+
+    def test_extreme_finite_logits_use_wide_intermediates(self):
+        limit = np.finfo(np.float32).max
+        z3 = np.array([[limit, -limit]], dtype=np.float32)
+        with np.errstate(over="raise"):
+            self._assert_bits(apply_loop_cd_logits(z3, -z3), z3)
+            z3 = np.full((1, 2), 2e38, dtype=np.float32)
+            out = apply_loop_cd_logits(z3, -z3, omega_max=0.1)
+        self.assertTrue(np.isfinite(out).all())
+        np.testing.assert_allclose(out, 2.4e38, rtol=1e-7, atol=0.0)
 
     def test_fixed_strength_preserves_controls_inactive_rows_and_inputs(self):
         z3 = np.array([[-0.0, 2.0, -0.0, -4.0], [-0.0, 1.0, 2.0, 3.0]], dtype=np.float32)
         z1 = np.array([[1.0, 1.0, 1.0, 1.0], [np.nan, 0.0, 0.0, 0.0]], dtype=np.float32)
         orig_z3, orig_z1 = z3.copy(), z1.copy()
         out = apply_loop_cd_logits(
-            z3, z1, omega_max=0.25, adaptive=False, control_ids={0, 2, -1, 4}, active_mask=[True, False]
+            z3, z1, omega_max=0.25, adaptive=False, control_ids={0, 2, 4}, active_mask=[True, False]
         )
         self._assert_bits(out, np.array([[-0.0, 2.25, -0.0, -5.25], [-0.0, 1.0, 2.0, 3.0]], dtype=np.float32))
         self._assert_bits(z3, orig_z3)
         self._assert_bits(z1, orig_z1)
         self.assertFalse(np.shares_memory(out, z3))
         self.assertFalse(np.shares_memory(out, z1))
+
+    def test_mixed_integer_control_ids(self):
+        z3 = np.zeros((1, 4), dtype=np.float32)
+        z1 = np.ones_like(z3)
+        for controls, expected in (
+            ([1, np.uint64(2), np.int32(0), np.uint64(2**64 - 1)], [0.0, 0.0, 0.0, -0.5]),
+            ([np.int32(3)], [-0.5, -0.5, -0.5, 0.0]),
+        ):
+            with self.subTest(controls=controls):
+                out = apply_loop_cd_logits(z3, z1, control_ids=controls)
+                self._assert_bits(out, np.array([expected], dtype=np.float32))
 
     def test_off_zero_and_all_inactive_skip_coda(self):
         target, _ = build_mini_inkling2_and_dspark()
@@ -241,7 +286,7 @@ class Inkling2LoopCDTest(unittest.TestCase):
         baseline_cache = Inkling2Cache.empty(cfg)
         guided_cache = Inkling2Cache.empty(cfg)
         self.assertEqual(len(guided_cache.visits), 48)
-        options = dict(loop_cd_mode="logits", loop_cd_omega=0.5, loop_cd_control_ids={0, 3})
+        options = dict(loop_cd_mode="logits", loop_cd_omega=0.5, loop_cd_control_ids=[1, np.uint64(2), np.int32(0)])
         target.step_prefill([1, 2, 3, 4], baseline_cache)
         target.step_prefill([1, 2, 3, 4], guided_cache, **options)
         self._assert_cache_bits(guided_cache, baseline_cache)
@@ -292,6 +337,37 @@ class Inkling2LoopCDTest(unittest.TestCase):
         target.step_decode(10, baseline_cache)
         target.step_decode(10, guided_cache, **options)
         self._assert_cache_bits(guided_cache, baseline_cache)
+
+    def test_invalid_loop_cd_arguments_preserve_all_visit_caches(self):
+        target, _ = build_mini_inkling2_and_dspark(
+            num_hidden_layers=24, core_start=6, core_end=18, n_layers_per_attn_res_block=6
+        )
+        before = Inkling2Cache.empty(target.config)
+        target.step_prefill([1, 2, 3, 4], before)
+        self.assertEqual(len(before.visits), 48)
+        z3 = np.zeros((2, 3), dtype=np.float32)
+
+        for controls in ([1.0], [True], [np.bool_(True)], [-1], ["1"]):
+            for omega, mask in ((0.5, None), (0.0, None), (0.5, [False, False])):
+                with self.subTest(controls=controls, omega=omega, mask=mask):
+                    cache = before.clone()
+                    with self.assertRaisesRegex(ValueError, "control_ids"):
+                        target.step_speculative_verify(
+                            [5, 6], cache, loop_cd_mode="logits", loop_cd_control_ids=controls,
+                            loop_cd_omega=omega, loop_cd_active_mask=mask,
+                        )
+                    self._assert_cache_bits(cache, before)
+                    with self.assertRaisesRegex(ValueError, "control_ids"):
+                        apply_loop_cd_logits(z3, z3, control_ids=controls, omega_max=omega, active_mask=mask)
+
+        for omega in (1e39, True, np.bool_(False), -0.1, float("nan")):
+            with self.subTest(omega=omega), np.errstate(invalid="raise", over="raise"):
+                cache = before.clone()
+                with self.assertRaisesRegex(ValueError, "loop_cd_omega"):
+                    target.step_speculative_verify([5, 6], cache, loop_cd_mode="logits", loop_cd_omega=omega)
+                self._assert_cache_bits(cache, before)
+                with self.assertRaisesRegex(ValueError, "omega_max"):
+                    apply_loop_cd_logits(z3, z3, omega_max=omega)
 
     def test_invalid_loop_cd_arguments(self):
         z3 = np.zeros((2, 3), dtype=np.float32)

@@ -721,6 +721,37 @@ class ForwardOutput:
 # ---------------------------------------------------------------------------
 
 
+def _normalize_loop_cd_control_ids(
+    control_ids: Collection[int], vocab_size: int | None = None,
+) -> tuple[int, ...]:
+    """Return sorted unique Python integers, raising ValueError for invalid IDs."""
+    normalized = set()
+    for value in control_ids:
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+            raise ValueError("control_ids must contain nonnegative integers")
+        token_id = int(value)
+        if token_id < 0:
+            raise ValueError("control_ids must contain nonnegative integers")
+        if vocab_size is None or token_id < vocab_size:
+            normalized.add(token_id)
+    return tuple(sorted(normalized))
+
+
+def _validate_loop_cd_omega(omega: float, name: str) -> np.float32:
+    message = f"{name} must be a finite, nonnegative FP32 value"
+    if isinstance(omega, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        value = float(omega)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(message) from exc
+    with np.errstate(over="ignore"):
+        value_f32 = np.float32(value)
+    if not math.isfinite(value) or not np.isfinite(value_f32) or value < 0.0:
+        raise ValueError(message)
+    return value_f32
+
+
 def apply_loop_cd_logits(
     z3: np.ndarray,
     z1: np.ndarray,
@@ -730,44 +761,48 @@ def apply_loop_cd_logits(
     control_ids: Collection[int] = (),
     active_mask: Sequence[bool] | None = None,
 ) -> np.ndarray:
-    """Contrast two post-softcap FP32 logit matrices, ignoring out-of-range control IDs."""
+    """Contrast two post-softcap FP32 logit matrices, ignoring control IDs beyond the vocabulary."""
+    max_strength = _validate_loop_cd_omega(omega_max, "omega_max")
     z3 = np.asarray(z3, dtype=np.float32)
     z1 = np.asarray(z1, dtype=np.float32)
     if z3.ndim != 2 or z3.shape != z1.shape:
         raise ValueError("z3 and z1 must have matching 2D shapes")
-    if not math.isfinite(omega_max) or omega_max < 0.0:
-        raise ValueError("omega_max must be finite and nonnegative")
     rows, vocab = z3.shape
+    controls = _normalize_loop_cd_control_ids(control_ids, vocab)
     if active_mask is not None and len(active_mask) != rows:
         raise ValueError("active_mask length must match the number of rows")
 
     out = z3.copy()
-    if omega_max == 0.0 or vocab == 0:
+    if max_strength == 0.0 or vocab == 0:
         return out
 
-    controls = [i for i in control_ids if 0 <= i < vocab]
-    max_strength = np.float32(omega_max)
+    unprotected = np.ones(vocab, dtype=bool)
+    unprotected[list(controls)] = False
     for r, row in enumerate(z3):
         if active_mask is not None and not active_mask[r]:
             continue
         omega = max_strength
         if adaptive:
-            if not np.isfinite(row).all():
+            if np.isnan(row).any():
                 continue
-            m1 = row.max()
-            normalizer = np.sum(np.exp(row - m1), dtype=np.float32)
+            row_f64 = row.astype(np.float64)
+            m1 = row_f64.max()
+            if not np.isfinite(m1):
+                continue
+            m2 = np.partition(row_f64, -2)[-2] if vocab > 1 else -np.inf
+            normalizer = np.sum(np.exp(row_f64 - m1))
             if not np.isfinite(normalizer) or normalizer <= 0.0:
                 continue
-            p1 = np.float32(1.0) / normalizer
-            p2 = np.float32(0.0)
-            if vocab > 1:
-                m2 = np.partition(row, -2)[-2]
-                p2 = np.exp(np.float32(m2 - m1)) / normalizer
-            margin = float(np.clip(np.float32(p1 - p2), np.float32(0.0), np.float32(1.0)))
-            omega = max_strength * np.float32(1.0 - margin)
-        if omega != 0.0:
-            out[r] = row + omega * (row - z1[r])
-            out[r, controls] = row[controls]
+            diff = -np.expm1(m2 - m1) if np.isfinite(m2) else 1.0
+            margin = float(np.clip(diff / normalizer, 0.0, 1.0))
+            omega = np.float32(float(max_strength) * (1.0 - margin))
+        if omega > 0.0:
+            earlier = z1[r]
+            update_mask = unprotected & np.isfinite(row) & np.isfinite(earlier)
+            late_f64 = row[update_mask].astype(np.float64)
+            early_f64 = earlier[update_mask].astype(np.float64)
+            updated = late_f64 + np.float64(omega) * (late_f64 - early_f64)
+            out[r, update_mask] = updated.astype(np.float32)
     return out
 
 
@@ -1148,14 +1183,15 @@ class Inkling2Model:
         loop_cd_active_mask: Sequence[bool] | None = None,
     ) -> tuple[ForwardOutput, SpeculativeTransaction | None]:
         cfg = self.config
-        schedule = cfg.layer_schedule
-        loop = cfg.loop_config
         if loop_cd_mode not in ("off", "logits"):
             raise ValueError(f"Invalid loop_cd_mode: {loop_cd_mode!r}")
-        if not math.isfinite(loop_cd_omega) or loop_cd_omega < 0.0:
-            raise ValueError("loop_cd_omega must be finite and nonnegative")
-        if loop_cd_mode == "logits" and (loop is None or loop.num_passes < 2):
-            raise ValueError("LoopCD logits requires at least two loop passes")
+        omega = _validate_loop_cd_omega(loop_cd_omega, "loop_cd_omega")
+        loop = cfg.loop_config
+        if loop_cd_mode == "logits":
+            loop_cd_control_ids = _normalize_loop_cd_control_ids(loop_cd_control_ids, cfg.unpadded_vocab_size)
+            if loop is None or loop.num_passes < 2:
+                raise ValueError("LoopCD logits requires at least two loop passes")
+        schedule = cfg.layer_schedule
         if cache is not None and len(cache.visits) != len(schedule):
             raise ValueError(f"Expected {len(schedule)} visit caches, got {len(cache.visits)}")
 
@@ -1175,7 +1211,7 @@ class Inkling2Model:
         coda_start: int | None = None
         if (
             loop_cd_mode == "logits"
-            and loop_cd_omega > 0.0
+            and omega > 0.0
             and (loop_cd_active_mask is None or any(loop_cd_active_mask))
         ):
             assert loop is not None
@@ -1245,7 +1281,7 @@ class Inkling2Model:
             logits = apply_loop_cd_logits(
                 logits,
                 z1,
-                omega_max=loop_cd_omega,
+                omega_max=omega,
                 adaptive=loop_cd_adaptive,
                 control_ids=loop_cd_control_ids,
                 active_mask=loop_cd_active_mask,
