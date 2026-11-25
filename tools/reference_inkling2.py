@@ -22,7 +22,7 @@ import math
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Collection, Sequence
 
 import numpy as np
 
@@ -721,6 +721,56 @@ class ForwardOutput:
 # ---------------------------------------------------------------------------
 
 
+def apply_loop_cd_logits(
+    z3: np.ndarray,
+    z1: np.ndarray,
+    *,
+    omega_max: float = 0.5,
+    adaptive: bool = True,
+    control_ids: Collection[int] = (),
+    active_mask: Sequence[bool] | None = None,
+) -> np.ndarray:
+    """Contrast two post-softcap FP32 logit matrices, ignoring out-of-range control IDs."""
+    z3 = np.asarray(z3, dtype=np.float32)
+    z1 = np.asarray(z1, dtype=np.float32)
+    if z3.ndim != 2 or z3.shape != z1.shape:
+        raise ValueError("z3 and z1 must have matching 2D shapes")
+    if not math.isfinite(omega_max) or omega_max < 0.0:
+        raise ValueError("omega_max must be finite and nonnegative")
+    rows, vocab = z3.shape
+    if active_mask is not None and len(active_mask) != rows:
+        raise ValueError("active_mask length must match the number of rows")
+
+    out = z3.copy()
+    if omega_max == 0.0 or vocab == 0:
+        return out
+
+    controls = [i for i in control_ids if 0 <= i < vocab]
+    max_strength = np.float32(omega_max)
+    for r, row in enumerate(z3):
+        if active_mask is not None and not active_mask[r]:
+            continue
+        omega = max_strength
+        if adaptive:
+            if not np.isfinite(row).all():
+                continue
+            m1 = row.max()
+            normalizer = np.sum(np.exp(row - m1), dtype=np.float32)
+            if not np.isfinite(normalizer) or normalizer <= 0.0:
+                continue
+            p1 = np.float32(1.0) / normalizer
+            p2 = np.float32(0.0)
+            if vocab > 1:
+                m2 = np.partition(row, -2)[-2]
+                p2 = np.exp(np.float32(m2 - m1)) / normalizer
+            margin = float(np.clip(np.float32(p1 - p2), np.float32(0.0), np.float32(1.0)))
+            omega = max_strength * np.float32(1.0 - margin)
+        if omega != 0.0:
+            out[r] = row + omega * (row - z1[r])
+            out[r, controls] = row[controls]
+    return out
+
+
 def _attention_residual(
     blocks: list[np.ndarray],
     partial: np.ndarray,
@@ -1054,15 +1104,58 @@ class Inkling2Model:
         ).astype(np.float32)
         return bf16_round(residual + mlp_conv)
 
+    def _final_hidden(self, x: np.ndarray, blocks: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+        cfg = self.config
+        pre_norm = _attention_residual(
+            blocks, x, self.weights.final_input_query, cfg.attn_res_normalize_values, 1e-6
+        )[:, 0, :]
+        normalized = bf16_round(rms_norm(pre_norm, self.weights.norm, cfg.rms_norm_eps))
+        return pre_norm, normalized
+
+    def _unembed_logits(self, normalized: np.ndarray) -> np.ndarray:
+        cfg = self.config
+        logits = _matmul_f32(normalized, self.weights.unembed.T)
+        if cfg.final_logit_softcapping:
+            cap = np.float32(cfg.final_logit_softcapping)
+            logits = (np.tanh(logits / cap) * cap).astype(np.float32)
+        return logits[:, : cfg.unpadded_vocab_size]
+
+    def _run_coda_logits(
+        self,
+        x: np.ndarray,
+        blocks: list[np.ndarray],
+        coda_caches: list[VisitCache] | None,
+    ) -> np.ndarray:
+        cfg = self.config
+        assert cfg.loop_config is not None
+        for i, layer_idx in enumerate(range(cfg.loop_config.core_end, cfg.num_hidden_layers)):
+            visit_cache = coda_caches[i] if coda_caches is not None else None
+            x = self._decoder_layer(self.weights.layers[layer_idx], x, blocks, visit_cache, None, None)
+        _, normalized = self._final_hidden(x, blocks)
+        return self._unembed_logits(normalized)
+
     def _forward_impl(
         self,
         token_ids: Sequence[int] | np.ndarray,
         cache: Inkling2Cache | None,
         capture_layer_ids: Sequence[int] | None,
         record_transaction: bool,
+        *,
+        loop_cd_mode: str = "off",
+        loop_cd_omega: float = 0.0,
+        loop_cd_adaptive: bool = True,
+        loop_cd_control_ids: Collection[int] = (),
+        loop_cd_active_mask: Sequence[bool] | None = None,
     ) -> tuple[ForwardOutput, SpeculativeTransaction | None]:
         cfg = self.config
         schedule = cfg.layer_schedule
+        loop = cfg.loop_config
+        if loop_cd_mode not in ("off", "logits"):
+            raise ValueError(f"Invalid loop_cd_mode: {loop_cd_mode!r}")
+        if not math.isfinite(loop_cd_omega) or loop_cd_omega < 0.0:
+            raise ValueError("loop_cd_omega must be finite and nonnegative")
+        if loop_cd_mode == "logits" and (loop is None or loop.num_passes < 2):
+            raise ValueError("LoopCD logits requires at least two loop passes")
         if cache is not None and len(cache.visits) != len(schedule):
             raise ValueError(f"Expected {len(schedule)} visit caches, got {len(cache.visits)}")
 
@@ -1076,10 +1169,24 @@ class Inkling2Model:
 
         x = self.embed(token_ids)
         t_len = x.shape[0]
+        if loop_cd_active_mask is not None and len(loop_cd_active_mask) != t_len:
+            raise ValueError("loop_cd_active_mask length must match the number of tokens")
+
+        coda_start: int | None = None
+        if (
+            loop_cd_mode == "logits"
+            and loop_cd_omega > 0.0
+            and (loop_cd_active_mask is None or any(loop_cd_active_mask))
+        ):
+            assert loop is not None
+            coda_start = loop.core_start + loop.num_passes * (loop.core_end - loop.core_start)
+            assert schedule[coda_start:] == list(range(loop.core_end, cfg.num_hidden_layers))
+
         blocks: list[np.ndarray] = []
-        loop = cfg.loop_config
         pre_loop: tuple[np.ndarray, list[np.ndarray]] | None = None
         previous: tuple[list[np.ndarray], np.ndarray] | None = None
+        pass0: tuple[np.ndarray, list[np.ndarray]] | None = None
+        z1: np.ndarray | None = None
 
         txn: SpeculativeTransaction | None = None
         if record_transaction:
@@ -1104,6 +1211,8 @@ class Inkling2Model:
                 if pre_loop is None:
                     pre_loop = (x, list(blocks))
                 else:
+                    if coda_start is not None and previous is None:
+                        pass0 = (x.copy(), [b.copy() for b in blocks])
                     previous = (blocks[len(pre_loop[1]) + 1 :], x)
                     x, blocks = pre_loop[0], list(pre_loop[1])
             if previous is not None and loop is not None and layer_idx < loop.core_end:
@@ -1120,20 +1229,27 @@ class Inkling2Model:
             v_cache = cache.visits[visit_idx] if cache is not None else None
             v_txn = txn.visits[visit_idx] if txn is not None else None
             x = self._decoder_layer(layer, x, blocks, v_cache, messages, v_txn)
+            if coda_start is not None and visit_idx + 1 == coda_start:
+                # The coda's pre-step history is still available, even with an empty coda.
+                assert pass0 is not None
+                coda_caches = [v.clone() for v in cache.visits[coda_start:]] if cache is not None else None
+                z1 = self._run_coda_logits(*pass0, coda_caches)
 
-        pre_norm = _attention_residual(
-            blocks, x, self.weights.final_input_query, cfg.attn_res_normalize_values, 1e-6
-        )[:, 0, :]
-        normalized = bf16_round(rms_norm(pre_norm, self.weights.norm, cfg.rms_norm_eps))
+        pre_norm, normalized = self._final_hidden(x, blocks)
         if len(schedule) in requested:
             captures[len(schedule)] = normalized.copy()
 
         # Logits in FP32 from BF16-rounded normalized hidden + unembed, softcap, unpadded slice.
-        logits = _matmul_f32(normalized, self.weights.unembed.T)
-        if cfg.final_logit_softcapping:
-            cap = np.float32(cfg.final_logit_softcapping)
-            logits = (np.tanh(logits / cap) * cap).astype(np.float32)
-        logits = logits[:, : cfg.unpadded_vocab_size]
+        logits = self._unembed_logits(normalized)
+        if z1 is not None:
+            logits = apply_loop_cd_logits(
+                logits,
+                z1,
+                omega_max=loop_cd_omega,
+                adaptive=loop_cd_adaptive,
+                control_ids=loop_cd_control_ids,
+                active_mask=loop_cd_active_mask,
+            )
 
         out = ForwardOutput(
             logits=logits,
@@ -1148,8 +1264,24 @@ class Inkling2Model:
         token_ids: Sequence[int] | np.ndarray,
         cache: Inkling2Cache | None = None,
         capture_layer_ids: Sequence[int] | None = None,
+        *,
+        loop_cd_mode: str = "off",
+        loop_cd_omega: float = 0.0,
+        loop_cd_adaptive: bool = True,
+        loop_cd_control_ids: Collection[int] = (),
+        loop_cd_active_mask: Sequence[bool] | None = None,
     ) -> ForwardOutput:
-        out, _ = self._forward_impl(token_ids, cache, capture_layer_ids, record_transaction=False)
+        out, _ = self._forward_impl(
+            token_ids,
+            cache,
+            capture_layer_ids,
+            record_transaction=False,
+            loop_cd_mode=loop_cd_mode,
+            loop_cd_omega=loop_cd_omega,
+            loop_cd_adaptive=loop_cd_adaptive,
+            loop_cd_control_ids=loop_cd_control_ids,
+            loop_cd_active_mask=loop_cd_active_mask,
+        )
         return out
 
     def step_decode(
@@ -1157,8 +1289,24 @@ class Inkling2Model:
         token_id: int,
         cache: Inkling2Cache,
         capture_layer_ids: Sequence[int] | None = None,
+        *,
+        loop_cd_mode: str = "off",
+        loop_cd_omega: float = 0.0,
+        loop_cd_adaptive: bool = True,
+        loop_cd_control_ids: Collection[int] = (),
+        loop_cd_active_mask: Sequence[bool] | None = None,
     ) -> ForwardOutput:
-        out, _ = self._forward_impl([int(token_id)], cache, capture_layer_ids, record_transaction=False)
+        out, _ = self._forward_impl(
+            [int(token_id)],
+            cache,
+            capture_layer_ids,
+            record_transaction=False,
+            loop_cd_mode=loop_cd_mode,
+            loop_cd_omega=loop_cd_omega,
+            loop_cd_adaptive=loop_cd_adaptive,
+            loop_cd_control_ids=loop_cd_control_ids,
+            loop_cd_active_mask=loop_cd_active_mask,
+        )
         return out
 
     def step_speculative_verify(
@@ -1166,8 +1314,24 @@ class Inkling2Model:
         token_ids: Sequence[int] | np.ndarray,
         cache: Inkling2Cache,
         capture_layer_ids: Sequence[int] | None = None,
+        *,
+        loop_cd_mode: str = "off",
+        loop_cd_omega: float = 0.0,
+        loop_cd_adaptive: bool = True,
+        loop_cd_control_ids: Collection[int] = (),
+        loop_cd_active_mask: Sequence[bool] | None = None,
     ) -> tuple[ForwardOutput, SpeculativeTransaction]:
-        out, txn = self._forward_impl(token_ids, cache, capture_layer_ids, record_transaction=True)
+        out, txn = self._forward_impl(
+            token_ids,
+            cache,
+            capture_layer_ids,
+            record_transaction=True,
+            loop_cd_mode=loop_cd_mode,
+            loop_cd_omega=loop_cd_omega,
+            loop_cd_adaptive=loop_cd_adaptive,
+            loop_cd_control_ids=loop_cd_control_ids,
+            loop_cd_active_mask=loop_cd_active_mask,
+        )
         assert txn is not None
         return out, txn
 

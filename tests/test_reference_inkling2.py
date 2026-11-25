@@ -4,7 +4,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -15,10 +17,13 @@ from reference_inkling2 import (  # noqa: E402
     DSparkCache,
     Inkling2Cache,
     Inkling2Config,
+    Inkling2Model,
     LoopConfig,
+    VisitCache,
     _attention_residual,
     _dynamic_short_conv,
     _static_short_conv,
+    apply_loop_cd_logits,
     apply_rope_neox,
     bf16_round,
     build_mini_inkling2_and_dspark,
@@ -133,6 +138,190 @@ class Inkling2PrimitivesTest(unittest.TestCase):
         # RoPE at offset=0 is identity
         v = bf16_round(np.array([[[1.0, 2.0, 3.0, 4.0]]], dtype=np.float32))
         np.testing.assert_array_equal(apply_rope_neox(v, offset=0, rope_theta=1e6), v)
+
+
+class Inkling2LoopCDTest(unittest.TestCase):
+    def _assert_bits(self, actual, expected):
+        self.assertEqual(actual.dtype, np.float32)
+        self.assertTrue(np.array_equal(actual.view(np.uint32), expected.view(np.uint32)))
+
+    def _assert_cache_bits(self, actual, expected):
+        self.assertEqual(len(actual.visits), len(expected.visits))
+        for i, (a, b) in enumerate(zip(actual.visits, expected.visits)):
+            with self.subTest(visit=i):
+                self.assertEqual(a.offset, b.offset)
+                self._assert_bits(a.k, b.k)
+                self._assert_bits(a.v, b.v)
+                self.assertEqual(len(a.conv_states), len(b.conv_states))
+                self.assertEqual(len(a.conv_states), 4)
+                for state, baseline_state in zip(a.conv_states, b.conv_states):
+                    self._assert_bits(state, baseline_state)
+
+    def test_adaptive_strength(self):
+        log2 = np.float32(np.log(2))
+        z3 = np.array([
+            [30, -30, -30, -30],
+            [2, 0, 2, -2],
+            [0, -log2, -log2, -2 * log2],
+        ], dtype=np.float32)
+        z1 = np.ones_like(z3)
+        z = np.float32(2.25)
+        margin = np.float32(1) / z - np.float32(0.5) / z
+        strength = np.float32(0.5) * np.float32(1.0 - float(margin))
+        out = apply_loop_cd_logits(z3, z1)
+        self._assert_bits(out[0], z3[0])
+        self._assert_bits(out[1], z3[1] + np.float32(0.5) * (z3[1] - z1[1]))
+        self._assert_bits(out[2], z3[2] + strength * (z3[2] - z1[2]))
+
+        singleton = np.array([[-0.0]], dtype=np.float32)
+        self._assert_bits(apply_loop_cd_logits(singleton, np.full_like(singleton, np.nan)), singleton)
+        empty_vocab = np.empty((2, 0), dtype=np.float32)
+        self._assert_bits(apply_loop_cd_logits(empty_vocab, empty_vocab), empty_vocab)
+
+    def test_adaptive_preserves_nonfinite_rows(self):
+        z3 = np.array([[0.0, -0.0], [np.inf, 1.0], [-np.inf, -0.0]], dtype=np.float32)
+        z3.view(np.uint32)[0, 0] = 0x7FC0ABCD
+        self._assert_bits(apply_loop_cd_logits(z3, np.ones_like(z3)), z3)
+
+    def test_fixed_strength_preserves_controls_inactive_rows_and_inputs(self):
+        z3 = np.array([[-0.0, 2.0, -0.0, -4.0], [-0.0, 1.0, 2.0, 3.0]], dtype=np.float32)
+        z1 = np.array([[1.0, 1.0, 1.0, 1.0], [np.nan, 0.0, 0.0, 0.0]], dtype=np.float32)
+        orig_z3, orig_z1 = z3.copy(), z1.copy()
+        out = apply_loop_cd_logits(
+            z3, z1, omega_max=0.25, adaptive=False, control_ids={0, 2, -1, 4}, active_mask=[True, False]
+        )
+        self._assert_bits(out, np.array([[-0.0, 2.25, -0.0, -5.25], [-0.0, 1.0, 2.0, 3.0]], dtype=np.float32))
+        self._assert_bits(z3, orig_z3)
+        self._assert_bits(z1, orig_z1)
+        self.assertFalse(np.shares_memory(out, z3))
+        self.assertFalse(np.shares_memory(out, z1))
+
+    def test_off_zero_and_all_inactive_skip_coda(self):
+        target, _ = build_mini_inkling2_and_dspark()
+        tokens = [3, 5, 7]
+        baseline_cache = Inkling2Cache.empty(target.config)
+        baseline = target.step_prefill(tokens, baseline_cache)
+        for kwargs in (
+            dict(loop_cd_mode="off", loop_cd_omega=0.5),
+            dict(loop_cd_mode="logits", loop_cd_omega=0.0),
+            dict(loop_cd_mode="logits", loop_cd_omega=0.5, loop_cd_active_mask=[False] * 3),
+        ):
+            with self.subTest(**kwargs):
+                cache = Inkling2Cache.empty(target.config)
+                with patch.object(VisitCache, "clone") as clone, patch.object(target, "_run_coda_logits") as coda:
+                    out = target.step_prefill(tokens, cache, **kwargs)
+                clone.assert_not_called()
+                coda.assert_not_called()
+                self._assert_bits(out.logits, baseline.logits)
+                self._assert_cache_bits(cache, baseline_cache)
+
+    def test_uncached_prefill_with_and_without_coda_layers(self):
+        tokens = [2, 5, 8]
+        for layers in (4, 6):
+            with self.subTest(layers=layers):
+                target, _ = build_mini_inkling2_and_dspark(num_hidden_layers=layers, num_passes=2)
+                first_pass = Inkling2Model(
+                    replace(target.config, loop_config=replace(target.config.loop_config, num_passes=1)),
+                    target.weights,
+                )
+                z1 = first_pass.step_prefill(tokens).logits
+                z3 = target.step_prefill(tokens).logits
+                guided = target.step_prefill(
+                    tokens, loop_cd_mode="logits", loop_cd_omega=0.5, loop_cd_adaptive=False
+                )
+                self.assertFalse(np.array_equal(z3, z1))
+                self._assert_bits(guided.logits, apply_loop_cd_logits(z3, z1, adaptive=False))
+
+    def test_cached_sequence_with_mixed_verify_mask_and_rollback(self):
+        target, _ = build_mini_inkling2_and_dspark(
+            seed=11, num_hidden_layers=24, core_start=6, core_end=18, n_layers_per_attn_res_block=6
+        )
+        cfg = target.config
+        first_pass = Inkling2Model(replace(cfg, loop_config=replace(cfg.loop_config, num_passes=1)), target.weights)
+        baseline_cache = Inkling2Cache.empty(cfg)
+        guided_cache = Inkling2Cache.empty(cfg)
+        self.assertEqual(len(guided_cache.visits), 48)
+        options = dict(loop_cd_mode="logits", loop_cd_omega=0.5, loop_cd_control_ids={0, 3})
+        target.step_prefill([1, 2, 3, 4], baseline_cache)
+        target.step_prefill([1, 2, 3, 4], guided_cache, **options)
+        self._assert_cache_bits(guided_cache, baseline_cache)
+        target.step_decode(5, baseline_cache)
+        target.step_decode(5, guided_cache, **options)
+        self._assert_cache_bits(guided_cache, baseline_cache)
+
+        tokens = [6, 7, 8, 9]
+        active_mask = [False, False, True, True]
+        taps = [48, 42, 18, 1, 47]
+        pre_step_visits = baseline_cache.clone().visits
+        one_pass_cache = Inkling2Cache(pre_step_visits[:18] + pre_step_visits[42:])
+        z1 = first_pass.step_prefill(tokens, one_pass_cache).logits
+        baseline, baseline_txn = target.step_speculative_verify(tokens, baseline_cache, taps)
+        with patch.object(VisitCache, "clone", autospec=True, side_effect=VisitCache.clone) as clone:
+            guided, guided_txn = target.step_speculative_verify(
+                tokens, guided_cache, taps, loop_cd_active_mask=active_mask, **options
+            )
+        self.assertEqual(clone.call_count, 6)
+        for call, visit in zip(clone.call_args_list, guided_cache.visits[42:]):
+            self.assertIs(call.args[0], visit)
+        expected = apply_loop_cd_logits(
+            baseline.logits, z1, control_ids=options["loop_cd_control_ids"], active_mask=active_mask
+        )
+        self._assert_bits(guided.logits[:2], baseline.logits[:2])
+        self._assert_bits(guided.logits[2:], expected[2:])
+        self.assertFalse(np.array_equal(guided.logits[2:], baseline.logits[2:]))
+        self._assert_bits(guided.pre_norm, baseline.pre_norm)
+        self._assert_bits(guided.normalized, baseline.normalized)
+        self.assertEqual(len(guided.captures), len(taps))
+        for a, b in zip(guided.captures, baseline.captures):
+            self._assert_bits(a, b)
+        self._assert_cache_bits(guided_cache, baseline_cache)
+
+        self.assertEqual(guided_txn.num_tokens, baseline_txn.num_tokens)
+        self.assertEqual(len(guided_txn.visits), 48)
+        for a, b in zip(guided_txn.visits, baseline_txn.visits):
+            self.assertEqual(a.prev_offset, b.prev_offset)
+            for field in ("prev_k", "prev_v", "new_k", "new_v"):
+                self._assert_bits(getattr(a, field), getattr(b, field))
+            self.assertEqual(len(a.conv_windows), 4)
+            for a_window, b_window in zip(a.conv_windows, b.conv_windows):
+                self._assert_bits(a_window, b_window)
+
+        target.rollback(baseline_cache, baseline_txn, accepted=2)
+        target.rollback(guided_cache, guided_txn, accepted=2)
+        self._assert_cache_bits(guided_cache, baseline_cache)
+        target.step_decode(10, baseline_cache)
+        target.step_decode(10, guided_cache, **options)
+        self._assert_cache_bits(guided_cache, baseline_cache)
+
+    def test_invalid_loop_cd_arguments(self):
+        z3 = np.zeros((2, 3), dtype=np.float32)
+        for malformed in (z3[0], z3[:, :2]):
+            with self.assertRaisesRegex(ValueError, "matching 2D shapes"):
+                apply_loop_cd_logits(z3, malformed)
+        with self.assertRaisesRegex(ValueError, "matching 2D shapes"):
+            apply_loop_cd_logits(z3[0], z3[0])
+        with self.assertRaisesRegex(ValueError, "active_mask length"):
+            apply_loop_cd_logits(z3, z3, active_mask=[True])
+
+        target, _ = build_mini_inkling2_and_dspark()
+        cache = Inkling2Cache.empty(target.config)
+        with self.assertRaisesRegex(ValueError, "loop_cd_mode"):
+            target.step_prefill([1], loop_cd_mode="bogus")
+        for omega in (-0.5, float("nan"), float("inf")):
+            with self.subTest(omega=omega):
+                with self.assertRaisesRegex(ValueError, "omega_max"):
+                    apply_loop_cd_logits(z3, z3, omega_max=omega)
+                with self.assertRaisesRegex(ValueError, "loop_cd_omega"):
+                    target.step_decode(1, cache, loop_cd_mode="logits", loop_cd_omega=omega)
+        with self.assertRaisesRegex(ValueError, "loop_cd_active_mask length"):
+            target.step_decode(1, cache, loop_cd_mode="logits", loop_cd_active_mask=[True, True])
+        with self.assertRaisesRegex(ValueError, "loop_cd_active_mask length"):
+            target.step_speculative_verify([1, 2], cache, loop_cd_mode="logits", loop_cd_active_mask=[False])
+        for loop in (None, replace(target.config.loop_config, num_passes=1)):
+            model = Inkling2Model(replace(target.config, loop_config=loop), target.weights)
+            with self.assertRaisesRegex(ValueError, "at least two loop passes"):
+                model.step_prefill([1], loop_cd_mode="logits")
+        self.assertTrue(all(visit.offset == 0 for visit in cache.visits))
 
 
 class Inkling2EndToEndTest(unittest.TestCase):
