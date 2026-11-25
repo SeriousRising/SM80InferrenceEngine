@@ -727,7 +727,7 @@ def _normalize_loop_cd_control_ids(
     """Return sorted unique Python integers, raising ValueError for invalid IDs."""
     normalized = set()
     for value in control_ids:
-        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        if not isinstance(value, (int, np.integer)) or isinstance(value, (bool, np.bool_, np.timedelta64)):
             raise ValueError("control_ids must contain nonnegative integers")
         token_id = int(value)
         if token_id < 0:
@@ -739,7 +739,9 @@ def _normalize_loop_cd_control_ids(
 
 def _validate_loop_cd_omega(omega: float, name: str) -> np.float32:
     message = f"{name} must be a finite, nonnegative FP32 value"
-    if isinstance(omega, (bool, np.bool_)):
+    if not isinstance(omega, (int, float, np.integer, np.floating)) or isinstance(
+        omega, (bool, np.bool_, np.timedelta64)
+    ):
         raise ValueError(message)
     try:
         value = float(omega)
@@ -781,27 +783,31 @@ def apply_loop_cd_logits(
     for r, row in enumerate(z3):
         if active_mask is not None and not active_mask[r]:
             continue
-        omega = max_strength
+        omega = float(max_strength)
         if adaptive:
-            if np.isnan(row).any():
+            if vocab == 1 or np.isnan(row).any():
                 continue
             row_f64 = row.astype(np.float64)
-            m1 = row_f64.max()
-            if not np.isfinite(m1):
+            i1 = int(np.argmax(row_f64))
+            m1 = row_f64[i1]
+            if not math.isfinite(m1):
                 continue
-            m2 = np.partition(row_f64, -2)[-2] if vocab > 1 else -np.inf
-            normalizer = np.sum(np.exp(row_f64 - m1))
-            if not np.isfinite(normalizer) or normalizer <= 0.0:
+            others = np.delete(row_f64, i1)
+            m2 = float(np.max(others))
+            s_rest = float(np.sum(np.exp(others - m1)))
+            exp_m2 = float(np.exp(m2 - m1))
+            normalizer = 1.0 + s_rest
+            if not math.isfinite(normalizer) or normalizer <= 0.0:
                 continue
-            diff = -np.expm1(m2 - m1) if np.isfinite(m2) else 1.0
-            margin = float(np.clip(diff / normalizer, 0.0, 1.0))
-            omega = np.float32(float(max_strength) * (1.0 - margin))
+            # Sum the softmax tail directly to keep it when the margin rounds to 1.
+            one_minus_margin = min(max((s_rest + exp_m2) / normalizer, 0.0), 1.0)
+            omega *= one_minus_margin
         if omega > 0.0:
             earlier = z1[r]
             update_mask = unprotected & np.isfinite(row) & np.isfinite(earlier)
             late_f64 = row[update_mask].astype(np.float64)
             early_f64 = earlier[update_mask].astype(np.float64)
-            updated = late_f64 + np.float64(omega) * (late_f64 - early_f64)
+            updated = late_f64 + omega * (late_f64 - early_f64)
             out[r, update_mask] = updated.astype(np.float32)
     return out
 

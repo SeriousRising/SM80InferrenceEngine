@@ -165,12 +165,14 @@ class Inkling2LoopCDTest(unittest.TestCase):
             [0, -log2, -log2, -2 * log2],
         ], dtype=np.float32)
         z1 = np.ones_like(z3)
-        strength = np.float32(0.5 * (1.0 - 0.5 / 2.25))
         out = apply_loop_cd_logits(z3, z1)
         self._assert_bits(out[0], z3[0])
         self._assert_bits(out[1], np.array([2.5, -0.5, 2.5, -3.5], dtype=np.float32))
         row = z3[2].astype(np.float64)
-        self._assert_bits(out[2], (row + np.float64(strength) * (row - 1.0)).astype(np.float32))
+        p1 = 1.0 / math.fsum(math.exp(logit) for logit in row)
+        p2 = math.exp(-float(log2)) * p1
+        strength = 0.5 * (1.0 - (p1 - p2))
+        self._assert_bits(out[2], (row + strength * (row - 1.0)).astype(np.float32))
 
         singleton = np.array([[-0.0]], dtype=np.float32)
         self._assert_bits(apply_loop_cd_logits(singleton, np.full_like(singleton, np.nan)), singleton)
@@ -185,9 +187,9 @@ class Inkling2LoopCDTest(unittest.TestCase):
 
     def test_adaptive_contrasts_finite_logits_with_negative_infinity_in_row(self):
         z3 = np.array([[0.0, -np.inf, 0.0], [0.0, -np.inf, -1.0]], dtype=np.float32)
-        omega = np.float32(0.5 * (1.0 - (1.0 - math.exp(-1.0)) / (1.0 + math.exp(-1.0))))
+        omega = 0.5 * (1.0 - (1.0 - math.exp(-1.0)) / (1.0 + math.exp(-1.0)))
         expected = np.array(
-            [[-0.5, -np.inf, -0.5], [-omega, -np.inf, -1.0 - 2.0 * float(omega)]], dtype=np.float32
+            [[-0.5, -np.inf, -0.5], [-omega, -np.inf, -1.0 - 2.0 * omega]], dtype=np.float32
         )
         with np.errstate(invalid="raise", over="raise"):
             self._assert_bits(apply_loop_cd_logits(z3, np.ones_like(z3)), expected)
@@ -216,6 +218,15 @@ class Inkling2LoopCDTest(unittest.TestCase):
             out = apply_loop_cd_logits(z3, -z3, omega_max=0.1)
         self.assertTrue(np.isfinite(out).all())
         np.testing.assert_allclose(out, 2.4e38, rtol=1e-7, atol=0.0)
+
+    def test_adaptive_contrast_preserves_small_softmax_tail(self):
+        for gap, expected in ((50.0, [3.8574995e16, 3.8574995e16]), (120.0, [1.5335296e-14, -120.0])):
+            with self.subTest(gap=gap):
+                z3 = np.array([[0.0, -gap]], dtype=np.float32)
+                z1 = np.full_like(z3, -2e38)
+                out = apply_loop_cd_logits(z3, z1, omega_max=0.5)
+                self.assertTrue(np.isfinite(out).all())
+                np.testing.assert_allclose(out, [expected], rtol=1e-6, atol=0.0)
 
     def test_fixed_strength_preserves_controls_inactive_rows_and_inputs(self):
         z3 = np.array([[-0.0, 2.0, -0.0, -4.0], [-0.0, 1.0, 2.0, 3.0]], dtype=np.float32)
@@ -347,7 +358,8 @@ class Inkling2LoopCDTest(unittest.TestCase):
         self.assertEqual(len(before.visits), 48)
         z3 = np.zeros((2, 3), dtype=np.float32)
 
-        for controls in ([1.0], [True], [np.bool_(True)], [-1], ["1"]):
+        for invalid_id in (1.0, True, np.bool_(True), -1, "1", np.timedelta64(1, "ns"), np.timedelta64(1, "s")):
+            controls = [invalid_id]
             for omega, mask in ((0.5, None), (0.0, None), (0.5, [False, False])):
                 with self.subTest(controls=controls, omega=omega, mask=mask):
                     cache = before.clone()
@@ -360,7 +372,7 @@ class Inkling2LoopCDTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "control_ids"):
                         apply_loop_cd_logits(z3, z3, control_ids=controls, omega_max=omega, active_mask=mask)
 
-        for omega in (1e39, True, np.bool_(False), -0.1, float("nan")):
+        for omega in (1e39, True, np.bool_(False), -0.1, float("nan"), "0.5", None, np.timedelta64(1, "ns")):
             with self.subTest(omega=omega), np.errstate(invalid="raise", over="raise"):
                 cache = before.clone()
                 with self.assertRaisesRegex(ValueError, "loop_cd_omega"):
