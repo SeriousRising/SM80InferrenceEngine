@@ -2033,7 +2033,7 @@ DEFAULT_CASES.extend(group for group, _ in IK47_CHECKS)
 DEFAULT_CASES.append({
     "group": "loop_cd_logits",
     "kernels": [LOOP_CD_STATS, LOOP_CD_APPLY],
-    "cases": [*LOOP_CD_CASES, {"case": "invalid_dimensions"}],
+    "cases": [*LOOP_CD_CASES, {"case": "launch_guards"}],
 })
 
 

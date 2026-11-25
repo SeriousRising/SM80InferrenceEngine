@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -965,8 +966,8 @@ KERNEL_CONFIGS.extend([
     (
         LOOP_CD_STATS, LOOP_CD_CUBIN_NAME,
         [("z3_ptr", "*fp32"), ("row_active_mask_ptr", "*u8"), ("part_stats_ptr", "*fp32"),
-         ("M", "i32"), ("V_stride", "i32"), ("V_active", "i32"), ("cap", "fp32")],
-        NUM_WARPS, 0, "(splits, M, 1)", LOOP_CD_CONSTEXPRS,
+         ("splits", "i32"), ("M", "i32"), ("V_stride", "i32"), ("V_active", "i32"), ("cap", "fp32")],
+        NUM_WARPS, 0, "(64, M, 1)", LOOP_CD_CONSTEXPRS,
     ),
     (
         LOOP_CD_APPLY, LOOP_CD_CUBIN_NAME,
@@ -974,7 +975,7 @@ KERNEL_CONFIGS.extend([
          ("row_active_mask_ptr", "*u8"), ("part_stats_ptr", "*fp32"), ("omega_max", "fp32"),
          ("adaptive", "i32"), ("cap", "fp32"), ("splits", "i32"), ("M", "i32"),
          ("V_stride", "i32"), ("V_active", "i32")],
-        NUM_WARPS, 0, "(splits, M, 1)", LOOP_CD_CONSTEXPRS,
+        NUM_WARPS, 0, "(64, M, 1)", LOOP_CD_CONSTEXPRS,
     ),
 ])
 LOOP_CD_RESOURCE_LIMITS = dict.fromkeys((LOOP_CD_STATS, LOOP_CD_APPLY), (48, 512))
@@ -1114,7 +1115,7 @@ def verify_ptxas_stats(
 
 
 def compile_cubin(
-    nvcc: str, source: Path, output: Path
+    nvcc: str, source: Path, output: Path, *, defines: tuple[str, ...] = ()
 ) -> tuple[str, dict[str, dict[str, int]]]:
     proc = subprocess.run(
         [
@@ -1125,6 +1126,7 @@ def compile_cubin(
             "-arch=sm_80",
             "-cubin",
             "--ptxas-options=-v",
+            *(f"-D{define}" for define in defines),
             "-o",
             str(output),
             str(source),
@@ -1406,6 +1408,12 @@ def execute_ik55(pack: Path, device_index: int) -> None:
         print(json.dumps({"group": "ik55_attention", **case, "parity": "passed"}))
 
 
+LOOP_CD_PRECISION_CASES = (
+    dict(case="many_small_contributions", active=UNPADDED_VOCAB_SIZE, splits=64, cap=0.0),
+    dict(case="many_small_contributions", active=UNPADDED_VOCAB_SIZE, splits=1, cap=0.0),
+    dict(case="near_tied_top_two", active=3, splits=4, cap=0.0),
+)
+
 LOOP_CD_CASES = (
     dict(case="full_vocab", m=4, active=UNPADDED_VOCAB_SIZE, stride=VOCAB_SIZE, splits=64),
     dict(case="tied_top_two", active=3, splits=4),
@@ -1418,6 +1426,7 @@ LOOP_CD_CASES = (
     dict(case="infinity_without_cap", active=19, splits=2, cap=0.0),
     dict(case="infinity_with_cap", active=19, splits=2),
     dict(case="zero_omega", active=7, splits=2, cap=0.0, omega_max=0.0, have_stats=False),
+    *LOOP_CD_PRECISION_CASES,
 )
 
 
@@ -1430,8 +1439,8 @@ def _loop_cd_softcap(values: Any, cap: float) -> Any:
 def check_loop_cd_logits(
     io: Any, *, case: str, active: int, splits: int, m: int = 1, stride: int | None = None,
     cap: float = 30.0, omega_max: float = 0.5, adaptive: int = 1, have_stats: bool = True,
-    host_softcap: Any = None,
-) -> None:
+    margin_io: Any, host_softcap: Any = None,
+) -> dict[str, int]:
     import numpy as np
 
     stride = active + 5 if stride is None else stride
@@ -1451,6 +1460,14 @@ def check_loop_cd_logits(
         ctrl_bits = io.upload(packed.view(np.int32))
     elif case == "tied_top_two":
         z3[0, :active] = [5.0, -3.0, 5.0]
+    elif case == "near_tied_top_two":
+        z3[0, :active] = [0.0, -1e-6, -2.0]
+    elif case == "many_small_contributions":
+        z3[0, :active] = -20.0
+        chunk = (active + splits - 1) // splits
+        for start in range(0, active, chunk):
+            z3[0, start:min(start + 256, active)] = -2.0
+        z3[0, 0] = 0.0
     elif case == "sharp_peak":
         z3[0, :active] = [0.0, 200.0, -200.0]
     elif case == "wide_logits":
@@ -1467,45 +1484,66 @@ def check_loop_cd_logits(
     input_d = io.upload(z3)
     part_d = None
     s3 = _loop_cd_softcap(z3[:, :active], cap)
+    # Reference the FP64 reduction to the FP32 logits produced by the same scalar softcap.
+    if cap <= 0.0:
+        capped = s3
+    elif host_softcap is not None:
+        capped = host_softcap(z3[:, :active], cap)
+    else:
+        cap_only = io.upload(z3)
+        io.launch(LOOP_CD_APPLY, grid, cap_only, None, None, None, None, 0.0, 0, cap, splits, *shape)
+        capped = io.download(cap_only)[:, :active]
     if adaptive and have_stats:
         sentinels = np.full((m, splits, 4), -999, dtype=np.float32)
         part_d = io.upload(sentinels)
-        io.launch(LOOP_CD_STATS, grid, input_d, row_mask, part_d, *shape, cap)
+        io.launch(LOOP_CD_STATS, grid, input_d, row_mask, part_d, splits, *shape, cap)
         parts = io.download(part_d)
         np.testing.assert_array_equal(parts[~enabled], sentinels[~enabled])
         chunk = (active + splits - 1) // splits
         for split in range(splits):
-            segment = s3[enabled, split * chunk:(split + 1) * chunk]
-            np.testing.assert_array_equal(parts[enabled, split, 3], np.any(~np.isfinite(segment), axis=1))
+            segment = capped[enabled, split * chunk:(split + 1) * chunk]
+            records = parts[enabled, split]
+            bad = np.any(~np.isfinite(segment), axis=1)
+            np.testing.assert_array_equal(np.isnan(records[:, 0]), bad)
+            np.testing.assert_array_equal(records[bad].view(np.uint32),
+                                          np.broadcast_to([0x7FC00000, 0xFF800000, 0, 0], (bad.sum(), 4)))
             if segment.shape[1] == 0:
                 empty = np.broadcast_to(np.array([-np.inf, -np.inf, 0, 0], np.float32),
                                         parts[enabled, split].shape)
                 np.testing.assert_array_equal(parts[enabled, split], empty)
 
     expected_omega = np.zeros(m, dtype=np.float32)
+    expected_margin = np.zeros(m, dtype=np.float32)
     if not adaptive:
         expected_omega[enabled] = omega_max
     elif have_stats:
         for row in np.flatnonzero(enabled):
-            values = s3[row]
+            values = capped[row].astype(np.float64)
             if not np.all(np.isfinite(values)):
                 continue
             top = np.partition(values, -2)[-2:] if active > 1 else values
             maximum = top[-1]
-            total = np.sum(np.exp(values - maximum), dtype=np.float32)
-            p1 = np.float32(1.0) / total
-            p2 = np.exp(top[0] - maximum) / total if active > 1 else np.float32(0.0)
-            margin = np.clip(p1 - p2, np.float32(0.0), np.float32(1.0))
-            expected_omega[row] = np.float32(omega_max) * (np.float32(1.0) - margin)
+            total = np.sum(np.exp(values - maximum), dtype=np.float64)
+            diff = -np.expm1(top[0] - maximum) if active > 1 else 1.0
+            margin = np.clip(diff / total, 0.0, 1.0)
+            expected_margin[row] = margin
+            expected_omega[row] = float(np.float32(omega_max)) * (1.0 - margin)
 
-    # A single output with z3=0 and z1=-1 exposes the exact weight computed from the row's stats.
-    probe = io.upload(np.zeros((m, 1), dtype=np.float32))
+    # With a unit logit delta, the output exposes the weight or the test build's raw margin.
     neg_one = io.upload(np.full((m, 1), -1.0, dtype=np.float32))
-    io.launch(LOOP_CD_APPLY, (1, m, 1), probe, neg_one, None, row_mask, part_d,
-              omega_max, adaptive, 0.0, splits, m, 1, 1)
-    actual_omega = io.download(probe)[:, 0]
-    np.testing.assert_allclose(actual_omega, expected_omega, atol=2e-6, rtol=0)
-    np.testing.assert_array_max_ulp(actual_omega, expected_omega, maxulp=2)
+
+    def probe(backend: Any) -> Any:
+        out = io.upload(np.zeros((m, 1), dtype=np.float32))
+        backend.launch(LOOP_CD_APPLY, grid, out, neg_one, None, row_mask, part_d,
+                       omega_max, adaptive, 0.0, splits, m, 1, 1)
+        return io.download(out)[:, 0]
+
+    actual_omega = probe(io)
+    ulps = np.testing.assert_array_max_ulp(actual_omega, expected_omega, maxulp=1)
+    metrics = {"omega_max_ulp": int(ulps.max())}
+    if adaptive and have_stats:
+        ulps = np.testing.assert_array_max_ulp(probe(margin_io), expected_margin, maxulp=1)
+        metrics["margin_max_ulp"] = int(ulps.max())
 
     z1_d = io.upload(z1) if np.any(expected_omega > 0) else None
     io.launch(LOOP_CD_APPLY, grid, input_d, z1_d, ctrl_bits, row_mask, part_d,
@@ -1513,26 +1551,19 @@ def check_loop_cd_logits(
     got = io.download(input_d)
     contrast = (expected_omega[:, None] > 0) & ~controls[None, :]
     s1 = _loop_cd_softcap(z1[:, :active], cap)
-    # At ±200 one output ULP can exceed 1e-5. Check the FMA at the separately verified weight.
-    weights = actual_omega if case == "wide_logits" else expected_omega
-    weight = np.broadcast_to(weights[:, None], s3.shape)[contrast]
+    weight = np.broadcast_to(actual_omega[:, None], s3.shape)[contrast]
     delta = s3[contrast] - s1[contrast]
     # Round once after the multiply-add, as fmaf does with FP32 operands.
     expected = (weight.astype(np.float64) * delta + s3[contrast]).astype(np.float32)
     np.testing.assert_allclose(got[:, :active][contrast], expected, atol=1e-5, rtol=0)
     np.testing.assert_array_equal(got[:, active:].view(np.uint32), z3[:, active:].view(np.uint32))
     if np.any(~contrast):
-        if host_softcap is not None:
-            capped = host_softcap(z3[:, :active], cap)
-        else:
-            cap_only = io.upload(z3)
-            io.launch(LOOP_CD_APPLY, grid, cap_only, None, None, None, None, 0.0, 0, cap, splits, *shape)
-            capped = io.download(cap_only)[:, :active]
         np.testing.assert_allclose(got[:, :active][~contrast], s3[~contrast], atol=1e-5, rtol=0)
         np.testing.assert_array_equal(got[:, :active][~contrast].view(np.uint32),
                                       capped[~contrast].view(np.uint32))
     if case == "nan":
         np.testing.assert_array_equal(got.view(np.uint32)[0, [19, 60]], [0x7FC00123, 0xFFC00456])
+    return metrics
 
 
 def check_loop_cd_guards(io: Any) -> None:
@@ -1540,41 +1571,64 @@ def check_loop_cd_guards(io: Any) -> None:
 
     sentinels = np.full((1, 65, 4), -999, dtype=np.float32)
     parts = io.upload(sentinels)
-    logits = io.upload(sentinels)
-    for m, stride, active, splits in ((0, 2, 2, 1), (1, 2, 0, 1), (1, 1, 2, 1),
-                                      (1, 2, 2, 0), (1, 2, 2, 65)):
-        if splits > 0:  # CUDA disallows a zero-width grid.
-            io.launch(LOOP_CD_STATS, (splits, 1, 1), None, None, parts, m, stride, active, 30.0)
-        io.launch(LOOP_CD_APPLY, (max(splits, 1), 1, 1), logits, None, None, None, None,
+    values = np.full(8, 2.0, dtype=np.float32)
+    logits = io.upload(values)
+    for m, stride, active, splits, grid_x in ((0, 2, 2, 1, 1), (1, 2, 0, 1, 1), (1, 1, 2, 1, 1),
+                                              (1, 2, 2, 0, 1), (1, 2, 2, 65, 65),
+                                              (1, 2, 2, 1, 2), (1, 2, 2, 2, 1)):
+        grid = (grid_x, 1, 1)
+        io.launch(LOOP_CD_STATS, grid, logits, None, parts, splits, m, stride, active, 30.0)
+        io.launch(LOOP_CD_APPLY, grid, logits, None, None, None, None,
                   0.5, 0, 30.0, splits, m, stride, active)
     np.testing.assert_array_equal(io.download(parts), sentinels)
-    np.testing.assert_array_equal(io.download(logits), sentinels)
+    np.testing.assert_array_equal(io.download(logits), values)
 
-    logits = io.upload(np.full(8, 2.0, dtype=np.float32))
-    io.launch(LOOP_CD_STATS, (1, 2, 1), logits, None, parts, 1, 4, 2, 0.0)
+    io.launch(LOOP_CD_STATS, (1, 1, 1), None, None, parts, 1, 1, 4, 2, 0.0)
+    np.testing.assert_array_equal(io.download(parts), sentinels)
+    io.launch(LOOP_CD_STATS, (1, 2, 1), logits, None, parts, 1, 1, 4, 2, 0.0)
     want = sentinels.copy()
     want[0, 0] = [2.0, 2.0, 2.0, 0.0]
     np.testing.assert_array_equal(io.download(parts), want)
-    io.launch(LOOP_CD_APPLY, (2, 2, 1), logits, None, None, None, None,
-              0.0, 0, 1.0, 1, 1, 4, 2)
+    io.launch(LOOP_CD_APPLY, (1, 1, 1), logits, None, None, None, None,
+              0.0, 1, float("nan"), 1, 1, 4, 2)
+    np.testing.assert_array_equal(io.download(logits).view(np.uint32), values.view(np.uint32))
+    io.launch(LOOP_CD_APPLY, (1, 2, 1), logits, None, None, None, None,
+              0.5, 0, 1.0, 1, 1, 4, 2)
     out = io.download(logits)
     np.testing.assert_allclose(out[:2], np.tanh(np.float32(2.0)), atol=1e-7, rtol=0)
     np.testing.assert_array_equal(out[2:], np.float32(2.0))
 
+    expected = out.view(np.uint32).copy()
+    z1 = io.upload(np.zeros_like(values))
     for omega in (0.0, -0.5, float("nan"), float("inf")):
-        io.launch(LOOP_CD_APPLY, (1, 1, 1), None, None, None, None, None,
+        io.launch(LOOP_CD_APPLY, (1, 1, 1), logits, z1, None, None, None,
                   omega, 0, 0.0, 1, 1, 1, 1)
+    np.testing.assert_array_equal(io.download(logits).view(np.uint32), expected)
+
+    io.launch(LOOP_CD_STATS, (1, 1, 1), logits, None, None, 1, 1, 4, 2, 0.0)
+    io.launch(LOOP_CD_APPLY, (1, 1, 1), None, None, None, None, None,
+              0.5, 0, 1.0, 1, 1, 1, 1)
 
 
-def loop_cd_parity(io: Any) -> Iterator[dict[str, Any]]:
+def loop_cd_parity(io: Any, *, nvcc: str | None = None) -> Iterator[dict[str, Any]]:
+    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
+    if nvcc is None:
+        raise RuntimeError("nvcc is required to build the LoopCD margin probe")
+    with tempfile.TemporaryDirectory() as tmp:
+        cubin = Path(tmp) / LOOP_CD_CUBIN_NAME
+        compile_cubin(nvcc, LOOP_CD_SOURCE_FILE, cubin, defines=("LOOP_CD_TEST_MARGIN",))
+        module = io.driver.load_module(cubin.read_bytes(), cubin.name)
+    fn = io.driver.get_function(module, LOOP_CD_APPLY, NUM_WARPS, 0)
+    margin_io = type(io)(io.torch, io.device, io.driver, {LOOP_CD_APPLY: fn})
     for case in LOOP_CD_CASES:
-        check_loop_cd_logits(io, **case)
-        yield {"group": "loop_cd_logits", **case, "parity": "passed"}
+        metrics = check_loop_cd_logits(io, **case, margin_io=margin_io)
+        yield {"group": "loop_cd_logits", **case, **metrics, "parity": "passed"}
     check_loop_cd_guards(io)
-    yield {"group": "loop_cd_logits", "case": "invalid_dimensions", "parity": "passed"}
+    io.torch.cuda.synchronize(io.device)
+    yield {"group": "loop_cd_logits", "case": "launch_guards", "parity": "passed"}
 
 
-def execute_loop_cd(pack: Path, device_index: int) -> None:
+def execute_loop_cd(pack: Path, device_index: int, *, nvcc: str | None = None) -> None:
     import torch
 
     if str(ROOT) not in sys.path:
@@ -1587,7 +1641,7 @@ def execute_loop_cd(pack: Path, device_index: int) -> None:
         raise RuntimeError("LoopCD parity requires an SM80 device")
     driver = Driver()
     io = GpuParity(torch, device, driver, driver.load_pack(pack))
-    for result in loop_cd_parity(io):
+    for result in loop_cd_parity(io, nvcc=nvcc):
         print(json.dumps(result))
 
 
@@ -1612,7 +1666,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.execute:
         run_skinny_gpu_parity(args.out, args.device)
         execute_ik55(args.out, args.device)
-        execute_loop_cd(args.out, args.device)
+        execute_loop_cd(args.out, args.device, nvcc=args.nvcc)
     return 0
 
 

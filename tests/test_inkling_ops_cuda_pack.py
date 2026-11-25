@@ -724,9 +724,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
                     self.assertEqual(kernel["ptxas"], manifest["ptxas"][name])
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
                 self.assertEqual(kernel["sha256"], digests[kernel["cubin"]])
-                # The Rust grammar predates LoopCD's symbolic split count.
-                if kernel["cubin"] != inkling_ops_cuda.LOOP_CD_CUBIN_NAME:
-                    _validate_rust_grid_syntax(kernel["grid"])
+                _validate_rust_grid_syntax(kernel["grid"])
                 self.assertEqual(kernel["ptxas"]["stack_frame_bytes"], 0)
                 self.assertEqual(kernel["ptxas"]["spill_stores_bytes"], 0)
                 self.assertEqual(kernel["ptxas"]["spill_loads_bytes"], 0)
@@ -1075,7 +1073,7 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
             inkling_ops_cuda.main(["--build-dir", str(build_dir), "--execute", "--device", "2"])
             execute_ik54.assert_called_once_with(build_dir, 2)
             execute_ik55.assert_called_once_with(build_dir, 2)
-            execute_lc2.assert_called_once_with(build_dir, 2)
+            execute_lc2.assert_called_once_with(build_dir, 2, nvcc=None)
 
     def test_ik61_launch_contracts(self) -> None:
         configs = {cfg[0]: cfg[1:] for cfg in inkling_ops_cuda.KERNEL_CONFIGS}
@@ -1099,13 +1097,13 @@ class InklingOpsCudaBuildAndManifestTest(unittest.TestCase):
         configs = {cfg[0]: cfg[1:] for cfg in inkling_ops_cuda.KERNEL_CONFIGS}
         shape = [("M", "i32"), ("V_stride", "i32"), ("V_active", "i32")]
         stats = [("z3_ptr", "*fp32"), ("row_active_mask_ptr", "*u8"), ("part_stats_ptr", "*fp32"),
-                 *shape, ("cap", "fp32")]
+                 ("splits", "i32"), *shape, ("cap", "fp32")]
         apply = [("z3_ptr", "*fp32"), ("z1_ptr", "*fp32"), ("control_mask_bits_ptr", "*u32"),
                  ("row_active_mask_ptr", "*u8"), ("part_stats_ptr", "*fp32"), ("omega_max", "fp32"),
                  ("adaptive", "i32"), ("cap", "fp32"), ("splits", "i32"), *shape]
         for name, args in (("loop_cd_logits_stats_split_f32_cuda", stats),
                            ("loop_cd_logits_apply_f32_cuda", apply)):
-            self.assertEqual(configs[name], ("loop_cd.cubin", args, 8, 0, "(splits, M, 1)",
+            self.assertEqual(configs[name], ("loop_cd.cubin", args, 8, 0, "(64, M, 1)",
                                             {"MAX_SPLITS": 64, "VOCAB": 201024, "UNPADDED_VOCAB": 200058}))
             self.assertEqual(inkling_ops_cuda.RESOURCE_LIMITS[name], (48, 512))
 
@@ -1389,6 +1387,13 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
             obj = wrapper.with_suffix(".o")
             subprocess.run([*common_flags, "-c", str(wrapper), "-o", str(obj)], check=True)
             objects.append(str(obj))
+            if cubin == inkling_ops_cuda.LOOP_CD_CUBIN_NAME:
+                margin_so = tmp / "loop_cd_margin.so"
+                subprocess.run(
+                    [*common_flags, "-DLOOP_CD_TEST_MARGIN", "-shared", str(wrapper), "-o", str(margin_so)],
+                    check=True,
+                )
+                cls._margin_lib = ctypes.CDLL(str(margin_so))
         subprocess.run(
             [*common_flags, "-c", str(dispatch_cpp), "-o", str(disp_obj)],
             check=True,
@@ -1411,9 +1416,19 @@ class InklingOpsCudaHostParityTest(unittest.TestCase):
             return result
 
         io = HostParity(self._lib)
+        margin_io = HostParity(self._margin_lib)
         for case in inkling_ops_cuda.LOOP_CD_CASES:
-            with self.subTest(case=case["case"]):
-                inkling_ops_cuda.check_loop_cd_logits(io, **case, host_softcap=scalar_softcap)
+            with self.subTest(case=case["case"], splits=case["splits"]):
+                metrics = inkling_ops_cuda.check_loop_cd_logits(
+                    io, **case, margin_io=margin_io, host_softcap=scalar_softcap,
+                )
+                if case in inkling_ops_cuda.LOOP_CD_PRECISION_CASES:
+                    self.assertLessEqual(metrics["margin_max_ulp"], 1)
+                    self.assertLessEqual(metrics["omega_max_ulp"], 1)
+                    print(f"LoopCD {case['case']}, {case['active']} logits, {case['splits']} splits, {metrics}")
+
+    def test_loop_cd_launch_guards(self) -> None:
+        io = HostParity(self._lib)
         inkling_ops_cuda.check_loop_cd_guards(io)
 
     def test_ik54_skinny_gemm_exact_parity(self) -> None:

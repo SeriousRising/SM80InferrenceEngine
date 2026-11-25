@@ -12,22 +12,23 @@ constexpr int MAX_SPLITS = 64;
 struct LogitStats {
   float m1;
   float m2;
-  float sum_exp;
+  double sum_exp;
   int bad;
 };
 
 __device__ __forceinline__ LogitStats empty_stats() {
-  return {-INFINITY, -INFINITY, 0.0f, 0};
+  return {-INFINITY, -INFINITY, 0.0, 0};
 }
 
 __device__ __forceinline__ LogitStats merge(LogitStats a, LogitStats b) {
   const int bad = a.bad | b.bad;
-  if (a.sum_exp == 0.0f) return {b.m1, b.m2, b.sum_exp, bad};
-  if (b.sum_exp == 0.0f) return {a.m1, a.m2, a.sum_exp, bad};
-  if (a.m1 >= b.m1) {
-    return {a.m1, fmaxf(a.m2, b.m1), a.sum_exp + b.sum_exp * expf(b.m1 - a.m1), bad};
-  }
-  return {b.m1, fmaxf(a.m1, b.m2), b.sum_exp + a.sum_exp * expf(a.m1 - b.m1), bad};
+  if (a.sum_exp == 0.0) return {b.m1, b.m2, b.sum_exp, bad};
+  if (b.sum_exp == 0.0) return {a.m1, a.m2, a.sum_exp, bad};
+  const bool a_larger = a.m1 >= b.m1;
+  const LogitStats hi = a_larger ? a : b;
+  const LogitStats lo = a_larger ? b : a;
+  return {hi.m1, fmaxf(hi.m2, lo.m1),
+          hi.sum_exp + lo.sum_exp * exp(static_cast<double>(lo.m1) - hi.m1), bad};
 }
 
 template <int Width>
@@ -67,15 +68,16 @@ extern "C" __global__ void __launch_bounds__(256) loop_cd_logits_stats_split_f32
     const float* __restrict__ z3_ptr,
     const uint8_t* __restrict__ row_active_mask_ptr,
     float* __restrict__ part_stats_ptr,
+    int32_t splits,
     int32_t M,
     int32_t V_stride,
     int32_t V_active,
     float cap) {
   const int row = blockIdx.y;
   const int split = blockIdx.x;
-  const int splits = gridDim.x;
-  if (M <= 0 || V_active <= 0 || V_stride < V_active || splits <= 0 ||
-      splits > MAX_SPLITS || row >= M) return;
+  if (z3_ptr == nullptr || part_stats_ptr == nullptr || M <= 0 || V_active <= 0 ||
+      V_stride < V_active || splits <= 0 || splits > MAX_SPLITS ||
+      static_cast<int>(gridDim.x) != splits || split >= splits || row >= M) return;
   if (row_active_mask_ptr != nullptr && row_active_mask_ptr[row] == 0u) return;
 
   const int tid = threadIdx.x;
@@ -88,15 +90,15 @@ extern "C" __global__ void __launch_bounds__(256) loop_cd_logits_stats_split_f32
     const float s = softcap(z3_row[idx], cap);
     if (!isfinite(s)) {
       stats.bad = 1;
-    } else if (stats.sum_exp == 0.0f) {
+    } else if (stats.sum_exp == 0.0) {
       stats.m1 = s;
-      stats.sum_exp = 1.0f;
+      stats.sum_exp = 1.0;
     } else if (s > stats.m1) {
-      stats.sum_exp = stats.sum_exp * expf(stats.m1 - s) + 1.0f;
+      stats.sum_exp = stats.sum_exp * exp(static_cast<double>(stats.m1) - s) + 1.0;
       stats.m2 = stats.m1;
       stats.m1 = s;
     } else {
-      stats.sum_exp += expf(s - stats.m1);
+      stats.sum_exp += exp(static_cast<double>(s) - stats.m1);
       if (s > stats.m2) stats.m2 = s;
     }
   }
@@ -109,10 +111,12 @@ extern "C" __global__ void __launch_bounds__(256) loop_cd_logits_stats_split_f32
     stats = warp_reduce<WARPS>(lane < WARPS ? warp_stats[lane] : empty_stats());
     if (lane == 0) {
       float* part = part_stats_ptr + (static_cast<int64_t>(row) * splits + split) * 4;
-      part[0] = stats.m1;
-      part[1] = stats.m2;
-      part[2] = stats.sum_exp;
-      part[3] = static_cast<float>(stats.bad);
+      // Store the FP64 sum in two FP32 words to keep the four-word split layout.
+      const float sum_hi = static_cast<float>(stats.sum_exp);
+      part[0] = stats.bad ? __uint_as_float(0x7FC00000u) : stats.m1;
+      part[1] = stats.bad ? -INFINITY : stats.m2;
+      part[2] = stats.bad ? 0.0f : sum_hi;
+      part[3] = stats.bad ? 0.0f : static_cast<float>(stats.sum_exp - static_cast<double>(sum_hi));
     }
   }
 }
@@ -132,12 +136,15 @@ extern "C" __global__ void __launch_bounds__(256) loop_cd_logits_apply_f32_cuda(
     int32_t V_active) {
   const int row = blockIdx.y;
   const int split = blockIdx.x;
-  if (M <= 0 || V_active <= 0 || V_stride < V_active || splits <= 0 ||
-      splits > MAX_SPLITS || row >= M || split >= splits) return;
+  if (z3_ptr == nullptr || M <= 0 || V_active <= 0 || V_stride < V_active ||
+      splits <= 0 || splits > MAX_SPLITS || static_cast<int>(gridDim.x) != splits ||
+      split >= splits || row >= M) return;
 
   const int tid = threadIdx.x;
   const bool row_active = row_active_mask_ptr == nullptr || row_active_mask_ptr[row] != 0u;
-  const bool want_contrast = row_active && isfinite(omega_max) && omega_max > 0.0f;
+  const bool want_contrast = z1_ptr != nullptr && row_active && isfinite(omega_max) && omega_max > 0.0f;
+  const bool apply_cap = cap > 0.0f;
+  if (!want_contrast && !apply_cap) return;
   float omega = 0.0f;
   if (want_contrast && adaptive == 0) {
     omega = omega_max;
@@ -148,7 +155,8 @@ extern "C" __global__ void __launch_bounds__(256) loop_cd_logits_apply_f32_cuda(
       LogitStats stats = empty_stats();
       if (tid < splits) {
         const float* part = part_stats_ptr + (static_cast<int64_t>(row) * splits + tid) * 4;
-        stats = {part[0], part[1], part[2], part[3] != 0.0f};
+        const float m1 = part[0];
+        stats = {m1, part[1], static_cast<double>(part[2]) + static_cast<double>(part[3]), isnan(m1)};
       }
       stats = warp_reduce<32>(stats);
       if (tid % 32 == 0) warp_stats[tid / 32] = stats;
@@ -156,18 +164,21 @@ extern "C" __global__ void __launch_bounds__(256) loop_cd_logits_apply_f32_cuda(
     __syncthreads();
     if (tid == 0) {
       const LogitStats stats = merge(warp_stats[0], warp_stats[1]);
-      if (!stats.bad && stats.sum_exp > 0.0f && isfinite(stats.sum_exp) && isfinite(stats.m1)) {
-        const float p1 = 1.0f / stats.sum_exp;
-        const float p2 = isfinite(stats.m2) ? expf(stats.m2 - stats.m1) / stats.sum_exp : 0.0f;
-        const float margin = fminf(fmaxf(p1 - p2, 0.0f), 1.0f);
-        omega = omega_max * (1.0f - margin);
+      if (!stats.bad && stats.sum_exp > 0.0 && isfinite(stats.sum_exp) && isfinite(stats.m1)) {
+        const double diff = isfinite(stats.m2) ? -expm1(static_cast<double>(stats.m2) - stats.m1) : 1.0;
+        const double margin = fmin(fmax(diff / stats.sum_exp, 0.0), 1.0);
+#ifdef LOOP_CD_TEST_MARGIN
+        omega = static_cast<float>(margin);
+#else
+        omega = static_cast<float>(static_cast<double>(omega_max) * (1.0 - margin));
+#endif
       }
       smem_omega = omega;
     }
     __syncthreads();
     omega = smem_omega;
   }
-  if (omega == 0.0f && cap <= 0.0f) return;
+  if (omega == 0.0f && !apply_cap) return;
 
   const VocabChunk chunk = vocab_chunk(V_active, split, splits);
   const int64_t row_offset = static_cast<int64_t>(row) * V_stride;
@@ -179,7 +190,7 @@ extern "C" __global__ void __launch_bounds__(256) loop_cd_logits_apply_f32_cuda(
     if (omega > 0.0f && !is_ctrl) {
       const float s1 = softcap(z1_ptr[row_offset + idx], cap);
       z3_row[idx] = fmaf(omega, s3 - s1, s3);
-    } else if (cap > 0.0f) {
+    } else if (apply_cap) {
       z3_row[idx] = s3;
     }
   }
