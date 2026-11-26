@@ -1,10 +1,20 @@
 # Next steps
 
-## LoopCD logits
+## November 26 Inkling-2-Mini `LoopCD-Logits` (`LC1`–`LC5`) — **Completed, Merged on `main` (`bb6386e`), Full BEFORE vs. AFTER Evaluation Archived, VM131 `:18420` Restored**
 
-| Unit | Scope | State | Subagent model, effort and review rounds |
+Full report & receipts: `.local/hillclimb-inkling2/results/loopcd-final/LOOPCD_BEFORE_AFTER_REPORT.md` (engine bench `engine-bench-vm131/`, V6 `v6-before-off/` & `v6-after-on/`, KAE v2 `kae-loopcd.sqlite` + `kae-before-off/` + `kae-after-on/`, VM131 restore receipt `.local/hillclimb-inkling2/restore_18420_verified_20261126.txt`). Policy: keep `--inkling-loop-cd-logits` **opt-in (`default = false`)** — strong gains on agentic implementation (`KAE Track A 0.752 -> 0.865`), diagnosis/forecast (`KAE Track D 0.234 -> 0.467`, timeouts `4 -> 0`), V6 `answer` (`+5.7`), and V6 `next key_fidelity` (`+7.2`), traded against softer code review (`V6 review -4.9`, `KAE Track C -0.092`) at only `+218–266 MiB` VRAM and `-0.4%..-3.4%` serving overhead.
+
+| Unit | Scope & Verified Evidence | State | Subagent model, effort and review rounds |
 |---|---|---|---|
-| LC3 | Require Inkling-2 markers at startup, protect special IDs in the unpadded vocabulary, and allow ID-only generation with referenced weights when LoopCD needs no tokenizer. | Fixed both Round 2 findings. Restored default text decoding with LoopCD off and rejected required markers mapped to padding IDs. Round 3 review pending. | Codex GPT-6.2 Sol high for the Round 1 and Round 2 fixes. Two review rounds received. |
+| **LC1** | **Python CPU reference oracle (`tools/reference_inkling2.py` + `tests/test_reference_inkling2.py`)**: Pass-2 vs. Pass-0 `LoopCD-Logits`, adaptive margin gating $\omega_{\max} = 0.5$, non-thinking masking, control-token preservation, and strict `visits 42..47` KV/`sconv4` non-mutation (`119` Python tests PASS). | Merged (`a2b5863a`, `bb6386e`) | Codex GPT-6.2 Sol high implementation & R1/R2 fixes, 3 Codex GPT-6.2 Sol high review rounds (`APPROVE` R3) |
+| **LC2** | **SM80 CUDA kernel `loop_cd_logits_adaptive_f32_cuda` (`kernels/inkling_ops_cuda/inkling_ops.cu` + `tools/inkling_ops_cuda.py` + `tools/test_inkling_ops_cuda.py`)**: `0 B` spills/stack, `0 ULP` margin/omega/control-mask parity across `15/15` live Colab A100 `--execute` cases, legacy `.text` byte-identical. | Merged (`6215f806`, `bb6386e`) & SM80 Verified | Codex GPT-6.2 Sol high implementation & R1 fix, 2 Codex GPT-6.2 Sol high review rounds (`APPROVE` R2) |
+| **LC3** | **Zero-extra-KV-VRAM Rust executor, serving state machine & opt-in CLI (`runtime/src/{executor/inkling2,serve/inkling2*,bin/sm80-*}.rs`)**: `--inkling-loop-cd-{logits,omega,adaptive,fixed,non-thinking-only,all-blocks,preserve-control-tokens}` (`default = false`), strict startup marker validation against `UNPADDED_VOCAB_SIZE`, all 60 special IDs (`199998..=200057`) protected, `0 B` extra KV VRAM (`987` Rust tests + `cargo fmt --check` PASS). | Merged (`22f1ec90`, `bb6386e`) & SM80 Verified | Codex GPT-6.2 Sol high implementation & R1/R2 fixes, 3 Codex GPT-6.2 Sol high review rounds (`APPROVE` R3) |
+| **LC4** | **Live SM80 parity & smoke gates**: Colab A100-40GB (`15/15` `0 ULP`, stopped `0.00/hr`) + VM131 CMP 170HX Gates 1–4 (`0` diffs OFF vs. Wave-15 `40b584a`, `0` diffs inside thinking blocks on `sm80-generate` & `sm80-serve --dp 2`, `+206 MiB` VRAM ON, valid tool JSON). | Completed (`.local/hillclimb-inkling2/results/loopcd-lc4-{a100,vm131}/`) | Orchestrator |
+| **LC5** | **Full BEFORE vs. AFTER Evaluation on VM131 & Production Restore**: Flanking `sm80-generate` (`18` runs, `k=0,3,7`, `0.0%` thinking overhead), `sm80-serve --dp 2` (`c1 -0.39%`, `c4 -2.95%`, `c8 -3.40%`, `122K 3/3` exact), **Benchmark V6 `508/508` uncapped** (`54.4 -> 53.8`, `answer +5.7`, `next +1.3`, `review -4.9`, `-0.71%` agg tok/s, `0` truncations), **KAE v2 `57/57` (`262K`)** (`composite 0.4456 -> 0.5299` `+18.9%`: `A 0.752 -> 0.865`, `C 0.350 -> 0.258`, `D 0.234 -> 0.467`, `91.81%` prefix-cache hit, DSpark `2.923/7`), production Qwen `:18420` cleanly restored & verified. | Completed & Restored | Orchestrator (owner-approved VM131 window) |
+
+- **Optional Follow-Ups (Only If Desired):**
+  1. Test an exact-safe high-confidence margin-skip fast path (`p_3,(1) - p_3,(2) >= 0.999` skips `coda(h_1)` on confident non-thinking tokens) or zero-overhead `LoopCD-Hidden` if wider serving adoption is desired.
+  2. Wave 19 deterministic startup `cuBLASLt` autotune + unsplit `IK64` SWA `BM5` fast + strict ELF64 CUBIN preflight (see Wave 18 notes below).
 
 ## November 25 Inkling-2-Mini Wave-18 (`IK72`–`IK74`) Screened on `A100-SXM4-40GB` (`main` Held at Wave-15 `d03edf8`; Kernel Plateau Reached Across Waves 16–18)
 
