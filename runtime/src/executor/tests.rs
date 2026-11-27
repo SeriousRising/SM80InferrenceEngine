@@ -1154,6 +1154,433 @@ fn cuda_warp_gdn_launches_raw_cuda_decode_and_prefill_and_validates_hash() {
     assert!(matches!(err, ExecutorError::KernelHashMismatch(_)));
 }
 
+fn gdn_cuda_kernels_v2(include_conv_ba: bool, include_gated_norm: bool) -> Directory {
+    let directory = Directory::new();
+    let cubin = b"gdn cuda mock cubin v2";
+    std::fs::write(directory.0.join("gdn_warp.cubin"), cubin).unwrap();
+    let digest = digest_hex(sha256(cubin).as_bytes());
+    let prepare_args = serde_json::json!([
+        {"name":"conv_ptr","type":"*bf16"},
+        {"name":"a_ptr","type":"*bf16"},
+        {"name":"b_ptr","type":"*bf16"},
+        {"name":"A_log_ptr","type":"*fp32"},
+        {"name":"dt_bias_ptr","type":"*bf16"},
+        {"name":"prepared_q_ptr","type":"*fp32"},
+        {"name":"prepared_k_ptr","type":"*fp32"},
+        {"name":"v_ptr","type":"*bf16"},
+        {"name":"decay_ptr","type":"*fp32"},
+        {"name":"beta_ptr","type":"*fp32"},
+        {"name":"scale","type":"fp32"},
+        {"name":"softplus_beta","type":"fp32"},
+        {"name":"softplus_threshold","type":"fp32"}
+    ]);
+    let recurrent_args = serde_json::json!([
+        {"name":"decay","type":"*fp32"},
+        {"name":"beta","type":"*fp32"},
+        {"name":"q","type":"*fp32"},
+        {"name":"k","type":"*fp32"},
+        {"name":"v","type":"*bf16"},
+        {"name":"o","type":"*bf16"},
+        {"name":"h0","type":"*fp32"},
+        {"name":"ht","type":"*fp32"},
+        {"name":"cu_seqlens","type":"*i32"},
+        {"name":"ssm_state_indices","type":"*i32"},
+        {"name":"num_accepted_tokens","type":"*i32"},
+        {"name":"N","type":"i64"},
+        {"name":"T","type":"i64"}
+    ]);
+    let conv_ba_args = serde_json::json!([
+        {"name":"x_ptr","type":"*bf16"},
+        {"name":"w_ptr","type":"*bf16"},
+        {"name":"conv_state_ptr","type":"*bf16"},
+        {"name":"conv_state_indices_ptr","type":"*i32"},
+        {"name":"num_accepted_tokens_ptr","type":"*i32"},
+        {"name":"query_start_loc_ptr","type":"*i32"},
+        {"name":"snapshot_ptr","type":"*bf16"},
+        {"name":"o_ptr","type":"*bf16"},
+        {"name":"q_ptr","type":"*fp32"},
+        {"name":"k_ptr","type":"*fp32"},
+        {"name":"v_ptr","type":"*bf16"},
+        {"name":"A_log_ptr","type":"*fp32"},
+        {"name":"ba_ptr","type":"*bf16"},
+        {"name":"dt_bias_ptr","type":"*bf16"},
+        {"name":"decay_ptr","type":"*fp32"},
+        {"name":"beta_ptr","type":"*fp32"},
+        {"name":"scale","type":"fp32"},
+        {"name":"softplus_beta","type":"fp32"},
+        {"name":"softplus_threshold","type":"fp32"},
+        {"name":"batch","type":"i32"},
+        {"name":"num_cache_lines","type":"i32"},
+        {"name":"stride_x_token","type":"i64"},
+        {"name":"stride_o_token","type":"i64"}
+    ]);
+    let gated_norm_args = serde_json::json!([
+        {"name":"core_ptr","type":"*bf16"},
+        {"name":"z_ptr","type":"*bf16"},
+        {"name":"weight_ptr","type":"*bf16"},
+        {"name":"out_ptr","type":"*bf16"},
+        {"name":"eps","type":"fp32"},
+        {"name":"tokens","type":"i32"},
+        {"name":"qkvz_stride","type":"i32"}
+    ]);
+    let mut kernels = vec![
+        serde_json::json!({
+            "name": "gdn_prefill_prepare",
+            "entry_symbol": "gdn_prefill_prepare",
+            "arguments": prepare_args,
+            "hidden_arguments": [],
+            "constexprs": {"H": 16, "HV": 48, "K": 128, "V": 128, "CONV_DIM": 10240},
+            "num_warps": 1,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(M, 80, 1)",
+            "cubin": "gdn_warp.cubin",
+            "sha256": digest
+        }),
+        serde_json::json!({
+            "name": "gdn_prefill_warp",
+            "entry_symbol": "gdn_prefill_warp",
+            "arguments": recurrent_args,
+            "hidden_arguments": [],
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128,
+                "LANES_PER_ROW": 8, "R_V": 1, "WARPS_PER_BLOCK": 2, "V_TILES": 16
+            },
+            "num_warps": 2,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(16, B * 48, 1)",
+            "cubin": "gdn_warp.cubin",
+            "sha256": digest
+        }),
+        serde_json::json!({
+            "name": "gdn_recurrent_warp",
+            "entry_symbol": "gdn_recurrent_warp",
+            "arguments": recurrent_args,
+            "hidden_arguments": [],
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128,
+                "LANES_PER_ROW": 16, "R_V": 2, "WARPS_PER_BLOCK": 2, "V_TILES": 16,
+                "STREAMING_STORE": 0
+            },
+            "num_warps": 2,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(16, B * 48, 1)",
+            "cubin": "gdn_warp.cubin",
+            "sha256": digest
+        }),
+    ];
+    if include_conv_ba {
+        kernels.push(serde_json::json!({
+            "name": "gdn_conv_prepare_ba_cuda",
+            "entry_symbol": "gdn_conv_prepare_ba_cuda",
+            "arguments": conv_ba_args,
+            "hidden_arguments": [],
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128, "CONV_DIM": 10240,
+                "SEQLEN": 5, "STATE_LEN": 7, "SNAPSHOT_TOKENS": 5,
+                "STRIDE_CONV_STATE_SEQ": 71680, "STRIDE_STATE_INDICES": 5, "BA_STRIDE": 96
+            },
+            "num_warps": 1,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(B, 80, 1)",
+            "cubin": "gdn_warp.cubin",
+            "sha256": digest
+        }));
+    }
+    if include_gated_norm {
+        kernels.push(serde_json::json!({
+            "name": "gdn_gated_rms_norm_cuda",
+            "entry_symbol": "gdn_gated_rms_norm_cuda",
+            "arguments": gated_norm_args,
+            "hidden_arguments": [],
+            "constexprs": {"HV": 48, "V": 128, "VALUE_DIM": 6144},
+            "num_warps": 4,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(cdiv(M * 48, 4), 1, 1)",
+            "cubin": "gdn_warp.cubin",
+            "sha256": digest
+        }));
+    }
+    let manifest = serde_json::json!({
+        "format": "sm80-cuda-kernels/v1",
+        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "kernels": kernels
+    });
+    std::fs::write(
+        directory.0.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    directory
+}
+
+#[test]
+fn gdn_decode_fast_manifest_compat_dispatch_graphs_and_zero_vram_delta() {
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let legacy_3 = gdn_cuda_kernels();
+    let pack_5 = gdn_cuda_kernels_v2(true, true);
+    let missing_conv = gdn_cuda_kernels_v2(false, true);
+    let missing_norm = gdn_cuda_kernels_v2(true, false);
+    let router_pack = Directory::new();
+    super::router_cuda::write_mock_pack(&router_pack.0);
+
+    // 1. Legacy 3-kernel pack loads when gdn_decode_fast == false, fails when true.
+    let baseline = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: false,
+            gdn_cuda_kernels: Some(legacy_3.0.clone()),
+            moe_zero_copy_overlap: true,
+            router_cuda_kernels: Some(router_pack.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let baseline_vram = baseline.footprint().total();
+    drop(baseline);
+
+    for (pack_dir, expected_missing) in [
+        (&legacy_3.0, "gdn_conv_prepare_ba_cuda"),
+        (&missing_conv.0, "gdn_conv_prepare_ba_cuda"),
+        (&missing_norm.0, "gdn_gated_rms_norm_cuda"),
+    ] {
+        let err = load_with(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                gdn_kernels: GdnKernels::CudaWarp,
+                gdn_decode_fast: true,
+                gdn_cuda_kernels: Some(pack_dir.clone()),
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .expect("must reject pack missing Wave Q21 kernels when gdn_decode_fast=true");
+        assert!(
+            matches!(&err, ExecutorError::Manifest(msg) if msg.contains(expected_missing)),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    // 2. Reject --gdn-decode-fast without a gdn_cuda mode.
+    for mode in [
+        GdnKernels::Legacy,
+        GdnKernels::FusedExact,
+        GdnKernels::FusedBatch,
+        GdnKernels::ChunkPrefill,
+    ] {
+        let err = load_with(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                gdn_kernels: mode,
+                gdn_decode_fast: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .expect("must reject gdn_decode_fast without cuda-warp/cuda-hybrid/cuda-chunk");
+        assert!(
+            matches!(&err, ExecutorError::Manifest(msg) if msg.contains("--gdn-decode-fast")),
+            "unexpected error for {mode:?}: {err:?}"
+        );
+    }
+
+    // 3. 5-kernel pack loads cleanly when gdn_decode_fast == false AND when true, with 0 B VRAM delta.
+    let off_5 = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: false,
+            gdn_cuda_kernels: Some(pack_5.0.clone()),
+            moe_zero_copy_overlap: true,
+            router_cuda_kernels: Some(router_pack.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(off_5.footprint().total(), baseline_vram);
+    drop(off_5);
+
+    let mut executor = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(pack_5.0.clone()),
+            moe_zero_copy_overlap: true,
+            router_cuda_kernels: Some(router_pack.0.clone()),
+            cuda_graph: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        executor.footprint().total(),
+        baseline_vram,
+        "Wave Q21 --gdn-decode-fast must add 0 B VRAM"
+    );
+
+    // 4. Decode step (batch=3, tokens=5 -> M=15): skips split_ba_bf16 + Triton conv_prepare + Triton gated_rms_norm,
+    // launches gdn_conv_prepare_ba_cuda + gdn_recurrent_warp + gdn_gated_rms_norm_cuda, and captures/replays CUDA graph.
+    let batch = 3usize;
+    let tokens_per_req = 5usize;
+    let total_tokens = (batch * tokens_per_req) as u32;
+    let requests: Vec<_> = (0..batch).map(|_| executor.acquire().unwrap()).collect();
+    let decodes: Vec<_> = requests
+        .iter()
+        .map(|req| decode(*req, tokens_per_req))
+        .collect();
+
+    mock::clear_launches();
+    mock::clear_device_copies();
+    let first_step = executor.bench_step_generation(&decodes).unwrap();
+    assert!(
+        first_step.graph.instantiate_seconds.is_some()
+            && first_step.graph.nodes.is_some_and(|n| n > 0),
+        "first decode step captures graph"
+    );
+    assert!(!first_step.graph.replay);
+    let launches = mock::launches();
+    assert!(
+        !launches.iter().any(|l| l.name == "split_ba_bf16"),
+        "split_ba_bf16 must be skipped on decode when gdn_decode_fast=true"
+    );
+    assert!(
+        !launches.iter().any(|l| l.name == "gdn_conv_prepare_kernel"),
+        "Triton gdn_conv_prepare must be skipped when gdn_decode_fast=true"
+    );
+    assert!(
+        !launches
+            .iter()
+            .any(|l| l.name == "gdn_gated_rms_norm_kernel"),
+        "Triton gdn_gated_rms_norm must be skipped when gdn_decode_fast=true"
+    );
+    let strided_copies: Vec<_> = mock::device_copies()
+        .into_iter()
+        .filter(|copy| copy.rows > 1 || copy.source_pitch != copy.row_bytes)
+        .collect();
+    assert!(
+        strided_copies.is_empty(),
+        "no strided D2D copies on decode: {strided_copies:?}"
+    );
+
+    let conv = launches
+        .iter()
+        .find(|l| l.name == "gdn_conv_prepare_ba_cuda")
+        .expect("decode launches gdn_conv_prepare_ba_cuda");
+    let rec = launches
+        .iter()
+        .find(|l| l.name == "gdn_recurrent_warp")
+        .expect("decode launches gdn_recurrent_warp");
+    let norm = launches
+        .iter()
+        .find(|l| l.name == "gdn_gated_rms_norm_cuda")
+        .expect("decode launches gdn_gated_rms_norm_cuda");
+
+    assert_eq!(conv.grid, [batch as u32, 80, 1]);
+    assert_eq!(conv.block, [32, 1, 1]);
+    assert_eq!(conv.shared_memory_bytes, 0);
+    assert_eq!(conv.arguments[12], executor.scratch.ba.address());
+    assert_eq!(conv.arguments[19], batch as u64);
+    assert_eq!(conv.arguments[20], (executor.slots.len() + 1) as u64);
+    assert_eq!(conv.arguments[21], QKVZ_WIDTH as u64);
+    assert_eq!(conv.arguments[22], CONV_DIM as u64);
+    for (rec_arg, conv_arg) in [(0, 14), (1, 15), (2, 8), (3, 9), (4, 10)] {
+        assert_eq!(rec.arguments[rec_arg], conv.arguments[conv_arg]);
+    }
+
+    assert_eq!(norm.grid, [total_tokens * 12, 1, 1]);
+    assert_eq!(norm.block, [128, 1, 1]);
+    assert_eq!(norm.shared_memory_bytes, 0);
+    assert_eq!(norm.arguments[0], executor.scratch.core.address());
+    assert_eq!(
+        norm.arguments[1],
+        executor.scratch.qkvz.address() + (CONV_DIM * 2) as u64
+    );
+    assert_eq!(norm.arguments[3], executor.scratch.gated.address());
+    assert_eq!(norm.arguments[5], total_tokens as u64);
+    assert_eq!(norm.arguments[6], QKVZ_WIDTH as u64);
+
+    // Commit step 1, then run step 2 to replay the captured graph with zero eager kernel launches.
+    for &req in &requests {
+        executor.commit(req, 1).unwrap();
+    }
+    mock::clear_launches();
+    let second_step = executor.bench_step_generation(&decodes).unwrap();
+    assert!(second_step.graph.replay, "second decode step replays graph");
+    assert!(
+        mock::launches().is_empty(),
+        "graph replay must not emit eager launches"
+    );
+
+    for req in requests {
+        executor.commit(req, 1).unwrap();
+        executor.release(req).unwrap();
+    }
+
+    // 5. Prefill step: retains split_ba_bf16 + gdn_prefill_prepare, replaces Triton gdn_gated_rms_norm with CUDA.
+    let prefill_tokens = 16usize;
+    let prefill_req = executor.acquire().unwrap();
+    mock::clear_launches();
+    executor
+        .bench_step_prefill(&[DecodeRequest {
+            request: prefill_req,
+            tokens_bf16: vec![0; prefill_tokens * HC_WIDTH],
+            token_ids: vec![1; prefill_tokens],
+            entry_pending: None,
+            layer_inputs: Vec::new(),
+            mtp_glue: None,
+            device_inputs: false,
+        }])
+        .unwrap();
+    let prefill_launches = mock::launches();
+    assert!(prefill_launches.iter().any(|l| l.name == "split_ba_bf16"));
+    assert!(
+        prefill_launches
+            .iter()
+            .any(|l| l.name == "gdn_prefill_prepare")
+    );
+    assert!(
+        !prefill_launches
+            .iter()
+            .any(|l| l.name == "gdn_conv_prepare_ba_cuda")
+    );
+    assert!(
+        !prefill_launches
+            .iter()
+            .any(|l| l.name == "gdn_gated_rms_norm_kernel")
+    );
+    let prefill_norm = prefill_launches
+        .iter()
+        .find(|l| l.name == "gdn_gated_rms_norm_cuda")
+        .expect("prefill also uses gdn_gated_rms_norm_cuda");
+    assert_eq!(prefill_norm.grid, [(prefill_tokens * 12) as u32, 1, 1]);
+    assert_eq!(prefill_norm.block, [128, 1, 1]);
+    assert_eq!(prefill_norm.arguments[5], prefill_tokens as u64);
+    assert_eq!(prefill_norm.arguments[6], QKVZ_WIDTH as u64);
+    executor.commit(prefill_req, prefill_tokens - 1).unwrap();
+    executor.release(prefill_req).unwrap();
+}
+
 #[test]
 fn fused_batch_gdn_launches_smaller_value_tiles_and_preserves_buffer_flow() {
     for batch in [1, 2, 4, 8, 16] {

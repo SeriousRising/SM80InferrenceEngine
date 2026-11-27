@@ -93,6 +93,8 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "gdn_prefill_prepare"
         | "gdn_prefill_warp"
         | "gdn_recurrent_warp"
+        | super::gdn_cuda::CONV_PREPARE_BA_KERNEL
+        | super::gdn_cuda::GATED_RMS_NORM_KERNEL
         | super::gdn_chunk_cuda::WY_PREP_KERNEL
         | super::gdn_chunk_cuda::STATE_SCAN_KERNEL
         | "gdn_gated_rms_norm" => "gdn_conv_recurrent",
@@ -696,6 +698,14 @@ mod tests {
         );
         assert_eq!(
             classify_kernel("gdn_chunk64_state_scan_cuda"),
+            "gdn_conv_recurrent"
+        );
+        assert_eq!(
+            classify_kernel("gdn_conv_prepare_ba_cuda"),
+            "gdn_conv_recurrent"
+        );
+        assert_eq!(
+            classify_kernel("gdn_gated_rms_norm_cuda"),
             "gdn_conv_recurrent"
         );
         assert_eq!(classify_kernel("w8a16_gemm/n32_k512_w4"), "gdn_projection");

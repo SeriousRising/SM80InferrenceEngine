@@ -33,7 +33,25 @@ VALUE_DIM = HV * V
 CONV_DIM = 2 * KEY_DIM + VALUE_DIM
 STATE_STRIDE = HV * V * K
 INDICES_SEQ_STRIDE = 5
+QKVZ_STRIDE = 16384
+CONV_STATE_LEN = 7
+CONV_STATE_SEQ_STRIDE = CONV_DIM * CONV_STATE_LEN
+SNAPSHOT_TOKENS = 5
+BA_STRIDE = 2 * HV
+RMS_EPS = 1e-6
 Q_SCALE = 1.0 / math.sqrt(K)
+CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 3
+
+CONV_PREPARE_BA_CASES = [
+    ("conv_ba_b1_t1", [1], [1]),
+    ("conv_ba_b1_t5_acc3", [5], [3]),
+    ("conv_ba_b3_uneven", [1, 3, 5], [1, 4, 2]),
+    ("conv_ba_b8_mixed", [1, 2, 3, 4, 5, 2, 4, 5], [1, 2, 3, 4, 5, 3, 1, 5]),
+    ("conv_ba_b16_full", [5] * 16, [(i % 5) + 1 for i in range(16)]),
+    ("conv_ba_b5_edges_null_empty_oob", [0, 3, 5, 2, 4], [1, 5, 2, 3, 4]),
+]
+
+GATED_RMS_NORM_TOKENS = [0, 1, 5, 16, 80, 256]
 
 PREFILL_CASES = [
     ("prefill_b1_t1", [1]),
@@ -86,6 +104,9 @@ class Driver:
         self.lib.cuModuleGetFunction.argtypes = [
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p
         ]
+        self.lib.cuFuncGetAttribute.argtypes = [
+            ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_void_p
+        ]
         self.lib.cuLaunchKernel.argtypes = [
             ctypes.c_void_p,
             *([ctypes.c_uint] * 7),
@@ -130,6 +151,17 @@ class Driver:
     def unload(self, modules: list[ctypes.c_void_p]) -> None:
         for module in modules:
             self.check(self.lib.cuModuleUnload(module))
+
+    def local_size_bytes(self, function: ctypes.c_void_p) -> int:
+        value = ctypes.c_int(-1)
+        self.check(
+            self.lib.cuFuncGetAttribute(
+                ctypes.byref(value),
+                CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES,
+                function,
+            )
+        )
+        return int(value.value)
 
     def launch(
         self,
@@ -396,6 +428,449 @@ def time_fn(fn, warmup: int, reps: int) -> float:
     return times[len(times) // 2]
 
 
+def check_manifest_abi(manifest: dict[str, Any]) -> None:
+    """CPU-side manifest/ABI validation for all 5 gdn_cuda kernels."""
+    from tools.gdn_cuda import (
+        CONV_PREPARE_BA_ARGUMENTS,
+        GATED_RMS_NORM_ARGUMENTS,
+        PREFILL_PREPARE_ARGUMENTS,
+        RECURRENT_ARGUMENTS,
+        arguments,
+    )
+
+    if manifest.get("format") != "sm80-cuda-kernels/v1":
+        raise AssertionError(f"unexpected format: {manifest.get('format')!r}")
+    expected_args = {
+        "gdn_prefill_prepare": arguments(PREFILL_PREPARE_ARGUMENTS),
+        "gdn_prefill_warp": arguments(RECURRENT_ARGUMENTS),
+        "gdn_recurrent_warp": arguments(RECURRENT_ARGUMENTS),
+        "gdn_conv_prepare_ba_cuda": arguments(CONV_PREPARE_BA_ARGUMENTS),
+        "gdn_gated_rms_norm_cuda": arguments(GATED_RMS_NORM_ARGUMENTS),
+    }
+    by_name = {spec["name"]: spec for spec in manifest.get("kernels", [])}
+    if set(by_name) != set(expected_args):
+        raise AssertionError(
+            f"manifest kernels {sorted(by_name)} != expected {sorted(expected_args)}"
+        )
+    for name, want_args in expected_args.items():
+        spec = by_name[name]
+        if spec.get("entry_symbol") != name:
+            raise AssertionError(f"{name}: entry_symbol {spec.get('entry_symbol')!r} != {name!r}")
+        if spec.get("arguments") != want_args:
+            raise AssertionError(f"{name}: argument ABI mismatch")
+        if spec.get("hidden_arguments") != []:
+            raise AssertionError(f"{name}: expected empty hidden_arguments")
+        if int(spec.get("shared_memory_bytes", -1)) != 0:
+            raise AssertionError(f"{name}: expected 0 shared_memory_bytes")
+    if int(by_name["gdn_conv_prepare_ba_cuda"]["num_warps"]) != 1:
+        raise AssertionError("gdn_conv_prepare_ba_cuda: expected num_warps=1")
+    if int(by_name["gdn_gated_rms_norm_cuda"]["num_warps"]) != 4:
+        raise AssertionError("gdn_gated_rms_norm_cuda: expected num_warps=4")
+
+
+def assert_bf16_ulp(actual, expected_f32, label: str, max_ulps: int = 1, near_zero_abs: float = 1e-5) -> None:
+    import torch
+
+    actual_bf16 = actual.to(torch.bfloat16)
+    expected_bf16 = expected_f32.to(torch.bfloat16)
+    diff = (actual_bf16.float() - expected_f32.float()).abs()
+    a_bits = actual_bf16.view(torch.int16).to(torch.int32)
+    e_bits = expected_bf16.view(torch.int16).to(torch.int32)
+    # Ordered signed-magnitude integer representation for exact BF16 ULP distance.
+    a_ord = torch.where(a_bits < 0, 0x8000 - (a_bits & 0xFFFF), a_bits)
+    e_ord = torch.where(e_bits < 0, 0x8000 - (e_bits & 0xFFFF), e_bits)
+    ulps = (a_ord - e_ord).abs()
+    bad = (ulps > max_ulps) & (diff > near_zero_abs)
+    if bool(bad.any().item()):
+        max_diff = float(diff[bad].max().item())
+        max_ulp = int(ulps[bad].max().item())
+        count = int(bad.sum().item())
+        raise AssertionError(
+            f"{label}: {count} elements exceeded {max_ulps} BF16 ULP (max_ulp={max_ulp}, max_diff={max_diff:.3e})"
+        )
+
+
+def make_conv_prepare_ba_inputs(
+    seq_lens: list[int],
+    num_accepted: list[int],
+    device: str,
+    seed: int = 2121,
+    include_edges: bool = False,
+) -> dict[str, Any]:
+    import torch
+
+    gen = torch.Generator(device=device).manual_seed(seed)
+    batch = len(seq_lens)
+    total = sum(seq_lens)
+    cu = [0]
+    for length in seq_lens:
+        cu.append(cu[-1] + length)
+    query_start_loc = torch.tensor(cu, dtype=torch.int32, device=device)
+    num_cache_lines = batch + 1
+    conv_state_indices = torch.zeros((batch, INDICES_SEQ_STRIDE), dtype=torch.int32, device=device)
+    for i in range(batch):
+        if include_edges and i == 1:
+            conv_state_indices[i, 0] = 0  # null block skip
+        elif include_edges and i == 4:
+            conv_state_indices[i, 0] = num_cache_lines  # >= num_cache_lines OOB guard
+        else:
+            conv_state_indices[i, 0] = i + 1
+    accepted = torch.tensor(num_accepted, dtype=torch.int32, device=device)
+    rows = max(total, 1)
+    qkvz = torch.randn((rows, QKVZ_STRIDE), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+    weight = torch.randn((CONV_DIM, 4), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+    conv_state = torch.randn(
+        (num_cache_lines, CONV_DIM, CONV_STATE_LEN), dtype=torch.bfloat16, device=device, generator=gen
+    ) * 0.5
+    ba = torch.randn((rows, BA_STRIDE), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+    A_log = torch.randn((HV,), dtype=torch.float32, device=device, generator=gen) * 0.5 - 1.5
+    dt_bias = torch.randn((HV,), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+    return {
+        "qkvz": qkvz,
+        "weight": weight,
+        "conv_state": conv_state,
+        "conv_state_indices": conv_state_indices,
+        "num_accepted": accepted,
+        "query_start_loc": query_start_loc,
+        "ba": ba,
+        "A_log": A_log,
+        "dt_bias": dt_bias,
+        "batch": batch,
+        "num_cache_lines": num_cache_lines,
+        "total": total,
+        "rows": rows,
+    }
+
+
+def run_conv_prepare_ba_reference(data: dict[str, Any]) -> dict[str, Any]:
+    import torch
+    import torch.nn.functional as F
+
+    device = data["qkvz"].device
+    batch = data["batch"]
+    num_cache_lines = data["num_cache_lines"]
+    rows = data["rows"]
+    conv_state = data["conv_state"].clone()
+    snapshot = torch.full(
+        (num_cache_lines - 1, SNAPSHOT_TOKENS, CONV_DIM, 3), -3.0, dtype=torch.bfloat16, device=device
+    )
+    o = torch.full((rows, CONV_DIM), -5.0, dtype=torch.bfloat16, device=device)
+    q = torch.full((rows, H, K), -5.0, dtype=torch.float32, device=device)
+    k = torch.full((rows, H, K), -5.0, dtype=torch.float32, device=device)
+    v = torch.full((rows, HV, V), -5.0, dtype=torch.bfloat16, device=device)
+    decay = torch.full((rows, HV), -5.0, dtype=torch.float32, device=device)
+    beta = torch.full((rows, HV), -5.0, dtype=torch.float32, device=device)
+
+    w = data["weight"].float()
+    A_log = data["A_log"].float()
+    dt_bias = data["dt_bias"].float()
+    cu = data["query_start_loc"].tolist()
+    indices = data["conv_state_indices"][:, 0].tolist()
+    accepted = data["num_accepted"].tolist()
+
+    for idx_seq in range(batch):
+        slot_idx = int(indices[idx_seq])
+        if slot_idx <= 0 or slot_idx >= num_cache_lines:
+            continue
+        q_start = int(cu[idx_seq])
+        q_end = int(cu[idx_seq + 1])
+        req_len = q_end - q_start
+        if req_len <= 0:
+            continue
+        acc_off = int(accepted[idx_seq]) - 1
+        prior = conv_state[slot_idx, :, acc_off : acc_off + 3].clone()
+        col0 = prior[:, 0]
+        col1 = prior[:, 1]
+        col2 = prior[:, 2]
+        conv_state[slot_idx, :, 0] = col1
+        conv_state[slot_idx, :, 1] = col2
+        for idx_tok in range(req_len):
+            tok = q_start + idx_tok
+            x_tok = data["qkvz"][tok, :CONV_DIM]
+            if 2 + idx_tok < CONV_STATE_LEN:
+                conv_state[slot_idx, :, 2 + idx_tok] = x_tok
+            if idx_tok < SNAPSHOT_TOKENS:
+                snapshot[slot_idx - 1, idx_tok, :, 0] = col1
+                snapshot[slot_idx - 1, idx_tok, :, 1] = col2
+                snapshot[slot_idx - 1, idx_tok, :, 2] = x_tok
+            acc = (
+                col0.float() * w[:, 0]
+                + col1.float() * w[:, 1]
+                + col2.float() * w[:, 2]
+                + x_tok.float() * w[:, 3]
+            )
+            col0, col1, col2 = col1, col2, x_tok
+            silu = acc / (1.0 + torch.exp(-acc))
+            o_bf16 = silu.to(torch.bfloat16)
+            o[tok] = o_bf16
+            rounded = o_bf16.float()
+            q_raw = rounded[:KEY_DIM].view(H, K)
+            k_raw = rounded[KEY_DIM : 2 * KEY_DIM].view(H, K)
+            q[tok] = (q_raw * torch.rsqrt((q_raw * q_raw).sum(dim=-1, keepdim=True) + 1e-6)) * Q_SCALE
+            k[tok] = k_raw * torch.rsqrt((k_raw * k_raw).sum(dim=-1, keepdim=True) + 1e-6)
+            v[tok] = o_bf16[2 * KEY_DIM :].view(HV, V)
+            b_row = data["ba"][tok, :HV].float()
+            a_row = data["ba"][tok, HV : BA_STRIDE].float()
+            x_gate = a_row + dt_bias
+            softplus_x = F.softplus(x_gate, beta=1.0, threshold=20.0)
+            g = -torch.exp(A_log) * softplus_x
+            decay[tok] = torch.exp(g)
+            beta[tok] = torch.sigmoid(b_row)
+
+    return {
+        "conv_state": conv_state,
+        "snapshot": snapshot,
+        "o": o,
+        "q": q,
+        "k": k,
+        "v": v,
+        "decay": decay,
+        "beta": beta,
+    }
+
+
+def run_conv_prepare_ba_cuda(
+    driver: Driver,
+    entry: tuple[dict[str, Any], ctypes.c_void_p],
+    data: dict[str, Any],
+    stream_ptr: int,
+) -> dict[str, Any]:
+    import torch
+
+    device = data["qkvz"].device
+    num_cache_lines = data["num_cache_lines"]
+    rows = data["rows"]
+    conv_state = data["conv_state"].clone()
+    snapshot = torch.full(
+        (num_cache_lines - 1, SNAPSHOT_TOKENS, CONV_DIM, 3), -3.0, dtype=torch.bfloat16, device=device
+    )
+    o = torch.full((rows, CONV_DIM), -5.0, dtype=torch.bfloat16, device=device)
+    q = torch.full((rows, H, K), -5.0, dtype=torch.float32, device=device)
+    k = torch.full((rows, H, K), -5.0, dtype=torch.float32, device=device)
+    v = torch.full((rows, HV, V), -5.0, dtype=torch.bfloat16, device=device)
+    decay = torch.full((rows, HV), -5.0, dtype=torch.float32, device=device)
+    beta = torch.full((rows, HV), -5.0, dtype=torch.float32, device=device)
+
+    driver.launch(
+        entry,
+        (data["batch"], CONV_DIM // K, 1),
+        [
+            data["qkvz"],
+            data["weight"],
+            conv_state,
+            data["conv_state_indices"],
+            data["num_accepted"],
+            data["query_start_loc"],
+            snapshot,
+            o,
+            q,
+            k,
+            v,
+            data["A_log"],
+            data["ba"],
+            data["dt_bias"],
+            decay,
+            beta,
+            Q_SCALE,
+            1.0,
+            20.0,
+            data["batch"],
+            num_cache_lines,
+            QKVZ_STRIDE,
+            CONV_DIM,
+        ],
+        stream_ptr,
+    )
+    return {
+        "conv_state": conv_state,
+        "snapshot": snapshot,
+        "o": o,
+        "q": q,
+        "k": k,
+        "v": v,
+        "decay": decay,
+        "beta": beta,
+    }
+
+
+def check_conv_prepare_ba_parity(driver: Driver, functions: dict[str, Any], device: str) -> None:
+    import torch
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    entry = functions["gdn_conv_prepare_ba_cuda"]
+    local_bytes = driver.local_size_bytes(entry[1])
+    print(f"=== Decode conv_prepare_ba parity (local_size_bytes={local_bytes}) ===")
+    if local_bytes != 0:
+        raise AssertionError(f"gdn_conv_prepare_ba_cuda spilled {local_bytes} B to local memory")
+
+    stream_ptr = torch.cuda.current_stream().cuda_stream
+    for label, seq_lens, accepted in CONV_PREPARE_BA_CASES:
+        include_edges = "edges" in label
+        data = make_conv_prepare_ba_inputs(seq_lens, accepted, device, include_edges=include_edges)
+        ref = run_conv_prepare_ba_reference(data)
+        got = run_conv_prepare_ba_cuda(driver, entry, data, stream_ptr)
+        torch.cuda.synchronize()
+        if not torch.equal(got["conv_state"], ref["conv_state"]):
+            raise AssertionError(f"{label}: conv_state mismatch")
+        if not torch.equal(got["snapshot"], ref["snapshot"]):
+            raise AssertionError(f"{label}: snapshot mismatch")
+        assert_bf16_ulp(got["o"], ref["o"].float(), f"{label} o")
+        assert_bf16_ulp(got["v"], ref["v"].float(), f"{label} v")
+        q_max = float((got["q"] - ref["q"]).abs().max().item())
+        k_max = float((got["k"] - ref["k"]).abs().max().item())
+        d_max = float((got["decay"] - ref["decay"]).abs().max().item())
+        b_max = float((got["beta"] - ref["beta"]).abs().max().item())
+        print(
+            f"  {label:32s} conv=exact snap=exact q_max={q_max:.3e} k_max={k_max:.3e} decay_max={d_max:.3e} beta_max={b_max:.3e}"
+        )
+        if q_max > 1e-3 or k_max > 1e-2 or d_max > 1e-5 or b_max > 1e-5:
+            raise AssertionError(
+                f"{label} exceeded parity tolerance: q={q_max}, k={k_max}, decay={d_max}, beta={b_max}"
+            )
+
+    # Aliasing safety: repeated replay on the same conv_state with varying accepted offsets.
+    step1_data = make_conv_prepare_ba_inputs([5, 3, 4], [1, 3, 5], device, seed=9001)
+    ref1 = run_conv_prepare_ba_reference(step1_data)
+    got1 = run_conv_prepare_ba_cuda(driver, entry, step1_data, stream_ptr)
+    torch.cuda.synchronize()
+    step2_data = make_conv_prepare_ba_inputs([4, 5, 2], [4, 2, 1], device, seed=9002)
+    step2_ref_in = dict(step2_data, conv_state=ref1["conv_state"])
+    step2_got_in = dict(step2_data, conv_state=got1["conv_state"])
+    ref2 = run_conv_prepare_ba_reference(step2_ref_in)
+    got2 = run_conv_prepare_ba_cuda(driver, entry, step2_got_in, stream_ptr)
+    torch.cuda.synchronize()
+    if not torch.equal(got2["conv_state"], ref2["conv_state"]):
+        raise AssertionError("conv_ba repeated replay: conv_state aliasing mismatch")
+    if not torch.equal(got2["snapshot"], ref2["snapshot"]):
+        raise AssertionError("conv_ba repeated replay: snapshot aliasing mismatch")
+    assert_bf16_ulp(got2["o"], ref2["o"].float(), "conv_ba repeated replay o")
+    print("  conv_ba_aliasing_2step_replay    PASS (conv_state + snapshot bit-exact)")
+
+
+def check_gated_rms_norm_parity(driver: Driver, functions: dict[str, Any], device: str) -> None:
+    import torch
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    entry = functions["gdn_gated_rms_norm_cuda"]
+    local_bytes = driver.local_size_bytes(entry[1])
+    print(f"=== GDN gated RMSNorm parity (local_size_bytes={local_bytes}) ===")
+    if local_bytes != 0:
+        raise AssertionError(f"gdn_gated_rms_norm_cuda spilled {local_bytes} B to local memory")
+
+    stream_ptr = torch.cuda.current_stream().cuda_stream
+    gen = torch.Generator(device=device).manual_seed(4242)
+    weight = torch.randn((V,), dtype=torch.bfloat16, device=device, generator=gen) * 0.5 + 1.0
+    for tokens in GATED_RMS_NORM_TOKENS:
+        rows = max(tokens, 1)
+        core = torch.randn((rows, HV, V), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+        qkvz = torch.randn((rows, QKVZ_STRIDE), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+        z_ptr = qkvz.data_ptr() + CONV_DIM * 2
+        out = torch.full((rows, HV, V), -9.0, dtype=torch.bfloat16, device=device)
+        grid_x = max((tokens * HV + 3) // 4, 1)
+        driver.launch(
+            entry,
+            (grid_x, 1, 1),
+            [core, z_ptr, weight, out, RMS_EPS, tokens, QKVZ_STRIDE],
+            stream_ptr,
+        )
+        torch.cuda.synchronize()
+        if tokens == 0:
+            if not torch.equal(out, torch.full_like(out, -9.0)):
+                raise AssertionError("gdn_gated_rms_norm_cuda wrote output when tokens == 0")
+            print("  gated_rms_norm M=0               PASS (zero OOB / sentinel preserved)")
+            continue
+        c_f = core[:tokens].float()
+        z_f = qkvz[:tokens, CONV_DIM : CONV_DIM + VALUE_DIM].view(tokens, HV, V).float()
+        w_f = weight.float().view(1, 1, V)
+        inv_rms = torch.rsqrt((c_f * c_f).mean(dim=-1, keepdim=True) + RMS_EPS)
+        ref_f = (c_f * inv_rms * w_f) * torch.sigmoid(z_f)
+        assert_bf16_ulp(out[:tokens], ref_f, f"gated_rms_norm M={tokens}")
+        max_diff = float((out[:tokens].float() - ref_f).abs().max().item())
+        print(f"  gated_rms_norm M={tokens:<4d}            max_diff={max_diff:.3e} (<=1 BF16 ULP)")
+
+
+def run_decode_fast_benchmark(
+    driver: Driver,
+    functions: dict[str, Any],
+    device: str,
+    warmup: int,
+    reps: int,
+) -> None:
+    import torch
+    from kernels.layer0.gdn import gdn_gated_rms_norm_kernel
+    from kernels.layer0.gdn_fast import gdn_conv_prepare_kernel
+
+    stream_ptr = torch.cuda.current_stream().cuda_stream
+    print("=== Wave Q21 decode-fast isolated timings at M=5 (median of reps) ===")
+    data = make_conv_prepare_ba_inputs([5], [1], device, seed=5555)
+    num_cache_lines = data["num_cache_lines"]
+    rows = data["rows"]
+    conv_cuda = data["conv_state"].clone()
+    snap_cuda = torch.empty((num_cache_lines - 1, SNAPSHOT_TOKENS, CONV_DIM, 3), dtype=torch.bfloat16, device=device)
+    o_cuda = torch.empty((rows, CONV_DIM), dtype=torch.bfloat16, device=device)
+    q_cuda = torch.empty((rows, H, K), dtype=torch.float32, device=device)
+    k_cuda = torch.empty((rows, H, K), dtype=torch.float32, device=device)
+    v_cuda = torch.empty((rows, HV, V), dtype=torch.bfloat16, device=device)
+    decay_cuda = torch.empty((rows, HV), dtype=torch.float32, device=device)
+    beta_cuda = torch.empty((rows, HV), dtype=torch.float32, device=device)
+    conv_entry = functions["gdn_conv_prepare_ba_cuda"]
+    conv_args = [
+        data["qkvz"], data["weight"], conv_cuda, data["conv_state_indices"],
+        data["num_accepted"], data["query_start_loc"], snap_cuda, o_cuda,
+        q_cuda, k_cuda, v_cuda, data["A_log"], data["ba"], data["dt_bias"],
+        decay_cuda, beta_cuda, Q_SCALE, 1.0, 20.0, data["batch"],
+        num_cache_lines, QKVZ_STRIDE, CONV_DIM,
+    ]
+    cuda_conv_ms = time_fn(
+        lambda: driver.launch(conv_entry, (1, CONV_DIM // K, 1), conv_args, stream_ptr),
+        warmup, reps,
+    )
+    a_buf = data["ba"][:, HV:].contiguous()
+    b_buf = data["ba"][:, :HV].contiguous()
+    conv_tri = data["conv_state"].clone()
+    tri_conv_ms = time_fn(
+        lambda: gdn_conv_prepare_kernel[(1, CONV_DIM // K, 1)](
+            data["qkvz"], data["weight"], conv_tri, data["conv_state_indices"],
+            data["num_accepted"], data["query_start_loc"], snap_cuda, o_cuda,
+            q_cuda, k_cuda, v_cuda, data["A_log"], a_buf, b_buf, data["dt_bias"],
+            decay_cuda, beta_cuda, Q_SCALE, 1.0, 20.0, 1, num_cache_lines,
+            QKVZ_STRIDE, CONV_DIM,
+            dim=CONV_DIM, seqlen=5, state_len=CONV_STATE_LEN, H=H, HV=HV, K=K, V=V,
+            stride_conv_state_seq=CONV_STATE_SEQ_STRIDE, stride_state_indices=INDICES_SEQ_STRIDE,
+            SNAPSHOT_TOKENS=SNAPSHOT_TOKENS, NP2_STATELEN=8, BLOCK_N=128,
+            num_warps=4, num_stages=2,
+        ),
+        warmup, reps,
+    )
+    print(
+        f"  conv_prepare_ba r1t5: triton={tri_conv_ms*1000:7.1f} us  cuda={cuda_conv_ms*1000:7.1f} us  "
+        f"speedup={tri_conv_ms/cuda_conv_ms:5.2f}x  (x36L: {tri_conv_ms*36:5.3f} -> {cuda_conv_ms*36:5.3f} ms)"
+    )
+
+    core = torch.randn((5, HV, V), dtype=torch.bfloat16, device=device)
+    weight = torch.randn((V,), dtype=torch.bfloat16, device=device)
+    out = torch.empty((5, HV, V), dtype=torch.bfloat16, device=device)
+    z_slice = data["qkvz"][:, CONV_DIM:]
+    norm_entry = functions["gdn_gated_rms_norm_cuda"]
+    norm_args = [core, z_slice.data_ptr(), weight, out, RMS_EPS, 5, QKVZ_STRIDE]
+    cuda_norm_ms = time_fn(
+        lambda: driver.launch(norm_entry, ((5 * HV + 3) // 4, 1, 1), norm_args, stream_ptr),
+        warmup, reps,
+    )
+    tri_norm_ms = time_fn(
+        lambda: gdn_gated_rms_norm_kernel[(5, HV, 1)](
+            core, z_slice, weight, out, RMS_EPS,
+            NUM_VALUE_HEADS=HV, VALUE_DIM=VALUE_DIM, QKVZ_STRIDE=QKVZ_STRIDE, HEAD_DIM=V,
+            num_warps=4, num_stages=2,
+        ),
+        warmup, reps,
+    )
+    print(
+        f"  gated_rms_norm  r1t5: triton={tri_norm_ms*1000:7.1f} us  cuda={cuda_norm_ms*1000:7.1f} us  "
+        f"speedup={tri_norm_ms/cuda_norm_ms:5.2f}x  (x36L: {tri_norm_ms*36:5.3f} -> {cuda_norm_ms*36:5.3f} ms)"
+    )
+
+
 def check_parity(driver: Driver, functions: dict[str, Any], device: str) -> None:
     import torch
 
@@ -548,6 +1023,7 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--reps", type=int, default=40)
     parser.add_argument("--execute", action="store_true", help="run GPU parity and timing checks")
+    parser.add_argument("--bench", action="store_true", help="with --execute, run isolated benchmarks")
     parser.add_argument("--sweep", action="store_true", help="with --execute, sweep warp/row/streaming geometries")
     args = parser.parse_args()
 
@@ -557,6 +1033,8 @@ def main() -> None:
         print(f"  device:  cuda:{args.device}")
         print(f"  prefill parity cases: {[label for label, _ in PREFILL_CASES]}")
         print(f"  decode parity cases:  {[label for label, _ in DECODE_CASES]}")
+        print(f"  conv_prepare_ba cases:{[label for label, _, _ in CONV_PREPARE_BA_CASES]}")
+        print(f"  gated_rms_norm M:     {GATED_RMS_NORM_TOKENS}")
         print(f"  benchmark shapes:     {[label for _, label, _ in BENCH_SHAPES]}")
         if args.sweep:
             print(f"  sweep geometries:     {SWEEP_GEOMETRIES}")
@@ -565,14 +1043,23 @@ def main() -> None:
     import torch
     from tools.gdn_cuda import build_gdn_cuda
 
+    manifest = json.loads((args.kernels / "manifest.json").read_text(encoding="utf-8"))
+    check_manifest_abi(manifest)
+    torch.backends.cuda.matmul.allow_tf32 = False
     torch.cuda.set_device(args.device)
     device = f"cuda:{args.device}"
     driver = Driver()
     modules, functions = driver.load(args.kernels)
     try:
         check_parity(driver, functions, device)
+        if "gdn_conv_prepare_ba_cuda" in functions:
+            check_conv_prepare_ba_parity(driver, functions, device)
+        if "gdn_gated_rms_norm_cuda" in functions:
+            check_gated_rms_norm_parity(driver, functions, device)
         print("=== Isolated kernel timings (median of reps) ===")
         base = run_benchmark(driver, functions, device, args.warmup, args.reps)
+        if "gdn_conv_prepare_ba_cuda" in functions and "gdn_gated_rms_norm_cuda" in functions:
+            run_decode_fast_benchmark(driver, functions, device, args.warmup, args.reps)
     finally:
         driver.unload(modules)
 

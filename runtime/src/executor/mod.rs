@@ -1185,6 +1185,11 @@ pub struct ExecutorOptions {
     /// WY recurrence for long prefill chunks (`ChunkPrefill`, decode
     /// unchanged). The default preserves all five legacy launches.
     pub gdn_kernels: GdnKernels,
+    /// Wave Q21 (`--gdn-decode-fast`): opt-in raw SM80 CUDA GDN decode fusion replacing
+    /// `split_ba_bf16` + Triton `gdn_conv_prepare` with `gdn_conv_prepare_ba_cuda` on
+    /// decode/MTP steps, and Triton `gdn_gated_rms_norm` with `gdn_gated_rms_norm_cuda`.
+    /// Requires `--gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk`; 0 B extra VRAM; default off.
+    pub gdn_decode_fast: bool,
     /// `tools/build_kernels.py --set gdn_cuda` output. Defaults to the sibling of `--kernels`.
     pub gdn_cuda_kernels: Option<PathBuf>,
     /// `tools/gdn_chunk_cuda.py` / `tools/build_kernels.py --set gdn_chunk_cuda` output
@@ -1433,6 +1438,7 @@ impl Default for ExecutorOptions {
             small_gemm: SmallGemm::default(),
             hc_kernels: HcKernels::default(),
             gdn_kernels: GdnKernels::default(),
+            gdn_decode_fast: false,
             gdn_cuda_kernels: None,
             gdn_chunk_cuda_kernels: None,
             moe_backend: MoeBackend::default(),
@@ -3065,6 +3071,7 @@ pub struct Layer0Executor<'ctx> {
     cuda_graph: bool,
     hc_kernels: HcKernels,
     gdn_kernels: GdnKernels,
+    gdn_decode_fast: bool,
     fast_pipeline_stage: bool,
     fast_ple_stage: bool,
     ple_pool: Option<Arc<PleGatherPool>>,
@@ -4480,6 +4487,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .to_owned(),
             ));
         }
+        if options.gdn_decode_fast && !options.gdn_kernels.uses_gdn_cuda() {
+            return Err(ExecutorError::Manifest(
+                "--gdn-decode-fast requires --gdn-kernels cuda-warp, cuda-hybrid, or cuda-chunk"
+                    .to_owned(),
+            ));
+        }
         if options.gdn_kernels != GdnKernels::CudaChunk && options.gdn_chunk_cuda_kernels.is_some()
         {
             return Err(ExecutorError::Manifest(
@@ -4493,7 +4506,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("gdn_cuda")
             });
-            Some(gdn_cuda::GdnCudaBackend::load(ctx, &directory)?)
+            Some(gdn_cuda::GdnCudaBackend::load(
+                ctx,
+                &directory,
+                options.gdn_decode_fast,
+            )?)
         } else {
             None
         };
@@ -5158,6 +5175,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 cuda_graph: options.cuda_graph,
                 hc_kernels: options.hc_kernels,
                 gdn_kernels: options.gdn_kernels,
+                gdn_decode_fast: options.gdn_decode_fast,
                 fast_pipeline_stage: options.fast_pipeline_stage,
                 fast_ple_stage: options.fast_ple_stage,
                 ple_pool,
@@ -9769,33 +9787,37 @@ impl<'ctx> Layer0Executor<'ctx> {
             96,
             2560,
         )?;
-        if self.moe_zero_copy_overlap
-            && let Some(rc) = &self.router_cuda
-        {
-            self.timed(
-                || "split_ba_bf16".to_owned(),
-                || {
-                    rc.launch_split_ba(
-                        &self.stream,
-                        &self.scratch.ba,
-                        &self.scratch.a,
-                        &self.scratch.b,
-                        tokens,
-                    )
-                },
-            )?;
-        } else {
-            for (offset, target) in [(48, &self.scratch.a), (0, &self.scratch.b)] {
-                self.stream.copy_device_strided(
-                    &self.scratch.ba,
-                    offset,
-                    96,
-                    target,
-                    0,
-                    48,
-                    48,
-                    tokens as usize,
+        let is_prefill = self.step_kind.get().is_prefill();
+        let use_gdn_decode_fast = self.gdn_decode_fast && self.gdn_cuda.is_some();
+        if !(use_gdn_decode_fast && !is_prefill) {
+            if self.moe_zero_copy_overlap
+                && let Some(rc) = &self.router_cuda
+            {
+                self.timed(
+                    || "split_ba_bf16".to_owned(),
+                    || {
+                        rc.launch_split_ba(
+                            &self.stream,
+                            &self.scratch.ba,
+                            &self.scratch.a,
+                            &self.scratch.b,
+                            tokens,
+                        )
+                    },
                 )?;
+            } else {
+                for (offset, target) in [(48, &self.scratch.a), (0, &self.scratch.b)] {
+                    self.stream.copy_device_strided(
+                        &self.scratch.ba,
+                        offset,
+                        96,
+                        target,
+                        0,
+                        48,
+                        48,
+                        tokens as usize,
+                    )?;
+                }
             }
         }
         self.set_timing_section(perf::TimingSection::GdnConvRecurrent);
@@ -9809,14 +9831,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 | GdnKernels::CudaWarp
                 | GdnKernels::CudaHybrid
                 | GdnKernels::CudaChunk
-        ) && !self.step_kind.get().is_prefill()
+        ) && !is_prefill
         {
-            self.launch(
-                "gdn_conv_prepare",
-                tokens,
-                batch,
-                1,
-                &[
+            if let Some(gdn_cuda) = self.gdn_cuda.as_ref().filter(|_| self.gdn_decode_fast) {
+                let conv_ba_args = [
                     self.scratch.qkvz.as_arg(),
                     self.tensor(&name("conv1d.weight"))?.as_arg(),
                     states.conv.as_arg(),
@@ -9829,8 +9847,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.prepared_k.as_arg(),
                     self.scratch.v.as_arg(),
                     self.tensor(&name("A_log"))?.as_arg(),
-                    self.scratch.a.as_arg(),
-                    self.scratch.b.as_arg(),
+                    self.scratch.ba.as_arg(),
                     self.tensor(&name("dt_bias"))?.as_arg(),
                     self.scratch.decay.as_arg(),
                     self.scratch.beta.as_arg(),
@@ -9841,8 +9858,45 @@ impl<'ctx> Layer0Executor<'ctx> {
                     ((self.slots.len() + 1) as i32).into(),
                     (QKVZ_WIDTH as i64).into(),
                     (CONV_DIM as i64).into(),
-                ],
-            )?;
+                ];
+                self.timed(
+                    || gdn_cuda::CONV_PREPARE_BA_KERNEL.to_owned(),
+                    || gdn_cuda.launch_conv_prepare_ba(&self.stream, batch, &conv_ba_args),
+                )?;
+            } else {
+                self.launch(
+                    "gdn_conv_prepare",
+                    tokens,
+                    batch,
+                    1,
+                    &[
+                        self.scratch.qkvz.as_arg(),
+                        self.tensor(&name("conv1d.weight"))?.as_arg(),
+                        states.conv.as_arg(),
+                        self.scratch.causal_conv_indices.as_arg(),
+                        self.scratch.conv_accepted.as_arg(),
+                        self.scratch.query_starts.as_arg(),
+                        states.conv_snapshots.as_arg(),
+                        self.scratch.conv_output.as_arg(),
+                        self.scratch.prepared_q.as_arg(),
+                        self.scratch.prepared_k.as_arg(),
+                        self.scratch.v.as_arg(),
+                        self.tensor(&name("A_log"))?.as_arg(),
+                        self.scratch.a.as_arg(),
+                        self.scratch.b.as_arg(),
+                        self.tensor(&name("dt_bias"))?.as_arg(),
+                        self.scratch.decay.as_arg(),
+                        self.scratch.beta.as_arg(),
+                        Q_SCALE.into(),
+                        1.0_f32.into(),
+                        20.0_f32.into(),
+                        (batch as i32).into(),
+                        ((self.slots.len() + 1) as i32).into(),
+                        (QKVZ_WIDTH as i64).into(),
+                        (CONV_DIM as i64).into(),
+                    ],
+                )?;
+            }
             let prepared_args = [
                 self.scratch.decay.as_arg(),
                 self.scratch.beta.as_arg(),
@@ -10124,19 +10178,35 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
             }
         }
-        self.launch(
-            "gdn_gated_rms_norm",
-            tokens,
-            batch,
-            1,
-            &[
+        if let Some(gdn_cuda) = self.gdn_cuda.as_ref().filter(|_| self.gdn_decode_fast) {
+            let norm_args = [
                 self.scratch.core.as_arg(),
                 self.scratch.qkvz.as_arg_at(CONV_DIM)?,
                 self.tensor(&name("norm.weight"))?.as_arg(),
                 self.scratch.gated.as_arg(),
                 RMS_EPS.into(),
-            ],
-        )?;
+                (tokens as i32).into(),
+                (QKVZ_WIDTH as i32).into(),
+            ];
+            self.timed(
+                || gdn_cuda::GATED_RMS_NORM_KERNEL.to_owned(),
+                || gdn_cuda.launch_gated_rms_norm(&self.stream, tokens, &norm_args),
+            )?;
+        } else {
+            self.launch(
+                "gdn_gated_rms_norm",
+                tokens,
+                batch,
+                1,
+                &[
+                    self.scratch.core.as_arg(),
+                    self.scratch.qkvz.as_arg_at(CONV_DIM)?,
+                    self.tensor(&name("norm.weight"))?.as_arg(),
+                    self.scratch.gated.as_arg(),
+                    RMS_EPS.into(),
+                ],
+            )?;
+        }
         self.set_timing_section(perf::TimingSection::GdnProjection);
         self.gemm(
             &self.scratch.gated,

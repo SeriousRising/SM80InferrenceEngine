@@ -478,9 +478,12 @@ class MarlinKernelBuildTest(unittest.TestCase):
 
     def test_gdn_cuda_set_has_raw_cuda_abi_and_hashed_cubin(self):
         from tools.gdn_cuda import (
+            CONV_PREPARE_BA_ARGUMENTS,
+            GATED_RMS_NORM_ARGUMENTS,
             GDN_DECODE_LANES_PER_ROW,
             GDN_DECODE_R_V,
             GDN_DECODE_WARPS_PER_BLOCK,
+            GDN_GATED_NORM_WARPS,
             GDN_PREFILL_LANES_PER_ROW,
             GDN_PREFILL_R_V,
             GDN_PREFILL_WARPS_PER_BLOCK,
@@ -489,6 +492,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
             build_gdn_cuda,
             v_tiles_for,
         )
+        from tools.test_gdn_cuda import check_manifest_abi
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -502,11 +506,18 @@ class MarlinKernelBuildTest(unittest.TestCase):
             )
             compiler.chmod(0o755)
             manifest = build_gdn_cuda(root / "out", str(compiler))
+            check_manifest_abi(manifest)
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
             by_name = {kernel["name"]: kernel for kernel in manifest["kernels"]}
             self.assertEqual(
                 set(by_name),
-                {"gdn_prefill_prepare", "gdn_prefill_warp", "gdn_recurrent_warp"},
+                {
+                    "gdn_prefill_prepare",
+                    "gdn_prefill_warp",
+                    "gdn_recurrent_warp",
+                    "gdn_conv_prepare_ba_cuda",
+                    "gdn_gated_rms_norm_cuda",
+                },
             )
             for kernel in by_name.values():
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
@@ -520,6 +531,38 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 len(PREFILL_PREPARE_ARGUMENTS),
             )
             self.assertEqual(by_name["gdn_prefill_prepare"]["num_warps"], 1)
+            self.assertEqual(
+                len(by_name["gdn_conv_prepare_ba_cuda"]["arguments"]),
+                len(CONV_PREPARE_BA_ARGUMENTS),
+            )
+            self.assertEqual(by_name["gdn_conv_prepare_ba_cuda"]["num_warps"], 1)
+            self.assertEqual(
+                by_name["gdn_conv_prepare_ba_cuda"]["constexprs"],
+                {
+                    "H": 16,
+                    "HV": 48,
+                    "K": 128,
+                    "V": 128,
+                    "CONV_DIM": 10240,
+                    "SEQLEN": 5,
+                    "STATE_LEN": 7,
+                    "SNAPSHOT_TOKENS": 5,
+                    "STRIDE_CONV_STATE_SEQ": 71680,
+                    "STRIDE_STATE_INDICES": 5,
+                    "BA_STRIDE": 96,
+                },
+            )
+            self.assertEqual(
+                len(by_name["gdn_gated_rms_norm_cuda"]["arguments"]),
+                len(GATED_RMS_NORM_ARGUMENTS),
+            )
+            self.assertEqual(
+                by_name["gdn_gated_rms_norm_cuda"]["num_warps"], GDN_GATED_NORM_WARPS
+            )
+            self.assertEqual(
+                by_name["gdn_gated_rms_norm_cuda"]["constexprs"],
+                {"HV": 48, "V": 128, "VALUE_DIM": 6144},
+            )
             for name, lanes, r_v, warps in (
                 (
                     "gdn_prefill_warp",
@@ -546,7 +589,11 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 )
             for source in (Path(__file__).resolve().parents[1] / "kernels" / "gdn_cuda").glob("*"):
                 if source.suffix in {".cu", ".h", ".cuh", ".hpp"}:
-                    self.assertNotIn("#include <torch", source.read_text())
+                    text = source.read_text()
+                    self.assertNotIn("#include <torch", text)
+                    if source.name == "gdn_warp.cu":
+                        for name in by_name:
+                            self.assertIn(name, text)
 
 
 class QsaDecodeFastPackValidationTest(unittest.TestCase):

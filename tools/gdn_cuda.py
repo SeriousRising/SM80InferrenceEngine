@@ -23,6 +23,15 @@ GDN_DECODE_WARPS_PER_BLOCK = 2
 
 GDN_STREAMING_STORE = 0
 GDN_V = 128
+GDN_CONV_DIM = 10240
+GDN_VALUE_DIM = 6144
+GDN_SEQLEN = 5
+GDN_CONV_STATE_LEN = 7
+GDN_SNAPSHOT_TOKENS = 5
+GDN_CONV_STATE_SEQ_STRIDE = GDN_CONV_DIM * GDN_CONV_STATE_LEN
+GDN_INDICES_SEQ_STRIDE = 5
+GDN_BA_STRIDE = 96
+GDN_GATED_NORM_WARPS = 4
 
 PREFILL_PREPARE_ARGUMENTS = [
     ("conv_ptr", "*bf16"),
@@ -54,6 +63,42 @@ RECURRENT_ARGUMENTS = [
     ("num_accepted_tokens", "*i32"),
     ("N", "i64"),
     ("T", "i64"),
+]
+
+CONV_PREPARE_BA_ARGUMENTS = [
+    ("x_ptr", "*bf16"),
+    ("w_ptr", "*bf16"),
+    ("conv_state_ptr", "*bf16"),
+    ("conv_state_indices_ptr", "*i32"),
+    ("num_accepted_tokens_ptr", "*i32"),
+    ("query_start_loc_ptr", "*i32"),
+    ("snapshot_ptr", "*bf16"),
+    ("o_ptr", "*bf16"),
+    ("q_ptr", "*fp32"),
+    ("k_ptr", "*fp32"),
+    ("v_ptr", "*bf16"),
+    ("A_log_ptr", "*fp32"),
+    ("ba_ptr", "*bf16"),
+    ("dt_bias_ptr", "*bf16"),
+    ("decay_ptr", "*fp32"),
+    ("beta_ptr", "*fp32"),
+    ("scale", "fp32"),
+    ("softplus_beta", "fp32"),
+    ("softplus_threshold", "fp32"),
+    ("batch", "i32"),
+    ("num_cache_lines", "i32"),
+    ("stride_x_token", "i64"),
+    ("stride_o_token", "i64"),
+]
+
+GATED_RMS_NORM_ARGUMENTS = [
+    ("core_ptr", "*bf16"),
+    ("z_ptr", "*bf16"),
+    ("weight_ptr", "*bf16"),
+    ("out_ptr", "*bf16"),
+    ("eps", "fp32"),
+    ("tokens", "i32"),
+    ("qkvz_stride", "i32"),
 ]
 
 
@@ -207,6 +252,48 @@ def build_gdn_cuda(
             "num_stages": 1,
             "shared_memory_bytes": 0,
             "grid": f"({decode_v_tiles}, B * 48, 1)",
+            "cubin": "gdn_warp.cubin",
+            "sha256": digest,
+        },
+        {
+            "name": "gdn_conv_prepare_ba_cuda",
+            "entry_symbol": "gdn_conv_prepare_ba_cuda",
+            "arguments": arguments(CONV_PREPARE_BA_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {
+                "H": 16,
+                "HV": 48,
+                "K": 128,
+                "V": GDN_V,
+                "CONV_DIM": GDN_CONV_DIM,
+                "SEQLEN": GDN_SEQLEN,
+                "STATE_LEN": GDN_CONV_STATE_LEN,
+                "SNAPSHOT_TOKENS": GDN_SNAPSHOT_TOKENS,
+                "STRIDE_CONV_STATE_SEQ": GDN_CONV_STATE_SEQ_STRIDE,
+                "STRIDE_STATE_INDICES": GDN_INDICES_SEQ_STRIDE,
+                "BA_STRIDE": GDN_BA_STRIDE,
+            },
+            "num_warps": 1,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(B, 80, 1)",
+            "cubin": "gdn_warp.cubin",
+            "sha256": digest,
+        },
+        {
+            "name": "gdn_gated_rms_norm_cuda",
+            "entry_symbol": "gdn_gated_rms_norm_cuda",
+            "arguments": arguments(GATED_RMS_NORM_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {
+                "HV": 48,
+                "V": GDN_V,
+                "VALUE_DIM": GDN_VALUE_DIM,
+            },
+            "num_warps": GDN_GATED_NORM_WARPS,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": f"(cdiv(M * 48, {GDN_GATED_NORM_WARPS}), 1, 1)",
             "cubin": "gdn_warp.cubin",
             "sha256": digest,
         },

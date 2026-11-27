@@ -2280,6 +2280,8 @@ pub(crate) mod mock {
                     "gdn_recurrent_prepared_kernel" => (13, &[]),
                     "gdn_prefill_prepare" => (13, &[10, 11, 12]),
                     "gdn_prefill_warp" | "gdn_recurrent_warp" => (13, &[]),
+                    "gdn_conv_prepare_ba_cuda" => (23, &[16, 17, 18, 19, 20]),
+                    "gdn_gated_rms_norm_cuda" => (7, &[4, 5, 6]),
                     "gdn_chunk64_wy_prep_cuda" => (12, &[]),
                     "gdn_chunk64_state_scan_cuda" => (13, &[]),
                     "gdn_restore_conv_kernel" => (4, &[]),

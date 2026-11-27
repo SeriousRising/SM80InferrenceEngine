@@ -397,6 +397,7 @@ pub const ENGINE_USAGE: &str = "\
  --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
  --pp-peer-double-buffer       double-buffer rank 0 overlapped prefill peer payload into dedicated peer_staging VRAM to hide PCIe P2P wait (requires --pp-overlap-prefill and --pp-peer auto|on; default off)\n\
  --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
+ --gdn-decode-fast            Wave Q21 opt-in SM80 CUDA GDN decode fusion (gdn_conv_prepare_ba_cuda + gdn_gated_rms_norm_cuda; requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --qsa-prefill-fast           Unit P14 opt-in raw SM80 CUDA Tensor-Core QSA prefill attention (--qsa-prefill-cuda-kernels DIR)\n\
  --qsa-decode-cuda            Unit P19 opt-in raw SM80 CUDA Tensor-Core QSA decode attention at max_position >= 4096 reusing qsa_prefill_cuda with static graph-safe split-K (--qsa-decode-cuda-splits auto|1|2|4|8|16; --qsa-prefill-cuda-kernels DIR)\n\
@@ -471,6 +472,7 @@ impl EngineConfig {
                 self.options.pp_peer_double_buffer = true;
             }
             "--qsa-decode-fast" => self.options.qsa_decode_fast = true,
+            "--gdn-decode-fast" => self.options.gdn_decode_fast = true,
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
             "--qsa-prefill-fast" => self.options.qsa_prefill_fast = true,
             "--qsa-decode-cuda" => self.options.qsa_decode_cuda = true,
@@ -1450,6 +1452,12 @@ impl EngineConfig {
         if !self.options.gdn_kernels.uses_gdn_cuda() && self.options.gdn_cuda_kernels.is_some() {
             return Err(
                 "--gdn-cuda-kernels requires --gdn-kernels cuda-warp, cuda-hybrid, or cuda-chunk"
+                    .to_owned(),
+            );
+        }
+        if self.options.gdn_decode_fast && !self.options.gdn_kernels.uses_gdn_cuda() {
+            return Err(
+                "--gdn-decode-fast requires --gdn-kernels cuda-warp, cuda-hybrid, or cuda-chunk"
                     .to_owned(),
             );
         }
@@ -8550,10 +8558,39 @@ mod tests {
             QwenMoeBlockSize::Auto64
         );
         assert_eq!(qwen_q7b.options.gdn_kernels, GdnKernels::CudaHybrid);
+        assert!(!qwen_q7b.options.gdn_decode_fast);
         assert_eq!(
             qwen_q7b.options.int8_projections,
             vec![Int8ProjectionFamily::GdnOut, Int8ProjectionFamily::LmHead]
         );
+        // Wave Q21: --gdn-decode-fast defaults off, requires cuda-warp|cuda-hybrid|cuda-chunk,
+        // and propagates to rank 0, rank 1, and MTP drafter options.
+        assert!(
+            parse(&["--gdn-decode-fast"])
+                .err()
+                .unwrap()
+                .contains("--gdn-decode-fast")
+        );
+        assert!(
+            parse(&["--gdn-kernels", "fused-exact", "--gdn-decode-fast"])
+                .err()
+                .unwrap()
+                .contains("--gdn-decode-fast")
+        );
+        for mode in ["cuda-warp", "cuda-hybrid", "cuda-chunk"] {
+            let q21 = parse(&[
+                "--gdn-kernels",
+                mode,
+                "--gdn-decode-fast",
+                "--mtp",
+                "4",
+                "--mtp-package",
+                "/tmp/mtp.ref.qep",
+            ])
+            .unwrap();
+            assert!(q21.options.gdn_decode_fast);
+            assert!(mtp_drafter_options(&q21, None, None).gdn_decode_fast);
+        }
         let qwen_256 = parse(&["--prefill-chunk", "256"]).unwrap();
         assert_eq!(qwen_256.options.max_step_tokens, Some(256));
         assert!(!qwen_256.options.qwen_slim_scratch);

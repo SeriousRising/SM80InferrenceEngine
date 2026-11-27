@@ -1,18 +1,26 @@
-//! Raw SM80 CUDA sub-warp-private-row GDN recurrence backend (`--gdn-kernels cuda-warp`).
+//! Raw SM80 CUDA sub-warp-private-row GDN recurrence backend (`--gdn-kernels cuda-warp`)
+//! and Wave Q21 opt-in decode fusion (`--gdn-decode-fast`).
 //!
 //! Sources live in `kernels/gdn_cuda/gdn_warp.cu` and compile with
-//! `tools/build_kernels.py --set gdn_cuda`. Three entry points are loaded:
+//! `tools/build_kernels.py --set gdn_cuda`. Three core entry points are always loaded:
 //! - `gdn_prefill_prepare`: unpacks `conv_output` into L2-normalized FP32 `q`/`k`,
 //!   BF16 `v`, and FP32 `decay`/`beta` once per `(token, head)` on prefill.
 //! - `gdn_prefill_warp`: prepared sub-warp-private-row recurrence with
 //!   `FINAL_STATE_ONLY=true` for prefill chunks.
 //! - `gdn_recurrent_warp`: prepared sub-warp-private-row recurrence for decode
 //!   and MTP steps (per-token state snapshots written to `ssm_state_indices`).
+//!
+//! Two additional Wave Q21 entry points are loaded when present (and required when
+//! `--gdn-decode-fast` is enabled, keeping legacy 3-kernel packs backward compatible
+//! when `--gdn-decode-fast` is off):
+//! - `gdn_conv_prepare_ba_cuda`: fused causal-conv1d + SiLU + state update + snapshot +
+//!   L2-normalized FP32 `q`/`k` + BF16 `v` + direct `in_proj_ba` `decay`/`beta`.
+//! - `gdn_gated_rms_norm_cuda`: 1-warp-per-`(token, head)` vectorized gated RMSNorm.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::cuda::{Context, Function, LaunchConfig};
+use crate::cuda::{Context, Function, KernelArg, LaunchConfig, Stream};
 use crate::execution_package::sha256;
 
 use super::ExecutorError;
@@ -22,8 +30,11 @@ use super::manifest::{KernelManifest, KernelSpec};
 pub(crate) const PREFILL_PREPARE_KERNEL: &str = "gdn_prefill_prepare";
 pub(crate) const PREFILL_KERNEL: &str = "gdn_prefill_warp";
 pub(crate) const RECURRENT_KERNEL: &str = "gdn_recurrent_warp";
+pub(crate) const CONV_PREPARE_BA_KERNEL: &str = "gdn_conv_prepare_ba_cuda";
+pub(crate) const GATED_RMS_NORM_KERNEL: &str = "gdn_gated_rms_norm_cuda";
 
-const KERNEL_NAMES: [&str; 3] = [PREFILL_PREPARE_KERNEL, PREFILL_KERNEL, RECURRENT_KERNEL];
+const CORE_KERNEL_NAMES: [&str; 3] = [PREFILL_PREPARE_KERNEL, PREFILL_KERNEL, RECURRENT_KERNEL];
+const DECODE_FAST_KERNEL_NAMES: [&str; 2] = [CONV_PREPARE_BA_KERNEL, GATED_RMS_NORM_KERNEL];
 
 const PREFILL_PREPARE_ARGS: &[(&str, &str)] = &[
     ("conv_ptr", "*bf16"),
@@ -41,13 +52,53 @@ const PREFILL_PREPARE_ARGS: &[(&str, &str)] = &[
     ("softplus_threshold", "fp32"),
 ];
 
+const CONV_PREPARE_BA_ARGS: &[(&str, &str)] = &[
+    ("x_ptr", "*bf16"),
+    ("w_ptr", "*bf16"),
+    ("conv_state_ptr", "*bf16"),
+    ("conv_state_indices_ptr", "*i32"),
+    ("num_accepted_tokens_ptr", "*i32"),
+    ("query_start_loc_ptr", "*i32"),
+    ("snapshot_ptr", "*bf16"),
+    ("o_ptr", "*bf16"),
+    ("q_ptr", "*fp32"),
+    ("k_ptr", "*fp32"),
+    ("v_ptr", "*bf16"),
+    ("A_log_ptr", "*fp32"),
+    ("ba_ptr", "*bf16"),
+    ("dt_bias_ptr", "*bf16"),
+    ("decay_ptr", "*fp32"),
+    ("beta_ptr", "*fp32"),
+    ("scale", "fp32"),
+    ("softplus_beta", "fp32"),
+    ("softplus_threshold", "fp32"),
+    ("batch", "i32"),
+    ("num_cache_lines", "i32"),
+    ("stride_x_token", "i64"),
+    ("stride_o_token", "i64"),
+];
+
+const GATED_RMS_NORM_ARGS: &[(&str, &str)] = &[
+    ("core_ptr", "*bf16"),
+    ("z_ptr", "*bf16"),
+    ("weight_ptr", "*bf16"),
+    ("out_ptr", "*bf16"),
+    ("eps", "fp32"),
+    ("tokens", "i32"),
+    ("qkvz_stride", "i32"),
+];
+
 pub(crate) struct GdnCudaBackend<'ctx> {
     specs: HashMap<String, KernelSpec>,
     functions: HashMap<String, Function<'ctx>>,
 }
 
 impl<'ctx> GdnCudaBackend<'ctx> {
-    pub fn load(ctx: &'ctx Context, directory: &Path) -> Result<Self, ExecutorError> {
+    pub fn load(
+        ctx: &'ctx Context,
+        directory: &Path,
+        require_decode_fast: bool,
+    ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
             path: path.clone(),
@@ -62,19 +113,28 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
             validate_spec(&spec)?;
-            specs.insert(spec.name.clone(), spec);
+            if specs.insert(spec.name.clone(), spec).is_some() {
+                return Err(ExecutorError::Manifest(
+                    "gdn_cuda kernel set has duplicate entries".to_owned(),
+                ));
+            }
         }
-        for name in KERNEL_NAMES {
+        for name in CORE_KERNEL_NAMES {
             if !specs.contains_key(name) {
                 return Err(ExecutorError::Manifest(format!(
                     "gdn_cuda kernel set is missing {name}"
                 )));
             }
         }
-        if specs.len() != KERNEL_NAMES.len() {
-            return Err(ExecutorError::Manifest(
-                "gdn_cuda kernel set has unexpected entries".to_owned(),
-            ));
+        if require_decode_fast {
+            for name in DECODE_FAST_KERNEL_NAMES {
+                if !specs.contains_key(name) {
+                    return Err(ExecutorError::Manifest(format!(
+                        "--gdn-decode-fast requires {name} in gdn_cuda kernel set \
+                         (rebuild with tools/build_kernels.py --set gdn_cuda)"
+                    )));
+                }
+            }
         }
 
         let mut functions = HashMap::new();
@@ -130,6 +190,52 @@ impl<'ctx> GdnCudaBackend<'ctx> {
     pub fn recurrent_config(&self, batch: u32) -> LaunchConfig {
         recurrent_config(&self.specs[RECURRENT_KERNEL], batch)
     }
+
+    pub fn conv_prepare_ba_config(&self, batch: u32) -> LaunchConfig {
+        let spec = &self.specs[CONV_PREPARE_BA_KERNEL];
+        LaunchConfig::new(
+            [batch, 80, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        )
+    }
+
+    pub fn launch_conv_prepare_ba(
+        &self,
+        stream: &Stream<'ctx>,
+        batch: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(args.len(), CONV_PREPARE_BA_ARGS.len());
+        let function = &self.functions[CONV_PREPARE_BA_KERNEL];
+        let config = self.conv_prepare_ba_config(batch);
+        Ok(stream.launch(function, config, args)?)
+    }
+
+    pub fn gated_rms_norm_config(&self, tokens: u32) -> LaunchConfig {
+        let spec = &self.specs[GATED_RMS_NORM_KERNEL];
+        let pairs = tokens
+            .checked_mul(48)
+            .expect("tokens * 48 fits in u32 grid");
+        let grid_x = pairs.div_ceil(spec.num_warps);
+        LaunchConfig::new(
+            [grid_x, 1, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        )
+    }
+
+    pub fn launch_gated_rms_norm(
+        &self,
+        stream: &Stream<'ctx>,
+        tokens: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(args.len(), GATED_RMS_NORM_ARGS.len());
+        let function = &self.functions[GATED_RMS_NORM_KERNEL];
+        let config = self.gated_rms_norm_config(tokens);
+        Ok(stream.launch(function, config, args)?)
+    }
 }
 
 fn recurrent_config(spec: &KernelSpec, batch: u32) -> LaunchConfig {
@@ -147,6 +253,8 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         PREFILL_KERNEL | RECURRENT_KERNEL => {
             abi::expected_arguments("gdn_recurrent_prepared").expect("gdn_recurrent_prepared ABI")
         }
+        CONV_PREPARE_BA_KERNEL => CONV_PREPARE_BA_ARGS,
+        GATED_RMS_NORM_KERNEL => GATED_RMS_NORM_ARGS,
         other => {
             return Err(ExecutorError::Manifest(format!(
                 "unexpected gdn_cuda kernel {other}"
@@ -182,6 +290,24 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ExecutorError::Manifest(format!("{}: missing constexpr {key}", spec.name))
         })
     };
+    if spec.name == GATED_RMS_NORM_KERNEL {
+        let hv = get("HV")?;
+        let v = get("V")?;
+        let value_dim = get("VALUE_DIM")?;
+        if hv != 48 || v != 128 || value_dim != 6144 {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: unsupported norm geometry HV={hv} V={v} VALUE_DIM={value_dim}",
+                spec.name
+            )));
+        }
+        if spec.num_warps != 4 {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: expected num_warps=4, found {}",
+                spec.name, spec.num_warps
+            )));
+        }
+        return Ok(());
+    }
     let h = get("H")?;
     let hv = get("HV")?;
     let k = get("K")?;
@@ -197,6 +323,38 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         if conv_dim != 10_240 {
             return Err(ExecutorError::Manifest(format!(
                 "{}: unsupported CONV_DIM={conv_dim}",
+                spec.name
+            )));
+        }
+        if spec.num_warps != 1 {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: expected num_warps=1, found {}",
+                spec.name, spec.num_warps
+            )));
+        }
+        return Ok(());
+    }
+    if spec.name == CONV_PREPARE_BA_KERNEL {
+        let conv_dim = get("CONV_DIM")?;
+        let seqlen = get("SEQLEN")?;
+        let state_len = get("STATE_LEN")?;
+        let snapshot_tokens = get("SNAPSHOT_TOKENS")?;
+        let stride_conv_state_seq = get("STRIDE_CONV_STATE_SEQ")?;
+        let stride_state_indices = get("STRIDE_STATE_INDICES")?;
+        let ba_stride = get("BA_STRIDE")?;
+        if conv_dim != 10_240
+            || seqlen != 5
+            || state_len != 7
+            || snapshot_tokens != 5
+            || stride_conv_state_seq != 71_680
+            || stride_state_indices != 5
+            || ba_stride != 96
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: unsupported conv_prepare_ba geometry CONV_DIM={conv_dim} SEQLEN={seqlen} \
+                 STATE_LEN={state_len} SNAPSHOT_TOKENS={snapshot_tokens} \
+                 STRIDE_CONV_STATE_SEQ={stride_conv_state_seq} \
+                 STRIDE_STATE_INDICES={stride_state_indices} BA_STRIDE={ba_stride}",
                 spec.name
             )));
         }
