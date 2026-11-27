@@ -9734,59 +9734,116 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.set_timing_section(perf::TimingSection::GdnProjection);
         let name = |suffix: &str| format!("layers.{layer}.linear_attn.{suffix}");
         let states = self.states[position].gdn().expect("a GDN layer");
-        // Diagnostic (ExecutorOptions::qkvz_bf16, defaulting to SM80_QKVZ_BF16 at load):
-        // the BF16 weight separates kernel errors from int8 rounding.
-        if self.qkvz_bf16 {
-            self.gemm(
-                input,
-                &name("in_proj_qkvz.weight"),
-                &self.scratch.qkvz,
-                tokens,
-                QKVZ_WIDTH as u32,
-                2560,
-            )?;
-        } else if self.w8a16_backend.use_marlin_for(tokens) {
+        // Wave Q21-v3: when `--gdn-decode-fast` is enabled with `--moe-zero-copy-overlap`,
+        // overlap the tiny BF16 `in_proj_ba` GEMM (`[M, 96, 2560]`) on `moe_aux` against
+        // Marlin W8A16 `in_proj_qkvz` (`[M, 12288, 2560]`) on `self.stream`. They read the
+        // same `input` and write disjoint buffers (`scratch.ba` + `moe_aux_blas_workspace`
+        // vs `scratch.qkvz` + `marlin_dense.{locks,c_tmp}`), hiding ~6.7 us/layer (-0.24 ms
+        // across 36 GDN layers) with 0 B extra VRAM and bit-exact outputs.
+        let overlap_ba_aux = if self.gdn_decode_fast
+            && !self.qkvz_bf16
+            && self.w8a16_backend.use_marlin_for(tokens)
+            && self.small_gemm != SmallGemm::Triton
+            && self.blas.is_some()
+            && self.moe_aux_blas_workspace.is_some()
+            && !self.gemm_triton_families.contains(&GemmFamily::Gdn)
+        {
+            self.moe_aux.as_ref()
+        } else {
+            None
+        };
+        if let Some(aux) = overlap_ba_aux {
             let dense = self
                 .marlin_dense
                 .as_ref()
                 .expect("Marlin dense backend loaded");
-            self.launch_marlin_dense_gemm(
-                dense,
+            self.stream.record_sync_event(&aux.fork_event)?;
+            aux.stream.wait_sync_event(&aux.fork_event)?;
+            let ba_result = self.gemm_on(
+                &aux.stream,
+                self.moe_aux_blas_workspace.as_ref(),
                 input,
-                self.tensor(&name("in_proj_qkvz.sm80_w8a16_q.marlin"))?,
-                self.tensor(&name("in_proj_qkvz.sm80_w8a16_scale.marlin"))?,
-                &self.scratch.qkvz,
+                &name("in_proj_ba.weight"),
+                &self.scratch.ba,
                 tokens,
-                QKVZ_WIDTH as u32,
+                96,
+                2560,
+            );
+            let qkvz_result = if ba_result.is_ok() {
+                self.launch_marlin_dense_gemm(
+                    dense,
+                    input,
+                    self.tensor(&name("in_proj_qkvz.sm80_w8a16_q.marlin"))?,
+                    self.tensor(&name("in_proj_qkvz.sm80_w8a16_scale.marlin"))?,
+                    &self.scratch.qkvz,
+                    tokens,
+                    QKVZ_WIDTH as u32,
+                    2560,
+                )
+            } else {
+                Ok(())
+            };
+            // Always join `aux.stream` back onto `self.stream` even on error so CUDA
+            // stream capture never leaves a dangling forked stream.
+            let join_result = self.stream.join_stream(&aux.stream, &aux.join_event);
+            ba_result?;
+            qkvz_result?;
+            join_result?;
+        } else {
+            // Diagnostic (ExecutorOptions::qkvz_bf16, defaulting to SM80_QKVZ_BF16 at load):
+            // the BF16 weight separates kernel errors from int8 rounding.
+            if self.qkvz_bf16 {
+                self.gemm(
+                    input,
+                    &name("in_proj_qkvz.weight"),
+                    &self.scratch.qkvz,
+                    tokens,
+                    QKVZ_WIDTH as u32,
+                    2560,
+                )?;
+            } else if self.w8a16_backend.use_marlin_for(tokens) {
+                let dense = self
+                    .marlin_dense
+                    .as_ref()
+                    .expect("Marlin dense backend loaded");
+                self.launch_marlin_dense_gemm(
+                    dense,
+                    input,
+                    self.tensor(&name("in_proj_qkvz.sm80_w8a16_q.marlin"))?,
+                    self.tensor(&name("in_proj_qkvz.sm80_w8a16_scale.marlin"))?,
+                    &self.scratch.qkvz,
+                    tokens,
+                    QKVZ_WIDTH as u32,
+                    2560,
+                )?;
+            } else {
+                self.launch_spec(
+                    "w8a16_gemm",
+                    self.w8a16_build(tokens),
+                    tokens,
+                    batch,
+                    QKVZ_WIDTH as u32,
+                    &[
+                        input.as_arg(),
+                        self.tensor(&name("in_proj_qkvz.sm80_w8a16_q"))?.as_arg(),
+                        self.tensor(&name("in_proj_qkvz.sm80_w8a16_scale"))?
+                            .as_arg(),
+                        self.scratch.qkvz.as_arg(),
+                        (tokens as i32).into(),
+                        (QKVZ_WIDTH as i32).into(),
+                        2560_i32.into(),
+                    ],
+                )?;
+            }
+            self.gemm(
+                input,
+                &name("in_proj_ba.weight"),
+                &self.scratch.ba,
+                tokens,
+                96,
                 2560,
             )?;
-        } else {
-            self.launch_spec(
-                "w8a16_gemm",
-                self.w8a16_build(tokens),
-                tokens,
-                batch,
-                QKVZ_WIDTH as u32,
-                &[
-                    input.as_arg(),
-                    self.tensor(&name("in_proj_qkvz.sm80_w8a16_q"))?.as_arg(),
-                    self.tensor(&name("in_proj_qkvz.sm80_w8a16_scale"))?
-                        .as_arg(),
-                    self.scratch.qkvz.as_arg(),
-                    (tokens as i32).into(),
-                    (QKVZ_WIDTH as i32).into(),
-                    2560_i32.into(),
-                ],
-            )?;
         }
-        self.gemm(
-            input,
-            &name("in_proj_ba.weight"),
-            &self.scratch.ba,
-            tokens,
-            96,
-            2560,
-        )?;
         let is_prefill = self.step_kind.get().is_prefill();
         let use_gdn_decode_fast = self.gdn_decode_fast && self.gdn_cuda.is_some();
         if !(use_gdn_decode_fast && !is_prefill) {
@@ -9834,6 +9891,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         ) && !is_prefill
         {
             if let Some(gdn_cuda) = self.gdn_cuda.as_ref().filter(|_| self.gdn_decode_fast) {
+                let conv_out_arg = if self.scratch.diagnostics {
+                    self.scratch.conv_output.as_arg()
+                } else {
+                    0_u64.into()
+                };
                 let conv_ba_args = [
                     self.scratch.qkvz.as_arg(),
                     self.tensor(&name("conv1d.weight"))?.as_arg(),
@@ -9842,7 +9904,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.conv_accepted.as_arg(),
                     self.scratch.query_starts.as_arg(),
                     states.conv_snapshots.as_arg(),
-                    self.scratch.conv_output.as_arg(),
+                    conv_out_arg,
                     self.scratch.prepared_q.as_arg(),
                     self.scratch.prepared_k.as_arg(),
                     self.scratch.v.as_arg(),

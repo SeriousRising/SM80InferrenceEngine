@@ -1499,6 +1499,10 @@ fn gdn_decode_fast_manifest_compat_dispatch_graphs_and_zero_vram_delta() {
     assert_eq!(conv.grid, [batch as u32, 80, 1]);
     assert_eq!(conv.block, [128, 1, 1]);
     assert_eq!(conv.shared_memory_bytes, 0);
+    assert_eq!(
+        conv.arguments[7], 0,
+        "decode skips dead conv_output writes when diagnostics=false"
+    );
     assert_eq!(conv.arguments[12], executor.scratch.ba.address());
     assert_eq!(conv.arguments[19], batch as u64);
     assert_eq!(conv.arguments[20], (executor.slots.len() + 1) as u64);
