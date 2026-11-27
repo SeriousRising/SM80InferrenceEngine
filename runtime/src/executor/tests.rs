@@ -15936,6 +15936,7 @@ mod overlap_prefill {
                             next_first: pre_prompt.get(range.end).copied(),
                             want_drafts: range.end == pre_prompt.len(),
                         }),
+                        skip_lm_head: range.end < pre_prompt.len(),
                     }]
                 };
 
@@ -16007,6 +16008,7 @@ mod overlap_prefill {
                         next_first: Some(pre_prompt[6]),
                         want_drafts: false,
                     }),
+                    skip_lm_head: true,
                 }];
                 assert!(
                     batched
@@ -20040,6 +20042,64 @@ fn qwen_hillclimb_review_r2_regression_guards() {
     assert_eq!(last_row.first_row(), 300);
     let host_row = head_exec.read_device_multi_row(last_row).unwrap();
     assert_eq!(host_row.len(), HC_WIDTH);
+
+    // Round-2 Blocker B2: slim scratch + MarlinHybrid budgets M=1 Triton MoE split-K partials.
+    let ctx8 = context();
+    let hybrid_slim = load_with(
+        &ctx8,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::MarlinHybrid,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(router_fast_dir.0.clone()),
+            gemm: GemmBackend::MockCublas,
+            max_step_tokens: Some(512),
+            qwen_slim_scratch: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(hybrid_slim.scratch.moe_splitk_partials.len() >= MOE_SPLITS * 10 * HIDDEN_SIZE);
+
+    // Round-2 Major M4: post-load footprint.weights under --int8-projections-replace reflects
+    // exact resident weights (no transient replace peak overhead left behind).
+    let gemm_pkg = package_with_gemm_weights();
+    let ctx9 = context();
+    let base_dense = load_with(
+        &ctx9,
+        &gemm_pkg,
+        &directory,
+        &ExecutorOptions {
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            marlin_dense_tiles: MarlinDenseTiles::Wide,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let ctx10 = context();
+    let rep_dense = load_with(
+        &ctx10,
+        &gemm_pkg,
+        &directory,
+        &ExecutorOptions {
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            marlin_dense_tiles: MarlinDenseTiles::Wide,
+            int8_projections: vec![Int8ProjectionFamily::GdnOut],
+            int8_projections_replace: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let plan = int8_projection_plan(&[0], false, &[Int8ProjectionFamily::GdnOut], |_| true);
+    let expected_savings =
+        int8_projection_replaced_bf16_bytes(&plan) - int8_projection_resident_bytes(&plan);
+    assert_eq!(
+        base_dense.footprint.weights - rep_dense.footprint.weights,
+        expected_savings
+    );
 }
 mod parallel_qsa;
 mod sampling;

@@ -2975,6 +2975,9 @@ impl BatchBackend for BatchedGenerator<'static, 'static> {
         &mut self,
         inputs: &[BatchPrefillInput<'_, Self::Slot>],
     ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        self.set_skip_prefill_lm_head(
+            !inputs.is_empty() && inputs.iter().all(|i| i.next_first.is_some()),
+        );
         let chunks: Vec<_> = inputs
             .iter()
             .map(|input| (input.slot, input.token_ids))
@@ -3009,6 +3012,7 @@ impl BatchBackend for BatchedGenerator<'static, 'static> {
                 request: input.slot,
                 token_ids: input.token_ids,
                 absorb: None,
+                skip_lm_head: input.next_first.is_some(),
             })
             .collect();
         BatchedGenerator::prefill_overlapped(self, None, &steps, flattened, 0)
@@ -3927,6 +3931,7 @@ impl BatchBackend for BatchedMtpBackend {
                 request: input.slot.target,
                 token_ids: input.token_ids,
                 absorb: Some(mtp_absorb(input).0),
+                skip_lm_head: input.next_first.is_some(),
             })
             .collect();
         self.generator
@@ -3964,6 +3969,7 @@ impl BatchBackend for BatchedMtpBackend {
                 request: input.slot.target,
                 token_ids: input.token_ids,
                 absorb: Some(mtp_absorb(input).0),
+                skip_lm_head: input.next_first.is_some(),
             })
             .collect();
         let started = std::time::Instant::now();

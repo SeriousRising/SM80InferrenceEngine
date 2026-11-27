@@ -3376,6 +3376,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 // consumer: HC fused-exact norm partials (`flat * HC_STREAMS * 16`), SmallGemm::Triton
                 // split-K partials, and `--gemm-triton-ops gdn` / Triton split-K GDN GEMV.
                 let mut elems = 1usize;
+                if matches!(options.moe_backend, MoeBackend::MarlinHybrid) {
+                    // MarlinHybrid dispatches M=1 through Triton MoE, where a split-K build
+                    // writes `MOE_SPLITS * 1 * 10 * HIDDEN_SIZE` (128,000) FP32 elements.
+                    elems = elems.max(MOE_SPLITS * 10 * HIDDEN_SIZE);
+                }
                 if matches!(
                     options.hc_kernels,
                     HcKernels::FusedExact | HcKernels::FusedElementwise
@@ -3448,7 +3453,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .sum::<usize>()
             + marlin_repack
             + marlin_dense_repack
-            + int8_projections_repack
             + if options.shared_int8 {
                 layers.len() * SHARED_INT8_LAYER_BYTES
             } else {
@@ -3467,8 +3471,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 0
             };
+        let peak_weights_bytes = raw_weights_bytes + int8_projections_repack;
+        let resident_weights_bytes = if options.int8_projections_replace {
+            raw_weights_bytes.saturating_sub(int8_replaced_bf16_savings)
+        } else {
+            raw_weights_bytes + int8_projection_resident_bytes(&int8_plan)
+        };
         let footprint = DeviceFootprint {
-            weights: raw_weights_bytes.saturating_sub(int8_replaced_bf16_savings),
+            weights: resident_weights_bytes,
             gdn_state: (layers.len() - qsa_count) * StatePools::device_bytes(slots),
             qsa_cache: qsa_cache_bytes,
             qsa_scratch: if qsa_count > 0 {
@@ -3521,7 +3531,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         );
         let (free, total) = ctx.memory_info()?;
         let mut peak_footprint = footprint.clone();
-        peak_footprint.weights = raw_weights_bytes;
+        peak_footprint.weights = peak_weights_bytes;
         if peak_footprint.total() > free {
             return Err(ExecutorError::DeviceMemory {
                 footprint: peak_footprint,

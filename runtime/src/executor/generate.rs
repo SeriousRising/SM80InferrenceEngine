@@ -1111,6 +1111,9 @@ pub struct PrefillStepInput<'a> {
     pub request: BatchedRequest,
     pub token_ids: &'a [i64],
     pub absorb: Option<PrefillAbsorb>,
+    /// True when the caller already has the next prompt token and will discard
+    /// this chunk's next-token logits (`--qwen-prefill-last-logits`).
+    pub skip_lm_head: bool,
 }
 
 /// A staged step's PP payload, one entry per request in step order: the
@@ -1133,6 +1136,7 @@ struct PendingPrefill {
     absorbs: Option<Vec<PrefillAbsorb>>,
     payload: PrefillPayload,
     flattened: bool,
+    skip_lm_head: bool,
 }
 
 /// Overlapped batched prefill: at most one prefill step is staged.
@@ -1286,6 +1290,7 @@ fn prefill_rank0_stage_with(
         absorbs: inputs.iter().map(|input| input.absorb).collect(),
         payload,
         flattened,
+        skip_lm_head: !inputs.is_empty() && inputs.iter().all(|input| input.skip_lm_head),
     })
 }
 
@@ -1361,10 +1366,7 @@ fn prefill_rank1_finish(
             device_inputs: peer,
         })
         .collect();
-    let skip_lm_head = pending.absorbs.as_ref().is_some_and(|absorbs| {
-        !absorbs.is_empty() && absorbs.iter().all(|a| a.next_first.is_some())
-    });
-    rank1.set_skip_prefill_lm_head(skip_lm_head);
+    rank1.set_skip_prefill_lm_head(pending.skip_lm_head);
     let stepped = if pending.flattened {
         rank1.step_generation_prefill_timed(&batch1)
     } else {
