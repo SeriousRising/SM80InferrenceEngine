@@ -1,4 +1,4 @@
-"""Build the raw SM80 CUDA Tensor-Core Chunk-64 WY GDN prefill kernel pack (Wave Q8a)."""
+"""Build the raw SM80 CUDA BF16 Tensor-Core Chunk-64 WY GDN prefill kernel pack (Wave Q8b)."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ GDN_BV = 32
 GDN_V_TILES = GDN_V // GDN_BV
 GDN_NUM_WARPS = 4
 GDN_INDICES_SEQ_STRIDE = 5
-MAX_STATIC_SMEM_BYTES = 48 * 1024
+MAX_STATIC_SMEM_BYTES = 32 * 1024
 
 WY_PREP_KERNEL = "gdn_chunk64_wy_prep_cuda"
 STATE_SCAN_KERNEL = "gdn_chunk64_state_scan_cuda"
@@ -38,8 +38,8 @@ WY_PREP_ARGUMENTS: list[tuple[str, str]] = [
     ("beta", "*fp32"),
     ("k", "*fp32"),
     ("v", "*bf16"),
-    ("w_out", "*fp32"),
-    ("u_out", "*fp32"),
+    ("w_out", "*bf16"),
+    ("u_out", "*bf16"),
     ("g_cum_out", "*fp32"),
     ("cu_seqlens", "*i32"),
     ("ssm_state_indices", "*i32"),
@@ -51,8 +51,8 @@ WY_PREP_ARGUMENTS: list[tuple[str, str]] = [
 STATE_SCAN_ARGUMENTS: list[tuple[str, str]] = [
     ("q", "*fp32"),
     ("k", "*fp32"),
-    ("w", "*fp32"),
-    ("u", "*fp32"),
+    ("w", "*bf16"),
+    ("u", "*bf16"),
     ("g_cum", "*fp32"),
     ("o", "*bf16"),
     ("h0", "*fp32"),
@@ -182,7 +182,7 @@ def verify_ptxas_stats(
     max_smem_bytes: int = MAX_STATIC_SMEM_BYTES,
     require_all_kernels: bool = True,
 ) -> None:
-    """Assert 0 B stack frame, 0 B register spills, and <= 48 KiB static smem per kernel."""
+    """Assert 0 B stack frame, 0 B register spills, and <= 32 KiB static smem per kernel."""
     expected_names = [cfg[0] for cfg in KERNEL_CONFIGS]
     if require_all_kernels:
         missing = [name for name in expected_names if name not in ptxas_stats]

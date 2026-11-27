@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Parity and microbenchmark harness for Wave Q8a `gdn_chunk_cuda` (Chunk-64 WY TF32).
+"""Parity and microbenchmark harness for Wave Q8b `gdn_chunk_cuda` (Chunk-64 WY BF16).
 
 Default behavior is a dry run that touches no GPUs, writes no files, and prints
 the planned parity matrix and benchmark shapes as JSON.
@@ -42,9 +42,11 @@ from tools.gdn_chunk_cuda import (
 )
 
 Q_SCALE = 1.0 / math.sqrt(GDN_K)
-MAX_ABS_O_TOL = 5e-3
-MAX_ABS_HT_TOL = 5e-3
-MIN_COS_SIM = 0.9999
+MAX_ABS_O_TOL = 1.5e-2
+MAX_ABS_HT_TOL = 1.5e-2
+MIN_COS_SIM_O = 0.9995
+MIN_COS_SIM_HT = 0.9998
+MIN_COS_SIM = MIN_COS_SIM_HT
 NUM_GDN_LAYERS_RANK0 = 20
 
 SINGLE_SEQ_LENGTHS = (1, 17, 63, 64, 65, 128, 257, 1024, 2048)
@@ -92,6 +94,17 @@ PARITY_CASES: tuple[dict[str, Any], ...] = (
         "beta_range": (0.05, 0.95),
         "key_corr": 0.0,
         "seed": 3103,
+    },
+    {
+        "name": "single_t65_init_pos_final_null",
+        "seq_lens": [65],
+        "alias_h": True,
+        "include_null": False,
+        "init_pos_final_null": True,
+        "decay_range": (0.5, 0.99),
+        "beta_range": (0.05, 0.95),
+        "key_corr": 0.0,
+        "seed": 3108,
     },
     {
         "name": "extreme_decay_0.01",
@@ -165,6 +178,8 @@ def dry_run_plan(
         "tolerances": {
             "max_abs_o": MAX_ABS_O_TOL,
             "max_abs_ht": MAX_ABS_HT_TOL,
+            "min_cos_sim_o": MIN_COS_SIM_O,
+            "min_cos_sim_ht": MIN_COS_SIM_HT,
             "min_cos_sim": MIN_COS_SIM,
         },
         "projected_layers": NUM_GDN_LAYERS_RANK0,
@@ -179,6 +194,7 @@ def make_prepared_inputs(
 
     seq_lens: list[int] = list(case["seq_lens"])
     include_null = bool(case.get("include_null", False))
+    init_pos_final_null = bool(case.get("init_pos_final_null", False))
     dec_lo, dec_hi = case["decay_range"]
     bet_lo, bet_hi = case["beta_range"]
     key_corr = float(case.get("key_corr", 0.0))
@@ -198,7 +214,11 @@ def make_prepared_inputs(
     )
     num_accepted = torch.ones((batch,), dtype=torch.int32, device=device)
     for i in range(batch):
-        if include_null and i == batch - 1:
+        if init_pos_final_null and i == 0:
+            num_accepted[i] = 3
+            ssm_state_indices[i, 0] = 0
+            ssm_state_indices[i, 2] = 1 + i * GDN_INDICES_SEQ_STRIDE + 2
+        elif include_null and i == batch - 1:
             ssm_state_indices[i, 0] = 0
         else:
             ssm_state_indices[i, 0] = 1 + i * GDN_INDICES_SEQ_STRIDE
@@ -248,8 +268,8 @@ def make_prepared_inputs(
         "N": batch,
         "T": total,
         "seq_lens": seq_lens,
-        "w_buf": torch.empty((rows, GDN_HV, GDN_K), dtype=torch.float32, device=device),
-        "u_buf": torch.empty((rows, GDN_HV, GDN_V), dtype=torch.float32, device=device),
+        "w_buf": torch.empty((rows, GDN_HV, GDN_K), dtype=torch.bfloat16, device=device),
+        "u_buf": torch.empty((rows, GDN_HV, GDN_V), dtype=torch.bfloat16, device=device),
         "g_cum_buf": torch.empty((rows, GDN_HV), dtype=torch.float32, device=device),
     }
 
@@ -407,13 +427,13 @@ def check_parity(
             non_finite
             or o_max > MAX_ABS_O_TOL
             or h_max > MAX_ABS_HT_TOL
-            or o_cos < MIN_COS_SIM
-            or h_cos < MIN_COS_SIM
+            or o_cos < MIN_COS_SIM_O
+            or h_cos < MIN_COS_SIM_HT
         ):
             raise AssertionError(
                 f"{case['name']} failed parity: non_finite={non_finite} "
                 f"o_max={o_max:.3e} (<= {MAX_ABS_O_TOL}), ht_max={h_max:.3e} (<= {MAX_ABS_HT_TOL}), "
-                f"o_cos={o_cos:.6f}, ht_cos={h_cos:.6f} (>= {MIN_COS_SIM})"
+                f"o_cos={o_cos:.6f} (>= {MIN_COS_SIM_O}), ht_cos={h_cos:.6f} (>= {MIN_COS_SIM_HT})"
             )
     return results
 

@@ -19,11 +19,11 @@ ptxas info    : 0 bytes gmem
 ptxas info    : Compiling entry function 'gdn_chunk64_wy_prep_cuda' for 'sm_80'
 ptxas info    : Function properties for gdn_chunk64_wy_prep_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 76 registers, 33552 bytes smem, 448 bytes cmem[0]
+ptxas info    : Used 76 registers, 25360 bytes smem, 448 bytes cmem[0]
 ptxas info    : Compiling entry function 'gdn_chunk64_state_scan_cuda' for 'sm_80'
 ptxas info    : Function properties for gdn_chunk64_state_scan_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 96 registers, 41728 bytes smem, 464 bytes cmem[0]
+ptxas info    : Used 92 registers, 29440 bytes smem, 464 bytes cmem[0]
 """
 
 
@@ -44,64 +44,79 @@ def _write_fake_nvcc(path: Path, ptxas_stderr: str = SAMPLE_PTXAS_OK) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-def _swz_col(r: int, c: int) -> int:
+def _swz_col_f32(r: int, c: int) -> int:
     return c ^ (((r & 3) << 3) | (r & 4))
 
 
-def _to_tf32(x: np.ndarray) -> np.ndarray:
-    u = x.astype(np.float32).view(np.uint32)
+def _swz32_bf16_c8(r: int, c8: int) -> int:
+    return c8 ^ ((r >> 1) & 3)
+
+
+def _swz64_bf16_c8(r: int, c8: int) -> int:
+    return c8 ^ (r & 7)
+
+
+def _swz128_bf16_c8(r: int, c8: int) -> int:
+    return c8 ^ (r & 7)
+
+
+def _to_bf16(x: np.ndarray) -> np.ndarray:
+    u = np.asarray(x, dtype=np.float32).view(np.uint32)
     exp = (u >> 23) & np.uint32(0xFF)
     is_finite = exp < np.uint32(0xFF)
-    rounded = (u + np.uint32(0x1000)) & np.uint32(0xFFFFE000)
+    lsb = (u >> 16) & np.uint32(1)
+    rounded = (u + np.uint32(0x7FFF) + lsb) & np.uint32(0xFFFF0000)
     return np.where(is_finite, rounded, u).view(np.float32)
 
 
-def _tf32_matmul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    return (_to_tf32(a) @ _to_tf32(b)).astype(np.float32)
+def _bf16_matmul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    return (_to_bf16(a) @ _to_bf16(b)).astype(np.float32)
 
 
-def _invert_64x64_two_level(A: np.ndarray) -> np.ndarray:
-    T = np.zeros((64, 64), dtype=np.float32)
+def _invert_64x64_two_level_inplace(A: np.ndarray) -> np.ndarray:
+    M = A.astype(np.float32).copy()
     for b in range(4):
         s = b * 16
         for c in range(16):
-            T[s + c, s + c] = 1.0
+            M[s + c, s + c] = 1.0
         for r in range(1, 16):
+            row_vals = np.zeros(r, dtype=np.float32)
             for c in range(r):
                 acc = np.float32(0.0)
                 for m in range(c, r):
-                    acc = np.float32(acc + A[s + r, s + m] * T[s + m, s + c])
-                T[s + r, s + c] = -acc
+                    acc = np.float32(acc + M[s + r, s + m] * M[s + m, s + c])
+                row_vals[c] = -acc
+            M[s + r, s : s + r] = row_vals
     for pair in range(2):
         rb = pair * 32 + 16
         cb = pair * 32
         B = np.zeros((16, 16), dtype=np.float32)
         for r in range(16):
             for c in range(16):
-                acc = A[rb + r, cb + c]
+                acc = M[rb + r, cb + c]
                 for m in range(c + 1, 16):
-                    acc = np.float32(acc + A[rb + r, cb + m] * T[cb + m, cb + c])
+                    acc = np.float32(acc + M[rb + r, cb + m] * M[cb + m, cb + c])
                 B[r, c] = acc
         for r in range(16):
             for c in range(16):
                 acc = B[r, c]
                 for m in range(r):
-                    acc = np.float32(acc + T[rb + r, rb + m] * B[m, c])
-                T[rb + r, cb + c] = -acc
+                    acc = np.float32(acc + M[rb + r, rb + m] * B[m, c])
+                M[rb + r, cb + c] = -acc
     Bbl = np.zeros((32, 32), dtype=np.float32)
     for r in range(32):
         for c in range(32):
-            acc = A[32 + r, c]
+            acc = M[32 + r, c]
             for m in range(c + 1, 32):
-                acc = np.float32(acc + A[32 + r, m] * T[m, c])
+                acc = np.float32(acc + M[32 + r, m] * M[m, c])
             Bbl[r, c] = acc
     for r in range(32):
         for c in range(32):
             acc = Bbl[r, c]
             for m in range(r):
-                acc = np.float32(acc + T[32 + r, 32 + m] * Bbl[m, c])
-            T[32 + r, c] = -acc
-    return T
+                acc = np.float32(acc + M[32 + r, 32 + m] * Bbl[m, c])
+            M[32 + r, c] = -acc
+    return M
 
 
 def _seq_ref(
@@ -121,11 +136,11 @@ def _seq_ref(
         kv = H @ k[t]
         dv = (v[t] - kv) * beta[t]
         H = H + np.outer(dv, k[t])
-        o[t] = H @ q[t]
+        o[t] = _to_bf16(H @ q[t])
     return o, H
 
 
-def _chunk64_wy_tf32(
+def _chunk64_wy_bf16(
     decay: np.ndarray,
     beta: np.ndarray,
     q: np.ndarray,
@@ -155,30 +170,33 @@ def _chunk64_wy_tf32(
         g_log[L:] = 0.0
         g_cum = np.cumsum(g_log, dtype=np.float32)
 
-        kk = _tf32_matmul(kc, kc.T)
+        kk = _bf16_matmul(kc, kc.T)
         strict_lower = (idx[:, None] > idx[None, :]) & (idx[:, None] < L)
         diff = np.where(strict_lower, g_cum[:, None] - g_cum[None, :], np.float32(-1e30))
         A = np.where(strict_lower, bet[:, None] * np.exp(diff) * kk, np.float32(0.0)).astype(
             np.float32
         )
 
-        T_inv = _invert_64x64_two_level(A)
-        W = _tf32_matmul(T_inv, (bet * np.exp(g_cum))[:, None] * kc)
-        U = _tf32_matmul(T_inv, bet[:, None] * vc)
+        T_inv = _invert_64x64_two_level_inplace(A)
+        W = _to_bf16(_bf16_matmul(T_inv, (bet * np.exp(g_cum))[:, None] * kc))
+        U = _to_bf16(_bf16_matmul(T_inv, bet[:, None] * vc))
 
-        V_new = U - _tf32_matmul(W, H.T)
+        V_new = U - _bf16_matmul(W, H.T)
         V_new[L:] = 0.0
+        V_new_bf16 = _to_bf16(V_new)
         lower = (idx[:, None] >= idx[None, :]) & (idx[:, None] < L)
         diff_l = np.where(lower, g_cum[:, None] - g_cum[None, :], np.float32(-1e30))
-        P = np.where(lower, _tf32_matmul(qc, kc.T) * np.exp(diff_l), np.float32(0.0)).astype(
-            np.float32
+        P = _to_bf16(
+            np.where(lower, _bf16_matmul(qc, kc.T) * np.exp(diff_l), np.float32(0.0)).astype(
+                np.float32
+            )
         )
-        O = np.exp(g_cum)[:, None] * _tf32_matmul(qc, H.T) + _tf32_matmul(P, V_new)
-        o[start : start + L] = O[:L]
+        O = np.exp(g_cum)[:, None] * _bf16_matmul(qc, H.T) + _bf16_matmul(P, V_new_bf16)
+        o[start : start + L] = _to_bf16(O[:L])
 
         g_last = g_cum[L - 1]
         exp_tail = np.where(idx < L, np.exp(g_last - g_cum), np.float32(0.0))
-        H = np.exp(g_last) * H + _tf32_matmul((exp_tail[:, None] * V_new).T, kc)
+        H = np.exp(g_last) * H + _bf16_matmul((exp_tail[:, None] * V_new_bf16).T, kc)
     return o, H
 
 
@@ -211,6 +229,15 @@ class GdnChunkCudaPackTest(unittest.TestCase):
                 [k["grid"] for k in manifest["kernels"]],
                 ["(cdiv(M, 64), B * 48, 1)", "(4, B * 48, 1)"],
             )
+            wy_args = {a["name"]: a["type"] for a in manifest["kernels"][0]["arguments"]}
+            scan_args = {a["name"]: a["type"] for a in manifest["kernels"][1]["arguments"]}
+            self.assertEqual(wy_args["w_out"], "*bf16")
+            self.assertEqual(wy_args["u_out"], "*bf16")
+            self.assertEqual(wy_args["g_cum_out"], "*fp32")
+            self.assertEqual(scan_args["w"], "*bf16")
+            self.assertEqual(scan_args["u"], "*bf16")
+            self.assertEqual(scan_args["g_cum"], "*fp32")
+
             for kernel in manifest["kernels"]:
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["hidden_arguments"], [])
@@ -222,6 +249,7 @@ class GdnChunkCudaPackTest(unittest.TestCase):
                 self.assertEqual(kernel["ptxas"]["stack_frame_bytes"], 0)
                 self.assertEqual(kernel["ptxas"]["spill_stores_bytes"], 0)
                 self.assertEqual(kernel["ptxas"]["spill_loads_bytes"], 0)
+                self.assertLessEqual(kernel["ptxas"]["smem_bytes"], 32 * 1024)
 
             self.assertIn("gdn_chunk_cuda", build_kernels.KERNEL_SETS)
             out_dir2 = tmp_path / "via_build_kernels"
@@ -273,10 +301,10 @@ class GdnChunkCudaPackTest(unittest.TestCase):
             **stats,
             gdn_chunk_cuda.STATE_SCAN_KERNEL: {
                 **stats[gdn_chunk_cuda.STATE_SCAN_KERNEL],
-                "smem_bytes": 50000,
+                "smem_bytes": 33000,
             },
         }
-        with self.assertRaisesRegex(RuntimeError, "exceeds 49152 B"):
+        with self.assertRaisesRegex(RuntimeError, "exceeds 32768 B"):
             gdn_chunk_cuda.verify_ptxas_stats(bad_smem, require_all_kernels=True)
 
         missing = {gdn_chunk_cuda.WY_PREP_KERNEL: stats[gdn_chunk_cuda.WY_PREP_KERNEL]}
@@ -302,10 +330,12 @@ class GdnChunkCudaPackTest(unittest.TestCase):
                 payload["single_seq_lengths"],
                 [1, 17, 63, 64, 65, 128, 257, 1024, 2048],
             )
+            self.assertIn("single_t65_init_pos_final_null", payload["parity_cases"])
             self.assertEqual(payload["bench_lengths"], [1024, 2048])
-            self.assertEqual(payload["tolerances"]["max_abs_o"], 5e-3)
-            self.assertEqual(payload["tolerances"]["max_abs_ht"], 5e-3)
-            self.assertEqual(payload["tolerances"]["min_cos_sim"], 0.9999)
+            self.assertEqual(payload["tolerances"]["max_abs_o"], 1.5e-2)
+            self.assertEqual(payload["tolerances"]["max_abs_ht"], 1.5e-2)
+            self.assertEqual(payload["tolerances"]["min_cos_sim_o"], 0.9995)
+            self.assertEqual(payload["tolerances"]["min_cos_sim_ht"], 0.9998)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self):
@@ -336,44 +366,100 @@ class GdnChunkCudaPackTest(unittest.TestCase):
         src = gdn_chunk_cuda.SOURCE_FILE.read_text(encoding="utf-8")
         self.assertNotIn("torch/", src)
         self.assertNotIn("ATen/", src)
-        self.assertIn("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32", src)
-        self.assertIn("cvt.rna.tf32.f32", src)
+        self.assertIn("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32", src)
+        self.assertIn("ldmatrix.sync.aligned.m8n8.x4.shared.b16", src)
+        self.assertIn("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16", src)
+        self.assertIn("sizeof(Stage1Smem) <= 32 * 1024", src)
+        self.assertIn("sizeof(Stage2Smem) <= 32 * 1024", src)
+        self.assertIn("__nv_bfloat16* __restrict__ w_out", src)
+        self.assertIn("__nv_bfloat16* __restrict__ u_out", src)
+        self.assertIn("const __nv_bfloat16* __restrict__ w", src)
+        self.assertIn("const __nv_bfloat16* __restrict__ u", src)
         self.assertIn("void gdn_chunk64_wy_prep_cuda(", src)
         self.assertIn("void gdn_chunk64_state_scan_cuda(", src)
         # h0 and ht may alias: never __restrict__ them.
         self.assertNotIn("__restrict__ h0", src)
         self.assertNotIn("__restrict__ ht", src)
 
-    def test_xor_swizzle_zero_bank_conflicts_and_float4_alignment(self):
-        for width in (32, 64, 128):
+    def test_xor_swizzle_zero_bank_conflicts_and_vector_alignment(self):
+        # 1. BF16 swizzles for widths 32, 64, 128
+        for width, swz_fn in (
+            (32, _swz32_bf16_c8),
+            (64, _swz64_bf16_c8),
+            (128, _swz128_bf16_c8),
+        ):
+            chunks_per_row = width // 8
             for r in range(64):
-                mapped = [_swz_col(r, c) for c in range(width)]
-                self.assertEqual(sorted(mapped), list(range(width)))
-                for c0 in range(0, width, 4):
-                    base = _swz_col(r, c0)
-                    self.assertEqual(base % 4, 0)
-                    for k in range(4):
-                        self.assertEqual(_swz_col(r, c0 + k), base + k)
-            # Row-major m16n8k8 fragment load: r = r0 + group, c = c0 + tid_in_g
+                mapped = [swz_fn(r, c8) for c8 in range(chunks_per_row)]
+                self.assertEqual(sorted(mapped), list(range(chunks_per_row)))
+            # ldmatrix.x4 A and B/trans: each of the 4 8x8 mats hits all 32 banks
+            for r0 in range(0, 64, 16):
+                for c0 in range(0, chunks_per_row, 2):
+                    for mat in range(4):
+                        banks_a = set()
+                        banks_b = set()
+                        for lr in range(8):
+                            ra = r0 + (mat & 1) * 8 + lr
+                            ca = swz_fn(ra, c0 + (mat >> 1))
+                            b0_a = (((ra * width + ca * 8) * 2) // 4) % 32
+                            for k in range(4):
+                                banks_a.add((b0_a + k) % 32)
+                            rb = r0 + (mat >> 1) * 8 + lr
+                            cb = swz_fn(rb, c0 + (mat & 1))
+                            b0_b = (((rb * width + cb * 8) * 2) // 4) % 32
+                            for k in range(4):
+                                banks_b.add((b0_b + k) % 32)
+                        self.assertEqual(len(banks_a), 32)
+                        self.assertEqual(len(banks_b), 32)
+            # bf16x2 MMA epilogue stores (32 lanes x 1 bank = 32 banks)
             for r0 in range(0, 64, 8):
-                for c0 in range(0, width, 4):
+                for c8 in range(chunks_per_row):
                     banks = {
-                        ((r0 + (lane >> 2)) * width + _swz_col(r0 + (lane >> 2), c0 + (lane & 3)))
+                        (((r0 + (lane >> 2)) * width + swz_fn(r0 + (lane >> 2), c8) * 8 + (lane & 3) * 2) * 2 // 4)
                         % 32
                         for lane in range(32)
                     }
                     self.assertEqual(len(banks), 32)
-            # Col-major m16n8k8 fragment load: r = r0 + tid_in_g, c = c0 + group
-            for r0 in range(0, 64, 4):
-                for c0 in range(0, width, 8):
-                    banks = {
-                        ((r0 + (lane & 3)) * width + _swz_col(r0 + (lane & 3), c0 + (lane >> 2)))
-                        % 32
-                        for lane in range(32)
-                    }
+            # uint4 (128-bit) global-to-smem stores: 4 phases of 8 lanes x 4 banks = 32 banks
+            for base in range(0, 64 * chunks_per_row, 32):
+                for phase in range(4):
+                    banks = set()
+                    for sub in range(8):
+                        idx = base + phase * 8 + sub
+                        r = idx // chunks_per_row
+                        sc = swz_fn(r, idx % chunks_per_row)
+                        b0 = (((r * width + sc * 8) * 2) // 4) % 32
+                        for k in range(4):
+                            banks.add((b0 + k) % 32)
                     self.assertEqual(len(banks), 32)
 
-    def test_chunk64_wy_tf32_math_parity_offline(self):
+        # 2. FP32 swizzles for widths 64 (T_inv) and 128 (H_tile)
+        for width in (64, 128):
+            for r in range(64):
+                mapped = [_swz_col_f32(r, c) for c in range(width)]
+                self.assertEqual(sorted(mapped), list(range(width)))
+                for c0 in range(0, width, 4):
+                    base = _swz_col_f32(r, c0)
+                    self.assertEqual(base % 4, 0)
+                    for k in range(4):
+                        self.assertEqual(_swz_col_f32(r, c0 + k), base + k)
+            # 2-phase float2 (LDS.64 / STS.64) on H[32, 128]
+            for r0 in range(0, 32, 8):
+                for c0 in range(0, width, 8):
+                    for phase in range(2):
+                        banks = set()
+                        for sub in range(16):
+                            lane = phase * 16 + sub
+                            r = r0 + (lane >> 2)
+                            c = c0 + (lane & 3) * 2
+                            sc = _swz_col_f32(r, c)
+                            self.assertEqual(_swz_col_f32(r, c + 1), sc + 1)
+                            b0 = (r * width + sc) % 32
+                            banks.add(b0)
+                            banks.add((b0 + 1) % 32)
+                        self.assertEqual(len(banks), 32)
+
+    def test_chunk64_wy_bf16_math_parity_offline(self):
         rng = np.random.default_rng(2026)
         cases = [
             ("t1", 1, 0.5, 0.99, 0.05, 0.95, 0.0),
@@ -396,12 +482,12 @@ class GdnChunkCudaPackTest(unittest.TestCase):
                     k = corr * base_k + (1.0 - corr) * k
                 q = q / np.sqrt((q * q).sum(-1, keepdims=True) + 1e-6) / np.sqrt(128.0)
                 k = k / np.sqrt((k * k).sum(-1, keepdims=True) + 1e-6)
-                v = (rng.standard_normal((T, 128)) * 0.5).astype(np.float32)
+                v = _to_bf16((rng.standard_normal((T, 128)) * 0.5).astype(np.float32))
                 decay = rng.uniform(dec_lo, dec_hi, size=T).astype(np.float32)
                 beta = rng.uniform(bet_lo, bet_hi, size=T).astype(np.float32)
                 h0 = (rng.standard_normal((128, 128)) * 0.1).astype(np.float32)
                 ref_o, ref_h = _seq_ref(decay, beta, q, k, v, h0)
-                got_o, got_h = _chunk64_wy_tf32(decay, beta, q, k, v, h0)
+                got_o, got_h = _chunk64_wy_bf16(decay, beta, q, k, v, h0)
 
                 o_max = float(np.abs(got_o - ref_o).max())
                 h_max = float(np.abs(got_h - ref_h).max())
@@ -415,8 +501,8 @@ class GdnChunkCudaPackTest(unittest.TestCase):
                 )
                 self.assertLessEqual(o_max, test_gdn_chunk_cuda.MAX_ABS_O_TOL)
                 self.assertLessEqual(h_max, test_gdn_chunk_cuda.MAX_ABS_HT_TOL)
-                self.assertGreaterEqual(o_cos, test_gdn_chunk_cuda.MIN_COS_SIM)
-                self.assertGreaterEqual(h_cos, test_gdn_chunk_cuda.MIN_COS_SIM)
+                self.assertGreaterEqual(o_cos, test_gdn_chunk_cuda.MIN_COS_SIM_O)
+                self.assertGreaterEqual(h_cos, test_gdn_chunk_cuda.MIN_COS_SIM_HT)
 
 
 if __name__ == "__main__":
