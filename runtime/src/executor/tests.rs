@@ -11085,6 +11085,311 @@ fn batched_mtp_drafter_rejects_foreign_hidden_rows() {
     }
 }
 
+/// Wave Q9: `DeviceMultiRows` staging validation accepts large prefill chunks
+/// (`512`, `1024` rows = `MAX_LARGE_STEP_TOKENS`) when `first_row <= u8::MAX`, and
+/// rejects `first_row > 255` cleanly before launching any kernel (preventing silent
+/// byte truncation).
+#[test]
+fn device_multi_rows_prefill_accepts_large_chunks_and_rejects_first_row_overflow() {
+    use super::mtp::{DraftBatchInput, TargetMulti};
+    mock::reset();
+    let ctx = context();
+    let (glue_dir, records) = mtp_glue_directory_with(true);
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        max_step_tokens: Some(MAX_LARGE_STEP_TOKENS),
+        ..ple_options(&package, &glue_dir)
+    };
+    let host = options.host_tensors.clone().expect("glue hosts");
+    let shared = donor_lm_head(&ctx, &directory);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    executor.install_shared_lm_head(shared).unwrap();
+    let staging = DrafterStaging {
+        normed: executor.scratch.normed.address(),
+        attn_input: executor.scratch.attn_input.address(),
+        streams_a: executor.scratch.streams_a.address(),
+        head_argmax: executor.scratch.head_argmax.address(),
+        token_request: executor.scratch.token_request.address(),
+        query_starts: executor.scratch.query_starts.address(),
+        norm_hidden_weight: match executor.tensor(MTP_NORM_HIDDEN).unwrap() {
+            TensorBuffer::Bf16(weight) => weight.address(),
+            _ => panic!("the hidden norm weight is BF16"),
+        },
+    };
+    let mut drafter = super::mtp::BatchedMtpDrafter::new(executor, host).unwrap();
+    let source = ctx
+        .allocate::<u16>(MAX_LARGE_STEP_TOKENS * HC_WIDTH)
+        .unwrap();
+
+    // 512-row and 1024-row single-request prefill absorbs with first_row = 0 succeed
+    // on device via `mtp_hidden_norm` without uploading host-normed hidden rows.
+    for rows in [512usize, MAX_LARGE_STEP_TOKENS] {
+        let slot = drafter.admit().unwrap();
+        let ids = vec![1i64; rows];
+        mock::clear_launches();
+        mock::clear_uploads();
+        drafter
+            .absorb_target(
+                slot,
+                &ids,
+                TargetMulti::Device(verify_rows(&ctx, &source, 0, rows)),
+            )
+            .unwrap();
+        let norms = hidden_norm_launches();
+        assert_eq!(norms.len(), 1, "rows={rows}");
+        assert_hidden_norm_launch(&norms[0], &staging, source.address(), &[0], rows as u32);
+        assert!(
+            mock::uploads()
+                .iter()
+                .all(|upload| upload.destination != staging.normed),
+            "device prefill absorb must not upload into scratch.normed: rows={rows}"
+        );
+        assert_eq!(drafter.base_position(slot), (rows - 1) as i64);
+        drafter.release(slot).unwrap();
+    }
+
+    // Flattened prefill absorb with `rows = MAX_LARGE_STEP_TOKENS` (1024) and `first_row = 0`
+    // also succeeds.
+    let slot = drafter.admit().unwrap();
+    let ids = vec![1i64; MAX_LARGE_STEP_TOKENS];
+    mock::clear_launches();
+    drafter
+        .absorb_prefill_batched_no_drafts(&[DraftBatchInput {
+            request: slot,
+            next_token_ids: &ids,
+            target_multi: TargetMulti::Device(verify_rows(&ctx, &source, 0, MAX_LARGE_STEP_TOKENS)),
+        }])
+        .unwrap();
+    let norms = hidden_norm_launches();
+    assert_eq!(norms.len(), 1);
+    assert_hidden_norm_launch(
+        &norms[0],
+        &staging,
+        source.address(),
+        &[0],
+        MAX_LARGE_STEP_TOKENS as u32,
+    );
+    drafter.release(slot).unwrap();
+
+    // Boundary check: `first_row = 255` (`u8::MAX`) is accepted; `first_row = 256` and
+    // `first_row = 300` are rejected cleanly before launching any kernel.
+    let slot = drafter.admit().unwrap();
+    mock::clear_launches();
+    drafter
+        .absorb_target(
+            slot,
+            &[1, 2, 3, 4],
+            TargetMulti::Device(verify_rows(&ctx, &source, 255, 4)),
+        )
+        .unwrap();
+    let norms = hidden_norm_launches();
+    assert_eq!(norms.len(), 1);
+    assert_hidden_norm_launch(&norms[0], &staging, source.address(), &[255], 4);
+
+    for bad_first in [256usize, 300] {
+        mock::clear_launches();
+        let err = drafter
+            .absorb_target(
+                slot,
+                &[1, 2, 3, 4],
+                TargetMulti::Device(verify_rows(&ctx, &source, bad_first, 4)),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, ExecutorError::InvalidBatch(_)),
+            "first_row={bad_first}: {err}"
+        );
+        assert!(
+            mock::launches().is_empty(),
+            "rejected first_row={bad_first} must not launch any kernel"
+        );
+    }
+    drafter.release(slot).unwrap();
+}
+
+/// Wave Q9: overlapped 2-GPU MTP prefill keeps rank 1's `multi_bf16` on GPU 1 for
+/// single-request chunks of any length (`first_row == 0`, including `> 255` rows),
+/// and falls back cleanly to host multi rows when a flattened multi-request step has
+/// a request with `first_row > u8::MAX`.
+#[test]
+fn overlapped_prefill_keeps_multi_on_device_for_large_chunk_and_falls_back_on_overflow() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let package0 = hybrid_package_through(23, true);
+    let package1 = rank1_package();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let ple_dir = embedding_directory();
+    let executor0 = load_range(
+        &ctx0,
+        &package0,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            qsa_kernels: Some(qsa.0.clone()),
+            max_step_tokens: Some(512),
+            ..ple_options(&package0, &ple_dir)
+        },
+    )
+    .unwrap();
+    let executor1 = load_range(
+        &ctx1,
+        &package1,
+        &directory,
+        &ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            head_multi: true,
+            max_step_tokens: Some(512),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let rank1_streams_a = executor1.scratch.streams_a.address();
+    let mut generator = generate::BatchedGenerator::new(executor0, executor1).unwrap();
+    let probe = generator.peer_access().unwrap();
+    generator
+        .configure_payload(generate::PpPeerRequest::On, Some(probe))
+        .unwrap();
+    generator.set_overlap_prefill(true).unwrap();
+
+    let (glue_dir, records) = mtp_glue_directory_with(true);
+    let d_package = mtp_package(&records);
+    let d_options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        max_step_tokens: Some(512),
+        ..ple_options(&d_package, &glue_dir)
+    };
+    let host = d_options.host_tensors.clone().expect("glue hosts");
+    let shared = donor_lm_head(&ctx1, &directory);
+    let mut d_exec = load_range(&ctx1, &d_package, &directory, &d_options).unwrap();
+    d_exec.install_shared_lm_head(shared).unwrap();
+    let drafter_normed = d_exec.scratch.normed.address();
+    let mut drafter = super::mtp::BatchedMtpDrafter::new(d_exec, host).unwrap();
+
+    // Case 1: Single-request 300-token chunk (`> u8::MAX`, `first_row == 0`):
+    // rank 1 keeps multi on GPU 1, drafter runs `mtp_hidden_norm` on device.
+    let target_a = generator.admit().unwrap();
+    let draft_a = drafter.admit().unwrap();
+    let prompt_300: Vec<i64> = (0..300).map(|i| (i % 7) + 1).collect();
+    generator
+        .prefill_overlapped(
+            Some(&mut drafter),
+            &[generate::PrefillStepInput {
+                request: target_a,
+                token_ids: &prompt_300,
+                absorb: Some(generate::PrefillAbsorb {
+                    drafter: draft_a,
+                    next_first: None,
+                    want_drafts: true,
+                }),
+                skip_lm_head: false,
+            }],
+            false,
+            2,
+        )
+        .unwrap();
+    mock::clear_launches();
+    mock::clear_uploads();
+    let downloads_before = mock::downloads().len();
+    let outcomes = generator.prefill_drain(Some(&mut drafter), 2).unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].1.len(), 2);
+    assert_eq!(drafter.base_position(draft_a), 299);
+    let new_downloads = &mock::downloads()[downloads_before..];
+    assert!(
+        !new_downloads.contains(&(300 * HC_WIDTH * 2)),
+        "rank 1 must not download 300 multi rows: {new_downloads:?}"
+    );
+    let norms = hidden_norm_launches();
+    assert_eq!(norms.len(), 1);
+    assert_eq!(norms[0].arguments[0], rank1_streams_a);
+    assert_eq!(norms[0].grid, [300, 1, 1]);
+    assert_eq!(norms[0].arguments[5] & 0xFF, 0);
+    // Only draft 2's single-row host fallback (row 299 > 255) may touch `drafter.scratch.normed`,
+    // never the 300-row prefill absorb.
+    assert!(
+        mock::uploads()
+            .iter()
+            .filter(|upload| upload.destination == drafter_normed)
+            .all(|upload| upload.bytes == HC_WIDTH * 2),
+        "300-row prefill absorb must not upload host-normed hidden rows"
+    );
+    generator.release(target_a).unwrap();
+    drafter.release(draft_a).unwrap();
+
+    // Case 2: Flattened 2-request prefill where request 0 has 260 tokens and request 1 has 4
+    // tokens (`first_row = 260 > 255`): falls back cleanly to host multi rows.
+    let target_b = generator.admit().unwrap();
+    let draft_b = drafter.admit().unwrap();
+    let target_c = generator.admit().unwrap();
+    let draft_c = drafter.admit().unwrap();
+    let prompt_260: Vec<i64> = (0..260).map(|i| (i % 7) + 1).collect();
+    let prompt_4 = [1i64, 2, 3, 4];
+    generator
+        .prefill_overlapped(
+            Some(&mut drafter),
+            &[
+                generate::PrefillStepInput {
+                    request: target_b,
+                    token_ids: &prompt_260,
+                    absorb: Some(generate::PrefillAbsorb {
+                        drafter: draft_b,
+                        next_first: Some(1),
+                        want_drafts: false,
+                    }),
+                    skip_lm_head: true,
+                },
+                generate::PrefillStepInput {
+                    request: target_c,
+                    token_ids: &prompt_4,
+                    absorb: Some(generate::PrefillAbsorb {
+                        drafter: draft_c,
+                        next_first: Some(1),
+                        want_drafts: false,
+                    }),
+                    skip_lm_head: true,
+                },
+            ],
+            true,
+            2,
+        )
+        .unwrap();
+    mock::clear_launches();
+    mock::clear_uploads();
+    let downloads_before = mock::downloads().len();
+    let outcomes = generator.prefill_drain(Some(&mut drafter), 2).unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(drafter.base_position(draft_b), 259);
+    assert_eq!(drafter.base_position(draft_c), 3);
+    assert!(
+        hidden_norm_launches().is_empty(),
+        "overflowing flattened prefill must fall back to host hidden norm"
+    );
+    let new_downloads = &mock::downloads()[downloads_before..];
+    assert!(
+        new_downloads.contains(&(264 * HC_WIDTH * 2)),
+        "host fallback must download flattened multi rows: {new_downloads:?}"
+    );
+    assert!(
+        mock::uploads().iter().any(
+            |upload| upload.destination == drafter_normed && upload.bytes == 264 * HC_WIDTH * 2
+        ),
+        "host fallback must upload host-normed hidden rows into scratch.normed"
+    );
+    generator.release(target_b).unwrap();
+    generator.release(target_c).unwrap();
+    drafter.release(draft_b).unwrap();
+    drafter.release(draft_c).unwrap();
+}
+
 /// `BatchedMtpBackend::fork` (Unit FFFF) forks the target pair and the
 /// drafter slot together: the fork stands where the source stood on
 /// all three executors, and both finish their prefill independently.
@@ -14982,11 +15287,14 @@ mod overlap_prefill {
         device_copies: BTreeMap<u64, Vec<mock::DeviceCopy>>,
         downloads: Vec<usize>,
         graph_launches: usize,
+        /// Drafter's `scratch.normed` address when MTP is enabled.
+        drafter_normed: Option<u64>,
     }
 
     fn drive<B: BatchBackend>(
         mut engine: BatchedScheduler<B>,
         script: &[(usize, Act)],
+        drafter_normed: Option<u64>,
         probe: impl Fn(&B) -> (Vec<i64>, Device1),
     ) -> Run {
         mock::enable_upload_contents();
@@ -15053,21 +15361,18 @@ mod overlap_prefill {
             device_copies,
             downloads,
             graph_launches: mock::graph_launch_count(),
+            drafter_normed,
         }
     }
 
     fn run(setup: Setup, overlap: bool, script: &[(usize, Act)]) -> Run {
         let eos = vec![-1];
         if setup.mtp {
-            let engine = BatchedScheduler::new(
-                graph_mtp_backend(setup.peer, overlap, setup.cuda_graph),
-                8,
-                setup.chunk,
-                DEFAULT_MAX_CONTEXT,
-                eos,
-            )
-            .with_batched_prefill(setup.batched_prefill);
-            drive(engine, script, |backend| {
+            let backend = graph_mtp_backend(setup.peer, overlap, setup.cuda_graph);
+            let drafter_normed = Some(backend.drafter().executor().scratch.normed.address());
+            let engine = BatchedScheduler::new(backend, 8, setup.chunk, DEFAULT_MAX_CONTEXT, eos)
+                .with_batched_prefill(setup.batched_prefill);
+            drive(engine, script, drafter_normed, |backend| {
                 let drafter = backend.drafter();
                 (
                     positions(backend.generator().rank0_executor()),
@@ -15089,13 +15394,45 @@ mod overlap_prefill {
                 eos,
             )
             .with_batched_prefill(setup.batched_prefill);
-            drive(engine, script, |backend| {
+            drive(engine, script, None, |backend| {
                 (
                     positions(backend.rank0_executor()),
                     (positions(backend.rank1_executor()), Vec::new()),
                 )
             })
         }
+    }
+
+    fn strip_hidden_norms(traces: &BTreeMap<usize, Vec<TraceOp>>) -> BTreeMap<usize, Vec<TraceOp>> {
+        traces
+            .iter()
+            .map(|(&stream, ops)| {
+                let filtered = ops
+                    .iter()
+                    .filter(|op| {
+                        !matches!(
+                            op,
+                            TraceOp::Launch(launch) if launch.name == "mtp_hidden_norm_kernel"
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                (stream, filtered)
+            })
+            .collect()
+    }
+
+    fn count_hidden_norms(traces: &BTreeMap<usize, Vec<TraceOp>>) -> usize {
+        traces
+            .values()
+            .flat_map(|ops| ops.iter())
+            .filter(|op| {
+                matches!(
+                    op,
+                    TraceOp::Launch(launch) if launch.name == "mtp_hidden_norm_kernel"
+                )
+            })
+            .count()
     }
 
     fn first_trace_difference(
@@ -15143,18 +15480,54 @@ mod overlap_prefill {
                 );
             }
         }
-        assert_eq!(
-            first_trace_difference(&on.traces, &off.traces),
-            None,
-            "per-stream launches and peer copies: {what}"
-        );
-        assert!(on.uploads == off.uploads, "uploads per buffer: {what}");
         assert!(on.device_copies == off.device_copies, "copies: {what}");
-        assert_eq!(on.downloads, off.downloads, "downloads: {what}");
         assert_eq!(
             on.graph_launches, off.graph_launches,
             "graph replays: {what}"
         );
+        if let Some(normed_buf) = on.drafter_normed {
+            // Wave Q9: overlapped MTP prefill keeps rank 1's multi rows on GPU 1 and
+            // runs bit-identical `mtp_hidden_norm` on device instead of downloading
+            // `multi_bf16` and re-uploading host-normed hidden rows into `drafter.scratch.normed`.
+            assert_eq!(
+                first_trace_difference(
+                    &strip_hidden_norms(&on.traces),
+                    &strip_hidden_norms(&off.traces)
+                ),
+                None,
+                "per-stream non-hidden-norm launches and peer copies: {what}"
+            );
+            assert!(
+                count_hidden_norms(&on.traces) > count_hidden_norms(&off.traces),
+                "overlapped MTP prefill must run device mtp_hidden_norm: {what}"
+            );
+            let mut on_uploads = on.uploads.clone();
+            let mut off_uploads = off.uploads.clone();
+            assert!(
+                on_uploads.remove(&normed_buf).is_none(),
+                "overlapped MTP prefill must not upload host-normed hidden rows: {what}"
+            );
+            assert!(
+                off_uploads.remove(&normed_buf).is_some(),
+                "serial MTP prefill uploads host-normed hidden rows: {what}"
+            );
+            assert!(
+                on_uploads == off_uploads,
+                "non-normed uploads per buffer: {what}"
+            );
+            assert!(
+                on.downloads.len() < off.downloads.len(),
+                "overlapped MTP prefill must skip rank-1 multi_bf16 downloads: {what}"
+            );
+        } else {
+            assert_eq!(
+                first_trace_difference(&on.traces, &off.traces),
+                None,
+                "per-stream launches and peer copies: {what}"
+            );
+            assert!(on.uploads == off.uploads, "uploads per buffer: {what}");
+            assert_eq!(on.downloads, off.downloads, "downloads: {what}");
+        }
         staged
     }
 

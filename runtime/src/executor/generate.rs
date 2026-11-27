@@ -1033,7 +1033,31 @@ pub fn absorb_prefill(
     chunks: &[BatchedPrefillChunk],
     draft_count: usize,
 ) -> Result<Vec<Vec<i32>>, ExecutorError> {
-    if absorbs.len() != chunks.len()
+    let next_tokens: Vec<i32> = chunks.iter().map(|chunk| chunk.next_token).collect();
+    let targets: Vec<TargetMulti<'_>> = chunks
+        .iter()
+        .map(|chunk| TargetMulti::Host(&chunk.multi_bf16))
+        .collect();
+    absorb_prefill_targets(
+        drafter,
+        flattened,
+        absorbs,
+        &next_tokens,
+        &targets,
+        draft_count,
+    )
+}
+
+fn absorb_prefill_targets(
+    drafter: &mut BatchedMtpDrafter<'_>,
+    flattened: bool,
+    absorbs: &[(PrefillAbsorb, &[i64])],
+    next_tokens: &[i32],
+    targets: &[TargetMulti<'_>],
+    draft_count: usize,
+) -> Result<Vec<Vec<i32>>, ExecutorError> {
+    if absorbs.len() != next_tokens.len()
+        || absorbs.len() != targets.len()
         || if flattened {
             absorbs.is_empty()
         } else {
@@ -1046,32 +1070,37 @@ pub fn absorb_prefill(
     }
     let next_ids: Vec<Vec<i64>> = absorbs
         .iter()
-        .zip(chunks)
-        .map(|((absorb, token_ids), chunk)| {
+        .zip(next_tokens)
+        .map(|((absorb, token_ids), &next_token)| {
             let mut ids = token_ids[1..].to_vec();
-            ids.push(absorb.next_first.unwrap_or(i64::from(chunk.next_token)));
+            ids.push(absorb.next_first.unwrap_or(i64::from(next_token)));
             ids
         })
         .collect();
     let drafts_first_round =
         |absorb: &PrefillAbsorb| absorb.next_first.is_none() && absorb.want_drafts;
     if !flattened {
-        let (absorb, multi) = (&absorbs[0].0, &chunks[0].multi_bf16);
+        let absorb = &absorbs[0].0;
         return Ok(vec![if drafts_first_round(absorb) {
-            drafter.draft_after_target(absorb.drafter, &next_ids[0], multi, draft_count)?
+            drafter.draft_after_target_multi(
+                absorb.drafter,
+                &next_ids[0],
+                targets[0],
+                draft_count,
+            )?
         } else {
-            drafter.absorb(absorb.drafter, &next_ids[0], multi)?;
+            drafter.absorb_target(absorb.drafter, &next_ids[0], targets[0])?;
             Vec::new()
         }]);
     }
     let inputs: Vec<DraftBatchInput<'_>> = absorbs
         .iter()
-        .zip(chunks)
+        .zip(targets)
         .zip(&next_ids)
-        .map(|(((absorb, _), chunk), ids)| DraftBatchInput {
+        .map(|(((absorb, _), &target_multi), ids)| DraftBatchInput {
             request: absorb.drafter,
             next_token_ids: ids,
-            target_multi: TargetMulti::Host(&chunk.multi_bf16),
+            target_multi,
         })
         .collect();
     let any_want_drafts = absorbs.iter().any(|(absorb, _)| drafts_first_round(absorb));
@@ -1102,6 +1131,20 @@ pub fn absorb_prefill(
             }
         })
         .collect())
+}
+
+/// True when every request's starting compact row fits in `mtp_hidden_norm`'s
+/// 1-byte per-request row offset (`<= u8::MAX`). Always true for single-request
+/// prefill chunks of any length (`first_row == 0`).
+fn all_first_rows_fit_u8(token_ids: &[Vec<i64>]) -> bool {
+    let mut compact = 0usize;
+    for ids in token_ids {
+        if compact > u8::MAX as usize {
+            return false;
+        }
+        compact += ids.len();
+    }
+    true
 }
 
 /// One request's chunk of an overlapped prefill step
@@ -1366,11 +1409,17 @@ fn prefill_rank1_finish(
             device_inputs: peer,
         })
         .collect();
+    let use_device_multi = drafter.as_deref().is_some_and(|drafter| {
+        pending.absorbs.is_some()
+            && drafter.shares_context_with(rank1)
+            && all_first_rows_fit_u8(&pending.token_ids)
+    });
     rank1.set_skip_prefill_lm_head(pending.skip_lm_head);
-    let stepped = if pending.flattened {
-        rank1.step_generation_prefill_timed(&batch1)
-    } else {
-        rank1.step_generation_prompt(&batch1, true, true)
+    let stepped = match (pending.flattened, use_device_multi) {
+        (true, true) => rank1.step_generation_keep_multi(&batch1, true),
+        (true, false) => rank1.step_generation_prefill_timed(&batch1),
+        (false, true) => rank1.step_generation_prompt(&batch1, true, false),
+        (false, false) => rank1.step_generation_prompt(&batch1, true, true),
     };
     let stepped = stepped.and_then(|(output1, _)| {
         copy.gpu_seconds()?;
@@ -1415,25 +1464,44 @@ fn prefill_rank1_finish(
             ));
         }
     };
-    if chunks
-        .iter()
-        .zip(&pending.token_ids)
-        .any(|(chunk, ids)| chunk.multi_bf16.len() != ids.len() * super::HC_WIDTH)
-    {
-        return Err(no_verify_multi_rows());
-    }
     let absorbs: Vec<(PrefillAbsorb, &[i64])> = absorbs
         .iter()
         .zip(&pending.token_ids)
         .map(|(absorb, ids)| (*absorb, ids.as_slice()))
         .collect();
-    let drafts = absorb_prefill(
-        drafter,
-        pending.flattened,
-        &absorbs,
-        &chunks,
-        job.draft_count,
-    )?;
+    let drafts = if use_device_multi {
+        let mut targets = Vec::with_capacity(pending.requests.len());
+        for (request, ids) in pending.requests.iter().zip(&pending.token_ids) {
+            let multi = verify_multi_rows(rank1, request.rank1, ids.len())
+                .filter(|rows| rows.first_row() <= u8::MAX as usize)
+                .ok_or_else(no_verify_multi_rows)?;
+            targets.push(TargetMulti::Device(multi));
+        }
+        let next_tokens: Vec<i32> = chunks.iter().map(|chunk| chunk.next_token).collect();
+        absorb_prefill_targets(
+            drafter,
+            pending.flattened,
+            &absorbs,
+            &next_tokens,
+            &targets,
+            job.draft_count,
+        )?
+    } else {
+        if chunks
+            .iter()
+            .zip(&pending.token_ids)
+            .any(|(chunk, ids)| chunk.multi_bf16.len() != ids.len() * super::HC_WIDTH)
+        {
+            return Err(no_verify_multi_rows());
+        }
+        absorb_prefill(
+            drafter,
+            pending.flattened,
+            &absorbs,
+            &chunks,
+            job.draft_count,
+        )?
+    };
     Ok(chunks
         .into_iter()
         .map(|chunk| chunk.next_token)

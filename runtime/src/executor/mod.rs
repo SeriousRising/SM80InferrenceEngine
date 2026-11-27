@@ -5923,6 +5923,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         })
     }
 
+    pub(crate) fn context_raw_handle(&self) -> usize {
+        self.context.raw_handle()
+    }
+
     /// Reads one pre-mixer multi row (`HC_WIDTH` BF16 values) from `scratch.streams_a`
     /// when a large-chunk final prefill leaves `first_row > u8::MAX` (outside
     /// `mtp_hidden_norm`'s 1-byte row offset encoding).

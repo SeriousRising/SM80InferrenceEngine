@@ -190,11 +190,13 @@ pub fn forced_rows_of(forced: &[ForcedRows], index: usize) -> &[(usize, i32)] {
 }
 
 /// Gemma RMSNorm in f32: `x * rsqrt(mean(x^2) + eps) * (1 + w)`.
+#[cfg(test)]
 fn gemma_rms_norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
     let mean_square = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
     scale_rows(x, weight, (mean_square + eps).sqrt().recip())
 }
 
+#[cfg(test)]
 fn scale_rows(x: &[f32], weight: &[f32], scale: f32) -> Vec<f32> {
     debug_assert_eq!(x.len(), weight.len());
     x.iter()
@@ -233,12 +235,77 @@ fn hidden_norm_scale(x: &[f32], eps: f32) -> f32 {
     scale
 }
 
+#[cfg(test)]
 fn bf16_round(values: &[f32]) -> Vec<u16> {
     values.iter().map(|v| f32_to_bf16(*v)).collect()
 }
 
+#[cfg(test)]
 fn widen(bits: &[u16]) -> Vec<f32> {
     bits.iter().map(|v| bf16_to_f32(*v)).collect()
+}
+
+/// Minimum token count before [`MtpGlue::normed_embed`] / [`MtpGlue::normed_hidden`]
+/// fans out across worker threads via `std::thread::scope`.
+const PARALLEL_GLUE_THRESHOLD: usize = 64;
+const MAX_GLUE_THREADS: usize = 8;
+
+/// Computes one token's Gemma RMSNorm embedding row directly from raw LE BF16 bytes
+/// using a caller-owned `[f32; HIDDEN_SIZE]` scratch buffer (zero heap allocations).
+/// Summation and rounding order match `gemma_rms_norm` + `bf16_round` bit-for-bit.
+fn norm_embed_row(
+    embed_bytes: &[u8],
+    id: i64,
+    weight: &[f32],
+    row_buf: &mut [f32; HIDDEN_SIZE],
+    out: &mut [u16],
+) {
+    debug_assert_eq!(weight.len(), HIDDEN_SIZE);
+    debug_assert_eq!(out.len(), HIDDEN_SIZE);
+    let start = id as usize * HIDDEN_SIZE * 2;
+    let raw = &embed_bytes[start..start + HIDDEN_SIZE * 2];
+    let mut sum_sq = 0.0f32;
+    for (dst, pair) in row_buf.iter_mut().zip(raw.as_chunks::<2>().0) {
+        let v = bf16_to_f32(u16::from_le_bytes(*pair));
+        *dst = v;
+        sum_sq += v * v;
+    }
+    let mean_square = sum_sq / HIDDEN_SIZE as f32;
+    let scale = (mean_square + RMS_EPS).sqrt().recip();
+    for ((dst, &v), &w) in out.iter_mut().zip(row_buf.iter()).zip(weight) {
+        *dst = f32_to_bf16(v * scale * (1.0 + w));
+    }
+}
+
+/// Computes one hidden row's `pre_fc_norm_hidden` output using a caller-owned
+/// `[f32; HC_WIDTH]` scratch buffer (zero heap allocations per row), bit-identical
+/// to `widen` + `hidden_norm_scale` + `scale_rows` + `bf16_round` and `mtp_hidden_norm`.
+fn norm_hidden_row(
+    row: &[u16; HC_WIDTH],
+    weight: &[f32],
+    row_buf: &mut [f32; HC_WIDTH],
+    out: &mut [u16],
+) {
+    debug_assert_eq!(weight.len(), HC_WIDTH);
+    debug_assert_eq!(out.len(), HC_WIDTH);
+    for (dst, &bits) in row_buf.iter_mut().zip(row.iter()) {
+        *dst = bf16_to_f32(bits);
+    }
+    let scale = hidden_norm_scale(row_buf, RMS_EPS);
+    for ((dst, &v), &w) in out.iter_mut().zip(row_buf.iter()).zip(weight) {
+        *dst = f32_to_bf16(v * scale * (1.0 + w));
+    }
+}
+
+fn glue_worker_count(rows: usize) -> usize {
+    if rows < PARALLEL_GLUE_THRESHOLD {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, MAX_GLUE_THREADS)
+        .min((rows / 16).max(1))
 }
 
 fn host_bf16(host: &HostTensors, name: &str, elements: usize) -> Result<Vec<f32>, ExecutorError> {
@@ -292,6 +359,7 @@ impl MtpGlue {
         })
     }
 
+    #[cfg(test)]
     fn embed(&self, id: i64) -> Result<Vec<f32>, ExecutorError> {
         if !(0..self.vocab).contains(&id) {
             return Err(ExecutorError::InvalidBatch(format!(
@@ -313,13 +381,46 @@ impl MtpGlue {
 
     /// `pre_fc_norm_embedding` rows `[tokens, 2560]` for `token_ids`.
     fn normed_embed(&self, token_ids: &[i64]) -> Result<Vec<u16>, ExecutorError> {
-        let mut normed = Vec::with_capacity(token_ids.len() * HIDDEN_SIZE);
         for &id in token_ids {
-            normed.extend(bf16_round(&gemma_rms_norm(
-                &self.embed(id)?,
-                &self.norm_embedding,
-                RMS_EPS,
-            )));
+            if !(0..self.vocab).contains(&id) {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "draft token id {id} is outside the embedding table"
+                )));
+            }
+        }
+        if token_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (_, embed_bytes) = self
+            .host
+            .get(EMBEDDING)
+            .ok_or_else(|| ExecutorError::MissingTensor(EMBEDDING.to_owned()))?;
+        let mut normed = vec![0u16; token_ids.len() * HIDDEN_SIZE];
+        let weight = self.norm_embedding.as_slice();
+        let workers = glue_worker_count(token_ids.len());
+        if workers > 1 {
+            let chunk_tokens = token_ids.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                for (ids_chunk, out_chunk) in token_ids
+                    .chunks(chunk_tokens)
+                    .zip(normed.chunks_mut(chunk_tokens * HIDDEN_SIZE))
+                {
+                    scope.spawn(move || {
+                        let mut row_buf = [0.0f32; HIDDEN_SIZE];
+                        for (&id, out_row) in ids_chunk
+                            .iter()
+                            .zip(out_chunk.chunks_exact_mut(HIDDEN_SIZE))
+                        {
+                            norm_embed_row(embed_bytes, id, weight, &mut row_buf, out_row);
+                        }
+                    });
+                }
+            });
+        } else {
+            let mut row_buf = [0.0f32; HIDDEN_SIZE];
+            for (&id, out_row) in token_ids.iter().zip(normed.chunks_exact_mut(HIDDEN_SIZE)) {
+                norm_embed_row(embed_bytes, id, weight, &mut row_buf, out_row);
+            }
         }
         Ok(normed)
     }
@@ -332,14 +433,35 @@ impl MtpGlue {
                 "MTP glue needs one multi-stream row per token".to_owned(),
             ));
         }
-        let mut normed = Vec::with_capacity(multi_bf16.len());
-        for row in multi_bf16.as_chunks::<HC_WIDTH>().0 {
-            let hidden = widen(row);
-            normed.extend(bf16_round(&scale_rows(
-                &hidden,
-                &self.norm_hidden,
-                hidden_norm_scale(&hidden, RMS_EPS),
-            )));
+        if tokens == 0 {
+            return Ok(Vec::new());
+        }
+        let mut normed = vec![0u16; multi_bf16.len()];
+        let weight = self.norm_hidden.as_slice();
+        let rows = multi_bf16.as_chunks::<HC_WIDTH>().0;
+        let workers = glue_worker_count(tokens);
+        if workers > 1 {
+            let chunk_rows = tokens.div_ceil(workers);
+            std::thread::scope(|scope| {
+                for (in_chunk, out_chunk) in rows
+                    .chunks(chunk_rows)
+                    .zip(normed.chunks_mut(chunk_rows * HC_WIDTH))
+                {
+                    scope.spawn(move || {
+                        let mut row_buf = [0.0f32; HC_WIDTH];
+                        for (row, out_row) in
+                            in_chunk.iter().zip(out_chunk.chunks_exact_mut(HC_WIDTH))
+                        {
+                            norm_hidden_row(row, weight, &mut row_buf, out_row);
+                        }
+                    });
+                }
+            });
+        } else {
+            let mut row_buf = [0.0f32; HC_WIDTH];
+            for (row, out_row) in rows.iter().zip(normed.chunks_exact_mut(HC_WIDTH)) {
+                norm_hidden_row(row, weight, &mut row_buf, out_row);
+            }
         }
         Ok(normed)
     }
@@ -987,6 +1109,12 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         self.executor.committed_position(request)
     }
 
+    /// True when the drafter executor runs on the same CUDA context as `executor`,
+    /// so `DeviceMultiRows` produced by `executor` can be normed directly on device.
+    pub(crate) fn shares_context_with(&self, executor: &Layer0Executor<'_>) -> bool {
+        self.executor.context_raw_handle() == executor.context_raw_handle()
+    }
+
     #[cfg(test)]
     pub(crate) fn executor(&self) -> &Layer0Executor<'ctx> {
         &self.executor
@@ -1106,11 +1234,21 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         next_token_ids: &[i64],
         target_multi: &[u16],
     ) -> Result<DraftStep, ExecutorError> {
+        self.absorb_target(request, next_token_ids, TargetMulti::Host(target_multi))
+    }
+
+    /// [`Self::absorb`] taking host or device multi rows (`TargetMulti`).
+    pub fn absorb_target(
+        &mut self,
+        request: Request,
+        next_token_ids: &[i64],
+        target_multi: TargetMulti<'_>,
+    ) -> Result<DraftStep, ExecutorError> {
         let mut steps = self.absorb_with_mode_and_confidence(
             &[DraftBatchInput {
                 request,
                 next_token_ids,
-                target_multi: TargetMulti::Host(target_multi),
+                target_multi,
             }],
             StepKind::GenerationPrompt,
             false,
@@ -1201,11 +1339,27 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         target_multi: &[u16],
         drafts: usize,
     ) -> Result<Vec<i32>, ExecutorError> {
+        self.draft_after_target_multi(
+            request,
+            next_token_ids,
+            TargetMulti::Host(target_multi),
+            drafts,
+        )
+    }
+
+    /// [`Self::draft_after_target`] taking host or device multi rows (`TargetMulti`).
+    pub fn draft_after_target_multi(
+        &mut self,
+        request: Request,
+        next_token_ids: &[i64],
+        target_multi: TargetMulti<'_>,
+        drafts: usize,
+    ) -> Result<Vec<i32>, ExecutorError> {
         let mut all = self.draft_batched_with_mode(
             &[DraftBatchInput {
                 request,
                 next_token_ids,
-                target_multi: TargetMulti::Host(target_multi),
+                target_multi,
             }],
             drafts,
             StepKind::GenerationPrompt,
@@ -1711,5 +1865,147 @@ mod tests {
         let mut cum = [1.0_f32, 1.0];
         assert!(!should_stop_adaptive(cfg, 1, 4, &mut cum, &[0.9, 0.1]));
         assert!(should_stop_adaptive(cfg, 2, 4, &mut cum, &[0.5, 0.5]));
+    }
+
+    fn synthetic_mtp_glue(vocab: usize) -> (MtpGlue, std::path::PathBuf) {
+        use std::num::NonZeroU64;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::execution_package::{DType, HostTensorDescriptor, Layout, sha256};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sm80-mtp-glue-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let gen_bf16 = |len: usize, seed: u32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(len * 2);
+            for i in 0..len as u32 {
+                let mixed = i.wrapping_mul(40503).wrapping_add(seed) ^ (i >> 3);
+                let exp = 0x74 + ((mixed >> 7) % 12);
+                let bits = ((mixed & 0x8000) | (exp << 7) | (mixed & 0x7F)) as u16;
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            out
+        };
+
+        let mut blob = Vec::new();
+        let mut descriptors = Vec::new();
+        let mut push_tensor = |name: &str, shape: &[usize], data: &[u8]| {
+            let offset = blob.len() as u64;
+            blob.extend_from_slice(data);
+            descriptors.push(HostTensorDescriptor {
+                name: name.to_owned(),
+                dtype: DType::Bf16,
+                shape: shape
+                    .iter()
+                    .map(|&d| NonZeroU64::new(d as u64).unwrap())
+                    .collect(),
+                layout: Layout::RowMajor,
+                file: "glue.bin".to_owned(),
+                offset,
+                byte_length: data.len() as u64,
+                sha256: sha256(data),
+            });
+        };
+
+        // Include zero, negative, tiny, and ordinary magnitudes across vocab rows.
+        let mut embed_bytes = gen_bf16(vocab * HIDDEN_SIZE, 1337);
+        // Row 0: all zeros (exercises RMS_EPS floor).
+        embed_bytes[..HIDDEN_SIZE * 2].fill(0);
+        push_tensor(EMBEDDING, &[vocab, HIDDEN_SIZE], &embed_bytes);
+        let norm_embed_bytes = gen_bf16(HIDDEN_SIZE, 4242);
+        push_tensor(NORM_EMBEDDING, &[HIDDEN_SIZE], &norm_embed_bytes);
+        let norm_hidden_bytes = gen_bf16(HC_WIDTH, 977);
+        push_tensor(MTP_NORM_HIDDEN, &[HC_WIDTH], &norm_hidden_bytes);
+
+        std::fs::write(dir.join("glue.bin"), &blob).unwrap();
+        let host = Arc::new(HostTensors::open_with_device(&descriptors, &[], &dir).unwrap());
+        (MtpGlue::from_host(host).unwrap(), dir)
+    }
+
+    #[test]
+    fn normed_embed_is_bit_identical_to_naive_small_and_parallel() {
+        let vocab = 128usize;
+        let (glue, dir) = synthetic_mtp_glue(vocab);
+
+        let naive = |ids: &[i64]| -> Vec<u16> {
+            let mut out = Vec::with_capacity(ids.len() * HIDDEN_SIZE);
+            for &id in ids {
+                out.extend(bf16_round(&gemma_rms_norm(
+                    &glue.embed(id).unwrap(),
+                    &glue.norm_embedding,
+                    RMS_EPS,
+                )));
+            }
+            out
+        };
+
+        for len in [0usize, 1, 5, 8, 63, 64, 65, 128, 1024] {
+            let ids: Vec<i64> = (0..len).map(|i| ((i * 37 + 11) % vocab) as i64).collect();
+            let actual = glue.normed_embed(&ids).unwrap();
+            let expected = naive(&ids);
+            assert_eq!(actual, expected, "normed_embed mismatch at len={len}");
+        }
+
+        assert!(matches!(
+            glue.normed_embed(&[0, -1, 2]),
+            Err(ExecutorError::InvalidBatch(_))
+        ));
+        assert!(matches!(
+            glue.normed_embed(&[0, vocab as i64]),
+            Err(ExecutorError::InvalidBatch(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn normed_hidden_is_bit_identical_to_naive_small_and_parallel() {
+        let (glue, dir) = synthetic_mtp_glue(4);
+
+        let naive = |multi: &[u16]| -> Vec<u16> {
+            let mut out = Vec::with_capacity(multi.len());
+            for row in multi.as_chunks::<HC_WIDTH>().0 {
+                let hidden = widen(row);
+                out.extend(bf16_round(&scale_rows(
+                    &hidden,
+                    &glue.norm_hidden,
+                    hidden_norm_scale(&hidden, RMS_EPS),
+                )));
+            }
+            out
+        };
+
+        let make_multi = |tokens: usize| -> Vec<u16> {
+            (0..tokens * HC_WIDTH)
+                .map(|i| {
+                    let i = i as u32;
+                    let mixed = i.wrapping_mul(2971).wrapping_add(17) ^ (i >> 4);
+                    let exp = 0x76 + ((mixed >> 7) % 8);
+                    ((mixed & 0x8000) | (exp << 7) | (mixed & 0x7F)) as u16
+                })
+                .collect()
+        };
+
+        for tokens in [0usize, 1, 5, 63, 64, 128] {
+            let multi = make_multi(tokens);
+            let actual = glue.normed_hidden(tokens, &multi).unwrap();
+            let expected = naive(&multi);
+            assert_eq!(
+                actual, expected,
+                "normed_hidden mismatch at tokens={tokens}"
+            );
+        }
+
+        assert!(matches!(
+            glue.normed_hidden(2, &vec![0u16; HC_WIDTH]),
+            Err(ExecutorError::InvalidBatch(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
