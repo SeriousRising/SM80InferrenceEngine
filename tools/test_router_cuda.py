@@ -6,7 +6,7 @@ the planned verification matrix. Pass --execute --kernels DIR on an SM80 GPU
 host to compile/load router_top10.cubin and verify bit-exact ids (<= 1e-6
 weights) plus zero-copy strided SiLU, reduce, and split kernels across
 M = 1, 5, 20, 40, 80 and tie-break edge cases. Alignment checks cover
-8-, 16-, 32-, and 64-row blocks up to M = 2048, plus bit-exact fused
+8-, 16-, 32-, and 64-row blocks up to M = 4096, plus bit-exact fused
 router_top10_align8_fused_e512_k10 verification across M = 0..16.
 """
 
@@ -36,7 +36,7 @@ from tools.router_cuda import (
 
 TEST_MS = (1, 5, 20, 40, 80)
 ALIGN256_TEST_MS = (1, 5, 80, 160, 256)
-ALIGN_FAST_TEST_MS = (0, 1, 5, 40, 80, 256, 512, 1024, 2048)
+ALIGN_FAST_TEST_MS = (0, 1, 5, 40, 80, 256, 512, 1024, 2048, 3072, 4096)
 FUSED_ROUTER_ALIGN8_TEST_MS = tuple(range(17))
 LEGACY_ALIGN_FAST_BLOCKS = (8, 16, 32)
 FUSED_MLP_STRIDE = 1800

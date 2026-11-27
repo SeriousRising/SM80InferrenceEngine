@@ -78,10 +78,10 @@ pub const MAX_TOKENS: usize = 5;
 /// Largest default prefill chunk and flattened multi-request prefill step; decode uses [`MAX_TOKENS`].
 pub const MAX_STEP_TOKENS: usize = 80;
 /// Largest opt-in prefill chunk / flat step row capacity (`--prefill-chunk` / `--max-step-tokens`).
-/// Default remains [`MAX_STEP_TOKENS`] = 80 with zero extra VRAM; values in `81..=2048` scale
+/// Default remains [`MAX_STEP_TOKENS`] = 80 with zero extra VRAM; values in `81..=4096` scale
 /// step/QSA/Marlin scratch proportionally (values above 256 require rebuilt `router_cuda` fast
-/// align kernels).
-pub const MAX_LARGE_STEP_TOKENS: usize = 2048;
+/// align kernels; values above 2048 require `MAX_TOKENS=4096` fast align kernels).
+pub const MAX_LARGE_STEP_TOKENS: usize = 4096;
 /// Existing flat-row scratch capacity (16 decode requests x 5 rows).
 pub const MAX_FLAT_ROWS: usize = MAX_REQUESTS * MAX_TOKENS;
 pub const HC_STREAMS: usize = 4;
@@ -137,7 +137,7 @@ const MTP_NORM_HIDDEN: &str = "mtp.pre_fc_norm_hidden.weight";
 // `mtp_hidden_norm` reads each request's first source row from one byte.
 // Device-hidden MTP absorb only runs on verify/decode steps (<= MAX_FLAT_ROWS)
 // and is additionally runtime-checked against `u8::MAX` during batch validation.
-const _: () = assert!(MAX_FLAT_ROWS <= 256 && MAX_LARGE_STEP_TOKENS <= 2048);
+const _: () = assert!(MAX_FLAT_ROWS <= 256 && MAX_LARGE_STEP_TOKENS <= 4096);
 /// PLE short-convolution window: (kernel 4 - 1) * dilation 3 (the n-gram size).
 pub const PLE_STATE_LEN: usize = 9;
 const PLE_STATE_ELEMENTS: usize = HC_WIDTH * PLE_STATE_LEN;
@@ -1355,7 +1355,7 @@ pub struct ExecutorOptions {
     /// `tools/build_kernels.py --set qsa_scores_cuda` output. Defaults to the
     /// sibling `qsa_scores_cuda` directory next to `--kernels`.
     pub qsa_scores_cuda_kernels: Option<PathBuf>,
-    /// Opt-in maximum flattened rows per step (`80..=2048`, `--max-step-tokens` in `layer0-run`
+    /// Opt-in maximum flattened rows per step (`80..=4096`, `--max-step-tokens` in `layer0-run`
     /// or derived from `--prefill-chunk` > 80 in `sm80-serve`). `None` keeps the default
     /// [`MAX_STEP_TOKENS`] = 80 with zero extra VRAM.
     pub max_step_tokens: Option<usize>,
@@ -1497,7 +1497,7 @@ impl Default for ExecutorOptions {
 }
 
 impl ExecutorOptions {
-    /// Effective flat-row step capacity (`80..=256`), defaulting to [`MAX_STEP_TOKENS`] = 80.
+    /// Effective flat-row step capacity (`80..=4096`), defaulting to [`MAX_STEP_TOKENS`] = 80.
     pub fn effective_max_step_tokens(&self) -> Result<usize, ExecutorError> {
         let limit = self.max_step_tokens.unwrap_or(MAX_STEP_TOKENS);
         if !(MAX_STEP_TOKENS..=MAX_LARGE_STEP_TOKENS).contains(&limit) {
@@ -4706,7 +4706,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .as_ref()
                 .is_some_and(|rc| router_cuda_supports_fast_align(rc, marlin_max_block, flat));
             if !has_fast {
-                let required_pack = if marlin_max_block >= 64 || flat > 1024 {
+                let required_pack = if flat > 2048 {
+                    "11-kernel router_cuda pack (MAX_TOKENS=4096)"
+                } else if marlin_max_block >= 64 || flat > 1024 {
                     "11-kernel router_cuda pack (align64 / MAX_TOKENS=2048)"
                 } else {
                     "9-kernel router_cuda pack"
@@ -7711,7 +7713,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             && batch
                 .iter()
                 .all(|d| d.mtp_glue.is_none() && !d.device_inputs && d.tokens_bf16.is_empty());
-        let mut fused_token_ids = [0i64; MAX_LARGE_STEP_TOKENS];
+        let mut fused_token_ids = Vec::with_capacity(if fused_token_stage { total } else { 0 });
         // Device hidden rows (MTP) never pass through the inputs staging.
         let device_hidden = batch[0]
             .mtp_glue
@@ -7791,8 +7793,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
                 let start_compact = compact;
                 if fused_token_stage {
-                    fused_token_ids[start_compact..start_compact + token_count]
-                        .copy_from_slice(&decode.token_ids);
+                    fused_token_ids.extend_from_slice(&decode.token_ids);
                 } else if let Some(glue) = &decode.mtp_glue {
                     // Host-normed hidden rides the inputs staging (uploaded
                     // to scratch.normed for the fc_hidden GEMM); device

@@ -1314,10 +1314,10 @@ mod tests {
         assert!(backend.has_qwen_fused_swiglu());
 
         // Verify Qwen W13 (N=1280, K=2560, top_k=10, E=512) selection for every
-        // block_size in {8, 16, 32, 64}, prefer_m32_n256 in {false, true}, and M in 1..=2048.
+        // block_size in {8, 16, 32, 64}, prefer_m32_n256 in {false, true}, and M in 1..=4096.
         for prefer_n256 in [false, true] {
             backend.prefer_m32_n256 = prefer_n256;
-            for prob_m in 1..=2048 {
+            for prob_m in 1..=4096 {
                 let m8_plain = backend
                     .select_with_swiglu(prob_m, 1280, 2560, 10, true)
                     .unwrap();

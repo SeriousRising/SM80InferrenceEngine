@@ -699,6 +699,8 @@ mod tests {
         assert_eq!(max_pairs_for(160), 1_600);
         assert_eq!(max_pairs_for(256), 2_560);
         assert_eq!(max_pairs_for(2048), 20_480);
+        assert_eq!(max_pairs_for(3072), 30_720);
+        assert_eq!(max_pairs_for(4096), 40_960);
         assert_eq!(max_tokens_padded_for(160), 5_184);
         assert_eq!(max_m_blocks_for(160), 648);
         assert_eq!(max_tokens_padded_for(256), 6_144);
@@ -707,12 +709,24 @@ mod tests {
         assert_eq!(max_tokens_padded_for_block(1024, 32), 10_240 + 512 * 31);
         assert_eq!(max_tokens_padded_for_block(2048, 64), 20_480 + 512 * 63);
         assert_eq!(max_m_blocks_for_block(2048, 64), (20_480 + 512 * 63) / 64);
+        assert_eq!(max_tokens_padded_for_block(3072, 32), 30_720 + 512 * 31);
+        assert_eq!(max_m_blocks_for_block(3072, 32), (30_720 + 512 * 31) / 32);
+        assert_eq!(max_tokens_padded_for_block(4096, 64), 40_960 + 512 * 63);
+        assert_eq!(max_m_blocks_for_block(4096, 64), (40_960 + 512 * 63) / 64);
         let default_bytes = MarlinBackend::device_bytes(74, 80, 8);
         let expected_default = 74 * 4 * 4 + 1_212_416 * 4 + 4 + 800 * 1280 * 2;
         assert_eq!(default_bytes, expected_default);
         assert_eq!(
             MarlinBackend::device_bytes(74, 2048, 64),
             74 * 4 * 4 + (74 * 4 * 64 * 256) * 4 + 4 + 20_480 * 1280 * 2
+        );
+        assert_eq!(
+            MarlinBackend::device_bytes(74, 3072, 32),
+            74 * 4 * 4 + (74 * 4 * 32 * 256) * 4 + 4 + 30_720 * 1280 * 2
+        );
+        assert_eq!(
+            MarlinBackend::device_bytes(74, 4096, 64),
+            74 * 4 * 4 + (74 * 4 * 64 * 256) * 4 + 4 + 40_960 * 1280 * 2
         );
         assert_eq!(
             MarlinBackend::device_bytes(74, 160, 8) - default_bytes,
@@ -722,7 +736,7 @@ mod tests {
             MarlinBackend::device_bytes(74, 256, 8) - default_bytes,
             (2_560 - 800) * 1280 * 2
         );
-        // Wave Q13: fused SwiGLU omits gate_up buffer (0 B delta when OFF; exact 50 MiB savings at 2048).
+        // Wave Q13: fused SwiGLU omits gate_up buffer (0 B delta when OFF; exact 50 MiB at 2048, 100 MiB at 4096).
         assert_eq!(
             MarlinBackend::device_bytes_for(74, 80, 8, false),
             default_bytes
@@ -733,5 +747,11 @@ mod tests {
             20_480 * 1280 * 2
         );
         assert_eq!(20_480 * 1280 * 2, 50 * 1024 * 1024);
+        assert_eq!(
+            MarlinBackend::device_bytes(74, 4096, 64)
+                - MarlinBackend::device_bytes_for(74, 4096, 64, true),
+            40_960 * 1280 * 2
+        );
+        assert_eq!(40_960 * 1280 * 2, 100 * 1024 * 1024);
     }
 }

@@ -17853,7 +17853,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
     assert_eq!(explicit_80.max_step_tokens(), MAX_STEP_TOKENS);
     assert_eq!(default_exec.footprint, explicit_80.footprint);
 
-    for invalid in [0, 79, 2049, 4096] {
+    for invalid in [0, 79, 4097, 8192] {
         let err = load_with(
             &ctx,
             &package,
@@ -19858,6 +19858,14 @@ fn router_cuda_fast_align_kernels() -> Directory {
 }
 
 fn router_cuda_v11_kernels() -> Directory {
+    router_cuda_v11_with_max_tokens(2048)
+}
+
+fn router_cuda_v11_4096_kernels() -> Directory {
+    router_cuda_v11_with_max_tokens(4096)
+}
+
+fn router_cuda_v11_with_max_tokens(max_tokens: u32) -> Directory {
     let dir = Directory::new();
     router_cuda::write_mock_pack(&dir.0);
     let path = dir.0.join("manifest.json");
@@ -19880,7 +19888,7 @@ fn router_cuda_v11_kernels() -> Directory {
         entry["name"] = name.into();
         entry["entry_symbol"] = name.into();
         entry["num_warps"] = 32.into();
-        entry["constexprs"]["MAX_TOKENS"] = 2048.into();
+        entry["constexprs"]["MAX_TOKENS"] = max_tokens.into();
         entry["constexprs"]["MOE_BLOCK_SIZE"] = block_size.into();
         entries.push(entry);
     }
@@ -20925,6 +20933,229 @@ fn qwen_wave_q7b_m64_and_auto64_block_size_and_2048_chunk_sizing() {
         launches_n128[0].name,
         "marlin_nvfp4_fast_m64_k64_n128_t128_s3"
     );
+}
+
+#[test]
+fn qwen_wave_q15_chunk4096_vram_compat_and_mock_prefill() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let marlin_dir = marlin_kernels();
+    let router_2048_dir = router_cuda_v11_kernels();
+    let router_4096_dir = router_cuda_v11_4096_kernels();
+    let fast_swiglu_dir = Directory::new();
+    super::marlin_fast::write_mock_qwen_swiglu_pack(&fast_swiglu_dir.0);
+    let gdn_cuda_dir = gdn_cuda_kernels();
+    let gdn_chunk_dir = Directory::new();
+    super::gdn_chunk_cuda::write_mock_pack(&gdn_chunk_dir.0);
+    let hc_cuda_dir = Directory::new();
+    super::hc_cuda::write_mock_pack(&hc_cuda_dir.0);
+    for (name, regs) in super::marlin_fast::M64_KERNEL_NAMES
+        .into_iter()
+        .zip([174, 176, 168, 168])
+    {
+        mock::set_function_registers(name, regs);
+    }
+
+    // 1. 0 B VRAM delta at default (None vs Some(80)) and identical VRAM at 2048
+    //    between legacy MAX_TOKENS=2048 and new MAX_TOKENS=4096 router_cuda packs.
+    let base_80_none = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let base_80_some = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            max_step_tokens: Some(80),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(base_80_none.footprint, base_80_some.footprint);
+
+    let load_2048_with = |router_dir: &PathBuf| {
+        load_with(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                moe_backend: MoeBackend::Marlin,
+                marlin_kernels: Some(marlin_dir.0.clone()),
+                marlin_moe_fast: true,
+                marlin_moe_fast_kernels: Some(fast_swiglu_dir.0.clone()),
+                router_cuda_kernels: Some(router_dir.clone()),
+                max_step_tokens: Some(2048),
+                qwen_moe_block_size: QwenMoeBlockSize::Auto64,
+                qwen_moe_m32_n256: true,
+                qwen_fast_moe_align: true,
+                qwen_slim_scratch: true,
+                pipeline_payload: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    let exec_2048_legacy = load_2048_with(&router_2048_dir.0);
+    let exec_2048_v4096 = load_2048_with(&router_4096_dir.0);
+    assert_eq!(exec_2048_legacy.footprint, exec_2048_v4096.footprint);
+
+    // 2. Clean manifest rejection when max_step_tokens > 2048 uses a MAX_TOKENS=2048 pack.
+    for flat in [2049usize, 3072, 4096] {
+        let err = load_with(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                moe_backend: MoeBackend::Marlin,
+                marlin_kernels: Some(marlin_dir.0.clone()),
+                marlin_moe_fast: true,
+                marlin_moe_fast_kernels: Some(fast_swiglu_dir.0.clone()),
+                router_cuda_kernels: Some(router_2048_dir.0.clone()),
+                max_step_tokens: Some(flat),
+                qwen_moe_block_size: QwenMoeBlockSize::Auto64,
+                qwen_slim_scratch: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .expect("MAX_TOKENS=2048 pack must be rejected when max_step_tokens > 2048");
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("MAX_TOKENS=4096")),
+            "unexpected error for flat={flat}: {err}"
+        );
+    }
+
+    // 3. Exact scratch VRAM accounting + full mock prefill execution at 3072 and 4096 rows
+    //    with router_cuda MAX_TOKENS=4096, gdn_chunk_cuda, hc_cuda, and fused SwiGLU.
+    for (rows, block_policy, expected_align, expected_gemm, fused_swiglu) in [
+        (
+            3072usize,
+            QwenMoeBlockSize::Auto,
+            router_cuda::ALIGN_FAST_32_KERNEL,
+            "marlin_nvfp4_fast_m32_k64_n256_t128_s3",
+            false,
+        ),
+        (
+            4096usize,
+            QwenMoeBlockSize::Auto64,
+            router_cuda::ALIGN_FAST_64_KERNEL,
+            "marlin_nvfp4_fast_m64_k64_n256_t256_s3_swiglu",
+            true,
+        ),
+    ] {
+        let mut exec = load_with(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                moe_backend: MoeBackend::Marlin,
+                marlin_kernels: Some(marlin_dir.0.clone()),
+                marlin_moe_fast: true,
+                marlin_moe_fast_kernels: Some(fast_swiglu_dir.0.clone()),
+                moe_zero_copy_overlap: true,
+                router_cuda_kernels: Some(router_4096_dir.0.clone()),
+                hc_kernels: HcKernels::FusedExact,
+                qwen_hc_cuda: QwenHcCudaMode::Bf16,
+                qwen_hc_cuda_kernels: Some(hc_cuda_dir.0.clone()),
+                gdn_kernels: GdnKernels::CudaChunk,
+                gdn_cuda_kernels: Some(gdn_cuda_dir.0.clone()),
+                gdn_chunk_cuda_kernels: Some(gdn_chunk_dir.0.clone()),
+                max_step_tokens: Some(rows),
+                qwen_moe_block_size: block_policy,
+                qwen_moe_m32_n256: true,
+                qwen_moe_fused_swiglu: fused_swiglu,
+                qwen_fast_moe_align: true,
+                qwen_slim_scratch: true,
+                pipeline_payload: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(exec.max_step_tokens(), rows);
+        let max_block = block_policy.max_block_size();
+        let expected_scratch =
+            Scratch::device_bytes(ScratchConfig {
+                layers: 1,
+                final_head: false,
+                head_vocab_rows: VOCAB_SIZE,
+                diagnostics: false,
+                fused_gdn: true,
+                gdn_chunk_cuda: true,
+                small_gemm_fused: false,
+                flat: rows,
+                slim: true,
+                splitk_partials_elems: (rows * HC_STREAMS * 16)
+                    .max(32 * GEMV_MAX_M as usize * HIDDEN_SIZE),
+                prefill_last_logits_compact: false,
+                int8_padded_rows: 0,
+                peer_staging: false,
+            }) + marlin::MarlinBackend::device_bytes_for(74, rows, max_block, fused_swiglu)
+                + hc_cuda::HcCudaBackend::device_bytes();
+        assert_eq!(
+            exec.footprint.step_scratch, expected_scratch,
+            "exact step_scratch accounting at rows={rows}"
+        );
+        assert!(
+            exec.scratch.sorted_expert_pairs.len()
+                >= marlin::max_tokens_padded_for_block(rows, max_block as usize)
+        );
+        assert!(
+            exec.scratch.expert_block_ids.len()
+                >= marlin::max_m_blocks_for_block(rows, max_block as usize)
+        );
+
+        let slot = exec.acquire().unwrap();
+        exec.initialize_fresh(slot).unwrap();
+        mock::clear_launches();
+        let (_out, _timing) = exec
+            .step_generation_prefill_timed(&[decode(slot, rows)])
+            .unwrap();
+        let launches = mock::launches();
+        let hc_norm = launches
+            .iter()
+            .find(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+            .expect("hc_combine_norm_cuda must launch");
+        assert_eq!(hc_norm.grid, [rows as u32, 4, 1]);
+        let wy_prep = launches
+            .iter()
+            .find(|l| l.name == gdn_chunk_cuda::WY_PREP_KERNEL)
+            .expect("gdn_chunk64_wy_prep_cuda must launch");
+        assert_eq!(wy_prep.grid, [(rows as u32).div_ceil(64), 48, 1]);
+        assert!(
+            launches
+                .iter()
+                .any(|l| l.name == gdn_chunk_cuda::STATE_SCAN_KERNEL)
+        );
+        let router = launches
+            .iter()
+            .find(|l| l.name == "router_top10_cuda")
+            .expect("router_top10_cuda must launch");
+        assert_eq!(router.grid, [(rows as u32).div_ceil(4), 1, 1]);
+        let align = launches
+            .iter()
+            .find(|l| l.name == expected_align)
+            .unwrap_or_else(|| panic!("expected {expected_align} at rows={rows}"));
+        assert_eq!(align.grid, [1, 1, 1]);
+        assert_eq!(align.block, [1024, 1, 1]);
+        assert_eq!(align.arguments[4], rows as u64);
+        assert!(
+            launches.iter().any(|l| l.name == expected_gemm),
+            "expected {expected_gemm} at rows={rows}"
+        );
+        exec.commit(slot, rows - 1).unwrap();
+        exec.release(slot).unwrap();
+    }
 }
 
 #[test]

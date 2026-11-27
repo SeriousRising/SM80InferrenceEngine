@@ -471,7 +471,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             "(1, 1, 1)",
             &[
                 ("EXPERTS", 512),
-                ("MAX_TOKENS", 2048),
+                ("MAX_TOKENS", 4096),
                 ("MOE_BLOCK_SIZE", 8),
             ],
             32,
@@ -481,7 +481,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             "(1, 1, 1)",
             &[
                 ("EXPERTS", 512),
-                ("MAX_TOKENS", 2048),
+                ("MAX_TOKENS", 4096),
                 ("MOE_BLOCK_SIZE", 16),
             ],
             32,
@@ -491,7 +491,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             "(1, 1, 1)",
             &[
                 ("EXPERTS", 512),
-                ("MAX_TOKENS", 2048),
+                ("MAX_TOKENS", 4096),
                 ("MOE_BLOCK_SIZE", 32),
             ],
             32,
@@ -501,7 +501,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             "(1, 1, 1)",
             &[
                 ("EXPERTS", 512),
-                ("MAX_TOKENS", 2048),
+                ("MAX_TOKENS", 4096),
                 ("MOE_BLOCK_SIZE", 64),
             ],
             32,
@@ -549,15 +549,19 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
         .iter()
         .map(|&(name, value)| (name.to_owned(), value))
         .collect();
-    // Legacy 9-entry router_cuda packs declared MAX_TOKENS=1024 for fast align {8,16,32}.
-    let legacy_fast_align_ok = matches!(
-        spec.name.as_str(),
-        ALIGN_FAST_8_KERNEL | ALIGN_FAST_16_KERNEL | ALIGN_FAST_32_KERNEL
-    ) && {
-        let mut legacy_expected = expected_constexprs.clone();
-        legacy_expected.insert("MAX_TOKENS".to_owned(), 1024);
-        spec.constexprs == legacy_expected
+    // Legacy 9-entry packs declared MAX_TOKENS=1024 for fast align {8,16,32};
+    // Wave Q7b 11-entry packs declared MAX_TOKENS=2048 for fast align {8,16,32,64};
+    // Wave Q15 11-entry packs declare MAX_TOKENS=4096 for fast align {8,16,32,64}.
+    let legacy_max_tokens: &[u32] = match spec.name.as_str() {
+        ALIGN_FAST_8_KERNEL | ALIGN_FAST_16_KERNEL | ALIGN_FAST_32_KERNEL => &[1024, 2048],
+        ALIGN_FAST_64_KERNEL => &[2048],
+        _ => &[],
     };
+    let legacy_fast_align_ok = legacy_max_tokens.iter().any(|&max_tokens| {
+        let mut legacy_expected = expected_constexprs.clone();
+        legacy_expected.insert("MAX_TOKENS".to_owned(), max_tokens);
+        spec.constexprs == legacy_expected
+    });
     if spec.constexprs != expected_constexprs && !legacy_fast_align_ok {
         return Err(ExecutorError::Manifest(format!(
             "invalid router_cuda constexprs for {}: expected {expected_constexprs:?}, got {:?}",
@@ -1204,10 +1208,19 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("at most 16 tokens"), "{err}");
 
-        // Invalid align64 MAX_TOKENS (e.g. 1024) or fused num_warps (e.g. 32) is rejected.
+        // Invalid align64 MAX_TOKENS (e.g. 1024 or 8192) or fused num_warps (e.g. 32) is rejected.
         let mut bad_align64 = manifest11.clone();
         bad_align64["kernels"][9]["constexprs"]["MAX_TOKENS"] = 1024.into();
         std::fs::write(&path11, bad_align64.to_string()).unwrap();
+        let err = RouterCudaBackend::load(&ctx, &pack11.0).err().unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(ALIGN_FAST_64_KERNEL) && msg.contains("constexprs")),
+            "{err}"
+        );
+
+        let mut bad_align64_8k = manifest11.clone();
+        bad_align64_8k["kernels"][9]["constexprs"]["MAX_TOKENS"] = 8192.into();
+        std::fs::write(&path11, bad_align64_8k.to_string()).unwrap();
         let err = RouterCudaBackend::load(&ctx, &pack11.0).err().unwrap();
         assert!(
             matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(ALIGN_FAST_64_KERNEL) && msg.contains("constexprs")),
@@ -1222,5 +1235,68 @@ mod tests {
             matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(FUSED_ROUTER_ALIGN8_KERNEL) && msg.contains("launch config")),
             "{err}"
         );
+
+        // 4. Wave Q15 11-entry pack (MAX_TOKENS=4096 for {8,16,32,64}) loads, launches up to
+        //    4096 tokens, and rejects > 4096.
+        let mut manifest4096 = manifest11.clone();
+        for idx in 6..=9 {
+            manifest4096["kernels"][idx]["constexprs"]["MAX_TOKENS"] = 4096.into();
+        }
+        std::fs::write(&path11, manifest4096.to_string()).unwrap();
+        let b4096 = RouterCudaBackend::load(&ctx, &pack11.0).unwrap();
+        for block_size in [8u32, 16, 32, 64] {
+            assert!(b4096.has_fast_align_block(block_size));
+            assert_eq!(b4096.fast_align_max_tokens(block_size), Some(4096));
+        }
+        let ids4096 = ctx.allocate::<i32>(4096 * 10).unwrap();
+        let sorted4096 = ctx.allocate::<i32>(73_216).unwrap();
+        let blocks4096 = ctx.allocate::<i32>(5_568).unwrap();
+        mock::clear_launches();
+        b4096
+            .launch_fast_align(
+                &stream,
+                32,
+                &ids4096,
+                &sorted4096,
+                &blocks4096,
+                &total,
+                3072,
+                46_592,
+                1_456,
+            )
+            .unwrap();
+        b4096
+            .launch_fast_align(
+                &stream,
+                64,
+                &ids4096,
+                &sorted4096,
+                &blocks4096,
+                &total,
+                4096,
+                73_216,
+                1_144,
+            )
+            .unwrap();
+        let launches4096 = mock::launches();
+        assert_eq!(launches4096.len(), 2);
+        assert_eq!(launches4096[0].name, ALIGN_FAST_32_KERNEL);
+        assert_eq!(launches4096[0].arguments[4], 3072);
+        assert_eq!(launches4096[1].name, ALIGN_FAST_64_KERNEL);
+        assert_eq!(launches4096[1].arguments[4], 4096);
+        let err = b4096
+            .launch_fast_align(
+                &stream,
+                64,
+                &ids4096,
+                &sorted4096,
+                &blocks4096,
+                &total,
+                4097,
+                73_216,
+                1_144,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("at most 4096 tokens"), "{err}");
     }
 }

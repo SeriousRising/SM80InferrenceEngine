@@ -257,12 +257,14 @@ __device__ __forceinline__ void marlin_moe_align_fast_e512_k10_impl(
     int max_num_tokens_padded, int max_num_m_blocks) {
   constexpr int experts = 512;
   constexpr int topk = 10;
-  constexpr int max_tokens = 2048;
+  constexpr int max_tokens = 4096;
+  constexpr int fast_single_pass_tokens = 2048;
   constexpr int threads = 1024;
-  constexpr int max_steps = max_tokens * topk / threads;
+  constexpr int max_steps = fast_single_pass_tokens * topk / threads;
   constexpr int warps = threads / 32;
   constexpr unsigned full_warp = 0xffffffffu;
   // The extra 32-bit word gives each row an odd stride in shared-memory banks.
+  // Worst-case count per expert is 4096 * 10 = 40960 <= UINT16_MAX (65535).
   __shared__ uint16_t warp_counts[warps][experts + 2];
   __shared__ int offsets[experts + 1];
   __shared__ int warp_sums[experts / 32];
@@ -294,7 +296,9 @@ __device__ __forceinline__ void marlin_moe_align_fast_e512_k10_impl(
   const int active_warps = min(pair_steps, warps);
   const unsigned lower_lanes = (1u << lane) - 1;
   uint16_t* const counts = warp_counts[warp];
-  // Pack (int16_t expert << 16) | uint16_t rank into 20 registers (zero spills at 1024 threads).
+  // Pack (int16_t expert << 16) | uint16_t rank into 20 registers (zero spills at 1024 threads)
+  // for the single-pass fast path (tokens <= 2048); larger batches (2049..=4096) use a 2-pass
+  // histogram + scatter with zero extra registers and zero extra shared memory.
   uint32_t er_reg[max_steps];
 
   if (steps_per_warp > 0) {
@@ -302,21 +306,35 @@ __device__ __forceinline__ void marlin_moe_align_fast_e512_k10_impl(
     for (int expert = lane; expert < experts; expert += 32) counts[expert] = 0;
     __syncwarp();
   }
+  if (tokens <= fast_single_pass_tokens) {
 #pragma unroll
-  for (int step = 0; step < max_steps; ++step) {
-    if (step < steps_per_warp) {
+    for (int step = 0; step < max_steps; ++step) {
+      if (step < steps_per_warp) {
+        const int pair = warp_base + step * 32 + lane;
+        const int expert = pair < pairs ? topk_ids[pair] : -1;
+        const bool valid = static_cast<unsigned>(expert) < experts;
+        const int16_t e_val = valid ? static_cast<int16_t>(expert) : static_cast<int16_t>(-1);
+        const unsigned peers = __match_any_sync(full_warp, static_cast<int>(e_val));
+        const int prior = step > 0 && valid ? counts[expert] : 0;
+        const uint16_t r_val = static_cast<uint16_t>(prior + __popc(peers & lower_lanes));
+        er_reg[step] = (static_cast<uint32_t>(static_cast<uint16_t>(e_val)) << 16) |
+                       static_cast<uint32_t>(r_val);
+        // Read the old count in all peers before the leader updates it.
+        if (step > 0) __syncwarp();
+        if (valid && lane == __ffs(peers) - 1) counts[expert] = prior + __popc(peers);
+        if (step + 1 < steps_per_warp) __syncwarp();
+      }
+    }
+  } else {
+    for (int step = 0; step < steps_per_warp; ++step) {
       const int pair = warp_base + step * 32 + lane;
       const int expert = pair < pairs ? topk_ids[pair] : -1;
       const bool valid = static_cast<unsigned>(expert) < experts;
-      const int16_t e_val = valid ? static_cast<int16_t>(expert) : static_cast<int16_t>(-1);
-      const unsigned peers = __match_any_sync(full_warp, static_cast<int>(e_val));
-      const int prior = step > 0 && valid ? counts[expert] : 0;
-      const uint16_t r_val = static_cast<uint16_t>(prior + __popc(peers & lower_lanes));
-      er_reg[step] = (static_cast<uint32_t>(static_cast<uint16_t>(e_val)) << 16) |
-                     static_cast<uint32_t>(r_val);
-      // Read the old count in all peers before the leader updates it.
-      if (step > 0) __syncwarp();
-      if (valid && lane == __ffs(peers) - 1) counts[expert] = prior + __popc(peers);
+      const int e_val = valid ? expert : -1;
+      const unsigned peers = __match_any_sync(full_warp, e_val);
+      if (valid && lane == __ffs(peers) - 1) {
+        counts[expert] = static_cast<uint16_t>(counts[expert] + __popc(peers));
+      }
       if (step + 1 < steps_per_warp) __syncwarp();
     }
   }
@@ -380,15 +398,38 @@ __device__ __forceinline__ void marlin_moe_align_fast_e512_k10_impl(
   __syncthreads();
 
   // Contiguous warp ranges and step/lane ranks preserve ascending pair order.
+  if (tokens <= fast_single_pass_tokens) {
 #pragma unroll
-  for (int step = 0; step < max_steps; ++step) {
-    if (step < steps_per_warp) {
-      const uint32_t er = er_reg[step];
-      const int expert = static_cast<int16_t>(er >> 16);
-      if (expert >= 0) {
-        const int rank = static_cast<int>(er & 0xffffu);
-        const int index = offsets[expert] + counts[expert] + rank;
-        sorted_token_ids[index] = warp_base + step * 32 + lane;
+    for (int step = 0; step < max_steps; ++step) {
+      if (step < steps_per_warp) {
+        const uint32_t er = er_reg[step];
+        const int expert = static_cast<int16_t>(er >> 16);
+        if (expert >= 0) {
+          const int rank = static_cast<int>(er & 0xffffu);
+          const int index = offsets[expert] + counts[expert] + rank;
+          sorted_token_ids[index] = warp_base + step * 32 + lane;
+        }
+      }
+    }
+  } else {
+    for (int step = 0; step < steps_per_warp; ++step) {
+      const int pair = warp_base + step * 32 + lane;
+      const int expert = pair < pairs ? topk_ids[pair] : -1;
+      const bool valid = static_cast<unsigned>(expert) < experts;
+      const int e_val = valid ? expert : -1;
+      const unsigned peers = __match_any_sync(full_warp, e_val);
+      const int base = valid ? static_cast<int>(counts[expert]) : 0;
+      const int rank = base + __popc(peers & lower_lanes);
+      if (valid) {
+        sorted_token_ids[offsets[expert] + rank] = pair;
+      }
+      if (step + 1 < steps_per_warp) {
+        // All peers must finish reading counts[expert] before the leader advances it.
+        __syncwarp();
+        if (valid && lane == __ffs(peers) - 1) {
+          counts[expert] = static_cast<uint16_t>(base + __popc(peers));
+        }
+        __syncwarp();
       }
     }
   }

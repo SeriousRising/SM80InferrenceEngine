@@ -217,8 +217,8 @@ int main() {
   std::mt19937 rng(20261126);
   int align_cases = 0;
 
-  // 1. Fast align {8,16,32,64} up to M=2048.
-  for (int tokens : {0, 1, 5, 256, 1024, 2048}) {
+  // 1. Fast align {8,16,32,64} up to M=4096 (single-pass <=2048 + 2-pass 2049..=4096).
+  for (int tokens : {0, 1, 5, 256, 1024, 2048, 2049, 3072, 4096}) {
     const int pairs = tokens * 10;
     for (int pat = 0; pat < 3; ++pat) {
       std::vector<int32_t> ids(pairs);
@@ -425,7 +425,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                         kernel["constexprs"],
                         {
                             "EXPERTS": 512,
-                            "MAX_TOKENS": 2048,
+                            "MAX_TOKENS": 4096,
                             "MOE_BLOCK_SIZE": (8, 16, 32, 64)[index - 6],
                         },
                     )
@@ -482,7 +482,8 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             self.assertEqual(payload["m_values"], [1, 5, 20, 40, 80])
             self.assertEqual(payload["align256_m_values"], [1, 5, 80, 160, 256])
             self.assertEqual(
-                payload["align_fast_m_values"], [0, 1, 5, 40, 80, 256, 512, 1024, 2048]
+                payload["align_fast_m_values"],
+                [0, 1, 5, 40, 80, 256, 512, 1024, 2048, 3072, 4096],
             )
             self.assertEqual(payload["align_fast_block_sizes"], [8, 16, 32, 64])
             self.assertEqual(payload["fused_router_align8_m_values"], list(range(17)))
@@ -609,7 +610,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                 driver.load_pack(pack_dir)
 
     @unittest.skipUnless(shutil.which("g++"), "g++ is needed for the CPU CUDA-body check")
-    def test_fast_align_2048_and_fused_router_align8_cpu_parity(self):
+    def test_fast_align_4096_and_fused_router_align8_cpu_parity(self):
         source = (ROOT / "kernels/router_cuda/router_top10.cu").read_text(encoding="utf-8")
         # Strip CUDA-only header include; shim provides __nv_bfloat16 and warp intrinsics.
         stripped = source.replace("#include <cuda_bf16.h>", "// cuda_bf16.h shimmed")
@@ -639,7 +640,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                 timeout=120,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(result.stdout.strip(), "PASS align=72 fused=74")
+            self.assertEqual(result.stdout.strip(), "PASS align=108 fused=74")
 
 
 if __name__ == "__main__":

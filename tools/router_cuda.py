@@ -126,7 +126,7 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
             32,
             0,
             "(1, 1, 1)",
-            {"EXPERTS": 512, "MAX_TOKENS": 2048, "MOE_BLOCK_SIZE": block_size},
+            {"EXPERTS": 512, "MAX_TOKENS": 4096, "MOE_BLOCK_SIZE": block_size},
         )
         for block_size, name in ALIGN_FAST_KERNELS.items()
     ],

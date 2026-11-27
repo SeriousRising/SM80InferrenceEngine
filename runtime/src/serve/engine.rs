@@ -374,7 +374,7 @@ pub const ENGINE_USAGE: &str = "\
  --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
  --pp-split S                 rank 0 runs layers 0..S-1, rank 1 runs S..47 + head (2..=47, default 24)\n\
  --phase-timing               per-round wall-clock phase breakdown (no extra syncs)\n\
- --prefill-chunk N            prompt tokens per step (default 5, max 2048 on Qwen or 1024 on Inkling-2)\n\
+ --prefill-chunk N            prompt tokens per step (default 5, max 4096 on Qwen or 1024 on Inkling-2)\n\
  --inkling-moe-m32         use M32 MoE tiles at 384+ tokens (requires --marlin-moe-fast; default off)\n\
  --inkling-moe-m32-n256    prefer N256 for M32 MoE tiles (requires --inkling-moe-m32; default off)\n\
  --inkling-bm20-multiwave  use multiwave BM20 attention splits (requires --inkling-prefill-bm20; default off)\n\
@@ -2082,7 +2082,7 @@ fn load_prevalidated_rank<'ctx>(
 }
 
 /// Builds the MTP drafter's [`ExecutorOptions`] from [`EngineConfig`], propagating
-/// `qwen_hc_cuda*`, `max_step_tokens` (sized to `config.prefill_chunk` up to 2048 for
+/// `qwen_hc_cuda*`, `max_step_tokens` (sized to `config.prefill_chunk` up to 4096 for
 /// Wave Q9 device-side prefill absorb), and the shared cuBLASLt seed table.
 fn mtp_drafter_options(
     config: &EngineConfig,
@@ -8373,14 +8373,37 @@ mod tests {
         assert!(!default.inkling_serve_graphs);
         assert!(!default.dspark_fused_head);
         assert!(!default.options.qwen_slim_scratch);
-        for m in ["257", "512", "1024", "1536", "2048"] {
+        for m in ["257", "512", "1024", "1536", "2048", "3072", "4096"] {
             let parsed = parse(&["--prefill-chunk", m]).unwrap();
             assert_eq!(parsed.options.max_step_tokens, Some(m.parse().unwrap()));
             assert!(parsed.options.qwen_slim_scratch);
         }
         assert_eq!(
-            parse(&["--prefill-chunk", "2049"]).err().unwrap(),
-            "--prefill-chunk must be in 1..=2048"
+            parse(&["--prefill-chunk", "4097"]).err().unwrap(),
+            "--prefill-chunk must be in 1..=4096"
+        );
+        // Inkling-2 stays capped at 1024 even after Qwen's Wave Q15 4096 raise.
+        assert_eq!(
+            parse(&["--package", "inkling.qep", "--prefill-chunk", "1025"])
+                .err()
+                .unwrap(),
+            "--prefill-chunk must be in 1..=1024"
+        );
+        let qwen_q15 = parse(&[
+            "--prefill-chunk",
+            "4096",
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "/tmp/mtp.ref.qep",
+        ])
+        .unwrap();
+        assert_eq!(qwen_q15.prefill_chunk, 4096);
+        assert_eq!(qwen_q15.options.max_step_tokens, Some(4096));
+        assert!(qwen_q15.options.qwen_slim_scratch);
+        assert_eq!(
+            mtp_drafter_options(&qwen_q15, None, None).max_step_tokens,
+            Some(4096)
         );
         let qwen_q7b = parse(&[
             "--gemm",
@@ -8629,7 +8652,7 @@ mod tests {
             let drafter_opts = mtp_drafter_options(&valid, None, None);
             assert!(!drafter_opts.pp_peer_double_buffer);
         }
-        for invalid in ["0", "2049", "many"] {
+        for invalid in ["0", "4097", "many"] {
             let mut args = ["--prefill-chunk", invalid].into_iter().map(str::to_owned);
             let flag = args.next().unwrap();
             assert!(EngineConfig::default().apply(&flag, &mut args).is_err());
