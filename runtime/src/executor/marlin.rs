@@ -74,7 +74,7 @@ pub(crate) struct MarlinBackend<'ctx> {
     locks: DeviceBuffer<'ctx, i32>,
     c_tmp: DeviceBuffer<'ctx, f32>,
     scale_max: DeviceBuffer<'ctx, u32>,
-    gate_up: DeviceBuffer<'ctx, u16>,
+    gate_up: Option<DeviceBuffer<'ctx, u16>>,
 }
 
 pub(crate) struct MarlinLaunch<'a, 'ctx> {
@@ -85,14 +85,28 @@ pub(crate) struct MarlinLaunch<'a, 'ctx> {
 }
 
 impl<'ctx> MarlinBackend<'ctx> {
+    #[cfg(test)]
     pub fn device_bytes(sms: i32, max_flat_rows: usize, max_block_size: u32) -> usize {
+        Self::device_bytes_for(sms, max_flat_rows, max_block_size, false)
+    }
+
+    pub fn device_bytes_for(
+        sms: i32,
+        max_flat_rows: usize,
+        max_block_size: u32,
+        fused_swiglu: bool,
+    ) -> usize {
         let locks = sms as usize * 4 * 4;
         let c_tmp = c_tmp_elements(
             sms,
             max_tokens_padded_for_block(max_flat_rows, max_block_size as usize),
             max_block_size,
         ) * 4;
-        let gate_up = max_pairs_for(max_flat_rows) * 1280 * 2;
+        let gate_up = if fused_swiglu {
+            0
+        } else {
+            max_pairs_for(max_flat_rows) * 1280 * 2
+        };
         locks + c_tmp + 4 + gate_up
     }
 
@@ -103,6 +117,7 @@ impl<'ctx> MarlinBackend<'ctx> {
         align: MoeAlign,
         max_flat_rows: usize,
         max_block_size: u32,
+        fused_swiglu: bool,
     ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
@@ -198,7 +213,11 @@ impl<'ctx> MarlinBackend<'ctx> {
                 max_block_size,
             ))?,
             scale_max: ctx.allocate(1)?,
-            gate_up: ctx.allocate(max_pairs_for(max_flat_rows) * 1280)?,
+            gate_up: if fused_swiglu {
+                None
+            } else {
+                Some(ctx.allocate(max_pairs_for(max_flat_rows) * 1280)?)
+            },
         };
         backend.launch_zero(stream, &backend.locks)?;
         backend.launch_zero(stream, &backend.scale_max)?;
@@ -305,8 +324,8 @@ impl<'ctx> MarlinBackend<'ctx> {
         )
     }
 
-    pub fn gate_up_buffer(&self) -> &DeviceBuffer<'ctx, u16> {
-        &self.gate_up
+    pub fn gate_up_buffer(&self) -> Option<&DeviceBuffer<'ctx, u16>> {
+        self.gate_up.as_ref()
     }
 
     pub fn c_tmp_buffer(&self) -> &DeviceBuffer<'ctx, f32> {
@@ -321,12 +340,16 @@ impl<'ctx> MarlinBackend<'ctx> {
     /// repacked tensors land under `HYBRID_SUFFIX` names and the package
     /// tensors stay untouched (hybrid backend); otherwise they replace
     /// the originals, which are released after the stream fence.
+    /// When `interleaved_w13` is `Some`, `w13_weight` and `w13_weight_scale`
+    /// are repacked in half-interleaved `[g0, u0, g1, u1, ...]` column order
+    /// for `--qwen-moe-fused-swiglu`, while `w2` always uses standard repack.
     pub fn preprocess_layer(
         &self,
         stream: &Stream<'ctx>,
         tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
         layer: u32,
         keep_original: bool,
+        interleaved_w13: Option<&super::marlin_fast::MarlinFastBackend<'ctx>>,
     ) -> Result<(), ExecutorError> {
         for projection in [Projection::GateUp, Projection::Down] {
             let prefix = format!("layers.{layer}.mlp.experts.{}", projection.name());
@@ -342,20 +365,37 @@ impl<'ctx> MarlinBackend<'ctx> {
             let scales_out = self.context.allocate(scales.len())?;
             let globals_out = self.context.allocate(EXPERTS)?;
             let weight_words = size_n * size_k / 8;
+            let fast_interleaved = match projection {
+                Projection::GateUp => interleaved_w13,
+                Projection::Down => None,
+            };
 
-            self.launch_preprocess(
-                stream,
-                "marlin_repack_nvfp4",
-                LaunchConfig::new([self.sms as u32, EXPERTS as u32, 1], [256, 1, 1], 4096),
-                &[
-                    weight.as_arg(),
-                    weight_out.as_arg(),
-                    (size_k as i32).into(),
-                    (size_n as i32).into(),
-                    (weight_words as i32).into(),
-                    (weight_words as i32).into(),
-                ],
-            )?;
+            if let Some(fast) = fast_interleaved {
+                fast.launch_repack_nvfp4_interleaved(
+                    stream,
+                    self.sms,
+                    EXPERTS,
+                    &weight,
+                    &weight_out,
+                    size_k,
+                    size_n,
+                    weight_words,
+                )?;
+            } else {
+                self.launch_preprocess(
+                    stream,
+                    "marlin_repack_nvfp4",
+                    LaunchConfig::new([self.sms as u32, EXPERTS as u32, 1], [256, 1, 1], 4096),
+                    &[
+                        weight.as_arg(),
+                        weight_out.as_arg(),
+                        (size_k as i32).into(),
+                        (size_n as i32).into(),
+                        (weight_words as i32).into(),
+                        (weight_words as i32).into(),
+                    ],
+                )?;
+            }
             self.launch_zero(stream, &self.scale_max)?;
             self.launch_preprocess(
                 stream,
@@ -367,22 +407,34 @@ impl<'ctx> MarlinBackend<'ctx> {
                     (scales.len() as i32).into(),
                 ],
             )?;
-            self.launch_preprocess(
-                stream,
-                "marlin_nvfp4_process_scales",
-                LaunchConfig::new(
-                    [(groups * size_n).div_ceil(256) as u32, EXPERTS as u32, 1],
-                    [256, 1, 1],
-                    0,
-                ),
-                &[
-                    scales.as_arg(),
-                    scales_out.as_arg(),
-                    self.scale_max.as_arg(),
-                    (groups as i32).into(),
-                    (size_n as i32).into(),
-                ],
-            )?;
+            if let Some(fast) = fast_interleaved {
+                fast.launch_process_scales_interleaved(
+                    stream,
+                    EXPERTS,
+                    &scales,
+                    &scales_out,
+                    &self.scale_max,
+                    groups,
+                    size_n,
+                )?;
+            } else {
+                self.launch_preprocess(
+                    stream,
+                    "marlin_nvfp4_process_scales",
+                    LaunchConfig::new(
+                        [(groups * size_n).div_ceil(256) as u32, EXPERTS as u32, 1],
+                        [256, 1, 1],
+                        0,
+                    ),
+                    &[
+                        scales.as_arg(),
+                        scales_out.as_arg(),
+                        self.scale_max.as_arg(),
+                        (groups as i32).into(),
+                        (size_n as i32).into(),
+                    ],
+                )?;
+            }
             self.launch_preprocess(
                 stream,
                 "marlin_nvfp4_process_global_scales",
@@ -670,5 +722,16 @@ mod tests {
             MarlinBackend::device_bytes(74, 256, 8) - default_bytes,
             (2_560 - 800) * 1280 * 2
         );
+        // Wave Q13: fused SwiGLU omits gate_up buffer (0 B delta when OFF; exact 50 MiB savings at 2048).
+        assert_eq!(
+            MarlinBackend::device_bytes_for(74, 80, 8, false),
+            default_bytes
+        );
+        assert_eq!(
+            MarlinBackend::device_bytes(74, 2048, 64)
+                - MarlinBackend::device_bytes_for(74, 2048, 64, true),
+            20_480 * 1280 * 2
+        );
+        assert_eq!(20_480 * 1280 * 2, 50 * 1024 * 1024);
     }
 }

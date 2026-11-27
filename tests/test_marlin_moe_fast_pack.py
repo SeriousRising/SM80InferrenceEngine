@@ -149,8 +149,8 @@ class MarlinMoeFastPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / marlin_moe_fast.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 21)
-            expected_names = [
+            self.assertEqual(len(manifest["kernels"]), 23)
+            expected_gemm_names = [
                 "marlin_nvfp4_fast_m8_k64_n128_t128_s3",
                 "marlin_nvfp4_fast_m8_k128_n128_t256_s3",
                 "marlin_nvfp4_fast_m8_k128_n64_t128_s3",
@@ -173,9 +173,16 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 "marlin_nvfp4_fast_m64_k64_n128_t128_s3_swiglu",
                 "marlin_nvfp4_fast_m64_k64_n256_t256_s3_swiglu",
             ]
-            self.assertEqual([k["name"] for k in manifest["kernels"]], expected_names)
+            expected_repack_names = [
+                "marlin_repack_nvfp4_interleaved",
+                "marlin_nvfp4_process_scales_interleaved",
+            ]
+            self.assertEqual(
+                [k["name"] for k in manifest["kernels"]],
+                expected_gemm_names + expected_repack_names,
+            )
             for kernel, (_, tk, tn, threads, stages, shared) in zip(
-                manifest["kernels"], marlin_moe_fast.GEMM_CONFIGS + marlin_moe_fast.M16_GEMM_CONFIGS
+                manifest["kernels"][:21], marlin_moe_fast.GEMM_CONFIGS + marlin_moe_fast.M16_GEMM_CONFIGS
                 + marlin_moe_fast.M32_GEMM_CONFIGS + marlin_moe_fast.M64_GEMM_CONFIGS
                 + marlin_moe_fast.SWIGLU_GEMM_CONFIGS, strict=True
             ):
@@ -200,6 +207,25 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 self.assertEqual(kernel["cubin"], marlin_moe_fast.CUBIN_NAME)
                 self.assertEqual(kernel["sha256"], expected_sha)
 
+            # Verify interleaved repack entries match stock marlin_moe preprocess ABI.
+            stock_prep = {name: (args, warps, shared) for name, args, warps, shared in marlin_moe.PREPROCESS_CONFIGS}
+            for kernel, base_name in zip(
+                manifest["kernels"][21:],
+                ("marlin_repack_nvfp4", "marlin_nvfp4_process_scales"),
+                strict=True,
+            ):
+                expected_args, expected_warps, expected_shared = stock_prep[base_name]
+                self.assertEqual(kernel["entry_symbol"], kernel["name"])
+                self.assertEqual(kernel["arguments"], marlin_moe.arguments(expected_args))
+                self.assertEqual(kernel["hidden_arguments"], [])
+                self.assertEqual(kernel["constexprs"], {})
+                self.assertEqual(kernel["num_warps"], expected_warps)
+                self.assertEqual(kernel["num_stages"], 4)
+                self.assertEqual(kernel["shared_memory_bytes"], expected_shared)
+                self.assertEqual(kernel["grid"], "(1, 1, 1)")
+                self.assertEqual(kernel["cubin"], marlin_moe_fast.CUBIN_NAME)
+                self.assertEqual(kernel["sha256"], expected_sha)
+
             # Verify tools/build_kernels.py --set marlin_moe_fast dispatches properly.
             self.assertIn("marlin_moe_fast", build_kernels.KERNEL_SETS)
             out_dir2 = tmp_path / "via_build_kernels"
@@ -219,7 +245,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 21 kernels", proc.stdout)
+            self.assertIn("wrote 23 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -227,12 +253,14 @@ class MarlinMoeFastPackTest(unittest.TestCase):
     def test_sm80_build_has_no_spills_or_stack_frame(self):
         with tempfile.TemporaryDirectory() as tmp:
             manifest = marlin_moe_fast.build_marlin_fast(Path(tmp))
-        self.assertEqual(len(manifest["kernels"]), 21)
+        self.assertEqual(len(manifest["kernels"]), 23)
         for kernel in manifest["kernels"]:
             stats = kernel["ptxas"]
             self.assertEqual(
                 (stats["stack_frame_bytes"], stats["spill_stores_bytes"], stats["spill_loads_bytes"]),
                 (0, 0, 0), kernel["name"])
+            if kernel["name"] in {name for name, *_ in marlin_moe_fast.INTERLEAVED_REPACK_CONFIGS}:
+                continue
             # A 128-thread CTA fits four per SM at 128 registers and three at 168.
             if "_m64_" in kernel["name"]:
                 reg_cap = 168 if kernel["name"].endswith("_swiglu") else (
@@ -287,7 +315,8 @@ float partials[5][64][256];
 
 template<int moe_block_size, int thread_n_blocks, bool fuse_swiglu, bool nvfp4>
 void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num_valid_tokens,
-              int slice_col, bool has_bias, int slice_count, float global_scale_f32) {
+              int slice_col, bool has_bias, int slice_count, float global_scale_f32,
+              bool has_caps_arg) {
   using scalar_t = nv_bfloat16;
   using c_scalar_t = nv_bfloat16;
   using c_scalar_t2 = nv_bfloat162;
@@ -304,7 +333,9 @@ void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num
   constexpr auto s_type = nvfp4 ? vllm::kFE4M3fn : vllm::kFE8M0fnu;
   constexpr int group_blocks = nvfp4 ? 1 : 2, locks_off = 0;
   constexpr bool mul_topk_weights = false, use_atomic_add = false;
-  constexpr float gate_cap = 3.25f, up_cap = 9.75f;
+  const bool has_caps = fuse_swiglu && has_caps_arg;
+  const float gate_cap = has_caps ? 3.25f : 0.0f;
+  const float up_cap = has_caps ? 9.75f : 0.0f;
   constexpr int sh_red_size = (2 * thread_n_blocks + 1) * 16 * thread_m_blocks, sh_b_size = sh_red_size;
   int4 sh_red[sh_red_size], sh_bias[thread_n_blocks * 2];
   c_scalar_t2* sh_block_topk_weights = nullptr;
@@ -354,35 +385,43 @@ void check(int slices, float scale) {
   for (int valid : {0, 1, rows / 2 + 1, rows - 1, rows}) {
     for (bool bias : {false, true}) {
       constexpr uint16_t poison = 0x7fc1;
-      std::vector<uint16_t> raw(rows * 2 * n, poison), got(rows * 2 * inter, poison);
-      simulate<rows, nblocks, false, nvfp4>(reinterpret_cast<int4*>(raw.data()), n, sorted, valid, 1, bias, slices, scale);
-      simulate<rows, nblocks, true, nvfp4>(reinterpret_cast<int4*>(got.data()), n, sorted, valid, 1, bias, slices, scale);
-      for (int row = 0; row < rows * 2; ++row) {
-        int tile_row = rows - 1 - row / 2;
-        for (int col = 0; col < n; ++col) {
-          uint16_t expected = poison;
-          if (row % 2 == 0 && tile_row < valid && col >= tile_n && col < 2 * tile_n) {
-            int c = col - tile_n;
-            float x = partials[0][tile_row][c];
-            for (int slice = 1; slice < slices; ++slice) x += partials[slice][tile_row][c];
-            auto y = Cdtype::float2num(nvfp4 ? x * scale : x);
-            if (bias) {
-              int p = (c & ~63) + (c & 32) + ((c & 6) << 2) + ((c & 24) >> 2) + (c & 1);
-              y = Cdtype::float2num(__bfloat162float(y) + (p - 32) / 16.f);
+      std::vector<uint16_t> raw(rows * 2 * n, poison);
+      simulate<rows, nblocks, false, nvfp4>(reinterpret_cast<int4*>(raw.data()), n, sorted, valid, 1, bias, slices, scale, false);
+      for (bool has_caps : {true, false}) {
+        std::vector<uint16_t> got(rows * 2 * inter, poison);
+        simulate<rows, nblocks, true, nvfp4>(reinterpret_cast<int4*>(got.data()), n, sorted, valid, 1, bias, slices, scale, has_caps);
+        for (int row = 0; row < rows * 2; ++row) {
+          int tile_row = rows - 1 - row / 2;
+          if (has_caps) {
+            for (int col = 0; col < n; ++col) {
+              uint16_t expected = poison;
+              if (row % 2 == 0 && tile_row < valid && col >= tile_n && col < 2 * tile_n) {
+                int c = col - tile_n;
+                float x = partials[0][tile_row][c];
+                for (int slice = 1; slice < slices; ++slice) x += partials[slice][tile_row][c];
+                auto y = Cdtype::float2num(nvfp4 ? x * scale : x);
+                if (bias) {
+                  int p = (c & ~63) + (c & 32) + ((c & 6) << 2) + ((c & 24) >> 2) + (c & 1);
+                  y = Cdtype::float2num(__bfloat162float(y) + (p - 32) / 16.f);
+                }
+                expected = y.raw;
+              }
+              assert(raw[row * n + col] == expected);
             }
-            expected = y.raw;
           }
-          assert(raw[row * n + col] == expected);
-        }
-        for (int col = 0; col < inter; ++col) {
-          uint16_t expected = poison;
-          if (row % 2 == 0 && tile_row < valid && col >= tile_n/2 && col < tile_n) {
-            auto* pair = reinterpret_cast<const nv_bfloat16*>(&raw[row * n + 2 * col]);
-            float y = sm80_moe::softcapped_swiglu_scalar(
-                __bfloat162float(pair[0]), __bfloat162float(pair[1]), 3.25f, 9.75f);
-            expected = Cdtype::float2num(y).raw;
+          for (int col = 0; col < inter; ++col) {
+            uint16_t expected = poison;
+            if (row % 2 == 0 && tile_row < valid && col >= tile_n/2 && col < tile_n) {
+              auto* pair = reinterpret_cast<const nv_bfloat16*>(&raw[row * n + 2 * col]);
+              const float g = __bfloat162float(pair[0]);
+              const float u = __bfloat162float(pair[1]);
+              const float y = has_caps
+                  ? sm80_moe::softcapped_swiglu_scalar(g, u, 3.25f, 9.75f)
+                  : (g / (1.0f + std::exp(-g))) * u;
+              expected = Cdtype::float2num(y).raw;
+            }
+            assert(got[row * inter + col] == expected);
           }
-          assert(got[row * inter + col] == expected);
         }
       }
     }
@@ -526,6 +565,68 @@ int main() {
         # Quantify the read_moe_block_data reduction on c16 w2 (215 experts, n_tiles=20, grid=296).
         _, fast_reads, stock_reads = simulate_part1_part2_coverage(215, 20, 10, 296)
         self.assertLess(fast_reads, stock_reads // 4)
+
+    def test_interleaved_repack_mapping_and_scale_permutation(self):
+        # Verify the exact half-interleave mapping for Qwen W13 (size_n = 1280, groups = 160).
+        size_n = 1280
+        half = size_n >> 1
+        mapped = [
+            ((size_n >> 1) + (n >> 1)) if (n & 1) else (n >> 1)
+            for n in range(size_n)
+        ]
+        # Bijection over [0, size_n), alternating [gate_j, up_j] = [j, half + j].
+        self.assertEqual(sorted(mapped), list(range(size_n)))
+        for j in range(half):
+            self.assertEqual(mapped[2 * j], j)
+            self.assertEqual(mapped[2 * j + 1], half + j)
+
+        # Verify bit-identical equivalence between:
+        #   (A) pre-interleaving input columns [g0, u0, g1, u1, ...] then standard scale permutation
+        #   (B) marlin_nvfp4_process_scales_interleaved directly on [g0..g639 | u0..u639]
+        groups = 160
+        orig_scales = [[(n * 131 + g * 17) & 0xFF for g in range(groups)] for n in range(size_n)]
+        interleaved_scales = [orig_scales[mapped[n]] for n in range(size_n)]
+
+        def standard_scale_fetch(table, index):
+            lane4 = index & 3
+            permuted_index = (index & ~3) | ((lane4 & 1) << 1) | ((lane4 & 2) >> 1)
+            group = permuted_index // size_n
+            within = permuted_index % size_n
+            local = within % 64
+            scale_perm = (local // 8) + 8 * (local % 8)
+            source_within = (within // 64) * 64 + scale_perm
+            source_n = source_within % size_n
+            source_group_row = (group * size_n + source_within) // size_n
+            return table[source_n][source_group_row]
+
+        def interleaved_scale_fetch(table, index):
+            lane4 = index & 3
+            permuted_index = (index & ~3) | ((lane4 & 1) << 1) | ((lane4 & 2) >> 1)
+            group = permuted_index // size_n
+            within = permuted_index % size_n
+            local = within % 64
+            scale_perm = (local // 8) + 8 * (local % 8)
+            source_within = (within // 64) * 64 + scale_perm
+            source_n = source_within % size_n
+            source_group_row = (group * size_n + source_within) // size_n
+            src_n = ((size_n >> 1) + (source_n >> 1)) if (source_n & 1) else (source_n >> 1)
+            return table[src_n][source_group_row]
+
+        # Check all entries of group 0, group 1, and last group (plus stride boundaries).
+        for group_idx in (0, 1, 79, groups - 1):
+            base = group_idx * size_n
+            for offset in range(size_n):
+                idx = base + offset
+                self.assertEqual(
+                    interleaved_scale_fetch(orig_scales, idx),
+                    standard_scale_fetch(interleaved_scales, idx),
+                )
+
+        # Verify source file defines both symbols with odd size_n guards.
+        cu_src = (ROOT / "kernels" / "marlin_moe_fast" / "marlin_moe_fast.cu").read_text(encoding="utf-8")
+        self.assertIn("extern \"C\" __global__ void marlin_repack_nvfp4_interleaved(", cu_src)
+        self.assertIn("extern \"C\" __global__ void marlin_nvfp4_process_scales_interleaved(", cu_src)
+        self.assertGreaterEqual(cu_src.count("if (size_n & 1) return;"), 2)
 
 
 if __name__ == "__main__":

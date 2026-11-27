@@ -1364,6 +1364,9 @@ pub struct ExecutorOptions {
     pub qwen_moe_block_size: QwenMoeBlockSize,
     /// Wave Q1b / Q7b (`--qwen-moe-m32-n256`): prefer `N=256` tiles for `m32`/`m64` Marlin MoE launches.
     pub qwen_moe_m32_n256: bool,
+    /// Wave Q13 (`--qwen-moe-fused-swiglu`): fuse uncapped SiLU-and-mul directly into Marlin NVFP4
+    /// W13 epilogue via load-time half-interleaved W13 repack, reclaiming `marlin.gate_up` VRAM.
+    pub qwen_moe_fused_swiglu: bool,
     /// Wave Q1b (`--qwen-fast-moe-align`): use `router_cuda`'s 1024-thread fast alignment even
     /// for `81..=256` chunks (auto-used above 256 or for `m16`/`m32`).
     pub qwen_fast_moe_align: bool,
@@ -1469,6 +1472,7 @@ impl Default for ExecutorOptions {
             max_step_tokens: None,
             qwen_moe_block_size: QwenMoeBlockSize::default(),
             qwen_moe_m32_n256: false,
+            qwen_moe_fused_swiglu: false,
             qwen_fast_moe_align: false,
             qwen_fused_router_align: false,
             qwen_hc_cuda: QwenHcCudaMode::default(),
@@ -3014,6 +3018,7 @@ pub struct Layer0Executor<'ctx> {
     hc_cuda: Option<hc_cuda::HcCudaBackend<'ctx>>,
     qwen_hc_cuda_max_m: usize,
     qwen_moe_block_size: QwenMoeBlockSize,
+    qwen_moe_fused_swiglu: bool,
     qwen_fast_moe_align: bool,
     qwen_fused_router_align: bool,
     qwen_prefill_last_logits: bool,
@@ -3437,6 +3442,27 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .to_owned(),
             ));
         }
+        if options.qwen_moe_fused_swiglu {
+            if !matches!(options.moe_backend, MoeBackend::Marlin) {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-moe-fused-swiglu requires --moe-backend marlin".to_owned(),
+                ));
+            }
+            if !options.marlin_moe_fast {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-moe-fused-swiglu requires --marlin-moe-fast".to_owned(),
+                ));
+            }
+            if options
+                .marlin_moe_fast_config
+                .as_deref()
+                .is_some_and(|cfg| cfg != "auto")
+            {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-moe-fused-swiglu requires --marlin-moe-fast-config auto".to_owned(),
+                ));
+            }
+        }
         if options.qwen_fast_moe_align && !options.moe_backend.uses_marlin() {
             return Err(ExecutorError::Manifest(
                 "--qwen-fast-moe-align requires --moe-backend marlin or marlin-hybrid".to_owned(),
@@ -3569,7 +3595,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             MoeBackend::Triton => 0,
         };
         let marlin_scratch = marlin_sms
-            .map(|sms| marlin::MarlinBackend::device_bytes(sms, flat, marlin_max_block))
+            .map(|sms| {
+                marlin::MarlinBackend::device_bytes_for(
+                    sms,
+                    flat,
+                    marlin_max_block,
+                    options.qwen_moe_fused_swiglu,
+                )
+            })
             .unwrap_or(0);
         // Dense Marlin keeps a repacked copy of every GDN layer's qkvz
         // weight (and of the W8A16 draft head when its rows need no
@@ -4330,35 +4363,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--marlin-moe-fast requires --moe-backend marlin or marlin-hybrid".to_owned(),
             ));
         }
-        let marlin = if options.moe_backend.uses_marlin() {
-            if matches!(options.moe_backend, MoeBackend::Marlin) && options.moe_tuning.is_some() {
-                return Err(ExecutorError::Tuning(
-                    "--moe-tuning applies only to the Triton and marlin-hybrid MoE backends"
-                        .to_owned(),
-                ));
-            }
-            let directory = options.marlin_kernels.clone().unwrap_or_else(|| {
-                kernels_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("marlin_moe")
-            });
-            let backend = marlin::MarlinBackend::load(
-                ctx,
-                &stream,
-                &directory,
-                options.moe_align,
-                flat,
-                marlin_max_block,
-            )?;
-            let keep_original = matches!(options.moe_backend, MoeBackend::MarlinHybrid);
-            for &layer in &layers {
-                backend.preprocess_layer(&stream, &mut tensors, layer, keep_original)?;
-            }
-            Some(backend)
-        } else {
-            None
-        };
+        if matches!(options.moe_backend, MoeBackend::Marlin) && options.moe_tuning.is_some() {
+            return Err(ExecutorError::Tuning(
+                "--moe-tuning applies only to the Triton and marlin-hybrid MoE backends".to_owned(),
+            ));
+        }
         let marlin_fast = if options.marlin_moe_fast {
             let directory = options.marlin_moe_fast_kernels.clone().unwrap_or_else(|| {
                 kernels_dir
@@ -4382,11 +4391,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .to_owned(),
                 ));
             }
+            if options.qwen_moe_fused_swiglu && !backend.has_qwen_fused_swiglu() {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-moe-fused-swiglu requires interleaved repack and _swiglu GEMM kernels in marlin_moe_fast; rebuild marlin_moe_fast"
+                        .to_owned(),
+                ));
+            }
             if options.qwen_moe_m32_n256 {
                 if matches!(
                     options.qwen_moe_block_size,
                     QwenMoeBlockSize::M32 | QwenMoeBlockSize::Auto | QwenMoeBlockSize::Auto64
-                ) && !backend.has_m32_n256_kernels(false)
+                ) && !backend.has_m32_n256_kernels(options.qwen_moe_fused_swiglu)
                 {
                     return Err(ExecutorError::Manifest(
                         "--qwen-moe-m32-n256 requires m32_n256 kernels in marlin_moe_fast"
@@ -4396,7 +4411,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 if matches!(
                     options.qwen_moe_block_size,
                     QwenMoeBlockSize::M64 | QwenMoeBlockSize::Auto64
-                ) && !backend.has_m64_n256_kernels(false)
+                ) && !backend.has_m64_n256_kernels(options.qwen_moe_fused_swiglu)
                 {
                     return Err(ExecutorError::Manifest(
                         "--qwen-moe-m32-n256 with --qwen-moe-block-size 64/auto64 requires m64_n256 kernels in marlin_moe_fast"
@@ -4434,6 +4449,41 @@ impl<'ctx> Layer0Executor<'ctx> {
                     "--qwen-moe-block-size 64/auto64 requires m64 kernels in marlin_moe_fast"
                         .to_owned(),
                 ));
+            }
+            Some(backend)
+        } else {
+            None
+        };
+        let marlin = if options.moe_backend.uses_marlin() {
+            let directory = options.marlin_kernels.clone().unwrap_or_else(|| {
+                kernels_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("marlin_moe")
+            });
+            let backend = marlin::MarlinBackend::load(
+                ctx,
+                &stream,
+                &directory,
+                options.moe_align,
+                flat,
+                marlin_max_block,
+                options.qwen_moe_fused_swiglu,
+            )?;
+            let keep_original = matches!(options.moe_backend, MoeBackend::MarlinHybrid);
+            let interleaved_w13 = if options.qwen_moe_fused_swiglu {
+                marlin_fast.as_ref()
+            } else {
+                None
+            };
+            for &layer in &layers {
+                backend.preprocess_layer(
+                    &stream,
+                    &mut tensors,
+                    layer,
+                    keep_original,
+                    interleaved_w13,
+                )?;
             }
             Some(backend)
         } else {
@@ -4970,6 +5020,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 hc_cuda,
                 qwen_hc_cuda_max_m: options.qwen_hc_cuda_max_m,
                 qwen_moe_block_size: options.qwen_moe_block_size,
+                qwen_moe_fused_swiglu: options.qwen_moe_fused_swiglu,
                 qwen_fast_moe_align: options.qwen_fast_moe_align,
                 qwen_fused_router_align: options.qwen_fused_router_align,
                 qwen_prefill_last_logits: options.qwen_prefill_last_logits,
@@ -10551,31 +10602,53 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )?;
             }
         }
-        self.launch_marlin_gemm(
-            marlin,
-            input,
-            self.tensor(&name("w13_weight"))?,
-            marlin.gate_up_buffer(),
-            self.tensor(&name("w13_weight_scale"))?,
-            self.tensor(&name("w13_weight_scale_2"))?,
-            &self.scratch.router_weights,
-            10,
-            0,
-            batch,
-            1280,
-            2560,
-            block_size,
-        )?;
-        self.launch(
-            "silu_and_mul",
-            batch * 10,
-            batch * 10,
-            1,
-            &[
-                marlin.gate_up_buffer().as_arg(),
-                self.scratch.expert_act.as_arg(),
-            ],
-        )?;
+        if self.qwen_moe_fused_swiglu {
+            self.launch_marlin_gemm(
+                marlin,
+                input,
+                self.tensor(&name("w13_weight"))?,
+                &self.scratch.expert_act,
+                self.tensor(&name("w13_weight_scale"))?,
+                self.tensor(&name("w13_weight_scale_2"))?,
+                &self.scratch.router_weights,
+                10,
+                0,
+                batch,
+                1280,
+                2560,
+                block_size,
+                true,
+            )?;
+        } else {
+            let gate_up = marlin.gate_up_buffer().ok_or_else(|| {
+                ExecutorError::Manifest(
+                    "Marlin gate_up buffer missing when --qwen-moe-fused-swiglu is off".to_owned(),
+                )
+            })?;
+            self.launch_marlin_gemm(
+                marlin,
+                input,
+                self.tensor(&name("w13_weight"))?,
+                gate_up,
+                self.tensor(&name("w13_weight_scale"))?,
+                self.tensor(&name("w13_weight_scale_2"))?,
+                &self.scratch.router_weights,
+                10,
+                0,
+                batch,
+                1280,
+                2560,
+                block_size,
+                false,
+            )?;
+            self.launch(
+                "silu_and_mul",
+                batch * 10,
+                batch * 10,
+                1,
+                &[gate_up.as_arg(), self.scratch.expert_act.as_arg()],
+            )?;
+        }
         self.launch_marlin_gemm(
             marlin,
             &self.scratch.expert_act,
@@ -10590,6 +10663,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             2560,
             640,
             block_size,
+            false,
         )
     }
 
@@ -10609,22 +10683,34 @@ impl<'ctx> Layer0Executor<'ctx> {
         prob_n: u32,
         prob_k: u32,
         moe_block_size: u32,
+        fuse_swiglu: bool,
     ) -> Result<(), ExecutorError> {
         let selected = if let Some(fast) = &self.marlin_fast {
             if moe_block_size > 8 {
-                fast.select_for_experts(
+                fast.select_for_experts_with_swiglu(
                     prob_m,
                     prob_n,
                     prob_k,
                     top_k,
                     marlin::EXPERTS as u32,
                     moe_block_size,
+                    fuse_swiglu,
                 )?
             } else {
-                fast.select(prob_m, prob_n, prob_k, top_k)?
+                fast.select_with_swiglu(prob_m, prob_n, prob_k, top_k, fuse_swiglu)?
             }
         } else {
+            if fuse_swiglu {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-moe-fused-swiglu requires --marlin-moe-fast".to_owned(),
+                ));
+            }
             marlin.select(prob_m, prob_n, prob_k, top_k)?
+        };
+        let a_scales_arg: KernelArg<'ctx, '_> = if fuse_swiglu {
+            0u64.into()
+        } else {
+            global_scale.as_arg()
         };
         let arguments = [
             input.as_arg(),
@@ -10632,7 +10718,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             output.as_arg(),
             marlin.c_tmp_buffer().as_arg(),
             weight.as_arg(),
-            global_scale.as_arg(),
+            a_scales_arg,
             scales.as_arg(),
             global_scale.as_arg(),
             weight.as_arg(),

@@ -402,6 +402,7 @@ pub const ENGINE_USAGE: &str = "\
  --router-cuda-kernels DIR    build_kernels.py --set router_cuda output (defaults to sibling router_cuda when present)\n\
  --qwen-moe-block-size 8|16|32|64|auto|auto64  opt-in Marlin NVFP4 MoE tile block size for Qwen prefill (requires --marlin-moe-fast; default 8)\n\
  --qwen-moe-m32-n256          prefer N256 for Qwen M32/M64 Marlin NVFP4 MoE tiles (requires --qwen-moe-block-size 32|64|auto|auto64; default off)\n\
+ --qwen-moe-fused-swiglu      fuse uncapped SiLU-and-mul into Qwen Marlin NVFP4 W13 epilogue via load-time interleaved repack (requires --moe-backend marlin and --marlin-moe-fast with auto tile selection; default off)\n\
  --qwen-fast-moe-align        use 1024-thread E=512 K=10 fast MoE align kernels from router_cuda (opt-in; default off)\n\
  --qwen-fused-router-align    fuse decode router_top10_cuda + marlin_moe_align8 into one router_cuda kernel at M<=16 (requires --moe-zero-copy-overlap and --moe-backend marlin; default off)\n\
  --qwen-hc-cuda off|bf16|w8a16  opt-in SM80 CUDA Hyper-Connections kernels (requires --hc-kernels fused-exact; default off)\n\
@@ -475,6 +476,7 @@ impl EngineConfig {
             "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
             "--cublaslt-autotune-startup" => self.options.cublaslt_autotune_startup = true,
             "--qwen-moe-m32-n256" => self.options.qwen_moe_m32_n256 = true,
+            "--qwen-moe-fused-swiglu" => self.options.qwen_moe_fused_swiglu = true,
             "--qwen-fast-moe-align" => self.options.qwen_fast_moe_align = true,
             "--qwen-fused-router-align" => self.options.qwen_fused_router_align = true,
             "--qwen-prefill-last-logits" => self.options.qwen_prefill_last_logits = true,
@@ -1291,6 +1293,30 @@ impl EngineConfig {
                 "--qwen-moe-m32-n256 requires --qwen-moe-block-size 32, 64, auto or auto64"
                     .to_owned(),
             );
+        }
+        if self.options.qwen_moe_fused_swiglu {
+            if inkling2 {
+                return Err(
+                    "--qwen-moe-fused-swiglu is for Qwen packages (use --inkling-moe-fused-swiglu for Inkling-2)"
+                        .to_owned(),
+                );
+            }
+            if !matches!(self.options.moe_backend, MoeBackend::Marlin) {
+                return Err("--qwen-moe-fused-swiglu requires --moe-backend marlin".to_owned());
+            }
+            if !self.options.marlin_moe_fast {
+                return Err("--qwen-moe-fused-swiglu requires --marlin-moe-fast".to_owned());
+            }
+            if self
+                .options
+                .marlin_moe_fast_config
+                .as_deref()
+                .is_some_and(|cfg| cfg != "auto")
+            {
+                return Err(
+                    "--qwen-moe-fused-swiglu requires --marlin-moe-fast-config auto".to_owned(),
+                );
+            }
         }
         if self.options.qwen_fast_moe_align && !self.options.moe_backend.uses_marlin() {
             return Err(
@@ -8174,11 +8200,86 @@ mod tests {
             q10a.options.gdn_chunk_cuda_kernels,
             Some(PathBuf::from("/tmp/gdn_chunk_cuda"))
         );
-        // Verify MTP drafter options propagate qwen_hc_cuda* and max_step_tokens=2048.
+        // Verify MTP drafter options propagate qwen_hc_cuda*, qwen_moe_fused_swiglu, and max_step_tokens=2048.
         let drafter_opts = mtp_drafter_options(&q10a, None, None);
         assert!(drafter_opts.mtp_head);
         assert_eq!(drafter_opts.max_step_tokens, Some(2048));
         assert_eq!(drafter_opts.qwen_hc_cuda, QwenHcCudaMode::Bf16);
+        assert!(!drafter_opts.qwen_moe_fused_swiglu);
+
+        // Wave Q13: --qwen-moe-fused-swiglu defaults off, requires marlin + marlin-moe-fast + auto,
+        // rejects Inkling-2 packages, and propagates to MTP drafter options.
+        let q13 = parse(&[
+            "--moe-backend",
+            "marlin",
+            "--marlin-moe-fast",
+            "--qwen-moe-fused-swiglu",
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "/tmp/mtp.ref.qep",
+        ])
+        .unwrap();
+        assert!(q13.options.qwen_moe_fused_swiglu);
+        assert!(mtp_drafter_options(&q13, None, None).qwen_moe_fused_swiglu);
+        assert!(
+            parse(&["--qwen-moe-fused-swiglu"])
+                .err()
+                .unwrap()
+                .contains("--moe-backend marlin")
+        );
+        assert!(
+            parse(&[
+                "--moe-backend",
+                "marlin-hybrid",
+                "--marlin-moe-fast",
+                "--qwen-moe-fused-swiglu",
+            ])
+            .err()
+            .unwrap()
+            .contains("--moe-backend marlin")
+        );
+        assert!(
+            parse(&["--moe-backend", "marlin", "--qwen-moe-fused-swiglu"])
+                .err()
+                .unwrap()
+                .contains("--marlin-moe-fast")
+        );
+        assert!(
+            parse(&[
+                "--moe-backend",
+                "marlin",
+                "--marlin-moe-fast",
+                "--marlin-moe-fast-config",
+                "marlin_nvfp4_fast_m8_k64_n128_t128_s3",
+                "--qwen-moe-fused-swiglu",
+            ])
+            .err()
+            .unwrap()
+            .contains("--marlin-moe-fast-config auto")
+        );
+        let mut inkling_cfg = EngineConfig::default();
+        for flag in [
+            "--package",
+            "inkling2.qep",
+            "--marlin-moe-fast",
+            "--qwen-moe-fused-swiglu",
+        ] {
+            let mut empty = std::iter::empty::<String>();
+            if flag == "--package" {
+                let mut val = std::iter::once("inkling2.qep".to_owned());
+                inkling_cfg.apply(flag, &mut val).unwrap();
+            } else if flag != "inkling2.qep" {
+                inkling_cfg.apply(flag, &mut empty).unwrap();
+            }
+        }
+        assert!(
+            inkling_cfg
+                .finish()
+                .err()
+                .unwrap()
+                .contains("--inkling-moe-fused-swiglu")
+        );
         assert_eq!(
             drafter_opts.qwen_hc_cuda_kernels,
             Some(PathBuf::from("/tmp/hc_cuda"))

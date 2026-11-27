@@ -103,6 +103,35 @@ SWIGLU_GEMM_CONFIGS = [
     if (tk, threads, stages) == (64, 128, 3)
 ] + [(name + "_swiglu", *config) for name, *config in M64_GEMM_CONFIGS]
 
+# Wave Q13: load-time half-interleaved W13 repack kernels for --qwen-moe-fused-swiglu.
+INTERLEAVED_REPACK_CONFIGS = [
+    (
+        "marlin_repack_nvfp4_interleaved",
+        [
+            ("input", "*u8"),
+            ("output", "*u8"),
+            ("size_k", "i32"),
+            ("size_n", "i32"),
+            ("input_expert_stride", "i32"),
+            ("output_expert_stride", "i32"),
+        ],
+        8,
+        4096,
+    ),
+    (
+        "marlin_nvfp4_process_scales_interleaved",
+        [
+            ("input", "*u8"),
+            ("output", "*u8"),
+            ("max_scaled", "*u32"),
+            ("groups", "i32"),
+            ("size_n", "i32"),
+        ],
+        4,
+        0,
+    ),
+]
+
 
 def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
     return [{"name": name, "type": kind} for name, kind in values]
@@ -140,10 +169,27 @@ def manifest_for_digest(
                 **({"ptxas": stats[name]} if name in stats else {}),
             }
         )
+    for name, arg_list, warps, shared in INTERLEAVED_REPACK_CONFIGS:
+        kernels.append(
+            {
+                "name": name,
+                "entry_symbol": name,
+                "arguments": arguments(arg_list),
+                "hidden_arguments": [],
+                "constexprs": {},
+                "num_warps": warps,
+                "num_stages": 4,
+                "shared_memory_bytes": shared,
+                "grid": "(1, 1, 1)",
+                "cubin": CUBIN_NAME,
+                "sha256": digest,
+                **({"ptxas": stats[name]} if name in stats else {}),
+            }
+        )
     return {
         "format": "sm80-cuda-kernels/v1",
         "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
-        "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472-unit-ik13",
+        "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472-unit-q13",
         "kernels": kernels,
     }
 

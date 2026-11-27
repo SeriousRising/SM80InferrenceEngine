@@ -1944,6 +1944,35 @@ mod tests {
         assert!(enabled.inkling_moe_fused_swiglu);
         assert!(enabled.inkling_moe_fused_router);
         assert!(enabled.inkling_swa_splitk);
+        assert!(
+            parse(&[
+                "--package",
+                "inkling2_target.qep",
+                "--marlin-moe-fast",
+                "--qwen-moe-fused-swiglu",
+            ])
+            .err()
+            .unwrap()
+            .contains("--inkling-moe-fused-swiglu")
+        );
+        let qwen_fused = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--qsa-kernels",
+            "qsa",
+            "--checkpoint-dir",
+            "ckpt",
+            "--moe-backend",
+            "marlin",
+            "--marlin-moe-fast",
+            "--qwen-moe-fused-swiglu",
+        ])
+        .unwrap()
+        .unwrap()
+        .engine;
+        assert!(qwen_fused.options.qwen_moe_fused_swiglu);
         for (args, expected) in [
             (&[flags[0]][..], "requires --marlin-moe-fast"),
             (

@@ -13004,7 +13004,13 @@ fn marlin_backend_repacks_then_launches_all_decode_shapes() {
         }
         assert_eq!(
             gemms[0].arguments[2],
-            executor.marlin.as_ref().unwrap().gate_up_buffer().address()
+            executor
+                .marlin
+                .as_ref()
+                .unwrap()
+                .gate_up_buffer()
+                .unwrap()
+                .address()
         );
         assert_eq!(
             &gemms[0].arguments[13..18],
@@ -17761,7 +17767,7 @@ fn marlin_moe_fast_validation_sibling_discovery_zero_extra_vram_and_config_overr
     }
     assert_eq!(
         fast_gemms[0].arguments[2],
-        marlin.gate_up_buffer().address()
+        marlin.gate_up_buffer().unwrap().address()
     );
     assert_eq!(&fast_gemms[0].arguments[13..18], &[10, 0, 5, 1280, 2560]);
     assert_eq!(&fast_gemms[1].arguments[13..18], &[1, 1, 50, 2560, 640]);
@@ -20894,7 +20900,7 @@ fn qwen_wave_q7b_m64_and_auto64_block_size_and_2048_chunk_sizing() {
             marlin_n128,
             &exec_n128.scratch.mlp_input,
             exec_n128.tensor("layers.0.mlp.experts.w13_weight").unwrap(),
-            marlin_n128.gate_up_buffer(),
+            marlin_n128.gate_up_buffer().unwrap(),
             exec_n128
                 .tensor("layers.0.mlp.experts.w13_weight_scale")
                 .unwrap(),
@@ -20908,6 +20914,7 @@ fn qwen_wave_q7b_m64_and_auto64_block_size_and_2048_chunk_sizing() {
             1280,
             2560,
             64,
+            false,
         )
         .unwrap();
     let launches_n128 = mock::launches();
@@ -20916,6 +20923,232 @@ fn qwen_wave_q7b_m64_and_auto64_block_size_and_2048_chunk_sizing() {
         launches_n128[0].name,
         "marlin_nvfp4_fast_m64_k64_n128_t128_s3"
     );
+}
+
+#[test]
+fn qwen_moe_fused_swiglu_repacks_interleaved_reclaims_vram_and_skips_silu() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let marlin_dir = marlin_kernels();
+    let legacy_fast_dir = Directory::new();
+    super::marlin_fast::write_mock_m64_pack(&legacy_fast_dir.0);
+    let fast_q13_dir = Directory::new();
+    super::marlin_fast::write_mock_qwen_swiglu_pack(&fast_q13_dir.0);
+    let router_v11_dir = router_cuda_v11_kernels();
+    for (name, regs) in super::marlin_fast::M64_KERNEL_NAMES
+        .into_iter()
+        .zip([174, 176, 168, 168])
+    {
+        mock::set_function_registers(name, regs);
+    }
+
+    // Reject invalid flag combinations cleanly.
+    for (bad_opts, expected) in [
+        (
+            ExecutorOptions {
+                moe_backend: MoeBackend::Triton,
+                qwen_moe_fused_swiglu: true,
+                ..ExecutorOptions::default()
+            },
+            "--moe-backend marlin",
+        ),
+        (
+            ExecutorOptions {
+                moe_backend: MoeBackend::MarlinHybrid,
+                marlin_kernels: Some(marlin_dir.0.clone()),
+                marlin_moe_fast: true,
+                marlin_moe_fast_kernels: Some(fast_q13_dir.0.clone()),
+                qwen_moe_fused_swiglu: true,
+                ..ExecutorOptions::default()
+            },
+            "--moe-backend marlin",
+        ),
+        (
+            ExecutorOptions {
+                moe_backend: MoeBackend::Marlin,
+                marlin_kernels: Some(marlin_dir.0.clone()),
+                marlin_moe_fast: false,
+                qwen_moe_fused_swiglu: true,
+                ..ExecutorOptions::default()
+            },
+            "--marlin-moe-fast",
+        ),
+        (
+            ExecutorOptions {
+                moe_backend: MoeBackend::Marlin,
+                marlin_kernels: Some(marlin_dir.0.clone()),
+                marlin_moe_fast: true,
+                marlin_moe_fast_kernels: Some(fast_q13_dir.0.clone()),
+                marlin_moe_fast_config: Some("marlin_nvfp4_fast_m8_k64_n128_t128_s3".to_owned()),
+                qwen_moe_fused_swiglu: true,
+                ..ExecutorOptions::default()
+            },
+            "--marlin-moe-fast-config auto",
+        ),
+        (
+            ExecutorOptions {
+                moe_backend: MoeBackend::Marlin,
+                marlin_kernels: Some(marlin_dir.0.clone()),
+                marlin_moe_fast: true,
+                marlin_moe_fast_kernels: Some(legacy_fast_dir.0.clone()),
+                qwen_moe_fused_swiglu: true,
+                ..ExecutorOptions::default()
+            },
+            "interleaved repack",
+        ),
+    ] {
+        let err = load_with(&ctx, &package, &directory, &bad_opts)
+            .err()
+            .expect("invalid qwen_moe_fused_swiglu config must fail");
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(expected)),
+            "expected {expected:?}, got {err}"
+        );
+    }
+
+    // Load baseline (OFF) at max_step_tokens=2048 to verify exact 50 MiB VRAM delta.
+    let base_exec = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            marlin_moe_fast: true,
+            marlin_moe_fast_kernels: Some(fast_q13_dir.0.clone()),
+            router_cuda_kernels: Some(router_v11_dir.0.clone()),
+            max_step_tokens: Some(2048),
+            qwen_moe_block_size: QwenMoeBlockSize::Auto64,
+            qwen_moe_m32_n256: true,
+            qwen_fast_moe_align: true,
+            qwen_slim_scratch: true,
+            qwen_moe_fused_swiglu: false,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        base_exec
+            .marlin
+            .as_ref()
+            .unwrap()
+            .gate_up_buffer()
+            .is_some()
+    );
+
+    // Load fused (ON): W13 repacks interleaved, W2 stays standard, gate_up_buffer is None (-50 MiB).
+    mock::clear_launches();
+    let fused_exec = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            marlin_moe_fast: true,
+            marlin_moe_fast_kernels: Some(fast_q13_dir.0.clone()),
+            router_cuda_kernels: Some(router_v11_dir.0.clone()),
+            max_step_tokens: Some(2048),
+            qwen_moe_block_size: QwenMoeBlockSize::Auto64,
+            qwen_moe_m32_n256: true,
+            qwen_fast_moe_align: true,
+            qwen_slim_scratch: true,
+            qwen_moe_fused_swiglu: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let load_launches = mock::launches();
+    let load_names: Vec<&str> = load_launches.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(
+        load_names,
+        [
+            "marlin_zero_i32",
+            "marlin_zero_i32",
+            "marlin_repack_nvfp4_interleaved",
+            "marlin_zero_i32",
+            "marlin_nvfp4_scale_reduce",
+            "marlin_nvfp4_process_scales_interleaved",
+            "marlin_nvfp4_process_global_scales",
+            "marlin_repack_nvfp4",
+            "marlin_zero_i32",
+            "marlin_nvfp4_scale_reduce",
+            "marlin_nvfp4_process_scales",
+            "marlin_nvfp4_process_global_scales",
+        ]
+    );
+    let marlin = fused_exec.marlin.as_ref().unwrap();
+    assert!(marlin.gate_up_buffer().is_none());
+    assert_eq!(
+        base_exec.footprint.step_scratch - fused_exec.footprint.step_scratch,
+        50 * 1024 * 1024
+    );
+
+    // Step dispatch across M=1 (m8), M=256 (m16), M=512 (m32), M=2048 (m64):
+    // W13 uses _swiglu writing directly into expert_act with a_scales == 0 and use_fp32_reduce == 1,
+    // silu_and_mul_kernel is completely skipped, and W2 runs non-swiglu reading expert_act.
+    for (batch, expected_w13, expected_w2) in [
+        (
+            1u32,
+            "marlin_nvfp4_fast_m8_k64_n256_t128_s3_swiglu",
+            "marlin_nvfp4_fast_m8_k64_n256_t128_s3",
+        ),
+        (
+            256u32,
+            "marlin_nvfp4_fast_m16_k64_n128_t128_s3_swiglu",
+            "marlin_nvfp4_fast_m16_k64_n128_t128_s3",
+        ),
+        (
+            512u32,
+            "marlin_nvfp4_fast_m32_k64_n256_t128_s3_swiglu",
+            "marlin_nvfp4_fast_m32_k64_n256_t128_s3",
+        ),
+        (
+            2048u32,
+            "marlin_nvfp4_fast_m64_k64_n256_t256_s3_swiglu",
+            "marlin_nvfp4_fast_m64_k64_n256_t256_s3",
+        ),
+    ] {
+        mock::clear_launches();
+        fused_exec
+            .launch_marlin_experts(marlin, 0, batch, &fused_exec.scratch.mlp_input, false)
+            .unwrap();
+        let launches = mock::launches();
+        assert!(
+            launches.iter().all(|l| l.name != "silu_and_mul_kernel"),
+            "batch={batch} must skip standalone silu_and_mul_kernel"
+        );
+        let gemms: Vec<_> = launches
+            .iter()
+            .filter(|l| l.name.starts_with("marlin_nvfp4_fast_"))
+            .collect();
+        assert_eq!(gemms.len(), 2, "batch={batch} must launch W13 + W2");
+        assert_eq!(gemms[0].name, expected_w13);
+        assert_eq!(
+            gemms[0].arguments[2],
+            fused_exec.scratch.expert_act.address()
+        );
+        assert_eq!(
+            gemms[0].arguments[5], 0,
+            "a_scales must be nullptr for uncapped SwiGLU"
+        );
+        assert_eq!(
+            &gemms[0].arguments[13..18],
+            &[10, 0, batch as u64, 1280, 2560]
+        );
+        assert_eq!(gemms[0].arguments[21], 1, "use_fp32_reduce must be 1");
+
+        assert_eq!(gemms[1].name, expected_w2);
+        assert_eq!(
+            gemms[1].arguments[0],
+            fused_exec.scratch.expert_act.address()
+        );
+        assert_eq!(
+            &gemms[1].arguments[13..18],
+            &[1, 1, batch as u64 * 10, 2560, 640]
+        );
+    }
 }
 
 #[test]

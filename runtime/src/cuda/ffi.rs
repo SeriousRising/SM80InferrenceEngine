@@ -2152,12 +2152,12 @@ pub(crate) mod mock {
                     "marlin_dense_pack_u8" => (5, &[2, 3, 4]),
                     "marlin_dense_repack_u8" | "marlin_dense_permute_scales" => (4, &[2, 3]),
                     "marlin_dense_quantize_bf16_rows" => (5, &[3, 4]),
-                    "marlin_repack_nvfp4" => (6, &[2, 3, 4, 5]),
+                    "marlin_repack_nvfp4" | "marlin_repack_nvfp4_interleaved" => (6, &[2, 3, 4, 5]),
                     "marlin_zero_i32" => (2, &[1]),
                     "marlin_nvfp4_scale_reduce" => (3, &[2]),
-                    "marlin_nvfp4_process_scales" | "marlin_nvfp4_process_global_scales" => {
-                        (5, &[3, 4])
-                    }
+                    "marlin_nvfp4_process_scales"
+                    | "marlin_nvfp4_process_scales_interleaved"
+                    | "marlin_nvfp4_process_global_scales" => (5, &[3, 4]),
                     "marlin_moe_align8"
                     | "marlin_moe_align8_warp"
                     | "marlin_moe_align8_chunk256"

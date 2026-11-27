@@ -353,12 +353,13 @@ __device__ inline void MARLIN_MOE_DEVICE(
   }
 
   constexpr bool is_a_8bit = a_type.size_bits() == 8;
-  const float gate_cap = fuse_swiglu ? a_scales_ptr[0] : 0.0f;
-  const float up_cap = fuse_swiglu ? a_scales_ptr[1] : 0.0f;
+  const bool has_caps = fuse_swiglu && (a_scales_ptr != nullptr);
+  const float gate_cap = has_caps ? a_scales_ptr[0] : 0.0f;
+  const float up_cap = has_caps ? a_scales_ptr[1] : 0.0f;
   if constexpr (fuse_swiglu) {
     static_assert(!is_a_8bit && thread_n_blocks % 2 == 0 && c_type == vllm::kBFloat16);
     if ((prob_n & 15) || mul_topk_weights || use_atomic_add ||
-        !(gate_cap > 0.0f) || !(up_cap > 0.0f)) __trap();
+        (has_caps && (!(gate_cap > 0.0f) || !(up_cap > 0.0f)))) __trap();
   }
   if constexpr (!is_a_8bit) {
     static_assert(std::is_same<scalar_t, c_scalar_t>::value);
@@ -1753,9 +1754,11 @@ __device__ inline void MARLIN_MOE_DEVICE(
             for (int j = 0; j < 4; ++j) {
               const float2 gu = __bfloat1622float2(
                   reinterpret_cast<const nv_bfloat162*>(&inputs)[j]);
+              const float act = has_caps
+                  ? sm80_moe::softcapped_swiglu_scalar(gu.x, gu.y, gate_cap, up_cap)
+                  : (gu.x / (1.0f + expf(-gu.x))) * gu.y;
               reinterpret_cast<nv_bfloat16*>(&result)[4 * i + j] =
-                  __float2bfloat16_rn(sm80_moe::softcapped_swiglu_scalar(
-                      gu.x, gu.y, gate_cap, up_cap));
+                  __float2bfloat16_rn(act);
             }
           }
           const int64_t sorted_row = sh_block_sorted_ids[row];
