@@ -17895,6 +17895,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         splitk_partials_elems: MOE_SPLITS * 256 * 10 * HIDDEN_SIZE,
         prefill_last_logits_compact: false,
         int8_padded_rows: 0,
+        peer_staging: false,
     }) - Scratch::device_bytes(ScratchConfig {
         layers: 1,
         final_head: false,
@@ -17908,6 +17909,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         splitk_partials_elems: MOE_SPLITS * 80 * 10 * HIDDEN_SIZE,
         prefill_last_logits_compact: false,
         int8_padded_rows: 0,
+        peer_staging: false,
     })) + (marlin::MarlinBackend::device_bytes(74, 256, 8)
         - marlin::MarlinBackend::device_bytes(74, 80, 8));
     assert_eq!(
@@ -22401,6 +22403,7 @@ fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging()
         splitk_partials_elems: 1,
         prefill_last_logits_compact: true,
         int8_padded_rows: 0,
+        peer_staging: false,
     });
     let gdn_scratch_without = Scratch::device_bytes(ScratchConfig {
         layers: 1,
@@ -22415,6 +22418,7 @@ fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging()
         splitk_partials_elems: 1,
         prefill_last_logits_compact: true,
         int8_padded_rows: 0,
+        peer_staging: false,
     });
     assert_eq!(
         gdn_scratch_with - gdn_scratch_without,
@@ -22795,6 +22799,559 @@ fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging()
         !no_head_exec.skip_prefill_lm_head.get(),
         "early error exit must reset skip_prefill_lm_head to false"
     );
+}
+
+#[test]
+fn wave_q14_pp_peer_double_buffer_vram_and_overlapped_prefill() {
+    mock::reset();
+    let directory = kernels();
+    let qsa_dir = qsa_kernels();
+    let r0_pkg = hybrid_package_through(23, true);
+    let r1_pkg = rank1_package();
+    let embed_dir = embedding_directory();
+
+    // 1) VRAM accounting: 0 B delta when OFF; exact +max_flat_rows * HC_WIDTH * 2 on Rank 0
+    //    (pipeline_payload only) and 0 B on Rank 1 when ON.
+    for max_step_tokens in [None, Some(256)] {
+        let flat = max_step_tokens.unwrap_or(MAX_STEP_TOKENS);
+        let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+        let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+        let r0_off = load_range(
+            &ctx0,
+            &r0_pkg,
+            &directory,
+            &ExecutorOptions {
+                pipeline_payload: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                max_step_tokens,
+                pp_peer_double_buffer: false,
+                ..ple_options(&r0_pkg, &embed_dir)
+            },
+        )
+        .unwrap();
+        let r0_on = load_range(
+            &ctx0,
+            &r0_pkg,
+            &directory,
+            &ExecutorOptions {
+                pipeline_payload: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                max_step_tokens,
+                pp_peer_double_buffer: true,
+                ..ple_options(&r0_pkg, &embed_dir)
+            },
+        )
+        .unwrap();
+        assert!(!r0_off.has_peer_staging());
+        assert!(r0_on.has_peer_staging());
+        assert!(r0_off.peer_staging_handle(0, 1).is_err());
+        assert!(r0_off.copy_streams_a_to_peer_staging(&[]).is_err());
+        let expected_delta = flat * HC_WIDTH * 2;
+        assert_eq!(
+            r0_on.footprint().total() - r0_off.footprint().total(),
+            expected_delta,
+            "flat={flat}: rank 0 peer_staging delta must be exact"
+        );
+        assert_eq!(
+            r0_on.footprint().step_scratch - r0_off.footprint().step_scratch,
+            expected_delta
+        );
+
+        let r1_off = load_range(
+            &ctx1,
+            &r1_pkg,
+            &directory,
+            &ExecutorOptions {
+                final_head: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                max_step_tokens,
+                pp_peer_double_buffer: false,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        let r1_on = load_range(
+            &ctx1,
+            &r1_pkg,
+            &directory,
+            &ExecutorOptions {
+                final_head: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                max_step_tokens,
+                pp_peer_double_buffer: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!r1_off.has_peer_staging());
+        assert!(!r1_on.has_peer_staging());
+        assert_eq!(
+            r1_on.footprint().total(),
+            r1_off.footprint().total(),
+            "flat={flat}: rank 1 must allocate 0 B for pp_peer_double_buffer"
+        );
+    }
+
+    // 2) BatchedGenerator::prefill_overlapped with pp_peer_double_buffer == true:
+    //    - single-request and flattened multi-request (2 unequal requests)
+    //    - wait_event_raw occurs AFTER rank 0 launches and BEFORE D2D staging copy
+    //    - peer copy reads from peer_staging (not streams_a)
+    //    - bit-exact identical outputs vs serial, and early staging error surfaces cleanly.
+    for (fast, flattened, multi_req) in [
+        (true, false, false),
+        (true, true, false),
+        (false, true, false),
+        (true, true, true),
+        (false, true, true),
+    ] {
+        let make_gen = |overlap: bool, double_buffer: bool| {
+            let ctx0: &'static Context =
+                Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+            let ctx1: &'static Context =
+                Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+            let r0 = load_range(
+                ctx0,
+                &r0_pkg,
+                &directory,
+                &ExecutorOptions {
+                    pipeline_payload: true,
+                    qsa_kernels: Some(qsa_dir.0.clone()),
+                    fast_pipeline_stage: fast,
+                    pp_peer_double_buffer: double_buffer,
+                    ..ple_options(&r0_pkg, &embed_dir)
+                },
+            )
+            .unwrap();
+            let r1 = load_range(
+                ctx1,
+                &r1_pkg,
+                &directory,
+                &ExecutorOptions {
+                    final_head: true,
+                    qsa_kernels: Some(qsa_dir.0.clone()),
+                    fast_pipeline_stage: fast,
+                    pp_peer_double_buffer: false,
+                    ..ExecutorOptions::default()
+                },
+            )
+            .unwrap();
+            let r0_stream = r0.stream.raw_handle();
+            let r1_stream = r1.stream.raw_handle();
+            let staging_addr = r0.peer_staging_raw_address();
+            let streams_a_addr = r0.streams_a_raw_address();
+            let mut generator = generate::BatchedGenerator::new(r0, r1).unwrap();
+            let probe = generator.peer_access().unwrap();
+            generator
+                .configure_payload(generate::PpPeerRequest::On, Some(probe))
+                .unwrap();
+            generator.set_overlap_prefill(overlap).unwrap();
+            (
+                generator,
+                r0_stream,
+                r1_stream,
+                staging_addr,
+                streams_a_addr,
+            )
+        };
+
+        let (mut serial, _, _, _, _) = make_gen(false, false);
+        let (mut overlapped, rank0_stream, rank1_stream, staging_addr, streams_a_addr) =
+            make_gen(true, true);
+        let staging_addr = staging_addr.expect("rank 0 peer_staging allocated");
+        assert_ne!(staging_addr, streams_a_addr);
+
+        let s_a = serial.admit().unwrap();
+        let o_a = overlapped.admit().unwrap();
+        let (s_b, o_b) = if multi_req {
+            (
+                Some(serial.admit().unwrap()),
+                Some(overlapped.admit().unwrap()),
+            )
+        } else {
+            (None, None)
+        };
+        let chunk1_a = [1i64, 2, 3, 4];
+        let chunk2_a = [2i64, 3, 4, 5];
+        let chunk1_b = [3i64, 4, 5];
+        let chunk2_b = [4i64, 5, 6];
+
+        let serial_2 = if multi_req {
+            let s_b = s_b.unwrap();
+            let _ = serial
+                .prefill_chunks(&[(s_a, &chunk1_a), (s_b, &chunk1_b)])
+                .unwrap();
+            serial
+                .prefill_chunks(&[(s_a, &chunk2_a), (s_b, &chunk2_b)])
+                .unwrap()
+        } else if flattened {
+            let _ = serial.prefill_chunks(&[(s_a, &chunk1_a)]).unwrap();
+            serial.prefill_chunks(&[(s_a, &chunk2_a)]).unwrap()
+        } else {
+            let _ = serial.prefill_chunk(s_a, &chunk1_a).unwrap();
+            vec![serial.prefill_chunk(s_a, &chunk2_a).unwrap()]
+        };
+
+        let mut inputs1 = vec![generate::PrefillStepInput {
+            request: o_a,
+            token_ids: &chunk1_a,
+            absorb: None,
+            skip_lm_head: true,
+        }];
+        let mut inputs2 = vec![generate::PrefillStepInput {
+            request: o_a,
+            token_ids: &chunk2_a,
+            absorb: None,
+            skip_lm_head: false,
+        }];
+        if let Some(o_b) = o_b {
+            inputs1.push(generate::PrefillStepInput {
+                request: o_b,
+                token_ids: &chunk1_b,
+                absorb: None,
+                skip_lm_head: true,
+            });
+            inputs2.push(generate::PrefillStepInput {
+                request: o_b,
+                token_ids: &chunk2_b,
+                absorb: None,
+                skip_lm_head: false,
+            });
+        }
+
+        // Chunk 0: copies streams_a -> peer_staging contiguously from offset 0.
+        mock::clear_device_copies();
+        overlapped
+            .prefill_overlapped(None, &inputs1, flattened, 0)
+            .unwrap();
+        let staging_copies_0: Vec<_> = mock::device_copies()
+            .into_iter()
+            .filter(|c| {
+                c.destination >= staging_addr
+                    && c.destination < staging_addr + (MAX_STEP_TOKENS * HC_WIDTH * 2) as u64
+            })
+            .collect();
+        if multi_req {
+            assert_eq!(staging_copies_0.len(), 2);
+            assert_eq!(staging_copies_0[0].destination, staging_addr);
+            assert_eq!(staging_copies_0[0].bytes, chunk1_a.len() * HC_WIDTH * 2);
+            assert_eq!(
+                staging_copies_0[1].destination,
+                staging_addr + (chunk1_a.len() * HC_WIDTH * 2) as u64
+            );
+            assert_eq!(staging_copies_0[1].bytes, chunk1_b.len() * HC_WIDTH * 2);
+        } else {
+            assert_eq!(staging_copies_0.len(), 1);
+            assert_eq!(staging_copies_0[0].destination, staging_addr);
+            assert_eq!(staging_copies_0[0].bytes, chunk1_a.len() * HC_WIDTH * 2);
+        }
+
+        // Chunk 1: concurrent with chunk 0 on rank 1.
+        mock::clear_stream_log();
+        mock::clear_peer_copies();
+        mock::clear_device_copies();
+        mock::clear_calls();
+        mock::hold_launch_rendezvous(rank0_stream, rank1_stream);
+        overlapped
+            .prefill_overlapped(None, &inputs2, flattened, 0)
+            .unwrap();
+        assert!(
+            !mock::launch_gate_timed_out(),
+            "fast={fast} flattened={flattened} multi={multi_req}: both ranks must run concurrently"
+        );
+
+        // Peer copies must read from peer_staging (not streams_a).
+        let peer_copies = mock::peer_copies();
+        if multi_req {
+            assert_eq!(peer_copies.len(), 2);
+            assert_eq!(peer_copies[0].source, staging_addr);
+            assert_eq!(peer_copies[0].bytes, chunk1_a.len() * HC_WIDTH * 2);
+            assert_eq!(
+                peer_copies[1].source,
+                staging_addr + (chunk1_a.len() * HC_WIDTH * 2) as u64
+            );
+            assert_eq!(peer_copies[1].bytes, chunk1_b.len() * HC_WIDTH * 2);
+        } else {
+            assert_eq!(peer_copies.len(), 1);
+            assert_eq!(peer_copies[0].source, staging_addr);
+            assert_eq!(peer_copies[0].bytes, chunk1_a.len() * HC_WIDTH * 2);
+        }
+        assert!(peer_copies.iter().all(|c| c.source != streams_a_addr));
+
+        // Rank 0 Wait must occur AFTER ALL rank 0 step layer launches (before post-launch
+        // sync_event; commit kernels may run on rank0_stream afterwards) and AFTER rank 1
+        // recorded the peer-copy completion event, with no EventDestroy before Wait.
+        let log = mock::stream_log();
+        let first_r0_launch = log
+            .iter()
+            .position(
+                |op| matches!(op, mock::StreamOp::Launch { stream } if *stream == rank0_stream),
+            )
+            .expect("rank 0 must launch chunk 2 kernels");
+        let r0_wait = log
+            .iter()
+            .position(
+                |op| matches!(op, mock::StreamOp::Wait { stream, .. } if *stream == rank0_stream),
+            )
+            .expect("rank 0 must wait on chunk 1 peer copy event before staging chunk 2");
+        let mock::StreamOp::Wait { event, .. } = log[r0_wait] else {
+            unreachable!()
+        };
+        assert!(
+            first_r0_launch < r0_wait,
+            "fast={fast} flattened={flattened} multi={multi_req}: rank 0 Wait ({r0_wait}) must follow rank 0 launches ({first_r0_launch})"
+        );
+        let r0_launches_before_wait = log[..r0_wait]
+            .iter()
+            .filter(|op| {
+                **op == mock::StreamOp::Launch {
+                    stream: rank0_stream,
+                }
+            })
+            .count();
+        assert!(
+            r0_launches_before_wait >= 100,
+            "fast={fast} flattened={flattened} multi={multi_req}: expected all rank 0 layer launches before Wait, got {r0_launches_before_wait}"
+        );
+        let sync_record_after_wait = log[r0_wait + 1..]
+            .iter()
+            .position(
+                |op| matches!(op, mock::StreamOp::Record { stream, .. } if *stream == rank0_stream),
+            )
+            .map(|offset| r0_wait + 1 + offset)
+            .expect("rank 0 must record post-launch sync event after Wait");
+        assert!(
+            !log[r0_wait + 1..sync_record_after_wait].iter().any(|op| {
+                *op == mock::StreamOp::Launch {
+                    stream: rank0_stream,
+                }
+            }),
+            "no rank 0 layer launches may occur between post-launch Wait and sync_event Record"
+        );
+        let last_peer_copy = log
+            .iter()
+            .rposition(
+                |op| matches!(op, mock::StreamOp::PeerCopy { stream } if *stream == rank1_stream),
+            )
+            .expect("rank 1 peer copy");
+        let record_at = log[last_peer_copy..]
+            .iter()
+            .position(|op| {
+                *op == mock::StreamOp::Record {
+                    stream: rank1_stream,
+                    event,
+                }
+            })
+            .map(|offset| last_peer_copy + offset)
+            .expect("completion event recorded after rank 1 peer copy");
+        assert!(record_at < r0_wait);
+        for op in &log[record_at + 1..r0_wait] {
+            assert_ne!(*op, mock::StreamOp::EventDestroy { event });
+        }
+
+        // Chunk 2 must also stage streams_a -> peer_staging after StreamWaitEvent.
+        let staging_copies_1: Vec<_> = mock::device_copies()
+            .into_iter()
+            .filter(|c| {
+                c.destination >= staging_addr
+                    && c.destination < staging_addr + (MAX_STEP_TOKENS * HC_WIDTH * 2) as u64
+            })
+            .collect();
+        assert_eq!(staging_copies_1.len(), if multi_req { 2 } else { 1 });
+        let calls = mock::calls();
+        let wait_call = calls
+            .iter()
+            .position(|c| *c == Operation::StreamWaitEvent)
+            .expect("StreamWaitEvent call");
+        let d2d_after_wait = calls[wait_call + 1..]
+            .iter()
+            .position(|c| *c == Operation::CopyDeviceToDevice)
+            .map(|offset| wait_call + 1 + offset)
+            .expect("CopyDeviceToDevice staging copy must follow StreamWaitEvent");
+        assert!(
+            calls[d2d_after_wait + 1..]
+                .iter()
+                .any(|c| *c == Operation::EventSynchronize),
+            "EventSynchronize must follow staging CopyDeviceToDevice"
+        );
+
+        let drained = overlapped.prefill_drain(None, 0).unwrap();
+        let drained_tokens: Vec<i32> = drained.into_iter().map(|(tok, _)| tok).collect();
+        assert_eq!(
+            drained_tokens, serial_2,
+            "fast={fast} flattened={flattened} multi={multi_req}: outputs must match serial"
+        );
+        assert_eq!(
+            overlapped.committed_positions(o_a).unwrap(),
+            serial.committed_positions(s_a).unwrap()
+        );
+        if let (Some(o_b), Some(s_b)) = (o_b, s_b) {
+            assert_eq!(
+                overlapped.committed_positions(o_b).unwrap(),
+                serial.committed_positions(s_b).unwrap()
+            );
+        }
+
+        // Early staging error must not deadlock or be masked by worker channel disconnect.
+        if !multi_req {
+            overlapped
+                .prefill_overlapped(None, &inputs1, flattened, 0)
+                .unwrap();
+            let err = overlapped
+                .prefill_overlapped(
+                    None,
+                    &[generate::PrefillStepInput {
+                        request: o_a,
+                        token_ids: &[-1],
+                        absorb: None,
+                        skip_lm_head: false,
+                    }],
+                    flattened,
+                    0,
+                )
+                .err()
+                .expect("invalid token id must fail prepare_generation_staging");
+            assert!(
+                !err.to_string().contains("rank 0 exited before receiving"),
+                "fast={fast} flattened={flattened}: error must not be masked: {err}"
+            );
+        }
+    }
+
+    // 3) TwoRankGenerator::run_prefill_overlap with pp_peer_double_buffer == true.
+    for fast_draft_sampling in [false, true] {
+        let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+        let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+        let make_two_rank = |double_buffer: bool| {
+            let r0 = load_range(
+                &ctx0,
+                &r0_pkg,
+                &directory,
+                &ExecutorOptions {
+                    pipeline_payload: true,
+                    qsa_kernels: Some(qsa_dir.0.clone()),
+                    fast_draft_sampling,
+                    pp_peer_double_buffer: double_buffer,
+                    ..ple_options(&r0_pkg, &embed_dir)
+                },
+            )
+            .unwrap();
+            let r1 = load_range(
+                &ctx1,
+                &r1_pkg,
+                &directory,
+                &ExecutorOptions {
+                    final_head: true,
+                    qsa_kernels: Some(qsa_dir.0.clone()),
+                    fast_draft_sampling,
+                    pp_peer_double_buffer: false,
+                    ..ExecutorOptions::default()
+                },
+            )
+            .unwrap();
+            let r0_stream = r0.stream.raw_handle();
+            let staging_addr = r0.peer_staging_raw_address();
+            let streams_a_addr = r0.streams_a_raw_address();
+            let mut generator = generate::TwoRankGenerator::new(r0, r1).unwrap();
+            let probe = generator.peer_access().unwrap();
+            generator
+                .configure_payload(generate::PpPeerRequest::On, Some(probe))
+                .unwrap();
+            (generator, r0_stream, staging_addr, streams_a_addr)
+        };
+
+        let (mut serial, _, _, _) = make_two_rank(false);
+        let (mut overlapped, rank0_stream, staging_addr, streams_a_addr) = make_two_rank(true);
+        let staging_addr = staging_addr.expect("TwoRankGenerator rank 0 peer_staging");
+        let prompt: Vec<i64> = (0..13).map(|index| index % 7 + 1).collect();
+
+        let mut serial_tokens = Vec::new();
+        for chunk in prompt.chunks(5) {
+            serial_tokens.push(serial.run_prompt_chunk(chunk.to_vec()).unwrap().next_token);
+        }
+
+        mock::clear_calls();
+        mock::clear_peer_copies();
+        mock::clear_stream_log();
+        let out = overlapped
+            .run_prefill_overlap(&prompt, 5, None, 0, false)
+            .unwrap();
+        let overlap_tokens: Vec<i32> = out.chunks.iter().map(|c| c.step.next_token).collect();
+        assert_eq!(overlap_tokens, serial_tokens);
+        assert_eq!(
+            overlapped.committed_positions().unwrap(),
+            serial.committed_positions().unwrap()
+        );
+
+        let copies = mock::peer_copies();
+        assert_eq!(copies.len(), 3);
+        assert!(copies.iter().all(|c| c.source == staging_addr));
+        assert!(copies.iter().all(|c| c.source != streams_a_addr));
+        assert_eq!(mock::stream_waits().len(), 2);
+
+        // On chunks 1 and 2, each rank 0 Wait occurs in post-launch (after that chunk's
+        // layer launches and directly before the post-launch sync_event Record).
+        let log = mock::stream_log();
+        let r0_waits: Vec<usize> = log
+            .iter()
+            .enumerate()
+            .filter_map(|(at, op)| {
+                matches!(op, mock::StreamOp::Wait { stream, .. } if *stream == rank0_stream)
+                    .then_some(at)
+            })
+            .collect();
+        assert_eq!(r0_waits.len(), 2);
+        let launches_before_first_wait = log[..r0_waits[0]]
+            .iter()
+            .filter(|op| {
+                **op == mock::StreamOp::Launch {
+                    stream: rank0_stream,
+                }
+            })
+            .count();
+        let launches_between_waits = log[r0_waits[0] + 1..r0_waits[1]]
+            .iter()
+            .filter(|op| {
+                **op == mock::StreamOp::Launch {
+                    stream: rank0_stream,
+                }
+            })
+            .count();
+        assert!(
+            launches_before_first_wait >= 200 && launches_between_waits >= 100,
+            "fast_d2h={fast_draft_sampling}: expected chunk 0+1 launches before wait 0 ({launches_before_first_wait}) and chunk 2 launches before wait 1 ({launches_between_waits})"
+        );
+        for &wait_at in &r0_waits {
+            let sync_record = log[wait_at + 1..]
+                .iter()
+                .position(|op| {
+                    matches!(op, mock::StreamOp::Record { stream, .. } if *stream == rank0_stream)
+                })
+                .map(|offset| wait_at + 1 + offset)
+                .expect("post-launch sync event recorded after Wait");
+            assert!(
+                !log[wait_at + 1..sync_record].iter().any(|op| *op
+                    == mock::StreamOp::Launch {
+                        stream: rank0_stream
+                    }),
+                "fast_d2h={fast_draft_sampling}: no rank 0 launches between Wait and post-launch sync Record"
+            );
+        }
+
+        // Error recovery: failing CopyPeer leaves generator resettable without deadlock.
+        overlapped.reset().unwrap();
+        mock::fail_once_with(Operation::CopyPeer, 700);
+        assert!(
+            overlapped
+                .run_prefill_overlap(&prompt, 5, None, 0, false)
+                .is_err()
+        );
+        overlapped.reset().unwrap();
+        assert_eq!(overlapped.committed_positions().unwrap(), (-1, -1));
+        overlapped.run_chunk(vec![1, 2, 3], Vec::new()).unwrap();
+        assert_eq!(overlapped.committed_positions().unwrap(), (2, 2));
+        serial.release().unwrap();
+        overlapped.release().unwrap();
+    }
 }
 mod parallel_qsa;
 mod sampling;

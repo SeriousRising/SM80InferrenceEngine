@@ -1405,6 +1405,12 @@ pub struct ExecutorOptions {
     /// [`Layer0Executor::drop_replaced_bf16_lm_head`] (used by `sm80-serve` so the MTP drafter
     /// can share or quantize from rank 1's BF16 head before it is freed).
     pub defer_replaced_lm_head_drop: bool,
+    /// Wave Q14 (`--pp-peer-double-buffer`): allocate a dedicated `peer_staging` buffer
+    /// (`max_flat_rows * HC_WIDTH * 2` bytes) on rank 0 (`pipeline_payload` only) so
+    /// overlapped prefill copies `streams_a -> peer_staging` at the end of rank 0's step
+    /// after waiting on the previous chunk's peer-copy completion event. Default off
+    /// (0 B VRAM delta when off or on rank 1 / drafter).
+    pub pp_peer_double_buffer: bool,
 }
 
 impl Default for ExecutorOptions {
@@ -1485,6 +1491,7 @@ impl Default for ExecutorOptions {
             int8_projections: Vec::new(),
             int8_projections_replace: false,
             defer_replaced_lm_head_drop: false,
+            pp_peer_double_buffer: false,
         }
     }
 }
@@ -3723,6 +3730,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 && !options.head_margins
                 && !options.head_topk_check,
             int8_padded_rows,
+            peer_staging: options.pp_peer_double_buffer && options.pipeline_payload,
         };
         let qsa_cache_bytes = if qsa_count == 0 {
             0
@@ -6262,6 +6270,37 @@ impl<'ctx> Layer0Executor<'ctx> {
         )
     }
 
+    pub(crate) fn step_generation_with_peer_staging<F>(
+        &mut self,
+        batch: &[DecodeRequest],
+        kind: StepKind,
+        prepared: Option<PreparedHostStaging>,
+        rows: &[(Request, usize)],
+        mut wait_prev_copy: F,
+    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError>
+    where
+        F: FnMut(&Self) -> Result<(), ExecutorError>,
+    {
+        if !self.has_peer_staging() {
+            self.skip_prefill_lm_head.set(false);
+            return Err(ExecutorError::InvalidBatch(
+                "peer_staging buffer is not allocated".into(),
+            ));
+        }
+        let mut hook = |exec: &Self| {
+            wait_prev_copy(exec)?;
+            exec.copy_streams_a_to_peer_staging(rows)
+        };
+        self.step_generation_inner_with_post_launch(
+            batch,
+            false,
+            true,
+            kind,
+            prepared,
+            Some(&mut hook),
+        )
+    }
+
     fn step_generation_inner(
         &mut self,
         batch: &[DecodeRequest],
@@ -6279,6 +6318,25 @@ impl<'ctx> Layer0Executor<'ctx> {
         download_multi: bool,
         kind: StepKind,
         prepared: Option<PreparedHostStaging>,
+    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
+        self.step_generation_inner_with_post_launch(
+            batch,
+            download_payload,
+            download_multi,
+            kind,
+            prepared,
+            None,
+        )
+    }
+
+    fn step_generation_inner_with_post_launch(
+        &mut self,
+        batch: &[DecodeRequest],
+        download_payload: bool,
+        download_multi: bool,
+        kind: StepKind,
+        prepared: Option<PreparedHostStaging>,
+        mut extra_post_launch: Option<&mut dyn FnMut(&Self) -> Result<(), ExecutorError>>,
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
         if !self.pipeline_payload && !self.head_active() {
             self.skip_prefill_lm_head.set(false);
@@ -6299,70 +6357,76 @@ impl<'ctx> Layer0Executor<'ctx> {
             && self.topk_check_logits.is_none();
         self.step_kind.set(kind);
         let fast_d2h = self.fast_draft_sampling;
+        let has_extra_post_launch = extra_post_launch.is_some();
         let batched = batch.len() > 1;
         let all_argmax_rows = self.generation_multi.is_some() || batched;
         let total_rows = batch.iter().map(DecodeRequest::token_count).sum::<usize>();
         let argmax_len = if all_argmax_rows { total_rows } else { 1 };
         let mut argmax_first = 0usize;
-        let timed = if fast_d2h {
-            self.run_timed_with_post_launch(batch, None, prepared, |exec| {
-                argmax_first = if all_argmax_rows {
-                    exec.scratch.output_compact[batch[0].request.slot_index()][0]
-                } else {
-                    let decode = &batch[0];
-                    exec.scratch.output_compact[decode.request.slot_index()]
-                        [decode.token_count() - 1]
-                };
-                if let Some(host) = &exec.generation_argmax {
-                    exec.stream.copy_to_host_range_len_async(
-                        &exec.scratch.head_argmax,
-                        argmax_first,
-                        host,
-                        argmax_len,
-                    )?;
-                    if exec.head_topk.get()
-                        && let Some(topk) = &exec.topk
-                    {
-                        let any_sampled = batch
-                            .iter()
-                            .any(|decode| exec.samplers[decode.request.slot_index()].is_some());
-                        let (first, len) = (
-                            argmax_first * sample::TOP_K_MAX,
-                            argmax_len * sample::TOP_K_MAX,
-                        );
+        let timed = if fast_d2h || has_extra_post_launch {
+            self.run_timed_with_post_launch(batch, None, prepared, true, |exec| {
+                if fast_d2h {
+                    argmax_first = if all_argmax_rows {
+                        exec.scratch.output_compact[batch[0].request.slot_index()][0]
+                    } else {
+                        let decode = &batch[0];
+                        exec.scratch.output_compact[decode.request.slot_index()]
+                            [decode.token_count() - 1]
+                    };
+                    if let Some(host) = &exec.generation_argmax {
                         exec.stream.copy_to_host_range_len_async(
-                            &topk.logits,
-                            first,
-                            &topk.host_logits,
-                            len,
+                            &exec.scratch.head_argmax,
+                            argmax_first,
+                            host,
+                            argmax_len,
                         )?;
-                        if any_sampled {
+                        if exec.head_topk.get()
+                            && let Some(topk) = &exec.topk
+                        {
+                            let any_sampled = batch
+                                .iter()
+                                .any(|decode| exec.samplers[decode.request.slot_index()].is_some());
+                            let (first, len) = (
+                                argmax_first * sample::TOP_K_MAX,
+                                argmax_len * sample::TOP_K_MAX,
+                            );
                             exec.stream.copy_to_host_range_len_async(
-                                &topk.ids,
+                                &topk.logits,
                                 first,
-                                &topk.host_ids,
+                                &topk.host_logits,
                                 len,
                             )?;
+                            if any_sampled {
+                                exec.stream.copy_to_host_range_len_async(
+                                    &topk.ids,
+                                    first,
+                                    &topk.host_ids,
+                                    len,
+                                )?;
+                            }
                         }
                     }
+                    if download_payload && let Some(host) = &exec.generation_payload {
+                        let first = exec.scratch.output_compact[batch[0].request.slot_index()][0];
+                        exec.stream.copy_to_host_range_len_async(
+                            &exec.scratch.streams_a,
+                            first * HC_WIDTH,
+                            host,
+                            total_rows * HC_WIDTH,
+                        )?;
+                    }
+                    if download_multi && let Some(multi) = &exec.generation_multi {
+                        let first = exec.scratch.output_compact[batch[0].request.slot_index()][0];
+                        exec.stream.copy_to_host_range_len_async(
+                            &exec.scratch.streams_a,
+                            first * HC_WIDTH,
+                            multi,
+                            total_rows * HC_WIDTH,
+                        )?;
+                    }
                 }
-                if download_payload && let Some(host) = &exec.generation_payload {
-                    let first = exec.scratch.output_compact[batch[0].request.slot_index()][0];
-                    exec.stream.copy_to_host_range_len_async(
-                        &exec.scratch.streams_a,
-                        first * HC_WIDTH,
-                        host,
-                        total_rows * HC_WIDTH,
-                    )?;
-                }
-                if download_multi && let Some(multi) = &exec.generation_multi {
-                    let first = exec.scratch.output_compact[batch[0].request.slot_index()][0];
-                    exec.stream.copy_to_host_range_len_async(
-                        &exec.scratch.streams_a,
-                        first * HC_WIDTH,
-                        multi,
-                        total_rows * HC_WIDTH,
-                    )?;
+                if let Some(hook) = extra_post_launch.as_deref_mut() {
+                    hook(exec)?;
                 }
                 Ok(())
             })
@@ -6801,6 +6865,123 @@ impl<'ctx> Layer0Executor<'ctx> {
         })
     }
 
+    pub(crate) fn has_peer_staging(&self) -> bool {
+        self.scratch.peer_staging.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_staging_raw_address(&self) -> Option<u64> {
+        self.scratch
+            .peer_staging
+            .as_ref()
+            .map(DeviceBuffer::raw_address)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn streams_a_raw_address(&self) -> u64 {
+        self.scratch.streams_a.raw_address()
+    }
+
+    pub(crate) fn copy_streams_a_to_peer_staging(
+        &self,
+        rows: &[(Request, usize)],
+    ) -> Result<(), ExecutorError> {
+        let Some(peer_staging) = &self.scratch.peer_staging else {
+            return Err(ExecutorError::InvalidBatch(
+                "peer_staging buffer is not allocated".into(),
+            ));
+        };
+        let limit = self.max_flat_rows;
+        if !self.pipeline_payload || rows.is_empty() {
+            return Err(ExecutorError::InvalidBatch(
+                "peer_staging copy needs a pipeline_payload source and nonempty rows".into(),
+            ));
+        }
+        let mut total_rows = 0usize;
+        let mut ranges = Vec::with_capacity(rows.len());
+        for &(request, tokens) in rows {
+            let slot = self.validate_request(request)?;
+            if !(1..=limit).contains(&tokens) {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "peer_staging copy needs 1..={limit} tokens per request"
+                )));
+            }
+            let first = self.scratch.output_compact[slot][0];
+            let src_end = first
+                .checked_add(tokens)
+                .and_then(|end| end.checked_mul(HC_WIDTH))
+                .ok_or_else(|| {
+                    ExecutorError::InvalidBatch("peer_staging source overflow".into())
+                })?;
+            if src_end > self.scratch.streams_a.len() {
+                return Err(ExecutorError::InvalidBatch(
+                    "peer_staging source range exceeds the payload buffer".into(),
+                ));
+            }
+            let dst_row = total_rows;
+            total_rows = total_rows
+                .checked_add(tokens)
+                .ok_or_else(|| ExecutorError::InvalidBatch("peer_staging row overflow".into()))?;
+            ranges.push((first, dst_row, tokens));
+        }
+        let dst_elems = total_rows
+            .checked_mul(HC_WIDTH)
+            .ok_or_else(|| ExecutorError::InvalidBatch("peer_staging size overflow".into()))?;
+        if total_rows > limit || dst_elems > peer_staging.len() {
+            return Err(ExecutorError::InvalidBatch(
+                "peer_staging destination range exceeds the staging buffer".into(),
+            ));
+        }
+        for (src_row, dst_row, tokens) in ranges {
+            self.stream.copy_device_range(
+                &self.scratch.streams_a,
+                src_row * HC_WIDTH,
+                peer_staging,
+                dst_row * HC_WIDTH,
+                tokens * HC_WIDTH,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn peer_staging_handle(
+        &self,
+        row_offset: usize,
+        tokens: usize,
+    ) -> Result<PeerPayloadHandle, ExecutorError> {
+        let Some(peer_staging) = &self.scratch.peer_staging else {
+            return Err(ExecutorError::InvalidBatch(
+                "peer_staging buffer is not allocated".into(),
+            ));
+        };
+        let limit = self.max_flat_rows;
+        if !self.pipeline_payload || !(1..=limit).contains(&tokens) {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "peer_staging handle needs a pipeline_payload source and 1..={limit} tokens"
+            )));
+        }
+        let end_elems = row_offset
+            .checked_add(tokens)
+            .and_then(|end| end.checked_mul(HC_WIDTH))
+            .ok_or_else(|| ExecutorError::InvalidBatch("peer_staging range overflow".into()))?;
+        if end_elems > peer_staging.len() {
+            return Err(ExecutorError::InvalidBatch(
+                "peer_staging range exceeds the staging buffer".into(),
+            ));
+        }
+        let byte_offset = row_offset
+            .checked_mul(HC_WIDTH * 2)
+            .ok_or_else(|| ExecutorError::InvalidBatch("peer_staging offset overflow".into()))?;
+        let source = peer_staging
+            .raw_address()
+            .checked_add(byte_offset as u64)
+            .ok_or_else(|| ExecutorError::InvalidBatch("peer_staging address overflow".into()))?;
+        Ok(PeerPayloadHandle {
+            source,
+            source_context: self.context.raw_handle(),
+        })
+    }
+
     pub(crate) fn wait_for_peer_payload(&self, event: usize) -> Result<(), ExecutorError> {
         self.stream.wait_event_raw(event)?;
         Ok(())
@@ -6932,7 +7113,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         injections: Option<&[LayerInjection]>,
         prepared: Option<PreparedHostStaging>,
     ) -> Result<StepTiming, ExecutorError> {
-        self.run_timed_with_post_launch(batch, injections, prepared, |_| Ok(()))
+        self.run_timed_with_post_launch(batch, injections, prepared, false, |_| Ok(()))
     }
 
     /// Hint from the serving engine that the next generation prefill chunk is non-final
@@ -6947,6 +7128,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: &[DecodeRequest],
         injections: Option<&[LayerInjection]>,
         prepared: Option<PreparedHostStaging>,
+        sync_after_post_launch: bool,
         mut post_launch: F,
     ) -> Result<StepTiming, ExecutorError>
     where
@@ -7028,7 +7210,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             post_launch(self)?;
             let host_enqueue_seconds = host_started.elapsed().as_secs_f64();
             let wait_started = Instant::now();
-            if self.fast_draft_sampling {
+            if sync_after_post_launch || self.fast_draft_sampling {
                 self.stream.record_event()?.synchronize()?;
             } else {
                 end.synchronize()?;
@@ -13137,6 +13319,9 @@ struct Scratch<'ctx> {
     inputs: DeviceBuffer<'ctx, u16>,
     streams_a: DeviceBuffer<'ctx, u16>,
     streams_b: DeviceBuffer<'ctx, u16>,
+    /// Dedicated PP peer staging buffer (`[flat, HC_WIDTH]`), allocated only when
+    /// `options.pp_peer_double_buffer && pipeline_payload` (Wave Q14; 0 B otherwise).
+    peer_staging: Option<DeviceBuffer<'ctx, u16>>,
     normed: DeviceBuffer<'ctx, u16>,
     down_projection: DeviceBuffer<'ctx, u16>,
     lowrank: DeviceBuffer<'ctx, u16>,
@@ -13235,6 +13420,7 @@ struct ScratchConfig {
     splitk_partials_elems: usize,
     prefill_last_logits_compact: bool,
     int8_padded_rows: usize,
+    peer_staging: bool,
 }
 
 impl ScratchConfig {
@@ -13292,6 +13478,7 @@ impl<'ctx> Scratch<'ctx> {
             1
         };
         let int8_padded = cfg.int8_padded_rows * INT8_PADDED_N;
+        let peer_staging = if cfg.peer_staging { flat * HC_WIDTH } else { 0 };
         let bf16 = flat
             * (5 * HC_WIDTH
                 + 336
@@ -13318,7 +13505,8 @@ impl<'ctx> Scratch<'ctx> {
             + (outputs * HIDDEN_SIZE).max(1)
             + (outputs * HC_STREAMS).max(1)
             + inject * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS)
-            + int8_padded;
+            + int8_padded
+            + peer_staging;
         let prepared = if cfg.fused_gdn {
             flat * (2 * 2048 + 2 * 48)
         } else {
@@ -13355,6 +13543,10 @@ impl<'ctx> Scratch<'ctx> {
             inputs: ctx.allocate(flat * HC_WIDTH)?,
             streams_a: ctx.allocate(flat * HC_WIDTH)?,
             streams_b: ctx.allocate(flat * HC_WIDTH)?,
+            peer_staging: cfg
+                .peer_staging
+                .then(|| ctx.allocate(flat * HC_WIDTH))
+                .transpose()?,
             normed: ctx.allocate(flat * HC_WIDTH)?,
             down_projection: ctx.allocate(flat * 336)?,
             lowrank: ctx.allocate(flat * 320)?,

@@ -76,6 +76,7 @@ pub struct EngineConfig {
     pub phase_timing: bool,
     pub prefill_chunk: usize,
     pub pp_overlap_prefill: bool,
+    pub pp_peer_double_buffer: bool,
     pub kernels: Option<PathBuf>,
     pub device0: i32,
     pub device1: i32,
@@ -208,6 +209,7 @@ impl Default for EngineConfig {
             phase_timing: false,
             prefill_chunk: 5,
             pp_overlap_prefill: false,
+            pp_peer_double_buffer: false,
             kernels: None,
             device0: 0,
             device1: 1,
@@ -390,6 +392,7 @@ pub const ENGINE_USAGE: &str = "\
  --inkling-serve-graphs    capture decode and uniform verify graphs (requires --cuda-graph; default off)\n\
  --dspark-fused-head       fuse the Markov projection and greedy argmax (requires --inkling-greedy-argmax; default off)\n\
  --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
+ --pp-peer-double-buffer       double-buffer rank 0 overlapped prefill peer payload into dedicated peer_staging VRAM to hide PCIe P2P wait (requires --pp-overlap-prefill and --pp-peer auto|on; default off)\n\
  --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --qsa-prefill-fast           Unit P14 opt-in raw SM80 CUDA Tensor-Core QSA prefill attention (--qsa-prefill-cuda-kernels DIR)\n\
@@ -460,6 +463,10 @@ impl EngineConfig {
             "--kernel-timing" => self.options.kernel_timing = true,
             "--phase-timing" => self.phase_timing = true,
             "--pp-overlap-prefill" => self.pp_overlap_prefill = true,
+            "--pp-peer-double-buffer" => {
+                self.pp_peer_double_buffer = true;
+                self.options.pp_peer_double_buffer = true;
+            }
             "--qsa-decode-fast" => self.options.qsa_decode_fast = true,
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
             "--qsa-prefill-fast" => self.options.qsa_prefill_fast = true,
@@ -1520,6 +1527,21 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
+        let pp_peer_double_buffer =
+            self.pp_peer_double_buffer || self.options.pp_peer_double_buffer;
+        if pp_peer_double_buffer {
+            if !self.pp_overlap_prefill {
+                return Err("--pp-peer-double-buffer requires --pp-overlap-prefill".to_owned());
+            }
+            if self.pp_peer == PpPeerRequest::Off {
+                return Err(
+                    "--pp-peer-double-buffer requires --pp-peer auto or on (incompatible with --pp-peer off)"
+                        .to_owned(),
+                );
+            }
+        }
+        self.pp_peer_double_buffer = pp_peer_double_buffer;
+        self.options.pp_peer_double_buffer = pp_peer_double_buffer;
         let fast_ple_stage = self.fast_ple_stage || self.options.fast_ple_stage;
         self.fast_ple_stage = fast_ple_stage;
         self.options.fast_ple_stage = fast_ple_stage;
@@ -2084,6 +2106,7 @@ fn mtp_drafter_options(
         cublaslt_seed_tuning: shared_cublaslt_tuning,
         save_cublaslt_tuning: None,
         fast_ple_stage: false,
+        pp_peer_double_buffer: false,
         qwen_hc_cuda: config.options.qwen_hc_cuda,
         qwen_hc_cuda_kernels: config.options.qwen_hc_cuda_kernels.clone(),
         qwen_hc_cuda_max_m: config.options.qwen_hc_cuda_max_m,
@@ -2158,6 +2181,7 @@ pub fn load_engine(
         layers: Some(rank0_layers),
         save_cublaslt_tuning: None,
         fast_ple_stage: config.fast_ple_stage || config.options.fast_ple_stage,
+        pp_peer_double_buffer: config.pp_peer_double_buffer || config.options.pp_peer_double_buffer,
         ..config.options.clone()
     };
     let (rank0, rank1, drafter, shared_cublaslt_tuning) = run_with_prevalidated_packages(
@@ -2210,6 +2234,7 @@ pub fn load_engine(
                 cublaslt_seed_tuning: shared_cublaslt_tuning.clone(),
                 save_cublaslt_tuning: None,
                 fast_ple_stage: false,
+                pp_peer_double_buffer: false,
                 defer_replaced_lm_head_drop: defer_lm_head_drop,
                 ..config.options.clone()
             };
@@ -8560,6 +8585,50 @@ mod tests {
             assert!(EngineConfig::default().apply(&flag, &mut args).is_err());
         }
         assert!(!EngineConfig::default().pp_overlap_prefill);
+        assert!(!EngineConfig::default().pp_peer_double_buffer);
+        assert!(!EngineConfig::default().options.pp_peer_double_buffer);
+        // Wave Q14: --pp-peer-double-buffer validation and drafter option isolation.
+        {
+            let mut alone = EngineConfig::default();
+            let mut args = ["--pp-peer-double-buffer"].into_iter().map(str::to_owned);
+            let flag = args.next().unwrap();
+            assert!(alone.apply(&flag, &mut args).unwrap());
+            let err = alone.finish().unwrap_err();
+            assert!(err.contains("--pp-overlap-prefill"), "{err}");
+
+            let mut peer_off = EngineConfig::default();
+            let mut args = [
+                "--pp-overlap-prefill",
+                "--pp-peer",
+                "off",
+                "--pp-peer-double-buffer",
+            ]
+            .into_iter()
+            .map(str::to_owned);
+            while let Some(arg) = args.next() {
+                assert!(peer_off.apply(&arg, &mut args).unwrap());
+            }
+            let err = peer_off.finish().unwrap_err();
+            assert!(err.contains("--pp-peer"), "{err}");
+
+            let mut valid = EngineConfig::default();
+            let mut args = [
+                "--pp-overlap-prefill",
+                "--pp-peer",
+                "on",
+                "--pp-peer-double-buffer",
+            ]
+            .into_iter()
+            .map(str::to_owned);
+            while let Some(arg) = args.next() {
+                assert!(valid.apply(&arg, &mut args).unwrap());
+            }
+            valid.finish().unwrap();
+            assert!(valid.pp_peer_double_buffer);
+            assert!(valid.options.pp_peer_double_buffer);
+            let drafter_opts = mtp_drafter_options(&valid, None, None);
+            assert!(!drafter_opts.pp_peer_double_buffer);
+        }
         for invalid in ["0", "2049", "many"] {
             let mut args = ["--prefill-chunk", invalid].into_iter().map(str::to_owned);
             let flag = args.next().unwrap();

@@ -197,6 +197,7 @@ struct OverlapRank1Worker<'a, 'ctx> {
     phase_timing: bool,
     jobs: Receiver<Rank1Job>,
     copy_done: Sender<usize>,
+    copy_ack: Receiver<()>,
 }
 
 // SAFETY: the scoped pipeline gives this worker exclusive access to rank 1
@@ -217,27 +218,37 @@ impl OverlapRank1Worker<'_, '_> {
         self.rank1.context.make_current()?;
         let mut chunks = Vec::new();
         let mut drafts = Vec::new();
-        let mut _previous_copy: Option<OverlapPeerCopy<'_>> = None;
         while let Ok(job) = self.jobs.recv() {
-            // A subsequent job means the parent already enqueued its wait on
-            // this copy's completion event. On close, rank 1's completed
-            // step also makes destruction safe.
-            _previous_copy = None;
             let tokens = job.token_ids.len();
             let peer = self.payload_mode == PpPayloadMode::Peer;
             let enqueue_started = Instant::now();
-            let (payload, mut copy) = match job.payload {
-                Rank0Payload::Host(payload) => (payload, None),
+            let (payload, copy) = match job.payload {
+                Rank0Payload::Host(payload) => (
+                    payload,
+                    PeerCopyAck {
+                        copy: None,
+                        ack: None,
+                    },
+                ),
                 Rank0Payload::Peer(payload) => {
                     let copy = self.rank1.copy_peer_payload_handle_into_inputs(
                         payload,
                         tokens,
                         self.phase_timing,
                     )?;
-                    if self.copy_done.send(copy.raw_completion()).is_err() {
-                        return Ok(PrefillOutput { chunks, drafts });
+                    let mut copy = PeerCopyAck {
+                        copy: Some(copy),
+                        ack: None,
+                    };
+                    if !job.is_last {
+                        if self.copy_done.send(copy.raw_completion()).is_err() {
+                            return Ok(PrefillOutput { chunks, drafts });
+                        }
+                        // Hold the copy event alive until rank 0 acknowledges its wait
+                        // (or exits/errors, dropping the ack sender).
+                        copy.ack = Some(&self.copy_ack);
                     }
-                    (Vec::new(), Some(copy))
+                    (Vec::new(), copy)
                 }
             };
             let peer_enqueue_seconds = peer.then(|| enqueue_started.elapsed().as_secs_f64());
@@ -262,11 +273,7 @@ impl OverlapRank1Worker<'_, '_> {
             };
             let rank1_wall_seconds = rank1_started.elapsed().as_secs_f64();
             let completed = (|| {
-                let peer_copy_gpu_seconds = copy
-                    .as_ref()
-                    .map(OverlapPeerCopy::gpu_seconds)
-                    .transpose()?
-                    .flatten();
+                let peer_copy_gpu_seconds = copy.gpu_seconds()?;
                 let next_token = output1.requests[0].next_token.ok_or_else(|| {
                     ExecutorError::InvalidBatch("rank 1 returned no greedy token".to_owned())
                 })?;
@@ -334,7 +341,6 @@ impl OverlapRank1Worker<'_, '_> {
                 work_seconds,
                 absorb_seconds,
             });
-            _previous_copy = copy.take();
         }
         Ok(PrefillOutput { chunks, drafts })
     }
@@ -1288,27 +1294,71 @@ fn prefill_rank0_stage_with(
     batch0: &[DecodeRequest],
     prepared: Option<super::PreparedHostStaging>,
 ) -> Result<PendingPrefill, ExecutorError> {
-    let (mut output0, _) = match (flattened, peer, prepared) {
-        (false, _, Some(prepared)) => {
-            rank0.step_generation_prompt_prepared(batch0, !peer, true, prepared)?
+    prefill_rank0_stage_with_peer_wait(rank0, peer, inputs, flattened, batch0, prepared, None)
+}
+
+fn prefill_rank0_stage_with_peer_wait(
+    rank0: &mut Layer0Executor<'_>,
+    peer: bool,
+    inputs: &[PrefillStepInput<'_>],
+    flattened: bool,
+    batch0: &[DecodeRequest],
+    prepared: Option<super::PreparedHostStaging>,
+    mut peer_wait: Option<&mut dyn FnMut(&Layer0Executor<'_>) -> Result<(), ExecutorError>>,
+) -> Result<PendingPrefill, ExecutorError> {
+    let double_buffer = peer && rank0.has_peer_staging();
+    let (mut output0, _) = if double_buffer {
+        let kind = if flattened {
+            super::StepKind::GenerationPrefill
+        } else {
+            super::StepKind::GenerationPrompt
+        };
+        let rows: Vec<(Request, usize)> = inputs
+            .iter()
+            .map(|input| (input.request.rank0, input.token_ids.len()))
+            .collect();
+        rank0.step_generation_with_peer_staging(batch0, kind, prepared, &rows, |exec| {
+            if let Some(wait) = peer_wait.as_deref_mut() {
+                wait(exec)?;
+            }
+            Ok(())
+        })?
+    } else {
+        match (flattened, peer, prepared) {
+            (false, _, Some(prepared)) => {
+                rank0.step_generation_prompt_prepared(batch0, !peer, true, prepared)?
+            }
+            (false, _, None) => rank0.step_generation_prompt(batch0, !peer, true)?,
+            (true, false, Some(prepared)) => {
+                rank0.step_generation_prefill_prepared(batch0, prepared)?
+            }
+            (true, false, None) => rank0.step_generation_prefill_timed(batch0)?,
+            (true, true, Some(prepared)) => {
+                rank0.step_generation_prefill_prepared_keep_payload(batch0, prepared)?
+            }
+            (true, true, None) => rank0.step_generation_prefill_timed_keep_payload(batch0)?,
         }
-        (false, _, None) => rank0.step_generation_prompt(batch0, !peer, true)?,
-        (true, false, Some(prepared)) => {
-            rank0.step_generation_prefill_prepared(batch0, prepared)?
-        }
-        (true, false, None) => rank0.step_generation_prefill_timed(batch0)?,
-        (true, true, Some(prepared)) => {
-            rank0.step_generation_prefill_prepared_keep_payload(batch0, prepared)?
-        }
-        (true, true, None) => rank0.step_generation_prefill_timed_keep_payload(batch0)?,
     };
     let payload = if peer {
-        PrefillPayload::Peer(
-            inputs
-                .iter()
-                .map(|input| rank0.peer_payload_handle(input.request.rank0, input.token_ids.len()))
-                .collect::<Result<_, _>>()?,
-        )
+        if double_buffer {
+            let mut offset = 0usize;
+            let mut handles = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                let tokens = input.token_ids.len();
+                handles.push(rank0.peer_staging_handle(offset, tokens)?);
+                offset += tokens;
+            }
+            PrefillPayload::Peer(handles)
+        } else {
+            PrefillPayload::Peer(
+                inputs
+                    .iter()
+                    .map(|input| {
+                        rank0.peer_payload_handle(input.request.rank0, input.token_ids.len())
+                    })
+                    .collect::<Result<_, _>>()?,
+            )
+        }
     } else {
         let mut rows = Vec::with_capacity(inputs.len());
         for (input, output) in inputs.iter().zip(&mut output0.requests) {
@@ -1794,12 +1844,14 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         let chunks: Vec<&[i64]> = prompt_ids.chunks(chunk_size).collect();
         let (job_tx, job_rx) = std::sync::mpsc::channel();
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         let rank0 = &mut self.rank0;
         let rank1 = &mut self.rank1;
         let request0 = self.request0;
         let request1 = self.request1;
         let payload_mode = self.payload_mode;
         let phase_timing = self.phase_timing;
+        let double_buffer = payload_mode == PpPayloadMode::Peer && rank0.has_peer_staging();
         std::thread::scope(|scope| {
             let worker = OverlapRank1Worker {
                 rank1,
@@ -1811,71 +1863,114 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
                 phase_timing,
                 jobs: job_rx,
                 copy_done: copy_tx,
+                copy_ack: ack_rx,
             };
             let handle = scope.spawn(move || worker.run());
-            let produced = (|| {
-                for (index, chunk) in chunks.iter().enumerate() {
-                    if index > 0 && payload_mode == PpPayloadMode::Peer {
-                        let event = copy_rx.recv().map_err(|_| {
+            // Keep `copy_rx` alive past `handle.join()` while dropping `ack_tx`
+            // and `job_tx` before joining so errors never deadlock `PeerCopyAck`.
+            let produced = {
+                let ack_tx = ack_tx;
+                (|| {
+                    for (index, chunk) in chunks.iter().enumerate() {
+                        let tokens = chunk.len();
+                        let input0 = DecodeRequest {
+                            request: request0,
+                            tokens_bf16: Vec::new(),
+                            token_ids: chunk.to_vec(),
+                            entry_pending: None,
+                            layer_inputs: Vec::new(),
+                            mtp_glue: None,
+                            device_inputs: false,
+                        };
+                        let rank0_started = Instant::now();
+                        let (mut output0, timing0) = if double_buffer {
+                            let stepped = rank0.step_generation_with_peer_staging(
+                                &[input0],
+                                super::StepKind::GenerationPrompt,
+                                None,
+                                &[(request0, tokens)],
+                                |exec| {
+                                    if index > 0 {
+                                        let event = copy_rx.recv().map_err(|_| {
+                                            ExecutorError::InvalidBatch(
+                                                "rank-1 worker exited before publishing its payload copy"
+                                                    .into(),
+                                            )
+                                        })?;
+                                        exec.wait_for_peer_payload(event)?;
+                                    }
+                                    Ok(())
+                                },
+                            );
+                            let stepped = match stepped {
+                                Ok(stepped) => stepped,
+                                Err(error) => {
+                                    let _ = rank0.resolve_failed_generation_step(request0);
+                                    return Err(error);
+                                }
+                            };
+                            if index > 0 {
+                                let _ = ack_tx.send(());
+                            }
+                            stepped
+                        } else {
+                            if index > 0 && payload_mode == PpPayloadMode::Peer {
+                                let event = copy_rx.recv().map_err(|_| {
+                                    ExecutorError::InvalidBatch(
+                                        "rank-1 worker exited before publishing its payload copy"
+                                            .into(),
+                                    )
+                                })?;
+                                rank0.wait_for_peer_payload(event)?;
+                                let _ = ack_tx.send(());
+                            }
+                            let stepped = rank0.step_generation_prompt(
+                                &[input0],
+                                payload_mode != PpPayloadMode::Peer,
+                                true,
+                            );
+                            match stepped {
+                                Ok(stepped) => stepped,
+                                Err(error) => {
+                                    let _ = rank0.resolve_failed_generation_step(request0);
+                                    return Err(error);
+                                }
+                            }
+                        };
+                        let rank0_wall_seconds = rank0_started.elapsed().as_secs_f64();
+                        let payload = match payload_mode {
+                            PpPayloadMode::Host => Ok(Rank0Payload::Host(std::mem::take(
+                                &mut output0.requests[0].payload_bf16,
+                            ))),
+                            PpPayloadMode::Peer if double_buffer => {
+                                rank0.peer_staging_handle(0, tokens).map(Rank0Payload::Peer)
+                            }
+                            PpPayloadMode::Peer => rank0
+                                .peer_payload_handle(request0, tokens)
+                                .map(Rank0Payload::Peer),
+                        };
+                        let commit_started = Instant::now();
+                        let committed = rank0.commit(request0, tokens - 1);
+                        let commit_rank0_seconds = commit_started.elapsed().as_secs_f64();
+                        committed?;
+                        let job = Rank1Job {
+                            token_ids: chunk.to_vec(),
+                            next_first: chunks.get(index + 1).map(|next| next[0]),
+                            is_last: index + 1 == chunks.len(),
+                            payload: payload?,
+                            timing0,
+                            rank0_wall_seconds,
+                            commit_rank0_seconds,
+                        };
+                        job_tx.send(job).map_err(|_| {
                             ExecutorError::InvalidBatch(
-                                "rank-1 worker exited before publishing its payload copy".into(),
+                                "rank-1 worker exited before accepting a prefill chunk".into(),
                             )
                         })?;
-                        rank0.wait_for_peer_payload(event)?;
                     }
-                    let tokens = chunk.len();
-                    let input0 = DecodeRequest {
-                        request: request0,
-                        tokens_bf16: Vec::new(),
-                        token_ids: chunk.to_vec(),
-                        entry_pending: None,
-                        layer_inputs: Vec::new(),
-                        mtp_glue: None,
-                        device_inputs: false,
-                    };
-                    let rank0_started = Instant::now();
-                    let stepped = rank0.step_generation_prompt(
-                        &[input0],
-                        payload_mode != PpPayloadMode::Peer,
-                        true,
-                    );
-                    let (mut output0, timing0) = match stepped {
-                        Ok(stepped) => stepped,
-                        Err(error) => {
-                            let _ = rank0.resolve_failed_generation_step(request0);
-                            return Err(error);
-                        }
-                    };
-                    let rank0_wall_seconds = rank0_started.elapsed().as_secs_f64();
-                    let payload = match payload_mode {
-                        PpPayloadMode::Host => Ok(Rank0Payload::Host(std::mem::take(
-                            &mut output0.requests[0].payload_bf16,
-                        ))),
-                        PpPayloadMode::Peer => rank0
-                            .peer_payload_handle(request0, tokens)
-                            .map(Rank0Payload::Peer),
-                    };
-                    let commit_started = Instant::now();
-                    let committed = rank0.commit(request0, tokens - 1);
-                    let commit_rank0_seconds = commit_started.elapsed().as_secs_f64();
-                    committed?;
-                    let job = Rank1Job {
-                        token_ids: chunk.to_vec(),
-                        next_first: chunks.get(index + 1).map(|next| next[0]),
-                        is_last: index + 1 == chunks.len(),
-                        payload: payload?,
-                        timing0,
-                        rank0_wall_seconds,
-                        commit_rank0_seconds,
-                    };
-                    job_tx.send(job).map_err(|_| {
-                        ExecutorError::InvalidBatch(
-                            "rank-1 worker exited before accepting a prefill chunk".into(),
-                        )
-                    })?;
-                }
-                Ok(())
-            })();
+                    Ok(())
+                })()
+            };
             drop(job_tx);
             let worker_result = handle.join().map_err(|_| {
                 ExecutorError::InvalidBatch("rank-1 prefill worker panicked".to_owned())
@@ -2731,6 +2826,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         let fast = self.rank0.fast_pipeline_stage();
+        let double_buffer = peer && self.rank0.has_peer_staging();
         let staged = if fast {
             let worker_slot = self.device1_worker.get_or_insert_with(Device1Worker::spawn);
             let rank0 = &mut self.rank0;
@@ -2763,29 +2859,61 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                         super::StepKind::GenerationPrompt
                     };
                     let prepared = rank0.prepare_generation_staging(&batch0, kind0)?;
-                    if peer {
-                        let event = copy_rx.recv().map_err(|_| {
-                            ExecutorError::InvalidBatch(
-                                "rank-1 worker exited before publishing its prefill payload copy"
-                                    .into(),
-                            )
+                    if double_buffer {
+                        // Wave Q14: rank 1 reads chunk k-1 from `peer_staging`, so rank 0
+                        // launches chunk k into `streams_a` immediately without stalling on
+                        // PCIe P2P; inside post_launch we wait on `copy_rx` and copy
+                        // `streams_a -> peer_staging`, synchronize, then ack `ack_tx`.
+                        let mut wait_hook = |exec: &Layer0Executor<'_>| {
+                            let event = copy_rx.recv().map_err(|_| {
+                                ExecutorError::InvalidBatch(
+                                    "rank-1 worker exited before publishing its prefill payload copy"
+                                        .into(),
+                                )
+                            })?;
+                            exec.wait_for_peer_payload(event)
+                        };
+                        let staged = prefill_rank0_stage_with_peer_wait(
+                            rank0,
+                            peer,
+                            inputs,
+                            flattened,
+                            &batch0,
+                            Some(prepared),
+                            Some(&mut wait_hook),
+                        )
+                        .inspect_err(|_| {
+                            for input in inputs {
+                                let _ = rank0.resolve_failed_generation_step(input.request.rank0);
+                            }
                         })?;
-                        rank0.wait_for_peer_payload(event)?;
                         let _ = ack_tx.send(());
-                    }
-                    prefill_rank0_stage_with(
-                        rank0,
-                        peer,
-                        inputs,
-                        flattened,
-                        &batch0,
-                        Some(prepared),
-                    )
-                    .inspect_err(|_| {
-                        for input in inputs {
-                            let _ = rank0.resolve_failed_generation_step(input.request.rank0);
+                        Ok(staged)
+                    } else {
+                        if peer {
+                            let event = copy_rx.recv().map_err(|_| {
+                                ExecutorError::InvalidBatch(
+                                    "rank-1 worker exited before publishing its prefill payload copy"
+                                        .into(),
+                                )
+                            })?;
+                            rank0.wait_for_peer_payload(event)?;
+                            let _ = ack_tx.send(());
                         }
-                    })
+                        prefill_rank0_stage_with(
+                            rank0,
+                            peer,
+                            inputs,
+                            flattened,
+                            &batch0,
+                            Some(prepared),
+                        )
+                        .inspect_err(|_| {
+                            for input in inputs {
+                                let _ = rank0.resolve_failed_generation_step(input.request.rank0);
+                            }
+                        })
+                    }
                 },
             );
             let worker_result = worker_result.map_err(ExecutorError::InvalidBatch)?;
@@ -2821,29 +2949,59 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                             super::StepKind::GenerationPrompt
                         };
                         let prepared = rank0.prepare_generation_staging(&batch0, kind0)?;
-                        if peer {
-                            let event = copy_rx.recv().map_err(|_| {
-                                ExecutorError::InvalidBatch(
-                                    "rank-1 worker exited before publishing its prefill payload copy"
-                                        .into(),
-                                )
+                        if double_buffer {
+                            let mut wait_hook = |exec: &Layer0Executor<'_>| {
+                                let event = copy_rx.recv().map_err(|_| {
+                                    ExecutorError::InvalidBatch(
+                                        "rank-1 worker exited before publishing its prefill payload copy"
+                                            .into(),
+                                    )
+                                })?;
+                                exec.wait_for_peer_payload(event)
+                            };
+                            let staged = prefill_rank0_stage_with_peer_wait(
+                                rank0,
+                                peer,
+                                inputs,
+                                flattened,
+                                &batch0,
+                                Some(prepared),
+                                Some(&mut wait_hook),
+                            )
+                            .inspect_err(|_| {
+                                for input in inputs {
+                                    let _ =
+                                        rank0.resolve_failed_generation_step(input.request.rank0);
+                                }
                             })?;
-                            rank0.wait_for_peer_payload(event)?;
                             let _ = ack_tx.send(());
-                        }
-                        prefill_rank0_stage_with(
-                            rank0,
-                            peer,
-                            inputs,
-                            flattened,
-                            &batch0,
-                            Some(prepared),
-                        )
-                        .inspect_err(|_| {
-                            for input in inputs {
-                                let _ = rank0.resolve_failed_generation_step(input.request.rank0);
+                            Ok(staged)
+                        } else {
+                            if peer {
+                                let event = copy_rx.recv().map_err(|_| {
+                                    ExecutorError::InvalidBatch(
+                                        "rank-1 worker exited before publishing its prefill payload copy"
+                                            .into(),
+                                    )
+                                })?;
+                                rank0.wait_for_peer_payload(event)?;
+                                let _ = ack_tx.send(());
                             }
-                        })
+                            prefill_rank0_stage_with(
+                                rank0,
+                                peer,
+                                inputs,
+                                flattened,
+                                &batch0,
+                                Some(prepared),
+                            )
+                            .inspect_err(|_| {
+                                for input in inputs {
+                                    let _ =
+                                        rank0.resolve_failed_generation_step(input.request.rank0);
+                                }
+                            })
+                        }
                     })()
                 };
                 let worker_result = handle.join().map_err(|_| {

@@ -744,11 +744,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
             );
         }
         eprintln!(
-            "batched serving: up to {} concurrent requests, prefill chunk {}, batched prefill {}, overlap prefill {}, overlap mixed {}, pipeline decode {}, MTP drafts {}, adaptive MTP {}, pipeline MTP {}, rebalance groups {}, prefix cache {}",
+            "batched serving: up to {} concurrent requests, prefill chunk {}, batched prefill {}, overlap prefill {}, peer double buffer {}, overlap mixed {}, pipeline decode {}, MTP drafts {}, adaptive MTP {}, pipeline MTP {}, rebalance groups {}, prefix cache {}",
             arguments.max_batch,
             config.prefill_chunk,
             batched_prefill,
             config.pp_overlap_prefill,
+            config.pp_peer_double_buffer,
             overlap_mixed_turns,
             arguments.pipeline_decode && config.mtp == 0,
             config.mtp,
@@ -2682,6 +2683,66 @@ mod tests {
                 "--kernels",
                 "kernels_root",
                 "--inkling-marlin-l1",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pp_peer_double_buffer_cli_defaults_off_and_validates() {
+        let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
+        let base = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels_root",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(!base.engine.pp_peer_double_buffer);
+
+        let enabled = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels_root",
+            "--pp-overlap-prefill",
+            "--pp-peer",
+            "on",
+            "--pp-peer-double-buffer",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(enabled.engine.pp_peer_double_buffer);
+
+        assert!(
+            parse(&[
+                "--rank0-package",
+                "r0.qep",
+                "--rank1-package",
+                "r1.qep",
+                "--kernels",
+                "kernels_root",
+                "--pp-peer-double-buffer",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--rank0-package",
+                "r0.qep",
+                "--rank1-package",
+                "r1.qep",
+                "--kernels",
+                "kernels_root",
+                "--pp-overlap-prefill",
+                "--pp-peer",
+                "off",
+                "--pp-peer-double-buffer",
             ])
             .is_err()
         );
