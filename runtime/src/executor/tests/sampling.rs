@@ -1947,3 +1947,747 @@ fn fast_ple_stage_async_prefetch_composes_with_adaptive_mtp_and_fast_draft_sampl
     );
     backend.release(a).unwrap();
 }
+
+fn topk_cuda_kernels_v3() -> Directory {
+    let dir = Directory::new();
+    let cubin = b"fake-topk-cuda-v3-cubin";
+    let hash: String = crate::execution_package::sha256(cubin)
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    std::fs::write(dir.0.join("lm_topk_splitv.cubin"), cubin).unwrap();
+    let manifest = serde_json::json!({
+        "format": "sm80-cuda-kernels/v1",
+        "target": { "backend": "cuda", "architecture": 80, "warp_size": 32 },
+        "kernels": [
+            {
+                "name": "lm_topk_split_cuda",
+                "entry_symbol": "lm_topk_split_cuda",
+                "cubin": "lm_topk_splitv.cubin",
+                "sha256": hash,
+                "num_warps": 8,
+                "num_stages": 1,
+                "shared_memory_bytes": 0,
+                "hidden_arguments": [],
+                "grid": "(64, M, 1)",
+                "constexprs": { "TOPK": 64, "MAX_SPLITS": 64 },
+                "arguments": [
+                    { "name": "logits_ptr", "type": "*bf16" },
+                    { "name": "part_keys_ptr", "type": "*u64" },
+                    { "name": "part_nan_ptr", "type": "*i32" },
+                    { "name": "V", "type": "i32" }
+                ]
+            },
+            {
+                "name": "lm_topk_merge_cuda",
+                "entry_symbol": "lm_topk_merge_cuda",
+                "cubin": "lm_topk_splitv.cubin",
+                "sha256": hash,
+                "num_warps": 8,
+                "num_stages": 1,
+                "shared_memory_bytes": 0,
+                "hidden_arguments": [],
+                "grid": "(M, 1, 1)",
+                "constexprs": { "TOPK": 64, "MAX_SPLITS": 64 },
+                "arguments": [
+                    { "name": "part_keys_ptr", "type": "*u64" },
+                    { "name": "part_nan_ptr", "type": "*i32" },
+                    { "name": "out_logits_ptr", "type": "*fp32" },
+                    { "name": "out_ids_ptr", "type": "*i32" },
+                    { "name": "out_argmax_ptr", "type": "*i32" },
+                    { "name": "map_ptr", "type": "*i32" },
+                    { "name": "splits", "type": "i32" },
+                    { "name": "V", "type": "i32" },
+                    { "name": "mapped", "type": "i32" }
+                ]
+            },
+            {
+                "name": "mtp_chain_step_link_cuda",
+                "entry_symbol": "mtp_chain_step_link_cuda",
+                "cubin": "lm_topk_splitv.cubin",
+                "sha256": hash,
+                "num_warps": 4,
+                "num_stages": 1,
+                "shared_memory_bytes": 0,
+                "hidden_arguments": [],
+                "grid": "(1, 1, 1)",
+                "constexprs": { "TOPK": 64, "HIDDEN_SIZE": 2560, "HC_STREAMS": 4 },
+                "arguments": [
+                    { "name": "topk_vals_ptr", "type": "*fp32" },
+                    { "name": "topk_ids_ptr", "type": "*i32" },
+                    { "name": "argmax_id_ptr", "type": "*i32" },
+                    { "name": "id_map_ptr", "type": "*i32" },
+                    { "name": "uniform_u_ptr", "type": "*fp64" },
+                    { "name": "sampling_params_ptr", "type": "*fp32" },
+                    { "name": "vocab_to_local_ptr", "type": "*i32" },
+                    { "name": "pre_normed_embed_ptr", "type": "*bf16" },
+                    { "name": "attn_input_out_ptr", "type": "*bf16" },
+                    { "name": "pending_injection_out_ptr", "type": "*bf16" },
+                    { "name": "qsa_positions_ptr", "type": "*i32" },
+                    { "name": "chain_tokens_out_ptr", "type": "*i32" },
+                    { "name": "chain_topk_vals_out_ptr", "type": "*fp32" },
+                    { "name": "chain_topk_ids_out_ptr", "type": "*i32" },
+                    { "name": "chain_argmax_out_ptr", "type": "*i32" },
+                    { "name": "step_idx", "type": "i32" },
+                    { "name": "src_row", "type": "i32" },
+                    { "name": "is_greedy", "type": "i32" },
+                    { "name": "mapped", "type": "i32" },
+                    { "name": "vocab_size", "type": "i32" },
+                    { "name": "vocab_len", "type": "i32" },
+                    { "name": "advance_step", "type": "i32" }
+                ]
+            }
+        ]
+    });
+    std::fs::write(
+        dir.0.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    dir
+}
+
+/// Synthetic MTP glue directory with `vocab` rows (e.g. 128) so `DraftVocab::new(0..128)`
+/// exercises the real `MtpGlue::normed_embed` pre-upload path on the mock.
+fn mtp_glue_directory_vocab(vocab: usize) -> (Directory, Vec<String>) {
+    let directory = Directory::new();
+    let parts: [(&str, String, usize); 3] = [
+        (
+            EMBEDDING,
+            format!("{vocab},{HIDDEN_SIZE}"),
+            vocab * HIDDEN_SIZE * 2,
+        ),
+        (
+            "mtp.pre_fc_norm_embedding.weight",
+            format!("{HIDDEN_SIZE}"),
+            HIDDEN_SIZE * 2,
+        ),
+        (
+            "mtp.pre_fc_norm_hidden.weight",
+            format!("{}", HC_STREAMS * HIDDEN_SIZE),
+            HC_STREAMS * HIDDEN_SIZE * 2,
+        ),
+    ];
+    let mut bytes = Vec::new();
+    let mut extra = Vec::new();
+    for (name, shape, len) in parts {
+        let offset = bytes.len();
+        bytes.resize(offset + len, 0);
+        let one = 0x3F80u16.to_le_bytes();
+        let part = &mut bytes[offset..];
+        if name == EMBEDDING {
+            for id in 0..vocab.min(HIDDEN_SIZE) {
+                let at = (id * HIDDEN_SIZE + id) * 2;
+                part[at..at + 2].copy_from_slice(&one);
+            }
+        } else {
+            for value in part.as_chunks_mut::<2>().0 {
+                value.copy_from_slice(&one);
+            }
+        }
+        extra.push(format!(
+            "host_tensor {name} bf16 {shape} row-major {MTP_GLUE_FILE} {offset} {len} {}",
+            digest_hex(sha256(&bytes[offset..]).as_bytes())
+        ));
+        extra.push(format!("provenance {name} host-copy synthetic"));
+    }
+    std::fs::write(directory.0.join(MTP_GLUE_FILE), bytes).unwrap();
+    (directory, extra)
+}
+
+/// Layer-48 MTP package with real `[2560, 2560]` BF16 FC weights so load-time
+/// Marlin dense W8A16 quantization (`--mtp-fc-w8a16`) runs end-to-end on the mock.
+fn mtp_package_with_fc_weights(glue_records: &[String]) -> Vec<u8> {
+    let mut tensors: Vec<_> = TENSOR_SPECS
+        .iter()
+        .filter(|spec| !spec.name.starts_with("linear_attn."))
+        .chain(QSA_TENSOR_SPECS)
+        .map(|spec| {
+            (
+                format!("layers.{MTP_LAYER}.{}", spec.name),
+                spec.dtype,
+                vec![1],
+                vec![0; spec.dtype.byte_width() as usize],
+            )
+        })
+        .collect();
+    for spec in HEAD_TENSOR_SPECS
+        .iter()
+        .filter(|spec| spec.name != "lm_head.weight")
+    {
+        tensors.push((
+            spec.name.to_owned(),
+            spec.dtype,
+            vec![1],
+            vec![0; spec.dtype.byte_width() as usize],
+        ));
+    }
+    for name in ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight"] {
+        tensors.push((
+            name.to_owned(),
+            DType::Bf16,
+            vec![HIDDEN_SIZE as u64, HIDDEN_SIZE as u64],
+            vec![0; HIDDEN_SIZE * HIDDEN_SIZE * 2],
+        ));
+    }
+    let mut extra = vec!["shape hybrid_decode 48 1 16 4".to_owned()];
+    extra.extend(glue_records.iter().cloned());
+    build_package(&tensors, &extra)
+}
+
+#[test]
+fn wave_q24_mtp_fc_w8a16_validation_dispatch_and_vram_drop() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let (glue_dir, records) = mtp_glue_directory_with(true);
+    let package = mtp_package_with_fc_weights(&records);
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let dense_quant = marlin_dense_kernels_with_quantizer();
+    let dense_legacy = marlin_dense_kernels();
+
+    assert!(!ExecutorOptions::default().mtp_fc_w8a16);
+
+    // 1. Validation: mtp_head + mtp_fc_w8a16 requires W8a16Backend::Marlin.
+    let bad_opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        mtp_fc_w8a16: true,
+        ..ple_options(&package, &glue_dir)
+    };
+    assert!(matches!(
+        load_range(&ctx, &package, &directory, &bad_opts),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--w8a16-backend marlin")
+    ));
+
+    // 2. Non-MTP rank ignores mtp_fc_w8a16 gracefully (0 B extra VRAM).
+    let rank1_pkg = rank1_package();
+    let base_r1 = load_range(
+        &ctx,
+        &rank1_pkg,
+        &directory,
+        &ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let ignored_r1 = load_range(
+        &ctx,
+        &rank1_pkg,
+        &directory,
+        &ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            mtp_fc_w8a16: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ignored_r1.footprint().weights, base_r1.footprint().weights);
+
+    // 3. OFF vs ON on MTP drafter with Marlin dense: verify BF16 drop, VRAM savings, and dispatch.
+    let base_opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_quant.0.clone()),
+        marlin_dense_tiles: MarlinDenseTiles::Wide,
+        ..ple_options(&package, &glue_dir)
+    };
+    let host = base_opts.host_tensors.clone().expect("glue hosts");
+    let mut off_exec = load_range(&ctx, &package, &directory, &base_opts).unwrap();
+    off_exec
+        .install_shared_lm_head(donor_lm_head(&ctx, &directory))
+        .unwrap();
+    assert!(off_exec.tensors.contains_key("mtp.fc_embedding.weight"));
+    assert!(off_exec.tensors.contains_key("mtp.fc_hidden.weight"));
+    assert!(
+        !off_exec
+            .tensors
+            .contains_key("mtp.fc_embedding.sm80_w8a16_q.marlin")
+    );
+
+    mock::clear_launches();
+    let mut on_exec = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            mtp_fc_w8a16: true,
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    let load_launches = mock::launches();
+    assert!(
+        load_launches
+            .iter()
+            .any(|l| l.name == marlin_dense::QUANTIZE_BF16_ROWS),
+        "20-entry marlin_dense pack must run GPU quantizer on MTP FCs"
+    );
+    assert!(!on_exec.tensors.contains_key("mtp.fc_embedding.weight"));
+    assert!(!on_exec.tensors.contains_key("mtp.fc_hidden.weight"));
+    assert!(
+        on_exec
+            .tensors
+            .contains_key("mtp.fc_embedding.sm80_w8a16_q.marlin")
+    );
+    assert!(
+        on_exec
+            .tensors
+            .contains_key("mtp.fc_hidden.sm80_w8a16_q.marlin")
+    );
+    let expected_saved = 2
+        * (HIDDEN_SIZE * HIDDEN_SIZE * 2 - marlin_dense::repacked_bytes(HIDDEN_SIZE, HIDDEN_SIZE));
+    assert_eq!(
+        off_exec.footprint().weights - on_exec.footprint().weights,
+        expected_saved,
+        "dropping BF16 fc_embedding/fc_hidden must save ~13 MiB"
+    );
+
+    on_exec
+        .install_shared_lm_head(donor_lm_head(&ctx, &directory))
+        .unwrap();
+
+    // Decode (M=1 -> fc_embedding M=1, fc_hidden M=4) AND prefill absorb (M=20 -> M=20 / M=80)
+    // both dispatch through Marlin dense W8A16 without BF16 originals!
+    let mut on_drafter = super::mtp::BatchedMtpDrafter::new(on_exec, host.clone()).unwrap();
+    let req = on_drafter.admit().unwrap();
+    let multi1 = vec![0u16; HC_WIDTH];
+    mock::clear_launches();
+    on_drafter.absorb(req, &[1], &multi1).unwrap();
+    let decode_launches = mock::launches();
+    let marlin_fc_decode: Vec<_> = decode_launches
+        .iter()
+        .filter(|l| l.name.starts_with("marlin_dense_u8_"))
+        .collect();
+    assert!(
+        marlin_fc_decode.len() >= 2,
+        "expected fc_embedding and fc_hidden to dispatch marlin_dense at M=1/4, got {marlin_fc_decode:?}"
+    );
+
+    let multi20 = vec![0u16; 20 * HC_WIDTH];
+    let ids20: Vec<i64> = (0..20).map(|i| i % 8).collect();
+    mock::clear_launches();
+    on_drafter.absorb(req, &ids20, &multi20).unwrap();
+    let prefill_launches = mock::launches();
+    assert!(
+        prefill_launches
+            .iter()
+            .any(|l| l.name.starts_with("marlin_dense_u8_m32_")
+                || l.name.starts_with("marlin_dense_u8_m64_")),
+        "expected larger-M prefill absorb fc_hidden (M=80) to dispatch wide Marlin tiles"
+    );
+
+    // 4. Legacy 19-entry marlin_dense pack (no GPU quantizer) falls back cleanly to host quantization.
+    let legacy_exec = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            mtp_fc_w8a16: true,
+            marlin_dense_kernels: Some(dense_legacy.0.clone()),
+            ..base_opts
+        },
+    )
+    .unwrap();
+    assert!(!legacy_exec.tensors.contains_key("mtp.fc_embedding.weight"));
+    assert!(
+        legacy_exec
+            .tensors
+            .contains_key("mtp.fc_hidden.sm80_w8a16_q.marlin")
+    );
+}
+
+#[test]
+fn wave_q24_mtp_single_graph_validation_and_legacy_pack_rejection() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let (glue_dir, records) = mtp_glue_directory_vocab(128);
+    let package = mtp_package(&records);
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let topk_v2 = topk_cuda_kernels();
+    let topk_v3 = topk_cuda_kernels_v3();
+    let vocab = Arc::new(DraftVocab::new((0..128).collect()).unwrap());
+
+    assert!(!ExecutorOptions::default().mtp_single_graph);
+
+    let valid_opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        draft_head: DraftHead::W8a16,
+        draft_vocab: Some(vocab.clone()),
+        cuda_graph: true,
+        fast_draft_sampling: true,
+        topk_cuda_kernels: Some(topk_v3.0.clone()),
+        mtp_single_graph: true,
+        ..ple_options(&package, &glue_dir)
+    };
+
+    // Missing prerequisites fail cleanly.
+    assert!(matches!(
+        load_range(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                cuda_graph: false,
+                ..valid_opts.clone()
+            },
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--cuda-graph")
+    ));
+    assert!(matches!(
+        load_range(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                fast_draft_sampling: false,
+                topk_cuda_kernels: None,
+                ..valid_opts.clone()
+            },
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--fast-draft-sampling")
+    ));
+    assert!(matches!(
+        load_range(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                draft_vocab: None,
+                ..valid_opts.clone()
+            },
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--draft-vocab")
+    ));
+
+    // Legacy 2-entry topk_cuda pack works when mtp_single_graph = false, rejected when true.
+    let legacy_off = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            topk_cuda_kernels: Some(topk_v2.0.clone()),
+            mtp_single_graph: false,
+            ..valid_opts.clone()
+        },
+    )
+    .unwrap();
+    assert!(!legacy_off.mtp_single_graph_active());
+    assert!(matches!(
+        load_range(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                topk_cuda_kernels: Some(topk_v2.0.clone()),
+                mtp_single_graph: true,
+                ..valid_opts.clone()
+            },
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("mtp_chain_step_link_cuda")
+    ));
+
+    // 3-entry topk_cuda pack loads cleanly and budgets exact MtpSingleGraphState::device_bytes.
+    let single_on = load_range(&ctx, &package, &directory, &valid_opts).unwrap();
+    assert!(single_on.mtp_single_graph_active());
+    assert_eq!(
+        single_on.footprint().weights - legacy_off.footprint().weights,
+        MtpSingleGraphState::device_bytes(vocab.len())
+    );
+}
+
+#[test]
+fn wave_q24_mtp_single_graph_chain_execution_and_rewind_parity() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let (glue_dir, records) = mtp_glue_directory_vocab(128);
+    let package = mtp_package(&records);
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let topk_v3 = topk_cuda_kernels_v3();
+    let vocab = Arc::new(DraftVocab::new((0..128).collect()).unwrap());
+
+    let opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        draft_head: DraftHead::W8a16,
+        draft_vocab: Some(vocab.clone()),
+        cuda_graph: true,
+        fast_draft_sampling: true,
+        topk_cuda_kernels: Some(topk_v3.0.clone()),
+        mtp_single_graph: true,
+        ..ple_options(&package, &glue_dir)
+    };
+    let host = opts.host_tensors.clone().expect("glue hosts");
+    let mut exec = load_range(&ctx, &package, &directory, &opts).unwrap();
+    exec.install_quantized_lm_head(pruned_quantized_lm_head(&ctx, 128))
+        .unwrap();
+    let mut drafter = super::mtp::BatchedMtpDrafter::new(exec, host).unwrap();
+    assert!(drafter.single_graph_active());
+
+    let slot = drafter.admit().unwrap();
+    // Seed base_position = 10 via initial prompt absorb (11 tokens).
+    let init_ids: Vec<i64> = (0..11).collect();
+    let init_multi = vec![0u16; 11 * HC_WIDTH];
+    drafter.absorb(slot, &init_ids, &init_multi).unwrap();
+    assert_eq!(drafter.base_position(slot), 10);
+
+    // 1. Greedy single-graph round 1 (captures absorb graph + chain graph).
+    let verify_multi = DeviceMultiRows {
+        buffer: drafter.executor().scratch.streams_a.raw_address(),
+        context: drafter.executor().context_raw_handle(),
+        first_row: 0,
+        rows: 5,
+    };
+    let queue_chain_tokens = |d: &super::mtp::BatchedMtpDrafter<'_>, toks: &[i32]| {
+        let sg = d.executor().mtp_single_graph.as_ref().unwrap();
+        let bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+        mock::queue_download_contents(sg.chain_tokens_out.address(), bytes);
+    };
+    let accepted = super::mtp::Accepted {
+        count: 1,
+        bonus: 22,
+        emitted: vec![11, 22],
+    };
+    let prev_drafts = [11, 12, 13, 14];
+    queue_chain_tokens(&drafter, &[30, 31, 32, 33]);
+    mock::clear_launches();
+    let mut hooked = Vec::new();
+    let round1 = drafter
+        .draft_next_round_with_hook(
+            &[super::mtp::DraftNextInput {
+                request: slot,
+                accepted: &accepted,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+            &mut |_, ds| hooked = ds.to_vec(),
+        )
+        .unwrap();
+    assert_eq!(round1, vec![vec![30, 31, 32, 33]]);
+    assert_eq!(hooked, vec![30, 31, 32, 33]);
+    // base_position advanced by 2 (10 -> 12); committed_position = 12 + (4 - 1) = 15.
+    assert_eq!(drafter.base_position(slot), 12);
+    assert_eq!(drafter.committed_position(slot).unwrap(), 15);
+    let link_launches: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name == topk_cuda::CHAIN_LINK_KERNEL)
+        .collect();
+    // 4 eager launches + 4 capture launches = 8 launches; inspect first 4 eager launches.
+    assert!(
+        link_launches.len() >= 4,
+        "got {} link launches",
+        link_launches.len()
+    );
+    for (s, (exp_src, exp_adv)) in [(1u64, 1u64), (0, 1), (0, 1), (0, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        let args = &link_launches[s].arguments;
+        assert_eq!(args[15], s as u64, "step_idx mismatch at step {s}");
+        assert_eq!(args[16], exp_src, "src_row mismatch at step {s}");
+        assert_eq!(args[17], 1, "is_greedy must be 1");
+        assert_eq!(args[21], exp_adv, "advance_step mismatch at step {s}");
+    }
+
+    // 2. Greedy single-graph round 2 (same absorb_rows = 2): replays BOTH graphs with ONE sync!
+    queue_chain_tokens(&drafter, &[40, 41, 42, 43]);
+    mock::clear_calls();
+    mock::clear_launches();
+    let round2 = drafter
+        .draft_next_round(
+            &[super::mtp::DraftNextInput {
+                request: slot,
+                accepted: &accepted,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+        )
+        .unwrap();
+    assert_eq!(round2, vec![vec![40, 41, 42, 43]]);
+    assert_eq!(drafter.base_position(slot), 14);
+    assert_eq!(drafter.committed_position(slot).unwrap(), 17);
+    let ops = mock::calls();
+    let graph_launches = ops
+        .iter()
+        .filter(|op| **op == Operation::GraphLaunch)
+        .count();
+    let syncs = ops
+        .iter()
+        .filter(|op| **op == Operation::EventSynchronize)
+        .count();
+    let d2h = ops
+        .iter()
+        .filter(|op| **op == Operation::CopyDeviceToHost)
+        .count();
+    assert_eq!(
+        graph_launches, 2,
+        "expected absorb graph + chain graph replay"
+    );
+    assert_eq!(syncs, 1, "single-graph MTP round must do exactly ONE sync");
+    assert_eq!(
+        d2h, 1,
+        "greedy single-graph round downloads only chain_tokens_out"
+    );
+
+    // 3. Sampled (--draft-sampling) + --adaptive-mtp truncation parity!
+    let sampling = Sampling {
+        temperature: 0.7,
+        top_k: 20,
+        top_p: 0.9,
+        seed: 77,
+        ..Sampling::GREEDY
+    };
+    drafter.set_sampling(slot, sampling).unwrap();
+    drafter
+        .set_adaptive_mtp(Some(super::mtp::AdaptiveMtpConfig {
+            threshold: 0.35,
+            min_drafts: 1,
+        }))
+        .unwrap();
+
+    let queue_chain_sampled =
+        |d: &super::mtp::BatchedMtpDrafter<'_>, toks: &[i32], rows: &[&[(i32, f32)]]| {
+            let sg = d.executor().mtp_single_graph.as_ref().unwrap();
+            let tok_bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+            let am_bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+            let mut vals_bytes = Vec::new();
+            let mut ids_bytes = Vec::new();
+            for row in rows {
+                for idx in 0..TOP_K_MAX {
+                    let (id, logit) = row.get(idx).copied().unwrap_or((0, f32::NEG_INFINITY));
+                    vals_bytes.extend(logit.to_le_bytes());
+                    ids_bytes.extend(id.to_le_bytes());
+                }
+            }
+            mock::queue_download_contents(sg.chain_tokens_out.address(), tok_bytes);
+            mock::queue_download_contents(sg.chain_argmax_out.address(), am_bytes);
+            mock::queue_download_contents(sg.chain_topk_vals_out.address(), vals_bytes);
+            mock::queue_download_contents(sg.chain_topk_ids_out.address(), ids_bytes);
+        };
+
+    // Row 0: p = 0.5 (cum = 0.5 >= 0.35 -> keep); Row 1: p = 0.5 (cum = 0.25 < 0.35 -> stop at 2!)
+    let pair: &[(i32, f32)] = &[(50, 0.0), (51, 0.0)];
+    let pair2: &[(i32, f32)] = &[(52, 0.0), (53, 0.0)];
+    queue_chain_sampled(&drafter, &[50, 52, 50, 52], &[pair, pair2, pair, pair2]);
+    let sampled1 = drafter
+        .draft_next_round(
+            &[super::mtp::DraftNextInput {
+                request: slot,
+                accepted: &accepted,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+        )
+        .unwrap();
+    assert_eq!(
+        sampled1,
+        vec![vec![50, 52]],
+        "adaptive MTP should truncate to 2 drafts"
+    );
+    let props = drafter.take_proposals(slot);
+    assert_eq!(props.len(), 2);
+    // new_base_pos = 14 + 2 = 16 -> draft positions are 18 and 19!
+    assert_eq!(props[0].position, 18);
+    assert_eq!(props[0].token, 50);
+    assert_eq!(props[1].position, 19);
+    assert_eq!(props[1].token, 52);
+
+    // Second sampled round replays with ONE sync and rewind works after truncated adaptive round!
+    queue_chain_sampled(&drafter, &[51, 53, 51, 53], &[pair, pair2, pair, pair2]);
+    mock::clear_calls();
+    let sampled2 = drafter
+        .draft_next_round(
+            &[super::mtp::DraftNextInput {
+                request: slot,
+                accepted: &accepted,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+        )
+        .unwrap();
+    assert_eq!(sampled2, vec![vec![51, 53]]);
+    let ops_s = mock::calls();
+    assert_eq!(
+        ops_s
+            .iter()
+            .filter(|op| **op == Operation::EventSynchronize)
+            .count(),
+        1,
+        "sampled single-graph replay must do exactly ONE sync"
+    );
+    assert_eq!(
+        ops_s
+            .iter()
+            .filter(|op| **op == Operation::GraphLaunch)
+            .count(),
+        2,
+        "sampled single-graph replay must launch absorb + chain graphs"
+    );
+
+    // 4. QSA bucket boundary fallback: position crossing visible_blocks == BLOCK_TOPK (2051)
+    //    must cleanly fall back to step-by-step without failing.
+    let slot_boundary = drafter.admit().unwrap();
+    drafter.set_adaptive_mtp(None).unwrap();
+    // Advance base_position directly to 2048 via prompt absorb in chunks (max_step_tokens=80).
+    let chunk80_ids: Vec<i64> = vec![1; 80];
+    let chunk80_multi = vec![0u16; 80 * HC_WIDTH];
+    for _ in 0..25 {
+        drafter
+            .absorb(slot_boundary, &chunk80_ids, &chunk80_multi)
+            .unwrap();
+    }
+    let rem = vec![1i64; 49];
+    let rem_multi = vec![0u16; 49 * HC_WIDTH];
+    drafter.absorb(slot_boundary, &rem, &rem_multi).unwrap();
+    assert_eq!(drafter.base_position(slot_boundary), 2048);
+    // Next round with absorb_rows = 2 -> new_base_pos = 2050, chain positions 2051..=2053:
+    // visible_blocks(2051) = 513 > 512 while if base=2047 -> new_base=2049, chain 2050..=2052
+    // straddles 2050 (visible=512, scores=0) vs 2051 (visible=513, scores>0)!
+    let slot_straddle = drafter.admit().unwrap();
+    for _ in 0..25 {
+        drafter
+            .absorb(slot_straddle, &chunk80_ids, &chunk80_multi)
+            .unwrap();
+    }
+    drafter
+        .absorb(slot_straddle, &vec![1i64; 48], &vec![0u16; 48 * HC_WIDTH])
+        .unwrap();
+    assert_eq!(drafter.base_position(slot_straddle), 2047);
+    mock::clear_launches();
+    let fallback_drafts = drafter
+        .draft_next_round(
+            &[super::mtp::DraftNextInput {
+                request: slot_straddle,
+                accepted: &accepted,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+        )
+        .unwrap();
+    assert_eq!(fallback_drafts[0].len(), 4);
+    assert!(
+        mock::launches()
+            .iter()
+            .all(|l| l.name != topk_cuda::CHAIN_LINK_KERNEL),
+        "straddling QSA score-bucket boundary must cleanly fall back to step-by-step"
+    );
+    assert_eq!(drafter.base_position(slot_straddle), 2049);
+    assert_eq!(drafter.committed_position(slot_straddle).unwrap(), 2052);
+}

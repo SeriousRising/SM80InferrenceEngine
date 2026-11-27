@@ -380,7 +380,7 @@ impl MtpGlue {
     }
 
     /// `pre_fc_norm_embedding` rows `[tokens, 2560]` for `token_ids`.
-    fn normed_embed(&self, token_ids: &[i64]) -> Result<Vec<u16>, ExecutorError> {
+    pub(crate) fn normed_embed(&self, token_ids: &[i64]) -> Result<Vec<u16>, ExecutorError> {
         for &id in token_ids {
             if !(0..self.vocab).contains(&id) {
                 return Err(ExecutorError::InvalidBatch(format!(
@@ -700,6 +700,11 @@ impl<'ctx> MtpDrafter<'ctx> {
 
     pub fn adaptive_mtp(&self) -> Option<AdaptiveMtpConfig> {
         self.adaptive
+    }
+
+    /// True when `--mtp-single-graph` is enabled on the underlying drafter executor.
+    pub fn single_graph_active(&self) -> bool {
+        self.executor.mtp_single_graph_active()
     }
 
     pub fn base_position(&self) -> i64 {
@@ -1047,6 +1052,11 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
 
     pub fn adaptive_mtp(&self) -> Option<AdaptiveMtpConfig> {
         self.adaptive
+    }
+
+    /// True when `--mtp-single-graph` is enabled on the underlying drafter executor.
+    pub fn single_graph_active(&self) -> bool {
+        self.executor.mtp_single_graph_active()
     }
 
     /// Phases of every [`Self::draft_next_round`] call since the last take.
@@ -1513,6 +1523,15 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 "draft count must be in 1..={MAX_DRAFTS}"
             )));
         }
+        if kind == StepKind::GenerationDecode
+            && inputs.len() == 1
+            && draft_count >= 2
+            && self.single_graph_active()
+            && let Some((drafts, _)) =
+                self.try_draft_single_request_graphed(&inputs[0], draft_count, &mut |_, _| {})?
+        {
+            return Ok(vec![drafts]);
+        }
         let steps = self.absorb_with_mode(inputs, kind)?;
         let absorbed = inputs
             .iter()
@@ -1520,6 +1539,63 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             .zip(steps)
             .collect();
         self.draft_chains_batched(absorbed, draft_count)
+    }
+
+    /// Wave Q24 (`--mtp-single-graph`): runs single-request (`batch == 1`) absorb +
+    /// chained drafts in one GPU graph round with a single host sync. Returns `Ok(None)`
+    /// to fall back cleanly to the step-by-step path when dynamic preconditions do not
+    /// hold (e.g. crossing a QSA bucket boundary).
+    fn try_draft_single_request_graphed(
+        &mut self,
+        input: &DraftBatchInput<'_>,
+        draft_count: usize,
+        on_draft: &mut dyn FnMut(Request, &[i32]),
+    ) -> Result<Option<(Vec<i32>, DraftPhaseTiming)>, ExecutorError> {
+        let slot_index = input.request.slot_index();
+        let base = self.base_positions[slot_index];
+        self.executor.rewind(input.request, base)?;
+        self.proposals[slot_index].clear();
+        let glue_started = Instant::now();
+        let hidden = match input.target_multi {
+            TargetMulti::Host(multi_bf16) => MtpHidden::HostNormed(
+                self.glue
+                    .normed_hidden(input.next_token_ids.len(), multi_bf16)?,
+            ),
+            TargetMulti::Device(rows) => MtpHidden::Device(rows),
+        };
+        let normed_embed_bf16 = self.glue.normed_embed(input.next_token_ids)?;
+        let glue_seconds = glue_started.elapsed().as_secs_f64();
+        let Some(mut round) = self.executor.step_mtp_absorb_and_chain_single_graph(
+            input.request,
+            input.next_token_ids.len(),
+            normed_embed_bf16,
+            hidden,
+            draft_count,
+            glue_seconds,
+        )?
+        else {
+            return Ok(None);
+        };
+        let new_base_pos = base + input.next_token_ids.len() as i64;
+        self.base_positions[slot_index] = new_base_pos;
+        if let Some(adaptive) = self.adaptive
+            && round.is_sampled
+        {
+            let mut cum_conf = [1.0_f32];
+            let mut keep = round.drafts.len();
+            for s in 0..round.drafts.len() {
+                let prob = round.confidences.get(s).copied().unwrap_or(1.0);
+                if should_stop_adaptive(adaptive, s + 1, draft_count, &mut cum_conf, &[prob]) {
+                    keep = s + 1;
+                    break;
+                }
+            }
+            round.drafts.truncate(keep);
+            round.proposals.truncate(keep);
+        }
+        self.proposals[slot_index] = round.proposals;
+        on_draft(input.request, &round.drafts);
+        Ok(Some((round.drafts, round.phases)))
     }
 
     /// Chains drafts from an absorb that has already committed. The first
@@ -1694,6 +1770,15 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 target_multi: TargetMulti::Device(rows),
             })
             .collect();
+        if batch.len() == 1
+            && draft_count >= 2
+            && self.single_graph_active()
+            && let Some((drafts, phases)) =
+                self.try_draft_single_request_graphed(&batch[0], draft_count, on_draft)?
+        {
+            self.round_phases += phases;
+            return Ok(vec![drafts]);
+        }
         let steps = self.absorb_batched(&batch)?;
         self.round_phases.add_step(&steps[0]);
         let absorbed = inputs

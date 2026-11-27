@@ -465,7 +465,17 @@ class MarlinKernelBuildTest(unittest.TestCase):
             compiler.chmod(0o755)
             manifest = build_topk_cuda(root / "out", str(compiler))
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
-            self.assertEqual(len(manifest["kernels"]), 2)
+            self.assertEqual(len(manifest["kernels"]), 3)
+            by_name = {kernel["name"]: kernel for kernel in manifest["kernels"]}
+            self.assertEqual(
+                set(by_name),
+                {"lm_topk_split_cuda", "lm_topk_merge_cuda", "mtp_chain_step_link_cuda"},
+            )
+            self.assertEqual(by_name["mtp_chain_step_link_cuda"]["num_warps"], 4)
+            self.assertEqual(
+                by_name["mtp_chain_step_link_cuda"]["constexprs"],
+                {"TOPK": 64, "HIDDEN_SIZE": 2560, "HC_STREAMS": 4},
+            )
             for kernel in manifest["kernels"]:
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["hidden_arguments"], [])
@@ -475,6 +485,21 @@ class MarlinKernelBuildTest(unittest.TestCase):
             self.assertNotIn("#include <torch", source)
             for kernel in manifest["kernels"]:
                 self.assertIn(kernel["name"], source)
+
+            # Verify Python reference_draft_pick matches sample::draft tie/top-k/top-p/NaN rules.
+            from tools.test_topk_cuda import reference_draft_pick
+
+            tok, _, _ = reference_draft_pick([2.0, 1.0], [10, 20], 99, 0.0, 64, 1.0, 0.5)
+            self.assertEqual(tok, 99)
+            tok_nan, _, _ = reference_draft_pick([float("nan"), 1.0], [10, 20], 77, 1.0, 64, 1.0, 0.5)
+            self.assertEqual(tok_nan, 77)
+            # Equal logits sort by ascending global ID: id 5 precedes id 42.
+            tok_tie, vals_tie, ids_tie = reference_draft_pick(
+                [3.0, 3.0, 1.0], [42, 5, 9], 42, 1.0, 1, 1.0, 0.0
+            )
+            self.assertEqual(tok_tie, 5)
+            self.assertEqual(ids_tie, [5, 42, 9])
+            self.assertEqual(vals_tie, [3.0, 3.0, 1.0])
 
     def test_gdn_cuda_set_has_raw_cuda_abi_and_hashed_cubin(self):
         from tools.gdn_cuda import (

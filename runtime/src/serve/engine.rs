@@ -363,6 +363,8 @@ pub const ENGINE_USAGE: &str = "\
  --marlin-moe-fast-config NAME  optional variant override for --marlin-moe-fast (auto or fast kernel symbol name)\n\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
  --fast-draft-sampling [--topk-cuda-kernels DIR]      coalesced single-sync D2H, graphed uneven batched drafter absorb, Split-V CUDA lm_topk+argmax (opt-in; bit-exact)\n\
+ --mtp-fc-w8a16               quantize MTP input fusion weights (fc_embedding/fc_hidden) to Marlin dense W8A16 and drop BF16 copies (-13 MiB VRAM; requires --mtp and --w8a16-backend marlin; default off)\n\
+ --mtp-single-graph           execute single-request (c1) MTP absorb+chain in one GPU graph with on-device link/sampling (requires --mtp >= 2, --cuda-graph, --fast-draft-sampling, --draft-head w8a16, --draft-vocab; default off)\n\
  --marlin-dense-tiles narrow|wide  dense Marlin calls above 16 rows on 32/48/64-row tiles (default narrow)\n\
  --marlin-dense-fast-decode   Wave Q18 opt-in multi-CTA high-occupancy SM80 M<=8 dense Marlin decode tiles with exact shared memory (requires --w8a16-backend marlin; default off)\n\
  --marlin-dense-decode-config auto|NAME  optional m8 tile override for --marlin-dense-fast-decode (default auto)\n\
@@ -491,6 +493,8 @@ impl EngineConfig {
             "--marlin-moe-fast" => self.options.marlin_moe_fast = true,
             "--marlin-dense-fast-decode" => self.options.marlin_dense_fast_decode = true,
             "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
+            "--mtp-fc-w8a16" => self.options.mtp_fc_w8a16 = true,
+            "--mtp-single-graph" => self.options.mtp_single_graph = true,
             "--cublaslt-autotune-startup" => self.options.cublaslt_autotune_startup = true,
             "--qwen-moe-m32-n256" => self.options.qwen_moe_m32_n256 = true,
             "--qwen-moe-fused-swiglu" => self.options.qwen_moe_fused_swiglu = true,
@@ -1567,6 +1571,36 @@ impl EngineConfig {
         if !self.options.fast_draft_sampling && self.options.topk_cuda_kernels.is_some() {
             return Err("--topk-cuda-kernels requires --fast-draft-sampling".to_owned());
         }
+        if self.options.mtp_fc_w8a16 {
+            if inkling2 {
+                return Err("--mtp-fc-w8a16 is not supported for Inkling2/DSpark".to_owned());
+            }
+            if self.mtp == 0 {
+                return Err("--mtp-fc-w8a16 requires --mtp".to_owned());
+            }
+            if !matches!(self.options.w8a16_backend, W8a16Backend::Marlin) {
+                return Err("--mtp-fc-w8a16 requires --w8a16-backend marlin".to_owned());
+            }
+        }
+        if self.options.mtp_single_graph {
+            if inkling2 {
+                return Err("--mtp-single-graph is not supported for Inkling2/DSpark".to_owned());
+            }
+            if self.mtp < 2 {
+                return Err("--mtp-single-graph requires --mtp 2 or more".to_owned());
+            }
+            if !self.options.cuda_graph {
+                return Err("--mtp-single-graph requires --cuda-graph".to_owned());
+            }
+            if !self.options.fast_draft_sampling {
+                return Err("--mtp-single-graph requires --fast-draft-sampling".to_owned());
+            }
+            if self.options.draft_head != DraftHead::W8a16 || self.draft_vocab_file.is_none() {
+                return Err(
+                    "--mtp-single-graph requires --draft-head w8a16 and --draft-vocab".to_owned(),
+                );
+            }
+        }
         if self.options.kernel_timing && self.options.cuda_graph {
             return Err(
                 "--kernel-timing needs eager steps; drop --cuda-graph for the timing run"
@@ -2157,6 +2191,8 @@ fn mtp_drafter_options(
         qwen_hc_cuda_kernels: config.options.qwen_hc_cuda_kernels.clone(),
         qwen_hc_cuda_max_m: config.options.qwen_hc_cuda_max_m,
         qwen_hc_up_repacked: config.options.qwen_hc_up_repacked,
+        mtp_fc_w8a16: config.options.mtp_fc_w8a16,
+        mtp_single_graph: config.options.mtp_single_graph,
         ..config.options.clone()
     }
 }
@@ -2229,6 +2265,8 @@ pub fn load_engine(
         save_cublaslt_tuning: None,
         fast_ple_stage: config.fast_ple_stage || config.options.fast_ple_stage,
         pp_peer_double_buffer: config.pp_peer_double_buffer || config.options.pp_peer_double_buffer,
+        mtp_fc_w8a16: false,
+        mtp_single_graph: false,
         ..config.options.clone()
     };
     let (rank0, rank1, drafter, shared_cublaslt_tuning) = run_with_prevalidated_packages(
@@ -2282,6 +2320,8 @@ pub fn load_engine(
                 save_cublaslt_tuning: None,
                 fast_ple_stage: false,
                 pp_peer_double_buffer: false,
+                mtp_fc_w8a16: false,
+                mtp_single_graph: false,
                 defer_replaced_lm_head_drop: defer_lm_head_drop,
                 ..config.options.clone()
             };
@@ -9064,6 +9104,76 @@ mod tests {
             drafter_opts.marlin_dense_decode_config.as_deref(),
             Some("marlin_dense_u8_m8_k64_n64_t128_s3")
         );
+
+        // Wave Q24: --mtp-fc-w8a16 and --mtp-single-graph (default off, validated, drafter-only).
+        assert!(!EngineConfig::default().options.mtp_fc_w8a16);
+        assert!(!EngineConfig::default().options.mtp_single_graph);
+        for flag in ["--mtp-fc-w8a16", "--mtp-single-graph"] {
+            assert!(
+                ENGINE_USAGE.lines().any(|line| {
+                    line.trim_start().starts_with(flag) && line.contains("default off")
+                }),
+                "{flag} missing from ENGINE_USAGE"
+            );
+        }
+        let apply_all = |flags: &[&str]| -> Result<EngineConfig, String> {
+            let mut cfg = EngineConfig::default();
+            let mut args = flags.iter().copied().map(str::to_owned);
+            while let Some(arg) = args.next() {
+                assert!(cfg.apply(&arg, &mut args)?);
+            }
+            cfg.finish()?;
+            Ok(cfg)
+        };
+        assert!(apply_all(&["--mtp-fc-w8a16"]).is_err());
+        assert!(apply_all(&["--mtp", "4", "--mtp-package", "mtp.qep", "--mtp-fc-w8a16"]).is_err());
+        assert!(
+            apply_all(&[
+                "--mtp",
+                "4",
+                "--mtp-package",
+                "mtp.qep",
+                "--mtp-single-graph",
+            ])
+            .is_err()
+        );
+        assert!(
+            apply_all(&[
+                "--mtp",
+                "4",
+                "--mtp-package",
+                "mtp.qep",
+                "--cuda-graph",
+                "--fast-draft-sampling",
+                "--draft-head",
+                "w8a16",
+                "--mtp-single-graph",
+            ])
+            .is_err()
+        );
+        let q24 = apply_all(&[
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--w8a16-backend",
+            "marlin",
+            "--cuda-graph",
+            "--fast-draft-sampling",
+            "--draft-head",
+            "w8a16",
+            "--draft-vocab",
+            "vocab.json",
+            "--mtp-fc-w8a16",
+            "--mtp-single-graph",
+        ])
+        .unwrap();
+        assert!(q24.options.mtp_fc_w8a16);
+        assert!(q24.options.mtp_single_graph);
+        let q24_drafter = mtp_drafter_options(&q24, None, None);
+        assert!(q24_drafter.mtp_head);
+        assert!(q24_drafter.mtp_fc_w8a16);
+        assert!(q24_drafter.mtp_single_graph);
 
         // Unit P14: default off, opt-in flag + optional qsa-prefill-cuda-kernels dir.
         assert!(!EngineConfig::default().options.qsa_prefill_fast);

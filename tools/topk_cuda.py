@@ -15,6 +15,10 @@ SOURCE_DIR = ROOT / "kernels" / "topk_cuda"
 
 TOPK_CANDIDATES = 64
 TOPK_MAX_SPLITS = 64
+CHAIN_LINK_THREADS = 128
+CHAIN_LINK_WARPS = 4
+CHAIN_HIDDEN_SIZE = 2560
+CHAIN_HC_STREAMS = 4
 
 SPLIT_ARGUMENTS = [
     ("logits_ptr", "*bf16"),
@@ -33,6 +37,31 @@ MERGE_ARGUMENTS = [
     ("splits", "i32"),
     ("V", "i32"),
     ("mapped", "i32"),
+]
+
+CHAIN_LINK_ARGUMENTS = [
+    ("topk_vals_ptr", "*fp32"),
+    ("topk_ids_ptr", "*i32"),
+    ("argmax_id_ptr", "*i32"),
+    ("id_map_ptr", "*i32"),
+    ("uniform_u_ptr", "*fp64"),
+    ("sampling_params_ptr", "*fp32"),
+    ("vocab_to_local_ptr", "*i32"),
+    ("pre_normed_embed_ptr", "*bf16"),
+    ("attn_input_out_ptr", "*bf16"),
+    ("pending_injection_out_ptr", "*bf16"),
+    ("qsa_positions_ptr", "*i32"),
+    ("chain_tokens_out_ptr", "*i32"),
+    ("chain_topk_vals_out_ptr", "*fp32"),
+    ("chain_topk_ids_out_ptr", "*i32"),
+    ("chain_argmax_out_ptr", "*i32"),
+    ("step_idx", "i32"),
+    ("src_row", "i32"),
+    ("is_greedy", "i32"),
+    ("mapped", "i32"),
+    ("vocab_size", "i32"),
+    ("vocab_len", "i32"),
+    ("advance_step", "i32"),
 ]
 
 
@@ -92,6 +121,23 @@ def build_topk_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
             "num_stages": 1,
             "shared_memory_bytes": 0,
             "grid": "(M, 1, 1)",
+            "cubin": "lm_topk_splitv.cubin",
+            "sha256": digest,
+        },
+        {
+            "name": "mtp_chain_step_link_cuda",
+            "entry_symbol": "mtp_chain_step_link_cuda",
+            "arguments": arguments(CHAIN_LINK_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {
+                "TOPK": TOPK_CANDIDATES,
+                "HIDDEN_SIZE": CHAIN_HIDDEN_SIZE,
+                "HC_STREAMS": CHAIN_HC_STREAMS,
+            },
+            "num_warps": CHAIN_LINK_WARPS,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(1, 1, 1)",
             "cubin": "lm_topk_splitv.cubin",
             "sha256": digest,
         },

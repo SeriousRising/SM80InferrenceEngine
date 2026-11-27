@@ -272,3 +272,156 @@ extern "C" __global__ void __launch_bounds__(THREADS) lm_topk_merge_cuda(
     out_argmax_ptr[row] = (mapped != 0) ? map_ptr[argmax_id] : argmax_id;
   }
 }
+
+namespace {
+
+constexpr int CHAIN_LINK_THREADS = 128;
+constexpr int CHAIN_HIDDEN_SIZE = 2560;
+constexpr int CHAIN_HC_STREAMS = 4;
+constexpr int CHAIN_VEC_COUNT = (CHAIN_HIDDEN_SIZE * 2) / 16;
+
+} // namespace
+
+// Stage 3 (Wave Q24, --mtp-single-graph): On-device MTP chain step link.
+// Grid: (1, 1, 1), Block: (128, 1, 1), 0 B dynamic smem, 0 B local stack/spills.
+//
+// Reads the current step's argmax (and top-64 candidates when is_greedy == 0),
+// selects the next draft token matching runtime/src/executor/sample.rs (f64 softmax
+// + top-k + top-p nucleus + inverse-CDF), records step outputs into fixed chain
+// output buffers, and (when advance_step != 0) copies the pre-normed BF16 embedding
+// row into scratch.attn_input, zeroes scratch.pending_injection[0..4], and advances
+// qsa_positions[0] in place for the next chained step inside the same CUDA graph.
+extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS) mtp_chain_step_link_cuda(
+    const float* __restrict__ topk_vals_ptr,
+    const int32_t* __restrict__ topk_ids_ptr,
+    const int32_t* __restrict__ argmax_id_ptr,
+    const int32_t* __restrict__ id_map_ptr,
+    const double* __restrict__ uniform_u_ptr,
+    const float* __restrict__ sampling_params_ptr,
+    const int32_t* __restrict__ vocab_to_local_ptr,
+    const uint16_t* __restrict__ pre_normed_embed_ptr,
+    uint16_t* __restrict__ attn_input_out_ptr,
+    uint16_t* __restrict__ pending_injection_out_ptr,
+    int32_t* __restrict__ qsa_positions_ptr,
+    int32_t* __restrict__ chain_tokens_out_ptr,
+    float* __restrict__ chain_topk_vals_out_ptr,
+    int32_t* __restrict__ chain_topk_ids_out_ptr,
+    int32_t* __restrict__ chain_argmax_out_ptr,
+    int32_t step_idx,
+    int32_t src_row,
+    int32_t is_greedy,
+    int32_t mapped,
+    int32_t vocab_size,
+    int32_t vocab_len,
+    int32_t advance_step) {
+  const int tid = static_cast<int>(threadIdx.x);
+
+  __shared__ float s_vals[TOPK];
+  __shared__ int32_t s_ids[TOPK];
+  __shared__ double s_weights[TOPK];
+  __shared__ int32_t s_picked_id;
+
+  if (is_greedy == 0 && tid < TOPK) {
+    const float v = topk_vals_ptr[static_cast<size_t>(src_row) * TOPK + tid];
+    int32_t id = topk_ids_ptr[static_cast<size_t>(src_row) * TOPK + tid];
+    if (mapped != 0 && id >= 0 && id < vocab_len) {
+      id = id_map_ptr[id];
+    }
+    s_vals[tid] = v;
+    s_ids[tid] = id;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    const int32_t argmax_id = argmax_id_ptr[src_row];
+    int32_t picked_id = argmax_id;
+    if (is_greedy == 0) {
+      const float top_f32 = s_vals[0];
+      if (isfinite(top_f32)) {
+        // Tie-break equal logits by ascending global vocab ID, matching
+        // runtime/src/executor/sample.rs (`b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))`).
+        for (int i = 1; i < TOPK; ++i) {
+          const float v = s_vals[i];
+          const int32_t id = s_ids[i];
+          int j = i - 1;
+          while (j >= 0 && s_vals[j] == v && s_ids[j] > id) {
+            s_ids[j + 1] = s_ids[j];
+            --j;
+          }
+          s_ids[j + 1] = id;
+        }
+        const double temperature = static_cast<double>(sampling_params_ptr[0]);
+        const double top_p = static_cast<double>(sampling_params_ptr[1]);
+        int32_t kept = static_cast<int32_t>(sampling_params_ptr[2]);
+        if (kept < 1) {
+          kept = 1;
+        } else if (kept > TOPK) {
+          kept = TOPK;
+        }
+        const double top = static_cast<double>(top_f32);
+        double total = 0.0;
+        for (int i = 0; i < kept; ++i) {
+          const double w = exp((static_cast<double>(s_vals[i]) - top) / temperature);
+          s_weights[i] = w;
+          total += w;
+        }
+        const double cutoff = top_p * total;
+        int nucleus_len = 0;
+        double mass = 0.0;
+        for (int i = 0; i < kept; ++i) {
+          mass += s_weights[i];
+          nucleus_len = i + 1;
+          if (mass >= cutoff) {
+            break;
+          }
+        }
+        double draw = uniform_u_ptr[step_idx] * mass;
+        picked_id = s_ids[nucleus_len - 1];
+        for (int i = 0; i < nucleus_len; ++i) {
+          const double w = s_weights[i];
+          if (draw < w) {
+            picked_id = s_ids[i];
+            break;
+          }
+          draw -= w;
+        }
+      }
+    }
+    s_picked_id = picked_id;
+    chain_tokens_out_ptr[step_idx] = picked_id;
+    chain_argmax_out_ptr[step_idx] = argmax_id;
+    if (advance_step != 0) {
+      if (step_idx == 0) {
+        qsa_positions_ptr[0] = qsa_positions_ptr[src_row] + 1;
+      } else {
+        qsa_positions_ptr[0] = qsa_positions_ptr[0] + 1;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (is_greedy == 0 && tid < TOPK) {
+    chain_topk_vals_out_ptr[static_cast<size_t>(step_idx) * TOPK + tid] = s_vals[tid];
+    chain_topk_ids_out_ptr[static_cast<size_t>(step_idx) * TOPK + tid] = s_ids[tid];
+  }
+
+  if (advance_step != 0) {
+    const int32_t picked_id = s_picked_id;
+    int32_t local_idx = 0;
+    if (picked_id >= 0 && picked_id < vocab_size) {
+      const int32_t mapped_local = vocab_to_local_ptr[picked_id];
+      if (mapped_local >= 0 && mapped_local < vocab_len) {
+        local_idx = mapped_local;
+      }
+    }
+    const uint4* __restrict__ src = reinterpret_cast<const uint4*>(
+        pre_normed_embed_ptr + static_cast<size_t>(local_idx) * CHAIN_HIDDEN_SIZE);
+    uint4* __restrict__ dst = reinterpret_cast<uint4*>(attn_input_out_ptr);
+    for (int i = tid; i < CHAIN_VEC_COUNT; i += CHAIN_LINK_THREADS) {
+      dst[i] = src[i];
+    }
+    if (tid < CHAIN_HC_STREAMS) {
+      pending_injection_out_ptr[tid] = 0;
+    }
+  }
+}

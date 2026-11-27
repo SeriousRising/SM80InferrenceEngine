@@ -139,7 +139,11 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::hc_cuda::UP_REPACK_W8A16_KERNEL
         | super::hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL => "hc",
         "ple_gate" | "ple_short_conv" => "ple",
-        "lm_argmax" | "lm_topk" | "lm_topk_split_cuda" | "lm_topk_merge_cuda" => "final_head",
+        "lm_argmax"
+        | "lm_topk"
+        | "lm_topk_split_cuda"
+        | "lm_topk_merge_cuda"
+        | "mtp_chain_step_link_cuda" => "final_head",
         _ => "other",
     }
 }

@@ -11,12 +11,13 @@ use crate::cuda::{Context, DeviceBuffer, Function, LaunchConfig};
 use crate::execution_package::sha256;
 
 use super::manifest::{KernelManifest, KernelSpec};
-use super::{ExecutorError, MAX_FLAT_ROWS, sample};
+use super::{ExecutorError, HC_STREAMS, HIDDEN_SIZE, MAX_FLAT_ROWS, sample};
 
 pub(crate) const SPLIT_KERNEL: &str = "lm_topk_split_cuda";
 pub(crate) const MERGE_KERNEL: &str = "lm_topk_merge_cuda";
+pub(crate) const CHAIN_LINK_KERNEL: &str = "mtp_chain_step_link_cuda";
 
-const KERNEL_NAMES: [&str; 2] = [SPLIT_KERNEL, MERGE_KERNEL];
+const REQUIRED_KERNEL_NAMES: [&str; 2] = [SPLIT_KERNEL, MERGE_KERNEL];
 const MAX_SPLITS: usize = 64;
 
 const SPLIT_ARGS: &[(&str, &str)] = &[
@@ -36,6 +37,31 @@ const MERGE_ARGS: &[(&str, &str)] = &[
     ("splits", "i32"),
     ("V", "i32"),
     ("mapped", "i32"),
+];
+
+const CHAIN_LINK_ARGS: &[(&str, &str)] = &[
+    ("topk_vals_ptr", "*fp32"),
+    ("topk_ids_ptr", "*i32"),
+    ("argmax_id_ptr", "*i32"),
+    ("id_map_ptr", "*i32"),
+    ("uniform_u_ptr", "*fp64"),
+    ("sampling_params_ptr", "*fp32"),
+    ("vocab_to_local_ptr", "*i32"),
+    ("pre_normed_embed_ptr", "*bf16"),
+    ("attn_input_out_ptr", "*bf16"),
+    ("pending_injection_out_ptr", "*bf16"),
+    ("qsa_positions_ptr", "*i32"),
+    ("chain_tokens_out_ptr", "*i32"),
+    ("chain_topk_vals_out_ptr", "*fp32"),
+    ("chain_topk_ids_out_ptr", "*i32"),
+    ("chain_argmax_out_ptr", "*i32"),
+    ("step_idx", "i32"),
+    ("src_row", "i32"),
+    ("is_greedy", "i32"),
+    ("mapped", "i32"),
+    ("vocab_size", "i32"),
+    ("vocab_len", "i32"),
+    ("advance_step", "i32"),
 ];
 
 pub(crate) struct TopkCudaBackend<'ctx> {
@@ -61,19 +87,18 @@ impl<'ctx> TopkCudaBackend<'ctx> {
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
             validate_spec(&spec)?;
-            specs.insert(spec.name.clone(), spec);
+            if specs.insert(spec.name.clone(), spec).is_some() {
+                return Err(ExecutorError::Manifest(
+                    "topk_cuda kernel set has duplicate entries".to_owned(),
+                ));
+            }
         }
-        for name in KERNEL_NAMES {
+        for name in REQUIRED_KERNEL_NAMES {
             if !specs.contains_key(name) {
                 return Err(ExecutorError::Manifest(format!(
                     "topk_cuda kernel set is missing {name}"
                 )));
             }
-        }
-        if specs.len() != KERNEL_NAMES.len() {
-            return Err(ExecutorError::Manifest(
-                "topk_cuda kernel set has unexpected entries".to_owned(),
-            ));
         }
 
         let mut functions = HashMap::new();
@@ -156,12 +181,30 @@ impl<'ctx> TopkCudaBackend<'ctx> {
     pub fn part_nan_buffer(&self) -> &DeviceBuffer<'ctx, i32> {
         &self.part_nan
     }
+
+    pub fn has_chain_link(&self) -> bool {
+        self.functions.contains_key(CHAIN_LINK_KERNEL)
+    }
+
+    pub fn chain_link_function(&self) -> Option<&Function<'ctx>> {
+        self.functions.get(CHAIN_LINK_KERNEL)
+    }
+
+    pub fn chain_link_config(&self) -> Option<LaunchConfig> {
+        let spec = self.specs.get(CHAIN_LINK_KERNEL)?;
+        Some(LaunchConfig::new(
+            [1, 1, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        ))
+    }
 }
 
 fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
-    let expected_args: &[(&str, &str)] = match spec.name.as_str() {
-        SPLIT_KERNEL => SPLIT_ARGS,
-        MERGE_KERNEL => MERGE_ARGS,
+    let (expected_args, expected_warps): (&[(&str, &str)], u32) = match spec.name.as_str() {
+        SPLIT_KERNEL => (SPLIT_ARGS, 8),
+        MERGE_KERNEL => (MERGE_ARGS, 8),
+        CHAIN_LINK_KERNEL => (CHAIN_LINK_ARGS, 4),
         other => {
             return Err(ExecutorError::Manifest(format!(
                 "unexpected topk_cuda kernel {other}"
@@ -174,9 +217,9 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             spec.name
         )));
     }
-    if spec.num_warps != 8 {
+    if spec.num_warps != expected_warps {
         return Err(ExecutorError::Manifest(format!(
-            "{}: expected num_warps=8, found {}",
+            "{}: expected num_warps={expected_warps}, found {}",
             spec.name, spec.num_warps
         )));
     }
@@ -203,7 +246,17 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ExecutorError::Manifest(format!("{}: missing constexpr {key}", spec.name))
         })
     };
-    if get("TOPK")? != sample::TOP_K_MAX as u32 || get("MAX_SPLITS")? != MAX_SPLITS as u32 {
+    if spec.name == CHAIN_LINK_KERNEL {
+        if get("TOPK")? != sample::TOP_K_MAX as u32
+            || get("HIDDEN_SIZE")? != HIDDEN_SIZE as u32
+            || get("HC_STREAMS")? != HC_STREAMS as u32
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: unsupported topk_cuda chain-link geometry",
+                spec.name
+            )));
+        }
+    } else if get("TOPK")? != sample::TOP_K_MAX as u32 || get("MAX_SPLITS")? != MAX_SPLITS as u32 {
         return Err(ExecutorError::Manifest(format!(
             "{}: unsupported topk_cuda geometry",
             spec.name
