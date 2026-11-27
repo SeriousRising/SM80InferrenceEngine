@@ -654,7 +654,7 @@ KERNEL_SETS = {"layer0": kernel_specs, "qsa": qsa_kernel_specs,
                "qsa-parallel": qsa_parallel_kernel_specs, "qsa_cuda": None,
                "qsa_prefill_cuda": None, "qsa_scores_cuda": None,
                "marlin_moe": None, "marlin_moe_fast": None, "marlin_dense": None,
-               "gdn_cuda": None, "hc_cuda": None, "router_cuda": None, "topk_cuda": None,
+               "gdn_cuda": None, "gdn_chunk_cuda": None, "hc_cuda": None, "router_cuda": None, "topk_cuda": None,
                "inkling_moe_cuda": None, "inkling_attn_cuda": None, "inkling_ops_cuda": None}
 
 
@@ -1063,6 +1063,10 @@ def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
         from tools.gdn_cuda import build_gdn_cuda
 
         return build_gdn_cuda(out)
+    if kernel_set == "gdn_chunk_cuda":
+        from tools.gdn_chunk_cuda import build_gdn_chunk_cuda
+
+        return build_gdn_chunk_cuda(out)
     if kernel_set == "hc_cuda":
         from tools.hc_cuda import build_hc_cuda
 
