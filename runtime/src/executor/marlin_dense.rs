@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stream};
 use crate::execution_package::sha256;
 
+use super::grid::Grid;
 use super::manifest::{KernelManifest, KernelSpec};
 use super::{ExecutorError, TensorBuffer};
 
@@ -115,6 +116,7 @@ const PREPROCESS_NAMES: [&str; 4] = [
     "marlin_dense_permute_scales",
     "marlin_zero_i32",
 ];
+const QUANTIZE_BF16_ROWS: &str = "marlin_dense_quantize_bf16_rows";
 
 /// N padded to the largest thread_n tile, so every emitted config can
 /// serve the repacked tensor.
@@ -183,7 +185,8 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
                 )));
             }
         }
-        if specs.len() != GEMM_NAMES.len() + PREPROCESS_NAMES.len() {
+        let optional = usize::from(specs.contains_key(QUANTIZE_BF16_ROWS));
+        if specs.len() != GEMM_NAMES.len() + PREPROCESS_NAMES.len() + optional {
             return Err(ExecutorError::Manifest(
                 "Marlin dense kernel set has unexpected entries".to_owned(),
             ));
@@ -230,7 +233,9 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         }
         let preprocess_specs = specs
             .into_iter()
-            .filter(|(name, _)| PREPROCESS_NAMES.contains(&name.as_str()))
+            .filter(|(name, _)| {
+                PREPROCESS_NAMES.contains(&name.as_str()) || name == QUANTIZE_BF16_ROWS
+            })
             .collect();
         let backend = Self {
             context: ctx,
@@ -286,6 +291,74 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
 
     pub fn locks_buffer(&self) -> &DeviceBuffer<'ctx, i32> {
         &self.locks
+    }
+
+    pub fn has_quantize_bf16_rows(&self) -> bool {
+        self.preprocess_specs.contains_key(QUANTIZE_BF16_ROWS)
+    }
+
+    /// Quantizes a device-resident BF16 [N, K] weight and installs its
+    /// Marlin weight and scales under the suffixed names used by repack_tensor.
+    pub fn quantize_and_repack_bf16_tensor(
+        &self,
+        stream: &Stream<'ctx>,
+        tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
+        weight: &DeviceBuffer<'ctx, u16>,
+        weight_name: &str,
+        scale_name: &str,
+        size_n: usize,
+        size_k: usize,
+    ) -> Result<(), ExecutorError> {
+        if !self.has_quantize_bf16_rows() {
+            return Err(ExecutorError::Manifest(format!(
+                "Marlin dense kernel set is missing {QUANTIZE_BF16_ROWS}; rebuild marlin_dense"
+            )));
+        }
+        if size_n == 0
+            || size_k == 0
+            || !size_k.is_multiple_of(16)
+            || size_n > i32::MAX as usize
+            || padded_n(size_n).saturating_mul(size_k) > i32::MAX as usize
+            || weight.len() != size_n * size_k
+            || weight_name == scale_name
+        {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "invalid Marlin dense BF16 quantization inputs for {weight_name} [{size_n}, {size_k}]"
+            )));
+        }
+        let quantized = self.context.allocate::<i8>(weight.len())?;
+        let scales = self.context.allocate::<f32>(size_n)?;
+        self.launch_preprocess(
+            stream,
+            QUANTIZE_BF16_ROWS,
+            LaunchConfig::one_dimensional(size_n as u32, 128),
+            &[
+                weight.as_arg(),
+                quantized.as_arg(),
+                scales.as_arg(),
+                (size_n as i32).into(),
+                (size_k as i32).into(),
+            ],
+        )?;
+
+        let mut staging = HashMap::from([
+            (weight_name.to_owned(), TensorBuffer::I8(quantized)),
+            (scale_name.to_owned(), TensorBuffer::F32(scales)),
+        ]);
+        self.repack_tensor(
+            stream,
+            &mut staging,
+            weight_name,
+            scale_name,
+            size_n,
+            size_k,
+        )?;
+        for name in [weight_name, scale_name] {
+            let key = format!("{name}{REPACKED_SUFFIX}");
+            let repacked = staging.remove(&key).unwrap();
+            tensors.insert(key, repacked);
+        }
+        Ok(())
     }
 
     /// Repacks one `[size_n, size_k]` int8 weight and its FP32
@@ -557,6 +630,23 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("size_n_padded", "i32"),
             ],
             "marlin_zero_i32" => &[("values", "*i32"), ("count", "i32")],
+            QUANTIZE_BF16_ROWS => {
+                if spec.num_warps != 4
+                    || spec.shared_memory_bytes != 0
+                    || spec.grid != Grid::parse("(N, 1, 1)")?
+                {
+                    return Err(ExecutorError::Manifest(format!(
+                        "invalid launch config for {QUANTIZE_BF16_ROWS}"
+                    )));
+                }
+                &[
+                    ("input", "*bf16"),
+                    ("output_q", "*i8"),
+                    ("output_scales", "*fp32"),
+                    ("size_n", "i32"),
+                    ("size_k", "i32"),
+                ]
+            }
             _ => {
                 return Err(ExecutorError::Manifest(format!(
                     "unknown Marlin dense kernel {}",
@@ -579,6 +669,119 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cuda::ffi::mock::{self, Operation};
+    use serde_json::json;
+
+    #[test]
+    fn bf16_quantization_is_optional_and_repacks_on_device() {
+        let directory = super::super::tests::marlin_dense_kernels();
+        let manifest_path = directory.0.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest["kernels"].as_array().unwrap().len(), 19);
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let weight = ctx.allocate::<u16>(3 * 16).unwrap();
+        let mut tensors = HashMap::from([("q".to_owned(), TensorBuffer::Bf16(weight.share()))]);
+
+        let legacy =
+            MarlinDenseBackend::load(&ctx, &stream, &directory.0, MarlinDenseTiles::Narrow)
+                .unwrap();
+        assert!(!legacy.has_quantize_bf16_rows());
+        mock::clear_launches();
+        assert!(matches!(
+            legacy.quantize_and_repack_bf16_tensor(&stream, &mut tensors, &weight, "q", "s", 3, 16),
+            Err(ExecutorError::Manifest(message)) if message.contains(QUANTIZE_BF16_ROWS)
+        ));
+        assert!(mock::launches().is_empty());
+
+        let entries = manifest["kernels"].as_array_mut().unwrap();
+        let digest = entries
+            .iter()
+            .find(|entry| entry["cubin"] == "repack.cubin")
+            .unwrap()["sha256"]
+            .clone();
+        entries.push(json!({
+            "name": QUANTIZE_BF16_ROWS,
+            "entry_symbol": QUANTIZE_BF16_ROWS,
+            "arguments": [
+                {"name": "input", "type": "*bf16"},
+                {"name": "output_q", "type": "*i8"},
+                {"name": "output_scales", "type": "*fp32"},
+                {"name": "size_n", "type": "i32"},
+                {"name": "size_k", "type": "i32"}
+            ],
+            "hidden_arguments": [], "constexprs": {},
+            "num_warps": 4, "num_stages": 4, "shared_memory_bytes": 0,
+            "grid": "(N, 1, 1)", "cubin": "repack.cubin", "sha256": digest
+        }));
+        assert_eq!(entries.len(), 20);
+        std::fs::write(manifest_path, manifest.to_string()).unwrap();
+        let backend =
+            MarlinDenseBackend::load(&ctx, &stream, &directory.0, MarlinDenseTiles::Narrow)
+                .unwrap();
+        assert!(backend.has_quantize_bf16_rows());
+        mock::clear_launches();
+        mock::clear_calls();
+        assert!(matches!(
+            backend.quantize_and_repack_bf16_tensor(
+                &stream,
+                &mut tensors,
+                &weight,
+                "q",
+                "s",
+                4,
+                16
+            ),
+            Err(ExecutorError::InvalidPackage(_))
+        ));
+        assert!(mock::calls().is_empty());
+        backend
+            .quantize_and_repack_bf16_tensor(&stream, &mut tensors, &weight, "q", "s", 3, 16)
+            .unwrap();
+
+        let launches = mock::launches();
+        assert_eq!(
+            launches
+                .iter()
+                .map(|launch| launch.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                QUANTIZE_BF16_ROWS,
+                "marlin_dense_pack_u8",
+                "marlin_dense_repack_u8",
+                "marlin_dense_permute_scales",
+            ]
+        );
+        let quantize = &launches[0];
+        assert_eq!(quantize.grid, [3, 1, 1]);
+        assert_eq!(quantize.block, [128, 1, 1]);
+        assert_eq!(quantize.shared_memory_bytes, 0);
+        assert_eq!(quantize.arguments[0], weight.address());
+        assert_eq!(&quantize.arguments[3..], &[3, 16]);
+        assert_eq!(quantize.arguments[1], launches[1].arguments[0]);
+        assert_eq!(quantize.arguments[2], launches[3].arguments[0]);
+        assert_eq!(&launches[1].arguments[2..], &[3, 16, 128]);
+        assert_eq!(&launches[2].arguments[2..], &[16, 128]);
+        assert_eq!(&launches[3].arguments[2..], &[3, 128]);
+        assert!(
+            matches!(&tensors["q"], TensorBuffer::Bf16(buf) if buf.address() == weight.address())
+        );
+        assert!(matches!(&tensors["q.marlin"], TensorBuffer::U8(buf) if buf.len() == 128 * 16));
+        assert!(matches!(&tensors["s.marlin"], TensorBuffer::Bf16(buf) if buf.len() == 128));
+        assert_eq!(tensors.len(), 3);
+        let calls = mock::calls();
+        assert!(!calls.contains(&Operation::CopyDeviceToHost));
+        assert!(!calls.contains(&Operation::CopyHostToDevice));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|&&op| op == Operation::MemoryFree)
+                .count(),
+            3
+        );
+    }
 
     #[test]
     fn cache_sizes_match_vllm_formula() {

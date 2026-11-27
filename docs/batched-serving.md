@@ -1790,7 +1790,7 @@ docker run --rm --network none --env NVCC=/usr/local/cuda/bin/nvcc --entrypoint 
 #    It ends with a narrow vs wide microsecond table (qkvz and 65664).
 docker run --rm --network none --gpus all --entrypoint /opt/v/bin/python \
   -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
-  tools/test_marlin_dense.py --kernels build/kernels/marlin_dense_sss --device 0 --bench 50 \
+  tools/test_marlin_dense.py --execute --kernels build/kernels/marlin_dense_sss --device 0 --bench 50 \
   | tee .local/timing/sss-device-test.txt
 ```
 

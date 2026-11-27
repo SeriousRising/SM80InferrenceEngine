@@ -8,7 +8,7 @@ use crate::execution_package::sha256;
 static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
 const REAL_MANIFEST: &str = include_str!("../../../docs/kernels-layer0.manifest.json");
 
-struct Directory(PathBuf);
+pub(super) struct Directory(pub(super) PathBuf);
 
 impl Directory {
     fn new() -> Self {
@@ -418,7 +418,7 @@ fn marlin_kernels() -> Directory {
     directory
 }
 
-fn marlin_dense_kernels() -> Directory {
+pub(super) fn marlin_dense_kernels() -> Directory {
     let directory = Directory::new();
     let gemm_arguments = serde_json::json!([
         {"name":"A","type":"*bf16"}, {"name":"B","type":"*u8"},

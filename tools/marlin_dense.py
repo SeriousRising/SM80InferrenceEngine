@@ -77,6 +77,7 @@ GEMM_CONFIGS = [
     for suffix, thread_k, thread_n, threads in WIDE_THREAD_CONFIGS
 ]
 
+QUANTIZE_BF16_ROWS = "marlin_dense_quantize_bf16_rows"
 PREPROCESS_CONFIGS = [
     (
         "marlin_dense_pack_u8",
@@ -84,6 +85,7 @@ PREPROCESS_CONFIGS = [
          ("size_k", "i32"), ("size_n_padded", "i32")],
         8,
         0,
+        "(1, 1, 1)",
     ),
     (
         "marlin_dense_repack_u8",
@@ -91,6 +93,7 @@ PREPROCESS_CONFIGS = [
          ("size_n", "i32")],
         8,
         8192,
+        "(1, 1, 1)",
     ),
     (
         "marlin_dense_permute_scales",
@@ -98,8 +101,17 @@ PREPROCESS_CONFIGS = [
          ("size_n_padded", "i32")],
         8,
         0,
+        "(1, 1, 1)",
     ),
-    ("marlin_zero_i32", [("values", "*i32"), ("count", "i32")], 4, 0),
+    ("marlin_zero_i32", [("values", "*i32"), ("count", "i32")], 4, 0, "(1, 1, 1)"),
+    (
+        QUANTIZE_BF16_ROWS,
+        [("input", "*bf16"), ("output_q", "*i8"), ("output_scales", "*fp32"),
+         ("size_n", "i32"), ("size_k", "i32")],
+        4,
+        0,
+        "(N, 1, 1)",
+    ),
 ]
 
 
@@ -114,6 +126,8 @@ def kernel_entry(
     warps: int,
     shared: int,
     constexprs: dict[str, int] | None = None,
+    *,
+    grid: str = "(1, 1, 1)",
 ) -> dict[str, Any]:
     return {
         "name": name,
@@ -124,7 +138,7 @@ def kernel_entry(
         "num_warps": warps,
         "num_stages": STAGES,
         "shared_memory_bytes": shared,
-        "grid": "(1, 1, 1)",
+        "grid": grid,
         "cubin": cubin,
         "sha256": hashlib.sha256(cubin.encode()).hexdigest(),
     }
@@ -183,8 +197,8 @@ def build_marlin_dense(out: Path, nvcc: str | None = None) -> dict[str, Any]:
         )
         entry["sha256"] = digests["marlin_dense.cubin"]
         kernels.append(entry)
-    for name, args, warps, shared in PREPROCESS_CONFIGS:
-        entry = kernel_entry(name, "repack.cubin", args, warps, shared)
+    for name, args, warps, shared, grid in PREPROCESS_CONFIGS:
+        entry = kernel_entry(name, "repack.cubin", args, warps, shared, grid=grid)
         entry["sha256"] = digests["repack.cubin"]
         kernels.append(entry)
 

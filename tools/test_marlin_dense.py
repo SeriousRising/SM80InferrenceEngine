@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""SM80 dense Marlin W8A16 checks; run in the serving image.
+"""Check the dense Marlin manifest on CPU. Pass --execute for SM80 device checks.
 
-Verifies the load-time conversion byte-exactly against upstream's
-Python prep when vLLM is importable (gptq_marlin_repack +
+Checks BF16 row quantization against an exact CPU reference on Qwen projection
+shapes and numerical edge cases. Verifies the load-time conversion against
+upstream's Python prep when vLLM is importable (gptq_marlin_repack +
 marlin_permute_scales), then compares the Marlin GEMM against the
 existing Triton W8A16 kernel and a float reference at M=1..5 and 16
 for the qkvz shape [16384 x 2560] and a padded draft-head shape
@@ -23,12 +24,15 @@ import ctypes
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
-
-import torch
+import tempfile
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+from tools.marlin_dense import QUANTIZE_BF16_ROWS, build_marlin_dense
 
 QKVZ_N, K = 16384, 2560
 PAD_N = 1000
@@ -36,6 +40,35 @@ PAD_N = 1000
 DRAFT_NS = (65664, 248320)
 WIDE_MS = (17, 24, 32, 40, 48, 64, 65, 80)
 MAX_M, WIDE_M = 16, 64
+
+
+def check_quantize_manifest():
+    def mock_cubin(_nvcc, source, output):
+        output.write_bytes(source.name.encode())
+
+    with tempfile.TemporaryDirectory() as tmp, patch(
+        "tools.marlin_dense.compile_cubin", side_effect=mock_cubin
+    ):
+        directory = Path(tmp)
+        manifest = build_marlin_dense(directory, nvcc="mock")
+        assert len(manifest["kernels"]) == 20
+        spec, = [k for k in manifest["kernels"] if k["name"] == QUANTIZE_BF16_ROWS]
+        assert spec["entry_symbol"] == QUANTIZE_BF16_ROWS
+        assert spec["cubin"] == "repack.cubin"
+        assert spec["sha256"] == hashlib.sha256((directory / spec["cubin"]).read_bytes()).hexdigest()
+        assert spec["num_warps"] == 4
+        assert spec["shared_memory_bytes"] == 0
+        assert spec["grid"] == "(N, 1, 1)"
+        assert [(arg["name"], arg["type"]) for arg in spec["arguments"]] == [
+            ("input", "*bf16"), ("output_q", "*i8"), ("output_scales", "*fp32"),
+            ("size_n", "i32"), ("size_k", "i32"),
+        ]
+    source = (ROOT / "kernels/marlin_dense/repack.cu").read_text()
+    assert re.search(
+        rf'extern "C" __global__ __launch_bounds__\(128\) void {QUANTIZE_BF16_ROWS}\(',
+        source,
+    )
+    print("PASS BF16 row quantization manifest, ABI, and SM80 launch shape", flush=True)
 
 
 class Driver:
@@ -108,6 +141,72 @@ def launch(driver, functions, name, grid, block, shared, arguments, stream):
 
 def padded_n(size_n):
     return (size_n + 127) // 128 * 128
+
+
+def reference_quantize_rows(bits):
+    """Match quantize_w8a16_rows with FP32 division and ties-to-even rounding."""
+    import numpy as np
+
+    weight = (bits.astype(np.uint32) << 16).view(np.float32)
+    magnitudes = np.abs(weight)
+    magnitudes[np.isnan(magnitudes)] = 0.0
+    maxima = magnitudes.max(axis=1, initial=np.float32(1e-8))
+    scales = maxima / np.float32(127.0)
+    with np.errstate(invalid="ignore"):
+        quantized = np.rint(weight / scales[:, None])
+    np.clip(quantized, -127, 127, out=quantized)
+    np.nan_to_num(quantized, copy=False, nan=0.0)
+    return quantized.astype(np.int8), scales
+
+
+def check_quantization(driver, functions, stream, device):
+    generator = torch.Generator().manual_seed(20261126)
+    shapes = (
+        ("gdn_out", 2560, 6144),
+        ("in_proj_ba", 96, 2560),
+        ("shared_gate_up", 1280, 2560),
+        ("shared_down", 2560, 640),
+        ("qsa", 13952, 2560),
+        ("hc_down", 336, 10240),
+        ("hc_up", 10240, 320),
+    )
+
+    def check(label, weight, input_offset=0, output_offset=0):
+        size_n, size_k = weight.shape
+        storage = torch.empty(weight.numel() + input_offset, dtype=torch.bfloat16, device=device)
+        weight_gpu = storage[input_offset:].view_as(weight)
+        weight_gpu.copy_(weight)
+        storage_q = torch.empty(weight.numel() + output_offset, dtype=torch.int8, device=device)
+        actual_q = storage_q[output_offset:].view_as(weight)
+        actual_scales = torch.empty(size_n, dtype=torch.float32, device=device)
+        launch(driver, functions, QUANTIZE_BF16_ROWS, (size_n, 1, 1), 128, 0,
+               [weight_gpu, actual_q, actual_scales, size_n, size_k], stream)
+        expected_q, expected_scales = reference_quantize_rows(weight.view(torch.int16).numpy())
+        assert torch.equal(actual_q.cpu(), torch.from_numpy(expected_q)), f"{label}: int8 mismatch"
+        assert torch.equal(actual_scales.cpu().view(torch.int32),
+                           torch.from_numpy(expected_scales).view(torch.int32)), \
+            f"{label}: FP32 scale bits mismatch"
+        print(f"PASS BF16 row quantization {label} [{size_n}, {size_k}]: "
+              "exact int8 weights and FP32 scale bits", flush=True)
+
+    for name, size_n, size_k in shapes:
+        weights = torch.randn((size_n, size_k), generator=generator)
+        weights *= torch.exp2(torch.randint(-40, 40, (size_n, 1), generator=generator).float())
+        check(name, weights.to(torch.bfloat16))
+
+    edge = torch.tensor([
+        [0.0] * 8,
+        [1e-9, -2e-9, 1e-40, -1e-40, 0.0, 0.0, 0.0, 0.0],
+        [127.0, 0.5, 1.5, -2.5, -127.0, -0.5, -1.5, 2.5],
+        [float("nan"), float("nan"), -1.0, 2.0, 0.0, 0.0, 0.0, 0.0],
+        [float("nan")] * 8,
+        [float("inf"), -float("inf"), 123.0, -1.0, 0.0, 0.0, 0.0, 0.0],
+    ], dtype=torch.bfloat16)
+    edge.view(torch.int16)[3, 0] = 0x7f81  # Signaling BF16 NaN.
+    check("aligned edges", edge)
+    check("unaligned input", edge, input_offset=1)
+    check("unaligned output", edge, output_offset=1)
+    check("odd row width", edge[:, :7].contiguous())
 
 
 def repack(driver, functions, weight_i8, scales_f32, sms, stream):
@@ -403,17 +502,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernels", type=Path, default=ROOT / "build/kernels/marlin_dense")
     parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--execute", action="store_true", help="run the SM80 device checks")
     parser.add_argument("--bench", type=int, default=50,
                         help="timing reps per M for the narrow vs wide table (0 skips it)")
     args = parser.parse_args()
+    check_quantize_manifest()
+    if not args.execute:
+        return
+
+    global torch
+    import torch
+
     torch.cuda.set_device(args.device)
     torch.cuda.init()
     assert torch.cuda.get_device_capability(args.device) == (8, 0)
     driver = Driver()
     _, functions = driver.modules(args.kernels)
+    if QUANTIZE_BF16_ROWS not in functions:
+        parser.error(f"rebuild {args.kernels} to test {QUANTIZE_BF16_ROWS}")
     sms = driver.attribute(args.device, 16)
     max_shared = driver.attribute(args.device, 97)
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+    check_quantization(driver, functions, stream, args.device)
     check_preprocessing(driver, functions, sms, stream, args.device)
     check_gemm(driver, functions, sms, max_shared, stream, args.device)
     print("PASS dense Marlin W8A16 M=1..5,16 against Triton W8A16 and the float reference",

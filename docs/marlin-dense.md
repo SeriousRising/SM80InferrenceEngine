@@ -104,6 +104,7 @@ near-tie generation comparison.
 
 ## Build and device test
 
+Run `python3 tools/test_marlin_dense.py` to check the manifest on CPU.
 From the repository root on VM131, in an approved execution window:
 
 ```sh
@@ -112,12 +113,13 @@ docker run --rm --network none --env NVCC=/usr/local/cuda/bin/nvcc --entrypoint 
   -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
   tools/build_kernels.py --set marlin_dense --out build/kernels/marlin_dense
 
+# BF16 row quantization vs the CPU reference across Qwen projection shapes.
 # Byte-exact pack/repack/scales vs upstream prep (when vLLM is importable),
 # then Marlin vs Triton W8A16 vs float reference at M=1..5,16 for the qkvz
 # shape and a padded draft-head shape (N=1000 -> 1024).
 docker run --rm --network none --gpus all --entrypoint /opt/v/bin/python \
   -v "$PWD:/repo" -w /repo qwen38-pp2:rebuilt \
-  tools/test_marlin_dense.py --kernels build/kernels/marlin_dense --device 0
+  tools/test_marlin_dense.py --execute --kernels build/kernels/marlin_dense --device 0
 ```
 
 ## Both-rank performance A/B

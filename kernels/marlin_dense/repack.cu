@@ -36,6 +36,95 @@
 #include <cuda_bf16.h>
 #include <cstdint>
 
+namespace {
+
+__device__ __forceinline__ float bf16_pair_max(uint32_t bits) {
+  return fmaxf(fabsf(__uint_as_float(bits << 16)),
+               fabsf(__uint_as_float(bits & 0xffff0000u)));
+}
+
+__device__ __forceinline__ int8_t quantize_bf16_value(float value, float scale) {
+  const float rounded = rintf(__fdiv_rn(value, scale));
+  return isnan(rounded)
+      ? 0
+      : static_cast<int8_t>(fminf(127.0f, fmaxf(-127.0f, rounded)));
+}
+
+__device__ __forceinline__ uint32_t quantize_bf16_pair(uint32_t bits, float scale) {
+  const uint8_t lo = quantize_bf16_value(__uint_as_float(bits << 16), scale);
+  const uint8_t hi =
+      quantize_bf16_value(__uint_as_float(bits & 0xffff0000u), scale);
+  return lo | (static_cast<uint32_t>(hi) << 8);
+}
+
+}  // namespace
+
+extern "C" __global__ __launch_bounds__(128) void marlin_dense_quantize_bf16_rows(
+    const uint16_t* __restrict__ input, int8_t* __restrict__ output_q,
+    float* __restrict__ output_scales, int size_n, int size_k) {
+  const unsigned n = blockIdx.x;
+  if (n >= static_cast<unsigned>(size_n)) return;
+  const size_t row_offset = static_cast<size_t>(n) * size_k;
+  const uint16_t* row = input + row_offset;
+  int8_t* row_q = output_q + row_offset;
+  const bool vector_load = size_k % 8 == 0 &&
+                           reinterpret_cast<uintptr_t>(row) % 16 == 0;
+  const uint4* row_vectors = reinterpret_cast<const uint4*>(row);
+  const unsigned width = size_k;
+  const unsigned tid = threadIdx.x;
+  float maximum = 0.0f;
+
+  if (vector_load) {
+    for (unsigned k = tid; k < width / 8; k += 128) {
+      const uint4 bits = row_vectors[k];
+      maximum = fmaxf(maximum, bf16_pair_max(bits.x));
+      maximum = fmaxf(maximum, bf16_pair_max(bits.y));
+      maximum = fmaxf(maximum, bf16_pair_max(bits.z));
+      maximum = fmaxf(maximum, bf16_pair_max(bits.w));
+    }
+  } else {
+    for (unsigned k = tid; k < width; k += 128) {
+      maximum = fmaxf(maximum, fabsf(__uint_as_float(uint32_t{row[k]} << 16)));
+    }
+  }
+
+  __shared__ float warp_max[4];
+  for (int delta = 16; delta > 0; delta /= 2) {
+    maximum = fmaxf(maximum, __shfl_down_sync(0xffffffffu, maximum, delta));
+  }
+  if (tid % 32 == 0) warp_max[tid / 32] = maximum;
+  __syncthreads();
+
+  maximum = fmaxf(fmaxf(warp_max[0], warp_max[1]),
+                  fmaxf(warp_max[2], warp_max[3]));
+  const float scale = __fdiv_rn(fmaxf(maximum, 1e-8f), 127.0f);
+  if (tid == 0) output_scales[n] = scale;
+
+  if (vector_load) {
+    const bool vector_store = reinterpret_cast<uintptr_t>(row_q) % 8 == 0;
+    for (unsigned k = tid; k < width / 8; k += 128) {
+      const uint4 bits = row_vectors[k];
+      const uint2 quantized = make_uint2(
+          quantize_bf16_pair(bits.x, scale) | (quantize_bf16_pair(bits.y, scale) << 16),
+          quantize_bf16_pair(bits.z, scale) | (quantize_bf16_pair(bits.w, scale) << 16));
+      if (vector_store) {
+        reinterpret_cast<uint2*>(row_q)[k] = quantized;
+      } else {
+        uint8_t* bytes = reinterpret_cast<uint8_t*>(row_q) + k * 8;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          bytes[i] = quantized.x >> (8 * i);
+          bytes[i + 4] = quantized.y >> (8 * i);
+        }
+      }
+    }
+  } else {
+    for (unsigned k = tid; k < width; k += 128) {
+      row_q[k] = quantize_bf16_value(__uint_as_float(uint32_t{row[k]} << 16), scale);
+    }
+  }
+}
+
 extern "C" __global__ void marlin_dense_pack_u8(
     const int8_t* __restrict__ input, uint32_t* __restrict__ output,
     int size_n, int size_k, int size_n_padded) {
