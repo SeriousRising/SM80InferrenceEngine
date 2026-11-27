@@ -17879,6 +17879,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
     let expected_delta = (Scratch::device_bytes(ScratchConfig {
         layers: 1,
         final_head: false,
+        head_vocab_rows: VOCAB_SIZE,
         diagnostics: false,
         fused_gdn: false,
         gdn_chunk_cuda: false,
@@ -17891,6 +17892,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
     }) - Scratch::device_bytes(ScratchConfig {
         layers: 1,
         final_head: false,
+        head_vocab_rows: VOCAB_SIZE,
         diagnostics: false,
         fused_gdn: false,
         gdn_chunk_cuda: false,
@@ -21975,6 +21977,483 @@ fn gdn_chunk_cuda_dispatch_scratch_and_mtp_drafter_hc_v2_and_lm_head_footprint()
     );
     drafter.commit(d_req, 0).unwrap();
     drafter.release(d_req).unwrap();
+
+    // Also verify QwenHcCudaMode::W8a16 on the layer-48 MTP drafter: all 3 HC blocks
+    // (attn, mlp, head) use hc_cuda v2 W8A16 kernels at M=1.
+    let drafter_w8_opts = ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        host_dir: Some(glue_dir.0.clone()),
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        hc_kernels: HcKernels::FusedExact,
+        qwen_hc_cuda: QwenHcCudaMode::W8a16,
+        qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+        gdn_kernels: GdnKernels::CudaChunk,
+        max_step_tokens: Some(256),
+        ..ExecutorOptions::default()
+    };
+    let (drafter_w8_opts, _) = open_host_tensors(&mtp_pkg, &drafter_w8_opts).unwrap();
+    let mut drafter_w8 = load_with(&ctx_mtp, &mtp_pkg, &directory, &drafter_w8_opts).unwrap();
+    assert!(drafter_w8.gdn_chunk_cuda.is_none());
+    assert!(drafter_w8.scratch.gdn_chunk_w.is_none());
+    drafter_w8
+        .install_shared_lm_head(donor_lm_head(&ctx_mtp, &directory))
+        .unwrap();
+    let d_req_w8 = drafter_w8.acquire().unwrap();
+    drafter_w8.initialize_fresh(d_req_w8).unwrap();
+    mock::clear_launches();
+    let _ = drafter_w8
+        .bench_step_generation(&[decode(d_req_w8, 1)])
+        .unwrap();
+    let drafter_w8_launches = mock::launches();
+    assert_eq!(
+        drafter_w8_launches
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+            .count(),
+        3
+    );
+    assert_eq!(
+        drafter_w8_launches
+            .iter()
+            .filter(|l| l.name == hc_cuda::DOWN_W8A16_FUSED_KERNEL)
+            .count(),
+        3
+    );
+    assert_eq!(
+        drafter_w8_launches
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_KERNEL)
+            .count(),
+        3
+    );
+    assert!(
+        !drafter_w8_launches
+            .iter()
+            .any(|l| l.name == hc_cuda::DOWN_BF16_FUSED_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_BF16_KERNEL)
+    );
+    drafter_w8.commit(d_req_w8, 0).unwrap();
+    drafter_w8.release(d_req_w8).unwrap();
+}
+
+#[test]
+fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging() {
+    use super::mtp::{BatchedMtpDrafter, DraftBatchInput, MtpDrafter, TargetMulti};
+
+    let (glue_dir, glue_records) = mtp_glue_directory_with(true);
+    let mtp_pkg = mtp_package(&glue_records);
+    let directory = kernels();
+    let qsa_dir = qsa_kernels();
+    let dense_dir = marlin_dense_kernels_with_quantizer();
+
+    // 1) MTP drafter VRAM footprint at max_step_tokens = 2048:
+    //    - `fused_gdn` scratch is gated by `has_gdn` -> 0 B workspace (1-element placeholders)
+    //      on QSA-only layer 48 (~32.75 MiB saved).
+    //    - `head_logits` sizes to `head_logits_rows * head_vocab_rows`:
+    //      with `draft_vocab = 65664` + `--qwen-prefill-last-logits`, `80 * 65664 * 2 B`
+    //      = 10.02 MiB (<= 20 MiB) instead of `2048 * 248320 * 2 B` = 970.00 MiB!
+    let vocab_65664 = Arc::new(DraftVocab::new((0..65_664).collect()).unwrap());
+    assert_eq!(vocab_65664.len(), 65_664);
+
+    let ctx_vram = context();
+    let compact_opts = ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        draft_head: DraftHead::W8a16,
+        draft_vocab: Some(Arc::clone(&vocab_65664)),
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_dir.0.clone()),
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        gdn_kernels: GdnKernels::CudaChunk,
+        max_step_tokens: Some(MAX_LARGE_STEP_TOKENS),
+        qwen_prefill_last_logits: true,
+        qwen_slim_scratch: true,
+        ..ple_options(&mtp_pkg, &glue_dir)
+    };
+    let compact_exec = load_range(&ctx_vram, &mtp_pkg, &directory, &compact_opts).unwrap();
+    assert_eq!(compact_exec.scratch.prepared_q.len(), 1);
+    assert_eq!(compact_exec.scratch.prepared_k.len(), 1);
+    assert_eq!(compact_exec.scratch.decay.len(), 1);
+    assert_eq!(compact_exec.scratch.beta.len(), 1);
+    assert_eq!(
+        compact_exec.scratch.head_logits.len(),
+        MAX_STEP_TOKENS * 65_664
+    );
+    let compact_head_logits_bytes = compact_exec.scratch.head_logits.len() * size_of::<u16>();
+    assert!(
+        compact_head_logits_bytes <= 20 * 1024 * 1024,
+        "compact MTP head_logits must be <= 20 MiB, got {compact_head_logits_bytes} B"
+    );
+
+    // Compare against uncompacted BF16 full-vocab (same layer 48, 2048 tokens, last-logits off):
+    let full_opts = ExecutorOptions {
+        draft_head: DraftHead::Bf16,
+        draft_vocab: None,
+        qwen_prefill_last_logits: false,
+        ..compact_opts.clone()
+    };
+    let full_exec = load_range(&ctx_vram, &mtp_pkg, &directory, &full_opts).unwrap();
+    assert_eq!(
+        full_exec.scratch.head_logits.len(),
+        MAX_LARGE_STEP_TOKENS * VOCAB_SIZE
+    );
+    let saved_bytes = full_exec
+        .footprint
+        .step_scratch
+        .saturating_sub(compact_exec.footprint.step_scratch);
+    assert_eq!(
+        saved_bytes,
+        (MAX_LARGE_STEP_TOKENS * VOCAB_SIZE - MAX_STEP_TOKENS * 65_664) * size_of::<u16>()
+    );
+    assert!(
+        saved_bytes > 950 * 1024 * 1024,
+        "expected >950 MiB head_logits savings at M=2048, got {saved_bytes}"
+    );
+    // Also verify `fused_gdn` gating saves `2048 * 4192 * 4 - 16` bytes on QSA-only layer 48
+    // in `Scratch::device_bytes`.
+    let gdn_scratch_with = Scratch::device_bytes(ScratchConfig {
+        layers: 1,
+        final_head: true,
+        head_vocab_rows: 65_664,
+        diagnostics: false,
+        fused_gdn: true,
+        gdn_chunk_cuda: false,
+        small_gemm_fused: false,
+        flat: MAX_LARGE_STEP_TOKENS,
+        slim: true,
+        splitk_partials_elems: 1,
+        prefill_last_logits_compact: true,
+        int8_padded_rows: 0,
+    });
+    let gdn_scratch_without = Scratch::device_bytes(ScratchConfig {
+        layers: 1,
+        final_head: true,
+        head_vocab_rows: 65_664,
+        diagnostics: false,
+        fused_gdn: false,
+        gdn_chunk_cuda: false,
+        small_gemm_fused: false,
+        flat: MAX_LARGE_STEP_TOKENS,
+        slim: true,
+        splitk_partials_elems: 1,
+        prefill_last_logits_compact: true,
+        int8_padded_rows: 0,
+    });
+    assert_eq!(
+        gdn_scratch_with - gdn_scratch_without,
+        (MAX_LARGE_STEP_TOKENS * (2 * 2048 + 2 * 48) - 4) * size_of::<f32>()
+    );
+
+    // 2) Mid-prompt MTP prefill absorb skips `lm_head` + `lm_argmax` cleanly, while final
+    //    prefill chunk (`want_drafts == true`) runs `lm_head` only on each request's last row
+    //    and produces bit-exact identical draft tokens (both W8A16 pruned Marlin and BF16).
+    let small_vocab = Arc::new(DraftVocab::new((0..40).map(|i| 10 + i).collect()).unwrap());
+    let ctx_head = context();
+    let weights_dir = Directory::new();
+    let first_word = [0u8, 0u8];
+    std::fs::write(weights_dir.0.join("lm_head.bin"), first_word).unwrap();
+    let lm_head_bytes = (VOCAB_SIZE * HIDDEN_SIZE * 2) as u64;
+    let zero_tail = lm_head_bytes - first_word.len() as u64;
+    let mut donor_tensors: Vec<_> = TENSOR_SPECS
+        .iter()
+        .map(|spec| {
+            (
+                format!("layers.47.{}", spec.name),
+                spec.dtype,
+                vec![1],
+                vec![0; spec.dtype.byte_width() as usize],
+            )
+        })
+        .collect();
+    for spec in HEAD_TENSOR_SPECS {
+        if spec.name == "lm_head.weight" {
+            continue;
+        }
+        donor_tensors.push((
+            spec.name.to_owned(),
+            spec.dtype,
+            vec![1],
+            vec![0; spec.dtype.byte_width() as usize],
+        ));
+    }
+    let donor_rank1_pkg = build_package(
+        &donor_tensors,
+        &[
+            "shape gdn_decode 47 1 16 4".to_owned(),
+            format!(
+                "device_tensor lm_head.weight bf16 {VOCAB_SIZE},{HIDDEN_SIZE} row-major 1 {zero_tail}"
+            ),
+            format!(
+                "device_range lm_head.weight lm_head.bin 0 {} {}",
+                first_word.len(),
+                digest_hex(sha256(&first_word).as_bytes())
+            ),
+            "provenance lm_head.weight host-copy synthetic.source".to_owned(),
+        ],
+    );
+    let donor_opts = ExecutorOptions {
+        final_head: true,
+        host_dir: Some(weights_dir.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let (donor_opts, _) = open_host_tensors(&donor_rank1_pkg, &donor_opts).unwrap();
+    let donor_rank1 = load_with(&ctx_head, &donor_rank1_pkg, &directory, &donor_opts).unwrap();
+    let make_batched_drafter = |compact: bool, w8a16: bool| -> BatchedMtpDrafter<'_> {
+        let opts = ExecutorOptions {
+            mtp_head: true,
+            external_lm_head: true,
+            draft_head: if w8a16 {
+                DraftHead::W8a16
+            } else {
+                DraftHead::Bf16
+            },
+            draft_vocab: w8a16.then(|| Arc::clone(&small_vocab)),
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_dir.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_step_tokens: Some(256),
+            qwen_prefill_last_logits: compact,
+            ..ple_options(&mtp_pkg, &glue_dir)
+        };
+        let host = opts.host_tensors.clone().unwrap();
+        let mut exec = load_range(&ctx_head, &mtp_pkg, &directory, &opts).unwrap();
+        if w8a16 {
+            let pruned = donor_rank1.quantized_lm_head_pruned(&small_vocab).unwrap();
+            exec.install_quantized_lm_head(pruned).unwrap();
+        } else {
+            exec.install_shared_lm_head(donor_lm_head(&ctx_head, &directory))
+                .unwrap();
+        }
+        BatchedMtpDrafter::new(exec, host).unwrap()
+    };
+
+    for w8a16 in [true, false] {
+        let mut compact_drafter = make_batched_drafter(true, w8a16);
+        let mut full_drafter = make_batched_drafter(false, w8a16);
+        let slot_c = compact_drafter.admit().unwrap();
+        let slot_f = full_drafter.admit().unwrap();
+        let mid_ids: Vec<i64> = (0..16).map(|i| (i % 7) + 1).collect();
+        let final_ids: Vec<i64> = (0..12).map(|i| ((i + 3) % 7) + 1).collect();
+        let mid_multi = vec![0u16; mid_ids.len() * HC_WIDTH];
+        let final_multi = vec![0u16; final_ids.len() * HC_WIDTH];
+
+        // Mid-prompt single-request `absorb_target` (> MAX_TOKENS -> GenerationPrefill):
+        // compact drafter skips `lm_argmax` completely.
+        mock::clear_launches();
+        compact_drafter
+            .absorb_target(slot_c, &mid_ids, TargetMulti::Host(&mid_multi))
+            .unwrap();
+        let mid_launches = mock::launches();
+        assert!(
+            !mid_launches.iter().any(|l| l.name == "lm_argmax_kernel"),
+            "w8a16={w8a16}: mid-prompt absorb_target must skip lm_argmax"
+        );
+        full_drafter
+            .absorb_target(slot_f, &mid_ids, TargetMulti::Host(&mid_multi))
+            .unwrap();
+
+        // Mid-prompt flattened `absorb_prefill_batched_no_drafts`: skips `lm_argmax` completely.
+        mock::clear_launches();
+        compact_drafter
+            .absorb_prefill_batched_no_drafts(&[DraftBatchInput {
+                request: slot_c,
+                next_token_ids: &mid_ids,
+                target_multi: TargetMulti::Host(&mid_multi),
+            }])
+            .unwrap();
+        let mid_batched_launches = mock::launches();
+        assert!(
+            !mid_batched_launches
+                .iter()
+                .any(|l| l.name == "lm_argmax_kernel"),
+            "w8a16={w8a16}: mid-prompt absorb_prefill_batched_no_drafts must skip lm_argmax"
+        );
+        full_drafter
+            .absorb_prefill_batched_no_drafts(&[DraftBatchInput {
+                request: slot_f,
+                next_token_ids: &mid_ids,
+                target_multi: TargetMulti::Host(&mid_multi),
+            }])
+            .unwrap();
+
+        // Final prefill chunk (`want_drafts == true`): compact drafter runs `lm_head` + `lm_argmax`
+        // at M=1 (last row only) and returns bit-exact identical drafts to full drafter!
+        mock::clear_launches();
+        let drafts_c = compact_drafter
+            .draft_after_target_multi(slot_c, &final_ids, TargetMulti::Host(&final_multi), 2)
+            .unwrap();
+        let final_launches = mock::launches();
+        let argmax_launches: Vec<_> = final_launches
+            .iter()
+            .filter(|l| l.name == "lm_argmax_kernel")
+            .collect();
+        // 1 for final-row absorb (M=1) + 1 for chained draft 2 (M=1).
+        assert_eq!(argmax_launches.len(), 2, "w8a16={w8a16}");
+        assert_eq!(
+            argmax_launches[0].grid[0], 1,
+            "w8a16={w8a16}: final prefill absorb must run lm_argmax on last row only (M=1)"
+        );
+        let drafts_f = full_drafter
+            .draft_after_target_multi(slot_f, &final_ids, TargetMulti::Host(&final_multi), 2)
+            .unwrap();
+        assert_eq!(drafts_c, drafts_f, "w8a16={w8a16}: drafts must match");
+        assert_eq!(
+            compact_drafter.base_position(slot_c),
+            full_drafter.base_position(slot_f)
+        );
+
+        compact_drafter.release(slot_c).unwrap();
+        full_drafter.release(slot_f).unwrap();
+    }
+
+    // Single-request `MtpDrafter::absorb` also skips `lm_argmax` under `--qwen-prefill-last-logits`.
+    let single_opts = ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        draft_head: DraftHead::Bf16,
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        max_step_tokens: Some(256),
+        qwen_prefill_last_logits: true,
+        ..ple_options(&mtp_pkg, &glue_dir)
+    };
+    let single_host = single_opts.host_tensors.clone().unwrap();
+    let mut single_exec = load_range(&ctx_head, &mtp_pkg, &directory, &single_opts).unwrap();
+    single_exec
+        .install_shared_lm_head(donor_lm_head(&ctx_head, &directory))
+        .unwrap();
+    let mut single_drafter = MtpDrafter::new(single_exec, single_host).unwrap();
+    let mid_ids = vec![1i64; 16];
+    let mid_multi = vec![0u16; 16 * HC_WIDTH];
+    mock::clear_launches();
+    let _ = single_drafter.absorb(&mid_ids, &mid_multi).unwrap();
+    assert!(
+        !mock::launches()
+            .iter()
+            .any(|l| l.name == "lm_argmax_kernel"),
+        "single-request MtpDrafter::absorb must skip lm_argmax under --qwen-prefill-last-logits"
+    );
+
+    // 3) `prefill_overlapped` with pre-staged `PreparedHostStaging` produces bit-exact
+    //    identical outputs to serial `prefill_chunk`/`prefill_chunks` and preserves peer
+    //    synchronization order (`WaitEvent` before Rank 0's launches).
+    let r0_pkg = hybrid_package_through(23, true);
+    let r1_pkg = rank1_package();
+    let embed_dir = embedding_directory();
+    for (fast, flattened) in [(true, false), (true, true), (false, true)] {
+        let make_gen = |overlap: bool| {
+            let ctx0: &'static Context =
+                Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+            let ctx1: &'static Context =
+                Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+            let r0 = load_range(
+                ctx0,
+                &r0_pkg,
+                &directory,
+                &ExecutorOptions {
+                    pipeline_payload: true,
+                    qsa_kernels: Some(qsa_dir.0.clone()),
+                    fast_pipeline_stage: fast,
+                    ..ple_options(&r0_pkg, &embed_dir)
+                },
+            )
+            .unwrap();
+            let r1 = load_range(
+                ctx1,
+                &r1_pkg,
+                &directory,
+                &ExecutorOptions {
+                    final_head: true,
+                    qsa_kernels: Some(qsa_dir.0.clone()),
+                    fast_pipeline_stage: fast,
+                    ..ExecutorOptions::default()
+                },
+            )
+            .unwrap();
+            let r0_stream = r0.stream.raw_handle();
+            let mut generator = generate::BatchedGenerator::new(r0, r1).unwrap();
+            let probe = generator.peer_access().unwrap();
+            generator
+                .configure_payload(generate::PpPeerRequest::On, Some(probe))
+                .unwrap();
+            generator.set_overlap_prefill(overlap).unwrap();
+            (generator, r0_stream)
+        };
+
+        let (mut serial, _) = make_gen(false);
+        let (mut overlapped, rank0_stream) = make_gen(true);
+        let s_req = serial.admit().unwrap();
+        let o_req = overlapped.admit().unwrap();
+        let chunk1 = [1i64, 2, 3, 4, 5, 6];
+        let chunk2 = [2i64, 3, 4, 5, 6, 7];
+
+        let _serial_1 = if flattened {
+            serial.prefill_chunks(&[(s_req, &chunk1)]).unwrap()[0]
+        } else {
+            serial.prefill_chunk(s_req, &chunk1).unwrap()
+        };
+        let serial_2 = if flattened {
+            serial.prefill_chunks(&[(s_req, &chunk2)]).unwrap()[0]
+        } else {
+            serial.prefill_chunk(s_req, &chunk2).unwrap()
+        };
+
+        overlapped
+            .prefill_overlapped(
+                None,
+                &[generate::PrefillStepInput {
+                    request: o_req,
+                    token_ids: &chunk1,
+                    absorb: None,
+                    skip_lm_head: true,
+                }],
+                flattened,
+                0,
+            )
+            .unwrap();
+        mock::clear_stream_log();
+        overlapped
+            .prefill_overlapped(
+                None,
+                &[generate::PrefillStepInput {
+                    request: o_req,
+                    token_ids: &chunk2,
+                    absorb: None,
+                    skip_lm_head: false,
+                }],
+                flattened,
+                0,
+            )
+            .unwrap();
+        let log = mock::stream_log();
+        let first_wait = log
+            .iter()
+            .position(
+                |op| matches!(op, mock::StreamOp::Wait { stream, .. } if *stream == rank0_stream),
+            )
+            .expect("peer prefill_overlapped must wait on peer copy event on rank 0 stream");
+        let first_launch = log
+            .iter()
+            .position(
+                |op| matches!(op, mock::StreamOp::Launch { stream } if *stream == rank0_stream),
+            )
+            .expect("rank 0 must launch chunk 2 kernels");
+        assert!(
+            first_wait < first_launch,
+            "fast={fast} flattened={flattened}: rank 0 Wait must precede rank 0 kernel launches"
+        );
+
+        let drained = overlapped.prefill_drain(None, 0).unwrap();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(
+            drained[0].0, serial_2,
+            "fast={fast} flattened={flattened}: overlapped prefill output must match serial"
+        );
+        assert_eq!(
+            overlapped.committed_positions(o_req).unwrap(),
+            serial.committed_positions(s_req).unwrap()
+        );
+    }
 }
 mod parallel_qsa;
 mod sampling;

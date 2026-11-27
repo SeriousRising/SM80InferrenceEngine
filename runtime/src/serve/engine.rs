@@ -2075,6 +2075,26 @@ pub struct LoadedEngine {
     pub peer_access: Option<PeerAccess>,
 }
 
+fn draft_head_additional_device_bytes(
+    config: &EngineConfig,
+    draft_vocab: Option<&DraftVocab>,
+) -> usize {
+    if config.mtp == 0 {
+        return 0;
+    }
+    let bf16_lm_head_replaced = config.options.int8_projections_replace
+        && config
+            .options
+            .int8_projections
+            .contains(&Int8ProjectionFamily::LmHead);
+    match (draft_vocab, config.options.draft_head) {
+        (_, DraftHead::Bf16) if bf16_lm_head_replaced => VOCAB_SIZE * HIDDEN_SIZE * 2,
+        (_, DraftHead::Bf16) => 0,
+        (Some(vocab), DraftHead::W8a16) => vocab.device_bytes(),
+        (None, DraftHead::W8a16) => W8A16_LM_HEAD_BYTES,
+    }
+}
+
 /// Loads both ranks, the drafter and the PP payload path exactly as
 /// `sm80-generate` always has (load order matters: each new CUDA context
 /// is current on this thread while its weights allocate). The two
@@ -2100,21 +2120,8 @@ pub fn load_engine(
         }
         None => None,
     };
-    let bf16_lm_head_replaced = config.options.int8_projections_replace
-        && config
-            .options
-            .int8_projections
-            .contains(&Int8ProjectionFamily::LmHead);
-    let draft_head_additional_device_bytes = if config.mtp == 0 {
-        0
-    } else {
-        match (&draft_vocab, config.options.draft_head) {
-            (_, DraftHead::Bf16) if bf16_lm_head_replaced => VOCAB_SIZE * HIDDEN_SIZE * 2,
-            (_, DraftHead::Bf16) => 0,
-            (Some(vocab), DraftHead::W8a16) => vocab.device_bytes(),
-            (None, DraftHead::W8a16) => W8A16_LM_HEAD_BYTES,
-        }
-    };
+    let draft_head_additional_device_bytes =
+        draft_head_additional_device_bytes(config, draft_vocab.as_deref());
 
     let mut host_cache = VerifiedHostCache::new();
     let (rank0_layers, rank1_layers) = pp_layer_ranges(config.pp_split)?;
@@ -8794,6 +8801,48 @@ mod tests {
             [248044, 248046]
         );
         assert_eq!(eos_ids_from_configs(&config, None), [248044]);
+    }
+
+    #[test]
+    fn draft_head_additional_device_bytes_accounts_for_replaced_bf16_and_w8a16_heads() {
+        let mut cfg = EngineConfig::default();
+        cfg.options.draft_head = DraftHead::Bf16;
+        cfg.options.int8_projections = vec![Int8ProjectionFamily::LmHead];
+        cfg.options.int8_projections_replace = true;
+
+        // mtp == 0 always reports 0 additional device bytes even when LmHead is replaced.
+        cfg.mtp = 0;
+        assert_eq!(draft_head_additional_device_bytes(&cfg, None), 0);
+
+        // mtp > 0 + DraftHead::Bf16 + replaced LmHead retains the full BF16 lm_head on GPU 1.
+        cfg.mtp = 4;
+        assert_eq!(
+            draft_head_additional_device_bytes(&cfg, None),
+            VOCAB_SIZE * HIDDEN_SIZE * 2
+        );
+
+        // Without replacement (or without LmHead in int8_projections), BF16 draft head shares
+        // rank 1's already-resident BF16 lm_head at 0 additional bytes.
+        cfg.options.int8_projections_replace = false;
+        assert_eq!(draft_head_additional_device_bytes(&cfg, None), 0);
+        cfg.options.int8_projections_replace = true;
+        cfg.options.int8_projections = vec![Int8ProjectionFamily::Hc];
+        assert_eq!(draft_head_additional_device_bytes(&cfg, None), 0);
+
+        // DraftHead::W8a16 reports W8A16_LM_HEAD_BYTES (unpruned) or vocab.device_bytes() (pruned),
+        // and 0 when mtp == 0.
+        cfg.options.draft_head = DraftHead::W8a16;
+        assert_eq!(
+            draft_head_additional_device_bytes(&cfg, None),
+            W8A16_LM_HEAD_BYTES
+        );
+        let vocab = DraftVocab::new((0..200).collect()).unwrap();
+        assert_eq!(
+            draft_head_additional_device_bytes(&cfg, Some(&vocab)),
+            vocab.device_bytes()
+        );
+        cfg.mtp = 0;
+        assert_eq!(draft_head_additional_device_bytes(&cfg, Some(&vocab)), 0);
     }
 
     #[test]

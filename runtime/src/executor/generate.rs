@@ -1293,7 +1293,10 @@ fn prefill_rank0_stage_with(
             rank0.step_generation_prompt_prepared(batch0, !peer, true, prepared)?
         }
         (false, _, None) => rank0.step_generation_prompt(batch0, !peer, true)?,
-        (true, false, _) => rank0.step_generation_prefill_timed(batch0)?,
+        (true, false, Some(prepared)) => {
+            rank0.step_generation_prefill_prepared(batch0, prepared)?
+        }
+        (true, false, None) => rank0.step_generation_prefill_timed(batch0)?,
         (true, true, Some(prepared)) => {
             rank0.step_generation_prefill_prepared_keep_payload(batch0, prepared)?
         }
@@ -2744,6 +2747,19 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 move || {
                     let ack_tx = ack_tx;
                     let copy_rx = copy_rx;
+                    // Wave Q11: prepare pure-host staging (PLE n-gram ids, embed/PLE gather,
+                    // QSA positions/page-table) BEFORE waiting on rank 1's peer-copy event so
+                    // CPU host staging overlaps with device-1 wakeup and the peer copy.
+                    // Safe because rank 0's prior prefill step already synchronized its stream
+                    // and committed, and `prepare_generation_staging` issues zero CUDA calls
+                    // and never touches `streams_a`.
+                    let batch0 = build_prefill_rank0_batch(inputs);
+                    let kind0 = if flattened {
+                        super::StepKind::GenerationPrefill
+                    } else {
+                        super::StepKind::GenerationPrompt
+                    };
+                    let prepared = rank0.prepare_generation_staging(&batch0, kind0)?;
                     if peer {
                         let event = copy_rx.recv().map_err(|_| {
                             ExecutorError::InvalidBatch(
@@ -2754,13 +2770,19 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                         rank0.wait_for_peer_payload(event)?;
                         let _ = ack_tx.send(());
                     }
-                    let batch0 = build_prefill_rank0_batch(inputs);
-                    prefill_rank0_stage_with(rank0, peer, inputs, flattened, &batch0, None)
-                        .inspect_err(|_| {
-                            for input in inputs {
-                                let _ = rank0.resolve_failed_generation_step(input.request.rank0);
-                            }
-                        })
+                    prefill_rank0_stage_with(
+                        rank0,
+                        peer,
+                        inputs,
+                        flattened,
+                        &batch0,
+                        Some(prepared),
+                    )
+                    .inspect_err(|_| {
+                        for input in inputs {
+                            let _ = rank0.resolve_failed_generation_step(input.request.rank0);
+                        }
+                    })
                 },
             );
             let worker_result = worker_result.map_err(ExecutorError::InvalidBatch)?;
@@ -2789,6 +2811,13 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 let produced = {
                     let ack_tx = ack_tx;
                     (|| {
+                        let batch0 = build_prefill_rank0_batch(inputs);
+                        let kind0 = if flattened {
+                            super::StepKind::GenerationPrefill
+                        } else {
+                            super::StepKind::GenerationPrompt
+                        };
+                        let prepared = rank0.prepare_generation_staging(&batch0, kind0)?;
                         if peer {
                             let event = copy_rx.recv().map_err(|_| {
                                 ExecutorError::InvalidBatch(
@@ -2799,7 +2828,19 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                             rank0.wait_for_peer_payload(event)?;
                             let _ = ack_tx.send(());
                         }
-                        stage(rank0)
+                        prefill_rank0_stage_with(
+                            rank0,
+                            peer,
+                            inputs,
+                            flattened,
+                            &batch0,
+                            Some(prepared),
+                        )
+                        .inspect_err(|_| {
+                            for input in inputs {
+                                let _ = rank0.resolve_failed_generation_step(input.request.rank0);
+                            }
+                        })
                     })()
                 };
                 let worker_result = handle.join().map_err(|_| {
@@ -3381,6 +3422,13 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             let produced = {
                 let ack_tx = ack_tx;
                 (|| {
+                    let batch0 = build_prefill_rank0_batch(prefill_inputs);
+                    let kind0 = if flattened {
+                        super::StepKind::GenerationPrefill
+                    } else {
+                        super::StepKind::GenerationPrompt
+                    };
+                    let prepared = rank0.prepare_generation_staging(&batch0, kind0)?;
                     if peer {
                         let event = copy_rx.recv().map_err(|_| {
                             ExecutorError::InvalidBatch(
@@ -3391,13 +3439,19 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                         rank0.wait_for_peer_payload(event)?;
                         let _ = ack_tx.send(());
                     }
-                    prefill_rank0_stage_on(rank0, peer, prefill_inputs, flattened).inspect_err(
-                        |_| {
-                            for input in prefill_inputs {
-                                let _ = rank0.resolve_failed_generation_step(input.request.rank0);
-                            }
-                        },
+                    prefill_rank0_stage_with(
+                        rank0,
+                        peer,
+                        prefill_inputs,
+                        flattened,
+                        &batch0,
+                        Some(prepared),
                     )
+                    .inspect_err(|_| {
+                        for input in prefill_inputs {
+                            let _ = rank0.resolve_failed_generation_step(input.request.rank0);
+                        }
+                    })
                 })()
             };
             let device0_stage_seconds = prefill_started.elapsed().as_secs_f64();

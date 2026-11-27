@@ -3659,18 +3659,28 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
                 elems
             };
+        let head_vocab_rows = if options.mtp_head
+            && options.draft_head == DraftHead::W8a16
+            && let Some(vocab) = &options.draft_vocab
+        {
+            vocab.len()
+        } else {
+            VOCAB_SIZE
+        };
         let scratch_cfg = ScratchConfig {
             layers: layers.len(),
             final_head: head,
+            head_vocab_rows,
             diagnostics: options.dump_worst.is_some(),
-            fused_gdn: matches!(
-                options.gdn_kernels,
-                GdnKernels::FusedExact
-                    | GdnKernels::FusedBatch
-                    | GdnKernels::CudaWarp
-                    | GdnKernels::CudaHybrid
-                    | GdnKernels::CudaChunk
-            ),
+            fused_gdn: has_gdn
+                && matches!(
+                    options.gdn_kernels,
+                    GdnKernels::FusedExact
+                        | GdnKernels::FusedBatch
+                        | GdnKernels::CudaWarp
+                        | GdnKernels::CudaHybrid
+                        | GdnKernels::CudaChunk
+                ),
             gdn_chunk_cuda: has_gdn && options.gdn_kernels == GdnKernels::CudaChunk,
             small_gemm_fused,
             flat,
@@ -3678,8 +3688,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             splitk_partials_elems,
             prefill_last_logits_compact: options.qwen_prefill_last_logits
                 && !options.head_margins
-                && !options.head_topk_check
-                && !options.mtp_head,
+                && !options.head_topk_check,
             int8_padded_rows,
         };
         let qsa_cache_bytes = if qsa_count == 0 {
@@ -6121,6 +6130,28 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.fast_ple_stage
     }
 
+    /// Prepares pure-host staging buffers (PLE n-gram ids, embed/PLE gather,
+    /// QSA positions/page-tables, metadata) without issuing any CUDA calls or
+    /// touching device buffers, so callers can overlap host staging with a peer
+    /// payload copy wait before launching the step.
+    pub(crate) fn prepare_generation_staging(
+        &mut self,
+        batch: &[DecodeRequest],
+        kind: StepKind,
+    ) -> Result<PreparedHostStaging, ExecutorError> {
+        let resolved = if batch.len() == 1 && batch[0].token_count() > MAX_TOKENS {
+            StepKind::GenerationPrefill
+        } else {
+            kind
+        };
+        let previous = self.step_kind.replace(resolved);
+        let result = self
+            .validate_batch(batch)
+            .and_then(|()| self.prepare_host_staging(batch));
+        self.step_kind.set(previous);
+        result
+    }
+
     pub(crate) fn step_generation_prepared_keep_payload(
         &mut self,
         batch: &[DecodeRequest],
@@ -6131,6 +6162,20 @@ impl<'ctx> Layer0Executor<'ctx> {
             false,
             true,
             StepKind::GenerationDecode,
+            Some(prepared),
+        )
+    }
+
+    pub(crate) fn step_generation_prefill_prepared(
+        &mut self,
+        batch: &[DecodeRequest],
+        prepared: PreparedHostStaging,
+    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
+        self.step_generation_inner_with(
+            batch,
+            true,
+            true,
+            StepKind::GenerationPrefill,
             Some(prepared),
         )
     }
@@ -6193,6 +6238,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             kind
         };
+        let skip_drafter_head = self.mtp_head
+            && self.qwen_prefill_last_logits
+            && kind == StepKind::GenerationPrefill
+            && self.skip_prefill_lm_head.get()
+            && self.generation_logits.is_none()
+            && self.topk_check_logits.is_none();
         self.step_kind.set(kind);
         let fast_d2h = self.fast_draft_sampling;
         let batched = batch.len() > 1;
@@ -6434,8 +6485,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             // place every token source reads them from (docs/sampling.md).
             let mut proposal = None;
             let mut draft_confidence = None;
-            if let (Some(sampler), Some(greedy), Some(topk)) =
-                (&self.samplers[slot], &self.generation_argmax, &self.topk)
+            if !skip_drafter_head
+                && let (Some(sampler), Some(greedy), Some(topk)) =
+                    (&self.samplers[slot], &self.generation_argmax, &self.topk)
             {
                 let prefill = self.slots[slot].pending_kind()?.is_prefill();
                 // Prefill emits only its last row; so does a step without multi rows,
@@ -6863,8 +6915,15 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.record_kernel_timing.set(self.kernel_timing);
         self.mtp_step
             .set(batch.iter().any(|decode| decode.mtp_glue.is_some()));
+        let skip_drafter_head = self.mtp_head
+            && self.qwen_prefill_last_logits
+            && self.step_kind.get() == StepKind::GenerationPrefill
+            && self.skip_prefill_lm_head.get()
+            && self.generation_logits.is_none()
+            && self.topk_check_logits.is_none();
         self.head_topk.set(
-            self.step_kind.get().is_generation()
+            !skip_drafter_head
+                && self.step_kind.get().is_generation()
                 && batch
                     .iter()
                     .any(|decode| self.samplers[decode.request.slot_index()].is_some()),
@@ -6946,6 +7005,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         })();
         self.record_kernel_timing.set(false);
         self.mtp_step.set(false);
+        self.skip_prefill_lm_head.set(false);
         if let Err(error) = result {
             // Drain any async H2D/D2H transfers already enqueued before the error
             // so executor-owned pinned buffers do not remain permanently HostInFlight.
@@ -7446,102 +7506,114 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let mut compact = 0;
         self.scratch.latest_step = [false; MAX_REQUESTS];
-        for (request_index, decode) in batch.iter().enumerate() {
-            let slot_index = decode.request.slot_index();
-            let recurrent_index = self.slots[slot_index].recurrent_index;
-            let token_count = decode.token_count();
-            self.staging.query_starts.as_mut_slice()?[request_index] = compact as i32;
-            self.scratch.output_tokens[slot_index] = token_count;
-            self.scratch.latest_step[slot_index] = true;
-            if !fast || self.has_gdn || self.ple.is_some() {
-                self.staging.conv_indices.as_mut_slice()?[request_index] = slot_index as i32 + 1;
-            }
-            if !fast || self.has_gdn {
-                self.staging.causal_conv_indices.as_mut_slice()?[request_index * MAX_TOKENS] =
-                    slot_index as i32 + 1;
-                self.staging.conv_accepted.as_mut_slice()?[request_index] = 1;
-                self.staging.recurrent_accepted.as_mut_slice()?[request_index] =
-                    recurrent_index as i32 + 1;
-                for logical in 0..MAX_TOKENS {
-                    self.staging.recurrent_indices.as_mut_slice()?
-                        [request_index * MAX_TOKENS + logical] =
-                        (1 + slot_index * MAX_TOKENS + logical) as i32;
+        {
+            let staging = &mut self.staging;
+            let token_request_slice = staging.token_request.as_mut_slice()?;
+            let query_starts_slice = staging.query_starts.as_mut_slice()?;
+            for (request_index, decode) in batch.iter().enumerate() {
+                let slot_index = decode.request.slot_index();
+                let recurrent_index = self.slots[slot_index].recurrent_index;
+                let token_count = decode.token_count();
+                query_starts_slice[request_index] = compact as i32;
+                self.scratch.output_tokens[slot_index] = token_count;
+                self.scratch.latest_step[slot_index] = true;
+                if !fast || self.has_gdn || self.ple.is_some() {
+                    staging.conv_indices.as_mut_slice()?[request_index] = slot_index as i32 + 1;
                 }
-            }
-            if let Some(rows) = decode
-                .mtp_glue
-                .as_ref()
-                .and_then(MtpGlueInput::device_hidden)
-            {
-                hidden_first_rows[request_index / 8] |=
-                    (rows.first_row as u64) << (8 * (request_index % 8));
-            }
-            for token in 0..token_count {
-                if fused_token_stage {
-                    fused_token_ids[compact] = decode.token_ids[token];
-                } else {
-                    let target = &mut self.staging.inputs.as_mut_slice()?
-                        [compact * HC_WIDTH..(compact + 1) * HC_WIDTH];
-                    if let Some(glue) = &decode.mtp_glue {
-                        // Host-normed hidden rides the inputs staging (uploaded
-                        // to scratch.normed for the fc_hidden GEMM); device
-                        // hidden is normed into scratch.normed below. Normed
-                        // embed rides pending_block staging (uploaded to
-                        // attn_input for fc_embedding). Injection stays zero =
-                        // unit weight.
-                        if let MtpHidden::HostNormed(normed) = &glue.hidden {
-                            target
-                                .copy_from_slice(&normed[token * HC_WIDTH..(token + 1) * HC_WIDTH]);
-                        }
-                        self.staging.pending_block.as_mut_slice()?
-                            [compact * HIDDEN_SIZE..(compact + 1) * HIDDEN_SIZE]
-                            .copy_from_slice(
-                                &glue.normed_embed_bf16
-                                    [token * HIDDEN_SIZE..(token + 1) * HIDDEN_SIZE],
-                            );
-                        if !matches!(pending_mode, PendingStageMode::AllMtp) {
-                            self.staging.has_pending.as_mut_slice()?[compact] = 1;
-                        }
-                    } else if decode.device_inputs {
-                        // The stream rows already sit in scratch.inputs (peer
-                        // copy, compact order); the inputs upload below is the
-                        // one staging copy this path skips.
-                    } else if decode.tokens_bf16.is_empty() {
-                        let table = embed_table.expect("validated batch");
-                        let embed_started = Instant::now();
-                        embed_token(table, decode.token_ids[token], target);
-                        stage.embed_seconds += embed_started.elapsed().as_secs_f64();
-                    } else {
-                        target.copy_from_slice(
-                            &decode.tokens_bf16[token * HC_WIDTH..(token + 1) * HC_WIDTH],
-                        );
+                if !fast || self.has_gdn {
+                    staging.causal_conv_indices.as_mut_slice()?[request_index * MAX_TOKENS] =
+                        slot_index as i32 + 1;
+                    staging.conv_accepted.as_mut_slice()?[request_index] = 1;
+                    staging.recurrent_accepted.as_mut_slice()?[request_index] =
+                        recurrent_index as i32 + 1;
+                    let recurrent_slice = staging.recurrent_indices.as_mut_slice()?;
+                    for logical in 0..MAX_TOKENS {
+                        recurrent_slice[request_index * MAX_TOKENS + logical] =
+                            (1 + slot_index * MAX_TOKENS + logical) as i32;
                     }
                 }
-                self.staging.token_request.as_mut_slice()?[compact] = request_index as i32;
-                self.scratch.output_compact[slot_index][token] = compact;
+                if let Some(rows) = decode
+                    .mtp_glue
+                    .as_ref()
+                    .and_then(MtpGlueInput::device_hidden)
+                {
+                    hidden_first_rows[request_index / 8] |=
+                        (rows.first_row as u64) << (8 * (request_index % 8));
+                }
+                let start_compact = compact;
+                if fused_token_stage {
+                    fused_token_ids[start_compact..start_compact + token_count]
+                        .copy_from_slice(&decode.token_ids);
+                } else if let Some(glue) = &decode.mtp_glue {
+                    // Host-normed hidden rides the inputs staging (uploaded
+                    // to scratch.normed for the fc_hidden GEMM); device
+                    // hidden is normed into scratch.normed below. Normed
+                    // embed rides pending_block staging (uploaded to
+                    // attn_input for fc_embedding). Injection stays zero =
+                    // unit weight.
+                    if let MtpHidden::HostNormed(normed) = &glue.hidden {
+                        staging.inputs.as_mut_slice()?
+                            [start_compact * HC_WIDTH..(start_compact + token_count) * HC_WIDTH]
+                            .copy_from_slice(&normed[..token_count * HC_WIDTH]);
+                    }
+                    staging.pending_block.as_mut_slice()?
+                        [start_compact * HIDDEN_SIZE..(start_compact + token_count) * HIDDEN_SIZE]
+                        .copy_from_slice(&glue.normed_embed_bf16[..token_count * HIDDEN_SIZE]);
+                    if !matches!(pending_mode, PendingStageMode::AllMtp) {
+                        staging.has_pending.as_mut_slice()?
+                            [start_compact..start_compact + token_count]
+                            .fill(1);
+                    }
+                } else if decode.device_inputs {
+                    // The stream rows already sit in scratch.inputs (peer
+                    // copy, compact order); the inputs upload below is the
+                    // one staging copy this path skips.
+                } else if decode.tokens_bf16.is_empty() {
+                    let table = embed_table.expect("validated batch");
+                    let inputs_slice = staging.inputs.as_mut_slice()?;
+                    let embed_started = Instant::now();
+                    for (token, &id) in decode.token_ids.iter().enumerate() {
+                        let c = start_compact + token;
+                        embed_token(
+                            table,
+                            id,
+                            &mut inputs_slice[c * HC_WIDTH..(c + 1) * HC_WIDTH],
+                        );
+                    }
+                    stage.embed_seconds += embed_started.elapsed().as_secs_f64();
+                } else {
+                    staging.inputs.as_mut_slice()?
+                        [start_compact * HC_WIDTH..(start_compact + token_count) * HC_WIDTH]
+                        .copy_from_slice(&decode.tokens_bf16[..token_count * HC_WIDTH]);
+                }
+                token_request_slice[start_compact..start_compact + token_count]
+                    .fill(request_index as i32);
+                let out_compact = &mut self.scratch.output_compact[slot_index];
+                for token in 0..token_count {
+                    out_compact[token] = start_compact + token;
+                }
                 if let Some(pending) = &decode.entry_pending {
-                    // One pending row broadcasts; per-token rows index by token.
-                    let row = if pending.rows() == Some(decode.token_count()) {
-                        token
-                    } else {
-                        0
-                    };
-                    self.staging.pending_block.as_mut_slice()?
-                        [compact * HIDDEN_SIZE..(compact + 1) * HIDDEN_SIZE]
-                        .copy_from_slice(
+                    let pending_block = staging.pending_block.as_mut_slice()?;
+                    let pending_injection = staging.pending_injection.as_mut_slice()?;
+                    let has_pending = staging.has_pending.as_mut_slice()?;
+                    let per_token = pending.rows() == Some(token_count);
+                    for token in 0..token_count {
+                        // One pending row broadcasts; per-token rows index by token.
+                        let row = if per_token { token } else { 0 };
+                        let c = start_compact + token;
+                        pending_block[c * HIDDEN_SIZE..(c + 1) * HIDDEN_SIZE].copy_from_slice(
                             &pending.block_bf16[row * HIDDEN_SIZE..(row + 1) * HIDDEN_SIZE],
                         );
-                    self.staging.pending_injection.as_mut_slice()?
-                        [compact * HC_STREAMS..(compact + 1) * HC_STREAMS]
-                        .copy_from_slice(
+                        pending_injection[c * HC_STREAMS..(c + 1) * HC_STREAMS].copy_from_slice(
                             &pending.injection_bf16[row * HC_STREAMS..(row + 1) * HC_STREAMS],
                         );
-                    self.staging.has_pending.as_mut_slice()?[compact] = 1;
+                        has_pending[c] = 1;
+                    }
                 }
-                compact += 1;
+                compact += token_count;
             }
+            query_starts_slice[batch.len()] = compact as i32;
         }
-        self.staging.query_starts.as_mut_slice()?[batch.len()] = compact as i32;
         if !fast {
             self.staging.ones.as_mut_slice()?[..lengths.ones].fill(1);
         }
@@ -7560,23 +7632,35 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .zip(batch)
                     .all(|(&slot, decode)| slot == decode.request.slot_index());
             qsa_page_table_dirty = !slots_unchanged;
+            let staged_positions = qsa.staged_positions.as_mut_slice()?;
+            let staged_request_slot = qsa.staged_request_slot.as_mut_slice()?;
+            let mut staged_page_table = if qsa_page_table_dirty {
+                Some(qsa.staged_page_table.as_mut_slice()?)
+            } else {
+                None
+            };
             for (request_index, decode) in batch.iter().enumerate() {
                 let slot_index = decode.request.slot_index();
                 let first = self.slots[slot_index].position + 1;
-                for offset in 0..decode.token_count() {
+                let count = decode.token_count();
+                for offset in 0..count {
                     let position = (first + offset as i64) as u32;
-                    qsa.staged_positions.as_mut_slice()?[token] = position as i32;
-                    qsa.max_position = qsa.max_position.max(position);
+                    staged_positions[token] = position as i32;
                     token += 1;
                 }
-                qsa.staged_request_slot.as_mut_slice()?[request_index] = slot_index as i32;
-                if qsa_page_table_dirty {
-                    for (page, target) in qsa.staged_page_table.as_mut_slice()?
+                if count > 0 {
+                    let last_position = (first + (count - 1) as i64) as u32;
+                    qsa.max_position = qsa.max_position.max(last_position);
+                }
+                staged_request_slot[request_index] = slot_index as i32;
+                if let Some(page_table) = staged_page_table.as_deref_mut() {
+                    let base = slot_index * pages;
+                    for (page, target) in page_table
                         [request_index * pages..(request_index + 1) * pages]
                         .iter_mut()
                         .enumerate()
                     {
-                        *target = (slot_index * pages + page) as i32;
+                        *target = (base + page) as i32;
                     }
                 }
             }
@@ -8239,16 +8323,15 @@ impl<'ctx> Layer0Executor<'ctx> {
     fn launch_lm_head(&self, tokens: u32) -> Result<(), ExecutorError> {
         let skip_lm_head = self.skip_prefill_lm_head.replace(false);
         // Logit row width of this head: full vocabulary, or the
-        // pruned rows for a pruned W8A16 drafter (Unit XX). The logits
-        // scratch is full-vocabulary sized; pruned rows pack at the
-        // pruned stride from its start.
+        // pruned rows for a pruned W8A16 drafter (Unit XX). Pruned
+        // drafter logits scratch is sized to `head_rows` per row.
         let head_rows = self.head_vocab_rows();
-        // Wave Q1b (`--qwen-prefill-last-logits`): during generation prefill, non-final chunks
-        // discard next-token logits completely, and final chunks only consume each request's
-        // last row. `streams_a` is already materialized above for MTP drafter absorb.
+        // Wave Q1b / Q11 (`--qwen-prefill-last-logits`): during generation prefill (both
+        // target Rank 1 and the layer-48 MTP drafter), non-final chunks discard next-token
+        // logits completely, and final chunks only consume each request's last row.
+        // `streams_a` is already materialized above for MTP drafter absorb / draft chaining.
         if self.qwen_prefill_last_logits
             && self.step_kind.get() == StepKind::GenerationPrefill
-            && !self.mtp_head
             && self.generation_logits.is_none()
             && self.topk_check_logits.is_none()
         {
@@ -8263,19 +8346,21 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     tokens.saturating_sub(1) as usize
                 };
-                self.gemm_input_offset(
-                    &self.scratch.head_sample,
-                    row * HIDDEN_SIZE,
-                    "lm_head.weight",
-                    &self.scratch.head_logits,
-                    1,
-                    VOCAB_SIZE as u32,
-                    HIDDEN_SIZE as u32,
-                )?;
+                self.launch_lm_head_gemm(row * HIDDEN_SIZE, 1, head_rows)?;
                 self.launch_lm_head_post_at(1, head_rows, row)?;
             }
             return Ok(());
         }
+        self.launch_lm_head_gemm(0, tokens, head_rows)?;
+        self.launch_lm_head_post_at(tokens, head_rows, 0)
+    }
+
+    fn launch_lm_head_gemm(
+        &self,
+        input_offset: usize,
+        tokens: u32,
+        head_rows: usize,
+    ) -> Result<(), ExecutorError> {
         let needed_logits = (tokens as usize)
             .checked_mul(head_rows)
             .ok_or(CudaError::SizeOverflow("lm_head logits"))?;
@@ -8298,9 +8383,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .marlin_dense
                 .as_ref()
                 .expect("Marlin dense backend loaded");
-            self.launch_marlin_dense_gemm(
+            self.launch_marlin_dense_gemm_on_offset(
+                &self.stream,
                 dense,
                 &self.scratch.head_sample,
+                input_offset,
                 self.tensor("lm_head.sm80_w8a16_q.marlin")?,
                 self.tensor("lm_head.sm80_w8a16_scale.marlin")?,
                 &self.scratch.head_logits,
@@ -8326,7 +8413,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 tokens,
                 head_rows as u32,
                 &[
-                    self.scratch.head_sample.as_arg(),
+                    self.scratch.head_sample.as_arg_at(input_offset)?,
                     self.tensor("lm_head.sm80_w8a16_q")?.as_arg(),
                     self.tensor("lm_head.sm80_w8a16_scale")?.as_arg(),
                     self.scratch.head_logits.as_arg(),
@@ -8335,7 +8422,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (HIDDEN_SIZE as i32).into(),
                 ],
             )?;
-        } else {
+        } else if input_offset == 0 {
             self.gemm(
                 &self.scratch.head_sample,
                 "lm_head.weight",
@@ -8344,8 +8431,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                 VOCAB_SIZE as u32,
                 HIDDEN_SIZE as u32,
             )?;
+        } else {
+            self.gemm_input_offset(
+                &self.scratch.head_sample,
+                input_offset,
+                "lm_head.weight",
+                &self.scratch.head_logits,
+                tokens,
+                VOCAB_SIZE as u32,
+                HIDDEN_SIZE as u32,
+            )?;
         }
-        self.launch_lm_head_post_at(tokens, head_rows, 0)
+        Ok(())
     }
 
     fn launch_lm_head_post_at(
@@ -13026,6 +13123,7 @@ struct Scratch<'ctx> {
 struct ScratchConfig {
     layers: usize,
     final_head: bool,
+    head_vocab_rows: usize,
     diagnostics: bool,
     fused_gdn: bool,
     gdn_chunk_cuda: bool,
@@ -13112,7 +13210,7 @@ impl<'ctx> Scratch<'ctx> {
             + fused_bf16
             + router_logits_elems
             + (head_flat * HIDDEN_SIZE).max(1)
-            + (head_logits_rows * VOCAB_SIZE).max(1)
+            + (head_logits_rows * cfg.head_vocab_rows).max(1)
             + (diagnostics_rows * HIDDEN_SIZE).max(1)
             + (outputs * HC_WIDTH).max(1)
             + (outputs * HIDDEN_SIZE).max(1)
@@ -13232,7 +13330,7 @@ impl<'ctx> Scratch<'ctx> {
             inject_has_pending: ctx.allocate(inject)?,
             // Zero-length buffers are rejected; one dummy element stands in when unused.
             head_sample: ctx.allocate((head_flat * HIDDEN_SIZE).max(1))?,
-            head_logits: ctx.allocate((head_logits_rows * VOCAB_SIZE).max(1))?,
+            head_logits: ctx.allocate((head_logits_rows * cfg.head_vocab_rows).max(1))?,
             head_argmax: ctx.allocate(head_flat.max(1))?,
             int8_padded_output: (cfg.int8_padded_rows > 0)
                 .then(|| ctx.allocate(cfg.int8_padded_rows * INT8_PADDED_N))

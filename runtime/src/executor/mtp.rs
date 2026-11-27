@@ -886,15 +886,20 @@ impl<'ctx> MtpDrafter<'ctx> {
         next_token_ids: &[i64],
         target_multi: &[u16],
     ) -> Result<DraftStep, ExecutorError> {
-        if self.adaptive.is_some() {
-            self.executor.set_draft_confidence(false)?;
-            let res = self.absorb_inner(next_token_ids, target_multi, true);
-            let restore = self.executor.set_draft_confidence(true);
-            let step = res?;
-            restore?;
-            return Ok(step);
-        }
-        self.absorb_inner(next_token_ids, target_multi, true)
+        self.executor.set_skip_prefill_lm_head(true);
+        let result = (|| {
+            if self.adaptive.is_some() {
+                self.executor.set_draft_confidence(false)?;
+                let res = self.absorb_inner(next_token_ids, target_multi, true);
+                let restore = self.executor.set_draft_confidence(true);
+                let step = res?;
+                restore?;
+                return Ok(step);
+            }
+            self.absorb_inner(next_token_ids, target_multi, true)
+        })();
+        self.executor.set_skip_prefill_lm_head(false);
+        result
     }
 
     fn absorb_inner(
@@ -1252,6 +1257,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             }],
             StepKind::GenerationPrompt,
             false,
+            true,
         )?;
         Ok(steps.pop().expect("one absorb input"))
     }
@@ -1275,12 +1281,13 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
     }
 
     /// Final-state-only, eager prefill absorb for mid-prompt chunks that do not
-    /// need drafts (suppresses `--adaptive-mtp` confidence `lm_topk` + D2H syncs).
+    /// need drafts (suppresses `--adaptive-mtp` confidence `lm_topk` + D2H syncs
+    /// and skips `lm_head` + `lm_argmax` under `--qwen-prefill-last-logits`).
     pub fn absorb_prefill_batched_no_drafts(
         &mut self,
         inputs: &[DraftBatchInput<'_>],
     ) -> Result<Vec<DraftStep>, ExecutorError> {
-        self.absorb_with_mode_and_confidence(inputs, StepKind::GenerationPrefill, false)
+        self.absorb_with_mode_and_confidence(inputs, StepKind::GenerationPrefill, false, true)
     }
 
     fn absorb_with_mode(
@@ -1288,7 +1295,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         inputs: &[DraftBatchInput<'_>],
         kind: StepKind,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
-        self.absorb_with_mode_and_confidence(inputs, kind, true)
+        self.absorb_with_mode_and_confidence(inputs, kind, true, false)
     }
 
     fn absorb_with_mode_and_confidence(
@@ -1296,16 +1303,26 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         inputs: &[DraftBatchInput<'_>],
         kind: StepKind,
         allow_confidence: bool,
+        skip_prefill_lm_head: bool,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
-        if self.adaptive.is_some() && !allow_confidence {
-            self.executor.set_draft_confidence(false)?;
-            let res = self.absorb_with_mode_inner(inputs, kind);
-            let restore = self.executor.set_draft_confidence(true);
-            let steps = res?;
-            restore?;
-            return Ok(steps);
+        if skip_prefill_lm_head {
+            self.executor.set_skip_prefill_lm_head(true);
         }
-        self.absorb_with_mode_inner(inputs, kind)
+        let result = (|| {
+            if self.adaptive.is_some() && !allow_confidence {
+                self.executor.set_draft_confidence(false)?;
+                let res = self.absorb_with_mode_inner(inputs, kind);
+                let restore = self.executor.set_draft_confidence(true);
+                let steps = res?;
+                restore?;
+                return Ok(steps);
+            }
+            self.absorb_with_mode_inner(inputs, kind)
+        })();
+        if skip_prefill_lm_head {
+            self.executor.set_skip_prefill_lm_head(false);
+        }
+        result
     }
 
     fn absorb_with_mode_inner(
