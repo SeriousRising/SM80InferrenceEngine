@@ -317,12 +317,13 @@ def run_gpu(args: argparse.Namespace) -> dict:
             for k in range(TOPK_CANDIDATES):
                 topk_vals_cpu[src_row, k] = 4.0 - 0.15 * k
             if c["name"] == "chain_sampled_mapped_ties":
-                # Create exact ties whose global IDs are reversed from local indices.
-                topk_vals_cpu[src_row, 0] = 3.25
-                topk_vals_cpu[src_row, 1] = 3.25
-                topk_vals_cpu[src_row, 2] = 3.25
-                topk_vals_cpu[src_row, 3] = 2.5
-                topk_vals_cpu[src_row, 4] = 2.5
+                # Create exact ties whose global IDs are reversed from local indices,
+                # keeping the row non-increasing (matching lm_topk_merge_cuda output).
+                topk_vals_cpu[src_row, 0] = 4.25
+                topk_vals_cpu[src_row, 1] = 4.25
+                topk_vals_cpu[src_row, 2] = 4.25
+                topk_vals_cpu[src_row, 3] = 3.5
+                topk_vals_cpu[src_row, 4] = 3.5
             elif c["name"] == "chain_sampled_nan_fallback":
                 topk_vals_cpu[src_row, 0] = float("nan")
             argmax_cpu = torch.tensor(
