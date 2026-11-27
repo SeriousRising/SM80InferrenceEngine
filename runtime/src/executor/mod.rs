@@ -9736,7 +9736,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let states = self.states[position].gdn().expect("a GDN layer");
         // Wave Q21-v3: when `--gdn-decode-fast` is enabled with `--moe-zero-copy-overlap`,
         // overlap the tiny BF16 `in_proj_ba` GEMM (`[M, 96, 2560]`) on `moe_aux` against
-        // Marlin W8A16 `in_proj_qkvz` (`[M, 12288, 2560]`) on `self.stream`. They read the
+        // Marlin W8A16 `in_proj_qkvz` (`[M, 16384, 2560]`) on `self.stream`. They read the
         // same `input` and write disjoint buffers (`scratch.ba` + `moe_aux_blas_workspace`
         // vs `scratch.qkvz` + `marlin_dense.{locks,c_tmp}`), hiding ~6.7 us/layer (-0.24 ms
         // across 36 GDN layers) with 0 B extra VRAM and bit-exact outputs.
@@ -9757,6 +9757,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .marlin_dense
                 .as_ref()
                 .expect("Marlin dense backend loaded");
+            // Resolve both Marlin tensors BEFORE forking `aux.stream` so no early `?`
+            // can bypass `join_stream` during CUDA-graph capture.
+            let qkvz_q = self.tensor(&name("in_proj_qkvz.sm80_w8a16_q.marlin"))?;
+            let qkvz_scale = self.tensor(&name("in_proj_qkvz.sm80_w8a16_scale.marlin"))?;
             self.stream.record_sync_event(&aux.fork_event)?;
             aux.stream.wait_sync_event(&aux.fork_event)?;
             let ba_result = self.gemm_on(
@@ -9773,8 +9777,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.launch_marlin_dense_gemm(
                     dense,
                     input,
-                    self.tensor(&name("in_proj_qkvz.sm80_w8a16_q.marlin"))?,
-                    self.tensor(&name("in_proj_qkvz.sm80_w8a16_scale.marlin"))?,
+                    qkvz_q,
+                    qkvz_scale,
                     &self.scratch.qkvz,
                     tokens,
                     QKVZ_WIDTH as u32,

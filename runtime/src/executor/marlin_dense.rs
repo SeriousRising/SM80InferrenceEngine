@@ -712,8 +712,8 @@ fn fast_decode_grid(
     // Empirical SM80 CMP 170HX CUDA-graph ring sizing:
     // - Narrow N (n_tiles < sms, e.g. gdn_out/qsa_out N=2560 -> 40 N64 tiles): cap at 1 CTA/SM
     //   so Stream-K does not explode into 7-15x serial spin-lock reductions.
-    // - Mid-wide N (sms <= n_tiles <= max_grid, e.g. qkvz 192, qsa_qkv 218): launch exact
-    //   n_tiles CTAs so every CTA owns one full N-tile across K with zero split-K locks.
+    // - Mid-wide N (sms <= n_tiles <= max_grid, e.g. qkvz N=16384 -> 256, qsa_qkv N=13952 -> 218):
+    //   launch exact n_tiles CTAs so every CTA owns one full N-tile across K with zero split-K locks.
     // - Huge N (n_tiles > max_grid, e.g. draft_head/lm_head): launch full max_grid = sms * allow.
     let grid = if n_tiles < sms_u32 {
         sms_u32
@@ -754,7 +754,7 @@ fn select_fast_decode<'a, 'ctx>(
     // Empirical SM80 CMP 170HX CUDA-graph winners by output width:
     // - lm_head (N >= 131072): k128_n128_t256 at 2 CTAs/SM with exact 82,944 B smem (93.3% HBM).
     // - draft_head (32768 <= N < 131072): k64_n128_t128 at 3 CTAs/SM with exact 41,984 B smem.
-    // - qkvz / qsa_qkv (N/64 >= sms): k128_n64_t128_s3 at exact zero-lock grid = N/64 (192 / 218).
+    // - qkvz / qsa_qkv (N/64 >= sms): k128_n64_t128_s3 at exact zero-lock grid = N/64 (256 / 218).
     // - gdn_out / qsa_out (N/64 < sms): k128_n64_t128 at 1 CTA/SM (74 CTAs, exact smem).
     let order: &[&str] = if prob_n >= 131_072 {
         &[
@@ -1539,9 +1539,9 @@ mod tests {
         assert!(on.fast_decode_enabled());
         assert_eq!(on.c_tmp_buffer().len(), 74 * 4 * 16 * 256);
 
-        // Mid-wide Qwen shapes (qkvz [12288,2560], qsa_qkv_index [13952,2560]):
-        // k128_n64_t128_s3 at exact zero-lock grid = N / 64 (192, 218) with 37,248 B smem.
-        for (n, k, expected_grid) in [(12_288, 2_560, 192), (13_952, 2_560, 218)] {
+        // Mid-wide Qwen shapes (qkvz [16384,2560], qsa_qkv_index [13952,2560]):
+        // k128_n64_t128_s3 at exact zero-lock grid = N / 64 (256, 218) with 37,248 B smem.
+        for (n, k, expected_grid) in [(16_384, 2_560, 256), (13_952, 2_560, 218)] {
             let launch = on.select(5, n, k).unwrap();
             assert_eq!(launch.spec.name, "marlin_dense_u8_m8_k128_n64_t128_s3");
             assert_eq!(launch.grid, expected_grid);

@@ -1586,6 +1586,167 @@ fn gdn_decode_fast_manifest_compat_dispatch_graphs_and_zero_vram_delta() {
 }
 
 #[test]
+fn gdn_decode_fast_overlaps_in_proj_ba_on_moe_aux_and_preserves_diagnostics_conv_output() {
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let dense_dir = marlin_dense_kernels();
+    let pack_5 = gdn_cuda_kernels_v2(true, true);
+    let router_pack = Directory::new();
+    super::router_cuda::write_mock_pack(&router_pack.0);
+
+    // 1. Marlin W8A16 + gdn_decode_fast + moe_zero_copy_overlap + cuda_graph:
+    //    overlaps in_proj_ba on aux_stream (using moe_aux_blas_workspace) against
+    //    Marlin in_proj_qkvz on main_stream, joins on error, and captures/replays CUDA graph.
+    let mut executor = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Cublas,
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_dir.0.clone()),
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(pack_5.0.clone()),
+            moe_zero_copy_overlap: true,
+            router_cuda_kernels: Some(router_pack.0.clone()),
+            cuda_graph: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let main_stream = executor.stream.raw_handle();
+    let aux = executor.moe_aux.as_ref().expect("moe_aux present");
+    let aux_stream = aux.stream.raw_handle();
+    let fork_event = aux.fork_event.raw_handle();
+    let join_event = aux.join_event.raw_handle();
+    let aux_ws = executor.moe_aux_blas_workspace.as_ref().unwrap().address();
+
+    let req = executor.acquire().unwrap();
+    let decodes = [decode(req, 5)];
+    mock::clear_launches();
+    mock::clear_stream_log();
+    crate::cuda::cublaslt::mock::clear_calls();
+    let first = executor.bench_step_generation(&decodes).unwrap();
+    assert!(first.graph.instantiate_seconds.is_some());
+    assert!(!first.graph.replay);
+
+    // Two fork/join pairs occur on the GDN layer: first for in_proj_ba || in_proj_qkvz,
+    // second for shared_mlp || routed_moe.
+    let log = mock::stream_log();
+    let fork_records: Vec<_> = log
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| {
+            (*op == mock::StreamOp::Record {
+                stream: main_stream,
+                event: fork_event,
+            })
+            .then_some(i)
+        })
+        .collect();
+    let join_waits: Vec<_> = log
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| {
+            (*op == mock::StreamOp::Wait {
+                stream: main_stream,
+                event: join_event,
+            })
+            .then_some(i)
+        })
+        .collect();
+    assert!(
+        fork_records.len() >= 2 && join_waits.len() >= 2,
+        "expected both GDN in_proj_ba overlap and MoE overlap fork/join pairs: {log:?}"
+    );
+    assert!(fork_records[0] < join_waits[0]);
+
+    // Verify in_proj_ba (writing executor.scratch.ba) ran on aux_stream with aux_ws.
+    let ba_addr = executor.scratch.ba.address();
+    let ba_calls: Vec<_> = crate::cuda::cublaslt::mock::calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            crate::cuda::cublaslt::mock::Call::Matmul {
+                stream,
+                workspace,
+                d,
+                ..
+            } if d == ba_addr => Some((stream, workspace)),
+            _ => None,
+        })
+        .collect();
+    assert!(!ba_calls.is_empty(), "expected in_proj_ba cuBLASLt matmul");
+    assert!(
+        ba_calls.iter().all(|pair| *pair == (aux_stream, aux_ws)),
+        "all in_proj_ba calls must run on aux_stream with aux_ws: {ba_calls:?}"
+    );
+
+    // Graph replay emits zero eager launches.
+    executor.commit(req, 1).unwrap();
+    mock::clear_launches();
+    let second = executor.bench_step_generation(&decodes).unwrap();
+    assert!(second.graph.replay);
+    assert!(mock::launches().is_empty());
+
+    // Error recovery: cuBLASLt failure inside aux_stream in_proj_ba MUST still join aux_stream.
+    mock::clear_stream_log();
+    crate::cuda::cublaslt::mock::fail_once(crate::cuda::cublaslt::mock::Operation::Matmul);
+    let err = executor.launch_gdn(0, 0, 5, 1, &executor.scratch.normed);
+    assert!(err.is_err(), "expected cuBLASLt failure on aux_stream");
+    let err_log = mock::stream_log();
+    assert!(
+        err_log.contains(&mock::StreamOp::Record {
+            stream: aux_stream,
+            event: join_event,
+        }) && err_log.contains(&mock::StreamOp::Wait {
+            stream: main_stream,
+            event: join_event,
+        }),
+        "aux_stream must still join back to main_stream on in_proj_ba error: {err_log:?}"
+    );
+    executor.commit(req, 1).unwrap();
+    executor.release(req).unwrap();
+    drop(executor);
+
+    // 2. diagnostics=true (dump_worst=Some) keeps conv_output non-null in gdn_conv_prepare_ba_cuda.
+    let dump_dir = Directory::new();
+    let mut diag_exec = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(pack_5.0.clone()),
+            moe_zero_copy_overlap: true,
+            router_cuda_kernels: Some(router_pack.0.clone()),
+            dump_worst: Some(dump_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let dreq = diag_exec.acquire().unwrap();
+    mock::clear_launches();
+    diag_exec.bench_step_generation(&[decode(dreq, 5)]).unwrap();
+    let launches = mock::launches();
+    let conv = launches
+        .iter()
+        .find(|l| l.name == "gdn_conv_prepare_ba_cuda")
+        .expect("diagnostics decode launches gdn_conv_prepare_ba_cuda");
+    assert_eq!(
+        conv.arguments[7],
+        diag_exec.scratch.conv_output.address(),
+        "diagnostics=true must pass scratch.conv_output to gdn_conv_prepare_ba_cuda"
+    );
+    diag_exec.commit(dreq, 1).unwrap();
+    diag_exec.release(dreq).unwrap();
+}
+
+#[test]
 fn fused_batch_gdn_launches_smaller_value_tiles_and_preserves_buffer_flow() {
     for batch in [1, 2, 4, 8, 16] {
         for tokens in [1, 5] {

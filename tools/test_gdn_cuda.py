@@ -746,6 +746,69 @@ def check_conv_prepare_ba_parity(driver: Driver, functions: dict[str, Any], devi
     assert_bf16_ulp(got2["o"], ref2["o"].float(), "conv_ba repeated replay o")
     print("  conv_ba_aliasing_2step_replay    PASS (conv_state + snapshot bit-exact)")
 
+    # Null o_ptr (0): matches Wave Q21-v3 non-diagnostic decode path (skips dead conv_output writes).
+    null_data = make_conv_prepare_ba_inputs([5, 3], [2, 4], device, seed=9191)
+    ref_null = run_conv_prepare_ba_reference(null_data)
+    conv_null = null_data["conv_state"].clone()
+    snap_null = torch.full(
+        (null_data["num_cache_lines"] - 1, SNAPSHOT_TOKENS, CONV_DIM, 3),
+        -3.0,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    q_null = torch.full((null_data["rows"], H, K), -5.0, dtype=torch.float32, device=device)
+    k_null = torch.full((null_data["rows"], H, K), -5.0, dtype=torch.float32, device=device)
+    v_null = torch.full((null_data["rows"], HV, V), -5.0, dtype=torch.bfloat16, device=device)
+    d_null = torch.full((null_data["rows"], HV), -5.0, dtype=torch.float32, device=device)
+    b_null = torch.full((null_data["rows"], HV), -5.0, dtype=torch.float32, device=device)
+    driver.launch(
+        entry,
+        (null_data["batch"], CONV_DIM // K, 1),
+        [
+            null_data["qkvz"],
+            null_data["weight"],
+            conv_null,
+            null_data["conv_state_indices"],
+            null_data["num_accepted"],
+            null_data["query_start_loc"],
+            snap_null,
+            0,  # nullptr o_ptr
+            q_null,
+            k_null,
+            v_null,
+            null_data["A_log"],
+            null_data["ba"],
+            null_data["dt_bias"],
+            d_null,
+            b_null,
+            Q_SCALE,
+            1.0,
+            20.0,
+            null_data["batch"],
+            null_data["num_cache_lines"],
+            QKVZ_STRIDE,
+            CONV_DIM,
+        ],
+        stream_ptr,
+    )
+    torch.cuda.synchronize()
+    if not torch.equal(conv_null, ref_null["conv_state"]):
+        raise AssertionError("conv_ba_nullptr_o: conv_state mismatch")
+    if not torch.equal(snap_null, ref_null["snapshot"]):
+        raise AssertionError("conv_ba_nullptr_o: snapshot mismatch")
+    assert_bf16_ulp(v_null, ref_null["v"].float(), "conv_ba_nullptr_o v")
+    q_null_max = float((q_null - ref_null["q"]).abs().max().item())
+    k_null_max = float((k_null - ref_null["k"]).abs().max().item())
+    d_null_max = float((d_null - ref_null["decay"]).abs().max().item())
+    b_null_max = float((b_null - ref_null["beta"]).abs().max().item())
+    if q_null_max > 1e-3 or k_null_max > 1e-2 or d_null_max > 1e-5 or b_null_max > 1e-5:
+        raise AssertionError(
+            f"conv_ba_nullptr_o exceeded parity tolerance: q={q_null_max}, k={k_null_max}, d={d_null_max}, b={b_null_max}"
+        )
+    print(
+        f"  conv_ba_nullptr_o                PASS (conv/snap exact, q_max={q_null_max:.3e}, k_max={k_null_max:.3e})"
+    )
+
 
 def check_gated_rms_norm_parity(driver: Driver, functions: dict[str, Any], device: str) -> None:
     import torch
