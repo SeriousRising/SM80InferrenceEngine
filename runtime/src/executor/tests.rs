@@ -13470,6 +13470,77 @@ fn marlin_dense_wide_tiles_capture_one_graph_bucket_per_shape() {
 }
 
 #[test]
+fn marlin_dense_fast_decode_multi_cta_and_cuda_graph_capture() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let dense_dir = marlin_dense_kernels_with_fast_decode();
+
+    // Off by default: 0 B VRAM delta vs legacy and exact single-CTA launch.
+    let base_opts = ExecutorOptions {
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_dir.0.clone()),
+        marlin_dense_tiles: MarlinDenseTiles::Wide,
+        ..ExecutorOptions::default()
+    };
+    assert!(!base_opts.marlin_dense_fast_decode);
+    assert!(base_opts.marlin_dense_decode_config.is_none());
+    let mut base_exec = load_with(&ctx, &package, &directory, &base_opts).unwrap();
+    let base_gemms = marlin_dense_step(&mut base_exec, 1, 5);
+    assert_eq!(base_gemms.len(), 1);
+    assert_eq!(base_gemms[0].name, "marlin_dense_u8_m8_k128_n128_t256");
+    assert_eq!(base_gemms[0].grid, [74, 1, 1]);
+    assert_eq!(base_gemms[0].shared_memory_bytes, 163_900);
+
+    // Fast-decode ON with Wide tiles: 0 B extra VRAM, multi-CTA grid, exact smem, graph-safe.
+    let fast_opts = ExecutorOptions {
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_dir.0.clone()),
+        marlin_dense_tiles: MarlinDenseTiles::Wide,
+        marlin_dense_fast_decode: true,
+        cuda_graph: true,
+        ..ExecutorOptions::default()
+    };
+    let mut fast_exec = load_with(&ctx, &package, &directory, &fast_opts).unwrap();
+    assert_eq!(
+        fast_exec.footprint.step_scratch,
+        base_exec.footprint.step_scratch
+    );
+    for round in 0..2 {
+        mock::clear_graph_launches();
+        marlin_dense_step(&mut fast_exec, 1, 5);
+        assert_eq!(fast_exec.graph_bucket_count(), 1);
+        assert_eq!(mock::graph_launch_count(), round, "round {round}");
+    }
+    let captured: Vec<_> = mock::captured_launches()
+        .into_iter()
+        .filter(|launch| launch.name.starts_with("marlin_dense_u8_"))
+        .collect();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].name, "marlin_dense_u8_m8_k64_n128_t128_s3");
+    assert_eq!(captured[0].grid, [74 * 4, 1, 1]);
+    assert_eq!(captured[0].block, [128, 1, 1]);
+    assert_eq!(captured[0].shared_memory_bytes, 31_488);
+    assert_eq!(captured[0].arguments[17], 31_488);
+
+    // Forced diagnostic override launches the exact requested tile.
+    let forced_opts = ExecutorOptions {
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_dir.0.clone()),
+        marlin_dense_tiles: MarlinDenseTiles::Wide,
+        marlin_dense_fast_decode: true,
+        marlin_dense_decode_config: Some("marlin_dense_u8_m8_k64_n256_t128_s3".to_owned()),
+        ..ExecutorOptions::default()
+    };
+    let mut forced_exec = load_with(&ctx, &package, &directory, &forced_opts).unwrap();
+    let forced_gemms = marlin_dense_step(&mut forced_exec, 1, 5);
+    assert_eq!(forced_gemms.len(), 1);
+    assert_eq!(forced_gemms[0].name, "marlin_dense_u8_m8_k64_n256_t128_s3");
+    assert_eq!(forced_gemms[0].grid, [74 * 2, 1, 1]);
+    assert_eq!(forced_gemms[0].shared_memory_bytes, 56_832);
+}
+
+#[test]
 fn marlin_dense_tiles_parse() {
     assert_eq!(
         MarlinDenseTiles::parse("narrow"),
@@ -19962,6 +20033,52 @@ fn marlin_dense_kernels_with_quantizer() -> Directory {
         "cubin": "repack.cubin",
         "sha256": digest
     }));
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    dir
+}
+
+pub(super) fn marlin_dense_kernels_with_fast_decode() -> Directory {
+    let dir = marlin_dense_kernels_with_quantizer();
+    let path = dir.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let dense_template = entries
+        .iter()
+        .find(|entry| entry["name"] == "marlin_dense_u8_m8_k64_n128_t128")
+        .unwrap()
+        .clone();
+    let gemm_arguments = dense_template["arguments"].clone();
+    let dense_digest = dense_template["sha256"].clone();
+    for (name, k, n, threads, shared) in [
+        ("marlin_dense_u8_m8_k64_n128_t128_s3", 64, 128, 128, 31_488),
+        ("marlin_dense_u8_m8_k64_n64_t128_s3", 64, 64, 128, 18_816),
+        ("marlin_dense_u8_m8_k64_n256_t128_s3", 64, 256, 128, 56_832),
+        ("marlin_dense_u8_m8_k128_n64_t128_s3", 128, 64, 128, 37_248),
+    ] {
+        entries.push(serde_json::json!({
+            "name": name,
+            "entry_symbol": name,
+            "arguments": gemm_arguments,
+            "hidden_arguments": [],
+            "constexprs": {
+                "M_BLOCK_8": 1,
+                "M_BLOCKS": 1,
+                "THREAD_K": k,
+                "THREAD_N": n,
+                "THREADS": threads,
+                "STAGES": 3,
+                "PER_CHANNEL": 1
+            },
+            "num_warps": threads / 32,
+            "num_stages": 3,
+            "shared_memory_bytes": shared,
+            "grid": "(1, 1, 1)",
+            "cubin": "marlin_dense.cubin",
+            "sha256": dense_digest
+        }));
+    }
+    assert_eq!(entries.len(), 24);
     std::fs::write(&path, manifest.to_string()).unwrap();
     dir
 }

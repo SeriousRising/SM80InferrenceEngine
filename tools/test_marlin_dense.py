@@ -32,13 +32,24 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from tools.marlin_dense import QUANTIZE_BF16_ROWS, build_marlin_dense
+from tools.marlin_dense import (
+    FAST_DECODE_GEMM_CONFIGS,
+    QUANTIZE_BF16_ROWS,
+    build_marlin_dense,
+    kernel_cache_size,
+)
 
 QKVZ_N, K = 16384, 2560
 PAD_N = 1000
 # Pruned (65,545 ids -> 65,664 rows) and full-vocabulary W8A16 draft heads.
 DRAFT_NS = (65664, 248320)
 WIDE_MS = (17, 24, 32, 40, 48, 64, 65, 80)
+FAST_DECODE_SHAPES = (
+    ("gdn_out", 2560, 6144),
+    ("qkvz", 12288, 2560),
+    ("qsa_qkv_index", 13952, 2560),
+)
+FAST_DECODE_MS = (1, 4, 5, 8)
 MAX_M, WIDE_M = 16, 64
 
 
@@ -51,7 +62,7 @@ def check_quantize_manifest():
     ):
         directory = Path(tmp)
         manifest = build_marlin_dense(directory, nvcc="mock")
-        assert len(manifest["kernels"]) == 20
+        assert len(manifest["kernels"]) == 24
         spec, = [k for k in manifest["kernels"] if k["name"] == QUANTIZE_BF16_ROWS]
         assert spec["entry_symbol"] == QUANTIZE_BF16_ROWS
         assert spec["cubin"] == "repack.cubin"
@@ -63,12 +74,35 @@ def check_quantize_manifest():
             ("input", "*bf16"), ("output_q", "*i8"), ("output_scales", "*fp32"),
             ("size_n", "i32"), ("size_k", "i32"),
         ]
+        by_name = {k["name"]: k for k in manifest["kernels"]}
+        for name, thread_k, thread_n, threads, m8, m_blocks, stages in FAST_DECODE_GEMM_CONFIGS:
+            entry = by_name[name]
+            assert entry["entry_symbol"] == name
+            assert entry["cubin"] == "marlin_dense.cubin"
+            assert entry["num_warps"] == threads // 32
+            assert entry["num_stages"] == stages == 3
+            assert entry["shared_memory_bytes"] == kernel_cache_size(
+                thread_k, thread_n, m_blocks, stages
+            )
+            assert entry["constexprs"] == {
+                "M_BLOCK_8": 1 if m8 else 0,
+                "M_BLOCKS": m_blocks,
+                "THREAD_K": thread_k,
+                "THREAD_N": thread_n,
+                "THREADS": threads,
+                "STAGES": stages,
+                "PER_CHANNEL": 1,
+            }
     source = (ROOT / "kernels/marlin_dense/repack.cu").read_text()
     assert re.search(
         rf'extern "C" __global__ __launch_bounds__\(128\) void {QUANTIZE_BF16_ROWS}\(',
         source,
     )
-    print("PASS BF16 row quantization manifest, ABI, and SM80 launch shape", flush=True)
+    dense_source = (ROOT / "kernels/marlin_dense/marlin_dense.cu").read_text()
+    for name, *_ in FAST_DECODE_GEMM_CONFIGS:
+        assert re.search(rf"MARLIN_DENSE_U8_S3_ENTRY\({name},", dense_source), name
+    print("PASS BF16 row quantization + Wave Q18 s3 fast-decode manifest, ABI, and SM80 launch shape",
+          flush=True)
 
 
 class Driver:
@@ -511,6 +545,72 @@ def check_wide(driver, functions, sms, max_shared, stream, device, bench):
                   f"{wide_us / narrow_us:.3f} |", flush=True)
 
 
+def check_fast_decode(driver, functions, sms, max_shared, stream, device):
+    """Wave Q18: verify all 4 three-stage m8 decode tiles on Qwen shapes with
+    multi-CTA grids (sms * 2, sms * 3, sms * 4) and exact shared_memory_bytes."""
+    torch.manual_seed(20261127)
+    locks = torch.zeros(sms * 4, dtype=torch.int32, device=device)
+    c_tmp = torch.empty(sms * 4 * MAX_M * 256, dtype=torch.float32, device=device)
+    for name, _, _, _, _, _, _ in FAST_DECODE_GEMM_CONFIGS:
+        spec, function = functions[name]
+        shared = spec["shared_memory_bytes"]
+        if shared > 48 * 1024:
+            driver.check(driver.lib.cuFuncSetAttribute(function, 8, shared))
+    for label, size_n, size_k in FAST_DECODE_SHAPES:
+        weight = torch.randint(-127, 128, (size_n, size_k), dtype=torch.int8, device=device)
+        scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
+        _, marlin_weight, marlin_scales, padded = repack(
+            driver, functions, weight, scales, sms, stream
+        )
+        dequantized = weight.to(torch.float32) * scales.to(torch.bfloat16).to(torch.float32)[:, None]
+        for tokens in FAST_DECODE_MS:
+            x = (torch.rand(tokens, size_k, dtype=torch.float32, device=device) - 0.5).to(
+                torch.bfloat16
+            )
+            reference = (x.float() @ dequantized.t()).to(torch.bfloat16).float()
+            for name, thread_k, thread_n, threads, _, _, _ in FAST_DECODE_GEMM_CONFIGS:
+                if padded % thread_n != 0 or size_k % thread_k != 0:
+                    continue
+                spec, _ = functions[name]
+                shared = spec["shared_memory_bytes"]
+                max_allow = min(4, max_shared // (shared + 1536))
+                assert max_allow >= 2, f"{name}: smem {shared} does not fit >=2 CTAs/SM"
+                for allow in range(2, max_allow + 1):
+                    out = torch.full(
+                        (tokens, padded), float("nan"), dtype=torch.bfloat16, device=device
+                    )
+                    launch(
+                        driver,
+                        functions,
+                        name,
+                        (sms * allow, 1, 1),
+                        threads,
+                        shared,
+                        [
+                            x.data_ptr(), marlin_weight, out.data_ptr(), c_tmp,
+                            marlin_weight, c_tmp, marlin_scales, c_tmp, marlin_weight,
+                            tokens, padded, size_k, size_k, locks, 0, 0, 1, shared,
+                        ],
+                        stream,
+                    )
+                    torch.cuda.synchronize()
+                    assert not torch.isnan(out).any(), (
+                        f"{name} {label} [{size_n},{size_k}] M={tokens} allow={allow}: NaN output"
+                    )
+                    assert bool((locks == 0).all()), (
+                        f"{name} {label} [{size_n},{size_k}] M={tokens} allow={allow}: locks not reset"
+                    )
+                    actual = out[:, :size_n].float()
+                    check_close(f"{name}@allow={allow}", actual, reference, size_n, tokens)
+            print(
+                f"PASS fast-decode s3 {label} [{size_n}, {size_k}] M={tokens}: "
+                f"multi-CTA exact-smem parity vs float reference",
+                flush=True,
+            )
+        del weight, marlin_weight, dequantized
+        torch.cuda.empty_cache()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernels", type=Path, default=ROOT / "build/kernels/marlin_dense")
@@ -533,6 +633,9 @@ def main():
     _, functions = driver.modules(args.kernels)
     if QUANTIZE_BF16_ROWS not in functions:
         parser.error(f"rebuild {args.kernels} to test {QUANTIZE_BF16_ROWS}")
+    missing_s3 = [name for name, *_ in FAST_DECODE_GEMM_CONFIGS if name not in functions]
+    if missing_s3:
+        parser.error(f"rebuild {args.kernels} to test Wave Q18 s3 kernels: {', '.join(missing_s3)}")
     sms = driver.attribute(args.device, 16)
     max_shared = driver.attribute(args.device, 97)
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
@@ -544,6 +647,8 @@ def main():
     check_wide(driver, functions, sms, max_shared, stream, args.device, args.bench)
     print(f"PASS dense Marlin wide tiles M={','.join(map(str, WIDE_MS))} against the narrow "
           "split, Triton W8A16 and the float reference", flush=True)
+    check_fast_decode(driver, functions, sms, max_shared, stream, args.device)
+    print("PASS Wave Q18 fast-decode 3-stage m8 multi-CTA kernels on Qwen shapes", flush=True)
 
 
 if __name__ == "__main__":

@@ -43,3 +43,8 @@ MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m48_k128_n64_t128, 128, 3, 4, 8, false)
 MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m64_k64_n256_t256, 256, 4, 16, 4, false)
 MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m64_k64_n128_t128, 128, 4, 8, 4, false)
 MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m64_k128_n64_t128, 128, 4, 4, 8, false)
+// Wave Q18: 3-stage SM80 m8 high-occupancy decode tiles (multi-CTA/SM).
+MARLIN_DENSE_U8_S3_ENTRY(marlin_dense_u8_m8_k64_n128_t128_s3, 128, 1, 8, 4, true, 4)
+MARLIN_DENSE_U8_S3_ENTRY(marlin_dense_u8_m8_k64_n64_t128_s3, 128, 1, 4, 4, true, 4)
+MARLIN_DENSE_U8_S3_ENTRY(marlin_dense_u8_m8_k64_n256_t128_s3, 128, 1, 16, 4, true, 2)
+MARLIN_DENSE_U8_S3_ENTRY(marlin_dense_u8_m8_k128_n64_t128_s3, 128, 1, 4, 8, true, 4)

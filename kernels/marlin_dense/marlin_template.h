@@ -1205,7 +1205,7 @@ __device__ inline void MarlinDevice(
   // location; which we have to reduce over in the end. We do in shared memory.
   auto thread_block_reduce = [&]() {
     constexpr int red_off = threads / b_sh_stride_threads / 2;
-    if (red_off >= 1) {
+    if constexpr (red_off >= 1) {
       auto red_idx = threadIdx.x / b_sh_stride_threads;
       constexpr int red_sh_stride =
           b_sh_stride_threads * (is_a_8bit ? 2 : 4) * 2;
@@ -1579,34 +1579,63 @@ __device__ inline void MarlinDevice(
     // have even length meaning that the next iteration will always start at
     // index 0.
 
+    if constexpr (b_sh_wr_iters == 1) {
+      // Single-subtile-per-stage configs (e.g. k64_n64_t128_s3): unroll across
+      // lcm(stages, 2) iterations so the double-buffered register pipeline
+      // (pipe % 2) and stage ring (pipe % stages) both return to index 0.
+      constexpr int pipe_iters = (stages % 2 == 0) ? stages : (2 * stages);
   #pragma unroll
-    for (int pipe = 0; pipe < stages;) {
-  #pragma unroll
-      for (int k = 0; k < b_sh_wr_iters; k++) {
-        fetch_to_registers(k + 1, pipe % stages);
-        fetch_scales_to_registers(k + 1, pipe);
-        fetch_zp_to_registers(k + 1, pipe);
-        if (k == b_sh_wr_iters - 2) {
-          fetch_to_shared((pipe + stages - 1) % stages, pipe,
-                          slice_iters >= stages);
-          pipe++;
-          wait_for_stage();
-        }
+      for (int pipe = 0; pipe < pipe_iters; pipe++) {
+        fetch_to_shared((pipe + stages - 1) % stages, pipe,
+                        slice_iters >= stages);
+        wait_for_stage();
+        fetch_to_registers(pipe + 1, (pipe + 1) % stages);
+        fetch_scales_to_registers(pipe + 1, pipe + 1);
+        fetch_zp_to_registers(pipe + 1, pipe + 1);
 
         if constexpr (!is_a_8bit) {
-          matmul(k, pipe - (k >= b_sh_wr_iters - 2 ? 1 : 0));
+          matmul(pipe, pipe % stages);
         } else {
           static_assert(group_blocks != 0 && group_blocks != 1);
-          matmul_a8(k);
+          matmul_a8(pipe);
+        }
+        slice_iters--;
+        if (slice_iters == 0) {
+          break;
         }
       }
-      slice_iters--;
-      if (slice_iters == 0) {
-        break;
-      }
-    }
 
-    a_gl_rd += a_gl_rd_delta_o * stages;
+      a_gl_rd += a_gl_rd_delta_o * pipe_iters;
+    } else {
+  #pragma unroll
+      for (int pipe = 0; pipe < stages;) {
+  #pragma unroll
+        for (int k = 0; k < b_sh_wr_iters; k++) {
+          fetch_to_registers(k + 1, pipe % stages);
+          fetch_scales_to_registers(k + 1, pipe);
+          fetch_zp_to_registers(k + 1, pipe);
+          if (k == b_sh_wr_iters - 2) {
+            fetch_to_shared((pipe + stages - 1) % stages, pipe,
+                            slice_iters >= stages);
+            pipe++;
+            wait_for_stage();
+          }
+
+          if constexpr (!is_a_8bit) {
+            matmul(k, pipe - (k >= b_sh_wr_iters - 2 ? 1 : 0));
+          } else {
+            static_assert(group_blocks != 0 && group_blocks != 1);
+            matmul_a8(k);
+          }
+        }
+        slice_iters--;
+        if (slice_iters == 0) {
+          break;
+        }
+      }
+
+      a_gl_rd += a_gl_rd_delta_o * stages;
+    }
 
     // Process results and, if necessary, proceed to the next column slice.
     // While this pattern may not be the most readable, other ways of writing

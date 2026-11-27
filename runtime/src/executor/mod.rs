@@ -15,7 +15,9 @@ mod manifest;
 mod marlin;
 mod marlin_dense;
 mod marlin_fast;
-pub use marlin_dense::MarlinDenseTiles;
+pub use marlin_dense::{
+    MarlinDenseTiles, validate_decode_config as validate_marlin_dense_decode_config,
+};
 pub mod mtp;
 pub mod npz;
 pub mod perf;
@@ -1219,6 +1221,12 @@ pub struct ExecutorOptions {
     /// Dense Marlin M tiles above 16 rows (`--marlin-dense-tiles`); the default keeps
     /// Unit EEE's <=16-row calls.
     pub marlin_dense_tiles: MarlinDenseTiles,
+    /// Wave Q18 (`--marlin-dense-fast-decode`): opt-in multi-CTA high-occupancy SM80
+    /// `M <= 8` decode tiles with exact per-kernel shared memory (default off).
+    pub marlin_dense_fast_decode: bool,
+    /// Optional diagnostic override for `--marlin-dense-fast-decode`
+    /// (`--marlin-dense-decode-config auto|NAME`).
+    pub marlin_dense_decode_config: Option<String>,
     /// Tuning table written by `layer0-run --tune`; without one the default W8A16 build runs.
     pub w8a16_tuning: Option<PathBuf>,
     /// Tuning table written by `layer0-run --tune-moe`; without one the default MoE builds run.
@@ -1438,6 +1446,8 @@ impl Default for ExecutorOptions {
             fast_draft_sampling: false,
             topk_cuda_kernels: None,
             marlin_dense_tiles: MarlinDenseTiles::default(),
+            marlin_dense_fast_decode: false,
+            marlin_dense_decode_config: None,
             w8a16_tuning: None,
             moe_tuning: None,
             shared_int8: false,
@@ -2803,6 +2813,8 @@ struct GraphKey {
     /// `StagedStep` can never replay a graph captured with direct-page or packed-5 kernels.
     qsa_contiguous_pages: bool,
     qsa_uniform_five: bool,
+    /// Wave Q18 (`--marlin-dense-fast-decode`): multi-CTA high-occupancy m8 decode mode.
+    marlin_dense_fast_decode: bool,
 }
 
 /// `lm_topk`'s outputs, `[MAX_FLAT_ROWS, TOP_K_MAX]` each, and the pinned
@@ -3656,6 +3668,21 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
             }
         }
+        if options.marlin_dense_fast_decode
+            && !matches!(options.w8a16_backend, W8a16Backend::Marlin)
+        {
+            return Err(ExecutorError::Manifest(
+                "--marlin-dense-fast-decode requires --w8a16-backend marlin".to_owned(),
+            ));
+        }
+        if !options.marlin_dense_fast_decode && options.marlin_dense_decode_config.is_some() {
+            return Err(ExecutorError::Manifest(
+                "--marlin-dense-decode-config requires --marlin-dense-fast-decode".to_owned(),
+            ));
+        }
+        if let Some(config) = options.marlin_dense_decode_config.as_deref() {
+            marlin_dense::validate_decode_config(config).map_err(ExecutorError::Manifest)?;
+        }
         if options.int8_projections_replace {
             if options.int8_projections.is_empty() {
                 return Err(ExecutorError::Manifest(
@@ -3763,7 +3790,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let marlin_dense_scratch = marlin_dense_sms
             .map(|sms| {
-                marlin_dense::MarlinDenseBackend::device_bytes(sms, options.marlin_dense_tiles)
+                marlin_dense::MarlinDenseBackend::device_bytes_for(
+                    sms,
+                    options.marlin_dense_tiles,
+                    options.marlin_dense_fast_decode,
+                )
             })
             .unwrap_or(0);
         let small_gemm_fused = fused_mlp_enabled(
@@ -4625,11 +4656,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("marlin_dense")
             });
-            let backend = marlin_dense::MarlinDenseBackend::load(
+            let backend = marlin_dense::MarlinDenseBackend::load_with_fast_decode(
                 ctx,
                 &stream,
                 &directory,
                 options.marlin_dense_tiles,
+                options.marlin_dense_fast_decode,
+                options.marlin_dense_decode_config.as_deref(),
             )?;
             for &layer in &layers {
                 if is_qsa(layer) {
@@ -7891,6 +7924,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             qsa_contiguous_pages: (self.qsa_decode_fast || qsa_decode_cuda)
                 && staged.qsa_contiguous_pages,
             qsa_uniform_five: self.qsa_decode_fast && staged.qsa_uniform_five,
+            marlin_dense_fast_decode: self
+                .marlin_dense
+                .as_ref()
+                .is_some_and(|dense| dense.fast_decode_enabled()),
         })
     }
 

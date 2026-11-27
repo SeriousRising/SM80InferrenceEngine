@@ -376,6 +376,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
 
     def test_marlin_dense_set_has_raw_cuda_abi_and_hashed_cubins(self):
         from tools.marlin_dense import (
+            FAST_DECODE_GEMM_CONFIGS,
             GEMM_CONFIGS,
             PREPROCESS_CONFIGS,
             build_marlin_dense,
@@ -388,6 +389,11 @@ class MarlinKernelBuildTest(unittest.TestCase):
         # Upstream's formula at thread_m_blocks 4 (sh_a and sh_red scale with tb_m).
         self.assertEqual(kernel_cache_size(64, 256, 4), 100_352)
         self.assertEqual(kernel_cache_size(64, 128, 2), 50_176)
+        # Wave Q18 3-stage m8 high-occupancy decode tiles.
+        self.assertEqual(kernel_cache_size(64, 128, 1, 3), 31_488)
+        self.assertEqual(kernel_cache_size(64, 64, 1, 3), 18_816)
+        self.assertEqual(kernel_cache_size(64, 256, 1, 3), 56_832)
+        self.assertEqual(kernel_cache_size(128, 64, 1, 3), 37_248)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             compiler = root / "nvcc"
@@ -402,9 +408,11 @@ class MarlinKernelBuildTest(unittest.TestCase):
             manifest = build_marlin_dense(root / "out", str(compiler))
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
             self.assertEqual(
-                len(manifest["kernels"]), len(GEMM_CONFIGS) + len(PREPROCESS_CONFIGS)
+                len(manifest["kernels"]),
+                len(GEMM_CONFIGS) + len(FAST_DECODE_GEMM_CONFIGS) + len(PREPROCESS_CONFIGS),
             )
             self.assertEqual(len(GEMM_CONFIGS), 15)
+            self.assertEqual(len(FAST_DECODE_GEMM_CONFIGS), 4)
             for kernel in manifest["kernels"]:
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["hidden_arguments"], [])
@@ -412,15 +420,19 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(cubin).hexdigest(), kernel["sha256"])
                 self.assertTrue(all("torch" not in argument["type"] for argument in kernel["arguments"]))
             gemms = [k for k in manifest["kernels"] if k["name"].startswith("marlin_dense_u8_")]
-            self.assertEqual(len(gemms), 15)
+            self.assertEqual(len(gemms), 19)
             for gemm in gemms:
                 constexprs = gemm["constexprs"]
                 self.assertEqual(len(gemm["arguments"]), 18)
                 self.assertEqual(constexprs["PER_CHANNEL"], 1)
+                self.assertEqual(gemm["num_stages"], constexprs["STAGES"])
                 self.assertEqual(
                     gemm["shared_memory_bytes"],
                     kernel_cache_size(
-                        constexprs["THREAD_K"], constexprs["THREAD_N"], constexprs["M_BLOCKS"]
+                        constexprs["THREAD_K"],
+                        constexprs["THREAD_N"],
+                        constexprs["M_BLOCKS"],
+                        constexprs["STAGES"],
                     ),
                 )
                 self.assertEqual(gemm["num_warps"] * 32, constexprs["THREADS"])
@@ -428,9 +440,10 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 self.assertTrue(constexprs["M_BLOCKS"] == 1 or constexprs["M_BLOCK_8"] == 0)
             self.assertEqual({g["constexprs"]["M_BLOCK_8"] for g in gemms}, {0, 1})
             self.assertEqual({g["constexprs"]["M_BLOCKS"] for g in gemms}, {1, 2, 3, 4})
+            self.assertEqual({g["constexprs"]["STAGES"] for g in gemms}, {3, 4})
             # Every .cu entry is in the manifest and vice versa.
             source = (Path(__file__).resolve().parents[1] / "kernels/marlin_dense/marlin_dense.cu").read_text()
-            entries = set(re.findall(r"MARLIN_DENSE_U8_ENTRY\((\w+),", source))
+            entries = set(re.findall(r"MARLIN_DENSE_U8(?:_S3)?_ENTRY\((\w+),", source))
             self.assertEqual(entries, {g["name"] for g in gemms})
             for source in (Path(__file__).resolve().parents[1] / "kernels" / "marlin_dense").glob("*"):
                 if source.suffix in {".cu", ".h", ".cuh", ".hpp"}:

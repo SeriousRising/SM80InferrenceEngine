@@ -32,3 +32,19 @@
         has_bias != 0, use_atomic_add != 0, use_fp32_reduce != 0,              \
         max_shared_mem);                                                       \
   }
+
+// Wave Q18: 3-stage SM80 BF16/U8B128 instantiation with explicit
+// `__launch_bounds__(threads, min_blocks)` to sustain multi-CTA/SM occupancy
+// and preserve L1 cache alongside resident CTAs on M <= 8 decode shapes.
+#define MARLIN_DENSE_U8_S3_ENTRY(symbol, threads, m_blocks, n_blocks,          \
+                                 k_blocks, m8, min_blocks)                     \
+  extern "C" __global__ __launch_bounds__(threads, min_blocks) void            \
+      symbol(MARLIN_DENSE_KERNEL_PARAMS) {                                     \
+    marlin::MarlinDevice<vllm::kBFloat16.id(), vllm::kU8B128.id(),             \
+                         vllm::kBFloat16.id(), vllm::kBFloat16.id(), threads,  \
+                         m_blocks, n_blocks, k_blocks, m8, 3, -1, false>(      \
+        A, B, C, C_tmp, b_bias_ptr, a_scales_ptr, scales_ptr,                  \
+        global_scale_ptr, zp_ptr, prob_m, prob_n, prob_k, lda, locks,          \
+        has_bias != 0, use_atomic_add != 0, use_fp32_reduce != 0,              \
+        max_shared_mem);                                                       \
+  }

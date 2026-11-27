@@ -34,6 +34,7 @@ use crate::executor::{
     MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits, QwenHcCudaMode, QwenMoeBlockSize,
     Request, SkinnyBf16Mode, SmallGemm, VOCAB_SIZE, W8A16_LM_HEAD_BYTES, W8a16Backend,
     open_host_tensors_cached, open_host_tensors_from_manifest_cached, pp_layer_ranges,
+    validate_marlin_dense_decode_config,
 };
 use crate::host_tensors::{MappedFile, VerifiedHostCache};
 use crate::ple::PrefetchRequest;
@@ -363,6 +364,8 @@ pub const ENGINE_USAGE: &str = "\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
  --fast-draft-sampling [--topk-cuda-kernels DIR]      coalesced single-sync D2H, graphed uneven batched drafter absorb, Split-V CUDA lm_topk+argmax (opt-in; bit-exact)\n\
  --marlin-dense-tiles narrow|wide  dense Marlin calls above 16 rows on 32/48/64-row tiles (default narrow)\n\
+ --marlin-dense-fast-decode   Wave Q18 opt-in multi-CTA high-occupancy SM80 M<=8 dense Marlin decode tiles with exact shared memory (requires --w8a16-backend marlin; default off)\n\
+ --marlin-dense-decode-config auto|NAME  optional m8 tile override for --marlin-dense-fast-decode (default auto)\n\
  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=4, default off; docs/mtp.md)\n\
  --adaptive-mtp               confidence-adaptive uniform-batch MTP early-exit (SpecDec++/SVIP; requires --mtp >= 2; default off)\n\
  --adaptive-mtp-threshold P   cumulative draft confidence threshold in (0, 1) (default 0.35; requires --adaptive-mtp)\n\
@@ -480,6 +483,7 @@ impl EngineConfig {
             }
             "--moe-zero-copy-overlap" => self.options.moe_zero_copy_overlap = true,
             "--marlin-moe-fast" => self.options.marlin_moe_fast = true,
+            "--marlin-dense-fast-decode" => self.options.marlin_dense_fast_decode = true,
             "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
             "--cublaslt-autotune-startup" => self.options.cublaslt_autotune_startup = true,
             "--qwen-moe-m32-n256" => self.options.qwen_moe_m32_n256 = true,
@@ -633,6 +637,7 @@ impl EngineConfig {
             | "--marlin-dense-kernels"
             | "--topk-cuda-kernels"
             | "--marlin-dense-tiles"
+            | "--marlin-dense-decode-config"
             | "--qwen-moe-block-size"
             | "--qwen-hc-cuda"
             | "--qwen-hc-cuda-kernels"
@@ -830,6 +835,10 @@ impl EngineConfig {
             "--topk-cuda-kernels" => self.options.topk_cuda_kernels = Some(PathBuf::from(value)),
             "--marlin-dense-tiles" => {
                 self.options.marlin_dense_tiles = MarlinDenseTiles::parse(&value)?
+            }
+            "--marlin-dense-decode-config" => {
+                validate_marlin_dense_decode_config(&value)?;
+                self.options.marlin_dense_decode_config = Some(value);
             }
             "--qwen-moe-block-size" => {
                 self.options.qwen_moe_block_size = QwenMoeBlockSize::parse(&value)?
@@ -1365,6 +1374,18 @@ impl EngineConfig {
             && self.options.qwen_skinny_bf16_kernels.is_some()
         {
             return Err("--qwen-skinny-bf16-kernels requires --qwen-skinny-bf16".to_owned());
+        }
+        if !self.options.marlin_dense_fast_decode
+            && self.options.marlin_dense_decode_config.is_some()
+        {
+            return Err(
+                "--marlin-dense-decode-config requires --marlin-dense-fast-decode".to_owned(),
+            );
+        }
+        if self.options.marlin_dense_fast_decode
+            && !matches!(self.options.w8a16_backend, W8a16Backend::Marlin)
+        {
+            return Err("--marlin-dense-fast-decode requires --w8a16-backend marlin".to_owned());
         }
         if !self.options.int8_projections.is_empty()
             && !matches!(self.options.w8a16_backend, W8a16Backend::Marlin)
@@ -8867,6 +8888,69 @@ mod tests {
         assert_eq!(
             p11.options.marlin_moe_fast_config.as_deref(),
             Some("marlin_nvfp4_fast_m8_k128_n128_t256_s3")
+        );
+
+        // Wave Q18: --marlin-dense-fast-decode + --marlin-dense-decode-config.
+        assert!(!EngineConfig::default().options.marlin_dense_fast_decode);
+        assert!(
+            EngineConfig::default()
+                .options
+                .marlin_dense_decode_config
+                .is_none()
+        );
+        let mut q18_bad_backend = EngineConfig::default();
+        assert!(
+            q18_bad_backend
+                .apply("--marlin-dense-fast-decode", &mut std::iter::empty())
+                .unwrap()
+        );
+        assert!(q18_bad_backend.finish().is_err());
+
+        let mut q18_missing_flag = EngineConfig::default();
+        let mut args = [
+            "--w8a16-backend",
+            "marlin",
+            "--marlin-dense-decode-config",
+            "auto",
+        ]
+        .into_iter()
+        .map(str::to_owned);
+        while let Some(arg) = args.next() {
+            assert!(q18_missing_flag.apply(&arg, &mut args).unwrap());
+        }
+        assert!(q18_missing_flag.finish().is_err());
+
+        let mut q18_unknown = EngineConfig::default();
+        let mut args = ["--marlin-dense-decode-config", "bogus"]
+            .into_iter()
+            .map(str::to_owned);
+        let flag = args.next().unwrap();
+        assert!(q18_unknown.apply(&flag, &mut args).is_err());
+
+        let mut q18 = EngineConfig::default();
+        let mut args = [
+            "--w8a16-backend",
+            "marlin",
+            "--marlin-dense-fast-decode",
+            "--marlin-dense-decode-config",
+            "marlin_dense_u8_m8_k64_n64_t128_s3",
+        ]
+        .into_iter()
+        .map(str::to_owned);
+        while let Some(arg) = args.next() {
+            assert!(q18.apply(&arg, &mut args).unwrap());
+        }
+        q18.finish().unwrap();
+        assert!(q18.options.marlin_dense_fast_decode);
+        assert_eq!(
+            q18.options.marlin_dense_decode_config.as_deref(),
+            Some("marlin_dense_u8_m8_k64_n64_t128_s3")
+        );
+        let drafter_opts = mtp_drafter_options(&q18, None, None);
+        assert!(drafter_opts.marlin_dense_fast_decode);
+        assert_eq!(
+            drafter_opts.marlin_dense_decode_config.as_deref(),
+            Some("marlin_dense_u8_m8_k64_n64_t128_s3")
         );
 
         // Unit P14: default off, opt-in flag + optional qsa-prefill-cuda-kernels dir.

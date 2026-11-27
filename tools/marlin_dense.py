@@ -35,20 +35,23 @@ GEMM_ARGUMENTS = [
 ]
 
 STAGES = 4
+FAST_DECODE_STAGES = 3
 PACK_FACTOR = 4  # 32 / 8 bits
 
 
-def kernel_cache_size(thread_k: int, thread_n: int, m_blocks: int = 1) -> int:
+def kernel_cache_size(
+    thread_k: int, thread_n: int, m_blocks: int = 1, stages: int = STAGES
+) -> int:
     """Upstream `get_kernel_cache_size` for BF16 acts, 8-bit weights,
     group_size -1 (one scale group), no zero-points, `m_blocks` 16-row
-    M tiles (the m8 variant counts as one)."""
+    M tiles (the m8 variant counts as one), and `stages` pipeline stages."""
     tb_m = 16 * m_blocks
-    sh_a = STAGES * tb_m * thread_k * 2
-    sh_b = STAGES * (thread_k * thread_n // PACK_FACTOR) * 4
+    sh_a = stages * tb_m * thread_k * 2
+    sh_b = stages * (thread_k * thread_n // PACK_FACTOR) * 4
     sh_red = tb_m * (thread_n + 8) * 2
     sh_bias = thread_n * 2
     tmp = max(sh_b, sh_red, min(sh_b, sh_red) + sh_bias)
-    sh_s = thread_n * 2 * STAGES
+    sh_s = thread_n * 2 * stages
     return tmp + sh_a + sh_s
 
 
@@ -75,6 +78,15 @@ GEMM_CONFIGS = [
     (f"marlin_dense_u8_m{16 * m_blocks}_{suffix}", thread_k, thread_n, threads, False, m_blocks)
     for m_blocks in (2, 3, 4)
     for suffix, thread_k, thread_n, threads in WIDE_THREAD_CONFIGS
+]
+
+# Wave Q18: 3-stage SM80 m8 high-occupancy decode tiles (multi-CTA/SM).
+# (name, thread_k, thread_n, threads, m_block_size_8, thread_m_blocks, stages)
+FAST_DECODE_GEMM_CONFIGS = [
+    ("marlin_dense_u8_m8_k64_n128_t128_s3", 64, 128, 128, True, 1, FAST_DECODE_STAGES),
+    ("marlin_dense_u8_m8_k64_n64_t128_s3", 64, 64, 128, True, 1, FAST_DECODE_STAGES),
+    ("marlin_dense_u8_m8_k64_n256_t128_s3", 64, 256, 128, True, 1, FAST_DECODE_STAGES),
+    ("marlin_dense_u8_m8_k128_n64_t128_s3", 128, 64, 128, True, 1, FAST_DECODE_STAGES),
 ]
 
 QUANTIZE_BF16_ROWS = "marlin_dense_quantize_bf16_rows"
@@ -128,6 +140,7 @@ def kernel_entry(
     constexprs: dict[str, int] | None = None,
     *,
     grid: str = "(1, 1, 1)",
+    num_stages: int = STAGES,
 ) -> dict[str, Any]:
     return {
         "name": name,
@@ -136,7 +149,7 @@ def kernel_entry(
         "hidden_arguments": [],
         "constexprs": constexprs or {},
         "num_warps": warps,
-        "num_stages": STAGES,
+        "num_stages": num_stages,
         "shared_memory_bytes": shared,
         "grid": grid,
         "cubin": cubin,
@@ -176,24 +189,29 @@ def build_marlin_dense(out: Path, nvcc: str | None = None) -> dict[str, Any]:
         digests[f"{stem}.cubin"] = hashlib.sha256(cubin.read_bytes()).hexdigest()
 
     kernels = []
-    for name, thread_k, thread_n, threads, m8, m_blocks in GEMM_CONFIGS:
+    all_gemm_configs = [
+        (name, thread_k, thread_n, threads, m8, m_blocks, STAGES)
+        for name, thread_k, thread_n, threads, m8, m_blocks in GEMM_CONFIGS
+    ] + list(FAST_DECODE_GEMM_CONFIGS)
+    for name, thread_k, thread_n, threads, m8, m_blocks, stages in all_gemm_configs:
         entry = kernel_entry(
             name,
             "marlin_dense.cubin",
             GEMM_ARGUMENTS,
             threads // 32,
-            kernel_cache_size(thread_k, thread_n, m_blocks),
+            kernel_cache_size(thread_k, thread_n, m_blocks, stages),
             {
                 "M_BLOCK_8": 1 if m8 else 0,
                 "M_BLOCKS": m_blocks,
                 "THREAD_K": thread_k,
                 "THREAD_N": thread_n,
                 "THREADS": threads,
-                "STAGES": STAGES,
+                "STAGES": stages,
                 # group_blocks is -1 upstream; manifest constexprs are
                 # unsigned, so per-channel scales are a boolean flag.
                 "PER_CHANNEL": 1,
             },
+            num_stages=stages,
         )
         entry["sha256"] = digests["marlin_dense.cubin"]
         kernels.append(entry)
