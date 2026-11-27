@@ -681,20 +681,48 @@ fn fast_decode_ctas_per_sm(
     if cache as i32 > max_shared - 512 {
         return None;
     }
-    // SM80 allocates registers in units of 256 per warp (8 per thread) out of 65,536 per SM.
+    // SM80 allocates registers in units of 256 per warp (8 per thread) out of 65,536 per SM
+    // and dynamic shared memory in 1024-byte blocks out of max_shared (166,912 B on SM80).
     let regs_per_thread = (registers.max(1) as u32).next_multiple_of(8);
     let reg_limit = 65_536 / (regs_per_thread * threads);
-    let smem_limit = (max_shared as u32) / (cache + 1536);
+    let smem_granule = cache.next_multiple_of(1024).max(1024);
+    let smem_limit = (max_shared as u32) / smem_granule;
     // Cap at 4 CTAs/SM so grid = sms * allow <= sms * 4, matching locks and c_tmp bounds.
     let mut allow = reg_limit.min(smem_limit).clamp(1, 4);
     // Keep at least 4 (N, K) tiles per CTA on average so Stream-K barrier overhead stays low.
     let total_tiles = (prob_n / thread_n).saturating_mul(prob_k / thread_k);
     let work_allow = (total_tiles / (4 * sms as u32)).max(1);
     allow = allow.min(work_allow).max(1);
-    while allow > 1 && cache > (max_shared as u32) / allow - 1024 {
-        allow -= 1;
-    }
     Some(allow)
+}
+
+fn fast_decode_grid(
+    spec: &KernelSpec,
+    registers: i32,
+    sms: i32,
+    max_shared: i32,
+    prob_n: u32,
+    prob_k: u32,
+) -> Option<u32> {
+    let allow = fast_decode_ctas_per_sm(spec, registers, sms, max_shared, prob_n, prob_k)?;
+    let thread_n = spec.constexprs["THREAD_N"];
+    let n_tiles = prob_n / thread_n;
+    let sms_u32 = sms as u32;
+    let max_grid = sms_u32 * allow;
+    // Empirical SM80 CMP 170HX CUDA-graph ring sizing:
+    // - Narrow N (n_tiles < sms, e.g. gdn_out/qsa_out N=2560 -> 40 N64 tiles): cap at 1 CTA/SM
+    //   so Stream-K does not explode into 7-15x serial spin-lock reductions.
+    // - Mid-wide N (sms <= n_tiles <= max_grid, e.g. qkvz 192, qsa_qkv 218): launch exact
+    //   n_tiles CTAs so every CTA owns one full N-tile across K with zero split-K locks.
+    // - Huge N (n_tiles > max_grid, e.g. draft_head/lm_head): launch full max_grid = sms * allow.
+    let grid = if n_tiles < sms_u32 {
+        sms_u32
+    } else if n_tiles <= max_grid {
+        n_tiles
+    } else {
+        max_grid
+    };
+    Some(grid)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -710,12 +738,11 @@ fn select_fast_decode<'a, 'ctx>(
 ) -> Result<MarlinDenseLaunch<'a, 'ctx>, ExecutorError> {
     let try_name = |name: &str| -> Option<MarlinDenseLaunch<'a, 'ctx>> {
         let cfg = configs.iter().find(|cfg| cfg.spec.name == name)?;
-        let allow =
-            fast_decode_ctas_per_sm(&cfg.spec, cfg.registers, sms, max_shared, prob_n, prob_k)?;
+        let grid = fast_decode_grid(&cfg.spec, cfg.registers, sms, max_shared, prob_n, prob_k)?;
         Some(MarlinDenseLaunch {
             spec: &cfg.spec,
             function: &functions[&cfg.spec.name],
-            grid: sms as u32 * allow,
+            grid,
             shared_memory: cfg.spec.shared_memory_bytes,
         })
     };
@@ -724,28 +751,50 @@ fn select_fast_decode<'a, 'ctx>(
     {
         return Ok(launch);
     }
-    // Prefer 3-stage high-occupancy m8 tiles: use N=64 when N/128 < sms (e.g. gdn_out/qsa_o
-    // N=2560 -> 40 N64-tiles vs 20 N128-tiles) to halve split-K reduction contention; use
-    // N=128 on wide-N projections (qkvz 12288, qsa_qkv_index 13952, draft_head 65664, lm_head).
-    let order: &[&str] = if prob_n / 128 < sms as u32 {
+    // Empirical SM80 CMP 170HX CUDA-graph winners by output width:
+    // - lm_head (N >= 131072): k128_n128_t256 at 2 CTAs/SM with exact 82,944 B smem (93.3% HBM).
+    // - draft_head (32768 <= N < 131072): k64_n128_t128 at 3 CTAs/SM with exact 41,984 B smem.
+    // - qkvz / qsa_qkv (N/64 >= sms): k128_n64_t128_s3 at exact zero-lock grid = N/64 (192 / 218).
+    // - gdn_out / qsa_out (N/64 < sms): k128_n64_t128 at 1 CTA/SM (74 CTAs, exact smem).
+    let order: &[&str] = if prob_n >= 131_072 {
         &[
-            "marlin_dense_u8_m8_k64_n64_t128_s3",
+            "marlin_dense_u8_m8_k128_n128_t256",
             "marlin_dense_u8_m8_k128_n64_t128_s3",
             "marlin_dense_u8_m8_k64_n128_t128_s3",
-            "marlin_dense_u8_m8_k64_n256_t128_s3",
             "marlin_dense_u8_m8_k64_n128_t128",
+            "marlin_dense_u8_m8_k64_n256_t128_s3",
+            "marlin_dense_u8_m8_k64_n64_t128_s3",
             "marlin_dense_u8_m8_k128_n64_t128",
+        ]
+    } else if prob_n >= 32_768 {
+        &[
+            "marlin_dense_u8_m8_k64_n128_t128",
+            "marlin_dense_u8_m8_k64_n128_t128_s3",
+            "marlin_dense_u8_m8_k128_n64_t128_s3",
+            "marlin_dense_u8_m8_k128_n128_t256",
+            "marlin_dense_u8_m8_k64_n256_t128_s3",
+            "marlin_dense_u8_m8_k64_n64_t128_s3",
+            "marlin_dense_u8_m8_k128_n64_t128",
+        ]
+    } else if prob_n / 64 >= sms as u32 {
+        &[
+            "marlin_dense_u8_m8_k128_n64_t128_s3",
+            "marlin_dense_u8_m8_k128_n64_t128",
+            "marlin_dense_u8_m8_k64_n128_t128_s3",
+            "marlin_dense_u8_m8_k64_n128_t128",
+            "marlin_dense_u8_m8_k64_n256_t128_s3",
+            "marlin_dense_u8_m8_k64_n64_t128_s3",
             "marlin_dense_u8_m8_k128_n128_t256",
         ]
     } else {
         &[
-            "marlin_dense_u8_m8_k64_n128_t128_s3",
-            "marlin_dense_u8_m8_k64_n256_t128_s3",
-            "marlin_dense_u8_m8_k64_n64_t128_s3",
+            "marlin_dense_u8_m8_k128_n64_t128",
+            "marlin_dense_u8_m8_k128_n128_t256",
             "marlin_dense_u8_m8_k128_n64_t128_s3",
             "marlin_dense_u8_m8_k64_n128_t128",
-            "marlin_dense_u8_m8_k128_n128_t256",
-            "marlin_dense_u8_m8_k128_n64_t128",
+            "marlin_dense_u8_m8_k64_n64_t128_s3",
+            "marlin_dense_u8_m8_k64_n128_t128_s3",
+            "marlin_dense_u8_m8_k64_n256_t128_s3",
         ]
     };
     for &name in order {
@@ -1490,24 +1539,34 @@ mod tests {
         assert!(on.fast_decode_enabled());
         assert_eq!(on.c_tmp_buffer().len(), 74 * 4 * 16 * 256);
 
-        // Wide-N Qwen shapes: qkvz [12288,2560], qsa_qkv_index [13952,2560], draft_head [65664,2560],
-        // lm_head [248320,2560] -> k64_n128_t128_s3 at 4 CTAs/SM with exact 31_488 B smem.
-        for (n, k) in [
-            (12_288, 2_560),
-            (13_952, 2_560),
-            (65_664, 2_560),
-            (248_320, 2_560),
-        ] {
+        // Mid-wide Qwen shapes (qkvz [12288,2560], qsa_qkv_index [13952,2560]):
+        // k128_n64_t128_s3 at exact zero-lock grid = N / 64 (192, 218) with 37,248 B smem.
+        for (n, k, expected_grid) in [(12_288, 2_560, 192), (13_952, 2_560, 218)] {
             let launch = on.select(5, n, k).unwrap();
-            assert_eq!(launch.spec.name, "marlin_dense_u8_m8_k64_n128_t128_s3");
-            assert_eq!(launch.grid, 74 * 4);
-            assert_eq!(launch.shared_memory, 31_488);
+            assert_eq!(launch.spec.name, "marlin_dense_u8_m8_k128_n64_t128_s3");
+            assert_eq!(launch.grid, expected_grid);
+            assert_eq!(launch.shared_memory, 37_248);
         }
-        // Narrow-N / high-K shapes: gdn_out / qsa_o [2560, 6144] -> k64_n64_t128_s3 at 4 CTAs/SM.
+        // draft_head [65664, 2560]: k64_n128_t128 at 3 CTAs/SM with 41,984 B smem.
+        let draft_head = on.select(1, 65_664, 2_560).unwrap();
+        assert_eq!(draft_head.spec.name, "marlin_dense_u8_m8_k64_n128_t128");
+        assert_eq!(draft_head.grid, 74 * 3);
+        assert_eq!(draft_head.shared_memory, 41_984);
+        // lm_head [248320, 2560]: k128_n128_t256 with exact 82,944 B smem
+        // (1 CTA/SM under mock 163,900 B; 2 CTAs/SM = 148 under real SM80 166,912 B).
+        let lm_head = on.select(5, 248_320, 2_560).unwrap();
+        assert_eq!(lm_head.spec.name, "marlin_dense_u8_m8_k128_n128_t256");
+        assert_eq!(lm_head.grid, 74);
+        assert_eq!(lm_head.shared_memory, 82_944);
+        assert_eq!(
+            fast_decode_grid(lm_head.spec, 96, 74, 166_912, 248_320, 2_560),
+            Some(74 * 2)
+        );
+        // Narrow-N / high-K shapes (gdn_out / qsa_o [2560, 6144]): k128_n64_t128 at 1 CTA/SM.
         let gdn_out = on.select(5, 2_560, 6_144).unwrap();
-        assert_eq!(gdn_out.spec.name, "marlin_dense_u8_m8_k64_n64_t128_s3");
-        assert_eq!(gdn_out.grid, 74 * 4);
-        assert_eq!(gdn_out.shared_memory, 18_816);
+        assert_eq!(gdn_out.spec.name, "marlin_dense_u8_m8_k128_n64_t128");
+        assert_eq!(gdn_out.grid, 74);
+        assert_eq!(gdn_out.shared_memory, 49_664);
 
         // M > 8 keeps exact legacy single-CTA selection.
         let m16 = on.select(16, 12_288, 2_560).unwrap();
@@ -1515,7 +1574,8 @@ mod tests {
         assert_eq!(m16.grid, 74);
         assert_eq!(m16.shared_memory, 163_900);
 
-        // Diagnostic override: n256 runs on N%256==0 (2 CTAs/SM, 56_832 B) and falls back on 13952/65664.
+        // Diagnostic override: n256 runs on N%256==0 (n_tiles=48 < 74 -> grid=74, 56_832 B)
+        // and falls back on 13952/65664.
         let n256 = MarlinDenseBackend::load_with_fast_decode(
             &ctx,
             &stream,
@@ -1527,20 +1587,20 @@ mod tests {
         .unwrap();
         let qkvz_n256 = n256.select(5, 12_288, 2_560).unwrap();
         assert_eq!(qkvz_n256.spec.name, "marlin_dense_u8_m8_k64_n256_t128_s3");
-        assert_eq!(qkvz_n256.grid, 74 * 2);
+        assert_eq!(qkvz_n256.grid, 74);
         assert_eq!(qkvz_n256.shared_memory, 56_832);
+        let lm_n256 = n256.select(5, 248_320, 2_560).unwrap();
+        assert_eq!(lm_n256.spec.name, "marlin_dense_u8_m8_k64_n256_t128_s3");
+        assert_eq!(lm_n256.grid, 74 * 2);
         let qsa_fallback = n256.select(5, 13_952, 2_560).unwrap();
         assert_eq!(
             qsa_fallback.spec.name,
-            "marlin_dense_u8_m8_k64_n128_t128_s3"
+            "marlin_dense_u8_m8_k128_n64_t128_s3"
         );
         let draft_fallback = n256.select(1, 65_664, 2_560).unwrap();
-        assert_eq!(
-            draft_fallback.spec.name,
-            "marlin_dense_u8_m8_k64_n128_t128_s3"
-        );
+        assert_eq!(draft_fallback.spec.name, "marlin_dense_u8_m8_k64_n128_t128");
 
-        // Diagnostic override: k128_n64_t128_s3 runs at 4 CTAs/SM with 37_248 B smem.
+        // Diagnostic override: k128_n64_t128_s3 on narrow N=2560 caps grid at 74 (1 CTA/SM).
         let k128_n64 = MarlinDenseBackend::load_with_fast_decode(
             &ctx,
             &stream,
@@ -1552,10 +1612,10 @@ mod tests {
         .unwrap();
         let launch = k128_n64.select(5, 2_560, 6_144).unwrap();
         assert_eq!(launch.spec.name, "marlin_dense_u8_m8_k128_n64_t128_s3");
-        assert_eq!(launch.grid, 74 * 4);
+        assert_eq!(launch.grid, 74);
         assert_eq!(launch.shared_memory, 37_248);
 
-        // Legacy m8 diagnostic override under fast_decode uses exact smem & occupancy.
+        // Legacy m8 diagnostic override under fast_decode uses exact zero-lock grid = N/128 = 96.
         let legacy_s4 = MarlinDenseBackend::load_with_fast_decode(
             &ctx,
             &stream,
@@ -1567,7 +1627,7 @@ mod tests {
         .unwrap();
         let s4_launch = legacy_s4.select(5, 12_288, 2_560).unwrap();
         assert_eq!(s4_launch.spec.name, "marlin_dense_u8_m8_k64_n128_t128");
-        assert_eq!(s4_launch.grid, 74 * 3);
+        assert_eq!(s4_launch.grid, 96);
         assert_eq!(s4_launch.shared_memory, 41_984);
 
         // High register count clamps allow down cleanly.

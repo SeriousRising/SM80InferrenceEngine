@@ -13517,13 +13517,13 @@ fn marlin_dense_fast_decode_multi_cta_and_cuda_graph_capture() {
         .filter(|launch| launch.name.starts_with("marlin_dense_u8_"))
         .collect();
     assert_eq!(captured.len(), 1);
-    assert_eq!(captured[0].name, "marlin_dense_u8_m8_k64_n128_t128_s3");
-    assert_eq!(captured[0].grid, [74 * 4, 1, 1]);
+    assert_eq!(captured[0].name, "marlin_dense_u8_m8_k128_n64_t128_s3");
+    assert_eq!(captured[0].grid, [256, 1, 1]);
     assert_eq!(captured[0].block, [128, 1, 1]);
-    assert_eq!(captured[0].shared_memory_bytes, 31_488);
-    assert_eq!(captured[0].arguments[17], 31_488);
+    assert_eq!(captured[0].shared_memory_bytes, 37_248);
+    assert_eq!(captured[0].arguments[17], 37_248);
 
-    // Forced diagnostic override launches the exact requested tile.
+    // Forced diagnostic override launches the exact requested tile (N=12288 -> 48 n256 tiles < 74 -> grid=74).
     let forced_opts = ExecutorOptions {
         w8a16_backend: W8a16Backend::Marlin,
         marlin_dense_kernels: Some(dense_dir.0.clone()),
@@ -13536,7 +13536,7 @@ fn marlin_dense_fast_decode_multi_cta_and_cuda_graph_capture() {
     let forced_gemms = marlin_dense_step(&mut forced_exec, 1, 5);
     assert_eq!(forced_gemms.len(), 1);
     assert_eq!(forced_gemms[0].name, "marlin_dense_u8_m8_k64_n256_t128_s3");
-    assert_eq!(forced_gemms[0].grid, [74 * 2, 1, 1]);
+    assert_eq!(forced_gemms[0].grid, [74, 1, 1]);
     assert_eq!(forced_gemms[0].shared_memory_bytes, 56_832);
 }
 
