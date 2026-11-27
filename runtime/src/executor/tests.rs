@@ -17474,7 +17474,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
     assert_eq!(explicit_80.max_step_tokens(), MAX_STEP_TOKENS);
     assert_eq!(default_exec.footprint, explicit_80.footprint);
 
-    for invalid in [0, 79, 1025, 2048] {
+    for invalid in [0, 79, 2049, 4096] {
         let err = load_with(
             &ctx,
             &package,
@@ -20118,6 +20118,551 @@ fn qwen_hillclimb_review_r2_regression_guards() {
         "gdn_out and qsa projections must require zero N padding"
     );
     assert!(rep_dense.scratch.int8_padded_output.is_none());
+}
+
+#[test]
+fn gdn_cuda_hybrid_prefill_uses_chunk_wy_and_decode_uses_cuda_warp() {
+    assert_eq!(
+        GdnKernels::parse("cuda-hybrid").unwrap(),
+        GdnKernels::CudaHybrid
+    );
+    assert!(GdnKernels::CudaHybrid.uses_gdn_cuda());
+    assert!(GdnKernels::CudaWarp.uses_gdn_cuda());
+    assert!(!GdnKernels::ChunkPrefill.uses_gdn_cuda());
+    assert!(!GdnKernels::Legacy.uses_gdn_cuda());
+
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let gdn_dir = gdn_cuda_kernels();
+
+    let mut executor = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gdn_kernels: GdnKernels::CudaHybrid,
+            gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Decode step: gdn_conv_prepare + SM80 CUDA gdn_recurrent_warp (same as CudaWarp).
+    let batch = 4usize;
+    let tokens = 5usize;
+    let requests: Vec<_> = (0..batch).map(|_| executor.acquire().unwrap()).collect();
+    let decodes: Vec<_> = requests
+        .iter()
+        .map(|request| decode(*request, tokens))
+        .collect();
+    mock::clear_launches();
+    executor.step(&decodes).unwrap();
+    let decode_launches = mock::launches();
+    let conv = decode_launches
+        .iter()
+        .find(|launch| launch.name == "gdn_conv_prepare_kernel")
+        .expect("cuda-hybrid decode must use gdn_conv_prepare");
+    let rec = decode_launches
+        .iter()
+        .find(|launch| launch.name == "gdn_recurrent_warp")
+        .expect("cuda-hybrid decode must use gdn_recurrent_warp");
+    assert_eq!(rec.grid, [16, (batch * 48) as u32, 1]);
+    assert_eq!(rec.block, [64, 1, 1]);
+    for (rec_arg, conv_arg) in [(0, 15), (1, 16), (2, 8), (3, 9), (4, 10)] {
+        assert_eq!(rec.arguments[rec_arg], conv.arguments[conv_arg]);
+    }
+    assert!(
+        !decode_launches
+            .iter()
+            .any(|launch| launch.name == "gdn_recurrent_prepared_kernel")
+    );
+    assert!(
+        !decode_launches
+            .iter()
+            .any(|launch| launch.name == "gdn_chunk_prefill_kernel")
+    );
+    for request in requests {
+        executor.commit(request, 1).unwrap();
+        executor.release(request).unwrap();
+    }
+
+    // Prefill step: token-parallel conv + gdn_unpack_qkv + WY Tensor-Core gdn_chunk_prefill.
+    let prefill_tokens = 16usize;
+    let req = executor.acquire().unwrap();
+    mock::clear_launches();
+    executor
+        .bench_step_prefill(&[decode(req, prefill_tokens)])
+        .unwrap();
+    let prefill_launches = mock::launches();
+    assert!(
+        prefill_launches
+            .iter()
+            .any(|launch| launch.name == "gdn_conv_prefill_kernel"),
+        "cuda-hybrid prefill must use gdn_conv_prefill"
+    );
+    assert!(
+        prefill_launches
+            .iter()
+            .any(|launch| launch.name == "gdn_conv_final_state_kernel"),
+        "cuda-hybrid prefill must use gdn_conv_final_state"
+    );
+    assert!(
+        prefill_launches
+            .iter()
+            .any(|launch| launch.name == "gdn_unpack_qkv_kernel"),
+        "cuda-hybrid prefill must use gdn_unpack_qkv"
+    );
+    assert!(
+        prefill_launches
+            .iter()
+            .any(|launch| launch.name == "gdn_chunk_prefill_kernel"),
+        "cuda-hybrid prefill must use WY Tensor-Core gdn_chunk_prefill"
+    );
+    assert!(
+        !prefill_launches
+            .iter()
+            .any(|launch| launch.name == "gdn_prefill_warp"),
+        "cuda-hybrid prefill must not run sequential gdn_prefill_warp"
+    );
+    assert!(
+        !prefill_launches
+            .iter()
+            .any(|launch| launch.name == "gdn_prefill_prepare"),
+        "cuda-hybrid prefill must not run gdn_prefill_prepare"
+    );
+    executor.commit(req, prefill_tokens - 1).unwrap();
+    executor.release(req).unwrap();
+
+    // Missing gdn_chunk_prefill must fail manifest validation for CudaHybrid.
+    let no_chunk_dir = Directory::new();
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(directory.0.join("manifest.json")).unwrap())
+            .unwrap();
+    manifest["kernels"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|entry| entry["name"] != "gdn_chunk_prefill");
+    for entry in std::fs::read_dir(&directory.0).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != "manifest.json" {
+            std::fs::copy(entry.path(), no_chunk_dir.0.join(entry.file_name())).unwrap();
+        }
+    }
+    std::fs::write(
+        no_chunk_dir.0.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let err = load_with(
+        &ctx,
+        &package,
+        &no_chunk_dir,
+        &ExecutorOptions {
+            gdn_kernels: GdnKernels::CudaHybrid,
+            gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("cuda-hybrid must require gdn_chunk_prefill in layer0 kernels");
+    assert!(matches!(err, ExecutorError::Manifest(_)), "{err}");
+}
+
+#[test]
+fn qwen_wave_q7b_m64_and_auto64_block_size_and_2048_chunk_sizing() {
+    assert_eq!(
+        QwenMoeBlockSize::parse("64").unwrap(),
+        QwenMoeBlockSize::M64
+    );
+    assert_eq!(
+        QwenMoeBlockSize::parse("m64").unwrap(),
+        QwenMoeBlockSize::M64
+    );
+    assert_eq!(
+        QwenMoeBlockSize::parse("auto64").unwrap(),
+        QwenMoeBlockSize::Auto64
+    );
+    assert_eq!(QwenMoeBlockSize::Auto.max_block_size(), 32);
+    assert_eq!(QwenMoeBlockSize::M64.max_block_size(), 64);
+    assert_eq!(QwenMoeBlockSize::Auto64.max_block_size(), 64);
+    // Auto stays capped at 32 for 100% backward compatibility.
+    assert_eq!(QwenMoeBlockSize::Auto.select_for_batch(1536), 32);
+    assert_eq!(QwenMoeBlockSize::Auto.select_for_batch(2048), 32);
+    // M64 selects 8 below 256 and 64 at >= 256.
+    assert_eq!(QwenMoeBlockSize::M64.select_for_batch(255), 8);
+    assert_eq!(QwenMoeBlockSize::M64.select_for_batch(256), 64);
+    assert_eq!(QwenMoeBlockSize::M64.select_for_batch(2048), 64);
+    // Auto64: <256 -> 8, 256..512 -> 16, 512..1536 -> 32, >=1536 -> 64.
+    assert_eq!(QwenMoeBlockSize::Auto64.select_for_batch(1), 8);
+    assert_eq!(QwenMoeBlockSize::Auto64.select_for_batch(255), 8);
+    assert_eq!(QwenMoeBlockSize::Auto64.select_for_batch(256), 16);
+    assert_eq!(QwenMoeBlockSize::Auto64.select_for_batch(511), 16);
+    assert_eq!(QwenMoeBlockSize::Auto64.select_for_batch(512), 32);
+    assert_eq!(QwenMoeBlockSize::Auto64.select_for_batch(1024), 32);
+    assert_eq!(QwenMoeBlockSize::Auto64.select_for_batch(1535), 32);
+    assert_eq!(QwenMoeBlockSize::Auto64.select_for_batch(1536), 64);
+    assert_eq!(QwenMoeBlockSize::Auto64.select_for_batch(2048), 64);
+
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let marlin_dir = marlin_kernels();
+    let router_fast_dir = router_cuda_fast_align_kernels();
+    let fast_m32_only_dir = Directory::new();
+    super::marlin_fast::write_mock_m32_pack(&fast_m32_only_dir.0, true);
+    let fast_m64_dir = Directory::new();
+    super::marlin_fast::write_mock_m64_pack(&fast_m64_dir.0);
+
+    // Pack missing m64 kernels must be rejected for M64 and Auto64.
+    for policy in [QwenMoeBlockSize::M64, QwenMoeBlockSize::Auto64] {
+        let err = load_with(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                moe_backend: MoeBackend::Marlin,
+                marlin_kernels: Some(marlin_dir.0.clone()),
+                marlin_moe_fast: true,
+                marlin_moe_fast_kernels: Some(fast_m32_only_dir.0.clone()),
+                router_cuda_kernels: Some(router_fast_dir.0.clone()),
+                qwen_moe_block_size: policy,
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .expect("m64 policy must reject pack without m64 kernels");
+        assert!(
+            err.to_string().contains("requires m64 kernels"),
+            "unexpected error for {policy:?}: {err}"
+        );
+    }
+
+    // Set realistic SM80 register counts for m64 kernels on mock driver.
+    for (name, regs) in super::marlin_fast::M64_KERNEL_NAMES
+        .into_iter()
+        .zip([174, 176, 168, 168])
+    {
+        mock::set_function_registers(name, regs);
+    }
+
+    // Auto64 + m32_n256 + max_step_tokens=2048 budgets c_tmp for block_size=64 and
+    // dispatches m64_n256 cleanly.
+    let executor = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            marlin_moe_fast: true,
+            marlin_moe_fast_kernels: Some(fast_m64_dir.0.clone()),
+            router_cuda_kernels: Some(router_fast_dir.0.clone()),
+            max_step_tokens: Some(2048),
+            qwen_moe_block_size: QwenMoeBlockSize::Auto64,
+            qwen_moe_m32_n256: true,
+            qwen_fast_moe_align: true,
+            qwen_slim_scratch: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(executor.max_step_tokens(), 2048);
+    let marlin = executor.marlin.as_ref().expect("marlin backend");
+    assert_eq!(marlin.c_tmp_buffer().len(), 74 * 4 * 64 * 256);
+    assert!(
+        executor.footprint.step_scratch >= marlin::MarlinBackend::device_bytes(74, 2048, 64),
+        "step_scratch must include full M64 c_tmp and 2048 gate_up bytes"
+    );
+    assert!(
+        executor.scratch.sorted_expert_pairs.len() >= marlin::max_tokens_padded_for_block(2048, 64)
+    );
+    assert!(executor.scratch.expert_block_ids.len() >= marlin::max_m_blocks_for_block(2048, 64));
+
+    mock::clear_launches();
+    executor
+        .launch_marlin_gemm(
+            marlin,
+            &executor.scratch.mlp_input,
+            executor.tensor("layers.0.mlp.experts.w13_weight").unwrap(),
+            marlin.gate_up_buffer(),
+            executor
+                .tensor("layers.0.mlp.experts.w13_weight_scale")
+                .unwrap(),
+            executor
+                .tensor("layers.0.mlp.experts.w13_weight_scale_2")
+                .unwrap(),
+            &executor.scratch.router_weights,
+            10,
+            0,
+            2048,
+            1280,
+            2560,
+            64,
+        )
+        .unwrap();
+    let launches = mock::launches();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].name, "marlin_nvfp4_fast_m64_k64_n256_t256_s3");
+    assert_eq!(launches[0].grid, [74, 1, 1]);
+    assert_eq!(launches[0].block, [256, 1, 1]);
+    assert_eq!(launches[0].shared_memory_bytes, 62_464);
+
+    // Without --qwen-moe-m32-n256, M64 dispatches the N=128 kernel.
+    let exec_n128 = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            marlin_moe_fast: true,
+            marlin_moe_fast_kernels: Some(fast_m64_dir.0.clone()),
+            router_cuda_kernels: Some(router_fast_dir.0.clone()),
+            max_step_tokens: Some(2048),
+            qwen_moe_block_size: QwenMoeBlockSize::M64,
+            qwen_fast_moe_align: true,
+            qwen_slim_scratch: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let marlin_n128 = exec_n128.marlin.as_ref().expect("marlin backend");
+    mock::clear_launches();
+    exec_n128
+        .launch_marlin_gemm(
+            marlin_n128,
+            &exec_n128.scratch.mlp_input,
+            exec_n128.tensor("layers.0.mlp.experts.w13_weight").unwrap(),
+            marlin_n128.gate_up_buffer(),
+            exec_n128
+                .tensor("layers.0.mlp.experts.w13_weight_scale")
+                .unwrap(),
+            exec_n128
+                .tensor("layers.0.mlp.experts.w13_weight_scale_2")
+                .unwrap(),
+            &exec_n128.scratch.router_weights,
+            10,
+            0,
+            2048,
+            1280,
+            2560,
+            64,
+        )
+        .unwrap();
+    let launches_n128 = mock::launches();
+    assert_eq!(launches_n128.len(), 1);
+    assert_eq!(
+        launches_n128[0].name,
+        "marlin_nvfp4_fast_m64_k64_n128_t128_s3"
+    );
+}
+
+#[test]
+fn qwen_wave_q6a_int8_lm_head_quantize_prefill_offset_and_mtp_ordering() {
+    use std::sync::Arc;
+
+    assert_eq!(
+        Int8ProjectionFamily::parse_list("lm_head").unwrap(),
+        vec![Int8ProjectionFamily::LmHead]
+    );
+    assert!(
+        Int8ProjectionFamily::parse_list("all")
+            .unwrap()
+            .contains(&Int8ProjectionFamily::LmHead)
+    );
+    assert_eq!(
+        int8_projection_shape("lm_head.weight"),
+        Some((Int8ProjectionFamily::LmHead, VOCAB_SIZE, HIDDEN_SIZE))
+    );
+    assert_eq!(
+        marlin_dense::padded_n(VOCAB_SIZE),
+        VOCAB_SIZE,
+        "VOCAB_SIZE must require zero Marlin N padding"
+    );
+
+    // Build a head package whose `lm_head.weight` is a checkpoint-backed device tensor of full
+    // `[VOCAB_SIZE, HIDDEN_SIZE]` shape (2 bytes on disk + zero_tail_bytes so no huge file).
+    let weights_dir = Directory::new();
+    let first_word = [0u8, 0u8];
+    std::fs::write(weights_dir.0.join("lm_head.bin"), first_word).unwrap();
+    let lm_head_bytes = (VOCAB_SIZE * HIDDEN_SIZE * 2) as u64;
+    let zero_tail = lm_head_bytes - first_word.len() as u64;
+    let mut tensors: Vec<_> = TENSOR_SPECS
+        .iter()
+        .map(|spec| {
+            (
+                format!("layers.47.{}", spec.name),
+                spec.dtype,
+                vec![1],
+                vec![0; spec.dtype.byte_width() as usize],
+            )
+        })
+        .collect();
+    for spec in HEAD_TENSOR_SPECS {
+        if spec.name == "lm_head.weight" {
+            continue;
+        }
+        tensors.push((
+            spec.name.to_owned(),
+            spec.dtype,
+            vec![1],
+            vec![0; spec.dtype.byte_width() as usize],
+        ));
+    }
+    let package = build_package(
+        &tensors,
+        &[
+            "shape gdn_decode 47 1 16 4".to_owned(),
+            format!(
+                "device_tensor lm_head.weight bf16 {VOCAB_SIZE},{HIDDEN_SIZE} row-major 1 {zero_tail}"
+            ),
+            format!(
+                "device_range lm_head.weight lm_head.bin 0 {} {}",
+                first_word.len(),
+                digest_hex(sha256(&first_word).as_bytes())
+            ),
+            "provenance lm_head.weight host-copy synthetic.source".to_owned(),
+        ],
+    );
+    let directory = kernels();
+    let dense_quant_dir = marlin_dense_kernels_with_quantizer();
+
+    // --int8-projections lm_head conflicts with --gemm-triton-ops final.
+    let ctx_conflict = context();
+    let conflict_opts = ExecutorOptions {
+        final_head: true,
+        host_dir: Some(weights_dir.0.clone()),
+        gemm: GemmBackend::MockCublas,
+        gemm_triton_families: vec![GemmFamily::FinalHead],
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+        int8_projections: vec![Int8ProjectionFamily::LmHead],
+        ..ExecutorOptions::default()
+    };
+    let (conflict_opts, _) = open_host_tensors(&package, &conflict_opts).unwrap();
+    let err = load_with(&ctx_conflict, &package, &directory, &conflict_opts)
+        .err()
+        .expect("lm_head int8 must conflict with --gemm-triton-ops final");
+    assert!(
+        err.to_string().contains("conflicts with --gemm-triton-ops"),
+        "{err}"
+    );
+
+    // 1) Immediate-drop standalone load: GPU quantizes lm_head, drops BF16 immediately,
+    //    allocates zero padded scratch, and reduces footprint.weights by ~635 MB.
+    let ctx_base = context();
+    let base_opts = ExecutorOptions {
+        final_head: true,
+        host_dir: Some(weights_dir.0.clone()),
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+        marlin_dense_tiles: MarlinDenseTiles::Wide,
+        ..ExecutorOptions::default()
+    };
+    let (base_opts, _) = open_host_tensors(&package, &base_opts).unwrap();
+    let base_exec = load_with(&ctx_base, &package, &directory, &base_opts).unwrap();
+
+    let ctx_imm = context();
+    let imm_opts = ExecutorOptions {
+        int8_projections: vec![Int8ProjectionFamily::LmHead],
+        int8_projections_replace: true,
+        ..base_opts.clone()
+    };
+    mock::clear_launches();
+    let imm_exec = load_with(&ctx_imm, &package, &directory, &imm_opts).unwrap();
+    let quant_launch = mock::launches()
+        .into_iter()
+        .find(|l| l.name == marlin_dense::QUANTIZE_BF16_ROWS)
+        .expect("lm_head must use GPU BF16-to-int8 quantizer");
+    assert_eq!(quant_launch.grid, [VOCAB_SIZE as u32, 1, 1]);
+    assert!(!imm_exec.tensors.contains_key("lm_head.weight"));
+    assert!(imm_exec.tensors.contains_key("lm_head.sm80_w8a16_q.marlin"));
+    assert!(
+        imm_exec
+            .tensors
+            .contains_key("lm_head.sm80_w8a16_scale.marlin")
+    );
+    assert!(imm_exec.scratch.int8_padded_output.is_none());
+    let expected_savings =
+        VOCAB_SIZE * HIDDEN_SIZE * 2 - marlin_dense::repacked_bytes(VOCAB_SIZE, HIDDEN_SIZE);
+    assert_eq!(
+        base_exec.footprint.weights - imm_exec.footprint.weights,
+        expected_savings
+    );
+
+    // 2) Deferred-drop load (MTP startup ordering): lm_head.weight BF16 stays resident until
+    //    drafter extracts shared/pruned head, then drop_replaced_bf16_lm_head() frees it and
+    //    matches immediate-drop resident footprint.
+    let ctx_mtp = context();
+    let mtp_opts = ExecutorOptions {
+        int8_projections: vec![Int8ProjectionFamily::LmHead],
+        int8_projections_replace: true,
+        defer_replaced_lm_head_drop: true,
+        qwen_prefill_last_logits: true,
+        ..base_opts.clone()
+    };
+    let mut rank1 = load_with(&ctx_mtp, &package, &directory, &mtp_opts).unwrap();
+    assert!(rank1.tensors.contains_key("lm_head.weight"));
+    assert!(rank1.tensors.contains_key("lm_head.sm80_w8a16_q.marlin"));
+    assert_eq!(
+        rank1.footprint.weights - imm_exec.footprint.weights,
+        VOCAB_SIZE * HIDDEN_SIZE * 2
+    );
+    // Shared BF16 drafter handle succeeds while retained.
+    assert!(rank1.shared_lm_head().is_some());
+    // Pruned W8A16 drafter quantization from rank1 succeeds while retained.
+    let vocab = Arc::new(DraftVocab::new((0..40).map(|i| 10 + i).collect()).unwrap());
+    let pruned = rank1.quantized_lm_head_pruned(&vocab).unwrap();
+    assert_eq!(pruned.rows(), 128);
+    // Drop BF16 original after drafter head extraction.
+    assert!(rank1.drop_replaced_bf16_lm_head());
+    assert!(!rank1.drop_replaced_bf16_lm_head());
+    assert!(!rank1.tensors.contains_key("lm_head.weight"));
+    assert_eq!(rank1.footprint.weights, imm_exec.footprint.weights);
+
+    // 3) Execution after BF16 drop:
+    //    - generation prefill with --qwen-prefill-last-logits dispatches Marlin dense at
+    //      input offset `15 * HIDDEN_SIZE` (last row of M=16 chunk).
+    let req = rank1.acquire().unwrap();
+    rank1.initialize_fresh(req).unwrap();
+    let expected_input_addr =
+        rank1.scratch.head_sample.address() + (15 * HIDDEN_SIZE * size_of::<u16>()) as u64;
+    let TensorBuffer::U8(marlin_q_buf) = rank1.tensor("lm_head.sm80_w8a16_q.marlin").unwrap()
+    else {
+        panic!("expected U8 repacked lm_head");
+    };
+    let marlin_q_addr = marlin_q_buf.address();
+    mock::clear_launches();
+    let _ = rank1
+        .step_generation_prefill_timed(&[decode(req, 16)])
+        .unwrap();
+    let prefill_launches = mock::launches();
+    let prefill_lm = prefill_launches
+        .iter()
+        .find(|l| l.name.starts_with("marlin_dense_u8_") && l.arguments[1] == marlin_q_addr)
+        .expect("prefill_last_logits must dispatch lm_head through Marlin dense");
+    assert_eq!(
+        prefill_lm.arguments[0], expected_input_addr,
+        "prefill_last_logits must offset Marlin dense input pointer to the last row"
+    );
+    assert_eq!(prefill_lm.arguments[9], 1);
+    assert_eq!(prefill_lm.arguments[10], VOCAB_SIZE as u64);
+    assert_eq!(prefill_lm.arguments[11], HIDDEN_SIZE as u64);
+    rank1.commit(req, 15).unwrap();
+
+    //    - decode step (M=2) dispatches full launch_lm_head through Marlin dense without BF16.
+    mock::clear_launches();
+    let _ = rank1.bench_step_generation(&[decode(req, 2)]).unwrap();
+    let decode_launches = mock::launches();
+    let decode_lm = decode_launches
+        .iter()
+        .find(|l| l.name.starts_with("marlin_dense_u8_") && l.arguments[1] == marlin_q_addr)
+        .expect("decode must dispatch lm_head through Marlin dense");
+    assert_eq!(decode_lm.arguments[0], rank1.scratch.head_sample.address());
+    assert_eq!(decode_lm.arguments[9], 2);
+    assert_eq!(decode_lm.arguments[10], VOCAB_SIZE as u64);
+    assert_eq!(decode_lm.arguments[11], HIDDEN_SIZE as u64);
 }
 mod parallel_qsa;
 mod sampling;

@@ -346,7 +346,7 @@ pub const ENGINE_USAGE: &str = "\
  --cublaslt-tuning FILE.json  load and validate pre-tuned cuBLASLt BF16 GEMM algorithms from a static JSON table at startup (requires --gemm cublas)\n\
  --save-cublaslt-tuning FILE.json  write tuned cuBLASLt BF16 GEMM algorithms to FILE.json after startup autotuning (requires --cublaslt-autotune-startup)\n\
  --hc-kernels legacy|fused-elementwise|fused-exact  HC elementwise path (default legacy; projections unchanged; fused-exact to M=80, fused-elementwise M<=5)\n\
- --gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill|cuda-warp [--gdn-cuda-kernels DIR]  GDN kernels: exact fusion or smaller value tiles for decode, chunked WY for prefill >5, or raw-CUDA warp-private-row recurrence for both prefill and decode (default legacy)\n\
+ --gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill|cuda-warp|cuda-hybrid [--gdn-cuda-kernels DIR]  GDN kernels: exact fusion or smaller value tiles for decode, chunked WY for prefill >5, raw-CUDA warp-private-row recurrence for both, or cuda-hybrid (WY chunked prefill + CUDA warp decode) (default legacy)\n\
  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
  --small-gemm cublas|fused|triton  small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md)\n\
  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
@@ -370,7 +370,7 @@ pub const ENGINE_USAGE: &str = "\
  --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
  --pp-split S                 rank 0 runs layers 0..S-1, rank 1 runs S..47 + head (2..=47, default 24)\n\
  --phase-timing               per-round wall-clock phase breakdown (no extra syncs)\n\
- --prefill-chunk N            prompt tokens per step (default 5, max 256 on Qwen or 1024 on Inkling-2)\n\
+ --prefill-chunk N            prompt tokens per step (default 5, max 2048 on Qwen or 1024 on Inkling-2)\n\
  --inkling-moe-m32         use M32 MoE tiles at 384+ tokens (requires --marlin-moe-fast; default off)\n\
  --inkling-moe-m32-n256    prefer N256 for M32 MoE tiles (requires --inkling-moe-m32; default off)\n\
  --inkling-bm20-multiwave  use multiwave BM20 attention splits (requires --inkling-prefill-bm20; default off)\n\
@@ -398,14 +398,14 @@ pub const ENGINE_USAGE: &str = "\
  --fast-ple-stage             Unit P26v2 opt-in parallel PLE+embedding host staging pool, 2-thread async speculative prefetch, parallel prefill madvise, and x86_64 L1 software prefetching (opt-in; bit-exact; default off)\n\
  --moe-zero-copy-overlap      zero-copy strided splits, 1-warp CUDA router, and secondary-stream shared-expert overlap (opt-in)\n\
  --router-cuda-kernels DIR    build_kernels.py --set router_cuda output (defaults to sibling router_cuda when present)\n\
- --qwen-moe-block-size 8|16|32|auto  opt-in Marlin NVFP4 MoE tile block size for Qwen prefill (requires --marlin-moe-fast; default 8)\n\
- --qwen-moe-m32-n256          prefer N256 for Qwen M32 Marlin NVFP4 MoE tiles (requires --qwen-moe-block-size 32|auto; default off)\n\
+ --qwen-moe-block-size 8|16|32|64|auto|auto64  opt-in Marlin NVFP4 MoE tile block size for Qwen prefill (requires --marlin-moe-fast; default 8)\n\
+ --qwen-moe-m32-n256          prefer N256 for Qwen M32/M64 Marlin NVFP4 MoE tiles (requires --qwen-moe-block-size 32|64|auto|auto64; default off)\n\
  --qwen-fast-moe-align        use 1024-thread E=512 K=10 fast MoE align kernels from router_cuda (opt-in; default off)\n\
  --qwen-prefill-last-logits   compute Qwen prefill lm_head/argmax only on final chunk's last row per request (opt-in; default off)\n\
  --qwen-slim-scratch          share QSA step scratch across layers and skip capture/isolated scratch for large Qwen chunks (opt-in; auto >256)\n\
  --qwen-skinny-bf16 off|scalar|tc-reg|auto  opt-in skinny-M SM80 BF16 GEMM kernels for Qwen decode (requires --gemm cublas; default off)\n\
  --qwen-skinny-bf16-kernels DIR  inkling_ops_cuda directory containing bf16_gemm_skinny/tc_reg cubins\n\
- --int8-projections LIST      opt-in load-time W8A16 dense Marlin quantization for Qwen families (gdn_out,shared,qsa,hc,all; requires --w8a16-backend marlin)\n\
+ --int8-projections LIST      opt-in load-time W8A16 dense Marlin quantization for Qwen families (gdn_out,shared,qsa,hc,lm_head,all; requires --w8a16-backend marlin)\n\
  --int8-projections-replace   drop quantized BF16 originals and serve all M via wide Marlin dense tiles (requires --int8-projections and --marlin-dense-tiles wide)";
 
 #[derive(Clone, Debug, Default)]
@@ -677,13 +677,12 @@ impl EngineConfig {
                 self.pp_split = split;
             }
             "--prefill-chunk" => {
+                let max_prefill = MAX_LARGE_STEP_TOKENS.max(MAX_INKLING2_STEP_TOKENS);
                 self.prefill_chunk = value
                     .parse::<usize>()
                     .ok()
-                    .filter(|count| (1..=MAX_INKLING2_STEP_TOKENS).contains(count))
-                    .ok_or_else(|| {
-                        format!("--prefill-chunk must be in 1..={MAX_INKLING2_STEP_TOKENS}")
-                    })?
+                    .filter(|count| (1..=max_prefill).contains(count))
+                    .ok_or_else(|| format!("--prefill-chunk must be in 1..={max_prefill}"))?
             }
             "--mtp" => {
                 self.mtp = value
@@ -1260,7 +1259,10 @@ impl EngineConfig {
         }
         if self.options.qwen_moe_m32_n256 && self.options.qwen_moe_block_size.max_block_size() < 32
         {
-            return Err("--qwen-moe-m32-n256 requires --qwen-moe-block-size 32 or auto".to_owned());
+            return Err(
+                "--qwen-moe-m32-n256 requires --qwen-moe-block-size 32, 64, auto or auto64"
+                    .to_owned(),
+            );
         }
         if self.options.qwen_fast_moe_align && !self.options.moe_backend.uses_marlin() {
             return Err(
@@ -1337,10 +1339,10 @@ impl EngineConfig {
         if !self.options.qsa_scores_cuda && self.options.qsa_scores_cuda_kernels.is_some() {
             return Err("--qsa-scores-cuda-kernels requires --qsa-scores-cuda".to_owned());
         }
-        if self.options.gdn_kernels != GdnKernels::CudaWarp
-            && self.options.gdn_cuda_kernels.is_some()
-        {
-            return Err("--gdn-cuda-kernels requires --gdn-kernels cuda-warp".to_owned());
+        if !self.options.gdn_kernels.uses_gdn_cuda() && self.options.gdn_cuda_kernels.is_some() {
+            return Err(
+                "--gdn-cuda-kernels requires --gdn-kernels cuda-warp or cuda-hybrid".to_owned(),
+            );
         }
         let drafts = self.effective_drafts();
         if inkling2 {
@@ -2053,6 +2055,12 @@ pub fn load_engine(
                 .filter(|table| !table.entries.is_empty());
             let context1: &'static Context = Box::leak(Box::new(Context::new(config.device1)?));
             require_sm80(context1)?;
+            let defer_lm_head_drop = config.mtp > 0
+                && config.options.int8_projections_replace
+                && config
+                    .options
+                    .int8_projections
+                    .contains(&Int8ProjectionFamily::LmHead);
             let options1 = ExecutorOptions {
                 final_head: true,
                 head_multi: config.mtp > 0,
@@ -2067,10 +2075,11 @@ pub fn load_engine(
                 cublaslt_seed_tuning: shared_cublaslt_tuning.clone(),
                 save_cublaslt_tuning: None,
                 fast_ple_stage: false,
+                defer_replaced_lm_head_drop: defer_lm_head_drop,
                 ..config.options.clone()
             };
             let validated_rank1 = prevalidator.take_rank1()?;
-            let rank1 = load_prevalidated_rank(
+            let mut rank1 = load_prevalidated_rank(
                 context1,
                 validated_rank1,
                 kernels,
@@ -2097,6 +2106,22 @@ pub fn load_engine(
             } else {
                 None
             };
+            // When `--int8-projections ...,lm_head --int8-projections-replace` is active with
+            // MTP, extract the drafter's head while rank 1's BF16 `lm_head.weight` is still
+            // resident, then drop rank 1's BF16 copy before the drafter allocates.
+            let pre_quantized_lm_head =
+                if defer_lm_head_drop && config.options.draft_head == DraftHead::W8a16 {
+                    let head = match &draft_vocab {
+                        Some(vocab) => rank1.quantized_lm_head_pruned(vocab)?,
+                        None => rank1.quantized_lm_head()?,
+                    };
+                    Some(head)
+                } else {
+                    None
+                };
+            if defer_lm_head_drop {
+                rank1.drop_replaced_bf16_lm_head();
+            }
             let drafter = match prevalidator.take_mtp()? {
                 Some(validated_mtp) => {
                     let options = ExecutorOptions {
@@ -2141,9 +2166,12 @@ pub fn load_engine(
                                 .ok_or("rank 1 has no lm_head to share with the drafter")?,
                         )?,
                         DraftHead::W8a16 => {
-                            let head = match &draft_vocab {
-                                Some(vocab) => rank1.quantized_lm_head_pruned(vocab)?,
-                                None => rank1.quantized_lm_head()?,
+                            let head = match pre_quantized_lm_head {
+                                Some(head) => head,
+                                None => match &draft_vocab {
+                                    Some(vocab) => rank1.quantized_lm_head_pruned(vocab)?,
+                                    None => rank1.quantized_lm_head()?,
+                                },
                             };
                             executor.install_quantized_lm_head(head)?;
                         }
@@ -8020,14 +8048,50 @@ mod tests {
         assert!(!default.inkling_serve_graphs);
         assert!(!default.dspark_fused_head);
         assert!(!default.options.qwen_slim_scratch);
-        for m in ["257", "512", "1024"] {
+        for m in ["257", "512", "1024", "1536", "2048"] {
             let parsed = parse(&["--prefill-chunk", m]).unwrap();
             assert_eq!(parsed.options.max_step_tokens, Some(m.parse().unwrap()));
             assert!(parsed.options.qwen_slim_scratch);
         }
         assert_eq!(
-            parse(&["--prefill-chunk", "1025"]).err().unwrap(),
-            "--prefill-chunk must be in 1..=1024"
+            parse(&["--prefill-chunk", "2049"]).err().unwrap(),
+            "--prefill-chunk must be in 1..=2048"
+        );
+        let qwen_q7b = parse(&[
+            "--gemm",
+            "cublas",
+            "--moe-backend",
+            "marlin",
+            "--marlin-moe-fast",
+            "--qwen-moe-block-size",
+            "auto64",
+            "--qwen-moe-m32-n256",
+            "--qwen-fast-moe-align",
+            "--prefill-chunk",
+            "2048",
+            "--gdn-kernels",
+            "cuda-hybrid",
+            "--gdn-cuda-kernels",
+            "/tmp/gdn_cuda",
+            "--w8a16-backend",
+            "marlin",
+            "--marlin-dense-tiles",
+            "wide",
+            "--int8-projections",
+            "gdn_out,lm_head",
+            "--int8-projections-replace",
+        ])
+        .unwrap();
+        assert_eq!(qwen_q7b.prefill_chunk, 2048);
+        assert_eq!(qwen_q7b.options.max_step_tokens, Some(2048));
+        assert_eq!(
+            qwen_q7b.options.qwen_moe_block_size,
+            QwenMoeBlockSize::Auto64
+        );
+        assert_eq!(qwen_q7b.options.gdn_kernels, GdnKernels::CudaHybrid);
+        assert_eq!(
+            qwen_q7b.options.int8_projections,
+            vec![Int8ProjectionFamily::GdnOut, Int8ProjectionFamily::LmHead]
         );
         let qwen_256 = parse(&["--prefill-chunk", "256"]).unwrap();
         assert_eq!(qwen_256.options.max_step_tokens, Some(256));
@@ -8196,7 +8260,7 @@ mod tests {
             assert!(EngineConfig::default().apply(&flag, &mut args).is_err());
         }
         assert!(!EngineConfig::default().pp_overlap_prefill);
-        for invalid in ["0", "1025", "many"] {
+        for invalid in ["0", "2049", "many"] {
             let mut args = ["--prefill-chunk", invalid].into_iter().map(str::to_owned);
             let flag = args.next().unwrap();
             assert!(EngineConfig::default().apply(&flag, &mut args).is_err());

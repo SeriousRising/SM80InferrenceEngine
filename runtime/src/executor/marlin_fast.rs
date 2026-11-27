@@ -284,6 +284,15 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             && (!fuse_swiglu || self.functions.contains_key(M32_N256_KERNEL_NAMES[1]))
     }
 
+    pub fn has_m64_kernels(&self) -> bool {
+        self.functions.contains_key(M64_KERNEL_NAMES[0])
+    }
+
+    pub fn has_m64_n256_kernels(&self, fuse_swiglu: bool) -> bool {
+        self.functions.contains_key(M64_KERNEL_NAMES[1])
+            && (!fuse_swiglu || self.functions.contains_key(M64_KERNEL_NAMES[3]))
+    }
+
     pub fn m32_n256_enabled(&self) -> bool {
         self.prefer_m32_n256 || self.forced_config.as_deref() == Some(M32_N256_KERNEL_NAMES[0])
     }
@@ -650,6 +659,19 @@ pub(crate) fn write_mock_m32_pack(directory: &Path, include_n256: bool) {
         } else {
             &[]
         },
+    ]
+    .concat();
+    write_mock_pack_with_names(directory, &names);
+}
+
+#[cfg(test)]
+pub(crate) fn write_mock_m64_pack(directory: &Path) {
+    let names = [
+        KERNEL_NAMES.as_slice(),
+        SWIGLU_KERNEL_NAMES.as_slice(),
+        M32_KERNEL_NAMES.as_slice(),
+        M32_N256_KERNEL_NAMES.as_slice(),
+        M64_KERNEL_NAMES.as_slice(),
     ]
     .concat();
     write_mock_pack_with_names(directory, &names);
