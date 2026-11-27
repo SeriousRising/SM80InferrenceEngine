@@ -22,6 +22,18 @@ pub(crate) const KERNEL_NAMES: [&str; 5] = [
     "split_hc_down_bf16",
 ];
 pub(crate) const ALIGN_CHUNK256_KERNEL: &str = "marlin_moe_align8_chunk256";
+const ALIGN_FAST_8_KERNEL: &str = "marlin_moe_align8_fast_e512_k10";
+const ALIGN_FAST_16_KERNEL: &str = "marlin_moe_align16_fast_e512_k10";
+const ALIGN_FAST_32_KERNEL: &str = "marlin_moe_align32_fast_e512_k10";
+const ALIGN_ARGS: &[(&str, &str)] = &[
+    ("topk_ids", "*i32"),
+    ("sorted_token_ids", "*i32"),
+    ("expert_ids", "*i32"),
+    ("total_tokens_post_pad", "*i32"),
+    ("tokens", "i32"),
+    ("max_num_tokens_padded", "i32"),
+    ("max_num_m_blocks", "i32"),
+];
 
 pub(crate) struct RouterCudaBackend<'ctx> {
     specs: HashMap<String, KernelSpec>,
@@ -53,13 +65,6 @@ impl<'ctx> RouterCudaBackend<'ctx> {
                 )));
             }
         }
-        let optional = usize::from(specs.contains_key(ALIGN_CHUNK256_KERNEL));
-        if specs.len() != KERNEL_NAMES.len() + optional {
-            return Err(ExecutorError::Manifest(
-                "router_cuda kernel set has unexpected entries".to_owned(),
-            ));
-        }
-
         let mut images = HashMap::new();
         let mut modules = HashMap::new();
         let mut functions = HashMap::new();
@@ -305,18 +310,40 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             4,
         ),
         ALIGN_CHUNK256_KERNEL => (
-            &[
-                ("topk_ids", "*i32"),
-                ("sorted_token_ids", "*i32"),
-                ("expert_ids", "*i32"),
-                ("total_tokens_post_pad", "*i32"),
-                ("tokens", "i32"),
-                ("max_num_tokens_padded", "i32"),
-                ("max_num_m_blocks", "i32"),
-            ],
+            ALIGN_ARGS,
             "(1, 1, 1)",
             &[("EXPERTS", 512), ("MAX_TOKENS", 256), ("MOE_BLOCK_SIZE", 8)],
             8,
+        ),
+        ALIGN_FAST_8_KERNEL => (
+            ALIGN_ARGS,
+            "(1, 1, 1)",
+            &[
+                ("EXPERTS", 512),
+                ("MAX_TOKENS", 1024),
+                ("MOE_BLOCK_SIZE", 8),
+            ],
+            32,
+        ),
+        ALIGN_FAST_16_KERNEL => (
+            ALIGN_ARGS,
+            "(1, 1, 1)",
+            &[
+                ("EXPERTS", 512),
+                ("MAX_TOKENS", 1024),
+                ("MOE_BLOCK_SIZE", 16),
+            ],
+            32,
+        ),
+        ALIGN_FAST_32_KERNEL => (
+            ALIGN_ARGS,
+            "(1, 1, 1)",
+            &[
+                ("EXPERTS", 512),
+                ("MAX_TOKENS", 1024),
+                ("MOE_BLOCK_SIZE", 32),
+            ],
+            32,
         ),
         _ => {
             return Err(ExecutorError::Manifest(format!(
@@ -445,15 +472,7 @@ pub(crate) fn write_mock_pack_with_align(directory: &Path, include_align_chunk25
     if include_align_chunk256 {
         entries.push((
             ALIGN_CHUNK256_KERNEL,
-            &[
-                ("topk_ids", "*i32"),
-                ("sorted_token_ids", "*i32"),
-                ("expert_ids", "*i32"),
-                ("total_tokens_post_pad", "*i32"),
-                ("tokens", "i32"),
-                ("max_num_tokens_padded", "i32"),
-                ("max_num_m_blocks", "i32"),
-            ][..],
+            ALIGN_ARGS,
             "(1, 1, 1)",
             &[
                 ("EXPERTS", 512u32),
@@ -524,6 +543,71 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn load_accepts_fast_align_entries_and_validates_their_launch_config() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let pack = TempDir::new("fast_align");
+        write_mock_pack(&pack.0);
+        let path = pack.0.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entries = manifest["kernels"].as_array_mut().unwrap();
+        let chunk256 = entries
+            .iter()
+            .find(|entry| entry["name"] == ALIGN_CHUNK256_KERNEL)
+            .unwrap()
+            .clone();
+        let variants = [
+            (ALIGN_FAST_8_KERNEL, 8),
+            (ALIGN_FAST_16_KERNEL, 16),
+            (ALIGN_FAST_32_KERNEL, 32),
+        ];
+        for (name, block_size) in variants {
+            let mut entry = chunk256.clone();
+            entry["name"] = name.into();
+            entry["entry_symbol"] = name.into();
+            entry["num_warps"] = 32.into();
+            entry["constexprs"]["MAX_TOKENS"] = 1024.into();
+            entry["constexprs"]["MOE_BLOCK_SIZE"] = block_size.into();
+            entries.push(entry);
+        }
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        let backend = RouterCudaBackend::load(&ctx, &pack.0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let buf = ctx.allocate::<i32>(1).unwrap();
+        let args = [
+            buf.as_arg(),
+            buf.as_arg(),
+            buf.as_arg(),
+            buf.as_arg(),
+            0i32.into(),
+            0i32.into(),
+            0i32.into(),
+        ];
+
+        mock::clear_launches();
+        for (name, _) in variants {
+            backend.launch(&stream, name, 0, &args).unwrap();
+        }
+        let launches = mock::launches();
+        assert_eq!(launches.len(), variants.len());
+        for (launch, (name, _)) in launches.iter().zip(variants) {
+            assert_eq!(launch.name, name);
+            assert_eq!(launch.grid, [1, 1, 1]);
+            assert_eq!(launch.block, [1024, 1, 1]);
+            assert_eq!(launch.shared_memory_bytes, 0);
+        }
+
+        manifest["kernels"][8]["num_warps"] = 8.into();
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        let err = RouterCudaBackend::load(&ctx, &pack.0).err().unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(ALIGN_FAST_32_KERNEL) && msg.contains("launch config")),
+            "{err}"
+        );
     }
 
     #[test]

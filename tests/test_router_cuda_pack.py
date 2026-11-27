@@ -1,4 +1,5 @@
 import hashlib
+from itertools import groupby
 import json
 import math
 import os
@@ -41,7 +42,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / router_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 6)
+            self.assertEqual(len(manifest["kernels"]), 9)
             names = [k["name"] for k in manifest["kernels"]]
             self.assertEqual(
                 names,
@@ -52,12 +53,26 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                     "split_ba_bf16",
                     "split_hc_down_bf16",
                     "marlin_moe_align8_chunk256",
+                    "marlin_moe_align8_fast_e512_k10",
+                    "marlin_moe_align16_fast_e512_k10",
+                    "marlin_moe_align32_fast_e512_k10",
                 ],
             )
-            for kernel in manifest["kernels"]:
+            legacy_align = manifest["kernels"][5]
+            for index, kernel in enumerate(manifest["kernels"]):
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["hidden_arguments"], [])
-                expected_warps = 8 if kernel["name"] == "marlin_moe_align8_chunk256" else 4
+                expected_warps = 4
+                if index == 5:
+                    expected_warps = 8
+                elif index >= 6:
+                    expected_warps = 32
+                    self.assertEqual(kernel["arguments"], legacy_align["arguments"])
+                    self.assertEqual(kernel["grid"], "(1, 1, 1)")
+                    self.assertEqual(
+                        kernel["constexprs"],
+                        {"EXPERTS": 512, "MAX_TOKENS": 1024, "MOE_BLOCK_SIZE": (8, 16, 32)[index - 6]},
+                    )
                 self.assertEqual(kernel["num_warps"], expected_warps)
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
                 self.assertEqual(kernel["cubin"], router_cuda.CUBIN_NAME)
@@ -82,7 +97,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 6 kernels", proc.stdout)
+            self.assertIn("wrote 9 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -99,7 +114,8 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             self.assertEqual(payload["mode"], "dry-run")
             self.assertEqual(payload["m_values"], [1, 5, 20, 40, 80])
             self.assertEqual(payload["align256_m_values"], [1, 5, 80, 160, 256])
-            self.assertEqual(len(payload["kernels"]), 6)
+            self.assertEqual(payload["align_fast_m_values"], [0, 1, 5, 40, 80, 256, 512, 1024])
+            self.assertEqual(len(payload["kernels"]), 9)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_reference_marlin_align8_python_handles_up_to_256_tokens(self):
@@ -119,6 +135,34 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                 live = [p for p in chunk if p < pairs]
                 self.assertEqual(live, sorted(live))
                 self.assertTrue(all(ids[p] == expert for p in live))
+
+    def test_fast_alignment_reference_stable_order_and_padding(self):
+        for m in test_router_cuda.ALIGN_FAST_TEST_MS:
+            for pattern, ids in test_router_cuda.align_fast_inputs(m).items():
+                pairs = len(ids)
+                ordered = sorted(
+                    (expert, pair) for pair, expert in enumerate(ids) if 0 <= expert < 512
+                )
+                for block_size in (8, 16, 32):
+                    with self.subTest(m=m, pattern=pattern, block_size=block_size):
+                        sorted_ids, expert_ids, total = test_router_cuda.reference_marlin_align_python(
+                            ids, block_size
+                        )
+                        self.assertEqual(len(sorted_ids), total)
+                        self.assertEqual(len(expert_ids) * block_size, total)
+                        cursor = 0
+                        expected_experts = []
+                        for expert, group in groupby(ordered, key=lambda entry: entry[0]):
+                            members = [pair for _, pair in group]
+                            padding = -len(members) % block_size
+                            length = len(members) + padding
+                            self.assertEqual(
+                                sorted_ids[cursor : cursor + length], members + [pairs] * padding
+                            )
+                            expected_experts.extend([expert] * (length // block_size))
+                            cursor += length
+                        self.assertEqual(cursor, total)
+                        self.assertEqual(expected_experts, expert_ids)
 
     def test_reference_router_top10_exact_tie_breaking(self):
         # All zeros -> lowest 10 indices, uniform 0.1 weights.

@@ -5,7 +5,8 @@ Default mode is a dry run that requires no GPU, writes no files, and prints
 the planned verification matrix. Pass --execute --kernels DIR on an SM80 GPU
 host to compile/load router_top10.cubin and verify bit-exact ids (<= 1e-6
 weights) plus zero-copy strided SiLU, reduce, and split kernels across
-M = 1, 5, 20, 40, 80 and tie-break edge cases.
+M = 1, 5, 20, 40, 80 and tie-break edge cases. Alignment checks cover
+8-, 16-, and 32-row blocks and M up to 1024.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import random
 import sys
 from typing import Any
 
@@ -23,10 +25,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.router_cuda import CUBIN_NAME, KERNEL_CONFIGS, SOURCE_FILE
+from tools.router_cuda import ALIGN_FAST_KERNELS, CUBIN_NAME, KERNEL_CONFIGS, SOURCE_FILE
 
 TEST_MS = (1, 5, 20, 40, 80)
 ALIGN256_TEST_MS = (1, 5, 80, 160, 256)
+ALIGN_FAST_TEST_MS = (0, 1, 5, 40, 80, 256, 512, 1024)
 FUSED_MLP_STRIDE = 1800
 ODD_STRIDE = 1793
 EXPERTS = 512
@@ -35,7 +38,13 @@ WEIGHT_TOL = 1e-6
 
 
 def reference_marlin_align8_python(topk_ids: list[int]) -> tuple[list[int], list[int], int]:
-    """Exact pure-Python reference for stable 8-row-padded Marlin MoE alignment."""
+    return reference_marlin_align_python(topk_ids, 8)
+
+
+def reference_marlin_align_python(
+    topk_ids: list[int], block_size: int
+) -> tuple[list[int], list[int], int]:
+    """Stable Marlin MoE alignment with unbounded output capacity."""
     pairs = len(topk_ids)
     by_expert: list[list[int]] = [[] for _ in range(EXPERTS)]
     for pair, expert in enumerate(topk_ids):
@@ -46,11 +55,29 @@ def reference_marlin_align8_python(topk_ids: list[int]) -> tuple[list[int], list
     for expert, members in enumerate(by_expert):
         if not members:
             continue
-        blocks = (len(members) + 7) // 8
+        blocks = (len(members) + block_size - 1) // block_size
         sorted_ids.extend(members)
-        sorted_ids.extend([pairs] * (blocks * 8 - len(members)))
+        sorted_ids.extend([pairs] * (blocks * block_size - len(members)))
         expert_ids.extend([expert] * blocks)
     return sorted_ids, expert_ids, len(sorted_ids)
+
+
+def align_fast_inputs(tokens: int) -> dict[str, list[int]]:
+    pairs = tokens * TOPK
+    rng = random.Random(42 + tokens)
+    uniform = [rng.randrange(EXPERTS) for _ in range(pairs)]
+    zipf = rng.choices(range(EXPERTS), weights=[rank**-1.2 for rank in range(1, EXPERTS + 1)], k=pairs)
+    invalid = (-1, EXPERTS, 65536, 65536 + EXPERTS - 1, -65536, -(1 << 31), (1 << 31) - 1)
+    mixed = uniform.copy()
+    for pair in range(0, pairs, 3):
+        mixed[pair] = invalid[pair // 3 % len(invalid)]
+    return {
+        "uniform": uniform,
+        "zipf": zipf,
+        "one_expert": [EXPERTS - 1] * pairs,
+        "mixed_oob": mixed,
+        "all_oob": [invalid[pair % len(invalid)] for pair in range(pairs)],
+    }
 
 
 def reference_router_top10_python(logits_row: list[float]) -> tuple[list[int], list[float]]:
@@ -91,6 +118,7 @@ def dry_run_plan(kernels_dir: Path | None) -> dict[str, Any]:
         "kernels": [name for name, *_ in KERNEL_CONFIGS],
         "m_values": list(TEST_MS),
         "align256_m_values": list(ALIGN256_TEST_MS),
+        "align_fast_m_values": list(ALIGN_FAST_TEST_MS),
         "strides": {
             "router_top10_cuda": [EXPERTS, FUSED_MLP_STRIDE, ODD_STRIDE],
             "silu_and_mul_strided_bf16": [1280, FUSED_MLP_STRIDE, ODD_STRIDE],
@@ -418,11 +446,48 @@ def execute_device_checks(kernels_dir: Path) -> dict[str, Any]:
                     f"align8_chunk256 M={m} pat={p_idx} expert_ids mismatch"
                 )
 
+    align_fast_cases = 0
+    guard = -777
+    for m in ALIGN_FAST_TEST_MS:
+        for pattern, ids in align_fast_inputs(m).items():
+            topk_ids = torch.tensor(ids, dtype=torch.int32, device=device)
+            for block_size, name in ALIGN_FAST_KERNELS.items():
+                ref_sorted, ref_experts, ref_total = reference_marlin_align_python(ids, block_size)
+                spec, _ = functions[name]
+                for exact in (True, False):
+                    max_padded = ref_total if exact else len(ids) + EXPERTS * (block_size - 1)
+                    max_blocks = len(ref_experts) if exact else max_padded // block_size + 1
+                    # Exercise scalar head/tail as well as aligned int4 stores.
+                    head = int(exact)
+                    sorted_buf = torch.full((head + max_padded + 1,), guard, dtype=torch.int32, device=device)
+                    expert_ids = torch.full((max_blocks + 1,), guard, dtype=torch.int32, device=device)
+                    total_buf = torch.full((1,), guard, dtype=torch.int32, device=device)
+                    driver.launch(
+                        functions[name],
+                        (1, 1, 1),
+                        (spec["num_warps"] * 32, 1, 1),
+                        spec["shared_memory_bytes"],
+                        [topk_ids, sorted_buf[head:], expert_ids, total_buf, m, max_padded, max_blocks],
+                        stream,
+                    )
+                    torch.cuda.synchronize(device)
+                    case = f"{name} M={m} {pattern} exact_capacity={exact}"
+                    assert total_buf.item() == ref_total, f"{case} total mismatch"
+                    assert sorted_buf.cpu().tolist() == (
+                        [guard] * head + ref_sorted + [guard] * (max_padded - ref_total + 1)
+                    ), f"{case} sorted ids or guard mismatch"
+                    assert expert_ids.cpu().tolist() == (
+                        ref_experts + [-1] * (max_blocks - len(ref_experts)) + [guard]
+                    ), f"{case} expert ids, unused sentinel, or guard mismatch"
+                    align_fast_cases += 1
+
     return {
         "mode": "execute",
         "status": "PASS",
         "m_values": list(TEST_MS),
         "align256_m_values": list(ALIGN256_TEST_MS),
+        "align_fast_m_values": list(ALIGN_FAST_TEST_MS),
+        "align_fast_cases": align_fast_cases,
         "max_router_weight_diff": max_weight_diff,
     }
 
