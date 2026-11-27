@@ -31,7 +31,8 @@ GDN_SNAPSHOT_TOKENS = 5
 GDN_CONV_STATE_SEQ_STRIDE = GDN_CONV_DIM * GDN_CONV_STATE_LEN
 GDN_INDICES_SEQ_STRIDE = 5
 GDN_BA_STRIDE = 96
-GDN_GATED_NORM_WARPS = 4
+GDN_CONV_PREPARE_WARPS = 4
+GDN_GATED_NORM_WARPS = 1
 
 PREFILL_PREPARE_ARGUMENTS = [
     ("conv_ptr", "*bf16"),
@@ -273,7 +274,7 @@ def build_gdn_cuda(
                 "STRIDE_STATE_INDICES": GDN_INDICES_SEQ_STRIDE,
                 "BA_STRIDE": GDN_BA_STRIDE,
             },
-            "num_warps": 1,
+            "num_warps": GDN_CONV_PREPARE_WARPS,
             "num_stages": 1,
             "shared_memory_bytes": 0,
             "grid": "(B, 80, 1)",
@@ -293,7 +294,7 @@ def build_gdn_cuda(
             "num_warps": GDN_GATED_NORM_WARPS,
             "num_stages": 1,
             "shared_memory_bytes": 0,
-            "grid": f"(cdiv(M * 48, {GDN_GATED_NORM_WARPS}), 1, 1)",
+            "grid": "(M, 48, 1)",
             "cubin": "gdn_warp.cubin",
             "sha256": digest,
         },

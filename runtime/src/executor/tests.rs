@@ -1282,7 +1282,7 @@ fn gdn_cuda_kernels_v2(include_conv_ba: bool, include_gated_norm: bool) -> Direc
                 "SEQLEN": 5, "STATE_LEN": 7, "SNAPSHOT_TOKENS": 5,
                 "STRIDE_CONV_STATE_SEQ": 71680, "STRIDE_STATE_INDICES": 5, "BA_STRIDE": 96
             },
-            "num_warps": 1,
+            "num_warps": 4,
             "num_stages": 1,
             "shared_memory_bytes": 0,
             "grid": "(B, 80, 1)",
@@ -1297,10 +1297,10 @@ fn gdn_cuda_kernels_v2(include_conv_ba: bool, include_gated_norm: bool) -> Direc
             "arguments": gated_norm_args,
             "hidden_arguments": [],
             "constexprs": {"HV": 48, "V": 128, "VALUE_DIM": 6144},
-            "num_warps": 4,
+            "num_warps": 1,
             "num_stages": 1,
             "shared_memory_bytes": 0,
-            "grid": "(cdiv(M * 48, 4), 1, 1)",
+            "grid": "(M, 48, 1)",
             "cubin": "gdn_warp.cubin",
             "sha256": digest
         }));
@@ -1497,7 +1497,7 @@ fn gdn_decode_fast_manifest_compat_dispatch_graphs_and_zero_vram_delta() {
         .expect("decode launches gdn_gated_rms_norm_cuda");
 
     assert_eq!(conv.grid, [batch as u32, 80, 1]);
-    assert_eq!(conv.block, [32, 1, 1]);
+    assert_eq!(conv.block, [128, 1, 1]);
     assert_eq!(conv.shared_memory_bytes, 0);
     assert_eq!(conv.arguments[12], executor.scratch.ba.address());
     assert_eq!(conv.arguments[19], batch as u64);
@@ -1508,8 +1508,8 @@ fn gdn_decode_fast_manifest_compat_dispatch_graphs_and_zero_vram_delta() {
         assert_eq!(rec.arguments[rec_arg], conv.arguments[conv_arg]);
     }
 
-    assert_eq!(norm.grid, [total_tokens * 12, 1, 1]);
-    assert_eq!(norm.block, [128, 1, 1]);
+    assert_eq!(norm.grid, [total_tokens, 48, 1]);
+    assert_eq!(norm.block, [32, 1, 1]);
     assert_eq!(norm.shared_memory_bytes, 0);
     assert_eq!(norm.arguments[0], executor.scratch.core.address());
     assert_eq!(
@@ -1573,8 +1573,8 @@ fn gdn_decode_fast_manifest_compat_dispatch_graphs_and_zero_vram_delta() {
         .iter()
         .find(|l| l.name == "gdn_gated_rms_norm_cuda")
         .expect("prefill also uses gdn_gated_rms_norm_cuda");
-    assert_eq!(prefill_norm.grid, [(prefill_tokens * 12) as u32, 1, 1]);
-    assert_eq!(prefill_norm.block, [128, 1, 1]);
+    assert_eq!(prefill_norm.grid, [prefill_tokens as u32, 48, 1]);
+    assert_eq!(prefill_norm.block, [32, 1, 1]);
     assert_eq!(prefill_norm.arguments[5], prefill_tokens as u64);
     assert_eq!(prefill_norm.arguments[6], QKVZ_WIDTH as u64);
     executor.commit(prefill_req, prefill_tokens - 1).unwrap();

@@ -492,13 +492,14 @@ void gdn_recurrent_warp(
         cu_seqlens, ssm_state_indices, num_accepted_tokens, N, T);
 }
 
-// Wave Q21: Fused decode/MTP causal-conv1d + conv_state shift/update + per-token
+// Wave Q21-v2: Fused decode/MTP causal-conv1d + conv_state shift/update + per-token
 // snapshot + SiLU + BF16 rounding + L2-normalized FP32 q/k + BF16 v + direct
-// in_proj_ba decay/beta (zero split_ba_bf16 launch, zero smem, zero barriers).
+// in_proj_ba decay/beta (zero split_ba_bf16 launch, 4 warps/CTA for SM80 MLP).
 //
-// Grid: (batch, 80, 1), Block: (32, 1, 1) — 1 warp per (request, 128-ch chunk),
-// each lane owns 4 consecutive feature channels (32 * 4 = 128).
-extern "C" __global__ __launch_bounds__(32)
+// Grid: (batch, 80, 1), Block: (128, 1, 1) — 4 warps per (request, 128-ch chunk),
+// 1 feature channel per thread (128 threads = 128 channels).
+// Alignment: w_ptr must be 8-byte aligned (4 BF16 taps per channel).
+extern "C" __global__ __launch_bounds__(128)
 void gdn_conv_prepare_ba_cuda(
     const __nv_bfloat16* __restrict__ x_ptr,
     const __nv_bfloat16* __restrict__ w_ptr,
@@ -525,7 +526,9 @@ void gdn_conv_prepare_ba_cuda(
     int64_t stride_o_token) {
     const int idx_seq = static_cast<int>(blockIdx.x);
     const int chunk = static_cast<int>(blockIdx.y);
-    const int lane = static_cast<int>(threadIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
     if (idx_seq >= batch || chunk >= (GDN_CONV_DIM / GDN_K)) {
         return;
     }
@@ -549,46 +552,32 @@ void gdn_conv_prepare_ba_cuda(
         return;
     }
 
-    const int64_t feat_base =
-        static_cast<int64_t>(chunk) * GDN_K + static_cast<int64_t>(lane) * 4;
+    __shared__ float warp_sq[4];
+
+    const int64_t feat = static_cast<int64_t>(chunk) * GDN_K + tid;
     __nv_bfloat16* conv_base =
         conv_state_ptr + conv_state_idx * GDN_CONV_STATE_SEQ_STRIDE +
-        feat_base * GDN_CONV_STATE_STRIDE;
+        feat * GDN_CONV_STATE_STRIDE;
 
     // Read all prior conv_state taps into registers BEFORE writing updated state
     // (aliasing-safe for any accepted_offset in 0..=4, matching Triton's debug_barrier).
-    __nv_bfloat16 col0[4];
-    __nv_bfloat16 col1[4];
-    __nv_bfloat16 col2[4];
-    #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        const __nv_bfloat16* prior =
-            conv_base + c * GDN_CONV_STATE_STRIDE + accepted_offset;
-        col0[c] = prior[0];
-        col1[c] = prior[1];
-        col2[c] = prior[2];
-    }
+    const __nv_bfloat16* prior = conv_base + accepted_offset;
+    __nv_bfloat16 col0 = prior[0];
+    __nv_bfloat16 col1 = prior[1];
+    __nv_bfloat16 col2 = prior[2];
 
     // Effective state_len = 7 - (5 - req_seqlen) = 2 + req_seqlen, so columns 0..2
     // always receive prior[1..3] = (col1, col2) and columns 2..2+req_seqlen receive x.
-    #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        __nv_bfloat16* dst = conv_base + c * GDN_CONV_STATE_STRIDE;
-        dst[0] = col1[c];
-        dst[1] = col2[c];
-    }
+    conv_base[0] = col1;
+    conv_base[1] = col2;
 
-    // Load 4-tap conv1d weights for each of this lane's 4 channels via aligned uint2 loads.
-    float4 w[4];
-    #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        w[c] = load_bf16x4_as_f32(w_ptr + (feat_base + c) * 4);
-    }
+    // Load 4-tap conv1d weights for this thread's channel via aligned uint2 load.
+    const float4 w = load_bf16x4_as_f32(w_ptr + feat * 4);
 
-    // Hoist loop-invariant gate weights onto lane 0 for value chunks.
+    // Hoist loop-invariant gate weights onto thread 0 for value chunks.
     float dt_bias_val = 0.0f;
     float neg_exp_a_log = 0.0f;
-    if (chunk >= 2 * GDN_H && lane == 0) {
+    if (chunk >= 2 * GDN_H && tid == 0) {
         const int head = chunk - 2 * GDN_H;
         dt_bias_val = __bfloat162float(dt_bias_ptr[head]);
         neg_exp_a_log = -expf(A_log_ptr[head]);
@@ -598,121 +587,74 @@ void gdn_conv_prepare_ba_cuda(
         snapshot_ptr +
         (conv_state_idx - 1) * static_cast<int64_t>(GDN_SNAPSHOT_TOKENS) *
             (static_cast<int64_t>(GDN_CONV_DIM) * 3) +
-        feat_base * 3;
+        feat * 3;
 
     for (int64_t idx_token = 0; idx_token < req_seqlen; ++idx_token) {
         const int64_t token = query_start + idx_token;
-        const uint2 x_raw = *reinterpret_cast<const uint2*>(
-            x_ptr + token * stride_x_token + feat_base);
-        const __nv_bfloat162 x_lo = *reinterpret_cast<const __nv_bfloat162*>(&x_raw.x);
-        const __nv_bfloat162 x_hi = *reinterpret_cast<const __nv_bfloat162*>(&x_raw.y);
-        const __nv_bfloat16 x_bf16[4] = {
-            __low2bfloat16(x_lo),
-            __high2bfloat16(x_lo),
-            __low2bfloat16(x_hi),
-            __high2bfloat16(x_hi),
-        };
+        const __nv_bfloat16 x_bf16 = x_ptr[token * stride_x_token + feat];
 
         if (2 + idx_token < GDN_CONV_STATE_STRIDE) {
-            #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                conv_base[c * GDN_CONV_STATE_STRIDE + 2 + idx_token] = x_bf16[c];
-            }
+            conv_base[2 + idx_token] = x_bf16;
         }
 
-        // Write coalesced 12-BF16 (3 x uint2) post-token snapshot (col1, col2, x) per 4 channels.
         if (idx_token < GDN_SNAPSHOT_TOKENS) {
             __nv_bfloat16* snap_tok =
                 snap_base + idx_token * (static_cast<int64_t>(GDN_CONV_DIM) * 3);
-            uint2* snap_vec = reinterpret_cast<uint2*>(snap_tok);
-            const __nv_bfloat162 s0_lo = __halves2bfloat162(col1[0], col2[0]);
-            const __nv_bfloat162 s0_hi = __halves2bfloat162(x_bf16[0], col1[1]);
-            const __nv_bfloat162 s1_lo = __halves2bfloat162(col2[1], x_bf16[1]);
-            const __nv_bfloat162 s1_hi = __halves2bfloat162(col1[2], col2[2]);
-            const __nv_bfloat162 s2_lo = __halves2bfloat162(x_bf16[2], col1[3]);
-            const __nv_bfloat162 s2_hi = __halves2bfloat162(col2[3], x_bf16[3]);
-            snap_vec[0] = make_uint2(
-                *reinterpret_cast<const unsigned int*>(&s0_lo),
-                *reinterpret_cast<const unsigned int*>(&s0_hi));
-            snap_vec[1] = make_uint2(
-                *reinterpret_cast<const unsigned int*>(&s1_lo),
-                *reinterpret_cast<const unsigned int*>(&s1_hi));
-            snap_vec[2] = make_uint2(
-                *reinterpret_cast<const unsigned int*>(&s2_lo),
-                *reinterpret_cast<const unsigned int*>(&s2_hi));
+            snap_tok[0] = col1;
+            snap_tok[1] = col2;
+            snap_tok[2] = x_bf16;
         }
 
-        float rounded[4];
-        __nv_bfloat16 out_bf16[4];
-        #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            const float sum = fmaf(
-                __bfloat162float(col0[c]),
-                w[c].x,
+        const float sum = fmaf(
+            __bfloat162float(col0),
+            w.x,
+            fmaf(
+                __bfloat162float(col1),
+                w.y,
                 fmaf(
-                    __bfloat162float(col1[c]),
-                    w[c].y,
-                    fmaf(
-                        __bfloat162float(col2[c]),
-                        w[c].z,
-                        __bfloat162float(x_bf16[c]) * w[c].w)));
-            col0[c] = col1[c];
-            col1[c] = col2[c];
-            col2[c] = x_bf16[c];
-            const float silu_val = sum / (1.0f + expf(-sum));
-            out_bf16[c] = __float2bfloat16_rn(silu_val);
-            rounded[c] = __bfloat162float(out_bf16[c]);
-        }
+                    __bfloat162float(col2),
+                    w.z,
+                    __bfloat162float(x_bf16) * w.w)));
+        col0 = col1;
+        col1 = col2;
+        col2 = x_bf16;
+        const float silu_val = sum / (1.0f + expf(-sum));
+        const __nv_bfloat16 out_bf16 = __float2bfloat16_rn(silu_val);
+        const float rounded = __bfloat162float(out_bf16);
 
-        const __nv_bfloat162 o_lo = __halves2bfloat162(out_bf16[0], out_bf16[1]);
-        const __nv_bfloat162 o_hi = __halves2bfloat162(out_bf16[2], out_bf16[3]);
-        const uint2 o_raw = make_uint2(
-            *reinterpret_cast<const unsigned int*>(&o_lo),
-            *reinterpret_cast<const unsigned int*>(&o_hi));
         if (o_ptr != nullptr) {
-            *reinterpret_cast<uint2*>(
-                o_ptr + token * stride_o_token + feat_base) = o_raw;
+            o_ptr[token * stride_o_token + feat] = out_bf16;
         }
 
         if (chunk < 2 * GDN_H) {
-            float sq = fmaf(
-                rounded[0],
-                rounded[0],
-                fmaf(
-                    rounded[1],
-                    rounded[1],
-                    fmaf(rounded[2], rounded[2], rounded[3] * rounded[3])));
+            float sq = rounded * rounded;
             #pragma unroll
             for (int offset = 16; offset >= 1; offset >>= 1) {
                 sq += __shfl_xor_sync(0xffffffffu, sq, offset);
             }
-            const float inv = rsqrtf(sq + 1e-6f);
+            if (lane == 0) {
+                warp_sq[warp_id] = sq;
+            }
+            __syncthreads();
+            const float total_sq =
+                warp_sq[0] + warp_sq[1] + warp_sq[2] + warp_sq[3];
+            const float inv = rsqrtf(total_sq + 1e-6f);
             if (chunk < GDN_H) {
-                const float4 q_val = make_float4(
-                    (rounded[0] * inv) * scale,
-                    (rounded[1] * inv) * scale,
-                    (rounded[2] * inv) * scale,
-                    (rounded[3] * inv) * scale);
-                *reinterpret_cast<float4*>(
-                    q_ptr + token * GDN_KEY_DIM +
-                    static_cast<int64_t>(chunk) * GDN_K + lane * 4) = q_val;
+                q_ptr[token * GDN_KEY_DIM + static_cast<int64_t>(chunk) * GDN_K + tid] =
+                    (rounded * inv) * scale;
             } else {
                 const int head = chunk - GDN_H;
-                const float4 k_val = make_float4(
-                    rounded[0] * inv,
-                    rounded[1] * inv,
-                    rounded[2] * inv,
-                    rounded[3] * inv);
-                *reinterpret_cast<float4*>(
-                    k_ptr + token * GDN_KEY_DIM +
-                    static_cast<int64_t>(head) * GDN_K + lane * 4) = k_val;
+                k_ptr[token * GDN_KEY_DIM + static_cast<int64_t>(head) * GDN_K + tid] =
+                    rounded * inv;
+            }
+            if (idx_token + 1 < req_seqlen) {
+                __syncthreads();
             }
         } else {
             const int head = chunk - 2 * GDN_H;
-            *reinterpret_cast<uint2*>(
-                v_ptr + token * GDN_VALUE_DIM +
-                static_cast<int64_t>(head) * GDN_V + lane * 4) = o_raw;
-            if (lane == 0) {
+            v_ptr[token * GDN_VALUE_DIM + static_cast<int64_t>(head) * GDN_V + tid] =
+                out_bf16;
+            if (tid == 0) {
                 const int64_t gate_offset = token * GDN_HV + head;
                 const int64_t ba_row = token * GDN_BA_STRIDE;
                 // in_proj_ba layout is [b(0..48), a(48..96)] per token (see split_ba_bf16).
@@ -732,11 +674,13 @@ void gdn_conv_prepare_ba_cuda(
     }
 }
 
-// Wave Q21: Vectorized 1-warp-per-(token, head) gated RMSNorm (zero smem, zero barriers).
+// Wave Q21-v2: Vectorized 1-warp-per-(token, head) gated RMSNorm (zero smem, zero barriers).
 // Replaces Triton gdn_gated_rms_norm_kernel for both decode and prefill.
 //
-// Grid: (cdiv(tokens * 48, 4), 1, 1), Block: (128, 1, 1) (4 warps/CTA, 32 lanes * 4 BF16 = 128).
-extern "C" __global__ __launch_bounds__(128)
+// Grid: (tokens, 48, 1), Block: (32, 1, 1) — 240 CTAs at M=5 saturating all 74 SM80 SMs
+// (32 lanes * 4 BF16 = 128).
+// Alignment: core_ptr, z_ptr, weight_ptr, out_ptr must be 8-byte aligned and qkvz_stride % 4 == 0.
+extern "C" __global__ __launch_bounds__(32)
 void gdn_gated_rms_norm_cuda(
     const __nv_bfloat16* __restrict__ core_ptr,
     const __nv_bfloat16* __restrict__ z_ptr,
@@ -745,18 +689,12 @@ void gdn_gated_rms_norm_cuda(
     float eps,
     int32_t tokens,
     int32_t qkvz_stride) {
-    if (tokens <= 0) {
+    const int64_t token = static_cast<int64_t>(blockIdx.x);
+    const int head = static_cast<int>(blockIdx.y);
+    if (tokens <= 0 || token >= static_cast<int64_t>(tokens) || head >= GDN_HV) {
         return;
     }
-    const int warp_id = static_cast<int>(threadIdx.x >> 5);
-    const int lane = static_cast<int>(threadIdx.x & 31u);
-    const int64_t pair = static_cast<int64_t>(blockIdx.x) * 4 + warp_id;
-    const int64_t total_pairs = static_cast<int64_t>(tokens) * GDN_HV;
-    if (pair >= total_pairs) {
-        return;
-    }
-    const int64_t token = pair / GDN_HV;
-    const int head = static_cast<int>(pair % GDN_HV);
+    const int lane = static_cast<int>(threadIdx.x);
     const int col = lane * 4;
 
     const float4 c = load_bf16x4_as_f32(

@@ -214,12 +214,8 @@ impl<'ctx> GdnCudaBackend<'ctx> {
 
     pub fn gated_rms_norm_config(&self, tokens: u32) -> LaunchConfig {
         let spec = &self.specs[GATED_RMS_NORM_KERNEL];
-        let pairs = tokens
-            .checked_mul(48)
-            .expect("tokens * 48 fits in u32 grid");
-        let grid_x = pairs.div_ceil(spec.num_warps);
         LaunchConfig::new(
-            [grid_x, 1, 1],
+            [tokens, 48, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         )
@@ -300,9 +296,9 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 spec.name
             )));
         }
-        if spec.num_warps != 4 {
+        if spec.num_warps != 1 {
             return Err(ExecutorError::Manifest(format!(
-                "{}: expected num_warps=4, found {}",
+                "{}: expected num_warps=1, found {}",
                 spec.name, spec.num_warps
             )));
         }
@@ -358,9 +354,9 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 spec.name
             )));
         }
-        if spec.num_warps != 1 {
+        if spec.num_warps != 4 {
             return Err(ExecutorError::Manifest(format!(
-                "{}: expected num_warps=1, found {}",
+                "{}: expected num_warps=4, found {}",
                 spec.name, spec.num_warps
             )));
         }

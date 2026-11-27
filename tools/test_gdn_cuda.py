@@ -462,10 +462,10 @@ def check_manifest_abi(manifest: dict[str, Any]) -> None:
             raise AssertionError(f"{name}: expected empty hidden_arguments")
         if int(spec.get("shared_memory_bytes", -1)) != 0:
             raise AssertionError(f"{name}: expected 0 shared_memory_bytes")
-    if int(by_name["gdn_conv_prepare_ba_cuda"]["num_warps"]) != 1:
-        raise AssertionError("gdn_conv_prepare_ba_cuda: expected num_warps=1")
-    if int(by_name["gdn_gated_rms_norm_cuda"]["num_warps"]) != 4:
-        raise AssertionError("gdn_gated_rms_norm_cuda: expected num_warps=4")
+    if int(by_name["gdn_conv_prepare_ba_cuda"]["num_warps"]) != 4:
+        raise AssertionError("gdn_conv_prepare_ba_cuda: expected num_warps=4")
+    if int(by_name["gdn_gated_rms_norm_cuda"]["num_warps"]) != 1:
+        raise AssertionError("gdn_gated_rms_norm_cuda: expected num_warps=1")
 
 
 def assert_bf16_ulp(actual, expected_f32, label: str, max_ulps: int = 1, near_zero_abs: float = 1e-5) -> None:
@@ -766,10 +766,10 @@ def check_gated_rms_norm_parity(driver: Driver, functions: dict[str, Any], devic
         qkvz = torch.randn((rows, QKVZ_STRIDE), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
         z_ptr = qkvz.data_ptr() + CONV_DIM * 2
         out = torch.full((rows, HV, V), -9.0, dtype=torch.bfloat16, device=device)
-        grid_x = max((tokens * HV + 3) // 4, 1)
+        grid_x = max(tokens, 1)
         driver.launch(
             entry,
-            (grid_x, 1, 1),
+            (grid_x, HV, 1),
             [core, z_ptr, weight, out, RMS_EPS, tokens, QKVZ_STRIDE],
             stream_ptr,
         )
@@ -854,7 +854,7 @@ def run_decode_fast_benchmark(
     norm_entry = functions["gdn_gated_rms_norm_cuda"]
     norm_args = [core, z_slice.data_ptr(), weight, out, RMS_EPS, 5, QKVZ_STRIDE]
     cuda_norm_ms = time_fn(
-        lambda: driver.launch(norm_entry, ((5 * HV + 3) // 4, 1, 1), norm_args, stream_ptr),
+        lambda: driver.launch(norm_entry, (5, HV, 1), norm_args, stream_ptr),
         warmup, reps,
     )
     tri_norm_ms = time_fn(

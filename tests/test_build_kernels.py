@@ -480,6 +480,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
         from tools.gdn_cuda import (
             CONV_PREPARE_BA_ARGUMENTS,
             GATED_RMS_NORM_ARGUMENTS,
+            GDN_CONV_PREPARE_WARPS,
             GDN_DECODE_LANES_PER_ROW,
             GDN_DECODE_R_V,
             GDN_DECODE_WARPS_PER_BLOCK,
@@ -535,7 +536,9 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 len(by_name["gdn_conv_prepare_ba_cuda"]["arguments"]),
                 len(CONV_PREPARE_BA_ARGUMENTS),
             )
-            self.assertEqual(by_name["gdn_conv_prepare_ba_cuda"]["num_warps"], 1)
+            self.assertEqual(by_name["gdn_conv_prepare_ba_cuda"]["num_warps"], GDN_CONV_PREPARE_WARPS)
+            self.assertEqual(GDN_CONV_PREPARE_WARPS, 4)
+            self.assertEqual(GDN_GATED_NORM_WARPS, 1)
             self.assertEqual(
                 by_name["gdn_conv_prepare_ba_cuda"]["constexprs"],
                 {
