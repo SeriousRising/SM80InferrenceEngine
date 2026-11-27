@@ -2167,7 +2167,10 @@ pub(crate) mod mock {
                     | "marlin_moe_align8_fast_e128_k8"
                     | "marlin_moe_align16_fast_e128_k8"
                     | "marlin_moe_align32_fast_e128_k8"
-                    | "marlin_moe_align64_fast_e128_k8" => (7, &[4, 5, 6]),
+                    | "marlin_moe_align64_fast_e128_k8"
+                    | "marlin_moe_align8_fast_e512_k10"
+                    | "marlin_moe_align16_fast_e512_k10"
+                    | "marlin_moe_align32_fast_e512_k10" => (7, &[4, 5, 6]),
                     "router_sigmoid_top8_align8_e128_k8_cuda"
                     | "router_sigmoid_top8_align16_e128_k8_cuda"
                     | "router_sigmoid_top8_align8_m64_e128_k8_cuda"

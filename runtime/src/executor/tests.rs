@@ -12617,7 +12617,8 @@ fn marlin_backend_repacks_then_launches_all_decode_shapes() {
     let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
     assert!(executor.footprint.weights >= marlin::REPACK_PEAK_BYTES);
     assert!(
-        executor.footprint.step_scratch >= marlin::MarlinBackend::device_bytes(74, MAX_FLAT_ROWS)
+        executor.footprint.step_scratch
+            >= marlin::MarlinBackend::device_bytes(74, MAX_FLAT_ROWS, 8)
     );
 
     let load_launches = mock::launches();
@@ -17471,7 +17472,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
     assert_eq!(explicit_80.max_step_tokens(), MAX_STEP_TOKENS);
     assert_eq!(default_exec.footprint, explicit_80.footprint);
 
-    for invalid in [0, 79, 257, 512] {
+    for invalid in [0, 79, 1025, 2048] {
         let err = load_with(
             &ctx,
             &package,
@@ -17500,10 +17501,30 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
     )
     .unwrap();
     assert_eq!(large_exec.max_step_tokens(), 256);
-    let expected_delta = (Scratch::device_bytes(1, false, false, false, false, 256)
-        - Scratch::device_bytes(1, false, false, false, false, 80))
-        + (marlin::MarlinBackend::device_bytes(74, 256)
-            - marlin::MarlinBackend::device_bytes(74, 80));
+    let expected_delta = (Scratch::device_bytes(ScratchConfig {
+        layers: 1,
+        final_head: false,
+        diagnostics: false,
+        fused_gdn: false,
+        small_gemm_fused: false,
+        flat: 256,
+        slim: false,
+        skip_splitk_partials: false,
+        prefill_last_logits_compact: false,
+        int8_padded_rows: 0,
+    }) - Scratch::device_bytes(ScratchConfig {
+        layers: 1,
+        final_head: false,
+        diagnostics: false,
+        fused_gdn: false,
+        small_gemm_fused: false,
+        flat: 80,
+        slim: false,
+        skip_splitk_partials: false,
+        prefill_last_logits_compact: false,
+        int8_padded_rows: 0,
+    })) + (marlin::MarlinBackend::device_bytes(74, 256, 8)
+        - marlin::MarlinBackend::device_bytes(74, 80, 8));
     assert_eq!(
         large_exec.footprint.step_scratch - default_exec.footprint.step_scratch,
         expected_delta
@@ -19418,6 +19439,429 @@ fn load_validated_with_options_matches_load_with_options_on_mock_cuda() {
     assert_eq!(cache_manifest.misses(), cache_bytes.misses());
     assert!(opened_bytes.host_tensors.is_some());
     assert!(opened_manifest.host_tensors.is_some());
+}
+
+fn router_cuda_fast_align_kernels() -> Directory {
+    let dir = Directory::new();
+    router_cuda::write_mock_pack(&dir.0);
+    let path = dir.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let chunk256 = entries
+        .iter()
+        .find(|entry| entry["name"] == router_cuda::ALIGN_CHUNK256_KERNEL)
+        .unwrap()
+        .clone();
+    for (name, block_size) in [
+        (router_cuda::ALIGN_FAST_8_KERNEL, 8),
+        (router_cuda::ALIGN_FAST_16_KERNEL, 16),
+        (router_cuda::ALIGN_FAST_32_KERNEL, 32),
+    ] {
+        let mut entry = chunk256.clone();
+        entry["name"] = name.into();
+        entry["entry_symbol"] = name.into();
+        entry["num_warps"] = 32.into();
+        entry["constexprs"]["MAX_TOKENS"] = 1024.into();
+        entry["constexprs"]["MOE_BLOCK_SIZE"] = block_size.into();
+        entries.push(entry);
+    }
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    dir
+}
+
+fn marlin_dense_kernels_with_quantizer() -> Directory {
+    let dir = marlin_dense_kernels();
+    let path = dir.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let digest = entries
+        .iter()
+        .find(|entry| entry["cubin"] == "repack.cubin")
+        .unwrap()["sha256"]
+        .clone();
+    entries.push(serde_json::json!({
+        "name": marlin_dense::QUANTIZE_BF16_ROWS,
+        "entry_symbol": marlin_dense::QUANTIZE_BF16_ROWS,
+        "arguments": [
+            {"name": "input", "type": "*bf16"},
+            {"name": "output_q", "type": "*i8"},
+            {"name": "output_scales", "type": "*fp32"},
+            {"name": "size_n", "type": "i32"},
+            {"name": "size_k", "type": "i32"}
+        ],
+        "hidden_arguments": [],
+        "constexprs": {},
+        "num_warps": 4,
+        "num_stages": 1,
+        "shared_memory_bytes": 0,
+        "grid": "(N, 1, 1)",
+        "cubin": "repack.cubin",
+        "sha256": digest
+    }));
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    dir
+}
+
+#[test]
+fn qwen_hillclimb_wave_q1_fast_align_and_block_sizes() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let marlin_dir = marlin_kernels();
+    let fast_moe_dir = Directory::new();
+    super::marlin_fast::write_mock_m32_pack(&fast_moe_dir.0, true);
+    let router_fast_dir = router_cuda_fast_align_kernels();
+    let router_legacy_dir = Directory::new();
+    router_cuda::write_mock_pack(&router_legacy_dir.0);
+
+    // M > 256 without fast align kernels fails clearly.
+    let err = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(router_legacy_dir.0.clone()),
+            max_step_tokens: Some(512),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        err.to_string().contains("9-kernel router_cuda pack"),
+        "expected fast align error, got: {err}"
+    );
+
+    // Auto block size + m32_n256 + fast align up to M=1024.
+    let mut executor = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            marlin_moe_fast: true,
+            marlin_moe_fast_kernels: Some(fast_moe_dir.0.clone()),
+            router_cuda_kernels: Some(router_fast_dir.0.clone()),
+            max_step_tokens: Some(1024),
+            qwen_moe_block_size: QwenMoeBlockSize::Auto,
+            qwen_moe_m32_n256: true,
+            qwen_fast_moe_align: true,
+            qwen_slim_scratch: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(executor.max_step_tokens(), 1024);
+    assert!(executor.footprint.step_scratch >= marlin::MarlinBackend::device_bytes(74, 1024, 32));
+    let req = executor.acquire().unwrap();
+    executor.initialize_fresh(req).unwrap();
+
+    // M = 5 (<= 80) stays on legacy align8 + m8 fast kernel.
+    mock::clear_launches();
+    executor.bench_step_generation(&[decode(req, 5)]).unwrap();
+    let launches_5 = mock::launches();
+    assert!(launches_5.iter().any(|l| l.name == "marlin_moe_align8"));
+    assert!(launches_5.iter().any(|l| l.name.contains("_m8_")));
+    executor.commit(req, 4).unwrap();
+
+    // M = 128 (81..256) with --qwen-fast-moe-align -> block_size 8 -> fast align8 + m8 fast kernel.
+    mock::clear_launches();
+    executor.bench_step_prefill(&[decode(req, 128)]).unwrap();
+    let launches_128 = mock::launches();
+    let align_128 = launches_128
+        .iter()
+        .find(|l| l.name == router_cuda::ALIGN_FAST_8_KERNEL)
+        .expect("M=128 with --qwen-fast-moe-align uses align8 fast");
+    assert_eq!(align_128.grid, [1, 1, 1]);
+    assert_eq!(align_128.block, [1024, 1, 1]);
+    assert!(launches_128.iter().any(|l| l.name.contains("_m8_")));
+    executor.commit(req, 127).unwrap();
+
+    // M = 256 -> block_size 16 -> fast align16 + m16 fast kernel.
+    mock::clear_launches();
+    executor.bench_step_prefill(&[decode(req, 256)]).unwrap();
+    let launches_256 = mock::launches();
+    let align_256 = launches_256
+        .iter()
+        .find(|l| l.name == router_cuda::ALIGN_FAST_16_KERNEL)
+        .expect("M=256 with auto uses align16 fast");
+    assert_eq!(align_256.block, [1024, 1, 1]);
+    assert!(launches_256.iter().any(|l| l.name.contains("_m16_")));
+    executor.commit(req, 255).unwrap();
+
+    // M = 512 -> block_size 32 -> fast align32 + m32 n256 fast kernel.
+    mock::clear_launches();
+    executor.bench_step_prefill(&[decode(req, 512)]).unwrap();
+    let launches_512 = mock::launches();
+    let align_512 = launches_512
+        .iter()
+        .find(|l| l.name == router_cuda::ALIGN_FAST_32_KERNEL)
+        .expect("M=512 with auto uses align32 fast");
+    assert_eq!(align_512.block, [1024, 1, 1]);
+    assert!(
+        launches_512
+            .iter()
+            .any(|l| l.name.contains("_m32_") && l.name.contains("_n256_")),
+        "M=512 with --qwen-moe-m32-n256 must launch m32 n256 fast kernel"
+    );
+    executor.commit(req, 511).unwrap();
+
+    // M = 1024 -> block_size 32 -> fast align32 with M=1024.
+    mock::clear_launches();
+    executor.bench_step_prefill(&[decode(req, 1024)]).unwrap();
+    let launches_1024 = mock::launches();
+    let align_1024 = launches_1024
+        .iter()
+        .find(|l| l.name == router_cuda::ALIGN_FAST_32_KERNEL)
+        .expect("M=1024 with auto uses align32 fast");
+    assert_eq!(align_1024.arguments[4], 1024);
+    executor.commit(req, 1023).unwrap();
+}
+
+#[test]
+fn qwen_hillclimb_wave_q1_prefill_last_logits_and_slim_scratch() {
+    let package = head_package();
+    let directory = kernels();
+    let marlin_dir = marlin_kernels();
+    let router_fast_dir = router_cuda_fast_align_kernels();
+
+    // Verify slim scratch + prefill_last_logits significantly shrink VRAM at flat=512
+    // and match actual mock allocated bytes.
+    let ctx_full = context();
+    let full_exec = load_with(
+        &ctx_full,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            final_head: true,
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(router_fast_dir.0.clone()),
+            max_step_tokens: Some(512),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+
+    let ctx_slim = context();
+    let mut slim_exec = load_with(
+        &ctx_slim,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            final_head: true,
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(router_fast_dir.0.clone()),
+            max_step_tokens: Some(512),
+            qwen_prefill_last_logits: true,
+            qwen_slim_scratch: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        slim_exec.footprint.step_scratch < full_exec.footprint.step_scratch,
+        "slim+compact logits must shrink step_scratch: slim={} full={}",
+        slim_exec.footprint.step_scratch,
+        full_exec.footprint.step_scratch
+    );
+
+    let req = slim_exec.acquire().unwrap();
+    slim_exec.initialize_fresh(req).unwrap();
+
+    // Final prefill chunk (M=16): runs lm_head with M=1 on last row only.
+    mock::clear_launches();
+    let _ = slim_exec
+        .step_generation_prefill_timed(&[decode(req, 16)])
+        .unwrap();
+    let launches_final = mock::launches();
+    let argmax_final: Vec<_> = launches_final
+        .iter()
+        .filter(|l| l.name == "lm_argmax_kernel")
+        .collect();
+    assert_eq!(argmax_final.len(), 1);
+    assert_eq!(argmax_final[0].grid[0], 1, "last-row lm_argmax runs M=1");
+    slim_exec.commit(req, 15).unwrap();
+
+    // Non-final prefill chunk with skip_prefill_lm_head(true): skips lm_head/lm_argmax completely.
+    mock::clear_launches();
+    slim_exec.set_skip_prefill_lm_head(true);
+    let _ = slim_exec
+        .step_generation_prefill_timed(&[decode(req, 16)])
+        .unwrap();
+    let launches_skip = mock::launches();
+    assert!(
+        !launches_skip.iter().any(|l| l.name == "lm_argmax_kernel"),
+        "non-final chunk with set_skip_prefill_lm_head(true) must skip lm_argmax"
+    );
+    slim_exec.commit(req, 15).unwrap();
+
+    // Slim scratch rejects isolated/reference steps cleanly.
+    let err = slim_exec
+        .step_isolated_timed(&[decode(req, 1)], &[])
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, ExecutorError::InvalidBatch(ref msg) if msg.contains("--qwen-slim-scratch")),
+        "expected slim scratch rejection, got: {err}"
+    );
+}
+
+#[test]
+fn qwen_hillclimb_wave_q2_skinny_bf16_dispatch_and_zero_extra_vram() {
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let skinny_dir = Directory::new();
+    skinny_gemm::write_mock_pack(&skinny_dir.0);
+
+    let ctx_base = context();
+    let base_exec = load_with(
+        &ctx_base,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+
+    let ctx_skinny = context();
+    let mut skinny_exec = load_with(
+        &ctx_skinny,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            qwen_skinny_bf16: SkinnyBf16Mode::Auto,
+            qwen_skinny_bf16_kernels: Some(skinny_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(skinny_exec.footprint, base_exec.footprint);
+
+    let req = skinny_exec.acquire().unwrap();
+    skinny_exec.initialize_fresh(req).unwrap();
+    mock::clear_launches();
+    let _ = skinny_exec
+        .bench_step_generation(&[decode(req, 5)])
+        .unwrap();
+    let launches = mock::launches();
+    assert!(
+        launches
+            .iter()
+            .any(|l| l.name == "bf16_gemm_skinny_bf16_cuda"),
+        "M=5 auto should dispatch scalar skinny kernel on narrow-N projections"
+    );
+    assert!(
+        launches
+            .iter()
+            .any(|l| l.name == "bf16_gemm_tc_reg_bf16_cuda"),
+        "M=5 auto should dispatch tc_reg kernel on wide-N projections"
+    );
+}
+
+#[test]
+fn qwen_hillclimb_wave_q3_int8_projections_gpu_quantize_and_replace() {
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let dense_quant_dir = marlin_dense_kernels_with_quantizer();
+    let dense_legacy_dir = marlin_dense_kernels();
+
+    // 1) Legacy 19-kernel pack falls back to host quantization cleanly.
+    let ctx_legacy = context();
+    mock::clear_launches();
+    let legacy_exec = load_with(
+        &ctx_legacy,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_legacy_dir.0.clone()),
+            int8_projections: vec![Int8ProjectionFamily::GdnOut],
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !mock::launches()
+            .iter()
+            .any(|l| l.name == marlin_dense::QUANTIZE_BF16_ROWS)
+    );
+    assert!(
+        legacy_exec
+            .tensors
+            .contains_key("layers.0.linear_attn.out_proj.weight")
+    );
+    assert!(
+        legacy_exec
+            .tensors
+            .contains_key("layers.0.linear_attn.out_proj.sm80_w8a16_q.marlin")
+    );
+
+    // 2) 20-kernel pack runs GPU BF16-to-int8 quantizer + --int8-projections-replace drops BF16!
+    let ctx_gpu = context();
+    mock::clear_launches();
+    let mut gpu_exec = load_with(
+        &ctx_gpu,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            marlin_dense_tiles: MarlinDenseTiles::Wide,
+            int8_projections: vec![
+                Int8ProjectionFamily::GdnOut,
+                Int8ProjectionFamily::Shared,
+                Int8ProjectionFamily::Hc,
+            ],
+            int8_projections_replace: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let load_launches = mock::launches();
+    assert!(
+        load_launches
+            .iter()
+            .any(|l| l.name == marlin_dense::QUANTIZE_BF16_ROWS),
+        "20-entry marlin_dense pack must run GPU quantizer"
+    );
+    assert!(
+        !gpu_exec
+            .tensors
+            .contains_key("layers.0.linear_attn.out_proj.weight"),
+        "--int8-projections-replace must drop BF16 original"
+    );
+    assert!(
+        gpu_exec
+            .tensors
+            .contains_key("layers.0.linear_attn.out_proj.sm80_w8a16_q.marlin")
+    );
+    assert!(
+        gpu_exec.footprint.weights < legacy_exec.footprint.weights,
+        "replacing BF16 projections must reduce weight VRAM"
+    );
+
+    // Verify wide Marlin tile dispatch at M=32 works without BF16 originals.
+    let req = gpu_exec.acquire().unwrap();
+    gpu_exec.initialize_fresh(req).unwrap();
+    mock::clear_launches();
+    let _ = gpu_exec.bench_step_prefill(&[decode(req, 32)]).unwrap();
+    let step_launches = mock::launches();
+    assert!(
+        step_launches
+            .iter()
+            .any(|l| l.name.starts_with("marlin_dense_u8_m32_")),
+        "M=32 with --int8-projections-replace must dispatch wide m32 Marlin dense tiles"
+    );
 }
 mod parallel_qsa;
 mod sampling;

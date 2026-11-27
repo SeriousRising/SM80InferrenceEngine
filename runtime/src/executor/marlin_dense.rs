@@ -116,7 +116,7 @@ const PREPROCESS_NAMES: [&str; 4] = [
     "marlin_dense_permute_scales",
     "marlin_zero_i32",
 ];
-const QUANTIZE_BF16_ROWS: &str = "marlin_dense_quantize_bf16_rows";
+pub(super) const QUANTIZE_BF16_ROWS: &str = "marlin_dense_quantize_bf16_rows";
 
 /// N padded to the largest thread_n tile, so every emitted config can
 /// serve the repacked tensor.

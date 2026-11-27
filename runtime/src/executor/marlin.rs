@@ -18,12 +18,20 @@ pub(crate) const fn max_pairs_for(max_flat_rows: usize) -> usize {
     max_flat_rows * 10
 }
 
+pub(crate) const fn max_tokens_padded_for_block(max_flat_rows: usize, block_size: usize) -> usize {
+    max_pairs_for(max_flat_rows) + EXPERTS * (block_size - 1)
+}
+
+pub(crate) const fn max_m_blocks_for_block(max_flat_rows: usize, block_size: usize) -> usize {
+    max_tokens_padded_for_block(max_flat_rows, block_size) / block_size
+}
+
 pub(crate) const fn max_tokens_padded_for(max_flat_rows: usize) -> usize {
-    max_pairs_for(max_flat_rows) + EXPERTS * 7
+    max_tokens_padded_for_block(max_flat_rows, 8)
 }
 
 pub(crate) const fn max_m_blocks_for(max_flat_rows: usize) -> usize {
-    max_tokens_padded_for(max_flat_rows) / 8
+    max_m_blocks_for_block(max_flat_rows, 8)
 }
 /// Extra resident bytes per layer when the hybrid backend keeps the
 /// ModelOpt originals next to the repacked copies: repacked weights and
@@ -77,9 +85,9 @@ pub(crate) struct MarlinLaunch<'a, 'ctx> {
 }
 
 impl<'ctx> MarlinBackend<'ctx> {
-    pub fn device_bytes(sms: i32, max_flat_rows: usize) -> usize {
+    pub fn device_bytes(sms: i32, max_flat_rows: usize, max_block_size: u32) -> usize {
         let locks = sms as usize * 4 * 4;
-        let c_tmp = c_tmp_elements(sms, max_tokens_padded_for(max_flat_rows)) * 4;
+        let c_tmp = c_tmp_elements(sms, max_tokens_padded_for(max_flat_rows), max_block_size) * 4;
         let gate_up = max_pairs_for(max_flat_rows) * 1280 * 2;
         locks + c_tmp + 4 + gate_up
     }
@@ -90,6 +98,7 @@ impl<'ctx> MarlinBackend<'ctx> {
         directory: &Path,
         align: MoeAlign,
         max_flat_rows: usize,
+        max_block_size: u32,
     ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
@@ -179,7 +188,11 @@ impl<'ctx> MarlinBackend<'ctx> {
             max_shared,
             max_flat_rows,
             locks: ctx.allocate(sms as usize * 4)?,
-            c_tmp: ctx.allocate(c_tmp_elements(sms, max_tokens_padded_for(max_flat_rows)))?,
+            c_tmp: ctx.allocate(c_tmp_elements(
+                sms,
+                max_tokens_padded_for(max_flat_rows),
+                max_block_size,
+            ))?,
             scale_max: ctx.allocate(1)?,
             gate_up: ctx.allocate(max_pairs_for(max_flat_rows) * 1280)?,
         };
@@ -451,8 +464,12 @@ impl Projection {
     }
 }
 
-fn c_tmp_elements(sms: i32, max_tokens_padded: usize) -> usize {
-    (2560 * max_tokens_padded).min(sms as usize * 4 * 8 * 256 * 2)
+fn c_tmp_elements(sms: i32, max_tokens_padded: usize, max_block_size: u32) -> usize {
+    let lock_slots = sms.max(1) as usize * 4;
+    if max_block_size >= 32 {
+        return lock_slots * max_block_size as usize * 256;
+    }
+    (2560 * max_tokens_padded).min(lock_slots * 8 * 256 * 2)
 }
 
 fn share_u8<'ctx>(
@@ -613,7 +630,9 @@ mod tests {
         assert_eq!(MAX_M_BLOCKS, 548);
         assert_eq!(max_tokens_padded_for(80), MAX_TOKENS_PADDED);
         assert_eq!(max_m_blocks_for(80), MAX_M_BLOCKS);
-        assert_eq!(c_tmp_elements(74, MAX_TOKENS_PADDED), 1_212_416);
+        assert_eq!(c_tmp_elements(74, MAX_TOKENS_PADDED, 8), 1_212_416);
+        assert_eq!(c_tmp_elements(74, MAX_TOKENS_PADDED, 16), 1_212_416);
+        assert_eq!(c_tmp_elements(74, MAX_TOKENS_PADDED, 32), 74 * 4 * 32 * 256);
         assert_eq!(REPACK_PEAK_BYTES, 1_415_577_600);
     }
 
@@ -626,15 +645,17 @@ mod tests {
         assert_eq!(max_m_blocks_for(160), 648);
         assert_eq!(max_tokens_padded_for(256), 6_144);
         assert_eq!(max_m_blocks_for(256), 768);
-        let default_bytes = MarlinBackend::device_bytes(74, 80);
+        assert_eq!(max_tokens_padded_for_block(512, 16), 5_120 + 512 * 15);
+        assert_eq!(max_tokens_padded_for_block(1024, 32), 10_240 + 512 * 31);
+        let default_bytes = MarlinBackend::device_bytes(74, 80, 8);
         let expected_default = 74 * 4 * 4 + 1_212_416 * 4 + 4 + 800 * 1280 * 2;
         assert_eq!(default_bytes, expected_default);
         assert_eq!(
-            MarlinBackend::device_bytes(74, 160) - default_bytes,
+            MarlinBackend::device_bytes(74, 160, 8) - default_bytes,
             (1_600 - 800) * 1280 * 2
         );
         assert_eq!(
-            MarlinBackend::device_bytes(74, 256) - default_bytes,
+            MarlinBackend::device_bytes(74, 256, 8) - default_bytes,
             (2_560 - 800) * 1280 * 2
         );
     }

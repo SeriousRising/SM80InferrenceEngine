@@ -22,9 +22,9 @@ pub(crate) const KERNEL_NAMES: [&str; 5] = [
     "split_hc_down_bf16",
 ];
 pub(crate) const ALIGN_CHUNK256_KERNEL: &str = "marlin_moe_align8_chunk256";
-const ALIGN_FAST_8_KERNEL: &str = "marlin_moe_align8_fast_e512_k10";
-const ALIGN_FAST_16_KERNEL: &str = "marlin_moe_align16_fast_e512_k10";
-const ALIGN_FAST_32_KERNEL: &str = "marlin_moe_align32_fast_e512_k10";
+pub(super) const ALIGN_FAST_8_KERNEL: &str = "marlin_moe_align8_fast_e512_k10";
+pub(super) const ALIGN_FAST_16_KERNEL: &str = "marlin_moe_align16_fast_e512_k10";
+pub(super) const ALIGN_FAST_32_KERNEL: &str = "marlin_moe_align32_fast_e512_k10";
 const ALIGN_ARGS: &[(&str, &str)] = &[
     ("topk_ids", "*i32"),
     ("sorted_token_ids", "*i32"),

@@ -29,10 +29,11 @@ use crate::executor::mtp::{
 };
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorError, ExecutorOptions,
-    GdnKernels, GemmBackend, GemmFamily, HcKernels, Layer0Executor, MAX_LARGE_STEP_TOKENS,
-    MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits,
-    Request, SmallGemm, W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors_cached,
-    open_host_tensors_from_manifest_cached, pp_layer_ranges,
+    GdnKernels, GemmBackend, GemmFamily, HcKernels, Int8ProjectionFamily, Layer0Executor,
+    MAX_LARGE_STEP_TOKENS, MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend,
+    QsaDecodeCudaSplits, QwenMoeBlockSize, Request, SkinnyBf16Mode, SmallGemm, W8A16_LM_HEAD_BYTES,
+    W8a16Backend, open_host_tensors_cached, open_host_tensors_from_manifest_cached,
+    pp_layer_ranges,
 };
 use crate::host_tensors::{MappedFile, VerifiedHostCache};
 use crate::ple::PrefetchRequest;
@@ -396,7 +397,16 @@ pub const ENGINE_USAGE: &str = "\
  --fast-pipeline-stage        fused PLE gather+dequant, zero-waste H2D staging, overlapped rank-0 host staging, parallel rank-0 commit, and persistent device-1 worker (opt-in; bit-exact)\n\
  --fast-ple-stage             Unit P26v2 opt-in parallel PLE+embedding host staging pool, 2-thread async speculative prefetch, parallel prefill madvise, and x86_64 L1 software prefetching (opt-in; bit-exact; default off)\n\
  --moe-zero-copy-overlap      zero-copy strided splits, 1-warp CUDA router, and secondary-stream shared-expert overlap (opt-in)\n\
- --router-cuda-kernels DIR    build_kernels.py --set router_cuda output (defaults to sibling router_cuda when present)";
+ --router-cuda-kernels DIR    build_kernels.py --set router_cuda output (defaults to sibling router_cuda when present)\n\
+ --qwen-moe-block-size 8|16|32|auto  opt-in Marlin NVFP4 MoE tile block size for Qwen prefill (requires --marlin-moe-fast; default 8)\n\
+ --qwen-moe-m32-n256          prefer N256 for Qwen M32 Marlin NVFP4 MoE tiles (requires --qwen-moe-block-size 32|auto; default off)\n\
+ --qwen-fast-moe-align        use 1024-thread E=512 K=10 fast MoE align kernels from router_cuda (opt-in; default off)\n\
+ --qwen-prefill-last-logits   compute Qwen prefill lm_head/argmax only on final chunk's last row per request (opt-in; default off)\n\
+ --qwen-slim-scratch          share QSA step scratch across layers and skip capture/isolated scratch for large Qwen chunks (opt-in; auto >256)\n\
+ --qwen-skinny-bf16 off|scalar|tc-reg|auto  opt-in skinny-M SM80 BF16 GEMM kernels for Qwen decode (requires --gemm cublas; default off)\n\
+ --qwen-skinny-bf16-kernels DIR  inkling_ops_cuda directory containing bf16_gemm_skinny/tc_reg cubins\n\
+ --int8-projections LIST      opt-in load-time W8A16 dense Marlin quantization for Qwen families (gdn_out,shared,qsa,hc,all; requires --w8a16-backend marlin)\n\
+ --int8-projections-replace   drop quantized BF16 originals and serve all M via wide Marlin dense tiles (requires --int8-projections and --marlin-dense-tiles wide)";
 
 #[derive(Clone, Debug, Default)]
 struct LoopCdCli {
@@ -458,6 +468,11 @@ impl EngineConfig {
             "--marlin-moe-fast" => self.options.marlin_moe_fast = true,
             "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
             "--cublaslt-autotune-startup" => self.options.cublaslt_autotune_startup = true,
+            "--qwen-moe-m32-n256" => self.options.qwen_moe_m32_n256 = true,
+            "--qwen-fast-moe-align" => self.options.qwen_fast_moe_align = true,
+            "--qwen-prefill-last-logits" => self.options.qwen_prefill_last_logits = true,
+            "--qwen-slim-scratch" => self.options.qwen_slim_scratch = true,
+            "--int8-projections-replace" => self.options.int8_projections_replace = true,
             "--adaptive-mtp" => self.adaptive_mtp = true,
             "--inkling-full-graphs" => self.inkling_full_graphs = true,
             "--inkling-serve-graphs" => self.inkling_serve_graphs = true,
@@ -601,6 +616,10 @@ impl EngineConfig {
             | "--marlin-dense-kernels"
             | "--topk-cuda-kernels"
             | "--marlin-dense-tiles"
+            | "--qwen-moe-block-size"
+            | "--qwen-skinny-bf16"
+            | "--qwen-skinny-bf16-kernels"
+            | "--int8-projections"
             | "--checkpoint-dir"
             | "--ple-dir"
             | "--qsa-kernels"
@@ -789,6 +808,16 @@ impl EngineConfig {
             "--topk-cuda-kernels" => self.options.topk_cuda_kernels = Some(PathBuf::from(value)),
             "--marlin-dense-tiles" => {
                 self.options.marlin_dense_tiles = MarlinDenseTiles::parse(&value)?
+            }
+            "--qwen-moe-block-size" => {
+                self.options.qwen_moe_block_size = QwenMoeBlockSize::parse(&value)?
+            }
+            "--qwen-skinny-bf16" => self.options.qwen_skinny_bf16 = SkinnyBf16Mode::parse(&value)?,
+            "--qwen-skinny-bf16-kernels" => {
+                self.options.qwen_skinny_bf16_kernels = Some(PathBuf::from(value))
+            }
+            "--int8-projections" => {
+                self.options.int8_projections = Int8ProjectionFamily::parse_list(&value)?
             }
             "--checkpoint-dir" | "--ple-dir" => self.options.host_dir = Some(PathBuf::from(value)),
             "--qsa-kernels" => self.options.qsa_kernels = Some(PathBuf::from(value)),
@@ -1204,12 +1233,61 @@ impl EngineConfig {
         if self.prefill_chunk > MAX_STEP_TOKENS {
             self.options.max_step_tokens = Some(self.prefill_chunk.max(MAX_STEP_TOKENS));
         }
-        if !self.options.moe_zero_copy_overlap
-            && !(self.prefill_chunk > MAX_STEP_TOKENS && self.options.moe_backend.uses_marlin())
-            && self.options.router_cuda_kernels.is_some()
+        if !inkling2 && self.prefill_chunk > 256 {
+            // Auto-enable slim generation scratch above chunk=256 so Qwen 512/1024 chunks
+            // fit comfortably below All-21's chunk=256 VRAM footprint.
+            self.options.qwen_slim_scratch = true;
+        }
+        if self.options.qwen_moe_block_size != QwenMoeBlockSize::M8
+            && (!self.options.moe_backend.uses_marlin() || !self.options.marlin_moe_fast)
         {
             return Err(
-                "--router-cuda-kernels requires --moe-zero-copy-overlap or --prefill-chunk > 80 with Marlin MoE"
+                "--qwen-moe-block-size requires --moe-backend marlin|marlin-hybrid and --marlin-moe-fast"
+                    .to_owned(),
+            );
+        }
+        if self.options.qwen_moe_m32_n256 && self.options.qwen_moe_block_size.max_block_size() < 32
+        {
+            return Err("--qwen-moe-m32-n256 requires --qwen-moe-block-size 32 or auto".to_owned());
+        }
+        if self.options.qwen_fast_moe_align && !self.options.moe_backend.uses_marlin() {
+            return Err(
+                "--qwen-fast-moe-align requires --moe-backend marlin|marlin-hybrid".to_owned(),
+            );
+        }
+        if self.options.qwen_skinny_bf16.is_enabled()
+            && !matches!(self.options.gemm, GemmBackend::Cublas { .. })
+        {
+            return Err("--qwen-skinny-bf16 requires --gemm cublas".to_owned());
+        }
+        if !self.options.qwen_skinny_bf16.is_enabled()
+            && self.options.qwen_skinny_bf16_kernels.is_some()
+        {
+            return Err("--qwen-skinny-bf16-kernels requires --qwen-skinny-bf16".to_owned());
+        }
+        if !self.options.int8_projections.is_empty()
+            && !matches!(self.options.w8a16_backend, W8a16Backend::Marlin)
+        {
+            return Err("--int8-projections requires --w8a16-backend marlin".to_owned());
+        }
+        if self.options.int8_projections_replace {
+            if self.options.int8_projections.is_empty() {
+                return Err("--int8-projections-replace requires --int8-projections".to_owned());
+            }
+            if !matches!(self.options.marlin_dense_tiles, MarlinDenseTiles::Wide) {
+                return Err(
+                    "--int8-projections-replace requires --marlin-dense-tiles wide".to_owned(),
+                );
+            }
+        }
+        let allow_router_cuda = self.options.moe_zero_copy_overlap
+            || ((self.prefill_chunk > MAX_STEP_TOKENS
+                || self.options.qwen_moe_block_size.max_block_size() > 8
+                || self.options.qwen_fast_moe_align)
+                && self.options.moe_backend.uses_marlin());
+        if !allow_router_cuda && self.options.router_cuda_kernels.is_some() {
+            return Err(
+                "--router-cuda-kernels requires --moe-zero-copy-overlap or large/fast Marlin MoE alignment"
                     .to_owned(),
             );
         }
@@ -3737,6 +3815,8 @@ impl BatchBackend for BatchedMtpBackend {
         want_drafts: bool,
     ) -> Result<(i32, Vec<i32>), ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        self.generator
+            .set_skip_prefill_lm_head(next_first.is_some());
         let chunk = self
             .generator
             .prefill_chunk_mtp(slot.target, token_ids)
@@ -7750,9 +7830,105 @@ mod tests {
                 .unwrap(),
             "--prefill-chunk must be in 1..=1024"
         );
+        let qwen_1024 = parse(&["--prefill-chunk", "1024"]).unwrap();
+        assert_eq!(qwen_1024.prefill_chunk, 1024);
+        assert_eq!(qwen_1024.options.max_step_tokens, Some(1024));
+        assert!(qwen_1024.options.qwen_slim_scratch);
+    }
+
+    #[test]
+    fn qwen_hillclimb_flags_are_opt_in_and_cross_checked() {
+        let parse = |flags: &[&str]| {
+            let mut config = EngineConfig::default();
+            let mut args = flags.iter().map(|flag| (*flag).to_owned());
+            while let Some(flag) = args.next() {
+                assert!(config.apply(&flag, &mut args)?, "{flag}");
+            }
+            config.finish().map(|()| config)
+        };
+        let default = parse(&[]).unwrap();
+        assert_eq!(default.options.qwen_moe_block_size, QwenMoeBlockSize::M8);
+        assert!(!default.options.qwen_moe_m32_n256);
+        assert!(!default.options.qwen_fast_moe_align);
+        assert!(!default.options.qwen_prefill_last_logits);
+        assert!(!default.options.qwen_slim_scratch);
+        assert_eq!(default.options.qwen_skinny_bf16, SkinnyBf16Mode::Off);
+        assert!(default.options.qwen_skinny_bf16_kernels.is_none());
+        assert!(default.options.int8_projections.is_empty());
+        assert!(!default.options.int8_projections_replace);
+        for flag in [
+            "--qwen-moe-block-size",
+            "--qwen-moe-m32-n256",
+            "--qwen-fast-moe-align",
+            "--qwen-prefill-last-logits",
+            "--qwen-slim-scratch",
+            "--qwen-skinny-bf16",
+            "--qwen-skinny-bf16-kernels",
+            "--int8-projections",
+            "--int8-projections-replace",
+        ] {
+            assert!(
+                ENGINE_USAGE.contains(flag),
+                "missing {flag} in ENGINE_USAGE"
+            );
+        }
+        // Valid combined Qwen hill-climb configuration.
+        let full = parse(&[
+            "--gemm",
+            "cublas",
+            "--moe-backend",
+            "marlin",
+            "--marlin-moe-fast",
+            "--w8a16-backend",
+            "marlin",
+            "--marlin-dense-tiles",
+            "wide",
+            "--prefill-chunk",
+            "512",
+            "--qwen-moe-block-size",
+            "auto",
+            "--qwen-moe-m32-n256",
+            "--qwen-fast-moe-align",
+            "--qwen-prefill-last-logits",
+            "--qwen-slim-scratch",
+            "--qwen-skinny-bf16",
+            "auto",
+            "--qwen-skinny-bf16-kernels",
+            "/tmp/inkling_ops_cuda",
+            "--int8-projections",
+            "gdn_out,shared",
+            "--int8-projections-replace",
+        ])
+        .unwrap();
+        assert_eq!(full.prefill_chunk, 512);
+        assert_eq!(full.options.qwen_moe_block_size, QwenMoeBlockSize::Auto);
+        assert!(full.options.qwen_moe_m32_n256);
+        assert!(full.options.qwen_fast_moe_align);
+        assert!(full.options.qwen_prefill_last_logits);
+        assert!(full.options.qwen_slim_scratch);
+        assert_eq!(full.options.qwen_skinny_bf16, SkinnyBf16Mode::Auto);
         assert_eq!(
-            parse(&["--prefill-chunk", "1024"]).err().unwrap(),
-            "--prefill-chunk must be in 1..=256"
+            full.options.int8_projections,
+            vec![Int8ProjectionFamily::GdnOut, Int8ProjectionFamily::Shared]
+        );
+        assert!(full.options.int8_projections_replace);
+
+        // Prerequisite checks.
+        assert!(parse(&["--qwen-moe-block-size", "32"]).is_err());
+        assert!(parse(&["--qwen-moe-m32-n256"]).is_err());
+        assert!(parse(&["--qwen-fast-moe-align"]).is_err());
+        assert!(parse(&["--qwen-skinny-bf16", "auto"]).is_err());
+        assert!(parse(&["--qwen-skinny-bf16-kernels", "/tmp/x"]).is_err());
+        assert!(parse(&["--int8-projections", "all"]).is_err());
+        assert!(
+            parse(&[
+                "--w8a16-backend",
+                "marlin",
+                "--int8-projections",
+                "gdn_out",
+                "--int8-projections-replace",
+            ])
+            .is_err()
         );
     }
 
@@ -7762,7 +7938,7 @@ mod tests {
             let mut config = EngineConfig::default();
             let mut args = flags.iter().map(|flag| (*flag).to_owned());
             while let Some(flag) = args.next() {
-                assert!(config.apply(&flag, &mut args).unwrap(), "{flag}");
+                assert!(config.apply(&flag, &mut args)?, "{flag}");
             }
             config.finish().map(|()| config)
         };
@@ -7771,19 +7947,19 @@ mod tests {
         assert!(!default.inkling_mxfp8_s3);
         assert!(!default.inkling_serve_graphs);
         assert!(!default.dspark_fused_head);
-        for m in ["257", "512"] {
-            assert_eq!(
-                parse(&["--prefill-chunk", m]).err().unwrap(),
-                "--prefill-chunk must be in 1..=256"
-            );
+        assert!(!default.options.qwen_slim_scratch);
+        for m in ["257", "512", "1024"] {
+            let parsed = parse(&["--prefill-chunk", m]).unwrap();
+            assert_eq!(parsed.options.max_step_tokens, Some(m.parse().unwrap()));
+            assert!(parsed.options.qwen_slim_scratch);
         }
         assert_eq!(
-            parse(&["--prefill-chunk", "256"])
-                .unwrap()
-                .options
-                .max_step_tokens,
-            Some(256)
+            parse(&["--prefill-chunk", "1025"]).err().unwrap(),
+            "--prefill-chunk must be in 1..=1024"
         );
+        let qwen_256 = parse(&["--prefill-chunk", "256"]).unwrap();
+        assert_eq!(qwen_256.options.max_step_tokens, Some(256));
+        assert!(!qwen_256.options.qwen_slim_scratch);
         let wave6 = parse(&[
             "--package",
             "inkling.qep",

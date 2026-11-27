@@ -16,10 +16,10 @@ use sm80_runtime::executor::perf::{
 };
 use sm80_runtime::executor::replay::{ReplayEnvelope, ReplayOptions, run_capture_replay};
 use sm80_runtime::executor::{
-    ExecutorOptions, GdnKernels, GemmBackend, GemmFamily, HcKernels, Layer0Executor,
-    MAX_LARGE_STEP_TOKENS, MAX_STEP_TOKENS, MOE_TUNE_M, MarlinDenseTiles, MoeAlign, MoeBackend,
-    MoeTuningRouting, QsaDecodeCudaSplits, SmallGemm, StepTiming, W8A16_TUNE_M, W8a16Backend,
-    compare::verdict, open_host_tensors, pp_layer_ranges,
+    ExecutorOptions, GdnKernels, GemmBackend, GemmFamily, HcKernels, Int8ProjectionFamily,
+    Layer0Executor, MAX_LARGE_STEP_TOKENS, MAX_STEP_TOKENS, MOE_TUNE_M, MarlinDenseTiles, MoeAlign,
+    MoeBackend, MoeTuningRouting, QsaDecodeCudaSplits, QwenMoeBlockSize, SkinnyBf16Mode, SmallGemm,
+    StepTiming, W8A16_TUNE_M, W8a16Backend, compare::verdict, open_host_tensors, pp_layer_ranges,
 };
 
 enum Mode {
@@ -172,6 +172,26 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.cublaslt_autotune_startup = true;
             continue;
         }
+        if argument == "--qwen-moe-m32-n256" {
+            options.qwen_moe_m32_n256 = true;
+            continue;
+        }
+        if argument == "--qwen-fast-moe-align" {
+            options.qwen_fast_moe_align = true;
+            continue;
+        }
+        if argument == "--qwen-prefill-last-logits" {
+            options.qwen_prefill_last_logits = true;
+            continue;
+        }
+        if argument == "--qwen-slim-scratch" {
+            options.qwen_slim_scratch = true;
+            continue;
+        }
+        if argument == "--int8-projections-replace" {
+            options.int8_projections_replace = true;
+            continue;
+        }
         let value = args
             .next()
             .ok_or_else(|| format!("missing value for {argument}"))?;
@@ -228,6 +248,16 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             "--marlin-dense-kernels" => options.marlin_dense_kernels = Some(PathBuf::from(value)),
             "--topk-cuda-kernels" => options.topk_cuda_kernels = Some(PathBuf::from(value)),
             "--marlin-dense-tiles" => options.marlin_dense_tiles = MarlinDenseTiles::parse(&value)?,
+            "--qwen-moe-block-size" => {
+                options.qwen_moe_block_size = QwenMoeBlockSize::parse(&value)?
+            }
+            "--qwen-skinny-bf16" => options.qwen_skinny_bf16 = SkinnyBf16Mode::parse(&value)?,
+            "--qwen-skinny-bf16-kernels" => {
+                options.qwen_skinny_bf16_kernels = Some(PathBuf::from(value))
+            }
+            "--int8-projections" => {
+                options.int8_projections = Int8ProjectionFamily::parse_list(&value)?
+            }
             "--dump-worst" => options.dump_worst = Some(PathBuf::from(value)),
             "--dump-worst-top" => {
                 options.dump_worst_top = value

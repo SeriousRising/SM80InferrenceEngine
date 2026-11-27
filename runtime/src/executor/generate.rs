@@ -2310,6 +2310,10 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         }
     }
 
+    pub fn set_skip_prefill_lm_head(&self, skip: bool) {
+        self.rank1.set_skip_prefill_lm_head(skip);
+    }
+
     /// Runs one prefill chunk of `request` on both ranks and commits
     /// every token; returns the greedy token after the chunk's last
     /// token. Chunks above `MAX_TOKENS` rows take the executor's
