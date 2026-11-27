@@ -16,11 +16,11 @@ use sm80_runtime::executor::perf::{
 };
 use sm80_runtime::executor::replay::{ReplayEnvelope, ReplayOptions, run_capture_replay};
 use sm80_runtime::executor::{
-    ExecutorOptions, GdnKernels, GemmBackend, GemmFamily, HcKernels, Int8ProjectionFamily,
-    Layer0Executor, MAX_LARGE_STEP_TOKENS, MAX_STEP_TOKENS, MOE_TUNE_M, MarlinDenseTiles, MoeAlign,
-    MoeBackend, MoeTuningRouting, QsaDecodeCudaSplits, QwenHcCudaMode, QwenMoeBlockSize,
-    SkinnyBf16Mode, SmallGemm, StepTiming, W8A16_TUNE_M, W8a16Backend, compare::verdict,
-    open_host_tensors, pp_layer_ranges,
+    ExecutorOptions, GdnKernels, GemmBackend, GemmFamily, HC_CUDA_MAX_M, HcKernels,
+    Int8ProjectionFamily, Layer0Executor, MAX_LARGE_STEP_TOKENS, MAX_STEP_TOKENS, MOE_TUNE_M,
+    MarlinDenseTiles, MoeAlign, MoeBackend, MoeTuningRouting, QsaDecodeCudaSplits, QwenHcCudaMode,
+    QwenMoeBlockSize, SkinnyBf16Mode, SmallGemm, StepTiming, W8A16_TUNE_M, W8a16Backend,
+    compare::verdict, open_host_tensors, pp_layer_ranges,
 };
 
 enum Mode {
@@ -93,11 +93,12 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     let mut perf_requests = 1usize;
     let mut perf_warmup = 3usize;
     let mut pp_split = None;
+    let mut qwen_hc_cuda_max_m_set = false;
     let mut options = ExecutorOptions::default();
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!(
-                "usage:\n  layer0-run --package FILE.qep --kernels DIR --perf-step [--perf-inputs zero|random] [--perf-tokens 1..2048] [--max-step-tokens 80..2048] [--perf-requests 1..16] [--perf-warmup N] [--bench N] [--timing-json FILE] [--device N] [RANGE] [GEMM]\n    synthetic generation steps with per-family GPU breakdown (docs/perf-step.md); eager forces --kernel-timing, --cuda-graph times whole-step replay without per-kernel events;\n    --perf-tokens above 5 runs a single-request generation prefill chunk (the --prefill-chunk step), not a decode step; --cuda-graph accepts only 1..=5 because prefill is always eager;\n    --max-step-tokens N (80..=2048, default 80) opt-in scales prefill/flat-row scratch for chunks > 80 with zero extra VRAM at default;\n    --perf-requests N steps N requests of --perf-tokens (<= 5) rows each together (a batched decode/verify step)\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--compare-eager] [--compare-hc-legacy] [--dump-worst DIR] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --replay ENVELOPE.json|none [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--dump-worst DIR] [RANGE] [GEMM]\n    replays the whole capture from position 0 (chained and isolated, every layer) against tools/compare_range.py's envelope\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  layer0-run --package FILE.qep --kernels DIR --tune-moe OUT.json --capture DIR [--step decode_000003] [--device N] [--bench REPS] [RANGE]\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\n  --cuda-graph captures each fixed-shape step bucket into a CUDA graph on first use and replays it with one cuGraphLaunch in perf-step, E1, capture-step and replay modes (default off; cannot combine with --kernel-timing).\n  --fast-draft-sampling enables split-V CUDA top-64, pipelined async D2H, and graphed uneven MTP drafter steps (--topk-cuda-kernels DIR defaults to DIR/../topk_cuda; default off).\n  --final-head runs the final HC mixer + lm_head + device argmax after the last layer (rank-1 packages with head tensors; docs/rank1.md).\n  --compare-eager (capture-step mode only) runs the step on eager and graph executors in lockstep and requires bit-identical outputs incl. at least two replayed steps.\n  --compare-hc-legacy (capture-step mode only) runs legacy and fused-exact AOT executors on identical inputs and requires bit-identical outputs.\n  --dump-worst DIR (capture-step and replay modes) writes DIR/worst.json: the largest-error elements per output (--dump-worst-top N, default 16) plus per-token router evidence for expert-set mismatches and over-limit MoE outputs; summarize with tools/explain_replay_dump.py.\nRANGE: [--layers 0..4|0..=3|0-3|N | --pp-split S] [--checkpoint-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --pp-split S selects layers 0..S-1, or S..47 with --final-head (2..=47; cannot combine with --layers);\n  --checkpoint-dir holds the checkpoint's PLE shards and by-reference weights; --ple-dir is an alias;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --qsa-decode-fast enables direct-page packed-5 QSA decode scoring, direct-page split-K attention, and 4096-block score bucketing (opt-in; requires a `--decode-fast` QSA pack);\n  --qsa-prefill-fast enables raw SM80 CUDA Tensor-Core QSA prefill attention with wave-balanced split-K (opt-in; --qsa-prefill-cuda-kernels defaults to DIR/../qsa_prefill_cuda);\n  --qsa-decode-cuda enables raw SM80 CUDA Tensor-Core QSA decode attention at max_position >= 4096 reusing the qsa_prefill_cuda cubin with static graph-safe split-K (opt-in; --qsa-decode-cuda-splits auto|1|2|4|8|16, default auto; --qsa-prefill-cuda-kernels defaults to DIR/../qsa_prefill_cuda);\n  --qsa-scores-cuda enables raw SM80 CUDA BF16 Tensor-Core tiled QSA prefill index scoring with zero extra VRAM (opt-in; --qsa-scores-cuda-kernels defaults to DIR/../qsa_scores_cuda);\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nHC: [--hc-kernels legacy|fused-elementwise|fused-exact] [--qwen-hc-cuda off|bf16|w8a16] [--qwen-hc-cuda-kernels DIR] selects the HC elementwise sequence (default legacy; projections unchanged; fused-exact fuses exact combine+RMS and covers prefill chunks to M=80; fused-elementwise stays at M<=5; --qwen-hc-cuda replaces fused-exact HC with SM80 CUDA kernels for M<=16, defaulting to DIR/../hc_cuda).\nGDN: [--gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill|cuda-warp|cuda-hybrid] [--gdn-cuda-kernels DIR] selects exact fusion (fused-batch uses smaller recurrent value tiles) for decode, chunked WY recurrence for prefill chunks above 5, raw-CUDA warp-private-row recurrence for both, or cuda-hybrid (WY chunked prefill + CUDA warp decode) (default legacy; --gdn-cuda-kernels defaults to DIR/../gdn_cuda).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--cublaslt-autotune-startup] [--cublaslt-tuning TABLE.json] [--save-cublaslt-tuning TABLE.json] [--gemm-triton-ops LIST] [--small-gemm cublas|fused|triton] [--w8a16-tuning TABLE.json] [--moe-tuning TABLE.json] [--moe-backend triton|marlin|marlin-hybrid] [--moe-align legacy|warp] [--marlin-kernels DIR] [--marlin-moe-fast] [--marlin-moe-fast-kernels DIR] [--marlin-moe-fast-config NAME] [--w8a16-backend triton|marlin] [--marlin-dense-kernels DIR] [--marlin-dense-tiles narrow|wide] [--shared-int8] [--fast-pipeline-stage] [--fast-ple-stage] [--moe-zero-copy-overlap] [--router-cuda-kernels DIR]\n  --moe-backend selects routed experts (default triton; marlin-hybrid keeps both layouts: Marlin for M>=2, Triton for M==1); --marlin-kernels defaults to DIR/../marlin_moe.\n  --marlin-moe-fast enables the Unit P11 SM80 Marlin NVFP4 MoE fast kernel set (contiguous expert-grouped part1, par_id skip, 3-stage/N=256 tiles; zero extra VRAM; default off); --marlin-moe-fast-kernels defaults to DIR/../marlin_moe_fast; --marlin-moe-fast-config selects auto or an explicit fast kernel symbol.\n  --w8a16-backend marlin runs the int8 qkvz projection (and W8A16 draft head) on dense Marlin in <=16-row calls (larger M splits; default triton); --marlin-dense-kernels defaults to DIR/../marlin_dense.\n  --marlin-dense-tiles wide serves Marlin calls above 16 rows on 32/48/64-row tiles (upstream marlin_mm split: M=40 one call, M=80 64+16; default narrow, docs/prefill-throughput.md §3).\n  --shared-int8 runs the shared expert through load-time int8 W8A16 GEMV copies at M<=5 (opt-in; changes numerics; docs/kernels-moe.md).\n  --fast-pipeline-stage enables fused PLE gather+dequant, zero-waste staging/H2D elision, overlapped host staging, parallel rank-0 commit, and persistent device-1 worker (opt-in; bit-exact).\n  --fast-ple-stage enables the Unit P26 parallel PLE+embedding host staging pool, x86_64 L1 software prefetching, and skips per-row madvise(MADV_WILLNEED) syscalls (opt-in; bit-exact; default off).\n  --moe-zero-copy-overlap eliminates strided D2D split copies, uses the 1-warp CUDA router when router_cuda is loaded, and overlaps the shared expert on a secondary CUDA stream (opt-in); --router-cuda-kernels defaults to DIR/../router_cuda when present.\n\
+                "usage:\n  layer0-run --package FILE.qep --kernels DIR --perf-step [--perf-inputs zero|random] [--perf-tokens 1..2048] [--max-step-tokens 80..2048] [--perf-requests 1..16] [--perf-warmup N] [--bench N] [--timing-json FILE] [--device N] [RANGE] [GEMM]\n    synthetic generation steps with per-family GPU breakdown (docs/perf-step.md); eager forces --kernel-timing, --cuda-graph times whole-step replay without per-kernel events;\n    --perf-tokens above 5 runs a single-request generation prefill chunk (the --prefill-chunk step), not a decode step; --cuda-graph accepts only 1..=5 because prefill is always eager;\n    --max-step-tokens N (80..=2048, default 80) opt-in scales prefill/flat-row scratch for chunks > 80 with zero extra VRAM at default;\n    --perf-requests N steps N requests of --perf-tokens (<= 5) rows each together (a batched decode/verify step)\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--compare-eager] [--compare-hc-legacy] [--dump-worst DIR] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --replay ENVELOPE.json|none [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--dump-worst DIR] [RANGE] [GEMM]\n    replays the whole capture from position 0 (chained and isolated, every layer) against tools/compare_range.py's envelope\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  layer0-run --package FILE.qep --kernels DIR --tune-moe OUT.json --capture DIR [--step decode_000003] [--device N] [--bench REPS] [RANGE]\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\n  --cuda-graph captures each fixed-shape step bucket into a CUDA graph on first use and replays it with one cuGraphLaunch in perf-step, E1, capture-step and replay modes (default off; cannot combine with --kernel-timing).\n  --fast-draft-sampling enables split-V CUDA top-64, pipelined async D2H, and graphed uneven MTP drafter steps (--topk-cuda-kernels DIR defaults to DIR/../topk_cuda; default off).\n  --final-head runs the final HC mixer + lm_head + device argmax after the last layer (rank-1 packages with head tensors; docs/rank1.md).\n  --compare-eager (capture-step mode only) runs the step on eager and graph executors in lockstep and requires bit-identical outputs incl. at least two replayed steps.\n  --compare-hc-legacy (capture-step mode only) runs legacy and fused-exact AOT executors on identical inputs and requires bit-identical outputs.\n  --dump-worst DIR (capture-step and replay modes) writes DIR/worst.json: the largest-error elements per output (--dump-worst-top N, default 16) plus per-token router evidence for expert-set mismatches and over-limit MoE outputs; summarize with tools/explain_replay_dump.py.\nRANGE: [--layers 0..4|0..=3|0-3|N | --pp-split S] [--checkpoint-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --pp-split S selects layers 0..S-1, or S..47 with --final-head (2..=47; cannot combine with --layers);\n  --checkpoint-dir holds the checkpoint's PLE shards and by-reference weights; --ple-dir is an alias;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --qsa-decode-fast enables direct-page packed-5 QSA decode scoring, direct-page split-K attention, and 4096-block score bucketing (opt-in; requires a `--decode-fast` QSA pack);\n  --qsa-prefill-fast enables raw SM80 CUDA Tensor-Core QSA prefill attention with wave-balanced split-K (opt-in; --qsa-prefill-cuda-kernels defaults to DIR/../qsa_prefill_cuda);\n  --qsa-decode-cuda enables raw SM80 CUDA Tensor-Core QSA decode attention at max_position >= 4096 reusing the qsa_prefill_cuda cubin with static graph-safe split-K (opt-in; --qsa-decode-cuda-splits auto|1|2|4|8|16, default auto; --qsa-prefill-cuda-kernels defaults to DIR/../qsa_prefill_cuda);\n  --qsa-scores-cuda enables raw SM80 CUDA BF16 Tensor-Core tiled QSA prefill index scoring with zero extra VRAM (opt-in; --qsa-scores-cuda-kernels defaults to DIR/../qsa_scores_cuda);\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nHC: [--hc-kernels legacy|fused-elementwise|fused-exact] [--qwen-hc-cuda off|bf16|w8a16] [--qwen-hc-cuda-kernels DIR] [--qwen-hc-cuda-max-m 1..=16] selects the HC elementwise sequence (default legacy; projections unchanged; fused-exact fuses exact combine+RMS and covers prefill chunks to M=80; fused-elementwise stays at M<=5; --qwen-hc-cuda replaces fused-exact HC with SM80 CUDA kernels for M<=max_m (default 8) and hc_combine_norm_cuda for all M, defaulting to DIR/../hc_cuda).\nGDN: [--gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill|cuda-warp|cuda-hybrid|cuda-chunk] [--gdn-cuda-kernels DIR] [--gdn-chunk-cuda-kernels DIR] selects exact fusion (fused-batch uses smaller recurrent value tiles) for decode, chunked WY recurrence for prefill chunks above 5, raw-CUDA warp-private-row recurrence for both, cuda-hybrid (Triton WY prefill + CUDA warp decode), or cuda-chunk (SM80 CUDA TF32 Chunk-64 WY prefill >=64 + CUDA warp tail/decode) (default legacy; --gdn-cuda-kernels defaults to DIR/../gdn_cuda, --gdn-chunk-cuda-kernels defaults to DIR/../gdn_chunk_cuda).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--cublaslt-autotune-startup] [--cublaslt-tuning TABLE.json] [--save-cublaslt-tuning TABLE.json] [--gemm-triton-ops LIST] [--small-gemm cublas|fused|triton] [--w8a16-tuning TABLE.json] [--moe-tuning TABLE.json] [--moe-backend triton|marlin|marlin-hybrid] [--moe-align legacy|warp] [--marlin-kernels DIR] [--marlin-moe-fast] [--marlin-moe-fast-kernels DIR] [--marlin-moe-fast-config NAME] [--w8a16-backend triton|marlin] [--marlin-dense-kernels DIR] [--marlin-dense-tiles narrow|wide] [--shared-int8] [--fast-pipeline-stage] [--fast-ple-stage] [--moe-zero-copy-overlap] [--router-cuda-kernels DIR]\n  --moe-backend selects routed experts (default triton; marlin-hybrid keeps both layouts: Marlin for M>=2, Triton for M==1); --marlin-kernels defaults to DIR/../marlin_moe.\n  --marlin-moe-fast enables the Unit P11 SM80 Marlin NVFP4 MoE fast kernel set (contiguous expert-grouped part1, par_id skip, 3-stage/N=256 tiles; zero extra VRAM; default off); --marlin-moe-fast-kernels defaults to DIR/../marlin_moe_fast; --marlin-moe-fast-config selects auto or an explicit fast kernel symbol.\n  --w8a16-backend marlin runs the int8 qkvz projection (and W8A16 draft head) on dense Marlin in <=16-row calls (larger M splits; default triton); --marlin-dense-kernels defaults to DIR/../marlin_dense.\n  --marlin-dense-tiles wide serves Marlin calls above 16 rows on 32/48/64-row tiles (upstream marlin_mm split: M=40 one call, M=80 64+16; default narrow, docs/prefill-throughput.md §3).\n  --shared-int8 runs the shared expert through load-time int8 W8A16 GEMV copies at M<=5 (opt-in; changes numerics; docs/kernels-moe.md).\n  --fast-pipeline-stage enables fused PLE gather+dequant, zero-waste staging/H2D elision, overlapped host staging, parallel rank-0 commit, and persistent device-1 worker (opt-in; bit-exact).\n  --fast-ple-stage enables the Unit P26 parallel PLE+embedding host staging pool, x86_64 L1 software prefetching, and skips per-row madvise(MADV_WILLNEED) syscalls (opt-in; bit-exact; default off).\n  --moe-zero-copy-overlap eliminates strided D2D split copies, uses the 1-warp CUDA router when router_cuda is loaded, and overlaps the shared expert on a secondary CUDA stream (opt-in); --router-cuda-kernels defaults to DIR/../router_cuda when present.\n\
   --qwen-fused-router-align fuses decode router_top10_cuda + marlin_moe_align8 into router_top10_align8_fused_e512_k10 at M<=16 (requires --moe-zero-copy-overlap and --moe-backend marlin; default off).\n  --gemm-triton-ops LIST routes those BF16 GEMM families to Triton under --gemm cublas (comma list of hc,router,shared,qsa,gdn,ple,final or all; default none).\n  --small-gemm cublas|fused|triton selects small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md).\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --cublaslt-autotune-startup runs Unit P23 startup-only cuBLASLt BF16 GEMM autotuning across fixed model shapes (zero mid-request tuning; requires --gemm cublas; default off).\n  --cublaslt-tuning TABLE.json loads and validates pre-tuned cuBLASLt BF16 GEMM algorithms at startup (requires --gemm cublas).\n  --save-cublaslt-tuning TABLE.json saves tuned cuBLASLt BF16 GEMM algorithms after startup autotuning (requires --cublaslt-autotune-startup).\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table.\n  --tune-moe times every NVFP4 variant at M in {MOE_TUNE_M:?} (REPS default 50) and writes the table."
             );
             return Ok(None);
@@ -224,6 +225,9 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             "--hc-kernels" => options.hc_kernels = HcKernels::parse(&value)?,
             "--gdn-kernels" => options.gdn_kernels = GdnKernels::parse(&value)?,
             "--gdn-cuda-kernels" => options.gdn_cuda_kernels = Some(PathBuf::from(value)),
+            "--gdn-chunk-cuda-kernels" => {
+                options.gdn_chunk_cuda_kernels = Some(PathBuf::from(value))
+            }
             "--gemm-triton-ops" => options.gemm_triton_families = GemmFamily::parse_list(&value)?,
             "--small-gemm" => options.small_gemm = SmallGemm::parse(&value)?,
             "--cublaslt" => cublaslt = Some(PathBuf::from(value)),
@@ -259,6 +263,16 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             }
             "--qwen-hc-cuda" => options.qwen_hc_cuda = QwenHcCudaMode::parse(&value)?,
             "--qwen-hc-cuda-kernels" => options.qwen_hc_cuda_kernels = Some(PathBuf::from(value)),
+            "--qwen-hc-cuda-max-m" => {
+                options.qwen_hc_cuda_max_m = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|m| (1..=HC_CUDA_MAX_M as usize).contains(m))
+                    .ok_or_else(|| {
+                        format!("--qwen-hc-cuda-max-m must be in 1..={HC_CUDA_MAX_M}")
+                    })?;
+                qwen_hc_cuda_max_m_set = true;
+            }
             "--qwen-skinny-bf16" => options.qwen_skinny_bf16 = SkinnyBf16Mode::parse(&value)?,
             "--qwen-skinny-bf16-kernels" => {
                 options.qwen_skinny_bf16_kernels = Some(PathBuf::from(value))
@@ -400,22 +414,15 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     if !options.qwen_hc_cuda.is_enabled() && options.qwen_hc_cuda_kernels.is_some() {
         return Err("--qwen-hc-cuda-kernels requires --qwen-hc-cuda bf16 or w8a16".to_owned());
     }
+    if !options.qwen_hc_cuda.is_enabled() && qwen_hc_cuda_max_m_set {
+        return Err("--qwen-hc-cuda-max-m requires --qwen-hc-cuda bf16 or w8a16".to_owned());
+    }
     if options.qwen_hc_cuda.is_enabled() {
         if options.hc_kernels != HcKernels::FusedExact {
             return Err("--qwen-hc-cuda requires --hc-kernels fused-exact".to_owned());
         }
-        if options.qwen_hc_cuda.uses_w8a16()
-            && options.int8_projections.contains(&Int8ProjectionFamily::Hc)
-        {
-            return Err("--qwen-hc-cuda w8a16 conflicts with --int8-projections hc".to_owned());
-        }
-        if options.int8_projections_replace
-            && options.int8_projections.contains(&Int8ProjectionFamily::Hc)
-        {
-            return Err(
-                "--qwen-hc-cuda conflicts with --int8-projections-replace on hc (BF16 HC weights must stay resident)"
-                    .to_owned(),
-            );
+        if options.int8_projections.contains(&Int8ProjectionFamily::Hc) {
+            return Err("--qwen-hc-cuda conflicts with --int8-projections hc".to_owned());
         }
     }
     if perf_step && perf_tokens > max_step {
@@ -442,8 +449,12 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     }
     if !options.gdn_kernels.uses_gdn_cuda() && options.gdn_cuda_kernels.is_some() {
         return Err(
-            "--gdn-cuda-kernels requires --gdn-kernels cuda-warp or cuda-hybrid".to_owned(),
+            "--gdn-cuda-kernels requires --gdn-kernels cuda-warp, cuda-hybrid, or cuda-chunk"
+                .to_owned(),
         );
+    }
+    if options.gdn_kernels != GdnKernels::CudaChunk && options.gdn_chunk_cuda_kernels.is_some() {
+        return Err("--gdn-chunk-cuda-kernels requires --gdn-kernels cuda-chunk".to_owned());
     }
     if options.cuda_graph && options.kernel_timing {
         return Err(
@@ -1306,26 +1317,34 @@ mod tests {
             Some(std::path::PathBuf::from("router_cuda"))
         );
 
-        // Wave Q5a & Q7a: --qwen-hc-cuda, --qwen-hc-cuda-kernels, and --qwen-fused-router-align.
+        // Wave Q5c / Q8a / Q10a: --qwen-hc-cuda*, --gdn-kernels cuda-chunk, --qwen-fused-router-align.
         assert_eq!(defaults.options.qwen_hc_cuda, QwenHcCudaMode::Off);
         assert!(defaults.options.qwen_hc_cuda_kernels.is_none());
+        assert_eq!(defaults.options.qwen_hc_cuda_max_m, 8);
+        assert!(defaults.options.gdn_chunk_cuda_kernels.is_none());
         assert!(!defaults.options.qwen_fused_router_align);
         assert!(parse(&["--perf-step", "--qwen-hc-cuda", "bf16"]).is_err());
         assert!(parse(&["--perf-step", "--qwen-hc-cuda-kernels", "hc_cuda"]).is_err());
-        assert!(
-            parse(&[
-                "--perf-step",
-                "--hc-kernels",
-                "fused-exact",
-                "--qwen-hc-cuda",
-                "w8a16",
-                "--w8a16-backend",
-                "marlin",
-                "--int8-projections",
-                "hc",
-            ])
-            .is_err()
-        );
+        assert!(parse(&["--perf-step", "--qwen-hc-cuda-max-m", "8"]).is_err());
+        assert!(parse(&["--perf-step", "--qwen-hc-cuda-max-m", "0"]).is_err());
+        assert!(parse(&["--perf-step", "--qwen-hc-cuda-max-m", "17"]).is_err());
+        assert!(parse(&["--perf-step", "--gdn-chunk-cuda-kernels", "gdn_chunk_cuda"]).is_err());
+        for hc_mode in ["bf16", "w8a16"] {
+            assert!(
+                parse(&[
+                    "--perf-step",
+                    "--hc-kernels",
+                    "fused-exact",
+                    "--qwen-hc-cuda",
+                    hc_mode,
+                    "--w8a16-backend",
+                    "marlin",
+                    "--int8-projections",
+                    "hc",
+                ])
+                .is_err()
+            );
+        }
         assert!(parse(&["--perf-step", "--qwen-fused-router-align"]).is_err());
         assert!(
             parse(&[
@@ -1343,6 +1362,14 @@ mod tests {
             "w8a16",
             "--qwen-hc-cuda-kernels",
             "hc_cuda",
+            "--qwen-hc-cuda-max-m",
+            "12",
+            "--gdn-kernels",
+            "cuda-chunk",
+            "--gdn-cuda-kernels",
+            "gdn_cuda",
+            "--gdn-chunk-cuda-kernels",
+            "gdn_chunk_cuda",
             "--moe-backend",
             "marlin",
             "--moe-zero-copy-overlap",
@@ -1354,6 +1381,12 @@ mod tests {
         assert_eq!(
             hc_and_fused.options.qwen_hc_cuda_kernels,
             Some(std::path::PathBuf::from("hc_cuda"))
+        );
+        assert_eq!(hc_and_fused.options.qwen_hc_cuda_max_m, 12);
+        assert_eq!(hc_and_fused.options.gdn_kernels, GdnKernels::CudaChunk);
+        assert_eq!(
+            hc_and_fused.options.gdn_chunk_cuda_kernels,
+            Some(std::path::PathBuf::from("gdn_chunk_cuda"))
         );
         assert!(hc_and_fused.options.qwen_fused_router_align);
 

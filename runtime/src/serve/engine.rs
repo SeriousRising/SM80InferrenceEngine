@@ -29,11 +29,11 @@ use crate::executor::mtp::{
 };
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorError, ExecutorOptions,
-    GdnKernels, GemmBackend, GemmFamily, HcKernels, Int8ProjectionFamily, Layer0Executor,
-    MAX_LARGE_STEP_TOKENS, MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend,
-    QsaDecodeCudaSplits, QwenHcCudaMode, QwenMoeBlockSize, Request, SkinnyBf16Mode, SmallGemm,
-    W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors_cached,
-    open_host_tensors_from_manifest_cached, pp_layer_ranges,
+    GdnKernels, GemmBackend, GemmFamily, HC_CUDA_MAX_M, HIDDEN_SIZE, HcKernels,
+    Int8ProjectionFamily, Layer0Executor, MAX_LARGE_STEP_TOKENS, MAX_REQUESTS, MAX_STEP_TOKENS,
+    MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits, QwenHcCudaMode, QwenMoeBlockSize,
+    Request, SkinnyBf16Mode, SmallGemm, VOCAB_SIZE, W8A16_LM_HEAD_BYTES, W8a16Backend,
+    open_host_tensors_cached, open_host_tensors_from_manifest_cached, pp_layer_ranges,
 };
 use crate::host_tensors::{MappedFile, VerifiedHostCache};
 use crate::ple::PrefetchRequest;
@@ -183,6 +183,7 @@ pub struct EngineConfig {
     /// `--dspark-fold-cache DIR` (Unit IK1): SHA-256-verified disk cache directory for
     /// FP64-folded `MarkovHead` weights (`<0.2 s` warm startup; default off).
     pub dspark_fold_cache: Option<PathBuf>,
+    qwen_hc_cuda_max_m_cli: bool,
     gemm: String,
     cublaslt: Option<PathBuf>,
 }
@@ -286,6 +287,7 @@ impl Default for EngineConfig {
             inkling_prefill_last_logits: false,
             dspark_cuda_graph: false,
             dspark_fold_cache: None,
+            qwen_hc_cuda_max_m_cli: false,
             gemm: "triton".to_owned(),
             cublaslt: None,
         }
@@ -346,7 +348,7 @@ pub const ENGINE_USAGE: &str = "\
  --cublaslt-tuning FILE.json  load and validate pre-tuned cuBLASLt BF16 GEMM algorithms from a static JSON table at startup (requires --gemm cublas)\n\
  --save-cublaslt-tuning FILE.json  write tuned cuBLASLt BF16 GEMM algorithms to FILE.json after startup autotuning (requires --cublaslt-autotune-startup)\n\
  --hc-kernels legacy|fused-elementwise|fused-exact  HC elementwise path (default legacy; projections unchanged; fused-exact to M=80, fused-elementwise M<=5)\n\
- --gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill|cuda-warp|cuda-hybrid [--gdn-cuda-kernels DIR]  GDN kernels: exact fusion or smaller value tiles for decode, chunked WY for prefill >5, raw-CUDA warp-private-row recurrence for both, or cuda-hybrid (WY chunked prefill + CUDA warp decode) (default legacy)\n\
+ --gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill|cuda-warp|cuda-hybrid|cuda-chunk [--gdn-cuda-kernels DIR] [--gdn-chunk-cuda-kernels DIR]  GDN kernels: exact fusion or smaller value tiles for decode, chunked WY for prefill >5, raw-CUDA warp-private-row recurrence for both, cuda-hybrid (Triton WY prefill + CUDA warp decode), or cuda-chunk (SM80 CUDA TF32 Chunk-64 WY prefill >=64 + CUDA warp tail/decode) (default legacy)\n\
  --gemm-triton-ops LIST       BF16 GEMM families on Triton under --gemm cublas (hc,router,shared,qsa,gdn,ple,final,all)\n\
  --small-gemm cublas|fused|triton  small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md)\n\
  --moe-tuning TABLE.json --cuda-graph --max-context N\n\
@@ -404,6 +406,7 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-fused-router-align    fuse decode router_top10_cuda + marlin_moe_align8 into one router_cuda kernel at M<=16 (requires --moe-zero-copy-overlap and --moe-backend marlin; default off)\n\
  --qwen-hc-cuda off|bf16|w8a16  opt-in SM80 CUDA Hyper-Connections kernels (requires --hc-kernels fused-exact; default off)\n\
  --qwen-hc-cuda-kernels DIR   build_kernels.py --set hc_cuda output (defaults to sibling hc_cuda)\n\
+ --qwen-hc-cuda-max-m N       max flattened tokens M in 1..=16 using fused hc_down/hc_up CUDA kernels (default 8; hc_combine_norm_cuda always runs for all M)\n\
  --qwen-prefill-last-logits   compute Qwen prefill lm_head/argmax only on final chunk's last row per request (opt-in; default off)\n\
  --qwen-slim-scratch          share QSA step scratch across layers and skip capture/isolated scratch for large Qwen chunks (opt-in; auto >256)\n\
  --qwen-skinny-bf16 off|scalar|tc-reg|auto  opt-in skinny-M SM80 BF16 GEMM kernels for Qwen decode (requires --gemm cublas; default off)\n\
@@ -603,6 +606,7 @@ impl EngineConfig {
             | "--hc-kernels"
             | "--gdn-kernels"
             | "--gdn-cuda-kernels"
+            | "--gdn-chunk-cuda-kernels"
             | "--gemm-triton-ops"
             | "--small-gemm"
             | "--cublaslt"
@@ -623,6 +627,7 @@ impl EngineConfig {
             | "--qwen-moe-block-size"
             | "--qwen-hc-cuda"
             | "--qwen-hc-cuda-kernels"
+            | "--qwen-hc-cuda-max-m"
             | "--qwen-skinny-bf16"
             | "--qwen-skinny-bf16-kernels"
             | "--int8-projections"
@@ -774,6 +779,9 @@ impl EngineConfig {
             "--hc-kernels" => self.options.hc_kernels = HcKernels::parse(&value)?,
             "--gdn-kernels" => self.options.gdn_kernels = GdnKernels::parse(&value)?,
             "--gdn-cuda-kernels" => self.options.gdn_cuda_kernels = Some(PathBuf::from(value)),
+            "--gdn-chunk-cuda-kernels" => {
+                self.options.gdn_chunk_cuda_kernels = Some(PathBuf::from(value))
+            }
             "--gemm-triton-ops" => {
                 self.options.gemm_triton_families = GemmFamily::parse_list(&value)?
             }
@@ -820,6 +828,16 @@ impl EngineConfig {
             "--qwen-hc-cuda" => self.options.qwen_hc_cuda = QwenHcCudaMode::parse(&value)?,
             "--qwen-hc-cuda-kernels" => {
                 self.options.qwen_hc_cuda_kernels = Some(PathBuf::from(value))
+            }
+            "--qwen-hc-cuda-max-m" => {
+                self.options.qwen_hc_cuda_max_m = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|m| (1..=HC_CUDA_MAX_M as usize).contains(m))
+                    .ok_or_else(|| {
+                        format!("--qwen-hc-cuda-max-m must be in 1..={HC_CUDA_MAX_M}")
+                    })?;
+                self.qwen_hc_cuda_max_m_cli = true;
             }
             "--qwen-skinny-bf16" => self.options.qwen_skinny_bf16 = SkinnyBf16Mode::parse(&value)?,
             "--qwen-skinny-bf16-kernels" => {
@@ -1290,28 +1308,19 @@ impl EngineConfig {
         if !self.options.qwen_hc_cuda.is_enabled() && self.options.qwen_hc_cuda_kernels.is_some() {
             return Err("--qwen-hc-cuda-kernels requires --qwen-hc-cuda bf16 or w8a16".to_owned());
         }
+        if !self.options.qwen_hc_cuda.is_enabled() && self.qwen_hc_cuda_max_m_cli {
+            return Err("--qwen-hc-cuda-max-m requires --qwen-hc-cuda bf16 or w8a16".to_owned());
+        }
         if self.options.qwen_hc_cuda.is_enabled() {
             if self.options.hc_kernels != HcKernels::FusedExact {
                 return Err("--qwen-hc-cuda requires --hc-kernels fused-exact".to_owned());
             }
-            if self.options.qwen_hc_cuda.uses_w8a16()
-                && self
-                    .options
-                    .int8_projections
-                    .contains(&Int8ProjectionFamily::Hc)
+            if self
+                .options
+                .int8_projections
+                .contains(&Int8ProjectionFamily::Hc)
             {
-                return Err("--qwen-hc-cuda w8a16 conflicts with --int8-projections hc".to_owned());
-            }
-            if self.options.int8_projections_replace
-                && self
-                    .options
-                    .int8_projections
-                    .contains(&Int8ProjectionFamily::Hc)
-            {
-                return Err(
-                    "--qwen-hc-cuda conflicts with --int8-projections-replace on hc (BF16 HC weights must stay resident)"
-                        .to_owned(),
-                );
+                return Err("--qwen-hc-cuda conflicts with --int8-projections hc".to_owned());
             }
         }
         if self.options.qwen_skinny_bf16.is_enabled()
@@ -1386,8 +1395,14 @@ impl EngineConfig {
         }
         if !self.options.gdn_kernels.uses_gdn_cuda() && self.options.gdn_cuda_kernels.is_some() {
             return Err(
-                "--gdn-cuda-kernels requires --gdn-kernels cuda-warp or cuda-hybrid".to_owned(),
+                "--gdn-cuda-kernels requires --gdn-kernels cuda-warp, cuda-hybrid, or cuda-chunk"
+                    .to_owned(),
             );
+        }
+        if self.options.gdn_kernels != GdnKernels::CudaChunk
+            && self.options.gdn_chunk_cuda_kernels.is_some()
+        {
+            return Err("--gdn-chunk-cuda-kernels requires --gdn-kernels cuda-chunk".to_owned());
         }
         let drafts = self.effective_drafts();
         if inkling2 {
@@ -2018,6 +2033,38 @@ fn load_prevalidated_rank<'ctx>(
     Ok(executor)
 }
 
+/// Builds the MTP drafter's [`ExecutorOptions`] from [`EngineConfig`], propagating
+/// `qwen_hc_cuda*`, `max_step_tokens` (sized to `config.prefill_chunk` up to 2048 for
+/// Wave Q9 device-side prefill absorb), and the shared cuBLASLt seed table.
+fn mtp_drafter_options(
+    config: &EngineConfig,
+    draft_vocab: Option<Arc<DraftVocab>>,
+    shared_cublaslt_tuning: Option<CublasLtTuning>,
+) -> ExecutorOptions {
+    let max_step_tokens = config
+        .options
+        .max_step_tokens
+        .or_else(|| (config.prefill_chunk > MAX_STEP_TOKENS).then_some(config.prefill_chunk));
+    ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        draft_vocab,
+        max_step_tokens,
+        cublaslt_tuning: if shared_cublaslt_tuning.is_some() {
+            None
+        } else {
+            config.options.cublaslt_tuning.clone()
+        },
+        cublaslt_seed_tuning: shared_cublaslt_tuning,
+        save_cublaslt_tuning: None,
+        fast_ple_stage: false,
+        qwen_hc_cuda: config.options.qwen_hc_cuda,
+        qwen_hc_cuda_kernels: config.options.qwen_hc_cuda_kernels.clone(),
+        qwen_hc_cuda_max_m: config.options.qwen_hc_cuda_max_m,
+        ..config.options.clone()
+    }
+}
+
 /// A fully loaded two-rank engine plus its optional MTP drafter.
 pub struct LoadedEngine {
     pub generator: TwoRankGenerator<'static, 'static>,
@@ -2053,10 +2100,20 @@ pub fn load_engine(
         }
         None => None,
     };
-    let draft_head_additional_device_bytes = match (&draft_vocab, config.options.draft_head) {
-        (_, DraftHead::Bf16) => 0,
-        (Some(vocab), DraftHead::W8a16) => vocab.device_bytes(),
-        (None, DraftHead::W8a16) => W8A16_LM_HEAD_BYTES,
+    let bf16_lm_head_replaced = config.options.int8_projections_replace
+        && config
+            .options
+            .int8_projections
+            .contains(&Int8ProjectionFamily::LmHead);
+    let draft_head_additional_device_bytes = if config.mtp == 0 {
+        0
+    } else {
+        match (&draft_vocab, config.options.draft_head) {
+            (_, DraftHead::Bf16) if bf16_lm_head_replaced => VOCAB_SIZE * HIDDEN_SIZE * 2,
+            (_, DraftHead::Bf16) => 0,
+            (Some(vocab), DraftHead::W8a16) => vocab.device_bytes(),
+            (None, DraftHead::W8a16) => W8A16_LM_HEAD_BYTES,
+        }
     };
 
     let mut host_cache = VerifiedHostCache::new();
@@ -2169,20 +2226,11 @@ pub fn load_engine(
             }
             let drafter = match prevalidator.take_mtp()? {
                 Some(validated_mtp) => {
-                    let options = ExecutorOptions {
-                        mtp_head: true,
-                        external_lm_head: true,
-                        draft_vocab: draft_vocab.clone(),
-                        cublaslt_tuning: if shared_cublaslt_tuning.is_some() {
-                            None
-                        } else {
-                            config.options.cublaslt_tuning.clone()
-                        },
-                        cublaslt_seed_tuning: shared_cublaslt_tuning.clone(),
-                        save_cublaslt_tuning: None,
-                        fast_ple_stage: false,
-                        ..config.options.clone()
-                    };
+                    let options = mtp_drafter_options(
+                        config,
+                        draft_vocab.clone(),
+                        shared_cublaslt_tuning.clone(),
+                    );
                     let (options, _) = open_host_tensors_from_manifest_cached(
                         validated_mtp.manifest(),
                         &options,
@@ -7967,6 +8015,8 @@ mod tests {
         assert!(!default.options.qwen_fused_router_align);
         assert_eq!(default.options.qwen_hc_cuda, QwenHcCudaMode::Off);
         assert!(default.options.qwen_hc_cuda_kernels.is_none());
+        assert_eq!(default.options.qwen_hc_cuda_max_m, 8);
+        assert!(default.options.gdn_chunk_cuda_kernels.is_none());
         assert!(!default.options.qwen_prefill_last_logits);
         assert!(!default.options.qwen_slim_scratch);
         assert_eq!(default.options.qwen_skinny_bf16, SkinnyBf16Mode::Off);
@@ -7980,6 +8030,8 @@ mod tests {
             "--qwen-fused-router-align",
             "--qwen-hc-cuda",
             "--qwen-hc-cuda-kernels",
+            "--qwen-hc-cuda-max-m",
+            "--gdn-chunk-cuda-kernels",
             "--qwen-prefill-last-logits",
             "--qwen-slim-scratch",
             "--qwen-skinny-bf16",
@@ -8064,21 +8116,68 @@ mod tests {
         );
         assert!(parse(&["--qwen-hc-cuda", "bf16"]).is_err());
         assert!(parse(&["--qwen-hc-cuda-kernels", "/tmp/hc_cuda"]).is_err());
-        assert!(
-            parse(&[
-                "--hc-kernels",
-                "fused-exact",
-                "--qwen-hc-cuda",
-                "w8a16",
-                "--w8a16-backend",
-                "marlin",
-                "--int8-projections",
-                "hc",
-            ])
-            .err()
-            .unwrap()
-            .contains("conflicts with --int8-projections hc")
+        assert!(parse(&["--qwen-hc-cuda-max-m", "8"]).is_err());
+        assert!(parse(&["--qwen-hc-cuda-max-m", "0"]).is_err());
+        assert!(parse(&["--qwen-hc-cuda-max-m", "17"]).is_err());
+        assert!(parse(&["--gdn-chunk-cuda-kernels", "/tmp/gdn_chunk_cuda"]).is_err());
+        for hc_mode in ["bf16", "w8a16"] {
+            assert!(
+                parse(&[
+                    "--hc-kernels",
+                    "fused-exact",
+                    "--qwen-hc-cuda",
+                    hc_mode,
+                    "--w8a16-backend",
+                    "marlin",
+                    "--int8-projections",
+                    "hc",
+                ])
+                .err()
+                .unwrap()
+                .contains("conflicts with --int8-projections hc")
+            );
+        }
+        let q10a = parse(&[
+            "--hc-kernels",
+            "fused-exact",
+            "--qwen-hc-cuda",
+            "bf16",
+            "--qwen-hc-cuda-kernels",
+            "/tmp/hc_cuda",
+            "--qwen-hc-cuda-max-m",
+            "12",
+            "--gdn-kernels",
+            "cuda-chunk",
+            "--gdn-cuda-kernels",
+            "/tmp/gdn_cuda",
+            "--gdn-chunk-cuda-kernels",
+            "/tmp/gdn_chunk_cuda",
+            "--prefill-chunk",
+            "2048",
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "/tmp/mtp.ref.qep",
+        ])
+        .unwrap();
+        assert_eq!(q10a.options.qwen_hc_cuda, QwenHcCudaMode::Bf16);
+        assert_eq!(q10a.options.qwen_hc_cuda_max_m, 12);
+        assert_eq!(q10a.options.gdn_kernels, GdnKernels::CudaChunk);
+        assert_eq!(
+            q10a.options.gdn_chunk_cuda_kernels,
+            Some(PathBuf::from("/tmp/gdn_chunk_cuda"))
         );
+        // Verify MTP drafter options propagate qwen_hc_cuda* and max_step_tokens=2048.
+        let drafter_opts = mtp_drafter_options(&q10a, None, None);
+        assert!(drafter_opts.mtp_head);
+        assert_eq!(drafter_opts.max_step_tokens, Some(2048));
+        assert_eq!(drafter_opts.qwen_hc_cuda, QwenHcCudaMode::Bf16);
+        assert_eq!(
+            drafter_opts.qwen_hc_cuda_kernels,
+            Some(PathBuf::from("/tmp/hc_cuda"))
+        );
+        assert_eq!(drafter_opts.qwen_hc_cuda_max_m, 12);
+        assert_eq!(drafter_opts.gdn_kernels, GdnKernels::CudaChunk);
         assert!(parse(&["--qwen-skinny-bf16", "auto"]).is_err());
         assert!(parse(&["--qwen-skinny-bf16-kernels", "/tmp/x"]).is_err());
         assert!(parse(&["--int8-projections", "all"]).is_err());

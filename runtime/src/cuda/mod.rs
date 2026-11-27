@@ -528,6 +528,10 @@ impl<'ctx, T: Element> DeviceBuffer<'ctx, T> {
         }
     }
 
+    pub(crate) fn is_unique(&self) -> bool {
+        Rc::strong_count(&self.allocation) == 1
+    }
+
     pub fn as_arg<'buffer>(&'buffer self) -> KernelArg<'ctx, 'buffer> {
         self.as_arg_at(0)
             .expect("a nonempty device buffer has element zero")

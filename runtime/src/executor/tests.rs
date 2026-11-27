@@ -17881,6 +17881,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         final_head: false,
         diagnostics: false,
         fused_gdn: false,
+        gdn_chunk_cuda: false,
         small_gemm_fused: false,
         flat: 256,
         slim: false,
@@ -17892,6 +17893,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         final_head: false,
         diagnostics: false,
         fused_gdn: false,
+        gdn_chunk_cuda: false,
         small_gemm_fused: false,
         flat: 80,
         slim: false,
@@ -21151,27 +21153,46 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
         "{err}"
     );
 
-    let err = load_with(
-        &ctx_err,
-        &package,
-        &directory,
-        &ExecutorOptions {
-            hc_kernels: HcKernels::FusedExact,
-            qwen_hc_cuda: QwenHcCudaMode::W8a16,
-            qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
-            w8a16_backend: W8a16Backend::Marlin,
-            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
-            int8_projections: vec![Int8ProjectionFamily::Hc],
-            ..ExecutorOptions::default()
-        },
-    )
-    .err()
-    .expect("qwen_hc_cuda w8a16 must conflict with --int8-projections hc");
-    assert!(
-        err.to_string()
-            .contains("conflicts with --int8-projections hc"),
-        "{err}"
-    );
+    for mode in [QwenHcCudaMode::Bf16, QwenHcCudaMode::W8a16] {
+        let err = load_with(
+            &ctx_err,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                hc_kernels: HcKernels::FusedExact,
+                qwen_hc_cuda: mode,
+                qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+                w8a16_backend: W8a16Backend::Marlin,
+                marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+                int8_projections: vec![Int8ProjectionFamily::Hc],
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .expect("qwen_hc_cuda must conflict with --int8-projections hc");
+        assert!(
+            err.to_string()
+                .contains("conflicts with --int8-projections hc"),
+            "{err}"
+        );
+    }
+    for invalid_max_m in [0usize, 17] {
+        let err = load_with(
+            &ctx_err,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                hc_kernels: HcKernels::FusedExact,
+                qwen_hc_cuda: QwenHcCudaMode::Bf16,
+                qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+                qwen_hc_cuda_max_m: invalid_max_m,
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .expect("invalid qwen_hc_cuda_max_m must be rejected");
+        assert!(err.to_string().contains("--qwen-hc-cuda-max-m"), "{err}");
+    }
 
     let err = load_with(
         &ctx_err,
@@ -21241,8 +21262,8 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
     .unwrap();
     assert_eq!(bf16_exec.footprint.weights, base_exec.footprint.weights);
     assert_eq!(
-        bf16_exec.footprint.step_scratch - base_exec.footprint.step_scratch,
-        hc_cuda::HcCudaBackend::device_bytes()
+        bf16_exec.footprint.step_scratch, base_exec.footprint.step_scratch,
+        "hc_cuda v2 must allocate 0 B extra scratch"
     );
 
     let req = bf16_exec.acquire().unwrap();
@@ -21257,44 +21278,38 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
             .count(),
         2
     );
-    assert_eq!(
-        decode_bf16
-            .iter()
-            .filter(|l| l.name == hc_cuda::DOWN_BF16_SPLITK_KERNEL)
-            .count(),
-        2
-    );
-    assert_eq!(
-        decode_bf16
-            .iter()
-            .filter(|l| l.name == hc_cuda::DOWN_REDUCE_EPILOGUE_KERNEL)
-            .count(),
-        2
-    );
-    assert_eq!(
-        decode_bf16
-            .iter()
-            .filter(|l| l.name == hc_cuda::UP_GATED_MIX_BF16_KERNEL)
-            .count(),
-        2
-    );
+    let down_launches: Vec<_> = decode_bf16
+        .iter()
+        .filter(|l| l.name == hc_cuda::DOWN_BF16_FUSED_KERNEL)
+        .collect();
+    assert_eq!(down_launches.len(), 2);
+    assert_eq!(down_launches[0].grid, [336, 1, 1]);
+    assert_eq!(down_launches[0].block, [128, 1, 1]);
+    let up_launches: Vec<_> = decode_bf16
+        .iter()
+        .filter(|l| l.name == hc_cuda::UP_GATED_MIX_BF16_KERNEL)
+        .collect();
+    assert_eq!(up_launches.len(), 2);
+    assert_eq!(up_launches[0].grid, [320, 1, 1]);
+    assert_eq!(up_launches[0].block, [128, 1, 1]);
     assert!(
         !decode_bf16.iter().any(|l| matches!(
             l.name.as_str(),
             "hc_combine_norm_kernel"
                 | "hc_down_epilogue_kernel"
                 | "hc_gated_mix_chunks_kernel"
-                | "hc_down_w8a16_splitk_cuda"
+                | "hc_down_w8a16_fused_cuda"
                 | "hc_up_gated_mix_w8a16_cuda"
         )),
         "M=5 Bf16 decode must bypass Triton HC kernels and W8A16 kernels"
     );
     bf16_exec.commit(req, 4).unwrap();
 
-    // Prefill M=32 (> 16) keeps hc_combine_norm_cuda and falls back to cuBLASLt + Triton epilogue/mix.
+    // Default threshold is M=8: M=12 prefill (> 8) keeps hc_combine_norm_cuda and falls back to
+    // cuBLASLt + Triton epilogue/mix.
     mock::clear_launches();
     let _ = bf16_exec
-        .step_generation_prefill_timed(&[decode(req, 32)])
+        .step_generation_prefill_timed(&[decode(req, 12)])
         .unwrap();
     let prefill_bf16 = mock::launches();
     assert_eq!(
@@ -21307,10 +21322,9 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
     assert!(
         !prefill_bf16
             .iter()
-            .any(|l| l.name == hc_cuda::DOWN_BF16_SPLITK_KERNEL
-                || l.name == hc_cuda::DOWN_REDUCE_EPILOGUE_KERNEL
+            .any(|l| l.name == hc_cuda::DOWN_BF16_FUSED_KERNEL
                 || l.name == hc_cuda::UP_GATED_MIX_BF16_KERNEL),
-        "M=32 prefill must fall back to BF16 cuBLASLt HC GEMMs"
+        "M=12 prefill (> default max_m=8) must fall back to BF16 cuBLASLt HC GEMMs"
     );
     assert_eq!(
         prefill_bf16
@@ -21326,7 +21340,66 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
             .count(),
         2
     );
-    bf16_exec.commit(req, 31).unwrap();
+    bf16_exec.commit(req, 11).unwrap();
+
+    // Custom --qwen-hc-cuda-max-m 12 enables fused HC kernels at M=12 and falls back at M=13.
+    let ctx_m12 = context();
+    let mut m12_exec = load_with(
+        &ctx_m12,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            hc_kernels: HcKernels::FusedExact,
+            qwen_hc_cuda: QwenHcCudaMode::Bf16,
+            qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+            qwen_hc_cuda_max_m: 12,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let req_m12 = m12_exec.acquire().unwrap();
+    m12_exec.initialize_fresh(req_m12).unwrap();
+    mock::clear_launches();
+    let _ = m12_exec
+        .step_generation_prefill_timed(&[decode(req_m12, 12)])
+        .unwrap();
+    let launches_m12 = mock::launches();
+    assert_eq!(
+        launches_m12
+            .iter()
+            .filter(|l| l.name == hc_cuda::DOWN_BF16_FUSED_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        launches_m12
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_GATED_MIX_BF16_KERNEL)
+            .count(),
+        2
+    );
+    m12_exec.commit(req_m12, 11).unwrap();
+    mock::clear_launches();
+    let _ = m12_exec
+        .step_generation_prefill_timed(&[decode(req_m12, 13)])
+        .unwrap();
+    let launches_m13 = mock::launches();
+    assert_eq!(
+        launches_m13
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+            .count(),
+        2
+    );
+    assert!(
+        !launches_m13
+            .iter()
+            .any(|l| l.name == hc_cuda::DOWN_BF16_FUSED_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_BF16_KERNEL)
+    );
+    m12_exec.commit(req_m12, 12).unwrap();
 
     // 3) QwenHcCudaMode::W8a16: GPU quantization via marlin_dense::QUANTIZE_BF16_ROWS,
     //    exact row-major weight footprint accounting, M=5 W8A16 launches, M=32 BF16 fallback.
@@ -21421,14 +21494,7 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
     assert_eq!(
         decode_w8
             .iter()
-            .filter(|l| l.name == hc_cuda::DOWN_W8A16_SPLITK_KERNEL)
-            .count(),
-        2
-    );
-    assert_eq!(
-        decode_w8
-            .iter()
-            .filter(|l| l.name == hc_cuda::DOWN_REDUCE_EPILOGUE_KERNEL)
+            .filter(|l| l.name == hc_cuda::DOWN_W8A16_FUSED_KERNEL)
             .count(),
         2
     );
@@ -21442,7 +21508,7 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
     assert!(
         !decode_w8
             .iter()
-            .any(|l| l.name == hc_cuda::DOWN_BF16_SPLITK_KERNEL
+            .any(|l| l.name == hc_cuda::DOWN_BF16_FUSED_KERNEL
                 || l.name == hc_cuda::UP_GATED_MIX_BF16_KERNEL)
     );
     w8_exec.commit(req_w8, 4).unwrap();
@@ -21463,7 +21529,7 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
     assert!(
         !prefill_w8
             .iter()
-            .any(|l| l.name == hc_cuda::DOWN_W8A16_SPLITK_KERNEL
+            .any(|l| l.name == hc_cuda::DOWN_W8A16_FUSED_KERNEL
                 || l.name == hc_cuda::UP_GATED_MIX_W8A16_KERNEL)
     );
     assert_eq!(
@@ -21590,6 +21656,325 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
         );
         fused_exec.commit(req_f, 31).unwrap();
     }
+}
+
+#[test]
+fn gdn_chunk_cuda_dispatch_scratch_and_mtp_drafter_hc_v2_and_lm_head_footprint() {
+    assert_eq!(
+        GdnKernels::parse("cuda-chunk").unwrap(),
+        GdnKernels::CudaChunk
+    );
+    assert!(GdnKernels::CudaChunk.uses_gdn_cuda());
+
+    let package = tiny_package();
+    let directory = kernels();
+    let gdn_dir = gdn_cuda_kernels();
+    let gdn_chunk_dir = Directory::new();
+    super::gdn_chunk_cuda::write_mock_pack(&gdn_chunk_dir.0);
+    let hc_dir = Directory::new();
+    super::hc_cuda::write_mock_pack(&hc_dir.0);
+
+    // 1) --gdn-chunk-cuda-kernels rejected when --gdn-kernels != cuda-chunk.
+    let ctx_err = context();
+    let err = load_with(
+        &ctx_err,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+            gdn_chunk_cuda_kernels: Some(gdn_chunk_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("gdn_chunk_cuda_kernels must require GdnKernels::CudaChunk");
+    assert!(
+        err.to_string().contains("--gdn-kernels cuda-chunk"),
+        "{err}"
+    );
+
+    // 2) Exact scratch accounting: 0 B extra for CudaWarp, exact workspace for CudaChunk.
+    let ctx_warp = context();
+    let warp_exec = load_with(
+        &ctx_warp,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+            max_step_tokens: Some(128),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(warp_exec.scratch.gdn_chunk_w.is_none());
+    assert!(warp_exec.scratch.gdn_chunk_u.is_none());
+    assert!(warp_exec.scratch.gdn_chunk_g_cum.is_none());
+
+    let ctx_chunk = context();
+    let mut chunk_exec = load_with(
+        &ctx_chunk,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gdn_kernels: GdnKernels::CudaChunk,
+            gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+            gdn_chunk_cuda_kernels: Some(gdn_chunk_dir.0.clone()),
+            max_step_tokens: Some(128),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(chunk_exec.scratch.gdn_chunk_w.is_some());
+    assert!(chunk_exec.scratch.gdn_chunk_u.is_some());
+    assert!(chunk_exec.scratch.gdn_chunk_g_cum.is_some());
+    let expected_chunk_bytes = 128 * (2 * 48 * 128 + 48) * size_of::<f32>();
+    assert_eq!(
+        chunk_exec.footprint.step_scratch - warp_exec.footprint.step_scratch,
+        expected_chunk_bytes
+    );
+
+    // Decode step uses gdn_conv_prepare + gdn_recurrent_warp (identical to CudaWarp).
+    let req = chunk_exec.acquire().unwrap();
+    chunk_exec.initialize_fresh(req).unwrap();
+    mock::clear_launches();
+    let _ = chunk_exec.bench_step_generation(&[decode(req, 5)]).unwrap();
+    let decode_launches = mock::launches();
+    assert!(
+        decode_launches
+            .iter()
+            .any(|l| l.name == gdn_cuda::RECURRENT_KERNEL)
+    );
+    assert!(
+        !decode_launches
+            .iter()
+            .any(|l| l.name == gdn_chunk_cuda::WY_PREP_KERNEL
+                || l.name == gdn_chunk_cuda::STATE_SCAN_KERNEL)
+    );
+    chunk_exec.commit(req, 4).unwrap();
+
+    // Prefill tail (< 64 tokens) falls back to gdn_prefill_warp.
+    mock::clear_launches();
+    let _ = chunk_exec
+        .step_generation_prefill_timed(&[decode(req, 32)])
+        .unwrap();
+    let tail_launches = mock::launches();
+    assert!(
+        tail_launches
+            .iter()
+            .any(|l| l.name == gdn_cuda::PREFILL_PREPARE_KERNEL)
+    );
+    assert!(
+        tail_launches
+            .iter()
+            .any(|l| l.name == gdn_cuda::PREFILL_KERNEL)
+    );
+    assert!(
+        !tail_launches
+            .iter()
+            .any(|l| l.name == gdn_chunk_cuda::WY_PREP_KERNEL
+                || l.name == gdn_chunk_cuda::STATE_SCAN_KERNEL)
+    );
+    chunk_exec.commit(req, 31).unwrap();
+
+    // Prefill >= 64 tokens (M=128) launches gdn_prefill_prepare -> wy_prep -> state_scan.
+    mock::clear_launches();
+    let _ = chunk_exec
+        .step_generation_prefill_timed(&[decode(req, 128)])
+        .unwrap();
+    let chunk_launches = mock::launches();
+    assert!(
+        chunk_launches
+            .iter()
+            .any(|l| l.name == gdn_cuda::PREFILL_PREPARE_KERNEL)
+    );
+    assert!(
+        !chunk_launches
+            .iter()
+            .any(|l| l.name == gdn_cuda::PREFILL_KERNEL)
+    );
+    let wy = chunk_launches
+        .iter()
+        .find(|l| l.name == gdn_chunk_cuda::WY_PREP_KERNEL)
+        .expect("prefill >= 64 must launch gdn_chunk64_wy_prep_cuda");
+    assert_eq!(wy.grid, [2, 48, 1]);
+    assert_eq!(wy.block, [128, 1, 1]);
+    assert_eq!(&wy.arguments[10..], &[1, 128]);
+    let scan = chunk_launches
+        .iter()
+        .find(|l| l.name == gdn_chunk_cuda::STATE_SCAN_KERNEL)
+        .expect("prefill >= 64 must launch gdn_chunk64_state_scan_cuda");
+    assert_eq!(scan.grid, [4, 48, 1]);
+    assert_eq!(scan.block, [128, 1, 1]);
+    assert_eq!(&scan.arguments[11..], &[1, 128]);
+    // Verify w/u/g_cum pointers flow from wy_prep into state_scan.
+    assert_eq!(wy.arguments[4], scan.arguments[2]);
+    assert_eq!(wy.arguments[5], scan.arguments[3]);
+    assert_eq!(wy.arguments[6], scan.arguments[4]);
+    chunk_exec.commit(req, 127).unwrap();
+
+    // Multi-sequence prefill (B=2, 40 + 40 = 80 >= 64): grid_x = cdiv(80, 64) = 2, grid_y = 96.
+    let req2 = chunk_exec.acquire().unwrap();
+    chunk_exec.initialize_fresh(req2).unwrap();
+    mock::clear_launches();
+    let _ = chunk_exec
+        .step_generation_prefill_timed(&[decode(req, 40), decode(req2, 40)])
+        .unwrap();
+    let multi_launches = mock::launches();
+    let wy_multi = multi_launches
+        .iter()
+        .find(|l| l.name == gdn_chunk_cuda::WY_PREP_KERNEL)
+        .expect("multi-seq prefill >= 64 must launch wy_prep");
+    assert_eq!(wy_multi.grid, [2, 96, 1]);
+    assert_eq!(&wy_multi.arguments[10..], &[2, 80]);
+    let scan_multi = multi_launches
+        .iter()
+        .find(|l| l.name == gdn_chunk_cuda::STATE_SCAN_KERNEL)
+        .expect("multi-seq prefill >= 64 must launch state_scan");
+    assert_eq!(scan_multi.grid, [4, 96, 1]);
+    assert_eq!(&scan_multi.arguments[11..], &[2, 80]);
+    chunk_exec.commit_many(&[(req, 39), (req2, 39)]).unwrap();
+    chunk_exec.release(req).unwrap();
+    chunk_exec.release(req2).unwrap();
+
+    // 3) Layer-48 MTP drafter (QSA-only, has_gdn=false):
+    //    - accepts GdnKernels::CudaChunk WITHOUT gdn_chunk_cuda_kernels/gdn_cuda_kernels
+    //      (0 B gdn_chunk scratch allocated);
+    //    - loads hc_cuda v2 (both Bf16 and W8a16) and runs all 3 HC blocks (attn, mlp, final head)
+    //      through hc_cuda v2 at M=1;
+    //    - accurately transfers BF16 lm_head.weight footprint to drafter when rank 1 replaced
+    //      lm_head with Marlin int8 (--draft-head bf16 + --int8-projections-replace on lm_head).
+    let (glue_dir, glue_records) = mtp_glue_directory();
+    let mtp_pkg = mtp_package(&glue_records);
+    let qsa_dir = qsa_kernels();
+    let dense_quant_dir = marlin_dense_kernels_with_quantizer();
+
+    let ctx_mtp = context();
+    // Build a rank-1 head executor with deferred BF16 lm_head drop on the same context.
+    let weights_dir = Directory::new();
+    let first_word = [0u8, 0u8];
+    std::fs::write(weights_dir.0.join("lm_head.bin"), first_word).unwrap();
+    let lm_head_bytes = (VOCAB_SIZE * HIDDEN_SIZE * 2) as u64;
+    let zero_tail = lm_head_bytes - first_word.len() as u64;
+    let mut r1_tensors: Vec<_> = TENSOR_SPECS
+        .iter()
+        .map(|spec| {
+            (
+                format!("layers.47.{}", spec.name),
+                spec.dtype,
+                vec![1],
+                vec![0; spec.dtype.byte_width() as usize],
+            )
+        })
+        .collect();
+    for spec in HEAD_TENSOR_SPECS {
+        if spec.name == "lm_head.weight" {
+            continue;
+        }
+        r1_tensors.push((
+            spec.name.to_owned(),
+            spec.dtype,
+            vec![1],
+            vec![0; spec.dtype.byte_width() as usize],
+        ));
+    }
+    let r1_pkg = build_package(
+        &r1_tensors,
+        &[
+            "shape gdn_decode 47 1 16 4".to_owned(),
+            format!(
+                "device_tensor lm_head.weight bf16 {VOCAB_SIZE},{HIDDEN_SIZE} row-major 1 {zero_tail}"
+            ),
+            format!(
+                "device_range lm_head.weight lm_head.bin 0 {} {}",
+                first_word.len(),
+                digest_hex(sha256(&first_word).as_bytes())
+            ),
+            "provenance lm_head.weight host-copy synthetic.source".to_owned(),
+        ],
+    );
+    let r1_opts = ExecutorOptions {
+        final_head: true,
+        host_dir: Some(weights_dir.0.clone()),
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+        marlin_dense_tiles: MarlinDenseTiles::Wide,
+        int8_projections: vec![Int8ProjectionFamily::LmHead],
+        int8_projections_replace: true,
+        defer_replaced_lm_head_drop: true,
+        ..ExecutorOptions::default()
+    };
+    let (r1_opts, _) = open_host_tensors(&r1_pkg, &r1_opts).unwrap();
+    let mut rank1 = load_with(&ctx_mtp, &r1_pkg, &directory, &r1_opts).unwrap();
+    let r1_before_drop = rank1.footprint.weights;
+    let shared_lm = rank1.shared_lm_head().expect("rank1 deferred BF16 lm_head");
+    // Because `shared_lm` still keeps the BF16 lm_head GPU buffer alive for `--draft-head bf16`,
+    // dropping rank 1's table entry must NOT subtract those bytes from rank 1's resident footprint.
+    assert!(rank1.drop_replaced_bf16_lm_head());
+    assert!(!rank1.tensors.contains_key("lm_head.weight"));
+    assert_eq!(
+        rank1.footprint.weights, r1_before_drop,
+        "resident VRAM must remain accounted while BF16 lm_head is retained for draft-head bf16"
+    );
+
+    let drafter_opts = ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        host_dir: Some(glue_dir.0.clone()),
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        hc_kernels: HcKernels::FusedExact,
+        qwen_hc_cuda: QwenHcCudaMode::Bf16,
+        qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+        gdn_kernels: GdnKernels::CudaChunk,
+        // Deliberately unset gdn_cuda_kernels / gdn_chunk_cuda_kernels on QSA-only layer 48!
+        max_step_tokens: Some(256),
+        ..ExecutorOptions::default()
+    };
+    let (drafter_opts, _) = open_host_tensors(&mtp_pkg, &drafter_opts).unwrap();
+    let mut drafter = load_with(&ctx_mtp, &mtp_pkg, &directory, &drafter_opts).unwrap();
+    assert!(drafter.gdn_chunk_cuda.is_none());
+    assert!(drafter.scratch.gdn_chunk_w.is_none());
+    assert_eq!(drafter.max_step_tokens(), 256);
+
+    let drafter_before_lm = drafter.footprint.weights;
+    drafter.install_shared_lm_head(shared_lm).unwrap();
+    assert_eq!(
+        drafter.footprint.weights, drafter_before_lm,
+        "shared lm_head stays counted on donor rank 1 (no double-counting)"
+    );
+
+    // Run M=1 step on layer 48 drafter: all 3 HC blocks (attn, mlp, head) use hc_cuda v2.
+    let d_req = drafter.acquire().unwrap();
+    drafter.initialize_fresh(d_req).unwrap();
+    mock::clear_launches();
+    let _ = drafter.bench_step_generation(&[decode(d_req, 1)]).unwrap();
+    let drafter_launches = mock::launches();
+    assert_eq!(
+        drafter_launches
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+            .count(),
+        3
+    );
+    assert_eq!(
+        drafter_launches
+            .iter()
+            .filter(|l| l.name == hc_cuda::DOWN_BF16_FUSED_KERNEL)
+            .count(),
+        3
+    );
+    assert_eq!(
+        drafter_launches
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_GATED_MIX_BF16_KERNEL)
+            .count(),
+        3
+    );
+    drafter.commit(d_req, 0).unwrap();
+    drafter.release(d_req).unwrap();
 }
 mod parallel_qsa;
 mod sampling;

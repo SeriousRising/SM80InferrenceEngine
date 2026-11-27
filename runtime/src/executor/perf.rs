@@ -93,6 +93,8 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "gdn_prefill_prepare"
         | "gdn_prefill_warp"
         | "gdn_recurrent_warp"
+        | super::gdn_chunk_cuda::WY_PREP_KERNEL
+        | super::gdn_chunk_cuda::STATE_SCAN_KERNEL
         | "gdn_gated_rms_norm" => "gdn_conv_recurrent",
         "w8a16_gemm" | "split_ba_bf16" => "gdn_projection",
         name if name.starts_with("marlin_dense_u8_") => "gdn_projection",
@@ -128,9 +130,8 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "hc_gated_mix_chunks"
         | "split_hc_down_bf16"
         | super::hc_cuda::COMBINE_NORM_KERNEL
-        | super::hc_cuda::DOWN_BF16_SPLITK_KERNEL
-        | super::hc_cuda::DOWN_W8A16_SPLITK_KERNEL
-        | super::hc_cuda::DOWN_REDUCE_EPILOGUE_KERNEL
+        | super::hc_cuda::DOWN_BF16_FUSED_KERNEL
+        | super::hc_cuda::DOWN_W8A16_FUSED_KERNEL
         | super::hc_cuda::UP_GATED_MIX_BF16_KERNEL
         | super::hc_cuda::UP_GATED_MIX_W8A16_KERNEL => "hc",
         "ple_gate" | "ple_short_conv" => "ple",
@@ -689,6 +690,14 @@ mod tests {
             classify_kernel("fused_sigmoid_gating_delta_rule_update"),
             "gdn_conv_recurrent"
         );
+        assert_eq!(
+            classify_kernel("gdn_chunk64_wy_prep_cuda"),
+            "gdn_conv_recurrent"
+        );
+        assert_eq!(
+            classify_kernel("gdn_chunk64_state_scan_cuda"),
+            "gdn_conv_recurrent"
+        );
         assert_eq!(classify_kernel("w8a16_gemm/n32_k512_w4"), "gdn_projection");
         assert_eq!(classify_kernel("qsa_attention_split"), "qsa_attention");
         assert_eq!(
@@ -718,9 +727,8 @@ mod tests {
             "hc_down_epilogue",
             "hc_gated_mix_chunks",
             "hc_combine_norm_cuda",
-            "hc_down_bf16_splitk_cuda",
-            "hc_down_w8a16_splitk_cuda",
-            "hc_down_reduce_epilogue_cuda",
+            "hc_down_bf16_fused_cuda",
+            "hc_down_w8a16_fused_cuda",
             "hc_up_gated_mix_bf16_cuda",
             "hc_up_gated_mix_w8a16_cuda",
         ] {
