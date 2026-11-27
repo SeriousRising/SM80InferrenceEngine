@@ -631,7 +631,8 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ],
             "marlin_zero_i32" => &[("values", "*i32"), ("count", "i32")],
             QUANTIZE_BF16_ROWS => {
-                if spec.num_warps != 4
+                if spec.entry_symbol != spec.name
+                    || spec.num_warps != 4
                     || spec.shared_memory_bytes != 0
                     || spec.grid != Grid::parse("(N, 1, 1)")?
                 {
@@ -704,7 +705,7 @@ mod tests {
             .clone();
         entries.push(json!({
             "name": QUANTIZE_BF16_ROWS,
-            "entry_symbol": QUANTIZE_BF16_ROWS,
+            "entry_symbol": "marlin_dense_pack_u8",
             "arguments": [
                 {"name": "input", "type": "*bf16"},
                 {"name": "output_q", "type": "*i8"},
@@ -717,7 +718,18 @@ mod tests {
             "grid": "(N, 1, 1)", "cubin": "repack.cubin", "sha256": digest
         }));
         assert_eq!(entries.len(), 20);
-        std::fs::write(manifest_path, manifest.to_string()).unwrap();
+        std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+        assert!(matches!(
+            MarlinDenseBackend::load(&ctx, &stream, &directory.0, MarlinDenseTiles::Narrow),
+            Err(ExecutorError::Manifest(message)) if message.contains(QUANTIZE_BF16_ROWS)
+        ));
+
+        manifest["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["entry_symbol"] = json!(QUANTIZE_BF16_ROWS);
+        std::fs::write(&manifest_path, manifest.to_string()).unwrap();
         let backend =
             MarlinDenseBackend::load(&ctx, &stream, &directory.0, MarlinDenseTiles::Narrow)
                 .unwrap();

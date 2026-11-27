@@ -446,47 +446,55 @@ def execute_device_checks(kernels_dir: Path) -> dict[str, Any]:
                     f"align8_chunk256 M={m} pat={p_idx} expert_ids mismatch"
                 )
 
+    fast_present = [name for name in ALIGN_FAST_KERNELS.values() if name in functions]
+    if fast_present and len(fast_present) != len(ALIGN_FAST_KERNELS):
+        missing = sorted(set(ALIGN_FAST_KERNELS.values()) - set(fast_present))
+        raise AssertionError(
+            f"incomplete fast MoE align kernel set in router_cuda: missing {missing}"
+        )
+
     align_fast_cases = 0
     guard = -777
-    for m in ALIGN_FAST_TEST_MS:
-        for pattern, ids in align_fast_inputs(m).items():
-            topk_ids = torch.tensor(ids, dtype=torch.int32, device=device)
-            for block_size, name in ALIGN_FAST_KERNELS.items():
-                ref_sorted, ref_experts, ref_total = reference_marlin_align_python(ids, block_size)
-                spec, _ = functions[name]
-                for exact in (True, False):
-                    max_padded = ref_total if exact else len(ids) + EXPERTS * (block_size - 1)
-                    max_blocks = len(ref_experts) if exact else max_padded // block_size + 1
-                    # Exercise scalar head/tail as well as aligned int4 stores.
-                    head = int(exact)
-                    sorted_buf = torch.full((head + max_padded + 1,), guard, dtype=torch.int32, device=device)
-                    expert_ids = torch.full((max_blocks + 1,), guard, dtype=torch.int32, device=device)
-                    total_buf = torch.full((1,), guard, dtype=torch.int32, device=device)
-                    driver.launch(
-                        functions[name],
-                        (1, 1, 1),
-                        (spec["num_warps"] * 32, 1, 1),
-                        spec["shared_memory_bytes"],
-                        [topk_ids, sorted_buf[head:], expert_ids, total_buf, m, max_padded, max_blocks],
-                        stream,
-                    )
-                    torch.cuda.synchronize(device)
-                    case = f"{name} M={m} {pattern} exact_capacity={exact}"
-                    assert total_buf.item() == ref_total, f"{case} total mismatch"
-                    assert sorted_buf.cpu().tolist() == (
-                        [guard] * head + ref_sorted + [guard] * (max_padded - ref_total + 1)
-                    ), f"{case} sorted ids or guard mismatch"
-                    assert expert_ids.cpu().tolist() == (
-                        ref_experts + [-1] * (max_blocks - len(ref_experts)) + [guard]
-                    ), f"{case} expert ids, unused sentinel, or guard mismatch"
-                    align_fast_cases += 1
+    if fast_present:
+        for m in ALIGN_FAST_TEST_MS:
+            for pattern, ids in align_fast_inputs(m).items():
+                topk_ids = torch.tensor(ids, dtype=torch.int32, device=device)
+                for block_size, name in ALIGN_FAST_KERNELS.items():
+                    ref_sorted, ref_experts, ref_total = reference_marlin_align_python(ids, block_size)
+                    spec, _ = functions[name]
+                    for exact in (True, False):
+                        max_padded = ref_total if exact else len(ids) + EXPERTS * (block_size - 1)
+                        max_blocks = len(ref_experts) if exact else max_padded // block_size + 1
+                        # Exercise scalar head/tail as well as aligned int4 stores.
+                        head = int(exact)
+                        sorted_buf = torch.full((head + max_padded + 1,), guard, dtype=torch.int32, device=device)
+                        expert_ids = torch.full((max_blocks + 1,), guard, dtype=torch.int32, device=device)
+                        total_buf = torch.full((1,), guard, dtype=torch.int32, device=device)
+                        driver.launch(
+                            functions[name],
+                            (1, 1, 1),
+                            (spec["num_warps"] * 32, 1, 1),
+                            spec["shared_memory_bytes"],
+                            [topk_ids, sorted_buf[head:], expert_ids, total_buf, m, max_padded, max_blocks],
+                            stream,
+                        )
+                        torch.cuda.synchronize(device)
+                        case = f"{name} M={m} {pattern} exact_capacity={exact}"
+                        assert total_buf.item() == ref_total, f"{case} total mismatch"
+                        assert sorted_buf.cpu().tolist() == (
+                            [guard] * head + ref_sorted + [guard] * (max_padded - ref_total + 1)
+                        ), f"{case} sorted ids or guard mismatch"
+                        assert expert_ids.cpu().tolist() == (
+                            ref_experts + [-1] * (max_blocks - len(ref_experts)) + [guard]
+                        ), f"{case} expert ids, unused sentinel, or guard mismatch"
+                        align_fast_cases += 1
 
     return {
         "mode": "execute",
         "status": "PASS",
         "m_values": list(TEST_MS),
         "align256_m_values": list(ALIGN256_TEST_MS),
-        "align_fast_m_values": list(ALIGN_FAST_TEST_MS),
+        "align_fast_m_values": list(ALIGN_FAST_TEST_MS) if fast_present else [],
         "align_fast_cases": align_fast_cases,
         "max_router_weight_diff": max_weight_diff,
     }

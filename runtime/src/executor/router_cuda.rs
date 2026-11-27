@@ -202,6 +202,38 @@ impl<'ctx> RouterCudaBackend<'ctx> {
         self.specs.contains_key(ALIGN_CHUNK256_KERNEL)
     }
 
+    pub fn has_marlin_align_fast(&self) -> bool {
+        self.specs.contains_key(ALIGN_FAST_8_KERNEL)
+            && self.specs.contains_key(ALIGN_FAST_16_KERNEL)
+            && self.specs.contains_key(ALIGN_FAST_32_KERNEL)
+    }
+
+    pub fn fast_align_kernel_name(block_size: u32) -> Result<&'static str, ExecutorError> {
+        match block_size {
+            8 => Ok(ALIGN_FAST_8_KERNEL),
+            16 => Ok(ALIGN_FAST_16_KERNEL),
+            32 => Ok(ALIGN_FAST_32_KERNEL),
+            _ => Err(ExecutorError::Manifest(format!(
+                "unsupported Qwen fast MoE align block size {block_size} (expected 8, 16, or 32)"
+            ))),
+        }
+    }
+
+    pub fn launch_marlin_align_fast(
+        &self,
+        stream: &Stream<'ctx>,
+        block_size: u32,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        let name = Self::fast_align_kernel_name(block_size)?;
+        if !self.specs.contains_key(name) {
+            return Err(ExecutorError::Manifest(format!(
+                "router_cuda kernel set is missing {name}; rebuild router_cuda for fast/large-chunk MoE alignment"
+            )));
+        }
+        self.launch(stream, name, 1, arguments)
+    }
+
     pub fn launch_marlin_align_chunk256(
         &self,
         stream: &Stream<'ctx>,

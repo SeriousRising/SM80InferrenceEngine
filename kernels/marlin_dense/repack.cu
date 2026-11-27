@@ -62,6 +62,7 @@ __device__ __forceinline__ uint32_t quantize_bf16_pair(uint32_t bits, float scal
 extern "C" __global__ __launch_bounds__(128) void marlin_dense_quantize_bf16_rows(
     const uint16_t* __restrict__ input, int8_t* __restrict__ output_q,
     float* __restrict__ output_scales, int size_n, int size_k) {
+  if (size_n <= 0 || size_k <= 0) return;
   const unsigned n = blockIdx.x;
   if (n >= static_cast<unsigned>(size_n)) return;
   const size_t row_offset = static_cast<size_t>(n) * size_k;

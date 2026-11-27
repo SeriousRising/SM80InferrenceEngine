@@ -208,6 +208,19 @@ def check_quantization(driver, functions, stream, device):
     check("unaligned output", edge, output_offset=1)
     check("odd row width", edge[:, :7].contiguous())
 
+    # Invalid dimensions (size_n <= 0 or size_k <= 0) must be a clean no-op leaving outputs untouched.
+    guard_in = torch.ones(16, dtype=torch.bfloat16, device=device)
+    for bad_n, bad_k in ((0, 8), (-1, 8), (2, 0), (2, -1)):
+        guard_q = torch.full((16,), 77, dtype=torch.int8, device=device)
+        guard_s = torch.full((4,), -123.5, dtype=torch.float32, device=device)
+        launch(
+            driver, functions, "marlin_dense_quantize_bf16_rows",
+            (2, 1, 1), 128, 0, [guard_in, guard_q, guard_s, bad_n, bad_k], stream,
+        )
+        torch.cuda.synchronize()
+        assert torch.all(guard_q == 77), f"invalid ({bad_n}, {bad_k}) modified output_q"
+        assert torch.all(guard_s == -123.5), f"invalid ({bad_n}, {bad_k}) modified output_scales"
+
 
 def repack(driver, functions, weight_i8, scales_f32, sms, stream):
     """The executor's load-time conversion, launched exactly as in
