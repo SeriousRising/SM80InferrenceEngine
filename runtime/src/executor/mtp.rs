@@ -709,6 +709,14 @@ impl<'ctx> MtpDrafter<'ctx> {
         false
     }
 
+    pub fn max_decode_tokens(&self) -> usize {
+        self.executor.max_decode_tokens()
+    }
+
+    pub fn max_drafts(&self) -> usize {
+        self.executor.max_decode_tokens() - 1
+    }
+
     pub fn base_position(&self) -> i64 {
         self.base_position
     }
@@ -825,9 +833,10 @@ impl<'ctx> MtpDrafter<'ctx> {
         on_draft: &mut dyn FnMut(&[i32]),
         prompt: bool,
     ) -> Result<DraftRound, ExecutorError> {
-        if drafts == 0 || drafts > MAX_DRAFTS {
+        let max_drafts = self.max_drafts();
+        if drafts == 0 || drafts > max_drafts {
             return Err(ExecutorError::InvalidBatch(format!(
-                "draft count must be in 1..={MAX_DRAFTS}"
+                "draft count must be in 1..={max_drafts}"
             )));
         }
         let mut steps = vec![self.absorb_inner(next_token_ids, target_multi, prompt)?];
@@ -1059,6 +1068,14 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
     /// True when `--mtp-single-graph` is enabled on the underlying drafter executor.
     pub fn single_graph_active(&self) -> bool {
         self.executor.mtp_single_graph_active()
+    }
+
+    pub fn max_decode_tokens(&self) -> usize {
+        self.executor.max_decode_tokens()
+    }
+
+    pub fn max_drafts(&self) -> usize {
+        self.executor.max_decode_tokens() - 1
     }
 
     /// Phases of every [`Self::draft_next_round`] call since the last take.
@@ -1520,9 +1537,10 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         draft_count: usize,
         kind: StepKind,
     ) -> Result<Vec<Vec<i32>>, ExecutorError> {
-        if draft_count == 0 || draft_count > MAX_DRAFTS {
+        let max_drafts = self.max_drafts();
+        if draft_count == 0 || draft_count > max_drafts {
             return Err(ExecutorError::InvalidBatch(format!(
-                "draft count must be in 1..={MAX_DRAFTS}"
+                "draft count must be in 1..={max_drafts}"
             )));
         }
         if kind == StepKind::GenerationDecode
@@ -1627,9 +1645,10 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 "a batched draft chain needs 1..={MAX_REQUESTS} requests"
             )));
         }
-        if draft_count == 0 || draft_count > MAX_DRAFTS {
+        let max_drafts = self.max_drafts();
+        if draft_count == 0 || draft_count > max_drafts {
             return Err(ExecutorError::InvalidBatch(format!(
-                "draft count must be in 1..={MAX_DRAFTS}"
+                "draft count must be in 1..={max_drafts}"
             )));
         }
         let mut drafts: Vec<Vec<i32>> = absorbed
@@ -1742,9 +1761,10 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         draft_count: usize,
         on_draft: &mut dyn FnMut(Request, &[i32]),
     ) -> Result<Vec<Vec<i32>>, ExecutorError> {
-        if draft_count == 0 || draft_count > MAX_DRAFTS {
+        let max_drafts = self.max_drafts();
+        if draft_count == 0 || draft_count > max_drafts {
             return Err(ExecutorError::InvalidBatch(format!(
-                "draft count must be in 1..={MAX_DRAFTS}"
+                "draft count must be in 1..={max_drafts}"
             )));
         }
         let mut next_ids: Vec<Vec<i64>> = Vec::with_capacity(inputs.len());

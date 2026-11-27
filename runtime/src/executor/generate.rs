@@ -4,8 +4,8 @@ use std::time::Instant;
 use crate::ple::{PlePrefetcher, PrefetchRequest};
 
 use super::mtp::{
-    Accepted, BatchedMtpDrafter, DraftBatchInput, DraftNextInput, ForcedRows, MAX_DRAFTS,
-    MtpDrafter, TargetMulti, forced_accept, forced_rows_of, greedy_accept,
+    Accepted, BatchedMtpDrafter, DraftBatchInput, DraftNextInput, ForcedRows, MtpDrafter,
+    TargetMulti, forced_accept, forced_rows_of, greedy_accept,
 };
 use super::{
     DecodeRequest, ExecutorError, Layer0Executor, OverlapPeerCopy, PeerPayloadHandle, Request,
@@ -3353,7 +3353,12 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             log_graph_steps(0, &self.rank0);
             log_graph_steps(1, &self.rank1);
         }
-        check_verify_inputs(inputs, forced)?;
+        check_verify_inputs(
+            inputs,
+            forced,
+            self.max_decode_tokens().saturating_sub(1),
+            self.max_step_tokens(),
+        )?;
         match self.verify_step_inner(inputs, forced) {
             Ok(outcomes) => Ok(outcomes),
             Err(error) => {
@@ -3388,7 +3393,12 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             log_graph_steps(0, &self.rank0);
             log_graph_steps(1, &self.rank1);
         }
-        check_verify_inputs(inputs, forced)?;
+        check_verify_inputs(
+            inputs,
+            forced,
+            self.max_decode_tokens().saturating_sub(1),
+            self.max_step_tokens(),
+        )?;
         let peer = self.payload_mode == PpPayloadMode::Peer;
         match verify_rank0_stage_on(&mut self.rank0, peer, inputs, forced) {
             Ok(pending) => Ok(pending),
@@ -3467,7 +3477,12 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             log_graph_steps(0, &self.rank0);
             log_graph_steps(1, &self.rank1);
         }
-        check_verify_inputs(start_inputs, start_forced)?;
+        check_verify_inputs(
+            start_inputs,
+            start_forced,
+            self.max_decode_tokens().saturating_sub(1),
+            self.max_step_tokens(),
+        )?;
         if finish_drafter_slots.len() != finish.requests().len() {
             return Err(ExecutorError::InvalidBatch(
                 "pipelined verify needs one drafter slot per finished request".to_owned(),
@@ -3631,7 +3646,12 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         verify_forced: &[ForcedRows],
         draft_count: usize,
     ) -> Result<(PendingVerify, Vec<(i32, Vec<i32>)>), ExecutorError> {
-        check_verify_inputs(verify_inputs, verify_forced)?;
+        check_verify_inputs(
+            verify_inputs,
+            verify_forced,
+            self.max_decode_tokens().saturating_sub(1),
+            self.max_step_tokens(),
+        )?;
         if let Some(staged) = self.prefill_overlap.staged() {
             if verify_inputs
                 .iter()
@@ -4236,6 +4256,18 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         &self.rank0
     }
 
+    pub fn max_decode_tokens(&self) -> usize {
+        self.rank0
+            .max_decode_tokens()
+            .min(self.rank1.max_decode_tokens())
+    }
+
+    pub fn max_step_tokens(&self) -> usize {
+        self.rank0
+            .max_step_tokens()
+            .min(self.rank1.max_step_tokens())
+    }
+
     #[cfg(test)]
     pub(crate) fn rank1_executor(&self) -> &Layer0Executor<'ctx1> {
         &self.rank1
@@ -4243,11 +4275,13 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
 }
 
 /// The shared shape contract of every batched verify entry point:
-/// 1..=16 requests, one uniform draft count in `1..=MAX_DRAFTS`, at
-/// most `MAX_FLAT_ROWS` flattened rows.
+/// 1..=16 requests, one uniform draft count in `1..=max_drafts`, at
+/// most `max_flat_rows` flattened rows.
 fn check_verify_inputs(
     inputs: &[(BatchedRequest, i64, &[i32])],
     forced: &[ForcedRows],
+    max_drafts: usize,
+    max_flat_rows: usize,
 ) -> Result<(), ExecutorError> {
     if !forced.is_empty() && forced.len() != inputs.len() {
         return Err(ExecutorError::InvalidBatch(format!(
@@ -4263,15 +4297,14 @@ fn check_verify_inputs(
         )));
     }
     let drafts = inputs[0].2.len();
-    if drafts == 0 || drafts > MAX_DRAFTS || inputs.iter().any(|(_, _, d)| d.len() != drafts) {
+    if drafts == 0 || drafts > max_drafts || inputs.iter().any(|(_, _, d)| d.len() != drafts) {
         return Err(ExecutorError::InvalidBatch(format!(
-            "a batched verify step needs a uniform draft count in 1..={MAX_DRAFTS}"
+            "a batched verify step needs a uniform draft count in 1..={max_drafts}"
         )));
     }
-    if inputs.len() * (drafts + 1) > super::MAX_FLAT_ROWS {
+    if inputs.len() * (drafts + 1) > max_flat_rows {
         return Err(ExecutorError::InvalidBatch(format!(
-            "a batched verify step needs at most {} flattened rows, got {}",
-            super::MAX_FLAT_ROWS,
+            "a batched verify step needs at most {max_flat_rows} flattened rows, got {}",
             inputs.len() * (drafts + 1)
         )));
     }

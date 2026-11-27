@@ -125,3 +125,28 @@ def gdn_restore_conv_kernel(
             tl.load(snapshot_ptr + row * CONV_DIM * 3 + channel * 3 + column, mask=mask),
             mask=mask,
         )
+
+
+@triton.jit
+def qsa_ring_snapshot_kernel(
+    qkv_ptr,
+    token_request_ptr,
+    query_start_ptr,
+    request_slot_ptr,
+    snapshot_ptr,
+    QKV_STRIDE: tl.constexpr,
+    K_OFFSET: tl.constexpr,
+    D: tl.constexpr,
+    MAX_TOKENS: tl.constexpr,
+):
+    # Wave Q27: Per-(slot, local_token) snapshot of raw QSA indexer keys for extended
+    # decode steps (> 5 tokens per request), avoiding RING=8 in-step/rollback aliasing.
+    token = tl.program_id(0).to(tl.int64)
+    dims = tl.arange(0, D)
+    request = tl.load(token_request_ptr + token)
+    start = tl.load(query_start_ptr + request).to(tl.int64)
+    slot = tl.load(request_slot_ptr + request).to(tl.int64)
+    local = token - start
+    if local < MAX_TOKENS:
+        val = tl.load(qkv_ptr + token * QKV_STRIDE + K_OFFSET + dims)
+        tl.store(snapshot_ptr + (slot * MAX_TOKENS + local) * D + dims, val)

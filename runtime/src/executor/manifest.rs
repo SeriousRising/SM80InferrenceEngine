@@ -83,11 +83,11 @@ impl KernelManifest {
         let manifest = Self::parse_any(text)?;
         // Layer-0 builds have 18 kernels, PLE, MoE alignment, the final-head argmax, two
         // BF16 GEMV split-K stages, five fused-HC stages, two fused-GDN stages, three
-        // chunk-prefill GDN stages, the small-GEMM split-K stage, the commit restore and the
-        // drafter's hidden norm.
-        if manifest.native_cuda || !(18..=37).contains(&manifest.kernels.len()) {
+        // chunk-prefill GDN stages, the small-GEMM split-K stage, the commit restore, the
+        // drafter's hidden norm, and up to five optional Wave Q27 k8 entries.
+        if manifest.native_cuda || !(18..=42).contains(&manifest.kernels.len()) {
             return Err(ExecutorError::Manifest(format!(
-                "expected 18..=37 kernels, found {}",
+                "expected 18..=42 kernels, found {}",
                 manifest.kernels.len()
             )));
         }

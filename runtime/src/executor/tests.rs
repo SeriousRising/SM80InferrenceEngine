@@ -14848,6 +14848,7 @@ fn small_gemm_mode_is_part_of_the_graph_key() {
                     qsa_contiguous_full80: false,
                     qsa_contiguous_pages: false,
                     qsa_uniform_five: false,
+                    qsa_extended_ring: false,
                 },
             )
             .unwrap()
@@ -18554,6 +18555,8 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         gdn_chunk_cuda: false,
         small_gemm_fused: false,
         flat: 256,
+        decode_slot_stride: MAX_TOKENS,
+        max_decode_flat: MAX_STEP_TOKENS,
         slim: false,
         splitk_partials_elems: MOE_SPLITS * 256 * 10 * HIDDEN_SIZE,
         prefill_last_logits_compact: false,
@@ -18568,6 +18571,8 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         gdn_chunk_cuda: false,
         small_gemm_fused: false,
         flat: 80,
+        decode_slot_stride: MAX_TOKENS,
+        max_decode_flat: MAX_STEP_TOKENS,
         slim: false,
         splitk_partials_elems: MOE_SPLITS * 80 * 10 * HIDDEN_SIZE,
         prefill_last_logits_compact: false,
@@ -21810,6 +21815,8 @@ fn qwen_wave_q15_chunk4096_vram_compat_and_mock_prefill() {
                 gdn_chunk_cuda: true,
                 small_gemm_fused: false,
                 flat: rows,
+                decode_slot_stride: MAX_TOKENS,
+                max_decode_flat: MAX_STEP_TOKENS,
                 slim: true,
                 splitk_partials_elems: (rows * HC_STREAMS * 16)
                     .max(32 * GEMV_MAX_M as usize * HIDDEN_SIZE),
@@ -23596,6 +23603,8 @@ fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging()
         gdn_chunk_cuda: false,
         small_gemm_fused: false,
         flat: MAX_LARGE_STEP_TOKENS,
+        decode_slot_stride: MAX_TOKENS,
+        max_decode_flat: MAX_STEP_TOKENS,
         slim: true,
         splitk_partials_elems: 1,
         prefill_last_logits_compact: true,
@@ -23611,6 +23620,8 @@ fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging()
         gdn_chunk_cuda: false,
         small_gemm_fused: false,
         flat: MAX_LARGE_STEP_TOKENS,
+        decode_slot_stride: MAX_TOKENS,
+        max_decode_flat: MAX_STEP_TOKENS,
         slim: true,
         splitk_partials_elems: 1,
         prefill_last_logits_compact: true,
@@ -25972,6 +25983,428 @@ fn qwen_moe_m8_grid4_load_validation_and_backend_wiring() {
     )
     .unwrap();
     assert!(exec.marlin_fast.as_ref().expect("marlin_fast").m8_grid4);
+}
+
+fn kernels_with_k8() -> Directory {
+    let directory = kernels();
+    let manifest_path = directory.0.join("manifest.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let list = doc["kernels"].as_array_mut().unwrap();
+    let find_clone = |list: &[serde_json::Value], name: &str| {
+        list.iter()
+            .find(|k| k["name"].as_str() == Some(name))
+            .unwrap()
+            .clone()
+    };
+    let mut add_cloned = |src_name: &str, dst_name: &str, key: &str, val: u64| {
+        let mut entry = find_clone(list, src_name);
+        let cubin_name = format!("{dst_name}.cubin");
+        let image = format!("mock cubin for {cubin_name}");
+        std::fs::write(directory.0.join(&cubin_name), &image).unwrap();
+        entry["name"] = serde_json::json!(dst_name);
+        entry["cubin"] = serde_json::json!(cubin_name);
+        entry["ptx"] = serde_json::json!(format!("{dst_name}.ptx"));
+        entry["sha256"] = serde_json::json!(digest_hex(sha256(image.as_bytes()).as_bytes()));
+        entry["constexprs"][key] = serde_json::json!(val);
+        if let Some(obj) = entry.as_object_mut() {
+            obj.remove("variants");
+        }
+        list.push(entry);
+    };
+    add_cloned(
+        "gdn_conv_history",
+        "gdn_conv_history_k8",
+        "SNAPSHOT_TOKENS",
+        8,
+    );
+    add_cloned(
+        "gdn_restore_conv",
+        "gdn_restore_conv_k8",
+        "SNAPSHOT_TOKENS",
+        8,
+    );
+    add_cloned("ple_short_conv", "ple_short_conv_k8", "MAX_TOKENS", 8);
+    add_cloned("ple_final_history", "ple_final_history_k8", "MAX_TOKENS", 8);
+
+    let ring_hidden = find_clone(list, "gdn_conv_history")["hidden_arguments"].clone();
+    let ring_image = b"mock cubin for qsa_ring_snapshot_k8.cubin";
+    std::fs::write(directory.0.join("qsa_ring_snapshot_k8.cubin"), ring_image).unwrap();
+    list.push(serde_json::json!({
+        "name": "qsa_ring_snapshot_k8",
+        "entry_symbol": "qsa_ring_snapshot_kernel",
+        "arguments": [
+            {"name": "qkv_ptr", "type": "*bf16"},
+            {"name": "token_request_ptr", "type": "*i32"},
+            {"name": "query_start_ptr", "type": "*i32"},
+            {"name": "request_slot_ptr", "type": "*i32"},
+            {"name": "snapshot_ptr", "type": "*bf16"}
+        ],
+        "hidden_arguments": ring_hidden,
+        "constexprs": {"QKV_STRIDE": 13952, "K_OFFSET": 13824, "D": 128, "MAX_TOKENS": 8},
+        "num_warps": 2,
+        "num_stages": 2,
+        "shared_memory_bytes": 0,
+        "grid": "(M, 1, 1)",
+        "cubin": "qsa_ring_snapshot_k8.cubin",
+        "ptx": "qsa_ring_snapshot_k8.ptx",
+        "sha256": digest_hex(sha256(ring_image).as_bytes())
+    }));
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    directory
+}
+
+fn gdn_cuda_kernels_k8() -> Directory {
+    let directory = gdn_cuda_kernels_v2(true, true);
+    let manifest_path = directory.0.join("manifest.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let list = doc["kernels"].as_array_mut().unwrap();
+    let mut rec_k8 = list
+        .iter()
+        .find(|k| k["name"].as_str() == Some("gdn_recurrent_warp"))
+        .unwrap()
+        .clone();
+    rec_k8["name"] = serde_json::json!("gdn_recurrent_warp_k8");
+    rec_k8["entry_symbol"] = serde_json::json!("gdn_recurrent_warp_k8");
+    rec_k8["constexprs"]["SEQLEN"] = serde_json::json!(8);
+    rec_k8["constexprs"]["SNAPSHOT_TOKENS"] = serde_json::json!(8);
+    rec_k8["constexprs"]["STRIDE_STATE_INDICES"] = serde_json::json!(8);
+    list.push(rec_k8);
+
+    let mut conv_k8 = list
+        .iter()
+        .find(|k| k["name"].as_str() == Some("gdn_conv_prepare_ba_cuda"))
+        .unwrap()
+        .clone();
+    conv_k8["name"] = serde_json::json!("gdn_conv_prepare_ba_k8_cuda");
+    conv_k8["entry_symbol"] = serde_json::json!("gdn_conv_prepare_ba_k8_cuda");
+    conv_k8["constexprs"]["SEQLEN"] = serde_json::json!(8);
+    conv_k8["constexprs"]["SNAPSHOT_TOKENS"] = serde_json::json!(8);
+    conv_k8["constexprs"]["STRIDE_STATE_INDICES"] = serde_json::json!(8);
+    list.push(conv_k8);
+
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    directory
+}
+
+#[test]
+fn wave_q27_extended_mtp_vram_gates_k8_dispatch_qsa_ring_and_rollback() {
+    mock::reset();
+    let legacy_layer0 = kernels();
+    let k8_layer0 = kernels_with_k8();
+    let legacy_gdn_cuda = gdn_cuda_kernels_v2(true, true);
+    let k8_gdn_cuda = gdn_cuda_kernels_k8();
+    let qsa_dir = qsa_kernels();
+    let hybrid_pkg = hybrid_package_through(3, true);
+    let embed_dir = embedding_directory();
+
+    let ctx = context();
+    let base_opts = |gdn_dir: &Directory, max_decode: Option<usize>| ExecutorOptions {
+        pipeline_payload: true,
+        gdn_kernels: GdnKernels::CudaWarp,
+        gdn_decode_fast: true,
+        gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        max_context: Some(256),
+        slots: Some(4),
+        max_decode_tokens: max_decode,
+        ..ple_options(&hybrid_pkg, &embed_dir)
+    };
+
+    // 1) 0 B extra VRAM invariant + legacy k5 pack compatibility when max_decode_tokens is None or Some(5).
+    let exec_none = load_range(
+        &ctx,
+        &hybrid_pkg,
+        &legacy_layer0,
+        &base_opts(&legacy_gdn_cuda, None),
+    )
+    .unwrap();
+    let exec_five = load_range(
+        &ctx,
+        &hybrid_pkg,
+        &legacy_layer0,
+        &base_opts(&legacy_gdn_cuda, Some(5)),
+    )
+    .unwrap();
+    assert_eq!(exec_none.max_decode_tokens(), 5);
+    assert_eq!(exec_five.max_decode_tokens(), 5);
+    assert_eq!(
+        exec_none.footprint(),
+        exec_five.footprint(),
+        "None and Some(5) must have 0 B VRAM delta"
+    );
+
+    // 2) Load-time gates for extended decode tokens (> 5).
+    assert!(
+        load_range(
+            &ctx,
+            &hybrid_pkg,
+            &k8_layer0,
+            &base_opts(&k8_gdn_cuda, Some(4))
+        )
+        .is_err()
+    );
+    assert!(
+        load_range(
+            &ctx,
+            &hybrid_pkg,
+            &k8_layer0,
+            &base_opts(&k8_gdn_cuda, Some(9))
+        )
+        .is_err()
+    );
+    let mut no_fast = base_opts(&k8_gdn_cuda, Some(8));
+    no_fast.gdn_decode_fast = false;
+    assert!(
+        load_range(&ctx, &hybrid_pkg, &k8_layer0, &no_fast).is_err(),
+        "max_decode_tokens > 5 must require --gdn-decode-fast"
+    );
+    let mut legacy_gdn_mode = base_opts(&k8_gdn_cuda, Some(8));
+    legacy_gdn_mode.gdn_kernels = GdnKernels::Legacy;
+    legacy_gdn_mode.gdn_decode_fast = false;
+    assert!(
+        load_range(&ctx, &hybrid_pkg, &k8_layer0, &legacy_gdn_mode).is_err(),
+        "max_decode_tokens > 5 must require cuda-* GDN kernels"
+    );
+    assert!(
+        load_range(
+            &ctx,
+            &hybrid_pkg,
+            &k8_layer0,
+            &base_opts(&legacy_gdn_cuda, Some(8))
+        )
+        .is_err(),
+        "max_decode_tokens > 5 must reject legacy gdn_cuda pack missing k8 kernels"
+    );
+    assert!(
+        load_range(
+            &ctx,
+            &hybrid_pkg,
+            &legacy_layer0,
+            &base_opts(&k8_gdn_cuda, Some(8))
+        )
+        .is_err(),
+        "max_decode_tokens > 5 must reject legacy layer0 pack missing k8 kernels"
+    );
+
+    // 3) Extended k8 executor: k8 dispatch, QSA ring snapshot deferral only for T > 5,
+    //    partial-accept rollback for T = 6, 7, 8, and CUDA graph capture/replay.
+    let mut k8_opts = base_opts(&k8_gdn_cuda, Some(8));
+    k8_opts.cuda_graph = true;
+    let mut exec = load_range(&ctx, &hybrid_pkg, &k8_layer0, &k8_opts).unwrap();
+    assert_eq!(exec.max_decode_tokens(), 8);
+    assert!(exec.footprint().gdn_state > exec_none.footprint().gdn_state);
+    assert!(exec.footprint().ple_state > exec_none.footprint().ple_state);
+    assert!(exec.footprint().qsa_cache > exec_none.footprint().qsa_cache);
+
+    let req = exec.acquire().unwrap();
+    exec.initialize_fresh(req).unwrap();
+
+    // T = 5 decode step on k8 executor: uses k8 GDN/PLE stride-8 kernels, but NO QSA ring snapshot.
+    mock::clear_launches();
+    let (_, _) = exec.step_generation_timed(&[decode(req, 5)]).unwrap();
+    let launches_5 = mock::launches();
+    assert!(
+        launches_5
+            .iter()
+            .any(|l| l.name == "gdn_conv_prepare_ba_k8_cuda")
+    );
+    assert!(launches_5.iter().any(|l| l.name == "gdn_recurrent_warp_k8"));
+    assert!(
+        launches_5
+            .iter()
+            .any(|l| l.name == "ple_short_conv_k8_kernel" || l.name == "ple_short_conv_kernel")
+    );
+    assert!(
+        !launches_5
+            .iter()
+            .any(|l| l.name == "qsa_ring_snapshot_kernel"),
+        "T <= 5 must NOT launch qsa_ring_snapshot_kernel"
+    );
+    exec.commit(req, 2).unwrap(); // committed_position = 2 (next first_pos = 3, pos % 4 == 3!)
+    assert_eq!(exec.committed_position(req).unwrap(), 2);
+
+    // T = 6, 7, 8 decode steps (covering pos % 4 == 3, 1, 2) + partial-accept rollback + graph replay!
+    let mut saw_t8_replay = false;
+    for (tokens, accept_idx) in [(6usize, 4usize), (7, 5), (8, 6), (8, 0), (8, 7)] {
+        let before_pos = exec.committed_position(req).unwrap();
+        mock::clear_launches();
+        let (out, timing) = exec.step_generation_timed(&[decode(req, tokens)]).unwrap();
+        assert_eq!(out.requests.len(), 1);
+        let launches = mock::launches();
+        if timing.graph.replay {
+            if tokens == 8 {
+                saw_t8_replay = true;
+            }
+        } else {
+            assert!(
+                launches
+                    .iter()
+                    .any(|l| l.name == "gdn_conv_prepare_ba_k8_cuda"),
+                "T={tokens} must dispatch gdn_conv_prepare_ba_k8_cuda"
+            );
+            assert!(
+                launches.iter().any(|l| l.name == "gdn_recurrent_warp_k8"),
+                "T={tokens} must dispatch gdn_recurrent_warp_k8"
+            );
+            assert!(
+                launches
+                    .iter()
+                    .any(|l| l.name == "qsa_ring_snapshot_kernel"),
+                "T={tokens} (>5) must defer QSA ring via qsa_ring_snapshot_kernel"
+            );
+        }
+        mock::clear_launches();
+        exec.commit(req, accept_idx).unwrap();
+        let commit_launches = mock::launches();
+        assert!(
+            commit_launches
+                .iter()
+                .any(|l| l.name == "gdn_restore_conv_kernel"),
+            "commit on k8 executor must launch gdn_restore_conv_k8 (entry gdn_restore_conv_kernel)"
+        );
+        assert_eq!(
+            exec.committed_position(req).unwrap(),
+            before_pos + accept_idx as i64 + 1,
+            "committed_position must advance by accepted + 1 for T={tokens}, accept={accept_idx}"
+        );
+    }
+    assert!(
+        saw_t8_replay,
+        "repeated T=8 decode step must replay its CUDA graph"
+    );
+    exec.release(req).unwrap();
+
+    // 4) Full 7-draft (8-verify-token) BatchedMtpBackend roundtrip with c1_draft_count = Some(7),
+    //    draft_count = 4, exercising c1 (7 drafts) -> c2 joiner (normalized to 4) -> c1 (7 drafts).
+    let r0_pkg = hybrid_package_through(23, true);
+    let r1_pkg = rank1_package();
+    let (glue_dir, glue_records) = mtp_glue_directory();
+    let mtp_pkg = mtp_package(&glue_records);
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+    let r0 = load_range(
+        ctx0,
+        &r0_pkg,
+        &k8_layer0,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(k8_gdn_cuda.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            ..ple_options(&r0_pkg, &embed_dir)
+        },
+    )
+    .unwrap();
+    let r1 = load_range(
+        ctx1,
+        &r1_pkg,
+        &k8_layer0,
+        &ExecutorOptions {
+            final_head: true,
+            head_multi: true,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(k8_gdn_cuda.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let d_opts = ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        max_context: Some(256),
+        slots: Some(4),
+        max_decode_tokens: Some(8),
+        ..ple_options(&mtp_pkg, &glue_dir)
+    };
+    let d_host = d_opts.host_tensors.clone().unwrap();
+    let mut d_exec = load_range(ctx1, &mtp_pkg, &k8_layer0, &d_opts).unwrap();
+    d_exec
+        .install_shared_lm_head(r1.shared_lm_head().unwrap())
+        .unwrap();
+    let drafter = super::mtp::BatchedMtpDrafter::new(d_exec, d_host).unwrap();
+    let generator = generate::BatchedGenerator::new(r0, r1).unwrap();
+    assert_eq!(generator.max_decode_tokens(), 8);
+    assert_eq!(drafter.max_decode_tokens(), 8);
+
+    use crate::serve::engine::{BatchBackend, BatchedMtpBackend};
+    let mut backend = BatchedMtpBackend::new(generator, drafter, 4)
+        .unwrap()
+        .with_c1_draft_count(Some(7))
+        .unwrap();
+    assert_eq!(backend.draft_count(), 4);
+    assert_eq!(backend.max_draft_count(), 7);
+    assert!(backend.variable_draft_lengths());
+
+    // c1 solo request gets 7 drafts after prefill and stays at 7 drafts across verify rounds.
+    let slot_a = backend.admit().unwrap();
+    let (tok_a, drafts_a) = backend
+        .prefill_chunk_mtp(slot_a, &[1, 2, 3, 4], None, true)
+        .unwrap();
+    assert_eq!(drafts_a.len(), 7, "c1 prefill must propose 7 drafts");
+    let out_c1 = backend
+        .mtp_round(&[(slot_a, i64::from(tok_a), drafts_a)], &[])
+        .unwrap();
+    assert_eq!(
+        out_c1[0].next_drafts.len(),
+        7,
+        "c1 verify round must propose 7 drafts"
+    );
+    let tok_a = *out_c1[0].emitted.last().unwrap();
+    let drafts_a_7 = out_c1[0].next_drafts.clone();
+
+    // c2 joiner arrives: gets 4 drafts, mixed [7, 4] batch normalizes to 4 and drafts 4 for both.
+    let slot_b = backend.admit().unwrap();
+    let (tok_b, drafts_b) = backend
+        .prefill_chunk_mtp(slot_b, &[2, 3, 4, 5], None, true)
+        .unwrap();
+    assert_eq!(drafts_b.len(), 4, "c2 joiner prefill must propose 4 drafts");
+    let out_c2 = backend
+        .mtp_round(
+            &[
+                (slot_a, i64::from(tok_a), drafts_a_7),
+                (slot_b, i64::from(tok_b), drafts_b),
+            ],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        out_c2[0].next_drafts.len(),
+        4,
+        "c2 round must drop slot A to 4 drafts"
+    );
+    assert_eq!(
+        out_c2[1].next_drafts.len(),
+        4,
+        "c2 round must keep slot B at 4 drafts"
+    );
+    let tok_a = *out_c2[0].emitted.last().unwrap();
+    let drafts_a_4 = out_c2[0].next_drafts.clone();
+
+    // Release B -> back to c1: A verifies its 4 drafts and resumes drafting 7 drafts!
+    backend.release(slot_b).unwrap();
+    let out_back_c1 = backend
+        .mtp_round(&[(slot_a, i64::from(tok_a), drafts_a_4)], &[])
+        .unwrap();
+    assert_eq!(
+        out_back_c1[0].next_drafts.len(),
+        7,
+        "returning to c1 must restore 7 drafts"
+    );
+    backend.release(slot_a).unwrap();
 }
 mod parallel_qsa;
 mod sampling;

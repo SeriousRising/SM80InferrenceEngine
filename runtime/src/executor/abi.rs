@@ -52,6 +52,11 @@ pub(crate) const CUDA_WARP_GDN_KERNEL_NAMES: [&str; 3] = [
     "gdn_conv_final_state",
 ];
 
+/// Wave Q27 optional k8 rollback/PLE/QSA-ring kernels (required only when `max_decode_tokens > 5`).
+pub(crate) const K8_GDN_KERNEL_NAMES: [&str; 2] = ["gdn_conv_history_k8", "gdn_restore_conv_k8"];
+pub(crate) const K8_PLE_KERNEL_NAMES: [&str; 2] = ["ple_short_conv_k8", "ple_final_history_k8"];
+pub(crate) const K8_QSA_RING_KERNEL_NAMES: [&str; 1] = ["qsa_ring_snapshot_k8"];
+
 pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
     const HC_COMBINE: &[(&str, &str)] = &[
         ("streams_ptr", "*bf16"),
@@ -317,10 +322,18 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         ("state_indices_ptr", "*i32"),
         ("query_start_ptr", "*i32"),
     ];
+    const QSA_RING_SNAPSHOT: &[(&str, &str)] = &[
+        ("qkv_ptr", "*bf16"),
+        ("token_request_ptr", "*i32"),
+        ("query_start_ptr", "*i32"),
+        ("request_slot_ptr", "*i32"),
+        ("snapshot_ptr", "*bf16"),
+    ];
     match name {
         "ple_gate" => Some(PLE_GATE),
-        "ple_short_conv" => Some(PLE_SHORT_CONV),
-        "ple_final_history" => Some(PLE_FINAL_HISTORY),
+        "ple_short_conv" | "ple_short_conv_k8" => Some(PLE_SHORT_CONV),
+        "ple_final_history" | "ple_final_history_k8" => Some(PLE_FINAL_HISTORY),
+        "qsa_ring_snapshot_k8" => Some(QSA_RING_SNAPSHOT),
         "hc_combine" => Some(HC_COMBINE),
         "hc_gemma_rms_norm" => Some(HC_NORM),
         "hc_combine_norm" => Some(HC_COMBINE_NORM),
@@ -336,8 +349,8 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
         "hc_gated_mix_chunks" => Some(GATED_MIX),
         "w8a16_gemm" => Some(W8A16),
         "causal_conv1d_update" => Some(CONV),
-        "gdn_conv_history" => Some(HISTORY),
-        "gdn_restore_conv" => Some(&[
+        "gdn_conv_history" | "gdn_conv_history_k8" => Some(HISTORY),
+        "gdn_restore_conv" | "gdn_restore_conv_k8" => Some(&[
             ("snapshot_ptr", "*bf16"),
             ("conv_state_ptr", "*bf16"),
             ("slots", "u64"),

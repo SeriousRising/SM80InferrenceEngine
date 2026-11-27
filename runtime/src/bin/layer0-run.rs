@@ -16,11 +16,12 @@ use sm80_runtime::executor::perf::{
 };
 use sm80_runtime::executor::replay::{ReplayEnvelope, ReplayOptions, run_capture_replay};
 use sm80_runtime::executor::{
-    ExecutorOptions, GdnKernels, GemmBackend, GemmFamily, HC_CUDA_MAX_M, HcKernels,
-    Int8ProjectionFamily, Layer0Executor, MAX_LARGE_STEP_TOKENS, MAX_STEP_TOKENS, MOE_TUNE_M,
-    MarlinDenseTiles, MoeAlign, MoeBackend, MoeTuningRouting, QsaDecodeCudaSplits, QwenHcCudaMode,
-    QwenMoeBlockSize, SkinnyBf16Mode, SmallGemm, StepTiming, W8A16_TUNE_M, W8a16Backend,
-    compare::verdict, open_host_tensors, pp_layer_ranges, validate_marlin_dense_decode_config,
+    DEFAULT_MAX_DECODE_TOKENS, ExecutorOptions, GdnKernels, GemmBackend, GemmFamily, HC_CUDA_MAX_M,
+    HcKernels, Int8ProjectionFamily, Layer0Executor, MAX_EXTENDED_TOKENS, MAX_LARGE_STEP_TOKENS,
+    MAX_STEP_TOKENS, MAX_TOKENS, MOE_TUNE_M, MarlinDenseTiles, MoeAlign, MoeBackend,
+    MoeTuningRouting, QsaDecodeCudaSplits, QwenHcCudaMode, QwenMoeBlockSize, SkinnyBf16Mode,
+    SmallGemm, StepTiming, W8A16_TUNE_M, W8a16Backend, compare::verdict, open_host_tensors,
+    pp_layer_ranges, validate_marlin_dense_decode_config,
 };
 
 enum Mode {
@@ -341,6 +342,19 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
                         )
                     })?,
             ),
+            "--max-decode-tokens" => options.max_decode_tokens = Some(
+                value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|count| {
+                        (DEFAULT_MAX_DECODE_TOKENS..=MAX_EXTENDED_TOKENS).contains(count)
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "--max-decode-tokens must be {DEFAULT_MAX_DECODE_TOKENS}..={MAX_EXTENDED_TOKENS}"
+                        )
+                    })?,
+            ),
             "--perf-requests" => {
                 perf_requests = value
                     .parse::<usize>()
@@ -567,7 +581,24 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     if options.moe_align == MoeAlign::Warp && options.moe_backend == MoeBackend::Triton {
         return Err("--moe-align warp requires a Marlin MoE backend".to_owned());
     }
+    if perf_step
+        && options.cuda_graph
+        && perf_tokens > MAX_TOKENS
+        && perf_tokens <= MAX_EXTENDED_TOKENS
+        && options.max_decode_tokens.is_none()
+    {
+        options.max_decode_tokens = Some(perf_tokens);
+    }
     validate_perf_step_graph(perf_step, options.cuda_graph, perf_tokens)?;
+    if perf_step
+        && options.cuda_graph
+        && let Some(cap) = options.max_decode_tokens
+        && perf_tokens > cap
+    {
+        return Err(format!(
+            "--perf-step --cuda-graph --perf-tokens {perf_tokens} exceeds --max-decode-tokens {cap}"
+        ));
+    }
     if perf_step {
         options.kernel_timing = !options.cuda_graph;
     }
@@ -624,11 +655,10 @@ fn validate_perf_step_graph(
     cuda_graph: bool,
     perf_tokens: usize,
 ) -> Result<(), String> {
-    if perf_step && cuda_graph && perf_tokens > 5 {
-        return Err(
-            "--perf-step --cuda-graph supports only --perf-tokens 1..=5; prefill always runs eagerly"
-                .to_owned(),
-        );
+    if perf_step && cuda_graph && perf_tokens > MAX_EXTENDED_TOKENS {
+        return Err(format!(
+            "--perf-step --cuda-graph supports only --perf-tokens 1..={MAX_EXTENDED_TOKENS}; prefill always runs eagerly"
+        ));
     }
     Ok(())
 }
@@ -1726,12 +1756,51 @@ mod tests {
 
     #[test]
     fn graph_perf_rejects_prefill_instead_of_silent_eager_timing() {
-        let error = validate_perf_step_graph(true, true, 6).unwrap_err();
+        let error = validate_perf_step_graph(true, true, 9).unwrap_err();
         assert!(error.contains("prefill always runs eagerly"));
         assert!(validate_perf_step_graph(true, true, 80).is_err());
-        assert!(validate_perf_step_graph(true, true, 5).is_ok());
+        for tokens in 1..=8 {
+            assert!(validate_perf_step_graph(true, true, tokens).is_ok());
+        }
         assert!(validate_perf_step_graph(true, false, 80).is_ok());
         assert!(validate_perf_step_graph(false, true, 80).is_ok());
+
+        // Wave Q27: --perf-step --cuda-graph --perf-tokens 6..=8 auto-sizes max_decode_tokens,
+        // while 1..=5 leaves max_decode_tokens as None (0 B default delta).
+        let parse = |extra: &[&str]| {
+            let mut argv = vec![
+                "--package".to_owned(),
+                "p.qep".to_owned(),
+                "--kernels".to_owned(),
+                "k".to_owned(),
+            ];
+            argv.extend(extra.iter().map(|s| (*s).to_owned()));
+            parse_arguments(argv.into_iter())
+        };
+        let base = parse(&["--perf-step", "--cuda-graph", "--perf-tokens", "5"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(base.options.max_decode_tokens, None);
+        for tokens in [6usize, 7, 8] {
+            let arg = tokens.to_string();
+            let parsed = parse(&["--perf-step", "--cuda-graph", "--perf-tokens", &arg])
+                .unwrap()
+                .unwrap();
+            assert_eq!(parsed.options.max_decode_tokens, Some(tokens));
+        }
+        assert!(
+            parse(&[
+                "--perf-step",
+                "--cuda-graph",
+                "--max-decode-tokens",
+                "6",
+                "--perf-tokens",
+                "8",
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--perf-step", "--max-decode-tokens", "4"]).is_err());
+        assert!(parse(&["--perf-step", "--max-decode-tokens", "9"]).is_err());
     }
 
     #[test]

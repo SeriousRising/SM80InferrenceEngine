@@ -2282,12 +2282,17 @@ pub(crate) mod mock {
                     "causal_conv1d_update_kernel" | "gdn_conv_prefill_kernel" => (12, &[10, 11]),
                     "gdn_recurrent_prepared_kernel" => (13, &[]),
                     "gdn_prefill_prepare" => (13, &[10, 11, 12]),
-                    "gdn_prefill_warp" | "gdn_recurrent_warp" => (13, &[]),
-                    "gdn_conv_prepare_ba_cuda" => (23, &[16, 17, 18, 19, 20]),
+                    "gdn_prefill_warp" | "gdn_recurrent_warp" | "gdn_recurrent_warp_k8" => {
+                        (13, &[])
+                    }
+                    "gdn_conv_prepare_ba_cuda" | "gdn_conv_prepare_ba_k8_cuda" => {
+                        (23, &[16, 17, 18, 19, 20])
+                    }
                     "gdn_gated_rms_norm_cuda" => (7, &[4, 5, 6]),
                     "gdn_chunk64_wy_prep_cuda" => (12, &[]),
                     "gdn_chunk64_state_scan_cuda" => (13, &[]),
                     "gdn_restore_conv_kernel" => (4, &[]),
+                    "qsa_ring_snapshot_kernel" => (5, &[]),
                     "mtp_hidden_norm_kernel" => (8, &[7]),
                     // W8A16 builds and the MoE tail, for the shared-expert
                     // buffer-flow checks.

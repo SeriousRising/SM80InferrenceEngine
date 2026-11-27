@@ -30,11 +30,14 @@ use super::manifest::{KernelManifest, KernelSpec};
 pub(crate) const PREFILL_PREPARE_KERNEL: &str = "gdn_prefill_prepare";
 pub(crate) const PREFILL_KERNEL: &str = "gdn_prefill_warp";
 pub(crate) const RECURRENT_KERNEL: &str = "gdn_recurrent_warp";
+pub(crate) const RECURRENT_K8_KERNEL: &str = "gdn_recurrent_warp_k8";
 pub(crate) const CONV_PREPARE_BA_KERNEL: &str = "gdn_conv_prepare_ba_cuda";
+pub(crate) const CONV_PREPARE_BA_K8_KERNEL: &str = "gdn_conv_prepare_ba_k8_cuda";
 pub(crate) const GATED_RMS_NORM_KERNEL: &str = "gdn_gated_rms_norm_cuda";
 
 const CORE_KERNEL_NAMES: [&str; 3] = [PREFILL_PREPARE_KERNEL, PREFILL_KERNEL, RECURRENT_KERNEL];
 const DECODE_FAST_KERNEL_NAMES: [&str; 2] = [CONV_PREPARE_BA_KERNEL, GATED_RMS_NORM_KERNEL];
+const K8_KERNEL_NAMES: [&str; 2] = [RECURRENT_K8_KERNEL, CONV_PREPARE_BA_K8_KERNEL];
 
 const PREFILL_PREPARE_ARGS: &[(&str, &str)] = &[
     ("conv_ptr", "*bf16"),
@@ -98,6 +101,7 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         ctx: &'ctx Context,
         directory: &Path,
         require_decode_fast: bool,
+        require_k8: bool,
     ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
@@ -131,6 +135,16 @@ impl<'ctx> GdnCudaBackend<'ctx> {
                 if !specs.contains_key(name) {
                     return Err(ExecutorError::Manifest(format!(
                         "--gdn-decode-fast requires {name} in gdn_cuda kernel set \
+                         (rebuild with tools/build_kernels.py --set gdn_cuda)"
+                    )));
+                }
+            }
+        }
+        if require_k8 {
+            for name in K8_KERNEL_NAMES {
+                if !specs.contains_key(name) {
+                    return Err(ExecutorError::Manifest(format!(
+                        "max_decode_tokens > 5 requires {name} in gdn_cuda kernel set \
                          (rebuild with tools/build_kernels.py --set gdn_cuda)"
                     )));
                 }
@@ -191,6 +205,14 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         recurrent_config(&self.specs[RECURRENT_KERNEL], batch)
     }
 
+    pub fn recurrent_k8_function(&self) -> &Function<'ctx> {
+        &self.functions[RECURRENT_K8_KERNEL]
+    }
+
+    pub fn recurrent_k8_config(&self, batch: u32) -> LaunchConfig {
+        recurrent_config(&self.specs[RECURRENT_K8_KERNEL], batch)
+    }
+
     pub fn conv_prepare_ba_config(&self, batch: u32) -> LaunchConfig {
         let spec = &self.specs[CONV_PREPARE_BA_KERNEL];
         LaunchConfig::new(
@@ -209,6 +231,27 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         debug_assert_eq!(args.len(), CONV_PREPARE_BA_ARGS.len());
         let function = &self.functions[CONV_PREPARE_BA_KERNEL];
         let config = self.conv_prepare_ba_config(batch);
+        Ok(stream.launch(function, config, args)?)
+    }
+
+    pub fn conv_prepare_ba_k8_config(&self, batch: u32) -> LaunchConfig {
+        let spec = &self.specs[CONV_PREPARE_BA_K8_KERNEL];
+        LaunchConfig::new(
+            [batch, 80, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        )
+    }
+
+    pub fn launch_conv_prepare_ba_k8(
+        &self,
+        stream: &Stream<'ctx>,
+        batch: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(args.len(), CONV_PREPARE_BA_ARGS.len());
+        let function = &self.functions[CONV_PREPARE_BA_K8_KERNEL];
+        let config = self.conv_prepare_ba_k8_config(batch);
         Ok(stream.launch(function, config, args)?)
     }
 
@@ -246,10 +289,10 @@ fn recurrent_config(spec: &KernelSpec, batch: u32) -> LaunchConfig {
 fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     let expected_args: &[(&str, &str)] = match spec.name.as_str() {
         PREFILL_PREPARE_KERNEL => PREFILL_PREPARE_ARGS,
-        PREFILL_KERNEL | RECURRENT_KERNEL => {
+        PREFILL_KERNEL | RECURRENT_KERNEL | RECURRENT_K8_KERNEL => {
             abi::expected_arguments("gdn_recurrent_prepared").expect("gdn_recurrent_prepared ABI")
         }
-        CONV_PREPARE_BA_KERNEL => CONV_PREPARE_BA_ARGS,
+        CONV_PREPARE_BA_KERNEL | CONV_PREPARE_BA_K8_KERNEL => CONV_PREPARE_BA_ARGS,
         GATED_RMS_NORM_KERNEL => GATED_RMS_NORM_ARGS,
         other => {
             return Err(ExecutorError::Manifest(format!(
@@ -330,7 +373,15 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         }
         return Ok(());
     }
-    if spec.name == CONV_PREPARE_BA_KERNEL {
+    if matches!(
+        spec.name.as_str(),
+        CONV_PREPARE_BA_KERNEL | CONV_PREPARE_BA_K8_KERNEL
+    ) {
+        let expected_tokens = if spec.name == CONV_PREPARE_BA_K8_KERNEL {
+            8
+        } else {
+            5
+        };
         let conv_dim = get("CONV_DIM")?;
         let seqlen = get("SEQLEN")?;
         let state_len = get("STATE_LEN")?;
@@ -339,11 +390,11 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         let stride_state_indices = get("STRIDE_STATE_INDICES")?;
         let ba_stride = get("BA_STRIDE")?;
         if conv_dim != 10_240
-            || seqlen != 5
+            || seqlen != expected_tokens
             || state_len != 7
-            || snapshot_tokens != 5
+            || snapshot_tokens != expected_tokens
             || stride_conv_state_seq != 71_680
-            || stride_state_indices != 5
+            || stride_state_indices != expected_tokens
             || ba_stride != 96
         {
             return Err(ExecutorError::Manifest(format!(
@@ -361,6 +412,18 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             )));
         }
         return Ok(());
+    }
+    if spec.name == RECURRENT_K8_KERNEL {
+        let seqlen = get("SEQLEN")?;
+        let snapshot_tokens = get("SNAPSHOT_TOKENS")?;
+        let stride_state_indices = get("STRIDE_STATE_INDICES")?;
+        if seqlen != 8 || snapshot_tokens != 8 || stride_state_indices != 8 {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: expected SEQLEN=8 SNAPSHOT_TOKENS=8 STRIDE_STATE_INDICES=8, found \
+                 SEQLEN={seqlen} SNAPSHOT_TOKENS={snapshot_tokens} STRIDE_STATE_INDICES={stride_state_indices}",
+                spec.name
+            )));
+        }
     }
     let lanes = get("LANES_PER_ROW")?;
     let r_v = get("R_V")?;

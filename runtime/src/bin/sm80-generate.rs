@@ -878,16 +878,17 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let prompt_ids = prompt_ids(&arguments, true)?;
     let eos = eos_ids(&arguments.engine)?;
+    let mtp = arguments.engine.c1_effective_mtp();
     // MTP verify/draft steps also touch up to `mtp` speculative positions
     // past the last emitted token, so reserve them in the context too.
     if let Some(max_context) = arguments.engine.options.max_context
-        && prompt_ids.len() + arguments.max_tokens + arguments.engine.mtp > max_context
+        && prompt_ids.len() + arguments.max_tokens + mtp > max_context
     {
         return Err(format!(
             "prompt ({}) plus max tokens ({}) plus drafts ({}) exceeds --max-context {max_context}",
             prompt_ids.len(),
             arguments.max_tokens,
-            arguments.engine.mtp
+            mtp
         )
         .into());
     }
@@ -918,7 +919,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             &prompt_ids,
             arguments.engine.prefill_chunk,
             drafter.as_mut(),
-            arguments.engine.mtp,
+            mtp,
             arguments.max_tokens > 1,
         )?;
         drafts = prefill.drafts;
@@ -968,7 +969,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     let round = drafter.draft_after_prompt_with_hook(
                         &next_ids,
                         &step.multi_bf16,
-                        arguments.engine.mtp,
+                        mtp,
                         &mut |drafts_so_far| {
                             generator
                                 .prefetch_rank0_verify(i64::from(step.next_token), drafts_so_far)
@@ -1062,7 +1063,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     &accepted,
                     &drafts,
                     &step.multi_bf16,
-                    arguments.engine.mtp,
+                    mtp,
                     &mut |drafts_so_far| {
                         generator.prefetch_rank0_verify(i64::from(accepted.bonus), drafts_so_far)
                     },
@@ -1311,7 +1312,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             "rank0_to_rank1": access.rank0_to_rank1,
             "rank1_to_rank0": access.rank1_to_rank0,
         })),
-        "mtp": if arguments.engine.mtp == 0 { Value::Null } else {
+        "mtp": if mtp == 0 { Value::Null } else {
             let rounds = accepted_counts.len();
             // Tokens actually emitted (an EOS or --max-tokens truncated
             // round emits fewer than accepted + 1).
@@ -1324,7 +1325,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .filter_map(|step| step["draft_gpu_ms"].as_f64())
                 .collect();
             json!({
-                "drafts_per_round": arguments.engine.mtp,
+                "drafts_per_round": mtp,
                 "adaptive_mtp": arguments.engine.adaptive_mtp_config().map(|cfg| json!({
                     "threshold": cfg.threshold,
                     "min_drafts": cfg.min_drafts,
@@ -2361,6 +2362,28 @@ mod tests {
         assert!(!qwen.engine.is_inkling2());
         assert_eq!(qwen.engine.mtp, 4);
 
+        let qwen_k7 = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels_root",
+            "--mtp",
+            "7",
+            "--mtp-package",
+            "mtp.qep",
+            "--prompt-ids",
+            "1,2",
+            "--output",
+            "out.json",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(!qwen_k7.engine.is_inkling2());
+        assert_eq!(qwen_k7.engine.mtp, 7);
+        assert_eq!(qwen_k7.engine.options.max_decode_tokens, Some(8));
+
         let err = parse(&[
             "--rank0-package",
             "r0.qep",
@@ -2369,7 +2392,7 @@ mod tests {
             "--kernels",
             "kernels_root",
             "--mtp",
-            "5",
+            "8",
             "--mtp-package",
             "mtp.qep",
             "--prompt-ids",
@@ -2380,7 +2403,7 @@ mod tests {
         .err()
         .unwrap()
         .to_string();
-        assert!(err.contains("--mtp must be in 1..=4"), "{err}");
+        assert!(err.contains("--mtp must be in 1..=7"), "{err}");
 
         let wave2 = parse(&[
             "--package",

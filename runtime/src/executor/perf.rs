@@ -13,7 +13,7 @@ use crate::execution_package::ExecutionPackage;
 use super::e1::{BenchmarkReport, PhaseTiming, TimingSummary, benchmark_report};
 use super::{
     DecodeRequest, ExecutorError, ExecutorOptions, HC_WIDTH, KernelTiming, Layer0Executor,
-    MAX_REQUESTS, MAX_TOKENS, StepTiming,
+    MAX_REQUESTS, StepTiming,
 };
 
 /// The launch section a kernel belongs to; set by the executor before each
@@ -82,6 +82,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         name if name.starts_with("marlin_nvfp4_fast_") => "moe",
         "router_top10" | "router_top10_cuda" | "router_top10_align8_fused_e512_k10" => "router",
         "gdn_conv_history"
+        | "gdn_conv_history_k8"
         | "causal_conv1d_update"
         | "gdn_unpack_qkv"
         | "fused_sigmoid_gating_delta_rule_update"
@@ -93,7 +94,9 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "gdn_prefill_prepare"
         | "gdn_prefill_warp"
         | "gdn_recurrent_warp"
+        | super::gdn_cuda::RECURRENT_K8_KERNEL
         | super::gdn_cuda::CONV_PREPARE_BA_KERNEL
+        | super::gdn_cuda::CONV_PREPARE_BA_K8_KERNEL
         | super::gdn_cuda::GATED_RMS_NORM_KERNEL
         | super::gdn_chunk_cuda::WY_PREP_KERNEL
         | super::gdn_chunk_cuda::STATE_SCAN_KERNEL
@@ -102,6 +105,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         name if name.starts_with("marlin_dense_u8_") => "gdn_projection",
         "qsa_qk_norm_rope_cache"
         | "qsa_index_prep"
+        | "qsa_ring_snapshot_k8"
         | "qsa_index_scores"
         | super::qsa::FULL80_SCORES
         | super::qsa::DECODE_FAST_SCORES5
@@ -138,7 +142,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::hc_cuda::UP_GATED_MIX_W8A16_KERNEL
         | super::hc_cuda::UP_REPACK_W8A16_KERNEL
         | super::hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL => "hc",
-        "ple_gate" | "ple_short_conv" => "ple",
+        "ple_gate" | "ple_short_conv" | "ple_short_conv_k8" => "ple",
         "lm_argmax"
         | "lm_topk"
         | "lm_topk_split_cuda"
@@ -421,14 +425,19 @@ pub fn run_perf_step(
     options: &ExecutorOptions,
 ) -> Result<PerfReport, ExecutorError> {
     let max_step = options.effective_max_step_tokens()?;
+    let max_decode = options.effective_max_decode_tokens()?;
     if !(1..=max_step).contains(&tokens) || benchmark_steps == 0 {
         return Err(ExecutorError::InvalidBatch(format!(
             "perf-step needs 1..={max_step} tokens and at least one benchmark step"
         )));
     }
-    if requests == 0 || requests > MAX_REQUESTS || (requests > 1 && tokens > MAX_TOKENS) {
+    if requests == 0
+        || requests > MAX_REQUESTS
+        || (requests > 1 && tokens > max_decode)
+        || requests * tokens > max_step
+    {
         return Err(ExecutorError::InvalidBatch(format!(
-            "perf-step needs 1..={MAX_REQUESTS} requests; several requests need <= {MAX_TOKENS} tokens each"
+            "perf-step needs 1..={MAX_REQUESTS} requests; several requests need <= {max_decode} tokens each and <= {max_step} flattened rows"
         )));
     }
     let mut timing = PhaseTiming::default();
@@ -470,7 +479,7 @@ pub(super) fn run_perf_with_executor(
     mut timing: PhaseTiming,
 ) -> Result<PerfReport, ExecutorError> {
     let layers = executor.layers().to_vec();
-    let prefill = tokens > MAX_TOKENS;
+    let prefill = tokens > executor.max_decode_tokens();
     // Sixteen 32-position tiles saturate the split count at every decode shape,
     // including one flattened row. Starting there keeps one QSA graph bucket
     // throughout warmup and timing instead of measuring new bucket captures.

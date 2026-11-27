@@ -26,10 +26,13 @@ GDN_V = 128
 GDN_CONV_DIM = 10240
 GDN_VALUE_DIM = 6144
 GDN_SEQLEN = 5
+GDN_SEQLEN_K8 = 8
 GDN_CONV_STATE_LEN = 7
 GDN_SNAPSHOT_TOKENS = 5
+GDN_SNAPSHOT_TOKENS_K8 = 8
 GDN_CONV_STATE_SEQ_STRIDE = GDN_CONV_DIM * GDN_CONV_STATE_LEN
 GDN_INDICES_SEQ_STRIDE = 5
+GDN_INDICES_SEQ_STRIDE_K8 = 8
 GDN_BA_STRIDE = 96
 GDN_CONV_PREPARE_WARPS = 4
 GDN_GATED_NORM_WARPS = 1
@@ -295,6 +298,57 @@ def build_gdn_cuda(
             "num_stages": 1,
             "shared_memory_bytes": 0,
             "grid": "(M, 48, 1)",
+            "cubin": "gdn_warp.cubin",
+            "sha256": digest,
+        },
+        {
+            "name": "gdn_recurrent_warp_k8",
+            "entry_symbol": "gdn_recurrent_warp_k8",
+            "arguments": arguments(RECURRENT_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {
+                "H": 16,
+                "HV": 48,
+                "K": 128,
+                "V": GDN_V,
+                "LANES_PER_ROW": decode_lanes,
+                "R_V": decode_r_v,
+                "WARPS_PER_BLOCK": decode_warps,
+                "V_TILES": decode_v_tiles,
+                "STREAMING_STORE": streaming_store,
+                "SEQLEN": GDN_SEQLEN_K8,
+                "SNAPSHOT_TOKENS": GDN_SNAPSHOT_TOKENS_K8,
+                "STRIDE_STATE_INDICES": GDN_INDICES_SEQ_STRIDE_K8,
+            },
+            "num_warps": decode_warps,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": f"({decode_v_tiles}, B * 48, 1)",
+            "cubin": "gdn_warp.cubin",
+            "sha256": digest,
+        },
+        {
+            "name": "gdn_conv_prepare_ba_k8_cuda",
+            "entry_symbol": "gdn_conv_prepare_ba_k8_cuda",
+            "arguments": arguments(CONV_PREPARE_BA_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {
+                "H": 16,
+                "HV": 48,
+                "K": 128,
+                "V": GDN_V,
+                "CONV_DIM": GDN_CONV_DIM,
+                "SEQLEN": GDN_SEQLEN_K8,
+                "STATE_LEN": GDN_CONV_STATE_LEN,
+                "SNAPSHOT_TOKENS": GDN_SNAPSHOT_TOKENS_K8,
+                "STRIDE_CONV_STATE_SEQ": GDN_CONV_STATE_SEQ_STRIDE,
+                "STRIDE_STATE_INDICES": GDN_INDICES_SEQ_STRIDE_K8,
+                "BA_STRIDE": GDN_BA_STRIDE,
+            },
+            "num_warps": GDN_CONV_PREPARE_WARPS,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(B, 80, 1)",
             "cubin": "gdn_warp.cubin",
             "sha256": digest,
         },

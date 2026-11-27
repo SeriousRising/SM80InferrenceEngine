@@ -497,11 +497,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let max_batch = arguments.max_batch;
             let prefill_chunk = arguments.engine.prefill_chunk;
             let mtp = drafts;
+            let mtp_c1_drafts = arguments.engine.mtp_c1_drafts;
             let adaptive_mtp = arguments.engine.adaptive_mtp_config();
             let prefill_overlap = arguments.engine.pp_overlap_prefill;
             let slots = arguments.engine.slots();
             eprintln!(
-                "batched serving: dp {dp}, up to {max_batch} concurrent requests/replica, overlap prefill {prefill_overlap}, overlap mixed {overlap_mixed_turns}, MTP/DSpark drafts {mtp}, adaptive MTP {}, pipeline MTP {pipeline_mtp}, rebalance groups {rebalance_groups}, prefix cache {prefix_cache}",
+                "batched serving: dp {dp}, up to {max_batch} concurrent requests/replica, overlap prefill {prefill_overlap}, overlap mixed {overlap_mixed_turns}, MTP/DSpark drafts {mtp}{}, adaptive MTP {}, pipeline MTP {pipeline_mtp}, rebalance groups {rebalance_groups}, prefix cache {prefix_cache}",
+                mtp_c1_drafts
+                    .map(|c1| format!(" (c1={c1})"))
+                    .unwrap_or_default(),
                 adaptive_mtp.is_some()
             );
             let header = arguments
@@ -524,6 +528,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 BatchedScheduler::new(
                                     FakeBatchBackend {
                                         mtp,
+                                        c1_draft_count: mtp_c1_drafts,
                                         adaptive_mtp,
                                         draft_sampling,
                                         mtp_pipeline: pipeline_mtp,
@@ -750,7 +755,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             );
         }
         eprintln!(
-            "batched serving: up to {} concurrent requests, prefill chunk {}, batched prefill {}, overlap prefill {}, peer double buffer {}, overlap mixed {}, pipeline decode {}, MTP drafts {}, adaptive MTP {}, pipeline MTP {}, rebalance groups {}, prefix cache {}",
+            "batched serving: up to {} concurrent requests, prefill chunk {}, batched prefill {}, overlap prefill {}, peer double buffer {}, overlap mixed {}, pipeline decode {}, MTP drafts {}{}, adaptive MTP {}, pipeline MTP {}, rebalance groups {}, prefix cache {}",
             arguments.max_batch,
             config.prefill_chunk,
             batched_prefill,
@@ -759,6 +764,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
             overlap_mixed_turns,
             arguments.pipeline_decode && config.mtp == 0,
             config.mtp,
+            config
+                .mtp_c1_drafts
+                .map(|c1| format!(" (c1={c1})"))
+                .unwrap_or_default(),
             config.adaptive_mtp,
             pipeline_mtp,
             rebalance_groups,
@@ -2500,11 +2509,31 @@ mod tests {
             "{err}"
         );
 
-        // Qwen --mtp 5 is STILL rejected (non-regression).
-        let err = parse(&["--mock-engine", "--mtp", "5", "--mtp-package", "mtp.qep"])
+        // Wave Q27: Qwen --mtp 5..=7 and --mtp-c1-drafts 1..=7 are accepted (auto-sizing
+        // max_decode_tokens), while --mtp 8 is rejected.
+        let qwen_k7 = parse(&["--mock-engine", "--mtp", "7", "--mtp-package", "mtp.qep"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(qwen_k7.engine.mtp, 7);
+        assert_eq!(qwen_k7.engine.options.max_decode_tokens, Some(8));
+        let qwen_c1 = parse(&[
+            "--mock-engine",
+            "--mtp",
+            "4",
+            "--mtp-c1-drafts",
+            "6",
+            "--mtp-package",
+            "mtp.qep",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(qwen_c1.engine.mtp, 4);
+        assert_eq!(qwen_c1.engine.mtp_c1_drafts, Some(6));
+        assert_eq!(qwen_c1.engine.options.max_decode_tokens, Some(7));
+        let err = parse(&["--mock-engine", "--mtp", "8", "--mtp-package", "mtp.qep"])
             .err()
             .unwrap();
-        assert!(err.contains("--mtp must be in 1..=4"), "{err}");
+        assert!(err.contains("--mtp must be in 1..=7"), "{err}");
 
         // Lone --rank0-package pointing to a valid sm80-exec/v3 Inkling2Loop header auto-detects
         // Inkling-2 via peek_package_shape even without any --dspark-* flags!

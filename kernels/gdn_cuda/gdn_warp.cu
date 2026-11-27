@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // Raw SM80 CUDA sub-warp-private-row gated delta rule (GDN) recurrence kernels.
 //
-// Five entry points:
+// Seven entry points:
 //   - gdn_prefill_prepare: unpacks conv_output into L2-normalized FP32 q/k,
 //     BF16 v, and FP32 decay/beta once per (token, head) (replaces
 //     gdn_unpack_qkv on prefill so the recurrence loop does zero exp/log/norm).
 //   - gdn_prefill_warp: prepared sub-warp-private-row recurrence with
 //     FINAL_STATE_ONLY=true (writes final state once per sequence).
 //   - gdn_recurrent_warp: prepared sub-warp-private-row recurrence for decode
-//     and MTP steps (writes per-token state snapshots to ssm_state_indices).
+//     and MTP steps (writes per-token state snapshots to ssm_state_indices,
+//     stride 5).
+//   - gdn_recurrent_warp_k8: Wave Q27 extended decode/MTP recurrence (stride 8,
+//     supporting up to 7 drafts / 8 verify tokens).
 //   - gdn_conv_prepare_ba_cuda: Wave Q21 fused decode/MTP causal-conv1d + SiLU +
 //     conv_state update + snapshot + L2-normalized FP32 q/k + BF16 v + direct
-//     in_proj_ba decay/beta (eliminates split_ba_bf16 + Triton gdn_conv_prepare).
+//     in_proj_ba decay/beta (eliminates split_ba_bf16 + Triton gdn_conv_prepare,
+//     stride/snapshot 5).
+//   - gdn_conv_prepare_ba_k8_cuda: Wave Q27 extended fused decode/MTP conv+prepare
+//     (stride/snapshot 8, supporting up to 7 drafts / 8 verify tokens).
 //   - gdn_gated_rms_norm_cuda: Wave Q21 1-warp-per-(token, head) vectorized
 //     gated RMSNorm replacing Triton gdn_gated_rms_norm_kernel.
 //
@@ -139,7 +145,14 @@ __device__ __forceinline__ void subwarp_reduce_sum_rows(float (&vals)[R_V]) {
     }
 }
 
-template <int L, int R_V, int WARPS_PER_BLOCK, bool FINAL_STATE_ONLY, bool OVERLAP_QK, bool STREAMING>
+template <
+    int L,
+    int R_V,
+    int WARPS_PER_BLOCK,
+    bool FINAL_STATE_ONLY,
+    bool OVERLAP_QK,
+    bool STREAMING,
+    int INDICES_SEQ_STRIDE = GDN_INDICES_SEQ_STRIDE>
 __device__ __forceinline__ void gdn_recurrent_prepared_impl(
     const float* __restrict__ decay,
     const float* __restrict__ beta,
@@ -185,7 +198,8 @@ __device__ __forceinline__ void gdn_recurrent_prepared_impl(
 
     const int64_t init_tok = static_cast<int64_t>(num_accepted_tokens[i_n]) - 1;
     const int64_t state_idx = static_cast<int64_t>(
-        ssm_state_indices[static_cast<int64_t>(i_n) * GDN_INDICES_SEQ_STRIDE + init_tok]);
+        ssm_state_indices[static_cast<int64_t>(i_n) * static_cast<int64_t>(INDICES_SEQ_STRIDE) +
+                          init_tok]);
     if (state_idx <= 0) {
         return;
     }
@@ -333,7 +347,9 @@ __device__ __forceinline__ void gdn_recurrent_prepared_impl(
 
         if constexpr (!FINAL_STATE_ONLY) {
             const int64_t final_state_idx = static_cast<int64_t>(
-                ssm_state_indices[static_cast<int64_t>(i_n) * GDN_INDICES_SEQ_STRIDE + i_t]);
+                ssm_state_indices[static_cast<int64_t>(i_n) *
+                                      static_cast<int64_t>(INDICES_SEQ_STRIDE) +
+                                  i_t]);
             if (final_state_idx > 0) {
                 float* ht_base = ht + final_state_idx * GDN_STATE_STRIDE + head_v_k_off;
                 #pragma unroll
@@ -357,7 +373,8 @@ __device__ __forceinline__ void gdn_recurrent_prepared_impl(
 
     if constexpr (FINAL_STATE_ONLY) {
         const int64_t final_state_idx = static_cast<int64_t>(
-            ssm_state_indices[static_cast<int64_t>(i_n) * GDN_INDICES_SEQ_STRIDE]);
+            ssm_state_indices[static_cast<int64_t>(i_n) *
+                              static_cast<int64_t>(INDICES_SEQ_STRIDE)]);
         if (final_state_idx > 0) {
             float* ht_base = ht + final_state_idx * GDN_STATE_STRIDE + head_v_k_off;
             #pragma unroll
@@ -487,20 +504,43 @@ void gdn_recurrent_warp(
         GDN_DECODE_WARPS_PER_BLOCK,
         false,
         false,
-        GDN_STREAMING_STORE != 0>(
+        GDN_STREAMING_STORE != 0,
+        GDN_INDICES_SEQ_STRIDE>(
         decay, beta, q, k, v, o, h0, ht,
         cu_seqlens, ssm_state_indices, num_accepted_tokens, N, T);
 }
 
-// Wave Q21-v2: Fused decode/MTP causal-conv1d + conv_state shift/update + per-token
-// snapshot + SiLU + BF16 rounding + L2-normalized FP32 q/k + BF16 v + direct
-// in_proj_ba decay/beta (zero split_ba_bf16 launch, 4 warps/CTA for SM80 MLP).
-//
-// Grid: (batch, 80, 1), Block: (128, 1, 1) — 4 warps per (request, 128-ch chunk),
-// 1 feature channel per thread (128 threads = 128 channels).
-// Alignment: w_ptr must be 8-byte aligned (4 BF16 taps per channel).
-extern "C" __global__ __launch_bounds__(128)
-void gdn_conv_prepare_ba_cuda(
+extern "C" __global__ __launch_bounds__(GDN_DECODE_WARPS_PER_BLOCK * 32)
+void gdn_recurrent_warp_k8(
+    const float* decay,
+    const float* beta,
+    const float* q,
+    const float* k,
+    const __nv_bfloat16* v,
+    __nv_bfloat16* o,
+    const float* h0,
+    float* ht,
+    const int32_t* cu_seqlens,
+    const int32_t* ssm_state_indices,
+    const int32_t* num_accepted_tokens,
+    int64_t N,
+    int64_t T) {
+    gdn_recurrent_prepared_impl<
+        GDN_DECODE_LANES_PER_ROW,
+        GDN_DECODE_R_V,
+        GDN_DECODE_WARPS_PER_BLOCK,
+        false,
+        false,
+        GDN_STREAMING_STORE != 0,
+        8>(
+        decay, beta, q, k, v, o, h0, ht,
+        cu_seqlens, ssm_state_indices, num_accepted_tokens, N, T);
+}
+
+namespace {
+
+template <int MAX_TOK>
+__device__ __forceinline__ void gdn_conv_prepare_ba_impl(
     const __nv_bfloat16* __restrict__ x_ptr,
     const __nv_bfloat16* __restrict__ w_ptr,
     __nv_bfloat16* __restrict__ conv_state_ptr,
@@ -534,7 +574,7 @@ void gdn_conv_prepare_ba_cuda(
     }
 
     const int64_t conv_state_idx = static_cast<int64_t>(
-        conv_state_indices_ptr[static_cast<int64_t>(idx_seq) * GDN_INDICES_SEQ_STRIDE]);
+        conv_state_indices_ptr[static_cast<int64_t>(idx_seq) * static_cast<int64_t>(MAX_TOK)]);
     if (conv_state_idx <= 0 || conv_state_idx >= static_cast<int64_t>(num_cache_lines)) {
         return;
     }
@@ -585,7 +625,7 @@ void gdn_conv_prepare_ba_cuda(
 
     __nv_bfloat16* snap_base =
         snapshot_ptr +
-        (conv_state_idx - 1) * static_cast<int64_t>(GDN_SNAPSHOT_TOKENS) *
+        (conv_state_idx - 1) * static_cast<int64_t>(MAX_TOK) *
             (static_cast<int64_t>(GDN_CONV_DIM) * 3) +
         feat * 3;
 
@@ -597,7 +637,7 @@ void gdn_conv_prepare_ba_cuda(
             conv_base[2 + idx_token] = x_bf16;
         }
 
-        if (idx_token < GDN_SNAPSHOT_TOKENS) {
+        if (idx_token < MAX_TOK) {
             __nv_bfloat16* snap_tok =
                 snap_base + idx_token * (static_cast<int64_t>(GDN_CONV_DIM) * 3);
             snap_tok[0] = col1;
@@ -672,6 +712,80 @@ void gdn_conv_prepare_ba_cuda(
             }
         }
     }
+}
+
+}  // namespace
+
+// Wave Q21-v2: Fused decode/MTP causal-conv1d + conv_state shift/update + per-token
+// snapshot + SiLU + BF16 rounding + L2-normalized FP32 q/k + BF16 v + direct
+// in_proj_ba decay/beta (zero split_ba_bf16 launch, 4 warps/CTA for SM80 MLP).
+//
+// Grid: (batch, 80, 1), Block: (128, 1, 1) — 4 warps per (request, 128-ch chunk),
+// 1 feature channel per thread (128 threads = 128 channels).
+// Alignment: w_ptr must be 8-byte aligned (4 BF16 taps per channel).
+extern "C" __global__ __launch_bounds__(128)
+void gdn_conv_prepare_ba_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const __nv_bfloat16* __restrict__ w_ptr,
+    __nv_bfloat16* __restrict__ conv_state_ptr,
+    const int32_t* __restrict__ conv_state_indices_ptr,
+    const int32_t* __restrict__ num_accepted_tokens_ptr,
+    const int32_t* __restrict__ query_start_loc_ptr,
+    __nv_bfloat16* __restrict__ snapshot_ptr,
+    __nv_bfloat16* __restrict__ o_ptr,
+    float* __restrict__ q_ptr,
+    float* __restrict__ k_ptr,
+    __nv_bfloat16* __restrict__ v_ptr,
+    const float* __restrict__ A_log_ptr,
+    const __nv_bfloat16* __restrict__ ba_ptr,
+    const __nv_bfloat16* __restrict__ dt_bias_ptr,
+    float* __restrict__ decay_ptr,
+    float* __restrict__ beta_ptr,
+    float scale,
+    float softplus_beta,
+    float softplus_threshold,
+    int32_t batch,
+    int32_t num_cache_lines,
+    int64_t stride_x_token,
+    int64_t stride_o_token) {
+    gdn_conv_prepare_ba_impl<GDN_SNAPSHOT_TOKENS>(
+        x_ptr, w_ptr, conv_state_ptr, conv_state_indices_ptr, num_accepted_tokens_ptr,
+        query_start_loc_ptr, snapshot_ptr, o_ptr, q_ptr, k_ptr, v_ptr, A_log_ptr,
+        ba_ptr, dt_bias_ptr, decay_ptr, beta_ptr, scale, softplus_beta,
+        softplus_threshold, batch, num_cache_lines, stride_x_token, stride_o_token);
+}
+
+// Wave Q27: Extended k8 fused decode/MTP conv+prepare (stride/snapshot = 8, up to 7 drafts).
+extern "C" __global__ __launch_bounds__(128)
+void gdn_conv_prepare_ba_k8_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const __nv_bfloat16* __restrict__ w_ptr,
+    __nv_bfloat16* __restrict__ conv_state_ptr,
+    const int32_t* __restrict__ conv_state_indices_ptr,
+    const int32_t* __restrict__ num_accepted_tokens_ptr,
+    const int32_t* __restrict__ query_start_loc_ptr,
+    __nv_bfloat16* __restrict__ snapshot_ptr,
+    __nv_bfloat16* __restrict__ o_ptr,
+    float* __restrict__ q_ptr,
+    float* __restrict__ k_ptr,
+    __nv_bfloat16* __restrict__ v_ptr,
+    const float* __restrict__ A_log_ptr,
+    const __nv_bfloat16* __restrict__ ba_ptr,
+    const __nv_bfloat16* __restrict__ dt_bias_ptr,
+    float* __restrict__ decay_ptr,
+    float* __restrict__ beta_ptr,
+    float scale,
+    float softplus_beta,
+    float softplus_threshold,
+    int32_t batch,
+    int32_t num_cache_lines,
+    int64_t stride_x_token,
+    int64_t stride_o_token) {
+    gdn_conv_prepare_ba_impl<8>(
+        x_ptr, w_ptr, conv_state_ptr, conv_state_indices_ptr, num_accepted_tokens_ptr,
+        query_start_loc_ptr, snapshot_ptr, o_ptr, q_ptr, k_ptr, v_ptr, A_log_ptr,
+        ba_ptr, dt_bias_ptr, decay_ptr, beta_ptr, scale, softplus_beta,
+        softplus_threshold, batch, num_cache_lines, stride_x_token, stride_o_token);
 }
 
 // Wave Q21-v2: Vectorized 1-warp-per-(token, head) gated RMSNorm (zero smem, zero barriers).

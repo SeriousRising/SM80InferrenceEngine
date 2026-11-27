@@ -52,7 +52,7 @@ class KernelManifestTest(unittest.TestCase):
             self.manifest["target"],
             {"backend": "cuda", "architecture": 80, "warp_size": 32},
         )
-        self.assertEqual(len(self.manifest["kernels"]), 37)
+        self.assertEqual(len(self.manifest["kernels"]), 42)
         names = set()
         build = {
             "name", "entry_symbol", "hidden_arguments", "constexprs", "num_warps",
@@ -541,7 +541,9 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     "gdn_prefill_prepare",
                     "gdn_prefill_warp",
                     "gdn_recurrent_warp",
+                    "gdn_recurrent_warp_k8",
                     "gdn_conv_prepare_ba_cuda",
+                    "gdn_conv_prepare_ba_k8_cuda",
                     "gdn_gated_rms_norm_cuda",
                 },
             )
@@ -581,6 +583,29 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 },
             )
             self.assertEqual(
+                len(by_name["gdn_conv_prepare_ba_k8_cuda"]["arguments"]),
+                len(CONV_PREPARE_BA_ARGUMENTS),
+            )
+            self.assertEqual(
+                by_name["gdn_conv_prepare_ba_k8_cuda"]["num_warps"], GDN_CONV_PREPARE_WARPS
+            )
+            self.assertEqual(
+                by_name["gdn_conv_prepare_ba_k8_cuda"]["constexprs"],
+                {
+                    "H": 16,
+                    "HV": 48,
+                    "K": 128,
+                    "V": 128,
+                    "CONV_DIM": 10240,
+                    "SEQLEN": 8,
+                    "STATE_LEN": 7,
+                    "SNAPSHOT_TOKENS": 8,
+                    "STRIDE_CONV_STATE_SEQ": 71680,
+                    "STRIDE_STATE_INDICES": 8,
+                    "BA_STRIDE": 96,
+                },
+            )
+            self.assertEqual(
                 len(by_name["gdn_gated_rms_norm_cuda"]["arguments"]),
                 len(GATED_RMS_NORM_ARGUMENTS),
             )
@@ -591,18 +616,27 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 by_name["gdn_gated_rms_norm_cuda"]["constexprs"],
                 {"HV": 48, "V": 128, "VALUE_DIM": 6144},
             )
-            for name, lanes, r_v, warps in (
+            for name, lanes, r_v, warps, stride_indices in (
                 (
                     "gdn_prefill_warp",
                     GDN_PREFILL_LANES_PER_ROW,
                     GDN_PREFILL_R_V,
                     GDN_PREFILL_WARPS_PER_BLOCK,
+                    None,
                 ),
                 (
                     "gdn_recurrent_warp",
                     GDN_DECODE_LANES_PER_ROW,
                     GDN_DECODE_R_V,
                     GDN_DECODE_WARPS_PER_BLOCK,
+                    None,
+                ),
+                (
+                    "gdn_recurrent_warp_k8",
+                    GDN_DECODE_LANES_PER_ROW,
+                    GDN_DECODE_R_V,
+                    GDN_DECODE_WARPS_PER_BLOCK,
+                    8,
                 ),
             ):
                 entry = by_name[name]
@@ -615,6 +649,10 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     entry["constexprs"]["V_TILES"],
                     v_tiles_for(lanes, r_v, warps),
                 )
+                if stride_indices is not None:
+                    self.assertEqual(entry["constexprs"]["STRIDE_STATE_INDICES"], stride_indices)
+                    self.assertEqual(entry["constexprs"]["SEQLEN"], stride_indices)
+                    self.assertEqual(entry["constexprs"]["SNAPSHOT_TOKENS"], stride_indices)
             for source in (Path(__file__).resolve().parents[1] / "kernels" / "gdn_cuda").glob("*"):
                 if source.suffix in {".cu", ".h", ".cuh", ".hpp"}:
                     text = source.read_text()
@@ -622,6 +660,30 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     if source.name == "gdn_warp.cu":
                         for name in by_name:
                             self.assertIn(name, text)
+
+    def test_layer0_k8_specs_preserve_legacy_k5_and_define_k8_constexprs(self):
+        # Verify the Wave Q27 k8 kernel specs in build_kernels.py and kernels/layer0/gdn.py
+        # even on hosts without Triton installed.
+        root = Path(__file__).resolve().parents[1]
+        build_src = (root / "tools" / "build_kernels.py").read_text(encoding="utf-8")
+        gdn_src = (root / "kernels" / "layer0" / "gdn.py").read_text(encoding="utf-8")
+        self.assertIn("def qsa_ring_snapshot_kernel(", gdn_src)
+        for name in (
+            "gdn_conv_history_k8",
+            "gdn_restore_conv_k8",
+            "ple_short_conv_k8",
+            "ple_final_history_k8",
+            "qsa_ring_snapshot_k8",
+        ):
+            self.assertIn(f'"{name}"', build_src)
+        # Legacy k5 entries stay untouched.
+        for name in (
+            "gdn_conv_history",
+            "gdn_restore_conv",
+            "ple_short_conv",
+            "ple_final_history",
+        ):
+            self.assertIn(f'"{name}"', build_src)
 
 
 class QsaDecodeFastPackValidationTest(unittest.TestCase):

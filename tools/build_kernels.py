@@ -352,6 +352,49 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
             {"C": 10240, "BLOCK_C": 512, "STATE_LEN": 9, "MAX_TOKENS": 5},
             4, 2, "(B, cdiv(10240, 512), 1)",
         ),
+        # Wave Q27 optional k8 rollback/PLE/QSA-ring kernels (stride/snapshot = 8;
+        # legacy k5 packs stay 100% untouched and backward-compatible when max_decode_tokens == 5).
+        KernelSpec(
+            "gdn_conv_history_k8", gdn.gdn_conv_history_kernel,
+            {"qkv_ptr": "*bf16", "conv_state_ptr": "*bf16", "state_indices_ptr": "*i32", "token_request_ptr": "*i32", "query_start_ptr": "*i32", "snapshot_ptr": "*bf16"},
+            {"CONV_DIM": 10240, "CONV_STATE_STRIDE": 7, "QKVZ_STRIDE": 16384, "SNAPSHOT_TOKENS": 8, "BLOCK_C": 128},
+            4, 2, "(M, cdiv(10240, 128), 1)",
+        ),
+        KernelSpec(
+            "gdn_restore_conv_k8", gdn.gdn_restore_conv_kernel,
+            {"snapshot_ptr": "*bf16", "conv_state_ptr": "*bf16", "slots": "u64", "accepted": "u64"},
+            {"CONV_DIM": 10240, "CONV_STATE_STRIDE": 7, "SNAPSHOT_TOKENS": 8, "BLOCK_C": 128},
+            4, 2, "(B, cdiv(10240, 128), 1)",
+        ),
+        KernelSpec(
+            "ple_short_conv_k8", ple.ple_short_conv_kernel,
+            {
+                "x_ptr": "*bf16", "state_ptr": "*bf16", "w_ptr": "*bf16",
+                "residual_ptr": "*bf16", "outer_residual_ptr": "*bf16", "out_ptr": "*bf16",
+                "history_ptr": "*bf16", "state_indices_ptr": "*i32",
+                "token_request_ptr": "*i32", "query_start_ptr": "*i32",
+            },
+            {"C": 10240, "BLOCK_C": 512, "STATE_LEN": 9, "DILATION": 3, "KERNEL_SIZE": 4, "MAX_TOKENS": 8},
+            8, 2, "(M, cdiv(10240, 512), 1)",
+        ),
+        KernelSpec(
+            "ple_final_history_k8", ple.ple_final_history_kernel,
+            {
+                "x_ptr": "*bf16", "state_ptr": "*bf16", "history_ptr": "*bf16",
+                "state_indices_ptr": "*i32", "query_start_ptr": "*i32",
+            },
+            {"C": 10240, "BLOCK_C": 512, "STATE_LEN": 9, "MAX_TOKENS": 8},
+            4, 2, "(B, cdiv(10240, 512), 1)",
+        ),
+        KernelSpec(
+            "qsa_ring_snapshot_k8", gdn.qsa_ring_snapshot_kernel,
+            {
+                "qkv_ptr": "*bf16", "token_request_ptr": "*i32", "query_start_ptr": "*i32",
+                "request_slot_ptr": "*i32", "snapshot_ptr": "*bf16",
+            },
+            {"QKV_STRIDE": 13952, "K_OFFSET": 13824, "D": 128, "MAX_TOKENS": 8},
+            2, 2, "(M, 1, 1)",
+        ),
     )
 
 
