@@ -15,13 +15,27 @@ SOURCE_DIR = ROOT / "kernels" / "router_cuda"
 SOURCE_FILE = SOURCE_DIR / "router_top10.cu"
 CUBIN_NAME = "router_top10.cubin"
 ALIGN_FAST_KERNELS = {
-    block_size: f"marlin_moe_align{block_size}_fast_e512_k10" for block_size in (8, 16, 32)
+    block_size: f"marlin_moe_align{block_size}_fast_e512_k10"
+    for block_size in (8, 16, 32, 64)
 }
+FUSED_ROUTER_ALIGN8_KERNEL = "router_top10_align8_fused_e512_k10"
 ALIGN_ARGS = [
     ("topk_ids", "*i32"),
     ("sorted_token_ids", "*i32"),
     ("expert_ids", "*i32"),
     ("total_tokens_post_pad", "*i32"),
+    ("tokens", "i32"),
+    ("max_num_tokens_padded", "i32"),
+    ("max_num_m_blocks", "i32"),
+]
+FUSED_ROUTER_ALIGN8_ARGS = [
+    ("logits", "*bf16"),
+    ("topk_ids", "*i32"),
+    ("topk_weights", "*fp32"),
+    ("sorted_token_ids", "*i32"),
+    ("expert_ids", "*i32"),
+    ("total_tokens_post_pad", "*i32"),
+    ("logits_stride", "i32"),
     ("tokens", "i32"),
     ("max_num_tokens_padded", "i32"),
     ("max_num_m_blocks", "i32"),
@@ -112,10 +126,18 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
             32,
             0,
             "(1, 1, 1)",
-            {"EXPERTS": 512, "MAX_TOKENS": 1024, "MOE_BLOCK_SIZE": block_size},
+            {"EXPERTS": 512, "MAX_TOKENS": 2048, "MOE_BLOCK_SIZE": block_size},
         )
         for block_size, name in ALIGN_FAST_KERNELS.items()
     ],
+    (
+        FUSED_ROUTER_ALIGN8_KERNEL,
+        FUSED_ROUTER_ALIGN8_ARGS,
+        16,
+        0,
+        "(1, 1, 1)",
+        {"EXPERTS": 512, "MAX_TOKENS": 16, "MOE_BLOCK_SIZE": 8, "TOPK": 10},
+    ),
 ]
 
 

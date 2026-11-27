@@ -25,11 +25,29 @@ pub(crate) const ALIGN_CHUNK256_KERNEL: &str = "marlin_moe_align8_chunk256";
 pub(super) const ALIGN_FAST_8_KERNEL: &str = "marlin_moe_align8_fast_e512_k10";
 pub(super) const ALIGN_FAST_16_KERNEL: &str = "marlin_moe_align16_fast_e512_k10";
 pub(super) const ALIGN_FAST_32_KERNEL: &str = "marlin_moe_align32_fast_e512_k10";
+#[allow(dead_code)]
+pub(super) const ALIGN_FAST_64_KERNEL: &str = "marlin_moe_align64_fast_e512_k10";
+#[allow(dead_code)]
+pub(super) const FUSED_ROUTER_ALIGN8_KERNEL: &str = "router_top10_align8_fused_e512_k10";
+#[allow(dead_code)]
+pub(super) const FUSED_ROUTER_ALIGN8_MAX_TOKENS: u32 = 16;
 const ALIGN_ARGS: &[(&str, &str)] = &[
     ("topk_ids", "*i32"),
     ("sorted_token_ids", "*i32"),
     ("expert_ids", "*i32"),
     ("total_tokens_post_pad", "*i32"),
+    ("tokens", "i32"),
+    ("max_num_tokens_padded", "i32"),
+    ("max_num_m_blocks", "i32"),
+];
+const FUSED_ROUTER_ALIGN8_ARGS: &[(&str, &str)] = &[
+    ("logits", "*bf16"),
+    ("topk_ids", "*i32"),
+    ("topk_weights", "*fp32"),
+    ("sorted_token_ids", "*i32"),
+    ("expert_ids", "*i32"),
+    ("total_tokens_post_pad", "*i32"),
+    ("logits_stride", "i32"),
     ("tokens", "i32"),
     ("max_num_tokens_padded", "i32"),
     ("max_num_m_blocks", "i32"),
@@ -208,13 +226,32 @@ impl<'ctx> RouterCudaBackend<'ctx> {
             && self.specs.contains_key(ALIGN_FAST_32_KERNEL)
     }
 
+    #[allow(dead_code)]
+    pub fn has_fast_align_block(&self, block_size: u32) -> bool {
+        Self::fast_align_kernel_name(block_size).is_ok_and(|name| self.specs.contains_key(name))
+    }
+
+    #[allow(dead_code)]
+    pub fn fast_align_max_tokens(&self, block_size: u32) -> Option<u32> {
+        let name = Self::fast_align_kernel_name(block_size).ok()?;
+        self.specs
+            .get(name)
+            .and_then(|spec| spec.constexprs.get("MAX_TOKENS").copied())
+    }
+
+    #[allow(dead_code)]
+    pub fn has_fused_router_align8(&self) -> bool {
+        self.specs.contains_key(FUSED_ROUTER_ALIGN8_KERNEL)
+    }
+
     pub fn fast_align_kernel_name(block_size: u32) -> Result<&'static str, ExecutorError> {
         match block_size {
             8 => Ok(ALIGN_FAST_8_KERNEL),
             16 => Ok(ALIGN_FAST_16_KERNEL),
             32 => Ok(ALIGN_FAST_32_KERNEL),
+            64 => Ok(ALIGN_FAST_64_KERNEL),
             _ => Err(ExecutorError::Manifest(format!(
-                "unsupported Qwen fast MoE align block size {block_size} (expected 8, 16, or 32)"
+                "unsupported Qwen fast MoE align block size {block_size} (expected 8, 16, 32, or 64)"
             ))),
         }
     }
@@ -232,6 +269,94 @@ impl<'ctx> RouterCudaBackend<'ctx> {
             )));
         }
         self.launch(stream, name, 1, arguments)
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn launch_fast_align(
+        &self,
+        stream: &Stream<'ctx>,
+        block_size: u32,
+        topk_ids: &DeviceBuffer<'ctx, i32>,
+        sorted_token_ids: &DeviceBuffer<'ctx, i32>,
+        expert_ids: &DeviceBuffer<'ctx, i32>,
+        total_tokens_post_pad: &DeviceBuffer<'ctx, i32>,
+        tokens: u32,
+        max_num_tokens_padded: u32,
+        max_num_m_blocks: u32,
+    ) -> Result<(), ExecutorError> {
+        let name = Self::fast_align_kernel_name(block_size)?;
+        let Some(max_tokens) = self.fast_align_max_tokens(block_size) else {
+            return Err(ExecutorError::Manifest(format!(
+                "router_cuda kernel set is missing {name}; rebuild router_cuda for fast/large-chunk MoE alignment"
+            )));
+        };
+        if tokens > max_tokens {
+            return Err(ExecutorError::Manifest(format!(
+                "{name} supports at most {max_tokens} tokens, got {tokens}"
+            )));
+        }
+        self.launch_marlin_align_fast(
+            stream,
+            block_size,
+            &[
+                topk_ids.as_arg(),
+                sorted_token_ids.as_arg(),
+                expert_ids.as_arg(),
+                total_tokens_post_pad.as_arg(),
+                (tokens as i32).into(),
+                (max_num_tokens_padded as i32).into(),
+                (max_num_m_blocks as i32).into(),
+            ],
+        )
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn launch_fused_router_align8(
+        &self,
+        stream: &Stream<'ctx>,
+        logits: KernelArg<'ctx, '_>,
+        logits_stride: u32,
+        topk_ids: &DeviceBuffer<'ctx, i32>,
+        topk_weights: &DeviceBuffer<'ctx, f32>,
+        sorted_token_ids: &DeviceBuffer<'ctx, i32>,
+        expert_ids: &DeviceBuffer<'ctx, i32>,
+        total_tokens_post_pad: &DeviceBuffer<'ctx, i32>,
+        tokens: u32,
+        max_num_tokens_padded: u32,
+        max_num_m_blocks: u32,
+    ) -> Result<(), ExecutorError> {
+        let Some(spec) = self.specs.get(FUSED_ROUTER_ALIGN8_KERNEL) else {
+            return Err(ExecutorError::Manifest(format!(
+                "router_cuda kernel set is missing {FUSED_ROUTER_ALIGN8_KERNEL}; rebuild router_cuda for fused decode router+align8"
+            )));
+        };
+        let max_tokens = spec
+            .constexprs
+            .get("MAX_TOKENS")
+            .copied()
+            .unwrap_or(FUSED_ROUTER_ALIGN8_MAX_TOKENS);
+        if tokens > max_tokens {
+            return Err(ExecutorError::Manifest(format!(
+                "{FUSED_ROUTER_ALIGN8_KERNEL} supports at most {max_tokens} tokens, got {tokens}"
+            )));
+        }
+        self.launch(
+            stream,
+            FUSED_ROUTER_ALIGN8_KERNEL,
+            tokens,
+            &[
+                logits,
+                topk_ids.as_arg(),
+                topk_weights.as_arg(),
+                sorted_token_ids.as_arg(),
+                expert_ids.as_arg(),
+                total_tokens_post_pad.as_arg(),
+                (logits_stride as i32).into(),
+                (tokens as i32).into(),
+                (max_num_tokens_padded as i32).into(),
+                (max_num_m_blocks as i32).into(),
+            ],
+        )
     }
 
     pub fn launch_marlin_align_chunk256(
@@ -352,7 +477,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             "(1, 1, 1)",
             &[
                 ("EXPERTS", 512),
-                ("MAX_TOKENS", 1024),
+                ("MAX_TOKENS", 2048),
                 ("MOE_BLOCK_SIZE", 8),
             ],
             32,
@@ -362,7 +487,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             "(1, 1, 1)",
             &[
                 ("EXPERTS", 512),
-                ("MAX_TOKENS", 1024),
+                ("MAX_TOKENS", 2048),
                 ("MOE_BLOCK_SIZE", 16),
             ],
             32,
@@ -372,10 +497,31 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             "(1, 1, 1)",
             &[
                 ("EXPERTS", 512),
-                ("MAX_TOKENS", 1024),
+                ("MAX_TOKENS", 2048),
                 ("MOE_BLOCK_SIZE", 32),
             ],
             32,
+        ),
+        ALIGN_FAST_64_KERNEL => (
+            ALIGN_ARGS,
+            "(1, 1, 1)",
+            &[
+                ("EXPERTS", 512),
+                ("MAX_TOKENS", 2048),
+                ("MOE_BLOCK_SIZE", 64),
+            ],
+            32,
+        ),
+        FUSED_ROUTER_ALIGN8_KERNEL => (
+            FUSED_ROUTER_ALIGN8_ARGS,
+            "(1, 1, 1)",
+            &[
+                ("EXPERTS", 512),
+                ("MAX_TOKENS", FUSED_ROUTER_ALIGN8_MAX_TOKENS),
+                ("MOE_BLOCK_SIZE", 8),
+                ("TOPK", 10),
+            ],
+            16,
         ),
         _ => {
             return Err(ExecutorError::Manifest(format!(
@@ -409,7 +555,16 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
         .iter()
         .map(|&(name, value)| (name.to_owned(), value))
         .collect();
-    if spec.constexprs != expected_constexprs {
+    // Legacy 9-entry router_cuda packs declared MAX_TOKENS=1024 for fast align {8,16,32}.
+    let legacy_fast_align_ok = matches!(
+        spec.name.as_str(),
+        ALIGN_FAST_8_KERNEL | ALIGN_FAST_16_KERNEL | ALIGN_FAST_32_KERNEL
+    ) && {
+        let mut legacy_expected = expected_constexprs.clone();
+        legacy_expected.insert("MAX_TOKENS".to_owned(), 1024);
+        spec.constexprs == legacy_expected
+    };
+    if spec.constexprs != expected_constexprs && !legacy_fast_align_ok {
         return Err(ExecutorError::Manifest(format!(
             "invalid router_cuda constexprs for {}: expected {expected_constexprs:?}, got {:?}",
             spec.name, spec.constexprs
@@ -816,6 +971,262 @@ mod tests {
                 5_184,
                 648,
             ]
+        );
+    }
+
+    #[test]
+    fn load_accepts_9_and_11_entry_packs_and_launches_align64_and_fused_router() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let logits = ctx.allocate::<u16>(16 * 1800).unwrap();
+        let ids = ctx.allocate::<i32>(2048 * 10).unwrap();
+        let weights = ctx.allocate::<f32>(16 * 10).unwrap();
+        let sorted = ctx.allocate::<i32>(65_536).unwrap();
+        let blocks = ctx.allocate::<i32>(1_024).unwrap();
+        let total = ctx.allocate::<i32>(1).unwrap();
+
+        // 1. Legacy 5-entry and 6-entry packs report no fast align / no fused router.
+        let pack5 = TempDir::new("compat5");
+        write_mock_pack_with_align(&pack5.0, false);
+        let b5 = RouterCudaBackend::load(&ctx, &pack5.0).unwrap();
+        assert!(!b5.has_marlin_align_chunk256());
+        assert!(!b5.has_marlin_align_fast());
+        assert!(!b5.has_fast_align_block(8));
+        assert!(!b5.has_fast_align_block(64));
+        assert_eq!(b5.fast_align_max_tokens(8), None);
+        assert!(!b5.has_fused_router_align8());
+
+        let pack6 = TempDir::new("compat6");
+        write_mock_pack(&pack6.0);
+        let b6 = RouterCudaBackend::load(&ctx, &pack6.0).unwrap();
+        assert!(b6.has_marlin_align_chunk256());
+        assert!(!b6.has_marlin_align_fast());
+        assert!(!b6.has_fast_align_block(32));
+        assert!(!b6.has_fused_router_align8());
+
+        // 2. Legacy 9-entry pack (MAX_TOKENS=1024, blocks {8,16,32}) loads cleanly.
+        let pack9 = TempDir::new("compat9");
+        write_mock_pack(&pack9.0);
+        let path9 = pack9.0.join("manifest.json");
+        let mut manifest9: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path9).unwrap()).unwrap();
+        let chunk256 = manifest9["kernels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == ALIGN_CHUNK256_KERNEL)
+            .unwrap()
+            .clone();
+        for (name, block_size) in [
+            (ALIGN_FAST_8_KERNEL, 8u32),
+            (ALIGN_FAST_16_KERNEL, 16),
+            (ALIGN_FAST_32_KERNEL, 32),
+        ] {
+            let mut entry = chunk256.clone();
+            entry["name"] = name.into();
+            entry["entry_symbol"] = name.into();
+            entry["num_warps"] = 32.into();
+            entry["constexprs"]["MAX_TOKENS"] = 1024.into();
+            entry["constexprs"]["MOE_BLOCK_SIZE"] = block_size.into();
+            manifest9["kernels"].as_array_mut().unwrap().push(entry);
+        }
+        std::fs::write(&path9, manifest9.to_string()).unwrap();
+
+        let b9 = RouterCudaBackend::load(&ctx, &pack9.0).unwrap();
+        assert!(b9.has_marlin_align_fast());
+        assert!(b9.has_fast_align_block(8));
+        assert!(b9.has_fast_align_block(16));
+        assert!(b9.has_fast_align_block(32));
+        assert!(!b9.has_fast_align_block(64));
+        assert!(!b9.has_fast_align_block(128));
+        assert_eq!(b9.fast_align_max_tokens(32), Some(1024));
+        assert_eq!(b9.fast_align_max_tokens(64), None);
+        assert!(!b9.has_fused_router_align8());
+
+        b9.launch_fast_align(
+            &stream, 32, &ids, &sorted, &blocks, &total, 1024, 26_624, 832,
+        )
+        .unwrap();
+        let err = b9
+            .launch_fast_align(
+                &stream, 32, &ids, &sorted, &blocks, &total, 1025, 26_624, 832,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("at most 1024 tokens"), "{err}");
+        let err = b9
+            .launch_fast_align(
+                &stream, 64, &ids, &sorted, &blocks, &total, 512, 37_888, 592,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains(ALIGN_FAST_64_KERNEL), "{err}");
+        let err = b9
+            .launch_fused_router_align8(
+                &stream,
+                logits.as_arg(),
+                1800,
+                &ids,
+                &weights,
+                &sorted,
+                &blocks,
+                &total,
+                5,
+                4096,
+                512,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(FUSED_ROUTER_ALIGN8_KERNEL),
+            "{err}"
+        );
+
+        // 3. Full 11-entry pack (MAX_TOKENS=2048 for {8,16,32,64} + fused decode router+align8).
+        let pack11 = TempDir::new("pack11");
+        write_mock_pack(&pack11.0);
+        let path11 = pack11.0.join("manifest.json");
+        let mut manifest11: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path11).unwrap()).unwrap();
+        let digest = manifest11["kernels"][0]["sha256"].clone();
+        for (name, block_size) in [
+            (ALIGN_FAST_8_KERNEL, 8u32),
+            (ALIGN_FAST_16_KERNEL, 16),
+            (ALIGN_FAST_32_KERNEL, 32),
+            (ALIGN_FAST_64_KERNEL, 64),
+        ] {
+            let mut entry = chunk256.clone();
+            entry["name"] = name.into();
+            entry["entry_symbol"] = name.into();
+            entry["num_warps"] = 32.into();
+            entry["constexprs"]["MAX_TOKENS"] = 2048.into();
+            entry["constexprs"]["MOE_BLOCK_SIZE"] = block_size.into();
+            manifest11["kernels"].as_array_mut().unwrap().push(entry);
+        }
+        let fused_args: Vec<serde_json::Value> = FUSED_ROUTER_ALIGN8_ARGS
+            .iter()
+            .map(|(n, t)| serde_json::json!({"name": n, "type": t}))
+            .collect();
+        manifest11["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": FUSED_ROUTER_ALIGN8_KERNEL,
+                "entry_symbol": FUSED_ROUTER_ALIGN8_KERNEL,
+                "arguments": fused_args,
+                "hidden_arguments": [],
+                "constexprs": {
+                    "EXPERTS": 512,
+                    "MAX_TOKENS": 16,
+                    "MOE_BLOCK_SIZE": 8,
+                    "TOPK": 10
+                },
+                "num_warps": 16,
+                "num_stages": 1,
+                "shared_memory_bytes": 0,
+                "grid": "(1, 1, 1)",
+                "cubin": "router_top10.cubin",
+                "sha256": digest
+            }));
+        std::fs::write(&path11, manifest11.to_string()).unwrap();
+
+        let b11 = RouterCudaBackend::load(&ctx, &pack11.0).unwrap();
+        assert!(b11.has_marlin_align_fast());
+        for block_size in [8u32, 16, 32, 64] {
+            assert!(b11.has_fast_align_block(block_size));
+            assert_eq!(b11.fast_align_max_tokens(block_size), Some(2048));
+        }
+        assert!(b11.has_fused_router_align8());
+
+        mock::clear_launches();
+        b11.launch_fast_align(
+            &stream, 32, &ids, &sorted, &blocks, &total, 2048, 36_864, 1_152,
+        )
+        .unwrap();
+        b11.launch_fast_align(
+            &stream, 64, &ids, &sorted, &blocks, &total, 2048, 52_736, 824,
+        )
+        .unwrap();
+        b11.launch_fused_router_align8(
+            &stream,
+            logits.as_arg(),
+            1800,
+            &ids,
+            &weights,
+            &sorted,
+            &blocks,
+            &total,
+            16,
+            1_280,
+            160,
+        )
+        .unwrap();
+        let launches = mock::launches();
+        assert_eq!(launches.len(), 3);
+        assert_eq!(launches[0].name, ALIGN_FAST_32_KERNEL);
+        assert_eq!(launches[0].grid, [1, 1, 1]);
+        assert_eq!(launches[0].block, [1024, 1, 1]);
+        assert_eq!(launches[0].shared_memory_bytes, 0);
+        assert_eq!(
+            launches[0].arguments,
+            vec![
+                ids.address(),
+                sorted.address(),
+                blocks.address(),
+                total.address(),
+                2048,
+                36_864,
+                1_152,
+            ]
+        );
+        assert_eq!(launches[1].name, ALIGN_FAST_64_KERNEL);
+        assert_eq!(launches[1].grid, [1, 1, 1]);
+        assert_eq!(launches[1].block, [1024, 1, 1]);
+        assert_eq!(launches[1].shared_memory_bytes, 0);
+        assert_eq!(launches[2].name, FUSED_ROUTER_ALIGN8_KERNEL);
+        assert_eq!(launches[2].grid, [1, 1, 1]);
+        assert_eq!(launches[2].block, [512, 1, 1]);
+        assert_eq!(launches[2].shared_memory_bytes, 0);
+
+        // Token-bound guards reject > 2048 for fast align and > 16 for fused decode.
+        let err = b11
+            .launch_fast_align(
+                &stream, 64, &ids, &sorted, &blocks, &total, 2049, 52_736, 824,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("at most 2048 tokens"), "{err}");
+        let err = b11
+            .launch_fused_router_align8(
+                &stream,
+                logits.as_arg(),
+                1800,
+                &ids,
+                &weights,
+                &sorted,
+                &blocks,
+                &total,
+                17,
+                1_280,
+                160,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("at most 16 tokens"), "{err}");
+
+        // Invalid align64 MAX_TOKENS (e.g. 1024) or fused num_warps (e.g. 32) is rejected.
+        let mut bad_align64 = manifest11.clone();
+        bad_align64["kernels"][9]["constexprs"]["MAX_TOKENS"] = 1024.into();
+        std::fs::write(&path11, bad_align64.to_string()).unwrap();
+        let err = RouterCudaBackend::load(&ctx, &pack11.0).err().unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(ALIGN_FAST_64_KERNEL) && msg.contains("constexprs")),
+            "{err}"
+        );
+
+        let mut bad_fused = manifest11.clone();
+        bad_fused["kernels"][10]["num_warps"] = 32.into();
+        std::fs::write(&path11, bad_fused.to_string()).unwrap();
+        let err = RouterCudaBackend::load(&ctx, &pack11.0).err().unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(FUSED_ROUTER_ALIGN8_KERNEL) && msg.contains("launch config")),
+            "{err}"
         );
     }
 }

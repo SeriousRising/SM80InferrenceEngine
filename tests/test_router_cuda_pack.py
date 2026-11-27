@@ -3,6 +3,7 @@ from itertools import groupby
 import json
 import math
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -13,6 +14,355 @@ from pathlib import Path
 from tools import build_kernels, router_cuda, test_router_cuda
 
 ROOT = Path(__file__).resolve().parents[1]
+
+CPU_KERNEL_HARNESS = r'''
+#include <algorithm>
+#include <array>
+#include <barrier>
+#include <bit>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <thread>
+#include <vector>
+
+#define __global__
+#define __device__
+#define __forceinline__ inline
+#define __launch_bounds__(x)
+#define __shared__ static
+
+struct __nv_bfloat16 {
+  uint16_t raw;
+};
+struct __nv_bfloat162 {
+  __nv_bfloat16 x, y;
+};
+struct float2 {
+  float x, y;
+};
+struct uint2 {
+  uint32_t x, y;
+};
+struct uint4 {
+  uint32_t x, y, z, w;
+};
+struct int4 {
+  int32_t x, y, z, w;
+};
+
+static inline int4 make_int4(int32_t x, int32_t y, int32_t z, int32_t w) {
+  return int4{x, y, z, w};
+}
+static inline float __bfloat162float(__nv_bfloat16 v) {
+  uint32_t bits = static_cast<uint32_t>(v.raw) << 16;
+  float out;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+}
+static inline __nv_bfloat16 __float2bfloat16_rn(float f) {
+  uint32_t bits;
+  std::memcpy(&bits, &f, sizeof(bits));
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return __nv_bfloat16{static_cast<uint16_t>(0x7fc0u)};
+  }
+  uint32_t lsb = (bits >> 16) & 1u;
+  uint32_t rounding_bias = 0x7fffu + lsb;
+  return __nv_bfloat16{static_cast<uint16_t>((bits + rounding_bias) >> 16)};
+}
+static inline float2 __bfloat1622float2(__nv_bfloat162 v) {
+  return float2{__bfloat162float(v.x), __bfloat162float(v.y)};
+}
+static inline __nv_bfloat162 __halves2bfloat162(__nv_bfloat16 x, __nv_bfloat16 y) {
+  return __nv_bfloat162{x, y};
+}
+static inline float __int_as_float(int32_t v) {
+  float out;
+  std::memcpy(&out, &v, sizeof(out));
+  return out;
+}
+static inline int min(int a, int b) { return a < b ? a : b; }
+
+struct Dim3 {
+  int x, y, z;
+};
+thread_local Dim3 threadIdx{0, 0, 0};
+thread_local Dim3 blockIdx{0, 0, 0};
+Dim3 blockDim{1, 1, 1};
+
+void __trap() { std::abort(); }
+
+static std::barrier<>* g_block_barrier = nullptr;
+static std::vector<std::barrier<>*> g_warp_barriers;
+static std::array<uint32_t, 1024> g_exchange;
+
+static void init_sync(int threads) {
+  delete g_block_barrier;
+  for (auto* b : g_warp_barriers) delete b;
+  g_warp_barriers.clear();
+  blockDim = Dim3{threads, 1, 1};
+  g_block_barrier = new std::barrier<>(threads);
+  for (int w = 0; w < threads / 32; ++w) {
+    g_warp_barriers.push_back(new std::barrier<>(32));
+  }
+}
+
+void __syncthreads() { g_block_barrier->arrive_and_wait(); }
+void __syncwarp() { g_warp_barriers[threadIdx.x / 32]->arrive_and_wait(); }
+int __popc(unsigned x) { return std::popcount(x); }
+int __ffs(unsigned x) { return x == 0 ? 0 : (std::countr_zero(x) + 1); }
+
+unsigned __match_any_sync(unsigned mask, int value) {
+  assert(mask == 0xffffffffu);
+  g_exchange[threadIdx.x] = static_cast<uint32_t>(value);
+  __syncwarp();
+  unsigned peers = 0;
+  const int base = (threadIdx.x / 32) * 32;
+  for (int l = 0; l < 32; ++l) {
+    if (static_cast<int>(g_exchange[base + l]) == value) peers |= (1u << l);
+  }
+  __syncwarp();
+  return peers;
+}
+
+int __shfl_up_sync(unsigned mask, int value, int delta) {
+  assert(mask == 0xffffffffu);
+  g_exchange[threadIdx.x] = static_cast<uint32_t>(value);
+  __syncwarp();
+  int res = (threadIdx.x % 32 >= delta) ? static_cast<int>(g_exchange[threadIdx.x - delta]) : value;
+  __syncwarp();
+  return res;
+}
+
+float __shfl_xor_sync(unsigned mask, float value, int lane_mask) {
+  assert(mask == 0xffffffffu);
+  uint32_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  g_exchange[threadIdx.x] = bits;
+  __syncwarp();
+  const int base = (threadIdx.x / 32) * 32;
+  const int src = base + ((threadIdx.x % 32) ^ lane_mask);
+  float res;
+  std::memcpy(&res, &g_exchange[src], sizeof(res));
+  __syncwarp();
+  return res;
+}
+
+int32_t __shfl_xor_sync(unsigned mask, int32_t value, int lane_mask) {
+  assert(mask == 0xffffffffu);
+  g_exchange[threadIdx.x] = static_cast<uint32_t>(value);
+  __syncwarp();
+  const int base = (threadIdx.x / 32) * 32;
+  const int src = base + ((threadIdx.x % 32) ^ lane_mask);
+  int32_t res = static_cast<int32_t>(g_exchange[src]);
+  __syncwarp();
+  return res;
+}
+
+unsigned atomicAdd(uint32_t* p, unsigned x) {
+  uint32_t old = *p;
+  *p = old + x;
+  return old;
+}
+
+#include "router_kernels.inc"
+
+template <typename Fn>
+static void run_cta(int threads, int bx, Fn fn) {
+  init_sync(threads);
+  std::vector<std::thread> pool;
+  pool.reserve(threads);
+  for (int t = 0; t < threads; ++t) {
+    pool.emplace_back([&, t] {
+      threadIdx = Dim3{t, 0, 0};
+      blockIdx = Dim3{bx, 0, 0};
+      fn();
+    });
+  }
+  for (auto& th : pool) th.join();
+}
+
+static void ref_align(const std::vector<int32_t>& ids, int block_size,
+                      std::vector<int32_t>& out_sorted,
+                      std::vector<int32_t>& out_experts) {
+  const int pairs = static_cast<int>(ids.size());
+  std::array<std::vector<int32_t>, 512> by_expert;
+  for (int p = 0; p < pairs; ++p) {
+    if (ids[p] >= 0 && ids[p] < 512) by_expert[ids[p]].push_back(p);
+  }
+  out_sorted.clear();
+  out_experts.clear();
+  for (int e = 0; e < 512; ++e) {
+    if (by_expert[e].empty()) continue;
+    int blocks = (static_cast<int>(by_expert[e].size()) + block_size - 1) / block_size;
+    for (int p : by_expert[e]) out_sorted.push_back(p);
+    out_sorted.resize(out_sorted.size() + blocks * block_size - by_expert[e].size(), pairs);
+    for (int b = 0; b < blocks; ++b) out_experts.push_back(e);
+  }
+}
+
+static uint32_t f2u(float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, sizeof(u));
+  return u;
+}
+
+int main() {
+  constexpr int guard = -777;
+  std::mt19937 rng(20261126);
+  int align_cases = 0;
+
+  // 1. Fast align {8,16,32,64} up to M=2048.
+  for (int tokens : {0, 1, 5, 256, 1024, 2048}) {
+    const int pairs = tokens * 10;
+    for (int pat = 0; pat < 3; ++pat) {
+      std::vector<int32_t> ids(pairs);
+      for (int p = 0; p < pairs; ++p) {
+        if (pat == 0) ids[p] = static_cast<int32_t>(rng() % 512);
+        else if (pat == 1) ids[p] = 511;
+        else ids[p] = (p % 3 == 0) ? -1 : static_cast<int32_t>((p * 37) % 512);
+      }
+      for (int bs : {8, 16, 32, 64}) {
+        std::vector<int32_t> ref_sorted, ref_experts;
+        ref_align(ids, bs, ref_sorted, ref_experts);
+        int ref_total = static_cast<int>(ref_sorted.size());
+        int ref_blocks = static_cast<int>(ref_experts.size());
+        int max_padded = ref_total + bs;
+        int max_blocks = ref_blocks + 3;
+        int head = (pat == 1) ? 1 : 0;  // test misaligned pointer too
+        std::vector<int32_t> sorted(head + max_padded + 1, guard);
+        std::vector<int32_t> experts(max_blocks + 1, guard);
+        int32_t total = guard;
+        run_cta(1024, 0, [&] {
+          if (bs == 8) marlin_moe_align8_fast_e512_k10(ids.data(), sorted.data() + head, experts.data(), &total, tokens, max_padded, max_blocks);
+          else if (bs == 16) marlin_moe_align16_fast_e512_k10(ids.data(), sorted.data() + head, experts.data(), &total, tokens, max_padded, max_blocks);
+          else if (bs == 32) marlin_moe_align32_fast_e512_k10(ids.data(), sorted.data() + head, experts.data(), &total, tokens, max_padded, max_blocks);
+          else marlin_moe_align64_fast_e512_k10(ids.data(), sorted.data() + head, experts.data(), &total, tokens, max_padded, max_blocks);
+        });
+        assert(total == ref_total);
+        for (int i = 0; i < head; ++i) assert(sorted[i] == guard);
+        for (int i = 0; i < ref_total; ++i) assert(sorted[head + i] == ref_sorted[i]);
+        for (int i = head + ref_total; i < static_cast<int>(sorted.size()); ++i) assert(sorted[i] == guard);
+        for (int i = 0; i < ref_blocks; ++i) assert(experts[i] == ref_experts[i]);
+        for (int i = ref_blocks; i < max_blocks; ++i) assert(experts[i] == -1);
+        assert(experts[max_blocks] == guard);
+        ++align_cases;
+      }
+    }
+  }
+
+  // 2. Fused router_top10_align8_fused_e512_k10 bit-exact parity vs router_top10_cuda + align8_fast across M=0..16.
+  int fused_cases = 0;
+  auto check_fused = [&](const std::vector<__nv_bfloat16>& logits, int stride, int tokens, bool exact, bool null_ids) {
+    const int pairs = tokens * 10;
+    std::vector<int32_t> ref_ids(pairs, guard);
+    std::vector<float> ref_w(pairs, -99.0f);
+    if (tokens > 0) {
+      int grid_x = (tokens + 3) / 4;
+      for (int bx = 0; bx < grid_x; ++bx) {
+        run_cta(128, bx, [&] {
+          router_top10_cuda(logits.data(), ref_ids.data(), ref_w.data(), stride, tokens);
+        });
+      }
+    }
+    int ref_cap = pairs + 512 * 7;
+    int ref_bcap = ref_cap / 8 + 4;
+    std::vector<int32_t> ref_sorted(ref_cap, guard);
+    std::vector<int32_t> ref_experts(ref_bcap, guard);
+    int32_t ref_total = guard;
+    run_cta(1024, 0, [&] {
+      marlin_moe_align8_fast_e512_k10(ref_ids.data(), ref_sorted.data(), ref_experts.data(), &ref_total, tokens, ref_cap, ref_bcap);
+    });
+    int ref_blocks = ref_total / 8;
+
+    int max_padded = exact ? ref_total : ref_cap;
+    int max_blocks = exact ? (tokens == 0 ? 4 : ref_blocks) : ref_bcap;
+    int head = exact ? 1 : 0;
+    std::vector<int32_t> got_ids(pairs, guard);
+    std::vector<float> got_w(pairs, -99.0f);
+    std::vector<int32_t> got_sorted(head + max_padded + 1, guard);
+    std::vector<int32_t> got_experts(max_blocks + 1, guard);
+    int32_t got_total = guard;
+    run_cta(512, 0, [&] {
+      router_top10_align8_fused_e512_k10(
+          logits.data(),
+          null_ids ? nullptr : got_ids.data(),
+          got_w.data(),
+          got_sorted.data() + head,
+          got_experts.data(),
+          &got_total,
+          stride,
+          tokens,
+          max_padded,
+          max_blocks);
+    });
+
+    assert(got_total == ref_total);
+    if (!null_ids) {
+      for (int i = 0; i < pairs; ++i) assert(got_ids[i] == ref_ids[i]);
+    }
+    for (int i = 0; i < pairs; ++i) assert(f2u(got_w[i]) == f2u(ref_w[i]));
+    for (int i = 0; i < head; ++i) assert(got_sorted[i] == guard);
+    for (int i = 0; i < ref_total; ++i) assert(got_sorted[head + i] == ref_sorted[i]);
+    for (int i = head + ref_total; i < static_cast<int>(got_sorted.size()); ++i) assert(got_sorted[i] == guard);
+    for (int i = 0; i < ref_blocks; ++i) assert(got_experts[i] == ref_experts[i]);
+    for (int i = ref_blocks; i < max_blocks; ++i) assert(got_experts[i] == -1);
+    assert(got_experts[max_blocks] == guard);
+    ++fused_cases;
+  };
+
+  std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
+  for (int m = 0; m <= 16; ++m) {
+    for (int stride : {512, 1793}) {
+      std::vector<__nv_bfloat16> logits(static_cast<size_t>(m) * stride);
+      for (auto& x : logits) x = __float2bfloat16_rn(dist(rng));
+      check_fused(logits, stride, m, true, false);
+      check_fused(logits, stride, m, false, m == 5);
+    }
+  }
+
+  // Duplicate experts (M=9 and M=16 identical rows -> spans 2 M=8 blocks).
+  std::vector<__nv_bfloat16> base_row(512);
+  for (auto& x : base_row) x = __float2bfloat16_rn(dist(rng));
+  for (int m : {9, 16}) {
+    std::vector<__nv_bfloat16> dup(static_cast<size_t>(m) * 512);
+    for (int t = 0; t < m; ++t) std::copy(base_row.begin(), base_row.end(), dup.begin() + t * 512);
+    check_fused(dup, 512, m, true, false);
+    check_fused(dup, 512, m, false, false);
+  }
+
+  // Ties + NaN + Inf + all -Inf packed into M=8 with stride=1800.
+  std::vector<__nv_bfloat16> edge(8 * 1800, __float2bfloat16_rn(-2.0f));
+  // Row 0: all zeros
+  for (int c = 0; c < 512; ++c) edge[0 * 1800 + c] = __float2bfloat16_rn(0.0f);
+  // Row 1: 12-way cross-lane tie
+  for (int idx : {3, 7, 19, 35, 67, 100, 131, 200, 300, 400, 450, 511})
+    edge[1 * 1800 + idx] = __float2bfloat16_rn(5.0f);
+  // Row 2: intra-lane stride-32 tie
+  for (int k = 0; k < 16; ++k) edge[2 * 1800 + 5 + 32 * k] = __float2bfloat16_rn(4.0f);
+  // Row 3: large positive + underflow tail tie
+  for (int c = 0; c < 512; ++c) edge[3 * 1800 + c] = __float2bfloat16_rn(-100.0f);
+  edge[3 * 1800 + 257] = __float2bfloat16_rn(100.0f);
+  // Row 4: NaN at lane 0
+  edge[4 * 1800 + 0] = __nv_bfloat16{0x7fc0u};
+  // Row 5: NaN mid-row
+  edge[5 * 1800 + 17] = __nv_bfloat16{0x7fc0u};
+  // Row 6: +Inf
+  edge[6 * 1800 + 300] = __nv_bfloat16{0x7f80u};
+  // Row 7: all -Inf
+  for (int c = 0; c < 512; ++c) edge[7 * 1800 + c] = __nv_bfloat16{0xff80u};
+  check_fused(edge, 1800, 8, true, false);
+  check_fused(edge, 1800, 8, false, false);
+
+  std::cout << "PASS align=" << align_cases << " fused=" << fused_cases << "\n";
+  return 0;
+}
+'''
 
 
 class RouterCudaBuildAndDryRunTest(unittest.TestCase):
@@ -42,7 +392,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / router_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 9)
+            self.assertEqual(len(manifest["kernels"]), 11)
             names = [k["name"] for k in manifest["kernels"]]
             self.assertEqual(
                 names,
@@ -56,6 +406,8 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                     "marlin_moe_align8_fast_e512_k10",
                     "marlin_moe_align16_fast_e512_k10",
                     "marlin_moe_align32_fast_e512_k10",
+                    "marlin_moe_align64_fast_e512_k10",
+                    "router_top10_align8_fused_e512_k10",
                 ],
             )
             legacy_align = manifest["kernels"][5]
@@ -65,13 +417,28 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                 expected_warps = 4
                 if index == 5:
                     expected_warps = 8
-                elif index >= 6:
+                elif 6 <= index <= 9:
                     expected_warps = 32
                     self.assertEqual(kernel["arguments"], legacy_align["arguments"])
                     self.assertEqual(kernel["grid"], "(1, 1, 1)")
                     self.assertEqual(
                         kernel["constexprs"],
-                        {"EXPERTS": 512, "MAX_TOKENS": 1024, "MOE_BLOCK_SIZE": (8, 16, 32)[index - 6]},
+                        {
+                            "EXPERTS": 512,
+                            "MAX_TOKENS": 2048,
+                            "MOE_BLOCK_SIZE": (8, 16, 32, 64)[index - 6],
+                        },
+                    )
+                elif index == 10:
+                    expected_warps = 16
+                    self.assertEqual(
+                        kernel["arguments"],
+                        router_cuda.arguments(router_cuda.FUSED_ROUTER_ALIGN8_ARGS),
+                    )
+                    self.assertEqual(kernel["grid"], "(1, 1, 1)")
+                    self.assertEqual(
+                        kernel["constexprs"],
+                        {"EXPERTS": 512, "MAX_TOKENS": 16, "MOE_BLOCK_SIZE": 8, "TOPK": 10},
                     )
                 self.assertEqual(kernel["num_warps"], expected_warps)
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
@@ -97,7 +464,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 9 kernels", proc.stdout)
+            self.assertIn("wrote 11 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -114,8 +481,12 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             self.assertEqual(payload["mode"], "dry-run")
             self.assertEqual(payload["m_values"], [1, 5, 20, 40, 80])
             self.assertEqual(payload["align256_m_values"], [1, 5, 80, 160, 256])
-            self.assertEqual(payload["align_fast_m_values"], [0, 1, 5, 40, 80, 256, 512, 1024])
-            self.assertEqual(len(payload["kernels"]), 9)
+            self.assertEqual(
+                payload["align_fast_m_values"], [0, 1, 5, 40, 80, 256, 512, 1024, 2048]
+            )
+            self.assertEqual(payload["align_fast_block_sizes"], [8, 16, 32, 64])
+            self.assertEqual(payload["fused_router_align8_m_values"], list(range(17)))
+            self.assertEqual(len(payload["kernels"]), 11)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_reference_marlin_align8_python_handles_up_to_256_tokens(self):
@@ -143,7 +514,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                 ordered = sorted(
                     (expert, pair) for pair, expert in enumerate(ids) if 0 <= expert < 512
                 )
-                for block_size in (8, 16, 32):
+                for block_size in (8, 16, 32, 64):
                     with self.subTest(m=m, pattern=pattern, block_size=block_size):
                         sorted_ids, expert_ids, total = test_router_cuda.reference_marlin_align_python(
                             ids, block_size
@@ -236,6 +607,39 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             driver.lib = FakeLib()
             with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
                 driver.load_pack(pack_dir)
+
+    @unittest.skipUnless(shutil.which("g++"), "g++ is needed for the CPU CUDA-body check")
+    def test_fast_align_2048_and_fused_router_align8_cpu_parity(self):
+        source = (ROOT / "kernels/router_cuda/router_top10.cu").read_text(encoding="utf-8")
+        # Strip CUDA-only header include; shim provides __nv_bfloat16 and warp intrinsics.
+        stripped = source.replace("#include <cuda_bf16.h>", "// cuda_bf16.h shimmed")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "router_kernels.inc").write_text(stripped, encoding="utf-8")
+            (root / "check.cpp").write_text(CPU_KERNEL_HARNESS, encoding="utf-8")
+            compiled = subprocess.run(
+                [
+                    "g++",
+                    "-std=c++20",
+                    "-O2",
+                    "-pthread",
+                    str(root / "check.cpp"),
+                    "-o",
+                    str(root / "check"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+            result = subprocess.run(
+                [str(root / "check")],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.strip(), "PASS align=72 fused=74")
 
 
 if __name__ == "__main__":
