@@ -20100,6 +20100,24 @@ fn qwen_hillclimb_review_r2_regression_guards() {
         base_dense.footprint.weights - rep_dense.footprint.weights,
         expected_savings
     );
+
+    // VM131 hardware fix: `in_proj_ba` [96, 2560] is excluded from `GdnOut` (only 0.48 MB,
+    // feeds GDN exp() decay, and pads to 128 -> 40 tiles < 74 SMs). Both `gdn_out` and `qsa`
+    // shapes are multiples of 128 so zero padded scratch is allocated.
+    assert!(int8_projection_shape("layers.0.linear_attn.in_proj_ba.weight").is_none());
+    let gdn_qsa_plan = int8_projection_plan(
+        &[0, 3],
+        false,
+        &[Int8ProjectionFamily::GdnOut, Int8ProjectionFamily::Qsa],
+        |_| true,
+    );
+    assert!(
+        gdn_qsa_plan
+            .iter()
+            .all(|(_, n, _)| marlin_dense::padded_n(*n) == *n),
+        "gdn_out and qsa projections must require zero N padding"
+    );
+    assert!(rep_dense.scratch.int8_padded_output.is_none());
 }
 mod parallel_qsa;
 mod sampling;

@@ -858,7 +858,8 @@ impl QwenMoeBlockSize {
 /// Opt-in W8A16 dense projection family (`--int8-projections`, Wave Q3 / Unit AAA).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Int8ProjectionFamily {
-    /// GDN `out_proj` [2560, 6144] and `in_proj_ba` [96, 2560] (`gdn_out`).
+    /// GDN `out_proj` [2560, 6144] (`gdn_out`). `in_proj_ba` [96, 2560] stays BF16:
+    /// it is only 0.48 MB/layer, feeds GDN `exp()` decay, and pads to 128 (< SM count tiles).
     GdnOut,
     /// Shared-expert `gate_up_proj` [1280, 2560] and `down_proj` [2560, 640] (`shared`).
     Shared,
@@ -921,8 +922,6 @@ fn int8_projection_shape(weight: &str) -> Option<(Int8ProjectionFamily, usize, u
     use Int8ProjectionFamily::{GdnOut, Hc, Qsa, Shared};
     Some(if weight.ends_with(".linear_attn.out_proj.weight") {
         (GdnOut, HIDDEN_SIZE, ATTENTION_WIDTH)
-    } else if weight.ends_with(".linear_attn.in_proj_ba.weight") {
-        (GdnOut, 96, HIDDEN_SIZE)
     } else if weight.ends_with(".mlp.shared_expert.gate_up_proj.weight") {
         (Shared, SHARED_GATE_UP_N, HIDDEN_SIZE)
     } else if weight.ends_with(".mlp.shared_expert.down_proj.weight") {
@@ -968,7 +967,6 @@ fn int8_projection_plan(
     for &layer in layers {
         for suffix in [
             "linear_attn.out_proj.weight",
-            "linear_attn.in_proj_ba.weight",
             "mlp.shared_expert.gate_up_proj.weight",
             "mlp.shared_expert.down_proj.weight",
             "self_attn.qkv_index_proj.weight",

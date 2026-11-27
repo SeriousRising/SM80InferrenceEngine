@@ -180,8 +180,13 @@ impl<'ctx> SkinnyGemmBackend<'ctx> {
     /// Returns the skinny kernel to launch for `(m, n, k)`, or `None` if the
     /// shape should stay on cuBLASLt.
     ///
-    /// `Auto` thresholds are calibrated against the live SM80 A100 sweep
-    /// (`.local/hillclimb-qwen38/results/a100-sweep`):
+    /// `Auto` thresholds are calibrated against the live SM80 A100 eager sweep
+    /// (`.local/hillclimb-qwen38/results/a100-sweep`), where skinny kernels beat
+    /// eager PyTorch `matmul`. On VM131 CMP 170HX (74 SMs, 175 W) inside CUDA
+    /// Graphs, cuBLASLt Tensor Cores beat both `scalar` and `tc-reg` (`8.53 ms`
+    /// vs `9.67 ms` `auto`, `10.07 ms` `scalar`, `15.02 ms` `tc-reg`), so
+    /// `--qwen-skinny-bf16` stays `off` by default and is NOT recommended for
+    /// graphed CMP 170HX serving.
     /// - `N > 32768` (`lm_head` 248320): stay on cuBLASLt (already ~100% HBM BW).
     /// - `K <= 640`, `N >= 1280` (`hc_up`, `shared_down`): `tc_reg` wins 1.30x-1.48x for M=1..16.
     /// - `M <= 5` (all body projections including `hc_down`, `gdn_out`, `qsa_o`, `qsa_qkv_idx`,
