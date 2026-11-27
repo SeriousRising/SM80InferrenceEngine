@@ -406,7 +406,7 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-fused-router-align    fuse decode router_top10_cuda + marlin_moe_align8 into one router_cuda kernel at M<=16 (requires --moe-zero-copy-overlap and --moe-backend marlin; default off)\n\
  --qwen-hc-cuda off|bf16|w8a16  opt-in SM80 CUDA Hyper-Connections kernels (requires --hc-kernels fused-exact; default off)\n\
  --qwen-hc-cuda-kernels DIR   build_kernels.py --set hc_cuda output (defaults to sibling hc_cuda)\n\
- --qwen-hc-cuda-max-m N       max flattened tokens M in 1..=16 using fused hc_down/hc_up CUDA kernels (default 8; hc_combine_norm_cuda always runs for all M)\n\
+ --qwen-hc-cuda-max-m N       max flattened tokens M in 1..=16 using fused hc_down/hc_up CUDA kernels (default 16; hc_combine_norm_cuda always runs for all M)\n\
  --qwen-prefill-last-logits   compute Qwen prefill lm_head/argmax only on final chunk's last row per request (opt-in; default off)\n\
  --qwen-slim-scratch          share QSA step scratch across layers and skip capture/isolated scratch for large Qwen chunks (opt-in; auto >256)\n\
  --qwen-skinny-bf16 off|scalar|tc-reg|auto  opt-in skinny-M SM80 BF16 GEMM kernels for Qwen decode (requires --gemm cublas; default off)\n\
@@ -8022,7 +8022,7 @@ mod tests {
         assert!(!default.options.qwen_fused_router_align);
         assert_eq!(default.options.qwen_hc_cuda, QwenHcCudaMode::Off);
         assert!(default.options.qwen_hc_cuda_kernels.is_none());
-        assert_eq!(default.options.qwen_hc_cuda_max_m, 8);
+        assert_eq!(default.options.qwen_hc_cuda_max_m, 16);
         assert!(default.options.gdn_chunk_cuda_kernels.is_none());
         assert!(!default.options.qwen_prefill_last_logits);
         assert!(!default.options.qwen_slim_scratch);

@@ -2742,11 +2742,14 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 copy_done: copy_tx,
                 copy_ack: ack_rx,
             };
+            // Keep `copy_rx` alive past `run_scoped` (matching the non-fast branch) so an early
+            // `prepare_generation_staging` error is surfaced directly rather than masked by a
+            // worker channel-disconnect error; `ack_tx` still moves into the parent closure so
+            // dropping it on error unblocks `PeerCopyAck`.
             let (produced, worker_result) = worker_slot.run_scoped(
                 move || worker.run(),
-                move || {
+                || {
                     let ack_tx = ack_tx;
-                    let copy_rx = copy_rx;
                     // Wave Q11: prepare pure-host staging (PLE n-gram ids, embed/PLE gather,
                     // QSA positions/page-table) BEFORE waiting on rank 1's peer-copy event so
                     // CPU host staging overlaps with device-1 wakeup and the peer copy.

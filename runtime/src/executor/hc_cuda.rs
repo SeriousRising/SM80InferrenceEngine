@@ -1,13 +1,14 @@
-//! Raw SM80 CUDA Hyper-Connections backend (Wave Q5c, 5-kernel high-bandwidth pack).
+//! Raw SM80 CUDA Hyper-Connections backend (Wave Q5d, v3 Tensor-Core 5-kernel pack).
 //!
 //! Sources live in `kernels/hc_cuda/hc_cuda.cu` and compile with
 //! `tools/build_kernels.py --set hc_cuda` (`sm80-cuda-kernels/v1`).
 //! Replaces the 3 Triton elementwise kernels + 2 cuBLASLt GEMMs in
-//! `launch_mix_fused` with 3 lean high-bandwidth SM80 CUDA launches and
-//! **0 B extra scratch**:
-//! - `hc_combine_norm_cuda` (arbitrary `tokens >= 1`)
+//! `launch_mix_fused` with 3 lean high-bandwidth SM80 Tensor-Core CUDA launches and
+//! **86,184 B** (`84 KiB` FP32 split-K partials + `168 B` self-cleaning `u32` counters,
+//! allocated only when `--qwen-hc-cuda` is enabled):
+//! - `hc_combine_norm_cuda` (arbitrary `tokens >= 1`, grid `(M, 4, 1)`, block `256`)
 //! - `hc_down_{bf16,w8a16}_fused_cuda` (`1 <= M <= qwen_hc_cuda_max_m <= 16`,
-//!   `N` in `{320, 336}`, `K = 10240`, grid `(N, 1, 1)`, block `128`)
+//!   `N` in `{320, 336}`, `K = 10240`, grid `(cdiv(N, 8), 4, 1)`, block `256`)
 //! - `hc_up_gated_mix_{bf16,w8a16}_cuda` (`1 <= M <= qwen_hc_cuda_max_m <= 16`,
 //!   grid `(cdiv(2560, 8), 1, 1)` = `(320, 1, 1)`, block `128`)
 
@@ -27,9 +28,15 @@ pub(crate) const DOWN_W8A16_FUSED_KERNEL: &str = "hc_down_w8a16_fused_cuda";
 pub(crate) const UP_GATED_MIX_BF16_KERNEL: &str = "hc_up_gated_mix_bf16_cuda";
 pub(crate) const UP_GATED_MIX_W8A16_KERNEL: &str = "hc_up_gated_mix_w8a16_cuda";
 
-pub const HC_CUDA_DEFAULT_MAX_M: usize = 8;
+pub const HC_CUDA_DEFAULT_MAX_M: usize = 16;
 pub const HC_CUDA_MAX_M: u32 = 16;
 pub(crate) const HC_CUDA_MAX_DOWN_N: usize = 336;
+pub(crate) const HC_CUDA_DOWN_N_TILE: u32 = 8;
+pub(crate) const HC_CUDA_DOWN_SPLIT_K: u32 = 4;
+pub(crate) const HC_CUDA_DOWN_PARTIALS_FLOATS: usize =
+    HC_CUDA_DOWN_SPLIT_K as usize * HC_CUDA_MAX_M as usize * HC_CUDA_MAX_DOWN_N;
+pub(crate) const HC_CUDA_DOWN_SPLIT_COUNTERS_U32: usize =
+    HC_CUDA_MAX_DOWN_N.div_ceil(HC_CUDA_DOWN_N_TILE as usize);
 pub(crate) const HC_CUDA_UP_N_TILE: u32 = 8;
 
 const KERNEL_NAMES: [&str; 5] = [
@@ -78,16 +85,21 @@ pub(crate) struct HcCudaBackend<'ctx> {
     mode: QwenHcCudaMode,
     specs: HashMap<String, KernelSpec>,
     functions: HashMap<String, Function<'ctx>>,
+    partials: DeviceBuffer<'ctx, f32>,
+    split_counters: DeviceBuffer<'ctx, u32>,
 }
 
 impl<'ctx> HcCudaBackend<'ctx> {
-    /// Wave Q5c single-launch fused `hc_down` eliminates split-K partials: 0 B extra scratch.
+    /// Wave Q5d self-cleaning split-K=4 workspace (`4 * 16 * 336` FP32 partials +
+    /// `cdiv(336, 8) = 42` `u32` arrival counters = `86,184` B; allocated only when enabled).
     pub const fn device_bytes() -> usize {
-        0
+        HC_CUDA_DOWN_PARTIALS_FLOATS * size_of::<f32>()
+            + HC_CUDA_DOWN_SPLIT_COUNTERS_U32 * size_of::<u32>()
     }
 
     pub fn load(
         ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
         directory: &Path,
         mode: QwenHcCudaMode,
     ) -> Result<Self, ExecutorError> {
@@ -152,10 +164,19 @@ impl<'ctx> HcCudaBackend<'ctx> {
             functions.insert(spec.name.clone(), function);
         }
 
+        let partials = ctx.allocate::<f32>(HC_CUDA_DOWN_PARTIALS_FLOATS)?;
+        let split_counters = ctx.allocate::<u32>(HC_CUDA_DOWN_SPLIT_COUNTERS_U32)?;
+        // Zero-initialize arrival counters once at load time; each 4th split-K CTA
+        // self-resets its counter to 0 via `atomicExch` so CUDA Graph replay needs no memset.
+        let zeros = ctx.allocate_pinned::<u32>(HC_CUDA_DOWN_SPLIT_COUNTERS_U32)?;
+        stream.copy_from_host(&zeros, &split_counters)?;
+
         Ok(Self {
             mode,
             specs,
             functions,
+            partials,
+            split_counters,
         })
     }
 
@@ -221,7 +242,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
         check_down_dims(m, n, k)?;
         let spec = &self.specs[DOWN_BF16_FUSED_KERNEL];
         let config = LaunchConfig::new(
-            [n, 1, 1],
+            [n.div_ceil(HC_CUDA_DOWN_N_TILE), HC_CUDA_DOWN_SPLIT_K, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -233,6 +254,8 @@ impl<'ctx> HcCudaBackend<'ctx> {
                 w.as_arg(),
                 lowrank_out.as_arg(),
                 injection_out.as_arg(),
+                self.partials.as_arg(),
+                self.split_counters.as_arg(),
                 (m as i32).into(),
                 (n as i32).into(),
                 (k as i32).into(),
@@ -257,7 +280,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
         check_down_dims(m, n, k)?;
         let spec = &self.specs[DOWN_W8A16_FUSED_KERNEL];
         let config = LaunchConfig::new(
-            [n, 1, 1],
+            [n.div_ceil(HC_CUDA_DOWN_N_TILE), HC_CUDA_DOWN_SPLIT_K, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -270,6 +293,8 @@ impl<'ctx> HcCudaBackend<'ctx> {
                 w_scales.as_arg(),
                 lowrank_out.as_arg(),
                 injection_out.as_arg(),
+                self.partials.as_arg(),
+                self.split_counters.as_arg(),
                 (m as i32).into(),
                 (n as i32).into(),
                 (k as i32).into(),
@@ -390,12 +415,14 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     ("w", "*bf16"),
                     ("lowrank_out", "*bf16"),
                     ("injection_out", "*bf16"),
+                    ("partials", "*fp32"),
+                    ("split_counters", "*u32"),
                     ("m", "i32"),
                     ("n", "i32"),
                     ("k", "i32"),
                 ],
-                4,
-                "(N, 1, 1)",
+                8,
+                "(cdiv(N, 8), 4, 1)",
             ),
             DOWN_W8A16_FUSED_KERNEL => (
                 &[
@@ -404,12 +431,14 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     ("w_scales", "*fp32"),
                     ("lowrank_out", "*bf16"),
                     ("injection_out", "*bf16"),
+                    ("partials", "*fp32"),
+                    ("split_counters", "*u32"),
                     ("m", "i32"),
                     ("n", "i32"),
                     ("k", "i32"),
                 ],
-                4,
-                "(N, 1, 1)",
+                8,
+                "(cdiv(N, 8), 4, 1)",
             ),
             UP_GATED_MIX_BF16_KERNEL => (
                 &[
@@ -478,7 +507,7 @@ pub(crate) fn write_mock_pack(directory: &Path) {
     use std::fmt::Write as _;
 
     std::fs::create_dir_all(directory).unwrap();
-    let image = b"mock hc_cuda v2 cubin";
+    let image = b"mock hc_cuda v3 cubin";
     std::fs::write(directory.join("hc_cuda.cubin"), image).unwrap();
     let digest = sha256(image).hex();
 
@@ -507,12 +536,14 @@ pub(crate) fn write_mock_pack(directory: &Path) {
                 ("w", "*bf16"),
                 ("lowrank_out", "*bf16"),
                 ("injection_out", "*bf16"),
+                ("partials", "*fp32"),
+                ("split_counters", "*u32"),
                 ("m", "i32"),
                 ("n", "i32"),
                 ("k", "i32"),
             ],
-            "(N, 1, 1)",
-            4,
+            "(cdiv(N, 8), 4, 1)",
+            8,
         ),
         (
             DOWN_W8A16_FUSED_KERNEL,
@@ -522,12 +553,14 @@ pub(crate) fn write_mock_pack(directory: &Path) {
                 ("w_scales", "*fp32"),
                 ("lowrank_out", "*bf16"),
                 ("injection_out", "*bf16"),
+                ("partials", "*fp32"),
+                ("split_counters", "*u32"),
                 ("m", "i32"),
                 ("n", "i32"),
                 ("k", "i32"),
             ],
-            "(N, 1, 1)",
-            4,
+            "(cdiv(N, 8), 4, 1)",
+            8,
         ),
         (
             UP_GATED_MIX_BF16_KERNEL,
@@ -623,8 +656,8 @@ mod tests {
         assert!(!QwenHcCudaMode::Bf16.uses_w8a16());
         assert!(QwenHcCudaMode::W8a16.is_enabled());
         assert!(QwenHcCudaMode::W8a16.uses_w8a16());
-        assert_eq!(HcCudaBackend::device_bytes(), 0);
-        assert_eq!(HC_CUDA_DEFAULT_MAX_M, 8);
+        assert_eq!(HcCudaBackend::device_bytes(), 86_184);
+        assert_eq!(HC_CUDA_DEFAULT_MAX_M, 16);
         assert_eq!(HC_CUDA_MAX_M, 16);
     }
 
@@ -632,11 +665,12 @@ mod tests {
     fn load_validates_manifest_sha_abi_grid_and_launches_all_five_kernels() {
         mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = ctx.stream().unwrap();
 
         // Off mode rejected.
         let valid = TempDir::new("valid");
         write_mock_pack(&valid.0);
-        let err = HcCudaBackend::load(&ctx, &valid.0, QwenHcCudaMode::Off)
+        let err = HcCudaBackend::load(&ctx, &stream, &valid.0, QwenHcCudaMode::Off)
             .err()
             .unwrap();
         assert!(matches!(err, ExecutorError::Manifest(_)), "{err}");
@@ -645,7 +679,7 @@ mod tests {
         let corrupt = TempDir::new("corrupt");
         write_mock_pack(&corrupt.0);
         std::fs::write(corrupt.0.join("hc_cuda.cubin"), b"corrupt").unwrap();
-        let err = HcCudaBackend::load(&ctx, &corrupt.0, QwenHcCudaMode::Bf16)
+        let err = HcCudaBackend::load(&ctx, &stream, &corrupt.0, QwenHcCudaMode::Bf16)
             .err()
             .unwrap();
         assert!(matches!(err, ExecutorError::KernelHashMismatch(_)), "{err}");
@@ -659,7 +693,7 @@ mod tests {
             manifest.replace("\"eps\", \"type\": \"fp32\"", "\"eps\", \"type\": \"fp64\""),
         )
         .unwrap();
-        let err = HcCudaBackend::load(&ctx, &bad_abi.0, QwenHcCudaMode::Bf16)
+        let err = HcCudaBackend::load(&ctx, &stream, &bad_abi.0, QwenHcCudaMode::Bf16)
             .err()
             .unwrap();
         assert!(
@@ -676,11 +710,28 @@ mod tests {
             manifest.replacen("\"num_warps\": 8", "\"num_warps\": 4", 1),
         )
         .unwrap();
-        let err = HcCudaBackend::load(&ctx, &bad_warps.0, QwenHcCudaMode::Bf16)
+        let err = HcCudaBackend::load(&ctx, &stream, &bad_warps.0, QwenHcCudaMode::Bf16)
             .err()
             .unwrap();
         assert!(
             matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("wrong hc_cuda launch config")),
+            "{err}"
+        );
+
+        // Legacy v2 down grid (N, 1, 1) -> Manifest error.
+        let bad_down_grid = TempDir::new("baddowngrid");
+        write_mock_pack(&bad_down_grid.0);
+        let manifest = std::fs::read_to_string(bad_down_grid.0.join("manifest.json")).unwrap();
+        std::fs::write(
+            bad_down_grid.0.join("manifest.json"),
+            manifest.replacen("(cdiv(N, 8), 4, 1)", "(N, 1, 1)", 1),
+        )
+        .unwrap();
+        let err = HcCudaBackend::load(&ctx, &stream, &bad_down_grid.0, QwenHcCudaMode::Bf16)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("wrong hc_cuda grid")),
             "{err}"
         );
 
@@ -693,7 +744,7 @@ mod tests {
             manifest.replacen("cdiv(2560, 8)", "cdiv(2560, 32)", 1),
         )
         .unwrap();
-        let err = HcCudaBackend::load(&ctx, &bad_grid.0, QwenHcCudaMode::Bf16)
+        let err = HcCudaBackend::load(&ctx, &stream, &bad_grid.0, QwenHcCudaMode::Bf16)
             .err()
             .unwrap();
         assert!(
@@ -701,12 +752,19 @@ mod tests {
             "{err}"
         );
 
-        // Valid pack loads with 0 B extra allocation and launches all 5 kernels.
+        // Valid v3 pack allocates exact partials + zero-initialized split_counters and launches all 5 kernels.
         let before_allocs = mock::allocated_bytes();
-        let backend = HcCudaBackend::load(&ctx, &valid.0, QwenHcCudaMode::W8a16).unwrap();
-        assert_eq!(mock::allocated_bytes(), before_allocs);
+        mock::clear_calls();
+        let backend = HcCudaBackend::load(&ctx, &stream, &valid.0, QwenHcCudaMode::W8a16).unwrap();
+        assert_eq!(
+            mock::allocated_bytes() - before_allocs,
+            HcCudaBackend::device_bytes()
+        );
+        assert!(
+            mock::calls().contains(&mock::Operation::CopyHostToDevice),
+            "HcCudaBackend::load must zero-initialize split_counters once via H2D copy"
+        );
         assert_eq!(backend.mode(), QwenHcCudaMode::W8a16);
-        let stream = ctx.stream().unwrap();
         let bf16 = ctx.allocate::<u16>(16 * 10240).unwrap();
         let i32_buf = ctx.allocate::<i32>(16).unwrap();
         let i8_buf = ctx.allocate::<i8>(336 * 10240).unwrap();
@@ -753,14 +811,18 @@ mod tests {
         assert_eq!(launches[0].arguments[9], 5);
 
         assert_eq!(launches[1].name, DOWN_BF16_FUSED_KERNEL);
-        assert_eq!(launches[1].grid, [336, 1, 1]);
-        assert_eq!(launches[1].block, [128, 1, 1]);
-        assert_eq!(&launches[1].arguments[4..], &[5, 336, 10240]);
+        assert_eq!(launches[1].grid, [42, 4, 1]);
+        assert_eq!(launches[1].block, [256, 1, 1]);
+        assert_eq!(launches[1].arguments[4], backend.partials.address());
+        assert_eq!(launches[1].arguments[5], backend.split_counters.address());
+        assert_eq!(&launches[1].arguments[6..], &[5, 336, 10240]);
 
         assert_eq!(launches[2].name, DOWN_W8A16_FUSED_KERNEL);
-        assert_eq!(launches[2].grid, [320, 1, 1]);
-        assert_eq!(launches[2].block, [128, 1, 1]);
-        assert_eq!(&launches[2].arguments[5..], &[5, 320, 10240]);
+        assert_eq!(launches[2].grid, [40, 4, 1]);
+        assert_eq!(launches[2].block, [256, 1, 1]);
+        assert_eq!(launches[2].arguments[5], backend.partials.address());
+        assert_eq!(launches[2].arguments[6], backend.split_counters.address());
+        assert_eq!(&launches[2].arguments[7..], &[5, 320, 10240]);
 
         assert_eq!(launches[3].name, UP_GATED_MIX_BF16_KERNEL);
         assert_eq!(launches[3].grid, [320, 1, 1]);

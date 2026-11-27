@@ -1,11 +1,11 @@
-//! Raw SM80 CUDA Tensor-Core Chunk-64 WY GDN prefill backend (Wave Q8a, `--gdn-kernels cuda-chunk`).
+//! Raw SM80 CUDA BF16 Tensor-Core Chunk-64 WY GDN prefill backend (Wave Q8b, `--gdn-kernels cuda-chunk`).
 //!
 //! Sources live in `kernels/gdn_chunk_cuda/gdn_chunk_prefill.cu` and compile with
 //! `tools/gdn_chunk_cuda.py` / `tools/build_kernels.py --set gdn_chunk_cuda`
 //! (`sm80-cuda-kernels/v1`). Two entry points are loaded from `gdn_chunk_prefill.cubin`:
-//! - `gdn_chunk64_wy_prep_cuda`: chunk-parallel WY preparation (`W`, `U`, `g_cum`) via
-//!   SM80 TF32 Tensor Cores and exact FP32 block triangular inversion.
-//! - `gdn_chunk64_state_scan_cuda`: inter-chunk Tensor-Core recurrence and BF16 output
+//! - `gdn_chunk64_wy_prep_cuda`: chunk-parallel WY preparation (BF16 `W`, BF16 `U`, FP32 `g_cum`)
+//!   via SM80 BF16 Tensor Cores and exact FP32 block triangular inversion.
+//! - `gdn_chunk64_state_scan_cuda`: inter-chunk BF16 Tensor-Core recurrence and BF16 output
 //!   across `V_TILES = 4` value-row tiles (`BV = 32`), writing final state `ht` once per
 //!   sequence (`FINAL_STATE_ONLY=true`).
 
@@ -39,8 +39,8 @@ const WY_PREP_ARGS: &[(&str, &str)] = &[
     ("beta", "*fp32"),
     ("k", "*fp32"),
     ("v", "*bf16"),
-    ("w_out", "*fp32"),
-    ("u_out", "*fp32"),
+    ("w_out", "*bf16"),
+    ("u_out", "*bf16"),
     ("g_cum_out", "*fp32"),
     ("cu_seqlens", "*i32"),
     ("ssm_state_indices", "*i32"),
@@ -52,8 +52,8 @@ const WY_PREP_ARGS: &[(&str, &str)] = &[
 const STATE_SCAN_ARGS: &[(&str, &str)] = &[
     ("q", "*fp32"),
     ("k", "*fp32"),
-    ("w", "*fp32"),
-    ("u", "*fp32"),
+    ("w", "*bf16"),
+    ("u", "*bf16"),
     ("g_cum", "*fp32"),
     ("o", "*bf16"),
     ("h0", "*fp32"),
@@ -71,9 +71,11 @@ pub(crate) struct GdnChunkCudaBackend<'ctx> {
 }
 
 impl<'ctx> GdnChunkCudaBackend<'ctx> {
-    /// Per-row scratch elements (`w`, `u`, `g_cum` in FP32) required by `gdn_chunk_cuda`.
-    pub(crate) const fn workspace_f32_elements(flat_rows: usize) -> usize {
-        flat_rows * (2 * GDN_HV as usize * GDN_K as usize + GDN_HV as usize)
+    /// Device scratch bytes (`w` and `u` in BF16, `g_cum` in FP32) required by `gdn_chunk_cuda`.
+    pub(crate) const fn workspace_bytes(flat_rows: usize) -> usize {
+        flat_rows
+            * (GDN_HV as usize * (GDN_K as usize + GDN_V as usize) * size_of::<u16>()
+                + GDN_HV as usize * size_of::<f32>())
     }
 
     pub fn load(ctx: &'ctx Context, directory: &Path) -> Result<Self, ExecutorError> {
@@ -451,6 +453,31 @@ mod tests {
             "{err}"
         );
 
+        // Legacy v1 FP32 w_out/u_out ABI -> Manifest error.
+        let legacy_fp32 = TempDir::new("legacyfp32");
+        write_mock_pack(&legacy_fp32.0);
+        let manifest = std::fs::read_to_string(legacy_fp32.0.join("manifest.json")).unwrap();
+        std::fs::write(
+            legacy_fp32.0.join("manifest.json"),
+            manifest.replace(
+                "\"w_out\", \"type\": \"*bf16\"",
+                "\"w_out\", \"type\": \"*fp32\"",
+            ),
+        )
+        .unwrap();
+        let err = GdnChunkCudaBackend::load(&ctx, &legacy_fp32.0)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("wrong gdn_chunk_cuda ABI")),
+            "{err}"
+        );
+
+        assert_eq!(
+            GdnChunkCudaBackend::workspace_bytes(2048),
+            2048 * (2 * 48 * 128 * 2 + 48 * 4)
+        );
+
         // Valid load & launch both kernels.
         let backend = GdnChunkCudaBackend::load(&ctx, &valid.0).unwrap();
         let stream = ctx.stream().unwrap();
@@ -466,8 +493,8 @@ mod tests {
                 f32_buf.as_arg(),
                 f32_buf.as_arg(),
                 bf16_buf.as_arg(),
-                f32_buf.as_arg(),
-                f32_buf.as_arg(),
+                bf16_buf.as_arg(),
+                bf16_buf.as_arg(),
                 f32_buf.as_arg(),
                 i32_buf.as_arg(),
                 i32_buf.as_arg(),
@@ -481,8 +508,8 @@ mod tests {
                 &stream,
                 f32_buf.as_arg(),
                 f32_buf.as_arg(),
-                f32_buf.as_arg(),
-                f32_buf.as_arg(),
+                bf16_buf.as_arg(),
+                bf16_buf.as_arg(),
                 f32_buf.as_arg(),
                 bf16_buf.as_arg(),
                 f32_buf.as_arg(),
@@ -520,8 +547,8 @@ mod tests {
                     f32_buf.as_arg(),
                     f32_buf.as_arg(),
                     bf16_buf.as_arg(),
-                    f32_buf.as_arg(),
-                    f32_buf.as_arg(),
+                    bf16_buf.as_arg(),
+                    bf16_buf.as_arg(),
                     f32_buf.as_arg(),
                     i32_buf.as_arg(),
                     i32_buf.as_arg(),
@@ -537,8 +564,8 @@ mod tests {
                     &stream,
                     f32_buf.as_arg(),
                     f32_buf.as_arg(),
-                    f32_buf.as_arg(),
-                    f32_buf.as_arg(),
+                    bf16_buf.as_arg(),
+                    bf16_buf.as_arg(),
                     f32_buf.as_arg(),
                     bf16_buf.as_arg(),
                     f32_buf.as_arg(),

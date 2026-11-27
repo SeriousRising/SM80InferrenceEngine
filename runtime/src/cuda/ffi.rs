@@ -2174,8 +2174,8 @@ pub(crate) mod mock {
                     | "marlin_moe_align64_fast_e512_k10" => (7, &[4, 5, 6]),
                     "router_top10_align8_fused_e512_k10" => (10, &[6, 7, 8, 9]),
                     "hc_combine_norm_cuda" => (10, &[7, 8, 9]),
-                    "hc_down_bf16_fused_cuda" => (7, &[4, 5, 6]),
-                    "hc_down_w8a16_fused_cuda" => (8, &[5, 6, 7]),
+                    "hc_down_bf16_fused_cuda" => (9, &[6, 7, 8]),
+                    "hc_down_w8a16_fused_cuda" => (10, &[7, 8, 9]),
                     "hc_up_gated_mix_bf16_cuda" => (5, &[4]),
                     "hc_up_gated_mix_w8a16_cuda" => (6, &[5]),
                     "router_sigmoid_top8_align8_e128_k8_cuda"

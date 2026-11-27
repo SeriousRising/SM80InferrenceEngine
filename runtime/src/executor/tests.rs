@@ -21264,8 +21264,9 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
     .unwrap();
     assert_eq!(bf16_exec.footprint.weights, base_exec.footprint.weights);
     assert_eq!(
-        bf16_exec.footprint.step_scratch, base_exec.footprint.step_scratch,
-        "hc_cuda v2 must allocate 0 B extra scratch"
+        bf16_exec.footprint.step_scratch - base_exec.footprint.step_scratch,
+        hc_cuda::HcCudaBackend::device_bytes(),
+        "hc_cuda v3 must account for exact split-K partials + split_counters scratch"
     );
 
     let req = bf16_exec.acquire().unwrap();
@@ -21285,8 +21286,8 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
         .filter(|l| l.name == hc_cuda::DOWN_BF16_FUSED_KERNEL)
         .collect();
     assert_eq!(down_launches.len(), 2);
-    assert_eq!(down_launches[0].grid, [336, 1, 1]);
-    assert_eq!(down_launches[0].block, [128, 1, 1]);
+    assert_eq!(down_launches[0].grid, [42, 4, 1]);
+    assert_eq!(down_launches[0].block, [256, 1, 1]);
     let up_launches: Vec<_> = decode_bf16
         .iter()
         .filter(|l| l.name == hc_cuda::UP_GATED_MIX_BF16_KERNEL)
@@ -21307,11 +21308,32 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
     );
     bf16_exec.commit(req, 4).unwrap();
 
-    // Default threshold is M=8: M=12 prefill (> 8) keeps hc_combine_norm_cuda and falls back to
-    // cuBLASLt + Triton epilogue/mix.
+    // Default threshold is M=16: M=16 stays on hc_cuda v3; M=17 (> 16) keeps hc_combine_norm_cuda
+    // and falls back to cuBLASLt + Triton epilogue/mix.
     mock::clear_launches();
     let _ = bf16_exec
-        .step_generation_prefill_timed(&[decode(req, 12)])
+        .step_generation_prefill_timed(&[decode(req, 16)])
+        .unwrap();
+    let prefill_m16 = mock::launches();
+    assert_eq!(
+        prefill_m16
+            .iter()
+            .filter(|l| l.name == hc_cuda::DOWN_BF16_FUSED_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        prefill_m16
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_GATED_MIX_BF16_KERNEL)
+            .count(),
+        2
+    );
+    bf16_exec.commit(req, 15).unwrap();
+
+    mock::clear_launches();
+    let _ = bf16_exec
+        .step_generation_prefill_timed(&[decode(req, 17)])
         .unwrap();
     let prefill_bf16 = mock::launches();
     assert_eq!(
@@ -21326,7 +21348,7 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
             .iter()
             .any(|l| l.name == hc_cuda::DOWN_BF16_FUSED_KERNEL
                 || l.name == hc_cuda::UP_GATED_MIX_BF16_KERNEL),
-        "M=12 prefill (> default max_m=8) must fall back to BF16 cuBLASLt HC GEMMs"
+        "M=17 prefill (> default max_m=16) must fall back to BF16 cuBLASLt HC GEMMs"
     );
     assert_eq!(
         prefill_bf16
@@ -21342,7 +21364,7 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
             .count(),
         2
     );
-    bf16_exec.commit(req, 11).unwrap();
+    bf16_exec.commit(req, 16).unwrap();
 
     // Custom --qwen-hc-cuda-max-m 12 enables fused HC kernels at M=12 and falls back at M=13.
     let ctx_m12 = context();
@@ -21733,7 +21755,28 @@ fn gdn_chunk_cuda_dispatch_scratch_and_mtp_drafter_hc_v2_and_lm_head_footprint()
     assert!(chunk_exec.scratch.gdn_chunk_w.is_some());
     assert!(chunk_exec.scratch.gdn_chunk_u.is_some());
     assert!(chunk_exec.scratch.gdn_chunk_g_cum.is_some());
-    let expected_chunk_bytes = 128 * (2 * 48 * 128 + 48) * size_of::<f32>();
+    let expected_chunk_bytes = 128 * (2 * 48 * 128 * size_of::<u16>() + 48 * size_of::<f32>());
+    assert_eq!(
+        expected_chunk_bytes,
+        gdn_chunk_cuda::GdnChunkCudaBackend::workspace_bytes(128)
+    );
+    assert_eq!(
+        chunk_exec.scratch.gdn_chunk_w.as_ref().unwrap().byte_len(),
+        128 * 48 * 128 * size_of::<u16>()
+    );
+    assert_eq!(
+        chunk_exec.scratch.gdn_chunk_u.as_ref().unwrap().byte_len(),
+        128 * 48 * 128 * size_of::<u16>()
+    );
+    assert_eq!(
+        chunk_exec
+            .scratch
+            .gdn_chunk_g_cum
+            .as_ref()
+            .unwrap()
+            .byte_len(),
+        128 * 48 * size_of::<f32>()
+    );
     assert_eq!(
         chunk_exec.footprint.step_scratch - warp_exec.footprint.step_scratch,
         expected_chunk_bytes
@@ -22453,7 +22496,72 @@ fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging()
             overlapped.committed_positions(o_req).unwrap(),
             serial.committed_positions(s_req).unwrap()
         );
+
+        // Wave Q12 (Review R1 Wave Q11 note 2): in `fast` mode, an early
+        // `prepare_generation_staging` error must surface directly rather than
+        // being masked by a worker channel-disconnect error.
+        if fast && flattened {
+            overlapped
+                .prefill_overlapped(
+                    None,
+                    &[generate::PrefillStepInput {
+                        request: o_req,
+                        token_ids: &chunk1,
+                        absorb: None,
+                        skip_lm_head: true,
+                    }],
+                    flattened,
+                    0,
+                )
+                .unwrap();
+            let err = overlapped
+                .prefill_overlapped(
+                    None,
+                    &[generate::PrefillStepInput {
+                        request: o_req,
+                        token_ids: &[-1],
+                        absorb: None,
+                        skip_lm_head: false,
+                    }],
+                    flattened,
+                    0,
+                )
+                .err()
+                .expect("invalid token id must fail prepare_generation_staging");
+            assert!(
+                !err.to_string().contains("rank 0 exited before receiving"),
+                "fast prefill_overlapped must not mask prepare_generation_staging error: {err}"
+            );
+        }
     }
+
+    // Wave Q12 (Review R1 Wave Q11 note 1): early error exit from
+    // `step_generation_inner_with` must still clear `skip_prefill_lm_head`.
+    let ctx_early = context();
+    let tiny_pkg = tiny_package();
+    let mut no_head_exec = load_with(
+        &ctx_early,
+        &tiny_pkg,
+        &directory,
+        &ExecutorOptions::default(),
+    )
+    .unwrap();
+    let early_req = no_head_exec.acquire().unwrap();
+    no_head_exec.initialize_fresh(early_req).unwrap();
+    no_head_exec.set_skip_prefill_lm_head(true);
+    let err = no_head_exec
+        .step_generation_prefill_timed(&[decode(early_req, 1)])
+        .err()
+        .expect("step without pipeline_payload or head must fail");
+    assert!(
+        err.to_string()
+            .contains("generation steps need pipeline_payload or a head"),
+        "{err}"
+    );
+    assert!(
+        !no_head_exec.skip_prefill_lm_head.get(),
+        "early error exit must reset skip_prefill_lm_head to false"
+    );
 }
 mod parallel_qsa;
 mod sampling;

@@ -1370,12 +1370,12 @@ pub struct ExecutorOptions {
     /// Wave Q7a (`--qwen-fused-router-align`): fuse `router_top10_cuda` + `marlin_moe_align8`
     /// into one `router_top10_align8_fused_e512_k10` launch for decode (`M <= 16`, `block_size == 8`).
     pub qwen_fused_router_align: bool,
-    /// Wave Q5c (`--qwen-hc-cuda`): opt-in SM80 CUDA Hyper-Connections backend (`off`, `bf16`, `w8a16`).
+    /// Wave Q5d (`--qwen-hc-cuda`): opt-in SM80 CUDA Hyper-Connections backend (`off`, `bf16`, `w8a16`).
     pub qwen_hc_cuda: QwenHcCudaMode,
     /// `tools/build_kernels.py --set hc_cuda` output for `--qwen-hc-cuda`.
     /// Defaults to the sibling `hc_cuda` directory next to `--kernels`.
     pub qwen_hc_cuda_kernels: Option<PathBuf>,
-    /// Maximum flattened token count `M` (`1..=16`, default `8`) that uses fused `hc_down_*_fused_cuda`
+    /// Maximum flattened token count `M` (`1..=16`, default `16`) that uses fused `hc_down_*_fused_cuda`
     /// + `hc_up_gated_mix_*_cuda`; larger `M` keep `hc_combine_norm_cuda` and fall back to cuBLASLt.
     pub qwen_hc_cuda_max_m: usize,
     /// Wave Q1b (`--qwen-prefill-last-logits`): during generation prefill, run `lm_head` +
@@ -4536,6 +4536,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             });
             Some(hc_cuda::HcCudaBackend::load(
                 ctx,
+                &stream,
                 &directory,
                 options.qwen_hc_cuda,
             )?)
@@ -6229,6 +6230,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         prepared: Option<PreparedHostStaging>,
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
         if !self.pipeline_payload && !self.head_active() {
+            self.skip_prefill_lm_head.set(false);
             return Err(ExecutorError::InvalidBatch(
                 "generation steps need pipeline_payload or a head".to_owned(),
             ));
@@ -6317,6 +6319,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.run_timed_inner_with(batch, None, prepared)
         };
         self.step_kind.set(StepKind::Reference);
+        self.skip_prefill_lm_head.set(false);
         let mut timing = timed?;
         let started = Instant::now();
         if !fast_d2h {
@@ -6900,15 +6903,28 @@ impl<'ctx> Layer0Executor<'ctx> {
     {
         if self.qwen_slim_scratch && (!self.step_kind.get().is_generation() || injections.is_some())
         {
+            self.skip_prefill_lm_head.set(false);
             return Err(ExecutorError::InvalidBatch(
                 "capture/reference/isolated steps require --qwen-slim-scratch off".to_owned(),
             ));
         }
-        self.context.make_current()?;
-        self.validate_batch(batch)?;
-        for decode in batch {
+        if let Err(error) = self.context.make_current() {
+            self.skip_prefill_lm_head.set(false);
+            return Err(error.into());
+        }
+        if let Err(error) = self.validate_batch(batch) {
+            self.skip_prefill_lm_head.set(false);
+            return Err(error);
+        }
+        for (begun, decode) in batch.iter().enumerate() {
             let index = decode.request.slot_index();
-            self.slots[index].begin_step(self.step_kind.get())?;
+            if let Err(error) = self.slots[index].begin_step(self.step_kind.get()) {
+                for prev in &batch[..begun] {
+                    let _ = self.slots[prev.request.slot_index()].abort_step();
+                }
+                self.skip_prefill_lm_head.set(false);
+                return Err(error);
+            }
         }
         self.timed_kernels.borrow_mut().clear();
         self.timing_stamp.set(TimingStamp::default());
@@ -13055,10 +13071,10 @@ struct Scratch<'ctx> {
     prepared_k: DeviceBuffer<'ctx, f32>,
     decay: DeviceBuffer<'ctx, f32>,
     beta: DeviceBuffer<'ctx, f32>,
-    /// Reusable Wave Q8a `gdn_chunk_cuda` WY prefill workspace (allocated only when
-    /// `has_gdn && gdn_kernels == GdnKernels::CudaChunk`; 0 B otherwise).
-    gdn_chunk_w: Option<DeviceBuffer<'ctx, f32>>,
-    gdn_chunk_u: Option<DeviceBuffer<'ctx, f32>>,
+    /// Reusable Wave Q8b `gdn_chunk_cuda` WY prefill workspace (BF16 `w`/`u`, FP32 `g_cum`;
+    /// allocated only when `has_gdn && gdn_kernels == GdnKernels::CudaChunk`; 0 B otherwise).
+    gdn_chunk_w: Option<DeviceBuffer<'ctx, u16>>,
+    gdn_chunk_u: Option<DeviceBuffer<'ctx, u16>>,
     gdn_chunk_g_cum: Option<DeviceBuffer<'ctx, f32>>,
     core: DeviceBuffer<'ctx, u16>,
     gated: DeviceBuffer<'ctx, u16>,
@@ -13222,8 +13238,8 @@ impl<'ctx> Scratch<'ctx> {
         } else {
             4
         };
-        let gdn_chunk = if cfg.gdn_chunk_cuda {
-            gdn_chunk_cuda::GdnChunkCudaBackend::workspace_f32_elements(flat)
+        let gdn_chunk_bytes = if cfg.gdn_chunk_cuda {
+            gdn_chunk_cuda::GdnChunkCudaBackend::workspace_bytes(flat)
         } else {
             0
         };
@@ -13236,9 +13252,8 @@ impl<'ctx> Scratch<'ctx> {
             + head_flat.max(1)
             + (outputs * 10).max(1)
             + (outputs * 10).max(1)
-            + prepared
-            + gdn_chunk;
-        2 * bf16 + 4 * four_byte
+            + prepared;
+        2 * bf16 + 4 * four_byte + gdn_chunk_bytes
     }
 
     /// Step-output snapshots are kept for every executed layer (or omitted as 1-element
