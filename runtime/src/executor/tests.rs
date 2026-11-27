@@ -25406,6 +25406,323 @@ fn wave_q17_share_rank1_qsa_step_scratch_with_mtp_drafter() {
         }
     }
 }
+
+#[test]
+fn qsa_prep_overlap_runs_index_prep_on_aux_stream_with_fork_join_and_error_recovery() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+
+    // 1. Default (`qsa_prep_overlap = false`): no moe_aux stream, sequential single-stream launches.
+    let mut seq_exec = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &hybrid_options(&package, &table, &qsa),
+    )
+    .unwrap();
+    assert!(seq_exec.moe_aux.is_none());
+    let seq_main = seq_exec.stream.raw_handle();
+    let seq_req = seq_exec.acquire().unwrap();
+    seq_exec.initialize(seq_req, &fresh_state()).unwrap();
+    mock::clear_launches();
+    mock::clear_stream_log();
+    seq_exec
+        .bench_step_generation(&[decode(seq_req, 5)])
+        .unwrap();
+    let seq_log = mock::stream_log();
+    assert!(
+        seq_log
+            .iter()
+            .all(|op| !matches!(op, mock::StreamOp::Wait { .. })),
+        "qsa_prep_overlap=false must not fork/join any aux stream: {seq_log:?}"
+    );
+    assert!(
+        seq_log.iter().all(|op| match *op {
+            mock::StreamOp::Launch { stream } => stream == seq_main,
+            _ => true,
+        }),
+        "qsa_prep_overlap=false must launch every kernel on main_stream: {seq_log:?}"
+    );
+    let seq_names: Vec<_> = mock::launches().into_iter().map(|l| l.name).collect();
+    let qk_pos = seq_names
+        .iter()
+        .position(|n| n == "qsa_qk_norm_rope_cache_kernel")
+        .expect("qsa_qk_norm_rope_cache_kernel");
+    let prep_pos = seq_names
+        .iter()
+        .position(|n| n == "qsa_index_prep_kernel")
+        .expect("qsa_index_prep_kernel");
+    assert_eq!(prep_pos, qk_pos + 1);
+    seq_exec.commit(seq_req, 1).unwrap();
+    seq_exec.release(seq_req).unwrap();
+    drop(seq_exec);
+
+    // 2. Standalone `qsa_prep_overlap = true` (without `moe_zero_copy_overlap`) + `cuda_graph`:
+    //    allocates moe_aux stream+events with 0 B extra cuBLAS workspace, overlaps qsa_index_prep
+    //    on aux_stream against qsa_qk_norm_rope_cache on main_stream, captures/replays CUDA graph,
+    //    stays sequential on prefill, and joins aux_stream even on launch failure.
+    let mut ov_exec = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            qsa_prep_overlap: true,
+            cuda_graph: true,
+            ..hybrid_options(&package, &table, &qsa)
+        },
+    )
+    .unwrap();
+    assert!(
+        ov_exec.moe_aux_blas_workspace.is_none(),
+        "standalone qsa_prep_overlap must not allocate moe_aux_blas_workspace"
+    );
+    let main_stream = ov_exec.stream.raw_handle();
+    let aux = ov_exec.moe_aux.as_ref().expect("moe_aux present");
+    let aux_stream = aux.stream.raw_handle();
+    let fork_event = aux.fork_event.raw_handle();
+    let join_event = aux.join_event.raw_handle();
+
+    let req = ov_exec.acquire().unwrap();
+    ov_exec.initialize(req, &fresh_state()).unwrap();
+    mock::clear_launches();
+    mock::clear_stream_log();
+    let first = ov_exec.bench_step_generation(&[decode(req, 5)]).unwrap();
+    assert!(first.graph.instantiate_seconds.is_some());
+    assert!(!first.graph.replay);
+
+    let log = mock::stream_log();
+    let fork_idx = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Record {
+                stream: main_stream,
+                event: fork_event,
+            }
+        })
+        .expect("fork_event recorded on main_stream");
+    assert_eq!(
+        log.get(fork_idx + 1),
+        Some(&mock::StreamOp::Wait {
+            stream: aux_stream,
+            event: fork_event,
+        }),
+        "aux_stream must wait on fork_event immediately after fork: {log:?}"
+    );
+    assert_eq!(
+        log.get(fork_idx + 2),
+        Some(&mock::StreamOp::Launch { stream: aux_stream }),
+        "qsa_index_prep must launch on aux_stream: {log:?}"
+    );
+    assert_eq!(
+        log.get(fork_idx + 3),
+        Some(&mock::StreamOp::Launch {
+            stream: main_stream,
+        }),
+        "qsa_qk_norm_rope_cache must launch on main_stream: {log:?}"
+    );
+    assert_eq!(
+        log.get(fork_idx + 4),
+        Some(&mock::StreamOp::Record {
+            stream: aux_stream,
+            event: join_event,
+        }),
+        "join_event must be recorded on aux_stream: {log:?}"
+    );
+    assert_eq!(
+        log.get(fork_idx + 5),
+        Some(&mock::StreamOp::Wait {
+            stream: main_stream,
+            event: join_event,
+        }),
+        "main_stream must wait on join_event: {log:?}"
+    );
+
+    let launches = mock::launches();
+    let prep_idx = launches
+        .iter()
+        .position(|l| l.name == "qsa_index_prep_kernel")
+        .expect("qsa_index_prep_kernel launched");
+    let qk_idx = launches
+        .iter()
+        .position(|l| l.name == "qsa_qk_norm_rope_cache_kernel")
+        .expect("qsa_qk_norm_rope_cache_kernel launched");
+    assert_eq!(qk_idx, prep_idx + 1);
+
+    // Graph replay emits zero eager launches.
+    ov_exec.commit(req, 1).unwrap();
+    mock::clear_launches();
+    let second = ov_exec.bench_step_generation(&[decode(req, 5)]).unwrap();
+    assert!(second.graph.replay);
+    assert!(mock::launches().is_empty());
+
+    // Error recovery: LaunchKernel failure on aux_stream (qsa_index_prep) MUST still join aux_stream.
+    let err_step = QsaStep {
+        tokens: 5,
+        requests: 1,
+        max_position: 4,
+        max_context: ov_exec.qsa.as_ref().unwrap().max_context as u32,
+        splits: 1,
+        prefill: false,
+        cuda_graph: true,
+    };
+    let err_ops = qsa::attention_ops_with_fast(&err_step, false, ov_exec.max_flat_rows).unwrap();
+    let (
+        qsa::Op::Launch {
+            kernel: qk_k,
+            m: qk_m,
+            b: qk_b,
+            n: qk_n,
+            args: qk_args,
+        },
+        qsa::Op::Launch {
+            kernel: prep_k,
+            m: prep_m,
+            b: prep_b,
+            n: prep_n,
+            args: prep_args,
+        },
+    ) = (&err_ops[1], &err_ops[2])
+    else {
+        panic!("expected qsa_qk_norm_rope_cache and qsa_index_prep at indices 1 and 2");
+    };
+    mock::clear_stream_log();
+    mock::fail_once(Operation::LaunchKernel);
+    let err = ov_exec.launch_qsa_prep_overlap(
+        3,
+        3,
+        ov_exec.moe_aux.as_ref().unwrap(),
+        (qk_k, *qk_m, *qk_b, *qk_n, qk_args),
+        (prep_k, *prep_m, *prep_b, *prep_n, prep_args),
+    );
+    assert!(err.is_err(), "expected LaunchKernel failure on aux_stream");
+    let err_log = mock::stream_log();
+    assert!(
+        err_log.contains(&mock::StreamOp::Record {
+            stream: aux_stream,
+            event: join_event,
+        }) && err_log.contains(&mock::StreamOp::Wait {
+            stream: main_stream,
+            event: join_event,
+        }),
+        "aux_stream must still join back to main_stream on qsa_index_prep error: {err_log:?}"
+    );
+
+    // Prefill step (> 5 rows) must NOT fork/overlap.
+    ov_exec.commit(req, 1).unwrap();
+    mock::clear_stream_log();
+    ov_exec.bench_step_prefill(&[decode(req, 8)]).unwrap();
+    let prefill_log = mock::stream_log();
+    assert!(
+        prefill_log.iter().all(|op| match *op {
+            mock::StreamOp::Launch { stream } => stream != aux_stream,
+            mock::StreamOp::Record { event, .. } => event != fork_event && event != join_event,
+            mock::StreamOp::Wait { .. } => false,
+            _ => true,
+        }),
+        "prefill step must not fork/overlap qsa_index_prep: {prefill_log:?}"
+    );
+    ov_exec.commit(req, 7).unwrap();
+    ov_exec.release(req).unwrap();
+    drop(ov_exec);
+
+    // 3. `kernel_timing = true` disables overlap so per-kernel events stay single-stream.
+    let mut timed_exec = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            qsa_prep_overlap: true,
+            kernel_timing: true,
+            ..hybrid_options(&package, &table, &qsa)
+        },
+    )
+    .unwrap();
+    let timed_aux = timed_exec.moe_aux.as_ref().expect("moe_aux present");
+    let timed_aux_stream = timed_aux.stream.raw_handle();
+    let treq = timed_exec.acquire().unwrap();
+    timed_exec.initialize(treq, &fresh_state()).unwrap();
+    mock::clear_stream_log();
+    timed_exec
+        .bench_step_generation(&[decode(treq, 5)])
+        .unwrap();
+    let timed_log = mock::stream_log();
+    assert!(
+        timed_log.iter().all(|op| match *op {
+            mock::StreamOp::Launch { stream } => stream != timed_aux_stream,
+            _ => true,
+        }),
+        "kernel_timing=true must not launch qsa_index_prep on aux_stream: {timed_log:?}"
+    );
+    timed_exec.commit(treq, 1).unwrap();
+    timed_exec.release(treq).unwrap();
+    drop(timed_exec);
+
+    // 4. Standalone `qsa_prep_overlap = true` with cuBLASLt allocates 0 B extra workspace.
+    let cublas_pkg = package_with_gemm_weights();
+    let cublas_exec = load_with(
+        &ctx,
+        &cublas_pkg,
+        &directory,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            qsa_prep_overlap: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(cublas_exec.moe_aux.is_some());
+    assert!(
+        cublas_exec.moe_aux_blas_workspace.is_none(),
+        "standalone qsa_prep_overlap must not allocate 32 MiB moe_aux_blas_workspace even with cuBLASLt"
+    );
+}
+
+#[test]
+fn qwen_moe_m8_grid4_load_validation_and_backend_wiring() {
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let marlin_dir = marlin_kernels();
+    let fast_dir = Directory::new();
+    super::marlin_fast::write_mock_qwen_swiglu_pack(&fast_dir.0);
+
+    // Rejects --qwen-moe-m8-grid4 without --marlin-moe-fast.
+    let err = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            qwen_moe_m8_grid4: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_moe_m8_grid4 without marlin_moe_fast must fail");
+    assert!(
+        matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("--qwen-moe-m8-grid4")),
+        "{err}"
+    );
+
+    // Wires m8_grid4=true into MarlinFastBackend when enabled.
+    let exec = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            marlin_moe_fast: true,
+            marlin_moe_fast_kernels: Some(fast_dir.0.clone()),
+            qwen_moe_m8_grid4: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(exec.marlin_fast.as_ref().expect("marlin_fast").m8_grid4);
+}
 mod parallel_qsa;
 mod sampling;
 mod slots;

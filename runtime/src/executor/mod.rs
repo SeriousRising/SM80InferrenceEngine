@@ -1338,6 +1338,10 @@ pub struct ExecutorOptions {
     /// direct-page split/direct attention, packed-5 compressed-key scorer,
     /// and bucketed decode score grid (preserves `default_splits` for bit-exactness).
     pub qsa_decode_fast: bool,
+    /// Wave Q23b (`--qsa-prep-overlap`): overlap decode `qsa_qk_norm_rope_cache` (on
+    /// main stream) with `qsa_index_prep` (on `moe_aux` stream) inside CUDA graphs.
+    /// Zero extra VRAM; default off.
+    pub qsa_prep_overlap: bool,
     /// Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector
     /// (`--qsa-cuda-select`), replacing both prefill `qsa_select` and decode
     /// `parallel_selector` with a single bit-exact kernel launch.
@@ -1380,6 +1384,10 @@ pub struct ExecutorOptions {
     /// Wave Q13 (`--qwen-moe-fused-swiglu`): fuse uncapped SiLU-and-mul directly into Marlin NVFP4
     /// W13 epilogue via load-time half-interleaved W13 repack, reclaiming `marlin.gate_up` VRAM.
     pub qwen_moe_fused_swiglu: bool,
+    /// Wave Q23a (`--qwen-moe-m8-grid4`): launch M8 single-K-warp Marlin NVFP4 W13 (`prob_k >= 2560`)
+    /// at 4 CTAs/SM (`grid = sms * 4`) on decode while keeping W2 (`prob_k < 2560`) at 3 CTAs/SM.
+    /// Requires `--marlin-moe-fast`; zero extra VRAM; default off.
+    pub qwen_moe_m8_grid4: bool,
     /// Wave Q1b (`--qwen-fast-moe-align`): use `router_cuda`'s 1024-thread fast alignment even
     /// for `81..=256` chunks (auto-used above 256 or for `m16`/`m32`).
     pub qwen_fast_moe_align: bool,
@@ -1483,6 +1491,7 @@ impl Default for ExecutorOptions {
             dump_worst: None,
             dump_worst_top: 0,
             qsa_decode_fast: false,
+            qsa_prep_overlap: false,
             qsa_cuda_select: false,
             qsa_cuda_kernels: None,
             qsa_prefill_fast: false,
@@ -1495,6 +1504,7 @@ impl Default for ExecutorOptions {
             qwen_moe_block_size: QwenMoeBlockSize::default(),
             qwen_moe_m32_n256: false,
             qwen_moe_fused_swiglu: false,
+            qwen_moe_m8_grid4: false,
             qwen_fast_moe_align: false,
             qwen_fused_router_align: false,
             qwen_hc_cuda: QwenHcCudaMode::default(),
@@ -3077,6 +3087,7 @@ pub struct Layer0Executor<'ctx> {
     ple_pool: Option<Arc<PleGatherPool>>,
     has_gdn: bool,
     qsa_decode_fast: bool,
+    qsa_prep_overlap: bool,
     qsa_prefill_fast: bool,
     qsa_decode_cuda: bool,
     qsa_decode_cuda_splits: QsaDecodeCudaSplits,
@@ -3571,6 +3582,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         if marlin_max_block > 8 && !options.marlin_moe_fast {
             return Err(ExecutorError::Manifest(
                 "--qwen-moe-block-size 16/32/64/auto/auto64 requires --marlin-moe-fast".to_owned(),
+            ));
+        }
+        if options.qwen_moe_m8_grid4 && !options.marlin_moe_fast {
+            return Err(ExecutorError::Manifest(
+                "--qwen-moe-m8-grid4 requires --marlin-moe-fast".to_owned(),
             ));
         }
         if options.qwen_moe_m32_n256 && marlin_max_block < 32 {
@@ -4597,6 +4613,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
                 backend.prefer_m32_n256 = true;
             }
+            if options.qwen_moe_m8_grid4 {
+                backend.m8_grid4 = true;
+            }
             if matches!(
                 options.qwen_moe_block_size,
                 QwenMoeBlockSize::M16 | QwenMoeBlockSize::Auto | QwenMoeBlockSize::Auto64
@@ -4915,26 +4934,27 @@ impl<'ctx> Layer0Executor<'ctx> {
                 router_cuda::FUSED_ROUTER_ALIGN8_KERNEL
             )));
         }
-        let (moe_aux, moe_aux_blas_workspace) = if options.moe_zero_copy_overlap {
-            let aux_stream = ctx.stream()?;
-            let fork_event = ctx.sync_event()?;
-            let join_event = ctx.sync_event()?;
-            let blas_workspace = if blas.is_some() {
-                Some(ctx.allocate(CUBLAS_WORKSPACE_BYTES)?)
+        let (moe_aux, moe_aux_blas_workspace) =
+            if options.moe_zero_copy_overlap || options.qsa_prep_overlap {
+                let aux_stream = ctx.stream()?;
+                let fork_event = ctx.sync_event()?;
+                let join_event = ctx.sync_event()?;
+                let blas_workspace = if options.moe_zero_copy_overlap && blas.is_some() {
+                    Some(ctx.allocate(CUBLAS_WORKSPACE_BYTES)?)
+                } else {
+                    None
+                };
+                (
+                    Some(MoeAuxStream {
+                        stream: aux_stream,
+                        fork_event,
+                        join_event,
+                    }),
+                    blas_workspace,
+                )
             } else {
-                None
+                (None, None)
             };
-            (
-                Some(MoeAuxStream {
-                    stream: aux_stream,
-                    fork_event,
-                    join_event,
-                }),
-                blas_workspace,
-            )
-        } else {
-            (None, None)
-        };
         if !options.fast_draft_sampling && options.topk_cuda_kernels.is_some() {
             return Err(ExecutorError::Manifest(
                 "--topk-cuda-kernels requires --fast-draft-sampling".to_owned(),
@@ -5181,6 +5201,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ple_pool,
                 has_gdn,
                 qsa_decode_fast: options.qsa_decode_fast,
+                qsa_prep_overlap: options.qsa_prep_overlap,
                 qsa_prefill_fast: options.qsa_prefill_fast,
                 qsa_decode_cuda: options.qsa_decode_cuda,
                 qsa_decode_cuda_splits: options.qsa_decode_cuda_splits.unwrap_or_default(),
@@ -10311,7 +10332,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             scratch.selector(self.step_kind.get())
         };
-        for op in qsa::attention_ops_with_fast(&step, self.qsa_decode_fast, self.max_flat_rows)? {
+        let mut ops =
+            qsa::attention_ops_with_fast(&step, self.qsa_decode_fast, self.max_flat_rows)?
+                .into_iter()
+                .peekable();
+        while let Some(op) = ops.next() {
             let qsa::Op::Launch {
                 kernel,
                 m,
@@ -10322,6 +10347,43 @@ impl<'ctx> Layer0Executor<'ctx> {
             else {
                 unreachable!("the attention section has no copies");
             };
+            // Wave Q23b (`--qsa-prep-overlap`): on decode steps without per-kernel timing,
+            // overlap `qsa_qk_norm_rope_cache` (writes Query/KeyCache/ValueCache) on
+            // `self.stream` with `qsa_index_prep` (writes IndexQuery/Ring/Compressed) on
+            // `aux.stream`. They read disjoint weights and read-only shared inputs.
+            if kernel == "qsa_qk_norm_rope_cache"
+                && self.qsa_prep_overlap
+                && !step.prefill
+                && !self.kernel_timing
+                && !self.record_kernel_timing.get()
+                && let Some(aux) = self.moe_aux.as_ref()
+                && matches!(
+                    ops.peek(),
+                    Some(qsa::Op::Launch {
+                        kernel: "qsa_index_prep",
+                        ..
+                    })
+                )
+            {
+                let Some(qsa::Op::Launch {
+                    kernel: prep_kernel,
+                    m: prep_m,
+                    b: prep_b,
+                    n: prep_n,
+                    args: prep_args,
+                }) = ops.next()
+                else {
+                    unreachable!("peeked qsa_index_prep");
+                };
+                self.launch_qsa_prep_overlap(
+                    position,
+                    layer,
+                    aux,
+                    (kernel, m, b, n, &args),
+                    (prep_kernel, prep_m, prep_b, prep_n, &prep_args),
+                )?;
+                continue;
+            }
             if kernel == "qsa_select"
                 && let Some(qsa_cuda) = &self.qsa_cuda
             {
@@ -10468,17 +10530,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )?;
                 continue;
             }
-            let mut values = Vec::with_capacity(args.len());
-            for operand in &args {
-                values.push(match operand {
-                    qsa::Operand::Buffer(buffer) => self.qsa_operand(position, *buffer)?.arg(),
-                    qsa::Operand::Weight(suffix) => {
-                        self.tensor(&format!("layers.{layer}.{suffix}"))?.as_arg()
-                    }
-                    qsa::Operand::I32(value) => (*value).into(),
-                    qsa::Operand::F32(value) => (*value).into(),
-                });
-            }
+            let values = self.resolve_qsa_operands(position, layer, &args)?;
             let trial = match kernel {
                 "qsa_index_scores"
                     if step.prefill && m >= qsa::FULL80_ROWS && m.is_multiple_of(4) && b == 1 =>
@@ -12490,16 +12542,83 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch_spec_on(
+    fn launch_qsa_prep_overlap(
         &self,
-        stream: &Stream<'ctx>,
+        position: usize,
+        layer: u32,
+        aux: &MoeAuxStream<'ctx>,
+        qk_op: (&str, u32, u32, u32, &[qsa::Operand]),
+        prep_op: (&str, u32, u32, u32, &[qsa::Operand]),
+    ) -> Result<(), ExecutorError> {
+        let (kernel, m, b, n, args) = qk_op;
+        let (prep_kernel, prep_m, prep_b, prep_n, prep_args) = prep_op;
+        // Resolve ALL tensors, QSA operands, kernel functions, and launch configs
+        // for BOTH kernels BEFORE forking `aux.stream` so no early `?` can bypass
+        // `join_stream` during CUDA-graph capture.
+        let qk_values = self.resolve_qsa_operands(position, layer, args)?;
+        let prep_values = self.resolve_qsa_operands(position, layer, prep_args)?;
+        let (qk_fn, qk_cfg, qk_full_args) =
+            self.prepare_launch_spec(kernel, &self.kernels[kernel], m, b, n, &qk_values)?;
+        let (prep_fn, prep_cfg, prep_full_args) = self.prepare_launch_spec(
+            prep_kernel,
+            &self.kernels[prep_kernel],
+            prep_m,
+            prep_b,
+            prep_n,
+            &prep_values,
+        )?;
+        self.stream.record_sync_event(&aux.fork_event)?;
+        aux.stream.wait_sync_event(&aux.fork_event)?;
+        let prep_result = aux
+            .stream
+            .launch(prep_fn, prep_cfg, &prep_full_args)
+            .map_err(ExecutorError::from);
+        let qk_result = if prep_result.is_ok() {
+            self.stream
+                .launch(qk_fn, qk_cfg, &qk_full_args)
+                .map_err(ExecutorError::from)
+        } else {
+            Ok(())
+        };
+        // Always join `aux.stream` back onto `self.stream` even on error so CUDA
+        // stream capture never leaves a dangling forked stream.
+        let join_result = self.stream.join_stream(&aux.stream, &aux.join_event);
+        prep_result?;
+        qk_result?;
+        join_result?;
+        Ok(())
+    }
+
+    fn resolve_qsa_operands(
+        &self,
+        position: usize,
+        layer: u32,
+        args: &[qsa::Operand],
+    ) -> Result<Vec<KernelArg<'ctx, '_>>, ExecutorError> {
+        let mut values = Vec::with_capacity(args.len());
+        for operand in args {
+            values.push(match operand {
+                qsa::Operand::Buffer(buffer) => self.qsa_operand(position, *buffer)?.arg(),
+                qsa::Operand::Weight(suffix) => {
+                    self.tensor(&format!("layers.{layer}.{suffix}"))?.as_arg()
+                }
+                qsa::Operand::I32(value) => (*value).into(),
+                qsa::Operand::F32(value) => (*value).into(),
+            });
+        }
+        Ok(values)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_launch_spec<'a, 'b>(
+        &'a self,
         name: &str,
         spec: &KernelSpec,
         m: u32,
         b: u32,
         n: u32,
-        arguments: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
+        arguments: &[KernelArg<'ctx, 'b>],
+    ) -> Result<(&'a Function<'ctx>, LaunchConfig, Vec<KernelArg<'ctx, 'b>>), ExecutorError> {
         let expected = expected_arguments(name)
             .or_else(|| qsa_expected_arguments(name))
             .expect("validated kernel");
@@ -12512,6 +12631,26 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mut with_hidden = Vec::with_capacity(arguments.len() + 2);
         with_hidden.extend(arguments.iter().cloned());
         with_hidden.extend([KernelArg::from(0u64), KernelArg::from(0u64)]);
+        Ok((
+            function,
+            LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], spec.shared_memory_bytes),
+            with_hidden,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_spec_on(
+        &self,
+        stream: &Stream<'ctx>,
+        name: &str,
+        spec: &KernelSpec,
+        m: u32,
+        b: u32,
+        n: u32,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        let (function, config, with_hidden) =
+            self.prepare_launch_spec(name, spec, m, b, n, arguments)?;
         let label = || {
             if spec.name == name {
                 name.to_owned()
@@ -12520,11 +12659,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
         };
         self.timed_on(stream, label, || {
-            Ok(stream.launch(
-                function,
-                LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], spec.shared_memory_bytes),
-                &with_hidden,
-            )?)
+            Ok(stream.launch(function, config, &with_hidden)?)
         })
     }
 

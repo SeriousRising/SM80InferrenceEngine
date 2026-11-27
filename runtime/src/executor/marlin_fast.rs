@@ -88,6 +88,7 @@ pub(crate) struct MarlinFastBackend<'ctx> {
     max_shared: i32,
     forced_config: Option<String>,
     pub(crate) prefer_m32_n256: bool,
+    pub(crate) m8_grid4: bool,
 }
 
 impl<'ctx> MarlinFastBackend<'ctx> {
@@ -278,6 +279,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             max_shared,
             forced_config,
             prefer_m32_n256: false,
+            m8_grid4: false,
         })
     }
 
@@ -596,6 +598,16 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         };
         let max_ctas_per_sm = match (single_k_warp, large_prefill) {
             (true, true) => 2,
+            // Wave Q23a (`--qwen-moe-m8-grid4`): silicon-proven on SM80 CMP 170HX,
+            // `marlin_nvfp4_fast_m8_k64_n256_t128_s3[_swiglu]` fits 4 CTAs/SM (`grid = sms * 4`),
+            // accelerating W13 (`prob_k >= 2560`), while W2 (`prob_k = 640`) stays faster at 3.
+            (true, false)
+                if self.m8_grid4
+                    && config.spec.constexprs["MOE_BLOCK_SIZE"] == 8
+                    && prob_k >= 2560 =>
+            {
+                4
+            }
             (true, false) => 3,
             (false, _) => 4,
         };
@@ -1351,5 +1363,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn qwen_moe_m8_grid4_uses_four_ctas_per_sm_for_w13_only() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let dir = TempDir::new("q23a-m8-grid4");
+        write_mock_qwen_swiglu_pack(&dir.0);
+        // Match silicon register count (123 regs) for m8_k64_n256_t128_s3[_swiglu].
+        mock::set_function_registers("marlin_nvfp4_fast_m8_k64_n256_t128_s3", 123);
+        mock::set_function_registers("marlin_nvfp4_fast_m8_k64_n256_t128_s3_swiglu", 123);
+        let mut backend = MarlinFastBackend::load(&ctx, &dir.0, Some("auto")).unwrap();
+        let sms = backend.sms as u32;
+        assert!(!backend.m8_grid4);
+
+        // Default (`m8_grid4 == false`): both W13 (N=1280, K=2560) and W2 (N=2560, K=640)
+        // stay at 3 CTAs/SM across decode M=5.
+        for fused in [false, true] {
+            let w13_off = backend
+                .select_with_swiglu(5, 1280, 2560, 10, fused)
+                .unwrap();
+            assert_eq!(w13_off.grid, sms * 3);
+        }
+        let w2_off = backend.select_with_swiglu(50, 2560, 640, 1, false).unwrap();
+        assert_eq!(w2_off.grid, sms * 3);
+
+        // Enabled (`m8_grid4 == true`): W13 decode (M=5, K=2560) lifts to 4 CTAs/SM,
+        // while W2 (K=640), large prefill (M=80, K=2560), and M16 tiles keep their existing caps.
+        backend.m8_grid4 = true;
+        for fused in [false, true] {
+            let w13_on = backend
+                .select_with_swiglu(5, 1280, 2560, 10, fused)
+                .unwrap();
+            assert_eq!(w13_on.grid, sms * 4);
+            let w13_large = backend
+                .select_with_swiglu(80, 1280, 2560, 10, fused)
+                .unwrap();
+            assert_eq!(w13_large.grid, sms * 2);
+            let m16_w13 = backend
+                .select_for_experts_with_swiglu(5, 1280, 2560, 10, 512, 16, fused)
+                .unwrap();
+            assert_eq!(m16_w13.grid, sms * 3);
+        }
+        let w2_on = backend.select_with_swiglu(50, 2560, 640, 1, false).unwrap();
+        assert_eq!(w2_on.grid, sms * 3);
     }
 }

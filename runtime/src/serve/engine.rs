@@ -397,6 +397,7 @@ pub const ENGINE_USAGE: &str = "\
  --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
  --pp-peer-double-buffer       double-buffer rank 0 overlapped prefill peer payload into dedicated peer_staging VRAM to hide PCIe P2P wait (requires --pp-overlap-prefill and --pp-peer auto|on; default off)\n\
  --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
+ --qsa-prep-overlap           Wave Q23b opt-in secondary-stream overlap of decode qsa_qk_norm_rope_cache and qsa_index_prep (0 B extra VRAM; default off)\n\
  --gdn-decode-fast            Wave Q21 opt-in SM80 CUDA GDN decode fusion (gdn_conv_prepare_ba_cuda + gdn_gated_rms_norm_cuda; requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --qsa-prefill-fast           Unit P14 opt-in raw SM80 CUDA Tensor-Core QSA prefill attention (--qsa-prefill-cuda-kernels DIR)\n\
@@ -410,6 +411,7 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-moe-block-size 8|16|32|64|auto|auto64  opt-in Marlin NVFP4 MoE tile block size for Qwen prefill (requires --marlin-moe-fast; default 8)\n\
  --qwen-moe-m32-n256          prefer N256 for Qwen M32/M64 Marlin NVFP4 MoE tiles (requires --qwen-moe-block-size 32|64|auto|auto64; default off)\n\
  --qwen-moe-fused-swiglu      fuse uncapped SiLU-and-mul into Qwen Marlin NVFP4 W13 epilogue via load-time interleaved repack (requires --moe-backend marlin and --marlin-moe-fast with auto tile selection; default off)\n\
+ --qwen-moe-m8-grid4          Wave Q23a opt-in 4 CTAs/SM grid for M8 Marlin NVFP4 W13 decode (K>=2560, keeps W2 at 3 CTAs/SM; requires --marlin-moe-fast; 0 B extra VRAM; default off)\n\
  --qwen-fast-moe-align        use 1024-thread E=512 K=10 fast MoE align kernels from router_cuda (opt-in; default off)\n\
  --qwen-fused-router-align    fuse decode router_top10_cuda + marlin_moe_align8 into one router_cuda kernel at M<=16 (requires --moe-zero-copy-overlap and --moe-backend marlin; default off)\n\
  --qwen-hc-cuda off|bf16|w8a16  opt-in SM80 CUDA Hyper-Connections kernels (requires --hc-kernels fused-exact; default off)\n\
@@ -472,6 +474,7 @@ impl EngineConfig {
                 self.options.pp_peer_double_buffer = true;
             }
             "--qsa-decode-fast" => self.options.qsa_decode_fast = true,
+            "--qsa-prep-overlap" => self.options.qsa_prep_overlap = true,
             "--gdn-decode-fast" => self.options.gdn_decode_fast = true,
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
             "--qsa-prefill-fast" => self.options.qsa_prefill_fast = true,
@@ -490,6 +493,7 @@ impl EngineConfig {
             "--cublaslt-autotune-startup" => self.options.cublaslt_autotune_startup = true,
             "--qwen-moe-m32-n256" => self.options.qwen_moe_m32_n256 = true,
             "--qwen-moe-fused-swiglu" => self.options.qwen_moe_fused_swiglu = true,
+            "--qwen-moe-m8-grid4" => self.options.qwen_moe_m8_grid4 = true,
             "--qwen-fast-moe-align" => self.options.qwen_fast_moe_align = true,
             "--qwen-fused-router-align" => self.options.qwen_fused_router_align = true,
             "--qwen-prefill-last-logits" => self.options.qwen_prefill_last_logits = true,
@@ -1334,6 +1338,14 @@ impl EngineConfig {
                 return Err(
                     "--qwen-moe-fused-swiglu requires --marlin-moe-fast-config auto".to_owned(),
                 );
+            }
+        }
+        if self.options.qwen_moe_m8_grid4 {
+            if inkling2 {
+                return Err("--qwen-moe-m8-grid4 is for Qwen packages".to_owned());
+            }
+            if !self.options.marlin_moe_fast {
+                return Err("--qwen-moe-m8-grid4 requires --marlin-moe-fast".to_owned());
             }
         }
         if self.options.qwen_fast_moe_align && !self.options.moe_backend.uses_marlin() {
@@ -8368,6 +8380,45 @@ mod tests {
         .unwrap();
         assert!(q13.options.qwen_moe_fused_swiglu);
         assert!(mtp_drafter_options(&q13, None, None).qwen_moe_fused_swiglu);
+
+        // Wave Q23a & Q23b: --qwen-moe-m8-grid4 (requires --marlin-moe-fast, Qwen only)
+        // and --qsa-prep-overlap both default off and propagate to MTP drafter options.
+        assert!(!q13.options.qwen_moe_m8_grid4);
+        assert!(!q13.options.qsa_prep_overlap);
+        let q23 = parse(&[
+            "--moe-backend",
+            "marlin",
+            "--marlin-moe-fast",
+            "--qwen-moe-m8-grid4",
+            "--qsa-prep-overlap",
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "/tmp/mtp.ref.qep",
+        ])
+        .unwrap();
+        assert!(q23.options.qwen_moe_m8_grid4);
+        assert!(q23.options.qsa_prep_overlap);
+        let q23_drafter = mtp_drafter_options(&q23, None, None);
+        assert!(q23_drafter.qwen_moe_m8_grid4);
+        assert!(q23_drafter.qsa_prep_overlap);
+        assert!(
+            parse(&["--moe-backend", "marlin", "--qwen-moe-m8-grid4"])
+                .err()
+                .unwrap()
+                .contains("--marlin-moe-fast")
+        );
+        assert!(
+            parse(&[
+                "--package",
+                "/tmp/inkling2.qep",
+                "--marlin-moe-fast",
+                "--qwen-moe-m8-grid4",
+            ])
+            .err()
+            .unwrap()
+            .contains("--qwen-moe-m8-grid4 is for Qwen packages")
+        );
         assert!(
             parse(&["--qwen-moe-fused-swiglu"])
                 .err()
