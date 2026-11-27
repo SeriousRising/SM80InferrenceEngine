@@ -19,7 +19,7 @@ use sm80_runtime::executor::inkling2::MAX_SLOTS_LIMIT as INKLING2_MAX_SLOTS;
 use sm80_runtime::executor::sample::{Sampling, TOP_K_MAX};
 use sm80_runtime::serve::engine::{
     ENGINE_USAGE, EngineConfig, MockEngine, NativeEngine, ThinkingBudget, eos_ids, load_engine,
-    native_batched_engine,
+    load_engine_batched, native_batched_engine,
 };
 use sm80_runtime::serve::thinking::{ReplyFormat, close_id_for, open_id_for};
 use sm80_runtime::serve::tokenizer::{MOCK_EOS, MockTokenizer};
@@ -287,6 +287,12 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     if max_batch == 1 && engine.thinking_budget.is_some() {
         return Err(
             "--thinking-budget needs --max-batch 2 or more: only the batched path applies it"
+                .to_owned(),
+        );
+    }
+    if max_batch == 1 && engine.options.mtp_single_graph {
+        return Err(
+            "--mtp-single-graph needs --max-batch 2 or more: only the batched path uses single-graph MTP replay"
                 .to_owned(),
         );
     }
@@ -768,7 +774,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     let tok_cmd = config.tokenizer_command()?;
                     let tok_cmd_detok = tok_cmd.clone();
                     let (loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
-                        || load_engine(&config, false).map_err(|error| describe(&*error)),
+                        || load_engine_batched(&config, false).map_err(|error| describe(&*error)),
                         move || PersistentTokenizer::new(tok_cmd),
                         move || PersistentTokenizer::new(tok_cmd_detok),
                     )?;
@@ -1300,6 +1306,39 @@ mod tests {
             let error = parse(&[&qwen[..], flags].concat()).err().unwrap();
             assert!(error.contains("require an Inkling-2 package"), "{error}");
         }
+    }
+
+    #[test]
+    fn mtp_single_graph_requires_batched_serving_on_sm80_serve() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                "--rank0-package",
+                "rank0.qep",
+                "--rank1-package",
+                "rank1.qep",
+                "--mtp-package",
+                "mtp.qep",
+                "--mtp",
+                "4",
+                "--kernels",
+                "kernels_root",
+                "--cuda-graph",
+                "--fast-draft-sampling",
+                "--draft-head",
+                "w8a16",
+                "--draft-vocab",
+                "vocab.json",
+                "--mtp-single-graph",
+            ];
+            args.extend_from_slice(extra);
+            arguments_from(args.into_iter().map(str::to_owned))
+        };
+        let err = parse(&["--max-batch", "1"])
+            .err()
+            .expect("--max-batch 1 must reject --mtp-single-graph");
+        assert!(err.contains("--mtp-single-graph"), "{err}");
+        let ok = parse(&["--max-batch", "2"]).unwrap().unwrap();
+        assert!(ok.engine.options.mtp_single_graph);
     }
 
     #[test]

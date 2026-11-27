@@ -20,7 +20,7 @@ pub use engine::{
     BatchBackend, BatchEvent, BatchedEngine, BatchedMtpBackend, BatchedMtpSlot, BatchedScheduler,
     Engine, EngineConfig, FakeBatchBackend, GenerateOutcome, GroupMember, MockBatchedEngine,
     MockEngine, MtpAcceptanceStats, MtpRoundOutcome, NativeBatchedEngine, NativeBatchedMtpEngine,
-    NativeEngine, eos_ids, load_engine, native_batched_engine,
+    NativeEngine, eos_ids, load_engine, load_engine_batched, native_batched_engine,
 };
 pub use http::{
     ServeConfig, Server, WorkerHandle, spawn_worker, spawn_worker_batched,

@@ -291,7 +291,7 @@ constexpr int CHAIN_VEC_COUNT = (CHAIN_HIDDEN_SIZE * 2) / 16;
 // output buffers, and (when advance_step != 0) copies the pre-normed BF16 embedding
 // row into scratch.attn_input, zeroes scratch.pending_injection[0..4], and advances
 // qsa_positions[0] in place for the next chained step inside the same CUDA graph.
-extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS) mtp_chain_step_link_cuda(
+extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_step_link_cuda(
     const float* __restrict__ topk_vals_ptr,
     const int32_t* __restrict__ topk_ids_ptr,
     const int32_t* __restrict__ argmax_id_ptr,

@@ -702,9 +702,11 @@ impl<'ctx> MtpDrafter<'ctx> {
         self.adaptive
     }
 
-    /// True when `--mtp-single-graph` is enabled on the underlying drafter executor.
+    /// `MtpDrafter` returns per-step host `multi_bf16` rows and never runs
+    /// single-graph replay (only [`BatchedMtpDrafter`] does via
+    /// [`Self::into_batched`]), so this is always `false`.
     pub fn single_graph_active(&self) -> bool {
-        self.executor.mtp_single_graph_active()
+        false
     }
 
     pub fn base_position(&self) -> i64 {
@@ -1594,7 +1596,9 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             round.proposals.truncate(keep);
         }
         self.proposals[slot_index] = round.proposals;
-        on_draft(input.request, &round.drafts);
+        for prefix_len in 1..=round.drafts.len() {
+            on_draft(input.request, &round.drafts[..prefix_len]);
+        }
         Ok(Some((round.drafts, round.phases)))
     }
 

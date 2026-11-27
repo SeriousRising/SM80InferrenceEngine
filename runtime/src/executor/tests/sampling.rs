@@ -2463,7 +2463,7 @@ fn wave_q24_mtp_single_graph_chain_execution_and_rewind_parity() {
     let prev_drafts = [11, 12, 13, 14];
     queue_chain_tokens(&drafter, &[30, 31, 32, 33]);
     mock::clear_launches();
-    let mut hooked = Vec::new();
+    let mut hooked: Vec<Vec<i32>> = Vec::new();
     let round1 = drafter
         .draft_next_round_with_hook(
             &[super::mtp::DraftNextInput {
@@ -2473,11 +2473,20 @@ fn wave_q24_mtp_single_graph_chain_execution_and_rewind_parity() {
                 verify_multi,
             }],
             4,
-            &mut |_, ds| hooked = ds.to_vec(),
+            &mut |_, ds| hooked.push(ds.to_vec()),
         )
         .unwrap();
     assert_eq!(round1, vec![vec![30, 31, 32, 33]]);
-    assert_eq!(hooked, vec![30, 31, 32, 33]);
+    assert_eq!(
+        hooked,
+        vec![
+            vec![30],
+            vec![30, 31],
+            vec![30, 31, 32],
+            vec![30, 31, 32, 33],
+        ],
+        "single-graph on_draft must emit every growing prefix for async PLE prefetch"
+    );
     // base_position advanced by 2 (10 -> 12); committed_position = 12 + (4 - 1) = 15.
     assert_eq!(drafter.base_position(slot), 12);
     assert_eq!(drafter.committed_position(slot).unwrap(), 15);
@@ -2563,7 +2572,6 @@ fn wave_q24_mtp_single_graph_chain_execution_and_rewind_parity() {
         |d: &super::mtp::BatchedMtpDrafter<'_>, toks: &[i32], rows: &[&[(i32, f32)]]| {
             let sg = d.executor().mtp_single_graph.as_ref().unwrap();
             let tok_bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
-            let am_bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
             let mut vals_bytes = Vec::new();
             let mut ids_bytes = Vec::new();
             for row in rows {
@@ -2574,7 +2582,6 @@ fn wave_q24_mtp_single_graph_chain_execution_and_rewind_parity() {
                 }
             }
             mock::queue_download_contents(sg.chain_tokens_out.address(), tok_bytes);
-            mock::queue_download_contents(sg.chain_argmax_out.address(), am_bytes);
             mock::queue_download_contents(sg.chain_topk_vals_out.address(), vals_bytes);
             mock::queue_download_contents(sg.chain_topk_ids_out.address(), ids_bytes);
         };
@@ -2583,8 +2590,9 @@ fn wave_q24_mtp_single_graph_chain_execution_and_rewind_parity() {
     let pair: &[(i32, f32)] = &[(50, 0.0), (51, 0.0)];
     let pair2: &[(i32, f32)] = &[(52, 0.0), (53, 0.0)];
     queue_chain_sampled(&drafter, &[50, 52, 50, 52], &[pair, pair2, pair, pair2]);
+    let mut adaptive_hooked: Vec<Vec<i32>> = Vec::new();
     let sampled1 = drafter
-        .draft_next_round(
+        .draft_next_round_with_hook(
             &[super::mtp::DraftNextInput {
                 request: slot,
                 accepted: &accepted,
@@ -2592,12 +2600,18 @@ fn wave_q24_mtp_single_graph_chain_execution_and_rewind_parity() {
                 verify_multi,
             }],
             4,
+            &mut |_, ds| adaptive_hooked.push(ds.to_vec()),
         )
         .unwrap();
     assert_eq!(
         sampled1,
         vec![vec![50, 52]],
         "adaptive MTP should truncate to 2 drafts"
+    );
+    assert_eq!(
+        adaptive_hooked,
+        vec![vec![50], vec![50, 52]],
+        "adaptive truncated round must emit growing prefixes up to truncated length"
     );
     let props = drafter.take_proposals(slot);
     assert_eq!(props.len(), 2);
@@ -2607,7 +2621,8 @@ fn wave_q24_mtp_single_graph_chain_execution_and_rewind_parity() {
     assert_eq!(props[1].position, 19);
     assert_eq!(props[1].token, 52);
 
-    // Second sampled round replays with ONE sync and rewind works after truncated adaptive round!
+    // Second sampled round replays with ONE sync, 3 D2H copies (no dead host_argmax_out),
+    // and rewind works after truncated adaptive round!
     queue_chain_sampled(&drafter, &[51, 53, 51, 53], &[pair, pair2, pair, pair2]);
     mock::clear_calls();
     let sampled2 = drafter
@@ -2638,6 +2653,14 @@ fn wave_q24_mtp_single_graph_chain_execution_and_rewind_parity() {
             .count(),
         2,
         "sampled single-graph replay must launch absorb + chain graphs"
+    );
+    assert_eq!(
+        ops_s
+            .iter()
+            .filter(|op| **op == Operation::CopyDeviceToHost)
+            .count(),
+        3,
+        "sampled single-graph replay downloads only chain_tokens_out + topk vals/ids (no unused host_argmax_out)"
     );
 
     // 4. QSA bucket boundary fallback: position crossing visible_blocks == BLOCK_TOPK (2051)
@@ -2690,4 +2713,250 @@ fn wave_q24_mtp_single_graph_chain_execution_and_rewind_parity() {
     );
     assert_eq!(drafter.base_position(slot_straddle), 2049);
     assert_eq!(drafter.committed_position(slot_straddle).unwrap(), 2052);
+}
+
+#[test]
+fn wave_q24_mtp_single_graph_multi_request_sampled_replay_reuses_graph() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let (glue_dir, records) = mtp_glue_directory_vocab(128);
+    let package = mtp_package(&records);
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let topk_v3 = topk_cuda_kernels_v3();
+    let vocab = Arc::new(DraftVocab::new((0..128).collect()).unwrap());
+
+    let opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        draft_head: DraftHead::W8a16,
+        draft_vocab: Some(vocab),
+        cuda_graph: true,
+        fast_draft_sampling: true,
+        topk_cuda_kernels: Some(topk_v3.0.clone()),
+        mtp_single_graph: true,
+        ..ple_options(&package, &glue_dir)
+    };
+    let host = opts.host_tensors.clone().expect("glue hosts");
+    let mut exec = load_range(&ctx, &package, &directory, &opts).unwrap();
+    exec.install_quantized_lm_head(pruned_quantized_lm_head(&ctx, 128))
+        .unwrap();
+    let mut drafter = super::mtp::BatchedMtpDrafter::new(exec, host).unwrap();
+
+    let req_a = drafter.admit().unwrap();
+    let req_b = drafter.admit().unwrap();
+    let init_ids: Vec<i64> = (0..11).collect();
+    let init_multi = vec![0u16; 11 * HC_WIDTH];
+    drafter.absorb(req_a, &init_ids, &init_multi).unwrap();
+    drafter.absorb(req_b, &init_ids, &init_multi).unwrap();
+    assert_eq!(drafter.base_position(req_a), 10);
+    assert_eq!(drafter.base_position(req_b), 10);
+
+    let sampling_a = Sampling {
+        temperature: 0.7,
+        top_p: 0.9,
+        top_k: 20,
+        seed: 77,
+        ..Sampling::GREEDY
+    };
+    let sampling_b = Sampling {
+        temperature: 1.25,
+        top_p: 0.8,
+        top_k: 45,
+        seed: 999,
+        ..Sampling::GREEDY
+    };
+    drafter.set_sampling(req_a, sampling_a).unwrap();
+    drafter.set_sampling(req_b, sampling_b).unwrap();
+
+    let verify_multi = DeviceMultiRows {
+        buffer: drafter.executor().scratch.streams_a.raw_address(),
+        context: drafter.executor().context_raw_handle(),
+        first_row: 0,
+        rows: 5,
+    };
+    let accepted = super::mtp::Accepted {
+        count: 1,
+        bonus: 22,
+        emitted: vec![11, 22],
+    };
+    let prev_drafts = [11, 12, 13, 14];
+    let queue_sampled =
+        |d: &super::mtp::BatchedMtpDrafter<'_>, toks: &[i32], rows: &[&[(i32, f32)]]| {
+            let sg = d.executor().mtp_single_graph.as_ref().unwrap();
+            let tok_bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+            let mut vals_bytes = Vec::new();
+            let mut ids_bytes = Vec::new();
+            for row in rows {
+                for idx in 0..TOP_K_MAX {
+                    let (id, logit) = row.get(idx).copied().unwrap_or((0, f32::NEG_INFINITY));
+                    vals_bytes.extend(logit.to_le_bytes());
+                    ids_bytes.extend(id.to_le_bytes());
+                }
+            }
+            mock::queue_download_contents(sg.chain_tokens_out.address(), tok_bytes);
+            mock::queue_download_contents(sg.chain_topk_vals_out.address(), vals_bytes);
+            mock::queue_download_contents(sg.chain_topk_ids_out.address(), ids_bytes);
+        };
+
+    let cand_a: &[(i32, f32)] = &[(50, 1.0), (51, 0.5)];
+    let cand_b: &[(i32, f32)] = &[(60, 1.0), (61, 0.5)];
+
+    // Request A captures the sampled MtpChainGraphKey (graph count becomes 1).
+    queue_sampled(&drafter, &[50, 50, 51, 50], &[cand_a; 4]);
+    let out_a = drafter
+        .draft_next_round(
+            &[super::mtp::DraftNextInput {
+                request: req_a,
+                accepted: &accepted,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+        )
+        .unwrap();
+    assert_eq!(out_a, vec![vec![50, 50, 51, 50]]);
+    assert_eq!(
+        drafter.executor().mtp_chain_graphs.len(),
+        1,
+        "first sampled request captures exactly one MtpChainGraphKey"
+    );
+    {
+        let sg = drafter.executor().mtp_single_graph.as_ref().unwrap();
+        assert_eq!(
+            &sg.staged_sampling_params.as_slice().unwrap()[..3],
+            &[0.7_f32, 0.9_f32, 20.0_f32]
+        );
+        let expected_u_a: Vec<f64> = (0..4)
+            .map(|s| sample::uniform(77, (12 + 2 + s) as u64, sample::Stream::Draft))
+            .collect();
+        assert_eq!(&sg.staged_uniform_u.as_slice().unwrap()[..4], &expected_u_a);
+    }
+
+    // Request B changes (temperature, top_p, top_k, seed): updates sampling_params / uniform_u
+    // in place and replays the SAME captured MtpChainGraphKey with 0 recaptures!
+    queue_sampled(&drafter, &[60, 61, 60, 61], &[cand_b; 4]);
+    mock::clear_calls();
+    mock::clear_launches();
+    let out_b = drafter
+        .draft_next_round(
+            &[super::mtp::DraftNextInput {
+                request: req_b,
+                accepted: &accepted,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+        )
+        .unwrap();
+    assert_eq!(out_b, vec![vec![60, 61, 60, 61]]);
+    assert_eq!(
+        drafter.executor().mtp_chain_graphs.len(),
+        1,
+        "changing sampling params between requests must reuse the captured chain graph (no recapture)"
+    );
+    let ops = mock::calls();
+    assert_eq!(
+        ops.iter()
+            .filter(|op| **op == Operation::StreamBeginCapture)
+            .count(),
+        0,
+        "second sampled request must not trigger graph capture"
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|op| **op == Operation::GraphLaunch)
+            .count(),
+        2,
+        "second sampled request replays absorb + chain graphs"
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|op| **op == Operation::EventSynchronize)
+            .count(),
+        1
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|op| **op == Operation::CopyDeviceToHost)
+            .count(),
+        3
+    );
+    {
+        let sg = drafter.executor().mtp_single_graph.as_ref().unwrap();
+        assert_eq!(
+            &sg.staged_sampling_params.as_slice().unwrap()[..3],
+            &[1.25_f32, 0.8_f32, 45.0_f32],
+            "sampling_params must update for request B"
+        );
+        let expected_u_b: Vec<f64> = (0..4)
+            .map(|s| sample::uniform(999, (12 + 2 + s) as u64, sample::Stream::Draft))
+            .collect();
+        assert_eq!(
+            &sg.staged_uniform_u.as_slice().unwrap()[..4],
+            &expected_u_b,
+            "uniform_u must update for request B's seed"
+        );
+    }
+    let props_b = drafter.take_proposals(req_b);
+    assert_eq!(props_b.len(), 4);
+    assert_eq!(props_b[0].position, 14);
+    assert_eq!(props_b[0].token, 60);
+    assert_eq!(props_b[1].token, 61);
+}
+
+#[test]
+fn wave_q24_non_batched_mtp_drafter_does_not_enable_single_graph_or_waste_vram() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let (glue_dir, records) = mtp_glue_directory_vocab(128);
+    let package = mtp_package(&records);
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let topk_v3 = topk_cuda_kernels_v3();
+    let vocab = Arc::new(DraftVocab::new((0..128).collect()).unwrap());
+
+    let non_batched_opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        draft_head: DraftHead::W8a16,
+        draft_vocab: Some(vocab.clone()),
+        cuda_graph: true,
+        fast_draft_sampling: true,
+        topk_cuda_kernels: Some(topk_v3.0.clone()),
+        mtp_single_graph: false,
+        ..ple_options(&package, &glue_dir)
+    };
+    let host = non_batched_opts.host_tensors.clone().expect("glue hosts");
+    let non_batched_exec = load_range(&ctx, &package, &directory, &non_batched_opts).unwrap();
+    let non_batched_weights = non_batched_exec.footprint().weights;
+    assert!(non_batched_exec.mtp_single_graph.is_none());
+    assert!(!non_batched_exec.mtp_single_graph_active());
+    let non_batched_drafter = super::mtp::MtpDrafter::new(non_batched_exec, host.clone()).unwrap();
+    assert!(!non_batched_drafter.single_graph_active());
+
+    // Even before `.into_batched()`, MtpDrafter itself never runs single-graph replay
+    // (`single_graph_active() == false`); only BatchedMtpDrafter activates it.
+    let batched_opts = ExecutorOptions {
+        mtp_single_graph: true,
+        ..non_batched_opts
+    };
+    let batched_exec = load_range(&ctx, &package, &directory, &batched_opts).unwrap();
+    assert_eq!(
+        batched_exec.footprint().weights - non_batched_weights,
+        MtpSingleGraphState::device_bytes(vocab.len()),
+        "non-batched path must avoid allocating MtpSingleGraphState"
+    );
+    let pre_batched = super::mtp::MtpDrafter::new(batched_exec, host).unwrap();
+    assert!(
+        !pre_batched.single_graph_active(),
+        "MtpDrafter never executes single-graph replay"
+    );
+    let batched = pre_batched.into_batched().unwrap();
+    assert!(
+        batched.single_graph_active(),
+        "BatchedMtpDrafter exposes single-graph replay when loaded via batched path"
+    );
 }

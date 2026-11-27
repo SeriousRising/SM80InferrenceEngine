@@ -113,6 +113,12 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
         }
     }
     engine.finish()?;
+    if engine.options.mtp_single_graph {
+        return Err(
+            "--mtp-single-graph is only supported by sm80-serve with --max-batch 2 or more (BatchedMtpDrafter)"
+                .to_owned(),
+        );
+    }
     if prompt.is_some() == prompt_ids.is_some() {
         return Err("use exactly one of --prompt or --prompt-ids".to_owned());
     }
@@ -2535,5 +2541,60 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn mtp_single_graph_is_rejected_on_sm80_generate() {
+        let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
+        let err = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--mtp-package",
+            "mtp.qep",
+            "--mtp",
+            "4",
+            "--kernels",
+            "kernels_root",
+            "--cuda-graph",
+            "--fast-draft-sampling",
+            "--draft-head",
+            "w8a16",
+            "--draft-vocab",
+            "vocab.json",
+            "--mtp-single-graph",
+            "--prompt-ids",
+            "1,2",
+            "--output",
+            "out.json",
+        ])
+        .err()
+        .expect("sm80-generate must reject --mtp-single-graph");
+        assert!(err.contains("--mtp-single-graph"), "{err}");
+
+        let ok_fc = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--mtp-package",
+            "mtp.qep",
+            "--mtp",
+            "4",
+            "--kernels",
+            "kernels_root",
+            "--w8a16-backend",
+            "marlin",
+            "--mtp-fc-w8a16",
+            "--prompt-ids",
+            "1,2",
+            "--output",
+            "out.json",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(ok_fc.engine.options.mtp_fc_w8a16);
+        assert!(!ok_fc.engine.options.mtp_single_graph);
     }
 }

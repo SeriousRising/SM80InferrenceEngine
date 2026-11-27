@@ -2883,7 +2883,6 @@ struct MtpSingleGraphState<'ctx> {
     chain_tokens_out: DeviceBuffer<'ctx, i32>,
     host_tokens_out: PinnedBuffer<'ctx, i32>,
     chain_argmax_out: DeviceBuffer<'ctx, i32>,
-    host_argmax_out: PinnedBuffer<'ctx, i32>,
     chain_topk_vals_out: DeviceBuffer<'ctx, f32>,
     host_topk_vals_out: PinnedBuffer<'ctx, f32>,
     chain_topk_ids_out: DeviceBuffer<'ctx, i32>,
@@ -2951,7 +2950,6 @@ impl<'ctx> MtpSingleGraphState<'ctx> {
             chain_tokens_out: ctx.allocate(MTP_SINGLE_GRAPH_MAX_STEPS)?,
             host_tokens_out: ctx.allocate_pinned(MTP_SINGLE_GRAPH_MAX_STEPS)?,
             chain_argmax_out: ctx.allocate(MTP_SINGLE_GRAPH_MAX_STEPS)?,
-            host_argmax_out: ctx.allocate_pinned(MTP_SINGLE_GRAPH_MAX_STEPS)?,
             chain_topk_vals_out: ctx.allocate(k_elems)?,
             host_topk_vals_out: ctx.allocate_pinned(k_elems)?,
             chain_topk_ids_out: ctx.allocate(k_elems)?,
@@ -8726,12 +8724,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 draft_count,
             )?;
             if !is_greedy {
-                self.stream.copy_to_host_range_len_async(
-                    &sg.chain_argmax_out,
-                    0,
-                    &sg.host_argmax_out,
-                    draft_count,
-                )?;
                 let k_len = draft_count * sample::TOP_K_MAX;
                 self.stream.copy_to_host_range_len_async(
                     &sg.chain_topk_vals_out,

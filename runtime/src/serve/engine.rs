@@ -364,7 +364,7 @@ pub const ENGINE_USAGE: &str = "\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
  --fast-draft-sampling [--topk-cuda-kernels DIR]      coalesced single-sync D2H, graphed uneven batched drafter absorb, Split-V CUDA lm_topk+argmax (opt-in; bit-exact)\n\
  --mtp-fc-w8a16               quantize MTP input fusion weights (fc_embedding/fc_hidden) to Marlin dense W8A16 and drop BF16 copies (-13 MiB VRAM; requires --mtp and --w8a16-backend marlin; default off)\n\
- --mtp-single-graph           execute single-request (c1) MTP absorb+chain in one GPU graph with on-device link/sampling (requires --mtp >= 2, --cuda-graph, --fast-draft-sampling, --draft-head w8a16, --draft-vocab; default off)\n\
+ --mtp-single-graph           execute single-request (c1) MTP absorb+chain in one GPU graph with on-device link/sampling (sm80-serve --max-batch >= 2; requires --mtp >= 2, --cuda-graph, --fast-draft-sampling, --draft-head w8a16, --draft-vocab; default off)\n\
  --marlin-dense-tiles narrow|wide  dense Marlin calls above 16 rows on 32/48/64-row tiles (default narrow)\n\
  --marlin-dense-fast-decode   Wave Q18 opt-in multi-CTA high-occupancy SM80 M<=8 dense Marlin decode tiles with exact shared memory (requires --w8a16-backend marlin; default off)\n\
  --marlin-dense-decode-config auto|NAME  optional m8 tile override for --marlin-dense-fast-decode (default auto)\n\
@@ -2164,20 +2164,35 @@ fn load_prevalidated_rank<'ctx>(
 /// Builds the MTP drafter's [`ExecutorOptions`] from [`EngineConfig`], propagating
 /// `qwen_hc_cuda*`, `max_step_tokens` (sized to `config.prefill_chunk` up to 4096 for
 /// Wave Q9 device-side prefill absorb), and the shared cuBLASLt seed table.
+///
+/// Only the batched drafter path (`batched_drafter == true`, i.e. `sm80-serve`
+/// with `--max-batch >= 2`) enables `mtp_single_graph`; non-batched callers
+/// (`sm80-generate`, `NativeEngine`) use `MtpDrafter::draft_with_hook` and must
+/// not allocate ~321 MiB of unused `MtpSingleGraphState`.
+/// When `mtp_fc_w8a16` is enabled, the drafter forces `MarlinDenseTiles::Wide`
+/// (affecting only the MTP drafter, never Rank 0/1) so large prefill absorb
+/// chunks dispatch wide tiles instead of hundreds of 16-row launches.
 fn mtp_drafter_options(
     config: &EngineConfig,
     draft_vocab: Option<Arc<DraftVocab>>,
     shared_cublaslt_tuning: Option<CublasLtTuning>,
+    batched_drafter: bool,
 ) -> ExecutorOptions {
     let max_step_tokens = config
         .options
         .max_step_tokens
         .or_else(|| (config.prefill_chunk > MAX_STEP_TOKENS).then_some(config.prefill_chunk));
+    let marlin_dense_tiles = if config.options.mtp_fc_w8a16 {
+        MarlinDenseTiles::Wide
+    } else {
+        config.options.marlin_dense_tiles
+    };
     ExecutorOptions {
         mtp_head: true,
         external_lm_head: true,
         draft_vocab,
         max_step_tokens,
+        marlin_dense_tiles,
         cublaslt_tuning: if shared_cublaslt_tuning.is_some() {
             None
         } else {
@@ -2192,7 +2207,7 @@ fn mtp_drafter_options(
         qwen_hc_cuda_max_m: config.options.qwen_hc_cuda_max_m,
         qwen_hc_up_repacked: config.options.qwen_hc_up_repacked,
         mtp_fc_w8a16: config.options.mtp_fc_w8a16,
-        mtp_single_graph: config.options.mtp_single_graph,
+        mtp_single_graph: batched_drafter && config.options.mtp_single_graph,
         ..config.options.clone()
     }
 }
@@ -2227,13 +2242,32 @@ fn draft_head_additional_device_bytes(
     }
 }
 
-/// Loads both ranks, the drafter and the PP payload path exactly as
-/// `sm80-generate` always has (load order matters: each new CUDA context
-/// is current on this thread while its weights allocate). The two
-/// contexts are leaked; the engine lives for the process lifetime.
+/// Loads both ranks, the drafter and the PP payload path for non-batched
+/// callers (`sm80-generate`, `sm80-serve --max-batch 1`). Never enables
+/// `mtp_single_graph` (which only `BatchedMtpDrafter` uses), avoiding ~321 MiB
+/// of unused `MtpSingleGraphState` allocation. The two contexts are leaked;
+/// the engine lives for the process lifetime.
 pub fn load_engine(
     config: &EngineConfig,
     record_margins: bool,
+) -> Result<LoadedEngine, Box<dyn Error>> {
+    load_engine_with(config, record_margins, false)
+}
+
+/// Loads both ranks, the drafter and the PP payload path for batched serving
+/// (`sm80-serve --max-batch >= 2` -> `native_batched_engine` / `BatchedMtpDrafter`),
+/// allowing `--mtp-single-graph` when requested in `config`.
+pub fn load_engine_batched(
+    config: &EngineConfig,
+    record_margins: bool,
+) -> Result<LoadedEngine, Box<dyn Error>> {
+    load_engine_with(config, record_margins, true)
+}
+
+fn load_engine_with(
+    config: &EngineConfig,
+    record_margins: bool,
+    batched_drafter: bool,
 ) -> Result<LoadedEngine, Box<dyn Error>> {
     let (rank0_package, rank1_package, kernels) =
         config.require_packages().map_err(Box::<dyn Error>::from)?;
@@ -2375,6 +2409,7 @@ pub fn load_engine(
                         config,
                         draft_vocab.clone(),
                         shared_cublaslt_tuning.clone(),
+                        batched_drafter,
                     );
                     let (options, _) = open_host_tensors_from_manifest_cached(
                         validated_mtp.manifest(),
@@ -8331,7 +8366,7 @@ mod tests {
             Some(PathBuf::from("/tmp/hc_cuda"))
         );
         assert!(full.options.qwen_hc_up_repacked);
-        assert!(mtp_drafter_options(&full, None, None).qwen_hc_up_repacked);
+        assert!(mtp_drafter_options(&full, None, None, true).qwen_hc_up_repacked);
         assert!(full.options.qwen_prefill_last_logits);
         assert!(full.options.qwen_slim_scratch);
         assert_eq!(full.options.qwen_skinny_bf16, SkinnyBf16Mode::Auto);
@@ -8423,7 +8458,7 @@ mod tests {
             Some(PathBuf::from("/tmp/gdn_chunk_cuda"))
         );
         // Verify MTP drafter options propagate qwen_hc_cuda*, qwen_moe_fused_swiglu, and max_step_tokens=2048.
-        let drafter_opts = mtp_drafter_options(&q10a, None, None);
+        let drafter_opts = mtp_drafter_options(&q10a, None, None, true);
         assert!(drafter_opts.mtp_head);
         assert_eq!(drafter_opts.max_step_tokens, Some(2048));
         assert_eq!(drafter_opts.qwen_hc_cuda, QwenHcCudaMode::Bf16);
@@ -8443,7 +8478,7 @@ mod tests {
         ])
         .unwrap();
         assert!(q13.options.qwen_moe_fused_swiglu);
-        assert!(mtp_drafter_options(&q13, None, None).qwen_moe_fused_swiglu);
+        assert!(mtp_drafter_options(&q13, None, None, true).qwen_moe_fused_swiglu);
 
         // Wave Q23a & Q23b: --qwen-moe-m8-grid4 (requires --marlin-moe-fast, Qwen only)
         // and --qsa-prep-overlap both default off and propagate to MTP drafter options.
@@ -8463,7 +8498,7 @@ mod tests {
         .unwrap();
         assert!(q23.options.qwen_moe_m8_grid4);
         assert!(q23.options.qsa_prep_overlap);
-        let q23_drafter = mtp_drafter_options(&q23, None, None);
+        let q23_drafter = mtp_drafter_options(&q23, None, None, true);
         assert!(q23_drafter.qwen_moe_m8_grid4);
         assert!(q23_drafter.qsa_prep_overlap);
         assert!(
@@ -8638,7 +8673,7 @@ mod tests {
         assert_eq!(qwen_q15.options.max_step_tokens, Some(4096));
         assert!(qwen_q15.options.qwen_slim_scratch);
         assert_eq!(
-            mtp_drafter_options(&qwen_q15, None, None).max_step_tokens,
+            mtp_drafter_options(&qwen_q15, None, None, true).max_step_tokens,
             Some(4096)
         );
         let qwen_q7b = parse(&[
@@ -8704,7 +8739,7 @@ mod tests {
             ])
             .unwrap();
             assert!(q21.options.gdn_decode_fast);
-            assert!(mtp_drafter_options(&q21, None, None).gdn_decode_fast);
+            assert!(mtp_drafter_options(&q21, None, None, true).gdn_decode_fast);
         }
         let qwen_256 = parse(&["--prefill-chunk", "256"]).unwrap();
         assert_eq!(qwen_256.options.max_step_tokens, Some(256));
@@ -8914,7 +8949,7 @@ mod tests {
             valid.finish().unwrap();
             assert!(valid.pp_peer_double_buffer);
             assert!(valid.options.pp_peer_double_buffer);
-            let drafter_opts = mtp_drafter_options(&valid, None, None);
+            let drafter_opts = mtp_drafter_options(&valid, None, None, true);
             assert!(!drafter_opts.pp_peer_double_buffer);
         }
         for invalid in ["0", "4097", "many"] {
@@ -9098,12 +9133,13 @@ mod tests {
             q18.options.marlin_dense_decode_config.as_deref(),
             Some("marlin_dense_u8_m8_k64_n64_t128_s3")
         );
-        let drafter_opts = mtp_drafter_options(&q18, None, None);
+        let drafter_opts = mtp_drafter_options(&q18, None, None, true);
         assert!(drafter_opts.marlin_dense_fast_decode);
         assert_eq!(
             drafter_opts.marlin_dense_decode_config.as_deref(),
             Some("marlin_dense_u8_m8_k64_n64_t128_s3")
         );
+        assert_eq!(drafter_opts.marlin_dense_tiles, MarlinDenseTiles::Narrow);
 
         // Wave Q24: --mtp-fc-w8a16 and --mtp-single-graph (default off, validated, drafter-only).
         assert!(!EngineConfig::default().options.mtp_fc_w8a16);
@@ -9170,10 +9206,27 @@ mod tests {
         .unwrap();
         assert!(q24.options.mtp_fc_w8a16);
         assert!(q24.options.mtp_single_graph);
-        let q24_drafter = mtp_drafter_options(&q24, None, None);
-        assert!(q24_drafter.mtp_head);
-        assert!(q24_drafter.mtp_fc_w8a16);
-        assert!(q24_drafter.mtp_single_graph);
+        // Rank 0/1 keep default Narrow tiles unless requested; only the MTP drafter
+        // switches to MarlinDenseTiles::Wide when --mtp-fc-w8a16 is active.
+        assert_eq!(q24.options.marlin_dense_tiles, MarlinDenseTiles::Narrow);
+        let q24_drafter_batched = mtp_drafter_options(&q24, None, None, true);
+        assert!(q24_drafter_batched.mtp_head);
+        assert!(q24_drafter_batched.mtp_fc_w8a16);
+        assert!(q24_drafter_batched.mtp_single_graph);
+        assert_eq!(
+            q24_drafter_batched.marlin_dense_tiles,
+            MarlinDenseTiles::Wide
+        );
+        // Non-batched load path (sm80-generate / NativeEngine) never enables
+        // mtp_single_graph (avoids ~321 MiB unused MtpSingleGraphState).
+        let q24_drafter_non_batched = mtp_drafter_options(&q24, None, None, false);
+        assert!(q24_drafter_non_batched.mtp_head);
+        assert!(q24_drafter_non_batched.mtp_fc_w8a16);
+        assert!(!q24_drafter_non_batched.mtp_single_graph);
+        assert_eq!(
+            q24_drafter_non_batched.marlin_dense_tiles,
+            MarlinDenseTiles::Wide
+        );
 
         // Unit P14: default off, opt-in flag + optional qsa-prefill-cuda-kernels dir.
         assert!(!EngineConfig::default().options.qsa_prefill_fast);
