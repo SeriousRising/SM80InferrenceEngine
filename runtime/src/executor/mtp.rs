@@ -1298,10 +1298,33 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 .iter()
                 .map(|tokens| [i64::from(*tokens.last().expect("drafts"))])
                 .collect();
+            let mut prev_rows = Vec::with_capacity(absorbed.len());
+            for (request, _) in &absorbed {
+                prev_rows.push(self.executor.device_multi_rows(*request)?.last());
+            }
+            // `mtp_hidden_norm` encodes each request's first source row in one byte
+            // (`<= 255`). After a >256-row final prefill absorb, fall back to a
+            // single-row host copy (20 KiB per request, once per prompt) for draft 2;
+            // subsequent draft steps have `first_row < MAX_REQUESTS` and return to device.
+            let any_row_overflow = prev_rows
+                .iter()
+                .any(|previous| previous.first_row() > u8::MAX as usize);
+            let host_rows: Vec<Vec<u16>> = if any_row_overflow {
+                prev_rows
+                    .iter()
+                    .map(|previous| self.executor.read_device_multi_row(*previous))
+                    .collect::<Result<_, _>>()?
+            } else {
+                Vec::new()
+            };
             let mut rows = Vec::with_capacity(absorbed.len());
-            for ((request, _), token) in absorbed.iter().zip(&tokens) {
-                let previous = self.executor.device_multi_rows(*request)?.last();
-                rows.push((*request, token.as_slice(), TargetMulti::Device(previous)));
+            for (index, ((request, _), token)) in absorbed.iter().zip(&tokens).enumerate() {
+                let target = if any_row_overflow {
+                    TargetMulti::Host(host_rows[index].as_slice())
+                } else {
+                    TargetMulti::Device(prev_rows[index])
+                };
+                rows.push((*request, token.as_slice(), target));
             }
             let need_confidence = self.adaptive.is_some() && step_index + 1 < draft_count;
             let steps = if self.adaptive.is_some() && !need_confidence {

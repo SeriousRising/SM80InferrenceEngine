@@ -520,32 +520,37 @@ pub(super) fn run_perf_with_executor(
     let kernel_timing = executor.kernel_timing;
     executor.cuda_graph = false;
     executor.kernel_timing = false;
-    executor.perf_routing_probe = true;
+    let mut routing = Vec::new();
+    if !executor.qwen_slim_scratch {
+        executor.perf_routing_probe = true;
+    }
     if prefill {
         executor.bench_step_prefill(&batch)?;
     } else {
         executor.bench_step_generation(&batch)?;
     }
-    let mut routing = Vec::with_capacity(layers.len());
-    for (position, &layer) in layers.iter().enumerate() {
-        let ids = super::read_range(
-            &executor.stream,
-            &executor.scratch.router_ids_history,
-            position * executor.max_step_tokens() * 10,
-            requests * tokens * 10,
-        )?;
-        let logits = super::read_range(
-            &executor.stream,
-            &executor.scratch.router_logits[position],
-            0,
-            requests * tokens * 512,
-        )?;
-        if logits.iter().any(|bits| bits & 0x7f80 == 0x7f80) {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "perf routing layer {layer}: non-finite logits"
-            )));
+    if !executor.qwen_slim_scratch {
+        routing.reserve(layers.len());
+        for (position, &layer) in layers.iter().enumerate() {
+            let ids = super::read_range(
+                &executor.stream,
+                &executor.scratch.router_ids_history,
+                position * executor.max_step_tokens() * 10,
+                requests * tokens * 10,
+            )?;
+            let logits = super::read_range(
+                &executor.stream,
+                &executor.scratch.router_logits[position],
+                0,
+                requests * tokens * 512,
+            )?;
+            if logits.iter().any(|bits| bits & 0x7f80 == 0x7f80) {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "perf routing layer {layer}: non-finite logits"
+                )));
+            }
+            routing.push(routing_count(layer, &ids)?);
         }
-        routing.push(routing_count(layer, &ids)?);
     }
     let streams = if executor.pipeline_payload || executor.head_active() {
         &executor.scratch.streams_a

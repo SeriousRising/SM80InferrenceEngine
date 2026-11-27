@@ -1246,6 +1246,18 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
+        if self.options.qwen_moe_block_size != QwenMoeBlockSize::M8
+            && self
+                .options
+                .marlin_moe_fast_config
+                .as_deref()
+                .is_some_and(|cfg| cfg != "auto")
+        {
+            return Err(
+                "--marlin-moe-fast-config cannot pin a single kernel when --qwen-moe-block-size switches block sizes (use auto or omit)"
+                    .to_owned(),
+            );
+        }
         if self.options.qwen_moe_m32_n256 && self.options.qwen_moe_block_size.max_block_size() < 32
         {
             return Err("--qwen-moe-m32-n256 requires --qwen-moe-block-size 32 or auto".to_owned());
@@ -1269,6 +1281,26 @@ impl EngineConfig {
             && !matches!(self.options.w8a16_backend, W8a16Backend::Marlin)
         {
             return Err("--int8-projections requires --w8a16-backend marlin".to_owned());
+        }
+        if self
+            .options
+            .int8_projections
+            .contains(&Int8ProjectionFamily::Shared)
+            && self.options.small_gemm == SmallGemm::Fused
+            && matches!(self.options.gemm, GemmBackend::Cublas { .. })
+            && !self
+                .options
+                .gemm_triton_families
+                .contains(&GemmFamily::SharedExpert)
+            && !self
+                .options
+                .gemm_triton_families
+                .contains(&GemmFamily::Router)
+        {
+            return Err(
+                "--int8-projections shared conflicts with --small-gemm fused (shared gate_up_proj is concatenated into the fused MLP weight)"
+                    .to_owned(),
+            );
         }
         if self.options.int8_projections_replace {
             if self.options.int8_projections.is_empty() {
@@ -3845,6 +3877,9 @@ impl BatchBackend for BatchedMtpBackend {
         inputs: &[BatchPrefillInput<'_, Self::Slot>],
     ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        self.generator.set_skip_prefill_lm_head(
+            !inputs.is_empty() && inputs.iter().all(|i| i.next_first.is_some()),
+        );
         let target_chunks: Vec<_> = inputs
             .iter()
             .map(|input| (input.slot.target, input.token_ids))
@@ -7929,6 +7964,37 @@ mod tests {
                 "--int8-projections-replace",
             ])
             .is_err()
+        );
+        // Major 3: --int8-projections shared conflicts with --small-gemm fused.
+        assert!(
+            parse(&[
+                "--gemm",
+                "cublas",
+                "--small-gemm",
+                "fused",
+                "--w8a16-backend",
+                "marlin",
+                "--int8-projections",
+                "shared",
+            ])
+            .err()
+            .unwrap()
+            .contains("conflicts with --small-gemm fused")
+        );
+        // Major 5: pinned M8 fast config conflicts with switching block sizes.
+        assert!(
+            parse(&[
+                "--moe-backend",
+                "marlin",
+                "--marlin-moe-fast",
+                "--marlin-moe-fast-config",
+                "marlin_nvfp4_fast_m8_k64_n128_t128_s3",
+                "--qwen-moe-block-size",
+                "auto",
+            ])
+            .err()
+            .unwrap()
+            .contains("cannot pin a single kernel")
         );
     }
 

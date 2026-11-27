@@ -48,9 +48,10 @@ pub enum SkinnyBf16Mode {
     Scalar,
     /// Use `bf16_gemm_tc_reg_bf16_cuda` (register-only Tensor Core) for eligible `M <= 16`.
     TcReg,
-    /// Shape-aware hybrid: scalar for narrow `N <= 512` (`M <= 8`), register-only
-    /// Tensor Core for wider `N > 512` (`M <= 16`, `K % 16 == 0`), falling back to
-    /// scalar for `M <= 8` if `K % 16 != 0`.
+    /// A100-calibrated hybrid: `tc_reg` for short-K wide-N (`K <= 640`, `N >= 1280`,
+    /// `M <= 16`), scalar for `M <= 5` (and `M <= 8` on medium-K `shared_gate_up`),
+    /// `tc_reg` for medium-K `M = 6..16` (`K <= 2560`, `N >= 1280`), and cuBLASLt
+    /// for `N > 32768` (`lm_head`), `K > 2560` at `M >= 6`, or `M > 16`.
     Auto,
 }
 

@@ -1361,6 +1361,10 @@ fn prefill_rank1_finish(
             device_inputs: peer,
         })
         .collect();
+    let skip_lm_head = pending.absorbs.as_ref().is_some_and(|absorbs| {
+        !absorbs.is_empty() && absorbs.iter().all(|a| a.next_first.is_some())
+    });
+    rank1.set_skip_prefill_lm_head(skip_lm_head);
     let stepped = if pending.flattened {
         rank1.step_generation_prefill_timed(&batch1)
     } else {

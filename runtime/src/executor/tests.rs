@@ -17509,7 +17509,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         small_gemm_fused: false,
         flat: 256,
         slim: false,
-        skip_splitk_partials: false,
+        splitk_partials_elems: MOE_SPLITS * 256 * 10 * HIDDEN_SIZE,
         prefill_last_logits_compact: false,
         int8_padded_rows: 0,
     }) - Scratch::device_bytes(ScratchConfig {
@@ -17520,7 +17520,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         small_gemm_fused: false,
         flat: 80,
         slim: false,
-        skip_splitk_partials: false,
+        splitk_partials_elems: MOE_SPLITS * 80 * 10 * HIDDEN_SIZE,
         prefill_last_logits_compact: false,
         int8_padded_rows: 0,
     })) + (marlin::MarlinBackend::device_bytes(74, 256, 8)
@@ -19862,6 +19862,184 @@ fn qwen_hillclimb_wave_q3_int8_projections_gpu_quantize_and_replace() {
             .any(|l| l.name.starts_with("marlin_dense_u8_m32_")),
         "M=32 with --int8-projections-replace must dispatch wide m32 Marlin dense tiles"
     );
+}
+
+#[test]
+fn qwen_hillclimb_review_r2_regression_guards() {
+    let package = head_package();
+    let directory = kernels();
+    let marlin_dir = marlin_kernels();
+    let router_fast_dir = router_cuda_fast_align_kernels();
+    let fast_moe_dir = Directory::new();
+    super::marlin_fast::write_mock_m32_pack(&fast_moe_dir.0, true);
+    let dense_quant_dir = marlin_dense_kernels_with_quantizer();
+
+    // Blocker 1: head_topk_check disables compact head_logits so full-head fallback never overruns.
+    let ctx1 = context();
+    let topk_exec = load_with(
+        &ctx1,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            final_head: true,
+            head_topk_check: true,
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(router_fast_dir.0.clone()),
+            max_step_tokens: Some(512),
+            qwen_prefill_last_logits: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(topk_exec.scratch.head_logits.len(), 512 * VOCAB_SIZE);
+
+    // Blocker 2: slim scratch sizes moe_splitk_partials for every enabled consumer
+    // (hc_combine_norm_partial, SmallGemm::Triton, and --gemm-triton-ops gdn).
+    let ctx2 = context();
+    let hc_slim = load_with(
+        &ctx2,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(router_fast_dir.0.clone()),
+            hc_kernels: HcKernels::FusedExact,
+            gemm: GemmBackend::MockCublas,
+            max_step_tokens: Some(512),
+            qwen_slim_scratch: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(hc_slim.scratch.moe_splitk_partials.len() >= 512 * HC_STREAMS * 16);
+
+    let ctx3 = context();
+    let triton_small_slim = load_with(
+        &ctx3,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(router_fast_dir.0.clone()),
+            hc_kernels: HcKernels::FusedExact,
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Triton,
+            max_step_tokens: Some(512),
+            qwen_slim_scratch: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        triton_small_slim.scratch.moe_splitk_partials.len()
+            >= MOE_SPLITS * MAX_FLAT_ROWS * 10 * HIDDEN_SIZE
+    );
+
+    // Major 2: --perf-step succeeds under --qwen-slim-scratch without overflowing router_ids_history.
+    let ctx4 = context();
+    let perf_exec = load_with(
+        &ctx4,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(router_fast_dir.0.clone()),
+            max_step_tokens: Some(512),
+            qwen_slim_scratch: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let perf_report = perf::run_perf_with_executor(
+        perf_exec,
+        512,
+        1,
+        perf::PerfInputs::Zero,
+        0,
+        1,
+        crate::executor::e1::PhaseTiming::default(),
+    )
+    .unwrap();
+    assert!(perf_report.routing.is_empty());
+
+    // Major 3: --int8-projections shared conflicts with --small-gemm fused.
+    let ctx5 = context();
+    let err = load_with(
+        &ctx5,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Fused,
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            int8_projections: vec![Int8ProjectionFamily::Shared],
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        err.to_string()
+            .contains("--int8-projections shared conflicts with --small-gemm fused"),
+        "unexpected error: {err}"
+    );
+
+    // Major 5: explicit M8 --marlin-moe-fast-config conflicts with switching block sizes.
+    let ctx6 = context();
+    let err = load_with(
+        &ctx6,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            marlin_moe_fast: true,
+            marlin_moe_fast_kernels: Some(fast_moe_dir.0.clone()),
+            marlin_moe_fast_config: Some("marlin_nvfp4_fast_m8_k64_n128_t128_s3".to_owned()),
+            router_cuda_kernels: Some(router_fast_dir.0.clone()),
+            qwen_moe_block_size: QwenMoeBlockSize::Auto,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        err.to_string()
+            .contains("--marlin-moe-fast-config cannot pin"),
+        "unexpected error: {err}"
+    );
+
+    // Major 1: read_device_multi_row reads row > u8::MAX (e.g. row 300) cleanly for host fallback.
+    let ctx7 = context();
+    let mut head_exec = load_with(
+        &ctx7,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            final_head: true,
+            head_multi: true,
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(router_fast_dir.0.clone()),
+            max_step_tokens: Some(512),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let req7 = head_exec.acquire().unwrap();
+    head_exec.initialize_fresh(req7).unwrap();
+    let _ = head_exec
+        .step_generation_prefill_timed(&[decode(req7, 301)])
+        .unwrap();
+    let last_row = head_exec.device_multi_rows(req7).unwrap().last();
+    assert_eq!(last_row.first_row(), 300);
+    let host_row = head_exec.read_device_multi_row(last_row).unwrap();
+    assert_eq!(host_row.len(), HC_WIDTH);
 }
 mod parallel_qsa;
 mod sampling;

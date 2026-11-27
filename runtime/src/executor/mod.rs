@@ -1011,6 +1011,25 @@ fn int8_projection_transient_bytes(plan: &[(String, usize, usize)]) -> usize {
         .unwrap_or(0)
 }
 
+fn int8_projection_replace_peak_overhead(plan: &[(String, usize, usize)]) -> usize {
+    // While replacing tensor i, all originals >= i are still resident alongside
+    // already-repacked tensors < i (each <= 0.5x of its dropped BF16 original) plus
+    // tensor i's repacked output and transient quantization/pack scratch.
+    let mut running_delta: isize = 0;
+    let mut max_overhead: usize = 0;
+    for (_, n, k) in plan {
+        let bf16 = n * k * 2;
+        let repacked = marlin_dense::repacked_bytes(*n, *k);
+        let transient = n * k + n * 4 + marlin_dense::padded_n(*n) * k;
+        let step_peak = running_delta + (repacked + transient) as isize;
+        if step_peak > 0 {
+            max_overhead = max_overhead.max(step_peak as usize);
+        }
+        running_delta += repacked as isize - bf16 as isize;
+    }
+    max_overhead
+}
+
 #[derive(Clone, Debug)]
 struct PrefillLastRows {
     rows: [u32; MAX_REQUESTS],
@@ -1863,6 +1882,10 @@ pub struct DeviceMultiRows {
 impl DeviceMultiRows {
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    pub(crate) const fn first_row(&self) -> usize {
+        self.first_row
     }
 
     /// The first `rows` rows, or None when the step produced fewer.
@@ -3313,10 +3336,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         let int8_projections_repack = if int8_plan.is_empty() {
             0
         } else if options.int8_projections_replace {
-            // Peak while quantizing/repacking: resident repacked + transient largest tensor
-            // minus BF16 tensors already replaced (conservatively charge transient on top of
-            // net resident delta so memory check stays safe).
-            int8_projection_transient_bytes(&int8_plan)
+            // Peak during load occurs while all BF16 originals are uploaded and the largest
+            // single tensor is quantized + repacked before its BF16 original is removed.
+            int8_projection_replace_peak_overhead(&int8_plan)
         } else {
             int8_projection_resident_bytes(&int8_plan) + int8_projection_transient_bytes(&int8_plan)
         };
@@ -3331,6 +3353,45 @@ impl<'ctx> Layer0Executor<'ctx> {
                 marlin_dense::MarlinDenseBackend::device_bytes(sms, options.marlin_dense_tiles)
             })
             .unwrap_or(0);
+        let small_gemm_fused = fused_mlp_enabled(
+            options.small_gemm,
+            !matches!(options.gemm, GemmBackend::Triton),
+            &options.gemm_triton_families,
+        );
+        if small_gemm_fused
+            && options
+                .int8_projections
+                .contains(&Int8ProjectionFamily::Shared)
+        {
+            return Err(ExecutorError::InvalidPackage(
+                "--int8-projections shared conflicts with --small-gemm fused (shared gate_up_proj is concatenated into the fused MLP weight)"
+                    .to_owned(),
+            ));
+        }
+        let splitk_partials_elems =
+            if !options.qwen_slim_scratch || !options.moe_backend.uses_marlin() {
+                MOE_SPLITS * flat * 10 * HIDDEN_SIZE
+            } else {
+                // Under slim scratch + Marlin MoE, size `moe_splitk_partials` for every remaining
+                // consumer: HC fused-exact norm partials (`flat * HC_STREAMS * 16`), SmallGemm::Triton
+                // split-K partials, and `--gemm-triton-ops gdn` / Triton split-K GDN GEMV.
+                let mut elems = 1usize;
+                if matches!(
+                    options.hc_kernels,
+                    HcKernels::FusedExact | HcKernels::FusedElementwise
+                ) {
+                    elems = elems.max(flat * HC_STREAMS * 16);
+                }
+                if options.small_gemm == SmallGemm::Triton {
+                    elems = elems.max(MOE_SPLITS * MAX_FLAT_ROWS * 10 * HIDDEN_SIZE);
+                }
+                if matches!(options.gemm, GemmBackend::Triton)
+                    || options.gemm_triton_families.contains(&GemmFamily::Gdn)
+                {
+                    elems = elems.max(32 * GEMV_MAX_M as usize * HIDDEN_SIZE);
+                }
+                elems
+            };
         let scratch_cfg = ScratchConfig {
             layers: layers.len(),
             final_head: head,
@@ -3339,17 +3400,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 options.gdn_kernels,
                 GdnKernels::FusedExact | GdnKernels::FusedBatch | GdnKernels::CudaWarp
             ),
-            small_gemm_fused: fused_mlp_enabled(
-                options.small_gemm,
-                !matches!(options.gemm, GemmBackend::Triton),
-                &options.gemm_triton_families,
-            ),
+            small_gemm_fused,
             flat,
             slim: options.qwen_slim_scratch,
-            skip_splitk_partials: options.qwen_slim_scratch
-                && options.moe_backend.uses_marlin()
-                && options.hc_kernels == HcKernels::FusedExact,
-            prefill_last_logits_compact: options.qwen_prefill_last_logits && !options.head_margins,
+            splitk_partials_elems,
+            prefill_last_logits_compact: options.qwen_prefill_last_logits
+                && !options.head_margins
+                && !options.head_topk_check
+                && !options.mtp_head,
             int8_padded_rows,
         };
         let qsa_cache_bytes = if qsa_count == 0 {
@@ -3462,9 +3520,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             slot_pool_bytes as f64 / (1u64 << 30) as f64
         );
         let (free, total) = ctx.memory_info()?;
-        if footprint.total() > free {
+        let mut peak_footprint = footprint.clone();
+        peak_footprint.weights = raw_weights_bytes;
+        if peak_footprint.total() > free {
             return Err(ExecutorError::DeviceMemory {
-                footprint,
+                footprint: peak_footprint,
                 free,
                 total,
             });
@@ -3997,6 +4057,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &directory,
                 options.marlin_moe_fast_config.as_deref(),
             )?;
+            if options.qwen_moe_block_size != QwenMoeBlockSize::M8
+                && options
+                    .marlin_moe_fast_config
+                    .as_deref()
+                    .is_some_and(|cfg| cfg != "auto")
+            {
+                return Err(ExecutorError::Manifest(
+                    "--marlin-moe-fast-config cannot pin a single kernel when --qwen-moe-block-size switches block sizes (use auto or omit)"
+                        .to_owned(),
+                ));
+            }
             if options.qwen_moe_m32_n256 {
                 if !backend.has_m32_n256_kernels(false) {
                     return Err(ExecutorError::Manifest(
@@ -5539,6 +5610,30 @@ impl<'ctx> Layer0Executor<'ctx> {
             first_row: self.scratch.output_compact[slot][0],
             rows,
         })
+    }
+
+    /// Reads one pre-mixer multi row (`HC_WIDTH` BF16 values) from `scratch.streams_a`
+    /// when a large-chunk final prefill leaves `first_row > u8::MAX` (outside
+    /// `mtp_hidden_norm`'s 1-byte row offset encoding).
+    pub(crate) fn read_device_multi_row(
+        &self,
+        rows: DeviceMultiRows,
+    ) -> Result<Vec<u16>, ExecutorError> {
+        if rows.context != self.context.raw_handle()
+            || rows.buffer != self.scratch.streams_a.raw_address()
+            || rows.rows != 1
+            || rows.first_row >= self.max_flat_rows
+        {
+            return Err(ExecutorError::InvalidBatch(
+                "invalid device multi row handle for host fallback".to_owned(),
+            ));
+        }
+        read_range(
+            &self.stream,
+            &self.scratch.streams_a,
+            rows.first_row * HC_WIDTH,
+            HC_WIDTH,
+        )
     }
 
     /// Like [`Self::step_generation_timed`] but leaves the PP payload on
@@ -7746,6 +7841,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.launch_lm_head_post_at(1, head_rows, row)?;
             }
             return Ok(());
+        }
+        let needed_logits = (tokens as usize)
+            .checked_mul(head_rows)
+            .ok_or(CudaError::SizeOverflow("lm_head logits"))?;
+        if needed_logits > self.scratch.head_logits.len() {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "lm_head requires {needed_logits} elements ({tokens} x {head_rows}), \
+                 but head_logits scratch only holds {} elements",
+                self.scratch.head_logits.len()
+            )));
         }
         if self.mtp_head
             && self.draft_head == DraftHead::W8a16
@@ -12208,7 +12313,7 @@ struct ScratchConfig {
     small_gemm_fused: bool,
     flat: usize,
     slim: bool,
-    skip_splitk_partials: bool,
+    splitk_partials_elems: usize,
     prefill_last_logits_compact: bool,
     int8_padded_rows: usize,
 }
@@ -12239,11 +12344,7 @@ impl ScratchConfig {
     }
 
     fn splitk_partials_elems(self) -> usize {
-        if self.skip_splitk_partials {
-            1
-        } else {
-            MOE_SPLITS * self.flat * 10 * HIDDEN_SIZE
-        }
+        self.splitk_partials_elems
     }
 
     fn head_logits_rows(self) -> usize {
