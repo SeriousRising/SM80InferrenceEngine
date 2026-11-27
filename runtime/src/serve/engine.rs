@@ -3003,6 +3003,20 @@ pub trait BatchBackend {
         ))
     }
 
+    /// [`Self::prefill_overlapped`] with an optional lookahead hint
+    /// `(slot, next_chunk_tokens)` for the next single-request chunk so Rank 0
+    /// can overlap pure-host PLE + embed staging with Rank 0 GPU execution
+    /// (Wave Q16).
+    fn prefill_overlapped_with_hint(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+        flattened: bool,
+        next_chunk_hint: Option<(Self::Slot, &[i64])>,
+    ) -> Result<(), ApiError> {
+        let _ = next_chunk_hint;
+        self.prefill_overlapped(inputs, flattened)
+    }
+
     /// Whether a prefill step is currently staged on rank 0 waiting for
     /// its device-1 half.
     fn prefill_staged(&self) -> bool {
@@ -3185,6 +3199,15 @@ impl BatchBackend for BatchedGenerator<'static, 'static> {
         inputs: &[BatchPrefillInput<'_, Self::Slot>],
         flattened: bool,
     ) -> Result<(), ApiError> {
+        BatchBackend::prefill_overlapped_with_hint(self, inputs, flattened, None)
+    }
+
+    fn prefill_overlapped_with_hint(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+        flattened: bool,
+        next_chunk_hint: Option<(Self::Slot, &[i64])>,
+    ) -> Result<(), ApiError> {
         let steps: Vec<_> = inputs
             .iter()
             .map(|input| PrefillStepInput {
@@ -3194,8 +3217,15 @@ impl BatchBackend for BatchedGenerator<'static, 'static> {
                 skip_lm_head: input.next_first.is_some(),
             })
             .collect();
-        BatchedGenerator::prefill_overlapped(self, None, &steps, flattened, 0)
-            .map_err(|e| ApiError::internal(e.to_string()))
+        BatchedGenerator::prefill_overlapped_with_hint(
+            self,
+            None,
+            &steps,
+            flattened,
+            0,
+            next_chunk_hint,
+        )
+        .map_err(|e| ApiError::internal(e.to_string()))
     }
 
     fn prefill_drain(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
@@ -4097,6 +4127,15 @@ impl BatchBackend for BatchedMtpBackend {
         inputs: &[BatchPrefillInput<'_, Self::Slot>],
         flattened: bool,
     ) -> Result<(), ApiError> {
+        BatchBackend::prefill_overlapped_with_hint(self, inputs, flattened, None)
+    }
+
+    fn prefill_overlapped_with_hint(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+        flattened: bool,
+        next_chunk_hint: Option<(Self::Slot, &[i64])>,
+    ) -> Result<(), ApiError> {
         // The two stages exclude each other: each would step the other's
         // staged slots' executors out of order.
         if self.pipeline.pending().is_some() {
@@ -4114,7 +4153,13 @@ impl BatchBackend for BatchedMtpBackend {
             })
             .collect();
         self.generator
-            .prefill_overlapped(Some(&mut self.drafter), &steps, flattened, self.draft_count)
+            .prefill_overlapped_with_hint(
+                Some(&mut self.drafter),
+                &steps,
+                flattened,
+                self.draft_count,
+                next_chunk_hint.map(|(slot, ids)| (slot.target, ids)),
+            )
             .map_err(|e| ApiError::internal(e.to_string()))
     }
 
@@ -5688,6 +5733,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         let mut rows = 0usize;
         let mut plans = Vec::new();
         let mut boundary = false;
+        let mut single_next_hint: Option<(B::Slot, &[i64])> = None;
         for request in self
             .requests
             .iter()
@@ -5705,6 +5751,10 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             let is_last = end == request.prompt.len();
             let next_first = (!is_last).then(|| request.prompt[end]);
             let want_drafts = is_last && request.max_tokens > 1;
+            if overlap && plans.is_empty() && end < limit {
+                let next_end = (end + self.prefill_chunk).min(limit);
+                single_next_hint = Some((request.slot, &request.prompt[end..next_end]));
+            }
             rows += end - start;
             plans.push((
                 request.id,
@@ -5715,6 +5765,11 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 want_drafts,
             ));
         }
+        let next_chunk_hint = if overlap && !boundary && plans.len() == 1 {
+            single_next_hint
+        } else {
+            None
+        };
         let inputs: Vec<_> = plans
             .iter()
             .map(
@@ -5739,8 +5794,11 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             };
             (outcomes, Some(mtp_outcomes))
         } else {
-            self.backend
-                .prefill_overlapped(&inputs, self.batched_prefill)?;
+            self.backend.prefill_overlapped_with_hint(
+                &inputs,
+                self.batched_prefill,
+                next_chunk_hint,
+            )?;
             let outcomes = if boundary {
                 Some(self.backend.prefill_drain()?)
             } else {
@@ -6615,6 +6673,9 @@ pub struct FakeBatchBackend {
     pub fail_mixed_decode_overlap_on_call: Option<usize>,
     pub mixed_prefill_overlap_calls: usize,
     pub mixed_decode_overlap_calls: usize,
+    /// Witness (Wave Q16): recorded `next_chunk_hint` passed to
+    /// `prefill_overlapped_with_hint` on each overlapped prefill call.
+    pub recorded_prefill_hints: Vec<Option<(usize, Vec<i64>)>>,
 }
 
 /// One request's input to a round of the fake: slot, current token, drafts.
@@ -6684,6 +6745,7 @@ impl Default for FakeBatchBackend {
             fail_mixed_decode_overlap_on_call: None,
             mixed_prefill_overlap_calls: 0,
             mixed_decode_overlap_calls: 0,
+            recorded_prefill_hints: Vec::new(),
         }
     }
 }
@@ -7406,6 +7468,17 @@ impl BatchBackend for FakeBatchBackend {
             flattened,
         });
         Ok(())
+    }
+
+    fn prefill_overlapped_with_hint(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+        flattened: bool,
+        next_chunk_hint: Option<(Self::Slot, &[i64])>,
+    ) -> Result<(), ApiError> {
+        self.recorded_prefill_hints
+            .push(next_chunk_hint.map(|(slot, ids)| (slot, ids.to_vec())));
+        self.prefill_overlapped(inputs, flattened)
     }
 
     fn prefill_drain(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
@@ -15185,5 +15258,47 @@ mod tests {
         assert!(panicked.is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wave_q16_scheduler_passes_next_chunk_hint_only_on_single_mid_prompt_chunks() {
+        let backend = FakeBatchBackend {
+            prefill_overlap: true,
+            ..FakeBatchBackend::default()
+        };
+        let mut sched =
+            BatchedScheduler::new(backend, 2, 4, 4096, Vec::new()).with_batched_prefill(false);
+        let prompt: Vec<i64> = (10..21).collect(); // 11 tokens -> chunks [10..14], [14..18], [18..21]
+        sched.submit(1, prompt.clone(), 1).unwrap();
+        let mut events = Vec::new();
+        while !sched.is_idle() {
+            sched.step(&mut events).unwrap();
+        }
+        assert_eq!(
+            sched.backend().recorded_prefill_hints,
+            vec![
+                Some((0, prompt[4..8].to_vec())),
+                Some((0, prompt[8..11].to_vec())),
+                None,
+            ],
+            "single-request overlapped prefill must hint exact next chunk on mid-prompt turns and None on final turn"
+        );
+
+        // Multi-request batched prefill (`plans.len() > 1`) must pass `None`.
+        let backend_batched = FakeBatchBackend {
+            prefill_overlap: true,
+            ..FakeBatchBackend::default()
+        };
+        let mut sched_batched = BatchedScheduler::new(backend_batched, 2, 4, 4096, Vec::new())
+            .with_batched_prefill(true);
+        sched_batched.submit(1, prompt.clone(), 1).unwrap();
+        sched_batched.submit(2, prompt.clone(), 1).unwrap();
+        let mut events_b = Vec::new();
+        sched_batched.step(&mut events_b).unwrap();
+        assert_eq!(
+            sched_batched.backend().recorded_prefill_hints[0],
+            None,
+            "multi-request batched prefill must pass None as next_chunk_hint"
+        );
     }
 }

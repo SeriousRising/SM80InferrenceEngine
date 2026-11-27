@@ -2837,6 +2837,22 @@ pub(crate) struct PreparedHostStaging {
     ple_dequant_seconds: f64,
 }
 
+/// Pure-CPU pre-gathered embedding + PLE rows for the next single-request
+/// prefill chunk, built on host heap buffers while GPU 0 executes the current
+/// chunk (Wave Q16, 0 B GPU VRAM, zero pinned-buffer mutation while H2D is in
+/// flight). Consumed on the next chunk only when `(request, expected_position,
+/// expected_ngram_context, token_ids)` match 100% identically.
+pub(crate) struct PreparedPleAndEmbed {
+    request: Request,
+    expected_position: i64,
+    expected_ngram_context: [i64; 2],
+    token_ids: Vec<i64>,
+    /// Pre-gathered 1x embedding rows `[tokens, HIDDEN_SIZE]`.
+    embed_bf16: Vec<u16>,
+    /// Pre-gathered + dequantized PLE rows `[tokens, PLE_EMBED]`, when PLE is present.
+    ple_bf16: Option<Vec<u16>>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SlotState {
     Free,
@@ -6091,6 +6107,35 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.step_generation_inner(batch, true, false, kind)
     }
 
+    /// [`Self::step_generation_keep_multi`] running a pure-CPU `post_launch`
+    /// hook while the GPU executes the step (`sync_after_post_launch = false`,
+    /// so `post_launch` must enqueue zero CUDA work and `gpu_seconds` remains
+    /// pure step device time).
+    pub(crate) fn step_generation_keep_multi_with_post_launch<F>(
+        &mut self,
+        batch: &[DecodeRequest],
+        prefill: bool,
+        mut post_launch: F,
+    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError>
+    where
+        F: FnMut(&Self) -> Result<(), ExecutorError>,
+    {
+        let kind = if prefill {
+            StepKind::GenerationPrefill
+        } else {
+            StepKind::GenerationDecode
+        };
+        self.step_generation_inner_with_post_launch(
+            batch,
+            true,
+            false,
+            kind,
+            None,
+            false,
+            Some(&mut post_launch),
+        )
+    }
+
     /// `request`'s multi rows from this executor's latest generation step.
     /// A request that was not in that step is rejected: its rows have been
     /// overwritten. A handle is only good until this executor steps again;
@@ -6201,6 +6246,20 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: &[DecodeRequest],
         kind: StepKind,
     ) -> Result<PreparedHostStaging, ExecutorError> {
+        self.prepare_generation_staging_with_lookahead(batch, kind, None)
+            .map(|(prepared, _)| prepared)
+    }
+
+    /// [`Self::prepare_generation_staging`], consuming a pure-CPU
+    /// [`PreparedPleAndEmbed`] lookahead when `(request, position,
+    /// ngram_context, token_ids)` match 100% identically. Returns
+    /// `(prepared, lookahead_hit)`.
+    pub(crate) fn prepare_generation_staging_with_lookahead(
+        &mut self,
+        batch: &[DecodeRequest],
+        kind: StepKind,
+        lookahead: Option<PreparedPleAndEmbed>,
+    ) -> Result<(PreparedHostStaging, bool), ExecutorError> {
         let resolved = if batch.len() == 1 && batch[0].token_count() > MAX_TOKENS {
             StepKind::GenerationPrefill
         } else {
@@ -6209,9 +6268,117 @@ impl<'ctx> Layer0Executor<'ctx> {
         let previous = self.step_kind.replace(resolved);
         let result = self
             .validate_batch(batch)
-            .and_then(|()| self.prepare_host_staging(batch));
+            .and_then(|()| self.prepare_host_staging_with(batch, lookahead));
         self.step_kind.set(previous);
         result
+    }
+
+    /// Pure-CPU lookahead gather of embedding + PLE rows for the next
+    /// single-request prefill chunk, touching zero CUDA state and zero pinned
+    /// staging buffers so it can run inside `post_launch` while GPU 0 executes
+    /// the current chunk (Wave Q16). Returns `Ok(None)` when the hint is not
+    /// eligible (e.g. no host embedding table or out-of-range token id), so a
+    /// speculative hint never fails the in-flight chunk.
+    pub(crate) fn prepare_ple_and_embed_lookahead(
+        &self,
+        request: Request,
+        token_ids: &[i64],
+        position_delta: usize,
+        ple_context_override: Option<[i64; 2]>,
+        kind: StepKind,
+    ) -> Result<Option<PreparedPleAndEmbed>, ExecutorError> {
+        let slot_index = self.validate_request(request)?;
+        if token_ids.is_empty() || token_ids.len() > self.max_flat_rows {
+            return Ok(None);
+        }
+        let Some(table) = self
+            .embedding
+            .as_ref()
+            .zip(self.embed_ref)
+            .map(|(host, r)| host.bytes_at(r))
+        else {
+            return Ok(None);
+        };
+        let vocab = (table.len() / (HIDDEN_SIZE * 2)) as i64;
+        if token_ids.iter().any(|&id| !(0..vocab).contains(&id)) {
+            return Ok(None);
+        }
+        let slot = &self.slots[slot_index];
+        let expected_position = slot.position + position_delta as i64;
+        let expected_ngram_context = if self.ple.is_some() {
+            ple_context_override.unwrap_or(slot.ngram_context)
+        } else {
+            slot.ngram_context
+        };
+        let fast_ple = self.fast_ple_stage;
+        let prefill_madvise = kind.is_prefill() || token_ids.len() > MAX_TOKENS;
+        let mut ple_ids = Vec::new();
+        if let Some(ple) = &self.ple {
+            ple_ids.reserve(token_ids.len() * ple.host.hash.heads());
+            ple.host
+                .hash
+                .ids_into(token_ids, &expected_ngram_context, &mut ple_ids);
+            if !fast_ple {
+                ple.host.prefetch(&ple_ids);
+            }
+        }
+        if !fast_ple {
+            for &id in token_ids {
+                prefetch_embedding_row(table, id);
+            }
+        }
+        let mut embed_bf16 = vec![0u16; token_ids.len() * HIDDEN_SIZE];
+        let mut ple_bf16 = self
+            .ple
+            .as_ref()
+            .map(|_| vec![0u16; token_ids.len() * PLE_EMBED]);
+        if fast_ple && let Some(pool) = self.ple_pool.as_ref() {
+            let ple_arg = self
+                .ple
+                .as_ref()
+                .zip(ple_bf16.as_deref_mut())
+                .map(|(ple, ple_out)| (ple.host.as_ref(), ple_ids.as_slice(), ple_out));
+            pool.stage_embed_and_ple_parallel(
+                token_ids,
+                table,
+                HIDDEN_SIZE,
+                1,
+                &mut embed_bf16,
+                ple_arg,
+                prefill_madvise,
+            )
+            .map_err(ExecutorError::Ple)?;
+        } else {
+            for (&id, dst) in token_ids
+                .iter()
+                .zip(embed_bf16.chunks_exact_mut(HIDDEN_SIZE))
+            {
+                crate::ple::embed_token_row(table, id, HIDDEN_SIZE, dst);
+            }
+            if let (Some(ple), Some(ple_out)) = (&self.ple, ple_bf16.as_deref_mut()) {
+                if let Some(pool) = self.ple_pool.as_ref() {
+                    pool.gather_dequant_parallel_with(
+                        ple.host.as_ref(),
+                        &ple_ids,
+                        ple_out,
+                        prefill_madvise,
+                    )
+                    .map_err(ExecutorError::Ple)?;
+                } else {
+                    ple.host
+                        .gather_dequant_into(&ple_ids, ple_out)
+                        .map_err(ExecutorError::Ple)?;
+                }
+            }
+        }
+        Ok(Some(PreparedPleAndEmbed {
+            request,
+            expected_position,
+            expected_ngram_context,
+            token_ids: token_ids.to_vec(),
+            embed_bf16,
+            ple_bf16,
+        }))
     }
 
     pub(crate) fn step_generation_prepared_keep_payload(
@@ -6256,6 +6423,29 @@ impl<'ctx> Layer0Executor<'ctx> {
         )
     }
 
+    /// Generation prefill step running a pure-CPU `post_launch` hook while the
+    /// GPU executes (`sync_after_post_launch = false`).
+    pub(crate) fn step_generation_prefill_with_post_launch<F>(
+        &mut self,
+        batch: &[DecodeRequest],
+        download_payload: bool,
+        prepared: Option<PreparedHostStaging>,
+        mut post_launch: F,
+    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError>
+    where
+        F: FnMut(&Self) -> Result<(), ExecutorError>,
+    {
+        self.step_generation_inner_with_post_launch(
+            batch,
+            download_payload,
+            true,
+            StepKind::GenerationPrefill,
+            prepared,
+            false,
+            Some(&mut post_launch),
+        )
+    }
+
     pub(crate) fn step_generation_prompt_prepared(
         &mut self,
         batch: &[DecodeRequest],
@@ -6272,16 +6462,68 @@ impl<'ctx> Layer0Executor<'ctx> {
         )
     }
 
+    /// [`Self::step_generation_prompt`] running a pure-CPU `post_launch` hook
+    /// while the GPU executes (`sync_after_post_launch = false`).
+    pub(crate) fn step_generation_prompt_with_post_launch<F>(
+        &mut self,
+        batch: &[DecodeRequest],
+        download_payload: bool,
+        download_multi: bool,
+        prepared: Option<PreparedHostStaging>,
+        mut post_launch: F,
+    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError>
+    where
+        F: FnMut(&Self) -> Result<(), ExecutorError>,
+    {
+        self.step_generation_inner_with_post_launch(
+            batch,
+            download_payload,
+            download_multi,
+            StepKind::GenerationPrompt,
+            prepared,
+            false,
+            Some(&mut post_launch),
+        )
+    }
+
     pub(crate) fn step_generation_with_peer_staging<F>(
         &mut self,
         batch: &[DecodeRequest],
         kind: StepKind,
         prepared: Option<PreparedHostStaging>,
         rows: &[(Request, usize)],
-        mut wait_prev_copy: F,
+        wait_prev_copy: F,
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError>
     where
         F: FnMut(&Self) -> Result<(), ExecutorError>,
+    {
+        self.step_generation_with_peer_staging_and_post_launch(
+            batch,
+            kind,
+            prepared,
+            rows,
+            wait_prev_copy,
+            |_| Ok(()),
+        )
+    }
+
+    /// [`Self::step_generation_with_peer_staging`], additionally running a
+    /// pure-CPU `after_copy` hook AFTER `wait_prev_copy` +
+    /// `copy_streams_a_to_peer_staging` have been enqueued on `self.stream`
+    /// and BEFORE `synchronize()`, so GPU 0's peer-staging copy stays queued
+    /// right behind layer 25 while CPU pre-stages the next chunk (Wave Q14 + Q16).
+    pub(crate) fn step_generation_with_peer_staging_and_post_launch<F, G>(
+        &mut self,
+        batch: &[DecodeRequest],
+        kind: StepKind,
+        prepared: Option<PreparedHostStaging>,
+        rows: &[(Request, usize)],
+        mut wait_prev_copy: F,
+        mut after_copy: G,
+    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError>
+    where
+        F: FnMut(&Self) -> Result<(), ExecutorError>,
+        G: FnMut(&Self) -> Result<(), ExecutorError>,
     {
         if !self.has_peer_staging() {
             self.skip_prefill_lm_head.set(false);
@@ -6291,7 +6533,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let mut hook = |exec: &Self| {
             wait_prev_copy(exec)?;
-            exec.copy_streams_a_to_peer_staging(rows)
+            exec.copy_streams_a_to_peer_staging(rows)?;
+            after_copy(exec)
         };
         self.step_generation_inner_with_post_launch(
             batch,
@@ -6299,6 +6542,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             true,
             kind,
             prepared,
+            true,
             Some(&mut hook),
         )
     }
@@ -6327,10 +6571,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             download_multi,
             kind,
             prepared,
+            false,
             None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_generation_inner_with_post_launch(
         &mut self,
         batch: &[DecodeRequest],
@@ -6338,6 +6584,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         download_multi: bool,
         kind: StepKind,
         prepared: Option<PreparedHostStaging>,
+        sync_after_post_launch: bool,
         mut extra_post_launch: Option<&mut dyn FnMut(&Self) -> Result<(), ExecutorError>>,
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
         if !self.pipeline_payload && !self.head_active() {
@@ -6366,7 +6613,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let argmax_len = if all_argmax_rows { total_rows } else { 1 };
         let mut argmax_first = 0usize;
         let timed = if fast_d2h || has_extra_post_launch {
-            self.run_timed_with_post_launch(batch, None, prepared, true, |exec| {
+            self.run_timed_with_post_launch(batch, None, prepared, sync_after_post_launch, |exec| {
                 if fast_d2h {
                     argmax_first = if all_argmax_rows {
                         exec.scratch.output_compact[batch[0].request.slot_index()][0]
@@ -7643,6 +7890,15 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<PreparedHostStaging, ExecutorError> {
+        self.prepare_host_staging_with(batch, None)
+            .map(|(prepared, _)| prepared)
+    }
+
+    fn prepare_host_staging_with(
+        &mut self,
+        batch: &[DecodeRequest],
+        lookahead: Option<PreparedPleAndEmbed>,
+    ) -> Result<(PreparedHostStaging, bool), ExecutorError> {
         // Only the compact prefix is ever read on device (grids are sized by
         // token/request counts), so zero and upload just that prefix; the
         // uploaded bytes for every read region are unchanged.
@@ -7657,6 +7913,26 @@ impl<'ctx> Layer0Executor<'ctx> {
             let slot = &mut self.slots[decode.request.slot_index()];
             slot.step_tokens[..decode.token_ids.len()].copy_from_slice(&decode.token_ids);
         }
+        let matched_lookahead = lookahead.filter(|cached| {
+            batch.len() == 1
+                && batch[0].mtp_glue.is_none()
+                && !batch[0].device_inputs
+                && batch[0].tokens_bf16.is_empty()
+                && batch[0].request == cached.request
+                && {
+                    let slot = &self.slots[batch[0].request.slot_index()];
+                    slot.position == cached.expected_position
+                        && slot.ngram_context == cached.expected_ngram_context
+                }
+                && batch[0].token_ids == cached.token_ids
+                && cached.embed_bf16.len() == batch[0].token_ids.len() * HIDDEN_SIZE
+                && cached.ple_bf16.as_ref().map(Vec::len)
+                    == self
+                        .ple
+                        .as_ref()
+                        .map(|_| batch[0].token_ids.len() * PLE_EMBED)
+        });
+        let lookahead_hit = matched_lookahead.is_some();
         // PLE n-gram ids first (they need only token ids and the committed
         // context), then non-blocking prefetches of the PLE rows and the
         // embedding rows this step will gather: the kernel pages them in
@@ -7668,7 +7944,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         // prefill chunks issue per-chunk parallel `madvise(MADV_WILLNEED)`
         // inside `PleGatherPool` right before gathering each chunk.
         let mut ple_ids_seconds = 0.0f64;
-        if let Some(ple) = &mut self.ple {
+        if !lookahead_hit && let Some(ple) = &mut self.ple {
             let ids_started = Instant::now();
             ple.ids_scratch.clear();
             ple.ids_scratch.reserve(total * ple.host.hash.heads());
@@ -7692,7 +7968,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             .as_ref()
             .zip(self.embed_ref)
             .map(|(host, r)| host.bytes_at(r));
-        if !fast_ple && let Some(table) = embed_table {
+        if !lookahead_hit
+            && !fast_ple
+            && let Some(table) = embed_table
+        {
             let prefetch_started = Instant::now();
             for decode in batch {
                 if decode.mtp_glue.is_some()
@@ -7707,7 +7986,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             stage.ple_prefetch_seconds += prefetch_started.elapsed().as_secs_f64();
         }
-        let fused_token_stage = fast_ple
+        let fused_token_stage = !lookahead_hit
+            && fast_ple
             && self.ple_pool.is_some()
             && embed_table.is_some()
             && batch
@@ -7732,7 +8012,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             PendingStageMode::Mixed
         };
         let mut hidden_first_rows = [0u64; 2];
-        if !fast && !fused_token_stage && device_hidden.is_none() {
+        if !fast && !lookahead_hit && !fused_token_stage && device_hidden.is_none() {
             self.staging.inputs.as_mut_slice()?[..lengths.inputs].fill(0);
         }
         match pending_mode {
@@ -7792,7 +8072,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                         (rows.first_row as u64) << (8 * (request_index % 8));
                 }
                 let start_compact = compact;
-                if fused_token_stage {
+                if lookahead_hit {
+                    // Embed + PLE rows are copied from the pre-gathered lookahead buffers below.
+                } else if fused_token_stage {
                     fused_token_ids.extend_from_slice(&decode.token_ids);
                 } else if let Some(glue) = &decode.mtp_glue {
                     // Host-normed hidden rides the inputs staging (uploaded
@@ -7921,7 +8203,50 @@ impl<'ctx> Layer0Executor<'ctx> {
         stage.qsa_seconds = qsa_started.elapsed().as_secs_f64();
         let mut ple_gather_seconds = 0.0f64;
         let mut ple_dequant_seconds = 0.0f64;
-        if fused_token_stage {
+        if let Some(cached) = matched_lookahead {
+            let inputs_out = &mut self.staging.inputs.as_mut_slice()?[..compact * HC_WIDTH];
+            let copy_started = Instant::now();
+            if let Some(pool) = self.ple_pool.as_ref() {
+                let ple_copy = self
+                    .ple
+                    .as_mut()
+                    .zip(cached.ple_bf16.as_deref())
+                    .map(|(ple, ple_in)| {
+                        let ple_out = &mut ple.staged.as_mut_slice()?[..compact * PLE_EMBED];
+                        Ok::<_, ExecutorError>((ple_in, ple_out, PLE_EMBED))
+                    })
+                    .transpose()?;
+                pool.copy_prestaged_embed_and_ple_parallel(
+                    &cached.embed_bf16,
+                    HIDDEN_SIZE,
+                    HC_STREAMS,
+                    inputs_out,
+                    ple_copy,
+                )
+                .map_err(ExecutorError::Ple)?;
+                if self.ple.is_some() {
+                    ple_gather_seconds = copy_started.elapsed().as_secs_f64();
+                } else {
+                    stage.embed_seconds = copy_started.elapsed().as_secs_f64();
+                }
+            } else {
+                for (row, target) in cached
+                    .embed_bf16
+                    .chunks_exact(HIDDEN_SIZE)
+                    .zip(inputs_out.chunks_exact_mut(HC_WIDTH))
+                {
+                    for stream in target.chunks_exact_mut(HIDDEN_SIZE) {
+                        stream.copy_from_slice(row);
+                    }
+                }
+                stage.embed_seconds = copy_started.elapsed().as_secs_f64();
+                if let (Some(ple), Some(ple_in)) = (&mut self.ple, cached.ple_bf16.as_deref()) {
+                    let ple_started = Instant::now();
+                    ple.staged.as_mut_slice()?[..compact * PLE_EMBED].copy_from_slice(ple_in);
+                    ple_gather_seconds = ple_started.elapsed().as_secs_f64();
+                }
+            }
+        } else if fused_token_stage {
             let pool = self
                 .ple_pool
                 .as_ref()
@@ -7997,22 +8322,25 @@ impl<'ctx> Layer0Executor<'ctx> {
         let prepare_other_seconds =
             (stage_started.elapsed().as_secs_f64() - stage.named_seconds() - ple_prepare_seconds)
                 .max(0.0);
-        Ok(PreparedHostStaging {
-            prepare_other_seconds,
-            stage,
-            lengths,
-            total,
-            compact,
-            hidden_first_rows,
-            device_hidden,
-            mtp,
-            pending_mode,
-            qsa_page_table_dirty,
-            qsa_contiguous_full80,
-            ple_ids_seconds,
-            ple_gather_seconds,
-            ple_dequant_seconds,
-        })
+        Ok((
+            PreparedHostStaging {
+                prepare_other_seconds,
+                stage,
+                lengths,
+                total,
+                compact,
+                hidden_first_rows,
+                device_hidden,
+                mtp,
+                pending_mode,
+                qsa_page_table_dirty,
+                qsa_contiguous_full80,
+                ple_ids_seconds,
+                ple_gather_seconds,
+                ple_dequant_seconds,
+            },
+            lookahead_hit,
+        ))
     }
 
     fn upload_prepared_staging(

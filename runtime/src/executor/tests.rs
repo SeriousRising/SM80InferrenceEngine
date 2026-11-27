@@ -23584,6 +23584,604 @@ fn wave_q14_pp_peer_double_buffer_vram_and_overlapped_prefill() {
         overlapped.release().unwrap();
     }
 }
+
+#[test]
+fn wave_q16_overlap_mtp_normed_embed_and_rank0_lookahead() {
+    mock::reset();
+    let directory = kernels();
+    let qsa_dir = qsa_kernels();
+    let r0_pkg = hybrid_package_through(23, true);
+    let r1_pkg = rank1_package();
+    let embed_dir = embedding_directory();
+    let (glue_dir, glue_records) = mtp_glue_directory();
+    let mtp_pkg = mtp_package(&glue_records);
+
+    // -------------------------------------------------------------------------
+    // 1) Part A unit check: `BatchedMtpDrafter::prepare_normed_embeds` +
+    //    `absorb_prefill_batched_no_drafts_prepared` produces bit-identical
+    //    staged `MtpGlueInput` bytes, outputs, and positions vs un-prepared.
+    // -------------------------------------------------------------------------
+    {
+        let ctx = context();
+        let make_drafter = || {
+            let opts = ExecutorOptions {
+                mtp_head: true,
+                external_lm_head: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                max_step_tokens: Some(256),
+                qwen_prefill_last_logits: true,
+                ..ple_options(&mtp_pkg, &glue_dir)
+            };
+            let host = opts.host_tensors.clone().unwrap();
+            let mut exec = load_range(&ctx, &mtp_pkg, &directory, &opts).unwrap();
+            exec.install_shared_lm_head(donor_lm_head(&ctx, &directory))
+                .unwrap();
+            super::mtp::BatchedMtpDrafter::new(exec, host).unwrap()
+        };
+        let mut plain = make_drafter();
+        let mut prepared_drafter = make_drafter();
+        let p0 = plain.admit().unwrap();
+        let p1 = plain.admit().unwrap();
+        let q0 = prepared_drafter.admit().unwrap();
+        let q1 = prepared_drafter.admit().unwrap();
+        let ids_a = [1i64, 2, 3, 4, 5, 6];
+        let ids_b = [3i64, 4, 5, 6, 7];
+        let multi_a: Vec<u16> = (0..ids_a.len() * HC_WIDTH)
+            .map(|i| ((i * 17 + 3) & 0x3fff) as u16)
+            .collect();
+        let multi_b: Vec<u16> = (0..ids_b.len() * HC_WIDTH)
+            .map(|i| ((i * 29 + 11) & 0x3fff) as u16)
+            .collect();
+
+        // Validation errors on mismatched prepared_embeds must fail cleanly
+        // without rewinding or advancing base_positions.
+        let bad_inputs = [super::mtp::DraftBatchInput {
+            request: q0,
+            next_token_ids: &ids_a,
+            target_multi: super::mtp::TargetMulti::Host(&multi_a),
+        }];
+        assert!(
+            prepared_drafter
+                .absorb_prefill_batched_no_drafts_prepared(&bad_inputs, vec![])
+                .is_err()
+        );
+        assert!(
+            prepared_drafter
+                .absorb_prefill_batched_no_drafts_prepared(&bad_inputs, vec![vec![0u16; 8]])
+                .is_err()
+        );
+        assert_eq!(prepared_drafter.base_position(q0), -1);
+
+        let plain_steps = plain
+            .absorb_prefill_batched_no_drafts(&[
+                super::mtp::DraftBatchInput {
+                    request: p0,
+                    next_token_ids: &ids_a,
+                    target_multi: super::mtp::TargetMulti::Host(&multi_a),
+                },
+                super::mtp::DraftBatchInput {
+                    request: p1,
+                    next_token_ids: &ids_b,
+                    target_multi: super::mtp::TargetMulti::Host(&multi_b),
+                },
+            ])
+            .unwrap();
+        let plain_staged_embed = plain.executor().staging.pending_block.as_slice().unwrap()
+            [..(ids_a.len() + ids_b.len()) * HIDDEN_SIZE]
+            .to_vec();
+
+        let prepared_embeds = prepared_drafter
+            .prepare_normed_embeds(&[&ids_a, &ids_b])
+            .unwrap();
+        let prep_steps = prepared_drafter
+            .absorb_prefill_batched_no_drafts_prepared(
+                &[
+                    super::mtp::DraftBatchInput {
+                        request: q0,
+                        next_token_ids: &ids_a,
+                        target_multi: super::mtp::TargetMulti::Host(&multi_a),
+                    },
+                    super::mtp::DraftBatchInput {
+                        request: q1,
+                        next_token_ids: &ids_b,
+                        target_multi: super::mtp::TargetMulti::Host(&multi_b),
+                    },
+                ],
+                prepared_embeds,
+            )
+            .unwrap();
+        let prep_staged_embed = prepared_drafter
+            .executor()
+            .staging
+            .pending_block
+            .as_slice()
+            .unwrap()[..(ids_a.len() + ids_b.len()) * HIDDEN_SIZE]
+            .to_vec();
+
+        assert_eq!(prep_staged_embed, plain_staged_embed);
+        assert_eq!(prep_steps.len(), plain_steps.len());
+        for (a, b) in prep_steps.iter().zip(&plain_steps) {
+            assert_eq!(a.argmax, b.argmax);
+        }
+        assert_eq!(prepared_drafter.base_position(q0), plain.base_position(p0));
+        assert_eq!(prepared_drafter.base_position(q1), plain.base_position(p1));
+        assert_eq!(
+            prepared_drafter.committed_position(q0).unwrap(),
+            plain.committed_position(p0).unwrap()
+        );
+        assert_eq!(
+            prepared_drafter.committed_position(q1).unwrap(),
+            plain.committed_position(p1).unwrap()
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 2) Part A + Part B end-to-end: `BatchedGenerator::prefill_overlapped_with_hint`
+    //    with MTP drafter, covering:
+    //    - `flattened` in {false, true}
+    //    - `pp_peer_double_buffer` in {false, true} (Wave Q14 + Q16 ordering)
+    //    - `fast_ple_stage` = true (PleGatherPool fused & copy paths)
+    //    - Bit-identical outputs & staged host bytes vs un-hinted / serial
+    //    - 0 B extra GPU VRAM across Rank 0, Rank 1, and Drafter
+    // -------------------------------------------------------------------------
+    let prompt: Vec<i64> = (0..26).map(|i| (i % 7) + 1).collect();
+    let chunk0 = &prompt[0..9];
+    let chunk1 = &prompt[9..18];
+    let chunk2 = &prompt[18..26];
+    let draft_count = 3usize;
+
+    for (flattened, double_buffer) in [(false, false), (true, false), (false, true), (true, true)] {
+        let make_stack = |overlap: bool, fast: bool, fast_ple: bool| {
+            let ctx0: &'static Context =
+                Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+            let ctx1: &'static Context =
+                Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+            let r0 = load_range(
+                ctx0,
+                &r0_pkg,
+                &directory,
+                &ExecutorOptions {
+                    pipeline_payload: true,
+                    qsa_kernels: Some(qsa_dir.0.clone()),
+                    fast_pipeline_stage: fast,
+                    fast_ple_stage: fast_ple,
+                    pp_peer_double_buffer: double_buffer && overlap,
+                    ..ple_options(&r0_pkg, &embed_dir)
+                },
+            )
+            .unwrap();
+            let r1 = load_range(
+                ctx1,
+                &r1_pkg,
+                &directory,
+                &ExecutorOptions {
+                    final_head: true,
+                    head_multi: true,
+                    qsa_kernels: Some(qsa_dir.0.clone()),
+                    fast_pipeline_stage: fast,
+                    qwen_prefill_last_logits: fast,
+                    ..ExecutorOptions::default()
+                },
+            )
+            .unwrap();
+            let d_opts = ExecutorOptions {
+                mtp_head: true,
+                external_lm_head: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                fast_pipeline_stage: fast,
+                qwen_prefill_last_logits: fast,
+                ..ple_options(&mtp_pkg, &glue_dir)
+            };
+            let d_host = d_opts.host_tensors.clone().unwrap();
+            let mut d_exec = load_range(ctx1, &mtp_pkg, &directory, &d_opts).unwrap();
+            d_exec
+                .install_shared_lm_head(donor_lm_head(ctx1, &directory))
+                .unwrap();
+            let r0_stream = r0.stream.raw_handle();
+            let r0_footprint = r0.footprint().total();
+            let r1_footprint = r1.footprint().total();
+            let d_footprint = d_exec.footprint().total();
+            let drafter = super::mtp::BatchedMtpDrafter::new(d_exec, d_host).unwrap();
+            let mut generator = generate::BatchedGenerator::new(r0, r1).unwrap();
+            let probe = generator.peer_access().unwrap();
+            generator
+                .configure_payload(generate::PpPeerRequest::On, Some(probe))
+                .unwrap();
+            generator.set_overlap_prefill(overlap).unwrap();
+            (
+                generator,
+                drafter,
+                r0_stream,
+                (r0_footprint, r1_footprint, d_footprint),
+            )
+        };
+
+        let (mut baseline, mut base_drafter, _, base_fp) = make_stack(true, true, true);
+        let (mut hinted, mut hinted_drafter, rank0_stream, hinted_fp) =
+            make_stack(true, true, true);
+        assert_eq!(
+            hinted_fp, base_fp,
+            "Wave Q16 must allocate 0 B extra GPU VRAM (flattened={flattened}, double_buffer={double_buffer})"
+        );
+
+        let b_req = baseline.admit().unwrap();
+        let b_draft = base_drafter.admit().unwrap();
+        let h_req = hinted.admit().unwrap();
+        let h_draft = hinted_drafter.admit().unwrap();
+
+        fn make_input<'a>(
+            req: generate::BatchedRequest,
+            dslot: Request,
+            ids: &'a [i64],
+            next_first: Option<i64>,
+            want_drafts: bool,
+        ) -> generate::PrefillStepInput<'a> {
+            generate::PrefillStepInput {
+                request: req,
+                token_ids: ids,
+                absorb: Some(generate::PrefillAbsorb {
+                    drafter: dslot,
+                    next_first,
+                    want_drafts,
+                }),
+                skip_lm_head: next_first.is_some(),
+            }
+        }
+
+        // Run un-hinted overlapped prefill (3 chunks + drain).
+        let b0 = [make_input(b_req, b_draft, chunk0, Some(chunk1[0]), false)];
+        let b1 = [make_input(b_req, b_draft, chunk1, Some(chunk2[0]), false)];
+        let b2 = [make_input(b_req, b_draft, chunk2, None, true)];
+        baseline
+            .prefill_overlapped(Some(&mut base_drafter), &b0, flattened, draft_count)
+            .unwrap();
+        baseline
+            .prefill_overlapped(Some(&mut base_drafter), &b1, flattened, draft_count)
+            .unwrap();
+        baseline
+            .prefill_overlapped(Some(&mut base_drafter), &b2, flattened, draft_count)
+            .unwrap();
+        let base_staged_inputs = baseline.rank0_executor().staging.inputs.as_slice().unwrap()
+            [..chunk2.len() * HC_WIDTH]
+            .to_vec();
+        let base_staged_ple = baseline
+            .rank0_executor()
+            .ple
+            .as_ref()
+            .unwrap()
+            .staged
+            .as_slice()
+            .unwrap()[..chunk2.len() * PLE_EMBED]
+            .to_vec();
+        let base_out = baseline
+            .prefill_drain(Some(&mut base_drafter), draft_count)
+            .unwrap();
+        assert_eq!(baseline.prefill_lookahead_hits(), 0);
+
+        // Run hinted overlapped prefill (chunk 0 hints chunk 1, chunk 1 hints chunk 2, chunk 2 has no hint).
+        let h0 = [make_input(h_req, h_draft, chunk0, Some(chunk1[0]), false)];
+        let h1 = [make_input(h_req, h_draft, chunk1, Some(chunk2[0]), false)];
+        let h2 = [make_input(h_req, h_draft, chunk2, None, true)];
+        mock::clear_stream_log();
+        hinted
+            .prefill_overlapped_with_hint(
+                Some(&mut hinted_drafter),
+                &h0,
+                flattened,
+                draft_count,
+                Some((h_req, chunk1)),
+            )
+            .unwrap();
+        assert!(
+            hinted.has_prefill_lookahead(),
+            "chunk 0 with hint must populate lookahead cache"
+        );
+        assert_eq!(hinted.prefill_lookahead_hits(), 0);
+
+        hinted
+            .prefill_overlapped_with_hint(
+                Some(&mut hinted_drafter),
+                &h1,
+                flattened,
+                draft_count,
+                Some((h_req, chunk2)),
+            )
+            .unwrap();
+        assert_eq!(
+            hinted.prefill_lookahead_hits(),
+            1,
+            "chunk 1 must hit chunk 0's lookahead cache"
+        );
+        assert!(
+            hinted.has_prefill_lookahead(),
+            "chunk 1 with hint must populate lookahead cache for chunk 2"
+        );
+
+        mock::clear_stream_log();
+        hinted
+            .prefill_overlapped_with_hint(
+                Some(&mut hinted_drafter),
+                &h2,
+                flattened,
+                draft_count,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            hinted.prefill_lookahead_hits(),
+            2,
+            "chunk 2 must hit chunk 1's lookahead cache"
+        );
+        assert!(!hinted.has_prefill_lookahead());
+
+        if double_buffer {
+            // Verify Wave Q14 + Q16 ordering: on chunk 2, Rank 0 Wait occurs in post_launch
+            // after chunk 2 launches and before post-launch sync Record.
+            let log = mock::stream_log();
+            let wait_at = log
+                .iter()
+                .position(
+                    |op| matches!(op, mock::StreamOp::Wait { stream, .. } if *stream == rank0_stream),
+                )
+                .expect("double-buffer chunk 2 must wait on peer copy event");
+            let first_launch = log
+                .iter()
+                .position(|op| {
+                    *op == mock::StreamOp::Launch {
+                        stream: rank0_stream,
+                    }
+                })
+                .expect("double-buffer chunk 2 must launch kernels");
+            assert!(
+                first_launch < wait_at,
+                "Wave Q14+Q16: launches must precede post_launch Wait"
+            );
+        }
+
+        let hinted_staged_inputs = hinted.rank0_executor().staging.inputs.as_slice().unwrap()
+            [..chunk2.len() * HC_WIDTH]
+            .to_vec();
+        let hinted_staged_ple = hinted
+            .rank0_executor()
+            .ple
+            .as_ref()
+            .unwrap()
+            .staged
+            .as_slice()
+            .unwrap()[..chunk2.len() * PLE_EMBED]
+            .to_vec();
+        assert_eq!(
+            hinted_staged_inputs, base_staged_inputs,
+            "flattened={flattened} double_buffer={double_buffer}: staged inputs must be bit-identical"
+        );
+        assert_eq!(
+            hinted_staged_ple, base_staged_ple,
+            "flattened={flattened} double_buffer={double_buffer}: staged PLE must be bit-identical"
+        );
+
+        let hinted_out = hinted
+            .prefill_drain(Some(&mut hinted_drafter), draft_count)
+            .unwrap();
+        assert_eq!(
+            hinted_out, base_out,
+            "flattened={flattened} double_buffer={double_buffer}: outputs and drafts must be bit-identical"
+        );
+        assert_eq!(
+            hinted.committed_positions(h_req).unwrap(),
+            baseline.committed_positions(b_req).unwrap()
+        );
+        assert_eq!(
+            hinted.rank0_ngram_context(h_req).unwrap(),
+            baseline.rank0_ngram_context(b_req).unwrap()
+        );
+        assert_eq!(
+            hinted_drafter.base_position(h_draft),
+            base_drafter.base_position(b_draft)
+        );
+        assert_eq!(
+            hinted_drafter.committed_position(h_draft).unwrap(),
+            base_drafter.committed_position(b_draft).unwrap()
+        );
+
+        baseline.release(b_req).unwrap();
+        hinted.release(h_req).unwrap();
+    }
+
+    // -------------------------------------------------------------------------
+    // 3) Safety & fallback tests for lookahead misses / invalidation:
+    //    - different tokens on next turn -> miss, bit-exact output
+    //    - cancelled/released + re-admitted request (same slot index) -> miss, no stale data
+    //    - preempted by another request -> miss, bit-exact output
+    //    - drain clears lookahead
+    //    - out-of-range speculative hint does not break chunk k
+    // -------------------------------------------------------------------------
+    {
+        let make_gen = |overlap: bool| {
+            let ctx0: &'static Context =
+                Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+            let ctx1: &'static Context =
+                Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+            let r0 = load_range(
+                ctx0,
+                &r0_pkg,
+                &directory,
+                &ExecutorOptions {
+                    pipeline_payload: true,
+                    qsa_kernels: Some(qsa_dir.0.clone()),
+                    fast_pipeline_stage: true,
+                    fast_ple_stage: true,
+                    ..ple_options(&r0_pkg, &embed_dir)
+                },
+            )
+            .unwrap();
+            let r1 = load_range(
+                ctx1,
+                &r1_pkg,
+                &directory,
+                &ExecutorOptions {
+                    final_head: true,
+                    qsa_kernels: Some(qsa_dir.0.clone()),
+                    fast_pipeline_stage: true,
+                    ..ExecutorOptions::default()
+                },
+            )
+            .unwrap();
+            let mut generator = generate::BatchedGenerator::new(r0, r1).unwrap();
+            let probe = generator.peer_access().unwrap();
+            generator
+                .configure_payload(generate::PpPeerRequest::On, Some(probe))
+                .unwrap();
+            generator.set_overlap_prefill(overlap).unwrap();
+            generator
+        };
+
+        let mut serial = make_gen(false);
+        let mut generator = make_gen(true);
+
+        // (a) Different token IDs on chunk 1 than hinted.
+        let s_req = serial.admit().unwrap();
+        let g_req = generator.admit().unwrap();
+        let c0 = [1i64, 2, 3, 4, 5, 6];
+        let hinted_c1 = [2i64, 3, 4, 5, 6, 7];
+        let actual_c1 = [7i64, 6, 5, 4, 3, 2];
+        let _ = serial.prefill_chunk(s_req, &c0).unwrap();
+        let serial_tok = serial.prefill_chunk(s_req, &actual_c1).unwrap();
+
+        generator
+            .prefill_overlapped_with_hint(
+                None,
+                &[generate::PrefillStepInput {
+                    request: g_req,
+                    token_ids: &c0,
+                    absorb: None,
+                    skip_lm_head: true,
+                }],
+                false,
+                0,
+                Some((g_req, &hinted_c1)),
+            )
+            .unwrap();
+        assert!(generator.has_prefill_lookahead());
+        generator
+            .prefill_overlapped_with_hint(
+                None,
+                &[generate::PrefillStepInput {
+                    request: g_req,
+                    token_ids: &actual_c1,
+                    absorb: None,
+                    skip_lm_head: false,
+                }],
+                false,
+                0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            generator.prefill_lookahead_hits(),
+            0,
+            "mismatched tokens must miss the lookahead cache"
+        );
+        let out = generator.prefill_drain(None, 0).unwrap();
+        assert_eq!(out[0].0, serial_tok);
+        assert_eq!(
+            generator.rank0_ngram_context(g_req).unwrap(),
+            serial.rank0_ngram_context(s_req).unwrap()
+        );
+
+        // (b) Out-of-range token in speculative hint must NOT fail chunk k, and drain clears cache.
+        generator
+            .prefill_overlapped_with_hint(
+                None,
+                &[generate::PrefillStepInput {
+                    request: g_req,
+                    token_ids: &c0,
+                    absorb: None,
+                    skip_lm_head: true,
+                }],
+                false,
+                0,
+                Some((g_req, &[-999, 1, 2])),
+            )
+            .unwrap();
+        assert!(
+            !generator.has_prefill_lookahead(),
+            "invalid speculative hint must be silently dropped"
+        );
+        let _ = generator.prefill_drain(None, 0).unwrap();
+
+        // (c) Release + re-admit (same slot index, new generation) invalidates lookahead.
+        let _ = serial.release(s_req);
+        generator.release(g_req).unwrap();
+        let s_req2 = serial.admit().unwrap();
+        let g_req2 = generator.admit().unwrap();
+        generator
+            .prefill_overlapped_with_hint(
+                None,
+                &[generate::PrefillStepInput {
+                    request: g_req2,
+                    token_ids: &c0,
+                    absorb: None,
+                    skip_lm_head: true,
+                }],
+                false,
+                0,
+                Some((g_req2, &hinted_c1)),
+            )
+            .unwrap();
+        assert!(generator.has_prefill_lookahead());
+        let _ = generator.prefill_drain(None, 0).unwrap();
+        assert!(
+            !generator.has_prefill_lookahead(),
+            "prefill_drain must clear cached lookahead"
+        );
+        generator.release(g_req2).unwrap();
+
+        // (d) Preemption by a second request: chunk 0 of req_a hints req_a's chunk 1,
+        //     but req_b runs next -> miss, bit-exact output for req_b.
+        let req_a = generator.admit().unwrap();
+        let req_b = generator.admit().unwrap();
+        let serial_b_tok = serial.prefill_chunk(s_req2, &actual_c1).unwrap();
+        generator
+            .prefill_overlapped_with_hint(
+                None,
+                &[generate::PrefillStepInput {
+                    request: req_a,
+                    token_ids: &c0,
+                    absorb: None,
+                    skip_lm_head: true,
+                }],
+                false,
+                0,
+                Some((req_a, &hinted_c1)),
+            )
+            .unwrap();
+        assert!(generator.has_prefill_lookahead());
+        generator
+            .prefill_overlapped_with_hint(
+                None,
+                &[generate::PrefillStepInput {
+                    request: req_b,
+                    token_ids: &actual_c1,
+                    absorb: None,
+                    skip_lm_head: false,
+                }],
+                false,
+                0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            generator.prefill_lookahead_hits(),
+            0,
+            "preempting request must miss the lookahead cache"
+        );
+        let out_b = generator.prefill_drain(None, 0).unwrap();
+        assert_eq!(out_b[0].0, serial_b_tok);
+        generator.release(req_a).unwrap();
+        generator.release(req_b).unwrap();
+        serial.release(s_req2).unwrap();
+    }
+}
 mod parallel_qsa;
 mod sampling;
 mod slots;

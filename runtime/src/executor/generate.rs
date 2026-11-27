@@ -1273,19 +1273,6 @@ fn build_prefill_rank0_batch(inputs: &[PrefillStepInput<'_>]) -> Vec<DecodeReque
         .collect()
 }
 
-/// Rank 0's half of an overlapped prefill step: the rank-0 step and
-/// commit of the serial path for these chunks, with the payload kept
-/// for rank 1. The caller resolves pending steps on error.
-fn prefill_rank0_stage_on(
-    rank0: &mut Layer0Executor<'_>,
-    peer: bool,
-    inputs: &[PrefillStepInput<'_>],
-    flattened: bool,
-) -> Result<PendingPrefill, ExecutorError> {
-    let batch0 = build_prefill_rank0_batch(inputs);
-    prefill_rank0_stage_with(rank0, peer, inputs, flattened, &batch0, None)
-}
-
 fn prefill_rank0_stage_with(
     rank0: &mut Layer0Executor<'_>,
     peer: bool,
@@ -1304,7 +1291,23 @@ fn prefill_rank0_stage_with_peer_wait(
     flattened: bool,
     batch0: &[DecodeRequest],
     prepared: Option<super::PreparedHostStaging>,
+    peer_wait: Option<&mut dyn FnMut(&Layer0Executor<'_>) -> Result<(), ExecutorError>>,
+) -> Result<PendingPrefill, ExecutorError> {
+    prefill_rank0_stage_with_hooks(
+        rank0, peer, inputs, flattened, batch0, prepared, peer_wait, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_rank0_stage_with_hooks(
+    rank0: &mut Layer0Executor<'_>,
+    peer: bool,
+    inputs: &[PrefillStepInput<'_>],
+    flattened: bool,
+    batch0: &[DecodeRequest],
+    prepared: Option<super::PreparedHostStaging>,
     mut peer_wait: Option<&mut dyn FnMut(&Layer0Executor<'_>) -> Result<(), ExecutorError>>,
+    mut post_launch: Option<&mut dyn FnMut(&Layer0Executor<'_>) -> Result<(), ExecutorError>>,
 ) -> Result<PendingPrefill, ExecutorError> {
     let double_buffer = peer && rank0.has_peer_staging();
     let (mut output0, _) = if double_buffer {
@@ -1317,12 +1320,33 @@ fn prefill_rank0_stage_with_peer_wait(
             .iter()
             .map(|input| (input.request.rank0, input.token_ids.len()))
             .collect();
-        rank0.step_generation_with_peer_staging(batch0, kind, prepared, &rows, |exec| {
-            if let Some(wait) = peer_wait.as_deref_mut() {
-                wait(exec)?;
-            }
-            Ok(())
-        })?
+        // Wave Q14 + Q16 ordering: enqueue `wait_prev_copy` + `copy_streams_a_to_peer_staging`
+        // FIRST (~0.05 ms on CPU, keeping GPU 0's D2D copy queued right behind layer 25),
+        // then run pure-CPU `post_launch` (next-chunk lookahead staging) while GPU 0 executes.
+        rank0.step_generation_with_peer_staging_and_post_launch(
+            batch0,
+            kind,
+            prepared,
+            &rows,
+            |exec| {
+                if let Some(wait) = peer_wait.as_deref_mut() {
+                    wait(exec)?;
+                }
+                Ok(())
+            },
+            |exec| {
+                if let Some(hook) = post_launch.as_deref_mut() {
+                    hook(exec)?;
+                }
+                Ok(())
+            },
+        )?
+    } else if let Some(hook) = post_launch {
+        if flattened {
+            rank0.step_generation_prefill_with_post_launch(batch0, !peer, prepared, hook)?
+        } else {
+            rank0.step_generation_prompt_with_post_launch(batch0, !peer, true, prepared, hook)?
+        }
     } else {
         match (flattened, peer, prepared) {
             (false, _, Some(prepared)) => {
@@ -1467,12 +1491,61 @@ fn prefill_rank1_finish(
             && drafter.shares_context_with(rank1)
             && all_first_rows_fit_u8(&pending.token_ids)
     });
+    // Wave Q16 Part A: when every absorb is a mid-prompt chunk (`next_first.is_some()` and
+    // `!want_drafts`) and hidden rows stay on device, all `next_ids = [chunk[1..], next_first]`
+    // are known before Rank 1 launches. Run pure-CPU `MtpGlue::normed_embed` inside Rank 1's
+    // `post_launch` hook while GPU 1 executes all Rank-1 layers, saving 8–16 ms per chunk.
+    let pre_next_ids: Option<Vec<Vec<i64>>> = if use_device_multi
+        && let Some(absorbs) = pending.absorbs.as_deref()
+        && !absorbs.is_empty()
+        && absorbs.len() == pending.token_ids.len()
+        && absorbs
+            .iter()
+            .all(|absorb| absorb.next_first.is_some() && !absorb.want_drafts)
+        && pending.token_ids.iter().all(|ids| !ids.is_empty())
+    {
+        Some(
+            absorbs
+                .iter()
+                .zip(&pending.token_ids)
+                .map(|(absorb, token_ids)| {
+                    let mut ids = token_ids[1..].to_vec();
+                    ids.push(absorb.next_first.expect("checked next_first"));
+                    ids
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let mut prepared_embeds: Option<Result<Vec<Vec<u16>>, ExecutorError>> = None;
     rank1.set_skip_prefill_lm_head(pending.skip_lm_head);
-    let stepped = match (pending.flattened, use_device_multi) {
-        (true, true) => rank1.step_generation_keep_multi(&batch1, true),
-        (true, false) => rank1.step_generation_prefill_timed(&batch1),
-        (false, true) => rank1.step_generation_prompt(&batch1, true, false),
-        (false, false) => rank1.step_generation_prompt(&batch1, true, true),
+    let stepped = if let (Some(drafter_ref), Some(next_ids)) =
+        (drafter.as_deref(), pre_next_ids.as_deref())
+    {
+        let id_slices: Vec<&[i64]> = next_ids.iter().map(Vec::as_slice).collect();
+        let mut prepare_hook = |_exec: &Layer0Executor<'_>| {
+            prepared_embeds = Some(drafter_ref.prepare_normed_embeds(&id_slices));
+            Ok(())
+        };
+        if pending.flattened {
+            rank1.step_generation_keep_multi_with_post_launch(&batch1, true, &mut prepare_hook)
+        } else {
+            rank1.step_generation_prompt_with_post_launch(
+                &batch1,
+                true,
+                false,
+                None,
+                &mut prepare_hook,
+            )
+        }
+    } else {
+        match (pending.flattened, use_device_multi) {
+            (true, true) => rank1.step_generation_keep_multi(&batch1, true),
+            (true, false) => rank1.step_generation_prefill_timed(&batch1),
+            (false, true) => rank1.step_generation_prompt(&batch1, true, false),
+            (false, false) => rank1.step_generation_prompt(&batch1, true, true),
+        }
     };
     let stepped = stepped.and_then(|(output1, _)| {
         copy.gpu_seconds()?;
@@ -1530,15 +1603,44 @@ fn prefill_rank1_finish(
                 .ok_or_else(no_verify_multi_rows)?;
             targets.push(TargetMulti::Device(multi));
         }
-        let next_tokens: Vec<i32> = chunks.iter().map(|chunk| chunk.next_token).collect();
-        absorb_prefill_targets(
-            drafter,
-            pending.flattened,
-            &absorbs,
-            &next_tokens,
-            &targets,
-            job.draft_count,
-        )?
+        if let (Some(next_ids), Some(embeds_result)) = (pre_next_ids.as_deref(), prepared_embeds) {
+            let prepared = embeds_result?;
+            if pending.flattened {
+                let inputs: Vec<DraftBatchInput<'_>> = absorbs
+                    .iter()
+                    .zip(&targets)
+                    .zip(next_ids)
+                    .map(|(((absorb, _), &target_multi), ids)| DraftBatchInput {
+                        request: absorb.drafter,
+                        next_token_ids: ids,
+                        target_multi,
+                    })
+                    .collect();
+                drafter.absorb_prefill_batched_no_drafts_prepared(&inputs, prepared)?;
+            } else {
+                let embed = prepared
+                    .into_iter()
+                    .next()
+                    .expect("single prepared embed for non-flattened absorb");
+                drafter.absorb_target_prepared(
+                    absorbs[0].0.drafter,
+                    &next_ids[0],
+                    targets[0],
+                    embed,
+                )?;
+            }
+            vec![Vec::new(); pending.requests.len()]
+        } else {
+            let next_tokens: Vec<i32> = chunks.iter().map(|chunk| chunk.next_token).collect();
+            absorb_prefill_targets(
+                drafter,
+                pending.flattened,
+                &absorbs,
+                &next_tokens,
+                &targets,
+                job.draft_count,
+            )?
+        }
     } else {
         if chunks
             .iter()
@@ -2098,6 +2200,8 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             decode_steps: 0,
             prefill_overlap: PrefillOverlap::Disabled,
             device1_worker: None,
+            prefill_lookahead: None,
+            prefill_lookahead_hits: 0,
         })
     }
 
@@ -2243,6 +2347,10 @@ pub struct BatchedGenerator<'ctx0, 'ctx1> {
     decode_steps: u64,
     prefill_overlap: PrefillOverlap,
     device1_worker: Option<Device1Worker>,
+    /// Pre-gathered host PLE + embed rows for the next single-request prefill chunk,
+    /// built on CPU during Rank 0's previous GPU execution (Wave Q16 Part B).
+    prefill_lookahead: Option<super::PreparedPleAndEmbed>,
+    prefill_lookahead_hits: u64,
 }
 
 /// Graph step counters are logged this often; serve exits by signal, so the
@@ -2270,6 +2378,8 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             decode_steps: 0,
             prefill_overlap: PrefillOverlap::Disabled,
             device1_worker: None,
+            prefill_lookahead: None,
+            prefill_lookahead_hits: 0,
         })
     }
 
@@ -2293,11 +2403,25 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// Enables [`Self::prefill_overlapped`] (`--pp-overlap-prefill` with
     /// `--max-batch > 1`). Default off: every other entry point is unchanged.
     pub fn set_overlap_prefill(&mut self, enabled: bool) -> Result<(), ExecutorError> {
+        if !enabled {
+            self.prefill_lookahead = None;
+        }
         self.prefill_overlap.set_enabled(enabled)
     }
 
     pub fn overlap_prefill(&self) -> bool {
         self.prefill_overlap.enabled()
+    }
+
+    /// Number of overlapped prefill chunks that consumed a pre-staged Rank-0
+    /// lookahead cache entry (Wave Q16 Part B).
+    pub fn prefill_lookahead_hits(&self) -> u64 {
+        self.prefill_lookahead_hits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_prefill_lookahead(&self) -> bool {
+        self.prefill_lookahead.is_some()
     }
 
     /// Whether a prefill step is currently staged on rank 0 waiting for
@@ -2398,6 +2522,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// ([`Layer0Executor::fork`]). A failed fork leaks nothing, as `admit`.
     pub fn fork(&mut self, source: BatchedRequest) -> Result<BatchedRequest, ExecutorError> {
         self.no_staged_prefill("a fork")?;
+        self.prefill_lookahead = None;
         let rank0 = self.rank0.fork(source.rank0)?;
         match self.rank1.fork(source.rank1) {
             Ok(rank1) => Ok(BatchedRequest { rank0, rank1 }),
@@ -2417,6 +2542,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                     .to_owned(),
             ));
         }
+        self.prefill_lookahead = None;
         let rank0 = self.rank0.release(request.rank0);
         let rank1 = self.rank1.release(request.rank1);
         rank0.and(rank1)
@@ -2523,6 +2649,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         require_multi: bool,
     ) -> Result<BatchedPrefillChunk, ExecutorError> {
         self.no_staged_prefill("a prefill chunk")?;
+        self.prefill_lookahead = None;
         let limit = self
             .rank0
             .max_step_tokens()
@@ -2629,6 +2756,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         require_multi: bool,
     ) -> Result<Vec<BatchedPrefillChunk>, ExecutorError> {
         self.no_staged_prefill("a prefill step")?;
+        self.prefill_lookahead = None;
         let limit = self
             .rank0
             .max_step_tokens()
@@ -2781,6 +2909,25 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         flattened: bool,
         draft_count: usize,
     ) -> Result<(), ExecutorError> {
+        self.prefill_overlapped_with_hint(drafter, inputs, flattened, draft_count, None)
+    }
+
+    /// [`Self::prefill_overlapped`], additionally accepting an optional lookahead
+    /// hint `(request, next_chunk_token_ids)` for the next single-request prefill
+    /// chunk (Wave Q16 Part B). Under `--fast-pipeline-stage`, Rank 0 pre-gathers
+    /// the hinted chunk's pure-host PLE + embedding rows inside `post_launch`
+    /// while GPU 0 executes the current chunk (after enqueuing `wait_for_peer_payload`
+    /// + `copy_streams_a_to_peer_staging` when `--pp-peer-double-buffer` is active).
+    /// On the next call, the cache is consumed only when `(request, position,
+    /// ngram_context, token_ids)` match 100% identically; otherwise it is discarded.
+    pub fn prefill_overlapped_with_hint(
+        &mut self,
+        drafter: Option<&mut BatchedMtpDrafter<'_>>,
+        inputs: &[PrefillStepInput<'_>],
+        flattened: bool,
+        draft_count: usize,
+        next_chunk_hint: Option<(BatchedRequest, &[i64])>,
+    ) -> Result<(), ExecutorError> {
         if !self.prefill_overlap.enabled() {
             return Err(ExecutorError::InvalidBatch(
                 "overlapped prefill is disabled".to_owned(),
@@ -2806,16 +2953,80 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         // Taken only once the call is accepted: a rejected call must leave
         // the staged step for the next one or the drain.
         let finish = self.prefill_overlap.take();
+        let cached_lookahead = self.prefill_lookahead.take();
         let peer = self.payload_mode == PpPayloadMode::Peer;
-        let stage = |rank0: &mut Layer0Executor<'_>| {
-            prefill_rank0_stage_on(rank0, peer, inputs, flattened).inspect_err(|_| {
-                for input in inputs {
-                    let _ = rank0.resolve_failed_generation_step(input.request.rank0);
-                }
-            })
+        let fast = self.rank0.fast_pipeline_stage();
+        let kind0 = if flattened {
+            super::StepKind::GenerationPrefill
+        } else {
+            super::StepKind::GenerationPrompt
+        };
+        let lookahead_spec: Option<(Request, &[i64], &[i64])> = if fast
+            && inputs.len() == 1
+            && let Some((hint_req, hint_tokens)) = next_chunk_hint
+            && hint_req == inputs[0].request
+            && !hint_tokens.is_empty()
+            && hint_tokens.len() <= limit
+        {
+            Some((hint_req.rank0, inputs[0].token_ids, hint_tokens))
+        } else {
+            None
         };
         let Some(finish) = finish else {
-            let staged = stage(&mut self.rank0)?;
+            let batch0 = build_prefill_rank0_batch(inputs);
+            let (prepared, hit) = if cached_lookahead.is_some() {
+                let (prepared, hit) = self.rank0.prepare_generation_staging_with_lookahead(
+                    &batch0,
+                    kind0,
+                    cached_lookahead,
+                )?;
+                (Some(prepared), hit)
+            } else {
+                (None, false)
+            };
+            let mut next_lookahead: Option<super::PreparedPleAndEmbed> = None;
+            let mut lookahead_hook = |exec: &Layer0Executor<'_>| {
+                if let Some((hint_rank0, cur_tokens, hint_tokens)) = lookahead_spec
+                    && let Ok(cur_ctx) = exec.ngram_context(hint_rank0)
+                {
+                    let next_ctx = advance_ngram_context_2(cur_ctx, cur_tokens);
+                    next_lookahead = exec
+                        .prepare_ple_and_embed_lookahead(
+                            hint_rank0,
+                            hint_tokens,
+                            cur_tokens.len(),
+                            Some(next_ctx),
+                            kind0,
+                        )
+                        .ok()
+                        .flatten();
+                }
+                Ok(())
+            };
+            let post_launch: Option<
+                &mut dyn FnMut(&Layer0Executor<'_>) -> Result<(), ExecutorError>,
+            > = lookahead_spec.is_some().then_some(&mut lookahead_hook);
+            let staged = prefill_rank0_stage_with_hooks(
+                &mut self.rank0,
+                peer,
+                inputs,
+                flattened,
+                &batch0,
+                prepared,
+                None,
+                post_launch,
+            )
+            .inspect_err(|_| {
+                for input in inputs {
+                    let _ = self
+                        .rank0
+                        .resolve_failed_generation_step(input.request.rank0);
+                }
+            })?;
+            if hit {
+                self.prefill_lookahead_hits += 1;
+            }
+            self.prefill_lookahead = next_lookahead;
             return self.prefill_overlap.stage(staged);
         };
         let job = PrefillRank1Job {
@@ -2825,9 +3036,8 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         };
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-        let fast = self.rank0.fast_pipeline_stage();
         let double_buffer = peer && self.rank0.has_peer_staging();
-        let staged = if fast {
+        let (staged, next_lookahead, hit) = if fast {
             let worker_slot = self.device1_worker.get_or_insert_with(Device1Worker::spawn);
             let rank0 = &mut self.rank0;
             let rank1 = &mut self.rank1;
@@ -2846,24 +3056,45 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 move || worker.run(),
                 || {
                     let ack_tx = ack_tx;
-                    // Wave Q11: prepare pure-host staging (PLE n-gram ids, embed/PLE gather,
-                    // QSA positions/page-table) BEFORE waiting on rank 1's peer-copy event so
-                    // CPU host staging overlaps with device-1 wakeup and the peer copy.
-                    // Safe because rank 0's prior prefill step already synchronized its stream
-                    // and committed, and `prepare_generation_staging` issues zero CUDA calls
-                    // and never touches `streams_a`.
+                    // Wave Q11 + Q16: prepare pure-host staging (consuming any matching
+                    // pre-gathered PLE + embed lookahead from chunk k-1) BEFORE waiting on
+                    // rank 1's peer-copy event. Safe because rank 0's prior prefill step
+                    // already synchronized its stream and committed, and staging issues
+                    // zero CUDA calls and never touches `streams_a`.
                     let batch0 = build_prefill_rank0_batch(inputs);
-                    let kind0 = if flattened {
-                        super::StepKind::GenerationPrefill
-                    } else {
-                        super::StepKind::GenerationPrompt
+                    let (prepared, hit) = rank0.prepare_generation_staging_with_lookahead(
+                        &batch0,
+                        kind0,
+                        cached_lookahead,
+                    )?;
+                    let mut next_lookahead: Option<super::PreparedPleAndEmbed> = None;
+                    let mut lookahead_hook = |exec: &Layer0Executor<'_>| {
+                        if let Some((hint_rank0, cur_tokens, hint_tokens)) = lookahead_spec
+                            && let Ok(cur_ctx) = exec.ngram_context(hint_rank0)
+                        {
+                            let next_ctx = advance_ngram_context_2(cur_ctx, cur_tokens);
+                            next_lookahead = exec
+                                .prepare_ple_and_embed_lookahead(
+                                    hint_rank0,
+                                    hint_tokens,
+                                    cur_tokens.len(),
+                                    Some(next_ctx),
+                                    kind0,
+                                )
+                                .ok()
+                                .flatten();
+                        }
+                        Ok(())
                     };
-                    let prepared = rank0.prepare_generation_staging(&batch0, kind0)?;
+                    let post_launch: Option<
+                        &mut dyn FnMut(&Layer0Executor<'_>) -> Result<(), ExecutorError>,
+                    > = lookahead_spec.is_some().then_some(&mut lookahead_hook);
                     if double_buffer {
-                        // Wave Q14: rank 1 reads chunk k-1 from `peer_staging`, so rank 0
+                        // Wave Q14 + Q16: rank 1 reads chunk k-1 from `peer_staging`, so rank 0
                         // launches chunk k into `streams_a` immediately without stalling on
-                        // PCIe P2P; inside post_launch we wait on `copy_rx` and copy
-                        // `streams_a -> peer_staging`, synchronize, then ack `ack_tx`.
+                        // PCIe P2P; inside post_launch we FIRST wait on `copy_rx` and enqueue
+                        // `streams_a -> peer_staging`, THEN pre-stage chunk k+1 on CPU while
+                        // GPU 0 executes chunk k, synchronize, then ack `ack_tx`.
                         let mut wait_hook = |exec: &Layer0Executor<'_>| {
                             let event = copy_rx.recv().map_err(|_| {
                                 ExecutorError::InvalidBatch(
@@ -2873,7 +3104,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                             })?;
                             exec.wait_for_peer_payload(event)
                         };
-                        let staged = prefill_rank0_stage_with_peer_wait(
+                        let staged = prefill_rank0_stage_with_hooks(
                             rank0,
                             peer,
                             inputs,
@@ -2881,6 +3112,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                             &batch0,
                             Some(prepared),
                             Some(&mut wait_hook),
+                            post_launch,
                         )
                         .inspect_err(|_| {
                             for input in inputs {
@@ -2888,7 +3120,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                             }
                         })?;
                         let _ = ack_tx.send(());
-                        Ok(staged)
+                        Ok((staged, next_lookahead, hit))
                     } else {
                         if peer {
                             let event = copy_rx.recv().map_err(|_| {
@@ -2900,19 +3132,22 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                             rank0.wait_for_peer_payload(event)?;
                             let _ = ack_tx.send(());
                         }
-                        prefill_rank0_stage_with(
+                        let staged = prefill_rank0_stage_with_hooks(
                             rank0,
                             peer,
                             inputs,
                             flattened,
                             &batch0,
                             Some(prepared),
+                            None,
+                            post_launch,
                         )
                         .inspect_err(|_| {
                             for input in inputs {
                                 let _ = rank0.resolve_failed_generation_step(input.request.rank0);
                             }
-                        })
+                        })?;
+                        Ok((staged, next_lookahead, hit))
                     }
                 },
             );
@@ -2943,11 +3178,6 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                     let ack_tx = ack_tx;
                     (|| {
                         let batch0 = build_prefill_rank0_batch(inputs);
-                        let kind0 = if flattened {
-                            super::StepKind::GenerationPrefill
-                        } else {
-                            super::StepKind::GenerationPrompt
-                        };
                         let prepared = rank0.prepare_generation_staging(&batch0, kind0)?;
                         if double_buffer {
                             let mut wait_hook = |exec: &Layer0Executor<'_>| {
@@ -2975,7 +3205,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                                 }
                             })?;
                             let _ = ack_tx.send(());
-                            Ok(staged)
+                            Ok((staged, None, false))
                         } else {
                             if peer {
                                 let event = copy_rx.recv().map_err(|_| {
@@ -2987,7 +3217,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                                 rank0.wait_for_peer_payload(event)?;
                                 let _ = ack_tx.send(());
                             }
-                            prefill_rank0_stage_with(
+                            let staged = prefill_rank0_stage_with(
                                 rank0,
                                 peer,
                                 inputs,
@@ -3000,7 +3230,8 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                                     let _ =
                                         rank0.resolve_failed_generation_step(input.request.rank0);
                                 }
-                            })
+                            })?;
+                            Ok((staged, None, false))
                         }
                     })()
                 };
@@ -3015,6 +3246,10 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 }
             })
         }?;
+        if hit {
+            self.prefill_lookahead_hits += 1;
+        }
+        self.prefill_lookahead = next_lookahead;
         self.prefill_overlap.stage(staged)
     }
 
@@ -3027,6 +3262,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         drafter: Option<&mut BatchedMtpDrafter<'_>>,
         draft_count: usize,
     ) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
+        self.prefill_lookahead = None;
         let Some(pending) = self.prefill_overlap.take() else {
             return Ok(Vec::new());
         };
@@ -3047,6 +3283,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         inputs: &[(BatchedRequest, i64)],
     ) -> Result<Vec<i32>, ExecutorError> {
         self.no_staged_prefill("a decode step")?;
+        self.prefill_lookahead = None;
         self.decode_steps += 1;
         if self.decode_steps.is_multiple_of(GRAPH_LOG_INTERVAL) {
             log_graph_steps(0, &self.rank0);
@@ -3110,6 +3347,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         forced: &[ForcedRows],
     ) -> Result<(Vec<BatchedVerifyOutcome>, BatchedVerifyTiming), ExecutorError> {
         self.no_staged_prefill("a verify step")?;
+        self.prefill_lookahead = None;
         self.decode_steps += 1;
         if self.decode_steps.is_multiple_of(GRAPH_LOG_INTERVAL) {
             log_graph_steps(0, &self.rank0);
@@ -3144,6 +3382,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         forced: &[ForcedRows],
     ) -> Result<PendingVerify, ExecutorError> {
         self.no_staged_prefill("a pipelined verify stage")?;
+        self.prefill_lookahead = None;
         self.decode_steps += 1;
         if self.decode_steps.is_multiple_of(GRAPH_LOG_INTERVAL) {
             log_graph_steps(0, &self.rank0);
@@ -3417,6 +3656,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             log_graph_steps(1, &self.rank1);
         }
         let finish = self.prefill_overlap.take();
+        self.prefill_lookahead = None;
         let peer = self.payload_mode == PpPayloadMode::Peer;
         let rank0 = &mut self.rank0;
         let stage_verify = |rank0: &mut Layer0Executor<'_>| {
@@ -3556,6 +3796,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             self.resolve_pending(&finish_requests);
             return Err(error);
         }
+        self.prefill_lookahead = None;
         let job = MtpRank1Job {
             pending: finish,
             drafter_slots: finish_drafter_slots.to_vec(),

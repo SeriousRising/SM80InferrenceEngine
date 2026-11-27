@@ -1245,6 +1245,103 @@ impl PleGatherPool {
         }
         Ok(())
     }
+
+    /// Copies pre-gathered 1x BF16 embedding rows (`[tokens, hidden_size]`), broadcasting
+    /// each row `hc_streams` times into `inputs_out` (`[tokens, hidden_size * hc_streams]`),
+    /// together with optional pre-gathered PLE rows (`[tokens, ple_embed]`) into `ple_out`
+    /// in one single-wake parallel pass across `gather_threads` chunks (Wave Q16).
+    pub fn copy_prestaged_embed_and_ple_parallel(
+        &self,
+        embed_in: &[u16],
+        hidden_size: usize,
+        hc_streams: usize,
+        inputs_out: &mut [u16],
+        ple: Option<(&[u16], &mut [u16], usize)>,
+    ) -> Result<(), String> {
+        if hidden_size == 0 || hc_streams == 0 {
+            return Err("embedding dimensions must be non-zero".to_owned());
+        }
+        if !embed_in.len().is_multiple_of(hidden_size) {
+            return Err("pre-staged embedding buffer has the wrong length".to_owned());
+        }
+        let tokens = embed_in.len() / hidden_size;
+        let hc_width = hidden_size
+            .checked_mul(hc_streams)
+            .ok_or_else(|| "embedding HC width overflow".to_owned())?;
+        let expected_inputs_len = tokens
+            .checked_mul(hc_width)
+            .ok_or_else(|| "embedding staging buffer length overflow".to_owned())?;
+        if inputs_out.len() != expected_inputs_len {
+            return Err("embedding staging buffer has the wrong length".to_owned());
+        }
+        if let Some((ple_in, ref ple_out, ple_embed)) = ple {
+            if ple_embed == 0 {
+                return Err("PLE embedding width must be non-zero".to_owned());
+            }
+            let expected_ple = tokens
+                .checked_mul(ple_embed)
+                .ok_or_else(|| "PLE staging buffer length overflow".to_owned())?;
+            if ple_in.len() != expected_ple || ple_out.len() != expected_ple {
+                return Err("PLE staging buffer has the wrong length".to_owned());
+            }
+        }
+        if tokens == 0 {
+            return Ok(());
+        }
+        let copy_embed_slice = |src: &[u16], dst: &mut [u16]| {
+            for (row, target) in src
+                .chunks_exact(hidden_size)
+                .zip(dst.chunks_exact_mut(hc_width))
+            {
+                for stream in target.chunks_exact_mut(hidden_size) {
+                    stream.copy_from_slice(row);
+                }
+            }
+        };
+        if tokens < PARALLEL_TOKEN_THRESHOLD || self.gather_threads <= 1 {
+            copy_embed_slice(embed_in, inputs_out);
+            if let Some((ple_in, ple_out, _)) = ple {
+                ple_out.copy_from_slice(ple_in);
+            }
+            return Ok(());
+        }
+        let num_chunks = self.gather_threads.min(tokens / 2).max(2);
+        let base = tokens / num_chunks;
+        let rem = tokens % num_chunks;
+        let inputs_ptr = SendMutPtr(inputs_out.as_mut_ptr());
+        let ple_parts = ple.map(|(ple_in, ple_out, ple_embed)| {
+            (ple_in, SendMutPtr(ple_out.as_mut_ptr()), ple_embed)
+        });
+        self.run_parallel(num_chunks, |chunk_idx, _total_chunks| {
+            let tok_start = chunk_idx * base + chunk_idx.min(rem);
+            let tok_len = base + usize::from(chunk_idx < rem);
+            let tok_end = tok_start + tok_len;
+            // SAFETY: checked_mul verified `tokens * hc_width == inputs_out.len()` without
+            // overflow, and chunks strictly partition `0..tokens` into disjoint ranges.
+            let chunk_inputs = unsafe {
+                std::slice::from_raw_parts_mut(
+                    inputs_ptr.as_ptr().add(tok_start * hc_width),
+                    tok_len * hc_width,
+                )
+            };
+            copy_embed_slice(
+                &embed_in[tok_start * hidden_size..tok_end * hidden_size],
+                chunk_inputs,
+            );
+            if let Some((ple_in, ple_ptr, ple_embed)) = ple_parts {
+                // SAFETY: checked_mul verified `tokens * ple_embed == ple_out.len()` without
+                // overflow, and chunks strictly partition `0..tokens` into disjoint ranges.
+                let chunk_ple = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        ple_ptr.as_ptr().add(tok_start * ple_embed),
+                        tok_len * ple_embed,
+                    )
+                };
+                chunk_ple.copy_from_slice(&ple_in[tok_start * ple_embed..tok_end * ple_embed]);
+            }
+        });
+        Ok(())
+    }
 }
 
 impl Default for PleGatherPool {
@@ -2156,5 +2253,109 @@ mod tests {
             streamed_ids.extend(hash.ids(&[i64::from(drafts[step])], &ctx));
         }
         assert_eq!(streamed_ids, full_ids);
+    }
+
+    #[test]
+    fn copy_prestaged_embed_and_ple_parallel_matches_fused_stage() {
+        let (dir, ple_host) = make_test_ple("copy-prestaged", 4, 8, 64);
+        let ple_host = Arc::new(ple_host);
+        let hidden = 16usize;
+        let hc_streams = 4usize;
+        let hc_width = hidden * hc_streams;
+        let vocab = 32usize;
+        let mut embed_table = vec![0u8; vocab * hidden * 2];
+        for (i, pair) in embed_table.chunks_exact_mut(2).enumerate() {
+            let bits = (0x3c00u16).wrapping_add((i * 13 + 7) as u16);
+            pair.copy_from_slice(&bits.to_le_bytes());
+        }
+        let ple_embed = ple_host.hash.heads() * ple_host.row_bytes();
+        let pool = PleGatherPool::with_threads(4);
+
+        // Cover both inline (< PARALLEL_TOKEN_THRESHOLD) and parallel (>= 8) lengths,
+        // with and without PLE.
+        for tokens in [0usize, 1, 5, 8, 17, 33] {
+            let token_ids: Vec<i64> = (0..tokens).map(|i| ((i * 7 + 3) % vocab) as i64).collect();
+            let ple_ids = ple_host.hash.ids(&token_ids, &[2]);
+
+            let mut expected_inputs = vec![0u16; tokens * hc_width];
+            let mut expected_ple = vec![0u16; tokens * ple_embed];
+            pool.stage_embed_and_ple_parallel(
+                &token_ids,
+                &embed_table,
+                hidden,
+                hc_streams,
+                &mut expected_inputs,
+                Some((ple_host.as_ref(), &ple_ids, &mut expected_ple)),
+                false,
+            )
+            .unwrap();
+
+            // Pre-stage 1x embed + PLE, then broadcast-copy into staging buffers.
+            let mut prestaged_embed = vec![0u16; tokens * hidden];
+            let mut prestaged_ple = vec![0u16; tokens * ple_embed];
+            pool.stage_embed_and_ple_parallel(
+                &token_ids,
+                &embed_table,
+                hidden,
+                1,
+                &mut prestaged_embed,
+                Some((ple_host.as_ref(), &ple_ids, &mut prestaged_ple)),
+                false,
+            )
+            .unwrap();
+
+            let mut actual_inputs = vec![0u16; tokens * hc_width];
+            let mut actual_ple = vec![0u16; tokens * ple_embed];
+            pool.copy_prestaged_embed_and_ple_parallel(
+                &prestaged_embed,
+                hidden,
+                hc_streams,
+                &mut actual_inputs,
+                Some((&prestaged_ple, &mut actual_ple, ple_embed)),
+            )
+            .unwrap();
+            assert_eq!(actual_inputs, expected_inputs, "tokens={tokens} inputs");
+            assert_eq!(actual_ple, expected_ple, "tokens={tokens} ple");
+
+            // Embed-only path (no PLE).
+            let mut actual_inputs_no_ple = vec![0u16; tokens * hc_width];
+            pool.copy_prestaged_embed_and_ple_parallel(
+                &prestaged_embed,
+                hidden,
+                hc_streams,
+                &mut actual_inputs_no_ple,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                actual_inputs_no_ple, expected_inputs,
+                "tokens={tokens} embed-only"
+            );
+        }
+
+        // Reject malformed buffer sizes cleanly.
+        assert!(
+            pool.copy_prestaged_embed_and_ple_parallel(
+                &[0u16; 3],
+                hidden,
+                hc_streams,
+                &mut [],
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            pool.copy_prestaged_embed_and_ple_parallel(
+                &vec![0u16; hidden],
+                hidden,
+                hc_streams,
+                &mut vec![0u16; hc_width - 1],
+                None,
+            )
+            .is_err()
+        );
+
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

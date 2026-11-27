@@ -1135,6 +1135,20 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         &self.proposals[request.slot_index()]
     }
 
+    /// Pure-CPU embedding gather + `pre_fc_norm_embedding` RMSNorm for each
+    /// request's next-token slice, touching zero CUDA state so callers can
+    /// overlap it with Rank 1 GPU execution before calling
+    /// [`Self::absorb_prefill_batched_no_drafts_prepared`] (Wave Q16).
+    pub fn prepare_normed_embeds(
+        &self,
+        next_token_ids: &[&[i64]],
+    ) -> Result<Vec<Vec<u16>>, ExecutorError> {
+        next_token_ids
+            .iter()
+            .map(|ids| self.glue.normed_embed(ids))
+            .collect()
+    }
+
     /// One committed flattened drafter step: every `(request, token_ids,
     /// multi)` entry contributes its rows to a single generation step,
     /// then every request commits all of its rows via `commit_many`.
@@ -1144,6 +1158,15 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         &mut self,
         rows: &[(Request, &[i64], TargetMulti<'_>)],
         kind: StepKind,
+    ) -> Result<Vec<DraftStep>, ExecutorError> {
+        self.step_rows_batched_with(rows, kind, None)
+    }
+
+    fn step_rows_batched_with(
+        &mut self,
+        rows: &[(Request, &[i64], TargetMulti<'_>)],
+        kind: StepKind,
+        prepared_embeds: Option<Vec<Vec<u16>>>,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
         if rows.is_empty() || rows.len() > MAX_REQUESTS {
             return Err(ExecutorError::InvalidBatch(format!(
@@ -1162,15 +1185,38 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                  and at most {limit} flattened rows, got {total}"
             )));
         }
+        if let Some(embeds) = &prepared_embeds {
+            if embeds.len() != rows.len() {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "prepared MTP embeds count {} does not match request count {}",
+                    embeds.len(),
+                    rows.len()
+                )));
+            }
+            for ((_, token_ids, _), embed) in rows.iter().zip(embeds) {
+                let expected = token_ids.len() * HIDDEN_SIZE;
+                if embed.len() != expected {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "prepared MTP embed length {} does not match expected {expected}",
+                        embed.len()
+                    )));
+                }
+            }
+        }
         let started = Instant::now();
         let glue_started = Instant::now();
         let mut batch = Vec::with_capacity(rows.len());
+        let mut prepared_iter = prepared_embeds.map(Vec::into_iter);
         for &(request, token_ids, multi) in rows {
             let hidden = match multi {
                 TargetMulti::Host(multi_bf16) => {
                     MtpHidden::HostNormed(self.glue.normed_hidden(token_ids.len(), multi_bf16)?)
                 }
                 TargetMulti::Device(rows) => MtpHidden::Device(rows),
+            };
+            let normed_embed_bf16 = match prepared_iter.as_mut() {
+                Some(iter) => iter.next().expect("validated prepared_embeds length"),
+                None => self.glue.normed_embed(token_ids)?,
             };
             batch.push(DecodeRequest {
                 request,
@@ -1179,7 +1225,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 entry_pending: None,
                 layer_inputs: Vec::new(),
                 mtp_glue: Some(MtpGlueInput {
-                    normed_embed_bf16: self.glue.normed_embed(token_ids)?,
+                    normed_embed_bf16,
                     hidden,
                 }),
                 device_inputs: false,
@@ -1258,6 +1304,30 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             StepKind::GenerationPrompt,
             false,
             true,
+            None,
+        )?;
+        Ok(steps.pop().expect("one absorb input"))
+    }
+
+    /// [`Self::absorb_target`] consuming precomputed `pre_fc_norm_embedding`
+    /// rows from [`Self::prepare_normed_embeds`] (Wave Q16, non-flattened path).
+    pub fn absorb_target_prepared(
+        &mut self,
+        request: Request,
+        next_token_ids: &[i64],
+        target_multi: TargetMulti<'_>,
+        prepared_embed: Vec<u16>,
+    ) -> Result<DraftStep, ExecutorError> {
+        let mut steps = self.absorb_with_mode_and_confidence(
+            &[DraftBatchInput {
+                request,
+                next_token_ids,
+                target_multi,
+            }],
+            StepKind::GenerationPrompt,
+            false,
+            true,
+            Some(vec![prepared_embed]),
         )?;
         Ok(steps.pop().expect("one absorb input"))
     }
@@ -1287,7 +1357,24 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         &mut self,
         inputs: &[DraftBatchInput<'_>],
     ) -> Result<Vec<DraftStep>, ExecutorError> {
-        self.absorb_with_mode_and_confidence(inputs, StepKind::GenerationPrefill, false, true)
+        self.absorb_with_mode_and_confidence(inputs, StepKind::GenerationPrefill, false, true, None)
+    }
+
+    /// [`Self::absorb_prefill_batched_no_drafts`] consuming precomputed
+    /// `pre_fc_norm_embedding` rows from [`Self::prepare_normed_embeds`]
+    /// instead of recomputing them after Rank 1 completes (Wave Q16).
+    pub fn absorb_prefill_batched_no_drafts_prepared(
+        &mut self,
+        inputs: &[DraftBatchInput<'_>],
+        prepared_embeds: Vec<Vec<u16>>,
+    ) -> Result<Vec<DraftStep>, ExecutorError> {
+        self.absorb_with_mode_and_confidence(
+            inputs,
+            StepKind::GenerationPrefill,
+            false,
+            true,
+            Some(prepared_embeds),
+        )
     }
 
     fn absorb_with_mode(
@@ -1295,7 +1382,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         inputs: &[DraftBatchInput<'_>],
         kind: StepKind,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
-        self.absorb_with_mode_and_confidence(inputs, kind, true, false)
+        self.absorb_with_mode_and_confidence(inputs, kind, true, false, None)
     }
 
     fn absorb_with_mode_and_confidence(
@@ -1304,20 +1391,39 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         kind: StepKind,
         allow_confidence: bool,
         skip_prefill_lm_head: bool,
+        prepared_embeds: Option<Vec<Vec<u16>>>,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
+        if let Some(embeds) = &prepared_embeds {
+            if embeds.len() != inputs.len() {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "prepared MTP embeds count {} does not match input count {}",
+                    embeds.len(),
+                    inputs.len()
+                )));
+            }
+            for (input, embed) in inputs.iter().zip(embeds) {
+                let expected = input.next_token_ids.len() * HIDDEN_SIZE;
+                if embed.len() != expected {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "prepared MTP embed length {} does not match expected {expected}",
+                        embed.len()
+                    )));
+                }
+            }
+        }
         if skip_prefill_lm_head {
             self.executor.set_skip_prefill_lm_head(true);
         }
         let result = (|| {
             if self.adaptive.is_some() && !allow_confidence {
                 self.executor.set_draft_confidence(false)?;
-                let res = self.absorb_with_mode_inner(inputs, kind);
+                let res = self.absorb_with_mode_inner(inputs, kind, prepared_embeds);
                 let restore = self.executor.set_draft_confidence(true);
                 let steps = res?;
                 restore?;
                 return Ok(steps);
             }
-            self.absorb_with_mode_inner(inputs, kind)
+            self.absorb_with_mode_inner(inputs, kind, prepared_embeds)
         })();
         if skip_prefill_lm_head {
             self.executor.set_skip_prefill_lm_head(false);
@@ -1329,6 +1435,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         &mut self,
         inputs: &[DraftBatchInput<'_>],
         kind: StepKind,
+        prepared_embeds: Option<Vec<Vec<u16>>>,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
         for input in inputs {
             let base = self.base_positions[input.request.slot_index()];
@@ -1339,7 +1446,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             .iter()
             .map(|input| (input.request, input.next_token_ids, input.target_multi))
             .collect();
-        let steps = self.step_rows_batched(&rows, kind)?;
+        let steps = self.step_rows_batched_with(&rows, kind, prepared_embeds)?;
         for input in inputs {
             self.base_positions[input.request.slot_index()] =
                 self.executor.committed_position(input.request)?;
