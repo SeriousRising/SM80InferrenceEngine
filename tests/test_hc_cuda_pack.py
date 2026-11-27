@@ -23,20 +23,37 @@ ptxas info    : Used 32 registers, 32 bytes smem, 424 bytes cmem[0]
 ptxas info    : Compiling entry function 'hc_down_bf16_fused_cuda' for 'sm_80'
 ptxas info    : Function properties for hc_down_bf16_fused_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 64 registers, 256 bytes smem, 400 bytes cmem[0]
+ptxas info    : Used 64 registers, 4100 bytes smem, 416 bytes cmem[0]
 ptxas info    : Compiling entry function 'hc_down_w8a16_fused_cuda' for 'sm_80'
 ptxas info    : Function properties for hc_down_w8a16_fused_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 64 registers, 256 bytes smem, 408 bytes cmem[0]
+ptxas info    : Used 68 registers, 4100 bytes smem, 424 bytes cmem[0]
 ptxas info    : Compiling entry function 'hc_up_gated_mix_bf16_cuda' for 'sm_80'
 ptxas info    : Function properties for hc_up_gated_mix_bf16_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 64 registers, 12288 bytes smem, 392 bytes cmem[0]
+ptxas info    : Used 56 registers, 12544 bytes smem, 392 bytes cmem[0]
 ptxas info    : Compiling entry function 'hc_up_gated_mix_w8a16_cuda' for 'sm_80'
 ptxas info    : Function properties for hc_up_gated_mix_w8a16_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 64 registers, 12288 bytes smem, 400 bytes cmem[0]
+ptxas info    : Used 60 registers, 12544 bytes smem, 400 bytes cmem[0]
 """
+
+
+def _write_fake_nvcc(path: Path, ptxas_stderr: str) -> None:
+    ptxas_file = path.with_suffix(".ptxas.txt")
+    ptxas_file.write_text(ptxas_stderr, encoding="utf-8")
+    path.write_text(
+        "#!/bin/sh\n"
+        "out=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
+        "  shift\n"
+        "done\n"
+        "printf 'FAKE_SM80_CUBIN_HC_CUDA' > \"$out\"\n"
+        f"cat '{ptxas_file}' >&2\n",
+        encoding="utf-8",
+    )
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
 class HcCudaPackTest(unittest.TestCase):
@@ -44,17 +61,7 @@ class HcCudaPackTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             fake_nvcc = tmp_path / "fake_nvcc.sh"
-            fake_nvcc.write_text(
-                "#!/bin/sh\n"
-                "out=''\n"
-                "while [ $# -gt 0 ]; do\n"
-                "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
-                "  shift\n"
-                "done\n"
-                "printf 'FAKE_SM80_CUBIN_HC_CUDA' > \"$out\"\n",
-                encoding="utf-8",
-            )
-            fake_nvcc.chmod(fake_nvcc.stat().st_mode | stat.S_IEXEC)
+            _write_fake_nvcc(fake_nvcc, SAMPLE_PTXAS_CLEAN)
 
             out_dir = tmp_path / "hc_cuda"
             manifest = hc_cuda.build_hc_cuda(out_dir, nvcc=str(fake_nvcc))
@@ -64,6 +71,8 @@ class HcCudaPackTest(unittest.TestCase):
                 manifest["target"],
                 {"backend": "cuda", "architecture": 80, "warp_size": 32},
             )
+            self.assertIn("ptxas", manifest)
+            self.assertEqual(len(manifest["ptxas"]), 5)
             cubin_bytes = (out_dir / hc_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
             self.assertEqual(len(manifest["kernels"]), 5)
@@ -103,12 +112,14 @@ class HcCudaPackTest(unittest.TestCase):
                         ("w", "*bf16"),
                         ("lowrank_out", "*bf16"),
                         ("injection_out", "*bf16"),
+                        ("partials", "*fp32"),
+                        ("split_counters", "*u32"),
                         ("m", "i32"),
                         ("n", "i32"),
                         ("k", "i32"),
                     ],
-                    4,
-                    "(N, 1, 1)",
+                    8,
+                    "(cdiv(N, 8), 4, 1)",
                 ),
                 "hc_down_w8a16_fused_cuda": (
                     [
@@ -117,12 +128,14 @@ class HcCudaPackTest(unittest.TestCase):
                         ("w_scales", "*fp32"),
                         ("lowrank_out", "*bf16"),
                         ("injection_out", "*bf16"),
+                        ("partials", "*fp32"),
+                        ("split_counters", "*u32"),
                         ("m", "i32"),
                         ("n", "i32"),
                         ("k", "i32"),
                     ],
-                    4,
-                    "(N, 1, 1)",
+                    8,
+                    "(cdiv(N, 8), 4, 1)",
                 ),
                 "hc_up_gated_mix_bf16_cuda": (
                     [
@@ -163,6 +176,10 @@ class HcCudaPackTest(unittest.TestCase):
                 self.assertEqual(entry["grid"], grid)
                 self.assertEqual(entry["cubin"], hc_cuda.CUBIN_NAME)
                 self.assertEqual(entry["sha256"], expected_sha)
+                self.assertIn("ptxas", entry)
+                self.assertEqual(entry["ptxas"]["stack_frame_bytes"], 0)
+                self.assertEqual(entry["ptxas"]["spill_stores_bytes"], 0)
+                self.assertEqual(entry["ptxas"]["spill_loads_bytes"], 0)
 
             # Verify tools/build_kernels.py registers and dispatches --set hc_cuda.
             self.assertIn("hc_cuda", build_kernels.KERNEL_SETS)
@@ -196,12 +213,19 @@ class HcCudaPackTest(unittest.TestCase):
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
+            # Unconditional verify_ptxas_stats must fail when nvcc emits no ptxas stats.
+            silent_nvcc = tmp_path / "silent_nvcc.sh"
+            _write_fake_nvcc(silent_nvcc, "")
+            with self.assertRaisesRegex(RuntimeError, "missing ptxas -v stats"):
+                hc_cuda.build_hc_cuda(tmp_path / "silent_out", nvcc=str(silent_nvcc))
+
     def test_ptxas_parser_and_spill_verification(self):
         stats = hc_cuda.parse_ptxas_v(SAMPLE_PTXAS_CLEAN)
         self.assertEqual(len(stats), 5)
         # Default require_all_kernels=True verifies all 5 kernels are present.
         hc_cuda.verify_ptxas_stats(stats)
-        self.assertEqual(stats["hc_up_gated_mix_bf16_cuda"]["smem_bytes"], 12288)
+        self.assertEqual(stats["hc_up_gated_mix_bf16_cuda"]["smem_bytes"], 12544)
+        self.assertEqual(stats["hc_down_bf16_fused_cuda"]["smem_bytes"], 4100)
         self.assertEqual(stats["hc_down_bf16_fused_cuda"]["registers"], 64)
 
         missing_one = {k: v for k, v in stats.items() if k != "hc_down_w8a16_fused_cuda"}
@@ -234,6 +258,14 @@ class HcCudaPackTest(unittest.TestCase):
         self.assertNotIn("ATen/", src)
         for name, *_ in hc_cuda.KERNEL_CONFIGS:
             self.assertIn(f"void {name}(", src)
+        for required in (
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32",
+            "__threadfence()",
+            "atomicAdd(&split_counters[tile_x], 1u)",
+            "HC_UP_SMEM_STRIDE = 328",
+            "__ldcg(",
+        ):
+            self.assertIn(required, src)
         for removed in (
             "hc_down_bf16_splitk_cuda",
             "hc_down_w8a16_splitk_cuda",
@@ -254,6 +286,12 @@ class HcCudaPackTest(unittest.TestCase):
             self.assertEqual(payload["mode"], "dry-run")
             self.assertEqual(payload["m_values"], [0, 1, 3, 5, 8, 15, 16])
             self.assertEqual(payload["down_n_values"], [320, 324, 336])
+            self.assertEqual(payload["down_n_tile"], 8)
+            self.assertEqual(payload["split_k"], 4)
+            self.assertGreaterEqual(payload["replay_iters"], 10)
+            self.assertTrue(
+                any("n=324_null_injection" in g for g in payload["guard_cases"])
+            )
             self.assertEqual(len(payload["kernels"]), 5)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 

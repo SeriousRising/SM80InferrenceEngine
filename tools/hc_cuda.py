@@ -1,4 +1,4 @@
-"""Build the raw-CUDA SM80 Hyper-Connections kernel pack without a GPU (Wave Q5c)."""
+"""Build the raw-CUDA SM80 Hyper-Connections kernel pack without a GPU (Wave Q5d)."""
 
 from __future__ import annotations
 
@@ -20,8 +20,13 @@ HC_H = 2560
 HC_STREAMS = 4
 HC_R = 320
 HC_MAX_M = 16
+HC_SPLIT_K = 4
 HC_DOWN_K_ALIGN = 64
+HC_DOWN_N_TILE = 8
+HC_DOWN_MAX_N = 336
 HC_UP_N_TILE = 8
+HC_DOWN_PARTIALS_FLOATS = HC_SPLIT_K * HC_MAX_M * HC_DOWN_MAX_N
+HC_DOWN_SPLIT_COUNTERS_U32 = (HC_DOWN_MAX_N + HC_DOWN_N_TILE - 1) // HC_DOWN_N_TILE
 MAX_STATIC_SMEM_BYTES = 48 * 1024
 
 # (name, arguments, warps, shared_bytes, grid, constexprs)
@@ -52,19 +57,23 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
             ("w", "*bf16"),
             ("lowrank_out", "*bf16"),
             ("injection_out", "*bf16"),
+            ("partials", "*fp32"),
+            ("split_counters", "*u32"),
             ("m", "i32"),
             ("n", "i32"),
             ("k", "i32"),
         ],
-        4,
+        8,
         0,
-        "(N, 1, 1)",
+        "(cdiv(N, 8), 4, 1)",
         {
             "R": HC_R,
             "HC": HC_STREAMS,
             "MAX_M": HC_MAX_M,
+            "N_TILE": HC_DOWN_N_TILE,
+            "SPLIT_K": HC_SPLIT_K,
             "K_ALIGN": HC_DOWN_K_ALIGN,
-            "THREADS": 128,
+            "THREADS": 256,
         },
     ),
     (
@@ -75,19 +84,23 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
             ("w_scales", "*fp32"),
             ("lowrank_out", "*bf16"),
             ("injection_out", "*bf16"),
+            ("partials", "*fp32"),
+            ("split_counters", "*u32"),
             ("m", "i32"),
             ("n", "i32"),
             ("k", "i32"),
         ],
-        4,
+        8,
         0,
-        "(N, 1, 1)",
+        "(cdiv(N, 8), 4, 1)",
         {
             "R": HC_R,
             "HC": HC_STREAMS,
             "MAX_M": HC_MAX_M,
+            "N_TILE": HC_DOWN_N_TILE,
+            "SPLIT_K": HC_SPLIT_K,
             "K_ALIGN": HC_DOWN_K_ALIGN,
-            "THREADS": 128,
+            "THREADS": 256,
         },
     ),
     (
@@ -331,7 +344,7 @@ def build_hc_cuda(
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
     _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin)
-    if check_spills and ptxas_stats:
+    if check_spills:
         verify_ptxas_stats(ptxas_stats)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
     manifest = manifest_for_digest(digest, ptxas_stats or None)
