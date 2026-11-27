@@ -19472,6 +19472,66 @@ fn router_cuda_fast_align_kernels() -> Directory {
     dir
 }
 
+fn router_cuda_v11_kernels() -> Directory {
+    let dir = Directory::new();
+    router_cuda::write_mock_pack(&dir.0);
+    let path = dir.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let chunk256 = entries
+        .iter()
+        .find(|entry| entry["name"] == router_cuda::ALIGN_CHUNK256_KERNEL)
+        .unwrap()
+        .clone();
+    let digest = entries[0]["sha256"].clone();
+    for (name, block_size) in [
+        (router_cuda::ALIGN_FAST_8_KERNEL, 8u32),
+        (router_cuda::ALIGN_FAST_16_KERNEL, 16),
+        (router_cuda::ALIGN_FAST_32_KERNEL, 32),
+        (router_cuda::ALIGN_FAST_64_KERNEL, 64),
+    ] {
+        let mut entry = chunk256.clone();
+        entry["name"] = name.into();
+        entry["entry_symbol"] = name.into();
+        entry["num_warps"] = 32.into();
+        entry["constexprs"]["MAX_TOKENS"] = 2048.into();
+        entry["constexprs"]["MOE_BLOCK_SIZE"] = block_size.into();
+        entries.push(entry);
+    }
+    entries.push(serde_json::json!({
+        "name": router_cuda::FUSED_ROUTER_ALIGN8_KERNEL,
+        "entry_symbol": router_cuda::FUSED_ROUTER_ALIGN8_KERNEL,
+        "arguments": [
+            {"name": "logits", "type": "*bf16"},
+            {"name": "topk_ids", "type": "*i32"},
+            {"name": "topk_weights", "type": "*fp32"},
+            {"name": "sorted_token_ids", "type": "*i32"},
+            {"name": "expert_ids", "type": "*i32"},
+            {"name": "total_tokens_post_pad", "type": "*i32"},
+            {"name": "logits_stride", "type": "i32"},
+            {"name": "tokens", "type": "i32"},
+            {"name": "max_num_tokens_padded", "type": "i32"},
+            {"name": "max_num_m_blocks", "type": "i32"}
+        ],
+        "hidden_arguments": [],
+        "constexprs": {
+            "EXPERTS": 512,
+            "MAX_TOKENS": router_cuda::FUSED_ROUTER_ALIGN8_MAX_TOKENS,
+            "MOE_BLOCK_SIZE": 8,
+            "TOPK": 10
+        },
+        "num_warps": 16,
+        "num_stages": 1,
+        "shared_memory_bytes": 0,
+        "grid": "(1, 1, 1)",
+        "cubin": "router_top10.cubin",
+        "sha256": digest
+    }));
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    dir
+}
+
 fn marlin_dense_kernels_with_quantizer() -> Directory {
     let dir = marlin_dense_kernels();
     let path = dir.0.join("manifest.json");
@@ -20308,7 +20368,8 @@ fn qwen_wave_q7b_m64_and_auto64_block_size_and_2048_chunk_sizing() {
     let package = tiny_package();
     let directory = kernels();
     let marlin_dir = marlin_kernels();
-    let router_fast_dir = router_cuda_fast_align_kernels();
+    let router_legacy9_dir = router_cuda_fast_align_kernels();
+    let router_v11_dir = router_cuda_v11_kernels();
     let fast_m32_only_dir = Directory::new();
     super::marlin_fast::write_mock_m32_pack(&fast_m32_only_dir.0, true);
     let fast_m64_dir = Directory::new();
@@ -20325,7 +20386,7 @@ fn qwen_wave_q7b_m64_and_auto64_block_size_and_2048_chunk_sizing() {
                 marlin_kernels: Some(marlin_dir.0.clone()),
                 marlin_moe_fast: true,
                 marlin_moe_fast_kernels: Some(fast_m32_only_dir.0.clone()),
-                router_cuda_kernels: Some(router_fast_dir.0.clone()),
+                router_cuda_kernels: Some(router_v11_dir.0.clone()),
                 qwen_moe_block_size: policy,
                 ..ExecutorOptions::default()
             },
@@ -20346,8 +20407,39 @@ fn qwen_wave_q7b_m64_and_auto64_block_size_and_2048_chunk_sizing() {
         mock::set_function_registers(name, regs);
     }
 
+    // Legacy 9-entry router_cuda pack (no align64, MAX_TOKENS=1024) must be rejected for
+    // M64/Auto64 and for max_step_tokens > 1024.
+    for (block_policy, max_tokens) in [
+        (QwenMoeBlockSize::M64, 512),
+        (QwenMoeBlockSize::Auto64, 512),
+        (QwenMoeBlockSize::Auto, 2048),
+    ] {
+        let err = load_with(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                moe_backend: MoeBackend::Marlin,
+                marlin_kernels: Some(marlin_dir.0.clone()),
+                marlin_moe_fast: true,
+                marlin_moe_fast_kernels: Some(fast_m64_dir.0.clone()),
+                router_cuda_kernels: Some(router_legacy9_dir.0.clone()),
+                max_step_tokens: Some(max_tokens),
+                qwen_moe_block_size: block_policy,
+                qwen_slim_scratch: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .expect("legacy 9-entry router_cuda must be rejected for align64 or >1024 tokens");
+        assert!(
+            err.to_string().contains("11-kernel router_cuda pack"),
+            "unexpected error for ({block_policy:?}, {max_tokens}): {err}"
+        );
+    }
+
     // Auto64 + m32_n256 + max_step_tokens=2048 budgets c_tmp for block_size=64 and
-    // dispatches m64_n256 cleanly.
+    // dispatches align64 + m64_n256 cleanly.
     let executor = load_with(
         &ctx,
         &package,
@@ -20357,7 +20449,7 @@ fn qwen_wave_q7b_m64_and_auto64_block_size_and_2048_chunk_sizing() {
             marlin_kernels: Some(marlin_dir.0.clone()),
             marlin_moe_fast: true,
             marlin_moe_fast_kernels: Some(fast_m64_dir.0.clone()),
-            router_cuda_kernels: Some(router_fast_dir.0.clone()),
+            router_cuda_kernels: Some(router_v11_dir.0.clone()),
             max_step_tokens: Some(2048),
             qwen_moe_block_size: QwenMoeBlockSize::Auto64,
             qwen_moe_m32_n256: true,
@@ -20381,32 +20473,23 @@ fn qwen_wave_q7b_m64_and_auto64_block_size_and_2048_chunk_sizing() {
 
     mock::clear_launches();
     executor
-        .launch_marlin_gemm(
-            marlin,
-            &executor.scratch.mlp_input,
-            executor.tensor("layers.0.mlp.experts.w13_weight").unwrap(),
-            marlin.gate_up_buffer(),
-            executor
-                .tensor("layers.0.mlp.experts.w13_weight_scale")
-                .unwrap(),
-            executor
-                .tensor("layers.0.mlp.experts.w13_weight_scale_2")
-                .unwrap(),
-            &executor.scratch.router_weights,
-            10,
-            0,
-            2048,
-            1280,
-            2560,
-            64,
-        )
+        .launch_marlin_experts(marlin, 0, 2048, &executor.scratch.mlp_input, false)
         .unwrap();
     let launches = mock::launches();
-    assert_eq!(launches.len(), 1);
-    assert_eq!(launches[0].name, "marlin_nvfp4_fast_m64_k64_n256_t256_s3");
-    assert_eq!(launches[0].grid, [74, 1, 1]);
-    assert_eq!(launches[0].block, [256, 1, 1]);
-    assert_eq!(launches[0].shared_memory_bytes, 62_464);
+    let align64 = launches
+        .iter()
+        .find(|l| l.name == router_cuda::ALIGN_FAST_64_KERNEL)
+        .expect("Auto64 at M=2048 must launch marlin_moe_align64_fast_e512_k10");
+    assert_eq!(align64.grid, [1, 1, 1]);
+    assert_eq!(align64.block, [1024, 1, 1]);
+    assert_eq!(align64.arguments[4], 2048);
+    let m64_gemm = launches
+        .iter()
+        .find(|l| l.name == "marlin_nvfp4_fast_m64_k64_n256_t256_s3")
+        .expect("Auto64 + m32_n256 at M=2048 must launch m64_n256");
+    assert_eq!(m64_gemm.grid, [74, 1, 1]);
+    assert_eq!(m64_gemm.block, [256, 1, 1]);
+    assert_eq!(m64_gemm.shared_memory_bytes, 62_464);
 
     // Without --qwen-moe-m32-n256, M64 dispatches the N=128 kernel.
     let exec_n128 = load_with(
@@ -20418,7 +20501,7 @@ fn qwen_wave_q7b_m64_and_auto64_block_size_and_2048_chunk_sizing() {
             marlin_kernels: Some(marlin_dir.0.clone()),
             marlin_moe_fast: true,
             marlin_moe_fast_kernels: Some(fast_m64_dir.0.clone()),
-            router_cuda_kernels: Some(router_fast_dir.0.clone()),
+            router_cuda_kernels: Some(router_v11_dir.0.clone()),
             max_step_tokens: Some(2048),
             qwen_moe_block_size: QwenMoeBlockSize::M64,
             qwen_fast_moe_align: true,
@@ -20663,6 +20746,477 @@ fn qwen_wave_q6a_int8_lm_head_quantize_prefill_offset_and_mtp_ordering() {
     assert_eq!(decode_lm.arguments[9], 2);
     assert_eq!(decode_lm.arguments[10], VOCAB_SIZE as u64);
     assert_eq!(decode_lm.arguments[11], HIDDEN_SIZE as u64);
+}
+
+#[test]
+fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let hc_dir = Directory::new();
+    super::hc_cuda::write_mock_pack(&hc_dir.0);
+    let marlin_dir = marlin_kernels();
+    let dense_quant_dir = marlin_dense_kernels_with_quantizer();
+    let router_legacy9_dir = router_cuda_fast_align_kernels();
+    let router_v11_dir = router_cuda_v11_kernels();
+
+    // 1) Validation checks for --qwen-hc-cuda and --qwen-fused-router-align.
+    let ctx_err = context();
+    let err = load_with(
+        &ctx_err,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            qwen_hc_cuda: QwenHcCudaMode::Bf16,
+            qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_hc_cuda must require HcKernels::FusedExact");
+    assert!(
+        err.to_string().contains("--hc-kernels fused-exact"),
+        "{err}"
+    );
+
+    let err = load_with(
+        &ctx_err,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            hc_kernels: HcKernels::FusedExact,
+            qwen_hc_cuda: QwenHcCudaMode::W8a16,
+            qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            int8_projections: vec![Int8ProjectionFamily::Hc],
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_hc_cuda w8a16 must conflict with --int8-projections hc");
+    assert!(
+        err.to_string()
+            .contains("conflicts with --int8-projections hc"),
+        "{err}"
+    );
+
+    let err = load_with(
+        &ctx_err,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            qwen_fused_router_align: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_fused_router_align must require --moe-zero-copy-overlap");
+    assert!(err.to_string().contains("--moe-zero-copy-overlap"), "{err}");
+
+    let err = load_with(
+        &ctx_err,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_zero_copy_overlap: true,
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(router_legacy9_dir.0.clone()),
+            qwen_fused_router_align: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_fused_router_align must reject legacy 9-entry router_cuda pack");
+    assert!(
+        err.to_string()
+            .contains(router_cuda::FUSED_ROUTER_ALIGN8_KERNEL),
+        "{err}"
+    );
+
+    // 2) Baseline vs QwenHcCudaMode::Bf16 footprint, M=5 decode launches, and M=32 prefill fallback.
+    let ctx_base = context();
+    let base_exec = load_with(
+        &ctx_base,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            hc_kernels: HcKernels::FusedExact,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+
+    let ctx_bf16 = context();
+    let mut bf16_exec = load_with(
+        &ctx_bf16,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            hc_kernels: HcKernels::FusedExact,
+            qwen_hc_cuda: QwenHcCudaMode::Bf16,
+            qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(bf16_exec.footprint.weights, base_exec.footprint.weights);
+    assert_eq!(
+        bf16_exec.footprint.step_scratch - base_exec.footprint.step_scratch,
+        hc_cuda::HcCudaBackend::device_bytes()
+    );
+
+    let req = bf16_exec.acquire().unwrap();
+    bf16_exec.initialize_fresh(req).unwrap();
+    mock::clear_launches();
+    let _ = bf16_exec.bench_step_generation(&[decode(req, 5)]).unwrap();
+    let decode_bf16 = mock::launches();
+    assert_eq!(
+        decode_bf16
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        decode_bf16
+            .iter()
+            .filter(|l| l.name == hc_cuda::DOWN_BF16_SPLITK_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        decode_bf16
+            .iter()
+            .filter(|l| l.name == hc_cuda::DOWN_REDUCE_EPILOGUE_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        decode_bf16
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_GATED_MIX_BF16_KERNEL)
+            .count(),
+        2
+    );
+    assert!(
+        !decode_bf16.iter().any(|l| matches!(
+            l.name.as_str(),
+            "hc_combine_norm_kernel"
+                | "hc_down_epilogue_kernel"
+                | "hc_gated_mix_chunks_kernel"
+                | "hc_down_w8a16_splitk_cuda"
+                | "hc_up_gated_mix_w8a16_cuda"
+        )),
+        "M=5 Bf16 decode must bypass Triton HC kernels and W8A16 kernels"
+    );
+    bf16_exec.commit(req, 4).unwrap();
+
+    // Prefill M=32 (> 16) keeps hc_combine_norm_cuda and falls back to cuBLASLt + Triton epilogue/mix.
+    mock::clear_launches();
+    let _ = bf16_exec
+        .step_generation_prefill_timed(&[decode(req, 32)])
+        .unwrap();
+    let prefill_bf16 = mock::launches();
+    assert_eq!(
+        prefill_bf16
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+            .count(),
+        2
+    );
+    assert!(
+        !prefill_bf16
+            .iter()
+            .any(|l| l.name == hc_cuda::DOWN_BF16_SPLITK_KERNEL
+                || l.name == hc_cuda::DOWN_REDUCE_EPILOGUE_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_BF16_KERNEL),
+        "M=32 prefill must fall back to BF16 cuBLASLt HC GEMMs"
+    );
+    assert_eq!(
+        prefill_bf16
+            .iter()
+            .filter(|l| l.name == "hc_down_epilogue_kernel")
+            .count(),
+        2
+    );
+    assert_eq!(
+        prefill_bf16
+            .iter()
+            .filter(|l| l.name == "hc_gated_mix_chunks_kernel")
+            .count(),
+        2
+    );
+    bf16_exec.commit(req, 31).unwrap();
+
+    // 3) QwenHcCudaMode::W8a16: GPU quantization via marlin_dense::QUANTIZE_BF16_ROWS,
+    //    exact row-major weight footprint accounting, M=5 W8A16 launches, M=32 BF16 fallback.
+    let ctx_w8_base = context();
+    let w8_base = load_with(
+        &ctx_w8_base,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            hc_kernels: HcKernels::FusedExact,
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+
+    let ctx_w8 = context();
+    mock::clear_launches();
+    mock::clear_calls();
+    let mut w8_exec = load_with(
+        &ctx_w8,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            hc_kernels: HcKernels::FusedExact,
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            qwen_hc_cuda: QwenHcCudaMode::W8a16,
+            qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let w8_load_launches = mock::launches();
+    assert_eq!(
+        w8_load_launches
+            .iter()
+            .filter(|l| l.name == marlin_dense::QUANTIZE_BF16_ROWS)
+            .count(),
+        4,
+        "1-layer W8A16 HC load must GPU-quantize 4 HC weights (attn/mlp down + up)"
+    );
+    assert!(
+        !mock::calls().contains(&mock::Operation::CopyDeviceToHost),
+        "GPU HC quantization must perform zero host round-trips"
+    );
+    // Row-major W8A16 bytes for 1 layer: 2 * (336 * (10240 + 4) + 10240 * (320 + 4)).
+    let expected_hc_w8_bytes = 2 * (336 * (HC_WIDTH + 4) + HC_WIDTH * (320 + 4));
+    assert_eq!(
+        w8_exec.footprint.weights - w8_base.footprint.weights,
+        expected_hc_w8_bytes
+    );
+    assert_eq!(
+        w8_exec.footprint.step_scratch - w8_base.footprint.step_scratch,
+        hc_cuda::HcCudaBackend::device_bytes()
+    );
+    // Original BF16 weights stay resident alongside `.hc_w8a16_q` and `.hc_w8a16_scale`.
+    for stem in [
+        "layers.0.attn_hyper_connection.input_mix_weight_down_block_inject",
+        "layers.0.attn_hyper_connection.input_mix_weight_up",
+        "layers.0.mlp_hyper_connection.input_mix_weight_down_block_inject",
+        "layers.0.mlp_hyper_connection.input_mix_weight_up",
+    ] {
+        assert!(w8_exec.tensors.contains_key(&format!("{stem}.weight")));
+        assert!(matches!(
+            w8_exec.tensors.get(&format!("{stem}.hc_w8a16_q")),
+            Some(TensorBuffer::I8(_))
+        ));
+        assert!(matches!(
+            w8_exec.tensors.get(&format!("{stem}.hc_w8a16_scale")),
+            Some(TensorBuffer::F32(_))
+        ));
+    }
+
+    let req_w8 = w8_exec.acquire().unwrap();
+    w8_exec.initialize_fresh(req_w8).unwrap();
+    mock::clear_launches();
+    let _ = w8_exec.bench_step_generation(&[decode(req_w8, 5)]).unwrap();
+    let decode_w8 = mock::launches();
+    assert_eq!(
+        decode_w8
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        decode_w8
+            .iter()
+            .filter(|l| l.name == hc_cuda::DOWN_W8A16_SPLITK_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        decode_w8
+            .iter()
+            .filter(|l| l.name == hc_cuda::DOWN_REDUCE_EPILOGUE_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        decode_w8
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_KERNEL)
+            .count(),
+        2
+    );
+    assert!(
+        !decode_w8
+            .iter()
+            .any(|l| l.name == hc_cuda::DOWN_BF16_SPLITK_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_BF16_KERNEL)
+    );
+    w8_exec.commit(req_w8, 4).unwrap();
+
+    // Prefill M=32 under W8A16 still keeps hc_combine_norm_cuda and falls back to BF16 cuBLASLt.
+    mock::clear_launches();
+    let _ = w8_exec
+        .step_generation_prefill_timed(&[decode(req_w8, 32)])
+        .unwrap();
+    let prefill_w8 = mock::launches();
+    assert_eq!(
+        prefill_w8
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+            .count(),
+        2
+    );
+    assert!(
+        !prefill_w8
+            .iter()
+            .any(|l| l.name == hc_cuda::DOWN_W8A16_SPLITK_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_W8A16_KERNEL)
+    );
+    assert_eq!(
+        prefill_w8
+            .iter()
+            .filter(|l| l.name == "hc_down_epilogue_kernel")
+            .count(),
+        2
+    );
+    w8_exec.commit(req_w8, 31).unwrap();
+
+    // CPU fallback quantization (no marlin_dense backend) + sibling hc_cuda auto-discovery.
+    let sibling_parent = Directory::new();
+    let sibling_kernels = sibling_parent.0.join("triton");
+    std::fs::create_dir_all(&sibling_kernels).unwrap();
+    for entry in std::fs::read_dir(&directory.0).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), sibling_kernels.join(entry.file_name())).unwrap();
+    }
+    super::hc_cuda::write_mock_pack(&sibling_parent.0.join("hc_cuda"));
+    let ctx_cpu_w8 = context();
+    mock::clear_launches();
+    let cpu_w8_exec = load_with(
+        &ctx_cpu_w8,
+        &package,
+        &Directory(sibling_kernels),
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            hc_kernels: HcKernels::FusedExact,
+            qwen_hc_cuda: QwenHcCudaMode::W8a16,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !mock::launches()
+            .iter()
+            .any(|l| l.name == marlin_dense::QUANTIZE_BF16_ROWS),
+        "without marlin_dense, W8A16 HC must use CPU quantize_w8a16_rows fallback"
+    );
+    assert!(
+        cpu_w8_exec
+            .tensors
+            .contains_key("layers.0.attn_hyper_connection.input_mix_weight_up.hc_w8a16_q")
+    );
+    assert_eq!(
+        cpu_w8_exec.footprint.weights - base_exec.footprint.weights,
+        expected_hc_w8_bytes
+    );
+
+    // 4) --qwen-fused-router-align: M=5 launches router_top10_align8_fused_e512_k10 (skipping
+    //    separate router_top10_cuda + marlin_moe_align8), M=32 falls back to unfused path.
+    for (small_gemm, expected_stride) in [
+        (SmallGemm::Fused, FUSED_MLP_N as u64),
+        (SmallGemm::Cublas, 512u64),
+    ] {
+        let ctx_fused = context();
+        let mut fused_exec = load_with(
+            &ctx_fused,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                pipeline_payload: true,
+                gemm: GemmBackend::MockCublas,
+                small_gemm,
+                moe_backend: MoeBackend::Marlin,
+                marlin_kernels: Some(marlin_dir.0.clone()),
+                moe_zero_copy_overlap: true,
+                router_cuda_kernels: Some(router_v11_dir.0.clone()),
+                qwen_fused_router_align: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        let req_f = fused_exec.acquire().unwrap();
+        fused_exec.initialize_fresh(req_f).unwrap();
+
+        mock::clear_launches();
+        let _ = fused_exec
+            .bench_step_generation(&[decode(req_f, 5)])
+            .unwrap();
+        let launches_m5 = mock::launches();
+        let fused_launch = launches_m5
+            .iter()
+            .find(|l| l.name == router_cuda::FUSED_ROUTER_ALIGN8_KERNEL)
+            .expect("M=5 must launch router_top10_align8_fused_e512_k10");
+        let expected_logits_addr = if small_gemm == SmallGemm::Fused {
+            fused_exec.scratch.small_gemm_fused.address()
+        } else {
+            fused_exec.scratch.router_logits[0].address()
+        };
+        assert_eq!(fused_launch.arguments[0], expected_logits_addr);
+        assert_eq!(fused_launch.arguments[6], expected_stride);
+        assert_eq!(fused_launch.arguments[7], 5);
+        assert_eq!(fused_launch.arguments[8], marlin::MAX_TOKENS_PADDED as u64);
+        assert_eq!(fused_launch.arguments[9], marlin::MAX_M_BLOCKS as u64);
+        assert!(
+            !launches_m5
+                .iter()
+                .any(|l| l.name == "router_top10_cuda" || l.name == "marlin_moe_align8"),
+            "fused router+align8 must skip separate router_top10_cuda and marlin_moe_align8"
+        );
+        fused_exec.commit(req_f, 4).unwrap();
+
+        mock::clear_launches();
+        let _ = fused_exec
+            .step_generation_prefill_timed(&[decode(req_f, 32)])
+            .unwrap();
+        let launches_m32 = mock::launches();
+        assert!(
+            !launches_m32
+                .iter()
+                .any(|l| l.name == router_cuda::FUSED_ROUTER_ALIGN8_KERNEL),
+            "M=32 (> 16) must not launch fused decode router+align8"
+        );
+        assert!(
+            launches_m32.iter().any(|l| l.name == "router_top10_cuda"),
+            "M=32 must fall back to router_top10_cuda"
+        );
+        assert!(
+            launches_m32.iter().any(|l| l.name == "marlin_moe_align8"),
+            "M=32 must fall back to marlin_moe_align8"
+        );
+        fused_exec.commit(req_f, 31).unwrap();
+    }
 }
 mod parallel_qsa;
 mod sampling;

@@ -25,11 +25,8 @@ pub(crate) const ALIGN_CHUNK256_KERNEL: &str = "marlin_moe_align8_chunk256";
 pub(super) const ALIGN_FAST_8_KERNEL: &str = "marlin_moe_align8_fast_e512_k10";
 pub(super) const ALIGN_FAST_16_KERNEL: &str = "marlin_moe_align16_fast_e512_k10";
 pub(super) const ALIGN_FAST_32_KERNEL: &str = "marlin_moe_align32_fast_e512_k10";
-#[allow(dead_code)]
 pub(super) const ALIGN_FAST_64_KERNEL: &str = "marlin_moe_align64_fast_e512_k10";
-#[allow(dead_code)]
 pub(super) const FUSED_ROUTER_ALIGN8_KERNEL: &str = "router_top10_align8_fused_e512_k10";
-#[allow(dead_code)]
 pub(super) const FUSED_ROUTER_ALIGN8_MAX_TOKENS: u32 = 16;
 const ALIGN_ARGS: &[(&str, &str)] = &[
     ("topk_ids", "*i32"),
@@ -226,12 +223,10 @@ impl<'ctx> RouterCudaBackend<'ctx> {
             && self.specs.contains_key(ALIGN_FAST_32_KERNEL)
     }
 
-    #[allow(dead_code)]
     pub fn has_fast_align_block(&self, block_size: u32) -> bool {
         Self::fast_align_kernel_name(block_size).is_ok_and(|name| self.specs.contains_key(name))
     }
 
-    #[allow(dead_code)]
     pub fn fast_align_max_tokens(&self, block_size: u32) -> Option<u32> {
         let name = Self::fast_align_kernel_name(block_size).ok()?;
         self.specs
@@ -239,7 +234,6 @@ impl<'ctx> RouterCudaBackend<'ctx> {
             .and_then(|spec| spec.constexprs.get("MAX_TOKENS").copied())
     }
 
-    #[allow(dead_code)]
     pub fn has_fused_router_align8(&self) -> bool {
         self.specs.contains_key(FUSED_ROUTER_ALIGN8_KERNEL)
     }
@@ -271,7 +265,7 @@ impl<'ctx> RouterCudaBackend<'ctx> {
         self.launch(stream, name, 1, arguments)
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn launch_fast_align(
         &self,
         stream: &Stream<'ctx>,
@@ -310,7 +304,7 @@ impl<'ctx> RouterCudaBackend<'ctx> {
         )
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn launch_fused_router_align8(
         &self,
         stream: &Stream<'ctx>,

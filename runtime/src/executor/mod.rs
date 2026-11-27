@@ -7,6 +7,8 @@ pub mod e1;
 mod gdn_cuda;
 pub mod generate;
 mod grid;
+pub(crate) mod hc_cuda;
+pub use hc_cuda::QwenHcCudaMode;
 pub mod inkling2;
 mod manifest;
 mod marlin;
@@ -893,16 +895,24 @@ impl QwenMoeBlockSize {
 
 /// Checks whether the loaded `router_cuda` pack supports fast alignment for the
 /// requested `marlin_max_block` and `max_flat_rows`.
-///
-/// Merge hook for Wave Q7b (`router_cuda` `align64` + `MAX_TOKENS=2048`): once
-/// `RouterCudaBackend::has_marlin_align_fast_64()` lands, gate `marlin_max_block >= 64`
-/// (and `flat > 1024`) on it here.
 fn router_cuda_supports_fast_align(
     rc: &router_cuda::RouterCudaBackend<'_>,
-    _marlin_max_block: u32,
-    _flat: usize,
+    marlin_max_block: u32,
+    flat: usize,
 ) -> bool {
-    rc.has_marlin_align_fast()
+    if !rc.has_marlin_align_fast() {
+        return false;
+    }
+    let required_blocks: &[u32] = match marlin_max_block {
+        64 => &[8, 16, 32, 64],
+        _ => &[8, 16, 32],
+    };
+    required_blocks.iter().all(|&block_size| {
+        rc.has_fast_align_block(block_size)
+            && rc
+                .fast_align_max_tokens(block_size)
+                .is_some_and(|max_tokens| flat <= max_tokens as usize)
+    })
 }
 
 /// Opt-in W8A16 dense projection family (`--int8-projections`, Wave Q3 / Wave Q6a / Unit AAA).
@@ -1015,6 +1025,18 @@ fn w8a16_copy_names(weight: &str) -> (String, String) {
         format!("{stem}.sm80_w8a16_q"),
         format!("{stem}.sm80_w8a16_scale"),
     )
+}
+
+fn hc_w8a16_copy_names(weight: &str) -> (String, String) {
+    let stem = weight.strip_suffix(".weight").unwrap_or(weight);
+    (
+        format!("{stem}.hc_w8a16_q"),
+        format!("{stem}.hc_w8a16_scale"),
+    )
+}
+
+fn hc_w8a16_resident_bytes(plan: &[(String, usize, usize)]) -> usize {
+    plan.iter().map(|(_, n, k)| n * (k + 4)).sum()
 }
 
 fn int8_projection_plan(
@@ -1334,6 +1356,14 @@ pub struct ExecutorOptions {
     /// Wave Q1b (`--qwen-fast-moe-align`): use `router_cuda`'s 1024-thread fast alignment even
     /// for `81..=256` chunks (auto-used above 256 or for `m16`/`m32`).
     pub qwen_fast_moe_align: bool,
+    /// Wave Q7a (`--qwen-fused-router-align`): fuse `router_top10_cuda` + `marlin_moe_align8`
+    /// into one `router_top10_align8_fused_e512_k10` launch for decode (`M <= 16`, `block_size == 8`).
+    pub qwen_fused_router_align: bool,
+    /// Wave Q5a (`--qwen-hc-cuda`): opt-in SM80 CUDA Hyper-Connections backend (`off`, `bf16`, `w8a16`).
+    pub qwen_hc_cuda: QwenHcCudaMode,
+    /// `tools/build_kernels.py --set hc_cuda` output for `--qwen-hc-cuda`.
+    /// Defaults to the sibling `hc_cuda` directory next to `--kernels`.
+    pub qwen_hc_cuda_kernels: Option<PathBuf>,
     /// Wave Q1b (`--qwen-prefill-last-logits`): during generation prefill, run `lm_head` +
     /// argmax/topk only on each request's last token (and skip completely on non-final chunks).
     pub qwen_prefill_last_logits: bool,
@@ -2885,8 +2915,10 @@ pub struct Layer0Executor<'ctx> {
     int8_projections_replace: bool,
     deferred_replaced_lm_head_bytes: Option<usize>,
     skinny_gemm: Option<skinny_gemm::SkinnyGemmBackend<'ctx>>,
+    hc_cuda: Option<hc_cuda::HcCudaBackend<'ctx>>,
     qwen_moe_block_size: QwenMoeBlockSize,
     qwen_fast_moe_align: bool,
+    qwen_fused_router_align: bool,
     qwen_prefill_last_logits: bool,
     qwen_slim_scratch: bool,
     moe_zero_copy_overlap: bool,
@@ -3312,6 +3344,44 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--qwen-fast-moe-align requires --moe-backend marlin or marlin-hybrid".to_owned(),
             ));
         }
+        if options.qwen_fused_router_align {
+            if !options.moe_zero_copy_overlap {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-fused-router-align requires --moe-zero-copy-overlap".to_owned(),
+                ));
+            }
+            if !matches!(options.moe_backend, MoeBackend::Marlin) {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-fused-router-align requires --moe-backend marlin".to_owned(),
+                ));
+            }
+        }
+        if !options.qwen_hc_cuda.is_enabled() && options.qwen_hc_cuda_kernels.is_some() {
+            return Err(ExecutorError::Manifest(
+                "--qwen-hc-cuda-kernels requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
+            ));
+        }
+        if options.qwen_hc_cuda.is_enabled() {
+            if options.hc_kernels != HcKernels::FusedExact {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-hc-cuda requires --hc-kernels fused-exact".to_owned(),
+                ));
+            }
+            if options.qwen_hc_cuda.uses_w8a16()
+                && options.int8_projections.contains(&Int8ProjectionFamily::Hc)
+            {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-hc-cuda w8a16 conflicts with --int8-projections hc".to_owned(),
+                ));
+            }
+            if options.int8_projections_replace
+                && options.int8_projections.contains(&Int8ProjectionFamily::Hc)
+            {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-hc-cuda conflicts with --int8-projections-replace on hc (BF16 HC weights must stay resident)".to_owned(),
+                ));
+            }
+        }
         if !options.qwen_skinny_bf16.is_enabled() && options.qwen_skinny_bf16_kernels.is_some() {
             return Err(ExecutorError::Manifest(
                 "--qwen-skinny-bf16-kernels requires --qwen-skinny-bf16 scalar|tc-reg|auto"
@@ -3365,6 +3435,21 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .tensor_metadata_with_host(name, options.host_tensors.as_deref())
                     .is_some()
         });
+        let hc_w8a16_plan = if options.qwen_hc_cuda.uses_w8a16() {
+            int8_projection_plan(&layers, head, &[Int8ProjectionFamily::Hc], |name| {
+                package
+                    .tensor_metadata_with_host(name, options.host_tensors.as_deref())
+                    .is_some()
+            })
+        } else {
+            Vec::new()
+        };
+        let hc_w8a16_bytes = hc_w8a16_resident_bytes(&hc_w8a16_plan);
+        let hc_cuda_scratch = if options.qwen_hc_cuda.is_enabled() {
+            hc_cuda::HcCudaBackend::device_bytes()
+        } else {
+            0
+        };
         let defer_lm_head = options.int8_projections_replace
             && options.defer_replaced_lm_head_drop
             && int8_plan
@@ -3538,6 +3623,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .sum::<usize>()
             + marlin_repack
             + marlin_dense_repack
+            + hc_w8a16_bytes
             + if options.shared_int8 {
                 layers.len() * SHARED_INT8_LAYER_BYTES
             } else {
@@ -3585,7 +3671,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             },
             step_scratch: Scratch::device_bytes(scratch_cfg)
                 + marlin_scratch
-                + marlin_dense_scratch,
+                + marlin_dense_scratch
+                + hc_cuda_scratch,
             layer_inputs: if options.layer_inputs {
                 LayerInputs::device_bytes(layers.len(), flat)
             } else {
@@ -4316,6 +4403,57 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
+        let hc_cuda = if options.qwen_hc_cuda.is_enabled() {
+            let directory = options.qwen_hc_cuda_kernels.clone().unwrap_or_else(|| {
+                kernels_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("hc_cuda")
+            });
+            Some(hc_cuda::HcCudaBackend::load(
+                ctx,
+                &directory,
+                options.qwen_hc_cuda,
+            )?)
+        } else {
+            None
+        };
+        if options.qwen_hc_cuda.uses_w8a16() {
+            let gpu_quantizer = marlin_dense
+                .as_ref()
+                .filter(|backend| backend.has_quantize_bf16_rows());
+            let mut used_gpu = false;
+            for (name, n, k) in &hc_w8a16_plan {
+                let (q_name, scale_name) = hc_w8a16_copy_names(name);
+                let weight_buf = match tensors.get(name) {
+                    Some(TensorBuffer::Bf16(buf)) => buf.share(),
+                    _ => return Err(ExecutorError::MissingTensor(name.clone())),
+                };
+                if let Some(backend) = gpu_quantizer
+                    && weight_buf.len() == n * k
+                {
+                    let (quantized, scales) =
+                        backend.quantize_bf16_rows_to_i8(&stream, &weight_buf, *n, *k)?;
+                    tensors.insert(q_name, TensorBuffer::I8(quantized));
+                    tensors.insert(scale_name, TensorBuffer::F32(scales));
+                    used_gpu = true;
+                } else {
+                    quantize_bf16_tensor(
+                        ctx,
+                        &stream,
+                        &mut tensors,
+                        name,
+                        &q_name,
+                        &scale_name,
+                        *n,
+                        *k,
+                    )?;
+                }
+            }
+            if used_gpu {
+                stream.synchronize()?;
+            }
+        }
         if options.shared_int8 {
             for variant in [W8A16_GEMV_VARIANT, W8A16_GEMV_SILU_VARIANT] {
                 if !kernels["w8a16_gemm"]
@@ -4385,9 +4523,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .as_ref()
                 .is_some_and(|rc| router_cuda_supports_fast_align(rc, marlin_max_block, flat));
             if !has_fast {
+                let required_pack = if marlin_max_block >= 64 || flat > 1024 {
+                    "11-kernel router_cuda pack (align64 / MAX_TOKENS=2048)"
+                } else {
+                    "9-kernel router_cuda pack"
+                };
                 return Err(ExecutorError::Manifest(format!(
                     "max_step_tokens={flat} / qwen_moe_block_size={:?} / qwen_fast_moe_align={} \
-                     with Marlin MoE requires the 9-kernel router_cuda pack (rebuild router_cuda)",
+                     with Marlin MoE requires the {required_pack} (rebuild router_cuda)",
                     options.qwen_moe_block_size, options.qwen_fast_moe_align
                 )));
             }
@@ -4405,6 +4548,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                     marlin::ALIGN_CHUNK256_KERNEL
                 )));
             }
+        }
+        if options.qwen_fused_router_align
+            && !router_cuda
+                .as_ref()
+                .is_some_and(router_cuda::RouterCudaBackend::has_fused_router_align8)
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "--qwen-fused-router-align requires `{}` in router_cuda (rebuild router_cuda)",
+                router_cuda::FUSED_ROUTER_ALIGN8_KERNEL
+            )));
         }
         let (moe_aux, moe_aux_blas_workspace) = if options.moe_zero_copy_overlap {
             let aux_stream = ctx.stream()?;
@@ -4688,8 +4841,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 int8_projections_replace: options.int8_projections_replace,
                 deferred_replaced_lm_head_bytes,
                 skinny_gemm,
+                hc_cuda,
                 qwen_moe_block_size: options.qwen_moe_block_size,
                 qwen_fast_moe_align: options.qwen_fast_moe_align,
+                qwen_fused_router_align: options.qwen_fused_router_align,
                 qwen_prefill_last_logits: options.qwen_prefill_last_logits,
                 qwen_slim_scratch: options.qwen_slim_scratch,
                 moe_zero_copy_overlap: options.moe_zero_copy_overlap,
@@ -8281,7 +8436,141 @@ impl<'ctx> Layer0Executor<'ctx> {
         down_n: u32,
         output: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
-        if self.hc_kernels == HcKernels::FusedExact {
+        if let Some(hc) = &self.hc_cuda {
+            let norm_arg = self.tensor(norm_weight)?.as_arg();
+            self.timed(
+                || hc_cuda::COMBINE_NORM_KERNEL.to_owned(),
+                || {
+                    hc.launch_combine_norm(
+                        &self.stream,
+                        streams.clone(),
+                        block.clone(),
+                        injection.clone(),
+                        has_pending.clone(),
+                        norm_arg.clone(),
+                        combined.as_arg(),
+                        self.scratch.normed.as_arg(),
+                        combine,
+                        RMS_EPS,
+                        tokens,
+                    )
+                },
+            )?;
+            if tokens <= hc_cuda::HC_CUDA_MAX_M {
+                match hc.mode() {
+                    QwenHcCudaMode::Bf16 => {
+                        let down_buf = match self.tensor(down_weight)? {
+                            TensorBuffer::Bf16(buf) => buf,
+                            _ => return Err(ExecutorError::MissingTensor(down_weight.to_owned())),
+                        };
+                        let up_buf = match self.tensor(up_weight)? {
+                            TensorBuffer::Bf16(buf) => buf,
+                            _ => return Err(ExecutorError::MissingTensor(up_weight.to_owned())),
+                        };
+                        self.timed(
+                            || hc_cuda::DOWN_BF16_SPLITK_KERNEL.to_owned(),
+                            || {
+                                hc.launch_down_bf16_splitk(
+                                    &self.stream,
+                                    &self.scratch.normed,
+                                    down_buf,
+                                    tokens,
+                                    down_n,
+                                    HC_WIDTH as u32,
+                                )
+                            },
+                        )?;
+                        self.timed(
+                            || hc_cuda::DOWN_REDUCE_EPILOGUE_KERNEL.to_owned(),
+                            || {
+                                hc.launch_down_reduce_epilogue(
+                                    &self.stream,
+                                    &self.scratch.lowrank,
+                                    &self.scratch.pending_injection,
+                                    tokens,
+                                    down_n,
+                                )
+                            },
+                        )?;
+                        self.timed(
+                            || hc_cuda::UP_GATED_MIX_BF16_KERNEL.to_owned(),
+                            || {
+                                hc.launch_up_gated_mix_bf16(
+                                    &self.stream,
+                                    &self.scratch.lowrank,
+                                    up_buf,
+                                    &self.scratch.normed,
+                                    output,
+                                    tokens,
+                                )
+                            },
+                        )?;
+                    }
+                    QwenHcCudaMode::W8a16 => {
+                        let (down_q_name, down_scale_name) = hc_w8a16_copy_names(down_weight);
+                        let (up_q_name, up_scale_name) = hc_w8a16_copy_names(up_weight);
+                        let down_q = match self.tensor(&down_q_name)? {
+                            TensorBuffer::I8(buf) => buf,
+                            _ => return Err(ExecutorError::MissingTensor(down_q_name)),
+                        };
+                        let down_scales = match self.tensor(&down_scale_name)? {
+                            TensorBuffer::F32(buf) => buf,
+                            _ => return Err(ExecutorError::MissingTensor(down_scale_name)),
+                        };
+                        let up_q = match self.tensor(&up_q_name)? {
+                            TensorBuffer::I8(buf) => buf,
+                            _ => return Err(ExecutorError::MissingTensor(up_q_name)),
+                        };
+                        let up_scales = match self.tensor(&up_scale_name)? {
+                            TensorBuffer::F32(buf) => buf,
+                            _ => return Err(ExecutorError::MissingTensor(up_scale_name)),
+                        };
+                        self.timed(
+                            || hc_cuda::DOWN_W8A16_SPLITK_KERNEL.to_owned(),
+                            || {
+                                hc.launch_down_w8a16_splitk(
+                                    &self.stream,
+                                    &self.scratch.normed,
+                                    down_q,
+                                    down_scales,
+                                    tokens,
+                                    down_n,
+                                    HC_WIDTH as u32,
+                                )
+                            },
+                        )?;
+                        self.timed(
+                            || hc_cuda::DOWN_REDUCE_EPILOGUE_KERNEL.to_owned(),
+                            || {
+                                hc.launch_down_reduce_epilogue(
+                                    &self.stream,
+                                    &self.scratch.lowrank,
+                                    &self.scratch.pending_injection,
+                                    tokens,
+                                    down_n,
+                                )
+                            },
+                        )?;
+                        self.timed(
+                            || hc_cuda::UP_GATED_MIX_W8A16_KERNEL.to_owned(),
+                            || {
+                                hc.launch_up_gated_mix_w8a16(
+                                    &self.stream,
+                                    &self.scratch.lowrank,
+                                    up_q,
+                                    up_scales,
+                                    &self.scratch.normed,
+                                    output,
+                                    tokens,
+                                )
+                            },
+                        )?;
+                    }
+                    QwenHcCudaMode::Off => unreachable!("hc_cuda is only loaded when enabled"),
+                }
+                return Ok(());
+            }
+        } else if self.hc_kernels == HcKernels::FusedExact {
             self.launch(
                 "hc_combine_norm",
                 tokens,
@@ -9277,7 +9566,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             )?;
         }
         self.set_timing_section(perf::TimingSection::Moe);
-        self.launch_routed_experts(layer, batch, input)?;
+        self.launch_routed_experts(layer, batch, input, false)?;
         self.launch_shared_expert(layer, batch, input, fused_mlp)?;
         if !fused_mlp {
             self.gemm(
@@ -9450,6 +9739,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         if !fused_mlp {
             self.gemm(input, &name("gate.weight"), router_logits, batch, 512, 2560)?;
         }
+        let block_size = self.qwen_moe_block_size.select_for_batch(batch);
+        let mut already_aligned = false;
         if let Some(rc) = &self.router_cuda {
             let (logits_arg, logits_stride) =
                 if let Some(override_logits) = self.perf_router_logits.get(position) {
@@ -9459,19 +9750,47 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     (router_logits.as_arg(), 512)
                 };
-            self.timed(
-                || "router_top10_cuda".to_owned(),
-                || {
-                    rc.launch_router_top10(
-                        &self.stream,
-                        logits_arg,
-                        logits_stride,
-                        &self.scratch.router_ids,
-                        &self.scratch.router_weights,
-                        batch,
-                    )
-                },
-            )?;
+            if self.qwen_fused_router_align
+                && batch <= router_cuda::FUSED_ROUTER_ALIGN8_MAX_TOKENS
+                && block_size == 8
+                && !self.scratch.diagnostics
+                && self.moe_backend.use_marlin_for(batch)
+                && rc.has_fused_router_align8()
+            {
+                self.timed(
+                    || router_cuda::FUSED_ROUTER_ALIGN8_KERNEL.to_owned(),
+                    || {
+                        rc.launch_fused_router_align8(
+                            &self.stream,
+                            logits_arg,
+                            logits_stride,
+                            &self.scratch.router_ids,
+                            &self.scratch.router_weights,
+                            &self.scratch.sorted_expert_pairs,
+                            &self.scratch.expert_block_ids,
+                            &self.scratch.expert_block_count,
+                            batch,
+                            marlin::MAX_TOKENS_PADDED as u32,
+                            marlin::MAX_M_BLOCKS as u32,
+                        )
+                    },
+                )?;
+                already_aligned = true;
+            } else {
+                self.timed(
+                    || "router_top10_cuda".to_owned(),
+                    || {
+                        rc.launch_router_top10(
+                            &self.stream,
+                            logits_arg,
+                            logits_stride,
+                            &self.scratch.router_ids,
+                            &self.scratch.router_weights,
+                            batch,
+                        )
+                    },
+                )?;
+            }
         } else {
             self.launch(
                 "router_top10",
@@ -9498,7 +9817,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             )?;
         }
         self.set_timing_section(perf::TimingSection::Moe);
-        self.launch_routed_experts(layer, batch, input)
+        self.launch_routed_experts(layer, batch, input, already_aligned)
     }
 
     fn launch_routed_experts(
@@ -9506,6 +9825,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         layer: u32,
         batch: u32,
         input: &DeviceBuffer<'ctx, u16>,
+        already_aligned: bool,
     ) -> Result<(), ExecutorError> {
         let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
         // `batch` is the step's total token count M. The hybrid backend
@@ -9513,7 +9833,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         // count, so each captured bucket freezes the right branch.
         if self.moe_backend.use_marlin_for(batch) {
             let marlin = self.marlin.as_ref().expect("Marlin backend loaded");
-            self.launch_marlin_experts(marlin, layer, batch, input)?;
+            self.launch_marlin_experts(marlin, layer, batch, input, already_aligned)?;
         } else {
             let gate_up_build = self.moe_build("nvfp4_gate_up", batch);
             let down_build = self.moe_build("nvfp4_down", batch);
@@ -9853,6 +10173,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         layer: u32,
         batch: u32,
         input: &DeviceBuffer<'ctx, u16>,
+        already_aligned: bool,
     ) -> Result<(), ExecutorError> {
         // Pure Marlin replaced the package tensors in place; the hybrid
         // keeps the ModelOpt originals for its Triton M == 1 path and
@@ -9867,79 +10188,82 @@ impl<'ctx> Layer0Executor<'ctx> {
         let use_fast_align = batch as usize > 256
             || block_size > 8
             || (self.qwen_fast_moe_align && batch as usize > MAX_STEP_TOKENS);
-        if use_fast_align {
-            let max_padded =
-                marlin::max_tokens_padded_for_block(self.max_flat_rows, block_size as usize)
-                    .min(self.scratch.sorted_expert_pairs.len());
-            let max_blocks =
-                marlin::max_m_blocks_for_block(self.max_flat_rows, block_size as usize)
-                    .min(self.scratch.expert_block_ids.len());
-            let align_args = [
-                self.scratch.router_ids.as_arg(),
-                self.scratch.sorted_expert_pairs.as_arg(),
-                self.scratch.expert_block_ids.as_arg(),
-                self.scratch.expert_block_count.as_arg(),
-                (batch as i32).into(),
-                (max_padded as i32).into(),
-                (max_blocks as i32).into(),
-            ];
-            let kname = router_cuda::RouterCudaBackend::fast_align_kernel_name(block_size)?;
-            self.timed(
-                || kname.to_owned(),
-                || {
-                    if let Some(rc) = &self.router_cuda {
-                        rc.launch_marlin_align_fast(&self.stream, block_size, &align_args)
-                    } else {
-                        Err(ExecutorError::Manifest(format!(
-                            "batch={batch} block_size={block_size} requires `{kname}` in router_cuda"
-                        )))
-                    }
-                },
-            )?;
-        } else if batch as usize > MAX_STEP_TOKENS {
-            let align_args = [
-                self.scratch.router_ids.as_arg(),
-                self.scratch.sorted_expert_pairs.as_arg(),
-                self.scratch.expert_block_ids.as_arg(),
-                self.scratch.expert_block_count.as_arg(),
-                (batch as i32).into(),
-                (marlin.max_tokens_padded() as i32).into(),
-                (marlin.max_m_blocks() as i32).into(),
-            ];
-            self.timed(
-                || marlin::ALIGN_CHUNK256_KERNEL.to_owned(),
-                || {
-                    if marlin.has_align_chunk256() {
-                        marlin.launch_align_chunk256(&self.stream, &align_args)
-                    } else if let Some(rc) = &self.router_cuda {
-                        rc.launch_marlin_align_chunk256(&self.stream, &align_args)
-                    } else {
-                        Err(ExecutorError::Manifest(format!(
-                            "batch={batch} (> {MAX_STEP_TOKENS}) requires `{}` in marlin_moe or router_cuda",
-                            marlin::ALIGN_CHUNK256_KERNEL
-                        )))
-                    }
-                },
-            )?;
-        } else {
-            self.timed(
-                || self.moe_align.kernel().to_owned(),
-                || {
-                    marlin.launch_align(
-                        &self.stream,
-                        self.moe_align,
-                        &[
-                            self.scratch.router_ids.as_arg(),
-                            self.scratch.sorted_expert_pairs.as_arg(),
-                            self.scratch.expert_block_ids.as_arg(),
-                            self.scratch.expert_block_count.as_arg(),
-                            (batch as i32).into(),
-                            (marlin::MAX_TOKENS_PADDED as i32).into(),
-                            (marlin::MAX_M_BLOCKS as i32).into(),
-                        ],
-                    )
-                },
-            )?;
+        if !already_aligned {
+            if use_fast_align {
+                let max_padded =
+                    marlin::max_tokens_padded_for_block(self.max_flat_rows, block_size as usize)
+                        .min(self.scratch.sorted_expert_pairs.len());
+                let max_blocks =
+                    marlin::max_m_blocks_for_block(self.max_flat_rows, block_size as usize)
+                        .min(self.scratch.expert_block_ids.len());
+                let kname = router_cuda::RouterCudaBackend::fast_align_kernel_name(block_size)?;
+                self.timed(
+                    || kname.to_owned(),
+                    || {
+                        if let Some(rc) = &self.router_cuda {
+                            rc.launch_fast_align(
+                                &self.stream,
+                                block_size,
+                                &self.scratch.router_ids,
+                                &self.scratch.sorted_expert_pairs,
+                                &self.scratch.expert_block_ids,
+                                &self.scratch.expert_block_count,
+                                batch,
+                                max_padded as u32,
+                                max_blocks as u32,
+                            )
+                        } else {
+                            Err(ExecutorError::Manifest(format!(
+                                "batch={batch} block_size={block_size} requires `{kname}` in router_cuda"
+                            )))
+                        }
+                    },
+                )?;
+            } else if batch as usize > MAX_STEP_TOKENS {
+                let align_args = [
+                    self.scratch.router_ids.as_arg(),
+                    self.scratch.sorted_expert_pairs.as_arg(),
+                    self.scratch.expert_block_ids.as_arg(),
+                    self.scratch.expert_block_count.as_arg(),
+                    (batch as i32).into(),
+                    (marlin.max_tokens_padded() as i32).into(),
+                    (marlin.max_m_blocks() as i32).into(),
+                ];
+                self.timed(
+                    || marlin::ALIGN_CHUNK256_KERNEL.to_owned(),
+                    || {
+                        if marlin.has_align_chunk256() {
+                            marlin.launch_align_chunk256(&self.stream, &align_args)
+                        } else if let Some(rc) = &self.router_cuda {
+                            rc.launch_marlin_align_chunk256(&self.stream, &align_args)
+                        } else {
+                            Err(ExecutorError::Manifest(format!(
+                                "batch={batch} (> {MAX_STEP_TOKENS}) requires `{}` in marlin_moe or router_cuda",
+                                marlin::ALIGN_CHUNK256_KERNEL
+                            )))
+                        }
+                    },
+                )?;
+            } else {
+                self.timed(
+                    || self.moe_align.kernel().to_owned(),
+                    || {
+                        marlin.launch_align(
+                            &self.stream,
+                            self.moe_align,
+                            &[
+                                self.scratch.router_ids.as_arg(),
+                                self.scratch.sorted_expert_pairs.as_arg(),
+                                self.scratch.expert_block_ids.as_arg(),
+                                self.scratch.expert_block_count.as_arg(),
+                                (batch as i32).into(),
+                                (marlin::MAX_TOKENS_PADDED as i32).into(),
+                                (marlin::MAX_M_BLOCKS as i32).into(),
+                            ],
+                        )
+                    },
+                )?;
+            }
         }
         self.launch_marlin_gemm(
             marlin,

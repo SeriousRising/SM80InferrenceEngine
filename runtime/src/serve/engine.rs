@@ -31,9 +31,9 @@ use crate::executor::{
     DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorError, ExecutorOptions,
     GdnKernels, GemmBackend, GemmFamily, HcKernels, Int8ProjectionFamily, Layer0Executor,
     MAX_LARGE_STEP_TOKENS, MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend,
-    QsaDecodeCudaSplits, QwenMoeBlockSize, Request, SkinnyBf16Mode, SmallGemm, W8A16_LM_HEAD_BYTES,
-    W8a16Backend, open_host_tensors_cached, open_host_tensors_from_manifest_cached,
-    pp_layer_ranges,
+    QsaDecodeCudaSplits, QwenHcCudaMode, QwenMoeBlockSize, Request, SkinnyBf16Mode, SmallGemm,
+    W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors_cached,
+    open_host_tensors_from_manifest_cached, pp_layer_ranges,
 };
 use crate::host_tensors::{MappedFile, VerifiedHostCache};
 use crate::ple::PrefetchRequest;
@@ -401,6 +401,9 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-moe-block-size 8|16|32|64|auto|auto64  opt-in Marlin NVFP4 MoE tile block size for Qwen prefill (requires --marlin-moe-fast; default 8)\n\
  --qwen-moe-m32-n256          prefer N256 for Qwen M32/M64 Marlin NVFP4 MoE tiles (requires --qwen-moe-block-size 32|64|auto|auto64; default off)\n\
  --qwen-fast-moe-align        use 1024-thread E=512 K=10 fast MoE align kernels from router_cuda (opt-in; default off)\n\
+ --qwen-fused-router-align    fuse decode router_top10_cuda + marlin_moe_align8 into one router_cuda kernel at M<=16 (requires --moe-zero-copy-overlap and --moe-backend marlin; default off)\n\
+ --qwen-hc-cuda off|bf16|w8a16  opt-in SM80 CUDA Hyper-Connections kernels (requires --hc-kernels fused-exact; default off)\n\
+ --qwen-hc-cuda-kernels DIR   build_kernels.py --set hc_cuda output (defaults to sibling hc_cuda)\n\
  --qwen-prefill-last-logits   compute Qwen prefill lm_head/argmax only on final chunk's last row per request (opt-in; default off)\n\
  --qwen-slim-scratch          share QSA step scratch across layers and skip capture/isolated scratch for large Qwen chunks (opt-in; auto >256)\n\
  --qwen-skinny-bf16 off|scalar|tc-reg|auto  opt-in skinny-M SM80 BF16 GEMM kernels for Qwen decode (requires --gemm cublas; default off)\n\
@@ -470,6 +473,7 @@ impl EngineConfig {
             "--cublaslt-autotune-startup" => self.options.cublaslt_autotune_startup = true,
             "--qwen-moe-m32-n256" => self.options.qwen_moe_m32_n256 = true,
             "--qwen-fast-moe-align" => self.options.qwen_fast_moe_align = true,
+            "--qwen-fused-router-align" => self.options.qwen_fused_router_align = true,
             "--qwen-prefill-last-logits" => self.options.qwen_prefill_last_logits = true,
             "--qwen-slim-scratch" => self.options.qwen_slim_scratch = true,
             "--int8-projections-replace" => self.options.int8_projections_replace = true,
@@ -617,6 +621,8 @@ impl EngineConfig {
             | "--topk-cuda-kernels"
             | "--marlin-dense-tiles"
             | "--qwen-moe-block-size"
+            | "--qwen-hc-cuda"
+            | "--qwen-hc-cuda-kernels"
             | "--qwen-skinny-bf16"
             | "--qwen-skinny-bf16-kernels"
             | "--int8-projections"
@@ -810,6 +816,10 @@ impl EngineConfig {
             }
             "--qwen-moe-block-size" => {
                 self.options.qwen_moe_block_size = QwenMoeBlockSize::parse(&value)?
+            }
+            "--qwen-hc-cuda" => self.options.qwen_hc_cuda = QwenHcCudaMode::parse(&value)?,
+            "--qwen-hc-cuda-kernels" => {
+                self.options.qwen_hc_cuda_kernels = Some(PathBuf::from(value))
             }
             "--qwen-skinny-bf16" => self.options.qwen_skinny_bf16 = SkinnyBf16Mode::parse(&value)?,
             "--qwen-skinny-bf16-kernels" => {
@@ -1268,6 +1278,41 @@ impl EngineConfig {
             return Err(
                 "--qwen-fast-moe-align requires --moe-backend marlin|marlin-hybrid".to_owned(),
             );
+        }
+        if self.options.qwen_fused_router_align {
+            if !self.options.moe_zero_copy_overlap {
+                return Err("--qwen-fused-router-align requires --moe-zero-copy-overlap".to_owned());
+            }
+            if !matches!(self.options.moe_backend, MoeBackend::Marlin) {
+                return Err("--qwen-fused-router-align requires --moe-backend marlin".to_owned());
+            }
+        }
+        if !self.options.qwen_hc_cuda.is_enabled() && self.options.qwen_hc_cuda_kernels.is_some() {
+            return Err("--qwen-hc-cuda-kernels requires --qwen-hc-cuda bf16 or w8a16".to_owned());
+        }
+        if self.options.qwen_hc_cuda.is_enabled() {
+            if self.options.hc_kernels != HcKernels::FusedExact {
+                return Err("--qwen-hc-cuda requires --hc-kernels fused-exact".to_owned());
+            }
+            if self.options.qwen_hc_cuda.uses_w8a16()
+                && self
+                    .options
+                    .int8_projections
+                    .contains(&Int8ProjectionFamily::Hc)
+            {
+                return Err("--qwen-hc-cuda w8a16 conflicts with --int8-projections hc".to_owned());
+            }
+            if self.options.int8_projections_replace
+                && self
+                    .options
+                    .int8_projections
+                    .contains(&Int8ProjectionFamily::Hc)
+            {
+                return Err(
+                    "--qwen-hc-cuda conflicts with --int8-projections-replace on hc (BF16 HC weights must stay resident)"
+                        .to_owned(),
+                );
+            }
         }
         if self.options.qwen_skinny_bf16.is_enabled()
             && !matches!(self.options.gemm, GemmBackend::Cublas { .. })
@@ -7919,6 +7964,9 @@ mod tests {
         assert_eq!(default.options.qwen_moe_block_size, QwenMoeBlockSize::M8);
         assert!(!default.options.qwen_moe_m32_n256);
         assert!(!default.options.qwen_fast_moe_align);
+        assert!(!default.options.qwen_fused_router_align);
+        assert_eq!(default.options.qwen_hc_cuda, QwenHcCudaMode::Off);
+        assert!(default.options.qwen_hc_cuda_kernels.is_none());
         assert!(!default.options.qwen_prefill_last_logits);
         assert!(!default.options.qwen_slim_scratch);
         assert_eq!(default.options.qwen_skinny_bf16, SkinnyBf16Mode::Off);
@@ -7929,6 +7977,9 @@ mod tests {
             "--qwen-moe-block-size",
             "--qwen-moe-m32-n256",
             "--qwen-fast-moe-align",
+            "--qwen-fused-router-align",
+            "--qwen-hc-cuda",
+            "--qwen-hc-cuda-kernels",
             "--qwen-prefill-last-logits",
             "--qwen-slim-scratch",
             "--qwen-skinny-bf16",
@@ -7945,8 +7996,11 @@ mod tests {
         let full = parse(&[
             "--gemm",
             "cublas",
+            "--hc-kernels",
+            "fused-exact",
             "--moe-backend",
             "marlin",
+            "--moe-zero-copy-overlap",
             "--marlin-moe-fast",
             "--w8a16-backend",
             "marlin",
@@ -7958,6 +8012,11 @@ mod tests {
             "auto",
             "--qwen-moe-m32-n256",
             "--qwen-fast-moe-align",
+            "--qwen-fused-router-align",
+            "--qwen-hc-cuda",
+            "w8a16",
+            "--qwen-hc-cuda-kernels",
+            "/tmp/hc_cuda",
             "--qwen-prefill-last-logits",
             "--qwen-slim-scratch",
             "--qwen-skinny-bf16",
@@ -7973,6 +8032,12 @@ mod tests {
         assert_eq!(full.options.qwen_moe_block_size, QwenMoeBlockSize::Auto);
         assert!(full.options.qwen_moe_m32_n256);
         assert!(full.options.qwen_fast_moe_align);
+        assert!(full.options.qwen_fused_router_align);
+        assert_eq!(full.options.qwen_hc_cuda, QwenHcCudaMode::W8a16);
+        assert_eq!(
+            full.options.qwen_hc_cuda_kernels,
+            Some(PathBuf::from("/tmp/hc_cuda"))
+        );
         assert!(full.options.qwen_prefill_last_logits);
         assert!(full.options.qwen_slim_scratch);
         assert_eq!(full.options.qwen_skinny_bf16, SkinnyBf16Mode::Auto);
@@ -7986,6 +8051,34 @@ mod tests {
         assert!(parse(&["--qwen-moe-block-size", "32"]).is_err());
         assert!(parse(&["--qwen-moe-m32-n256"]).is_err());
         assert!(parse(&["--qwen-fast-moe-align"]).is_err());
+        assert!(parse(&["--qwen-fused-router-align"]).is_err());
+        assert!(parse(&["--moe-zero-copy-overlap", "--qwen-fused-router-align"]).is_err());
+        assert!(
+            parse(&[
+                "--moe-zero-copy-overlap",
+                "--moe-backend",
+                "marlin-hybrid",
+                "--qwen-fused-router-align",
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--qwen-hc-cuda", "bf16"]).is_err());
+        assert!(parse(&["--qwen-hc-cuda-kernels", "/tmp/hc_cuda"]).is_err());
+        assert!(
+            parse(&[
+                "--hc-kernels",
+                "fused-exact",
+                "--qwen-hc-cuda",
+                "w8a16",
+                "--w8a16-backend",
+                "marlin",
+                "--int8-projections",
+                "hc",
+            ])
+            .err()
+            .unwrap()
+            .contains("conflicts with --int8-projections hc")
+        );
         assert!(parse(&["--qwen-skinny-bf16", "auto"]).is_err());
         assert!(parse(&["--qwen-skinny-bf16-kernels", "/tmp/x"]).is_err());
         assert!(parse(&["--int8-projections", "all"]).is_err());

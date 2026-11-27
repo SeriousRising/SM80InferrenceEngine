@@ -297,6 +297,50 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         self.preprocess_specs.contains_key(QUANTIZE_BF16_ROWS)
     }
 
+    /// Quantizes a device-resident BF16 `[size_n, size_k]` weight into row-major
+    /// signed int8 `[size_n, size_k]` and per-row FP32 scales `[size_n]` on the GPU
+    /// (zero host round-trip, zero Marlin repacking).
+    pub fn quantize_bf16_rows_to_i8(
+        &self,
+        stream: &Stream<'ctx>,
+        weight: &DeviceBuffer<'ctx, u16>,
+        size_n: usize,
+        size_k: usize,
+    ) -> Result<(DeviceBuffer<'ctx, i8>, DeviceBuffer<'ctx, f32>), ExecutorError> {
+        if !self.has_quantize_bf16_rows() {
+            return Err(ExecutorError::Manifest(format!(
+                "Marlin dense kernel set is missing {QUANTIZE_BF16_ROWS}; rebuild marlin_dense"
+            )));
+        }
+        if size_n == 0
+            || size_k == 0
+            || !size_k.is_multiple_of(16)
+            || size_n > i32::MAX as usize
+            || size_k > i32::MAX as usize
+            || size_n.checked_mul(size_k) != Some(weight.len())
+        {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "invalid Marlin dense BF16 quantization inputs [{size_n}, {size_k}] for buffer of {} elements",
+                weight.len()
+            )));
+        }
+        let quantized = self.context.allocate::<i8>(weight.len())?;
+        let scales = self.context.allocate::<f32>(size_n)?;
+        self.launch_preprocess(
+            stream,
+            QUANTIZE_BF16_ROWS,
+            LaunchConfig::one_dimensional(size_n as u32, 128),
+            &[
+                weight.as_arg(),
+                quantized.as_arg(),
+                scales.as_arg(),
+                (size_n as i32).into(),
+                (size_k as i32).into(),
+            ],
+        )?;
+        Ok((quantized, scales))
+    }
+
     /// Quantizes a device-resident BF16 [N, K] weight and installs its
     /// Marlin weight and scales under the suffixed names used by repack_tensor.
     pub fn quantize_and_repack_bf16_tensor(
@@ -326,20 +370,7 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
                 "invalid Marlin dense BF16 quantization inputs for {weight_name} [{size_n}, {size_k}]"
             )));
         }
-        let quantized = self.context.allocate::<i8>(weight.len())?;
-        let scales = self.context.allocate::<f32>(size_n)?;
-        self.launch_preprocess(
-            stream,
-            QUANTIZE_BF16_ROWS,
-            LaunchConfig::one_dimensional(size_n as u32, 128),
-            &[
-                weight.as_arg(),
-                quantized.as_arg(),
-                scales.as_arg(),
-                (size_n as i32).into(),
-                (size_k as i32).into(),
-            ],
-        )?;
+        let (quantized, scales) = self.quantize_bf16_rows_to_i8(stream, weight, size_n, size_k)?;
 
         let mut staging = HashMap::from([
             (weight_name.to_owned(), TensorBuffer::I8(quantized)),
@@ -793,6 +824,28 @@ mod tests {
                 .count(),
             3
         );
+
+        // Row-major quantize_bf16_rows_to_i8 launches only QUANTIZE_BF16_ROWS with zero
+        // Marlin repacking and zero host copies.
+        mock::clear_launches();
+        mock::clear_calls();
+        let (q_rows, s_rows) = backend
+            .quantize_bf16_rows_to_i8(&stream, &weight, 3, 16)
+            .unwrap();
+        assert_eq!(q_rows.len(), 3 * 16);
+        assert_eq!(s_rows.len(), 3);
+        let row_launches = mock::launches();
+        assert_eq!(row_launches.len(), 1);
+        assert_eq!(row_launches[0].name, QUANTIZE_BF16_ROWS);
+        assert_eq!(row_launches[0].grid, [3, 1, 1]);
+        assert_eq!(row_launches[0].block, [128, 1, 1]);
+        assert_eq!(
+            row_launches[0].arguments,
+            vec![weight.address(), q_rows.address(), s_rows.address(), 3, 16]
+        );
+        let row_calls = mock::calls();
+        assert!(!row_calls.contains(&Operation::CopyDeviceToHost));
+        assert!(!row_calls.contains(&Operation::CopyHostToDevice));
     }
 
     #[test]

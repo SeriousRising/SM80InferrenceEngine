@@ -72,6 +72,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "marlin_moe_align8_fast_e512_k10"
         | "marlin_moe_align16_fast_e512_k10"
         | "marlin_moe_align32_fast_e512_k10"
+        | "marlin_moe_align64_fast_e512_k10"
         | "marlin_nvfp4_m8_k128_n128_t256"
         | "marlin_nvfp4_m8_k64_n128_t128"
         | "marlin_nvfp4_m8_k128_n64_t128"
@@ -79,7 +80,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "silu_and_mul_strided_bf16"
         | "moe_reduce_shared_gate_strided_bf16" => "moe",
         name if name.starts_with("marlin_nvfp4_fast_") => "moe",
-        "router_top10" | "router_top10_cuda" => "router",
+        "router_top10" | "router_top10_cuda" | "router_top10_align8_fused_e512_k10" => "router",
         "gdn_conv_history"
         | "causal_conv1d_update"
         | "gdn_unpack_qkv"
@@ -125,7 +126,13 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "hc_down_epilogue"
         | "hc_gated_mix"
         | "hc_gated_mix_chunks"
-        | "split_hc_down_bf16" => "hc",
+        | "split_hc_down_bf16"
+        | super::hc_cuda::COMBINE_NORM_KERNEL
+        | super::hc_cuda::DOWN_BF16_SPLITK_KERNEL
+        | super::hc_cuda::DOWN_W8A16_SPLITK_KERNEL
+        | super::hc_cuda::DOWN_REDUCE_EPILOGUE_KERNEL
+        | super::hc_cuda::UP_GATED_MIX_BF16_KERNEL
+        | super::hc_cuda::UP_GATED_MIX_W8A16_KERNEL => "hc",
         "ple_gate" | "ple_short_conv" => "ple",
         "lm_argmax" | "lm_topk" | "lm_topk_split_cuda" | "lm_topk_merge_cuda" => "final_head",
         _ => "other",
@@ -668,11 +675,16 @@ mod tests {
     #[test]
     fn classify_covers_every_family_and_variant_names() {
         assert_eq!(classify_kernel("nvfp4_gate_up/grouped_m16"), "moe");
+        assert_eq!(classify_kernel("marlin_moe_align64_fast_e512_k10"), "moe");
         assert_eq!(
             classify_kernel("marlin_nvfp4_fast_m8_k64_n128_t128_s3"),
             "moe"
         );
         assert_eq!(classify_kernel("router_top10"), "router");
+        assert_eq!(
+            classify_kernel("router_top10_align8_fused_e512_k10"),
+            "router"
+        );
         assert_eq!(
             classify_kernel("fused_sigmoid_gating_delta_rule_update"),
             "gdn_conv_recurrent"
@@ -705,6 +717,12 @@ mod tests {
             "hc_combine_norm_finish",
             "hc_down_epilogue",
             "hc_gated_mix_chunks",
+            "hc_combine_norm_cuda",
+            "hc_down_bf16_splitk_cuda",
+            "hc_down_w8a16_splitk_cuda",
+            "hc_down_reduce_epilogue_cuda",
+            "hc_up_gated_mix_bf16_cuda",
+            "hc_up_gated_mix_w8a16_cuda",
         ] {
             assert_eq!(classify_kernel(name), "hc");
         }

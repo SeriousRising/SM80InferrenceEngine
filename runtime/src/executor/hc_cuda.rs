@@ -1,0 +1,808 @@
+//! Raw SM80 CUDA Hyper-Connections backend (Wave Q5a).
+//!
+//! Sources live in `kernels/hc_cuda/hc_cuda.cu` and compile with
+//! `tools/build_kernels.py --set hc_cuda` (`sm80-cuda-kernels/v1`).
+//! Replaces the 3 Triton elementwise kernels + 2 cuBLASLt GEMMs in
+//! `launch_mix_fused` with 4 lean Tensor-Core SM80 CUDA launches (eliminating
+//! `gates[M, 10240]` HBM round-trips and cuBLASLt split-K overhead):
+//! - `hc_combine_norm_cuda` (arbitrary `tokens >= 1`)
+//! - `hc_down_{bf16,w8a16}_splitk_cuda` (`1 <= M <= 16`, `N` in `{320, 336}`, `K = 10240`, `SPLIT_K = 4`)
+//! - `hc_down_reduce_epilogue_cuda` (`1 <= M <= 16`)
+//! - `hc_up_gated_mix_{bf16,w8a16}_cuda` (`1 <= M <= 16`, fused `W_up` + `sigmoid(gate) * normed` / 4)
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stream};
+use crate::execution_package::sha256;
+
+use super::ExecutorError;
+use super::manifest::{KernelManifest, KernelSpec};
+
+pub(crate) const COMBINE_NORM_KERNEL: &str = "hc_combine_norm_cuda";
+pub(crate) const DOWN_BF16_SPLITK_KERNEL: &str = "hc_down_bf16_splitk_cuda";
+pub(crate) const DOWN_W8A16_SPLITK_KERNEL: &str = "hc_down_w8a16_splitk_cuda";
+pub(crate) const DOWN_REDUCE_EPILOGUE_KERNEL: &str = "hc_down_reduce_epilogue_cuda";
+pub(crate) const UP_GATED_MIX_BF16_KERNEL: &str = "hc_up_gated_mix_bf16_cuda";
+pub(crate) const UP_GATED_MIX_W8A16_KERNEL: &str = "hc_up_gated_mix_w8a16_cuda";
+
+pub(crate) const HC_CUDA_MAX_M: u32 = 16;
+pub(crate) const HC_CUDA_SPLIT_K: usize = 4;
+pub(crate) const HC_CUDA_MAX_DOWN_N: usize = 336;
+pub(crate) const HC_CUDA_PARTIALS_ELEMENTS: usize =
+    HC_CUDA_SPLIT_K * HC_CUDA_MAX_M as usize * HC_CUDA_MAX_DOWN_N;
+
+const KERNEL_NAMES: [&str; 6] = [
+    COMBINE_NORM_KERNEL,
+    DOWN_BF16_SPLITK_KERNEL,
+    DOWN_W8A16_SPLITK_KERNEL,
+    DOWN_REDUCE_EPILOGUE_KERNEL,
+    UP_GATED_MIX_BF16_KERNEL,
+    UP_GATED_MIX_W8A16_KERNEL,
+];
+
+/// Opt-in SM80 CUDA Hyper-Connections mode (`--qwen-hc-cuda`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum QwenHcCudaMode {
+    /// Disabled (default): keep existing Triton `hc_combine_norm` + cuBLASLt HC path.
+    #[default]
+    Off,
+    /// Lossless BF16 SM80 CUDA Hyper-Connections (`hc_combine_norm_cuda` for all M,
+    /// `hc_down_bf16_splitk_cuda` + `hc_down_reduce_epilogue_cuda` +
+    /// `hc_up_gated_mix_bf16_cuda` for `M <= 16`).
+    Bf16,
+    /// Opt-in W8A16 SM80 CUDA Hyper-Connections (`hc_combine_norm_cuda` for all M,
+    /// row-major int8 `W_down` / `W_up` quantized on GPU at load time for `M <= 16`,
+    /// falling back to BF16 cuBLASLt for `M > 16`).
+    W8a16,
+}
+
+impl QwenHcCudaMode {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "off" => Ok(Self::Off),
+            "bf16" => Ok(Self::Bf16),
+            "w8a16" => Ok(Self::W8a16),
+            _ => Err("--qwen-hc-cuda must be off, bf16, or w8a16".to_owned()),
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub const fn uses_w8a16(self) -> bool {
+        matches!(self, Self::W8a16)
+    }
+}
+
+pub(crate) struct HcCudaBackend<'ctx> {
+    mode: QwenHcCudaMode,
+    specs: HashMap<String, KernelSpec>,
+    functions: HashMap<String, Function<'ctx>>,
+    partials: DeviceBuffer<'ctx, f32>,
+}
+
+impl<'ctx> HcCudaBackend<'ctx> {
+    pub const fn device_bytes() -> usize {
+        HC_CUDA_PARTIALS_ELEMENTS * std::mem::size_of::<f32>()
+    }
+
+    pub fn load(
+        ctx: &'ctx Context,
+        directory: &Path,
+        mode: QwenHcCudaMode,
+    ) -> Result<Self, ExecutorError> {
+        if !mode.is_enabled() {
+            return Err(ExecutorError::Manifest(
+                "HcCudaBackend::load called with mode=Off".to_owned(),
+            ));
+        }
+        let path = directory.join("manifest.json");
+        let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let manifest = KernelManifest::parse_any(&text)?;
+        if !manifest.is_native_cuda() {
+            return Err(ExecutorError::Manifest(
+                "hc_cuda kernel set must use format sm80-cuda-kernels/v1".to_owned(),
+            ));
+        }
+        let mut specs = HashMap::new();
+        for spec in manifest.kernels {
+            validate_spec(&spec)?;
+            if specs.insert(spec.name.clone(), spec).is_some() {
+                return Err(ExecutorError::Manifest(
+                    "hc_cuda manifest has duplicate kernel entry".to_owned(),
+                ));
+            }
+        }
+        for name in KERNEL_NAMES {
+            if !specs.contains_key(name) {
+                return Err(ExecutorError::Manifest(format!(
+                    "hc_cuda kernel set is missing {name}"
+                )));
+            }
+        }
+        if specs.len() != KERNEL_NAMES.len() {
+            return Err(ExecutorError::Manifest(
+                "hc_cuda kernel set has unexpected entries".to_owned(),
+            ));
+        }
+
+        let mut functions = HashMap::new();
+        let mut images = HashMap::new();
+        let mut modules = HashMap::new();
+        for spec in specs.values() {
+            if !images.contains_key(&spec.cubin) {
+                let cubin_path: PathBuf = directory.join(&spec.cubin);
+                let image = std::fs::read(&cubin_path).map_err(|source| ExecutorError::Io {
+                    path: cubin_path.clone(),
+                    source,
+                })?;
+                images.insert(spec.cubin.clone(), image);
+            }
+            let image = &images[&spec.cubin];
+            if sha256(image).as_bytes() != &spec.sha256 {
+                return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));
+            }
+            if !modules.contains_key(&spec.cubin) {
+                modules.insert(spec.cubin.clone(), ctx.load_module(image)?);
+            }
+            let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
+            functions.insert(spec.name.clone(), function);
+        }
+
+        let partials = ctx.allocate::<f32>(HC_CUDA_PARTIALS_ELEMENTS)?;
+        Ok(Self {
+            mode,
+            specs,
+            functions,
+            partials,
+        })
+    }
+
+    pub const fn mode(&self) -> QwenHcCudaMode {
+        self.mode
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_combine_norm(
+        &self,
+        stream: &Stream<'ctx>,
+        streams: KernelArg<'ctx, '_>,
+        block: KernelArg<'ctx, '_>,
+        injection: KernelArg<'ctx, '_>,
+        has_pending: KernelArg<'ctx, '_>,
+        weight: KernelArg<'ctx, '_>,
+        combined_out: KernelArg<'ctx, '_>,
+        normed_out: KernelArg<'ctx, '_>,
+        combine: bool,
+        eps: f32,
+        tokens: u32,
+    ) -> Result<(), ExecutorError> {
+        if tokens == 0 {
+            return Ok(());
+        }
+        let spec = &self.specs[COMBINE_NORM_KERNEL];
+        let config = LaunchConfig::new(
+            [tokens, 4, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        );
+        stream.launch(
+            &self.functions[COMBINE_NORM_KERNEL],
+            config,
+            &[
+                streams,
+                block,
+                injection,
+                has_pending,
+                weight,
+                combined_out,
+                normed_out,
+                i32::from(combine).into(),
+                eps.into(),
+                (tokens as i32).into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn launch_down_bf16_splitk(
+        &self,
+        stream: &Stream<'ctx>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<(), ExecutorError> {
+        check_down_dims(m, n, k)?;
+        let spec = &self.specs[DOWN_BF16_SPLITK_KERNEL];
+        let config = LaunchConfig::new(
+            [n.div_ceil(16), HC_CUDA_SPLIT_K as u32, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        );
+        stream.launch(
+            &self.functions[DOWN_BF16_SPLITK_KERNEL],
+            config,
+            &[
+                x.as_arg(),
+                w.as_arg(),
+                self.partials.as_arg(),
+                (m as i32).into(),
+                (n as i32).into(),
+                (k as i32).into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_down_w8a16_splitk(
+        &self,
+        stream: &Stream<'ctx>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w_q: &DeviceBuffer<'ctx, i8>,
+        w_scales: &DeviceBuffer<'ctx, f32>,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<(), ExecutorError> {
+        check_down_dims(m, n, k)?;
+        let spec = &self.specs[DOWN_W8A16_SPLITK_KERNEL];
+        let config = LaunchConfig::new(
+            [n.div_ceil(16), HC_CUDA_SPLIT_K as u32, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        );
+        stream.launch(
+            &self.functions[DOWN_W8A16_SPLITK_KERNEL],
+            config,
+            &[
+                x.as_arg(),
+                w_q.as_arg(),
+                w_scales.as_arg(),
+                self.partials.as_arg(),
+                (m as i32).into(),
+                (n as i32).into(),
+                (k as i32).into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn launch_down_reduce_epilogue(
+        &self,
+        stream: &Stream<'ctx>,
+        lowrank_out: &DeviceBuffer<'ctx, u16>,
+        injection_out: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: u32,
+    ) -> Result<(), ExecutorError> {
+        if m == 0 || m > HC_CUDA_MAX_M || n == 0 || n as usize > HC_CUDA_MAX_DOWN_N {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "hc_down_reduce_epilogue_cuda invalid dims m={m} n={n}"
+            )));
+        }
+        let spec = &self.specs[DOWN_REDUCE_EPILOGUE_KERNEL];
+        let config = LaunchConfig::new(
+            [m, 1, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        );
+        stream.launch(
+            &self.functions[DOWN_REDUCE_EPILOGUE_KERNEL],
+            config,
+            &[
+                self.partials.as_arg(),
+                lowrank_out.as_arg(),
+                injection_out.as_arg(),
+                (m as i32).into(),
+                (n as i32).into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn launch_up_gated_mix_bf16(
+        &self,
+        stream: &Stream<'ctx>,
+        lowrank: &DeviceBuffer<'ctx, u16>,
+        w_up: &DeviceBuffer<'ctx, u16>,
+        normed: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+    ) -> Result<(), ExecutorError> {
+        if m == 0 || m > HC_CUDA_MAX_M {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "hc_up_gated_mix_bf16_cuda supports m in 1..={HC_CUDA_MAX_M}, got {m}"
+            )));
+        }
+        let spec = &self.specs[UP_GATED_MIX_BF16_KERNEL];
+        let config = LaunchConfig::new(
+            [2560_u32.div_ceil(32), 1, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        );
+        stream.launch(
+            &self.functions[UP_GATED_MIX_BF16_KERNEL],
+            config,
+            &[
+                lowrank.as_arg(),
+                w_up.as_arg(),
+                normed.as_arg(),
+                out.as_arg(),
+                (m as i32).into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_up_gated_mix_w8a16(
+        &self,
+        stream: &Stream<'ctx>,
+        lowrank: &DeviceBuffer<'ctx, u16>,
+        w_up_q: &DeviceBuffer<'ctx, i8>,
+        w_up_scales: &DeviceBuffer<'ctx, f32>,
+        normed: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+    ) -> Result<(), ExecutorError> {
+        if m == 0 || m > HC_CUDA_MAX_M {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "hc_up_gated_mix_w8a16_cuda supports m in 1..={HC_CUDA_MAX_M}, got {m}"
+            )));
+        }
+        let spec = &self.specs[UP_GATED_MIX_W8A16_KERNEL];
+        let config = LaunchConfig::new(
+            [2560_u32.div_ceil(32), 1, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        );
+        stream.launch(
+            &self.functions[UP_GATED_MIX_W8A16_KERNEL],
+            config,
+            &[
+                lowrank.as_arg(),
+                w_up_q.as_arg(),
+                w_up_scales.as_arg(),
+                normed.as_arg(),
+                out.as_arg(),
+                (m as i32).into(),
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+fn check_down_dims(m: u32, n: u32, k: u32) -> Result<(), ExecutorError> {
+    if m == 0
+        || m > HC_CUDA_MAX_M
+        || n == 0
+        || n as usize > HC_CUDA_MAX_DOWN_N
+        || k == 0
+        || !k.is_multiple_of(64)
+    {
+        return Err(ExecutorError::InvalidBatch(format!(
+            "hc_down_splitk_cuda invalid dims m={m} n={n} k={k}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
+    let (expected_args, expected_warps): (&[(&str, &str)], u32) = match spec.name.as_str() {
+        COMBINE_NORM_KERNEL => (
+            &[
+                ("streams", "*bf16"),
+                ("block", "*bf16"),
+                ("injection", "*bf16"),
+                ("has_pending", "*i32"),
+                ("weight", "*bf16"),
+                ("combined_out", "*bf16"),
+                ("normed_out", "*bf16"),
+                ("combine", "i32"),
+                ("eps", "fp32"),
+                ("tokens", "i32"),
+            ],
+            8,
+        ),
+        DOWN_BF16_SPLITK_KERNEL => (
+            &[
+                ("x", "*bf16"),
+                ("w", "*bf16"),
+                ("partials", "*fp32"),
+                ("m", "i32"),
+                ("n", "i32"),
+                ("k", "i32"),
+            ],
+            4,
+        ),
+        DOWN_W8A16_SPLITK_KERNEL => (
+            &[
+                ("x", "*bf16"),
+                ("w_q", "*i8"),
+                ("w_scales", "*fp32"),
+                ("partials", "*fp32"),
+                ("m", "i32"),
+                ("n", "i32"),
+                ("k", "i32"),
+            ],
+            4,
+        ),
+        DOWN_REDUCE_EPILOGUE_KERNEL => (
+            &[
+                ("partials", "*fp32"),
+                ("lowrank_out", "*bf16"),
+                ("injection_out", "*bf16"),
+                ("m", "i32"),
+                ("n", "i32"),
+            ],
+            8,
+        ),
+        UP_GATED_MIX_BF16_KERNEL => (
+            &[
+                ("lowrank", "*bf16"),
+                ("w_up", "*bf16"),
+                ("normed", "*bf16"),
+                ("out", "*bf16"),
+                ("m", "i32"),
+            ],
+            4,
+        ),
+        UP_GATED_MIX_W8A16_KERNEL => (
+            &[
+                ("lowrank", "*bf16"),
+                ("w_up_q", "*i8"),
+                ("w_up_scales", "*fp32"),
+                ("normed", "*bf16"),
+                ("out", "*bf16"),
+                ("m", "i32"),
+            ],
+            4,
+        ),
+        _ => {
+            return Err(ExecutorError::Manifest(format!(
+                "unexpected hc_cuda kernel {}",
+                spec.name
+            )));
+        }
+    };
+    let actual: Vec<(&str, &str)> = spec
+        .arguments
+        .iter()
+        .map(|arg| (arg.name.as_str(), arg.argument_type.as_str()))
+        .collect();
+    if actual != expected_args {
+        return Err(ExecutorError::Manifest(format!(
+            "wrong hc_cuda ABI for {}",
+            spec.name
+        )));
+    }
+    if spec.num_warps != expected_warps || spec.shared_memory_bytes != 0 {
+        return Err(ExecutorError::Manifest(format!(
+            "wrong hc_cuda launch config for {}",
+            spec.name
+        )));
+    }
+    if spec.entry_symbol != spec.name {
+        return Err(ExecutorError::Manifest(format!(
+            "hc_cuda entry symbol {} does not match name {}",
+            spec.entry_symbol, spec.name
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn write_mock_pack(directory: &Path) {
+    use std::fmt::Write as _;
+
+    std::fs::create_dir_all(directory).unwrap();
+    let image = b"mock hc_cuda cubin";
+    std::fs::write(directory.join("hc_cuda.cubin"), image).unwrap();
+    let digest = sha256(image).hex();
+
+    let entries: [(&str, &[(&str, &str)], &str, u32); 6] = [
+        (
+            COMBINE_NORM_KERNEL,
+            &[
+                ("streams", "*bf16"),
+                ("block", "*bf16"),
+                ("injection", "*bf16"),
+                ("has_pending", "*i32"),
+                ("weight", "*bf16"),
+                ("combined_out", "*bf16"),
+                ("normed_out", "*bf16"),
+                ("combine", "i32"),
+                ("eps", "fp32"),
+                ("tokens", "i32"),
+            ],
+            "(M, 4, 1)",
+            8,
+        ),
+        (
+            DOWN_BF16_SPLITK_KERNEL,
+            &[
+                ("x", "*bf16"),
+                ("w", "*bf16"),
+                ("partials", "*fp32"),
+                ("m", "i32"),
+                ("n", "i32"),
+                ("k", "i32"),
+            ],
+            "(cdiv(N, 16), 4, 1)",
+            4,
+        ),
+        (
+            DOWN_W8A16_SPLITK_KERNEL,
+            &[
+                ("x", "*bf16"),
+                ("w_q", "*i8"),
+                ("w_scales", "*fp32"),
+                ("partials", "*fp32"),
+                ("m", "i32"),
+                ("n", "i32"),
+                ("k", "i32"),
+            ],
+            "(cdiv(N, 16), 4, 1)",
+            4,
+        ),
+        (
+            DOWN_REDUCE_EPILOGUE_KERNEL,
+            &[
+                ("partials", "*fp32"),
+                ("lowrank_out", "*bf16"),
+                ("injection_out", "*bf16"),
+                ("m", "i32"),
+                ("n", "i32"),
+            ],
+            "(M, 1, 1)",
+            8,
+        ),
+        (
+            UP_GATED_MIX_BF16_KERNEL,
+            &[
+                ("lowrank", "*bf16"),
+                ("w_up", "*bf16"),
+                ("normed", "*bf16"),
+                ("out", "*bf16"),
+                ("m", "i32"),
+            ],
+            "(cdiv(2560, 32), 1, 1)",
+            4,
+        ),
+        (
+            UP_GATED_MIX_W8A16_KERNEL,
+            &[
+                ("lowrank", "*bf16"),
+                ("w_up_q", "*i8"),
+                ("w_up_scales", "*fp32"),
+                ("normed", "*bf16"),
+                ("out", "*bf16"),
+                ("m", "i32"),
+            ],
+            "(cdiv(2560, 32), 1, 1)",
+            4,
+        ),
+    ];
+
+    let mut json = String::from(
+        "{\n  \"format\": \"sm80-cuda-kernels/v1\",\n  \"target\": {\"backend\": \"cuda\", \"architecture\": 80, \"warp_size\": 32},\n  \"kernels\": [\n",
+    );
+    for (idx, (name, args, grid, num_warps)) in entries.iter().enumerate() {
+        if idx > 0 {
+            json.push_str(",\n");
+        }
+        let mut args_json = String::new();
+        for (a_idx, (a_name, a_ty)) in args.iter().enumerate() {
+            if a_idx > 0 {
+                args_json.push_str(", ");
+            }
+            let _ = write!(
+                args_json,
+                "{{\"name\": \"{a_name}\", \"type\": \"{a_ty}\"}}"
+            );
+        }
+        let _ = write!(
+            json,
+            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{}}, \"num_warps\": {num_warps}, \"num_stages\": 1, \"shared_memory_bytes\": 0, \"grid\": \"{grid}\", \"cubin\": \"hc_cuda.cubin\", \"sha256\": \"{digest}\"}}"
+        );
+    }
+    json.push_str("\n  ]\n}\n");
+    std::fs::write(directory.join("manifest.json"), json).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cuda::ffi::mock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("sm80-hc-cuda-{label}-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn mode_parse_and_helpers() {
+        assert_eq!(QwenHcCudaMode::parse("off").unwrap(), QwenHcCudaMode::Off);
+        assert_eq!(QwenHcCudaMode::parse("bf16").unwrap(), QwenHcCudaMode::Bf16);
+        assert_eq!(
+            QwenHcCudaMode::parse("w8a16").unwrap(),
+            QwenHcCudaMode::W8a16
+        );
+        assert!(QwenHcCudaMode::parse("fp8").is_err());
+        assert!(!QwenHcCudaMode::Off.is_enabled());
+        assert!(QwenHcCudaMode::Bf16.is_enabled());
+        assert!(!QwenHcCudaMode::Bf16.uses_w8a16());
+        assert!(QwenHcCudaMode::W8a16.is_enabled());
+        assert!(QwenHcCudaMode::W8a16.uses_w8a16());
+        assert_eq!(HcCudaBackend::device_bytes(), 4 * 16 * 336 * 4);
+    }
+
+    #[test]
+    fn load_validates_manifest_sha_abi_and_launches_all_six_kernels() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+        // Off mode rejected.
+        let valid = TempDir::new("valid");
+        write_mock_pack(&valid.0);
+        let err = HcCudaBackend::load(&ctx, &valid.0, QwenHcCudaMode::Off)
+            .err()
+            .unwrap();
+        assert!(matches!(err, ExecutorError::Manifest(_)), "{err}");
+
+        // Corrupt cubin -> KernelHashMismatch.
+        let corrupt = TempDir::new("corrupt");
+        write_mock_pack(&corrupt.0);
+        std::fs::write(corrupt.0.join("hc_cuda.cubin"), b"corrupt").unwrap();
+        let err = HcCudaBackend::load(&ctx, &corrupt.0, QwenHcCudaMode::Bf16)
+            .err()
+            .unwrap();
+        assert!(matches!(err, ExecutorError::KernelHashMismatch(_)), "{err}");
+
+        // Wrong ABI -> Manifest error.
+        let bad_abi = TempDir::new("badabi");
+        write_mock_pack(&bad_abi.0);
+        let manifest = std::fs::read_to_string(bad_abi.0.join("manifest.json")).unwrap();
+        std::fs::write(
+            bad_abi.0.join("manifest.json"),
+            manifest.replace("\"eps\", \"type\": \"fp32\"", "\"eps\", \"type\": \"fp64\""),
+        )
+        .unwrap();
+        let err = HcCudaBackend::load(&ctx, &bad_abi.0, QwenHcCudaMode::Bf16)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("wrong hc_cuda ABI")),
+            "{err}"
+        );
+
+        // Wrong warps -> Manifest error.
+        let bad_warps = TempDir::new("badwarps");
+        write_mock_pack(&bad_warps.0);
+        let manifest = std::fs::read_to_string(bad_warps.0.join("manifest.json")).unwrap();
+        std::fs::write(
+            bad_warps.0.join("manifest.json"),
+            manifest.replacen("\"num_warps\": 8", "\"num_warps\": 4", 1),
+        )
+        .unwrap();
+        let err = HcCudaBackend::load(&ctx, &bad_warps.0, QwenHcCudaMode::Bf16)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("wrong hc_cuda launch config")),
+            "{err}"
+        );
+
+        // Valid pack loads and launches all 6 kernels with expected grids/blocks/args.
+        let backend = HcCudaBackend::load(&ctx, &valid.0, QwenHcCudaMode::W8a16).unwrap();
+        assert_eq!(backend.mode(), QwenHcCudaMode::W8a16);
+        let stream = ctx.stream().unwrap();
+        let bf16 = ctx.allocate::<u16>(16 * 10240).unwrap();
+        let i32_buf = ctx.allocate::<i32>(16).unwrap();
+        let i8_buf = ctx.allocate::<i8>(336 * 10240).unwrap();
+        let f32_buf = ctx.allocate::<f32>(10240).unwrap();
+
+        mock::clear_launches();
+        backend
+            .launch_combine_norm(
+                &stream,
+                bf16.as_arg(),
+                bf16.as_arg(),
+                bf16.as_arg(),
+                i32_buf.as_arg(),
+                bf16.as_arg(),
+                bf16.as_arg(),
+                bf16.as_arg(),
+                true,
+                1e-6f32,
+                5,
+            )
+            .unwrap();
+        backend
+            .launch_down_bf16_splitk(&stream, &bf16, &bf16, 5, 336, 10240)
+            .unwrap();
+        backend
+            .launch_down_w8a16_splitk(&stream, &bf16, &i8_buf, &f32_buf, 5, 320, 10240)
+            .unwrap();
+        backend
+            .launch_down_reduce_epilogue(&stream, &bf16, &bf16, 5, 336)
+            .unwrap();
+        backend
+            .launch_up_gated_mix_bf16(&stream, &bf16, &bf16, &bf16, &bf16, 5)
+            .unwrap();
+        backend
+            .launch_up_gated_mix_w8a16(&stream, &bf16, &i8_buf, &f32_buf, &bf16, &bf16, 5)
+            .unwrap();
+
+        let launches = mock::launches();
+        assert_eq!(launches.len(), 6);
+        assert_eq!(launches[0].name, COMBINE_NORM_KERNEL);
+        assert_eq!(launches[0].grid, [5, 4, 1]);
+        assert_eq!(launches[0].block, [256, 1, 1]);
+        assert_eq!(launches[0].arguments[7], 1);
+        assert_eq!(launches[0].arguments[8], 1e-6f32.to_bits() as u64);
+        assert_eq!(launches[0].arguments[9], 5);
+
+        assert_eq!(launches[1].name, DOWN_BF16_SPLITK_KERNEL);
+        assert_eq!(launches[1].grid, [21, 4, 1]);
+        assert_eq!(launches[1].block, [128, 1, 1]);
+        assert_eq!(&launches[1].arguments[3..], &[5, 336, 10240]);
+
+        assert_eq!(launches[2].name, DOWN_W8A16_SPLITK_KERNEL);
+        assert_eq!(launches[2].grid, [20, 4, 1]);
+        assert_eq!(launches[2].block, [128, 1, 1]);
+        assert_eq!(&launches[2].arguments[4..], &[5, 320, 10240]);
+
+        assert_eq!(launches[3].name, DOWN_REDUCE_EPILOGUE_KERNEL);
+        assert_eq!(launches[3].grid, [5, 1, 1]);
+        assert_eq!(launches[3].block, [256, 1, 1]);
+        assert_eq!(&launches[3].arguments[3..], &[5, 336]);
+
+        assert_eq!(launches[4].name, UP_GATED_MIX_BF16_KERNEL);
+        assert_eq!(launches[4].grid, [80, 1, 1]);
+        assert_eq!(launches[4].block, [128, 1, 1]);
+        assert_eq!(launches[4].arguments[4], 5);
+
+        assert_eq!(launches[5].name, UP_GATED_MIX_W8A16_KERNEL);
+        assert_eq!(launches[5].grid, [80, 1, 1]);
+        assert_eq!(launches[5].block, [128, 1, 1]);
+        assert_eq!(launches[5].arguments[5], 5);
+
+        // Bounds errors for M > 16.
+        assert!(
+            backend
+                .launch_down_bf16_splitk(&stream, &bf16, &bf16, 17, 336, 10240)
+                .is_err()
+        );
+        assert!(
+            backend
+                .launch_up_gated_mix_w8a16(&stream, &bf16, &i8_buf, &f32_buf, &bf16, &bf16, 17)
+                .is_err()
+        );
+    }
+}
