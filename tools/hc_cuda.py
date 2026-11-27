@@ -1,4 +1,4 @@
-"""Build the raw-CUDA SM80 Hyper-Connections kernel pack without a GPU (Wave Q5a)."""
+"""Build the raw-CUDA SM80 Hyper-Connections kernel pack without a GPU (Wave Q5c)."""
 
 from __future__ import annotations
 
@@ -20,10 +20,8 @@ HC_H = 2560
 HC_STREAMS = 4
 HC_R = 320
 HC_MAX_M = 16
-HC_SPLIT_K = 4
-HC_DOWN_N_TILE = 16
 HC_DOWN_K_ALIGN = 64
-HC_UP_N_TILE = 32
+HC_UP_N_TILE = 8
 MAX_STATIC_SMEM_BYTES = 48 * 1024
 
 # (name, arguments, warps, shared_bytes, grid, constexprs)
@@ -48,59 +46,49 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         {"H": HC_H, "HC": HC_STREAMS, "THREADS": 256},
     ),
     (
-        "hc_down_bf16_splitk_cuda",
+        "hc_down_bf16_fused_cuda",
         [
             ("x", "*bf16"),
             ("w", "*bf16"),
-            ("partials", "*fp32"),
-            ("m", "i32"),
-            ("n", "i32"),
-            ("k", "i32"),
-        ],
-        4,
-        0,
-        "(cdiv(N, 16), 4, 1)",
-        {
-            "MAX_M": HC_MAX_M,
-            "N_TILE": HC_DOWN_N_TILE,
-            "SPLIT_K": HC_SPLIT_K,
-            "K_ALIGN": HC_DOWN_K_ALIGN,
-        },
-    ),
-    (
-        "hc_down_w8a16_splitk_cuda",
-        [
-            ("x", "*bf16"),
-            ("w_q", "*i8"),
-            ("w_scales", "*fp32"),
-            ("partials", "*fp32"),
-            ("m", "i32"),
-            ("n", "i32"),
-            ("k", "i32"),
-        ],
-        4,
-        0,
-        "(cdiv(N, 16), 4, 1)",
-        {
-            "MAX_M": HC_MAX_M,
-            "N_TILE": HC_DOWN_N_TILE,
-            "SPLIT_K": HC_SPLIT_K,
-            "K_ALIGN": HC_DOWN_K_ALIGN,
-        },
-    ),
-    (
-        "hc_down_reduce_epilogue_cuda",
-        [
-            ("partials", "*fp32"),
             ("lowrank_out", "*bf16"),
             ("injection_out", "*bf16"),
             ("m", "i32"),
             ("n", "i32"),
+            ("k", "i32"),
         ],
-        8,
+        4,
         0,
-        "(M, 1, 1)",
-        {"R": HC_R, "HC": HC_STREAMS, "SPLIT_K": HC_SPLIT_K, "THREADS": 256},
+        "(N, 1, 1)",
+        {
+            "R": HC_R,
+            "HC": HC_STREAMS,
+            "MAX_M": HC_MAX_M,
+            "K_ALIGN": HC_DOWN_K_ALIGN,
+            "THREADS": 128,
+        },
+    ),
+    (
+        "hc_down_w8a16_fused_cuda",
+        [
+            ("x", "*bf16"),
+            ("w_q", "*i8"),
+            ("w_scales", "*fp32"),
+            ("lowrank_out", "*bf16"),
+            ("injection_out", "*bf16"),
+            ("m", "i32"),
+            ("n", "i32"),
+            ("k", "i32"),
+        ],
+        4,
+        0,
+        "(N, 1, 1)",
+        {
+            "R": HC_R,
+            "HC": HC_STREAMS,
+            "MAX_M": HC_MAX_M,
+            "K_ALIGN": HC_DOWN_K_ALIGN,
+            "THREADS": 128,
+        },
     ),
     (
         "hc_up_gated_mix_bf16_cuda",
@@ -113,13 +101,14 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         ],
         4,
         0,
-        "(cdiv(2560, 32), 1, 1)",
+        "(cdiv(2560, 8), 1, 1)",
         {
             "H": HC_H,
             "HC": HC_STREAMS,
             "R": HC_R,
             "MAX_M": HC_MAX_M,
             "N_TILE": HC_UP_N_TILE,
+            "THREADS": 128,
         },
     ),
     (
@@ -134,13 +123,14 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         ],
         4,
         0,
-        "(cdiv(2560, 32), 1, 1)",
+        "(cdiv(2560, 8), 1, 1)",
         {
             "H": HC_H,
             "HC": HC_STREAMS,
             "R": HC_R,
             "MAX_M": HC_MAX_M,
             "N_TILE": HC_UP_N_TILE,
+            "THREADS": 128,
         },
     ),
 ]
@@ -221,7 +211,7 @@ def verify_ptxas_stats(
     ptxas_stats: dict[str, dict[str, int]],
     *,
     max_smem_bytes: int = MAX_STATIC_SMEM_BYTES,
-    require_all_kernels: bool = False,
+    require_all_kernels: bool = True,
 ) -> None:
     """Assert 0 stack frame / 0 register spills and bounded static smem."""
     expected_names = [name for name, *_ in KERNEL_CONFIGS]

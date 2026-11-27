@@ -20,26 +20,22 @@ ptxas info    : Compiling entry function 'hc_combine_norm_cuda' for 'sm_80'
 ptxas info    : Function properties for hc_combine_norm_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 32 registers, 32 bytes smem, 424 bytes cmem[0]
-ptxas info    : Compiling entry function 'hc_down_bf16_splitk_cuda' for 'sm_80'
-ptxas info    : Function properties for hc_down_bf16_splitk_cuda
+ptxas info    : Compiling entry function 'hc_down_bf16_fused_cuda' for 'sm_80'
+ptxas info    : Function properties for hc_down_bf16_fused_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 48 registers, 4096 bytes smem, 392 bytes cmem[0]
-ptxas info    : Compiling entry function 'hc_down_w8a16_splitk_cuda' for 'sm_80'
-ptxas info    : Function properties for hc_down_w8a16_splitk_cuda
+ptxas info    : Used 64 registers, 256 bytes smem, 400 bytes cmem[0]
+ptxas info    : Compiling entry function 'hc_down_w8a16_fused_cuda' for 'sm_80'
+ptxas info    : Function properties for hc_down_w8a16_fused_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 56 registers, 4096 bytes smem, 400 bytes cmem[0]
-ptxas info    : Compiling entry function 'hc_down_reduce_epilogue_cuda' for 'sm_80'
-ptxas info    : Function properties for hc_down_reduce_epilogue_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 24 registers, 384 bytes cmem[0]
+ptxas info    : Used 64 registers, 256 bytes smem, 408 bytes cmem[0]
 ptxas info    : Compiling entry function 'hc_up_gated_mix_bf16_cuda' for 'sm_80'
 ptxas info    : Function properties for hc_up_gated_mix_bf16_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 48 registers, 10496 bytes smem, 392 bytes cmem[0]
+ptxas info    : Used 64 registers, 12288 bytes smem, 392 bytes cmem[0]
 ptxas info    : Compiling entry function 'hc_up_gated_mix_w8a16_cuda' for 'sm_80'
 ptxas info    : Function properties for hc_up_gated_mix_w8a16_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 52 registers, 10496 bytes smem, 400 bytes cmem[0]
+ptxas info    : Used 64 registers, 12288 bytes smem, 400 bytes cmem[0]
 """
 
 
@@ -70,16 +66,15 @@ class HcCudaPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / hc_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 6)
+            self.assertEqual(len(manifest["kernels"]), 5)
 
             by_name = {k["name"]: k for k in manifest["kernels"]}
             self.assertEqual(
                 list(by_name),
                 [
                     "hc_combine_norm_cuda",
-                    "hc_down_bf16_splitk_cuda",
-                    "hc_down_w8a16_splitk_cuda",
-                    "hc_down_reduce_epilogue_cuda",
+                    "hc_down_bf16_fused_cuda",
+                    "hc_down_w8a16_fused_cuda",
                     "hc_up_gated_mix_bf16_cuda",
                     "hc_up_gated_mix_w8a16_cuda",
                 ],
@@ -102,41 +97,32 @@ class HcCudaPackTest(unittest.TestCase):
                     8,
                     "(M, 4, 1)",
                 ),
-                "hc_down_bf16_splitk_cuda": (
+                "hc_down_bf16_fused_cuda": (
                     [
                         ("x", "*bf16"),
                         ("w", "*bf16"),
-                        ("partials", "*fp32"),
-                        ("m", "i32"),
-                        ("n", "i32"),
-                        ("k", "i32"),
-                    ],
-                    4,
-                    "(cdiv(N, 16), 4, 1)",
-                ),
-                "hc_down_w8a16_splitk_cuda": (
-                    [
-                        ("x", "*bf16"),
-                        ("w_q", "*i8"),
-                        ("w_scales", "*fp32"),
-                        ("partials", "*fp32"),
-                        ("m", "i32"),
-                        ("n", "i32"),
-                        ("k", "i32"),
-                    ],
-                    4,
-                    "(cdiv(N, 16), 4, 1)",
-                ),
-                "hc_down_reduce_epilogue_cuda": (
-                    [
-                        ("partials", "*fp32"),
                         ("lowrank_out", "*bf16"),
                         ("injection_out", "*bf16"),
                         ("m", "i32"),
                         ("n", "i32"),
+                        ("k", "i32"),
                     ],
-                    8,
-                    "(M, 1, 1)",
+                    4,
+                    "(N, 1, 1)",
+                ),
+                "hc_down_w8a16_fused_cuda": (
+                    [
+                        ("x", "*bf16"),
+                        ("w_q", "*i8"),
+                        ("w_scales", "*fp32"),
+                        ("lowrank_out", "*bf16"),
+                        ("injection_out", "*bf16"),
+                        ("m", "i32"),
+                        ("n", "i32"),
+                        ("k", "i32"),
+                    ],
+                    4,
+                    "(N, 1, 1)",
                 ),
                 "hc_up_gated_mix_bf16_cuda": (
                     [
@@ -147,7 +133,7 @@ class HcCudaPackTest(unittest.TestCase):
                         ("m", "i32"),
                     ],
                     4,
-                    "(cdiv(2560, 32), 1, 1)",
+                    "(cdiv(2560, 8), 1, 1)",
                 ),
                 "hc_up_gated_mix_w8a16_cuda": (
                     [
@@ -159,7 +145,7 @@ class HcCudaPackTest(unittest.TestCase):
                         ("m", "i32"),
                     ],
                     4,
-                    "(cdiv(2560, 32), 1, 1)",
+                    "(cdiv(2560, 8), 1, 1)",
                 ),
             }
 
@@ -206,21 +192,26 @@ class HcCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 6 kernels", proc.stdout)
+            self.assertIn("wrote 5 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
     def test_ptxas_parser_and_spill_verification(self):
         stats = hc_cuda.parse_ptxas_v(SAMPLE_PTXAS_CLEAN)
-        self.assertEqual(len(stats), 6)
-        hc_cuda.verify_ptxas_stats(stats, require_all_kernels=True)
-        self.assertEqual(stats["hc_up_gated_mix_bf16_cuda"]["smem_bytes"], 10496)
-        self.assertEqual(stats["hc_down_bf16_splitk_cuda"]["registers"], 48)
+        self.assertEqual(len(stats), 5)
+        # Default require_all_kernels=True verifies all 5 kernels are present.
+        hc_cuda.verify_ptxas_stats(stats)
+        self.assertEqual(stats["hc_up_gated_mix_bf16_cuda"]["smem_bytes"], 12288)
+        self.assertEqual(stats["hc_down_bf16_fused_cuda"]["registers"], 64)
+
+        missing_one = {k: v for k, v in stats.items() if k != "hc_down_w8a16_fused_cuda"}
+        with self.assertRaisesRegex(RuntimeError, "missing ptxas -v stats"):
+            hc_cuda.verify_ptxas_stats(missing_one)
 
         bad_spill = {
             **stats,
-            "hc_down_w8a16_splitk_cuda": {
-                **stats["hc_down_w8a16_splitk_cuda"],
+            "hc_down_w8a16_fused_cuda": {
+                **stats["hc_down_w8a16_fused_cuda"],
                 "spill_stores_bytes": 16,
             },
         }
@@ -237,12 +228,18 @@ class HcCudaPackTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "static shared memory"):
             hc_cuda.verify_ptxas_stats(bad_smem)
 
-    def test_source_declares_all_six_extern_c_kernels_without_torch(self):
+    def test_source_declares_all_five_extern_c_kernels_without_torch(self):
         src = hc_cuda.SOURCE_FILE.read_text(encoding="utf-8")
         self.assertNotIn("torch/", src)
         self.assertNotIn("ATen/", src)
         for name, *_ in hc_cuda.KERNEL_CONFIGS:
             self.assertIn(f"void {name}(", src)
+        for removed in (
+            "hc_down_bf16_splitk_cuda",
+            "hc_down_w8a16_splitk_cuda",
+            "hc_down_reduce_epilogue_cuda",
+        ):
+            self.assertNotIn(removed, src)
 
     def test_test_hc_cuda_default_dry_run_writes_no_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -256,8 +253,22 @@ class HcCudaPackTest(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
             self.assertEqual(payload["m_values"], [0, 1, 3, 5, 8, 15, 16])
-            self.assertEqual(payload["down_n_values"], [320, 336])
-            self.assertEqual(len(payload["kernels"]), 6)
+            self.assertEqual(payload["down_n_values"], [320, 324, 336])
+            self.assertEqual(len(payload["kernels"]), 5)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+            proc_bench = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "test_hc_cuda.py"), "--bench"],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload_bench = json.loads(proc_bench.stdout)
+            self.assertEqual(payload_bench["mode"], "dry-run")
+            self.assertTrue(payload_bench["bench"])
+            self.assertEqual(payload_bench["bench_warmup"], 20)
+            self.assertEqual(payload_bench["bench_iters"], 200)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_numpy_reference_math_and_edge_cases(self):
@@ -298,31 +309,39 @@ class HcCudaPackTest(unittest.TestCase):
             0,
         )
 
-        # Down split-K + reduce epilogue for N=320 (no injection) and N=336 (with injection).
+        # Fused hc_down for N=320 (no injection), N=324, and N=336 (with injection).
         x = norm1.reshape(3, 10240)
-        for n in (320, 336):
+        lr_last = None
+        for n in (320, 324, 336):
             w = rng.normal(0.0, 0.02, size=(n, 10240)).astype(np.float32)
-            p_bf16 = test_hc_cuda.reference_hc_down_bf16_splitk_np(x, w)
-            lr, inj = test_hc_cuda.reference_hc_down_reduce_epilogue_np(p_bf16)
-            self.assertEqual(lr.shape, (3, 320))
+            lr_bf16, inj_bf16 = test_hc_cuda.reference_hc_down_bf16_fused_np(x, w)
+            self.assertEqual(lr_bf16.shape, (3, 320))
+            lr_last = lr_bf16
             if n == 320:
-                self.assertIsNone(inj)
+                self.assertIsNone(inj_bf16)
             else:
-                assert inj is not None
-                self.assertEqual(inj.shape, (3, 4))
+                assert inj_bf16 is not None
+                self.assertEqual(inj_bf16.shape, (3, 4))
 
             w_q, w_scales = test_hc_cuda.quantize_bf16_rows_w8a16_np(w)
             self.assertEqual(w_q.dtype, np.int8)
             self.assertEqual(w_scales.dtype, np.float32)
-            p_w8 = test_hc_cuda.reference_hc_down_w8a16_splitk_np(x, w_q, w_scales)
-            self.assertEqual(p_w8.shape, (4, 3, n))
-            np.testing.assert_allclose(p_w8.sum(axis=0), p_bf16.sum(axis=0), atol=5e-2, rtol=5e-2)
+            lr_w8, inj_w8 = test_hc_cuda.reference_hc_down_w8a16_fused_np(x, w_q, w_scales)
+            self.assertEqual(lr_w8.shape, (3, 320))
+            np.testing.assert_allclose(lr_w8, lr_bf16, atol=5e-2, rtol=5e-2)
+            if n == 320:
+                self.assertIsNone(inj_w8)
+            else:
+                assert inj_w8 is not None and inj_bf16 is not None
+                self.assertEqual(inj_w8.shape, (3, 4))
+                np.testing.assert_allclose(inj_w8, inj_bf16, atol=5e-2, rtol=5e-2)
 
         # Fused up + gated mix BF16 and W8A16.
+        assert lr_last is not None
         w_up = rng.normal(0.0, 0.1, size=(10240, 320)).astype(np.float32)
         w_up_q, w_up_scales = test_hc_cuda.quantize_bf16_rows_w8a16_np(w_up)
-        out_bf16 = test_hc_cuda.reference_hc_up_gated_mix_bf16_np(lr, w_up, norm1)
-        out_w8 = test_hc_cuda.reference_hc_up_gated_mix_w8a16_np(lr, w_up_q, w_up_scales, norm1)
+        out_bf16 = test_hc_cuda.reference_hc_up_gated_mix_bf16_np(lr_last, w_up, norm1)
+        out_w8 = test_hc_cuda.reference_hc_up_gated_mix_w8a16_np(lr_last, w_up_q, w_up_scales, norm1)
         self.assertEqual(out_bf16.shape, (3, 2560))
         self.assertEqual(out_w8.shape, (3, 2560))
         np.testing.assert_allclose(out_w8, out_bf16, atol=5e-2, rtol=5e-2)
