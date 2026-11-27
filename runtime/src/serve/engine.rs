@@ -2298,11 +2298,24 @@ pub fn load_engine(
                         .host_tensors
                         .clone()
                         .ok_or("the MTP package needs its host tensors (--checkpoint-dir)")?;
-                    let (mut executor, _) = Layer0Executor::load_validated_with_options(
+                    let shared_qsa_step = if options.qwen_slim_scratch {
+                        rank1.shared_qsa_step_scratch().filter(|shared| {
+                            options
+                                .effective_max_step_tokens()
+                                .is_ok_and(|flat| shared.max_flat_rows() == flat)
+                                && shared.max_context()
+                                    == options.max_context.unwrap_or(DEFAULT_MAX_CONTEXT)
+                        })
+                    } else {
+                        None
+                    };
+                    let shared_qsa_bytes = shared_qsa_step.as_ref().map(|s| s.byte_len());
+                    let (mut executor, _) = Layer0Executor::load_validated_with_shared_qsa_step(
                         context1,
                         validated_mtp,
                         kernels,
                         &options,
+                        shared_qsa_step,
                     )?;
                     if let Some(table) = executor.export_cublaslt_tuning()
                         && !table.entries.is_empty()
@@ -2328,11 +2341,17 @@ pub fn load_engine(
                         }
                     }
                     eprintln!(
-                        "loaded MTP drafter on device {} with {} lm_head{}",
+                        "loaded MTP drafter on device {} with {} lm_head{}{}",
                         config.device1,
                         config.options.draft_head.as_str(),
                         draft_vocab.as_ref().map_or_else(String::new, |vocab| {
                             format!(" pruned to {} ids ({} rows)", vocab.file_len(), vocab.len())
+                        }),
+                        shared_qsa_bytes.map_or_else(String::new, |bytes| {
+                            format!(
+                                " (shared rank-1 QSA step scratch: {:.3} GiB saved)",
+                                bytes as f64 / (1u64 << 30) as f64
+                            )
                         })
                     );
                     let mut drafter = MtpDrafter::new(executor, host)?;

@@ -1572,6 +1572,46 @@ pub struct SharedLmHead<'ctx> {
     buffer: DeviceBuffer<'ctx, u16>,
 }
 
+/// A shareable handle to an executor's `--qwen-slim-scratch` QSA step-scratch
+/// buffers (`gated`, `selection`, `scores`; reference-counted via
+/// [`DeviceBuffer::share`]). Under `--qwen-slim-scratch`, rank 1 exports this
+/// handle and the co-resident GPU-1 MTP drafter (layer 48) reuses it instead of
+/// allocating a duplicate `QsaCaches::step_scratch_bytes(max_context, flat)`
+/// block. Safe because rank 1 and the drafter share one CUDA context and execute
+/// strictly sequentially (each step synchronizes its stream before returning).
+pub struct SharedQsaStepScratch<'ctx> {
+    gated: DeviceBuffer<'ctx, u16>,
+    selection: DeviceBuffer<'ctx, i32>,
+    scores: DeviceBuffer<'ctx, f32>,
+    context_raw: usize,
+    max_context: usize,
+    max_flat_rows: usize,
+}
+
+impl<'ctx> SharedQsaStepScratch<'ctx> {
+    pub fn max_context(&self) -> usize {
+        self.max_context
+    }
+
+    pub fn max_flat_rows(&self) -> usize {
+        self.max_flat_rows
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.gated.byte_len() + self.selection.byte_len() + self.scores.byte_len()
+    }
+
+    fn step_buffers(
+        &self,
+    ) -> (
+        &DeviceBuffer<'ctx, u16>,
+        &DeviceBuffer<'ctx, i32>,
+        &DeviceBuffer<'ctx, f32>,
+    ) {
+        (&self.gated, &self.selection, &self.scores)
+    }
+}
+
 /// Draft-only W8A16 lm_head: row-major int8 weights and one FP32 scale per output row.
 /// A pruned head (Unit XX) additionally carries the device id map from
 /// pruned rows back to full-vocabulary token ids; `rows` is then the
@@ -3168,7 +3208,25 @@ impl<'ctx> Layer0Executor<'ctx> {
         kernels_dir: impl AsRef<Path>,
         options: &ExecutorOptions,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
-        Self::load_validated_impl(ctx, package, kernels_dir.as_ref(), true, options, 0.0)
+        Self::load_validated_with_shared_qsa_step(ctx, package, kernels_dir, options, None)
+    }
+
+    pub fn load_validated_with_shared_qsa_step(
+        ctx: &'ctx Context,
+        package: ValidatedPackage<'_>,
+        kernels_dir: impl AsRef<Path>,
+        options: &ExecutorOptions,
+        shared_qsa_step: Option<SharedQsaStepScratch<'ctx>>,
+    ) -> Result<(Self, LoadTiming), ExecutorError> {
+        Self::load_validated_impl(
+            ctx,
+            package,
+            kernels_dir.as_ref(),
+            true,
+            options,
+            0.0,
+            shared_qsa_step,
+        )
     }
 
     #[cfg(test)]
@@ -3206,6 +3264,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             strict_shapes,
             options,
             package_validation_seconds,
+            None,
         )
     }
 
@@ -3216,8 +3275,44 @@ impl<'ctx> Layer0Executor<'ctx> {
         strict_shapes: bool,
         options: &ExecutorOptions,
         package_validation_seconds: f64,
+        shared_qsa_step: Option<SharedQsaStepScratch<'ctx>>,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
         ctx.make_current()?;
+        if let Some(shared) = shared_qsa_step.as_ref() {
+            if !options.qwen_slim_scratch {
+                return Err(ExecutorError::InvalidBatch(
+                    "shared QSA step scratch requires --qwen-slim-scratch".to_owned(),
+                ));
+            }
+            if shared.context_raw != ctx.raw_handle() {
+                return Err(ExecutorError::InvalidBatch(
+                    "shared QSA step scratch belongs to a different CUDA context".to_owned(),
+                ));
+            }
+            let expected_max_context = options.max_context.unwrap_or(DEFAULT_MAX_CONTEXT);
+            if shared.max_context != expected_max_context {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "shared QSA step scratch max_context {} does not match executor max_context {expected_max_context}",
+                    shared.max_context
+                )));
+            }
+            let expected_flat = options.effective_max_step_tokens()?;
+            if shared.max_flat_rows != expected_flat {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "shared QSA step scratch max_flat_rows {} does not match executor max_step_tokens {expected_flat}",
+                    shared.max_flat_rows
+                )));
+            }
+            if shared.gated.len() != expected_flat * qsa::ATTENTION_WIDTH
+                || shared.selection.len() != expected_flat * SELECTION_STRIDE
+                || shared.scores.len() != expected_flat * expected_max_context / COMPRESS_RATIO
+            {
+                return Err(ExecutorError::InvalidBatch(
+                    "shared QSA step scratch buffer sizes do not match executor dimensions"
+                        .to_owned(),
+                ));
+            }
+        }
         let mut timing = LoadTiming {
             package_validation_seconds,
             ..LoadTiming::default()
@@ -3752,7 +3847,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             0
         } else if options.qwen_slim_scratch {
             qsa_count * QsaCaches::slot_bytes(slots, max_context)
-                + QsaCaches::step_scratch_bytes(max_context, flat)
+                + if shared_qsa_step.is_some() {
+                    0
+                } else {
+                    QsaCaches::step_scratch_bytes(max_context, flat)
+                }
         } else {
             qsa_count * QsaCaches::device_bytes(slots, max_context, flat)
         };
@@ -3882,7 +3981,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         for &layer in &layers {
             if is_qsa(layer) {
                 let shared = if options.qwen_slim_scratch {
-                    first_qsa_index.and_then(|idx| states[idx].qsa())
+                    shared_qsa_step
+                        .as_ref()
+                        .map(SharedQsaStepScratch::step_buffers)
+                        .or_else(|| {
+                            first_qsa_index
+                                .and_then(|idx| states[idx].qsa().map(QsaCaches::step_buffers))
+                        })
                 } else {
                     None
                 };
@@ -5193,6 +5298,27 @@ impl<'ctx> Layer0Executor<'ctx> {
             }),
             _ => None,
         }
+    }
+
+    /// A shared handle to this executor's `--qwen-slim-scratch` QSA step-scratch
+    /// buffers (`gated`, `selection`, `scores`), for a co-resident sequential
+    /// executor on the same CUDA context (e.g., the GPU-1 MTP drafter sharing
+    /// rank 1's QSA step scratch). Returns `None` unless `--qwen-slim-scratch`
+    /// is enabled and this range contains at least one QSA layer.
+    pub fn shared_qsa_step_scratch(&self) -> Option<SharedQsaStepScratch<'ctx>> {
+        if !self.qwen_slim_scratch {
+            return None;
+        }
+        let qsa = self.qsa.as_ref()?;
+        let caches = self.states.iter().find_map(LayerPools::qsa)?;
+        Some(SharedQsaStepScratch {
+            gated: caches.gated.share(),
+            selection: caches.selection.share(),
+            scores: caches.scores.share(),
+            context_raw: self.context.raw_handle(),
+            max_context: qsa.max_context,
+            max_flat_rows: self.max_flat_rows,
+        })
     }
 
     /// Drops the BF16 `lm_head.weight` tensor that was temporarily retained via
@@ -13369,23 +13495,33 @@ impl<'ctx> QsaCaches<'ctx> {
         Self::slot_bytes(slots, max_context) + Self::step_scratch_bytes(max_context, flat)
     }
 
+    fn step_buffers(
+        &self,
+    ) -> (
+        &DeviceBuffer<'ctx, u16>,
+        &DeviceBuffer<'ctx, i32>,
+        &DeviceBuffer<'ctx, f32>,
+    ) {
+        (&self.gated, &self.selection, &self.scores)
+    }
+
     fn new(
         ctx: &'ctx Context,
         slots: usize,
         max_context: usize,
         flat: usize,
-        shared_step: Option<&Self>,
+        shared_step: Option<(
+            &DeviceBuffer<'ctx, u16>,
+            &DeviceBuffer<'ctx, i32>,
+            &DeviceBuffer<'ctx, f32>,
+        )>,
     ) -> Result<Self, ExecutorError> {
         let key = ctx.allocate(slots * max_context * QSA_ROW)?;
         let value = ctx.allocate(slots * max_context * QSA_ROW)?;
         let compressed = ctx.allocate(slots * max_context / COMPRESS_RATIO * INDEX_DIM)?;
         let ring = ctx.allocate(slots * RING * INDEX_DIM)?;
-        let (gated, selection, scores) = if let Some(first) = shared_step {
-            (
-                first.gated.share(),
-                first.selection.share(),
-                first.scores.share(),
-            )
+        let (gated, selection, scores) = if let Some((gated, selection, scores)) = shared_step {
+            (gated.share(), selection.share(), scores.share())
         } else {
             (
                 ctx.allocate(flat * qsa::ATTENTION_WIDTH)?,

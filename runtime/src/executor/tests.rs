@@ -19795,9 +19795,16 @@ fn load_validated_with_options_matches_load_with_options_on_mock_cuda() {
         .unwrap()
         .validate_with_max_workers(2)
         .unwrap();
-    let (exec_b, timing_b) =
-        Layer0Executor::load_validated_impl(&ctx_b, validated, &directory.0, false, &options, 0.0)
-            .unwrap();
+    let (exec_b, timing_b) = Layer0Executor::load_validated_impl(
+        &ctx_b,
+        validated,
+        &directory.0,
+        false,
+        &options,
+        0.0,
+        None,
+    )
+    .unwrap();
     let uploads_b = mock::upload_contents();
     assert_eq!(exec_b.footprint(), footprint_a);
     assert_eq!(exec_b.layers(), layers_a.as_slice());
@@ -24180,6 +24187,514 @@ fn wave_q16_overlap_mtp_normed_embed_and_rank0_lookahead() {
         generator.release(req_a).unwrap();
         generator.release(req_b).unwrap();
         serial.release(s_req2).unwrap();
+    }
+}
+
+#[test]
+fn wave_q17_share_rank1_qsa_step_scratch_with_mtp_drafter() {
+    mock::reset();
+    let directory = kernels();
+    let qsa_dir = qsa_kernels();
+    let r0_pkg = hybrid_package_through(23, true);
+    let r1_pkg = rank1_package();
+    let gdn_only_pkg = tiny_package();
+    let embed_dir = embedding_directory();
+    let (glue_dir, glue_records) = mtp_glue_directory();
+    let mtp_pkg = mtp_package(&glue_records);
+
+    fn load_mtp_with_shared<'ctx>(
+        ctx: &'ctx Context,
+        mtp_pkg: &[u8],
+        directory: &Directory,
+        opts: &ExecutorOptions,
+        shared: Option<SharedQsaStepScratch<'ctx>>,
+    ) -> Result<Layer0Executor<'ctx>, ExecutorError> {
+        let validated = ExecutionPackage::parse(mtp_pkg)
+            .unwrap()
+            .validate()
+            .unwrap();
+        Layer0Executor::load_validated_impl(ctx, validated, &directory.0, false, opts, 0.0, shared)
+            .map(|(exec, _)| exec)
+    }
+
+    // -------------------------------------------------------------------------
+    // 1) qwen_slim_scratch == false: shared_qsa_step_scratch() is None, 0 B delta.
+    //    GDN-only executor with qwen_slim_scratch == true also returns None.
+    // -------------------------------------------------------------------------
+    {
+        let ctx = context();
+        let r1_off = load_range(
+            &ctx,
+            &r1_pkg,
+            &directory,
+            &ExecutorOptions {
+                final_head: true,
+                head_multi: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                max_context: Some(256),
+                max_step_tokens: Some(80),
+                slots: Some(2),
+                qwen_slim_scratch: false,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            r1_off.shared_qsa_step_scratch().is_none(),
+            "shared_qsa_step_scratch() must be None when qwen_slim_scratch is false"
+        );
+
+        let d_opts_off = ExecutorOptions {
+            mtp_head: true,
+            external_lm_head: true,
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_context: Some(256),
+            max_step_tokens: Some(80),
+            slots: Some(2),
+            qwen_slim_scratch: false,
+            ..ple_options(&mtp_pkg, &glue_dir)
+        };
+        let d_plain = load_range(&ctx, &mtp_pkg, &directory, &d_opts_off).unwrap();
+        let d_none = load_mtp_with_shared(&ctx, &mtp_pkg, &directory, &d_opts_off, None).unwrap();
+        assert_eq!(d_plain.footprint(), d_none.footprint());
+        assert!(d_none.shared_qsa_step_scratch().is_none());
+
+        let gdn_only = load_range(
+            &ctx,
+            &gdn_only_pkg,
+            &directory,
+            &ExecutorOptions {
+                max_context: Some(256),
+                max_step_tokens: Some(80),
+                slots: Some(2),
+                qwen_slim_scratch: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            gdn_only.shared_qsa_step_scratch().is_none(),
+            "GDN-only executor has no QSA step scratch to share"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 2) qwen_slim_scratch == true: exact VRAM reduction, actual allocation delta,
+    //    pre-load DeviceMemory gate, identical device pointers, and Config A math.
+    // -------------------------------------------------------------------------
+    let max_ctx = 256usize;
+    let flat = 80usize;
+    let slots = 2usize;
+    let expected_saved = QsaCaches::step_scratch_bytes(max_ctx, flat);
+    assert_eq!(
+        QsaCaches::step_scratch_bytes(262_144, 4096),
+        2 * 4096 * qsa::ATTENTION_WIDTH + 4 * 4096 * (SELECTION_STRIDE + 262_144 / COMPRESS_RATIO),
+        "Config A QSA step scratch formula check (1.078 GiB / 1.158 GB)"
+    );
+    assert_eq!(QsaCaches::step_scratch_bytes(262_144, 4096), 1_157_693_440);
+
+    {
+        mock::reset();
+        let ctx_other = Context::with_driver(mock::driver(), 0).unwrap();
+        let ctx = Context::with_driver(mock::driver(), 1).unwrap();
+        assert_ne!(ctx.raw_handle(), ctx_other.raw_handle());
+        let r1 = load_range(
+            &ctx,
+            &r1_pkg,
+            &directory,
+            &ExecutorOptions {
+                final_head: true,
+                head_multi: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                max_context: Some(max_ctx),
+                max_step_tokens: Some(flat),
+                slots: Some(slots),
+                qwen_slim_scratch: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        let exported = r1.shared_qsa_step_scratch().expect(
+            "rank 1 with qwen_slim_scratch and QSA layers must export SharedQsaStepScratch",
+        );
+        assert_eq!(exported.max_context(), max_ctx);
+        assert_eq!(exported.max_flat_rows(), flat);
+        assert_eq!(exported.byte_len(), expected_saved);
+
+        let d_opts = ExecutorOptions {
+            mtp_head: true,
+            external_lm_head: true,
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_context: Some(max_ctx),
+            max_step_tokens: Some(flat),
+            slots: Some(slots),
+            qwen_slim_scratch: true,
+            ..ple_options(&mtp_pkg, &glue_dir)
+        };
+
+        let before_unshared = mock::allocated_bytes();
+        let d_unshared = load_mtp_with_shared(&ctx, &mtp_pkg, &directory, &d_opts, None).unwrap();
+        let alloc_unshared = mock::allocated_bytes() - before_unshared;
+
+        let before_shared = mock::allocated_bytes();
+        let d_shared =
+            load_mtp_with_shared(&ctx, &mtp_pkg, &directory, &d_opts, Some(exported)).unwrap();
+        let alloc_shared = mock::allocated_bytes() - before_shared;
+
+        // Footprint & actual device allocation savings must match exact step_scratch_bytes.
+        assert_eq!(
+            d_unshared.footprint().qsa_cache - d_shared.footprint().qsa_cache,
+            expected_saved
+        );
+        assert_eq!(
+            d_unshared.footprint().total() - d_shared.footprint().total(),
+            expected_saved
+        );
+        assert_eq!(alloc_unshared - alloc_shared, expected_saved);
+        assert_eq!(d_shared.footprint().allocated(), alloc_shared);
+        assert_eq!(d_unshared.footprint().allocated(), alloc_unshared);
+        assert_eq!(d_shared.footprint().weights, d_unshared.footprint().weights);
+        assert_eq!(
+            d_shared.footprint().gdn_state,
+            d_unshared.footprint().gdn_state
+        );
+        assert_eq!(
+            d_shared.footprint().qsa_scratch,
+            d_unshared.footprint().qsa_scratch
+        );
+        assert_eq!(
+            d_shared.footprint().step_scratch,
+            d_unshared.footprint().step_scratch
+        );
+
+        // Layer 48's gated/selection/scores must point to the exact same device addresses as rank 1.
+        let r1_qsa = r1
+            .states
+            .iter()
+            .find_map(LayerPools::qsa)
+            .expect("rank 1 QSA layer");
+        let d_qsa = d_shared
+            .states
+            .iter()
+            .find_map(LayerPools::qsa)
+            .expect("drafter layer 48 QSA");
+        assert_eq!(d_qsa.gated.address(), r1_qsa.gated.address());
+        assert_eq!(d_qsa.selection.address(), r1_qsa.selection.address());
+        assert_eq!(d_qsa.scores.address(), r1_qsa.scores.address());
+        // Distinct per-slot KV/compressed/ring caches must still be independently allocated.
+        assert_ne!(d_qsa.key.address(), r1_qsa.key.address());
+        assert_ne!(d_qsa.value.address(), r1_qsa.value.address());
+        assert_ne!(d_qsa.compressed.address(), r1_qsa.compressed.address());
+        assert_ne!(d_qsa.ring.address(), r1_qsa.ring.address());
+
+        // Pre-load VRAM check: when free memory fits shared drafter but not unshared,
+        // unshared fails with DeviceMemory while shared succeeds.
+        let tight_free = d_shared.footprint().total();
+        mock::set_memory_info(tight_free, 64 << 30);
+        let unshared_err = load_mtp_with_shared(&ctx, &mtp_pkg, &directory, &d_opts, None)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(unshared_err, ExecutorError::DeviceMemory { .. }),
+            "expected DeviceMemory when free fits only shared drafter, got {unshared_err:?}"
+        );
+        let _d_fits = load_mtp_with_shared(
+            &ctx,
+            &mtp_pkg,
+            &directory,
+            &d_opts,
+            r1.shared_qsa_step_scratch(),
+        )
+        .unwrap();
+        mock::set_memory_info(64 << 30, 64 << 30);
+
+        // ---------------------------------------------------------------------
+        // 3) Mismatch rejections (via both internal and public APIs).
+        // ---------------------------------------------------------------------
+        // (a) qwen_slim_scratch == false
+        let mut bad_slim = d_opts.clone();
+        bad_slim.qwen_slim_scratch = false;
+        let err = load_mtp_with_shared(
+            &ctx,
+            &mtp_pkg,
+            &directory,
+            &bad_slim,
+            r1.shared_qsa_step_scratch(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(err, ExecutorError::InvalidBatch(ref m) if m.contains("qwen-slim-scratch")),
+            "unexpected error for qwen_slim_scratch=false: {err:?}"
+        );
+
+        // (b) max_context mismatch
+        let mut bad_ctx_len = d_opts.clone();
+        bad_ctx_len.max_context = Some(128);
+        let err = load_mtp_with_shared(
+            &ctx,
+            &mtp_pkg,
+            &directory,
+            &bad_ctx_len,
+            r1.shared_qsa_step_scratch(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(err, ExecutorError::InvalidBatch(ref m) if m.contains("max_context")),
+            "unexpected error for max_context mismatch: {err:?}"
+        );
+
+        // (c) max_step_tokens / flat mismatch
+        let mut bad_flat = d_opts.clone();
+        bad_flat.max_step_tokens = Some(128);
+        let err = load_mtp_with_shared(
+            &ctx,
+            &mtp_pkg,
+            &directory,
+            &bad_flat,
+            r1.shared_qsa_step_scratch(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(err, ExecutorError::InvalidBatch(ref m) if m.contains("max_flat_rows")),
+            "unexpected error for max_flat_rows mismatch: {err:?}"
+        );
+
+        // (d) different CUDA Context
+        let err = load_mtp_with_shared(
+            &ctx_other,
+            &mtp_pkg,
+            &directory,
+            &d_opts,
+            r1.shared_qsa_step_scratch(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(err, ExecutorError::InvalidBatch(ref m) if m.contains("CUDA context")),
+            "unexpected error for different CUDA context: {err:?}"
+        );
+
+        // (e) Public `load_validated_with_shared_qsa_step` rejects mismatch cleanly.
+        let validated_pub = ExecutionPackage::parse(&mtp_pkg)
+            .unwrap()
+            .validate()
+            .unwrap();
+        let pub_err = Layer0Executor::load_validated_with_shared_qsa_step(
+            &ctx,
+            validated_pub,
+            &directory.0,
+            &bad_flat,
+            r1.shared_qsa_step_scratch(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(pub_err, ExecutorError::InvalidBatch(ref m) if m.contains("max_flat_rows")),
+            "public load_validated_with_shared_qsa_step mismatch error: {pub_err:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 4) Sequential rank1 + drafter execution is bit-identical vs unshared.
+    // -------------------------------------------------------------------------
+    {
+        let run_stack = |share_qsa: bool| {
+            let ctx0: &'static Context =
+                Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+            let ctx1: &'static Context =
+                Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+            let r0 = load_range(
+                ctx0,
+                &r0_pkg,
+                &directory,
+                &ExecutorOptions {
+                    pipeline_payload: true,
+                    qsa_kernels: Some(qsa_dir.0.clone()),
+                    max_context: Some(max_ctx),
+                    max_step_tokens: Some(flat),
+                    slots: Some(slots),
+                    qwen_slim_scratch: true,
+                    ..ple_options(&r0_pkg, &embed_dir)
+                },
+            )
+            .unwrap();
+            let r1 = load_range(
+                ctx1,
+                &r1_pkg,
+                &directory,
+                &ExecutorOptions {
+                    final_head: true,
+                    head_multi: true,
+                    qsa_kernels: Some(qsa_dir.0.clone()),
+                    max_context: Some(max_ctx),
+                    max_step_tokens: Some(flat),
+                    slots: Some(slots),
+                    qwen_slim_scratch: true,
+                    ..ExecutorOptions::default()
+                },
+            )
+            .unwrap();
+            let d_opts = ExecutorOptions {
+                mtp_head: true,
+                external_lm_head: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                max_context: Some(max_ctx),
+                max_step_tokens: Some(flat),
+                slots: Some(slots),
+                qwen_slim_scratch: true,
+                ..ple_options(&mtp_pkg, &glue_dir)
+            };
+            let d_host = d_opts.host_tensors.clone().unwrap();
+            let shared = share_qsa.then(|| r1.shared_qsa_step_scratch().unwrap());
+            let mut d_exec =
+                load_mtp_with_shared(ctx1, &mtp_pkg, &directory, &d_opts, shared).unwrap();
+            d_exec
+                .install_shared_lm_head(r1.shared_lm_head().unwrap())
+                .unwrap();
+            let mut drafter = super::mtp::BatchedMtpDrafter::new(d_exec, d_host).unwrap();
+            let mut generator = generate::BatchedGenerator::new(r0, r1).unwrap();
+            let probe = generator.peer_access().unwrap();
+            generator
+                .configure_payload(generate::PpPeerRequest::On, Some(probe))
+                .unwrap();
+            generator.set_overlap_prefill(true).unwrap();
+
+            let req = generator.admit().unwrap();
+            let dslot = drafter.admit().unwrap();
+            let prompt: Vec<i64> = (0..18).map(|i| (i % 7) + 1).collect();
+            let c0 = &prompt[..9];
+            let c1 = &prompt[9..];
+            let in0 = [generate::PrefillStepInput {
+                request: req,
+                token_ids: c0,
+                absorb: Some(generate::PrefillAbsorb {
+                    drafter: dslot,
+                    next_first: Some(c1[0]),
+                    want_drafts: false,
+                }),
+                skip_lm_head: false,
+            }];
+            let in1 = [generate::PrefillStepInput {
+                request: req,
+                token_ids: c1,
+                absorb: Some(generate::PrefillAbsorb {
+                    drafter: dslot,
+                    next_first: None,
+                    want_drafts: true,
+                }),
+                skip_lm_head: false,
+            }];
+            generator
+                .prefill_overlapped(Some(&mut drafter), &in0, false, 3)
+                .unwrap();
+            generator
+                .prefill_overlapped(Some(&mut drafter), &in1, false, 3)
+                .unwrap();
+            let drained = generator.prefill_drain(Some(&mut drafter), 3).unwrap();
+            let (first_tok, drafts0) = drained[0].clone();
+
+            // Run a verify + draft round on the shared GPU 1 QSA step scratch.
+            let verify_out = generator
+                .verify_step(&[(req, i64::from(first_tok), &drafts0)])
+                .unwrap();
+            let accepted = verify_out[0].accepted.clone();
+            let next_drafts = drafter
+                .draft_next_round(
+                    &[super::mtp::DraftNextInput {
+                        request: dslot,
+                        accepted: &accepted,
+                        drafts: &drafts0,
+                        verify_multi: verify_out[0].multi,
+                    }],
+                    3,
+                )
+                .unwrap();
+            let pos = drafter.committed_position(dslot).unwrap();
+            (first_tok, drafts0, accepted.emitted, next_drafts, pos)
+        };
+
+        let unshared = run_stack(false);
+        let shared = run_stack(true);
+        assert_eq!(
+            shared, unshared,
+            "shared rank-1/drafter QSA step scratch must produce bit-identical prefill, verify, and draft outputs"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 5) Drop-order safety: dropping rank 1 first OR drafter first leaves the
+    //    surviving executor usable and frees cleanly with zero errors.
+    // -------------------------------------------------------------------------
+    for drop_rank1_first in [true, false] {
+        let ctx = context();
+        let mut r1 = load_range(
+            &ctx,
+            &r1_pkg,
+            &directory,
+            &ExecutorOptions {
+                final_head: true,
+                head_multi: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                max_context: Some(max_ctx),
+                max_step_tokens: Some(flat),
+                slots: Some(slots),
+                qwen_slim_scratch: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        let d_opts = ExecutorOptions {
+            mtp_head: true,
+            external_lm_head: true,
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_context: Some(max_ctx),
+            max_step_tokens: Some(flat),
+            slots: Some(slots),
+            qwen_slim_scratch: true,
+            ..ple_options(&mtp_pkg, &glue_dir)
+        };
+        let d_host = d_opts.host_tensors.clone().unwrap();
+        let mut d_exec = load_mtp_with_shared(
+            &ctx,
+            &mtp_pkg,
+            &directory,
+            &d_opts,
+            r1.shared_qsa_step_scratch(),
+        )
+        .unwrap();
+        d_exec
+            .install_shared_lm_head(r1.shared_lm_head().unwrap())
+            .unwrap();
+        let mut drafter = super::mtp::MtpDrafter::new(d_exec, d_host).unwrap();
+
+        if drop_rank1_first {
+            drop(r1);
+            let multi = vec![0u16; 3 * HC_WIDTH];
+            let step = drafter.absorb(&[1, 2, 3], &multi).unwrap();
+            assert_eq!(step.argmax.len(), 3);
+            drop(drafter);
+        } else {
+            drop(drafter);
+            let req = r1.acquire().unwrap();
+            r1.initialize_fresh(req).unwrap();
+            let input = DecodeRequest {
+                request: req,
+                tokens_bf16: vec![0u16; 3 * HC_WIDTH],
+                token_ids: vec![1, 2, 3],
+                entry_pending: None,
+                layer_inputs: Vec::new(),
+                mtp_glue: None,
+                device_inputs: false,
+            };
+            let (out, _) = r1.step_generation_prompt(&[input], true, true).unwrap();
+            assert_eq!(out.requests.len(), 1);
+            r1.commit(req, 2).unwrap();
+            r1.release(req).unwrap();
+            drop(r1);
+        }
     }
 }
 mod parallel_qsa;
