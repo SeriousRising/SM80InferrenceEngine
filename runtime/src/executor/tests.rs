@@ -22787,6 +22787,256 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
         expected_hc_w8_bytes
     );
 
+    // 3b) Wave Q26-up (--qwen-hc-up-repacked):
+    //     - Rejected when --qwen-hc-cuda is off or bf16.
+    //     - Legacy 5-entry pack loads with flag OFF, rejects flag ON.
+    //     - 7-entry pack with flag ON repacks hc_up at load time with 0 B steady-state VRAM delta,
+    //       dispatches hc_up_gated_mix_w8a16_repacked_cuda on M<=max_m decode, leaves flag OFF on
+    //       legacy hc_up_gated_mix_w8a16_cuda, and preserves BF16 cuBLASLt prefill fallback for M>16.
+    for mode in [QwenHcCudaMode::Off, QwenHcCudaMode::Bf16] {
+        let err = load_with(
+            &ctx_err,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                hc_kernels: HcKernels::FusedExact,
+                qwen_hc_cuda: mode,
+                qwen_hc_cuda_kernels: mode.is_enabled().then(|| hc_dir.0.clone()),
+                qwen_hc_up_repacked: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .expect("qwen_hc_up_repacked must require --qwen-hc-cuda w8a16");
+        assert!(err.to_string().contains("--qwen-hc-cuda w8a16"), "{err}");
+    }
+
+    let hc_legacy5_dir = Directory::new();
+    super::hc_cuda::write_mock_pack_legacy5(&hc_legacy5_dir.0);
+    let err = load_with(
+        &ctx_err,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            hc_kernels: HcKernels::FusedExact,
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            qwen_hc_cuda: QwenHcCudaMode::W8a16,
+            qwen_hc_cuda_kernels: Some(hc_legacy5_dir.0.clone()),
+            qwen_hc_up_repacked: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_hc_up_repacked must reject legacy 5-entry hc_cuda pack");
+    assert!(
+        err.to_string().contains(hc_cuda::UP_REPACK_W8A16_KERNEL),
+        "{err}"
+    );
+
+    let ctx_legacy5 = context();
+    let mut legacy5_exec = load_with(
+        &ctx_legacy5,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            hc_kernels: HcKernels::FusedExact,
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            qwen_hc_cuda: QwenHcCudaMode::W8a16,
+            qwen_hc_cuda_kernels: Some(hc_legacy5_dir.0.clone()),
+            qwen_hc_up_repacked: false,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let req_legacy5 = legacy5_exec.acquire().unwrap();
+    legacy5_exec.initialize_fresh(req_legacy5).unwrap();
+    mock::clear_launches();
+    let _ = legacy5_exec
+        .bench_step_generation(&[decode(req_legacy5, 5)])
+        .unwrap();
+    assert_eq!(
+        mock::launches()
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_KERNEL)
+            .count(),
+        2
+    );
+    legacy5_exec.commit(req_legacy5, 4).unwrap();
+    drop(legacy5_exec);
+    drop(ctx_legacy5);
+
+    // Compare steady-state resident VRAM and transient cumulative allocs between flag OFF and ON
+    // on the identical 7-entry pack (`context()` resets mock counters before each load).
+    let ctx_off = context();
+    let exec_off = load_with(
+        &ctx_off,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            hc_kernels: HcKernels::FusedExact,
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            qwen_hc_cuda: QwenHcCudaMode::W8a16,
+            qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+            qwen_hc_up_repacked: false,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let off_resident_bytes = mock::resident_bytes();
+    let off_cumulative_allocs = mock::allocated_bytes();
+    let off_footprint = exec_off.footprint.clone();
+    drop(exec_off);
+    drop(ctx_off);
+
+    let ctx_repacked = context();
+    mock::clear_launches();
+    mock::clear_calls();
+    let mut repacked_exec = load_with(
+        &ctx_repacked,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            hc_kernels: HcKernels::FusedExact,
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            qwen_hc_cuda: QwenHcCudaMode::W8a16,
+            qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+            qwen_hc_up_repacked: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let on_resident_bytes = mock::resident_bytes();
+    let on_cumulative_allocs = mock::allocated_bytes();
+    assert_eq!(
+        on_resident_bytes, off_resident_bytes,
+        "qwen_hc_up_repacked must add 0 B net steady-state VRAM"
+    );
+    assert_eq!(
+        on_cumulative_allocs - off_cumulative_allocs,
+        hc_cuda::HC_CUDA_UP_REPACK_ELEMENTS,
+        "qwen_hc_up_repacked must reuse a single 3,276,800 B transient repack scratch across layers"
+    );
+    assert_eq!(repacked_exec.footprint.weights, off_footprint.weights);
+    assert_eq!(
+        repacked_exec.footprint.step_scratch,
+        off_footprint.step_scratch
+    );
+    let repack_load_launches = mock::launches();
+    assert_eq!(
+        repack_load_launches
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_REPACK_W8A16_KERNEL)
+            .count(),
+        2,
+        "1-layer W8A16 repacked load must repack 2 hc_up weights (attn + mlp)"
+    );
+    for repack_launch in repack_load_launches
+        .iter()
+        .filter(|l| l.name == hc_cuda::UP_REPACK_W8A16_KERNEL)
+    {
+        assert_eq!(repack_launch.grid, [320, 1, 1]);
+        assert_eq!(repack_launch.block, [128, 1, 1]);
+        assert_ne!(repack_launch.arguments[0], repack_launch.arguments[1]);
+    }
+
+    // M=5 decode dispatches hc_up_gated_mix_w8a16_repacked_cuda (never raw hc_up_gated_mix_w8a16_cuda).
+    let req_rep = repacked_exec.acquire().unwrap();
+    repacked_exec.initialize_fresh(req_rep).unwrap();
+    mock::clear_launches();
+    let _ = repacked_exec
+        .bench_step_generation(&[decode(req_rep, 5)])
+        .unwrap();
+    let decode_rep = mock::launches();
+    assert_eq!(
+        decode_rep
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        decode_rep
+            .iter()
+            .filter(|l| l.name == hc_cuda::DOWN_W8A16_FUSED_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        decode_rep
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL)
+            .count(),
+        2
+    );
+    assert!(
+        !decode_rep
+            .iter()
+            .any(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_BF16_KERNEL),
+        "qwen_hc_up_repacked decode must dispatch repacked kernel exclusively"
+    );
+    repacked_exec.commit(req_rep, 4).unwrap();
+
+    // Prefill M=32 (> max_m=16) keeps hc_combine_norm_cuda and falls back to untouched BF16 cuBLASLt
+    // reading original BF16 input_mix_weight_up.weight (never the repacked .hc_w8a16_q tensor).
+    assert!(
+        repacked_exec
+            .tensors
+            .contains_key("layers.0.attn_hyper_connection.input_mix_weight_up.weight")
+    );
+    assert!(
+        repacked_exec
+            .tensors
+            .contains_key("layers.0.mlp_hyper_connection.input_mix_weight_up.weight")
+    );
+    mock::clear_launches();
+    let _ = repacked_exec
+        .step_generation_prefill_timed(&[decode(req_rep, 32)])
+        .unwrap();
+    let prefill_rep = mock::launches();
+    assert_eq!(
+        prefill_rep
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+            .count(),
+        2
+    );
+    assert!(
+        !prefill_rep
+            .iter()
+            .any(|l| l.name == hc_cuda::DOWN_W8A16_FUSED_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_W8A16_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL),
+        "M=32 prefill under qwen_hc_up_repacked must fall back to BF16 cuBLASLt"
+    );
+    assert_eq!(
+        prefill_rep
+            .iter()
+            .filter(|l| l.name == "hc_down_epilogue_kernel")
+            .count(),
+        2
+    );
+    assert_eq!(
+        prefill_rep
+            .iter()
+            .filter(|l| l.name == "hc_gated_mix_chunks_kernel")
+            .count(),
+        2
+    );
+    repacked_exec.commit(req_rep, 31).unwrap();
+
     // 4) --qwen-fused-router-align: M=5 launches router_top10_align8_fused_e512_k10 (skipping
     //    separate router_top10_cuda + marlin_moe_align8), M=32 falls back to unfused path.
     for (small_gemm, expected_stride) in [

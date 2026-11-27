@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Raw SM80 CUDA Hyper-Connections kernel pack (Wave Q5d, v3 Tensor-Core).
+// Raw SM80 CUDA Hyper-Connections kernel pack (Wave Q5d v3 Tensor-Core + Wave Q26-up).
 //
-// Five entry points in one SM80 cubin (`hc_cuda.cubin`), zero PyTorch headers,
+// Seven entry points in one SM80 cubin (`hc_cuda.cubin`), zero PyTorch headers,
 // 0 B stack frame / register spills:
 //   1. hc_combine_norm_cuda: fused residual stream combine + Gemma RMSNorm
 //      (H = 2560, HC = 4, vectorized 16B uint4 loads/stores, 256 threads/CTA,
@@ -23,6 +23,12 @@
 //      W8A16 hc_up + hc_gated_mix_chunks (Grid=(320, 1, 1), Block=(128, 1, 1),
 //      8 cols/CTA, 1 warp/stream, 5x upfront LDG.E.128 MLP overlapped with
 //      padded s_lowrank[16][328] load, zero-I2F bitwise int8->bf16x2 unpack).
+//   6. hc_up_repack_w8a16_cuda: load-time bijection repack of row-major
+//      int8 W_up_q[10240, 320] into MMA-ready layout (Grid=(320, 1, 1),
+//      Block=(128, 1, 1), exact 3,276,800 B -> 3,276,800 B, 0 B extra VRAM).
+//   7. hc_up_gated_mix_w8a16_repacked_cuda: fused SM80 Tensor-Core W8A16
+//      hc_up + hc_gated_mix_chunks on pre-repacked W_up_q_repacked (skips
+//      permute_s8x16_for_mma; 0.00000 bit-exact with hc_up_gated_mix_w8a16_cuda).
 
 #include <cuda_bf16.h>
 #include <cstdint>
@@ -810,6 +816,75 @@ __device__ __forceinline__ void run_hc_up_w8a16_stream(
       gate_acc, w_up_scales, normed, s_mix, m, s, h0, g, t);
 }
 
+template <bool M_GT_8>
+__device__ __forceinline__ void hc_up_w8_mma_step64_repacked(
+    float (&gate_acc)[4],
+    const uint32_t* sr0_base,
+    const uint32_t* sr1_base,
+    int k_step,
+    int t,
+    uint4 pt) {
+  const uint32_t* sr0 = sr0_base + k_step * 32;
+  const uint32_t* sr1 = M_GT_8 ? (sr1_base + k_step * 32) : nullptr;
+  uint32_t b0, b1;
+
+  unpack_s8x4_to_bf16x2_fast(pt.x, b0, b1);
+  mma_m16n8k16_bf16(
+      gate_acc, sr0[t], M_GT_8 ? sr1[t] : 0u, sr0[t + 4],
+      M_GT_8 ? sr1[t + 4] : 0u, b0, b1);
+
+  unpack_s8x4_to_bf16x2_fast(pt.y, b0, b1);
+  mma_m16n8k16_bf16(
+      gate_acc, sr0[t + 8], M_GT_8 ? sr1[t + 8] : 0u, sr0[t + 12],
+      M_GT_8 ? sr1[t + 12] : 0u, b0, b1);
+
+  unpack_s8x4_to_bf16x2_fast(pt.z, b0, b1);
+  mma_m16n8k16_bf16(
+      gate_acc, sr0[t + 16], M_GT_8 ? sr1[t + 16] : 0u, sr0[t + 20],
+      M_GT_8 ? sr1[t + 20] : 0u, b0, b1);
+
+  unpack_s8x4_to_bf16x2_fast(pt.w, b0, b1);
+  mma_m16n8k16_bf16(
+      gate_acc, sr0[t + 24], M_GT_8 ? sr1[t + 24] : 0u, sr0[t + 28],
+      M_GT_8 ? sr1[t + 28] : 0u, b0, b1);
+}
+
+template <bool M_GT_8>
+__device__ __forceinline__ void run_hc_up_w8a16_repacked_stream(
+    const __nv_bfloat16 (&s_lowrank)[HC_MAX_M][HC_UP_SMEM_STRIDE],
+    const float* __restrict__ w_up_scales,
+    const __nv_bfloat16* __restrict__ normed,
+    float (&s_mix)[HC_STREAMS][HC_MAX_M][HC_UP_N_TILE],
+    int32_t m,
+    int s,
+    int h0,
+    int g,
+    int t,
+    uint4 pt0,
+    uint4 pt1,
+    uint4 pt2,
+    uint4 pt3,
+    uint4 pt4) {
+  const int r0 = (g < m) ? g : 0;
+  const uint32_t* sr0_base = reinterpret_cast<const uint32_t*>(s_lowrank[r0]);
+  const uint32_t* sr1_base = nullptr;
+  if constexpr (M_GT_8) {
+    const int r1 = (g + 8 < m) ? (g + 8) : 0;
+    sr1_base = reinterpret_cast<const uint32_t*>(s_lowrank[r1]);
+  }
+
+  float gate_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  hc_up_w8_mma_step64_repacked<M_GT_8>(gate_acc, sr0_base, sr1_base, 0, t, pt0);
+  hc_up_w8_mma_step64_repacked<M_GT_8>(gate_acc, sr0_base, sr1_base, 1, t, pt1);
+  hc_up_w8_mma_step64_repacked<M_GT_8>(gate_acc, sr0_base, sr1_base, 2, t, pt2);
+  hc_up_w8_mma_step64_repacked<M_GT_8>(gate_acc, sr0_base, sr1_base, 3, t, pt3);
+  hc_up_w8_mma_step64_repacked<M_GT_8>(gate_acc, sr0_base, sr1_base, 4, t, pt4);
+
+  store_hc_up_stream_mix<M_GT_8, true>(
+      gate_acc, w_up_scales, normed, s_mix, m, s, h0, g, t);
+}
+
 }  // namespace
 
 // 1. Fused HC stream combine + Gemma RMSNorm (unchanged from Q5c).
@@ -1092,6 +1167,101 @@ extern "C" __global__ __launch_bounds__(128) void hc_up_gated_mix_w8a16_cuda(
   } else {
     run_hc_up_w8a16_stream<false>(
         s_lowrank, w_up_scales, normed, s_mix, m, s, h0, g, t, wq0, wq1, wq2, wq3, wq4);
+  }
+
+  __syncthreads();
+  const int total_out = m * HC_UP_N_TILE;
+  if (tid < total_out) {
+    const int r = tid >> 3;
+    const int g_out = tid & 7;
+    const float sum =
+        (s_mix[0][r][g_out] + s_mix[1][r][g_out]) +
+        (s_mix[2][r][g_out] + s_mix[3][r][g_out]);
+    out[static_cast<int64_t>(r) * HC_H + h0 + g_out] =
+        __float2bfloat16_rn(sum * 0.25f);
+  }
+}
+
+// 6. One-time load-time bijection repack of row-major W_up_q[10240, 320] int8
+//    into MMA-ready layout (exact 3,276,800 B -> 3,276,800 B, 0 B extra VRAM).
+// Grid: (cdiv(2560, 8), 1, 1) = (320, 1, 1), Block: (128, 1, 1).
+extern "C" __global__ __launch_bounds__(128) void hc_up_repack_w8a16_cuda(
+    const int8_t* __restrict__ w_up_q,
+    int8_t* __restrict__ w_up_q_repacked) {
+  const int h0 = static_cast<int>(blockIdx.x) * HC_UP_N_TILE;
+  if (h0 >= HC_H) {
+    return;
+  }
+  const int tid = static_cast<int>(threadIdx.x);
+  const int s = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int w_row = s * HC_H + h0 + g;
+  const int64_t row_off = static_cast<int64_t>(w_row) * HC_R;
+  const uint4* wr = reinterpret_cast<const uint4*>(w_up_q + row_off);
+  uint4* out_wr = reinterpret_cast<uint4*>(w_up_q_repacked + row_off);
+
+#pragma unroll
+  for (int k = 0; k < 5; ++k) {
+    const uint4 wq = wr[t + k * 4];
+    const uint4 pt = permute_s8x16_for_mma(wq, t);
+    out_wr[t + k * 4] = pt;
+  }
+}
+
+// 7. Fused Tensor-Core W8A16 hc_up on pre-repacked W_up_q_repacked[10240, 320]
+//    + hc_gated_mix_chunks (Wave Q26-up; bit-exact with hc_up_gated_mix_w8a16_cuda).
+// Grid: (cdiv(2560, 8), 1, 1) = (320, 1, 1), Block: (128, 1, 1).
+extern "C" __global__ __launch_bounds__(128) void hc_up_gated_mix_w8a16_repacked_cuda(
+    const __nv_bfloat16* __restrict__ lowrank,
+    const int8_t* __restrict__ w_up_q_repacked,
+    const float* __restrict__ w_up_scales,
+    const __nv_bfloat16* __restrict__ normed,
+    __nv_bfloat16* __restrict__ out,
+    int32_t m) {
+  if (m <= 0 || m > HC_MAX_M) {
+    return;
+  }
+  const int h0 = static_cast<int>(blockIdx.x) * HC_UP_N_TILE;
+  if (h0 >= HC_H) {
+    return;
+  }
+
+  alignas(16) __shared__ __nv_bfloat16 s_lowrank[HC_MAX_M][HC_UP_SMEM_STRIDE];
+  alignas(16) __shared__ float s_mix[HC_STREAMS][HC_MAX_M][HC_UP_N_TILE];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const uint4* lowrank4 = reinterpret_cast<const uint4*>(lowrank);
+  const int total_vecs = m * HC_R_VEC8;
+  for (int idx = tid; idx < total_vecs; idx += 128) {
+    const int row = idx / HC_R_VEC8;
+    const int col_vec = idx - row * HC_R_VEC8;
+    reinterpret_cast<uint4*>(s_lowrank[row])[col_vec] = __ldg(lowrank4 + idx);
+  }
+
+  const int s = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int w_row = s * HC_H + h0 + g;
+  const uint4* wr = reinterpret_cast<const uint4*>(
+      w_up_q_repacked + static_cast<int64_t>(w_row) * HC_R);
+
+  // Issue all 5 HBM LDG.E.128 pre-repacked weight loads upfront before __syncthreads().
+  const uint4 pt0 = wr[t];
+  const uint4 pt1 = wr[t + 4];
+  const uint4 pt2 = wr[t + 8];
+  const uint4 pt3 = wr[t + 12];
+  const uint4 pt4 = wr[t + 16];
+  __syncthreads();
+
+  if (m > 8) {
+    run_hc_up_w8a16_repacked_stream<true>(
+        s_lowrank, w_up_scales, normed, s_mix, m, s, h0, g, t, pt0, pt1, pt2, pt3, pt4);
+  } else {
+    run_hc_up_w8a16_repacked_stream<false>(
+        s_lowrank, w_up_scales, normed, s_mix, m, s, h0, g, t, pt0, pt1, pt2, pt3, pt4);
   }
 
   __syncthreads();

@@ -135,7 +135,9 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::hc_cuda::DOWN_BF16_FUSED_KERNEL
         | super::hc_cuda::DOWN_W8A16_FUSED_KERNEL
         | super::hc_cuda::UP_GATED_MIX_BF16_KERNEL
-        | super::hc_cuda::UP_GATED_MIX_W8A16_KERNEL => "hc",
+        | super::hc_cuda::UP_GATED_MIX_W8A16_KERNEL
+        | super::hc_cuda::UP_REPACK_W8A16_KERNEL
+        | super::hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL => "hc",
         "ple_gate" | "ple_short_conv" => "ple",
         "lm_argmax" | "lm_topk" | "lm_topk_split_cuda" | "lm_topk_merge_cuda" => "final_head",
         _ => "other",
@@ -741,6 +743,8 @@ mod tests {
             "hc_down_w8a16_fused_cuda",
             "hc_up_gated_mix_bf16_cuda",
             "hc_up_gated_mix_w8a16_cuda",
+            "hc_up_repack_w8a16_cuda",
+            "hc_up_gated_mix_w8a16_repacked_cuda",
         ] {
             assert_eq!(classify_kernel(name), "hc");
         }

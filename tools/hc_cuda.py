@@ -146,6 +146,45 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
             "THREADS": 128,
         },
     ),
+    (
+        "hc_up_repack_w8a16_cuda",
+        [
+            ("w_up_q", "*i8"),
+            ("w_up_q_repacked", "*i8"),
+        ],
+        4,
+        0,
+        "(cdiv(2560, 8), 1, 1)",
+        {
+            "H": HC_H,
+            "HC": HC_STREAMS,
+            "R": HC_R,
+            "N_TILE": HC_UP_N_TILE,
+            "THREADS": 128,
+        },
+    ),
+    (
+        "hc_up_gated_mix_w8a16_repacked_cuda",
+        [
+            ("lowrank", "*bf16"),
+            ("w_up_q_repacked", "*i8"),
+            ("w_up_scales", "*fp32"),
+            ("normed", "*bf16"),
+            ("out", "*bf16"),
+            ("m", "i32"),
+        ],
+        4,
+        0,
+        "(cdiv(2560, 8), 1, 1)",
+        {
+            "H": HC_H,
+            "HC": HC_STREAMS,
+            "R": HC_R,
+            "MAX_M": HC_MAX_M,
+            "N_TILE": HC_UP_N_TILE,
+            "THREADS": 128,
+        },
+    ),
 ]
 
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")

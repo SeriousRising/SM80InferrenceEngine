@@ -1,4 +1,4 @@
-//! Raw SM80 CUDA Hyper-Connections backend (Wave Q5d, v3 Tensor-Core 5-kernel pack).
+//! Raw SM80 CUDA Hyper-Connections backend (Wave Q5d v3 Tensor-Core + Wave Q26-up).
 //!
 //! Sources live in `kernels/hc_cuda/hc_cuda.cu` and compile with
 //! `tools/build_kernels.py --set hc_cuda` (`sm80-cuda-kernels/v1`).
@@ -11,6 +11,14 @@
 //!   `N` in `{320, 336}`, `K = 10240`, grid `(cdiv(N, 8), 4, 1)`, block `256`)
 //! - `hc_up_gated_mix_{bf16,w8a16}_cuda` (`1 <= M <= qwen_hc_cuda_max_m <= 16`,
 //!   grid `(cdiv(2560, 8), 1, 1)` = `(320, 1, 1)`, block `128`)
+//!
+//! Two additional Wave Q26-up entry points are loaded when present (and required when
+//! `--qwen-hc-up-repacked` is enabled, keeping legacy 5-entry packs backward compatible
+//! when `--qwen-hc-up-repacked` is off):
+//! - `hc_up_repack_w8a16_cuda`: one-time load-time bijection repack of row-major
+//!   `int8` `W_up_q[10240, 320]` into MMA-ready layout (`0 B` extra steady-state VRAM)
+//! - `hc_up_gated_mix_w8a16_repacked_cuda`: skips per-step `permute_s8x16_for_mma`
+//!   warp shuffles (0.00000 bit-exact with `hc_up_gated_mix_w8a16_cuda`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,6 +35,8 @@ pub(crate) const DOWN_BF16_FUSED_KERNEL: &str = "hc_down_bf16_fused_cuda";
 pub(crate) const DOWN_W8A16_FUSED_KERNEL: &str = "hc_down_w8a16_fused_cuda";
 pub(crate) const UP_GATED_MIX_BF16_KERNEL: &str = "hc_up_gated_mix_bf16_cuda";
 pub(crate) const UP_GATED_MIX_W8A16_KERNEL: &str = "hc_up_gated_mix_w8a16_cuda";
+pub(crate) const UP_REPACK_W8A16_KERNEL: &str = "hc_up_repack_w8a16_cuda";
+pub(crate) const UP_GATED_MIX_W8A16_REPACKED_KERNEL: &str = "hc_up_gated_mix_w8a16_repacked_cuda";
 
 pub const HC_CUDA_DEFAULT_MAX_M: usize = 16;
 pub const HC_CUDA_MAX_M: u32 = 16;
@@ -38,14 +48,19 @@ pub(crate) const HC_CUDA_DOWN_PARTIALS_FLOATS: usize =
 pub(crate) const HC_CUDA_DOWN_SPLIT_COUNTERS_U32: usize =
     HC_CUDA_MAX_DOWN_N.div_ceil(HC_CUDA_DOWN_N_TILE as usize);
 pub(crate) const HC_CUDA_UP_N_TILE: u32 = 8;
+/// Exact element count / byte size of `W_up_q[10240, 320]` int8 (`3,276,800 B`).
+pub(crate) const HC_CUDA_UP_REPACK_ELEMENTS: usize = 10_240 * 320;
 
-const KERNEL_NAMES: [&str; 5] = [
+const CORE_KERNEL_NAMES: [&str; 5] = [
     COMBINE_NORM_KERNEL,
     DOWN_BF16_FUSED_KERNEL,
     DOWN_W8A16_FUSED_KERNEL,
     UP_GATED_MIX_BF16_KERNEL,
     UP_GATED_MIX_W8A16_KERNEL,
 ];
+
+const UP_REPACKED_KERNEL_NAMES: [&str; 2] =
+    [UP_REPACK_W8A16_KERNEL, UP_GATED_MIX_W8A16_REPACKED_KERNEL];
 
 /// Opt-in SM80 CUDA Hyper-Connections mode (`--qwen-hc-cuda`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -102,10 +117,16 @@ impl<'ctx> HcCudaBackend<'ctx> {
         stream: &Stream<'ctx>,
         directory: &Path,
         mode: QwenHcCudaMode,
+        require_up_repacked: bool,
     ) -> Result<Self, ExecutorError> {
         if !mode.is_enabled() {
             return Err(ExecutorError::Manifest(
                 "HcCudaBackend::load called with mode=Off".to_owned(),
+            ));
+        }
+        if require_up_repacked && !mode.uses_w8a16() {
+            return Err(ExecutorError::Manifest(
+                "--qwen-hc-up-repacked requires --qwen-hc-cuda w8a16".to_owned(),
             ));
         }
         let path = directory.join("manifest.json");
@@ -128,16 +149,29 @@ impl<'ctx> HcCudaBackend<'ctx> {
                 ));
             }
         }
-        for name in KERNEL_NAMES {
+        for name in CORE_KERNEL_NAMES {
             if !specs.contains_key(name) {
                 return Err(ExecutorError::Manifest(format!(
                     "hc_cuda kernel set is missing {name}"
                 )));
             }
         }
-        if specs.len() != KERNEL_NAMES.len() {
+        let repacked_present = UP_REPACKED_KERNEL_NAMES
+            .iter()
+            .filter(|name| specs.contains_key(**name))
+            .count();
+        if require_up_repacked {
+            for name in UP_REPACKED_KERNEL_NAMES {
+                if !specs.contains_key(name) {
+                    return Err(ExecutorError::Manifest(format!(
+                        "--qwen-hc-up-repacked requires {name} in hc_cuda kernel set \
+                         (rebuild with tools/build_kernels.py --set hc_cuda)"
+                    )));
+                }
+            }
+        } else if repacked_present != 0 && repacked_present != UP_REPACKED_KERNEL_NAMES.len() {
             return Err(ExecutorError::Manifest(
-                "hc_cuda kernel set has unexpected entries".to_owned(),
+                "hc_cuda kernel set has incomplete Wave Q26-up repacked entries".to_owned(),
             ));
         }
 
@@ -182,6 +216,13 @@ impl<'ctx> HcCudaBackend<'ctx> {
 
     pub const fn mode(&self) -> QwenHcCudaMode {
         self.mode
+    }
+
+    #[cfg(test)]
+    pub fn has_up_repacked(&self) -> bool {
+        UP_REPACKED_KERNEL_NAMES
+            .iter()
+            .all(|name| self.functions.contains_key(*name))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -373,6 +414,102 @@ impl<'ctx> HcCudaBackend<'ctx> {
         )?;
         Ok(())
     }
+
+    pub fn launch_up_repack_w8a16(
+        &self,
+        stream: &Stream<'ctx>,
+        w_up_q: &DeviceBuffer<'ctx, i8>,
+        w_up_q_repacked: &DeviceBuffer<'ctx, i8>,
+    ) -> Result<(), ExecutorError> {
+        if w_up_q.len() != HC_CUDA_UP_REPACK_ELEMENTS
+            || w_up_q_repacked.len() != HC_CUDA_UP_REPACK_ELEMENTS
+        {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "hc_up_repack_w8a16_cuda expects {HC_CUDA_UP_REPACK_ELEMENTS} i8 elements, \
+                 got src={} dst={}",
+                w_up_q.len(),
+                w_up_q_repacked.len()
+            )));
+        }
+        if w_up_q.raw_address() == w_up_q_repacked.raw_address() {
+            return Err(ExecutorError::InvalidBatch(
+                "hc_up_repack_w8a16_cuda requires non-aliasing src and dst buffers".to_owned(),
+            ));
+        }
+        let spec = self.specs.get(UP_REPACK_W8A16_KERNEL).ok_or_else(|| {
+            ExecutorError::Manifest(format!(
+                "hc_cuda kernel set is missing {UP_REPACK_W8A16_KERNEL}"
+            ))
+        })?;
+        let function = self.functions.get(UP_REPACK_W8A16_KERNEL).ok_or_else(|| {
+            ExecutorError::Manifest(format!(
+                "hc_cuda kernel set is missing {UP_REPACK_W8A16_KERNEL}"
+            ))
+        })?;
+        let config = LaunchConfig::new(
+            [2560_u32.div_ceil(HC_CUDA_UP_N_TILE), 1, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        );
+        stream.launch(
+            function,
+            config,
+            &[w_up_q.as_arg(), w_up_q_repacked.as_arg()],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_up_gated_mix_w8a16_repacked(
+        &self,
+        stream: &Stream<'ctx>,
+        lowrank: &DeviceBuffer<'ctx, u16>,
+        w_up_q_repacked: &DeviceBuffer<'ctx, i8>,
+        w_up_scales: &DeviceBuffer<'ctx, f32>,
+        normed: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+    ) -> Result<(), ExecutorError> {
+        if m == 0 || m > HC_CUDA_MAX_M {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "hc_up_gated_mix_w8a16_repacked_cuda supports m in 1..={HC_CUDA_MAX_M}, got {m}"
+            )));
+        }
+        let spec = self
+            .specs
+            .get(UP_GATED_MIX_W8A16_REPACKED_KERNEL)
+            .ok_or_else(|| {
+                ExecutorError::Manifest(format!(
+                    "hc_cuda kernel set is missing {UP_GATED_MIX_W8A16_REPACKED_KERNEL}"
+                ))
+            })?;
+        let function = self
+            .functions
+            .get(UP_GATED_MIX_W8A16_REPACKED_KERNEL)
+            .ok_or_else(|| {
+                ExecutorError::Manifest(format!(
+                    "hc_cuda kernel set is missing {UP_GATED_MIX_W8A16_REPACKED_KERNEL}"
+                ))
+            })?;
+        let config = LaunchConfig::new(
+            [2560_u32.div_ceil(HC_CUDA_UP_N_TILE), 1, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        );
+        stream.launch(
+            function,
+            config,
+            &[
+                lowrank.as_arg(),
+                w_up_q_repacked.as_arg(),
+                w_up_scales.as_arg(),
+                normed.as_arg(),
+                out.as_arg(),
+                (m as i32).into(),
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 fn check_down_dims(m: u32, n: u32, k: u32) -> Result<(), ExecutorError> {
@@ -463,6 +600,23 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 4,
                 "(cdiv(2560, 8), 1, 1)",
             ),
+            UP_REPACK_W8A16_KERNEL => (
+                &[("w_up_q", "*i8"), ("w_up_q_repacked", "*i8")],
+                4,
+                "(cdiv(2560, 8), 1, 1)",
+            ),
+            UP_GATED_MIX_W8A16_REPACKED_KERNEL => (
+                &[
+                    ("lowrank", "*bf16"),
+                    ("w_up_q_repacked", "*i8"),
+                    ("w_up_scales", "*fp32"),
+                    ("normed", "*bf16"),
+                    ("out", "*bf16"),
+                    ("m", "i32"),
+                ],
+                4,
+                "(cdiv(2560, 8), 1, 1)",
+            ),
             _ => {
                 return Err(ExecutorError::Manifest(format!(
                     "unexpected hc_cuda kernel {}",
@@ -504,6 +658,16 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack(directory: &Path) {
+    write_mock_pack_entries(directory, true);
+}
+
+#[cfg(test)]
+pub(crate) fn write_mock_pack_legacy5(directory: &Path) {
+    write_mock_pack_entries(directory, false);
+}
+
+#[cfg(test)]
+fn write_mock_pack_entries(directory: &Path, include_up_repacked: bool) {
     use std::fmt::Write as _;
 
     std::fs::create_dir_all(directory).unwrap();
@@ -511,7 +675,7 @@ pub(crate) fn write_mock_pack(directory: &Path) {
     std::fs::write(directory.join("hc_cuda.cubin"), image).unwrap();
     let digest = sha256(image).hex();
 
-    let entries: [(&str, &[(&str, &str)], &str, u32); 5] = [
+    let mut entries: Vec<(&str, &[(&str, &str)], &str, u32)> = vec![
         (
             COMBINE_NORM_KERNEL,
             &[
@@ -588,6 +752,27 @@ pub(crate) fn write_mock_pack(directory: &Path) {
             4,
         ),
     ];
+    if include_up_repacked {
+        entries.push((
+            UP_REPACK_W8A16_KERNEL,
+            &[("w_up_q", "*i8"), ("w_up_q_repacked", "*i8")],
+            "(cdiv(2560, 8), 1, 1)",
+            4,
+        ));
+        entries.push((
+            UP_GATED_MIX_W8A16_REPACKED_KERNEL,
+            &[
+                ("lowrank", "*bf16"),
+                ("w_up_q_repacked", "*i8"),
+                ("w_up_scales", "*fp32"),
+                ("normed", "*bf16"),
+                ("out", "*bf16"),
+                ("m", "i32"),
+            ],
+            "(cdiv(2560, 8), 1, 1)",
+            4,
+        ));
+    }
 
     let mut json = String::from(
         "{\n  \"format\": \"sm80-cuda-kernels/v1\",\n  \"target\": {\"backend\": \"cuda\", \"architecture\": 80, \"warp_size\": 32},\n  \"kernels\": [\n",
@@ -670,16 +855,39 @@ mod tests {
         // Off mode rejected.
         let valid = TempDir::new("valid");
         write_mock_pack(&valid.0);
-        let err = HcCudaBackend::load(&ctx, &stream, &valid.0, QwenHcCudaMode::Off)
+        let err = HcCudaBackend::load(&ctx, &stream, &valid.0, QwenHcCudaMode::Off, false)
             .err()
             .unwrap();
         assert!(matches!(err, ExecutorError::Manifest(_)), "{err}");
+
+        // require_up_repacked with Bf16 mode rejected.
+        let err = HcCudaBackend::load(&ctx, &stream, &valid.0, QwenHcCudaMode::Bf16, true)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("--qwen-hc-cuda w8a16")),
+            "{err}"
+        );
+
+        // Legacy 5-entry pack: loads with require_up_repacked=false, rejected with true.
+        let legacy5 = TempDir::new("legacy5");
+        write_mock_pack_legacy5(&legacy5.0);
+        let legacy_backend =
+            HcCudaBackend::load(&ctx, &stream, &legacy5.0, QwenHcCudaMode::W8a16, false).unwrap();
+        assert!(!legacy_backend.has_up_repacked());
+        let err = HcCudaBackend::load(&ctx, &stream, &legacy5.0, QwenHcCudaMode::W8a16, true)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(UP_REPACK_W8A16_KERNEL)),
+            "{err}"
+        );
 
         // Corrupt cubin -> KernelHashMismatch.
         let corrupt = TempDir::new("corrupt");
         write_mock_pack(&corrupt.0);
         std::fs::write(corrupt.0.join("hc_cuda.cubin"), b"corrupt").unwrap();
-        let err = HcCudaBackend::load(&ctx, &stream, &corrupt.0, QwenHcCudaMode::Bf16)
+        let err = HcCudaBackend::load(&ctx, &stream, &corrupt.0, QwenHcCudaMode::Bf16, false)
             .err()
             .unwrap();
         assert!(matches!(err, ExecutorError::KernelHashMismatch(_)), "{err}");
@@ -693,7 +901,7 @@ mod tests {
             manifest.replace("\"eps\", \"type\": \"fp32\"", "\"eps\", \"type\": \"fp64\""),
         )
         .unwrap();
-        let err = HcCudaBackend::load(&ctx, &stream, &bad_abi.0, QwenHcCudaMode::Bf16)
+        let err = HcCudaBackend::load(&ctx, &stream, &bad_abi.0, QwenHcCudaMode::Bf16, false)
             .err()
             .unwrap();
         assert!(
@@ -710,7 +918,7 @@ mod tests {
             manifest.replacen("\"num_warps\": 8", "\"num_warps\": 4", 1),
         )
         .unwrap();
-        let err = HcCudaBackend::load(&ctx, &stream, &bad_warps.0, QwenHcCudaMode::Bf16)
+        let err = HcCudaBackend::load(&ctx, &stream, &bad_warps.0, QwenHcCudaMode::Bf16, false)
             .err()
             .unwrap();
         assert!(
@@ -727,7 +935,7 @@ mod tests {
             manifest.replacen("(cdiv(N, 8), 4, 1)", "(N, 1, 1)", 1),
         )
         .unwrap();
-        let err = HcCudaBackend::load(&ctx, &stream, &bad_down_grid.0, QwenHcCudaMode::Bf16)
+        let err = HcCudaBackend::load(&ctx, &stream, &bad_down_grid.0, QwenHcCudaMode::Bf16, false)
             .err()
             .unwrap();
         assert!(
@@ -744,7 +952,7 @@ mod tests {
             manifest.replacen("cdiv(2560, 8)", "cdiv(2560, 32)", 1),
         )
         .unwrap();
-        let err = HcCudaBackend::load(&ctx, &stream, &bad_grid.0, QwenHcCudaMode::Bf16)
+        let err = HcCudaBackend::load(&ctx, &stream, &bad_grid.0, QwenHcCudaMode::Bf16, false)
             .err()
             .unwrap();
         assert!(
@@ -752,10 +960,12 @@ mod tests {
             "{err}"
         );
 
-        // Valid v3 pack allocates exact partials + zero-initialized split_counters and launches all 5 kernels.
+        // Valid 7-entry pack allocates exact partials + zero-initialized split_counters and launches all 7 kernels.
         let before_allocs = mock::allocated_bytes();
         mock::clear_calls();
-        let backend = HcCudaBackend::load(&ctx, &stream, &valid.0, QwenHcCudaMode::W8a16).unwrap();
+        let backend =
+            HcCudaBackend::load(&ctx, &stream, &valid.0, QwenHcCudaMode::W8a16, true).unwrap();
+        assert!(backend.has_up_repacked());
         assert_eq!(
             mock::allocated_bytes() - before_allocs,
             HcCudaBackend::device_bytes()
@@ -768,6 +978,8 @@ mod tests {
         let bf16 = ctx.allocate::<u16>(16 * 10240).unwrap();
         let i32_buf = ctx.allocate::<i32>(16).unwrap();
         let i8_buf = ctx.allocate::<i8>(336 * 10240).unwrap();
+        let up_i8_src = ctx.allocate::<i8>(HC_CUDA_UP_REPACK_ELEMENTS).unwrap();
+        let up_i8_dst = ctx.allocate::<i8>(HC_CUDA_UP_REPACK_ELEMENTS).unwrap();
         let f32_buf = ctx.allocate::<f32>(10240).unwrap();
 
         mock::clear_launches();
@@ -798,11 +1010,19 @@ mod tests {
             .launch_up_gated_mix_bf16(&stream, &bf16, &bf16, &bf16, &bf16, 5)
             .unwrap();
         backend
-            .launch_up_gated_mix_w8a16(&stream, &bf16, &i8_buf, &f32_buf, &bf16, &bf16, 5)
+            .launch_up_gated_mix_w8a16(&stream, &bf16, &up_i8_src, &f32_buf, &bf16, &bf16, 5)
+            .unwrap();
+        backend
+            .launch_up_repack_w8a16(&stream, &up_i8_src, &up_i8_dst)
+            .unwrap();
+        backend
+            .launch_up_gated_mix_w8a16_repacked(
+                &stream, &bf16, &up_i8_dst, &f32_buf, &bf16, &bf16, 5,
+            )
             .unwrap();
 
         let launches = mock::launches();
-        assert_eq!(launches.len(), 5);
+        assert_eq!(launches.len(), 7);
         assert_eq!(launches[0].name, COMBINE_NORM_KERNEL);
         assert_eq!(launches[0].grid, [5, 4, 1]);
         assert_eq!(launches[0].block, [256, 1, 1]);
@@ -834,7 +1054,19 @@ mod tests {
         assert_eq!(launches[4].block, [128, 1, 1]);
         assert_eq!(launches[4].arguments[5], 5);
 
-        // Bounds errors for M > 16 or unaligned K.
+        assert_eq!(launches[5].name, UP_REPACK_W8A16_KERNEL);
+        assert_eq!(launches[5].grid, [320, 1, 1]);
+        assert_eq!(launches[5].block, [128, 1, 1]);
+        assert_eq!(launches[5].arguments[0], up_i8_src.address());
+        assert_eq!(launches[5].arguments[1], up_i8_dst.address());
+
+        assert_eq!(launches[6].name, UP_GATED_MIX_W8A16_REPACKED_KERNEL);
+        assert_eq!(launches[6].grid, [320, 1, 1]);
+        assert_eq!(launches[6].block, [128, 1, 1]);
+        assert_eq!(launches[6].arguments[1], up_i8_dst.address());
+        assert_eq!(launches[6].arguments[5], 5);
+
+        // Bounds errors for M > 16, unaligned K, aliasing repack, or wrong repack size.
         assert!(
             backend
                 .launch_down_bf16_fused(&stream, &bf16, &bf16, &bf16, &bf16, 17, 336, 10240)
@@ -854,7 +1086,36 @@ mod tests {
         );
         assert!(
             backend
-                .launch_up_gated_mix_w8a16(&stream, &bf16, &i8_buf, &f32_buf, &bf16, &bf16, 0)
+                .launch_up_gated_mix_w8a16(&stream, &bf16, &up_i8_src, &f32_buf, &bf16, &bf16, 0)
+                .is_err()
+        );
+        assert!(
+            backend
+                .launch_up_repack_w8a16(&stream, &up_i8_src, &up_i8_src)
+                .is_err()
+        );
+        assert!(
+            backend
+                .launch_up_repack_w8a16(&stream, &i8_buf, &up_i8_dst)
+                .is_err()
+        );
+        assert!(
+            backend
+                .launch_up_gated_mix_w8a16_repacked(
+                    &stream, &bf16, &up_i8_dst, &f32_buf, &bf16, &bf16, 17
+                )
+                .is_err()
+        );
+        assert!(
+            legacy_backend
+                .launch_up_repack_w8a16(&stream, &up_i8_src, &up_i8_dst)
+                .is_err()
+        );
+        assert!(
+            legacy_backend
+                .launch_up_gated_mix_w8a16_repacked(
+                    &stream, &bf16, &up_i8_dst, &f32_buf, &bf16, &bf16, 5
+                )
                 .is_err()
         );
     }

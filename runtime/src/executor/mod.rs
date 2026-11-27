@@ -1402,6 +1402,10 @@ pub struct ExecutorOptions {
     /// Maximum flattened token count `M` (`1..=16`, default `16`) that uses fused `hc_down_*_fused_cuda`
     /// + `hc_up_gated_mix_*_cuda`; larger `M` keep `hc_combine_norm_cuda` and fall back to cuBLASLt.
     pub qwen_hc_cuda_max_m: usize,
+    /// Wave Q26-up (`--qwen-hc-up-repacked`): opt-in load-time MMA repack of W8A16
+    /// `input_mix_weight_up` int8 weights (`0 B` extra steady-state VRAM; requires
+    /// `--qwen-hc-cuda w8a16` and a 7-entry `hc_cuda` pack).
+    pub qwen_hc_up_repacked: bool,
     /// Wave Q1b (`--qwen-prefill-last-logits`): during generation prefill, run `lm_head` +
     /// argmax/topk only on each request's last token (and skip completely on non-final chunks).
     pub qwen_prefill_last_logits: bool,
@@ -1510,6 +1514,7 @@ impl Default for ExecutorOptions {
             qwen_hc_cuda: QwenHcCudaMode::default(),
             qwen_hc_cuda_kernels: None,
             qwen_hc_cuda_max_m: HC_CUDA_DEFAULT_MAX_M,
+            qwen_hc_up_repacked: false,
             qwen_prefill_last_logits: false,
             qwen_slim_scratch: false,
             qwen_skinny_bf16: SkinnyBf16Mode::default(),
@@ -3110,6 +3115,7 @@ pub struct Layer0Executor<'ctx> {
     skinny_gemm: Option<skinny_gemm::SkinnyGemmBackend<'ctx>>,
     hc_cuda: Option<hc_cuda::HcCudaBackend<'ctx>>,
     qwen_hc_cuda_max_m: usize,
+    qwen_hc_up_repacked: bool,
     qwen_moe_block_size: QwenMoeBlockSize,
     qwen_moe_fused_swiglu: bool,
     qwen_fast_moe_align: bool,
@@ -3644,6 +3650,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--qwen-hc-cuda-kernels requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
             ));
         }
+        if options.qwen_hc_up_repacked && !options.qwen_hc_cuda.uses_w8a16() {
+            return Err(ExecutorError::Manifest(
+                "--qwen-hc-up-repacked requires --qwen-hc-cuda w8a16".to_owned(),
+            ));
+        }
         if options.qwen_hc_cuda.is_enabled() {
             if options.hc_kernels != HcKernels::FusedExact {
                 return Err(ExecutorError::Manifest(
@@ -3958,7 +3969,17 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 0
             };
-        let peak_weights_bytes = raw_weights_bytes + int8_projections_repack;
+        let hc_up_repack_transient = if options.qwen_hc_up_repacked
+            && hc_w8a16_plan
+                .iter()
+                .any(|(name, _, _)| name.ends_with("input_mix_weight_up.weight"))
+        {
+            hc_cuda::HC_CUDA_UP_REPACK_ELEMENTS
+        } else {
+            0
+        };
+        let peak_weights_bytes =
+            raw_weights_bytes + int8_projections_repack + hc_up_repack_transient;
         let resident_weights_bytes = if options.int8_projections_replace {
             (raw_weights_bytes + int8_projection_resident_bytes(&int8_plan))
                 .saturating_sub(int8_replaced_bf16_immediate)
@@ -4787,6 +4808,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &stream,
                 &directory,
                 options.qwen_hc_cuda,
+                options.qwen_hc_up_repacked,
             )?)
         } else {
             None
@@ -4795,7 +4817,16 @@ impl<'ctx> Layer0Executor<'ctx> {
             let gpu_quantizer = marlin_dense
                 .as_ref()
                 .filter(|backend| backend.has_quantize_bf16_rows());
-            let mut used_gpu = false;
+            let mut up_repack_scratch = if options.qwen_hc_up_repacked
+                && hc_w8a16_plan
+                    .iter()
+                    .any(|(name, _, _)| name.ends_with("input_mix_weight_up.weight"))
+            {
+                Some(ctx.allocate::<i8>(hc_cuda::HC_CUDA_UP_REPACK_ELEMENTS)?)
+            } else {
+                None
+            };
+            let mut needs_sync = false;
             for (name, n, k) in &hc_w8a16_plan {
                 let (q_name, scale_name) = hc_w8a16_copy_names(name);
                 let weight_buf = match tensors.get(name) {
@@ -4807,9 +4838,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 {
                     let (quantized, scales) =
                         backend.quantize_bf16_rows_to_i8(&stream, &weight_buf, *n, *k)?;
-                    tensors.insert(q_name, TensorBuffer::I8(quantized));
+                    tensors.insert(q_name.clone(), TensorBuffer::I8(quantized));
                     tensors.insert(scale_name, TensorBuffer::F32(scales));
-                    used_gpu = true;
+                    needs_sync = true;
                 } else {
                     quantize_bf16_tensor(
                         ctx,
@@ -4822,10 +4853,30 @@ impl<'ctx> Layer0Executor<'ctx> {
                         *k,
                     )?;
                 }
+                if options.qwen_hc_up_repacked && name.ends_with("input_mix_weight_up.weight") {
+                    let hc = hc_cuda
+                        .as_ref()
+                        .expect("hc_cuda backend is loaded when qwen_hc_cuda is W8a16");
+                    let Some(TensorBuffer::I8(raw_q)) = tensors.remove(&q_name) else {
+                        return Err(ExecutorError::MissingTensor(q_name));
+                    };
+                    let scratch = up_repack_scratch
+                        .take()
+                        .expect("repack scratch allocated when hc_up tensors exist");
+                    hc.launch_up_repack_w8a16(&stream, &raw_q, &scratch)?;
+                    // Swap the repacked scratch into `tensors` and recycle `raw_q` as the
+                    // next tensor's scratch (FIFO stream ordering guarantees `raw_q` finishes
+                    // reading before the next repack writes to it). Dropping `up_repack_scratch`
+                    // after `stream.synchronize()` leaves 0 B extra steady-state VRAM.
+                    tensors.insert(q_name, TensorBuffer::I8(scratch));
+                    up_repack_scratch = Some(raw_q);
+                    needs_sync = true;
+                }
             }
-            if used_gpu {
+            if needs_sync {
                 stream.synchronize()?;
             }
+            drop(up_repack_scratch);
         }
         if options.shared_int8 {
             for variant in [W8A16_GEMV_VARIANT, W8A16_GEMV_SILU_VARIANT] {
@@ -5222,6 +5273,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 skinny_gemm,
                 hc_cuda,
                 qwen_hc_cuda_max_m: options.qwen_hc_cuda_max_m,
+                qwen_hc_up_repacked: options.qwen_hc_up_repacked,
                 qwen_moe_block_size: options.qwen_moe_block_size,
                 qwen_moe_fused_swiglu: options.qwen_moe_fused_swiglu,
                 qwen_fast_moe_align: options.qwen_fast_moe_align,
@@ -9531,20 +9583,37 @@ impl<'ctx> Layer0Executor<'ctx> {
                                 )
                             },
                         )?;
-                        self.timed(
-                            || hc_cuda::UP_GATED_MIX_W8A16_KERNEL.to_owned(),
-                            || {
-                                hc.launch_up_gated_mix_w8a16(
-                                    &self.stream,
-                                    &self.scratch.lowrank,
-                                    up_q,
-                                    up_scales,
-                                    &self.scratch.normed,
-                                    output,
-                                    tokens,
-                                )
-                            },
-                        )?;
+                        if self.qwen_hc_up_repacked {
+                            self.timed(
+                                || hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL.to_owned(),
+                                || {
+                                    hc.launch_up_gated_mix_w8a16_repacked(
+                                        &self.stream,
+                                        &self.scratch.lowrank,
+                                        up_q,
+                                        up_scales,
+                                        &self.scratch.normed,
+                                        output,
+                                        tokens,
+                                    )
+                                },
+                            )?;
+                        } else {
+                            self.timed(
+                                || hc_cuda::UP_GATED_MIX_W8A16_KERNEL.to_owned(),
+                                || {
+                                    hc.launch_up_gated_mix_w8a16(
+                                        &self.stream,
+                                        &self.scratch.lowrank,
+                                        up_q,
+                                        up_scales,
+                                        &self.scratch.normed,
+                                        output,
+                                        tokens,
+                                    )
+                                },
+                            )?;
+                        }
                     }
                     QwenHcCudaMode::Off => unreachable!("hc_cuda is only loaded when enabled"),
                 }

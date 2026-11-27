@@ -45,9 +45,11 @@ from tools.hc_cuda import (
     HC_UP_N_TILE,
     KERNEL_CONFIGS,
     SOURCE_FILE,
+    verify_ptxas_stats,
 )
 
 TEST_MS = (0, 1, 3, 5, 8, 15, 16)
+REPACKED_PARITY_MS = (1, 5, 8, 9, 16)
 TEST_DOWN_NS = (320, 324, 336)
 TEST_DOWN_KS = (64, 192, 320, 10240)
 REPLAY_ITERS = 12
@@ -223,6 +225,23 @@ def reference_hc_up_gated_mix_w8a16_np(
     return f32_to_bf16_rn_np(acc * np.float32(0.25))
 
 
+def reference_hc_up_repack_w8a16_np(w_up_q: np.ndarray) -> np.ndarray:
+    """Exact NumPy reference for `hc_up_repack_w8a16_cuda` (Wave Q26-up bijection)."""
+    arr = np.asarray(w_up_q, dtype=np.int8)
+    assert arr.shape == (HC_STREAMS * HC_H, HC_R), f"unexpected w_up_q shape {arr.shape}"
+    # Each row of 320 int8 is 5 blocks of 64 bytes; within each 64-byte block,
+    # lane t in 0..3 loads 16 bytes at [16*t..16*t+16], packs 4 words
+    # ({0,1,8,9}, {2,3,10,11}, {4,5,12,13}, {6,7,14,15}), and transposes words
+    # across t in 0..3 so out[16*t + 4*s .. +4] = raw[16*s + {2*t,2*t+1,8+2*t,9+2*t}].
+    blocks = arr.reshape(HC_STREAMS * HC_H, 5, 4, 16)
+    out = np.empty_like(blocks)
+    for t in range(4):
+        idx = [2 * t, 2 * t + 1, 8 + 2 * t, 9 + 2 * t]
+        # blocks[:, :, s, idx] has shape (rows, 5, 4, 4) -> flatten last two dims (s, 4) to 16.
+        out[:, :, t, :] = blocks[:, :, :, idx].reshape(HC_STREAMS * HC_H, 5, 16)
+    return out.reshape(HC_STREAMS * HC_H, HC_R)
+
+
 def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any]:
     return {
         "mode": "dry-run",
@@ -231,6 +250,7 @@ def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any
         "kernels_dir": str(kernels_dir) if kernels_dir is not None else None,
         "kernels": [name for name, *_ in KERNEL_CONFIGS],
         "m_values": list(TEST_MS),
+        "repacked_parity_m_values": list(REPACKED_PARITY_MS),
         "combine_modes": [0, 1],
         "has_pending_modes": [0, 1, "mixed"],
         "down_n_values": list(TEST_DOWN_NS),
@@ -238,12 +258,13 @@ def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any
         "down_n_tile": HC_DOWN_N_TILE,
         "split_k": HC_SPLIT_K,
         "replay_iters": REPLAY_ITERS,
-        "weight_formats": ["bf16", "w8a16"],
+        "weight_formats": ["bf16", "w8a16", "w8a16_repacked"],
         "guard_cases": [
             "hc_combine_norm_cuda: tokens=0, tokens=-1, combine=0_null_ptrs",
             "hc_down_*_fused_cuda: m=0, m=-1, m=17, n=0, n=-4, k=0, k=32, n=320_null_injection, n=324_null_injection",
             "hc_down_*_fused_cuda: back_to_back_replay_self_cleaning_counters",
             "hc_up_gated_mix_*_cuda: m=0, m=-1, m=17",
+            "hc_up_gated_mix_w8a16_repacked_cuda: m=0, m=-1, m=17",
         ],
         "bench": bench,
         "bench_m_values": list(BENCH_MS) if bench else [],
@@ -407,6 +428,9 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
     stream = torch.cuda.current_stream(device).cuda_stream
 
     driver = Driver()
+    manifest_data = json.loads((kernels_dir / "manifest.json").read_text(encoding="utf-8"))
+    if "ptxas" in manifest_data:
+        verify_ptxas_stats(manifest_data["ptxas"])
     functions = driver.load_pack(kernels_dir)
     expected_names = [name for name, *_ in KERNEL_CONFIGS]
     missing = [name for name in expected_names if name not in functions]
@@ -424,6 +448,8 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
     max_down_w8a16_inj_abs = 0.0
     max_up_bf16_abs = 0.0
     max_up_w8a16_abs = 0.0
+    max_up_w8a16_repacked_vs_raw_abs = 0.0
+    max_up_w8a16_repacked_vs_raw_ulp = 0
     max_e2e_bf16_abs = 0.0
     max_e2e_w8a16_abs = 0.0
     replay_max_ulp = 0
@@ -717,7 +743,7 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                 )
     assert torch.all(split_counters == 0), "split_counters non-zero after back-to-back replay"
 
-    # 3. hc_up_gated_mix_bf16_cuda & hc_up_gated_mix_w8a16_cuda.
+    # 3. hc_up_gated_mix_bf16_cuda, hc_up_gated_mix_w8a16_cuda, and Wave Q26-up repacked path.
     sentinel_up = torch.full((1, HC_H), -5.0, dtype=torch.bfloat16, device=device)
     up_guard = sentinel_up.clone()
     for bad_m in (0, -1, 17):
@@ -737,6 +763,14 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
             [0, 0, 0, 0, up_guard, bad_m],
             stream,
         )
+        driver.launch(
+            functions["hc_up_gated_mix_w8a16_repacked_cuda"],
+            (up_grid_x, 1, 1),
+            (128, 1, 1),
+            0,
+            [0, 0, 0, 0, up_guard, bad_m],
+            stream,
+        )
     torch.cuda.synchronize(device)
     assert torch.equal(up_guard, sentinel_up), "hc_up_gated_mix_*_cuda wrote on invalid m"
 
@@ -746,12 +780,29 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
     )
     w_up_q, w_up_scales = _quantize_w8a16_torch(w_up_bf16)
     w_up_deq = w_up_q.float() * w_up_scales[:, None]
+    w_up_q_repacked = torch.empty_like(w_up_q)
+    driver.launch(
+        functions["hc_up_repack_w8a16_cuda"],
+        (up_grid_x, 1, 1),
+        (128, 1, 1),
+        0,
+        [w_up_q, w_up_q_repacked],
+        stream,
+    )
+    torch.cuda.synchronize(device)
+    assert w_up_q_repacked.numel() * w_up_q_repacked.element_size() == HC_STREAMS * HC_H * HC_R
+    ref_repacked = reference_hc_up_repack_w8a16_np(w_up_q.cpu().numpy())
+    assert np.array_equal(w_up_q_repacked.cpu().numpy(), ref_repacked), (
+        "hc_up_repack_w8a16_cuda output mismatched reference bijection"
+    )
 
-    for m in [m for m in TEST_MS if m > 0]:
+    up_ms = sorted({m for m in TEST_MS if m > 0} | set(REPACKED_PARITY_MS))
+    for m in up_ms:
         lowrank = torch.randn((m, HC_R), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
         normed = torch.randn((m, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device, generator=gen)
         out_bf16 = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
         out_w8 = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
+        out_w8_repacked = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
 
         driver.launch(
             functions["hc_up_gated_mix_bf16_cuda"],
@@ -767,6 +818,14 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
             (128, 1, 1),
             0,
             [lowrank, w_up_q, w_up_scales, normed, out_w8, m],
+            stream,
+        )
+        driver.launch(
+            functions["hc_up_gated_mix_w8a16_repacked_cuda"],
+            (up_grid_x, 1, 1),
+            (128, 1, 1),
+            0,
+            [lowrank, w_up_q_repacked, w_up_scales, normed, out_w8_repacked, m],
             stream,
         )
         torch.cuda.synchronize(device)
@@ -791,6 +850,15 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         max_up_w8a16_abs = max(max_up_w8a16_abs, diff_up_w8)
         assert torch.allclose(out_w8.float(), ref_up_w8.float(), atol=2e-2, rtol=2e-2), (
             f"hc_up_gated_mix_w8a16 M={m} max_abs={diff_up_w8}"
+        )
+
+        repacked_abs = float((out_w8_repacked.float() - out_w8.float()).abs().max().item())
+        repacked_ulp = _bf16_ulp_diff_torch(out_w8_repacked, out_w8)
+        max_up_w8a16_repacked_vs_raw_abs = max(max_up_w8a16_repacked_vs_raw_abs, repacked_abs)
+        max_up_w8a16_repacked_vs_raw_ulp = max(max_up_w8a16_repacked_vs_raw_ulp, repacked_ulp)
+        assert repacked_abs == 0.0 and torch.equal(out_w8_repacked, out_w8), (
+            f"hc_up_gated_mix_w8a16_repacked_cuda M={m} not bit-exact: "
+            f"max_abs_err={repacked_abs} ulp={repacked_ulp}"
         )
 
     # 4. End-to-end 3-kernel pipeline parity (BF16 and W8A16).
@@ -910,6 +978,9 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         "max_down_w8a16_inj_abs": max_down_w8a16_inj_abs,
         "max_up_bf16_abs": max_up_bf16_abs,
         "max_up_w8a16_abs": max_up_w8a16_abs,
+        "repacked_parity_m_values": list(REPACKED_PARITY_MS),
+        "max_up_w8a16_repacked_vs_raw_abs": max_up_w8a16_repacked_vs_raw_abs,
+        "max_up_w8a16_repacked_vs_raw_ulp": max_up_w8a16_repacked_vs_raw_ulp,
         "max_e2e_bf16_abs": max_e2e_bf16_abs,
         "max_e2e_w8a16_abs": max_e2e_w8a16_abs,
     }
@@ -967,20 +1038,31 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                 [lr_out, w_up_q, w_up_scales, norm_out, final_out, m],
                 stream,
             )
+            launch_up_w8_repacked = driver.prepare_launch(
+                functions["hc_up_gated_mix_w8a16_repacked_cuda"],
+                (up_grid_x, 1, 1),
+                (128, 1, 1),
+                0,
+                [lr_out, w_up_q_repacked, w_up_scales, norm_out, final_out, m],
+                stream,
+            )
 
             t_cn = _bench_cuda_fn(launch_cn)
             t_down_bf16 = _bench_cuda_fn(launch_down_bf16)
             t_down_w8 = _bench_cuda_fn(launch_down_w8)
             t_up_bf16 = _bench_cuda_fn(launch_up_bf16)
             t_up_w8 = _bench_cuda_fn(launch_up_w8)
+            t_up_w8_repacked = _bench_cuda_fn(launch_up_w8_repacked)
             bench_results[f"M={m}"] = {
                 "hc_combine_norm_us": round(t_cn, 3),
                 "hc_down_bf16_fused_us": round(t_down_bf16, 3),
                 "hc_down_w8a16_fused_us": round(t_down_w8, 3),
                 "hc_up_gated_mix_bf16_us": round(t_up_bf16, 3),
                 "hc_up_gated_mix_w8a16_us": round(t_up_w8, 3),
+                "hc_up_gated_mix_w8a16_repacked_us": round(t_up_w8_repacked, 3),
                 "total_bf16_us": round(t_cn + t_down_bf16 + t_up_bf16, 3),
                 "total_w8a16_us": round(t_cn + t_down_w8 + t_up_w8, 3),
+                "total_w8a16_repacked_us": round(t_cn + t_down_w8 + t_up_w8_repacked, 3),
             }
         assert torch.all(split_counters == 0), "split_counters non-zero after batched bench"
         result["bench"] = bench_results
