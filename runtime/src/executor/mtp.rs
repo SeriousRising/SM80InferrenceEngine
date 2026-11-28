@@ -1609,7 +1609,16 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         {
             return Ok(vec![drafts]);
         }
-        let steps = self.absorb_with_mode(inputs, kind)?;
+        let single_row_head =
+            inputs.len() == 1 && inputs[0].next_token_ids.len() > 1 && !kind.is_prefill();
+        if single_row_head {
+            self.executor.set_head_last_row_only(true);
+        }
+        let steps = self.absorb_with_mode(inputs, kind);
+        if single_row_head {
+            self.executor.set_head_last_row_only(false);
+        }
+        let steps = steps?;
         let absorbed = inputs
             .iter()
             .map(|input| input.request)
@@ -1866,7 +1875,15 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             self.round_phases += phases;
             return Ok(vec![drafts]);
         }
-        let steps = self.absorb_batched(&batch)?;
+        let single_row_head = batch.len() == 1 && batch[0].next_token_ids.len() > 1;
+        if single_row_head {
+            self.executor.set_head_last_row_only(true);
+        }
+        let steps = self.absorb_batched(&batch);
+        if single_row_head {
+            self.executor.set_head_last_row_only(false);
+        }
+        let steps = steps?;
         self.round_phases.add_step(&steps[0]);
         let absorbed = inputs
             .iter()

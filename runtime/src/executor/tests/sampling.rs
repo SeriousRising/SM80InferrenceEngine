@@ -4193,3 +4193,629 @@ fn mtp_single_graph_launch_error_cleans_up_staging_for_subsequent_requests() {
     drafter.release(slot_b).unwrap();
     drafter.release(slot_a).unwrap();
 }
+
+fn topk_cuda_kernels_v5() -> Directory {
+    let dir = Directory::new();
+    super::topk_cuda::write_mock_pack_v5(&dir.0);
+    dir
+}
+
+#[test]
+fn wave_d2_topk_cuda_v5_fast20_dispatch_and_penalties() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let package0 = hybrid_package_through(23, true);
+    let package1 = rank1_package();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let ple_dir = embedding_directory();
+    let topk_v5 = topk_cuda_kernels_v5();
+
+    let executor0 = load_range(
+        &ctx0,
+        &package0,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            qsa_kernels: Some(qsa.0.clone()),
+            cuda_graph: true,
+            fast_draft_sampling: true,
+            ..ple_options(&package0, &ple_dir)
+        },
+    )
+    .unwrap();
+    let executor1 = load_range(
+        &ctx1,
+        &package1,
+        &directory,
+        &ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            head_multi: true,
+            cuda_graph: true,
+            fast_draft_sampling: true,
+            topk_cuda_kernels: Some(topk_v5.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(executor1.topk_cuda.as_ref().unwrap().has_topk20());
+    let mut generator = generate::BatchedGenerator::new(executor0, executor1).unwrap();
+    let a = generator.admit().unwrap();
+    let b = generator.admit().unwrap();
+    for request in [a, b] {
+        generator.prefill_chunk_mtp(request, &[1, 2, 3]).unwrap();
+    }
+    let drafts = [1, 2, 3, 4];
+    let other = [5, 6, 7, 0];
+    let argmax = [1, 2, 3, 4, 6, 5, 6, 7, 0, 6];
+    let only = |id: i32| vec![(id, 0.0_f32)];
+    let (r0, r1, r2) = (only(1), only(2), only(5));
+
+    // 1. Target mixed batch: slot a has top_k=20 (no penalties), slot b is greedy -> topk20!
+    generator
+        .set_sampling(
+            a,
+            Sampling {
+                temperature: 0.7,
+                top_k: 20,
+                top_p: 0.9,
+                seed: 11,
+                ..Sampling::GREEDY
+            },
+            3,
+        )
+        .unwrap();
+    queue_verify_argmax(&generator, &argmax);
+    queue_topk(
+        &generator,
+        &[&r0, &r1, &r2, &[], &[], &[], &[], &[], &[], &[]],
+    );
+    mock::clear_launches();
+    generator
+        .verify_step(&[(a, 6, &drafts), (b, 6, &other)])
+        .unwrap();
+    let launches = mock::launches();
+    assert!(
+        launches.iter().any(|l| l.name == topk_cuda::SPLIT20_KERNEL),
+        "target top_k=20 without penalties must dispatch lm_topk20_split_cuda"
+    );
+    assert!(
+        launches.iter().any(|l| l.name == topk_cuda::MERGE20_KERNEL),
+        "target top_k=20 without penalties must dispatch lm_topk20_merge_cuda"
+    );
+    assert!(launches.iter().all(|l| l.name != topk_cuda::SPLIT_KERNEL));
+    assert!(launches.iter().all(|l| l.name != topk_cuda::MERGE_KERNEL));
+
+    // 2. Target with top_k=20 + active repetition penalty -> full top-64 (separate GraphKey)!
+    generator
+        .set_sampling(
+            a,
+            Sampling {
+                temperature: 0.7,
+                top_k: 20,
+                top_p: 0.9,
+                repetition_penalty: 1.1,
+                seed: 11,
+                ..Sampling::GREEDY
+            },
+            3,
+        )
+        .unwrap();
+    queue_verify_argmax(&generator, &argmax);
+    queue_topk(
+        &generator,
+        &[&r0, &r1, &r2, &[], &[], &[], &[], &[], &[], &[]],
+    );
+    mock::clear_launches();
+    generator
+        .verify_step(&[(a, 6, &drafts), (b, 6, &other)])
+        .unwrap();
+    let launches = mock::launches();
+    assert!(
+        launches.iter().any(|l| l.name == topk_cuda::SPLIT_KERNEL),
+        "target with repetition penalty must fall back to full top-64"
+    );
+    assert!(launches.iter().any(|l| l.name == topk_cuda::MERGE_KERNEL));
+    assert!(launches.iter().all(|l| l.name != topk_cuda::SPLIT20_KERNEL));
+
+    // 3. Target mixed batch: slot a has top_k=20 (no penalties), slot b has top_k=40 -> full top-64!
+    //    Use 3 drafts (4 rows/req) so this shape runs eagerly and exposes the exact kernel launches.
+    generator
+        .set_sampling(
+            a,
+            Sampling {
+                temperature: 0.7,
+                top_k: 20,
+                top_p: 0.9,
+                seed: 11,
+                ..Sampling::GREEDY
+            },
+            3,
+        )
+        .unwrap();
+    generator
+        .set_sampling(
+            b,
+            Sampling {
+                temperature: 0.7,
+                top_k: 40,
+                top_p: 0.9,
+                seed: 22,
+                ..Sampling::GREEDY
+            },
+            3,
+        )
+        .unwrap();
+    let short_drafts = [1, 2, 3];
+    let short_other = [5, 6, 7];
+    let short_argmax = [1, 2, 3, 6, 5, 6, 7, 6];
+    queue_verify_argmax(&generator, &short_argmax);
+    queue_topk(&generator, &[&r0, &r1, &r2, &[], &r0, &r1, &r2, &[]]);
+    mock::clear_launches();
+    generator
+        .verify_step(&[(a, 6, &short_drafts), (b, 6, &short_other)])
+        .unwrap();
+    let launches = mock::launches();
+    assert!(
+        launches.iter().any(|l| l.name == topk_cuda::SPLIT_KERNEL),
+        "mixed batch with top_k=40 must fall back to full top-64"
+    );
+    assert!(launches.iter().any(|l| l.name == topk_cuda::MERGE_KERNEL));
+    assert!(launches.iter().all(|l| l.name != topk_cuda::SPLIT20_KERNEL));
+
+    // 4. Drafter ignores penalties: top_k=20 with repetition_penalty=1.2 still uses topk20,
+    //    while top_k=32 falls back to full top-64.
+    let (glue_dir, records) = mtp_glue_directory_with(true);
+    let mtp_pkg = mtp_package(&records);
+    let drafter_opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        cuda_graph: true,
+        fast_draft_sampling: true,
+        topk_cuda_kernels: Some(topk_v5.0.clone()),
+        ..ple_options(&mtp_pkg, &glue_dir)
+    };
+    let host = drafter_opts.host_tensors.clone().expect("glue hosts");
+    let shared = donor_lm_head(&ctx1, &directory);
+    let mut drafter_exec = load_range(&ctx1, &mtp_pkg, &directory, &drafter_opts).unwrap();
+    drafter_exec.install_shared_lm_head(shared).unwrap();
+    let mut drafter = super::mtp::BatchedMtpDrafter::new(drafter_exec, host).unwrap();
+    let s0 = drafter.admit().unwrap();
+    drafter
+        .set_sampling(
+            s0,
+            Sampling {
+                temperature: 0.7,
+                top_k: 20,
+                top_p: 0.9,
+                repetition_penalty: 1.2,
+                presence_penalty: 0.5,
+                seed: 5,
+                ..Sampling::GREEDY
+            },
+        )
+        .unwrap();
+    let queue_drafter_topk = |d: &super::mtp::BatchedMtpDrafter<'_>, rows: &[&[(i32, f32)]]| {
+        let topk = d.executor().topk.as_ref().expect("drafter topk");
+        let mut vals_bytes = Vec::new();
+        let mut ids_bytes = Vec::new();
+        for row in rows {
+            for idx in 0..TOP_K_MAX {
+                let (id, logit) = row.get(idx).copied().unwrap_or((0, f32::NEG_INFINITY));
+                vals_bytes.extend(logit.to_le_bytes());
+                ids_bytes.extend(id.to_le_bytes());
+            }
+        }
+        mock::queue_download_contents(topk.logits.address(), vals_bytes);
+        mock::queue_download_contents(topk.ids.address(), ids_bytes);
+    };
+    let drafter_cand: &[(i32, f32)] = &[(10, 2.0), (11, 1.0)];
+    let multi2 = vec![0u16; 2 * HC_WIDTH];
+    queue_drafter_topk(&drafter, &[drafter_cand, drafter_cand]);
+    mock::clear_launches();
+    drafter.absorb(s0, &[1, 2], &multi2).unwrap();
+    let launches = mock::launches();
+    assert!(
+        launches.iter().any(|l| l.name == topk_cuda::SPLIT20_KERNEL),
+        "drafter ignores penalties and must use lm_topk20_split_cuda for top_k=20"
+    );
+    assert!(launches.iter().any(|l| l.name == topk_cuda::MERGE20_KERNEL));
+    assert!(launches.iter().all(|l| l.name != topk_cuda::SPLIT_KERNEL));
+
+    drafter
+        .set_sampling(
+            s0,
+            Sampling {
+                temperature: 0.7,
+                top_k: 32,
+                top_p: 0.9,
+                seed: 5,
+                ..Sampling::GREEDY
+            },
+        )
+        .unwrap();
+    queue_drafter_topk(&drafter, &[drafter_cand, drafter_cand]);
+    mock::clear_launches();
+    drafter.absorb(s0, &[3, 4], &multi2).unwrap();
+    let launches = mock::launches();
+    assert!(
+        launches.iter().any(|l| l.name == topk_cuda::SPLIT_KERNEL),
+        "drafter with top_k=32 must use full top-64"
+    );
+    assert!(launches.iter().all(|l| l.name != topk_cuda::SPLIT20_KERNEL));
+}
+
+#[test]
+fn wave_d2_mtp_single_graph_v5_1row_absorb_slice_and_v3_link() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let (glue_dir, records) = mtp_glue_directory_vocab(128);
+    let package = mtp_package(&records);
+    let k8_layer0 = kernels_with_k8();
+    let qsa = qsa_kernels();
+    let topk_v4 = topk_cuda_kernels_v4();
+    let topk_v5 = topk_cuda_kernels_v5();
+    let vocab = Arc::new(DraftVocab::new((0..128).collect()).unwrap());
+
+    let v4_opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        draft_head: DraftHead::W8a16,
+        draft_vocab: Some(vocab.clone()),
+        cuda_graph: true,
+        fast_draft_sampling: true,
+        topk_cuda_kernels: Some(topk_v4.0.clone()),
+        mtp_single_graph: true,
+        max_decode_tokens: Some(8),
+        max_context: Some(1024),
+        slots: Some(2),
+        ..ple_options(&package, &glue_dir)
+    };
+    let v5_opts = ExecutorOptions {
+        topk_cuda_kernels: Some(topk_v5.0.clone()),
+        ..v4_opts.clone()
+    };
+    let host = v5_opts.host_tensors.clone().expect("glue hosts");
+
+    // 0 B VRAM delta vs v4.
+    let v4_exec = load_range(&ctx, &package, &k8_layer0, &v4_opts).unwrap();
+    let build_drafter = || {
+        let mut exec = load_range(&ctx, &package, &k8_layer0, &v5_opts).unwrap();
+        assert!(exec.mtp_single_graph_active());
+        assert!(exec.topk_cuda.as_ref().unwrap().has_topk20());
+        assert!(exec.topk_cuda.as_ref().unwrap().has_chain_link_v3());
+        assert_eq!(exec.footprint().weights, v4_exec.footprint().weights);
+        assert_eq!(
+            exec.footprint().step_scratch,
+            v4_exec.footprint().step_scratch
+        );
+        assert_eq!(
+            exec.footprint().allocated(),
+            v4_exec.footprint().allocated()
+        );
+        exec.install_quantized_lm_head(pruned_quantized_lm_head(&ctx, 128))
+            .unwrap();
+        super::mtp::BatchedMtpDrafter::new(exec, host.clone()).unwrap()
+    };
+
+    let seed_to_559 = |drafter: &mut super::mtp::BatchedMtpDrafter<'_>, slot: Request| {
+        let chunk_ids = vec![1i64; 80];
+        let chunk_multi = vec![0u16; 80 * HC_WIDTH];
+        for _ in 0..7 {
+            drafter.absorb(slot, &chunk_ids, &chunk_multi).unwrap();
+        }
+        assert_eq!(drafter.base_position(slot), 559);
+    };
+
+    let queue_chain_tokens = |d: &super::mtp::BatchedMtpDrafter<'_>, toks: &[i32]| {
+        let sg = d.executor().mtp_single_graph.as_ref().unwrap();
+        let bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+        mock::queue_download_contents(sg.chain_tokens_out.address(), bytes);
+    };
+
+    let queue_chain_sampled =
+        |d: &super::mtp::BatchedMtpDrafter<'_>, toks: &[i32], rows: &[&[(i32, f32)]]| {
+            let sg = d.executor().mtp_single_graph.as_ref().unwrap();
+            let tok_bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+            let mut vals_bytes = Vec::new();
+            let mut ids_bytes = Vec::new();
+            for row in rows {
+                for idx in 0..TOP_K_MAX {
+                    let (id, logit) = row.get(idx).copied().unwrap_or((0, f32::NEG_INFINITY));
+                    vals_bytes.extend(logit.to_le_bytes());
+                    ids_bytes.extend(id.to_le_bytes());
+                }
+            }
+            mock::queue_download_contents(sg.chain_tokens_out.address(), tok_bytes);
+            mock::queue_download_contents(sg.chain_topk_vals_out.address(), vals_bytes);
+            mock::queue_download_contents(sg.chain_topk_ids_out.address(), ids_bytes);
+        };
+
+    let draft_count = 7usize;
+    let prev_drafts = [10, 11, 12, 13, 14, 15, 16];
+
+    // 1. Greedy: v3 link + 1-row absorb head slice + single Q29 chain bucket across absorb_rows 1..=7.
+    {
+        let mut drafter = build_drafter();
+        let slot = drafter.admit().unwrap();
+        seed_to_559(&mut drafter, slot);
+        let verify_multi = DeviceMultiRows {
+            buffer: drafter.executor().scratch.streams_a.raw_address(),
+            context: drafter.executor().context_raw_handle(),
+            first_row: 0,
+            rows: 8,
+        };
+        let head_argmax_addr = drafter.executor().scratch.head_argmax.raw_address();
+        let streams_a_addr = drafter.executor().scratch.streams_a.raw_address();
+
+        for absorb_rows in 1..=7usize {
+            let emitted: Vec<i32> = (0..absorb_rows as i32).map(|i| 10 + i).collect();
+            let accepted = super::mtp::Accepted {
+                count: absorb_rows - 1,
+                bonus: *emitted.last().unwrap(),
+                emitted,
+            };
+            queue_chain_tokens(&drafter, &[30, 31, 32, 33, 34, 35, 36]);
+            mock::clear_launches();
+            drafter
+                .draft_next_round(
+                    &[super::mtp::DraftNextInput {
+                        request: slot,
+                        accepted: &accepted,
+                        drafts: &prev_drafts,
+                        verify_multi,
+                    }],
+                    draft_count,
+                )
+                .unwrap();
+            assert_eq!(
+                drafter.executor().mtp_chain_graphs.len(),
+                1,
+                "v5 greedy absorb_rows={absorb_rows}: Q29 single chain graph must hold"
+            );
+            let launches = mock::launches();
+            if absorb_rows == 1 {
+                let v3_launches: Vec<_> = launches
+                    .iter()
+                    .filter(|l| l.name == topk_cuda::CHAIN_LINK_V3_KERNEL)
+                    .collect();
+                assert_eq!(v3_launches.len(), draft_count * 2);
+                assert!(
+                    launches
+                        .iter()
+                        .all(|l| l.name != topk_cuda::CHAIN_LINK_V2_KERNEL
+                            && l.name != topk_cuda::CHAIN_LINK_KERNEL),
+                    "v5 pack must dispatch v3 chain link"
+                );
+            } else if absorb_rows == 5 {
+                // First time seeing absorb_rows=5 -> absorb executes eagerly + captures.
+                // Check 1-row final head slice: draft_head w8a16_gemm has M=1, lm_argmax has grid.x=1
+                // and writes head_argmax + 4 * 4, and final hc_combine writes streams_a + 4 * HC_WIDTH * 2.
+                let last_row = 4u64;
+                let lm_argmax_launches: Vec<_> = launches
+                    .iter()
+                    .filter(|l| l.name == "lm_argmax_kernel")
+                    .collect();
+                assert!(!lm_argmax_launches.is_empty());
+                for l in &lm_argmax_launches {
+                    assert_eq!(l.grid[0], 1, "absorb lm_argmax must run on 1 row");
+                    assert_eq!(
+                        l.arguments[1],
+                        head_argmax_addr + last_row * size_of::<i32>() as u64,
+                        "absorb lm_argmax must write row absorb_last_row"
+                    );
+                }
+                let head_gemm = launches
+                    .iter()
+                    .find(|l| {
+                        (l.name == "w8a16_gemv_kernel" || l.name == "w8a16_gemm_kernel")
+                            && l.arguments[5] == 128
+                    })
+                    .expect("draft_head w8a16 gemv/gemm launch");
+                assert_eq!(
+                    head_gemm.arguments[4], 1,
+                    "absorb draft_head GEMM must run with M=1"
+                );
+                let final_hc_combine = launches
+                    .iter()
+                    .rev()
+                    .find(|l| l.name == "hc_combine_kernel")
+                    .expect("final head hc_combine launch");
+                assert_eq!(final_hc_combine.grid[0], 1);
+                assert_eq!(
+                    final_hc_combine.arguments[4],
+                    streams_a_addr + last_row * (HC_WIDTH * size_of::<u16>()) as u64,
+                    "final head hc_combine must write streams_a[absorb_last_row]"
+                );
+            }
+        }
+    }
+
+    // 2. Sampled top_k <= 20: topk20 + v3 + 1-row absorb slice + Q29 single chain bucket;
+    //    changing top_k=20 -> top_k=5 stays in 1 bucket; top_k=40 adds full-64 bucket.
+    {
+        let mut drafter = build_drafter();
+        let slot = drafter.admit().unwrap();
+        seed_to_559(&mut drafter, slot);
+        drafter
+            .set_sampling(
+                slot,
+                Sampling {
+                    temperature: 0.7,
+                    top_p: 0.9,
+                    top_k: 20,
+                    seed: 77,
+                    ..Sampling::GREEDY
+                },
+            )
+            .unwrap();
+        let verify_multi = DeviceMultiRows {
+            buffer: drafter.executor().scratch.streams_a.raw_address(),
+            context: drafter.executor().context_raw_handle(),
+            first_row: 0,
+            rows: 8,
+        };
+        let topk_logits_addr = drafter
+            .executor()
+            .topk
+            .as_ref()
+            .unwrap()
+            .logits
+            .raw_address();
+        let topk_ids_addr = drafter.executor().topk.as_ref().unwrap().ids.raw_address();
+        let head_argmax_addr = drafter.executor().scratch.head_argmax.raw_address();
+        let cand: &[(i32, f32)] = &[(50, 1.0), (51, 0.5)];
+        let expected_drafts = [50, 51, 50, 51, 50, 51, 50];
+
+        for absorb_rows in 1..=7usize {
+            let emitted: Vec<i32> = (0..absorb_rows as i32).map(|i| 10 + i).collect();
+            let accepted = super::mtp::Accepted {
+                count: absorb_rows - 1,
+                bonus: *emitted.last().unwrap(),
+                emitted,
+            };
+            queue_chain_sampled(&drafter, &expected_drafts, &[cand; 7]);
+            mock::clear_launches();
+            drafter
+                .draft_next_round(
+                    &[super::mtp::DraftNextInput {
+                        request: slot,
+                        accepted: &accepted,
+                        drafts: &prev_drafts,
+                        verify_multi,
+                    }],
+                    draft_count,
+                )
+                .unwrap();
+            assert_eq!(
+                drafter.executor().mtp_chain_graphs.len(),
+                1,
+                "v5 sampled absorb_rows={absorb_rows}: must keep exactly 1 chain graph bucket"
+            );
+            let launches = mock::launches();
+            if absorb_rows == 1 {
+                assert!(
+                    launches
+                        .iter()
+                        .any(|l| l.name == topk_cuda::CHAIN_LINK_V3_KERNEL)
+                );
+                assert!(launches.iter().any(|l| l.name == topk_cuda::SPLIT20_KERNEL));
+                assert!(launches.iter().any(|l| l.name == topk_cuda::MERGE20_KERNEL));
+                assert!(launches.iter().all(|l| l.name != topk_cuda::SPLIT_KERNEL));
+                assert!(launches.iter().all(|l| l.name != topk_cuda::MERGE_KERNEL));
+            } else if absorb_rows == 5 {
+                let last_row = 4u64;
+                let split20 = launches
+                    .iter()
+                    .find(|l| l.name == topk_cuda::SPLIT20_KERNEL)
+                    .expect("absorb lm_topk20_split_cuda");
+                assert_eq!(
+                    split20.grid[1], 1,
+                    "absorb lm_topk20_split_cuda must run on 1 row"
+                );
+                let merge20 = launches
+                    .iter()
+                    .find(|l| l.name == topk_cuda::MERGE20_KERNEL)
+                    .expect("absorb lm_topk20_merge_cuda");
+                assert_eq!(
+                    merge20.grid[0], 1,
+                    "absorb lm_topk20_merge_cuda must run on 1 row"
+                );
+                assert_eq!(
+                    merge20.arguments[2],
+                    topk_logits_addr + last_row * (TOP_K_MAX * size_of::<f32>()) as u64
+                );
+                assert_eq!(
+                    merge20.arguments[3],
+                    topk_ids_addr + last_row * (TOP_K_MAX * size_of::<i32>()) as u64
+                );
+                assert_eq!(
+                    merge20.arguments[4],
+                    head_argmax_addr + last_row * size_of::<i32>() as u64
+                );
+            }
+        }
+
+        // Changing top_k from 20 -> 5 stays inside the SAME single topk20 chain graph bucket!
+        drafter
+            .set_sampling(
+                slot,
+                Sampling {
+                    temperature: 0.7,
+                    top_p: 0.9,
+                    top_k: 5,
+                    seed: 77,
+                    ..Sampling::GREEDY
+                },
+            )
+            .unwrap();
+        let accepted3 = super::mtp::Accepted {
+            count: 2,
+            bonus: 12,
+            emitted: vec![10, 11, 12],
+        };
+        queue_chain_sampled(&drafter, &expected_drafts, &[cand; 7]);
+        mock::clear_calls();
+        drafter
+            .draft_next_round(
+                &[super::mtp::DraftNextInput {
+                    request: slot,
+                    accepted: &accepted3,
+                    drafts: &prev_drafts,
+                    verify_multi,
+                }],
+                draft_count,
+            )
+            .unwrap();
+        assert_eq!(drafter.executor().mtp_chain_graphs.len(), 1);
+        assert_eq!(
+            mock::calls()
+                .iter()
+                .filter(|op| **op == Operation::StreamBeginCapture)
+                .count(),
+            0,
+            "top_k=5 must replay the topk20 chain graph with 0 recaptures"
+        );
+
+        // Changing top_k from 5 -> 40 captures a distinct full-64 chain graph bucket.
+        drafter
+            .set_sampling(
+                slot,
+                Sampling {
+                    temperature: 0.7,
+                    top_p: 0.9,
+                    top_k: 40,
+                    seed: 77,
+                    ..Sampling::GREEDY
+                },
+            )
+            .unwrap();
+        queue_chain_sampled(&drafter, &expected_drafts, &[cand; 7]);
+        mock::clear_launches();
+        drafter
+            .draft_next_round(
+                &[super::mtp::DraftNextInput {
+                    request: slot,
+                    accepted: &accepted3,
+                    drafts: &prev_drafts,
+                    verify_multi,
+                }],
+                draft_count,
+            )
+            .unwrap();
+        assert_eq!(drafter.executor().mtp_chain_graphs.len(), 2);
+        let launches = mock::launches();
+        assert!(launches.iter().any(|l| l.name == topk_cuda::SPLIT_KERNEL));
+        assert!(launches.iter().any(|l| l.name == topk_cuda::MERGE_KERNEL));
+        assert!(
+            launches
+                .iter()
+                .any(|l| l.name == topk_cuda::CHAIN_LINK_V3_KERNEL)
+        );
+        assert!(launches.iter().all(|l| l.name != topk_cuda::SPLIT20_KERNEL));
+    }
+}
