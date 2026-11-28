@@ -67,6 +67,18 @@
 #define MARLIN_NVFP4_FAST_M16_ENTRY(symbol, threads, n_blocks, k_blocks, stages) \
   MARLIN_NVFP4_TILE(symbol, threads, n_blocks, k_blocks, false, stages, false)
 
+// Wave D1 (Q41): Persistent zero-lock data-parallel m8 Tensor-Core entries.
+// At 128 registers, t64 (2 warps) fits 8 CTAs/SM and t32 (1 warp) fits 16 CTAs/SM
+// in an SM80 register file with 0 B spills.
+#define MARLIN_NVFP4_DP_TILE(symbol, threads, n_blocks, k_blocks, m8, stages, \
+                             fuse)                                            \
+  extern "C" __global__ void __maxnreg__(128) symbol(MARLIN_KERNEL_PARAMS) {  \
+    marlin_moe_fast_wna16::MARLIN_MOE_DEVICE<                                 \
+        vllm::kBFloat16.id(), vllm::kFE2M1f.id(), vllm::kBFloat16.id(),       \
+        vllm::kFE4M3fn.id(), threads, 1, n_blocks, k_blocks, m8, stages, 1,   \
+        false, fuse, true>(MARLIN_KERNEL_ARGS);                               \
+  }
+
 // Device routines shared by the Marlin and Inkling SM80 translation units.
 namespace sm80_moe {
 

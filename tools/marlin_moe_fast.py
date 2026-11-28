@@ -103,6 +103,15 @@ SWIGLU_GEMM_CONFIGS = [
     if (tk, threads, stages) == (64, 128, 3)
 ] + [(name + "_swiglu", *config) for name, *config in M64_GEMM_CONFIGS]
 
+# Wave D1 (Q41): Persistent zero-lock data-parallel m8 Tensor-Core tiles
+# (zero Stream-K spin-locks, zero C_tmp global traffic, zero thread_block_reduce).
+M8_DP_GEMM_CONFIGS: list[tuple[str, int, int, int, int, int]] = [
+    ("marlin_nvfp4_fast_m8_k64_n128_t64_s3", 64, 128, 64, 3, kernel_cache_size(64, 128, 3, 8)),
+    ("marlin_nvfp4_fast_m8_k64_n128_t64_s3_swiglu", 64, 128, 64, 3, kernel_cache_size(64, 128, 3, 8)),
+    ("marlin_nvfp4_fast_m8_k64_n64_t32_s3", 64, 64, 32, 3, kernel_cache_size(64, 64, 3, 8)),
+    ("marlin_nvfp4_fast_m8_k64_n64_t32_s3_swiglu", 64, 64, 32, 3, kernel_cache_size(64, 64, 3, 8)),
+]
+
 # Wave Q13: load-time half-interleaved W13 repack kernels for --qwen-moe-fused-swiglu.
 INTERLEAVED_REPACK_CONFIGS = [
     (
@@ -142,8 +151,14 @@ def manifest_for_digest(
 ) -> dict[str, Any]:
     stats = ptxas_stats or {}
     kernels = []
+    dp_names = {name for name, *_ in M8_DP_GEMM_CONFIGS}
     for name, thread_k, thread_n, threads, stages, shared in (
-        GEMM_CONFIGS + M16_GEMM_CONFIGS + M32_GEMM_CONFIGS + M64_GEMM_CONFIGS + SWIGLU_GEMM_CONFIGS
+        GEMM_CONFIGS
+        + M16_GEMM_CONFIGS
+        + M32_GEMM_CONFIGS
+        + M64_GEMM_CONFIGS
+        + SWIGLU_GEMM_CONFIGS
+        + M8_DP_GEMM_CONFIGS
     ):
         kernels.append(
             {
@@ -160,6 +175,7 @@ def manifest_for_digest(
                     "GROUP_BLOCKS": 1,
                     "dual_w13_global_scale": 1,
                     **({"FUSE_SWIGLU": 1} if name.endswith("_swiglu") else {}),
+                    **({"ZERO_LOCK_DP": 1} if name in dp_names else {}),
                 },
                 "num_warps": threads // 32,
                 "num_stages": stages,

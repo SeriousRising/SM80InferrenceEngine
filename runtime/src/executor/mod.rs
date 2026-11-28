@@ -1413,6 +1413,10 @@ pub struct ExecutorOptions {
     /// at 4 CTAs/SM (`grid = sms * 4`) on decode while keeping W2 (`prob_k < 2560`) at 3 CTAs/SM.
     /// Requires `--marlin-moe-fast`; zero extra VRAM; default off.
     pub qwen_moe_m8_grid4: bool,
+    /// Wave D1 / Q41 (`--qwen-moe-m8-dp`): use persistent zero-lock data-parallel M8 Marlin NVFP4
+    /// Tensor-Core tiles at `M <= 8` (`t32_n64` at `M == 1`, `t64_n128` at `2 <= M <= 8`), leaving
+    /// `M > 8` and `m16`/`m32`/`m64` untouched. Requires `--marlin-moe-fast`; zero extra VRAM; default off.
+    pub qwen_moe_m8_dp: bool,
     /// Wave Q1b (`--qwen-fast-moe-align`): use `router_cuda`'s 1024-thread fast alignment even
     /// for `81..=256` chunks (auto-used above 256 or for `m16`/`m32`).
     pub qwen_fast_moe_align: bool,
@@ -1548,6 +1552,7 @@ impl Default for ExecutorOptions {
             qwen_moe_m32_n256: false,
             qwen_moe_fused_swiglu: false,
             qwen_moe_m8_grid4: false,
+            qwen_moe_m8_dp: false,
             qwen_fast_moe_align: false,
             qwen_fused_router_align: false,
             qwen_hc_cuda: QwenHcCudaMode::default(),
@@ -3847,6 +3852,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--qwen-moe-m8-grid4 requires --marlin-moe-fast".to_owned(),
             ));
         }
+        if options.qwen_moe_m8_dp {
+            if !options.marlin_moe_fast {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-moe-m8-dp requires --marlin-moe-fast".to_owned(),
+                ));
+            }
+            if options
+                .marlin_moe_fast_config
+                .as_deref()
+                .is_some_and(|cfg| cfg != "auto")
+            {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-moe-m8-dp requires --marlin-moe-fast-config auto".to_owned(),
+                ));
+            }
+        }
         if options.qwen_moe_m32_n256 && marlin_max_block < 32 {
             return Err(ExecutorError::Manifest(
                 "--qwen-moe-m32-n256 requires --qwen-moe-block-size 32, 64, auto or auto64"
@@ -5048,6 +5069,15 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             if options.qwen_moe_m8_grid4 {
                 backend.m8_grid4 = true;
+            }
+            if options.qwen_moe_m8_dp {
+                if !backend.has_m8_dp_kernels() {
+                    return Err(ExecutorError::Manifest(
+                        "--qwen-moe-m8-dp requires m8 zero-lock DP kernels in marlin_moe_fast; rebuild marlin_moe_fast"
+                            .to_owned(),
+                    ));
+                }
+                backend.m8_dp = true;
             }
             if matches!(
                 options.qwen_moe_block_size,

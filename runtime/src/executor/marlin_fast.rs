@@ -55,6 +55,13 @@ pub(crate) const M64_KERNEL_NAMES: [&str; 4] = [
     "marlin_nvfp4_fast_m64_k64_n256_t256_s3_swiglu",
 ];
 
+pub(crate) const M8_DP_KERNEL_NAMES: [&str; 4] = [
+    "marlin_nvfp4_fast_m8_k64_n128_t64_s3",
+    "marlin_nvfp4_fast_m8_k64_n128_t64_s3_swiglu",
+    "marlin_nvfp4_fast_m8_k64_n64_t32_s3",
+    "marlin_nvfp4_fast_m8_k64_n64_t32_s3_swiglu",
+];
+
 pub(crate) const REPACK_INTERLEAVED_KERNEL: &str = "marlin_repack_nvfp4_interleaved";
 pub(crate) const PROCESS_SCALES_INTERLEAVED_KERNEL: &str =
     "marlin_nvfp4_process_scales_interleaved";
@@ -93,6 +100,7 @@ pub(crate) struct MarlinFastBackend<'ctx> {
     dual_w13_global_scale: bool,
     pub(crate) prefer_m32_n256: bool,
     pub(crate) m8_grid4: bool,
+    pub(crate) m8_dp: bool,
 }
 
 impl<'ctx> MarlinFastBackend<'ctx> {
@@ -171,7 +179,21 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             .into_iter()
             .filter(|name| specs.contains_key(*name))
             .collect();
-        let legacy_names = match specs.len() - m64_names.len() - repack_names.len() {
+        let m8_dp_names: Vec<_> = M8_DP_KERNEL_NAMES
+            .into_iter()
+            .filter(|name| specs.contains_key(*name))
+            .collect();
+        if !m8_dp_names.is_empty() && m8_dp_names.len() != M8_DP_KERNEL_NAMES.len() {
+            return Err(ExecutorError::Manifest(
+                "marlin_moe_fast kernel set must include all 4 or none of the m8 zero-lock DP kernels"
+                    .to_owned(),
+            ));
+        }
+        let legacy_names = match specs.len()
+            - m64_names.len()
+            - repack_names.len()
+            - m8_dp_names.len()
+        {
             LEGACY_KERNEL_COUNT => &KERNEL_NAMES[..LEGACY_KERNEL_COUNT],
             count if count == KERNEL_NAMES.len() => KERNEL_NAMES.as_slice(),
             13 => &all_names[..13],
@@ -202,6 +224,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             .iter()
             .copied()
             .chain(m64_names)
+            .chain(m8_dp_names)
             .map(|name| {
                 specs
                     .remove(name)
@@ -296,6 +319,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             dual_w13_global_scale,
             prefer_m32_n256: false,
             m8_grid4: false,
+            m8_dp: false,
         })
     }
 
@@ -361,6 +385,12 @@ impl<'ctx> MarlinFastBackend<'ctx> {
     pub fn has_m64_n256_kernels(&self, fuse_swiglu: bool) -> bool {
         self.functions.contains_key(M64_KERNEL_NAMES[1])
             && (!fuse_swiglu || self.functions.contains_key(M64_KERNEL_NAMES[3]))
+    }
+
+    pub fn has_m8_dp_kernels(&self) -> bool {
+        M8_DP_KERNEL_NAMES
+            .iter()
+            .all(|name| self.functions.contains_key(*name))
     }
 
     pub fn has_interleaved_repack_kernels(&self) -> bool {
@@ -525,10 +555,33 @@ impl<'ctx> MarlinFastBackend<'ctx> {
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
         let mut best = None;
         let m32_n256_enabled = self.m32_n256_enabled();
-        let est_active = prob_m
-            .saturating_mul(top_k)
-            .min(num_experts.unwrap_or(EXPERTS as u32));
+        let pairs = prob_m.saturating_mul(top_k);
+        let est_active = pairs.min(num_experts.unwrap_or(EXPERTS as u32));
+        // Wave D1 (Q41): When `--qwen-moe-m8-dp` is enabled on M<=8 (pairs<=80,
+        // moe_block_size==8), select persistent zero-lock DP Tensor-Core tiles:
+        //   - M == 1 (pairs <= 10, e.g. MTP Layer 48): m8_k64_n64_t32_s3[_swiglu]
+        //   - 2 <= M <= 8 (11 <= pairs <= 80, e.g. c1 verify M=7): m8_k64_n128_t64_s3[_swiglu]
+        // Leaves M > 8 (pairs > 80) and m16/m32/m64 100% untouched.
+        let dp_target_name =
+            if self.m8_dp && self.forced_config.is_none() && moe_block_size == 8 && pairs <= 80 {
+                Some(match (pairs <= 10, fuse_swiglu) {
+                    (true, false) => M8_DP_KERNEL_NAMES[2],
+                    (true, true) => M8_DP_KERNEL_NAMES[3],
+                    (false, false) => M8_DP_KERNEL_NAMES[0],
+                    (false, true) => M8_DP_KERNEL_NAMES[1],
+                })
+            } else {
+                None
+            };
         for config in &self.gemms {
+            let is_dp = config.spec.constexprs.get("ZERO_LOCK_DP") == Some(&1);
+            if let Some(target) = dp_target_name {
+                if config.spec.name != target {
+                    continue;
+                }
+            } else if is_dp {
+                continue;
+            }
             if config.spec.constexprs["MOE_BLOCK_SIZE"] != moe_block_size
                 || (config.spec.constexprs.get("FUSE_SWIGLU") == Some(&1)) != fuse_swiglu
                 || moe_block_size != 64
@@ -606,11 +659,36 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             return None;
         }
         let cache = config.spec.shared_memory_bytes;
+        let pairs = prob_m.saturating_mul(top_k);
+        if config.spec.constexprs.get("ZERO_LOCK_DP") == Some(&1) {
+            // Persistent zero-lock DP kernels never touch locks or C_tmp, so they
+            // are not bounded by MarlinBackend's sms * 4 lock/C_tmp slot count.
+            // Grid stays fixed for CUDA graph capture and is clamped to max_tiles
+            // (worst-case active expert blocks * n_tiles) to avoid launching idle CTAs.
+            let dp_max_ctas = if threads == 32 { 8 } else { 6 };
+            let registers_per_thread = (config.registers.max(1) as u32).next_multiple_of(8);
+            let register_limit = 65_536 / (registers_per_thread * threads);
+            let smem_limit = self.max_shared as u32 / (cache + 1536);
+            let mut allow = register_limit.min(smem_limit).clamp(1, dp_max_ctas);
+            while allow > 1 && cache > self.max_shared as u32 / allow - 1024 {
+                allow -= 1;
+            }
+            if cache > self.max_shared as u32 {
+                return None;
+            }
+            let max_tiles = tile_limit.unwrap_or_else(|| pairs.saturating_mul(prob_n / thread_n));
+            let grid = (self.sms as u32 * allow).min(max_tiles).max(1);
+            return Some(MarlinLaunch {
+                spec: &config.spec,
+                function: &self.functions[&config.spec.name],
+                grid,
+                shared_memory: cache,
+            });
+        }
         let reg_size = config.registers.max(1) as u32 * threads * 4;
         // Clamp to <= 4 CTAs/SM so grid <= sms * 4, matching MarlinBackend's
         // shared locks and c_tmp scratch slots.
         let single_k_warp = thread_n == 256 && threads == 128;
-        let pairs = prob_m.saturating_mul(top_k);
         let large_prefill = if tile_limit.is_some() {
             prob_k >= 2304 && pairs >= 512
         } else {
@@ -703,6 +781,8 @@ fn expected_config(name: &str) -> Option<(u32, u32, u32, u32, u32)> {
         "marlin_nvfp4_fast_m16_k64_n128_t128_s3" => Some((64, 128, 128, 3, 16)),
         "marlin_nvfp4_fast_m32_k64_n128_t128_s3" => Some((64, 128, 128, 3, 32)),
         "marlin_nvfp4_fast_m32_k64_n256_t128_s3" => Some((64, 256, 128, 3, 32)),
+        "marlin_nvfp4_fast_m8_k64_n128_t64_s3" => Some((64, 128, 64, 3, 8)),
+        "marlin_nvfp4_fast_m8_k64_n64_t32_s3" => Some((64, 64, 32, 3, 8)),
         "marlin_nvfp4_fast_m64_k64_n128_t128_s3" => Some((64, 128, 128, 3, 64)),
         "marlin_nvfp4_fast_m64_k64_n256_t256_s3" => Some((64, 256, 256, 3, 64)),
         _ => None,
@@ -733,6 +813,11 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
         expected_constexprs.insert("FUSE_SWIGLU".to_owned(), 1);
     } else if spec.constexprs.get("FUSE_SWIGLU") == Some(&0) {
         expected_constexprs.insert("FUSE_SWIGLU".to_owned(), 0);
+    }
+    if M8_DP_KERNEL_NAMES.contains(&spec.name.as_str()) {
+        expected_constexprs.insert("ZERO_LOCK_DP".to_owned(), 1);
+    } else if spec.constexprs.get("ZERO_LOCK_DP") == Some(&0) {
+        expected_constexprs.insert("ZERO_LOCK_DP".to_owned(), 0);
     }
     if let Some(&val) = spec.constexprs.get(DUAL_W13_GLOBAL_SCALE_KEY) {
         if val > 1 {
@@ -812,7 +897,8 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             || SWIGLU_KERNEL_NAMES.contains(&name)
             || M32_KERNEL_NAMES.contains(&name)
             || M32_N256_KERNEL_NAMES.contains(&name)
-            || M64_KERNEL_NAMES.contains(&name) =>
+            || M64_KERNEL_NAMES.contains(&name)
+            || M8_DP_KERNEL_NAMES.contains(&name) =>
         {
             &[
                 ("A", "*bf16"),
@@ -919,6 +1005,21 @@ pub(crate) fn write_mock_qwen_swiglu_pack(directory: &Path) {
 }
 
 #[cfg(test)]
+pub(crate) fn write_mock_m8_dp_pack(directory: &Path) {
+    let names = [
+        KERNEL_NAMES.as_slice(),
+        SWIGLU_KERNEL_NAMES.as_slice(),
+        M32_KERNEL_NAMES.as_slice(),
+        M32_N256_KERNEL_NAMES.as_slice(),
+        M64_KERNEL_NAMES.as_slice(),
+        M8_DP_KERNEL_NAMES.as_slice(),
+        INTERLEAVED_REPACK_KERNEL_NAMES.as_slice(),
+    ]
+    .concat();
+    write_mock_pack_with_names(directory, &names);
+}
+
+#[cfg(test)]
 fn write_mock_pack_with_names(directory: &Path, names: &[&str]) {
     write_mock_pack_with_names_and_dual(directory, names, true);
 }
@@ -1015,6 +1116,11 @@ fn write_mock_pack_with_names_and_dual(
         } else {
             ""
         };
+        let dp_constexpr = if M8_DP_KERNEL_NAMES.contains(name) {
+            ", \"ZERO_LOCK_DP\": 1"
+        } else {
+            ""
+        };
         let dual_constexpr = if dual_w13_global_scale {
             ", \"dual_w13_global_scale\": 1"
         } else {
@@ -1022,7 +1128,7 @@ fn write_mock_pack_with_names_and_dual(
         };
         let _ = write!(
             json,
-            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{\"MOE_BLOCK_SIZE\": {block_size}, \"THREAD_K\": {tk}, \"THREAD_N\": {tn}, \"THREADS\": {threads}, \"STAGES\": {stages}, \"GROUP_BLOCKS\": 1{fuse_constexpr}{dual_constexpr}}}, \"num_warps\": {}, \"num_stages\": {stages}, \"shared_memory_bytes\": {shared}, \"grid\": \"(1, 1, 1)\", \"cubin\": \"marlin_moe_fast.cubin\", \"sha256\": \"{digest}\"}}",
+            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{\"MOE_BLOCK_SIZE\": {block_size}, \"THREAD_K\": {tk}, \"THREAD_N\": {tn}, \"THREADS\": {threads}, \"STAGES\": {stages}, \"GROUP_BLOCKS\": 1{fuse_constexpr}{dp_constexpr}{dual_constexpr}}}, \"num_warps\": {}, \"num_stages\": {stages}, \"shared_memory_bytes\": {shared}, \"grid\": \"(1, 1, 1)\", \"cubin\": \"marlin_moe_fast.cubin\", \"sha256\": \"{digest}\"}}",
             threads / 32
         );
     }
@@ -1486,5 +1592,153 @@ mod tests {
         bad["kernels"][0]["constexprs"]["dual_w13_global_scale"] = 2.into();
         std::fs::write(&manifest_path, bad.to_string()).unwrap();
         assert!(MarlinFastBackend::load(&ctx, &dual_dir.0, None).is_err());
+    }
+
+    #[test]
+    fn m8_dp_optional_loading_selection_and_non_regression() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+        // Legacy 23-entry pack without M8 DP kernels loads cleanly with has_m8_dp_kernels() == false.
+        let legacy23 = TempDir::new("d1-legacy23");
+        write_mock_qwen_swiglu_pack(&legacy23.0);
+        let legacy = MarlinFastBackend::load(&ctx, &legacy23.0, Some("auto")).unwrap();
+        assert!(!legacy.has_m8_dp_kernels());
+        assert!(!legacy.m8_dp);
+
+        // Partial (2-of-4) M8 DP pack is rejected.
+        let partial = TempDir::new("d1-partial");
+        let partial_names = [
+            KERNEL_NAMES.as_slice(),
+            SWIGLU_KERNEL_NAMES.as_slice(),
+            M32_KERNEL_NAMES.as_slice(),
+            M32_N256_KERNEL_NAMES.as_slice(),
+            M64_KERNEL_NAMES.as_slice(),
+            &M8_DP_KERNEL_NAMES[..2],
+            INTERLEAVED_REPACK_KERNEL_NAMES.as_slice(),
+        ]
+        .concat();
+        write_mock_pack_with_names(&partial.0, &partial_names);
+        assert!(MarlinFastBackend::load(&ctx, &partial.0, None).is_err());
+
+        // Full 27-entry pack loads cleanly with has_m8_dp_kernels() == true.
+        let full27 = TempDir::new("d1-full27");
+        write_mock_m8_dp_pack(&full27.0);
+        for name in M8_DP_KERNEL_NAMES {
+            mock::set_function_registers(name, 118);
+        }
+        let mut backend = MarlinFastBackend::load(&ctx, &full27.0, Some("auto")).unwrap();
+        let sms = backend.sms as u32;
+        assert!(backend.has_m8_dp_kernels());
+        assert!(!backend.m8_dp);
+        assert_eq!(kernel_cache_size(64, 64, 3, 8), 14_080);
+
+        // When m8_dp is OFF (default), DP kernels are never selected.
+        for fused in [false, true] {
+            let m1 = backend
+                .select_with_swiglu(1, 1280, 2560, 10, fused)
+                .unwrap();
+            let m7 = backend
+                .select_with_swiglu(7, 1280, 2560, 10, fused)
+                .unwrap();
+            let expected = if fused {
+                "marlin_nvfp4_fast_m8_k64_n256_t128_s3_swiglu"
+            } else {
+                "marlin_nvfp4_fast_m8_k64_n256_t128_s3"
+            };
+            assert_eq!(m1.spec.name, expected);
+            assert_eq!(m7.spec.name, expected);
+        }
+
+        // Enable m8_dp:
+        backend.m8_dp = true;
+
+        // M == 1 (MTP Layer 48): t32_n64 with fixed max_possible_tiles grid (200 W13, 400 W2).
+        for fused in [false, true] {
+            let w13_m1 = backend
+                .select_with_swiglu(1, 1280, 2560, 10, fused)
+                .unwrap();
+            assert_eq!(
+                w13_m1.spec.name,
+                if fused {
+                    "marlin_nvfp4_fast_m8_k64_n64_t32_s3_swiglu"
+                } else {
+                    "marlin_nvfp4_fast_m8_k64_n64_t32_s3"
+                }
+            );
+            assert_eq!(w13_m1.grid, 200);
+            assert_eq!(w13_m1.shared_memory, 14_080);
+        }
+        let w2_m1 = backend.select_with_swiglu(10, 2560, 640, 1, false).unwrap();
+        assert_eq!(w2_m1.spec.name, "marlin_nvfp4_fast_m8_k64_n64_t32_s3");
+        assert_eq!(w2_m1.grid, 400);
+        assert_eq!(w2_m1.shared_memory, 14_080);
+
+        // 2 <= M <= 8 (e.g., M=7 c1 target verify & M=8): t64_n128 with fixed grid <= sms * 6 = 444.
+        for m in 2..=8 {
+            for fused in [false, true] {
+                let w13 = backend
+                    .select_with_swiglu(m, 1280, 2560, 10, fused)
+                    .unwrap();
+                assert_eq!(
+                    w13.spec.name,
+                    if fused {
+                        "marlin_nvfp4_fast_m8_k64_n128_t64_s3_swiglu"
+                    } else {
+                        "marlin_nvfp4_fast_m8_k64_n128_t64_s3"
+                    }
+                );
+                assert_eq!(w13.grid, (sms * 6).min(m * 10 * 10));
+                assert_eq!(w13.shared_memory, 21_760);
+            }
+            let w2 = backend
+                .select_with_swiglu(m * 10, 2560, 640, 1, false)
+                .unwrap();
+            assert_eq!(w2.spec.name, "marlin_nvfp4_fast_m8_k64_n128_t64_s3");
+            assert_eq!(w2.grid, (sms * 6).min(m * 10 * 20));
+            assert_eq!(w2.shared_memory, 21_760);
+        }
+
+        // M > 8 (M=9, 16, 40, 80) and m16/m32/m64 remain 100% untouched.
+        for m in [9, 16, 40, 80] {
+            for fused in [false, true] {
+                let w13 = backend
+                    .select_with_swiglu(m, 1280, 2560, 10, fused)
+                    .unwrap();
+                assert_eq!(
+                    w13.spec.name,
+                    if fused {
+                        "marlin_nvfp4_fast_m8_k64_n256_t128_s3_swiglu"
+                    } else {
+                        "marlin_nvfp4_fast_m8_k64_n256_t128_s3"
+                    }
+                );
+            }
+            let w2 = backend
+                .select_with_swiglu(m * 10, 2560, 640, 1, false)
+                .unwrap();
+            assert_eq!(w2.spec.name, "marlin_nvfp4_fast_m8_k64_n256_t128_s3");
+        }
+        for block in [16, 32, 64] {
+            let launch = backend
+                .select_for_experts_with_swiglu(7, 1280, 2560, 10, 512, block, true)
+                .unwrap();
+            assert!(!M8_DP_KERNEL_NAMES.contains(&launch.spec.name.as_str()));
+        }
+
+        // Missing ZERO_LOCK_DP=1 on a DP entry is rejected.
+        let manifest_path = full27.0.join("manifest.json");
+        let original = std::fs::read_to_string(&manifest_path).unwrap();
+        let mut bad: serde_json::Value = serde_json::from_str(&original).unwrap();
+        for k in bad["kernels"].as_array_mut().unwrap() {
+            if k["name"] == M8_DP_KERNEL_NAMES[0] {
+                k["constexprs"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("ZERO_LOCK_DP");
+            }
+        }
+        std::fs::write(&manifest_path, bad.to_string()).unwrap();
+        assert!(MarlinFastBackend::load(&ctx, &full27.0, None).is_err());
     }
 }

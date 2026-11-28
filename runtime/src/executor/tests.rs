@@ -26107,6 +26107,77 @@ fn qwen_moe_m8_grid4_load_validation_and_backend_wiring() {
     assert!(exec.marlin_fast.as_ref().expect("marlin_fast").m8_grid4);
 }
 
+#[test]
+fn qwen_moe_m8_dp_load_validation_legacy_rejection_and_backend_wiring() {
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let marlin_dir = marlin_kernels();
+    let legacy_fast_dir = Directory::new();
+    super::marlin_fast::write_mock_qwen_swiglu_pack(&legacy_fast_dir.0);
+    let dp_fast_dir = Directory::new();
+    super::marlin_fast::write_mock_m8_dp_pack(&dp_fast_dir.0);
+
+    // Rejects --qwen-moe-m8-dp without --marlin-moe-fast.
+    let err = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            qwen_moe_m8_dp: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_moe_m8_dp without marlin_moe_fast must fail");
+    assert!(
+        matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("--qwen-moe-m8-dp")),
+        "{err}"
+    );
+
+    // Rejects --qwen-moe-m8-dp with legacy 23-entry pack lacking the 4 zero-lock DP kernels.
+    let err = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            marlin_moe_fast: true,
+            marlin_moe_fast_kernels: Some(legacy_fast_dir.0.clone()),
+            qwen_moe_m8_dp: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_moe_m8_dp with legacy pack must fail");
+    assert!(
+        matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("--qwen-moe-m8-dp")),
+        "{err}"
+    );
+
+    // Wires m8_dp=true cleanly when 27-entry pack with DP kernels is loaded.
+    let exec = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            marlin_moe_fast: true,
+            marlin_moe_fast_kernels: Some(dp_fast_dir.0.clone()),
+            qwen_moe_m8_dp: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let fast = exec.marlin_fast.as_ref().expect("marlin_fast");
+    assert!(fast.m8_dp);
+    assert!(fast.has_m8_dp_kernels());
+}
+
 fn kernels_with_k8() -> Directory {
     let directory = kernels();
     let manifest_path = directory.0.join("manifest.json");

@@ -428,6 +428,7 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-moe-m32-n256          prefer N256 for Qwen M32/M64 Marlin NVFP4 MoE tiles (requires --qwen-moe-block-size 32|64|auto|auto64; default off)\n\
  --qwen-moe-fused-swiglu      fuse uncapped SiLU-and-mul into Qwen Marlin NVFP4 W13 epilogue via load-time interleaved repack (requires --moe-backend marlin and --marlin-moe-fast with auto tile selection; default off)\n\
  --qwen-moe-m8-grid4          Wave Q23a opt-in 4 CTAs/SM grid for M8 Marlin NVFP4 W13 decode (K>=2560, keeps W2 at 3 CTAs/SM; requires --marlin-moe-fast; 0 B extra VRAM; default off)\n\
+ --qwen-moe-m8-dp             Wave D1 (Q41) opt-in persistent zero-lock DP M8 Marlin NVFP4 kernels for M<=8 decode (t32_n64 at M=1, t64_n128 at 2<=M<=8; leaves M>8 untouched; requires --marlin-moe-fast; 0 B extra VRAM; default off)\n\
  --qwen-fast-moe-align        use 1024-thread E=512 K=10 fast MoE align kernels from router_cuda (opt-in; default off)\n\
  --qwen-fused-router-align    fuse decode router_top10_cuda + marlin_moe_align8 into one router_cuda kernel at M<=16 (requires --moe-zero-copy-overlap and --moe-backend marlin; default off)\n\
  --qwen-hc-cuda off|bf16|w8a16  opt-in SM80 CUDA Hyper-Connections kernels (requires --hc-kernels fused-exact; default off)\n\
@@ -515,6 +516,7 @@ impl EngineConfig {
             "--qwen-moe-m32-n256" => self.options.qwen_moe_m32_n256 = true,
             "--qwen-moe-fused-swiglu" => self.options.qwen_moe_fused_swiglu = true,
             "--qwen-moe-m8-grid4" => self.options.qwen_moe_m8_grid4 = true,
+            "--qwen-moe-m8-dp" => self.options.qwen_moe_m8_dp = true,
             "--qwen-fast-moe-align" => self.options.qwen_fast_moe_align = true,
             "--qwen-fused-router-align" => self.options.qwen_fused_router_align = true,
             "--qwen-hc-up-repacked" => self.options.qwen_hc_up_repacked = true,
@@ -1411,6 +1413,22 @@ impl EngineConfig {
             }
             if !self.options.marlin_moe_fast {
                 return Err("--qwen-moe-m8-grid4 requires --marlin-moe-fast".to_owned());
+            }
+        }
+        if self.options.qwen_moe_m8_dp {
+            if inkling2 {
+                return Err("--qwen-moe-m8-dp is for Qwen packages".to_owned());
+            }
+            if !self.options.marlin_moe_fast {
+                return Err("--qwen-moe-m8-dp requires --marlin-moe-fast".to_owned());
+            }
+            if self
+                .options
+                .marlin_moe_fast_config
+                .as_deref()
+                .is_some_and(|cfg| cfg != "auto")
+            {
+                return Err("--qwen-moe-m8-dp requires --marlin-moe-fast-config auto".to_owned());
             }
         }
         if self.options.qwen_fast_moe_align && !self.options.moe_backend.uses_marlin() {
@@ -9109,6 +9127,52 @@ mod tests {
             .err()
             .unwrap()
             .contains("--qwen-moe-m8-grid4 is for Qwen packages")
+        );
+        // Wave D1 (Q41): --qwen-moe-m8-dp defaults off, requires --marlin-moe-fast + Qwen + auto,
+        // and propagates to MTP drafter options (for M=1 MTP Layer 48 t32_n64).
+        assert!(!q13.options.qwen_moe_m8_dp);
+        let d1 = parse(&[
+            "--moe-backend",
+            "marlin",
+            "--marlin-moe-fast",
+            "--qwen-moe-m8-dp",
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "/tmp/mtp.ref.qep",
+        ])
+        .unwrap();
+        assert!(d1.options.qwen_moe_m8_dp);
+        assert!(mtp_drafter_options(&d1, None, None, true).qwen_moe_m8_dp);
+        assert!(
+            parse(&["--moe-backend", "marlin", "--qwen-moe-m8-dp"])
+                .err()
+                .unwrap()
+                .contains("--marlin-moe-fast")
+        );
+        assert!(
+            parse(&[
+                "--package",
+                "/tmp/inkling2.qep",
+                "--marlin-moe-fast",
+                "--qwen-moe-m8-dp",
+            ])
+            .err()
+            .unwrap()
+            .contains("--qwen-moe-m8-dp is for Qwen packages")
+        );
+        assert!(
+            parse(&[
+                "--moe-backend",
+                "marlin",
+                "--marlin-moe-fast",
+                "--marlin-moe-fast-config",
+                "marlin_nvfp4_fast_m8_k64_n128_t128_s3",
+                "--qwen-moe-m8-dp",
+            ])
+            .err()
+            .unwrap()
+            .contains("--marlin-moe-fast-config auto")
         );
         assert!(
             parse(&["--qwen-moe-fused-swiglu"])
