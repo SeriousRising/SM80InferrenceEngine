@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Raw SM80 CUDA BF16 Tensor-Core tiled QSA index score kernels (Unit P25).
+// Raw SM80 CUDA BF16 Tensor-Core tiled QSA index score kernels (Unit P25 + Wave Q31).
 //
-// Two entry points in one SM80 cubin (`qsa_index_scores_cuda.cubin`):
+// Three entry points in one SM80 cubin (`qsa_index_scores_cuda.cubin`):
+//   - qsa_index_scores_m8_cuda: BLOCK_M = 8 query rows (32 query-head cols)
+//     x BLOCK_N = 64 compressed key blocks, grid = (cdiv(M, 8), cdiv(N, 64), 1),
+//     block = (128, 1, 1) (4 warps). Static smem = 12,880 B (< 13 KiB), 6 CTAs/SM.
 //   - qsa_index_scores_m16_cuda: BLOCK_M = 16 query rows (64 query-head cols)
 //     x BLOCK_N = 64 compressed key blocks, grid = (cdiv(M, 16), cdiv(N, 64), 1),
 //     block = (128, 1, 1) (4 warps). Static smem = 17,040 B (< 17 KiB).
@@ -135,11 +138,14 @@ __device__ __forceinline__ void qsa_index_scores_tiled_impl(
     int32_t num_tokens,
     int32_t direct_pages
 ) {
-    static_assert(BLOCK_M == 16 || BLOCK_M == 32, "BLOCK_M must be 16 or 32");
-    constexpr int Q_ROWS = BLOCK_M * INDEX_HEADS;   // 64 (m16) or 128 (m32)
-    constexpr int N_TILES = Q_ROWS / 8;             // 8 (m16) or 16 (m32)
-    constexpr int Q_ITERS = (Q_ROWS * 4) / BLOCK_THREADS;  // 2 (m16) or 4 (m32)
-    constexpr int ROWS_PER_WARP = BLOCK_M / NUM_WARPS;     // 4 (m16) or 8 (m32)
+    static_assert(
+        BLOCK_M == 8 || BLOCK_M == 16 || BLOCK_M == 32,
+        "BLOCK_M must be 8, 16, or 32"
+    );
+    constexpr int Q_ROWS = BLOCK_M * INDEX_HEADS;   // 32 (m8), 64 (m16), or 128 (m32)
+    constexpr int N_TILES = Q_ROWS / 8;             // 4 (m8), 8 (m16), or 16 (m32)
+    constexpr int Q_ITERS = (Q_ROWS * 4) / BLOCK_THREADS;  // 1 (m8), 2 (m16), or 4 (m32)
+    constexpr int ROWS_PER_WARP = BLOCK_M / NUM_WARPS;     // 2 (m8), 4 (m16), or 8 (m32)
 
     const int m_tile = static_cast<int>(blockIdx.x);
     const int n_tile = static_cast<int>(blockIdx.y);
@@ -408,6 +414,32 @@ __device__ __forceinline__ void qsa_index_scores_tiled_impl(
 }
 
 }  // namespace
+
+extern "C" __global__ void __launch_bounds__(128, 6) qsa_index_scores_m8_cuda(
+    const __nv_bfloat16* __restrict__ index_q_ptr,
+    const __nv_bfloat16* __restrict__ compressed_ptr,
+    const int32_t* __restrict__ page_table_ptr,
+    int32_t page_table_stride,
+    const int32_t* __restrict__ positions_ptr,
+    const int32_t* __restrict__ token_request_ptr,
+    float* __restrict__ scores_ptr,
+    int32_t scores_stride,
+    int32_t num_tokens,
+    int32_t direct_pages
+) {
+    qsa_index_scores_tiled_impl<8>(
+        index_q_ptr,
+        compressed_ptr,
+        page_table_ptr,
+        page_table_stride,
+        positions_ptr,
+        token_request_ptr,
+        scores_ptr,
+        scores_stride,
+        num_tokens,
+        direct_pages
+    );
+}
 
 extern "C" __global__ void __launch_bounds__(128, 4) qsa_index_scores_m16_cuda(
     const __nv_bfloat16* __restrict__ index_q_ptr,

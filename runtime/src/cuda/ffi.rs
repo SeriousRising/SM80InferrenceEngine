@@ -2308,12 +2308,16 @@ pub(crate) mod mock {
                     // The select scratch pointer and its stride.
                     "qsa_select_kernel" => (6, &[1, 5]),
                     "qsa_select_hist_cuda" => (4, &[1]),
+                    "qsa_select_split_hist_cuda" => (4, &[1]),
+                    "qsa_select_split_thresh_cuda" => (3, &[]),
+                    "qsa_select_split_compact_cuda" => (6, &[1]),
+                    "qsa_select_split_finalize_cuda" => (7, &[1]),
                     "qsa_prefill_scores4_round2_kernel"
                     | "qsa_decode_scores5_direct_kernel"
                     | "qsa_index_scores_direct_kernel" => (10, &[3, 7]),
-                    "qsa_index_scores_m16_cuda" | "qsa_index_scores_m32_cuda" => {
-                        (10, &[3, 7, 8, 9])
-                    }
+                    "qsa_index_scores_m8_cuda"
+                    | "qsa_index_scores_m16_cuda"
+                    | "qsa_index_scores_m32_cuda" => (10, &[3, 7, 8, 9]),
                     "qsa_attention_direct_pages_kernel" | "qsa_attention_split_direct_kernel" => {
                         (15, &[6, 11, 12])
                     }

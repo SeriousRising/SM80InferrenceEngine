@@ -2622,4 +2622,56 @@ mod tests {
         assert!(ok_fc.engine.options.mtp_fc_w8a16);
         assert!(!ok_fc.engine.options.mtp_single_graph);
     }
+
+    #[test]
+    fn wave_q31_qsa_decode_flags_default_off_and_validate() {
+        let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
+        let base = [
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels_root",
+            "--prompt-ids",
+            "1,2",
+            "--output",
+            "out.json",
+        ];
+
+        let default = parse(&base).unwrap().unwrap();
+        assert!(!default.engine.options.qsa_scores_cuda_decode);
+        assert!(!default.engine.options.qsa_cuda_select_split);
+
+        let mut bad_scores = base.to_vec();
+        bad_scores.push("--qsa-scores-cuda-decode");
+        assert!(
+            parse(&bad_scores)
+                .err()
+                .unwrap()
+                .contains("--qsa-scores-cuda")
+        );
+
+        let mut bad_split = base.to_vec();
+        bad_split.push("--qsa-cuda-select-split");
+        assert!(
+            parse(&bad_split)
+                .err()
+                .unwrap()
+                .contains("--qsa-cuda-select")
+        );
+
+        let mut ok_both = base.to_vec();
+        ok_both.extend([
+            "--qsa-scores-cuda",
+            "--qsa-scores-cuda-decode",
+            "--qsa-cuda-select",
+            "--qsa-cuda-select-split",
+        ]);
+        let parsed = parse(&ok_both).unwrap().unwrap();
+        assert!(parsed.engine.options.qsa_scores_cuda);
+        assert!(parsed.engine.options.qsa_scores_cuda_decode);
+        assert!(parsed.engine.options.qsa_cuda_select);
+        assert!(parsed.engine.options.qsa_cuda_select_split);
+    }
 }

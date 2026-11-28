@@ -26,9 +26,11 @@ use super::grid::{Grid, GridVariables};
 use super::manifest::{KernelManifest, KernelSpec};
 use super::qsa;
 
+pub(crate) const SCORES_M8_KERNEL: &str = "qsa_index_scores_m8_cuda";
 pub(crate) const SCORES_M16_KERNEL: &str = "qsa_index_scores_m16_cuda";
 pub(crate) const SCORES_M32_KERNEL: &str = "qsa_index_scores_m32_cuda";
 
+pub(crate) const BLOCK_M8: u32 = 8;
 pub(crate) const BLOCK_M16: u32 = 16;
 pub(crate) const BLOCK_M32: u32 = 32;
 pub(crate) const BLOCK_N: u32 = 64;
@@ -118,6 +120,28 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
         self.launch(stream, SCORES_M16_KERNEL, tokens, max_visible, arguments)
     }
 
+    pub fn decode_kernel_name(&self, tokens: u32) -> &'static str {
+        if tokens <= BLOCK_M8 && self.functions.contains_key(SCORES_M8_KERNEL) {
+            SCORES_M8_KERNEL
+        } else {
+            SCORES_M16_KERNEL
+        }
+    }
+
+    pub fn launch_scores_decode(
+        &self,
+        stream: &Stream<'ctx>,
+        tokens: u32,
+        grid_visible: u32,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        if tokens == 0 || grid_visible == 0 {
+            return Ok(());
+        }
+        let name = self.decode_kernel_name(tokens);
+        self.launch(stream, name, tokens, grid_visible, arguments)
+    }
+
     fn launch(
         &self,
         stream: &Stream<'ctx>,
@@ -162,6 +186,7 @@ fn expected_constexprs(block_m: u32) -> BTreeMap<String, u32> {
 
 fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
     let (block_m, expected_grid_str) = match spec.name.as_str() {
+        SCORES_M8_KERNEL => (BLOCK_M8, "(cdiv(M, 8), cdiv(N, 64), 1)"),
         SCORES_M16_KERNEL => (BLOCK_M16, "(cdiv(M, 16), cdiv(N, 64), 1)"),
         SCORES_M32_KERNEL => (BLOCK_M32, "(cdiv(M, 32), cdiv(N, 64), 1)"),
         _ => {
@@ -210,11 +235,16 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack(directory: &Path) {
-    write_mock_pack_entries(directory, true);
+    write_mock_pack_entries(directory, true, true);
 }
 
 #[cfg(test)]
-fn write_mock_pack_entries(directory: &Path, include_m32: bool) {
+pub(crate) fn write_mock_pack_legacy_no_m8(directory: &Path) {
+    write_mock_pack_entries(directory, false, true);
+}
+
+#[cfg(test)]
+fn write_mock_pack_entries(directory: &Path, include_m8: bool, include_m32: bool) {
     use std::fmt::Write as _;
 
     std::fs::create_dir_all(directory).unwrap();
@@ -222,11 +252,15 @@ fn write_mock_pack_entries(directory: &Path, include_m32: bool) {
     std::fs::write(directory.join("qsa_index_scores_cuda.cubin"), image).unwrap();
     let digest = sha256(image).hex();
 
-    let mut entries = vec![(
+    let mut entries = Vec::new();
+    if include_m8 {
+        entries.push((SCORES_M8_KERNEL, BLOCK_M8, "(cdiv(M, 8), cdiv(N, 64), 1)"));
+    }
+    entries.push((
         SCORES_M16_KERNEL,
         BLOCK_M16,
         "(cdiv(M, 16), cdiv(N, 64), 1)",
-    )];
+    ));
     if include_m32 {
         entries.push((
             SCORES_M32_KERNEL,
@@ -382,9 +416,40 @@ mod tests {
         assert_eq!(launches[1].arguments[8], 256);
         assert_eq!(launches[1].arguments[9], 0);
 
-        // m16-only pack (without optional m32) also loads cleanly.
+        // Decode dispatch: M <= 8 uses m8, M > 8 uses m16.
+        mock::clear_launches();
+        backend
+            .launch_scores_decode(&stream, 7, 4096, &args_m80_dp1)
+            .unwrap();
+        backend
+            .launch_scores_decode(&stream, 8, 8192, &args_m80_dp1)
+            .unwrap();
+        backend
+            .launch_scores_decode(&stream, 9, 8192, &args_m80_dp1)
+            .unwrap();
+        let decode_launches = mock::launches();
+        assert_eq!(decode_launches.len(), 3);
+        assert_eq!(decode_launches[0].name, SCORES_M8_KERNEL);
+        assert_eq!(decode_launches[0].grid, [1, 64, 1]);
+        assert_eq!(decode_launches[1].name, SCORES_M8_KERNEL);
+        assert_eq!(decode_launches[1].grid, [1, 128, 1]);
+        assert_eq!(decode_launches[2].name, SCORES_M16_KERNEL);
+        assert_eq!(decode_launches[2].grid, [1, 128, 1]);
+
+        // Legacy 2-kernel pack (m16 + m32, without optional m8) loads cleanly and falls back to m16.
+        let legacy_2 = TempDir::new("legacy2");
+        write_mock_pack_legacy_no_m8(&legacy_2.0);
+        let backend_legacy = QsaScoresCudaBackend::load(&ctx, &legacy_2.0).unwrap();
+        mock::clear_launches();
+        backend_legacy
+            .launch_scores_decode(&stream, 7, 4096, &args_m80_dp1)
+            .unwrap();
+        assert_eq!(mock::launches()[0].name, SCORES_M16_KERNEL);
+        assert_eq!(mock::launches()[0].grid, [1, 64, 1]);
+
+        // m16-only pack (without optional m8 or m32) also loads cleanly.
         let m16_only = TempDir::new("m16only");
-        write_mock_pack_entries(&m16_only.0, false);
+        write_mock_pack_entries(&m16_only.0, false, false);
         let backend_m16 = QsaScoresCudaBackend::load(&ctx, &m16_only.0).unwrap();
         mock::clear_launches();
         backend_m16

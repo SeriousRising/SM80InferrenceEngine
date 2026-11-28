@@ -110,10 +110,15 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::qsa::FULL80_SCORES
         | super::qsa::DECODE_FAST_SCORES5
         | super::qsa::DECODE_FAST_SCORES
+        | super::qsa_scores_cuda::SCORES_M8_KERNEL
         | super::qsa_scores_cuda::SCORES_M16_KERNEL
         | super::qsa_scores_cuda::SCORES_M32_KERNEL
         | "qsa_select"
         | super::qsa_cuda::SELECT_KERNEL
+        | super::qsa_cuda::SELECT_SPLIT_HIST_KERNEL
+        | super::qsa_cuda::SELECT_SPLIT_THRESH_KERNEL
+        | super::qsa_cuda::SELECT_SPLIT_COMPACT_KERNEL
+        | super::qsa_cuda::SELECT_SPLIT_FINALIZE_KERNEL
         | super::qsa::SELECT_TILES
         | super::qsa::SELECT_JOIN
         | super::qsa::SELECT_PACK
@@ -726,6 +731,7 @@ mod tests {
         );
         assert_eq!(classify_kernel("w8a16_gemm/n32_k512_w4"), "gdn_projection");
         assert_eq!(classify_kernel("qsa_attention_split"), "qsa_attention");
+        assert_eq!(classify_kernel("qsa_index_scores_m8_cuda"), "qsa_attention");
         assert_eq!(
             classify_kernel("qsa_index_scores_m16_cuda"),
             "qsa_attention"
@@ -734,6 +740,14 @@ mod tests {
             classify_kernel("qsa_index_scores_m32_cuda"),
             "qsa_attention"
         );
+        for split_sel in [
+            "qsa_select_split_hist_cuda",
+            "qsa_select_split_thresh_cuda",
+            "qsa_select_split_compact_cuda",
+            "qsa_select_split_finalize_cuda",
+        ] {
+            assert_eq!(classify_kernel(split_sel), "qsa_attention");
+        }
         assert_eq!(
             classify_kernel("qsa_prefill_attn_direct_cuda"),
             "qsa_attention"

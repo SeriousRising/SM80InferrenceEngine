@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Bit-exact parity and timing test for Unit P4b CUDA QSA histogram selector.
+"""Bit-exact parity and timing test for Unit P4b + Wave Q31 CUDA QSA histogram selectors.
 
 Default behavior is a dry-run listing test cases without touching a GPU.
-Pass --execute on an SM80 GPU host to compare qsa_select_hist_cuda against
-stock Triton qsa_select_kernel and the 6-launch parallel_selector tree.
+Pass --execute on an SM80 GPU host to compare:
+  1. `qsa_select_hist_cuda` against stock Triton `qsa_select_kernel`, and
+  2. The 4-kernel multi-CTA split-block selector (`--qsa-cuda-select-split`)
+     against `qsa_select_hist_cuda` across visible depths {10, 512, 513, 8192,
+     46250}, M in {1, 7, 16}, S in {4, 8, 16, 32}, -0.0/+0.0, NaNs, heavy ties
+     at threshold (tie_cnt=1000, ties_needed=37), massive ties (> 3840), and
+     back-to-back calls verifying self-zeroing of `global_hist`.
 """
 
 from __future__ import annotations
@@ -18,6 +23,16 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools.qsa_cuda import (
+    BLOCK_TOPK,
+    CAND_CAP,
+    HIST12_BINS,
+    MAX_SPLIT_ROWS,
+    RATIO,
+    SEL_STRIDE,
+    SPLIT_META_STRIDE,
+)
+
 CASES = (
     {"name": "below_budget_512", "m": 8, "max_context": 8192, "pos": 1800, "kind": "normal"},
     {"name": "decode_m5_8k", "m": 5, "max_context": 262144, "pos": 8192, "kind": "normal"},
@@ -30,19 +45,70 @@ CASES = (
     {"name": "neg_zero_and_nans", "m": 4, "max_context": 16384, "pos": 12003, "kind": "edge"},
 )
 
+SPLIT_CASES = (
+    {"name": "split_vis10_m1_s32", "m": 1, "visible": 10, "splits": 32, "kind": "normal"},
+    {"name": "split_vis512_m7_s9", "m": 7, "visible": 512, "splits": 9, "kind": "normal"},
+    {"name": "split_vis513_m1_s32", "m": 1, "visible": 513, "splits": 32, "kind": "normal"},
+    {"name": "split_vis513_m7_s8", "m": 7, "visible": 513, "splits": 8, "kind": "normal"},
+    {"name": "split_vis8192_m1_s32", "m": 1, "visible": 8192, "splits": 32, "kind": "normal"},
+    {"name": "split_vis8192_m7_s16", "m": 7, "visible": 8192, "splits": 16, "kind": "normal"},
+    {"name": "split_vis8192_m16_s4", "m": 16, "visible": 8192, "splits": 4, "kind": "normal"},
+    {"name": "split_vis46250_m1_s32", "m": 1, "visible": 46250, "splits": 32, "kind": "normal"},
+    {"name": "split_vis46250_m7_s8", "m": 7, "visible": 46250, "splits": 8, "kind": "normal"},
+    {"name": "split_vis46250_m7_s16", "m": 7, "visible": 46250, "splits": 16, "kind": "normal"},
+    {"name": "split_vis46250_m16_s4", "m": 16, "visible": 46250, "splits": 4, "kind": "normal"},
+    {"name": "split_edge_neg_zero_nans_m7_s16", "m": 7, "visible": 8192, "splits": 16, "kind": "edge"},
+    {
+        "name": "split_threshold_ties_1000_need37_m7_s16",
+        "m": 7,
+        "visible": 8192,
+        "splits": 16,
+        "kind": "threshold_ties",
+    },
+    {
+        "name": "split_threshold_ties_1000_need37_m1_s32",
+        "m": 1,
+        "visible": 46250,
+        "splits": 32,
+        "kind": "threshold_ties",
+    },
+    {
+        "name": "split_massive_ties_fallback_m7_s8",
+        "m": 7,
+        "visible": 8192,
+        "splits": 8,
+        "kind": "massive_ties",
+    },
+    {
+        "name": "split_mixed_budget_rows_m16_s4",
+        "m": 16,
+        "visible": 8192,
+        "splits": 4,
+        "kind": "mixed_budget",
+    },
+)
+
 
 def _load_cu():
     libcuda = ctypes.CDLL("libcuda.so.1")
     libcuda.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
     libcuda.cuModuleGetFunction.argtypes = [
-        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+        ctypes.c_char_p,
     ]
     libcuda.cuLaunchKernel.argtypes = [
         ctypes.c_void_p,
-        ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
-        ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
-        ctypes.c_uint, ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.c_uint,
+        ctypes.c_uint,
+        ctypes.c_uint,
+        ctypes.c_uint,
+        ctypes.c_uint,
+        ctypes.c_uint,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
     ]
     return libcuda
 
@@ -70,7 +136,6 @@ def _time_us(fn, warmup: int = 10, iters: int = 40) -> float:
 
 def run_gpu(device: int, cubin_path: Path) -> dict:
     import torch
-    import triton
 
     from kernels.qsa import qsa as stock_qsa
 
@@ -82,22 +147,111 @@ def run_gpu(device: int, cubin_path: Path) -> dict:
     cubin_bytes = cubin_path.read_bytes()
     mod = ctypes.c_void_p()
     _check(libcuda.cuModuleLoadData(ctypes.byref(mod), cubin_bytes), "cuModuleLoadData")
-    func = ctypes.c_void_p()
-    _check(libcuda.cuModuleGetFunction(ctypes.byref(func), mod, b"qsa_select_hist_cuda"), "cuModuleGetFunction")
 
-    SEL_STRIDE = 2052
+    def get_fn(symbol: bytes) -> ctypes.c_void_p:
+        fn = ctypes.c_void_p()
+        _check(libcuda.cuModuleGetFunction(ctypes.byref(fn), mod, symbol), f"cuModuleGetFunction({symbol!r})")
+        return fn
+
+    fn_hist = get_fn(b"qsa_select_hist_cuda")
+    fn_split_hist = get_fn(b"qsa_select_split_hist_cuda")
+    fn_split_thresh = get_fn(b"qsa_select_split_thresh_cuda")
+    fn_split_compact = get_fn(b"qsa_select_split_compact_cuda")
+    fn_split_finalize = get_fn(b"qsa_select_split_finalize_cuda")
+
+    stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+
+    def launch_hist(scores, stride: int, positions, selection, m: int) -> None:
+        p_scores = ctypes.c_void_p(scores.data_ptr())
+        c_stride = ctypes.c_int(stride)
+        p_pos = ctypes.c_void_p(positions.data_ptr())
+        p_sel = ctypes.c_void_p(selection.data_ptr())
+        params = (ctypes.c_void_p * 4)(
+            ctypes.addressof(p_scores),
+            ctypes.addressof(c_stride),
+            ctypes.addressof(p_pos),
+            ctypes.addressof(p_sel),
+        )
+        _check(
+            libcuda.cuLaunchKernel(fn_hist, m, 1, 1, 512, 1, 1, 0, stream_ptr, params, None),
+            "cuLaunchKernel(qsa_select_hist_cuda)",
+        )
+
+    # Shared persistent split scratch zeroed ONCE at initialization (just like runtime),
+    # so back-to-back split tests prove Kernel 2 self-zeroes global_hist cleanly.
+    global_hist = torch.zeros((MAX_SPLIT_ROWS, HIST12_BINS), dtype=torch.int32, device=dev)
+    meta = torch.empty((MAX_SPLIT_ROWS, SPLIT_META_STRIDE), dtype=torch.int32, device=dev)
+    cand_keys = torch.empty((MAX_SPLIT_ROWS, CAND_CAP), dtype=torch.int32, device=dev)
+    cand_idx = torch.empty((MAX_SPLIT_ROWS, CAND_CAP), dtype=torch.int32, device=dev)
+
+    def launch_split(scores, stride: int, positions, selection, m: int, splits: int) -> None:
+        p_scores = ctypes.c_void_p(scores.data_ptr())
+        c_stride = ctypes.c_int(stride)
+        p_pos = ctypes.c_void_p(positions.data_ptr())
+        p_ghist = ctypes.c_void_p(global_hist.data_ptr())
+        p_meta = ctypes.c_void_p(meta.data_ptr())
+        p_ckeys = ctypes.c_void_p(cand_keys.data_ptr())
+        p_cidx = ctypes.c_void_p(cand_idx.data_ptr())
+        p_sel = ctypes.c_void_p(selection.data_ptr())
+
+        p1 = (ctypes.c_void_p * 4)(
+            ctypes.addressof(p_scores),
+            ctypes.addressof(c_stride),
+            ctypes.addressof(p_pos),
+            ctypes.addressof(p_ghist),
+        )
+        _check(
+            libcuda.cuLaunchKernel(fn_split_hist, m, splits, 1, 512, 1, 1, 0, stream_ptr, p1, None),
+            "cuLaunchKernel(qsa_select_split_hist_cuda)",
+        )
+
+        p2 = (ctypes.c_void_p * 3)(
+            ctypes.addressof(p_pos),
+            ctypes.addressof(p_ghist),
+            ctypes.addressof(p_meta),
+        )
+        _check(
+            libcuda.cuLaunchKernel(fn_split_thresh, m, 1, 1, 512, 1, 1, 0, stream_ptr, p2, None),
+            "cuLaunchKernel(qsa_select_split_thresh_cuda)",
+        )
+
+        p3 = (ctypes.c_void_p * 6)(
+            ctypes.addressof(p_scores),
+            ctypes.addressof(c_stride),
+            ctypes.addressof(p_pos),
+            ctypes.addressof(p_meta),
+            ctypes.addressof(p_ckeys),
+            ctypes.addressof(p_cidx),
+        )
+        _check(
+            libcuda.cuLaunchKernel(fn_split_compact, m, splits, 1, 512, 1, 1, 0, stream_ptr, p3, None),
+            "cuLaunchKernel(qsa_select_split_compact_cuda)",
+        )
+
+        p4 = (ctypes.c_void_p * 7)(
+            ctypes.addressof(p_scores),
+            ctypes.addressof(c_stride),
+            ctypes.addressof(p_pos),
+            ctypes.addressof(p_meta),
+            ctypes.addressof(p_ckeys),
+            ctypes.addressof(p_cidx),
+            ctypes.addressof(p_sel),
+        )
+        _check(
+            libcuda.cuLaunchKernel(fn_split_finalize, m, 1, 1, 512, 1, 1, 0, stream_ptr, p4, None),
+            "cuLaunchKernel(qsa_select_split_finalize_cuda)",
+        )
+
     results = []
-
     for case in CASES:
         m = case["m"]
         max_ctx = case["max_context"]
-        stride = max_ctx // 4
+        stride = max_ctx // RATIO
         base_pos = case["pos"]
         positions = torch.tensor([base_pos + i for i in range(m)], dtype=torch.int32, device=dev)
         if case["kind"] == "normal":
             scores = torch.randn((m, stride), dtype=torch.float32, device=dev).clamp(min=0.0) * 5.0
         elif case["kind"] == "ties":
-            # Force > 3840 exact ties to exercise the global fallback path!
             scores = torch.full((m, stride), 1.5, dtype=torch.float32, device=dev)
             scores[0, 100:200] = 3.0
             scores[1, :] = 0.0
@@ -120,31 +274,25 @@ def run_gpu(device: int, cubin_path: Path) -> dict:
 
         def run_stock():
             stock_qsa.qsa_select_kernel[(m, 1, 1)](
-                scores, stride, positions, sel_ref, scratch, scratch_stride,
-                BLOCK_TOPK=512, RATIO=4, SEL_STRIDE=SEL_STRIDE, BLOCK=4096,
-                SELECT_GROUP=16, PREFILTER_MIN=16384, SELECT_CANDIDATES=8192,
-                num_warps=32, num_stages=2,
+                scores,
+                stride,
+                positions,
+                sel_ref,
+                scratch,
+                scratch_stride,
+                BLOCK_TOPK=BLOCK_TOPK,
+                RATIO=RATIO,
+                SEL_STRIDE=SEL_STRIDE,
+                BLOCK=4096,
+                SELECT_GROUP=16,
+                PREFILTER_MIN=16384,
+                SELECT_CANDIDATES=8192,
+                num_warps=32,
+                num_stages=2,
             )
-
-        stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
-        p_scores = ctypes.c_void_p(scores.data_ptr())
-        c_stride = ctypes.c_int(stride)
-        p_pos = ctypes.c_void_p(positions.data_ptr())
-        p_sel = ctypes.c_void_p(sel_new.data_ptr())
-        params = (ctypes.c_void_p * 4)(
-            ctypes.addressof(p_scores),
-            ctypes.addressof(c_stride),
-            ctypes.addressof(p_pos),
-            ctypes.addressof(p_sel),
-        )
 
         def run_cuda():
-            _check(
-                libcuda.cuLaunchKernel(
-                    func, m, 1, 1, 512, 1, 1, 0, stream_ptr, params, None
-                ),
-                "cuLaunchKernel",
-            )
+            launch_hist(scores, stride, positions, sel_new, m)
 
         run_stock()
         run_cuda()
@@ -161,15 +309,116 @@ def run_gpu(device: int, cubin_path: Path) -> dict:
 
         stock_us = _time_us(run_stock, warmup=5, iters=20)
         cuda_us = _time_us(run_cuda, warmup=10, iters=40)
-        results.append({
-            "name": case["name"],
-            "exact": exact,
-            "stock_us": round(stock_us, 2),
-            "cuda_us": round(cuda_us, 2),
-            "speedup": round(stock_us / cuda_us, 2),
-        })
+        results.append(
+            {
+                "name": case["name"],
+                "exact": exact,
+                "stock_us": round(stock_us, 2),
+                "cuda_us": round(cuda_us, 2),
+                "speedup": round(stock_us / cuda_us, 2),
+            }
+        )
 
-    return {"mode": "execute", "device": device, "cases": results}
+    # Wave Q31 split-selector parity & timing suite (back-to-back on shared global_hist!).
+    split_results = []
+    for case_idx, case in enumerate(SPLIT_CASES):
+        m = case["m"]
+        vis = case["visible"]
+        splits = case["splits"]
+        stride = max(64, ((vis + 63) // 64) * 64)
+        kind = case["kind"]
+
+        if kind == "mixed_budget":
+            pos_vals = [
+                (10 * RATIO - 1 + (r % RATIO)) if (r % 3 == 0)
+                else (512 * RATIO - 1 + (r % RATIO)) if (r % 3 == 1)
+                else (vis * RATIO - 1 + (r % RATIO))
+                for r in range(m)
+            ]
+        else:
+            pos_vals = [vis * RATIO - 1 + (r % RATIO) for r in range(m)]
+        positions = torch.tensor(pos_vals, dtype=torch.int32, device=dev)
+
+        if kind == "normal" or kind == "mixed_budget":
+            scores = torch.randn((m, stride), dtype=torch.float32, device=dev).clamp(min=0.0) * 5.0
+        elif kind == "edge":
+            scores = torch.randn((m, stride), dtype=torch.float32, device=dev)
+            scores[0, :600] = -0.0
+            scores[0, 600:1200] = 0.0
+            scores[1 % m, 10] = float("nan")
+            scores[1 % m, 20] = float("-inf")
+            scores[1 % m, 30] = float("inf")
+            scores[2 % m, :] = -0.0
+            scores[3 % m, ::2] = -1e-30
+            scores[4 % m, 100:2000] = -0.0
+            scores[4 % m, 2000:4000] = 0.0
+        elif kind == "threshold_ties":
+            # Exact heavy-tie case: 475 strictly higher + 1000 exact ties at threshold
+            # scattered across all splits -> ties_needed = 37 (exercises bitonic tie sort!).
+            scores = torch.full((m, stride), 0.25, dtype=torch.float32, device=dev)
+            for r in range(m):
+                perm = torch.randperm(vis, device=dev)
+                gt_indices = perm[:475]
+                tie_indices = perm[475:1475]
+                scores[r, gt_indices] = 10.0 + torch.arange(475, device=dev, dtype=torch.float32) * 0.01
+                scores[r, tie_indices] = 5.0
+        elif kind == "massive_ties":
+            # Force cand_total > CAND_CAP (3840) to exercise massive-tie fallback in Kernel 4.
+            scores = torch.full((m, stride), 1.5, dtype=torch.float32, device=dev)
+            scores[0, 100:200] = 3.0
+            if m > 1:
+                scores[1, :] = 0.0
+            if m > 2:
+                scores[2, ::2] = 2.0
+        else:
+            raise ValueError(f"unknown split kind {kind}")
+
+        sel_single = torch.full((m, SEL_STRIDE), -99, dtype=torch.int32, device=dev)
+        sel_split = torch.full((m, SEL_STRIDE), -99, dtype=torch.int32, device=dev)
+
+        # Run back-to-back TWICE to verify self-zeroing of global_hist across calls!
+        for repeat in range(2):
+            sel_single.fill_(-99)
+            sel_split.fill_(-99)
+            launch_hist(scores, stride, positions, sel_single, m)
+            launch_split(scores, stride, positions, sel_split, m, splits)
+            torch.cuda.synchronize()
+
+            if not bool(torch.equal(sel_single, sel_split)):
+                mismatch = (sel_single != sel_split).nonzero()
+                first = mismatch[0].tolist()
+                raise AssertionError(
+                    f"{case['name']} (repeat={repeat}) mismatch at {first}: "
+                    f"single={sel_single[first[0], first[1]].item()} "
+                    f"split={sel_split[first[0], first[1]].item()}"
+                )
+            if int(global_hist.abs().max().item()) != 0:
+                raise AssertionError(
+                    f"{case['name']} (repeat={repeat}): global_hist not self-zeroed after Kernel 2!"
+                )
+
+        single_us = _time_us(lambda: launch_hist(scores, stride, positions, sel_single, m), warmup=10, iters=40)
+        split_us = _time_us(lambda: launch_split(scores, stride, positions, sel_split, m, splits), warmup=10, iters=40)
+        split_results.append(
+            {
+                "name": case["name"],
+                "m": m,
+                "visible": vis,
+                "splits": splits,
+                "exact": True,
+                "global_hist_zeroed": True,
+                "single_us": round(single_us, 2),
+                "split_us": round(split_us, 2),
+                "speedup": round(single_us / split_us, 2),
+            }
+        )
+
+    return {
+        "mode": "execute",
+        "device": device,
+        "cases": results,
+        "split_cases": split_results,
+    }
 
 
 def main() -> None:
@@ -184,7 +433,12 @@ def main() -> None:
     )
     args = parser.parse_args()
     if not args.execute:
-        print(json.dumps({"mode": "dry-run", "cases": CASES}, indent=2))
+        print(
+            json.dumps(
+                {"mode": "dry-run", "cases": CASES, "split_cases": SPLIT_CASES},
+                indent=2,
+            )
+        )
         return
     print(json.dumps(run_gpu(args.device, args.cubin), indent=2))
 

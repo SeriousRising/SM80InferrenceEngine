@@ -1353,6 +1353,11 @@ pub struct ExecutorOptions {
     /// (`--qsa-cuda-select`), replacing both prefill `qsa_select` and decode
     /// `parallel_selector` with a single bit-exact kernel launch.
     pub qsa_cuda_select: bool,
+    /// Wave Q31 opt-in 4-kernel multi-CTA split-block QSA histogram selector
+    /// (`--qsa-cuda-select-split`, requires `--qsa-cuda-select`): activates on
+    /// decode when `M <= 16 && scores_tokens >= 8192` (~0.72 MiB scratch when
+    /// enabled, 0 B when off).
+    pub qsa_cuda_select_split: bool,
     /// `tools/build_kernels.py --set qsa_cuda` output. Defaults to the sibling
     /// `qsa_cuda` directory next to `--kernels`.
     pub qsa_cuda_kernels: Option<PathBuf>,
@@ -1376,6 +1381,11 @@ pub struct ExecutorOptions {
     /// `qsa_index_scores_full80` / `qsa_index_scores_direct` on prefill chunks
     /// with zero extra VRAM while leaving decode scoring invariant.
     pub qsa_scores_cuda: bool,
+    /// Wave Q31 opt-in raw SM80 CUDA BF16 Tensor-Core tiled QSA decode scorer
+    /// (`--qsa-scores-cuda-decode`, requires `--qsa-scores-cuda`): dispatches
+    /// decode `qsa_index_scores` (`M <= 8` via `m8`, `M > 8` via `m16`) with
+    /// bucketed CUDA-graph-safe grid visibility and 0 B extra VRAM.
+    pub qsa_scores_cuda_decode: bool,
     /// `tools/build_kernels.py --set qsa_scores_cuda` output. Defaults to the
     /// sibling `qsa_scores_cuda` directory next to `--kernels`.
     pub qsa_scores_cuda_kernels: Option<PathBuf>,
@@ -1522,12 +1532,14 @@ impl Default for ExecutorOptions {
             qsa_decode_fast: false,
             qsa_prep_overlap: false,
             qsa_cuda_select: false,
+            qsa_cuda_select_split: false,
             qsa_cuda_kernels: None,
             qsa_prefill_fast: false,
             qsa_decode_cuda: false,
             qsa_decode_cuda_splits: None,
             qsa_prefill_cuda_kernels: None,
             qsa_scores_cuda: false,
+            qsa_scores_cuda_decode: false,
             qsa_scores_cuda_kernels: None,
             max_step_tokens: None,
             max_decode_tokens: None,
@@ -3303,9 +3315,11 @@ pub struct Layer0Executor<'ctx> {
     has_gdn: bool,
     qsa_decode_fast: bool,
     qsa_prep_overlap: bool,
+    qsa_cuda_select_split: bool,
     qsa_prefill_fast: bool,
     qsa_decode_cuda: bool,
     qsa_decode_cuda_splits: QsaDecodeCudaSplits,
+    qsa_scores_cuda_decode: bool,
     gdn_cuda: Option<gdn_cuda::GdnCudaBackend<'ctx>>,
     gdn_chunk_cuda: Option<gdn_chunk_cuda::GdnChunkCudaBackend<'ctx>>,
     qkvz_bf16: bool,
@@ -4287,6 +4301,16 @@ impl<'ctx> Layer0Executor<'ctx> {
             (raw_weights_bytes + int8_projection_resident_bytes(&int8_plan) + mtp_fc_resident)
                 .saturating_sub(mtp_fc_replaced_bf16)
         };
+        if options.qsa_cuda_select_split && !options.qsa_cuda_select {
+            return Err(ExecutorError::Manifest(
+                "--qsa-cuda-select-split requires --qsa-cuda-select".to_owned(),
+            ));
+        }
+        if options.qsa_scores_cuda_decode && !options.qsa_scores_cuda {
+            return Err(ExecutorError::Manifest(
+                "--qsa-scores-cuda-decode requires --qsa-scores-cuda".to_owned(),
+            ));
+        }
         let footprint = DeviceFootprint {
             weights: resident_weights_bytes,
             gdn_state: (layers.len() - qsa_count)
@@ -4304,6 +4328,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     flat,
                     options.qwen_slim_scratch,
                     options.qsa_cuda_select,
+                    options.qsa_cuda_select_split,
                 )
             } else {
                 0
@@ -4404,6 +4429,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 flat,
                 options.qwen_slim_scratch,
                 options.qsa_cuda_select,
+                options.qsa_cuda_select_split,
             )?)
         } else {
             None
@@ -5679,9 +5705,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 has_gdn,
                 qsa_decode_fast: options.qsa_decode_fast,
                 qsa_prep_overlap: options.qsa_prep_overlap,
+                qsa_cuda_select_split: options.qsa_cuda_select_split,
                 qsa_prefill_fast: options.qsa_prefill_fast,
                 qsa_decode_cuda: options.qsa_decode_cuda,
                 qsa_decode_cuda_splits: options.qsa_decode_cuda_splits.unwrap_or_default(),
+                qsa_scores_cuda_decode: options.qsa_scores_cuda_decode,
                 gdn_cuda,
                 gdn_chunk_cuda,
                 qkvz_bf16,
@@ -8537,15 +8565,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     qsa::default_splits(tokens, qsa.max_position)
                 };
-                let scores_tokens = if max_visible as usize > BLOCK_TOPK {
-                    if self.qsa_decode_fast {
-                        qsa::score_rows_fast(max_visible, qsa.max_context as u32, true, false)
-                    } else {
-                        qsa.max_context as u32 / COMPRESS_RATIO as u32
-                    }
-                } else {
-                    0
-                };
+                let scores_tokens =
+                    self.qsa_decode_scores_tokens(max_visible, qsa.max_context as u32, true);
                 let selector = if self.qsa_cuda.is_some() {
                     qsa::Selector::Single
                 } else {
@@ -8570,7 +8591,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             qsa_scores_tokens,
             qsa_selector,
             qsa_decode_cuda,
-            qsa_contiguous_pages: (self.qsa_decode_fast || qsa_decode_cuda)
+            qsa_contiguous_pages: (self.qsa_decode_fast
+                || qsa_decode_cuda
+                || self.qsa_scores_cuda_decode)
                 && staged.qsa_contiguous_pages,
             qsa_uniform_five: self.qsa_decode_fast && staged.qsa_uniform_five,
             qsa_extended_ring: staged.qsa_extended_ring,
@@ -8709,6 +8732,28 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .is_some_and(|b| b.has_chain_link() || b.has_chain_link_v2())
     }
 
+    /// Graph-bucketed (or eager) decode score-block visibility (`scores_tokens`),
+    /// shared identically across `GraphKey`, `MtpChainGraphKey`, `qsa_index_scores`
+    /// decode CUDA launch grid, and `--qsa-cuda-select-split` dispatch threshold.
+    fn qsa_decode_scores_tokens(
+        &self,
+        max_visible: u32,
+        max_context: u32,
+        cuda_graph: bool,
+    ) -> u32 {
+        if max_visible as usize > BLOCK_TOPK {
+            if self.qsa_decode_fast || self.qsa_scores_cuda_decode {
+                qsa::score_rows_fast(max_visible, max_context, cuda_graph, false)
+            } else if cuda_graph {
+                max_context / COMPRESS_RATIO as u32
+            } else {
+                max_visible
+            }
+        } else {
+            0
+        }
+    }
+
     /// QSA decode graph-bucket tuple `(splits, scores_tokens, selector, decode_cuda)`
     /// for `(tokens, max_position)` under `StepKind::GenerationDecode`.
     fn qsa_decode_bucket_for_pos(
@@ -8725,15 +8770,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     qsa::default_splits(tokens, max_position)
                 };
-                let scores_tokens = if max_visible as usize > BLOCK_TOPK {
-                    if self.qsa_decode_fast {
-                        qsa::score_rows_fast(max_visible, qsa.max_context as u32, true, false)
-                    } else {
-                        qsa.max_context as u32 / COMPRESS_RATIO as u32
-                    }
-                } else {
-                    0
-                };
+                let scores_tokens =
+                    self.qsa_decode_scores_tokens(max_visible, qsa.max_context as u32, true);
                 let selector = if self.qsa_cuda.is_some() {
                     qsa::Selector::Single
                 } else {
@@ -9111,7 +9149,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qsa_scores_tokens,
                 qsa_selector,
                 qsa_decode_cuda,
-                qsa_contiguous_pages: (self.qsa_decode_fast || qsa_decode_cuda)
+                qsa_contiguous_pages: (self.qsa_decode_fast
+                    || qsa_decode_cuda
+                    || self.qsa_scores_cuda_decode)
                     && staged_absorb.qsa_contiguous_pages,
                 marlin_dense_fast_decode: self
                     .marlin_dense
@@ -11592,10 +11632,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             scratch.selector(self.step_kind.get())
         };
-        let mut ops =
-            qsa::attention_ops_with_fast(&step, self.qsa_decode_fast, self.max_flat_rows)?
-                .into_iter()
-                .peekable();
+        let mut ops = qsa::attention_ops_with_fast(
+            &step,
+            self.qsa_decode_fast || self.qsa_scores_cuda_decode,
+            self.max_flat_rows,
+        )?
+        .into_iter()
+        .peekable();
         while let Some(op) = ops.next() {
             let qsa::Op::Launch {
                 kernel,
@@ -11651,20 +11694,82 @@ impl<'ctx> Layer0Executor<'ctx> {
             {
                 let caches = self.states[position].qsa().expect("a QSA layer");
                 let score_stride = (scratch.max_context / COMPRESS_RATIO) as i32;
-                let cuda_args = [
-                    caches.scores.as_arg(),
-                    score_stride.into(),
-                    scratch.positions.as_arg(),
-                    caches.selection.as_arg(),
-                ];
-                self.timed(
-                    || qsa_cuda::SELECT_KERNEL.to_owned(),
-                    || {
-                        self.stream
-                            .launch(qsa_cuda.function(), qsa_cuda.config(m), &cuda_args)
-                            .map_err(ExecutorError::from)
-                    },
-                )?;
+                let decode_scores_tokens = self.qsa_decode_scores_tokens(
+                    qsa::visible_blocks(step.max_position),
+                    step.max_context,
+                    step.cuda_graph,
+                );
+                if !step.prefill
+                    && self.qsa_cuda_select_split
+                    && qsa_cuda.has_split()
+                    && m <= qsa_cuda::MAX_SPLIT_ROWS as u32
+                    && decode_scores_tokens >= qsa_cuda::SPLIT_MIN_SCORES_TOKENS
+                {
+                    let split_scratch = scratch
+                        .select_split
+                        .as_ref()
+                        .expect("QsaCudaSplitScratch allocated when qsa_cuda_select_split is on");
+                    let splits = qsa_cuda::split_count(m);
+                    let hist_args = [
+                        caches.scores.as_arg(),
+                        score_stride.into(),
+                        scratch.positions.as_arg(),
+                        split_scratch.global_hist.as_arg(),
+                    ];
+                    let thresh_args = [
+                        scratch.positions.as_arg(),
+                        split_scratch.global_hist.as_arg(),
+                        split_scratch.meta.as_arg(),
+                    ];
+                    let compact_args = [
+                        caches.scores.as_arg(),
+                        score_stride.into(),
+                        scratch.positions.as_arg(),
+                        split_scratch.meta.as_arg(),
+                        split_scratch.cand_keys.as_arg(),
+                        split_scratch.cand_idx.as_arg(),
+                    ];
+                    let finalize_args = [
+                        caches.scores.as_arg(),
+                        score_stride.into(),
+                        scratch.positions.as_arg(),
+                        split_scratch.meta.as_arg(),
+                        split_scratch.cand_keys.as_arg(),
+                        split_scratch.cand_idx.as_arg(),
+                        caches.selection.as_arg(),
+                    ];
+                    self.timed(
+                        || qsa_cuda::SELECT_SPLIT_HIST_KERNEL.to_owned(),
+                        || qsa_cuda.launch_split_hist(&self.stream, m, splits, &hist_args),
+                    )?;
+                    self.timed(
+                        || qsa_cuda::SELECT_SPLIT_THRESH_KERNEL.to_owned(),
+                        || qsa_cuda.launch_split_thresh(&self.stream, m, &thresh_args),
+                    )?;
+                    self.timed(
+                        || qsa_cuda::SELECT_SPLIT_COMPACT_KERNEL.to_owned(),
+                        || qsa_cuda.launch_split_compact(&self.stream, m, splits, &compact_args),
+                    )?;
+                    self.timed(
+                        || qsa_cuda::SELECT_SPLIT_FINALIZE_KERNEL.to_owned(),
+                        || qsa_cuda.launch_split_finalize(&self.stream, m, &finalize_args),
+                    )?;
+                } else {
+                    let cuda_args = [
+                        caches.scores.as_arg(),
+                        score_stride.into(),
+                        scratch.positions.as_arg(),
+                        caches.selection.as_arg(),
+                    ];
+                    self.timed(
+                        || qsa_cuda::SELECT_KERNEL.to_owned(),
+                        || {
+                            self.stream
+                                .launch(qsa_cuda.function(), qsa_cuda.config(m), &cuda_args)
+                                .map_err(ExecutorError::from)
+                        },
+                    )?;
+                }
                 continue;
             }
             if kernel == "qsa_select"
@@ -11674,7 +11779,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.launch_parallel_qsa_selector(scratch, caches, &step, leaves)?;
                 continue;
             }
-            if step.prefill
+            if (step.prefill || self.qsa_scores_cuda_decode)
                 && kernel == "qsa_index_scores"
                 && let Some(scores_cuda) = &self.qsa_scores_cuda
             {
@@ -11682,7 +11787,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let page_stride = (scratch.max_context / PAGE) as i32;
                 let scores_stride = (scratch.max_context / COMPRESS_RATIO) as i32;
                 let direct_pages = i32::from(staged.qsa_contiguous_pages);
-                let max_visible = qsa::visible_blocks(step.max_position);
                 let cuda_args = [
                     scratch.index_query.as_arg(),
                     caches.compressed.as_arg(),
@@ -11695,10 +11799,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (m as i32).into(),
                     direct_pages.into(),
                 ];
-                self.timed(
-                    || qsa_scores_cuda::SCORES_M16_KERNEL.to_owned(),
-                    || scores_cuda.launch_scores(&self.stream, m, max_visible, &cuda_args),
-                )?;
+                if step.prefill {
+                    let max_visible = qsa::visible_blocks(step.max_position);
+                    self.timed(
+                        || qsa_scores_cuda::SCORES_M16_KERNEL.to_owned(),
+                        || scores_cuda.launch_scores(&self.stream, m, max_visible, &cuda_args),
+                    )?;
+                } else {
+                    let kernel_name = scores_cuda.decode_kernel_name(m);
+                    self.timed(
+                        || kernel_name.to_owned(),
+                        || scores_cuda.launch_scores_decode(&self.stream, m, n, &cuda_args),
+                    )?;
+                }
                 continue;
             }
             let use_decode_cuda = !step.prefill && self.use_qsa_decode_cuda(step.max_position);
@@ -15288,6 +15401,8 @@ struct QsaScratch<'ctx> {
     select_scratch: DeviceBuffer<'ctx, f32>,
     // Layers enqueue on one stream. The next layer reuses both run buffers.
     select_runs: Vec<DeviceBuffer<'ctx, i64>>,
+    /// Wave Q31 `--qsa-cuda-select-split` scratch (~0.72 MiB when enabled, None/0 B when off).
+    select_split: Option<qsa_cuda::QsaCudaSplitScratch<'ctx>>,
     report_parallel: Cell<bool>,
     report_full80_score: Cell<bool>,
     report_full80_attention: Cell<bool>,
@@ -15336,9 +15451,15 @@ impl<'ctx> QsaScratch<'ctx> {
         flat: usize,
         slim: bool,
         qsa_cuda_select: bool,
+        qsa_cuda_select_split: bool,
     ) -> usize {
         let partial_slots = Self::partial_slots_for(flat, slim);
         let select_elems = Self::select_scratch_elements(max_context, flat, slim, qsa_cuda_select);
+        let split_bytes = if qsa_cuda_select_split {
+            qsa_cuda::QsaCudaSplitScratch::device_bytes()
+        } else {
+            0
+        };
         2 * (flat * (qsa::QKV_INDEX_ROWS + qsa::ATTENTION_WIDTH + qsa::INDEX_HEADS * INDEX_DIM)
             + max_context * crate::reference::qsa::ROTARY_DIM)
             + 4 * (partial_slots * (qsa::ATTENTION_WIDTH + qsa::NUM_HEADS)
@@ -15347,6 +15468,7 @@ impl<'ctx> QsaScratch<'ctx> {
                 + MAX_REQUESTS
                 + MAX_REQUESTS * max_context / PAGE)
             + parallel_elements.iter().sum::<usize>() * size_of::<i64>()
+            + split_bytes
     }
 
     fn new(
@@ -15357,10 +15479,14 @@ impl<'ctx> QsaScratch<'ctx> {
         flat: usize,
         slim: bool,
         qsa_cuda_select: bool,
+        qsa_cuda_select_split: bool,
     ) -> Result<Self, ExecutorError> {
         let rotary = crate::reference::qsa::ROTARY_DIM;
         let partial_slots = Self::partial_slots_for(flat, slim);
         let select_elems = Self::select_scratch_elements(max_context, flat, slim, qsa_cuda_select);
+        let select_split = qsa_cuda_select_split
+            .then(|| qsa_cuda::QsaCudaSplitScratch::new(ctx, stream))
+            .transpose()?;
         let scratch = Self {
             max_context,
             max_position: 0,
@@ -15377,6 +15503,7 @@ impl<'ctx> QsaScratch<'ctx> {
                 .filter(|&elements| elements != 0)
                 .map(|elements| ctx.allocate(elements))
                 .collect::<Result<_, _>>()?,
+            select_split,
             report_parallel: Cell::new(false),
             report_full80_score: Cell::new(false),
             report_full80_attention: Cell::new(false),

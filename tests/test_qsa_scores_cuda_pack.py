@@ -16,6 +16,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 SAMPLE_PTXAS_CLEAN = """\
 ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function 'qsa_index_scores_m8_cuda' for 'sm_80'
+ptxas info    : Function properties for qsa_index_scores_m8_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, 12880 bytes smem, 392 bytes cmem[0]
 ptxas info    : Compiling entry function 'qsa_index_scores_m16_cuda' for 'sm_80'
 ptxas info    : Function properties for qsa_index_scores_m16_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
@@ -188,13 +192,17 @@ class QsaScoresCudaPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / qsa_scores_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 2)
+            self.assertEqual(len(manifest["kernels"]), 3)
             self.assertEqual(
                 [k["name"] for k in manifest["kernels"]],
-                ["qsa_index_scores_m16_cuda", "qsa_index_scores_m32_cuda"],
+                [
+                    "qsa_index_scores_m8_cuda",
+                    "qsa_index_scores_m16_cuda",
+                    "qsa_index_scores_m32_cuda",
+                ],
             )
             for kernel, expected_bm, expected_regs, expected_smem in zip(
-                manifest["kernels"], (16, 32), (64, 104), (17040, 25360), strict=True
+                manifest["kernels"], (8, 16, 32), (48, 64, 104), (12880, 17040, 25360), strict=True
             ):
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["hidden_arguments"], [])
@@ -234,7 +242,7 @@ class QsaScoresCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 2 kernels", proc.stdout)
+            self.assertIn("wrote 3 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -291,20 +299,29 @@ class QsaScoresCudaPackTest(unittest.TestCase):
             )
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(payload["kernels"], ["qsa_index_scores_m16_cuda", "qsa_index_scores_m32_cuda"])
-            self.assertEqual(payload["parity_m_values"], [1, 5, 16, 17, 80, 160, 256])
-            self.assertEqual(payload["bench_m_values"], [80, 160, 256])
+            self.assertEqual(
+                payload["kernels"],
+                [
+                    "qsa_index_scores_m8_cuda",
+                    "qsa_index_scores_m16_cuda",
+                    "qsa_index_scores_m32_cuda",
+                ],
+            )
+            self.assertEqual(payload["parity_m_values"], [1, 2, 5, 6, 7, 8, 16, 17, 80, 160, 256])
+            self.assertEqual(payload["bench_m_values"], [1, 5, 7, 80, 160, 256])
             self.assertEqual([d["name"] for d in payload["depths"]], ["8k", "96k", "185k"])
-            self.assertEqual(len(payload["benchmark_matrix"]), 9)
+            self.assertEqual(len(payload["benchmark_matrix"]), 18)
             self.assertEqual(payload["geometry"]["PAGE"], 64)
             self.assertEqual(payload["geometry"]["CPAGE"], 16)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_sm80_cuda_source_safety_invariants(self):
         src = qsa_scores_cuda.SOURCE_FILE.read_text(encoding="utf-8")
-        # Both entry points present with C linkage and launch bounds.
+        # All three entry points present with C linkage and launch bounds.
+        self.assertIn("qsa_index_scores_m8_cuda", src)
         self.assertIn("qsa_index_scores_m16_cuda", src)
         self.assertIn("qsa_index_scores_m32_cuda", src)
+        self.assertIn('extern "C" __global__ void __launch_bounds__(128, 6) qsa_index_scores_m8_cuda', src)
         self.assertIn('extern "C" __global__ void __launch_bounds__', src)
         # All __shared__ declarations carry alignas(16).
         shared_lines = [line.strip() for line in src.splitlines() if "__shared__" in line]
@@ -393,11 +410,20 @@ class QsaScoresCudaPackTest(unittest.TestCase):
         ]
 
         scenarios = [
-            # Singleton partial tail (visible % 64 != 0) across M = 1, 5, 17, 33
-            ("singleton_m1_dp1", [303], [0], True),
-            ("singleton_m5_dp0", [255, 256, 257, 258, 259], [0, 0, 0, 0, 0], False),
+            # Singleton partial tail (visible % 64 != 0) across M = 1, 2, 5, 6, 7, 8, 17
+            ("singleton_m1_vis0_dp1", [0], [0], True),
+            ("singleton_m1_vis1_dp1", [3], [0], True),
+            ("singleton_m2_vis63_dp0", [250, 251], [0, 0], False),
+            ("singleton_m5_vis64_dp0", [251, 252, 253, 254, 255], [0, 0, 0, 0, 0], False),
+            ("singleton_m6_dp1", [255, 256, 257, 258, 259, 260], [0] * 6, True),
+            ("singleton_m7_dp1", [300 + i for i in range(7)], [0] * 7, True),
+            ("singleton_m7_dp0", [300 + i for i in range(7)], [0] * 7, False),
+            ("singleton_m8_dp1", [400 + i for i in range(8)], [0] * 8, True),
             ("singleton_m17_dp1", [240 + i for i in range(17)], [0] * 17, True),
-            # Varlen multi-request straddling BLOCK_M=16 and BLOCK_M=32 boundaries + zero visible
+            # Mixed requests inside one BLOCK_M=8 decode tile
+            ("varlen_m7_dp1", [0, 3, 255, 259, 511, 515, 700], [0, 0, 1, 1, 2, 2, 0], True),
+            ("varlen_m7_dp0", [0, 3, 255, 259, 511, 515, 700], [0, 0, 1, 1, 2, 2, 0], False),
+            # Varlen multi-request straddling BLOCK_M=8, 16, and 32 boundaries + zero visible
             (
                 "varlen_mixed_m35_dp1",
                 [0, 2, 3, 255, 259, 511, 515, 700, 704] + [120 + 4 * i for i in range(26)],
@@ -439,6 +465,16 @@ class QsaScoresCudaPackTest(unittest.TestCase):
                 cblocks_per_slot,
                 direct_pages=direct_pages,
             )
+            sim_m8 = _simulate_tiled_cuda_kernel(
+                index_q,
+                compressed_k,
+                page_table,
+                positions,
+                token_request,
+                cblocks_per_slot,
+                block_m=8,
+                direct_pages=direct_pages,
+            )
             sim_m16 = _simulate_tiled_cuda_kernel(
                 index_q,
                 compressed_k,
@@ -459,6 +495,7 @@ class QsaScoresCudaPackTest(unittest.TestCase):
                 block_m=32,
                 direct_pages=direct_pages,
             )
+            self.assertEqual(sim_m8, ref, msg=f"{label}: m8 simulation != reference")
             self.assertEqual(sim_m16, ref, msg=f"{label}: m16 simulation != reference")
             self.assertEqual(sim_m32, ref, msg=f"{label}: m32 simulation != reference")
             # Confirm sentinel preserved beyond visible(row) for every row.

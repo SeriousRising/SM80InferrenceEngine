@@ -164,6 +164,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.qsa_cuda_select = true;
             continue;
         }
+        if argument == "--qsa-cuda-select-split" {
+            options.qsa_cuda_select_split = true;
+            continue;
+        }
         if argument == "--qsa-prefill-fast" {
             options.qsa_prefill_fast = true;
             continue;
@@ -174,6 +178,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
         }
         if argument == "--qsa-scores-cuda" {
             options.qsa_scores_cuda = true;
+            continue;
+        }
+        if argument == "--qsa-scores-cuda-decode" {
+            options.qsa_scores_cuda_decode = true;
             continue;
         }
         if argument == "--fast-draft-sampling" {
@@ -520,8 +528,14 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     if !options.qsa_decode_cuda && options.qsa_decode_cuda_splits.is_some() {
         return Err("--qsa-decode-cuda-splits requires --qsa-decode-cuda".to_owned());
     }
+    if options.qsa_cuda_select_split && !options.qsa_cuda_select {
+        return Err("--qsa-cuda-select-split requires --qsa-cuda-select".to_owned());
+    }
     if !options.qsa_scores_cuda && options.qsa_scores_cuda_kernels.is_some() {
         return Err("--qsa-scores-cuda-kernels requires --qsa-scores-cuda".to_owned());
+    }
+    if options.qsa_scores_cuda_decode && !options.qsa_scores_cuda {
+        return Err("--qsa-scores-cuda-decode requires --qsa-scores-cuda".to_owned());
     }
     if !options.fast_draft_sampling && options.topk_cuda_kernels.is_some() {
         return Err("--topk-cuda-kernels requires --fast-draft-sampling".to_owned());
@@ -1404,8 +1418,10 @@ mod tests {
             Some(std::path::PathBuf::from("qsa_prefill_cuda"))
         );
 
-        // Unit P25: --qsa-scores-cuda defaults off; --qsa-scores-cuda-kernels requires it.
+        // Unit P25 + Wave Q31: --qsa-scores-cuda-decode & --qsa-cuda-select-split default off and validate.
         assert!(!defaults.options.qsa_scores_cuda);
+        assert!(!defaults.options.qsa_scores_cuda_decode);
+        assert!(!defaults.options.qsa_cuda_select_split);
         assert!(defaults.options.qsa_scores_cuda_kernels.is_none());
         let err = parse(&[
             "--perf-step",
@@ -1415,15 +1431,29 @@ mod tests {
         .err()
         .unwrap();
         assert!(err.contains("--qsa-scores-cuda"), "{err}");
+        let err = parse(&["--perf-step", "--qsa-scores-cuda-decode"])
+            .err()
+            .unwrap();
+        assert!(err.contains("--qsa-scores-cuda"), "{err}");
+        let err = parse(&["--perf-step", "--qsa-cuda-select-split"])
+            .err()
+            .unwrap();
+        assert!(err.contains("--qsa-cuda-select"), "{err}");
         let scores_on = parse(&[
             "--perf-step",
             "--qsa-scores-cuda",
+            "--qsa-scores-cuda-decode",
             "--qsa-scores-cuda-kernels",
             "qsa_scores_cuda",
+            "--qsa-cuda-select",
+            "--qsa-cuda-select-split",
         ])
         .unwrap()
         .unwrap();
         assert!(scores_on.options.qsa_scores_cuda);
+        assert!(scores_on.options.qsa_scores_cuda_decode);
+        assert!(scores_on.options.qsa_cuda_select);
+        assert!(scores_on.options.qsa_cuda_select_split);
         assert_eq!(
             scores_on.options.qsa_scores_cuda_kernels,
             Some(std::path::PathBuf::from("qsa_scores_cuda"))

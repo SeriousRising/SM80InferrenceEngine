@@ -2328,6 +2328,8 @@ mod tests {
     fn qsa_scores_cuda_flags_default_off_and_validate() {
         let default = parse(&["--mock-engine"]).unwrap().unwrap();
         assert!(!default.engine.options.qsa_scores_cuda);
+        assert!(!default.engine.options.qsa_scores_cuda_decode);
+        assert!(!default.engine.options.qsa_cuda_select_split);
         assert!(default.engine.options.qsa_scores_cuda_kernels.is_none());
 
         let err = parse(&[
@@ -2339,15 +2341,31 @@ mod tests {
         .unwrap();
         assert!(err.contains("--qsa-scores-cuda"), "{err}");
 
+        let err = parse(&["--mock-engine", "--qsa-scores-cuda-decode"])
+            .err()
+            .unwrap();
+        assert!(err.contains("--qsa-scores-cuda"), "{err}");
+
+        let err = parse(&["--mock-engine", "--qsa-cuda-select-split"])
+            .err()
+            .unwrap();
+        assert!(err.contains("--qsa-cuda-select"), "{err}");
+
         let enabled = parse(&[
             "--mock-engine",
             "--qsa-scores-cuda",
+            "--qsa-scores-cuda-decode",
             "--qsa-scores-cuda-kernels",
             "qsa_scores_cuda",
+            "--qsa-cuda-select",
+            "--qsa-cuda-select-split",
         ])
         .unwrap()
         .unwrap();
         assert!(enabled.engine.options.qsa_scores_cuda);
+        assert!(enabled.engine.options.qsa_scores_cuda_decode);
+        assert!(enabled.engine.options.qsa_cuda_select);
+        assert!(enabled.engine.options.qsa_cuda_select_split);
         assert_eq!(
             enabled.engine.options.qsa_scores_cuda_kernels,
             Some(std::path::PathBuf::from("qsa_scores_cuda"))

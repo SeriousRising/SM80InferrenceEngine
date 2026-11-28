@@ -414,9 +414,11 @@ pub const ENGINE_USAGE: &str = "\
  --qsa-prep-overlap           Wave Q23b opt-in secondary-stream overlap of decode qsa_qk_norm_rope_cache and qsa_index_prep (0 B extra VRAM; default off)\n\
  --gdn-decode-fast            Wave Q21 opt-in SM80 CUDA GDN decode fusion (gdn_conv_prepare_ba_cuda + gdn_gated_rms_norm_cuda; requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
+ --qsa-cuda-select-split      Wave Q31 opt-in 4-kernel multi-CTA split-block QSA decode selector for M<=16 && scores_tokens>=8192 (requires --qsa-cuda-select; ~0.72 MiB scratch when on, 0 B when off)\n\
  --qsa-prefill-fast           Unit P14 opt-in raw SM80 CUDA Tensor-Core QSA prefill attention (--qsa-prefill-cuda-kernels DIR)\n\
  --qsa-decode-cuda            Unit P19 opt-in raw SM80 CUDA Tensor-Core QSA decode attention at max_position >= 4096 reusing qsa_prefill_cuda with static graph-safe split-K (--qsa-decode-cuda-splits auto|1|2|4|8|16; --qsa-prefill-cuda-kernels DIR)\n\
  --qsa-scores-cuda            Unit P25 opt-in raw SM80 CUDA BF16 Tensor-Core tiled QSA prefill index scorer (--qsa-scores-cuda-kernels DIR)\n\
+ --qsa-scores-cuda-decode     Wave Q31 opt-in raw SM80 CUDA Tensor-Core QSA decode index scorer (m8 for M<=8, m16 for M>8; requires --qsa-scores-cuda; 0 B extra VRAM; default off)\n\
  --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)\n\
  --fast-pipeline-stage        fused PLE gather+dequant, zero-waste H2D staging, overlapped rank-0 host staging, parallel rank-0 commit, and persistent device-1 worker (opt-in; bit-exact)\n\
  --fast-ple-stage             Unit P26v2 opt-in parallel PLE+embedding host staging pool, 2-thread async speculative prefetch, parallel prefill madvise, and x86_64 L1 software prefetching (opt-in; bit-exact; default off)\n\
@@ -492,9 +494,11 @@ impl EngineConfig {
             "--qsa-prep-overlap" => self.options.qsa_prep_overlap = true,
             "--gdn-decode-fast" => self.options.gdn_decode_fast = true,
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
+            "--qsa-cuda-select-split" => self.options.qsa_cuda_select_split = true,
             "--qsa-prefill-fast" => self.options.qsa_prefill_fast = true,
             "--qsa-decode-cuda" => self.options.qsa_decode_cuda = true,
             "--qsa-scores-cuda" => self.options.qsa_scores_cuda = true,
+            "--qsa-scores-cuda-decode" => self.options.qsa_scores_cuda_decode = true,
             "--shared-int8" => self.options.shared_int8 = true,
             "--fast-pipeline-stage" => self.options.fast_pipeline_stage = true,
             "--fast-ple-stage" => {
@@ -1522,8 +1526,14 @@ impl EngineConfig {
         if !self.options.qsa_decode_cuda && self.options.qsa_decode_cuda_splits.is_some() {
             return Err("--qsa-decode-cuda-splits requires --qsa-decode-cuda".to_owned());
         }
+        if self.options.qsa_cuda_select_split && !self.options.qsa_cuda_select {
+            return Err("--qsa-cuda-select-split requires --qsa-cuda-select".to_owned());
+        }
         if !self.options.qsa_scores_cuda && self.options.qsa_scores_cuda_kernels.is_some() {
             return Err("--qsa-scores-cuda-kernels requires --qsa-scores-cuda".to_owned());
+        }
+        if self.options.qsa_scores_cuda_decode && !self.options.qsa_scores_cuda {
+            return Err("--qsa-scores-cuda-decode requires --qsa-scores-cuda".to_owned());
         }
         if !self.options.gdn_kernels.uses_gdn_cuda() && self.options.gdn_cuda_kernels.is_some() {
             return Err(
@@ -9483,8 +9493,10 @@ mod tests {
             Some(PathBuf::from("qsa_prefill_cuda"))
         );
 
-        // Unit P25: default off, opt-in flag + optional qsa-scores-cuda-kernels dir.
+        // Unit P25 + Wave Q31: default off, opt-in flags + validation.
         assert!(!EngineConfig::default().options.qsa_scores_cuda);
+        assert!(!EngineConfig::default().options.qsa_scores_cuda_decode);
+        assert!(!EngineConfig::default().options.qsa_cuda_select_split);
         assert!(
             EngineConfig::default()
                 .options
@@ -9506,6 +9518,46 @@ mod tests {
             p25.options.qsa_scores_cuda_kernels,
             Some(PathBuf::from("qsa_scores_cuda"))
         );
+
+        let mut q31_scores = EngineConfig::default();
+        assert!(
+            q31_scores
+                .apply("--qsa-scores-cuda-decode", &mut std::iter::empty())
+                .unwrap()
+        );
+        assert!(
+            q31_scores
+                .finish()
+                .unwrap_err()
+                .contains("--qsa-scores-cuda")
+        );
+        assert!(
+            q31_scores
+                .apply("--qsa-scores-cuda", &mut std::iter::empty())
+                .unwrap()
+        );
+        q31_scores.finish().unwrap();
+        assert!(q31_scores.options.qsa_scores_cuda_decode);
+
+        let mut q31_split = EngineConfig::default();
+        assert!(
+            q31_split
+                .apply("--qsa-cuda-select-split", &mut std::iter::empty())
+                .unwrap()
+        );
+        assert!(
+            q31_split
+                .finish()
+                .unwrap_err()
+                .contains("--qsa-cuda-select")
+        );
+        assert!(
+            q31_split
+                .apply("--qsa-cuda-select", &mut std::iter::empty())
+                .unwrap()
+        );
+        q31_split.finish().unwrap();
+        assert!(q31_split.options.qsa_cuda_select_split);
 
         // Unit P19: --qsa-decode-cuda defaults off; strict validation on splits and kernels.
         assert!(!EngineConfig::default().options.qsa_decode_cuda);
