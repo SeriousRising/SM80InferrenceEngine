@@ -292,11 +292,11 @@ __device__ inline void MarlinDeviceU8N32(
 
       reinterpret_cast<int4*>(frag_s)[0] = sh_s[s_sh_rd];
       if constexpr (m_block_size_8) {
-        const int idx = (lane / 4) % 2;
+        const bool hi_half = ((lane / 4) & 1) != 0;
         c_scalar_t2* frag_s_h2 = reinterpret_cast<c_scalar_t2*>(frag_s);
 #pragma unroll
         for (int i = 0; i < 4; i++) {
-          frag_s_h2[i] = Cdtype::num2num2(reinterpret_cast<c_scalar_t*>(&frag_s_h2[i])[idx]);
+          frag_s_h2[i] = Cdtype::num2num2(hi_half ? frag_s_h2[i].y : frag_s_h2[i].x);
         }
       }
 
@@ -331,8 +331,8 @@ __device__ inline void MarlinDeviceU8N32(
         if (has_bias) {
           c_scalar_t2 tmp_bias = b_bias[0];
           if constexpr (m_block_size_8) {
-            tmp_bias =
-                Cdtype::num2num2(reinterpret_cast<scalar_t*>(&b_bias[0])[(lane % 8) / 4]);
+            const bool hi_half = ((lane % 8) / 4) != 0;
+            tmp_bias = Cdtype::num2num2(hi_half ? b_bias[0].y : b_bias[0].x);
           }
           res = __hadd2(res, tmp_bias);
         }
