@@ -36,6 +36,7 @@ from tools.marlin_dense import (
     FAST_DECODE_GEMM_CONFIGS,
     N32_DECODE_GEMM_CONFIGS,
     QUANTIZE_BF16_ROWS,
+    SK4_DECODE_GEMM_CONFIGS,
     build_marlin_dense,
     kernel_cache_size,
 )
@@ -58,6 +59,15 @@ N32_DECODE_SHAPES = (
     ("shared_gate_up", 1280, 2560),
 )
 N32_DECODE_MS = (1, 7, 16, 28)
+SK4_DECODE_SHAPES = (
+    ("gdn_out", 2560, 6144),
+    ("qsa_out", 2560, 4096),
+    ("mtp_fc", 2560, 2560),
+    ("shared_down_k5", 2560, 640),
+    ("edge_k4", 2560, 512),
+    ("shared_gate_up", 1280, 2560),
+)
+SK4_DECODE_MS = (1, 5, 7, 8)
 MAX_M, WIDE_M = 16, 64
 
 
@@ -70,7 +80,7 @@ def check_quantize_manifest():
     ):
         directory = Path(tmp)
         manifest = build_marlin_dense(directory, nvcc="mock")
-        assert len(manifest["kernels"]) == 27
+        assert len(manifest["kernels"]) == 28
         spec, = [k for k in manifest["kernels"] if k["name"] == QUANTIZE_BF16_ROWS]
         assert spec["entry_symbol"] == QUANTIZE_BF16_ROWS
         assert spec["cubin"] == "repack.cubin"
@@ -84,7 +94,9 @@ def check_quantize_manifest():
         ]
         by_name = {k["name"]: k for k in manifest["kernels"]}
         for name, thread_k, thread_n, threads, m8, m_blocks, stages in (
-            list(FAST_DECODE_GEMM_CONFIGS) + list(N32_DECODE_GEMM_CONFIGS)
+            list(FAST_DECODE_GEMM_CONFIGS)
+            + list(N32_DECODE_GEMM_CONFIGS)
+            + list(SK4_DECODE_GEMM_CONFIGS)
         ):
             entry = by_name[name]
             assert entry["entry_symbol"] == name
@@ -113,8 +125,17 @@ def check_quantize_manifest():
         assert re.search(rf"MARLIN_DENSE_U8_S3_ENTRY\({name},", dense_source), name
     for name, *_ in N32_DECODE_GEMM_CONFIGS:
         assert re.search(rf"MARLIN_DENSE_U8_N32_S3_ENTRY\({name},", dense_source), name
-    print("PASS BF16 row quantization + Wave Q18 s3 + Wave D5 n32 fast-decode manifest, ABI, and SM80 launch shape",
-          flush=True)
+    for name, *_ in SK4_DECODE_GEMM_CONFIGS:
+        assert re.search(rf"MARLIN_DENSE_U8_N64_SK4_S3_ENTRY\({name},", dense_source), name
+    # Wave D8: verify m8 dynamic local-array indexing is eliminated (STACK: 0).
+    template_source = (ROOT / "kernels/marlin_dense/marlin_template.h").read_text()
+    assert "reinterpret_cast<c_scalar_t*>(&frag_s_half2[i])[idx]" not in template_source
+    assert "reinterpret_cast<scalar_t*>(&b_bias[0])[(threadIdx.x % 8) / 4]" not in template_source
+    assert "reinterpret_cast<scalar_t*>(&s[0])[(threadIdx.x % 8) / 4]" not in template_source
+    print(
+        "PASS BF16 row quantization + Wave Q18 s3 + Wave D5 n32 + Wave D8 sk4 manifest, ABI, and SM80 launch shape",
+        flush=True,
+    )
 
 
 class Driver:
@@ -745,6 +766,113 @@ def check_n32_decode(driver, functions, sms, max_shared, stream, device, bench):
             )
 
 
+def check_sk4_decode(driver, functions, sms, max_shared, stream, device, bench):
+    """Wave D8: verify coalesced N=64 parallel self-cleaning Split-K=4 3-stage m8
+    decode kernel on narrow-N Qwen shapes (gdn_out, qsa_out, mtp_fc, plus k_tiles=4,5
+    edge cases) at M=1,5,7,8 against float reference, k128_n64_t128, and k128_n64_t128_s3,
+    checking bit-exact determinism, self-cleaning locks, and microbench."""
+    torch.manual_seed(20261129)
+    locks = torch.zeros(sms * 4, dtype=torch.int32, device=device)
+    c_tmp = torch.empty(sms * 4 * MAX_M * 256, dtype=torch.float32, device=device)
+    sk4_name = "marlin_dense_u8_m8_k128_n64_t128_s3_sk4"
+    s4_name = "marlin_dense_u8_m8_k128_n64_t128"
+    s3_name = "marlin_dense_u8_m8_k128_n64_t128_s3"
+    sk4_shared = functions[sk4_name][0]["shared_memory_bytes"]
+    s3_shared = functions[s3_name][0]["shared_memory_bytes"]
+    timings = []
+    for label, size_n, size_k in SK4_DECODE_SHAPES:
+        weight = torch.randint(-127, 128, (size_n, size_k), dtype=torch.int8, device=device)
+        scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
+        _, marlin_weight, marlin_scales, padded = repack(
+            driver, functions, weight, scales, sms, stream
+        )
+        dequantized = weight.to(torch.float32) * scales.to(torch.bfloat16).to(torch.float32)[:, None]
+        sk4_grid = (padded // 64) * 4
+        assert (padded // 64) * 4 * 8 * 64 <= c_tmp.numel()
+        assert (padded // 64) <= locks.numel()
+        for tokens in SK4_DECODE_MS:
+            x = (torch.rand(tokens, size_k, dtype=torch.float32, device=device) - 0.5).to(
+                torch.bfloat16
+            )
+            reference = (x.float() @ dequantized.t()).to(torch.bfloat16).float()
+
+            sk4_out = torch.full((tokens, padded), float("nan"), dtype=torch.bfloat16, device=device)
+            sk4_out2 = torch.full((tokens, padded), float("nan"), dtype=torch.bfloat16, device=device)
+            s4_out = torch.full((tokens, padded), float("nan"), dtype=torch.bfloat16, device=device)
+            s3_out = torch.full((tokens, padded), float("nan"), dtype=torch.bfloat16, device=device)
+
+            def run_once(kname, kgrid, kshared, kout):
+                launch(
+                    driver,
+                    functions,
+                    kname,
+                    (kgrid, 1, 1),
+                    128,
+                    kshared,
+                    [
+                        x.data_ptr(), marlin_weight, kout.data_ptr(), c_tmp,
+                        marlin_weight, c_tmp, marlin_scales, c_tmp, marlin_weight,
+                        tokens, padded, size_k, size_k, locks, 0, 0, 1, kshared,
+                    ],
+                    stream,
+                )
+
+            run_once(sk4_name, sk4_grid, sk4_shared, sk4_out)
+            torch.cuda.synchronize()
+            assert bool((locks == 0).all()), f"{sk4_name} {label} M={tokens}: locks not self-cleaned"
+            run_once(sk4_name, sk4_grid, sk4_shared, sk4_out2)
+            run_once(s4_name, sms, max_shared, s4_out)
+            run_once(s3_name, sms, s3_shared, s3_out)
+            torch.cuda.synchronize()
+
+            assert not torch.isnan(sk4_out).any(), f"{sk4_name} {label} M={tokens}: NaN output"
+            assert bool((locks == 0).all()), f"{sk4_name} {label} M={tokens}: locks not zero after repeat"
+            assert torch.equal(sk4_out, sk4_out2), (
+                f"{sk4_name} {label} M={tokens}: non-deterministic output across back-to-back launches"
+            )
+            actual = sk4_out[:, :size_n].float()
+            check_close(f"{sk4_name}@ref", actual, reference, size_n, tokens)
+            check_close(f"{sk4_name}@s4", actual, s4_out[:, :size_n].float(), size_n, tokens)
+            check_close(f"{sk4_name}@s3", actual, s3_out[:, :size_n].float(), size_n, tokens)
+            max_vs_s4 = (actual - s4_out[:, :size_n].float()).abs().max().item()
+            max_vs_s3 = (actual - s3_out[:, :size_n].float()).abs().max().item()
+            print(
+                f"PASS sk4 {label} [{size_n}, {size_k}] M={tokens} (grid={sk4_grid}, smem={sk4_shared}): "
+                f"bit-exact repeat, locks=0, max_vs_s4={max_vs_s4:.6g}, max_vs_s3={max_vs_s3:.6g}",
+                flush=True,
+            )
+            if bench and label in ("gdn_out", "qsa_out", "mtp_fc"):
+                def time_kernel(kname, kgrid, kshared, kout):
+                    for _ in range(5):
+                        run_once(kname, kgrid, kshared, kout)
+                    start = torch.cuda.Event(enable_timing=True)
+                    end = torch.cuda.Event(enable_timing=True)
+                    start.record()
+                    for _ in range(bench):
+                        run_once(kname, kgrid, kshared, kout)
+                    end.record()
+                    end.synchronize()
+                    return start.elapsed_time(end) * 1000 / bench
+
+                s4_us = time_kernel(s4_name, sms, max_shared, s4_out)
+                s3_us = time_kernel(s3_name, sms, s3_shared, s3_out)
+                sk4_us = time_kernel(sk4_name, sk4_grid, sk4_shared, sk4_out)
+                timings.append((label, size_n, size_k, tokens, s4_us, s3_us, sk4_us))
+        del weight, marlin_weight, dequantized
+        torch.cuda.empty_cache()
+    if timings:
+        print(
+            f"\n| shape | M | s4 (k128_n64) us | s3 us | sk4 (160 CTA) us | sk4/s4 | sk4/s3 | ({bench} reps)"
+        )
+        print("|---|---|---|---|---|---|---|")
+        for label, size_n, size_k, tokens, s4_us, s3_us, sk4_us in timings:
+            print(
+                f"| {label} [{size_n},{size_k}] | {tokens} | {s4_us:.1f} | {s3_us:.1f} | "
+                f"{sk4_us:.1f} | {sk4_us / s4_us:.3f} | {sk4_us / s3_us:.3f} |",
+                flush=True,
+            )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernels", type=Path, default=ROOT / "build/kernels/marlin_dense")
@@ -773,6 +901,9 @@ def main():
     missing_n32 = [name for name, *_ in N32_DECODE_GEMM_CONFIGS if name not in functions]
     if missing_n32:
         parser.error(f"rebuild {args.kernels} to test Wave D5 n32 kernels: {', '.join(missing_n32)}")
+    missing_sk4 = [name for name, *_ in SK4_DECODE_GEMM_CONFIGS if name not in functions]
+    if missing_sk4:
+        parser.error(f"rebuild {args.kernels} to test Wave D8 sk4 kernels: {', '.join(missing_sk4)}")
     sms = driver.attribute(args.device, 16)
     max_shared = driver.attribute(args.device, 97)
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
@@ -788,6 +919,9 @@ def main():
     print("PASS Wave Q18 fast-decode 3-stage m8 multi-CTA kernels on Qwen shapes", flush=True)
     check_n32_decode(driver, functions, sms, max_shared, stream, args.device, args.bench)
     print("PASS Wave D5 zero-lock N=32 3-stage decode/absorb kernels on narrow-N Qwen shapes",
+          flush=True)
+    check_sk4_decode(driver, functions, sms, max_shared, stream, args.device, args.bench)
+    print("PASS Wave D8 coalesced N=64 Split-K=4 3-stage decode kernel on narrow-N Qwen shapes",
           flush=True)
 
 

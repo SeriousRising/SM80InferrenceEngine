@@ -392,6 +392,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
             GEMM_CONFIGS,
             N32_DECODE_GEMM_CONFIGS,
             PREPROCESS_CONFIGS,
+            SK4_DECODE_GEMM_CONFIGS,
             build_marlin_dense,
             kernel_cache_size,
         )
@@ -428,11 +429,13 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 len(GEMM_CONFIGS)
                 + len(FAST_DECODE_GEMM_CONFIGS)
                 + len(N32_DECODE_GEMM_CONFIGS)
+                + len(SK4_DECODE_GEMM_CONFIGS)
                 + len(PREPROCESS_CONFIGS),
             )
             self.assertEqual(len(GEMM_CONFIGS), 15)
             self.assertEqual(len(FAST_DECODE_GEMM_CONFIGS), 4)
             self.assertEqual(len(N32_DECODE_GEMM_CONFIGS), 3)
+            self.assertEqual(len(SK4_DECODE_GEMM_CONFIGS), 1)
             for kernel in manifest["kernels"]:
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["hidden_arguments"], [])
@@ -440,7 +443,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(cubin).hexdigest(), kernel["sha256"])
                 self.assertTrue(all("torch" not in argument["type"] for argument in kernel["arguments"]))
             gemms = [k for k in manifest["kernels"] if k["name"].startswith("marlin_dense_u8_")]
-            self.assertEqual(len(gemms), 22)
+            self.assertEqual(len(gemms), 23)
             for gemm in gemms:
                 constexprs = gemm["constexprs"]
                 self.assertEqual(len(gemm["arguments"]), 18)
@@ -463,7 +466,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
             self.assertEqual({g["constexprs"]["STAGES"] for g in gemms}, {3, 4})
             # Every .cu entry is in the manifest and vice versa.
             source = (Path(__file__).resolve().parents[1] / "kernels/marlin_dense/marlin_dense.cu").read_text()
-            entries = set(re.findall(r"MARLIN_DENSE_U8(?:(?:_N32)?_S3)?_ENTRY\((\w+),", source))
+            entries = set(re.findall(r"MARLIN_DENSE_U8(?:(?:_N32|_N64_SK4)?_S3)?_ENTRY\((\w+),", source))
             self.assertEqual(entries, {g["name"] for g in gemms})
             for source in (Path(__file__).resolve().parents[1] / "kernels" / "marlin_dense").glob("*"):
                 if source.suffix in {".cu", ".h", ".cuh", ".hpp"}:

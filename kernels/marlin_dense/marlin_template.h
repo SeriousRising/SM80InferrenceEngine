@@ -1466,16 +1466,16 @@ __device__ inline void MarlinDevice(
                     (has_zp && dequant_skip_flop || !has_zp)) {
         c_scalar_t2 tmp_scale = s[0];
         if constexpr (m_block_size_8) {
-          tmp_scale = Cdtype::num2num2(
-              reinterpret_cast<scalar_t*>(&s[0])[(threadIdx.x % 8) / 4]);
+          const bool hi_half = ((threadIdx.x % 8) / 4) != 0;
+          tmp_scale = Cdtype::num2num2(hi_half ? s[0].y : s[0].x);
         }
         res = __hmul2(res, tmp_scale);
       }
       if (has_bias && last) {
         c_scalar_t2 tmp_bias = b_bias[0];
         if constexpr (m_block_size_8) {
-          tmp_bias = Cdtype::num2num2(
-              reinterpret_cast<scalar_t*>(&b_bias[0])[(threadIdx.x % 8) / 4]);
+          const bool hi_half = ((threadIdx.x % 8) / 4) != 0;
+          tmp_bias = Cdtype::num2num2(hi_half ? b_bias[0].y : b_bias[0].x);
         }
         res = __hadd2(res, tmp_bias);
       }
@@ -1728,13 +1728,13 @@ __device__ inline void MarlinDevice(
             reinterpret_cast<int4*>(&frag_s)[0] = sh_s[s_sh_rd + 0];
             reinterpret_cast<int4*>(&frag_s)[1] = sh_s[s_sh_rd + 4];
             if constexpr (m_block_size_8) {
-              int idx = (threadIdx.x / 4) % 2;
+              const bool hi_half = ((threadIdx.x / 4) & 1) != 0;
               c_scalar_t2* frag_s_half2 =
                   reinterpret_cast<c_scalar_t2*>(frag_s);
   #pragma unroll
               for (int i = 0; i < 8; i++) {
                 frag_s_half2[i] = Cdtype::num2num2(
-                    reinterpret_cast<c_scalar_t*>(&frag_s_half2[i])[idx]);
+                    hi_half ? frag_s_half2[i].y : frag_s_half2[i].x);
               }
             }
           }

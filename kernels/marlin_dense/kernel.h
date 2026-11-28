@@ -62,3 +62,16 @@
         has_bias != 0, use_atomic_add != 0, use_fp32_reduce != 0,              \
         max_shared_mem);                                                       \
   }
+
+// Wave D8: Coalesced N=64 parallel self-cleaning Split-K=4 3-stage SM80 m8
+// BF16/U8B128 decode instantiation (`K=128`, `N=64`, `threads=128`, `SPLIT_K=4`).
+#define MARLIN_DENSE_U8_N64_SK4_S3_ENTRY(symbol, threads, m_blocks, m8,        \
+                                         split_k, min_blocks)                  \
+  extern "C" __global__ __launch_bounds__(threads, min_blocks) void            \
+      symbol(MARLIN_DENSE_KERNEL_PARAMS) {                                     \
+    marlin::MarlinDeviceU8N64SplitK<threads, m_blocks, m8, 3, split_k>(        \
+        A, B, C, C_tmp, b_bias_ptr, a_scales_ptr, scales_ptr,                  \
+        global_scale_ptr, zp_ptr, prob_m, prob_n, prob_k, lda, locks,          \
+        has_bias != 0, use_atomic_add != 0, use_fp32_reduce != 0,              \
+        max_shared_mem);                                                       \
+  }

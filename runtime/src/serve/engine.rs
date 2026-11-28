@@ -374,11 +374,13 @@ pub const ENGINE_USAGE: &str = "\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
  --fast-draft-sampling [--topk-cuda-kernels DIR]      coalesced single-sync D2H, graphed uneven batched drafter absorb, Split-V CUDA lm_topk+argmax (opt-in; bit-exact)\n\
  --mtp-fc-w8a16               quantize MTP input fusion weights (fc_embedding/fc_hidden) to Marlin dense W8A16 and drop BF16 copies (-13 MiB VRAM; requires --mtp and --w8a16-backend marlin; default off)\n\
+ --mtp-fc-overlap             Wave D8 opt-in concurrent Layer 48 mtp.fc_embedding/fc_hidden overlap on moe_aux stream with dedicated secondary Marlin locks/c_tmp (~385 KiB on drafter; requires --mtp, --mtp-fc-w8a16, --moe-zero-copy-overlap; default off)\n\
  --mtp-single-graph           execute single-request (c1) MTP absorb+chain in one GPU graph with on-device link/sampling (sm80-serve --max-batch >= 2; requires --mtp >= 2, --cuda-graph, --fast-draft-sampling, --draft-head w8a16, --draft-vocab; default off)\n\
  --mtp-reuse-qsa-selection    Wave D3 opt-in Layer 48 QSA selection reuse across chained M=1 draft steps when visible_blocks > 512 (requires --mtp-single-graph; 100% target-lossless, 0 B extra VRAM; default off)\n\
  --marlin-dense-tiles narrow|wide  dense Marlin calls above 16 rows on 32/48/64-row tiles (default narrow)\n\
  --marlin-dense-fast-decode   Wave Q18 opt-in multi-CTA high-occupancy SM80 M<=8 dense Marlin decode tiles with exact shared memory (requires --w8a16-backend marlin; default off)\n\
  --marlin-dense-n32-decode    Wave D5 opt-in zero-lock 3-stage SM80 N=32 narrow-N dense Marlin decode/absorb tiles for M<=32 (requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
+ --marlin-dense-sk4-decode    Wave D8 opt-in coalesced N=64 parallel self-cleaning Split-K=4 3-stage SM80 m8 decode tile (160 CTAs for N=2560; requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
  --marlin-dense-decode-config auto|NAME  optional m8 tile override for --marlin-dense-fast-decode (default auto)\n\
  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=7, default off; >4 requires --gdn-kernels cuda-* --gdn-decode-fast and k8 kernels; docs/mtp.md)\n\
  --mtp-c1-drafts N            batch-aware Qwen 3.8 c1 MTP draft width (1..=7; requires --mtp; drafts N at c1 and --mtp at c2+, default off)\n\
@@ -523,8 +525,10 @@ impl EngineConfig {
             "--marlin-moe-fast" => self.options.marlin_moe_fast = true,
             "--marlin-dense-fast-decode" => self.options.marlin_dense_fast_decode = true,
             "--marlin-dense-n32-decode" => self.options.marlin_dense_n32_decode = true,
+            "--marlin-dense-sk4-decode" => self.options.marlin_dense_sk4_decode = true,
             "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
             "--mtp-fc-w8a16" => self.options.mtp_fc_w8a16 = true,
+            "--mtp-fc-overlap" => self.options.mtp_fc_overlap = true,
             "--mtp-single-graph" => self.options.mtp_single_graph = true,
             "--mtp-reuse-qsa-selection" => self.options.mtp_reuse_qsa_selection = true,
             "--cublaslt-autotune-startup" => self.options.cublaslt_autotune_startup = true,
@@ -1558,6 +1562,11 @@ impl EngineConfig {
         {
             return Err("--marlin-dense-n32-decode requires --w8a16-backend marlin".to_owned());
         }
+        if self.options.marlin_dense_sk4_decode
+            && !matches!(self.options.w8a16_backend, W8a16Backend::Marlin)
+        {
+            return Err("--marlin-dense-sk4-decode requires --w8a16-backend marlin".to_owned());
+        }
         if !self.options.int8_projections.is_empty()
             && !matches!(self.options.w8a16_backend, W8a16Backend::Marlin)
         {
@@ -1763,6 +1772,20 @@ impl EngineConfig {
             }
             if !matches!(self.options.w8a16_backend, W8a16Backend::Marlin) {
                 return Err("--mtp-fc-w8a16 requires --w8a16-backend marlin".to_owned());
+            }
+        }
+        if self.options.mtp_fc_overlap {
+            if inkling2 {
+                return Err("--mtp-fc-overlap is not supported for Inkling2/DSpark".to_owned());
+            }
+            if self.mtp == 0 {
+                return Err("--mtp-fc-overlap requires --mtp".to_owned());
+            }
+            if !self.options.mtp_fc_w8a16 {
+                return Err("--mtp-fc-overlap requires --mtp-fc-w8a16".to_owned());
+            }
+            if !self.options.moe_zero_copy_overlap {
+                return Err("--mtp-fc-overlap requires --moe-zero-copy-overlap".to_owned());
             }
         }
         if self.options.mtp_reuse_qsa_selection && !self.options.mtp_single_graph {
@@ -2435,6 +2458,7 @@ fn mtp_drafter_options(
         qwen_fused_mlp_tc: config.options.qwen_fused_mlp_tc,
         small_gemm_cuda_kernels: config.options.small_gemm_cuda_kernels.clone(),
         mtp_fc_w8a16: config.options.mtp_fc_w8a16,
+        mtp_fc_overlap: config.options.mtp_fc_overlap,
         mtp_single_graph: batched_drafter && config.options.mtp_single_graph,
         mtp_reuse_qsa_selection: batched_drafter && config.options.mtp_reuse_qsa_selection,
         ..config.options.clone()
@@ -2529,6 +2553,7 @@ fn load_engine_with(
         fast_ple_stage: config.fast_ple_stage || config.options.fast_ple_stage,
         pp_peer_double_buffer: config.pp_peer_double_buffer || config.options.pp_peer_double_buffer,
         mtp_fc_w8a16: false,
+        mtp_fc_overlap: false,
         mtp_single_graph: false,
         mtp_reuse_qsa_selection: false,
         ..config.options.clone()
@@ -2585,6 +2610,7 @@ fn load_engine_with(
                 fast_ple_stage: false,
                 pp_peer_double_buffer: false,
                 mtp_fc_w8a16: false,
+                mtp_fc_overlap: false,
                 mtp_single_graph: false,
                 mtp_reuse_qsa_selection: false,
                 defer_replaced_lm_head_drop: defer_lm_head_drop,
@@ -10168,6 +10194,64 @@ mod tests {
             q24_drafter_non_batched.marlin_dense_tiles,
             MarlinDenseTiles::Wide
         );
+
+        // Wave D8: --marlin-dense-sk4-decode and --mtp-fc-overlap (default off, validated, propagated).
+        assert!(!EngineConfig::default().options.marlin_dense_sk4_decode);
+        assert!(!EngineConfig::default().options.mtp_fc_overlap);
+        for flag in ["--marlin-dense-sk4-decode", "--mtp-fc-overlap"] {
+            assert!(
+                ENGINE_USAGE.lines().any(|line| {
+                    line.trim_start().starts_with(flag) && line.contains("default off")
+                }),
+                "{flag} missing from ENGINE_USAGE"
+            );
+        }
+        assert!(apply_all(&["--marlin-dense-sk4-decode"]).is_err());
+        assert!(apply_all(&["--mtp-fc-overlap"]).is_err());
+        assert!(
+            apply_all(&[
+                "--mtp",
+                "4",
+                "--mtp-package",
+                "mtp.qep",
+                "--w8a16-backend",
+                "marlin",
+                "--moe-zero-copy-overlap",
+                "--mtp-fc-overlap",
+            ])
+            .is_err()
+        );
+        assert!(
+            apply_all(&[
+                "--mtp",
+                "4",
+                "--mtp-package",
+                "mtp.qep",
+                "--w8a16-backend",
+                "marlin",
+                "--mtp-fc-w8a16",
+                "--mtp-fc-overlap",
+            ])
+            .is_err()
+        );
+        let d8 = apply_all(&[
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--w8a16-backend",
+            "marlin",
+            "--moe-zero-copy-overlap",
+            "--marlin-dense-sk4-decode",
+            "--mtp-fc-w8a16",
+            "--mtp-fc-overlap",
+        ])
+        .unwrap();
+        assert!(d8.options.marlin_dense_sk4_decode);
+        assert!(d8.options.mtp_fc_overlap);
+        let d8_drafter = mtp_drafter_options(&d8, None, None, true);
+        assert!(d8_drafter.marlin_dense_sk4_decode);
+        assert!(d8_drafter.mtp_fc_overlap);
 
         // Unit P14: default off, opt-in flag + optional qsa-prefill-cuda-kernels dir.
         assert!(!EngineConfig::default().options.qsa_prefill_fast);
