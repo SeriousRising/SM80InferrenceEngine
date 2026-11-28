@@ -11,6 +11,7 @@ use super::super::ExecutorError;
 use super::super::grid::Grid;
 use super::super::manifest::{KernelManifest, KernelSpec, VerifiedCubins, verify_cubins};
 use super::super::marlin::MarlinLaunch;
+use super::super::marlin::{DUAL_W13_GLOBAL_SCALE_KEY, parse_dual_w13_global_scale};
 use super::super::marlin_fast::{M64_KERNEL_NAMES, MarlinFastBackend, m64_ctas_per_sm};
 
 use super::{
@@ -430,6 +431,7 @@ struct MarlinGemmConfig {
 pub(crate) struct Inkling2Kernels<'ctx> {
     sms: i32,
     max_shared: i32,
+    nvfp4_dual_global_scale: bool,
     nvfp4_gemms: Vec<MarlinGemmConfig>,
     nvfp4_fast: Option<MarlinFastBackend<'ctx>>,
     mxfp8_gemms: Vec<MarlinGemmConfig>,
@@ -570,6 +572,23 @@ impl<'ctx> Inkling2Kernels<'ctx> {
                 validate_nvfp4_gemm_config(spec, max_shared - 512)?;
             }
         }
+        let nvfp4_dual_global_scale = parse_dual_w13_global_scale(
+            nvfp4_manifest
+                .kernels
+                .iter()
+                .find(|spec| spec.name == "marlin_nvfp4_process_global_scales")
+                .expect("validated marlin_nvfp4_process_global_scales"),
+        )?;
+        for spec in &nvfp4_manifest.kernels {
+            if NVFP4_GEMM_NAMES.contains(&spec.name.as_str())
+                && parse_dual_w13_global_scale(spec)? != nvfp4_dual_global_scale
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "marlin_moe kernel {} disagrees with marlin_nvfp4_process_global_scales on {DUAL_W13_GLOBAL_SCALE_KEY}",
+                    spec.name
+                )));
+            }
+        }
         let fast = dirs
             .marlin_moe_fast
             .as_ref()
@@ -646,6 +665,15 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         let nvfp4_fast = fast
             .map(|prepared| MarlinFastBackend::load_prepared(ctx, prepared, sms))
             .transpose()?;
+        if let Some(fast) = &nvfp4_fast
+            && fast.has_dual_w13_global_scale() != nvfp4_dual_global_scale
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "marlin_moe (dual_w13_global_scale={nvfp4_dual_global_scale}) and marlin_moe_fast \
+                 (dual_w13_global_scale={}) disagree on the NVFP4 global-scale layout; rebuild both packs together",
+                fast.has_dual_w13_global_scale(),
+            )));
+        }
         let (moe_specs, moe_fns) = load_native_pack(
             ctx,
             moe_manifest,
@@ -691,6 +719,7 @@ impl<'ctx> Inkling2Kernels<'ctx> {
         Ok(Self {
             sms,
             max_shared,
+            nvfp4_dual_global_scale,
             nvfp4_gemms,
             nvfp4_fast,
             mxfp8_gemms,
@@ -701,6 +730,10 @@ impl<'ctx> Inkling2Kernels<'ctx> {
 
     pub(crate) fn sms(&self) -> i32 {
         self.sms
+    }
+
+    pub(super) fn has_dual_w13_global_scale(&self) -> bool {
+        self.nvfp4_dual_global_scale
     }
 
     pub(crate) fn function(&self, name: &str) -> &Function<'ctx> {

@@ -174,12 +174,18 @@ def build_marlin(out: Path, nvcc: str | None = None) -> dict[str, Any]:
                 "THREADS": threads,
                 "STAGES": 4,
                 "GROUP_BLOCKS": 1,
+                "dual_w13_global_scale": 1,
             },
         )
         entry["sha256"] = digests["marlin_moe.cubin"]
         kernels.append(entry)
     for name, args, warps, shared in PREPROCESS_CONFIGS:
-        entry = kernel_entry(name, "repack.cubin", args, warps, shared)
+        constexprs = (
+            {"dual_w13_global_scale": 1}
+            if name == "marlin_nvfp4_process_global_scales"
+            else None
+        )
+        entry = kernel_entry(name, "repack.cubin", args, warps, shared, constexprs)
         entry["sha256"] = digests["repack.cubin"]
         kernels.append(entry)
 

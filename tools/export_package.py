@@ -516,9 +516,10 @@ def _bf16_matrix(source):
 def _quantized_experts(package_prefix, gate_up, down, experts, intermediate, hidden, group_size):
     """Package tensors for BF16 stacked experts, quantized per expert/projection.
 
-    `gate_up` rows are [gate; up] per expert (fused checkpoint order); each
-    half gets its own global scale, matching the checkpoint NVFP4 layout
-    (w13 global shape (experts, 2))."""
+    `gate_up` rows are [gate; up] per expert (fused checkpoint order); both
+    halves share one per-expert global scale stored in both `[expert, 0]` and
+    `[expert, 1]`, matching ModelOpt's equal-scale NVFP4 contract while
+    preserving the `(experts, 2)` tensor shape and layout."""
     import numpy as np
 
     gate_up_values = _bf16_matrix(gate_up)
@@ -531,12 +532,11 @@ def _quantized_experts(package_prefix, gate_up, down, experts, intermediate, hid
     w2_globals = np.empty((experts,), dtype=np.float32)
     for expert in range(experts):
         fused = gate_up_values[expert]
-        for half, part in enumerate((fused[:intermediate], fused[intermediate:])):
-            packed, scales, global_scale = quantize_nvfp4(part, group_size)
-            rows = slice(half * intermediate, (half + 1) * intermediate)
-            w13[expert, rows] = packed
-            w13_scales[expert, rows] = scales
-            w13_globals[expert, half] = global_scale
+        packed, scales, global_scale = quantize_nvfp4(fused, group_size)
+        w13[expert] = packed
+        w13_scales[expert] = scales
+        w13_globals[expert, 0] = global_scale
+        w13_globals[expert, 1] = global_scale
         packed, scales, global_scale = quantize_nvfp4(down_values[expert], group_size)
         w2[expert] = packed
         w2_scales[expert] = scales

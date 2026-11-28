@@ -201,6 +201,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                         "THREADS": threads,
                         "STAGES": stages,
                         "GROUP_BLOCKS": 1,
+                        "dual_w13_global_scale": 1,
                         **({"FUSE_SWIGLU": 1} if kernel["name"].endswith("_swiglu") else {}),
                     },
                 )
@@ -249,6 +250,19 @@ class MarlinMoeFastPackTest(unittest.TestCase):
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
+            # Verify marlin_moe manifest also declares dual_w13_global_scale=1 on all GEMMs
+            # and marlin_nvfp4_process_global_scales.
+            stock_dir = tmp_path / "marlin_moe"
+            stock_manifest = marlin_moe.build_marlin(stock_dir, nvcc=str(fake_nvcc))
+            stock_by_name = {k["name"]: k for k in stock_manifest["kernels"]}
+            for name, *_ in marlin_moe.GEMM_CONFIGS:
+                self.assertEqual(stock_by_name[name]["constexprs"]["dual_w13_global_scale"], 1)
+            self.assertEqual(
+                stock_by_name["marlin_nvfp4_process_global_scales"]["constexprs"],
+                {"dual_w13_global_scale": 1},
+            )
+            self.assertEqual(stock_by_name["marlin_repack_nvfp4"]["constexprs"], {})
+
     @unittest.skipUnless(os.environ.get("NVCC"), "set NVCC to compile for SM80 and read ptxas -v")
     def test_sm80_build_has_no_spills_or_stack_frame(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -275,13 +289,29 @@ class MarlinMoeFastPackTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("g++"), "requires a C++17 compiler")
     def test_swiglu_fragment_reshuffle_matches_standalone(self):
-        # Run the production write_result on synthetic SM80 MMA fragments. This
-        # exercises the producer and both consumers of the padded shared rows.
+        # Run BOTH production write_result implementations (marlin_moe_fast and stock marlin_moe)
+        # AND marlin_nvfp4_process_global_scales from repack.cu on synthetic SM80 MMA fragments
+        # with UNEQUAL gate/up global scales spanning the mtp.ref.qep ratio range (0.3665..3.5657).
+        # Exercises all tile shapes (m8/m16/m32/m64, n64/n128/n256), standard half-split w13
+        # (including tiles straddling prob_n/2), and fused SwiGLU.
         from tests.test_inkling_moe_cuda_pack import CPP17_SHIM_HEADER, _extract_inkling_moe_source_for_host
 
-        template = (ROOT / "kernels/marlin_moe_fast/marlin_template.h").read_text()
-        write_result = template.split("  auto write_result = ", 1)[1].split("\n  };", 1)[0]
-        reducer = template.split("  auto global_reduce_fp32 = ", 1)[1].split("\n  };", 1)[0]
+        fast_template = (ROOT / "kernels/marlin_moe_fast/marlin_template.h").read_text()
+        fast_write_result = fast_template.split("  auto write_result = ", 1)[1].split("\n  };", 1)[0]
+        reducer = fast_template.split("  auto global_reduce_fp32 = ", 1)[1].split("\n  };", 1)[0]
+        stock_template = (ROOT / "kernels/marlin_moe/marlin_template.h").read_text()
+        stock_write_result = stock_template.split("  auto write_result = ", 1)[1].split("\n  };", 1)[0]
+        repack_src = (ROOT / "kernels/marlin_moe/repack.cu").read_text()
+        scale_factor_fn = (
+            "static float sm80_nvfp4_scale_factor("
+            + repack_src.split("__device__ inline float sm80_nvfp4_scale_factor(", 1)[1].split("\n}", 1)[0]
+            + "\n}"
+        )
+        process_global_fn = (
+            "static void marlin_nvfp4_process_global_scales("
+            + repack_src.split("marlin_nvfp4_process_global_scales(", 1)[1].split("\n}", 1)[0]
+            + "\n}"
+        )
         simulator = r'''
 #include "shim.hpp"
 #include "inkling.inc"
@@ -305,6 +335,9 @@ static nv_bfloat162 __hadd2(nv_bfloat162 a, nv_bfloat162 b) {
 static void atomicAdd(nv_bfloat162*, nv_bfloat162) { std::abort(); }
 using marlin::div_ceil;
 
+SCALE_FACTOR_FN
+PROCESS_GLOBAL_FN
+
 float partials[5][64][256];
 
 #define MARLIN_MMA_ACTIVE_THREADS active_mma_threads
@@ -315,8 +348,8 @@ float partials[5][64][256];
 
 template<int moe_block_size, int thread_n_blocks, bool fuse_swiglu, bool nvfp4>
 void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num_valid_tokens,
-              int slice_col, bool has_bias, int slice_count, float global_scale_f32,
-              bool has_caps_arg) {
+              int slice_col, bool has_bias, int slice_count, float global_scale_gate_f32,
+              float global_scale_up_f32, bool has_caps_arg) {
   using scalar_t = nv_bfloat16;
   using c_scalar_t = nv_bfloat16;
   using c_scalar_t2 = nv_bfloat162;
@@ -377,57 +410,161 @@ void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num
   });
 }
 
+template<int thread_n_blocks>
+void simulate_stock(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num_valid_tokens,
+                    int slice_col, float global_scale_gate_f32, float global_scale_up_f32) {
+  using scalar_t = nv_bfloat16;
+  using c_scalar_t = nv_bfloat16;
+  using c_scalar_t2 = nv_bfloat162;
+  using FragS = nv_bfloat162[1];
+  constexpr bool m_block_size_8 = true;
+  constexpr int threads = 128;
+  constexpr int thread_m_blocks = 1;
+  constexpr int tb_n_warps = thread_n_blocks / 4;
+  constexpr bool is_a_8bit = false, has_zp = false, dequant_skip_flop = false;
+  constexpr auto b_type = vllm::kFE2M1f;
+  constexpr auto s_type = vllm::kFE4M3fn;
+  constexpr int group_blocks = 1;
+  constexpr bool mul_topk_weights = false, use_atomic_add = false, has_bias = false;
+  constexpr int slice_count = 1;
+  constexpr int sh_red_size = (2 * thread_n_blocks + 1) * 16;
+  int4 sh_red[sh_red_size];
+  c_scalar_t2* sh_block_topk_weights = nullptr;
+  launch_grid({1, 1, 1}, {threads, 1, 1}, [&] {
+    const int tid = threadIdx.x, lane = tid % 32;
+    FragS frag_s[2][4]{}, frag_bias[2][4]{};
+    float frag_c[1][4][2][4]{};
+    for (int j = 0; j < 4; ++j) {
+      for (int elem = 0; elem < 4; ++elem) {
+        int row = 2 * (lane % 4) + elem % 2;
+        int col = (tid / 32) * 64 + 16 * j + lane / 4 + 8 * (elem / 2);
+        frag_c[0][j][0][elem] = partials[0][row][col];
+      }
+    }
+    auto write_result = STOCK_WRITE_RESULT;
+    write_result(true);
+  });
+}
+
 template<int rows, int nblocks, bool nvfp4 = true>
-void check(int slices, float scale) {
+void check(int slices, float gate_scale, float up_scale) {
   constexpr int tile_n = nblocks * 16, n = 3 * tile_n, inter = n / 2;
   int sorted[rows];
   for (int i = 0; i < rows; ++i) sorted[i] = (rows - 1 - i) * 2;
   for (int valid : {0, 1, rows / 2 + 1, rows - 1, rows}) {
     for (bool bias : {false, true}) {
       constexpr uint16_t poison = 0x7fc1;
+      // Non-fused w13: slice_col=1 spans [tile_n, 2*tile_n) which STRADDLES n/2 = 1.5*tile_n!
       std::vector<uint16_t> raw(rows * 2 * n, poison);
-      simulate<rows, nblocks, false, nvfp4>(reinterpret_cast<int4*>(raw.data()), n, sorted, valid, 1, bias, slices, scale, false);
-      for (bool has_caps : {true, false}) {
-        std::vector<uint16_t> got(rows * 2 * inter, poison);
-        simulate<rows, nblocks, true, nvfp4>(reinterpret_cast<int4*>(got.data()), n, sorted, valid, 1, bias, slices, scale, has_caps);
-        for (int row = 0; row < rows * 2; ++row) {
-          int tile_row = rows - 1 - row / 2;
-          if (has_caps) {
-            for (int col = 0; col < n; ++col) {
-              uint16_t expected = poison;
-              if (row % 2 == 0 && tile_row < valid && col >= tile_n && col < 2 * tile_n) {
-                int c = col - tile_n;
-                float x = partials[0][tile_row][c];
-                for (int slice = 1; slice < slices; ++slice) x += partials[slice][tile_row][c];
-                auto y = Cdtype::float2num(nvfp4 ? x * scale : x);
-                if (bias) {
-                  int p = (c & ~63) + (c & 32) + ((c & 6) << 2) + ((c & 24) >> 2) + (c & 1);
-                  y = Cdtype::float2num(__bfloat162float(y) + (p - 32) / 16.f);
-                }
-                expected = y.raw;
-              }
-              assert(raw[row * n + col] == expected);
+      simulate<rows, nblocks, false, nvfp4>(reinterpret_cast<int4*>(raw.data()), n, sorted, valid, 1, bias, slices, gate_scale, up_scale, false);
+      for (int row = 0; row < rows * 2; ++row) {
+        int tile_row = rows - 1 - row / 2;
+        for (int col = 0; col < n; ++col) {
+          uint16_t expected = poison;
+          if (row % 2 == 0 && tile_row < valid && col >= tile_n && col < 2 * tile_n) {
+            int c = col - tile_n;
+            float x = partials[0][tile_row][c];
+            for (int slice = 1; slice < slices; ++slice) x += partials[slice][tile_row][c];
+            float gs = (col < inter) ? gate_scale : up_scale;
+            auto y = Cdtype::float2num(nvfp4 ? x * gs : x);
+            if (bias) {
+              int p = (c & ~63) + (c & 32) + ((c & 6) << 2) + ((c & 24) >> 2) + (c & 1);
+              y = Cdtype::float2num(__bfloat162float(y) + (p - 32) / 16.f);
             }
+            expected = y.raw;
           }
-          for (int col = 0; col < inter; ++col) {
-            uint16_t expected = poison;
-            if (row % 2 == 0 && tile_row < valid && col >= tile_n/2 && col < tile_n) {
-              auto* pair = reinterpret_cast<const nv_bfloat16*>(&raw[row * n + 2 * col]);
-              const float g = __bfloat162float(pair[0]);
-              const float u = __bfloat162float(pair[1]);
-              const float y = has_caps
-                  ? sm80_moe::softcapped_swiglu_scalar(g, u, 3.25f, 9.75f)
-                  : (g / (1.0f + std::exp(-g))) * u;
-              expected = Cdtype::float2num(y).raw;
+          assert(raw[row * n + col] == expected);
+        }
+      }
+      // Fused SwiGLU: interleaved [g0, u0, g1, u1, ...] so even columns use gate_scale, odd use up_scale.
+      if constexpr (nblocks >= 8) {
+        for (bool has_caps : {true, false}) {
+          std::vector<uint16_t> got(rows * 2 * inter, poison);
+          simulate<rows, nblocks, true, nvfp4>(reinterpret_cast<int4*>(got.data()), n, sorted, valid, 1, bias, slices, gate_scale, up_scale, has_caps);
+          for (int row = 0; row < rows * 2; ++row) {
+            int tile_row = rows - 1 - row / 2;
+            for (int col = 0; col < inter; ++col) {
+              uint16_t expected = poison;
+              if (row % 2 == 0 && tile_row < valid && col >= tile_n / 2 && col < tile_n) {
+                int c0 = 2 * col - tile_n;
+                int c1 = c0 + 1;
+                float xg = partials[0][tile_row][c0];
+                float xu = partials[0][tile_row][c1];
+                for (int slice = 1; slice < slices; ++slice) {
+                  xg += partials[slice][tile_row][c0];
+                  xu += partials[slice][tile_row][c1];
+                }
+                auto yg = Cdtype::float2num(nvfp4 ? xg * gate_scale : xg);
+                auto yu = Cdtype::float2num(nvfp4 ? xu * up_scale : xu);
+                if (bias) {
+                  auto perm = [](int c) { return (c & ~63) + (c & 32) + ((c & 6) << 2) + ((c & 24) >> 2) + (c & 1); };
+                  yg = Cdtype::float2num(__bfloat162float(yg) + (perm(c0) - 32) / 16.f);
+                  yu = Cdtype::float2num(__bfloat162float(yu) + (perm(c1) - 32) / 16.f);
+                }
+                const float g = __bfloat162float(yg);
+                const float u = __bfloat162float(yu);
+                const float y = has_caps
+                    ? sm80_moe::softcapped_swiglu_scalar(g, u, 3.25f, 9.75f)
+                    : (g / (1.0f + std::exp(-g))) * u;
+                expected = Cdtype::float2num(y).raw;
+              }
+              assert(got[row * inter + col] == expected);
             }
-            assert(got[row * inter + col] == expected);
           }
         }
       }
     }
   }
 }
+
+template<int nblocks>
+void check_stock(float gate_scale, float up_scale) {
+  constexpr int rows = 8, tile_n = nblocks * 16, n = 3 * tile_n, inter = n / 2;
+  int sorted[rows];
+  for (int i = 0; i < rows; ++i) sorted[i] = (rows - 1 - i) * 2;
+  constexpr uint16_t poison = 0x7fc1;
+  for (int valid : {1, 5, 8}) {
+    std::vector<uint16_t> raw(rows * 2 * n, poison);
+    simulate_stock<nblocks>(reinterpret_cast<int4*>(raw.data()), n, sorted, valid, 1, gate_scale, up_scale);
+    for (int row = 0; row < rows * 2; ++row) {
+      int tile_row = rows - 1 - row / 2;
+      for (int col = 0; col < n; ++col) {
+        uint16_t expected = poison;
+        if (row % 2 == 0 && tile_row < valid && col >= tile_n && col < 2 * tile_n) {
+          float gs = (col < inter) ? gate_scale : up_scale;
+          expected = Cdtype::float2num(partials[0][tile_row][col - tile_n] * gs).raw;
+        }
+        assert(raw[row * n + col] == expected);
+      }
+    }
+  }
+}
+
 int main() {
+  // 1. Verify marlin_nvfp4_process_global_scales for both input_stride=2 (w13) and input_stride=1 (w2).
+  {
+    const uint32_t max_scaled = __float_as_uint(1024.0f);
+    const float sf = sm80_nvfp4_scale_factor(&max_scaled);
+    const float w13_in[4] = {0.125f, 0.125f / 0.3665f, 0.375f, 0.375f / 3.5657f};
+    float w13_out[4] = {};
+    launch_grid({1, 1, 1}, {32, 1, 1}, [&] {
+      marlin_nvfp4_process_global_scales(w13_in, w13_out, &max_scaled, 2, 2);
+    });
+    for (int i = 0; i < 4; ++i) {
+      assert(w13_out[i] == w13_in[i] * exp2f(119.0f) / sf);
+    }
+    const float w2_in[2] = {0.25f, 0.5f};
+    float w2_out[4] = {};
+    launch_grid({1, 1, 1}, {32, 1, 1}, [&] {
+      marlin_nvfp4_process_global_scales(w2_in, w2_out, &max_scaled, 2, 1);
+    });
+    for (int e = 0; e < 2; ++e) {
+      const float expected = w2_in[e] * exp2f(119.0f) / sf;
+      assert(w2_out[2 * e + 0] == expected);
+      assert(w2_out[2 * e + 1] == expected);
+    }
+  }
+
   std::mt19937 rng(29);
   std::uniform_real_distribution<float> values(-12.0f, 12.0f);
   for (auto& slice : partials) {
@@ -435,25 +572,35 @@ int main() {
       for (float& value : row) value = values(rng);
     }
   }
+  // 2. Test marlin_moe_fast write_result with unequal gate/up scales across all tile shapes.
   for (int slices : {1, 2, 3, 5}) {
-    check<8, 8>(slices, 0.6875f); check<8, 16>(slices, 1.125f);
-    check<16, 8>(slices, 1.125f); check<16, 16>(slices, 0.6875f);
-    check<32, 8>(slices, 0.6875f);
-    check<32, 16>(slices, 0.6875f);
-    check<32, 16, false>(slices, 0.6875f);
+    check<8, 4>(slices, 0.3665f, 1.0f);
+    check<8, 8>(slices, 0.3665f, 1.0f); check<8, 16>(slices, 3.5657f, 1.0f);
+    check<16, 8>(slices, 3.5657f, 1.0f); check<16, 16>(slices, 0.3665f, 1.0f);
+    check<32, 8>(slices, 0.3665f, 1.0f);
+    check<32, 16>(slices, 3.5657f, 1.0f);
+    check<32, 16, false>(slices, 0.6875f, 1.875f);
   }
   for (int slices : {1, 3}) {
-    check<64, 8>(slices, 0.6875f); check<64, 16>(slices, 1.125f);
-    check<64, 8, false>(slices, 0.6875f); check<64, 16, false>(slices, 1.125f);
+    check<64, 8>(slices, 0.3665f, 1.0f); check<64, 16>(slices, 3.5657f, 1.0f);
+    check<64, 8, false>(slices, 0.6875f, 1.875f); check<64, 16, false>(slices, 1.125f, 0.3125f);
   }
+  // 3. Test stock marlin_moe m8 write_result across n64 (nblocks=4) and n128 (nblocks=8).
+  check_stock<4>(0.3665f, 1.0f);
+  check_stock<4>(3.5657f, 1.0f);
+  check_stock<8>(0.3665f, 1.0f);
+  check_stock<8>(3.5657f, 1.0f);
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             (path / "shim.hpp").write_text(CPP17_SHIM_HEADER)
             (path / "inkling.inc").write_text(_extract_inkling_moe_source_for_host())
-            source = simulator.replace("REDUCER", reducer + "\n  }")
-            (path / "test.cpp").write_text(source.replace("WRITE_RESULT", write_result + "\n  }"))
+            source = simulator.replace("SCALE_FACTOR_FN", scale_factor_fn)
+            source = source.replace("PROCESS_GLOBAL_FN", process_global_fn)
+            source = source.replace("REDUCER", reducer + "\n  }")
+            source = source.replace("STOCK_WRITE_RESULT", stock_write_result + "\n  }")
+            (path / "test.cpp").write_text(source.replace("WRITE_RESULT", fast_write_result + "\n  }"))
             subprocess.run(["g++", "-std=c++17", "-O2", "-fno-strict-aliasing", "-pthread",
                             "test.cpp", "-o", "test"], cwd=path, check=True, timeout=60)
             subprocess.run(["./test"], cwd=path, check=True, timeout=60)

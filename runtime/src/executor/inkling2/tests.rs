@@ -144,6 +144,7 @@ fn write_mock_kernel_packs(root: &Path, include_fast: bool) -> Inkling2KernelDir
                 ("THREADS", 256),
                 ("STAGES", 4),
                 ("GROUP_BLOCKS", 1),
+                ("dual_w13_global_scale", 1),
             ],
         ),
         kernel_json(
@@ -162,6 +163,7 @@ fn write_mock_kernel_packs(root: &Path, include_fast: bool) -> Inkling2KernelDir
                 ("THREADS", 128),
                 ("STAGES", 4),
                 ("GROUP_BLOCKS", 1),
+                ("dual_w13_global_scale", 1),
             ],
         ),
         kernel_json(
@@ -180,6 +182,7 @@ fn write_mock_kernel_packs(root: &Path, include_fast: bool) -> Inkling2KernelDir
                 ("THREADS", 128),
                 ("STAGES", 4),
                 ("GROUP_BLOCKS", 1),
+                ("dual_w13_global_scale", 1),
             ],
         ),
         kernel_json(
@@ -254,7 +257,7 @@ fn write_mock_kernel_packs(root: &Path, include_fast: bool) -> Inkling2KernelDir
             4,
             0,
             "(1, 1, 1)",
-            &[],
+            &[("dual_w13_global_scale", 1)],
         ),
     ];
     write_manifest(&marlin_dir, &entries);

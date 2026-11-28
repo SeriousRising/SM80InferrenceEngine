@@ -158,6 +158,7 @@ def manifest_for_digest(
                     "THREADS": threads,
                     "STAGES": stages,
                     "GROUP_BLOCKS": 1,
+                    "dual_w13_global_scale": 1,
                     **({"FUSE_SWIGLU": 1} if name.endswith("_swiglu") else {}),
                 },
                 "num_warps": threads // 32,

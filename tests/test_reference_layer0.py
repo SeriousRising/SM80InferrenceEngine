@@ -469,6 +469,35 @@ class ReferenceLayer0Tests(unittest.TestCase):
         expected[0, 17::2] = 0.5
         self.assert_array_equal(actual, expected)
 
+    def test_moe_applies_independent_gate_and_up_global_scales(self):
+        # Unequal gate/up global scales spanning the mtp.ref.qep ratio range
+        # (0.3665 and 3.5657) must scale gate rows by w13_gate_global_scale and
+        # up rows by w13_up_global_scale (not w13_gate_global_scale for both).
+        for ratio in (0.3665, 3.5657):
+            layer_eq = make_tiny_layer(seed=20261127)
+            layer_uneq = make_tiny_layer(seed=20261127)
+            # Zero shared expert so routed MoE output scales purely linearly in up_scale.
+            for layer in (layer_eq, layer_uneq):
+                for name in ("shared_gate", "shared_up", "shared_down"):
+                    layer.tensors[name] = np.zeros_like(layer.tensors[name])
+            for index, exp in enumerate(layer_uneq.experts.experts):
+                layer_uneq.experts.experts[index] = NVFP4Expert(
+                    w13_packed=exp.w13_packed,
+                    w13_scales=exp.w13_scales,
+                    w13_gate_global_scale=exp.w13_gate_global_scale,
+                    w2_packed=exp.w2_packed,
+                    w2_scales=exp.w2_scales,
+                    w2_global_scale=exp.w2_global_scale,
+                    w13_up_global_scale=exp.w13_gate_global_scale / ratio,
+                )
+            x = np.linspace(-0.5, 0.5, layer_eq.config.hidden_size, dtype=np.float32)
+            out_eq, ids_eq, _, _ = layer_eq._moe(x)
+            out_uneq, ids_uneq, _, _ = layer_uneq._moe(x)
+            self.assert_array_equal(ids_eq, ids_uneq)
+            # Since silu(gate) * (up / ratio) = (silu(gate) * up) / ratio, the
+            # routed output must scale by exactly 1 / ratio.
+            np.testing.assert_allclose(out_uneq, out_eq / np.float32(ratio), rtol=1e-5, atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

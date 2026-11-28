@@ -214,7 +214,13 @@ extern "C" __global__ void marlin_nvfp4_process_global_scales(
   const int expert = blockIdx.x * blockDim.x + threadIdx.x;
   if (expert >= experts) return;
   const float scale_factor = sm80_nvfp4_scale_factor(max_scaled);
-  output[expert] = input[expert * input_stride] * exp2f(119.0f) / scale_factor;
+  const float gate =
+      input[expert * input_stride] * exp2f(119.0f) / scale_factor;
+  const float up =
+      input[expert * input_stride + (input_stride > 1 ? 1 : 0)] *
+      exp2f(119.0f) / scale_factor;
+  output[2 * expert + 0] = gate;
+  output[2 * expert + 1] = up;
 }
 
 // One CTA. Output contract (Unit RR parallel version): for every element

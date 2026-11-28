@@ -130,6 +130,7 @@ class NVFP4Expert:
     w2_packed: np.ndarray
     w2_scales: np.ndarray
     w2_global_scale: float
+    w13_up_global_scale: float | None = None
 
 
 class ExpertProvider(Protocol):
@@ -201,6 +202,7 @@ class CheckpointExperts:
         source = self.files[(expert_id // 128) * 128]
         base = f"{self.prefix}{expert_id}"
         gate_global = source.float32(f"{base}.gate_proj.weight_scale_2").item()
+        up_global = source.float32(f"{base}.up_proj.weight_scale_2").item()
         return NVFP4Expert(
             w13_packed=np.concatenate(
                 [source.raw(f"{base}.gate_proj.weight")[0], source.raw(f"{base}.up_proj.weight")[0]],
@@ -214,6 +216,7 @@ class CheckpointExperts:
             w2_packed=source.raw(f"{base}.down_proj.weight")[0],
             w2_scales=source.raw(f"{base}.down_proj.weight_scale")[0],
             w2_global_scale=source.float32(f"{base}.down_proj.weight_scale_2").item(),
+            w13_up_global_scale=up_global,
         )
 
 
@@ -725,9 +728,20 @@ class Layer0Reference:
         routed = np.zeros(c.hidden_size, dtype=np.float32)
         for index, weight in zip(indices, weights, strict=True):
             expert = self.experts.get(int(index))
-            w13 = dequantize_nvfp4(expert.w13_packed, expert.w13_scales, expert.w13_gate_global_scale)
-            gate_up = _linear(x, w13)
-            gate, up = np.split(gate_up, 2)
+            half = expert.w13_packed.shape[0] // 2
+            up_global = (
+                expert.w13_gate_global_scale
+                if expert.w13_up_global_scale is None
+                else expert.w13_up_global_scale
+            )
+            w_gate = dequantize_nvfp4(
+                expert.w13_packed[:half], expert.w13_scales[:half], expert.w13_gate_global_scale
+            )
+            w_up = dequantize_nvfp4(
+                expert.w13_packed[half:], expert.w13_scales[half:], up_global
+            )
+            gate = _linear(x, w_gate)
+            up = _linear(x, w_up)
             w2 = dequantize_nvfp4(expert.w2_packed, expert.w2_scales, expert.w2_global_scale)
             routed += weight * _linear(_silu(gate) * up, w2)
         shared_hidden = _silu(_linear(x, self.tensors["shared_gate"])) * _linear(x, self.tensors["shared_up"])

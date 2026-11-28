@@ -12,6 +12,7 @@ pub(crate) const MAX_PAIRS: usize = 800;
 pub(crate) const MAX_TOKENS_PADDED: usize = MAX_PAIRS + EXPERTS * 7;
 pub(crate) const MAX_M_BLOCKS: usize = MAX_TOKENS_PADDED / 8;
 pub(crate) const ALIGN_CHUNK256_KERNEL: &str = "marlin_moe_align8_chunk256";
+pub(crate) const DUAL_W13_GLOBAL_SCALE_KEY: &str = "dual_w13_global_scale";
 pub(crate) const REPACK_PEAK_BYTES: usize = 1_415_577_600;
 
 pub(crate) const fn max_pairs_for(max_flat_rows: usize) -> usize {
@@ -36,8 +37,30 @@ pub(crate) const fn max_m_blocks_for(max_flat_rows: usize) -> usize {
 /// Extra resident bytes per layer when the hybrid backend keeps the
 /// ModelOpt originals next to the repacked copies: repacked weights and
 /// scales are byte-identical in size to the originals (together
-/// `REPACK_PEAK_BYTES`), plus one FP32 global-scale vector per projection.
+/// `REPACK_PEAK_BYTES`), plus one FP32 global-scale vector per projection
+/// (`2 * EXPERTS * 4` on legacy single-scale packs, `4 * EXPERTS * 4` on
+/// dual-scale `[E, 2]` packs).
 pub(crate) const HYBRID_LAYER_EXTRA_BYTES: usize = REPACK_PEAK_BYTES + 2 * EXPERTS * 4;
+
+pub(crate) const fn hybrid_layer_extra_bytes(dual_w13_global_scale: bool) -> usize {
+    HYBRID_LAYER_EXTRA_BYTES
+        + if dual_w13_global_scale {
+            2 * EXPERTS * 4
+        } else {
+            0
+        }
+}
+
+pub(crate) fn parse_dual_w13_global_scale(spec: &KernelSpec) -> Result<bool, ExecutorError> {
+    match spec.constexprs.get(DUAL_W13_GLOBAL_SCALE_KEY).copied() {
+        None | Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        Some(other) => Err(ExecutorError::Manifest(format!(
+            "invalid {DUAL_W13_GLOBAL_SCALE_KEY}={other} for {}",
+            spec.name
+        ))),
+    }
+}
 /// Suffix of the repacked tensor names in hybrid mode, where the bare
 /// package names keep the ModelOpt originals for the Triton path.
 pub(crate) const HYBRID_SUFFIX: &str = ".marlin";
@@ -71,6 +94,7 @@ pub(crate) struct MarlinBackend<'ctx> {
     sms: i32,
     max_shared: i32,
     max_flat_rows: usize,
+    dual_w13_global_scale: bool,
     locks: DeviceBuffer<'ctx, i32>,
     c_tmp: DeviceBuffer<'ctx, f32>,
     scale_max: DeviceBuffer<'ctx, u32>,
@@ -149,6 +173,15 @@ impl<'ctx> MarlinBackend<'ctx> {
                 "Marlin kernel set has unexpected entries".to_owned(),
             ));
         }
+        let dual_w13_global_scale =
+            parse_dual_w13_global_scale(&specs["marlin_nvfp4_process_global_scales"])?;
+        for name in GEMM_NAMES {
+            if parse_dual_w13_global_scale(&specs[name])? != dual_w13_global_scale {
+                return Err(ExecutorError::Manifest(format!(
+                    "Marlin kernel {name} disagrees with marlin_nvfp4_process_global_scales on {DUAL_W13_GLOBAL_SCALE_KEY}"
+                )));
+            }
+        }
 
         let sms = ctx.multi_processor_count()?;
         let max_shared = ctx.max_shared_memory_per_block_optin()?;
@@ -206,6 +239,7 @@ impl<'ctx> MarlinBackend<'ctx> {
             sms,
             max_shared,
             max_flat_rows,
+            dual_w13_global_scale,
             locks: ctx.allocate(sms as usize * 4)?,
             c_tmp: ctx.allocate(c_tmp_elements(
                 sms,
@@ -287,6 +321,25 @@ impl<'ctx> MarlinBackend<'ctx> {
         self.preprocess_specs.contains_key(ALIGN_CHUNK256_KERNEL)
     }
 
+    pub fn has_dual_w13_global_scale(&self) -> bool {
+        self.dual_w13_global_scale
+    }
+
+    pub fn peek_dual_w13_global_scale(directory: &Path) -> bool {
+        let Ok(text) = std::fs::read_to_string(directory.join("manifest.json")) else {
+            return false;
+        };
+        let Ok(manifest) = KernelManifest::parse_any(&text) else {
+            return false;
+        };
+        manifest
+            .kernels
+            .iter()
+            .find(|spec| spec.name == "marlin_nvfp4_process_global_scales")
+            .and_then(|spec| parse_dual_w13_global_scale(spec).ok())
+            .unwrap_or(false)
+    }
+
     pub fn launch_align(
         &self,
         stream: &Stream<'ctx>,
@@ -363,7 +416,12 @@ impl<'ctx> MarlinBackend<'ctx> {
             let groups = size_k / 16;
             let weight_out = self.context.allocate(weight.len())?;
             let scales_out = self.context.allocate(scales.len())?;
-            let globals_out = self.context.allocate(EXPERTS)?;
+            let global_elements = if self.dual_w13_global_scale {
+                2 * EXPERTS
+            } else {
+                EXPERTS
+            };
+            let globals_out = self.context.allocate(global_elements)?;
             let weight_words = size_n * size_k / 8;
             let fast_interleaved = match projection {
                 Projection::GateUp => interleaved_w13,
@@ -753,5 +811,14 @@ mod tests {
             40_960 * 1280 * 2
         );
         assert_eq!(40_960 * 1280 * 2, 100 * 1024 * 1024);
+    }
+
+    #[test]
+    fn hybrid_extra_bytes_accounts_for_dual_global_scales() {
+        assert_eq!(hybrid_layer_extra_bytes(false), HYBRID_LAYER_EXTRA_BYTES);
+        assert_eq!(
+            hybrid_layer_extra_bytes(true) - hybrid_layer_extra_bytes(false),
+            2 * EXPERTS * 4
+        );
     }
 }

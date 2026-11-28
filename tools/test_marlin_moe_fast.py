@@ -32,7 +32,15 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.marlin_moe_fast import CUBIN_NAME, GEMM_CONFIGS, M32_GEMM_CONFIGS, SOURCE_FILE
+from tools.marlin_moe_fast import (
+    CUBIN_NAME,
+    GEMM_CONFIGS,
+    M16_GEMM_CONFIGS,
+    M32_GEMM_CONFIGS,
+    M64_GEMM_CONFIGS,
+    SOURCE_FILE,
+    SWIGLU_GEMM_CONFIGS,
+)
 
 EXPERTS = 512
 TOPK = 10
@@ -315,7 +323,9 @@ def execute_suite(
         f"{'kernel':42s} {'regs':>4s} {'smem':>6s} {'max_cta':>7s} {'warps/SM':>8s}",
         flush=True,
     )
-    for name, *_ in GEMM_CONFIGS + M32_GEMM_CONFIGS:
+    all_variants = GEMM_CONFIGS + M16_GEMM_CONFIGS + M32_GEMM_CONFIGS + M64_GEMM_CONFIGS + SWIGLU_GEMM_CONFIGS
+    loaded_variants = [cfg for cfg in all_variants if cfg[0] in fast_fns]
+    for name, *_ in loaded_variants:
         spec, fn = fast_fns[name]
         driver.set_max_dynamic_shared(fn, max_shared)
         regs = driver.num_registers(fn)
@@ -336,20 +346,36 @@ def execute_suite(
     def run_stock_op(name: str, grid: tuple[int, int, int], block: int, shared: int, args: list[Any]) -> None:
         driver.launch(stock_fns[name], grid, (block, 1, 1), shared, args, stream)
 
-    def repack(weight, scales, global_scale, size_n: int, size_k: int):
+    dual_global = (
+        stock_fns["marlin_nvfp4_process_global_scales"][0]["constexprs"].get("dual_w13_global_scale") == 1
+    )
+
+    def repack(weight, scales, global_scale, size_n: int, size_k: int, *, interleaved: bool = False):
         experts = weight.shape[0]
         weight_out = torch.empty_like(weight)
         scales_out = torch.empty_like(scales)
-        global_out = torch.empty(experts, dtype=torch.float32, device=weight.device)
+        global_out = torch.empty(
+            (experts, 2) if dual_global else (experts,), dtype=torch.float32, device=weight.device
+        )
         max_scaled = torch.zeros(1, dtype=torch.int32, device=weight.device)
         words = size_n * size_k // 8
-        run_stock_op(
-            "marlin_repack_nvfp4",
-            (sms, experts, 1),
-            256,
-            4096,
-            [weight, weight_out, size_k, size_n, words, words],
-        )
+        if interleaved:
+            driver.launch(
+                fast_fns["marlin_repack_nvfp4_interleaved"],
+                (sms, experts, 1),
+                (256, 1, 1),
+                4096,
+                [weight, weight_out, size_k, size_n, words, words],
+                stream,
+            )
+        else:
+            run_stock_op(
+                "marlin_repack_nvfp4",
+                (sms, experts, 1),
+                256,
+                4096,
+                [weight, weight_out, size_k, size_n, words, words],
+            )
         run_stock_op("marlin_zero_i32", (1, 1, 1), 256, 0, [max_scaled, 1])
         run_stock_op(
             "marlin_nvfp4_scale_reduce",
@@ -358,13 +384,23 @@ def execute_suite(
             0,
             [scales, max_scaled, scales.numel()],
         )
-        run_stock_op(
-            "marlin_nvfp4_process_scales",
-            ((size_n * size_k // 16 + 255) // 256, experts, 1),
-            256,
-            0,
-            [scales, scales_out, max_scaled, size_k // 16, size_n],
-        )
+        if interleaved:
+            driver.launch(
+                fast_fns["marlin_nvfp4_process_scales_interleaved"],
+                ((size_n * size_k // 16 + 255) // 256, experts, 1),
+                (256, 1, 1),
+                0,
+                [scales, scales_out, max_scaled, size_k // 16, size_n],
+                stream,
+            )
+        else:
+            run_stock_op(
+                "marlin_nvfp4_process_scales",
+                ((size_n * size_k // 16 + 255) // 256, experts, 1),
+                256,
+                0,
+                [scales, scales_out, max_scaled, size_k // 16, size_n],
+            )
         run_stock_op(
             "marlin_nvfp4_process_global_scales",
             (2, 1, 1),
@@ -379,18 +415,29 @@ def execute_suite(
     w2 = torch.randint(256, (EXPERTS, W2_N, W2_K // 2), dtype=torch.uint8, device=device)
     s13 = torch.randint(0x30, 0x38, (EXPERTS, W13_N, W13_K // 16), dtype=torch.uint8, device=device)
     s2 = torch.randint(0x30, 0x38, (EXPERTS, W2_N, W2_K // 16), dtype=torch.uint8, device=device)
-    g13 = torch.rand(EXPERTS, 2, dtype=torch.float32, device=device) * 0.2 + 0.1
+    # Unequal [E, 2] gate/up global scales spanning 0.35..3.6 (covering mtp.ref.qep 0.3665..3.5657).
+    gate_scales = torch.rand(EXPERTS, dtype=torch.float32, device=device) * 0.15 + 0.1
+    ratios = torch.linspace(0.35, 3.6, EXPERTS, dtype=torch.float32, device=device)
+    g13 = torch.stack((gate_scales, gate_scales / ratios), dim=1).contiguous()
     g2 = torch.rand(EXPERTS, 1, dtype=torch.float32, device=device) * 0.2 + 0.1
     repacked = {
         "w13": repack(w13, s13, g13, W13_N, W13_K),
         "w2": repack(w2, s2, g2, W2_N, W2_K),
     }
-    sorted_ids = torch.empty(M32_MAX_PADDED, dtype=torch.int32, device=device)
+    has_interleaved = (
+        "marlin_repack_nvfp4_interleaved" in fast_fns
+        and "marlin_nvfp4_process_scales_interleaved" in fast_fns
+    )
+    repacked_w13_interleaved = (
+        repack(w13, s13, g13, W13_N, W13_K, interleaved=True) if has_interleaved else None
+    )
+    m64_max_padded = MAX_PAIRS + EXPERTS * 63
+    sorted_ids = torch.empty(m64_max_padded, dtype=torch.int32, device=device)
     expert_ids = torch.empty(MAX_BLOCKS, dtype=torch.int32, device=device)
     padded = torch.zeros(1, dtype=torch.int32, device=device)
     locks = torch.zeros(sms * 4, dtype=torch.int32, device=device)
-    # One 32-row, 256-column FP32 tile per lock slot covers every Split-K entry.
-    c_tmp = torch.empty(min(2560 * M32_MAX_PADDED, sms * 4 * 32 * 256), dtype=torch.float32, device=device)
+    # One 64-row, 256-column FP32 tile per lock slot covers every Split-K entry (m8..m64).
+    c_tmp = torch.empty(min(2560 * m64_max_padded, sms * 4 * 64 * 256), dtype=torch.float32, device=device)
     torch.cuda.synchronize()
 
     def align(ids_tensor, tokens: int) -> int:
@@ -404,15 +451,15 @@ def execute_suite(
         torch.cuda.synchronize()
         return int(padded.item())
 
-    def align32_host(ids_list: list[int]) -> None:
-        """Write the block-32 layout from the host: the stock pack ships only align8."""
+    def align_host(ids_list: list[int], block_size: int) -> None:
+        """Write block-aligned layout (m16/m32/m64) from the host."""
         pairs = len(ids_list)
         sorted_host: list[int] = []
         experts_host: list[int] = []
         for expert in sorted(set(ids_list)):
             members = [pair for pair, routed in enumerate(ids_list) if routed == expert]
-            blocks = (len(members) + 31) // 32
-            sorted_host += members + [pairs] * (blocks * 32 - len(members))
+            blocks = (len(members) + block_size - 1) // block_size
+            sorted_host += members + [pairs] * (blocks * block_size - len(members))
             experts_host += [expert] * blocks
         sorted_ids[: len(sorted_host)] = torch.tensor(sorted_host, dtype=torch.int32, device=device)
         expert_ids[: len(experts_host)] = torch.tensor(experts_host, dtype=torch.int32, device=device)
@@ -520,11 +567,36 @@ def execute_suite(
                 ptk, pmul, prob_m, pn, pk, 0, 1,
             )
             torch.cuda.synchronize()
-            for vname, *_ in GEMM_CONFIGS + M32_GEMM_CONFIGS:
-                if vname == M32_GEMM_CONFIGS[0][0]:
-                    # Output rows are keyed by pair, so the align8 stock reference still applies.
-                    align32_host(ids_list)
+            for vname, *_ in loaded_variants:
+                is_swiglu = vname.endswith("_swiglu")
+                if is_swiglu and (pname != "w13" or repacked_w13_interleaved is None):
+                    continue
+                block_size = fast_fns[vname][0]["constexprs"]["MOE_BLOCK_SIZE"]
+                if block_size == 8:
+                    align(ids_t, m_val)
+                else:
+                    align_host(ids_list, block_size)
                 meta = variant_meta[vname]
+                if is_swiglu:
+                    wi, si, gsi = repacked_w13_interleaved
+                    ref_act = (torch.nn.functional.silu(ref[:, : pn // 2].float()) * ref[:, pn // 2 :].float()).to(torch.bfloat16)
+                    act_out = torch.full((pairs, pn // 2), float("nan"), dtype=torch.bfloat16, device=device)
+                    driver.launch(
+                        fast_fns[vname],
+                        (sms * meta["max_cta"], 1, 1),
+                        (meta["threads"], 1, 1),
+                        meta["smem"],
+                        [
+                            x, wi, act_out, c_tmp, wi, 0, si, gsi, wi,
+                            sorted_ids, expert_ids, padded, weights_t,
+                            ptk, pmul, prob_m, pn, pk,
+                            locks, 0, 0, 1,
+                        ],
+                        stream,
+                    )
+                    torch.cuda.synchronize()
+                    check_parity(act_out, ref_act, f"{case_name} {pname} {vname} fp32", 0, 1)
+                    continue
                 for mode_label, use_atomic, use_fp32_red in REDUCE_MODES:
                     out.fill_(float("nan"))
                     run_gemm(
@@ -542,7 +614,7 @@ def execute_suite(
             align(ids_t, m_val)
         print(
             f"PASS edge {case_name:30s} (M={m_val:2d}, padded={total_padded:4d}): "
-            f"all {len(GEMM_CONFIGS + M32_GEMM_CONFIGS)} variants x {len(REDUCE_MODES)} modes matched stock",
+            f"all {len(loaded_variants)} variants matched stock with unequal gate/up global scales",
             flush=True,
         )
 

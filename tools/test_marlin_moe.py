@@ -100,9 +100,10 @@ def launch(driver, functions, name, grid, block, shared, arguments, stream):
 
 def repack(driver, functions, weight, scales, global_scale, size_n, size_k, sms, stream):
     experts = weight.shape[0]
+    dual = functions["marlin_nvfp4_process_global_scales"][0]["constexprs"].get("dual_w13_global_scale") == 1
     weight_out = torch.empty_like(weight)
     scales_out = torch.empty_like(scales)
-    global_out = torch.empty(experts, dtype=torch.float32, device=weight.device)
+    global_out = torch.empty((experts, 2) if dual else (experts,), dtype=torch.float32, device=weight.device)
     max_scaled = torch.zeros(1, dtype=torch.int32, device=weight.device)
     words = size_n * size_k // 8
     launch(driver, functions, "marlin_repack_nvfp4", (sms, experts, 1), 256, 4096,
@@ -126,12 +127,14 @@ def check_preprocessing(driver, functions, sms, stream, device):
     )
 
     experts = 2
+    dual = functions["marlin_nvfp4_process_global_scales"][0]["constexprs"].get("dual_w13_global_scale") == 1
     torch.manual_seed(20261102)
     w13 = torch.randint(256, (experts, 2 * N, K // 2), dtype=torch.uint8, device=device)
     w2 = torch.randint(256, (experts, K, N // 2), dtype=torch.uint8, device=device)
     s13 = torch.randint(0x30, 0x38, (experts, 2 * N, K // 16), dtype=torch.uint8, device=device)
     s2 = torch.randint(0x30, 0x38, (experts, K, N // 16), dtype=torch.uint8, device=device)
-    g13 = torch.rand(experts, 2, dtype=torch.float32, device=device) * 0.2 + 0.1
+    # Unequal gate/up scales spanning the mtp.ref.qep ratio range (0.3665..3.5657).
+    g13 = torch.tensor([[0.12, 0.12 / 0.3665], [0.35, 0.35 / 3.5657]], dtype=torch.float32, device=device)
     g2 = torch.rand(experts, dtype=torch.float32, device=device) * 0.2 + 0.1
     ours13 = repack(driver, functions, w13, s13.view(torch.uint8), g13, 2 * N, K, sms, stream)
     ours2 = repack(driver, functions, w2, s2.view(torch.uint8), g2.view(-1, 1), K, N, sms, stream)
@@ -143,6 +146,10 @@ def check_preprocessing(driver, functions, sms, stream, device):
         layer, w13, s13.view(torch.float8_e4m3fn), g13[:, 0].contiguous(),
         w2, s2.view(torch.float8_e4m3fn), g2, True,
     )
+    expected_up = prepare_nvfp4_moe_layer_for_marlin(
+        layer, w13, s13.view(torch.float8_e4m3fn), g13[:, 1].contiguous(),
+        w2, s2.view(torch.float8_e4m3fn), g2, True,
+    )
     torch.cuda.synchronize()
     for index, (actual, reference) in enumerate(zip((*ours13[:3], *ours2[:3]), expected, strict=True)):
         if index % 3 == 0:
@@ -150,6 +157,11 @@ def check_preprocessing(driver, functions, sms, stream, device):
         elif index % 3 == 1:
             actual = actual.view(torch.uint8)
             reference = reference.view(torch.uint8)
+        elif dual:
+            assert torch.equal(actual[:, 0].flatten(), reference.flatten()), f"preprocessing gate global {index} differs"
+            expected_lane1 = expected_up[2] if index == 2 else reference
+            assert torch.equal(actual[:, 1].flatten(), expected_lane1.flatten()), f"preprocessing up global {index} differs"
+            continue
         # Shapes differ from upstream ([E,2N,K/2] vs [E,K/16,4N]); memory order is what must match.
         assert torch.equal(actual.flatten(), reference.flatten()), f"preprocessing tensor {index} differs"
     print("PASS preprocessing: byte-exact weights/scales and exact global scales", flush=True)
@@ -291,7 +303,10 @@ def check_moe(driver, functions, sms, max_shared, stream, device):
     w2 = torch.randint(256, (E, K, N // 2), dtype=torch.uint8, device=device)
     s13 = torch.randint(0x30, 0x38, (E, 2 * N, K // 16), dtype=torch.uint8, device=device)
     s2 = torch.randint(0x30, 0x38, (E, K, N // 16), dtype=torch.uint8, device=device)
-    g13 = torch.rand(E, 2, dtype=torch.float32, device=device) * 0.2 + 0.1
+    # Unequal [E, 2] gate/up global scales spanning 0.35..3.6 (covering mtp.ref.qep 0.3665..3.5657).
+    gate_scales = torch.rand(E, dtype=torch.float32, device=device) * 0.15 + 0.1
+    ratios = torch.linspace(0.35, 3.6, E, dtype=torch.float32, device=device)
+    g13 = torch.stack((gate_scales, gate_scales / ratios), dim=1).contiguous()
     g2 = torch.rand(E, dtype=torch.float32, device=device) * 0.2 + 0.1
     marlin13 = repack(driver, functions, w13, s13, g13, 2 * N, K, sms, stream)
     marlin2 = repack(driver, functions, w2, s2, g2.view(-1, 1), K, N, sms, stream)

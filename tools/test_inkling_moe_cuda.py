@@ -605,7 +605,14 @@ def check_nvfp4_fused(driver, packs, standalone, device, stream, sms, rng):
     w = torch.from_numpy(rng.integers(0, 256, (experts, n, k // 2), dtype=np.uint8)).to(device)
     s = torch.from_numpy(rng.integers(0x30, 0x38, (experts, n, groups), dtype=np.uint8)).to(device)
     g = torch.tensor([0.125, 0.375], dtype=torch.float32, device=device)
-    weights, scales, global_scales = torch.empty_like(w), torch.empty_like(s), torch.empty_like(g)
+    dual_global = (
+        isinstance(stock["marlin_nvfp4_process_global_scales"], tuple)
+        and stock["marlin_nvfp4_process_global_scales"][0]["constexprs"].get("dual_w13_global_scale") == 1
+    )
+    weights, scales = torch.empty_like(w), torch.empty_like(s)
+    global_scales = torch.empty(
+        (experts, 2) if dual_global else (experts,), dtype=torch.float32, device=device
+    )
     max_scaled = torch.empty(1, dtype=torch.int32, device=device)
 
     def prepare(name, grid, args, shared=0):
@@ -619,7 +626,7 @@ def check_nvfp4_fused(driver, packs, standalone, device, stream, sms, rng):
     prepare("marlin_nvfp4_process_scales", ((n * groups + 255) // 256, experts, 1),
             [s, scales, max_scaled, groups, n])
     prepare("marlin_nvfp4_process_global_scales", (1, 1, 1), [g, global_scales, max_scaled, experts, 1])
-    packed_scales = global_scales.tolist()
+    packed_scales = global_scales[:, 0].tolist() if dual_global else global_scales.tolist()
     if (not all(math.isfinite(val) and val > 0 and val != 1 for val in packed_scales)
             or len(set(packed_scales)) != experts):
         raise AssertionError(f"NVFP4 parity needs distinct non-unit expert scales, got {packed_scales}")

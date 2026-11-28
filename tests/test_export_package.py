@@ -708,6 +708,67 @@ class ExportPackageTests(unittest.TestCase):
             with self.assertRaisesRegex(ExportError, 'takes no'):
                 export_package(48, checkpoint, root / 'bad.qep', mtp_package=True, head=True)
 
+    def test_quantized_experts_shares_one_global_scale_for_gate_and_up(self):
+        # Asymmetric gate vs up magnitudes (ratio ~3.57x, matching mtp.ref.qep's
+        # original divergence) must share one global scale across both halves so
+        # scale_2[:, 0] == scale_2[:, 1] while reconstructing both halves cleanly.
+        rng = np.random.default_rng(20261127)
+        experts, intermediate, hidden = 2, 16, 32
+        gate_up = np.empty((experts, 2 * intermediate, hidden), dtype=np.float32)
+        gate_up[0, :intermediate] = rng.standard_normal((intermediate, hidden)) * 0.3665
+        gate_up[0, intermediate:] = rng.standard_normal((intermediate, hidden)) * 1.0
+        gate_up[1, :intermediate] = rng.standard_normal((intermediate, hidden)) * 3.5657
+        gate_up[1, intermediate:] = rng.standard_normal((intermediate, hidden)) * 1.0
+        down = rng.standard_normal((experts, hidden, intermediate)).astype(np.float32)
+
+        def to_bf16_bytes(array):
+            bits = array.astype(np.float32).view(np.uint32)
+            bf16 = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype('<u2')
+            return bf16.tobytes(), (bf16.astype(np.uint32) << 16).view(np.float32)
+
+        gate_up_bytes, gate_up_bf16 = to_bf16_bytes(gate_up)
+        down_bytes, _ = to_bf16_bytes(down)
+
+        class FakeSource:
+            def __init__(self, shape, raw):
+                self.shape = shape
+                self._raw = raw
+
+            def read(self):
+                return self._raw
+
+        from tools.export_package import _quantized_experts
+
+        tensors = {
+            t.name: t
+            for t in _quantized_experts(
+                'layers.48',
+                FakeSource(gate_up.shape, gate_up_bytes),
+                FakeSource(down.shape, down_bytes),
+                experts,
+                intermediate,
+                hidden,
+                16,
+            )
+        }
+        packed = np.frombuffer(
+            b''.join(tensors['layers.48.mlp.experts.w13_weight'].chunker()), dtype=np.uint8
+        ).reshape(experts, 2 * intermediate, hidden // 2)
+        scales = np.frombuffer(
+            b''.join(tensors['layers.48.mlp.experts.w13_weight_scale'].chunker()), dtype=np.uint8
+        ).reshape(experts, 2 * intermediate, hidden // 16)
+        globals_ = np.frombuffer(
+            b''.join(tensors['layers.48.mlp.experts.w13_weight_scale_2'].chunker()), dtype='<f4'
+        ).reshape(experts, 2)
+        self.assertTrue(np.array_equal(globals_[:, 0], globals_[:, 1]))
+        for expert in range(experts):
+            restored = dequantize_nvfp4(packed[expert], scales[expert], float(globals_[expert, 0]))
+            for row in range(2 * intermediate):
+                for group in range(hidden // 16):
+                    orig = gate_up_bf16[expert, row, group * 16 : (group + 1) * 16]
+                    err = np.abs(restored[row, group * 16 : (group + 1) * 16] - orig)
+                    self.assertLessEqual(err.max(), 0.30 * np.abs(orig).max() + 1e-5)
+
     def test_output_cannot_be_written_into_checkpoint(self):
         with tempfile.TemporaryDirectory() as temporary:
             checkpoint = Path(temporary) / 'checkpoint'

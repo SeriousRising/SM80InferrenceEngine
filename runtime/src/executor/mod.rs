@@ -4062,9 +4062,26 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             0
         };
+        let marlin_dir = options.marlin_kernels.clone().unwrap_or_else(|| {
+            kernels_dir
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("marlin_moe")
+        });
+        let marlin_dual_global_scale = options.moe_backend.uses_marlin()
+            && marlin::MarlinBackend::peek_dual_w13_global_scale(&marlin_dir);
         let marlin_repack = match options.moe_backend {
-            MoeBackend::Marlin => marlin::REPACK_PEAK_BYTES,
-            MoeBackend::MarlinHybrid => layers.len() * marlin::HYBRID_LAYER_EXTRA_BYTES,
+            MoeBackend::Marlin => {
+                marlin::REPACK_PEAK_BYTES
+                    + if marlin_dual_global_scale {
+                        layers.len() * marlin::EXPERTS * 4
+                    } else {
+                        0
+                    }
+            }
+            MoeBackend::MarlinHybrid => {
+                layers.len() * marlin::hybrid_layer_extra_bytes(marlin_dual_global_scale)
+            }
             MoeBackend::Triton => 0,
         };
         let marlin_scratch = marlin_sms
@@ -5080,6 +5097,31 @@ impl<'ctx> Layer0Executor<'ctx> {
                 marlin_max_block,
                 options.qwen_moe_fused_swiglu,
             )?;
+            if let Some(fast) = &marlin_fast
+                && fast.has_dual_w13_global_scale() != backend.has_dual_w13_global_scale()
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "marlin_moe (dual_w13_global_scale={}) and marlin_moe_fast (dual_w13_global_scale={}) \
+                     disagree on the NVFP4 global-scale layout; rebuild both packs together",
+                    backend.has_dual_w13_global_scale(),
+                    fast.has_dual_w13_global_scale(),
+                )));
+            }
+            if !backend.has_dual_w13_global_scale() {
+                for &layer in &layers {
+                    let name = format!("layers.{layer}.mlp.experts.w13_weight_scale_2");
+                    let (_, shape, _, bytes) = package
+                        .tensor_with_host(&name, options.host_tensors.as_deref())
+                        .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
+                    if has_unequal_w13_global_scales(shape, &bytes) {
+                        return Err(ExecutorError::Manifest(format!(
+                            "layer {layer} has unequal gate/up w13_weight_scale_2 values, which \
+                             requires a dual-scale marlin_moe kernel pack (dual_w13_global_scale=1); \
+                             rebuild marlin_moe and marlin_moe_fast or re-export the package"
+                        )));
+                    }
+                }
+            }
             let keep_original = matches!(options.moe_backend, MoeBackend::MarlinHybrid);
             let interleaved_w13 = if options.qwen_moe_fused_swiglu {
                 marlin_fast.as_ref()
@@ -16237,6 +16279,20 @@ fn prefetch_embedding_row(table: &[u8], id: i64) {
 
 fn embed_token(table: &[u8], id: i64, target: &mut [u16]) {
     crate::ple::embed_token_row(table, id, HIDDEN_SIZE, target);
+}
+
+fn has_unequal_w13_global_scales(shape: &[std::num::NonZeroU64], bytes: &[u8]) -> bool {
+    if shape.len() != 2 || shape[1].get() != 2 {
+        return false;
+    }
+    if bytes.len() != (shape[0].get() as usize) * 8 {
+        return true;
+    }
+    bytes.chunks_exact(8).any(|pair| {
+        let gate = f32::from_bits(u32::from_le_bytes(pair[0..4].try_into().unwrap()));
+        let up = f32::from_bits(u32::from_le_bytes(pair[4..8].try_into().unwrap()));
+        gate != up
+    })
 }
 
 fn upload_tensor<'ctx>(

@@ -894,15 +894,17 @@ impl<'a> Layer0Reference<'a> {
         }
         let mut routed = vec![0.0; c.hidden_size];
         for (&expert, &weight) in order.iter().zip(&weights) {
-            let global = read_f32(&self.experts.w13_globals, expert * 2);
-            let gate_up = nvfp4_linear(
+            let gate_global = read_f32(&self.experts.w13_globals, expert * 2);
+            let up_global = read_f32(&self.experts.w13_globals, expert * 2 + 1);
+            let gate_up = nvfp4_linear_w13(
                 input,
                 &self.experts.w13,
                 &self.experts.w13_scales,
                 expert,
-                2 * c.intermediate_size,
+                c.intermediate_size,
                 c.hidden_size,
-                global,
+                gate_global,
+                up_global,
             );
             let mut hidden = vec![0.0; c.intermediate_size];
             for index in 0..c.intermediate_size {
@@ -1572,6 +1574,48 @@ fn dot(left: &[f32], right: &[f32]) -> f32 {
         sum += left * right;
     }
     sum
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nvfp4_linear_w13(
+    input: &[f32],
+    packed: &[u8],
+    scales: &[u8],
+    expert: usize,
+    intermediate: usize,
+    columns: usize,
+    gate_global: f32,
+    up_global: f32,
+) -> Vec<f32> {
+    let rows = 2 * intermediate;
+    let packed_columns = columns / 2;
+    let groups = columns / GROUP_SIZE;
+    let packed_base = expert * rows * packed_columns;
+    let scale_base = expert * rows * groups;
+    let mut output = vec![0.0; rows];
+    for row in 0..rows {
+        let global_scale = if row < intermediate {
+            gate_global
+        } else {
+            up_global
+        };
+        let mut sum = 0.0;
+        for group in 0..groups {
+            let block_scale = decode_fp8_e4m3(scales[scale_base + row * groups + group]);
+            for column in group * GROUP_SIZE..(group + 1) * GROUP_SIZE {
+                let byte = packed[packed_base + row * packed_columns + column / 2];
+                let nibble = if column % 2 == 0 {
+                    byte & 0x0f
+                } else {
+                    byte >> 4
+                };
+                let weight = (decode_e2m1(nibble) * block_scale) * global_scale;
+                sum += input[column] * weight;
+            }
+        }
+        output[row] = sum;
+    }
+    output
 }
 
 fn nvfp4_linear(

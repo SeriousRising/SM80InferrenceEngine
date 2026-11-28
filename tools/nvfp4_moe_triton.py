@@ -81,9 +81,10 @@ def _gate_up_kernel(x, w, scales, global_scales, topk_ids, act,
         su = _e4m3(su)
         acc_gate = tl.dot(a, _dequant_tile(qg, sg), acc=acc_gate)
         acc_up = tl.dot(a, _dequant_tile(qu, su), acc=acc_up)
-    global_scale = tl.load(global_scales + expert * GSTRIDE)
-    gate = acc_gate * global_scale
-    up = acc_up * global_scale
+    gate_scale = tl.load(global_scales + expert * GSTRIDE)
+    up_scale = tl.load(global_scales + expert * GSTRIDE + (1 if GSTRIDE == 2 else 0))
+    gate = acc_gate * gate_scale
+    up = acc_up * up_scale
     result = tl.sum(gate * tl.sigmoid(gate) * up, axis=0)
     tl.store(act + pair * N + offs_n, result.to(tl.bfloat16))
 
@@ -214,8 +215,9 @@ def dense_reference(x, original, topk_weights, topk_ids):
         acc = torch.zeros(K, dtype=torch.float32, device=x.device)
         for j in range(TOPK):
             e = topk_ids[t, j].item()
-            gate_up = F.linear(x[t:t + 1].float(), dequant(w13[e], w13s[e], g13[e, 0]))
-            h = F.silu(gate_up[:, :N]) * gate_up[:, N:]
+            gate = F.linear(x[t:t + 1].float(), dequant(w13[e, :N], w13s[e, :N], g13[e, 0]))
+            up = F.linear(x[t:t + 1].float(), dequant(w13[e, N:], w13s[e, N:], g13[e, 1]))
+            h = F.silu(gate) * up
             acc += F.linear(h, dequant(w2[e], w2s[e], g2[e])).squeeze(0) * topk_weights[t, j]
         ref[t] = acc
     return ref

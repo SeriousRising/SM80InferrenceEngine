@@ -14,7 +14,9 @@ use crate::cuda::{Context, DeviceBuffer, Function, LaunchConfig, Stream};
 use super::ExecutorError;
 use super::grid::Grid;
 use super::manifest::{KernelManifest, KernelSpec, VerifiedCubins, verify_cubins};
-use super::marlin::{EXPERTS, MarlinLaunch};
+use super::marlin::{
+    DUAL_W13_GLOBAL_SCALE_KEY, EXPERTS, MarlinLaunch, parse_dual_w13_global_scale,
+};
 
 const GROUP_SIZE: u32 = 16;
 
@@ -78,6 +80,7 @@ pub(super) struct PreparedMarlinFast {
     images: VerifiedCubins,
     max_shared: i32,
     forced_config: Option<String>,
+    dual_w13_global_scale: bool,
 }
 
 pub(crate) struct MarlinFastBackend<'ctx> {
@@ -87,6 +90,7 @@ pub(crate) struct MarlinFastBackend<'ctx> {
     sms: i32,
     max_shared: i32,
     forced_config: Option<String>,
+    dual_w13_global_scale: bool,
     pub(crate) prefer_m32_n256: bool,
     pub(crate) m8_grid4: bool,
 }
@@ -215,6 +219,15 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         for spec in &gemm_specs {
             validate_gemm_config(spec, max_shared - 512)?;
         }
+        let dual_w13_global_scale = parse_dual_w13_global_scale(&gemm_specs[0])?;
+        for spec in &gemm_specs[1..] {
+            if parse_dual_w13_global_scale(spec)? != dual_w13_global_scale {
+                return Err(ExecutorError::Manifest(format!(
+                    "marlin_moe_fast kernel {} disagrees on {DUAL_W13_GLOBAL_SCALE_KEY}",
+                    spec.name
+                )));
+            }
+        }
         let all_specs: Vec<_> = gemm_specs
             .iter()
             .chain(repack_specs.iter())
@@ -227,6 +240,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             images,
             max_shared,
             forced_config,
+            dual_w13_global_scale,
         })
     }
 
@@ -241,6 +255,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             images,
             max_shared,
             forced_config,
+            dual_w13_global_scale,
         } = prepared;
         let mut modules = HashMap::new();
         let mut functions = HashMap::new();
@@ -278,9 +293,14 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             sms,
             max_shared,
             forced_config,
+            dual_w13_global_scale,
             prefer_m32_n256: false,
             m8_grid4: false,
         })
+    }
+
+    pub fn has_dual_w13_global_scale(&self) -> bool {
+        self.dual_w13_global_scale
     }
 
     #[cfg(test)]
@@ -714,6 +734,15 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
     } else if spec.constexprs.get("FUSE_SWIGLU") == Some(&0) {
         expected_constexprs.insert("FUSE_SWIGLU".to_owned(), 0);
     }
+    if let Some(&val) = spec.constexprs.get(DUAL_W13_GLOBAL_SCALE_KEY) {
+        if val > 1 {
+            return Err(ExecutorError::Manifest(format!(
+                "invalid {DUAL_W13_GLOBAL_SCALE_KEY}={val} for {}",
+                spec.name
+            )));
+        }
+        expected_constexprs.insert(DUAL_W13_GLOBAL_SCALE_KEY.to_owned(), val);
+    }
     if spec.constexprs != expected_constexprs || spec.num_warps * 32 != expected_threads {
         return Err(ExecutorError::Manifest(format!(
             "invalid marlin_moe_fast config for {}",
@@ -830,7 +859,12 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack(directory: &Path) {
-    write_mock_pack_with_names(directory, &KERNEL_NAMES);
+    write_mock_pack_with_names_and_dual(directory, &KERNEL_NAMES, true);
+}
+
+#[cfg(test)]
+pub(crate) fn write_mock_pack_with_dual_scale(directory: &Path, dual_w13_global_scale: bool) {
+    write_mock_pack_with_names_and_dual(directory, &KERNEL_NAMES, dual_w13_global_scale);
 }
 
 #[cfg(test)]
@@ -886,6 +920,15 @@ pub(crate) fn write_mock_qwen_swiglu_pack(directory: &Path) {
 
 #[cfg(test)]
 fn write_mock_pack_with_names(directory: &Path, names: &[&str]) {
+    write_mock_pack_with_names_and_dual(directory, names, true);
+}
+
+#[cfg(test)]
+fn write_mock_pack_with_names_and_dual(
+    directory: &Path,
+    names: &[&str],
+    dual_w13_global_scale: bool,
+) {
     use crate::execution_package::sha256;
     use std::fmt::Write as _;
 
@@ -972,9 +1015,14 @@ fn write_mock_pack_with_names(directory: &Path, names: &[&str]) {
         } else {
             ""
         };
+        let dual_constexpr = if dual_w13_global_scale {
+            ", \"dual_w13_global_scale\": 1"
+        } else {
+            ""
+        };
         let _ = write!(
             json,
-            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{\"MOE_BLOCK_SIZE\": {block_size}, \"THREAD_K\": {tk}, \"THREAD_N\": {tn}, \"THREADS\": {threads}, \"STAGES\": {stages}, \"GROUP_BLOCKS\": 1{fuse_constexpr}}}, \"num_warps\": {}, \"num_stages\": {stages}, \"shared_memory_bytes\": {shared}, \"grid\": \"(1, 1, 1)\", \"cubin\": \"marlin_moe_fast.cubin\", \"sha256\": \"{digest}\"}}",
+            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{\"MOE_BLOCK_SIZE\": {block_size}, \"THREAD_K\": {tk}, \"THREAD_N\": {tn}, \"THREADS\": {threads}, \"STAGES\": {stages}, \"GROUP_BLOCKS\": 1{fuse_constexpr}{dual_constexpr}}}, \"num_warps\": {}, \"num_stages\": {stages}, \"shared_memory_bytes\": {shared}, \"grid\": \"(1, 1, 1)\", \"cubin\": \"marlin_moe_fast.cubin\", \"sha256\": \"{digest}\"}}",
             threads / 32
         );
     }
@@ -1408,5 +1456,35 @@ mod tests {
         }
         let w2_on = backend.select_with_swiglu(50, 2560, 640, 1, false).unwrap();
         assert_eq!(w2_on.grid, sms * 3);
+    }
+
+    #[test]
+    fn dual_w13_global_scale_flag_validates_dual_legacy_and_rejects_mixed() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+        let dual_dir = TempDir::new("q33-dual");
+        write_mock_pack_with_dual_scale(&dual_dir.0, true);
+        let dual = MarlinFastBackend::load(&ctx, &dual_dir.0, None).unwrap();
+        assert!(dual.has_dual_w13_global_scale());
+
+        let legacy_dir = TempDir::new("q33-legacy");
+        write_mock_pack_with_dual_scale(&legacy_dir.0, false);
+        let legacy = MarlinFastBackend::load(&ctx, &legacy_dir.0, None).unwrap();
+        assert!(!legacy.has_dual_w13_global_scale());
+
+        // Mixed dual/legacy entries inside one pack must be rejected.
+        let manifest_path = dual_dir.0.join("manifest.json");
+        let original = std::fs::read_to_string(&manifest_path).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&original).unwrap();
+        json["kernels"][0]["constexprs"]["dual_w13_global_scale"] = 0.into();
+        std::fs::write(&manifest_path, json.to_string()).unwrap();
+        assert!(MarlinFastBackend::load(&ctx, &dual_dir.0, None).is_err());
+
+        // Invalid dual_w13_global_scale value (> 1) must be rejected.
+        let mut bad: serde_json::Value = serde_json::from_str(&original).unwrap();
+        bad["kernels"][0]["constexprs"]["dual_w13_global_scale"] = 2.into();
+        std::fs::write(&manifest_path, bad.to_string()).unwrap();
+        assert!(MarlinFastBackend::load(&ctx, &dual_dir.0, None).is_err());
     }
 }

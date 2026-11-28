@@ -714,6 +714,10 @@ impl Inkling2VramFootprint {
     /// Exact resident GPU weight bytes for all 781 device-resident Inkling-2-Mini tensors
     /// (`model.llm.embed.weight` is kept host-backed for zero-VRAM O(1) row staging).
     pub const fn model_weights_bytes() -> usize {
+        Self::model_weights_bytes_for(true)
+    }
+
+    pub const fn model_weights_bytes_for(dual_w13_global_scale: bool) -> usize {
         // Top-level GPU tensors (53 tensors; embed.weight is host-backed):
         // embed_norm, norm, unembed, output_query, 19 SWA attn_queries, 4 Global attn_queries,
         // 24 mlp_queries, packed message_queries [12, 4, H].
@@ -755,13 +759,18 @@ impl Inkling2VramFootprint {
         let controllers =
             CORE_LEN * 4 * (GATE_RANK * 2 * HIDDEN_SIZE + 2 * HIDDEN_SIZE * GATE_RANK) * 2;
 
-        // NVFP4 experts (20 layers, repacked sizes equal raw + [128] f32 globals each)
+        // NVFP4 experts (20 layers, repacked sizes equal raw + [128] or [128, 2] f32 globals each)
+        let nvfp4_global_bytes = if dual_w13_global_scale {
+            2 * NUM_EXPERTS * 4
+        } else {
+            NUM_EXPERTS * 4
+        };
         let nvfp4_per_layer = NUM_EXPERTS * W13_OUT * (HIDDEN_SIZE / 2)
             + NUM_EXPERTS * W13_OUT * (HIDDEN_SIZE / 16)
-            + NUM_EXPERTS * 4
+            + nvfp4_global_bytes
             + NUM_EXPERTS * HIDDEN_SIZE * (INTERMEDIATE_SIZE / 2)
             + NUM_EXPERTS * HIDDEN_SIZE * (INTERMEDIATE_SIZE / 16)
-            + NUM_EXPERTS * 4;
+            + nvfp4_global_bytes;
         let nvfp4 = NVFP4_LAYER_COUNT * nvfp4_per_layer;
 
         // MXFP8 experts (4 layers, repacked sizes equal raw)
@@ -795,6 +804,7 @@ impl Inkling2VramFootprint {
             sms,
             SLIDING_WINDOW,
             1,
+            true,
         )
     }
 
@@ -813,6 +823,7 @@ impl Inkling2VramFootprint {
             sms,
             swa_ring_stride(options.max_step_tokens, swa_slot_stride_supported),
             max_verify_len,
+            true,
         )
     }
 
@@ -821,6 +832,7 @@ impl Inkling2VramFootprint {
         sms: i32,
         swa_ring_stride: usize,
         max_verify_len: usize,
+        dual_w13_global_scale: bool,
     ) -> Result<Self, ExecutorError> {
         let mul = |a: usize, b: usize| -> Result<usize, ExecutorError> {
             a.checked_mul(b).ok_or_else(|| {
@@ -841,7 +853,8 @@ impl Inkling2VramFootprint {
         } else {
             0
         };
-        let weights_bytes = Self::model_weights_bytes() + packed_norm_bytes;
+        let weights_bytes =
+            Self::model_weights_bytes_for(dual_w13_global_scale) + packed_norm_bytes;
         // 40 SWA visits x 2 (K, V) x [max_slots, swa_ring_stride, 8, 128] BF16
         let swa_kv_bytes = mul(
             NUM_SWA_VISITS * 2,
@@ -1877,11 +1890,12 @@ impl<'ctx> Inkling2Executor<'ctx> {
             )));
         }
         let sms = kernels.sms();
-        let footprint = Inkling2VramFootprint::estimate_for_options(
+        let footprint = Inkling2VramFootprint::estimate_with_layout(
             &allocation_options,
             sms,
-            base_swa_stride_ok,
+            swa_ring_stride,
             max_verify_len,
+            kernels.has_dual_w13_global_scale(),
         )?;
         let (free, total) = ctx.memory_info()?;
         if footprint.total_bytes.saturating_add(DEVICE_RESERVE_BYTES) > free {
@@ -7467,7 +7481,12 @@ fn preprocess_nvfp4_projection<'ctx>(
 
     let weight_out = ctx.allocate::<u8>(raw_weight.len())?;
     let scales_out = ctx.allocate::<u8>(raw_scales.len())?;
-    let globals_out = ctx.allocate::<f32>(NUM_EXPERTS)?;
+    let global_elements = if kernels.has_dual_w13_global_scale() {
+        2 * NUM_EXPERTS
+    } else {
+        NUM_EXPERTS
+    };
+    let globals_out = ctx.allocate::<f32>(global_elements)?;
     let weight_words = size_n * size_k / 8;
 
     stream.launch(

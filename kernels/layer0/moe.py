@@ -203,9 +203,14 @@ def nvfp4_gate_up_kernel(
         su = _e4m3(tl.load(sbase + (N + offs_n[:, None]) * (K // 16)))
         acc_gate = tl.dot(a, _dequant_tile(qg, sg), acc=acc_gate)
         acc_up = tl.dot(a, _dequant_tile(qu, su), acc=acc_up)
-    global_scale = tl.load(global_scales + expert * GSTRIDE, mask=valid, other=0.0)
-    gate = acc_gate * global_scale
-    up = acc_up * global_scale
+    gate_scale = tl.load(global_scales + expert * GSTRIDE, mask=valid, other=0.0)
+    up_scale = tl.load(
+        global_scales + expert * GSTRIDE + (1 if GSTRIDE == 2 else 0),
+        mask=valid,
+        other=0.0,
+    )
+    gate = acc_gate * gate_scale
+    up = acc_up * up_scale
     result = tl.sum(gate * tl.sigmoid(gate) * up, axis=0)
     tl.store(act + pair * N + offs_n, result.to(tl.bfloat16), mask=valid)
 
@@ -244,7 +249,8 @@ def nvfp4_gate_up_grouped_kernel(
         offs_kp = tl.arange(0, BLOCK_K // 2)
         qbase = w + expert * (2 * N * (K // 2))
         sbase = scales + expert * (2 * N * (K // 16))
-        global_scale = tl.load(global_scales + expert * GSTRIDE)
+        gate_scale = tl.load(global_scales + expert * GSTRIDE)
+        up_scale = tl.load(global_scales + expert * GSTRIDE + (1 if GSTRIDE == 2 else 0))
         acc_gate = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         acc_up = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         for k0 in range(0, K, BLOCK_K):
@@ -256,8 +262,8 @@ def nvfp4_gate_up_grouped_kernel(
             su = _e4m3(tl.load(sbase + (N + offs_n[:, None]) * (K // 16) + kp[None, :] // 8))
             acc_gate = tl.dot(a, _dequant_tile(qg, sg), acc=acc_gate)
             acc_up = tl.dot(a, _dequant_tile(qu, su), acc=acc_up)
-        gate = acc_gate * global_scale
-        up = acc_up * global_scale
+        gate = acc_gate * gate_scale
+        up = acc_up * up_scale
         result = gate * tl.sigmoid(gate) * up
         tl.store(act + pairs[:, None] * N + offs_n[None, :], result.to(tl.bfloat16), mask=selected[:, None])
 
@@ -418,9 +424,14 @@ def nvfp4_gate_up_gemv_kernel(
             ).to(tl.float32)
             acc_gate += tl.sum(_gemv_word_slice(words_g, sg, 4 * lane) * a[None, :], axis=1)
             acc_up += tl.sum(_gemv_word_slice(words_u, su, 4 * lane) * a[None, :], axis=1)
-    global_scale = tl.load(global_scales + expert * GSTRIDE, mask=valid, other=0.0)
-    gate = acc_gate * global_scale
-    up = acc_up * global_scale
+    gate_scale = tl.load(global_scales + expert * GSTRIDE, mask=valid, other=0.0)
+    up_scale = tl.load(
+        global_scales + expert * GSTRIDE + (1 if GSTRIDE == 2 else 0),
+        mask=valid,
+        other=0.0,
+    )
+    gate = acc_gate * gate_scale
+    up = acc_up * up_scale
     result = gate * tl.sigmoid(gate) * up
     tl.store(act + pair * N + offs_n, result.to(tl.bfloat16), mask=valid)
 
@@ -557,9 +568,14 @@ def nvfp4_gate_up_splitk_finalize_kernel(
         base = sorted_pairs + ((split * (M * TOPK) + pair) * 2) * N + offs
         gate += tl.load(base, mask=live, other=0.0)
         up += tl.load(base + N, mask=live, other=0.0)
-    global_scale = tl.load(global_scales + expert * GSTRIDE, mask=valid, other=0.0)
-    gate = gate * global_scale
-    up = up * global_scale
+    gate_scale = tl.load(global_scales + expert * GSTRIDE, mask=valid, other=0.0)
+    up_scale = tl.load(
+        global_scales + expert * GSTRIDE + (1 if GSTRIDE == 2 else 0),
+        mask=valid,
+        other=0.0,
+    )
+    gate = gate * gate_scale
+    up = up * up_scale
     result = gate * tl.sigmoid(gate) * up
     tl.store(act + pair * N + offs, result.to(tl.bfloat16), mask=live)
 
@@ -739,9 +755,14 @@ def _lut16_gate_up_impl(
         acc_gate += tl.sum(partial_gate * sg, axis=1)
         acc_up += tl.sum(partial_up * su, axis=1)
     if MOE_SPLITS == 1:
-        global_scale = tl.load(global_scales + expert * GSTRIDE, mask=valid, other=0.0)
-        gate = acc_gate * global_scale
-        up = acc_up * global_scale
+        gate_scale = tl.load(global_scales + expert * GSTRIDE, mask=valid, other=0.0)
+        up_scale = tl.load(
+            global_scales + expert * GSTRIDE + (1 if GSTRIDE == 2 else 0),
+            mask=valid,
+            other=0.0,
+        )
+        gate = acc_gate * gate_scale
+        up = acc_up * up_scale
         result = gate * tl.sigmoid(gate) * up
         tl.store(act + pair * N + offs_n, result.to(tl.bfloat16), mask=valid)
     else:

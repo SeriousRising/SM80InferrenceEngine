@@ -986,3 +986,112 @@ fn final_head_bf16_tie_first_index_and_flagged() {
     assert_eq!(out.argmax, 0);
     assert!(out.near_tie);
 }
+
+#[test]
+fn nvfp4_w13_unequal_gate_and_up_global_scales_decode_independently() {
+    // Test unequal [E, 2] gate/up global scales spanning the exact mtp.ref.qep
+    // gate/up ratio range (0.3665..3.5657). Every nibble is 0x22 (+1.0, +1.0)
+    // and every FP8 E4M3 block scale is 0x38 (1.0), so each dot product with an
+    // all-1.0 input of length K=16 equals 16.0 * global_scale.
+    let intermediate = 4;
+    let columns = 16;
+    let experts = 2;
+    let packed = vec![0x22_u8; experts * 2 * intermediate * (columns / 2)];
+    let scales = vec![0x38_u8; experts * 2 * intermediate * (columns / 16)];
+    let x = vec![1.0_f32; columns];
+
+    for (expert, gate_scale, up_scale) in
+        [(0usize, 0.3665_f32, 1.0_f32), (1usize, 3.5657_f32, 1.0_f32)]
+    {
+        let out = super::nvfp4_linear_w13(
+            &x,
+            &packed,
+            &scales,
+            expert,
+            intermediate,
+            columns,
+            gate_scale,
+            up_scale,
+        );
+        assert_eq!(out.len(), 2 * intermediate);
+        for row in 0..intermediate {
+            assert!(
+                (out[row] - 16.0 * gate_scale).abs() < 1e-5,
+                "expert {expert} gate row {row}: got {}, expected {}",
+                out[row],
+                16.0 * gate_scale
+            );
+            assert!(
+                (out[intermediate + row] - 16.0 * up_scale).abs() < 1e-5,
+                "expert {expert} up row {row}: got {}, expected {}",
+                out[intermediate + row],
+                16.0 * up_scale
+            );
+        }
+    }
+
+    // End-to-end Layer0Reference check: scaling only up_scale by `factor` must
+    // scale the routed expert output proportionally (and NOT leave it unchanged
+    // as the single-scale bug did).
+    let raw_equal = tiny_package();
+    let base_pkg = ExecutionPackage::parse(&raw_equal)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let (desc_offset, desc_len) = {
+        let desc = base_pkg
+            .manifest()
+            .tensors
+            .iter()
+            .find(|t| t.name == "layers.0.mlp.experts.w13_weight_scale_2")
+            .unwrap();
+        (desc.offset as usize, desc.byte_length as usize)
+    };
+    let base_layer = Layer0Reference::from_package(base_pkg).unwrap();
+    let cfg = base_layer.config().clone();
+    let tokens = input(&cfg, 1);
+    let init = state(&cfg, 0);
+    let out_base = base_layer
+        .run_decode_step(std::slice::from_ref(&tokens), &[init.clone()])
+        .unwrap();
+
+    // Flip every expert's up global scale in the serialized package from 0.75 to 0.75 * 3.5657
+    // (updating its sha256 header entry) and verify the MoE pending_block changes materially.
+    let mut modified = raw_equal.clone();
+    let old_slice = &raw_equal[desc_offset..desc_offset + desc_len];
+    let mut new_globals = Vec::with_capacity(old_slice.len());
+    for pair in old_slice.chunks_exact(8) {
+        let gate = f32::from_le_bytes(pair[0..4].try_into().unwrap());
+        let up = f32::from_le_bytes(pair[4..8].try_into().unwrap());
+        new_globals.extend_from_slice(&gate.to_le_bytes());
+        new_globals.extend_from_slice(&(up * 3.5657_f32).to_le_bytes());
+    }
+    let old_hash = crate::execution_package::sha256(old_slice).hex();
+    let new_hash = crate::execution_package::sha256(&new_globals).hex();
+    let header_end = raw_equal.windows(5).position(|w| w == b"\nend\n").unwrap() + 5;
+    let header = std::str::from_utf8(&raw_equal[..header_end])
+        .unwrap()
+        .replacen(&old_hash, &new_hash, 1);
+    modified[..header.len()].copy_from_slice(header.as_bytes());
+    modified[desc_offset..desc_offset + desc_len].copy_from_slice(&new_globals);
+
+    let mod_pkg = ExecutionPackage::parse(&modified)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let mod_layer = Layer0Reference::from_package(mod_pkg).unwrap();
+    let out_mod = mod_layer
+        .run_decode_step(std::slice::from_ref(&tokens), &[init])
+        .unwrap();
+    assert_eq!(out_base[0].router_indices, out_mod[0].router_indices);
+    let max_diff = out_base[0]
+        .pending_block
+        .iter()
+        .zip(&out_mod[0].pending_block)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff > 1e-4,
+        "changing up global scale in w13_weight_scale_2 must change Layer0Reference MoE output (max_diff={max_diff})"
+    );
+}

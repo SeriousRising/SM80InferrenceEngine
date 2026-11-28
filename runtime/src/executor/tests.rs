@@ -302,6 +302,10 @@ fn kernels() -> Directory {
 }
 
 fn marlin_kernels() -> Directory {
+    marlin_kernels_with_dual_scale(true)
+}
+
+fn marlin_kernels_with_dual_scale(dual_w13_global_scale: bool) -> Directory {
     let directory = Directory::new();
     let gemm_arguments = serde_json::json!([
         {"name":"A","type":"*bf16"}, {"name":"B","type":"*u8"},
@@ -323,12 +327,16 @@ fn marlin_kernels() -> Directory {
         ("marlin_nvfp4_m8_k64_n128_t128", 64, 128, 128, 28_928),
         ("marlin_nvfp4_m8_k128_n64_t128", 128, 64, 128, 37_120),
     ] {
+        let mut constexprs = serde_json::json!({
+            "MOE_BLOCK_SIZE": 8, "THREAD_K": k, "THREAD_N": n,
+            "THREADS": threads, "STAGES": 4, "GROUP_BLOCKS": 1
+        });
+        if dual_w13_global_scale {
+            constexprs["dual_w13_global_scale"] = serde_json::json!(1);
+        }
         entries.push(serde_json::json!({
             "name": name, "entry_symbol": name, "arguments": gemm_arguments.clone(),
-            "hidden_arguments": [], "constexprs": {
-                "MOE_BLOCK_SIZE": 8, "THREAD_K": k, "THREAD_N": n,
-                "THREADS": threads, "STAGES": 4, "GROUP_BLOCKS": 1
-            },
+            "hidden_arguments": [], "constexprs": constexprs,
             "num_warps": threads / 32, "num_stages": 4,
             "shared_memory_bytes": shared, "grid": "(1, 1, 1)",
             "cubin": "marlin_moe.cubin", "sha256": marlin_digest.clone()
@@ -396,9 +404,14 @@ fn marlin_kernels() -> Directory {
             0,
         ),
     ] {
+        let constexprs = if dual_w13_global_scale && name == "marlin_nvfp4_process_global_scales" {
+            serde_json::json!({"dual_w13_global_scale": 1})
+        } else {
+            serde_json::json!({})
+        };
         entries.push(serde_json::json!({
             "name": name, "entry_symbol": name, "arguments": arguments,
-            "hidden_arguments": [], "constexprs": {}, "num_warps": warps,
+            "hidden_arguments": [], "constexprs": constexprs, "num_warps": warps,
             "num_stages": 4, "shared_memory_bytes": shared, "grid": "(1, 1, 1)",
             "cubin": "repack.cubin", "sha256": repack_digest.clone()
         }));
@@ -27159,6 +27172,187 @@ fn wave_q27_c1_shared_recurrent_k8_vram_staging_commit_fork_and_batch_guard() {
     shared_k8.release(req0).unwrap();
     shared_k8.release(req1).unwrap();
     shared_k8.release(forked).unwrap();
+}
+
+#[test]
+fn marlin_dual_and_legacy_global_scale_contract_and_guards() {
+    let make_package = |unequal: bool| -> Vec<u8> {
+        let tensors: Vec<_> = TENSOR_SPECS
+            .iter()
+            .map(|spec| {
+                if spec.name == "mlp.experts.w13_weight_scale_2" {
+                    let mut payload = Vec::with_capacity(marlin::EXPERTS * 8);
+                    for expert in 0..marlin::EXPERTS {
+                        let gate = 0.25_f32 + (expert as f32) * 1e-4;
+                        let up = if unequal && expert == 7 {
+                            gate / 0.3665_f32
+                        } else if unequal && expert == 42 {
+                            gate / 3.5657_f32
+                        } else {
+                            gate
+                        };
+                        payload.extend_from_slice(&gate.to_le_bytes());
+                        payload.extend_from_slice(&up.to_le_bytes());
+                    }
+                    (
+                        format!("layers.0.{}", spec.name),
+                        spec.dtype,
+                        vec![marlin::EXPERTS as u64, 2],
+                        payload,
+                    )
+                } else {
+                    let shape = vec![1];
+                    let width = spec.dtype.byte_width() as usize;
+                    (
+                        format!("layers.0.{}", spec.name),
+                        spec.dtype,
+                        shape,
+                        vec![0; width],
+                    )
+                }
+            })
+            .collect();
+        build_package(&tensors, &["shape gdn_decode 0 1 16 4".to_owned()])
+    };
+
+    let ctx = context();
+    let directory = kernels();
+    let equal_pkg = make_package(false);
+    let unequal_pkg = make_package(true);
+    let marlin_dual = marlin_kernels_with_dual_scale(true);
+    let marlin_legacy = marlin_kernels_with_dual_scale(false);
+    let fast_dual = Directory::new();
+    super::marlin_fast::write_mock_pack_with_dual_scale(&fast_dual.0, true);
+    let fast_legacy = Directory::new();
+    super::marlin_fast::write_mock_pack_with_dual_scale(&fast_legacy.0, false);
+
+    // 1. Equal-scale package works on BOTH legacy single-scale and dual-scale packs.
+    let legacy_exec = load_with(
+        &ctx,
+        &equal_pkg,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_legacy.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !legacy_exec
+            .marlin
+            .as_ref()
+            .unwrap()
+            .has_dual_w13_global_scale()
+    );
+    match legacy_exec
+        .tensors
+        .get("layers.0.mlp.experts.w13_weight_scale_2")
+    {
+        Some(TensorBuffer::F32(buf)) => assert_eq!(buf.len(), marlin::EXPERTS),
+        other => {
+            let _ = other;
+            panic!("expected F32 buffer for w13_weight_scale_2");
+        }
+    }
+
+    let dual_exec = load_with(
+        &ctx,
+        &equal_pkg,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dual.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        dual_exec
+            .marlin
+            .as_ref()
+            .unwrap()
+            .has_dual_w13_global_scale()
+    );
+    match dual_exec
+        .tensors
+        .get("layers.0.mlp.experts.w13_weight_scale_2")
+    {
+        Some(TensorBuffer::F32(buf)) => assert_eq!(buf.len(), 2 * marlin::EXPERTS),
+        other => {
+            let _ = other;
+            panic!("expected F32 buffer for w13_weight_scale_2");
+        }
+    }
+    assert_eq!(
+        dual_exec.footprint.weights - legacy_exec.footprint.weights,
+        marlin::EXPERTS * 4
+    );
+
+    // 2. Unequal-scale package SUCCEEDS on dual-scale marlin + marlin_fast and allocates 2 * EXPERTS.
+    let unequal_dual = load_with(
+        &ctx,
+        &unequal_pkg,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dual.0.clone()),
+            marlin_moe_fast: true,
+            marlin_moe_fast_kernels: Some(fast_dual.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    match unequal_dual
+        .tensors
+        .get("layers.0.mlp.experts.w13_weight_scale_2")
+    {
+        Some(TensorBuffer::F32(buf)) => assert_eq!(buf.len(), 2 * marlin::EXPERTS),
+        other => {
+            let _ = other;
+            panic!("expected F32 buffer for w13_weight_scale_2");
+        }
+    }
+
+    // 3. Unequal-scale package FAILS FAST on legacy single-scale marlin_moe pack.
+    let legacy_err = load_with(
+        &ctx,
+        &unequal_pkg,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_legacy.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("legacy pack must reject unequal gate/up w13_weight_scale_2");
+    assert!(
+        matches!(legacy_err, ExecutorError::Manifest(ref msg) if msg.contains("unequal gate/up w13_weight_scale_2")),
+        "unexpected error: {legacy_err}"
+    );
+
+    // 4. Mismatched marlin_moe vs marlin_moe_fast dual-scale modes are rejected in both directions.
+    for (m_dir, f_dir) in [(&marlin_dual, &fast_legacy), (&marlin_legacy, &fast_dual)] {
+        let mismatch = load_with(
+            &ctx,
+            &equal_pkg,
+            &directory,
+            &ExecutorOptions {
+                moe_backend: MoeBackend::Marlin,
+                marlin_kernels: Some(m_dir.0.clone()),
+                marlin_moe_fast: true,
+                marlin_moe_fast_kernels: Some(f_dir.0.clone()),
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .expect("mismatched marlin_moe and marlin_moe_fast dual-scale packs must fail");
+        assert!(
+            matches!(mismatch, ExecutorError::Manifest(ref msg) if msg.contains("disagree on the NVFP4 global-scale layout")),
+            "unexpected mismatch error: {mismatch}"
+        );
+    }
 }
 mod parallel_qsa;
 mod sampling;

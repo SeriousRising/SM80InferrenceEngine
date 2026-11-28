@@ -341,7 +341,8 @@ __device__ inline void MarlinDevice(
       has_zp && !is_zp_float && !std::is_same<scalar_t, nv_bfloat16>::value ||
       has_zp && !is_zp_float && !(b_type == vllm::kU8);
 
-  float global_scale_f32 = 1.0f;
+  float global_scale_gate_f32 = 1.0f;
+  float global_scale_up_f32 = 1.0f;
 
   static_assert(group_blocks != 0,
                 "runtime activation ordering is not supported");
@@ -493,7 +494,7 @@ __device__ inline void MarlinDevice(
         idx = idx < prob_m_top_k ? idx : 0;
         float topk_weight_tmp = topk_weights_ptr[idx];
         if constexpr (b_type == vllm::kFE2M1f && s_type == vllm::kFE4M3fn) {
-          topk_weight_tmp *= global_scale_f32;
+          topk_weight_tmp *= global_scale_gate_f32;
         }
         c_scalar_t2 topk_weight_val =
             Cdtype::num2num2(Cdtype::float2num(topk_weight_tmp));
@@ -517,7 +518,9 @@ __device__ inline void MarlinDevice(
     expert_id = expert_ids_ptr[block_id];
 
     if constexpr (b_type == vllm::kFE2M1f && s_type == vllm::kFE4M3fn) {
-      global_scale_f32 = global_scale_ptr[expert_id];
+      float2 gs = reinterpret_cast<const float2*>(global_scale_ptr)[expert_id];
+      global_scale_gate_f32 = gs.x;
+      global_scale_up_f32 = gs.y;
     }
 
     B_expert_off = expert_id * prob_n * prob_k / (pack_factor * 4);
@@ -1585,13 +1588,20 @@ __device__ inline void MarlinDevice(
     int c_sh_rd = c_sh_stride * (threadIdx.x / (2 * thread_n_blocks)) +
                   (threadIdx.x % (2 * thread_n_blocks));
 
+    const int half_n = prob_n / 2;
+    const int warp_col =
+        slice_col * (16 * thread_n_blocks) + 64 * (threadIdx.x / 32);
+
     // We first reorder in shared memory to guarantee the most efficient final
     // global write patterns
-    auto write = [&](int idx, float c0, float c1, FragS& s, FragS& b_bias) {
+    auto write = [&](int idx, float c0, float c1, FragS& s, FragS& b_bias,
+                     int out_col) {
       if constexpr (b_type == vllm::kFE2M1f && s_type == vllm::kFE4M3fn) {
         if (!mul_topk_weights) {
-          c0 *= global_scale_f32;
-          c1 *= global_scale_f32;
+          const float gs = (out_col < half_n) ? global_scale_gate_f32
+                                              : global_scale_up_f32;
+          c0 *= gs;
+          c1 *= gs;
         }
       }
 
@@ -1633,28 +1643,29 @@ __device__ inline void MarlinDevice(
       for (int i = 0; i < thread_m_blocks; i++) {
   #pragma unroll
         for (int j = 0; j < (is_a_8bit ? 2 : 4); j++) {
+          const int out_col = warp_col + 16 * j;
           if constexpr (m_block_size_8) {
             int wr = c_sh_wr + 16 * j;
             write(wr, frag_c[i][j][0][0], frag_c[i][j][0][1],
                   frag_s[j / 2][2 * (j % 2) + 0],
-                  frag_bias[j / 2][2 * (j % 2) + 0]);
+                  frag_bias[j / 2][2 * (j % 2) + 0], out_col);
             write(wr + 8, frag_c[i][j][0][2], frag_c[i][j][0][3],
                   frag_s[j / 2][2 * (j % 2) + 1],
-                  frag_bias[j / 2][2 * (j % 2) + 1]);
+                  frag_bias[j / 2][2 * (j % 2) + 1], out_col);
           } else {
             int wr = c_sh_wr + 8 * j;
             write(wr + (4 * c_sh_stride) * 0 + 0, frag_c[i][j][0][0],
                   frag_c[i][j][0][1], frag_s[j / 2][2 * (j % 2) + 0],
-                  frag_bias[j / 2][2 * (j % 2) + 0]);
+                  frag_bias[j / 2][2 * (j % 2) + 0], out_col);
             write(wr + (4 * c_sh_stride) * 8 + 0, frag_c[i][j][0][2],
                   frag_c[i][j][0][3], frag_s[j / 2][2 * (j % 2) + 0],
-                  frag_bias[j / 2][2 * (j % 2) + 0]);
+                  frag_bias[j / 2][2 * (j % 2) + 0], out_col);
             write(wr + (4 * c_sh_stride) * 0 + 4, frag_c[i][j][1][0],
                   frag_c[i][j][1][1], frag_s[j / 2][2 * (j % 2) + 1],
-                  frag_bias[j / 2][2 * (j % 2) + 1]);
+                  frag_bias[j / 2][2 * (j % 2) + 1], out_col);
             write(wr + (4 * c_sh_stride) * 8 + 4, frag_c[i][j][1][2],
                   frag_c[i][j][1][3], frag_s[j / 2][2 * (j % 2) + 1],
-                  frag_bias[j / 2][2 * (j % 2) + 1]);
+                  frag_bias[j / 2][2 * (j % 2) + 1], out_col);
           }
         }
         c_sh_wr += 16 * (4 * c_sh_stride);
