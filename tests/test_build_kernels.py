@@ -390,6 +390,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
         from tools.marlin_dense import (
             FAST_DECODE_GEMM_CONFIGS,
             GEMM_CONFIGS,
+            N32_DECODE_GEMM_CONFIGS,
             PREPROCESS_CONFIGS,
             build_marlin_dense,
             kernel_cache_size,
@@ -406,6 +407,9 @@ class MarlinKernelBuildTest(unittest.TestCase):
         self.assertEqual(kernel_cache_size(64, 64, 1, 3), 18_816)
         self.assertEqual(kernel_cache_size(64, 256, 1, 3), 56_832)
         self.assertEqual(kernel_cache_size(128, 64, 1, 3), 37_248)
+        # Wave D5 3-stage zero-lock N=32 narrow-N decode/absorb tiles.
+        self.assertEqual(kernel_cache_size(128, 32, 1, 3), 24_768)
+        self.assertEqual(kernel_cache_size(128, 32, 2, 3), 37_056)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             compiler = root / "nvcc"
@@ -421,10 +425,14 @@ class MarlinKernelBuildTest(unittest.TestCase):
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
             self.assertEqual(
                 len(manifest["kernels"]),
-                len(GEMM_CONFIGS) + len(FAST_DECODE_GEMM_CONFIGS) + len(PREPROCESS_CONFIGS),
+                len(GEMM_CONFIGS)
+                + len(FAST_DECODE_GEMM_CONFIGS)
+                + len(N32_DECODE_GEMM_CONFIGS)
+                + len(PREPROCESS_CONFIGS),
             )
             self.assertEqual(len(GEMM_CONFIGS), 15)
             self.assertEqual(len(FAST_DECODE_GEMM_CONFIGS), 4)
+            self.assertEqual(len(N32_DECODE_GEMM_CONFIGS), 3)
             for kernel in manifest["kernels"]:
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["hidden_arguments"], [])
@@ -432,7 +440,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(cubin).hexdigest(), kernel["sha256"])
                 self.assertTrue(all("torch" not in argument["type"] for argument in kernel["arguments"]))
             gemms = [k for k in manifest["kernels"] if k["name"].startswith("marlin_dense_u8_")]
-            self.assertEqual(len(gemms), 19)
+            self.assertEqual(len(gemms), 22)
             for gemm in gemms:
                 constexprs = gemm["constexprs"]
                 self.assertEqual(len(gemm["arguments"]), 18)
@@ -455,7 +463,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
             self.assertEqual({g["constexprs"]["STAGES"] for g in gemms}, {3, 4})
             # Every .cu entry is in the manifest and vice versa.
             source = (Path(__file__).resolve().parents[1] / "kernels/marlin_dense/marlin_dense.cu").read_text()
-            entries = set(re.findall(r"MARLIN_DENSE_U8(?:_S3)?_ENTRY\((\w+),", source))
+            entries = set(re.findall(r"MARLIN_DENSE_U8(?:(?:_N32)?_S3)?_ENTRY\((\w+),", source))
             self.assertEqual(entries, {g["name"] for g in gemms})
             for source in (Path(__file__).resolve().parents[1] / "kernels" / "marlin_dense").glob("*"):
                 if source.suffix in {".cu", ".h", ".cuh", ".hpp"}:

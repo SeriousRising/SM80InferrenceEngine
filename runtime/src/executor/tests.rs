@@ -20803,6 +20803,51 @@ pub(super) fn marlin_dense_kernels_with_fast_decode() -> Directory {
     dir
 }
 
+pub(super) fn marlin_dense_kernels_with_n32_decode() -> Directory {
+    let dir = marlin_dense_kernels_with_fast_decode();
+    let path = dir.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let dense_template = entries
+        .iter()
+        .find(|entry| entry["name"] == "marlin_dense_u8_m8_k128_n64_t128_s3")
+        .unwrap()
+        .clone();
+    let gemm_arguments = dense_template["arguments"].clone();
+    let dense_digest = dense_template["sha256"].clone();
+    for (name, m8, m_blocks, shared) in [
+        ("marlin_dense_u8_m8_k128_n32_t128_s3", 1, 1, 24_768),
+        ("marlin_dense_u8_m16_k128_n32_t128_s3", 0, 1, 24_768),
+        ("marlin_dense_u8_m32_k128_n32_t128_s3", 0, 2, 37_056),
+    ] {
+        entries.push(serde_json::json!({
+            "name": name,
+            "entry_symbol": name,
+            "arguments": gemm_arguments,
+            "hidden_arguments": [],
+            "constexprs": {
+                "M_BLOCK_8": m8,
+                "M_BLOCKS": m_blocks,
+                "THREAD_K": 128,
+                "THREAD_N": 32,
+                "THREADS": 128,
+                "STAGES": 3,
+                "PER_CHANNEL": 1
+            },
+            "num_warps": 4,
+            "num_stages": 3,
+            "shared_memory_bytes": shared,
+            "grid": "(1, 1, 1)",
+            "cubin": "marlin_dense.cubin",
+            "sha256": dense_digest
+        }));
+    }
+    assert_eq!(entries.len(), 27);
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    dir
+}
+
 #[test]
 fn qwen_hillclimb_wave_q1_fast_align_and_block_sizes() {
     let ctx = context();
@@ -28880,6 +28925,378 @@ fn wave_d4_deferred_rank0_commit_overlap_and_error_safety() {
     assert!(!generator.has_deferred_rank0_commit());
 }
 
+mod parallel_qsa;
+mod sampling;
+mod slots;
+
+#[test]
+fn qwen_d5_shared_mlp_overlap_forks_before_router_and_saves_fused_vram() {
+    let router_pack = Directory::new();
+    super::router_cuda::write_mock_pack(&router_pack.0);
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+
+    // Validation: requires --moe-zero-copy-overlap and conflicts with --small-gemm triton.
+    let ctx_err = context();
+    assert!(matches!(
+        load_with(
+            &ctx_err,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                qwen_shared_mlp_overlap: true,
+                ..ExecutorOptions::default()
+            },
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--moe-zero-copy-overlap")
+    ));
+    assert!(matches!(
+        load_with(
+            &ctx_err,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                gemm: GemmBackend::MockCublas,
+                small_gemm: SmallGemm::Triton,
+                moe_zero_copy_overlap: true,
+                qwen_shared_mlp_overlap: true,
+                router_cuda_kernels: Some(router_pack.0.clone()),
+                ..ExecutorOptions::default()
+            },
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--small-gemm triton")
+    ));
+
+    // Baseline fused (`qwen_shared_mlp_overlap = false`): builds small_gemm_fused weight.
+    let ctx_base = context();
+    let base_exec = load_with(
+        &ctx_base,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Fused,
+            moe_zero_copy_overlap: true,
+            qwen_shared_mlp_overlap: false,
+            router_cuda_kernels: Some(router_pack.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(base_exec.tensors.contains_key(&fused_mlp_weight_name(0)));
+
+    // Wave D5 (`qwen_shared_mlp_overlap = true` with `--small-gemm fused`):
+    // skips building `small_gemm_fused`, allocates 0 B extra VRAM (saves fused weight + scratch),
+    // and forks `moe_aux` BEFORE `router` (`gate.weight`) runs on main stream.
+    let ctx = context();
+    let mut executor = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Fused,
+            moe_zero_copy_overlap: true,
+            qwen_shared_mlp_overlap: true,
+            router_cuda_kernels: Some(router_pack.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(!executor.tensors.contains_key(&fused_mlp_weight_name(0)));
+    assert_eq!(executor.scratch.small_gemm_fused.len(), 1);
+    assert!(executor.footprint.weights < base_exec.footprint.weights);
+    assert!(executor.footprint.step_scratch < base_exec.footprint.step_scratch);
+
+    let main_stream = executor.stream.raw_handle();
+    let aux = executor.moe_aux.as_ref().expect("moe_aux present");
+    let aux_stream = aux.stream.raw_handle();
+    let fork_event = aux.fork_event.raw_handle();
+    let join_event = aux.join_event.raw_handle();
+    let main_ws = executor.blas.as_ref().unwrap().1.address();
+    let aux_ws = executor.moe_aux_blas_workspace.as_ref().unwrap().address();
+
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    mock::clear_stream_log();
+    crate::cuda::cublaslt::mock::clear_calls();
+    executor.step(&[decode(request, 5)]).unwrap();
+
+    // Verify fork/join ordering in stream_log.
+    let log = mock::stream_log();
+    let fork_record = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Record {
+                stream: main_stream,
+                event: fork_event,
+            }
+        })
+        .expect("fork record on main");
+    let fork_wait = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Wait {
+                stream: aux_stream,
+                event: fork_event,
+            }
+        })
+        .expect("fork wait on aux");
+    let join_record = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Record {
+                stream: aux_stream,
+                event: join_event,
+            }
+        })
+        .expect("join record on aux");
+    let join_wait = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Wait {
+                stream: main_stream,
+                event: join_event,
+            }
+        })
+        .expect("join wait on main");
+    assert!(fork_record < fork_wait);
+    assert!(fork_wait < join_record);
+    assert!(join_record < join_wait);
+
+    // Verify `shared_gate_up`, `shared_down`, and `shared_gate` all run on `aux_stream`
+    // BEFORE `router` (`gate.weight`) is enqueued on `main_stream` (i.e. after fork!).
+    let router_out = executor.scratch.router_logits[0].address();
+    let shared_gate_up_out = executor.scratch.shared_gate_up.address();
+    let shared_down_out = executor.scratch.shared_output.address();
+    let shared_gate_out = executor.scratch.shared_gate.address();
+    let matmuls: Vec<(usize, u64, u64)> = crate::cuda::cublaslt::mock::calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            crate::cuda::cublaslt::mock::Call::Matmul {
+                stream,
+                workspace,
+                d,
+                ..
+            } => Some((stream, workspace, d)),
+            _ => None,
+        })
+        .collect();
+    let gate_up_pos = matmuls
+        .iter()
+        .position(|&(s, ws, d)| s == aux_stream && ws == aux_ws && d == shared_gate_up_out)
+        .expect("shared gate_up on aux_stream");
+    let down_pos = matmuls
+        .iter()
+        .position(|&(s, ws, d)| s == aux_stream && ws == aux_ws && d == shared_down_out)
+        .expect("shared down on aux_stream");
+    let gate_pos = matmuls
+        .iter()
+        .position(|&(s, ws, d)| s == aux_stream && ws == aux_ws && d == shared_gate_out)
+        .expect("shared gate on aux_stream");
+    let router_pos = matmuls
+        .iter()
+        .position(|&(s, ws, d)| s == main_stream && ws == main_ws && d == router_out)
+        .expect("BF16 router on main_stream");
+    assert!(gate_up_pos < down_pos && down_pos < gate_pos);
+    // In `launch_moe_zero_copy_overlap`, `aux_stream` shared work is enqueued right after fork
+    // and BEFORE `router` on `main_stream` so the GPU runs them concurrently.
+    assert!(
+        gate_up_pos < router_pos,
+        "shared gate_up must be enqueued on aux_stream after fork and before main router"
+    );
+
+    let launch_streams = mock::launch_streams();
+    assert!(launch_streams.contains(&("silu_and_mul_strided_bf16".to_owned(), aux_stream)));
+    assert!(launch_streams.contains(&("router_top10_cuda".to_owned(), main_stream)));
+    assert!(launch_streams.contains(&(
+        "moe_reduce_shared_gate_strided_bf16".to_owned(),
+        main_stream
+    )));
+}
+
+#[test]
+fn qwen_d5_int8_shared_and_ple_keep_router_bf16_and_use_n32_decode() {
+    let router_pack = Directory::new();
+    super::router_cuda::write_mock_pack(&router_pack.0);
+    let dense_d5_dir = marlin_dense_kernels_with_n32_decode();
+
+    // 2-layer (0..=1) package with PLE on layer 1 and real BF16 2D weight shapes so both
+    // MockCublas dimension checks and GPU Marlin BF16 row quantization run at true model sizes.
+    let mut tensors: Vec<_> = (0u32..=1)
+        .flat_map(|layer| {
+            TENSOR_SPECS.iter().map(move |spec| {
+                let real = spec.dtype == DType::Bf16
+                    && spec.shape.len() == 2
+                    && spec.name != "linear_attn.in_proj_qkvz.weight";
+                let shape = if real { spec.shape.to_vec() } else { vec![1] };
+                let width =
+                    spec.dtype.byte_width() as usize * shape.iter().product::<u64>() as usize;
+                (
+                    format!("layers.{layer}.{}", spec.name),
+                    spec.dtype,
+                    shape,
+                    vec![0; width],
+                )
+            })
+        })
+        .collect();
+    for (name, dtype, shape, payload) in ple_tensors() {
+        if name == "layers.1.ple.kv_proj.weight" {
+            let real_shape = vec![PLE_KV_WIDTH as u64, PLE_EMBED as u64];
+            let width = dtype.byte_width() as usize * PLE_KV_WIDTH * PLE_EMBED;
+            tensors.push((name, dtype, real_shape, vec![0; width]));
+        } else {
+            tensors.push((name, dtype, shape, payload));
+        }
+    }
+    let extra = vec![
+        "shape gdn_decode 0-1 1 16 4".to_owned(),
+        format!(
+            "host_tensor layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight fp8e4m3 16,160 row-major {PLE_TABLE_FILE} 0 2560 {}",
+            digest_hex(sha256(&ple_table()).as_bytes())
+        ),
+        "provenance layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight host-copy synthetic"
+            .to_owned(),
+    ];
+    let package = build_package(&tensors, &extra);
+
+    let directory = kernels();
+    let table = ple_directory();
+    let mut options = ple_options(&package, &table);
+    options.gemm = GemmBackend::MockCublas;
+    options.small_gemm = SmallGemm::Fused;
+    options.moe_zero_copy_overlap = true;
+    options.qwen_shared_mlp_overlap = true;
+    options.router_cuda_kernels = Some(router_pack.0.clone());
+    options.w8a16_backend = W8a16Backend::Marlin;
+    options.marlin_dense_kernels = Some(dense_d5_dir.0.clone());
+    options.marlin_dense_tiles = MarlinDenseTiles::Wide;
+    options.marlin_dense_fast_decode = true;
+    options.marlin_dense_n32_decode = true;
+    options.int8_projections = vec![Int8ProjectionFamily::Shared, Int8ProjectionFamily::Ple];
+    options.int8_projections_replace = true;
+
+    let ctx = context();
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+
+    // Both shared_expert.gate_up_proj and shared_expert.down_proj are quantized and replaced
+    // across every layer, while router (`gate.weight`) and `shared_expert_gate.weight` stay BF16.
+    for layer in [0u32, 1u32] {
+        for suffix in [
+            "mlp.shared_expert.gate_up_proj",
+            "mlp.shared_expert.down_proj",
+        ] {
+            let orig = format!("layers.{layer}.{suffix}.weight");
+            let repacked = format!("layers.{layer}.{suffix}.sm80_w8a16_q.marlin");
+            assert!(
+                !executor.tensors.contains_key(&orig),
+                "{orig} BF16 original must be dropped under --int8-projections-replace"
+            );
+            assert!(
+                executor.tensors.contains_key(&repacked),
+                "{repacked} must be installed"
+            );
+        }
+        assert!(
+            matches!(
+                executor
+                    .tensors
+                    .get(&format!("layers.{layer}.mlp.gate.weight")),
+                Some(TensorBuffer::Bf16(_))
+            ),
+            "layer {layer} router must remain strictly BF16"
+        );
+        assert!(
+            !executor
+                .tensors
+                .contains_key(&format!("layers.{layer}.mlp.gate.sm80_w8a16_q.marlin")),
+            "layer {layer} router must never be quantized"
+        );
+        assert!(matches!(
+            executor
+                .tensors
+                .get(&format!("layers.{layer}.mlp.shared_expert_gate.weight")),
+            Some(TensorBuffer::Bf16(_))
+        ));
+    }
+    // PLE `kv_proj` on layer 1 is quantized and replaced (N=12800 is an exact multiple of 128).
+    assert!(!executor.tensors.contains_key("layers.1.ple.kv_proj.weight"));
+    assert!(
+        executor
+            .tensors
+            .contains_key("layers.1.ple.kv_proj.sm80_w8a16_q.marlin")
+    );
+    assert!(
+        executor.scratch.int8_padded_output.is_none(),
+        "shared (1280, 2560) and ple (12800) are exact multiples of 128 -> zero padding scratch"
+    );
+
+    let main_stream = executor.stream.raw_handle();
+    let aux_stream = executor.moe_aux.as_ref().unwrap().stream.raw_handle();
+    let u8_addr = |name: &str| match executor.tensor(name).unwrap() {
+        TensorBuffer::U8(buf) => buf.address(),
+        _ => panic!("expected U8 Marlin weight for {name}"),
+    };
+    let gate_up_q0 = u8_addr("layers.0.mlp.shared_expert.gate_up_proj.sm80_w8a16_q.marlin");
+    let down_q0 = u8_addr("layers.0.mlp.shared_expert.down_proj.sm80_w8a16_q.marlin");
+    let ple_q1 = u8_addr("layers.1.ple.kv_proj.sm80_w8a16_q.marlin");
+    let router_out0 = executor.scratch.router_logits[0].address();
+
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    crate::cuda::cublaslt::mock::clear_calls();
+    executor.step(&[decode(request, 5)]).unwrap();
+
+    let launches = mock::launches();
+    let launch_streams = mock::launch_streams();
+    // Shared gate_up (N=1280 -> grid=40) and shared down (N=2560 -> grid=80) dispatch zero-lock
+    // Wave D5 N=32 kernel on aux_stream!
+    let gu_idx = launches
+        .iter()
+        .position(|l| l.arguments.get(1) == Some(&gate_up_q0))
+        .expect("shared gate_up Marlin dense launch");
+    assert_eq!(launches[gu_idx].name, "marlin_dense_u8_m8_k128_n32_t128_s3");
+    assert_eq!(launches[gu_idx].grid, [40, 1, 1]);
+    assert_eq!(launches[gu_idx].shared_memory_bytes, 24_768);
+    assert_eq!(launch_streams[gu_idx].1, aux_stream);
+
+    let dn_idx = launches
+        .iter()
+        .position(|l| l.arguments.get(1) == Some(&down_q0))
+        .expect("shared down Marlin dense launch");
+    assert_eq!(launches[dn_idx].name, "marlin_dense_u8_m8_k128_n32_t128_s3");
+    assert_eq!(launches[dn_idx].grid, [80, 1, 1]);
+    assert_eq!(launches[dn_idx].shared_memory_bytes, 24_768);
+    assert_eq!(launch_streams[dn_idx].1, aux_stream);
+
+    // PLE kv_proj (N=12800 -> grid=200) dispatches Wave Q18 k128_n64_t128_s3 on main_stream!
+    let ple_idx = launches
+        .iter()
+        .position(|l| l.arguments.get(1) == Some(&ple_q1))
+        .expect("PLE kv_proj Marlin dense launch");
+    assert_eq!(
+        launches[ple_idx].name,
+        "marlin_dense_u8_m8_k128_n64_t128_s3"
+    );
+    assert_eq!(launches[ple_idx].grid, [200, 1, 1]);
+    assert_eq!(launch_streams[ple_idx].1, main_stream);
+
+    // Router stays strictly BF16 cuBLASLt on main_stream.
+    let router_bf16 = crate::cuda::cublaslt::mock::calls()
+        .into_iter()
+        .any(|call| {
+            matches!(
+                call,
+                crate::cuda::cublaslt::mock::Call::Matmul { stream, d, .. }
+                    if stream == main_stream && d == router_out0
+            )
+        });
+    assert!(
+        router_bf16,
+        "router must execute as BF16 cuBLASLt on main_stream"
+    );
+}
 mod parallel_qsa;
 mod sampling;
 mod slots;
