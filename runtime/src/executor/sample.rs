@@ -37,13 +37,21 @@ impl Sampling {
         self.temperature == 0.0
     }
 
-    fn uses_history(&self) -> bool {
+    pub fn uses_history(&self) -> bool {
         // Two negative-zero penalties can turn a seen -0.0 logit into +0.0.
         self.repetition_penalty != 1.0
             || self.presence_penalty != 0.0
             || self.frequency_penalty != 0.0
             || (self.presence_penalty.is_sign_negative()
                 && self.frequency_penalty.is_sign_negative())
+    }
+
+    /// True when candidate generation needs at most `max_k` raw top-k
+    /// candidates without altering the sampled distribution: `top_k` fits in
+    /// `1..=max_k` and either penalties are ignored (MTP drafter) or no
+    /// history-based penalty is active.
+    pub fn fits_topk_fast(&self, max_k: u32, ignore_penalties: bool) -> bool {
+        (1..=max_k).contains(&self.top_k) && (ignore_penalties || !self.uses_history())
     }
 }
 

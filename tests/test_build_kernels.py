@@ -477,16 +477,27 @@ class MarlinKernelBuildTest(unittest.TestCase):
             compiler.chmod(0o755)
             manifest = build_topk_cuda(root / "out", str(compiler))
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
-            self.assertEqual(len(manifest["kernels"]), 4)
+            self.assertEqual(len(manifest["kernels"]), 7)
             by_name = {kernel["name"]: kernel for kernel in manifest["kernels"]}
             self.assertEqual(
                 set(by_name),
                 {
                     "lm_topk_split_cuda",
                     "lm_topk_merge_cuda",
+                    "lm_topk20_split_cuda",
+                    "lm_topk20_merge_cuda",
                     "mtp_chain_step_link_cuda",
                     "mtp_chain_step_link_v2_cuda",
+                    "mtp_chain_step_link_v3_cuda",
                 },
+            )
+            self.assertEqual(
+                by_name["lm_topk20_split_cuda"]["constexprs"],
+                {"TOPK": 20, "MAX_SPLITS": 64},
+            )
+            self.assertEqual(
+                by_name["lm_topk20_merge_cuda"]["constexprs"],
+                {"TOPK": 20, "MAX_SPLITS": 64},
             )
             self.assertEqual(by_name["mtp_chain_step_link_cuda"]["num_warps"], 4)
             self.assertEqual(
@@ -494,20 +505,21 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 {"TOPK": 64, "HIDDEN_SIZE": 2560, "HC_STREAMS": 4},
             )
             self.assertEqual(len(by_name["mtp_chain_step_link_cuda"]["arguments"]), 22)
-            self.assertEqual(by_name["mtp_chain_step_link_v2_cuda"]["num_warps"], 4)
-            self.assertEqual(by_name["mtp_chain_step_link_v2_cuda"]["shared_memory_bytes"], 0)
-            self.assertEqual(
-                by_name["mtp_chain_step_link_v2_cuda"]["constexprs"],
-                {"TOPK": 64, "HIDDEN_SIZE": 2560, "HC_STREAMS": 4},
-            )
-            self.assertEqual(len(by_name["mtp_chain_step_link_v2_cuda"]["arguments"]), 24)
-            self.assertEqual(
-                by_name["mtp_chain_step_link_v2_cuda"]["arguments"][-2:],
-                [
-                    {"name": "absorb_last_row_ptr", "type": "*i32"},
-                    {"name": "streams_a_ptr", "type": "*bf16"},
-                ],
-            )
+            for v_name in ("mtp_chain_step_link_v2_cuda", "mtp_chain_step_link_v3_cuda"):
+                self.assertEqual(by_name[v_name]["num_warps"], 4)
+                self.assertEqual(by_name[v_name]["shared_memory_bytes"], 0)
+                self.assertEqual(
+                    by_name[v_name]["constexprs"],
+                    {"TOPK": 64, "HIDDEN_SIZE": 2560, "HC_STREAMS": 4},
+                )
+                self.assertEqual(len(by_name[v_name]["arguments"]), 24)
+                self.assertEqual(
+                    by_name[v_name]["arguments"][-2:],
+                    [
+                        {"name": "absorb_last_row_ptr", "type": "*i32"},
+                        {"name": "streams_a_ptr", "type": "*bf16"},
+                    ],
+                )
             from tools.test_topk_cuda import CHAIN_LINK_V2_CASES
 
             greedy_rows = {

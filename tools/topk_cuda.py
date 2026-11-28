@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "topk_cuda"
 
 TOPK_CANDIDATES = 64
+TOPK_FAST_CANDIDATES = 20
 TOPK_MAX_SPLITS = 64
 CHAIN_LINK_THREADS = 128
 CHAIN_LINK_WARPS = 4
@@ -130,6 +131,32 @@ def build_topk_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
             "sha256": digest,
         },
         {
+            "name": "lm_topk20_split_cuda",
+            "entry_symbol": "lm_topk20_split_cuda",
+            "arguments": arguments(SPLIT_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {"TOPK": TOPK_FAST_CANDIDATES, "MAX_SPLITS": TOPK_MAX_SPLITS},
+            "num_warps": 8,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(64, M, 1)",
+            "cubin": "lm_topk_splitv.cubin",
+            "sha256": digest,
+        },
+        {
+            "name": "lm_topk20_merge_cuda",
+            "entry_symbol": "lm_topk20_merge_cuda",
+            "arguments": arguments(MERGE_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {"TOPK": TOPK_FAST_CANDIDATES, "MAX_SPLITS": TOPK_MAX_SPLITS},
+            "num_warps": 8,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(M, 1, 1)",
+            "cubin": "lm_topk_splitv.cubin",
+            "sha256": digest,
+        },
+        {
             "name": "mtp_chain_step_link_cuda",
             "entry_symbol": "mtp_chain_step_link_cuda",
             "arguments": arguments(CHAIN_LINK_ARGUMENTS),
@@ -149,6 +176,23 @@ def build_topk_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
         {
             "name": "mtp_chain_step_link_v2_cuda",
             "entry_symbol": "mtp_chain_step_link_v2_cuda",
+            "arguments": arguments(CHAIN_LINK_V2_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {
+                "TOPK": TOPK_CANDIDATES,
+                "HIDDEN_SIZE": CHAIN_HIDDEN_SIZE,
+                "HC_STREAMS": CHAIN_HC_STREAMS,
+            },
+            "num_warps": CHAIN_LINK_WARPS,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(1, 1, 1)",
+            "cubin": "lm_topk_splitv.cubin",
+            "sha256": digest,
+        },
+        {
+            "name": "mtp_chain_step_link_v3_cuda",
+            "entry_symbol": "mtp_chain_step_link_v3_cuda",
             "arguments": arguments(CHAIN_LINK_V2_ARGUMENTS),
             "hidden_arguments": [],
             "constexprs": {

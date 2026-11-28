@@ -4,9 +4,11 @@
 namespace {
 
 constexpr int TOPK = 64;
+constexpr int TOPK_FAST = 20;
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int MAX_ELEMS_PER_THREAD = 16;
+constexpr int MAX_SPLITS = 64;
 
 __device__ __forceinline__ uint16_t bf16_to_order_key_p1(uint16_t bits, bool& is_nan) {
   is_nan = (bits & 0x7FFFu) > 0x7F80u;
@@ -103,12 +105,8 @@ __device__ __forceinline__ int32_t block_min_i32(int32_t val, int32_t* smem_warp
   return smem_warp[WARPS];
 }
 
-} // namespace
-
-// Stage 1: Split-V top-64 per chunk.
-// Grid: (splits, M, 1), Block: (256, 1, 1).
-// Requires ceil(V / splits) <= 256 * 16 = 4096 (e.g. splits=64 covers V <= 262144).
-extern "C" __global__ void __launch_bounds__(THREADS) lm_topk_split_cuda(
+template <int K>
+__device__ __forceinline__ void lm_topk_split_impl(
     const uint16_t* __restrict__ logits_ptr,
     uint64_t* __restrict__ part_keys_ptr,
     int32_t* __restrict__ part_nan_ptr,
@@ -150,9 +148,9 @@ extern "C" __global__ void __launch_bounds__(THREADS) lm_topk_split_cuda(
   __shared__ uint64_t smem_u64[WARPS + 1];
   __shared__ int32_t smem_i32[WARPS + 1];
 
-  uint64_t* out_part = part_keys_ptr + static_cast<size_t>(row * splits + split) * TOPK;
+  uint64_t* out_part = part_keys_ptr + static_cast<size_t>(row * splits + split) * K;
 
-  for (int pick = 0; pick < TOPK; ++pick) {
+  for (int pick = 0; pick < K; ++pick) {
     const uint64_t best = block_max_u64(local_best, smem_u64);
     if (tid == 0) {
       out_part[pick] = best;
@@ -187,10 +185,8 @@ extern "C" __global__ void __launch_bounds__(THREADS) lm_topk_split_cuda(
   }
 }
 
-// Stage 2: Merge splits * 64 candidates into final top-64 + argmax (with optional vocab map).
-// Grid: (M, 1, 1), Block: (256, 1, 1).
-// Requires splits <= 64 (so splits * 64 <= 4096 = 256 * 16).
-extern "C" __global__ void __launch_bounds__(THREADS) lm_topk_merge_cuda(
+template <int K, int OUT_STRIDE>
+__device__ __forceinline__ void lm_topk_merge_impl(
     const uint64_t* __restrict__ part_keys_ptr,
     const int32_t* __restrict__ part_nan_ptr,
     float* __restrict__ out_logits_ptr,
@@ -200,17 +196,18 @@ extern "C" __global__ void __launch_bounds__(THREADS) lm_topk_merge_cuda(
     int32_t splits,
     int32_t V,
     int32_t mapped) {
+  constexpr int MERGE_ELEMS = (MAX_SPLITS * K + THREADS - 1) / THREADS;
   const int row = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
-  const int total_cands = splits * TOPK;
+  const int total_cands = splits * K;
 
   const uint64_t* row_cands = part_keys_ptr + static_cast<size_t>(row) * static_cast<size_t>(total_cands);
 
-  uint64_t cands[MAX_ELEMS_PER_THREAD];
+  uint64_t cands[MERGE_ELEMS];
   uint64_t local_best = 0ull;
 
 #pragma unroll
-  for (int i = 0; i < MAX_ELEMS_PER_THREAD; ++i) {
+  for (int i = 0; i < MERGE_ELEMS; ++i) {
     const int idx = i * THREADS + tid;
     const uint64_t c = (idx < total_cands) ? row_cands[idx] : 0ull;
     cands[i] = c;
@@ -225,11 +222,11 @@ extern "C" __global__ void __launch_bounds__(THREADS) lm_topk_merge_cuda(
   const int32_t local_nan = (tid < splits) ? part_nan_ptr[row * splits + tid] : V;
   const int32_t row_nan = block_min_i32(local_nan, smem_i32);
 
-  float* row_logits = out_logits_ptr + static_cast<size_t>(row) * TOPK;
-  int32_t* row_ids = out_ids_ptr + static_cast<size_t>(row) * TOPK;
+  float* row_logits = out_logits_ptr + static_cast<size_t>(row) * OUT_STRIDE;
+  int32_t* row_ids = out_ids_ptr + static_cast<size_t>(row) * OUT_STRIDE;
 
   int32_t pick0_id = 0;
-  for (int pick = 0; pick < TOPK; ++pick) {
+  for (int pick = 0; pick < K; ++pick) {
     const uint64_t best = block_max_u64(local_best, smem_u64);
     if (tid == 0) {
       if (best != 0ull) {
@@ -251,7 +248,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) lm_topk_merge_cuda(
     if (local_best == best) {
       uint64_t next_best = 0ull;
 #pragma unroll
-      for (int i = 0; i < MAX_ELEMS_PER_THREAD; ++i) {
+      for (int i = 0; i < MERGE_ELEMS; ++i) {
         if (cands[i] == best) {
           cands[i] = 0ull;
         } else if (cands[i] > next_best) {
@@ -259,6 +256,13 @@ extern "C" __global__ void __launch_bounds__(THREADS) lm_topk_merge_cuda(
         }
       }
       local_best = next_best;
+    }
+  }
+
+  if constexpr (K < OUT_STRIDE) {
+    if (tid >= K && tid < OUT_STRIDE) {
+      row_logits[tid] = __uint_as_float(0xFF800000u);
+      row_ids[tid] = 0;
     }
   }
 
@@ -271,6 +275,65 @@ extern "C" __global__ void __launch_bounds__(THREADS) lm_topk_merge_cuda(
     }
     out_argmax_ptr[row] = (mapped != 0) ? map_ptr[argmax_id] : argmax_id;
   }
+}
+
+} // namespace
+
+// Stage 1: Split-V top-64 per chunk.
+// Grid: (splits, M, 1), Block: (256, 1, 1).
+// Requires ceil(V / splits) <= 256 * 16 = 4096 (e.g. splits=64 covers V <= 262144).
+extern "C" __global__ void __launch_bounds__(THREADS) lm_topk_split_cuda(
+    const uint16_t* __restrict__ logits_ptr,
+    uint64_t* __restrict__ part_keys_ptr,
+    int32_t* __restrict__ part_nan_ptr,
+    int32_t V) {
+  lm_topk_split_impl<TOPK>(logits_ptr, part_keys_ptr, part_nan_ptr, V);
+}
+
+// Stage 1b (Wave D2 / Q42): Split-V top-20 fast path for top_k <= 20 (3.2x less
+// partial traffic and 40 vs 128 CTA barriers per split).
+// Grid: (splits, M, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(THREADS) lm_topk20_split_cuda(
+    const uint16_t* __restrict__ logits_ptr,
+    uint64_t* __restrict__ part_keys_ptr,
+    int32_t* __restrict__ part_nan_ptr,
+    int32_t V) {
+  lm_topk_split_impl<TOPK_FAST>(logits_ptr, part_keys_ptr, part_nan_ptr, V);
+}
+
+// Stage 2: Merge splits * 64 candidates into final top-64 + argmax (with optional vocab map).
+// Grid: (M, 1, 1), Block: (256, 1, 1).
+// Requires splits <= 64 (so splits * 64 <= 4096 = 256 * 16).
+extern "C" __global__ void __launch_bounds__(THREADS) lm_topk_merge_cuda(
+    const uint64_t* __restrict__ part_keys_ptr,
+    const int32_t* __restrict__ part_nan_ptr,
+    float* __restrict__ out_logits_ptr,
+    int32_t* __restrict__ out_ids_ptr,
+    int32_t* __restrict__ out_argmax_ptr,
+    const int32_t* __restrict__ map_ptr,
+    int32_t splits,
+    int32_t V,
+    int32_t mapped) {
+  lm_topk_merge_impl<TOPK, TOPK>(
+      part_keys_ptr, part_nan_ptr, out_logits_ptr, out_ids_ptr, out_argmax_ptr, map_ptr, splits, V, mapped);
+}
+
+// Stage 2b (Wave D2 / Q42): Merge splits * 20 candidates into top-20 + argmax inside
+// the existing stride-64 output buffer (slots 20..64 filled with (-inf, 0), 0 B VRAM delta).
+// Grid: (M, 1, 1), Block: (256, 1, 1).
+// Requires splits <= 64 (so splits * 20 <= 1280 = 256 * 5).
+extern "C" __global__ void __launch_bounds__(THREADS) lm_topk20_merge_cuda(
+    const uint64_t* __restrict__ part_keys_ptr,
+    const int32_t* __restrict__ part_nan_ptr,
+    float* __restrict__ out_logits_ptr,
+    int32_t* __restrict__ out_ids_ptr,
+    int32_t* __restrict__ out_argmax_ptr,
+    const int32_t* __restrict__ map_ptr,
+    int32_t splits,
+    int32_t V,
+    int32_t mapped) {
+  lm_topk_merge_impl<TOPK_FAST, TOPK>(
+      part_keys_ptr, part_nan_ptr, out_logits_ptr, out_ids_ptr, out_argmax_ptr, map_ptr, splits, V, mapped);
 }
 
 namespace {
@@ -541,6 +604,200 @@ extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_st
     uint4* __restrict__ dst_streams = reinterpret_cast<uint4*>(streams_a_ptr);
     for (int i = tid; i < CHAIN_HC_VEC_COUNT; i += CHAIN_LINK_THREADS) {
       dst_streams[i] = src_streams[i];
+    }
+  }
+}
+
+// Stage 3c (Wave D2 / Q42): Warp-parallel FP64 device-indirected MTP chain step link.
+// Grid: (1, 1, 1), Block: (128, 1, 1), 0 B dynamic smem, 0 B local stack/spills.
+//
+// Identical 24-arg ABI to mtp_chain_step_link_v2_cuda and 100% bit-exact FP64 output:
+// - Skips O(TOPK^2) tie-break via single hardware BAR.RED.OR (`__syncthreads_or`) when
+//   equal-logit runs are already ascending in global ID (common case).
+// - Evaluates `exp((double(s_vals[tid]) - top) / temperature)` in parallel across lanes
+//   `tid < kept` (up to 64 lanes / 2 warps), then executes the exact same 0..kept-1 FP64
+//   prefix sum and inverse-CDF draw order as v2 and runtime/src/executor/sample.rs.
+extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_step_link_v3_cuda(
+    const float* __restrict__ topk_vals_ptr,
+    const int32_t* __restrict__ topk_ids_ptr,
+    const int32_t* __restrict__ argmax_id_ptr,
+    const int32_t* __restrict__ id_map_ptr,
+    const double* __restrict__ uniform_u_ptr,
+    const float* __restrict__ sampling_params_ptr,
+    const int32_t* __restrict__ vocab_to_local_ptr,
+    const uint16_t* __restrict__ pre_normed_embed_ptr,
+    uint16_t* __restrict__ attn_input_out_ptr,
+    uint16_t* __restrict__ pending_injection_out_ptr,
+    int32_t* __restrict__ qsa_positions_ptr,
+    int32_t* __restrict__ chain_tokens_out_ptr,
+    float* __restrict__ chain_topk_vals_out_ptr,
+    int32_t* __restrict__ chain_topk_ids_out_ptr,
+    int32_t* __restrict__ chain_argmax_out_ptr,
+    int32_t step_idx,
+    int32_t src_row,
+    int32_t is_greedy,
+    int32_t mapped,
+    int32_t vocab_size,
+    int32_t vocab_len,
+    int32_t advance_step,
+    const int32_t* __restrict__ absorb_last_row_ptr,
+    uint16_t* __restrict__ streams_a_ptr) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int32_t eff_src_row =
+      (step_idx == 0 && src_row < 0) ? absorb_last_row_ptr[0] : src_row;
+
+  __shared__ float s_vals[TOPK];
+  __shared__ int32_t s_ids[TOPK];
+  __shared__ double s_weights[TOPK];
+  __shared__ int32_t s_picked_id;
+
+  if (is_greedy == 0) {
+    if (tid < TOPK) {
+      const float v = topk_vals_ptr[static_cast<size_t>(eff_src_row) * TOPK + tid];
+      int32_t id = topk_ids_ptr[static_cast<size_t>(eff_src_row) * TOPK + tid];
+      if (mapped != 0 && id >= 0 && id < vocab_len) {
+        id = id_map_ptr[id];
+      }
+      s_vals[tid] = v;
+      s_ids[tid] = id;
+    }
+    __syncthreads();
+
+    const float top_f32 = s_vals[0];
+    if (isfinite(top_f32)) {
+      const bool needs_tie_sort =
+          (tid > 0 && tid < TOPK && s_vals[tid - 1] == s_vals[tid] &&
+           s_ids[tid - 1] > s_ids[tid]);
+      if (__syncthreads_or(needs_tie_sort)) {
+        if (tid == 0) {
+          for (int i = 1; i < TOPK; ++i) {
+            const float v = s_vals[i];
+            const int32_t id = s_ids[i];
+            int j = i - 1;
+            while (j >= 0 && s_vals[j] == v && s_ids[j] > id) {
+              s_ids[j + 1] = s_ids[j];
+              --j;
+            }
+            s_ids[j + 1] = id;
+          }
+        }
+        __syncthreads();
+      }
+
+      int32_t kept = static_cast<int32_t>(sampling_params_ptr[2]);
+      if (kept < 1) {
+        kept = 1;
+      } else if (kept > TOPK) {
+        kept = TOPK;
+      }
+      if (tid < kept) {
+        const double temperature = static_cast<double>(sampling_params_ptr[0]);
+        const double top = static_cast<double>(top_f32);
+        s_weights[tid] = exp((static_cast<double>(s_vals[tid]) - top) / temperature);
+      }
+      __syncthreads();
+
+      if (tid == 0) {
+        const int32_t argmax_id = argmax_id_ptr[eff_src_row];
+        const double top_p = static_cast<double>(sampling_params_ptr[1]);
+        double total = 0.0;
+        for (int i = 0; i < kept; ++i) {
+          total += s_weights[i];
+        }
+        const double cutoff = top_p * total;
+        int nucleus_len = 0;
+        double mass = 0.0;
+        for (int i = 0; i < kept; ++i) {
+          mass += s_weights[i];
+          nucleus_len = i + 1;
+          if (mass >= cutoff) {
+            break;
+          }
+        }
+        double draw = uniform_u_ptr[step_idx] * mass;
+        int32_t picked_id = s_ids[nucleus_len - 1];
+        for (int i = 0; i < nucleus_len; ++i) {
+          const double w = s_weights[i];
+          if (draw < w) {
+            picked_id = s_ids[i];
+            break;
+          }
+          draw -= w;
+        }
+        s_picked_id = picked_id;
+        chain_tokens_out_ptr[step_idx] = picked_id;
+        chain_argmax_out_ptr[step_idx] = argmax_id;
+        if (advance_step != 0) {
+          if (step_idx == 0) {
+            qsa_positions_ptr[0] = qsa_positions_ptr[eff_src_row] + 1;
+          } else {
+            qsa_positions_ptr[0] = qsa_positions_ptr[0] + 1;
+          }
+        }
+      }
+    } else {
+      if (tid == 0) {
+        const int32_t argmax_id = argmax_id_ptr[eff_src_row];
+        s_picked_id = argmax_id;
+        chain_tokens_out_ptr[step_idx] = argmax_id;
+        chain_argmax_out_ptr[step_idx] = argmax_id;
+        if (advance_step != 0) {
+          if (step_idx == 0) {
+            qsa_positions_ptr[0] = qsa_positions_ptr[eff_src_row] + 1;
+          } else {
+            qsa_positions_ptr[0] = qsa_positions_ptr[0] + 1;
+          }
+        }
+      }
+    }
+    __syncthreads();
+
+    if (tid < TOPK) {
+      chain_topk_vals_out_ptr[static_cast<size_t>(step_idx) * TOPK + tid] = s_vals[tid];
+      chain_topk_ids_out_ptr[static_cast<size_t>(step_idx) * TOPK + tid] = s_ids[tid];
+    }
+  } else {
+    if (tid == 0) {
+      const int32_t argmax_id = argmax_id_ptr[eff_src_row];
+      s_picked_id = argmax_id;
+      chain_tokens_out_ptr[step_idx] = argmax_id;
+      chain_argmax_out_ptr[step_idx] = argmax_id;
+      if (advance_step != 0) {
+        if (step_idx == 0) {
+          qsa_positions_ptr[0] = qsa_positions_ptr[eff_src_row] + 1;
+        } else {
+          qsa_positions_ptr[0] = qsa_positions_ptr[0] + 1;
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (advance_step != 0) {
+    const int32_t picked_id = s_picked_id;
+    int32_t local_idx = 0;
+    if (picked_id >= 0 && picked_id < vocab_size) {
+      const int32_t mapped_local = vocab_to_local_ptr[picked_id];
+      if (mapped_local >= 0 && mapped_local < vocab_len) {
+        local_idx = mapped_local;
+      }
+    }
+    const uint4* __restrict__ src = reinterpret_cast<const uint4*>(
+        pre_normed_embed_ptr + static_cast<size_t>(local_idx) * CHAIN_HIDDEN_SIZE);
+    uint4* __restrict__ dst = reinterpret_cast<uint4*>(attn_input_out_ptr);
+    for (int i = tid; i < CHAIN_VEC_COUNT; i += CHAIN_LINK_THREADS) {
+      dst[i] = src[i];
+    }
+    if (tid < CHAIN_HC_STREAMS) {
+      pending_injection_out_ptr[tid] = 0;
+    }
+    if (step_idx == 0 && eff_src_row > 0) {
+      const uint4* __restrict__ src_streams = reinterpret_cast<const uint4*>(
+          streams_a_ptr + static_cast<size_t>(eff_src_row) * CHAIN_HC_WIDTH);
+      uint4* __restrict__ dst_streams = reinterpret_cast<uint4*>(streams_a_ptr);
+      for (int i = tid; i < CHAIN_HC_VEC_COUNT; i += CHAIN_LINK_THREADS) {
+        dst_streams[i] = src_streams[i];
+      }
     }
   }
 }

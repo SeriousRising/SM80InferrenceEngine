@@ -2181,7 +2181,9 @@ pub(crate) mod mock {
                     "hc_up_repack_w8a16_cuda" => (2, &[]),
                     "hc_up_gated_mix_w8a16_repacked_cuda" => (6, &[5]),
                     "mtp_chain_step_link_cuda" => (22, &[15, 16, 17, 18, 19, 20, 21]),
-                    "mtp_chain_step_link_v2_cuda" => (24, &[15, 16, 17, 18, 19, 20, 21]),
+                    "mtp_chain_step_link_v2_cuda" | "mtp_chain_step_link_v3_cuda" => {
+                        (24, &[15, 16, 17, 18, 19, 20, 21])
+                    }
                     "router_sigmoid_top8_align8_e128_k8_cuda"
                     | "router_sigmoid_top8_align16_e128_k8_cuda"
                     | "router_sigmoid_top8_align8_m64_e128_k8_cuda"
@@ -2303,8 +2305,8 @@ pub(crate) mod mock {
                     // Head argmax, for the pruned draft head's map/V checks.
                     "lm_argmax_kernel" => (5, &[3, 4]),
                     "lm_topk_kernel" => (4, &[3]),
-                    "lm_topk_split_cuda" => (4, &[3]),
-                    "lm_topk_merge_cuda" => (9, &[6, 7, 8]),
+                    "lm_topk_split_cuda" | "lm_topk20_split_cuda" => (4, &[3]),
+                    "lm_topk_merge_cuda" | "lm_topk20_merge_cuda" => (9, &[6, 7, 8]),
                     // The select scratch pointer and its stride.
                     "qsa_select_kernel" => (6, &[1, 5]),
                     "qsa_select_hist_cuda" => (4, &[1]),

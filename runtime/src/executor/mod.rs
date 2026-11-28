@@ -2894,6 +2894,10 @@ struct GraphKey {
     generation_step: bool,
     /// A step with a sampled request launches `lm_topk` after `lm_argmax`.
     head_topk: bool,
+    /// Wave D2: sampled step uses `lm_topk20_{split,merge}_cuda` (`top_k <= 20`, no active penalties).
+    head_topk_fast20: bool,
+    /// Wave D2: single-request MTP absorb slices `launch_final_head` to its last row only.
+    head_last_row_only: bool,
     qsa_splits: u32,
     /// Grid size of `qsa_index_scores`, or 0 when that kernel is not launched.
     qsa_scores_tokens: u32,
@@ -2926,6 +2930,7 @@ struct MtpChainGraphKey {
     absorb_last_row: Option<u32>,
     draft_count: u32,
     is_greedy: bool,
+    head_topk_fast20: bool,
     qsa_splits: u32,
     qsa_scores_tokens: u32,
     qsa_selector: qsa::Selector,
@@ -3431,6 +3436,10 @@ pub struct Layer0Executor<'ctx> {
     /// The in-flight step has a sampled request, so its head also launches
     /// `lm_topk` (set per step like `mtp_step`, read until the next step).
     head_topk: Cell<bool>,
+    /// Wave D2: the in-flight sampled step dispatches `lm_topk20_{split,merge}_cuda`.
+    head_topk_fast20: Cell<bool>,
+    /// Wave D2: single-request MTP absorb slices `launch_final_head` to row `tokens - 1`.
+    head_last_row_only: Cell<bool>,
     /// Launch and commit semantics of the in-flight step.
     step_kind: Cell<StepKind>,
     /// When true under `--qwen-prefill-last-logits`, non-final prefill chunks skip `lm_head`.
@@ -5523,7 +5532,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mtp_single_graph = if mtp_single_graph_enabled {
             if !topk_cuda
                 .as_ref()
-                .is_some_and(|b| b.has_chain_link() || b.has_chain_link_v2())
+                .is_some_and(topk_cuda::TopkCudaBackend::has_any_chain_link)
             {
                 return Err(ExecutorError::Manifest(format!(
                     "--mtp-single-graph requires `{}` in the topk_cuda kernel pack (rebuild topk_cuda)",
@@ -5887,6 +5896,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 record_kernel_timing: Cell::new(false),
                 mtp_step: Cell::new(false),
                 head_topk: Cell::new(false),
+                head_topk_fast20: Cell::new(false),
+                head_last_row_only: Cell::new(false),
                 step_kind: Cell::new(StepKind::Reference),
                 skip_prefill_lm_head: Cell::new(false),
                 qsa_skip_ring_write: Cell::new(false),
@@ -7446,6 +7457,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         if !self.pipeline_payload && !self.head_active() {
             self.skip_prefill_lm_head.set(false);
             self.qsa_skip_ring_write.set(false);
+            self.head_last_row_only.set(false);
             return Err(ExecutorError::InvalidBatch(
                 "generation steps need pipeline_payload or a head".to_owned(),
             ));
@@ -7538,6 +7550,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.step_kind.set(StepKind::Reference);
         self.skip_prefill_lm_head.set(false);
         self.qsa_skip_ring_write.set(false);
+        self.head_last_row_only.set(false);
         let mut timing = timed?;
         let started = Instant::now();
         if !fast_d2h {
@@ -8233,6 +8246,47 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.qsa_skip_ring_write.set(skip);
     }
 
+    /// Hint from the MTP drafter that the next single-request non-prefill absorb only
+    /// consumes the last row's head outputs (`streams_a`, `head_argmax`, `topk`), so
+    /// `launch_final_head` can slice `top_hc_mixer` + `draft_head` + `lm_argmax`/`lm_topk`
+    /// to row `tokens - 1` (Wave D2). Automatically cleared after each step.
+    pub(crate) fn set_head_last_row_only(&self, last_row_only: bool) {
+        self.head_last_row_only.set(last_row_only);
+    }
+
+    fn head_last_row_only_active(&self, tokens: u32) -> bool {
+        self.head_last_row_only.get()
+            && tokens > 1
+            && self.generation_logits.is_none()
+            && self.topk_check_logits.is_none()
+    }
+
+    fn use_topk20_for_batch(&self, batch: &[DecodeRequest]) -> bool {
+        if !self.head_topk.get()
+            || !self.fast_draft_sampling
+            || self.topk_check_logits.is_some()
+            || !self
+                .topk_cuda
+                .as_ref()
+                .is_some_and(topk_cuda::TopkCudaBackend::has_topk20)
+        {
+            return false;
+        }
+        let mut any_sampled = false;
+        for decode in batch {
+            if let Some(sampler) = &self.samplers[decode.request.slot_index()] {
+                any_sampled = true;
+                if !sampler
+                    .sampling()
+                    .fits_topk_fast(topk_cuda::TOPK_FAST as u32, self.mtp_head)
+                {
+                    return false;
+                }
+            }
+        }
+        any_sampled
+    }
+
     fn record_qsa_ring_step_writes(&mut self, batch: &[DecodeRequest], staged: StagedStep) {
         if self.qsa.is_none() {
             return;
@@ -8265,6 +8319,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             self.skip_prefill_lm_head.set(false);
             self.qsa_skip_ring_write.set(false);
+            self.head_last_row_only.set(false);
             return Err(ExecutorError::InvalidBatch(
                 "capture/reference/isolated steps require --qwen-slim-scratch off".to_owned(),
             ));
@@ -8272,11 +8327,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         if let Err(error) = self.context.make_current() {
             self.skip_prefill_lm_head.set(false);
             self.qsa_skip_ring_write.set(false);
+            self.head_last_row_only.set(false);
             return Err(error.into());
         }
         if let Err(error) = self.validate_batch(batch) {
             self.skip_prefill_lm_head.set(false);
             self.qsa_skip_ring_write.set(false);
+            self.head_last_row_only.set(false);
             return Err(error);
         }
         let has_c1_shared =
@@ -8289,6 +8346,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
                 self.skip_prefill_lm_head.set(false);
                 self.qsa_skip_ring_write.set(false);
+                self.head_last_row_only.set(false);
                 return Err(error);
             }
             self.slots[index].uses_c1_shared_recurrent =
@@ -8312,6 +8370,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .iter()
                     .any(|decode| self.samplers[decode.request.slot_index()].is_some()),
         );
+        self.head_topk_fast20.set(self.use_topk20_for_batch(batch));
         let result = (|| {
             let host_started = Instant::now();
             let staged = match prepared {
@@ -8392,6 +8451,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.mtp_step.set(false);
         self.skip_prefill_lm_head.set(false);
         self.qsa_skip_ring_write.set(false);
+        self.head_topk_fast20.set(false);
+        self.head_last_row_only.set(false);
         if let Err(error) = result {
             // Drain any async H2D/D2H transfers already enqueued before the error
             // so executor-owned pinned buffers do not remain permanently HostInFlight.
@@ -8571,6 +8632,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             .set(batch.iter().any(|decode| decode.mtp_glue.is_some()));
         // Reference steps never sample; do not inherit the last generation step's flag.
         self.head_topk.set(false);
+        self.head_topk_fast20.set(false);
+        self.head_last_row_only.set(false);
         let result = (|| {
             let staged = self.stage_inputs(batch)?;
             self.launch_step_graphed(batch, staged)?;
@@ -8579,6 +8642,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         })();
         self.mtp_step.set(false);
         self.qsa_skip_ring_write.set(false);
+        self.head_topk_fast20.set(false);
+        self.head_last_row_only.set(false);
         result
     }
 
@@ -8669,6 +8734,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             mtp_glue: batch.iter().any(|decode| decode.mtp_glue.is_some()),
             generation_step: self.step_kind.get().is_generation(),
             head_topk: self.head_topk.get(),
+            head_topk_fast20: self.head_topk_fast20.get(),
+            head_last_row_only: self.head_last_row_only_active(tokens),
             qsa_splits,
             qsa_scores_tokens,
             qsa_selector,
@@ -8811,7 +8878,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             && self
                 .topk_cuda
                 .as_ref()
-                .is_some_and(|b| b.has_chain_link() || b.has_chain_link_v2())
+                .is_some_and(topk_cuda::TopkCudaBackend::has_any_chain_link)
     }
 
     /// Graph-bucketed (or eager) decode score-block visibility (`scores_tokens`),
@@ -8892,12 +8959,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             let advance_step = i32::from(step_idx + 1 < draft_count);
             match key.absorb_last_row {
                 None => {
-                    let link_fn = topk_cuda
-                        .chain_link_v2_function()
-                        .expect("mtp_chain_step_link_v2_cuda");
-                    let link_cfg = topk_cuda
-                        .chain_link_v2_config()
-                        .expect("mtp_chain_step_link_v2_cuda config");
+                    let (link_name, link_fn, link_cfg) = topk_cuda
+                        .best_device_indirected_chain_link()
+                        .expect("mtp_chain_step_link_v{2,3}_cuda");
                     let src_row: i32 = if step_idx == 0 { -1 } else { 0 };
                     let link_args = [
                         topk_vals_arg.clone(),
@@ -8926,7 +8990,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         self.scratch.streams_a.as_arg(),
                     ];
                     self.timed(
-                        || topk_cuda::CHAIN_LINK_V2_KERNEL.to_owned(),
+                        || link_name.to_owned(),
                         || Ok(self.stream.launch(link_fn, link_cfg, &link_args)?),
                     )?;
                 }
@@ -9135,16 +9199,24 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.mtp_step.set(true);
         self.qsa_skip_ring_write.set(false);
         self.head_topk.set(!is_greedy);
+        let use_topk20 = sampling_opt
+            .is_some_and(|s| s.fits_topk_fast(topk_cuda::TOPK_FAST as u32, true))
+            && self
+                .topk_cuda
+                .as_ref()
+                .is_some_and(topk_cuda::TopkCudaBackend::has_topk20);
+        self.head_topk_fast20.set(use_topk20);
+        self.head_last_row_only.set(absorb_rows > 1);
         self.record_kernel_timing.set(false);
 
-        let use_chain_link_v2 = self
+        let use_device_indirected_link = self
             .topk_cuda
             .as_ref()
-            .is_some_and(topk_cuda::TopkCudaBackend::has_chain_link_v2);
+            .is_some_and(topk_cuda::TopkCudaBackend::has_device_indirected_chain_link);
         let run_result = (|| -> Result<MtpSingleGraphRound, ExecutorError> {
             let stage_started = Instant::now();
             let staged_absorb = self.stage_inputs(&absorb_decode)?;
-            if use_chain_link_v2 {
+            if use_device_indirected_link {
                 let sg = self
                     .mtp_single_graph
                     .as_mut()
@@ -9184,6 +9256,7 @@ impl<'ctx> Layer0Executor<'ctx> {
 
             let enqueue_started = Instant::now();
             self.launch_step_graphed(&absorb_decode, staged_absorb)?;
+            self.head_last_row_only.set(false);
             // Wave Q24 + Q27: when absorb had > 5 rows (`qsa_extended_ring = true`),
             // `absorb` deferred QSA ring writes into `ring_snapshots`; copy the
             // committed open-group rows into `caches.ring` asynchronously on the
@@ -9220,13 +9293,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             let (qsa_splits, qsa_scores_tokens, qsa_selector, qsa_decode_cuda) = last_bucket;
             let chain_key = MtpChainGraphKey {
-                absorb_last_row: if use_chain_link_v2 {
+                absorb_last_row: if use_device_indirected_link {
                     None
                 } else {
                     Some((absorb_rows - 1) as u32)
                 },
                 draft_count: draft_count as u32,
                 is_greedy,
+                head_topk_fast20: use_topk20,
                 qsa_splits,
                 qsa_scores_tokens,
                 qsa_selector,
@@ -9341,6 +9415,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.step_kind.set(StepKind::Reference);
         self.mtp_step.set(false);
         self.head_topk.set(false);
+        self.head_topk_fast20.set(false);
+        self.head_last_row_only.set(false);
         self.qsa_skip_ring_write.set(false);
         self.record_kernel_timing.set(false);
         match run_result {
@@ -10362,7 +10438,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     block,
                     injection,
                     has_pending,
-                    &self.scratch.streams_a,
+                    self.scratch.streams_a.as_arg(),
                     !ple_here,
                     336,
                     &self.scratch.attn_input,
@@ -10393,7 +10469,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.gdn_output.as_arg(),
                     self.scratch.pending_injection.as_arg(),
                     self.scratch.ones.as_arg(),
-                    &self.scratch.streams_b,
+                    self.scratch.streams_b.as_arg(),
                     true,
                     336,
                     &self.scratch.mlp_input,
@@ -10460,43 +10536,79 @@ impl<'ctx> Layer0Executor<'ctx> {
             layer: self.layers.last().copied(),
             layer_kind: "head",
         });
-        if self.hc_elementwise_active(tokens) {
+        let last_row_only = self.head_last_row_only_active(tokens);
+        let (head_tokens, row_offset) = if last_row_only {
+            (1u32, (tokens - 1) as usize)
+        } else {
+            (tokens, 0usize)
+        };
+        let streams_arg = if last_row_only {
+            self.scratch.streams_b.as_arg_at(row_offset * HC_WIDTH)?
+        } else {
+            self.scratch.streams_b.as_arg()
+        };
+        let block_arg = if last_row_only {
+            self.scratch
+                .pending_block
+                .as_arg_at(row_offset * HIDDEN_SIZE)?
+        } else {
+            self.scratch.pending_block.as_arg()
+        };
+        let injection_arg = if last_row_only {
+            self.scratch
+                .pending_injection
+                .as_arg_at(row_offset * HC_STREAMS)?
+        } else {
+            self.scratch.pending_injection.as_arg()
+        };
+        let combined_arg = if last_row_only {
+            self.scratch.streams_a.as_arg_at(row_offset * HC_WIDTH)?
+        } else {
+            self.scratch.streams_a.as_arg()
+        };
+        if self.hc_elementwise_active(head_tokens) {
             self.launch_mix_fused(
                 "hyper_connection_mixer.hc_norm.weight",
                 "hyper_connection_mixer.input_mix_weight_down.weight",
                 "hyper_connection_mixer.input_mix_weight_up.weight",
-                tokens,
-                self.scratch.streams_b.as_arg(),
-                self.scratch.pending_block.as_arg(),
-                self.scratch.pending_injection.as_arg(),
+                head_tokens,
+                streams_arg,
+                block_arg,
+                injection_arg,
                 self.scratch.ones.as_arg(),
-                &self.scratch.streams_a,
+                combined_arg,
                 true,
                 320,
                 &self.scratch.head_sample,
             )?;
-            return self.launch_lm_head(tokens);
+            return if last_row_only {
+                let head_rows = self.head_vocab_rows();
+                self.launch_lm_head_gemm(0, 1, head_rows)?;
+                self.launch_lm_head_post_at(1, head_rows, row_offset)
+            } else {
+                self.launch_lm_head(tokens)
+            };
         }
         self.launch(
             "hc_combine",
-            tokens,
-            tokens,
+            head_tokens,
+            head_tokens,
             1,
             &[
-                self.scratch.streams_b.as_arg(),
-                self.scratch.pending_block.as_arg(),
-                self.scratch.pending_injection.as_arg(),
+                streams_arg,
+                block_arg,
+                injection_arg,
                 self.scratch.ones.as_arg(),
-                self.scratch.streams_a.as_arg(),
+                combined_arg.clone(),
             ],
         )?;
         self.launch(
             "hc_gemma_rms_norm",
-            tokens,
-            tokens,
+            head_tokens,
+            head_tokens,
             1,
             &[
-                self.scratch.streams_a.as_arg(),
+                combined_arg,
                 self.tensor("hyper_connection_mixer.hc_norm.weight")?
                     .as_arg(),
                 self.scratch.normed.as_arg(),
@@ -10507,14 +10619,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             &self.scratch.normed,
             "hyper_connection_mixer.input_mix_weight_down.weight",
             &self.scratch.lowrank,
-            tokens,
+            head_tokens,
             320,
             10240,
         )?;
         self.launch(
             "hc_lowrank_silu",
-            tokens,
-            tokens,
+            head_tokens,
+            head_tokens,
             1,
             &[self.scratch.lowrank.as_arg(), self.scratch.lowrank.as_arg()],
         )?;
@@ -10522,14 +10634,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             &self.scratch.lowrank,
             "hyper_connection_mixer.input_mix_weight_up.weight",
             &self.scratch.gates,
-            tokens,
+            head_tokens,
             10240,
             320,
         )?;
         self.launch(
             "hc_gated_mix",
-            tokens,
-            tokens,
+            head_tokens,
+            head_tokens,
             1,
             &[
                 self.scratch.normed.as_arg(),
@@ -10537,7 +10649,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.head_sample.as_arg(),
             ],
         )?;
-        self.launch_lm_head(tokens)
+        if last_row_only {
+            let head_rows = self.head_vocab_rows();
+            self.launch_lm_head_gemm(0, 1, head_rows)?;
+            self.launch_lm_head_post_at(1, head_rows, row_offset)
+        } else {
+            self.launch_lm_head(tokens)
+        }
     }
 
     fn launch_lm_head(&self, tokens: u32) -> Result<(), ExecutorError> {
@@ -10691,6 +10809,30 @@ impl<'ctx> Layer0Executor<'ctx> {
                 topk_cuda::TopkCudaBackend::splits_for_step(tokens, head_rows),
             )
         {
+            let use_topk20 = self.head_topk_fast20.get() && topk_cuda.has_topk20();
+            let (split_name, split_fn, split_cfg, merge_name, merge_fn, merge_cfg) = if use_topk20 {
+                (
+                    topk_cuda::SPLIT20_KERNEL,
+                    topk_cuda.split20_function().expect("topk20 split"),
+                    topk_cuda
+                        .split20_config(tokens, splits)
+                        .expect("topk20 split config"),
+                    topk_cuda::MERGE20_KERNEL,
+                    topk_cuda.merge20_function().expect("topk20 merge"),
+                    topk_cuda
+                        .merge20_config(tokens)
+                        .expect("topk20 merge config"),
+                )
+            } else {
+                (
+                    topk_cuda::SPLIT_KERNEL,
+                    topk_cuda.split_function(),
+                    topk_cuda.split_config(tokens, splits),
+                    topk_cuda::MERGE_KERNEL,
+                    topk_cuda.merge_function(),
+                    topk_cuda.merge_config(tokens),
+                )
+            };
             let split_args = [
                 self.scratch.head_logits.as_arg(),
                 topk_cuda.part_keys_buffer().as_arg(),
@@ -10698,14 +10840,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 (head_rows as i32).into(),
             ];
             self.timed(
-                || topk_cuda::SPLIT_KERNEL.to_owned(),
-                || {
-                    Ok(self.stream.launch(
-                        topk_cuda.split_function(),
-                        topk_cuda.split_config(tokens, splits),
-                        &split_args,
-                    )?)
-                },
+                || split_name.to_owned(),
+                || Ok(self.stream.launch(split_fn, split_cfg, &split_args)?),
             )?;
             let merge_args = [
                 topk_cuda.part_keys_buffer().as_arg(),
@@ -10719,14 +10855,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 mapped.into(),
             ];
             self.timed(
-                || topk_cuda::MERGE_KERNEL.to_owned(),
-                || {
-                    Ok(self.stream.launch(
-                        topk_cuda.merge_function(),
-                        topk_cuda.merge_config(tokens),
-                        &merge_args,
-                    )?)
-                },
+                || merge_name.to_owned(),
+                || Ok(self.stream.launch(merge_fn, merge_cfg, &merge_args)?),
             )?;
             return Ok(());
         }
@@ -10879,7 +11009,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         block: KernelArg<'ctx, '_>,
         injection: KernelArg<'ctx, '_>,
         has_pending: KernelArg<'ctx, '_>,
-        combined: &DeviceBuffer<'ctx, u16>,
+        combined: KernelArg<'ctx, '_>,
         combine: bool,
         down_n: u32,
         output: &DeviceBuffer<'ctx, u16>,
@@ -10896,7 +11026,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         injection.clone(),
                         has_pending.clone(),
                         norm_arg.clone(),
-                        combined.as_arg(),
+                        combined.clone(),
                         self.scratch.normed.as_arg(),
                         combine,
                         RMS_EPS,
@@ -11027,7 +11157,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     injection,
                     has_pending,
                     self.tensor(norm_weight)?.as_arg(),
-                    combined.as_arg(),
+                    combined,
                     self.scratch.normed.as_arg(),
                     i32::from(combine).into(),
                     RMS_EPS.into(),
@@ -11035,7 +11165,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             )?;
         } else {
             let combined_out = if combine {
-                combined.as_arg()
+                combined.clone()
             } else {
                 self.scratch.normed.as_arg()
             };
@@ -11062,7 +11192,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 tokens,
                 1,
                 &[
-                    combined.as_arg(),
+                    combined,
                     self.tensor(norm_weight)?.as_arg(),
                     self.scratch.moe_splitk_partials.as_arg(),
                     self.scratch.normed.as_arg(),

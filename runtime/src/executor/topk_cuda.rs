@@ -13,12 +13,17 @@ use crate::execution_package::sha256;
 use super::manifest::{KernelManifest, KernelSpec};
 use super::{ExecutorError, HC_STREAMS, HIDDEN_SIZE, MAX_FLAT_ROWS, sample};
 
+pub(crate) const TOPK_FAST: usize = 20;
 pub(crate) const SPLIT_KERNEL: &str = "lm_topk_split_cuda";
 pub(crate) const MERGE_KERNEL: &str = "lm_topk_merge_cuda";
+pub(crate) const SPLIT20_KERNEL: &str = "lm_topk20_split_cuda";
+pub(crate) const MERGE20_KERNEL: &str = "lm_topk20_merge_cuda";
 pub(crate) const CHAIN_LINK_KERNEL: &str = "mtp_chain_step_link_cuda";
 pub(crate) const CHAIN_LINK_V2_KERNEL: &str = "mtp_chain_step_link_v2_cuda";
+pub(crate) const CHAIN_LINK_V3_KERNEL: &str = "mtp_chain_step_link_v3_cuda";
 
 const REQUIRED_KERNEL_NAMES: [&str; 2] = [SPLIT_KERNEL, MERGE_KERNEL];
+const TOPK20_KERNEL_NAMES: [&str; 2] = [SPLIT20_KERNEL, MERGE20_KERNEL];
 const MAX_SPLITS: usize = 64;
 
 const SPLIT_ARGS: &[(&str, &str)] = &[
@@ -128,6 +133,16 @@ impl<'ctx> TopkCudaBackend<'ctx> {
                 )));
             }
         }
+        let topk20_present = TOPK20_KERNEL_NAMES
+            .iter()
+            .filter(|name| specs.contains_key(**name))
+            .count();
+        if topk20_present != 0 && topk20_present != TOPK20_KERNEL_NAMES.len() {
+            return Err(ExecutorError::Manifest(
+                "topk_cuda kernel set has incomplete topk20 entries (need both split and merge)"
+                    .to_owned(),
+            ));
+        }
 
         let mut functions = HashMap::new();
         let mut images = HashMap::new();
@@ -202,6 +217,36 @@ impl<'ctx> TopkCudaBackend<'ctx> {
         )
     }
 
+    pub fn has_topk20(&self) -> bool {
+        self.functions.contains_key(SPLIT20_KERNEL) && self.functions.contains_key(MERGE20_KERNEL)
+    }
+
+    pub fn split20_function(&self) -> Option<&Function<'ctx>> {
+        self.functions.get(SPLIT20_KERNEL)
+    }
+
+    pub fn split20_config(&self, tokens: u32, splits: u32) -> Option<LaunchConfig> {
+        let spec = self.specs.get(SPLIT20_KERNEL)?;
+        Some(LaunchConfig::new(
+            [splits, tokens, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        ))
+    }
+
+    pub fn merge20_function(&self) -> Option<&Function<'ctx>> {
+        self.functions.get(MERGE20_KERNEL)
+    }
+
+    pub fn merge20_config(&self, tokens: u32) -> Option<LaunchConfig> {
+        let spec = self.specs.get(MERGE20_KERNEL)?;
+        Some(LaunchConfig::new(
+            [tokens, 1, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        ))
+    }
+
     pub fn part_keys_buffer(&self) -> &DeviceBuffer<'ctx, u64> {
         &self.part_keys
     }
@@ -243,14 +288,53 @@ impl<'ctx> TopkCudaBackend<'ctx> {
             spec.shared_memory_bytes,
         ))
     }
+
+    pub fn has_chain_link_v3(&self) -> bool {
+        self.functions.contains_key(CHAIN_LINK_V3_KERNEL)
+    }
+
+    pub fn chain_link_v3_function(&self) -> Option<&Function<'ctx>> {
+        self.functions.get(CHAIN_LINK_V3_KERNEL)
+    }
+
+    pub fn chain_link_v3_config(&self) -> Option<LaunchConfig> {
+        let spec = self.specs.get(CHAIN_LINK_V3_KERNEL)?;
+        Some(LaunchConfig::new(
+            [1, 1, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        ))
+    }
+
+    pub fn has_any_chain_link(&self) -> bool {
+        self.has_chain_link() || self.has_chain_link_v2() || self.has_chain_link_v3()
+    }
+
+    pub fn has_device_indirected_chain_link(&self) -> bool {
+        self.has_chain_link_v3() || self.has_chain_link_v2()
+    }
+
+    pub fn best_device_indirected_chain_link(
+        &self,
+    ) -> Option<(&'static str, &Function<'ctx>, LaunchConfig)> {
+        if let (Some(f), Some(cfg)) = (self.chain_link_v3_function(), self.chain_link_v3_config()) {
+            Some((CHAIN_LINK_V3_KERNEL, f, cfg))
+        } else if let (Some(f), Some(cfg)) =
+            (self.chain_link_v2_function(), self.chain_link_v2_config())
+        {
+            Some((CHAIN_LINK_V2_KERNEL, f, cfg))
+        } else {
+            None
+        }
+    }
 }
 
 fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     let (expected_args, expected_warps): (&[(&str, &str)], u32) = match spec.name.as_str() {
-        SPLIT_KERNEL => (SPLIT_ARGS, 8),
-        MERGE_KERNEL => (MERGE_ARGS, 8),
+        SPLIT_KERNEL | SPLIT20_KERNEL => (SPLIT_ARGS, 8),
+        MERGE_KERNEL | MERGE20_KERNEL => (MERGE_ARGS, 8),
         CHAIN_LINK_KERNEL => (CHAIN_LINK_ARGS, 4),
-        CHAIN_LINK_V2_KERNEL => (CHAIN_LINK_V2_ARGS, 4),
+        CHAIN_LINK_V2_KERNEL | CHAIN_LINK_V3_KERNEL => (CHAIN_LINK_V2_ARGS, 4),
         other => {
             return Err(ExecutorError::Manifest(format!(
                 "unexpected topk_cuda kernel {other}"
@@ -292,13 +376,23 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ExecutorError::Manifest(format!("{}: missing constexpr {key}", spec.name))
         })
     };
-    if spec.name == CHAIN_LINK_KERNEL || spec.name == CHAIN_LINK_V2_KERNEL {
+    if matches!(
+        spec.name.as_str(),
+        CHAIN_LINK_KERNEL | CHAIN_LINK_V2_KERNEL | CHAIN_LINK_V3_KERNEL
+    ) {
         if get("TOPK")? != sample::TOP_K_MAX as u32
             || get("HIDDEN_SIZE")? != HIDDEN_SIZE as u32
             || get("HC_STREAMS")? != HC_STREAMS as u32
         {
             return Err(ExecutorError::Manifest(format!(
                 "{}: unsupported topk_cuda chain-link geometry",
+                spec.name
+            )));
+        }
+    } else if matches!(spec.name.as_str(), SPLIT20_KERNEL | MERGE20_KERNEL) {
+        if get("TOPK")? != TOPK_FAST as u32 || get("MAX_SPLITS")? != MAX_SPLITS as u32 {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: unsupported topk_cuda topk20 geometry",
                 spec.name
             )));
         }
@@ -313,16 +407,21 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack(directory: &Path) {
-    write_mock_pack_entries(directory, true, true);
+    write_mock_pack_entries(directory, true, true, false);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_v3(directory: &Path) {
-    write_mock_pack_entries(directory, true, false);
+    write_mock_pack_entries(directory, true, false, false);
 }
 
 #[cfg(test)]
-fn write_mock_pack_entries(directory: &Path, include_v1: bool, include_v2: bool) {
+pub(crate) fn write_mock_pack_v5(directory: &Path) {
+    write_mock_pack_entries(directory, true, true, true);
+}
+
+#[cfg(test)]
+fn write_mock_pack_entries(directory: &Path, include_v1: bool, include_v2: bool, include_v5: bool) {
     let cubin = b"fake-topk-cuda-cubin";
     let hash: String = sha256(cubin)
         .as_bytes()
@@ -364,6 +463,34 @@ fn write_mock_pack_entries(directory: &Path, include_v1: bool, include_v2: bool)
             "arguments": args_json(MERGE_ARGS),
         }),
     ];
+    if include_v5 {
+        kernels.push(serde_json::json!({
+            "name": SPLIT20_KERNEL,
+            "entry_symbol": SPLIT20_KERNEL,
+            "cubin": "lm_topk_splitv.cubin",
+            "sha256": hash,
+            "num_warps": 8,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(64, M, 1)",
+            "constexprs": { "TOPK": TOPK_FAST, "MAX_SPLITS": MAX_SPLITS },
+            "arguments": args_json(SPLIT_ARGS),
+        }));
+        kernels.push(serde_json::json!({
+            "name": MERGE20_KERNEL,
+            "entry_symbol": MERGE20_KERNEL,
+            "cubin": "lm_topk_splitv.cubin",
+            "sha256": hash,
+            "num_warps": 8,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(M, 1, 1)",
+            "constexprs": { "TOPK": TOPK_FAST, "MAX_SPLITS": MAX_SPLITS },
+            "arguments": args_json(MERGE_ARGS),
+        }));
+    }
     if include_v1 {
         kernels.push(serde_json::json!({
             "name": CHAIN_LINK_KERNEL,
@@ -387,6 +514,25 @@ fn write_mock_pack_entries(directory: &Path, include_v1: bool, include_v2: bool)
         kernels.push(serde_json::json!({
             "name": CHAIN_LINK_V2_KERNEL,
             "entry_symbol": CHAIN_LINK_V2_KERNEL,
+            "cubin": "lm_topk_splitv.cubin",
+            "sha256": hash,
+            "num_warps": 4,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(1, 1, 1)",
+            "constexprs": {
+                "TOPK": sample::TOP_K_MAX,
+                "HIDDEN_SIZE": HIDDEN_SIZE,
+                "HC_STREAMS": HC_STREAMS,
+            },
+            "arguments": args_json(CHAIN_LINK_V2_ARGS),
+        }));
+    }
+    if include_v5 {
+        kernels.push(serde_json::json!({
+            "name": CHAIN_LINK_V3_KERNEL,
+            "entry_symbol": CHAIN_LINK_V3_KERNEL,
             "cubin": "lm_topk_splitv.cubin",
             "sha256": hash,
             "num_warps": 4,
@@ -473,6 +619,91 @@ mod tests {
         assert!(matches!(
             TopkCudaBackend::load(&ctx, &bad.0),
             Err(ExecutorError::Manifest(msg)) if msg.contains(CHAIN_LINK_V2_KERNEL)
+        ));
+    }
+
+    #[test]
+    fn loads_v5_pack_and_rejects_incomplete_topk20_or_bad_v3_abi() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+        let v5 = TempDir::new();
+        write_mock_pack_v5(&v5.0);
+        let backend_v5 = TopkCudaBackend::load(&ctx, &v5.0).unwrap();
+        assert!(backend_v5.has_topk20());
+        assert!(backend_v5.has_chain_link());
+        assert!(backend_v5.has_chain_link_v2());
+        assert!(backend_v5.has_chain_link_v3());
+        assert!(backend_v5.has_any_chain_link());
+        assert!(backend_v5.has_device_indirected_chain_link());
+        let (best_name, _, best_cfg) = backend_v5.best_device_indirected_chain_link().unwrap();
+        assert_eq!(best_name, CHAIN_LINK_V3_KERNEL);
+        assert_eq!(best_cfg.grid, [1, 1, 1]);
+        assert_eq!(best_cfg.block, [128, 1, 1]);
+        assert_eq!(best_cfg.shared_memory_bytes, 0);
+        assert_eq!(backend_v5.split20_config(2, 32).unwrap().grid, [32, 2, 1]);
+        assert_eq!(backend_v5.merge20_config(2).unwrap().grid, [2, 1, 1]);
+
+        // Legacy v4 pack stays 100% compatible and falls back to v2 + top-64.
+        let v4 = TempDir::new();
+        write_mock_pack(&v4.0);
+        let backend_v4 = TopkCudaBackend::load(&ctx, &v4.0).unwrap();
+        assert!(!backend_v4.has_topk20());
+        assert!(!backend_v4.has_chain_link_v3());
+        assert!(backend_v4.has_device_indirected_chain_link());
+        assert_eq!(
+            backend_v4.best_device_indirected_chain_link().unwrap().0,
+            CHAIN_LINK_V2_KERNEL
+        );
+
+        // Incomplete topk20 pair (split20 without merge20) must be rejected.
+        let half = TempDir::new();
+        write_mock_pack_v5(&half.0);
+        let manifest_path = half.0.join("manifest.json");
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        parsed["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|k| k["name"] != MERGE20_KERNEL);
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&parsed).unwrap()).unwrap();
+        assert!(matches!(
+            TopkCudaBackend::load(&ctx, &half.0),
+            Err(ExecutorError::Manifest(msg)) if msg.contains("incomplete topk20")
+        ));
+
+        // Bad TOPK constexpr on lm_topk20_split_cuda must be rejected.
+        let bad_k = TempDir::new();
+        write_mock_pack_v5(&bad_k.0);
+        let bad_k_path = bad_k.0.join("manifest.json");
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&bad_k_path).unwrap()).unwrap();
+        for k in parsed["kernels"].as_array_mut().unwrap() {
+            if k["name"] == SPLIT20_KERNEL {
+                k["constexprs"]["TOPK"] = serde_json::json!(64);
+            }
+        }
+        std::fs::write(&bad_k_path, serde_json::to_vec_pretty(&parsed).unwrap()).unwrap();
+        assert!(matches!(
+            TopkCudaBackend::load(&ctx, &bad_k.0),
+            Err(ExecutorError::Manifest(msg)) if msg.contains(SPLIT20_KERNEL)
+        ));
+
+        // Corrupt v3 argument list -> rejected cleanly.
+        let bad_v3 = TempDir::new();
+        write_mock_pack_v5(&bad_v3.0);
+        let bad_v3_path = bad_v3.0.join("manifest.json");
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&bad_v3_path).unwrap()).unwrap();
+        for k in parsed["kernels"].as_array_mut().unwrap() {
+            if k["name"] == CHAIN_LINK_V3_KERNEL {
+                k["arguments"][23]["name"] = serde_json::json!("bad_streams");
+            }
+        }
+        std::fs::write(&bad_v3_path, serde_json::to_vec_pretty(&parsed).unwrap()).unwrap();
+        assert!(matches!(
+            TopkCudaBackend::load(&ctx, &bad_v3.0),
+            Err(ExecutorError::Manifest(msg)) if msg.contains(CHAIN_LINK_V3_KERNEL)
         ));
     }
 }
