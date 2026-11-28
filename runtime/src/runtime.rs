@@ -35,6 +35,7 @@ pub struct Runtime {
     commands: Sender<WorkerCommand>,
     events: Receiver<WorkerEvent>,
     active: HashMap<SubmissionId, ActiveRequest>,
+    buffered_events: Vec<WorkerEvent>,
     usage: Usage,
     next_submission: u64,
     worker_alive: bool,
@@ -60,6 +61,7 @@ impl Runtime {
                 commands: command_tx,
                 events: event_rx,
                 active: HashMap::new(),
+                buffered_events: Vec::new(),
                 usage: Usage::default(),
                 next_submission: 1,
                 worker_alive: true,
@@ -109,6 +111,8 @@ impl Runtime {
             .send(WorkerCommand::Submit(submission))
             .is_err()
         {
+            self.release(submission_id);
+            self.drain_queued_events();
             self.worker_died();
             return Err(SubmitError::WorkerUnavailable);
         }
@@ -128,13 +132,14 @@ impl Runtime {
             .send(WorkerCommand::Cancel { submission_id })
             .is_err()
         {
+            self.drain_queued_events();
             self.worker_died();
         }
         true
     }
 
     pub fn poll(&mut self) -> Vec<WorkerEvent> {
-        let mut delivered = Vec::new();
+        let mut delivered = std::mem::take(&mut self.buffered_events);
         loop {
             match self.events.try_recv() {
                 Ok(event) => self.handle_event(event, &mut delivered),
@@ -210,6 +215,14 @@ impl Runtime {
         if let Some(active) = self.active.remove(&submission_id) {
             self.usage.release(active.reservation);
         }
+    }
+
+    fn drain_queued_events(&mut self) {
+        let mut drained = Vec::new();
+        while let Ok(event) = self.events.try_recv() {
+            self.handle_event(event, &mut drained);
+        }
+        self.buffered_events.extend(drained);
     }
 
     fn worker_died(&mut self) {

@@ -1,8 +1,9 @@
 #![recursion_limit = "256"]
 
 use std::error::Error;
-use std::path::PathBuf;
-use std::process::Command;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -17,6 +18,7 @@ use sm80_runtime::executor::mtp::draft_next_round_with_hook;
 use sm80_runtime::serve::PersistentTokenizer;
 use sm80_runtime::serve::engine::{ENGINE_USAGE, EngineConfig, eos_ids, load_engine};
 use sm80_runtime::serve::inkling2_engine::{inkling2_margin_from_topk, load_inkling2_engine};
+use sm80_runtime::serve::tokenizer::unmark;
 
 struct Arguments {
     record_margins: bool,
@@ -138,7 +140,10 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     }))
 }
 
-fn tokenizer_call(arguments: &Arguments, flag: &str, value: &str) -> Result<Value, Box<dyn Error>> {
+/// Invokes the tokenizer helper via its `--serve` stdin/stdout JSON-line
+/// protocol so long prompts and long generated token-ID lists never cross the
+/// OS `MAX_ARG_STRLEN` (`E2BIG`) command-line argument limit.
+fn tokenizer_serve_call(arguments: &Arguments, request: &Value) -> Result<Value, Box<dyn Error>> {
     let checkpoint = arguments
         .engine
         .options
@@ -152,12 +157,27 @@ fn tokenizer_call(arguments: &Arguments, flag: &str, value: &str) -> Result<Valu
         command.arg(&arguments.engine.tokenizer_helper);
         command
     };
-    let output = command
+    let mut child = command
         .arg("--checkpoint-dir")
         .arg(checkpoint)
-        .arg(flag)
-        .arg(value)
-        .output()?;
+        .arg("--serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let payload = request.to_string();
+    let mut stdin = child.stdin.take().ok_or("tokenizer helper has no stdin")?;
+    // Write stdin on a helper thread so large payloads (> pipe buffer) cannot
+    // deadlock while wait_with_output drains stdout and stderr.
+    let writer = std::thread::spawn(move || -> std::io::Result<()> {
+        writeln!(stdin, "{payload}")?;
+        stdin.flush()?;
+        Ok(())
+    });
+    let output = child.wait_with_output()?;
+    let write_result = writer
+        .join()
+        .map_err(|_| "tokenizer stdin writer thread panicked")?;
     if !output.status.success() {
         return Err(format!(
             "tokenizer helper failed ({}): {}",
@@ -166,21 +186,79 @@ fn tokenizer_call(arguments: &Arguments, flag: &str, value: &str) -> Result<Valu
         )
         .into());
     }
-    Ok(serde_json::from_slice(&output.stdout)?)
+    write_result?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let line = stdout
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .ok_or("tokenizer helper produced no output")?;
+    let value: Value = serde_json::from_str(line)?;
+    if let Some(error) = value.get("error").and_then(Value::as_str) {
+        return Err(format!("tokenizer helper: {error}").into());
+    }
+    Ok(value)
+}
+
+fn tokenizer_decode_ids(arguments: &Arguments, ids: &[i32]) -> Result<String, Box<dyn Error>> {
+    let value = tokenizer_serve_call(arguments, &json!({"op": "decode_marked", "ids": ids}))?;
+    let marked = value["text"]
+        .as_str()
+        .ok_or("tokenizer helper returned no text")?
+        .to_owned();
+    Ok(unmark(marked))
+}
+
+fn finalize_report(
+    output: &Path,
+    mut report: Value,
+    decode: Option<Result<String, Box<dyn Error>>>,
+) -> Result<(), Box<dyn Error>> {
+    let mut decode_error = None;
+    match decode {
+        Some(Ok(text)) => {
+            println!("generated text: {text}");
+            report["text"] = json!(text);
+        }
+        Some(Err(error)) => {
+            let message = error.to_string();
+            eprintln!("sm80-generate: detokenization failed (report preserved): {message}");
+            report["text"] = Value::Null;
+            report["detokenize_error"] = json!(message);
+            decode_error = Some(error);
+        }
+        None => {
+            report["text"] = Value::Null;
+        }
+    }
+    let mut bytes = serde_json::to_vec_pretty(&report)?;
+    bytes.push(b'\n');
+    std::fs::write(output, bytes)?;
+    eprintln!("wrote {}", output.display());
+    if let Some(error) = decode_error {
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn prompt_ids(arguments: &Arguments, decode_text: bool) -> Result<Vec<i64>, Box<dyn Error>> {
     if let Some(ids) = &arguments.prompt_ids {
         // The helper is first needed for the reply text, after the whole run: fail now instead.
         if decode_text {
-            tokenizer_call(arguments, "--decode-ids", &ids[0].to_string())?;
+            let probe_id = i32::try_from(ids[0])
+                .map_err(|_| format!("prompt token id {} overflows i32", ids[0]))?;
+            tokenizer_decode_ids(arguments, &[probe_id])?;
         }
         return Ok(ids.clone());
     }
-    let value = tokenizer_call(
+    let prompt = arguments.prompt.as_deref().expect("checked prompt");
+    let value = tokenizer_serve_call(
         arguments,
-        "--prompt",
-        arguments.prompt.as_deref().expect("checked prompt"),
+        &json!({
+            "op": "encode_chat",
+            "messages": [{"role": "user", "content": prompt}],
+            "chat_template_kwargs": null,
+            "tools": [],
+        }),
     )?;
     let ids = value["prompt_ids"]
         .as_array()
@@ -771,20 +849,8 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
         .map(|id| id.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    let text = if decode_text {
-        Some(
-            tokenizer_call(arguments, "--decode-ids", &text_ids)?["text"]
-                .as_str()
-                .ok_or("tokenizer helper returned no text")?
-                .to_owned(),
-        )
-    } else {
-        None
-    };
+    let decode = decode_text.then(|| tokenizer_decode_ids(arguments, &generated_ids));
     println!("generated ids: {text_ids}");
-    if let Some(text) = &text {
-        println!("generated text: {text}");
-    }
     println!(
         "prefill_ms={:.3} prefill_including_absorb_ms={:.3} decode_mean_ms={} decode_median_ms={}",
         milliseconds(prefill_seconds),
@@ -811,7 +877,7 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
         "prompt_ids": prompt_ids,
         "generated_ids": generated_ids,
         "margins": if arguments.record_margins { json!(token_margins) } else { Value::Null },
-        "text": text,
+        "text": Value::Null,
         "eos_token_ids": eos,
         "stopped_on_eos": stopped_on_eos,
         "max_tokens": arguments.max_tokens,
@@ -856,11 +922,7 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
         },
         "steps": steps,
     });
-    let mut bytes = serde_json::to_vec_pretty(&report)?;
-    bytes.push(b'\n');
-    std::fs::write(&arguments.output, bytes)?;
-    eprintln!("wrote {}", arguments.output.display());
-    Ok(())
+    finalize_report(&arguments.output, report, decode)
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
@@ -1246,12 +1308,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         .map(|id| id.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    let text = tokenizer_call(&arguments, "--decode-ids", &text_ids)?["text"]
-        .as_str()
-        .ok_or("tokenizer helper returned no text")?
-        .to_owned();
+    let decode = tokenizer_decode_ids(&arguments, &generated_ids);
     println!("generated ids: {text_ids}");
-    println!("generated text: {text}");
     println!(
         "prefill_ms={:.3} prefill_including_absorb_ms={:.3} decode_mean_ms={} decode_median_ms={}",
         milliseconds(prefill_seconds),
@@ -1285,7 +1343,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         // gap_steps}] aligned with generated_ids. Leave timing claims out
         // of margins runs (the logits download perturbs them).
         "margins": if arguments.record_margins { json!(token_margins) } else { Value::Null },
-        "text": text,
+        "text": Value::Null,
         "eos_token_ids": eos,
         "stopped_on_eos": stopped_on_eos,
         "max_tokens": arguments.max_tokens,
@@ -1366,11 +1424,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         },
         "steps": steps,
     });
-    let mut bytes = serde_json::to_vec_pretty(&report)?;
-    bytes.push(b'\n');
-    std::fs::write(&arguments.output, bytes)?;
-    eprintln!("wrote {}", arguments.output.display());
-    Ok(())
+    finalize_report(&arguments.output, report, Some(decode))
 }
 
 fn main() {
@@ -2673,5 +2727,117 @@ mod tests {
         assert!(parsed.engine.options.qsa_scores_cuda_decode);
         assert!(parsed.engine.options.qsa_cuda_select);
         assert!(parsed.engine.options.qsa_cuda_select_split);
+    }
+
+    #[test]
+    fn detokenize_over_25000_ids_via_stdin_avoids_e2big() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm80-generate-e2big-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let helper = dir.join("fake_tok.py");
+        std::fs::write(
+            &helper,
+            r#"import json, sys
+assert "--serve" in sys.argv, f"expected --serve, got {sys.argv}"
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("op") == "decode_marked":
+        ids = req["ids"]
+        print(json.dumps({"text": f"count={len(ids)} first={ids[0]} last={ids[-1]}"}), flush=True)
+"#,
+        )
+        .unwrap();
+        let args = arguments_from(
+            [
+                "--rank0-package",
+                "r0.qep",
+                "--rank1-package",
+                "r1.qep",
+                "--kernels",
+                "kernels_root",
+                "--checkpoint-dir",
+                dir.to_str().unwrap(),
+                "--python",
+                "python3",
+                "--tokenizer-helper",
+                helper.to_str().unwrap(),
+                "--prompt-ids",
+                "1,2",
+                "--output",
+                dir.join("out.json").to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+
+        // 26,000 five-digit token IDs (>155 KiB as CSV) exceeds Linux's 128 KiB MAX_ARG_STRLEN.
+        let ids: Vec<i32> = (0..26_000).map(|i| 10_000 + (i % 89_999)).collect();
+        let decoded = super::tokenizer_decode_ids(&args, &ids)
+            .expect("stdin --serve decode must handle >25,000 token IDs without E2BIG");
+        assert_eq!(
+            decoded,
+            format!("count=26000 first={} last={}", ids[0], ids[25_999])
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_report_preserves_ids_and_timing_when_detokenization_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm80-generate-report-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fail_path = dir.join("failed_detok.json");
+        let base_report = serde_json::json!({
+            "format": "sm80-generation/v1",
+            "prompt_ids": [1, 2, 3],
+            "generated_ids": [10001, 10002, 10003],
+            "text": serde_json::Value::Null,
+            "prefill_ms": 14.25,
+            "decode": {"mean_ms": 3.5, "median_ms": 3.4},
+        });
+        let err = super::finalize_report(
+            &fail_path,
+            base_report.clone(),
+            Some(Err("simulated tokenizer crash".into())),
+        )
+        .expect_err("detokenization failure must still return Err after saving report");
+        assert!(err.to_string().contains("simulated tokenizer crash"));
+
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&fail_path).unwrap()).unwrap();
+        assert_eq!(saved["prompt_ids"], serde_json::json!([1, 2, 3]));
+        assert_eq!(
+            saved["generated_ids"],
+            serde_json::json!([10001, 10002, 10003])
+        );
+        assert_eq!(saved["prefill_ms"], serde_json::json!(14.25));
+        assert_eq!(saved["decode"]["mean_ms"], serde_json::json!(3.5));
+        assert!(saved["text"].is_null());
+        assert_eq!(saved["detokenize_error"], "simulated tokenizer crash");
+
+        let ok_path = dir.join("ok_detok.json");
+        super::finalize_report(&ok_path, base_report, Some(Ok("hello world".to_owned())))
+            .expect("successful detokenization should return Ok");
+        let ok_saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ok_path).unwrap()).unwrap();
+        assert_eq!(ok_saved["text"], "hello world");
+        assert!(ok_saved.get("detokenize_error").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

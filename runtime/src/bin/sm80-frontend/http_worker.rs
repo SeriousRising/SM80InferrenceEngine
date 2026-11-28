@@ -162,16 +162,75 @@ async fn forward(
     send(events, wake, WorkerEvent::Started(header));
 
     let mut body = response.into_body();
+    let mut pending_utf8 = Vec::new();
     while let Some(frame) = body.frame().await {
         let frame = frame?;
-        if let Ok(data) = frame.into_data() {
-            let text =
-                String::from_utf8(data.to_vec()).map_err(|_| "upstream response was not UTF-8")?;
+        if let Ok(data) = frame.into_data()
+            && let Some(text) = decode_utf8_frame(&mut pending_utf8, &data)?
+        {
             send(events, wake, WorkerEvent::Token { header, text });
         }
     }
+    if !pending_utf8.is_empty() {
+        return Err("upstream response was not UTF-8".into());
+    }
     send(events, wake, WorkerEvent::Completed(header));
     Ok(())
+}
+
+/// Decodes one HTTP data frame while carrying any incomplete trailing UTF-8
+/// sequence across frame boundaries so multi-byte characters split across
+/// frames are forwarded intact instead of rejected as invalid UTF-8.
+pub(crate) fn decode_utf8_frame(
+    pending: &mut Vec<u8>,
+    data: &[u8],
+) -> Result<Option<String>, &'static str> {
+    if data.is_empty() {
+        return Ok(None);
+    }
+    if pending.is_empty() {
+        match std::str::from_utf8(data) {
+            Ok(valid) => Ok(Some(valid.to_owned())),
+            Err(error) => {
+                if error.error_len().is_some() {
+                    return Err("upstream response was not UTF-8");
+                }
+                let valid_up_to = error.valid_up_to();
+                pending.extend_from_slice(&data[valid_up_to..]);
+                if valid_up_to > 0 {
+                    let valid = std::str::from_utf8(&data[..valid_up_to])
+                        .expect("prefix validated by from_utf8");
+                    Ok(Some(valid.to_owned()))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    } else {
+        pending.extend_from_slice(data);
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                let text = valid.to_owned();
+                pending.clear();
+                Ok(Some(text))
+            }
+            Err(error) => {
+                if error.error_len().is_some() {
+                    return Err("upstream response was not UTF-8");
+                }
+                let valid_up_to = error.valid_up_to();
+                if valid_up_to > 0 {
+                    let text = std::str::from_utf8(&pending[..valid_up_to])
+                        .expect("prefix validated by from_utf8")
+                        .to_owned();
+                    pending.drain(..valid_up_to);
+                    Ok(Some(text))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
 }
 
 fn send(events: &std_mpsc::Sender<WorkerEvent>, wake: &std_mpsc::Sender<()>, event: WorkerEvent) {
