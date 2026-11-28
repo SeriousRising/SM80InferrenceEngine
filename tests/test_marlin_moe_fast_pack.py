@@ -369,6 +369,9 @@ void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num
   const bool has_caps = fuse_swiglu && has_caps_arg;
   const float gate_cap = has_caps ? 3.25f : 0.0f;
   const float up_cap = has_caps ? 9.75f : 0.0f;
+  const float global_scale_buf[2] = {global_scale_gate_f32, global_scale_up_f32};
+  const float* global_scale_ptr = global_scale_buf;
+  const int expert_id = 0;
   constexpr int sh_red_size = (2 * thread_n_blocks + 1) * 16 * thread_m_blocks, sh_b_size = sh_red_size;
   int4 sh_red[sh_red_size], sh_bias[thread_n_blocks * 2];
   c_scalar_t2* sh_block_topk_weights = nullptr;

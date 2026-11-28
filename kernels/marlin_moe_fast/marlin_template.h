@@ -376,8 +376,9 @@ __device__ inline void MARLIN_MOE_DEVICE(
       has_zp && !is_zp_float && !std::is_same<scalar_t, nv_bfloat16>::value ||
       has_zp && !is_zp_float && !(b_type == vllm::kU8);
 
-  float global_scale_gate_f32 = 1.0f;
-  float global_scale_up_f32 = 1.0f;
+  // Global scales are loaded from constant-memory `global_scale_ptr` at point
+  // of use (`read_moe_block_data` for w2, `write_result` for w13) so neither
+  // scale occupies a live register across the K-loop (keeps m64 at 0 spills).
 
   static_assert(group_blocks != 0,
                 "runtime activation ordering is not supported");
@@ -533,7 +534,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
         idx = idx < prob_m_top_k ? idx : 0;
         float topk_weight_tmp = topk_weights_ptr[idx];
         if constexpr (b_type == vllm::kFE2M1f && s_type == vllm::kFE4M3fn) {
-          topk_weight_tmp *= global_scale_gate_f32;
+          topk_weight_tmp *= global_scale_ptr[2 * expert_id];
         }
         c_scalar_t2 topk_weight_val =
             Cdtype::num2num2(Cdtype::float2num(topk_weight_tmp));
@@ -556,12 +557,6 @@ __device__ inline void MARLIN_MOE_DEVICE(
     old_expert_id = expert_id;
     block_id = par_id;
     expert_id = expert_ids_ptr[block_id];
-
-    if constexpr (b_type == vllm::kFE2M1f && s_type == vllm::kFE4M3fn) {
-      float2 gs = reinterpret_cast<const float2*>(global_scale_ptr)[expert_id];
-      global_scale_gate_f32 = gs.x;
-      global_scale_up_f32 = gs.y;
-    }
 
     B_expert_off = expert_id * prob_n * prob_k / (pack_factor * 4);
     scales_ptr += (expert_id - old_expert_id) * scales_expert_stride;
@@ -1663,6 +1658,16 @@ __device__ inline void MARLIN_MOE_DEVICE(
     const int half_n = prob_n / 2;
     const int warp_col =
         slice_col * (16 * thread_n_blocks) + 64 * (MARLIN_MMA_THREAD / 32);
+    float global_scale_gate_f32 = 1.0f;
+    float global_scale_up_f32 = 1.0f;
+    if constexpr (b_type == vllm::kFE2M1f && s_type == vllm::kFE4M3fn) {
+      if (!mul_topk_weights) {
+        const float2 gs =
+            reinterpret_cast<const float2*>(global_scale_ptr)[expert_id];
+        global_scale_gate_f32 = gs.x;
+        global_scale_up_f32 = gs.y;
+      }
+    }
 
     // We first reorder in shared memory to guarantee the most efficient final
     // global write patterns
