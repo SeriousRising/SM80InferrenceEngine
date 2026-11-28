@@ -23,6 +23,7 @@ use crate::executor::dspark::{
     DSparkModelDims, DSparkOptions, DSparkUnembed, FoldedMarkovHead,
     load_or_compute_folded_markov_head_verified, verify_dspark_greedy, verify_dspark_sampled,
 };
+use crate::executor::generate::MtpDraftStop;
 #[cfg(test)]
 use crate::executor::inkling2::read_unembed_host_bf16;
 use crate::executor::inkling2::{
@@ -472,9 +473,12 @@ pub fn native_inkling2_batched_engine(
     prefix_cache: usize,
     eos_ids: Vec<i64>,
     header: Option<HeaderIds>,
-    budget: Option<ThinkingBudget>,
+    mut budget: Option<ThinkingBudget>,
     inkling2_ids: Option<Inkling2TokenIds>,
 ) -> Result<Box<dyn BatchedEngine>, String> {
+    if let (Some(b), Some(ids)) = (budget.as_mut(), inkling2_ids.as_ref()) {
+        b.add_exits(ids.exit_ids());
+    }
     let mut backend =
         Inkling2BatchBackend::new(loaded.executor, loaded.drafter, loaded.draft_count)
             .map_err(|error| error.to_string())?
@@ -937,6 +941,7 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
         &mut self,
         inputs: &[(Inkling2Request, i64, Vec<i32>)],
         forced: &[ForcedRows],
+        draft_stop: &MtpDraftStop,
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
         if inputs.is_empty() {
             return Ok(Vec::new());
@@ -1079,37 +1084,53 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
             self.commit_thinking(req, v.accepted + 1);
         }
 
-        // 4. Absorb ONLY committed target rows `0..=accepted` per request into DSpark
-        //    (zero KV pollution on rejected drafts!).
+        // 4. Absorb ONLY committed target rows `0..=accepted` for requests that
+        //    will continue past this round (zero KV pollution on rejected drafts
+        //    and zero wasted draft chain on completing requests!).
+        let needs_draft: Vec<bool> = verified
+            .iter()
+            .enumerate()
+            .map(|(i, v)| !draft_stop.finishes(i, &v.emitted))
+            .collect();
         let total_verify_rows = *row_starts.last().unwrap_or(&0);
-        let total_committed_rows: usize = verified.iter().map(|v| v.accepted + 1).sum();
-        let absorb_slots: Vec<usize> = inputs.iter().map(|(req, _, _)| req.slot_index()).collect();
+        let mut active_indices = Vec::with_capacity(inputs.len());
+        let mut absorb_slots = Vec::with_capacity(inputs.len());
         let mut absorb_seq_starts = Vec::with_capacity(inputs.len() + 1);
         absorb_seq_starts.push(0_i32);
         let mut copy_ranges = Vec::with_capacity(inputs.len());
-        for (i, v) in verified.iter().enumerate() {
+        let mut total_committed_rows = 0usize;
+        let mut anchors = Vec::with_capacity(inputs.len());
+        for (i, ((req, _, _), v)) in inputs.iter().zip(&verified).enumerate() {
+            if !needs_draft[i] {
+                continue;
+            }
+            active_indices.push(i);
+            absorb_slots.push(req.slot_index());
             let keep = v.accepted + 1;
+            total_committed_rows += keep;
             copy_ranges.push((row_starts[i], keep));
             let prev = *absorb_seq_starts.last().unwrap_or(&0);
             absorb_seq_starts.push(prev + keep as i32);
-        }
-
-        self.absorb_target_taps(
-            &absorb_slots,
-            &absorb_seq_starts,
-            (total_committed_rows != total_verify_rows).then_some(copy_ranges.as_slice()),
-        )?;
-
-        // 5. Immediately draft the next round anchored on each request's newly emitted `bonus`.
-        let mut anchors = Vec::with_capacity(inputs.len());
-        for ((req, _, _), v) in inputs.iter().zip(&verified) {
             let committed_pos = self
                 .executor
                 .committed_position(*req)
                 .map_err(internal_err)?;
             anchors.push((*req, v.bonus, (committed_pos + 2) as u64));
         }
-        let next_drafts = self.draft_for_anchors(&anchors)?;
+
+        // 5. Draft the next round ONLY for continuing requests.
+        let mut next_drafts = vec![Vec::new(); inputs.len()];
+        if !anchors.is_empty() {
+            self.absorb_target_taps(
+                &absorb_slots,
+                &absorb_seq_starts,
+                (total_committed_rows != total_verify_rows).then_some(copy_ranges.as_slice()),
+            )?;
+            let active_drafts = self.draft_for_anchors(&anchors)?;
+            for (i, drafts) in active_indices.into_iter().zip(active_drafts) {
+                next_drafts[i] = drafts;
+            }
+        }
 
         self.note_acceptance(&accept_counts);
 
@@ -1355,6 +1376,15 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
         inputs: &[(Self::Slot, i64, Vec<i32>)],
         forced: &[ForcedRows],
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
+        self.mtp_round_with_stop(inputs, forced, &MtpDraftStop::default())
+    }
+
+    fn mtp_round_with_stop(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+        draft_stop: &MtpDraftStop,
+    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
         self.check_dspark_ready()?;
         if inputs.is_empty() {
             return Ok(Vec::new());
@@ -1362,7 +1392,7 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
         let max_step = self.executor.options().max_step_tokens;
         let total: usize = inputs.iter().map(|(_, _, d)| 1 + d.len()).sum();
         if total <= max_step {
-            return self.run_verify_subbatch(inputs, forced);
+            return self.run_verify_subbatch(inputs, forced, draft_stop);
         }
         for &(slot, _, _) in inputs {
             self.check_slot_not_retired(slot)?;
@@ -1385,7 +1415,19 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
             } else {
                 &forced[start..end]
             };
-            outcomes.extend(self.run_verify_subbatch(&inputs[start..end], forced_slice)?);
+            let sub_stop = if draft_stop.remaining.is_empty() {
+                MtpDraftStop::default()
+            } else {
+                MtpDraftStop {
+                    remaining: draft_stop.remaining[start..end].to_vec(),
+                    eos_ids: draft_stop.eos_ids.clone(),
+                }
+            };
+            outcomes.extend(self.run_verify_subbatch(
+                &inputs[start..end],
+                forced_slice,
+                &sub_stop,
+            )?);
             start = end;
         }
         Ok(outcomes)
@@ -1442,7 +1484,7 @@ fn check_inkling2_context(
     drafts: usize,
     max_context: usize,
 ) -> Result<(), ApiError> {
-    let reserve = drafts.max((2 * drafts).saturating_sub(2));
+    let reserve = super::engine::mtp_context_reserve(max_tokens, drafts);
     let needed = prompt_tokens
         .checked_add(max_tokens)
         .and_then(|sum| sum.checked_add(reserve));
@@ -1472,14 +1514,29 @@ impl<'ctx> Engine for Inkling2Engine<'ctx> {
         eos_ids: &[i64],
         emit: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<GenerateOutcome, ApiError> {
+        self.generate_with_cancel(prompt_ids, max_tokens, eos_ids, emit, &mut || false)
+    }
+
+    fn generate_with_cancel(
+        &mut self,
+        prompt_ids: &[i64],
+        max_tokens: usize,
+        eos_ids: &[i64],
+        emit: &mut dyn FnMut(&[i32]) -> bool,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> Result<GenerateOutcome, ApiError> {
         if prompt_ids.is_empty() || max_tokens == 0 {
             return Err(ApiError::bad_request(
                 "generation requires a nonempty prompt and max_tokens >= 1",
             ));
         }
         self.validate(prompt_ids.len(), max_tokens)?;
+        if should_abort() {
+            return Ok(GenerateOutcome::Aborted);
+        }
         let slot = self.backend.admit()?;
-        let result = self.generate_in_slot(slot, prompt_ids, max_tokens, eos_ids, emit);
+        let result =
+            self.generate_in_slot(slot, prompt_ids, max_tokens, eos_ids, emit, should_abort);
         let release_res = self.backend.release(slot);
         match (result, release_res) {
             (Ok(outcome), Ok(())) => Ok(outcome),
@@ -1497,6 +1554,7 @@ impl<'ctx> Inkling2Engine<'ctx> {
         max_tokens: usize,
         eos_ids: &[i64],
         emit: &mut dyn FnMut(&[i32]) -> bool,
+        should_abort: &mut dyn FnMut() -> bool,
     ) -> Result<GenerateOutcome, ApiError> {
         let chunks: Vec<&[i64]> = prompt_ids.chunks(self.prefill_chunk).collect();
         let mut last_token = 0_i32;
@@ -1504,6 +1562,9 @@ impl<'ctx> Inkling2Engine<'ctx> {
         let drafting = self.backend.draft_count() > 0;
 
         for (index, chunk) in chunks.iter().enumerate() {
+            if should_abort() {
+                return Ok(GenerateOutcome::Aborted);
+            }
             let is_last = index + 1 == chunks.len();
             let next_first = (!is_last).then(|| chunks[index + 1][0]);
             if drafting {
@@ -1528,6 +1589,9 @@ impl<'ctx> Inkling2Engine<'ctx> {
                     last_token = outcomes[0].next_token;
                 }
             }
+            if !is_last && should_abort() {
+                return Ok(GenerateOutcome::Aborted);
+            }
         }
 
         let mut generated = 1_usize;
@@ -1538,9 +1602,15 @@ impl<'ctx> Inkling2Engine<'ctx> {
 
         if drafting {
             while generated < max_tokens && !stopped {
-                let mut outcomes = self
-                    .backend
-                    .mtp_round(&[(slot, i64::from(last_token), drafts.clone())], &[])?;
+                let draft_stop = MtpDraftStop {
+                    remaining: vec![max_tokens - generated],
+                    eos_ids: eos_ids.to_vec(),
+                };
+                let mut outcomes = self.backend.mtp_round_with_stop(
+                    &[(slot, i64::from(last_token), drafts.clone())],
+                    &[],
+                    &draft_stop,
+                )?;
                 let outcome = outcomes.pop().expect("one verify outcome");
                 let remaining = max_tokens - generated;
                 let mut batch = Vec::with_capacity(outcome.emitted.len().min(remaining));
@@ -2088,12 +2158,16 @@ mod tests {
 
         cuda_mock::clear_launches();
         backend
-            .run_verify_subbatch(&[(greedy, 1, vec![0]), (sampled, 3, vec![0])], &[])
+            .run_verify_subbatch(
+                &[(greedy, 1, vec![0]), (sampled, 3, vec![0])],
+                &[],
+                &MtpDraftStop::default(),
+            )
             .unwrap();
         assert_head("topk", 4);
         cuda_mock::clear_launches();
         backend
-            .run_verify_subbatch(&[(greedy, 1, vec![0])], &[])
+            .run_verify_subbatch(&[(greedy, 1, vec![0])], &[], &MtpDraftStop::default())
             .unwrap();
         assert_head("argmax", 2);
 
@@ -2252,7 +2326,9 @@ mod tests {
         );
         cuda_mock::clear_uploads();
         cuda_mock::enable_upload_contents();
-        let round = backend.run_verify_subbatch(&inputs, &[]).unwrap();
+        let round = backend
+            .run_verify_subbatch(&inputs, &[], &MtpDraftStop::default())
+            .unwrap();
         assert!(cuda_mock::upload_contents().contains(&expected_mask.map(u8::from).to_vec()));
         assert_eq!(round[0].accepted, 1);
         assert_eq!(round[1].accepted, 0);
@@ -2937,5 +3013,79 @@ mod tests {
             ),
             "expected HashMismatch(fuse_weight), got {err:?}"
         );
+    }
+
+    #[test]
+    fn inkling2_serial_prefill_aborts_after_chunk_one_and_releases_slot() {
+        cuda_mock::reset();
+        blas_mock::reset();
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let tmp = TempDir::new("inkling2-prefill-cancel");
+        let backend = load_mock_backend(&ctx, &tmp.0, 1, 0, true);
+        let mut engine = Inkling2Engine::from_backend(backend, 2, 128);
+
+        // Measure launches for a single 2-token prefill chunk baseline.
+        let mut baseline_emitted = Vec::new();
+        cuda_mock::clear_launches();
+        let base_outcome = engine
+            .generate(&[1, 2], 1, &[999], &mut |tokens| {
+                baseline_emitted.extend_from_slice(tokens);
+                true
+            })
+            .unwrap();
+        assert_eq!(base_outcome, GenerateOutcome::Finished { stop: false });
+        let single_chunk_launches = cuda_mock::launches().len();
+        assert!(single_chunk_launches > 0);
+        assert_eq!(engine.backend.executor().active_slots(), 0);
+
+        // Now run a 10-token prompt (5 chunks of 2 tokens) where client disconnects
+        // right after chunk 1 completes.
+        // `should_abort` is consulted: (1) before admit, (2) before chunk 0, (3) after chunk 0.
+        let mut checks = 0usize;
+        let mut aborted_emitted = Vec::new();
+        cuda_mock::clear_launches();
+        let outcome = engine
+            .generate_with_cancel(
+                &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+                4,
+                &[999],
+                &mut |tokens| {
+                    aborted_emitted.extend_from_slice(tokens);
+                    true
+                },
+                &mut || {
+                    checks += 1;
+                    // Allow pre-admit (1) and chunk-0 entry (2); abort immediately after chunk 0 (3).
+                    checks >= 3
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome, GenerateOutcome::Aborted);
+        assert!(
+            aborted_emitted.is_empty(),
+            "aborted prefill must emit zero tokens"
+        );
+        assert_eq!(
+            engine.backend.executor().active_slots(),
+            0,
+            "aborted prefill must release its Inkling-2 executor slot"
+        );
+        let aborted_launches = cuda_mock::launches().len();
+        assert!(
+            aborted_launches <= single_chunk_launches,
+            "aborted 5-chunk prefill must run at most 1 chunk ({aborted_launches} <= {single_chunk_launches})"
+        );
+
+        // A queued follow-up request runs cleanly on the freed slot.
+        let mut next_emitted = Vec::new();
+        let next_outcome = engine
+            .generate(&[1, 2, 3, 4], 2, &[999], &mut |tokens| {
+                next_emitted.extend_from_slice(tokens);
+                true
+            })
+            .unwrap();
+        assert_eq!(next_outcome, GenerateOutcome::Finished { stop: false });
+        assert_eq!(next_emitted.len(), 2);
+        assert_eq!(engine.backend.executor().active_slots(), 0);
     }
 }

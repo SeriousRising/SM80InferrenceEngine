@@ -159,6 +159,10 @@ impl Inkling2TokenIds {
         })
     }
 
+    pub fn exit_ids(&self) -> &[i32] {
+        &self.exit_ids
+    }
+
     pub fn is_reasoning_exit(&self, token: i32) -> bool {
         self.exit_ids.contains(&token)
     }

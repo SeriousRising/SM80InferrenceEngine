@@ -657,32 +657,39 @@ fn run_job(
         return true;
     }
     let mut abort: Option<SerialAbort> = None;
-    let outcome = engine.generate(&prompt_ids, max_tokens, eos_ids, &mut |batch| {
-        // A notice for this request means its slot must free now;
-        // notices for earlier ids are stale and ignored.
-        while let Ok(notice) = notices.try_recv() {
-            if notice.id == id {
-                abort = Some(SerialAbort::DetokNotice);
+    let cancel_prefill = Arc::clone(&cancel);
+    let outcome = engine.generate_with_cancel(
+        &prompt_ids,
+        max_tokens,
+        eos_ids,
+        &mut |batch| {
+            // A notice for this request means its slot must free now;
+            // notices for earlier ids are stale and ignored.
+            while let Ok(notice) = notices.try_recv() {
+                if notice.id == id {
+                    abort = Some(SerialAbort::DetokNotice);
+                }
             }
-        }
-        if abort.is_some() {
-            return false;
-        }
-        if cancel.load(Ordering::Relaxed) {
-            abort = Some(SerialAbort::Cancel);
-            return false;
-        }
-        match detok.send(DetokMsg::Tokens {
-            id,
-            tokens: batch.to_vec(),
-        }) {
-            Ok(()) => true,
-            Err(_) => {
-                abort = Some(SerialAbort::DetokGone);
-                false
+            if abort.is_some() {
+                return false;
             }
-        }
-    });
+            if cancel.load(Ordering::Relaxed) {
+                abort = Some(SerialAbort::Cancel);
+                return false;
+            }
+            match detok.send(DetokMsg::Tokens {
+                id,
+                tokens: batch.to_vec(),
+            }) {
+                Ok(()) => true,
+                Err(_) => {
+                    abort = Some(SerialAbort::DetokGone);
+                    false
+                }
+            }
+        },
+        &mut || cancel_prefill.load(Ordering::Relaxed),
+    );
     match outcome {
         Ok(GenerateOutcome::Finished { stop }) => {
             // The FIFO channel keeps Finish after this request's last
@@ -799,6 +806,8 @@ struct DetokNotice {
 /// parser over its decoded text and what it delivered.
 struct Reply {
     stream: ReplyStream,
+    /// Whether this request opened reasoning (`enable_thinking` on Qwen).
+    thinking: bool,
     reasoning: String,
     /// Generated tokens up to and including the one that completed
     /// `</think>` (Qwen), or reasoning content tokens inside
@@ -921,6 +930,94 @@ impl DetokState {
         delivered
     }
 
+    /// Applies decoded text to `reply` without sending intermediate delta events
+    /// (used for buffered non-streaming replies whose handler only reads `Finished`).
+    fn parse_buffered(&mut self, text: String) {
+        let Some(reply) = &mut self.reply else {
+            return;
+        };
+        let mut parts = reply.stream.push(&text);
+        parts.extend(reply.stream.finish());
+        for part in parts {
+            match part {
+                Part::Reasoning(text) => reply.reasoning.push_str(&text),
+                Part::Content(text) => reply.content.push_str(&text),
+                Part::Call(call) => reply.calls.push(call),
+            }
+        }
+    }
+
+    /// Computes exact `reasoning_tokens` for a non-streaming reply whose token
+    /// IDs were buffered until `Finish`, using O(1) tokenizer calls in the common
+    /// case (0 extra decodes when the `</think>` ID is known or for Inkling-2;
+    /// O(log N) binary search fallback for custom tokenizers without `token_ids`).
+    fn count_buffered_reasoning_tokens(
+        &mut self,
+        tokenizer: &mut dyn Tokenizer,
+        inkling2_ids: Option<&inkling2::Inkling2TokenIds>,
+        qwen_think_close_id: Option<i32>,
+    ) {
+        let Some(reply) = &mut self.reply else {
+            return;
+        };
+        match reply.stream.format() {
+            ReplyFormat::Qwen => {
+                if !reply.thinking {
+                    return;
+                }
+                if !reply.stream.answering() {
+                    reply.reasoning_tokens = Some(self.completion_tokens);
+                    return;
+                }
+                if let Some(close_id) = qwen_think_close_id
+                    && let Some(pos) = self.ids.iter().position(|&tok| tok == close_id)
+                {
+                    reply.reasoning_tokens = Some(pos + 1);
+                    return;
+                }
+                // Fallback when the tokenizer does not expose `</think>` via `token_ids`:
+                // binary search for the earliest prefix whose decode contains `thinking::CLOSE`.
+                let mut lo = 1usize;
+                let mut hi = self.ids.len();
+                let mut found = None;
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let has_close = self
+                        .detokenizer
+                        .decode_timed(tokenizer, &self.ids[..mid])
+                        .is_ok_and(|decoded| decoded.contains(thinking::CLOSE));
+                    if has_close {
+                        found = Some(mid);
+                        hi = mid - 1;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                reply.reasoning_tokens = found;
+            }
+            ReplyFormat::Inkling2 => {
+                if let Some(ids) = inkling2_ids {
+                    let mut in_reasoning = false;
+                    let mut count = 0usize;
+                    for &tok in &self.ids {
+                        if !in_reasoning {
+                            if tok == ids.content_thinking {
+                                in_reasoning = true;
+                            }
+                        } else if ids.is_reasoning_exit(tok) {
+                            in_reasoning = false;
+                        } else if tok != ids.content_thinking {
+                            count += 1;
+                        }
+                    }
+                    if count > 0 {
+                        reply.reasoning_tokens = Some(count);
+                    }
+                }
+            }
+        }
+    }
+
     fn log(&self, status: &str) {
         eprintln!(
             "sm80-serve request: status={status} prompt_tokens={} \
@@ -960,6 +1057,7 @@ fn run_detok_loop(
 ) {
     let mut states: HashMap<u64, DetokState> = HashMap::new();
     let mut inkling2_ids: Option<Option<inkling2::Inkling2TokenIds>> = None;
+    let mut qwen_think_close_id: Option<Option<i32>> = None;
     for message in rx {
         match message {
             DetokMsg::Register {
@@ -977,6 +1075,15 @@ fn run_detok_loop(
                 if reply_format == ReplyFormat::Inkling2 && inkling2_ids.is_none() {
                     inkling2_ids = Some(inkling2::Inkling2TokenIds::resolve(tokenizer));
                 }
+                if reply_format == ReplyFormat::Qwen
+                    && thinking
+                    && fast_detok
+                    && !stream
+                    && qwen_think_close_id.is_none()
+                {
+                    qwen_think_close_id =
+                        Some(thinking::close_id_for(ReplyFormat::Qwen, tokenizer).ok());
+                }
                 let needs_reply =
                     reply_format == ReplyFormat::Inkling2 || thinking || !tools.is_empty();
                 states.insert(
@@ -988,6 +1095,7 @@ fn run_detok_loop(
                         detokenizer: WindowDetokenizer::new(),
                         reply: needs_reply.then(|| Reply {
                             stream: ReplyStream::new_with_format(reply_format, thinking, tools),
+                            thinking,
                             reasoning: String::new(),
                             reasoning_tokens: None,
                             inkling2_in_reasoning: false,
@@ -1011,9 +1119,10 @@ fn run_detok_loop(
                 let (window, from) = (state.detokenizer.start, state.ids.len());
                 state.ids.extend_from_slice(&tokens);
                 state.completion_tokens += tokens.len();
-                // Non-streaming plain replies do not emit per-step SSE deltas;
-                // decode once at Finish instead of on every step.
-                if fast_detok && !state.stream && state.reply.is_none() {
+                // With fast detok, non-streaming replies do not emit per-step SSE
+                // deltas; buffer generated token IDs and decode/parse once at Finish
+                // instead of invoking tokenizer IPC on every step.
+                if fast_detok && !state.stream {
                     if state.events.is_closed() {
                         let state = states.remove(&id).expect("state just used");
                         state.log("aborted");
@@ -1054,9 +1163,21 @@ fn run_detok_loop(
                 };
                 match finished {
                     Ok((text, tail)) => {
-                        state.log(if stop { "stop" } else { "length" });
-                        if !state.deliver(tail, true) {
-                            continue;
+                        if fast_detok && !state.stream {
+                            if state.events.is_closed() {
+                                state.log("aborted");
+                                continue;
+                            }
+                            state.parse_buffered(tail);
+                            let i2_ids = inkling2_ids.as_ref().and_then(Option::as_ref);
+                            let qwen_close = qwen_think_close_id.flatten();
+                            state.count_buffered_reasoning_tokens(tokenizer, i2_ids, qwen_close);
+                            state.log(if stop { "stop" } else { "length" });
+                        } else {
+                            state.log(if stop { "stop" } else { "length" });
+                            if !state.deliver(tail, true) {
+                                continue;
+                            }
                         }
                         let completion_tokens = state.completion_tokens;
                         let (text, reasoning, reasoning_tokens, tool_calls) =
@@ -8062,5 +8183,355 @@ mod tests {
                 .is_none()
         );
         assert_eq!(direct_body["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn nonstreaming_qwen_thinking_uses_o1_decode_calls_and_preserves_fields() {
+        struct CountingTokenizer {
+            inner: MockTokenizer,
+            calls: Arc<AtomicUsize>,
+            expose_token_ids: bool,
+        }
+        impl Tokenizer for CountingTokenizer {
+            fn encode_chat(
+                &mut self,
+                messages: &[super::super::openai::Message],
+                tools: &[Value],
+                chat_template_kwargs: Option<&Value>,
+            ) -> Result<Vec<i64>, TokenizerError> {
+                self.inner
+                    .encode_chat(messages, tools, chat_template_kwargs)
+            }
+            fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.decode(ids)
+            }
+            fn token_ids(
+                &mut self,
+                added: &str,
+                plain: &[&str],
+            ) -> Result<(Option<i64>, Vec<Vec<i64>>), TokenizerError> {
+                if self.expose_token_ids {
+                    self.inner.token_ids(added, plain)
+                } else {
+                    Ok((None, vec![Vec::new(); plain.len()]))
+                }
+            }
+        }
+
+        // 128-token Qwen thinking reply: 60 reasoning bytes + `</think>` + `\n\n` + 65 answer bytes.
+        let think_close =
+            thinking::close_id_for(ReplyFormat::Qwen, &mut MockTokenizer::default()).unwrap();
+        let reasoning_text = "r".repeat(60);
+        let answer_text = "A".repeat(65);
+        let mut ids: Vec<i32> = reasoning_text.bytes().map(i32::from).collect();
+        ids.push(think_close);
+        ids.extend("\n\n".bytes().map(i32::from));
+        ids.extend(answer_text.bytes().map(i32::from));
+        assert_eq!(ids.len(), 128);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tx, _notices, thread) = spawn_detok_thread_with_options(
+            Box::new(CountingTokenizer {
+                inner: MockTokenizer::default(),
+                calls: Arc::clone(&calls),
+                expose_token_ids: true,
+            }),
+            None,
+            true,
+        );
+        let (events, mut rx) = mpsc::unbounded_channel();
+        tx.send(DetokMsg::Register {
+            id: 1,
+            events,
+            stream: false,
+            thinking: true,
+            reply_format: ReplyFormat::Qwen,
+            tools: Vec::new(),
+            prompt_tokens: 4,
+            cached_tokens: 0,
+            started: Instant::now(),
+            inflight: InFlight::single(Arc::new(AtomicUsize::new(1))),
+        })
+        .unwrap();
+        for &tok in &ids {
+            tx.send(DetokMsg::Tokens {
+                id: 1,
+                tokens: vec![tok],
+            })
+            .unwrap();
+        }
+        tx.send(DetokMsg::Finish { id: 1, stop: true }).unwrap();
+        drop(tx);
+        thread.join().unwrap();
+
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "128-token nonstreaming thinking reply must use O(1) decode calls"
+        );
+        let mut discarded_deltas = 0usize;
+        let mut finished = None;
+        while let Some(ev) = rx.blocking_recv() {
+            match ev {
+                Event::Delta(_) | Event::Reasoning(_) | Event::ToolCall(_) => {
+                    discarded_deltas += 1;
+                }
+                Event::Finished {
+                    text,
+                    reasoning,
+                    reasoning_tokens,
+                    completion_tokens,
+                    ..
+                } => {
+                    finished = Some((text, reasoning, reasoning_tokens, completion_tokens));
+                }
+                Event::Started { .. } | Event::Tokenized(_) | Event::Aborted | Event::Failed(_) => {
+                    panic!("unexpected event")
+                }
+            }
+        }
+        assert_eq!(discarded_deltas, 0);
+        assert_eq!(
+            finished,
+            Some((
+                answer_text.clone(),
+                Some(reasoning_text.clone()),
+                Some(61),
+                128
+            ))
+        );
+
+        // Also verify unclosed 128-token thinking reply (no `</think>`) uses 1 decode call.
+        let calls_unclosed = Arc::new(AtomicUsize::new(0));
+        let (tx, _notices, thread) = spawn_detok_thread_with_options(
+            Box::new(CountingTokenizer {
+                inner: MockTokenizer::default(),
+                calls: Arc::clone(&calls_unclosed),
+                expose_token_ids: true,
+            }),
+            None,
+            true,
+        );
+        let (events, mut rx) = mpsc::unbounded_channel();
+        tx.send(DetokMsg::Register {
+            id: 2,
+            events,
+            stream: false,
+            thinking: true,
+            reply_format: ReplyFormat::Qwen,
+            tools: Vec::new(),
+            prompt_tokens: 1,
+            cached_tokens: 0,
+            started: Instant::now(),
+            inflight: InFlight::single(Arc::new(AtomicUsize::new(1))),
+        })
+        .unwrap();
+        for _ in 0..128 {
+            tx.send(DetokMsg::Tokens {
+                id: 2,
+                tokens: vec![i32::from(b'A')],
+            })
+            .unwrap();
+        }
+        tx.send(DetokMsg::Finish { id: 2, stop: false }).unwrap();
+        drop(tx);
+        thread.join().unwrap();
+        assert_eq!(calls_unclosed.load(Ordering::Relaxed), 1);
+        let mut unclosed_finished = None;
+        while let Some(ev) = rx.blocking_recv() {
+            if let Event::Finished {
+                text,
+                reasoning,
+                reasoning_tokens,
+                completion_tokens,
+                ..
+            } = ev
+            {
+                unclosed_finished = Some((text, reasoning, reasoning_tokens, completion_tokens));
+            }
+        }
+        assert_eq!(
+            unclosed_finished,
+            Some((String::new(), Some("A".repeat(128)), Some(128), 128))
+        );
+
+        // Fallback when tokenizer does not expose `token_ids`: binary search still bounds
+        // decodes at O(log N) and produces exact reasoning_tokens.
+        let calls_fallback = Arc::new(AtomicUsize::new(0));
+        let (tx, _notices, thread) = spawn_detok_thread_with_options(
+            Box::new(CountingTokenizer {
+                inner: MockTokenizer::default(),
+                calls: Arc::clone(&calls_fallback),
+                expose_token_ids: false,
+            }),
+            None,
+            true,
+        );
+        let (events, mut rx) = mpsc::unbounded_channel();
+        tx.send(DetokMsg::Register {
+            id: 3,
+            events,
+            stream: false,
+            thinking: true,
+            reply_format: ReplyFormat::Qwen,
+            tools: Vec::new(),
+            prompt_tokens: 4,
+            cached_tokens: 0,
+            started: Instant::now(),
+            inflight: InFlight::single(Arc::new(AtomicUsize::new(1))),
+        })
+        .unwrap();
+        for &tok in &ids {
+            tx.send(DetokMsg::Tokens {
+                id: 3,
+                tokens: vec![tok],
+            })
+            .unwrap();
+        }
+        tx.send(DetokMsg::Finish { id: 3, stop: true }).unwrap();
+        drop(tx);
+        thread.join().unwrap();
+        assert!(
+            calls_fallback.load(Ordering::Relaxed) <= 10,
+            "fallback binary search should stay O(log N), got {}",
+            calls_fallback.load(Ordering::Relaxed)
+        );
+        let mut fallback_rt = None;
+        while let Some(ev) = rx.blocking_recv() {
+            if let Event::Finished {
+                reasoning_tokens, ..
+            } = ev
+            {
+                fallback_rt = Some(reasoning_tokens);
+            }
+        }
+        assert_eq!(fallback_rt, Some(Some(61)));
+    }
+
+    #[tokio::test]
+    async fn serial_http_worker_aborts_long_prefill_on_disconnect_and_unblocks_next_request() {
+        struct ChunkedPrefillSerialEngine {
+            chunks_run_req1: Arc<AtomicUsize>,
+            chunk1_entered: Arc<std::sync::Barrier>,
+            allow_chunk1_finish: Arc<std::sync::Barrier>,
+            calls: usize,
+        }
+        impl Engine for ChunkedPrefillSerialEngine {
+            fn generate(
+                &mut self,
+                prompt_ids: &[i64],
+                max_tokens: usize,
+                eos_ids: &[i64],
+                emit: &mut dyn FnMut(&[i32]) -> bool,
+            ) -> Result<GenerateOutcome, ApiError> {
+                self.generate_with_cancel(prompt_ids, max_tokens, eos_ids, emit, &mut || false)
+            }
+
+            fn generate_with_cancel(
+                &mut self,
+                prompt_ids: &[i64],
+                _max_tokens: usize,
+                _eos_ids: &[i64],
+                emit: &mut dyn FnMut(&[i32]) -> bool,
+                should_abort: &mut dyn FnMut() -> bool,
+            ) -> Result<GenerateOutcome, ApiError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    for (index, _chunk) in prompt_ids.chunks(2).enumerate() {
+                        if should_abort() {
+                            return Ok(GenerateOutcome::Aborted);
+                        }
+                        self.chunks_run_req1.fetch_add(1, Ordering::SeqCst);
+                        if index == 0 {
+                            self.chunk1_entered.wait();
+                            self.allow_chunk1_finish.wait();
+                        }
+                        if should_abort() {
+                            return Ok(GenerateOutcome::Aborted);
+                        }
+                    }
+                }
+                for tok in mock_reply_ids("second ok") {
+                    if !emit(&[tok]) {
+                        return Ok(GenerateOutcome::Aborted);
+                    }
+                }
+                Ok(GenerateOutcome::Finished { stop: true })
+            }
+        }
+
+        let chunks_run_req1 = Arc::new(AtomicUsize::new(0));
+        let chunk1_entered = Arc::new(std::sync::Barrier::new(2));
+        let allow_chunk1_finish = Arc::new(std::sync::Barrier::new(2));
+        let engine = ChunkedPrefillSerialEngine {
+            chunks_run_req1: Arc::clone(&chunks_run_req1),
+            chunk1_entered: Arc::clone(&chunk1_entered),
+            allow_chunk1_finish: Arc::clone(&allow_chunk1_finish),
+            calls: 0,
+        };
+        let tokenizer = MockTokenizer {
+            encoded: Some((1..=10).collect()),
+            ..MockTokenizer::default()
+        };
+        let worker = spawn_worker(vec![i64::from(MOCK_EOS)], move || {
+            Ok((
+                Box::new(engine) as Box<dyn Engine>,
+                Box::new(tokenizer) as Box<dyn Tokenizer>,
+                Box::new(MockTokenizer::default()) as Box<dyn Tokenizer + Send>,
+            ))
+        })
+        .unwrap();
+        let server = Server::start(
+            "127.0.0.1:0".parse().unwrap(),
+            ServeConfig::default(),
+            &worker,
+        )
+        .unwrap();
+        let harness = Harness {
+            server,
+            _worker: worker,
+        };
+
+        let first = tokio::spawn({
+            let addr = harness.server.address;
+            async move {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let body = chat_body(r#","stream":true,"max_tokens":16"#);
+                let req = format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                use tokio::io::AsyncWriteExt;
+                stream.write_all(req.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+                // Wait until chunk 1 of prefill has started, then drop socket to disconnect.
+                tokio::task::spawn_blocking(move || chunk1_entered.wait())
+                    .await
+                    .unwrap();
+                drop(stream);
+            }
+        });
+        first.await.unwrap();
+        // Give hyper a moment to detect TCP close and drop the response future (tripping CancelLease).
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        allow_chunk1_finish.wait();
+
+        // Second request must complete promptly without waiting for chunks 2..5 of request 1.
+        let second = tokio::time::timeout(
+            Duration::from_secs(5),
+            post(&harness, chat_body(r#","max_tokens":16"#)),
+        )
+        .await
+        .expect("second serial request timed out behind disconnected prefill");
+        assert_eq!(second.status(), StatusCode::OK);
+        let value: Value = serde_json::from_str(&text(second).await).unwrap();
+        assert_eq!(value["choices"][0]["message"]["content"], "second ok");
+        assert_eq!(
+            chunks_run_req1.load(Ordering::SeqCst),
+            1,
+            "disconnected serial request must abort after chunk 1"
+        );
+        assert!(!harness._worker.is_dead());
     }
 }
