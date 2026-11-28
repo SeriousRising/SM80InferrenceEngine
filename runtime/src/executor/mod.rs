@@ -2917,8 +2917,9 @@ struct MtpChainGraphKey {
 
 /// Maximum chained draft steps supported by `--mtp-single-graph` I/O buffers.
 const MTP_SINGLE_GRAPH_MAX_STEPS: usize = 8;
-/// Cap on distinct captured single-graph MTP chain buckets.
-const MAX_MTP_CHAIN_GRAPH_BUCKETS: usize = 32;
+/// Cap on distinct captured single-graph MTP chain buckets (covers absorb_rows 1..=8 across
+/// greedy/sampled and QSA length buckets).
+const MAX_MTP_CHAIN_GRAPH_BUCKETS: usize = 64;
 
 /// Persistent GPU 1 tables and I/O buffers for `--mtp-single-graph` (Wave Q24).
 /// Allocated ONLY when `options.mtp_head && options.mtp_single_graph` (0 B when off).
@@ -8631,7 +8632,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let max_visible = qsa::visible_blocks(max_position);
                 let use_decode_cuda = self.use_qsa_decode_cuda(max_position);
                 let splits = if use_decode_cuda && let Some(prefill_cuda) = &self.qsa_prefill_cuda {
-                    prefill_cuda.decode_splits(tokens, self.qsa_decode_cuda_splits)
+                    self.decode_cuda_splits(prefill_cuda, tokens, qsa.partial_slots)
                 } else {
                     qsa::default_splits(tokens, max_position)
                 };
@@ -8684,12 +8685,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         let vocab_size_i32 = VOCAB_SIZE as i32;
         let vocab_len_i32 = sg.vocab_len as i32;
         let draft_count = key.draft_count;
-        let staged_one = StagedStep {
-            tokens: 1,
-            qsa_contiguous_full80: false,
-            qsa_contiguous_pages: key.qsa_contiguous_pages,
-            qsa_uniform_five: false,
-        };
         for step_idx in 0..draft_count {
             let src_row = if step_idx == 0 {
                 key.absorb_last_row as i32
@@ -8747,6 +8742,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                         RMS_EPS.into(),
                     ],
                 )?;
+                let staged_one = StagedStep {
+                    tokens: 1,
+                    qsa_contiguous_full80: false,
+                    qsa_contiguous_pages: key.qsa_contiguous_pages,
+                    qsa_uniform_five: false,
+                    qsa_extended_ring: false,
+                    // Wave Q27 B1: chained step 6 (7th draft) skips ring write so
+                    // base + 6 never clobbers committed base - 2 in the 8-entry ring.
+                    qsa_skip_ring_write: step_idx + 1 >= 6,
+                };
                 self.launch_step(staged_one, 1, false)?;
             }
         }
@@ -8812,10 +8817,10 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<Option<MtpSingleGraphRound>, ExecutorError> {
         if !self.mtp_single_graph_active()
             || draft_count < 2
-            || draft_count > mtp::MAX_DRAFTS
+            || draft_count > self.max_decode_tokens() - 1
             || draft_count > MTP_SINGLE_GRAPH_MAX_STEPS
             || absorb_rows == 0
-            || absorb_rows > MAX_TOKENS
+            || absorb_rows > self.max_decode_tokens()
             || self.kernel_timing
             || self.generation_logits.is_some()
             || self.topk_check_logits.is_some()
@@ -8906,6 +8911,37 @@ impl<'ctx> Layer0Executor<'ctx> {
 
             let enqueue_started = Instant::now();
             self.launch_step_graphed(&absorb_decode, staged_absorb)?;
+            // Wave Q24 + Q27: when absorb had > 5 rows (`qsa_extended_ring = true`),
+            // `absorb` deferred QSA ring writes into `ring_snapshots`; copy the
+            // committed open-group rows into `caches.ring` asynchronously on the
+            // same stream before `chain_graph` reads them.
+            if staged_absorb.qsa_extended_ring {
+                let first_pos = (old_base_pos + 1) as usize;
+                let accepted = absorb_rows - 1;
+                let last_pos = first_pos + accepted;
+                let rem = (last_pos + 1) % COMPRESS_RATIO;
+                if rem > 0 {
+                    let start_k = (accepted + 1).saturating_sub(rem);
+                    for caches in self.states.iter().filter_map(LayerPools::qsa) {
+                        let snapshots = caches
+                            .ring_snapshots
+                            .as_ref()
+                            .expect("k8 QSA ring snapshots allocated");
+                        for k in start_k..=accepted {
+                            let pos = first_pos + k;
+                            let src = (slot_index * self.decode_slot_stride + k) * INDEX_DIM;
+                            let dst = (slot_index * RING + (pos % RING)) * INDEX_DIM;
+                            self.stream.copy_device_range(
+                                snapshots,
+                                src,
+                                &caches.ring,
+                                dst,
+                                INDEX_DIM,
+                            )?;
+                        }
+                    }
+                }
+            }
             if let Some(qsa) = &mut self.qsa {
                 qsa.max_position = last_chain_pos;
             }
@@ -8993,6 +9029,11 @@ impl<'ctx> Layer0Executor<'ctx> {
 
             let commit_started = Instant::now();
             self.slots[slot_index].position = new_base_pos + (draft_count as i64 - 1);
+            // Steps 1..=min(draft_count-1, 5) write `caches.ring`; step 6 skips ring write (B1).
+            let max_ring_pos = new_base_pos + ((draft_count - 1).min(5) as i64);
+            self.slots[slot_index].qsa_ring_max_written = self.slots[slot_index]
+                .qsa_ring_max_written
+                .max(max_ring_pos);
             self.slots[slot_index].recurrent_index = 0;
             self.slots[slot_index].finish_step()?;
             self.scratch.output_tokens[slot_index] = 1;

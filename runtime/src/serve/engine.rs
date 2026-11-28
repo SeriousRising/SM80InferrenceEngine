@@ -15885,7 +15885,7 @@ mod tests {
             let cfg = parse_cfg(&["--mtp", &k_str, "--mtp-package", "mtp.qep"]).unwrap();
             assert_eq!(cfg.options.max_decode_tokens, Some(k + 1));
             assert_eq!(
-                mtp_drafter_options(&cfg, None, None).max_decode_tokens,
+                mtp_drafter_options(&cfg, None, None, true).max_decode_tokens,
                 Some(k + 1)
             );
         }
@@ -15907,7 +15907,7 @@ mod tests {
         assert_eq!(c1_cfg.c1_effective_mtp(), 6);
         assert_eq!(c1_cfg.options.max_decode_tokens, Some(7));
         assert_eq!(
-            mtp_drafter_options(&c1_cfg, None, None).max_decode_tokens,
+            mtp_drafter_options(&c1_cfg, None, None, true).max_decode_tokens,
             Some(7)
         );
 
