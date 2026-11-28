@@ -1162,6 +1162,19 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
     }
 
     #[cfg(test)]
+    pub(crate) fn executor_mut(&mut self) -> &mut Layer0Executor<'ctx> {
+        &mut self.executor
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_base_position_for_test(&mut self, request: Request, pos: i64) {
+        let idx = request.slot_index();
+        self.base_positions[idx] = pos;
+        self.executor.slots[idx].position = pos;
+        self.executor.slots[idx].qsa_ring_max_written = pos;
+    }
+
+    #[cfg(test)]
     pub(crate) fn base_positions(&self) -> &[i64] {
         &self.base_positions
     }

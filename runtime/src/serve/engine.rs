@@ -1680,6 +1680,16 @@ impl EngineConfig {
         {
             self.options.max_decode_tokens = Some(self.max_mtp_drafts() + 1);
         }
+        // Wave Q27 VRAM optimization: when `--mtp <= 4` and `--mtp-c1-drafts > 4`,
+        // only solo (`batch == 1`) requests ever run `> 5` decode tokens, so share
+        // the extra `max_decode_tokens - 5` GDN recurrent rows across slots.
+        if !inkling2
+            && self.mtp > 0
+            && self.mtp <= MAX_DRAFTS
+            && self.mtp_c1_drafts.is_some_and(|d| d > MAX_DRAFTS)
+        {
+            self.options.c1_shared_recurrent_k8 = true;
+        }
         Ok(())
     }
 
@@ -15877,18 +15887,48 @@ mod tests {
         assert_eq!(base.max_mtp_drafts(), 4);
         assert_eq!(base.c1_effective_mtp(), 4);
         assert_eq!(base.options.max_decode_tokens, None);
+        assert!(!base.options.c1_shared_recurrent_k8);
 
         // 2) Extended `--mtp 5..=7` and `--mtp-c1-drafts 5..=7` auto-size `max_decode_tokens`
-        //    and propagate to `mtp_drafter_options`.
+        //    and propagate to `mtp_drafter_options`. Only `--mtp <= 4 && --mtp-c1-drafts > 4`
+        //    enables `c1_shared_recurrent_k8`.
         for k in 5..=7 {
             let k_str = k.to_string();
             let cfg = parse_cfg(&["--mtp", &k_str, "--mtp-package", "mtp.qep"]).unwrap();
             assert_eq!(cfg.options.max_decode_tokens, Some(k + 1));
+            assert!(
+                !cfg.options.c1_shared_recurrent_k8,
+                "--mtp {k} (>4) must keep per-slot stride-8 recurrent rows"
+            );
             assert_eq!(
                 mtp_drafter_options(&cfg, None, None, true).max_decode_tokens,
                 Some(k + 1)
             );
         }
+        let multi_k5_c1_k7 = parse_cfg(&[
+            "--mtp",
+            "5",
+            "--mtp-c1-drafts",
+            "7",
+            "--mtp-package",
+            "mtp.qep",
+        ])
+        .unwrap();
+        assert_eq!(multi_k5_c1_k7.options.max_decode_tokens, Some(8));
+        assert!(!multi_k5_c1_k7.options.c1_shared_recurrent_k8);
+
+        let c1_k4 = parse_cfg(&[
+            "--mtp",
+            "4",
+            "--mtp-c1-drafts",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+        ])
+        .unwrap();
+        assert_eq!(c1_k4.options.max_decode_tokens, None);
+        assert!(!c1_k4.options.c1_shared_recurrent_k8);
+
         let c1_cfg = parse_cfg(&[
             "--mtp",
             "4",
@@ -15906,10 +15946,24 @@ mod tests {
         assert_eq!(c1_cfg.max_mtp_drafts(), 6);
         assert_eq!(c1_cfg.c1_effective_mtp(), 6);
         assert_eq!(c1_cfg.options.max_decode_tokens, Some(7));
+        assert!(c1_cfg.options.c1_shared_recurrent_k8);
         assert_eq!(
             mtp_drafter_options(&c1_cfg, None, None, true).max_decode_tokens,
             Some(7)
         );
+        assert!(mtp_drafter_options(&c1_cfg, None, None, true).c1_shared_recurrent_k8);
+
+        let c1_k7 = parse_cfg(&[
+            "--mtp",
+            "4",
+            "--mtp-c1-drafts",
+            "7",
+            "--mtp-package",
+            "mtp.qep",
+        ])
+        .unwrap();
+        assert_eq!(c1_k7.options.max_decode_tokens, Some(8));
+        assert!(c1_k7.options.c1_shared_recurrent_k8);
 
         // 3) Invalid flag combinations are cleanly rejected.
         assert!(parse_cfg(&["--mtp", "8", "--mtp-package", "mtp.qep"]).is_err());

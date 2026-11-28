@@ -1387,6 +1387,10 @@ pub struct ExecutorOptions {
     /// with 0 B extra VRAM). Values `6..=8` use the `k8` rollback/GDN/PLE/QSA-ring kernels
     /// and require `--gdn-decode-fast` + `gdn_cuda` `k8` + `layer0` `k8` kernels.
     pub max_decode_tokens: Option<usize>,
+    /// Wave Q27 VRAM optimization: share the extra `max_decode_tokens - 5` GDN recurrent
+    /// rows across slots instead of allocating stride-8 recurrent rows per slot. Requires
+    /// `max_decode_tokens > 5`, and restricts `> 5`-token decode steps to `batch == 1`.
+    pub c1_shared_recurrent_k8: bool,
     /// Wave Q1b / Q7b (`--qwen-moe-block-size`): Marlin NVFP4 MoE tile block-size policy (`8`,
     /// `16`, `32`, `64`, `auto`, or `auto64`). Default `M8` keeps exact All-21 behavior.
     pub qwen_moe_block_size: QwenMoeBlockSize,
@@ -1527,6 +1531,7 @@ impl Default for ExecutorOptions {
             qsa_scores_cuda_kernels: None,
             max_step_tokens: None,
             max_decode_tokens: None,
+            c1_shared_recurrent_k8: false,
             qwen_moe_block_size: QwenMoeBlockSize::default(),
             qwen_moe_m32_n256: false,
             qwen_moe_fused_swiglu: false,
@@ -3355,6 +3360,8 @@ pub struct Layer0Executor<'ctx> {
     max_flat_rows: usize,
     max_decode_tokens: usize,
     decode_slot_stride: usize,
+    recurrent_slot_stride: usize,
+    c1_shared_recurrent_base: Option<usize>,
     scratch: Scratch<'ctx>,
     staging: Staging<'ctx>,
     generation_payload: Option<PinnedBuffer<'ctx, u16>>,
@@ -3695,6 +3702,21 @@ impl<'ctx> Layer0Executor<'ctx> {
         let max_decode_tokens = options.effective_max_decode_tokens()?;
         let decode_slot_stride = options.decode_slot_stride()?;
         let extended_decode = max_decode_tokens > MAX_TOKENS;
+        if options.c1_shared_recurrent_k8 && !extended_decode {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "c1_shared_recurrent_k8 requires max_decode_tokens > {MAX_TOKENS}, got {max_decode_tokens}"
+            )));
+        }
+        let (recurrent_slot_stride, c1_shared_recurrent_base, recurrent_extra_shared) =
+            if options.c1_shared_recurrent_k8 {
+                (
+                    MAX_TOKENS,
+                    Some(1 + slots * MAX_TOKENS),
+                    max_decode_tokens - MAX_TOKENS,
+                )
+            } else {
+                (decode_slot_stride, None, 0)
+            };
         let flat = options.effective_max_step_tokens()?;
         let selected = |name: &str| {
             layers
@@ -4257,7 +4279,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         let footprint = DeviceFootprint {
             weights: resident_weights_bytes,
             gdn_state: (layers.len() - qsa_count)
-                * StatePools::device_bytes(slots, decode_slot_stride),
+                * StatePools::device_bytes(
+                    slots,
+                    decode_slot_stride,
+                    recurrent_slot_stride,
+                    recurrent_extra_shared,
+                ),
             qsa_cache: qsa_cache_bytes,
             qsa_scratch: if qsa_count > 0 {
                 QsaScratch::device_bytes(
@@ -4294,7 +4321,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             reserve: DEVICE_RESERVE_BYTES,
         };
         let slot_pool_bytes = (layers.len() - qsa_count)
-            * StatePools::slot_bytes(slots, decode_slot_stride)
+            * StatePools::slot_bytes(
+                slots,
+                decode_slot_stride,
+                recurrent_slot_stride,
+                recurrent_extra_shared,
+            )
             + qsa_count * QsaCaches::slot_bytes(slots, max_context, decode_slot_stride)
             + if ple_layers.is_empty() {
                 0
@@ -4347,6 +4379,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     ctx,
                     slots,
                     decode_slot_stride,
+                    recurrent_slot_stride,
+                    recurrent_extra_shared,
                 )?));
             }
         }
@@ -5697,6 +5731,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 max_flat_rows: flat,
                 max_decode_tokens,
                 decode_slot_stride,
+                recurrent_slot_stride,
+                c1_shared_recurrent_base,
                 staging,
                 generation_payload: if options.pipeline_payload {
                     Some(ctx.allocate_pinned(flat * HC_WIDTH)?)
@@ -6298,7 +6334,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         (index + 1) * len,
                         len,
                     )?;
-                    let stride = self.decode_slot_stride;
+                    let stride = self.recurrent_slot_stride;
                     let row = |index: usize| {
                         (1 + index * stride + from_recurrent_index) * RECURRENT_STATE_ELEMENTS
                     };
@@ -6525,7 +6561,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.stream.copy_from_host_range(
                 &recurrent,
                 &pool.recurrent,
-                (1 + index * self.decode_slot_stride) * RECURRENT_STATE_ELEMENTS,
+                (1 + index * self.recurrent_slot_stride) * RECURRENT_STATE_ELEMENTS,
             )?;
         }
         self.slots[index].recurrent_index = 0;
@@ -8234,6 +8270,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.max_flat_rows
             )));
         }
+        if !self.step_kind.get().is_prefill()
+            && self.c1_shared_recurrent_base.is_some()
+            && batch.len() > 1
+            && batch.iter().any(|decode| decode.token_count() > MAX_TOKENS)
+        {
+            return Err(ExecutorError::InvalidBatch(
+                "c1_shared_recurrent_k8 allows >5 decode tokens only for batch == 1".to_owned(),
+            ));
+        }
         let mut requests = HashSet::new();
         for decode in batch {
             let index = self.validate_request(decode.request)?;
@@ -8874,6 +8919,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.slots[slot_index].begin_step(StepKind::GenerationDecode)?;
         self.step_kind.set(StepKind::GenerationDecode);
         self.mtp_step.set(true);
+        self.qsa_skip_ring_write.set(false);
         self.head_topk.set(!is_greedy);
         self.record_kernel_timing.set(false);
 
@@ -9100,6 +9146,15 @@ impl<'ctx> Layer0Executor<'ctx> {
         let prefill_madvise = self.step_kind.get().is_prefill();
         let total: usize = batch.iter().map(DecodeRequest::token_count).sum();
         let stride = self.decode_slot_stride;
+        if !prefill_madvise
+            && self.c1_shared_recurrent_base.is_some()
+            && batch.len() > 1
+            && batch.iter().any(|decode| decode.token_count() > MAX_TOKENS)
+        {
+            return Err(ExecutorError::InvalidBatch(
+                "c1_shared_recurrent_k8 allows >5 decode tokens only for batch == 1".to_owned(),
+            ));
+        }
         let lengths = staging_lengths_with_stride(batch.len(), total, stride);
         let qsa_skip_ring_write =
             self.qsa.is_some() && !prefill_madvise && self.qsa_skip_ring_write.get();
@@ -9262,12 +9317,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                         staging.conv_accepted.as_mut_slice()?[request_index] = 1;
                         let recurrent_slice = staging.recurrent_indices.as_mut_slice()?;
                         recurrent_slice[request_index * MAX_TOKENS] =
-                            (1 + slot_index * stride) as i32;
+                            (1 + slot_index * self.recurrent_slot_stride) as i32;
                         if recurrent_index == 0 {
                             staging.recurrent_accepted.as_mut_slice()?[request_index] = 1;
                         } else {
                             recurrent_slice[request_index * MAX_TOKENS + 1] =
-                                (1 + slot_index * stride + recurrent_index) as i32;
+                                (1 + slot_index * self.recurrent_slot_stride + recurrent_index)
+                                    as i32;
                             staging.recurrent_accepted.as_mut_slice()?[request_index] = 2;
                         }
                     } else {
@@ -9277,9 +9333,24 @@ impl<'ctx> Layer0Executor<'ctx> {
                         staging.recurrent_accepted.as_mut_slice()?[request_index] =
                             recurrent_index as i32 + 1;
                         let recurrent_slice = staging.recurrent_indices.as_mut_slice()?;
-                        for logical in 0..stride {
-                            recurrent_slice[request_index * stride + logical] =
-                                (1 + slot_index * stride + logical) as i32;
+                        if let Some(shared_base) = self.c1_shared_recurrent_base {
+                            let use_shared = batch.len() == 1 && token_count > MAX_TOKENS;
+                            for logical in 0..stride {
+                                recurrent_slice[request_index * stride + logical] = if logical
+                                    < MAX_TOKENS
+                                {
+                                    (1 + slot_index * self.recurrent_slot_stride + logical) as i32
+                                } else if use_shared && logical < self.max_decode_tokens {
+                                    (shared_base + (logical - MAX_TOKENS)) as i32
+                                } else {
+                                    0
+                                };
+                            }
+                        } else {
+                            for logical in 0..stride {
+                                recurrent_slice[request_index * stride + logical] =
+                                    (1 + slot_index * stride + logical) as i32;
+                            }
                         }
                     }
                 }
@@ -11430,6 +11501,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             if kernel == "qsa_qk_norm_rope_cache"
                 && self.qsa_prep_overlap
                 && !step.prefill
+                && !staged.qsa_extended_ring
+                && !staged.qsa_skip_ring_write
                 && !self.kernel_timing
                 && !self.record_kernel_timing.get()
                 && let Some(aux) = self.moe_aux.as_ref()
@@ -13906,11 +13979,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                                     * CONV_HISTORY_ELEMENTS,
                                 CONV_HISTORY_ELEMENTS,
                             )?;
+                            let recurrent_row = if let Some(shared_base) =
+                                self.c1_shared_recurrent_base
+                                && token >= MAX_TOKENS
+                            {
+                                shared_base + (token - MAX_TOKENS)
+                            } else {
+                                1 + slot_index * self.recurrent_slot_stride + token
+                            };
                             snapshot.recurrent_f32 = read_range(
                                 &self.stream,
                                 &pool.recurrent,
-                                (1 + slot_index * self.decode_slot_stride + token)
-                                    * RECURRENT_STATE_ELEMENTS,
+                                recurrent_row * RECURRENT_STATE_ELEMENTS,
                                 RECURRENT_STATE_ELEMENTS,
                             )?;
                         }
@@ -14175,13 +14255,34 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.slots[index].qsa_ring_max_written.max(last_pos as i64);
             }
         }
+        if let Some(shared_base) = self.c1_shared_recurrent_base
+            && !prefill
+            && accepted >= MAX_TOKENS
+        {
+            let src = (shared_base + (accepted - MAX_TOKENS)) * RECURRENT_STATE_ELEMENTS;
+            let dst = (1 + index * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS;
+            for pool in self.states.iter().filter_map(LayerPools::gdn) {
+                self.stream.copy_device_range(
+                    &pool.recurrent,
+                    src,
+                    &pool.recurrent,
+                    dst,
+                    RECURRENT_STATE_ELEMENTS,
+                )?;
+            }
+        }
         let slot = &mut self.slots[index];
         slot.used_qsa_ring_snapshot = false;
         // The sampler counts the reply tokens among them; a prefill chunk has none.
         if let Some(sampler) = &mut self.samplers[index] {
             sampler.commit(&slot.step_tokens[..=accepted], (slot.position + 1) as u64);
         }
-        slot.recurrent_index = if prefill { 0 } else { accepted };
+        slot.recurrent_index =
+            if prefill || (self.c1_shared_recurrent_base.is_some() && accepted >= MAX_TOKENS) {
+                0
+            } else {
+                accepted
+            };
         slot.position += accepted as i64 + 1;
         slot.finish_step()
     }
@@ -15218,7 +15319,7 @@ impl<'a, 'ctx> QsaOperand<'a, 'ctx> {
 }
 
 struct StatePools<'ctx> {
-    slot_stride: usize,
+    recurrent_slot_stride: usize,
     conv: DeviceBuffer<'ctx, u16>,
     recurrent: DeviceBuffer<'ctx, f32>,
     conv_snapshots: DeviceBuffer<'ctx, u16>,
@@ -15227,26 +15328,50 @@ struct StatePools<'ctx> {
 }
 
 impl<'ctx> StatePools<'ctx> {
+    fn recurrent_rows(slots: usize, recurrent_slot_stride: usize, extra_shared: usize) -> usize {
+        1 + slots * recurrent_slot_stride + extra_shared
+    }
+
     /// Bytes of `conv`, `recurrent` and `conv_snapshots`, the pools with one region per slot.
-    fn slot_bytes(slots: usize, slot_stride: usize) -> usize {
-        2 * ((slots + 1) * CONV_DIM * 7 + slots * slot_stride * CONV_HISTORY_ELEMENTS)
-            + 4 * (1 + slots * slot_stride) * RECURRENT_STATE_ELEMENTS
+    fn slot_bytes(
+        slots: usize,
+        conv_slot_stride: usize,
+        recurrent_slot_stride: usize,
+        extra_shared: usize,
+    ) -> usize {
+        2 * ((slots + 1) * CONV_DIM * 7 + slots * conv_slot_stride * CONV_HISTORY_ELEMENTS)
+            + 4 * Self::recurrent_rows(slots, recurrent_slot_stride, extra_shared)
+                * RECURRENT_STATE_ELEMENTS
     }
 
-    fn device_bytes(slots: usize, slot_stride: usize) -> usize {
-        Self::slot_bytes(slots, slot_stride)
+    fn device_bytes(
+        slots: usize,
+        conv_slot_stride: usize,
+        recurrent_slot_stride: usize,
+        extra_shared: usize,
+    ) -> usize {
+        Self::slot_bytes(slots, conv_slot_stride, recurrent_slot_stride, extra_shared)
             + 2 * CONV_DIM * 7
-            + 4 * slot_stride * RECURRENT_STATE_ELEMENTS
+            + 4 * recurrent_slot_stride * RECURRENT_STATE_ELEMENTS
     }
 
-    fn new(ctx: &'ctx Context, slots: usize, slot_stride: usize) -> Result<Self, ExecutorError> {
+    fn new(
+        ctx: &'ctx Context,
+        slots: usize,
+        conv_slot_stride: usize,
+        recurrent_slot_stride: usize,
+        extra_shared: usize,
+    ) -> Result<Self, ExecutorError> {
         Ok(Self {
-            slot_stride,
+            recurrent_slot_stride,
             conv: ctx.allocate((slots + 1) * CONV_DIM * 7)?,
-            recurrent: ctx.allocate((1 + slots * slot_stride) * RECURRENT_STATE_ELEMENTS)?,
-            conv_snapshots: ctx.allocate(slots * slot_stride * CONV_HISTORY_ELEMENTS)?,
+            recurrent: ctx.allocate(
+                Self::recurrent_rows(slots, recurrent_slot_stride, extra_shared)
+                    * RECURRENT_STATE_ELEMENTS,
+            )?,
+            conv_snapshots: ctx.allocate(slots * conv_slot_stride * CONV_HISTORY_ELEMENTS)?,
             zero_conv: ctx.allocate(CONV_DIM * 7)?,
-            zero_recurrent: ctx.allocate(slot_stride * RECURRENT_STATE_ELEMENTS)?,
+            zero_recurrent: ctx.allocate(recurrent_slot_stride * RECURRENT_STATE_ELEMENTS)?,
         })
     }
 
@@ -15272,7 +15397,7 @@ impl<'ctx> StatePools<'ctx> {
         zero!(
             f32,
             zero_recurrent,
-            self.slot_stride * RECURRENT_STATE_ELEMENTS
+            self.recurrent_slot_stride * RECURRENT_STATE_ELEMENTS
         );
         Ok((staged, uploaded))
     }
@@ -15289,8 +15414,8 @@ impl<'ctx> StatePools<'ctx> {
             &self.zero_recurrent,
             0,
             &self.recurrent,
-            (1 + slot * self.slot_stride) * RECURRENT_STATE_ELEMENTS,
-            self.slot_stride * RECURRENT_STATE_ELEMENTS,
+            (1 + slot * self.recurrent_slot_stride) * RECURRENT_STATE_ELEMENTS,
+            self.recurrent_slot_stride * RECURRENT_STATE_ELEMENTS,
         )?;
         stream.record_event()?.synchronize()?;
         Ok(())

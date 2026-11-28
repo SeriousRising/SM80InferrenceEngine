@@ -2960,3 +2960,311 @@ fn wave_q24_non_batched_mtp_drafter_does_not_enable_single_graph_or_waste_vram()
         "BatchedMtpDrafter exposes single-graph replay when loaded via batched path"
     );
 }
+
+#[test]
+fn wave_q24_q27_mtp_single_graph_k8_absorb_ring_skip_and_qsa_prep_overlap() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let (glue_dir, records) = mtp_glue_directory_vocab(128);
+    let package = mtp_package(&records);
+    let k8_layer0 = kernels_with_k8();
+    let topk_v3 = topk_cuda_kernels_v3();
+    let vocab = Arc::new(DraftVocab::new((0..128).collect()).unwrap());
+
+    // Build a QSA kernel directory where `qsa_index_prep`'s `prefill` (`WRITE_RING = False`)
+    // variant has a distinct mock entry symbol so we directly observe which variant ran.
+    let qsa = {
+        let dir = Directory::new();
+        let mut manifest: serde_json::Value = serde_json::from_str(QSA_MANIFEST).unwrap();
+        let kernels = manifest["kernels"].as_array_mut().unwrap();
+        for spec in kernels.iter_mut() {
+            let name = spec["name"].as_str().unwrap().to_owned();
+            let cubin = spec["cubin"].as_str().unwrap().to_owned();
+            let image = format!("mock qsa cubin for {cubin}");
+            spec["sha256"] = serde_json::json!(digest_hex(sha256(image.as_bytes()).as_bytes()));
+            std::fs::write(dir.0.join(&cubin), &image).unwrap();
+            if let Some(variants) = spec.get_mut("variants").and_then(|v| v.as_array_mut()) {
+                for variant in variants.iter_mut() {
+                    if name == "qsa_index_prep" && variant["name"].as_str() == Some("prefill") {
+                        variant["entry_symbol"] =
+                            serde_json::json!("qsa_index_prep_prefill_kernel");
+                    }
+                    let vcubin = variant["cubin"].as_str().unwrap().to_owned();
+                    let vimage = format!("mock qsa cubin for {vcubin}");
+                    variant["sha256"] =
+                        serde_json::json!(digest_hex(sha256(vimage.as_bytes()).as_bytes()));
+                    std::fs::write(dir.0.join(&vcubin), &vimage).unwrap();
+                }
+            }
+        }
+        std::fs::write(
+            dir.0.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        dir
+    };
+
+    let opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        draft_head: DraftHead::W8a16,
+        draft_vocab: Some(vocab),
+        cuda_graph: true,
+        qsa_prep_overlap: true,
+        fast_draft_sampling: true,
+        topk_cuda_kernels: Some(topk_v3.0.clone()),
+        mtp_single_graph: true,
+        max_decode_tokens: Some(8),
+        max_context: Some(256),
+        slots: Some(2),
+        ..ple_options(&package, &glue_dir)
+    };
+    let host = opts.host_tensors.clone().expect("glue hosts");
+    let mut exec = load_range(&ctx, &package, &k8_layer0, &opts).unwrap();
+    exec.install_quantized_lm_head(pruned_quantized_lm_head(&ctx, 128))
+        .unwrap();
+    let mut drafter = super::mtp::BatchedMtpDrafter::new(exec, host).unwrap();
+    assert!(drafter.single_graph_active());
+    assert_eq!(drafter.max_decode_tokens(), 8);
+    assert_eq!(drafter.max_drafts(), 7);
+
+    let main_stream = drafter.executor().stream.raw_handle() as usize;
+    let aux_stream = drafter
+        .executor()
+        .moe_aux
+        .as_ref()
+        .expect("qsa_prep_overlap must allocate moe_aux")
+        .stream
+        .raw_handle() as usize;
+    assert_ne!(main_stream, aux_stream);
+
+    let (ring_snap_base, ring_base, ring_bytes) = {
+        let caches = drafter
+            .executor()
+            .states
+            .iter()
+            .find_map(LayerPools::qsa)
+            .expect("MTP drafter has QSA layer 48");
+        let snap = caches
+            .ring_snapshots
+            .as_ref()
+            .expect("k8 QSA ring snapshots allocated");
+        (
+            snap.raw_address(),
+            caches.ring.raw_address(),
+            (drafter.executor().slots.len() * qsa::RING * qsa::INDEX_DIM * size_of::<u16>()) as u64,
+        )
+    };
+
+    let slot = drafter.admit().unwrap();
+    let slot_idx = slot.slot_index();
+    let init_ids: Vec<i64> = (0..11).collect();
+    let init_multi = vec![0u16; 11 * HC_WIDTH];
+    drafter.absorb(slot, &init_ids, &init_multi).unwrap();
+    assert_eq!(drafter.base_position(slot), 10);
+
+    let verify_multi = DeviceMultiRows {
+        buffer: drafter.executor().scratch.streams_a.raw_address(),
+        context: drafter.executor().context_raw_handle(),
+        first_row: 0,
+        rows: 8,
+    };
+    let queue_chain_tokens = |d: &super::mtp::BatchedMtpDrafter<'_>, toks: &[i32]| {
+        let sg = d.executor().mtp_single_graph.as_ref().unwrap();
+        let bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+        mock::queue_download_contents(sg.chain_tokens_out.address(), bytes);
+    };
+
+    // Cover absorb_rows in {6, 7, 8} across all 4 `old_base_pos % 4` residues and
+    // specifically test `new_base_pos % 4 == 2` rewind after a 7-draft chain!
+    let cases = [
+        (10i64, 8usize), // old%4==2, new=18 (new%4==2!)
+        (11i64, 7usize), // old%4==3, new=18 (new%4==2!)
+        (12i64, 6usize), // old%4==0, new=18 (new%4==2!)
+        (13i64, 6usize), // old%4==1, new=19 (new%4==3)
+        (14i64, 7usize), // old%4==2, new=21 (new%4==1)
+        (15i64, 8usize), // old%4==3, new=23 (new%4==3)
+    ];
+    let elem_bytes = size_of::<u16>();
+    let mut seen_absorb_rows = std::collections::HashSet::new();
+
+    for (old_base_pos, absorb_rows) in cases {
+        let new_base_pos = old_base_pos + absorb_rows as i64;
+        // Position slot at `old_base_pos` with a clean ring state before the round.
+        drafter.set_base_position_for_test(slot, old_base_pos);
+        // Minor #1 defensive reset check: leave `qsa_skip_ring_write = true` before entry;
+        // `step_mtp_absorb_and_chain_single_graph` MUST reset it to `false` for absorb!
+        drafter.executor_mut().set_qsa_skip_ring_write(true);
+        let emitted: Vec<i32> = (0..absorb_rows as i32).map(|i| 10 + i).collect();
+        let accepted = super::mtp::Accepted {
+            count: absorb_rows - 1,
+            bonus: *emitted.last().unwrap(),
+            emitted,
+        };
+        let prev_drafts = [10, 11, 12, 13, 14, 15, 16];
+        let expected_drafts = [30, 31, 32, 33, 34, 35, 36];
+        queue_chain_tokens(&drafter, &expected_drafts);
+        mock::clear_launches();
+        mock::clear_device_copies();
+        mock::clear_calls();
+
+        let first_capture = seen_absorb_rows.insert(absorb_rows);
+        let drafts = drafter
+            .draft_next_round(
+                &[super::mtp::DraftNextInput {
+                    request: slot,
+                    accepted: &accepted,
+                    drafts: &prev_drafts,
+                    verify_multi,
+                }],
+                7,
+            )
+            .unwrap();
+        assert_eq!(drafts, vec![expected_drafts.to_vec()]);
+        assert_eq!(drafter.base_position(slot), new_base_pos);
+        assert_eq!(drafter.committed_position(slot).unwrap(), new_base_pos + 6);
+        assert_eq!(
+            drafter.executor().slots[slot_idx].qsa_ring_max_written,
+            new_base_pos + 5,
+            "7-draft chain step 6 must not advance qsa_ring_max_written past new_base_pos + 5"
+        );
+
+        // Verify async `ring_snapshots -> ring` D2D copy offsets for the committed open group.
+        let ring_copies: Vec<(u64, u64, usize)> = mock::device_copies()
+            .into_iter()
+            .filter(|c| c.destination >= ring_base && c.destination < ring_base + ring_bytes)
+            .map(|c| {
+                (
+                    c.source - ring_snap_base,
+                    c.destination - ring_base,
+                    c.bytes,
+                )
+            })
+            .collect();
+        let first_pos = (old_base_pos + 1) as usize;
+        let accepted_idx = absorb_rows - 1;
+        let last_pos = first_pos + accepted_idx;
+        let rem = (last_pos + 1) % qsa::COMPRESS_RATIO;
+        let expected_copies: Vec<(u64, u64, usize)> = if rem > 0 {
+            let start_k = (accepted_idx + 1).saturating_sub(rem);
+            (start_k..=accepted_idx)
+                .map(|k| {
+                    let pos = first_pos + k;
+                    let src_off = ((slot_idx * drafter.executor().decode_slot_stride + k)
+                        * qsa::INDEX_DIM
+                        * elem_bytes) as u64;
+                    let dst_off = ((slot_idx * qsa::RING + (pos % qsa::RING))
+                        * qsa::INDEX_DIM
+                        * elem_bytes) as u64;
+                    (src_off, dst_off, qsa::INDEX_DIM * elem_bytes)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            ring_copies,
+            expected_copies,
+            "single-graph k8 ring_snapshots -> ring D2D copy mismatch for old_base_pos={old_base_pos} (mod 4={}), absorb_rows={absorb_rows}",
+            old_base_pos % 4
+        );
+
+        if first_capture {
+            // Inspect eager + capture launches (2x per graph: 1 eager + 1 capture) to verify
+            // Blocker #1 (`qsa_prep_overlap = true` must NOT bypass `qsa_extended_ring` or
+            // `qsa_skip_ring_write`) AND Minor #1 (absorb ran `qsa_ring_snapshot_k8`).
+            let launch_streams = mock::launch_streams();
+            let first_link_pos = launch_streams
+                .iter()
+                .position(|(name, _)| name == topk_cuda::CHAIN_LINK_KERNEL)
+                .expect("chain link kernel launched");
+            let absorb_launches = &launch_streams[..first_link_pos];
+            let chain_launches = &launch_streams[first_link_pos..];
+
+            // Absorb (T = 6..=8): must launch `qsa_index_prep_prefill_kernel` on `main_stream`
+            // (never overlapped on `aux_stream`) AND `qsa_ring_snapshot_kernel` on `main_stream`.
+            let absorb_preps: Vec<_> = absorb_launches
+                .iter()
+                .filter(|(n, _)| {
+                    n == "qsa_index_prep_kernel" || n == "qsa_index_prep_prefill_kernel"
+                })
+                .collect();
+            assert!(
+                !absorb_preps.is_empty(),
+                "absorb must launch qsa_index_prep"
+            );
+            assert!(
+                absorb_preps
+                    .iter()
+                    .all(|(n, s)| n == "qsa_index_prep_prefill_kernel" && *s == main_stream),
+                "absorb T={absorb_rows} with qsa_prep_overlap=true must NOT overlap or write ring: {absorb_preps:?}"
+            );
+            assert!(
+                absorb_launches
+                    .iter()
+                    .any(|(n, s)| n == "qsa_ring_snapshot_kernel" && *s == main_stream),
+                "absorb T={absorb_rows} must launch qsa_ring_snapshot_kernel on main_stream"
+            );
+
+            // Chain (draft_count = 7 -> 6 chained forward steps per pass, 2 passes = eager + capture):
+            // Steps 1..=5 use `qsa_index_prep_kernel` on `aux_stream` (overlapped);
+            // Step 6 (index 5 of each 6-step pass) MUST use `qsa_index_prep_prefill_kernel` on `main_stream`!
+            let chain_preps: Vec<_> = chain_launches
+                .iter()
+                .filter(|(n, _)| {
+                    n == "qsa_index_prep_kernel" || n == "qsa_index_prep_prefill_kernel"
+                })
+                .collect();
+            assert_eq!(
+                chain_preps.len(),
+                12,
+                "expected 6 chained forward steps x 2 passes (eager+capture), got {chain_preps:?}"
+            );
+            for pass in 0..2 {
+                for step in 0..5 {
+                    assert_eq!(
+                        chain_preps[pass * 6 + step],
+                        &("qsa_index_prep_kernel".to_owned(), aux_stream),
+                        "chained step {} (pass {pass}) must overlap normal qsa_index_prep on aux_stream",
+                        step + 1
+                    );
+                }
+                assert_eq!(
+                    chain_preps[pass * 6 + 5],
+                    &("qsa_index_prep_prefill_kernel".to_owned(), main_stream),
+                    "chained step 6 (7th draft, pass {pass}) with qsa_prep_overlap=true must run qsa_index_prep/prefill on main_stream"
+                );
+            }
+            assert!(
+                !chain_launches
+                    .iter()
+                    .any(|(n, _)| n == "qsa_ring_snapshot_kernel"),
+                "chained steps must never launch qsa_ring_snapshot_kernel"
+            );
+        } else {
+            // Repeated absorb_rows replays both captured graphs with a single sync.
+            let ops = mock::calls();
+            let graph_launches = ops
+                .iter()
+                .filter(|op| **op == Operation::GraphLaunch)
+                .count();
+            let syncs = ops
+                .iter()
+                .filter(|op| **op == Operation::EventSynchronize)
+                .count();
+            assert_eq!(
+                graph_launches, 2,
+                "replay must launch absorb + chain graphs"
+            );
+            assert_eq!(syncs, 1, "replay must synchronize once");
+        }
+
+        // Subsequent rewind to `new_base_pos` MUST succeed (including at `new_base_pos % 4 == 2`!).
+        drafter.executor_mut().rewind(slot, new_base_pos).unwrap();
+        assert_eq!(drafter.committed_position(slot).unwrap(), new_base_pos);
+    }
+
+    drafter.release(slot).unwrap();
+}

@@ -26838,6 +26838,201 @@ fn wave_q27_qsa_decode_cuda_splits_capped_by_slim_scratch_partial_slots() {
         exec.release(r).unwrap();
     }
 }
+
+#[test]
+fn wave_q27_c1_shared_recurrent_k8_vram_staging_commit_fork_and_batch_guard() {
+    mock::reset();
+    let ctx = context();
+    let k8_layer0 = kernels_with_k8();
+    let k8_gdn_cuda = gdn_cuda_kernels_k8();
+    let qsa_dir = qsa_kernels();
+    let hybrid_pkg = hybrid_package_through(3, true); // layers 0,1,2 = GDN (3 layers), layer 3 = QSA
+    let embed_dir = embedding_directory();
+
+    let make_opts = |max_decode: Option<usize>, shared_c1: bool| ExecutorOptions {
+        pipeline_payload: true,
+        gdn_kernels: GdnKernels::CudaWarp,
+        gdn_decode_fast: true,
+        gdn_cuda_kernels: Some(k8_gdn_cuda.0.clone()),
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        max_context: Some(256),
+        slots: Some(4),
+        max_decode_tokens: max_decode,
+        c1_shared_recurrent_k8: shared_c1,
+        ..ple_options(&hybrid_pkg, &embed_dir)
+    };
+
+    // 1) Load validation: `c1_shared_recurrent_k8` requires `max_decode_tokens > 5`.
+    assert!(load_range(&ctx, &hybrid_pkg, &k8_layer0, &make_opts(None, true)).is_err());
+    assert!(load_range(&ctx, &hybrid_pkg, &k8_layer0, &make_opts(Some(5), true)).is_err());
+
+    // 2) DeviceFootprint::gdn_state & pool allocation savings vs full k8.
+    let full_k8 = load_range(&ctx, &hybrid_pkg, &k8_layer0, &make_opts(Some(8), false)).unwrap();
+    let mut shared_k8 =
+        load_range(&ctx, &hybrid_pkg, &k8_layer0, &make_opts(Some(8), true)).unwrap();
+    let shared_k6 = load_range(&ctx, &hybrid_pkg, &k8_layer0, &make_opts(Some(6), true)).unwrap();
+
+    // 4 slots: full_k8 has (1 + 4*8) + 8 = 41 recurrent rows/layer;
+    // shared_k8 has (1 + 4*5 + 3) + 5 = 29 recurrent rows/layer (12 fewer rows/layer across 3 GDN layers).
+    // shared_k6 has (1 + 4*5 + 1) + 5 = 27 recurrent rows/layer (14 fewer rows/layer).
+    let gdn_layers = 3usize;
+    let row_bytes = RECURRENT_STATE_ELEMENTS * size_of::<f32>();
+    assert!(shared_k8.footprint().gdn_state < full_k8.footprint().gdn_state);
+    assert_eq!(
+        full_k8.footprint().gdn_state - shared_k8.footprint().gdn_state,
+        gdn_layers * 12 * row_bytes,
+        "shared_k8 must save 12 recurrent rows per GDN layer at slots=4"
+    );
+    assert_eq!(
+        full_k8.footprint().gdn_state - shared_k6.footprint().gdn_state,
+        gdn_layers * 14 * row_bytes,
+        "shared_k6 must save 14 recurrent rows per GDN layer at slots=4"
+    );
+    for pool in shared_k8.states.iter().filter_map(LayerPools::gdn) {
+        assert_eq!(
+            pool.recurrent.len(),
+            (1 + 4 * MAX_TOKENS + 3) * RECURRENT_STATE_ELEMENTS
+        );
+        assert_eq!(
+            pool.zero_recurrent.len(),
+            MAX_TOKENS * RECURRENT_STATE_ELEMENTS
+        );
+    }
+    for pool in shared_k6.states.iter().filter_map(LayerPools::gdn) {
+        assert_eq!(
+            pool.recurrent.len(),
+            (1 + 4 * MAX_TOKENS + 1) * RECURRENT_STATE_ELEMENTS
+        );
+    }
+    assert_eq!(shared_k8.recurrent_slot_stride, MAX_TOKENS);
+    assert_eq!(shared_k8.c1_shared_recurrent_base, Some(1 + 4 * MAX_TOKENS));
+
+    // 3) Solo (`batch == 1`) T = 6, 7, 8 on non-zero slot 1: verify `recurrent_indices` mapping,
+    //    shared-row commit copy back to `1 + slot * 5` + `recurrent_index = 0`, and zero-copy for accepted < 5.
+    let req0 = shared_k8.acquire().unwrap();
+    let req1 = shared_k8.acquire().unwrap();
+    shared_k8.initialize_fresh(req0).unwrap();
+    shared_k8.initialize_fresh(req1).unwrap();
+    assert_eq!(req0.slot_index(), 0);
+    assert_eq!(req1.slot_index(), 1);
+    let shared_base = 1 + 4 * MAX_TOKENS; // 21
+
+    let gdn_recurrent_ranges: Vec<(u64, u64)> = shared_k8
+        .states
+        .iter()
+        .filter_map(LayerPools::gdn)
+        .map(|p| (p.recurrent.raw_address(), (p.recurrent.len() * 4) as u64))
+        .collect();
+    assert_eq!(gdn_recurrent_ranges.len(), gdn_layers);
+
+    for (tokens, accepted) in [(6usize, 5usize), (7, 6), (8, 7)] {
+        shared_k8
+            .step_generation_timed(&[decode(req1, tokens)])
+            .unwrap();
+        let indices = &shared_k8.staging.recurrent_indices.as_slice().unwrap()[..8];
+        assert_eq!(
+            indices,
+            &[6, 7, 8, 9, 10, 21, 22, 23],
+            "batch=1 T={tokens} on slot 1 must map 0..5 to per-slot rows 6..=10 and 5..8 to shared rows 21..=23"
+        );
+        mock::clear_device_copies();
+        shared_k8.commit(req1, accepted).unwrap();
+        assert_eq!(
+            shared_k8.slots[req1.slot_index()].recurrent_index,
+            0,
+            "commit(accepted={accepted} >= 5) must copy shared row back to row 0 and reset recurrent_index"
+        );
+        let expected_src = ((shared_base + (accepted - MAX_TOKENS)) * row_bytes) as u64;
+        let expected_dst = ((1 + req1.slot_index() * MAX_TOKENS) * row_bytes) as u64;
+        for &(base, len) in &gdn_recurrent_ranges {
+            let copies: Vec<(u64, u64, usize)> = mock::device_copies()
+                .into_iter()
+                .filter(|c| c.destination >= base && c.destination < base + len)
+                .map(|c| (c.source - base, c.destination - base, c.bytes))
+                .collect();
+            assert_eq!(
+                copies,
+                vec![(expected_src, expected_dst, row_bytes)],
+                "commit(accepted={accepted}) must copy shared row to slot 1 row 0 on every GDN layer"
+            );
+        }
+    }
+
+    // Accepted < 5: ZERO recurrent D2D copy, keeps `recurrent_index = accepted`.
+    shared_k8.step_generation_timed(&[decode(req1, 6)]).unwrap();
+    mock::clear_device_copies();
+    shared_k8.commit(req1, 3).unwrap();
+    assert_eq!(shared_k8.slots[req1.slot_index()].recurrent_index, 3);
+    for &(base, len) in &gdn_recurrent_ranges {
+        assert!(
+            mock::device_copies()
+                .into_iter()
+                .all(|c| c.destination < base || c.destination >= base + len),
+            "commit(accepted=3 < 5) must emit 0 recurrent D2D copies"
+        );
+    }
+
+    // 4) `fork()` copies from `1 + from * 5 + recurrent_index` to `1 + to * 5 + recurrent_index`.
+    mock::clear_device_copies();
+    let forked = shared_k8.fork(req1).unwrap();
+    assert_eq!(forked.slot_index(), 2);
+    assert_eq!(shared_k8.slots[forked.slot_index()].recurrent_index, 3);
+    for &(base, len) in &gdn_recurrent_ranges {
+        let copies: Vec<(u64, u64, usize)> = mock::device_copies()
+            .into_iter()
+            .filter(|c| c.destination >= base && c.destination < base + len)
+            .map(|c| (c.source - base, c.destination - base, c.bytes))
+            .collect();
+        assert_eq!(
+            copies,
+            vec![(
+                ((1 + req1.slot_index() * MAX_TOKENS + 3) * row_bytes) as u64,
+                ((1 + forked.slot_index() * MAX_TOKENS + 3) * row_bytes) as u64,
+                row_bytes
+            )],
+            "fork() must index recurrent rows with recurrent_slot_stride = 5"
+        );
+    }
+
+    // 5) `batch == 2, T == 5` succeeds and zeroes indices 5..8; `batch == 2, T == 6` returns InvalidBatch.
+    shared_k8
+        .step_generation_timed(&[decode(req0, 5), decode(req1, 5)])
+        .unwrap();
+    assert_eq!(
+        &shared_k8.staging.recurrent_indices.as_slice().unwrap()[..16],
+        &[1, 2, 3, 4, 5, 0, 0, 0, 6, 7, 8, 9, 10, 0, 0, 0],
+        "batch=2 T=5 must use per-slot stride-5 rows and 0-pad indices 5..8"
+    );
+    shared_k8.commit_many(&[(req0, 2), (req1, 4)]).unwrap();
+
+    let err = shared_k8
+        .step_generation_timed(&[decode(req0, 6), decode(req1, 5)])
+        .unwrap_err();
+    assert!(
+        matches!(err, ExecutorError::InvalidBatch(ref msg) if msg.contains("c1_shared_recurrent_k8")),
+        "batch=2 with T=6 must return InvalidBatch under c1_shared_recurrent_k8, got {err:?}"
+    );
+    // Slots remain clean (not stuck pending) after the rejected batch.
+    shared_k8
+        .step_generation_timed(&[decode(req0, 5), decode(forked, 5)])
+        .unwrap();
+    shared_k8.commit_many(&[(req0, 1), (forked, 1)]).unwrap();
+
+    // 6) Prefill on slot 1 with `recurrent_index = 4` packs stride-5 indices `[1 + 1*5, 1 + 1*5 + 4]`.
+    shared_k8
+        .step_generation_timed(&[decode(req1, 10)])
+        .unwrap();
+    assert_eq!(
+        &shared_k8.staging.recurrent_indices.as_slice().unwrap()[..2],
+        &[6, 10],
+        "prefill stride-5 packing must use recurrent_slot_stride = 5"
+    );
+    shared_k8.commit(req1, 9).unwrap();
+
+    shared_k8.release(req0).unwrap();
+    shared_k8.release(req1).unwrap();
+    shared_k8.release(forked).unwrap();
+}
 mod parallel_qsa;
 mod sampling;
 mod slots;
