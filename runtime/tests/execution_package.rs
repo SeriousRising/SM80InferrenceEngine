@@ -495,3 +495,145 @@ fn python_exported_layer_range_round_trips_with_its_host_table() {
     tampered[0].offset += 1;
     assert!(HostTensors::open(&tampered, &directory).is_err());
 }
+
+#[test]
+fn standalone_qsa_reference_weights_round_trips_from_python_exporter() {
+    use sm80_runtime::host_tensors::{HostTensors, VerifiedHostCache};
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let unique = format!(
+        "sm80-qsa-ref-e2e-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let temp_dir = std::env::temp_dir().join(unique);
+    let ckpt_dir = temp_dir.join("ckpt");
+    std::fs::create_dir_all(&ckpt_dir).unwrap();
+
+    let helper = format!(
+        "import sys; from pathlib import Path; \
+         sys.path.insert(0, {tests_dir:?}); \
+         sys.path.insert(0, {tools_dir:?}); \
+         from test_export_package import make_checkpoint; \
+         from export_package import export_package; \
+         ckpt = Path({ckpt:?}); out = Path({out:?}); \
+         make_checkpoint(ckpt, layers=(3,)); \
+         export_package(3, ckpt, out / 'layer3_emb.qep', reference_weights=False); \
+         export_package(3, ckpt, out / 'layer3_ref.qep', reference_weights=True)",
+        tests_dir = repo_root.join("tests").to_str().unwrap(),
+        tools_dir = repo_root.join("tools").to_str().unwrap(),
+        ckpt = ckpt_dir.to_str().unwrap(),
+        out = temp_dir.to_str().unwrap(),
+    );
+    let output = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(helper)
+        .output()
+        .expect("run python3 export_package helper");
+    assert!(
+        output.status.success(),
+        "python export_package failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let emb_bytes = std::fs::read(temp_dir.join("layer3_emb.qep")).unwrap();
+    let ref_bytes = std::fs::read(temp_dir.join("layer3_ref.qep")).unwrap();
+    let emb_pkg = validate(&emb_bytes).unwrap();
+    let ref_pkg = validate(&ref_bytes).unwrap();
+
+    assert!(matches!(
+        ref_pkg.manifest().shape,
+        ExecutionShape::QsaDecode(shape) if shape.layer_index == 3
+    ));
+    assert_eq!(ref_pkg.manifest().declared_tensor_count, 0);
+    assert!(ref_pkg.manifest().tensors.is_empty());
+    assert_eq!(ref_pkg.manifest().device_tensors.len(), 22);
+
+    let mut cache = VerifiedHostCache::new();
+    let host = HostTensors::open_with_device_cached(
+        &ref_pkg.manifest().host_tensors,
+        &ref_pkg.manifest().device_tensors,
+        &ckpt_dir,
+        Some(&mut cache),
+    )
+    .unwrap();
+
+    for desc in &emb_pkg.manifest().tensors {
+        let (e_dt, e_shape, e_layout, e_bytes) = emb_pkg
+            .tensor_with_host(&desc.name, None)
+            .expect("embedded tensor");
+        let (r_dt, r_shape, r_layout, r_bytes) = ref_pkg
+            .tensor_with_host(&desc.name, Some(&host))
+            .expect("referenced device tensor");
+        assert_eq!((r_dt, r_shape, r_layout), (e_dt, e_shape, e_layout));
+        assert_eq!(r_bytes.as_ref(), e_bytes.as_ref(), "{}", desc.name);
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn rejects_empty_v2_qsa_package_without_embedded_or_device_tensors() {
+    let text = std::str::from_utf8(&FIXTURE[..1280]).unwrap();
+    let end = text.find("end\n").unwrap() + 4;
+    let mut lines: Vec<String> = text[..end]
+        .lines()
+        .filter(|line| {
+            !line.starts_with("state ")
+                && !line.starts_with("tolerance ")
+                && !line.starts_with("tensor ")
+                && !line.starts_with("provenance ")
+        })
+        .map(|line| {
+            line.replace("shape gdn_decode 0", "shape qsa_decode 3")
+                .replace("tensor_count 2", "tensor_count 0")
+        })
+        .collect();
+    let at = lines
+        .iter()
+        .position(|line| line.starts_with("tensor_count"))
+        .unwrap();
+    lines.splice(
+        at..at,
+        QSA_STATES
+            .lines()
+            .chain(QSA_TOLERANCES.lines())
+            .map(str::to_owned),
+    );
+    let mut header = lines.join("\n") + "\n";
+    // Converge file_bytes to header length.
+    for _ in 0..4 {
+        let len = header.len();
+        header = header
+            .lines()
+            .map(|line| {
+                if line.starts_with("file_bytes ") {
+                    format!("file_bytes {len}")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        if header
+            .lines()
+            .any(|line| line == format!("file_bytes {}", header.len()))
+        {
+            break;
+        }
+    }
+    let bytes = header.into_bytes();
+    assert_eq!(
+        validate(&bytes).err().unwrap(),
+        PackageError::MissingTensors {
+            declared: 0,
+            actual: 0,
+        }
+    );
+}

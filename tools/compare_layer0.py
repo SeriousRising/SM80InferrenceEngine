@@ -157,6 +157,89 @@ def _groups(arrays):
     ]
 
 
+def _expected_groups(sidecar, arrays):
+    """Groups expected for this step from sidecar batch metadata and captured arrays."""
+    batch = sidecar.get("batch") or {}
+    expected = {}
+    num_spec = int(batch.get("num_spec_decodes", 0))
+    num_non_spec = int(batch.get("num_prefills", 0)) + int(batch.get("num_decodes", 0))
+    if num_spec > 0:
+        expected["spec"] = num_spec
+    if num_non_spec > 0:
+        expected["non_spec"] = num_non_spec
+    for group in ("spec", "non_spec"):
+        if group not in expected and any(name.startswith(f"{group}_") for name in arrays):
+            expected[group] = 1
+    if not expected and (sidecar.get("step") or {}).get("kind") == "prefill":
+        expected["non_spec"] = 1
+    return expected
+
+
+def _missing_layer_arrays(view, group, is_qsa=False, has_ple=False):
+    required = [
+        "input_streams",
+        "input_positions",
+        "input_pending_block",
+        "input_pending_injection",
+        "output_streams",
+        "output_pending_block",
+        "output_pending_injection",
+        "router_logits",
+        "router_indices",
+        "router_weights",
+    ]
+    if is_qsa:
+        required.extend(
+            (
+                "qsa_main_query_start_loc",
+                "qsa_main_slot_mapping",
+                "qsa_selected",
+                "attn_output",
+                "qsa_attn_output",
+                "qsa_kv_written_key",
+                "qsa_kv_written_value",
+            )
+        )
+    else:
+        required.extend(
+            (
+                f"{group}_gdn_conv_before",
+                f"{group}_gdn_recurrent_before",
+                f"{group}_gdn_conv_after",
+                f"{group}_gdn_recurrent_after",
+            )
+        )
+        if group == "spec":
+            required.append("accepted_counts")
+        if has_ple:
+            required.extend(
+                (
+                    "ple_input_ids",
+                    "ple_query_start_loc",
+                    "ple_ngram_context",
+                    "ple_ngram_ids",
+                    "ple_embeddings",
+                    "ple_key",
+                    "ple_value",
+                    "ple_conv_input",
+                    "ple_gated_output",
+                    "ple_output_streams",
+                )
+            )
+            if group == "spec":
+                required.extend(("ple_spec_conv_before", "ple_spec_conv_after"))
+            else:
+                required.extend(("ple_conv_before", "ple_conv_after"))
+    missing = [name for name in required if name not in view]
+    if not is_qsa and f"{group}_query_start_loc" not in view and "query_start_loc" not in view:
+        missing.append(f"{group}_query_start_loc/query_start_loc")
+    return missing
+
+
+def _tensor_comparison_count(checks):
+    return sum(1 for check in checks if "gate" in check and check.get("elements", 0) > 0)
+
+
 def _token_indices(arrays, group, request):
     query_start = arrays.get(f"{group}_query_start_loc", arrays["query_start_loc"])
     start, end = (int(query_start[request]), int(query_start[request + 1]))
@@ -609,12 +692,64 @@ def compare_range_step(decoders, arrays, step_name, histories=None):
     checks = []
     views = {decoder.index: layer_view(arrays, decoder.index) for decoder in decoders}
     first = views[decoders[0].index]
-    for group in _groups(first):
+    groups = _groups(first)
+    if not groups:
+        for decoder in decoders[1:]:
+            checks.append(
+                {
+                    "name": f"{step_name}.layer{decoder.index:02d}.missing_groups",
+                    "pass": False,
+                    "error": (
+                        f"layer {decoder.index} could not be compared: "
+                        f"layer {decoders[0].index} has no GDN tensor groups"
+                    ),
+                }
+            )
+        return checks
+    for group in groups:
+        first_missing = _missing_layer_arrays(
+            first, group, is_qsa=decoders[0].is_qsa, has_ple=decoders[0].ple is not None
+        )
+        if first_missing:
+            for decoder in decoders[1:]:
+                checks.append(
+                    {
+                        "name": f"{step_name}.layer{decoder.index:02d}.{group}.missing_tensors",
+                        "pass": False,
+                        "error": (
+                            f"layer {decoder.index} could not be compared: "
+                            f"layer {decoders[0].index} missing {', '.join(first_missing)}"
+                        ),
+                    }
+                )
+            continue
         for request in range(first[f"{group}_gdn_conv_before"].shape[0]):
             streams = pending = None
             for position, decoder in enumerate(decoders):
                 view = views[decoder.index]
                 label = f"layer{decoder.index:02d}"
+                if position > 0:
+                    missing = _missing_layer_arrays(
+                        view, group, is_qsa=decoder.is_qsa, has_ple=decoder.ple is not None
+                    )
+                    if not missing and decoder.is_qsa and (
+                        not histories
+                        or decoder.index not in histories
+                        or step_name not in histories[decoder.index]
+                    ):
+                        missing.append("qsa_history")
+                    if missing:
+                        checks.append(
+                            {
+                                "name": f"{step_name}.{label}.{group}.request_{request}.missing_tensors",
+                                "pass": False,
+                                "error": (
+                                    f"missing required layer {decoder.index} tensor(s) "
+                                    f"for {group}: {', '.join(missing)}"
+                                ),
+                            }
+                        )
+                        break
                 if decoder.is_qsa:
                     run = lambda label, *chain: compare_qsa_request(  # noqa: E731
                         decoder, view, group, _token_indices(first, group, request),
@@ -777,9 +912,62 @@ def compare_capture(directory, layer, decoders=None):
         prefill_chunks.check(path, sidecar, arrays)
         step_checks = []
         step_ties = []
-        for group in _groups(arrays):
+        present_groups = _groups(arrays)
+        expected_groups = _expected_groups(sidecar, arrays)
+        for group, expected_count in expected_groups.items():
+            if group not in present_groups:
+                step_checks.append(
+                    {
+                        "name": f"{path.stem}.{group}.missing_group",
+                        "pass": False,
+                        "error": (
+                            f"expected {group} group ({expected_count} request(s)) "
+                            f"but {group}_gdn_conv_before is missing"
+                        ),
+                    }
+                )
+        if not present_groups and not expected_groups:
+            step_checks.append(
+                {
+                    "name": f"{path.stem}.missing_groups",
+                    "pass": False,
+                    "error": "capture step has no GDN tensor groups (spec or non_spec) to compare",
+                }
+            )
+        for group in present_groups:
             request_count = arrays[f"{group}_gdn_conv_before"].shape[0]
+            expected_count = expected_groups.get(group, 1)
+            if request_count < expected_count:
+                step_checks.append(
+                    {
+                        "name": f"{path.stem}.{group}.request_count",
+                        "pass": False,
+                        "error": (
+                            f"expected at least {expected_count} {group} request(s), "
+                            f"found {request_count}"
+                        ),
+                    }
+                )
+            missing = _missing_layer_arrays(arrays, group)
+            if missing:
+                step_checks.append(
+                    {
+                        "name": f"{path.stem}.{group}.missing_tensors",
+                        "pass": False,
+                        "error": f"missing required layer 0 tensor(s) for {group}: {', '.join(missing)}",
+                    }
+                )
+                continue
             for request in range(request_count):
+                if len(_token_indices(arrays, group, request)) == 0:
+                    step_checks.append(
+                        {
+                            "name": f"{path.stem}.{group}.request_{request}.empty_tokens",
+                            "pass": False,
+                            "error": f"{group} request {request} has zero tokens to compare",
+                        }
+                    )
+                    continue
                 request_checks, request_ties = _compare_request(
                     layer, arrays, group, request, path.stem
                 )
@@ -787,7 +975,16 @@ def compare_capture(directory, layer, decoders=None):
                 step_ties.extend(request_ties)
         if decoders and len(decoders) > 1:
             step_checks.extend(compare_range_step(decoders, arrays, path.stem, histories))
-        passed = all(check["pass"] for check in step_checks)
+        tensor_comparisons = _tensor_comparison_count(step_checks)
+        if tensor_comparisons == 0 and all(check["pass"] for check in step_checks):
+            step_checks.append(
+                {
+                    "name": f"{path.stem}.no_tensor_comparisons",
+                    "pass": False,
+                    "error": "step produced zero tensor comparisons",
+                }
+            )
+        passed = tensor_comparisons > 0 and all(check["pass"] for check in step_checks)
         steps.append(
             {
                 "step": path.stem,
@@ -804,7 +1001,14 @@ def compare_capture(directory, layer, decoders=None):
         check for step in steps if step["kind"] == "decode" for check in step["checks"]
     ]
     return {
-        "status": "PASS" if all(check["pass"] for check in checks) else "FAIL",
+        "status": (
+            "PASS"
+            if steps
+            and all(step["pass"] for step in steps)
+            and checks
+            and all(check["pass"] for check in checks)
+            else "FAIL"
+        ),
         "capture_dir": str(directory),
         "steps": steps,
         "summary": {

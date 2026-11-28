@@ -480,6 +480,101 @@ class CompareLayer0Tests(unittest.TestCase):
         self.assertEqual(result["excluded_tokens"], 1)
         self.assertEqual(result["elements"], 3)
 
+    def test_missing_gdn_tensors_fails_never_passes_with_zero_checks(self):
+        layer = make_tiny_layer()
+        for batch in ({"num_spec_decodes": 1}, {"num_decodes": 1}, {}):
+            with self.subTest(batch=batch), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                arrays = {
+                    "input_positions": np.repeat(np.array([[0, 1]], dtype=np.int64), 3, axis=0),
+                    "query_start_loc": np.array([0, 2], dtype=np.int32),
+                }
+                np.savez(root / "decode_000000.npz", **arrays)
+                _write_sidecar(root, "decode_000000", "decode", batch, index=0)
+                status, output = self.run_cli(root, layer)
+                report = json.loads(output)
+                self.assertEqual(status, 1)
+                self.assertEqual(report["status"], "FAIL")
+                self.assertFalse(report["steps"][0]["pass"])
+                self.assertGreaterEqual(report["summary"]["failed_checks"], 1)
+                self.assertEqual(report["summary"]["router_tokens"], 0)
+
+    def test_mixed_valid_and_incomplete_step_fails(self):
+        layer = make_tiny_layer()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prefill_arrays = write_fake_non_spec_capture(root, layer)
+            next_pos = int(prefill_arrays["input_positions"][0, -1]) + 1
+            incomplete_arrays = {
+                "input_positions": np.repeat(
+                    np.array([[next_pos, next_pos + 1]], dtype=np.int64), 3, axis=0
+                ),
+                "query_start_loc": np.array([0, 2], dtype=np.int32),
+            }
+            np.savez(root / "decode_000000.npz", **incomplete_arrays)
+            _write_sidecar(root, "decode_000000", "decode", {"num_spec_decodes": 1}, index=0)
+            status, output = self.run_cli(root, layer)
+        report = json.loads(output)
+        self.assertEqual(status, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual([step["step"] for step in report["steps"]], ["prefill_000000", "decode_000000"])
+        self.assertTrue(report["steps"][0]["pass"])
+        self.assertFalse(report["steps"][1]["pass"])
+        self.assertGreaterEqual(report["summary"]["failed_checks"], 1)
+        self.assertTrue(
+            any(
+                not c["pass"] and c["name"].endswith(".spec.missing_group")
+                for c in report["steps"][1]["checks"]
+            )
+        )
+
+    def test_missing_one_of_two_declared_groups_fails(self):
+        layer = make_tiny_layer()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_fake_non_spec_capture(root, layer)
+            _write_sidecar(
+                root,
+                "prefill_000000",
+                "prefill",
+                {"num_prefills": 1, "num_spec_decodes": 1},
+                index=0,
+            )
+            status, output = self.run_cli(root, layer)
+        report = json.loads(output)
+        self.assertEqual(status, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertFalse(report["steps"][0]["pass"])
+        self.assertTrue(
+            any(
+                not c["pass"] and c["name"] == "prefill_000000.spec.missing_group"
+                for c in report["steps"][0]["checks"]
+            )
+        )
+
+    def test_missing_layer_and_qsa_tensors_in_range_step_fail(self):
+        layer = make_tiny_layer()
+
+        class FakeDecoder:
+            def __init__(self, index, is_qsa=False):
+                self.index = index
+                self.is_qsa = is_qsa
+                self.ple = None
+                self.layer = layer
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            arrays = write_fake_capture(root, layer)
+            # Layer 0 is valid, layer 3 (QSA) has no layer03_* tensors at all.
+            checks = compare_layer0.compare_range_step(
+                [FakeDecoder(0, is_qsa=False), FakeDecoder(3, is_qsa=True)],
+                arrays,
+                "decode_000000",
+                histories={},
+            )
+        self.assertTrue(checks)
+        self.assertTrue(any(not c["pass"] and "layer03" in c["name"] for c in checks))
+
 
 class ModeSummaryTests(unittest.TestCase):
     def test_checks_split_into_isolated_and_chained(self):

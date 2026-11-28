@@ -1206,9 +1206,12 @@ impl<'a> ExecutionPackage<'a> {
         }
 
         let actual_count = self.manifest.tensors.len() as u64;
-        let has_external_tensors =
-            !self.manifest.host_tensors.is_empty() || !self.manifest.device_tensors.is_empty();
-        if (self.manifest.declared_tensor_count == 0 && !(self.is_v3 && has_external_tensors))
+        let has_external_tensors = if self.is_v3 {
+            !self.manifest.host_tensors.is_empty() || !self.manifest.device_tensors.is_empty()
+        } else {
+            !self.manifest.device_tensors.is_empty()
+        };
+        if (self.manifest.declared_tensor_count == 0 && !has_external_tensors)
             || self.manifest.declared_tensor_count != actual_count
         {
             return Err(PackageError::MissingTensors {
@@ -2218,7 +2221,8 @@ mod tests {
             Some(PackageError::LayoutDTypeMismatch("bad.host.w".to_owned()))
         );
 
-        // sm80-exec/v2 rejects v3-only shapes, MXFP8 layouts, and tensor_count 0 with external tensors.
+        // sm80-exec/v2 rejects v3-only shapes and MXFP8 layouts, allows tensor_count 0 with
+        // device_tensors (e.g. standalone QSA --reference-weights), and still rejects empty packages.
         let qwen_states = &[
             "state gdn_conv f32 2,2 row-major",
             "state gdn_recurrent f32 2,2 row-major",
@@ -2278,8 +2282,23 @@ mod tests {
                 "provenance ext.w copy ext.w",
             ],
         );
+        let validated_v2_ext = ExecutionPackage::parse(&v2_zero_inline_with_ext)
+            .unwrap()
+            .validate()
+            .unwrap();
+        assert!(validated_v2_ext.manifest().tensors.is_empty());
+        assert_eq!(validated_v2_ext.manifest().device_tensors.len(), 1);
+
+        let v2_zero_inline_empty = build_custom_package(
+            FORMAT_VERSION,
+            "shape gdn_decode 0 1 16 4",
+            qwen_states,
+            qwen_tolerances,
+            &[],
+            &[],
+        );
         assert_eq!(
-            ExecutionPackage::parse(&v2_zero_inline_with_ext)
+            ExecutionPackage::parse(&v2_zero_inline_empty)
                 .unwrap()
                 .validate()
                 .err(),
