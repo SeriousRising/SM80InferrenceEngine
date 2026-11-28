@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Raw SM80 CUDA sub-warp-private-row gated delta rule (GDN) recurrence kernels.
 //
-// Seven entry points:
+// Eight entry points:
 //   - gdn_prefill_prepare: unpacks conv_output into L2-normalized FP32 q/k,
 //     BF16 v, and FP32 decay/beta once per (token, head) (replaces
 //     gdn_unpack_qkv on prefill so the recurrence loop does zero exp/log/norm).
@@ -20,6 +20,8 @@
 //     (stride/snapshot 8, supporting up to 7 drafts / 8 verify tokens).
 //   - gdn_gated_rms_norm_cuda: Wave Q21 1-warp-per-(token, head) vectorized
 //     gated RMSNorm replacing Triton gdn_gated_rms_norm_kernel.
+//   - gdn_batch_commit_restore_cuda: Wave D4 (Q44) single-launch multi-layer
+//     commit restore for GDN conv_state snapshots + QSA extended-ring snapshots.
 //
 // Zero shared memory and zero __syncthreads(): dot products reduce strictly in
 // registers via log2(LANES_PER_ROW) interleaved __shfl_xor_sync butterfly steps.
@@ -834,4 +836,105 @@ void gdn_gated_rms_norm_cuda(
     store_o_rows<4>(
         out_ptr + token * GDN_VALUE_DIM + static_cast<int64_t>(head) * GDN_V + col,
         out_vals);
+}
+
+// Wave D4 (Q44): Single-launch batched multi-layer commit restore.
+// Restores all GDN layers' conv_state[slot+1, ch, 0..3] from conv_snapshots[slot, accepted, ch, 0..3]
+// (bit-exact with gdn_restore_conv / gdn_restore_conv_k8) AND all QSA layers' extended-ring
+// snapshots into caches.ring[slot, (start_ring + j) % 8, 0..128] in ONE CUDA kernel launch.
+//
+// Zero shared memory, zero local memory (0 B spills, 0 B stack frame).
+// Grid: (gdn_work > 0 ? 80 : 1, gdn_work + qsa_work, 1)
+//   where gdn_work = num_gdn_layers * gdn_restores,
+//         qsa_work = num_qsa_layers * qsa_restores.
+// Block: (128, 1, 1) — 4 warps/CTA.
+//
+// QSA packing: each 16-bit lane of qsa_pack{0..3} holds one active request entry:
+//   bits  0..3 : slot (0..15)
+//   bits  4..7 : start_k (0..7)
+//   bits  8..10: count (1..3)
+//   bits 11..13: start_ring = (first_pos + start_k) % 8 (0..7)
+extern "C" __global__ __launch_bounds__(128)
+void gdn_batch_commit_restore_cuda(
+    const uint64_t* __restrict__ gdn_snap_ptrs,
+    const uint64_t* __restrict__ gdn_conv_ptrs,
+    const uint64_t* __restrict__ qsa_snap_ptrs,
+    const uint64_t* __restrict__ qsa_ring_ptrs,
+    uint64_t gdn_slots,
+    uint64_t gdn_accepted,
+    uint64_t qsa_pack0,
+    uint64_t qsa_pack1,
+    uint64_t qsa_pack2,
+    uint64_t qsa_pack3,
+    int32_t num_gdn_layers,
+    int32_t gdn_restores,
+    int32_t num_qsa_layers,
+    int32_t qsa_restores,
+    int32_t snapshot_tokens) {
+    const int gdn_work = num_gdn_layers * gdn_restores;
+    const int by = static_cast<int>(blockIdx.y);
+    if (by < gdn_work) {
+        if (gdn_restores <= 0 || num_gdn_layers <= 0) {
+            return;
+        }
+        const int layer = by / gdn_restores;
+        const int req = by % gdn_restores;
+        const int channel = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+        if (channel >= GDN_CONV_DIM) {
+            return;
+        }
+        const uint64_t shift = static_cast<uint64_t>(4 * req);
+        const int64_t slot = static_cast<int64_t>((gdn_slots >> shift) & 15ull);
+        const int64_t acc = static_cast<int64_t>((gdn_accepted >> shift) & 15ull);
+        const int64_t row = slot * static_cast<int64_t>(snapshot_tokens) + acc;
+        const uint16_t* __restrict__ snap =
+            reinterpret_cast<const uint16_t*>(gdn_snap_ptrs[layer]);
+        uint16_t* __restrict__ conv =
+            reinterpret_cast<uint16_t*>(gdn_conv_ptrs[layer]);
+        const uint16_t* src =
+            snap + row * (static_cast<int64_t>(GDN_CONV_DIM) * 3) +
+            static_cast<int64_t>(channel) * 3;
+        uint16_t* dst =
+            conv + (slot + 1) * GDN_CONV_STATE_SEQ_STRIDE +
+            static_cast<int64_t>(channel) * GDN_CONV_STATE_STRIDE;
+        const uint16_t v0 = src[0];
+        const uint16_t v1 = src[1];
+        const uint16_t v2 = src[2];
+        dst[0] = v0;
+        dst[1] = v1;
+        dst[2] = v2;
+        return;
+    }
+    if (blockIdx.x != 0) {
+        return;
+    }
+    const int q_idx = by - gdn_work;
+    const int qsa_work = num_qsa_layers * qsa_restores;
+    if (q_idx >= qsa_work || qsa_restores <= 0 || num_qsa_layers <= 0) {
+        return;
+    }
+    const int q_layer = q_idx / qsa_restores;
+    const int q_req = q_idx % qsa_restores;
+    const int dim = static_cast<int>(threadIdx.x);
+    if (dim >= 128) {
+        return;
+    }
+    const uint64_t word = (q_req < 4) ? qsa_pack0
+                        : (q_req < 8) ? qsa_pack1
+                        : (q_req < 12) ? qsa_pack2
+                        : qsa_pack3;
+    const uint32_t entry = static_cast<uint32_t>((word >> (16 * (q_req & 3))) & 0xffffu);
+    const int64_t slot = static_cast<int64_t>(entry & 0xfu);
+    const int64_t start_k = static_cast<int64_t>((entry >> 4) & 0xfu);
+    const int64_t count = static_cast<int64_t>((entry >> 8) & 0x7u);
+    const int64_t start_ring = static_cast<int64_t>((entry >> 11) & 0x7u);
+    const uint16_t* __restrict__ snap =
+        reinterpret_cast<const uint16_t*>(qsa_snap_ptrs[q_layer]);
+    uint16_t* __restrict__ ring =
+        reinterpret_cast<uint16_t*>(qsa_ring_ptrs[q_layer]);
+    for (int64_t j = 0; j < count; ++j) {
+        const int64_t src_row = slot * static_cast<int64_t>(snapshot_tokens) + (start_k + j);
+        const int64_t dst_row = slot * 8 + ((start_ring + j) & 7);
+        ring[dst_row * 128 + dim] = snap[src_row * 128 + dim];
+    }
 }

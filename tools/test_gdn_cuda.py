@@ -208,6 +208,8 @@ class Driver:
                 values.append(ctypes.c_float(float(value)))
             elif kind == "i64":
                 values.append(ctypes.c_int64(int(value)))
+            elif kind == "u64":
+                values.append(ctypes.c_uint64(int(value)))
             elif kind == "i32":
                 values.append(ctypes.c_int32(int(value)))
             else:
@@ -463,8 +465,9 @@ def time_fn(fn, warmup: int, reps: int) -> float:
 
 
 def check_manifest_abi(manifest: dict[str, Any]) -> None:
-    """CPU-side manifest/ABI validation for all 7 gdn_cuda kernels (legacy + Wave Q27 k8)."""
+    """CPU-side manifest/ABI validation for all 8 gdn_cuda kernels (legacy + Wave Q27 k8 + Wave D4 batch commit)."""
     from tools.gdn_cuda import (
+        BATCH_COMMIT_RESTORE_ARGUMENTS,
         CONV_PREPARE_BA_ARGUMENTS,
         GATED_RMS_NORM_ARGUMENTS,
         PREFILL_PREPARE_ARGUMENTS,
@@ -482,6 +485,7 @@ def check_manifest_abi(manifest: dict[str, Any]) -> None:
         "gdn_gated_rms_norm_cuda": arguments(GATED_RMS_NORM_ARGUMENTS),
         "gdn_recurrent_warp_k8": arguments(RECURRENT_ARGUMENTS),
         "gdn_conv_prepare_ba_k8_cuda": arguments(CONV_PREPARE_BA_ARGUMENTS),
+        "gdn_batch_commit_restore_cuda": arguments(BATCH_COMMIT_RESTORE_ARGUMENTS),
     }
     by_name = {spec["name"]: spec for spec in manifest.get("kernels", [])}
     if set(by_name) != set(expected_args):
@@ -504,6 +508,16 @@ def check_manifest_abi(manifest: dict[str, Any]) -> None:
         raise AssertionError("gdn_conv_prepare_ba_k8_cuda: expected num_warps=4")
     if int(by_name["gdn_gated_rms_norm_cuda"]["num_warps"]) != 1:
         raise AssertionError("gdn_gated_rms_norm_cuda: expected num_warps=1")
+    if int(by_name["gdn_batch_commit_restore_cuda"]["num_warps"]) != 4:
+        raise AssertionError("gdn_batch_commit_restore_cuda: expected num_warps=4")
+    batch_c = by_name["gdn_batch_commit_restore_cuda"]["constexprs"]
+    if (
+        int(batch_c.get("CONV_DIM", -1)) != CONV_DIM
+        or int(batch_c.get("STATE_LEN", -1)) != CONV_STATE_LEN
+        or int(batch_c.get("INDEX_DIM", -1)) != 128
+        or int(batch_c.get("RING", -1)) != 8
+    ):
+        raise AssertionError(f"gdn_batch_commit_restore_cuda: unexpected constexprs {batch_c}")
     k8_conv_c = by_name["gdn_conv_prepare_ba_k8_cuda"]["constexprs"]
     if (
         int(k8_conv_c.get("SEQLEN", -1)) != 8
@@ -991,6 +1005,174 @@ def check_gated_rms_norm_parity(driver: Driver, functions: dict[str, Any], devic
         print(f"  gated_rms_norm M={tokens:<4d}            max_diff={max_diff:.3e} (<=1 BF16 ULP)")
 
 
+def check_batch_commit_restore_parity(
+    driver: Driver, functions: dict[str, Any], device: str
+) -> None:
+    """Wave D4 (Q44) bit-exact parity for gdn_batch_commit_restore_cuda across 20 GDN + 6 QSA layers,
+    M=1..8, accepted=0..7, snapshot_tokens in {5, 8}, and batch sizes 1..16."""
+    import torch
+    from kernels.layer0.gdn import gdn_restore_conv_kernel
+
+    entry = functions["gdn_batch_commit_restore_cuda"]
+    local_bytes = driver.local_size_bytes(entry[1])
+    print(f"=== Wave D4 batch commit restore parity (local_size_bytes={local_bytes}) ===")
+    if local_bytes != 0:
+        raise AssertionError(
+            f"gdn_batch_commit_restore_cuda spilled {local_bytes} B to local memory"
+        )
+
+    stream_ptr = torch.cuda.current_stream().cuda_stream
+    gen = torch.Generator(device=device).manual_seed(4444)
+    num_gdn = 20
+    num_qsa = 6
+    num_slots = 16
+    index_dim = 128
+    ring = 8
+    compress_ratio = 4
+
+    def pack_qsa(entries: list[tuple[int, int, int, int]]) -> list[int]:
+        words = [0, 0, 0, 0]
+        for idx, (slot, start_k, count, start_ring) in enumerate(entries):
+            lane = (
+                (slot & 0xF)
+                | ((start_k & 0xF) << 4)
+                | ((count & 0x7) << 8)
+                | ((start_ring & 0x7) << 11)
+            )
+            words[idx >> 2] |= lane << (16 * (idx & 3))
+        return words
+
+    # Test both k5 (snapshot_tokens=5, no QSA ring restore) and k8 (snapshot_tokens=8, with QSA ring restore)
+    # across M=1..8, accepted=0..7, solo (batch=1) and batched (batch=4, batch=16).
+    cases: list[tuple[str, int, list[tuple[int, int, int, bool]]]] = []
+    # Solo M=1..8 sweeping accepted=0..M-1 with varied first_pos mod 8
+    for m in range(1, 9):
+        acc = m - 1
+        first_pos = 13 + m
+        cases.append((f"k8_20L_b1_m{m}_acc{acc}", 8, [(m % num_slots, acc, first_pos, m > 5)]))
+    # Sweep every accepted in 0..7 on k8 with extended QSA ring restore enabled
+    for acc in range(8):
+        cases.append((f"k8_20L_b1_ext_acc{acc}", 8, [(3, acc, 100 + acc, True)]))
+    # Multi-request k8 (batch=4 and batch=16 covering all 4 qsa_pack words + all 16 GDN nibbles)
+    cases.append(
+        (
+            "k8_20L_b4_mixed",
+            8,
+            [(0, 0, 7, True), (5, 3, 14, True), (9, 6, 21, True), (15, 7, 30, True)],
+        )
+    )
+    cases.append(
+        (
+            "k8_20L_b16_full",
+            8,
+            [(s, s % 8, 50 + s * 3, True) for s in range(16)],
+        )
+    )
+    # Legacy k5 stride (snapshot_tokens=5, QSA ring disabled)
+    cases.append(("k5_20L_b1_acc4", 5, [(2, 4, 10, False)]))
+    cases.append(("k5_20L_b8_mixed", 5, [(s * 2, s % 5, 10 + s, False) for s in range(8)]))
+
+    for label, snap_tokens, reqs in cases:
+        gdn_snaps = [
+            torch.randn((num_slots, snap_tokens, CONV_DIM, 3), dtype=torch.bfloat16, device=device, generator=gen)
+            for _ in range(num_gdn)
+        ]
+        gdn_convs_ref = [
+            torch.randn((num_slots + 1, CONV_DIM, CONV_STATE_LEN), dtype=torch.bfloat16, device=device, generator=gen)
+            for _ in range(num_gdn)
+        ]
+        gdn_convs_got = [t.clone() for t in gdn_convs_ref]
+
+        qsa_snaps = [
+            torch.randn((num_slots, snap_tokens, index_dim), dtype=torch.bfloat16, device=device, generator=gen)
+            for _ in range(num_qsa)
+        ]
+        qsa_rings_ref = [
+            torch.randn((num_slots, ring, index_dim), dtype=torch.bfloat16, device=device, generator=gen)
+            for _ in range(num_qsa)
+        ]
+        qsa_rings_got = [t.clone() for t in qsa_rings_ref]
+
+        gdn_slots = 0
+        gdn_accepted = 0
+        qsa_entries: list[tuple[int, int, int, int]] = []
+        for idx, (slot, acc, first_pos, use_qsa) in enumerate(reqs):
+            gdn_slots |= (slot & 0xF) << (4 * idx)
+            gdn_accepted |= (acc & 0xF) << (4 * idx)
+            if use_qsa:
+                last_pos = first_pos + acc
+                rem = (last_pos + 1) % compress_ratio
+                if rem > 0:
+                    start_k = max(0, (acc + 1) - rem)
+                    count = (acc + 1) - start_k
+                    start_ring = (first_pos + start_k) % ring
+                    qsa_entries.append((slot, start_k, count, start_ring))
+
+        # Reference: 20 Triton gdn_restore_conv_kernel launches + per-layer QSA ring copies.
+        for layer in range(num_gdn):
+            gdn_restore_conv_kernel[(len(reqs), (CONV_DIM + 127) // 128, 1)](
+                gdn_snaps[layer],
+                gdn_convs_ref[layer],
+                gdn_slots,
+                gdn_accepted,
+                CONV_DIM=CONV_DIM,
+                CONV_STATE_STRIDE=CONV_STATE_LEN,
+                SNAPSHOT_TOKENS=snap_tokens,
+                BLOCK_C=128,
+                num_warps=4,
+            )
+        for slot, start_k, count, start_ring in qsa_entries:
+            for layer in range(num_qsa):
+                for j in range(count):
+                    qsa_rings_ref[layer][slot, (start_ring + j) % ring].copy_(
+                        qsa_snaps[layer][slot, start_k + j]
+                    )
+
+        # Single-launch CUDA batched commit restore.
+        gdn_snap_ptrs = torch.tensor([t.data_ptr() for t in gdn_snaps], dtype=torch.int64, device=device)
+        gdn_conv_ptrs = torch.tensor([t.data_ptr() for t in gdn_convs_got], dtype=torch.int64, device=device)
+        qsa_snap_ptrs = torch.tensor([t.data_ptr() for t in qsa_snaps], dtype=torch.int64, device=device)
+        qsa_ring_ptrs = torch.tensor([t.data_ptr() for t in qsa_rings_got], dtype=torch.int64, device=device)
+        qsa_words = pack_qsa(qsa_entries)
+        num_qsa_active = num_qsa if qsa_entries else 0
+        gdn_work = num_gdn * len(reqs)
+        qsa_work = num_qsa_active * len(qsa_entries)
+        grid_x = 80 if gdn_work > 0 else 1
+        driver.launch(
+            entry,
+            (grid_x, gdn_work + qsa_work, 1),
+            [
+                gdn_snap_ptrs,
+                gdn_conv_ptrs,
+                qsa_snap_ptrs if num_qsa_active > 0 else 0,
+                qsa_ring_ptrs if num_qsa_active > 0 else 0,
+                gdn_slots,
+                gdn_accepted,
+                qsa_words[0],
+                qsa_words[1],
+                qsa_words[2],
+                qsa_words[3],
+                num_gdn,
+                len(reqs),
+                num_qsa_active,
+                len(qsa_entries),
+                snap_tokens,
+            ],
+            stream_ptr,
+        )
+        torch.cuda.synchronize()
+
+        for layer in range(num_gdn):
+            if not torch.equal(gdn_convs_got[layer], gdn_convs_ref[layer]):
+                raise AssertionError(f"{label}: GDN conv_state mismatch on layer {layer}")
+        for layer in range(num_qsa):
+            if not torch.equal(qsa_rings_got[layer], qsa_rings_ref[layer]):
+                raise AssertionError(f"{label}: QSA ring mismatch on layer {layer}")
+        print(
+            f"  {label:28s} PASS (20L GDN exact + {len(qsa_entries)} QSA ring restores exact)"
+        )
+
+
 def run_decode_fast_benchmark(
     driver: Driver,
     functions: dict[str, Any],
@@ -1239,6 +1421,7 @@ def main() -> None:
         print(f"  conv_prepare_ba cases:{[label for label, _, _ in CONV_PREPARE_BA_CASES]}")
         print(f"  conv_ba k8 cases:     {[label for label, _, _ in CONV_PREPARE_BA_K8_CASES]}")
         print(f"  gated_rms_norm M:     {GATED_RMS_NORM_TOKENS}")
+        print("  batch_commit_restore: 20L GDN + 6L QSA, M=1..8, accepted=0..7, b=1/4/16, k5/k8")
         print(f"  benchmark shapes:     {[label for _, label, _ in BENCH_SHAPES]}")
         if args.sweep:
             print(f"  sweep geometries:     {SWEEP_GEOMETRIES}")
@@ -1262,6 +1445,8 @@ def main() -> None:
             check_k8_parity(driver, functions, device)
         if "gdn_gated_rms_norm_cuda" in functions:
             check_gated_rms_norm_parity(driver, functions, device)
+        if "gdn_batch_commit_restore_cuda" in functions:
+            check_batch_commit_restore_parity(driver, functions, device)
         print("=== Isolated kernel timings (median of reps) ===")
         base = run_benchmark(driver, functions, device, args.warmup, args.reps)
         if "gdn_conv_prepare_ba_cuda" in functions and "gdn_gated_rms_norm_cuda" in functions:

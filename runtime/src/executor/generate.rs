@@ -527,13 +527,33 @@ pub(crate) fn draft_with_async_prefetch(
     prefetcher: &PlePrefetcher,
     slot_contexts: &[(Request, [i64; 2], i64)],
 ) -> Result<Vec<Vec<i32>>, ExecutorError> {
+    draft_with_async_prefetch_and_post_launch(
+        drafter,
+        next_inputs,
+        draft_count,
+        prefetcher,
+        slot_contexts,
+        &mut || Ok(()),
+    )
+}
+
+/// [`draft_with_async_prefetch`] also invoking `on_post_launch` right after GPU 1
+/// enqueues its draft graph/absorb and before GPU 1 synchronizes (Wave D4 rank-0 commit overlap).
+pub(crate) fn draft_with_async_prefetch_and_post_launch(
+    drafter: &mut BatchedMtpDrafter<'_>,
+    next_inputs: &[DraftNextInput<'_>],
+    draft_count: usize,
+    prefetcher: &PlePrefetcher,
+    slot_contexts: &[(Request, [i64; 2], i64)],
+    on_post_launch: &mut dyn FnMut() -> Result<(), ExecutorError>,
+) -> Result<Vec<Vec<i32>>, ExecutorError> {
     let mut by_slot: [Option<([i64; 2], i64)>; super::MAX_REQUESTS] = [None; super::MAX_REQUESTS];
     for &(slot, ctx, bonus) in slot_contexts {
         by_slot[slot.slot_index()] = Some((ctx, bonus));
     }
     let group_len = next_inputs.len();
     let mut step_batch: Vec<PrefetchRequest> = Vec::with_capacity(group_len);
-    let drafts = drafter.draft_next_round_with_hook(
+    let drafts = drafter.draft_next_round_with_hooks(
         next_inputs,
         draft_count,
         &mut |slot, drafts_so_far| {
@@ -552,6 +572,7 @@ pub(crate) fn draft_with_async_prefetch(
                 }
             }
         },
+        on_post_launch,
     )?;
     if !step_batch.is_empty() {
         prefetcher.prefetch_async(step_batch);
@@ -2354,6 +2375,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             device1_worker: None,
             prefill_lookahead: None,
             prefill_lookahead_hits: 0,
+            pending_rank0_commits: None,
         })
     }
 
@@ -2503,6 +2525,9 @@ pub struct BatchedGenerator<'ctx0, 'ctx1> {
     /// built on CPU during Rank 0's previous GPU execution (Wave Q16 Part B).
     prefill_lookahead: Option<super::PreparedPleAndEmbed>,
     prefill_lookahead_hits: u64,
+    /// Wave D4 (`--fast-commit`): rank-0 commits deferred from `verify_step_timed_defer_rank0`
+    /// so GPU 0's commit enqueues during GPU 1's draft wait (`post_launch`) with zero extra threads.
+    pending_rank0_commits: Option<Vec<(Request, usize)>>,
 }
 
 /// Graph step counters are logged this often; serve exits by signal, so the
@@ -2532,7 +2557,33 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             device1_worker: None,
             prefill_lookahead: None,
             prefill_lookahead_hits: 0,
+            pending_rank0_commits: None,
         })
+    }
+
+    pub fn fast_commit(&self) -> bool {
+        self.rank0.fast_commit()
+    }
+
+    /// Flushes any deferred rank-0 commits queued by [`Self::verify_step_timed_defer_rank0`].
+    /// Returns the host elapsed seconds spent enqueuing `rank0.commit_many` (or `0.0` if none).
+    pub fn flush_deferred_rank0_commit(&mut self) -> Result<f64, ExecutorError> {
+        let Some(commits0) = self.pending_rank0_commits.take() else {
+            return Ok(0.0);
+        };
+        let started = Instant::now();
+        if let Err(error) = self.rank0.commit_many(&commits0) {
+            for (request, _) in commits0 {
+                let _ = self.rank0.resolve_failed_generation_step(request);
+            }
+            return Err(error);
+        }
+        Ok(started.elapsed().as_secs_f64())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_deferred_rank0_commit(&self) -> bool {
+        self.pending_rank0_commits.is_some()
     }
 
     pub fn payload_mode(&self) -> PpPayloadMode {
@@ -2654,6 +2705,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// rank-0 slot (when acquired) is released again, so a failed admit
     /// leaks nothing.
     pub fn admit(&mut self) -> Result<BatchedRequest, ExecutorError> {
+        self.flush_deferred_rank0_commit()?;
         let rank0 = self.rank0.acquire()?;
         let admitted = (|| {
             self.rank0.initialize_fresh(rank0)?;
@@ -2673,6 +2725,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// Forks `source`'s committed state into a fresh slot on both ranks
     /// ([`Layer0Executor::fork`]). A failed fork leaks nothing, as `admit`.
     pub fn fork(&mut self, source: BatchedRequest) -> Result<BatchedRequest, ExecutorError> {
+        self.flush_deferred_rank0_commit()?;
         self.no_staged_prefill("a fork")?;
         self.prefill_lookahead = None;
         let rank0 = self.rank0.fork(source.rank0)?;
@@ -2688,6 +2741,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// Releases both ranks' slots. Both releases are attempted even when
     /// the first fails; the first error wins.
     pub fn release(&mut self, request: BatchedRequest) -> Result<(), ExecutorError> {
+        self.flush_deferred_rank0_commit()?;
         if self.prefill_staged_contains(request) {
             return Err(ExecutorError::InvalidBatch(
                 "cannot release a request whose prefill chunk is staged before draining it"
@@ -2732,7 +2786,16 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     }
 
     /// Rank 0's current 2-token PLE n-gram context for `request`.
+    /// When rank-0 commits are deferred under `--fast-commit`, previews the exact
+    /// post-commit context on host without switching CUDA contexts.
     pub fn rank0_ngram_context(&self, request: BatchedRequest) -> Result<[i64; 2], ExecutorError> {
+        if let Some(commits) = &self.pending_rank0_commits
+            && let Some(&(_, accepted)) = commits.iter().find(|(req, _)| *req == request.rank0)
+        {
+            return self
+                .rank0
+                .peek_post_commit_ngram_context(request.rank0, accepted);
+        }
         self.rank0.ngram_context(request.rank0)
     }
 
@@ -2745,13 +2808,17 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         &self,
         request: BatchedRequest,
     ) -> Result<(i64, i64), ExecutorError> {
-        Ok((
-            self.rank0.committed_position(request.rank0)?,
-            self.rank1.committed_position(request.rank1)?,
-        ))
+        let mut pos0 = self.rank0.committed_position(request.rank0)?;
+        if let Some(commits) = &self.pending_rank0_commits
+            && let Some(&(_, accepted)) = commits.iter().find(|(req, _)| *req == request.rank0)
+        {
+            pos0 += accepted as i64 + 1;
+        }
+        Ok((pos0, self.rank1.committed_position(request.rank1)?))
     }
 
     fn resolve_pending(&mut self, requests: &[BatchedRequest]) {
+        let _ = self.flush_deferred_rank0_commit();
         for request in requests {
             let _ = self.rank0.resolve_failed_generation_step(request.rank0);
         }
@@ -2800,6 +2867,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         token_ids: &[i64],
         require_multi: bool,
     ) -> Result<BatchedPrefillChunk, ExecutorError> {
+        self.flush_deferred_rank0_commit()?;
         self.no_staged_prefill("a prefill chunk")?;
         self.prefill_lookahead = None;
         let limit = self
@@ -2907,6 +2975,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         chunks: &[(BatchedRequest, &[i64])],
         require_multi: bool,
     ) -> Result<Vec<BatchedPrefillChunk>, ExecutorError> {
+        self.flush_deferred_rank0_commit()?;
         self.no_staged_prefill("a prefill step")?;
         self.prefill_lookahead = None;
         let limit = self
@@ -3085,6 +3154,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 "overlapped prefill is disabled".to_owned(),
             ));
         }
+        self.flush_deferred_rank0_commit()?;
         let limit = self
             .rank0
             .max_step_tokens()
@@ -3434,6 +3504,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         &mut self,
         inputs: &[(BatchedRequest, i64)],
     ) -> Result<Vec<i32>, ExecutorError> {
+        self.flush_deferred_rank0_commit()?;
         self.no_staged_prefill("a decode step")?;
         self.prefill_lookahead = None;
         self.decode_steps += 1;
@@ -3498,6 +3569,27 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         inputs: &[(BatchedRequest, i64, &[i32])],
         forced: &[ForcedRows],
     ) -> Result<(Vec<BatchedVerifyOutcome>, BatchedVerifyTiming), ExecutorError> {
+        self.verify_step_timed_with(inputs, forced, false)
+    }
+
+    /// [`Self::verify_step_timed`] that, when `--fast-commit` is active, commits rank 1
+    /// immediately (staying on GPU 1's CUDA context) and defers `rank0.commit_many` until
+    /// [`Self::flush_deferred_rank0_commit`] runs during GPU 1's draft wait (Wave D4).
+    pub fn verify_step_timed_defer_rank0(
+        &mut self,
+        inputs: &[(BatchedRequest, i64, &[i32])],
+        forced: &[ForcedRows],
+    ) -> Result<(Vec<BatchedVerifyOutcome>, BatchedVerifyTiming), ExecutorError> {
+        self.verify_step_timed_with(inputs, forced, true)
+    }
+
+    fn verify_step_timed_with(
+        &mut self,
+        inputs: &[(BatchedRequest, i64, &[i32])],
+        forced: &[ForcedRows],
+        defer_rank0_commit: bool,
+    ) -> Result<(Vec<BatchedVerifyOutcome>, BatchedVerifyTiming), ExecutorError> {
+        self.flush_deferred_rank0_commit()?;
         self.no_staged_prefill("a verify step")?;
         self.prefill_lookahead = None;
         self.decode_steps += 1;
@@ -3511,7 +3603,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             self.max_decode_tokens().saturating_sub(1),
             self.max_step_tokens(),
         )?;
-        match self.verify_step_inner(inputs, forced) {
+        match self.verify_step_inner(inputs, forced, defer_rank0_commit) {
             Ok(outcomes) => Ok(outcomes),
             Err(error) => {
                 let requests: Vec<_> = inputs.iter().map(|(request, _, _)| *request).collect();
@@ -3538,6 +3630,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         inputs: &[(BatchedRequest, i64, &[i32])],
         forced: &[ForcedRows],
     ) -> Result<PendingVerify, ExecutorError> {
+        self.flush_deferred_rank0_commit()?;
         self.no_staged_prefill("a pipelined verify stage")?;
         self.prefill_lookahead = None;
         self.decode_steps += 1;
@@ -3591,6 +3684,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         draft_count: usize,
         draft_stop: MtpDraftStop,
     ) -> Result<MtpPipelineFinish, ExecutorError> {
+        self.flush_deferred_rank0_commit()?;
         let requests = pending.requests().to_vec();
         if drafter_slots.len() != requests.len() {
             self.resolve_pending(&requests);
@@ -3662,6 +3756,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         draft_count: usize,
         draft_stop: MtpDraftStop,
     ) -> Result<(PendingVerify, MtpPipelineFinish, MtpPipelineStepTiming), ExecutorError> {
+        self.flush_deferred_rank0_commit()?;
         self.no_staged_prefill("a pipelined verify step")?;
         let step_started = Instant::now();
         self.decode_steps += 1;
@@ -3839,6 +3934,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         verify_forced: &[ForcedRows],
         draft_count: usize,
     ) -> Result<(PendingVerify, Vec<(i32, Vec<i32>)>), ExecutorError> {
+        self.flush_deferred_rank0_commit()?;
         check_verify_inputs(
             verify_inputs,
             verify_forced,
@@ -3986,6 +4082,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     ) -> Result<(MtpPipelineFinish, MtpPipelineStepTiming), ExecutorError> {
         let step_started = Instant::now();
         let finish_requests = finish.requests().to_vec();
+        self.flush_deferred_rank0_commit()?;
         let validation: Result<(), ExecutorError> = (|| {
             if !self.prefill_overlap.enabled() {
                 return Err(ExecutorError::InvalidBatch(
@@ -4153,6 +4250,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         &mut self,
         inputs: &[(BatchedRequest, i64, &[i32])],
         forced: &[ForcedRows],
+        defer_rank0_commit: bool,
     ) -> Result<(Vec<BatchedVerifyOutcome>, BatchedVerifyTiming), ExecutorError> {
         let rows = inputs[0].2.len() + 1;
         let token_ids: Vec<Vec<i64>> = inputs
@@ -4255,12 +4353,24 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             });
         }
         let accept_seconds = accept_started.elapsed().as_secs_f64();
-        let commit_started = Instant::now();
-        self.rank0.commit_many(&commits0)?;
-        let commit_rank0_seconds = commit_started.elapsed().as_secs_f64();
-        let commit_started = Instant::now();
-        self.rank1.commit_many(&commits1)?;
-        let commit_rank1_seconds = commit_started.elapsed().as_secs_f64();
+        let (commit_rank0_seconds, commit_rank1_seconds) =
+            if defer_rank0_commit && self.rank0.fast_commit() {
+                // Stay on GPU 1 context right after rank1's verify step, commit rank 1 first,
+                // and defer rank 0's commit until GPU 1's draft graph is already executing.
+                let commit_started = Instant::now();
+                self.rank1.commit_many(&commits1)?;
+                let commit_rank1_seconds = commit_started.elapsed().as_secs_f64();
+                self.pending_rank0_commits = Some(commits0);
+                (0.0, commit_rank1_seconds)
+            } else {
+                let commit_started = Instant::now();
+                self.rank0.commit_many(&commits0)?;
+                let commit_rank0_seconds = commit_started.elapsed().as_secs_f64();
+                let commit_started = Instant::now();
+                self.rank1.commit_many(&commits1)?;
+                let commit_rank1_seconds = commit_started.elapsed().as_secs_f64();
+                (commit_rank0_seconds, commit_rank1_seconds)
+            };
         Ok((
             outcomes,
             BatchedVerifyTiming {

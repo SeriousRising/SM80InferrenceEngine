@@ -549,8 +549,10 @@ class MarlinKernelBuildTest(unittest.TestCase):
 
     def test_gdn_cuda_set_has_raw_cuda_abi_and_hashed_cubin(self):
         from tools.gdn_cuda import (
+            BATCH_COMMIT_RESTORE_ARGUMENTS,
             CONV_PREPARE_BA_ARGUMENTS,
             GATED_RMS_NORM_ARGUMENTS,
+            GDN_BATCH_COMMIT_WARPS,
             GDN_CONV_PREPARE_WARPS,
             GDN_DECODE_LANES_PER_ROW,
             GDN_DECODE_R_V,
@@ -591,6 +593,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     "gdn_conv_prepare_ba_cuda",
                     "gdn_conv_prepare_ba_k8_cuda",
                     "gdn_gated_rms_norm_cuda",
+                    "gdn_batch_commit_restore_cuda",
                 },
             )
             for kernel in by_name.values():
@@ -661,6 +664,18 @@ class MarlinKernelBuildTest(unittest.TestCase):
             self.assertEqual(
                 by_name["gdn_gated_rms_norm_cuda"]["constexprs"],
                 {"HV": 48, "V": 128, "VALUE_DIM": 6144},
+            )
+            self.assertEqual(
+                len(by_name["gdn_batch_commit_restore_cuda"]["arguments"]),
+                len(BATCH_COMMIT_RESTORE_ARGUMENTS),
+            )
+            self.assertEqual(
+                by_name["gdn_batch_commit_restore_cuda"]["num_warps"],
+                GDN_BATCH_COMMIT_WARPS,
+            )
+            self.assertEqual(
+                by_name["gdn_batch_commit_restore_cuda"]["constexprs"],
+                {"CONV_DIM": 10240, "STATE_LEN": 7, "INDEX_DIM": 128, "RING": 8},
             )
             for name, lanes, r_v, warps, stride_indices in (
                 (

@@ -160,6 +160,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.qsa_prep_overlap = true;
             continue;
         }
+        if argument == "--fast-commit" {
+            options.fast_commit = true;
+            continue;
+        }
         if argument == "--qsa-cuda-select" {
             options.qsa_cuda_select = true;
             continue;
@@ -1782,6 +1786,11 @@ mod tests {
         .unwrap();
         assert!(q23.options.qwen_moe_m8_grid4);
         assert!(q23.options.qsa_prep_overlap);
+        assert!(!q23.options.fast_commit);
+        let d4 = parse(&["--perf-step", "--qsa-prep-overlap", "--fast-commit"])
+            .unwrap()
+            .unwrap();
+        assert!(d4.options.fast_commit);
     }
 
     #[test]

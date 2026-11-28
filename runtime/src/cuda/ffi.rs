@@ -2121,7 +2121,7 @@ pub(crate) mod mock {
         _: *mut *mut c_void,
     ) -> DriverResult {
         wait_for_awaited_launch(stream as usize);
-        let result = record(Operation::LaunchKernel);
+        let result = record_on_stream(Operation::LaunchKernel, stream);
         if result == 0 {
             let function_result = check_resource(function as usize);
             if function_result != 0 {
@@ -2290,6 +2290,7 @@ pub(crate) mod mock {
                         (23, &[16, 17, 18, 19, 20])
                     }
                     "gdn_gated_rms_norm_cuda" => (7, &[4, 5, 6]),
+                    "gdn_batch_commit_restore_cuda" => (15, &[10, 11, 12, 13, 14]),
                     "gdn_chunk64_wy_prep_cuda" => (12, &[]),
                     "gdn_chunk64_state_scan_cuda" => (13, &[]),
                     "gdn_restore_conv_kernel" => (4, &[]),
