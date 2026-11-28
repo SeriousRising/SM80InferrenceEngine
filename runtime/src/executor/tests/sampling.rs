@@ -2516,6 +2516,227 @@ fn wave_q24_mtp_fc_w8a16_validation_dispatch_and_vram_drop() {
 }
 
 #[test]
+fn wave_d8_mtp_fc_overlap_validation_disjoint_workspace_and_streams() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let (glue_dir, records) = mtp_glue_directory_with(true);
+    let package = mtp_package_with_fc_weights(&records);
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let dense_d8 = marlin_dense_kernels_with_sk4_decode();
+    let router_pack = Directory::new();
+    super::router_cuda::write_mock_pack(&router_pack.0);
+
+    assert!(!ExecutorOptions::default().marlin_dense_sk4_decode);
+    assert!(!ExecutorOptions::default().mtp_fc_overlap);
+
+    // 1. Validation: sk4 requires W8a16Backend::Marlin; mtp_fc_overlap requires mtp_fc_w8a16 + moe_zero_copy_overlap.
+    let base_opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_d8.0.clone()),
+        marlin_dense_tiles: MarlinDenseTiles::Wide,
+        router_cuda_kernels: Some(router_pack.0.clone()),
+        ..ple_options(&package, &glue_dir)
+    };
+    assert!(matches!(
+        load_range(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                w8a16_backend: W8a16Backend::Triton,
+                marlin_dense_sk4_decode: true,
+                ..base_opts.clone()
+            }
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--marlin-dense-sk4-decode")
+    ));
+    assert!(matches!(
+        load_range(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                mtp_fc_overlap: true,
+                moe_zero_copy_overlap: true,
+                ..base_opts.clone()
+            }
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--mtp-fc-w8a16")
+    ));
+    assert!(matches!(
+        load_range(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                mtp_fc_w8a16: true,
+                mtp_fc_overlap: true,
+                ..base_opts.clone()
+            }
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--moe-zero-copy-overlap")
+    ));
+
+    // 2. VRAM accounting: sk4 adds 0 B; mtp_fc_overlap adds only aux_workspace_bytes (<400 KiB) on drafter.
+    let serial_opts = ExecutorOptions {
+        mtp_fc_w8a16: true,
+        moe_zero_copy_overlap: true,
+        marlin_dense_sk4_decode: false,
+        mtp_fc_overlap: false,
+        ..base_opts.clone()
+    };
+    let serial_exec = load_range(&ctx, &package, &directory, &serial_opts).unwrap();
+    let sk4_only_exec = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            marlin_dense_sk4_decode: true,
+            ..serial_opts.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        sk4_only_exec.footprint().step_scratch,
+        serial_exec.footprint().step_scratch,
+        "--marlin-dense-sk4-decode must add 0 B scratch VRAM"
+    );
+
+    let mut overlap_exec = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            marlin_dense_sk4_decode: true,
+            mtp_fc_overlap: true,
+            ..serial_opts
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        overlap_exec.footprint().step_scratch - sk4_only_exec.footprint().step_scratch,
+        marlin_dense::MarlinDenseBackend::aux_workspace_bytes(74),
+        "--mtp-fc-overlap must add only the dedicated secondary Marlin aux workspace"
+    );
+    let main_stream = overlap_exec.stream.raw_handle();
+    let aux = overlap_exec.moe_aux.as_ref().expect("moe_aux present");
+    let aux_stream = aux.stream.raw_handle();
+    let fork_event = aux.fork_event.raw_handle();
+    let join_event = aux.join_event.raw_handle();
+    assert_ne!(main_stream, aux_stream);
+
+    overlap_exec
+        .install_shared_lm_head(donor_lm_head(&ctx, &directory))
+        .unwrap();
+
+    // 3. Decode step (tokens=1 -> fc_embedding M=1 on main stream, fc_hidden M=4 on aux stream):
+    // both dispatch sk4 (160 CTAs) on DISTINCT streams with DISJOINT c_tmp and locks pointers (zero race!).
+    let host = base_opts.host_tensors.clone().expect("glue hosts");
+    let mut drafter = super::mtp::BatchedMtpDrafter::new(overlap_exec, host).unwrap();
+    let req = drafter.admit().unwrap();
+    let multi1 = vec![0u16; HC_WIDTH];
+    mock::clear_launches();
+    mock::clear_stream_log();
+    drafter.absorb(req, &[1], &multi1).unwrap();
+    let decode_launches = mock::launches();
+    let decode_streams = mock::launch_streams();
+    let sk4_launches: Vec<_> = decode_launches
+        .iter()
+        .zip(decode_streams.iter())
+        .filter(|(l, _)| l.name == marlin_dense::SK4_DECODE_GEMM_NAME)
+        .collect();
+    assert!(
+        sk4_launches.len() >= 2,
+        "expected fc_embedding and fc_hidden to dispatch sk4, got {sk4_launches:?}"
+    );
+    let (fc_embed, (_, fc_embed_stream)) = sk4_launches[0];
+    let (fc_hidden, (_, fc_hidden_stream)) = sk4_launches[1];
+    assert_eq!(fc_embed.grid, [160, 1, 1]);
+    assert_eq!(fc_hidden.grid, [160, 1, 1]);
+    assert_eq!(fc_embed.arguments[9], 1); // prob_m = 1
+    assert_eq!(fc_hidden.arguments[9], 4); // prob_m = 4
+    assert_eq!(
+        *fc_embed_stream, main_stream,
+        "fc_embedding must run on main_stream"
+    );
+    assert_eq!(
+        *fc_hidden_stream, aux_stream,
+        "fc_hidden must run concurrently on aux_stream"
+    );
+    assert_ne!(
+        fc_embed.arguments[3], fc_hidden.arguments[3],
+        "concurrent Marlin FC GEMMs must use disjoint C_tmp buffers (zero race)"
+    );
+    assert_ne!(
+        fc_embed.arguments[13], fc_hidden.arguments[13],
+        "concurrent Marlin FC GEMMs must use disjoint locks buffers (zero race)"
+    );
+    let log = mock::stream_log();
+    let fork_record = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Record {
+                stream: main_stream,
+                event: fork_event,
+            }
+        })
+        .expect("fork record on main_stream");
+    let fork_wait = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Wait {
+                stream: aux_stream,
+                event: fork_event,
+            }
+        })
+        .expect("fork wait on aux_stream");
+    let join_record = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Record {
+                stream: aux_stream,
+                event: join_event,
+            }
+        })
+        .expect("join record on aux_stream");
+    let join_wait = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Wait {
+                stream: main_stream,
+                event: join_event,
+            }
+        })
+        .expect("join wait on main_stream");
+    assert!(fork_record < fork_wait);
+    assert!(fork_wait < join_record);
+    assert!(join_record < join_wait);
+
+    // 4. Prefill absorb (tokens=20 -> fc_hidden M=80 > 32) falls back to serial main stream cleanly.
+    let multi20 = vec![0u16; 20 * HC_WIDTH];
+    let ids20: Vec<i64> = (0..20).map(|i| i % 8).collect();
+    mock::clear_launches();
+    drafter.absorb(req, &ids20, &multi20).unwrap();
+    let prefill_streams: Vec<_> = mock::launch_streams()
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("marlin_dense_u8_"))
+        .collect();
+    assert!(prefill_streams.len() >= 3);
+    assert_eq!(
+        prefill_streams[0].1, main_stream,
+        "prefill absorb fc_embedding must stay on main_stream"
+    );
+    assert_eq!(
+        prefill_streams[1].1, main_stream,
+        "prefill absorb fc_hidden M > 32 must stay serial on main_stream"
+    );
+}
+
+#[test]
 fn wave_q24_mtp_single_graph_validation_and_legacy_pack_rejection() {
     mock::reset();
     let ctx = Context::with_driver(mock::driver(), 0).unwrap();

@@ -20848,6 +20848,46 @@ pub(super) fn marlin_dense_kernels_with_n32_decode() -> Directory {
     dir
 }
 
+pub(super) fn marlin_dense_kernels_with_sk4_decode() -> Directory {
+    let dir = marlin_dense_kernels_with_n32_decode();
+    let path = dir.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let dense_template = entries
+        .iter()
+        .find(|entry| entry["name"] == "marlin_dense_u8_m8_k128_n64_t128_s3")
+        .unwrap()
+        .clone();
+    let gemm_arguments = dense_template["arguments"].clone();
+    let dense_digest = dense_template["sha256"].clone();
+    let name = "marlin_dense_u8_m8_k128_n64_t128_s3_sk4";
+    entries.push(serde_json::json!({
+        "name": name,
+        "entry_symbol": name,
+        "arguments": gemm_arguments,
+        "hidden_arguments": [],
+        "constexprs": {
+            "M_BLOCK_8": 1,
+            "M_BLOCKS": 1,
+            "THREAD_K": 128,
+            "THREAD_N": 64,
+            "THREADS": 128,
+            "STAGES": 3,
+            "PER_CHANNEL": 1
+        },
+        "num_warps": 4,
+        "num_stages": 3,
+        "shared_memory_bytes": 37_248,
+        "grid": "(1, 1, 1)",
+        "cubin": "marlin_dense.cubin",
+        "sha256": dense_digest
+    }));
+    assert_eq!(entries.len(), 28);
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    dir
+}
+
 #[test]
 fn qwen_hillclimb_wave_q1_fast_align_and_block_sizes() {
     let ctx = context();

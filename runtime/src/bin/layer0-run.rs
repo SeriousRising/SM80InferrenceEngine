@@ -160,6 +160,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.marlin_dense_n32_decode = true;
             continue;
         }
+        if argument == "--marlin-dense-sk4-decode" {
+            options.marlin_dense_sk4_decode = true;
+            continue;
+        }
         if argument == "--qsa-decode-fast" {
             options.qsa_decode_fast = true;
             continue;
@@ -210,6 +214,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
         }
         if argument == "--mtp-fc-w8a16" {
             options.mtp_fc_w8a16 = true;
+            continue;
+        }
+        if argument == "--mtp-fc-overlap" {
+            options.mtp_fc_overlap = true;
             continue;
         }
         if argument == "--mtp-single-graph" {
@@ -486,6 +494,9 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     if options.marlin_dense_n32_decode && !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
         return Err("--marlin-dense-n32-decode requires --w8a16-backend marlin".to_owned());
     }
+    if options.marlin_dense_sk4_decode && !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
+        return Err("--marlin-dense-sk4-decode requires --w8a16-backend marlin".to_owned());
+    }
     if options.qwen_moe_m8_grid4 && !options.marlin_moe_fast {
         return Err("--qwen-moe-m8-grid4 requires --marlin-moe-fast".to_owned());
     }
@@ -596,6 +607,14 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     }
     if options.mtp_fc_w8a16 && !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
         return Err("--mtp-fc-w8a16 requires --w8a16-backend marlin".to_owned());
+    }
+    if options.mtp_fc_overlap {
+        if !options.mtp_fc_w8a16 {
+            return Err("--mtp-fc-overlap requires --mtp-fc-w8a16".to_owned());
+        }
+        if !options.moe_zero_copy_overlap {
+            return Err("--mtp-fc-overlap requires --moe-zero-copy-overlap".to_owned());
+        }
     }
     if options.mtp_reuse_qsa_selection && !options.mtp_single_graph {
         return Err("--mtp-reuse-qsa-selection requires --mtp-single-graph".to_owned());
@@ -1449,6 +1468,45 @@ mod tests {
         .unwrap();
         assert!(q24.options.mtp_fc_w8a16);
         assert!(q24.options.mtp_single_graph);
+
+        // Wave D8: --marlin-dense-sk4-decode and --mtp-fc-overlap default off and validate prerequisites.
+        assert!(!defaults.options.marlin_dense_sk4_decode);
+        assert!(!defaults.options.mtp_fc_overlap);
+        assert!(parse(&["--perf-step", "--marlin-dense-sk4-decode"]).is_err());
+        assert!(parse(&["--perf-step", "--mtp-fc-overlap"]).is_err());
+        assert!(
+            parse(&[
+                "--perf-step",
+                "--w8a16-backend",
+                "marlin",
+                "--mtp-fc-w8a16",
+                "--mtp-fc-overlap"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--perf-step",
+                "--w8a16-backend",
+                "marlin",
+                "--moe-zero-copy-overlap",
+                "--mtp-fc-overlap"
+            ])
+            .is_err()
+        );
+        let d8 = parse(&[
+            "--perf-step",
+            "--w8a16-backend",
+            "marlin",
+            "--moe-zero-copy-overlap",
+            "--marlin-dense-sk4-decode",
+            "--mtp-fc-w8a16",
+            "--mtp-fc-overlap",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(d8.options.marlin_dense_sk4_decode);
+        assert!(d8.options.mtp_fc_overlap);
 
         // Unit P14: --qsa-prefill-fast defaults off; --qsa-prefill-cuda-kernels requires it.
         assert!(!defaults.options.qsa_prefill_fast);

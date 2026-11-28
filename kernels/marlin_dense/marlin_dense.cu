@@ -26,6 +26,7 @@
 #include "kernel.h"
 #include "marlin_template.h"
 #include "marlin_n32_template.h"
+#include "marlin_n64_sk4_template.h"
 
 MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m8_k128_n128_t256, 256, 1, 8, 8, true)
 MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m8_k64_n128_t128, 128, 1, 8, 4, true)
@@ -53,3 +54,5 @@ MARLIN_DENSE_U8_S3_ENTRY(marlin_dense_u8_m8_k128_n64_t128_s3, 128, 1, 4, 8, true
 MARLIN_DENSE_U8_N32_S3_ENTRY(marlin_dense_u8_m8_k128_n32_t128_s3, 128, 1, true, 4)
 MARLIN_DENSE_U8_N32_S3_ENTRY(marlin_dense_u8_m16_k128_n32_t128_s3, 128, 1, false, 4)
 MARLIN_DENSE_U8_N32_S3_ENTRY(marlin_dense_u8_m32_k128_n32_t128_s3, 128, 2, false, 2)
+// Wave D8: 3-stage SM80 coalesced N=64 parallel self-cleaning Split-K=4 m8 decode tile (160 CTAs for N=2560).
+MARLIN_DENSE_U8_N64_SK4_S3_ENTRY(marlin_dense_u8_m8_k128_n64_t128_s3_sk4, 128, 1, true, 4, 4)

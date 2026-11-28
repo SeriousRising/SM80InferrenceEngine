@@ -1254,6 +1254,10 @@ pub struct ExecutorOptions {
     /// Wave D5 (`--marlin-dense-n32-decode`): opt-in zero-lock 3-stage SM80 `N=32`
     /// narrow-N (`N / 64 < sms`) decode/absorb tiles for `M <= 32` (default off; 0 B extra VRAM).
     pub marlin_dense_n32_decode: bool,
+    /// Wave D8 (`--marlin-dense-sk4-decode`): opt-in coalesced `N=64` parallel self-cleaning
+    /// `Split-K=4` 3-stage SM80 `m8` decode tile (`(N / 64) * 4 = 160` CTAs for `N=2560`;
+    /// bit-exact fixed reduction order; default off; 0 B extra VRAM).
+    pub marlin_dense_sk4_decode: bool,
     /// Optional diagnostic override for `--marlin-dense-fast-decode`
     /// (`--marlin-dense-decode-config auto|NAME`).
     pub marlin_dense_decode_config: Option<String>,
@@ -1501,6 +1505,11 @@ pub struct ExecutorOptions {
     /// `mtp.fc_hidden.weight` to Marlin dense W8A16 at drafter load and drop their BF16
     /// originals (~13 MiB VRAM saved). Applied only when `mtp_head` is true; default off.
     pub mtp_fc_w8a16: bool,
+    /// Wave D8 (`--mtp-fc-overlap`): overlap Layer 48 `mtp.fc_embedding` (`self.stream`)
+    /// and `mtp.fc_hidden` (`moe_aux.stream`, with dedicated secondary Marlin `aux_locks` +
+    /// `aux_c_tmp` workspace so concurrent GEMMs never race). Requires `--mtp-fc-w8a16` and
+    /// `--moe-zero-copy-overlap`; applied only when `mtp_head` is true; default off.
+    pub mtp_fc_overlap: bool,
     /// Wave Q24 (`--mtp-single-graph`): pre-upload `pre_normed_embed` (`[vocab_len, 2560]`
     /// BF16) + `vocab_to_local_lut` on GPU 1 and execute the full `batch == 1` MTP chain
     /// in a single CUDA graph with on-device sampling/linking (`mtp_chain_step_link_cuda`),
@@ -1548,6 +1557,7 @@ impl Default for ExecutorOptions {
             marlin_dense_tiles: MarlinDenseTiles::default(),
             marlin_dense_fast_decode: false,
             marlin_dense_n32_decode: false,
+            marlin_dense_sk4_decode: false,
             marlin_dense_decode_config: None,
             w8a16_tuning: None,
             moe_tuning: None,
@@ -1615,6 +1625,7 @@ impl Default for ExecutorOptions {
             defer_replaced_lm_head_drop: false,
             pp_peer_double_buffer: false,
             mtp_fc_w8a16: false,
+            mtp_fc_overlap: false,
             mtp_single_graph: false,
             mtp_reuse_qsa_selection: false,
             fast_commit: false,
@@ -2975,6 +2986,8 @@ struct GraphKey {
     marlin_dense_fast_decode: bool,
     /// Wave D5 (`--marlin-dense-n32-decode`): zero-lock N=32 narrow-N decode/absorb mode.
     marlin_dense_n32_decode: bool,
+    /// Wave D8 (`--marlin-dense-sk4-decode`): coalesced N=64 Split-K=4 m8 decode mode.
+    marlin_dense_sk4_decode: bool,
 }
 
 /// Wave Q24 + Q29 (`--mtp-single-graph`): bucket key for a captured single-request chained
@@ -2995,6 +3008,7 @@ struct MtpChainGraphKey {
     qsa_reuse_selection: bool,
     marlin_dense_fast_decode: bool,
     marlin_dense_n32_decode: bool,
+    marlin_dense_sk4_decode: bool,
 }
 
 /// Maximum chained draft steps supported by `--mtp-single-graph` I/O buffers.
@@ -3487,6 +3501,7 @@ pub struct Layer0Executor<'ctx> {
     fast_draft_sampling: bool,
     topk_cuda: Option<topk_cuda::TopkCudaBackend<'ctx>>,
     mtp_fc_w8a16: bool,
+    mtp_fc_overlap: bool,
     mtp_single_graph: Option<MtpSingleGraphState<'ctx>>,
     tensors: HashMap<String, TensorBuffer<'ctx>>,
     /// Entry functions resolved at load, keyed by cubin (one entry symbol per cubin).
@@ -4126,6 +4141,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--marlin-dense-n32-decode requires --w8a16-backend marlin".to_owned(),
             ));
         }
+        if options.marlin_dense_sk4_decode && !matches!(options.w8a16_backend, W8a16Backend::Marlin)
+        {
+            return Err(ExecutorError::Manifest(
+                "--marlin-dense-sk4-decode requires --w8a16-backend marlin".to_owned(),
+            ));
+        }
         if !options.marlin_dense_fast_decode && options.marlin_dense_decode_config.is_some() {
             return Err(ExecutorError::Manifest(
                 "--marlin-dense-decode-config requires --marlin-dense-fast-decode".to_owned(),
@@ -4151,6 +4172,19 @@ impl<'ctx> Layer0Executor<'ctx> {
             return Err(ExecutorError::Manifest(
                 "--mtp-fc-w8a16 requires --w8a16-backend marlin".to_owned(),
             ));
+        }
+        let mtp_fc_overlap = options.mtp_head && options.mtp_fc_overlap;
+        if mtp_fc_overlap {
+            if !mtp_fc_w8a16 {
+                return Err(ExecutorError::Manifest(
+                    "--mtp-fc-overlap requires --mtp-fc-w8a16".to_owned(),
+                ));
+            }
+            if !options.moe_zero_copy_overlap {
+                return Err(ExecutorError::Manifest(
+                    "--mtp-fc-overlap requires --moe-zero-copy-overlap".to_owned(),
+                ));
+            }
         }
         let mtp_single_graph_enabled = options.mtp_head && options.mtp_single_graph;
         if mtp_single_graph_enabled {
@@ -4301,10 +4335,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let marlin_dense_scratch = marlin_dense_sms
             .map(|sms| {
-                marlin_dense::MarlinDenseBackend::device_bytes_for(
+                marlin_dense::MarlinDenseBackend::device_bytes_with_aux(
                     sms,
                     options.marlin_dense_tiles,
                     options.marlin_dense_fast_decode,
+                    mtp_fc_overlap,
                 )
             })
             .unwrap_or(0);
@@ -5355,7 +5390,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("marlin_dense")
             });
-            let backend = marlin_dense::MarlinDenseBackend::load_with_options(
+            let backend = marlin_dense::MarlinDenseBackend::load_with_d8_options(
                 ctx,
                 &stream,
                 &directory,
@@ -5363,6 +5398,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 options.marlin_dense_fast_decode,
                 options.marlin_dense_decode_config.as_deref(),
                 options.marlin_dense_n32_decode,
+                options.marlin_dense_sk4_decode,
+                mtp_fc_overlap,
             )?;
             for &layer in &layers {
                 if is_qsa(layer) {
@@ -6017,6 +6054,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 fast_draft_sampling: options.fast_draft_sampling,
                 topk_cuda,
                 mtp_fc_w8a16,
+                mtp_fc_overlap,
                 mtp_single_graph,
                 tensors,
                 functions,
@@ -9080,6 +9118,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .marlin_dense
                 .as_ref()
                 .is_some_and(|dense| dense.n32_decode_enabled()),
+            marlin_dense_sk4_decode: self
+                .marlin_dense
+                .as_ref()
+                .is_some_and(|dense| dense.sk4_decode_enabled()),
         })
     }
 
@@ -9683,6 +9725,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .marlin_dense
                     .as_ref()
                     .is_some_and(|dense| dense.n32_decode_enabled()),
+                marlin_dense_sk4_decode: self
+                    .marlin_dense
+                    .as_ref()
+                    .is_some_and(|dense| dense.sk4_decode_enabled()),
             };
             self.launch_mtp_chain_graphed(chain_key)?;
 
@@ -10723,22 +10769,67 @@ impl<'ctx> Layer0Executor<'ctx> {
             // block; the normed multi-stream hidden through the shared
             // fc_hidden (streams as rows) becomes the input streams.
             // Inside launch_step, so CUDA graphs capture both GEMMs.
-            self.gemm(
-                &self.scratch.attn_input,
-                "mtp.fc_embedding.weight",
-                &self.scratch.pending_block,
-                tokens,
-                HIDDEN_SIZE as u32,
-                HIDDEN_SIZE as u32,
-            )?;
-            self.gemm(
-                &self.scratch.normed,
-                "mtp.fc_hidden.weight",
-                &self.scratch.inputs,
-                tokens * HC_STREAMS as u32,
-                HIDDEN_SIZE as u32,
-                HIDDEN_SIZE as u32,
-            )?;
+            let fc_hidden_m = tokens * HC_STREAMS as u32;
+            if self.mtp_fc_overlap
+                && fc_hidden_m <= 32
+                && let Some(aux) = self.moe_aux.as_ref()
+            {
+                // Wave D8 (`--mtp-fc-overlap`): `fc_embedding` (`self.stream`, primary
+                // Marlin locks/c_tmp) and `fc_hidden` (`aux.stream`, dedicated secondary
+                // Marlin aux_locks/aux_c_tmp) have 100% disjoint inputs, weights, outputs,
+                // and reduction workspaces.
+                self.stream.record_sync_event(&aux.fork_event)?;
+                aux.stream.wait_sync_event(&aux.fork_event)?;
+                let embed_result = self.gemm_on_workspace(
+                    &self.stream,
+                    self.blas.as_ref().map(|(_, workspace)| workspace),
+                    &self.scratch.attn_input,
+                    "mtp.fc_embedding.weight",
+                    &self.scratch.pending_block,
+                    tokens,
+                    HIDDEN_SIZE as u32,
+                    HIDDEN_SIZE as u32,
+                    false,
+                );
+                let hidden_result = if embed_result.is_ok() {
+                    self.gemm_on_workspace(
+                        &aux.stream,
+                        self.moe_aux_blas_workspace.as_ref(),
+                        &self.scratch.normed,
+                        "mtp.fc_hidden.weight",
+                        &self.scratch.inputs,
+                        fc_hidden_m,
+                        HIDDEN_SIZE as u32,
+                        HIDDEN_SIZE as u32,
+                        true,
+                    )
+                } else {
+                    Ok(())
+                };
+                // Always join `aux.stream` back onto `self.stream` even on error so CUDA
+                // stream capture never leaves a dangling forked stream.
+                let join_result = self.stream.join_stream(&aux.stream, &aux.join_event);
+                embed_result?;
+                hidden_result?;
+                join_result?;
+            } else {
+                self.gemm(
+                    &self.scratch.attn_input,
+                    "mtp.fc_embedding.weight",
+                    &self.scratch.pending_block,
+                    tokens,
+                    HIDDEN_SIZE as u32,
+                    HIDDEN_SIZE as u32,
+                )?;
+                self.gemm(
+                    &self.scratch.normed,
+                    "mtp.fc_hidden.weight",
+                    &self.scratch.inputs,
+                    fc_hidden_m,
+                    HIDDEN_SIZE as u32,
+                    HIDDEN_SIZE as u32,
+                )?;
+            }
         }
         for (position, &layer) in self.layers.iter().enumerate() {
             self.set_timing_layer(
@@ -13779,16 +13870,49 @@ impl<'ctx> Layer0Executor<'ctx> {
         prob_n: u32,
         prob_k: u32,
     ) -> Result<(), ExecutorError> {
+        self.launch_marlin_dense_gemm_on_offset_workspace(
+            stream,
+            dense,
+            input,
+            input_offset,
+            weight,
+            scales,
+            output,
+            prob_m,
+            prob_n,
+            prob_k,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_marlin_dense_gemm_on_offset_workspace(
+        &self,
+        stream: &Stream<'ctx>,
+        dense: &marlin_dense::MarlinDenseBackend<'ctx>,
+        input: &DeviceBuffer<'ctx, u16>,
+        input_offset: usize,
+        weight: &TensorBuffer<'ctx>,
+        scales: &TensorBuffer<'ctx>,
+        output: &DeviceBuffer<'ctx, u16>,
+        prob_m: u32,
+        prob_n: u32,
+        prob_k: u32,
+        use_aux_workspace: bool,
+    ) -> Result<(), ExecutorError> {
         // One call per split block (marlin_dense::split_m: <=16 rows
         // narrow, upstream marlin_mm's 64-row slots wide); at
         // prob_m <= 16 this is exactly the single Unit ZZ launch.
         // Input rows stride by prob_k (the lda argument) and output
         // rows by prob_n, so block b offsets both pointers by its
         // first row. The blocks share c_tmp/locks on one stream, as
-        // consecutive per-layer Marlin launches already do.
+        // consecutive per-layer Marlin launches already do. When
+        // `use_aux_workspace` is true (`--mtp-fc-overlap` on `aux.stream`),
+        // dedicated `aux_c_tmp`/`aux_locks` prevent any race with `self.stream`.
+        let (c_tmp_buf, locks_buf) = dense.workspace_buffers(use_aux_workspace)?;
         for (row_offset, rows) in dense.split(prob_m, prob_n) {
             let row_offset = row_offset as usize;
-            let selected = dense.select(rows, prob_n, prob_k)?;
+            let selected = dense.select_for_workspace(rows, prob_n, prob_k, use_aux_workspace)?;
             // No bias, activation scales, global scale or zero-points: the
             // unused pointers repeat live buffers and are never loaded
             // (has_bias = 0, BF16 activations, uint8b128 weights).
@@ -13796,17 +13920,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                 input.as_arg_at(input_offset + row_offset * prob_k as usize)?,
                 weight.as_arg(),
                 output.as_arg_at(row_offset * prob_n as usize)?,
-                dense.c_tmp_buffer().as_arg(),
+                c_tmp_buf.as_arg(),
                 weight.as_arg(),
-                dense.c_tmp_buffer().as_arg(),
+                c_tmp_buf.as_arg(),
                 scales.as_arg(),
-                dense.c_tmp_buffer().as_arg(),
+                c_tmp_buf.as_arg(),
                 weight.as_arg(),
                 (rows as i32).into(),
                 (prob_n as i32).into(),
                 (prob_k as i32).into(),
                 (prob_k as i32).into(),
-                dense.locks_buffer().as_arg(),
+                locks_buf.as_arg(),
                 0i32.into(),
                 0i32.into(),
                 1i32.into(),
@@ -13839,6 +13963,32 @@ impl<'ctx> Layer0Executor<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<bool, ExecutorError> {
+        self.try_launch_int8_projection_on_workspace(
+            stream,
+            input,
+            input_offset,
+            weight,
+            output,
+            m,
+            n,
+            k,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_launch_int8_projection_on_workspace(
+        &self,
+        stream: &Stream<'ctx>,
+        input: &DeviceBuffer<'ctx, u16>,
+        input_offset: usize,
+        weight: &str,
+        output: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: u32,
+        k: u32,
+        use_aux_workspace: bool,
+    ) -> Result<bool, ExecutorError> {
         // Wave Q24 (`--mtp-fc-w8a16`): route `mtp.fc_embedding.weight` and
         // `mtp.fc_hidden.weight` (both [2560, 2560], exact multiple of 128) through
         // Marlin dense W8A16 across all M (single launch at M <= 16, split_m for prefill).
@@ -13855,7 +14005,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .as_ref()
                     .expect("mtp_fc_w8a16 loads the Marlin dense backend");
                 let repacked_scale = format!("{scale_name}{}", marlin_dense::REPACKED_SUFFIX);
-                self.launch_marlin_dense_gemm_on_offset(
+                self.launch_marlin_dense_gemm_on_offset_workspace(
                     stream,
                     dense,
                     input,
@@ -13866,6 +14016,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     m,
                     n,
                     k,
+                    use_aux_workspace,
                 )?;
                 return Ok(true);
             }
@@ -14050,7 +14201,43 @@ impl<'ctx> Layer0Executor<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<(), ExecutorError> {
-        if self.try_launch_int8_projection_on(stream, input, 0, weight, output, m, n, k)? {
+        self.gemm_on_workspace(
+            stream,
+            blas_workspace,
+            input,
+            weight,
+            output,
+            m,
+            n,
+            k,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_on_workspace(
+        &self,
+        stream: &Stream<'ctx>,
+        blas_workspace: Option<&DeviceBuffer<'ctx, u8>>,
+        input: &DeviceBuffer<'ctx, u16>,
+        weight: &str,
+        output: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: u32,
+        k: u32,
+        use_marlin_aux: bool,
+    ) -> Result<(), ExecutorError> {
+        if self.try_launch_int8_projection_on_workspace(
+            stream,
+            input,
+            0,
+            weight,
+            output,
+            m,
+            n,
+            k,
+            use_marlin_aux,
+        )? {
             return Ok(());
         }
         // Per-family override (`--gemm-triton-ops`, see `gemm_family`).
