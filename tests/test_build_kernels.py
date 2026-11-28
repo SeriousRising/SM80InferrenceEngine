@@ -488,7 +488,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
             compiler.chmod(0o755)
             manifest = build_topk_cuda(root / "out", str(compiler))
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
-            self.assertEqual(len(manifest["kernels"]), 7)
+            self.assertEqual(len(manifest["kernels"]), 10)
             by_name = {kernel["name"]: kernel for kernel in manifest["kernels"]}
             self.assertEqual(
                 set(by_name),
@@ -497,11 +497,31 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     "lm_topk_merge_cuda",
                     "lm_topk20_split_cuda",
                     "lm_topk20_merge_cuda",
+                    "lm_argmax_split_cuda",
+                    "lm_argmax_merge_cuda",
                     "mtp_chain_step_link_cuda",
                     "mtp_chain_step_link_v2_cuda",
                     "mtp_chain_step_link_v3_cuda",
+                    "mtp_chain_step_link_v4_cuda",
                 },
             )
+            self.assertEqual(
+                by_name["lm_argmax_split_cuda"]["constexprs"],
+                {"MAX_SPLITS": 64},
+            )
+            self.assertEqual(
+                by_name["lm_argmax_merge_cuda"]["constexprs"],
+                {"MAX_SPLITS": 64},
+            )
+            self.assertEqual(len(by_name["lm_argmax_split_cuda"]["arguments"]), 4)
+            self.assertEqual(len(by_name["lm_argmax_merge_cuda"]["arguments"]), 7)
+            self.assertEqual(by_name["mtp_chain_step_link_v4_cuda"]["num_warps"], 4)
+            self.assertEqual(by_name["mtp_chain_step_link_v4_cuda"]["shared_memory_bytes"], 0)
+            self.assertEqual(
+                by_name["mtp_chain_step_link_v4_cuda"]["constexprs"],
+                {"TOPK": 64, "HIDDEN_SIZE": 2560, "HC_STREAMS": 4},
+            )
+            self.assertEqual(len(by_name["mtp_chain_step_link_v4_cuda"]["arguments"]), 27)
             self.assertEqual(
                 by_name["lm_topk20_split_cuda"]["constexprs"],
                 {"TOPK": 20, "MAX_SPLITS": 64},
@@ -586,6 +606,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
             GDN_PREFILL_WARPS_PER_BLOCK,
             PREFILL_PREPARE_ARGUMENTS,
             RECURRENT_ARGUMENTS,
+            RECURRENT_FUSED_NORM_ARGUMENTS,
             build_gdn_cuda,
             v_tiles_for,
         )
@@ -617,6 +638,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     "gdn_conv_prepare_ba_k8_cuda",
                     "gdn_gated_rms_norm_cuda",
                     "gdn_batch_commit_restore_cuda",
+                    "gdn_recurrent_warp_k8_fused_norm",
                 },
             )
             for kernel in by_name.values():
@@ -699,6 +721,18 @@ class MarlinKernelBuildTest(unittest.TestCase):
             self.assertEqual(
                 by_name["gdn_batch_commit_restore_cuda"]["constexprs"],
                 {"CONV_DIM": 10240, "STATE_LEN": 7, "INDEX_DIM": 128, "RING": 8},
+            )
+            fused_norm = by_name["gdn_recurrent_warp_k8_fused_norm"]
+            self.assertEqual(len(fused_norm["arguments"]), len(RECURRENT_FUSED_NORM_ARGUMENTS))
+            self.assertEqual(fused_norm["num_warps"], GDN_DECODE_WARPS_PER_BLOCK)
+            self.assertEqual(fused_norm["constexprs"]["VALUE_DIM"], 6144)
+            self.assertEqual(
+                fused_norm["constexprs"]["V_TILES"],
+                v_tiles_for(
+                    GDN_DECODE_LANES_PER_ROW,
+                    GDN_DECODE_R_V,
+                    GDN_DECODE_WARPS_PER_BLOCK,
+                ),
             )
             for name, lanes, r_v, warps, stride_indices in (
                 (

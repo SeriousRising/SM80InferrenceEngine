@@ -72,6 +72,17 @@ RECURRENT_ARGUMENTS = [
     ("T", "i64"),
 ]
 
+RECURRENT_FUSED_NORM_ARGUMENTS = RECURRENT_ARGUMENTS + [
+    ("z_ptr", "*bf16"),
+    ("weight_ptr", "*bf16"),
+    ("gated_out_ptr", "*bf16"),
+    ("cta_sq_ptr", "*fp32"),
+    ("cta_done_ptr", "*u32"),
+    ("eps", "fp32"),
+    ("qkvz_stride", "i32"),
+    ("indices_seq_stride", "i32"),
+]
+
 CONV_PREPARE_BA_ARGUMENTS = [
     ("x_ptr", "*bf16"),
     ("w_ptr", "*bf16"),
@@ -388,6 +399,30 @@ def build_gdn_cuda(
             "num_stages": 1,
             "shared_memory_bytes": 0,
             "grid": "(80, B, 1)",
+            "cubin": "gdn_warp.cubin",
+            "sha256": digest,
+        },
+        {
+            "name": "gdn_recurrent_warp_k8_fused_norm",
+            "entry_symbol": "gdn_recurrent_warp_k8_fused_norm",
+            "arguments": arguments(RECURRENT_FUSED_NORM_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {
+                "H": 16,
+                "HV": 48,
+                "K": 128,
+                "V": GDN_V,
+                "VALUE_DIM": GDN_VALUE_DIM,
+                "LANES_PER_ROW": decode_lanes,
+                "R_V": decode_r_v,
+                "WARPS_PER_BLOCK": decode_warps,
+                "V_TILES": decode_v_tiles,
+                "STREAMING_STORE": streaming_store,
+            },
+            "num_warps": decode_warps,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": f"({decode_v_tiles}, B * 48, 1)",
             "cubin": "gdn_warp.cubin",
             "sha256": digest,
         },

@@ -338,6 +338,160 @@ extern "C" __global__ void __launch_bounds__(THREADS) lm_topk20_merge_cuda(
 
 namespace {
 
+__device__ __forceinline__ void update_argmax_pair(
+    uint32_t word,
+    int32_t base_idx,
+    uint64_t& local_best,
+    int32_t& local_nan) {
+  const uint16_t b0 = static_cast<uint16_t>(word & 0xFFFFu);
+  const uint16_t b1 = static_cast<uint16_t>(word >> 16);
+  bool nan0 = false;
+  const uint16_t k0 = bf16_to_order_key_p1(b0, nan0);
+  if (nan0 && base_idx < local_nan) {
+    local_nan = base_idx;
+  }
+  const uint64_t c0 = pack_candidate(k0, base_idx);
+  if (c0 > local_best) {
+    local_best = c0;
+  }
+  bool nan1 = false;
+  const uint16_t k1 = bf16_to_order_key_p1(b1, nan1);
+  const int32_t idx1 = base_idx + 1;
+  if (nan1 && idx1 < local_nan) {
+    local_nan = idx1;
+  }
+  const uint64_t c1 = pack_candidate(k1, idx1);
+  if (c1 > local_best) {
+    local_best = c1;
+  }
+}
+
+} // namespace
+
+// Stage 1c (Wave D10b / Q50): Multi-CTA Split-V vectorized CUDA argmax.
+// Grid: (splits, M, 1), Block: (256, 1, 1), 0 B dynamic smem, 0 B stack/spills.
+// Reuses existing `part_keys` (1 u64 per split) and `part_nan` (1 i32 per split) -> 0 B VRAM.
+// 100% bit-exact with Triton `lm_argmax` (lowest-ID tie-break, -0.0 == +0.0, first NaN wins).
+extern "C" __global__ void __launch_bounds__(THREADS) lm_argmax_split_cuda(
+    const uint16_t* __restrict__ logits_ptr,
+    uint64_t* __restrict__ part_keys_ptr,
+    int32_t* __restrict__ part_nan_ptr,
+    int32_t V) {
+  const int split = static_cast<int>(blockIdx.x);
+  const int splits = static_cast<int>(gridDim.x);
+  const int row = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);
+
+  const int total_vecs = (V + 7) >> 3;
+  const int vecs_per_split = (total_vecs + splits - 1) / splits;
+  const int chunk_start = split * (vecs_per_split << 3);
+  const int chunk_end =
+      (chunk_start + (vecs_per_split << 3) < V) ? (chunk_start + (vecs_per_split << 3)) : V;
+
+  const uint16_t* row_ptr = logits_ptr + static_cast<size_t>(row) * static_cast<size_t>(V);
+
+  uint64_t local_best = 0ull;
+  int32_t local_nan = V;
+
+  if (chunk_start < chunk_end) {
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(row_ptr + chunk_start) & 15u) == 0u);
+    if (aligned16) {
+      const int full_vecs = (chunk_end - chunk_start) >> 3;
+      const uint4* vec_ptr = reinterpret_cast<const uint4*>(row_ptr + chunk_start);
+      for (int v = tid; v < full_vecs; v += THREADS) {
+        const uint4 raw = vec_ptr[v];
+        const int32_t base_idx = chunk_start + (v << 3);
+        update_argmax_pair(raw.x, base_idx + 0, local_best, local_nan);
+        update_argmax_pair(raw.y, base_idx + 2, local_best, local_nan);
+        update_argmax_pair(raw.z, base_idx + 4, local_best, local_nan);
+        update_argmax_pair(raw.w, base_idx + 6, local_best, local_nan);
+      }
+      const int tail_start = chunk_start + (full_vecs << 3);
+      for (int idx = tail_start + tid; idx < chunk_end; idx += THREADS) {
+        bool is_nan = false;
+        const uint16_t k = bf16_to_order_key_p1(row_ptr[idx], is_nan);
+        if (is_nan && idx < local_nan) {
+          local_nan = idx;
+        }
+        const uint64_t cand = pack_candidate(k, idx);
+        if (cand > local_best) {
+          local_best = cand;
+        }
+      }
+    } else {
+      for (int idx = chunk_start + tid; idx < chunk_end; idx += THREADS) {
+        bool is_nan = false;
+        const uint16_t k = bf16_to_order_key_p1(row_ptr[idx], is_nan);
+        if (is_nan && idx < local_nan) {
+          local_nan = idx;
+        }
+        const uint64_t cand = pack_candidate(k, idx);
+        if (cand > local_best) {
+          local_best = cand;
+        }
+      }
+    }
+  }
+
+  __shared__ uint64_t smem_u64[WARPS + 1];
+  __shared__ int32_t smem_i32[WARPS + 1];
+
+  const uint64_t best = block_max_u64(local_best, smem_u64);
+  const int32_t min_nan = block_min_i32(local_nan, smem_i32);
+  if (tid == 0) {
+    const size_t out_idx =
+        static_cast<size_t>(row) * static_cast<size_t>(splits) + static_cast<size_t>(split);
+    part_keys_ptr[out_idx] = best;
+    part_nan_ptr[out_idx] = min_nan;
+  }
+}
+
+// Stage 2c (Wave D10b / Q50): Merge Split-V argmax partials into final token ID (with optional map).
+// Grid: (M, 1, 1), Block: (256, 1, 1), 0 B dynamic smem, 0 B stack/spills.
+extern "C" __global__ void __launch_bounds__(THREADS) lm_argmax_merge_cuda(
+    const uint64_t* __restrict__ part_keys_ptr,
+    const int32_t* __restrict__ part_nan_ptr,
+    int32_t* __restrict__ out_argmax_ptr,
+    const int32_t* __restrict__ map_ptr,
+    int32_t splits,
+    int32_t V,
+    int32_t mapped) {
+  const int row = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(splits);
+
+  uint64_t local_best = 0ull;
+  int32_t local_nan = V;
+  for (int s = tid; s < splits; s += THREADS) {
+    const uint64_t c = part_keys_ptr[row_off + static_cast<size_t>(s)];
+    if (c > local_best) {
+      local_best = c;
+    }
+    const int32_t n = part_nan_ptr[row_off + static_cast<size_t>(s)];
+    if (n < local_nan) {
+      local_nan = n;
+    }
+  }
+
+  __shared__ uint64_t smem_u64[WARPS + 1];
+  __shared__ int32_t smem_i32[WARPS + 1];
+
+  const uint64_t best = block_max_u64(local_best, smem_u64);
+  const int32_t row_nan = block_min_i32(local_nan, smem_i32);
+  if (tid == 0) {
+    int32_t argmax_id = 0;
+    if (row_nan < V) {
+      argmax_id = row_nan;
+    } else if (best != 0ull) {
+      argmax_id = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(best));
+    }
+    out_argmax_ptr[row] = (mapped != 0) ? map_ptr[argmax_id] : argmax_id;
+  }
+}
+
+namespace {
+
 constexpr int CHAIN_LINK_THREADS = 128;
 constexpr int CHAIN_HIDDEN_SIZE = 2560;
 constexpr int CHAIN_HC_STREAMS = 4;
@@ -795,6 +949,320 @@ extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_st
       const uint4* __restrict__ src_streams = reinterpret_cast<const uint4*>(
           streams_a_ptr + static_cast<size_t>(eff_src_row) * CHAIN_HC_WIDTH);
       uint4* __restrict__ dst_streams = reinterpret_cast<uint4*>(streams_a_ptr);
+      for (int i = tid; i < CHAIN_HC_VEC_COUNT; i += CHAIN_LINK_THREADS) {
+        dst_streams[i] = src_streams[i];
+      }
+    }
+  }
+}
+
+namespace {
+
+__device__ __forceinline__ float bf16_bits_to_f32(uint16_t bits) {
+  return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+}
+
+__device__ __forceinline__ uint16_t mtp_norm_elem_bf16(
+    uint16_t x_bits,
+    uint16_t w_bits,
+    float scale) {
+  const float x = bf16_bits_to_f32(x_bits);
+  const float w = bf16_bits_to_f32(w_bits);
+  const float y = __fmul_rn(__fmul_rn(x, scale), __fadd_rn(1.0f, w));
+  const uint32_t bits = __float_as_uint(y);
+  return static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+}
+
+__device__ __forceinline__ uint32_t mtp_norm_pair_bf16(
+    uint32_t x_pair,
+    uint32_t w_pair,
+    float scale) {
+  const uint16_t y0 =
+      mtp_norm_elem_bf16(static_cast<uint16_t>(x_pair & 0xFFFFu), static_cast<uint16_t>(w_pair & 0xFFFFu), scale);
+  const uint16_t y1 =
+      mtp_norm_elem_bf16(static_cast<uint16_t>(x_pair >> 16), static_cast<uint16_t>(w_pair >> 16), scale);
+  return static_cast<uint32_t>(y0) | (static_cast<uint32_t>(y1) << 16);
+}
+
+} // namespace
+
+// Stage 3d (Wave D10b / Q50): Warp-parallel device-indirected MTP chain step link with
+// optional fused bit-identical `mtp_hidden_norm` (eliminates 1-CTA Triton `mtp_hidden_norm`
+// 5-6x/round inside `--mtp-single-graph`).
+// Grid: (1, 1, 1), Block: (128, 1, 1), 0 B dynamic smem, 0 B local stack/spills.
+//
+// Matches `kernels/layer0/hc.py:mtp_hidden_norm_kernel` and `runtime/src/executor/mtp.rs`
+// bit-for-bit: 1024-lane accumulation over W=10240 (10 chunks of 1024, 8 lanes per thread
+// via coalesced uint4 loads), exact pairwise binary-tree reduction, IEEE non-FMA multiply by
+// 1/10240 + eps, 3 Newton rsqrt steps, x * scale * (1.0 + weight), and round-to-nearest-even BF16.
+extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_step_link_v4_cuda(
+    const float* __restrict__ topk_vals_ptr,
+    const int32_t* __restrict__ topk_ids_ptr,
+    const int32_t* __restrict__ argmax_id_ptr,
+    const int32_t* __restrict__ id_map_ptr,
+    const double* __restrict__ uniform_u_ptr,
+    const float* __restrict__ sampling_params_ptr,
+    const int32_t* __restrict__ vocab_to_local_ptr,
+    const uint16_t* __restrict__ pre_normed_embed_ptr,
+    uint16_t* __restrict__ attn_input_out_ptr,
+    uint16_t* __restrict__ pending_injection_out_ptr,
+    int32_t* __restrict__ qsa_positions_ptr,
+    int32_t* __restrict__ chain_tokens_out_ptr,
+    float* __restrict__ chain_topk_vals_out_ptr,
+    int32_t* __restrict__ chain_topk_ids_out_ptr,
+    int32_t* __restrict__ chain_argmax_out_ptr,
+    int32_t step_idx,
+    int32_t src_row,
+    int32_t is_greedy,
+    int32_t mapped,
+    int32_t vocab_size,
+    int32_t vocab_len,
+    int32_t advance_step,
+    const int32_t* __restrict__ absorb_last_row_ptr,
+    uint16_t* __restrict__ streams_a_ptr,
+    const uint16_t* __restrict__ hidden_norm_weight_ptr,
+    uint16_t* __restrict__ hidden_norm_out_ptr,
+    float eps) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int32_t eff_src_row =
+      (step_idx == 0 && src_row < 0) ? absorb_last_row_ptr[0] : src_row;
+
+  __shared__ float s_vals[TOPK];
+  __shared__ int32_t s_ids[TOPK];
+  __shared__ double s_weights[TOPK];
+  __shared__ int32_t s_picked_id;
+  __shared__ float s_norm_warps[CHAIN_LINK_THREADS / 32];
+
+  if (is_greedy == 0) {
+    if (tid < TOPK) {
+      const float v = topk_vals_ptr[static_cast<size_t>(eff_src_row) * TOPK + tid];
+      int32_t id = topk_ids_ptr[static_cast<size_t>(eff_src_row) * TOPK + tid];
+      if (mapped != 0 && id >= 0 && id < vocab_len) {
+        id = id_map_ptr[id];
+      }
+      s_vals[tid] = v;
+      s_ids[tid] = id;
+    }
+    __syncthreads();
+
+    const float top_f32 = s_vals[0];
+    if (isfinite(top_f32)) {
+      const bool needs_tie_sort =
+          (tid > 0 && tid < TOPK && s_vals[tid - 1] == s_vals[tid] &&
+           s_ids[tid - 1] > s_ids[tid]);
+      if (__syncthreads_or(needs_tie_sort)) {
+        if (tid == 0) {
+          for (int i = 1; i < TOPK; ++i) {
+            const float v = s_vals[i];
+            const int32_t id = s_ids[i];
+            int j = i - 1;
+            while (j >= 0 && s_vals[j] == v && s_ids[j] > id) {
+              s_ids[j + 1] = s_ids[j];
+              --j;
+            }
+            s_ids[j + 1] = id;
+          }
+        }
+        __syncthreads();
+      }
+
+      int32_t kept = static_cast<int32_t>(sampling_params_ptr[2]);
+      if (kept < 1) {
+        kept = 1;
+      } else if (kept > TOPK) {
+        kept = TOPK;
+      }
+      if (tid < kept) {
+        const double temperature = static_cast<double>(sampling_params_ptr[0]);
+        const double top = static_cast<double>(top_f32);
+        s_weights[tid] = exp((static_cast<double>(s_vals[tid]) - top) / temperature);
+      }
+      __syncthreads();
+
+      if (tid == 0) {
+        const int32_t argmax_id = argmax_id_ptr[eff_src_row];
+        const double top_p = static_cast<double>(sampling_params_ptr[1]);
+        double total = 0.0;
+        for (int i = 0; i < kept; ++i) {
+          total += s_weights[i];
+        }
+        const double cutoff = top_p * total;
+        int nucleus_len = 0;
+        double mass = 0.0;
+        for (int i = 0; i < kept; ++i) {
+          mass += s_weights[i];
+          nucleus_len = i + 1;
+          if (mass >= cutoff) {
+            break;
+          }
+        }
+        double draw = uniform_u_ptr[step_idx] * mass;
+        int32_t picked_id = s_ids[nucleus_len - 1];
+        for (int i = 0; i < nucleus_len; ++i) {
+          const double w = s_weights[i];
+          if (draw < w) {
+            picked_id = s_ids[i];
+            break;
+          }
+          draw -= w;
+        }
+        s_picked_id = picked_id;
+        chain_tokens_out_ptr[step_idx] = picked_id;
+        chain_argmax_out_ptr[step_idx] = argmax_id;
+        if (advance_step != 0) {
+          if (step_idx == 0) {
+            qsa_positions_ptr[0] = qsa_positions_ptr[eff_src_row] + 1;
+          } else {
+            qsa_positions_ptr[0] = qsa_positions_ptr[0] + 1;
+          }
+        }
+      }
+    } else {
+      if (tid == 0) {
+        const int32_t argmax_id = argmax_id_ptr[eff_src_row];
+        s_picked_id = argmax_id;
+        chain_tokens_out_ptr[step_idx] = argmax_id;
+        chain_argmax_out_ptr[step_idx] = argmax_id;
+        if (advance_step != 0) {
+          if (step_idx == 0) {
+            qsa_positions_ptr[0] = qsa_positions_ptr[eff_src_row] + 1;
+          } else {
+            qsa_positions_ptr[0] = qsa_positions_ptr[0] + 1;
+          }
+        }
+      }
+    }
+    __syncthreads();
+
+    if (tid < TOPK) {
+      chain_topk_vals_out_ptr[static_cast<size_t>(step_idx) * TOPK + tid] = s_vals[tid];
+      chain_topk_ids_out_ptr[static_cast<size_t>(step_idx) * TOPK + tid] = s_ids[tid];
+    }
+  } else {
+    if (tid == 0) {
+      const int32_t argmax_id = argmax_id_ptr[eff_src_row];
+      s_picked_id = argmax_id;
+      chain_tokens_out_ptr[step_idx] = argmax_id;
+      chain_argmax_out_ptr[step_idx] = argmax_id;
+      if (advance_step != 0) {
+        if (step_idx == 0) {
+          qsa_positions_ptr[0] = qsa_positions_ptr[eff_src_row] + 1;
+        } else {
+          qsa_positions_ptr[0] = qsa_positions_ptr[0] + 1;
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (advance_step != 0) {
+    const int32_t picked_id = s_picked_id;
+    int32_t local_idx = 0;
+    if (picked_id >= 0 && picked_id < vocab_size) {
+      const int32_t mapped_local = vocab_to_local_ptr[picked_id];
+      if (mapped_local >= 0 && mapped_local < vocab_len) {
+        local_idx = mapped_local;
+      }
+    }
+    const uint4* __restrict__ src = reinterpret_cast<const uint4*>(
+        pre_normed_embed_ptr + static_cast<size_t>(local_idx) * CHAIN_HIDDEN_SIZE);
+    uint4* __restrict__ dst = reinterpret_cast<uint4*>(attn_input_out_ptr);
+    for (int i = tid; i < CHAIN_VEC_COUNT; i += CHAIN_LINK_THREADS) {
+      dst[i] = src[i];
+    }
+    if (tid < CHAIN_HC_STREAMS) {
+      pending_injection_out_ptr[tid] = 0;
+    }
+
+    const bool copy_streams = (step_idx == 0 && eff_src_row > 0);
+    const int32_t norm_row = copy_streams ? eff_src_row : 0;
+    const uint4* src_streams = reinterpret_cast<const uint4*>(
+        streams_a_ptr + static_cast<size_t>(norm_row) * CHAIN_HC_WIDTH);
+    uint4* dst_streams = reinterpret_cast<uint4*>(streams_a_ptr);
+
+    if (hidden_norm_weight_ptr != nullptr && hidden_norm_out_ptr != nullptr) {
+      // Exact 1024-lane accumulation: 10 chunks of 1024 BF16s (128 uint4s/chunk),
+      // thread tid owns 8 consecutive lanes [tid*8 .. tid*8+7].
+      constexpr int NORM_CHUNKS = CHAIN_HC_WIDTH / (CHAIN_LINK_THREADS * 8);
+      static_assert(NORM_CHUNKS == 10, "W=10240 with 128 threads x 8 lanes");
+      float sq0 = 0.0f;
+      float sq1 = 0.0f;
+      float sq2 = 0.0f;
+      float sq3 = 0.0f;
+      float sq4 = 0.0f;
+      float sq5 = 0.0f;
+      float sq6 = 0.0f;
+      float sq7 = 0.0f;
+      for (int c = 0; c < NORM_CHUNKS; ++c) {
+        const int vec_idx = c * CHAIN_LINK_THREADS + tid;
+        const uint4 v = src_streams[vec_idx];
+        if (copy_streams) {
+          dst_streams[vec_idx] = v;
+        }
+        const float x0 = bf16_bits_to_f32(static_cast<uint16_t>(v.x & 0xFFFFu));
+        const float x1 = bf16_bits_to_f32(static_cast<uint16_t>(v.x >> 16));
+        const float x2 = bf16_bits_to_f32(static_cast<uint16_t>(v.y & 0xFFFFu));
+        const float x3 = bf16_bits_to_f32(static_cast<uint16_t>(v.y >> 16));
+        const float x4 = bf16_bits_to_f32(static_cast<uint16_t>(v.z & 0xFFFFu));
+        const float x5 = bf16_bits_to_f32(static_cast<uint16_t>(v.z >> 16));
+        const float x6 = bf16_bits_to_f32(static_cast<uint16_t>(v.w & 0xFFFFu));
+        const float x7 = bf16_bits_to_f32(static_cast<uint16_t>(v.w >> 16));
+        sq0 = __fadd_rn(sq0, __fmul_rn(x0, x0));
+        sq1 = __fadd_rn(sq1, __fmul_rn(x1, x1));
+        sq2 = __fadd_rn(sq2, __fmul_rn(x2, x2));
+        sq3 = __fadd_rn(sq3, __fmul_rn(x3, x3));
+        sq4 = __fadd_rn(sq4, __fmul_rn(x4, x4));
+        sq5 = __fadd_rn(sq5, __fmul_rn(x5, x5));
+        sq6 = __fadd_rn(sq6, __fmul_rn(x6, x6));
+        sq7 = __fadd_rn(sq7, __fmul_rn(x7, x7));
+      }
+
+      // Exact pairwise binary-tree reduction across the 1024 lanes:
+      // levels 1..3 inside thread (8 -> 4 -> 2 -> 1).
+      float acc = __fadd_rn(
+          __fadd_rn(__fadd_rn(sq0, sq1), __fadd_rn(sq2, sq3)),
+          __fadd_rn(__fadd_rn(sq4, sq5), __fadd_rn(sq6, sq7)));
+      // levels 4..8 across each 32-lane warp.
+#pragma unroll
+      for (int offset = 1; offset <= 16; offset <<= 1) {
+        acc = __fadd_rn(acc, __shfl_xor_sync(0xFFFFFFFFu, acc, offset));
+      }
+      const int warp_id = tid >> 5;
+      const int lane_id = tid & 31;
+      if (lane_id == 0) {
+        s_norm_warps[warp_id] = acc;
+      }
+      __syncthreads();
+
+      // levels 9..10 across the 4 warps.
+      const float sum_all = __fadd_rn(
+          __fadd_rn(s_norm_warps[0], s_norm_warps[1]),
+          __fadd_rn(s_norm_warps[2], s_norm_warps[3]));
+      const float mean =
+          __fadd_rn(__fmul_rn(sum_all, 1.0f / static_cast<float>(CHAIN_HC_WIDTH)), eps);
+      float scale = __int_as_float(0x5F3759DF - (__float_as_int(mean) >> 1));
+#pragma unroll
+      for (int it = 0; it < 3; ++it) {
+        const float hm = __fmul_rn(0.5f, mean);
+        const float hms = __fmul_rn(hm, scale);
+        const float hmss = __fmul_rn(hms, scale);
+        scale = __fmul_rn(scale, __fsub_rn(1.5f, hmss));
+      }
+
+      const uint4* __restrict__ w_vecs = reinterpret_cast<const uint4*>(hidden_norm_weight_ptr);
+      uint4* __restrict__ out_vecs = reinterpret_cast<uint4*>(hidden_norm_out_ptr);
+      for (int c = 0; c < NORM_CHUNKS; ++c) {
+        const int vec_idx = c * CHAIN_LINK_THREADS + tid;
+        const uint4 x_vec = copy_streams ? dst_streams[vec_idx] : src_streams[vec_idx];
+        const uint4 w_vec = w_vecs[vec_idx];
+        uint4 out_vec;
+        out_vec.x = mtp_norm_pair_bf16(x_vec.x, w_vec.x, scale);
+        out_vec.y = mtp_norm_pair_bf16(x_vec.y, w_vec.y, scale);
+        out_vec.z = mtp_norm_pair_bf16(x_vec.z, w_vec.z, scale);
+        out_vec.w = mtp_norm_pair_bf16(x_vec.w, w_vec.w, scale);
+        out_vecs[vec_idx] = out_vec;
+      }
+    } else if (copy_streams) {
       for (int i = tid; i < CHAIN_HC_VEC_COUNT; i += CHAIN_LINK_THREADS) {
         dst_streams[i] = src_streams[i];
       }

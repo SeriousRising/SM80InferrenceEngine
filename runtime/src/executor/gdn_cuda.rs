@@ -31,6 +31,7 @@ pub(crate) const PREFILL_PREPARE_KERNEL: &str = "gdn_prefill_prepare";
 pub(crate) const PREFILL_KERNEL: &str = "gdn_prefill_warp";
 pub(crate) const RECURRENT_KERNEL: &str = "gdn_recurrent_warp";
 pub(crate) const RECURRENT_K8_KERNEL: &str = "gdn_recurrent_warp_k8";
+pub(crate) const RECURRENT_K8_FUSED_NORM_KERNEL: &str = "gdn_recurrent_warp_k8_fused_norm";
 pub(crate) const CONV_PREPARE_BA_KERNEL: &str = "gdn_conv_prepare_ba_cuda";
 pub(crate) const CONV_PREPARE_BA_K8_KERNEL: &str = "gdn_conv_prepare_ba_k8_cuda";
 pub(crate) const GATED_RMS_NORM_KERNEL: &str = "gdn_gated_rms_norm_cuda";
@@ -108,6 +109,30 @@ const BATCH_COMMIT_RESTORE_ARGS: &[(&str, &str)] = &[
     ("num_qsa_layers", "i32"),
     ("qsa_restores", "i32"),
     ("snapshot_tokens", "i32"),
+];
+
+const RECURRENT_FUSED_NORM_ARGS: &[(&str, &str)] = &[
+    ("decay", "*fp32"),
+    ("beta", "*fp32"),
+    ("q", "*fp32"),
+    ("k", "*fp32"),
+    ("v", "*bf16"),
+    ("o", "*bf16"),
+    ("h0", "*fp32"),
+    ("ht", "*fp32"),
+    ("cu_seqlens", "*i32"),
+    ("ssm_state_indices", "*i32"),
+    ("num_accepted_tokens", "*i32"),
+    ("N", "i64"),
+    ("T", "i64"),
+    ("z_ptr", "*bf16"),
+    ("weight_ptr", "*bf16"),
+    ("gated_out_ptr", "*bf16"),
+    ("cta_sq_ptr", "*fp32"),
+    ("cta_done_ptr", "*u32"),
+    ("eps", "fp32"),
+    ("qkvz_stride", "i32"),
+    ("indices_seq_stride", "i32"),
 ];
 
 pub(crate) struct GdnCudaBackend<'ctx> {
@@ -295,6 +320,32 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         Ok(stream.launch(function, config, args)?)
     }
 
+    pub fn has_recurrent_k8_fused_norm(&self) -> bool {
+        self.functions.contains_key(RECURRENT_K8_FUSED_NORM_KERNEL)
+    }
+
+    pub fn recurrent_k8_fused_norm_v_tiles(&self) -> Option<usize> {
+        self.specs
+            .get(RECURRENT_K8_FUSED_NORM_KERNEL)
+            .map(|spec| spec.constexprs["V_TILES"] as usize)
+    }
+
+    pub fn recurrent_k8_fused_norm_config(&self, batch: u32) -> LaunchConfig {
+        recurrent_config(&self.specs[RECURRENT_K8_FUSED_NORM_KERNEL], batch)
+    }
+
+    pub fn launch_recurrent_k8_fused_norm(
+        &self,
+        stream: &Stream<'ctx>,
+        batch: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(args.len(), RECURRENT_FUSED_NORM_ARGS.len());
+        let function = &self.functions[RECURRENT_K8_FUSED_NORM_KERNEL];
+        let config = self.recurrent_k8_fused_norm_config(batch);
+        Ok(stream.launch(function, config, args)?)
+    }
+
     pub fn has_batch_commit_restore(&self) -> bool {
         self.functions.contains_key(BATCH_COMMIT_RESTORE_KERNEL)
     }
@@ -354,6 +405,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         PREFILL_KERNEL | RECURRENT_KERNEL | RECURRENT_K8_KERNEL => {
             abi::expected_arguments("gdn_recurrent_prepared").expect("gdn_recurrent_prepared ABI")
         }
+        RECURRENT_K8_FUSED_NORM_KERNEL => RECURRENT_FUSED_NORM_ARGS,
         CONV_PREPARE_BA_KERNEL | CONV_PREPARE_BA_K8_KERNEL => CONV_PREPARE_BA_ARGS,
         GATED_RMS_NORM_KERNEL => GATED_RMS_NORM_ARGS,
         BATCH_COMMIT_RESTORE_KERNEL => BATCH_COMMIT_RESTORE_ARGS,
@@ -508,6 +560,15 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             )));
         }
     }
+    if spec.name == RECURRENT_K8_FUSED_NORM_KERNEL {
+        let value_dim = get("VALUE_DIM")?;
+        if value_dim != 6144 {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: expected VALUE_DIM=6144, found {value_dim}",
+                spec.name
+            )));
+        }
+    }
     let lanes = get("LANES_PER_ROW")?;
     let r_v = get("R_V")?;
     let warps = get("WARPS_PER_BLOCK")?;
@@ -535,4 +596,237 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn write_mock_pack_with_fused_norm(directory: &Path, include_fused_norm: bool) {
+    let cubin = b"fake-gdn-cuda-cubin";
+    let hash: String = sha256(cubin)
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    std::fs::write(directory.join("gdn_warp.cubin"), cubin).unwrap();
+    let args_json = |items: &[(&str, &str)]| -> Vec<serde_json::Value> {
+        items
+            .iter()
+            .map(|(name, kind)| serde_json::json!({ "name": name, "type": kind }))
+            .collect()
+    };
+    let rec_args = abi::expected_arguments("gdn_recurrent_prepared").unwrap();
+    let mut kernels = vec![
+        serde_json::json!({
+            "name": PREFILL_PREPARE_KERNEL,
+            "entry_symbol": PREFILL_PREPARE_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 1,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(M, 80, 1)",
+            "constexprs": { "H": 16, "HV": 48, "K": 128, "V": 128, "CONV_DIM": 10240 },
+            "arguments": args_json(PREFILL_PREPARE_ARGS),
+        }),
+        serde_json::json!({
+            "name": PREFILL_KERNEL,
+            "entry_symbol": PREFILL_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 2,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(16, B * 48, 1)",
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128,
+                "LANES_PER_ROW": 8, "R_V": 1, "WARPS_PER_BLOCK": 2, "V_TILES": 16,
+            },
+            "arguments": args_json(rec_args),
+        }),
+        serde_json::json!({
+            "name": RECURRENT_KERNEL,
+            "entry_symbol": RECURRENT_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 2,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(16, B * 48, 1)",
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128,
+                "LANES_PER_ROW": 16, "R_V": 2, "WARPS_PER_BLOCK": 2, "V_TILES": 16,
+                "STREAMING_STORE": 0,
+            },
+            "arguments": args_json(rec_args),
+        }),
+        serde_json::json!({
+            "name": RECURRENT_K8_KERNEL,
+            "entry_symbol": RECURRENT_K8_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 2,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(16, B * 48, 1)",
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128,
+                "LANES_PER_ROW": 16, "R_V": 2, "WARPS_PER_BLOCK": 2, "V_TILES": 16,
+                "STREAMING_STORE": 0, "SEQLEN": 8, "SNAPSHOT_TOKENS": 8, "STRIDE_STATE_INDICES": 8,
+            },
+            "arguments": args_json(rec_args),
+        }),
+        serde_json::json!({
+            "name": CONV_PREPARE_BA_KERNEL,
+            "entry_symbol": CONV_PREPARE_BA_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 4,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(B, 80, 1)",
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128, "CONV_DIM": 10240,
+                "SEQLEN": 5, "STATE_LEN": 7, "SNAPSHOT_TOKENS": 5,
+                "STRIDE_CONV_STATE_SEQ": 71680, "STRIDE_STATE_INDICES": 5, "BA_STRIDE": 96,
+            },
+            "arguments": args_json(CONV_PREPARE_BA_ARGS),
+        }),
+        serde_json::json!({
+            "name": CONV_PREPARE_BA_K8_KERNEL,
+            "entry_symbol": CONV_PREPARE_BA_K8_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 4,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(B, 80, 1)",
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128, "CONV_DIM": 10240,
+                "SEQLEN": 8, "STATE_LEN": 7, "SNAPSHOT_TOKENS": 8,
+                "STRIDE_CONV_STATE_SEQ": 71680, "STRIDE_STATE_INDICES": 8, "BA_STRIDE": 96,
+            },
+            "arguments": args_json(CONV_PREPARE_BA_ARGS),
+        }),
+        serde_json::json!({
+            "name": GATED_RMS_NORM_KERNEL,
+            "entry_symbol": GATED_RMS_NORM_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 1,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(M, 48, 1)",
+            "constexprs": { "HV": 48, "V": 128, "VALUE_DIM": 6144 },
+            "arguments": args_json(GATED_RMS_NORM_ARGS),
+        }),
+        serde_json::json!({
+            "name": BATCH_COMMIT_RESTORE_KERNEL,
+            "entry_symbol": BATCH_COMMIT_RESTORE_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 4,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(80, B, 1)",
+            "constexprs": { "CONV_DIM": 10240, "STATE_LEN": 7, "INDEX_DIM": 128, "RING": 8 },
+            "arguments": args_json(BATCH_COMMIT_RESTORE_ARGS),
+        }),
+    ];
+    if include_fused_norm {
+        kernels.push(serde_json::json!({
+            "name": RECURRENT_K8_FUSED_NORM_KERNEL,
+            "entry_symbol": RECURRENT_K8_FUSED_NORM_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 2,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(16, B * 48, 1)",
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128, "VALUE_DIM": 6144,
+                "LANES_PER_ROW": 16, "R_V": 2, "WARPS_PER_BLOCK": 2, "V_TILES": 16,
+                "STREAMING_STORE": 0,
+            },
+            "arguments": args_json(RECURRENT_FUSED_NORM_ARGS),
+        }));
+    }
+    let manifest = serde_json::json!({
+        "format": "sm80-cuda-kernels/v1",
+        "target": { "backend": "cuda", "architecture": 80, "warp_size": 32 },
+        "kernels": kernels,
+    });
+    std::fs::write(
+        directory.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cuda::ffi::mock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("sm80-gdn-cuda-test-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn wave_d10c_loads_fused_norm_entry_keeps_v8_compat_and_validates_abi() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+        let v9 = TempDir::new();
+        write_mock_pack_with_fused_norm(&v9.0, true);
+        let backend = GdnCudaBackend::load(&ctx, &v9.0, true, true).unwrap();
+        assert!(backend.has_recurrent_k8_fused_norm());
+        assert_eq!(backend.recurrent_k8_fused_norm_v_tiles(), Some(16));
+        let cfg = backend.recurrent_k8_fused_norm_config(1);
+        assert_eq!(cfg.grid, [16, 48, 1]);
+        assert_eq!(cfg.block, [64, 1, 1]);
+        assert_eq!(cfg.shared_memory_bytes, 0);
+
+        // Legacy 8-entry pack without fused_norm remains 100% compatible.
+        let v8 = TempDir::new();
+        write_mock_pack_with_fused_norm(&v8.0, false);
+        let legacy = GdnCudaBackend::load(&ctx, &v8.0, true, true).unwrap();
+        assert!(!legacy.has_recurrent_k8_fused_norm());
+        assert_eq!(legacy.recurrent_k8_fused_norm_v_tiles(), None);
+
+        // Bad argument name on fused_norm is rejected cleanly.
+        let bad = TempDir::new();
+        write_mock_pack_with_fused_norm(&bad.0, true);
+        let path = bad.0.join("manifest.json");
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("cta_done_ptr", "wrong_done_ptr");
+        std::fs::write(&path, text).unwrap();
+        assert!(matches!(
+            GdnCudaBackend::load(&ctx, &bad.0, true, true),
+            Err(ExecutorError::Manifest(msg)) if msg.contains(RECURRENT_K8_FUSED_NORM_KERNEL)
+        ));
+    }
 }

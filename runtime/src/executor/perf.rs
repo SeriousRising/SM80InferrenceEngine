@@ -101,6 +101,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "gdn_prefill_warp"
         | "gdn_recurrent_warp"
         | super::gdn_cuda::RECURRENT_K8_KERNEL
+        | super::gdn_cuda::RECURRENT_K8_FUSED_NORM_KERNEL
         | super::gdn_cuda::CONV_PREPARE_BA_KERNEL
         | super::gdn_cuda::CONV_PREPARE_BA_K8_KERNEL
         | super::gdn_cuda::GATED_RMS_NORM_KERNEL
@@ -164,8 +165,14 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "lm_topk"
         | "lm_topk_split_cuda"
         | "lm_topk_merge_cuda"
+        | "lm_topk20_split_cuda"
+        | "lm_topk20_merge_cuda"
+        | "lm_argmax_split_cuda"
+        | "lm_argmax_merge_cuda"
         | "mtp_chain_step_link_cuda"
-        | "mtp_chain_step_link_v2_cuda" => "final_head",
+        | "mtp_chain_step_link_v2_cuda"
+        | "mtp_chain_step_link_v3_cuda"
+        | "mtp_chain_step_link_v4_cuda" => "final_head",
         _ => "other",
     }
 }
@@ -749,6 +756,10 @@ mod tests {
             classify_kernel("gdn_gated_rms_norm_cuda"),
             "gdn_conv_recurrent"
         );
+        assert_eq!(
+            classify_kernel("gdn_recurrent_warp_k8_fused_norm"),
+            "gdn_conv_recurrent"
+        );
         assert_eq!(classify_kernel("w8a16_gemm/n32_k512_w4"), "gdn_projection");
         assert_eq!(classify_kernel("qsa_attention_split"), "qsa_attention");
         assert_eq!(classify_kernel("qsa_index_scores_m1_cuda"), "qsa_attention");
@@ -803,10 +814,16 @@ mod tests {
         }
         assert_eq!(classify_kernel("ple_short_conv"), "ple");
         assert_eq!(classify_kernel("lm_argmax"), "final_head");
+        assert_eq!(classify_kernel("lm_argmax_split_cuda"), "final_head");
+        assert_eq!(classify_kernel("lm_argmax_merge_cuda"), "final_head");
+        assert_eq!(classify_kernel("lm_topk20_split_cuda"), "final_head");
+        assert_eq!(classify_kernel("lm_topk20_merge_cuda"), "final_head");
         assert_eq!(classify_kernel("mtp_chain_step_link_cuda"), "final_head");
         assert_eq!(classify_kernel("mtp_chain_step_link_v2_cuda"), "final_head");
         assert_eq!(classify_kernel("bf16_gemm_tc_m8_n8_cuda"), "router");
         assert_eq!(classify_kernel("bf16_gemm_tc_m8_n16_cuda"), "router");
+        assert_eq!(classify_kernel("mtp_chain_step_link_v3_cuda"), "final_head");
+        assert_eq!(classify_kernel("mtp_chain_step_link_v4_cuda"), "final_head");
         assert_eq!(classify_kernel("bf16_gemm"), "other");
         assert_eq!(classify_kernel("something_new"), "other");
     }

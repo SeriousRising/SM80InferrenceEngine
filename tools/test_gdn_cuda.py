@@ -465,13 +465,14 @@ def time_fn(fn, warmup: int, reps: int) -> float:
 
 
 def check_manifest_abi(manifest: dict[str, Any]) -> None:
-    """CPU-side manifest/ABI validation for all 8 gdn_cuda kernels (legacy + Wave Q27 k8 + Wave D4 batch commit)."""
+    """CPU-side manifest/ABI validation for all 9 gdn_cuda kernels (legacy + k8 + batch commit + D10c fused norm)."""
     from tools.gdn_cuda import (
         BATCH_COMMIT_RESTORE_ARGUMENTS,
         CONV_PREPARE_BA_ARGUMENTS,
         GATED_RMS_NORM_ARGUMENTS,
         PREFILL_PREPARE_ARGUMENTS,
         RECURRENT_ARGUMENTS,
+        RECURRENT_FUSED_NORM_ARGUMENTS,
         arguments,
     )
 
@@ -486,6 +487,7 @@ def check_manifest_abi(manifest: dict[str, Any]) -> None:
         "gdn_recurrent_warp_k8": arguments(RECURRENT_ARGUMENTS),
         "gdn_conv_prepare_ba_k8_cuda": arguments(CONV_PREPARE_BA_ARGUMENTS),
         "gdn_batch_commit_restore_cuda": arguments(BATCH_COMMIT_RESTORE_ARGUMENTS),
+        "gdn_recurrent_warp_k8_fused_norm": arguments(RECURRENT_FUSED_NORM_ARGUMENTS),
     }
     by_name = {spec["name"]: spec for spec in manifest.get("kernels", [])}
     if set(by_name) != set(expected_args):
@@ -528,6 +530,9 @@ def check_manifest_abi(manifest: dict[str, Any]) -> None:
     k8_rec_c = by_name["gdn_recurrent_warp_k8"]["constexprs"]
     if int(k8_rec_c.get("STRIDE_STATE_INDICES", -1)) != 8:
         raise AssertionError(f"gdn_recurrent_warp_k8: unexpected k8 constexprs {k8_rec_c}")
+    fn_c = by_name["gdn_recurrent_warp_k8_fused_norm"]["constexprs"]
+    if int(fn_c.get("VALUE_DIM", -1)) != VALUE_DIM or int(fn_c.get("V_TILES", -1)) <= 0:
+        raise AssertionError(f"gdn_recurrent_warp_k8_fused_norm: unexpected constexprs {fn_c}")
 
 
 def assert_bf16_ulp(actual, expected_f32, label: str, max_ulps: int = 1, near_zero_abs: float = 1e-5) -> None:
@@ -1400,6 +1405,102 @@ def run_benchmark(
     return results
 
 
+def check_fused_norm_parity(
+    driver: Driver,
+    functions: dict[str, tuple[dict[str, Any], ctypes.c_void_p]],
+    device: str,
+) -> None:
+    import torch
+
+    stream_ptr = torch.cuda.current_stream(device).cuda_stream
+    entry_fused = functions["gdn_recurrent_warp_k8_fused_norm"]
+    entry_rec = functions["gdn_recurrent_warp_k8"]
+    entry_norm = functions["gdn_gated_rms_norm_cuda"]
+    v_tiles = int(entry_fused[0]["constexprs"]["V_TILES"])
+    local_bytes = driver.local_size_bytes(entry_fused[1])
+    if local_bytes != 0:
+        raise AssertionError(
+            f"gdn_recurrent_warp_k8_fused_norm has {local_bytes} B local memory (expected 0)"
+        )
+    for label, seq_lens in DECODE_K8_CASES:
+        include_null = "null" in label
+        data = make_decode_inputs(
+            seq_lens,
+            device,
+            seed=7777 + len(seq_lens),
+            include_null=include_null,
+            indices_seq_stride=INDICES_SEQ_STRIDE_K8,
+        )
+        rows = max(data["T"], 1)
+        gen = torch.Generator(device=device).manual_seed(9100 + rows)
+        qkvz = torch.randn((rows, QKVZ_STRIDE), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+        z_ptr = qkvz[:, CONV_DIM:].contiguous() if False else qkvz.data_ptr() + CONV_DIM * 2
+        weight = torch.randn((V,), dtype=torch.bfloat16, device=device, generator=gen) * 0.5 + 1.0
+
+        # Reference: gdn_recurrent_warp_k8 + gdn_gated_rms_norm_cuda
+        h_ref = data["h"].clone()
+        o_ref = data["o"].clone()
+        gated_ref = torch.full((rows, VALUE_DIM), -5.0, dtype=torch.bfloat16, device=device)
+        grid = (v_tiles, data["N"] * HV, 1)
+        driver.launch(
+            entry_rec,
+            grid,
+            [
+                data["decay"], data["beta"], data["q"], data["k"], data["v"], o_ref, h_ref, h_ref,
+                data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
+                data["N"], data["T"],
+            ],
+            stream_ptr,
+        )
+        driver.launch(
+            entry_norm,
+            (data["T"], HV, 1),
+            [o_ref, z_ptr, weight, gated_ref, RMS_EPS, data["T"], QKVZ_STRIDE],
+            stream_ptr,
+        )
+
+        # Fused: gdn_recurrent_warp_k8_fused_norm (run twice to verify cta_done self-cleaning!)
+        cta_sq = torch.empty((rows, HV, v_tiles), dtype=torch.float32, device=device)
+        cta_done = torch.zeros((rows, HV), dtype=torch.int32, device=device)
+        for rep in range(2):
+            h_fused = data["h"].clone()
+            o_fused = data["o"].clone()
+            gated_fused = torch.full((rows, VALUE_DIM), -5.0, dtype=torch.bfloat16, device=device)
+            driver.launch(
+                entry_fused,
+                grid,
+                [
+                    data["decay"], data["beta"], data["q"], data["k"], data["v"], o_fused,
+                    h_fused, h_fused,
+                    data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
+                    data["N"], data["T"],
+                    z_ptr, weight, gated_fused, cta_sq, cta_done,
+                    RMS_EPS, QKVZ_STRIDE, INDICES_SEQ_STRIDE_K8,
+                ],
+                stream_ptr,
+            )
+            torch.cuda.synchronize(device)
+            assert int(cta_done.abs().sum().item()) == 0, f"{label} rep={rep}: cta_done not self-cleaned"
+            assert torch.equal(h_fused, h_ref), f"{label} rep={rep}: h mismatch"
+            assert torch.equal(o_fused, o_ref), f"{label} rep={rep}: core mismatch"
+            # Compare valid (non-null) token rows within <= 1 BF16 ULP.
+            valid_tokens = []
+            offset = 0
+            for idx_n, sl in enumerate(seq_lens):
+                if not (include_null and idx_n == len(seq_lens) - 1):
+                    valid_tokens.extend(range(offset, offset + sl))
+                offset += sl
+            if valid_tokens:
+                idx_t = torch.tensor(valid_tokens, dtype=torch.long, device=device)
+                assert_bf16_ulp(
+                    gated_fused[idx_t],
+                    gated_ref[idx_t].float(),
+                    f"fused_norm/{label}/rep{rep}",
+                    max_ulps=1,
+                )
+    print(f"PASS gdn_recurrent_warp_k8_fused_norm parity ({len(DECODE_K8_CASES)} cases, 0 B local, self-clean)")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernels", type=Path, default=ROOT / "build/kernels/gdn_cuda")
@@ -1422,6 +1523,7 @@ def main() -> None:
         print(f"  conv_ba k8 cases:     {[label for label, _, _ in CONV_PREPARE_BA_K8_CASES]}")
         print(f"  gated_rms_norm M:     {GATED_RMS_NORM_TOKENS}")
         print("  batch_commit_restore: 20L GDN + 6L QSA, M=1..8, accepted=0..7, b=1/4/16, k5/k8")
+        print(f"  fused_norm k8 cases:  {[label for label, _ in DECODE_K8_CASES]}")
         print(f"  benchmark shapes:     {[label for _, label, _ in BENCH_SHAPES]}")
         if args.sweep:
             print(f"  sweep geometries:     {SWEEP_GEOMETRIES}")
@@ -1447,6 +1549,8 @@ def main() -> None:
             check_gated_rms_norm_parity(driver, functions, device)
         if "gdn_batch_commit_restore_cuda" in functions:
             check_batch_commit_restore_parity(driver, functions, device)
+        if "gdn_recurrent_warp_k8_fused_norm" in functions:
+            check_fused_norm_parity(driver, functions, device)
         print("=== Isolated kernel timings (median of reps) ===")
         base = run_benchmark(driver, functions, device, args.warmup, args.reps)
         if "gdn_conv_prepare_ba_cuda" in functions and "gdn_gated_rms_norm_cuda" in functions:

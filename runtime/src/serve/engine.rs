@@ -63,6 +63,10 @@ pub struct EngineConfig {
     /// Wave Q27). When set, solo requests draft `N` tokens while batched (`c2+`) requests draft
     /// `--mtp` tokens. Default `None` keeps fixed `--mtp` at all concurrencies.
     pub mtp_c1_drafts: Option<usize>,
+    /// Wave D10d (Q50, `--mtp-c1-adaptive-ema`): pure-host per-request rolling EMA of accepted
+    /// drafts (`alpha = 0.25`, initial `4.0`) mapping solo `c1` requests to 3 discrete buckets
+    /// (`4`, `6`, `c1_drafts`). Requires `--mtp-c1-drafts >= 6`; default off.
+    pub mtp_c1_adaptive_ema: bool,
     /// Single-GPU Inkling-2 target package (`--package PATH`, shape `inkling2_loop`).
     pub package: Option<PathBuf>,
     /// Optional Inkling-2 DSpark drafter package (`--dspark-package PATH`, shape `inkling2_dspark`).
@@ -206,6 +210,7 @@ impl Default for EngineConfig {
             mtp_package: None,
             mtp: 0,
             mtp_c1_drafts: None,
+            mtp_c1_adaptive_ema: false,
             package: None,
             dspark_package: None,
             dspark_drafts: None,
@@ -373,6 +378,7 @@ pub const ENGINE_USAGE: &str = "\
  --marlin-moe-fast-config NAME  optional variant override for --marlin-moe-fast (auto or fast kernel symbol name)\n\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
  --fast-draft-sampling [--topk-cuda-kernels DIR]      coalesced single-sync D2H, graphed uneven batched drafter absorb, Split-V CUDA lm_topk+argmax (opt-in; bit-exact)\n\
+ --fast-argmax-cuda           Wave D10b (Q50) opt-in multi-CTA Split-V CUDA argmax (lm_argmax_{split,merge}_cuda) and fused mtp_chain_step_link_v4_cuda hidden norm (requires --fast-draft-sampling; 0 B extra VRAM; default off)\n\
  --mtp-fc-w8a16               quantize MTP input fusion weights (fc_embedding/fc_hidden) to Marlin dense W8A16 and drop BF16 copies (-13 MiB VRAM; requires --mtp and --w8a16-backend marlin; default off)\n\
  --mtp-fc-overlap             Wave D8 opt-in concurrent Layer 48 mtp.fc_embedding/fc_hidden overlap on moe_aux stream with dedicated secondary Marlin locks/c_tmp (~385 KiB on drafter; requires --mtp, --mtp-fc-w8a16, --moe-zero-copy-overlap; default off)\n\
  --mtp-single-graph           execute single-request (c1) MTP absorb+chain in one GPU graph with on-device link/sampling (sm80-serve --max-batch >= 2; requires --mtp >= 2, --cuda-graph, --fast-draft-sampling, --draft-head w8a16, --draft-vocab; default off)\n\
@@ -384,6 +390,7 @@ pub const ENGINE_USAGE: &str = "\
  --marlin-dense-decode-config auto|NAME  optional m8 tile override for --marlin-dense-fast-decode (default auto)\n\
  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=7, default off; >4 requires --gdn-kernels cuda-* --gdn-decode-fast and k8 kernels; docs/mtp.md)\n\
  --mtp-c1-drafts N            batch-aware Qwen 3.8 c1 MTP draft width (1..=7; requires --mtp; drafts N at c1 and --mtp at c2+, default off)\n\
+ --mtp-c1-adaptive-ema        Wave D10d (Q50) opt-in host-EMA adaptive c1 draft length (alpha=0.25, init=4.0 -> 4/6/c1_drafts; requires --mtp-c1-drafts >= 6; 0 B VRAM; default off)\n\
  --adaptive-mtp               confidence-adaptive uniform-batch MTP early-exit (SpecDec++/SVIP; requires --mtp >= 2; default off)\n\
  --adaptive-mtp-threshold P   cumulative draft confidence threshold in (0, 1) (default 0.35; requires --adaptive-mtp)\n\
  --adaptive-mtp-min-drafts K  minimum draft tokens before adaptive early-exit (1..=--mtp, default 1; requires --adaptive-mtp)\n\
@@ -418,6 +425,7 @@ pub const ENGINE_USAGE: &str = "\
  --qsa-prep-overlap           Wave Q23b opt-in secondary-stream overlap of decode qsa_qk_norm_rope_cache and qsa_index_prep (0 B extra VRAM; default off)\n\
  --fast-commit                Wave D4 opt-in single-launch batched multi-layer commit restore, zero-copy c1_shared_recurrent, async rank-0 commit overlap behind GPU-1 draft, and qsa_extended_ring prep overlap (default off)\n\
  --gdn-decode-fast            Wave Q21 opt-in SM80 CUDA GDN decode fusion (gdn_conv_prepare_ba_cuda + gdn_gated_rms_norm_cuda; requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
+ --gdn-fused-norm             Wave D10c (Q50) opt-in fused GDN decode gated RMSNorm epilogue in gdn_recurrent_warp_k8_fused_norm (requires --gdn-decode-fast; default off)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --qsa-cuda-select-split      Wave Q31 opt-in 4-kernel multi-CTA split-block QSA decode selector for M<=16 && scores_tokens>=8192 (requires --qsa-cuda-select; ~0.72 MiB scratch when on, 0 B when off)\n\
  --qsa-prefill-fast           Unit P14 opt-in raw SM80 CUDA Tensor-Core QSA prefill attention (--qsa-prefill-cuda-kernels DIR)\n\
@@ -437,6 +445,7 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-moe-fused-swiglu      fuse uncapped SiLU-and-mul into Qwen Marlin NVFP4 W13 epilogue via load-time interleaved repack (requires --moe-backend marlin and --marlin-moe-fast with auto tile selection; default off)\n\
  --qwen-moe-m8-grid4          Wave Q23a opt-in 4 CTAs/SM grid for M8 Marlin NVFP4 W13 decode (K>=2560, keeps W2 at 3 CTAs/SM; requires --marlin-moe-fast; 0 B extra VRAM; default off)\n\
  --qwen-moe-m8-dp             Wave D1 (Q41) opt-in persistent zero-lock DP M8 Marlin NVFP4 kernels for M<=8 decode (t32_n64 at M=1, t64_n128 at 2<=M<=8; leaves M>8 untouched; requires --marlin-moe-fast; 0 B extra VRAM; default off)\n\
+ --qwen-moe-w2-dp             Wave D10a (Q50) opt-in persistent zero-lock DP t32_n64 M8 Marlin NVFP4 kernel ONLY on W2 (K<=640, pairs<=80) and M==1 Layer 48 (pairs<=10), keeping target M=2..8 W13 untouched on n256_t128_s3 (requires --marlin-moe-fast; 0 B extra VRAM; default off)\n\
  --qwen-fast-moe-align        use 1024-thread E=512 K=10 fast MoE align kernels from router_cuda (opt-in; default off)\n\
  --qwen-fused-router-align    fuse decode router_top10_cuda + marlin_moe_align8 into one router_cuda kernel at M<=16 (requires --moe-zero-copy-overlap and --moe-backend marlin; default off)\n\
  --qwen-router-align-v2       Wave D9 (Q49) opt-in fused no-512-exp/div router + M<=8 bitonic align8 + vectorized uint4 moe_reduce_v2 at 1<=M<=8 (requires --moe-zero-copy-overlap and --moe-backend marlin; 0 B extra VRAM; default off)\n\
@@ -507,6 +516,7 @@ impl EngineConfig {
             "--qsa-prep-overlap" => self.options.qsa_prep_overlap = true,
             "--fast-commit" => self.options.fast_commit = true,
             "--gdn-decode-fast" => self.options.gdn_decode_fast = true,
+            "--gdn-fused-norm" => self.options.gdn_fused_norm = true,
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
             "--qsa-cuda-select-split" => self.options.qsa_cuda_select_split = true,
             "--qsa-prefill-fast" => self.options.qsa_prefill_fast = true,
@@ -528,6 +538,7 @@ impl EngineConfig {
             "--marlin-dense-n32-decode" => self.options.marlin_dense_n32_decode = true,
             "--marlin-dense-sk4-decode" => self.options.marlin_dense_sk4_decode = true,
             "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
+            "--fast-argmax-cuda" => self.options.fast_argmax_cuda = true,
             "--mtp-fc-w8a16" => self.options.mtp_fc_w8a16 = true,
             "--mtp-fc-overlap" => self.options.mtp_fc_overlap = true,
             "--mtp-single-graph" => self.options.mtp_single_graph = true,
@@ -537,6 +548,7 @@ impl EngineConfig {
             "--qwen-moe-fused-swiglu" => self.options.qwen_moe_fused_swiglu = true,
             "--qwen-moe-m8-grid4" => self.options.qwen_moe_m8_grid4 = true,
             "--qwen-moe-m8-dp" => self.options.qwen_moe_m8_dp = true,
+            "--qwen-moe-w2-dp" => self.options.qwen_moe_w2_dp = true,
             "--qwen-fast-moe-align" => self.options.qwen_fast_moe_align = true,
             "--qwen-fused-router-align" => self.options.qwen_fused_router_align = true,
             "--qwen-fused-mlp-tc" => self.options.qwen_fused_mlp_tc = true,
@@ -547,6 +559,7 @@ impl EngineConfig {
             "--qwen-slim-scratch" => self.options.qwen_slim_scratch = true,
             "--int8-projections-replace" => self.options.int8_projections_replace = true,
             "--adaptive-mtp" => self.adaptive_mtp = true,
+            "--mtp-c1-adaptive-ema" => self.mtp_c1_adaptive_ema = true,
             "--inkling-full-graphs" => self.inkling_full_graphs = true,
             "--inkling-serve-graphs" => self.inkling_serve_graphs = true,
             "--inkling-marlin-l1" => self.inkling_marlin_l1 = true,
@@ -1040,6 +1053,17 @@ impl EngineConfig {
                 ));
             }
         }
+        if self.mtp_c1_adaptive_ema {
+            if inkling2 {
+                return Err(
+                    "--mtp-c1-adaptive-ema is only supported on Qwen 3.8 (not Inkling-2)"
+                        .to_owned(),
+                );
+            }
+            if self.mtp_c1_drafts.is_none_or(|c1| c1 < 6) {
+                return Err("--mtp-c1-adaptive-ema requires --mtp-c1-drafts 6 or more".to_owned());
+            }
+        }
 
         self.options.gemm = match self.gemm.as_str() {
             "triton" => GemmBackend::Triton,
@@ -1458,6 +1482,22 @@ impl EngineConfig {
                 return Err("--qwen-moe-m8-dp requires --marlin-moe-fast-config auto".to_owned());
             }
         }
+        if self.options.qwen_moe_w2_dp {
+            if inkling2 {
+                return Err("--qwen-moe-w2-dp is for Qwen packages".to_owned());
+            }
+            if !self.options.marlin_moe_fast {
+                return Err("--qwen-moe-w2-dp requires --marlin-moe-fast".to_owned());
+            }
+            if self
+                .options
+                .marlin_moe_fast_config
+                .as_deref()
+                .is_some_and(|cfg| cfg != "auto")
+            {
+                return Err("--qwen-moe-w2-dp requires --marlin-moe-fast-config auto".to_owned());
+            }
+        }
         if self.options.qwen_fast_moe_align && !self.options.moe_backend.uses_marlin() {
             return Err(
                 "--qwen-fast-moe-align requires --moe-backend marlin|marlin-hybrid".to_owned(),
@@ -1659,6 +1699,9 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
+        if self.options.gdn_fused_norm && !self.options.gdn_decode_fast {
+            return Err("--gdn-fused-norm requires --gdn-decode-fast".to_owned());
+        }
         if self.options.gdn_kernels != GdnKernels::CudaChunk
             && self.options.gdn_chunk_cuda_kernels.is_some()
         {
@@ -1772,6 +1815,9 @@ impl EngineConfig {
         }
         if !self.options.fast_draft_sampling && self.options.topk_cuda_kernels.is_some() {
             return Err("--topk-cuda-kernels requires --fast-draft-sampling".to_owned());
+        }
+        if self.options.fast_argmax_cuda && !self.options.fast_draft_sampling {
+            return Err("--fast-argmax-cuda requires --fast-draft-sampling".to_owned());
         }
         if self.options.mtp_fc_w8a16 {
             if inkling2 {
@@ -4194,6 +4240,97 @@ impl MtpPipelineState {
     }
 }
 
+/// Wave D10d (Q50, `--mtp-c1-adaptive-ema`): pure-host per-request rolling EMA of
+/// accepted drafts (`alpha = 0.25`, initial `ema = 4.0`) mapping solo `c1` requests to
+/// 3 discrete draft-length buckets with small hysteresis (`±0.10`) around `2.3` and `3.7`:
+/// - `Low` (`ema < 2.3`) -> `4` (verify `M=5`)
+/// - `Mid` (`2.3 <= ema <= 3.7`) -> `6` (verify `M=7`)
+/// - `High` (`ema > 3.7`) -> `c1_drafts` (`7` when `--mtp-c1-drafts 7`, verify `M=8`)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum C1EmaBucket {
+    Low,
+    Mid,
+    High,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct C1AdaptiveEma {
+    ema: f64,
+    bucket: C1EmaBucket,
+}
+
+impl C1AdaptiveEma {
+    pub(crate) const ALPHA: f64 = 0.25;
+    pub(crate) const INITIAL_EMA: f64 = 4.0;
+    pub(crate) const LOW_THRESHOLD: f64 = 2.3;
+    pub(crate) const HIGH_THRESHOLD: f64 = 3.7;
+    pub(crate) const HYSTERESIS: f64 = 0.10;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            ema: Self::INITIAL_EMA,
+            bucket: C1EmaBucket::High,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ema(&self) -> f64 {
+        self.ema
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bucket(&self) -> C1EmaBucket {
+        self.bucket
+    }
+
+    pub(crate) fn observe(&mut self, accepted: usize) {
+        self.ema = (1.0 - Self::ALPHA) * self.ema + Self::ALPHA * (accepted as f64);
+        self.bucket = match self.bucket {
+            C1EmaBucket::Low => {
+                if self.ema > Self::HIGH_THRESHOLD + Self::HYSTERESIS {
+                    C1EmaBucket::High
+                } else if self.ema >= Self::LOW_THRESHOLD + Self::HYSTERESIS {
+                    C1EmaBucket::Mid
+                } else {
+                    C1EmaBucket::Low
+                }
+            }
+            C1EmaBucket::Mid => {
+                if self.ema < Self::LOW_THRESHOLD - Self::HYSTERESIS {
+                    C1EmaBucket::Low
+                } else if self.ema > Self::HIGH_THRESHOLD + Self::HYSTERESIS {
+                    C1EmaBucket::High
+                } else {
+                    C1EmaBucket::Mid
+                }
+            }
+            C1EmaBucket::High => {
+                if self.ema < Self::LOW_THRESHOLD - Self::HYSTERESIS {
+                    C1EmaBucket::Low
+                } else if self.ema <= Self::HIGH_THRESHOLD - Self::HYSTERESIS {
+                    C1EmaBucket::Mid
+                } else {
+                    C1EmaBucket::High
+                }
+            }
+        };
+    }
+
+    pub(crate) fn draft_count(&self, c1_drafts: usize) -> usize {
+        match self.bucket {
+            C1EmaBucket::Low => 4.min(c1_drafts),
+            C1EmaBucket::Mid => 6.min(c1_drafts),
+            C1EmaBucket::High => c1_drafts,
+        }
+    }
+}
+
+impl Default for C1AdaptiveEma {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct BatchedMtpBackend {
     generator: BatchedGenerator<'static, 'static>,
     drafter: BatchedMtpDrafter<'static>,
@@ -4202,6 +4339,11 @@ pub struct BatchedMtpBackend {
     /// When set, solo requests (`live_slots <= 1 && batch_len <= 1`) draft `c1`
     /// tokens while batched (`c2+`) requests draft `draft_count`.
     c1_draft_count: Option<usize>,
+    /// Wave D10d (Q50, `--mtp-c1-adaptive-ema`): pure-host per-request rolling EMA
+    /// adaptive `c1` draft length (`4` / `6` / `c1_draft_count`). Default off.
+    c1_adaptive_ema: bool,
+    /// Per-slot EMA state, indexed by target rank-0 slot index, reset on admit/release.
+    c1_ema: [Option<C1AdaptiveEma>; MAX_REQUESTS],
     stats: MtpAcceptanceStats,
     /// `stats` as of the last log line; the line prints the delta.
     logged_stats: MtpAcceptanceStats,
@@ -4287,6 +4429,8 @@ impl BatchedMtpBackend {
             drafter,
             draft_count,
             c1_draft_count: None,
+            c1_adaptive_ema: false,
+            c1_ema: [None; MAX_REQUESTS],
             stats: MtpAcceptanceStats::default(),
             logged_stats: MtpAcceptanceStats::default(),
             timing: MtpRoundTiming::default(),
@@ -4327,14 +4471,60 @@ impl BatchedMtpBackend {
         Ok(self)
     }
 
-    /// Active draft width for the next drafting step: `c1_draft_count` when only
-    /// one request is live and the batch has at most one request, otherwise `draft_count`.
-    fn active_draft_count(&self, batch_len: usize) -> usize {
+    /// Enables or disables pure-host per-request EMA adaptive `c1` draft length
+    /// (`--mtp-c1-adaptive-ema`, Wave D10d). Requires `c1_draft_count >= Some(6)`.
+    pub fn with_c1_adaptive_ema(mut self, enabled: bool) -> Result<Self, String> {
+        if enabled && self.c1_draft_count.is_none_or(|c1| c1 < 6) {
+            return Err("--mtp-c1-adaptive-ema requires --mtp-c1-drafts 6 or more".to_owned());
+        }
+        self.c1_adaptive_ema = enabled;
+        Ok(self)
+    }
+
+    /// Active draft width for the next drafting step: `c1_draft_count` (or host-EMA bucket
+    /// when `--mtp-c1-adaptive-ema` is on) when only one request is live and the batch has
+    /// at most one request, otherwise `draft_count`.
+    ///
+    /// Pipelined invariant: this width ONLY controls the `draft_count` for the NEXT round's
+    /// draft launch (`drafter.draft_next_round` / `absorb_prefill`). Any in-flight staged
+    /// round always verifies against its own staged `PendingVerify::rows - 1` (`drafts.len()`),
+    /// so an EMA bucket transition mid-pipeline cannot mismatch in-flight drafted vs verified
+    /// token counts.
+    fn active_draft_count_for_slots(&self, slots: &[BatchedMtpSlot]) -> usize {
+        self.active_draft_count_for(slots.len(), (slots.len() == 1).then(|| slots[0]))
+    }
+
+    fn active_draft_count_for(&self, batch_len: usize, solo_slot: Option<BatchedMtpSlot>) -> usize {
+        self.active_draft_count_for_index(
+            batch_len,
+            solo_slot.map(|slot| slot.target.rank0.slot_index()),
+        )
+    }
+
+    fn active_draft_count_for_index(
+        &self,
+        batch_len: usize,
+        solo_slot_index: Option<usize>,
+    ) -> usize {
         if self.live_slots <= 1 && batch_len <= 1 {
-            self.c1_draft_count.unwrap_or(self.draft_count)
+            let base = self.c1_draft_count.unwrap_or(self.draft_count);
+            if self.c1_adaptive_ema {
+                let ema = solo_slot_index
+                    .and_then(|idx| self.c1_ema[idx])
+                    .or_else(|| self.c1_ema.iter().flatten().copied().next())
+                    .unwrap_or_else(C1AdaptiveEma::new);
+                ema.draft_count(base)
+            } else {
+                base
+            }
         } else {
             self.draft_count
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn c1_ema_state(&self, slot: BatchedMtpSlot) -> Option<C1AdaptiveEma> {
+        self.c1_ema[slot.target.rank0.slot_index()]
     }
 
     /// Enables or disables confidence-adaptive uniform-batch MTP early-exit
@@ -4449,12 +4639,19 @@ impl BatchedMtpBackend {
         // Stable pipeline group for the slot's whole life:
         // the smaller group, so joins rebalance the pair.
         let group = self.smaller_group();
-        self.groups[slot.target.rank0.slot_index()] = Some((slot.target.rank0, group));
+        let index = slot.target.rank0.slot_index();
+        self.groups[index] = Some((slot.target.rank0, group));
+        self.c1_ema[index] = self.c1_adaptive_ema.then(C1AdaptiveEma::new);
         slot
     }
 
     /// Records a finished pipelined group (timing + acceptance) and
     /// pairs its outcomes with their slots.
+    ///
+    /// For solo `c1` requests under `--mtp-c1-adaptive-ema`, observes the
+    /// verified round's accepted count here so the NEXT draft launch queries
+    /// the updated EMA bucket (while any already-drafted in-flight round
+    /// continues verifying with its own `PendingVerify` draft count).
     fn finish_pipeline_outcomes(
         &mut self,
         slots: Vec<BatchedMtpSlot>,
@@ -4467,6 +4664,16 @@ impl BatchedMtpBackend {
             round_end,
             &finish.timing,
         );
+        if self.c1_adaptive_ema
+            && self.live_slots <= 1
+            && slots.len() == 1
+            && finish.outcomes.len() == 1
+        {
+            let idx = slots[0].target.rank0.slot_index();
+            self.c1_ema[idx]
+                .get_or_insert_with(C1AdaptiveEma::new)
+                .observe(finish.outcomes[0].accepted.count);
+        }
         let counts: Vec<_> = finish
             .outcomes
             .iter()
@@ -4630,6 +4837,7 @@ impl BatchBackend for BatchedMtpBackend {
         // live count and the gap accounting alone.
         if matches!(self.groups[index], Some((request, _)) if request == slot.target.rank0) {
             self.groups[index] = None;
+            self.c1_ema[index] = None;
             self.live_slots = self.live_slots.saturating_sub(1);
             if self.live_slots == 0 {
                 self.timing.batch_drained();
@@ -4653,7 +4861,9 @@ impl BatchBackend for BatchedMtpBackend {
     }
 
     fn variable_draft_lengths(&self) -> bool {
-        self.adaptive_mtp_enabled() || self.c1_draft_count.is_some_and(|c1| c1 != self.draft_count)
+        self.adaptive_mtp_enabled()
+            || self.c1_draft_count.is_some_and(|c1| c1 != self.draft_count)
+            || self.c1_adaptive_ema
     }
 
     fn prefill_chunk_mtp(
@@ -4678,7 +4888,7 @@ impl BatchBackend for BatchedMtpBackend {
             next_first,
             want_drafts,
         };
-        let draft_count = self.active_draft_count(1);
+        let draft_count = self.active_draft_count_for(1, Some(slot));
         let mut drafts = absorb_prefill(
             &mut self.drafter,
             false,
@@ -4707,7 +4917,8 @@ impl BatchBackend for BatchedMtpBackend {
             .prefill_chunks_mtp(&target_chunks)
             .map_err(internal)?;
         let absorbs: Vec<_> = inputs.iter().map(mtp_absorb).collect();
-        let draft_count = self.active_draft_count(inputs.len());
+        let draft_count =
+            self.active_draft_count_for(inputs.len(), (inputs.len() == 1).then(|| inputs[0].slot));
         let drafts = absorb_prefill(&mut self.drafter, true, &absorbs, &chunks, draft_count)
             .map_err(internal)?;
         Ok(chunks
@@ -4758,7 +4969,8 @@ impl BatchBackend for BatchedMtpBackend {
                 skip_lm_head: input.next_first.is_some(),
             })
             .collect();
-        let draft_count = self.active_draft_count(inputs.len());
+        let draft_count =
+            self.active_draft_count_for(inputs.len(), (inputs.len() == 1).then(|| inputs[0].slot));
         self.generator
             .prefill_overlapped_with_hint(
                 Some(&mut self.drafter),
@@ -4771,7 +4983,16 @@ impl BatchBackend for BatchedMtpBackend {
     }
 
     fn prefill_drain(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
-        let draft_count = self.active_draft_count(self.live_slots);
+        let solo_index = (self.live_slots == 1)
+            .then(|| {
+                self.groups
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map(|(request, _)| request.slot_index())
+            })
+            .flatten();
+        let draft_count = self.active_draft_count_for_index(self.live_slots, solo_index);
         self.generator
             .prefill_drain(Some(&mut self.drafter), draft_count)
             .map(prefill_outcomes)
@@ -4806,7 +5027,7 @@ impl BatchBackend for BatchedMtpBackend {
             .collect();
         let started = std::time::Instant::now();
         self.timing.round_started(started);
-        let draft_count = self.active_draft_count(finish_slots.len());
+        let draft_count = self.active_draft_count_for_slots(&finish_slots);
         match self
             .generator
             .prefill_stage_overlapped_with_verify_finish_with_stop(
@@ -4874,7 +5095,8 @@ impl BatchBackend for BatchedMtpBackend {
         let slots: Vec<_> = inputs.iter().map(|(slot, _, _)| *slot).collect();
         let started = std::time::Instant::now();
         self.timing.round_started(started);
-        let draft_count = self.active_draft_count(inputs.len());
+        let draft_count =
+            self.active_draft_count_for(inputs.len(), (inputs.len() == 1).then(|| inputs[0].0));
         match self.generator.verify_stage_overlapped_with_prefill_finish(
             Some(&mut self.drafter),
             &verify_inputs,
@@ -4968,7 +5190,13 @@ impl BatchBackend for BatchedMtpBackend {
                 verify_multi: outcome.multi,
             });
         }
-        let draft_count = self.active_draft_count(inputs.len());
+        if self.c1_adaptive_ema && self.live_slots <= 1 && inputs.len() == 1 {
+            let idx = inputs[0].0.target.rank0.slot_index();
+            let ema = self.c1_ema[idx].get_or_insert_with(C1AdaptiveEma::new);
+            ema.observe(verified[0].accepted.count);
+        }
+        let draft_count =
+            self.active_draft_count_for(inputs.len(), (inputs.len() == 1).then(|| inputs[0].0));
         let mut next_drafts = vec![Vec::new(); inputs.len()];
         let mut deferred_commit_r0_seconds = 0.0f64;
         if !next_inputs.is_empty() {
@@ -5223,7 +5451,7 @@ impl BatchBackend for BatchedMtpBackend {
             let finish_slots = pending.slots.clone();
             let finish_drafter_slots: Vec<_> =
                 finish_slots.iter().map(|slot| slot.drafter).collect();
-            let draft_count = self.active_draft_count(finish_slots.len());
+            let draft_count = self.active_draft_count_for_slots(&finish_slots);
             return match self.generator.verify_finish_pending_with_stop(
                 &mut self.drafter,
                 pending.verify,
@@ -5286,7 +5514,7 @@ impl BatchBackend for BatchedMtpBackend {
         if start.is_empty() {
             // Only the staged group is decoding: finish it serially
             // (no overlap partner this call).
-            let draft_count = self.active_draft_count(finish_slots.len());
+            let draft_count = self.active_draft_count_for_slots(&finish_slots);
             return match self.generator.verify_finish_pending_with_stop(
                 &mut self.drafter,
                 pending.verify,
@@ -5301,7 +5529,7 @@ impl BatchBackend for BatchedMtpBackend {
         let (start_inputs, start_verify_forced) =
             normalize_verify_batch(&start, &start_forced, self.variable_draft_lengths());
         let start_slots: Vec<_> = start.iter().map(|(slot, _, _)| *slot).collect();
-        let draft_count = self.active_draft_count(finish_slots.len());
+        let draft_count = self.active_draft_count_for_slots(&finish_slots);
         match self.generator.verify_pipeline_step_with_stop(
             &mut self.drafter,
             pending.verify,
@@ -5349,7 +5577,7 @@ impl BatchBackend for BatchedMtpBackend {
         self.timing.round_started(started);
         let slots = pending.slots.clone();
         let drafter_slots: Vec<_> = slots.iter().map(|slot| slot.drafter).collect();
-        let draft_count = self.active_draft_count(slots.len());
+        let draft_count = self.active_draft_count_for_slots(&slots);
         match self.generator.verify_finish_pending_with_stop(
             &mut self.drafter,
             pending.verify,
@@ -7259,6 +7487,7 @@ pub fn native_batched_engine(
             let rebalance_groups = config.rebalance_groups && pipeline_mtp;
             let backend = BatchedMtpBackend::new(generator, drafter, config.mtp)?
                 .with_c1_draft_count(config.mtp_c1_drafts)?
+                .with_c1_adaptive_ema(config.mtp_c1_adaptive_ema)?
                 .with_pipeline_mtp(pipeline_mtp)
                 .with_draft_sampling(config.draft_sampling)
                 .with_overlap_mixed_turns(overlap_mixed)
@@ -7331,6 +7560,8 @@ pub struct FakeSlot {
     pub sampling: Option<Sampling>,
     /// What `drafts` were drawn from (`draft_sampling`); empty otherwise.
     pub proposals: Vec<Proposal>,
+    /// Wave D10d: per-request rolling EMA for `--mtp-c1-adaptive-ema`.
+    pub(crate) c1_ema: Option<C1AdaptiveEma>,
 }
 
 /// Deterministic [`BatchBackend`] for CPU tests and `sm80-serve
@@ -7355,6 +7586,8 @@ pub struct FakeBatchBackend {
     pub mtp: usize,
     /// Optional `c1` MTP draft width (`--mtp-c1-drafts`, Wave Q27).
     pub c1_draft_count: Option<usize>,
+    /// Wave D10d (`--mtp-c1-adaptive-ema`): host-EMA adaptive solo `c1` draft length.
+    pub c1_adaptive_ema: bool,
     /// `--adaptive-mtp` (Unit P13): uniform-batch confidence early-exit.
     pub adaptive_mtp: Option<AdaptiveMtpConfig>,
     /// Optional scripted per-step draft confidence probabilities for
@@ -7482,6 +7715,7 @@ impl Default for FakeBatchBackend {
             eos_token: super::tokenizer::MOCK_EOS,
             mtp: 0,
             c1_draft_count: None,
+            c1_adaptive_ema: false,
             adaptive_mtp: None,
             fake_draft_probs: None,
             verified_draft_lens: Vec::new(),
@@ -7817,6 +8051,7 @@ impl BatchBackend for FakeBatchBackend {
                 absorbed_next: None,
                 sampling: None,
                 proposals: Vec::new(),
+                c1_ema: self.c1_adaptive_ema.then(C1AdaptiveEma::new),
             },
         );
         Ok(slot)
@@ -7842,6 +8077,7 @@ impl BatchBackend for FakeBatchBackend {
         let mut copy = fake.clone();
         copy.sampling = None;
         copy.proposals.clear();
+        copy.c1_ema = self.c1_adaptive_ema.then(C1AdaptiveEma::new);
         self.free_slot()?;
         let slot = self.next_slot;
         self.next_slot += 1;
@@ -7992,7 +8228,9 @@ impl BatchBackend for FakeBatchBackend {
     }
 
     fn variable_draft_lengths(&self) -> bool {
-        self.adaptive_mtp.is_some() || self.c1_draft_count.is_some_and(|c1| c1 != self.mtp)
+        self.adaptive_mtp.is_some()
+            || self.c1_draft_count.is_some_and(|c1| c1 != self.mtp)
+            || self.c1_adaptive_ema
     }
 
     fn prefill_chunk_mtp(
@@ -8149,11 +8387,10 @@ impl BatchBackend for FakeBatchBackend {
         };
         self.verified_draft_lens.push(vec![verify_k; inputs.len()]);
         let eos = self.eos_token;
-        let draft_count = if self.slots.len() <= 1 && inputs.len() <= 1 {
-            self.c1_draft_count.unwrap_or(self.mtp)
-        } else {
-            self.mtp
-        };
+        let is_solo_c1 = self.slots.len() <= 1 && inputs.len() <= 1;
+        let base_c1 = self.c1_draft_count.unwrap_or(self.mtp);
+        let c1_adaptive_ema = self.c1_adaptive_ema;
+        let mut draft_count = if is_solo_c1 { base_c1 } else { self.mtp };
         let draft_sampling = self.draft_sampling;
         let mut verified = Vec::with_capacity(inputs.len());
         let mut next_candidates = Vec::with_capacity(inputs.len());
@@ -8187,6 +8424,11 @@ impl BatchBackend for FakeBatchBackend {
             };
             let (accepted, replaced) = forced_accept(verify_drafts, &target, &slot_forced)
                 .map_err(|error| ApiError::internal(error.to_string()))?;
+            if is_solo_c1 && c1_adaptive_ema {
+                let ema = fake.c1_ema.get_or_insert_with(C1AdaptiveEma::new);
+                ema.observe(accepted.count);
+                draft_count = ema.draft_count(base_c1);
+            }
             fake.position += accepted.count as i64 + 1;
             fake.accepts.push(accepted.count);
             fake.generation += accepted.emitted.len();
@@ -17514,6 +17756,324 @@ mod tests {
         assert_eq!(
             absorbs_run, 0,
             "must skip drafter absorb once disconnect is observed"
+        );
+    }
+
+    #[test]
+    fn wave_d10_cli_flags_default_off_validate_prereqs_and_propagate_to_drafter() {
+        let parse_cfg = |args: &[&str]| -> Result<EngineConfig, String> {
+            let mut config = EngineConfig::default();
+            let mut iter = args.iter().map(|s| (*s).to_owned());
+            while let Some(arg) = iter.next() {
+                if !config.apply(&arg, &mut iter)? {
+                    return Err(format!("unrecognized {arg}"));
+                }
+            }
+            config.finish()?;
+            Ok(config)
+        };
+
+        let base = parse_cfg(&[]).unwrap();
+        assert!(!base.options.qwen_moe_w2_dp);
+        assert!(!base.options.fast_argmax_cuda);
+        assert!(!base.options.gdn_fused_norm);
+        assert!(!base.mtp_c1_adaptive_ema);
+
+        // D10a: --qwen-moe-w2-dp requires --marlin-moe-fast and --marlin-moe-fast-config auto.
+        let err = parse_cfg(&["--qwen-moe-w2-dp"]).err().unwrap();
+        assert!(err.contains("--qwen-moe-w2-dp"), "{err}");
+        let err = parse_cfg(&[
+            "--moe-backend",
+            "marlin",
+            "--marlin-moe-fast",
+            "--marlin-moe-fast-config",
+            "marlin_nvfp4_fast_m8_k64_n128_t128_s3",
+            "--qwen-moe-w2-dp",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("--marlin-moe-fast-config auto"), "{err}");
+        let d10a = parse_cfg(&[
+            "--moe-backend",
+            "marlin",
+            "--marlin-moe-fast",
+            "--qwen-moe-w2-dp",
+        ])
+        .unwrap();
+        assert!(d10a.options.qwen_moe_w2_dp);
+        assert!(mtp_drafter_options(&d10a, None, None, true).qwen_moe_w2_dp);
+
+        // D10b: --fast-argmax-cuda requires --fast-draft-sampling and propagates to drafter.
+        let err = parse_cfg(&["--fast-argmax-cuda"]).err().unwrap();
+        assert!(err.contains("--fast-argmax-cuda"), "{err}");
+        let d10b = parse_cfg(&["--fast-draft-sampling", "--fast-argmax-cuda"]).unwrap();
+        assert!(d10b.options.fast_argmax_cuda);
+        assert!(mtp_drafter_options(&d10b, None, None, true).fast_argmax_cuda);
+
+        // D10c: --gdn-fused-norm requires --gdn-decode-fast.
+        let err = parse_cfg(&["--gdn-kernels", "cuda-warp", "--gdn-fused-norm"])
+            .err()
+            .unwrap();
+        assert!(err.contains("--gdn-fused-norm"), "{err}");
+        let d10c = parse_cfg(&[
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-decode-fast",
+            "--gdn-fused-norm",
+        ])
+        .unwrap();
+        assert!(d10c.options.gdn_fused_norm);
+
+        // D10d: --mtp-c1-adaptive-ema requires --mtp-c1-drafts >= 6.
+        let err = parse_cfg(&["--mtp-c1-adaptive-ema"]).err().unwrap();
+        assert!(err.contains("--mtp-c1-adaptive-ema"), "{err}");
+        let err = parse_cfg(&[
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-decode-fast",
+            "--mtp-c1-drafts",
+            "5",
+            "--mtp-c1-adaptive-ema",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("--mtp-c1-drafts 6 or more"), "{err}");
+        let d10d = parse_cfg(&[
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-decode-fast",
+            "--mtp-c1-drafts",
+            "7",
+            "--mtp-c1-adaptive-ema",
+        ])
+        .unwrap();
+        assert!(d10d.mtp_c1_adaptive_ema);
+        assert_eq!(d10d.mtp_c1_drafts, Some(7));
+    }
+
+    #[test]
+    fn wave_d10d_c1_adaptive_ema_buckets_hysteresis_reset_and_c2_untouched() {
+        use super::super::tokenizer::MOCK_EOS;
+
+        // 1. Unit tests of C1AdaptiveEma state machine: alpha=0.25, init=4.0, 3 buckets + hysteresis.
+        let mut ema = C1AdaptiveEma::new();
+        assert_eq!(ema.ema(), 4.0);
+        assert_eq!(ema.bucket(), C1EmaBucket::High);
+        assert_eq!(ema.draft_count(7), 7);
+        assert_eq!(ema.draft_count(6), 6);
+
+        // Sustained low acceptance (acc = 1): drops High -> Mid -> Low (k = 4).
+        ema.observe(1); // 3.25 <= 3.60 -> Mid
+        assert_eq!(ema.bucket(), C1EmaBucket::Mid);
+        assert_eq!(ema.draft_count(7), 6);
+        for _ in 0..4 {
+            ema.observe(1);
+        }
+        assert!(ema.ema() < 2.2);
+        assert_eq!(ema.bucket(), C1EmaBucket::Low);
+        assert_eq!(ema.draft_count(7), 4);
+        assert_eq!(ema.draft_count(6), 4);
+
+        // Hysteresis prevents immediate bounce at 2.30 when climbing back from Low.
+        let mut hys = C1AdaptiveEma::new();
+        for _ in 0..8 {
+            hys.observe(2);
+        }
+        assert_eq!(hys.bucket(), C1EmaBucket::Mid);
+        hys.observe(2); // ~2.15 < 2.20 -> Low
+        assert_eq!(hys.bucket(), C1EmaBucket::Low);
+        hys.observe(3); // ~2.36 (< 2.40 hysteresis ceiling) -> stays Low!
+        assert_eq!(hys.bucket(), C1EmaBucket::Low);
+        hys.observe(3); // ~2.52 >= 2.40 -> Mid!
+        assert_eq!(hys.bucket(), C1EmaBucket::Mid);
+        assert_eq!(hys.draft_count(7), 6);
+
+        // High acceptance climbs cleanly back to High (k = 7).
+        for _ in 0..4 {
+            hys.observe(6);
+        }
+        assert_eq!(hys.bucket(), C1EmaBucket::High);
+        assert_eq!(hys.draft_count(7), 7);
+
+        // 2. End-to-end BatchedScheduler test: solo c1 adapts draft length cleanly (7 -> 6 -> 4
+        //    -> 6 -> 7) while preserving 100% lossless bit-exact output vs fixed c1=7, resets on
+        //    release, and leaves c2+ batching untouched on --mtp 4!
+        let mut scripted: Vec<&[i32]> = vec![&[65]]; // gen 0 (prefill)
+        for _ in 0..6 {
+            // 1 accepted + 1 bonus per round -> pulls EMA from 4.0 down into Mid (6) and Low (4).
+            scripted.push(&[65]);
+            scripted.push(&[65, 66]);
+        }
+        // High-acceptance tail -> climbs EMA back from Low (4) -> Mid (6) -> High (7).
+        scripted.extend(std::iter::repeat_n(&[65i32][..], 48));
+        let prompt = FakeBatchBackend::scripted_prompt(&scripted);
+        let run_solo = |ema_on: bool| -> (Vec<i32>, Vec<Vec<usize>>, Vec<Vec<usize>>) {
+            let mut sched = BatchedScheduler::new(
+                FakeBatchBackend {
+                    mtp: 4,
+                    c1_draft_count: Some(7),
+                    c1_adaptive_ema: ema_on,
+                    slot_limit: 4,
+                    ..FakeBatchBackend::default()
+                },
+                4,
+                64,
+                256,
+                vec![i64::from(MOCK_EOS)],
+            );
+            sched.submit(1, prompt.clone(), 55).unwrap();
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut sched, &mut outputs);
+            let first_lens = sched.backend().verified_draft_lens.clone();
+            let first_out = outputs.remove(&1).unwrap().0;
+            // Second request after slot release must start fresh at k = 7 (EMA reset!).
+            sched.submit(2, prompt.clone(), 12).unwrap();
+            run_to_idle(&mut sched, &mut outputs);
+            let second_lens = sched.backend().verified_draft_lens[first_lens.len()..].to_vec();
+            (first_out, first_lens, second_lens)
+        };
+        let (ref_tokens, ref_lens, _) = run_solo(false);
+        let (ema_tokens, ema_lens, second_ema_lens) = run_solo(true);
+        assert_eq!(
+            ema_tokens, ref_tokens,
+            "c1 adaptive EMA must be 100% lossless"
+        );
+        assert!(ref_lens.len() >= 5 && ref_lens.iter().all(|row| row == &[7]));
+        assert_eq!(ema_lens.first().unwrap(), &[7]);
+        assert_eq!(ema_lens.last().unwrap(), &[7]);
+        assert!(
+            ema_lens.iter().any(|row| row == &[6]) && ema_lens.iter().any(|row| row == &[4]),
+            "expected EMA to step down through 6 and 4 and climb back to 7, got {ema_lens:?}"
+        );
+        // After release, the next solo request starts fresh at High (k=7).
+        assert_eq!(second_ema_lens.first().unwrap(), &[7]);
+
+        // 3. c2+ batching stays untouched at mtp=4 even when c1_adaptive_ema is enabled.
+        let mut sched_c2 = BatchedScheduler::new(
+            FakeBatchBackend {
+                mtp: 4,
+                c1_draft_count: Some(7),
+                c1_adaptive_ema: true,
+                slot_limit: 4,
+                ..FakeBatchBackend::default()
+            },
+            4,
+            64,
+            256,
+            vec![i64::from(MOCK_EOS)],
+        );
+        sched_c2.submit(1, prompt.clone(), 24).unwrap();
+        sched_c2.submit(2, prompt.clone(), 24).unwrap();
+        let mut outputs_c2 = std::collections::HashMap::new();
+        run_to_idle(&mut sched_c2, &mut outputs_c2);
+        let c2_rows: Vec<_> = sched_c2
+            .backend()
+            .verified_draft_lens
+            .iter()
+            .filter(|row| row.len() == 2)
+            .collect();
+        assert!(
+            !c2_rows.is_empty() && c2_rows.iter().all(|row| *row == &[4, 4]),
+            "c2+ batches must stay untouched on mtp=4, got {:?}",
+            sched_c2.backend().verified_draft_lens
+        );
+    }
+
+    #[test]
+    fn wave_d10d_c1_adaptive_ema_pipelined_scheduler_and_c2_untouched() {
+        use super::super::tokenizer::MOCK_EOS;
+
+        let mut scripted: Vec<&[i32]> = vec![&[65]]; // gen 0 (prefill)
+        for _ in 0..6 {
+            // 1 accepted + 1 bonus per round -> pulls EMA from 4.0 down into Mid (6) and Low (4).
+            scripted.push(&[65]);
+            scripted.push(&[65, 66]);
+        }
+        // High-acceptance tail -> climbs EMA back from Low (4) -> Mid (6) -> High (7).
+        scripted.extend(std::iter::repeat_n(&[65i32][..], 48));
+        let prompt = FakeBatchBackend::scripted_prompt(&scripted);
+
+        let run_solo_pipelined = |ema_on: bool| -> (Vec<i32>, Vec<Vec<usize>>, Vec<Vec<usize>>) {
+            let mut sched = BatchedScheduler::new(
+                FakeBatchBackend {
+                    mtp: 4,
+                    mtp_pipeline: true,
+                    c1_draft_count: Some(7),
+                    c1_adaptive_ema: ema_on,
+                    slot_limit: 4,
+                    ..FakeBatchBackend::default()
+                },
+                4,
+                64,
+                256,
+                vec![i64::from(MOCK_EOS)],
+            );
+            sched.submit(1, prompt.clone(), 55).unwrap();
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut sched, &mut outputs);
+            assert!(!sched.backend().mtp_pipeline_pending());
+            let first_lens = sched.backend().verified_draft_lens.clone();
+            let first_out = outputs.remove(&1).unwrap().0;
+            // Second request after release starts fresh at k = 7.
+            sched.submit(2, prompt.clone(), 12).unwrap();
+            run_to_idle(&mut sched, &mut outputs);
+            let second_lens = sched.backend().verified_draft_lens[first_lens.len()..].to_vec();
+            (first_out, first_lens, second_lens)
+        };
+        let (ref_tokens, ref_lens, _) = run_solo_pipelined(false);
+        let (ema_tokens, ema_lens, second_ema_lens) = run_solo_pipelined(true);
+        assert_eq!(
+            ema_tokens, ref_tokens,
+            "pipelined c1 adaptive EMA must remain 100% lossless"
+        );
+        assert!(ref_lens.len() >= 5 && ref_lens.iter().all(|row| row == &[7]));
+        assert_eq!(ema_lens.first().unwrap(), &[7]);
+        assert_eq!(ema_lens.last().unwrap(), &[7]);
+        assert!(
+            ema_lens.iter().any(|row| row == &[6]) && ema_lens.iter().any(|row| row == &[4]),
+            "expected pipelined EMA to drop through 6 and 4 and climb back to 7, got {ema_lens:?}"
+        );
+        assert_eq!(second_ema_lens.first().unwrap(), &[7]);
+
+        // c2+ batching stays untouched at mtp=4 even with mtp_pipeline: true + c1_adaptive_ema: true.
+        // Use 4 requests (2 in each pipeline group) and also check while all requests are live.
+        let mut sched_c2 = BatchedScheduler::new(
+            FakeBatchBackend {
+                mtp: 4,
+                mtp_pipeline: true,
+                c1_draft_count: Some(7),
+                c1_adaptive_ema: true,
+                slot_limit: 4,
+                ..FakeBatchBackend::default()
+            },
+            4,
+            64,
+            256,
+            vec![i64::from(MOCK_EOS)],
+        );
+        for id in 1..=4 {
+            sched_c2.submit(id, prompt.clone(), 24).unwrap();
+        }
+        let mut outputs_c2 = std::collections::HashMap::new();
+        run_to_idle(&mut sched_c2, &mut outputs_c2);
+        let c2_rows: Vec<_> = sched_c2
+            .backend()
+            .verified_draft_lens
+            .iter()
+            .filter(|row| row.len() >= 2)
+            .collect();
+        assert!(
+            !c2_rows.is_empty() && c2_rows.iter().all(|row| row.iter().all(|&k| k == 4)),
+            "pipelined c2+ batches must stay untouched on mtp=4, got {:?}",
+            sched_c2.backend().verified_draft_lens
         );
     }
 }
