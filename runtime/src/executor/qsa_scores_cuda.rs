@@ -4,6 +4,15 @@
 //! Sources live in `kernels/qsa_scores_cuda/qsa_index_scores_cuda.cu` and
 //! compile with `tools/build_kernels.py --set qsa_scores_cuda` into an
 //! `sm80-cuda-kernels/v1` kernel pack containing:
+//! - `qsa_index_scores_m1_cuda` (optional in manifest, SHA-256 and ABI
+//!   verified whenever present; Wave D3): BLOCK_M = 1 specialized single-row
+//!   scalar FP32 FMA + 16-lane half-warp XOR butterfly reduction across 4 index
+//!   heads x BLOCK_N = 64 compressed key blocks, grid `(M, cdiv(N, 64), 1)`,
+//!   block `(128, 1, 1)` (4 warps / 8 half-warps), 0 dynamic shared memory bytes.
+//! - `qsa_index_scores_m8_cuda` (optional in manifest, SHA-256 and ABI
+//!   verified whenever present; Wave Q31): BLOCK_M = 8 query rows x BLOCK_N = 64
+//!   compressed key blocks, grid `(cdiv(M, 8), cdiv(N, 64), 1)`, block
+//!   `(128, 1, 1)` (4 warps), 0 dynamic shared memory bytes.
 //! - `qsa_index_scores_m16_cuda`: BLOCK_M = 16 query rows x BLOCK_N = 64
 //!   compressed key blocks, grid `(cdiv(M, 16), cdiv(N, 64), 1)`, block
 //!   `(128, 1, 1)` (4 warps), 0 dynamic shared memory bytes.

@@ -26,8 +26,10 @@
 //     scores[row, block] =
 //       ((relu(dot(k[block], q[row, 0])) + relu(dot(k[block], q[row, 1])))
 //      + (relu(dot(k[block], q[row, 2])) + relu(dot(k[block], q[row, 3]))))
-//   with FP32 accumulation of BF16 x BF16 over D = 128 in exact k = 0..112
-//   m16n8k16 order. Entries with block >= visible(row) are never written.
+//   with FP32 accumulation of BF16 x BF16 over D = 128: `m8`/`m16`/`m32` use
+//   exact k = 0..112 `m16n8k16` MMA order, while `qsa_index_scores_m1_cuda`
+//   uses scalar FP32 FMA + 16-lane half-warp XOR butterfly reduction (matching
+//   `m8`/`m16` to <= 1e-5). Entries with block >= visible(row) are never written.
 //
 // SM80 design highlights:
 //   - 100% Tensor-Core utilization (0% head padding): 4 warps own 16 key rows

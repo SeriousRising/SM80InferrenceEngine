@@ -110,6 +110,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::qsa::FULL80_SCORES
         | super::qsa::DECODE_FAST_SCORES5
         | super::qsa::DECODE_FAST_SCORES
+        | super::qsa_scores_cuda::SCORES_M1_KERNEL
         | super::qsa_scores_cuda::SCORES_M8_KERNEL
         | super::qsa_scores_cuda::SCORES_M16_KERNEL
         | super::qsa_scores_cuda::SCORES_M32_KERNEL
