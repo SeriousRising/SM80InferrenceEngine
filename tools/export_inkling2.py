@@ -66,6 +66,32 @@ DSPARK_TOLERANCES = (
     ("logits", "0.05", "0.05"),
 )
 
+INKLING2_MINI_NUM_LAYERS = 24
+INKLING2_MINI_NUM_VISITS = 48
+INKLING2_MINI_SWA_VISITS = 40
+INKLING2_MINI_GLOBAL_VISITS = 8
+INKLING2_MINI_HIDDEN_SIZE = 2304
+INKLING2_MINI_VOCAB_SIZE = 201024
+INKLING2_MINI_UNPADDED_VOCAB_SIZE = 200058
+INKLING2_MINI_HEADS = 24
+INKLING2_MINI_KV_HEADS = 8
+INKLING2_MINI_HEAD_DIM = 128
+INKLING2_MINI_D_REL = 16
+INKLING2_MINI_REL_EXTENT = 1024
+INKLING2_MINI_SLIDING_WINDOW = 1024
+INKLING2_MINI_SCONV_K = 4
+INKLING2_MINI_EXPERTS = 128
+INKLING2_MINI_TOP_K = 8
+INKLING2_MINI_INTERMEDIATE_SIZE = 1152
+INKLING2_MINI_LOOP_SPEC = (6, 18, 3, 64)
+INKLING2_MINI_ATTN_RES_BLOCK = 6
+INKLING2_MINI_DSPARK_LAYERS = 3
+INKLING2_MINI_DSPARK_BLOCK_SIZE = 8
+INKLING2_MINI_DSPARK_INTERMEDIATE_SIZE = 9216
+INKLING2_MINI_DSPARK_MARKOV_RANK = 256
+INKLING2_MINI_DSPARK_TAP_VISITS = [5, 23, 41, 48]
+INKLING2_MINI_DSPARK_LOCAL_LAYERS = [0, 2]
+
 
 class ExportError(Exception):
     pass
@@ -429,6 +455,179 @@ def _check_entry(entries, name, expected_dtype, expected_shape):
         )
 
 
+def _validate_mini_target_settings(
+    config,
+    text,
+    *,
+    loop_cfg,
+    swa_visits,
+    global_visits,
+    swa_window,
+    hidden,
+    vocab_size,
+    q_heads,
+    kv_heads,
+    head_dim,
+    swa_q_heads,
+    swa_kv_heads,
+    swa_head_dim,
+    d_rel,
+    rel_extent,
+    sconv_k,
+    experts,
+    inter,
+    use_gate_bias,
+):
+    if swa_window != INKLING2_MINI_SLIDING_WINDOW:
+        raise ExportError(
+            f"unsupported Inkling-2-Mini text_config.sliding_window_size {swa_window}; "
+            f"executor requires {INKLING2_MINI_SLIDING_WINDOW}"
+        )
+    if loop_cfg is None or (
+        int(loop_cfg["core_start"]),
+        int(loop_cfg["core_end"]),
+        int(loop_cfg["num_passes"]),
+        int(loop_cfg["gate_rank"]),
+    ) != INKLING2_MINI_LOOP_SPEC:
+        raise ExportError(
+            f"unsupported Inkling-2-Mini text_config.loop_config {loop_cfg}; "
+            f"executor requires core_start=6, core_end=18, num_passes=3, gate_rank=64"
+        )
+    expected_local = [layer for layer in range(INKLING2_MINI_NUM_LAYERS) if (layer + 1) % INKLING2_MINI_ATTN_RES_BLOCK != 0]
+    actual_local = [layer for layer in range(INKLING2_MINI_NUM_LAYERS) if is_local_layer(text, layer)]
+    if (
+        swa_visits != INKLING2_MINI_SWA_VISITS
+        or global_visits != INKLING2_MINI_GLOBAL_VISITS
+        or actual_local != expected_local
+    ):
+        raise ExportError(
+            f"unsupported Inkling-2-Mini local/global layer layout {actual_local}; "
+            f"executor requires 40 SWA and 8 global visits (global layers 5, 11, 17, 23)"
+        )
+    exact_checks = (
+        ("hidden_size", hidden, INKLING2_MINI_HIDDEN_SIZE),
+        ("vocab_size", vocab_size, INKLING2_MINI_VOCAB_SIZE),
+        ("num_attention_heads", q_heads, INKLING2_MINI_HEADS),
+        ("num_key_value_heads", kv_heads, INKLING2_MINI_KV_HEADS),
+        ("head_dim", head_dim, INKLING2_MINI_HEAD_DIM),
+        ("swa_num_attention_heads", swa_q_heads, INKLING2_MINI_HEADS),
+        ("swa_num_key_value_heads", swa_kv_heads, INKLING2_MINI_KV_HEADS),
+        ("swa_head_dim", swa_head_dim, INKLING2_MINI_HEAD_DIM),
+        ("d_rel", d_rel, INKLING2_MINI_D_REL),
+        ("rel_extent", rel_extent, INKLING2_MINI_REL_EXTENT),
+        ("sconv_kernel_size", sconv_k, INKLING2_MINI_SCONV_K),
+        ("n_routed_experts", experts, INKLING2_MINI_EXPERTS),
+        ("intermediate_size", inter, INKLING2_MINI_INTERMEDIATE_SIZE),
+    )
+    for field, actual, expected in exact_checks:
+        if actual != expected:
+            raise ExportError(
+                f"unsupported Inkling-2-Mini text_config.{field} {actual}; executor requires {expected}"
+            )
+    if not use_gate_bias or text.get("q_bias") or text.get("o_bias"):
+        raise ExportError(
+            "unsupported Inkling-2-Mini bias settings; executor requires use_gate_bias=true, q_bias=false, o_bias=false"
+        )
+    if text.get("use_value_norm_no_gamma") is False or text.get("attn_res_normalize_values") is False:
+        raise ExportError(
+            "unsupported Inkling-2-Mini normalization flags; executor requires use_value_norm_no_gamma=true and attn_res_normalize_values=true"
+        )
+    optional_exact = (
+        ("n_layers_per_attn_res_block", INKLING2_MINI_ATTN_RES_BLOCK),
+        ("num_experts_per_tok", INKLING2_MINI_TOP_K),
+        ("n_shared_experts", 0),
+        ("unpadded_vocab_size", INKLING2_MINI_UNPADDED_VOCAB_SIZE),
+        ("log_scaling_n_floor", 8192),
+    )
+    for field, expected in optional_exact:
+        if field in text and int(text[field]) != expected:
+            raise ExportError(
+                f"unsupported Inkling-2-Mini text_config.{field} {text[field]}; executor requires {expected}"
+            )
+    optional_float = (
+        ("log_scaling_alpha", 0.1, 1e-6),
+        ("rms_norm_eps", 1e-6, 1e-6),
+        ("final_logit_softcapping", 30.0, 1e-6),
+        ("mlp_gate_softcap", 4.0, 1e-6),
+        ("mlp_up_softcap", 25.0, 1e-6),
+        ("route_scale", 8.0, 1e-6),
+        ("qk_l2_clip_threshold", 22.627417, 1e-5),
+        ("rel_l2_clip_threshold", 8.0, 1e-6),
+    )
+    for field, expected, rel_tol in optional_float:
+        if field in text and not math.isclose(float(text[field]), expected, rel_tol=rel_tol, abs_tol=1e-9):
+            raise ExportError(
+                f"unsupported Inkling-2-Mini text_config.{field} {text[field]}; executor requires {expected}"
+            )
+    mtp = config.get("mtp_config") or {}
+    if "target_layer_ids" in mtp:
+        taps = [int(v) for v in mtp["target_layer_ids"]]
+        if taps != INKLING2_MINI_DSPARK_TAP_VISITS:
+            raise ExportError(
+                f"unsupported Inkling-2-Mini mtp_config.target_layer_ids {taps}; "
+                f"executor requires {INKLING2_MINI_DSPARK_TAP_VISITS}"
+            )
+
+
+def _validate_mini_dspark_settings(
+    mtp,
+    *,
+    num_layers,
+    block_size,
+    num_visits,
+    hidden,
+    q_heads,
+    kv_heads,
+    head_dim,
+    inter,
+    markov_rank,
+    vocab_size,
+    swa_window,
+    target_layer_ids,
+    local_layer_ids,
+):
+    if target_layer_ids != INKLING2_MINI_DSPARK_TAP_VISITS:
+        raise ExportError(
+            f"unsupported Inkling-2-Mini mtp_config.target_layer_ids {target_layer_ids}; "
+            f"executor requires {INKLING2_MINI_DSPARK_TAP_VISITS}"
+        )
+    if swa_window != INKLING2_MINI_SLIDING_WINDOW:
+        raise ExportError(
+            f"unsupported Inkling-2-Mini mtp_config.sliding_window_size {swa_window}; "
+            f"executor requires {INKLING2_MINI_SLIDING_WINDOW}"
+        )
+    if local_layer_ids != INKLING2_MINI_DSPARK_LOCAL_LAYERS:
+        raise ExportError(
+            f"unsupported Inkling-2-Mini mtp_config.local_layer_ids {local_layer_ids}; "
+            f"executor requires {INKLING2_MINI_DSPARK_LOCAL_LAYERS}"
+        )
+    exact_checks = (
+        ("num_hidden_layers", num_layers, INKLING2_MINI_DSPARK_LAYERS),
+        ("block_size", block_size, INKLING2_MINI_DSPARK_BLOCK_SIZE),
+        ("target_visits", num_visits, INKLING2_MINI_NUM_VISITS),
+        ("hidden_size", hidden, INKLING2_MINI_HIDDEN_SIZE),
+        ("num_attention_heads", q_heads, INKLING2_MINI_HEADS),
+        ("num_key_value_heads", kv_heads, INKLING2_MINI_KV_HEADS),
+        ("head_dim", head_dim, INKLING2_MINI_HEAD_DIM),
+        ("intermediate_size", inter, INKLING2_MINI_DSPARK_INTERMEDIATE_SIZE),
+        ("markov_rank", markov_rank, INKLING2_MINI_DSPARK_MARKOV_RANK),
+        ("vocab_size", vocab_size, INKLING2_MINI_VOCAB_SIZE),
+    )
+    for field, actual, expected in exact_checks:
+        if actual != expected:
+            raise ExportError(
+                f"unsupported Inkling-2-Mini mtp_config.{field} {actual}; executor requires {expected}"
+            )
+    if "rms_norm_eps" in mtp and not math.isclose(float(mtp["rms_norm_eps"]), 1e-6, rel_tol=1e-6, abs_tol=1e-9):
+        raise ExportError(
+            f"unsupported Inkling-2-Mini mtp_config.rms_norm_eps {mtp['rms_norm_eps']}; executor requires 1e-6"
+        )
+    if "rope_theta" in mtp and not math.isclose(float(mtp["rope_theta"]), 1000000.0, rel_tol=1e-6, abs_tol=1e-9):
+        raise ExportError(
+            f"unsupported Inkling-2-Mini mtp_config.rope_theta {mtp['rope_theta']}; executor requires 1000000.0"
+        )
+
+
 def plan_target_manifest(config, entries, hf_quant_config=None, max_batch=32, max_spec=None):
     """Plan and verify every text tensor for an `inkling2_loop` package.
 
@@ -678,12 +877,40 @@ def plan_target_manifest(config, entries, hf_quant_config=None, max_batch=32, ma
     swa_visits = sum(1 for layer in schedule if is_local_layer(text, layer))
     global_visits = num_visits - swa_visits
     swa_window = int(text["sliding_window_size"])
+    if swa_window < 1:
+        raise ExportError(f"text_config.sliding_window_size must be >= 1, got {swa_window}")
     max_ctx = int(text.get("model_max_length") or text.get("max_position_embeddings") or 1048576)
+    swa_q_heads = int(text.get("swa_num_attention_heads", text["num_attention_heads"]))
     swa_kv_heads = int(text.get("swa_num_key_value_heads", text["num_key_value_heads"]))
     swa_head_dim = int(text.get("swa_head_dim", text["head_dim"]))
+    global_q_heads = int(text["num_attention_heads"])
     global_kv_heads = int(text["num_key_value_heads"])
     global_head_dim = int(text["head_dim"])
     kv_dim = global_kv_heads * global_head_dim
+
+    if num_layers == INKLING2_MINI_NUM_LAYERS and num_visits == INKLING2_MINI_NUM_VISITS:
+        _validate_mini_target_settings(
+            config,
+            text,
+            loop_cfg=loop_cfg,
+            swa_visits=swa_visits,
+            global_visits=global_visits,
+            swa_window=swa_window,
+            hidden=hidden,
+            vocab_size=vocab_size,
+            q_heads=global_q_heads,
+            kv_heads=global_kv_heads,
+            head_dim=global_head_dim,
+            swa_q_heads=swa_q_heads,
+            swa_kv_heads=swa_kv_heads,
+            swa_head_dim=swa_head_dim,
+            d_rel=d_rel,
+            rel_extent=rel_extent,
+            sconv_k=sconv_k,
+            experts=experts,
+            inter=inter,
+            use_gate_bias=use_gate_bias,
+        )
 
     states = (
         ("swa_key", "bf16", f"{max(swa_visits, 1)},{swa_window},{swa_kv_heads},{swa_head_dim}", "row-major"),
@@ -807,6 +1034,27 @@ def plan_dspark_manifest(config, mtp_entries, hf_quant_config=None, max_batch=32
     swa_layers = sum(1 for i in range(num_layers) if i in local_layer_ids)
     global_layers = num_layers - swa_layers
     swa_window = int(mtp["sliding_window_size"])
+    if swa_window < 1:
+        raise ExportError(f"mtp_config.sliding_window_size must be >= 1, got {swa_window}")
+    if (
+        num_layers == INKLING2_MINI_DSPARK_LAYERS and block_size == INKLING2_MINI_DSPARK_BLOCK_SIZE
+    ) or num_visits == INKLING2_MINI_NUM_VISITS:
+        _validate_mini_dspark_settings(
+            mtp,
+            num_layers=num_layers,
+            block_size=block_size,
+            num_visits=num_visits,
+            hidden=hidden,
+            q_heads=q_heads,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            inter=inter,
+            markov_rank=markov_rank,
+            vocab_size=vocab_size,
+            swa_window=swa_window,
+            target_layer_ids=target_layer_ids,
+            local_layer_ids=local_layer_ids,
+        )
     max_ctx = int(mtp.get("max_position_embeddings") or 1048576)
 
     states = (

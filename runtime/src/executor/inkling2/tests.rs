@@ -1115,6 +1115,13 @@ pub(crate) fn build_synthetic_inkling2_package_for_tests(checkpoint_dir: &Path) 
     build_synthetic_inkling2_package(checkpoint_dir)
 }
 
+pub(crate) fn build_synthetic_inkling2_package_with_spec_for_tests(
+    checkpoint_dir: &Path,
+    max_spec: u8,
+) -> Vec<u8> {
+    build_synthetic_inkling2_package_with_spec(checkpoint_dir, max_spec)
+}
+
 /// Builds a synthetic `sm80-exec/v3` `inkling2_loop` by-reference package with ALL 782
 /// canonical `model.llm.*` tensors (40 inline NVFP4 `weight_scale_2` + 742 `device_tensor`
 /// referencing a tiny 4 KiB checkpoint shard + `zero_tail_bytes`).
@@ -1123,6 +1130,14 @@ fn build_synthetic_inkling2_package(checkpoint_dir: &Path) -> Vec<u8> {
 }
 
 fn build_synthetic_inkling2_package_with_spec(checkpoint_dir: &Path, max_spec: u8) -> Vec<u8> {
+    build_synthetic_inkling2_package_custom(checkpoint_dir, max_spec, SLIDING_WINDOW)
+}
+
+fn build_synthetic_inkling2_package_custom(
+    checkpoint_dir: &Path,
+    max_spec: u8,
+    swa_window: usize,
+) -> Vec<u8> {
     const SHARD: &str = "model-00001-of-00001.safetensors";
     let shard_data = vec![0_u8; 4096];
     std::fs::write(checkpoint_dir.join(SHARD), &shard_data).unwrap();
@@ -1507,18 +1522,26 @@ fn build_synthetic_inkling2_package_with_spec(checkpoint_dir: &Path, max_spec: u
             "alignment 256".to_owned(),
             format!("file_bytes {file_bytes}"),
         ];
-        for (state_name, dt) in [
-            ("swa_key", "bf16"),
-            ("swa_value", "bf16"),
-            ("global_key", "bf16"),
-            ("global_value", "bf16"),
-            ("sconv_k", "f32"),
-            ("sconv_v", "f32"),
-            ("sconv_attn", "f32"),
-            ("sconv_mlp", "f32"),
-            ("position", "i64"),
+        for state_line in [
+            format!(
+                "state swa_key bf16 {NUM_SWA_VISITS},{swa_window},{KV_HEADS},{HEAD_DIM} row-major"
+            ),
+            format!(
+                "state swa_value bf16 {NUM_SWA_VISITS},{swa_window},{KV_HEADS},{HEAD_DIM} row-major"
+            ),
+            format!(
+                "state global_key bf16 {NUM_GLOBAL_VISITS},{MAX_CONTEXT_LIMIT},{KV_HEADS},{HEAD_DIM} row-major"
+            ),
+            format!(
+                "state global_value bf16 {NUM_GLOBAL_VISITS},{MAX_CONTEXT_LIMIT},{KV_HEADS},{HEAD_DIM} row-major"
+            ),
+            format!("state sconv_k f32 {NUM_VISITS},{KV_DIM},{SCONV_K} dim-major"),
+            format!("state sconv_v f32 {NUM_VISITS},{KV_DIM},{SCONV_K} dim-major"),
+            format!("state sconv_attn f32 {NUM_VISITS},{HIDDEN_SIZE},{SCONV_K} dim-major"),
+            format!("state sconv_mlp f32 {NUM_VISITS},{HIDDEN_SIZE},{SCONV_K} dim-major"),
+            "state position i64 1 row-major".to_owned(),
         ] {
-            lines.push(format!("state {state_name} {dt} 1 row-major"));
+            lines.push(state_line);
         }
         for tol in ["layer_output", "attention", "sconv", "logits"] {
             lines.push(format!("tolerance {tol} 0.02 0.02"));
@@ -3111,8 +3134,12 @@ fn check_swa_ring_rollback(grouped: bool) {
     assert_eq!(exec.committed_position(req).unwrap(), stride as i64 - 4);
     check_fork(&mut exec, stride - 3);
 
-    // Split wrap: two draft rows at the end of the ring and five at the start.
+    // Split wrap on padded ring: two draft rows at the end of the ring and five at the start.
+    // Because `swa_ring_stride == SLIDING_WINDOW + max_step_tokens`, every historical row
+    // overwritten by verify is already outside the live 1,024-token window of both the verify
+    // batch and every future query, so zero SWA KV backup/restore copies are needed.
     mock::clear_device_copies();
+    mock::clear_launches();
     exec.step_verify(&[Inkling2StepRequest {
         request: req,
         token_ids: vec![2; MAX_VERIFY_LEN],
@@ -3122,19 +3149,28 @@ fn check_swa_ring_rollback(grouped: bool) {
         .iter()
         .filter(|c| in_bak(c.destination))
         .count();
-    assert_eq!(bak_writes, NUM_SWA_VISITS * 4);
+    assert_eq!(bak_writes, 0);
 
-    // Accept one draft. The six rejected rows still span both sides of the wrap.
+    // Accept one draft. Six rejected rows span both sides of the wrap; `sconv4_commit_cuda`
+    // rolls back all 48 x 4 convolution windows with zero redundant SWA KV restores.
     mock::clear_device_copies();
+    mock::clear_launches();
     exec.commit(&[(req, 1)]).unwrap();
     assert_eq!(exec.committed_position(req).unwrap(), stride as i64 - 2);
     let restore_reads = mock::device_copies()
         .iter()
         .filter(|c| in_bak(c.source))
         .count();
-    assert_eq!(restore_reads, NUM_SWA_VISITS * 4);
+    assert_eq!(restore_reads, 0);
+    assert_eq!(
+        mock::launches()
+            .iter()
+            .filter(|l| l.name == "sconv4_commit_cuda")
+            .count(),
+        NUM_VISITS * 4
+    );
 
-    // The next verify scatters all seven draft rows at the start of the ring.
+    // The next verify scatters all seven draft rows at the start of the padded ring.
     mock::clear_device_copies();
     exec.step_verify(&[Inkling2StepRequest {
         request: req,
@@ -3145,22 +3181,186 @@ fn check_swa_ring_rollback(grouped: bool) {
         .iter()
         .filter(|c| in_bak(c.destination))
         .count();
-    assert_eq!(bak_writes_contig, NUM_SWA_VISITS * 2);
+    assert_eq!(bak_writes_contig, 0);
 
-    // Accept 2 draft tokens (keep = 3, rejected = 5: ring 2..=6 -> 80 restore copies of 5 rows).
+    // Accept 2 draft tokens (keep = 3, rejected = 5): zero SWA KV restores, full sconv4 commit.
     mock::clear_device_copies();
+    mock::clear_launches();
     exec.commit(&[(req, 2)]).unwrap();
     assert_eq!(exec.committed_position(req).unwrap(), stride as i64 + 1);
-    let restore_contig: Vec<_> = mock::device_copies()
+    let restore_contig = mock::device_copies()
         .iter()
         .filter(|c| in_bak(c.source))
-        .copied()
-        .collect();
-    assert_eq!(restore_contig.len(), NUM_SWA_VISITS * 2);
-    for copy in &restore_contig {
-        assert_eq!(copy.bytes, 5 * KV_DIM * 2);
-    }
+        .count();
+    assert_eq!(restore_contig, 0);
+    assert_eq!(
+        mock::launches()
+            .iter()
+            .filter(|l| l.name == "sconv4_commit_cuda")
+            .count(),
+        NUM_VISITS * 4
+    );
     check_fork(&mut exec, stride);
+}
+
+#[test]
+fn load_rejects_unsupported_mini_sliding_window_and_tap_visits() {
+    let ctx = mock_context();
+    let dir = TempDir::new("mini-settings-guard");
+    let kdirs = write_mock_kernel_packs(&dir.0, false);
+
+    // 1. Target manifest declaring a non-1024 SWA state window must be rejected at load.
+    let bad_window_pkg = build_synthetic_inkling2_package_custom(&dir.0, 7, 512);
+    let pkg = ExecutionPackage::parse(&bad_window_pkg)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let err = Inkling2Executor::load(&ctx, &pkg, &kdirs, mock_options(&dir.0))
+        .err()
+        .expect("non-1024 swa_key state window must be rejected");
+    assert!(
+        err.to_string().contains("512") && err.to_string().contains("1024"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Checkpoint config.json declaring sliding_window_size != 1024 must be rejected at load.
+    let valid_pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let valid_pkg = ExecutionPackage::parse(&valid_pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    std::fs::write(
+        dir.0.join("config.json"),
+        r#"{"text_config": {"sliding_window_size": 512}}"#,
+    )
+    .unwrap();
+    let err = Inkling2Executor::load(&ctx, &valid_pkg, &kdirs, mock_options(&dir.0))
+        .err()
+        .expect("non-1024 config.json sliding_window_size must be rejected");
+    assert!(err.to_string().contains("sliding_window_size 512"), "{err}");
+
+    // 3. Checkpoint config.json declaring non-default DSpark tap visits must be rejected at load.
+    std::fs::write(
+        dir.0.join("config.json"),
+        r#"{
+            "text_config": {"sliding_window_size": 1024},
+            "mtp_config": {
+                "sliding_window_size": 1024,
+                "local_layer_ids": [0, 2],
+                "target_layer_ids": [4, 22, 40, 48]
+            }
+        }"#,
+    )
+    .unwrap();
+    let mut tap_opts = mock_options(&dir.0);
+    tap_opts.capture_dspark_taps = true;
+    let err = Inkling2Executor::load(&ctx, &valid_pkg, &kdirs, tap_opts.clone())
+        .err()
+        .expect("non-default DSpark tap visits must be rejected");
+    assert!(err.to_string().contains("target_layer_ids"), "{err}");
+
+    // 4. Canonical Inkling-2-Mini settings load cleanly.
+    std::fs::write(
+        dir.0.join("config.json"),
+        r#"{
+            "text_config": {"sliding_window_size": 1024},
+            "mtp_config": {
+                "sliding_window_size": 1024,
+                "local_layer_ids": [0, 2],
+                "target_layer_ids": [5, 23, 41, 48]
+            }
+        }"#,
+    )
+    .unwrap();
+    let _exec = Inkling2Executor::load(&ctx, &valid_pkg, &kdirs, tap_opts).unwrap();
+}
+
+#[test]
+fn target_executor_recovers_staging_on_event_record_error_and_poisons_when_drain_fails() {
+    let ctx = mock_context();
+    let dir = TempDir::new("target-error-cleanup");
+    let kdirs = write_mock_kernel_packs(&dir.0, false);
+    let pkg_bytes = build_synthetic_inkling2_package(&dir.0);
+    let pkg = ExecutionPackage::parse(&pkg_bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let mut exec = Inkling2Executor::load(&ctx, &pkg, &kdirs, mock_options(&dir.0)).unwrap();
+    assert!(exec.is_healthy());
+
+    // Recoverable EventRecord error during step: drains stream so subsequent requests succeed.
+    let req0 = exec.admit().unwrap();
+    mock::fail_once(Operation::EventRecord);
+    let err = exec
+        .step(&[Inkling2StepRequest {
+            request: req0,
+            token_ids: vec![7],
+        }])
+        .err()
+        .expect("injected cuEventRecord failure");
+    assert!(err.to_string().contains("cuEventRecord"), "{err}");
+    assert!(exec.is_healthy());
+    exec.release(req0).unwrap();
+
+    for tok in [11, 12] {
+        let req = exec.admit().unwrap();
+        let out = exec
+            .step(&[Inkling2StepRequest {
+                request: req,
+                token_ids: vec![tok],
+            }])
+            .unwrap();
+        assert_eq!(out.tokens, 1);
+        assert_eq!(exec.committed_position(req).unwrap(), 0);
+        exec.release(req).unwrap();
+    }
+
+    // Recoverable EventRecord error during commit: drains commit staging cleanly.
+    let req_v = exec.admit().unwrap();
+    exec.step_verify(&[Inkling2StepRequest {
+        request: req_v,
+        token_ids: vec![13, 14],
+    }])
+    .unwrap();
+    mock::fail_once(Operation::EventRecord);
+    let err = exec.commit(&[(req_v, 0)]).unwrap_err();
+    assert!(err.to_string().contains("cuEventRecord"), "{err}");
+    assert!(exec.is_healthy());
+    exec.commit(&[(req_v, 0)]).unwrap();
+    assert_eq!(exec.committed_position(req_v).unwrap(), 0);
+    exec.release(req_v).unwrap();
+
+    // Unrecoverable cleanup failure (EventRecord + StreamSynchronize): executor becomes unhealthy.
+    let req_bad = exec.admit().unwrap();
+    mock::fail_once(Operation::EventRecord);
+    mock::fail_once(Operation::StreamSynchronize);
+    let err = exec
+        .step(&[Inkling2StepRequest {
+            request: req_bad,
+            token_ids: vec![15],
+        }])
+        .err()
+        .expect("injected cuEventRecord failure");
+    assert!(err.to_string().contains("cuEventRecord"), "{err}");
+    assert!(!exec.is_healthy());
+
+    mock::clear_calls();
+    let err = exec.admit().unwrap_err();
+    assert!(err.to_string().contains("unhealthy"), "{err}");
+    let err = exec
+        .step(&[Inkling2StepRequest {
+            request: req_bad,
+            token_ids: vec![16],
+        }])
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("unhealthy"), "{err}");
+    assert!(mock::calls().is_empty());
+
+    // Releasing an existing slot on an unhealthy executor still succeeds without CUDA calls.
+    exec.release(req_bad).unwrap();
+    assert_eq!(exec.active_slots(), 0);
+    assert!(mock::calls().is_empty());
 }
 
 #[test]
@@ -4191,18 +4391,26 @@ fn build_distinct_range_inkling2_package(
             "alignment 256".to_owned(),
             format!("file_bytes {file_bytes}"),
         ];
-        for (state_name, dt) in [
-            ("swa_key", "bf16"),
-            ("swa_value", "bf16"),
-            ("global_key", "bf16"),
-            ("global_value", "bf16"),
-            ("sconv_k", "f32"),
-            ("sconv_v", "f32"),
-            ("sconv_attn", "f32"),
-            ("sconv_mlp", "f32"),
-            ("position", "i64"),
+        for state_line in [
+            format!(
+                "state swa_key bf16 {NUM_SWA_VISITS},{SLIDING_WINDOW},{KV_HEADS},{HEAD_DIM} row-major"
+            ),
+            format!(
+                "state swa_value bf16 {NUM_SWA_VISITS},{SLIDING_WINDOW},{KV_HEADS},{HEAD_DIM} row-major"
+            ),
+            format!(
+                "state global_key bf16 {NUM_GLOBAL_VISITS},{MAX_CONTEXT_LIMIT},{KV_HEADS},{HEAD_DIM} row-major"
+            ),
+            format!(
+                "state global_value bf16 {NUM_GLOBAL_VISITS},{MAX_CONTEXT_LIMIT},{KV_HEADS},{HEAD_DIM} row-major"
+            ),
+            format!("state sconv_k f32 {NUM_VISITS},{KV_DIM},{SCONV_K} dim-major"),
+            format!("state sconv_v f32 {NUM_VISITS},{KV_DIM},{SCONV_K} dim-major"),
+            format!("state sconv_attn f32 {NUM_VISITS},{HIDDEN_SIZE},{SCONV_K} dim-major"),
+            format!("state sconv_mlp f32 {NUM_VISITS},{HIDDEN_SIZE},{SCONV_K} dim-major"),
+            "state position i64 1 row-major".to_owned(),
         ] {
-            lines.push(format!("state {state_name} {dt} 1 row-major"));
+            lines.push(state_line);
         }
         for tol in ["layer_output", "attention", "sconv", "logits"] {
             lines.push(format!("tolerance {tol} 0.02 0.02"));

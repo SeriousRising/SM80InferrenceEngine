@@ -17,11 +17,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::cuda::{Context, CublasLtTuning, DeviceBuffer};
-use crate::execution_package::{ExecutionPackage, ExecutionShape};
+use crate::execution_package::{
+    DType, ExecutionPackage, ExecutionShape, Layout, Manifest, ValidatedPackage,
+};
 use crate::executor::dspark::{
-    DSPARK_MAX_DRAFTS, DSPARK_NUM_TAPS, DSparkDraftRequest, DSparkDrafter, DSparkKernelDirs,
-    DSparkModelDims, DSparkOptions, DSparkUnembed, FoldedMarkovHead,
-    load_or_compute_folded_markov_head_verified, verify_dspark_greedy, verify_dspark_sampled,
+    DSPARK_HEAD_DIM, DSPARK_MAX_DRAFTS, DSPARK_NUM_KV_HEADS, DSPARK_NUM_TAPS,
+    DSPARK_SLIDING_WINDOW, DSparkDraftRequest, DSparkDrafter, DSparkKernelDirs, DSparkModelDims,
+    DSparkOptions, DSparkUnembed, FoldedMarkovHead, load_or_compute_folded_markov_head_verified,
+    verify_dspark_greedy, verify_dspark_sampled,
 };
 #[cfg(test)]
 use crate::executor::inkling2::read_unembed_host_bf16;
@@ -63,15 +66,92 @@ pub struct LoadedInkling2 {
     pub device: i32,
 }
 
+#[cfg(test)]
+thread_local! {
+    static EMBEDDED_PACKAGE_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Owns a read-only `MappedFile` alongside the [`ValidatedPackage`] verified once against
+/// that mapping, so multi-replica startup never rehashes embedded payloads per replica.
+struct MappedValidatedPackage {
+    // Field order is load-bearing: `validated` borrows from `_mapped`'s mmap region,
+    // so Rust drops `validated` before `_mapped` unmaps the memory.
+    validated: ValidatedPackage<'static>,
+    _mapped: Box<MappedFile>,
+}
+
+impl MappedValidatedPackage {
+    fn open_and_validate<F>(path: &Path, precheck: F) -> Result<Self, Box<dyn Error>>
+    where
+        F: FnOnce(&Manifest) -> Result<(), Box<dyn Error>>,
+    {
+        let mapped = Box::new(MappedFile::open(path)?);
+        let raw_bytes = mapped.bytes();
+        // SAFETY: `mapped` owns a read-only private `mmap` whose virtual address and length
+        // stay valid and immutable until `_mapped` drops. `validated` is declared before
+        // `_mapped` (so it drops first), and `validated()` only hands out borrows tied to `&self`.
+        let static_bytes: &'static [u8] =
+            unsafe { std::slice::from_raw_parts(raw_bytes.as_ptr(), raw_bytes.len()) };
+        let parsed = ExecutionPackage::parse(static_bytes)?;
+        precheck(parsed.manifest())?;
+        #[cfg(test)]
+        EMBEDDED_PACKAGE_VALIDATIONS.with(|count| count.set(count.get() + 1));
+        let validated = parsed.validate()?;
+        Ok(Self {
+            validated,
+            _mapped: mapped,
+        })
+    }
+
+    fn validated(&self) -> &ValidatedPackage<'_> {
+        &self.validated
+    }
+}
+
+fn validate_dspark_manifest_states(manifest: &Manifest) -> Result<(), Box<dyn Error>> {
+    let expected = [
+        2_u64,
+        DSPARK_SLIDING_WINDOW as u64,
+        DSPARK_NUM_KV_HEADS as u64,
+        DSPARK_HEAD_DIM as u64,
+    ];
+    for name in ["dspark_swa_key", "dspark_swa_value"] {
+        let state = manifest
+            .states
+            .iter()
+            .find(|state| state.name == name)
+            .ok_or_else(|| format!("DSpark package is missing required state {name}"))?;
+        let dims: Vec<u64> = state.shape.iter().map(|d| d.get()).collect();
+        if dims.len() == 4 && dims[1] != DSPARK_SLIDING_WINDOW as u64 {
+            return Err(format!(
+                "DSpark state {name} declares unsupported sliding window {}; DSparkDrafter requires {DSPARK_SLIDING_WINDOW}",
+                dims[1]
+            )
+            .into());
+        }
+        if state.dtype != DType::Bf16
+            || dims.as_slice() != expected
+            || state.layout != Layout::RowMajor
+        {
+            return Err(format!(
+                "DSpark state {name}: expected (Bf16, {expected:?}, RowMajor), got ({:?}, {dims:?}, {:?})",
+                state.dtype, state.layout
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Host-side resources opened, SHA-256-verified, and FP64-folded ONCE before launching
 /// one or more `Inkling2Executor` + `DSparkDrafter` GPU replicas (`--dp 1` or `--dp 2`).
 pub struct SharedInkling2Startup {
-    mapped_target: MappedFile,
+    target_package: MappedValidatedPackage,
     target_host_tensors: Option<Arc<HostTensors>>,
     verified_ranges: Arc<VerifiedDeviceRanges>,
     draft_vocab: Option<Arc<DraftVocab>>,
     draft_count: usize,
-    mapped_dspark: Option<MappedFile>,
+    dspark_package: Option<MappedValidatedPackage>,
     dspark_host_tensors: Option<Arc<HostTensors>>,
     precomputed_fold: Option<Arc<FoldedMarkovHead>>,
     /// Kept non-empty only when `draft_vocab.is_some()` so each replica can gather its
@@ -93,10 +173,10 @@ impl SharedInkling2Startup {
     }
 }
 
-/// Opens and SHA-256-verifies package headers, `HostTensors`, external checkpoint device
-/// ranges (via parallel 16-thread + AVX2 8-way `sha256_mb`), optional pruned `DraftVocab`,
-/// and (when `draft_count > 0`) computes or loads the parallel/disk-cached FP64 `MarkovHead`
-/// fold ONCE so `sm80-serve --dp 2` never duplicates CPU folding or checkpoint SHA-256 hashing.
+/// Opens and SHA-256-verifies package headers, embedded payloads, `HostTensors`, external
+/// checkpoint device ranges (via parallel 16-thread + AVX2 8-way `sha256_mb`), optional pruned
+/// `DraftVocab`, and (when `draft_count > 0`) computes or loads the parallel/disk-cached FP64
+/// `MarkovHead` fold ONCE so `sm80-serve --dp 2` never duplicates CPU folding or SHA-256 hashing.
 pub fn prepare_inkling2_shared_startup(
     config: &EngineConfig,
     defer_page_cache_drop: bool,
@@ -111,6 +191,15 @@ pub fn prepare_inkling2_shared_startup(
     let dspark_path = config.inkling2_dspark_package();
     if draft_count > 0 && dspark_path.is_none() {
         return Err("--dspark-drafts / --mtp requires --dspark-package (or --mtp-package)".into());
+    }
+    if draft_count > DSPARK_MAX_DRAFTS {
+        return Err(format!(
+            "configured DSpark draft_count={draft_count} exceeds maximum {DSPARK_MAX_DRAFTS}"
+        )
+        .into());
+    }
+    if let Some(dir) = config.options.host_dir.as_deref() {
+        inkling2::validate_checkpoint_config_dir(dir, draft_count > 0)?;
     }
 
     let draft_vocab = match &config.draft_vocab_file {
@@ -127,8 +216,34 @@ pub fn prepare_inkling2_shared_startup(
         None => None,
     };
 
-    let mapped_target = MappedFile::open(target_path)?;
-    let validated_target = ExecutionPackage::parse(mapped_target.bytes())?.validate()?;
+    let max_context = config.max_context();
+    let target_package = MappedValidatedPackage::open_and_validate(target_path, |manifest| {
+        match manifest.shape {
+            ExecutionShape::Inkling2Loop(shape)
+                if shape.first_layer == 0
+                    && shape.last_layer == (inkling2::NUM_LAYERS - 1) as u32
+                    && shape.num_visits == inkling2::NUM_VISITS as u32 =>
+            {
+                inkling2::validate_target_manifest_states(manifest, max_context)?;
+                let target_max_spec =
+                    usize::from(shape.max_speculative_tokens).min(inkling2::MAX_SPEC_TOKENS);
+                if draft_count > target_max_spec {
+                    return Err(format!(
+                        "configured DSpark draft_count={draft_count} requires {} verify rows per request, exceeding target package max_spec={target_max_spec} (max_verify_len={}); re-export the target package with --max-spec >= {draft_count} or lower --dspark-drafts",
+                        draft_count + 1,
+                        target_max_spec + 1,
+                    )
+                    .into());
+                }
+                Ok(())
+            }
+            other => Err(format!(
+                "Inkling-2 target package requires shape inkling2_loop 0..23 visits 48, got {other:?}"
+            )
+            .into()),
+        }
+    })?;
+    let validated_target = target_package.validated();
     let target_host_tensors = open_package_host_tensors(
         validated_target.manifest(),
         config.options.host_dir.as_deref(),
@@ -139,11 +254,31 @@ pub fn prepare_inkling2_shared_startup(
         host.preverify_device_ranges_into(&mut verified)?;
     }
 
-    let (mapped_dspark, dspark_host_tensors, precomputed_fold, unembed_host_for_pruned) =
+    let (dspark_package, dspark_host_tensors, precomputed_fold, unembed_host_for_pruned) =
         if draft_count > 0 {
             let dspark_pkg_path = dspark_path.expect("checked above");
-            let mapped = MappedFile::open(dspark_pkg_path)?;
-            let validated_dspark = ExecutionPackage::parse(mapped.bytes())?.validate()?;
+            let dspark_pkg = MappedValidatedPackage::open_and_validate(
+                dspark_pkg_path,
+                |manifest| match manifest.shape {
+                    ExecutionShape::Inkling2DSpark(shape) => {
+                        let dspark_max_drafts = usize::from(shape.block_size.saturating_sub(1));
+                        if draft_count > dspark_max_drafts {
+                            return Err(format!(
+                                "configured DSpark draft_count={draft_count} exceeds DSpark package block_size={} limit ({dspark_max_drafts})",
+                                shape.block_size
+                            )
+                            .into());
+                        }
+                        validate_dspark_manifest_states(manifest)?;
+                        Ok(())
+                    }
+                    other => Err(format!(
+                        "DSpark package requires shape inkling2_dspark, got {other:?}"
+                    )
+                    .into()),
+                },
+            )?;
+            let validated_dspark = dspark_pkg.validated();
             let dspark_host = open_package_host_tensors(
                 validated_dspark.manifest(),
                 config.options.host_dir.as_deref(),
@@ -155,13 +290,13 @@ pub fn prepare_inkling2_shared_startup(
             // `prepare_inkling2_shared_startup` so subsequent replica GPU uploads read warm
             // RAM pages; `drop_device_only_page_cache()` releases them once loading finishes.
             let unembed_host = read_unembed_host_bf16_verified(
-                &validated_target,
+                validated_target,
                 target_host_tensors.as_deref(),
                 Some(&verified),
                 true,
             )?;
             let fold = load_or_compute_folded_markov_head_verified(
-                &validated_dspark,
+                validated_dspark,
                 dspark_host.as_deref(),
                 &unembed_host,
                 &DSparkModelDims::INKLING2_MINI,
@@ -176,18 +311,18 @@ pub fn prepare_inkling2_shared_startup(
                 drop(unembed_host);
                 Vec::new()
             };
-            (Some(mapped), dspark_host, Some(fold), keep_unembed)
+            (Some(dspark_pkg), dspark_host, Some(fold), keep_unembed)
         } else {
             (None, None, None, Vec::new())
         };
 
     Ok(SharedInkling2Startup {
-        mapped_target,
+        target_package,
         target_host_tensors,
         verified_ranges: Arc::new(verified),
         draft_vocab,
         draft_count,
-        mapped_dspark,
+        dspark_package,
         dspark_host_tensors,
         precomputed_fold,
         unembed_host_for_pruned,
@@ -290,13 +425,45 @@ pub fn load_inkling2_engine_shared(
     save_cublaslt_tuning: bool,
     defer_page_cache_drop: bool,
 ) -> Result<LoadedInkling2, Box<dyn Error>> {
+    let context: &'static Context = Box::leak(Box::new(Context::new(device)?));
+    let (executor, drafter) = load_inkling2_replica_on_context(
+        context,
+        config,
+        shared,
+        device,
+        max_slots,
+        save_cublaslt_tuning,
+        defer_page_cache_drop,
+        false,
+    )?;
+    Ok(LoadedInkling2 {
+        executor,
+        drafter,
+        draft_vocab: shared.draft_vocab.clone(),
+        draft_count: shared.draft_count,
+        device,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_inkling2_replica_on_context<'ctx>(
+    context: &'ctx Context,
+    config: &EngineConfig,
+    shared: &SharedInkling2Startup,
+    device: i32,
+    max_slots: usize,
+    save_cublaslt_tuning: bool,
+    defer_page_cache_drop: bool,
+    use_mock_blas: bool,
+) -> Result<(Inkling2Executor<'ctx>, Option<DSparkDrafter<'ctx>>), Box<dyn Error>> {
+    #[cfg(not(test))]
+    let _ = use_mock_blas;
     let kernel_dirs = config
         .inkling2_kernel_dirs()
         .map_err(Box::<dyn Error>::from)?;
     let draft_count = shared.draft_count;
     let draft_vocab = shared.draft_vocab.clone();
 
-    let context: &'static Context = Box::leak(Box::new(Context::new(device)?));
     let info = context.device_info();
     if (info.compute_capability_major, info.compute_capability_minor) != (8, 0) {
         return Err(format!("device {} is not SM80", info.ordinal).into());
@@ -315,18 +482,20 @@ pub fn load_inkling2_engine_shared(
         None => None,
     };
 
-    let validated_target = ExecutionPackage::parse(shared.mapped_target.bytes())?.validate()?;
+    let validated_target = shared.target_package.validated();
     let exec_options = Inkling2ExecutorOptions {
         cublaslt_tuning,
         host_tensors: shared.target_host_tensors.clone(),
         verified_ranges: Some(Arc::clone(&shared.verified_ranges)),
         defer_page_cache_drop,
+        #[cfg(test)]
+        use_mock_blas,
         ..inkling2_executor_options(config, max_slots, draft_count)
     };
     let max_context = exec_options.max_context;
     let max_step_tokens = exec_options.max_step_tokens;
 
-    let executor = Inkling2Executor::load(context, &validated_target, &kernel_dirs, exec_options)?;
+    let executor = Inkling2Executor::load(context, validated_target, &kernel_dirs, exec_options)?;
     if config.inkling_fused_proj && !executor.fused_projections_active() {
         return Err(format!(
             "--inkling-fused-proj was requested, but {} lacks the 4 IK3 fused/epilogue kernels; rebuild inkling_ops_cuda",
@@ -364,11 +533,11 @@ pub fn load_inkling2_engine_shared(
     }
 
     let drafter = if draft_count > 0 {
-        let mapped_dspark = shared
-            .mapped_dspark
+        let validated_dspark = shared
+            .dspark_package
             .as_ref()
-            .expect("mapped_dspark prepared when draft_count > 0");
-        let validated_dspark = ExecutionPackage::parse(mapped_dspark.bytes())?.validate()?;
+            .expect("dspark_package prepared when draft_count > 0")
+            .validated();
         let dspark_dirs = DSparkKernelDirs {
             attn_dir: kernel_dirs.inkling_attn_cuda.clone(),
             ops_dir: kernel_dirs.inkling_ops_cuda.clone(),
@@ -390,6 +559,8 @@ pub fn load_inkling2_engine_shared(
             fold_cache_dir: config.dspark_fold_cache.clone(),
             cuda_graph: config.dspark_cuda_graph && !config.options.kernel_timing,
             defer_page_cache_drop,
+            #[cfg(test)]
+            mock_cublas: use_mock_blas,
             ..DSparkOptions::default()
         };
         let shared_device = if draft_vocab.is_none() {
@@ -399,7 +570,7 @@ pub fn load_inkling2_engine_shared(
         };
         let drafter = DSparkDrafter::load(
             context,
-            &validated_dspark,
+            validated_dspark,
             &dspark_dirs,
             DSparkUnembed {
                 host_bf16: &shared.unembed_host_for_pruned,
@@ -417,13 +588,7 @@ pub fn load_inkling2_engine_shared(
         None
     };
 
-    Ok(LoadedInkling2 {
-        executor,
-        drafter,
-        draft_vocab,
-        draft_count,
-        device,
-    })
+    Ok((executor, drafter))
 }
 
 /// Loads a single-GPU `inkling2_loop` target executor and optional `inkling2_dspark` drafter
@@ -558,6 +723,14 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
                         DSPARK_MAX_DRAFTS.min(d.options().max_drafts)
                     )));
                 }
+                let target_max_spec = executor.max_speculative_tokens();
+                if draft_count > target_max_spec {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "DSpark draft_count={draft_count} requires {} verify rows per request, exceeding target package max_spec={target_max_spec} (max_verify_len={})",
+                        draft_count + 1,
+                        executor.max_verify_len(),
+                    )));
+                }
                 if !executor.options().capture_dspark_taps {
                     return Err(ExecutorError::InvalidBatch(
                         "DSparkDrafter requires Inkling2ExecutorOptions::capture_dspark_taps=true"
@@ -666,6 +839,7 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
         if let Some(drafter) = &self.drafter {
             drafter.check_not_poisoned().map_err(internal_err)?;
         }
+        self.executor.check_not_poisoned().map_err(internal_err)?;
         Ok(())
     }
 
@@ -724,7 +898,8 @@ impl<'ctx> Inkling2BatchBackend<'ctx> {
                 self.slot_retired[slot] = true;
             }
             // A failed handoff can leave either stream using the shared tap buffers.
-            if self.executor.synchronize_stream().is_err() {
+            if let Err(err) = self.executor.synchronize_stream() {
+                self.executor.poison(err.to_string());
                 drafter.poison();
             }
             drafter.drain_after_error();
@@ -2936,6 +3111,479 @@ mod tests {
                     if name == "fuse_weight"
             ),
             "expected HashMismatch(fuse_weight), got {err:?}"
+        );
+    }
+
+    /// Builds a synthetic DSpark package with one inline embedded tensor (`fuse_weight`) and
+    /// external references for the remaining 53 tensors, plus a configurable SWA window.
+    fn build_synthetic_dspark_embedded_package(
+        checkpoint_dir: &Path,
+        swa_window: usize,
+    ) -> Vec<u8> {
+        const SHARD: &str = "mtp.safetensors";
+        let shard_data = vec![0_u8; 4096];
+        std::fs::write(checkpoint_dir.join(SHARD), &shard_data).unwrap();
+        let range_256_sha = sha256(&shard_data[..256]).hex();
+
+        let h = DSPARK_HIDDEN_SIZE as u64;
+        let q = (DSPARK_NUM_HEADS * DSPARK_HEAD_DIM) as u64;
+        let kv = (DSPARK_NUM_KV_HEADS * DSPARK_HEAD_DIM) as u64;
+        let inter = DSPARK_INTERMEDIATE_SIZE as u64;
+        let hd = DSPARK_HEAD_DIM as u64;
+        let rank = DSPARK_MARKOV_RANK as u64;
+        let rnn_out = 3 * rank;
+        let rnn_in = 2 * rank + 2 * h;
+
+        let fuse_payload = vec![0_u8; (DSPARK_NUM_LAYERS + 1) * DSPARK_NUM_TAPS * 2];
+        let fuse_sha = sha256(&fuse_payload).hex();
+
+        let mut dev_tensors: Vec<(String, Vec<u64>)> = Vec::with_capacity(53);
+        dev_tensors.push(("mask_embed".to_owned(), vec![h]));
+        dev_tensors.push(("norm.weight".to_owned(), vec![h]));
+        for l in 0..DSPARK_NUM_LAYERS {
+            let p = format!("layers.{l}");
+            dev_tensors.push((format!("{p}.dflare_norm.weight"), vec![h]));
+            dev_tensors.push((format!("{p}.input_layernorm.weight"), vec![h]));
+            dev_tensors.push((format!("{p}.post_attention_layernorm.weight"), vec![h]));
+            dev_tensors.push((format!("{p}.self_attn.q_proj.weight"), vec![q, h]));
+            dev_tensors.push((format!("{p}.self_attn.k_proj.weight"), vec![kv, h]));
+            dev_tensors.push((format!("{p}.self_attn.v_proj.weight"), vec![kv, h]));
+            dev_tensors.push((format!("{p}.self_attn.k_proj_ctx.weight"), vec![kv, h]));
+            dev_tensors.push((format!("{p}.self_attn.v_proj_ctx.weight"), vec![kv, h]));
+            dev_tensors.push((format!("{p}.self_attn.o_proj.weight"), vec![h, q]));
+            dev_tensors.push((format!("{p}.self_attn.q_norm.weight"), vec![hd]));
+            dev_tensors.push((format!("{p}.self_attn.k_norm.weight"), vec![hd]));
+            dev_tensors.push((format!("{p}.self_attn.k_norm_ctx.weight"), vec![hd]));
+            dev_tensors.push((format!("{p}.mlp.gate_proj.weight"), vec![inter, h]));
+            dev_tensors.push((format!("{p}.mlp.up_proj.weight"), vec![inter, h]));
+            dev_tensors.push((format!("{p}.mlp.down_proj.weight"), vec![h, inter]));
+        }
+        dev_tensors.push(("markov_head.dflare_norm.weight".to_owned(), vec![h]));
+        dev_tensors.push((
+            "markov_head.markov_w1.weight".to_owned(),
+            vec![DSPARK_VOCAB_SIZE as u64, rank],
+        ));
+        dev_tensors.push((
+            "markov_head.rnn_proj.weight".to_owned(),
+            vec![rnn_out, rnn_in],
+        ));
+        dev_tensors.push(("markov_head.rnn_proj.bias".to_owned(), vec![rnn_out]));
+        dev_tensors.push(("markov_head.hidden_out.weight".to_owned(), vec![h, rank]));
+        dev_tensors.push(("markov_head.hidden_out.bias".to_owned(), vec![h]));
+        assert_eq!(dev_tensors.len(), 53);
+
+        let zero_sha = "0".repeat(64);
+        let mut fuse_offset = 0_u64;
+        let mut file_bytes = 0_u64;
+        let header = loop {
+            let mut lines = vec![
+                FORMAT_VERSION_V3.to_owned(),
+                "model thinkingmachines/Inkling-2-Mini".to_owned(),
+                format!("config_sha256 {zero_sha}"),
+                format!("checkpoint {SHARD} {}", sha256(&shard_data).hex()),
+                format!("kernel inkling2-dspark synthetic {zero_sha}"),
+                "exporter export_inkling2.py v3".to_owned(),
+                format!(
+                    "shape inkling2_dspark layers {DSPARK_NUM_LAYERS} block {DSPARK_BLOCK_SIZE} batch 1..32"
+                ),
+                format!("alignment {TENSOR_ALIGNMENT}"),
+                format!("file_bytes {file_bytes}"),
+                format!(
+                    "state dspark_swa_key bf16 2,{swa_window},{DSPARK_NUM_KV_HEADS},{DSPARK_HEAD_DIM} row-major"
+                ),
+                format!(
+                    "state dspark_swa_value bf16 2,{swa_window},{DSPARK_NUM_KV_HEADS},{DSPARK_HEAD_DIM} row-major"
+                ),
+                format!(
+                    "state dspark_global_key bf16 1,1048576,{DSPARK_NUM_KV_HEADS},{DSPARK_HEAD_DIM} row-major"
+                ),
+                format!(
+                    "state dspark_global_value bf16 1,1048576,{DSPARK_NUM_KV_HEADS},{DSPARK_HEAD_DIM} row-major"
+                ),
+                "state position i64 1 row-major".to_owned(),
+                "tolerance layer_output 0.02 0.02".to_owned(),
+                "tolerance logits 0.05 0.05".to_owned(),
+                "tensor_count 1".to_owned(),
+                format!(
+                    "tensor fuse_weight bf16 {},{} row-major {fuse_offset} {} {fuse_sha}",
+                    DSPARK_NUM_LAYERS + 1,
+                    DSPARK_NUM_TAPS,
+                    fuse_payload.len(),
+                ),
+            ];
+            for (name, shape) in &dev_tensors {
+                let shape_s = shape
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let total_bytes: u64 = shape.iter().product::<u64>() * 2;
+                let zero_tail = total_bytes - 256;
+                lines.push(format!(
+                    "device_tensor {name} bf16 {shape_s} row-major 1 {zero_tail}"
+                ));
+                lines.push(format!("device_range {name} {SHARD} 0 256 {range_256_sha}"));
+            }
+            lines.push("provenance fuse_weight copy fuse_weight".to_owned());
+            for (name, _) in &dev_tensors {
+                lines.push(format!("provenance {name} host-copy {name}"));
+            }
+            lines.push("end".to_owned());
+            let mut text = lines.join("\n");
+            text.push('\n');
+            let next_off = (text.len() as u64).next_multiple_of(TENSOR_ALIGNMENT);
+            let next_total = next_off + fuse_payload.len() as u64;
+            if next_off == fuse_offset && next_total == file_bytes {
+                break text;
+            }
+            fuse_offset = next_off;
+            file_bytes = next_total;
+        };
+
+        let mut bytes = vec![0_u8; file_bytes as usize];
+        bytes[..header.len()].copy_from_slice(header.as_bytes());
+        bytes[fuse_offset as usize..fuse_offset as usize + fuse_payload.len()]
+            .copy_from_slice(&fuse_payload);
+        bytes
+    }
+
+    #[test]
+    fn mock_cuda_target_event_record_error_recovers_or_marks_unhealthy() {
+        use cuda_mock::Operation::{EventRecord, StreamSynchronize};
+
+        cuda_mock::reset();
+        blas_mock::reset();
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let tmp = TempDir::new("target-event-record-recovery");
+        let backend = load_mock_backend(&ctx, &tmp.0, 2, 0, false);
+        let mut engine = Inkling2Engine::from_backend(backend, 16, 128);
+
+        // Inject one cuEventRecord failure during target generate; staging must be drained so
+        // two subsequent independent 1-token requests both succeed cleanly.
+        cuda_mock::fail_once(EventRecord);
+        let mut emitted = Vec::new();
+        let err = engine
+            .generate(&[10], 1, &[999], &mut |batch| {
+                emitted.extend_from_slice(batch);
+                true
+            })
+            .unwrap_err();
+        assert!(err.message.contains("cuEventRecord"), "{}", err.message);
+        assert!(emitted.is_empty());
+        assert!(engine.backend.executor().is_healthy());
+        assert_eq!(engine.backend.executor().active_slots(), 0);
+
+        for prompt in [&[20_i64][..], &[30_i64][..]] {
+            let mut out = Vec::new();
+            let outcome = engine
+                .generate(prompt, 1, &[999], &mut |batch| {
+                    out.extend_from_slice(batch);
+                    true
+                })
+                .unwrap();
+            assert_eq!(outcome, GenerateOutcome::Finished { stop: false });
+            assert_eq!(out.len(), 1);
+            assert_eq!(engine.backend.executor().active_slots(), 0);
+        }
+
+        // Inject an unrecoverable cleanup failure (EventRecord + StreamSynchronize):
+        // executor must be marked unhealthy and reject subsequent requests with zero CUDA calls.
+        cuda_mock::fail_once(EventRecord);
+        cuda_mock::fail_once(StreamSynchronize);
+        let err = engine
+            .generate(&[40], 1, &[999], &mut |_| true)
+            .unwrap_err();
+        assert!(err.message.contains("cuEventRecord"), "{}", err.message);
+        assert!(!engine.backend.executor().is_healthy());
+        assert_eq!(engine.backend.executor().active_slots(), 0);
+
+        cuda_mock::clear_calls();
+        let err = engine
+            .generate(&[41], 1, &[999], &mut |_| true)
+            .unwrap_err();
+        assert_eq!(err.status, 500);
+        assert!(err.message.contains("unhealthy"), "{}", err.message);
+        assert!(cuda_mock::calls().is_empty());
+    }
+
+    #[test]
+    fn incompatible_target_max_spec_rejected_at_shared_startup_and_direct_backend_construction() {
+        cuda_mock::reset();
+        blas_mock::reset();
+        let ctx = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let tmp = TempDir::new("max-spec-validation");
+        let kernels_root = tmp.0.join("kernels");
+        let ckpt = tmp.0.join("ckpt");
+        std::fs::create_dir_all(&ckpt).unwrap();
+
+        let kernel_dirs = inkling2_tests::write_mock_kernel_packs_with_dspark(&kernels_root);
+        let target_spec1_bytes =
+            inkling2_tests::build_synthetic_inkling2_package_with_spec_for_tests(&ckpt, 1);
+        let dspark_pkg_bytes = build_synthetic_dspark_ref_package(&ckpt);
+        let target_pkg_path = tmp.0.join("target.spec1.qep");
+        let dspark_pkg_path = tmp.0.join("dspark.ref.qep");
+        std::fs::write(&target_pkg_path, &target_spec1_bytes).unwrap();
+        std::fs::write(&dspark_pkg_path, &dspark_pkg_bytes).unwrap();
+
+        let vocab_path = tmp.0.join("draft_vocab_64.json");
+        let ids_json: Vec<String> = (0..64).map(|i| i.to_string()).collect();
+        std::fs::write(&vocab_path, format!("[{}]", ids_json.join(","))).unwrap();
+
+        // 1. Shared startup preparation rejects dspark_drafts=3 against target max_spec=1.
+        let mut cfg = EngineConfig::default();
+        cfg.rank0_package = Some(target_pkg_path);
+        cfg.dspark_package = Some(dspark_pkg_path);
+        cfg.dspark_drafts = Some(3);
+        cfg.draft_vocab_file = Some(vocab_path);
+        cfg.kernels = Some(kernels_root);
+        cfg.options.host_dir = Some(ckpt.clone());
+
+        let err = prepare_inkling2_shared_startup(&cfg, true)
+            .err()
+            .expect("dspark_drafts=3 must be rejected against max_spec=1 target");
+        assert!(
+            err.to_string().contains("max_spec=1") && err.to_string().contains("draft_count=3"),
+            "unexpected error: {err}"
+        );
+
+        // Compatible dspark_drafts=1 passes shared startup.
+        cfg.dspark_drafts = Some(1);
+        let _shared_ok = prepare_inkling2_shared_startup(&cfg, true).unwrap();
+
+        // 2. Direct Inkling2BatchBackend::new rejects draft_count=3 against max_spec=1 target.
+        let validated_target = ExecutionPackage::parse(&target_spec1_bytes)
+            .unwrap()
+            .validate()
+            .unwrap();
+        let target_host =
+            open_package_host_tensors(validated_target.manifest(), Some(&ckpt)).unwrap();
+        let validated_dspark = ExecutionPackage::parse(&dspark_pkg_bytes)
+            .unwrap()
+            .validate()
+            .unwrap();
+        let dspark_host =
+            open_package_host_tensors(validated_dspark.manifest(), Some(&ckpt)).unwrap();
+        let unembed_host =
+            read_unembed_host_bf16(&validated_target, target_host.as_deref()).unwrap();
+        let vocab = Arc::new(DraftVocab::new((0..64).collect()).unwrap());
+        let dspark_dirs = DSparkKernelDirs {
+            attn_dir: kernel_dirs.inkling_attn_cuda.clone(),
+            ops_dir: kernel_dirs.inkling_ops_cuda.clone(),
+        };
+
+        let make_pair = |max_drafts: usize| {
+            let executor = Inkling2Executor::load(
+                &ctx,
+                &validated_target,
+                &kernel_dirs,
+                Inkling2ExecutorOptions {
+                    max_slots: 2,
+                    max_context: 128,
+                    max_step_tokens: 64,
+                    capture_dspark_taps: true,
+                    host_dir: Some(ckpt.clone()),
+                    host_tensors: target_host.clone(),
+                    use_mock_blas: true,
+                    ..Inkling2ExecutorOptions::default()
+                },
+            )
+            .unwrap();
+            let drafter = DSparkDrafter::load(
+                &ctx,
+                &validated_dspark,
+                &dspark_dirs,
+                DSparkUnembed {
+                    host_bf16: &unembed_host,
+                    shared_device: None,
+                },
+                DSparkOptions {
+                    max_slots: 2,
+                    max_context: 128,
+                    max_batch: 2,
+                    max_drafts,
+                    draft_vocab: Some(Arc::clone(&vocab)),
+                    host_tensors: dspark_host.clone(),
+                    max_absorb_tokens: 64,
+                    cublas_workspace_bytes: 1 << 20,
+                    mock_cublas: true,
+                    ..DSparkOptions::default()
+                },
+            )
+            .unwrap();
+            (executor, drafter)
+        };
+
+        let (executor, drafter) = make_pair(3);
+        let err = Inkling2BatchBackend::new(executor, Some(drafter), 3)
+            .err()
+            .expect("direct Inkling2BatchBackend::new must reject draft_count=3 on max_spec=1");
+        assert!(
+            err.to_string().contains("max_spec=1") && err.to_string().contains("draft_count=3"),
+            "unexpected error: {err}"
+        );
+
+        let (executor, drafter) = make_pair(1);
+        let backend = Inkling2BatchBackend::new(executor, Some(drafter), 1).unwrap();
+        assert_eq!(backend.draft_count(), 1);
+    }
+
+    #[test]
+    fn shared_startup_rejects_unsupported_mini_window_and_tap_visits() {
+        cuda_mock::reset();
+        blas_mock::reset();
+        let tmp = TempDir::new("shared-startup-mini-settings");
+        let kernels_root = tmp.0.join("kernels");
+        let ckpt = tmp.0.join("ckpt");
+        std::fs::create_dir_all(&ckpt).unwrap();
+
+        let _kernel_dirs = inkling2_tests::write_mock_kernel_packs_with_dspark(&kernels_root);
+        let target_pkg_bytes = inkling2_tests::build_synthetic_inkling2_package_for_tests(&ckpt);
+        let bad_dspark_window = build_synthetic_dspark_embedded_package(&ckpt, 512);
+        let good_dspark = build_synthetic_dspark_embedded_package(&ckpt, DSPARK_SLIDING_WINDOW);
+        let target_pkg_path = tmp.0.join("target.qep");
+        let bad_dspark_path = tmp.0.join("dspark.win512.qep");
+        let good_dspark_path = tmp.0.join("dspark.good.qep");
+        std::fs::write(&target_pkg_path, &target_pkg_bytes).unwrap();
+        std::fs::write(&bad_dspark_path, &bad_dspark_window).unwrap();
+        std::fs::write(&good_dspark_path, &good_dspark).unwrap();
+
+        let vocab_path = tmp.0.join("draft_vocab_64.json");
+        let ids_json: Vec<String> = (0..64).map(|i| i.to_string()).collect();
+        std::fs::write(&vocab_path, format!("[{}]", ids_json.join(","))).unwrap();
+
+        let mut cfg = EngineConfig::default();
+        cfg.rank0_package = Some(target_pkg_path);
+        cfg.dspark_package = Some(bad_dspark_path);
+        cfg.dspark_drafts = Some(2);
+        cfg.draft_vocab_file = Some(vocab_path);
+        cfg.kernels = Some(kernels_root);
+        cfg.options.host_dir = Some(ckpt.clone());
+
+        let err = prepare_inkling2_shared_startup(&cfg, true)
+            .err()
+            .expect("non-1024 DSpark SWA state must be rejected");
+        assert!(err.to_string().contains("512"), "{err}");
+
+        cfg.dspark_package = Some(good_dspark_path);
+        std::fs::write(
+            ckpt.join("config.json"),
+            r#"{
+                "text_config": {"sliding_window_size": 1024},
+                "mtp_config": {
+                    "sliding_window_size": 1024,
+                    "local_layer_ids": [0, 2],
+                    "target_layer_ids": [4, 22, 40, 48]
+                }
+            }"#,
+        )
+        .unwrap();
+        let err = prepare_inkling2_shared_startup(&cfg, true)
+            .err()
+            .expect("non-default tap visits in config.json must be rejected");
+        assert!(err.to_string().contains("target_layer_ids"), "{err}");
+    }
+
+    #[test]
+    fn shared_startup_hashes_embedded_weights_once_across_replicas_and_catches_tampering() {
+        cuda_mock::reset();
+        blas_mock::reset();
+        let ctx0 = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let ctx1 = Context::with_driver(cuda_mock::driver(), 0).unwrap();
+        let tmp = TempDir::new("shared-startup-single-hash");
+        let kernels_root = tmp.0.join("kernels");
+        let ckpt = tmp.0.join("ckpt");
+        std::fs::create_dir_all(&ckpt).unwrap();
+
+        let _kernel_dirs = inkling2_tests::write_mock_kernel_packs_with_dspark(&kernels_root);
+        let target_pkg_bytes = inkling2_tests::build_synthetic_inkling2_package_for_tests(&ckpt);
+        let dspark_pkg_bytes =
+            build_synthetic_dspark_embedded_package(&ckpt, DSPARK_SLIDING_WINDOW);
+        let target_pkg_path = tmp.0.join("target.emb.qep");
+        let dspark_pkg_path = tmp.0.join("dspark.emb.qep");
+        std::fs::write(&target_pkg_path, &target_pkg_bytes).unwrap();
+        std::fs::write(&dspark_pkg_path, &dspark_pkg_bytes).unwrap();
+
+        let vocab_path = tmp.0.join("draft_vocab_64.json");
+        let ids_json: Vec<String> = (0..64).map(|i| i.to_string()).collect();
+        std::fs::write(&vocab_path, format!("[{}]", ids_json.join(","))).unwrap();
+
+        let mut cfg = EngineConfig::default();
+        cfg.rank0_package = Some(target_pkg_path.clone());
+        cfg.dspark_package = Some(dspark_pkg_path.clone());
+        cfg.dspark_drafts = Some(2);
+        cfg.draft_vocab_file = Some(vocab_path);
+        cfg.kernels = Some(kernels_root);
+        cfg.options.host_dir = Some(ckpt.clone());
+        cfg.options.max_context = Some(128);
+        cfg.prefill_chunk = 64;
+
+        EMBEDDED_PACKAGE_VALIDATIONS.with(|count| count.set(0));
+        let shared = prepare_inkling2_shared_startup(&cfg, true).unwrap();
+        assert_eq!(
+            EMBEDDED_PACKAGE_VALIDATIONS.with(|count| count.get()),
+            2,
+            "shared startup must validate target and dspark embedded payloads exactly once"
+        );
+        assert!(
+            !shared
+                .target_package
+                .validated()
+                .manifest()
+                .tensors
+                .is_empty()
+        );
+        assert!(
+            !shared
+                .dspark_package
+                .as_ref()
+                .unwrap()
+                .validated()
+                .manifest()
+                .tensors
+                .is_empty()
+        );
+
+        // Load two replicas from the shared validated mappings: zero additional embedded hashes.
+        let (exec0, draft0) =
+            load_inkling2_replica_on_context(&ctx0, &cfg, &shared, 0, 2, false, true, true)
+                .unwrap();
+        let (exec1, draft1) =
+            load_inkling2_replica_on_context(&ctx1, &cfg, &shared, 1, 2, false, true, true)
+                .unwrap();
+        assert_eq!(
+            EMBEDDED_PACKAGE_VALIDATIONS.with(|count| count.get()),
+            2,
+            "replica loads must reuse shared validated mappings without rehashing embedded weights"
+        );
+        assert!(draft0.is_some() && draft1.is_some());
+        drop((exec0, draft0, exec1, draft1));
+        shared.drop_device_only_page_cache();
+
+        // Tampering 1 byte of an inline embedded tensor in the target package must still be caught.
+        let mut tampered_target = target_pkg_bytes.clone();
+        let last = tampered_target.len() - 1;
+        tampered_target[last] ^= 0x01;
+        std::fs::write(&target_pkg_path, &tampered_target).unwrap();
+        let err = prepare_inkling2_shared_startup(&cfg, true)
+            .err()
+            .expect("tampered embedded target payload must fail SHA-256 verification");
+        assert!(
+            err.to_string().contains("SHA-256") || err.to_string().contains("mismatch"),
+            "{err}"
+        );
+
+        // Restore target and tamper 1 byte of the inline embedded tensor in the DSpark package.
+        std::fs::write(&target_pkg_path, &target_pkg_bytes).unwrap();
+        let mut tampered_dspark = dspark_pkg_bytes.clone();
+        let last = tampered_dspark.len() - 1;
+        tampered_dspark[last] ^= 0x01;
+        std::fs::write(&dspark_pkg_path, &tampered_dspark).unwrap();
+        let err = prepare_inkling2_shared_startup(&cfg, true)
+            .err()
+            .expect("tampered embedded DSpark payload must fail SHA-256 verification");
+        assert!(
+            err.to_string().contains("fuse_weight"),
+            "expected fuse_weight hash mismatch, got {err}"
         );
     }
 }

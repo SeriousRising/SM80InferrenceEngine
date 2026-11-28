@@ -783,6 +783,196 @@ class ExportInkling2Tests(unittest.TestCase):
             "shape inkling2_dspark layers 3 block 8 batch 1..32",
         )
 
+    def test_mini_checkpoint_rejects_unsupported_window_and_tap_visits(self):
+        # Build minimal header-only Inkling-2-Mini metadata (no weight payloads needed) so this
+        # test always runs even when .local/inkling2-meta is absent.
+        hidden = 2304
+        num_layers = 24
+        vocab_size = 201024
+        q_heads = 24
+        kv_heads = 8
+        head_dim = 128
+        q_dim = q_heads * head_dim
+        kv_dim = kv_heads * head_dim
+        d_rel = 16
+        rel_extent = 1024
+        sconv_k = 4
+        experts = 128
+        inter = 1152
+        gate_rank = 64
+        mtp_layers = 3
+        mtp_inter = 9216
+        markov_rank = 256
+
+        base_config = {
+            "model_type": "inkling2_loop",
+            "text_config": {
+                "hidden_size": hidden,
+                "num_hidden_layers": num_layers,
+                "vocab_size": vocab_size,
+                "unpadded_vocab_size": 200058,
+                "num_attention_heads": q_heads,
+                "num_key_value_heads": kv_heads,
+                "head_dim": head_dim,
+                "swa_num_attention_heads": q_heads,
+                "swa_num_key_value_heads": kv_heads,
+                "swa_head_dim": head_dim,
+                "sliding_window_size": 1024,
+                "d_rel": d_rel,
+                "rel_extent": rel_extent,
+                "sconv_kernel_size": sconv_k,
+                "local_layer_ids": [i for i in range(num_layers) if (i + 1) % 6 != 0],
+                "n_layers_per_attn_res_block": 6,
+                "n_routed_experts": experts,
+                "num_experts_per_tok": 8,
+                "n_shared_experts": 0,
+                "intermediate_size": inter,
+                "use_gate_bias": True,
+                "loop_config": {
+                    "core_start": 6,
+                    "core_end": 18,
+                    "num_passes": 3,
+                    "gate_rank": gate_rank,
+                    "is_varloop": False,
+                },
+            },
+            "mtp_config": {
+                "hidden_size": hidden,
+                "num_hidden_layers": mtp_layers,
+                "num_attention_heads": q_heads,
+                "num_key_value_heads": kv_heads,
+                "head_dim": head_dim,
+                "intermediate_size": mtp_inter,
+                "max_position_embeddings": 1048576,
+                "q_bias": False,
+                "o_bias": False,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 1000000.0,
+                "local_layer_ids": [0, 2],
+                "sliding_window_size": 1024,
+                "block_size": 8,
+                "markov_rank": markov_rank,
+                "markov_head_type": "rnn_hidden",
+                "target_layer_ids": [5, 23, 41, 48],
+            },
+        }
+
+        target_entries = {
+            "model.llm.embed.weight": ("bf16", (vocab_size, hidden)),
+            "model.llm.embed_norm.weight": ("bf16", (hidden,)),
+            "model.llm.norm.weight": ("bf16", (hidden,)),
+            "model.llm.unembed.weight": ("bf16", (vocab_size, hidden)),
+            "model.llm.attn_res.output_query": ("f32", (hidden,)),
+            "model.llm.middle_cycle_cross_pass_queries": ("f32", (24, hidden)),
+            "model.llm.middle_cycle_cross_pass_kv_queries": ("f32", (24, hidden)),
+        }
+        for i in range(num_layers - 1):
+            shape = (3, hidden) if (i + 2) % 6 == 0 else (hidden,)
+            target_entries[f"model.llm.attn_res.attn_queries.{i}"] = ("f32", shape)
+        for i in range(num_layers):
+            target_entries[f"model.llm.attn_res.mlp_queries.{i}"] = ("f32", (hidden,))
+            p = f"model.llm.layers.{i}"
+            local = (i + 1) % 6 != 0
+            if local:
+                target_entries[f"{p}.attn_norm.weight"] = ("bf16", (hidden,))
+                target_entries[f"{p}.attn.k_sconv.weight"] = ("bf16", (kv_dim, 1, sconv_k))
+                target_entries[f"{p}.attn.v_sconv.weight"] = ("bf16", (kv_dim, 1, sconv_k))
+            else:
+                target_entries[f"{p}.q_input_norm.weight"] = ("bf16", (hidden,))
+                target_entries[f"{p}.k_input_norm.weight"] = ("bf16", (hidden,))
+                target_entries[f"{p}.v_input_norm.weight"] = ("bf16", (hidden,))
+                target_entries[f"{p}.attn.k_sconv.static_w"] = ("bf16", (sconv_k, kv_dim))
+                target_entries[f"{p}.attn.k_sconv.weight_proj"] = ("bf16", (kv_heads * sconv_k, hidden))
+                target_entries[f"{p}.attn.v_sconv.static_w"] = ("bf16", (sconv_k, kv_dim))
+                target_entries[f"{p}.attn.v_sconv.weight_proj"] = ("bf16", (kv_heads * sconv_k, hidden))
+            target_entries[f"{p}.attn.wq_du.weight"] = ("bf16", (q_dim, hidden))
+            target_entries[f"{p}.attn.wk_dv.weight"] = ("bf16", (kv_dim, hidden))
+            target_entries[f"{p}.attn.wv_dv.weight"] = ("bf16", (kv_dim, hidden))
+            target_entries[f"{p}.attn.wr_du.weight"] = ("bf16", (q_heads * d_rel, hidden))
+            target_entries[f"{p}.attn.wo_ud.weight"] = ("bf16", (hidden, q_dim))
+            target_entries[f"{p}.attn.gate_attn.weight"] = ("bf16", (q_dim, hidden))
+            target_entries[f"{p}.attn.attn_sink_proj.weight"] = ("bf16", (q_heads, hidden))
+            target_entries[f"{p}.attn.q_l2_clip.scale"] = ("bf16", (q_heads, head_dim))
+            target_entries[f"{p}.attn.rel_l2_clip.scale"] = ("bf16", (q_heads, d_rel))
+            target_entries[f"{p}.attn.rel_logits_proj.proj"] = ("bf16", (d_rel, rel_extent))
+            target_entries[f"{p}.attn_sconv.weight"] = ("bf16", (hidden, 1, sconv_k))
+            target_entries[f"{p}.mlp_norm.weight"] = ("bf16", (hidden,))
+            target_entries[f"{p}.mlp_sconv.weight"] = ("bf16", (hidden, 1, sconv_k))
+            target_entries[f"{p}.mlp.gate.weight"] = ("bf16", (experts, hidden))
+            target_entries[f"{p}.mlp.gate.bias"] = ("f32", (experts,))
+            if 6 <= i < 18:
+                for branch in ("attn", "k", "v", "mlp"):
+                    target_entries[f"{p}.controllers.{branch}.down_weight"] = ("bf16", (gate_rank, 2 * hidden))
+                    target_entries[f"{p}.controllers.{branch}.forget_weight"] = ("bf16", (hidden, gate_rank))
+                    target_entries[f"{p}.controllers.{branch}.gain_weight"] = ("bf16", (hidden, gate_rank))
+            if i < 20:
+                target_entries[f"{p}.mlp.experts.w13_weight"] = ("u8", (experts, 2 * inter, hidden // 2))
+                target_entries[f"{p}.mlp.experts.w13_weight_scale"] = ("fp8e4m3", (experts, 2 * inter, hidden // 16))
+                target_entries[f"{p}.mlp.experts.w13_weight_amax"] = ("f32", (experts,))
+                target_entries[f"{p}.mlp.experts.w13_weight_outer_scale_denominator"] = ("f32", (1,))
+                target_entries[f"{p}.mlp.experts.w2_weight"] = ("u8", (experts, hidden, inter // 2))
+                target_entries[f"{p}.mlp.experts.w2_weight_scale"] = ("fp8e4m3", (experts, hidden, inter // 16))
+                target_entries[f"{p}.mlp.experts.w2_weight_amax"] = ("f32", (experts,))
+                target_entries[f"{p}.mlp.experts.w2_weight_outer_scale_denominator"] = ("f32", (1,))
+            else:
+                target_entries[f"{p}.mlp.experts.w13_weight"] = ("fp8e4m3", (experts, 2 * inter, hidden))
+                target_entries[f"{p}.mlp.experts.w13_weight_scale"] = ("u8", (experts, 2 * inter, hidden // 32))
+                target_entries[f"{p}.mlp.experts.w2_weight"] = ("fp8e4m3", (experts, hidden, inter))
+                target_entries[f"{p}.mlp.experts.w2_weight_scale"] = ("u8", (experts, hidden, inter // 32))
+
+        mtp_entries = {
+            "fuse_weight": ("bf16", (mtp_layers + 1, 4)),
+            "mask_embed": ("bf16", (hidden,)),
+            "norm.weight": ("bf16", (hidden,)),
+            "markov_head.dflare_norm.weight": ("bf16", (hidden,)),
+            "markov_head.markov_w1.weight": ("bf16", (vocab_size, markov_rank)),
+            "markov_head.rnn_proj.weight": ("bf16", (3 * markov_rank, 2 * markov_rank + 2 * hidden)),
+            "markov_head.rnn_proj.bias": ("bf16", (3 * markov_rank,)),
+            "markov_head.hidden_out.weight": ("bf16", (hidden, markov_rank)),
+            "markov_head.hidden_out.bias": ("bf16", (hidden,)),
+        }
+        for i in range(mtp_layers):
+            p = f"layers.{i}"
+            mtp_entries[f"{p}.dflare_norm.weight"] = ("bf16", (hidden,))
+            mtp_entries[f"{p}.input_layernorm.weight"] = ("bf16", (hidden,))
+            mtp_entries[f"{p}.post_attention_layernorm.weight"] = ("bf16", (hidden,))
+            mtp_entries[f"{p}.self_attn.q_proj.weight"] = ("bf16", (q_dim, hidden))
+            mtp_entries[f"{p}.self_attn.k_proj.weight"] = ("bf16", (kv_dim, hidden))
+            mtp_entries[f"{p}.self_attn.v_proj.weight"] = ("bf16", (kv_dim, hidden))
+            mtp_entries[f"{p}.self_attn.k_proj_ctx.weight"] = ("bf16", (kv_dim, hidden))
+            mtp_entries[f"{p}.self_attn.v_proj_ctx.weight"] = ("bf16", (kv_dim, hidden))
+            mtp_entries[f"{p}.self_attn.o_proj.weight"] = ("bf16", (hidden, q_dim))
+            mtp_entries[f"{p}.self_attn.q_norm.weight"] = ("bf16", (head_dim,))
+            mtp_entries[f"{p}.self_attn.k_norm.weight"] = ("bf16", (head_dim,))
+            mtp_entries[f"{p}.self_attn.k_norm_ctx.weight"] = ("bf16", (head_dim,))
+            mtp_entries[f"{p}.mlp.gate_proj.weight"] = ("bf16", (mtp_inter, hidden))
+            mtp_entries[f"{p}.mlp.up_proj.weight"] = ("bf16", (mtp_inter, hidden))
+            mtp_entries[f"{p}.mlp.down_proj.weight"] = ("bf16", (hidden, mtp_inter))
+
+        # Baseline Mini settings succeed.
+        plan_target_manifest(base_config, target_entries)
+        plan_dspark_manifest(base_config, mtp_entries)
+
+        # Non-1024 target sliding window must be rejected at export.
+        bad_target_window = json.loads(json.dumps(base_config))
+        bad_target_window["text_config"]["sliding_window_size"] = 512
+        with self.assertRaisesRegex(ExportError, "sliding_window_size 512"):
+            plan_target_manifest(bad_target_window, target_entries)
+
+        # Non-default DSpark tap visits [4, 22, 40, 48] must be rejected by both target & DSpark export.
+        bad_taps = json.loads(json.dumps(base_config))
+        bad_taps["mtp_config"]["target_layer_ids"] = [4, 22, 40, 48]
+        with self.assertRaisesRegex(ExportError, "target_layer_ids"):
+            plan_dspark_manifest(bad_taps, mtp_entries)
+        with self.assertRaisesRegex(ExportError, "target_layer_ids"):
+            plan_target_manifest(bad_taps, target_entries)
+
+        # Non-1024 DSpark sliding window must also be rejected at export.
+        bad_dspark_window = json.loads(json.dumps(base_config))
+        bad_dspark_window["mtp_config"]["sliding_window_size"] = 512
+        with self.assertRaisesRegex(ExportError, "sliding_window_size 512"):
+            plan_dspark_manifest(bad_dspark_window, mtp_entries)
+
 
 if __name__ == "__main__":
     unittest.main()
