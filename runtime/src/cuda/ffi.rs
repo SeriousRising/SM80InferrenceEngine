@@ -2172,7 +2172,9 @@ pub(crate) mod mock {
                     | "marlin_moe_align16_fast_e512_k10"
                     | "marlin_moe_align32_fast_e512_k10"
                     | "marlin_moe_align64_fast_e512_k10" => (7, &[4, 5, 6]),
-                    "router_top10_align8_fused_e512_k10" => (10, &[6, 7, 8, 9]),
+                    "router_top10_align8_fused_e512_k10" | "router_top10_align8_m8_v2_e512_k10" => {
+                        (10, &[6, 7, 8, 9])
+                    }
                     "hc_combine_norm_cuda" => (10, &[7, 8, 9]),
                     "hc_down_bf16_fused_cuda" => (9, &[6, 7, 8]),
                     "hc_down_w8a16_fused_cuda" => (10, &[7, 8, 9]),
@@ -2336,7 +2338,8 @@ pub(crate) mod mock {
                     "moe_reduce_shared_gate_kernel" => (4, &[]),
                     "router_top10_cuda" => (5, &[3, 4]),
                     "silu_and_mul_strided_bf16" => (4, &[2, 3]),
-                    "moe_reduce_shared_gate_strided_bf16" => (6, &[4, 5]),
+                    "moe_reduce_shared_gate_strided_bf16"
+                    | "moe_reduce_shared_gate_strided_bf16_v2" => (6, &[4, 5]),
                     "moe_reduce_top8_bf16_cuda" | "moe_reduce_top8_vec8_bf16_cuda" => {
                         (6, &[3, 4, 5])
                     }

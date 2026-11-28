@@ -100,7 +100,7 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
         if argument == "--help" {
             println!(
                 "usage:\n  layer0-run --package FILE.qep --kernels DIR --perf-step [--perf-inputs zero|random] [--perf-tokens 1..4096] [--max-step-tokens 80..4096] [--perf-requests 1..16] [--perf-warmup N] [--bench N] [--timing-json FILE] [--device N] [RANGE] [GEMM]\n    synthetic generation steps with per-family GPU breakdown (docs/perf-step.md); eager forces --kernel-timing, --cuda-graph times whole-step replay without per-kernel events;\n    --perf-tokens above 5 runs a single-request generation prefill chunk (the --prefill-chunk step), not a decode step; --cuda-graph accepts only 1..=5 because prefill is always eager;\n    --max-step-tokens N (80..=4096, default 80) opt-in scales prefill/flat-row scratch for chunks > 80 with zero extra VRAM at default;\n    --perf-requests N steps N requests of --perf-tokens (<= 5) rows each together (a batched decode/verify step)\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--compare-eager] [--compare-hc-legacy] [--dump-worst DIR] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --replay ENVELOPE.json|none [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--dump-worst DIR] [RANGE] [GEMM]\n    replays the whole capture from position 0 (chained and isolated, every layer) against tools/compare_range.py's envelope\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  layer0-run --package FILE.qep --kernels DIR --tune-moe OUT.json --capture DIR [--step decode_000003] [--device N] [--bench REPS] [RANGE]\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\n  --cuda-graph captures each fixed-shape step bucket into a CUDA graph on first use and replays it with one cuGraphLaunch in perf-step, E1, capture-step and replay modes (default off; cannot combine with --kernel-timing).\n  --fast-draft-sampling enables split-V CUDA top-64, pipelined async D2H, and graphed uneven MTP drafter steps (--topk-cuda-kernels DIR defaults to DIR/../topk_cuda; default off).\n  --mtp-fc-w8a16 quantizes MTP input fusion weights (fc_embedding/fc_hidden) to Marlin dense W8A16 and drops BF16 copies (requires --w8a16-backend marlin; default off).\n  --mtp-single-graph enables single-graph chained MTP drafting with on-device link/sampling (requires --cuda-graph and --fast-draft-sampling; default off).\n  --mtp-reuse-qsa-selection reuses absorb's final-row QSA top-512 block selection across Layer 48 chained MTP steps when visible blocks > 512 (Wave D3; requires --mtp-single-graph; 0 B extra VRAM; default off).\n  --final-head runs the final HC mixer + lm_head + device argmax after the last layer (rank-1 packages with head tensors; docs/rank1.md).\n  --compare-eager (capture-step mode only) runs the step on eager and graph executors in lockstep and requires bit-identical outputs incl. at least two replayed steps.\n  --compare-hc-legacy (capture-step mode only) runs legacy and fused-exact AOT executors on identical inputs and requires bit-identical outputs.\n  --dump-worst DIR (capture-step and replay modes) writes DIR/worst.json: the largest-error elements per output (--dump-worst-top N, default 16) plus per-token router evidence for expert-set mismatches and over-limit MoE outputs; summarize with tools/explain_replay_dump.py.\nRANGE: [--layers 0..4|0..=3|0-3|N | --pp-split S] [--checkpoint-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --pp-split S selects layers 0..S-1, or S..47 with --final-head (2..=47; cannot combine with --layers);\n  --checkpoint-dir holds the checkpoint's PLE shards and by-reference weights; --ple-dir is an alias;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --qsa-decode-fast enables direct-page packed-5 QSA decode scoring, direct-page split-K attention, and 4096-block score bucketing (opt-in; requires a `--decode-fast` QSA pack);\n  --qsa-prep-overlap overlaps decode qsa_qk_norm_rope_cache and qsa_index_prep on the secondary stream (Wave Q23b; 0 B extra VRAM; default off);\n  --qsa-prefill-fast enables raw SM80 CUDA Tensor-Core QSA prefill attention with wave-balanced split-K (opt-in; --qsa-prefill-cuda-kernels defaults to DIR/../qsa_prefill_cuda);\n  --qsa-decode-cuda enables raw SM80 CUDA Tensor-Core QSA decode attention at max_position >= 4096 reusing the qsa_prefill_cuda cubin with static graph-safe split-K (opt-in; --qsa-decode-cuda-splits auto|1|2|4|8|16|32, default auto; --qsa-prefill-cuda-kernels defaults to DIR/../qsa_prefill_cuda);\n  --qsa-decode-splits-v2 enables balanced deep-context QSA decode split-K (M=1 -> 32, 2<=M<=8 -> 16; Wave D3; requires --qsa-decode-cuda; 0 B extra VRAM; default off);\n  --qsa-coarse-graph-buckets enables 2-tier coarse QSA decode graph buckets (<=20480 blocks single-CTA select, >20480 max_context/4 split select; Wave D3; 0 B extra VRAM; default off);\n  --qsa-scores-cuda enables raw SM80 CUDA BF16 Tensor-Core tiled QSA prefill index scoring with zero extra VRAM (opt-in; --qsa-scores-cuda-kernels defaults to DIR/../qsa_scores_cuda);\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nHC: [--hc-kernels legacy|fused-elementwise|fused-exact] [--qwen-hc-cuda off|bf16|w8a16] [--qwen-hc-cuda-kernels DIR] [--qwen-hc-cuda-max-m 1..=16] [--qwen-hc-up-repacked] selects the HC elementwise sequence (default legacy; projections unchanged; fused-exact fuses exact combine+RMS and covers prefill chunks to M=80; fused-elementwise stays at M<=5; --qwen-hc-cuda replaces fused-exact HC with SM80 CUDA kernels for M<=max_m (default 16) and hc_combine_norm_cuda for all M, defaulting to DIR/../hc_cuda; --qwen-hc-up-repacked enables Wave Q26-up load-time MMA repack for W8A16 hc_up with 0 B extra steady-state VRAM).\nGDN: [--gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill|cuda-warp|cuda-hybrid|cuda-chunk] [--gdn-decode-fast] [--gdn-cuda-kernels DIR] [--gdn-chunk-cuda-kernels DIR] selects exact fusion (fused-batch uses smaller recurrent value tiles) for decode, chunked WY recurrence for prefill chunks above 5, raw-CUDA warp-private-row recurrence for both, cuda-hybrid (Triton WY prefill + CUDA warp decode), or cuda-chunk (SM80 CUDA BF16 Tensor-Core Chunk-64 WY prefill >=64 + CUDA warp tail/decode) (default legacy; --gdn-decode-fast fuses split_ba + conv_prepare into gdn_conv_prepare_ba_cuda on decode and replaces Triton gdn_gated_rms_norm with gdn_gated_rms_norm_cuda, requiring cuda-warp|cuda-hybrid|cuda-chunk, 0 B extra VRAM; --gdn-cuda-kernels defaults to DIR/../gdn_cuda, --gdn-chunk-cuda-kernels defaults to DIR/../gdn_chunk_cuda).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--cublaslt-autotune-startup] [--cublaslt-tuning TABLE.json] [--save-cublaslt-tuning TABLE.json] [--gemm-triton-ops LIST] [--small-gemm cublas|fused|triton] [--w8a16-tuning TABLE.json] [--moe-tuning TABLE.json] [--moe-backend triton|marlin|marlin-hybrid] [--moe-align legacy|warp] [--marlin-kernels DIR] [--marlin-moe-fast] [--marlin-moe-fast-kernels DIR] [--marlin-moe-fast-config NAME] [--w8a16-backend triton|marlin] [--marlin-dense-kernels DIR] [--marlin-dense-tiles narrow|wide] [--marlin-dense-fast-decode] [--marlin-dense-decode-config auto|NAME] [--shared-int8] [--fast-pipeline-stage] [--fast-ple-stage] [--moe-zero-copy-overlap] [--router-cuda-kernels DIR]\n  --moe-backend selects routed experts (default triton; marlin-hybrid keeps both layouts: Marlin for M>=2, Triton for M==1); --marlin-kernels defaults to DIR/../marlin_moe.\n  --marlin-moe-fast enables the Unit P11 SM80 Marlin NVFP4 MoE fast kernel set (contiguous expert-grouped part1, par_id skip, 3-stage/N=256 tiles; zero extra VRAM; default off); --marlin-moe-fast-kernels defaults to DIR/../marlin_moe_fast; --marlin-moe-fast-config selects auto or an explicit fast kernel symbol.\n  --w8a16-backend marlin runs the int8 qkvz projection (and W8A16 draft head) on dense Marlin in <=16-row calls (larger M splits; default triton); --marlin-dense-kernels defaults to DIR/../marlin_dense.\n  --marlin-dense-tiles wide serves Marlin calls above 16 rows on 32/48/64-row tiles (upstream marlin_mm split: M=40 one call, M=80 64+16; default narrow, docs/prefill-throughput.md §3).\n  --marlin-dense-fast-decode enables Wave Q18 multi-CTA high-occupancy SM80 M<=8 dense Marlin decode tiles with exact shared memory (requires --w8a16-backend marlin; default off); --marlin-dense-decode-config selects auto or an explicit m8 kernel symbol.\n  --shared-int8 runs the shared expert through load-time int8 W8A16 GEMV copies at M<=5 (opt-in; changes numerics; docs/kernels-moe.md).\n  --fast-pipeline-stage enables fused PLE gather+dequant, zero-waste staging/H2D elision, overlapped host staging, parallel rank-0 commit, and persistent device-1 worker (opt-in; bit-exact).\n  --fast-ple-stage enables the Unit P26 parallel PLE+embedding host staging pool, x86_64 L1 software prefetching, and skips per-row madvise(MADV_WILLNEED) syscalls (opt-in; bit-exact; default off).\n  --moe-zero-copy-overlap eliminates strided D2D split copies, uses the 1-warp CUDA router when router_cuda is loaded, and overlaps the shared expert on a secondary CUDA stream (opt-in); --router-cuda-kernels defaults to DIR/../router_cuda when present.\n\
-  --qwen-fused-router-align fuses decode router_top10_cuda + marlin_moe_align8 into router_top10_align8_fused_e512_k10 at M<=16 (requires --moe-zero-copy-overlap and --moe-backend marlin; default off).\n  --qwen-moe-fused-swiglu fuses uncapped SiLU-and-mul into Marlin NVFP4 W13 epilogue via load-time interleaved repack and reclaims gate_up VRAM (requires --moe-backend marlin and --marlin-moe-fast with auto tile selection; default off).\n  --qwen-moe-m8-grid4 launches M8 Marlin NVFP4 W13 decode (K>=2560) at 4 CTAs/SM while keeping W2 at 3 CTAs/SM (Wave Q23a; requires --marlin-moe-fast; 0 B extra VRAM; default off).\n  --qwen-moe-m8-dp uses persistent zero-lock DP M8 Marlin NVFP4 tiles at M<=8 (t32_n64 at M=1, t64_n128 at 2<=M<=8; Wave D1/Q41; requires --marlin-moe-fast; 0 B extra VRAM; default off).\n  --gemm-triton-ops LIST routes those BF16 GEMM families to Triton under --gemm cublas (comma list of hc,router,shared,qsa,gdn,ple,final or all; default none).\n  --small-gemm cublas|fused|triton selects small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md).\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --cublaslt-autotune-startup runs Unit P23 startup-only cuBLASLt BF16 GEMM autotuning across fixed model shapes (zero mid-request tuning; requires --gemm cublas; default off).\n  --cublaslt-tuning TABLE.json loads and validates pre-tuned cuBLASLt BF16 GEMM algorithms at startup (requires --gemm cublas).\n  --save-cublaslt-tuning TABLE.json saves tuned cuBLASLt BF16 GEMM algorithms after startup autotuning (requires --cublaslt-autotune-startup).\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table.\n  --tune-moe times every NVFP4 variant at M in {MOE_TUNE_M:?} (REPS default 50) and writes the table."
+  --qwen-fused-router-align fuses decode router_top10_cuda + marlin_moe_align8 into router_top10_align8_fused_e512_k10 at M<=16 (requires --moe-zero-copy-overlap and --moe-backend marlin; default off).\n  --qwen-router-align-v2 enables Wave D9 (Q49) fused no-512-exp/div router_top10_align8_m8_v2_e512_k10 + vectorized uint4 moe_reduce_shared_gate_strided_bf16_v2 at 1<=M<=8 (requires --moe-zero-copy-overlap and --moe-backend marlin; 0 B extra VRAM; default off).\n  --qwen-moe-fused-swiglu fuses uncapped SiLU-and-mul into Marlin NVFP4 W13 epilogue via load-time interleaved repack and reclaims gate_up VRAM (requires --moe-backend marlin and --marlin-moe-fast with auto tile selection; default off).\n  --qwen-moe-m8-grid4 launches M8 Marlin NVFP4 W13 decode (K>=2560) at 4 CTAs/SM while keeping W2 at 3 CTAs/SM (Wave Q23a; requires --marlin-moe-fast; 0 B extra VRAM; default off).\n  --qwen-moe-m8-dp uses persistent zero-lock DP M8 Marlin NVFP4 tiles at M<=8 (t32_n64 at M=1, t64_n128 at 2<=M<=8; Wave D1/Q41; requires --marlin-moe-fast; 0 B extra VRAM; default off).\n  --gemm-triton-ops LIST routes those BF16 GEMM families to Triton under --gemm cublas (comma list of hc,router,shared,qsa,gdn,ple,final or all; default none).\n  --small-gemm cublas|fused|triton selects small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md).\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --cublaslt-autotune-startup runs Unit P23 startup-only cuBLASLt BF16 GEMM autotuning across fixed model shapes (zero mid-request tuning; requires --gemm cublas; default off).\n  --cublaslt-tuning TABLE.json loads and validates pre-tuned cuBLASLt BF16 GEMM algorithms at startup (requires --gemm cublas).\n  --save-cublaslt-tuning TABLE.json saves tuned cuBLASLt BF16 GEMM algorithms after startup autotuning (requires --cublaslt-autotune-startup).\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table.\n  --tune-moe times every NVFP4 variant at M in {MOE_TUNE_M:?} (REPS default 50) and writes the table."
             );
             return Ok(None);
         }
@@ -246,6 +246,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
         }
         if argument == "--qwen-fused-router-align" {
             options.qwen_fused_router_align = true;
+            continue;
+        }
+        if argument == "--qwen-router-align-v2" {
+            options.qwen_router_align_v2 = true;
             continue;
         }
         if argument == "--qwen-hc-up-repacked" {
@@ -536,6 +540,14 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
         }
         if !matches!(options.moe_backend, MoeBackend::Marlin) {
             return Err("--qwen-fused-router-align requires --moe-backend marlin".to_owned());
+        }
+    }
+    if options.qwen_router_align_v2 {
+        if !options.moe_zero_copy_overlap {
+            return Err("--qwen-router-align-v2 requires --moe-zero-copy-overlap".to_owned());
+        }
+        if !matches!(options.moe_backend, MoeBackend::Marlin) {
+            return Err("--qwen-router-align-v2 requires --moe-backend marlin".to_owned());
         }
     }
     if options.qwen_shared_mlp_overlap {
@@ -1626,6 +1638,7 @@ mod tests {
         assert!(!defaults.options.qwen_hc_up_repacked);
         assert!(defaults.options.gdn_chunk_cuda_kernels.is_none());
         assert!(!defaults.options.qwen_fused_router_align);
+        assert!(!defaults.options.qwen_router_align_v2);
         assert!(parse(&["--perf-step", "--qwen-hc-cuda", "bf16"]).is_err());
         assert!(parse(&["--perf-step", "--qwen-hc-cuda-kernels", "hc_cuda"]).is_err());
         assert!(parse(&["--perf-step", "--qwen-hc-cuda-max-m", "8"]).is_err());
@@ -1671,6 +1684,25 @@ mod tests {
             ])
             .is_err()
         );
+        assert!(parse(&["--perf-step", "--qwen-router-align-v2"]).is_err());
+        assert!(
+            parse(&[
+                "--perf-step",
+                "--moe-zero-copy-overlap",
+                "--qwen-router-align-v2",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--perf-step",
+                "--moe-zero-copy-overlap",
+                "--moe-backend",
+                "marlin-hybrid",
+                "--qwen-router-align-v2",
+            ])
+            .is_err()
+        );
         let hc_and_fused = parse(&[
             "--perf-step",
             "--hc-kernels",
@@ -1692,6 +1724,7 @@ mod tests {
             "marlin",
             "--moe-zero-copy-overlap",
             "--qwen-fused-router-align",
+            "--qwen-router-align-v2",
         ])
         .unwrap()
         .unwrap();
@@ -1708,6 +1741,7 @@ mod tests {
             Some(std::path::PathBuf::from("gdn_chunk_cuda"))
         );
         assert!(hc_and_fused.options.qwen_fused_router_align);
+        assert!(hc_and_fused.options.qwen_router_align_v2);
 
         // Unit P23: startup-only & static-JSON cuBLASLt autotuning flags.
         assert!(!defaults.options.cublaslt_autotune_startup);

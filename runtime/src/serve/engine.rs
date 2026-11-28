@@ -437,6 +437,7 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-moe-m8-dp             Wave D1 (Q41) opt-in persistent zero-lock DP M8 Marlin NVFP4 kernels for M<=8 decode (t32_n64 at M=1, t64_n128 at 2<=M<=8; leaves M>8 untouched; requires --marlin-moe-fast; 0 B extra VRAM; default off)\n\
  --qwen-fast-moe-align        use 1024-thread E=512 K=10 fast MoE align kernels from router_cuda (opt-in; default off)\n\
  --qwen-fused-router-align    fuse decode router_top10_cuda + marlin_moe_align8 into one router_cuda kernel at M<=16 (requires --moe-zero-copy-overlap and --moe-backend marlin; default off)\n\
+ --qwen-router-align-v2       Wave D9 (Q49) opt-in fused no-512-exp/div router + M<=8 bitonic align8 + vectorized uint4 moe_reduce_v2 at 1<=M<=8 (requires --moe-zero-copy-overlap and --moe-backend marlin; 0 B extra VRAM; default off)\n\
  --qwen-hc-cuda off|bf16|w8a16  opt-in SM80 CUDA Hyper-Connections kernels (requires --hc-kernels fused-exact; default off)\n\
  --qwen-hc-cuda-kernels DIR   build_kernels.py --set hc_cuda output (defaults to sibling hc_cuda)\n\
  --qwen-hc-cuda-max-m N       max flattened tokens M in 1..=16 using fused hc_down/hc_up CUDA kernels (default 16; hc_combine_norm_cuda always runs for all M)\n\
@@ -531,6 +532,7 @@ impl EngineConfig {
             "--qwen-moe-m8-dp" => self.options.qwen_moe_m8_dp = true,
             "--qwen-fast-moe-align" => self.options.qwen_fast_moe_align = true,
             "--qwen-fused-router-align" => self.options.qwen_fused_router_align = true,
+            "--qwen-router-align-v2" => self.options.qwen_router_align_v2 = true,
             "--qwen-hc-up-repacked" => self.options.qwen_hc_up_repacked = true,
             "--qwen-prefill-last-logits" => self.options.qwen_prefill_last_logits = true,
             "--qwen-slim-scratch" => self.options.qwen_slim_scratch = true,
@@ -1454,6 +1456,14 @@ impl EngineConfig {
             }
             if !matches!(self.options.moe_backend, MoeBackend::Marlin) {
                 return Err("--qwen-fused-router-align requires --moe-backend marlin".to_owned());
+            }
+        }
+        if self.options.qwen_router_align_v2 {
+            if !self.options.moe_zero_copy_overlap {
+                return Err("--qwen-router-align-v2 requires --moe-zero-copy-overlap".to_owned());
+            }
+            if !matches!(self.options.moe_backend, MoeBackend::Marlin) {
+                return Err("--qwen-router-align-v2 requires --moe-backend marlin".to_owned());
             }
         }
         if self.options.qwen_shared_mlp_overlap {
@@ -8963,6 +8973,7 @@ mod tests {
         assert!(!default.options.qwen_moe_m32_n256);
         assert!(!default.options.qwen_fast_moe_align);
         assert!(!default.options.qwen_fused_router_align);
+        assert!(!default.options.qwen_router_align_v2);
         assert_eq!(default.options.qwen_hc_cuda, QwenHcCudaMode::Off);
         assert!(default.options.qwen_hc_cuda_kernels.is_none());
         assert_eq!(default.options.qwen_hc_cuda_max_m, 16);
@@ -8979,6 +8990,7 @@ mod tests {
             "--qwen-moe-m32-n256",
             "--qwen-fast-moe-align",
             "--qwen-fused-router-align",
+            "--qwen-router-align-v2",
             "--qwen-hc-cuda",
             "--qwen-hc-cuda-kernels",
             "--qwen-hc-cuda-max-m",
@@ -9017,6 +9029,7 @@ mod tests {
             "--qwen-moe-m32-n256",
             "--qwen-fast-moe-align",
             "--qwen-fused-router-align",
+            "--qwen-router-align-v2",
             "--qwen-hc-cuda",
             "w8a16",
             "--qwen-hc-cuda-kernels",
@@ -9038,6 +9051,9 @@ mod tests {
         assert!(full.options.qwen_moe_m32_n256);
         assert!(full.options.qwen_fast_moe_align);
         assert!(full.options.qwen_fused_router_align);
+        assert!(full.options.qwen_router_align_v2);
+        assert!(mtp_drafter_options(&full, None, None, true).qwen_router_align_v2);
+        assert!(mtp_drafter_options(&full, None, None, false).qwen_router_align_v2);
         assert_eq!(full.options.qwen_hc_cuda, QwenHcCudaMode::W8a16);
         assert_eq!(
             full.options.qwen_hc_cuda_kernels,
@@ -9066,6 +9082,17 @@ mod tests {
                 "--moe-backend",
                 "marlin-hybrid",
                 "--qwen-fused-router-align",
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--qwen-router-align-v2"]).is_err());
+        assert!(parse(&["--moe-zero-copy-overlap", "--qwen-router-align-v2"]).is_err());
+        assert!(
+            parse(&[
+                "--moe-zero-copy-overlap",
+                "--moe-backend",
+                "marlin-hybrid",
+                "--qwen-router-align-v2",
             ])
             .is_err()
         );

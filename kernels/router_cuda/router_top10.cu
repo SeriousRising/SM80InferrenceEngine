@@ -196,6 +196,94 @@ extern "C" __global__ void moe_reduce_shared_gate_strided_bf16(
       __float2bfloat16_rn(acc1 + sh.y * gate));
 }
 
+// Vectorized uint4 (16B / 8 BF16 per thread) MoE reduce + shared-expert gate
+// (Wave D9 / Q49): accumulates partial[token * 10 + 0..9, col] in exact rank
+// order and adds shared[token, col] * sigmoid(shared_gate[token * shared_gate_stride]).
+// Bit-for-bit identical to moe_reduce_shared_gate_strided_bf16 with 4x fewer
+// global load/store instructions and 4x fewer sigmoid expf() calls per token.
+// Grid: (M, 10, 1), Block: (32, 1, 1) (1 warp per CTA, 320 uint4s per token = 2560 BF16).
+extern "C" __global__ __launch_bounds__(32) void moe_reduce_shared_gate_strided_bf16_v2(
+    const __nv_bfloat16* __restrict__ partial,
+    const __nv_bfloat16* __restrict__ shared,
+    const __nv_bfloat16* __restrict__ shared_gate,
+    __nv_bfloat16* __restrict__ out,
+    int32_t shared_gate_stride,
+    int32_t tokens) {
+  const int token = static_cast<int>(blockIdx.x);
+  const int vec_col =
+      static_cast<int>(blockIdx.y) * 32 + static_cast<int>(threadIdx.x);
+  if (token >= tokens || vec_col >= 320) {
+    return;
+  }
+  const uint4* partial4 = reinterpret_cast<const uint4*>(partial);
+  const uint4* shared4 = reinterpret_cast<const uint4*>(shared);
+  uint4* out4 = reinterpret_cast<uint4*>(out);
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  float acc2 = 0.0f;
+  float acc3 = 0.0f;
+  float acc4 = 0.0f;
+  float acc5 = 0.0f;
+  float acc6 = 0.0f;
+  float acc7 = 0.0f;
+  const int64_t base_vec = static_cast<int64_t>(token) * 10 * 320 + vec_col;
+#pragma unroll
+  for (int rank = 0; rank < 10; ++rank) {
+    const uint4 raw = partial4[base_vec + static_cast<int64_t>(rank) * 320];
+    const float2 f0 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+    const float2 f1 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+    const float2 f2 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));
+    const float2 f3 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w));
+    acc0 += f0.x;
+    acc1 += f0.y;
+    acc2 += f1.x;
+    acc3 += f1.y;
+    acc4 += f2.x;
+    acc5 += f2.y;
+    acc6 += f3.x;
+    acc7 += f3.y;
+  }
+
+  const uint4 sh_raw = shared4[static_cast<int64_t>(token) * 320 + vec_col];
+  const float2 s0 =
+      __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sh_raw.x));
+  const float2 s1 =
+      __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sh_raw.y));
+  const float2 s2 =
+      __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sh_raw.z));
+  const float2 s3 =
+      __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sh_raw.w));
+
+  const float g_raw = __bfloat162float(
+      shared_gate[static_cast<int64_t>(token) * static_cast<int64_t>(shared_gate_stride)]);
+  const float gate = 1.0f / (1.0f + expf(-g_raw));
+
+  const __nv_bfloat162 o0 = __halves2bfloat162(
+      __float2bfloat16_rn(acc0 + s0.x * gate),
+      __float2bfloat16_rn(acc1 + s0.y * gate));
+  const __nv_bfloat162 o1 = __halves2bfloat162(
+      __float2bfloat16_rn(acc2 + s1.x * gate),
+      __float2bfloat16_rn(acc3 + s1.y * gate));
+  const __nv_bfloat162 o2 = __halves2bfloat162(
+      __float2bfloat16_rn(acc4 + s2.x * gate),
+      __float2bfloat16_rn(acc5 + s2.y * gate));
+  const __nv_bfloat162 o3 = __halves2bfloat162(
+      __float2bfloat16_rn(acc6 + s3.x * gate),
+      __float2bfloat16_rn(acc7 + s3.y * gate));
+
+  uint4 res;
+  res.x = *reinterpret_cast<const uint32_t*>(&o0);
+  res.y = *reinterpret_cast<const uint32_t*>(&o1);
+  res.z = *reinterpret_cast<const uint32_t*>(&o2);
+  res.w = *reinterpret_cast<const uint32_t*>(&o3);
+  out4[static_cast<int64_t>(token) * 320 + vec_col] = res;
+}
+
 // Bit-exact vectorized split of GDN in_proj_ba [tokens, 96] BF16 into
 // b = ba[:, 0:48] and a = ba[:, 48:96], replacing two cuMemcpy2DAsync calls.
 // Row sizes: 96 BF16 = 192 B = 12 uint4, 48 BF16 = 96 B = 6 uint4 (all 16B aligned).
@@ -726,6 +814,355 @@ extern "C" __global__ __launch_bounds__(512) void router_top10_align8_fused_e512
                       static_cast<int>(warp_counts[warp_id][my_expert]) +
                       my_rank_in_warp;
     sorted_token_ids[index] = tid;
+  }
+}
+
+namespace {
+
+__device__ __forceinline__ uint32_t bf16_to_order_key(uint16_t raw) {
+  // Canonicalize -0.0 (0x8000) to +0.0 (0x0000) -> 0x8000 so -0.0 == +0.0.
+  const uint16_t canon = (raw == 0x8000u) ? 0x0000u : raw;
+  const uint16_t u16_key = (canon & 0x8000u)
+                               ? static_cast<uint16_t>(~canon)
+                               : static_cast<uint16_t>(canon | 0x8000u);
+  return static_cast<uint32_t>(u16_key);
+}
+
+__device__ __forceinline__ float order_key_to_float(uint16_t u16_key) {
+  const uint16_t raw = (u16_key & 0x8000u)
+                           ? static_cast<uint16_t>(u16_key & 0x7fffu)
+                           : static_cast<uint16_t>(~u16_key);
+  return __int_as_float(static_cast<int32_t>(static_cast<uint32_t>(raw) << 16));
+}
+
+__device__ __forceinline__ uint32_t warp_bitonic_merge32(
+    uint32_t v, int lane, bool ascending) {
+  constexpr unsigned full_warp = 0xffffffffu;
+#pragma unroll
+  for (int j = 16; j > 0; j >>= 1) {
+    const uint32_t other = __shfl_xor_sync(full_warp, v, j);
+    const bool keep_min = ((lane & j) == 0) ? ascending : !ascending;
+    v = keep_min ? (v < other ? v : other) : (v > other ? v : other);
+  }
+  return v;
+}
+
+__device__ __forceinline__ uint32_t warp_bitonic_sort32(
+    uint32_t v, int lane, bool ascending) {
+  constexpr unsigned full_warp = 0xffffffffu;
+#pragma unroll
+  for (int k = 2; k <= 32; k <<= 1) {
+    const bool dir = ((lane & k) == 0) ? ascending : !ascending;
+#pragma unroll
+    for (int j = k >> 1; j > 0; j >>= 1) {
+      const uint32_t other = __shfl_xor_sync(full_warp, v, j);
+      const bool keep_min = ((lane & j) == 0) ? dir : !dir;
+      v = keep_min ? (v < other ? v : other) : (v > other ? v : other);
+    }
+  }
+  return v;
+}
+
+__device__ __forceinline__ void warp_bitonic_merge64(
+    uint32_t& a, uint32_t& b, int lane, bool ascending) {
+  const uint32_t mn = a < b ? a : b;
+  const uint32_t mx = a > b ? a : b;
+  if (ascending) {
+    a = mn;
+    b = mx;
+  } else {
+    a = mx;
+    b = mn;
+  }
+  a = warp_bitonic_merge32(a, lane, ascending);
+  b = warp_bitonic_merge32(b, lane, ascending);
+}
+
+__device__ __forceinline__ void warp_bitonic_sort64(
+    uint32_t& a, uint32_t& b, int lane, bool ascending) {
+  a = warp_bitonic_sort32(a, lane, true);
+  b = warp_bitonic_sort32(b, lane, false);
+  warp_bitonic_merge64(a, b, lane, ascending);
+}
+
+}  // namespace
+
+// Wave D9 (Q49): Fused single-CTA no-512-exp/div top-10 router + M<=8 bitonic
+// Marlin M=8 alignment for decode batches 1 <= M <= 8 (E=512, top_k=10, block=8).
+// - Phase 1 (2 warps/token, 8 contiguous BF16 logits per lane via uint4 load):
+//   selects exact top-10 directly on order-preserving BF16 keys with identical
+//   lowest-index tie-breaking and NaN/+Inf/all--Inf guards to router_top10_cuda,
+//   then runs only 10 parallel expf() + warp renorm per token (51x less SFU work).
+// - Phase 2 (M<=8 invariant: every unique active expert appears 1..8 times and
+//   owns exactly one m8 block): 128-element bitonic sort in registers/smem +
+//   segment-start warp scan emits sorted_token_ids[0..num_unique*8),
+//   expert_ids[0..num_unique), and *total_tokens_post_pad = num_unique * 8 with
+//   zero 512-bin histogram, zero tail writes past num_unique, and 0 B spills.
+// Grid: (1, 1, 1), Block: (512, 1, 1) (16 warps, 0 dynamic smem).
+extern "C" __global__ __launch_bounds__(512) void router_top10_align8_m8_v2_e512_k10(
+    const __nv_bfloat16* __restrict__ logits,
+    int32_t* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ total_tokens_post_pad,
+    int32_t logits_stride,
+    int32_t tokens,
+    int32_t max_num_tokens_padded,
+    int32_t max_num_m_blocks) {
+  constexpr int experts = 512;
+  constexpr int topk = 10;
+  constexpr int max_tokens = 8;
+  constexpr int threads = 512;
+  constexpr int moe_block_size = 8;
+  constexpr unsigned full_warp = 0xffffffffu;
+
+  __shared__ uint32_t s_cand[max_tokens][2][topk];
+  __shared__ uint32_t s_bad[max_tokens][2];
+  __shared__ uint32_t s_pairs[128];
+  __shared__ uint32_t s_sorted[128];
+  __shared__ int32_t s_block_start[max_tokens * topk + 1];
+  __shared__ int32_t s_block_expert[max_tokens * topk];
+
+  if (tokens < 0 || tokens > max_tokens || blockDim.x != threads ||
+      max_num_tokens_padded < 0 || max_num_m_blocks < 0) {
+    __trap();
+    return;
+  }
+
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tokens == 0) {
+    if (tid == 0) {
+      *total_tokens_post_pad = 0;
+    }
+    return;
+  }
+
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const int tok = warp_id >> 1;
+  const int half = warp_id & 1;
+  const int pairs = tokens * topk;
+
+  // Phase 1a: 2 warps per token independently load 256 contiguous BF16 logits
+  // (8 per lane via single 16B uint4 load when 16B aligned) and extract exact
+  // half-row top-10 packed keys ((u16_key << 16) | (511 - expert)) with zero
+  // expf/div and zero CTA barriers.
+  if (tok < tokens) {
+    const __nv_bfloat16* row =
+        logits + static_cast<int64_t>(tok) * static_cast<int64_t>(logits_stride);
+    const int t_lane = (half << 5) | lane;
+    const int base_expert = t_lane << 3;
+
+    uint16_t raw_vals[8];
+    if ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u) {
+      const uint4 vec = reinterpret_cast<const uint4*>(row)[t_lane];
+      raw_vals[0] = static_cast<uint16_t>(vec.x & 0xffffu);
+      raw_vals[1] = static_cast<uint16_t>(vec.x >> 16);
+      raw_vals[2] = static_cast<uint16_t>(vec.y & 0xffffu);
+      raw_vals[3] = static_cast<uint16_t>(vec.y >> 16);
+      raw_vals[4] = static_cast<uint16_t>(vec.z & 0xffffu);
+      raw_vals[5] = static_cast<uint16_t>(vec.z >> 16);
+      raw_vals[6] = static_cast<uint16_t>(vec.w & 0xffffu);
+      raw_vals[7] = static_cast<uint16_t>(vec.w >> 16);
+    } else {
+      const uint16_t* row_u16 =
+          reinterpret_cast<const uint16_t*>(row) + base_expert;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        raw_vals[i] = row_u16[i];
+      }
+    }
+
+    uint32_t keys[8];
+    uint32_t bad_flag = 0u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const uint16_t r = raw_vals[i];
+      if ((r & 0x7fffu) >= 0x7f80u && r != 0xff80u) {
+        bad_flag = 1u;
+      }
+      const uint32_t expert = static_cast<uint32_t>(base_expert + i);
+      keys[i] = (bf16_to_order_key(r) << 16) | (static_cast<uint32_t>(experts - 1) - expert);
+    }
+
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      bad_flag |= __shfl_xor_sync(full_warp, bad_flag, offset);
+    }
+    if (lane == 0) {
+      s_bad[tok][half] = bad_flag;
+    }
+
+    uint32_t my_top = 0u;
+#pragma unroll
+    for (int rank = 0; rank < topk; ++rank) {
+      uint32_t best = keys[0];
+#pragma unroll
+      for (int i = 1; i < 8; ++i) {
+        best = keys[i] > best ? keys[i] : best;
+      }
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        const uint32_t other = __shfl_xor_sync(full_warp, best, offset);
+        best = other > best ? other : best;
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        if (keys[i] == best) {
+          keys[i] = 0u;
+        }
+      }
+      if (lane == rank) {
+        my_top = best;
+      }
+    }
+
+    if (lane < topk) {
+      s_cand[tok][half][lane] = my_top;
+    }
+  }
+  __syncthreads();
+
+  // Phase 1b: Warp 2*tok merges the two sorted 10-element halves via a single
+  // 5-step bitonic merge (32 lanes), computes 10 parallel expf(val - max_val)
+  // + warp renorm, stores topk_ids/topk_weights, and packs (expert << 8) | pair
+  // into s_pairs[0..pairs). Padding entries [pairs..128) are set to 0xffffffffu.
+  if (tok < tokens && half == 0) {
+    uint32_t k = 0u;
+    if (lane < topk) {
+      k = s_cand[tok][0][lane];
+    } else if (lane >= 32 - topk) {
+      k = s_cand[tok][1][31 - lane];
+    }
+    k = warp_bitonic_merge32(k, lane, false);
+
+    const uint32_t max_key = __shfl_sync(full_warp, k, 0);
+    const uint16_t max_u16 = static_cast<uint16_t>(max_key >> 16);
+    const bool row_bad =
+        ((s_bad[tok][0] | s_bad[tok][1]) != 0u) || (max_u16 <= 0x007fu);
+
+    float w = 0.0f;
+    if (!row_bad && lane < topk) {
+      const float max_val = order_key_to_float(max_u16);
+      const float val = order_key_to_float(static_cast<uint16_t>(k >> 16));
+      w = expf(val - max_val);
+    }
+
+    float selected_sum = w;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      selected_sum += __shfl_xor_sync(full_warp, selected_sum, offset);
+    }
+
+    if (lane < topk) {
+      const int pair_idx = tok * topk + lane;
+      int32_t final_id;
+      float final_weight;
+      if (row_bad || !isfinite(selected_sum) || !(selected_sum > 0.0f)) {
+        final_id = lane;
+        final_weight = __int_as_float(0x7fc00000);
+      } else {
+        final_id = (experts - 1) - static_cast<int32_t>(k & 0x1ffu);
+        final_weight = w / selected_sum;
+      }
+      if (topk_ids != nullptr) {
+        topk_ids[pair_idx] = final_id;
+      }
+      topk_weights[pair_idx] = final_weight;
+      s_pairs[pair_idx] =
+          (static_cast<uint32_t>(final_id) << 8) | static_cast<uint32_t>(pair_idx);
+    }
+  }
+  if (tid >= pairs && tid < 128) {
+    s_pairs[tid] = 0xffffffffu;
+  }
+  __syncthreads();
+
+  // Phase 2a: 128-element bitonic sort part 1 — Warp 0 sorts s_pairs[0..63]
+  // ascending in registers; Warp 1 sorts s_pairs[64..127] descending in registers.
+  if (warp_id < 2) {
+    const int base = warp_id * 64;
+    uint32_t a = s_pairs[base + lane];
+    uint32_t b = s_pairs[base + 32 + lane];
+    warp_bitonic_sort64(a, b, lane, warp_id == 0);
+    s_pairs[base + lane] = a;
+    s_pairs[base + 32 + lane] = b;
+  }
+  __syncthreads();
+
+  // Phase 2b: 128-element bitonic merge — Warp 0 takes min(lo, hi) and merges
+  // ascending into s_sorted[0..63]; Warp 1 takes max(lo, hi) and merges
+  // ascending into s_sorted[64..127].
+  if (warp_id < 2) {
+    const uint32_t lo0 = s_pairs[lane];
+    const uint32_t hi0 = s_pairs[lane + 64];
+    const uint32_t lo1 = s_pairs[lane + 32];
+    const uint32_t hi1 = s_pairs[lane + 96];
+    uint32_t a = (warp_id == 0) ? (lo0 < hi0 ? lo0 : hi0) : (lo0 > hi0 ? lo0 : hi0);
+    uint32_t b = (warp_id == 0) ? (lo1 < hi1 ? lo1 : hi1) : (lo1 > hi1 ? lo1 : hi1);
+    warp_bitonic_merge64(a, b, lane, true);
+    const int base = warp_id * 64;
+    s_sorted[base + lane] = a;
+    s_sorted[base + 32 + lane] = b;
+  }
+  __syncthreads();
+
+  // Phase 2c: Segment-start scan over sorted pairs (<= 80 entries -> <= 3 chunks)
+  // in Warp 0. Under M <= 8, each unique active expert has count in 1..8 and
+  // owns exactly one m8 block. Emits total_tokens_post_pad, expert_ids[0..num_unique),
+  // and sorted_token_ids[0..num_unique*8) with zero writes past num_unique.
+  if (warp_id == 0) {
+    int base_blocks = 0;
+    const int num_chunks = (pairs + 31) >> 5;
+    for (int c = 0; c < num_chunks; ++c) {
+      const int idx = (c << 5) + lane;
+      const bool valid = idx < pairs;
+      const int32_t e = valid ? static_cast<int32_t>(s_sorted[idx] >> 8) : -1;
+      const int32_t prev_e =
+          (valid && idx > 0) ? static_cast<int32_t>(s_sorted[idx - 1] >> 8) : -2;
+      const int is_start = (valid && (idx == 0 || e != prev_e)) ? 1 : 0;
+      int inc = is_start;
+#pragma unroll
+      for (int delta = 1; delta < 32; delta <<= 1) {
+        const int prev = __shfl_up_sync(full_warp, inc, delta);
+        if (lane >= delta) {
+          inc += prev;
+        }
+      }
+      if (is_start) {
+        const int b_idx = base_blocks + inc - 1;
+        s_block_start[b_idx] = idx;
+        s_block_expert[b_idx] = e;
+      }
+      base_blocks += __shfl_sync(full_warp, inc, 31);
+    }
+
+    const int num_unique = base_blocks;
+    const int total = num_unique * moe_block_size;
+    if (lane == 0) {
+      s_block_start[num_unique] = pairs;
+    }
+    __syncwarp();
+
+    if (total > max_num_tokens_padded || num_unique > max_num_m_blocks) {
+      __trap();
+      return;
+    }
+    if (lane == 0) {
+      *total_tokens_post_pad = total;
+    }
+    for (int b = lane; b < num_unique; b += 32) {
+      expert_ids[b] = s_block_expert[b];
+    }
+    for (int slot = lane; slot < total; slot += 32) {
+      const int b = slot >> 3;
+      const int k = slot & 7;
+      const int start = s_block_start[b];
+      const int count = s_block_start[b + 1] - start;
+      sorted_token_ids[slot] =
+          (k < count) ? static_cast<int32_t>(s_sorted[start + k] & 0xffu) : pairs;
+    }
   }
 }
 

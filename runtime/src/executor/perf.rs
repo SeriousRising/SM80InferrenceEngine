@@ -78,9 +78,13 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "marlin_nvfp4_m8_k128_n64_t128"
         | "silu_and_mul"
         | "silu_and_mul_strided_bf16"
-        | "moe_reduce_shared_gate_strided_bf16" => "moe",
+        | "moe_reduce_shared_gate_strided_bf16"
+        | "moe_reduce_shared_gate_strided_bf16_v2" => "moe",
         name if name.starts_with("marlin_nvfp4_fast_") => "moe",
-        "router_top10" | "router_top10_cuda" | "router_top10_align8_fused_e512_k10" => "router",
+        "router_top10"
+        | "router_top10_cuda"
+        | "router_top10_align8_fused_e512_k10"
+        | "router_top10_align8_m8_v2_e512_k10" => "router",
         "gdn_conv_history"
         | "gdn_conv_history_k8"
         | "causal_conv1d_update"
@@ -710,6 +714,14 @@ mod tests {
         assert_eq!(
             classify_kernel("router_top10_align8_fused_e512_k10"),
             "router"
+        );
+        assert_eq!(
+            classify_kernel("router_top10_align8_m8_v2_e512_k10"),
+            "router"
+        );
+        assert_eq!(
+            classify_kernel("moe_reduce_shared_gate_strided_bf16_v2"),
+            "moe"
         );
         assert_eq!(
             classify_kernel("fused_sigmoid_gating_delta_rule_update"),

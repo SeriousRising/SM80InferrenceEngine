@@ -28,6 +28,9 @@ pub(super) const ALIGN_FAST_32_KERNEL: &str = "marlin_moe_align32_fast_e512_k10"
 pub(super) const ALIGN_FAST_64_KERNEL: &str = "marlin_moe_align64_fast_e512_k10";
 pub(super) const FUSED_ROUTER_ALIGN8_KERNEL: &str = "router_top10_align8_fused_e512_k10";
 pub(super) const FUSED_ROUTER_ALIGN8_MAX_TOKENS: u32 = 16;
+pub(super) const FUSED_ROUTER_ALIGN8_M8_V2_KERNEL: &str = "router_top10_align8_m8_v2_e512_k10";
+pub(super) const FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS: u32 = 8;
+pub(super) const MOE_REDUCE_SHARED_GATE_V2_KERNEL: &str = "moe_reduce_shared_gate_strided_bf16_v2";
 const ALIGN_ARGS: &[(&str, &str)] = &[
     ("topk_ids", "*i32"),
     ("sorted_token_ids", "*i32"),
@@ -176,6 +179,37 @@ impl<'ctx> RouterCudaBackend<'ctx> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_moe_reduce_shared_gate_strided_v2(
+        &self,
+        stream: &Stream<'ctx>,
+        partial: &DeviceBuffer<'ctx, u16>,
+        shared: &DeviceBuffer<'ctx, u16>,
+        shared_gate: KernelArg<'ctx, '_>,
+        out: &DeviceBuffer<'ctx, u16>,
+        shared_gate_stride: u32,
+        tokens: u32,
+    ) -> Result<(), ExecutorError> {
+        if !self.has_moe_reduce_shared_gate_v2() {
+            return Err(ExecutorError::Manifest(format!(
+                "router_cuda kernel set is missing {MOE_REDUCE_SHARED_GATE_V2_KERNEL}; rebuild router_cuda for Wave D9 vectorized MoE reduce"
+            )));
+        }
+        self.launch(
+            stream,
+            MOE_REDUCE_SHARED_GATE_V2_KERNEL,
+            tokens,
+            &[
+                partial.as_arg(),
+                shared.as_arg(),
+                shared_gate,
+                out.as_arg(),
+                (shared_gate_stride as i32).into(),
+                (tokens as i32).into(),
+            ],
+        )
+    }
+
     pub fn launch_split_ba(
         &self,
         stream: &Stream<'ctx>,
@@ -236,6 +270,14 @@ impl<'ctx> RouterCudaBackend<'ctx> {
 
     pub fn has_fused_router_align8(&self) -> bool {
         self.specs.contains_key(FUSED_ROUTER_ALIGN8_KERNEL)
+    }
+
+    pub fn has_fused_router_align8_m8_v2(&self) -> bool {
+        self.specs.contains_key(FUSED_ROUTER_ALIGN8_M8_V2_KERNEL)
+    }
+
+    pub fn has_moe_reduce_shared_gate_v2(&self) -> bool {
+        self.specs.contains_key(MOE_REDUCE_SHARED_GATE_V2_KERNEL)
     }
 
     pub fn fast_align_kernel_name(block_size: u32) -> Result<&'static str, ExecutorError> {
@@ -337,6 +379,55 @@ impl<'ctx> RouterCudaBackend<'ctx> {
         self.launch(
             stream,
             FUSED_ROUTER_ALIGN8_KERNEL,
+            tokens,
+            &[
+                logits,
+                topk_ids.as_arg(),
+                topk_weights.as_arg(),
+                sorted_token_ids.as_arg(),
+                expert_ids.as_arg(),
+                total_tokens_post_pad.as_arg(),
+                (logits_stride as i32).into(),
+                (tokens as i32).into(),
+                (max_num_tokens_padded as i32).into(),
+                (max_num_m_blocks as i32).into(),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_fused_router_align8_m8_v2(
+        &self,
+        stream: &Stream<'ctx>,
+        logits: KernelArg<'ctx, '_>,
+        logits_stride: u32,
+        topk_ids: &DeviceBuffer<'ctx, i32>,
+        topk_weights: &DeviceBuffer<'ctx, f32>,
+        sorted_token_ids: &DeviceBuffer<'ctx, i32>,
+        expert_ids: &DeviceBuffer<'ctx, i32>,
+        total_tokens_post_pad: &DeviceBuffer<'ctx, i32>,
+        tokens: u32,
+        max_num_tokens_padded: u32,
+        max_num_m_blocks: u32,
+    ) -> Result<(), ExecutorError> {
+        let Some(spec) = self.specs.get(FUSED_ROUTER_ALIGN8_M8_V2_KERNEL) else {
+            return Err(ExecutorError::Manifest(format!(
+                "router_cuda kernel set is missing {FUSED_ROUTER_ALIGN8_M8_V2_KERNEL}; rebuild router_cuda for Wave D9 fused router+align8 v2"
+            )));
+        };
+        let max_tokens = spec
+            .constexprs
+            .get("MAX_TOKENS")
+            .copied()
+            .unwrap_or(FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS);
+        if tokens > max_tokens {
+            return Err(ExecutorError::Manifest(format!(
+                "{FUSED_ROUTER_ALIGN8_M8_V2_KERNEL} supports at most {max_tokens} tokens, got {tokens}"
+            )));
+        }
+        self.launch(
+            stream,
+            FUSED_ROUTER_ALIGN8_M8_V2_KERNEL,
             tokens,
             &[
                 logits,
@@ -516,6 +607,35 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("TOPK", 10),
             ],
             16,
+        ),
+        FUSED_ROUTER_ALIGN8_M8_V2_KERNEL => (
+            FUSED_ROUTER_ALIGN8_ARGS,
+            "(1, 1, 1)",
+            &[
+                ("EXPERTS", 512),
+                ("MAX_TOKENS", FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS),
+                ("MOE_BLOCK_SIZE", 8),
+                ("TOPK", 10),
+            ],
+            16,
+        ),
+        MOE_REDUCE_SHARED_GATE_V2_KERNEL => (
+            &[
+                ("partial", "*bf16"),
+                ("shared", "*bf16"),
+                ("shared_gate", "*bf16"),
+                ("out", "*bf16"),
+                ("shared_gate_stride", "i32"),
+                ("tokens", "i32"),
+            ],
+            "(M, 10, 1)",
+            &[
+                ("H", 2560),
+                ("TOPK", 10),
+                ("BLOCK_H", 256),
+                ("VEC_WIDTH", 8),
+            ],
+            1,
         ),
         _ => {
             return Err(ExecutorError::Manifest(format!(
@@ -1298,5 +1418,163 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("at most 4096 tokens"), "{err}");
+
+        // 5. Backward compatibility: 11-entry v6 pack reports no Wave D9 v2 kernels and errors cleanly.
+        assert!(!b4096.has_fused_router_align8_m8_v2());
+        assert!(!b4096.has_moe_reduce_shared_gate_v2());
+        let err = b4096
+            .launch_fused_router_align8_m8_v2(
+                &stream,
+                logits.as_arg(),
+                1800,
+                &ids,
+                &weights,
+                &sorted,
+                &blocks,
+                &total,
+                7,
+                4_096,
+                512,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(FUSED_ROUTER_ALIGN8_M8_V2_KERNEL),
+            "{err}"
+        );
+
+        // 6. Wave D9 13-entry pack loads router_top10_align8_m8_v2_e512_k10 +
+        //    moe_reduce_shared_gate_strided_bf16_v2, launches cleanly, and rejects > 8 tokens.
+        let mut manifest13 = manifest4096.clone();
+        let reduce_args = manifest13["kernels"][2]["arguments"].clone();
+        manifest13["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": FUSED_ROUTER_ALIGN8_M8_V2_KERNEL,
+                "entry_symbol": FUSED_ROUTER_ALIGN8_M8_V2_KERNEL,
+                "arguments": fused_args,
+                "hidden_arguments": [],
+                "constexprs": {
+                    "EXPERTS": 512,
+                    "MAX_TOKENS": 8,
+                    "MOE_BLOCK_SIZE": 8,
+                    "TOPK": 10
+                },
+                "num_warps": 16,
+                "num_stages": 1,
+                "shared_memory_bytes": 0,
+                "grid": "(1, 1, 1)",
+                "cubin": "router_top10.cubin",
+                "sha256": digest
+            }));
+        manifest13["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": MOE_REDUCE_SHARED_GATE_V2_KERNEL,
+                "entry_symbol": MOE_REDUCE_SHARED_GATE_V2_KERNEL,
+                "arguments": reduce_args,
+                "hidden_arguments": [],
+                "constexprs": {
+                    "H": 2560,
+                    "TOPK": 10,
+                    "BLOCK_H": 256,
+                    "VEC_WIDTH": 8
+                },
+                "num_warps": 1,
+                "num_stages": 1,
+                "shared_memory_bytes": 0,
+                "grid": "(M, 10, 1)",
+                "cubin": "router_top10.cubin",
+                "sha256": digest
+            }));
+        std::fs::write(&path11, manifest13.to_string()).unwrap();
+
+        let b13 = RouterCudaBackend::load(&ctx, &pack11.0).unwrap();
+        assert!(b13.has_fused_router_align8());
+        assert!(b13.has_fused_router_align8_m8_v2());
+        assert!(b13.has_moe_reduce_shared_gate_v2());
+
+        let partial = ctx.allocate::<u16>(8 * 10 * 2560).unwrap();
+        let shared = ctx.allocate::<u16>(8 * 2560).unwrap();
+        let gate = ctx.allocate::<u16>(8 * 1800).unwrap();
+        let out = ctx.allocate::<u16>(8 * 2560).unwrap();
+
+        mock::clear_launches();
+        b13.launch_fused_router_align8_m8_v2(
+            &stream,
+            logits.as_arg(),
+            1800,
+            &ids,
+            &weights,
+            &sorted,
+            &blocks,
+            &total,
+            8,
+            4_096,
+            512,
+        )
+        .unwrap();
+        b13.launch_moe_reduce_shared_gate_strided_v2(
+            &stream,
+            &partial,
+            &shared,
+            gate.as_arg(),
+            &out,
+            1800,
+            7,
+        )
+        .unwrap();
+        let launches13 = mock::launches();
+        assert_eq!(launches13.len(), 2);
+        assert_eq!(launches13[0].name, FUSED_ROUTER_ALIGN8_M8_V2_KERNEL);
+        assert_eq!(launches13[0].grid, [1, 1, 1]);
+        assert_eq!(launches13[0].block, [512, 1, 1]);
+        assert_eq!(launches13[0].shared_memory_bytes, 0);
+        assert_eq!(launches13[0].arguments[6], 1800);
+        assert_eq!(launches13[0].arguments[7], 8);
+        assert_eq!(launches13[1].name, MOE_REDUCE_SHARED_GATE_V2_KERNEL);
+        assert_eq!(launches13[1].grid, [7, 10, 1]);
+        assert_eq!(launches13[1].block, [32, 1, 1]);
+        assert_eq!(launches13[1].shared_memory_bytes, 0);
+        assert_eq!(launches13[1].arguments[4], 1800);
+        assert_eq!(launches13[1].arguments[5], 7);
+
+        // Token-bound guard rejects > 8 tokens for router_top10_align8_m8_v2_e512_k10.
+        let err = b13
+            .launch_fused_router_align8_m8_v2(
+                &stream,
+                logits.as_arg(),
+                1800,
+                &ids,
+                &weights,
+                &sorted,
+                &blocks,
+                &total,
+                9,
+                4_096,
+                512,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("at most 8 tokens"), "{err}");
+
+        // Invalid v2 constexprs or warps are rejected.
+        let mut bad_v2 = manifest13.clone();
+        bad_v2["kernels"][11]["constexprs"]["MAX_TOKENS"] = 16.into();
+        std::fs::write(&path11, bad_v2.to_string()).unwrap();
+        let err = RouterCudaBackend::load(&ctx, &pack11.0).err().unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(FUSED_ROUTER_ALIGN8_M8_V2_KERNEL) && msg.contains("constexprs")),
+            "{err}"
+        );
+
+        let mut bad_reduce_v2 = manifest13.clone();
+        bad_reduce_v2["kernels"][12]["num_warps"] = 4.into();
+        std::fs::write(&path11, bad_reduce_v2.to_string()).unwrap();
+        let err = RouterCudaBackend::load(&ctx, &pack11.0).err().unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(MOE_REDUCE_SHARED_GATE_V2_KERNEL) && msg.contains("launch config")),
+            "{err}"
+        );
     }
 }

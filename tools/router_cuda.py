@@ -19,6 +19,8 @@ ALIGN_FAST_KERNELS = {
     for block_size in (8, 16, 32, 64)
 }
 FUSED_ROUTER_ALIGN8_KERNEL = "router_top10_align8_fused_e512_k10"
+FUSED_ROUTER_ALIGN8_M8_V2_KERNEL = "router_top10_align8_m8_v2_e512_k10"
+MOE_REDUCE_SHARED_GATE_V2_KERNEL = "moe_reduce_shared_gate_strided_bf16_v2"
 ALIGN_ARGS = [
     ("topk_ids", "*i32"),
     ("sorted_token_ids", "*i32"),
@@ -137,6 +139,29 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         0,
         "(1, 1, 1)",
         {"EXPERTS": 512, "MAX_TOKENS": 16, "MOE_BLOCK_SIZE": 8, "TOPK": 10},
+    ),
+    (
+        FUSED_ROUTER_ALIGN8_M8_V2_KERNEL,
+        FUSED_ROUTER_ALIGN8_ARGS,
+        16,
+        0,
+        "(1, 1, 1)",
+        {"EXPERTS": 512, "MAX_TOKENS": 8, "MOE_BLOCK_SIZE": 8, "TOPK": 10},
+    ),
+    (
+        MOE_REDUCE_SHARED_GATE_V2_KERNEL,
+        [
+            ("partial", "*bf16"),
+            ("shared", "*bf16"),
+            ("shared_gate", "*bf16"),
+            ("out", "*bf16"),
+            ("shared_gate_stride", "i32"),
+            ("tokens", "i32"),
+        ],
+        1,
+        0,
+        "(M, 10, 1)",
+        {"H": 2560, "TOPK": 10, "BLOCK_H": 256, "VEC_WIDTH": 8},
     ),
 ]
 
