@@ -44,48 +44,81 @@ if not isinstance(name, str) or not name:
 print("sm80-qwen-" + name)' "$variant_path"
 }
 
-if [ "${CAPTURE_CONTAINER+set}" != set ]; then
-  CAPTURE_CONTAINER=$(resolve_capture_container "$VARIANT")
-fi
-if [[ ! "$CAPTURE_CONTAINER" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
-  echo "Invalid CAPTURE_CONTAINER: '$CAPTURE_CONTAINER'" >&2
+RESOLVED_CONTAINER=$(resolve_capture_container "$VARIANT")
+if [[ ! "$RESOLVED_CONTAINER" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+  echo "Invalid CAPTURE_CONTAINER: '$RESOLVED_CONTAINER'" >&2
   exit 1
 fi
+if [ "${CAPTURE_CONTAINER+set}" = set ] && [ "$CAPTURE_CONTAINER" != "$RESOLVED_CONTAINER" ]; then
+  echo "CAPTURE_CONTAINER '$CAPTURE_CONTAINER' does not match variant container '$RESOLVED_CONTAINER'" >&2
+  exit 1
+fi
+CAPTURE_CONTAINER=$RESOLVED_CONTAINER
 
-STOP_CONTAINER_CMD="sudo docker ps -q --filter \"name=^${CAPTURE_CONTAINER}\$\" | xargs -r sudo docker stop -t 60"
+SSH_BIN=${SSH_BIN:-$(command -v ssh || echo /usr/bin/ssh)}
+
+sd_quote() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  printf '"%s"' "$s"
+}
 
 UNIT_STARTED=0
 LOCK_HELD=0
 MAYA_STOPPED=0
-CAPTURE_LAUNCHED=0
+CID_FILE=
+CHILD_PID=
+CLEANUP_STARTED=0
 
 lock_is_held() {
   local main_pid
-  systemctl --user is-active --quiet "$UNIT" || return 1
   main_pid=$(systemctl --user show -p MainPID --value "$UNIT" 2>/dev/null || true)
   [[ "$main_pid" =~ ^[1-9][0-9]*$ ]] || return 1
   pgrep -P "$main_pid" >/dev/null 2>&1
 }
 
+stop_recorded_container() {
+  local cid
+  [ -n "${CID_FILE:-}" ] && [ -f "$CID_FILE" ] || return 0
+  cid=$(tr -d '[:space:]' < "$CID_FILE" 2>/dev/null || true)
+  if [[ ! "$cid" =~ ^[a-f0-9]{12,64}$ ]]; then
+    return 0
+  fi
+  echo "== stopping capture container $CAPTURE_CONTAINER ($cid) $(date -u +%T)"
+  if "$SSH_BIN" vm131 "sudo docker stop -t 60 '$cid' >/dev/null 2>&1 || true"; then
+    : > "$CID_FILE"
+  fi
+}
+
 restore_maya() {
   local rc=$?
-  set +e
-  if [ "$CAPTURE_LAUNCHED" -eq 1 ]; then
-    echo "== stopping capture container $CAPTURE_CONTAINER $(date -u +%T)"
-    ssh vm131 "$STOP_CONTAINER_CMD" >/dev/null
+  if [ "$CLEANUP_STARTED" -eq 1 ]; then
+    return "$rc"
   fi
+  CLEANUP_STARTED=1
+  set +e
+  if [ -n "${CHILD_PID:-}" ]; then
+    kill "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+    CHILD_PID=
+  fi
+  stop_recorded_container
   if [ "$UNIT_STARTED" -eq 1 ]; then
     systemctl --user stop "$UNIT" 2>/dev/null
+  fi
+  if [ -n "${CID_FILE:-}" ]; then
+    rm -f "$CID_FILE" "${CID_FILE}.tmp"
   fi
   if [ "$LOCK_HELD" -eq 1 ] && [ "$MAYA_STOPPED" -eq 1 ]; then
     echo "== restoring Maya $(date -u +%T)"
     # The same command keep-serving runs, under the same lock, so the two can never race.
-    getsecret llm/cmp170hx | flock "$LOCK" ssh vm131 "IFS= read -r K; export STRATA_API_KEY=\"\$K\"; \
+    getsecret llm/cmp170hx | flock "$LOCK" "$SSH_BIN" vm131 "IFS= read -r K; export STRATA_API_KEY=\"\$K\"; \
       curl -sf -m 5 127.0.0.1:8080/health >/dev/null && exit 0; bash $D/serve.sh stop >/dev/null; \
       cp $D/strata/data/dsv41/profile-blend.bin $D/models/GSQ-RCO/IQ2_XXS/maya-pack/expert-profile.bin; \
       bash $D/serve.sh start $D/maya-gsq-spy2y.json maya lan && for i in \$(seq 1 360); do \
       curl -sf -m 5 127.0.0.1:8080/health >/dev/null && echo MAYA_UP && exit 0; sleep 5; done; exit 1"
-    getsecret llm/cmp170hx | ssh vm131 'IFS= read -r K; nvidia-smi --query-compute-apps=process_name --format=csv,noheader | sort | uniq -c;
+    getsecret llm/cmp170hx | "$SSH_BIN" vm131 'IFS= read -r K; nvidia-smi --query-compute-apps=process_name --format=csv,noheader | sort | uniq -c;
       curl -s -m 180 -H "Authorization: Bearer $K" -H "Content-Type: application/json" 127.0.0.1:8080/v1/chat/completions \
       -d "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 17*23? Reply with only the number.\"}],\"max_tokens\":512,\"reasoning_effort\":\"low\"}" \
       | python3 -c "import json,sys; print(\"maya check:\", json.load(sys.stdin)[\"choices\"][0][\"message\"].get(\"content\"))"'
@@ -102,18 +135,40 @@ trap restore_maya EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+CID_FILE=$(mktemp "${TMPDIR:-/tmp}/sm80-capture-cid.XXXXXX")
+EXEC_STOP_POST_SCRIPT='cid=$(tr -d "[:space:]" < "$1" 2>/dev/null || true); if [[ "$cid" =~ ^[a-f0-9]{12,64}$ ]]; then if "$2" vm131 "sudo docker stop -t 60 '\''$cid'\'' >/dev/null 2>&1 || true"; then rm -f "$1"; fi; fi'
+EXEC_STOP_POST_PROP="ExecStopPost=:/bin/bash -c $(sd_quote "$EXEC_STOP_POST_SCRIPT") _ $(sd_quote "$CID_FILE") $(sd_quote "$SSH_BIN")"
+
 systemd-run --user --unit="$UNIT" --description="SM80 layer-0 capture window ($MINUTES min)" \
-  -p ExecStopPost="/usr/bin/ssh vm131 '$STOP_CONTAINER_CMD'" \
+  -p "$EXEC_STOP_POST_PROP" \
   flock "$LOCK" sleep $(( MINUTES * 60 )) >/dev/null
 UNIT_STARTED=1
 
 for (( i = 1; i <= LOCK_POLL_ATTEMPTS; i++ )); do
-  if lock_is_held; then
-    LOCK_HELD=1
-    break
+  if systemctl --user is-failed --quiet "$UNIT"; then
+    echo "Transient lock unit $UNIT failed while waiting for $LOCK" >&2
+    exit 2
   fi
+  unit_state=$(systemctl --user is-active "$UNIT" 2>/dev/null || true)
+  case "$unit_state" in
+    active)
+      if lock_is_held; then
+        LOCK_HELD=1
+        break
+      fi
+      ;;
+    activating)
+      ;;
+    *)
+      echo "Transient lock unit $UNIT stopped unexpectedly (state: ${unit_state:-unknown}) while waiting for $LOCK" >&2
+      exit 2
+      ;;
+  esac
   if [ "$i" -lt "$LOCK_POLL_ATTEMPTS" ] && [ "$LOCK_POLL_SLEEP" != "0" ]; then
-    sleep "$LOCK_POLL_SLEEP"
+    sleep "$LOCK_POLL_SLEEP" &
+    CHILD_PID=$!
+    wait "$CHILD_PID" || true
+    CHILD_PID=
   fi
 done
 
@@ -124,17 +179,40 @@ fi
 
 echo "== window held $(date -u +%T); stopping Maya"
 MAYA_STOPPED=1
-ssh vm131 "bash $D/serve.sh stop"
+"$SSH_BIN" vm131 "bash $D/serve.sh stop"
 tools/sync_vm131.sh
 
-CAPTURE_LAUNCHED=1
 printf -v VARIANT_Q '%q' "$VARIANT"
-ssh vm131 "cd ~/SM80InferrenceEngine && python3 tools/inspect_host.py --output .local/capture-preflight.json >/dev/null \
-  && sudo rm -rf .local/vllm-cache/capture && (sudo docker rm $CAPTURE_CONTAINER >/dev/null 2>&1 || true) && python3 tools/launch_baseline.py --execute --variant $VARIANT_Q \
+LAUNCH_OUT=$("$SSH_BIN" vm131 "cd ~/SM80InferrenceEngine \
+  && python3 tools/inspect_host.py --output .local/capture-preflight.json >/dev/null \
+  && sudo rm -rf .local/vllm-cache/capture \
+  && if sudo docker inspect -f '{{.State.Running}}' $CAPTURE_CONTAINER 2>/dev/null | grep -qx true; then echo 'Refusing to launch: container $CAPTURE_CONTAINER is already running' >&2; exit 5; fi \
+  && (sudo docker rm $CAPTURE_CONTAINER >/dev/null 2>&1 || true) \
+  && python3 tools/launch_baseline.py --execute --variant $VARIANT_Q >&2 \
+  && sudo docker inspect -f '{{.Id}}' $CAPTURE_CONTAINER")
+CAPTURE_CID=$(printf '%s\n' "$LAUNCH_OUT" | tr -d '\r' | tail -n 1)
+if [[ ! "$CAPTURE_CID" =~ ^[a-f0-9]{12,64}$ ]]; then
+  echo "Failed to capture valid container ID for $CAPTURE_CONTAINER (got: '$CAPTURE_CID')" >&2
+  exit 6
+fi
+printf '%s\n' "$CAPTURE_CID" > "${CID_FILE}.tmp"
+mv -f "${CID_FILE}.tmp" "$CID_FILE"
+
+"$SSH_BIN" vm131 "cd ~/SM80InferrenceEngine \
   && s=\$(date +%s) && until curl -sf -m 5 127.0.0.1:18421/health >/dev/null; do \
-  [ \"\$(sudo docker inspect -f '{{.State.Status}}' $CAPTURE_CONTAINER)\" = running ] || { sudo docker logs --tail 20 $CAPTURE_CONTAINER; exit 3; }; \
-  [ \$(( \$(date +%s) - s )) -lt 1500 ] || exit 4; sleep 10; done && bash tools/capture_layer0.sh .local/captures/layer0 \
-  && sudo docker logs $CAPTURE_CONTAINER > .local/captures/layer0/server.log 2>&1"
+  [ \"\$(sudo docker inspect -f '{{.State.Status}}' $CAPTURE_CID)\" = running ] || { sudo docker logs --tail 20 $CAPTURE_CID; exit 3; }; \
+  [ \$(( \$(date +%s) - s )) -lt 1500 ] || exit 4; sleep 10; done \
+  && bash tools/capture_layer0.sh .local/captures/layer0 \
+  && sudo docker logs $CAPTURE_CID > .local/captures/layer0/server.log 2>&1" &
+CHILD_PID=$!
+set +e
+wait "$CHILD_PID"
+capture_rc=$?
+set -e
+CHILD_PID=
+if [ "$capture_rc" -ne 0 ]; then
+  exit "$capture_rc"
+fi
 
 mkdir -p "$OUT" && rsync -a vm131:SM80InferrenceEngine/.local/captures/layer0/ "$OUT/"
 echo "== captured into $OUT ($(ls "$OUT" | wc -l) files)"
