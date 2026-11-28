@@ -321,9 +321,15 @@ fn gemm_use_triton(
 /// footprint charge, the load-time weight build, the fused scratch
 /// allocation and (with the per-M int8 guard in `fused_mlp_active`)
 /// the step, so weights are never built for a route no step can take.
-fn fused_mlp_enabled(mode: SmallGemm, has_blas: bool, triton_families: &[GemmFamily]) -> bool {
+fn fused_mlp_enabled(
+    mode: SmallGemm,
+    has_blas: bool,
+    triton_families: &[GemmFamily],
+    qwen_shared_mlp_overlap: bool,
+) -> bool {
     mode == SmallGemm::Fused
         && has_blas
+        && !qwen_shared_mlp_overlap
         && !triton_families.contains(&GemmFamily::Router)
         && !triton_families.contains(&GemmFamily::SharedExpert)
 }
@@ -932,7 +938,7 @@ fn router_cuda_supports_fast_align(
     })
 }
 
-/// Opt-in W8A16 dense projection family (`--int8-projections`, Wave Q3 / Wave Q6a / Unit AAA).
+/// Opt-in W8A16 dense projection family (`--int8-projections`, Wave Q3 / Wave Q6a / Wave D5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Int8ProjectionFamily {
     /// GDN `out_proj` [2560, 6144] (`gdn_out`). `in_proj_ba` [96, 2560] stays BF16:
@@ -944,16 +950,19 @@ pub enum Int8ProjectionFamily {
     Qsa,
     /// Hyper-connection low-rank down [336, 10240] (final [320, 10240]) and up [10240, 320] (`hc`).
     Hc,
+    /// PLE `kv_proj` [12800, 2560] (`ple`, exact multiple of 128).
+    Ple,
     /// Final vocabulary head `lm_head.weight` [248320, 2560] (`lm_head`, exact multiple of 128).
     LmHead,
 }
 
 impl Int8ProjectionFamily {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::GdnOut,
         Self::Shared,
         Self::Qsa,
         Self::Hc,
+        Self::Ple,
         Self::LmHead,
     ];
 
@@ -963,6 +972,7 @@ impl Int8ProjectionFamily {
             Self::Shared => "shared",
             Self::Qsa => "qsa",
             Self::Hc => "hc",
+            Self::Ple => "ple",
             Self::LmHead => "lm_head",
         }
     }
@@ -973,6 +983,7 @@ impl Int8ProjectionFamily {
             Self::Shared => GemmFamily::SharedExpert,
             Self::Qsa => GemmFamily::Qsa,
             Self::Hc => GemmFamily::Hc,
+            Self::Ple => GemmFamily::Ple,
             Self::LmHead => GemmFamily::FinalHead,
         }
     }
@@ -985,11 +996,12 @@ impl Int8ProjectionFamily {
                 "shared" => &[Self::Shared],
                 "qsa" => &[Self::Qsa],
                 "hc" => &[Self::Hc],
+                "ple" => &[Self::Ple],
                 "lm_head" => &[Self::LmHead],
                 "all" => &Self::ALL,
                 other => {
                     return Err(format!(
-                        "unknown int8 projection family {other:?} (use gdn_out, shared, qsa, hc, lm_head or all)"
+                        "unknown int8 projection family {other:?} (use gdn_out, shared, qsa, hc, ple, lm_head or all)"
                     ));
                 }
             };
@@ -1007,7 +1019,7 @@ impl Int8ProjectionFamily {
 }
 
 fn int8_projection_shape(weight: &str) -> Option<(Int8ProjectionFamily, usize, usize)> {
-    use Int8ProjectionFamily::{GdnOut, Hc, LmHead, Qsa, Shared};
+    use Int8ProjectionFamily::{GdnOut, Hc, LmHead, Ple, Qsa, Shared};
     Some(if weight.ends_with(".linear_attn.out_proj.weight") {
         (GdnOut, HIDDEN_SIZE, ATTENTION_WIDTH)
     } else if weight.ends_with(".mlp.shared_expert.gate_up_proj.weight") {
@@ -1018,6 +1030,8 @@ fn int8_projection_shape(weight: &str) -> Option<(Int8ProjectionFamily, usize, u
         (Qsa, QKV_INDEX_ROWS, HIDDEN_SIZE)
     } else if weight.ends_with(".self_attn.o_proj.weight") {
         (Qsa, HIDDEN_SIZE, ATTENTION_WIDTH)
+    } else if weight.ends_with(".ple.kv_proj.weight") {
+        (Ple, PLE_KV_WIDTH, PLE_EMBED)
     } else if weight.contains("hyper_connection")
         && weight.ends_with("input_mix_weight_down_block_inject.weight")
     {
@@ -1073,6 +1087,7 @@ fn int8_projection_plan(
             "mlp.shared_expert.down_proj.weight",
             "self_attn.qkv_index_proj.weight",
             "self_attn.o_proj.weight",
+            "ple.kv_proj.weight",
             "attn_hyper_connection.input_mix_weight_down_block_inject.weight",
             "attn_hyper_connection.input_mix_weight_up.weight",
             "mlp_hyper_connection.input_mix_weight_down_block_inject.weight",
@@ -1236,6 +1251,9 @@ pub struct ExecutorOptions {
     /// Wave Q18 (`--marlin-dense-fast-decode`): opt-in multi-CTA high-occupancy SM80
     /// `M <= 8` decode tiles with exact per-kernel shared memory (default off).
     pub marlin_dense_fast_decode: bool,
+    /// Wave D5 (`--marlin-dense-n32-decode`): opt-in zero-lock 3-stage SM80 `N=32`
+    /// narrow-N (`N / 64 < sms`) decode/absorb tiles for `M <= 32` (default off; 0 B extra VRAM).
+    pub marlin_dense_n32_decode: bool,
     /// Optional diagnostic override for `--marlin-dense-fast-decode`
     /// (`--marlin-dense-decode-config auto|NAME`).
     pub marlin_dense_decode_config: Option<String>,
@@ -1265,6 +1283,11 @@ pub struct ExecutorOptions {
     /// when `router_cuda` is loaded, and overlap the shared expert on a
     /// persistent secondary CUDA stream inside CUDA graph capture. Off by default.
     pub moe_zero_copy_overlap: bool,
+    /// Wave D5 (`--qwen-shared-mlp-overlap`): unfuse `shared_expert.gate_up_proj` from
+    /// `router` (keeping `router` strictly BF16) and fork `moe_aux` before `router` so
+    /// the entire shared expert overlaps with `router` + `router_top10` + `moe_align` +
+    /// routed MoE (requires `--moe-zero-copy-overlap`; 0 B extra VRAM; default off).
+    pub qwen_shared_mlp_overlap: bool,
     /// `tools/build_kernels.py --set router_cuda` output (`--router-cuda-kernels`).
     /// Defaults to the sibling `router_cuda` directory of `--kernels` when present.
     pub router_cuda_kernels: Option<PathBuf>,
@@ -1500,6 +1523,7 @@ impl Default for ExecutorOptions {
             topk_cuda_kernels: None,
             marlin_dense_tiles: MarlinDenseTiles::default(),
             marlin_dense_fast_decode: false,
+            marlin_dense_n32_decode: false,
             marlin_dense_decode_config: None,
             w8a16_tuning: None,
             moe_tuning: None,
@@ -1507,6 +1531,7 @@ impl Default for ExecutorOptions {
             fast_pipeline_stage: false,
             fast_ple_stage: false,
             moe_zero_copy_overlap: false,
+            qwen_shared_mlp_overlap: false,
             router_cuda_kernels: None,
             layers: None,
             host_dir: None,
@@ -2915,6 +2940,8 @@ struct GraphKey {
     qsa_skip_ring_write: bool,
     /// Wave Q18 (`--marlin-dense-fast-decode`): multi-CTA high-occupancy m8 decode mode.
     marlin_dense_fast_decode: bool,
+    /// Wave D5 (`--marlin-dense-n32-decode`): zero-lock N=32 narrow-N decode/absorb mode.
+    marlin_dense_n32_decode: bool,
 }
 
 /// Wave Q24 + Q29 (`--mtp-single-graph`): bucket key for a captured single-request chained
@@ -2932,6 +2959,7 @@ struct MtpChainGraphKey {
     qsa_decode_cuda: bool,
     qsa_contiguous_pages: bool,
     marlin_dense_fast_decode: bool,
+    marlin_dense_n32_decode: bool,
 }
 
 /// Maximum chained draft steps supported by `--mtp-single-graph` I/O buffers.
@@ -3348,6 +3376,7 @@ pub struct Layer0Executor<'ctx> {
     qwen_prefill_last_logits: bool,
     qwen_slim_scratch: bool,
     moe_zero_copy_overlap: bool,
+    qwen_shared_mlp_overlap: bool,
     router_cuda: Option<router_cuda::RouterCudaBackend<'ctx>>,
     moe_align: MoeAlign,
     perf_routing_probe: bool,
@@ -3891,6 +3920,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ));
             }
         }
+        if options.qwen_shared_mlp_overlap {
+            if !options.moe_zero_copy_overlap {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-shared-mlp-overlap requires --moe-zero-copy-overlap".to_owned(),
+                ));
+            }
+            if options.small_gemm == SmallGemm::Triton {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-shared-mlp-overlap conflicts with --small-gemm triton".to_owned(),
+                ));
+            }
+        }
         if !(1..=HC_CUDA_MAX_M as usize).contains(&options.qwen_hc_cuda_max_m) {
             return Err(ExecutorError::Manifest(format!(
                 "--qwen-hc-cuda-max-m must be in 1..={HC_CUDA_MAX_M}, got {}",
@@ -3959,6 +4000,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             return Err(ExecutorError::Manifest(
                 "--marlin-dense-fast-decode requires --w8a16-backend marlin".to_owned(),
+            ));
+        }
+        if options.marlin_dense_n32_decode && !matches!(options.w8a16_backend, W8a16Backend::Marlin)
+        {
+            return Err(ExecutorError::Manifest(
+                "--marlin-dense-n32-decode requires --w8a16-backend marlin".to_owned(),
             ));
         }
         if !options.marlin_dense_fast_decode && options.marlin_dense_decode_config.is_some() {
@@ -4147,6 +4194,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             options.small_gemm,
             !matches!(options.gemm, GemmBackend::Triton),
             &options.gemm_triton_families,
+            options.qwen_shared_mlp_overlap,
         );
         if small_gemm_fused
             && options
@@ -5170,13 +5218,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("marlin_dense")
             });
-            let backend = marlin_dense::MarlinDenseBackend::load_with_fast_decode(
+            let backend = marlin_dense::MarlinDenseBackend::load_with_options(
                 ctx,
                 &stream,
                 &directory,
                 options.marlin_dense_tiles,
                 options.marlin_dense_fast_decode,
                 options.marlin_dense_decode_config.as_deref(),
+                options.marlin_dense_n32_decode,
             )?;
             for &layer in &layers {
                 if is_qsa(layer) {
@@ -5396,6 +5445,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             options.small_gemm,
             !matches!(options.gemm, GemmBackend::Triton),
             &options.gemm_triton_families,
+            options.qwen_shared_mlp_overlap,
         ) {
             for &layer in &layers {
                 concat_fused_mlp_weight(ctx, &stream, &mut tensors, layer)?;
@@ -5600,8 +5650,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             if options.cublaslt_autotune_startup {
                 let started = Instant::now();
-                let fused_mlp =
-                    fused_mlp_enabled(options.small_gemm, true, &options.gemm_triton_families);
+                let fused_mlp = fused_mlp_enabled(
+                    options.small_gemm,
+                    true,
+                    &options.gemm_triton_families,
+                    options.qwen_shared_mlp_overlap,
+                );
                 let non_vocab_nk = startup_cublaslt_non_vocab_shapes(
                     !layers.is_empty(),
                     has_gdn,
@@ -5799,6 +5853,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qwen_prefill_last_logits: options.qwen_prefill_last_logits,
                 qwen_slim_scratch: options.qwen_slim_scratch,
                 moe_zero_copy_overlap: options.moe_zero_copy_overlap,
+                qwen_shared_mlp_overlap: options.qwen_shared_mlp_overlap,
                 router_cuda,
                 moe_align: options.moe_align,
                 perf_routing_probe: false,
@@ -8684,6 +8739,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .marlin_dense
                 .as_ref()
                 .is_some_and(|dense| dense.fast_decode_enabled()),
+            marlin_dense_n32_decode: self
+                .marlin_dense
+                .as_ref()
+                .is_some_and(|dense| dense.n32_decode_enabled()),
         })
     }
 
@@ -9239,6 +9298,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .marlin_dense
                     .as_ref()
                     .is_some_and(|dense| dense.fast_decode_enabled()),
+                marlin_dense_n32_decode: self
+                    .marlin_dense
+                    .as_ref()
+                    .is_some_and(|dense| dense.n32_decode_enabled()),
             };
             self.launch_mtp_chain_graphed(chain_key)?;
 
@@ -12718,6 +12781,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.small_gemm,
             self.blas.is_some(),
             &self.gemm_triton_families,
+            self.qwen_shared_mlp_overlap,
         ) && !(self.shared_int8 && batch <= GEMV_MAX_M)
     }
 

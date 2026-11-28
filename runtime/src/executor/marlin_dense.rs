@@ -118,12 +118,19 @@ pub(crate) const FAST_DECODE_GEMM_NAMES: [&str; 4] = [
     "marlin_dense_u8_m8_k64_n256_t128_s3",
     "marlin_dense_u8_m8_k128_n64_t128_s3",
 ];
+/// Wave D5: 3-stage SM80 zero-lock `N=32` narrow-N decode/absorb tiles (80 tiles for N=2560).
+pub(crate) const N32_DECODE_GEMM_NAMES: [&str; 3] = [
+    "marlin_dense_u8_m8_k128_n32_t128_s3",
+    "marlin_dense_u8_m16_k128_n32_t128_s3",
+    "marlin_dense_u8_m32_k128_n32_t128_s3",
+];
 /// All `m8` kernel names selectable via `--marlin-dense-decode-config`.
-pub(crate) const DECODE_CONFIG_NAMES: [&str; 7] = [
+pub(crate) const DECODE_CONFIG_NAMES: [&str; 8] = [
     "marlin_dense_u8_m8_k64_n128_t128_s3",
     "marlin_dense_u8_m8_k64_n64_t128_s3",
     "marlin_dense_u8_m8_k64_n256_t128_s3",
     "marlin_dense_u8_m8_k128_n64_t128_s3",
+    "marlin_dense_u8_m8_k128_n32_t128_s3",
     "marlin_dense_u8_m8_k128_n128_t256",
     "marlin_dense_u8_m8_k64_n128_t128",
     "marlin_dense_u8_m8_k128_n64_t128",
@@ -149,7 +156,9 @@ pub fn validate_decode_config(text: &str) -> Result<(), String> {
 }
 
 fn is_gemm_name(name: &str) -> bool {
-    GEMM_NAMES.contains(&name) || FAST_DECODE_GEMM_NAMES.contains(&name)
+    GEMM_NAMES.contains(&name)
+        || FAST_DECODE_GEMM_NAMES.contains(&name)
+        || N32_DECODE_GEMM_NAMES.contains(&name)
 }
 
 fn fast_decode_expected_shape(name: &str) -> Option<(u32, u32, u32)> {
@@ -158,6 +167,15 @@ fn fast_decode_expected_shape(name: &str) -> Option<(u32, u32, u32)> {
         "marlin_dense_u8_m8_k64_n64_t128_s3" => Some((64, 64, 128)),
         "marlin_dense_u8_m8_k64_n256_t128_s3" => Some((64, 256, 128)),
         "marlin_dense_u8_m8_k128_n64_t128_s3" => Some((128, 64, 128)),
+        _ => None,
+    }
+}
+
+fn n32_decode_expected_shape(name: &str) -> Option<(u32, u32, u32, u32, u32)> {
+    match name {
+        "marlin_dense_u8_m8_k128_n32_t128_s3" => Some((128, 32, 128, 1, 1)),
+        "marlin_dense_u8_m16_k128_n32_t128_s3" => Some((128, 32, 128, 0, 1)),
+        "marlin_dense_u8_m32_k128_n32_t128_s3" => Some((128, 32, 128, 0, 2)),
         _ => None,
     }
 }
@@ -186,12 +204,14 @@ pub(crate) struct MarlinDenseBackend<'ctx> {
     context: &'ctx Context,
     gemms: Vec<KernelSpec>,
     fast_decode_gemms: Vec<DenseGemmConfig>,
+    n32_decode_gemms: Vec<KernelSpec>,
     preprocess_specs: HashMap<String, KernelSpec>,
     functions: HashMap<String, Function<'ctx>>,
     sms: i32,
     max_shared: i32,
     tiles: MarlinDenseTiles,
     fast_decode: bool,
+    n32_decode: bool,
     forced_decode_config: Option<String>,
     locks: DeviceBuffer<'ctx, i32>,
     c_tmp: DeviceBuffer<'ctx, f32>,
@@ -231,6 +251,7 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         Self::load_with_fast_decode(ctx, stream, directory, tiles, false, None)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load_with_fast_decode(
         ctx: &'ctx Context,
         stream: &Stream<'ctx>,
@@ -238,6 +259,27 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         tiles: MarlinDenseTiles,
         fast_decode: bool,
         decode_config: Option<&str>,
+    ) -> Result<Self, ExecutorError> {
+        Self::load_with_options(
+            ctx,
+            stream,
+            directory,
+            tiles,
+            fast_decode,
+            decode_config,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_options(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        directory: &Path,
+        tiles: MarlinDenseTiles,
+        fast_decode: bool,
+        decode_config: Option<&str>,
+        n32_decode: bool,
     ) -> Result<Self, ExecutorError> {
         if !fast_decode && decode_config.is_some() {
             return Err(ExecutorError::Manifest(
@@ -293,8 +335,32 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
                 "Marlin dense kernel set is missing {missing}; rebuild marlin_dense for --marlin-dense-fast-decode"
             )));
         }
+        let n32_present = N32_DECODE_GEMM_NAMES
+            .iter()
+            .filter(|name| specs.contains_key(**name))
+            .count();
+        if n32_present > 0 && n32_present != N32_DECODE_GEMM_NAMES.len() {
+            let missing = N32_DECODE_GEMM_NAMES
+                .iter()
+                .find(|name| !specs.contains_key(**name))
+                .expect("missing n32-decode entry");
+            return Err(ExecutorError::Manifest(format!(
+                "Marlin dense kernel set is missing {missing}; rebuild marlin_dense"
+            )));
+        }
+        let forced_needs_n32 = forced_decode_config
+            .as_deref()
+            .is_some_and(|name| N32_DECODE_GEMM_NAMES.contains(&name));
+        if (n32_decode || forced_needs_n32) && n32_present != N32_DECODE_GEMM_NAMES.len() {
+            let missing = N32_DECODE_GEMM_NAMES[0];
+            return Err(ExecutorError::Manifest(format!(
+                "Marlin dense kernel set is missing {missing}; rebuild marlin_dense for --marlin-dense-n32-decode"
+            )));
+        }
         let optional = usize::from(specs.contains_key(QUANTIZE_BF16_ROWS));
-        if specs.len() != GEMM_NAMES.len() + PREPROCESS_NAMES.len() + optional + fast_present {
+        if specs.len()
+            != GEMM_NAMES.len() + PREPROCESS_NAMES.len() + optional + fast_present + n32_present
+        {
             return Err(ExecutorError::Manifest(
                 "Marlin dense kernel set has unexpected entries".to_owned(),
             ));
@@ -329,7 +395,8 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
             let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
             if GEMM_NAMES.contains(&spec.name.as_str()) {
                 function.set_max_dynamic_shared_memory(max_shared as u32)?;
-            } else if FAST_DECODE_GEMM_NAMES.contains(&spec.name.as_str())
+            } else if (FAST_DECODE_GEMM_NAMES.contains(&spec.name.as_str())
+                || N32_DECODE_GEMM_NAMES.contains(&spec.name.as_str()))
                 && spec.shared_memory_bytes > 48 * 1024
             {
                 function.set_max_dynamic_shared_memory(spec.shared_memory_bytes)?;
@@ -354,11 +421,25 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
                 }
             }
         }
+        let mut n32_decode_gemms = Vec::new();
+        if n32_present == N32_DECODE_GEMM_NAMES.len() {
+            for name in N32_DECODE_GEMM_NAMES {
+                let spec = specs[name].clone();
+                validate_gemm_config(&spec, max_shared - 512)?;
+                if fast_decode && name == "marlin_dense_u8_m8_k128_n32_t128_s3" {
+                    let registers = functions[name].num_registers()?;
+                    fast_decode_gemms.push(DenseGemmConfig {
+                        spec: spec.clone(),
+                        registers,
+                    });
+                }
+                n32_decode_gemms.push(spec);
+            }
+        }
         if fast_decode {
-            for name in DECODE_CONFIG_NAMES
-                .iter()
-                .filter(|name| !FAST_DECODE_GEMM_NAMES.contains(name))
-            {
+            for name in DECODE_CONFIG_NAMES.iter().filter(|name| {
+                !FAST_DECODE_GEMM_NAMES.contains(name) && !N32_DECODE_GEMM_NAMES.contains(name)
+            }) {
                 let spec = specs[*name].clone();
                 let registers = functions[*name].num_registers()?;
                 fast_decode_gemms.push(DenseGemmConfig { spec, registers });
@@ -374,12 +455,14 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
             context: ctx,
             gemms,
             fast_decode_gemms,
+            n32_decode_gemms,
             preprocess_specs,
             functions,
             sms,
             max_shared,
             tiles,
             fast_decode,
+            n32_decode,
             forced_decode_config,
             locks: ctx.allocate(sms as usize * 4)?,
             c_tmp: ctx.allocate(c_tmp_elements(sms, tiles, fast_decode))?,
@@ -391,6 +474,10 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
 
     pub fn fast_decode_enabled(&self) -> bool {
         self.fast_decode
+    }
+
+    pub fn n32_decode_enabled(&self) -> bool {
+        self.n32_decode
     }
 
     /// The calls of one `prob_m`-row GEMM under this backend's tiles.
@@ -411,13 +498,44 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         prob_n: u32,
         prob_k: u32,
     ) -> Result<MarlinDenseLaunch<'_, 'ctx>, ExecutorError> {
-        if self.fast_decode && (1..=8).contains(&prob_m) {
+        if self.fast_decode && (1..=8).contains(&prob_m) && self.forced_decode_config.is_some() {
             return select_fast_decode(
                 &self.fast_decode_gemms,
                 &self.functions,
                 self.sms,
                 self.max_shared,
                 self.forced_decode_config.as_deref(),
+                prob_m,
+                prob_n,
+                prob_k,
+            );
+        }
+        // Wave D5 (`--marlin-dense-n32-decode`): zero-lock 3-stage N=32 narrow-N decode/absorb
+        // tiles (`N >= 1024` and `N / 64 < sms`, e.g. `N=2560` -> 80 zero-lock CTAs on 74 SMs,
+        // `N=1280` -> 40 zero-lock CTAs; covers `M=1..32`, including `mtp.fc_hidden` absorb).
+        if self.n32_decode
+            && (1..=32).contains(&prob_m)
+            && prob_n >= 1024
+            && prob_n / 64 < self.sms as u32
+            && prob_n.is_multiple_of(64)
+            && prob_k.is_multiple_of(128)
+            && let Some(launch) = select_n32_decode(
+                &self.n32_decode_gemms,
+                &self.functions,
+                self.max_shared,
+                prob_m,
+                prob_n,
+            )
+        {
+            return Ok(launch);
+        }
+        if self.fast_decode && (1..=8).contains(&prob_m) {
+            return select_fast_decode(
+                &self.fast_decode_gemms,
+                &self.functions,
+                self.sms,
+                self.max_shared,
+                None,
                 prob_m,
                 prob_n,
                 prob_k,
@@ -696,6 +814,34 @@ fn fast_decode_ctas_per_sm(
     Some(allow)
 }
 
+fn select_n32_decode<'a, 'ctx>(
+    n32_gemms: &'a [KernelSpec],
+    functions: &'a HashMap<String, Function<'ctx>>,
+    max_shared: i32,
+    prob_m: u32,
+    prob_n: u32,
+) -> Option<MarlinDenseLaunch<'a, 'ctx>> {
+    let target = if prob_m <= 8 {
+        "marlin_dense_u8_m8_k128_n32_t128_s3"
+    } else if prob_m <= 16 {
+        "marlin_dense_u8_m16_k128_n32_t128_s3"
+    } else if prob_m <= 32 {
+        "marlin_dense_u8_m32_k128_n32_t128_s3"
+    } else {
+        return None;
+    };
+    let spec = n32_gemms.iter().find(|spec| spec.name == target)?;
+    if spec.shared_memory_bytes as i32 > max_shared - 512 {
+        return None;
+    }
+    Some(MarlinDenseLaunch {
+        spec,
+        function: &functions[&spec.name],
+        grid: prob_n / 32,
+        shared_memory: spec.shared_memory_bytes,
+    })
+}
+
 fn fast_decode_grid(
     spec: &KernelSpec,
     registers: i32,
@@ -704,11 +850,18 @@ fn fast_decode_grid(
     prob_n: u32,
     prob_k: u32,
 ) -> Option<u32> {
-    let allow = fast_decode_ctas_per_sm(spec, registers, sms, max_shared, prob_n, prob_k)?;
     let thread_n = spec.constexprs["THREAD_N"];
+    if thread_n == 32 && !prob_n.is_multiple_of(64) {
+        return None;
+    }
+    let allow = fast_decode_ctas_per_sm(spec, registers, sms, max_shared, prob_n, prob_k)?;
     let n_tiles = prob_n / thread_n;
     let sms_u32 = sms as u32;
     let max_grid = sms_u32 * allow;
+    if thread_n == 32 {
+        // Zero-lock N=32 kernel assigns whole 32-column slices without Stream-K split-K.
+        return Some(n_tiles.min(max_grid).max(1));
+    }
     // Empirical SM80 CMP 170HX CUDA-graph ring sizing:
     // - Narrow N (n_tiles < sms, e.g. gdn_out/qsa_out N=2560 -> 40 N64 tiles): cap at 1 CTA/SM
     //   so Stream-K does not explode into 7-15x serial spin-lock reductions.
@@ -883,7 +1036,8 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
     let thread_n = spec.constexprs["THREAD_N"];
     let threads = spec.constexprs["THREADS"];
     let m_blocks = spec.constexprs.get("M_BLOCKS").copied().unwrap_or(0);
-    let expected_stages = if FAST_DECODE_GEMM_NAMES.contains(&spec.name.as_str()) {
+    let is_n32 = N32_DECODE_GEMM_NAMES.contains(&spec.name.as_str());
+    let expected_stages = if FAST_DECODE_GEMM_NAMES.contains(&spec.name.as_str()) || is_n32 {
         FAST_DECODE_STAGES
     } else {
         STAGES
@@ -898,6 +1052,21 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
         }
         None => true,
     };
+    let n32_shape_ok = match n32_decode_expected_shape(&spec.name) {
+        Some((exp_k, exp_n, exp_t, exp_m8, exp_mb)) => {
+            thread_k == exp_k
+                && thread_n == exp_n
+                && threads == exp_t
+                && spec.constexprs["M_BLOCK_8"] == exp_m8
+                && m_blocks == exp_mb
+        }
+        None => true,
+    };
+    let valid_thread_n = if is_n32 {
+        thread_n == 32
+    } else {
+        (64..=256).contains(&thread_n)
+    };
     if spec.constexprs["PER_CHANNEL"] != 1
         || spec.constexprs["STAGES"] != expected_stages
         || spec.constexprs["M_BLOCK_8"] > 1
@@ -905,9 +1074,10 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
         || (m_blocks > 1 && spec.constexprs["M_BLOCK_8"] != 0)
         || spec.num_warps * 32 != threads
         || thread_k < 64
-        || !(64..=256).contains(&thread_n)
+        || !valid_thread_n
         || threads < 128
         || !fast_shape_ok
+        || !n32_shape_ok
     {
         return Err(ExecutorError::Manifest(format!(
             "invalid Marlin dense config for {}",
@@ -1640,5 +1810,121 @@ mod tests {
             fast_decode_ctas_per_sm(&gdn_out.spec, 128, 74, 163_840, 128, 2_560),
             Some(1)
         );
+    }
+
+    #[test]
+    fn n32_decode_is_optional_and_selects_zero_lock_tiles_for_narrow_n() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = ctx.stream().unwrap();
+
+        // Legacy 24-entry Wave Q18 pack loads cleanly with n32_decode=false, fails when true.
+        let q18_dir = super::super::tests::marlin_dense_kernels_with_fast_decode();
+        assert!(
+            MarlinDenseBackend::load_with_options(
+                &ctx,
+                &stream,
+                &q18_dir.0,
+                MarlinDenseTiles::Wide,
+                true,
+                None,
+                false,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            MarlinDenseBackend::load_with_options(
+                &ctx,
+                &stream,
+                &q18_dir.0,
+                MarlinDenseTiles::Wide,
+                true,
+                None,
+                true,
+            ),
+            Err(ExecutorError::Manifest(msg)) if msg.contains("--marlin-dense-n32-decode")
+        ));
+
+        // 27-entry Wave D5 pack: n32_decode=false preserves exact Wave Q18 selection.
+        let d5_dir = super::super::tests::marlin_dense_kernels_with_n32_decode();
+        let off = MarlinDenseBackend::load_with_options(
+            &ctx,
+            &stream,
+            &d5_dir.0,
+            MarlinDenseTiles::Wide,
+            true,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!off.n32_decode_enabled());
+        let off_gdn = off.select(5, 2_560, 6_144).unwrap();
+        assert_eq!(off_gdn.spec.name, "marlin_dense_u8_m8_k128_n64_t128");
+        assert_eq!(off_gdn.grid, 74);
+
+        // n32_decode=true: zero-lock N=32 tiles for narrow-N shapes at M=1..32,
+        // while wide shapes (N/64 >= 74) keep Wave Q18 fast-decode selection.
+        let on = MarlinDenseBackend::load_with_options(
+            &ctx,
+            &stream,
+            &d5_dir.0,
+            MarlinDenseTiles::Wide,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(on.n32_decode_enabled());
+        for (m, expected_name, expected_smem) in [
+            (1, "marlin_dense_u8_m8_k128_n32_t128_s3", 24_768),
+            (7, "marlin_dense_u8_m8_k128_n32_t128_s3", 24_768),
+            (8, "marlin_dense_u8_m8_k128_n32_t128_s3", 24_768),
+            (12, "marlin_dense_u8_m16_k128_n32_t128_s3", 24_768),
+            (16, "marlin_dense_u8_m16_k128_n32_t128_s3", 24_768),
+            (28, "marlin_dense_u8_m32_k128_n32_t128_s3", 37_056),
+            (32, "marlin_dense_u8_m32_k128_n32_t128_s3", 37_056),
+        ] {
+            for (n, k, expected_grid) in [
+                (2_560, 6_144, 80), // gdn_out / qsa_out
+                (2_560, 2_560, 80), // mtp.fc_{embedding,hidden}
+                (2_560, 640, 80),   // shared_expert.down_proj
+                (1_280, 2_560, 40), // shared_expert.gate_up_proj
+            ] {
+                let launch = on.select(m, n, k).unwrap();
+                assert_eq!(launch.spec.name, expected_name, "M={m} N={n} K={k}");
+                assert_eq!(launch.grid, expected_grid, "M={m} N={n} K={k}");
+                assert_eq!(launch.shared_memory, expected_smem, "M={m} N={n} K={k}");
+            }
+        }
+        // Wide shapes (qkvz, qsa_qkv, ple.kv_proj, draft_head, lm_head) stay on Wave Q18 / legacy.
+        for (n, k, expected_name, expected_grid) in [
+            (16_384, 2_560, "marlin_dense_u8_m8_k128_n64_t128_s3", 256),
+            (13_952, 2_560, "marlin_dense_u8_m8_k128_n64_t128_s3", 218),
+            (12_800, 2_560, "marlin_dense_u8_m8_k128_n64_t128_s3", 200),
+            (65_664, 2_560, "marlin_dense_u8_m8_k64_n128_t128", 74 * 3),
+        ] {
+            let launch = on.select(5, n, k).unwrap();
+            assert_eq!(launch.spec.name, expected_name, "N={n} K={k}");
+            assert_eq!(launch.grid, expected_grid, "N={n} K={k}");
+        }
+        // M > 32 falls through to wide legacy tiles.
+        let m48 = on.select(48, 2_560, 6_144).unwrap();
+        assert_eq!(m48.spec.name, "marlin_dense_u8_m48_k128_n64_t128");
+        assert_eq!(m48.grid, 74);
+
+        // Standalone n32_decode without fast_decode also works for narrow N.
+        let standalone = MarlinDenseBackend::load_with_options(
+            &ctx,
+            &stream,
+            &d5_dir.0,
+            MarlinDenseTiles::Wide,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        let gdn = standalone.select(7, 2_560, 6_144).unwrap();
+        assert_eq!(gdn.spec.name, "marlin_dense_u8_m8_k128_n32_t128_s3");
+        assert_eq!(gdn.grid, 80);
     }
 }

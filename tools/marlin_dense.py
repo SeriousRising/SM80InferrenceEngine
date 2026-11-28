@@ -89,6 +89,14 @@ FAST_DECODE_GEMM_CONFIGS = [
     ("marlin_dense_u8_m8_k128_n64_t128_s3", 128, 64, 128, True, 1, FAST_DECODE_STAGES),
 ]
 
+# Wave D5: 3-stage SM80 zero-lock N=32 narrow-N decode/absorb tiles (80 tiles for N=2560).
+# (name, thread_k, thread_n, threads, m_block_size_8, thread_m_blocks, stages)
+N32_DECODE_GEMM_CONFIGS = [
+    ("marlin_dense_u8_m8_k128_n32_t128_s3", 128, 32, 128, True, 1, FAST_DECODE_STAGES),
+    ("marlin_dense_u8_m16_k128_n32_t128_s3", 128, 32, 128, False, 1, FAST_DECODE_STAGES),
+    ("marlin_dense_u8_m32_k128_n32_t128_s3", 128, 32, 128, False, 2, FAST_DECODE_STAGES),
+]
+
 QUANTIZE_BF16_ROWS = "marlin_dense_quantize_bf16_rows"
 PREPROCESS_CONFIGS = [
     (
@@ -192,7 +200,7 @@ def build_marlin_dense(out: Path, nvcc: str | None = None) -> dict[str, Any]:
     all_gemm_configs = [
         (name, thread_k, thread_n, threads, m8, m_blocks, STAGES)
         for name, thread_k, thread_n, threads, m8, m_blocks in GEMM_CONFIGS
-    ] + list(FAST_DECODE_GEMM_CONFIGS)
+    ] + list(FAST_DECODE_GEMM_CONFIGS) + list(N32_DECODE_GEMM_CONFIGS)
     for name, thread_k, thread_n, threads, m8, m_blocks, stages in all_gemm_configs:
         entry = kernel_entry(
             name,

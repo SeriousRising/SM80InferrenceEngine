@@ -377,6 +377,7 @@ pub const ENGINE_USAGE: &str = "\
  --mtp-single-graph           execute single-request (c1) MTP absorb+chain in one GPU graph with on-device link/sampling (sm80-serve --max-batch >= 2; requires --mtp >= 2, --cuda-graph, --fast-draft-sampling, --draft-head w8a16, --draft-vocab; default off)\n\
  --marlin-dense-tiles narrow|wide  dense Marlin calls above 16 rows on 32/48/64-row tiles (default narrow)\n\
  --marlin-dense-fast-decode   Wave Q18 opt-in multi-CTA high-occupancy SM80 M<=8 dense Marlin decode tiles with exact shared memory (requires --w8a16-backend marlin; default off)\n\
+ --marlin-dense-n32-decode    Wave D5 opt-in zero-lock 3-stage SM80 N=32 narrow-N dense Marlin decode/absorb tiles for M<=32 (requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
  --marlin-dense-decode-config auto|NAME  optional m8 tile override for --marlin-dense-fast-decode (default auto)\n\
  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=7, default off; >4 requires --gdn-kernels cuda-* --gdn-decode-fast and k8 kernels; docs/mtp.md)\n\
  --mtp-c1-drafts N            batch-aware Qwen 3.8 c1 MTP draft width (1..=7; requires --mtp; drafts N at c1 and --mtp at c2+, default off)\n\
@@ -423,6 +424,7 @@ pub const ENGINE_USAGE: &str = "\
  --fast-pipeline-stage        fused PLE gather+dequant, zero-waste H2D staging, overlapped rank-0 host staging, parallel rank-0 commit, and persistent device-1 worker (opt-in; bit-exact)\n\
  --fast-ple-stage             Unit P26v2 opt-in parallel PLE+embedding host staging pool, 2-thread async speculative prefetch, parallel prefill madvise, and x86_64 L1 software prefetching (opt-in; bit-exact; default off)\n\
  --moe-zero-copy-overlap      zero-copy strided splits, 1-warp CUDA router, and secondary-stream shared-expert overlap (opt-in)\n\
+ --qwen-shared-mlp-overlap    Wave D5 opt-in pre-router moe_aux overlap unfusing shared_expert.gate_up_proj from BF16 router (requires --moe-zero-copy-overlap; 0 B extra VRAM; default off)\n\
  --router-cuda-kernels DIR    build_kernels.py --set router_cuda output (defaults to sibling router_cuda when present)\n\
  --qwen-moe-block-size 8|16|32|64|auto|auto64  opt-in Marlin NVFP4 MoE tile block size for Qwen prefill (requires --marlin-moe-fast; default 8)\n\
  --qwen-moe-m32-n256          prefer N256 for Qwen M32/M64 Marlin NVFP4 MoE tiles (requires --qwen-moe-block-size 32|64|auto|auto64; default off)\n\
@@ -438,7 +440,7 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-slim-scratch          share QSA step scratch across layers and skip capture/isolated scratch for large Qwen chunks (opt-in; auto >256)\n\
  --qwen-skinny-bf16 off|scalar|tc-reg|auto  opt-in skinny-M SM80 BF16 GEMM kernels for Qwen decode (requires --gemm cublas; default off)\n\
  --qwen-skinny-bf16-kernels DIR  inkling_ops_cuda directory containing bf16_gemm_skinny/tc_reg cubins\n\
- --int8-projections LIST      opt-in load-time W8A16 dense Marlin quantization for Qwen families (gdn_out,shared,qsa,hc,lm_head,all; requires --w8a16-backend marlin)\n\
+ --int8-projections LIST      opt-in load-time W8A16 dense Marlin quantization for Qwen families (gdn_out,shared,qsa,hc,ple,lm_head,all; requires --w8a16-backend marlin)\n\
  --int8-projections-replace   drop quantized BF16 originals and serve all M via wide Marlin dense tiles (requires --int8-projections and --marlin-dense-tiles wide)";
 
 #[derive(Clone, Debug, Default)]
@@ -506,8 +508,10 @@ impl EngineConfig {
                 self.options.fast_ple_stage = true;
             }
             "--moe-zero-copy-overlap" => self.options.moe_zero_copy_overlap = true,
+            "--qwen-shared-mlp-overlap" => self.options.qwen_shared_mlp_overlap = true,
             "--marlin-moe-fast" => self.options.marlin_moe_fast = true,
             "--marlin-dense-fast-decode" => self.options.marlin_dense_fast_decode = true,
+            "--marlin-dense-n32-decode" => self.options.marlin_dense_n32_decode = true,
             "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
             "--mtp-fc-w8a16" => self.options.mtp_fc_w8a16 = true,
             "--mtp-single-graph" => self.options.mtp_single_graph = true,
@@ -1426,6 +1430,16 @@ impl EngineConfig {
                 return Err("--qwen-fused-router-align requires --moe-backend marlin".to_owned());
             }
         }
+        if self.options.qwen_shared_mlp_overlap {
+            if !self.options.moe_zero_copy_overlap {
+                return Err("--qwen-shared-mlp-overlap requires --moe-zero-copy-overlap".to_owned());
+            }
+            if self.options.small_gemm == SmallGemm::Triton {
+                return Err(
+                    "--qwen-shared-mlp-overlap conflicts with --small-gemm triton".to_owned(),
+                );
+            }
+        }
         if !self.options.qwen_hc_cuda.is_enabled() && self.options.qwen_hc_cuda_kernels.is_some() {
             return Err("--qwen-hc-cuda-kernels requires --qwen-hc-cuda bf16 or w8a16".to_owned());
         }
@@ -1469,6 +1483,11 @@ impl EngineConfig {
         {
             return Err("--marlin-dense-fast-decode requires --w8a16-backend marlin".to_owned());
         }
+        if self.options.marlin_dense_n32_decode
+            && !matches!(self.options.w8a16_backend, W8a16Backend::Marlin)
+        {
+            return Err("--marlin-dense-n32-decode requires --w8a16-backend marlin".to_owned());
+        }
         if !self.options.int8_projections.is_empty()
             && !matches!(self.options.w8a16_backend, W8a16Backend::Marlin)
         {
@@ -1479,6 +1498,7 @@ impl EngineConfig {
             .int8_projections
             .contains(&Int8ProjectionFamily::Shared)
             && self.options.small_gemm == SmallGemm::Fused
+            && !self.options.qwen_shared_mlp_overlap
             && matches!(self.options.gemm, GemmBackend::Cublas { .. })
             && !self
                 .options
@@ -9732,6 +9752,88 @@ mod tests {
             Some("marlin_dense_u8_m8_k64_n64_t128_s3")
         );
         assert_eq!(drafter_opts.marlin_dense_tiles, MarlinDenseTiles::Narrow);
+
+        // Wave D5: --marlin-dense-n32-decode, --qwen-shared-mlp-overlap, --int8-projections shared,ple.
+        assert!(!EngineConfig::default().options.marlin_dense_n32_decode);
+        assert!(!EngineConfig::default().options.qwen_shared_mlp_overlap);
+        for flag in ["--marlin-dense-n32-decode", "--qwen-shared-mlp-overlap"] {
+            assert!(
+                ENGINE_USAGE.lines().any(|line| {
+                    line.trim_start().starts_with(flag) && line.contains("default off")
+                }),
+                "{flag} missing from ENGINE_USAGE"
+            );
+        }
+        let mut d5_bad_n32 = EngineConfig::default();
+        assert!(
+            d5_bad_n32
+                .apply("--marlin-dense-n32-decode", &mut std::iter::empty())
+                .unwrap()
+        );
+        assert!(d5_bad_n32.finish().is_err());
+
+        let mut d5_bad_overlap = EngineConfig::default();
+        assert!(
+            d5_bad_overlap
+                .apply("--qwen-shared-mlp-overlap", &mut std::iter::empty())
+                .unwrap()
+        );
+        assert!(d5_bad_overlap.finish().is_err());
+
+        let mut d5_bad_triton = EngineConfig::default();
+        let mut args = [
+            "--moe-zero-copy-overlap",
+            "--qwen-shared-mlp-overlap",
+            "--small-gemm",
+            "triton",
+        ]
+        .into_iter()
+        .map(str::to_owned);
+        while let Some(arg) = args.next() {
+            assert!(d5_bad_triton.apply(&arg, &mut args).unwrap());
+        }
+        assert!(d5_bad_triton.finish().is_err());
+
+        // --qwen-shared-mlp-overlap cleanly allows --small-gemm fused + --int8-projections shared,ple
+        // and forwards both flags to mtp_drafter_options.
+        let mut d5 = EngineConfig::default();
+        let mut args = [
+            "--gemm",
+            "cublas",
+            "--small-gemm",
+            "fused",
+            "--moe-zero-copy-overlap",
+            "--qwen-shared-mlp-overlap",
+            "--w8a16-backend",
+            "marlin",
+            "--marlin-dense-tiles",
+            "wide",
+            "--marlin-dense-fast-decode",
+            "--marlin-dense-n32-decode",
+            "--int8-projections",
+            "gdn_out,shared,ple",
+            "--int8-projections-replace",
+        ]
+        .into_iter()
+        .map(str::to_owned);
+        while let Some(arg) = args.next() {
+            assert!(d5.apply(&arg, &mut args).unwrap());
+        }
+        d5.finish().unwrap();
+        assert!(d5.options.marlin_dense_n32_decode);
+        assert!(d5.options.qwen_shared_mlp_overlap);
+        assert_eq!(
+            d5.options.int8_projections,
+            vec![
+                Int8ProjectionFamily::GdnOut,
+                Int8ProjectionFamily::Shared,
+                Int8ProjectionFamily::Ple,
+            ]
+        );
+        let d5_drafter = mtp_drafter_options(&d5, None, None, true);
+        assert!(d5_drafter.marlin_dense_n32_decode);
+        assert!(d5_drafter.qwen_shared_mlp_overlap);
+        assert_eq!(d5_drafter.int8_projections, d5.options.int8_projections);
 
         // Wave Q24: --mtp-fc-w8a16 and --mtp-single-graph (default off, validated, drafter-only).
         assert!(!EngineConfig::default().options.mtp_fc_w8a16);

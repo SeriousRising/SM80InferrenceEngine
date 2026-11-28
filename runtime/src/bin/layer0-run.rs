@@ -144,12 +144,20 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.moe_zero_copy_overlap = true;
             continue;
         }
+        if argument == "--qwen-shared-mlp-overlap" {
+            options.qwen_shared_mlp_overlap = true;
+            continue;
+        }
         if argument == "--marlin-moe-fast" {
             options.marlin_moe_fast = true;
             continue;
         }
         if argument == "--marlin-dense-fast-decode" {
             options.marlin_dense_fast_decode = true;
+            continue;
+        }
+        if argument == "--marlin-dense-n32-decode" {
+            options.marlin_dense_n32_decode = true;
             continue;
         }
         if argument == "--qsa-decode-fast" {
@@ -455,6 +463,9 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     if options.marlin_dense_fast_decode && !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
         return Err("--marlin-dense-fast-decode requires --w8a16-backend marlin".to_owned());
     }
+    if options.marlin_dense_n32_decode && !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
+        return Err("--marlin-dense-n32-decode requires --w8a16-backend marlin".to_owned());
+    }
     if options.qwen_moe_m8_grid4 && !options.marlin_moe_fast {
         return Err("--qwen-moe-m8-grid4 requires --marlin-moe-fast".to_owned());
     }
@@ -493,6 +504,14 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
         }
         if !matches!(options.moe_backend, MoeBackend::Marlin) {
             return Err("--qwen-fused-router-align requires --moe-backend marlin".to_owned());
+        }
+    }
+    if options.qwen_shared_mlp_overlap {
+        if !options.moe_zero_copy_overlap {
+            return Err("--qwen-shared-mlp-overlap requires --moe-zero-copy-overlap".to_owned());
+        }
+        if options.small_gemm == SmallGemm::Triton {
+            return Err("--qwen-shared-mlp-overlap conflicts with --small-gemm triton".to_owned());
         }
     }
     if !options.qwen_hc_cuda.is_enabled() && options.qwen_hc_cuda_kernels.is_some() {

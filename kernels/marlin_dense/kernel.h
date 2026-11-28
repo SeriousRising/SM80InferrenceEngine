@@ -48,3 +48,17 @@
         has_bias != 0, use_atomic_add != 0, use_fp32_reduce != 0,              \
         max_shared_mem);                                                       \
   }
+
+// Wave D5: Zero-lock SM80 3-stage N=32 BF16/U8B128 instantiation (`K=128`,
+// `threads=128`) reading existing 16x64 Marlin-repacked weights with zero
+// Stream-K locks and zero C_tmp traffic.
+#define MARLIN_DENSE_U8_N32_S3_ENTRY(symbol, threads, m_blocks, m8,            \
+                                     min_blocks)                               \
+  extern "C" __global__ __launch_bounds__(threads, min_blocks) void            \
+      symbol(MARLIN_DENSE_KERNEL_PARAMS) {                                     \
+    marlin::MarlinDeviceU8N32<threads, m_blocks, m8, 3>(                       \
+        A, B, C, C_tmp, b_bias_ptr, a_scales_ptr, scales_ptr,                  \
+        global_scale_ptr, zp_ptr, prob_m, prob_n, prob_k, lda, locks,          \
+        has_bias != 0, use_atomic_add != 0, use_fp32_reduce != 0,              \
+        max_shared_mem);                                                       \
+  }
