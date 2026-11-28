@@ -110,6 +110,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::qsa::FULL80_SCORES
         | super::qsa::DECODE_FAST_SCORES5
         | super::qsa::DECODE_FAST_SCORES
+        | super::qsa_scores_cuda::SCORES_M1_KERNEL
         | super::qsa_scores_cuda::SCORES_M8_KERNEL
         | super::qsa_scores_cuda::SCORES_M16_KERNEL
         | super::qsa_scores_cuda::SCORES_M32_KERNEL
@@ -731,6 +732,7 @@ mod tests {
         );
         assert_eq!(classify_kernel("w8a16_gemm/n32_k512_w4"), "gdn_projection");
         assert_eq!(classify_kernel("qsa_attention_split"), "qsa_attention");
+        assert_eq!(classify_kernel("qsa_index_scores_m1_cuda"), "qsa_attention");
         assert_eq!(classify_kernel("qsa_index_scores_m8_cuda"), "qsa_attention");
         assert_eq!(
             classify_kernel("qsa_index_scores_m16_cuda"),

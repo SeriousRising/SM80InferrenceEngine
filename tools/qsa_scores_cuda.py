@@ -42,6 +42,7 @@ SCORES_ARGUMENTS: list[tuple[str, str]] = [
 
 # (name, block_m, grid)
 KERNEL_CONFIGS: list[tuple[str, int, str]] = [
+    ("qsa_index_scores_m1_cuda", 1, "(M, cdiv(N, 64), 1)"),
     ("qsa_index_scores_m8_cuda", 8, "(cdiv(M, 8), cdiv(N, 64), 1)"),
     ("qsa_index_scores_m16_cuda", 16, "(cdiv(M, 16), cdiv(N, 64), 1)"),
     ("qsa_index_scores_m32_cuda", 32, "(cdiv(M, 32), cdiv(N, 64), 1)"),

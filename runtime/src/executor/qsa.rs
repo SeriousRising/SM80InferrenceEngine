@@ -42,6 +42,8 @@ pub(super) const DECODE_FAST_KERNEL_NAMES: [&str; 3] = [
     DECODE_FAST_ATTENTION_SPLIT,
 ];
 pub(super) const SCORE_BUCKET: u32 = 4096;
+/// Coarse Tier-1 compressed-block ceiling for `--qsa-coarse-graph-buckets` (20,480 blocks = 80k tokens).
+pub const COARSE_SCORE_TIER1: u32 = 20_480;
 pub(super) const PARALLEL_KERNEL_NAMES: [&str; 3] = [SELECT_TILES, SELECT_JOIN, SELECT_PACK];
 const LOWRANK: usize = 320;
 const DOWN_INJECT_ROWS: usize = 336;
@@ -301,6 +303,28 @@ pub fn score_rows_fast(max_visible: u32, max_context: u32, cuda_graph: bool, pre
     }
 }
 
+/// Coarse 2-tier graph-bucketed score row count for `--qsa-coarse-graph-buckets`:
+/// buckets `max_visible` into `<= COARSE_SCORE_TIER1` (`20,480` blocks = `80k`
+/// tokens, single-CTA select) and `> COARSE_SCORE_TIER1` (`max_context / 4`,
+/// split select) so deep decode incurs at most 2 score-grid captures across 262k.
+pub fn score_rows_coarse(
+    max_visible: u32,
+    max_context: u32,
+    cuda_graph: bool,
+    prefill: bool,
+) -> u32 {
+    let cap = max_context / COMPRESS_RATIO as u32;
+    if cuda_graph && !prefill {
+        if max_visible <= COARSE_SCORE_TIER1 {
+            COARSE_SCORE_TIER1.min(cap)
+        } else {
+            cap
+        }
+    } else {
+        max_visible
+    }
+}
+
 /// Entries of one row of the `qsa_select` scratch: the candidates, then one maximum per group.
 pub fn select_scratch_stride(max_context: usize) -> usize {
     SELECT_CANDIDATES + (max_context / COMPRESS_RATIO).div_ceil(SELECT_GROUP)
@@ -357,6 +381,15 @@ pub fn attention_ops(step: &QsaStep) -> Result<Vec<Op>, ExecutorError> {
 pub(crate) fn attention_ops_with_fast(
     step: &QsaStep,
     fast_decode: bool,
+    max_flat_rows: usize,
+) -> Result<Vec<Op>, ExecutorError> {
+    attention_ops_with_bucketing(step, fast_decode, false, max_flat_rows)
+}
+
+pub(crate) fn attention_ops_with_bucketing(
+    step: &QsaStep,
+    fast_decode: bool,
+    coarse_buckets: bool,
     max_flat_rows: usize,
 ) -> Result<Vec<Op>, ExecutorError> {
     let (m, b) = (step.tokens, step.requests);
@@ -473,7 +506,9 @@ pub(crate) fn attention_ops_with_fast(
         ]);
         // Graphed decode keeps a bucketed launch shape so buckets do not
         // churn every four positions. Other steps launch only visible tiles.
-        let score_rows = if fast_decode {
+        let score_rows = if coarse_buckets {
+            score_rows_coarse(max_visible, step.max_context, step.cuda_graph, step.prefill)
+        } else if fast_decode {
             score_rows_fast(max_visible, step.max_context, step.cuda_graph, step.prefill)
         } else if step.cuda_graph && !step.prefill {
             step.max_context / COMPRESS_RATIO as u32

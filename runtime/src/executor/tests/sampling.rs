@@ -4819,3 +4819,469 @@ fn wave_d2_mtp_single_graph_v5_1row_absorb_slice_and_v3_link() {
         assert!(launches.iter().all(|l| l.name != topk_cuda::SPLIT20_KERNEL));
     }
 }
+
+
+#[test]
+fn wave_d3_mtp_reuse_qsa_selection_deep_context_skips_scores_and_select_and_copies_row() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let (glue_dir, records) = mtp_glue_directory_vocab(128);
+    let package = mtp_package(&records);
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let topk_v4 = topk_cuda_kernels_v4();
+    let select_pack = Directory::new();
+    qsa_cuda::write_mock_pack(&select_pack.0);
+    let scores_pack = Directory::new();
+    qsa_scores_cuda::write_mock_pack(&scores_pack.0);
+    let prefill_pack = Directory::new();
+    qsa_prefill_cuda::write_mock_pack(&prefill_pack.0);
+    let vocab = Arc::new(DraftVocab::new((0..128).collect()).unwrap());
+
+    // 1. Validation: --mtp-reuse-qsa-selection requires --mtp-single-graph.
+    let bad_opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        draft_head: DraftHead::W8a16,
+        draft_vocab: Some(Arc::clone(&vocab)),
+        cuda_graph: true,
+        fast_draft_sampling: true,
+        topk_cuda_kernels: Some(topk_v4.0.clone()),
+        mtp_single_graph: false,
+        mtp_reuse_qsa_selection: true,
+        max_context: Some(16_384),
+        slots: Some(2),
+        ..ple_options(&package, &glue_dir)
+    };
+    let err = load_range(&ctx, &package, &directory, &bad_opts)
+        .err()
+        .expect("mtp_reuse_qsa_selection without mtp_single_graph must fail");
+    assert!(err.to_string().contains("--mtp-single-graph"), "{err}");
+
+    // 2. 0 B VRAM delta vs mtp_single_graph without reuse.
+    let base_opts = ExecutorOptions {
+        mtp_single_graph: true,
+        mtp_reuse_qsa_selection: false,
+        qsa_cuda_select: true,
+        qsa_cuda_kernels: Some(select_pack.0.clone()),
+        qsa_scores_cuda: true,
+        qsa_scores_cuda_decode: true,
+        qsa_scores_cuda_kernels: Some(scores_pack.0.clone()),
+        qsa_decode_cuda: true,
+        qsa_decode_splits_v2: true,
+        qsa_prefill_cuda_kernels: Some(prefill_pack.0.clone()),
+        ..bad_opts
+    };
+    let reuse_opts = ExecutorOptions {
+        mtp_reuse_qsa_selection: true,
+        ..base_opts.clone()
+    };
+    let host = reuse_opts.host_tensors.clone().expect("glue hosts");
+    let base_exec = load_range(&ctx, &package, &directory, &base_opts).unwrap();
+    let mut exec = load_range(&ctx, &package, &directory, &reuse_opts).unwrap();
+    assert_eq!(
+        exec.footprint().total(),
+        base_exec.footprint().total(),
+        "--mtp-reuse-qsa-selection must have 0 B VRAM delta"
+    );
+    exec.install_quantized_lm_head(pruned_quantized_lm_head(&ctx, 128))
+        .unwrap();
+    let mut drafter = super::mtp::BatchedMtpDrafter::new(exec, host).unwrap();
+    let slot = drafter.admit().unwrap();
+    drafter
+        .absorb(slot, &[1i64; 16], &vec![0u16; 16 * HC_WIDTH])
+        .unwrap();
+
+    let verify_multi = DeviceMultiRows {
+        buffer: drafter.executor().scratch.streams_a.raw_address(),
+        context: drafter.executor().context_raw_handle(),
+        first_row: 0,
+        rows: 5,
+    };
+    let queue_chain_tokens = |d: &super::mtp::BatchedMtpDrafter<'_>, toks: &[i32]| {
+        let sg = d.executor().mtp_single_graph.as_ref().unwrap();
+        let bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+        mock::queue_download_contents(sg.chain_tokens_out.address(), bytes);
+    };
+    let prev_drafts = [10, 11, 12, 13];
+    let accepted_3 = super::mtp::Accepted {
+        count: 2,
+        bonus: 12,
+        emitted: vec![10, 11, 12],
+    };
+
+    // 3. Short context (visible <= 512): reuse does NOT trigger; chain runs qsa_select normally.
+    mock::clear_launches();
+    queue_chain_tokens(&drafter, &[20, 21, 22, 23]);
+    let short_drafts = drafter
+        .draft_next_round(
+            &[super::mtp::DraftNextInput {
+                request: slot,
+                accepted: &accepted_3,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+        )
+        .unwrap();
+    assert_eq!(short_drafts, vec![vec![20, 21, 22, 23]]);
+    assert!(
+        drafter
+            .executor()
+            .mtp_chain_graphs
+            .keys()
+            .any(|k| !k.qsa_reuse_selection),
+        "short context (visible <= 512) must not activate qsa_reuse_selection"
+    );
+
+    // 4. Deep context (visible > 512, pos = 8192 -> visible = 2048 > 512):
+    //    absorb runs scores + select; chain copies absorb_last_row -> row 0 and skips BOTH!
+    drafter.set_base_position_for_test(slot, 8_192);
+    let deep_accepted = super::mtp::Accepted {
+        count: 4,
+        bonus: 14,
+        emitted: vec![10, 11, 12, 13, 14],
+    };
+    mock::clear_launches();
+    queue_chain_tokens(&drafter, &[30, 31, 32, 33]);
+    let deep_drafts = drafter
+        .draft_next_round(
+            &[super::mtp::DraftNextInput {
+                request: slot,
+                accepted: &deep_accepted,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+        )
+        .unwrap();
+    assert_eq!(deep_drafts, vec![vec![30, 31, 32, 33]]);
+
+    // Verify captured chain graph has qsa_reuse_selection == true and qsa_scores_tokens == 0.
+    let reuse_keys: Vec<_> = drafter
+        .executor()
+        .mtp_chain_graphs
+        .keys()
+        .filter(|k| k.qsa_reuse_selection)
+        .copied()
+        .collect();
+    assert_eq!(
+        reuse_keys.len(),
+        1,
+        "deep context must capture exactly 1 reuse MtpChainGraphKey"
+    );
+    assert_eq!(reuse_keys[0].qsa_scores_tokens, 0);
+    assert_eq!(reuse_keys[0].qsa_splits, 32);
+
+    // Verify the captured chain launches (last graph captured) skipped qsa_index_scores AND qsa_select,
+    // while still launching qsa_prefill_attn_split_cuda with 32 splits!
+    let cap = mock::captured_launches();
+    let chain_start = cap
+        .iter()
+        .position(|l| l.name == topk_cuda::CHAIN_LINK_V2_KERNEL)
+        .expect("chain link v2 captured");
+    let chain_launches = &cap[chain_start..];
+    assert!(
+        chain_launches
+            .iter()
+            .all(|l| { !l.name.contains("index_scores") && !l.name.contains("qsa_select") }),
+        "chained steps with --mtp-reuse-qsa-selection must skip qsa_index_scores and qsa_select: {:?}",
+        chain_launches.iter().map(|l| &l.name).collect::<Vec<_>>()
+    );
+    assert!(
+        chain_launches
+            .iter()
+            .any(|l| l.name == qsa_prefill_cuda::SPLIT_KERNEL && l.grid == [1, 32, 2]),
+        "chained steps must still run QSA attention (32 splits)"
+    );
+
+    // 5. Subsequent round with absorb_rows = 1 (accepted.count = 0) reuses the EXACT SAME chain graph!
+    let accepted_1 = super::mtp::Accepted {
+        count: 0,
+        bonus: 15,
+        emitted: vec![15],
+    };
+    queue_chain_tokens(&drafter, &[40, 41, 42, 43]);
+    let deep_drafts_2 = drafter
+        .draft_next_round(
+            &[super::mtp::DraftNextInput {
+                request: slot,
+                accepted: &accepted_1,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+        )
+        .unwrap();
+    assert_eq!(deep_drafts_2, vec![vec![40, 41, 42, 43]]);
+    assert_eq!(
+        drafter
+            .executor()
+            .mtp_chain_graphs
+            .keys()
+            .filter(|k| k.qsa_reuse_selection)
+            .count(),
+        1,
+        "absorb_rows=1 and absorb_rows=5 must share 1 reuse MtpChainGraphKey"
+    );
+
+    drafter.release(slot).unwrap();
+}
+
+#[test]
+fn wave_d3_mtp_reuse_qsa_selection_boundaries_512_513_and_decode_cuda_min_pos() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let (glue_dir, records) = mtp_glue_directory_vocab(128);
+    let package = mtp_package(&records);
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let topk_v4 = topk_cuda_kernels_v4();
+    let select_pack = Directory::new();
+    qsa_cuda::write_mock_pack(&select_pack.0);
+    let scores_pack = Directory::new();
+    qsa_scores_cuda::write_mock_pack(&scores_pack.0);
+    let prefill_pack = Directory::new();
+    qsa_prefill_cuda::write_mock_pack(&prefill_pack.0);
+    let vocab = Arc::new(DraftVocab::new((0..128).collect()).unwrap());
+
+    let opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        draft_head: DraftHead::W8a16,
+        draft_vocab: Some(Arc::clone(&vocab)),
+        cuda_graph: true,
+        fast_draft_sampling: true,
+        topk_cuda_kernels: Some(topk_v4.0.clone()),
+        mtp_single_graph: true,
+        mtp_reuse_qsa_selection: true,
+        qsa_cuda_select: true,
+        qsa_cuda_kernels: Some(select_pack.0.clone()),
+        qsa_scores_cuda: true,
+        qsa_scores_cuda_decode: true,
+        qsa_scores_cuda_kernels: Some(scores_pack.0.clone()),
+        qsa_decode_cuda: true,
+        qsa_decode_splits_v2: true,
+        qsa_prefill_cuda_kernels: Some(prefill_pack.0.clone()),
+        max_context: Some(16_384),
+        slots: Some(2),
+        ..ple_options(&package, &glue_dir)
+    };
+    let host = opts.host_tensors.clone().expect("glue hosts");
+    let mut exec = load_range(&ctx, &package, &directory, &opts).unwrap();
+    exec.install_quantized_lm_head(pruned_quantized_lm_head(&ctx, 128))
+        .unwrap();
+    let mut drafter = super::mtp::BatchedMtpDrafter::new(exec, host).unwrap();
+    let slot = drafter.admit().unwrap();
+    drafter
+        .absorb(slot, &[1i64; 16], &vec![0u16; 16 * HC_WIDTH])
+        .unwrap();
+
+    let verify_multi = DeviceMultiRows {
+        buffer: drafter.executor().scratch.streams_a.raw_address(),
+        context: drafter.executor().context_raw_handle(),
+        first_row: 0,
+        rows: 5,
+    };
+    let queue_chain_tokens = |d: &super::mtp::BatchedMtpDrafter<'_>, toks: &[i32]| {
+        let sg = d.executor().mtp_single_graph.as_ref().unwrap();
+        let bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+        mock::queue_download_contents(sg.chain_tokens_out.address(), bytes);
+    };
+    let prev_drafts = [10, 11, 12, 13];
+    let accepted_1 = super::mtp::Accepted {
+        count: 0,
+        bonus: 15,
+        emitted: vec![15],
+    };
+    let step_at_new_base_pos =
+        |d: &mut super::mtp::BatchedMtpDrafter<'_>, new_base_pos: i64, toks: Option<&[i32]>| {
+            d.set_base_position_for_test(slot, new_base_pos - 1);
+            mock::clear_launches();
+            if let Some(toks) = toks {
+                queue_chain_tokens(d, toks);
+            }
+            d.draft_next_round(
+                &[super::mtp::DraftNextInput {
+                    request: slot,
+                    accepted: &accepted_1,
+                    drafts: &prev_drafts,
+                    verify_multi,
+                }],
+                4,
+            )
+            .unwrap()
+        };
+
+    // 1. new_base_pos = 2047 -> visible_blocks = 512 (<= 512), chain 2048..=2050 (visible = 512):
+    //    non-reuse single-graph bucket with qsa_scores_tokens = 0.
+    assert_eq!(qsa::visible_blocks(2047), 512);
+    let drafts = step_at_new_base_pos(&mut drafter, 2047, Some(&[20, 21, 22, 23]));
+    assert_eq!(drafts, vec![vec![20, 21, 22, 23]]);
+    assert_eq!(drafter.base_position(slot), 2047);
+    assert_eq!(drafter.executor().mtp_chain_graphs.len(), 1);
+    let key_2047 = *drafter.executor().mtp_chain_graphs.keys().next().unwrap();
+    assert!(!key_2047.qsa_reuse_selection);
+    assert_eq!(key_2047.qsa_scores_tokens, 0);
+    assert!(!key_2047.qsa_decode_cuda);
+
+    // 2. new_base_pos = 2049 -> visible_blocks = 512 (<= 512), chain 2050..=2052 straddles
+    //    visible 512 -> 513: single-graph must cleanly fall back without capturing a chain graph.
+    assert_eq!(qsa::visible_blocks(2049), 512);
+    let fallback_512 = step_at_new_base_pos(&mut drafter, 2049, None);
+    assert_eq!(fallback_512.len(), 1);
+    assert_eq!(fallback_512[0].len(), 4);
+    assert_eq!(drafter.base_position(slot), 2049);
+    assert_eq!(
+        drafter.executor().mtp_chain_graphs.len(),
+        1,
+        "straddling visible 512->513 must fall back cleanly without capturing a new chain graph"
+    );
+    assert!(
+        mock::captured_launches()
+            .iter()
+            .all(|l| l.name != topk_cuda::CHAIN_LINK_V2_KERNEL),
+        "fallback round must not capture a chained single-graph step"
+    );
+
+    // 3. new_base_pos = 2050 -> visible_blocks = 512 (<= 512), chain 2051..=2053 (visible = 513):
+    //    absorb did not run top-512 select, so reuse MUST remain off while chain scores + selects.
+    assert_eq!(qsa::visible_blocks(2050), 512);
+    let drafts = step_at_new_base_pos(&mut drafter, 2050, Some(&[30, 31, 32, 33]));
+    assert_eq!(drafts, vec![vec![30, 31, 32, 33]]);
+    assert_eq!(drafter.base_position(slot), 2050);
+    assert!(
+        drafter
+            .executor()
+            .mtp_chain_graphs
+            .keys()
+            .all(|k| !k.qsa_reuse_selection),
+        "new_base_pos=2050 (visible=512) must not activate qsa_reuse_selection"
+    );
+    assert!(
+        drafter
+            .executor()
+            .mtp_chain_graphs
+            .keys()
+            .any(|k| !k.qsa_reuse_selection && k.qsa_scores_tokens > 0 && !k.qsa_decode_cuda),
+        "new_base_pos=2050 must capture a non-reuse chain graph with scores+select enabled"
+    );
+    let cap_2050 = mock::captured_launches();
+    let chain_start_2050 = cap_2050
+        .iter()
+        .position(|l| l.name == topk_cuda::CHAIN_LINK_V2_KERNEL)
+        .expect("chain link v2 captured at new_base_pos=2050");
+    let chain_2050 = &cap_2050[chain_start_2050..];
+    assert!(
+        chain_2050
+            .iter()
+            .any(|l| l.name == qsa_scores_cuda::SCORES_M1_KERNEL),
+        "non-reuse chain at new_base_pos=2050 must run qsa_index_scores_m1_cuda"
+    );
+    assert!(
+        chain_2050.iter().any(|l| l.name == qsa_cuda::SELECT_KERNEL),
+        "non-reuse chain at new_base_pos=2050 must run qsa_select_cuda"
+    );
+
+    // 4. new_base_pos = 2051 -> visible_blocks = 513 (> 512), chain 2052..=2054 (visible = 513):
+    //    exact activation boundary for qsa_reuse_selection (< DECODE_CUDA_MIN_POS = 4096).
+    assert_eq!(qsa::visible_blocks(2051), 513);
+    let drafts = step_at_new_base_pos(&mut drafter, 2051, Some(&[40, 41, 42, 43]));
+    assert_eq!(drafts, vec![vec![40, 41, 42, 43]]);
+    assert_eq!(drafter.base_position(slot), 2051);
+    let reuse_keys_pre: Vec<_> = drafter
+        .executor()
+        .mtp_chain_graphs
+        .keys()
+        .filter(|k| k.qsa_reuse_selection)
+        .copied()
+        .collect();
+    assert_eq!(
+        reuse_keys_pre.len(),
+        1,
+        "new_base_pos=2051 (visible=513) must activate qsa_reuse_selection"
+    );
+    assert_eq!(reuse_keys_pre[0].qsa_scores_tokens, 0);
+    assert!(!reuse_keys_pre[0].qsa_decode_cuda);
+    let cap_2051 = mock::captured_launches();
+    let chain_start_2051 = cap_2051
+        .iter()
+        .position(|l| l.name == topk_cuda::CHAIN_LINK_V2_KERNEL)
+        .expect("chain link v2 captured at new_base_pos=2051");
+    let chain_2051 = &cap_2051[chain_start_2051..];
+    assert!(
+        chain_2051
+            .iter()
+            .all(|l| !l.name.contains("index_scores") && !l.name.contains("qsa_select")),
+        "reuse chain at new_base_pos=2051 must skip index_scores and qsa_select"
+    );
+    assert!(
+        chain_2051
+            .iter()
+            .all(|l| l.name != qsa_prefill_cuda::SPLIT_KERNEL),
+        "chain below DECODE_CUDA_MIN_POS=4096 must stay on Triton QSA attention"
+    );
+
+    // 5. new_base_pos = 4094 -> chain 4095..=4097 straddles DECODE_CUDA_MIN_POS (4095 -> 4096):
+    //    even with reuse active, decode_cuda/splits mismatch must cleanly fall back.
+    assert_eq!(qsa_prefill_cuda::DECODE_CUDA_MIN_POS, 4096);
+    let graphs_before_4094 = drafter.executor().mtp_chain_graphs.len();
+    let fallback_4096 = step_at_new_base_pos(&mut drafter, 4094, None);
+    assert_eq!(fallback_4096.len(), 1);
+    assert_eq!(fallback_4096[0].len(), 4);
+    assert_eq!(drafter.base_position(slot), 4094);
+    assert_eq!(
+        drafter.executor().mtp_chain_graphs.len(),
+        graphs_before_4094,
+        "straddling DECODE_CUDA_MIN_POS (4095->4096) must fall back cleanly"
+    );
+
+    // 6. new_base_pos = 4095 -> chain 4096..=4098 (all >= DECODE_CUDA_MIN_POS):
+    //    reuse activates on the CUDA decode attention bucket (32 splits); new_base_pos = 4096
+    //    (chain 4097..=4099) reuses the exact same captured chain graph.
+    let drafts_4095 = step_at_new_base_pos(&mut drafter, 4095, Some(&[50, 51, 52, 53]));
+    assert_eq!(drafts_4095, vec![vec![50, 51, 52, 53]]);
+    assert_eq!(drafter.base_position(slot), 4095);
+    let reuse_cuda_keys: Vec<_> = drafter
+        .executor()
+        .mtp_chain_graphs
+        .keys()
+        .filter(|k| k.qsa_reuse_selection && k.qsa_decode_cuda)
+        .copied()
+        .collect();
+    assert_eq!(reuse_cuda_keys.len(), 1);
+    assert_eq!(reuse_cuda_keys[0].qsa_scores_tokens, 0);
+    assert_eq!(reuse_cuda_keys[0].qsa_splits, 32);
+    let cap_4095 = mock::captured_launches();
+    let chain_start_4095 = cap_4095
+        .iter()
+        .position(|l| l.name == topk_cuda::CHAIN_LINK_V2_KERNEL)
+        .expect("chain link v2 captured at new_base_pos=4095");
+    let chain_4095 = &cap_4095[chain_start_4095..];
+    assert!(
+        chain_4095
+            .iter()
+            .all(|l| !l.name.contains("index_scores") && !l.name.contains("qsa_select")),
+        "reuse chain at new_base_pos=4095 must skip index_scores and qsa_select"
+    );
+    assert!(
+        chain_4095
+            .iter()
+            .any(|l| l.name == qsa_prefill_cuda::SPLIT_KERNEL && l.grid == [1, 32, 2]),
+        "chain at >= DECODE_CUDA_MIN_POS must launch qsa_prefill_attn_split_cuda with 32 splits"
+    );
+
+    let graphs_before_4096 = drafter.executor().mtp_chain_graphs.len();
+    let drafts_4096 = step_at_new_base_pos(&mut drafter, 4096, Some(&[60, 61, 62, 63]));
+    assert_eq!(drafts_4096, vec![vec![60, 61, 62, 63]]);
+    assert_eq!(drafter.base_position(slot), 4096);
+    assert_eq!(
+        drafter.executor().mtp_chain_graphs.len(),
+        graphs_before_4096,
+        "new_base_pos=4096 must reuse the 4095 CUDA decode reuse chain graph"
+    );
+
+    drafter.release(slot).unwrap();
+}

@@ -22,7 +22,7 @@ BN = 32
 PAGE = 64
 SEL_STRIDE = 2052
 QKV_STRIDE = 13952
-MAX_SPLITS = 16
+MAX_SPLITS = 32
 
 ATTN_ARGUMENTS: list[tuple[str, str]] = [
     ("q_ptr", "*bf16"),

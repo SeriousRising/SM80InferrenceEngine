@@ -2317,7 +2317,8 @@ pub(crate) mod mock {
                     "qsa_prefill_scores4_round2_kernel"
                     | "qsa_decode_scores5_direct_kernel"
                     | "qsa_index_scores_direct_kernel" => (10, &[3, 7]),
-                    "qsa_index_scores_m8_cuda"
+                    "qsa_index_scores_m1_cuda"
+                    | "qsa_index_scores_m8_cuda"
                     | "qsa_index_scores_m16_cuda"
                     | "qsa_index_scores_m32_cuda" => (10, &[3, 7, 8, 9]),
                     "qsa_attention_direct_pages_kernel" | "qsa_attention_split_direct_kernel" => {

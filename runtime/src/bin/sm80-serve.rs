@@ -2432,6 +2432,44 @@ mod tests {
             parsed.engine.options.qsa_prefill_cuda_kernels,
             Some(PathBuf::from("qsa_prefill_cuda"))
         );
+
+        // Wave D3 flags default off, validate requirements, and parse cleanly.
+        assert!(!default.engine.options.qsa_decode_splits_v2);
+        assert!(!default.engine.options.qsa_coarse_graph_buckets);
+        assert!(!default.engine.options.mtp_reuse_qsa_selection);
+        let err = parse(&["--mock-engine", "--qsa-decode-splits-v2"])
+            .err()
+            .unwrap();
+        assert!(err.contains("--qsa-decode-cuda"), "{err}");
+        let err = parse(&["--mock-engine", "--mtp-reuse-qsa-selection"])
+            .err()
+            .unwrap();
+        assert!(err.contains("--mtp-single-graph"), "{err}");
+        let d3 = parse(&[
+            "--mock-engine",
+            "--max-batch",
+            "2",
+            "--mtp",
+            "5",
+            "--mtp-package",
+            "mtp.qep",
+            "--cuda-graph",
+            "--fast-draft-sampling",
+            "--draft-head",
+            "w8a16",
+            "--draft-vocab",
+            "vocab.json",
+            "--mtp-single-graph",
+            "--mtp-reuse-qsa-selection",
+            "--qsa-decode-cuda",
+            "--qsa-decode-splits-v2",
+            "--qsa-coarse-graph-buckets",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(d3.engine.options.qsa_decode_splits_v2);
+        assert!(d3.engine.options.qsa_coarse_graph_buckets);
+        assert!(d3.engine.options.mtp_reuse_qsa_selection);
     }
 
     #[test]
