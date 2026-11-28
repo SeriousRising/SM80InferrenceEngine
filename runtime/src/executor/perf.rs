@@ -98,6 +98,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::gdn_cuda::CONV_PREPARE_BA_KERNEL
         | super::gdn_cuda::CONV_PREPARE_BA_K8_KERNEL
         | super::gdn_cuda::GATED_RMS_NORM_KERNEL
+        | super::gdn_cuda::BATCH_COMMIT_RESTORE_KERNEL
         | super::gdn_chunk_cuda::WY_PREP_KERNEL
         | super::gdn_chunk_cuda::STATE_SCAN_KERNEL
         | "gdn_gated_rms_norm" => "gdn_conv_recurrent",

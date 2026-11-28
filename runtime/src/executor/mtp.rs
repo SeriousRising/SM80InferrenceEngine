@@ -1248,6 +1248,23 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         prepared_embeds: Option<Vec<Vec<u16>>>,
         skip_qsa_ring_write: bool,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
+        self.step_rows_batched_with_post_launch(
+            rows,
+            kind,
+            prepared_embeds,
+            skip_qsa_ring_write,
+            None,
+        )
+    }
+
+    fn step_rows_batched_with_post_launch(
+        &mut self,
+        rows: &[(Request, &[i64], TargetMulti<'_>)],
+        kind: StepKind,
+        prepared_embeds: Option<Vec<Vec<u16>>>,
+        skip_qsa_ring_write: bool,
+        post_launch: Option<&mut dyn FnMut() -> Result<(), ExecutorError>>,
+    ) -> Result<Vec<DraftStep>, ExecutorError> {
         if rows.is_empty() || rows.len() > MAX_REQUESTS {
             return Err(ExecutorError::InvalidBatch(format!(
                 "a batched draft step needs 1..={MAX_REQUESTS} requests"
@@ -1313,9 +1330,23 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         }
         let glue_seconds = glue_started.elapsed().as_secs_f64();
         self.executor.set_qsa_skip_ring_write(skip_qsa_ring_write);
-        let stepped = self
-            .executor
-            .step_generation_inner(&batch, true, false, kind);
+        let stepped = match post_launch {
+            Some(hook) if kind == StepKind::GenerationDecode => self
+                .executor
+                .step_generation_keep_multi_with_post_launch(&batch, false, |_| hook()),
+            Some(hook) => {
+                let res = self
+                    .executor
+                    .step_generation_inner(&batch, true, false, kind);
+                if res.is_ok() {
+                    hook()?;
+                }
+                res
+            }
+            None => self
+                .executor
+                .step_generation_inner(&batch, true, false, kind),
+        };
         self.executor.set_qsa_skip_ring_write(false);
         let (output, timing) = match stepped {
             Ok(stepped) => stepped,
@@ -1424,6 +1455,21 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         self.absorb_with_mode(inputs, StepKind::GenerationDecode)
     }
 
+    fn absorb_batched_with_post_launch(
+        &mut self,
+        inputs: &[DraftBatchInput<'_>],
+        post_launch: &mut dyn FnMut() -> Result<(), ExecutorError>,
+    ) -> Result<Vec<DraftStep>, ExecutorError> {
+        self.absorb_with_mode_and_confidence_post_launch(
+            inputs,
+            StepKind::GenerationDecode,
+            true,
+            false,
+            None,
+            Some(post_launch),
+        )
+    }
+
     /// Final-state-only, eager prefill absorb for every listed slot at once.
     pub fn absorb_prefill_batched(
         &mut self,
@@ -1475,6 +1521,25 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         skip_prefill_lm_head: bool,
         prepared_embeds: Option<Vec<Vec<u16>>>,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
+        self.absorb_with_mode_and_confidence_post_launch(
+            inputs,
+            kind,
+            allow_confidence,
+            skip_prefill_lm_head,
+            prepared_embeds,
+            None,
+        )
+    }
+
+    fn absorb_with_mode_and_confidence_post_launch(
+        &mut self,
+        inputs: &[DraftBatchInput<'_>],
+        kind: StepKind,
+        allow_confidence: bool,
+        skip_prefill_lm_head: bool,
+        prepared_embeds: Option<Vec<Vec<u16>>>,
+        post_launch: Option<&mut dyn FnMut() -> Result<(), ExecutorError>>,
+    ) -> Result<Vec<DraftStep>, ExecutorError> {
         if let Some(embeds) = &prepared_embeds {
             if embeds.len() != inputs.len() {
                 return Err(ExecutorError::InvalidBatch(format!(
@@ -1503,13 +1568,18 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                     .is_some_and(|a| a.applies_to_batch(inputs.len()));
             if self.adaptive.is_some() && !need_confidence {
                 self.executor.set_draft_confidence(false)?;
-                let res = self.absorb_with_mode_inner(inputs, kind, prepared_embeds);
+                let res = self.absorb_with_mode_inner_post_launch(
+                    inputs,
+                    kind,
+                    prepared_embeds,
+                    post_launch,
+                );
                 let restore = self.executor.set_draft_confidence(true);
                 let steps = res?;
                 restore?;
                 return Ok(steps);
             }
-            self.absorb_with_mode_inner(inputs, kind, prepared_embeds)
+            self.absorb_with_mode_inner_post_launch(inputs, kind, prepared_embeds, post_launch)
         })();
         if skip_prefill_lm_head {
             self.executor.set_skip_prefill_lm_head(false);
@@ -1517,11 +1587,12 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         result
     }
 
-    fn absorb_with_mode_inner(
+    fn absorb_with_mode_inner_post_launch(
         &mut self,
         inputs: &[DraftBatchInput<'_>],
         kind: StepKind,
         prepared_embeds: Option<Vec<Vec<u16>>>,
+        post_launch: Option<&mut dyn FnMut() -> Result<(), ExecutorError>>,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
         for input in inputs {
             let base = self.base_positions[input.request.slot_index()];
@@ -1532,7 +1603,13 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             .iter()
             .map(|input| (input.request, input.next_token_ids, input.target_multi))
             .collect();
-        let steps = self.step_rows_batched_with(&rows, kind, prepared_embeds, false)?;
+        let steps = self.step_rows_batched_with_post_launch(
+            &rows,
+            kind,
+            prepared_embeds,
+            false,
+            post_launch,
+        )?;
         for input in inputs {
             self.base_positions[input.request.slot_index()] =
                 self.executor.committed_position(input.request)?;
@@ -1604,8 +1681,12 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             && inputs.len() == 1
             && draft_count >= 2
             && self.single_graph_active()
-            && let Some((drafts, _)) =
-                self.try_draft_single_request_graphed(&inputs[0], draft_count, &mut |_, _| {})?
+            && let Some((drafts, _)) = self.try_draft_single_request_graphed(
+                &inputs[0],
+                draft_count,
+                &mut |_, _| {},
+                &mut || Ok(()),
+            )?
         {
             return Ok(vec![drafts]);
         }
@@ -1636,6 +1717,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         input: &DraftBatchInput<'_>,
         draft_count: usize,
         on_draft: &mut dyn FnMut(Request, &[i32]),
+        on_post_launch: &mut dyn FnMut() -> Result<(), ExecutorError>,
     ) -> Result<Option<(Vec<i32>, DraftPhaseTiming)>, ExecutorError> {
         let slot_index = input.request.slot_index();
         let base = self.base_positions[slot_index];
@@ -1651,14 +1733,17 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         };
         let normed_embed_bf16 = self.glue.normed_embed(input.next_token_ids)?;
         let glue_seconds = glue_started.elapsed().as_secs_f64();
-        let Some(mut round) = self.executor.step_mtp_absorb_and_chain_single_graph(
-            input.request,
-            input.next_token_ids.len(),
-            normed_embed_bf16,
-            hidden,
-            draft_count,
-            glue_seconds,
-        )?
+        let Some(mut round) = self
+            .executor
+            .step_mtp_absorb_and_chain_single_graph_with_post_launch(
+                input.request,
+                input.next_token_ids.len(),
+                normed_embed_bf16,
+                hidden,
+                draft_count,
+                glue_seconds,
+                on_post_launch,
+            )?
         else {
             return Ok(None);
         };
@@ -1833,6 +1918,19 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         draft_count: usize,
         on_draft: &mut dyn FnMut(Request, &[i32]),
     ) -> Result<Vec<Vec<i32>>, ExecutorError> {
+        self.draft_next_round_with_hooks(inputs, draft_count, on_draft, &mut || Ok(()))
+    }
+
+    /// [`Self::draft_next_round_with_hook`] also running `on_post_launch` right after GPU 1
+    /// enqueues its draft graph (or absorb step) and before GPU 1 synchronizes, allowing the
+    /// caller to enqueue rank-0's commit on GPU 0 concurrently with GPU 1 drafting (Wave D4).
+    pub fn draft_next_round_with_hooks(
+        &mut self,
+        inputs: &[DraftNextInput<'_>],
+        draft_count: usize,
+        on_draft: &mut dyn FnMut(Request, &[i32]),
+        on_post_launch: &mut dyn FnMut() -> Result<(), ExecutorError>,
+    ) -> Result<Vec<Vec<i32>>, ExecutorError> {
         let max_drafts = self.max_drafts();
         if draft_count == 0 || draft_count > max_drafts {
             return Err(ExecutorError::InvalidBatch(format!(
@@ -1869,8 +1967,12 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         if batch.len() == 1
             && draft_count >= 2
             && self.single_graph_active()
-            && let Some((drafts, phases)) =
-                self.try_draft_single_request_graphed(&batch[0], draft_count, on_draft)?
+            && let Some((drafts, phases)) = self.try_draft_single_request_graphed(
+                &batch[0],
+                draft_count,
+                on_draft,
+                on_post_launch,
+            )?
         {
             self.round_phases += phases;
             return Ok(vec![drafts]);
@@ -1879,7 +1981,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         if single_row_head {
             self.executor.set_head_last_row_only(true);
         }
-        let steps = self.absorb_batched(&batch);
+        let steps = self.absorb_batched_with_post_launch(&batch, on_post_launch);
         if single_row_head {
             self.executor.set_head_last_row_only(false);
         }

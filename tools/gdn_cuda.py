@@ -36,6 +36,9 @@ GDN_INDICES_SEQ_STRIDE_K8 = 8
 GDN_BA_STRIDE = 96
 GDN_CONV_PREPARE_WARPS = 4
 GDN_GATED_NORM_WARPS = 1
+GDN_BATCH_COMMIT_WARPS = 4
+QSA_INDEX_DIM = 128
+QSA_RING = 8
 
 PREFILL_PREPARE_ARGUMENTS = [
     ("conv_ptr", "*bf16"),
@@ -103,6 +106,24 @@ GATED_RMS_NORM_ARGUMENTS = [
     ("eps", "fp32"),
     ("tokens", "i32"),
     ("qkvz_stride", "i32"),
+]
+
+BATCH_COMMIT_RESTORE_ARGUMENTS = [
+    ("gdn_snap_ptrs", "*u64"),
+    ("gdn_conv_ptrs", "*u64"),
+    ("qsa_snap_ptrs", "*u64"),
+    ("qsa_ring_ptrs", "*u64"),
+    ("gdn_slots", "u64"),
+    ("gdn_accepted", "u64"),
+    ("qsa_pack0", "u64"),
+    ("qsa_pack1", "u64"),
+    ("qsa_pack2", "u64"),
+    ("qsa_pack3", "u64"),
+    ("num_gdn_layers", "i32"),
+    ("gdn_restores", "i32"),
+    ("num_qsa_layers", "i32"),
+    ("qsa_restores", "i32"),
+    ("snapshot_tokens", "i32"),
 ]
 
 
@@ -349,6 +370,24 @@ def build_gdn_cuda(
             "num_stages": 1,
             "shared_memory_bytes": 0,
             "grid": "(B, 80, 1)",
+            "cubin": "gdn_warp.cubin",
+            "sha256": digest,
+        },
+        {
+            "name": "gdn_batch_commit_restore_cuda",
+            "entry_symbol": "gdn_batch_commit_restore_cuda",
+            "arguments": arguments(BATCH_COMMIT_RESTORE_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {
+                "CONV_DIM": GDN_CONV_DIM,
+                "STATE_LEN": GDN_CONV_STATE_LEN,
+                "INDEX_DIM": QSA_INDEX_DIM,
+                "RING": QSA_RING,
+            },
+            "num_warps": GDN_BATCH_COMMIT_WARPS,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(80, B, 1)",
             "cubin": "gdn_warp.cubin",
             "sha256": digest,
         },

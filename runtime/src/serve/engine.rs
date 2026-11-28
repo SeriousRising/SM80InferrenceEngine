@@ -18,7 +18,7 @@ use crate::executor::dspark::DSPARK_MAX_DRAFTS;
 use crate::executor::generate::{
     BatchedGenerator, BatchedRequest, BatchedVerifyTiming, MtpDraftStop, MtpPipelineFinish,
     PeerAccess, PendingVerify, PpPayloadMode, PpPeerRequest, PrefillAbsorb, PrefillStepInput,
-    TwoRankGenerator, absorb_prefill, draft_with_async_prefetch,
+    TwoRankGenerator, absorb_prefill, draft_with_async_prefetch_and_post_launch,
 };
 use crate::executor::inkling2::MAX_STEP_TOKENS_LIMIT as MAX_INKLING2_STEP_TOKENS;
 use crate::executor::inkling2::{Inkling2KernelDirs, MAX_SLOTS_LIMIT as INKLING2_MAX_SLOTS};
@@ -413,6 +413,7 @@ pub const ENGINE_USAGE: &str = "\
  --pp-peer-double-buffer       double-buffer rank 0 overlapped prefill peer payload into dedicated peer_staging VRAM to hide PCIe P2P wait (requires --pp-overlap-prefill and --pp-peer auto|on; default off)\n\
  --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
  --qsa-prep-overlap           Wave Q23b opt-in secondary-stream overlap of decode qsa_qk_norm_rope_cache and qsa_index_prep (0 B extra VRAM; default off)\n\
+ --fast-commit                Wave D4 opt-in single-launch batched multi-layer commit restore, zero-copy c1_shared_recurrent, async rank-0 commit overlap behind GPU-1 draft, and qsa_extended_ring prep overlap (default off)\n\
  --gdn-decode-fast            Wave Q21 opt-in SM80 CUDA GDN decode fusion (gdn_conv_prepare_ba_cuda + gdn_gated_rms_norm_cuda; requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --qsa-cuda-select-split      Wave Q31 opt-in 4-kernel multi-CTA split-block QSA decode selector for M<=16 && scores_tokens>=8192 (requires --qsa-cuda-select; ~0.72 MiB scratch when on, 0 B when off)\n\
@@ -496,6 +497,7 @@ impl EngineConfig {
             }
             "--qsa-decode-fast" => self.options.qsa_decode_fast = true,
             "--qsa-prep-overlap" => self.options.qsa_prep_overlap = true,
+            "--fast-commit" => self.options.fast_commit = true,
             "--gdn-decode-fast" => self.options.gdn_decode_fast = true,
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
             "--qsa-cuda-select-split" => self.options.qsa_cuda_select_split = true,
@@ -4831,10 +4833,16 @@ impl BatchBackend for BatchedMtpBackend {
         }
         let verify_started = std::time::Instant::now();
         self.timing.round_started(verify_started);
-        let (verified, verify_timing) = self
-            .generator
-            .verify_step_timed(&verify_inputs, &verify_forced)
-            .map_err(internal)?;
+        let fast_commit = self.generator.fast_commit();
+        let (verified, mut verify_timing) = if fast_commit {
+            self.generator
+                .verify_step_timed_defer_rank0(&verify_inputs, &verify_forced)
+                .map_err(internal)?
+        } else {
+            self.generator
+                .verify_step_timed(&verify_inputs, &verify_forced)
+                .map_err(internal)?
+        };
         let draft_started = std::time::Instant::now();
         let needs_draft: Vec<bool> = verified
             .iter()
@@ -4859,11 +4867,13 @@ impl BatchBackend for BatchedMtpBackend {
         }
         let draft_count = self.active_draft_count(inputs.len());
         let mut next_drafts = vec![Vec::new(); inputs.len()];
+        let mut deferred_commit_r0_seconds = 0.0f64;
         if !next_inputs.is_empty() {
             // Default mode skips synchronous rank-0 prefetch here (measured on SM80 Unit NNN,
             // serial madvise hints added ~1.8 ms to the draft phase). When `--fast-ple-stage`
             // is enabled, submit non-blocking prefetch jobs to the background 2-thread pool.
-            let active_drafts = if let Some(prefetcher) = self.generator.rank0_ple_prefetcher() {
+            let prefetcher = self.generator.rank0_ple_prefetcher();
+            let draft_result = if let Some(prefetcher) = prefetcher {
                 let mut slot_contexts = Vec::with_capacity(next_inputs.len());
                 let mut bonus_items = Vec::with_capacity(next_inputs.len());
                 for (index, ((slot, _, _), outcome)) in inputs.iter().zip(&verified).enumerate() {
@@ -4884,22 +4894,45 @@ impl BatchBackend for BatchedMtpBackend {
                 if !bonus_items.is_empty() {
                     prefetcher.prefetch_async(bonus_items);
                 }
-                draft_with_async_prefetch(
+                let mut flush_r0 = || -> Result<(), crate::executor::ExecutorError> {
+                    deferred_commit_r0_seconds += self.generator.flush_deferred_rank0_commit()?;
+                    Ok(())
+                };
+                draft_with_async_prefetch_and_post_launch(
                     &mut self.drafter,
                     &next_inputs,
                     draft_count,
                     &prefetcher,
                     &slot_contexts,
+                    &mut flush_r0,
                 )
-                .map_err(internal)?
             } else {
-                self.drafter
-                    .draft_next_round(&next_inputs, draft_count)
-                    .map_err(internal)?
+                let mut flush_r0 = || -> Result<(), crate::executor::ExecutorError> {
+                    deferred_commit_r0_seconds += self.generator.flush_deferred_rank0_commit()?;
+                    Ok(())
+                };
+                self.drafter.draft_next_round_with_hooks(
+                    &next_inputs,
+                    draft_count,
+                    &mut |_, _| {},
+                    &mut flush_r0,
+                )
             };
+            let tail_flush = self.generator.flush_deferred_rank0_commit();
+            verify_timing.commit_rank0_seconds += deferred_commit_r0_seconds;
+            if let Ok(extra) = tail_flush {
+                verify_timing.commit_rank0_seconds += extra;
+            }
+            let active_drafts = draft_result.map_err(internal)?;
+            tail_flush.map_err(internal)?;
             for (index, drafts) in active_indices.into_iter().zip(active_drafts) {
                 next_drafts[index] = drafts;
             }
+        } else {
+            verify_timing.commit_rank0_seconds += self
+                .generator
+                .flush_deferred_rank0_commit()
+                .map_err(internal)?;
         }
         let round_end = std::time::Instant::now();
         self.timing
@@ -9126,6 +9159,18 @@ mod tests {
         let q23_drafter = mtp_drafter_options(&q23, None, None, true);
         assert!(q23_drafter.qwen_moe_m8_grid4);
         assert!(q23_drafter.qsa_prep_overlap);
+        assert!(!q23.options.fast_commit);
+        let d4 = parse(&[
+            "--qsa-prep-overlap",
+            "--fast-commit",
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "/tmp/mtp.ref.qep",
+        ])
+        .unwrap();
+        assert!(d4.options.fast_commit);
+        assert!(mtp_drafter_options(&d4, None, None, true).fast_commit);
         assert!(
             parse(&["--moe-backend", "marlin", "--qwen-moe-m8-grid4"])
                 .err()

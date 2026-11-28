@@ -1489,6 +1489,12 @@ pub struct ExecutorOptions {
     /// and skip `qsa_index_scores` + `qsa_select` on Layer 48's chained `M=1` draft steps.
     /// 100% target-lossless, 0 B extra VRAM, default off.
     pub mtp_reuse_qsa_selection: bool,
+    /// Wave D4 (Q44, `--fast-commit`): opt-in bit-exact commit and QSA-overlap fast path:
+    /// single-launch batched multi-layer commit restore (`gdn_batch_commit_restore_cuda`
+    /// when present in `gdn_cuda`), zero-copy `c1_shared_recurrent` index retention across
+    /// solo `accepted >= 5` rounds, async rank-0 commit overlap behind GPU-1 drafting, and
+    /// `--qsa-prep-overlap` enabled on `qsa_extended_ring` (`M > 5`) verify steps. Default off.
+    pub fast_commit: bool,
 }
 
 impl Default for ExecutorOptions {
@@ -1586,6 +1592,7 @@ impl Default for ExecutorOptions {
             mtp_fc_w8a16: false,
             mtp_single_graph: false,
             mtp_reuse_qsa_selection: false,
+            fast_commit: false,
         }
     }
 }
@@ -3318,6 +3325,63 @@ struct MoeAuxStream<'ctx> {
     join_event: SyncEvent<'ctx>,
 }
 
+/// Static device pointer tables uploaded once at load for Wave D4 single-launch
+/// `gdn_batch_commit_restore_cuda` (< 512 B total VRAM; allocated only when
+/// `--fast-commit` is enabled and `gdn_cuda` provides the kernel).
+struct BatchCommitTables<'ctx> {
+    gdn_snap_ptrs: Option<DeviceBuffer<'ctx, u64>>,
+    gdn_conv_ptrs: Option<DeviceBuffer<'ctx, u64>>,
+    num_gdn_layers: usize,
+    qsa_snap_ptrs: Option<DeviceBuffer<'ctx, u64>>,
+    qsa_ring_ptrs: Option<DeviceBuffer<'ctx, u64>>,
+    num_qsa_layers: usize,
+}
+
+impl<'ctx> BatchCommitTables<'ctx> {
+    fn upload(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        states: &[LayerPools<'ctx>],
+    ) -> Result<Self, ExecutorError> {
+        let mut gdn_snaps = Vec::new();
+        let mut gdn_convs = Vec::new();
+        let mut qsa_snaps = Vec::new();
+        let mut qsa_rings = Vec::new();
+        for pool in states {
+            match pool {
+                LayerPools::Gdn(gdn) => {
+                    gdn_snaps.push(gdn.conv_snapshots.raw_address());
+                    gdn_convs.push(gdn.conv.raw_address());
+                }
+                LayerPools::Qsa(qsa) => {
+                    if let Some(snapshots) = qsa.ring_snapshots.as_ref() {
+                        qsa_snaps.push(snapshots.raw_address());
+                        qsa_rings.push(qsa.ring.raw_address());
+                    }
+                }
+            }
+        }
+        let upload_vec = |vals: &[u64]| -> Result<Option<DeviceBuffer<'ctx, u64>>, ExecutorError> {
+            if vals.is_empty() {
+                return Ok(None);
+            }
+            let mut host = ctx.allocate_pinned::<u64>(vals.len())?;
+            host.as_mut_slice()?.copy_from_slice(vals);
+            let dev = ctx.allocate::<u64>(vals.len())?;
+            stream.copy_from_host(&host, &dev)?;
+            Ok(Some(dev))
+        };
+        Ok(Self {
+            gdn_snap_ptrs: upload_vec(&gdn_snaps)?,
+            gdn_conv_ptrs: upload_vec(&gdn_convs)?,
+            num_gdn_layers: gdn_snaps.len(),
+            qsa_snap_ptrs: upload_vec(&qsa_snaps)?,
+            qsa_ring_ptrs: upload_vec(&qsa_rings)?,
+            num_qsa_layers: qsa_snaps.len(),
+        })
+    }
+}
+
 /// Executes a contiguous range of GDN decoder layers (layer 0 alone, or e.g. 0..=2 with PLE).
 pub struct Layer0Executor<'ctx> {
     context: &'ctx Context,
@@ -3341,6 +3405,8 @@ pub struct Layer0Executor<'ctx> {
     gdn_decode_fast: bool,
     fast_pipeline_stage: bool,
     fast_ple_stage: bool,
+    fast_commit: bool,
+    batch_commit: Option<BatchCommitTables<'ctx>>,
     ple_pool: Option<Arc<PleGatherPool>>,
     has_gdn: bool,
     qsa_decode_fast: bool,
@@ -5819,6 +5885,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                     })?;
             }
         }
+        let batch_commit = if options.fast_commit
+            && gdn_cuda
+                .as_ref()
+                .is_some_and(gdn_cuda::GdnCudaBackend::has_batch_commit_restore)
+        {
+            Some(BatchCommitTables::upload(ctx, &stream, &states)?)
+        } else {
+            None
+        };
         Ok((
             Self {
                 context: ctx,
@@ -5836,6 +5911,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 gdn_decode_fast: options.gdn_decode_fast,
                 fast_pipeline_stage: options.fast_pipeline_stage,
                 fast_ple_stage: options.fast_ple_stage,
+                fast_commit: options.fast_commit,
+                batch_commit,
                 ple_pool,
                 has_gdn,
                 qsa_decode_fast: options.qsa_decode_fast,
@@ -6247,6 +6324,32 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(self.slots[self.validate_request(request)?].ngram_context)
     }
 
+    /// Pure-host preview of `request`'s PLE n-gram context after committing `accepted`
+    /// tokens from its pending step, without touching CUDA context or mutating state.
+    pub(crate) fn peek_post_commit_ngram_context(
+        &self,
+        request: Request,
+        accepted: usize,
+    ) -> Result<[i64; 2], ExecutorError> {
+        let index = self.validate_commit(request, accepted)?;
+        let slot = &self.slots[index];
+        if let Some(ple) = &self.ple {
+            let mut next = [0i64; 2];
+            let context = ple
+                .host
+                .hash
+                .advance(&slot.ngram_context, &slot.step_tokens[..=accepted]);
+            next.copy_from_slice(&context);
+            Ok(next)
+        } else {
+            Ok(slot.ngram_context)
+        }
+    }
+
+    pub fn fast_commit(&self) -> bool {
+        self.fast_commit
+    }
+
     /// Starts paging in the host rows a step of `token_ids` for `request`
     /// would gather — its PLE n-gram rows (hashed against the slot's
     /// committed context) and its embedding rows — without touching any
@@ -6521,15 +6624,20 @@ impl<'ctx> Layer0Executor<'ctx> {
                         (index + 1) * len,
                         len,
                     )?;
-                    let stride = self.recurrent_slot_stride;
-                    let row = |index: usize| {
-                        (1 + index * stride + from_recurrent_index) * RECURRENT_STATE_ELEMENTS
+                    let src_row = self.physical_recurrent_row(from, from_recurrent_index)
+                        * RECURRENT_STATE_ELEMENTS;
+                    let dst_recurrent_index = if from_recurrent_index >= MAX_TOKENS {
+                        0
+                    } else {
+                        from_recurrent_index
                     };
+                    let dst_row = (1 + index * self.recurrent_slot_stride + dst_recurrent_index)
+                        * RECURRENT_STATE_ELEMENTS;
                     stream.copy_device_range(
                         &pool.recurrent,
-                        row(from),
+                        src_row,
                         &pool.recurrent,
-                        row(index),
+                        dst_row,
                         RECURRENT_STATE_ELEMENTS,
                     )?;
                 }
@@ -6571,7 +6679,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let dst = &mut self.slots[index];
         dst.state = SlotState::Ready;
-        dst.recurrent_index = from_recurrent_index;
+        dst.recurrent_index = if from_recurrent_index >= MAX_TOKENS {
+            0
+        } else {
+            from_recurrent_index
+        };
         dst.position = from_position;
         dst.ngram_context = from_ngram_context;
         dst.step_tokens.fill(0);
@@ -6774,6 +6886,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             return Err(ExecutorError::StepPending);
         }
         self.slots[index].state = SlotState::Free;
+        self.slots[index].recurrent_index = 0;
         self.slots[index].used_qsa_ring_snapshot = false;
         self.slots[index].uses_c1_shared_recurrent = false;
         self.slots[index].qsa_ring_max_written = -1;
@@ -6954,6 +7067,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     pub fn step(&mut self, batch: &[DecodeRequest]) -> Result<StepOutput, ExecutorError> {
         self.context.make_current()?;
         self.validate_batch(batch)?;
+        self.materialize_other_c1_shared_recurrent_owners(batch)?;
         let has_c1_shared = self.c1_shared_recurrent_base.is_some();
         for decode in batch {
             let index = decode.request.slot_index();
@@ -7173,11 +7287,76 @@ impl<'ctx> Layer0Executor<'ctx> {
     fn has_other_pending_c1_shared_recurrent_owner(&self, batch: &[DecodeRequest]) -> bool {
         self.slots.iter().enumerate().any(|(slot_index, slot)| {
             slot.is_pending()
-                && slot.uses_c1_shared_recurrent
+                && (slot.uses_c1_shared_recurrent || slot.recurrent_index >= MAX_TOKENS)
                 && !batch
                     .iter()
                     .any(|decode| decode.request.slot_index() == slot_index)
         })
+    }
+
+    /// Physical row index in `pool.recurrent` for `(slot_index, recurrent_index)`.
+    fn physical_recurrent_row(&self, slot_index: usize, recurrent_index: usize) -> usize {
+        if let Some(shared_base) = self.c1_shared_recurrent_base
+            && recurrent_index >= MAX_TOKENS
+        {
+            shared_base + (recurrent_index - MAX_TOKENS)
+        } else {
+            1 + slot_index * self.recurrent_slot_stride + recurrent_index
+        }
+    }
+
+    /// Lazily copies `slot_index`'s active committed recurrent row from `c1_shared_recurrent_base`
+    /// back to its private row 0 (`1 + slot_index * MAX_TOKENS`) and resets `recurrent_index = 0`.
+    fn materialize_c1_shared_recurrent_slot(
+        &mut self,
+        slot_index: usize,
+    ) -> Result<(), ExecutorError> {
+        let Some(shared_base) = self.c1_shared_recurrent_base else {
+            return Ok(());
+        };
+        let recurrent_index = self.slots[slot_index].recurrent_index;
+        if recurrent_index < MAX_TOKENS {
+            return Ok(());
+        }
+        let src = (shared_base + (recurrent_index - MAX_TOKENS)) * RECURRENT_STATE_ELEMENTS;
+        let dst = (1 + slot_index * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS;
+        for pool in self.states.iter().filter_map(LayerPools::gdn) {
+            self.stream.copy_device_range(
+                &pool.recurrent,
+                src,
+                &pool.recurrent,
+                dst,
+                RECURRENT_STATE_ELEMENTS,
+            )?;
+        }
+        self.slots[slot_index].recurrent_index = 0;
+        Ok(())
+    }
+
+    /// Before a `> MAX_TOKENS` decode step writes `c1_shared_recurrent_base`, lazily copy any
+    /// other ready slot's retained shared recurrent row back to its private row 0 so zero-copy
+    /// solo ownership transfers cleanly across requests.
+    fn materialize_other_c1_shared_recurrent_owners(
+        &mut self,
+        batch: &[DecodeRequest],
+    ) -> Result<(), ExecutorError> {
+        if self.step_kind.get().is_prefill()
+            || self.c1_shared_recurrent_base.is_none()
+            || !batch.iter().any(|decode| decode.token_count() > MAX_TOKENS)
+        {
+            return Ok(());
+        }
+        for slot_index in 0..self.slots.len() {
+            if self.slots[slot_index].recurrent_index >= MAX_TOKENS
+                && !self.slots[slot_index].is_pending()
+                && !batch
+                    .iter()
+                    .any(|decode| decode.request.slot_index() == slot_index)
+            {
+                self.materialize_c1_shared_recurrent_slot(slot_index)?;
+            }
+        }
+        Ok(())
     }
 
     /// [`Self::prepare_generation_staging`], consuming a pure-CPU
@@ -8401,6 +8580,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.head_last_row_only.set(false);
             return Err(error);
         }
+        if let Err(error) = self.materialize_other_c1_shared_recurrent_owners(batch) {
+            self.skip_prefill_lm_head.set(false);
+            self.qsa_skip_ring_write.set(false);
+            return Err(error);
+        }
         let has_c1_shared =
             !self.step_kind.get().is_prefill() && self.c1_shared_recurrent_base.is_some();
         for (begun, decode) in batch.iter().enumerate() {
@@ -8468,6 +8652,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.record_qsa_ring_step_writes(batch, staged);
             let end = self.stream.record_event()?;
             post_launch(self)?;
+            self.context.make_current()?;
             let host_enqueue_seconds = host_started.elapsed().as_secs_f64();
             let wait_started = Instant::now();
             if sync_after_post_launch || self.fast_draft_sampling {
@@ -8519,6 +8704,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.head_topk_fast20.set(false);
         self.head_last_row_only.set(false);
         if let Err(error) = result {
+            let _ = self.context.make_current();
             // Drain any async H2D/D2H transfers already enqueued before the error
             // so executor-owned pinned buffers do not remain permanently HostInFlight.
             let _ = self.stream.synchronize();
@@ -9196,12 +9382,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
-    /// Wave Q24 (`--mtp-single-graph`): executes a single-request (`batch == 1`) MTP
-    /// absorb + full `draft_count`-step chain on GPU 1 with a SINGLE host synchronize
-    /// at the end. Returns `Ok(None)` when dynamic preconditions (e.g. QSA bucket
-    /// boundary crossing across chained positions or context cap) require falling back
-    /// to the step-by-step path.
-    pub(crate) fn step_mtp_absorb_and_chain_single_graph(
+    /// Wave Q24 + D4 (`--mtp-single-graph`): executes a single-request (`batch == 1`) MTP
+    /// absorb + full `draft_count`-step chain on GPU 1 with a SINGLE host synchronize at the
+    /// end, running `post_launch` right after GPU 1's absorb + chain graph and async D2H
+    /// copies are enqueued and before synchronizing GPU 1's stream (for Wave D4 rank-0 commit
+    /// overlap). Returns `Ok(None)` when dynamic preconditions (e.g. QSA bucket boundary
+    /// crossing across chained positions or context cap) require falling back to step-by-step.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_mtp_absorb_and_chain_single_graph_with_post_launch(
         &mut self,
         request: Request,
         absorb_rows: usize,
@@ -9209,6 +9397,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         hidden: MtpHidden,
         draft_count: usize,
         glue_seconds: f64,
+        post_launch: &mut dyn FnMut() -> Result<(), ExecutorError>,
     ) -> Result<Option<MtpSingleGraphRound>, ExecutorError> {
         if !self.mtp_single_graph_active()
             || draft_count < 2
@@ -9447,6 +9636,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             let enqueue_seconds = enqueue_started.elapsed().as_secs_f64();
 
+            post_launch()?;
+            self.context.make_current()?;
+
             let wait_started = Instant::now();
             self.stream.record_event()?.synchronize()?;
             let wait_seconds = wait_started.elapsed().as_secs_f64();
@@ -9526,6 +9718,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         match run_result {
             Ok(round) => Ok(Some(round)),
             Err(error) => {
+                let _ = self.context.make_current();
                 // Drain any async H2D/D2H transfers already enqueued before the error
                 // so executor-owned pinned buffers (shared staging, QSA staging, and
                 // single-graph host buffers) do not remain permanently HostInFlight.
@@ -9756,9 +9949,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                         if recurrent_index == 0 {
                             staging.recurrent_accepted.as_mut_slice()?[request_index] = 1;
                         } else {
-                            recurrent_slice[request_index * MAX_TOKENS + 1] =
-                                (1 + slot_index * self.recurrent_slot_stride + recurrent_index)
-                                    as i32;
+                            let init_row = if let Some(shared_base) = self.c1_shared_recurrent_base
+                                && recurrent_index >= MAX_TOKENS
+                            {
+                                shared_base + (recurrent_index - MAX_TOKENS)
+                            } else {
+                                1 + slot_index * self.recurrent_slot_stride + recurrent_index
+                            };
+                            recurrent_slice[request_index * MAX_TOKENS + 1] = init_row as i32;
                             staging.recurrent_accepted.as_mut_slice()?[request_index] = 2;
                         }
                     } else {
@@ -9769,13 +9967,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                             recurrent_index as i32 + 1;
                         let recurrent_slice = staging.recurrent_indices.as_mut_slice()?;
                         if let Some(shared_base) = self.c1_shared_recurrent_base {
-                            let use_shared = batch.len() == 1 && token_count > MAX_TOKENS;
+                            let use_shared_write = batch.len() == 1 && token_count > MAX_TOKENS;
                             for logical in 0..stride {
                                 recurrent_slice[request_index * stride + logical] = if logical
                                     < MAX_TOKENS
                                 {
                                     (1 + slot_index * self.recurrent_slot_stride + logical) as i32
-                                } else if use_shared && logical < self.max_decode_tokens {
+                                } else if (use_shared_write || logical == recurrent_index)
+                                    && logical < self.max_decode_tokens
+                                {
                                     (shared_base + (logical - MAX_TOKENS)) as i32
                                 } else {
                                     0
@@ -12074,14 +12274,15 @@ impl<'ctx> Layer0Executor<'ctx> {
             else {
                 unreachable!("the attention section has no copies");
             };
-            // Wave Q23b (`--qsa-prep-overlap`): on decode steps without per-kernel timing,
-            // overlap `qsa_qk_norm_rope_cache` (writes Query/KeyCache/ValueCache) on
-            // `self.stream` with `qsa_index_prep` (writes IndexQuery/Ring/Compressed) on
-            // `aux.stream`. They read disjoint weights and read-only shared inputs.
+            // Wave Q23b + D4 (`--qsa-prep-overlap`, extended under `--fast-commit`):
+            // on decode steps without per-kernel timing, overlap `qsa_qk_norm_rope_cache`
+            // (writes Query/KeyCache/ValueCache) on `self.stream` with `qsa_index_prep`
+            // (and `qsa_ring_snapshot_k8` when `qsa_extended_ring` is active) on `aux.stream`.
+            // All three kernels write pairwise disjoint buffers and read only read-only shared inputs.
             if kernel == "qsa_qk_norm_rope_cache"
                 && self.qsa_prep_overlap
                 && !step.prefill
-                && !staged.qsa_extended_ring
+                && (!staged.qsa_extended_ring || self.fast_commit)
                 && !staged.qsa_skip_ring_write
                 && !self.kernel_timing
                 && !self.record_kernel_timing.get()
@@ -12104,12 +12305,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 else {
                     unreachable!("peeked qsa_index_prep");
                 };
-                self.launch_qsa_prep_overlap(
+                self.launch_qsa_prep_overlap_with(
                     position,
                     layer,
                     aux,
                     (kernel, m, b, n, &args),
                     (prep_kernel, prep_m, prep_b, prep_n, &prep_args),
+                    staged.qsa_extended_ring,
                 )?;
                 continue;
             }
@@ -14404,6 +14606,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.launch_spec_on(&self.stream, name, spec, m, b, n, arguments)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn launch_qsa_prep_overlap(
         &self,
@@ -14413,30 +14616,74 @@ impl<'ctx> Layer0Executor<'ctx> {
         qk_op: (&str, u32, u32, u32, &[qsa::Operand]),
         prep_op: (&str, u32, u32, u32, &[qsa::Operand]),
     ) -> Result<(), ExecutorError> {
+        self.launch_qsa_prep_overlap_with(position, layer, aux, qk_op, prep_op, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_qsa_prep_overlap_with(
+        &self,
+        position: usize,
+        layer: u32,
+        aux: &MoeAuxStream<'ctx>,
+        qk_op: (&str, u32, u32, u32, &[qsa::Operand]),
+        prep_op: (&str, u32, u32, u32, &[qsa::Operand]),
+        extended_ring: bool,
+    ) -> Result<(), ExecutorError> {
         let (kernel, m, b, n, args) = qk_op;
         let (prep_kernel, prep_m, prep_b, prep_n, prep_args) = prep_op;
         // Resolve ALL tensors, QSA operands, kernel functions, and launch configs
-        // for BOTH kernels BEFORE forking `aux.stream` so no early `?` can bypass
+        // for ALL kernels BEFORE forking `aux.stream` so no early `?` can bypass
         // `join_stream` during CUDA-graph capture.
         let qk_values = self.resolve_qsa_operands(position, layer, args)?;
         let prep_values = self.resolve_qsa_operands(position, layer, prep_args)?;
         let (qk_fn, qk_cfg, qk_full_args) =
             self.prepare_launch_spec(kernel, &self.kernels[kernel], m, b, n, &qk_values)?;
-        let (prep_fn, prep_cfg, prep_full_args) = self.prepare_launch_spec(
-            prep_kernel,
-            &self.kernels[prep_kernel],
-            prep_m,
-            prep_b,
-            prep_n,
-            &prep_values,
-        )?;
+        let prep_spec = if extended_ring {
+            self.prefill_spec(prep_kernel)?
+        } else {
+            &self.kernels[prep_kernel]
+        };
+        let (prep_fn, prep_cfg, prep_full_args) =
+            self.prepare_launch_spec(prep_kernel, prep_spec, prep_m, prep_b, prep_n, &prep_values)?;
+        let snap_prepared = if extended_ring {
+            let scratch = self.qsa.as_ref().expect("QSA scratch");
+            let caches = self.states[position].qsa().expect("a QSA layer");
+            let ring_snapshots = caches
+                .ring_snapshots
+                .as_ref()
+                .expect("k8 QSA ring snapshots allocated");
+            let snap_args = [
+                scratch.qkv.as_arg(),
+                self.scratch.token_request.as_arg(),
+                self.scratch.query_starts.as_arg(),
+                scratch.request_slot.as_arg(),
+                ring_snapshots.as_arg(),
+            ];
+            Some(self.prepare_launch_spec(
+                "qsa_ring_snapshot_k8",
+                &self.kernels["qsa_ring_snapshot_k8"],
+                prep_m,
+                prep_b,
+                1,
+                &snap_args,
+            )?)
+        } else {
+            None
+        };
         self.stream.record_sync_event(&aux.fork_event)?;
         aux.stream.wait_sync_event(&aux.fork_event)?;
         let prep_result = aux
             .stream
             .launch(prep_fn, prep_cfg, &prep_full_args)
             .map_err(ExecutorError::from);
-        let qk_result = if prep_result.is_ok() {
+        let snap_result = match (&prep_result, &snap_prepared) {
+            (Ok(()), Some((snap_fn, snap_cfg, snap_full_args))) => aux
+                .stream
+                .launch(snap_fn, *snap_cfg, snap_full_args)
+                .map_err(ExecutorError::from),
+            _ => Ok(()),
+        };
+        let qk_result = if prep_result.is_ok() && snap_result.is_ok() {
             self.stream
                 .launch(qk_fn, qk_cfg, &qk_full_args)
                 .map_err(ExecutorError::from)
@@ -14447,6 +14694,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         // stream capture never leaves a dangling forked stream.
         let join_result = self.stream.join_stream(&aux.stream, &aux.join_event);
         prep_result?;
+        snap_result?;
         qk_result?;
         join_result?;
         Ok(())
@@ -14804,6 +15052,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         // Nibble i of the two launch scalars holds restore i's slot and accepted row.
         const _: () = assert!(MAX_REQUESTS <= 16 && MAX_EXTENDED_TOKENS <= 16);
         let (mut restores, mut slots, mut accepted_rows) = (0u32, 0u64, 0u64);
+        let (mut qsa_restores, mut qsa_packs) = (0u32, [0u64; 4]);
         for (index, &(request, accepted)) in commits.iter().enumerate() {
             if commits[..index]
                 .iter()
@@ -14814,15 +15063,92 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ));
             }
             let slot = self.validate_commit(request, accepted)?;
-            // QSA caches are position-indexed and need no restore (see QsaCaches).
+            // QSA caches are position-indexed and need no restore (see QsaCaches),
+            // except extended-ring (>5 decode tokens) snapshots below.
             // Prefill's causal-convolution build already wrote the final committed state.
             if !self.slots[slot].pending_kind()?.is_prefill() {
                 slots |= (slot as u64) << (4 * restores);
                 accepted_rows |= (accepted as u64) << (4 * restores);
                 restores += 1;
+                if self.slots[slot].used_qsa_ring_snapshot {
+                    let first_pos = (self.slots[slot].position + 1) as usize;
+                    let last_pos = first_pos + accepted;
+                    let rem = (last_pos + 1) % COMPRESS_RATIO;
+                    if rem > 0 {
+                        let start_k = (accepted + 1).saturating_sub(rem);
+                        let count = (accepted + 1) - start_k;
+                        let start_ring = (first_pos + start_k) % RING;
+                        let lane = (slot as u64)
+                            | ((start_k as u64) << 4)
+                            | ((count as u64) << 8)
+                            | ((start_ring as u64) << 11);
+                        let q_idx = qsa_restores as usize;
+                        qsa_packs[q_idx >> 2] |= lane << (16 * (q_idx & 3));
+                        qsa_restores += 1;
+                    }
+                }
             }
         }
-        if restores > 0 {
+        let mut qsa_ring_batched = false;
+        if let (Some(gdn_cuda), Some(tables)) = (self.gdn_cuda.as_ref(), self.batch_commit.as_ref())
+        {
+            let active_gdn_layers = if restores > 0 {
+                tables.num_gdn_layers as u32
+            } else {
+                0
+            };
+            let active_qsa_layers = if qsa_restores > 0 {
+                tables.num_qsa_layers as u32
+            } else {
+                0
+            };
+            if (active_gdn_layers > 0 && restores > 0)
+                || (active_qsa_layers > 0 && qsa_restores > 0)
+            {
+                let gdn_snap_arg = tables
+                    .gdn_snap_ptrs
+                    .as_ref()
+                    .map_or_else(|| KernelArg::from(0u64), |buf| buf.as_arg());
+                let gdn_conv_arg = tables
+                    .gdn_conv_ptrs
+                    .as_ref()
+                    .map_or_else(|| KernelArg::from(0u64), |buf| buf.as_arg());
+                let qsa_snap_arg = tables
+                    .qsa_snap_ptrs
+                    .as_ref()
+                    .map_or_else(|| KernelArg::from(0u64), |buf| buf.as_arg());
+                let qsa_ring_arg = tables
+                    .qsa_ring_ptrs
+                    .as_ref()
+                    .map_or_else(|| KernelArg::from(0u64), |buf| buf.as_arg());
+                let args = [
+                    gdn_snap_arg,
+                    gdn_conv_arg,
+                    qsa_snap_arg,
+                    qsa_ring_arg,
+                    slots.into(),
+                    accepted_rows.into(),
+                    qsa_packs[0].into(),
+                    qsa_packs[1].into(),
+                    qsa_packs[2].into(),
+                    qsa_packs[3].into(),
+                    (active_gdn_layers as i32).into(),
+                    (restores as i32).into(),
+                    (active_qsa_layers as i32).into(),
+                    (qsa_restores as i32).into(),
+                    (self.decode_slot_stride as i32).into(),
+                ];
+                gdn_cuda.launch_batch_commit_restore(
+                    &self.stream,
+                    active_gdn_layers,
+                    restores,
+                    active_qsa_layers,
+                    qsa_restores,
+                    &args,
+                )?;
+                qsa_ring_batched = active_qsa_layers > 0 && qsa_restores > 0;
+            }
+        } else if restores > 0 {
             let restore_kernel = if self.decode_slot_stride > MAX_TOKENS {
                 "gdn_restore_conv_k8"
             } else {
@@ -14844,7 +15170,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
         }
         for &(request, accepted) in commits {
-            self.commit_state(request, accepted)?;
+            self.commit_state_inner(request, accepted, qsa_ring_batched)?;
         }
         Ok(())
     }
@@ -14869,7 +15195,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(index)
     }
 
-    fn commit_state(&mut self, request: Request, accepted: usize) -> Result<(), ExecutorError> {
+    fn commit_state_inner(
+        &mut self,
+        request: Request,
+        accepted: usize,
+        qsa_ring_already_restored: bool,
+    ) -> Result<(), ExecutorError> {
         let index = self.validate_commit(request, accepted)?;
         let prefill = self.slots[index].pending_kind()?.is_prefill();
         if let Some(ple) = &self.ple {
@@ -14893,32 +15224,39 @@ impl<'ctx> Layer0Executor<'ctx> {
             let last_pos = first_pos + accepted;
             let rem = (last_pos + 1) % COMPRESS_RATIO;
             if rem > 0 {
-                let start_k = (accepted + 1).saturating_sub(rem);
-                for caches in self.states.iter().filter_map(LayerPools::qsa) {
-                    let snapshots = caches
-                        .ring_snapshots
-                        .as_ref()
-                        .expect("k8 QSA ring snapshots allocated");
-                    for k in start_k..=accepted {
-                        let pos = first_pos + k;
-                        let src = (index * self.decode_slot_stride + k) * INDEX_DIM;
-                        let dst = (index * RING + (pos % RING)) * INDEX_DIM;
-                        self.stream.copy_device_range(
-                            snapshots,
-                            src,
-                            &caches.ring,
-                            dst,
-                            INDEX_DIM,
-                        )?;
+                if !qsa_ring_already_restored {
+                    let start_k = (accepted + 1).saturating_sub(rem);
+                    for caches in self.states.iter().filter_map(LayerPools::qsa) {
+                        let snapshots = caches
+                            .ring_snapshots
+                            .as_ref()
+                            .expect("k8 QSA ring snapshots allocated");
+                        for k in start_k..=accepted {
+                            let pos = first_pos + k;
+                            let src = (index * self.decode_slot_stride + k) * INDEX_DIM;
+                            let dst = (index * RING + (pos % RING)) * INDEX_DIM;
+                            self.stream.copy_device_range(
+                                snapshots,
+                                src,
+                                &caches.ring,
+                                dst,
+                                INDEX_DIM,
+                            )?;
+                        }
                     }
                 }
                 self.slots[index].qsa_ring_max_written =
                     self.slots[index].qsa_ring_max_written.max(last_pos as i64);
             }
         }
+        let zero_copy_shared = self.fast_commit
+            && self.c1_shared_recurrent_base.is_some()
+            && !prefill
+            && accepted >= MAX_TOKENS;
         if let Some(shared_base) = self.c1_shared_recurrent_base
             && !prefill
             && accepted >= MAX_TOKENS
+            && !zero_copy_shared
         {
             let src = (shared_base + (accepted - MAX_TOKENS)) * RECURRENT_STATE_ELEMENTS;
             let dst = (1 + index * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS;
@@ -14939,12 +15277,15 @@ impl<'ctx> Layer0Executor<'ctx> {
         if let Some(sampler) = &mut self.samplers[index] {
             sampler.commit(&slot.step_tokens[..=accepted], (slot.position + 1) as u64);
         }
-        slot.recurrent_index =
-            if prefill || (self.c1_shared_recurrent_base.is_some() && accepted >= MAX_TOKENS) {
-                0
-            } else {
-                accepted
-            };
+        slot.recurrent_index = if prefill
+            || (self.c1_shared_recurrent_base.is_some()
+                && accepted >= MAX_TOKENS
+                && !zero_copy_shared)
+        {
+            0
+        } else {
+            accepted
+        };
         slot.position += accepted as i64 + 1;
         slot.finish_step()
     }

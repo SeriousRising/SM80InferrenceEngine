@@ -34,6 +34,7 @@ pub(crate) const RECURRENT_K8_KERNEL: &str = "gdn_recurrent_warp_k8";
 pub(crate) const CONV_PREPARE_BA_KERNEL: &str = "gdn_conv_prepare_ba_cuda";
 pub(crate) const CONV_PREPARE_BA_K8_KERNEL: &str = "gdn_conv_prepare_ba_k8_cuda";
 pub(crate) const GATED_RMS_NORM_KERNEL: &str = "gdn_gated_rms_norm_cuda";
+pub(crate) const BATCH_COMMIT_RESTORE_KERNEL: &str = "gdn_batch_commit_restore_cuda";
 
 const CORE_KERNEL_NAMES: [&str; 3] = [PREFILL_PREPARE_KERNEL, PREFILL_KERNEL, RECURRENT_KERNEL];
 const DECODE_FAST_KERNEL_NAMES: [&str; 2] = [CONV_PREPARE_BA_KERNEL, GATED_RMS_NORM_KERNEL];
@@ -89,6 +90,24 @@ const GATED_RMS_NORM_ARGS: &[(&str, &str)] = &[
     ("eps", "fp32"),
     ("tokens", "i32"),
     ("qkvz_stride", "i32"),
+];
+
+const BATCH_COMMIT_RESTORE_ARGS: &[(&str, &str)] = &[
+    ("gdn_snap_ptrs", "*u64"),
+    ("gdn_conv_ptrs", "*u64"),
+    ("qsa_snap_ptrs", "*u64"),
+    ("qsa_ring_ptrs", "*u64"),
+    ("gdn_slots", "u64"),
+    ("gdn_accepted", "u64"),
+    ("qsa_pack0", "u64"),
+    ("qsa_pack1", "u64"),
+    ("qsa_pack2", "u64"),
+    ("qsa_pack3", "u64"),
+    ("num_gdn_layers", "i32"),
+    ("gdn_restores", "i32"),
+    ("num_qsa_layers", "i32"),
+    ("qsa_restores", "i32"),
+    ("snapshot_tokens", "i32"),
 ];
 
 pub(crate) struct GdnCudaBackend<'ctx> {
@@ -275,6 +294,49 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         let config = self.gated_rms_norm_config(tokens);
         Ok(stream.launch(function, config, args)?)
     }
+
+    pub fn has_batch_commit_restore(&self) -> bool {
+        self.functions.contains_key(BATCH_COMMIT_RESTORE_KERNEL)
+    }
+
+    pub fn batch_commit_restore_config(
+        &self,
+        num_gdn_layers: u32,
+        gdn_restores: u32,
+        num_qsa_layers: u32,
+        qsa_restores: u32,
+    ) -> LaunchConfig {
+        let spec = &self.specs[BATCH_COMMIT_RESTORE_KERNEL];
+        let gdn_work = num_gdn_layers * gdn_restores;
+        let qsa_work = num_qsa_layers * qsa_restores;
+        let grid_x = if gdn_work > 0 { 80 } else { 1 };
+        LaunchConfig::new(
+            [grid_x, gdn_work + qsa_work, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_batch_commit_restore(
+        &self,
+        stream: &Stream<'ctx>,
+        num_gdn_layers: u32,
+        gdn_restores: u32,
+        num_qsa_layers: u32,
+        qsa_restores: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(args.len(), BATCH_COMMIT_RESTORE_ARGS.len());
+        let function = &self.functions[BATCH_COMMIT_RESTORE_KERNEL];
+        let config = self.batch_commit_restore_config(
+            num_gdn_layers,
+            gdn_restores,
+            num_qsa_layers,
+            qsa_restores,
+        );
+        Ok(stream.launch(function, config, args)?)
+    }
 }
 
 fn recurrent_config(spec: &KernelSpec, batch: u32) -> LaunchConfig {
@@ -294,6 +356,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         }
         CONV_PREPARE_BA_KERNEL | CONV_PREPARE_BA_K8_KERNEL => CONV_PREPARE_BA_ARGS,
         GATED_RMS_NORM_KERNEL => GATED_RMS_NORM_ARGS,
+        BATCH_COMMIT_RESTORE_KERNEL => BATCH_COMMIT_RESTORE_ARGS,
         other => {
             return Err(ExecutorError::Manifest(format!(
                 "unexpected gdn_cuda kernel {other}"
@@ -342,6 +405,26 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         if spec.num_warps != 1 {
             return Err(ExecutorError::Manifest(format!(
                 "{}: expected num_warps=1, found {}",
+                spec.name, spec.num_warps
+            )));
+        }
+        return Ok(());
+    }
+    if spec.name == BATCH_COMMIT_RESTORE_KERNEL {
+        let conv_dim = get("CONV_DIM")?;
+        let state_len = get("STATE_LEN")?;
+        let index_dim = get("INDEX_DIM")?;
+        let ring = get("RING")?;
+        if conv_dim != 10_240 || state_len != 7 || index_dim != 128 || ring != 8 {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: unsupported batch commit geometry CONV_DIM={conv_dim} STATE_LEN={state_len} \
+                 INDEX_DIM={index_dim} RING={ring}",
+                spec.name
+            )));
+        }
+        if spec.num_warps != 4 {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: expected num_warps=4, found {}",
                 spec.name, spec.num_warps
             )));
         }

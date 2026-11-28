@@ -28166,6 +28166,720 @@ fn fresh_admission_zeroes_only_committed_recurrent_row_with_single_sync_and_reus
     executor.commit(req_b, 0).unwrap();
     executor.release(req_b).unwrap();
 }
+
+fn gdn_cuda_kernels_k8_batch_commit() -> Directory {
+    let directory = gdn_cuda_kernels_k8();
+    let manifest_path = directory.0.join("manifest.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let list = doc["kernels"].as_array_mut().unwrap();
+    let base = list[0].clone();
+    list.push(serde_json::json!({
+        "name": "gdn_batch_commit_restore_cuda",
+        "entry_symbol": "gdn_batch_commit_restore_cuda",
+        "arguments": [
+            {"name": "gdn_snap_ptrs", "type": "*u64"},
+            {"name": "gdn_conv_ptrs", "type": "*u64"},
+            {"name": "qsa_snap_ptrs", "type": "*u64"},
+            {"name": "qsa_ring_ptrs", "type": "*u64"},
+            {"name": "gdn_slots", "type": "u64"},
+            {"name": "gdn_accepted", "type": "u64"},
+            {"name": "qsa_pack0", "type": "u64"},
+            {"name": "qsa_pack1", "type": "u64"},
+            {"name": "qsa_pack2", "type": "u64"},
+            {"name": "qsa_pack3", "type": "u64"},
+            {"name": "num_gdn_layers", "type": "i32"},
+            {"name": "gdn_restores", "type": "i32"},
+            {"name": "num_qsa_layers", "type": "i32"},
+            {"name": "qsa_restores", "type": "i32"},
+            {"name": "snapshot_tokens", "type": "i32"}
+        ],
+        "hidden_arguments": [],
+        "constexprs": {
+            "CONV_DIM": 10240,
+            "STATE_LEN": 7,
+            "INDEX_DIM": 128,
+            "RING": 8
+        },
+        "num_warps": 4,
+        "num_stages": 1,
+        "shared_memory_bytes": 0,
+        "grid": "(80, B, 1)",
+        "cubin": base["cubin"],
+        "sha256": base["sha256"]
+    }));
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    directory
+}
+
+#[test]
+fn wave_d4_batched_commit_restore_single_launch_and_legacy_fallback() {
+    mock::reset();
+    let k8_layer0 = kernels_with_k8();
+    let legacy_k8_gdn = gdn_cuda_kernels_k8();
+    let batch_k8_gdn = gdn_cuda_kernels_k8_batch_commit();
+    let qsa_dir = qsa_kernels();
+    let hybrid_pkg = hybrid_package_through(3, true); // 3 GDN + 1 QSA
+    let embed_dir = embedding_directory();
+    let ctx = context();
+
+    let make_opts = |gdn_dir: &Directory, fast_commit: bool| ExecutorOptions {
+        pipeline_payload: true,
+        gdn_kernels: GdnKernels::CudaWarp,
+        gdn_decode_fast: true,
+        gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        max_context: Some(256),
+        slots: Some(4),
+        max_decode_tokens: Some(8),
+        fast_commit,
+        ..ple_options(&hybrid_pkg, &embed_dir)
+    };
+    let decode = |request, tokens| DecodeRequest {
+        request,
+        tokens_bf16: Vec::new(),
+        token_ids: vec![1; tokens],
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    };
+
+    // 1) fast_commit = false on 8-entry pack: batch_commit table not allocated, legacy commit runs.
+    let mut off_exec = load_range(
+        &ctx,
+        &hybrid_pkg,
+        &k8_layer0,
+        &make_opts(&batch_k8_gdn, false),
+    )
+    .unwrap();
+    assert!(off_exec.batch_commit.is_none());
+    let off_req = off_exec.acquire().unwrap();
+    off_exec.initialize_fresh(off_req).unwrap();
+    off_exec
+        .step_generation_timed(&[decode(off_req, 7)])
+        .unwrap();
+    mock::clear_launches();
+    mock::clear_device_copies();
+    off_exec.commit(off_req, 6).unwrap();
+    let off_launches = mock::launches();
+    assert_eq!(
+        off_launches
+            .iter()
+            .filter(|l| l.name == "gdn_restore_conv_kernel")
+            .count(),
+        3
+    );
+    assert!(
+        off_launches
+            .iter()
+            .all(|l| l.name != "gdn_batch_commit_restore_cuda")
+    );
+    off_exec.release(off_req).unwrap();
+    drop(off_exec);
+
+    // 2) fast_commit = true on legacy 7-entry pack (without gdn_batch_commit_restore_cuda):
+    //    loads cleanly and falls back to legacy per-layer restore launches.
+    let mut fallback_exec = load_range(
+        &ctx,
+        &hybrid_pkg,
+        &k8_layer0,
+        &make_opts(&legacy_k8_gdn, true),
+    )
+    .unwrap();
+    assert!(fallback_exec.batch_commit.is_none());
+    let fb_req = fallback_exec.acquire().unwrap();
+    fallback_exec.initialize_fresh(fb_req).unwrap();
+    fallback_exec
+        .step_generation_timed(&[decode(fb_req, 7)])
+        .unwrap();
+    mock::clear_launches();
+    fallback_exec.commit(fb_req, 6).unwrap();
+    assert_eq!(
+        mock::launches()
+            .iter()
+            .filter(|l| l.name == "gdn_restore_conv_kernel")
+            .count(),
+        3
+    );
+    fallback_exec.release(fb_req).unwrap();
+    drop(fallback_exec);
+
+    // 3) fast_commit = true on 8-entry pack: 1 SINGLE gdn_batch_commit_restore_cuda launch
+    //    covers ALL 3 GDN layers AND QSA extended-ring snapshot restore with 0 QSA ring D2D copies!
+    let mut exec = load_range(
+        &ctx,
+        &hybrid_pkg,
+        &k8_layer0,
+        &make_opts(&batch_k8_gdn, true),
+    )
+    .unwrap();
+    assert!(exec.batch_commit.is_some());
+    let req0 = exec.acquire().unwrap();
+    let req1 = exec.acquire().unwrap();
+    exec.initialize_fresh(req0).unwrap();
+    exec.initialize_fresh(req1).unwrap();
+    let qsa_ring_ranges: Vec<(u64, u64)> = exec
+        .states
+        .iter()
+        .filter_map(LayerPools::qsa)
+        .map(|c| (c.ring.raw_address(), (c.ring.len() * 2) as u64))
+        .collect();
+    assert_eq!(qsa_ring_ranges.len(), 1);
+
+    // Solo T=7 on slot 1 (first_pos = 0, accepted = 6 -> last_pos = 6, rem = (6+1)%4 = 3,
+    // start_k = 4, count = 3, start_ring = (0+4)%8 = 4).
+    exec.step_generation_timed(&[decode(req1, 7)]).unwrap();
+    mock::clear_launches();
+    mock::clear_device_copies();
+    exec.commit(req1, 6).unwrap();
+    let launches = mock::launches();
+    assert_eq!(
+        launches.len(),
+        1,
+        "commit_many must emit exactly 1 batched kernel launch, got {launches:?}"
+    );
+    let rec = &launches[0];
+    assert_eq!(rec.name, "gdn_batch_commit_restore_cuda");
+    assert_eq!(rec.grid, [80, 4, 1]); // 3 GDN layers * 1 req + 1 QSA layer * 1 req
+    assert_eq!(rec.block, [128, 1, 1]);
+    assert_eq!(rec.arguments[4], 1); // gdn_slots: nibble 0 = slot 1
+    assert_eq!(rec.arguments[5], 6); // gdn_accepted: nibble 0 = accepted 6
+    let expected_qsa_lane = 1u64 | (4u64 << 4) | (3u64 << 8) | (4u64 << 11);
+    assert_eq!(rec.arguments[6], expected_qsa_lane);
+    assert_eq!(rec.arguments[10], 3); // num_gdn_layers
+    assert_eq!(rec.arguments[11], 1); // gdn_restores
+    assert_eq!(rec.arguments[12], 1); // num_qsa_layers
+    assert_eq!(rec.arguments[13], 1); // qsa_restores
+    assert_eq!(rec.arguments[14], 8); // snapshot_tokens
+    // Zero per-layer QSA ring D2D copies (only the single PLE state D2D copy runs).
+    for &(base, len) in &qsa_ring_ranges {
+        assert!(
+            mock::device_copies()
+                .into_iter()
+                .all(|c| c.destination < base || c.destination >= base + len),
+            "batched commit must not emit per-layer QSA ring D2D copies"
+        );
+    }
+    assert_eq!(exec.slots[req1.slot_index()].qsa_ring_max_written, 6);
+
+    // Multi-request batch=2 commit_many (T=5, no QSA extended ring): 1 launch, gdn_restores=2, qsa_restores=0.
+    exec.step_generation_timed(&[decode(req0, 5), decode(req1, 5)])
+        .unwrap();
+    mock::clear_launches();
+    exec.commit_many(&[(req0, 2), (req1, 4)]).unwrap();
+    let batch_launches = mock::launches();
+    assert_eq!(batch_launches.len(), 1);
+    let brec = &batch_launches[0];
+    assert_eq!(brec.name, "gdn_batch_commit_restore_cuda");
+    assert_eq!(brec.grid, [80, 6, 1]); // 3 GDN layers * 2 requests
+    assert_eq!(brec.arguments[4], (1u64 << 4)); // slot 0 in nibble 0, slot 1 in nibble 1
+    assert_eq!(brec.arguments[5], 2u64 | (4u64 << 4)); // acc 2 in nibble 0, acc 4 in nibble 1
+    assert_eq!(brec.arguments[10], 3);
+    assert_eq!(brec.arguments[11], 2);
+    assert_eq!(brec.arguments[12], 0);
+    assert_eq!(brec.arguments[13], 0);
+    assert_eq!(brec.arguments[14], 8);
+
+    exec.release(req0).unwrap();
+    exec.release(req1).unwrap();
+}
+
+#[test]
+fn wave_d4_zero_copy_c1_shared_recurrent_and_concurrent_fallback() {
+    mock::reset();
+    let k8_layer0 = kernels_with_k8();
+    let batch_k8_gdn = gdn_cuda_kernels_k8_batch_commit();
+    let qsa_dir = qsa_kernels();
+    let hybrid_pkg = hybrid_package_through(3, true); // 3 GDN + 1 QSA
+    let embed_dir = embedding_directory();
+    let ctx = context();
+    let row_bytes = RECURRENT_STATE_ELEMENTS * size_of::<f32>();
+    let shared_base = 1 + 4 * MAX_TOKENS; // 21
+
+    let mut exec = load_range(
+        &ctx,
+        &hybrid_pkg,
+        &k8_layer0,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(batch_k8_gdn.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            c1_shared_recurrent_k8: true,
+            fast_commit: true,
+            ..ple_options(&hybrid_pkg, &embed_dir)
+        },
+    )
+    .unwrap();
+    let gdn_recurrent_ranges: Vec<(u64, u64)> = exec
+        .states
+        .iter()
+        .filter_map(LayerPools::gdn)
+        .map(|p| (p.recurrent.raw_address(), (p.recurrent.len() * 4) as u64))
+        .collect();
+    assert_eq!(gdn_recurrent_ranges.len(), 3);
+
+    let decode = |request, tokens| DecodeRequest {
+        request,
+        tokens_bf16: Vec::new(),
+        token_ids: vec![1; tokens],
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    };
+    let recurrent_copies = || -> Vec<(u64, u64, usize)> {
+        let mut out = Vec::new();
+        for &(base, len) in &gdn_recurrent_ranges {
+            for c in mock::device_copies() {
+                if c.destination >= base && c.destination < base + len {
+                    out.push((c.source - base, c.destination - base, c.bytes));
+                }
+            }
+        }
+        out
+    };
+
+    let req0 = exec.acquire().unwrap();
+    let req1 = exec.acquire().unwrap();
+    exec.initialize_fresh(req0).unwrap();
+    exec.initialize_fresh(req1).unwrap();
+
+    // 1) Solo T=7 on slot 1, commit accepted=6: ZERO recurrent D2D copies, recurrent_index stays 6!
+    exec.step_generation_timed(&[decode(req1, 7)]).unwrap();
+    mock::clear_device_copies();
+    exec.commit(req1, 6).unwrap();
+    assert_eq!(exec.slots[req1.slot_index()].recurrent_index, 6);
+    assert!(
+        recurrent_copies().is_empty(),
+        "fast_commit zero-copy must emit 0 recurrent D2D copies for accepted=6"
+    );
+
+    // 2) Next solo T=7 on slot 1 reads h0 from shared row 22 (logical index 6, accepted=7).
+    exec.step_generation_timed(&[decode(req1, 7)]).unwrap();
+    assert_eq!(exec.staging.recurrent_accepted.as_slice().unwrap()[0], 7);
+    assert_eq!(
+        &exec.staging.recurrent_indices.as_slice().unwrap()[..8],
+        &[6, 7, 8, 9, 10, 21, 22, 23]
+    );
+    mock::clear_device_copies();
+    exec.commit(req1, 5).unwrap();
+    assert_eq!(exec.slots[req1.slot_index()].recurrent_index, 5);
+    assert!(recurrent_copies().is_empty());
+
+    // 3) fork(req1) while req1 holds shared row 21 copies directly from row 21 -> forked slot 2 row 0.
+    mock::clear_device_copies();
+    let forked = exec.fork(req1).unwrap();
+    assert_eq!(forked.slot_index(), 2);
+    assert_eq!(exec.slots[forked.slot_index()].recurrent_index, 0);
+    assert_eq!(exec.slots[req1.slot_index()].recurrent_index, 5);
+    assert_eq!(
+        recurrent_copies(),
+        vec![
+            (
+                (shared_base * row_bytes) as u64,
+                ((1 + forked.slot_index() * MAX_TOKENS) * row_bytes) as u64,
+                row_bytes
+            );
+            3
+        ]
+    );
+
+    // 4) Concurrent admission batch=2 ([req0 T=5, req1 T=5]) while req1 holds shared row 21:
+    //    req1 reads h0 from index 5 = row 21, writes 6..10, commits accepted=4 -> releases shared row
+    //    with ZERO copies!
+    mock::clear_device_copies();
+    exec.step_generation_timed(&[decode(req0, 5), decode(req1, 5)])
+        .unwrap();
+    assert_eq!(exec.staging.recurrent_accepted.as_slice().unwrap()[1], 6);
+    assert_eq!(
+        &exec.staging.recurrent_indices.as_slice().unwrap()[8..16],
+        &[6, 7, 8, 9, 10, 21, 0, 0]
+    );
+    assert!(recurrent_copies().is_empty());
+    exec.commit_many(&[(req0, 1), (req1, 4)]).unwrap();
+    assert_eq!(exec.slots[req1.slot_index()].recurrent_index, 4);
+
+    // 5) Solo ownership transfer: req1 retains shared row 23 (accepted=7), then req0 runs T=7 ->
+    //    lazily materializes req1's row 23 -> slot 1 row 0 (6) before req0 writes shared_base!
+    exec.step_generation_timed(&[decode(req1, 8)]).unwrap();
+    exec.commit(req1, 7).unwrap();
+    assert_eq!(exec.slots[req1.slot_index()].recurrent_index, 7);
+    mock::clear_device_copies();
+    exec.step_generation_timed(&[decode(req0, 7)]).unwrap();
+    assert_eq!(exec.slots[req1.slot_index()].recurrent_index, 0);
+    assert_eq!(
+        recurrent_copies(),
+        vec![
+            (
+                ((shared_base + 2) * row_bytes) as u64,
+                ((1 + req1.slot_index() * MAX_TOKENS) * row_bytes) as u64,
+                row_bytes
+            );
+            3
+        ]
+    );
+    exec.commit(req0, 6).unwrap();
+    assert_eq!(exec.slots[req0.slot_index()].recurrent_index, 6);
+
+    // 6) Pending guard: while req0 (holding shared row 22) has a pending T=5 decode step,
+    //    req1 trying to run T=6 must be rejected with InvalidBatch!
+    exec.step_generation_timed(&[decode(req0, 5)]).unwrap();
+    let err = exec.step_generation_timed(&[decode(req1, 6)]).unwrap_err();
+    assert!(
+        matches!(err, ExecutorError::InvalidBatch(ref msg) if msg.contains("c1_shared_recurrent_k8")),
+        "expected c1_shared_recurrent_k8 InvalidBatch, got {err:?}"
+    );
+    exec.commit(req0, 2).unwrap();
+
+    // 7) Prefill on slot 0 while recurrent_index == 6 packs stride-5 [1, 22] with accepted=2.
+    exec.step_generation_timed(&[decode(req0, 7)]).unwrap();
+    exec.commit(req0, 6).unwrap();
+    assert_eq!(exec.slots[req0.slot_index()].recurrent_index, 6);
+    exec.step_generation_timed(&[decode(req0, 10)]).unwrap();
+    assert_eq!(exec.staging.recurrent_accepted.as_slice().unwrap()[0], 2);
+    assert_eq!(
+        &exec.staging.recurrent_indices.as_slice().unwrap()[..2],
+        &[1, 22]
+    );
+    exec.commit(req0, 9).unwrap();
+    assert_eq!(exec.slots[req0.slot_index()].recurrent_index, 0);
+
+    exec.release(req0).unwrap();
+    exec.release(req1).unwrap();
+    exec.release(forked).unwrap();
+}
+
+#[test]
+fn wave_d4_qsa_extended_ring_prep_overlap_and_error_recovery() {
+    mock::reset();
+    let ctx = context();
+    let k8_layer0 = kernels_with_k8();
+    let batch_k8_gdn = gdn_cuda_kernels_k8_batch_commit();
+    let qsa_dir = qsa_kernels();
+    let hybrid_pkg = hybrid_package_through(3, true); // layer 3 is QSA
+    let embed_dir = embedding_directory();
+
+    let decode = |request, tokens| DecodeRequest {
+        request,
+        tokens_bf16: Vec::new(),
+        token_ids: vec![1; tokens],
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    };
+
+    // 1) fast_commit = false: qsa_prep_overlap stays disabled for qsa_extended_ring (M=7).
+    let mut off_exec = load_range(
+        &ctx,
+        &hybrid_pkg,
+        &k8_layer0,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(batch_k8_gdn.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            qsa_prep_overlap: true,
+            fast_commit: false,
+            cuda_graph: true,
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            ..ple_options(&hybrid_pkg, &embed_dir)
+        },
+    )
+    .unwrap();
+    let off_aux_stream = off_exec.moe_aux.as_ref().unwrap().stream.raw_handle();
+    let off_req = off_exec.acquire().unwrap();
+    off_exec.initialize_fresh(off_req).unwrap();
+    mock::clear_stream_log();
+    off_exec
+        .step_generation_timed(&[decode(off_req, 7)])
+        .unwrap();
+    assert!(
+        mock::stream_log().iter().all(|op| !matches!(
+            *op,
+            mock::StreamOp::Launch { stream } if stream == off_aux_stream
+        )),
+        "fast_commit=false must keep qsa_extended_ring sequential on main stream"
+    );
+    off_exec.commit(off_req, 6).unwrap();
+    off_exec.release(off_req).unwrap();
+    drop(off_exec);
+
+    // 2) fast_commit = true + qsa_prep_overlap = true + cuda_graph = true:
+    //    M=7 (qsa_extended_ring) overlaps qsa_index_prep/prefill + qsa_ring_snapshot_k8 on aux_stream
+    //    against qsa_qk_norm_rope_cache on main_stream, captures/replays CUDA graph, and joins on error.
+    let mut ov_exec = load_range(
+        &ctx,
+        &hybrid_pkg,
+        &k8_layer0,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(batch_k8_gdn.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            qsa_prep_overlap: true,
+            fast_commit: true,
+            cuda_graph: true,
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            ..ple_options(&hybrid_pkg, &embed_dir)
+        },
+    )
+    .unwrap();
+    let main_stream = ov_exec.stream.raw_handle();
+    let aux = ov_exec.moe_aux.as_ref().unwrap();
+    let aux_stream = aux.stream.raw_handle();
+    let fork_event = aux.fork_event.raw_handle();
+    let join_event = aux.join_event.raw_handle();
+
+    let req = ov_exec.acquire().unwrap();
+    ov_exec.initialize_fresh(req).unwrap();
+    mock::clear_launches();
+    mock::clear_stream_log();
+    let (_, first) = ov_exec.step_generation_timed(&[decode(req, 7)]).unwrap();
+    assert!(first.graph.instantiate_seconds.is_some());
+    assert!(!first.graph.replay);
+
+    let log = mock::stream_log();
+    let fork_idx = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Record {
+                stream: main_stream,
+                event: fork_event,
+            }
+        })
+        .expect("fork_event recorded on main_stream for qsa_extended_ring");
+    assert_eq!(
+        log.get(fork_idx + 1),
+        Some(&mock::StreamOp::Wait {
+            stream: aux_stream,
+            event: fork_event,
+        })
+    );
+    assert_eq!(
+        log.get(fork_idx + 2),
+        Some(&mock::StreamOp::Launch { stream: aux_stream }),
+        "qsa_index_prep/prefill must launch on aux_stream"
+    );
+    assert_eq!(
+        log.get(fork_idx + 3),
+        Some(&mock::StreamOp::Launch { stream: aux_stream }),
+        "qsa_ring_snapshot_k8 must launch on aux_stream right after qsa_index_prep"
+    );
+    assert_eq!(
+        log.get(fork_idx + 4),
+        Some(&mock::StreamOp::Launch {
+            stream: main_stream,
+        }),
+        "qsa_qk_norm_rope_cache must launch on main_stream"
+    );
+    assert_eq!(
+        log.get(fork_idx + 5),
+        Some(&mock::StreamOp::Record {
+            stream: aux_stream,
+            event: join_event,
+        })
+    );
+    assert_eq!(
+        log.get(fork_idx + 6),
+        Some(&mock::StreamOp::Wait {
+            stream: main_stream,
+            event: join_event,
+        })
+    );
+    let launches = mock::launches();
+    let prep_idx = launches
+        .iter()
+        .position(|l| l.name == "qsa_index_prep_kernel")
+        .expect("qsa_index_prep_kernel");
+    assert_eq!(launches[prep_idx + 1].name, "qsa_ring_snapshot_kernel");
+    assert_eq!(launches[prep_idx + 2].name, "qsa_qk_norm_rope_cache_kernel");
+
+    // Second M=7 step replays the captured CUDA graph with zero eager launches.
+    ov_exec.commit(req, 6).unwrap();
+    mock::clear_launches();
+    let (_, second) = ov_exec.step_generation_timed(&[decode(req, 7)]).unwrap();
+    assert!(second.graph.replay);
+    assert!(mock::launches().is_empty());
+
+    // Error recovery: LaunchKernel failure on qsa_ring_snapshot_k8 (2nd launch on aux) STILL joins!
+    let err_step = QsaStep {
+        tokens: 7,
+        requests: 1,
+        max_position: 13,
+        max_context: ov_exec.qsa.as_ref().unwrap().max_context as u32,
+        splits: 1,
+        prefill: false,
+        cuda_graph: true,
+    };
+    let err_ops = qsa::attention_ops_with_fast(&err_step, false, ov_exec.max_flat_rows).unwrap();
+    let (
+        qsa::Op::Launch {
+            kernel: qk_k,
+            m: qk_m,
+            b: qk_b,
+            n: qk_n,
+            args: qk_args,
+        },
+        qsa::Op::Launch {
+            kernel: prep_k,
+            m: prep_m,
+            b: prep_b,
+            n: prep_n,
+            args: prep_args,
+        },
+    ) = (&err_ops[1], &err_ops[2])
+    else {
+        panic!("expected qsa_qk_norm_rope_cache and qsa_index_prep");
+    };
+    // Error recovery: LaunchKernel failure on aux_stream OR main_stream STILL joins aux_stream!
+    for (desc, fail_stream) in [
+        ("aux_stream prep failure", None),
+        (
+            "main_stream qk failure after aux prep+snapshot",
+            Some(main_stream),
+        ),
+    ] {
+        mock::clear_stream_log();
+        match fail_stream {
+            Some(stream) => mock::fail_once_on_stream(Operation::LaunchKernel, stream),
+            None => mock::fail_once(Operation::LaunchKernel),
+        }
+        let err = ov_exec.launch_qsa_prep_overlap_with(
+            3,
+            3,
+            ov_exec.moe_aux.as_ref().unwrap(),
+            (qk_k, *qk_m, *qk_b, *qk_n, qk_args),
+            (prep_k, *prep_m, *prep_b, *prep_n, prep_args),
+            true,
+        );
+        assert!(err.is_err(), "expected launch failure for {desc}");
+        let err_log = mock::stream_log();
+        assert!(
+            err_log.contains(&mock::StreamOp::Record {
+                stream: aux_stream,
+                event: join_event,
+            }) && err_log.contains(&mock::StreamOp::Wait {
+                stream: main_stream,
+                event: join_event,
+            }),
+            "aux_stream must still join back to main_stream on {desc}: {err_log:?}"
+        );
+    }
+    ov_exec.commit(req, 6).unwrap();
+    ov_exec.release(req).unwrap();
+}
+
+#[test]
+fn wave_d4_deferred_rank0_commit_overlap_and_error_safety() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let package0 = hybrid_package_through(23, true);
+    let package1 = rank1_package();
+    let k8_layer0 = kernels_with_k8();
+    let batch_k8_gdn = gdn_cuda_kernels_k8_batch_commit();
+    let qsa_dir = qsa_kernels();
+    let ple_dir = embedding_directory();
+
+    let executor0 = load_range(
+        &ctx0,
+        &package0,
+        &k8_layer0,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(batch_k8_gdn.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            fast_commit: true,
+            ..ple_options(&package0, &ple_dir)
+        },
+    )
+    .unwrap();
+    let executor1 = load_range(
+        &ctx1,
+        &package1,
+        &k8_layer0,
+        &ExecutorOptions {
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(batch_k8_gdn.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            final_head: true,
+            head_multi: true,
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            fast_commit: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+
+    let mut generator = generate::BatchedGenerator::new(executor0, executor1).unwrap();
+    assert!(generator.fast_commit());
+    let req = generator.admit().unwrap();
+    let next_tok = generator.prefill_chunk(req, &[1, 2, 3]).unwrap();
+
+    // Verify with deferred rank-0 commit: rank 1 commits immediately, rank 0 is deferred,
+    // rank0_ngram_context & committed_positions preview the exact post-commit state!
+    let drafts = [0i32, 0, 0, 0, 0, 0];
+    let (outcomes, timing) = generator
+        .verify_step_timed_defer_rank0(&[(req, i64::from(next_tok), &drafts)], &[])
+        .unwrap();
+    assert!(generator.has_deferred_rank0_commit());
+    assert_eq!(timing.commit_rank0_seconds, 0.0);
+    let preview_ctx = generator.rank0_ngram_context(req).unwrap();
+    let (pos0_before, pos1_before) = generator.committed_positions(req).unwrap();
+    assert_eq!(pos0_before, pos1_before);
+    assert!(
+        generator.has_deferred_rank0_commit(),
+        "previewing ngram_context must not flush deferred rank0 commit"
+    );
+
+    // Flushing deferred rank-0 commit enqueues 1 single gdn_batch_commit_restore_cuda launch!
+    mock::clear_launches();
+    let _secs = generator.flush_deferred_rank0_commit().unwrap();
+    assert!(!generator.has_deferred_rank0_commit());
+    let flush_launches = mock::launches();
+    assert_eq!(flush_launches.len(), 1);
+    assert_eq!(flush_launches[0].name, "gdn_batch_commit_restore_cuda");
+    assert_eq!(
+        generator.rank0_ngram_context(req).unwrap(),
+        preview_ctx,
+        "post-flush ngram_context must match pre-flush preview bit-for-bit"
+    );
+    assert_eq!(
+        generator.committed_positions(req).unwrap(),
+        (pos0_before, pos1_before)
+    );
+
+    // Auto-flush safety: defer rank-0 commit, then call release() directly -> auto-flushes cleanly!
+    let bonus = i64::from(outcomes[0].accepted.bonus);
+    let _ = generator
+        .verify_step_timed_defer_rank0(&[(req, bonus, &drafts)], &[])
+        .unwrap();
+    assert!(generator.has_deferred_rank0_commit());
+    generator.release(req).unwrap();
+    assert!(!generator.has_deferred_rank0_commit());
+}
+
 mod parallel_qsa;
 mod sampling;
 mod slots;
