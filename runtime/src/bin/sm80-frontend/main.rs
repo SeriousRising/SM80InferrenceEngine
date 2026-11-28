@@ -21,9 +21,10 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 #[cfg(test)]
 use sm80_runtime::Usage;
+use sm80_runtime::serve::ServeConfig;
 use sm80_runtime::{
-    BendPolicy, Generation, ModelFingerprint, Request, RequestId, Reservation, Runtime,
-    SubmissionId, SubmitError, WorkerCapacities, WorkerEvent,
+    BendPolicy, EventHeader, Generation, ModelFingerprint, Request, RequestId, Reservation,
+    Runtime, SubmissionId, SubmitError, WorkerCapacities, WorkerEvent,
 };
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -93,7 +94,7 @@ impl Default for Config {
                 tokens: 1_000_000,
                 cache: 0,
             },
-            default_max_tokens: 128,
+            default_max_tokens: ServeConfig::default().default_max_tokens as u64,
             policy: PolicyKind::Reference,
         }
     }
@@ -111,10 +112,15 @@ impl Drop for DriverGuard {
     }
 }
 
+struct Subscriber {
+    header: EventHeader,
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+}
+
 #[derive(Clone)]
 struct RuntimeHandle {
     runtime: Arc<Mutex<Runtime>>,
-    subscribers: Arc<Mutex<HashMap<SubmissionId, mpsc::UnboundedSender<WorkerEvent>>>>,
+    subscribers: Arc<Mutex<HashMap<SubmissionId, Subscriber>>>,
     wake: std_mpsc::Sender<()>,
     #[cfg(test)]
     policy: PolicyKind,
@@ -147,11 +153,11 @@ impl RuntimeHandle {
                 if wake_rx.recv().is_err() || dispatcher_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let events = dispatcher
-                    .runtime
-                    .lock()
-                    .expect("runtime mutex poisoned")
-                    .poll();
+                let (events, worker_alive) = {
+                    let mut runtime = dispatcher.runtime.lock().expect("runtime mutex poisoned");
+                    let events = runtime.poll();
+                    (events, runtime.worker_alive())
+                };
                 for event in events {
                     let id = event.header().submission_id;
                     let terminal = event.is_terminal();
@@ -160,10 +166,24 @@ impl RuntimeHandle {
                         .lock()
                         .expect("subscriber mutex poisoned");
                     if let Some(subscriber) = subscribers.get(&id) {
-                        let _ = subscriber.send(event);
+                        let _ = subscriber.tx.send(event);
                     }
                     if terminal {
                         subscribers.remove(&id);
+                    }
+                }
+                if !worker_alive {
+                    let orphaned: Vec<_> = dispatcher
+                        .subscribers
+                        .lock()
+                        .expect("subscriber mutex poisoned")
+                        .drain()
+                        .collect();
+                    for (_, subscriber) in orphaned {
+                        let _ = subscriber.tx.send(WorkerEvent::Failed {
+                            header: subscriber.header,
+                            error: "upstream worker disconnected".to_owned(),
+                        });
                     }
                 }
             }
@@ -190,14 +210,30 @@ impl RuntimeHandle {
         &self,
         request: Request,
     ) -> Result<(SubmissionId, mpsc::UnboundedReceiver<WorkerEvent>), SubmitError> {
-        let runtime = self.runtime.lock().expect("runtime mutex poisoned");
-        let mut runtime = runtime;
-        let submission = runtime.submit(request)?;
+        let request_id = request.id;
+        let generation = request.generation;
+        let mut runtime = self.runtime.lock().expect("runtime mutex poisoned");
+        let submission = match runtime.submit(request) {
+            Ok(submission) => submission,
+            Err(error) => {
+                let died = !runtime.worker_alive();
+                drop(runtime);
+                if died {
+                    self.wake();
+                }
+                return Err(error);
+            }
+        };
+        let header = EventHeader {
+            submission_id: submission,
+            request_id,
+            generation,
+        };
         let (tx, rx) = mpsc::unbounded_channel();
         self.subscribers
             .lock()
             .expect("subscriber mutex poisoned")
-            .insert(submission, tx);
+            .insert(submission, Subscriber { header, tx });
         drop(runtime);
         self.wake();
         Ok((submission, rx))
@@ -498,10 +534,10 @@ struct PreparedChat {
 }
 
 fn prepare_chat(body: Bytes, default_max_tokens: u64) -> Result<PreparedChat, String> {
-    let json: serde_json::Value =
+    let mut json: serde_json::Value =
         serde_json::from_slice(&body).map_err(|error| format!("invalid JSON: {error}"))?;
     let object = json
-        .as_object()
+        .as_object_mut()
         .ok_or_else(|| "request body must be a JSON object".to_owned())?;
     let streaming = match object.get("stream") {
         Some(value) => value
@@ -511,24 +547,41 @@ fn prepare_chat(body: Bytes, default_max_tokens: u64) -> Result<PreparedChat, St
     };
     // max_completion_tokens wins over the deprecated max_tokens, as at
     // the upstream (OpenAI); the reservation must size what will run.
-    let max_tokens = match (
+    let (max_tokens, explicit_cap) = match (
         object.get("max_completion_tokens"),
         object.get("max_tokens"),
     ) {
-        (Some(value), _) if !value.is_null() => value
-            .as_u64()
-            .ok_or_else(|| "max_completion_tokens must be a nonnegative integer".to_owned())?,
-        (_, Some(value)) if !value.is_null() => value
-            .as_u64()
-            .ok_or_else(|| "max_tokens must be a nonnegative integer".to_owned())?,
-        _ => default_max_tokens,
+        (Some(value), _) if !value.is_null() => (
+            value
+                .as_u64()
+                .ok_or_else(|| "max_completion_tokens must be a nonnegative integer".to_owned())?,
+            true,
+        ),
+        (_, Some(value)) if !value.is_null() => (
+            value
+                .as_u64()
+                .ok_or_else(|| "max_tokens must be a nonnegative integer".to_owned())?,
+            true,
+        ),
+        _ => (default_max_tokens, false),
     };
     // shortcut: reserve requested output tokens plus a three-bytes-per-token prompt estimate.
     let reserved_tokens = max_tokens
         .checked_add((body.len() / 3) as u64)
         .ok_or_else(|| "token reservation overflow".to_owned())?;
+    let forwarded_body = if explicit_cap {
+        body
+    } else {
+        // Forward the resolved output cap so the upstream can never generate
+        // more completion tokens than the frontend reserved.
+        object.insert("max_tokens".to_owned(), serde_json::json!(max_tokens));
+        Bytes::from(
+            serde_json::to_vec(&json)
+                .map_err(|error| format!("failed to serialize request body: {error}"))?,
+        )
+    };
     Ok(PreparedChat {
-        body,
+        body: forwarded_body,
         streaming,
         reserved_tokens,
     })

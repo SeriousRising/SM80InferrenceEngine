@@ -37,6 +37,17 @@ pub fn canonical_prefix_hashes(request: &ChatRequest) -> Vec<u64> {
         bytes_in_block: usize,
     }
     impl PrefixHasher {
+        /// Folds template options into the running hash state without emitting
+        /// a standalone prefix hash, so normalized default kwargs (like
+        /// `{"enable_thinking": false}`) differentiate incompatible templates
+        /// without making unrelated prompts appear to share a cached prefix.
+        fn feed_salt(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.state ^= u64::from(b);
+                self.state = self.state.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+
         fn feed_bytes(&mut self, bytes: &[u8]) {
             for &b in bytes {
                 self.state ^= u64::from(b);
@@ -65,16 +76,15 @@ pub fn canonical_prefix_hashes(request: &ChatRequest) -> Vec<u64> {
         bytes_in_block: 0,
     };
 
+    if let Some(kwargs) = &request.chat_template_kwargs {
+        hasher.feed_salt(kwargs.to_string().as_bytes());
+        hasher.feed_salt(&[0x1d]);
+    }
     if !request.tools.is_empty() {
         for tool in &request.tools {
             hasher.feed_bytes(tool.to_string().as_bytes());
             hasher.feed_bytes(&[0x1f]);
         }
-        hasher.flush_boundary();
-    }
-    if let Some(kwargs) = &request.chat_template_kwargs {
-        hasher.feed_bytes(kwargs.to_string().as_bytes());
-        hasher.feed_bytes(&[0x1d]);
         hasher.flush_boundary();
     }
     for msg in &request.messages {
@@ -93,9 +103,6 @@ pub fn canonical_prefix_hashes(request: &ChatRequest) -> Vec<u64> {
         }
         hasher.feed_bytes(&[0x1e]);
         hasher.flush_boundary();
-    }
-    if hasher.hashes.is_empty() {
-        hasher.hashes.push(hasher.state);
     }
     hasher.hashes
 }
@@ -189,12 +196,20 @@ pub struct DpRouter {
     replica_capacity: usize,
     /// Total admission cap (`replicas.len() * replica_capacity + max_queued`).
     total_limit: usize,
+    /// Whether prefix-affinity routing is active (enabled only when replica
+    /// prefix caching is enabled, i.e. `prefix_cache > 0`). When false,
+    /// requests balance strictly by load and free capacity.
+    prefix_affinity: bool,
     total_inflight: Arc<AtomicUsize>,
     state: Arc<Mutex<RouterState>>,
 }
 
 impl DpRouter {
     /// Builds a router over one or more independent replica workers.
+    ///
+    /// Prefix-affinity routing defaults to off (`prefix_cache == 0`); call
+    /// [`Self::with_prefix_cache`] or [`Self::with_prefix_affinity`] when
+    /// replicas retain prefix cache entries.
     pub fn new(
         workers: &[WorkerHandle],
         replica_capacity: usize,
@@ -221,6 +236,7 @@ impl DpRouter {
             replicas,
             replica_capacity: cap,
             total_limit,
+            prefix_affinity: false,
             total_inflight: Arc::new(AtomicUsize::new(0)),
             state: Arc::new(Mutex::new(RouterState::new(workers.len()))),
         })
@@ -238,9 +254,26 @@ impl DpRouter {
             }],
             replica_capacity: cap,
             total_limit: cap.saturating_add(max_queued),
+            prefix_affinity: false,
             total_inflight: Arc::clone(&worker.inflight),
             state: Arc::new(Mutex::new(RouterState::new(1))),
         }
+    }
+
+    /// Enables prefix-affinity routing iff replica prefix caching is enabled (`entries > 0`).
+    pub fn with_prefix_cache(mut self, entries: usize) -> Self {
+        self.prefix_affinity = entries > 0;
+        self
+    }
+
+    /// Explicitly toggles prefix-affinity routing.
+    pub fn with_prefix_affinity(mut self, enabled: bool) -> Self {
+        self.prefix_affinity = enabled;
+        self
+    }
+
+    pub fn prefix_affinity(&self) -> bool {
+        self.prefix_affinity
     }
 
     pub fn dp(&self) -> usize {
@@ -378,7 +411,7 @@ impl DpRouter {
             return Ok(replica.jobs.wake.clone());
         }
 
-        let hashes = if tokenize_only {
+        let hashes = if tokenize_only || !self.prefix_affinity {
             Vec::new()
         } else {
             canonical_prefix_hashes(&request)
@@ -466,11 +499,17 @@ impl DpRouter {
                             .iter()
                             .min_by_key(|&&i| {
                                 let load = self.replicas[i].inflight.load(Ordering::Acquire);
-                                let depth = state.longest_match_depth(i, &hashes);
+                                let depth = if self.prefix_affinity {
+                                    state.longest_match_depth(i, &hashes)
+                                } else {
+                                    0
+                                };
                                 (std::cmp::Reverse(depth), load, i)
                             })
                             .expect("nonempty candidates");
-                        state.record_hashes(best, &hashes);
+                        if self.prefix_affinity && !hashes.is_empty() {
+                            state.record_hashes(best, &hashes);
+                        }
                         if group.count > 1 {
                             let pin_id = state.alloc_pin_id();
                             let mut seen_indices = HashSet::with_capacity(group.count);
@@ -511,7 +550,11 @@ impl DpRouter {
                         .iter()
                         .min_by_key(|&&i| {
                             let load = self.replicas[i].inflight.load(Ordering::Acquire);
-                            let depth = state.longest_match_depth(i, &hashes);
+                            let depth = if self.prefix_affinity {
+                                state.longest_match_depth(i, &hashes)
+                            } else {
+                                0
+                            };
                             (std::cmp::Reverse(depth), load, i)
                         })
                         .expect("nonempty under_cap")
@@ -521,7 +564,9 @@ impl DpRouter {
                         .min_by_key(|&&i| (self.replicas[i].inflight.load(Ordering::Acquire), i))
                         .expect("nonempty healthy")
                 };
-                state.record_hashes(best, &hashes);
+                if self.prefix_affinity && !hashes.is_empty() {
+                    state.record_hashes(best, &hashes);
+                }
                 best
             };
 
@@ -766,8 +811,8 @@ mod tests {
     #[tokio::test]
     async fn dp2_prefix_affinity_and_spillover_when_preferred_replica_full() {
         let workers = vec![
-            spawn_mock_replica(2, 0, false, Duration::from_millis(25)),
-            spawn_mock_replica(2, 0, false, Duration::from_millis(25)),
+            spawn_mock_replica(2, 2, false, Duration::from_millis(25)),
+            spawn_mock_replica(2, 2, false, Duration::from_millis(25)),
         ];
         let config = ServeConfig {
             model: "inkling-2-mini".to_owned(),
@@ -775,7 +820,11 @@ mod tests {
             max_queued: 8,
             ..ServeConfig::default()
         };
-        let router = Arc::new(DpRouter::new(&workers, 2, config.max_queued).unwrap());
+        let router = Arc::new(
+            DpRouter::new(&workers, 2, config.max_queued)
+                .unwrap()
+                .with_prefix_cache(2),
+        );
         let server =
             Server::start_dp("127.0.0.1:0".parse().unwrap(), config, Arc::clone(&router)).unwrap();
         let addr = server.address;
@@ -861,7 +910,11 @@ mod tests {
             max_queued: 16,
             ..ServeConfig::default()
         };
-        let router = Arc::new(DpRouter::new(&workers, 4, config.max_queued).unwrap());
+        let router = Arc::new(
+            DpRouter::new(&workers, 4, config.max_queued)
+                .unwrap()
+                .with_prefix_cache(2),
+        );
         let server =
             Server::start_dp("127.0.0.1:0".parse().unwrap(), config, Arc::clone(&router)).unwrap();
         let addr = server.address;
@@ -1358,6 +1411,240 @@ mod tests {
         }
         drop(new_job0);
         drop(new_job1);
+        assert_eq!(router.total_inflight(), 0);
+    }
+
+    #[test]
+    fn dp2_unrelated_prompts_balance_evenly_with_prefix_cache_disabled() {
+        let (w0, mut rx0) = WorkerHandle::test_channel();
+        let (w1, mut rx1) = WorkerHandle::test_channel();
+        let router = DpRouter::new(&[w0, w1], 16, 16)
+            .unwrap()
+            .with_prefix_cache(0);
+        assert!(!router.prefix_affinity());
+
+        let parse_req = |messages: Value| {
+            let body = json!({
+                "model": "test",
+                "messages": messages,
+                "max_tokens": 16,
+                "temperature": 0,
+            })
+            .to_string();
+            crate::serve::openai::parse_chat_request_with_format(
+                body.as_bytes(),
+                "test",
+                256,
+                4096,
+                crate::serve::openai::SamplingPolicy::flags(
+                    crate::executor::sample::Sampling::GREEDY,
+                ),
+                false,
+                ReplyFormat::Qwen,
+            )
+            .unwrap()
+        };
+
+        // 8 unrelated prompts to 2 initially idle 16-slot replicas with prefix_cache == 0 -> 4-4.
+        let mut held = Vec::new();
+        for i in 0..8 {
+            let req = parse_req(json!([
+                {"role": "user", "content": format!("distinct unrelated question #{i} about topic {i}")}
+            ]));
+            // Normalized default template kwargs are present on every parsed request.
+            assert!(req.chat_template_kwargs.is_some());
+            let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+            router
+                .dispatch(
+                    req,
+                    ev_tx,
+                    Arc::new(AtomicBool::new(false)),
+                    false,
+                    ReplyFormat::Qwen,
+                )
+                .unwrap();
+            if let Ok(job) = rx0.try_recv() {
+                held.push(job);
+            } else if let Ok(job) = rx1.try_recv() {
+                held.push(job);
+            } else {
+                panic!("expected dispatched job");
+            }
+        }
+        assert_eq!(router.replica_inflight(0), 4);
+        assert_eq!(router.replica_inflight(1), 4);
+        assert_eq!(router.replica_routed_counts(), vec![4, 4]);
+        drop(held);
+        assert_eq!(router.total_inflight(), 0);
+
+        // Even prompts sharing a system prompt must balance 4-4 when prefix_cache == 0.
+        let shared_sys =
+            "Shared system context that is not cached when prefix_cache == 0. ".repeat(8);
+        let mut held = Vec::new();
+        for i in 0..8 {
+            let req = parse_req(json!([
+                {"role": "system", "content": shared_sys},
+                {"role": "user", "content": format!("follow-up #{i}")}
+            ]));
+            let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+            router
+                .dispatch(
+                    req,
+                    ev_tx,
+                    Arc::new(AtomicBool::new(false)),
+                    false,
+                    ReplyFormat::Qwen,
+                )
+                .unwrap();
+            if let Ok(job) = rx0.try_recv() {
+                held.push(job);
+            } else if let Ok(job) = rx1.try_recv() {
+                held.push(job);
+            } else {
+                panic!("expected dispatched job");
+            }
+        }
+        assert_eq!(router.replica_inflight(0), 4);
+        assert_eq!(router.replica_inflight(1), 4);
+        assert_eq!(router.replica_routed_counts(), vec![8, 8]);
+        drop(held);
+        assert_eq!(router.total_inflight(), 0);
+    }
+
+    #[test]
+    fn dp2_prefix_cache_enabled_balances_unrelated_prompts_and_keeps_shared_prefix_affinity() {
+        let (w0, mut rx0) = WorkerHandle::test_channel();
+        let (w1, mut rx1) = WorkerHandle::test_channel();
+        let router = DpRouter::new(&[w0, w1], 16, 16)
+            .unwrap()
+            .with_prefix_cache(4);
+        assert!(router.prefix_affinity());
+
+        let parse_req = |messages: Value, thinking: bool| {
+            let body = json!({
+                "model": "test",
+                "messages": messages,
+                "max_tokens": 16,
+                "temperature": 0,
+            })
+            .to_string();
+            crate::serve::openai::parse_chat_request_with_format(
+                body.as_bytes(),
+                "test",
+                256,
+                4096,
+                crate::serve::openai::SamplingPolicy::flags(
+                    crate::executor::sample::Sampling::GREEDY,
+                ),
+                thinking,
+                ReplyFormat::Qwen,
+            )
+            .unwrap()
+        };
+
+        // Normalized default chat_template_kwargs alone must never collide across unrelated prompts.
+        let h_a = canonical_prefix_hashes(&parse_req(
+            json!([{"role": "user", "content": "Explain B-trees"}]),
+            false,
+        ));
+        let h_b = canonical_prefix_hashes(&parse_req(
+            json!([{"role": "user", "content": "Summarize TCP congestion control"}]),
+            false,
+        ));
+        assert!(
+            h_a.iter().all(|h| !h_b.contains(h)),
+            "unrelated prompts must share no prefix hashes: {h_a:?} vs {h_b:?}"
+        );
+
+        // 8 unrelated prompts with prefix caching enabled still balance 4-4!
+        let mut held = Vec::new();
+        for i in 0..8 {
+            let req = parse_req(
+                json!([{"role": "user", "content": format!("independent prompt #{i}")}]),
+                false,
+            );
+            let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+            router
+                .dispatch(
+                    req,
+                    ev_tx,
+                    Arc::new(AtomicBool::new(false)),
+                    false,
+                    ReplyFormat::Qwen,
+                )
+                .unwrap();
+            if let Ok(job) = rx0.try_recv() {
+                held.push(job);
+            } else if let Ok(job) = rx1.try_recv() {
+                held.push(job);
+            } else {
+                panic!("expected dispatched job");
+            }
+        }
+        assert_eq!(router.replica_inflight(0), 4);
+        assert_eq!(router.replica_inflight(1), 4);
+        assert_eq!(router.replica_routed_counts(), vec![4, 4]);
+        drop(held);
+
+        // Genuine shared-prefix prompts with prefix caching enabled still stick to the warm replica.
+        let shared_sys = "Reusable system prompt for prefix affinity verification. ".repeat(10);
+        let shared_a = parse_req(
+            json!([
+                {"role": "system", "content": shared_sys},
+                {"role": "user", "content": "question A"}
+            ]),
+            false,
+        );
+        let shared_b = parse_req(
+            json!([
+                {"role": "system", "content": shared_sys},
+                {"role": "user", "content": "question B"}
+            ]),
+            false,
+        );
+        // Same system prompt with different enable_thinking must NOT collide.
+        let shared_thinking = parse_req(
+            json!([
+                {"role": "system", "content": shared_sys},
+                {"role": "user", "content": "question C"}
+            ]),
+            true,
+        );
+        let hashes_a = canonical_prefix_hashes(&shared_a);
+        let hashes_b = canonical_prefix_hashes(&shared_b);
+        let hashes_t = canonical_prefix_hashes(&shared_thinking);
+        assert_eq!(hashes_a[0], hashes_b[0]);
+        assert_ne!(hashes_a[0], hashes_t[0]);
+
+        let (tx_a, _) = mpsc::unbounded_channel();
+        router
+            .dispatch(
+                shared_a,
+                tx_a,
+                Arc::new(AtomicBool::new(false)),
+                false,
+                ReplyFormat::Qwen,
+            )
+            .unwrap();
+        let job_a = rx0.try_recv().expect("prime request lands on replica 0");
+        let (tx_b, _) = mpsc::unbounded_channel();
+        router
+            .dispatch(
+                shared_b,
+                tx_b,
+                Arc::new(AtomicBool::new(false)),
+                false,
+                ReplyFormat::Qwen,
+            )
+            .unwrap();
+        let job_b = rx0
+            .try_recv()
+            .expect("follow-up with identical shared prefix sticks to warm replica 0");
+        assert_eq!(router.replica_inflight(0), 2);
+        assert_eq!(router.replica_inflight(1), 0);
+        assert_eq!(router.replica_routed_counts(), vec![6, 4]);
+        drop(job_a);
+        drop(job_b);
         assert_eq!(router.total_inflight(), 0);
     }
 }

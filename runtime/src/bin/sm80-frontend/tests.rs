@@ -28,6 +28,10 @@ enum FakeBehavior {
         hold: bool,
         fail: bool,
     },
+    ChunkedJson {
+        chunks: Vec<Bytes>,
+        delay: Duration,
+    },
     Json(Bytes),
     Status {
         status: StatusCode,
@@ -117,6 +121,25 @@ async fn fake_route(
     requests.lock().unwrap().push(body);
     match behavior {
         FakeBehavior::Json(body) => Ok(json_response(StatusCode::OK, body)),
+        FakeBehavior::ChunkedJson { chunks, delay } => {
+            let (tx, rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                for (index, chunk) in chunks.into_iter().enumerate() {
+                    if !delay.is_zero() && index > 0 {
+                        sleep(delay).await;
+                    }
+                    if tx.send(Ok(chunk)).is_err() {
+                        return;
+                    }
+                }
+            });
+            let body = FakeBody { events: rx, closed };
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(hyper::header::CONTENT_TYPE, "application/json")
+                .body(body.boxed())
+                .unwrap())
+        }
         FakeBehavior::Status {
             status,
             body,
@@ -700,4 +723,343 @@ async fn latency_benchmark_200_chunks_20_runs() {
     );
     wait_clean(&frontend.runtime).await;
     fake.set(FakeBehavior::Json(Bytes::new()));
+}
+
+#[tokio::test]
+async fn worker_disconnect_delivers_queued_terminal_events_then_fails_remaining_subscribers() {
+    let model = ModelFingerprint::from("qwen3.8-flash-next");
+    let capacities = WorkerCapacities {
+        max_requests: 4,
+        tokens: 1_000,
+        cache: 0,
+    };
+    let (handle, io, _driver) =
+        RuntimeHandle::spawn(PolicyKind::Reference, capacities, model.clone());
+
+    let req1 = Request {
+        id: RequestId(1),
+        generation: Generation(1),
+        model: model.clone(),
+        reservation: Reservation {
+            tokens: 64,
+            cache: 0,
+        },
+    };
+    let req2 = Request {
+        id: RequestId(2),
+        generation: Generation(1),
+        model: model.clone(),
+        reservation: Reservation {
+            tokens: 64,
+            cache: 0,
+        },
+    };
+    let (sub1, mut rx1) = handle.submit(req1.clone()).unwrap();
+    let (sub2, mut rx2) = handle.submit(req2.clone()).unwrap();
+    let h1 = EventHeader {
+        submission_id: sub1,
+        request_id: req1.id,
+        generation: req1.generation,
+    };
+    let h2 = EventHeader {
+        submission_id: sub2,
+        request_id: req2.id,
+        generation: req2.generation,
+    };
+
+    // Queue a complete response for sub1, and only Started for sub2, then drop the worker IO.
+    io.events.send(WorkerEvent::Started(h1)).unwrap();
+    io.events
+        .send(WorkerEvent::Token {
+            header: h1,
+            text: "finished reply".to_owned(),
+        })
+        .unwrap();
+    io.events.send(WorkerEvent::Completed(h1)).unwrap();
+    io.events.send(WorkerEvent::Started(h2)).unwrap();
+    drop(io);
+    handle.wake();
+
+    // Subscriber 1 must receive all queued events including Completed (never dropped or failed).
+    let mut events1 = Vec::new();
+    while let Some(ev) = timeout(Duration::from_secs(2), rx1.recv())
+        .await
+        .expect("sub1 did not finish promptly")
+    {
+        events1.push(ev);
+    }
+    assert!(
+        matches!(
+            events1.as_slice(),
+            [
+                WorkerEvent::Started(a),
+                WorkerEvent::Token { text, .. },
+                WorkerEvent::Completed(b),
+            ] if *a == h1 && *b == h1 && text == "finished reply"
+        ),
+        "unexpected sub1 events: {events1:?}"
+    );
+
+    // Subscriber 2 must receive its queued Started followed by an explicit Failed event, then close.
+    let mut events2 = Vec::new();
+    while let Some(ev) = timeout(Duration::from_secs(2), rx2.recv())
+        .await
+        .expect("sub2 hung after worker disconnect")
+    {
+        events2.push(ev);
+    }
+    assert!(
+        matches!(
+            events2.as_slice(),
+            [
+                WorkerEvent::Started(a),
+                WorkerEvent::Failed { header, error },
+            ] if *a == h2 && *header == h2 && error.contains("disconnected")
+        ),
+        "unexpected sub2 events: {events2:?}"
+    );
+    assert!(!handle.worker_alive());
+    wait_clean(&handle).await;
+    assert!(handle.subscribers.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn worker_disconnect_discovered_on_submit_preserves_queued_terminal_events_and_fails_inflight()
+ {
+    let model = ModelFingerprint::from("qwen3.8-flash-next");
+    let capacities = WorkerCapacities {
+        max_requests: 4,
+        tokens: 1_000,
+        cache: 0,
+    };
+    let (handle, io, _driver) =
+        RuntimeHandle::spawn(PolicyKind::Reference, capacities, model.clone());
+
+    let req1 = Request {
+        id: RequestId(10),
+        generation: Generation(1),
+        model: model.clone(),
+        reservation: Reservation {
+            tokens: 32,
+            cache: 0,
+        },
+    };
+    let req2 = Request {
+        id: RequestId(11),
+        generation: Generation(1),
+        model: model.clone(),
+        reservation: Reservation {
+            tokens: 32,
+            cache: 0,
+        },
+    };
+    let (sub1, mut rx1) = handle.submit(req1.clone()).unwrap();
+    let (sub2, mut rx2) = handle.submit(req2.clone()).unwrap();
+    let h1 = EventHeader {
+        submission_id: sub1,
+        request_id: req1.id,
+        generation: req1.generation,
+    };
+    let h2 = EventHeader {
+        submission_id: sub2,
+        request_id: req2.id,
+        generation: req2.generation,
+    };
+
+    // Queue Completed for sub1, drop only the worker's command receiver (simulating worker
+    // thread death before events sender drops), and discover death via a new submit().
+    io.events.send(WorkerEvent::Started(h1)).unwrap();
+    io.events.send(WorkerEvent::Completed(h1)).unwrap();
+    let sm80_runtime::WorkerIo {
+        commands,
+        events: _kept_events,
+    } = io;
+    drop(commands);
+
+    let req3 = Request {
+        id: RequestId(12),
+        generation: Generation(1),
+        model,
+        reservation: Reservation {
+            tokens: 32,
+            cache: 0,
+        },
+    };
+    assert_eq!(
+        handle.submit(req3).unwrap_err(),
+        SubmitError::WorkerUnavailable
+    );
+
+    let mut events1 = Vec::new();
+    while let Some(ev) = timeout(Duration::from_secs(2), rx1.recv())
+        .await
+        .expect("sub1 timed out")
+    {
+        events1.push(ev);
+    }
+    assert!(matches!(
+        events1.as_slice(),
+        [WorkerEvent::Started(a), WorkerEvent::Completed(b)] if *a == h1 && *b == h1
+    ));
+
+    let mut events2 = Vec::new();
+    while let Some(ev) = timeout(Duration::from_secs(2), rx2.recv())
+        .await
+        .expect("sub2 hung after submit discovered worker death")
+    {
+        events2.push(ev);
+    }
+    assert!(matches!(
+        events2.as_slice(),
+        [WorkerEvent::Failed { header, .. }] if *header == h2
+    ));
+    wait_clean(&handle).await;
+    assert!(handle.subscribers.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn split_utf8_across_http_frames_succeeds_for_non_streaming_and_sse() {
+    // 'é' is UTF-8 [0xC3, 0xA9]; split it right across two consecutive HTTP data frames.
+    let json_frame1 = Bytes::from_static(
+        b"{\"id\":\"chatcmpl-utf8\",\"choices\":[{\"message\":{\"content\":\"caf\xc3",
+    );
+    let json_frame2 = Bytes::from_static(b"\xa9\"}}]}");
+    let expected_json = [json_frame1.as_ref(), json_frame2.as_ref()].concat();
+
+    let fake = FakeUpstream::start(FakeBehavior::ChunkedJson {
+        chunks: vec![json_frame1, json_frame2],
+        delay: Duration::from_millis(10),
+    });
+    let frontend = frontend(&fake);
+    let client = client();
+
+    // Non-streaming path: must return HTTP 200 with intact "café" JSON (not 502).
+    let response = client
+        .request(chat_request(frontend.address, request_body(false)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.as_ref(), expected_json.as_slice());
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["choices"][0]["message"]["content"], "café");
+    wait_clean(&frontend.runtime).await;
+
+    // SSE streaming path: must return HTTP 200 with intact "café" SSE events (no upstream_error).
+    let sse_frame1 = Bytes::from_static(
+        b"data: {\"id\":\"chatcmpl-utf8\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"caf\xc3",
+    );
+    let sse_frame2 = Bytes::from_static(b"\xa9\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n");
+    let expected_sse = [sse_frame1.as_ref(), sse_frame2.as_ref()].concat();
+    fake.set(FakeBehavior::Stream {
+        chunks: vec![sse_frame1, sse_frame2],
+        delay: Duration::from_millis(10),
+        hold: false,
+        fail: false,
+    });
+    let response = client
+        .request(chat_request(frontend.address, request_body(true)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.as_ref(), expected_sse.as_slice());
+    let text = std::str::from_utf8(&body).unwrap();
+    assert!(text.contains("café"), "missing café in SSE body: {text}");
+    assert!(
+        !text.contains("upstream_error"),
+        "unexpected upstream_error in SSE body: {text}"
+    );
+    wait_clean(&frontend.runtime).await;
+}
+
+#[test]
+fn decode_utf8_frame_handles_multibyte_splits_and_rejects_invalid_bytes() {
+    let mut pending = Vec::new();
+    // 4-byte emoji "😀" = [0xF0, 0x9F, 0x98, 0x80] split 1 byte per frame.
+    let mut out = String::new();
+    for &byte in "hi😀!".as_bytes() {
+        if let Some(chunk) = http_worker::decode_utf8_frame(&mut pending, &[byte]).unwrap() {
+            out.push_str(&chunk);
+        }
+    }
+    assert!(pending.is_empty());
+    assert_eq!(out, "hi😀!");
+
+    // Invalid continuation byte must still fail.
+    let mut bad_pending = Vec::new();
+    assert_eq!(
+        http_worker::decode_utf8_frame(&mut bad_pending, &[0xC3]).unwrap(),
+        None
+    );
+    assert!(http_worker::decode_utf8_frame(&mut bad_pending, &[0x28]).is_err());
+}
+
+#[tokio::test]
+async fn omitted_max_tokens_reserves_and_forwards_native_default_cap() {
+    use sm80_runtime::serve::ServeConfig;
+
+    let native_default = ServeConfig::default().default_max_tokens as u64;
+    assert_eq!(Config::default().default_max_tokens, native_default);
+    assert_eq!(native_default, 256);
+
+    let req_body = Bytes::from(
+        r#"{"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    let prompt_est = (req_body.len() / 3) as u64;
+    let prepared = prepare_chat(req_body.clone(), Config::default().default_max_tokens).unwrap();
+    assert_eq!(prepared.reserved_tokens, native_default + prompt_est);
+    let forwarded_json: serde_json::Value = serde_json::from_slice(&prepared.body).unwrap();
+    assert_eq!(forwarded_json["max_tokens"], native_default);
+
+    // End-to-end: a token budget of 142 (which previously admitted 14 + 128 while upstream
+    // generated 256) now rejects an omitted-cap request, while a budget covering 256 + prompt_est
+    // admits it and forwards max_tokens=256 to upstream.
+    let fake = FakeUpstream::start(FakeBehavior::Json(Bytes::from_static(
+        br#"{"id":"chatcmpl-default","choices":[{"message":{"content":"ok"}}]}"#,
+    )));
+    let tight_frontend = Frontend::start(Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream: Upstream::new(&format!("http://{}/v1", fake.address)).unwrap(),
+        capacities: WorkerCapacities {
+            max_requests: 1,
+            tokens: 142,
+            cache: 0,
+        },
+        ..Config::default()
+    })
+    .unwrap();
+    let client = client();
+    let rejected = client
+        .request(chat_request(tight_frontend.address, req_body.clone()))
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    rejected.into_body().collect().await.unwrap();
+    assert!(fake.requests.lock().unwrap().is_empty());
+
+    // Custom --default-max-tokens is also enforced consistently on both reservation and upstream.
+    let custom_frontend = Frontend::start(Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream: Upstream::new(&format!("http://{}/v1", fake.address)).unwrap(),
+        capacities: WorkerCapacities {
+            max_requests: 1,
+            tokens: 64 + prompt_est,
+            cache: 0,
+        },
+        default_max_tokens: 64,
+        ..Config::default()
+    })
+    .unwrap();
+    let ok = client
+        .request(chat_request(custom_frontend.address, req_body))
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    ok.into_body().collect().await.unwrap();
+    let seen = fake.requests.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let seen_json: serde_json::Value = serde_json::from_slice(&seen[0]).unwrap();
+    assert_eq!(seen_json["max_tokens"], 64);
+    wait_clean(&custom_frontend.runtime).await;
 }
