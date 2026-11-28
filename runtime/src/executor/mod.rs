@@ -31,6 +31,7 @@ mod router_cuda;
 pub mod sample;
 mod skinny_gemm;
 pub use skinny_gemm::SkinnyBf16Mode;
+pub(crate) mod small_gemm_cuda;
 mod topk_cuda;
 mod tuning;
 
@@ -160,8 +161,9 @@ pub const W8A16_TUNE_M: [u32; 10] = [1, 2, 4, 5, 8, 16, 32, 48, 64, 80];
 /// M values `--tune-moe` measures on both real NVFP4 expert projections.
 pub const MOE_TUNE_M: [u32; 10] = [1, 2, 3, 4, 5, 8, 16, 20, 48, 80];
 /// Decode & prefill M values tuned once at startup by `--cublaslt-autotune-startup` (Unit P23).
-pub const CUBLASLT_STARTUP_M: [u32; 17] =
-    [1, 2, 3, 4, 5, 8, 10, 15, 16, 20, 25, 30, 35, 40, 48, 64, 80];
+pub const CUBLASLT_STARTUP_M: [u32; 19] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 10, 15, 16, 20, 25, 30, 35, 40, 48, 64, 80,
+];
 /// Focused M values tuned for the 1.27 GiB `lm_head` weight (`[VOCAB_SIZE, HIDDEN_SIZE]`) so
 /// startup tuning stays fast while covering single-req, batched decode/MTP, and prefill chunks.
 pub const CUBLASLT_STARTUP_LM_HEAD_M: [u32; 10] = [1, 2, 4, 5, 8, 10, 16, 20, 40, 80];
@@ -1480,6 +1482,14 @@ pub struct ExecutorOptions {
     /// `tools/build_kernels.py --set inkling_ops_cuda` output for `--qwen-skinny-bf16`.
     /// Defaults to the sibling `inkling_ops_cuda` directory next to `--kernels`.
     pub qwen_skinny_bf16_kernels: Option<PathBuf>,
+    /// Wave D7 / Q47 (`--qwen-fused-mlp-tc`): opt-in zero-global-split-K SM80
+    /// Tensor-Core BF16 GEMM (`bf16_gemm_tc_m8`) for `fused_mlp` (`[1800, 2560]`
+    /// at `1 <= M <= 8`; leaves `M > 8` and all other GEMMs on cuBLASLt).
+    /// Requires `--small-gemm fused`; `0 B` extra VRAM; 100% BF16 lossless; default off.
+    pub qwen_fused_mlp_tc: bool,
+    /// `tools/build_kernels.py --set small_gemm_cuda` output for `--qwen-fused-mlp-tc`.
+    /// Defaults to the sibling `small_gemm_cuda` directory next to `--kernels`.
+    pub small_gemm_cuda_kernels: Option<PathBuf>,
     /// Wave Q3b / Q6a (`--int8-projections`): opt-in W8A16 dense projection families on Marlin dense
     /// (`gdn_out`, `shared`, `qsa`, `hc`, `lm_head`, or `all`). Empty by default.
     pub int8_projections: Vec<Int8ProjectionFamily>,
@@ -1610,6 +1620,8 @@ impl Default for ExecutorOptions {
             qwen_slim_scratch: false,
             qwen_skinny_bf16: SkinnyBf16Mode::default(),
             qwen_skinny_bf16_kernels: None,
+            qwen_fused_mlp_tc: false,
+            small_gemm_cuda_kernels: None,
             int8_projections: Vec::new(),
             int8_projections_replace: false,
             defer_replaced_lm_head_drop: false,
@@ -3464,6 +3476,7 @@ pub struct Layer0Executor<'ctx> {
     int8_projections_replace: bool,
     deferred_replaced_lm_head_bytes: Option<usize>,
     skinny_gemm: Option<skinny_gemm::SkinnyGemmBackend<'ctx>>,
+    small_gemm_cuda: Option<small_gemm_cuda::SmallGemmCudaBackend<'ctx>>,
     hc_cuda: Option<hc_cuda::HcCudaBackend<'ctx>>,
     qwen_hc_cuda_max_m: usize,
     qwen_hc_up_repacked: bool,
@@ -4088,6 +4101,37 @@ impl<'ctx> Layer0Executor<'ctx> {
             return Err(ExecutorError::Manifest(
                 "--qwen-skinny-bf16 requires --gemm cublas".to_owned(),
             ));
+        }
+        if !options.qwen_fused_mlp_tc && options.small_gemm_cuda_kernels.is_some() {
+            return Err(ExecutorError::Manifest(
+                "--small-gemm-cuda-kernels requires --qwen-fused-mlp-tc".to_owned(),
+            ));
+        }
+        if options.qwen_fused_mlp_tc {
+            if options.small_gemm != SmallGemm::Fused {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-fused-mlp-tc requires --small-gemm fused".to_owned(),
+                ));
+            }
+            if matches!(options.gemm, GemmBackend::Triton) {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-fused-mlp-tc requires --gemm cublas".to_owned(),
+                ));
+            }
+            if options.qwen_shared_mlp_overlap {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-fused-mlp-tc conflicts with --qwen-shared-mlp-overlap".to_owned(),
+                ));
+            }
+            if options.gemm_triton_families.contains(&GemmFamily::Router)
+                || options
+                    .gemm_triton_families
+                    .contains(&GemmFamily::SharedExpert)
+            {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-fused-mlp-tc conflicts with --gemm-triton-ops router/shared".to_owned(),
+                ));
+            }
         }
         if !options.int8_projections.is_empty() {
             if !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
@@ -5474,6 +5518,19 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
+        let small_gemm_cuda = if options.qwen_fused_mlp_tc {
+            let directory = options.small_gemm_cuda_kernels.clone().unwrap_or_else(|| {
+                kernels_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("small_gemm_cuda")
+            });
+            Some(small_gemm_cuda::SmallGemmCudaBackend::load(
+                ctx, &directory,
+            )?)
+        } else {
+            None
+        };
         let hc_cuda = if options.qwen_hc_cuda.is_enabled() {
             let directory = options.qwen_hc_cuda_kernels.clone().unwrap_or_else(|| {
                 kernels_dir
@@ -5994,6 +6051,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 int8_projections_replace: options.int8_projections_replace,
                 deferred_replaced_lm_head_bytes,
                 skinny_gemm,
+                small_gemm_cuda,
                 hc_cuda,
                 qwen_hc_cuda_max_m: options.qwen_hc_cuda_max_m,
                 qwen_hc_up_repacked: options.qwen_hc_up_repacked,
@@ -12925,14 +12983,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         if fused_mlp {
             self.set_timing_section(perf::TimingSection::Router);
             if use_router_cuda {
-                self.gemm(
-                    input,
-                    &fused_mlp_weight_name(layer),
-                    &self.scratch.small_gemm_fused,
-                    batch,
-                    FUSED_MLP_N as u32,
-                    HIDDEN_SIZE as u32,
-                )?;
+                self.launch_fused_mlp_gemm(layer, batch, input)?;
                 if self.scratch.diagnostics || !self.step_kind.get().is_generation() {
                     self.stream.copy_device_strided(
                         &self.scratch.small_gemm_fused,
@@ -13248,6 +13299,54 @@ impl<'ctx> Layer0Executor<'ctx> {
         ) && !(self.shared_int8 && batch <= GEMV_MAX_M)
     }
 
+    /// Executes the fused MLP-input GEMM (`[batch, FUSED_MLP_N]`), dispatching
+    /// Wave D7's zero-global-split-K SM80 Tensor-Core `bf16_gemm_tc_m8` kernel
+    /// when `--qwen-fused-mlp-tc` is enabled and `1 <= batch <= 8` (`K % 64 == 0`),
+    /// leaving `batch > 8` (prefill / `c8`/`c16`) and all other GEMMs on cuBLASLt.
+    fn launch_fused_mlp_gemm(
+        &self,
+        layer: u32,
+        batch: u32,
+        input: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        let weight_name = fused_mlp_weight_name(layer);
+        if let Some(small_gemm_cuda) = &self.small_gemm_cuda
+            && let Some(tile) =
+                small_gemm_cuda.select(batch, FUSED_MLP_N as u32, HIDDEN_SIZE as u32)
+        {
+            let TensorBuffer::Bf16(weight) = self.tensor(&weight_name)? else {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "{weight_name} is not a BF16 tensor"
+                )));
+            };
+            let kname = tile.kernel_name().to_owned();
+            return self.timed(
+                || kname,
+                || {
+                    small_gemm_cuda.launch(
+                        &self.stream,
+                        tile,
+                        input,
+                        weight,
+                        &self.scratch.small_gemm_fused,
+                        batch,
+                        FUSED_MLP_N as u32,
+                        HIDDEN_SIZE as u32,
+                        FUSED_MLP_N as u32,
+                    )
+                },
+            );
+        }
+        self.gemm(
+            input,
+            &weight_name,
+            &self.scratch.small_gemm_fused,
+            batch,
+            FUSED_MLP_N as u32,
+            HIDDEN_SIZE as u32,
+        )
+    }
+
     /// One GEMM over the concatenated router||gate_up||gate weight,
     /// then one strided copy per output slice into the buffers the
     /// unfused GEMMs wrote (`fused_mlp_slices` order for both).
@@ -13258,14 +13357,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: u32,
         input: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
-        self.gemm(
-            input,
-            &fused_mlp_weight_name(layer),
-            &self.scratch.small_gemm_fused,
-            batch,
-            FUSED_MLP_N as u32,
-            HIDDEN_SIZE as u32,
-        )?;
+        self.launch_fused_mlp_gemm(layer, batch, input)?;
         let slices = fused_mlp_slices();
         let destinations: [&DeviceBuffer<'ctx, u16>; 3] = [
             &self.scratch.router_logits[position],

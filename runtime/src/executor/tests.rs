@@ -19050,31 +19050,45 @@ fn cublaslt_startup_autotune_static_json_and_zero_mid_request_tuning() {
             .any(|call| matches!(call, crate::cuda::cublaslt::mock::Call::Heuristic { .. }))
     );
 
-    // Serving on an UN-CACHED shape (M=6, not in CUBLASLT_STARTUP_M) falls back to Heuristic(1)
+    // Serving on M=6 and M=7 (now included in CUBLASLT_STARTUP_M for Wave D7) hits the cache
+    // with ZERO Heuristic calls!
+    assert!(CUBLASLT_STARTUP_M.contains(&6));
+    assert!(CUBLASLT_STARTUP_M.contains(&7));
+    let req_m7 = reloaded.acquire().unwrap();
+    crate::cuda::cublaslt::mock::clear_calls();
+    reloaded.bench_step_prefill(&[decode(req_m7, 7)]).unwrap();
+    assert!(
+        !crate::cuda::cublaslt::mock::calls()
+            .iter()
+            .any(|call| matches!(call, crate::cuda::cublaslt::mock::Call::Heuristic { .. })),
+        "startup-tuned M=7 must hit cuBLASLt cache with zero Heuristic calls"
+    );
+
+    // Serving on an UN-CACHED shape (M=9, not in CUBLASLT_STARTUP_M) falls back to Heuristic(1)
     // and NEVER triggers candidate enumeration or benchmarking!
     let req_uncached = reloaded.acquire().unwrap();
     crate::cuda::cublaslt::mock::clear_calls();
     reloaded
-        .bench_step_prefill(&[decode(req_uncached, 6)])
+        .bench_step_prefill(&[decode(req_uncached, 9)])
         .unwrap();
     let uncached_calls = crate::cuda::cublaslt::mock::calls();
     assert!(
         uncached_calls.contains(&crate::cuda::cublaslt::mock::Call::Heuristic { requested: 1 }),
-        "uncached M=6 must fall back to Heuristic(1)"
+        "uncached M=9 must fall back to Heuristic(1)"
     );
     assert!(
         !uncached_calls.iter().any(|call| matches!(
             call,
             crate::cuda::cublaslt::mock::Call::Heuristic { requested } if *requested > 1
         )),
-        "uncached M=6 must never run multi-candidate autotuning during serving"
+        "uncached M=9 must never run multi-candidate autotuning during serving"
     );
     assert!(
         !uncached_calls.iter().any(|call| matches!(
             call,
             crate::cuda::cublaslt::mock::Call::AlgoConfigSetAttribute { .. }
         )),
-        "uncached M=6 must never generate split-K candidates during serving"
+        "uncached M=9 must never generate split-K candidates during serving"
     );
 
     // Seeding a second executor in-memory via `cublaslt_seed_tuning` (as `load_engine` does from
@@ -29291,6 +29305,220 @@ fn qwen_d5_int8_shared_and_ple_keep_router_bf16_and_use_n32_decode() {
     assert!(
         router_bf16,
         "router must execute as BF16 cuBLASLt on main_stream"
+    );
+}
+
+#[test]
+fn qwen_fused_mlp_tc_validates_zero_vram_and_dispatches_only_fused_mlp_m1_to_8() {
+    let package = package_with(|spec| {
+        spec.dtype == DType::Bf16
+            && spec.shape.len() == 2
+            && spec.name != "linear_attn.in_proj_qkvz.weight"
+    });
+    let directory = kernels();
+    let sg_dir = Directory::new();
+    small_gemm_cuda::write_mock_pack(&sg_dir.0);
+    let rc_dir = Directory::new();
+    router_cuda::write_mock_pack(&rc_dir.0);
+
+    mock::reset();
+    crate::cuda::cublaslt::mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+    // Validation errors: requires --small-gemm fused and --gemm cublas; kernels dir requires flag.
+    let err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Cublas,
+            qwen_fused_mlp_tc: true,
+            small_gemm_cuda_kernels: Some(sg_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("--small-gemm fused"), "{err}");
+
+    let err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Fused,
+            qwen_fused_mlp_tc: false,
+            small_gemm_cuda_kernels: Some(sg_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("--qwen-fused-mlp-tc"), "{err}");
+
+    // Baseline --small-gemm fused (OFF) vs --qwen-fused-mlp-tc (ON): exact 0 B VRAM delta!
+    let base_opts = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        small_gemm: SmallGemm::Fused,
+        moe_zero_copy_overlap: true,
+        router_cuda_kernels: Some(rc_dir.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let (baseline, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &base_opts,
+    )
+    .unwrap();
+    let (mut tc_executor, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            qwen_fused_mlp_tc: true,
+            small_gemm_cuda_kernels: Some(sg_dir.0.clone()),
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        tc_executor.footprint(),
+        baseline.footprint(),
+        "--qwen-fused-mlp-tc must add 0 B device VRAM"
+    );
+
+    let fused_weight_ptr = match tc_executor.tensor(&fused_mlp_weight_name(0)).unwrap() {
+        TensorBuffer::Bf16(buf) => buf.address(),
+        _ => panic!("expected BF16 fused_mlp weight"),
+    };
+    let fused_out_ptr = tc_executor.scratch.small_gemm_fused.address();
+
+    // Decode M = 1, 5 (generation) and M = 7, 8 (verify/prefill): dispatches
+    // bf16_gemm_tc_m8_n8_cuda ONLY on fused_mlp!
+    for (m, is_gen) in [(1u32, true), (5, true), (7, false), (8, false)] {
+        let req = tc_executor.acquire().unwrap();
+        mock::clear_launches();
+        crate::cuda::cublaslt::mock::clear_calls();
+        if is_gen {
+            tc_executor
+                .bench_step_generation(&[decode(req, m as usize)])
+                .unwrap();
+        } else {
+            tc_executor
+                .bench_step_prefill(&[decode(req, m as usize)])
+                .unwrap();
+        }
+
+        let tc_launches: Vec<_> = mock::launches()
+            .into_iter()
+            .filter(|l| l.name.starts_with("bf16_gemm_tc_m8_"))
+            .collect();
+        assert_eq!(
+            tc_launches.len(),
+            1,
+            "M={m}: expected exactly 1 bf16_gemm_tc_m8 launch (fused_mlp only)"
+        );
+        let launch = &tc_launches[0];
+        assert_eq!(launch.name, small_gemm_cuda::TC_M8_N8_KERNEL);
+        assert_eq!(launch.grid, [225, 1, 1]);
+        assert_eq!(launch.block, [128, 1, 1]);
+        assert_eq!(launch.shared_memory_bytes, 0);
+        assert_eq!(launch.arguments[1], fused_weight_ptr);
+        assert_eq!(launch.arguments[2], fused_out_ptr);
+        assert_eq!(
+            launch.arguments[3..],
+            [
+                m as u64,
+                FUSED_MLP_N as u64,
+                HIDDEN_SIZE as u64,
+                FUSED_MLP_N as u64
+            ]
+        );
+
+        // Verify cuBLASLt was NOT called for fused_mlp, while still called for other GEMMs.
+        let cublas_calls = crate::cuda::cublaslt::mock::calls();
+        assert!(
+            !cublas_calls.iter().any(|c| matches!(
+                c,
+                crate::cuda::cublaslt::mock::Call::Matmul { d, .. } if *d == fused_out_ptr
+            )),
+            "M={m}: fused_mlp must not also invoke cuBLASLt"
+        );
+        assert!(
+            cublas_calls
+                .iter()
+                .any(|c| matches!(c, crate::cuda::cublaslt::mock::Call::Matmul { .. })),
+            "M={m}: non-fused_mlp GEMMs must remain on cuBLASLt"
+        );
+        if is_gen {
+            tc_executor.commit(req, 0).unwrap();
+        }
+    }
+
+    // Prefill M = 16 (> 8): leaves fused_mlp 100% on cuBLASLt (zero bf16_gemm_tc_m8 launches)!
+    let req_prefill = tc_executor.acquire().unwrap();
+    mock::clear_launches();
+    crate::cuda::cublaslt::mock::clear_calls();
+    tc_executor
+        .bench_step_prefill(&[decode(req_prefill, 16)])
+        .unwrap();
+    assert!(
+        mock::launches()
+            .iter()
+            .all(|l| !l.name.starts_with("bf16_gemm_tc_m8_")),
+        "M=16 prefill must never invoke bf16_gemm_tc_m8"
+    );
+    assert!(
+        crate::cuda::cublaslt::mock::calls()
+            .iter()
+            .any(|c| matches!(
+                c,
+                crate::cuda::cublaslt::mock::Call::Matmul { d, .. } if *d == fused_out_ptr
+            )),
+        "M=16 prefill fused_mlp must dispatch on cuBLASLt"
+    );
+
+    // Non-zero-copy-overlap (`launch_fused_mlp`) path also dispatches bf16_gemm_tc_m8_n8_cuda at M <= 8.
+    let (mut standard_tc, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Fused,
+            qwen_fused_mlp_tc: true,
+            small_gemm_cuda_kernels: Some(sg_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let req2 = standard_tc.acquire().unwrap();
+    mock::clear_launches();
+    standard_tc
+        .bench_step_generation(&[decode(req2, 5)])
+        .unwrap();
+    let std_tc: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name == small_gemm_cuda::TC_M8_N8_KERNEL)
+        .collect();
+    assert_eq!(std_tc.len(), 1);
+    assert_eq!(std_tc[0].grid, [225, 1, 1]);
+    assert_eq!(
+        std_tc[0].arguments[3..],
+        [
+            5,
+            FUSED_MLP_N as u64,
+            HIDDEN_SIZE as u64,
+            FUSED_MLP_N as u64
+        ]
     );
 }
 mod parallel_qsa;

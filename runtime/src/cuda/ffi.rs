@@ -2267,6 +2267,7 @@ pub(crate) mod mock {
                     | "router_gemm_bf16_cuda"
                     | "bf16_gemm_tc_reg_bf16_cuda"
                     | "bf16_gemm_tc_reg_f32_cuda" => (6, &[3, 4, 5]),
+                    "bf16_gemm_tc_m8_n8_cuda" | "bf16_gemm_tc_m8_n16_cuda" => (7, &[3, 4, 5, 6]),
                     // Triton expert projections, for the hybrid backend's
                     // original-vs-repacked weight pointer checks.
                     "nvfp4_gate_up_kernel" => (10, &[9]),

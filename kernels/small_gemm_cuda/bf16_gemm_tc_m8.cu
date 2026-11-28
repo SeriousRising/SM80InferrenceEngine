@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: Apache-2.0
+// Raw SM80 CUDA Zero-Global-Split-K Tensor-Core BF16 GEMM Pack (Wave D7 / Q47).
+//
+// Two entry points in one SM80 cubin (`small_gemm_cuda.cubin`), zero PyTorch
+// headers, 0 B stack frame / 0 B local spills, 0 B global workspace VRAM:
+//   1. bf16_gemm_tc_m8_n8_cuda:
+//      C[M, ldc] = A[M, K] @ B[N, K]^T for 1 <= M <= 8, N % 8 == 0, K % 64 == 0,
+//      ldc >= N. N_TILE = 8 (225 CTAs at N=1800 -> 3.04 CTAs/SM = 12-16 warps/SM
+//      on CMP 170HX 74 SMs, 100% aligned with zero tail), 4 K-warps (128 threads),
+//      SM80 mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 (FP32 accumulate),
+//      4-deep LDG.E.128 weight ring pipeline, exact fixed-order ((w0+w1)+(w2+w3))
+//      intra-CTA FP32 reduction in 1,024 B static shared memory.
+//   2. bf16_gemm_tc_m8_n16_cuda:
+//      Same contract with N_TILE = 16 (113 CTAs at N=1800, col < N tail guard for
+//      N % 16 == 8), 4 K-warps (128 threads), transposed m16n8k16 (B[16, 16] as A,
+//      A[8, 16] as B for 100% Tensor-Core utilization and half the A reads/MMAs),
+//      3-deep LDG.E.128 dual-row weight ring pipeline, exact fixed-order
+//      ((w0+w1)+(w2+w3)) bank-conflict-free intra-CTA FP32 reduction in 2,560 B
+//      static shared memory.
+
+#include <cuda_bf16.h>
+#include <cstdint>
+
+namespace {
+
+constexpr int TC_M8_MAX_M = 8;
+constexpr int TC_M8_K_WARPS = 4;
+constexpr int TC_M8_THREADS = TC_M8_K_WARPS * 32;  // 128
+constexpr int TC_M8_N8_TILE = 8;
+constexpr int TC_M8_N16_TILE = 16;
+// Stride 20 floats for [8][20]: 2*t*20 + g = 40*t + g == 8*t + g (mod 32)
+// spans all 32 shared-memory banks with 0 bank conflicts across (g=0..7, t=0..3).
+constexpr int TC_M8_N16_SMEM_STRIDE = 20;
+
+__device__ __forceinline__ uint32_t select_word(uint4 v, int i) {
+  return (i & 2) ? ((i & 1) ? v.w : v.z) : ((i & 1) ? v.y : v.x);
+}
+
+// 4x4 lane-group word transpose across t = lane & 3 in 3 warp XOR shuffles.
+// Each lane (g, t) starts with 8 BF16 elements [8*t .. 8*t + 7] (4 bf16x2 words).
+// After transpose_words, lane (g, t) holds:
+//   .x = k {2*t,      2*t + 1}
+//   .y = k {8 + 2*t,  8 + 2*t + 1}
+//   .z = k {16 + 2*t, 16 + 2*t + 1}
+//   .w = k {24 + 2*t, 24 + 2*t + 1}
+__device__ __forceinline__ uint4 transpose_words(uint4 values, int t) {
+  const uint4 diagonal = {
+      select_word(values, t),
+      __shfl_xor_sync(0xffffffffu, select_word(values, t ^ 1), 1),
+      __shfl_xor_sync(0xffffffffu, select_word(values, t ^ 2), 2),
+      __shfl_xor_sync(0xffffffffu, select_word(values, t ^ 3), 3),
+  };
+  return {
+      select_word(diagonal, t),
+      select_word(diagonal, t ^ 1),
+      select_word(diagonal, t ^ 2),
+      select_word(diagonal, t ^ 3),
+  };
+}
+
+template <bool ReadOnly>
+__device__ __forceinline__ uint4 load_vector(const uint4* row, int chunk) {
+  if (row == nullptr) {
+    return make_uint4(0u, 0u, 0u, 0u);
+  }
+  if constexpr (ReadOnly) {
+    return __ldg(row + chunk);
+  }
+  return row[chunk];
+}
+
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float (&acc)[4],
+    uint32_t a0,
+    uint32_t a1,
+    uint32_t a2,
+    uint32_t a3,
+    uint32_t b0,
+    uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+      : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// K=32 step for N_TILE=8: A[M<=8, 32] as m16 upper half, B[8, 32] as n8.
+// Produces acc[0] = C[g, 2*t], acc[1] = C[g, 2*t + 1].
+__device__ __forceinline__ void mma_step32_n8(
+    float (&acc)[4],
+    const uint4* a_row,
+    int chunk,
+    int t,
+    uint4 b) {
+  const uint4 a = transpose_words(load_vector<true>(a_row, chunk), t);
+  mma_m16n8k16_bf16(acc, a.x, 0u, a.y, 0u, b.x, b.y);
+  mma_m16n8k16_bf16(acc, a.z, 0u, a.w, 0u, b.z, b.w);
+}
+
+// K=32 step for N_TILE=16: transposed orientation with B[16, 32] as m16 and
+// A[M<=8, 32] as n8. Full 16x8 Tensor-Core utilization with 1 A-load per 16 N-cols.
+// Produces:
+//   acc[0] = C[2*t,     n0 + g]
+//   acc[1] = C[2*t + 1, n0 + g]
+//   acc[2] = C[2*t,     n0 + g + 8]
+//   acc[3] = C[2*t + 1, n0 + g + 8]
+__device__ __forceinline__ void mma_step32_n16(
+    float (&acc)[4],
+    const uint4* a_row,
+    int chunk,
+    int t,
+    uint4 b0,
+    uint4 b1) {
+  const uint4 a = transpose_words(load_vector<true>(a_row, chunk), t);
+  mma_m16n8k16_bf16(acc, b0.x, b1.x, b0.y, b1.y, a.x, a.y);
+  mma_m16n8k16_bf16(acc, b0.z, b1.z, b0.w, b1.w, a.z, a.w);
+}
+
+__device__ __forceinline__ bool valid_args(
+    const __nv_bfloat16* a,
+    const __nv_bfloat16* b,
+    __nv_bfloat16* c,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int32_t ldc) {
+  if (a == nullptr || b == nullptr || c == nullptr) {
+    return false;
+  }
+  if (m < 1 || m > TC_M8_MAX_M || n < 8 || (n & 7) != 0 || k < 64 || (k & 63) != 0 ||
+      ldc < n) {
+    return false;
+  }
+  if (((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b)) & 15u) != 0u) {
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(TC_M8_THREADS, 4) bf16_gemm_tc_m8_n8_cuda(
+    const __nv_bfloat16* __restrict__ a_ptr,
+    const __nv_bfloat16* __restrict__ b_ptr,
+    __nv_bfloat16* __restrict__ c_ptr,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int32_t ldc) {
+  if (!valid_args(a_ptr, b_ptr, c_ptr, m, n, k, ldc)) {
+    return;
+  }
+  const int n0 = static_cast<int>(blockIdx.x) * TC_M8_N8_TILE;
+  if (n0 >= n) {
+    return;
+  }
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const uint4* a_row =
+      (g < m) ? reinterpret_cast<const uint4*>(a_ptr + static_cast<int64_t>(g) * k) : nullptr;
+  const uint4* b_row =
+      (n0 + g < n) ? reinterpret_cast<const uint4*>(b_ptr + static_cast<int64_t>(n0 + g) * k)
+                   : nullptr;
+
+  const int chunks = k >> 3;  // k % 64 == 0 -> chunks % 8 == 0
+  const int warp_chunk_base = warp * 4;
+  const int num_steps = (chunks > warp_chunk_base) ? ((chunks - warp_chunk_base + 15) >> 4) : 0;
+  const int c_start = warp_chunk_base + t;
+
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  if (num_steps >= 4) {
+    int c = c_start;
+    uint4 w0 = load_vector<false>(b_row, c);
+    uint4 w1 = load_vector<false>(b_row, c + 16);
+    uint4 w2 = load_vector<false>(b_row, c + 32);
+    uint4 w3 = load_vector<false>(b_row, c + 48);
+
+    int s = 0;
+    for (; s + 7 < num_steps; s += 4, c += 64) {
+      {
+        const uint4 b = transpose_words(w0, t);
+        w0 = load_vector<false>(b_row, c + 64);
+        mma_step32_n8(acc, a_row, c, t, b);
+      }
+      {
+        const uint4 b = transpose_words(w1, t);
+        w1 = load_vector<false>(b_row, c + 80);
+        mma_step32_n8(acc, a_row, c + 16, t, b);
+      }
+      {
+        const uint4 b = transpose_words(w2, t);
+        w2 = load_vector<false>(b_row, c + 96);
+        mma_step32_n8(acc, a_row, c + 32, t, b);
+      }
+      {
+        const uint4 b = transpose_words(w3, t);
+        w3 = load_vector<false>(b_row, c + 112);
+        mma_step32_n8(acc, a_row, c + 48, t, b);
+      }
+    }
+
+    const int rem = num_steps - s;  // in [4, 7]
+    {
+      const uint4 b = transpose_words(w0, t);
+      if (rem > 4) {
+        w0 = load_vector<false>(b_row, c + 64);
+      }
+      mma_step32_n8(acc, a_row, c, t, b);
+    }
+    {
+      const uint4 b = transpose_words(w1, t);
+      if (rem > 5) {
+        w1 = load_vector<false>(b_row, c + 80);
+      }
+      mma_step32_n8(acc, a_row, c + 16, t, b);
+    }
+    {
+      const uint4 b = transpose_words(w2, t);
+      if (rem > 6) {
+        w2 = load_vector<false>(b_row, c + 96);
+      }
+      mma_step32_n8(acc, a_row, c + 32, t, b);
+    }
+    {
+      const uint4 b = transpose_words(w3, t);
+      mma_step32_n8(acc, a_row, c + 48, t, b);
+    }
+    if (rem > 4) {
+      const uint4 b = transpose_words(w0, t);
+      mma_step32_n8(acc, a_row, c + 64, t, b);
+    }
+    if (rem > 5) {
+      const uint4 b = transpose_words(w1, t);
+      mma_step32_n8(acc, a_row, c + 80, t, b);
+    }
+    if (rem > 6) {
+      const uint4 b = transpose_words(w2, t);
+      mma_step32_n8(acc, a_row, c + 96, t, b);
+    }
+  } else {
+    for (int s = 0; s < num_steps; ++s) {
+      const int c = c_start + s * 16;
+      const uint4 b = transpose_words(load_vector<false>(b_row, c), t);
+      mma_step32_n8(acc, a_row, c, t, b);
+    }
+  }
+
+  __shared__ float s_reduce[TC_M8_K_WARPS][TC_M8_MAX_M][TC_M8_N8_TILE];
+  s_reduce[warp][g][2 * t] = acc[0];
+  s_reduce[warp][g][2 * t + 1] = acc[1];
+  __syncthreads();
+
+  if (tid < m * TC_M8_N8_TILE) {
+    const int r = tid >> 3;
+    const int col_local = tid & 7;
+    const int col = n0 + col_local;
+    if (col < n) {
+      const float sum =
+          (s_reduce[0][r][col_local] + s_reduce[1][r][col_local]) +
+          (s_reduce[2][r][col_local] + s_reduce[3][r][col_local]);
+      c_ptr[static_cast<int64_t>(r) * ldc + col] = __float2bfloat16_rn(sum);
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(TC_M8_THREADS, 4) bf16_gemm_tc_m8_n16_cuda(
+    const __nv_bfloat16* __restrict__ a_ptr,
+    const __nv_bfloat16* __restrict__ b_ptr,
+    __nv_bfloat16* __restrict__ c_ptr,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int32_t ldc) {
+  if (!valid_args(a_ptr, b_ptr, c_ptr, m, n, k, ldc)) {
+    return;
+  }
+  const int n0 = static_cast<int>(blockIdx.x) * TC_M8_N16_TILE;
+  if (n0 >= n) {
+    return;
+  }
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const uint4* a_row =
+      (g < m) ? reinterpret_cast<const uint4*>(a_ptr + static_cast<int64_t>(g) * k) : nullptr;
+  const uint4* b0_row =
+      (n0 + g < n) ? reinterpret_cast<const uint4*>(b_ptr + static_cast<int64_t>(n0 + g) * k)
+                   : nullptr;
+  const uint4* b1_row =
+      (n0 + g + 8 < n)
+          ? reinterpret_cast<const uint4*>(b_ptr + static_cast<int64_t>(n0 + g + 8) * k)
+          : nullptr;
+
+  const int chunks = k >> 3;  // k % 64 == 0 -> chunks % 8 == 0
+  const int warp_chunk_base = warp * 4;
+  const int num_steps = (chunks > warp_chunk_base) ? ((chunks - warp_chunk_base + 15) >> 4) : 0;
+  const int c_start = warp_chunk_base + t;
+
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  if (num_steps >= 3) {
+    int c = c_start;
+    uint4 w0a = load_vector<false>(b0_row, c);
+    uint4 w0b = load_vector<false>(b1_row, c);
+    uint4 w1a = load_vector<false>(b0_row, c + 16);
+    uint4 w1b = load_vector<false>(b1_row, c + 16);
+    uint4 w2a = load_vector<false>(b0_row, c + 32);
+    uint4 w2b = load_vector<false>(b1_row, c + 32);
+
+    int s = 0;
+    for (; s + 5 < num_steps; s += 3, c += 48) {
+      {
+        const uint4 b0 = transpose_words(w0a, t);
+        const uint4 b1 = transpose_words(w0b, t);
+        w0a = load_vector<false>(b0_row, c + 48);
+        w0b = load_vector<false>(b1_row, c + 48);
+        mma_step32_n16(acc, a_row, c, t, b0, b1);
+      }
+      {
+        const uint4 b0 = transpose_words(w1a, t);
+        const uint4 b1 = transpose_words(w1b, t);
+        w1a = load_vector<false>(b0_row, c + 64);
+        w1b = load_vector<false>(b1_row, c + 64);
+        mma_step32_n16(acc, a_row, c + 16, t, b0, b1);
+      }
+      {
+        const uint4 b0 = transpose_words(w2a, t);
+        const uint4 b1 = transpose_words(w2b, t);
+        w2a = load_vector<false>(b0_row, c + 80);
+        w2b = load_vector<false>(b1_row, c + 80);
+        mma_step32_n16(acc, a_row, c + 32, t, b0, b1);
+      }
+    }
+
+    const int rem = num_steps - s;  // in [3, 5]
+    {
+      const uint4 b0 = transpose_words(w0a, t);
+      const uint4 b1 = transpose_words(w0b, t);
+      if (rem > 3) {
+        w0a = load_vector<false>(b0_row, c + 48);
+        w0b = load_vector<false>(b1_row, c + 48);
+      }
+      mma_step32_n16(acc, a_row, c, t, b0, b1);
+    }
+    {
+      const uint4 b0 = transpose_words(w1a, t);
+      const uint4 b1 = transpose_words(w1b, t);
+      if (rem > 4) {
+        w1a = load_vector<false>(b0_row, c + 64);
+        w1b = load_vector<false>(b1_row, c + 64);
+      }
+      mma_step32_n16(acc, a_row, c + 16, t, b0, b1);
+    }
+    {
+      const uint4 b0 = transpose_words(w2a, t);
+      const uint4 b1 = transpose_words(w2b, t);
+      mma_step32_n16(acc, a_row, c + 32, t, b0, b1);
+    }
+    if (rem > 3) {
+      const uint4 b0 = transpose_words(w0a, t);
+      const uint4 b1 = transpose_words(w0b, t);
+      mma_step32_n16(acc, a_row, c + 48, t, b0, b1);
+    }
+    if (rem > 4) {
+      const uint4 b0 = transpose_words(w1a, t);
+      const uint4 b1 = transpose_words(w1b, t);
+      mma_step32_n16(acc, a_row, c + 64, t, b0, b1);
+    }
+  } else {
+    for (int s = 0; s < num_steps; ++s) {
+      const int c = c_start + s * 16;
+      const uint4 b0 = transpose_words(load_vector<false>(b0_row, c), t);
+      const uint4 b1 = transpose_words(load_vector<false>(b1_row, c), t);
+      mma_step32_n16(acc, a_row, c, t, b0, b1);
+    }
+  }
+
+  __shared__ float s_reduce[TC_M8_K_WARPS][TC_M8_MAX_M][TC_M8_N16_SMEM_STRIDE];
+  s_reduce[warp][2 * t][g] = acc[0];
+  s_reduce[warp][2 * t + 1][g] = acc[1];
+  s_reduce[warp][2 * t][g + 8] = acc[2];
+  s_reduce[warp][2 * t + 1][g + 8] = acc[3];
+  __syncthreads();
+
+  const int r = tid >> 4;          // 0..7
+  const int col_local = tid & 15;  // 0..15
+  const int col = n0 + col_local;
+  if (r < m && col < n) {
+    const float sum =
+        (s_reduce[0][r][col_local] + s_reduce[1][r][col_local]) +
+        (s_reduce[2][r][col_local] + s_reduce[3][r][col_local]);
+    c_ptr[static_cast<int64_t>(r) * ldc + col] = __float2bfloat16_rn(sum);
+  }
+}

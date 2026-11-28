@@ -2385,6 +2385,45 @@ mod tests {
     }
 
     #[test]
+    fn qwen_fused_mlp_tc_flags_default_off_and_validate() {
+        let default = parse(&["--mock-engine"]).unwrap().unwrap();
+        assert!(!default.engine.options.qwen_fused_mlp_tc);
+        assert!(default.engine.options.small_gemm_cuda_kernels.is_none());
+
+        let err = parse(&[
+            "--mock-engine",
+            "--small-gemm-cuda-kernels",
+            "small_gemm_cuda",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("--qwen-fused-mlp-tc"), "{err}");
+
+        let err = parse(&["--mock-engine", "--gemm", "cublas", "--qwen-fused-mlp-tc"])
+            .err()
+            .unwrap();
+        assert!(err.contains("--small-gemm fused"), "{err}");
+
+        let enabled = parse(&[
+            "--mock-engine",
+            "--gemm",
+            "cublas",
+            "--small-gemm",
+            "fused",
+            "--qwen-fused-mlp-tc",
+            "--small-gemm-cuda-kernels",
+            "small_gemm_cuda",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(enabled.engine.options.qwen_fused_mlp_tc);
+        assert_eq!(
+            enabled.engine.options.small_gemm_cuda_kernels,
+            Some(std::path::PathBuf::from("small_gemm_cuda"))
+        );
+    }
+
+    #[test]
     fn qsa_decode_cuda_flags_default_off_and_validate() {
         use sm80_runtime::executor::QsaDecodeCudaSplits;
         use std::path::PathBuf;
