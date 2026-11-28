@@ -575,6 +575,67 @@ class CompareLayer0Tests(unittest.TestCase):
         self.assertTrue(checks)
         self.assertTrue(any(not c["pass"] and "layer03" in c["name"] for c in checks))
 
+    def test_spec_capture_with_empty_non_spec_token_indices_passes(self):
+        layer = make_tiny_layer()
+        for batch in (
+            {"num_prefills": 0, "num_decodes": 0, "num_spec_decodes": 1},
+            {"num_spec_decodes": 1},
+        ):
+            with self.subTest(batch=batch), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                arrays = write_fake_capture(root, layer)
+                arrays["non_spec_token_indices"] = np.empty(0, dtype=np.int32)
+                np.savez(root / "decode_000000.npz", **arrays)
+                _write_sidecar(root, "decode_000000", "decode", batch, index=0)
+                status, output = self.run_cli(root, layer)
+                report = json.loads(output)
+                self.assertEqual(status, 0)
+                self.assertEqual(report["status"], "PASS")
+                self.assertEqual(report["summary"]["failed_checks"], 0)
+
+    def test_non_spec_capture_with_empty_spec_token_indices_passes(self):
+        layer = make_tiny_layer()
+        for batch in (
+            {"num_prefills": 1, "num_decodes": 0, "num_spec_decodes": 0},
+            {"num_prefills": 1},
+        ):
+            with self.subTest(batch=batch), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                arrays = write_fake_non_spec_capture(root, layer)
+                arrays["spec_token_indices"] = np.empty(0, dtype=np.int32)
+                np.savez(root / "prefill_000000.npz", **arrays)
+                _write_sidecar(root, "prefill_000000", "prefill", batch, index=0)
+                status, output = self.run_cli(root, layer)
+                report = json.loads(output)
+                self.assertEqual(status, 0)
+                self.assertEqual(report["status"], "PASS")
+                self.assertEqual(report["summary"]["failed_checks"], 0)
+
+    def test_compare_range_step_empty_tokens_records_failure_without_crashing(self):
+        layer = make_tiny_layer()
+
+        class FakeDecoder:
+            def __init__(self, index, is_qsa=False):
+                self.index = index
+                self.is_qsa = is_qsa
+                self.ple = None
+                self.layer = layer
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            arrays = write_fake_capture(root, layer)
+            arrays["spec_query_start_loc"] = np.array([0, 0], dtype=np.int32)
+            checks = compare_layer0.compare_range_step(
+                [FakeDecoder(0, is_qsa=False), FakeDecoder(1, is_qsa=False), FakeDecoder(3, is_qsa=True)],
+                arrays,
+                "decode_000000",
+                histories={},
+            )
+        self.assertEqual(len(checks), 1)
+        self.assertFalse(checks[0]["pass"])
+        self.assertTrue(checks[0]["name"].endswith(".spec.request_0.empty_tokens"))
+        self.assertIn("zero tokens", checks[0]["error"])
+
 
 class ModeSummaryTests(unittest.TestCase):
     def test_checks_split_into_isolated_and_chained(self):

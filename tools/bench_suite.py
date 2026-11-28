@@ -126,6 +126,10 @@ def run_cell(base_url, model, cell, timeout, generation=GENERATION):
     accepted = (after.get('num_accepted_tokens') or 0) - (before.get('num_accepted_tokens') or 0)
     missing_completion_usage = sum(1 for s in samples if s['completion_tokens'] is None)
     missing_prompt_usage = sum(1 for s in samples if s['prompt_tokens'] is None)
+    missing_usage = sum(
+        1 for s in samples
+        if s['completion_tokens'] is None or s['prompt_tokens'] is None
+    )
     aggregate_output = (
         sum(s['completion_tokens'] for s in samples) / wall
         if samples and missing_completion_usage == 0 and wall > 0
@@ -140,7 +144,9 @@ def run_cell(base_url, model, cell, timeout, generation=GENERATION):
         'cell': cell.__dict__,
         'errors': errors,
         'completed': len(samples),
-        'missing_usage': missing_completion_usage,
+        'missing_usage': missing_usage,
+        'missing_completion_usage': missing_completion_usage,
+        'missing_prompt_usage': missing_prompt_usage,
         'short_outputs': sum(
             1 for s in samples
             if s['completion_tokens'] is not None and s['completion_tokens'] != cell.max_tokens
@@ -215,6 +221,12 @@ def main(argv=None):
             result['errors'] = sum(r['errors'] for r in raw_passes)
             result['completed'] = sum(r['completed'] for r in raw_passes)
             result['missing_usage'] = sum(r['missing_usage'] for r in raw_passes)
+            result['missing_completion_usage'] = sum(
+                r.get('missing_completion_usage', 0) for r in raw_passes
+            )
+            result['missing_prompt_usage'] = sum(
+                r.get('missing_prompt_usage', 0) for r in raw_passes
+            )
             result['short_outputs'] = sum(r['short_outputs'] for r in raw_passes)
             result['pass_errors'] = [r['errors'] for r in raw_passes]
             result['pass_completed'] = [r['completed'] for r in raw_passes]

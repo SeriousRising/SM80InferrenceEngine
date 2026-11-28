@@ -175,6 +175,27 @@ class BenchSuiteTests(unittest.TestCase):
         self.assertIsNone(result["aggregate_output_tokens_per_second"])
         self.assertIsNone(result["aggregate_prompt_tokens_per_second"])
 
+    def test_prompt_only_missing_usage_increments_missing_usage_counter(self):
+        cell = bench_suite.Cell("tiny", "short", 64, 1, 2)
+        samples = [
+            _ok_sample(completion_tokens=64, prompt_tokens=16),
+            _ok_sample(completion_tokens=64, prompt_tokens=None),
+        ]
+        with (
+            mock.patch.object(bench_suite, "measure", side_effect=samples),
+            mock.patch.object(bench_suite, "spec_counters", return_value={}),
+        ):
+            result = bench_suite.run_cell("http://127.0.0.1:18421/v1", "model", cell, 10)
+        self.assertEqual(result["errors"], 0)
+        self.assertEqual(result["completed"], 2)
+        self.assertEqual(result["missing_usage"], 1)
+        self.assertEqual(result["missing_completion_usage"], 0)
+        self.assertEqual(result["missing_prompt_usage"], 1)
+        self.assertEqual(result["short_outputs"], 0)
+        self.assertIsNotNone(result["aggregate_output_tokens_per_second"])
+        self.assertGreater(result["aggregate_output_tokens_per_second"], 0)
+        self.assertIsNone(result["aggregate_prompt_tokens_per_second"])
+
 
 if __name__ == "__main__":
     unittest.main()

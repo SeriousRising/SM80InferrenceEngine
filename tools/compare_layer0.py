@@ -161,15 +161,24 @@ def _expected_groups(sidecar, arrays):
     """Groups expected for this step from sidecar batch metadata and captured arrays."""
     batch = sidecar.get("batch") or {}
     expected = {}
-    num_spec = int(batch.get("num_spec_decodes", 0))
-    num_non_spec = int(batch.get("num_prefills", 0)) + int(batch.get("num_decodes", 0))
-    if num_spec > 0:
-        expected["spec"] = num_spec
-    if num_non_spec > 0:
-        expected["non_spec"] = num_non_spec
-    for group in ("spec", "non_spec"):
-        if group not in expected and any(name.startswith(f"{group}_") for name in arrays):
-            expected[group] = 1
+    if "num_spec_decodes" in batch:
+        num_spec = int(batch["num_spec_decodes"])
+        if num_spec > 0:
+            expected["spec"] = num_spec
+    elif any(
+        name.startswith("spec_") and np.asarray(arrays[name]).size > 0
+        for name in arrays
+    ):
+        expected["spec"] = 1
+    if "num_prefills" in batch or "num_decodes" in batch:
+        num_non_spec = int(batch.get("num_prefills", 0)) + int(batch.get("num_decodes", 0))
+        if num_non_spec > 0:
+            expected["non_spec"] = num_non_spec
+    elif any(
+        name.startswith("non_spec_") and np.asarray(arrays[name]).size > 0
+        for name in arrays
+    ):
+        expected["non_spec"] = 1
     if not expected and (sidecar.get("step") or {}).get("kind") == "prefill":
         expected["non_spec"] = 1
     return expected
@@ -724,6 +733,16 @@ def compare_range_step(decoders, arrays, step_name, histories=None):
                 )
             continue
         for request in range(first[f"{group}_gdn_conv_before"].shape[0]):
+            token_indices = _token_indices(first, group, request)
+            if len(token_indices) == 0:
+                checks.append(
+                    {
+                        "name": f"{step_name}.layer{decoders[0].index:02d}.{group}.request_{request}.empty_tokens",
+                        "pass": False,
+                        "error": f"{group} request {request} has zero tokens to compare",
+                    }
+                )
+                continue
             streams = pending = None
             for position, decoder in enumerate(decoders):
                 view = views[decoder.index]
@@ -750,9 +769,21 @@ def compare_range_step(decoders, arrays, step_name, histories=None):
                             }
                         )
                         break
+                    if not decoder.is_qsa and len(_token_indices(view, group, request)) == 0:
+                        checks.append(
+                            {
+                                "name": f"{step_name}.{label}.{group}.request_{request}.empty_tokens",
+                                "pass": False,
+                                "error": (
+                                    f"layer {decoder.index} {group} request {request} "
+                                    "has zero tokens to compare"
+                                ),
+                            }
+                        )
+                        break
                 if decoder.is_qsa:
                     run = lambda label, *chain: compare_qsa_request(  # noqa: E731
-                        decoder, view, group, _token_indices(first, group, request),
+                        decoder, view, group, token_indices,
                         histories[decoder.index][step_name], step_name, label, *chain,
                     )
                 else:
