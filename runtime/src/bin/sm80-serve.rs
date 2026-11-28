@@ -859,7 +859,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
     } else {
         let router = Arc::new(
             DpRouter::new(&workers, arguments.max_batch, arguments.serve.max_queued)
-                .map_err(Box::<dyn Error>::from)?,
+                .map_err(Box::<dyn Error>::from)?
+                .with_prefix_cache(prefix_cache),
         );
         Server::start_dp(arguments.listen, arguments.serve.clone(), router)
             .map_err(|error| describe(&*error))?

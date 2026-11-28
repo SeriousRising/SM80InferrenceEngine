@@ -27,6 +27,7 @@ pub fn spawn(
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let _wake_on_exit = WakeOnExit(wake.clone());
+        let io = io;
         let active: ActiveTasks = Arc::new(Mutex::new(HashMap::new()));
         while let Ok(command) = io.commands.recv() {
             match command {
