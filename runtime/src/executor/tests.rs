@@ -29298,6 +29298,322 @@ fn qwen_d5_int8_shared_and_ple_keep_router_bf16_and_use_n32_decode() {
         "router must execute as BF16 cuBLASLt on main_stream"
     );
 }
+
+#[test]
+fn wave_d10d_batched_mtp_backend_pipelined_c1_adaptive_ema() {
+    use crate::serve::engine::{BatchBackend, BatchedMtpBackend, C1EmaBucket};
+
+    mock::reset();
+    let k8_layer0 = kernels_with_k8();
+    let k8_gdn_cuda = gdn_cuda_kernels_k8();
+    let qsa_dir = qsa_kernels();
+    let embed_dir = embedding_directory();
+    let r0_pkg = hybrid_package_through(23, true);
+    let r1_pkg = rank1_package();
+    let (glue_dir, glue_records) = mtp_glue_directory();
+    let mtp_pkg = mtp_package(&glue_records);
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+    let r0 = load_range(
+        ctx0,
+        &r0_pkg,
+        &k8_layer0,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(k8_gdn_cuda.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            ..ple_options(&r0_pkg, &embed_dir)
+        },
+    )
+    .unwrap();
+    let r1 = load_range(
+        ctx1,
+        &r1_pkg,
+        &k8_layer0,
+        &ExecutorOptions {
+            final_head: true,
+            head_multi: true,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(k8_gdn_cuda.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let d_opts = ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        max_context: Some(256),
+        slots: Some(4),
+        max_decode_tokens: Some(8),
+        ..ple_options(&mtp_pkg, &glue_dir)
+    };
+    let d_host = d_opts.host_tensors.clone().unwrap();
+    let mut d_exec = load_range(ctx1, &mtp_pkg, &k8_layer0, &d_opts).unwrap();
+    d_exec
+        .install_shared_lm_head(r1.shared_lm_head().unwrap())
+        .unwrap();
+    let drafter = super::mtp::BatchedMtpDrafter::new(d_exec, d_host).unwrap();
+    let generator = generate::BatchedGenerator::new(r0, r1).unwrap();
+
+    let mut backend = BatchedMtpBackend::new(generator, drafter, 4)
+        .unwrap()
+        .with_c1_draft_count(Some(7))
+        .unwrap()
+        .with_c1_adaptive_ema(true)
+        .unwrap()
+        .with_pipeline_mtp(true);
+    assert!(backend.mtp_pipeline_enabled());
+    assert!(backend.variable_draft_lengths());
+
+    // Helper: queue rank-1 argmax rows that accept exactly `want_accept` of `drafts`.
+    let make_verify_rows = |drafts: &[i32], want_accept: usize| -> Vec<i32> {
+        let k = drafts.len();
+        let acc = want_accept.min(k);
+        let mut rows = vec![0i32; k + 1];
+        rows[..acc].copy_from_slice(&drafts[..acc]);
+        rows[acc] = if acc < k {
+            (drafts[acc] + 1) & 7
+        } else {
+            (drafts[k - 1] + 3) & 7
+        };
+        rows
+    };
+
+    // (a) + (b) Solo c1 on BatchedMtpBackend::mtp_round_pipelined:
+    //     - Low acceptance (0..1) drives EMA High(7) -> Mid(6) -> Low(4).
+    //     - High acceptance (full 4 at Low, then 5..6 at Mid) drives EMA Low(4) -> Mid(6) -> High(7).
+    //     - Mid-pipeline bucket transitions ALWAYS verify each staged round with its OWN
+    //       in-flight `drafts.len()` and never mismatch draft vs verify count.
+    let slot_a = backend.admit().unwrap();
+    let (mut tok_a, mut drafts_a) = backend
+        .prefill_chunk_mtp(slot_a, &[1, 2, 3, 4], None, true)
+        .unwrap();
+    assert_eq!(drafts_a.len(), 7, "solo c1 prefill starts in High (k=7)");
+    assert_eq!(
+        backend.c1_ema_state(slot_a).unwrap().bucket(),
+        C1EmaBucket::High
+    );
+
+    let mut verified_lens = Vec::new();
+    let mut drafted_lens = Vec::new();
+
+    // 6 low-acceptance rounds (alternating 0 and 1): EMA drops High -> Mid -> Low.
+    for want_acc in [1usize, 0, 1, 0, 1, 0] {
+        let staged_len = drafts_a.len();
+        let fill = backend
+            .mtp_round_pipelined(&[(slot_a, i64::from(tok_a), drafts_a.clone())], &[])
+            .unwrap();
+        assert!(fill.is_empty(), "pipeline fill must stage solo slot");
+        assert!(backend.mtp_pipeline_pending());
+
+        let before = backend.stats();
+        let verify_rows = make_verify_rows(&drafts_a, want_acc);
+        queue_verify_argmax(backend.generator(), &verify_rows);
+        let out = backend
+            .mtp_round_pipelined(&[(slot_a, i64::from(tok_a), drafts_a.clone())], &[])
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, slot_a);
+        assert_eq!(out[0].1.accepted, want_acc);
+        let after = backend.stats();
+        // Verify exact staged draft length was verified (zero mid-pipeline mismatch).
+        assert_eq!(
+            (after.drafted_tokens - before.drafted_tokens) as usize,
+            staged_len,
+            "staged round must verify with its own in-flight draft count"
+        );
+        verified_lens.push(staged_len);
+        drafted_lens.push(out[0].1.next_drafts.len());
+        tok_a = *out[0].1.emitted.last().unwrap();
+        drafts_a = out[0].1.next_drafts.clone();
+    }
+    assert_eq!(
+        backend.c1_ema_state(slot_a).unwrap().bucket(),
+        C1EmaBucket::Low,
+        "sustained 0..1 acceptance on pipelined path must drop EMA to Low"
+    );
+    assert_eq!(
+        drafts_a.len(),
+        4,
+        "solo c1 must be drafting k=4 after dropping to Low"
+    );
+    assert!(
+        verified_lens.contains(&7) && verified_lens.contains(&6),
+        "mid-pipeline drop must transition cleanly through 7 and 6, verified={verified_lens:?}"
+    );
+    assert!(
+        drafted_lens.contains(&6) && drafted_lens.contains(&4),
+        "drafted lengths must step down 7 -> 6 -> 4, drafted={drafted_lens:?}"
+    );
+
+    // High-acceptance rounds: accept 4 at Low -> climbs to Mid (6); accept 6 at Mid -> climbs to High (7).
+    for _ in 0..12 {
+        let staged_len = drafts_a.len();
+        let want_acc = staged_len; // 4 while Low, 6 while Mid, 7 once High
+        let fill = backend
+            .mtp_round_pipelined(&[(slot_a, i64::from(tok_a), drafts_a.clone())], &[])
+            .unwrap();
+        assert!(fill.is_empty());
+
+        let before = backend.stats();
+        let verify_rows = make_verify_rows(&drafts_a, want_acc);
+        queue_verify_argmax(backend.generator(), &verify_rows);
+        let out = backend
+            .mtp_round_pipelined(&[(slot_a, i64::from(tok_a), drafts_a.clone())], &[])
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1.accepted, want_acc);
+        let after = backend.stats();
+        assert_eq!(
+            (after.drafted_tokens - before.drafted_tokens) as usize,
+            staged_len,
+            "climbing round must verify with its own in-flight draft count"
+        );
+        verified_lens.push(staged_len);
+        drafted_lens.push(out[0].1.next_drafts.len());
+        tok_a = *out[0].1.emitted.last().unwrap();
+        drafts_a = out[0].1.next_drafts.clone();
+        if backend.c1_ema_state(slot_a).unwrap().bucket() == C1EmaBucket::High
+            && drafts_a.len() == 7
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        backend.c1_ema_state(slot_a).unwrap().bucket(),
+        C1EmaBucket::High,
+        "high acceptance on pipelined path must climb EMA back to High"
+    );
+    assert_eq!(drafts_a.len(), 7, "High bucket must restore k=7 drafts");
+    assert!(
+        verified_lens.contains(&4),
+        "must verify k=4 rounds while in Low bucket, verified={verified_lens:?}"
+    );
+
+    // Verify mtp_pipeline_drain also observes EMA on solo c1, and release resets EMA cleanly.
+    let fill = backend
+        .mtp_round_pipelined(&[(slot_a, i64::from(tok_a), drafts_a.clone())], &[])
+        .unwrap();
+    assert!(fill.is_empty());
+    let ema_before_drain = backend.c1_ema_state(slot_a).unwrap().ema();
+    let drain_rows = make_verify_rows(&drafts_a, 0);
+    queue_verify_argmax(backend.generator(), &drain_rows);
+    let drained = backend.mtp_pipeline_drain().unwrap();
+    assert_eq!(drained.len(), 1);
+    assert!(
+        backend.c1_ema_state(slot_a).unwrap().ema() < ema_before_drain,
+        "mtp_pipeline_drain must observe accepted count into c1_ema"
+    );
+    backend.release(slot_a).unwrap();
+    assert!(
+        backend.c1_ema_state(slot_a).is_none(),
+        "release must clear c1_ema so next request starts fresh"
+    );
+
+    // Next solo request starts fresh in High (k=7).
+    let slot_fresh = backend.admit().unwrap();
+    assert_eq!(
+        backend.c1_ema_state(slot_fresh).unwrap().bucket(),
+        C1EmaBucket::High
+    );
+    let (_, fresh_drafts) = backend
+        .prefill_chunk_mtp(slot_fresh, &[2, 3, 4], None, true)
+        .unwrap();
+    assert_eq!(fresh_drafts.len(), 7);
+    backend.release(slot_fresh).unwrap();
+
+    // (c) c2+ concurrent requests stay untouched on draft_count == 4 even with mtp_pipeline + c1_adaptive_ema.
+    let slot_1 = backend.admit().unwrap();
+    let slot_2 = backend.admit().unwrap();
+    let (mut tok_1, mut drafts_1) = backend
+        .prefill_chunk_mtp(slot_1, &[1, 2, 3], None, true)
+        .unwrap();
+    let (mut tok_2, mut drafts_2) = backend
+        .prefill_chunk_mtp(slot_2, &[4, 5, 6], None, true)
+        .unwrap();
+    assert_eq!(drafts_1.len(), 4, "c2 prefill must stay on mtp=4");
+    assert_eq!(drafts_2.len(), 4, "c2 prefill must stay on mtp=4");
+
+    // Step 1: fill one group (either slot_1 or slot_2 depending on pipeline fill parity).
+    let fill = backend
+        .mtp_round_pipelined(
+            &[
+                (slot_1, i64::from(tok_1), drafts_1.clone()),
+                (slot_2, i64::from(tok_2), drafts_2.clone()),
+            ],
+            &[],
+        )
+        .unwrap();
+    assert!(fill.is_empty());
+
+    // Step 2 & Step 3: two concurrent steps finish both groups while keeping c2+ on draft_count=4.
+    let mut finished_slots = Vec::new();
+    for want_acc in [4usize, 0usize] {
+        let staged_drafts = if backend.mtp_pipeline_pending_contains(slot_1) {
+            &drafts_1
+        } else {
+            &drafts_2
+        };
+        queue_verify_argmax(
+            backend.generator(),
+            &make_verify_rows(staged_drafts, want_acc),
+        );
+        let out = backend
+            .mtp_round_pipelined(
+                &[
+                    (slot_1, i64::from(tok_1), drafts_1.clone()),
+                    (slot_2, i64::from(tok_2), drafts_2.clone()),
+                ],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].1.next_drafts.len(),
+            4,
+            "c2+ pipelined step must keep finished slot on draft_count=4"
+        );
+        finished_slots.push(out[0].0);
+        if out[0].0 == slot_1 {
+            tok_1 = *out[0].1.emitted.last().unwrap();
+            drafts_1 = out[0].1.next_drafts.clone();
+        } else {
+            assert_eq!(out[0].0, slot_2);
+            tok_2 = *out[0].1.emitted.last().unwrap();
+            drafts_2 = out[0].1.next_drafts.clone();
+        }
+    }
+    assert_ne!(
+        finished_slots[0], finished_slots[1],
+        "alternating pipeline steps must advance both groups"
+    );
+
+    // Drain remaining staged group and release both slots cleanly.
+    let staged_drafts = if backend.mtp_pipeline_pending_contains(slot_1) {
+        &drafts_1
+    } else {
+        &drafts_2
+    };
+    queue_verify_argmax(backend.generator(), &make_verify_rows(staged_drafts, 2));
+    let drained_c2 = backend.mtp_pipeline_drain().unwrap();
+    assert_eq!(drained_c2.len(), 1);
+    assert_eq!(drained_c2[0].1.next_drafts.len(), 4);
+    backend.release(slot_1).unwrap();
+    backend.release(slot_2).unwrap();
+}
 mod parallel_qsa;
 mod sampling;
 mod slots;

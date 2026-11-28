@@ -550,13 +550,16 @@ void gdn_recurrent_warp_k8(
 
 // Wave D10c (Q50): Fused GDN decode/MTP recurrence + last-CTA epilogue gated RMSNorm.
 // Keeps full V_TILES = 16 CTAs/head (768 CTAs at batch=1) for full SM80 occupancy.
-// Each CTA writes its 8 output elements to `o` (`core`, L2-hot) and its 8-element partial
-// sum-of-squares to `cta_sq_ptr[(tok * 48 + head) * V_TILES + v_tile]`, executes
-// `__threadfence()`, and increments `cta_done_ptr[tok * 48 + head]`.
-// The V_TILES-th arriving CTA resets `cta_done_ptr[...]` to 0 (self-cleaning!), sums
-// `cta_sq` in fixed deterministic order via L2-coherent `__ldcg`, computes
-// `rsqrtf(sum_sq / 128.0f + eps)`, and runs the 1-warp gated RMSNorm (`o * inv_rms * w * sigmoid(z)`)
-// directly on L2-hot `core`, eliminating all 36 `gdn_gated_rms_norm_cuda` launches/round.
+// Each CTA writes its 8 output elements to `o` (`core`, L2-hot), publishes them
+// from every writer thread via `__threadfence()` before `__syncthreads()`, writes
+// its 8-element partial sum-of-squares to `cta_sq_ptr[(tok * 48 + head) * V_TILES + v_tile]`
+// via `__stcg` + `__threadfence()`, and arrives via `atom.acq_rel.gpu.global.add.u32`
+// on `cta_done_ptr[tok * 48 + head]`.
+// The V_TILES-th arriving CTA atomically resets `cta_done_ptr[...]` to 0 via `atomicExch`
+// (self-cleaning!), executes `__threadfence()` in warp 0 before L2-coherent `__ldcg` loads,
+// sums `cta_sq` in fixed deterministic order, computes `rsqrtf(sum_sq / 128.0f + eps)`,
+// and runs the 1-warp gated RMSNorm (`o * inv_rms * w * sigmoid(z)`) directly on L2-hot
+// `core`, eliminating all 36 `gdn_gated_rms_norm_cuda` launches/round.
 //
 // Zero dynamic shared memory, 0 B stack/spills. Supports both k5 and k8 via `indices_seq_stride`.
 extern "C" __global__ __launch_bounds__(GDN_DECODE_WARPS_PER_BLOCK * 32)
@@ -724,6 +727,9 @@ void gdn_recurrent_warp_k8_fused_norm(
                 local_sq = fmaf(c_bf, c_bf, local_sq);
             }
             s_part_sq[warp_id * GROUPS_PER_WARP + group_in_warp] = local_sq;
+            // Publish this writer thread's global `o` stores at GPU scope before CTA barrier
+            // (PTX MCM: CTA-scope bar.sync is not transitive with another warp's fence).
+            __threadfence();
         }
         __syncthreads();
 
@@ -735,12 +741,18 @@ void gdn_recurrent_warp_k8_fused_norm(
             for (int s = 0; s < SUBWARPS_PER_BLOCK; ++s) {
                 tile_sq += s_part_sq[s];
             }
-            cta_sq_ptr[slot_head * V_TILES + v_tile] = tile_sq;
+            __stcg(&cta_sq_ptr[slot_head * V_TILES + v_tile], tile_sq);
             __threadfence();
-            const uint32_t arrived = atomicAdd(&cta_done_ptr[slot_head], 1u) + 1u;
+            uint32_t prev = 0u;
+            asm volatile(
+                "atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;\n"
+                : "=r"(prev)
+                : "l"(cta_done_ptr + slot_head)
+                : "memory");
+            const uint32_t arrived = prev + 1u;
             const int last = (arrived == static_cast<uint32_t>(V_TILES)) ? 1 : 0;
             if (last != 0) {
-                cta_done_ptr[slot_head] = 0u;
+                atomicExch(&cta_done_ptr[slot_head], 0u);
             }
             s_is_last = last;
         }
@@ -748,6 +760,9 @@ void gdn_recurrent_warp_k8_fused_norm(
 
         if (s_is_last != 0) {
             if (warp_id == 0) {
+                // Guarantee GPU-scope visibility of all arriving CTAs' `cta_sq_ptr` and `o`
+                // writes for every lane in warp 0 before `__ldcg` loads.
+                __threadfence();
                 float inv_rms = 0.0f;
                 if (lane == 0) {
                     float sum_sq = 0.0f;

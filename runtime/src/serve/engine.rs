@@ -4401,16 +4401,33 @@ impl BatchedMtpBackend {
     /// Active draft width for the next drafting step: `c1_draft_count` (or host-EMA bucket
     /// when `--mtp-c1-adaptive-ema` is on) when only one request is live and the batch has
     /// at most one request, otherwise `draft_count`.
-    fn active_draft_count(&self, batch_len: usize) -> usize {
-        self.active_draft_count_for(batch_len, None)
+    ///
+    /// Pipelined invariant: this width ONLY controls the `draft_count` for the NEXT round's
+    /// draft launch (`drafter.draft_next_round` / `absorb_prefill`). Any in-flight staged
+    /// round always verifies against its own staged `PendingVerify::rows - 1` (`drafts.len()`),
+    /// so an EMA bucket transition mid-pipeline cannot mismatch in-flight drafted vs verified
+    /// token counts.
+    fn active_draft_count_for_slots(&self, slots: &[BatchedMtpSlot]) -> usize {
+        self.active_draft_count_for(slots.len(), (slots.len() == 1).then(|| slots[0]))
     }
 
     fn active_draft_count_for(&self, batch_len: usize, solo_slot: Option<BatchedMtpSlot>) -> usize {
+        self.active_draft_count_for_index(
+            batch_len,
+            solo_slot.map(|slot| slot.target.rank0.slot_index()),
+        )
+    }
+
+    fn active_draft_count_for_index(
+        &self,
+        batch_len: usize,
+        solo_slot_index: Option<usize>,
+    ) -> usize {
         if self.live_slots <= 1 && batch_len <= 1 {
             let base = self.c1_draft_count.unwrap_or(self.draft_count);
             if self.c1_adaptive_ema {
-                let ema = solo_slot
-                    .and_then(|slot| self.c1_ema[slot.target.rank0.slot_index()])
+                let ema = solo_slot_index
+                    .and_then(|idx| self.c1_ema[idx])
                     .or_else(|| self.c1_ema.iter().flatten().copied().next())
                     .unwrap_or_else(C1AdaptiveEma::new);
                 ema.draft_count(base)
@@ -4420,6 +4437,11 @@ impl BatchedMtpBackend {
         } else {
             self.draft_count
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn c1_ema_state(&self, slot: BatchedMtpSlot) -> Option<C1AdaptiveEma> {
+        self.c1_ema[slot.target.rank0.slot_index()]
     }
 
     /// Enables or disables confidence-adaptive uniform-batch MTP early-exit
@@ -4542,6 +4564,11 @@ impl BatchedMtpBackend {
 
     /// Records a finished pipelined group (timing + acceptance) and
     /// pairs its outcomes with their slots.
+    ///
+    /// For solo `c1` requests under `--mtp-c1-adaptive-ema`, observes the
+    /// verified round's accepted count here so the NEXT draft launch queries
+    /// the updated EMA bucket (while any already-drafted in-flight round
+    /// continues verifying with its own `PendingVerify` draft count).
     fn finish_pipeline_outcomes(
         &mut self,
         slots: Vec<BatchedMtpSlot>,
@@ -4554,6 +4581,16 @@ impl BatchedMtpBackend {
             round_end,
             &finish.timing,
         );
+        if self.c1_adaptive_ema
+            && self.live_slots <= 1
+            && slots.len() == 1
+            && finish.outcomes.len() == 1
+        {
+            let idx = slots[0].target.rank0.slot_index();
+            self.c1_ema[idx]
+                .get_or_insert_with(C1AdaptiveEma::new)
+                .observe(finish.outcomes[0].accepted.count);
+        }
         let counts: Vec<_> = finish
             .outcomes
             .iter()
@@ -4768,7 +4805,7 @@ impl BatchBackend for BatchedMtpBackend {
             next_first,
             want_drafts,
         };
-        let draft_count = self.active_draft_count(1);
+        let draft_count = self.active_draft_count_for(1, Some(slot));
         let mut drafts = absorb_prefill(
             &mut self.drafter,
             false,
@@ -4863,7 +4900,16 @@ impl BatchBackend for BatchedMtpBackend {
     }
 
     fn prefill_drain(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
-        let draft_count = self.active_draft_count(self.live_slots);
+        let solo_index = (self.live_slots == 1)
+            .then(|| {
+                self.groups
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map(|(request, _)| request.slot_index())
+            })
+            .flatten();
+        let draft_count = self.active_draft_count_for_index(self.live_slots, solo_index);
         self.generator
             .prefill_drain(Some(&mut self.drafter), draft_count)
             .map(prefill_outcomes)
@@ -4898,7 +4944,7 @@ impl BatchBackend for BatchedMtpBackend {
             .collect();
         let started = std::time::Instant::now();
         self.timing.round_started(started);
-        let draft_count = self.active_draft_count(finish_slots.len());
+        let draft_count = self.active_draft_count_for_slots(&finish_slots);
         match self
             .generator
             .prefill_stage_overlapped_with_verify_finish_with_stop(
@@ -5322,7 +5368,7 @@ impl BatchBackend for BatchedMtpBackend {
             let finish_slots = pending.slots.clone();
             let finish_drafter_slots: Vec<_> =
                 finish_slots.iter().map(|slot| slot.drafter).collect();
-            let draft_count = self.active_draft_count(finish_slots.len());
+            let draft_count = self.active_draft_count_for_slots(&finish_slots);
             return match self.generator.verify_finish_pending_with_stop(
                 &mut self.drafter,
                 pending.verify,
@@ -5385,7 +5431,7 @@ impl BatchBackend for BatchedMtpBackend {
         if start.is_empty() {
             // Only the staged group is decoding: finish it serially
             // (no overlap partner this call).
-            let draft_count = self.active_draft_count(finish_slots.len());
+            let draft_count = self.active_draft_count_for_slots(&finish_slots);
             return match self.generator.verify_finish_pending_with_stop(
                 &mut self.drafter,
                 pending.verify,
@@ -5400,7 +5446,7 @@ impl BatchBackend for BatchedMtpBackend {
         let (start_inputs, start_verify_forced) =
             normalize_verify_batch(&start, &start_forced, self.variable_draft_lengths());
         let start_slots: Vec<_> = start.iter().map(|(slot, _, _)| *slot).collect();
-        let draft_count = self.active_draft_count(finish_slots.len());
+        let draft_count = self.active_draft_count_for_slots(&finish_slots);
         match self.generator.verify_pipeline_step_with_stop(
             &mut self.drafter,
             pending.verify,
@@ -5448,7 +5494,7 @@ impl BatchBackend for BatchedMtpBackend {
         self.timing.round_started(started);
         let slots = pending.slots.clone();
         let drafter_slots: Vec<_> = slots.iter().map(|slot| slot.drafter).collect();
-        let draft_count = self.active_draft_count(slots.len());
+        let draft_count = self.active_draft_count_for_slots(&slots);
         match self.generator.verify_finish_pending_with_stop(
             &mut self.drafter,
             pending.verify,
@@ -17703,6 +17749,96 @@ mod tests {
         assert!(
             !c2_rows.is_empty() && c2_rows.iter().all(|row| *row == &[4, 4]),
             "c2+ batches must stay untouched on mtp=4, got {:?}",
+            sched_c2.backend().verified_draft_lens
+        );
+    }
+
+    #[test]
+    fn wave_d10d_c1_adaptive_ema_pipelined_scheduler_and_c2_untouched() {
+        use super::super::tokenizer::MOCK_EOS;
+
+        let mut scripted: Vec<&[i32]> = vec![&[65]]; // gen 0 (prefill)
+        for _ in 0..6 {
+            // 1 accepted + 1 bonus per round -> pulls EMA from 4.0 down into Mid (6) and Low (4).
+            scripted.push(&[65]);
+            scripted.push(&[65, 66]);
+        }
+        // High-acceptance tail -> climbs EMA back from Low (4) -> Mid (6) -> High (7).
+        scripted.extend(std::iter::repeat_n(&[65i32][..], 48));
+        let prompt = FakeBatchBackend::scripted_prompt(&scripted);
+
+        let run_solo_pipelined = |ema_on: bool| -> (Vec<i32>, Vec<Vec<usize>>, Vec<Vec<usize>>) {
+            let mut sched = BatchedScheduler::new(
+                FakeBatchBackend {
+                    mtp: 4,
+                    mtp_pipeline: true,
+                    c1_draft_count: Some(7),
+                    c1_adaptive_ema: ema_on,
+                    slot_limit: 4,
+                    ..FakeBatchBackend::default()
+                },
+                4,
+                64,
+                256,
+                vec![i64::from(MOCK_EOS)],
+            );
+            sched.submit(1, prompt.clone(), 55).unwrap();
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut sched, &mut outputs);
+            assert!(!sched.backend().mtp_pipeline_pending());
+            let first_lens = sched.backend().verified_draft_lens.clone();
+            let first_out = outputs.remove(&1).unwrap().0;
+            // Second request after release starts fresh at k = 7.
+            sched.submit(2, prompt.clone(), 12).unwrap();
+            run_to_idle(&mut sched, &mut outputs);
+            let second_lens = sched.backend().verified_draft_lens[first_lens.len()..].to_vec();
+            (first_out, first_lens, second_lens)
+        };
+        let (ref_tokens, ref_lens, _) = run_solo_pipelined(false);
+        let (ema_tokens, ema_lens, second_ema_lens) = run_solo_pipelined(true);
+        assert_eq!(
+            ema_tokens, ref_tokens,
+            "pipelined c1 adaptive EMA must remain 100% lossless"
+        );
+        assert!(ref_lens.len() >= 5 && ref_lens.iter().all(|row| row == &[7]));
+        assert_eq!(ema_lens.first().unwrap(), &[7]);
+        assert_eq!(ema_lens.last().unwrap(), &[7]);
+        assert!(
+            ema_lens.iter().any(|row| row == &[6]) && ema_lens.iter().any(|row| row == &[4]),
+            "expected pipelined EMA to drop through 6 and 4 and climb back to 7, got {ema_lens:?}"
+        );
+        assert_eq!(second_ema_lens.first().unwrap(), &[7]);
+
+        // c2+ batching stays untouched at mtp=4 even with mtp_pipeline: true + c1_adaptive_ema: true.
+        // Use 4 requests (2 in each pipeline group) and also check while all requests are live.
+        let mut sched_c2 = BatchedScheduler::new(
+            FakeBatchBackend {
+                mtp: 4,
+                mtp_pipeline: true,
+                c1_draft_count: Some(7),
+                c1_adaptive_ema: true,
+                slot_limit: 4,
+                ..FakeBatchBackend::default()
+            },
+            4,
+            64,
+            256,
+            vec![i64::from(MOCK_EOS)],
+        );
+        for id in 1..=4 {
+            sched_c2.submit(id, prompt.clone(), 24).unwrap();
+        }
+        let mut outputs_c2 = std::collections::HashMap::new();
+        run_to_idle(&mut sched_c2, &mut outputs_c2);
+        let c2_rows: Vec<_> = sched_c2
+            .backend()
+            .verified_draft_lens
+            .iter()
+            .filter(|row| row.len() >= 2)
+            .collect();
+        assert!(
+            !c2_rows.is_empty() && c2_rows.iter().all(|row| row.iter().all(|&k| k == 4)),
+            "pipelined c2+ batches must stay untouched on mtp=4, got {:?}",
             sched_c2.backend().verified_draft_lens
         );
     }

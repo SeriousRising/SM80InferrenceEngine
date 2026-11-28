@@ -873,9 +873,20 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
     }
     let is_dp = M8_DP_KERNEL_NAMES.contains(&spec.name.as_str());
     let cache = kernel_cache_size_dp(expected_k, expected_n, expected_stages, block_size, is_dp);
-    if cache != spec.shared_memory_bytes || cache as i32 > max_shared {
+    // Allow legacy Wave D1 DP SMEM sizes (14,080 B for t32_n64, 21,760 B for t64_n128)
+    // alongside exact Wave D10a DP sizes (10,112 B / 17,024 B) so pre-existing packs load
+    // cleanly when `--qwen-moe-w2-dp` is off.
+    let legacy_dp_cache = is_dp
+        .then(|| kernel_cache_size_dp(expected_k, expected_n, expected_stages, block_size, false));
+    let smem_ok = spec.shared_memory_bytes == cache
+        || legacy_dp_cache.is_some_and(|legacy| spec.shared_memory_bytes == legacy);
+    if !smem_ok || spec.shared_memory_bytes as i32 > max_shared {
+        let expected = match legacy_dp_cache {
+            Some(legacy) => format!("{cache} or legacy {legacy}"),
+            None => format!("{cache}"),
+        };
         return Err(ExecutorError::Manifest(format!(
-            "wrong marlin_moe_fast shared-memory size for {} (expected {cache}, got {})",
+            "wrong marlin_moe_fast shared-memory size for {} (expected {expected}, got {})",
             spec.name, spec.shared_memory_bytes
         )));
     }
@@ -1858,5 +1869,48 @@ mod tests {
         // M > 8 (pairs > 80) stays 100% untouched on Stream-K n256_t128_s3.
         let w2_m9 = backend.select_with_swiglu(90, 2560, 640, 1, false).unwrap();
         assert_eq!(w2_m9.spec.name, "marlin_nvfp4_fast_m8_k64_n256_t128_s3");
+    }
+
+    #[test]
+    fn wave_d10a_accepts_legacy_d1_dp_smem_and_exact_dp_smem() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let legacy_pack = TempDir::new("d10a-legacy-d1-dp-smem");
+        write_mock_m8_dp_pack(&legacy_pack.0);
+        let manifest_path = legacy_pack.0.join("manifest.json");
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        for k in parsed["kernels"].as_array_mut().unwrap() {
+            match k["name"].as_str() {
+                Some(
+                    "marlin_nvfp4_fast_m8_k64_n64_t32_s3"
+                    | "marlin_nvfp4_fast_m8_k64_n64_t32_s3_swiglu",
+                ) => {
+                    k["shared_memory_bytes"] = serde_json::json!(14_080);
+                }
+                Some(
+                    "marlin_nvfp4_fast_m8_k64_n128_t64_s3"
+                    | "marlin_nvfp4_fast_m8_k64_n128_t64_s3_swiglu",
+                ) => {
+                    k["shared_memory_bytes"] = serde_json::json!(21_760);
+                }
+                _ => {}
+            }
+        }
+        std::fs::write(&manifest_path, parsed.to_string()).unwrap();
+
+        // Legacy Wave D1 pack loads cleanly when --qwen-moe-w2-dp is off.
+        let backend = MarlinFastBackend::load(&ctx, &legacy_pack.0, Some("auto")).unwrap();
+        assert!(!backend.w2_dp);
+        assert!(backend.has_m8_dp_kernels());
+
+        // Bogus DP SMEM size is still rejected.
+        for k in parsed["kernels"].as_array_mut().unwrap() {
+            if k["name"] == "marlin_nvfp4_fast_m8_k64_n64_t32_s3" {
+                k["shared_memory_bytes"] = serde_json::json!(12_000);
+            }
+        }
+        std::fs::write(&manifest_path, parsed.to_string()).unwrap();
+        assert!(MarlinFastBackend::load(&ctx, &legacy_pack.0, Some("auto")).is_err());
     }
 }

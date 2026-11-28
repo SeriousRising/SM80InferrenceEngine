@@ -357,6 +357,7 @@ impl<'ctx> TopkCudaBackend<'ctx> {
         ))
     }
 
+    #[cfg(test)]
     pub fn has_chain_link_v2(&self) -> bool {
         self.functions.contains_key(CHAIN_LINK_V2_KERNEL)
     }
@@ -374,6 +375,7 @@ impl<'ctx> TopkCudaBackend<'ctx> {
         ))
     }
 
+    #[cfg(test)]
     pub fn has_chain_link_v3(&self) -> bool {
         self.functions.contains_key(CHAIN_LINK_V3_KERNEL)
     }
@@ -408,6 +410,7 @@ impl<'ctx> TopkCudaBackend<'ctx> {
         ))
     }
 
+    #[cfg(test)]
     pub fn has_any_chain_link(&self) -> bool {
         self.has_chain_link()
             || self.has_chain_link_v2()
@@ -416,7 +419,7 @@ impl<'ctx> TopkCudaBackend<'ctx> {
     }
 
     pub fn has_device_indirected_chain_link(&self) -> bool {
-        self.has_chain_link_v4() || self.has_chain_link_v3() || self.has_chain_link_v2()
+        self.best_device_indirected_chain_link().is_some()
     }
 
     pub fn best_device_indirected_chain_link(
@@ -939,5 +942,31 @@ mod tests {
             TopkCudaBackend::load(&ctx, &bad_v4.0),
             Err(ExecutorError::Manifest(msg)) if msg.contains(CHAIN_LINK_V4_KERNEL)
         ));
+
+        // Consistency invariant: a v4-only manifest (no v2/v3) has has_chain_link_v4() == true,
+        // has_device_indirected_chain_link() == false, and best_device_indirected_chain_link() == None.
+        let v4_only = TempDir::new();
+        write_mock_pack_v6(&v4_only.0);
+        let v4_only_path = v4_only.0.join("manifest.json");
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&v4_only_path).unwrap()).unwrap();
+        parsed["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|k| k["name"] != CHAIN_LINK_V2_KERNEL && k["name"] != CHAIN_LINK_V3_KERNEL);
+        std::fs::write(&v4_only_path, serde_json::to_vec_pretty(&parsed).unwrap()).unwrap();
+        let backend_v4_only = TopkCudaBackend::load(&ctx, &v4_only.0).unwrap();
+        assert!(backend_v4_only.has_chain_link_v4());
+        assert!(!backend_v4_only.has_device_indirected_chain_link());
+        assert!(
+            backend_v4_only
+                .best_device_indirected_chain_link()
+                .is_none()
+        );
+        assert!(backend_v6.has_device_indirected_chain_link());
+        assert_eq!(
+            backend_v6.best_device_indirected_chain_link().unwrap().0,
+            CHAIN_LINK_V3_KERNEL
+        );
     }
 }

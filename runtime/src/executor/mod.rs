@@ -5786,10 +5786,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
         }
         let mtp_single_graph = if mtp_single_graph_enabled {
-            if !topk_cuda
-                .as_ref()
-                .is_some_and(topk_cuda::TopkCudaBackend::has_any_chain_link)
-            {
+            if !topk_cuda.as_ref().is_some_and(|topk| {
+                (options.fast_argmax_cuda && topk.has_chain_link_v4())
+                    || topk.has_device_indirected_chain_link()
+                    || topk.has_chain_link()
+            }) {
                 return Err(ExecutorError::Manifest(format!(
                     "--mtp-single-graph requires `{}` in the topk_cuda kernel pack (rebuild topk_cuda)",
                     topk_cuda::CHAIN_LINK_KERNEL
@@ -9304,10 +9305,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             && self.cuda_graph
             && self.fast_draft_sampling
             && self.mtp_single_graph.is_some()
-            && self
-                .topk_cuda
-                .as_ref()
-                .is_some_and(topk_cuda::TopkCudaBackend::has_any_chain_link)
+            && self.topk_cuda.as_ref().is_some_and(|topk| {
+                (self.fast_argmax_cuda && topk.has_chain_link_v4())
+                    || topk.has_device_indirected_chain_link()
+                    || topk.has_chain_link()
+            })
     }
 
     /// Graph-bucketed (or eager) decode score-block visibility (`scores_tokens`),
@@ -9698,10 +9700,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.head_last_row_only.set(absorb_rows > 1);
         self.record_kernel_timing.set(false);
 
-        let use_device_indirected_link = self
-            .topk_cuda
-            .as_ref()
-            .is_some_and(topk_cuda::TopkCudaBackend::has_device_indirected_chain_link);
+        let use_device_indirected_link = self.topk_cuda.as_ref().is_some_and(|topk_cuda| {
+            (self.fast_argmax_cuda && topk_cuda.has_chain_link_v4())
+                || topk_cuda.has_device_indirected_chain_link()
+        });
         let run_result = (|| -> Result<MtpSingleGraphRound, ExecutorError> {
             let stage_started = Instant::now();
             let staged_absorb = self.stage_inputs(&absorb_decode)?;
