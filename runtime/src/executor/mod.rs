@@ -1212,6 +1212,10 @@ pub struct ExecutorOptions {
     /// decode/MTP steps, and Triton `gdn_gated_rms_norm` with `gdn_gated_rms_norm_cuda`.
     /// Requires `--gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk`; 0 B extra VRAM; default off.
     pub gdn_decode_fast: bool,
+    /// Wave D10c / Q50 (`--gdn-fused-norm`): fuse decode/MTP `gdn_gated_rms_norm` into the
+    /// final arriving CTA of `gdn_recurrent_warp_k8_fused_norm` (keeps full 16 V_TILES/head,
+    /// ~24 KB scratch at c1, requires `--gdn-decode-fast`; default off).
+    pub gdn_fused_norm: bool,
     /// `tools/build_kernels.py --set gdn_cuda` output. Defaults to the sibling of `--kernels`.
     pub gdn_cuda_kernels: Option<PathBuf>,
     /// `tools/gdn_chunk_cuda.py` / `tools/build_kernels.py --set gdn_chunk_cuda` output
@@ -1242,6 +1246,11 @@ pub struct ExecutorOptions {
     /// coalesced single-sync async D2H, graphed uneven batched drafter absorb,
     /// and Split-V CUDA `lm_topk` + fused `lm_argmax` (when `topk_cuda` is present).
     pub fast_draft_sampling: bool,
+    /// Wave D10b / Q50 (`--fast-argmax-cuda`): replace 1-CTA Triton `lm_argmax` on greedy
+    /// `M <= 16` steps with multi-CTA Split-V `lm_argmax_{split,merge}_cuda` (0 B extra VRAM)
+    /// and fuse `mtp_hidden_norm` into `mtp_chain_step_link_v4_cuda` inside `--mtp-single-graph`.
+    /// Requires `--fast-draft-sampling`; 100% bit-exact; default off.
+    pub fast_argmax_cuda: bool,
     /// `tools/build_kernels.py --set topk_cuda` output for `--fast-draft-sampling`.
     /// Defaults to the sibling `topk_cuda` directory next to `--kernels` if present.
     pub topk_cuda_kernels: Option<PathBuf>,
@@ -1449,6 +1458,11 @@ pub struct ExecutorOptions {
     /// Tensor-Core tiles at `M <= 8` (`t32_n64` at `M == 1`, `t64_n128` at `2 <= M <= 8`), leaving
     /// `M > 8` and `m16`/`m32`/`m64` untouched. Requires `--marlin-moe-fast`; zero extra VRAM; default off.
     pub qwen_moe_m8_dp: bool,
+    /// Wave D10a / Q50 (`--qwen-moe-w2-dp`): dispatch `t32_n64[_swiglu]` zero-lock DP ONLY on
+    /// W2 (`prob_k <= 640`, `pairs <= 80`) and `M == 1` Layer 48 (`pairs <= 10`), leaving
+    /// target `M = 2..=8` W13 (`prob_k >= 2560`) untouched on `n256_t128_s3[_swiglu]`.
+    /// Requires `--marlin-moe-fast`; zero extra VRAM; default off.
+    pub qwen_moe_w2_dp: bool,
     /// Wave Q1b (`--qwen-fast-moe-align`): use `router_cuda`'s 1024-thread fast alignment even
     /// for `81..=256` chunks (auto-used above 256 or for `m16`/`m32`).
     pub qwen_fast_moe_align: bool,
@@ -1533,6 +1547,7 @@ impl Default for ExecutorOptions {
             hc_kernels: HcKernels::default(),
             gdn_kernels: GdnKernels::default(),
             gdn_decode_fast: false,
+            gdn_fused_norm: false,
             gdn_cuda_kernels: None,
             gdn_chunk_cuda_kernels: None,
             moe_backend: MoeBackend::default(),
@@ -1544,6 +1559,7 @@ impl Default for ExecutorOptions {
             w8a16_backend: W8a16Backend::default(),
             marlin_dense_kernels: None,
             fast_draft_sampling: false,
+            fast_argmax_cuda: false,
             topk_cuda_kernels: None,
             marlin_dense_tiles: MarlinDenseTiles::default(),
             marlin_dense_fast_decode: false,
@@ -1600,6 +1616,7 @@ impl Default for ExecutorOptions {
             qwen_moe_fused_swiglu: false,
             qwen_moe_m8_grid4: false,
             qwen_moe_m8_dp: false,
+            qwen_moe_w2_dp: false,
             qwen_fast_moe_align: false,
             qwen_fused_router_align: false,
             qwen_hc_cuda: QwenHcCudaMode::default(),
@@ -3431,6 +3448,8 @@ pub struct Layer0Executor<'ctx> {
     hc_kernels: HcKernels,
     gdn_kernels: GdnKernels,
     gdn_decode_fast: bool,
+    gdn_fused_norm: bool,
+    gdn_fused_norm_scratch: Option<GdnFusedNormScratch<'ctx>>,
     fast_pipeline_stage: bool,
     fast_ple_stage: bool,
     fast_commit: bool,
@@ -3485,6 +3504,7 @@ pub struct Layer0Executor<'ctx> {
     w8a16_backend: W8a16Backend,
     marlin_dense: Option<marlin_dense::MarlinDenseBackend<'ctx>>,
     fast_draft_sampling: bool,
+    fast_argmax_cuda: bool,
     topk_cuda: Option<topk_cuda::TopkCudaBackend<'ctx>>,
     mtp_fc_w8a16: bool,
     mtp_single_graph: Option<MtpSingleGraphState<'ctx>>,
@@ -3994,6 +4014,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ));
             }
         }
+        if options.qwen_moe_w2_dp {
+            if !options.marlin_moe_fast {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-moe-w2-dp requires --marlin-moe-fast".to_owned(),
+                ));
+            }
+            if options
+                .marlin_moe_fast_config
+                .as_deref()
+                .is_some_and(|cfg| cfg != "auto")
+            {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-moe-w2-dp requires --marlin-moe-fast-config auto".to_owned(),
+                ));
+            }
+        }
         if options.qwen_moe_m32_n256 && marlin_max_block < 32 {
             return Err(ExecutorError::Manifest(
                 "--qwen-moe-m32-n256 requires --qwen-moe-block-size 32, 64, auto or auto64"
@@ -4376,6 +4412,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         | GdnKernels::CudaChunk
                 ),
             gdn_chunk_cuda: has_gdn && options.gdn_kernels == GdnKernels::CudaChunk,
+            gdn_fused_norm: has_gdn && options.gdn_fused_norm,
             small_gemm_fused,
             flat,
             decode_slot_stride,
@@ -5117,6 +5154,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .to_owned(),
             ));
         }
+        if options.gdn_fused_norm && !options.gdn_decode_fast {
+            return Err(ExecutorError::Manifest(
+                "--gdn-fused-norm requires --gdn-decode-fast".to_owned(),
+            ));
+        }
         if options.gdn_kernels != GdnKernels::CudaChunk && options.gdn_chunk_cuda_kernels.is_some()
         {
             return Err(ExecutorError::Manifest(
@@ -5233,6 +5275,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                     ));
                 }
                 backend.m8_dp = true;
+            }
+            if options.qwen_moe_w2_dp {
+                if !backend.has_m8_dp_kernels() {
+                    return Err(ExecutorError::Manifest(
+                        "--qwen-moe-w2-dp requires m8 zero-lock DP kernels in marlin_moe_fast; rebuild marlin_moe_fast"
+                            .to_owned(),
+                    ));
+                }
+                backend.w2_dp = true;
             }
             if matches!(
                 options.qwen_moe_block_size,
@@ -5690,6 +5741,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--topk-cuda-kernels requires --fast-draft-sampling".to_owned(),
             ));
         }
+        if options.fast_argmax_cuda && !options.fast_draft_sampling {
+            return Err(ExecutorError::Manifest(
+                "--fast-argmax-cuda requires --fast-draft-sampling".to_owned(),
+            ));
+        }
         let topk_cuda = if options.fast_draft_sampling && head {
             if let Some(directory) = &options.topk_cuda_kernels {
                 Some(topk_cuda::TopkCudaBackend::load(ctx, directory)?)
@@ -5707,6 +5763,28 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
+        if options.fast_argmax_cuda && head {
+            if !topk_cuda
+                .as_ref()
+                .is_some_and(topk_cuda::TopkCudaBackend::has_argmax)
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "--fast-argmax-cuda requires `{}` and `{}` in topk_cuda (rebuild topk_cuda)",
+                    topk_cuda::ARGMAX_SPLIT_KERNEL,
+                    topk_cuda::ARGMAX_MERGE_KERNEL,
+                )));
+            }
+            if mtp_single_graph_enabled
+                && !topk_cuda
+                    .as_ref()
+                    .is_some_and(topk_cuda::TopkCudaBackend::has_chain_link_v4)
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "--fast-argmax-cuda with --mtp-single-graph requires `{}` in topk_cuda (rebuild topk_cuda)",
+                    topk_cuda::CHAIN_LINK_V4_KERNEL,
+                )));
+            }
+        }
         let mtp_single_graph = if mtp_single_graph_enabled {
             if !topk_cuda
                 .as_ref()
@@ -5939,6 +6017,25 @@ impl<'ctx> Layer0Executor<'ctx> {
                     })?;
             }
         }
+        let gdn_fused_norm_scratch = if has_gdn && options.gdn_fused_norm {
+            let v_tiles = gdn_cuda
+                .as_ref()
+                .and_then(gdn_cuda::GdnCudaBackend::recurrent_k8_fused_norm_v_tiles)
+                .ok_or_else(|| {
+                    ExecutorError::Manifest(format!(
+                        "--gdn-fused-norm requires `{}` in gdn_cuda (rebuild with tools/build_kernels.py --set gdn_cuda)",
+                        gdn_cuda::RECURRENT_K8_FUSED_NORM_KERNEL
+                    ))
+                })?;
+            Some(GdnFusedNormScratch::new(
+                ctx,
+                &stream,
+                slots * max_decode_tokens,
+                v_tiles,
+            )?)
+        } else {
+            None
+        };
         let batch_commit = if options.fast_commit
             && gdn_cuda
                 .as_ref()
@@ -5963,6 +6060,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 hc_kernels: options.hc_kernels,
                 gdn_kernels: options.gdn_kernels,
                 gdn_decode_fast: options.gdn_decode_fast,
+                gdn_fused_norm: options.gdn_fused_norm,
+                gdn_fused_norm_scratch,
                 fast_pipeline_stage: options.fast_pipeline_stage,
                 fast_ple_stage: options.fast_ple_stage,
                 fast_commit: options.fast_commit,
@@ -6015,6 +6114,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 w8a16_backend: options.w8a16_backend,
                 marlin_dense,
                 fast_draft_sampling: options.fast_draft_sampling,
+                fast_argmax_cuda: options.fast_argmax_cuda,
                 topk_cuda,
                 mtp_fc_w8a16,
                 mtp_single_graph,
@@ -9288,42 +9388,86 @@ impl<'ctx> Layer0Executor<'ctx> {
         let draft_count = key.draft_count;
         for step_idx in 0..draft_count {
             let advance_step = i32::from(step_idx + 1 < draft_count);
+            let mut fused_hidden_norm = false;
             match key.absorb_last_row {
                 None => {
-                    let (link_name, link_fn, link_cfg) = topk_cuda
-                        .best_device_indirected_chain_link()
-                        .expect("mtp_chain_step_link_v{2,3}_cuda");
                     let src_row: i32 = if step_idx == 0 { -1 } else { 0 };
-                    let link_args = [
-                        topk_vals_arg.clone(),
-                        topk_ids_arg.clone(),
-                        self.scratch.head_argmax.as_arg(),
-                        id_map.clone(),
-                        sg.uniform_u.as_arg(),
-                        sg.sampling_params.as_arg(),
-                        sg.vocab_to_local_lut.as_arg(),
-                        sg.pre_normed_embed.as_arg(),
-                        self.scratch.attn_input.as_arg(),
-                        self.scratch.pending_injection.as_arg(),
-                        qsa.positions.as_arg(),
-                        sg.chain_tokens_out.as_arg(),
-                        sg.chain_topk_vals_out.as_arg(),
-                        sg.chain_topk_ids_out.as_arg(),
-                        sg.chain_argmax_out.as_arg(),
-                        (step_idx as i32).into(),
-                        src_row.into(),
-                        is_greedy_i32.into(),
-                        mapped_i32.into(),
-                        vocab_size_i32.into(),
-                        vocab_len_i32.into(),
-                        advance_step.into(),
-                        sg.absorb_last_row.as_arg(),
-                        self.scratch.streams_a.as_arg(),
-                    ];
-                    self.timed(
-                        || link_name.to_owned(),
-                        || Ok(self.stream.launch(link_fn, link_cfg, &link_args)?),
-                    )?;
+                    if self.fast_argmax_cuda && topk_cuda.has_chain_link_v4() {
+                        let link_fn = topk_cuda
+                            .chain_link_v4_function()
+                            .expect("mtp_chain_step_link_v4_cuda");
+                        let link_cfg = topk_cuda
+                            .chain_link_v4_config()
+                            .expect("mtp_chain_step_link_v4_cuda config");
+                        let link_args = [
+                            topk_vals_arg.clone(),
+                            topk_ids_arg.clone(),
+                            self.scratch.head_argmax.as_arg(),
+                            id_map.clone(),
+                            sg.uniform_u.as_arg(),
+                            sg.sampling_params.as_arg(),
+                            sg.vocab_to_local_lut.as_arg(),
+                            sg.pre_normed_embed.as_arg(),
+                            self.scratch.attn_input.as_arg(),
+                            self.scratch.pending_injection.as_arg(),
+                            qsa.positions.as_arg(),
+                            sg.chain_tokens_out.as_arg(),
+                            sg.chain_topk_vals_out.as_arg(),
+                            sg.chain_topk_ids_out.as_arg(),
+                            sg.chain_argmax_out.as_arg(),
+                            (step_idx as i32).into(),
+                            src_row.into(),
+                            is_greedy_i32.into(),
+                            mapped_i32.into(),
+                            vocab_size_i32.into(),
+                            vocab_len_i32.into(),
+                            advance_step.into(),
+                            sg.absorb_last_row.as_arg(),
+                            self.scratch.streams_a.as_arg(),
+                            self.tensor(MTP_NORM_HIDDEN)?.as_arg(),
+                            self.scratch.normed.as_arg(),
+                            RMS_EPS.into(),
+                        ];
+                        self.timed(
+                            || topk_cuda::CHAIN_LINK_V4_KERNEL.to_owned(),
+                            || Ok(self.stream.launch(link_fn, link_cfg, &link_args)?),
+                        )?;
+                        fused_hidden_norm = true;
+                    } else {
+                        let (link_name, link_fn, link_cfg) = topk_cuda
+                            .best_device_indirected_chain_link()
+                            .expect("mtp_chain_step_link_v{2,3}_cuda");
+                        let link_args = [
+                            topk_vals_arg.clone(),
+                            topk_ids_arg.clone(),
+                            self.scratch.head_argmax.as_arg(),
+                            id_map.clone(),
+                            sg.uniform_u.as_arg(),
+                            sg.sampling_params.as_arg(),
+                            sg.vocab_to_local_lut.as_arg(),
+                            sg.pre_normed_embed.as_arg(),
+                            self.scratch.attn_input.as_arg(),
+                            self.scratch.pending_injection.as_arg(),
+                            qsa.positions.as_arg(),
+                            sg.chain_tokens_out.as_arg(),
+                            sg.chain_topk_vals_out.as_arg(),
+                            sg.chain_topk_ids_out.as_arg(),
+                            sg.chain_argmax_out.as_arg(),
+                            (step_idx as i32).into(),
+                            src_row.into(),
+                            is_greedy_i32.into(),
+                            mapped_i32.into(),
+                            vocab_size_i32.into(),
+                            vocab_len_i32.into(),
+                            advance_step.into(),
+                            sg.absorb_last_row.as_arg(),
+                            self.scratch.streams_a.as_arg(),
+                        ];
+                        self.timed(
+                            || link_name.to_owned(),
+                            || Ok(self.stream.launch(link_fn, link_cfg, &link_args)?),
+                        )?;
+                    }
                 }
                 Some(absorb_last_row) => {
                     let link_fn = topk_cuda
@@ -9368,32 +9512,34 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
             }
             if step_idx + 1 < draft_count {
-                let first_row = match key.absorb_last_row {
-                    None => 0u64,
-                    Some(row) => {
-                        if step_idx == 0 {
-                            row as u64
-                        } else {
-                            0u64
+                if !fused_hidden_norm {
+                    let first_row = match key.absorb_last_row {
+                        None => 0u64,
+                        Some(row) => {
+                            if step_idx == 0 {
+                                row as u64
+                            } else {
+                                0u64
+                            }
                         }
-                    }
-                };
-                self.launch(
-                    "mtp_hidden_norm",
-                    1,
-                    1,
-                    1,
-                    &[
-                        self.scratch.streams_a.as_arg(),
-                        self.scratch.token_request.as_arg(),
-                        self.scratch.query_starts.as_arg(),
-                        self.tensor(MTP_NORM_HIDDEN)?.as_arg(),
-                        self.scratch.normed.as_arg(),
-                        first_row.into(),
-                        0u64.into(),
-                        RMS_EPS.into(),
-                    ],
-                )?;
+                    };
+                    self.launch(
+                        "mtp_hidden_norm",
+                        1,
+                        1,
+                        1,
+                        &[
+                            self.scratch.streams_a.as_arg(),
+                            self.scratch.token_request.as_arg(),
+                            self.scratch.query_starts.as_arg(),
+                            self.tensor(MTP_NORM_HIDDEN)?.as_arg(),
+                            self.scratch.normed.as_arg(),
+                            first_row.into(),
+                            0u64.into(),
+                            RMS_EPS.into(),
+                        ],
+                    )?;
+                }
                 let staged_one = StagedStep {
                     tokens: 1,
                     qsa_contiguous_full80: false,
@@ -11242,6 +11388,51 @@ impl<'ctx> Layer0Executor<'ctx> {
             )?;
             return Ok(());
         }
+        if self.fast_argmax_cuda
+            && !self.head_topk.get()
+            && let (Some(topk_cuda), Some(splits)) = (
+                &self.topk_cuda,
+                topk_cuda::TopkCudaBackend::splits_for_step(tokens, head_rows),
+            )
+            && topk_cuda.has_argmax()
+        {
+            let split_fn = topk_cuda
+                .argmax_split_function()
+                .expect("lm_argmax_split_cuda");
+            let split_cfg = topk_cuda
+                .argmax_split_config(tokens, splits)
+                .expect("lm_argmax_split_cuda config");
+            let merge_fn = topk_cuda
+                .argmax_merge_function()
+                .expect("lm_argmax_merge_cuda");
+            let merge_cfg = topk_cuda
+                .argmax_merge_config(tokens)
+                .expect("lm_argmax_merge_cuda config");
+            let split_args = [
+                self.scratch.head_logits.as_arg(),
+                topk_cuda.part_keys_buffer().as_arg(),
+                topk_cuda.part_nan_buffer().as_arg(),
+                (head_rows as i32).into(),
+            ];
+            self.timed(
+                || topk_cuda::ARGMAX_SPLIT_KERNEL.to_owned(),
+                || Ok(self.stream.launch(split_fn, split_cfg, &split_args)?),
+            )?;
+            let merge_args = [
+                topk_cuda.part_keys_buffer().as_arg(),
+                topk_cuda.part_nan_buffer().as_arg(),
+                self.scratch.head_argmax.as_arg_at(out_row_offset)?,
+                id_map,
+                (splits as i32).into(),
+                (head_rows as i32).into(),
+                mapped.into(),
+            ];
+            self.timed(
+                || topk_cuda::ARGMAX_MERGE_KERNEL.to_owned(),
+                || Ok(self.stream.launch(merge_fn, merge_cfg, &merge_args)?),
+            )?;
+            return Ok(());
+        }
         self.launch(
             "lm_argmax",
             tokens,
@@ -11883,6 +12074,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         // Decode requests carry <= MAX_TOKENS rows each and the fused kernels
         // index every sequence by query_starts, so any decode batch qualifies;
         // prefill steps (any size since batched prefill) need the final-state-only builds.
+        let mut fused_norm_ran = false;
         if matches!(
             self.gdn_kernels,
             GdnKernels::FusedExact
@@ -11984,23 +12176,64 @@ impl<'ctx> Layer0Executor<'ctx> {
                 (tokens as i64).into(),
             ];
             if let Some(gdn_cuda) = &self.gdn_cuda {
-                let (name, config, function) = if self.decode_slot_stride > MAX_TOKENS {
-                    (
-                        gdn_cuda::RECURRENT_K8_KERNEL,
-                        gdn_cuda.recurrent_k8_config(batch),
-                        gdn_cuda.recurrent_k8_function(),
-                    )
+                if self.gdn_fused_norm
+                    && gdn_cuda.has_recurrent_k8_fused_norm()
+                    && let Some(fn_scratch) = &self.gdn_fused_norm_scratch
+                    && (tokens as usize) <= fn_scratch.max_tokens
+                {
+                    let fused_args = [
+                        self.scratch.decay.as_arg(),
+                        self.scratch.beta.as_arg(),
+                        self.scratch.prepared_q.as_arg(),
+                        self.scratch.prepared_k.as_arg(),
+                        self.scratch.v.as_arg(),
+                        self.scratch.core.as_arg(),
+                        states.recurrent.as_arg(),
+                        states.recurrent.as_arg(),
+                        self.scratch.query_starts.as_arg(),
+                        self.scratch.recurrent_indices.as_arg(),
+                        self.scratch.recurrent_accepted.as_arg(),
+                        (batch as i64).into(),
+                        (tokens as i64).into(),
+                        self.scratch.qkvz.as_arg_at(CONV_DIM)?,
+                        self.tensor(&name("norm.weight"))?.as_arg(),
+                        self.scratch.gated.as_arg(),
+                        fn_scratch.cta_sq.as_arg(),
+                        fn_scratch.cta_done.as_arg(),
+                        RMS_EPS.into(),
+                        (QKVZ_WIDTH as i32).into(),
+                        (self.decode_slot_stride as i32).into(),
+                    ];
+                    self.timed(
+                        || gdn_cuda::RECURRENT_K8_FUSED_NORM_KERNEL.to_owned(),
+                        || {
+                            gdn_cuda.launch_recurrent_k8_fused_norm(
+                                &self.stream,
+                                batch,
+                                &fused_args,
+                            )
+                        },
+                    )?;
+                    fused_norm_ran = true;
                 } else {
-                    (
-                        gdn_cuda::RECURRENT_KERNEL,
-                        gdn_cuda.recurrent_config(batch),
-                        gdn_cuda.recurrent_function(),
-                    )
-                };
-                self.timed(
-                    || name.to_owned(),
-                    || Ok(self.stream.launch(function, config, &prepared_args)?),
-                )?;
+                    let (name, config, function) = if self.decode_slot_stride > MAX_TOKENS {
+                        (
+                            gdn_cuda::RECURRENT_K8_KERNEL,
+                            gdn_cuda.recurrent_k8_config(batch),
+                            gdn_cuda.recurrent_k8_function(),
+                        )
+                    } else {
+                        (
+                            gdn_cuda::RECURRENT_KERNEL,
+                            gdn_cuda.recurrent_config(batch),
+                            gdn_cuda.recurrent_function(),
+                        )
+                    };
+                    self.timed(
+                        || name.to_owned(),
+                        || Ok(self.stream.launch(function, config, &prepared_args)?),
+                    )?;
+                }
             } else {
                 let recurrent = &self.kernels["gdn_recurrent_prepared"];
                 let recurrent = if self.gdn_kernels == GdnKernels::FusedBatch {
@@ -12265,34 +12498,36 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
             }
         }
-        if let Some(gdn_cuda) = self.gdn_cuda.as_ref().filter(|_| self.gdn_decode_fast) {
-            let norm_args = [
-                self.scratch.core.as_arg(),
-                self.scratch.qkvz.as_arg_at(CONV_DIM)?,
-                self.tensor(&name("norm.weight"))?.as_arg(),
-                self.scratch.gated.as_arg(),
-                RMS_EPS.into(),
-                (tokens as i32).into(),
-                (QKVZ_WIDTH as i32).into(),
-            ];
-            self.timed(
-                || gdn_cuda::GATED_RMS_NORM_KERNEL.to_owned(),
-                || gdn_cuda.launch_gated_rms_norm(&self.stream, tokens, &norm_args),
-            )?;
-        } else {
-            self.launch(
-                "gdn_gated_rms_norm",
-                tokens,
-                batch,
-                1,
-                &[
+        if !fused_norm_ran {
+            if let Some(gdn_cuda) = self.gdn_cuda.as_ref().filter(|_| self.gdn_decode_fast) {
+                let norm_args = [
                     self.scratch.core.as_arg(),
                     self.scratch.qkvz.as_arg_at(CONV_DIM)?,
                     self.tensor(&name("norm.weight"))?.as_arg(),
                     self.scratch.gated.as_arg(),
                     RMS_EPS.into(),
-                ],
-            )?;
+                    (tokens as i32).into(),
+                    (QKVZ_WIDTH as i32).into(),
+                ];
+                self.timed(
+                    || gdn_cuda::GATED_RMS_NORM_KERNEL.to_owned(),
+                    || gdn_cuda.launch_gated_rms_norm(&self.stream, tokens, &norm_args),
+                )?;
+            } else {
+                self.launch(
+                    "gdn_gated_rms_norm",
+                    tokens,
+                    batch,
+                    1,
+                    &[
+                        self.scratch.core.as_arg(),
+                        self.scratch.qkvz.as_arg_at(CONV_DIM)?,
+                        self.tensor(&name("norm.weight"))?.as_arg(),
+                        self.scratch.gated.as_arg(),
+                        RMS_EPS.into(),
+                    ],
+                )?;
+            }
         }
         self.set_timing_section(perf::TimingSection::GdnProjection);
         self.gemm(
@@ -16618,6 +16853,34 @@ struct Scratch<'ctx> {
     latest_step: [bool; MAX_REQUESTS],
 }
 
+struct GdnFusedNormScratch<'ctx> {
+    max_tokens: usize,
+    cta_sq: DeviceBuffer<'ctx, f32>,
+    cta_done: DeviceBuffer<'ctx, u32>,
+}
+
+impl<'ctx> GdnFusedNormScratch<'ctx> {
+    fn new(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        max_tokens: usize,
+        v_tiles: usize,
+    ) -> Result<Self, ExecutorError> {
+        let rows = max_tokens.max(1);
+        let cta_sq = ctx.allocate::<f32>(rows * 48 * v_tiles)?;
+        let done_len = rows * 48;
+        let cta_done = ctx.allocate::<u32>(done_len)?;
+        let mut zeros = ctx.allocate_pinned::<u32>(done_len)?;
+        zeros.as_mut_slice()?.fill(0);
+        stream.copy_from_host(&zeros, &cta_done)?;
+        Ok(Self {
+            max_tokens: rows,
+            cta_sq,
+            cta_done,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ScratchConfig {
     layers: usize,
@@ -16626,6 +16889,7 @@ struct ScratchConfig {
     diagnostics: bool,
     fused_gdn: bool,
     gdn_chunk_cuda: bool,
+    gdn_fused_norm: bool,
     small_gemm_fused: bool,
     flat: usize,
     decode_slot_stride: usize,
@@ -16731,6 +16995,11 @@ impl<'ctx> Scratch<'ctx> {
         } else {
             0
         };
+        let gdn_fused_norm_bytes = if cfg.gdn_fused_norm {
+            cfg.max_decode_flat.max(1) * 48 * (16 + 1) * size_of::<u32>()
+        } else {
+            0
+        };
         let four_byte = flat * (10 + 10 + 3 + 10 * 16 + 10)
             + cfg.splitk_partials_elems()
             + MAX_REQUESTS * (1 + 2 * cfg.decode_slot_stride + 1 + 2)
@@ -16741,7 +17010,7 @@ impl<'ctx> Scratch<'ctx> {
             + (outputs * 10).max(1)
             + (outputs * 10).max(1)
             + prepared;
-        2 * bf16 + 4 * four_byte + gdn_chunk_bytes
+        2 * bf16 + 4 * four_byte + gdn_chunk_bytes + gdn_fused_norm_bytes
     }
 
     /// Step-output snapshots are kept for every executed layer (or omitted as 1-element

@@ -87,6 +87,15 @@ __device__ __forceinline__ float4 load_bf16x4_as_f32(const __nv_bfloat16* ptr) {
     return make_float4(f0.x, f0.y, f1.x, f1.y);
 }
 
+__device__ __forceinline__ float4 load_bf16x4_cg_as_f32(const __nv_bfloat16* ptr) {
+    const uint2 raw = __ldcg(reinterpret_cast<const uint2*>(ptr));
+    const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
+    const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
+    const float2 f0 = __bfloat1622float2(lo);
+    const float2 f1 = __bfloat1622float2(hi);
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
 template <bool STREAMING>
 __device__ __forceinline__ void store_f32x4(float* ptr, float4 val) {
     if constexpr (STREAMING) {
@@ -537,6 +546,263 @@ void gdn_recurrent_warp_k8(
         8>(
         decay, beta, q, k, v, o, h0, ht,
         cu_seqlens, ssm_state_indices, num_accepted_tokens, N, T);
+}
+
+// Wave D10c (Q50): Fused GDN decode/MTP recurrence + last-CTA epilogue gated RMSNorm.
+// Keeps full V_TILES = 16 CTAs/head (768 CTAs at batch=1) for full SM80 occupancy.
+// Each CTA writes its 8 output elements to `o` (`core`, L2-hot) and its 8-element partial
+// sum-of-squares to `cta_sq_ptr[(tok * 48 + head) * V_TILES + v_tile]`, executes
+// `__threadfence()`, and increments `cta_done_ptr[tok * 48 + head]`.
+// The V_TILES-th arriving CTA resets `cta_done_ptr[...]` to 0 (self-cleaning!), sums
+// `cta_sq` in fixed deterministic order via L2-coherent `__ldcg`, computes
+// `rsqrtf(sum_sq / 128.0f + eps)`, and runs the 1-warp gated RMSNorm (`o * inv_rms * w * sigmoid(z)`)
+// directly on L2-hot `core`, eliminating all 36 `gdn_gated_rms_norm_cuda` launches/round.
+//
+// Zero dynamic shared memory, 0 B stack/spills. Supports both k5 and k8 via `indices_seq_stride`.
+extern "C" __global__ __launch_bounds__(GDN_DECODE_WARPS_PER_BLOCK * 32)
+void gdn_recurrent_warp_k8_fused_norm(
+    const float* __restrict__ decay,
+    const float* __restrict__ beta,
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ o,
+    const float* h0,  // May alias ht (states.recurrent); do not __restrict__.
+    float* ht,
+    const int32_t* __restrict__ cu_seqlens,
+    const int32_t* __restrict__ ssm_state_indices,
+    const int32_t* __restrict__ num_accepted_tokens,
+    int64_t N,
+    int64_t T,
+    const __nv_bfloat16* __restrict__ z_ptr,
+    const __nv_bfloat16* __restrict__ weight_ptr,
+    __nv_bfloat16* __restrict__ gated_out_ptr,
+    float* __restrict__ cta_sq_ptr,
+    uint32_t* __restrict__ cta_done_ptr,
+    float eps,
+    int32_t qkvz_stride,
+    int32_t indices_seq_stride) {
+    (void)T;
+    constexpr int L = GDN_DECODE_LANES_PER_ROW;
+    constexpr int R_V = GDN_DECODE_R_V;
+    constexpr int WARPS_PER_BLOCK = GDN_DECODE_WARPS_PER_BLOCK;
+    constexpr bool STREAMING = GDN_STREAMING_STORE != 0;
+    constexpr int GROUPS_PER_WARP = 32 / L;
+    constexpr int SUBWARPS_PER_BLOCK = WARPS_PER_BLOCK * GROUPS_PER_WARP;
+    constexpr int ROWS_PER_BLOCK = SUBWARPS_PER_BLOCK * R_V;
+    constexpr int V_TILES = GDN_V / ROWS_PER_BLOCK;
+    constexpr int VEC_COUNT = GDN_K / (L * 4);
+    constexpr int VEC_STRIDE = L * 4;
+    static_assert(GDN_V % ROWS_PER_BLOCK == 0, "GDN_V must be divisible by ROWS_PER_BLOCK");
+
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane_in_row = lane & (L - 1);
+    const int group_in_warp = lane / L;
+    const int v_tile = static_cast<int>(blockIdx.x);
+    const int v_base =
+        ((v_tile * WARPS_PER_BLOCK + warp_id) * GROUPS_PER_WARP + group_in_warp) * R_V;
+    const int i_nh = static_cast<int>(blockIdx.y);
+    const int i_n = i_nh / GDN_HV;
+    const int i_hv = i_nh % GDN_HV;
+    const int i_h = i_hv / GDN_GROUP;
+
+    if (static_cast<int64_t>(i_n) >= N || v_tile >= V_TILES) {
+        return;
+    }
+
+    const int64_t bos = static_cast<int64_t>(cu_seqlens[i_n]);
+    const int64_t eos = static_cast<int64_t>(cu_seqlens[i_n + 1]);
+    const int64_t seq_len = eos - bos;
+    if (seq_len <= 0) {
+        return;
+    }
+
+    const int64_t stride_idx = static_cast<int64_t>(indices_seq_stride);
+    const int64_t init_tok = static_cast<int64_t>(num_accepted_tokens[i_n]) - 1;
+    const int64_t state_idx = static_cast<int64_t>(
+        ssm_state_indices[static_cast<int64_t>(i_n) * stride_idx + init_tok]);
+    if (state_idx <= 0) {
+        return;
+    }
+
+    __shared__ float s_part_sq[SUBWARPS_PER_BLOCK];
+    __shared__ int s_is_last;
+
+    const int64_t lane_k_off = static_cast<int64_t>(lane_in_row) * 4;
+    const int64_t head_v_k_off =
+        static_cast<int64_t>(i_hv) * GDN_HEAD_STATE_STRIDE +
+        static_cast<int64_t>(v_base) * GDN_K + lane_k_off;
+    const float* h0_base = h0 + state_idx * GDN_STATE_STRIDE + head_v_k_off;
+
+    float4 h[R_V][VEC_COUNT];
+    #pragma unroll
+    for (int r = 0; r < R_V; ++r) {
+        #pragma unroll
+        for (int c = 0; c < VEC_COUNT; ++c) {
+            h[r][c] = *reinterpret_cast<const float4*>(
+                h0_base + static_cast<int64_t>(r) * GDN_K + c * VEC_STRIDE);
+        }
+    }
+
+    const float* p_q = q + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
+    const float* p_k = k + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
+    const __nv_bfloat16* p_v = v + (bos * GDN_HV + i_hv) * GDN_V + v_base;
+    __nv_bfloat16* p_o = o + (bos * GDN_HV + i_hv) * GDN_V + v_base;
+    const float* p_decay = decay + bos * GDN_HV + i_hv;
+    const float* p_beta = beta + bos * GDN_HV + i_hv;
+
+    for (int64_t i_t = 0; i_t < seq_len; ++i_t) {
+        const float decay_val = *p_decay;
+        const float beta_val = *p_beta;
+        float v_vals[R_V];
+        float o_acc[R_V];
+
+        float4 vec[VEC_COUNT];
+        #pragma unroll
+        for (int c = 0; c < VEC_COUNT; ++c) {
+            vec[c] = *reinterpret_cast<const float4*>(p_k + c * VEC_STRIDE);
+        }
+        load_v_rows<R_V>(p_v, v_vals);
+
+        float kv_dot[R_V];
+        #pragma unroll
+        for (int r = 0; r < R_V; ++r) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < VEC_COUNT; ++c) {
+                h[r][c].x *= decay_val;
+                h[r][c].y *= decay_val;
+                h[r][c].z *= decay_val;
+                h[r][c].w *= decay_val;
+                acc = fmaf(h[r][c].x, vec[c].x,
+                      fmaf(h[r][c].y, vec[c].y,
+                      fmaf(h[r][c].z, vec[c].z,
+                      fmaf(h[r][c].w, vec[c].w, acc))));
+            }
+            kv_dot[r] = acc;
+        }
+        subwarp_reduce_sum_rows<L, R_V>(kv_dot);
+
+        #pragma unroll
+        for (int r = 0; r < R_V; ++r) {
+            const float dv = (v_vals[r] - kv_dot[r]) * beta_val;
+            #pragma unroll
+            for (int c = 0; c < VEC_COUNT; ++c) {
+                h[r][c].x = fmaf(dv, vec[c].x, h[r][c].x);
+                h[r][c].y = fmaf(dv, vec[c].y, h[r][c].y);
+                h[r][c].z = fmaf(dv, vec[c].z, h[r][c].z);
+                h[r][c].w = fmaf(dv, vec[c].w, h[r][c].w);
+            }
+        }
+
+        #pragma unroll
+        for (int c = 0; c < VEC_COUNT; ++c) {
+            vec[c] = *reinterpret_cast<const float4*>(p_q + c * VEC_STRIDE);
+        }
+
+        #pragma unroll
+        for (int r = 0; r < R_V; ++r) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < VEC_COUNT; ++c) {
+                acc = fmaf(h[r][c].x, vec[c].x,
+                      fmaf(h[r][c].y, vec[c].y,
+                      fmaf(h[r][c].z, vec[c].z,
+                      fmaf(h[r][c].w, vec[c].w, acc))));
+            }
+            o_acc[r] = acc;
+        }
+        subwarp_reduce_sum_rows<L, R_V>(o_acc);
+
+        if (lane_in_row == 0) {
+            store_o_rows<R_V>(p_o, o_acc);
+            float local_sq = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < R_V; ++r) {
+                const float c_bf = __bfloat162float(__float2bfloat16_rn(o_acc[r]));
+                local_sq = fmaf(c_bf, c_bf, local_sq);
+            }
+            s_part_sq[warp_id * GROUPS_PER_WARP + group_in_warp] = local_sq;
+        }
+        __syncthreads();
+
+        const int64_t tok = bos + i_t;
+        const int64_t slot_head = tok * GDN_HV + i_hv;
+        if (threadIdx.x == 0) {
+            float tile_sq = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < SUBWARPS_PER_BLOCK; ++s) {
+                tile_sq += s_part_sq[s];
+            }
+            cta_sq_ptr[slot_head * V_TILES + v_tile] = tile_sq;
+            __threadfence();
+            const uint32_t arrived = atomicAdd(&cta_done_ptr[slot_head], 1u) + 1u;
+            const int last = (arrived == static_cast<uint32_t>(V_TILES)) ? 1 : 0;
+            if (last != 0) {
+                cta_done_ptr[slot_head] = 0u;
+            }
+            s_is_last = last;
+        }
+        __syncthreads();
+
+        if (s_is_last != 0) {
+            if (warp_id == 0) {
+                float inv_rms = 0.0f;
+                if (lane == 0) {
+                    float sum_sq = 0.0f;
+                    const float* tile_sq_base = cta_sq_ptr + slot_head * V_TILES;
+                    #pragma unroll
+                    for (int t = 0; t < V_TILES; ++t) {
+                        sum_sq += __ldcg(tile_sq_base + t);
+                    }
+                    inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(GDN_V)) + eps);
+                }
+                inv_rms = __shfl_sync(0xffffffffu, inv_rms, 0);
+
+                const int col = lane * 4;
+                const float4 c = load_bf16x4_cg_as_f32(
+                    o + (tok * GDN_HV + i_hv) * GDN_V + col);
+                const float4 z = load_bf16x4_as_f32(
+                    z_ptr + tok * static_cast<int64_t>(qkvz_stride) +
+                    static_cast<int64_t>(i_hv) * GDN_V + col);
+                const float4 w = load_bf16x4_as_f32(weight_ptr + col);
+
+                float out_vals[4];
+                out_vals[0] = (c.x * inv_rms * w.x) * (1.0f / (1.0f + expf(-z.x)));
+                out_vals[1] = (c.y * inv_rms * w.y) * (1.0f / (1.0f + expf(-z.y)));
+                out_vals[2] = (c.z * inv_rms * w.z) * (1.0f / (1.0f + expf(-z.z)));
+                out_vals[3] = (c.w * inv_rms * w.w) * (1.0f / (1.0f + expf(-z.w)));
+
+                store_o_rows<4>(
+                    gated_out_ptr + tok * GDN_VALUE_DIM +
+                        static_cast<int64_t>(i_hv) * GDN_V + col,
+                    out_vals);
+            }
+            __syncthreads();
+        }
+
+        const int64_t final_state_idx = static_cast<int64_t>(
+            ssm_state_indices[static_cast<int64_t>(i_n) * stride_idx + i_t]);
+        if (final_state_idx > 0) {
+            float* ht_base = ht + final_state_idx * GDN_STATE_STRIDE + head_v_k_off;
+            #pragma unroll
+            for (int r = 0; r < R_V; ++r) {
+                #pragma unroll
+                for (int c = 0; c < VEC_COUNT; ++c) {
+                    store_f32x4<STREAMING>(
+                        ht_base + static_cast<int64_t>(r) * GDN_K + c * VEC_STRIDE, h[r][c]);
+                }
+            }
+        }
+
+        p_q += GDN_H * GDN_K;
+        p_k += GDN_H * GDN_K;
+        p_v += GDN_HV * GDN_V;
+        p_o += GDN_HV * GDN_V;
+        p_decay += GDN_HV;
+        p_beta += GDN_HV;
+    }
 }
 
 namespace {

@@ -509,13 +509,18 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let prefill_chunk = arguments.engine.prefill_chunk;
             let mtp = drafts;
             let mtp_c1_drafts = arguments.engine.mtp_c1_drafts;
+            let mtp_c1_adaptive_ema = arguments.engine.mtp_c1_adaptive_ema;
             let adaptive_mtp = arguments.engine.adaptive_mtp_config();
             let prefill_overlap = arguments.engine.pp_overlap_prefill;
             let slots = arguments.engine.slots();
             eprintln!(
                 "batched serving: dp {dp}, up to {max_batch} concurrent requests/replica, overlap prefill {prefill_overlap}, overlap mixed {overlap_mixed_turns}, MTP/DSpark drafts {mtp}{}, adaptive MTP {}{}, pipeline MTP {pipeline_mtp}, rebalance groups {rebalance_groups}, prefix cache {prefix_cache}",
                 mtp_c1_drafts
-                    .map(|c1| format!(" (c1={c1})"))
+                    .map(|c1| if mtp_c1_adaptive_ema {
+                        format!(" (c1={c1}, ema)")
+                    } else {
+                        format!(" (c1={c1})")
+                    })
                     .unwrap_or_default(),
                 adaptive_mtp.is_some(),
                 adaptive_mtp
@@ -544,6 +549,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                     FakeBatchBackend {
                                         mtp,
                                         c1_draft_count: mtp_c1_drafts,
+                                        c1_adaptive_ema: mtp_c1_adaptive_ema,
                                         adaptive_mtp,
                                         draft_sampling,
                                         mtp_pipeline: pipeline_mtp,
@@ -781,7 +787,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
             config.mtp,
             config
                 .mtp_c1_drafts
-                .map(|c1| format!(" (c1={c1})"))
+                .map(|c1| if config.mtp_c1_adaptive_ema {
+                    format!(" (c1={c1}, ema)")
+                } else {
+                    format!(" (c1={c1})")
+                })
                 .unwrap_or_default(),
             config.adaptive_mtp,
             config

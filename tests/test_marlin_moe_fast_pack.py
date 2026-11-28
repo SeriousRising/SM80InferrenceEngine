@@ -108,6 +108,10 @@ class MarlinMoeFastPackTest(unittest.TestCase):
         self.assertEqual(marlin_moe_fast.kernel_cache_size(128, 128, 3), 43_264)
         self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 128, 3), 21_760)
         self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 64, 3), 14_080)
+        # Wave D10a: ZERO_LOCK_DP m8 kernels trim A staging to moe_block_size = 8 rows,
+        # use 1-byte FP8 scales, and offset sh_new by 128 B (matching marlin_template.h).
+        self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 64, 3, 8, True), 10_112)
+        self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 128, 3, 8, True), 17_024)
         self.assertEqual(marlin_moe_fast.kernel_cache_size(128, 64, 3), 27_904)
         self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 256, 3), 37_120)
 

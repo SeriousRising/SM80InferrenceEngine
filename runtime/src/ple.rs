@@ -19,13 +19,14 @@ use crate::host_tensors::{HostTensorRef, HostTensors, prefetch_mapped, touch_map
 use crate::reference::{decode_bf16, decode_fp8_e4m3};
 
 /// Minimum token count before [`PleGatherPool::stage_embed_and_ple_parallel`] wakes helper
-/// threads: `c1` (`1..=5` tokens) stays 100% inline on the calling thread with zero condvar
-/// wakeups, while `c8`/`c16` decode and prefill chunks run in one single-wake dispatch.
-pub const PARALLEL_TOKEN_THRESHOLD: usize = 8;
+/// threads: `c1` (`1..=8` tokens, up to `--mtp-c1-drafts 7` verify `M=8`) stays 100% inline on
+/// the calling thread with zero condvar wakeups, while `c2+` decode (`>= 10` tokens) and prefill
+/// chunks run in one single-wake dispatch.
+pub const PARALLEL_TOKEN_THRESHOLD: usize = 9;
 
 /// Minimum PLE row count before [`PleGatherPool::gather_dequant_parallel_with`] wakes helper
-/// threads (`8` tokens x `8` heads = `64` rows).
-pub const PARALLEL_PLE_ROW_THRESHOLD: usize = 64;
+/// threads (`9` tokens x `8` heads = `72` rows, keeping `c1` `M=8` verify inline).
+pub const PARALLEL_PLE_ROW_THRESHOLD: usize = 72;
 
 /// Maximum background `ple-prefetch-*` threads (capped at 2 so speculative page-in
 /// never contends with GPU 1's drafter/commit threads).
