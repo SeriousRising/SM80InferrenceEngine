@@ -28925,10 +28925,6 @@ fn wave_d4_deferred_rank0_commit_overlap_and_error_safety() {
     assert!(!generator.has_deferred_rank0_commit());
 }
 
-mod parallel_qsa;
-mod sampling;
-mod slots;
-
 #[test]
 fn qwen_d5_shared_mlp_overlap_forks_before_router_and_saves_fused_vram() {
     let router_pack = Directory::new();

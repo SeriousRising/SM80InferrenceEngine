@@ -4820,7 +4820,6 @@ fn wave_d2_mtp_single_graph_v5_1row_absorb_slice_and_v3_link() {
     }
 }
 
-
 #[test]
 fn wave_d3_mtp_reuse_qsa_selection_deep_context_skips_scores_and_select_and_copies_row() {
     mock::reset();
