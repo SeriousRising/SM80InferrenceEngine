@@ -372,12 +372,23 @@ fn thinking_budget(
         .map_err(|reason| format!("--thinking-budget cannot be applied: {reason}"))?;
     let open = open_id_for(format, tokenizer)
         .map_err(|reason| format!("--thinking-budget cannot be applied: {reason}"))?;
-    eprintln!("thinking budget: on; {tokens} reply tokens, close token id {close}, open={open:?}");
-    Ok(Some(ThinkingBudget {
-        tokens,
-        close,
-        open,
-    }))
+    let budget = match (format, open) {
+        (ReplyFormat::Inkling2, Some(open)) => {
+            let ids = sm80_runtime::serve::inkling2::Inkling2TokenIds::resolve(tokenizer)
+                .ok_or_else(|| {
+                    "--thinking-budget cannot be applied: missing Inkling-2 reasoning markers"
+                        .to_owned()
+                })?;
+            ThinkingBudget::with_open_and_exits(tokens, open, close, ids.exit_ids())
+        }
+        (_, Some(open)) => ThinkingBudget::with_open(tokens, open, close),
+        (_, None) => ThinkingBudget::qwen(tokens, close),
+    };
+    eprintln!(
+        "thinking budget: on; {tokens} reply tokens, close token id {close}, open={open:?}, exits={:?}",
+        budget.exit_ids()
+    );
+    Ok(Some(budget))
 }
 
 /// Starts both persistent tokenizer helpers concurrently with `load_engine`

@@ -15156,10 +15156,11 @@ fn batched_mtp_request_at_the_context_limit_finishes() {
     // No EOS id is ever produced by the mock (argmax 0), and mock drafts are
     // 0 too, so every round accepts all K drafts.
     let mut engine = BatchedScheduler::new(backend, 2, 80, CONTEXT, vec![-1]);
-    // 6 + 52 + 6 = 64 and (52 - 1) % (K + 1) == 1: the last round has one
-    // token of budget left, so its draft chain wastes the most positions.
-    let prompt: Vec<i64> = vec![1, 2, 3, 4, 5, 6];
-    let reserve = K.max(2 * K - 2);
+    // 9 + 52 + 3 = 64 and (52 - 1) % (K + 1) == 1: the last round has one
+    // token of budget left, reaches exact context 64 during verify, and skips
+    // the next draft chain upon completing.
+    let prompt: Vec<i64> = vec![1, 2, 3, 4, 5, 6, 1, 2, 3];
+    let reserve = K - 1;
     let max_tokens = CONTEXT - prompt.len() - reserve;
     assert!(engine.validate(prompt.len(), max_tokens + 1).is_err());
     engine.submit(1, prompt, max_tokens).unwrap();
@@ -16363,7 +16364,7 @@ mod overlap_prefill {
         let prefix = ids(13, 2);
         let member = |tail: &[i64]| [prefix.as_slice(), tail].concat();
         let scenarios: [(&str, Vec<(usize, Act)>); 3] = [
-            ("long", vec![(0, Act::Submit(1, ids(23, 0), 3))]),
+            ("long", vec![(0, Act::Submit(1, ids(23, 0), 5))]),
             (
                 "mixed",
                 vec![

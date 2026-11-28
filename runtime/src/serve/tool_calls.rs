@@ -243,10 +243,16 @@ pub struct ToolCallStream {
     tools: Vec<Value>,
     held: String,
     in_block: bool,
+    /// Byte offset inside `held` from which the next `CLOSE` scan resumes
+    /// while `in_block` is true (always a UTF-8 char boundary, retaining at
+    /// least `CLOSE.len() - 1` overlap bytes for markers split across pushes).
+    scan_cursor: usize,
     /// Held whitespace is still a separator: no other text since the
     /// start or the last parsed block.
     separator: bool,
     calls: usize,
+    #[cfg(test)]
+    scanned_bytes: usize,
 }
 
 fn content(pieces: &mut Vec<Piece>, text: String) {
@@ -264,8 +270,11 @@ impl ToolCallStream {
             tools,
             held: String::new(),
             in_block: false,
+            scan_cursor: 0,
             separator: true,
             calls: 0,
+            #[cfg(test)]
+            scanned_bytes: 0,
         }
     }
 
@@ -276,11 +285,24 @@ impl ToolCallStream {
             if self.in_block {
                 // A value may contain `</tool_call>`; the block's own
                 // one follows `</function>`.
-                let end = self.held.match_indices(CLOSE).find_map(|(at, _)| {
-                    let before = self.held[..at].trim_end();
-                    before.ends_with(FUNCTION_END).then_some(at + CLOSE.len())
-                });
+                let start = self.scan_cursor;
+                #[cfg(test)]
+                {
+                    self.scanned_bytes += self.held.len() - start;
+                }
+                let end = self.held[start..]
+                    .match_indices(CLOSE)
+                    .find_map(|(rel, _)| {
+                        let at = start + rel;
+                        let before = self.held[..at].trim_end();
+                        before.ends_with(FUNCTION_END).then_some(at + CLOSE.len())
+                    });
                 let Some(end) = end else {
+                    let next = self
+                        .held
+                        .len()
+                        .saturating_sub(CLOSE.len().saturating_sub(1));
+                    self.scan_cursor = self.held.floor_char_boundary(next);
                     break;
                 };
                 let call = parse_block(&self.held[..end], &self.tools);
@@ -298,6 +320,7 @@ impl ToolCallStream {
                     None => content(&mut pieces, head),
                 }
                 self.in_block = false;
+                self.scan_cursor = 0;
                 continue;
             }
             if self.separator {
@@ -315,6 +338,7 @@ impl ToolCallStream {
                     let rest = self.held.split_off(at);
                     content(&mut pieces, std::mem::replace(&mut self.held, rest));
                     self.in_block = true;
+                    self.scan_cursor = 0;
                 }
                 None => {
                     // `get`: the mark is three bytes, not every length is a cut.
@@ -337,6 +361,8 @@ impl ToolCallStream {
     /// The reply ended: whatever is still held is content.
     pub fn finish(&mut self) -> Vec<Piece> {
         let held = std::mem::take(&mut self.held);
+        self.in_block = false;
+        self.scan_cursor = 0;
         let mut pieces = Vec::new();
         if !(self.separator && self.calls > 0 && held.trim().is_empty()) {
             content(&mut pieces, held);
@@ -1047,5 +1073,86 @@ mod tests {
             }
         }
         assert!(HeaderIds::read(&mut Old).is_err());
+    }
+
+    #[test]
+    fn streaming_tool_call_handles_split_close_markers_and_scans_linearly() {
+        // 1) Split closing markers across every char boundary (including a false `</tool_call>`
+        //    inside the value and multibyte UTF-8 right before `</function>\n</tool_call>`).
+        let payload = format!(
+            "{OPEN}\n<function=get_weather>\n<parameter=city>\ncafé😀 {CLOSE} still inside\n</parameter>\n</function>\n{CLOSE}"
+        );
+        let close_start = payload.rfind("</function>").unwrap();
+        for split in close_start..payload.len() {
+            if !payload.is_char_boundary(split) {
+                continue;
+            }
+            let (left, right) = payload.split_at(split);
+            let (text, calls) = collect(&[left, right]);
+            assert!(
+                text.is_empty(),
+                "unexpected leftover content at split {split}: {text:?}"
+            );
+            assert_eq!(calls.len(), 1, "missing call at split {split}");
+            assert_eq!(calls[0].0, "get_weather");
+            assert_eq!(calls[0].1["city"], "café😀 </tool_call> still inside");
+        }
+
+        // Also split right inside the 3-byte MARK prefix + ASCII tail of CLOSE one char at a time.
+        let tail_chars: Vec<String> = payload[close_start..]
+            .chars()
+            .map(|c| c.to_string())
+            .collect();
+        let mut pushes: Vec<&str> = vec![&payload[..close_start]];
+        pushes.extend(tail_chars.iter().map(String::as_str));
+        let (text, calls) = collect(&pushes);
+        assert!(text.is_empty());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "get_weather");
+
+        // 2) 65,536-byte argument delivered in 8,192 fragments of 8 bytes must scan in O(N)
+        //    total bytes (instead of ~268.9 MB quadratically) and parse intact.
+        let write_tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string"}
+                    }
+                }
+            }
+        })];
+        let mut stream = ToolCallStream::new(write_tools);
+        let mut all_pieces = Vec::new();
+        all_pieces.extend(stream.push(&format!(
+            "{OPEN}\n<function=write_file>\n<parameter=content>\n"
+        )));
+        let chunk = "abcdefgh";
+        let fragments = 8192usize;
+        for _ in 0..fragments {
+            all_pieces.extend(stream.push(chunk));
+        }
+        let scanned_before_close = stream.scanned_bytes;
+        all_pieces.extend(stream.push(&format!("\n</parameter>\n</function>\n{CLOSE}")));
+        all_pieces.extend(stream.finish());
+
+        assert!(
+            scanned_before_close < 512_000,
+            "expected O(N) scan bytes across {fragments} fragments, got {scanned_before_close}"
+        );
+        assert_eq!(all_pieces.len(), 1);
+        match &all_pieces[0] {
+            Piece::Call(call) => {
+                assert_eq!(call.name, "write_file");
+                let parsed: Value = serde_json::from_str(&call.arguments).unwrap();
+                assert_eq!(
+                    parsed["content"].as_str().unwrap().len(),
+                    fragments * chunk.len()
+                );
+            }
+            other => panic!("expected ToolCall piece, got {other:?}"),
+        }
     }
 }

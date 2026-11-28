@@ -16,9 +16,9 @@ use crate::cuda::{Context, CublasLtTuning};
 use crate::execution_package::{ExecutionPackage, ExecutionShape, PackageError, ValidatedPackage};
 use crate::executor::dspark::DSPARK_MAX_DRAFTS;
 use crate::executor::generate::{
-    BatchedGenerator, BatchedRequest, BatchedVerifyTiming, MtpPipelineFinish, PeerAccess,
-    PendingVerify, PpPayloadMode, PpPeerRequest, PrefillAbsorb, PrefillStepInput, TwoRankGenerator,
-    absorb_prefill, draft_with_async_prefetch,
+    BatchedGenerator, BatchedRequest, BatchedVerifyTiming, MtpDraftStop, MtpPipelineFinish,
+    PeerAccess, PendingVerify, PpPayloadMode, PpPeerRequest, PrefillAbsorb, PrefillStepInput,
+    TwoRankGenerator, absorb_prefill, draft_with_async_prefetch,
 };
 use crate::executor::inkling2::MAX_STEP_TOKENS_LIMIT as MAX_INKLING2_STEP_TOKENS;
 use crate::executor::inkling2::{Inkling2KernelDirs, MAX_SLOTS_LIMIT as INKLING2_MAX_SLOTS};
@@ -2708,6 +2708,23 @@ pub trait Engine {
         eos_ids: &[i64],
         emit: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<GenerateOutcome, ApiError>;
+
+    /// Like [`Self::generate`], also consulting `should_abort` at safe
+    /// inter-chunk prefill boundaries so a disconnected client stops occupying
+    /// the serial worker through a long prompt prefill.
+    fn generate_with_cancel(
+        &mut self,
+        prompt_ids: &[i64],
+        max_tokens: usize,
+        eos_ids: &[i64],
+        emit: &mut dyn FnMut(&[i32]) -> bool,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> Result<GenerateOutcome, ApiError> {
+        if should_abort() {
+            return Ok(GenerateOutcome::Aborted);
+        }
+        self.generate(prompt_ids, max_tokens, eos_ids, emit)
+    }
 }
 
 /// The native two-rank engine behind [`Engine`]: the `sm80-generate`
@@ -2721,6 +2738,39 @@ pub struct NativeEngine {
     pp_overlap_prefill: bool,
     max_context: usize,
     dirty: bool,
+}
+
+/// Executes non-overlapped serial prompt chunks, checking `should_abort`
+/// before each chunk and before drafter absorb/drafting so a disconnected
+/// client aborts cleanly between chunks without occupying the serial worker
+/// for the rest of a long prefill.
+fn run_serial_prefill_chunks<Ctx, Step, RunChunk, Absorb>(
+    ctx: &mut Ctx,
+    chunks: &[&[i64]],
+    should_abort: &mut dyn FnMut() -> bool,
+    mut run_chunk: RunChunk,
+    mut absorb: Absorb,
+) -> Result<Option<Step>, ApiError>
+where
+    RunChunk: FnMut(&mut Ctx, usize, &[i64]) -> Result<Step, ApiError>,
+    Absorb: FnMut(&mut Ctx, usize, &[i64], bool, &Step) -> Result<(), ApiError>,
+{
+    let mut last_step = None;
+    for (index, chunk) in chunks.iter().enumerate() {
+        if should_abort() {
+            return Ok(None);
+        }
+        let step = run_chunk(ctx, index, chunk)?;
+        let is_last = index + 1 == chunks.len();
+        if should_abort() {
+            return Ok(None);
+        }
+        absorb(ctx, index, chunk, is_last, &step)?;
+        if is_last {
+            last_step = Some(step);
+        }
+    }
+    Ok(last_step)
 }
 
 impl NativeEngine {
@@ -2742,9 +2792,13 @@ impl NativeEngine {
         max_tokens: usize,
         eos_ids: &[i64],
         emit: &mut dyn FnMut(&[i32]) -> bool,
+        should_abort: &mut dyn FnMut() -> bool,
     ) -> Result<GenerateOutcome, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
         self.validate(prompt_ids.len(), max_tokens)?;
+        if should_abort() {
+            return Ok(GenerateOutcome::Aborted);
+        }
         if self.dirty {
             self.generator.reset().map_err(internal)?;
             if let Some(drafter) = self.drafter.as_mut() {
@@ -2755,77 +2809,86 @@ impl NativeEngine {
         self.dirty = true;
 
         let mut generated = 0usize;
-        let mut stopped = false;
         let mut drafts: Vec<i32> = Vec::new();
         let chunks: Vec<&[i64]> = prompt_ids.chunks(self.prefill_chunk).collect();
-        let mut last_token = 0i32;
-        if self.pp_overlap_prefill {
-            let prefill = self
+        let (mut last_token, mut stopped) = if self.pp_overlap_prefill {
+            let Some(prefill) = self
                 .generator
-                .run_prefill_overlap_release_multi(
+                .run_prefill_overlap_release_multi_cancellable(
                     prompt_ids,
                     self.prefill_chunk,
                     self.drafter.as_mut(),
                     self.mtp,
                     max_tokens > 1,
+                    should_abort,
                 )
-                .map_err(internal)?;
+                .map_err(internal)?
+            else {
+                return Ok(GenerateOutcome::Aborted);
+            };
             drafts = prefill.drafts;
-            last_token = prefill
+            let token = prefill
                 .chunks
                 .last()
                 .ok_or_else(|| ApiError::internal("overlapped prefill returned no chunks"))?
                 .step
                 .next_token;
             generated += 1;
-            if !emit(&[last_token]) {
+            if !emit(&[token]) {
                 return Ok(GenerateOutcome::Aborted);
             }
-            stopped = eos_ids.contains(&i64::from(last_token));
+            (token, eos_ids.contains(&i64::from(token)))
         } else {
-            for (index, chunk) in chunks.iter().enumerate() {
-                let step = self
-                    .generator
-                    .run_prompt_chunk(chunk.to_vec())
-                    .map_err(internal)?;
-                let is_last = index + 1 == chunks.len();
-                if let Some(drafter) = self.drafter.as_mut() {
-                    let mut next_ids: Vec<i64> = chunk[1..].to_vec();
-                    next_ids.push(if is_last {
-                        i64::from(step.next_token)
-                    } else {
-                        chunks[index + 1][0]
-                    });
-                    if is_last && max_tokens > 1 {
-                        let generator = &self.generator;
-                        let first = step.next_token;
-                        let round = drafter
-                            .draft_after_prompt_with_hook(
-                                &next_ids,
-                                &step.multi_bf16,
-                                self.mtp,
-                                &mut |drafts_so_far| {
-                                    generator.prefetch_rank0_verify(i64::from(first), drafts_so_far)
-                                },
-                            )
-                            .map_err(internal)?;
-                        drafts = round.drafts;
-                    } else {
-                        drafter
-                            .absorb(&next_ids, &step.multi_bf16)
-                            .map_err(internal)?;
+            let drafter = &mut self.drafter;
+            let mtp = self.mtp;
+            let Some(step) = run_serial_prefill_chunks(
+                &mut self.generator,
+                &chunks,
+                should_abort,
+                |generator, _index, chunk| {
+                    generator.run_prompt_chunk(chunk.to_vec()).map_err(internal)
+                },
+                |generator, index, chunk, is_last, step| {
+                    if let Some(drafter) = drafter.as_mut() {
+                        let mut next_ids: Vec<i64> = chunk[1..].to_vec();
+                        next_ids.push(if is_last {
+                            i64::from(step.next_token)
+                        } else {
+                            chunks[index + 1][0]
+                        });
+                        if is_last && max_tokens > 1 {
+                            let first = step.next_token;
+                            let round = drafter
+                                .draft_after_prompt_with_hook(
+                                    &next_ids,
+                                    &step.multi_bf16,
+                                    mtp,
+                                    &mut |drafts_so_far| {
+                                        generator
+                                            .prefetch_rank0_verify(i64::from(first), drafts_so_far)
+                                    },
+                                )
+                                .map_err(internal)?;
+                            drafts = round.drafts;
+                        } else {
+                            drafter
+                                .absorb(&next_ids, &step.multi_bf16)
+                                .map_err(internal)?;
+                        }
                     }
-                }
-                if is_last {
-                    last_token = step.next_token;
-                    generated += 1;
-                    if !emit(&[last_token]) {
-                        return Ok(GenerateOutcome::Aborted);
-                    }
-                    stopped = eos_ids.contains(&i64::from(last_token));
-                }
+                    Ok(())
+                },
+            )?
+            else {
+                return Ok(GenerateOutcome::Aborted);
+            };
+            let token = step.next_token;
+            generated += 1;
+            if !emit(&[token]) {
+                return Ok(GenerateOutcome::Aborted);
             }
-        }
+            (token, eos_ids.contains(&i64::from(token)))
+        };
 
         if let Some(drafter) = self.drafter.as_mut() {
             while generated < max_tokens && !stopped {
@@ -2888,6 +2951,20 @@ impl NativeEngine {
     }
 }
 
+/// Speculative KV positions touched past `prompt_tokens + max_tokens` by MTP.
+/// A 1-token reply skips drafting and runs zero verify rounds (`reserve = 0`);
+/// with `max_tokens >= 2` and `max_drafts = K >= 1`, the final verify round at
+/// `generated <= max_tokens - 1` steps `1 + K` tokens reaching
+/// `prompt_tokens + max_tokens + K - 1` total positions, and skips the next
+/// draft chain when completing.
+pub(crate) fn mtp_context_reserve(max_tokens: usize, max_drafts: usize) -> usize {
+    if max_tokens <= 1 || max_drafts == 0 {
+        0
+    } else {
+        max_drafts - 1
+    }
+}
+
 /// Refuses a request whose prompt, cap and `reserve` (positions MTP steps
 /// touch past the last emitted token) do not fit `max_context`. Checked:
 /// an unchecked sum wraps in release for a huge cap. The error names the
@@ -2913,9 +2990,8 @@ fn check_context(
 
 impl Engine for NativeEngine {
     fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
-        // MTP verify/draft steps touch up to `mtp` speculative positions
-        // past the last emitted token (sm80-generate reserves them too).
-        check_context(prompt_tokens, max_tokens, self.mtp, self.max_context)
+        let reserve = mtp_context_reserve(max_tokens, self.mtp);
+        check_context(prompt_tokens, max_tokens, reserve, self.max_context)
     }
 
     fn generate(
@@ -2925,7 +3001,18 @@ impl Engine for NativeEngine {
         eos_ids: &[i64],
         emit: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<GenerateOutcome, ApiError> {
-        self.run(prompt_ids, max_tokens, eos_ids, emit)
+        self.run(prompt_ids, max_tokens, eos_ids, emit, &mut || false)
+    }
+
+    fn generate_with_cancel(
+        &mut self,
+        prompt_ids: &[i64],
+        max_tokens: usize,
+        eos_ids: &[i64],
+        emit: &mut dyn FnMut(&[i32]) -> bool,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> Result<GenerateOutcome, ApiError> {
+        self.run(prompt_ids, max_tokens, eos_ids, emit, should_abort)
     }
 }
 
@@ -3349,14 +3436,23 @@ pub trait BatchBackend {
         ))
     }
 
+    fn mtp_stage_overlapped_with_prefill_finish_with_stop(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+        draft_stop: &MtpDraftStop,
+    ) -> Result<(), ApiError> {
+        let _ = draft_stop;
+        self.mtp_stage_overlapped_with_prefill_finish(inputs, forced)
+    }
+
     /// One batched MTP round over every `(slot, current, drafts)`
     /// input: a flattened verify step, per-request greedy acceptance
     /// and commits, then a batched drafter step for the next round's
-    /// drafts (drafted for every input; the scheduler discards them
-    /// for requests the round finished). Only called when
-    /// `draft_count() > 0`, with every `drafts` of that length. `forced`
-    /// as in [`Self::decode_step`]: a forced row emits its token, and its
-    /// draft is accepted only when it is that token.
+    /// drafts (only for continuing requests when `draft_stop` is supplied).
+    /// Only called when `draft_count() > 0`, with every `drafts` of that
+    /// length. `forced` as in [`Self::decode_step`]: a forced row emits its
+    /// token, and its draft is accepted only when it is that token.
     fn mtp_round(
         &mut self,
         inputs: &[(Self::Slot, i64, Vec<i32>)],
@@ -3364,6 +3460,16 @@ pub trait BatchBackend {
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
         let _ = (inputs, forced);
         Err(ApiError::internal("batched backend has no MTP drafter"))
+    }
+
+    fn mtp_round_with_stop(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+        draft_stop: &MtpDraftStop,
+    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
+        let _ = draft_stop;
+        self.mtp_round(inputs, forced)
     }
 
     /// Pipelined batched MTP (Unit OOO, `--pp-pipeline-mtp`): when
@@ -3392,6 +3498,19 @@ pub trait BatchBackend {
         Ok(slots
             .into_iter()
             .zip(self.mtp_round(inputs, forced)?)
+            .collect())
+    }
+
+    fn mtp_round_pipelined_with_stop(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+        draft_stop: &MtpDraftStop,
+    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
+        let slots: Vec<_> = inputs.iter().map(|(slot, _, _)| *slot).collect();
+        Ok(slots
+            .into_iter()
+            .zip(self.mtp_round_with_stop(inputs, forced, draft_stop)?)
             .collect())
     }
 
@@ -3850,15 +3969,17 @@ struct PendingMtpGroup {
     group: Option<u8>,
     slots: Vec<BatchedMtpSlot>,
     inputs: Vec<(i64, Vec<i32>)>,
+    draft_stop: MtpDraftStop,
     verify: PendingVerify,
 }
 
 /// One pipeline group's part of a round's inputs, with each request's
-/// forced rows beside it.
+/// forced rows and remaining token budget beside it.
 #[derive(Default)]
 struct MtpGroupInputs {
     inputs: Vec<(BatchedMtpSlot, i64, Vec<i32>)>,
     forced: Vec<ForcedRows>,
+    remaining: Vec<usize>,
 }
 
 /// Number of idle requests to move from the larger A/B pipeline group to the
@@ -4548,14 +4669,17 @@ impl BatchBackend for BatchedMtpBackend {
         let started = std::time::Instant::now();
         self.timing.round_started(started);
         let draft_count = self.active_draft_count(finish_slots.len());
-        match self.generator.prefill_stage_overlapped_with_verify_finish(
-            &mut self.drafter,
-            pending.verify,
-            &finish_drafter_slots,
-            &steps,
-            flattened,
-            draft_count,
-        ) {
+        match self
+            .generator
+            .prefill_stage_overlapped_with_verify_finish_with_stop(
+                &mut self.drafter,
+                pending.verify,
+                &finish_drafter_slots,
+                &steps,
+                flattened,
+                draft_count,
+                pending.draft_stop,
+            ) {
             Ok((finish, step_timing)) => {
                 self.timing.pipeline_step_ended(&step_timing);
                 Ok(self.finish_pipeline_outcomes(finish_slots, finish))
@@ -4573,6 +4697,19 @@ impl BatchBackend for BatchedMtpBackend {
         &mut self,
         inputs: &[(Self::Slot, i64, Vec<i32>)],
         forced: &[ForcedRows],
+    ) -> Result<(), ApiError> {
+        self.mtp_stage_overlapped_with_prefill_finish_with_stop(
+            inputs,
+            forced,
+            &MtpDraftStop::default(),
+        )
+    }
+
+    fn mtp_stage_overlapped_with_prefill_finish_with_stop(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+        draft_stop: &MtpDraftStop,
     ) -> Result<(), ApiError> {
         if !self.overlap_mixed_turns {
             return Err(ApiError::internal(
@@ -4614,6 +4751,7 @@ impl BatchBackend for BatchedMtpBackend {
                         .iter()
                         .map(|(_, current, drafts)| (*current, drafts.clone()))
                         .collect(),
+                    draft_stop: draft_stop.clone(),
                     verify,
                 }) {
                     self.reset_pipeline_pending(&slots);
@@ -4633,6 +4771,15 @@ impl BatchBackend for BatchedMtpBackend {
         &mut self,
         inputs: &[(Self::Slot, i64, Vec<i32>)],
         forced: &[ForcedRows],
+    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
+        self.mtp_round_with_stop(inputs, forced, &MtpDraftStop::default())
+    }
+
+    fn mtp_round_with_stop(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+        draft_stop: &MtpDraftStop,
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
         let variable = self.variable_draft_lengths();
@@ -4656,50 +4803,71 @@ impl BatchBackend for BatchedMtpBackend {
             .verify_step_timed(&verify_inputs, &verify_forced)
             .map_err(internal)?;
         let draft_started = std::time::Instant::now();
-        let next_inputs: Vec<DraftNextInput<'_>> = inputs
+        let needs_draft: Vec<bool> = verified
             .iter()
-            .zip(&verify_inputs)
-            .zip(&verified)
-            .map(|(((slot, _, _), (_, _, drafts)), outcome)| DraftNextInput {
+            .enumerate()
+            .map(|(index, outcome)| !draft_stop.finishes(index, &outcome.accepted.emitted))
+            .collect();
+        let mut active_indices = Vec::with_capacity(inputs.len());
+        let mut next_inputs = Vec::with_capacity(inputs.len());
+        for (index, (((slot, _, _), (_, _, drafts)), outcome)) in
+            inputs.iter().zip(&verify_inputs).zip(&verified).enumerate()
+        {
+            if !needs_draft[index] {
+                continue;
+            }
+            active_indices.push(index);
+            next_inputs.push(DraftNextInput {
                 request: slot.drafter,
                 accepted: &outcome.accepted,
                 drafts,
                 verify_multi: outcome.multi,
-            })
-            .collect();
+            });
+        }
         let draft_count = self.active_draft_count(inputs.len());
-        // Default mode skips synchronous rank-0 prefetch here (measured on SM80 Unit NNN,
-        // serial madvise hints added ~1.8 ms to the draft phase). When `--fast-ple-stage`
-        // is enabled, submit non-blocking prefetch jobs to the background 2-thread pool.
-        let next_drafts = if let Some(prefetcher) = self.generator.rank0_ple_prefetcher() {
-            let mut slot_contexts = Vec::with_capacity(inputs.len());
-            let mut bonus_items = Vec::with_capacity(inputs.len());
-            for ((slot, _, _), outcome) in inputs.iter().zip(&verified) {
-                let next_ctx = self
-                    .generator
-                    .rank0_ngram_context(slot.target)
-                    .map_err(internal)?;
-                let bonus = i64::from(outcome.accepted.bonus);
-                slot_contexts.push((slot.drafter, next_ctx, bonus));
-                bonus_items.push(PrefetchRequest {
-                    context: next_ctx.to_vec(),
-                    tokens: vec![bonus],
-                });
-            }
-            prefetcher.prefetch_async(bonus_items);
-            draft_with_async_prefetch(
-                &mut self.drafter,
-                &next_inputs,
-                draft_count,
-                &prefetcher,
-                &slot_contexts,
-            )
-            .map_err(internal)?
-        } else {
-            self.drafter
-                .draft_next_round(&next_inputs, draft_count)
+        let mut next_drafts = vec![Vec::new(); inputs.len()];
+        if !next_inputs.is_empty() {
+            // Default mode skips synchronous rank-0 prefetch here (measured on SM80 Unit NNN,
+            // serial madvise hints added ~1.8 ms to the draft phase). When `--fast-ple-stage`
+            // is enabled, submit non-blocking prefetch jobs to the background 2-thread pool.
+            let active_drafts = if let Some(prefetcher) = self.generator.rank0_ple_prefetcher() {
+                let mut slot_contexts = Vec::with_capacity(next_inputs.len());
+                let mut bonus_items = Vec::with_capacity(next_inputs.len());
+                for (index, ((slot, _, _), outcome)) in inputs.iter().zip(&verified).enumerate() {
+                    if !needs_draft[index] {
+                        continue;
+                    }
+                    let next_ctx = self
+                        .generator
+                        .rank0_ngram_context(slot.target)
+                        .map_err(internal)?;
+                    let bonus = i64::from(outcome.accepted.bonus);
+                    slot_contexts.push((slot.drafter, next_ctx, bonus));
+                    bonus_items.push(PrefetchRequest {
+                        context: next_ctx.to_vec(),
+                        tokens: vec![bonus],
+                    });
+                }
+                if !bonus_items.is_empty() {
+                    prefetcher.prefetch_async(bonus_items);
+                }
+                draft_with_async_prefetch(
+                    &mut self.drafter,
+                    &next_inputs,
+                    draft_count,
+                    &prefetcher,
+                    &slot_contexts,
+                )
                 .map_err(internal)?
-        };
+            } else {
+                self.drafter
+                    .draft_next_round(&next_inputs, draft_count)
+                    .map_err(internal)?
+            };
+            for (index, drafts) in active_indices.into_iter().zip(active_drafts) {
+                next_drafts[index] = drafts;
+            }
+        }
         let round_end = std::time::Instant::now();
         self.timing
             .round_ended(verify_started, draft_started, round_end, &verify_timing);
@@ -4747,6 +4915,15 @@ impl BatchBackend for BatchedMtpBackend {
         inputs: &[(Self::Slot, i64, Vec<i32>)],
         forced: &[ForcedRows],
     ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
+        self.mtp_round_pipelined_with_stop(inputs, forced, &MtpDraftStop::default())
+    }
+
+    fn mtp_round_pipelined_with_stop(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+        draft_stop: &MtpDraftStop,
+    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
         if !self.pipeline.enabled() {
             return Err(ApiError::internal(
@@ -4773,6 +4950,9 @@ impl BatchBackend for BatchedMtpBackend {
             group.inputs.push((*slot, *current, drafts.clone()));
             if !forced.is_empty() {
                 group.forced.push(forced_rows_of(forced, index).to_vec());
+            }
+            if let Some(&rem) = draft_stop.remaining.get(index) {
+                group.remaining.push(rem);
             }
         }
         let started = std::time::Instant::now();
@@ -4802,6 +4982,9 @@ impl BatchBackend for BatchedMtpBackend {
                         if !forced.is_empty() {
                             group.forced.push(forced_rows_of(forced, index).to_vec());
                         }
+                        if let Some(&rem) = draft_stop.remaining.get(index) {
+                            group.remaining.push(rem);
+                        }
                     }
                 }
             }
@@ -4819,6 +5002,7 @@ impl BatchBackend for BatchedMtpBackend {
             let MtpGroupInputs {
                 inputs: start,
                 forced: start_forced,
+                remaining: start_remaining,
             } = std::mem::take(&mut by_group[usize::from(group)]);
             let (verify_inputs, verify_forced) =
                 normalize_verify_batch(&start, &start_forced, self.variable_draft_lengths());
@@ -4834,6 +5018,10 @@ impl BatchBackend for BatchedMtpBackend {
                             .into_iter()
                             .map(|(_, current, drafts)| (current, drafts))
                             .collect(),
+                        draft_stop: MtpDraftStop {
+                            remaining: start_remaining,
+                            eos_ids: draft_stop.eos_ids.clone(),
+                        },
                         verify,
                     })?;
                     self.timing.fill_staged();
@@ -4867,11 +5055,12 @@ impl BatchBackend for BatchedMtpBackend {
             let finish_drafter_slots: Vec<_> =
                 finish_slots.iter().map(|slot| slot.drafter).collect();
             let draft_count = self.active_draft_count(finish_slots.len());
-            return match self.generator.verify_finish_pending(
+            return match self.generator.verify_finish_pending_with_stop(
                 &mut self.drafter,
                 pending.verify,
                 &finish_drafter_slots,
                 draft_count,
+                pending.draft_stop,
             ) {
                 Ok(finish) => Ok(self.finish_pipeline_outcomes(finish_slots, finish)),
                 Err(error) => Err(internal(error)),
@@ -4904,6 +5093,7 @@ impl BatchBackend for BatchedMtpBackend {
         let MtpGroupInputs {
             inputs: mut start,
             forced: mut start_forced,
+            remaining: mut start_remaining,
         } = std::mem::take(&mut by_group[usize::from(1 - pending_group)]);
         if self.rebalance_groups {
             // Only idle slots in `start` may move; staged slots in `pending`
@@ -4919,17 +5109,21 @@ impl BatchBackend for BatchedMtpBackend {
                 if !start_forced.is_empty() {
                     start_forced.truncate(split_at);
                 }
+                if !start_remaining.is_empty() {
+                    start_remaining.truncate(split_at);
+                }
             }
         }
         if start.is_empty() {
             // Only the staged group is decoding: finish it serially
             // (no overlap partner this call).
             let draft_count = self.active_draft_count(finish_slots.len());
-            return match self.generator.verify_finish_pending(
+            return match self.generator.verify_finish_pending_with_stop(
                 &mut self.drafter,
                 pending.verify,
                 &finish_drafter_slots,
                 draft_count,
+                pending.draft_stop,
             ) {
                 Ok(finish) => Ok(self.finish_pipeline_outcomes(finish_slots, finish)),
                 Err(error) => Err(internal(error)),
@@ -4939,13 +5133,14 @@ impl BatchBackend for BatchedMtpBackend {
             normalize_verify_batch(&start, &start_forced, self.variable_draft_lengths());
         let start_slots: Vec<_> = start.iter().map(|(slot, _, _)| *slot).collect();
         let draft_count = self.active_draft_count(finish_slots.len());
-        match self.generator.verify_pipeline_step(
+        match self.generator.verify_pipeline_step_with_stop(
             &mut self.drafter,
             pending.verify,
             &finish_drafter_slots,
             &start_inputs,
             &start_verify_forced,
             draft_count,
+            pending.draft_stop,
         ) {
             Ok((verify, finish, step_timing)) => {
                 self.timing.pipeline_step_ended(&step_timing);
@@ -4956,6 +5151,10 @@ impl BatchBackend for BatchedMtpBackend {
                         .into_iter()
                         .map(|(_, current, drafts)| (current, drafts))
                         .collect(),
+                    draft_stop: MtpDraftStop {
+                        remaining: start_remaining,
+                        eos_ids: draft_stop.eos_ids.clone(),
+                    },
                     verify,
                 })?;
                 Ok(self.finish_pipeline_outcomes(finish_slots, finish))
@@ -4982,11 +5181,12 @@ impl BatchBackend for BatchedMtpBackend {
         let slots = pending.slots.clone();
         let drafter_slots: Vec<_> = slots.iter().map(|slot| slot.drafter).collect();
         let draft_count = self.active_draft_count(slots.len());
-        match self.generator.verify_finish_pending(
+        match self.generator.verify_finish_pending_with_stop(
             &mut self.drafter,
             pending.verify,
             &drafter_slots,
             draft_count,
+            pending.draft_stop,
         ) {
             Ok(finish) => Ok(self.finish_pipeline_outcomes(slots, finish)),
             Err(error) => Err(internal(error)),
@@ -5122,12 +5322,11 @@ enum ThinkBudgetState {
     Off,
     /// Inkling-2: waiting for `<|content_thinking|>` before counting budget tokens.
     WaitingForOpen {
-        open: i32,
-        close: i32,
+        budget: ThinkingBudget,
     },
     /// Reasoning is open; `counted` reasoning tokens have been emitted since open.
     Open {
-        close: i32,
+        budget: ThinkingBudget,
         counted: usize,
     },
 }
@@ -5139,26 +5338,17 @@ impl ThinkBudgetState {
         };
         match budget.open {
             None => {
-                if first_token == budget.close {
+                if budget.is_exit(first_token) {
                     Self::Off
                 } else {
-                    Self::Open {
-                        close: budget.close,
-                        counted: 1,
-                    }
+                    Self::Open { budget, counted: 1 }
                 }
             }
             Some(open) => {
                 if first_token == open {
-                    Self::Open {
-                        close: budget.close,
-                        counted: 0,
-                    }
+                    Self::Open { budget, counted: 0 }
                 } else {
-                    Self::WaitingForOpen {
-                        open,
-                        close: budget.close,
-                    }
+                    Self::WaitingForOpen { budget }
                 }
             }
         }
@@ -5167,17 +5357,17 @@ impl ThinkBudgetState {
     fn observe(&mut self, token: i32) {
         match *self {
             Self::Off => {}
-            Self::WaitingForOpen { open, close } => {
-                if token == open {
-                    *self = Self::Open { close, counted: 0 };
+            Self::WaitingForOpen { budget } => {
+                if budget.open == Some(token) {
+                    *self = Self::Open { budget, counted: 0 };
                 }
             }
-            Self::Open { close, counted } => {
-                if token == close {
+            Self::Open { budget, counted } => {
+                if budget.is_exit(token) {
                     *self = Self::Off;
                 } else {
                     *self = Self::Open {
-                        close,
+                        budget,
                         counted: counted + 1,
                     };
                 }
@@ -5232,37 +5422,81 @@ fn header_forced_rows(ids: &HeaderIds, reply: &[i32], drafts: &[i32]) -> ForcedR
     forced
 }
 
+/// Maximum reasoning-exit token IDs tracked inline by [`ThinkingBudget`]
+/// (Qwen has 1; Inkling-2 has 7 structural exit markers).
+pub const MAX_THINK_EXIT_IDS: usize = 8;
+
 /// `--thinking-budget N`: N, the close token id (`</think>` or `<|end_message|>`),
-/// and an optional explicit open token id (`Some(<|content_thinking|>)` for Inkling-2,
-/// `None` for Qwen where `<think>\n` is already in the prompt).
+/// an optional explicit open token id (`Some(<|content_thinking|>)` for Inkling-2,
+/// `None` for Qwen where `<think>\n` is already in the prompt), and the full set
+/// of token IDs that exit reasoning (e.g. Inkling-2's `<|content_text|>` and tool
+/// markers in addition to `<|end_message|>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThinkingBudget {
     pub tokens: usize,
     pub close: i32,
     pub open: Option<i32>,
+    exit_ids: [i32; MAX_THINK_EXIT_IDS],
+    exit_len: u8,
 }
 
 impl ThinkingBudget {
     pub fn qwen(tokens: usize, close: i32) -> Self {
-        Self {
+        let mut budget = Self {
             tokens,
             close,
             open: None,
-        }
+            exit_ids: [0; MAX_THINK_EXIT_IDS],
+            exit_len: 0,
+        };
+        budget.add_exits(&[close]);
+        budget
     }
 
     pub fn with_open(tokens: usize, open: i32, close: i32) -> Self {
-        Self {
+        Self::with_open_and_exits(tokens, open, close, &[close])
+    }
+
+    pub fn with_open_and_exits(tokens: usize, open: i32, close: i32, exits: &[i32]) -> Self {
+        let mut budget = Self {
             tokens,
             close,
             open: Some(open),
+            exit_ids: [0; MAX_THINK_EXIT_IDS],
+            exit_len: 0,
+        };
+        budget.add_exits(&[close]);
+        budget.add_exits(exits);
+        budget
+    }
+
+    pub fn inkling2(tokens: usize, close: i32, ids: &super::inkling2::Inkling2TokenIds) -> Self {
+        Self::with_open_and_exits(tokens, ids.content_thinking, close, ids.exit_ids())
+    }
+
+    pub fn add_exits(&mut self, exits: &[i32]) {
+        for &id in exits {
+            let len = usize::from(self.exit_len);
+            if !self.exit_ids[..len].contains(&id) && len < MAX_THINK_EXIT_IDS {
+                self.exit_ids[len] = id;
+                self.exit_len += 1;
+            }
         }
+    }
+
+    pub fn exit_ids(&self) -> &[i32] {
+        &self.exit_ids[..usize::from(self.exit_len)]
+    }
+
+    pub fn is_exit(&self, token: i32) -> bool {
+        token == self.close || self.exit_ids().contains(&token)
     }
 }
 
 /// The row of a request's next step that `--thinking-budget` fixes: when
 /// reasoning is open (or opens inside `drafts`), forces `close` once
-/// `budget.tokens` reasoning tokens have been emitted without `close`.
+/// `budget.tokens` reasoning tokens have been emitted without any reasoning
+/// exit token.
 fn budget_forced_row(
     budget: ThinkingBudget,
     decoding: &DecodingState,
@@ -5270,15 +5504,28 @@ fn budget_forced_row(
 ) -> Option<(usize, i32)> {
     match decoding.think_budget {
         ThinkBudgetState::Off => None,
-        ThinkBudgetState::Open { close, counted } => {
+        ThinkBudgetState::Open {
+            budget: state_budget,
+            counted,
+        } => {
             let row = budget.tokens.checked_sub(counted)?;
-            (row <= drafts.len() && !drafts[..row].contains(&close)).then_some((row, close))
+            (row <= drafts.len()
+                && !drafts[..row]
+                    .iter()
+                    .any(|&d| budget.is_exit(d) || state_budget.is_exit(d)))
+            .then_some((row, budget.close))
         }
-        ThinkBudgetState::WaitingForOpen { open, close } => {
+        ThinkBudgetState::WaitingForOpen {
+            budget: state_budget,
+        } => {
+            let open = budget.open.or(state_budget.open)?;
             let open_pos = drafts.iter().position(|&d| d == open)?;
             let row = open_pos.checked_add(1)?.checked_add(budget.tokens)?;
-            (row <= drafts.len() && !drafts[open_pos + 1..row].contains(&close))
-                .then_some((row, close))
+            (row <= drafts.len()
+                && !drafts[open_pos + 1..row]
+                    .iter()
+                    .any(|&d| budget.is_exit(d) || state_budget.is_exit(d)))
+            .then_some((row, budget.close))
         }
     }
 }
@@ -6226,11 +6473,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
 
     fn collect_mtp_inputs(
         &self,
-    ) -> Result<(Vec<(B::Slot, i64, Vec<i32>)>, Vec<ForcedRows>), ApiError> {
+    ) -> Result<(Vec<(B::Slot, i64, Vec<i32>)>, Vec<ForcedRows>, MtpDraftStop), ApiError> {
         let draft_count = self.backend.max_draft_count();
         let variable = self.backend.variable_draft_lengths();
         let mut inputs = Vec::new();
         let mut forced = Vec::new();
+        let mut remaining = Vec::new();
         for request in self.requests.iter().filter(|request| request.is_decoding()) {
             let decoding = request.decoding().expect("decoding phase selected");
             if decoding.drafts.is_empty()
@@ -6246,6 +6494,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 i64::from(decoding.last_token),
                 decoding.drafts.clone(),
             ));
+            remaining.push(request.max_tokens.saturating_sub(decoding.generated));
             if self.header.is_some() || self.budget.is_some() {
                 forced.push(forced_rows(
                     self.header.as_ref(),
@@ -6255,7 +6504,11 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 ));
             }
         }
-        Ok((inputs, forced))
+        let draft_stop = MtpDraftStop {
+            remaining,
+            eos_ids: self.eos_ids.clone(),
+        };
+        Ok((inputs, forced, draft_stop))
     }
 
     /// Mixed-turn decode half (`--overlap-mixed-turns`): finishes any staged
@@ -6263,9 +6516,9 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     /// verify step on device 0; the staged decoders' outcomes land on the next
     /// prefill turn (or on drain if prefill ends early).
     fn step_mtp_stage_overlapped(&mut self) -> Result<(), ApiError> {
-        let (inputs, forced) = self.collect_mtp_inputs()?;
+        let (inputs, forced, draft_stop) = self.collect_mtp_inputs()?;
         self.backend
-            .mtp_stage_overlapped_with_prefill_finish(&inputs, &forced)
+            .mtp_stage_overlapped_with_prefill_finish_with_stop(&inputs, &forced, &draft_stop)
     }
 
     /// One batched MTP round over every decoding request (Unit III):
@@ -6273,15 +6526,15 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     /// token, emits the round's tokens truncated at its cap and at (and
     /// including) its first EOS — the serial engine's per-round
     /// emission rule — and keeps the next round's drafts the backend
-    /// drafted for it. Finished requests release both their target and
-    /// drafter slots through `finish`.
+    /// drafted for it. Finished requests skip the next draft chain and
+    /// release both their target and drafter slots through `finish`.
     fn step_mtp_round(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
         // A mixed-turn decode batch can remain staged after the last prefiller
         // cancels; if `--pp-pipeline-mtp` is off, finish it serially here.
         if self.backend.mtp_pipeline_pending() && !self.backend.mtp_pipeline_enabled() {
             return self.drain_mtp_pipeline(None, events);
         }
-        let (inputs, forced) = self.collect_mtp_inputs()?;
+        let (inputs, forced, draft_stop) = self.collect_mtp_inputs()?;
         // Pipelined rounds return outcomes for the completed group
         // only; the staged group's requests keep their current token
         // and drafts untouched for the next call. While a request is
@@ -6294,10 +6547,13 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         let use_pipeline = self.backend.mtp_pipeline_enabled()
             && !(has_prefill && !self.backend.mtp_pipeline_pending());
         let outcomes = if use_pipeline {
-            self.backend.mtp_round_pipelined(&inputs, &forced)?
+            self.backend
+                .mtp_round_pipelined_with_stop(&inputs, &forced, &draft_stop)?
         } else {
             let slots: Vec<_> = inputs.iter().map(|(slot, _, _)| *slot).collect();
-            let outcomes = self.backend.mtp_round(&inputs, &forced)?;
+            let outcomes = self
+                .backend
+                .mtp_round_with_stop(&inputs, &forced, &draft_stop)?;
             if outcomes.len() != slots.len() {
                 return Err(ApiError::internal(
                     "batched MTP backend returned the wrong outcome count",
@@ -6595,13 +6851,10 @@ impl<B: BatchBackend> Drop for BatchedScheduler<B> {
 
 impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
     fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
-        // MTP verify/draft steps touch speculative positions past the last
-        // emitted token. The batched round also drafts the next round for a
-        // request that is finishing, which reaches prompt + max_tokens +
-        // 2K - 3 when every draft is accepted, so reserve max(K, 2K - 2).
-        // Checked arithmetic throughout.
-        let drafts = self.backend.max_draft_count();
-        let reserve = drafts.max((2 * drafts).saturating_sub(2));
+        // Size the speculative reserve from actual work: a 1-token reply skips
+        // drafting and runs zero verify rounds, and completing rounds skip the
+        // next draft chain, so reserve `K - 1` only when `max_tokens >= 2`.
+        let reserve = mtp_context_reserve(max_tokens, self.backend.max_draft_count());
         check_context(prompt_tokens, max_tokens, reserve, self.max_context)
     }
 
@@ -6966,6 +7219,11 @@ pub struct FakeBatchBackend {
     pub prefill_calls: usize,
     pub decode_calls: usize,
     pub mtp_calls: usize,
+    /// Number of MTP verify rounds that launched a next-round draft chain
+    /// (at least one request in the round did not finish).
+    pub draft_chains_run: usize,
+    /// Number of per-slot next-round draft chains generated across MTP rounds.
+    pub drafted_slots: usize,
     /// Decode/MTP calls that carried more than one request, shared
     /// with the test that owns the backend through a worker thread
     /// (where the plain counters above are unreachable).
@@ -6994,6 +7252,8 @@ pub struct FakeBatchBackend {
     pub pipeline_pending: Option<Vec<FakeRoundInput>>,
     /// The staged group's forced rows, beside `pipeline_pending`.
     pub pipeline_forced: Vec<ForcedRows>,
+    /// The staged group's completion stop criteria, beside `pipeline_pending`.
+    pub pipeline_stop: MtpDraftStop,
     /// Pipelined calls that ran with a group staged (witness).
     pub pipeline_steps: usize,
     /// Parity the next pipeline fill prefers; toggles per fill.
@@ -7071,6 +7331,8 @@ impl Default for FakeBatchBackend {
             prefill_calls: 0,
             decode_calls: 0,
             mtp_calls: 0,
+            draft_chains_run: 0,
+            drafted_slots: 0,
             shared_multi_decode_steps: None,
             max_decode_batch: 0,
             max_mtp_batch: 0,
@@ -7087,6 +7349,7 @@ impl Default for FakeBatchBackend {
             mtp_pipeline: false,
             pipeline_pending: None,
             pipeline_forced: Vec::new(),
+            pipeline_stop: MtpDraftStop::default(),
             pipeline_steps: 0,
             pipeline_next_fill: 0,
             prefill_overlap: false,
@@ -7660,6 +7923,15 @@ impl BatchBackend for FakeBatchBackend {
         inputs: &[(Self::Slot, i64, Vec<i32>)],
         forced: &[ForcedRows],
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
+        self.mtp_round_with_stop(inputs, forced, &MtpDraftStop::default())
+    }
+
+    fn mtp_round_with_stop(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+        draft_stop: &MtpDraftStop,
+    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
         self.no_staged_prefill("MTP round")?;
         self.mtp_calls += 1;
         self.max_mtp_batch = self.max_mtp_batch.max(inputs.len());
@@ -7751,21 +8023,38 @@ impl BatchBackend for FakeBatchBackend {
             fake.generation += accepted.emitted.len();
             fake.last_output = Some(*accepted.emitted.last().expect("round emits"));
             fake.round += 1;
-            let (next_drafts, proposals) = Self::make_drafts(
-                eos,
-                &fake.prompt,
-                fake.generation,
-                fake.round,
-                draft_count,
-                fake.sampling.as_ref(),
-                draft_sampling,
-            );
-            verified.push((*slot, accepted, replaced));
-            next_candidates.push((fake.prompt.clone(), fake.generation, next_drafts, proposals));
+            let finishing = draft_stop.finishes(index, &accepted.emitted);
+            if finishing {
+                verified.push((*slot, accepted, replaced));
+                next_candidates.push(None);
+            } else {
+                let (next_drafts, proposals) = Self::make_drafts(
+                    eos,
+                    &fake.prompt,
+                    fake.generation,
+                    fake.round,
+                    draft_count,
+                    fake.sampling.as_ref(),
+                    draft_sampling,
+                );
+                verified.push((*slot, accepted, replaced));
+                next_candidates.push(Some((
+                    fake.prompt.clone(),
+                    fake.generation,
+                    next_drafts,
+                    proposals,
+                )));
+            }
         }
-        let next_k = if adaptive.is_some() {
+        let active_count = next_candidates.iter().filter(|c| c.is_some()).count();
+        if active_count > 0 {
+            self.draft_chains_run += 1;
+            self.drafted_slots += active_count;
+        }
+        let next_k = if adaptive.is_some() && active_count > 0 {
             let meta: Vec<(&[i64], usize, &[Proposal])> = next_candidates
                 .iter()
+                .flatten()
                 .map(|(prompt, generation, _, proposals)| {
                     (prompt.as_slice(), *generation, proposals.as_slice())
                 })
@@ -7780,14 +8069,22 @@ impl BatchBackend for FakeBatchBackend {
             draft_count
         };
         let mut outcomes = Vec::with_capacity(inputs.len());
-        for ((slot, accepted, replaced), (_, _, mut next_drafts, mut proposals)) in
-            verified.into_iter().zip(next_candidates)
-        {
-            next_drafts.truncate(next_k);
-            proposals.truncate(next_k);
+        for ((slot, accepted, replaced), candidate) in verified.into_iter().zip(next_candidates) {
             let fake = self.slots.get_mut(&slot).expect("validated slot");
-            fake.drafts = next_drafts.clone();
-            fake.proposals = proposals;
+            let next_drafts = match candidate {
+                Some((_, _, mut next_drafts, mut proposals)) => {
+                    next_drafts.truncate(next_k);
+                    proposals.truncate(next_k);
+                    fake.drafts = next_drafts.clone();
+                    fake.proposals = proposals;
+                    next_drafts
+                }
+                None => {
+                    fake.drafts.clear();
+                    fake.proposals.clear();
+                    Vec::new()
+                }
+            };
             outcomes.push(MtpRoundOutcome {
                 emitted: accepted.emitted,
                 accepted: accepted.count,
@@ -7916,7 +8213,8 @@ impl BatchBackend for FakeBatchBackend {
             ));
         }
         let slots: Vec<_> = pending.iter().map(|(slot, _, _)| *slot).collect();
-        let outcomes = self.mtp_round(&pending, &pending_forced)?;
+        let pending_stop = std::mem::take(&mut self.pipeline_stop);
+        let outcomes = self.mtp_round_with_stop(&pending, &pending_forced, &pending_stop)?;
         self.mixed_decode_r1_prefill_r0_steps += 1;
         self.prefill_staged = Some(FakeStagedPrefill {
             chunks: inputs
@@ -7939,6 +8237,19 @@ impl BatchBackend for FakeBatchBackend {
         &mut self,
         inputs: &[(Self::Slot, i64, Vec<i32>)],
         forced: &[ForcedRows],
+    ) -> Result<(), ApiError> {
+        self.mtp_stage_overlapped_with_prefill_finish_with_stop(
+            inputs,
+            forced,
+            &MtpDraftStop::default(),
+        )
+    }
+
+    fn mtp_stage_overlapped_with_prefill_finish_with_stop(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+        draft_stop: &MtpDraftStop,
     ) -> Result<(), ApiError> {
         if !self.overlap_mixed_turns || !self.prefill_overlap || self.mtp == 0 {
             return Err(ApiError::internal(
@@ -8003,6 +8314,7 @@ impl BatchBackend for FakeBatchBackend {
         } else {
             forced.to_vec()
         };
+        self.pipeline_stop = draft_stop.clone();
         Ok(())
     }
 
@@ -8025,6 +8337,15 @@ impl BatchBackend for FakeBatchBackend {
         inputs: &[(Self::Slot, i64, Vec<i32>)],
         forced: &[ForcedRows],
     ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
+        self.mtp_round_pipelined_with_stop(inputs, forced, &MtpDraftStop::default())
+    }
+
+    fn mtp_round_pipelined_with_stop(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+        draft_stop: &MtpDraftStop,
+    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
         self.no_staged_prefill("pipelined MTP round")?;
         if inputs.is_empty() {
             return Err(ApiError::internal(
@@ -8032,8 +8353,10 @@ impl BatchBackend for FakeBatchBackend {
             ));
         }
         // Partition by group, preserving scheduler order.
-        let mut by_group: [(Vec<FakeRoundInput>, Vec<ForcedRows>); 2] =
-            [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+        let mut by_group: [(Vec<FakeRoundInput>, Vec<ForcedRows>, Vec<usize>); 2] = [
+            (Vec::new(), Vec::new(), Vec::new()),
+            (Vec::new(), Vec::new(), Vec::new()),
+        ];
         for (index, input) in inputs.iter().enumerate() {
             let group = self.fake_group_of(input.0);
             by_group[group].0.push(input.clone());
@@ -8041,6 +8364,9 @@ impl BatchBackend for FakeBatchBackend {
                 by_group[group]
                     .1
                     .push(forced_rows_of(forced, index).to_vec());
+            }
+            if let Some(&rem) = draft_stop.remaining.get(index) {
+                by_group[group].2.push(rem);
             }
         }
         let pending_group = self.pipeline_pending_group.take();
@@ -8055,7 +8381,10 @@ impl BatchBackend for FakeBatchBackend {
                     for (slot, _, _) in &by_group[from].0[split_at..] {
                         self.slot_groups.insert(*slot, to);
                     }
-                    by_group = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+                    by_group = [
+                        (Vec::new(), Vec::new(), Vec::new()),
+                        (Vec::new(), Vec::new(), Vec::new()),
+                    ];
                     for (index, input) in inputs.iter().enumerate() {
                         let group = self.fake_group_of(input.0);
                         by_group[group].0.push(input.clone());
@@ -8063,6 +8392,9 @@ impl BatchBackend for FakeBatchBackend {
                             by_group[group]
                                 .1
                                 .push(forced_rows_of(forced, index).to_vec());
+                        }
+                        if let Some(&rem) = draft_stop.remaining.get(index) {
+                            by_group[group].2.push(rem);
                         }
                     }
                     self.group_rebalances += 1;
@@ -8079,10 +8411,14 @@ impl BatchBackend for FakeBatchBackend {
                 1 - preferred
             };
             self.pipeline_next_fill = 1 - parity;
-            let (next, next_forced) = std::mem::take(&mut by_group[parity]);
+            let (next, next_forced, next_remaining) = std::mem::take(&mut by_group[parity]);
             self.pipeline_pending = Some(next);
             self.pipeline_pending_group = Some(parity);
             self.pipeline_forced = next_forced;
+            self.pipeline_stop = MtpDraftStop {
+                remaining: next_remaining,
+                eos_ids: draft_stop.eos_ids.clone(),
+            };
             return Ok(Vec::new());
         };
         let Some(pending_parity) = pending_group else {
@@ -8097,7 +8433,8 @@ impl BatchBackend for FakeBatchBackend {
             }
             let slots: Vec<_> = pending.iter().map(|(slot, _, _)| *slot).collect();
             let pending_forced = std::mem::take(&mut self.pipeline_forced);
-            let outcomes = self.mtp_round(&pending, &pending_forced)?;
+            let pending_stop = std::mem::take(&mut self.pipeline_stop);
+            let outcomes = self.mtp_round_with_stop(&pending, &pending_forced, &pending_stop)?;
             return Ok(slots.into_iter().zip(outcomes).collect());
         };
         self.pipeline_steps += 1;
@@ -8115,7 +8452,8 @@ impl BatchBackend for FakeBatchBackend {
                 "fake backend pipelined inputs changed for a staged slot",
             ));
         }
-        let (mut next, mut next_forced) = std::mem::take(&mut by_group[1 - pending_parity]);
+        let (mut next, mut next_forced, mut next_remaining) =
+            std::mem::take(&mut by_group[1 - pending_parity]);
         let mut moved = 0usize;
         if self.rebalance_groups {
             let move_count = rebalance_move_count(next.len(), pending.len());
@@ -8126,6 +8464,9 @@ impl BatchBackend for FakeBatchBackend {
                 }
                 if !next_forced.is_empty() {
                     next_forced.truncate(split_at);
+                }
+                if !next_remaining.is_empty() {
+                    next_remaining.truncate(split_at);
                 }
                 moved = move_count;
                 self.group_rebalances += 1;
@@ -8139,13 +8480,22 @@ impl BatchBackend for FakeBatchBackend {
         self.group_size_history.push(counts);
         let slots: Vec<_> = pending.iter().map(|(slot, _, _)| *slot).collect();
         let pending_forced = std::mem::take(&mut self.pipeline_forced);
-        let outcomes = self.mtp_round(&pending, &pending_forced)?;
+        let pending_stop = std::mem::take(&mut self.pipeline_stop);
+        let outcomes = self.mtp_round_with_stop(&pending, &pending_forced, &pending_stop)?;
         self.pipeline_pending = (!next.is_empty()).then_some(next);
         self.pipeline_pending_group = self
             .pipeline_pending
             .is_some()
             .then_some(1 - pending_parity);
         self.pipeline_forced = next_forced;
+        self.pipeline_stop = if self.pipeline_pending.is_some() {
+            MtpDraftStop {
+                remaining: next_remaining,
+                eos_ids: draft_stop.eos_ids.clone(),
+            }
+        } else {
+            MtpDraftStop::default()
+        };
         Ok(slots.into_iter().zip(outcomes).collect())
     }
 
@@ -8156,7 +8506,8 @@ impl BatchBackend for FakeBatchBackend {
         };
         let slots: Vec<_> = pending.iter().map(|(slot, _, _)| *slot).collect();
         let pending_forced = std::mem::take(&mut self.pipeline_forced);
-        let outcomes = self.mtp_round(&pending, &pending_forced)?;
+        let pending_stop = std::mem::take(&mut self.pipeline_stop);
+        let outcomes = self.mtp_round_with_stop(&pending, &pending_forced, &pending_stop)?;
         Ok(slots.into_iter().zip(outcomes).collect())
     }
 }
@@ -10842,17 +11193,16 @@ mod tests {
             32,
             vec![i64::from(super::super::tokenizer::MOCK_EOS)],
         );
-        // K = 4 reserves max(K, 2K - 2) = 6 (the finishing round's draft chain).
-        assert!(tight.validate(20, 6).is_ok(), "20 + 6 + 6 reserved fits 32");
-        assert_eq!(tight.validate(20, 7).unwrap_err().status, 400);
+        // K = 4 reserves K - 1 = 3 for multi-token replies and 0 for 1-token replies.
+        assert!(tight.validate(20, 9).is_ok(), "20 + 9 + 3 reserved fits 32");
+        assert_eq!(tight.validate(20, 10).unwrap_err().status, 400);
         assert_eq!(tight.validate(27, usize::MAX).unwrap_err().status, 400);
-        // The message names the limit a prompt can use (32 less the 6
-        // reserved), so a prompt refused at a cap of 1 is never below it.
-        assert!(tight.validate(25, 1).is_ok());
-        let refused = tight.validate(26, 1).unwrap_err();
+        // A 1-token reply skips drafts (reserve = 0), so 31 + 1 fits 32 and 32 + 1 refuses with limit 32.
+        assert!(tight.validate(31, 1).is_ok());
+        let refused = tight.validate(32, 1).unwrap_err();
         assert!(
             refused.message.starts_with(
-                "This model's maximum context length is 26 tokens. However, your messages resulted in 26 tokens."
+                "This model's maximum context length is 32 tokens. However, your messages resulted in 32 tokens."
             ),
             "{}",
             refused.message
@@ -14575,7 +14925,7 @@ mod tests {
             reply: vec![1],
             think_budget: if open {
                 ThinkBudgetState::Open {
-                    close: THINK_CLOSE,
+                    budget,
                     counted: generated,
                 }
             } else {
@@ -14637,10 +14987,7 @@ mod tests {
             last_token: 1,
             drafts: Vec::new(),
             reply: Vec::new(),
-            think_budget: ThinkBudgetState::WaitingForOpen {
-                open: THINK_OPEN,
-                close: THINK_CLOSE,
-            },
+            think_budget: ThinkBudgetState::WaitingForOpen { budget: ink_budget },
         };
         assert_eq!(budget_forced_row(ink_budget, &waiting, &[1, 2, 3, 4]), None);
         // `open` at draft index 1 -> 2 reasoning drafts at indices 2, 3 -> force close at row 4.
@@ -16405,5 +16752,236 @@ mod tests {
                 "must drop to 4 drafts when c2 is active (pipeline={pipeline}): {lens:?}"
             );
         }
+    }
+
+    #[test]
+    fn inkling2_thinking_budget_exits_on_content_text_and_preserves_full_abc_answer() {
+        use super::super::inkling2::Inkling2TokenIds;
+        use super::super::tokenizer::{
+            MOCK_INKLING2_CONTENT_TEXT, MOCK_INKLING2_CONTENT_THINKING, MOCK_INKLING2_END_MESSAGE,
+            MOCK_INKLING2_END_SAMPLING, MockTokenizer,
+        };
+
+        let ids = Inkling2TokenIds::resolve(&mut MockTokenizer::inkling2()).unwrap();
+        let budget = ThinkingBudget::inkling2(3, MOCK_INKLING2_END_MESSAGE, &ids);
+        assert!(budget.is_exit(MOCK_INKLING2_END_MESSAGE));
+        assert!(budget.is_exit(MOCK_INKLING2_CONTENT_TEXT));
+
+        // 1) Speculative simulation: Open with 1 reasoning token followed by content_text + ABC
+        //    must NOT force END_MESSAGE onto 'B'.
+        let open_state = DecodingState {
+            generated: 2,
+            last_token: i32::from(b'X'),
+            drafts: Vec::new(),
+            reply: vec![MOCK_INKLING2_CONTENT_THINKING, i32::from(b'X')],
+            think_budget: ThinkBudgetState::Open { budget, counted: 1 },
+        };
+        assert_eq!(
+            budget_forced_row(
+                budget,
+                &open_state,
+                &[
+                    MOCK_INKLING2_CONTENT_TEXT,
+                    i32::from(b'A'),
+                    i32::from(b'B'),
+                    i32::from(b'C'),
+                ],
+            ),
+            None,
+            "content_text inside drafts exits reasoning before budget=3 fires"
+        );
+        // Speculative WaitingForOpen: content_thinking + 1 reasoning + content_text + AB -> no force.
+        let waiting_state = DecodingState {
+            generated: 0,
+            last_token: 1,
+            drafts: Vec::new(),
+            reply: Vec::new(),
+            think_budget: ThinkBudgetState::WaitingForOpen { budget },
+        };
+        assert_eq!(
+            budget_forced_row(
+                budget,
+                &waiting_state,
+                &[
+                    MOCK_INKLING2_CONTENT_THINKING,
+                    i32::from(b'X'),
+                    MOCK_INKLING2_CONTENT_TEXT,
+                    i32::from(b'A'),
+                    i32::from(b'B'),
+                ],
+            ),
+            None,
+            "content_text inside WaitingForOpen drafts exits reasoning cleanly"
+        );
+
+        // 2) End-to-end scheduler (both plain decode and MTP=4): budget=3 with 1 reasoning token
+        //    + content_text + "ABC" + end_message must emit the entire "ABC" answer intact.
+        let expected = vec![
+            MOCK_INKLING2_CONTENT_THINKING,
+            i32::from(b'X'),
+            MOCK_INKLING2_CONTENT_TEXT,
+            i32::from(b'A'),
+            i32::from(b'B'),
+            i32::from(b'C'),
+            MOCK_INKLING2_END_MESSAGE,
+            MOCK_INKLING2_END_SAMPLING,
+        ];
+        let reply_steps: Vec<&[i32]> = expected.iter().map(std::slice::from_ref).collect();
+        let prompt = FakeBatchBackend::scripted_prompt(&reply_steps);
+
+        for mtp in [0, 4] {
+            let mut scheduler = BatchedScheduler::new(
+                FakeBatchBackend {
+                    eos_token: MOCK_INKLING2_END_SAMPLING,
+                    mtp,
+                    ..FakeBatchBackend::default()
+                },
+                2,
+                4,
+                128,
+                vec![i64::from(MOCK_INKLING2_END_SAMPLING)],
+            )
+            .with_thinking_budget(Some(budget));
+            scheduler
+                .submit_request(GroupMember {
+                    id: 1,
+                    prompt_ids: prompt.clone(),
+                    max_tokens: 32,
+                    sampling: Sampling::GREEDY,
+                    thinking: true,
+                })
+                .unwrap();
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut scheduler, &mut outputs);
+            assert_eq!(
+                outputs[&1].0, expected,
+                "full ABC answer must remain intact after content_text exit (mtp={mtp})"
+            );
+            assert_eq!(scheduler.thinking_budget_closes(), 0);
+        }
+    }
+
+    #[test]
+    fn batched_mtp_admits_60_plus_1_at_context_64_and_skips_draft_chain_on_completion() {
+        use super::super::tokenizer::MOCK_EOS;
+
+        // 1) 60-token prompt + 1 requested output at context 64 with 6 drafts must be admitted
+        //    cleanly and run zero verification/draft rounds.
+        let mut sched_64 = BatchedScheduler::new(
+            FakeBatchBackend {
+                mtp: 6,
+                ..FakeBatchBackend::default()
+            },
+            2,
+            16,
+            64,
+            vec![i64::from(MOCK_EOS)],
+        );
+        assert!(sched_64.validate(60, 1).is_ok());
+        assert!(sched_64.validate(63, 1).is_ok());
+        assert_eq!(sched_64.validate(64, 1).unwrap_err().status, 400);
+        // Multi-token replies reserve K - 1 = 5: 57 + 2 + 5 = 64 fits; 58 + 2 + 5 = 65 refuses.
+        assert!(sched_64.validate(57, 2).is_ok());
+        assert_eq!(sched_64.validate(58, 2).unwrap_err().status, 400);
+
+        let prompt_60: Vec<i64> = (1..=60).collect();
+        sched_64.submit(1, prompt_60, 1).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut sched_64, &mut outputs);
+        assert_eq!(outputs[&1].0.len(), 1);
+        assert_eq!(sched_64.backend().mtp_calls, 0);
+        assert_eq!(sched_64.backend().draft_chains_run, 0);
+        assert_eq!(sched_64.backend().drafted_slots, 0);
+
+        // 2) Completing on max_tokens (both serial and pipelined MTP) must run zero wasted
+        //    next-round draft chains.
+        for pipeline in [false, true] {
+            let mut sched = BatchedScheduler::new(
+                FakeBatchBackend {
+                    mtp: 4,
+                    mtp_pipeline: pipeline,
+                    ..FakeBatchBackend::default()
+                },
+                2,
+                8,
+                64,
+                vec![i64::from(MOCK_EOS)],
+            );
+            // Prefill produces 1 token, then 1 verify round emits >= 1 token reaching cap 2.
+            sched.submit(1, vec![10, 20, 30], 2).unwrap();
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut sched, &mut outputs);
+            assert_eq!(outputs[&1].0.len(), 2);
+            assert_eq!(outputs[&1].1, Some(false));
+            assert_eq!(sched.backend().mtp_calls, 1);
+            assert_eq!(
+                sched.backend().draft_chains_run,
+                0,
+                "cap-completing round must not launch a wasted draft chain (pipeline={pipeline})"
+            );
+            assert_eq!(sched.backend().drafted_slots, 0);
+        }
+
+        // 3) Completing on EOS inside a verify round must also run zero wasted draft chains.
+        let eos_prompt = FakeBatchBackend::scripted_prompt(&[&[65], &[MOCK_EOS]]);
+        let mut sched_eos = BatchedScheduler::new(
+            FakeBatchBackend {
+                mtp: 4,
+                ..FakeBatchBackend::default()
+            },
+            2,
+            8,
+            64,
+            vec![i64::from(MOCK_EOS)],
+        );
+        sched_eos.submit(1, eos_prompt, 32).unwrap();
+        let mut outputs = std::collections::HashMap::new();
+        run_to_idle(&mut sched_eos, &mut outputs);
+        assert_eq!(outputs[&1].0, vec![65, MOCK_EOS]);
+        assert_eq!(outputs[&1].1, Some(true));
+        assert_eq!(sched_eos.backend().mtp_calls, 1);
+        assert_eq!(
+            sched_eos.backend().draft_chains_run,
+            0,
+            "EOS-completing round must not launch a wasted draft chain"
+        );
+        assert_eq!(sched_eos.backend().drafted_slots, 0);
+    }
+
+    #[test]
+    fn qwen_serial_prefill_chunks_abort_cleanly_after_chunk_one() {
+        let prompt: Vec<i64> = (1..=10).collect();
+        let chunks: Vec<&[i64]> = prompt.chunks(2).collect();
+        assert_eq!(chunks.len(), 5);
+
+        let mut chunks_run = 0usize;
+        let mut absorbs_run = 0usize;
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&disconnected);
+        let mut dummy_ctx = ();
+        let outcome = run_serial_prefill_chunks(
+            &mut dummy_ctx,
+            &chunks,
+            &mut || flag.load(Ordering::Relaxed),
+            |_ctx, index, _chunk| {
+                chunks_run += 1;
+                if index == 0 {
+                    // Client disconnects while chunk 1 is running.
+                    disconnected.store(true, Ordering::Relaxed);
+                }
+                Ok(index)
+            },
+            |_ctx, _index, _chunk, _is_last, _step| {
+                absorbs_run += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, None, "must abort cleanly after chunk 1");
+        assert_eq!(chunks_run, 1, "must not run chunks 2..5 after disconnect");
+        assert_eq!(
+            absorbs_run, 0,
+            "must skip drafter absorb once disconnect is observed"
+        );
     }
 }

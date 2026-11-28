@@ -446,10 +446,40 @@ impl DecodeRank1Worker<'_, '_> {
     }
 }
 
+/// Per-request completion stop criteria passed into batched MTP round
+/// completion so finishing requests skip the next draft chain (and never
+/// touch speculative positions past `max_tokens` or an EOS token).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MtpDraftStop {
+    /// Remaining output token budget per request in the verify batch
+    /// (`max_tokens - generated`). When empty, every request drafts.
+    pub remaining: Vec<usize>,
+    /// Stop / EOS token IDs; any match within the first `remaining` emitted
+    /// tokens completes the request without running the next draft chain.
+    pub eos_ids: Vec<i64>,
+}
+
+impl MtpDraftStop {
+    /// Returns `true` when the request at `index` will finish after
+    /// `emitted` is applied (reached its remaining cap or hit an EOS token
+    /// within that cap), so no further draft chain is needed.
+    pub fn finishes(&self, index: usize, emitted: &[i32]) -> bool {
+        let Some(&remaining) = self.remaining.get(index) else {
+            return false;
+        };
+        emitted.len() >= remaining
+            || emitted
+                .iter()
+                .take(remaining)
+                .any(|&token| self.eos_ids.contains(&i64::from(token)))
+    }
+}
+
 struct MtpRank1Job {
     pending: PendingVerify,
     drafter_slots: Vec<Request>,
     draft_count: usize,
+    draft_stop: MtpDraftStop,
     payload_mode: PpPayloadMode,
     phase_timing: bool,
     ple_prefetcher: Option<PlePrefetcher>,
@@ -699,12 +729,20 @@ fn mtp_rank1_finish(
         // while GPU 1 commits and runs the drafter.
         let _ = tx.send(commits0);
     }
+    let needs_draft: Vec<bool> = outcomes
+        .iter()
+        .enumerate()
+        .map(|(index, outcome)| !job.draft_stop.finishes(index, &outcome.accepted.emitted))
+        .collect();
     // Stream speculative async prefetch for the next round's bonus tokens
     // immediately after acceptance (7-22 ms before rank 0 stages this group again).
     let prefetch_slot_contexts = if let Some(prefetcher) = &job.ple_prefetcher {
         let mut slot_contexts = Vec::with_capacity(outcomes.len());
         let mut bonus_items = Vec::with_capacity(outcomes.len());
         for (index, outcome) in outcomes.iter().enumerate() {
+            if !needs_draft[index] {
+                continue;
+            }
             let pre_ctx = pending.ngram_contexts[index];
             let committed = &pending.token_ids[index][..=outcome.accepted.count];
             let next_ctx = advance_ngram_context_2(pre_ctx, committed);
@@ -715,7 +753,9 @@ fn mtp_rank1_finish(
                 tokens: vec![bonus],
             });
         }
-        prefetcher.prefetch_async(bonus_items);
+        if !bonus_items.is_empty() {
+            prefetcher.prefetch_async(bonus_items);
+        }
         Some(slot_contexts)
     } else {
         None
@@ -727,31 +767,45 @@ fn mtp_rank1_finish(
     }
     let commit_rank1_seconds = commit_started.elapsed().as_secs_f64();
     let draft_started = Instant::now();
-    let next_inputs: Vec<DraftNextInput<'_>> = job
+    let mut active_indices = Vec::with_capacity(outcomes.len());
+    let mut next_inputs = Vec::with_capacity(outcomes.len());
+    for (index, ((slot, outcome), drafts)) in job
         .drafter_slots
         .iter()
         .zip(&outcomes)
         .zip(&pending.drafts)
-        .map(|((slot, outcome), drafts)| DraftNextInput {
+        .enumerate()
+    {
+        if !needs_draft[index] {
+            continue;
+        }
+        active_indices.push(index);
+        next_inputs.push(DraftNextInput {
             request: *slot,
             accepted: &outcome.accepted,
             drafts,
             verify_multi: outcome.multi,
-        })
-        .collect();
-    let next_drafts = if let (Some(prefetcher), Some(slot_contexts)) =
-        (&job.ple_prefetcher, prefetch_slot_contexts.as_deref())
-    {
-        draft_with_async_prefetch(
-            drafter,
-            &next_inputs,
-            job.draft_count,
-            prefetcher,
-            slot_contexts,
-        )?
-    } else {
-        drafter.draft_next_round(&next_inputs, job.draft_count)?
-    };
+        });
+    }
+    let mut next_drafts = vec![Vec::new(); outcomes.len()];
+    if !next_inputs.is_empty() {
+        let active_drafts = if let (Some(prefetcher), Some(slot_contexts)) =
+            (&job.ple_prefetcher, prefetch_slot_contexts.as_deref())
+        {
+            draft_with_async_prefetch(
+                drafter,
+                &next_inputs,
+                job.draft_count,
+                prefetcher,
+                slot_contexts,
+            )?
+        } else {
+            drafter.draft_next_round(&next_inputs, job.draft_count)?
+        };
+        for (index, drafts) in active_indices.into_iter().zip(active_drafts) {
+            next_drafts[index] = drafts;
+        }
+    }
     let draft_wall_seconds = draft_started.elapsed().as_secs_f64();
     let device1_wall_seconds = started.elapsed().as_secs_f64();
     Ok(MtpPipelineFinish {
@@ -1936,7 +1990,11 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             draft_count,
             draft_after,
             true,
-        )
+            &mut || false,
+        )?
+        .ok_or_else(|| {
+            ExecutorError::InvalidBatch("overlapped prefill unexpectedly aborted".into())
+        })
     }
 
     /// Runs overlapped chunked prefill for serving callers that need only the
@@ -1951,6 +2009,55 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         draft_count: usize,
         draft_after: bool,
     ) -> Result<PrefillOutput, ExecutorError> {
+        self.run_prefill_overlap_release_multi_cancellable(
+            prompt_ids,
+            chunk_size,
+            drafter,
+            draft_count,
+            draft_after,
+            &mut || false,
+        )?
+        .ok_or_else(|| {
+            ExecutorError::InvalidBatch("overlapped prefill unexpectedly aborted".into())
+        })
+    }
+
+    /// Like [`Self::run_prefill_overlap`], checking `should_abort` before each
+    /// prompt chunk. On abort, stops staging further chunks, joins the rank-1
+    /// worker so all already-staged work retires cleanly, and returns `Ok(None)`.
+    pub fn run_prefill_overlap_cancellable(
+        &mut self,
+        prompt_ids: &[i64],
+        chunk_size: usize,
+        drafter: Option<&mut MtpDrafter<'ctx1>>,
+        draft_count: usize,
+        draft_after: bool,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<PrefillOutput>, ExecutorError> {
+        self.run_prefill_overlap_inner(
+            prompt_ids,
+            chunk_size,
+            drafter,
+            draft_count,
+            draft_after,
+            true,
+            should_abort,
+        )
+    }
+
+    /// Like [`Self::run_prefill_overlap_release_multi`], also checking
+    /// `should_abort` before each prompt chunk. Used by serving so long
+    /// overlapped prefills both drop consumed `multi_bf16` buffers and abort
+    /// promptly when the client disconnects.
+    pub fn run_prefill_overlap_release_multi_cancellable(
+        &mut self,
+        prompt_ids: &[i64],
+        chunk_size: usize,
+        drafter: Option<&mut MtpDrafter<'ctx1>>,
+        draft_count: usize,
+        draft_after: bool,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<PrefillOutput>, ExecutorError> {
         self.run_prefill_overlap_inner(
             prompt_ids,
             chunk_size,
@@ -1958,6 +2065,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             draft_count,
             draft_after,
             false,
+            should_abort,
         )
     }
 
@@ -1969,7 +2077,8 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         draft_count: usize,
         draft_after: bool,
         retain_multi: bool,
-    ) -> Result<PrefillOutput, ExecutorError> {
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<PrefillOutput>, ExecutorError> {
         let limit = self
             .rank0
             .max_step_tokens()
@@ -2006,11 +2115,14 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             };
             let handle = scope.spawn(move || worker.run());
             // Keep `copy_rx` alive past `handle.join()` while dropping `ack_tx`
-            // and `job_tx` before joining so errors never deadlock `PeerCopyAck`.
+            // and `job_tx` before joining so errors/aborts never deadlock `PeerCopyAck`.
             let produced = {
                 let ack_tx = ack_tx;
                 (|| {
                     for (index, chunk) in chunks.iter().enumerate() {
+                        if should_abort() {
+                            return Ok(true);
+                        }
                         let tokens = chunk.len();
                         let input0 = DecodeRequest {
                             request: request0,
@@ -2107,7 +2219,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
                             )
                         })?;
                     }
-                    Ok(())
+                    Ok(false)
                 })()
             };
             drop(job_tx);
@@ -2117,7 +2229,10 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             match (produced, worker_result) {
                 (Err(_), Err(worker_error)) => Err(worker_error),
                 (Err(error), Ok(_)) => Err(error),
-                (Ok(()), result) => result,
+                (Ok(true), Ok(_)) => Ok(None),
+                (Ok(true), Err(worker_error)) => Err(worker_error),
+                (Ok(false), Ok(output)) => Ok(Some(output)),
+                (Ok(false), Err(worker_error)) => Err(worker_error),
             }
         })
     }
@@ -3459,6 +3574,23 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         drafter_slots: &[Request],
         draft_count: usize,
     ) -> Result<MtpPipelineFinish, ExecutorError> {
+        self.verify_finish_pending_with_stop(
+            drafter,
+            pending,
+            drafter_slots,
+            draft_count,
+            MtpDraftStop::default(),
+        )
+    }
+
+    pub fn verify_finish_pending_with_stop(
+        &mut self,
+        drafter: &mut BatchedMtpDrafter<'_>,
+        pending: PendingVerify,
+        drafter_slots: &[Request],
+        draft_count: usize,
+        draft_stop: MtpDraftStop,
+    ) -> Result<MtpPipelineFinish, ExecutorError> {
         let requests = pending.requests().to_vec();
         if drafter_slots.len() != requests.len() {
             self.resolve_pending(&requests);
@@ -3470,6 +3602,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             pending,
             drafter_slots: drafter_slots.to_vec(),
             draft_count,
+            draft_stop,
             payload_mode: self.payload_mode,
             phase_timing: self.phase_timing,
             ple_prefetcher: self.rank0.ple_prefetcher(),
@@ -3507,6 +3640,28 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         start_forced: &[ForcedRows],
         draft_count: usize,
     ) -> Result<(PendingVerify, MtpPipelineFinish, MtpPipelineStepTiming), ExecutorError> {
+        self.verify_pipeline_step_with_stop(
+            drafter,
+            finish,
+            finish_drafter_slots,
+            start_inputs,
+            start_forced,
+            draft_count,
+            MtpDraftStop::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_pipeline_step_with_stop(
+        &mut self,
+        drafter: &mut BatchedMtpDrafter<'_>,
+        finish: PendingVerify,
+        finish_drafter_slots: &[Request],
+        start_inputs: &[(BatchedRequest, i64, &[i32])],
+        start_forced: &[ForcedRows],
+        draft_count: usize,
+        draft_stop: MtpDraftStop,
+    ) -> Result<(PendingVerify, MtpPipelineFinish, MtpPipelineStepTiming), ExecutorError> {
         self.no_staged_prefill("a pipelined verify step")?;
         let step_started = Instant::now();
         self.decode_steps += 1;
@@ -3530,6 +3685,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             pending: finish,
             drafter_slots: finish_drafter_slots.to_vec(),
             draft_count,
+            draft_stop,
             payload_mode: self.payload_mode,
             phase_timing: self.phase_timing,
             ple_prefetcher: self.rank0.ple_prefetcher(),
@@ -3806,6 +3962,28 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         flattened: bool,
         draft_count: usize,
     ) -> Result<(MtpPipelineFinish, MtpPipelineStepTiming), ExecutorError> {
+        self.prefill_stage_overlapped_with_verify_finish_with_stop(
+            drafter,
+            finish,
+            finish_drafter_slots,
+            prefill_inputs,
+            flattened,
+            draft_count,
+            MtpDraftStop::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_stage_overlapped_with_verify_finish_with_stop(
+        &mut self,
+        drafter: &mut BatchedMtpDrafter<'_>,
+        finish: PendingVerify,
+        finish_drafter_slots: &[Request],
+        prefill_inputs: &[PrefillStepInput<'_>],
+        flattened: bool,
+        draft_count: usize,
+        draft_stop: MtpDraftStop,
+    ) -> Result<(MtpPipelineFinish, MtpPipelineStepTiming), ExecutorError> {
         let step_started = Instant::now();
         let finish_requests = finish.requests().to_vec();
         let validation: Result<(), ExecutorError> = (|| {
@@ -3858,6 +4036,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             pending: finish,
             drafter_slots: finish_drafter_slots.to_vec(),
             draft_count,
+            draft_stop,
             payload_mode: self.payload_mode,
             phase_timing: self.phase_timing,
             ple_prefetcher: self.rank0.ple_prefetcher(),
