@@ -731,6 +731,7 @@ mod tests {
         );
         assert_eq!(classify_kernel("w8a16_gemm/n32_k512_w4"), "gdn_projection");
         assert_eq!(classify_kernel("qsa_attention_split"), "qsa_attention");
+        assert_eq!(classify_kernel("qsa_index_scores_m1_cuda"), "qsa_attention");
         assert_eq!(classify_kernel("qsa_index_scores_m8_cuda"), "qsa_attention");
         assert_eq!(
             classify_kernel("qsa_index_scores_m16_cuda"),

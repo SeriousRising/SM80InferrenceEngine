@@ -14970,6 +14970,7 @@ fn small_gemm_mode_is_part_of_the_graph_key() {
                     qsa_uniform_five: false,
                     qsa_extended_ring: false,
                     qsa_skip_ring_write: false,
+                    qsa_reuse_selection: false,
                 },
             )
             .unwrap()
@@ -26891,6 +26892,7 @@ fn wave_q27_qsa_decode_cuda_splits_capped_by_slim_scratch_partial_slots() {
         qsa_uniform_five: false,
         qsa_extended_ring: true,
         qsa_skip_ring_write: false,
+        qsa_reuse_selection: false,
     };
     let key_128 = exec
         .graph_key(&batch_128, staged_128)
@@ -26937,6 +26939,7 @@ fn wave_q27_qsa_decode_cuda_splits_capped_by_slim_scratch_partial_slots() {
         qsa_uniform_five: true,
         qsa_extended_ring: false,
         qsa_skip_ring_write: false,
+        qsa_reuse_selection: false,
     };
     let key_80 = exec
         .graph_key(&batch_80, staged_80)

@@ -94,9 +94,9 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
             self.assertEqual(payload["mode"], "dry-run")
             self.assertEqual(payload["m_values"], [1, 16, 64, 80])
             self.assertEqual(payload["visible_blocks"], [20, 512, 2048, 46080])
-            self.assertEqual(payload["decode_sweep_ms"], [1, 5, 20, 40])
-            self.assertEqual(payload["decode_sweep_splits"], [1, 2, 4, 8, 16])
-            self.assertEqual(len(payload["decode_sweep"]), 4)
+            self.assertEqual(payload["decode_sweep_ms"], [1, 5, 7, 20, 40])
+            self.assertEqual(payload["decode_sweep_splits"], [1, 2, 4, 8, 16, 32])
+            self.assertEqual(len(payload["decode_sweep"]), 5)
             self.assertEqual(len(payload["kernels"]), 3)
             self.assertEqual(len(payload["matrix"]), 16)
             self.assertEqual(list(Path(tmp).iterdir()), [])
@@ -109,6 +109,20 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
         self.assertEqual(test_qsa_prefill_cuda.decode_splits(20, 74), 8)
         self.assertEqual(test_qsa_prefill_cuda.decode_splits(40, 74), 8)
         self.assertEqual(test_qsa_prefill_cuda.decode_splits(80, 74), 4)
+        # Wave D3 balanced v2 heuristic + legacy 16 clamp + merge warp-shuffle source invariants.
+        self.assertEqual(qsa_prefill_cuda.MAX_SPLITS, 32)
+        self.assertEqual(test_qsa_prefill_cuda.decode_splits_v2(1, 74, 32), 32)
+        self.assertEqual(test_qsa_prefill_cuda.decode_splits_v2(1, 74, 16), 16)
+        for m in range(2, 9):
+            self.assertEqual(test_qsa_prefill_cuda.decode_splits_v2(m, 74, 32), 16)
+        self.assertEqual(test_qsa_prefill_cuda.decode_splits_v2(9, 74, 32), 8)
+        self.assertEqual(test_qsa_prefill_cuda.decode_splits_v2(40, 74, 32), 8)
+        self.assertEqual(test_qsa_prefill_cuda.decode_splits_v2(41, 74, 32), 4)
+        src = qsa_prefill_cuda.SOURCE_FILE.read_text(encoding="utf-8")
+        self.assertIn("constexpr int MAX_SPLITS = 32;", src)
+        self.assertIn("__shfl_sync(0xffffffffu, my_w, s)", src)
+        self.assertNotIn("float lse_vals[MAX_SPLITS]", src)
+        self.assertNotIn("float weights[MAX_SPLITS]", src)
 
     def test_prefill_splits_wave_balancing_on_74_sms(self):
         # Tiny context (20 visible blocks -> 84 tokens -> 3 tiles <= 4) uses direct kernel (1 split).

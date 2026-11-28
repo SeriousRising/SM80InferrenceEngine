@@ -375,6 +375,7 @@ pub const ENGINE_USAGE: &str = "\
  --fast-draft-sampling [--topk-cuda-kernels DIR]      coalesced single-sync D2H, graphed uneven batched drafter absorb, Split-V CUDA lm_topk+argmax (opt-in; bit-exact)\n\
  --mtp-fc-w8a16               quantize MTP input fusion weights (fc_embedding/fc_hidden) to Marlin dense W8A16 and drop BF16 copies (-13 MiB VRAM; requires --mtp and --w8a16-backend marlin; default off)\n\
  --mtp-single-graph           execute single-request (c1) MTP absorb+chain in one GPU graph with on-device link/sampling (sm80-serve --max-batch >= 2; requires --mtp >= 2, --cuda-graph, --fast-draft-sampling, --draft-head w8a16, --draft-vocab; default off)\n\
+ --mtp-reuse-qsa-selection    Wave D3 opt-in Layer 48 QSA selection reuse across chained M=1 draft steps when visible_blocks > 512 (requires --mtp-single-graph; 100% target-lossless, 0 B extra VRAM; default off)\n\
  --marlin-dense-tiles narrow|wide  dense Marlin calls above 16 rows on 32/48/64-row tiles (default narrow)\n\
  --marlin-dense-fast-decode   Wave Q18 opt-in multi-CTA high-occupancy SM80 M<=8 dense Marlin decode tiles with exact shared memory (requires --w8a16-backend marlin; default off)\n\
  --marlin-dense-decode-config auto|NAME  optional m8 tile override for --marlin-dense-fast-decode (default auto)\n\
@@ -416,7 +417,9 @@ pub const ENGINE_USAGE: &str = "\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --qsa-cuda-select-split      Wave Q31 opt-in 4-kernel multi-CTA split-block QSA decode selector for M<=16 && scores_tokens>=8192 (requires --qsa-cuda-select; ~0.72 MiB scratch when on, 0 B when off)\n\
  --qsa-prefill-fast           Unit P14 opt-in raw SM80 CUDA Tensor-Core QSA prefill attention (--qsa-prefill-cuda-kernels DIR)\n\
- --qsa-decode-cuda            Unit P19 opt-in raw SM80 CUDA Tensor-Core QSA decode attention at max_position >= 4096 reusing qsa_prefill_cuda with static graph-safe split-K (--qsa-decode-cuda-splits auto|1|2|4|8|16; --qsa-prefill-cuda-kernels DIR)\n\
+ --qsa-decode-cuda            Unit P19 opt-in raw SM80 CUDA Tensor-Core QSA decode attention at max_position >= 4096 reusing qsa_prefill_cuda with static graph-safe split-K (--qsa-decode-cuda-splits auto|1|2|4|8|16|32; --qsa-prefill-cuda-kernels DIR)\n\
+ --qsa-decode-splits-v2       Wave D3 opt-in balanced deep-context QSA decode split-K (M=1 -> 32, 2<=M<=8 -> 16; requires --qsa-decode-cuda; 0 B extra VRAM; default off)\n\
+ --qsa-coarse-graph-buckets   Wave D3 opt-in 2-tier coarse QSA decode graph buckets (<=20480 blocks single-CTA select, >20480 max_context/4 split select; 0 B extra VRAM; default off)\n\
  --qsa-scores-cuda            Unit P25 opt-in raw SM80 CUDA BF16 Tensor-Core tiled QSA prefill index scorer (--qsa-scores-cuda-kernels DIR)\n\
  --qsa-scores-cuda-decode     Wave Q31 opt-in raw SM80 CUDA Tensor-Core QSA decode index scorer (m8 for M<=8, m16 for M>8; requires --qsa-scores-cuda; 0 B extra VRAM; default off)\n\
  --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)\n\
@@ -497,6 +500,8 @@ impl EngineConfig {
             "--qsa-cuda-select-split" => self.options.qsa_cuda_select_split = true,
             "--qsa-prefill-fast" => self.options.qsa_prefill_fast = true,
             "--qsa-decode-cuda" => self.options.qsa_decode_cuda = true,
+            "--qsa-decode-splits-v2" => self.options.qsa_decode_splits_v2 = true,
+            "--qsa-coarse-graph-buckets" => self.options.qsa_coarse_graph_buckets = true,
             "--qsa-scores-cuda" => self.options.qsa_scores_cuda = true,
             "--qsa-scores-cuda-decode" => self.options.qsa_scores_cuda_decode = true,
             "--shared-int8" => self.options.shared_int8 = true,
@@ -511,6 +516,7 @@ impl EngineConfig {
             "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
             "--mtp-fc-w8a16" => self.options.mtp_fc_w8a16 = true,
             "--mtp-single-graph" => self.options.mtp_single_graph = true,
+            "--mtp-reuse-qsa-selection" => self.options.mtp_reuse_qsa_selection = true,
             "--cublaslt-autotune-startup" => self.options.cublaslt_autotune_startup = true,
             "--qwen-moe-m32-n256" => self.options.qwen_moe_m32_n256 = true,
             "--qwen-moe-fused-swiglu" => self.options.qwen_moe_fused_swiglu = true,
@@ -1526,6 +1532,9 @@ impl EngineConfig {
         if !self.options.qsa_decode_cuda && self.options.qsa_decode_cuda_splits.is_some() {
             return Err("--qsa-decode-cuda-splits requires --qsa-decode-cuda".to_owned());
         }
+        if self.options.qsa_decode_splits_v2 && !self.options.qsa_decode_cuda {
+            return Err("--qsa-decode-splits-v2 requires --qsa-decode-cuda".to_owned());
+        }
         if self.options.qsa_cuda_select_split && !self.options.qsa_cuda_select {
             return Err("--qsa-cuda-select-split requires --qsa-cuda-select".to_owned());
         }
@@ -1671,6 +1680,9 @@ impl EngineConfig {
             if !matches!(self.options.w8a16_backend, W8a16Backend::Marlin) {
                 return Err("--mtp-fc-w8a16 requires --w8a16-backend marlin".to_owned());
             }
+        }
+        if self.options.mtp_reuse_qsa_selection && !self.options.mtp_single_graph {
+            return Err("--mtp-reuse-qsa-selection requires --mtp-single-graph".to_owned());
         }
         if self.options.mtp_single_graph {
             if inkling2 {
@@ -2337,6 +2349,7 @@ fn mtp_drafter_options(
         qwen_hc_up_repacked: config.options.qwen_hc_up_repacked,
         mtp_fc_w8a16: config.options.mtp_fc_w8a16,
         mtp_single_graph: batched_drafter && config.options.mtp_single_graph,
+        mtp_reuse_qsa_selection: batched_drafter && config.options.mtp_reuse_qsa_selection,
         ..config.options.clone()
     }
 }
@@ -2430,6 +2443,7 @@ fn load_engine_with(
         pp_peer_double_buffer: config.pp_peer_double_buffer || config.options.pp_peer_double_buffer,
         mtp_fc_w8a16: false,
         mtp_single_graph: false,
+        mtp_reuse_qsa_selection: false,
         ..config.options.clone()
     };
     let (rank0, rank1, drafter, shared_cublaslt_tuning) = run_with_prevalidated_packages(
@@ -2485,6 +2499,7 @@ fn load_engine_with(
                 pp_peer_double_buffer: false,
                 mtp_fc_w8a16: false,
                 mtp_single_graph: false,
+                mtp_reuse_qsa_selection: false,
                 defer_replaced_lm_head_drop: defer_lm_head_drop,
                 ..config.options.clone()
             };
@@ -9953,6 +9968,78 @@ mod tests {
             p19.options.qsa_decode_cuda_splits,
             Some(QsaDecodeCudaSplits::Fixed(1))
         );
+
+        // Wave D3: default off, validation, ENGINE_USAGE, and drafter forwarding.
+        assert!(!EngineConfig::default().options.qsa_decode_splits_v2);
+        assert!(!EngineConfig::default().options.qsa_coarse_graph_buckets);
+        assert!(!EngineConfig::default().options.mtp_reuse_qsa_selection);
+        for flag in [
+            "--qsa-decode-splits-v2",
+            "--qsa-coarse-graph-buckets",
+            "--mtp-reuse-qsa-selection",
+        ] {
+            assert!(
+                ENGINE_USAGE.contains(flag),
+                "{flag} missing from ENGINE_USAGE"
+            );
+        }
+        let mut d3_bad_v2 = EngineConfig::default();
+        assert!(
+            d3_bad_v2
+                .apply("--qsa-decode-splits-v2", &mut std::iter::empty())
+                .unwrap()
+        );
+        assert!(
+            d3_bad_v2
+                .finish()
+                .unwrap_err()
+                .contains("--qsa-decode-cuda")
+        );
+        let mut d3_bad_reuse = EngineConfig::default();
+        assert!(
+            d3_bad_reuse
+                .apply("--mtp-reuse-qsa-selection", &mut std::iter::empty())
+                .unwrap()
+        );
+        assert!(
+            d3_bad_reuse
+                .finish()
+                .unwrap_err()
+                .contains("--mtp-single-graph")
+        );
+        let mut d3 = EngineConfig::default();
+        let mut d3_args = [
+            "--mtp",
+            "5",
+            "--mtp-package",
+            "mtp.qep",
+            "--cuda-graph",
+            "--fast-draft-sampling",
+            "--draft-head",
+            "w8a16",
+            "--draft-vocab",
+            "vocab.json",
+            "--mtp-single-graph",
+            "--mtp-reuse-qsa-selection",
+            "--qsa-decode-cuda",
+            "--qsa-decode-splits-v2",
+            "--qsa-coarse-graph-buckets",
+        ]
+        .into_iter()
+        .map(str::to_owned);
+        while let Some(flag) = d3_args.next() {
+            assert!(d3.apply(&flag, &mut d3_args).unwrap());
+        }
+        d3.finish().unwrap();
+        assert!(d3.options.qsa_decode_splits_v2);
+        assert!(d3.options.qsa_coarse_graph_buckets);
+        assert!(d3.options.mtp_reuse_qsa_selection);
+        let d3_drafter_batched = mtp_drafter_options(&d3, None, None, true);
+        assert!(d3_drafter_batched.qsa_decode_splits_v2);
+        assert!(d3_drafter_batched.qsa_coarse_graph_buckets);
+        assert!(d3_drafter_batched.mtp_reuse_qsa_selection);
+        let d3_drafter_non_batched = mtp_drafter_options(&d3, None, None, false);
+        assert!(!d3_drafter_non_batched.mtp_reuse_qsa_selection);
         assert_eq!(
             p19.options.qsa_prefill_cuda_kernels,
             Some(PathBuf::from("qsa_prefill_cuda"))

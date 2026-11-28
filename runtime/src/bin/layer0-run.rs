@@ -176,6 +176,14 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.qsa_decode_cuda = true;
             continue;
         }
+        if argument == "--qsa-decode-splits-v2" {
+            options.qsa_decode_splits_v2 = true;
+            continue;
+        }
+        if argument == "--qsa-coarse-graph-buckets" {
+            options.qsa_coarse_graph_buckets = true;
+            continue;
+        }
         if argument == "--qsa-scores-cuda" {
             options.qsa_scores_cuda = true;
             continue;
@@ -194,6 +202,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
         }
         if argument == "--mtp-single-graph" {
             options.mtp_single_graph = true;
+            continue;
+        }
+        if argument == "--mtp-reuse-qsa-selection" {
+            options.mtp_reuse_qsa_selection = true;
             continue;
         }
         if argument == "--cublaslt-autotune-startup" {
@@ -528,6 +540,9 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     if !options.qsa_decode_cuda && options.qsa_decode_cuda_splits.is_some() {
         return Err("--qsa-decode-cuda-splits requires --qsa-decode-cuda".to_owned());
     }
+    if options.qsa_decode_splits_v2 && !options.qsa_decode_cuda {
+        return Err("--qsa-decode-splits-v2 requires --qsa-decode-cuda".to_owned());
+    }
     if options.qsa_cuda_select_split && !options.qsa_cuda_select {
         return Err("--qsa-cuda-select-split requires --qsa-cuda-select".to_owned());
     }
@@ -542,6 +557,9 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     }
     if options.mtp_fc_w8a16 && !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
         return Err("--mtp-fc-w8a16 requires --w8a16-backend marlin".to_owned());
+    }
+    if options.mtp_reuse_qsa_selection && !options.mtp_single_graph {
+        return Err("--mtp-reuse-qsa-selection requires --mtp-single-graph".to_owned());
     }
     if options.mtp_single_graph {
         if !options.cuda_graph {

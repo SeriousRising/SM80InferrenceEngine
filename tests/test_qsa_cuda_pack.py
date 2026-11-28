@@ -408,8 +408,15 @@ class QsaCudaPackTest(unittest.TestCase):
         ):
             self.assertIn(f"void {sym}(", src)
         self.assertIn("bitonic_sort_u32", src)
+        self.assertIn("block_u32_scan", src)
         self.assertIn("split_chunk_bounds", src)
         self.assertIn("row_ghist[i] = 0u;", src)
+        compact_body = src.split("void qsa_select_split_compact_cuda(")[1].split(
+            "void qsa_select_split_finalize_cuda("
+        )[0]
+        self.assertIn("reinterpret_cast<const float4*>(chunk_scores)", compact_body)
+        self.assertIn("block_u32_scan(", compact_body)
+        self.assertIn("tail_base", compact_body)
 
     def test_split_selector_cpu_simulation_bit_exact_parity_and_self_zeroing(self):
         rng = random.Random(20261127)
@@ -423,6 +430,9 @@ class QsaCudaPackTest(unittest.TestCase):
             ("vis513_m7_s8", 7, 513, 8, "normal"),
             ("vis8192_m1_s32", 1, 8192, 32, "normal"),
             ("vis8192_m7_s16", 7, 8192, 16, "normal"),
+            ("vis8193_tail1_m7_s16", 7, 8193, 16, "normal"),
+            ("vis8194_tail2_m7_s16", 7, 8194, 16, "normal"),
+            ("vis8195_tail3_m1_s32", 1, 8195, 32, "normal"),
             ("vis8192_m16_s4", 16, 8192, 4, "normal"),
             ("edge_neg_zero_nan_m7_s16", 7, 2048, 16, "edge"),
             ("heavy_threshold_ties_1000_need37_m7_s16", 7, 4096, 16, "threshold_ties"),
