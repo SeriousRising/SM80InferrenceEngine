@@ -732,6 +732,7 @@ impl<'ctx> MtpDrafter<'ctx> {
         token_ids: &[i64],
         multi_bf16: &[u16],
         prompt: bool,
+        skip_qsa_ring_write: bool,
     ) -> Result<DraftStep, ExecutorError> {
         let limit = self.executor.max_step_tokens();
         if token_ids.is_empty() || token_ids.len() > limit {
@@ -752,11 +753,13 @@ impl<'ctx> MtpDrafter<'ctx> {
             mtp_glue: Some(glue),
             device_inputs: false,
         };
+        self.executor.set_qsa_skip_ring_write(skip_qsa_ring_write);
         let stepped = if prompt {
             self.executor.step_generation_prompt(&[decode], true, true)
         } else {
             self.executor.step_generation_timed(&[decode])
         };
+        self.executor.set_qsa_skip_ring_write(false);
         let (output, timing) = match stepped {
             Ok(stepped) => stepped,
             Err(error) => {
@@ -861,16 +864,20 @@ impl<'ctx> MtpDrafter<'ctx> {
             let previous = steps.last().expect("draft steps");
             let last_row = previous.multi_bf16[previous.multi_bf16.len() - HC_WIDTH..].to_vec();
             let previous_token = i64::from(*tokens.last().expect("drafts"));
+            // On the 7th draft (step_index == 6), writing position `base + 6` to the
+            // 8-entry QSA ring would alias committed open-group row `base - 2` when
+            // `base % 4 == 2`. No subsequent step reads this row before `rewind(base)`.
+            let skip_qsa_ring_write = step_index >= 6;
             let need_confidence = self.adaptive.is_some() && step_index + 1 < drafts;
             let step = if self.adaptive.is_some() && !need_confidence {
                 self.executor.set_draft_confidence(false)?;
-                let res = self.step_rows(&[previous_token], &last_row, false);
+                let res = self.step_rows(&[previous_token], &last_row, false, skip_qsa_ring_write);
                 let restore = self.executor.set_draft_confidence(true);
                 let step = res?;
                 restore?;
                 step
             } else {
-                self.step_rows(&[previous_token], &last_row, false)?
+                self.step_rows(&[previous_token], &last_row, false, skip_qsa_ring_write)?
             };
             let step_conf = step.draft_confidence.unwrap_or(1.0);
             tokens.push(step.argmax[0]);
@@ -925,7 +932,7 @@ impl<'ctx> MtpDrafter<'ctx> {
         prompt: bool,
     ) -> Result<DraftStep, ExecutorError> {
         self.executor.rewind(self.request, self.base_position)?;
-        let step = self.step_rows(next_token_ids, target_multi, prompt)?;
+        let step = self.step_rows(next_token_ids, target_multi, prompt, false)?;
         self.base_position = self.executor.committed_position(self.request)?;
         Ok(step)
     }
@@ -1187,8 +1194,9 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         &mut self,
         rows: &[(Request, &[i64], TargetMulti<'_>)],
         kind: StepKind,
+        skip_qsa_ring_write: bool,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
-        self.step_rows_batched_with(rows, kind, None)
+        self.step_rows_batched_with(rows, kind, None, skip_qsa_ring_write)
     }
 
     fn step_rows_batched_with(
@@ -1196,6 +1204,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         rows: &[(Request, &[i64], TargetMulti<'_>)],
         kind: StepKind,
         prepared_embeds: Option<Vec<Vec<u16>>>,
+        skip_qsa_ring_write: bool,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
         if rows.is_empty() || rows.len() > MAX_REQUESTS {
             return Err(ExecutorError::InvalidBatch(format!(
@@ -1261,10 +1270,12 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             });
         }
         let glue_seconds = glue_started.elapsed().as_secs_f64();
-        let (output, timing) = match self
+        self.executor.set_qsa_skip_ring_write(skip_qsa_ring_write);
+        let stepped = self
             .executor
-            .step_generation_inner(&batch, true, false, kind)
-        {
+            .step_generation_inner(&batch, true, false, kind);
+        self.executor.set_qsa_skip_ring_write(false);
+        let (output, timing) = match stepped {
             Ok(stepped) => stepped,
             Err(error) => {
                 for &(request, _, _) in rows {
@@ -1475,7 +1486,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             .iter()
             .map(|input| (input.request, input.next_token_ids, input.target_multi))
             .collect();
-        let steps = self.step_rows_batched_with(&rows, kind, prepared_embeds)?;
+        let steps = self.step_rows_batched_with(&rows, kind, prepared_embeds, false)?;
         for input in inputs {
             self.base_positions[input.request.slot_index()] =
                 self.executor.committed_position(input.request)?;
@@ -1703,16 +1714,21 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 };
                 rows.push((*request, token.as_slice(), target));
             }
+            // On the 7th draft (step_index == 6), writing position `base + 6` to the
+            // 8-entry QSA ring would alias committed open-group row `base - 2` when
+            // `base % 4 == 2`. No subsequent step reads this row before `rewind(base)`.
+            let skip_qsa_ring_write = step_index >= 6;
             let need_confidence = self.adaptive.is_some() && step_index + 1 < draft_count;
             let steps = if self.adaptive.is_some() && !need_confidence {
                 self.executor.set_draft_confidence(false)?;
-                let res = self.step_rows_batched(&rows, StepKind::GenerationDecode);
+                let res =
+                    self.step_rows_batched(&rows, StepKind::GenerationDecode, skip_qsa_ring_write);
                 let restore = self.executor.set_draft_confidence(true);
                 let steps = res?;
                 restore?;
                 steps
             } else {
-                self.step_rows_batched(&rows, StepKind::GenerationDecode)?
+                self.step_rows_batched(&rows, StepKind::GenerationDecode, skip_qsa_ring_write)?
             };
             phases.add_step(&steps[0]);
             let mut step_probs = Vec::with_capacity(steps.len());

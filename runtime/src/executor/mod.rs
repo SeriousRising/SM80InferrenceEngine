@@ -2891,6 +2891,11 @@ struct GraphKey {
     qsa_uniform_five: bool,
     /// Wave Q27: step has a request with `> 5` tokens, using deferred QSA ring snapshot.
     qsa_extended_ring: bool,
+    /// Wave Q27 (B1): skip `caches.ring` writes in `qsa_index_prep` (`WRITE_RING = False`)
+    /// without running `qsa_ring_snapshot_k8` or `qsa_index_ring_write` (used on the 7th
+    /// chained MTP draft step so `base + 6` never clobbers committed `base - 2` in the
+    /// 8-entry ring before `rewind(slot, base)`).
+    qsa_skip_ring_write: bool,
     /// Wave Q18 (`--marlin-dense-fast-decode`): multi-CTA high-occupancy m8 decode mode.
     marlin_dense_fast_decode: bool,
 }
@@ -3058,6 +3063,7 @@ struct StagedStep {
     qsa_contiguous_pages: bool,
     qsa_uniform_five: bool,
     qsa_extended_ring: bool,
+    qsa_skip_ring_write: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3117,6 +3123,8 @@ struct Slot {
     step_tokens: Box<[i64]>,
     /// True when the pending decode step deferred QSA ring writes into `ring_snapshots` (Wave Q27).
     used_qsa_ring_snapshot: bool,
+    /// Highest position written to `caches.ring` since initialization or last `rewind` (Wave Q27 B1).
+    qsa_ring_max_written: i64,
 }
 
 impl Slot {
@@ -3128,6 +3136,7 @@ impl Slot {
             ngram_context: [0; 2],
             step_tokens: vec![0; flat].into_boxed_slice(),
             used_qsa_ring_snapshot: false,
+            qsa_ring_max_written: -1,
         }
     }
 
@@ -3392,6 +3401,9 @@ pub struct Layer0Executor<'ctx> {
     step_kind: Cell<StepKind>,
     /// When true under `--qwen-prefill-last-logits`, non-final prefill chunks skip `lm_head`.
     skip_prefill_lm_head: Cell<bool>,
+    /// When true for a non-prefill step, `qsa_index_prep` dispatches its `WRITE_RING = False`
+    /// variant without `qsa_ring_snapshot_k8` or `qsa_index_ring_write` (Wave Q27 B1).
+    qsa_skip_ring_write: Cell<bool>,
     /// Last compact row index of each request during `GenerationPrefill` (`--qwen-prefill-last-logits`).
     prefill_last_rows: RefCell<PrefillLastRows>,
     timed_kernels: RefCell<Vec<TimedKernel<'ctx>>>,
@@ -5737,6 +5749,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 head_topk: Cell::new(false),
                 step_kind: Cell::new(StepKind::Reference),
                 skip_prefill_lm_head: Cell::new(false),
+                qsa_skip_ring_write: Cell::new(false),
                 prefill_last_rows: RefCell::new(PrefillLastRows::default()),
                 timed_kernels: RefCell::new(Vec::new()),
                 timing_stamp: Cell::new(TimingStamp::default()),
@@ -6237,6 +6250,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         slot.position = 0;
         slot.ngram_context = [eos; 2];
         slot.step_tokens.fill(0);
+        slot.used_qsa_ring_snapshot = false;
+        slot.qsa_ring_max_written = -1;
         let generation = self.generations[index];
         Ok(Request {
             slot: index as u8,
@@ -6253,12 +6268,17 @@ impl<'ctx> Layer0Executor<'ctx> {
     pub fn fork(&mut self, source: Request) -> Result<Request, ExecutorError> {
         self.context.make_current()?;
         let from = self.validate_request(source)?;
-        let (from_recurrent_index, from_position, from_ngram_context) = {
+        let (from_recurrent_index, from_position, from_ngram_context, from_qsa_ring_max_written) = {
             let slot = &self.slots[from];
             if slot.is_pending() {
                 return Err(ExecutorError::StepPending);
             }
-            (slot.recurrent_index, slot.position, slot.ngram_context)
+            (
+                slot.recurrent_index,
+                slot.position,
+                slot.ngram_context,
+                slot.qsa_ring_max_written,
+            )
         };
         let index = self
             .slots
@@ -6332,6 +6352,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         dst.ngram_context = from_ngram_context;
         dst.step_tokens.fill(0);
         dst.used_qsa_ring_snapshot = false;
+        dst.qsa_ring_max_written = from_qsa_ring_max_written;
         Ok(Request {
             slot: index as u8,
             generation: self.generations[index],
@@ -6364,6 +6385,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             )));
         }
         self.slots[index].position = initial_position;
+        self.slots[index].qsa_ring_max_written = initial_position;
         Ok(())
     }
 
@@ -6508,6 +6530,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.slots[index].recurrent_index = 0;
         self.slots[index].position = initial.position;
         self.slots[index].ngram_context = ngram_context;
+        self.slots[index].qsa_ring_max_written = initial.position;
         Ok(())
     }
 
@@ -6525,6 +6548,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         self.slots[index].state = SlotState::Free;
         self.slots[index].used_qsa_ring_snapshot = false;
+        self.slots[index].qsa_ring_max_written = -1;
         self.samplers[index] = None;
         self.generations[index] = self.generations[index]
             .checked_add(1)
@@ -6666,7 +6690,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.slots[index].position
             )));
         }
+        if self.qsa.is_some() && position >= 0 {
+            let ratio = qsa::COMPRESS_RATIO as i64;
+            if (position + 1) % ratio != 0 {
+                let open_start = position - (position % ratio);
+                let max_written = self.slots[index].qsa_ring_max_written;
+                if max_written >= open_start + qsa::RING as i64 {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "QSA ring clobber on rewind to {position}: open compression group starts \
+                         at {open_start}, ring size {} was overwritten by position {max_written}",
+                        qsa::RING
+                    )));
+                }
+            }
+        }
         self.slots[index].position = position;
+        self.slots[index].qsa_ring_max_written = position;
         Ok(())
     }
 
@@ -7157,6 +7196,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     {
         if !self.has_peer_staging() {
             self.skip_prefill_lm_head.set(false);
+            self.qsa_skip_ring_write.set(false);
             return Err(ExecutorError::InvalidBatch(
                 "peer_staging buffer is not allocated".into(),
             ));
@@ -7219,6 +7259,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
         if !self.pipeline_payload && !self.head_active() {
             self.skip_prefill_lm_head.set(false);
+            self.qsa_skip_ring_write.set(false);
             return Err(ExecutorError::InvalidBatch(
                 "generation steps need pipeline_payload or a head".to_owned(),
             ));
@@ -7314,6 +7355,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         self.step_kind.set(StepKind::Reference);
         self.skip_prefill_lm_head.set(false);
+        self.qsa_skip_ring_write.set(false);
         let mut timing = timed?;
         let started = Instant::now();
         if !fast_d2h {
@@ -8002,6 +8044,30 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.skip_prefill_lm_head.set(skip);
     }
 
+    /// Hint from the MTP drafter that the next non-prefill step must skip writing
+    /// `caches.ring` (`qsa_index_prep` `WRITE_RING = False`, with no `qsa_ring_snapshot_k8`
+    /// or `qsa_index_ring_write`). Automatically cleared after each step.
+    pub(crate) fn set_qsa_skip_ring_write(&self, skip: bool) {
+        self.qsa_skip_ring_write.set(skip);
+    }
+
+    fn record_qsa_ring_step_writes(&mut self, batch: &[DecodeRequest], staged: StagedStep) {
+        if self.qsa.is_none() {
+            return;
+        }
+        let prefill = self.step_kind.get().is_prefill();
+        let writes_ring_in_step =
+            prefill || (!staged.qsa_extended_ring && !staged.qsa_skip_ring_write);
+        if !writes_ring_in_step {
+            return;
+        }
+        for decode in batch {
+            let slot = &mut self.slots[decode.request.slot_index()];
+            let last_pos = slot.position + decode.token_count() as i64;
+            slot.qsa_ring_max_written = slot.qsa_ring_max_written.max(last_pos);
+        }
+    }
+
     fn run_timed_with_post_launch<F>(
         &mut self,
         batch: &[DecodeRequest],
@@ -8016,16 +8082,19 @@ impl<'ctx> Layer0Executor<'ctx> {
         if self.qwen_slim_scratch && (!self.step_kind.get().is_generation() || injections.is_some())
         {
             self.skip_prefill_lm_head.set(false);
+            self.qsa_skip_ring_write.set(false);
             return Err(ExecutorError::InvalidBatch(
                 "capture/reference/isolated steps require --qwen-slim-scratch off".to_owned(),
             ));
         }
         if let Err(error) = self.context.make_current() {
             self.skip_prefill_lm_head.set(false);
+            self.qsa_skip_ring_write.set(false);
             return Err(error.into());
         }
         if let Err(error) = self.validate_batch(batch) {
             self.skip_prefill_lm_head.set(false);
+            self.qsa_skip_ring_write.set(false);
             return Err(error);
         }
         for (begun, decode) in batch.iter().enumerate() {
@@ -8035,6 +8104,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     let _ = self.slots[prev.request.slot_index()].abort_step();
                 }
                 self.skip_prefill_lm_head.set(false);
+                self.qsa_skip_ring_write.set(false);
                 return Err(error);
             }
         }
@@ -8085,6 +8155,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 self.launch_step_graphed(batch, staged)?;
             }
+            self.record_qsa_ring_step_writes(batch, staged);
             let end = self.stream.record_event()?;
             post_launch(self)?;
             let host_enqueue_seconds = host_started.elapsed().as_secs_f64();
@@ -8134,6 +8205,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.record_kernel_timing.set(false);
         self.mtp_step.set(false);
         self.skip_prefill_lm_head.set(false);
+        self.qsa_skip_ring_write.set(false);
         if let Err(error) = result {
             // Drain any async H2D/D2H transfers already enqueued before the error
             // so executor-owned pinned buffers do not remain permanently HostInFlight.
@@ -8301,9 +8373,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.head_topk.set(false);
         let result = (|| {
             let staged = self.stage_inputs(batch)?;
-            self.launch_step_graphed(batch, staged)
+            self.launch_step_graphed(batch, staged)?;
+            self.record_qsa_ring_step_writes(batch, staged);
+            Ok(())
         })();
         self.mtp_step.set(false);
+        self.qsa_skip_ring_write.set(false);
         result
     }
 
@@ -8319,6 +8394,19 @@ impl<'ctx> Layer0Executor<'ctx> {
     fn use_qsa_decode_cuda(&self, max_position: u32) -> bool {
         self.qsa_prefill_cuda.is_some()
             && qsa_prefill_cuda::decode_cuda_active(self.qsa_decode_cuda, max_position)
+    }
+
+    fn decode_cuda_splits(
+        &self,
+        prefill_cuda: &qsa_prefill_cuda::QsaPrefillCudaBackend<'ctx>,
+        tokens: u32,
+        partial_slots: usize,
+    ) -> u32 {
+        qsa_prefill_cuda::capped_decode_cuda_splits(
+            prefill_cuda.decode_splits(tokens, self.qsa_decode_cuda_splits),
+            tokens,
+            partial_slots,
+        )
     }
 
     /// The bucket `batch` launches under, or None when graphs are off or the requests do
@@ -8355,7 +8443,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let max_visible = qsa::visible_blocks(qsa.max_position);
                 let use_decode_cuda = self.use_qsa_decode_cuda(qsa.max_position);
                 let splits = if use_decode_cuda && let Some(prefill_cuda) = &self.qsa_prefill_cuda {
-                    prefill_cuda.decode_splits(tokens, self.qsa_decode_cuda_splits)
+                    self.decode_cuda_splits(prefill_cuda, tokens, qsa.partial_slots)
                 } else {
                     qsa::default_splits(tokens, qsa.max_position)
                 };
@@ -8396,6 +8484,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 && staged.qsa_contiguous_pages,
             qsa_uniform_five: self.qsa_decode_fast && staged.qsa_uniform_five,
             qsa_extended_ring: staged.qsa_extended_ring,
+            qsa_skip_ring_write: staged.qsa_skip_ring_write,
             marlin_dense_fast_decode: self
                 .marlin_dense
                 .as_ref()
@@ -8450,6 +8539,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             qsa_contiguous_pages: key.qsa_contiguous_pages,
             qsa_uniform_five: key.qsa_uniform_five,
             qsa_extended_ring: key.qsa_extended_ring,
+            qsa_skip_ring_write: key.qsa_skip_ring_write,
             ..staged
         };
         if let Some(exec) = self.graphs.get(&key) {
@@ -8970,8 +9060,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         let total: usize = batch.iter().map(DecodeRequest::token_count).sum();
         let stride = self.decode_slot_stride;
         let lengths = staging_lengths_with_stride(batch.len(), total, stride);
+        let qsa_skip_ring_write =
+            self.qsa.is_some() && !prefill_madvise && self.qsa_skip_ring_write.get();
         let qsa_extended_ring = self.qsa.is_some()
             && !prefill_madvise
+            && !qsa_skip_ring_write
             && stride > MAX_TOKENS
             && batch.iter().any(|decode| decode.token_count() > MAX_TOKENS);
         for decode in batch {
@@ -9456,6 +9549,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mut qsa_contiguous_pages = false;
         let mut qsa_uniform_five = false;
         let mut qsa_extended_ring = false;
+        let mut qsa_skip_ring_write = false;
         if let Some(qsa) = &mut self.qsa {
             let qsa_upload_started = Instant::now();
             let pages = qsa.max_context / PAGE;
@@ -9487,7 +9581,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             // (either uploaded above or verified unchanged from the previous step).
             qsa_contiguous_pages = true;
             qsa_uniform_five = batch.iter().all(|decode| decode.token_count() == 5);
+            qsa_skip_ring_write =
+                !self.step_kind.get().is_prefill() && self.qsa_skip_ring_write.get();
             qsa_extended_ring = !self.step_kind.get().is_prefill()
+                && !qsa_skip_ring_write
                 && self.decode_slot_stride > MAX_TOKENS
                 && batch.iter().any(|decode| decode.token_count() > MAX_TOKENS);
         }
@@ -9666,6 +9763,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             qsa_contiguous_pages,
             qsa_uniform_five,
             qsa_extended_ring,
+            qsa_skip_ring_write,
         })
     }
 
@@ -11387,7 +11485,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                             as u32;
                         prefill_cuda.prefill_splits(m, step.max_position).min(cap)
                     } else {
-                        prefill_cuda.decode_splits(m, self.qsa_decode_cuda_splits)
+                        self.decode_cuda_splits(prefill_cuda, m, scratch.partial_slots)
                     };
                     let page_stride = (scratch.max_context / PAGE) as i32;
                     let scale = (qsa::HEAD_DIM as f32).sqrt().recip();
@@ -11513,9 +11611,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                         qsa::visible_blocks(step.max_position),
                     );
                 }
-            } else if kernel == "qsa_index_prep" && (step.prefill || staged.qsa_extended_ring) {
+            } else if kernel == "qsa_index_prep"
+                && (step.prefill || staged.qsa_extended_ring || staged.qsa_skip_ring_write)
+            {
                 self.launch_spec(kernel, self.prefill_spec(kernel)?, m, b, n, &values)?;
-                if !step.prefill && staged.qsa_extended_ring {
+                if !step.prefill && staged.qsa_extended_ring && !staged.qsa_skip_ring_write {
                     let caches = self.states[position].qsa().expect("a QSA layer");
                     let ring_snapshots = caches
                         .ring_snapshots
@@ -14030,6 +14130,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                         )?;
                     }
                 }
+                self.slots[index].qsa_ring_max_written =
+                    self.slots[index].qsa_ring_max_written.max(last_pos as i64);
             }
         }
         let slot = &mut self.slots[index];

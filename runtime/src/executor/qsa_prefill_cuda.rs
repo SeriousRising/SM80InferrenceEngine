@@ -106,6 +106,18 @@ impl QsaDecodeCudaSplits {
     }
 }
 
+/// Caps a `--qsa-decode-cuda` split-K factor so `tokens * splits <= partial_slots`.
+///
+/// Under `--qwen-slim-scratch` with extended decode (`16 slots * 8 tokens = 128`
+/// rows and `partial_slots = 1280`), `--qsa-decode-cuda-splits 16` would otherwise
+/// launch `128 * 16 = 2048 > 1280` partial slots and write OOB into `partial_out`
+/// and `partial_lse`. Both `qsa_prefill_attn_split_cuda` and
+/// `qsa_prefill_attn_merge_cuda` accept any integer split count in `1..=MAX_SPLITS`.
+pub(crate) fn capped_decode_cuda_splits(raw_splits: u32, tokens: u32, partial_slots: usize) -> u32 {
+    let cap = (partial_slots / (tokens.max(1) as usize)).clamp(1, qsa::MAX_SPLITS as usize) as u32;
+    raw_splits.clamp(1, qsa::MAX_SPLITS).min(cap)
+}
+
 /// Static, CUDA-graph-safe split-K factor for QSA decode attention (`--qsa-decode-cuda`).
 ///
 /// Unlike [`prefill_splits`], decode steps are captured into CUDA graphs keyed by
@@ -573,6 +585,20 @@ mod tests {
         assert!(QsaDecodeCudaSplits::Fixed(0).validate().is_err());
         assert!(QsaDecodeCudaSplits::Fixed(3).validate().is_err());
         assert!(QsaDecodeCudaSplits::Fixed(32).validate().is_err());
+    }
+
+    #[test]
+    fn capped_decode_cuda_splits_respects_partial_slots_budget() {
+        // Slim scratch with 16 slots x 8 tokens = 128 rows has partial_slots = 1280.
+        assert_eq!(capped_decode_cuda_splits(16, 128, 1280), 10);
+        assert_eq!(capped_decode_cuda_splits(8, 128, 1280), 8);
+        assert_eq!(capped_decode_cuda_splits(4, 128, 1280), 4);
+        assert_eq!(capped_decode_cuda_splits(16, 80, 1280), 16);
+        assert_eq!(capped_decode_cuda_splits(16, 640, 1280), 2);
+        assert_eq!(capped_decode_cuda_splits(16, 1280, 1280), 1);
+        assert_eq!(capped_decode_cuda_splits(16, 2000, 1280), 1);
+        // Zero tokens clamps denominator to 1 safely.
+        assert_eq!(capped_decode_cuda_splits(16, 0, 1280), 16);
     }
 
     #[test]

@@ -54,11 +54,14 @@ CONV_PREPARE_BA_CASES = [
 ]
 
 CONV_PREPARE_BA_K8_CASES = [
+    ("conv_ba_k8_b1_t1", [1], [1]),
+    ("conv_ba_k8_b1_t5_acc3", [5], [3]),
     ("conv_ba_k8_b1_t6", [6], [1]),
     ("conv_ba_k8_b1_t7", [7], [1]),
     ("conv_ba_k8_b1_t8", [8], [1]),
     ("conv_ba_k8_b2_t6_t8", [6, 8], [1, 1]),
     ("conv_ba_k8_b2_t8_t7", [8, 7], [1, 1]),
+    ("conv_ba_k8_b5_edges_null_empty_oob", [0, 6, 8, 1, 5], [1, 5, 2, 1, 4]),
 ]
 
 GATED_RMS_NORM_TOKENS = [0, 1, 5, 16, 80, 256]
@@ -81,11 +84,14 @@ DECODE_CASES = [
 ]
 
 DECODE_K8_CASES = [
+    ("decode_k8_b1_t1", [1]),
+    ("decode_k8_b1_t5", [5]),
     ("decode_k8_b1_t6", [6]),
     ("decode_k8_b1_t7", [7]),
     ("decode_k8_b1_t8", [8]),
     ("decode_k8_b2_t6_t8", [6, 8]),
     ("decode_k8_b2_t8_t7", [8, 7]),
+    ("decode_k8_b4_varlen_null", [0, 1, 5, 8]),
 ]
 
 BENCH_SHAPES = [
@@ -858,7 +864,7 @@ def check_conv_prepare_ba_parity(driver: Driver, functions: dict[str, Any], devi
 
 
 def check_k8_parity(driver: Driver, functions: dict[str, Any], device: str) -> None:
-    """Wave Q27 live parity for gdn_conv_prepare_ba_k8_cuda + gdn_recurrent_warp_k8 (T=6,7,8, batch=2)."""
+    """Wave Q27 live parity for gdn_conv_prepare_ba_k8_cuda + gdn_recurrent_warp_k8 (T=1..8, null/edge slots)."""
     import torch
 
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -880,11 +886,13 @@ def check_k8_parity(driver: Driver, functions: dict[str, Any], device: str) -> N
 
     stream_ptr = torch.cuda.current_stream().cuda_stream
     for label, seq_lens, accepted in CONV_PREPARE_BA_K8_CASES:
+        include_edges = "edges" in label
         data = make_conv_prepare_ba_inputs(
             seq_lens,
             accepted,
             device,
             seed=2727 + sum(seq_lens),
+            include_edges=include_edges,
             indices_seq_stride=INDICES_SEQ_STRIDE_K8,
         )
         ref = run_conv_prepare_ba_reference(data, snapshot_tokens=SNAPSHOT_TOKENS_K8)
@@ -916,10 +924,12 @@ def check_k8_parity(driver: Driver, functions: dict[str, Any], device: str) -> N
             )
 
     for label, seq_lens in DECODE_K8_CASES:
+        include_null = "null" in label
         data = make_decode_inputs(
             seq_lens,
             device,
             seed=2780 + sum(seq_lens),
+            include_null=include_null,
             indices_seq_stride=INDICES_SEQ_STRIDE_K8,
         )
         ref_o, ref_h = run_triton_decode(data, indices_seq_stride=INDICES_SEQ_STRIDE_K8)

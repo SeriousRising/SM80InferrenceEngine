@@ -14849,6 +14849,7 @@ fn small_gemm_mode_is_part_of_the_graph_key() {
                     qsa_contiguous_pages: false,
                     qsa_uniform_five: false,
                     qsa_extended_ring: false,
+                    qsa_skip_ring_write: false,
                 },
             )
             .unwrap()
@@ -26274,6 +26275,78 @@ fn wave_q27_extended_mtp_vram_gates_k8_dispatch_qsa_ring_and_rollback() {
         saw_t8_replay,
         "repeated T=8 decode step must replay its CUDA graph"
     );
+
+    // 3b) Exhaustive `ring_snapshots -> ring` D2D copy offset/length verification across
+    //     `first_pos % 4 in {0, 1, 2, 3}` x `accepted in 0..=7`.
+    let (ring_snap_base, ring_base, ring_bytes) = {
+        let caches = exec
+            .states
+            .iter()
+            .find_map(LayerPools::qsa)
+            .expect("hybrid executor has a QSA layer");
+        let snap = caches
+            .ring_snapshots
+            .as_ref()
+            .expect("k8 QSA ring snapshots allocated");
+        (
+            snap.raw_address(),
+            caches.ring.raw_address(),
+            (exec.slots.len() * qsa::RING * qsa::INDEX_DIM * size_of::<u16>()) as u64,
+        )
+    };
+    let slot_idx = req.slot_index();
+    let elem_bytes = size_of::<u16>();
+    for rem0 in 0usize..qsa::COMPRESS_RATIO {
+        let first_pos = 8 + rem0;
+        for accepted in 0usize..8 {
+            exec.slots[slot_idx].position = (first_pos - 1) as i64;
+            exec.slots[slot_idx].qsa_ring_max_written = (first_pos - 1) as i64;
+            exec.step_generation_timed(&[decode(req, 8)]).unwrap();
+            mock::clear_device_copies();
+            exec.commit(req, accepted).unwrap();
+
+            let ring_copies: Vec<(u64, u64, usize)> = mock::device_copies()
+                .into_iter()
+                .filter(|c| c.destination >= ring_base && c.destination < ring_base + ring_bytes)
+                .map(|c| {
+                    (
+                        c.source - ring_snap_base,
+                        c.destination - ring_base,
+                        c.bytes,
+                    )
+                })
+                .collect();
+
+            let last_pos = first_pos + accepted;
+            let rem = (last_pos + 1) % qsa::COMPRESS_RATIO;
+            let expected: Vec<(u64, u64, usize)> = if rem > 0 {
+                let start_k = (accepted + 1).saturating_sub(rem);
+                (start_k..=accepted)
+                    .map(|k| {
+                        let pos = first_pos + k;
+                        let src_off = ((slot_idx * exec.decode_slot_stride + k)
+                            * qsa::INDEX_DIM
+                            * elem_bytes) as u64;
+                        let dst_off = ((slot_idx * qsa::RING + (pos % qsa::RING))
+                            * qsa::INDEX_DIM
+                            * elem_bytes) as u64;
+                        (src_off, dst_off, qsa::INDEX_DIM * elem_bytes)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                ring_copies, expected,
+                "ring_snapshots -> ring D2D copies mismatch for first_pos={first_pos} (mod 4={rem0}), accepted={accepted}"
+            );
+            assert_eq!(
+                exec.committed_position(req).unwrap(),
+                last_pos as i64,
+                "committed_position mismatch for first_pos={first_pos}, accepted={accepted}"
+            );
+        }
+    }
     exec.release(req).unwrap();
 
     // 4) Full 7-draft (8-verify-token) BatchedMtpBackend roundtrip with c1_draft_count = Some(7),
@@ -26405,6 +26478,365 @@ fn wave_q27_extended_mtp_vram_gates_k8_dispatch_qsa_ring_and_rollback() {
         "returning to c1 must restore 7 drafts"
     );
     backend.release(slot_a).unwrap();
+}
+
+#[test]
+fn wave_q27_mtp_drafter_skip_ring_write_prevents_ring_clobber_and_rewind_guard_catches_unguarded() {
+    mock::reset();
+    let k8_layer0 = kernels_with_k8();
+    let qsa_dir = qsa_kernels();
+    let r1_pkg = rank1_package();
+    let (glue_dir, glue_records) = mtp_glue_directory();
+    let mtp_pkg = mtp_package(&glue_records);
+    let ctx = context();
+
+    // Shared lm_head provider for the layer-48 drafter.
+    let r1 = load_range(
+        &ctx,
+        &r1_pkg,
+        &k8_layer0,
+        &ExecutorOptions {
+            final_head: true,
+            head_multi: true,
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_context: Some(256),
+            slots: Some(2),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+
+    // 1) Serial MtpDrafter with kernel_timing=true: base_position % 4 == 2, draft_count = 7.
+    let d_opts_serial = ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        max_context: Some(256),
+        slots: Some(2),
+        max_decode_tokens: Some(8),
+        kernel_timing: true,
+        ..ple_options(&mtp_pkg, &glue_dir)
+    };
+    let d_host = d_opts_serial.host_tensors.clone().unwrap();
+    let mut d_exec_serial = load_range(&ctx, &mtp_pkg, &k8_layer0, &d_opts_serial).unwrap();
+    d_exec_serial
+        .install_shared_lm_head(r1.shared_lm_head().unwrap())
+        .unwrap();
+    let mut drafter = super::mtp::MtpDrafter::new(d_exec_serial, d_host.clone()).unwrap();
+
+    // Absorb 3 tokens (positions 0, 1, 2 -> base_position = 2, base % 4 == 2), then draft 7.
+    let target_multi_3 = vec![0u16; 3 * HC_WIDTH];
+    let round = drafter
+        .draft_after_target(&[1, 2, 3], &target_multi_3, 7)
+        .unwrap();
+    assert_eq!(round.drafts.len(), 7);
+    assert_eq!(round.steps.len(), 7);
+    assert_eq!(drafter.base_position(), 2);
+    assert_eq!(drafter.committed_position().unwrap(), 8);
+
+    // Chained steps 1..=5 use standard `qsa_index_prep` (WRITE_RING = True);
+    // step 6 (7th draft, position 8) MUST use `qsa_index_prep/prefill` (WRITE_RING = False)
+    // and MUST NOT launch `qsa_ring_snapshot_k8` or `qsa_index_ring_write`.
+    for step_idx in 1..=5 {
+        let names: Vec<&str> = round.steps[step_idx]
+            .timing
+            .kernels
+            .iter()
+            .map(|k| k.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"qsa_index_prep"),
+            "chained step {step_idx} must launch qsa_index_prep (WRITE_RING=True): {names:?}"
+        );
+        assert!(
+            !names.contains(&"qsa_index_prep/prefill"),
+            "chained step {step_idx} must not skip ring write: {names:?}"
+        );
+    }
+    let step6_names: Vec<&str> = round.steps[6]
+        .timing
+        .kernels
+        .iter()
+        .map(|k| k.name.as_str())
+        .collect();
+    assert!(
+        step6_names.contains(&"qsa_index_prep/prefill"),
+        "chained step 6 (7th draft) must launch qsa_index_prep/prefill (WRITE_RING=False): {step6_names:?}"
+    );
+    assert!(
+        !step6_names.contains(&"qsa_index_prep"),
+        "chained step 6 must not launch ring-writing qsa_index_prep: {step6_names:?}"
+    );
+    assert!(
+        !step6_names.contains(&"qsa_ring_snapshot_k8")
+            && !step6_names.contains(&"qsa_index_ring_write"),
+        "chained step 6 must not launch qsa_ring_snapshot_k8 or qsa_index_ring_write: {step6_names:?}"
+    );
+
+    // Subsequent absorb rewinds to base=2 (must pass invariant guard!) and closes group {0,1,2,3}.
+    let absorb_step = drafter.absorb(&[4], &vec![0u16; HC_WIDTH]).unwrap();
+    assert_eq!(drafter.base_position(), 3);
+    assert_eq!(drafter.committed_position().unwrap(), 3);
+    let absorb_names: Vec<&str> = absorb_step
+        .timing
+        .kernels
+        .iter()
+        .map(|k| k.name.as_str())
+        .collect();
+    assert!(
+        absorb_names.contains(&"qsa_index_prep")
+            && !absorb_names.contains(&"qsa_index_prep/prefill"),
+        "subsequent absorb must use normal ring-writing qsa_index_prep: {absorb_names:?}"
+    );
+    drafter.release().unwrap();
+
+    // 2) BatchedMtpDrafter with cuda_graph=true: verifies both distinct GraphKey capture/replay
+    //    and ring invariant across base_position % 4 == 2 rounds.
+    let d_opts_batched = ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        max_context: Some(256),
+        slots: Some(2),
+        max_decode_tokens: Some(8),
+        cuda_graph: true,
+        ..ple_options(&mtp_pkg, &glue_dir)
+    };
+    let mut d_exec_batched = load_range(&ctx, &mtp_pkg, &k8_layer0, &d_opts_batched).unwrap();
+    d_exec_batched
+        .install_shared_lm_head(r1.shared_lm_head().unwrap())
+        .unwrap();
+    let mut batched = super::mtp::BatchedMtpDrafter::new(d_exec_batched, d_host).unwrap();
+    let req = batched.admit().unwrap();
+    // Round 1: absorb 3 tokens -> base_position = 2 (2 % 4 == 2), chain to 7 drafts.
+    let drafts1 = batched
+        .draft_after_target(req, &[1, 2, 3], &target_multi_3, 7)
+        .unwrap();
+    assert_eq!(drafts1.len(), 7);
+    assert_eq!(batched.base_position(req), 2);
+    assert_eq!(batched.committed_position(req).unwrap(), 8);
+    assert_eq!(
+        batched.executor().slots[req.slot_index()].qsa_ring_max_written,
+        7,
+        "step 6 must not advance qsa_ring_max_written past base+5=7"
+    );
+    // Graph buckets: absorb(3), chained(1, skip=false), chained(1, skip=true) -> 3 distinct buckets.
+    assert_eq!(batched.executor().graph_bucket_count(), 3);
+    assert!(
+        batched
+            .executor()
+            .graphs
+            .keys()
+            .any(|k| k.tokens_per_request == 1 && !k.qsa_skip_ring_write)
+            && batched
+                .executor()
+                .graphs
+                .keys()
+                .any(|k| k.tokens_per_request == 1 && k.qsa_skip_ring_write),
+        "GraphKey must separate qsa_skip_ring_write=false and true"
+    );
+
+    // Round 2: absorb 4 more tokens (rewind to 2 -> commit positions 3,4,5,6 -> base_position = 6,
+    // also 6 % 4 == 2!) and chain to 7 drafts again (positions 7..=12).
+    let target_multi_4 = vec![0u16; 4 * HC_WIDTH];
+    let drafts2 = batched
+        .draft_after_target(req, &[4, 5, 6, 7], &target_multi_4, 7)
+        .unwrap();
+    assert_eq!(drafts2.len(), 7);
+    assert_eq!(batched.base_position(req), 6);
+    assert_eq!(batched.committed_position(req).unwrap(), 12);
+    assert_eq!(
+        batched.executor().slots[req.slot_index()].qsa_ring_max_written,
+        11,
+        "round 2 step 6 must keep qsa_ring_max_written at base+5=11 (< open_start+8=12)"
+    );
+    // Subsequent absorb rewinds cleanly to 6 and commits position 7.
+    batched.absorb(req, &[1], &vec![0u16; HC_WIDTH]).unwrap();
+    assert_eq!(batched.base_position(req), 7);
+    assert_eq!(
+        batched.executor().slots[req.slot_index()].qsa_ring_max_written,
+        7
+    );
+    batched.release(req).unwrap();
+
+    // 3) Unguarded 6-step ring-writing sequence at base_position % 4 == 2 MUST be rejected by rewind().
+    let mut raw_exec = load_range(&ctx, &mtp_pkg, &k8_layer0, &d_opts_serial).unwrap();
+    raw_exec
+        .install_shared_lm_head(r1.shared_lm_head().unwrap())
+        .unwrap();
+    let raw_req = raw_exec.acquire().unwrap();
+    raw_exec.initialize_fresh(raw_req).unwrap();
+
+    // Absorb 3 tokens -> position = 2 (base % 4 == 2).
+    let make_glue_decode = |req: Request, n: usize| DecodeRequest {
+        request: req,
+        tokens_bf16: Vec::new(),
+        token_ids: Vec::new(),
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: Some(MtpGlueInput {
+            normed_embed_bf16: vec![0u16; n * HIDDEN_SIZE],
+            hidden: MtpHidden::HostNormed(vec![0u16; n * HC_WIDTH]),
+        }),
+        device_inputs: false,
+    };
+    raw_exec
+        .step_generation_timed(&[make_glue_decode(raw_req, 3)])
+        .unwrap();
+    raw_exec.commit(raw_req, 2).unwrap();
+    assert_eq!(raw_exec.committed_position(raw_req).unwrap(), 2);
+    assert_eq!(raw_exec.slots[raw_req.slot_index()].qsa_ring_max_written, 2);
+
+    // Run 6 unguarded 1-token steps (positions 3..=8) WITHOUT set_qsa_skip_ring_write(true).
+    for expected_pos in 3i64..=8 {
+        raw_exec
+            .step_generation_timed(&[make_glue_decode(raw_req, 1)])
+            .unwrap();
+        raw_exec.commit(raw_req, 0).unwrap();
+        assert_eq!(raw_exec.committed_position(raw_req).unwrap(), expected_pos);
+        assert_eq!(
+            raw_exec.slots[raw_req.slot_index()].qsa_ring_max_written,
+            expected_pos
+        );
+    }
+
+    // Rewind to base=2 (open_start=0, open_start+8=8 <= qsa_ring_max_written=8) MUST fail!
+    let err = raw_exec.rewind(raw_req, 2).unwrap_err();
+    assert!(
+        matches!(err, ExecutorError::InvalidBatch(ref msg) if msg.contains("QSA ring clobber")),
+        "expected QSA ring clobber InvalidBatch error, got {err:?}"
+    );
+    // Position remains unchanged after rejected rewind; closed group (pos=3, (3+1)%4==0) rewinds cleanly.
+    assert_eq!(raw_exec.committed_position(raw_req).unwrap(), 8);
+    raw_exec.rewind(raw_req, 3).unwrap();
+    assert_eq!(raw_exec.committed_position(raw_req).unwrap(), 3);
+    assert_eq!(raw_exec.slots[raw_req.slot_index()].qsa_ring_max_written, 3);
+    raw_exec.release(raw_req).unwrap();
+}
+
+#[test]
+fn wave_q27_qsa_decode_cuda_splits_capped_by_slim_scratch_partial_slots() {
+    mock::reset();
+    let ctx = context();
+    let k8_layer0 = kernels_with_k8();
+    let k8_gdn_cuda = gdn_cuda_kernels_k8();
+    let qsa_dir = qsa_kernels();
+    let prefill_pack = Directory::new();
+    qsa_prefill_cuda::write_mock_pack(&prefill_pack.0);
+    let hybrid_pkg = hybrid_package_through(3, true);
+    let embed_dir = embedding_directory();
+
+    let opts = ExecutorOptions {
+        pipeline_payload: true,
+        cuda_graph: true,
+        gdn_kernels: GdnKernels::CudaWarp,
+        gdn_decode_fast: true,
+        gdn_cuda_kernels: Some(k8_gdn_cuda.0.clone()),
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        qwen_slim_scratch: true,
+        qsa_decode_cuda: true,
+        qsa_decode_cuda_splits: Some(QsaDecodeCudaSplits::Fixed(16)),
+        qsa_prefill_cuda_kernels: Some(prefill_pack.0.clone()),
+        max_context: Some(8192),
+        slots: Some(16),
+        max_decode_tokens: Some(8),
+        ..ple_options(&hybrid_pkg, &embed_dir)
+    };
+    let mut exec = load_range(&ctx, &hybrid_pkg, &k8_layer0, &opts).unwrap();
+    let partial_slots = exec.qsa.as_ref().expect("QSA scratch").partial_slots;
+    assert_eq!(
+        partial_slots, 1280,
+        "slim scratch with 16 slots x 8 tokens must keep partial_slots = 1280 (0 B extra VRAM)"
+    );
+
+    let reqs: Vec<Request> = (0..16)
+        .map(|_| {
+            let r = exec.acquire().unwrap();
+            exec.initialize_fresh(r).unwrap();
+            exec.slots[r.slot_index()].position = 4096;
+            exec.slots[r.slot_index()].qsa_ring_max_written = 4096;
+            r
+        })
+        .collect();
+
+    // 1) m = 128 (16 slots x 8 tokens) with --qsa-decode-cuda-splits 16:
+    //    must cap splits to 1280 / 128 = 10 in BOTH graph_key and launch_qsa.
+    let batch_128: Vec<DecodeRequest> = reqs.iter().map(|&r| decode(r, 8)).collect();
+    exec.qsa.as_mut().unwrap().max_position = 4096 + 8;
+    let staged_128 = StagedStep {
+        tokens: 128,
+        qsa_contiguous_full80: false,
+        qsa_contiguous_pages: true,
+        qsa_uniform_five: false,
+        qsa_extended_ring: true,
+        qsa_skip_ring_write: false,
+    };
+    let key_128 = exec
+        .graph_key(&batch_128, staged_128)
+        .expect("graph key for m=128");
+    assert!(key_128.qsa_decode_cuda);
+    assert_eq!(key_128.qsa_splits, 10);
+    assert!(
+        128 * key_128.qsa_splits as usize <= partial_slots,
+        "graph_key m*splits={} must fit partial_slots={partial_slots}",
+        128 * key_128.qsa_splits as usize
+    );
+
+    mock::clear_launches();
+    let (_, timing_128) = exec.step_generation_timed(&batch_128).unwrap();
+    assert!(!timing_128.graph.replay);
+    let launches_128 = mock::launches();
+    let split_128 = launches_128
+        .iter()
+        .find(|l| l.name == "qsa_prefill_attn_split_cuda")
+        .expect("m=128 decode must launch qsa_prefill_attn_split_cuda");
+    let merge_128 = launches_128
+        .iter()
+        .find(|l| l.name == "qsa_prefill_attn_merge_cuda")
+        .expect("m=128 decode must launch qsa_prefill_attn_merge_cuda");
+    assert_eq!(split_128.grid, [128, 10, 2]);
+    assert_eq!(split_128.arguments[11], 10);
+    assert_eq!(merge_128.grid, [128, 6, 1]);
+    assert_eq!(merge_128.arguments[4], 10);
+    assert_eq!(
+        key_128.qsa_splits, split_128.grid[1],
+        "graph_key and launch_qsa splits must match"
+    );
+    assert!(128 * split_128.grid[1] as usize <= partial_slots);
+    let commits_128: Vec<(Request, usize)> = reqs.iter().map(|&r| (r, 7)).collect();
+    exec.commit_many(&commits_128).unwrap();
+
+    // 2) m = 80 (16 slots x 5 tokens): 80 * 16 = 1280 <= partial_slots, so 16 stays uncapped.
+    let batch_80: Vec<DecodeRequest> = reqs.iter().map(|&r| decode(r, 5)).collect();
+    exec.qsa.as_mut().unwrap().max_position = 4096 + 16;
+    let staged_80 = StagedStep {
+        tokens: 80,
+        qsa_contiguous_full80: false,
+        qsa_contiguous_pages: true,
+        qsa_uniform_five: true,
+        qsa_extended_ring: false,
+        qsa_skip_ring_write: false,
+    };
+    let key_80 = exec
+        .graph_key(&batch_80, staged_80)
+        .expect("graph key for m=80");
+    assert_eq!(key_80.qsa_splits, 16);
+    assert!(80 * key_80.qsa_splits as usize <= partial_slots);
+
+    mock::clear_launches();
+    exec.step_generation_timed(&batch_80).unwrap();
+    let launches_80 = mock::launches();
+    let split_80 = launches_80
+        .iter()
+        .find(|l| l.name == "qsa_prefill_attn_split_cuda")
+        .expect("m=80 decode must launch qsa_prefill_attn_split_cuda");
+    assert_eq!(split_80.grid, [80, 16, 2]);
+    assert_eq!(split_80.arguments[11], 16);
+    let commits_80: Vec<(Request, usize)> = reqs.iter().map(|&r| (r, 4)).collect();
+    exec.commit_many(&commits_80).unwrap();
+    for r in reqs {
+        exec.release(r).unwrap();
+    }
 }
 mod parallel_qsa;
 mod sampling;
