@@ -8555,6 +8555,9 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     fn head_last_row_only_active(&self, tokens: u32) -> bool {
         self.head_last_row_only.get()
+            && self.mtp_head
+            && self.fast_draft_sampling
+            && !self.skip_prefill_lm_head.get()
             && tokens > 1
             && self.generation_logits.is_none()
             && self.topk_check_logits.is_none()
@@ -8568,6 +8571,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .topk_cuda
                 .as_ref()
                 .is_some_and(topk_cuda::TopkCudaBackend::has_topk20)
+        {
+            return false;
+        }
+        let tokens: u32 = batch.iter().map(|decode| decode.token_count() as u32).sum();
+        let head_tokens = if self.head_last_row_only_active(tokens) {
+            1
+        } else {
+            tokens
+        };
+        if topk_cuda::TopkCudaBackend::splits_for_step(head_tokens, self.head_vocab_rows())
+            .is_none()
         {
             return false;
         }
