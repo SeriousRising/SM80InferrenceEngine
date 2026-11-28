@@ -252,6 +252,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.qwen_hc_up_repacked = true;
             continue;
         }
+        if argument == "--qwen-hc-cuda-v5" {
+            options.qwen_hc_cuda_v5 = true;
+            continue;
+        }
         if argument == "--qwen-prefill-last-logits" {
             options.qwen_prefill_last_logits = true;
             continue;
@@ -554,6 +558,9 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     }
     if options.qwen_hc_up_repacked && !options.qwen_hc_cuda.uses_w8a16() {
         return Err("--qwen-hc-up-repacked requires --qwen-hc-cuda w8a16".to_owned());
+    }
+    if options.qwen_hc_cuda_v5 && !options.qwen_hc_cuda.uses_w8a16() {
+        return Err("--qwen-hc-cuda-v5 requires --qwen-hc-cuda w8a16".to_owned());
     }
     if options.qwen_hc_cuda.is_enabled() {
         if options.hc_kernels != HcKernels::FusedExact {
@@ -1624,6 +1631,7 @@ mod tests {
         assert!(defaults.options.qwen_hc_cuda_kernels.is_none());
         assert_eq!(defaults.options.qwen_hc_cuda_max_m, 16);
         assert!(!defaults.options.qwen_hc_up_repacked);
+        assert!(!defaults.options.qwen_hc_cuda_v5);
         assert!(defaults.options.gdn_chunk_cuda_kernels.is_none());
         assert!(!defaults.options.qwen_fused_router_align);
         assert!(parse(&["--perf-step", "--qwen-hc-cuda", "bf16"]).is_err());
@@ -1632,6 +1640,7 @@ mod tests {
         assert!(parse(&["--perf-step", "--qwen-hc-cuda-max-m", "0"]).is_err());
         assert!(parse(&["--perf-step", "--qwen-hc-cuda-max-m", "17"]).is_err());
         assert!(parse(&["--perf-step", "--qwen-hc-up-repacked"]).is_err());
+        assert!(parse(&["--perf-step", "--qwen-hc-cuda-v5"]).is_err());
         assert!(
             parse(&[
                 "--perf-step",
@@ -1640,6 +1649,19 @@ mod tests {
                 "--qwen-hc-cuda",
                 "bf16",
                 "--qwen-hc-up-repacked",
+            ])
+            .err()
+            .unwrap()
+            .contains("--qwen-hc-cuda w8a16")
+        );
+        assert!(
+            parse(&[
+                "--perf-step",
+                "--hc-kernels",
+                "fused-exact",
+                "--qwen-hc-cuda",
+                "bf16",
+                "--qwen-hc-cuda-v5",
             ])
             .err()
             .unwrap()
@@ -1682,6 +1704,7 @@ mod tests {
             "--qwen-hc-cuda-max-m",
             "12",
             "--qwen-hc-up-repacked",
+            "--qwen-hc-cuda-v5",
             "--gdn-kernels",
             "cuda-chunk",
             "--gdn-cuda-kernels",
@@ -1702,6 +1725,7 @@ mod tests {
         );
         assert_eq!(hc_and_fused.options.qwen_hc_cuda_max_m, 12);
         assert!(hc_and_fused.options.qwen_hc_up_repacked);
+        assert!(hc_and_fused.options.qwen_hc_cuda_v5);
         assert_eq!(hc_and_fused.options.gdn_kernels, GdnKernels::CudaChunk);
         assert_eq!(
             hc_and_fused.options.gdn_chunk_cuda_kernels,

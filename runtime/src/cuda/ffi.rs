@@ -2180,6 +2180,10 @@ pub(crate) mod mock {
                     "hc_up_gated_mix_w8a16_cuda" => (6, &[5]),
                     "hc_up_repack_w8a16_cuda" => (2, &[]),
                     "hc_up_gated_mix_w8a16_repacked_cuda" => (6, &[5]),
+                    "hc_repack_down_w8a16_cuda" => (3, &[1, 2]),
+                    "hc_combine_norm_down_w8a16_repacked_m8_cuda" => (17, &[13, 14, 15, 16]),
+                    "hc_down_w8a16_repacked_fused_cuda" => (10, &[7, 8, 9]),
+                    "hc_up_gated_mix_w8a16_repacked_m8_cuda" => (8, &[7]),
                     "mtp_chain_step_link_cuda" => (22, &[15, 16, 17, 18, 19, 20, 21]),
                     "mtp_chain_step_link_v2_cuda" | "mtp_chain_step_link_v3_cuda" => {
                         (24, &[15, 16, 17, 18, 19, 20, 21])

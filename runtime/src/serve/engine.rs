@@ -441,6 +441,7 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-hc-cuda-kernels DIR   build_kernels.py --set hc_cuda output (defaults to sibling hc_cuda)\n\
  --qwen-hc-cuda-max-m N       max flattened tokens M in 1..=16 using fused hc_down/hc_up CUDA kernels (default 16; hc_combine_norm_cuda always runs for all M)\n\
  --qwen-hc-up-repacked        Wave Q26-up opt-in load-time MMA repack for W8A16 hc_up (requires --qwen-hc-cuda w8a16; 0 B extra steady-state VRAM; default off)\n\
+ --qwen-hc-cuda-v5            Wave D6 (Q46) opt-in stream-fused combine_norm+hc_down (M<=8) + in-place repacked W_down_q + vectorized hc_up_v2 (requires --qwen-hc-cuda w8a16; 0 B extra steady-state VRAM; default off)\n\
  --qwen-prefill-last-logits   compute Qwen prefill lm_head/argmax only on final chunk's last row per request (opt-in; default off)\n\
  --qwen-slim-scratch          share QSA step scratch across layers and skip capture/isolated scratch for large Qwen chunks (opt-in; auto >256)\n\
  --qwen-skinny-bf16 off|scalar|tc-reg|auto  opt-in skinny-M SM80 BF16 GEMM kernels for Qwen decode (requires --gemm cublas; default off)\n\
@@ -532,6 +533,7 @@ impl EngineConfig {
             "--qwen-fast-moe-align" => self.options.qwen_fast_moe_align = true,
             "--qwen-fused-router-align" => self.options.qwen_fused_router_align = true,
             "--qwen-hc-up-repacked" => self.options.qwen_hc_up_repacked = true,
+            "--qwen-hc-cuda-v5" => self.options.qwen_hc_cuda_v5 = true,
             "--qwen-prefill-last-logits" => self.options.qwen_prefill_last_logits = true,
             "--qwen-slim-scratch" => self.options.qwen_slim_scratch = true,
             "--int8-projections-replace" => self.options.int8_projections_replace = true,
@@ -1475,6 +1477,9 @@ impl EngineConfig {
         if self.options.qwen_hc_up_repacked && !self.options.qwen_hc_cuda.uses_w8a16() {
             return Err("--qwen-hc-up-repacked requires --qwen-hc-cuda w8a16".to_owned());
         }
+        if self.options.qwen_hc_cuda_v5 && !self.options.qwen_hc_cuda.uses_w8a16() {
+            return Err("--qwen-hc-cuda-v5 requires --qwen-hc-cuda w8a16".to_owned());
+        }
         if self.options.qwen_hc_cuda.is_enabled() {
             if self.options.hc_kernels != HcKernels::FusedExact {
                 return Err("--qwen-hc-cuda requires --hc-kernels fused-exact".to_owned());
@@ -2387,6 +2392,7 @@ fn mtp_drafter_options(
         qwen_hc_cuda_kernels: config.options.qwen_hc_cuda_kernels.clone(),
         qwen_hc_cuda_max_m: config.options.qwen_hc_cuda_max_m,
         qwen_hc_up_repacked: config.options.qwen_hc_up_repacked,
+        qwen_hc_cuda_v5: config.options.qwen_hc_cuda_v5,
         mtp_fc_w8a16: config.options.mtp_fc_w8a16,
         mtp_single_graph: batched_drafter && config.options.mtp_single_graph,
         mtp_reuse_qsa_selection: batched_drafter && config.options.mtp_reuse_qsa_selection,
@@ -8967,6 +8973,7 @@ mod tests {
         assert!(default.options.qwen_hc_cuda_kernels.is_none());
         assert_eq!(default.options.qwen_hc_cuda_max_m, 16);
         assert!(!default.options.qwen_hc_up_repacked);
+        assert!(!default.options.qwen_hc_cuda_v5);
         assert!(default.options.gdn_chunk_cuda_kernels.is_none());
         assert!(!default.options.qwen_prefill_last_logits);
         assert!(!default.options.qwen_slim_scratch);
@@ -8983,6 +8990,7 @@ mod tests {
             "--qwen-hc-cuda-kernels",
             "--qwen-hc-cuda-max-m",
             "--qwen-hc-up-repacked",
+            "--qwen-hc-cuda-v5",
             "--gdn-chunk-cuda-kernels",
             "--qwen-prefill-last-logits",
             "--qwen-slim-scratch",
@@ -9022,6 +9030,7 @@ mod tests {
             "--qwen-hc-cuda-kernels",
             "/tmp/hc_cuda",
             "--qwen-hc-up-repacked",
+            "--qwen-hc-cuda-v5",
             "--qwen-prefill-last-logits",
             "--qwen-slim-scratch",
             "--qwen-skinny-bf16",
@@ -9045,6 +9054,8 @@ mod tests {
         );
         assert!(full.options.qwen_hc_up_repacked);
         assert!(mtp_drafter_options(&full, None, None, true).qwen_hc_up_repacked);
+        assert!(full.options.qwen_hc_cuda_v5);
+        assert!(mtp_drafter_options(&full, None, None, true).qwen_hc_cuda_v5);
         assert!(full.options.qwen_prefill_last_logits);
         assert!(full.options.qwen_slim_scratch);
         assert_eq!(full.options.qwen_skinny_bf16, SkinnyBf16Mode::Auto);
@@ -9075,6 +9086,7 @@ mod tests {
         assert!(parse(&["--qwen-hc-cuda-max-m", "0"]).is_err());
         assert!(parse(&["--qwen-hc-cuda-max-m", "17"]).is_err());
         assert!(parse(&["--qwen-hc-up-repacked"]).is_err());
+        assert!(parse(&["--qwen-hc-cuda-v5"]).is_err());
         assert!(
             parse(&[
                 "--hc-kernels",
@@ -9082,6 +9094,18 @@ mod tests {
                 "--qwen-hc-cuda",
                 "bf16",
                 "--qwen-hc-up-repacked",
+            ])
+            .err()
+            .unwrap()
+            .contains("--qwen-hc-cuda w8a16")
+        );
+        assert!(
+            parse(&[
+                "--hc-kernels",
+                "fused-exact",
+                "--qwen-hc-cuda",
+                "bf16",
+                "--qwen-hc-cuda-v5",
             ])
             .err()
             .unwrap()

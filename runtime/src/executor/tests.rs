@@ -23212,6 +23212,213 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
     );
     repacked_exec.commit(req_rep, 31).unwrap();
 
+    // 3c) Wave D6 (Q46) --qwen-hc-cuda-v5:
+    //     - Rejected when --qwen-hc-cuda is off or bf16.
+    //     - Legacy 7-entry v4 pack loads with v5=false, rejected cleanly with v5=true.
+    //     - 11-entry pack with v5=true repacks W_down in-place (0 B extra transient) and W_up
+    //       via single transient scratch -> 0 B net steady-state VRAM delta vs v4;
+    //       M<=8 decode dispatches 2-kernel v5 path (zero hc_combine_norm_cuda launches!);
+    //       M in 9..=16 dispatches repacked 3-kernel W8A16 path;
+    //       M=32 prefill stays 100% on untouched hc_combine_norm_cuda + BF16 cuBLASLt.
+    for mode in [QwenHcCudaMode::Off, QwenHcCudaMode::Bf16] {
+        let err = load_with(
+            &ctx_err,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                hc_kernels: HcKernels::FusedExact,
+                qwen_hc_cuda: mode,
+                qwen_hc_cuda_kernels: mode.is_enabled().then(|| hc_dir.0.clone()),
+                qwen_hc_cuda_v5: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .expect("qwen_hc_cuda_v5 must require --qwen-hc-cuda w8a16");
+        assert!(err.to_string().contains("--qwen-hc-cuda w8a16"), "{err}");
+    }
+
+    let hc_legacy7_dir = Directory::new();
+    super::hc_cuda::write_mock_pack_legacy7(&hc_legacy7_dir.0);
+    let err = load_with(
+        &ctx_err,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            hc_kernels: HcKernels::FusedExact,
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            qwen_hc_cuda: QwenHcCudaMode::W8a16,
+            qwen_hc_cuda_kernels: Some(hc_legacy7_dir.0.clone()),
+            qwen_hc_cuda_v5: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_hc_cuda_v5 must reject legacy 7-entry v4 hc_cuda pack");
+    assert!(
+        err.to_string().contains(hc_cuda::REPACK_DOWN_W8A16_KERNEL),
+        "{err}"
+    );
+
+    let ctx_v5 = context();
+    mock::clear_launches();
+    mock::clear_calls();
+    let mut v5_exec = load_with(
+        &ctx_v5,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            hc_kernels: HcKernels::FusedExact,
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            qwen_hc_cuda: QwenHcCudaMode::W8a16,
+            qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+            qwen_hc_cuda_v5: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let v5_resident_bytes = mock::resident_bytes();
+    let v5_cumulative_allocs = mock::allocated_bytes();
+    assert_eq!(
+        v5_resident_bytes, off_resident_bytes,
+        "qwen_hc_cuda_v5 must add 0 B net steady-state VRAM"
+    );
+    assert_eq!(
+        v5_cumulative_allocs - off_cumulative_allocs,
+        hc_cuda::HC_CUDA_UP_REPACK_ELEMENTS,
+        "qwen_hc_cuda_v5 W_down repack is in-place (0 B extra transient beyond single W_up scratch)"
+    );
+    assert_eq!(v5_exec.footprint.weights, off_footprint.weights);
+    assert_eq!(v5_exec.footprint.step_scratch, off_footprint.step_scratch);
+    let v5_load_launches = mock::launches();
+    assert_eq!(
+        v5_load_launches
+            .iter()
+            .filter(|l| l.name == hc_cuda::REPACK_DOWN_W8A16_KERNEL)
+            .count(),
+        2,
+        "1-layer v5 load must repack 2 W_down weights in-place (attn + mlp)"
+    );
+    assert_eq!(
+        v5_load_launches
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_REPACK_W8A16_KERNEL)
+            .count(),
+        2,
+        "1-layer v5 load must repack 2 W_up weights (attn + mlp)"
+    );
+
+    // M=5 (<= 8) decode dispatches 2-kernel v5 path (0 hc_combine_norm_cuda launches!).
+    let req_v5 = v5_exec.acquire().unwrap();
+    v5_exec.initialize_fresh(req_v5).unwrap();
+    mock::clear_launches();
+    let _ = v5_exec.bench_step_generation(&[decode(req_v5, 5)]).unwrap();
+    let decode_v5 = mock::launches();
+    assert_eq!(
+        decode_v5
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        decode_v5
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL)
+            .count(),
+        2
+    );
+    assert!(
+        !decode_v5
+            .iter()
+            .any(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL
+                || l.name == hc_cuda::DOWN_W8A16_FUSED_KERNEL
+                || l.name == hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_W8A16_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL),
+        "M<=8 v5 decode must dispatch 2-kernel v5 path exclusively"
+    );
+    v5_exec.commit(req_v5, 4).unwrap();
+
+    // M=12 (8 < M <= 16) uses 3-kernel repacked W8A16 path (no un-repacked hc_down on repacked W_down_q).
+    mock::clear_launches();
+    let _ = v5_exec
+        .step_generation_prefill_timed(&[decode(req_v5, 12)])
+        .unwrap();
+    let decode_v5_m12 = mock::launches();
+    assert_eq!(
+        decode_v5_m12
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        decode_v5_m12
+            .iter()
+            .filter(|l| l.name == hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        decode_v5_m12
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL)
+            .count(),
+        2
+    );
+    assert!(!decode_v5_m12.iter().any(|l| l.name
+        == hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL
+        || l.name == hc_cuda::DOWN_W8A16_FUSED_KERNEL
+        || l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL));
+    v5_exec.commit(req_v5, 11).unwrap();
+
+    // M=32 (> max_m=16) prefill stays 100% on untouched hc_combine_norm_cuda + BF16 cuBLASLt.
+    mock::clear_launches();
+    let _ = v5_exec
+        .step_generation_prefill_timed(&[decode(req_v5, 32)])
+        .unwrap();
+    let prefill_v5 = mock::launches();
+    assert_eq!(
+        prefill_v5
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+            .count(),
+        2
+    );
+    assert!(
+        !prefill_v5.iter().any(
+            |l| l.name == hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL
+                || l.name == hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL
+        ),
+        "M=32 prefill under qwen_hc_cuda_v5 must stay on untouched BF16 cuBLASLt path"
+    );
+    assert_eq!(
+        prefill_v5
+            .iter()
+            .filter(|l| l.name == "hc_down_epilogue_kernel")
+            .count(),
+        2
+    );
+    assert_eq!(
+        prefill_v5
+            .iter()
+            .filter(|l| l.name == "hc_gated_mix_chunks_kernel")
+            .count(),
+        2
+    );
+    v5_exec.commit(req_v5, 31).unwrap();
+    drop(v5_exec);
+    drop(ctx_v5);
+
     // 4) --qwen-fused-router-align: M=5 launches router_top10_align8_fused_e512_k10 (skipping
     //    separate router_top10_cuda + marlin_moe_align8), M=32 falls back to unfused path.
     for (small_gemm, expected_stride) in [
@@ -23685,6 +23892,70 @@ fn gdn_chunk_cuda_dispatch_scratch_and_mtp_drafter_hc_v2_and_lm_head_footprint()
     );
     drafter_w8.commit(d_req_w8, 0).unwrap();
     drafter_w8.release(d_req_w8).unwrap();
+
+    // Verify Wave D6 v5 (--qwen-hc-cuda-v5) on the layer-48 MTP drafter: repacks all 3 W_down
+    // weights (N=336 attn/mlp + N=320 final head) in-place and runs all 3 HC blocks at M=1 via
+    // the 2-kernel v5 path (zero hc_combine_norm_cuda launches, null injection_out on head N=320).
+    mock::clear_launches();
+    let drafter_v5_opts = ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        host_dir: Some(glue_dir.0.clone()),
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        hc_kernels: HcKernels::FusedExact,
+        qwen_hc_cuda: QwenHcCudaMode::W8a16,
+        qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+        qwen_hc_cuda_v5: true,
+        gdn_kernels: GdnKernels::CudaChunk,
+        max_step_tokens: Some(256),
+        ..ExecutorOptions::default()
+    };
+    let (drafter_v5_opts, _) = open_host_tensors(&mtp_pkg, &drafter_v5_opts).unwrap();
+    let mut drafter_v5 = load_with(&ctx_mtp, &mtp_pkg, &directory, &drafter_v5_opts).unwrap();
+    let drafter_v5_repacks: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name == hc_cuda::REPACK_DOWN_W8A16_KERNEL)
+        .collect();
+    assert_eq!(drafter_v5_repacks.len(), 3);
+    let repack_ns: Vec<u64> = drafter_v5_repacks.iter().map(|l| l.arguments[1]).collect();
+    assert_eq!(repack_ns, vec![336, 336, 320]);
+    drafter_v5
+        .install_shared_lm_head(donor_lm_head(&ctx_mtp, &directory))
+        .unwrap();
+    let d_req_v5 = drafter_v5.acquire().unwrap();
+    drafter_v5.initialize_fresh(d_req_v5).unwrap();
+    mock::clear_launches();
+    let _ = drafter_v5
+        .bench_step_generation(&[decode(d_req_v5, 1)])
+        .unwrap();
+    let drafter_v5_launches = mock::launches();
+    let v5_downs: Vec<_> = drafter_v5_launches
+        .iter()
+        .filter(|l| l.name == hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL)
+        .collect();
+    let v5_ups: Vec<_> = drafter_v5_launches
+        .iter()
+        .filter(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL)
+        .collect();
+    assert_eq!(v5_downs.len(), 3);
+    assert_eq!(v5_ups.len(), 3);
+    // Attn (N=336) and MLP (N=336) stage injection_out; final head (N=320) passes nullptr (0).
+    assert_ne!(v5_downs[0].arguments[10], 0);
+    assert_ne!(v5_downs[1].arguments[10], 0);
+    assert_eq!(v5_downs[2].arguments[10], 0);
+    assert_eq!(v5_downs[2].arguments[16], 320);
+    assert_ne!(v5_ups[0].arguments[6], 0);
+    assert_ne!(v5_ups[1].arguments[6], 0);
+    assert_eq!(v5_ups[2].arguments[6], 0);
+    assert!(
+        !drafter_v5_launches
+            .iter()
+            .any(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL
+                || l.name == hc_cuda::DOWN_W8A16_FUSED_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_W8A16_KERNEL)
+    );
+    drafter_v5.commit(d_req_v5, 0).unwrap();
+    drafter_v5.release(d_req_v5).unwrap();
 }
 
 #[test]

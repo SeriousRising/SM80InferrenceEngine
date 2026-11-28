@@ -38,11 +38,15 @@ from tools.hc_cuda import (
     HC_DOWN_N_TILE,
     HC_DOWN_PARTIALS_FLOATS,
     HC_DOWN_SPLIT_COUNTERS_U32,
+    HC_DOWN_V5_N_TILE,
     HC_H,
     HC_R,
     HC_SPLIT_K,
     HC_STREAMS,
     HC_UP_N_TILE,
+    HC_UP_V5_N_TILE,
+    HC_V5_INJECTION_STAGE_OFFSET_F32,
+    HC_V5_MAX_M,
     KERNEL_CONFIGS,
     SOURCE_FILE,
     verify_ptxas_stats,
@@ -50,10 +54,12 @@ from tools.hc_cuda import (
 
 TEST_MS = (0, 1, 3, 5, 8, 15, 16)
 REPACKED_PARITY_MS = (1, 5, 8, 9, 16)
+V5_PARITY_MS = (1, 5, 7, 8)
+V5_DOWN_NS = (320, 336)
 TEST_DOWN_NS = (320, 324, 336)
 TEST_DOWN_KS = (64, 192, 320, 10240)
 REPLAY_ITERS = 12
-BENCH_MS = (1, 5, 8, 16)
+BENCH_MS = (1, 5, 7, 8, 16)
 BENCH_WARMUP = 20
 BENCH_ITERS = 200
 DEFAULT_EPS = 1e-6
@@ -242,6 +248,20 @@ def reference_hc_up_repack_w8a16_np(w_up_q: np.ndarray) -> np.ndarray:
     return out.reshape(HC_STREAMS * HC_H, HC_R)
 
 
+def reference_hc_repack_down_w8a16_np(w_down_q: np.ndarray) -> np.ndarray:
+    """Exact NumPy reference for `hc_repack_down_w8a16_cuda` (Wave D6 v5 bijection)."""
+    arr = np.asarray(w_down_q, dtype=np.int8)
+    assert arr.ndim == 2 and arr.shape[1] % 64 == 0, f"unexpected w_down_q shape {arr.shape}"
+    rows, cols = arr.shape
+    chunks = cols // 64
+    blocks = arr.reshape(rows, chunks, 4, 16)
+    out = np.empty_like(blocks)
+    for t in range(4):
+        idx = [2 * t, 2 * t + 1, 8 + 2 * t, 9 + 2 * t]
+        out[:, :, t, :] = blocks[:, :, :, idx].reshape(rows, chunks, 16)
+    return out.reshape(rows, cols)
+
+
 def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any]:
     return {
         "mode": "dry-run",
@@ -251,6 +271,10 @@ def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any
         "kernels": [name for name, *_ in KERNEL_CONFIGS],
         "m_values": list(TEST_MS),
         "repacked_parity_m_values": list(REPACKED_PARITY_MS),
+        "v5_parity_m_values": list(V5_PARITY_MS),
+        "v5_down_n_values": list(V5_DOWN_NS),
+        "v5_down_n_tile": HC_DOWN_V5_N_TILE,
+        "v5_up_n_tile": HC_UP_V5_N_TILE,
         "combine_modes": [0, 1],
         "has_pending_modes": [0, 1, "mixed"],
         "down_n_values": list(TEST_DOWN_NS),
@@ -258,13 +282,17 @@ def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any
         "down_n_tile": HC_DOWN_N_TILE,
         "split_k": HC_SPLIT_K,
         "replay_iters": REPLAY_ITERS,
-        "weight_formats": ["bf16", "w8a16", "w8a16_repacked"],
+        "weight_formats": ["bf16", "w8a16", "w8a16_repacked", "w8a16_v5"],
         "guard_cases": [
             "hc_combine_norm_cuda: tokens=0, tokens=-1, combine=0_null_ptrs",
             "hc_down_*_fused_cuda: m=0, m=-1, m=17, n=0, n=-4, k=0, k=32, n=320_null_injection, n=324_null_injection",
             "hc_down_*_fused_cuda: back_to_back_replay_self_cleaning_counters",
             "hc_up_gated_mix_*_cuda: m=0, m=-1, m=17",
             "hc_up_gated_mix_w8a16_repacked_cuda: m=0, m=-1, m=17",
+            "hc_repack_down_w8a16_cuda: n=0, k=0, k=32, in_place_bijection_n320_n336",
+            "hc_combine_norm_down_w8a16_repacked_m8_cuda: m=0, m=-1, m=9, n=0, combine=0_null_ptrs, n=336_null_injection",
+            "hc_down_w8a16_repacked_fused_cuda: m=0, m=17, k=64, bit_exact_m9_m16",
+            "hc_up_gated_mix_w8a16_repacked_m8_cuda: m=0, m=-1, m=9, staged_injection_handoff",
         ],
         "bench": bench,
         "bench_m_values": list(BENCH_MS) if bench else [],
@@ -962,6 +990,301 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
 
     assert torch.all(split_counters == 0), "split_counters non-zero after e2e pipeline"
 
+    # 5. Wave D6 (Q46) v5: in-place W_down repack, stream-fused combine_norm+down (M<=8),
+    #    repacked M<=16 down fallback, and vectorized M<=8 up_gated_mix.
+    up_v5_grid_x = HC_H // HC_UP_V5_N_TILE
+    stage_inj_ptr = partials.data_ptr() + HC_V5_INJECTION_STAGE_OFFSET_F32 * 4
+
+    def down_v5_grid(n_cols: int) -> tuple[int, int, int]:
+        return (_cdiv(n_cols, HC_DOWN_V5_N_TILE), HC_SPLIT_K, 1)
+
+    max_v5_comb_ulp = 0
+    max_v5_norm_ulp = 0
+    max_v5_lr_ulp = 0
+    max_v5_inj_ulp = 0
+    max_v5_down_m16_ulp = 0
+    max_v5_up_ulp = 0
+    max_v5_e2e_ulp = 0
+    v5_replay_max_ulp = 0
+
+    # 5a. Guard checks on v5 entry points (must not touch outputs or split_counters).
+    v5_comb_guard = torch.full((1, HC_STREAMS, HC_H), 2.5, dtype=torch.bfloat16, device=device)
+    v5_norm_guard = v5_comb_guard.clone()
+    v5_lr_guard = torch.full((1, HC_R), -2.5, dtype=torch.bfloat16, device=device)
+    v5_inj_guard = torch.full((1, HC_STREAMS), -2.5, dtype=torch.bfloat16, device=device)
+    v5_up_guard = torch.full((1, HC_H), -4.5, dtype=torch.bfloat16, device=device)
+    for bad_m, bad_n in ((0, 336), (-1, 336), (HC_V5_MAX_M + 1, 336), (1, 0), (1, -8)):
+        driver.launch(
+            functions["hc_combine_norm_down_w8a16_repacked_m8_cuda"],
+            down_v5_grid(HC_DOWN_MAX_N),
+            (256, 1, 1),
+            0,
+            [
+                0, 0, 0, 0, 0, v5_comb_guard, v5_norm_guard, 0, 0, v5_lr_guard, v5_inj_guard,
+                partials, split_counters, 1, DEFAULT_EPS, bad_m, bad_n,
+            ],
+            stream,
+        )
+    for bad_m, bad_k in ((0, 10240), (17, 10240), (5, 64)):
+        driver.launch(
+            functions["hc_down_w8a16_repacked_fused_cuda"],
+            down_grid(HC_DOWN_MAX_N),
+            (256, 1, 1),
+            0,
+            [0, 0, 0, v5_lr_guard, v5_inj_guard, partials, split_counters, bad_m, 336, bad_k],
+            stream,
+        )
+    for bad_m in (0, -1, HC_V5_MAX_M + 1):
+        driver.launch(
+            functions["hc_up_gated_mix_w8a16_repacked_m8_cuda"],
+            (up_v5_grid_x, 1, 1),
+            (128, 1, 1),
+            0,
+            [0, 0, 0, 0, v5_up_guard, 0, v5_inj_guard, bad_m],
+            stream,
+        )
+    torch.cuda.synchronize(device)
+    assert torch.all(v5_comb_guard == 2.5) and torch.all(v5_norm_guard == 2.5)
+    assert torch.all(v5_lr_guard == -2.5) and torch.all(v5_inj_guard == -2.5)
+    assert torch.all(v5_up_guard == -4.5)
+    assert torch.all(split_counters == 0)
+
+    # 5b. In-place W_down repack bijection + stream-fused combine_norm+down + M<=16 repacked down.
+    v5_w_down_map: dict[int, tuple[Any, Any, Any]] = {}
+    for n in V5_DOWN_NS:
+        w_down_bf16_n = (
+            torch.randn((n, HC_STREAMS * HC_H), dtype=torch.bfloat16, device=device, generator=gen)
+            * 0.02
+        )
+        w_q_raw, w_scales_n = _quantize_w8a16_torch(w_down_bf16_n)
+        w_q_rep = w_q_raw.clone()
+        driver.launch(
+            functions["hc_repack_down_w8a16_cuda"],
+            (_cdiv(n, HC_DOWN_N_TILE), 1, 1),
+            (256, 1, 1),
+            0,
+            [w_q_rep, n, HC_STREAMS * HC_H],
+            stream,
+        )
+        torch.cuda.synchronize(device)
+        ref_down_rep = reference_hc_repack_down_w8a16_np(w_q_raw.cpu().numpy())
+        assert np.array_equal(w_q_rep.cpu().numpy(), ref_down_rep), (
+            f"hc_repack_down_w8a16_cuda in-place bijection mismatch for N={n}"
+        )
+        v5_w_down_map[n] = (w_q_raw, w_q_rep, w_scales_n)
+
+        # Verify M=1,8,9,16 repacked fallback matches v4 bit-exact.
+        for m in (1, 8, 9, 16):
+            x_in = torch.randn((m, HC_STREAMS * HC_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+            lr_v4 = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
+            inj_v4 = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device) if n > HC_R else 0
+            lr_rep = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
+            inj_rep = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device) if n > HC_R else 0
+            driver.launch(
+                functions["hc_down_w8a16_fused_cuda"],
+                down_grid(n),
+                (256, 1, 1),
+                0,
+                [x_in, w_q_raw, w_scales_n, lr_v4, inj_v4, partials, split_counters, m, n, HC_STREAMS * HC_H],
+                stream,
+            )
+            driver.launch(
+                functions["hc_down_w8a16_repacked_fused_cuda"],
+                down_grid(n),
+                (256, 1, 1),
+                0,
+                [x_in, w_q_rep, w_scales_n, lr_rep, inj_rep, partials, split_counters, m, n, HC_STREAMS * HC_H],
+                stream,
+            )
+            torch.cuda.synchronize(device)
+            u_lr = _bf16_ulp_diff_torch(lr_rep, lr_v4)
+            max_v5_down_m16_ulp = max(max_v5_down_m16_ulp, u_lr)
+            assert u_lr == 0, f"hc_down_w8a16_repacked_fused_cuda lr M={m} N={n} ulp={u_lr}"
+            if n > HC_R:
+                u_inj = _bf16_ulp_diff_torch(inj_rep, inj_v4)
+                max_v5_down_m16_ulp = max(max_v5_down_m16_ulp, u_inj)
+                assert u_inj == 0, f"hc_down_w8a16_repacked_fused_cuda inj M={m} N={n} ulp={u_inj}"
+
+        # Verify stream-fused combine_norm + down + vectorized up_gated_mix (2-kernel v5 pipeline)
+        # across M = 1, 5, 7, 8 and combine = 0, 1.
+        for m in V5_PARITY_MS:
+            streams = torch.randn((m, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device, generator=gen)
+            block = torch.randn((m, HC_H), dtype=torch.bfloat16, device=device, generator=gen)
+            inj_in = torch.randn((m, HC_STREAMS), dtype=torch.bfloat16, device=device, generator=gen)
+            pending_list = [torch.ones((m,), dtype=torch.int32, device=device)]
+            if m > 1:
+                pending_list.append((torch.arange(m, dtype=torch.int32, device=device) & 1))
+
+            for combine_flag in (0, 1):
+                cases = [None] if combine_flag == 0 else pending_list
+                for has_pending in cases:
+                    comb_v4 = torch.empty_like(streams) if combine_flag else 0
+                    norm_v4 = torch.empty_like(streams)
+                    lr_v4 = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
+                    inj_v4 = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device) if n > HC_R else 0
+                    out_v4 = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
+
+                    driver.launch(
+                        functions["hc_combine_norm_cuda"],
+                        (m, HC_STREAMS, 1),
+                        (256, 1, 1),
+                        0,
+                        [
+                            streams,
+                            block if combine_flag else 0,
+                            inj_in if combine_flag else 0,
+                            has_pending if combine_flag else 0,
+                            weight,
+                            comb_v4,
+                            norm_v4,
+                            combine_flag,
+                            DEFAULT_EPS,
+                            m,
+                        ],
+                        stream,
+                    )
+                    driver.launch(
+                        functions["hc_down_w8a16_fused_cuda"],
+                        down_grid(n),
+                        (256, 1, 1),
+                        0,
+                        [norm_v4, w_q_raw, w_scales_n, lr_v4, inj_v4, partials, split_counters, m, n, HC_STREAMS * HC_H],
+                        stream,
+                    )
+                    driver.launch(
+                        functions["hc_up_gated_mix_w8a16_repacked_cuda"],
+                        (up_grid_x, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        [lr_v4, w_up_q_repacked, w_up_scales, norm_v4, out_v4, m],
+                        stream,
+                    )
+
+                    # v5 2-kernel pipeline using shared pending_injection buffer via partials staging
+                    # (exact runtime aliasing layout!).
+                    comb_v5 = torch.empty_like(streams) if combine_flag else 0
+                    norm_v5 = torch.empty_like(streams)
+                    lr_v5 = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
+                    pending_inj_v5 = inj_in.clone()
+                    out_v5 = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
+
+                    driver.launch(
+                        functions["hc_combine_norm_down_w8a16_repacked_m8_cuda"],
+                        down_v5_grid(n),
+                        (256, 1, 1),
+                        0,
+                        [
+                            streams,
+                            block if combine_flag else 0,
+                            pending_inj_v5 if combine_flag else 0,
+                            has_pending if combine_flag else 0,
+                            weight,
+                            comb_v5,
+                            norm_v5,
+                            w_q_rep,
+                            w_scales_n,
+                            lr_v5,
+                            stage_inj_ptr if n > HC_R else 0,
+                            partials,
+                            split_counters,
+                            combine_flag,
+                            DEFAULT_EPS,
+                            m,
+                            n,
+                        ],
+                        stream,
+                    )
+                    driver.launch(
+                        functions["hc_up_gated_mix_w8a16_repacked_m8_cuda"],
+                        (up_v5_grid_x, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        [
+                            lr_v5,
+                            w_up_q_repacked,
+                            w_up_scales,
+                            norm_v5,
+                            out_v5,
+                            stage_inj_ptr if n > HC_R else 0,
+                            pending_inj_v5 if n > HC_R else 0,
+                            m,
+                        ],
+                        stream,
+                    )
+                    torch.cuda.synchronize(device)
+
+                    if combine_flag:
+                        u_comb = _bf16_ulp_diff_torch(comb_v5, comb_v4)
+                        max_v5_comb_ulp = max(max_v5_comb_ulp, u_comb)
+                        assert u_comb <= 1, f"v5 comb M={m} N={n} ulp={u_comb}"
+                    u_norm = _bf16_ulp_diff_torch(norm_v5, norm_v4)
+                    u_lr = _bf16_ulp_diff_torch(lr_v5, lr_v4)
+                    u_out = _bf16_ulp_diff_torch(out_v5, out_v4)
+                    max_v5_norm_ulp = max(max_v5_norm_ulp, u_norm)
+                    max_v5_lr_ulp = max(max_v5_lr_ulp, u_lr)
+                    max_v5_e2e_ulp = max(max_v5_e2e_ulp, u_out)
+                    assert u_norm <= 1, f"v5 norm M={m} N={n} combine={combine_flag} ulp={u_norm}"
+                    assert u_lr <= 1, f"v5 lr M={m} N={n} combine={combine_flag} ulp={u_lr}"
+                    assert u_out <= 1, f"v5 e2e out M={m} N={n} combine={combine_flag} ulp={u_out}"
+                    if n > HC_R:
+                        u_inj = _bf16_ulp_diff_torch(pending_inj_v5, inj_v4)
+                        max_v5_inj_ulp = max(max_v5_inj_ulp, u_inj)
+                        assert u_inj <= 1, f"v5 inj M={m} N={n} combine={combine_flag} ulp={u_inj}"
+
+                    # Standalone up_v5 check vs up_v4 on identical inputs.
+                    out_up_v5 = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
+                    driver.launch(
+                        functions["hc_up_gated_mix_w8a16_repacked_m8_cuda"],
+                        (up_v5_grid_x, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        [lr_v4, w_up_q_repacked, w_up_scales, norm_v4, out_up_v5, 0, 0, m],
+                        stream,
+                    )
+                    torch.cuda.synchronize(device)
+                    u_up = _bf16_ulp_diff_torch(out_up_v5, out_v4)
+                    max_v5_up_ulp = max(max_v5_up_ulp, u_up)
+                    assert u_up == 0, f"v5 standalone up M={m} ulp={u_up}"
+
+    # 5c. Back-to-back v5 replay determinism without re-zeroing split_counters.
+    _, w_q_rep_336, w_scales_336 = v5_w_down_map[336]
+    for m in (1, 7, 8):
+        streams = torch.randn((m, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device, generator=gen)
+        block = torch.randn((m, HC_H), dtype=torch.bfloat16, device=device, generator=gen)
+        inj_in = torch.randn((m, HC_STREAMS), dtype=torch.bfloat16, device=device, generator=gen)
+        has_pending = torch.ones((m,), dtype=torch.int32, device=device)
+        comb_rep = torch.empty_like(streams)
+        norm_rep = torch.empty_like(streams)
+        lr_rep = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
+        inj_rep = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device)
+        first_lr = None
+        first_inj = None
+        for rep in range(REPLAY_ITERS):
+            driver.launch(
+                functions["hc_combine_norm_down_w8a16_repacked_m8_cuda"],
+                down_v5_grid(336),
+                (256, 1, 1),
+                0,
+                [
+                    streams, block, inj_in, has_pending, weight, comb_rep, norm_rep,
+                    w_q_rep_336, w_scales_336, lr_rep, inj_rep, partials, split_counters,
+                    1, DEFAULT_EPS, m, 336,
+                ],
+                stream,
+            )
+            torch.cuda.synchronize(device)
+            if rep == 0:
+                first_lr = lr_rep.clone()
+                first_inj = inj_rep.clone()
+            else:
+                assert first_lr is not None and first_inj is not None
+                u0 = _bf16_ulp_diff_torch(lr_rep, first_lr)
+                u1 = _bf16_ulp_diff_torch(inj_rep, first_inj)
+                v5_replay_max_ulp = max(v5_replay_max_ulp, u0, u1)
+                assert max(u0, u1) == 0, f"v5 replay non-deterministic M={m} iter={rep}: {(u0, u1)}"
+
+    assert torch.all(split_counters == 0), "split_counters non-zero after v5 verification"
+
     result: dict[str, Any] = {
         "mode": "execute",
         "status": "PASS",
@@ -983,6 +1306,15 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         "max_up_w8a16_repacked_vs_raw_ulp": max_up_w8a16_repacked_vs_raw_ulp,
         "max_e2e_bf16_abs": max_e2e_bf16_abs,
         "max_e2e_w8a16_abs": max_e2e_w8a16_abs,
+        "v5_parity_m_values": list(V5_PARITY_MS),
+        "v5_max_combine_ulp": max_v5_comb_ulp,
+        "v5_max_norm_ulp": max_v5_norm_ulp,
+        "v5_max_lowrank_ulp": max_v5_lr_ulp,
+        "v5_max_injection_ulp": max_v5_inj_ulp,
+        "v5_max_down_m16_ulp": max_v5_down_m16_ulp,
+        "v5_max_up_ulp": max_v5_up_ulp,
+        "v5_max_e2e_ulp": max_v5_e2e_ulp,
+        "v5_replay_max_ulp": v5_replay_max_ulp,
     }
 
     if bench:
@@ -1053,7 +1385,7 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
             t_up_bf16 = _bench_cuda_fn(launch_up_bf16)
             t_up_w8 = _bench_cuda_fn(launch_up_w8)
             t_up_w8_repacked = _bench_cuda_fn(launch_up_w8_repacked)
-            bench_results[f"M={m}"] = {
+            row_bench: dict[str, float] = {
                 "hc_combine_norm_us": round(t_cn, 3),
                 "hc_down_bf16_fused_us": round(t_down_bf16, 3),
                 "hc_down_w8a16_fused_us": round(t_down_w8, 3),
@@ -1064,6 +1396,36 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                 "total_w8a16_us": round(t_cn + t_down_w8 + t_up_w8, 3),
                 "total_w8a16_repacked_us": round(t_cn + t_down_w8 + t_up_w8_repacked, 3),
             }
+            if m <= HC_V5_MAX_M:
+                launch_v5_down = driver.prepare_launch(
+                    functions["hc_combine_norm_down_w8a16_repacked_m8_cuda"],
+                    down_v5_grid(336),
+                    (256, 1, 1),
+                    0,
+                    [
+                        streams, block, inj_in, has_pending, weight, comb_out, norm_out,
+                        w_q_rep_336, w_scales_336, lr_out, stage_inj_ptr, partials,
+                        split_counters, 1, DEFAULT_EPS, m, 336,
+                    ],
+                    stream,
+                )
+                launch_v5_up = driver.prepare_launch(
+                    functions["hc_up_gated_mix_w8a16_repacked_m8_cuda"],
+                    (up_v5_grid_x, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    [lr_out, w_up_q_repacked, w_up_scales, norm_out, final_out, stage_inj_ptr, inj_out, m],
+                    stream,
+                )
+                t_v5_down = _bench_cuda_fn(launch_v5_down)
+                t_v5_up = _bench_cuda_fn(launch_v5_up)
+                t_v4_rep = t_cn + t_down_w8 + t_up_w8_repacked
+                t_v5_tot = t_v5_down + t_v5_up
+                row_bench["hc_combine_norm_down_v5_us"] = round(t_v5_down, 3)
+                row_bench["hc_up_gated_mix_v5_us"] = round(t_v5_up, 3)
+                row_bench["total_v5_us"] = round(t_v5_tot, 3)
+                row_bench["v5_speedup_vs_v4_repacked"] = round(t_v4_rep / t_v5_tot, 3)
+            bench_results[f"M={m}"] = row_bench
         assert torch.all(split_counters == 0), "split_counters non-zero after batched bench"
         result["bench"] = bench_results
 
