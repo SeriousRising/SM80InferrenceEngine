@@ -4040,3 +4040,156 @@ fn wave_q29_legacy_v3_pack_loads_and_captures_per_row_buckets() {
         0
     );
 }
+
+/// Finding #4: a launch error inside `--mtp-single-graph` must drain the stream
+/// and invalidate partially updated state so shared pinned staging is never
+/// stranded `HostInFlight` for subsequent rounds or independent admitted requests.
+#[test]
+fn mtp_single_graph_launch_error_cleans_up_staging_for_subsequent_requests() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let (glue_dir, records) = mtp_glue_directory_vocab(128);
+    let package = mtp_package(&records);
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let topk_v4 = topk_cuda_kernels_v4();
+    let vocab = Arc::new(DraftVocab::new((0..128).collect()).unwrap());
+
+    let opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        draft_head: DraftHead::W8a16,
+        draft_vocab: Some(vocab),
+        cuda_graph: true,
+        fast_draft_sampling: true,
+        topk_cuda_kernels: Some(topk_v4.0.clone()),
+        mtp_single_graph: true,
+        max_context: Some(1024),
+        ..ple_options(&package, &glue_dir)
+    };
+    let host = opts.host_tensors.clone().expect("glue hosts");
+    let mut exec = load_range(&ctx, &package, &directory, &opts).unwrap();
+    assert!(exec.mtp_single_graph_active());
+    exec.install_quantized_lm_head(pruned_quantized_lm_head(&ctx, 128))
+        .unwrap();
+    let mut drafter = super::mtp::BatchedMtpDrafter::new(exec, host).unwrap();
+
+    // Admit two independent requests and initialize both.
+    let slot_a = drafter.admit().unwrap();
+    let slot_b = drafter.admit().unwrap();
+    let init_ids = vec![1i64; 16];
+    let init_multi = vec![0u16; 16 * HC_WIDTH];
+    drafter.absorb(slot_a, &init_ids, &init_multi).unwrap();
+    drafter.absorb(slot_b, &init_ids, &init_multi).unwrap();
+    let base_a_before = drafter.base_position(slot_a);
+    let base_b_before = drafter.base_position(slot_b);
+
+    let verify_multi = DeviceMultiRows {
+        buffer: drafter.executor().scratch.streams_a.raw_address(),
+        context: drafter.executor().context_raw_handle(),
+        first_row: 0,
+        rows: 5,
+    };
+    let queue_chain_tokens = |d: &super::mtp::BatchedMtpDrafter<'_>, toks: &[i32]| {
+        let sg = d.executor().mtp_single_graph.as_ref().unwrap();
+        let bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+        mock::queue_download_contents(sg.chain_tokens_out.address(), bytes);
+    };
+    let prev_drafts = [10, 11, 12, 13];
+    let accepted = super::mtp::Accepted {
+        count: 1,
+        bonus: 11,
+        emitted: vec![10, 11],
+    };
+
+    // 1) Inject a transient `cuLaunchKernel` failure during `slot_a`'s single-graph round.
+    mock::fail_once(Operation::LaunchKernel);
+    let err = drafter
+        .draft_next_round(
+            &[super::mtp::DraftNextInput {
+                request: slot_a,
+                accepted: &accepted,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("cuLaunchKernel"),
+        "expected injected launch failure, got: {err}"
+    );
+    assert_eq!(drafter.base_position(slot_a), base_a_before);
+    assert!(!drafter.executor().slots[slot_a.slot_index()].is_pending());
+    assert!(
+        drafter.executor().device_multi_rows(slot_a).is_err(),
+        "failed single-graph round must invalidate stale device_multi_rows"
+    );
+
+    // 2) Immediately run independent `slot_b` WITHOUT any manual stream synchronize:
+    //    must succeed and produce 4 drafts (no `pinned host buffer is in flight`).
+    queue_chain_tokens(&drafter, &[20, 21, 22, 23]);
+    let drafts_b = drafter
+        .draft_next_round(
+            &[super::mtp::DraftNextInput {
+                request: slot_b,
+                accepted: &accepted,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+        )
+        .unwrap();
+    assert_eq!(drafts_b, vec![vec![20, 21, 22, 23]]);
+    assert_eq!(drafter.base_position(slot_b), base_b_before + 2);
+
+    // 3) Retry `slot_a` cleanly (this also captures and warms up the graph bucket).
+    queue_chain_tokens(&drafter, &[30, 31, 32, 33]);
+    let drafts_a = drafter
+        .draft_next_round(
+            &[super::mtp::DraftNextInput {
+                request: slot_a,
+                accepted: &accepted,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+        )
+        .unwrap();
+    assert_eq!(drafts_a, vec![vec![30, 31, 32, 33]]);
+
+    // 4) Also inject a `cuGraphLaunch` failure on the warmed graph and confirm immediate recovery.
+    mock::fail_once(Operation::GraphLaunch);
+    let graph_err = drafter
+        .draft_next_round(
+            &[super::mtp::DraftNextInput {
+                request: slot_a,
+                accepted: &accepted,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+        )
+        .unwrap_err();
+    assert!(
+        graph_err.to_string().contains("cuGraphLaunch"),
+        "expected injected graph launch failure, got: {graph_err}"
+    );
+    queue_chain_tokens(&drafter, &[40, 41, 42, 43]);
+    let drafts_b2 = drafter
+        .draft_next_round(
+            &[super::mtp::DraftNextInput {
+                request: slot_b,
+                accepted: &accepted,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+        )
+        .unwrap();
+    assert_eq!(drafts_b2, vec![vec![40, 41, 42, 43]]);
+
+    drafter.release(slot_b).unwrap();
+    drafter.release(slot_a).unwrap();
+}

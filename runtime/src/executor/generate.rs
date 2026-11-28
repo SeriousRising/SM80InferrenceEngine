@@ -193,6 +193,7 @@ struct OverlapRank1Worker<'a, 'ctx> {
     drafter: Option<&'a mut MtpDrafter<'ctx>>,
     draft_count: usize,
     draft_after: bool,
+    retain_multi: bool,
     payload_mode: PpPayloadMode,
     phase_timing: bool,
     jobs: Receiver<Rank1Job>,
@@ -262,15 +263,19 @@ impl OverlapRank1Worker<'_, '_> {
                 device_inputs: peer,
             };
             let rank1_started = Instant::now();
-            let (output1, timing1) = match self.rank1.step_generation_prompt(&[input1], true, true)
-            {
-                Ok(stepped) => stepped,
-                Err(error) => {
-                    // Keep the step error; a resolve failure is secondary.
-                    let _ = self.rank1.resolve_failed_generation_step(self.request1);
-                    return Err(error);
-                }
-            };
+            let download_multi = self.retain_multi || self.drafter.is_some();
+            let (mut output1, timing1) =
+                match self
+                    .rank1
+                    .step_generation_prompt(&[input1], true, download_multi)
+                {
+                    Ok(stepped) => stepped,
+                    Err(error) => {
+                        // Keep the step error; a resolve failure is secondary.
+                        let _ = self.rank1.resolve_failed_generation_step(self.request1);
+                        return Err(error);
+                    }
+                };
             let rank1_wall_seconds = rank1_started.elapsed().as_secs_f64();
             let completed = (|| {
                 let peer_copy_gpu_seconds = copy.gpu_seconds()?;
@@ -289,11 +294,11 @@ impl OverlapRank1Worker<'_, '_> {
             let commit_started = Instant::now();
             self.rank1.commit(self.request1, tokens - 1)?;
             let commit_rank1_seconds = commit_started.elapsed().as_secs_f64();
-            let step = TwoRankStep {
+            let mut step = TwoRankStep {
                 next_token,
-                argmax: output1.requests[0].argmax.clone(),
-                multi_bf16: output1.requests[0].multi_bf16.clone(),
-                margins: output1.requests[0].margins.clone(),
+                argmax: std::mem::take(&mut output1.requests[0].argmax),
+                multi_bf16: std::mem::take(&mut output1.requests[0].multi_bf16),
+                margins: std::mem::take(&mut output1.requests[0].margins),
                 rank0: job.timing0,
                 rank1: timing1,
                 rank0_wall_seconds: job.rank0_wall_seconds,
@@ -329,6 +334,11 @@ impl OverlapRank1Worker<'_, '_> {
                 } else {
                     drafter.absorb(&next_ids, &step.multi_bf16)?;
                 }
+            }
+            if !self.retain_multi {
+                // Release consumed prompt hidden vectors immediately (both length and backing
+                // heap allocation) so long-prompt serving does not retain 640 MiB–5 GiB.
+                step.multi_bf16 = Vec::new();
             }
             let absorb_seconds = absorb_started.elapsed().as_secs_f64();
             let work_seconds = step.rank0_wall_seconds
@@ -1139,20 +1149,6 @@ fn absorb_prefill_targets(
         .collect())
 }
 
-/// True when every request's starting compact row fits in `mtp_hidden_norm`'s
-/// 1-byte per-request row offset (`<= u8::MAX`). Always true for single-request
-/// prefill chunks of any length (`first_row == 0`).
-fn all_first_rows_fit_u8(token_ids: &[Vec<i64>]) -> bool {
-    let mut compact = 0usize;
-    for ids in token_ids {
-        if compact > u8::MAX as usize {
-            return false;
-        }
-        compact += ids.len();
-    }
-    true
-}
-
 /// One request's chunk of an overlapped prefill step
 /// ([`BatchedGenerator::prefill_overlapped`]). `absorb` is set for every
 /// chunk exactly when the caller passes a drafter.
@@ -1486,11 +1482,9 @@ fn prefill_rank1_finish(
             device_inputs: peer,
         })
         .collect();
-    let use_device_multi = drafter.as_deref().is_some_and(|drafter| {
-        pending.absorbs.is_some()
-            && drafter.shares_context_with(rank1)
-            && all_first_rows_fit_u8(&pending.token_ids)
-    });
+    let use_device_multi = drafter
+        .as_deref()
+        .is_some_and(|drafter| pending.absorbs.is_some() && drafter.shares_context_with(rank1));
     // Wave Q16 Part A: when every absorb is a mid-prompt chunk (`next_first.is_some()` and
     // `!want_drafts`) and hidden rows stay on device, all `next_ids = [chunk[1..], next_first]`
     // are known before Rank 1 launches. Run pure-CPU `MtpGlue::normed_embed` inside Rank 1's
@@ -1599,7 +1593,6 @@ fn prefill_rank1_finish(
         let mut targets = Vec::with_capacity(pending.requests.len());
         for (request, ids) in pending.requests.iter().zip(&pending.token_ids) {
             let multi = verify_multi_rows(rank1, request.rank1, ids.len())
-                .filter(|rows| rows.first_row() <= u8::MAX as usize)
                 .ok_or_else(no_verify_multi_rows)?;
             targets.push(TargetMulti::Device(multi));
         }
@@ -1925,7 +1918,9 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
     }
 
     /// Runs chunked prefill with rank 0 one chunk ahead of rank 1 and the
-    /// optional drafter. Decode and the serial `run_chunk` path are unchanged.
+    /// optional drafter, retaining each chunk's `multi_bf16` for callers that
+    /// inspect intermediate hidden rows. Decode and the serial `run_chunk` path
+    /// are unchanged.
     pub fn run_prefill_overlap(
         &mut self,
         prompt_ids: &[i64],
@@ -1933,6 +1928,47 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         drafter: Option<&mut MtpDrafter<'ctx1>>,
         draft_count: usize,
         draft_after: bool,
+    ) -> Result<PrefillOutput, ExecutorError> {
+        self.run_prefill_overlap_inner(
+            prompt_ids,
+            chunk_size,
+            drafter,
+            draft_count,
+            draft_after,
+            true,
+        )
+    }
+
+    /// Runs overlapped chunked prefill for serving callers that need only the
+    /// final token and drafts, releasing each chunk's `multi_bf16` buffer
+    /// immediately after draft absorption instead of retaining prompt-length
+    /// hidden states in host memory.
+    pub fn run_prefill_overlap_release_multi(
+        &mut self,
+        prompt_ids: &[i64],
+        chunk_size: usize,
+        drafter: Option<&mut MtpDrafter<'ctx1>>,
+        draft_count: usize,
+        draft_after: bool,
+    ) -> Result<PrefillOutput, ExecutorError> {
+        self.run_prefill_overlap_inner(
+            prompt_ids,
+            chunk_size,
+            drafter,
+            draft_count,
+            draft_after,
+            false,
+        )
+    }
+
+    fn run_prefill_overlap_inner(
+        &mut self,
+        prompt_ids: &[i64],
+        chunk_size: usize,
+        drafter: Option<&mut MtpDrafter<'ctx1>>,
+        draft_count: usize,
+        draft_after: bool,
+        retain_multi: bool,
     ) -> Result<PrefillOutput, ExecutorError> {
         let limit = self
             .rank0
@@ -1961,6 +1997,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
                 drafter,
                 draft_count,
                 draft_after,
+                retain_multi,
                 payload_mode,
                 phase_timing,
                 jobs: job_rx,
