@@ -701,6 +701,7 @@ KERNEL_SETS = {"layer0": kernel_specs, "qsa": qsa_kernel_specs,
                "qsa_prefill_cuda": None, "qsa_scores_cuda": None,
                "marlin_moe": None, "marlin_moe_fast": None, "marlin_dense": None,
                "gdn_cuda": None, "gdn_chunk_cuda": None, "hc_cuda": None, "router_cuda": None, "topk_cuda": None,
+               "small_gemm_cuda": None,
                "inkling_moe_cuda": None, "inkling_attn_cuda": None, "inkling_ops_cuda": None}
 
 
@@ -1121,6 +1122,10 @@ def build(out: Path, kernel_set: str = "layer0") -> dict[str, Any]:
         from tools.topk_cuda import build_topk_cuda
 
         return build_topk_cuda(out)
+    if kernel_set == "small_gemm_cuda":
+        from tools.small_gemm_cuda import build_small_gemm_cuda
+
+        return build_small_gemm_cuda(out)
     if kernel_set == "inkling_moe_cuda":
         from tools.inkling_moe_cuda import build_inkling_moe_cuda
 

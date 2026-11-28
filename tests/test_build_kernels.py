@@ -952,6 +952,7 @@ class QsaDecodeFastPackValidationTest(unittest.TestCase):
         from tools import build_kernels as bk
 
         for set_name, mod_name, fn_name in (
+            ("small_gemm_cuda", "tools.small_gemm_cuda", "build_small_gemm_cuda"),
             ("inkling_moe_cuda", "tools.inkling_moe_cuda", "build_inkling_moe_cuda"),
             ("inkling_attn_cuda", "tools.inkling_attn_cuda", "build_inkling_attn_cuda"),
             ("inkling_ops_cuda", "tools.inkling_ops_cuda", "build_inkling_ops_cuda"),

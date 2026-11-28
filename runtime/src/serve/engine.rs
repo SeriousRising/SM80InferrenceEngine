@@ -446,6 +446,8 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-slim-scratch          share QSA step scratch across layers and skip capture/isolated scratch for large Qwen chunks (opt-in; auto >256)\n\
  --qwen-skinny-bf16 off|scalar|tc-reg|auto  opt-in skinny-M SM80 BF16 GEMM kernels for Qwen decode (requires --gemm cublas; default off)\n\
  --qwen-skinny-bf16-kernels DIR  inkling_ops_cuda directory containing bf16_gemm_skinny/tc_reg cubins\n\
+ --qwen-fused-mlp-tc          Wave D7 (Q47) opt-in zero-global-split-K SM80 Tensor-Core BF16 GEMM for fused_mlp ([1800, 2560] at M=1..8; requires --small-gemm fused and --gemm cublas; 0 B extra VRAM; default off)\n\
+ --small-gemm-cuda-kernels DIR  build_kernels.py --set small_gemm_cuda output (defaults to sibling small_gemm_cuda)\n\
  --int8-projections LIST      opt-in load-time W8A16 dense Marlin quantization for Qwen families (gdn_out,shared,qsa,hc,ple,lm_head,all; requires --w8a16-backend marlin)\n\
  --int8-projections-replace   drop quantized BF16 originals and serve all M via wide Marlin dense tiles (requires --int8-projections and --marlin-dense-tiles wide)";
 
@@ -532,6 +534,7 @@ impl EngineConfig {
             "--qwen-moe-m8-dp" => self.options.qwen_moe_m8_dp = true,
             "--qwen-fast-moe-align" => self.options.qwen_fast_moe_align = true,
             "--qwen-fused-router-align" => self.options.qwen_fused_router_align = true,
+            "--qwen-fused-mlp-tc" => self.options.qwen_fused_mlp_tc = true,
             "--qwen-hc-up-repacked" => self.options.qwen_hc_up_repacked = true,
             "--qwen-hc-cuda-v5" => self.options.qwen_hc_cuda_v5 = true,
             "--qwen-prefill-last-logits" => self.options.qwen_prefill_last_logits = true,
@@ -690,6 +693,7 @@ impl EngineConfig {
             | "--qwen-hc-cuda-max-m"
             | "--qwen-skinny-bf16"
             | "--qwen-skinny-bf16-kernels"
+            | "--small-gemm-cuda-kernels"
             | "--int8-projections"
             | "--checkpoint-dir"
             | "--ple-dir"
@@ -932,6 +936,9 @@ impl EngineConfig {
             "--qwen-skinny-bf16" => self.options.qwen_skinny_bf16 = SkinnyBf16Mode::parse(&value)?,
             "--qwen-skinny-bf16-kernels" => {
                 self.options.qwen_skinny_bf16_kernels = Some(PathBuf::from(value))
+            }
+            "--small-gemm-cuda-kernels" => {
+                self.options.small_gemm_cuda_kernels = Some(PathBuf::from(value))
             }
             "--int8-projections" => {
                 self.options.int8_projections = Int8ProjectionFamily::parse_list(&value)?
@@ -1501,6 +1508,38 @@ impl EngineConfig {
             && self.options.qwen_skinny_bf16_kernels.is_some()
         {
             return Err("--qwen-skinny-bf16-kernels requires --qwen-skinny-bf16".to_owned());
+        }
+        if !self.options.qwen_fused_mlp_tc && self.options.small_gemm_cuda_kernels.is_some() {
+            return Err("--small-gemm-cuda-kernels requires --qwen-fused-mlp-tc".to_owned());
+        }
+        if self.options.qwen_fused_mlp_tc {
+            if inkling2 {
+                return Err("--qwen-fused-mlp-tc is for Qwen packages".to_owned());
+            }
+            if self.options.small_gemm != SmallGemm::Fused {
+                return Err("--qwen-fused-mlp-tc requires --small-gemm fused".to_owned());
+            }
+            if !matches!(self.options.gemm, GemmBackend::Cublas { .. }) {
+                return Err("--qwen-fused-mlp-tc requires --gemm cublas".to_owned());
+            }
+            if self.options.qwen_shared_mlp_overlap {
+                return Err(
+                    "--qwen-fused-mlp-tc conflicts with --qwen-shared-mlp-overlap".to_owned(),
+                );
+            }
+            if self
+                .options
+                .gemm_triton_families
+                .contains(&GemmFamily::Router)
+                || self
+                    .options
+                    .gemm_triton_families
+                    .contains(&GemmFamily::SharedExpert)
+            {
+                return Err(
+                    "--qwen-fused-mlp-tc conflicts with --gemm-triton-ops router/shared".to_owned(),
+                );
+            }
         }
         if !self.options.marlin_dense_fast_decode
             && self.options.marlin_dense_decode_config.is_some()
@@ -2393,6 +2432,8 @@ fn mtp_drafter_options(
         qwen_hc_cuda_max_m: config.options.qwen_hc_cuda_max_m,
         qwen_hc_up_repacked: config.options.qwen_hc_up_repacked,
         qwen_hc_cuda_v5: config.options.qwen_hc_cuda_v5,
+        qwen_fused_mlp_tc: config.options.qwen_fused_mlp_tc,
+        small_gemm_cuda_kernels: config.options.small_gemm_cuda_kernels.clone(),
         mtp_fc_w8a16: config.options.mtp_fc_w8a16,
         mtp_single_graph: batched_drafter && config.options.mtp_single_graph,
         mtp_reuse_qsa_selection: batched_drafter && config.options.mtp_reuse_qsa_selection,
@@ -9344,6 +9385,64 @@ mod tests {
         assert_eq!(drafter_opts.gdn_kernels, GdnKernels::CudaChunk);
         assert!(parse(&["--qwen-skinny-bf16", "auto"]).is_err());
         assert!(parse(&["--qwen-skinny-bf16-kernels", "/tmp/x"]).is_err());
+        // Wave D7 (Q47): --qwen-fused-mlp-tc & --small-gemm-cuda-kernels.
+        assert!(!default.options.qwen_fused_mlp_tc);
+        assert!(default.options.small_gemm_cuda_kernels.is_none());
+        assert!(ENGINE_USAGE.contains("--qwen-fused-mlp-tc"));
+        assert!(ENGINE_USAGE.contains("--small-gemm-cuda-kernels"));
+        assert!(
+            parse(&["--small-gemm-cuda-kernels", "/tmp/sg"])
+                .err()
+                .unwrap()
+                .contains("--qwen-fused-mlp-tc")
+        );
+        assert!(
+            parse(&["--gemm", "cublas", "--qwen-fused-mlp-tc"])
+                .err()
+                .unwrap()
+                .contains("--small-gemm fused")
+        );
+        assert!(
+            parse(&["--small-gemm", "fused", "--qwen-fused-mlp-tc"])
+                .err()
+                .unwrap()
+                .contains("--gemm cublas")
+        );
+        assert!(
+            parse(&[
+                "--gemm",
+                "cublas",
+                "--small-gemm",
+                "fused",
+                "--moe-zero-copy-overlap",
+                "--qwen-shared-mlp-overlap",
+                "--qwen-fused-mlp-tc",
+            ])
+            .err()
+            .unwrap()
+            .contains("--qwen-shared-mlp-overlap")
+        );
+        let d7 = parse(&[
+            "--gemm",
+            "cublas",
+            "--small-gemm",
+            "fused",
+            "--qwen-fused-mlp-tc",
+            "--small-gemm-cuda-kernels",
+            "/tmp/small_gemm_cuda",
+        ])
+        .unwrap();
+        assert!(d7.options.qwen_fused_mlp_tc);
+        assert_eq!(
+            d7.options.small_gemm_cuda_kernels,
+            Some(PathBuf::from("/tmp/small_gemm_cuda"))
+        );
+        let d7_drafter = mtp_drafter_options(&d7, None, None, true);
+        assert!(d7_drafter.qwen_fused_mlp_tc);
+        assert_eq!(
+            d7_drafter.small_gemm_cuda_kernels,
+            Some(PathBuf::from("/tmp/small_gemm_cuda"))
+        );
         assert!(parse(&["--int8-projections", "all"]).is_err());
         assert!(
             parse(&[
