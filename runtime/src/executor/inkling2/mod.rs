@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::cuda::{
@@ -33,7 +33,7 @@ use crate::cuda::{
     KernelArg, LaunchConfig, PinnedBuffer, Stream,
 };
 use crate::execution_package::{
-    DType, ExecutionShape, Layout, PackageError, ValidatedPackage, sha256,
+    DType, ExecutionShape, Layout, Manifest, PackageError, StateBuffer, ValidatedPackage, sha256,
 };
 use crate::host_tensors::{
     DeviceRangeSource, HostTensors, VerifiedDeviceRanges, drop_device_range_page_cache,
@@ -1562,6 +1562,7 @@ pub struct Inkling2Executor<'ctx> {
     footprint: Inkling2VramFootprint,
     graphs: HashMap<GraphBucketKey, GraphExec<'ctx>>,
     graph_order: VecDeque<GraphBucketKey>,
+    poisoned_reason: Option<String>,
 }
 
 impl<'ctx> Inkling2Executor<'ctx> {
@@ -1577,6 +1578,9 @@ impl<'ctx> Inkling2Executor<'ctx> {
     ) -> Result<Self, ExecutorError> {
         options.validate()?;
         let max_verify_len = validate_package_shape(package, &options)?;
+        if let Some(dir) = options.host_dir.as_deref() {
+            validate_checkpoint_config_dir(dir, options.capture_dspark_taps)?;
+        }
 
         if options.moe_m64 && kernel_dirs.marlin_moe_fast.is_none() {
             return Err(ExecutorError::Manifest(
@@ -2003,6 +2007,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
             footprint,
             graphs: HashMap::new(),
             graph_order: VecDeque::new(),
+            poisoned_reason: None,
         };
         if executor.options.autotune_cublaslt {
             executor.autotune_cublaslt()?;
@@ -2026,6 +2031,50 @@ impl<'ctx> Inkling2Executor<'ctx> {
 
     pub fn options(&self) -> &Inkling2ExecutorOptions {
         &self.options
+    }
+
+    pub fn max_verify_len(&self) -> usize {
+        self.max_verify_len
+    }
+
+    pub fn max_speculative_tokens(&self) -> usize {
+        self.max_verify_len.saturating_sub(1)
+    }
+
+    /// Returns `true` while the executor stream is healthy and ready to serve requests.
+    /// Becomes `false` if CUDA stream cleanup/drain fails after an error.
+    pub fn is_healthy(&self) -> bool {
+        self.poisoned_reason.is_none()
+    }
+
+    pub(crate) fn check_not_poisoned(&self) -> Result<(), ExecutorError> {
+        if let Some(reason) = &self.poisoned_reason {
+            return Err(ExecutorError::Cuda(CudaError::Driver {
+                operation: "inkling2_executor",
+                code: 0,
+                name: "EXECUTOR_UNHEALTHY".to_owned(),
+                description: format!(
+                    "Inkling-2 target executor is unhealthy / out of service after CUDA stream cleanup failed: {reason}"
+                ),
+            }));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn poison(&mut self, reason: impl Into<String>) {
+        if self.poisoned_reason.is_none() {
+            self.poisoned_reason = Some(reason.into());
+        }
+    }
+
+    fn drain_after_error(&mut self) {
+        if let Err(err) = self.stream.synchronize() {
+            self.poison(err.to_string());
+        }
+    }
+
+    fn swa_ring_is_padded(&self) -> bool {
+        self.swa_ring_stride >= SLIDING_WINDOW + self.options.max_step_tokens
     }
 
     /// Returns `true` when the 4 IK3 fused projection/epilogue kernels are active.
@@ -2071,10 +2120,12 @@ impl<'ctx> Inkling2Executor<'ctx> {
         &self,
         drafter: &super::dspark::DSparkDrafter<'ctx>,
     ) -> Result<(), ExecutorError> {
+        self.check_not_poisoned()?;
         drafter.wait_for_absorb_on(&self.stream)
     }
 
     pub(crate) fn synchronize_stream(&self) -> Result<(), ExecutorError> {
+        self.check_not_poisoned()?;
         Ok(self.stream.synchronize()?)
     }
 
@@ -2136,6 +2187,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         ranges: &[(usize, usize)],
         dst: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(usize, Option<Event<'ctx>>), ExecutorError> {
+        self.check_not_poisoned()?;
         let taps = self.scratch.dspark_taps_bf16.as_ref().ok_or_else(|| {
             ExecutorError::InvalidBatch("capture_dspark_taps is disabled".to_owned())
         })?;
@@ -2186,10 +2238,14 @@ impl<'ctx> Inkling2Executor<'ctx> {
 
     /// Admits a fresh request slot and zeroes all `48 x 4` `sconv4` states on device.
     pub fn admit(&mut self) -> Result<Inkling2Request, ExecutorError> {
+        self.check_not_poisoned()?;
         let Some(slot_idx) = self.slots.iter().position(|slot| !slot.in_use) else {
             return Err(ExecutorError::SlotExhausted);
         };
-        self.zero_slot_sconv_states(slot_idx)?;
+        if let Err(err) = self.zero_slot_sconv_states(slot_idx) {
+            self.drain_after_error();
+            return Err(err);
+        }
         let slot = &mut self.slots[slot_idx];
         slot.generation = slot.generation.checked_add(1).unwrap_or(1);
         slot.in_use = true;
@@ -2230,6 +2286,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
     /// Copies committed `pos`, all 40 SWA KV caches, all 8 Global KV caches up to `pos`, and
     /// all `48 x 4` `sconv4` states. Rejects slots with an uncommitted speculative verify.
     pub fn fork(&mut self, source: Inkling2Request) -> Result<Inkling2Request, ExecutorError> {
+        self.check_not_poisoned()?;
         let src_idx = self.validate_live_request(source)?;
         if self.slots[src_idx].pending_verify.is_some() {
             return Err(ExecutorError::StepPending);
@@ -2238,77 +2295,84 @@ impl<'ctx> Inkling2Executor<'ctx> {
             return Err(ExecutorError::SlotExhausted);
         };
         let committed_pos = self.slots[src_idx].committed_pos;
-        if committed_pos >= 0 {
-            let committed_len = (committed_pos + 1) as usize;
-            let swa_rows = committed_len.min(self.swa_ring_stride);
-            let swa_elems = swa_rows * KV_DIM;
-            let swa_stride = self.swa_ring_stride * KV_DIM;
-            for kv in &self.pools.swa_kv {
+        let copy_result: Result<(), ExecutorError> = (|| {
+            if committed_pos >= 0 {
+                let committed_len = (committed_pos + 1) as usize;
+                let swa_rows = committed_len.min(self.swa_ring_stride);
+                let swa_elems = swa_rows * KV_DIM;
+                let swa_stride = self.swa_ring_stride * KV_DIM;
+                for kv in &self.pools.swa_kv {
+                    self.stream.copy_device_range(
+                        &kv.k,
+                        src_idx * swa_stride,
+                        &kv.k,
+                        dst_idx * swa_stride,
+                        swa_elems,
+                    )?;
+                    self.stream.copy_device_range(
+                        &kv.v,
+                        src_idx * swa_stride,
+                        &kv.v,
+                        dst_idx * swa_stride,
+                        swa_elems,
+                    )?;
+                }
+                let global_elems = committed_len * KV_DIM;
+                let global_stride = self.options.max_context * KV_DIM;
+                for kv in &self.pools.global_kv {
+                    self.stream.copy_device_range(
+                        &kv.k,
+                        src_idx * global_stride,
+                        &kv.k,
+                        dst_idx * global_stride,
+                        global_elems,
+                    )?;
+                    self.stream.copy_device_range(
+                        &kv.v,
+                        src_idx * global_stride,
+                        &kv.v,
+                        dst_idx * global_stride,
+                        global_elems,
+                    )?;
+                }
+            }
+            for visit_sconv in &self.pools.sconv {
+                let kv_elems = SCONV_STATE_LEN * KV_DIM;
+                let h_elems = SCONV_STATE_LEN * HIDDEN_SIZE;
                 self.stream.copy_device_range(
-                    &kv.k,
-                    src_idx * swa_stride,
-                    &kv.k,
-                    dst_idx * swa_stride,
-                    swa_elems,
+                    &visit_sconv.k_state,
+                    src_idx * kv_elems,
+                    &visit_sconv.k_state,
+                    dst_idx * kv_elems,
+                    kv_elems,
                 )?;
                 self.stream.copy_device_range(
-                    &kv.v,
-                    src_idx * swa_stride,
-                    &kv.v,
-                    dst_idx * swa_stride,
-                    swa_elems,
+                    &visit_sconv.v_state,
+                    src_idx * kv_elems,
+                    &visit_sconv.v_state,
+                    dst_idx * kv_elems,
+                    kv_elems,
+                )?;
+                self.stream.copy_device_range(
+                    &visit_sconv.attn_state,
+                    src_idx * h_elems,
+                    &visit_sconv.attn_state,
+                    dst_idx * h_elems,
+                    h_elems,
+                )?;
+                self.stream.copy_device_range(
+                    &visit_sconv.mlp_state,
+                    src_idx * h_elems,
+                    &visit_sconv.mlp_state,
+                    dst_idx * h_elems,
+                    h_elems,
                 )?;
             }
-            let global_elems = committed_len * KV_DIM;
-            let global_stride = self.options.max_context * KV_DIM;
-            for kv in &self.pools.global_kv {
-                self.stream.copy_device_range(
-                    &kv.k,
-                    src_idx * global_stride,
-                    &kv.k,
-                    dst_idx * global_stride,
-                    global_elems,
-                )?;
-                self.stream.copy_device_range(
-                    &kv.v,
-                    src_idx * global_stride,
-                    &kv.v,
-                    dst_idx * global_stride,
-                    global_elems,
-                )?;
-            }
-        }
-        for visit_sconv in &self.pools.sconv {
-            let kv_elems = SCONV_STATE_LEN * KV_DIM;
-            let h_elems = SCONV_STATE_LEN * HIDDEN_SIZE;
-            self.stream.copy_device_range(
-                &visit_sconv.k_state,
-                src_idx * kv_elems,
-                &visit_sconv.k_state,
-                dst_idx * kv_elems,
-                kv_elems,
-            )?;
-            self.stream.copy_device_range(
-                &visit_sconv.v_state,
-                src_idx * kv_elems,
-                &visit_sconv.v_state,
-                dst_idx * kv_elems,
-                kv_elems,
-            )?;
-            self.stream.copy_device_range(
-                &visit_sconv.attn_state,
-                src_idx * h_elems,
-                &visit_sconv.attn_state,
-                dst_idx * h_elems,
-                h_elems,
-            )?;
-            self.stream.copy_device_range(
-                &visit_sconv.mlp_state,
-                src_idx * h_elems,
-                &visit_sconv.mlp_state,
-                dst_idx * h_elems,
-                h_elems,
-            )?;
+            Ok(())
+        })();
+        if let Err(err) = copy_result {
+            self.drain_after_error();
+            return Err(err);
         }
 
         let dst = &mut self.slots[dst_idx];
@@ -2356,14 +2420,18 @@ impl<'ctx> Inkling2Executor<'ctx> {
     }
 
     pub fn set_loop_cd_control_token_ids(&mut self, ids: &[i32]) -> Result<(), ExecutorError> {
+        self.check_not_poisoned()?;
         validate_loop_cd_control_ids(ids)?;
-        if let Some(lc) = &self.scratch.loop_cd {
-            upload_loop_cd_control_mask(
+        if let Some(lc) = &self.scratch.loop_cd
+            && let Err(err) = upload_loop_cd_control_mask(
                 self.context,
                 &self.stream,
                 &lc.control_mask_bits_dev,
                 ids,
-            )?;
+            )
+        {
+            self.drain_after_error();
+            return Err(err);
         }
         self.options.loop_cd_control_token_ids = ids.to_vec();
         Ok(())
@@ -2439,6 +2507,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
     /// `sconv4` pools, and restores any wrapped SWA ring rows overwritten by
     /// rejected draft tokens.
     pub fn commit(&mut self, commits: &[(Inkling2Request, usize)]) -> Result<(), ExecutorError> {
+        self.check_not_poisoned()?;
         if commits.is_empty() {
             return Err(ExecutorError::InvalidBatch(
                 "commit list must not be empty".to_owned(),
@@ -2474,112 +2543,119 @@ impl<'ctx> Inkling2Executor<'ctx> {
                 acc_host[i] = accepted as i32;
             }
         }
-        self.stream.copy_from_host_prefix_async(
-            &self.scratch.commit_slot_ids_host,
-            &self.scratch.commit_slot_ids_dev,
-            b,
-        )?;
-        self.stream.copy_from_host_prefix_async(
-            &self.scratch.commit_accepted_host,
-            &self.scratch.commit_accepted_dev,
-            b,
-        )?;
-
-        if let Some(table) = &self.pools.sconv_commit {
-            let kernel = "sconv4_commit_batched_cuda";
-            self.stream.launch(
-                self.kernels.function(kernel),
-                self.kernels.config(
-                    kernel,
-                    [
-                        b as u32,
-                        (HIDDEN_SIZE as u32).div_ceil(256),
-                        (NUM_VISITS * 4) as u32,
-                    ],
-                    0,
-                ),
-                &[
-                    table.ptrs.as_arg(),
-                    table.channels.as_arg(),
-                    self.scratch.commit_slot_ids_dev.as_arg(),
-                    self.scratch.commit_accepted_dev.as_arg(),
-                    (b as i32).into(),
-                    ((NUM_VISITS * 4) as i32).into(),
-                    (SCONV_WINDOW_STRIDE as i32).into(),
-                ],
+        let gpu_result: Result<(), ExecutorError> = (|| {
+            self.stream.copy_from_host_prefix_async(
+                &self.scratch.commit_slot_ids_host,
+                &self.scratch.commit_slot_ids_dev,
+                b,
             )?;
-        } else {
-            let commit_fn = self.kernels.function("sconv4_commit_cuda");
-            let b_i32 = b as i32;
-            let win_stride_i32 = SCONV_WINDOW_STRIDE as i32;
-            let kv_cfg = self.kernels.config(
-                "sconv4_commit_cuda",
-                [b as u32, (KV_DIM as u32).div_ceil(256), 1],
-                0,
-            );
-            let h_cfg = self.kernels.config(
-                "sconv4_commit_cuda",
-                [b as u32, (HIDDEN_SIZE as u32).div_ceil(256), 1],
-                0,
-            );
-            for visit_sconv in &self.pools.sconv {
-                for (window, state, cfg, c_i32) in [
-                    (
-                        &visit_sconv.k_window,
-                        &visit_sconv.k_state,
-                        kv_cfg,
-                        KV_DIM as i32,
-                    ),
-                    (
-                        &visit_sconv.v_window,
-                        &visit_sconv.v_state,
-                        kv_cfg,
-                        KV_DIM as i32,
-                    ),
-                    (
-                        &visit_sconv.attn_window,
-                        &visit_sconv.attn_state,
-                        h_cfg,
-                        HIDDEN_SIZE as i32,
-                    ),
-                    (
-                        &visit_sconv.mlp_window,
-                        &visit_sconv.mlp_state,
-                        h_cfg,
-                        HIDDEN_SIZE as i32,
-                    ),
-                ] {
-                    self.stream.launch(
-                        commit_fn,
-                        cfg,
-                        &[
-                            window.as_arg(),
-                            state.as_arg(),
-                            self.scratch.commit_slot_ids_dev.as_arg(),
-                            self.scratch.commit_accepted_dev.as_arg(),
-                            b_i32.into(),
-                            c_i32.into(),
-                            win_stride_i32.into(),
+            self.stream.copy_from_host_prefix_async(
+                &self.scratch.commit_accepted_host,
+                &self.scratch.commit_accepted_dev,
+                b,
+            )?;
+
+            if let Some(table) = &self.pools.sconv_commit {
+                let kernel = "sconv4_commit_batched_cuda";
+                self.stream.launch(
+                    self.kernels.function(kernel),
+                    self.kernels.config(
+                        kernel,
+                        [
+                            b as u32,
+                            (HIDDEN_SIZE as u32).div_ceil(256),
+                            (NUM_VISITS * 4) as u32,
                         ],
+                        0,
+                    ),
+                    &[
+                        table.ptrs.as_arg(),
+                        table.channels.as_arg(),
+                        self.scratch.commit_slot_ids_dev.as_arg(),
+                        self.scratch.commit_accepted_dev.as_arg(),
+                        (b as i32).into(),
+                        ((NUM_VISITS * 4) as i32).into(),
+                        (SCONV_WINDOW_STRIDE as i32).into(),
+                    ],
+                )?;
+            } else {
+                let commit_fn = self.kernels.function("sconv4_commit_cuda");
+                let b_i32 = b as i32;
+                let win_stride_i32 = SCONV_WINDOW_STRIDE as i32;
+                let kv_cfg = self.kernels.config(
+                    "sconv4_commit_cuda",
+                    [b as u32, (KV_DIM as u32).div_ceil(256), 1],
+                    0,
+                );
+                let h_cfg = self.kernels.config(
+                    "sconv4_commit_cuda",
+                    [b as u32, (HIDDEN_SIZE as u32).div_ceil(256), 1],
+                    0,
+                );
+                for visit_sconv in &self.pools.sconv {
+                    for (window, state, cfg, c_i32) in [
+                        (
+                            &visit_sconv.k_window,
+                            &visit_sconv.k_state,
+                            kv_cfg,
+                            KV_DIM as i32,
+                        ),
+                        (
+                            &visit_sconv.v_window,
+                            &visit_sconv.v_state,
+                            kv_cfg,
+                            KV_DIM as i32,
+                        ),
+                        (
+                            &visit_sconv.attn_window,
+                            &visit_sconv.attn_state,
+                            h_cfg,
+                            HIDDEN_SIZE as i32,
+                        ),
+                        (
+                            &visit_sconv.mlp_window,
+                            &visit_sconv.mlp_state,
+                            h_cfg,
+                            HIDDEN_SIZE as i32,
+                        ),
+                    ] {
+                        self.stream.launch(
+                            commit_fn,
+                            cfg,
+                            &[
+                                window.as_arg(),
+                                state.as_arg(),
+                                self.scratch.commit_slot_ids_dev.as_arg(),
+                                self.scratch.commit_accepted_dev.as_arg(),
+                                b_i32.into(),
+                                c_i32.into(),
+                                win_stride_i32.into(),
+                            ],
+                        )?;
+                    }
+                }
+            }
+
+            // Restore any SWA ring rows overwritten by rejected speculative draft tokens.
+            for &(slot_idx, accepted, pending) in &validated {
+                let keep = accepted + 1;
+                if pending.swa_wrapped_saved && keep < pending.verify_len {
+                    self.restore_swa_rejected_rows(
+                        slot_idx,
+                        pending.pre_verify_pos,
+                        keep,
+                        pending.verify_len,
                     )?;
                 }
             }
-        }
 
-        // Restore any SWA ring rows overwritten by rejected speculative draft tokens.
-        for &(slot_idx, accepted, pending) in &validated {
-            let keep = accepted + 1;
-            if pending.swa_wrapped_saved && keep < pending.verify_len {
-                self.restore_swa_rejected_rows(
-                    slot_idx,
-                    pending.pre_verify_pos,
-                    keep,
-                    pending.verify_len,
-                )?;
-            }
+            self.stream.record_event()?.synchronize()?;
+            Ok(())
+        })();
+        if let Err(err) = gpu_result {
+            self.drain_after_error();
+            return Err(err);
         }
-
-        self.stream.record_event()?.synchronize()?;
 
         for (slot_idx, accepted, pending) in validated {
             let slot = &mut self.slots[slot_idx];
@@ -2598,6 +2674,7 @@ impl<'ctx> Inkling2Executor<'ctx> {
         requests: &[Inkling2StepRequest],
         verify: bool,
     ) -> Result<ValidatedStep, ExecutorError> {
+        self.check_not_poisoned()?;
         if requests.is_empty() {
             return Err(ExecutorError::InvalidBatch(
                 "step batch must not be empty".to_owned(),
@@ -2820,9 +2897,16 @@ impl<'ctx> Inkling2Executor<'ctx> {
             .as_ref()
             .zip(staged_taps.as_ref())
         {
-            self.stream
-                .copy_device_range(staged, 0, taps, 0, tokens * tap_stride)?;
-            self.stream.record_event()?.synchronize()?;
+            let copy_sync: Result<(), ExecutorError> = (|| {
+                self.stream
+                    .copy_device_range(staged, 0, taps, 0, tokens * tap_stride)?;
+                self.stream.record_event()?.synchronize()?;
+                Ok(())
+            })();
+            if let Err(err) = copy_sync {
+                self.drain_after_error();
+                return Err(err);
+            }
         }
         Ok(output)
     }
@@ -3041,147 +3125,161 @@ impl<'ctx> Inkling2Executor<'ctx> {
         // Multi-sequence `prefill_last_row_logits` gathers variable per-request `last_row` offsets
         // via D2D copies, so run eager when `prefill_last_row && b > 1`.
         let use_graph = self.options.cuda_graph && m_graphable && !(prefill_last_row && b > 1);
-        if use_graph && !self.graphs.contains_key(&bucket_key) && self.can_capture_graph()? {
-            self.preplan_blas_for_step(total_tokens, logit_rows)?;
-            // Evict before capture to keep peak memory within the graph cache limit.
-            if evict_graphs && self.graphs.len() >= MAX_GRAPH_BUCKETS {
-                let oldest = self.graph_order.pop_front().expect("graph cache order");
-                self.graphs.remove(&oldest);
-            }
-            self.stream.begin_capture(CaptureMode::ThreadLocal)?;
-            let capture_result =
-                self.enqueue_forward_48_visits(bucket_key, prefill_last_rows, true);
-            let graph = match self.stream.end_capture() {
-                Ok(graph) => graph,
-                Err(end_err) => {
-                    return Err(capture_result
-                        .err()
-                        .unwrap_or_else(|| ExecutorError::Cuda(end_err)));
-                }
-            };
-            capture_result?;
-            self.graphs.insert(bucket_key, graph.instantiate()?);
-            self.graph_order.push_back(bucket_key);
-        }
-
-        // Back up the SWA rows that speculative drafts will overwrite after the ring fills.
+        let swa_padded = self.swa_ring_is_padded();
         let mut swa_saved_flags = vec![false; b];
-        if verify {
-            for (i, &(slot_idx, start_pos, len)) in validated.iter().enumerate() {
-                if len > 1 && start_pos + len > self.swa_ring_stride {
-                    self.backup_swa_draft_rows(slot_idx, start_pos, len)?;
-                    swa_saved_flags[i] = true;
+        let gpu_result: Result<(), ExecutorError> = (|| {
+            if use_graph && !self.graphs.contains_key(&bucket_key) && self.can_capture_graph()? {
+                self.preplan_blas_for_step(total_tokens, logit_rows)?;
+                // Evict before capture to keep peak memory within the graph cache limit.
+                if evict_graphs && self.graphs.len() >= MAX_GRAPH_BUCKETS {
+                    let oldest = self.graph_order.pop_front().expect("graph cache order");
+                    self.graphs.remove(&oldest);
                 }
-            }
-        }
-
-        // Upload staged inputs to fixed device buffers.
-        self.stream.copy_from_host_prefix_async(
-            &self.scratch.input_embed_host,
-            &self.scratch.input_embed_bf16,
-            total_tokens * HIDDEN_SIZE,
-        )?;
-        self.stream.copy_from_host_prefix_async(
-            &self.scratch.slot_ids_host,
-            &self.scratch.slot_ids_dev,
-            total_tokens,
-        )?;
-        self.stream.copy_from_host_prefix_async(
-            &self.scratch.positions_host,
-            &self.scratch.positions_dev,
-            total_tokens,
-        )?;
-        self.stream.copy_from_host_prefix_async(
-            &self.scratch.req_slot_ids_host,
-            &self.scratch.req_slot_ids_dev,
-            b,
-        )?;
-        self.stream.copy_from_host_prefix_async(
-            &self.scratch.seq_starts_host,
-            &self.scratch.seq_starts_dev,
-            b + 1,
-        )?;
-
-        if use_grouped_attn {
-            let staged_groups = global_group_offset + global_num_groups;
-            self.stream.copy_from_host_prefix_async(
-                self.scratch
-                    .group_starts_host
-                    .as_ref()
-                    .expect("group_starts_host"),
-                self.scratch
-                    .group_starts_dev
-                    .as_ref()
-                    .expect("group_starts_dev"),
-                staged_groups,
-            )?;
-            self.stream.copy_from_host_prefix_async(
-                self.scratch
-                    .group_lens_host
-                    .as_ref()
-                    .expect("group_lens_host"),
-                self.scratch
-                    .group_lens_dev
-                    .as_ref()
-                    .expect("group_lens_dev"),
-                staged_groups,
-            )?;
-        }
-
-        if loop_cd_active {
-            let lc = self
-                .scratch
-                .loop_cd
-                .as_mut()
-                .expect("LoopCD scratch allocated");
-            let host = &mut lc.row_active_mask_host.as_mut_slice()?[..total_tokens];
-            if let Some(mask) = row_active {
-                for (dst, &active) in host.iter_mut().zip(mask) {
-                    *dst = u8::from(active);
-                }
-            } else {
-                host.fill(1);
-            }
-            self.stream.copy_from_host_prefix_async(
-                &lc.row_active_mask_host,
-                &lc.row_active_mask_dev,
-                total_tokens,
-            )?;
-        }
-        if let Some(exec) = use_graph.then(|| self.graphs.get(&bucket_key)).flatten() {
-            if evict_graphs {
-                self.graph_order.retain(|key| *key != bucket_key);
+                self.stream.begin_capture(CaptureMode::ThreadLocal)?;
+                let capture_result =
+                    self.enqueue_forward_48_visits(bucket_key, prefill_last_rows, true);
+                let graph = match self.stream.end_capture() {
+                    Ok(graph) => graph,
+                    Err(end_err) => {
+                        return Err(capture_result
+                            .err()
+                            .unwrap_or_else(|| ExecutorError::Cuda(end_err)));
+                    }
+                };
+                capture_result?;
+                self.graphs.insert(bucket_key, graph.instantiate()?);
                 self.graph_order.push_back(bucket_key);
             }
-            self.stream.launch_graph(exec)?;
-        } else {
-            self.enqueue_forward_48_visits(bucket_key, prefill_last_rows, false)?;
-        }
 
-        // Fence even without logits so tap reads and pinned staging reuse stay ordered.
-        if logit_rows != 0 {
-            if !argmax_only {
-                self.stream.copy_to_host_range_len_async(
-                    &self.scratch.topk_out_logits,
-                    0,
-                    &self.scratch.topk_logits_host,
-                    logit_rows * TOPK_CANDIDATES,
+            // On padded rings (`swa_ring_stride >= SLIDING_WINDOW + max_step_tokens`), any
+            // historical row overwritten by speculative drafts is already outside the live
+            // 1,024-token window of both the verify batch and every future query
+            // (`k_start = pos + 1 - SLIDING_WINDOW`). Only non-padded rings need SWA KV
+            // backup/restore; `sconv4` windows still roll back unconditionally on commit.
+            if verify && !swa_padded {
+                for (i, &(slot_idx, start_pos, len)) in validated.iter().enumerate() {
+                    if len > 1 && start_pos + len > self.swa_ring_stride {
+                        self.backup_swa_draft_rows(slot_idx, start_pos, len)?;
+                        swa_saved_flags[i] = true;
+                    }
+                }
+            }
+
+            // Upload staged inputs to fixed device buffers.
+            self.stream.copy_from_host_prefix_async(
+                &self.scratch.input_embed_host,
+                &self.scratch.input_embed_bf16,
+                total_tokens * HIDDEN_SIZE,
+            )?;
+            self.stream.copy_from_host_prefix_async(
+                &self.scratch.slot_ids_host,
+                &self.scratch.slot_ids_dev,
+                total_tokens,
+            )?;
+            self.stream.copy_from_host_prefix_async(
+                &self.scratch.positions_host,
+                &self.scratch.positions_dev,
+                total_tokens,
+            )?;
+            self.stream.copy_from_host_prefix_async(
+                &self.scratch.req_slot_ids_host,
+                &self.scratch.req_slot_ids_dev,
+                b,
+            )?;
+            self.stream.copy_from_host_prefix_async(
+                &self.scratch.seq_starts_host,
+                &self.scratch.seq_starts_dev,
+                b + 1,
+            )?;
+
+            if use_grouped_attn {
+                let staged_groups = global_group_offset + global_num_groups;
+                self.stream.copy_from_host_prefix_async(
+                    self.scratch
+                        .group_starts_host
+                        .as_ref()
+                        .expect("group_starts_host"),
+                    self.scratch
+                        .group_starts_dev
+                        .as_ref()
+                        .expect("group_starts_dev"),
+                    staged_groups,
                 )?;
-                self.stream.copy_to_host_range_len_async(
-                    &self.scratch.topk_out_ids,
-                    0,
-                    &self.scratch.topk_ids_host,
-                    logit_rows * TOPK_CANDIDATES,
+                self.stream.copy_from_host_prefix_async(
+                    self.scratch
+                        .group_lens_host
+                        .as_ref()
+                        .expect("group_lens_host"),
+                    self.scratch
+                        .group_lens_dev
+                        .as_ref()
+                        .expect("group_lens_dev"),
+                    staged_groups,
                 )?;
             }
-            self.stream.copy_to_host_range_len_async(
-                &self.scratch.argmax_out,
-                0,
-                &self.scratch.argmax_host,
-                logit_rows,
-            )?;
+
+            if loop_cd_active {
+                let lc = self
+                    .scratch
+                    .loop_cd
+                    .as_mut()
+                    .expect("LoopCD scratch allocated");
+                let host = &mut lc.row_active_mask_host.as_mut_slice()?[..total_tokens];
+                if let Some(mask) = row_active {
+                    for (dst, &active) in host.iter_mut().zip(mask) {
+                        *dst = u8::from(active);
+                    }
+                } else {
+                    host.fill(1);
+                }
+                self.stream.copy_from_host_prefix_async(
+                    &lc.row_active_mask_host,
+                    &lc.row_active_mask_dev,
+                    total_tokens,
+                )?;
+            }
+            if let Some(exec) = use_graph.then(|| self.graphs.get(&bucket_key)).flatten() {
+                if evict_graphs {
+                    self.graph_order.retain(|key| *key != bucket_key);
+                    self.graph_order.push_back(bucket_key);
+                }
+                self.stream.launch_graph(exec)?;
+            } else {
+                self.enqueue_forward_48_visits(bucket_key, prefill_last_rows, false)?;
+            }
+
+            // Fence even without logits so tap reads and pinned staging reuse stay ordered.
+            if logit_rows != 0 {
+                if !argmax_only {
+                    self.stream.copy_to_host_range_len_async(
+                        &self.scratch.topk_out_logits,
+                        0,
+                        &self.scratch.topk_logits_host,
+                        logit_rows * TOPK_CANDIDATES,
+                    )?;
+                    self.stream.copy_to_host_range_len_async(
+                        &self.scratch.topk_out_ids,
+                        0,
+                        &self.scratch.topk_ids_host,
+                        logit_rows * TOPK_CANDIDATES,
+                    )?;
+                }
+                self.stream.copy_to_host_range_len_async(
+                    &self.scratch.argmax_out,
+                    0,
+                    &self.scratch.argmax_host,
+                    logit_rows,
+                )?;
+            }
+            self.stream.record_event()?.synchronize()?;
+            Ok(())
+        })();
+        if let Err(err) = gpu_result {
+            // Drain outstanding stream work so shared pinned host staging buffers do not stay
+            // permanently HostInFlight; if cleanup itself fails, poison the executor.
+            self.drain_after_error();
+            return Err(err);
         }
-        self.stream.record_event()?.synchronize()?;
 
         let src_argmax = &self.scratch.argmax_host.as_slice()?[..logit_rows];
         let candidate_count = if argmax_only { 0 } else { TOPK_CANDIDATES };
@@ -6197,6 +6295,229 @@ impl<'ctx> Inkling2Executor<'ctx> {
 // Package validation, weight loading, and NVFP4 / MXFP8 startup preprocessing
 // ---------------------------------------------------------------------------
 
+fn state_dims(state: &StateBuffer) -> Vec<u64> {
+    state.shape.iter().map(|d| d.get()).collect()
+}
+
+fn require_state<'a>(manifest: &'a Manifest, name: &str) -> Result<&'a StateBuffer, ExecutorError> {
+    manifest
+        .states
+        .iter()
+        .find(|state| state.name == name)
+        .ok_or_else(|| ExecutorError::InvalidPackage(format!("missing required state {name}")))
+}
+
+fn check_exact_state(
+    manifest: &Manifest,
+    name: &str,
+    expected_dtype: DType,
+    expected_shape: &[u64],
+    expected_layout: Layout,
+) -> Result<(), ExecutorError> {
+    let state = require_state(manifest, name)?;
+    let actual_shape = state_dims(state);
+    if state.dtype != expected_dtype
+        || actual_shape.as_slice() != expected_shape
+        || state.layout != expected_layout
+    {
+        return Err(ExecutorError::InvalidPackage(format!(
+            "state {name}: expected ({expected_dtype:?}, {expected_shape:?}, {expected_layout:?}), got ({:?}, {actual_shape:?}, {:?})",
+            state.dtype, state.layout
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_target_manifest_states(
+    manifest: &Manifest,
+    max_context: usize,
+) -> Result<(), ExecutorError> {
+    for swa_name in ["swa_key", "swa_value"] {
+        let state = require_state(manifest, swa_name)?;
+        let dims = state_dims(state);
+        let expected = [
+            NUM_SWA_VISITS as u64,
+            SLIDING_WINDOW as u64,
+            KV_HEADS as u64,
+            HEAD_DIM as u64,
+        ];
+        if dims.len() == 4 && dims[1] != SLIDING_WINDOW as u64 {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "state {swa_name} declares unsupported sliding window {}; Inkling2Executor requires {SLIDING_WINDOW}",
+                dims[1]
+            )));
+        }
+        if state.dtype != DType::Bf16
+            || dims.as_slice() != expected
+            || state.layout != Layout::RowMajor
+        {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "state {swa_name}: expected (Bf16, {expected:?}, RowMajor), got ({:?}, {dims:?}, {:?})",
+                state.dtype, state.layout
+            )));
+        }
+    }
+    for global_name in ["global_key", "global_value"] {
+        let state = require_state(manifest, global_name)?;
+        let dims = state_dims(state);
+        if state.dtype != DType::Bf16
+            || state.layout != Layout::RowMajor
+            || dims.len() != 4
+            || dims[0] != NUM_GLOBAL_VISITS as u64
+            || dims[2] != KV_HEADS as u64
+            || dims[3] != HEAD_DIM as u64
+        {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "state {global_name}: expected (Bf16, [{NUM_GLOBAL_VISITS}, <max_ctx>, {KV_HEADS}, {HEAD_DIM}], RowMajor), got ({:?}, {dims:?}, {:?})",
+                state.dtype, state.layout
+            )));
+        }
+        if dims[1] < max_context as u64 {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "Inkling2Executor max_context={max_context} exceeds package {global_name} context limit {}",
+                dims[1]
+            )));
+        }
+    }
+    for name in ["sconv_k", "sconv_v"] {
+        check_exact_state(
+            manifest,
+            name,
+            DType::F32,
+            &[NUM_VISITS as u64, KV_DIM as u64, SCONV_K as u64],
+            Layout::DimMajor,
+        )?;
+    }
+    for name in ["sconv_attn", "sconv_mlp"] {
+        check_exact_state(
+            manifest,
+            name,
+            DType::F32,
+            &[NUM_VISITS as u64, HIDDEN_SIZE as u64, SCONV_K as u64],
+            Layout::DimMajor,
+        )?;
+    }
+    check_exact_state(manifest, "position", DType::I64, &[1], Layout::RowMajor)?;
+    Ok(())
+}
+
+/// Validates fixed Inkling-2-Mini checkpoint settings when `config.json` is present alongside
+/// the checkpoint directory so unsupported window sizes or DSpark tap visits are rejected at
+/// load instead of being silently ignored.
+pub(crate) fn validate_checkpoint_config_dir(
+    dir: &Path,
+    require_dspark_taps: bool,
+) -> Result<(), ExecutorError> {
+    let config_path = dir.join("config.json");
+    if !config_path.is_file() {
+        return Ok(());
+    }
+    let bytes = std::fs::read(&config_path).map_err(|source| ExecutorError::Io {
+        path: config_path.clone(),
+        source,
+    })?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| {
+        ExecutorError::InvalidPackage(format!(
+            "invalid checkpoint config {}: {err}",
+            config_path.display()
+        ))
+    })?;
+    if let Some(text) = json
+        .get("text_config")
+        .and_then(serde_json::Value::as_object)
+    {
+        if let Some(window) = text.get("sliding_window_size") {
+            let Some(window) = window.as_u64() else {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "{}: text_config.sliding_window_size must be a positive integer",
+                    config_path.display()
+                )));
+            };
+            if window != SLIDING_WINDOW as u64 {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "{}: unsupported Inkling-2-Mini text_config.sliding_window_size {window}; executor requires {SLIDING_WINDOW}",
+                    config_path.display()
+                )));
+            }
+        }
+    }
+    if let Some(mtp) = json
+        .get("mtp_config")
+        .and_then(serde_json::Value::as_object)
+    {
+        if let Some(taps_val) = mtp.get("target_layer_ids") {
+            let Some(taps_arr) = taps_val.as_array() else {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "{}: mtp_config.target_layer_ids must be an array of integers",
+                    config_path.display()
+                )));
+            };
+            let mut taps = Vec::with_capacity(taps_arr.len());
+            for entry in taps_arr {
+                let Some(v) = entry.as_u64() else {
+                    return Err(ExecutorError::InvalidPackage(format!(
+                        "{}: mtp_config.target_layer_ids entries must be non-negative integers",
+                        config_path.display()
+                    )));
+                };
+                taps.push(v as usize);
+            }
+            if taps.as_slice() != DSPARK_TAP_VISITS {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "{}: unsupported Inkling-2-Mini mtp_config.target_layer_ids {taps:?}; executor requires {DSPARK_TAP_VISITS:?}",
+                    config_path.display()
+                )));
+            }
+        } else if require_dspark_taps {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "{}: mtp_config is missing target_layer_ids; executor requires {DSPARK_TAP_VISITS:?}",
+                config_path.display()
+            )));
+        }
+        if require_dspark_taps {
+            if let Some(window) = mtp.get("sliding_window_size") {
+                let Some(window) = window.as_u64() else {
+                    return Err(ExecutorError::InvalidPackage(format!(
+                        "{}: mtp_config.sliding_window_size must be a positive integer",
+                        config_path.display()
+                    )));
+                };
+                if window != SLIDING_WINDOW as u64 {
+                    return Err(ExecutorError::InvalidPackage(format!(
+                        "{}: unsupported Inkling-2-Mini mtp_config.sliding_window_size {window}; executor requires {SLIDING_WINDOW}",
+                        config_path.display()
+                    )));
+                }
+            }
+            if let Some(local_val) = mtp.get("local_layer_ids") {
+                let Some(local_arr) = local_val.as_array() else {
+                    return Err(ExecutorError::InvalidPackage(format!(
+                        "{}: mtp_config.local_layer_ids must be an array of integers",
+                        config_path.display()
+                    )));
+                };
+                let mut local = Vec::with_capacity(local_arr.len());
+                for entry in local_arr {
+                    let Some(v) = entry.as_u64() else {
+                        return Err(ExecutorError::InvalidPackage(format!(
+                            "{}: mtp_config.local_layer_ids entries must be non-negative integers",
+                            config_path.display()
+                        )));
+                    };
+                    local.push(v as usize);
+                }
+                if local.as_slice() != [0, 2] {
+                    return Err(ExecutorError::InvalidPackage(format!(
+                        "{}: unsupported Inkling-2-Mini mtp_config.local_layer_ids {local:?}; executor requires [0, 2]",
+                        config_path.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_package_shape(
     package: &ValidatedPackage<'_>,
     options: &Inkling2ExecutorOptions,
@@ -6208,6 +6529,7 @@ fn validate_package_shape(
                 && shape.last_layer == (NUM_LAYERS - 1) as u32
                 && shape.num_visits == NUM_VISITS as u32 =>
         {
+            validate_target_manifest_states(manifest, options.max_context)?;
             let pkg_max_batch = usize::from(shape.batch.max());
             if options.max_slots > pkg_max_batch {
                 return Err(ExecutorError::InvalidPackage(format!(
