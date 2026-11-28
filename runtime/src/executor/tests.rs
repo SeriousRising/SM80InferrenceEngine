@@ -27029,6 +27029,133 @@ fn wave_q27_c1_shared_recurrent_k8_vram_staging_commit_fork_and_batch_guard() {
     );
     shared_k8.commit(req1, 9).unwrap();
 
+    // 7) Pending-owner guard + 6..=8-token GenerationPrompt promotion (Review R2 Blocker #1):
+    //    (a) While `req0` has a pending T=8 GenerationDecode step holding `c1_shared_recurrent_base`,
+    //        launching or pre-staging a second concurrent T=6..=8 GenerationDecode step on `req1`
+    //        must return `InvalidBatch` without corrupting either slot.
+    shared_k8.step_generation_timed(&[decode(req0, 8)]).unwrap();
+    assert!(shared_k8.slots[req0.slot_index()].uses_c1_shared_recurrent);
+    assert_eq!(
+        &shared_k8.staging.recurrent_indices.as_slice().unwrap()[..8],
+        &[1, 2, 3, 4, 5, 21, 22, 23],
+        "req0 pending T=8 decode must own c1_shared_recurrent_base rows 21..=23"
+    );
+    for tokens in 6..=8 {
+        let err = shared_k8
+            .step_generation_timed(&[decode(req1, tokens)])
+            .unwrap_err();
+        assert!(
+            matches!(err, ExecutorError::InvalidBatch(ref msg) if msg.contains("c1_shared_recurrent_k8")),
+            "concurrent pending T={tokens} decode on req1 must return InvalidBatch, got {err:?}"
+        );
+        let stage_err = shared_k8
+            .prepare_generation_staging(&[decode(req1, tokens)], StepKind::GenerationDecode)
+            .err()
+            .expect("pre-staging concurrent T=6..=8 decode on req1 must fail");
+        assert!(
+            matches!(stage_err, ExecutorError::InvalidBatch(ref msg) if msg.contains("c1_shared_recurrent_k8")),
+            "pre-staging concurrent T={tokens} decode on req1 must return InvalidBatch, got {stage_err:?}"
+        );
+        assert!(!shared_k8.slots[req1.slot_index()].is_pending());
+        assert!(!shared_k8.slots[req1.slot_index()].uses_c1_shared_recurrent);
+    }
+    assert!(shared_k8.slots[req0.slot_index()].is_pending());
+    assert!(shared_k8.slots[req0.slot_index()].uses_c1_shared_recurrent);
+
+    //    (b) While `req0` still has its pending T=8 GenerationDecode step, stepping a 6..=8-token
+    //        GenerationPrompt on `req1` (both prepared and direct paths) must promote `req1` to
+    //        GenerationPrefill, use stride-5 final-state-only packing (never touching
+    //        `c1_shared_recurrent_base`), and let both `req0` (accepted=6) and `req1` commit cleanly.
+    let prepared_prompt = shared_k8
+        .prepare_generation_staging(&[decode(req1, 7)], StepKind::GenerationPrompt)
+        .unwrap();
+    shared_k8
+        .step_generation_prompt_prepared(&[decode(req1, 7)], true, true, prepared_prompt)
+        .unwrap();
+    assert_eq!(
+        shared_k8.slots[req1.slot_index()].pending_kind().unwrap(),
+        StepKind::GenerationPrefill,
+        "7-token GenerationPrompt on GDN c1_shared_recurrent executor must promote to GenerationPrefill"
+    );
+    assert!(!shared_k8.slots[req1.slot_index()].uses_c1_shared_recurrent);
+    assert_eq!(
+        shared_k8.staging.recurrent_indices.as_slice().unwrap()[0],
+        6,
+        "promoted GenerationPrefill on slot 1 must pack final state at stride-5 row 6"
+    );
+    assert_eq!(
+        shared_k8.staging.recurrent_accepted.as_slice().unwrap()[0],
+        1,
+        "promoted GenerationPrefill with recurrent_index=0 must stage only 1 recurrent index"
+    );
+    mock::clear_device_copies();
+    shared_k8.commit(req1, 6).unwrap();
+    assert_eq!(shared_k8.slots[req1.slot_index()].recurrent_index, 0);
+    for &(base, len) in &gdn_recurrent_ranges {
+        assert!(
+            mock::device_copies()
+                .into_iter()
+                .all(|c| c.destination < base || c.destination >= base + len),
+            "promoted GenerationPrefill commit on req1 must not copy from c1_shared_recurrent_base"
+        );
+    }
+
+    // Direct (unprepared) 6-token GenerationPrompt while `req0` is still pending T=8 decode.
+    shared_k8
+        .step_generation_prompt(&[decode(req1, 6)], true, true)
+        .unwrap();
+    assert_eq!(
+        shared_k8.slots[req1.slot_index()].pending_kind().unwrap(),
+        StepKind::GenerationPrefill,
+        "6-token direct GenerationPrompt must promote to GenerationPrefill"
+    );
+    assert!(!shared_k8.slots[req1.slot_index()].uses_c1_shared_recurrent);
+    assert_eq!(
+        shared_k8.staging.recurrent_indices.as_slice().unwrap()[0],
+        6
+    );
+    assert_eq!(
+        shared_k8.staging.recurrent_accepted.as_slice().unwrap()[0],
+        1
+    );
+
+    // Commit `req0` (accepted=6 -> shared row 22 -> slot 0 row 1) and `req1` (accepted=5).
+    mock::clear_device_copies();
+    shared_k8.commit(req0, 6).unwrap();
+    assert_eq!(shared_k8.slots[req0.slot_index()].recurrent_index, 0);
+    assert!(!shared_k8.slots[req0.slot_index()].uses_c1_shared_recurrent);
+    let expected_src = ((shared_base + (6 - MAX_TOKENS)) * row_bytes) as u64;
+    let expected_dst = ((1 + req0.slot_index() * MAX_TOKENS) * row_bytes) as u64;
+    for &(base, len) in &gdn_recurrent_ranges {
+        let copies: Vec<(u64, u64, usize)> = mock::device_copies()
+            .into_iter()
+            .filter(|c| c.destination >= base && c.destination < base + len)
+            .map(|c| (c.source - base, c.destination - base, c.bytes))
+            .collect();
+        assert_eq!(
+            copies,
+            vec![(expected_src, expected_dst, row_bytes)],
+            "req0 commit(accepted=6) must copy shared row 22 to slot 0 row 1 cleanly after req1 prompt"
+        );
+    }
+    mock::clear_device_copies();
+    shared_k8.commit(req1, 5).unwrap();
+    assert_eq!(shared_k8.slots[req1.slot_index()].recurrent_index, 0);
+    for &(base, len) in &gdn_recurrent_ranges {
+        assert!(
+            mock::device_copies()
+                .into_iter()
+                .all(|c| c.destination < base || c.destination >= base + len),
+            "req1 promoted prefill commit must emit 0 recurrent D2D copies"
+        );
+    }
+
+    // Once `req0` has committed, `req1` can acquire ownership of `c1_shared_recurrent_base` cleanly.
+    shared_k8.step_generation_timed(&[decode(req1, 8)]).unwrap();
+    assert!(shared_k8.slots[req1.slot_index()].uses_c1_shared_recurrent);
+    shared_k8.commit(req1, 7).unwrap();
+    assert!(!shared_k8.slots[req1.slot_index()].uses_c1_shared_recurrent);
+
     shared_k8.release(req0).unwrap();
     shared_k8.release(req1).unwrap();
     shared_k8.release(forked).unwrap();

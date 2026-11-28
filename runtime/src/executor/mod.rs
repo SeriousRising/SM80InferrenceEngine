@@ -3129,6 +3129,8 @@ struct Slot {
     step_tokens: Box<[i64]>,
     /// True when the pending decode step deferred QSA ring writes into `ring_snapshots` (Wave Q27).
     used_qsa_ring_snapshot: bool,
+    /// True while the pending step owns the shared `c1_shared_recurrent_base` GDN rows (`T > 5`).
+    uses_c1_shared_recurrent: bool,
     /// Highest position written to `caches.ring` since initialization or last `rewind` (Wave Q27 B1).
     qsa_ring_max_written: i64,
 }
@@ -3142,6 +3144,7 @@ impl Slot {
             ngram_context: [0; 2],
             step_tokens: vec![0; flat].into_boxed_slice(),
             used_qsa_ring_snapshot: false,
+            uses_c1_shared_recurrent: false,
             qsa_ring_max_written: -1,
         }
     }
@@ -3178,6 +3181,7 @@ impl Slot {
             SlotState::StepPending(_) => {
                 self.state = SlotState::Ready;
                 self.used_qsa_ring_snapshot = false;
+                self.uses_c1_shared_recurrent = false;
                 Ok(())
             }
             SlotState::Free => Err(ExecutorError::DoubleRelease),
@@ -6288,6 +6292,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         slot.ngram_context = [eos; 2];
         slot.step_tokens.fill(0);
         slot.used_qsa_ring_snapshot = false;
+        slot.uses_c1_shared_recurrent = false;
         slot.qsa_ring_max_written = -1;
         let generation = self.generations[index];
         Ok(Request {
@@ -6389,6 +6394,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         dst.ngram_context = from_ngram_context;
         dst.step_tokens.fill(0);
         dst.used_qsa_ring_snapshot = false;
+        dst.uses_c1_shared_recurrent = false;
         dst.qsa_ring_max_written = from_qsa_ring_max_written;
         Ok(Request {
             slot: index as u8,
@@ -6585,6 +6591,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         self.slots[index].state = SlotState::Free;
         self.slots[index].used_qsa_ring_snapshot = false;
+        self.slots[index].uses_c1_shared_recurrent = false;
         self.slots[index].qsa_ring_max_written = -1;
         self.samplers[index] = None;
         self.generations[index] = self.generations[index]
@@ -6761,9 +6768,12 @@ impl<'ctx> Layer0Executor<'ctx> {
     pub fn step(&mut self, batch: &[DecodeRequest]) -> Result<StepOutput, ExecutorError> {
         self.context.make_current()?;
         self.validate_batch(batch)?;
+        let has_c1_shared = self.c1_shared_recurrent_base.is_some();
         for decode in batch {
             let index = decode.request.slot_index();
             self.slots[index].begin_step(StepKind::Reference)?;
+            self.slots[index].uses_c1_shared_recurrent =
+                has_c1_shared && decode.token_count() > MAX_TOKENS;
         }
         if let Err(error) = self.step_inner(batch).and_then(|()| {
             self.stream.synchronize()?;
@@ -6956,6 +6966,30 @@ impl<'ctx> Layer0Executor<'ctx> {
             .map(|(prepared, _)| prepared)
     }
 
+    fn resolve_generation_step_kind(&self, batch: &[DecodeRequest], kind: StepKind) -> StepKind {
+        if batch.len() == 1
+            && (batch[0].token_count() > self.max_decode_tokens
+                || (self.has_gdn
+                    && self.c1_shared_recurrent_base.is_some()
+                    && kind == StepKind::GenerationPrompt
+                    && batch[0].token_count() > MAX_TOKENS))
+        {
+            StepKind::GenerationPrefill
+        } else {
+            kind
+        }
+    }
+
+    fn has_other_pending_c1_shared_recurrent_owner(&self, batch: &[DecodeRequest]) -> bool {
+        self.slots.iter().enumerate().any(|(slot_index, slot)| {
+            slot.is_pending()
+                && slot.uses_c1_shared_recurrent
+                && !batch
+                    .iter()
+                    .any(|decode| decode.request.slot_index() == slot_index)
+        })
+    }
+
     /// [`Self::prepare_generation_staging`], consuming a pure-CPU
     /// [`PreparedPleAndEmbed`] lookahead when `(request, position,
     /// ngram_context, token_ids)` match 100% identically. Returns
@@ -6966,11 +7000,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         kind: StepKind,
         lookahead: Option<PreparedPleAndEmbed>,
     ) -> Result<(PreparedHostStaging, bool), ExecutorError> {
-        let resolved = if batch.len() == 1 && batch[0].token_count() > self.max_decode_tokens {
-            StepKind::GenerationPrefill
-        } else {
-            kind
-        };
+        let resolved = self.resolve_generation_step_kind(batch, kind);
         let previous = self.step_kind.replace(resolved);
         let result = self
             .validate_batch(batch)
@@ -7017,7 +7047,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             slot.ngram_context
         };
         let fast_ple = self.fast_ple_stage;
-        let prefill_madvise = kind.is_prefill() || token_ids.len() > self.max_decode_tokens;
+        let prefill_madvise = kind.is_prefill()
+            || token_ids.len() > self.max_decode_tokens
+            || (self.has_gdn
+                && self.c1_shared_recurrent_base.is_some()
+                && kind == StepKind::GenerationPrompt
+                && token_ids.len() > MAX_TOKENS);
         let mut ple_ids = Vec::new();
         if let Some(ple) = &self.ple {
             ple_ids.reserve(token_ids.len() * ple.host.hash.heads());
@@ -7301,11 +7336,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "generation steps need pipeline_payload or a head".to_owned(),
             ));
         }
-        let kind = if batch.len() == 1 && batch[0].token_count() > self.max_decode_tokens {
-            StepKind::GenerationPrefill
-        } else {
-            kind
-        };
+        let kind = self.resolve_generation_step_kind(batch, kind);
         let skip_drafter_head = self.mtp_head
             && self.qwen_prefill_last_logits
             && kind == StepKind::GenerationPrefill
@@ -8134,6 +8165,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.qsa_skip_ring_write.set(false);
             return Err(error);
         }
+        let has_c1_shared =
+            !self.step_kind.get().is_prefill() && self.c1_shared_recurrent_base.is_some();
         for (begun, decode) in batch.iter().enumerate() {
             let index = decode.request.slot_index();
             if let Err(error) = self.slots[index].begin_step(self.step_kind.get()) {
@@ -8144,6 +8177,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.qsa_skip_ring_write.set(false);
                 return Err(error);
             }
+            self.slots[index].uses_c1_shared_recurrent =
+                has_c1_shared && decode.token_count() > MAX_TOKENS;
         }
         self.timed_kernels.borrow_mut().clear();
         self.timing_stamp.set(TimingStamp::default());
@@ -8272,11 +8307,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         if !self.step_kind.get().is_prefill()
             && self.c1_shared_recurrent_base.is_some()
-            && batch.len() > 1
             && batch.iter().any(|decode| decode.token_count() > MAX_TOKENS)
+            && (batch.len() > 1 || self.has_other_pending_c1_shared_recurrent_owner(batch))
         {
             return Err(ExecutorError::InvalidBatch(
-                "c1_shared_recurrent_k8 allows >5 decode tokens only for batch == 1".to_owned(),
+                "c1_shared_recurrent_k8 allows >5 decode tokens only for batch == 1 with no other \
+                 pending >5-token decode step"
+                    .to_owned(),
             ));
         }
         let mut requests = HashSet::new();
@@ -8917,6 +8954,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         }];
         self.validate_batch(&absorb_decode)?;
         self.slots[slot_index].begin_step(StepKind::GenerationDecode)?;
+        self.slots[slot_index].uses_c1_shared_recurrent =
+            self.c1_shared_recurrent_base.is_some() && absorb_rows > MAX_TOKENS;
         self.step_kind.set(StepKind::GenerationDecode);
         self.mtp_step.set(true);
         self.qsa_skip_ring_write.set(false);
@@ -9148,11 +9187,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         let stride = self.decode_slot_stride;
         if !prefill_madvise
             && self.c1_shared_recurrent_base.is_some()
-            && batch.len() > 1
             && batch.iter().any(|decode| decode.token_count() > MAX_TOKENS)
+            && (batch.len() > 1 || self.has_other_pending_c1_shared_recurrent_owner(batch))
         {
             return Err(ExecutorError::InvalidBatch(
-                "c1_shared_recurrent_k8 allows >5 decode tokens only for batch == 1".to_owned(),
+                "c1_shared_recurrent_k8 allows >5 decode tokens only for batch == 1 with no other \
+                 pending >5-token decode step"
+                    .to_owned(),
             ));
         }
         let lengths = staging_lengths_with_stride(batch.len(), total, stride);
@@ -14273,6 +14314,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let slot = &mut self.slots[index];
         slot.used_qsa_ring_snapshot = false;
+        slot.uses_c1_shared_recurrent = false;
         // The sampler counts the reply tokens among them; a prefill chunk has none.
         if let Some(sampler) = &mut self.samplers[index] {
             sampler.commit(&slot.step_tokens[..=accepted], (slot.position + 1) as u64);
