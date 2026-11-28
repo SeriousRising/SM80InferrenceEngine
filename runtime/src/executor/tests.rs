@@ -20677,6 +20677,55 @@ fn router_cuda_v11_4096_kernels() -> Directory {
     router_cuda_v11_with_max_tokens(4096)
 }
 
+fn router_cuda_v13_kernels() -> Directory {
+    let dir = router_cuda_v11_with_max_tokens(4096);
+    let path = dir.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let digest = entries[0]["sha256"].clone();
+    let fused_args = entries[10]["arguments"].clone();
+    let reduce_args = entries[2]["arguments"].clone();
+    entries.push(serde_json::json!({
+        "name": router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL,
+        "entry_symbol": router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL,
+        "arguments": fused_args,
+        "hidden_arguments": [],
+        "constexprs": {
+            "EXPERTS": 512,
+            "MAX_TOKENS": router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS,
+            "MOE_BLOCK_SIZE": 8,
+            "TOPK": 10
+        },
+        "num_warps": 16,
+        "num_stages": 1,
+        "shared_memory_bytes": 0,
+        "grid": "(1, 1, 1)",
+        "cubin": "router_top10.cubin",
+        "sha256": digest
+    }));
+    entries.push(serde_json::json!({
+        "name": router_cuda::MOE_REDUCE_SHARED_GATE_V2_KERNEL,
+        "entry_symbol": router_cuda::MOE_REDUCE_SHARED_GATE_V2_KERNEL,
+        "arguments": reduce_args,
+        "hidden_arguments": [],
+        "constexprs": {
+            "H": 2560,
+            "TOPK": 10,
+            "BLOCK_H": 256,
+            "VEC_WIDTH": 8
+        },
+        "num_warps": 1,
+        "num_stages": 1,
+        "shared_memory_bytes": 0,
+        "grid": "(M, 10, 1)",
+        "cubin": "router_top10.cubin",
+        "sha256": digest
+    }));
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    dir
+}
+
 fn router_cuda_v11_with_max_tokens(max_tokens: u32) -> Directory {
     let dir = Directory::new();
     router_cuda::write_mock_pack(&dir.0);
@@ -23547,6 +23596,211 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
             "M=32 must fall back to marlin_moe_align8"
         );
         fused_exec.commit(req_f, 31).unwrap();
+    }
+}
+
+#[test]
+fn qwen_router_align_v2_validation_dispatch_and_prefill_fallback() {
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let marlin_dir = marlin_kernels();
+    let router_v11_dir = router_cuda_v11_4096_kernels();
+    let router_v13_dir = router_cuda_v13_kernels();
+
+    // 1) Validation checks: requires --moe-zero-copy-overlap, --moe-backend marlin, and v13 pack.
+    let ctx_err = context();
+    let err = load_with(
+        &ctx_err,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            qwen_router_align_v2: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_router_align_v2 must require --moe-zero-copy-overlap");
+    assert!(err.to_string().contains("--moe-zero-copy-overlap"), "{err}");
+
+    let err = load_with(
+        &ctx_err,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_zero_copy_overlap: true,
+            moe_backend: MoeBackend::MarlinHybrid,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(router_v13_dir.0.clone()),
+            qwen_router_align_v2: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_router_align_v2 must require --moe-backend marlin");
+    assert!(err.to_string().contains("--moe-backend marlin"), "{err}");
+
+    let err = load_with(
+        &ctx_err,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_zero_copy_overlap: true,
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(router_v11_dir.0.clone()),
+            qwen_router_align_v2: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_router_align_v2 must reject legacy 11-entry router_cuda pack");
+    assert!(
+        err.to_string()
+            .contains(router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL),
+        "{err}"
+    );
+
+    // 2) Dispatch at M=1, M=5 & M=8 (2x4 batched decode) vs M=32 (prefill untouched), plus 0 B VRAM delta.
+    let ctx_base = context();
+    let base_exec = load_with(
+        &ctx_base,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Fused,
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            moe_zero_copy_overlap: true,
+            router_cuda_kernels: Some(router_v13_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+
+    for (small_gemm, expected_stride) in [
+        (SmallGemm::Fused, FUSED_MLP_N as u64),
+        (SmallGemm::Cublas, 512u64),
+    ] {
+        let ctx_v2 = context();
+        let mut v2_exec = load_with(
+            &ctx_v2,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                pipeline_payload: true,
+                gemm: GemmBackend::MockCublas,
+                small_gemm,
+                moe_backend: MoeBackend::Marlin,
+                marlin_kernels: Some(marlin_dir.0.clone()),
+                moe_zero_copy_overlap: true,
+                router_cuda_kernels: Some(router_v13_dir.0.clone()),
+                qwen_router_align_v2: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        if small_gemm == SmallGemm::Fused {
+            assert_eq!(
+                v2_exec.footprint.total(),
+                base_exec.footprint.total(),
+                "Wave D9 --qwen-router-align-v2 must add 0 B extra VRAM"
+            );
+        }
+        let req = v2_exec.acquire().unwrap();
+        v2_exec.initialize_fresh(req).unwrap();
+        let req2 = v2_exec.acquire().unwrap();
+        v2_exec.initialize_fresh(req2).unwrap();
+
+        for (batch, requests, commits) in [
+            (1usize, vec![decode(req, 1)], vec![(req, 0usize)]),
+            (5usize, vec![decode(req, 5)], vec![(req, 4usize)]),
+            (
+                8usize,
+                vec![decode(req, 4), decode(req2, 4)],
+                vec![(req, 3usize), (req2, 3usize)],
+            ),
+        ] {
+            mock::clear_launches();
+            let _ = v2_exec.bench_step_generation(&requests).unwrap();
+            let launches = mock::launches();
+            let v2_launch = launches
+                .iter()
+                .find(|l| l.name == router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "M={batch} must launch {}",
+                        router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL
+                    )
+                });
+            let expected_logits_addr = if small_gemm == SmallGemm::Fused {
+                v2_exec.scratch.small_gemm_fused.address()
+            } else {
+                v2_exec.scratch.router_logits[0].address()
+            };
+            assert_eq!(v2_launch.arguments[0], expected_logits_addr);
+            assert_eq!(v2_launch.arguments[6], expected_stride);
+            assert_eq!(v2_launch.arguments[7], batch as u64);
+            assert_eq!(v2_launch.arguments[8], marlin::MAX_TOKENS_PADDED as u64);
+            assert_eq!(v2_launch.arguments[9], marlin::MAX_M_BLOCKS as u64);
+            assert!(
+                !launches
+                    .iter()
+                    .any(|l| l.name == "router_top10_cuda" || l.name == "marlin_moe_align8"),
+                "M={batch} v2 must skip separate router_top10_cuda and marlin_moe_align8"
+            );
+            let reduce_v2 = launches
+                .iter()
+                .find(|l| l.name == router_cuda::MOE_REDUCE_SHARED_GATE_V2_KERNEL)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "M={batch} must launch {}",
+                        router_cuda::MOE_REDUCE_SHARED_GATE_V2_KERNEL
+                    )
+                });
+            assert_eq!(reduce_v2.grid, [batch as u32, 10, 1]);
+            assert_eq!(reduce_v2.block, [32, 1, 1]);
+            assert_eq!(reduce_v2.arguments[5], batch as u64);
+            assert!(
+                !launches
+                    .iter()
+                    .any(|l| l.name == "moe_reduce_shared_gate_strided_bf16"),
+                "M={batch} v2 must use moe_reduce_shared_gate_strided_bf16_v2 instead of v1"
+            );
+            v2_exec.commit_many(&commits).unwrap();
+        }
+
+        // M=32 (> 8) prefill must stay untouched on router_top10_cuda + marlin_moe_align8 + reduce v1.
+        mock::clear_launches();
+        let _ = v2_exec
+            .step_generation_prefill_timed(&[decode(req, 32)])
+            .unwrap();
+        let launches_m32 = mock::launches();
+        assert!(
+            !launches_m32.iter().any(|l| {
+                l.name == router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL
+                    || l.name == router_cuda::MOE_REDUCE_SHARED_GATE_V2_KERNEL
+            }),
+            "M=32 (> 8) must not launch Wave D9 v2 kernels"
+        );
+        assert!(
+            launches_m32.iter().any(|l| l.name == "router_top10_cuda"),
+            "M=32 must fall back to router_top10_cuda"
+        );
+        assert!(
+            launches_m32.iter().any(|l| l.name == "marlin_moe_align8"),
+            "M=32 must fall back to marlin_moe_align8"
+        );
+        assert!(
+            launches_m32
+                .iter()
+                .any(|l| l.name == "moe_reduce_shared_gate_strided_bf16"),
+            "M=32 must keep moe_reduce_shared_gate_strided_bf16"
+        );
+        v2_exec.commit(req, 31).unwrap();
     }
 }
 

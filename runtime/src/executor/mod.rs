@@ -1461,6 +1461,12 @@ pub struct ExecutorOptions {
     /// Wave Q7a (`--qwen-fused-router-align`): fuse `router_top10_cuda` + `marlin_moe_align8`
     /// into one `router_top10_align8_fused_e512_k10` launch for decode (`M <= 16`, `block_size == 8`).
     pub qwen_fused_router_align: bool,
+    /// Wave D9 / Q49 (`--qwen-router-align-v2`): fuse no-512-exp/div top-10 router + `M <= 8`
+    /// bitonic align8 (`router_top10_align8_m8_v2_e512_k10`) and vectorized `uint4`
+    /// `moe_reduce_shared_gate_strided_bf16_v2` for `1 <= M <= 8` (`E == 512, top_k == 10,
+    /// block_size == 8`), leaving `M > 8` untouched. Requires `--moe-zero-copy-overlap` and
+    /// `--moe-backend marlin`; `0 B` extra VRAM; default off.
+    pub qwen_router_align_v2: bool,
     /// Wave Q5d (`--qwen-hc-cuda`): opt-in SM80 CUDA Hyper-Connections backend (`off`, `bf16`, `w8a16`).
     pub qwen_hc_cuda: QwenHcCudaMode,
     /// `tools/build_kernels.py --set hc_cuda` output for `--qwen-hc-cuda`.
@@ -1627,6 +1633,7 @@ impl Default for ExecutorOptions {
             qwen_moe_m8_dp: false,
             qwen_fast_moe_align: false,
             qwen_fused_router_align: false,
+            qwen_router_align_v2: false,
             qwen_hc_cuda: QwenHcCudaMode::default(),
             qwen_hc_cuda_kernels: None,
             qwen_hc_cuda_max_m: HC_CUDA_DEFAULT_MAX_M,
@@ -3505,6 +3512,7 @@ pub struct Layer0Executor<'ctx> {
     qwen_moe_fused_swiglu: bool,
     qwen_fast_moe_align: bool,
     qwen_fused_router_align: bool,
+    qwen_router_align_v2: bool,
     qwen_prefill_last_logits: bool,
     qwen_slim_scratch: bool,
     moe_zero_copy_overlap: bool,
@@ -4070,6 +4078,18 @@ impl<'ctx> Layer0Executor<'ctx> {
             if !matches!(options.moe_backend, MoeBackend::Marlin) {
                 return Err(ExecutorError::Manifest(
                     "--qwen-fused-router-align requires --moe-backend marlin".to_owned(),
+                ));
+            }
+        }
+        if options.qwen_router_align_v2 {
+            if !options.moe_zero_copy_overlap {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-router-align-v2 requires --moe-zero-copy-overlap".to_owned(),
+                ));
+            }
+            if !matches!(options.moe_backend, MoeBackend::Marlin) {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-router-align-v2 requires --moe-backend marlin".to_owned(),
                 ));
             }
         }
@@ -5785,6 +5805,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                 router_cuda::FUSED_ROUTER_ALIGN8_KERNEL
             )));
         }
+        if options.qwen_router_align_v2
+            && !router_cuda
+                .as_ref()
+                .is_some_and(router_cuda::RouterCudaBackend::has_fused_router_align8_m8_v2)
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "--qwen-router-align-v2 requires `{}` in router_cuda (rebuild router_cuda)",
+                router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL
+            )));
+        }
         let (moe_aux, moe_aux_blas_workspace) =
             if options.moe_zero_copy_overlap || options.qsa_prep_overlap {
                 let aux_stream = ctx.stream()?;
@@ -6124,6 +6154,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qwen_moe_fused_swiglu: options.qwen_moe_fused_swiglu,
                 qwen_fast_moe_align: options.qwen_fast_moe_align,
                 qwen_fused_router_align: options.qwen_fused_router_align,
+                qwen_router_align_v2: options.qwen_router_align_v2,
                 qwen_prefill_last_logits: options.qwen_prefill_last_logits,
                 qwen_slim_scratch: options.qwen_slim_scratch,
                 moe_zero_copy_overlap: options.moe_zero_copy_overlap,
@@ -13271,20 +13302,40 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 (self.scratch.shared_gate.as_arg(), 1)
             };
-            self.timed(
-                || "moe_reduce_shared_gate_strided_bf16".to_owned(),
-                || {
-                    rc.launch_moe_reduce_shared_gate_strided(
-                        &self.stream,
-                        &self.scratch.expert_partial,
-                        &self.scratch.shared_output,
-                        shared_gate_arg,
-                        &self.scratch.pending_block,
-                        shared_gate_stride,
-                        batch,
-                    )
-                },
-            )?;
+            if self.qwen_router_align_v2
+                && (1..=router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS).contains(&batch)
+                && rc.has_moe_reduce_shared_gate_v2()
+            {
+                self.timed(
+                    || router_cuda::MOE_REDUCE_SHARED_GATE_V2_KERNEL.to_owned(),
+                    || {
+                        rc.launch_moe_reduce_shared_gate_strided_v2(
+                            &self.stream,
+                            &self.scratch.expert_partial,
+                            &self.scratch.shared_output,
+                            shared_gate_arg,
+                            &self.scratch.pending_block,
+                            shared_gate_stride,
+                            batch,
+                        )
+                    },
+                )?;
+            } else {
+                self.timed(
+                    || "moe_reduce_shared_gate_strided_bf16".to_owned(),
+                    || {
+                        rc.launch_moe_reduce_shared_gate_strided(
+                            &self.stream,
+                            &self.scratch.expert_partial,
+                            &self.scratch.shared_output,
+                            shared_gate_arg,
+                            &self.scratch.pending_block,
+                            shared_gate_stride,
+                            batch,
+                        )
+                    },
+                )?;
+            }
         } else {
             self.launch(
                 "moe_reduce_shared_gate",
@@ -13327,7 +13378,33 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     (router_logits.as_arg(), 512)
                 };
-            if self.qwen_fused_router_align
+            if self.qwen_router_align_v2
+                && (1..=router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS).contains(&batch)
+                && block_size == 8
+                && !self.scratch.diagnostics
+                && self.moe_backend.use_marlin_for(batch)
+                && rc.has_fused_router_align8_m8_v2()
+            {
+                self.timed(
+                    || router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL.to_owned(),
+                    || {
+                        rc.launch_fused_router_align8_m8_v2(
+                            &self.stream,
+                            logits_arg,
+                            logits_stride,
+                            &self.scratch.router_ids,
+                            &self.scratch.router_weights,
+                            &self.scratch.sorted_expert_pairs,
+                            &self.scratch.expert_block_ids,
+                            &self.scratch.expert_block_count,
+                            batch,
+                            marlin::MAX_TOKENS_PADDED as u32,
+                            marlin::MAX_M_BLOCKS as u32,
+                        )
+                    },
+                )?;
+                already_aligned = true;
+            } else if self.qwen_fused_router_align
                 && batch <= router_cuda::FUSED_ROUTER_ALIGN8_MAX_TOKENS
                 && block_size == 8
                 && !self.scratch.diagnostics

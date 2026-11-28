@@ -164,6 +164,37 @@ int32_t __shfl_xor_sync(unsigned mask, int32_t value, int lane_mask) {
   return res;
 }
 
+uint32_t __shfl_xor_sync(unsigned mask, uint32_t value, int lane_mask) {
+  assert(mask == 0xffffffffu);
+  g_exchange[threadIdx.x] = value;
+  __syncwarp();
+  const int base = (threadIdx.x / 32) * 32;
+  const int src = base + ((threadIdx.x % 32) ^ lane_mask);
+  uint32_t res = g_exchange[src];
+  __syncwarp();
+  return res;
+}
+
+uint32_t __shfl_sync(unsigned mask, uint32_t value, int src_lane) {
+  assert(mask == 0xffffffffu);
+  g_exchange[threadIdx.x] = value;
+  __syncwarp();
+  const int base = (threadIdx.x / 32) * 32;
+  uint32_t res = g_exchange[base + (src_lane & 31)];
+  __syncwarp();
+  return res;
+}
+
+int32_t __shfl_sync(unsigned mask, int32_t value, int src_lane) {
+  assert(mask == 0xffffffffu);
+  g_exchange[threadIdx.x] = static_cast<uint32_t>(value);
+  __syncwarp();
+  const int base = (threadIdx.x / 32) * 32;
+  int32_t res = static_cast<int32_t>(g_exchange[base + (src_lane & 31)]);
+  __syncwarp();
+  return res;
+}
+
 unsigned atomicAdd(uint32_t* p, unsigned x) {
   uint32_t old = *p;
   *p = old + x;
@@ -359,7 +390,160 @@ int main() {
   check_fused(edge, 1800, 8, true, false);
   check_fused(edge, 1800, 8, false, false);
 
-  std::cout << "PASS align=" << align_cases << " fused=" << fused_cases << "\n";
+  // 3. Wave D9 router_top10_align8_m8_v2_e512_k10 parity vs router_top10_cuda + align8_fast across M=0..8.
+  int v2_cases = 0;
+  float v2_max_w_diff = 0.0f;
+  auto check_v2 = [&](const std::vector<__nv_bfloat16>& logits, int stride, int tokens, bool exact, bool null_ids) {
+    const int pairs = tokens * 10;
+    std::vector<int32_t> ref_ids(pairs, guard);
+    std::vector<float> ref_w(pairs, -99.0f);
+    if (tokens > 0) {
+      int grid_x = (tokens + 3) / 4;
+      for (int bx = 0; bx < grid_x; ++bx) {
+        run_cta(128, bx, [&] {
+          router_top10_cuda(logits.data(), ref_ids.data(), ref_w.data(), stride, tokens);
+        });
+      }
+    }
+    int ref_cap = pairs + 512 * 7;
+    int ref_bcap = ref_cap / 8 + 4;
+    std::vector<int32_t> ref_sorted(ref_cap, guard);
+    std::vector<int32_t> ref_experts(ref_bcap, guard);
+    int32_t ref_total = guard;
+    run_cta(1024, 0, [&] {
+      marlin_moe_align8_fast_e512_k10(ref_ids.data(), ref_sorted.data(), ref_experts.data(), &ref_total, tokens, ref_cap, ref_bcap);
+    });
+    int ref_blocks = ref_total / 8;
+
+    int max_padded = exact ? ref_total : ref_cap;
+    int max_blocks = exact ? (tokens == 0 ? 4 : ref_blocks) : ref_bcap;
+    int head = exact ? 1 : 0;
+    std::vector<int32_t> got_ids(pairs, guard);
+    std::vector<float> got_w(pairs, -99.0f);
+    std::vector<int32_t> got_sorted(head + max_padded + 1, guard);
+    std::vector<int32_t> got_experts(max_blocks + 1, guard);
+    int32_t got_total = guard;
+    run_cta(512, 0, [&] {
+      router_top10_align8_m8_v2_e512_k10(
+          logits.data(),
+          null_ids ? nullptr : got_ids.data(),
+          got_w.data(),
+          got_sorted.data() + head,
+          got_experts.data(),
+          &got_total,
+          stride,
+          tokens,
+          max_padded,
+          max_blocks);
+    });
+
+    assert(got_total == ref_total);
+    if (!null_ids) {
+      for (int i = 0; i < pairs; ++i) assert(got_ids[i] == ref_ids[i]);
+    }
+    for (int i = 0; i < pairs; ++i) {
+      if (std::isnan(ref_w[i])) {
+        assert(std::isnan(got_w[i]));
+      } else {
+        float diff = std::fabs(got_w[i] - ref_w[i]);
+        if (diff > v2_max_w_diff) v2_max_w_diff = diff;
+        assert(diff <= 1e-6f);
+      }
+    }
+    for (int i = 0; i < head; ++i) assert(got_sorted[i] == guard);
+    for (int i = 0; i < ref_total; ++i) assert(got_sorted[head + i] == ref_sorted[i]);
+    for (int i = head + ref_total; i < static_cast<int>(got_sorted.size()); ++i) assert(got_sorted[i] == guard);
+    for (int i = 0; i < ref_blocks; ++i) assert(got_experts[i] == ref_experts[i]);
+    // Zero writes past num_unique (ref_blocks): unused tail keeps guard intact!
+    for (int i = ref_blocks; i <= max_blocks; ++i) assert(got_experts[i] == guard);
+    ++v2_cases;
+  };
+
+  for (int m = 0; m <= 8; ++m) {
+    for (int stride : {512, 1800, 1793}) {
+      std::vector<__nv_bfloat16> logits(static_cast<size_t>(m) * stride);
+      for (auto& x : logits) x = __float2bfloat16_rn(dist(rng));
+      check_v2(logits, stride, m, true, false);
+      check_v2(logits, stride, m, false, m == 7);
+    }
+  }
+
+  // All 8 tokens hitting the exact same 10 experts (full m8 blocks, count=8).
+  {
+    std::vector<__nv_bfloat16> same8(8 * 512);
+    for (int t = 0; t < 8; ++t) std::copy(base_row.begin(), base_row.end(), same8.begin() + t * 512);
+    check_v2(same8, 512, 8, true, false);
+    check_v2(same8, 512, 8, false, false);
+  }
+
+  // All 8 tokens hitting 80 completely disjoint experts (num_unique=80, total=640).
+  {
+    std::vector<__nv_bfloat16> disj8(8 * 512, __float2bfloat16_rn(-5.0f));
+    for (int t = 0; t < 8; ++t) {
+      for (int k = 0; k < 10; ++k) {
+        disj8[t * 512 + t * 60 + k * 3] = __float2bfloat16_rn(4.0f - 0.1f * k);
+      }
+    }
+    check_v2(disj8, 512, 8, true, false);
+    check_v2(disj8, 512, 8, false, false);
+  }
+
+  // -0.0 / +0.0 tie canonicalization + partial -Inf + ties + NaN/+Inf/all--Inf.
+  {
+    std::vector<__nv_bfloat16> signed_zero(2 * 512, __float2bfloat16_rn(-3.0f));
+    for (int c = 0; c < 512; ++c) {
+      signed_zero[c] = (c & 1) ? __nv_bfloat16{0x8000u} : __nv_bfloat16{0x0000u};
+    }
+    // Row 1: 3 finite experts + 509 -Inf experts.
+    for (int c = 0; c < 512; ++c) signed_zero[512 + c] = __nv_bfloat16{0xff80u};
+    signed_zero[512 + 400] = __float2bfloat16_rn(2.0f);
+    signed_zero[512 + 17] = __float2bfloat16_rn(1.0f);
+    signed_zero[512 + 511] = __float2bfloat16_rn(-1.0f);
+    check_v2(signed_zero, 512, 2, true, false);
+    check_v2(signed_zero, 512, 2, false, false);
+  }
+  check_v2(edge, 1800, 8, true, false);
+  check_v2(edge, 1800, 8, false, false);
+
+  // 4. Wave D9 vectorized uint4 moe_reduce_shared_gate_strided_bf16_v2 bit-exact parity vs v1.
+  int reduce_v2_cases = 0;
+  for (int m : {1, 5, 7, 8}) {
+    std::vector<__nv_bfloat16> partial(static_cast<size_t>(m) * 10 * 2560);
+    std::vector<__nv_bfloat16> shared(static_cast<size_t>(m) * 2560);
+    for (auto& x : partial) x = __float2bfloat16_rn(dist(rng));
+    for (auto& x : shared) x = __float2bfloat16_rn(dist(rng));
+    for (int stride : {1, 1800, 1793}) {
+      std::vector<__nv_bfloat16> gate(static_cast<size_t>(m) * stride);
+      for (auto& x : gate) x = __float2bfloat16_rn(dist(rng));
+      std::vector<__nv_bfloat16> out_v1(static_cast<size_t>(m) * 2560, __nv_bfloat16{0xdead});
+      std::vector<__nv_bfloat16> out_v2(static_cast<size_t>(m) * 2560, __nv_bfloat16{0xbeef});
+      for (int bx = 0; bx < m; ++bx) {
+        for (int by = 0; by < 10; ++by) {
+          init_sync(128);
+          for (int t = 0; t < 128; ++t) {
+            threadIdx = Dim3{t, 0, 0};
+            blockIdx = Dim3{bx, by, 0};
+            moe_reduce_shared_gate_strided_bf16(
+                partial.data(), shared.data(), gate.data(), out_v1.data(), stride, m);
+          }
+          init_sync(32);
+          for (int t = 0; t < 32; ++t) {
+            threadIdx = Dim3{t, 0, 0};
+            blockIdx = Dim3{bx, by, 0};
+            moe_reduce_shared_gate_strided_bf16_v2(
+                partial.data(), shared.data(), gate.data(), out_v2.data(), stride, m);
+          }
+        }
+      }
+      for (size_t i = 0; i < out_v1.size(); ++i) {
+        assert(out_v1[i].raw == out_v2[i].raw);
+      }
+      ++reduce_v2_cases;
+    }
+  }
+
+  std::cout << "PASS align=" << align_cases << " fused=" << fused_cases
+            << " v2=" << v2_cases << " reduce_v2=" << reduce_v2_cases << "\n";
   return 0;
 }
 '''
@@ -392,7 +576,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / router_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 11)
+            self.assertEqual(len(manifest["kernels"]), 13)
             names = [k["name"] for k in manifest["kernels"]]
             self.assertEqual(
                 names,
@@ -408,6 +592,8 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                     "marlin_moe_align32_fast_e512_k10",
                     "marlin_moe_align64_fast_e512_k10",
                     "router_top10_align8_fused_e512_k10",
+                    "router_top10_align8_m8_v2_e512_k10",
+                    "moe_reduce_shared_gate_strided_bf16_v2",
                 ],
             )
             legacy_align = manifest["kernels"][5]
@@ -440,6 +626,25 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                         kernel["constexprs"],
                         {"EXPERTS": 512, "MAX_TOKENS": 16, "MOE_BLOCK_SIZE": 8, "TOPK": 10},
                     )
+                elif index == 11:
+                    expected_warps = 16
+                    self.assertEqual(
+                        kernel["arguments"],
+                        router_cuda.arguments(router_cuda.FUSED_ROUTER_ALIGN8_ARGS),
+                    )
+                    self.assertEqual(kernel["grid"], "(1, 1, 1)")
+                    self.assertEqual(
+                        kernel["constexprs"],
+                        {"EXPERTS": 512, "MAX_TOKENS": 8, "MOE_BLOCK_SIZE": 8, "TOPK": 10},
+                    )
+                elif index == 12:
+                    expected_warps = 1
+                    self.assertEqual(kernel["arguments"], manifest["kernels"][2]["arguments"])
+                    self.assertEqual(kernel["grid"], "(M, 10, 1)")
+                    self.assertEqual(
+                        kernel["constexprs"],
+                        {"H": 2560, "TOPK": 10, "BLOCK_H": 256, "VEC_WIDTH": 8},
+                    )
                 self.assertEqual(kernel["num_warps"], expected_warps)
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
                 self.assertEqual(kernel["cubin"], router_cuda.CUBIN_NAME)
@@ -464,7 +669,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 11 kernels", proc.stdout)
+            self.assertIn("wrote 13 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -487,7 +692,10 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             )
             self.assertEqual(payload["align_fast_block_sizes"], [8, 16, 32, 64])
             self.assertEqual(payload["fused_router_align8_m_values"], list(range(17)))
-            self.assertEqual(len(payload["kernels"]), 11)
+            self.assertEqual(payload["router_align_v2_m_values"], [0, 1, 2, 5, 7, 8])
+            self.assertEqual(payload["moe_reduce_v2_m_values"], [1, 2, 5, 7, 8, 20, 40, 80])
+            self.assertTrue(payload["ptxas_spill_check"])
+            self.assertEqual(len(payload["kernels"]), 13)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_reference_marlin_align8_python_handles_up_to_256_tokens(self):
@@ -623,6 +831,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                     "g++",
                     "-std=c++20",
                     "-O2",
+                    "-fno-strict-aliasing",
                     "-pthread",
                     str(root / "check.cpp"),
                     "-o",
@@ -640,7 +849,10 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                 timeout=120,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(result.stdout.strip(), "PASS align=108 fused=74")
+            self.assertEqual(
+                result.stdout.strip(),
+                "PASS align=108 fused=74 v2=62 reduce_v2=12",
+            )
 
 
 if __name__ == "__main__":

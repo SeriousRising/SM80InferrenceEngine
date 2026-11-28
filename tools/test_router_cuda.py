@@ -30,7 +30,9 @@ from tools.router_cuda import (
     ALIGN_FAST_KERNELS,
     CUBIN_NAME,
     FUSED_ROUTER_ALIGN8_KERNEL,
+    FUSED_ROUTER_ALIGN8_M8_V2_KERNEL,
     KERNEL_CONFIGS,
+    MOE_REDUCE_SHARED_GATE_V2_KERNEL,
     SOURCE_FILE,
 )
 
@@ -38,6 +40,8 @@ TEST_MS = (1, 5, 20, 40, 80)
 ALIGN256_TEST_MS = (1, 5, 80, 160, 256)
 ALIGN_FAST_TEST_MS = (0, 1, 5, 40, 80, 256, 512, 1024, 2048, 3072, 4096)
 FUSED_ROUTER_ALIGN8_TEST_MS = tuple(range(17))
+ROUTER_ALIGN_V2_TEST_MS = (0, 1, 2, 5, 7, 8)
+MOE_REDUCE_V2_TEST_MS = (1, 2, 5, 7, 8, 20, 40, 80)
 LEGACY_ALIGN_FAST_BLOCKS = (8, 16, 32)
 FUSED_MLP_STRIDE = 1800
 ODD_STRIDE = 1793
@@ -130,17 +134,30 @@ def dry_run_plan(kernels_dir: Path | None) -> dict[str, Any]:
         "align_fast_m_values": list(ALIGN_FAST_TEST_MS),
         "align_fast_block_sizes": list(ALIGN_FAST_KERNELS),
         "fused_router_align8_m_values": list(FUSED_ROUTER_ALIGN8_TEST_MS),
+        "router_align_v2_m_values": list(ROUTER_ALIGN_V2_TEST_MS),
+        "moe_reduce_v2_m_values": list(MOE_REDUCE_V2_TEST_MS),
         "strides": {
             "router_top10_cuda": [EXPERTS, FUSED_MLP_STRIDE, ODD_STRIDE],
             FUSED_ROUTER_ALIGN8_KERNEL: [EXPERTS, FUSED_MLP_STRIDE, ODD_STRIDE],
+            FUSED_ROUTER_ALIGN8_M8_V2_KERNEL: [EXPERTS, FUSED_MLP_STRIDE, ODD_STRIDE],
             "silu_and_mul_strided_bf16": [1280, FUSED_MLP_STRIDE, ODD_STRIDE],
             "moe_reduce_shared_gate_strided_bf16": [1, FUSED_MLP_STRIDE, ODD_STRIDE],
+            MOE_REDUCE_SHARED_GATE_V2_KERNEL: [1, FUSED_MLP_STRIDE, ODD_STRIDE],
         },
         "tie_cases": [
             "all_zeros",
+            "neg_zero_pos_zero_tie",
             "twelve_way_cross_lane_tie",
             "intra_lane_stride32_tie",
             "large_positive_and_underflow_tail_tie",
+        ],
+        "router_align_v2_patterns": [
+            "random",
+            "all_same_10_experts",
+            "all_disjoint_80_experts",
+            "skewed_qwen_routing",
+            "ties_and_signed_zero",
+            "non_finite_and_partial_neg_inf",
         ],
         "non_finite_cases": [
             "single_nan_lane0",
@@ -148,7 +165,76 @@ def dry_run_plan(kernels_dir: Path | None) -> dict[str, Any]:
             "single_pos_inf",
             "all_neg_inf",
         ],
+        "ptxas_spill_check": True,
         "weight_tolerance": WEIGHT_TOL,
+    }
+
+
+def check_ptxas_zero_spills(nvcc: str | None = None) -> dict[str, dict[str, int]]:
+    """Compile router_top10.cu with ptxas -v and assert 0 B stack/spills for v2 kernels."""
+    import os
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+
+    nvcc_bin = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
+    if nvcc_bin is None:
+        return {}
+    with tempfile.TemporaryDirectory() as tmp:
+        out_cubin = Path(tmp) / CUBIN_NAME
+        proc = subprocess.run(
+            [
+                nvcc_bin,
+                "-std=c++17",
+                "-O3",
+                "-arch=sm_80",
+                "-cubin",
+                "--ptxas-options=-v",
+                f"-I{SOURCE_FILE.parent}",
+                "-o",
+                str(out_cubin),
+                str(SOURCE_FILE),
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    log = proc.stderr + "\n" + proc.stdout
+    stats: dict[str, dict[str, int]] = {}
+    current_fn: str | None = None
+    fn_re = re.compile(r"Compiling entry function '([^']+)'")
+    stack_re = re.compile(
+        r"(\d+)\s+bytes stack frame,\s+(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads"
+    )
+    reg_re = re.compile(r"Used\s+(\d+)\s+registers")
+    for line in log.splitlines():
+        m_fn = fn_re.search(line)
+        if m_fn:
+            current_fn = m_fn.group(1)
+            stats[current_fn] = {"stack_bytes": 0, "spill_stores": 0, "spill_loads": 0, "registers": 0}
+            continue
+        if current_fn is None:
+            continue
+        m_stack = stack_re.search(line)
+        if m_stack:
+            stats[current_fn]["stack_bytes"] = int(m_stack.group(1))
+            stats[current_fn]["spill_stores"] = int(m_stack.group(2))
+            stats[current_fn]["spill_loads"] = int(m_stack.group(3))
+        m_reg = reg_re.search(line)
+        if m_reg:
+            stats[current_fn]["registers"] = int(m_reg.group(1))
+    for target in (FUSED_ROUTER_ALIGN8_M8_V2_KERNEL, MOE_REDUCE_SHARED_GATE_V2_KERNEL):
+        assert target in stats, f"ptxas -v output missing {target}"
+        info = stats[target]
+        assert info["stack_bytes"] == 0 and info["spill_stores"] == 0 and info["spill_loads"] == 0, (
+            f"{target} has non-zero stack/spills: {info}"
+        )
+    return {
+        k: stats[k]
+        for k in (FUSED_ROUTER_ALIGN8_M8_V2_KERNEL, MOE_REDUCE_SHARED_GATE_V2_KERNEL)
+        if k in stats
     }
 
 
@@ -231,7 +317,9 @@ class Driver:
         self.check(self.lib.cuLaunchKernel(fn, *grid, *block, shared, stream, pointers, None))
 
 
-def execute_device_checks(kernels_dir: Path) -> dict[str, Any]:
+def execute_device_checks(
+    kernels_dir: Path, bench: bool = False, check_spills: bool = False
+) -> dict[str, Any]:
     import torch
 
     if not torch.cuda.is_available():
@@ -678,6 +766,334 @@ def execute_device_checks(kernels_dir: Path) -> dict[str, Any]:
         mixed16[8:12] = base_row
         check_fused_parity("mixed16", mixed16, EXPERTS, 16)
 
+    # 5. Wave D9 (Q49): router_top10_align8_m8_v2_e512_k10 + moe_reduce_shared_gate_strided_bf16_v2.
+    v2_cases = 0
+    v2_max_weight_diff = 0.0
+    v2_present = FUSED_ROUTER_ALIGN8_M8_V2_KERNEL in functions
+    if v2_present:
+        v2_spec, _ = functions[FUSED_ROUTER_ALIGN8_M8_V2_KERNEL]
+        align8_name = ALIGN_FAST_KERNELS[8]
+        assert align8_name in functions, (
+            f"{FUSED_ROUTER_ALIGN8_M8_V2_KERNEL} requires {align8_name} in the same pack"
+        )
+        align8_spec, _ = functions[align8_name]
+
+        def check_v2_parity(
+            label: str, logits_in: torch.Tensor, stride: int, m: int
+        ) -> None:
+            nonlocal v2_cases, v2_max_weight_diff
+            if m == 0:
+                max_padded = 0
+                max_blocks = 4
+                ids_buf = torch.empty((0, TOPK), dtype=torch.int32, device=device)
+                w_buf = torch.empty((0, TOPK), dtype=torch.float32, device=device)
+                sorted_buf = torch.full((2,), guard, dtype=torch.int32, device=device)
+                expert_buf = torch.full((max_blocks + 1,), guard, dtype=torch.int32, device=device)
+                total_buf = torch.full((1,), guard, dtype=torch.int32, device=device)
+                driver.launch(
+                    functions[FUSED_ROUTER_ALIGN8_M8_V2_KERNEL],
+                    (1, 1, 1),
+                    (v2_spec["num_warps"] * 32, 1, 1),
+                    v2_spec["shared_memory_bytes"],
+                    [
+                        logits_in,
+                        ids_buf,
+                        w_buf,
+                        sorted_buf[1:],
+                        expert_buf,
+                        total_buf,
+                        stride,
+                        0,
+                        max_padded,
+                        max_blocks,
+                    ],
+                    stream,
+                )
+                torch.cuda.synchronize(device)
+                assert total_buf.item() == 0, f"{label} v2 M=0 total mismatch"
+                assert sorted_buf.cpu().tolist() == [guard, guard], (
+                    f"{label} v2 M=0 sorted guard mismatch"
+                )
+                assert expert_buf.cpu().tolist() == [guard] * (max_blocks + 1), (
+                    f"{label} v2 M=0 must not write expert_ids past num_unique"
+                )
+                v2_cases += 1
+                return
+
+            ref_ids, ref_w = run_router_cuda(logits_in, stride, m)
+            pairs = m * TOPK
+            ref_max_padded = pairs + EXPERTS * 7
+            ref_max_blocks = ref_max_padded // 8 + 1
+            ref_sorted = torch.full((ref_max_padded,), guard, dtype=torch.int32, device=device)
+            ref_experts = torch.full((ref_max_blocks,), guard, dtype=torch.int32, device=device)
+            ref_total_buf = torch.full((1,), guard, dtype=torch.int32, device=device)
+            driver.launch(
+                functions[align8_name],
+                (1, 1, 1),
+                (align8_spec["num_warps"] * 32, 1, 1),
+                align8_spec["shared_memory_bytes"],
+                [ref_ids, ref_sorted, ref_experts, ref_total_buf, m, ref_max_padded, ref_max_blocks],
+                stream,
+            )
+            torch.cuda.synchronize(device)
+            ref_total = int(ref_total_buf.item())
+            ref_m_blocks = ref_total // 8
+
+            for exact in (True, False):
+                max_padded = ref_total if exact else ref_max_padded
+                max_blocks = ref_m_blocks if exact else ref_max_blocks
+                head = int(exact)
+                got_ids = torch.full((m, TOPK), guard, dtype=torch.int32, device=device)
+                got_w = torch.full((m, TOPK), -123.0, dtype=torch.float32, device=device)
+                got_sorted = torch.full((head + max_padded + 1,), guard, dtype=torch.int32, device=device)
+                got_experts = torch.full((max_blocks + 1,), guard, dtype=torch.int32, device=device)
+                got_total = torch.full((1,), guard, dtype=torch.int32, device=device)
+                driver.launch(
+                    functions[FUSED_ROUTER_ALIGN8_M8_V2_KERNEL],
+                    (1, 1, 1),
+                    (v2_spec["num_warps"] * 32, 1, 1),
+                    v2_spec["shared_memory_bytes"],
+                    [
+                        logits_in,
+                        got_ids,
+                        got_w,
+                        got_sorted[head:],
+                        got_experts,
+                        got_total,
+                        stride,
+                        m,
+                        max_padded,
+                        max_blocks,
+                    ],
+                    stream,
+                )
+                torch.cuda.synchronize(device)
+                case = f"{FUSED_ROUTER_ALIGN8_M8_V2_KERNEL} {label} M={m} stride={stride} exact={exact}"
+                assert torch.equal(got_ids, ref_ids), f"{case} topk_ids mismatch"
+                nan_mask = torch.isnan(ref_w)
+                assert torch.equal(torch.isnan(got_w), nan_mask), f"{case} NaN mask mismatch"
+                if (~nan_mask).any():
+                    diff = (got_w[~nan_mask] - ref_w[~nan_mask]).abs().max().item()
+                    v2_max_weight_diff = max(v2_max_weight_diff, diff)
+                    assert diff <= WEIGHT_TOL, f"{case} weight diff {diff}"
+                assert int(got_total.item()) == ref_total, f"{case} total_tokens_post_pad mismatch"
+                assert torch.equal(
+                    got_sorted[:head],
+                    torch.full((head,), guard, dtype=torch.int32, device=device),
+                ), f"{case} sorted_token_ids leading guard overwritten"
+                assert torch.equal(got_sorted[head : head + ref_total], ref_sorted[:ref_total]), (
+                    f"{case} sorted_token_ids mismatch"
+                )
+                assert torch.equal(
+                    got_sorted[head + ref_total :],
+                    torch.full((max_padded - ref_total + 1,), guard, dtype=torch.int32, device=device),
+                ), f"{case} sorted_token_ids trailing guard overwritten"
+                assert torch.equal(got_experts[:ref_m_blocks], ref_experts[:ref_m_blocks]), (
+                    f"{case} expert_ids mismatch"
+                )
+                # Zero tail writes past num_unique: all unused expert_ids slots remain untouched!
+                assert torch.equal(
+                    got_experts[ref_m_blocks:],
+                    torch.full((max_blocks - ref_m_blocks + 1,), guard, dtype=torch.int32, device=device),
+                ), f"{case} expert_ids wrote past num_unique"
+                v2_cases += 1
+
+        for m in ROUTER_ALIGN_V2_TEST_MS:
+            if m == 0:
+                empty_logits = torch.empty((0, EXPERTS), dtype=torch.bfloat16, device=device)
+                check_v2_parity("empty", empty_logits, EXPERTS, 0)
+                continue
+            logits = torch.randn((m, EXPERTS), dtype=torch.bfloat16, device=device, generator=gen) * 3.0
+            check_v2_parity("random", logits, EXPERTS, m)
+            for stride in (FUSED_MLP_STRIDE, ODD_STRIDE):
+                strided = torch.randn((m, stride), dtype=torch.bfloat16, device=device, generator=gen)
+                strided[:, :EXPERTS] = logits
+                check_v2_parity("random", strided, stride, m)
+
+        # All tokens hitting the exact same 10 experts (count up to 8 -> full m8 block).
+        same_row = torch.randn((1, EXPERTS), dtype=torch.bfloat16, device=device, generator=gen) * 3.0
+        for m in (2, 5, 7, 8):
+            same_logits = same_row.expand(m, EXPERTS).contiguous()
+            check_v2_parity("all_same_10_experts", same_logits, EXPERTS, m)
+
+        # All 8 tokens hitting 80 disjoint experts (num_unique = 80, total = 640).
+        disjoint8 = torch.full((8, EXPERTS), -5.0, dtype=torch.bfloat16, device=device)
+        for t in range(8):
+            for k in range(TOPK):
+                disjoint8[t, t * 60 + k * 3] = 4.0 - 0.1 * k
+        check_v2_parity("all_disjoint_80_experts", disjoint8, EXPERTS, 8)
+
+        # Skewed Qwen-like routing (hot shared experts + distinct tail experts).
+        skew8 = torch.randn((8, EXPERTS), dtype=torch.bfloat16, device=device, generator=gen) * 0.5 - 2.0
+        for t in range(8):
+            for hot in (7, 42, 128, 311, 509):
+                skew8[t, hot] = 3.5 + 0.1 * (t % 3)
+            for uniq in range(5):
+                skew8[t, 200 + t * 5 + uniq] = 2.0 + 0.05 * uniq
+        check_v2_parity("skewed_qwen_routing", skew8, EXPERTS, 8)
+
+        # -0.0 / +0.0 tie canonicalization + partial -Inf + ties + non-finite.
+        signed_zero = torch.zeros((2, EXPERTS), dtype=torch.bfloat16, device=device)
+        bits_u16 = signed_zero.view(torch.uint16)
+        bits_u16[0, 1::2] = 0x8000  # alternating +0.0 and -0.0
+        signed_zero[1].fill_(float("-inf"))
+        signed_zero[1, 400] = 2.0
+        signed_zero[1, 17] = 1.0
+        signed_zero[1, 511] = -1.0
+        check_v2_parity("signed_zero_and_partial_neg_inf", signed_zero, EXPERTS, 2)
+
+        for label, edge_logits in (("ties", tie_logits), ("non_finite", non_finite)):
+            check_v2_parity(label, edge_logits, EXPERTS, edge_logits.shape[0])
+            for stride in (FUSED_MLP_STRIDE, ODD_STRIDE):
+                edge_strided = torch.randn(
+                    (edge_logits.shape[0], stride), dtype=torch.bfloat16, device=device, generator=gen
+                )
+                edge_strided[:, :EXPERTS] = edge_logits
+                check_v2_parity(label, edge_strided, stride, edge_logits.shape[0])
+
+    reduce_v2_cases = 0
+    reduce_v2_present = MOE_REDUCE_SHARED_GATE_V2_KERNEL in functions
+    if reduce_v2_present:
+        reduce_v2_spec, _ = functions[MOE_REDUCE_SHARED_GATE_V2_KERNEL]
+        for m in MOE_REDUCE_V2_TEST_MS:
+            partial = torch.randn((m, TOPK, 2560), dtype=torch.bfloat16, device=device, generator=gen)
+            shared = torch.randn((m, 2560), dtype=torch.bfloat16, device=device, generator=gen)
+            out_v1 = torch.empty((m, 2560), dtype=torch.bfloat16, device=device)
+            out_v2 = torch.empty((m, 2560), dtype=torch.bfloat16, device=device)
+            for stride in (1, FUSED_MLP_STRIDE, ODD_STRIDE):
+                offset = 0 if stride == 1 else 1792
+                gate_buf = torch.randn((m, stride), dtype=torch.bfloat16, device=device, generator=gen)
+                driver.launch(
+                    functions["moe_reduce_shared_gate_strided_bf16"],
+                    (m, 10, 1),
+                    (128, 1, 1),
+                    0,
+                    [partial, shared, gate_buf.data_ptr() + offset * 2, out_v1, stride, m],
+                    stream,
+                )
+                driver.launch(
+                    functions[MOE_REDUCE_SHARED_GATE_V2_KERNEL],
+                    (m, 10, 1),
+                    (reduce_v2_spec["num_warps"] * 32, 1, 1),
+                    reduce_v2_spec["shared_memory_bytes"],
+                    [partial, shared, gate_buf.data_ptr() + offset * 2, out_v2, stride, m],
+                    stream,
+                )
+                torch.cuda.synchronize(device)
+                assert torch.equal(out_v2, out_v1), (
+                    f"{MOE_REDUCE_SHARED_GATE_V2_KERNEL} M={m} stride={stride} bit-exact mismatch"
+                )
+                reduce_v2_cases += 1
+
+    bench_results: dict[str, Any] = {}
+    if bench and v2_present:
+        align8_name = ALIGN_FAST_KERNELS[8]
+        align8_spec, _ = functions[align8_name]
+        v2_spec, _ = functions[FUSED_ROUTER_ALIGN8_M8_V2_KERNEL]
+        iters = 200
+        warmup = 50
+        for m in (1, 5, 7, 8):
+            logits_b = torch.randn((m, FUSED_MLP_STRIDE), dtype=torch.bfloat16, device=device, generator=gen)
+            ids_b = torch.empty((m, TOPK), dtype=torch.int32, device=device)
+            w_b = torch.empty((m, TOPK), dtype=torch.float32, device=device)
+            max_padded = m * TOPK + EXPERTS * 7
+            max_blocks = max_padded // 8 + 1
+            sorted_b = torch.empty((max_padded,), dtype=torch.int32, device=device)
+            experts_b = torch.empty((max_blocks,), dtype=torch.int32, device=device)
+            total_b = torch.empty((1,), dtype=torch.int32, device=device)
+
+            def time_us(fn) -> float:
+                for _ in range(warmup):
+                    fn()
+                torch.cuda.synchronize(device)
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record()
+                for _ in range(iters):
+                    fn()
+                end.record()
+                torch.cuda.synchronize(device)
+                return start.elapsed_time(end) * 1000.0 / iters
+
+            def run_unfused() -> None:
+                driver.launch(
+                    functions["router_top10_cuda"],
+                    ((m + 3) // 4, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    [logits_b, ids_b, w_b, FUSED_MLP_STRIDE, m],
+                    stream,
+                )
+                driver.launch(
+                    functions[align8_name],
+                    (1, 1, 1),
+                    (align8_spec["num_warps"] * 32, 1, 1),
+                    0,
+                    [ids_b, sorted_b, experts_b, total_b, m, max_padded, max_blocks],
+                    stream,
+                )
+
+            def run_v2() -> None:
+                driver.launch(
+                    functions[FUSED_ROUTER_ALIGN8_M8_V2_KERNEL],
+                    (1, 1, 1),
+                    (v2_spec["num_warps"] * 32, 1, 1),
+                    0,
+                    [
+                        logits_b,
+                        ids_b,
+                        w_b,
+                        sorted_b,
+                        experts_b,
+                        total_b,
+                        FUSED_MLP_STRIDE,
+                        m,
+                        max_padded,
+                        max_blocks,
+                    ],
+                    stream,
+                )
+
+            entry_b: dict[str, float] = {
+                "unfused_router_plus_align8_us": round(time_us(run_unfused), 3),
+                "router_align_v2_us": round(time_us(run_v2), 3),
+            }
+            if reduce_v2_present:
+                partial_b = torch.randn((m, TOPK, 2560), dtype=torch.bfloat16, device=device, generator=gen)
+                shared_b = torch.randn((m, 2560), dtype=torch.bfloat16, device=device, generator=gen)
+                out_b = torch.empty((m, 2560), dtype=torch.bfloat16, device=device)
+                gate_ptr = logits_b.data_ptr() + 1792 * 2
+                reduce_v2_spec, _ = functions[MOE_REDUCE_SHARED_GATE_V2_KERNEL]
+                entry_b["moe_reduce_v1_us"] = round(
+                    time_us(
+                        lambda: driver.launch(
+                            functions["moe_reduce_shared_gate_strided_bf16"],
+                            (m, 10, 1),
+                            (128, 1, 1),
+                            0,
+                            [partial_b, shared_b, gate_ptr, out_b, FUSED_MLP_STRIDE, m],
+                            stream,
+                        )
+                    ),
+                    3,
+                )
+                entry_b["moe_reduce_v2_us"] = round(
+                    time_us(
+                        lambda: driver.launch(
+                            functions[MOE_REDUCE_SHARED_GATE_V2_KERNEL],
+                            (m, 10, 1),
+                            (reduce_v2_spec["num_warps"] * 32, 1, 1),
+                            0,
+                            [partial_b, shared_b, gate_ptr, out_b, FUSED_MLP_STRIDE, m],
+                            stream,
+                        )
+                    ),
+                    3,
+                )
+            bench_results[f"M={m}"] = entry_b
+
+    ptxas_stats = check_ptxas_zero_spills() if check_spills else {}
+
     return {
         "mode": "execute",
         "status": "PASS",
@@ -688,6 +1104,12 @@ def execute_device_checks(kernels_dir: Path) -> dict[str, Any]:
         "align_fast_cases": align_fast_cases,
         "fused_router_align8_m_values": list(FUSED_ROUTER_ALIGN8_TEST_MS) if fused_present else [],
         "fused_router_align8_cases": fused_cases,
+        "router_align_v2_m_values": list(ROUTER_ALIGN_V2_TEST_MS) if v2_present else [],
+        "router_align_v2_cases": v2_cases,
+        "router_align_v2_max_weight_diff": v2_max_weight_diff,
+        "moe_reduce_v2_cases": reduce_v2_cases,
+        "ptxas_spills": ptxas_stats,
+        "bench_us": bench_results,
         "max_router_weight_diff": max_weight_diff,
     }
 
@@ -696,13 +1118,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernels", type=Path, help="directory built by build_kernels.py --set router_cuda")
     parser.add_argument("--execute", action="store_true", help="run live SM80 CUDA device checks (default: dry run)")
+    parser.add_argument("--bench", action="store_true", help="with --execute, also run CUDA-event microbenchmarks")
+    parser.add_argument("--check-spills", action="store_true", help="verify ptxas -v reports 0 B stack/spills via nvcc")
     args = parser.parse_args(argv)
     if not args.execute:
-        print(json.dumps(dry_run_plan(args.kernels), indent=2, sort_keys=True))
+        plan = dry_run_plan(args.kernels)
+        if args.check_spills:
+            plan["ptxas_spills"] = check_ptxas_zero_spills()
+        print(json.dumps(plan, indent=2, sort_keys=True))
         return 0
     if args.kernels is None:
         parser.error("--execute requires --kernels DIR")
-    result = execute_device_checks(args.kernels)
+    result = execute_device_checks(args.kernels, bench=args.bench, check_spills=args.check_spills)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 
