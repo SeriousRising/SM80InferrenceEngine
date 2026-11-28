@@ -1047,6 +1047,21 @@ def run_gpu(args: argparse.Namespace) -> dict:
             print(json.dumps(v3_rec))
 
         # Parity & timing verification for Wave D10b Split-V lm_argmax_{split,merge}_cuda
+        def make_logits(m_rows: int, vocab: int, special: str | None, dev) -> torch.Tensor:
+            t = (torch.randn(m_rows, vocab, device=dev) * 4.0).to(torch.bfloat16)
+            if special == "ties":
+                t.fill_(-0.0)
+                t[0, min(12345, vocab - 1)] = 0.0
+                t[0, min(500, vocab - 1)] = 3.5
+                t[0, min(40000, vocab - 1)] = 3.5
+                if m_rows > 1:
+                    t[1, :] = -1.5
+            elif special == "nan":
+                row = 1 if m_rows > 1 else 0
+                t[row, min(33333, vocab - 1)] = float("nan")
+                t[row, min(777, vocab - 1)] = float("nan")
+            return t
+
         argmax_results = []
         for case in ARGMAX_CASES:
             m, v, mapped = case["m"], case["v"], case["mapped"]

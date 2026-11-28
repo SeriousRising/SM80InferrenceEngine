@@ -293,6 +293,11 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
     if manifest.get("ptxas"):
         verify_ptxas_stats(manifest["ptxas"], require_all_kernels=True)
 
+    device = torch.device("cuda:0")
+    torch.cuda.init()
+    torch.cuda.set_device(device)
+    _ = torch.empty(1, device=device)
+
     driver = Driver()
     functions = driver.load_pack(kernels_dir)
     expected_kernels = [name for name, *_ in KERNEL_CONFIGS]
@@ -306,7 +311,6 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         local_sizes[name] = local_bytes
         assert local_bytes == 0, f"{name}: non-zero LOCAL_SIZE_BYTES={local_bytes}"
 
-    device = torch.device("cuda:0")
     stream = int(torch.cuda.current_stream(device).cuda_stream)
     gen = torch.Generator(device=device)
     gen.manual_seed(20261128)
