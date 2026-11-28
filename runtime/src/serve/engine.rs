@@ -2762,7 +2762,7 @@ impl NativeEngine {
         if self.pp_overlap_prefill {
             let prefill = self
                 .generator
-                .run_prefill_overlap(
+                .run_prefill_overlap_release_multi(
                     prompt_ids,
                     self.prefill_chunk,
                     self.drafter.as_mut(),

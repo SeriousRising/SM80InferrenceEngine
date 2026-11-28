@@ -11712,6 +11712,7 @@ fn device_multi_rows_prefill_accepts_large_chunks_and_rejects_first_row_overflow
             _ => panic!("the hidden norm weight is BF16"),
         },
     };
+    let pending_injection = executor.scratch.pending_injection.address();
     let mut drafter = super::mtp::BatchedMtpDrafter::new(executor, host).unwrap();
     let source = ctx
         .allocate::<u16>(MAX_LARGE_STEP_TOKENS * HC_WIDTH)
@@ -11767,8 +11768,9 @@ fn device_multi_rows_prefill_accepts_large_chunks_and_rejects_first_row_overflow
     );
     drafter.release(slot).unwrap();
 
-    // Boundary check: `first_row = 255` (`u8::MAX`) is accepted; `first_row = 256` and
-    // `first_row = 300` are rejected cleanly before launching any kernel.
+    // Boundary check: `first_row = 255` (`u8::MAX`) uses the packed fast path;
+    // `first_row = 256` and `first_row = 300` stay 100% on device via the
+    // pointer-offset `mtp_hidden_norm` path with zero host hidden uploads.
     let slot = drafter.admit().unwrap();
     mock::clear_launches();
     drafter
@@ -11782,24 +11784,81 @@ fn device_multi_rows_prefill_accepts_large_chunks_and_rejects_first_row_overflow
     assert_eq!(norms.len(), 1);
     assert_hidden_norm_launch(&norms[0], &staging, source.address(), &[255], 4);
 
-    for bad_first in [256usize, 300] {
+    for high_first in [256usize, 300] {
         mock::clear_launches();
-        let err = drafter
+        mock::clear_uploads();
+        drafter
             .absorb_target(
                 slot,
                 &[1, 2, 3, 4],
-                TargetMulti::Device(verify_rows(&ctx, &source, bad_first, 4)),
+                TargetMulti::Device(verify_rows(&ctx, &source, high_first, 4)),
             )
-            .unwrap_err();
+            .unwrap();
+        let norms = hidden_norm_launches();
+        assert_eq!(norms.len(), 1, "first_row={high_first}");
+        let expected_src = source.address() + (high_first * HC_WIDTH * size_of::<u16>()) as u64;
+        assert_eq!(norms[0].arguments[0], expected_src);
+        assert_eq!(norms[0].arguments[1], pending_injection);
+        assert_eq!(norms[0].arguments[2], staging.query_starts);
+        assert_eq!(norms[0].arguments[3], staging.norm_hidden_weight);
+        assert_eq!(norms[0].arguments[4], staging.normed);
+        assert_eq!(norms[0].arguments[5], 0);
+        assert_eq!(norms[0].arguments[6], 0);
+        assert_eq!(norms[0].grid, [4, 1, 1]);
         assert!(
-            matches!(err, ExecutorError::InvalidBatch(_)),
-            "first_row={bad_first}: {err}"
-        );
-        assert!(
-            mock::launches().is_empty(),
-            "rejected first_row={bad_first} must not launch any kernel"
+            mock::uploads()
+                .iter()
+                .all(|upload| upload.destination != staging.normed),
+            "first_row={high_first} must not upload host-normed hidden rows"
         );
     }
+
+    // Non-contiguous multi-request batch with `first_row > 255` emits one
+    // pointer-offset `mtp_hidden_norm` launch per contiguous run, with zero host upload.
+    let slot_b = drafter.admit().unwrap();
+    mock::clear_launches();
+    mock::clear_uploads();
+    drafter
+        .absorb_prefill_batched_no_drafts(&[
+            DraftBatchInput {
+                request: slot,
+                next_token_ids: &[1, 2, 3, 4],
+                target_multi: TargetMulti::Device(verify_rows(&ctx, &source, 0, 4)),
+            },
+            DraftBatchInput {
+                request: slot_b,
+                next_token_ids: &[1, 2, 3, 4, 5, 6],
+                target_multi: TargetMulti::Device(verify_rows(&ctx, &source, 300, 6)),
+            },
+        ])
+        .unwrap();
+    let norms = hidden_norm_launches();
+    assert_eq!(
+        norms.len(),
+        2,
+        "non-contiguous runs must emit 2 device norm launches"
+    );
+    assert_eq!(norms[0].arguments[0], source.address());
+    assert_eq!(norms[0].arguments[1], pending_injection);
+    assert_eq!(norms[0].arguments[4], staging.normed);
+    assert_eq!(norms[0].grid, [4, 1, 1]);
+    assert_eq!(
+        norms[1].arguments[0],
+        source.address() + (300 * HC_WIDTH * size_of::<u16>()) as u64
+    );
+    assert_eq!(norms[1].arguments[1], pending_injection);
+    assert_eq!(
+        norms[1].arguments[4],
+        staging.normed + (4 * HC_WIDTH * size_of::<u16>()) as u64
+    );
+    assert_eq!(norms[1].grid, [6, 1, 1]);
+    assert!(
+        mock::uploads()
+            .iter()
+            .all(|upload| upload.destination != staging.normed),
+        "non-contiguous overflow batch must stay 100% on device"
+    );
+    drafter.release(slot_b).unwrap();
     drafter.release(slot).unwrap();
 }
 
@@ -11864,6 +11923,8 @@ fn overlapped_prefill_keeps_multi_on_device_for_large_chunk_and_falls_back_on_ov
     let mut d_exec = load_range(&ctx1, &d_package, &directory, &d_options).unwrap();
     d_exec.install_shared_lm_head(shared).unwrap();
     let drafter_normed = d_exec.scratch.normed.address();
+    let drafter_pending_injection = d_exec.scratch.pending_injection.address();
+    let drafter_query_starts = d_exec.scratch.query_starts.address();
     let mut drafter = super::mtp::BatchedMtpDrafter::new(d_exec, host).unwrap();
 
     // Case 1: Single-request 300-token chunk (`> u8::MAX`, `first_row == 0`):
@@ -11918,7 +11979,8 @@ fn overlapped_prefill_keeps_multi_on_device_for_large_chunk_and_falls_back_on_ov
     drafter.release(draft_a).unwrap();
 
     // Case 2: Flattened 2-request prefill where request 0 has 260 tokens and request 1 has 4
-    // tokens (`first_row = 260 > 255`): falls back cleanly to host multi rows.
+    // tokens (`first_row = 260 > 255`): stays 100% on GPU via one coalesced device
+    // `mtp_hidden_norm` launch with zero D2H/H2D hidden-state transfers (Finding #19).
     let target_b = generator.admit().unwrap();
     let draft_b = drafter.admit().unwrap();
     let target_c = generator.admit().unwrap();
@@ -11961,20 +12023,29 @@ fn overlapped_prefill_keeps_multi_on_device_for_large_chunk_and_falls_back_on_ov
     assert_eq!(outcomes.len(), 2);
     assert_eq!(drafter.base_position(draft_b), 259);
     assert_eq!(drafter.base_position(draft_c), 3);
-    assert!(
-        hidden_norm_launches().is_empty(),
-        "overflowing flattened prefill must fall back to host hidden norm"
+    let norms = hidden_norm_launches();
+    assert_eq!(
+        norms.len(),
+        1,
+        "contiguous 260+4 flattened prefill must coalesce into one device mtp_hidden_norm launch"
     );
+    assert_eq!(norms[0].arguments[0], rank1_streams_a);
+    assert_eq!(norms[0].arguments[1], drafter_pending_injection);
+    assert_eq!(norms[0].arguments[2], drafter_query_starts);
+    assert_eq!(norms[0].arguments[4], drafter_normed);
+    assert_eq!(norms[0].arguments[5], 0);
+    assert_eq!(norms[0].arguments[6], 0);
+    assert_eq!(norms[0].grid, [264, 1, 1]);
     let new_downloads = &mock::downloads()[downloads_before..];
     assert!(
-        new_downloads.contains(&(264 * HC_WIDTH * 2)),
-        "host fallback must download flattened multi rows: {new_downloads:?}"
+        !new_downloads.contains(&(264 * HC_WIDTH * 2)),
+        "260+4 flattened prefill must not download hidden rows to host: {new_downloads:?}"
     );
     assert!(
-        mock::uploads().iter().any(
-            |upload| upload.destination == drafter_normed && upload.bytes == 264 * HC_WIDTH * 2
-        ),
-        "host fallback must upload host-normed hidden rows into scratch.normed"
+        mock::uploads()
+            .iter()
+            .all(|upload| upload.destination != drafter_normed),
+        "260+4 flattened prefill must not upload host-normed hidden rows into scratch.normed"
     );
     generator.release(target_b).unwrap();
     generator.release(target_c).unwrap();
@@ -27159,6 +27230,409 @@ fn wave_q27_c1_shared_recurrent_k8_vram_staging_commit_fork_and_batch_guard() {
     shared_k8.release(req0).unwrap();
     shared_k8.release(req1).unwrap();
     shared_k8.release(forked).unwrap();
+}
+
+/// Finding #11: releasing a slot clears its output metadata and bumps generation,
+/// so a recycled slot with zero steps never returns the previous request's
+/// `DeviceMultiRows` handle.
+#[test]
+fn recycled_slot_does_not_return_stale_device_multi_rows() {
+    mock::reset();
+    let ctx = context();
+    let package = rank1_package();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let mut executor = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            head_multi: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+
+    let req_a = executor.acquire().unwrap();
+    executor.initialize_fresh(req_a).unwrap();
+    let slot_index = req_a.slot_index();
+    let decode = |request, tokens| DecodeRequest {
+        request,
+        tokens_bf16: vec![0u16; tokens * HC_WIDTH],
+        token_ids: vec![1; tokens],
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    };
+
+    executor
+        .step_generation_keep_multi(&[decode(req_a, 3)], false)
+        .unwrap();
+    let rows_a = executor.device_multi_rows(req_a).unwrap();
+    assert_eq!(rows_a.rows(), 3);
+    executor.commit(req_a, 2).unwrap();
+    executor.release(req_a).unwrap();
+
+    // Acquire recycles slot 0 with bumped generation; before taking any step,
+    // `device_multi_rows(req_b)` must fail rather than returning `req_a`'s handle.
+    let req_b = executor.acquire().unwrap();
+    assert_eq!(req_b.slot_index(), slot_index);
+    assert_ne!(req_b, req_a);
+    assert!(
+        matches!(
+            executor.device_multi_rows(req_b),
+            Err(ExecutorError::InvalidBatch(_))
+        ),
+        "recycled slot before any step must not return stale device_multi_rows"
+    );
+
+    // After B takes its own 2-row step, `device_multi_rows(req_b)` succeeds with 2 rows.
+    executor
+        .step_generation_keep_multi(&[decode(req_b, 2)], false)
+        .unwrap();
+    let rows_b = executor.device_multi_rows(req_b).unwrap();
+    assert_eq!(rows_b.rows(), 2);
+    executor.commit(req_b, 1).unwrap();
+
+    // Forking B into a free slot also starts with no step outputs for the fork.
+    let req_c = executor.fork(req_b).unwrap();
+    assert!(
+        matches!(
+            executor.device_multi_rows(req_c),
+            Err(ExecutorError::InvalidBatch(_))
+        ),
+        "forked slot before any step must not expose stale device_multi_rows"
+    );
+    executor.release(req_c).unwrap();
+    executor.release(req_b).unwrap();
+}
+
+/// Finding #19: two 1,024-token chunks (`first_row = 0` and `first_row = 1024`)
+/// stay 100% on GPU with one coalesced `mtp_hidden_norm` launch and zero host
+/// hidden-state download/upload transfers.
+#[test]
+fn device_multi_rows_two_1024_chunks_stay_on_device_without_host_transfer() {
+    use super::mtp::{DraftBatchInput, TargetMulti};
+    mock::reset();
+    let ctx = context();
+    let (glue_dir, records) = mtp_glue_directory_with(true);
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        max_step_tokens: Some(2048),
+        max_context: Some(4096),
+        ..ple_options(&package, &glue_dir)
+    };
+    let host = options.host_tensors.clone().expect("glue hosts");
+    let shared = donor_lm_head(&ctx, &directory);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    executor.install_shared_lm_head(shared).unwrap();
+    let normed = executor.scratch.normed.address();
+    let pending_injection = executor.scratch.pending_injection.address();
+    let query_starts = executor.scratch.query_starts.address();
+    let mut drafter = super::mtp::BatchedMtpDrafter::new(executor, host).unwrap();
+    let source = ctx.allocate::<u16>(2048 * HC_WIDTH).unwrap();
+
+    let slot_a = drafter.admit().unwrap();
+    let slot_b = drafter.admit().unwrap();
+    let chunk_a = vec![1i64; 1024];
+    let chunk_b = vec![2i64; 1024];
+    mock::clear_launches();
+    mock::clear_uploads();
+    let downloads_before = mock::downloads().len();
+    drafter
+        .absorb_prefill_batched_no_drafts(&[
+            DraftBatchInput {
+                request: slot_a,
+                next_token_ids: &chunk_a,
+                target_multi: TargetMulti::Device(verify_rows(&ctx, &source, 0, 1024)),
+            },
+            DraftBatchInput {
+                request: slot_b,
+                next_token_ids: &chunk_b,
+                target_multi: TargetMulti::Device(verify_rows(&ctx, &source, 1024, 1024)),
+            },
+        ])
+        .unwrap();
+    let norms = hidden_norm_launches();
+    assert_eq!(norms.len(), 1);
+    assert_eq!(norms[0].arguments[0], source.address());
+    assert_eq!(norms[0].arguments[1], pending_injection);
+    assert_eq!(norms[0].arguments[2], query_starts);
+    assert_eq!(norms[0].arguments[4], normed);
+    assert_eq!(norms[0].arguments[5], 0);
+    assert_eq!(norms[0].arguments[6], 0);
+    assert_eq!(norms[0].grid, [2048, 1, 1]);
+    let new_downloads = &mock::downloads()[downloads_before..];
+    assert!(
+        new_downloads
+            .iter()
+            .all(|&bytes| bytes < 1024 * HC_WIDTH * size_of::<u16>()),
+        "two 1,024-token chunks must not download hidden rows: {new_downloads:?}"
+    );
+    assert!(
+        mock::uploads()
+            .iter()
+            .all(|upload| upload.destination != normed),
+        "two 1,024-token chunks must not upload host-normed hidden rows"
+    );
+    assert_eq!(drafter.base_position(slot_a), 1023);
+    assert_eq!(drafter.base_position(slot_b), 1023);
+    drafter.release(slot_b).unwrap();
+    drafter.release(slot_a).unwrap();
+}
+
+/// Finding #20: `run_prefill_overlap_release_multi` drops each chunk's consumed
+/// `multi_bf16` vector (including heap capacity) immediately after draft
+/// absorption on the serving path, while `run_prefill_overlap` retains full
+/// hidden capture for diagnostic/library callers.
+#[test]
+fn overlapped_prefill_release_multi_drops_consumed_chunks_while_default_retains() {
+    let prompt: Vec<i64> = (0..13).map(|index| index % 7 + 1).collect();
+    for draft_after in [false, true] {
+        let run = |release_multi: bool, with_drafter: bool| {
+            mock::reset();
+            let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+            let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+            let (mut generator, mut drafter) =
+                overlapped_prefill_parts(&ctx0, &ctx1, true, with_drafter);
+            let output = if release_multi {
+                generator
+                    .run_prefill_overlap_release_multi(&prompt, 5, drafter.as_mut(), 2, draft_after)
+                    .unwrap()
+            } else {
+                generator
+                    .run_prefill_overlap(&prompt, 5, drafter.as_mut(), 2, draft_after)
+                    .unwrap()
+            };
+            let target_pos = generator.committed_positions().unwrap();
+            let draft_pos = drafter
+                .as_ref()
+                .map(|d| (d.base_position(), d.committed_position().unwrap()));
+            if let Some(d) = drafter {
+                d.release().unwrap();
+            }
+            generator.release().unwrap();
+            (output, target_pos, draft_pos)
+        };
+
+        let (retained, retained_target_pos, retained_draft_pos) = run(false, true);
+        let (released, released_target_pos, released_draft_pos) = run(true, true);
+        assert_eq!(released.drafts, retained.drafts);
+        assert_eq!(released.chunks.len(), 3);
+        assert_eq!(retained.chunks.len(), 3);
+        assert_eq!(
+            released.chunks.last().unwrap().step.next_token,
+            retained.chunks.last().unwrap().step.next_token
+        );
+        assert_eq!(released_target_pos, retained_target_pos);
+        assert_eq!(released_draft_pos, retained_draft_pos);
+        for (chunk_idx, chunk) in retained.chunks.iter().enumerate() {
+            let expected_tokens = if chunk_idx < 2 { 5 } else { 3 };
+            assert_eq!(
+                chunk.step.multi_bf16.len(),
+                expected_tokens * HC_WIDTH,
+                "default run_prefill_overlap must retain chunk {chunk_idx} hidden vectors"
+            );
+        }
+        for (chunk_idx, chunk) in released.chunks.iter().enumerate() {
+            assert!(
+                chunk.step.multi_bf16.is_empty(),
+                "serving release_multi path must drop chunk {chunk_idx} hidden vectors"
+            );
+            assert_eq!(
+                chunk.step.multi_bf16.capacity(),
+                0,
+                "serving release_multi path must free chunk {chunk_idx} heap capacity"
+            );
+        }
+
+        // Without a drafter, `release_multi` also returns empty zero-capacity hidden vectors.
+        let (released_no_draft, _, _) = run(true, false);
+        assert_eq!(released_no_draft.chunks.len(), 3);
+        for chunk in &released_no_draft.chunks {
+            assert!(chunk.step.multi_bf16.is_empty());
+            assert_eq!(chunk.step.multi_bf16.capacity(), 0);
+        }
+    }
+}
+
+/// Finding #21: fresh admission zeroes only the committed recurrent row (row 0,
+/// `RECURRENT_STATE_ELEMENTS` = 3 MiB/layer instead of 15 MiB/layer) across all
+/// GDN layers + PLE behind a single stream sync, and reused slots remain sound
+/// through commit, partial-accept rollback, and aborted steps.
+#[test]
+fn fresh_admission_zeroes_only_committed_recurrent_row_with_single_sync_and_reused_slot_rollback() {
+    mock::reset();
+    let ctx = context();
+    // Layers 0..=2 are 3 GDN layers (layer 1 has PLE) with 0 QSA layers, isolating
+    // `initialize_states` copies and synchronization cleanly.
+    let package = hybrid_package_through(2, true);
+    let directory = kernels();
+    let embed_dir = embedding_directory();
+    let mut executor = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            slots: Some(4),
+            ..ple_options(&package, &embed_dir)
+        },
+    )
+    .unwrap();
+    executor.initialize_states = true;
+    let gdn_layers = executor.states.iter().filter_map(LayerPools::gdn).count();
+    assert_eq!(gdn_layers, 3);
+    assert!(executor.ple.is_some());
+    assert!(executor.qsa.is_none());
+
+    let conv_bytes = CONV_DIM * 7 * size_of::<u16>();
+    let recurrent_row_bytes = RECURRENT_STATE_ELEMENTS * size_of::<f32>();
+    let ple_bytes = PLE_STATE_ELEMENTS * size_of::<u16>();
+
+    let check_acquire_copies = |executor: &Layer0Executor<'_>, slot_idx: usize| {
+        let copies = mock::device_copies();
+        // 3 GDN layers * 2 copies (conv + 1 recurrent row) + 1 PLE copy = 7 D2D copies.
+        assert_eq!(copies.len(), gdn_layers * 2 + 1);
+        let mut recurrent_copies = 0usize;
+        let mut conv_copies = 0usize;
+        let mut ple_copies = 0usize;
+        for (layer_idx, pool) in executor
+            .states
+            .iter()
+            .filter_map(LayerPools::gdn)
+            .enumerate()
+        {
+            let conv_dst =
+                pool.conv.raw_address() + ((slot_idx + 1) * CONV_DIM * 7 * size_of::<u16>()) as u64;
+            let rec_dst = pool.recurrent.raw_address()
+                + ((1 + slot_idx * executor.recurrent_slot_stride)
+                    * RECURRENT_STATE_ELEMENTS
+                    * size_of::<f32>()) as u64;
+            let matching_conv: Vec<_> = copies
+                .iter()
+                .filter(|c| c.destination == conv_dst)
+                .collect();
+            assert_eq!(matching_conv.len(), 1, "layer {layer_idx} conv copy");
+            assert_eq!(matching_conv[0].bytes, conv_bytes);
+            conv_copies += 1;
+
+            let matching_rec: Vec<_> = copies.iter().filter(|c| c.destination == rec_dst).collect();
+            assert_eq!(
+                matching_rec.len(),
+                1,
+                "layer {layer_idx} recurrent row-0 copy"
+            );
+            assert_eq!(
+                matching_rec[0].bytes, recurrent_row_bytes,
+                "fresh admission must copy only 1 recurrent row (3 MiB), not 5 rows (15 MiB)"
+            );
+            recurrent_copies += 1;
+        }
+        let ple = executor.ple.as_ref().unwrap();
+        let ple_dst = ple.state.raw_address()
+            + ((slot_idx + 1) * PLE_STATE_ELEMENTS * size_of::<u16>()) as u64;
+        for copy in copies.iter().filter(|c| c.destination == ple_dst) {
+            assert_eq!(copy.bytes, ple_bytes);
+            ple_copies += 1;
+        }
+        assert_eq!(conv_copies, gdn_layers);
+        assert_eq!(recurrent_copies, gdn_layers);
+        assert_eq!(ple_copies, 1);
+
+        let syncs = mock::calls()
+            .into_iter()
+            .filter(|op| *op == Operation::EventSynchronize)
+            .count();
+        assert_eq!(
+            syncs, 1,
+            "fresh admission must group all GDN + PLE resets behind a single stream sync"
+        );
+    };
+
+    // 1) Fresh admission on slot 0: 1 recurrent row per layer + 1 total sync.
+    mock::clear_device_copies();
+    mock::clear_calls();
+    let req_a = executor.acquire().unwrap();
+    assert_eq!(req_a.slot_index(), 0);
+    check_acquire_copies(&executor, 0);
+    executor.initialize_fresh(req_a).unwrap();
+
+    let decode = |request, tokens| DecodeRequest {
+        request,
+        tokens_bf16: Vec::new(),
+        token_ids: vec![1; tokens],
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    };
+
+    // Dirty all 5 recurrent snapshot rows on slot 0 and commit row 3 (`recurrent_index = 3`).
+    executor.step_generation_timed(&[decode(req_a, 5)]).unwrap();
+    executor.commit(req_a, 3).unwrap();
+    assert_eq!(executor.slots[0].recurrent_index, 3);
+    executor.release(req_a).unwrap();
+
+    // 2) Reused slot 0: acquire zeroes only row 0 with 1 sync and resets `recurrent_index = 0`.
+    mock::clear_device_copies();
+    mock::clear_calls();
+    let req_b = executor.acquire().unwrap();
+    assert_eq!(req_b.slot_index(), 0);
+    check_acquire_copies(&executor, 0);
+    executor.initialize_fresh(req_b).unwrap();
+    assert_eq!(executor.slots[0].recurrent_index, 0);
+
+    // First step on reused slot reads row 0 (`recurrent_accepted == 1`) and writes rows 0..3.
+    executor.step_generation_timed(&[decode(req_b, 3)]).unwrap();
+    assert_eq!(
+        executor.staging.recurrent_accepted.as_slice().unwrap()[0],
+        1
+    );
+    assert_eq!(
+        &executor.staging.recurrent_indices.as_slice().unwrap()[..5],
+        &[1, 2, 3, 4, 5]
+    );
+    executor.commit(req_b, 2).unwrap();
+    assert_eq!(executor.slots[0].recurrent_index, 2);
+
+    // Verify step reads row 2 (`recurrent_accepted == 3`) then partial-accept rolls back to row 0.
+    executor.step_generation_timed(&[decode(req_b, 5)]).unwrap();
+    assert_eq!(
+        executor.staging.recurrent_accepted.as_slice().unwrap()[0],
+        3
+    );
+    executor.commit(req_b, 0).unwrap();
+    assert_eq!(executor.slots[0].recurrent_index, 0);
+
+    // Next step reads rolled-back row 0 (`recurrent_accepted == 1`).
+    executor.step_generation_timed(&[decode(req_b, 2)]).unwrap();
+    assert_eq!(
+        executor.staging.recurrent_accepted.as_slice().unwrap()[0],
+        1
+    );
+    executor.commit(req_b, 1).unwrap();
+    assert_eq!(executor.slots[0].recurrent_index, 1);
+
+    // Transient step failure aborts cleanly without corrupting committed `recurrent_index = 1`.
+    mock::fail_once(Operation::LaunchKernel);
+    assert!(executor.step_generation_timed(&[decode(req_b, 2)]).is_err());
+    assert!(!executor.slots[0].is_pending());
+    assert_eq!(executor.slots[0].recurrent_index, 1);
+    executor.step_generation_timed(&[decode(req_b, 2)]).unwrap();
+    assert_eq!(
+        executor.staging.recurrent_accepted.as_slice().unwrap()[0],
+        2
+    );
+    executor.commit(req_b, 0).unwrap();
+    executor.release(req_b).unwrap();
 }
 mod parallel_qsa;
 mod sampling;

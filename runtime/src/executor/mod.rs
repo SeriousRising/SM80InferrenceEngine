@@ -143,9 +143,9 @@ pub const EMBEDDING: &str = "embed_tokens.weight";
 /// The one glue norm weight that is also uploaded: the drafter norms hidden
 /// rows on device (`mtp_hidden_norm`, docs/mtp.md).
 const MTP_NORM_HIDDEN: &str = "mtp.pre_fc_norm_hidden.weight";
-// `mtp_hidden_norm` reads each request's first source row from one byte.
-// Device-hidden MTP absorb only runs on verify/decode steps (<= MAX_FLAT_ROWS)
-// and is additionally runtime-checked against `u8::MAX` during batch validation.
+// `mtp_hidden_norm` reads each request's first source row from one byte on the
+// single-launch fast path (`first_row <= u8::MAX`); larger row offsets coalesce
+// into contiguous pointer-offset launches without changing kernel ABI.
 const _: () = assert!(MAX_FLAT_ROWS <= 256 && MAX_LARGE_STEP_TOKENS <= 4096);
 /// PLE short-convolution window: (kernel 4 - 1) * dilation 3 (the n-gram size).
 pub const PLE_STATE_LEN: usize = 9;
@@ -3107,6 +3107,7 @@ pub(crate) struct PreparedHostStaging {
     compact: usize,
     hidden_first_rows: [u64; 2],
     device_hidden: Option<DeviceMultiRows>,
+    device_hidden_overflow: bool,
     mtp: bool,
     pending_mode: PendingStageMode,
     qsa_page_table_dirty: bool,
@@ -6293,8 +6294,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             .position(|slot| slot.is_free())
             .ok_or(ExecutorError::SlotExhausted)?;
         if self.initialize_states {
+            let mut queued_reset = false;
             for pool in self.states.iter().filter_map(LayerPools::gdn) {
                 pool.zero_slot(&self.stream, index)?;
+                queued_reset = true;
             }
             if let Some(ple) = &self.ple {
                 self.stream.copy_device_range(
@@ -6304,6 +6307,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (index + 1) * PLE_STATE_ELEMENTS,
                     PLE_STATE_ELEMENTS,
                 )?;
+                queued_reset = true;
+            }
+            if queued_reset {
                 self.stream.record_event()?.synchronize()?;
             }
         }
@@ -6329,6 +6335,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         slot.used_qsa_ring_snapshot = false;
         slot.uses_c1_shared_recurrent = false;
         slot.qsa_ring_max_written = -1;
+        self.scratch.output_tokens[index] = 0;
+        self.scratch.latest_step[index] = false;
         let generation = self.generations[index];
         Ok(Request {
             slot: index as u8,
@@ -6431,6 +6439,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         dst.used_qsa_ring_snapshot = false;
         dst.uses_c1_shared_recurrent = false;
         dst.qsa_ring_max_written = from_qsa_ring_max_written;
+        self.scratch.output_tokens[index] = 0;
+        self.scratch.latest_step[index] = false;
         Ok(Request {
             slot: index as u8,
             generation: self.generations[index],
@@ -6628,6 +6638,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.slots[index].used_qsa_ring_snapshot = false;
         self.slots[index].uses_c1_shared_recurrent = false;
         self.slots[index].qsa_ring_max_written = -1;
+        self.scratch.output_tokens[index] = 0;
+        self.scratch.latest_step[index] = false;
         self.samplers[index] = None;
         self.generations[index] = self.generations[index]
             .checked_add(1)
@@ -6894,7 +6906,11 @@ impl<'ctx> Layer0Executor<'ctx> {
     pub fn device_multi_rows(&self, request: Request) -> Result<DeviceMultiRows, ExecutorError> {
         let slot = self.validate_request(request)?;
         let rows = self.scratch.output_tokens[slot];
-        if !self.wants_multi() || rows == 0 || !self.scratch.latest_step[slot] {
+        if !self.wants_multi()
+            || rows == 0
+            || !self.scratch.latest_step[slot]
+            || self.scratch.output_generation[slot] != request.generation
+        {
             return Err(ExecutorError::InvalidBatch(
                 "no multi rows on device for this request (needs a head_multi or mtp_head \
                  executor whose latest step included it)"
@@ -8388,9 +8404,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                     || decode.device_inputs
                     || decode.entry_pending.is_some()
                     || batch.iter().any(|other| other.mtp_glue.is_none())
-                    || glue
-                        .device_hidden()
-                        .is_some_and(|rows| rows.first_row > u8::MAX as usize)
+                    || glue.device_hidden().is_some_and(|rows| {
+                        rows.first_row
+                            .checked_add(rows.rows)
+                            .and_then(|end| end.checked_mul(HC_WIDTH * size_of::<u16>()))
+                            .is_none()
+                    })
                 {
                     return Err(ExecutorError::InvalidBatch(format!(
                         "request {index} has invalid MTP glue inputs (needs an mtp_head \
@@ -9235,6 +9254,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.slots[slot_index].finish_step()?;
             self.scratch.output_tokens[slot_index] = 1;
             self.scratch.output_compact[slot_index][0] = 0;
+            self.scratch.output_generation[slot_index] = request.generation;
             self.scratch.latest_step = [false; MAX_REQUESTS];
             self.scratch.latest_step[slot_index] = true;
             let commit_seconds = commit_started.elapsed().as_secs_f64();
@@ -9258,9 +9278,26 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.step_kind.set(StepKind::Reference);
         self.mtp_step.set(false);
         self.head_topk.set(false);
+        self.qsa_skip_ring_write.set(false);
+        self.record_kernel_timing.set(false);
         match run_result {
             Ok(round) => Ok(Some(round)),
             Err(error) => {
+                // Drain any async H2D/D2H transfers already enqueued before the error
+                // so executor-owned pinned buffers (shared staging, QSA staging, and
+                // single-graph host buffers) do not remain permanently HostInFlight.
+                let _ = self.stream.synchronize();
+                if let Some(aux) = &self.moe_aux {
+                    let _ = aux.stream.synchronize();
+                }
+                self.timed_kernels.borrow_mut().clear();
+                // Invalidate partially updated scratch and page-table cache state.
+                self.scratch.latest_step = [false; MAX_REQUESTS];
+                self.scratch.output_tokens[slot_index] = 0;
+                self.scratch.device_has_pending = DeviceHasPending::Unknown;
+                if let Some(qsa) = &mut self.qsa {
+                    qsa.last_page_table_slots.clear();
+                }
                 if self.slots[slot_index].is_pending() {
                     let _ = self.slots[slot_index].abort_step();
                 }
@@ -9420,6 +9457,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             PendingStageMode::Mixed
         };
         let mut hidden_first_rows = [0u64; 2];
+        let mut device_hidden_overflow = false;
         if !fast && !lookahead_hit && !fused_token_stage && device_hidden.is_none() {
             self.staging.inputs.as_mut_slice()?[..lengths.inputs].fill(0);
         }
@@ -9455,6 +9493,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let token_count = decode.token_count();
                 query_starts_slice[request_index] = compact as i32;
                 self.scratch.output_tokens[slot_index] = token_count;
+                self.scratch.output_generation[slot_index] = decode.request.generation;
                 self.scratch.latest_step[slot_index] = true;
                 if !fast || self.has_gdn || self.ple.is_some() {
                     staging.conv_indices.as_mut_slice()?[request_index] = slot_index as i32 + 1;
@@ -9512,8 +9551,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .as_ref()
                     .and_then(MtpGlueInput::device_hidden)
                 {
-                    hidden_first_rows[request_index / 8] |=
-                        (rows.first_row as u64) << (8 * (request_index % 8));
+                    if rows.first_row <= u8::MAX as usize {
+                        hidden_first_rows[request_index / 8] |=
+                            (rows.first_row as u64) << (8 * (request_index % 8));
+                    } else {
+                        device_hidden_overflow = true;
+                    }
                 }
                 let start_compact = compact;
                 if lookahead_hit {
@@ -9775,6 +9818,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 compact,
                 hidden_first_rows,
                 device_hidden,
+                device_hidden_overflow,
                 mtp,
                 pending_mode,
                 qsa_page_table_dirty,
@@ -9801,6 +9845,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             compact,
             hidden_first_rows,
             device_hidden,
+            device_hidden_overflow,
             mtp,
             pending_mode,
             qsa_page_table_dirty,
@@ -9988,26 +10033,106 @@ impl<'ctx> Layer0Executor<'ctx> {
             // request maps staged above. The source step has completed (see
             // `DeviceMultiRows`), and this stream orders the norm ahead of
             // the fc_hidden GEMM and of every later write to streams_a.
-            let token_request = self.scratch.token_request.as_arg();
             let query_starts = self.scratch.query_starts.as_arg();
-            let normed = self.scratch.normed.as_arg();
             let weight = self.tensor(MTP_NORM_HIDDEN)?.as_arg();
-            self.launch(
-                "mtp_hidden_norm",
-                compact as u32,
-                batch.len() as u32,
-                1,
-                &[
-                    source.buffer.into(),
-                    token_request,
-                    query_starts,
-                    weight,
-                    normed,
-                    hidden_first_rows[0].into(),
-                    hidden_first_rows[1].into(),
-                    RMS_EPS.into(),
-                ],
-            )?;
+            if !device_hidden_overflow {
+                let token_request = self.scratch.token_request.as_arg();
+                let normed = self.scratch.normed.as_arg();
+                self.launch(
+                    "mtp_hidden_norm",
+                    compact as u32,
+                    batch.len() as u32,
+                    1,
+                    &[
+                        source.buffer.into(),
+                        token_request,
+                        query_starts,
+                        weight,
+                        normed,
+                        hidden_first_rows[0].into(),
+                        hidden_first_rows[1].into(),
+                        RMS_EPS.into(),
+                    ],
+                )?;
+            } else {
+                // Zero-ABI-break overflow path: when any request has `first_row > u8::MAX`,
+                // coalesce contiguous source runs and launch `mtp_hidden_norm` with `x_ptr`
+                // and `out_ptr` offset to each run's start and `first_rows = 0`.
+                // `scratch.pending_injection` holds `compact * HC_STREAMS` (`2 * compact` i32)
+                // freshly uploaded zeros (for `AllMtp`/`Legacy` with `entry_pending == None`),
+                // so every program reads `request = 0` and `query_starts[0] = 0`, indexing
+                // `(0 + token - 0) * HC_WIDTH` directly from the offset `x_ptr` in bounds.
+                debug_assert!(matches!(
+                    pending_mode,
+                    PendingStageMode::AllMtp | PendingStageMode::Legacy
+                ));
+                let zero_requests = self.scratch.pending_injection.as_arg();
+                let mut run_source_first: Option<usize> = None;
+                let mut run_compact_start = 0usize;
+                let mut run_tokens = 0usize;
+                let mut current_compact = 0usize;
+                let launch_run = |source_first: usize,
+                                  compact_start: usize,
+                                  tokens: usize|
+                 -> Result<(), ExecutorError> {
+                    let src_bytes = source_first
+                        .checked_mul(HC_WIDTH)
+                        .and_then(|elems| elems.checked_mul(size_of::<u16>()))
+                        .ok_or_else(|| {
+                            ExecutorError::InvalidBatch(
+                                "device multi row byte offset overflow".to_owned(),
+                            )
+                        })?;
+                    let x_ptr = source.buffer.checked_add(src_bytes as u64).ok_or_else(|| {
+                        ExecutorError::InvalidBatch("device multi row pointer overflow".to_owned())
+                    })?;
+                    let out_ptr = self.scratch.normed.as_arg_at(compact_start * HC_WIDTH)?;
+                    self.launch(
+                        "mtp_hidden_norm",
+                        tokens as u32,
+                        1,
+                        1,
+                        &[
+                            x_ptr.into(),
+                            zero_requests.clone(),
+                            query_starts.clone(),
+                            weight.clone(),
+                            out_ptr,
+                            0u64.into(),
+                            0u64.into(),
+                            RMS_EPS.into(),
+                        ],
+                    )
+                };
+                for decode in batch {
+                    let rows = decode
+                        .mtp_glue
+                        .as_ref()
+                        .and_then(MtpGlueInput::device_hidden)
+                        .expect("validated device hidden batch");
+                    let count = decode.token_count();
+                    match run_source_first {
+                        Some(base) if base + run_tokens == rows.first_row => {
+                            run_tokens += count;
+                        }
+                        Some(base) => {
+                            launch_run(base, run_compact_start, run_tokens)?;
+                            run_source_first = Some(rows.first_row);
+                            run_compact_start = current_compact;
+                            run_tokens = count;
+                        }
+                        None => {
+                            run_source_first = Some(rows.first_row);
+                            run_compact_start = current_compact;
+                            run_tokens = count;
+                        }
+                    }
+                    current_compact += count;
+                }
+                if let Some(base) = run_source_first {
+                    launch_run(base, run_compact_start, run_tokens)?;
+                }
+            }
         }
         stage.uploads_seconds = uploads_started.elapsed().as_secs_f64();
         let ple_upload_seconds = self
@@ -15651,14 +15776,15 @@ impl<'ctx> StatePools<'ctx> {
             (slot + 1) * CONV_DIM * 7,
             CONV_DIM * 7,
         )?;
+        // Only the committed row (logical row 0) is read on a fresh slot's first step;
+        // every GDN kernel writes snapshot rows before any subsequent commit or step reads them.
         stream.copy_device_range(
             &self.zero_recurrent,
             0,
             &self.recurrent,
             (1 + slot * self.recurrent_slot_stride) * RECURRENT_STATE_ELEMENTS,
-            self.recurrent_slot_stride * RECURRENT_STATE_ELEMENTS,
+            RECURRENT_STATE_ELEMENTS,
         )?;
-        stream.record_event()?.synchronize()?;
         Ok(())
     }
 }
@@ -15758,6 +15884,7 @@ struct Scratch<'ctx> {
     flat: usize,
     output_compact: Box<[Box<[usize]>]>,
     output_tokens: [usize; MAX_REQUESTS],
+    output_generation: [u64; MAX_REQUESTS],
     /// Slots staged by the latest step: only their rows are in `streams_a`.
     latest_step: [bool; MAX_REQUESTS],
 }
@@ -15999,6 +16126,7 @@ impl<'ctx> Scratch<'ctx> {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             output_tokens: [0; MAX_REQUESTS],
+            output_generation: [0; MAX_REQUESTS],
             latest_step: [false; MAX_REQUESTS],
         })
     }
