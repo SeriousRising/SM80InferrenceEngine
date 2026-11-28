@@ -1117,11 +1117,15 @@ def build_manifest(checkpoint, tensors, host, device, layers, project_root, forc
         lines = manifest_lines(
             checkpoint, tensors, host, device, layers, file_bytes, project_root, force_hybrid
         )
-        offset = align(len("\n".join(lines).encode("ascii")) + 1)
-        for tensor in tensors:
-            tensor.offset = offset
-            offset = align(offset + tensor.byte_length)
-        new_file_bytes = tensors[-1].offset + tensors[-1].byte_length
+        header_len = len("\n".join(lines).encode("ascii")) + 1
+        if tensors:
+            offset = align(header_len)
+            for tensor in tensors:
+                tensor.offset = offset
+                offset = align(offset + tensor.byte_length)
+            new_file_bytes = tensors[-1].offset + tensors[-1].byte_length
+        else:
+            new_file_bytes = header_len
         if new_file_bytes == file_bytes:
             return ("\n".join(lines) + "\n").encode("ascii")
         file_bytes = new_file_bytes
@@ -1214,7 +1218,7 @@ def export_package(
         header = build_manifest(
             checkpoint, tensors, host, device, layers, project_root, force_hybrid=mtp_package
         )
-        if tensors[0].offset != align(len(header)):
+        if tensors and tensors[0].offset != align(len(header)):
             raise ExportError("internal manifest alignment error")
         output.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary = tempfile.mkstemp(prefix=f".{output.name}.", dir=output.parent)
@@ -1231,7 +1235,9 @@ def export_package(
                         target.write(chunk)
                     if digest.hexdigest() != tensor.sha256:
                         raise ExportError(f"source changed during export: {tensor.name}")
-                expected_size = tensors[-1].offset + tensors[-1].byte_length
+                expected_size = (
+                    tensors[-1].offset + tensors[-1].byte_length if tensors else len(header)
+                )
                 if target.tell() != expected_size:
                     raise ExportError("package size mismatch while writing")
             os.replace(temporary, output)

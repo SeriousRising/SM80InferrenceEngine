@@ -98,6 +98,12 @@ SAMPLING = {
 }
 
 
+def warmup_converged(previous, current, tolerance=0.05):
+    if previous is None or current is None or previous <= 0:
+        return False
+    return abs(current / previous - 1) <= tolerance
+
+
 def run_cell(base_url, model, cell, timeout, generation=GENERATION):
     prompts = prompts_for(cell)
     before = spec_counters(base_url)
@@ -118,21 +124,53 @@ def run_cell(base_url, model, cell, timeout, generation=GENERATION):
         s['prefill_tokens_per_second'] = s['prompt_tokens'] / first if s['prompt_tokens'] and first else None
     drafts = (after.get('num_drafts') or 0) - (before.get('num_drafts') or 0)
     accepted = (after.get('num_accepted_tokens') or 0) - (before.get('num_accepted_tokens') or 0)
-    completion = sum(s['completion_tokens'] or 0 for s in samples)
+    missing_completion_usage = sum(1 for s in samples if s['completion_tokens'] is None)
+    missing_prompt_usage = sum(1 for s in samples if s['prompt_tokens'] is None)
+    missing_usage = sum(
+        1 for s in samples
+        if s['completion_tokens'] is None or s['prompt_tokens'] is None
+    )
+    aggregate_output = (
+        sum(s['completion_tokens'] for s in samples) / wall
+        if samples and missing_completion_usage == 0 and wall > 0
+        else None
+    )
+    aggregate_prompt = (
+        sum(s['prompt_tokens'] for s in samples) / wall
+        if samples and missing_prompt_usage == 0 and wall > 0
+        else None
+    )
     return {
         'cell': cell.__dict__,
         'errors': errors,
         'completed': len(samples),
-        'short_outputs': sum(1 for s in samples if s['completion_tokens'] != cell.max_tokens),
+        'missing_usage': missing_usage,
+        'missing_completion_usage': missing_completion_usage,
+        'missing_prompt_usage': missing_prompt_usage,
+        'short_outputs': sum(
+            1 for s in samples
+            if s['completion_tokens'] is not None and s['completion_tokens'] != cell.max_tokens
+        ),
         'wall_seconds': wall,
-        'aggregate_output_tokens_per_second': completion / wall if wall > 0 else None,
+        'aggregate_output_tokens_per_second': aggregate_output,
         'decode_tokens_per_second': summarize(s['decode_tokens_per_second'] for s in samples),
         'first_text_seconds': summarize(s['first_generated_text_seconds'] for s in samples),
         'prefill_tokens_per_second': summarize(s['prefill_tokens_per_second'] for s in samples),
         'prompt_tokens': summarize(s['prompt_tokens'] for s in samples),
-        'aggregate_prompt_tokens_per_second': sum(s['prompt_tokens'] or 0 for s in samples) / wall if wall > 0 else None,
+        'aggregate_prompt_tokens_per_second': aggregate_prompt,
         'mean_acceptance_length': 1 + accepted / drafts if drafts > 0 else None,
         'samples': samples,
+    }
+
+
+def _pass_summary(pass_result):
+    return {
+        'errors': pass_result['errors'],
+        'completed': pass_result['completed'],
+        'missing_usage': pass_result['missing_usage'],
+        'short_outputs': pass_result['short_outputs'],
+        'wall_seconds': pass_result['wall_seconds'],
+        'aggregate_output_tokens_per_second': pass_result['aggregate_output_tokens_per_second'],
     }
 
 
@@ -157,30 +195,70 @@ def main(argv=None):
     measure(base_url, args.model, SHORT_PROMPTS[0], 64, args.timeout, generation)
     c8 = next(c for c in CELLS if c.name == 'decode_c8')
     warm = [run_cell(base_url, args.model, c8, args.timeout, generation)['aggregate_output_tokens_per_second']]
-    while len(warm) < 4 and (len(warm) < 2 or abs(warm[-1] / warm[-2] - 1) > 0.05):
+    while len(warm) < 4 and (len(warm) < 2 or not warmup_converged(warm[-2], warm[-1])):
         warm.append(run_cell(base_url, args.model, c8, args.timeout, generation)['aggregate_output_tokens_per_second'])
-    print('warmup c8 agg:', [round(w) for w in warm], flush=True)
-    report = {'schema_version': 6, 'label': args.label, 'sampling': args.sampling, 'git': git_state(),
+    print('warmup c8 agg:', [round(w) if w is not None else None for w in warm], flush=True)
+    report = {'schema_version': 7, 'label': args.label, 'sampling': args.sampling, 'git': git_state(),
               'warmup_c8_aggregate': warm,
               'started_at_utc': datetime.now(timezone.utc).isoformat(), 'cells': []}
     for cell in cells:
         result = run_cell(base_url, args.model, cell, args.timeout, generation)
         if cell.name in ('decode_c8', 'decode_c16', 'decode_c32'):
-            # Late JIT stalls still hit single passes (334-470 tok/s on one config); keep the median of three.
-            passes = [result] + [run_cell(base_url, args.model, cell, args.timeout, generation) for _ in range(2)]
-            passes.sort(key=lambda r: r['aggregate_output_tokens_per_second'])
-            result = passes[1]
-            result['aggregate_passes'] = [r['aggregate_output_tokens_per_second'] for r in passes]
+            # Late JIT stalls still hit single passes (334-470 tok/s on one config); keep the median of three,
+            # while recording error and completion totals across all measured passes.
+            raw_passes = [result] + [run_cell(base_url, args.model, cell, args.timeout, generation) for _ in range(2)]
+            sorted_passes = sorted(
+                raw_passes,
+                key=lambda r: (
+                    r['aggregate_output_tokens_per_second'] is not None,
+                    r['aggregate_output_tokens_per_second'] or 0.0,
+                ),
+            )
+            median_pass = sorted_passes[1]
+            result = dict(median_pass)
+            result['median_pass_errors'] = median_pass['errors']
+            result['median_pass_completed'] = median_pass['completed']
+            result['errors'] = sum(r['errors'] for r in raw_passes)
+            result['completed'] = sum(r['completed'] for r in raw_passes)
+            result['missing_usage'] = sum(r['missing_usage'] for r in raw_passes)
+            result['missing_completion_usage'] = sum(
+                r.get('missing_completion_usage', 0) for r in raw_passes
+            )
+            result['missing_prompt_usage'] = sum(
+                r.get('missing_prompt_usage', 0) for r in raw_passes
+            )
+            result['short_outputs'] = sum(r['short_outputs'] for r in raw_passes)
+            result['pass_errors'] = [r['errors'] for r in raw_passes]
+            result['pass_completed'] = [r['completed'] for r in raw_passes]
+            result['passes'] = [_pass_summary(r) for r in raw_passes]
+            result['aggregate_passes'] = [r['aggregate_output_tokens_per_second'] for r in sorted_passes]
+        else:
+            result['pass_errors'] = [result['errors']]
+            result['pass_completed'] = [result['completed']]
+            result['passes'] = [_pass_summary(result)]
         report['cells'].append(result)
         d, p = result['decode_tokens_per_second'], result['prefill_tokens_per_second']
-        print(f"{cell.name}: errors={result['errors']} short={result['short_outputs']} "
-              f"agg={result['aggregate_output_tokens_per_second']:.1f} tok/s "
+        agg = result['aggregate_output_tokens_per_second']
+        agg_text = f"{agg:.1f} tok/s" if agg is not None else "n/a"
+        pass_info = f" pass_errors={result['pass_errors']}" if len(result['pass_errors']) > 1 else ""
+        print(f"{cell.name}: errors={result['errors']}{pass_info} completed={result['completed']} short={result['short_outputs']} "
+              f"agg={agg_text} "
               f"decode_med={d and round(d['median'], 1)} [{d and round(d['min'], 1)}-{d and round(d['max'], 1)}] "
               f"prefill_med={p and round(p['median'])} accept={result['mean_acceptance_length'] and round(result['mean_acceptance_length'], 2)}",
               flush=True)
+    report['summary'] = {
+        'total_errors': sum(c['errors'] for c in report['cells']),
+        'total_completed': sum(c['completed'] for c in report['cells']),
+        'failed_passes': sum(1 for c in report['cells'] for e in c['pass_errors'] if e > 0),
+        'total_passes': sum(len(c['pass_errors']) for c in report['cells']),
+    }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + '\n')
-    return 1 if any(c['errors'] for c in report['cells']) else 0
+    has_errors = any(
+        c['errors'] > 0 or any(e > 0 for e in c.get('pass_errors', ()))
+        for c in report['cells']
+    )
+    return 1 if has_errors else 0
 
 
 if __name__ == '__main__':

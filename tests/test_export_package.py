@@ -580,6 +580,45 @@ class ExportPackageTests(unittest.TestCase):
             self.assertEqual(tensors['layers.3.self_attn.o_proj.weight']['shape'], '16,8')
             self.assertEqual(tensors['layers.3.mlp.experts.w2_weight']['shape'], '2,16,8')
 
+    def test_qsa_layer_reference_weights_exports_all_external_and_matches_embedded(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkpoint = root / 'checkpoint'
+            checkpoint.mkdir()
+            make_checkpoint(checkpoint, layers=(3,))
+            embedded_path = root / 'layer3_embedded.qep'
+            reference_path = root / 'layer3_reference.qep'
+            embedded_result = export_package(3, checkpoint, embedded_path, reference_weights=False)
+            reference_result = export_package(3, checkpoint, reference_path, reference_weights=True)
+            embedded_data = embedded_path.read_bytes()
+            reference_data = reference_path.read_bytes()
+            _, embedded, _ = parse_package(embedded_data)
+            device = {}
+            lines, referenced, provenance = parse_package(reference_data, device=device)
+
+            self.assertEqual(embedded_result['tensor_count'], 22)
+            self.assertEqual(reference_result['tensor_count'], 0)
+            self.assertEqual(reference_result['device_reference_count'], 22)
+            self.assertEqual(reference_result['file_bytes'], len(reference_data))
+            self.assertIn('tensor_count 0', lines)
+            self.assertIn('shape qsa_decode 3 1 16 4', lines)
+            self.assertEqual(len(referenced), 0)
+            self.assertEqual(len(device), 22)
+            self.assertEqual(len(provenance), 22)
+            for name, descriptor in device.items():
+                stored = b''.join(
+                    (checkpoint / range_['file']).read_bytes()[
+                        range_['offset']:range_['offset'] + range_['byte_length']
+                    ]
+                    for range_ in descriptor['ranges']
+                ) + bytes(descriptor['zero_tail'])
+                original = embedded[name]
+                self.assertEqual(stored, payload(embedded_data, original), name)
+                self.assertEqual(descriptor['dtype'], original['dtype'], name)
+                self.assertEqual(descriptor['shape'], original['shape'], name)
+                self.assertEqual(descriptor['layout'], original['layout'], name)
+                self.assertEqual(provenance[name][0], 'host-copy', name)
+
     def test_hybrid_range_unions_gdn_and_qsa_records(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
