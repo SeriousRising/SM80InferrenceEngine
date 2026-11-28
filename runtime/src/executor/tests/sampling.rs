@@ -895,6 +895,7 @@ fn adaptive_mtp_drafter_early_exits_uniformly_on_low_confidence() {
     let cfg = AdaptiveMtpConfig {
         threshold: 0.35,
         min_drafts: 1,
+        ..AdaptiveMtpConfig::default()
     };
     drafter.set_adaptive_mtp(Some(cfg)).unwrap();
     // Greedy slots stay untouched: zero topk buffer allocation, zero lm_topk launches,
@@ -973,6 +974,7 @@ fn adaptive_mtp_drafter_early_exits_uniformly_on_low_confidence() {
         .set_adaptive_mtp(Some(AdaptiveMtpConfig {
             threshold: 0.35,
             min_drafts: 2,
+            ..AdaptiveMtpConfig::default()
         }))
         .unwrap();
     queue_drafter_topk(&drafter, &[&[], low, low]);
@@ -1020,6 +1022,211 @@ fn adaptive_mtp_drafter_early_exits_uniformly_on_low_confidence() {
     serial.release().unwrap();
 }
 
+/// Wave Q30 (`--adaptive-mtp --adaptive-mtp-min-batch 2`):
+/// - `batch == 1` (both greedy and sampled step-by-step) proposes FULL `draft_count`
+///   drafts despite low confidence (`p = 0.2 < 0.35`), and greedy `batch == 1`
+///   launches ZERO `lm_topk_kernel` kernels.
+/// - `draft_confidence` on the executor is reliably suppressed during `batch == 1`
+///   and restored afterward so `batch == 2` early-exits identically to `min_batch = 1`.
+/// - Serial `MtpDrafter` respects `min_batch = 2` (full drafts, zero `lm_topk_kernel`).
+/// - `BatchedMtpBackend::with_c1_draft_count` + `with_adaptive_mtp` accepts `c1 < min_drafts`
+///   when `min_batch > 1` (since adaptive does not apply at `c1`).
+#[test]
+fn adaptive_mtp_min_batch_gates_c1_vs_c2_and_skips_greedy_topk() {
+    use crate::serve::engine::{BatchBackend, BatchedMtpBackend};
+    use mtp::{AdaptiveMtpConfig, DraftBatchInput, TargetMulti};
+
+    let ctx = context();
+    let mut drafter = pruned_test_drafter(&ctx);
+    let a = drafter.admit().unwrap();
+    let b = drafter.admit().unwrap();
+    let multi = vec![0u16; 2 * HC_WIDTH];
+
+    let cfg_mb2 = AdaptiveMtpConfig {
+        threshold: 0.35,
+        min_drafts: 1,
+        min_batch: 2,
+    };
+    drafter.set_adaptive_mtp(Some(cfg_mb2)).unwrap();
+    assert!(drafter.executor().draft_confidence);
+
+    // 1. Greedy batch == 1: full 4 drafts, ZERO lm_topk_kernel launches, draft_confidence restored.
+    mock::clear_launches();
+    let greedy_c1 = drafter
+        .draft_batched(
+            &[DraftBatchInput {
+                request: a,
+                next_token_ids: &[1, 2],
+                target_multi: TargetMulti::Host(&multi),
+            }],
+            4,
+        )
+        .unwrap();
+    assert_eq!(greedy_c1[0].len(), 4);
+    assert!(
+        head_launches()
+            .iter()
+            .all(|(name, _)| name != "lm_topk_kernel"),
+        "greedy batch==1 with min_batch=2 must launch zero lm_topk_kernel"
+    );
+    assert!(
+        drafter.executor().draft_confidence,
+        "draft_confidence must be restored after batch==1"
+    );
+
+    // 2. Sampled batch == 1 with very low confidence (p = 0.2 < 0.35):
+    //    must NOT early-exit; proposes all 4 drafts and keeps all 4 proposals.
+    let sampling = Sampling {
+        temperature: 1.0,
+        seed: 19,
+        ..Sampling::GREEDY
+    };
+    drafter.set_sampling(a, sampling).unwrap();
+    drafter.set_sampling(b, sampling).unwrap();
+    let low: &[(i32, f32)] = &[(1, 0.0), (2, 0.0), (3, 0.0), (4, 0.0), (5, 0.0)];
+    let half: &[(i32, f32)] = &[(3, 0.0), (4, 0.0)];
+    queue_drafter_topk(&drafter, &[&[], low]);
+    for _ in 0..3 {
+        queue_drafter_topk(&drafter, &[low]);
+    }
+    let sampled_c1 = drafter
+        .draft_batched(
+            &[DraftBatchInput {
+                request: a,
+                next_token_ids: &[1, 2],
+                target_multi: TargetMulti::Host(&multi),
+            }],
+            4,
+        )
+        .unwrap();
+    assert_eq!(
+        sampled_c1[0].len(),
+        4,
+        "sampled batch==1 with min_batch=2 must propose full 4 drafts despite low confidence"
+    );
+    assert_eq!(drafter.take_proposals(a).len(), 4);
+    assert!(
+        drafter.executor().draft_confidence,
+        "draft_confidence must be restored after sampled batch==1"
+    );
+
+    // 3. Sampled batch == 2 with low confidence (p = 0.2 < 0.35):
+    //    early-exits immediately at k = 1 identically to min_batch = 1!
+    queue_drafter_topk(&drafter, &[&[], low, low]);
+    mock::clear_launches();
+    let sampled_c2_low = drafter
+        .draft_batched(
+            &[
+                DraftBatchInput {
+                    request: a,
+                    next_token_ids: &[1, 2],
+                    target_multi: TargetMulti::Host(&multi),
+                },
+                DraftBatchInput {
+                    request: b,
+                    next_token_ids: &[3],
+                    target_multi: TargetMulti::Host(&multi[..HC_WIDTH]),
+                },
+            ],
+            4,
+        )
+        .unwrap();
+    assert_eq!(sampled_c2_low[0].len(), 1);
+    assert_eq!(sampled_c2_low[1].len(), 1);
+    assert_eq!(
+        mock::launches()
+            .into_iter()
+            .filter(|l| l.name == "lm_topk_kernel")
+            .count(),
+        1,
+        "batch==2 early-exit at k=1 launches only 1 lm_topk_kernel"
+    );
+
+    // 4. Sampled batch == 2 with p = 0.5 per step -> stops uniformly at k = 2.
+    queue_drafter_topk(&drafter, &[&[], half, half]);
+    queue_drafter_topk(&drafter, &[half, half]);
+    mock::clear_launches();
+    let sampled_c2_half = drafter
+        .draft_batched(
+            &[
+                DraftBatchInput {
+                    request: a,
+                    next_token_ids: &[1, 2],
+                    target_multi: TargetMulti::Host(&multi),
+                },
+                DraftBatchInput {
+                    request: b,
+                    next_token_ids: &[3],
+                    target_multi: TargetMulti::Host(&multi[..HC_WIDTH]),
+                },
+            ],
+            4,
+        )
+        .unwrap();
+    assert_eq!(sampled_c2_half[0].len(), 2);
+    assert_eq!(sampled_c2_half[1].len(), 2);
+    assert_eq!(
+        mock::launches()
+            .into_iter()
+            .filter(|l| l.name == "lm_topk_kernel")
+            .count(),
+        2,
+        "batch==2 early-exit at k=2 launches 2 lm_topk_kernels"
+    );
+    drafter.release(a).unwrap();
+    drafter.release(b).unwrap();
+
+    // 5. Serial MtpDrafter with min_batch = 2: full 4 drafts, zero lm_topk_kernel, restored.
+    let (glue, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let (directory, qsa) = (kernels(), qsa_kernels());
+    let options = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        ..ple_options(&package, &glue)
+    };
+    let host = options.host_tensors.clone().expect("glue hosts");
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    executor
+        .install_shared_lm_head(donor_lm_head(&ctx, &directory))
+        .unwrap();
+    let mut serial = mtp::MtpDrafter::new(executor, host).unwrap();
+    serial.set_adaptive_mtp(Some(cfg_mb2)).unwrap();
+    mock::clear_launches();
+    let round = serial.draft_after_target(&[1, 2], &multi, 4).unwrap();
+    assert_eq!(round.drafts.len(), 4);
+    assert_eq!(round.steps.len(), 4);
+    assert!(
+        head_launches()
+            .iter()
+            .all(|(name, _)| name != "lm_topk_kernel"),
+        "serial MtpDrafter with min_batch=2 must launch zero lm_topk_kernel"
+    );
+    serial.release().unwrap();
+
+    // 6. BatchedMtpBackend with min_batch = 2 allows c1 < min_drafts (and c1 = 1)
+    //    because adaptive early-exit does not apply at batch == 1.
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+    let generator = batched_test_generator_opts(ctx0, ctx1, false, false, true);
+    let drafter = batched_test_drafter(ctx1);
+    let mb2_min2 = AdaptiveMtpConfig {
+        threshold: 0.35,
+        min_drafts: 2,
+        min_batch: 2,
+    };
+    let backend = BatchedMtpBackend::new(generator, drafter, 4)
+        .unwrap()
+        .with_adaptive_mtp(Some(mb2_min2))
+        .unwrap()
+        .with_c1_draft_count(Some(1))
+        .unwrap();
+    assert!(backend.adaptive_mtp_enabled());
+}
+
 /// Unit P13 (`--adaptive-mtp`) end-to-end on real `BatchedMtpBackend` with
 /// `--cuda-graph`:
 /// - Both serial (`mtp_round`) and `--pp-pipeline-mtp` (`mtp_round_pipelined`)
@@ -1063,6 +1270,7 @@ fn adaptive_mtp_batched_backend_graphs_pipeline_and_sampling() {
             .with_adaptive_mtp(Some(AdaptiveMtpConfig {
                 threshold: 0.35,
                 min_drafts: 1,
+                ..AdaptiveMtpConfig::default()
             }))
             .unwrap();
         assert!(backend.adaptive_mtp_enabled());
@@ -1244,6 +1452,7 @@ fn adaptive_mtp_batched_backend_graphs_pipeline_and_sampling() {
         .with_adaptive_mtp(Some(AdaptiveMtpConfig {
             threshold: 0.35,
             min_drafts: 1,
+            ..AdaptiveMtpConfig::default()
         }))
         .unwrap();
     let a = backend.admit().unwrap();
@@ -1630,6 +1839,7 @@ fn fast_draft_sampling_composes_with_adaptive_mtp() {
         .with_adaptive_mtp(Some(AdaptiveMtpConfig {
             threshold: 0.35,
             min_drafts: 1,
+            ..AdaptiveMtpConfig::default()
         }))
         .unwrap();
     assert!(backend.adaptive_mtp_enabled());
@@ -1842,6 +2052,7 @@ fn fast_ple_stage_async_prefetch_composes_with_adaptive_mtp_and_fast_draft_sampl
         .with_adaptive_mtp(Some(AdaptiveMtpConfig {
             threshold: 0.35,
             min_drafts: 1,
+            ..AdaptiveMtpConfig::default()
         }))
         .unwrap();
 
@@ -2565,6 +2776,7 @@ fn wave_q24_mtp_single_graph_chain_execution_and_rewind_parity() {
         .set_adaptive_mtp(Some(super::mtp::AdaptiveMtpConfig {
             threshold: 0.35,
             min_drafts: 1,
+            ..super::mtp::AdaptiveMtpConfig::default()
         }))
         .unwrap();
 
@@ -2662,6 +2874,45 @@ fn wave_q24_mtp_single_graph_chain_execution_and_rewind_parity() {
         3,
         "sampled single-graph replay downloads only chain_tokens_out + topk vals/ids (no unused host_argmax_out)"
     );
+
+    // 3b. Sampled single-graph with --adaptive-mtp-min-batch 2:
+    //     batch == 1 does NOT apply adaptive truncation, returning ALL 4 drafts and 4 proposals!
+    drafter
+        .set_adaptive_mtp(Some(super::mtp::AdaptiveMtpConfig {
+            threshold: 0.35,
+            min_drafts: 1,
+            min_batch: 2,
+        }))
+        .unwrap();
+    queue_chain_sampled(&drafter, &[50, 52, 50, 52], &[pair, pair2, pair, pair2]);
+    let mut mb2_hooked: Vec<Vec<i32>> = Vec::new();
+    let sampled_mb2 = drafter
+        .draft_next_round_with_hook(
+            &[super::mtp::DraftNextInput {
+                request: slot,
+                accepted: &accepted,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+            &mut |_, ds| mb2_hooked.push(ds.to_vec()),
+        )
+        .unwrap();
+    assert_eq!(
+        sampled_mb2,
+        vec![vec![50, 52, 50, 52]],
+        "single-graph batch==1 with min_batch=2 must keep all 4 drafts despite low confidence"
+    );
+    assert_eq!(
+        mb2_hooked,
+        vec![
+            vec![50],
+            vec![50, 52],
+            vec![50, 52, 50],
+            vec![50, 52, 50, 52],
+        ]
+    );
+    assert_eq!(drafter.take_proposals(slot).len(), 4);
 
     // 4. QSA bucket boundary fallback: position crossing visible_blocks == BLOCK_TOPK (2051)
     //    must cleanly fall back to step-by-step without failing.

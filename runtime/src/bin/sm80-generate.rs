@@ -829,6 +829,7 @@ fn run_inkling2(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
                 "adaptive_mtp": arguments.engine.adaptive_mtp_config().map(|cfg| json!({
                     "threshold": cfg.threshold,
                     "min_drafts": cfg.min_drafts,
+                    "min_batch": cfg.min_batch,
                 })),
                 "draft_vocab": loaded.draft_vocab.as_ref().map(|vocab| json!({
                     "file": arguments.engine.draft_vocab_file.as_ref().map(|path| path.display().to_string()),
@@ -1329,6 +1330,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "adaptive_mtp": arguments.engine.adaptive_mtp_config().map(|cfg| json!({
                     "threshold": cfg.threshold,
                     "min_drafts": cfg.min_drafts,
+                    "min_batch": cfg.min_batch,
                 })),
                 "draft_head": arguments.engine.options.draft_head.as_str(),
                 "verify_head": "bf16",

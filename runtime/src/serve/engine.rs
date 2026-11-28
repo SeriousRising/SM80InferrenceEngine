@@ -23,9 +23,10 @@ use crate::executor::generate::{
 use crate::executor::inkling2::MAX_STEP_TOKENS_LIMIT as MAX_INKLING2_STEP_TOKENS;
 use crate::executor::inkling2::{Inkling2KernelDirs, MAX_SLOTS_LIMIT as INKLING2_MAX_SLOTS};
 use crate::executor::mtp::{
-    AdaptiveMtpConfig, BatchedMtpDrafter, DEFAULT_ADAPTIVE_MTP_MIN_DRAFTS,
-    DEFAULT_ADAPTIVE_MTP_THRESHOLD, DraftNextInput, ForcedRows, MAX_DRAFTS, MtpDrafter,
-    draft_next_round_with_hook, forced_accept, forced_rows_of, should_stop_adaptive,
+    AdaptiveMtpConfig, BatchedMtpDrafter, DEFAULT_ADAPTIVE_MTP_MIN_BATCH,
+    DEFAULT_ADAPTIVE_MTP_MIN_DRAFTS, DEFAULT_ADAPTIVE_MTP_THRESHOLD, DraftNextInput, ForcedRows,
+    MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook, forced_accept, forced_rows_of,
+    should_stop_adaptive,
 };
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorError, ExecutorOptions,
@@ -120,6 +121,9 @@ pub struct EngineConfig {
     /// `--adaptive-mtp-min-drafts K`: minimum drafts proposed before early-exit
     /// may trigger, `1..=--mtp` (default 1; requires `--adaptive-mtp`).
     pub adaptive_mtp_min_drafts: Option<usize>,
+    /// `--adaptive-mtp-min-batch N`: minimum batch size at which `--adaptive-mtp`
+    /// activates, `1..=MAX_REQUESTS` (default 1; requires `--adaptive-mtp`).
+    pub adaptive_mtp_min_batch: Option<usize>,
     /// `--fast-ple-stage` (Unit P26v2): opt-in parallel PLE+embedding staging pool
     /// with 2-thread async speculative prefetching and parallel prefill `madvise`
     /// on rank 0 (default off).
@@ -237,6 +241,7 @@ impl Default for EngineConfig {
             adaptive_mtp: false,
             adaptive_mtp_threshold: None,
             adaptive_mtp_min_drafts: None,
+            adaptive_mtp_min_batch: None,
             fast_ple_stage: false,
             inkling_full_graphs: false,
             inkling_serve_graphs: false,
@@ -378,6 +383,7 @@ pub const ENGINE_USAGE: &str = "\
  --adaptive-mtp               confidence-adaptive uniform-batch MTP early-exit (SpecDec++/SVIP; requires --mtp >= 2; default off)\n\
  --adaptive-mtp-threshold P   cumulative draft confidence threshold in (0, 1) (default 0.35; requires --adaptive-mtp)\n\
  --adaptive-mtp-min-drafts K  minimum draft tokens before adaptive early-exit (1..=--mtp, default 1; requires --adaptive-mtp)\n\
+ --adaptive-mtp-min-batch N   minimum batch size to activate --adaptive-mtp (1..=16, default 1; requires --adaptive-mtp)\n\
  --draft-head bf16|w8a16       draft lm_head format (default bf16; verify always BF16)\n\
  --draft-vocab FILE.json      pruned draft vocabulary: JSON list of token ids, most frequent first (requires --draft-head w8a16; verify stays full BF16)\n\
  --draft-vocab-size N         keep only the first N ids of --draft-vocab (default: the whole file)\n\
@@ -623,6 +629,7 @@ impl EngineConfig {
             | "--mtp-c1-drafts"
             | "--adaptive-mtp-threshold"
             | "--adaptive-mtp-min-drafts"
+            | "--adaptive-mtp-min-batch"
             | "--draft-head"
             | "--draft-vocab"
             | "--draft-vocab-size"
@@ -769,6 +776,17 @@ impl EngineConfig {
                             format!(
                                 "--adaptive-mtp-min-drafts must be in 1..={MAX_EXTENDED_DRAFTS}"
                             )
+                        })?,
+                )
+            }
+            "--adaptive-mtp-min-batch" => {
+                self.adaptive_mtp_min_batch = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| (1..=MAX_REQUESTS).contains(n))
+                        .ok_or_else(|| {
+                            format!("--adaptive-mtp-min-batch must be in 1..={MAX_REQUESTS}")
                         })?,
                 )
             }
@@ -1560,7 +1578,22 @@ impl EngineConfig {
         if !self.adaptive_mtp && self.adaptive_mtp_min_drafts.is_some() {
             return Err("--adaptive-mtp-min-drafts requires --adaptive-mtp".to_owned());
         }
-        let min_active_drafts = if inkling2 {
+        if !self.adaptive_mtp && self.adaptive_mtp_min_batch.is_some() {
+            return Err("--adaptive-mtp-min-batch requires --adaptive-mtp".to_owned());
+        }
+        if let Some(min_batch) = self.adaptive_mtp_min_batch
+            && !(1..=MAX_REQUESTS).contains(&min_batch)
+        {
+            return Err(format!(
+                "--adaptive-mtp-min-batch must be in 1..={MAX_REQUESTS}"
+            ));
+        }
+        let adaptive_min_batch = self
+            .adaptive_mtp_min_batch
+            .unwrap_or(DEFAULT_ADAPTIVE_MTP_MIN_BATCH);
+        // When `min_batch > 1`, adaptive early-exit never runs at `c1` (`batch == 1`),
+        // so `--mtp-c1-drafts` is unconstrained by `--adaptive-mtp` / `--adaptive-mtp-min-drafts`.
+        let min_active_drafts = if inkling2 || adaptive_min_batch > 1 {
             drafts
         } else if self.mtp == 0 {
             0
@@ -1903,6 +1936,9 @@ impl EngineConfig {
             min_drafts: self
                 .adaptive_mtp_min_drafts
                 .unwrap_or(DEFAULT_ADAPTIVE_MTP_MIN_DRAFTS),
+            min_batch: self
+                .adaptive_mtp_min_batch
+                .unwrap_or(DEFAULT_ADAPTIVE_MTP_MIN_BATCH),
         })
     }
 }
@@ -2563,9 +2599,10 @@ fn load_engine_with(
                     if let Some(adaptive) = config.adaptive_mtp_config() {
                         drafter.set_adaptive_mtp(Some(adaptive))?;
                         eprintln!(
-                            "adaptive MTP: on (threshold {:.3}, min drafts {}, max drafts {})",
+                            "adaptive MTP: on (threshold {:.3}, min drafts {}, min batch {}, max drafts {})",
                             adaptive.threshold,
                             adaptive.min_drafts,
+                            adaptive.min_batch,
                             config.max_mtp_drafts()
                         );
                     }
@@ -4007,7 +4044,13 @@ impl BatchedMtpBackend {
                     "batched MTP c1 draft count must be in 1..={max_supported}, got {c1}"
                 ));
             }
-            if let Some(adaptive) = self.drafter.adaptive_mtp() {
+            // Only validate `c1` against `adaptive` when adaptive early-exit
+            // actually applies at `batch == 1` (`min_batch == 1`); when
+            // `min_batch > 1`, `c1` always drafts fixed `c1` tokens without
+            // adaptive stopping, so `c1 < 2` or `c1 < min_drafts` is valid.
+            if let Some(adaptive) = self.drafter.adaptive_mtp()
+                && adaptive.applies_to_batch(1)
+            {
                 adaptive.validate(c1).map_err(|error| error.to_string())?;
             }
         }
@@ -4032,7 +4075,9 @@ impl BatchedMtpBackend {
             adaptive
                 .validate(self.draft_count)
                 .map_err(|error| error.to_string())?;
-            if let Some(c1) = self.c1_draft_count {
+            if let Some(c1) = self.c1_draft_count
+                && adaptive.applies_to_batch(1)
+            {
                 adaptive.validate(c1).map_err(|error| error.to_string())?;
             }
         }
@@ -7278,7 +7323,7 @@ impl FakeBatchBackend {
         fake_draft_probs: Option<&[f32]>,
         slots: &[(&[i64], usize, &[Proposal])],
     ) -> usize {
-        let Some(config) = adaptive else {
+        let Some(config) = adaptive.filter(|cfg| cfg.applies_to_batch(slots.len())) else {
             return max_drafts;
         };
         let mut cum_conf = vec![1.0_f32; slots.len()];
@@ -15399,6 +15444,7 @@ mod tests {
                     Some(AdaptiveMtpConfig {
                         threshold: 0.45,
                         min_drafts: 1,
+                        ..AdaptiveMtpConfig::default()
                     }),
                     None,
                 );
@@ -15424,6 +15470,7 @@ mod tests {
                     Some(AdaptiveMtpConfig {
                         threshold: 0.35,
                         min_drafts: 1,
+                        ..AdaptiveMtpConfig::default()
                     }),
                     Some(vec![0.95, 0.95, 0.95, 0.95]),
                 );
@@ -15438,6 +15485,7 @@ mod tests {
                     Some(AdaptiveMtpConfig {
                         threshold: 0.35,
                         min_drafts: 1,
+                        ..AdaptiveMtpConfig::default()
                     }),
                     Some(vec![0.5, 0.5, 0.9, 0.9]),
                 );
@@ -15507,6 +15555,7 @@ mod tests {
         let adaptive = Some(AdaptiveMtpConfig {
             threshold: 0.35,
             min_drafts: 1,
+            ..AdaptiveMtpConfig::default()
         });
         // Fixed-seed determinism.
         let (first, lens1) = run_once(42, adaptive);
@@ -15542,6 +15591,214 @@ mod tests {
                 30 + i,
                 expected[i]
             );
+        }
+    }
+
+    /// Wave Q30 (`--adaptive-mtp-min-batch 2`):
+    /// - With 1 active request (`c1`), drafts full `c1_draft_count` (6) even when
+    ///   draft confidence is far below threshold.
+    /// - With 2+ active requests (`c2+`), early-exits uniformly identically to
+    ///   `min_batch = 1`.
+    /// - Preserves 100% bit-exact greedy outputs (serial and pipelined) and exact
+    ///   target distribution in sampled mode (`--draft-sampling`).
+    #[test]
+    fn adaptive_mtp_min_batch_stays_off_at_c1_and_early_exits_at_c2_plus() {
+        let prompts: Vec<Vec<i64>> = (0..4)
+            .map(|i| {
+                let script = recital(10 + i * 2);
+                let reply: Vec<&[i32]> = script.iter().map(Vec::as_slice).collect();
+                let mut prompt = FakeBatchBackend::scripted_prompt(&reply);
+                prompt.push(4000 + i as i64);
+                prompt
+            })
+            .collect();
+
+        let min_batch_2 = Some(AdaptiveMtpConfig {
+            threshold: 0.35,
+            min_drafts: 1,
+            min_batch: 2,
+        });
+        let low_probs = Some(vec![0.1, 0.1, 0.1, 0.1, 0.1, 0.1]);
+
+        let run_greedy = |count: usize,
+                          c1_drafts: Option<usize>,
+                          adaptive: Option<AdaptiveMtpConfig>,
+                          probs: Option<Vec<f32>>,
+                          pipeline: bool| {
+            let mut engine = BatchedScheduler::new(
+                FakeBatchBackend {
+                    mtp: 4,
+                    c1_draft_count: c1_drafts,
+                    adaptive_mtp: adaptive,
+                    fake_draft_probs: probs,
+                    mtp_pipeline: pipeline,
+                    ..FakeBatchBackend::default()
+                },
+                4,
+                64,
+                1024,
+                vec![super::super::tokenizer::MOCK_EOS as i64],
+            )
+            .with_batched_prefill(true);
+            for (i, prompt) in prompts.iter().take(count).enumerate() {
+                engine.submit(i as u64 + 1, prompt.clone(), 24).unwrap();
+            }
+            let mut out: std::collections::BTreeMap<u64, Vec<i32>> =
+                std::collections::BTreeMap::new();
+            let mut events = Vec::new();
+            let mut steps = 0;
+            while !engine.is_idle() {
+                events.clear();
+                engine.step(&mut events).unwrap();
+                for event in &events {
+                    if let BatchEvent::Token { id, token } = *event {
+                        out.entry(id).or_default().push(token);
+                    }
+                }
+                steps += 1;
+                assert!(steps < 500, "scheduler must finish");
+            }
+            (out, engine.backend().verified_draft_lens.clone())
+        };
+
+        // 1) Solo request (c1) with min_batch=2 and c1_drafts=6:
+        //    never early-exits despite p=0.1 < 0.35; every round verifies full k=6,
+        //    and greedy tokens are 100% bit-exact against fixed mtp=4.
+        let (baseline_c1, _) = run_greedy(1, None, None, None, false);
+        let (c1_out, c1_lens) = run_greedy(1, Some(6), min_batch_2, low_probs.clone(), false);
+        assert_eq!(c1_out, baseline_c1);
+        assert!(!c1_lens.is_empty());
+        assert!(
+            c1_lens.iter().all(|row| row == &[6]),
+            "c1 with min_batch=2 must keep full c1_drafts=6 despite low confidence: {c1_lens:?}"
+        );
+
+        // 2) Concurrent c2+ (serial c2/c4 and pipelined c4 so each pipeline group has >= 2):
+        //    100% bit-exact greedy output; every batch >= 2 round early-exits at k=1
+        //    (matching min_batch=1) while any trailing batch == 1 round keeps full width.
+        for (count, pipeline) in [(2usize, false), (4, false), (4, true)] {
+            let (baseline, _) = run_greedy(count, None, None, None, pipeline);
+            let (mb2_out, mb2_lens) =
+                run_greedy(count, Some(6), min_batch_2, low_probs.clone(), pipeline);
+            assert_eq!(
+                mb2_out, baseline,
+                "count={count} pipeline={pipeline} must be bit-exact"
+            );
+            let batch2_rounds: Vec<&Vec<usize>> =
+                mb2_lens.iter().filter(|row| row.len() >= 2).collect();
+            assert!(
+                !batch2_rounds.is_empty(),
+                "count={count} pipeline={pipeline} must run multi-request rounds: {mb2_lens:?}"
+            );
+            // After the initial prefill round (which drafts per-slot at batch=1),
+            // subsequent batch >= 2 decode rounds must early-exit at k=1.
+            assert!(
+                batch2_rounds.iter().any(|row| row.iter().all(|&k| k == 1)),
+                "batch >= 2 rounds must early-exit at k=1 under min_batch=2: {mb2_lens:?}"
+            );
+        }
+
+        // 3) Sampled mode (--draft-sampling + min_batch=2 + c1_drafts=6):
+        //    - At c1 (1 request): stays at full k=6 on every round and matches exact target p.
+        //    - At c2 (2 requests): early-exits at k < 4 on batch=2 rounds and matches exact target p.
+        let sampled_prompt = FakeBatchBackend::scripted_prompt(&[
+            &[10, 11, 12],
+            &[20, 21, 22],
+            &[30, 31, 32],
+            &[40, 41, 42],
+            &[50, 51, 52],
+        ]);
+        let run_sampled = |count: usize, seed: u64| {
+            let mut engine = BatchedScheduler::new(
+                FakeBatchBackend {
+                    mtp: 4,
+                    c1_draft_count: Some(6),
+                    draft_sampling: true,
+                    adaptive_mtp: min_batch_2,
+                    ..FakeBatchBackend::default()
+                },
+                4,
+                64,
+                256,
+                vec![super::super::tokenizer::MOCK_EOS as i64],
+            )
+            .with_batched_prefill(true);
+            for i in 0..count {
+                let sampling = Sampling {
+                    temperature: 1.0,
+                    seed: seed.wrapping_add(i as u64 * 10_000),
+                    ..Sampling::GREEDY
+                };
+                engine
+                    .submit_request(GroupMember {
+                        id: i as u64 + 1,
+                        prompt_ids: sampled_prompt.clone(),
+                        max_tokens: 6,
+                        sampling,
+                        thinking: false,
+                    })
+                    .unwrap();
+            }
+            let mut out: std::collections::BTreeMap<u64, Vec<i32>> =
+                std::collections::BTreeMap::new();
+            let mut events = Vec::new();
+            while !engine.is_idle() {
+                events.clear();
+                engine.step(&mut events).unwrap();
+                for event in &events {
+                    if let BatchEvent::Token { id, token } = *event {
+                        out.entry(id).or_default().push(token);
+                    }
+                }
+            }
+            (out, engine.backend().verified_draft_lens.clone())
+        };
+
+        let (s1_a, s1_lens_a) = run_sampled(1, 42);
+        let (s1_b, s1_lens_b) = run_sampled(1, 42);
+        assert_eq!(s1_a, s1_b);
+        assert_eq!(s1_lens_a, s1_lens_b);
+        assert!(
+            s1_lens_a.iter().all(|row| row == &[6]),
+            "sampled c1 with min_batch=2 must keep full c1_drafts=6: {s1_lens_a:?}"
+        );
+
+        let (s2_a, s2_lens_a) = run_sampled(2, 42);
+        let (s2_b, s2_lens_b) = run_sampled(2, 42);
+        assert_eq!(s2_a, s2_b);
+        assert_eq!(s2_lens_a, s2_lens_b);
+        assert!(
+            s2_lens_a
+                .iter()
+                .any(|row| row.len() == 2 && row.iter().all(|&k| k < 4)),
+            "sampled c2 with min_batch=2 must early-exit below k=4: {s2_lens_a:?}"
+        );
+
+        // Verify exact target distribution for both c1 (full k=6) and c2 (adaptive early-exit).
+        let weights = [1.0_f64.exp(), 0.5_f64.exp(), 0.0_f64.exp()];
+        let total: f64 = weights.iter().sum();
+        let expected = [weights[0] / total, weights[1] / total, weights[2] / total];
+        let trials = 4_000u64;
+        for count in [1usize, 2] {
+            let mut counts = [0u32; 3];
+            for seed in 0..trials {
+                let (out, _) = run_sampled(count, seed);
+                match out[&1][2] {
+                    30 => counts[0] += 1,
+                    31 => counts[1] += 1,
+                    32 => counts[2] += 1,
+                    other => panic!("unexpected token {other}"),
+                }
+            }
+            for i in 0..3 {
+                let observed = counts[i] as f64 / trials as f64;
+                assert!(
+                    (observed - expected[i]).abs() < 0.025,
+                    "count={count} token {}: observed {observed:.4} vs expected {:.4}",
+                    30 + i,
+                    expected[i]
+                );
+            }
         }
     }
 

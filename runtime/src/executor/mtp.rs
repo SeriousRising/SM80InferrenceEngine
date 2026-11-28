@@ -27,8 +27,11 @@ pub const DEFAULT_ADAPTIVE_MTP_THRESHOLD: f32 = 0.35;
 /// Default minimum drafts before `--adaptive-mtp` may early-exit.
 pub const DEFAULT_ADAPTIVE_MTP_MIN_DRAFTS: usize = 1;
 
+/// Default minimum batch size at which `--adaptive-mtp` activates (Wave Q30).
+pub const DEFAULT_ADAPTIVE_MTP_MIN_BATCH: usize = 1;
+
 /// Confidence-adaptive uniform-batch MTP early-exit parameters
-/// (`--adaptive-mtp`, Unit P13).
+/// (`--adaptive-mtp`, Unit P13 / Wave Q30).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AdaptiveMtpConfig {
     /// Cumulative confidence threshold in `(0.0, 1.0)`: stop drafting early
@@ -37,6 +40,9 @@ pub struct AdaptiveMtpConfig {
     pub threshold: f32,
     /// Minimum draft tokens proposed before early-exit can trigger (`1..=max_drafts`).
     pub min_drafts: usize,
+    /// Minimum batch size (`1..=MAX_REQUESTS`) at which adaptive early-exit
+    /// activates (default `1`, meaning every batch including `c1`).
+    pub min_batch: usize,
 }
 
 impl Default for AdaptiveMtpConfig {
@@ -44,6 +50,7 @@ impl Default for AdaptiveMtpConfig {
         Self {
             threshold: DEFAULT_ADAPTIVE_MTP_THRESHOLD,
             min_drafts: DEFAULT_ADAPTIVE_MTP_MIN_DRAFTS,
+            min_batch: DEFAULT_ADAPTIVE_MTP_MIN_BATCH,
         }
     }
 }
@@ -65,7 +72,18 @@ impl AdaptiveMtpConfig {
                 "adaptive MTP min_drafts must be in 1..={max_drafts}"
             )));
         }
+        if self.min_batch == 0 || self.min_batch > MAX_REQUESTS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "adaptive MTP min_batch must be in 1..={MAX_REQUESTS}"
+            )));
+        }
         Ok(())
+    }
+
+    /// Returns `true` when adaptive early-exit applies to a drafting batch of
+    /// `batch_len` requests.
+    pub fn applies_to_batch(self, batch_len: usize) -> bool {
+        batch_len >= self.min_batch
     }
 }
 
@@ -842,11 +860,22 @@ impl<'ctx> MtpDrafter<'ctx> {
                 "draft count must be in 1..={max_drafts}"
             )));
         }
-        let mut steps = vec![self.absorb_inner(next_token_ids, target_multi, prompt)?];
+        let active_adaptive = self.adaptive.filter(|a| a.applies_to_batch(1));
+        let absorb_step = if self.adaptive.is_some() && active_adaptive.is_none() {
+            self.executor.set_draft_confidence(false)?;
+            let res = self.absorb_inner(next_token_ids, target_multi, prompt);
+            let restore = self.executor.set_draft_confidence(true);
+            let step = res?;
+            restore?;
+            step
+        } else {
+            self.absorb_inner(next_token_ids, target_multi, prompt)?
+        };
+        let mut steps = vec![absorb_step];
         let mut tokens = vec![*steps[0].argmax.last().expect("checked rows")];
         on_draft(&tokens);
         let mut cum_conf = [1.0_f32];
-        if let Some(adaptive) = self.adaptive
+        if let Some(adaptive) = active_adaptive
             && should_stop_adaptive(
                 adaptive,
                 1,
@@ -868,7 +897,7 @@ impl<'ctx> MtpDrafter<'ctx> {
             // 8-entry QSA ring would alias committed open-group row `base - 2` when
             // `base % 4 == 2`. No subsequent step reads this row before `rewind(base)`.
             let skip_qsa_ring_write = step_index >= 6;
-            let need_confidence = self.adaptive.is_some() && step_index + 1 < drafts;
+            let need_confidence = active_adaptive.is_some() && step_index + 1 < drafts;
             let step = if self.adaptive.is_some() && !need_confidence {
                 self.executor.set_draft_confidence(false)?;
                 let res = self.step_rows(&[previous_token], &last_row, false, skip_qsa_ring_write);
@@ -883,7 +912,7 @@ impl<'ctx> MtpDrafter<'ctx> {
             tokens.push(step.argmax[0]);
             on_draft(&tokens);
             steps.push(step);
-            if let Some(adaptive) = self.adaptive
+            if let Some(adaptive) = active_adaptive
                 && should_stop_adaptive(
                     adaptive,
                     step_index + 1,
@@ -1468,7 +1497,11 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             self.executor.set_skip_prefill_lm_head(true);
         }
         let result = (|| {
-            if self.adaptive.is_some() && !allow_confidence {
+            let need_confidence = allow_confidence
+                && self
+                    .adaptive
+                    .is_some_and(|a| a.applies_to_batch(inputs.len()));
+            if self.adaptive.is_some() && !need_confidence {
                 self.executor.set_draft_confidence(false)?;
                 let res = self.absorb_with_mode_inner(inputs, kind, prepared_embeds);
                 let restore = self.executor.set_draft_confidence(true);
@@ -1622,7 +1655,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         };
         let new_base_pos = base + input.next_token_ids.len() as i64;
         self.base_positions[slot_index] = new_base_pos;
-        if let Some(adaptive) = self.adaptive
+        if let Some(adaptive) = self.adaptive.filter(|a| a.applies_to_batch(1))
             && round.is_sampled
         {
             let mut cum_conf = [1.0_f32];
@@ -1684,8 +1717,9 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             on_draft(*request, tokens);
         }
         let mut phases = DraftPhaseTiming::default();
+        let active_adaptive = self.adaptive.filter(|a| a.applies_to_batch(absorbed.len()));
         let mut cum_conf = vec![1.0_f32; absorbed.len()];
-        if let Some(adaptive) = self.adaptive {
+        if let Some(adaptive) = active_adaptive {
             let step_probs: Vec<f32> = absorbed
                 .iter()
                 .map(|(_, step)| step.draft_confidence.unwrap_or(1.0))
@@ -1731,7 +1765,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             // 8-entry QSA ring would alias committed open-group row `base - 2` when
             // `base % 4 == 2`. No subsequent step reads this row before `rewind(base)`.
             let skip_qsa_ring_write = step_index >= 6;
-            let need_confidence = self.adaptive.is_some() && step_index + 1 < draft_count;
+            let need_confidence = active_adaptive.is_some() && step_index + 1 < draft_count;
             let steps = if self.adaptive.is_some() && !need_confidence {
                 self.executor.set_draft_confidence(false)?;
                 let res =
@@ -1753,7 +1787,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             for ((request, _), tokens) in absorbed.iter().zip(&drafts) {
                 on_draft(*request, tokens);
             }
-            if let Some(adaptive) = self.adaptive
+            if let Some(adaptive) = active_adaptive
                 && should_stop_adaptive(
                     adaptive,
                     step_index + 1,
@@ -2069,31 +2103,64 @@ mod tests {
         let cfg = AdaptiveMtpConfig::default();
         assert!((cfg.threshold - 0.35).abs() < 1e-6);
         assert_eq!(cfg.min_drafts, 1);
+        assert_eq!(cfg.min_batch, 1);
+        assert!(cfg.applies_to_batch(1));
+        assert!(cfg.applies_to_batch(2));
+        assert!(!cfg.applies_to_batch(0));
         assert!(cfg.validate(4).is_ok());
         assert!(cfg.validate(2).is_ok());
         assert!(cfg.validate(1).is_err(), "requires max_drafts >= 2");
         for bad_t in [0.0, -0.1, 1.0, 1.5, f32::NAN, f32::INFINITY] {
             let bad = AdaptiveMtpConfig {
                 threshold: bad_t,
-                min_drafts: 1,
+                ..AdaptiveMtpConfig::default()
             };
             assert!(bad.validate(4).is_err(), "threshold={bad_t}");
         }
         assert!(
             AdaptiveMtpConfig {
-                threshold: 0.35,
-                min_drafts: 0
+                min_drafts: 0,
+                ..AdaptiveMtpConfig::default()
             }
             .validate(4)
             .is_err()
         );
         assert!(
             AdaptiveMtpConfig {
-                threshold: 0.35,
-                min_drafts: 5
+                min_drafts: 5,
+                ..AdaptiveMtpConfig::default()
             }
             .validate(4)
             .is_err()
+        );
+        for bad_min_batch in [0, MAX_REQUESTS + 1] {
+            let err = AdaptiveMtpConfig {
+                min_batch: bad_min_batch,
+                ..AdaptiveMtpConfig::default()
+            }
+            .validate(4)
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("min_batch"),
+                "min_batch={bad_min_batch}: {err}"
+            );
+        }
+        let batch2 = AdaptiveMtpConfig {
+            min_batch: 2,
+            ..AdaptiveMtpConfig::default()
+        };
+        assert!(batch2.validate(4).is_ok());
+        assert!(!batch2.applies_to_batch(1));
+        assert!(batch2.applies_to_batch(2));
+        assert!(batch2.applies_to_batch(MAX_REQUESTS));
+        assert!(
+            AdaptiveMtpConfig {
+                min_batch: MAX_REQUESTS,
+                ..AdaptiveMtpConfig::default()
+            }
+            .validate(4)
+            .is_ok()
         );
 
         // Single request: stays above threshold for all 4 steps -> never early-exits.
@@ -2116,6 +2183,7 @@ mod tests {
         let min2 = AdaptiveMtpConfig {
             threshold: 0.35,
             min_drafts: 2,
+            ..AdaptiveMtpConfig::default()
         };
         let mut cum = [1.0_f32];
         assert!(!should_stop_adaptive(min2, 1, 4, &mut cum, &[0.2]));

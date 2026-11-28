@@ -3105,7 +3105,8 @@ impl<'ctx> DSparkDrafter<'ctx> {
         let rnn_in_aug = self.dims.rnn_in_aug();
         let tap_stride = DSPARK_NUM_TAPS * h;
 
-        let greedy_fixed_count = adaptive.is_none()
+        let active_adaptive = adaptive.filter(|cfg| cfg.applies_to_batch(batch));
+        let greedy_fixed_count = active_adaptive.is_none()
             && requests
                 .iter()
                 .all(|r| r.sampling.is_none_or(|s| s.is_greedy()));
@@ -3424,7 +3425,7 @@ impl<'ctx> DSparkDrafter<'ctx> {
                 prev_tokens[b] = next_tok;
             }
 
-            if let Some(cfg) = adaptive
+            if let Some(cfg) = active_adaptive
                 && should_stop_adaptive(
                     cfg,
                     step + 1,
@@ -4999,6 +5000,7 @@ mod tests {
         let adaptive = AdaptiveMtpConfig {
             threshold: 0.35,
             min_drafts: 2,
+            ..AdaptiveMtpConfig::default()
         };
         let res = drafter
             .draft_block(
@@ -6451,6 +6453,7 @@ mod tests {
                     Some(AdaptiveMtpConfig {
                         min_drafts: 1,
                         threshold: 0.5,
+                        ..AdaptiveMtpConfig::default()
                     }),
                 ),
             ] {
@@ -6939,6 +6942,7 @@ mod tests {
             Some(AdaptiveMtpConfig {
                 min_drafts: 1,
                 threshold: 0.5,
+                ..AdaptiveMtpConfig::default()
             }),
         )
         .unwrap();
