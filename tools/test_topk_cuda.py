@@ -45,6 +45,48 @@ CHAIN_LINK_CASES = [
     {"name": "chain_sampled_nan_fallback", "step_idx": 2, "src_row": 0, "is_greedy": 0, "advance": 0},
 ]
 
+CHAIN_LINK_V2_CASES = [
+    *[
+        {
+            "name": f"chain_v2_greedy_absorb_row{row}",
+            "step_idx": 0,
+            "src_row": -1,
+            "absorb_last_row": row,
+            "is_greedy": 1,
+            "advance": 1,
+        }
+        for row in range(7)
+    ],
+    *[
+        {
+            "name": f"chain_v2_sampled_absorb_row{row}",
+            "step_idx": 0,
+            "src_row": -1,
+            "absorb_last_row": row,
+            "is_greedy": 0,
+            "advance": 1,
+            "ties": row == 2,
+        }
+        for row in range(7)
+    ],
+    {
+        "name": "chain_v2_greedy_advance0_untouched",
+        "step_idx": 0,
+        "src_row": -1,
+        "absorb_last_row": 5,
+        "is_greedy": 1,
+        "advance": 0,
+    },
+    {
+        "name": "chain_v2_sampled_step1_direct",
+        "step_idx": 1,
+        "src_row": 0,
+        "absorb_last_row": 5,
+        "is_greedy": 0,
+        "advance": 1,
+    },
+]
+
 
 def reference_draft_pick(
     logits: list[float],
@@ -144,11 +186,16 @@ def run_gpu(args: argparse.Namespace) -> dict:
         fn_split = ctypes.c_void_p()
         fn_merge = ctypes.c_void_p()
         fn_chain = ctypes.c_void_p()
+        fn_chain_v2 = ctypes.c_void_p()
         _check_cu(cu_module_get_fn(ctypes.byref(fn_split), module, b"lm_topk_split_cuda"), "split")
         _check_cu(cu_module_get_fn(ctypes.byref(fn_merge), module, b"lm_topk_merge_cuda"), "merge")
         _check_cu(
             cu_module_get_fn(ctypes.byref(fn_chain), module, b"mtp_chain_step_link_cuda"),
             "chain_link",
+        )
+        _check_cu(
+            cu_module_get_fn(ctypes.byref(fn_chain_v2), module, b"mtp_chain_step_link_v2_cuda"),
+            "chain_link_v2",
         )
 
         # Verify 0 B spills / stack frame via ptxas verbose compile check.
@@ -176,17 +223,18 @@ def run_gpu(args: argparse.Namespace) -> dict:
                 check=True,
             )
             ptxas_out = proc.stdout + "\n" + proc.stderr
-            m_chain = re.search(
-                r"Compiling entry function 'mtp_chain_step_link_cuda'[\s\S]*?"
-                r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
-                ptxas_out,
-            )
-            assert m_chain is not None, f"ptxas report missing mtp_chain_step_link_cuda:\n{ptxas_out}"
-            stack_b, spill_st, spill_ld = (int(m_chain.group(i)) for i in (1, 2, 3))
-            assert (stack_b, spill_st, spill_ld) == (0, 0, 0), (
-                f"mtp_chain_step_link_cuda must have 0 B stack/spills, got "
-                f"stack={stack_b}, spill_stores={spill_st}, spill_loads={spill_ld}"
-            )
+            for entry_name in ("mtp_chain_step_link_cuda", "mtp_chain_step_link_v2_cuda"):
+                m_chain = re.search(
+                    rf"Compiling entry function '{entry_name}'[\s\S]*?"
+                    r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
+                    ptxas_out,
+                )
+                assert m_chain is not None, f"ptxas report missing {entry_name}:\n{ptxas_out}"
+                stack_b, spill_st, spill_ld = (int(m_chain.group(i)) for i in (1, 2, 3))
+                assert (stack_b, spill_st, spill_ld) == (0, 0, 0), (
+                    f"{entry_name} must have 0 B stack/spills, got "
+                    f"stack={stack_b}, spill_stores={spill_st}, spill_loads={spill_ld}"
+                )
 
         stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(device).cuda_stream)
         part_keys = torch.empty(80 * TOPK_MAX_SPLITS * TOPK_CANDIDATES, dtype=torch.int64, device=device)
@@ -430,7 +478,181 @@ def run_gpu(args: argparse.Namespace) -> dict:
             chain_results.append(chain_rec)
             print(json.dumps(chain_rec))
 
-        return {"device": args.device, "results": results, "chain_link_results": chain_results}
+        # Parity verification for mtp_chain_step_link_v2_cuda (Wave Q29)
+        hc_width = CHAIN_HC_STREAMS * CHAIN_HIDDEN_SIZE
+        chain_v2_results = []
+        for c in CHAIN_LINK_V2_CASES:
+            step_idx = c["step_idx"]
+            src_row = c["src_row"]
+            absorb_last_row = c["absorb_last_row"]
+            is_greedy = c["is_greedy"]
+            advance = c["advance"]
+            eff_src_row = absorb_last_row if (step_idx == 0 and src_row < 0) else src_row
+
+            rows = 8
+            topk_vals_cpu = torch.full((rows, TOPK_CANDIDATES), -10.0, dtype=torch.float32)
+            topk_ids_cpu = (
+                torch.arange(TOPK_CANDIDATES, dtype=torch.int32).unsqueeze(0).repeat(rows, 1)
+            )
+            for r in range(rows):
+                for k in range(TOPK_CANDIDATES):
+                    topk_vals_cpu[r, k] = 4.0 + 0.05 * r - 0.15 * k
+            if c.get("ties"):
+                topk_vals_cpu[eff_src_row, 0] = 4.25
+                topk_vals_cpu[eff_src_row, 1] = 4.25
+                topk_vals_cpu[eff_src_row, 2] = 4.25
+                topk_vals_cpu[eff_src_row, 3] = 3.5
+                topk_vals_cpu[eff_src_row, 4] = 3.5
+            argmax_cpu = torch.tensor(
+                [int(id_map_cpu[r + 11].item()) for r in range(rows)], dtype=torch.int32
+            )
+            streams_a_cpu = (torch.randn(rows, hc_width) * 2.0).to(torch.bfloat16)
+            for r in range(rows):
+                # Distinct marker in element 0 and last element so every row is unique.
+                streams_a_cpu[r, 0] = float(r + 1)
+                streams_a_cpu[r, hc_width - 1] = float(-(r + 1))
+
+            topk_vals_dev = topk_vals_cpu.to(device)
+            topk_ids_dev = topk_ids_cpu.to(device)
+            argmax_dev = argmax_cpu.to(device)
+            attn_out_dev = torch.full(
+                (CHAIN_HIDDEN_SIZE,), -7.0, dtype=torch.bfloat16, device=device
+            )
+            pend_inj_dev = torch.full(
+                (CHAIN_HC_STREAMS,), 3.5, dtype=torch.bfloat16, device=device
+            )
+            qsa_pos_cpu = torch.tensor([100 + r for r in range(rows)], dtype=torch.int32)
+            qsa_pos_dev = qsa_pos_cpu.to(device)
+            chain_tok_dev = torch.full((max_chain,), -99, dtype=torch.int32, device=device)
+            chain_vals_dev = torch.full(
+                (max_chain, TOPK_CANDIDATES), -99.0, dtype=torch.float32, device=device
+            )
+            chain_ids_dev = torch.full(
+                (max_chain, TOPK_CANDIDATES), -99, dtype=torch.int32, device=device
+            )
+            chain_am_dev = torch.full((max_chain,), -99, dtype=torch.int32, device=device)
+            absorb_row_dev = torch.tensor([absorb_last_row], dtype=torch.int32, device=device)
+            streams_a_dev = streams_a_cpu.clone().to(device)
+
+            args_v2 = _arg_array(
+                ctypes.c_void_p(topk_vals_dev.data_ptr()),
+                ctypes.c_void_p(topk_ids_dev.data_ptr()),
+                ctypes.c_void_p(argmax_dev.data_ptr()),
+                ctypes.c_void_p(id_map_dev.data_ptr()),
+                ctypes.c_void_p(uniform_u_dev.data_ptr()),
+                ctypes.c_void_p(sampling_params_dev.data_ptr()),
+                ctypes.c_void_p(vocab_to_local_dev.data_ptr()),
+                ctypes.c_void_p(pre_normed_dev.data_ptr()),
+                ctypes.c_void_p(attn_out_dev.data_ptr()),
+                ctypes.c_void_p(pend_inj_dev.data_ptr()),
+                ctypes.c_void_p(qsa_pos_dev.data_ptr()),
+                ctypes.c_void_p(chain_tok_dev.data_ptr()),
+                ctypes.c_void_p(chain_vals_dev.data_ptr()),
+                ctypes.c_void_p(chain_ids_dev.data_ptr()),
+                ctypes.c_void_p(chain_am_dev.data_ptr()),
+                ctypes.c_int32(step_idx),
+                ctypes.c_int32(src_row),
+                ctypes.c_int32(is_greedy),
+                ctypes.c_int32(1),
+                ctypes.c_int32(vocab_size),
+                ctypes.c_int32(vocab_len),
+                ctypes.c_int32(advance),
+                ctypes.c_void_p(absorb_row_dev.data_ptr()),
+                ctypes.c_void_p(streams_a_dev.data_ptr()),
+            )
+            _check_cu(
+                cu_launch(
+                    fn_chain_v2,
+                    1, 1, 1,
+                    CHAIN_LINK_THREADS, 1, 1,
+                    0, stream_ptr, args_v2, None,
+                ),
+                "chain_link_v2",
+            )
+            torch.cuda.synchronize(device)
+
+            mapped_ids = [int(id_map_cpu[i].item()) for i in topk_ids_cpu[eff_src_row].tolist()]
+            exp_am = int(argmax_cpu[eff_src_row].item())
+            if is_greedy:
+                exp_tok = exp_am
+                exp_vals = None
+                exp_ids = None
+            else:
+                exp_tok, exp_vals, exp_ids = reference_draft_pick(
+                    topk_vals_cpu[eff_src_row].tolist(),
+                    mapped_ids,
+                    exp_am,
+                    float(sampling_params_cpu[0].item()),
+                    int(sampling_params_cpu[2].item()),
+                    float(sampling_params_cpu[1].item()),
+                    float(uniform_u_cpu[step_idx].item()),
+                )
+
+            got_tok = int(chain_tok_dev[step_idx].item())
+            got_am = int(chain_am_dev[step_idx].item())
+            assert got_tok == exp_tok, f"{c['name']}: token {got_tok} != {exp_tok}"
+            assert got_am == exp_am, f"{c['name']}: argmax {got_am} != {exp_am}"
+            if not is_greedy:
+                assert chain_ids_dev[step_idx].cpu().tolist() == exp_ids, (
+                    f"{c['name']}: topk ids mismatch"
+                )
+                assert chain_vals_dev[step_idx].cpu().tolist() == exp_vals, (
+                    f"{c['name']}: topk vals mismatch"
+                )
+
+            got_pos0 = int(qsa_pos_dev[0].item())
+            if advance:
+                exp_pos0 = (
+                    int(qsa_pos_cpu[eff_src_row].item()) + 1
+                    if step_idx == 0
+                    else int(qsa_pos_cpu[0].item()) + 1
+                )
+                assert got_pos0 == exp_pos0, f"{c['name']}: qsa_positions[0] {got_pos0} != {exp_pos0}"
+                exp_local = int(vocab_to_local_cpu[exp_tok].item())
+                assert torch.equal(attn_out_dev.cpu(), pre_normed_cpu[exp_local]), (
+                    f"{c['name']}: pre_normed_embed copy mismatch"
+                )
+                assert torch.equal(
+                    pend_inj_dev.cpu(), torch.zeros(CHAIN_HC_STREAMS, dtype=torch.bfloat16)
+                ), f"{c['name']}: pending_injection was not zeroed"
+            else:
+                assert got_pos0 == int(qsa_pos_cpu[0].item()), (
+                    f"{c['name']}: advance=0 mutated qsa_positions[0]"
+                )
+                assert torch.equal(
+                    attn_out_dev.cpu(),
+                    torch.full((CHAIN_HIDDEN_SIZE,), -7.0, dtype=torch.bfloat16),
+                ), f"{c['name']}: advance=0 mutated attn_input"
+
+            got_streams = streams_a_dev.cpu()
+            if step_idx == 0 and advance and eff_src_row > 0:
+                assert torch.equal(got_streams[0], streams_a_cpu[eff_src_row]), (
+                    f"{c['name']}: streams_a[0] did not match original streams_a[{eff_src_row}]"
+                )
+                assert torch.equal(got_streams[1:], streams_a_cpu[1:]), (
+                    f"{c['name']}: streams_a[1:] was unexpectedly modified"
+                )
+            else:
+                assert torch.equal(got_streams, streams_a_cpu), (
+                    f"{c['name']}: streams_a must remain untouched when step_idx={step_idx}, "
+                    f"advance={advance}, eff_src_row={eff_src_row}"
+                )
+
+            v2_rec = {
+                "case": c["name"],
+                "exact": True,
+                "eff_src_row": eff_src_row,
+                "picked_id": got_tok,
+            }
+            chain_v2_results.append(v2_rec)
+            print(json.dumps(v2_rec))
+
+        return {
+            "device": args.device,
+            "results": results,
+            "chain_link_results": chain_results,
+            "chain_link_v2_results": chain_v2_results,
+        }
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
@@ -441,7 +663,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.execute:
         print(
             json.dumps(
-                {"mode": "dry-run", "cases": DEFAULT_CASES, "chain_link_cases": CHAIN_LINK_CASES},
+                {
+                    "mode": "dry-run",
+                    "cases": DEFAULT_CASES,
+                    "chain_link_cases": CHAIN_LINK_CASES,
+                    "chain_link_v2_cases": CHAIN_LINK_V2_CASES,
+                },
                 indent=2,
             )
         )

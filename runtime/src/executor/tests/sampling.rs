@@ -3268,3 +3268,524 @@ fn wave_q24_q27_mtp_single_graph_k8_absorb_ring_skip_and_qsa_prep_overlap() {
 
     drafter.release(slot).unwrap();
 }
+
+fn topk_cuda_kernels_v4() -> Directory {
+    let dir = Directory::new();
+    super::topk_cuda::write_mock_pack(&dir.0);
+    dir
+}
+
+#[test]
+fn wave_q29_mtp_single_graph_v2_collapses_absorb_rows_to_one_graph_greedy_and_sampled() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let (glue_dir, records) = mtp_glue_directory_vocab(128);
+    let package = mtp_package(&records);
+    let k8_layer0 = kernels_with_k8();
+    let qsa = qsa_kernels();
+    let topk_v4 = topk_cuda_kernels_v4();
+    let vocab = Arc::new(DraftVocab::new((0..128).collect()).unwrap());
+
+    let base_opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        draft_head: DraftHead::W8a16,
+        draft_vocab: Some(vocab.clone()),
+        cuda_graph: true,
+        fast_draft_sampling: true,
+        topk_cuda_kernels: Some(topk_v4.0.clone()),
+        mtp_single_graph: false,
+        max_decode_tokens: Some(8),
+        max_context: Some(1024),
+        slots: Some(2),
+        ..ple_options(&package, &glue_dir)
+    };
+    let host = base_opts.host_tensors.clone().expect("glue hosts");
+
+    // 0 B VRAM delta when --mtp-single-graph is off; exact MtpSingleGraphState::device_bytes
+    // (including +4 B for device-side absorb_last_row) when on.
+    let off_exec = load_range(&ctx, &package, &k8_layer0, &base_opts).unwrap();
+    assert!(!off_exec.mtp_single_graph_active());
+    let on_opts = ExecutorOptions {
+        mtp_single_graph: true,
+        ..base_opts
+    };
+
+    let build_drafter = || {
+        let mut exec = load_range(&ctx, &package, &k8_layer0, &on_opts).unwrap();
+        assert!(exec.mtp_single_graph_active());
+        assert!(
+            exec.topk_cuda
+                .as_ref()
+                .expect("topk_cuda")
+                .has_chain_link_v2()
+        );
+        assert_eq!(
+            exec.footprint().weights - off_exec.footprint().weights,
+            MtpSingleGraphState::device_bytes(vocab.len())
+        );
+        exec.install_quantized_lm_head(pruned_quantized_lm_head(&ctx, 128))
+            .unwrap();
+        super::mtp::BatchedMtpDrafter::new(exec, host.clone()).unwrap()
+    };
+
+    let seed_to_559 = |drafter: &mut super::mtp::BatchedMtpDrafter<'_>, slot: Request| {
+        // 7 * 80 = 560 tokens -> base_position = 559, saturating QSA splits at 16
+        // while staying below BLOCK_TOPK (2048) so QSA bucket stays constant across all rounds.
+        let chunk_ids = vec![1i64; 80];
+        let chunk_multi = vec![0u16; 80 * HC_WIDTH];
+        for _ in 0..7 {
+            drafter.absorb(slot, &chunk_ids, &chunk_multi).unwrap();
+        }
+        assert_eq!(drafter.base_position(slot), 559);
+    };
+
+    let queue_chain_tokens = |d: &super::mtp::BatchedMtpDrafter<'_>, toks: &[i32]| {
+        let sg = d.executor().mtp_single_graph.as_ref().unwrap();
+        let bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+        mock::queue_download_contents(sg.chain_tokens_out.address(), bytes);
+    };
+
+    let queue_chain_sampled =
+        |d: &super::mtp::BatchedMtpDrafter<'_>, toks: &[i32], rows: &[&[(i32, f32)]]| {
+            let sg = d.executor().mtp_single_graph.as_ref().unwrap();
+            let tok_bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+            let mut vals_bytes = Vec::new();
+            let mut ids_bytes = Vec::new();
+            for row in rows {
+                for idx in 0..TOP_K_MAX {
+                    let (id, logit) = row.get(idx).copied().unwrap_or((0, f32::NEG_INFINITY));
+                    vals_bytes.extend(logit.to_le_bytes());
+                    ids_bytes.extend(id.to_le_bytes());
+                }
+            }
+            mock::queue_download_contents(sg.chain_tokens_out.address(), tok_bytes);
+            mock::queue_download_contents(sg.chain_topk_vals_out.address(), vals_bytes);
+            mock::queue_download_contents(sg.chain_topk_ids_out.address(), ids_bytes);
+        };
+
+    let draft_count = 7usize;
+    let prev_drafts = [10, 11, 12, 13, 14, 15, 16];
+
+    // 1. Greedy mode: consecutive rounds with absorb_rows = 1..=7 capture EXACTLY ONE chain graph.
+    {
+        let mut drafter = build_drafter();
+        let slot = drafter.admit().unwrap();
+        seed_to_559(&mut drafter, slot);
+        let verify_multi = DeviceMultiRows {
+            buffer: drafter.executor().scratch.streams_a.raw_address(),
+            context: drafter.executor().context_raw_handle(),
+            first_row: 0,
+            rows: 8,
+        };
+        let absorb_row_addr = drafter
+            .executor()
+            .mtp_single_graph
+            .as_ref()
+            .unwrap()
+            .absorb_last_row
+            .raw_address();
+        let streams_a_addr = drafter.executor().scratch.streams_a.raw_address();
+
+        for absorb_rows in 1..=7usize {
+            let emitted: Vec<i32> = (0..absorb_rows as i32).map(|i| 10 + i).collect();
+            let accepted = super::mtp::Accepted {
+                count: absorb_rows - 1,
+                bonus: *emitted.last().unwrap(),
+                emitted,
+            };
+            let expected_drafts = [30, 31, 32, 33, 34, 35, 36];
+            queue_chain_tokens(&drafter, &expected_drafts);
+            mock::clear_launches();
+            mock::clear_calls();
+
+            let out = drafter
+                .draft_next_round(
+                    &[super::mtp::DraftNextInput {
+                        request: slot,
+                        accepted: &accepted,
+                        drafts: &prev_drafts,
+                        verify_multi,
+                    }],
+                    draft_count,
+                )
+                .unwrap();
+            assert_eq!(out, vec![expected_drafts.to_vec()]);
+            assert_eq!(
+                drafter.executor().mtp_chain_graphs.len(),
+                1,
+                "greedy absorb_rows={absorb_rows}: must keep exactly 1 captured MtpChainGraphKey"
+            );
+            assert_eq!(
+                drafter
+                    .executor()
+                    .mtp_single_graph
+                    .as_ref()
+                    .unwrap()
+                    .staged_absorb_last_row
+                    .as_slice()
+                    .unwrap()[0],
+                (absorb_rows - 1) as i32,
+                "greedy absorb_rows={absorb_rows}: staged_absorb_last_row mismatch"
+            );
+
+            let launches = mock::launches();
+            if absorb_rows == 1 {
+                let v2_launches: Vec<_> = launches
+                    .iter()
+                    .filter(|l| l.name == topk_cuda::CHAIN_LINK_V2_KERNEL)
+                    .collect();
+                assert_eq!(
+                    v2_launches.len(),
+                    draft_count * 2,
+                    "first greedy round runs eager + capture for mtp_chain_step_link_v2_cuda"
+                );
+                assert!(
+                    launches
+                        .iter()
+                        .all(|l| l.name != topk_cuda::CHAIN_LINK_KERNEL),
+                    "v4 pack must dispatch v2, not legacy v1"
+                );
+                for s in 0..draft_count {
+                    let args = &v2_launches[s].arguments;
+                    assert_eq!(args.len(), 24);
+                    assert_eq!(args[15], s as u64, "step_idx mismatch at step {s}");
+                    let expected_src = if s == 0 { (-1_i32) as u32 as u64 } else { 0u64 };
+                    assert_eq!(args[16], expected_src, "src_row mismatch at step {s}");
+                    assert_eq!(args[17], 1, "is_greedy must be 1");
+                    assert_eq!(args[21], u64::from(s + 1 < draft_count));
+                    assert_eq!(args[22], absorb_row_addr, "absorb_last_row_ptr mismatch");
+                    assert_eq!(args[23], streams_a_addr, "streams_a_ptr mismatch");
+                }
+                let hidden_norms: Vec<_> = launches
+                    .iter()
+                    .filter(|l| l.name == "mtp_hidden_norm_kernel")
+                    .collect();
+                assert!(!hidden_norms.is_empty());
+                assert!(
+                    hidden_norms.iter().all(|l| l.arguments[5] == 0),
+                    "v2 chain must pass first_row=0 to mtp_hidden_norm on every step"
+                );
+            } else {
+                // Subsequent absorb_rows=2..=7 replay the single captured chain graph without
+                // launching mtp_chain_step_link_v2_cuda eagerly or capturing a second chain graph.
+                assert!(
+                    launches
+                        .iter()
+                        .all(|l| l.name != topk_cuda::CHAIN_LINK_V2_KERNEL),
+                    "greedy absorb_rows={absorb_rows}: chain graph must replay without eager launch"
+                );
+                let ops = mock::calls();
+                assert!(
+                    ops.iter()
+                        .filter(|op| **op == Operation::GraphLaunch)
+                        .count()
+                        >= 1,
+                    "greedy absorb_rows={absorb_rows}: expected chain graph replay"
+                );
+                assert_eq!(
+                    ops.iter()
+                        .filter(|op| **op == Operation::EventSynchronize)
+                        .count(),
+                    1
+                );
+            }
+        }
+
+        // Repeat an already-seen absorb_rows=3: 0 captures, 2 graph launches (absorb + chain), 1 sync.
+        let emitted = vec![10, 11, 12];
+        let accepted = super::mtp::Accepted {
+            count: 2,
+            bonus: 12,
+            emitted,
+        };
+        queue_chain_tokens(&drafter, &[40, 41, 42, 43, 44, 45, 46]);
+        mock::clear_calls();
+        drafter
+            .draft_next_round(
+                &[super::mtp::DraftNextInput {
+                    request: slot,
+                    accepted: &accepted,
+                    drafts: &prev_drafts,
+                    verify_multi,
+                }],
+                draft_count,
+            )
+            .unwrap();
+        let ops = mock::calls();
+        assert_eq!(
+            ops.iter()
+                .filter(|op| **op == Operation::StreamBeginCapture)
+                .count(),
+            0
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|op| **op == Operation::GraphLaunch)
+                .count(),
+            2
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|op| **op == Operation::EventSynchronize)
+                .count(),
+            1
+        );
+        assert_eq!(drafter.executor().mtp_chain_graphs.len(), 1);
+    }
+
+    // 2. Sampled mode: consecutive rounds with absorb_rows = 1..=7 also capture EXACTLY ONE chain graph.
+    {
+        let mut drafter = build_drafter();
+        let slot = drafter.admit().unwrap();
+        seed_to_559(&mut drafter, slot);
+        let sampling = Sampling {
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: 20,
+            seed: 77,
+            ..Sampling::GREEDY
+        };
+        drafter.set_sampling(slot, sampling).unwrap();
+        let verify_multi = DeviceMultiRows {
+            buffer: drafter.executor().scratch.streams_a.raw_address(),
+            context: drafter.executor().context_raw_handle(),
+            first_row: 0,
+            rows: 8,
+        };
+        let absorb_row_addr = drafter
+            .executor()
+            .mtp_single_graph
+            .as_ref()
+            .unwrap()
+            .absorb_last_row
+            .raw_address();
+        let streams_a_addr = drafter.executor().scratch.streams_a.raw_address();
+        let cand: &[(i32, f32)] = &[(50, 1.0), (51, 0.5)];
+        let expected_drafts = [50, 51, 50, 51, 50, 51, 50];
+
+        for absorb_rows in 1..=7usize {
+            let emitted: Vec<i32> = (0..absorb_rows as i32).map(|i| 10 + i).collect();
+            let accepted = super::mtp::Accepted {
+                count: absorb_rows - 1,
+                bonus: *emitted.last().unwrap(),
+                emitted,
+            };
+            queue_chain_sampled(&drafter, &expected_drafts, &[cand; 7]);
+            mock::clear_launches();
+            mock::clear_calls();
+
+            let out = drafter
+                .draft_next_round(
+                    &[super::mtp::DraftNextInput {
+                        request: slot,
+                        accepted: &accepted,
+                        drafts: &prev_drafts,
+                        verify_multi,
+                    }],
+                    draft_count,
+                )
+                .unwrap();
+            assert_eq!(out, vec![expected_drafts.to_vec()]);
+            assert_eq!(
+                drafter.executor().mtp_chain_graphs.len(),
+                1,
+                "sampled absorb_rows={absorb_rows}: must keep exactly 1 captured MtpChainGraphKey"
+            );
+            assert_eq!(
+                drafter
+                    .executor()
+                    .mtp_single_graph
+                    .as_ref()
+                    .unwrap()
+                    .staged_absorb_last_row
+                    .as_slice()
+                    .unwrap()[0],
+                (absorb_rows - 1) as i32,
+                "sampled absorb_rows={absorb_rows}: staged_absorb_last_row mismatch"
+            );
+            let props = drafter.take_proposals(slot);
+            assert_eq!(props.len(), draft_count);
+
+            let launches = mock::launches();
+            if absorb_rows == 1 {
+                let v2_launches: Vec<_> = launches
+                    .iter()
+                    .filter(|l| l.name == topk_cuda::CHAIN_LINK_V2_KERNEL)
+                    .collect();
+                assert_eq!(v2_launches.len(), draft_count * 2);
+                for s in 0..draft_count {
+                    let args = &v2_launches[s].arguments;
+                    assert_eq!(args.len(), 24);
+                    let expected_src = if s == 0 { (-1_i32) as u32 as u64 } else { 0u64 };
+                    assert_eq!(args[16], expected_src);
+                    assert_eq!(args[17], 0, "is_greedy must be 0");
+                    assert_eq!(args[22], absorb_row_addr);
+                    assert_eq!(args[23], streams_a_addr);
+                }
+                let hidden_norms: Vec<_> = launches
+                    .iter()
+                    .filter(|l| l.name == "mtp_hidden_norm_kernel")
+                    .collect();
+                assert!(!hidden_norms.is_empty());
+                assert!(
+                    hidden_norms.iter().all(|l| l.arguments[5] == 0),
+                    "sampled v2 chain must pass first_row=0 to mtp_hidden_norm on every step"
+                );
+            } else {
+                assert!(
+                    launches
+                        .iter()
+                        .all(|l| l.name != topk_cuda::CHAIN_LINK_V2_KERNEL),
+                    "sampled absorb_rows={absorb_rows}: chain graph must replay without eager launch"
+                );
+                let ops = mock::calls();
+                assert_eq!(
+                    ops.iter()
+                        .filter(|op| **op == Operation::EventSynchronize)
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    ops.iter()
+                        .filter(|op| **op == Operation::CopyDeviceToHost)
+                        .count(),
+                    3
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn wave_q29_legacy_v3_pack_loads_and_captures_per_row_buckets() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let (glue_dir, records) = mtp_glue_directory_vocab(128);
+    let package = mtp_package(&records);
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let topk_v3 = topk_cuda_kernels_v3();
+    let vocab = Arc::new(DraftVocab::new((0..128).collect()).unwrap());
+
+    let opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        draft_head: DraftHead::W8a16,
+        draft_vocab: Some(vocab),
+        cuda_graph: true,
+        fast_draft_sampling: true,
+        topk_cuda_kernels: Some(topk_v3.0.clone()),
+        mtp_single_graph: true,
+        max_context: Some(1024),
+        ..ple_options(&package, &glue_dir)
+    };
+    let host = opts.host_tensors.clone().expect("glue hosts");
+    let mut exec = load_range(&ctx, &package, &directory, &opts).unwrap();
+    assert!(exec.mtp_single_graph_active());
+    assert!(exec.topk_cuda.as_ref().unwrap().has_chain_link());
+    assert!(!exec.topk_cuda.as_ref().unwrap().has_chain_link_v2());
+    exec.install_quantized_lm_head(pruned_quantized_lm_head(&ctx, 128))
+        .unwrap();
+    let mut drafter = super::mtp::BatchedMtpDrafter::new(exec, host).unwrap();
+
+    let slot = drafter.admit().unwrap();
+    let chunk_ids = vec![1i64; 80];
+    let chunk_multi = vec![0u16; 80 * HC_WIDTH];
+    for _ in 0..7 {
+        drafter.absorb(slot, &chunk_ids, &chunk_multi).unwrap();
+    }
+    let verify_multi = DeviceMultiRows {
+        buffer: drafter.executor().scratch.streams_a.raw_address(),
+        context: drafter.executor().context_raw_handle(),
+        first_row: 0,
+        rows: 5,
+    };
+    let queue_chain_tokens = |d: &super::mtp::BatchedMtpDrafter<'_>, toks: &[i32]| {
+        let sg = d.executor().mtp_single_graph.as_ref().unwrap();
+        let bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+        mock::queue_download_contents(sg.chain_tokens_out.address(), bytes);
+    };
+    let prev_drafts = [10, 11, 12, 13];
+
+    for absorb_rows in 1..=3usize {
+        let emitted: Vec<i32> = (0..absorb_rows as i32).map(|i| 10 + i).collect();
+        let accepted = super::mtp::Accepted {
+            count: absorb_rows - 1,
+            bonus: *emitted.last().unwrap(),
+            emitted,
+        };
+        queue_chain_tokens(&drafter, &[30, 31, 32, 33]);
+        mock::clear_launches();
+        drafter
+            .draft_next_round(
+                &[super::mtp::DraftNextInput {
+                    request: slot,
+                    accepted: &accepted,
+                    drafts: &prev_drafts,
+                    verify_multi,
+                }],
+                4,
+            )
+            .unwrap();
+        assert_eq!(
+            drafter.executor().mtp_chain_graphs.len(),
+            absorb_rows,
+            "legacy v3 pack must capture distinct Some(absorb_last_row) buckets"
+        );
+        let launches = mock::launches();
+        let v1_launches: Vec<_> = launches
+            .iter()
+            .filter(|l| l.name == topk_cuda::CHAIN_LINK_KERNEL)
+            .collect();
+        assert_eq!(v1_launches.len(), 8);
+        assert_eq!(v1_launches[0].arguments.len(), 22);
+        assert_eq!(v1_launches[0].arguments[16], (absorb_rows - 1) as u64);
+        assert!(
+            launches
+                .iter()
+                .all(|l| l.name != topk_cuda::CHAIN_LINK_V2_KERNEL),
+            "legacy v3 pack must never launch v2"
+        );
+        // First mtp_hidden_norm after absorb uses first_row = absorb_rows - 1 in legacy v1.
+        let chain_start = launches
+            .iter()
+            .position(|l| l.name == topk_cuda::CHAIN_LINK_KERNEL)
+            .unwrap();
+        let first_chain_norm = launches[chain_start..]
+            .iter()
+            .find(|l| l.name == "mtp_hidden_norm_kernel")
+            .expect("chain mtp_hidden_norm launch");
+        assert_eq!(first_chain_norm.arguments[5], (absorb_rows - 1) as u64);
+    }
+
+    // Replaying an already-captured absorb_rows=2 bucket reuses its Some(1) graph with 0 captures.
+    let accepted = super::mtp::Accepted {
+        count: 1,
+        bonus: 11,
+        emitted: vec![10, 11],
+    };
+    queue_chain_tokens(&drafter, &[40, 41, 42, 43]);
+    mock::clear_calls();
+    drafter
+        .draft_next_round(
+            &[super::mtp::DraftNextInput {
+                request: slot,
+                accepted: &accepted,
+                drafts: &prev_drafts,
+                verify_multi,
+            }],
+            4,
+        )
+        .unwrap();
+    assert_eq!(drafter.executor().mtp_chain_graphs.len(), 3);
+    assert_eq!(
+        mock::calls()
+            .iter()
+            .filter(|op| **op == Operation::StreamBeginCapture)
+            .count(),
+        0
+    );
+}

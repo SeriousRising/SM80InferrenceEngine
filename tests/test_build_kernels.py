@@ -465,17 +465,51 @@ class MarlinKernelBuildTest(unittest.TestCase):
             compiler.chmod(0o755)
             manifest = build_topk_cuda(root / "out", str(compiler))
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
-            self.assertEqual(len(manifest["kernels"]), 3)
+            self.assertEqual(len(manifest["kernels"]), 4)
             by_name = {kernel["name"]: kernel for kernel in manifest["kernels"]}
             self.assertEqual(
                 set(by_name),
-                {"lm_topk_split_cuda", "lm_topk_merge_cuda", "mtp_chain_step_link_cuda"},
+                {
+                    "lm_topk_split_cuda",
+                    "lm_topk_merge_cuda",
+                    "mtp_chain_step_link_cuda",
+                    "mtp_chain_step_link_v2_cuda",
+                },
             )
             self.assertEqual(by_name["mtp_chain_step_link_cuda"]["num_warps"], 4)
             self.assertEqual(
                 by_name["mtp_chain_step_link_cuda"]["constexprs"],
                 {"TOPK": 64, "HIDDEN_SIZE": 2560, "HC_STREAMS": 4},
             )
+            self.assertEqual(len(by_name["mtp_chain_step_link_cuda"]["arguments"]), 22)
+            self.assertEqual(by_name["mtp_chain_step_link_v2_cuda"]["num_warps"], 4)
+            self.assertEqual(by_name["mtp_chain_step_link_v2_cuda"]["shared_memory_bytes"], 0)
+            self.assertEqual(
+                by_name["mtp_chain_step_link_v2_cuda"]["constexprs"],
+                {"TOPK": 64, "HIDDEN_SIZE": 2560, "HC_STREAMS": 4},
+            )
+            self.assertEqual(len(by_name["mtp_chain_step_link_v2_cuda"]["arguments"]), 24)
+            self.assertEqual(
+                by_name["mtp_chain_step_link_v2_cuda"]["arguments"][-2:],
+                [
+                    {"name": "absorb_last_row_ptr", "type": "*i32"},
+                    {"name": "streams_a_ptr", "type": "*bf16"},
+                ],
+            )
+            from tools.test_topk_cuda import CHAIN_LINK_V2_CASES
+
+            greedy_rows = {
+                c["absorb_last_row"]
+                for c in CHAIN_LINK_V2_CASES
+                if c["step_idx"] == 0 and c["src_row"] == -1 and c["is_greedy"] == 1 and c["advance"] == 1
+            }
+            sampled_rows = {
+                c["absorb_last_row"]
+                for c in CHAIN_LINK_V2_CASES
+                if c["step_idx"] == 0 and c["src_row"] == -1 and c["is_greedy"] == 0 and c["advance"] == 1
+            }
+            self.assertEqual(greedy_rows, set(range(7)))
+            self.assertEqual(sampled_rows, set(range(7)))
             for kernel in manifest["kernels"]:
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["hidden_arguments"], [])

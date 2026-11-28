@@ -2181,6 +2181,7 @@ pub(crate) mod mock {
                     "hc_up_repack_w8a16_cuda" => (2, &[]),
                     "hc_up_gated_mix_w8a16_repacked_cuda" => (6, &[5]),
                     "mtp_chain_step_link_cuda" => (22, &[15, 16, 17, 18, 19, 20, 21]),
+                    "mtp_chain_step_link_v2_cuda" => (24, &[15, 16, 17, 18, 19, 20, 21]),
                     "router_sigmoid_top8_align8_e128_k8_cuda"
                     | "router_sigmoid_top8_align16_e128_k8_cuda"
                     | "router_sigmoid_top8_align8_m64_e128_k8_cuda"

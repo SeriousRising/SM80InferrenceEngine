@@ -2905,11 +2905,13 @@ struct GraphKey {
     marlin_dense_fast_decode: bool,
 }
 
-/// Wave Q24 (`--mtp-single-graph`): bucket key for a captured single-request chained
-/// MTP drafter graph (`absorb_last_row` + `draft_count` + greedy/sampled + QSA bucket).
+/// Wave Q24 + Q29 (`--mtp-single-graph`): bucket key for a captured single-request chained
+/// MTP drafter graph. `absorb_last_row` is `None` when `mtp_chain_step_link_v2_cuda` is
+/// loaded (collapsing all absorb lengths into 1 graph per QSA bucket via device-side
+/// `absorb_last_row` + `streams_a` row-0 copy) and `Some(row)` for legacy `v1` packs.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct MtpChainGraphKey {
-    absorb_last_row: u32,
+    absorb_last_row: Option<u32>,
     draft_count: u32,
     is_greedy: bool,
     qsa_splits: u32,
@@ -2926,12 +2928,14 @@ const MTP_SINGLE_GRAPH_MAX_STEPS: usize = 8;
 /// greedy/sampled and all QSA split/length buckets so steady-state splits=16 is never starved).
 const MAX_MTP_CHAIN_GRAPH_BUCKETS: usize = 384;
 
-/// Persistent GPU 1 tables and I/O buffers for `--mtp-single-graph` (Wave Q24).
+/// Persistent GPU 1 tables and I/O buffers for `--mtp-single-graph` (Wave Q24 + Q29).
 /// Allocated ONLY when `options.mtp_head && options.mtp_single_graph` (0 B when off).
 struct MtpSingleGraphState<'ctx> {
     vocab_len: usize,
     pre_normed_embed: DeviceBuffer<'ctx, u16>,
     vocab_to_local_lut: DeviceBuffer<'ctx, i32>,
+    absorb_last_row: DeviceBuffer<'ctx, i32>,
+    staged_absorb_last_row: PinnedBuffer<'ctx, i32>,
     uniform_u: DeviceBuffer<'ctx, f64>,
     staged_uniform_u: PinnedBuffer<'ctx, f64>,
     sampling_params: DeviceBuffer<'ctx, f32>,
@@ -2949,6 +2953,7 @@ impl<'ctx> MtpSingleGraphState<'ctx> {
     fn device_bytes(vocab_len: usize) -> usize {
         vocab_len * HIDDEN_SIZE * size_of::<u16>()
             + VOCAB_SIZE * size_of::<i32>()
+            + size_of::<i32>()
             + MTP_SINGLE_GRAPH_MAX_STEPS * size_of::<f64>()
             + 4 * size_of::<f32>()
             + 2 * MTP_SINGLE_GRAPH_MAX_STEPS * size_of::<i32>()
@@ -2999,6 +3004,8 @@ impl<'ctx> MtpSingleGraphState<'ctx> {
             vocab_len,
             pre_normed_embed,
             vocab_to_local_lut,
+            absorb_last_row: ctx.allocate(1)?,
+            staged_absorb_last_row: ctx.allocate_pinned(1)?,
             uniform_u: ctx.allocate(MTP_SINGLE_GRAPH_MAX_STEPS)?,
             staged_uniform_u: ctx.allocate_pinned(MTP_SINGLE_GRAPH_MAX_STEPS)?,
             sampling_params: ctx.allocate(4)?,
@@ -5426,7 +5433,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mtp_single_graph = if mtp_single_graph_enabled {
             if !topk_cuda
                 .as_ref()
-                .is_some_and(topk_cuda::TopkCudaBackend::has_chain_link)
+                .is_some_and(|b| b.has_chain_link() || b.has_chain_link_v2())
             {
                 return Err(ExecutorError::Manifest(format!(
                     "--mtp-single-graph requires `{}` in the topk_cuda kernel pack (rebuild topk_cuda)",
@@ -8699,7 +8706,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             && self
                 .topk_cuda
                 .as_ref()
-                .is_some_and(topk_cuda::TopkCudaBackend::has_chain_link)
+                .is_some_and(|b| b.has_chain_link() || b.has_chain_link_v2())
     }
 
     /// QSA decode graph-bucket tuple `(splits, scores_tokens, selector, decode_cuda)`
@@ -8738,7 +8745,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
     }
 
-    /// Enqueues the entire chained MTP loop (`draft_count` `mtp_chain_step_link_cuda`
+    /// Enqueues the entire chained MTP loop (`draft_count` `mtp_chain_step_link[_v2]_cuda`
     /// calls interleaved with `draft_count - 1` `mtp_hidden_norm` + `launch_step(1)`
     /// calls) on `self.stream`. Capture-safe: no allocations, syncs, or host reads.
     fn launch_mtp_chain_steps(&self, key: MtpChainGraphKey) -> Result<(), ExecutorError> {
@@ -8747,12 +8754,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             .as_ref()
             .expect("mtp_single_graph state");
         let topk_cuda = self.topk_cuda.as_ref().expect("topk_cuda backend");
-        let link_fn = topk_cuda
-            .chain_link_function()
-            .expect("mtp_chain_step_link_cuda");
-        let link_cfg = topk_cuda
-            .chain_link_config()
-            .expect("mtp_chain_step_link_cuda config");
         let qsa = self.qsa.as_ref().expect("QSA scratch");
         let id_map = self.tensor("lm_head.sm80_w8a16_id_map")?.as_arg();
         let (topk_vals_arg, topk_ids_arg) = match &self.topk {
@@ -8768,45 +8769,99 @@ impl<'ctx> Layer0Executor<'ctx> {
         let vocab_len_i32 = sg.vocab_len as i32;
         let draft_count = key.draft_count;
         for step_idx in 0..draft_count {
-            let src_row = if step_idx == 0 {
-                key.absorb_last_row as i32
-            } else {
-                0
-            };
             let advance_step = i32::from(step_idx + 1 < draft_count);
-            let link_args = [
-                topk_vals_arg.clone(),
-                topk_ids_arg.clone(),
-                self.scratch.head_argmax.as_arg(),
-                id_map.clone(),
-                sg.uniform_u.as_arg(),
-                sg.sampling_params.as_arg(),
-                sg.vocab_to_local_lut.as_arg(),
-                sg.pre_normed_embed.as_arg(),
-                self.scratch.attn_input.as_arg(),
-                self.scratch.pending_injection.as_arg(),
-                qsa.positions.as_arg(),
-                sg.chain_tokens_out.as_arg(),
-                sg.chain_topk_vals_out.as_arg(),
-                sg.chain_topk_ids_out.as_arg(),
-                sg.chain_argmax_out.as_arg(),
-                (step_idx as i32).into(),
-                src_row.into(),
-                is_greedy_i32.into(),
-                mapped_i32.into(),
-                vocab_size_i32.into(),
-                vocab_len_i32.into(),
-                advance_step.into(),
-            ];
-            self.timed(
-                || topk_cuda::CHAIN_LINK_KERNEL.to_owned(),
-                || Ok(self.stream.launch(link_fn, link_cfg, &link_args)?),
-            )?;
+            match key.absorb_last_row {
+                None => {
+                    let link_fn = topk_cuda
+                        .chain_link_v2_function()
+                        .expect("mtp_chain_step_link_v2_cuda");
+                    let link_cfg = topk_cuda
+                        .chain_link_v2_config()
+                        .expect("mtp_chain_step_link_v2_cuda config");
+                    let src_row: i32 = if step_idx == 0 { -1 } else { 0 };
+                    let link_args = [
+                        topk_vals_arg.clone(),
+                        topk_ids_arg.clone(),
+                        self.scratch.head_argmax.as_arg(),
+                        id_map.clone(),
+                        sg.uniform_u.as_arg(),
+                        sg.sampling_params.as_arg(),
+                        sg.vocab_to_local_lut.as_arg(),
+                        sg.pre_normed_embed.as_arg(),
+                        self.scratch.attn_input.as_arg(),
+                        self.scratch.pending_injection.as_arg(),
+                        qsa.positions.as_arg(),
+                        sg.chain_tokens_out.as_arg(),
+                        sg.chain_topk_vals_out.as_arg(),
+                        sg.chain_topk_ids_out.as_arg(),
+                        sg.chain_argmax_out.as_arg(),
+                        (step_idx as i32).into(),
+                        src_row.into(),
+                        is_greedy_i32.into(),
+                        mapped_i32.into(),
+                        vocab_size_i32.into(),
+                        vocab_len_i32.into(),
+                        advance_step.into(),
+                        sg.absorb_last_row.as_arg(),
+                        self.scratch.streams_a.as_arg(),
+                    ];
+                    self.timed(
+                        || topk_cuda::CHAIN_LINK_V2_KERNEL.to_owned(),
+                        || Ok(self.stream.launch(link_fn, link_cfg, &link_args)?),
+                    )?;
+                }
+                Some(absorb_last_row) => {
+                    let link_fn = topk_cuda
+                        .chain_link_function()
+                        .expect("mtp_chain_step_link_cuda");
+                    let link_cfg = topk_cuda
+                        .chain_link_config()
+                        .expect("mtp_chain_step_link_cuda config");
+                    let src_row = if step_idx == 0 {
+                        absorb_last_row as i32
+                    } else {
+                        0
+                    };
+                    let link_args = [
+                        topk_vals_arg.clone(),
+                        topk_ids_arg.clone(),
+                        self.scratch.head_argmax.as_arg(),
+                        id_map.clone(),
+                        sg.uniform_u.as_arg(),
+                        sg.sampling_params.as_arg(),
+                        sg.vocab_to_local_lut.as_arg(),
+                        sg.pre_normed_embed.as_arg(),
+                        self.scratch.attn_input.as_arg(),
+                        self.scratch.pending_injection.as_arg(),
+                        qsa.positions.as_arg(),
+                        sg.chain_tokens_out.as_arg(),
+                        sg.chain_topk_vals_out.as_arg(),
+                        sg.chain_topk_ids_out.as_arg(),
+                        sg.chain_argmax_out.as_arg(),
+                        (step_idx as i32).into(),
+                        src_row.into(),
+                        is_greedy_i32.into(),
+                        mapped_i32.into(),
+                        vocab_size_i32.into(),
+                        vocab_len_i32.into(),
+                        advance_step.into(),
+                    ];
+                    self.timed(
+                        || topk_cuda::CHAIN_LINK_KERNEL.to_owned(),
+                        || Ok(self.stream.launch(link_fn, link_cfg, &link_args)?),
+                    )?;
+                }
+            }
             if step_idx + 1 < draft_count {
-                let first_row = if step_idx == 0 {
-                    key.absorb_last_row as u64
-                } else {
-                    0u64
+                let first_row = match key.absorb_last_row {
+                    None => 0u64,
+                    Some(row) => {
+                        if step_idx == 0 {
+                            row as u64
+                        } else {
+                            0u64
+                        }
+                    }
                 };
                 self.launch(
                     "mtp_hidden_norm",
@@ -8962,9 +9017,22 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.head_topk.set(!is_greedy);
         self.record_kernel_timing.set(false);
 
+        let use_chain_link_v2 = self
+            .topk_cuda
+            .as_ref()
+            .is_some_and(topk_cuda::TopkCudaBackend::has_chain_link_v2);
         let run_result = (|| -> Result<MtpSingleGraphRound, ExecutorError> {
             let stage_started = Instant::now();
             let staged_absorb = self.stage_inputs(&absorb_decode)?;
+            if use_chain_link_v2 {
+                let sg = self
+                    .mtp_single_graph
+                    .as_mut()
+                    .expect("mtp_single_graph state");
+                sg.staged_absorb_last_row.as_mut_slice()?[0] = (absorb_rows - 1) as i32;
+                self.stream
+                    .copy_from_host_async(&sg.staged_absorb_last_row, &sg.absorb_last_row)?;
+            }
             if let Some(sampling) = sampling_opt {
                 let sg = self
                     .mtp_single_graph
@@ -9032,7 +9100,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             let (qsa_splits, qsa_scores_tokens, qsa_selector, qsa_decode_cuda) = last_bucket;
             let chain_key = MtpChainGraphKey {
-                absorb_last_row: (absorb_rows - 1) as u32,
+                absorb_last_row: if use_chain_link_v2 {
+                    None
+                } else {
+                    Some((absorb_rows - 1) as u32)
+                },
                 draft_count: draft_count as u32,
                 is_greedy,
                 qsa_splits,

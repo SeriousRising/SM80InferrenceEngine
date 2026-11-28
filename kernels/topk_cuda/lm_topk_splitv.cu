@@ -279,19 +279,10 @@ constexpr int CHAIN_LINK_THREADS = 128;
 constexpr int CHAIN_HIDDEN_SIZE = 2560;
 constexpr int CHAIN_HC_STREAMS = 4;
 constexpr int CHAIN_VEC_COUNT = (CHAIN_HIDDEN_SIZE * 2) / 16;
+constexpr int CHAIN_HC_WIDTH = CHAIN_HC_STREAMS * CHAIN_HIDDEN_SIZE;
+constexpr int CHAIN_HC_VEC_COUNT = (CHAIN_HC_WIDTH * 2) / 16;
 
-} // namespace
-
-// Stage 3 (Wave Q24, --mtp-single-graph): On-device MTP chain step link.
-// Grid: (1, 1, 1), Block: (128, 1, 1), 0 B dynamic smem, 0 B local stack/spills.
-//
-// Reads the current step's argmax (and top-64 candidates when is_greedy == 0),
-// selects the next draft token matching runtime/src/executor/sample.rs (f64 softmax
-// + top-k + top-p nucleus + inverse-CDF), records step outputs into fixed chain
-// output buffers, and (when advance_step != 0) copies the pre-normed BF16 embedding
-// row into scratch.attn_input, zeroes scratch.pending_injection[0..4], and advances
-// qsa_positions[0] in place for the next chained step inside the same CUDA graph.
-extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_step_link_cuda(
+__device__ __forceinline__ void mtp_chain_step_link_impl(
     const float* __restrict__ topk_vals_ptr,
     const int32_t* __restrict__ topk_ids_ptr,
     const int32_t* __restrict__ argmax_id_ptr,
@@ -308,7 +299,7 @@ extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_st
     int32_t* __restrict__ chain_topk_ids_out_ptr,
     int32_t* __restrict__ chain_argmax_out_ptr,
     int32_t step_idx,
-    int32_t src_row,
+    int32_t eff_src_row,
     int32_t is_greedy,
     int32_t mapped,
     int32_t vocab_size,
@@ -322,8 +313,8 @@ extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_st
   __shared__ int32_t s_picked_id;
 
   if (is_greedy == 0 && tid < TOPK) {
-    const float v = topk_vals_ptr[static_cast<size_t>(src_row) * TOPK + tid];
-    int32_t id = topk_ids_ptr[static_cast<size_t>(src_row) * TOPK + tid];
+    const float v = topk_vals_ptr[static_cast<size_t>(eff_src_row) * TOPK + tid];
+    int32_t id = topk_ids_ptr[static_cast<size_t>(eff_src_row) * TOPK + tid];
     if (mapped != 0 && id >= 0 && id < vocab_len) {
       id = id_map_ptr[id];
     }
@@ -333,7 +324,7 @@ extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_st
   __syncthreads();
 
   if (tid == 0) {
-    const int32_t argmax_id = argmax_id_ptr[src_row];
+    const int32_t argmax_id = argmax_id_ptr[eff_src_row];
     int32_t picked_id = argmax_id;
     if (is_greedy == 0) {
       const float top_f32 = s_vals[0];
@@ -392,7 +383,7 @@ extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_st
     chain_argmax_out_ptr[step_idx] = argmax_id;
     if (advance_step != 0) {
       if (step_idx == 0) {
-        qsa_positions_ptr[0] = qsa_positions_ptr[src_row] + 1;
+        qsa_positions_ptr[0] = qsa_positions_ptr[eff_src_row] + 1;
       } else {
         qsa_positions_ptr[0] = qsa_positions_ptr[0] + 1;
       }
@@ -422,6 +413,134 @@ extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_st
     }
     if (tid < CHAIN_HC_STREAMS) {
       pending_injection_out_ptr[tid] = 0;
+    }
+  }
+}
+
+} // namespace
+
+// Stage 3 (Wave Q24, --mtp-single-graph): On-device MTP chain step link.
+// Grid: (1, 1, 1), Block: (128, 1, 1), 0 B dynamic smem, 0 B local stack/spills.
+//
+// Reads the current step's argmax (and top-64 candidates when is_greedy == 0),
+// selects the next draft token matching runtime/src/executor/sample.rs (f64 softmax
+// + top-k + top-p nucleus + inverse-CDF), records step outputs into fixed chain
+// output buffers, and (when advance_step != 0) copies the pre-normed BF16 embedding
+// row into scratch.attn_input, zeroes scratch.pending_injection[0..4], and advances
+// qsa_positions[0] in place for the next chained step inside the same CUDA graph.
+extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_step_link_cuda(
+    const float* __restrict__ topk_vals_ptr,
+    const int32_t* __restrict__ topk_ids_ptr,
+    const int32_t* __restrict__ argmax_id_ptr,
+    const int32_t* __restrict__ id_map_ptr,
+    const double* __restrict__ uniform_u_ptr,
+    const float* __restrict__ sampling_params_ptr,
+    const int32_t* __restrict__ vocab_to_local_ptr,
+    const uint16_t* __restrict__ pre_normed_embed_ptr,
+    uint16_t* __restrict__ attn_input_out_ptr,
+    uint16_t* __restrict__ pending_injection_out_ptr,
+    int32_t* __restrict__ qsa_positions_ptr,
+    int32_t* __restrict__ chain_tokens_out_ptr,
+    float* __restrict__ chain_topk_vals_out_ptr,
+    int32_t* __restrict__ chain_topk_ids_out_ptr,
+    int32_t* __restrict__ chain_argmax_out_ptr,
+    int32_t step_idx,
+    int32_t src_row,
+    int32_t is_greedy,
+    int32_t mapped,
+    int32_t vocab_size,
+    int32_t vocab_len,
+    int32_t advance_step) {
+  mtp_chain_step_link_impl(
+      topk_vals_ptr,
+      topk_ids_ptr,
+      argmax_id_ptr,
+      id_map_ptr,
+      uniform_u_ptr,
+      sampling_params_ptr,
+      vocab_to_local_ptr,
+      pre_normed_embed_ptr,
+      attn_input_out_ptr,
+      pending_injection_out_ptr,
+      qsa_positions_ptr,
+      chain_tokens_out_ptr,
+      chain_topk_vals_out_ptr,
+      chain_topk_ids_out_ptr,
+      chain_argmax_out_ptr,
+      step_idx,
+      src_row,
+      is_greedy,
+      mapped,
+      vocab_size,
+      vocab_len,
+      advance_step);
+}
+
+// Stage 3b (Wave Q29, --mtp-single-graph): Device-indirected MTP chain step link.
+// Grid: (1, 1, 1), Block: (128, 1, 1), 0 B dynamic smem, 0 B local stack/spills.
+//
+// Resolves `eff_src_row = (step_idx == 0 && src_row < 0) ? absorb_last_row_ptr[0] : src_row`
+// on device and, when advancing from step 0 with `eff_src_row > 0`, copies row `eff_src_row`
+// of `streams_a` (HC_WIDTH = 4 * 2560 BF16 = 20480 B = 1280 uint4s) into row 0 so the
+// following `mtp_hidden_norm` always reads row 0 and a single captured chain graph serves
+// every absorb length.
+extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_step_link_v2_cuda(
+    const float* __restrict__ topk_vals_ptr,
+    const int32_t* __restrict__ topk_ids_ptr,
+    const int32_t* __restrict__ argmax_id_ptr,
+    const int32_t* __restrict__ id_map_ptr,
+    const double* __restrict__ uniform_u_ptr,
+    const float* __restrict__ sampling_params_ptr,
+    const int32_t* __restrict__ vocab_to_local_ptr,
+    const uint16_t* __restrict__ pre_normed_embed_ptr,
+    uint16_t* __restrict__ attn_input_out_ptr,
+    uint16_t* __restrict__ pending_injection_out_ptr,
+    int32_t* __restrict__ qsa_positions_ptr,
+    int32_t* __restrict__ chain_tokens_out_ptr,
+    float* __restrict__ chain_topk_vals_out_ptr,
+    int32_t* __restrict__ chain_topk_ids_out_ptr,
+    int32_t* __restrict__ chain_argmax_out_ptr,
+    int32_t step_idx,
+    int32_t src_row,
+    int32_t is_greedy,
+    int32_t mapped,
+    int32_t vocab_size,
+    int32_t vocab_len,
+    int32_t advance_step,
+    const int32_t* __restrict__ absorb_last_row_ptr,
+    uint16_t* __restrict__ streams_a_ptr) {
+  const int32_t eff_src_row =
+      (step_idx == 0 && src_row < 0) ? absorb_last_row_ptr[0] : src_row;
+  mtp_chain_step_link_impl(
+      topk_vals_ptr,
+      topk_ids_ptr,
+      argmax_id_ptr,
+      id_map_ptr,
+      uniform_u_ptr,
+      sampling_params_ptr,
+      vocab_to_local_ptr,
+      pre_normed_embed_ptr,
+      attn_input_out_ptr,
+      pending_injection_out_ptr,
+      qsa_positions_ptr,
+      chain_tokens_out_ptr,
+      chain_topk_vals_out_ptr,
+      chain_topk_ids_out_ptr,
+      chain_argmax_out_ptr,
+      step_idx,
+      eff_src_row,
+      is_greedy,
+      mapped,
+      vocab_size,
+      vocab_len,
+      advance_step);
+  if (step_idx == 0 && advance_step != 0 && eff_src_row > 0) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const uint4* __restrict__ src_streams = reinterpret_cast<const uint4*>(
+        streams_a_ptr + static_cast<size_t>(eff_src_row) * CHAIN_HC_WIDTH);
+    uint4* __restrict__ dst_streams = reinterpret_cast<uint4*>(streams_a_ptr);
+    for (int i = tid; i < CHAIN_HC_VEC_COUNT; i += CHAIN_LINK_THREADS) {
+      dst_streams[i] = src_streams[i];
     }
   }
 }

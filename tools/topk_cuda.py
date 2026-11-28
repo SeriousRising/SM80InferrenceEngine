@@ -64,6 +64,11 @@ CHAIN_LINK_ARGUMENTS = [
     ("advance_step", "i32"),
 ]
 
+CHAIN_LINK_V2_ARGUMENTS = CHAIN_LINK_ARGUMENTS + [
+    ("absorb_last_row_ptr", "*i32"),
+    ("streams_a_ptr", "*bf16"),
+]
+
 
 def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
     return [{"name": name, "type": kind} for name, kind in values]
@@ -128,6 +133,23 @@ def build_topk_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
             "name": "mtp_chain_step_link_cuda",
             "entry_symbol": "mtp_chain_step_link_cuda",
             "arguments": arguments(CHAIN_LINK_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {
+                "TOPK": TOPK_CANDIDATES,
+                "HIDDEN_SIZE": CHAIN_HIDDEN_SIZE,
+                "HC_STREAMS": CHAIN_HC_STREAMS,
+            },
+            "num_warps": CHAIN_LINK_WARPS,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(1, 1, 1)",
+            "cubin": "lm_topk_splitv.cubin",
+            "sha256": digest,
+        },
+        {
+            "name": "mtp_chain_step_link_v2_cuda",
+            "entry_symbol": "mtp_chain_step_link_v2_cuda",
+            "arguments": arguments(CHAIN_LINK_V2_ARGUMENTS),
             "hidden_arguments": [],
             "constexprs": {
                 "TOPK": TOPK_CANDIDATES,

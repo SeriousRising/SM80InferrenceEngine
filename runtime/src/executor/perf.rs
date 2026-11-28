@@ -147,7 +147,8 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "lm_topk"
         | "lm_topk_split_cuda"
         | "lm_topk_merge_cuda"
-        | "mtp_chain_step_link_cuda" => "final_head",
+        | "mtp_chain_step_link_cuda"
+        | "mtp_chain_step_link_v2_cuda" => "final_head",
         _ => "other",
     }
 }
@@ -763,6 +764,8 @@ mod tests {
         }
         assert_eq!(classify_kernel("ple_short_conv"), "ple");
         assert_eq!(classify_kernel("lm_argmax"), "final_head");
+        assert_eq!(classify_kernel("mtp_chain_step_link_cuda"), "final_head");
+        assert_eq!(classify_kernel("mtp_chain_step_link_v2_cuda"), "final_head");
         assert_eq!(classify_kernel("bf16_gemm"), "other");
         assert_eq!(classify_kernel("something_new"), "other");
     }
