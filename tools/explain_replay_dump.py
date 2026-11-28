@@ -114,8 +114,20 @@ def _expert_contributions(reference, x: np.ndarray, indices, weights) -> dict[in
     contributions = {}
     for index, weight in zip(indices, weights, strict=True):
         expert = reference.experts.get(int(index))
-        w13 = dequantize_nvfp4(expert.w13_packed, expert.w13_scales, expert.w13_gate_global_scale)
-        gate, up = np.split(_linear(x, w13), 2)
+        half = expert.w13_packed.shape[0] // 2
+        up_global = (
+            expert.w13_gate_global_scale
+            if expert.w13_up_global_scale is None
+            else expert.w13_up_global_scale
+        )
+        w_gate = dequantize_nvfp4(
+            expert.w13_packed[:half], expert.w13_scales[:half], expert.w13_gate_global_scale
+        )
+        w_up = dequantize_nvfp4(
+            expert.w13_packed[half:], expert.w13_scales[half:], up_global
+        )
+        gate = _linear(x, w_gate)
+        up = _linear(x, w_up)
         w2 = dequantize_nvfp4(expert.w2_packed, expert.w2_scales, expert.w2_global_scale)
         contributions[int(index)] = float(weight) * _linear(_silu(gate) * up, w2)
     return contributions

@@ -301,6 +301,42 @@ fn kernels() -> Directory {
     directory
 }
 
+fn kernels_with_dual_scale(dual_w13_global_scale: bool) -> Directory {
+    if !dual_w13_global_scale {
+        return kernels();
+    }
+    let directory = Directory::new();
+    let mut doc: serde_json::Value = serde_json::from_str(REAL_MANIFEST).unwrap();
+    for kernel in doc["kernels"].as_array_mut().unwrap() {
+        let is_gate_up = kernel["name"].as_str() == Some("nvfp4_gate_up");
+        if is_gate_up {
+            kernel["constexprs"]["dual_w13_global_scale"] = serde_json::json!(1);
+        }
+        let cubin = kernel["cubin"].as_str().unwrap().to_owned();
+        let image = format!("mock cubin for {cubin}");
+        kernel["sha256"] = serde_json::json!(digest_hex(sha256(image.as_bytes()).as_bytes()));
+        std::fs::write(directory.0.join(&cubin), &image).unwrap();
+        if let Some(variants) = kernel.get_mut("variants").and_then(|v| v.as_array_mut()) {
+            for variant in variants {
+                if is_gate_up {
+                    variant["constexprs"]["dual_w13_global_scale"] = serde_json::json!(1);
+                }
+                let vcubin = variant["cubin"].as_str().unwrap().to_owned();
+                let vimage = format!("mock cubin for {vcubin}");
+                variant["sha256"] =
+                    serde_json::json!(digest_hex(sha256(vimage.as_bytes()).as_bytes()));
+                std::fs::write(directory.0.join(&vcubin), &vimage).unwrap();
+            }
+        }
+    }
+    std::fs::write(
+        directory.0.join("manifest.json"),
+        serde_json::to_string_pretty(&doc).unwrap(),
+    )
+    .unwrap();
+    directory
+}
+
 fn marlin_kernels() -> Directory {
     marlin_kernels_with_dual_scale(true)
 }
@@ -27353,6 +27389,233 @@ fn marlin_dual_and_legacy_global_scale_contract_and_guards() {
             "unexpected mismatch error: {mismatch}"
         );
     }
+}
+
+#[test]
+fn triton_and_hybrid_dual_w13_global_scale_guards() {
+    let make_package = |unequal: bool| -> Vec<u8> {
+        let tensors: Vec<_> = TENSOR_SPECS
+            .iter()
+            .map(|spec| {
+                if spec.name == "mlp.experts.w13_weight_scale_2" {
+                    let mut payload = Vec::with_capacity(marlin::EXPERTS * 8);
+                    for expert in 0..marlin::EXPERTS {
+                        let gate = 0.25_f32 + (expert as f32) * 1e-4;
+                        let up = if unequal && expert == 7 {
+                            gate / 0.3665_f32
+                        } else if unequal && expert == 42 {
+                            gate / 3.5657_f32
+                        } else {
+                            gate
+                        };
+                        payload.extend_from_slice(&gate.to_le_bytes());
+                        payload.extend_from_slice(&up.to_le_bytes());
+                    }
+                    (
+                        format!("layers.0.{}", spec.name),
+                        spec.dtype,
+                        vec![marlin::EXPERTS as u64, 2],
+                        payload,
+                    )
+                } else {
+                    let shape = vec![1];
+                    let width = spec.dtype.byte_width() as usize;
+                    (
+                        format!("layers.0.{}", spec.name),
+                        spec.dtype,
+                        shape,
+                        vec![0; width],
+                    )
+                }
+            })
+            .collect();
+        build_package(&tensors, &["shape gdn_decode 0 1 16 4".to_owned()])
+    };
+
+    let ctx = context();
+    let layer0_legacy = kernels_with_dual_scale(false);
+    let layer0_dual = kernels_with_dual_scale(true);
+    let marlin_dual = marlin_kernels_with_dual_scale(true);
+    let marlin_legacy = marlin_kernels_with_dual_scale(false);
+    let equal_pkg = make_package(false);
+    let unequal_pkg = make_package(true);
+
+    // a) MoeBackend::Triton + legacy layer0 pack + unequal w13_weight_scale_2 -> rejected.
+    let triton_legacy_err = load_with(
+        &ctx,
+        &unequal_pkg,
+        &layer0_legacy,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Triton,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("legacy layer0 Triton pack must reject unequal w13_weight_scale_2");
+    assert!(
+        matches!(
+            triton_legacy_err,
+            ExecutorError::Manifest(ref msg)
+                if msg.contains("unequal gate/up w13_weight_scale_2")
+                    && msg.contains("layer0 Triton kernel pack")
+        ),
+        "unexpected error: {triton_legacy_err}"
+    );
+
+    // b) MoeBackend::Triton + dual-scale layer0 pack + unequal w13_weight_scale_2 -> accepted.
+    let _triton_dual_ok = load_with(
+        &ctx,
+        &unequal_pkg,
+        &layer0_dual,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Triton,
+            ..ExecutorOptions::default()
+        },
+    )
+    .expect("dual-scale layer0 Triton pack must accept unequal w13_weight_scale_2");
+
+    // c) MoeBackend::MarlinHybrid + dual marlin_moe + legacy layer0 + unequal -> rejected.
+    let hybrid_legacy_layer0_err = load_with(
+        &ctx,
+        &unequal_pkg,
+        &layer0_legacy,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::MarlinHybrid,
+            marlin_kernels: Some(marlin_dual.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("MarlinHybrid with legacy layer0 pack must reject unequal w13_weight_scale_2");
+    assert!(
+        matches!(
+            hybrid_legacy_layer0_err,
+            ExecutorError::Manifest(ref msg)
+                if msg.contains("unequal gate/up w13_weight_scale_2")
+                    && msg.contains("layer0 Triton kernel pack")
+        ),
+        "unexpected error: {hybrid_legacy_layer0_err}"
+    );
+
+    // Also verify MarlinHybrid + legacy marlin_moe + dual layer0 + unequal -> rejected by Marlin check.
+    let hybrid_legacy_marlin_err = load_with(
+        &ctx,
+        &unequal_pkg,
+        &layer0_dual,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::MarlinHybrid,
+            marlin_kernels: Some(marlin_legacy.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("MarlinHybrid with legacy marlin_moe pack must reject unequal w13_weight_scale_2");
+    assert!(
+        matches!(
+            hybrid_legacy_marlin_err,
+            ExecutorError::Manifest(ref msg)
+                if msg.contains("unequal gate/up w13_weight_scale_2")
+                    && msg.contains("marlin_moe")
+        ),
+        "unexpected error: {hybrid_legacy_marlin_err}"
+    );
+
+    // d) MoeBackend::MarlinHybrid + dual marlin_moe + dual layer0 + unequal -> accepted.
+    let _hybrid_dual_ok = load_with(
+        &ctx,
+        &unequal_pkg,
+        &layer0_dual,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::MarlinHybrid,
+            marlin_kernels: Some(marlin_dual.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .expect(
+        "MarlinHybrid with both dual-scale marlin_moe and layer0 packs must accept unequal scales",
+    );
+
+    // e) MoeBackend::Triton + legacy layer0 pack + EQUAL w13_weight_scale_2 -> still accepted.
+    let _triton_equal_ok = load_with(
+        &ctx,
+        &equal_pkg,
+        &layer0_legacy,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Triton,
+            ..ExecutorOptions::default()
+        },
+    )
+    .expect("legacy layer0 Triton pack must remain backward-compatible for equal-scale packages");
+
+    // Mixed (default=1, variant missing) and invalid (value=2) dual_w13_global_scale on
+    // nvfp4_gate_up are rejected by manifest validation.
+    let mixed_dir = kernels_with_dual_scale(true);
+    let mut mixed_doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(mixed_dir.0.join("manifest.json")).unwrap())
+            .unwrap();
+    let gate_up = mixed_doc["kernels"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|k| k["name"].as_str() == Some("nvfp4_gate_up"))
+        .unwrap();
+    gate_up["variants"][0]["constexprs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("dual_w13_global_scale");
+    std::fs::write(
+        mixed_dir.0.join("manifest.json"),
+        serde_json::to_string_pretty(&mixed_doc).unwrap(),
+    )
+    .unwrap();
+    let mixed_err = load_with(
+        &ctx,
+        &equal_pkg,
+        &mixed_dir,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Triton,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("mixed dual_w13_global_scale across nvfp4_gate_up builds must be rejected");
+    assert!(
+        matches!(mixed_err, ExecutorError::Manifest(ref msg) if msg.contains("mixed dual_w13_global_scale")),
+        "unexpected mixed error: {mixed_err}"
+    );
+
+    let invalid_dir = kernels_with_dual_scale(true);
+    let mut invalid_doc: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(invalid_dir.0.join("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let gate_up = invalid_doc["kernels"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|k| k["name"].as_str() == Some("nvfp4_gate_up"))
+        .unwrap();
+    gate_up["constexprs"]["dual_w13_global_scale"] = serde_json::json!(2);
+    std::fs::write(
+        invalid_dir.0.join("manifest.json"),
+        serde_json::to_string_pretty(&invalid_doc).unwrap(),
+    )
+    .unwrap();
+    let invalid_err = load_with(
+        &ctx,
+        &equal_pkg,
+        &invalid_dir,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Triton,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("invalid dual_w13_global_scale=2 must be rejected");
+    assert!(
+        matches!(invalid_err, ExecutorError::Manifest(ref msg) if msg.contains("invalid dual_w13_global_scale=2")),
+        "unexpected invalid error: {invalid_err}"
+    );
 }
 mod parallel_qsa;
 mod sampling;

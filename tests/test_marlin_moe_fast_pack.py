@@ -410,7 +410,7 @@ void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num
   });
 }
 
-template<int thread_n_blocks>
+template<int thread_n_blocks, int threads = 128>
 void simulate_stock(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num_valid_tokens,
                     int slice_col, float global_scale_gate_f32, float global_scale_up_f32) {
   using scalar_t = nv_bfloat16;
@@ -418,7 +418,6 @@ void simulate_stock(int4* C, int prob_n, const int* sh_block_sorted_ids, int blo
   using c_scalar_t2 = nv_bfloat162;
   using FragS = nv_bfloat162[1];
   constexpr bool m_block_size_8 = true;
-  constexpr int threads = 128;
   constexpr int thread_m_blocks = 1;
   constexpr int tb_n_warps = thread_n_blocks / 4;
   constexpr bool is_a_8bit = false, has_zp = false, dequant_skip_flop = false;
@@ -434,11 +433,13 @@ void simulate_stock(int4* C, int prob_n, const int* sh_block_sorted_ids, int blo
     const int tid = threadIdx.x, lane = tid % 32;
     FragS frag_s[2][4]{}, frag_bias[2][4]{};
     float frag_c[1][4][2][4]{};
-    for (int j = 0; j < 4; ++j) {
-      for (int elem = 0; elem < 4; ++elem) {
-        int row = 2 * (lane % 4) + elem % 2;
-        int col = (tid / 32) * 64 + 16 * j + lane / 4 + 8 * (elem / 2);
-        frag_c[0][j][0][elem] = partials[0][row][col];
+    if (tid / 32 < tb_n_warps) {
+      for (int j = 0; j < 4; ++j) {
+        for (int elem = 0; elem < 4; ++elem) {
+          int row = 2 * (lane % 4) + elem % 2;
+          int col = (tid / 32) * 64 + 16 * j + lane / 4 + 8 * (elem / 2);
+          frag_c[0][j][0][elem] = partials[0][row][col];
+        }
       }
     }
     auto write_result = STOCK_WRITE_RESULT;
@@ -517,7 +518,7 @@ void check(int slices, float gate_scale, float up_scale) {
   }
 }
 
-template<int nblocks>
+template<int nblocks, int threads = 128>
 void check_stock(float gate_scale, float up_scale) {
   constexpr int rows = 8, tile_n = nblocks * 16, n = 3 * tile_n, inter = n / 2;
   int sorted[rows];
@@ -525,7 +526,7 @@ void check_stock(float gate_scale, float up_scale) {
   constexpr uint16_t poison = 0x7fc1;
   for (int valid : {1, 5, 8}) {
     std::vector<uint16_t> raw(rows * 2 * n, poison);
-    simulate_stock<nblocks>(reinterpret_cast<int4*>(raw.data()), n, sorted, valid, 1, gate_scale, up_scale);
+    simulate_stock<nblocks, threads>(reinterpret_cast<int4*>(raw.data()), n, sorted, valid, 1, gate_scale, up_scale);
     for (int row = 0; row < rows * 2; ++row) {
       int tile_row = rows - 1 - row / 2;
       for (int col = 0; col < n; ++col) {
@@ -585,11 +586,15 @@ int main() {
     check<64, 8>(slices, 0.3665f, 1.0f); check<64, 16>(slices, 3.5657f, 1.0f);
     check<64, 8, false>(slices, 0.6875f, 1.875f); check<64, 16, false>(slices, 1.125f, 0.3125f);
   }
-  // 3. Test stock marlin_moe m8 write_result across n64 (nblocks=4) and n128 (nblocks=8).
-  check_stock<4>(0.3665f, 1.0f);
-  check_stock<4>(3.5657f, 1.0f);
-  check_stock<8>(0.3665f, 1.0f);
-  check_stock<8>(3.5657f, 1.0f);
+  // 3. Test stock marlin_moe m8 write_result across all 3 stock GEMMs:
+  //    n64/t128 (nblocks=4, threads=128), n128/t128 (nblocks=8, threads=128),
+  //    and n128/t256 (nblocks=8, threads=256).
+  check_stock<4, 128>(0.3665f, 1.0f);
+  check_stock<4, 128>(3.5657f, 1.0f);
+  check_stock<8, 128>(0.3665f, 1.0f);
+  check_stock<8, 128>(3.5657f, 1.0f);
+  check_stock<8, 256>(0.3665f, 1.0f);
+  check_stock<8, 256>(3.5657f, 1.0f);
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

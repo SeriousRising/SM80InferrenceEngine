@@ -13,7 +13,7 @@ import struct
 import sys
 import tempfile
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -40,6 +40,8 @@ class KernelSpec:
     grid: str
     # False builds with separate IEEE multiplies and adds (mul.rn/add.rn, ptxas --fmad=false).
     fp_fusion: bool = True
+    # Manifest-only constexpr metadata (not passed as Triton tl.constexpr compile args).
+    manifest_constexprs: dict[str, Any] = field(default_factory=dict)
 
 
 def kernel_specs() -> tuple[KernelSpec, ...]:
@@ -310,6 +312,7 @@ def kernel_specs() -> tuple[KernelSpec, ...]:
             {"x": "*bf16", "w": "*u8", "scales": "*u8", "global_scales": "*fp32", "topk_ids": "*i32", "act": "*bf16", "sorted_pairs": "*i32", "block_expert_ids": "*i32", "block_count": "*i32", "M": "i32"},
             {"K": 2560, "N": 640, "TOPK": 10, "GSTRIDE": 2, "BLOCK_N": 32, "BLOCK_K": 128},
             4, 3, "(M * 10 * 20, 1, 1)",
+            manifest_constexprs={"dual_w13_global_scale": 1},
         ),
         KernelSpec(
             "nvfp4_down", moe.nvfp4_down_kernel,
@@ -757,7 +760,7 @@ def kernel_abi(
         "entry_symbol": symbol,
         "arguments": [{"name": name, "type": spec.types[name]} for name in spec.types],
         "hidden_arguments": hidden,
-        "constexprs": spec.constants,
+        "constexprs": {**spec.constants, **spec.manifest_constexprs},
         "num_warps": spec.num_warps,
         "num_stages": spec.num_stages,
         "shared_memory_bytes": shared,

@@ -194,6 +194,56 @@ class CheckpointRecomputeTest(unittest.TestCase):
             self.assertEqual(recompute["vs_native_max"], 0.0)
             self.assertGreater(recompute["vs_captured_max"], explain.ROW_WIDE_STEPS)
 
+    def test_expert_contributions_uses_separate_gate_and_up_global_scales(self):
+        from types import SimpleNamespace
+        from reference_layer0 import _linear, _silu, dequantize_nvfp4
+
+        # Construct a tiny expert with all-1.0 NVFP4 nibbles (code 2 -> 1.0) and FP8 scale 1.0 (0x38).
+        # NVFP4 group size is 16, so both hidden_size and intermediate_size are 16 (8 packed bytes/row).
+        packed_13 = np.full((32, 8), 0x22, dtype=np.uint8)  # 32 rows (16 gate + 16 up), K=16
+        scales_13 = np.full((32, 1), 0x38, dtype=np.uint8)  # E4M3 1.0
+        packed_2 = np.full((16, 8), 0x22, dtype=np.uint8)   # 16 rows, inter=16
+        scales_2 = np.full((16, 1), 0x38, dtype=np.uint8)   # E4M3 1.0
+        x = np.linspace(0.25, 1.0, 16, dtype=np.float32)
+
+        gate_scale = np.float32(0.5)
+        up_scale = np.float32(2.0)
+        dual_expert = SimpleNamespace(
+            w13_packed=packed_13,
+            w13_scales=scales_13,
+            w13_gate_global_scale=gate_scale,
+            w13_up_global_scale=up_scale,
+            w2_packed=packed_2,
+            w2_scales=scales_2,
+            w2_global_scale=np.float32(1.0),
+        )
+        legacy_expert = SimpleNamespace(
+            w13_packed=packed_13,
+            w13_scales=scales_13,
+            w13_gate_global_scale=gate_scale,
+            w13_up_global_scale=None,
+            w2_packed=packed_2,
+            w2_scales=scales_2,
+            w2_global_scale=np.float32(1.0),
+        )
+        ref_dual = SimpleNamespace(experts={3: dual_expert})
+        ref_legacy = SimpleNamespace(experts={3: legacy_expert})
+
+        got_dual = explain._expert_contributions(ref_dual, x, [3], [0.75])[3]
+        got_legacy = explain._expert_contributions(ref_legacy, x, [3], [0.75])[3]
+
+        w_gate = dequantize_nvfp4(packed_13[:16], scales_13[:16], gate_scale)
+        w_up = dequantize_nvfp4(packed_13[16:], scales_13[16:], up_scale)
+        w_up_legacy = dequantize_nvfp4(packed_13[16:], scales_13[16:], gate_scale)
+        w2 = dequantize_nvfp4(packed_2, scales_2, np.float32(1.0))
+        expected_dual = 0.75 * _linear(_silu(_linear(x, w_gate)) * _linear(x, w_up), w2)
+        expected_legacy = 0.75 * _linear(_silu(_linear(x, w_gate)) * _linear(x, w_up_legacy), w2)
+
+        np.testing.assert_allclose(got_dual, expected_dual, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(got_legacy, expected_legacy, rtol=1e-6, atol=1e-6)
+        # With up_scale = 4 * gate_scale, dual contribution must be 4x legacy contribution.
+        np.testing.assert_allclose(got_dual, 4.0 * got_legacy, rtol=1e-6, atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

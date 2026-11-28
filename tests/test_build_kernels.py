@@ -175,9 +175,21 @@ class KernelManifestTest(unittest.TestCase):
         ):
             kernel = next(k for k in self.manifest["kernels"] if k["name"] == name)
             self.assertEqual(kernel["arguments"][-1], {"name": "M", "type": "i32"})
+            if name == "nvfp4_gate_up":
+                self.assertEqual(kernel["constexprs"].get("dual_w13_global_scale"), 1)
+            else:
+                self.assertNotIn("dual_w13_global_scale", kernel["constexprs"])
             self.assertEqual([variant["name"] for variant in kernel["variants"]], labels)
             for variant in kernel["variants"]:
                 label = variant["name"]
+                if name == "nvfp4_gate_up":
+                    self.assertEqual(
+                        variant["constexprs"].get("dual_w13_global_scale"),
+                        1,
+                        f"{name}/{label} must declare dual_w13_global_scale=1",
+                    )
+                else:
+                    self.assertNotIn("dual_w13_global_scale", variant["constexprs"])
                 block_n = variant["constexprs"]["BLOCK_N"]
                 if label.endswith("_fin"):
                     self.assertEqual(variant["entry_symbol"], f"{name}_splitk_finalize_kernel")
@@ -718,6 +730,72 @@ class MarlinKernelBuildTest(unittest.TestCase):
             "ple_final_history",
         ):
             self.assertIn(f'"{name}"', build_src)
+
+    def test_nvfp4_gate_up_and_variants_emit_dual_w13_global_scale_marker(self):
+        # Exercises kernel_specs(), moe_variants(), and kernel_abi() directly even on hosts
+        # without Triton installed.
+        import sys
+        import types
+        from contextlib import ExitStack
+        from unittest import mock
+        from tools import build_kernels as bk
+
+        with ExitStack() as stack:
+            if not HAS_TRITON:
+                fake_tl = types.ModuleType("triton.language")
+                fake_tl.__getattr__ = lambda _name: object
+                fake_triton = types.ModuleType("triton")
+                fake_triton.jit = lambda fn=None, **kw: fn if fn is not None else (lambda f: f)
+                fake_triton.cdiv = lambda a, b: (a + b - 1) // b
+                fake_triton.language = fake_tl
+                prior_layer0 = {
+                    k: v for k, v in sys.modules.items() if k == "kernels.layer0" or k.startswith("kernels.layer0.")
+                }
+                stack.enter_context(mock.patch.dict(sys.modules, {"triton": fake_triton, "triton.language": fake_tl}))
+
+                def restore_layer0():
+                    for key in [
+                        k for k in sys.modules if k == "kernels.layer0" or k.startswith("kernels.layer0.")
+                    ]:
+                        if key not in prior_layer0:
+                            sys.modules.pop(key, None)
+
+                stack.callback(restore_layer0)
+
+            from kernels.layer0 import moe
+
+            specs = {spec.name: spec for spec in bk.kernel_specs()}
+            gate_up = specs["nvfp4_gate_up"]
+            down = specs["nvfp4_down"]
+            hidden = [
+                {"name": "global_scratch", "type": "*i8", "bytes": 0},
+                {"name": "profile_scratch", "type": "*i8", "bytes": 0},
+            ]
+
+            # Must be manifest-only so Triton ASTSource compilation does not see an undeclared param.
+            self.assertNotIn("dual_w13_global_scale", gate_up.constants)
+            self.assertEqual(gate_up.manifest_constexprs, {"dual_w13_global_scale": 1})
+            gate_up_abi = bk.kernel_abi(gate_up, gate_up.name, "nvfp4_gate_up_kernel", 0, hidden)
+            self.assertEqual(gate_up_abi["constexprs"]["dual_w13_global_scale"], 1)
+            self.assertEqual(gate_up_abi["constexprs"]["GSTRIDE"], 2)
+
+            gate_variants = bk.moe_variants(gate_up, moe.nvfp4_gate_up_grouped_kernel, 640)
+            self.assertEqual(len(gate_variants), 11)
+            for label, variant in gate_variants:
+                self.assertNotIn("dual_w13_global_scale", variant.constants, label)
+                variant_abi = bk.kernel_abi(variant, f"nvfp4_gate_up.{label}", variant.function.__name__, 0, hidden)
+                self.assertEqual(
+                    variant_abi["constexprs"].get("dual_w13_global_scale"),
+                    1,
+                    f"nvfp4_gate_up variant {label} missing dual_w13_global_scale=1",
+                )
+
+            # nvfp4_down and its variants must NOT carry dual_w13_global_scale.
+            down_abi = bk.kernel_abi(down, down.name, "nvfp4_down_kernel", 0, hidden)
+            self.assertNotIn("dual_w13_global_scale", down_abi["constexprs"])
+            for label, variant in bk.moe_variants(down, moe.nvfp4_down_grouped_kernel, 2560):
+                variant_abi = bk.kernel_abi(variant, f"nvfp4_down.{label}", variant.function.__name__, 0, hidden)
+                self.assertNotIn("dual_w13_global_scale", variant_abi["constexprs"], label)
 
 
 class QsaDecodeFastPackValidationTest(unittest.TestCase):

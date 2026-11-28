@@ -53,6 +53,26 @@ pub(super) fn verify_cubins<'a>(
 /// Tuning-table name for a kernel's top-level build.
 pub(crate) const DEFAULT_VARIANT: &str = "default";
 
+/// Manifest constexpr marker indicating a kernel handles dual `[E, 2]` gate/up NVFP4 w13 global
+/// scales (0 or absent = legacy single-scale, 1 = dual gate/up scales).
+pub(crate) const DUAL_W13_GLOBAL_SCALE_KEY: &str = "dual_w13_global_scale";
+
+impl KernelSpec {
+    pub(crate) fn dual_w13_global_scale(&self) -> Result<bool, ExecutorError> {
+        self.dual_w13_global_scale_labeled(&self.name)
+    }
+
+    pub(crate) fn dual_w13_global_scale_labeled(&self, label: &str) -> Result<bool, ExecutorError> {
+        match self.constexprs.get(DUAL_W13_GLOBAL_SCALE_KEY).copied() {
+            None | Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            Some(other) => Err(ExecutorError::Manifest(format!(
+                "invalid {DUAL_W13_GLOBAL_SCALE_KEY}={other} for {label}"
+            ))),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct KernelArgument {
     pub name: String,
@@ -77,6 +97,41 @@ impl KernelManifest {
 
     pub(super) fn is_native_cuda(&self) -> bool {
         self.native_cuda
+    }
+
+    /// Whether every `nvfp4_gate_up*` kernel build (default and all variants) in a layer-0 Triton
+    /// manifest declares `dual_w13_global_scale == 1`. Returns `Ok(false)` on legacy packs where
+    /// all `nvfp4_gate_up*` builds omit the flag (or set `0`), and rejects invalid values (`> 1`)
+    /// or mixed legacy/dual builds within the same pack.
+    pub(crate) fn triton_gate_up_dual_w13_global_scale(&self) -> Result<bool, ExecutorError> {
+        let mut saw_gate_up = false;
+        let mut dual: Option<bool> = None;
+        for spec in self
+            .kernels
+            .iter()
+            .filter(|spec| spec.name == "nvfp4_gate_up" || spec.name.starts_with("nvfp4_gate_up_"))
+        {
+            saw_gate_up = true;
+            for (label, build) in std::iter::once((spec.name.clone(), spec)).chain(
+                spec.variants
+                    .iter()
+                    .map(|variant| (format!("{}/{}", spec.name, variant.name), variant)),
+            ) {
+                let flag = build.dual_w13_global_scale_labeled(&label)?;
+                if let Some(expected) = dual {
+                    if flag != expected {
+                        return Err(ExecutorError::Manifest(format!(
+                            "layer0 Triton pack has mixed {DUAL_W13_GLOBAL_SCALE_KEY} values across \
+                             nvfp4_gate_up builds ({label} has {flag}, expected {expected}); \
+                             rebuild the layer0 Triton kernel pack"
+                        )));
+                    }
+                } else {
+                    dual = Some(flag);
+                }
+            }
+        }
+        Ok(saw_gate_up && dual.unwrap_or(false))
     }
 
     pub(crate) fn parse(text: &str) -> Result<Self, ExecutorError> {

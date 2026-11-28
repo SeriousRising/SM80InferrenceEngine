@@ -12,7 +12,7 @@ pub(crate) const MAX_PAIRS: usize = 800;
 pub(crate) const MAX_TOKENS_PADDED: usize = MAX_PAIRS + EXPERTS * 7;
 pub(crate) const MAX_M_BLOCKS: usize = MAX_TOKENS_PADDED / 8;
 pub(crate) const ALIGN_CHUNK256_KERNEL: &str = "marlin_moe_align8_chunk256";
-pub(crate) const DUAL_W13_GLOBAL_SCALE_KEY: &str = "dual_w13_global_scale";
+pub(crate) use super::manifest::DUAL_W13_GLOBAL_SCALE_KEY;
 pub(crate) const REPACK_PEAK_BYTES: usize = 1_415_577_600;
 
 pub(crate) const fn max_pairs_for(max_flat_rows: usize) -> usize {
@@ -52,14 +52,7 @@ pub(crate) const fn hybrid_layer_extra_bytes(dual_w13_global_scale: bool) -> usi
 }
 
 pub(crate) fn parse_dual_w13_global_scale(spec: &KernelSpec) -> Result<bool, ExecutorError> {
-    match spec.constexprs.get(DUAL_W13_GLOBAL_SCALE_KEY).copied() {
-        None | Some(0) => Ok(false),
-        Some(1) => Ok(true),
-        Some(other) => Err(ExecutorError::Manifest(format!(
-            "invalid {DUAL_W13_GLOBAL_SCALE_KEY}={other} for {}",
-            spec.name
-        ))),
-    }
+    spec.dual_w13_global_scale()
 }
 /// Suffix of the repacked tensor names in hybrid mode, where the bare
 /// package names keep the ModelOpt originals for the Triton path.

@@ -4618,6 +4618,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 source,
             })?;
         let manifest = KernelManifest::parse(&manifest_text)?;
+        let triton_dual_w13_global_scale = manifest.triton_gate_up_dual_w13_global_scale()?;
         let mut functions = HashMap::new();
         let mut kernels = HashMap::new();
         for spec in manifest.kernels {
@@ -5081,6 +5082,26 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
+        if matches!(
+            options.moe_backend,
+            MoeBackend::Triton | MoeBackend::MarlinHybrid
+        ) && !triton_dual_w13_global_scale
+        {
+            for &layer in &layers {
+                let name = format!("layers.{layer}.mlp.experts.w13_weight_scale_2");
+                let (_, shape, _, bytes) = package
+                    .tensor_with_host(&name, options.host_tensors.as_deref())
+                    .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
+                if has_unequal_w13_global_scales(shape, &bytes) {
+                    return Err(ExecutorError::Manifest(format!(
+                        "layer {layer} has unequal gate/up w13_weight_scale_2 values, which \
+                         requires a dual-scale layer0 Triton kernel pack \
+                         (dual_w13_global_scale=1 on nvfp4_gate_up); rebuild the layer0 Triton \
+                         kernel pack with tools/build_kernels.py --set layer0"
+                    )));
+                }
+            }
+        }
         let marlin = if options.moe_backend.uses_marlin() {
             let directory = options.marlin_kernels.clone().unwrap_or_else(|| {
                 kernels_dir
