@@ -415,10 +415,13 @@ def execute_suite(
     w2 = torch.randint(256, (EXPERTS, W2_N, W2_K // 2), dtype=torch.uint8, device=device)
     s13 = torch.randint(0x30, 0x38, (EXPERTS, W13_N, W13_K // 16), dtype=torch.uint8, device=device)
     s2 = torch.randint(0x30, 0x38, (EXPERTS, W2_N, W2_K // 16), dtype=torch.uint8, device=device)
-    # Unequal [E, 2] gate/up global scales spanning 0.35..3.6 (covering mtp.ref.qep 0.3665..3.5657).
-    gate_scales = torch.rand(EXPERTS, dtype=torch.float32, device=device) * 0.15 + 0.1
+    # Unequal [E, 2] gate/up global scales spanning 0.35..3.6 (covering mtp.ref.qep 0.3665..3.5657)
+    # while keeping max(gate, up) in [0.1, 0.25] so BF16 atomicAdd partial magnitudes stay calibrated.
+    max_scales = torch.rand(EXPERTS, dtype=torch.float32, device=device) * 0.15 + 0.1
     ratios = torch.linspace(0.35, 3.6, EXPERTS, dtype=torch.float32, device=device)
-    g13 = torch.stack((gate_scales, gate_scales / ratios), dim=1).contiguous()
+    gate_scales = torch.where(ratios >= 1.0, max_scales, max_scales * ratios)
+    up_scales = torch.where(ratios >= 1.0, max_scales / ratios, max_scales)
+    g13 = torch.stack((gate_scales, up_scales), dim=1).contiguous()
     g2 = torch.rand(EXPERTS, 1, dtype=torch.float32, device=device) * 0.2 + 0.1
     repacked = {
         "w13": repack(w13, s13, g13, W13_N, W13_K),
