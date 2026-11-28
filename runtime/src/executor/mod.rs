@@ -2923,8 +2923,8 @@ struct MtpChainGraphKey {
 /// Maximum chained draft steps supported by `--mtp-single-graph` I/O buffers.
 const MTP_SINGLE_GRAPH_MAX_STEPS: usize = 8;
 /// Cap on distinct captured single-graph MTP chain buckets (covers absorb_rows 1..=8 across
-/// greedy/sampled and QSA length buckets).
-const MAX_MTP_CHAIN_GRAPH_BUCKETS: usize = 64;
+/// greedy/sampled and all QSA split/length buckets so steady-state splits=16 is never starved).
+const MAX_MTP_CHAIN_GRAPH_BUCKETS: usize = 384;
 
 /// Persistent GPU 1 tables and I/O buffers for `--mtp-single-graph` (Wave Q24).
 /// Allocated ONLY when `options.mtp_head && options.mtp_single_graph` (0 B when off).
