@@ -2875,7 +2875,7 @@ fn qsa_cuda_select_split_validation_vram_dispatch_and_legacy_fallback() {
     // 1. Validation: --qsa-cuda-select-split requires --qsa-cuda-select.
     let bad_opts = ExecutorOptions {
         slots: Some(4),
-        max_context: Some(65_536),
+        max_context: Some(131_072),
         qsa_cuda_select: false,
         qsa_cuda_select_split: true,
         ..hybrid_options(&package, &table, &qsa_dir)
@@ -2891,7 +2891,7 @@ fn qsa_cuda_select_split_validation_vram_dispatch_and_legacy_fallback() {
     // 2. Default OFF baseline footprint (0 B split scratch when OFF).
     let off_opts = ExecutorOptions {
         slots: Some(4),
-        max_context: Some(65_536),
+        max_context: Some(131_072),
         pipeline_payload: true,
         cuda_graph: true,
         qsa_decode_fast: true,
@@ -2932,8 +2932,8 @@ fn qsa_cuda_select_split_validation_vram_dispatch_and_legacy_fallback() {
         })
         .collect();
 
-    // 3a. Decode at pos=4096 -> scores_tokens=4096 (< 8192) -> single-kernel fallback!
-    exec.slots[reqs[0].slot_index()].position = 4096;
+    // 3a. Decode at pos=40_000 -> scores_tokens=12_288 (< 20_480) -> single-kernel fallback!
+    exec.slots[reqs[0].slot_index()].position = 40_000;
     mock::clear_launches();
     exec.bench_step_generation(&[decode(reqs[0], 5)]).unwrap();
     let short_cap = mock::captured_launches();
@@ -2947,8 +2947,8 @@ fn qsa_cuda_select_split_validation_vram_dispatch_and_legacy_fallback() {
     );
     exec.commit(reqs[0], 4).unwrap();
 
-    // 3b. Deep decode at pos=40_000 -> scores_tokens=12_288 (>= 8192), M=5 -> 4 split kernels with splits=12!
-    exec.slots[reqs[0].slot_index()].position = 40_000;
+    // 3b. Deep decode at pos=85_000 -> scores_tokens=24_576 (>= 20_480), M=5 -> 4 split kernels with splits=12!
+    exec.slots[reqs[0].slot_index()].position = 85_000;
     mock::clear_launches();
     let t_split_cap = exec.bench_step_generation(&[decode(reqs[0], 5)]).unwrap();
     assert!(!t_split_cap.graph.replay);
@@ -2985,7 +2985,7 @@ fn qsa_cuda_select_split_validation_vram_dispatch_and_legacy_fallback() {
 
     // 3d. Deep decode M=20 (4 reqs x 5 tokens > 16) -> single-kernel fallback!
     for &r in &reqs {
-        exec.slots[r.slot_index()].position = 40_000;
+        exec.slots[r.slot_index()].position = 85_000;
     }
     let batch20: Vec<_> = reqs.iter().map(|&r| decode(r, 5)).collect();
     mock::clear_launches();

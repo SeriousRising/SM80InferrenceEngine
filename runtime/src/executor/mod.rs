@@ -1355,7 +1355,7 @@ pub struct ExecutorOptions {
     pub qsa_cuda_select: bool,
     /// Wave Q31 opt-in 4-kernel multi-CTA split-block QSA histogram selector
     /// (`--qsa-cuda-select-split`, requires `--qsa-cuda-select`): activates on
-    /// decode when `M <= 16 && scores_tokens >= 8192` (~0.72 MiB scratch when
+    /// decode when `M <= 16 && scores_tokens >= 20480` (~0.72 MiB scratch when
     /// enabled, 0 B when off).
     pub qsa_cuda_select_split: bool,
     /// `tools/build_kernels.py --set qsa_cuda` output. Defaults to the sibling

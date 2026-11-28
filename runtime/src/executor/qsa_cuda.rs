@@ -29,7 +29,7 @@ pub(crate) const MAX_SPLIT_ROWS: usize = 16;
 pub(crate) const HIST12_BINS: usize = 4096;
 pub(crate) const CAND_CAP: usize = 3840;
 pub(crate) const SPLIT_META_STRIDE: usize = 4;
-pub(crate) const SPLIT_MIN_SCORES_TOKENS: u32 = 8192;
+pub(crate) const SPLIT_MIN_SCORES_TOKENS: u32 = 20480;
 
 pub(crate) fn split_count(tokens: u32) -> u32 {
     (64 / tokens.max(1)).clamp(4, 32)
