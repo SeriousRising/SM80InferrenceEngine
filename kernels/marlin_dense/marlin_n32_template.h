@@ -12,7 +12,7 @@
 // synchronization or C_tmp traffic.
 #pragma once
 
-#include "marlin_template.h"
+// Expects `marlin_template.h` to be included first by `marlin_dense.cu`.
 
 namespace MARLIN_NAMESPACE_NAME {
 
@@ -228,8 +228,8 @@ __device__ inline void MarlinDeviceU8N32(
     while (kt < k_tiles) {
 #pragma unroll
       for (int pipe = 0; pipe < 3; pipe++) {
-        constexpr int next_pipe = (pipe + 1) % 3;
-        constexpr int fetch_pipe = (pipe + 2) % 3;
+        const int next_pipe = (pipe + 1) % 3;
+        const int fetch_pipe = (pipe + 2) % 3;
 
         fetch_to_registers(1, pipe);
         fetch_to_shared(fetch_pipe, kt + 2, kt + 2 < k_tiles);
