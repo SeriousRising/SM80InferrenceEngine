@@ -89,7 +89,8 @@ __device__ inline void MarlinDeviceU8N64SplitK(
 
   const int k_tiles = prob_k / (16 * thread_k_blocks);
   const int n_tiles = prob_n / (16 * thread_n_blocks);
-  if (k_tiles < split_k || n_tiles <= 0) {
+  if (k_tiles < split_k || n_tiles <= 0 ||
+      static_cast<int>(gridDim.x) < n_tiles * split_k) {
     return;
   }
 

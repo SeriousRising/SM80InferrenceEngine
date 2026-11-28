@@ -706,18 +706,26 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
                 prob_k,
             );
         }
-        select_config(
+        let spec = select_config(
             &self.gemms,
             self.sms,
             self.max_shared,
             prob_m,
             prob_n,
             prob_k,
-        )
-        .map(|spec| MarlinDenseLaunch {
+        )?;
+        let grid = self.sms as u32;
+        let (need_c_tmp, need_locks) = stream_k_workspace_needed(spec, grid, prob_m, prob_n);
+        if c_tmp_len < need_c_tmp || locks_len < need_locks {
+            return Err(ExecutorError::Manifest(format!(
+                "Marlin dense workspace too small for {} (M={prob_m} N={prob_n} K={prob_k} grid={grid}): need c_tmp={need_c_tmp} locks={need_locks}, have c_tmp={c_tmp_len} locks={locks_len}",
+                spec.name
+            )));
+        }
+        Ok(MarlinDenseLaunch {
             spec,
             function: &self.functions[&spec.name],
-            grid: self.sms as u32,
+            grid,
             shared_memory: self.max_shared as u32,
         })
     }
@@ -1103,6 +1111,37 @@ fn fast_decode_grid(
     Some(grid)
 }
 
+/// Upper bound on `(c_tmp_f32_elements, locks_i32_elements)` touched by a Stream-K
+/// `Marlin` kernel (`kernels/marlin_dense/marlin_template.h`) for a launch of `grid` CTAs.
+///
+/// Each active Stream-K conflict slot uses one `locks[locks_off]` entry and `tb_m * tb_n`
+/// FP32 elements (`tb_m = 16 * M_BLOCKS`, `tb_n = THREAD_N`) in `C_tmp`, with `locks_off`
+/// strictly bounded by `min(parallel * (prob_n / tb_n), grid)`.
+fn stream_k_workspace_needed(
+    spec: &KernelSpec,
+    grid: u32,
+    prob_m: u32,
+    prob_n: u32,
+) -> (usize, usize) {
+    let m_blocks = spec.constexprs["M_BLOCKS"];
+    let m_block_8 = spec.constexprs["M_BLOCK_8"];
+    let tb_m = 16 * m_blocks;
+    let tb_n = spec.constexprs["THREAD_N"];
+    let m_block_size = if m_block_8 != 0 { 8 } else { tb_m };
+    let parallel = if prob_m > m_block_size {
+        prob_m / m_block_size
+    } else {
+        1
+    };
+    let n_tiles = prob_n / tb_n;
+    let global_mn_tiles = (parallel as usize).saturating_mul(n_tiles as usize);
+    let slots = global_mn_tiles.min(grid as usize);
+    let c_tmp_elems = slots
+        .saturating_mul(tb_m as usize)
+        .saturating_mul(tb_n as usize);
+    (c_tmp_elems, slots)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn select_fast_decode<'a, 'ctx>(
     configs: &'a [DenseGemmConfig],
@@ -1118,13 +1157,19 @@ fn select_fast_decode<'a, 'ctx>(
 ) -> Result<MarlinDenseLaunch<'a, 'ctx>, ExecutorError> {
     let try_name = |name: &str| -> Option<MarlinDenseLaunch<'a, 'ctx>> {
         let cfg = configs.iter().find(|cfg| cfg.spec.name == name)?;
+        let grid = fast_decode_grid(&cfg.spec, cfg.registers, sms, max_shared, prob_n, prob_k)?;
         if name == SK4_DECODE_GEMM_NAME {
             let n_tiles = (prob_n / 64) as usize;
             if c_tmp_len < n_tiles * SK4_SPLIT_K as usize * 8 * 64 || locks_len < n_tiles {
                 return None;
             }
+        } else if !N32_DECODE_GEMM_NAMES.contains(&name) {
+            let (need_c_tmp, need_locks) =
+                stream_k_workspace_needed(&cfg.spec, grid, prob_m, prob_n);
+            if c_tmp_len < need_c_tmp || locks_len < need_locks {
+                return None;
+            }
         }
-        let grid = fast_decode_grid(&cfg.spec, cfg.registers, sms, max_shared, prob_n, prob_k)?;
         Some(MarlinDenseLaunch {
             spec: &cfg.spec,
             function: &functions[&cfg.spec.name],
@@ -2283,10 +2328,39 @@ mod tests {
                 assert_eq!(launch.shared_memory, 37_248, "M={m} N={n} K={k}");
             }
         }
-        // Secondary aux workspace also fits N=2560 sk4 (81,920 <= 98,304 f32, 40 <= 296 locks).
+        // Secondary aux workspace also fits N=2560 sk4 (81,920 <= 98,304 f32, 40 <= 296 locks)
+        // as well as Stream-K m16 (20 * 16 * 128 = 40,960 f32) and m32 (40 * 32 * 64 = 81,920 f32).
         let aux_fc = on.select_for_workspace(4, 2_560, 2_560, true).unwrap();
         assert_eq!(aux_fc.spec.name, SK4_DECODE_GEMM_NAME);
         assert_eq!(aux_fc.grid, 160);
+        let aux_m16 = on.select_for_workspace(16, 2_560, 2_560, true).unwrap();
+        assert_eq!(aux_m16.spec.name, "marlin_dense_u8_m16_k128_n128_t256");
+        assert_eq!(aux_m16.grid, 74);
+        let aux_m32 = on.select_for_workspace(32, 2_560, 2_560, true).unwrap();
+        assert_eq!(aux_m32.spec.name, "marlin_dense_u8_m32_k128_n64_t128");
+        assert_eq!(aux_m32.grid, 74);
+        let aux_m8_stream_k = on.select_for_workspace(5, 2_560, 384, true).unwrap();
+        assert_eq!(
+            aux_m8_stream_k.spec.name,
+            "marlin_dense_u8_m8_k128_n64_t128"
+        );
+        // Oversized Stream-K shapes exceed aux_c_tmp (98,304 f32) and must be rejected cleanly.
+        assert!(matches!(
+            on.select_for_workspace(48, 2_560, 2_560, true),
+            Err(ExecutorError::Manifest(msg)) if msg.contains("workspace too small")
+        ));
+        assert!(matches!(
+            on.select_for_workspace(16, 16_384, 2_560, true),
+            Err(ExecutorError::Manifest(msg)) if msg.contains("workspace too small")
+        ));
+        assert!(matches!(
+            on.select_for_workspace(5, 16_384, 2_560, true),
+            Err(ExecutorError::Manifest(_))
+        ));
+        // Primary workspace still accepts those exact shapes cleanly.
+        assert!(on.select_for_workspace(48, 2_560, 2_560, false).is_ok());
+        assert!(on.select_for_workspace(16, 16_384, 2_560, false).is_ok());
+        assert!(on.select_for_workspace(5, 16_384, 2_560, false).is_ok());
         // K < 512 (k_tiles < 4) must not dispatch sk4.
         let small_k = on.select(5, 2_560, 384).unwrap();
         assert_ne!(small_k.spec.name, SK4_DECODE_GEMM_NAME);
