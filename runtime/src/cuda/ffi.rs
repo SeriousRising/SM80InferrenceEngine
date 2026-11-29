@@ -2322,6 +2322,9 @@ pub(crate) mod mock {
                         (4, &[3])
                     }
                     "lm_topk20_penalized_split_cuda" => (8, &[6, 7]),
+                    "lm_topk20_penalized_batch_split_cuda" => (11, &[8, 9, 10]),
+                    "mtp_gather_last_rows_cuda" => (7, &[]),
+                    "mtp_chain_step_link_batch_cuda" => (29, &[18, 19, 20, 21, 22, 23, 24]),
                     "lm_topk_merge_cuda"
                     | "lm_topk20_merge_cuda"
                     | "lm_topk20_penalized_merge_cuda" => (9, &[6, 7, 8]),

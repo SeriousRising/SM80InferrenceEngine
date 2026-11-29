@@ -194,6 +194,8 @@ const MAX_GRAPH_BUCKETS: usize = 256;
 /// `(batch, total_tokens) x qsa_splits` combinations cannot exhaust
 /// `MAX_GRAPH_BUCKETS` and starve uniform (e.g. `head_topk`) captures.
 const MAX_UNEVEN_MTP_GRAPH_BUCKETS: usize = 64;
+/// Extended cap when `--mtp-batch-fast` enables `batch = 5..=8` uneven absorb graph capture.
+const MAX_UNEVEN_MTP_GRAPH_BUCKETS_BATCH_FAST: usize = 128;
 /// Do not instantiate another graph when the device has less than this much free memory.
 const GRAPH_CAPTURE_FREE_FLOOR: usize = 1 << 30;
 
@@ -1260,6 +1262,11 @@ pub struct ExecutorOptions {
     /// `--fast-draft-sampling`; ~31 KiB device + pinned staging on Rank 1 when active,
     /// 0 B when off; default off.
     pub fast_presence_topk20: bool,
+    /// Wave P4b (`--fast-batch-topk`): opt-in `topk_cuda_v8` fast batch argmax (`M = 17..=64`)
+    /// and multi-slot GPU presence-penalized top-20 (`M = 1..=64`, `batch >= 2` or `M > 8`)
+    /// on Rank 1, keeping `c1` (`batch == 1`, `M <= 8`) untouched. Requires
+    /// `--fast-draft-sampling`; ~498 KiB Rank-1 VRAM when sampled, 0 B when off; default off.
+    pub fast_batch_topk: bool,
     /// `tools/build_kernels.py --set topk_cuda` output for `--fast-draft-sampling`.
     /// Defaults to the sibling `topk_cuda` directory next to `--kernels` if present.
     pub topk_cuda_kernels: Option<PathBuf>,
@@ -1605,6 +1612,12 @@ pub struct ExecutorOptions {
     /// eliminating mid-chain host syncs. Applied only when `mtp_head` is true; default off
     /// (0 B extra VRAM when off).
     pub mtp_single_graph: bool,
+    /// Wave P4a (`--mtp-batch-fast`): multi-request MTP fast path (`batch = 2..=8`) enabling
+    /// batch `head_last_row_only` gather (`mtp_gather_last_rows_cuda`), uneven absorb CUDA
+    /// graph capture up to `batch <= 8`, and multi-request chained MTP CUDA graphs
+    /// (`mtp_chain_step_link_batch_cuda` reusing GPU 1's `pre_normed_embed`, ~33 KiB extra
+    /// VRAM when `--mtp-single-graph` is also on, 0 B when off). Default off.
+    pub mtp_batch_fast: bool,
     /// Wave D3 (`--mtp-reuse-qsa-selection`): when `--mtp-single-graph` runs at deep context
     /// (`visible_blocks > 512`), copy `absorb`'s final-row `qsa.selection` into row 0 once
     /// and skip `qsa_index_scores` + `qsa_select` on Layer 48's chained `M=1` draft steps.
@@ -1645,6 +1658,7 @@ impl Default for ExecutorOptions {
             fast_draft_sampling: false,
             fast_argmax_cuda: false,
             fast_presence_topk20: false,
+            fast_batch_topk: false,
             topk_cuda_kernels: None,
             marlin_dense_tiles: MarlinDenseTiles::default(),
             marlin_dense_fast_decode: false,
@@ -1733,6 +1747,7 @@ impl Default for ExecutorOptions {
             mtp_fc_w8a16: false,
             mtp_fc_overlap: false,
             mtp_single_graph: false,
+            mtp_batch_fast: false,
             mtp_reuse_qsa_selection: false,
             fast_commit: false,
         }
@@ -3101,7 +3116,13 @@ struct GraphKey {
     /// Wave D12: solo Rank-1 sampled step uses `lm_topk20_penalized_{split,merge}_cuda`
     /// (`top_k <= 20`, presence penalty only).
     head_topk_presence20: bool,
-    /// Wave D2: single-request MTP absorb slices `launch_final_head` to its last row only.
+    /// Wave P4b: multi-slot Rank-1 sampled step uses `lm_topk20_penalized_batch_split_cuda`
+    /// + `lm_topk20_penalized_merge_cuda` (`M = 1..=64`, `batch >= 2` or `M > 8`).
+    head_topk_batch_presence20: bool,
+    /// Wave P4b: greedy Rank-1 step (`M = 17..=64`) uses Split-V CUDA `lm_argmax`.
+    fast_batch_argmax: bool,
+    /// Wave D2 + P4a: single-request or batch (`--mtp-batch-fast`) MTP absorb compacts
+    /// `launch_final_head` to each request's last row only.
     head_last_row_only: bool,
     qsa_splits: u32,
     /// Grid size of `qsa_index_scores`, or 0 when that kernel is not launched.
@@ -3138,6 +3159,7 @@ struct GraphKey {
 /// `absorb_last_row` + `streams_a` row-0 copy) and `Some(row)` for legacy `v1` packs.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct MtpChainGraphKey {
+    batch: u32,
     absorb_last_row: Option<u32>,
     draft_count: u32,
     is_greedy: bool,
@@ -3156,11 +3178,64 @@ struct MtpChainGraphKey {
 
 /// Maximum chained draft steps supported by `--mtp-single-graph` I/O buffers.
 const MTP_SINGLE_GRAPH_MAX_STEPS: usize = 8;
+/// Maximum batch size supported by `--mtp-batch-fast` multi-request chain graphs (`batch = 2..=8`).
+const MAX_MTP_BATCH_CHAIN: usize = 8;
 /// Cap on distinct captured single-graph MTP chain buckets (covers absorb_rows 1..=8 across
 /// greedy/sampled and all QSA split/length buckets so steady-state splits=16 is never starved).
 const MAX_MTP_CHAIN_GRAPH_BUCKETS: usize = 384;
 
-/// Persistent GPU 1 tables and I/O buffers for `--mtp-single-graph` (Wave Q24 + Q29).
+/// Wave P4a (`--mtp-batch-fast` + `--mtp-single-graph`): per-request batch chain I/O buffers
+/// (~33 KiB GPU 1 VRAM; 0 B when `--mtp-batch-fast` is off), reusing `MtpSingleGraphState`'s
+/// already-resident `pre_normed_embed` and `vocab_to_local_lut`.
+struct MtpBatchChainBuffers<'ctx> {
+    init_positions: DeviceBuffer<'ctx, i32>,
+    staged_init_positions: PinnedBuffer<'ctx, i32>,
+    uniform_u: DeviceBuffer<'ctx, f64>,
+    staged_uniform_u: PinnedBuffer<'ctx, f64>,
+    sampling_params: DeviceBuffer<'ctx, f32>,
+    staged_sampling_params: PinnedBuffer<'ctx, f32>,
+    chain_tokens_out: DeviceBuffer<'ctx, i32>,
+    host_tokens_out: PinnedBuffer<'ctx, i32>,
+    chain_argmax_out: DeviceBuffer<'ctx, i32>,
+    chain_topk_vals_out: DeviceBuffer<'ctx, f32>,
+    host_topk_vals_out: PinnedBuffer<'ctx, f32>,
+    chain_topk_ids_out: DeviceBuffer<'ctx, i32>,
+    host_topk_ids_out: PinnedBuffer<'ctx, i32>,
+}
+
+impl<'ctx> MtpBatchChainBuffers<'ctx> {
+    #[cfg(test)]
+    fn device_bytes() -> usize {
+        let slots = MTP_SINGLE_GRAPH_MAX_STEPS * MAX_MTP_BATCH_CHAIN;
+        MAX_MTP_BATCH_CHAIN * size_of::<i32>()
+            + slots * size_of::<f64>()
+            + MAX_MTP_BATCH_CHAIN * 4 * size_of::<f32>()
+            + 2 * slots * size_of::<i32>()
+            + slots * sample::TOP_K_MAX * (size_of::<f32>() + size_of::<i32>())
+    }
+
+    fn allocate(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
+        let slots = MTP_SINGLE_GRAPH_MAX_STEPS * MAX_MTP_BATCH_CHAIN;
+        let k_elems = slots * sample::TOP_K_MAX;
+        Ok(Self {
+            init_positions: ctx.allocate(MAX_MTP_BATCH_CHAIN)?,
+            staged_init_positions: ctx.allocate_pinned(MAX_MTP_BATCH_CHAIN)?,
+            uniform_u: ctx.allocate(slots)?,
+            staged_uniform_u: ctx.allocate_pinned(slots)?,
+            sampling_params: ctx.allocate(MAX_MTP_BATCH_CHAIN * 4)?,
+            staged_sampling_params: ctx.allocate_pinned(MAX_MTP_BATCH_CHAIN * 4)?,
+            chain_tokens_out: ctx.allocate(slots)?,
+            host_tokens_out: ctx.allocate_pinned(slots)?,
+            chain_argmax_out: ctx.allocate(slots)?,
+            chain_topk_vals_out: ctx.allocate(k_elems)?,
+            host_topk_vals_out: ctx.allocate_pinned(k_elems)?,
+            chain_topk_ids_out: ctx.allocate(k_elems)?,
+            host_topk_ids_out: ctx.allocate_pinned(k_elems)?,
+        })
+    }
+}
+
+/// Persistent GPU 1 tables and I/O buffers for `--mtp-single-graph` (Wave Q24 + Q29 + P4a).
 /// Allocated ONLY when `options.mtp_head && options.mtp_single_graph` (0 B when off).
 struct MtpSingleGraphState<'ctx> {
     vocab_len: usize,
@@ -3179,6 +3254,7 @@ struct MtpSingleGraphState<'ctx> {
     host_topk_vals_out: PinnedBuffer<'ctx, f32>,
     chain_topk_ids_out: DeviceBuffer<'ctx, i32>,
     host_topk_ids_out: PinnedBuffer<'ctx, i32>,
+    batch_chain: Option<MtpBatchChainBuffers<'ctx>>,
 }
 
 impl<'ctx> MtpSingleGraphState<'ctx> {
@@ -3197,6 +3273,7 @@ impl<'ctx> MtpSingleGraphState<'ctx> {
         stream: &Stream<'ctx>,
         host: Arc<HostTensors>,
         vocab: &DraftVocab,
+        enable_batch_chain: bool,
     ) -> Result<Self, ExecutorError> {
         let glue = mtp::MtpGlue::from_host(host)?;
         let vocab_len = vocab.len();
@@ -3232,6 +3309,11 @@ impl<'ctx> MtpSingleGraphState<'ctx> {
         stream.copy_from_host(&lut_host, &vocab_to_local_lut)?;
 
         let k_elems = MTP_SINGLE_GRAPH_MAX_STEPS * sample::TOP_K_MAX;
+        let batch_chain = if enable_batch_chain {
+            Some(MtpBatchChainBuffers::allocate(ctx)?)
+        } else {
+            None
+        };
         Ok(Self {
             vocab_len,
             pre_normed_embed,
@@ -3249,6 +3331,7 @@ impl<'ctx> MtpSingleGraphState<'ctx> {
             host_topk_vals_out: ctx.allocate_pinned(k_elems)?,
             chain_topk_ids_out: ctx.allocate(k_elems)?,
             host_topk_ids_out: ctx.allocate_pinned(k_elems)?,
+            batch_chain,
         })
     }
 }
@@ -3259,6 +3342,15 @@ pub(crate) struct MtpSingleGraphRound {
     pub proposals: Vec<sample::Proposal>,
     pub confidences: Vec<f32>,
     pub is_sampled: bool,
+    pub phases: mtp::DraftPhaseTiming,
+}
+
+/// Output of one fused `--mtp-batch-fast` + `--mtp-single-graph` multi-request draft round.
+pub(crate) struct MtpBatchGraphRound {
+    pub drafts: Vec<Vec<i32>>,
+    pub proposals: Vec<Vec<sample::Proposal>>,
+    pub confidences: Vec<Vec<f32>>,
+    pub has_sampled: bool,
     pub phases: mtp::DraftPhaseTiming,
 }
 
@@ -3283,6 +3375,56 @@ struct PresenceTopkBuffers<'ctx> {
     mask_host: PinnedBuffer<'ctx, u32>,
     step_tokens_host: PinnedBuffer<'ctx, i32>,
     penalty_host: PinnedBuffer<'ctx, f32>,
+}
+
+/// Wave P4b (`--fast-batch-topk`): fixed Rank-1 multi-slot presence-penalty bitmask
+/// (`16 * 31,040 B = 496,640 B < 0.5 MiB`) + per-row slot/offset/penalty/step-token
+/// staging buffers. Allocated lazily on first eligible sampled slot (0 B when off).
+struct BatchPresenceTopkBuffers<'ctx> {
+    masks_dev: DeviceBuffer<'ctx, u32>,
+    masks_host: Box<[PinnedBuffer<'ctx, u32>]>,
+    row_to_slot_dev: DeviceBuffer<'ctx, i32>,
+    row_to_step_offset_dev: DeviceBuffer<'ctx, i32>,
+    step_tokens_dev: DeviceBuffer<'ctx, i32>,
+    penalty_dev: DeviceBuffer<'ctx, f32>,
+    row_to_slot_host: PinnedBuffer<'ctx, i32>,
+    row_to_step_offset_host: PinnedBuffer<'ctx, i32>,
+    step_tokens_host: PinnedBuffer<'ctx, i32>,
+    penalty_host: PinnedBuffer<'ctx, f32>,
+    uploaded_mask_version: [u64; MAX_REQUESTS],
+    uploaded_slot_generation: [u64; MAX_REQUESTS],
+}
+
+impl<'ctx> BatchPresenceTopkBuffers<'ctx> {
+    #[cfg(test)]
+    fn device_bytes() -> usize {
+        MAX_REQUESTS * topk_cuda::PRESENCE_MASK_WORDS * size_of::<u32>()
+            + 2 * topk_cuda::MAX_BATCH_TOPK_ROWS * size_of::<i32>()
+            + MAX_REQUESTS * topk_cuda::MAX_PRESENCE_STEP_TOKENS * size_of::<i32>()
+            + topk_cuda::MAX_BATCH_TOPK_ROWS * size_of::<f32>()
+    }
+
+    fn allocate(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
+        let mut masks_host = Vec::with_capacity(MAX_REQUESTS);
+        for _ in 0..MAX_REQUESTS {
+            masks_host.push(ctx.allocate_pinned(topk_cuda::PRESENCE_MASK_WORDS)?);
+        }
+        Ok(Self {
+            masks_dev: ctx.allocate(MAX_REQUESTS * topk_cuda::PRESENCE_MASK_WORDS)?,
+            masks_host: masks_host.into_boxed_slice(),
+            row_to_slot_dev: ctx.allocate(topk_cuda::MAX_BATCH_TOPK_ROWS)?,
+            row_to_step_offset_dev: ctx.allocate(topk_cuda::MAX_BATCH_TOPK_ROWS)?,
+            step_tokens_dev: ctx.allocate(MAX_REQUESTS * topk_cuda::MAX_PRESENCE_STEP_TOKENS)?,
+            penalty_dev: ctx.allocate(topk_cuda::MAX_BATCH_TOPK_ROWS)?,
+            row_to_slot_host: ctx.allocate_pinned(topk_cuda::MAX_BATCH_TOPK_ROWS)?,
+            row_to_step_offset_host: ctx.allocate_pinned(topk_cuda::MAX_BATCH_TOPK_ROWS)?,
+            step_tokens_host: ctx
+                .allocate_pinned(MAX_REQUESTS * topk_cuda::MAX_PRESENCE_STEP_TOKENS)?,
+            penalty_host: ctx.allocate_pinned(topk_cuda::MAX_BATCH_TOPK_ROWS)?,
+            uploaded_mask_version: [0; MAX_REQUESTS],
+            uploaded_slot_generation: [0; MAX_REQUESTS],
+        })
+    }
 }
 
 struct TimedKernel<'ctx> {
@@ -3707,9 +3849,11 @@ pub struct Layer0Executor<'ctx> {
     fast_draft_sampling: bool,
     fast_argmax_cuda: bool,
     fast_presence_topk20: bool,
+    fast_batch_topk: bool,
     topk_cuda: Option<topk_cuda::TopkCudaBackend<'ctx>>,
     mtp_fc_w8a16: bool,
     mtp_fc_overlap: bool,
+    mtp_batch_fast: bool,
     mtp_single_graph: Option<MtpSingleGraphState<'ctx>>,
     tensors: HashMap<String, TensorBuffer<'ctx>>,
     /// Entry functions resolved at load, keyed by cubin (one entry symbol per cubin).
@@ -3749,6 +3893,9 @@ pub struct Layer0Executor<'ctx> {
     /// Wave D12 (`--fast-presence-topk20`): fixed Rank-1 presence bitmask + step tokens +
     /// penalty staging buffers, allocated lazily on first eligible presence-penalized slot.
     presence_topk: Option<PresenceTopkBuffers<'ctx>>,
+    /// Wave P4b (`--fast-batch-topk`): fixed Rank-1 multi-slot presence bitmask + per-row
+    /// staging buffers, allocated lazily on first eligible sampled slot (0 B when off).
+    batch_presence_topk: Option<BatchPresenceTopkBuffers<'ctx>>,
     /// One row of logits for `head_topk_check`.
     topk_check_logits: Option<PinnedBuffer<'ctx, u16>>,
     /// Sampled requests by slot (`set_sampling`); None decodes greedily.
@@ -3796,6 +3943,9 @@ pub struct Layer0Executor<'ctx> {
     /// Wave D12: the in-flight solo Rank-1 sampled step dispatches
     /// `lm_topk20_penalized_{split,merge}_cuda` (read until consumed by host sampling).
     head_topk_presence20: Cell<bool>,
+    /// Wave P4b: the in-flight multi-slot Rank-1 sampled step dispatches
+    /// `lm_topk20_penalized_batch_split_cuda` + `lm_topk20_penalized_merge_cuda`.
+    head_topk_batch_presence20: Cell<bool>,
     /// Wave D2: single-request MTP absorb slices `launch_final_head` to row `tokens - 1`.
     head_last_row_only: Cell<bool>,
     /// Launch and commit semantics of the in-flight step.
@@ -6229,6 +6379,21 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--fast-presence-topk20 requires --fast-draft-sampling".to_owned(),
             ));
         }
+        if options.fast_batch_topk && !options.fast_draft_sampling {
+            return Err(ExecutorError::Manifest(
+                "--fast-batch-topk requires --fast-draft-sampling".to_owned(),
+            ));
+        }
+        if options.mtp_batch_fast && !options.fast_draft_sampling {
+            return Err(ExecutorError::Manifest(
+                "--mtp-batch-fast requires --fast-draft-sampling".to_owned(),
+            ));
+        }
+        if options.mtp_batch_fast && !options.mtp_single_graph {
+            return Err(ExecutorError::Manifest(
+                "--mtp-batch-fast requires --mtp-single-graph".to_owned(),
+            ));
+        }
         let topk_cuda = if options.fast_draft_sampling && head {
             if let Some(directory) = &options.topk_cuda_kernels {
                 Some(topk_cuda::TopkCudaBackend::load(ctx, directory)?)
@@ -6255,6 +6420,41 @@ impl<'ctx> Layer0Executor<'ctx> {
                     "--fast-presence-topk20 requires `{}` and `{}` in topk_cuda (rebuild topk_cuda)",
                     topk_cuda::SPLIT20_PENALIZED_KERNEL,
                     topk_cuda::MERGE20_PENALIZED_KERNEL,
+                )));
+            }
+        }
+        if options.fast_batch_topk && head && !options.mtp_head {
+            if !topk_cuda
+                .as_ref()
+                .is_some_and(|topk| topk.has_argmax() && topk.has_penalized_batch_topk20())
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "--fast-batch-topk requires `{}`, `{}`, `{}`, and `{}` in topk_cuda (rebuild topk_cuda)",
+                    topk_cuda::ARGMAX_SPLIT_KERNEL,
+                    topk_cuda::ARGMAX_MERGE_KERNEL,
+                    topk_cuda::SPLIT20_PENALIZED_BATCH_KERNEL,
+                    topk_cuda::MERGE20_PENALIZED_KERNEL,
+                )));
+            }
+        }
+        if options.mtp_batch_fast && options.mtp_head {
+            if !topk_cuda
+                .as_ref()
+                .is_some_and(topk_cuda::TopkCudaBackend::has_gather_last_rows)
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "--mtp-batch-fast requires `{}` in topk_cuda (rebuild topk_cuda)",
+                    topk_cuda::GATHER_LAST_ROWS_KERNEL,
+                )));
+            }
+            if mtp_single_graph_enabled
+                && !topk_cuda
+                    .as_ref()
+                    .is_some_and(topk_cuda::TopkCudaBackend::has_chain_link_batch)
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "--mtp-batch-fast with --mtp-single-graph requires `{}` in topk_cuda (rebuild topk_cuda)",
+                    topk_cuda::CHAIN_LINK_BATCH_KERNEL,
                 )));
             }
         }
@@ -6299,7 +6499,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .draft_vocab
                 .as_deref()
                 .expect("validated draft_vocab for --mtp-single-graph");
-            Some(MtpSingleGraphState::load(ctx, &stream, host, vocab)?)
+            Some(MtpSingleGraphState::load(
+                ctx,
+                &stream,
+                host,
+                vocab,
+                options.mtp_batch_fast,
+            )?)
         } else {
             None
         };
@@ -6640,9 +6846,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 fast_draft_sampling: options.fast_draft_sampling,
                 fast_argmax_cuda: options.fast_argmax_cuda,
                 fast_presence_topk20: options.fast_presence_topk20,
+                fast_batch_topk: options.fast_batch_topk,
                 topk_cuda,
                 mtp_fc_w8a16,
                 mtp_fc_overlap,
+                mtp_batch_fast: options.mtp_batch_fast,
                 mtp_single_graph,
                 tensors,
                 functions,
@@ -6691,6 +6899,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 },
                 topk: None,
                 presence_topk: None,
+                batch_presence_topk: None,
                 topk_check_logits: if options.head_topk_check {
                     Some(ctx.allocate_pinned(VOCAB_SIZE)?)
                 } else {
@@ -6724,6 +6933,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 head_topk: Cell::new(false),
                 head_topk_fast20: Cell::new(false),
                 head_topk_presence20: Cell::new(false),
+                head_topk_batch_presence20: Cell::new(false),
                 head_last_row_only: Cell::new(false),
                 step_kind: Cell::new(StepKind::Reference),
                 skip_prefill_lm_head: Cell::new(false),
@@ -7277,6 +7487,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         slot.qsa_ring_max_written = -1;
         self.scratch.output_tokens[index] = 0;
         self.scratch.latest_step[index] = false;
+        if let Some(bp) = &mut self.batch_presence_topk {
+            bp.uploaded_mask_version[index] = 0;
+            bp.uploaded_slot_generation[index] = 0;
+        }
         let generation = self.generations[index];
         Ok(Request {
             slot: index as u8,
@@ -7390,6 +7604,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         dst.qsa_ring_max_written = from_qsa_ring_max_written;
         self.scratch.output_tokens[index] = 0;
         self.scratch.latest_step[index] = false;
+        if let Some(bp) = &mut self.batch_presence_topk {
+            bp.uploaded_mask_version[index] = 0;
+            bp.uploaded_slot_generation[index] = 0;
+        }
         Ok(Request {
             slot: index as u8,
             generation: self.generations[index],
@@ -7590,6 +7808,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.slots[index].qsa_ring_max_written = -1;
         self.scratch.output_tokens[index] = 0;
         self.scratch.latest_step[index] = false;
+        if let Some(bp) = &mut self.batch_presence_topk {
+            bp.uploaded_mask_version[index] = 0;
+            bp.uploaded_slot_generation[index] = 0;
+        }
         self.samplers[index] = None;
         self.generations[index] = self.generations[index]
             .checked_add(1)
@@ -7656,6 +7878,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                 });
             }
             sampler.enable_presence_mask(VOCAB_SIZE);
+        }
+        if self.fast_batch_topk
+            && self.final_head
+            && !self.mtp_head
+            && sampling.fits_batch_presence_topk_fast(topk_cuda::TOPK_FAST as u32)
+        {
+            if self.batch_presence_topk.is_none() {
+                self.batch_presence_topk = Some(BatchPresenceTopkBuffers::allocate(self.context)?);
+            }
+            if sampling.presence_penalty != 0.0 && sampler.presence_mask().is_none() {
+                sampler.enable_presence_mask(VOCAB_SIZE);
+            }
+            if let Some(bp) = &mut self.batch_presence_topk {
+                bp.uploaded_mask_version[index] = 0;
+                bp.uploaded_slot_generation[index] = 0;
+            }
         }
         self.samplers[index] = Some(sampler);
         Ok(())
@@ -7889,6 +8127,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                  executor whose latest step included it)"
                     .to_owned(),
             ));
+        }
+        if self.scratch.last_step_head_compacted {
+            return Ok(DeviceMultiRows {
+                buffer: self.scratch.streams_a.raw_address(),
+                context: self.context.raw_handle(),
+                first_row: self.scratch.output_compacted_row[slot],
+                rows: 1,
+            });
         }
         Ok(DeviceMultiRows {
             buffer: self.scratch.streams_a.raw_address(),
@@ -8413,17 +8659,30 @@ impl<'ctx> Layer0Executor<'ctx> {
             && self.generation_logits.is_none()
             && self.topk_check_logits.is_none();
         self.step_kind.set(kind);
+        if download_multi && batch.len() > 1 {
+            self.head_last_row_only.set(false);
+        }
         let fast_d2h = self.fast_draft_sampling;
         let has_extra_post_launch = extra_post_launch.is_some();
         let batched = batch.len() > 1;
         let all_argmax_rows = self.generation_multi.is_some() || batched;
         let total_rows = batch.iter().map(DecodeRequest::token_count).sum::<usize>();
-        let argmax_len = if all_argmax_rows { total_rows } else { 1 };
+        let batch_head_compacted =
+            batched && self.head_last_row_only_active(batch.len() as u32, total_rows as u32);
+        let argmax_len = if batch_head_compacted {
+            batch.len()
+        } else if all_argmax_rows {
+            total_rows
+        } else {
+            1
+        };
         let mut argmax_first = 0usize;
         let timed = if fast_d2h || has_extra_post_launch {
             self.run_timed_with_post_launch(batch, None, prepared, sync_after_post_launch, |exec| {
                 if fast_d2h {
-                    argmax_first = if all_argmax_rows {
+                    argmax_first = if batch_head_compacted {
+                        0
+                    } else if all_argmax_rows {
                         exec.scratch.output_compact[batch[0].request.slot_index()][0]
                     } else {
                         let decode = &batch[0];
@@ -8496,11 +8755,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.head_last_row_only.set(false);
         self.active_device_input_slot.set(0);
         self.mtp_device_embed.set(false);
-        let presence_already_applied = self.head_topk_presence20.replace(false);
+        let presence_already_applied = self.head_topk_presence20.replace(false)
+            || self.head_topk_batch_presence20.replace(false);
         let mut timing = timed?;
         let started = Instant::now();
         if !fast_d2h {
-            argmax_first = if all_argmax_rows {
+            argmax_first = if batch_head_compacted {
+                0
+            } else if all_argmax_rows {
                 self.scratch.output_compact[batch[0].request.slot_index()][0]
             } else {
                 let decode = &batch[0];
@@ -8581,8 +8843,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             multi_download_seconds = download_started.elapsed().as_secs_f64();
         }
         let mut requests = Vec::with_capacity(batch.len());
-        for decode in batch {
+        if batch_head_compacted {
+            self.scratch.last_step_head_compacted = true;
+        }
+        for (req_idx, decode) in batch.iter().enumerate() {
             let slot = decode.request.slot_index();
+            if batch_head_compacted {
+                self.scratch.output_compacted_row[slot] = req_idx;
+            }
             let token_count = decode.token_count();
             let mut payload_bf16 = Vec::new();
             if download_payload && let Some(host) = &self.generation_payload {
@@ -8606,25 +8874,30 @@ impl<'ctx> Layer0Executor<'ctx> {
             let mut argmax = Vec::new();
             let mut multi_bf16 = Vec::new();
             if let (Some(ids), Some(multi)) = (&self.generation_argmax, &self.generation_multi) {
-                let first = self.scratch.output_compact[slot][0];
-                argmax.extend_from_slice(
-                    &ids.as_slice()?[first - argmax_first..first - argmax_first + token_count],
-                );
-                let len = token_count * HC_WIDTH;
-                if !fast_d2h && download_multi && !batched {
-                    let download_started = Instant::now();
-                    self.stream.copy_to_host_range_len(
-                        &self.scratch.streams_a,
-                        first * HC_WIDTH,
-                        multi,
-                        len,
-                    )?;
-                    multi_download_seconds += download_started.elapsed().as_secs_f64();
-                }
-                if download_multi {
-                    multi_bf16.extend_from_slice(
-                        &multi.as_slice()?[first * HC_WIDTH..first * HC_WIDTH + len],
+                if batch_head_compacted {
+                    argmax.resize(token_count, 0);
+                    argmax[token_count - 1] = ids.as_slice()?[req_idx];
+                } else {
+                    let first = self.scratch.output_compact[slot][0];
+                    argmax.extend_from_slice(
+                        &ids.as_slice()?[first - argmax_first..first - argmax_first + token_count],
                     );
+                    let len = token_count * HC_WIDTH;
+                    if !fast_d2h && download_multi && !batched {
+                        let download_started = Instant::now();
+                        self.stream.copy_to_host_range_len(
+                            &self.scratch.streams_a,
+                            first * HC_WIDTH,
+                            multi,
+                            len,
+                        )?;
+                        multi_download_seconds += download_started.elapsed().as_secs_f64();
+                    }
+                    if download_multi {
+                        multi_bf16.extend_from_slice(
+                            &multi.as_slice()?[first * HC_WIDTH..first * HC_WIDTH + len],
+                        );
+                    }
                 }
             }
             // Near-tie margins (docs/mtp.md): full-logits download + host
@@ -8656,8 +8929,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             let mut next_token = if let Some(last) = argmax.last() {
                 Some(*last)
             } else if let Some(host) = &self.generation_argmax {
-                let compact = self.scratch.output_compact[slot][token_count - 1];
-                Some(host.as_slice()?[compact - argmax_first])
+                if batch_head_compacted {
+                    Some(host.as_slice()?[req_idx])
+                } else {
+                    let compact = self.scratch.output_compact[slot][token_count - 1];
+                    Some(host.as_slice()?[compact - argmax_first])
+                }
             } else {
                 None
             };
@@ -8678,7 +8955,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     token_count
                 };
                 let first = token_count - rows;
-                let row = self.scratch.output_compact[slot][first] - argmax_first;
+                let row = if batch_head_compacted {
+                    req_idx
+                } else {
+                    self.scratch.output_compact[slot][first] - argmax_first
+                };
                 let candidates = row * sample::TOP_K_MAX..(row + rows) * sample::TOP_K_MAX;
                 let (logits, ids) = (
                     &topk.host_logits.as_slice()?[candidates.clone()],
@@ -9510,14 +9791,26 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.head_last_row_only.set(last_row_only);
     }
 
-    fn head_last_row_only_active(&self, tokens: u32) -> bool {
-        self.head_last_row_only.get()
-            && self.mtp_head
-            && self.fast_draft_sampling
-            && !self.skip_prefill_lm_head.get()
-            && tokens > 1
-            && self.generation_logits.is_none()
-            && self.topk_check_logits.is_none()
+    fn head_last_row_only_active(&self, batch: u32, tokens: u32) -> bool {
+        if !self.head_last_row_only.get()
+            || !self.mtp_head
+            || !self.fast_draft_sampling
+            || self.skip_prefill_lm_head.get()
+            || self.generation_logits.is_some()
+            || self.topk_check_logits.is_some()
+        {
+            return false;
+        }
+        if batch <= 1 {
+            tokens > 1
+        } else {
+            self.mtp_batch_fast
+                && tokens > batch
+                && self
+                    .topk_cuda
+                    .as_ref()
+                    .is_some_and(topk_cuda::TopkCudaBackend::has_gather_last_rows)
+        }
     }
 
     fn use_topk20_for_batch(&self, batch: &[DecodeRequest]) -> bool {
@@ -9532,8 +9825,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             return false;
         }
         let tokens: u32 = batch.iter().map(|decode| decode.token_count() as u32).sum();
-        let head_tokens = if self.head_last_row_only_active(tokens) {
-            1
+        let batch_len = batch.len() as u32;
+        let head_tokens = if self.head_last_row_only_active(batch_len, tokens) {
+            batch_len
         } else {
             tokens
         };
@@ -9628,6 +9922,145 @@ impl<'ctx> Layer0Executor<'ctx> {
             .copy_from_host_async(&presence.step_tokens_host, &presence.step_tokens_dev)?;
         self.stream
             .copy_from_host_async(&presence.penalty_host, &presence.penalty_dev)?;
+        Ok(())
+    }
+
+    /// Wave P4b (`--fast-batch-topk`): returns true when a Rank-1 target batch
+    /// (`batch >= 2` or `tokens > 8`, keeping `c1` `batch == 1 && M <= 8` on the
+    /// untouched `v13` path) can dispatch multi-slot GPU top-20 via
+    /// `lm_topk20_penalized_batch_split_cuda` + `lm_topk20_penalized_merge_cuda`.
+    fn use_batch_presence_topk20_for_batch(&self, batch: &[DecodeRequest]) -> bool {
+        if !self.fast_batch_topk
+            || !self.fast_draft_sampling
+            || !self.head_topk.get()
+            || self.head_topk_presence20.get()
+            || self.mtp_head
+            || !self.final_head
+            || self.step_kind.get().is_prefill()
+            || self.topk_check_logits.is_some()
+            || self.batch_presence_topk.is_none()
+            || self.head_vocab_rows() != VOCAB_SIZE
+            || !self
+                .topk_cuda
+                .as_ref()
+                .is_some_and(topk_cuda::TopkCudaBackend::has_penalized_batch_topk20)
+        {
+            return false;
+        }
+        let total_tokens: usize = batch.iter().map(DecodeRequest::token_count).sum();
+        // Keep `v13`'s `c1` (`batch == 1, M <= 8`) path 100% untouched.
+        if batch.len() == 1 && total_tokens <= topk_cuda::MAX_PRESENCE_STEP_TOKENS {
+            return false;
+        }
+        if topk_cuda::TopkCudaBackend::batch_splits_for_step(
+            total_tokens as u32,
+            self.head_vocab_rows(),
+        )
+        .is_none()
+        {
+            return false;
+        }
+        let mut any_sampled = false;
+        for decode in batch {
+            if let Some(sampler) = &self.samplers[decode.request.slot_index()] {
+                any_sampled = true;
+                if !sampler
+                    .sampling()
+                    .fits_batch_presence_topk_fast(topk_cuda::TOPK_FAST as u32)
+                {
+                    return false;
+                }
+                if sampler.sampling().presence_penalty != 0.0
+                    && (sampler.presence_mask().is_none()
+                        || decode.token_count() > topk_cuda::MAX_PRESENCE_STEP_TOKENS
+                        || decode.token_ids.len() != decode.token_count())
+                {
+                    return false;
+                }
+            }
+        }
+        any_sampled
+    }
+
+    fn stage_batch_presence_topk(&mut self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
+        let total_tokens: usize = batch.iter().map(DecodeRequest::token_count).sum();
+        let bp = self
+            .batch_presence_topk
+            .as_mut()
+            .expect("batch presence topk20 buffers");
+        let mut dirty_slots = Vec::new();
+        {
+            let r2s = bp.row_to_slot_host.as_mut_slice()?;
+            let r2o = bp.row_to_step_offset_host.as_mut_slice()?;
+            let st_host = bp.step_tokens_host.as_mut_slice()?;
+            let pen_host = bp.penalty_host.as_mut_slice()?;
+            let mut compact = 0usize;
+            for decode in batch {
+                let slot = decode.request.slot_index();
+                let count = decode.token_count();
+                if let Some(sampler) = &self.samplers[slot]
+                    && sampler.sampling().presence_penalty != 0.0
+                {
+                    let mask = sampler
+                        .presence_mask()
+                        .expect("batch presence topk20 requires slot presence mask");
+                    let version = sampler.presence_mask_version();
+                    if bp.uploaded_slot_generation[slot] != decode.request.generation
+                        || bp.uploaded_mask_version[slot] != version
+                    {
+                        bp.masks_host[slot].as_mut_slice()?.copy_from_slice(mask);
+                        dirty_slots.push((slot, decode.request.generation, version));
+                    }
+                    let at = (self.slots[slot].position + 1) as u64;
+                    let reply_start = sampler.reply_start();
+                    let st_base = slot * topk_cuda::MAX_PRESENCE_STEP_TOKENS;
+                    st_host[st_base..st_base + topk_cuda::MAX_PRESENCE_STEP_TOKENS].fill(-1);
+                    for (k, &tok) in decode.token_ids.iter().enumerate() {
+                        if at + k as u64 >= reply_start {
+                            st_host[st_base + k] = tok as i32;
+                        }
+                    }
+                    let penalty = sampler.sampling().presence_penalty;
+                    for k in 0..count {
+                        r2s[compact] = slot as i32;
+                        r2o[compact] = k as i32;
+                        pen_host[compact] = penalty;
+                        compact += 1;
+                    }
+                } else {
+                    for _ in 0..count {
+                        r2s[compact] = -1;
+                        r2o[compact] = 0;
+                        pen_host[compact] = 0.0;
+                        compact += 1;
+                    }
+                }
+            }
+            debug_assert_eq!(compact, total_tokens);
+        }
+        for (slot, generation, version) in dirty_slots {
+            self.stream.copy_from_host_range_async(
+                &bp.masks_host[slot],
+                &bp.masks_dev,
+                slot * topk_cuda::PRESENCE_MASK_WORDS,
+            )?;
+            bp.uploaded_slot_generation[slot] = generation;
+            bp.uploaded_mask_version[slot] = version;
+        }
+        self.stream.copy_from_host_prefix_async(
+            &bp.row_to_slot_host,
+            &bp.row_to_slot_dev,
+            total_tokens,
+        )?;
+        self.stream.copy_from_host_prefix_async(
+            &bp.row_to_step_offset_host,
+            &bp.row_to_step_offset_dev,
+            total_tokens,
+        )?;
+        self.stream
+            .copy_from_host_async(&bp.step_tokens_host, &bp.step_tokens_dev)?;
+        self.stream
+            .copy_from_host_prefix_async(&bp.penalty_host, &bp.penalty_dev, total_tokens)?;
         Ok(())
     }
 
@@ -9735,6 +10168,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.head_topk_fast20.set(self.use_topk20_for_batch(batch));
         self.head_topk_presence20
             .set(self.use_presence_topk20_for_batch(batch));
+        self.head_topk_batch_presence20
+            .set(self.use_batch_presence_topk20_for_batch(batch));
         let result = (|| {
             let host_started = Instant::now();
             let staged = match prepared {
@@ -9756,6 +10191,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             if self.head_topk_presence20.get() {
                 self.stage_presence_topk(batch)?;
+            } else if self.head_topk_batch_presence20.get() {
+                self.stage_batch_presence_topk(batch)?;
             }
             let stage_inputs_seconds = host_started.elapsed().as_secs_f64();
             // Recorded after staging, so gpu_seconds is launch work only and
@@ -9825,6 +10262,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.head_last_row_only.set(false);
         if let Err(error) = result {
             self.head_topk_presence20.set(false);
+            self.head_topk_batch_presence20.set(false);
+            if let Some(bp) = &mut self.batch_presence_topk {
+                for decode in batch {
+                    let slot = decode.request.slot_index();
+                    bp.uploaded_mask_version[slot] = 0;
+                    bp.uploaded_slot_generation[slot] = 0;
+                }
+            }
             let _ = self.context.make_current();
             // Drain any async H2D/D2H transfers already enqueued before the error
             // so executor-owned pinned buffers do not remain permanently HostInFlight.
@@ -10027,6 +10472,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.head_topk.set(false);
         self.head_topk_fast20.set(false);
         self.head_topk_presence20.set(false);
+        self.head_topk_batch_presence20.set(false);
         self.head_last_row_only.set(false);
         let result = (|| {
             let staged = self.stage_inputs(batch)?;
@@ -10040,6 +10486,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.qsa_skip_ring_write.set(false);
         self.head_topk_fast20.set(false);
         self.head_topk_presence20.set(false);
+        self.head_topk_batch_presence20.set(false);
         self.head_last_row_only.set(false);
         result
     }
@@ -10092,19 +10539,23 @@ impl<'ctx> Layer0Executor<'ctx> {
         let uniform = batch
             .iter()
             .all(|decode| decode.token_count() == first_count);
+        let uneven_max_batch = if self.mtp_batch_fast {
+            MAX_MTP_BATCH_CHAIN
+        } else {
+            4
+        };
         let (tokens_per_request, uneven_mtp) = if uniform {
             (first_count as u32, false)
         } else if self.fast_draft_sampling
             && self.mtp_head
-            && batch.len() <= 4
+            && batch.len() <= uneven_max_batch
             && !self.layer_inputs.as_ref().is_some_and(|inputs| inputs.used)
         {
             // Every drafter kernel grid/scalar inside `launch_step` (MTP glue,
             // PLE, QSA, HC, MoE, head) depends only on `(batch, total_tokens)`
             // plus the existing QSA graph-key fields; per-request boundaries
             // live in staged `query_starts` / `token_request` / `positions`.
-            // Capped at `batch <= 4` so high-concurrency batches (`c8`/`c16`)
-            // do not churn across dozens of `(batch, total_tokens)` captures.
+            // Capped at `batch <= 4` by default, or `batch <= 8` under `--mtp-batch-fast`.
             (tokens, true)
         } else {
             return None;
@@ -10142,7 +10593,20 @@ impl<'ctx> Layer0Executor<'ctx> {
             head_topk: self.head_topk.get(),
             head_topk_fast20: self.head_topk_fast20.get(),
             head_topk_presence20: self.head_topk_presence20.get(),
-            head_last_row_only: self.head_last_row_only_active(tokens),
+            head_topk_batch_presence20: self.head_topk_batch_presence20.get(),
+            fast_batch_argmax: self.fast_batch_topk
+                && !self.head_topk.get()
+                && tokens > 16
+                && topk_cuda::TopkCudaBackend::batch_splits_for_step(
+                    tokens,
+                    self.head_vocab_rows(),
+                )
+                .is_some()
+                && self
+                    .topk_cuda
+                    .as_ref()
+                    .is_some_and(topk_cuda::TopkCudaBackend::has_argmax),
+            head_last_row_only: self.head_last_row_only_active(batch.len() as u32, tokens),
             qsa_splits,
             qsa_scores_tokens,
             qsa_selector,
@@ -10232,10 +10696,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             };
             return Ok(());
         }
+        let uneven_cap = if self.mtp_batch_fast {
+            MAX_UNEVEN_MTP_GRAPH_BUCKETS_BATCH_FAST
+        } else {
+            MAX_UNEVEN_MTP_GRAPH_BUCKETS
+        };
         if self.graphs.len() >= MAX_GRAPH_BUCKETS
-            || (key.uneven_mtp
-                && self.graphs.keys().filter(|k| k.uneven_mtp).count()
-                    >= MAX_UNEVEN_MTP_GRAPH_BUCKETS)
+            || (key.uneven_mtp && self.graphs.keys().filter(|k| k.uneven_mtp).count() >= uneven_cap)
             || self.eager_only.contains(&key)
         {
             return self.launch_step(staged, batch.len() as u32, false);
@@ -10301,6 +10768,31 @@ impl<'ctx> Layer0Executor<'ctx> {
             })
     }
 
+    /// True when `--mtp-batch-fast` is enabled with `mtp_gather_last_rows_cuda` on this `mtp_head` executor.
+    pub(crate) fn mtp_batch_fast_active(&self) -> bool {
+        self.mtp_batch_fast
+            && self.mtp_head
+            && self.fast_draft_sampling
+            && self
+                .topk_cuda
+                .as_ref()
+                .is_some_and(topk_cuda::TopkCudaBackend::has_gather_last_rows)
+    }
+
+    /// True when `--mtp-batch-fast` + `--mtp-single-graph` multi-request chain graphs are active.
+    pub(crate) fn mtp_batch_fast_chain_active(&self) -> bool {
+        self.mtp_batch_fast_active()
+            && self.cuda_graph
+            && self
+                .mtp_single_graph
+                .as_ref()
+                .is_some_and(|sg| sg.batch_chain.is_some())
+            && self
+                .topk_cuda
+                .as_ref()
+                .is_some_and(topk_cuda::TopkCudaBackend::has_chain_link_batch)
+    }
+
     /// Graph-bucketed (or eager) decode score-block visibility (`scores_tokens`),
     /// shared identically across `GraphKey`, `MtpChainGraphKey`, `qsa_index_scores`
     /// decode CUDA launch grid, and `--qsa-cuda-select-split` dispatch threshold.
@@ -10358,6 +10850,9 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// calls interleaved with `draft_count - 1` `mtp_hidden_norm` + `launch_step(1)`
     /// calls) on `self.stream`. Capture-safe: no allocations, syncs, or host reads.
     fn launch_mtp_chain_steps(&self, key: MtpChainGraphKey) -> Result<(), ExecutorError> {
+        if key.batch > 1 {
+            return self.launch_mtp_chain_steps_batch(key);
+        }
         let sg = self
             .mtp_single_graph
             .as_ref()
@@ -10544,6 +11039,94 @@ impl<'ctx> Layer0Executor<'ctx> {
                     qsa_reuse_selection: key.qsa_reuse_selection,
                 };
                 self.launch_step(staged_one, 1, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Wave P4a (`--mtp-batch-fast` + `--mtp-single-graph`): enqueues the multi-request
+    /// chained MTP loop (`batch = 2..=8`, uniform `batch`-row steps `1..draft_count-1`)
+    /// on `self.stream` using `mtp_chain_step_link_batch_cuda` (`grid = (batch, 1, 1)`).
+    /// Capture-safe: zero allocations, syncs, or host reads.
+    fn launch_mtp_chain_steps_batch(&self, key: MtpChainGraphKey) -> Result<(), ExecutorError> {
+        let sg = self
+            .mtp_single_graph
+            .as_ref()
+            .expect("mtp_single_graph state");
+        let bc = sg
+            .batch_chain
+            .as_ref()
+            .expect("mtp_batch_fast chain buffers");
+        let topk_cuda = self.topk_cuda.as_ref().expect("topk_cuda backend");
+        let qsa = self.qsa.as_ref().expect("QSA scratch");
+        let id_map = self.tensor("lm_head.sm80_w8a16_id_map")?.as_arg();
+        let (topk_vals_arg, topk_ids_arg) = match &self.topk {
+            Some(topk) => (topk.logits.as_arg(), topk.ids.as_arg()),
+            None => (
+                bc.chain_topk_vals_out.as_arg(),
+                bc.chain_topk_ids_out.as_arg(),
+            ),
+        };
+        let link_fn = topk_cuda
+            .chain_link_batch_function()
+            .expect("mtp_chain_step_link_batch_cuda");
+        let link_cfg = topk_cuda
+            .chain_link_batch_config(key.batch)
+            .expect("mtp_chain_step_link_batch_cuda config");
+        let is_greedy_i32 = i32::from(key.is_greedy);
+        let mapped_i32 = 1_i32;
+        let vocab_size_i32 = VOCAB_SIZE as i32;
+        let vocab_len_i32 = sg.vocab_len as i32;
+        let batch_i32 = key.batch as i32;
+        let draft_count = key.draft_count;
+        for step_idx in 0..draft_count {
+            let advance_step = i32::from(step_idx + 1 < draft_count);
+            let link_args = [
+                topk_vals_arg.clone(),
+                topk_ids_arg.clone(),
+                self.scratch.head_argmax.as_arg(),
+                id_map.clone(),
+                bc.uniform_u.as_arg(),
+                bc.sampling_params.as_arg(),
+                sg.vocab_to_local_lut.as_arg(),
+                sg.pre_normed_embed.as_arg(),
+                self.scratch.attn_input.as_arg(),
+                self.scratch.pending_injection.as_arg(),
+                qsa.positions.as_arg(),
+                bc.init_positions.as_arg(),
+                self.scratch.token_request.as_arg(),
+                self.scratch.query_starts.as_arg(),
+                bc.chain_tokens_out.as_arg(),
+                bc.chain_topk_vals_out.as_arg(),
+                bc.chain_topk_ids_out.as_arg(),
+                bc.chain_argmax_out.as_arg(),
+                (step_idx as i32).into(),
+                batch_i32.into(),
+                is_greedy_i32.into(),
+                mapped_i32.into(),
+                vocab_size_i32.into(),
+                vocab_len_i32.into(),
+                advance_step.into(),
+                self.scratch.streams_a.as_arg(),
+                self.tensor(MTP_NORM_HIDDEN)?.as_arg(),
+                self.scratch.normed.as_arg(),
+                RMS_EPS.into(),
+            ];
+            self.timed(
+                || topk_cuda::CHAIN_LINK_BATCH_KERNEL.to_owned(),
+                || Ok(self.stream.launch(link_fn, link_cfg, &link_args)?),
+            )?;
+            if step_idx + 1 < draft_count {
+                let staged_b = StagedStep {
+                    tokens: key.batch,
+                    qsa_contiguous_full80: false,
+                    qsa_contiguous_pages: key.qsa_contiguous_pages,
+                    qsa_uniform_five: false,
+                    qsa_extended_ring: false,
+                    qsa_skip_ring_write: step_idx + 1 >= 6,
+                    qsa_reuse_selection: false,
+                };
+                self.launch_step(staged_b, key.batch, false)?;
             }
         }
         Ok(())
@@ -10796,6 +11379,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     last_bucket
                 };
             let chain_key = MtpChainGraphKey {
+                batch: 1,
                 absorb_last_row: if use_device_indirected_link {
                     None
                 } else {
@@ -10912,6 +11496,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.scratch.output_compact[slot_index][0] = 0;
             self.scratch.output_generation[slot_index] = request.generation;
             self.scratch.latest_step = [false; MAX_REQUESTS];
+            self.scratch.last_step_head_compacted = false;
             self.scratch.latest_step[slot_index] = true;
             let commit_seconds = commit_started.elapsed().as_secs_f64();
 
@@ -10935,6 +11520,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.mtp_step.set(false);
         self.head_topk.set(false);
         self.head_topk_fast20.set(false);
+        self.head_topk_presence20.set(false);
+        self.head_topk_batch_presence20.set(false);
         self.head_last_row_only.set(false);
         self.qsa_skip_ring_write.set(false);
         self.record_kernel_timing.set(false);
@@ -10952,6 +11539,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.timed_kernels.borrow_mut().clear();
                 // Invalidate partially updated scratch and page-table cache state.
                 self.scratch.latest_step = [false; MAX_REQUESTS];
+                self.scratch.last_step_head_compacted = false;
                 self.scratch.output_tokens[slot_index] = 0;
                 self.scratch.device_has_pending = DeviceHasPending::Unknown;
                 if let Some(qsa) = &mut self.qsa {
@@ -10959,6 +11547,450 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
                 if self.slots[slot_index].is_pending() {
                     let _ = self.slots[slot_index].abort_step();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Wave P4a (`--mtp-batch-fast` + `--mtp-single-graph`): executes a multi-request
+    /// (`batch = 2..=8`) MTP absorb (with batch `head_last_row_only` gather + uneven graph
+    /// capture) plus the full `draft_count`-step uniform chain in one GPU chain graph and
+    /// a SINGLE host synchronize at the end, running `post_launch` right after GPU 1's
+    /// absorb + chain + async D2H are enqueued. Returns `Ok(None)` cleanly to fall back
+    /// to step-by-step when dynamic preconditions (e.g. QSA bucket boundary crossing) do
+    /// not hold.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_mtp_absorb_and_chain_batch_graph_with_post_launch(
+        &mut self,
+        requests: &[Request],
+        absorb_counts: &[usize],
+        normed_embeds_bf16: Vec<Vec<u16>>,
+        hiddens: Vec<MtpHidden>,
+        draft_count: usize,
+        glue_seconds: f64,
+        post_launch: &mut dyn FnMut() -> Result<(), ExecutorError>,
+    ) -> Result<Option<MtpBatchGraphRound>, ExecutorError> {
+        let batch_len = requests.len();
+        if !self.mtp_batch_fast_chain_active()
+            || batch_len < 2
+            || batch_len > MAX_MTP_BATCH_CHAIN
+            || absorb_counts.len() != batch_len
+            || normed_embeds_bf16.len() != batch_len
+            || hiddens.len() != batch_len
+            || draft_count < 2
+            || draft_count > self.max_decode_tokens() - 1
+            || draft_count > MTP_SINGLE_GRAPH_MAX_STEPS
+            || self.kernel_timing
+            || self.generation_logits.is_some()
+            || self.topk_check_logits.is_some()
+            || self.layer_inputs.is_some()
+            || !self.tensors.contains_key("lm_head.sm80_w8a16_id_map")
+        {
+            return Ok(None);
+        }
+        let total_absorb_rows: usize = absorb_counts.iter().sum();
+        if total_absorb_rows > self.max_flat_rows
+            || absorb_counts
+                .iter()
+                .any(|&c| c == 0 || c > self.max_decode_tokens())
+        {
+            return Ok(None);
+        }
+        self.context.make_current()?;
+        let mut slot_indices = Vec::with_capacity(batch_len);
+        let mut old_base_pos = Vec::with_capacity(batch_len);
+        let mut new_base_pos = Vec::with_capacity(batch_len);
+        let mut first_chain_max_pos = 0u32;
+        let mut last_chain_max_pos = 0u32;
+        let Some(qsa_scratch) = &self.qsa else {
+            return Ok(None);
+        };
+        let qsa_max_context = qsa_scratch.max_context;
+        for (b, &request) in requests.iter().enumerate() {
+            let slot_index = self.validate_request(request)?;
+            if self.slots[slot_index].is_pending() {
+                return Err(ExecutorError::StepPending);
+            }
+            let old_pos = self.slots[slot_index].position;
+            let new_pos = old_pos + absorb_counts[b] as i64;
+            if new_pos < 0 {
+                return Ok(None);
+            }
+            let first_pos = (new_pos + 1) as u32;
+            let last_pos = (new_pos + draft_count as i64 - 1) as u32;
+            if (last_pos as usize) >= qsa_max_context {
+                return Ok(None);
+            }
+            first_chain_max_pos = first_chain_max_pos.max(first_pos);
+            last_chain_max_pos = last_chain_max_pos.max(last_pos);
+            slot_indices.push(slot_index);
+            old_base_pos.push(old_pos);
+            new_base_pos.push(new_pos);
+        }
+        let first_bucket = self.qsa_decode_bucket_for_pos(batch_len as u32, first_chain_max_pos);
+        let last_bucket = self.qsa_decode_bucket_for_pos(batch_len as u32, last_chain_max_pos);
+        if first_bucket != last_bucket {
+            return Ok(None);
+        }
+        let samplings: Vec<Option<sample::Sampling>> = slot_indices
+            .iter()
+            .map(|&slot| self.samplers[slot].as_ref().map(|s| *s.sampling()))
+            .collect();
+        let is_greedy = samplings.iter().all(Option::is_none);
+        if !is_greedy && self.topk.is_none() {
+            return Ok(None);
+        }
+
+        let absorb_decode: Vec<DecodeRequest> = requests
+            .iter()
+            .zip(normed_embeds_bf16)
+            .zip(hiddens)
+            .map(|((&request, normed_embed_bf16), hidden)| DecodeRequest {
+                request,
+                tokens_bf16: Vec::new(),
+                token_ids: Vec::new(),
+                entry_pending: None,
+                layer_inputs: Vec::new(),
+                mtp_glue: Some(MtpGlueInput {
+                    normed_embed_bf16,
+                    hidden,
+                }),
+                device_inputs: false,
+            })
+            .collect();
+        self.validate_batch(&absorb_decode)?;
+        for (begun, &slot_index) in slot_indices.iter().enumerate() {
+            if let Err(error) = self.slots[slot_index].begin_step(StepKind::GenerationDecode) {
+                for &prev in &slot_indices[..begun] {
+                    let _ = self.slots[prev].abort_step();
+                }
+                return Err(error);
+            }
+            self.slots[slot_index].uses_c1_shared_recurrent = false;
+        }
+        self.step_kind.set(StepKind::GenerationDecode);
+        self.mtp_step.set(true);
+        self.qsa_skip_ring_write.set(false);
+        self.head_topk.set(!is_greedy);
+        let use_topk20 = !is_greedy
+            && self
+                .topk_cuda
+                .as_ref()
+                .is_some_and(topk_cuda::TopkCudaBackend::has_topk20)
+            && topk_cuda::TopkCudaBackend::splits_for_step(
+                batch_len as u32,
+                self.head_vocab_rows(),
+            )
+            .is_some()
+            && samplings
+                .iter()
+                .flatten()
+                .all(|s| s.fits_topk_fast(topk_cuda::TOPK_FAST as u32, true));
+        self.head_topk_fast20.set(use_topk20);
+        self.head_topk_presence20.set(false);
+        self.head_topk_batch_presence20.set(false);
+        self.head_last_row_only.set(total_absorb_rows > batch_len);
+        self.record_kernel_timing.set(false);
+
+        let run_result = (|| -> Result<MtpBatchGraphRound, ExecutorError> {
+            let stage_started = Instant::now();
+            let staged_absorb = self.stage_inputs(&absorb_decode)?;
+            {
+                let sg = self
+                    .mtp_single_graph
+                    .as_mut()
+                    .expect("mtp_single_graph state");
+                let bc = sg
+                    .batch_chain
+                    .as_mut()
+                    .expect("mtp_batch_fast chain buffers");
+                {
+                    let init_pos = bc.staged_init_positions.as_mut_slice()?;
+                    for (b, &pos) in new_base_pos.iter().enumerate() {
+                        init_pos[b] = (pos + 1) as i32;
+                    }
+                }
+                self.stream.copy_from_host_prefix_async(
+                    &bc.staged_init_positions,
+                    &bc.init_positions,
+                    batch_len,
+                )?;
+                {
+                    let params = bc.staged_sampling_params.as_mut_slice()?;
+                    for (b, sampling_opt) in samplings.iter().enumerate() {
+                        let base = b * 4;
+                        if let Some(sampling) = sampling_opt {
+                            params[base] = sampling.temperature;
+                            params[base + 1] = sampling.top_p;
+                            params[base + 2] =
+                                (sampling.top_k as usize).clamp(1, sample::TOP_K_MAX) as f32;
+                            params[base + 3] = 0.0;
+                        } else {
+                            params[base] = 0.0;
+                            params[base + 1] = 0.0;
+                            params[base + 2] = 0.0;
+                            params[base + 3] = 1.0;
+                        }
+                    }
+                }
+                self.stream.copy_from_host_prefix_async(
+                    &bc.staged_sampling_params,
+                    &bc.sampling_params,
+                    batch_len * 4,
+                )?;
+                if !is_greedy {
+                    let u_slice = bc.staged_uniform_u.as_mut_slice()?;
+                    for s in 0..draft_count {
+                        for (b, sampling_opt) in samplings.iter().enumerate() {
+                            let idx = s * batch_len + b;
+                            u_slice[idx] = match sampling_opt {
+                                Some(sampling) => {
+                                    let pos = (new_base_pos[b] + 2 + s as i64) as u64;
+                                    sample::uniform(sampling.seed, pos, sample::Stream::Draft)
+                                }
+                                None => 0.0,
+                            };
+                        }
+                    }
+                    self.stream.copy_from_host_prefix_async(
+                        &bc.staged_uniform_u,
+                        &bc.uniform_u,
+                        draft_count * batch_len,
+                    )?;
+                }
+            }
+            let stage_seconds = stage_started.elapsed().as_secs_f64();
+
+            let enqueue_started = Instant::now();
+            self.launch_step_graphed(&absorb_decode, staged_absorb)?;
+            self.head_last_row_only.set(false);
+            if staged_absorb.qsa_extended_ring {
+                for (b, &slot_index) in slot_indices.iter().enumerate() {
+                    let first_pos = (old_base_pos[b] + 1) as usize;
+                    let accepted = absorb_counts[b] - 1;
+                    let last_pos = first_pos + accepted;
+                    let rem = (last_pos + 1) % COMPRESS_RATIO;
+                    if rem > 0 {
+                        let start_k = (accepted + 1).saturating_sub(rem);
+                        for caches in self.states.iter().filter_map(LayerPools::qsa) {
+                            let snapshots = caches
+                                .ring_snapshots
+                                .as_ref()
+                                .expect("k8 QSA ring snapshots allocated");
+                            for k in start_k..=accepted {
+                                let pos = first_pos + k;
+                                let src = (slot_index * self.decode_slot_stride + k) * INDEX_DIM;
+                                let dst = (slot_index * RING + (pos % RING)) * INDEX_DIM;
+                                self.stream.copy_device_range(
+                                    snapshots,
+                                    src,
+                                    &caches.ring,
+                                    dst,
+                                    INDEX_DIM,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(qsa) = &mut self.qsa {
+                qsa.max_position = last_chain_max_pos;
+            }
+            let (qsa_splits, qsa_scores_tokens, qsa_selector, qsa_decode_cuda) = last_bucket;
+            let chain_key = MtpChainGraphKey {
+                batch: batch_len as u32,
+                absorb_last_row: None,
+                draft_count: draft_count as u32,
+                is_greedy,
+                head_topk_fast20: use_topk20,
+                qsa_splits,
+                qsa_scores_tokens,
+                qsa_selector,
+                qsa_decode_cuda,
+                qsa_contiguous_pages: (self.qsa_decode_fast
+                    || qsa_decode_cuda
+                    || self.qsa_scores_cuda_decode)
+                    && staged_absorb.qsa_contiguous_pages,
+                qsa_reuse_selection: false,
+                marlin_dense_fast_decode: self
+                    .marlin_dense
+                    .as_ref()
+                    .is_some_and(|dense| dense.fast_decode_enabled()),
+                marlin_dense_n32_decode: self
+                    .marlin_dense
+                    .as_ref()
+                    .is_some_and(|dense| dense.n32_decode_enabled()),
+                marlin_dense_sk4_decode: self
+                    .marlin_dense
+                    .as_ref()
+                    .is_some_and(|dense| dense.sk4_decode_enabled()),
+                marlin_dense_batch_decode: self
+                    .marlin_dense
+                    .as_ref()
+                    .is_some_and(|dense| dense.batch_decode_enabled()),
+            };
+            self.launch_mtp_chain_graphed(chain_key)?;
+
+            let sg = self
+                .mtp_single_graph
+                .as_ref()
+                .expect("mtp_single_graph state");
+            let bc = sg
+                .batch_chain
+                .as_ref()
+                .expect("mtp_batch_fast chain buffers");
+            let total_chain_slots = draft_count * batch_len;
+            self.stream.copy_to_host_range_len_async(
+                &bc.chain_tokens_out,
+                0,
+                &bc.host_tokens_out,
+                total_chain_slots,
+            )?;
+            if !is_greedy {
+                let k_len = total_chain_slots * sample::TOP_K_MAX;
+                self.stream.copy_to_host_range_len_async(
+                    &bc.chain_topk_vals_out,
+                    0,
+                    &bc.host_topk_vals_out,
+                    k_len,
+                )?;
+                self.stream.copy_to_host_range_len_async(
+                    &bc.chain_topk_ids_out,
+                    0,
+                    &bc.host_topk_ids_out,
+                    k_len,
+                )?;
+            }
+            let enqueue_seconds = enqueue_started.elapsed().as_secs_f64();
+
+            post_launch()?;
+            self.context.make_current()?;
+
+            let wait_started = Instant::now();
+            self.stream.record_event()?.synchronize()?;
+            let wait_seconds = wait_started.elapsed().as_secs_f64();
+
+            let dl_started = Instant::now();
+            let sg = self
+                .mtp_single_graph
+                .as_ref()
+                .expect("mtp_single_graph state");
+            let bc = sg
+                .batch_chain
+                .as_ref()
+                .expect("mtp_batch_fast chain buffers");
+            let raw_tokens = &bc.host_tokens_out.as_slice()?[..total_chain_slots];
+            let mut drafts: Vec<Vec<i32>> = (0..batch_len)
+                .map(|_| Vec::with_capacity(draft_count))
+                .collect();
+            let mut proposals: Vec<Vec<sample::Proposal>> =
+                (0..batch_len).map(|_| Vec::new()).collect();
+            let mut confidences: Vec<Vec<f32>> =
+                (0..draft_count).map(|_| vec![1.0_f32; batch_len]).collect();
+            for s in 0..draft_count {
+                for b in 0..batch_len {
+                    drafts[b].push(raw_tokens[s * batch_len + b]);
+                }
+            }
+            if !is_greedy {
+                let vals =
+                    &bc.host_topk_vals_out.as_slice()?[..total_chain_slots * sample::TOP_K_MAX];
+                let ids =
+                    &bc.host_topk_ids_out.as_slice()?[..total_chain_slots * sample::TOP_K_MAX];
+                for s in 0..draft_count {
+                    for (b, sampling_opt) in samplings.iter().enumerate() {
+                        let Some(sampling) = sampling_opt else {
+                            continue;
+                        };
+                        let slot_flat = s * batch_len + b;
+                        let row_vals = &vals
+                            [slot_flat * sample::TOP_K_MAX..(slot_flat + 1) * sample::TOP_K_MAX];
+                        let row_ids = &ids
+                            [slot_flat * sample::TOP_K_MAX..(slot_flat + 1) * sample::TOP_K_MAX];
+                        let pos = (new_base_pos[b] + 2 + s as i64) as u64;
+                        let picked = drafts[b][s];
+                        if let Some(mut prop) = sample::draft(row_vals, row_ids, sampling, pos) {
+                            if prop.token != picked && prop.q.iter().any(|(id, _)| *id == picked) {
+                                prop.token = picked;
+                            }
+                            if prop.token == picked {
+                                confidences[s][b] = prop.drawn_prob();
+                                proposals[b].push(prop);
+                            } else {
+                                confidences[s][b] = 0.0;
+                            }
+                        } else {
+                            confidences[s][b] = 0.0;
+                        }
+                    }
+                }
+            }
+            let download_seconds = dl_started.elapsed().as_secs_f64();
+
+            let commit_started = Instant::now();
+            self.scratch.latest_step = [false; MAX_REQUESTS];
+            self.scratch.last_step_head_compacted = false;
+            for (b, (&request, &slot_index)) in requests.iter().zip(&slot_indices).enumerate() {
+                self.slots[slot_index].position = new_base_pos[b] + (draft_count as i64 - 1);
+                let max_ring_pos = new_base_pos[b] + ((draft_count - 1).min(5) as i64);
+                self.slots[slot_index].qsa_ring_max_written = self.slots[slot_index]
+                    .qsa_ring_max_written
+                    .max(max_ring_pos);
+                self.slots[slot_index].recurrent_index = 0;
+                self.slots[slot_index].finish_step()?;
+                self.scratch.output_tokens[slot_index] = 1;
+                self.scratch.output_compact[slot_index][0] = b;
+                self.scratch.output_generation[slot_index] = request.generation;
+                self.scratch.latest_step[slot_index] = true;
+            }
+            let commit_seconds = commit_started.elapsed().as_secs_f64();
+
+            Ok(MtpBatchGraphRound {
+                drafts,
+                proposals,
+                confidences,
+                has_sampled: !is_greedy,
+                phases: mtp::DraftPhaseTiming {
+                    glue_seconds,
+                    stage_seconds,
+                    enqueue_seconds,
+                    wait_seconds,
+                    download_seconds,
+                    commit_seconds,
+                },
+            })
+        })();
+
+        self.step_kind.set(StepKind::Reference);
+        self.mtp_step.set(false);
+        self.head_topk.set(false);
+        self.head_topk_fast20.set(false);
+        self.head_topk_presence20.set(false);
+        self.head_topk_batch_presence20.set(false);
+        self.head_last_row_only.set(false);
+        self.qsa_skip_ring_write.set(false);
+        self.record_kernel_timing.set(false);
+        match run_result {
+            Ok(round) => Ok(Some(round)),
+            Err(error) => {
+                let _ = self.context.make_current();
+                let _ = self.stream.synchronize();
+                if let Some(aux) = &self.moe_aux {
+                    let _ = aux.stream.synchronize();
+                }
+                self.timed_kernels.borrow_mut().clear();
+                self.scratch.latest_step = [false; MAX_REQUESTS];
+                self.scratch.last_step_head_compacted = false;
+                for &slot_index in &slot_indices {
+                    self.scratch.output_tokens[slot_index] = 0;
+                    if self.slots[slot_index].is_pending() {
+                        let _ = self.slots[slot_index].abort_step();
+                    }
+                }
+                self.scratch.device_has_pending = DeviceHasPending::Unknown;
+                if let Some(qsa) = &mut self.qsa {
+                    qsa.last_page_table_slots.clear();
                 }
                 Err(error)
             }
@@ -11142,6 +12174,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let mut compact = 0;
         self.scratch.latest_step = [false; MAX_REQUESTS];
+        self.scratch.last_step_head_compacted = false;
         {
             let staging = &mut self.staging;
             let token_request_slice = staging.token_request.as_mut_slice()?;
@@ -12109,14 +13142,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             )?;
         }
         if self.head_active() && !isolated {
-            self.launch_final_head(tokens)?;
+            self.launch_final_head(tokens, batch)?;
         }
         Ok(())
     }
 
     /// Final HC mixer + lm_head + argmax (docs/rank1.md). Consumes the last layer's
     /// delayed tuple: streams in `streams_b`, pending block/injection from its MLP mix.
-    fn launch_final_head(&self, tokens: u32) -> Result<(), ExecutorError> {
+    fn launch_final_head(&self, tokens: u32, batch: u32) -> Result<(), ExecutorError> {
         self.timing_stamp.set(TimingStamp {
             section: perf::TimingSection::FinalHead,
             layer: self.layers.last().copied(),
@@ -12186,32 +13219,61 @@ impl<'ctx> Layer0Executor<'ctx> {
                 return Ok(());
             }
         }
-        let last_row_only = self.head_last_row_only_active(tokens);
-        let (head_tokens, row_offset) = if last_row_only {
+        let last_row_only = self.head_last_row_only_active(batch, tokens);
+        let batch_gather = last_row_only && batch > 1;
+        let (head_tokens, row_offset) = if batch_gather {
+            let topk_cuda = self.topk_cuda.as_ref().expect("topk_cuda backend");
+            let gather_fn = topk_cuda
+                .gather_last_rows_function()
+                .expect("mtp_gather_last_rows_cuda");
+            let gather_cfg = topk_cuda
+                .gather_last_rows_config(batch)
+                .expect("mtp_gather_last_rows_cuda config");
+            let gather_args = [
+                self.scratch.streams_b.as_arg(),
+                self.scratch.pending_block.as_arg(),
+                self.scratch.pending_injection.as_arg(),
+                self.scratch.query_starts.as_arg(),
+                self.scratch.inputs.as_arg(),
+                self.scratch.mlp_input.as_arg(),
+                self.scratch.attn_input.as_arg(),
+            ];
+            self.timed(
+                || topk_cuda::GATHER_LAST_ROWS_KERNEL.to_owned(),
+                || Ok(self.stream.launch(gather_fn, gather_cfg, &gather_args)?),
+            )?;
+            (batch, 0usize)
+        } else if last_row_only {
             (1u32, (tokens - 1) as usize)
         } else {
             (tokens, 0usize)
         };
-        let streams_arg = if last_row_only {
+        let streams_arg = if batch_gather {
+            self.scratch.inputs.as_arg()
+        } else if last_row_only {
             self.scratch.streams_b.as_arg_at(row_offset * HC_WIDTH)?
         } else {
             self.scratch.streams_b.as_arg()
         };
-        let block_arg = if last_row_only {
+        let block_arg = if batch_gather {
+            self.scratch.mlp_input.as_arg()
+        } else if last_row_only {
             self.scratch
                 .pending_block
                 .as_arg_at(row_offset * HIDDEN_SIZE)?
         } else {
             self.scratch.pending_block.as_arg()
         };
-        let injection_arg = if last_row_only {
+        let injection_arg = if batch_gather {
+            self.scratch.attn_input.as_arg()
+        } else if last_row_only {
             self.scratch
                 .pending_injection
                 .as_arg_at(row_offset * HC_STREAMS)?
         } else {
             self.scratch.pending_injection.as_arg()
         };
-        let combined_arg = if last_row_only {
+        let combined_arg = if !batch_gather && last_row_only {
             self.scratch.streams_a.as_arg_at(row_offset * HC_WIDTH)?
         } else {
             self.scratch.streams_a.as_arg()
@@ -12231,7 +13293,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 320,
                 &self.scratch.head_sample,
             )?;
-            return if last_row_only {
+            return if batch_gather {
+                let head_rows = self.head_vocab_rows();
+                self.launch_lm_head_gemm(0, batch, head_rows)?;
+                self.launch_lm_head_post_at(batch, head_rows, 0)
+            } else if last_row_only {
                 let head_rows = self.head_vocab_rows();
                 self.launch_lm_head_gemm(0, 1, head_rows)?;
                 self.launch_lm_head_post_at(1, head_rows, row_offset)
@@ -12299,7 +13365,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.head_sample.as_arg(),
             ],
         )?;
-        if last_row_only {
+        if batch_gather {
+            let head_rows = self.head_vocab_rows();
+            self.launch_lm_head_gemm(0, batch, head_rows)?;
+            self.launch_lm_head_post_at(batch, head_rows, 0)
+        } else if last_row_only {
             let head_rows = self.head_vocab_rows();
             self.launch_lm_head_gemm(0, 1, head_rows)?;
             self.launch_lm_head_post_at(1, head_rows, row_offset)
@@ -12592,6 +13662,57 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         if self.fast_draft_sampling
             && self.head_topk.get()
+            && self.head_topk_batch_presence20.get()
+            && let (Some(topk), Some(topk_cuda), Some(bp), Some(splits)) = (
+                &self.topk,
+                &self.topk_cuda,
+                &self.batch_presence_topk,
+                topk_cuda::TopkCudaBackend::batch_splits_for_step(tokens, head_rows),
+            )
+            && let (Some(split_fn), Some(split_cfg), Some(merge_fn), Some(merge_cfg)) = (
+                topk_cuda.split20_penalized_batch_function(),
+                topk_cuda.split20_penalized_batch_config(tokens, splits),
+                topk_cuda.merge20_penalized_function(),
+                topk_cuda.merge20_penalized_config(tokens),
+            )
+        {
+            let vocab_words = head_rows.div_ceil(32) as i32;
+            let split_args = [
+                self.scratch.head_logits.as_arg(),
+                topk_cuda.part_keys_buffer().as_arg(),
+                topk_cuda.part_nan_buffer().as_arg(),
+                bp.masks_dev.as_arg(),
+                bp.row_to_slot_dev.as_arg(),
+                bp.row_to_step_offset_dev.as_arg(),
+                bp.step_tokens_dev.as_arg(),
+                bp.penalty_dev.as_arg(),
+                vocab_words.into(),
+                1_i32.into(),
+                (head_rows as i32).into(),
+            ];
+            self.timed(
+                || topk_cuda::SPLIT20_PENALIZED_BATCH_KERNEL.to_owned(),
+                || Ok(self.stream.launch(split_fn, split_cfg, &split_args)?),
+            )?;
+            let merge_args = [
+                topk_cuda.part_keys_buffer().as_arg(),
+                topk_cuda.part_nan_buffer().as_arg(),
+                topk.logits.as_arg_at(out_row_offset * sample::TOP_K_MAX)?,
+                topk.ids.as_arg_at(out_row_offset * sample::TOP_K_MAX)?,
+                self.scratch.head_argmax.as_arg_at(out_row_offset)?,
+                id_map,
+                (splits as i32).into(),
+                (head_rows as i32).into(),
+                mapped.into(),
+            ];
+            self.timed(
+                || topk_cuda::MERGE20_PENALIZED_KERNEL.to_owned(),
+                || Ok(self.stream.launch(merge_fn, merge_cfg, &merge_args)?),
+            )?;
+            return Ok(());
+        }
+        if self.fast_draft_sampling
+            && self.head_topk.get()
             && let (Some(topk), Some(topk_cuda), Some(splits)) = (
                 &self.topk,
                 &self.topk_cuda,
@@ -12695,12 +13816,24 @@ impl<'ctx> Layer0Executor<'ctx> {
             )?;
             return Ok(());
         }
-        if self.fast_argmax_cuda
-            && !self.head_topk.get()
-            && let (Some(topk_cuda), Some(splits)) = (
-                &self.topk_cuda,
-                topk_cuda::TopkCudaBackend::splits_for_step(tokens, head_rows),
-            )
+        let argmax_splits = if !self.head_topk.get() {
+            if self.fast_argmax_cuda {
+                topk_cuda::TopkCudaBackend::splits_for_step(tokens, head_rows).or_else(|| {
+                    self.fast_batch_topk
+                        .then(|| {
+                            topk_cuda::TopkCudaBackend::batch_splits_for_step(tokens, head_rows)
+                        })
+                        .flatten()
+                })
+            } else if self.fast_batch_topk && tokens > 16 {
+                topk_cuda::TopkCudaBackend::batch_splits_for_step(tokens, head_rows)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let (Some(topk_cuda), Some(splits)) = (&self.topk_cuda, argmax_splits)
             && topk_cuda.has_argmax()
         {
             let split_fn = topk_cuda
@@ -18592,6 +19725,10 @@ struct Scratch<'ctx> {
     output_generation: [u64; MAX_REQUESTS],
     /// Slots staged by the latest step: only their rows are in `streams_a`.
     latest_step: [bool; MAX_REQUESTS],
+    /// Wave P4a: true when the latest batched MTP absorb compacted each request's
+    /// last row into `streams_a[0..batch]` via `mtp_gather_last_rows_cuda`.
+    last_step_head_compacted: bool,
+    output_compacted_row: [usize; MAX_REQUESTS],
 }
 
 struct GdnFusedNormScratch<'ctx> {
@@ -18889,6 +20026,8 @@ impl<'ctx> Scratch<'ctx> {
             output_tokens: [0; MAX_REQUESTS],
             output_generation: [0; MAX_REQUESTS],
             latest_step: [false; MAX_REQUESTS],
+            last_step_head_compacted: false,
+            output_compacted_row: [0; MAX_REQUESTS],
         })
     }
 

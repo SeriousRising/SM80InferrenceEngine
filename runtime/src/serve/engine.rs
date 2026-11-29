@@ -81,6 +81,11 @@ pub struct EngineConfig {
     /// Wave D13b (`--mtp-c1-deep-context POS`): context position threshold for
     /// `--mtp-c1-deep-drafts` (default `32_768`, requires `--mtp-c1-deep-drafts`, must be `>= 1`).
     pub mtp_c1_deep_context: Option<usize>,
+    /// Wave P4a (`--mtp-batch-drafts N`): optional batch-aware MTP draft width for high-batch
+    /// rounds (`batch.len() >= 4`, e.g. `c8` = 4 reqs/group, `c16` = 8 reqs/group), leaving
+    /// `c1` on `--mtp-c1-drafts`/`--mtp-c1-deep-drafts` and `batch 2..=3` on `--mtp`.
+    /// Requires `--mtp` and `1 <= N <= mtp`; default `None` (off).
+    pub mtp_batch_drafts: Option<usize>,
     /// Single-GPU Inkling-2 target package (`--package PATH`, shape `inkling2_loop`).
     pub package: Option<PathBuf>,
     /// Optional Inkling-2 DSpark drafter package (`--dspark-package PATH`, shape `inkling2_dspark`).
@@ -228,6 +233,7 @@ impl Default for EngineConfig {
             mtp_c1_adaptive_ema: false,
             mtp_c1_deep_drafts: None,
             mtp_c1_deep_context: None,
+            mtp_batch_drafts: None,
             package: None,
             dspark_package: None,
             dspark_drafts: None,
@@ -398,9 +404,12 @@ pub const ENGINE_USAGE: &str = "\
  --fast-draft-sampling [--topk-cuda-kernels DIR]      coalesced single-sync D2H, graphed uneven batched drafter absorb, Split-V CUDA lm_topk+argmax (opt-in; bit-exact)\n\
  --fast-argmax-cuda           Wave D10b (Q50) opt-in multi-CTA Split-V CUDA argmax (lm_argmax_{split,merge}_cuda) and fused mtp_chain_step_link_v4_cuda hidden norm (requires --fast-draft-sampling; 0 B extra VRAM; default off)\n\
  --fast-presence-topk20       Wave D12 opt-in GPU presence-penalty bitmask in lm_topk20_penalized_{split,merge}_cuda for solo Rank-1 top_k<=20 presence-only sampling (requires --fast-draft-sampling; ~31 KiB VRAM when active; default off)\n\
+ --fast-batch-topk            Wave P4b opt-in multi-slot M=17..64 Split-V CUDA lm_argmax and lm_topk20_penalized_batch_split_cuda (requires --fast-draft-sampling and topk_cuda_v8; <0.5 MiB GPU 1 when sampled, 0 B when off; default off)\n\
  --mtp-fc-w8a16               quantize MTP input fusion weights (fc_embedding/fc_hidden) to Marlin dense W8A16 and drop BF16 copies (-13 MiB VRAM; requires --mtp and --w8a16-backend marlin; default off)\n\
  --mtp-fc-overlap             Wave D8 opt-in concurrent Layer 48 mtp.fc_embedding/fc_hidden overlap on moe_aux stream with dedicated secondary Marlin locks/c_tmp (~385 KiB on drafter; requires --mtp, --mtp-fc-w8a16, --moe-zero-copy-overlap; default off)\n\
  --mtp-single-graph           execute single-request (c1) MTP absorb+chain in one GPU graph with on-device link/sampling (sm80-serve --max-batch >= 2; requires --mtp >= 2, --cuda-graph, --fast-draft-sampling, --draft-head w8a16, --draft-vocab; default off)\n\
+ --mtp-batch-fast             Wave P4a opt-in multi-request (batch 2..8) MTP fast path: batch last-row absorb gather, uneven absorb graphs up to batch 8, and graphed multi-request MTP chains (requires --mtp-single-graph and topk_cuda_v8; ~33 KiB GPU 1 when on; default off)\n\
+ --mtp-batch-drafts N         Wave P4a opt-in draft horizon N (1..=--mtp) for batches with >=4 requests, leaving c1 and batch 2..3 untouched (default unset)\n\
  --mtp-reuse-qsa-selection    Wave D3 opt-in Layer 48 QSA selection reuse across chained M=1 draft steps when visible_blocks > 512 (requires --mtp-single-graph; 100% target-lossless, 0 B extra VRAM; default off)\n\
  --marlin-dense-tiles narrow|wide  dense Marlin calls above 16 rows on 32/48/64-row tiles (default narrow)\n\
  --marlin-dense-fast-decode   Wave Q18 opt-in multi-CTA high-occupancy SM80 M<=8 dense Marlin decode tiles with exact shared memory (requires --w8a16-backend marlin; default off)\n\
@@ -578,9 +587,11 @@ impl EngineConfig {
             "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
             "--fast-argmax-cuda" => self.options.fast_argmax_cuda = true,
             "--fast-presence-topk20" => self.options.fast_presence_topk20 = true,
+            "--fast-batch-topk" => self.options.fast_batch_topk = true,
             "--mtp-fc-w8a16" => self.options.mtp_fc_w8a16 = true,
             "--mtp-fc-overlap" => self.options.mtp_fc_overlap = true,
             "--mtp-single-graph" => self.options.mtp_single_graph = true,
+            "--mtp-batch-fast" => self.options.mtp_batch_fast = true,
             "--mtp-reuse-qsa-selection" => self.options.mtp_reuse_qsa_selection = true,
             "--cublaslt-autotune-startup" => self.options.cublaslt_autotune_startup = true,
             "--qwen-moe-m32-n256" => self.options.qwen_moe_m32_n256 = true,
@@ -714,6 +725,7 @@ impl EngineConfig {
             | "--mtp-c1-drafts"
             | "--mtp-c1-deep-drafts"
             | "--mtp-c1-deep-context"
+            | "--mtp-batch-drafts"
             | "--adaptive-mtp-threshold"
             | "--adaptive-mtp-min-drafts"
             | "--adaptive-mtp-min-batch"
@@ -861,6 +873,17 @@ impl EngineConfig {
                         .ok()
                         .filter(|pos| *pos >= 1)
                         .ok_or_else(|| "--mtp-c1-deep-context must be 1 or more".to_owned())?,
+                )
+            }
+            "--mtp-batch-drafts" => {
+                self.mtp_batch_drafts = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|count| (1..=MAX_EXTENDED_DRAFTS).contains(count))
+                        .ok_or_else(|| {
+                            format!("--mtp-batch-drafts must be in 1..={MAX_EXTENDED_DRAFTS}")
+                        })?,
                 )
             }
             "--adaptive-mtp-threshold" => {
@@ -1158,6 +1181,22 @@ impl EngineConfig {
                 return Err(
                     "--mtp-c1-deep-drafts cannot be combined with --mtp-c1-adaptive-ema".to_owned(),
                 );
+            }
+        }
+        if let Some(batch_d) = self.mtp_batch_drafts {
+            if inkling2 {
+                return Err(
+                    "--mtp-batch-drafts is only supported on Qwen 3.8 (not Inkling-2)".to_owned(),
+                );
+            }
+            if self.mtp == 0 {
+                return Err("--mtp-batch-drafts requires --mtp".to_owned());
+            }
+            if batch_d == 0 || batch_d > self.mtp {
+                return Err(format!(
+                    "--mtp-batch-drafts must be in 1..={}, got {batch_d}",
+                    self.mtp
+                ));
             }
         }
 
@@ -1897,14 +1936,17 @@ impl EngineConfig {
             .unwrap_or(DEFAULT_ADAPTIVE_MTP_MIN_BATCH);
         // When `min_batch > 1`, adaptive early-exit never runs at `c1` (`batch == 1`),
         // so `--mtp-c1-drafts` is unconstrained by `--adaptive-mtp` / `--adaptive-mtp-min-drafts`.
-        let min_active_drafts = if inkling2 || adaptive_min_batch > 1 {
+        let min_active_drafts = if inkling2 {
             drafts
         } else if self.mtp == 0 {
             0
+        } else if adaptive_min_batch > 1 {
+            self.mtp.min(self.mtp_batch_drafts.unwrap_or(self.mtp))
         } else {
             self.mtp
                 .min(self.mtp_c1_drafts.unwrap_or(self.mtp))
                 .min(self.mtp_c1_deep_drafts.unwrap_or(self.mtp))
+                .min(self.mtp_batch_drafts.unwrap_or(self.mtp))
         };
         if self.adaptive_mtp && drafts < 2 {
             return Err(if inkling2 {
@@ -1914,7 +1956,9 @@ impl EngineConfig {
             });
         }
         if self.adaptive_mtp && min_active_drafts < 2 {
-            return Err(if self.mtp_c1_deep_drafts.is_some_and(|d| d < 2) {
+            return Err(if self.mtp_batch_drafts.is_some_and(|d| d < 2) {
+                "--adaptive-mtp requires --mtp-batch-drafts 2 or more".to_owned()
+            } else if self.mtp_c1_deep_drafts.is_some_and(|d| d < 2) {
                 "--adaptive-mtp requires --mtp-c1-deep-drafts 2 or more".to_owned()
             } else {
                 "--adaptive-mtp requires --mtp-c1-drafts 2 or more".to_owned()
@@ -1966,6 +2010,23 @@ impl EngineConfig {
         }
         if self.options.fast_presence_topk20 && !self.options.fast_draft_sampling {
             return Err("--fast-presence-topk20 requires --fast-draft-sampling".to_owned());
+        }
+        if self.options.fast_batch_topk && !self.options.fast_draft_sampling {
+            return Err("--fast-batch-topk requires --fast-draft-sampling".to_owned());
+        }
+        if self.options.mtp_batch_fast {
+            if inkling2 {
+                return Err("--mtp-batch-fast is not supported for Inkling2/DSpark".to_owned());
+            }
+            if self.mtp == 0 {
+                return Err("--mtp-batch-fast requires --mtp".to_owned());
+            }
+            if !self.options.fast_draft_sampling {
+                return Err("--mtp-batch-fast requires --fast-draft-sampling".to_owned());
+            }
+            if !self.options.mtp_single_graph {
+                return Err("--mtp-batch-fast requires --mtp-single-graph".to_owned());
+            }
         }
         if self.options.mtp_fc_w8a16 {
             if inkling2 {
@@ -2677,6 +2738,7 @@ fn mtp_drafter_options(
         save_cublaslt_tuning: None,
         fast_ple_stage: false,
         fast_presence_topk20: false,
+        fast_batch_topk: false,
         pp_peer_double_buffer: false,
         pp_prefill_async_dma: config.pp_prefill_async_dma || config.options.pp_prefill_async_dma,
         qwen_hc_cuda: config.options.qwen_hc_cuda,
@@ -2689,6 +2751,7 @@ fn mtp_drafter_options(
         mtp_fc_w8a16: config.options.mtp_fc_w8a16,
         mtp_fc_overlap: config.options.mtp_fc_overlap,
         mtp_single_graph: batched_drafter && config.options.mtp_single_graph,
+        mtp_batch_fast: batched_drafter && config.options.mtp_batch_fast,
         mtp_reuse_qsa_selection: batched_drafter && config.options.mtp_reuse_qsa_selection,
         ..config.options.clone()
     }
@@ -2782,9 +2845,11 @@ fn load_engine_with(
         fast_ple_stage: config.fast_ple_stage || config.options.fast_ple_stage,
         pp_peer_double_buffer: config.pp_peer_double_buffer || config.options.pp_peer_double_buffer,
         pp_prefill_async_dma: false,
+        fast_batch_topk: false,
         mtp_fc_w8a16: false,
         mtp_fc_overlap: false,
         mtp_single_graph: false,
+        mtp_batch_fast: false,
         mtp_reuse_qsa_selection: false,
         ..config.options.clone()
     };
@@ -2844,6 +2909,7 @@ fn load_engine_with(
                 mtp_fc_w8a16: false,
                 mtp_fc_overlap: false,
                 mtp_single_graph: false,
+                mtp_batch_fast: false,
                 mtp_reuse_qsa_selection: false,
                 defer_replaced_lm_head_drop: defer_lm_head_drop,
                 ..config.options.clone()
@@ -4499,6 +4565,11 @@ impl Default for C1AdaptiveEma {
     }
 }
 
+/// Minimum batch size (`batch.len() >= 4`) where `--mtp-batch-drafts N` (Wave P4a)
+/// overrides `--mtp` for high-concurrency drafting, leaving `c1` and `batch 2..=3`
+/// untouched.
+pub const MTP_BATCH_DRAFTS_MIN_BATCH: usize = 4;
+
 pub struct BatchedMtpBackend {
     generator: BatchedGenerator<'static, 'static>,
     drafter: BatchedMtpDrafter<'static>,
@@ -4514,6 +4585,9 @@ pub struct BatchedMtpBackend {
     /// draft width once the solo slot's context position reaches `c1_deep_context`. Default off.
     c1_deep_drafts: Option<usize>,
     c1_deep_context: usize,
+    /// Wave P4a (`--mtp-batch-drafts N`): optional batch-aware draft width applied when
+    /// `batch_len >= MTP_BATCH_DRAFTS_MIN_BATCH` (4), leaving `c1` and `batch 2..=3` untouched.
+    batch_draft_count: Option<usize>,
     /// Per-slot EMA state, indexed by target rank-0 slot index, reset on admit/release.
     c1_ema: [Option<C1AdaptiveEma>; MAX_REQUESTS],
     stats: MtpAcceptanceStats,
@@ -4604,6 +4678,7 @@ impl BatchedMtpBackend {
             c1_adaptive_ema: false,
             c1_deep_drafts: None,
             c1_deep_context: DEFAULT_MTP_C1_DEEP_CONTEXT,
+            batch_draft_count: None,
             c1_ema: [None; MAX_REQUESTS],
             stats: MtpAcceptanceStats::default(),
             logged_stats: MtpAcceptanceStats::default(),
@@ -4699,6 +4774,30 @@ impl BatchedMtpBackend {
         Ok(self)
     }
 
+    /// Sets the batch-aware high-concurrency draft width (`--mtp-batch-drafts`, Wave P4a)
+    /// applied when `batch.len() >= 4`, leaving `c1` (`c1_draft_count`/`c1_deep_drafts`)
+    /// and `batch 2..=3` (`draft_count`) untouched. Default `None`.
+    pub fn with_batch_draft_count(
+        mut self,
+        batch_draft_count: Option<usize>,
+    ) -> Result<Self, String> {
+        if let Some(batch_d) = batch_draft_count {
+            if batch_d == 0 || batch_d > self.draft_count {
+                return Err(format!(
+                    "--mtp-batch-drafts must be in 1..={}, got {batch_d}",
+                    self.draft_count
+                ));
+            }
+            if let Some(adaptive) = self.drafter.adaptive_mtp() {
+                adaptive
+                    .validate(batch_d)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        self.batch_draft_count = batch_draft_count;
+        Ok(self)
+    }
+
     /// Queries the active solo slot's authoritative context position (`committed_position + 1`,
     /// i.e., committed token count / next token's 0-based position) directly from `generator`.
     fn solo_slot_position(&self, solo_slot_index: Option<usize>) -> usize {
@@ -4763,6 +4862,10 @@ impl BatchedMtpBackend {
             } else {
                 base
             }
+        } else if batch_len >= MTP_BATCH_DRAFTS_MIN_BATCH
+            && let Some(batch_drafts) = self.batch_draft_count
+        {
+            batch_drafts
         } else {
             self.draft_count
         }
@@ -4789,6 +4892,11 @@ impl BatchedMtpBackend {
                 && adaptive.applies_to_batch(1)
             {
                 adaptive.validate(deep).map_err(|error| error.to_string())?;
+            }
+            if let Some(batch_d) = self.batch_draft_count {
+                adaptive
+                    .validate(batch_d)
+                    .map_err(|error| error.to_string())?;
             }
         }
         self.drafter
@@ -5116,6 +5224,9 @@ impl BatchBackend for BatchedMtpBackend {
             || self.c1_draft_count.is_some_and(|c1| c1 != self.draft_count)
             || self.c1_adaptive_ema
             || self.c1_deep_drafts.is_some()
+            || self
+                .batch_draft_count
+                .is_some_and(|batch_d| batch_d != self.draft_count)
     }
 
     fn prefill_chunk_mtp(
@@ -7744,6 +7855,7 @@ pub fn native_batched_engine(
                     config.mtp_c1_deep_drafts,
                     config.effective_mtp_c1_deep_context(),
                 )?
+                .with_batch_draft_count(config.mtp_batch_drafts)?
                 .with_pipeline_mtp(pipeline_mtp)
                 .with_draft_sampling(config.draft_sampling)
                 .with_overlap_mixed_turns(overlap_mixed)
@@ -7848,6 +7960,7 @@ pub struct FakeBatchBackend {
     /// solo `c1` draft width once slot context position reaches `c1_deep_context`.
     pub c1_deep_drafts: Option<usize>,
     pub c1_deep_context: usize,
+    pub batch_draft_count: Option<usize>,
     /// `--adaptive-mtp` (Unit P13): uniform-batch confidence early-exit.
     pub adaptive_mtp: Option<AdaptiveMtpConfig>,
     /// Optional scripted per-step draft confidence probabilities for
@@ -7978,6 +8091,7 @@ impl Default for FakeBatchBackend {
             c1_adaptive_ema: false,
             c1_deep_drafts: None,
             c1_deep_context: DEFAULT_MTP_C1_DEEP_CONTEXT,
+            batch_draft_count: None,
             adaptive_mtp: None,
             fake_draft_probs: None,
             verified_draft_lens: Vec::new(),
@@ -8494,6 +8608,9 @@ impl BatchBackend for FakeBatchBackend {
             || self.c1_draft_count.is_some_and(|c1| c1 != self.mtp)
             || self.c1_adaptive_ema
             || self.c1_deep_drafts.is_some()
+            || self
+                .batch_draft_count
+                .is_some_and(|batch_d| batch_d != self.mtp)
     }
 
     fn prefill_chunk_mtp(
@@ -8583,9 +8700,12 @@ impl BatchBackend for FakeBatchBackend {
         self.prefill_batch_rows
             .push(inputs.iter().map(|input| input.token_ids.len()).collect());
         let mtp = self.mtp > 0;
+        let batch_override = (inputs.len() >= MTP_BATCH_DRAFTS_MIN_BATCH)
+            .then_some(self.batch_draft_count)
+            .flatten();
         let mut outcomes = Vec::with_capacity(inputs.len());
         for input in inputs {
-            let (next_token, drafts) = if mtp {
+            let (next_token, mut drafts) = if mtp {
                 self.prefill_chunk_mtp(
                     input.slot,
                     input.token_ids,
@@ -8595,6 +8715,15 @@ impl BatchBackend for FakeBatchBackend {
             } else {
                 (self.prefill_chunk(input.slot, input.token_ids)?, Vec::new())
             };
+            if let Some(batch_d) = batch_override
+                && drafts.len() > batch_d
+            {
+                drafts.truncate(batch_d);
+                if let Some(fake) = self.slots.get_mut(&input.slot) {
+                    fake.drafts.truncate(batch_d);
+                    fake.proposals.truncate(batch_d);
+                }
+            }
             outcomes.push(BatchPrefillOutcome { next_token, drafts });
         }
         Ok(outcomes)
@@ -8667,7 +8796,15 @@ impl BatchBackend for FakeBatchBackend {
         let c1_adaptive_ema = self.c1_adaptive_ema;
         let c1_deep_drafts = self.c1_deep_drafts;
         let c1_deep_context = self.c1_deep_context;
-        let mut draft_count = if is_solo_c1 { base_c1 } else { self.mtp };
+        let mut draft_count = if is_solo_c1 {
+            base_c1
+        } else if inputs.len() >= MTP_BATCH_DRAFTS_MIN_BATCH
+            && let Some(batch_d) = self.batch_draft_count
+        {
+            batch_d
+        } else {
+            self.mtp
+        };
         let draft_sampling = self.draft_sampling;
         let mut verified = Vec::with_capacity(inputs.len());
         let mut next_candidates = Vec::with_capacity(inputs.len());
@@ -18952,5 +19089,197 @@ mod tests {
         assert!(drafter.qwen_moe_w2_dp_batch);
         assert!(drafter.qwen_fast_moe_align_decode);
         assert!(drafter.qwen_skip_prefill_final_hc);
+    }
+
+    #[test]
+    fn wave_p4_flags_default_off_validate_and_route_batch_drafts() {
+        let defaults = EngineConfig::default();
+        assert!(!defaults.options.fast_batch_topk);
+        assert!(!defaults.options.mtp_batch_fast);
+        assert_eq!(defaults.mtp_batch_drafts, None);
+        for flag in [
+            "--fast-batch-topk",
+            "--mtp-batch-fast",
+            "--mtp-batch-drafts",
+        ] {
+            assert!(
+                ENGINE_USAGE.lines().any(|line| {
+                    line.trim_start().starts_with(flag)
+                        && (line.contains("default off") || line.contains("default unset"))
+                }),
+                "{flag} missing from ENGINE_USAGE"
+            );
+        }
+
+        let apply_all = |flags: &[&str]| -> Result<EngineConfig, String> {
+            let mut cfg = EngineConfig::default();
+            let mut args = flags.iter().copied().map(str::to_owned);
+            while let Some(arg) = args.next() {
+                assert!(cfg.apply(&arg, &mut args)?);
+            }
+            cfg.finish()?;
+            Ok(cfg)
+        };
+
+        // --fast-batch-topk requires --fast-draft-sampling.
+        assert!(
+            apply_all(&["--fast-batch-topk"])
+                .err()
+                .unwrap()
+                .contains("--fast-batch-topk")
+        );
+        let p4b = apply_all(&["--fast-draft-sampling", "--fast-batch-topk"]).unwrap();
+        assert!(p4b.options.fast_batch_topk);
+        // Drafter never enables target-only fast_batch_topk.
+        let p4b_drafter = mtp_drafter_options(&p4b, None, None, true);
+        assert!(!p4b_drafter.fast_batch_topk);
+
+        // --mtp-batch-fast requires --mtp-single-graph (and its prerequisites).
+        assert!(
+            apply_all(&[
+                "--mtp",
+                "4",
+                "--mtp-package",
+                "mtp.qep",
+                "--cuda-graph",
+                "--fast-draft-sampling",
+                "--draft-head",
+                "w8a16",
+                "--draft-vocab",
+                "vocab.json",
+                "--mtp-batch-fast",
+            ])
+            .err()
+            .unwrap()
+            .contains("--mtp-batch-fast requires --mtp-single-graph")
+        );
+        let p4a = apply_all(&[
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--cuda-graph",
+            "--fast-draft-sampling",
+            "--draft-head",
+            "w8a16",
+            "--draft-vocab",
+            "vocab.json",
+            "--mtp-single-graph",
+            "--mtp-batch-fast",
+            "--mtp-batch-drafts",
+            "3",
+            "--mtp-c1-drafts",
+            "6",
+        ])
+        .unwrap();
+        assert!(p4a.options.mtp_batch_fast);
+        assert_eq!(p4a.mtp_batch_drafts, Some(3));
+        assert!(mtp_drafter_options(&p4a, None, None, true).mtp_batch_fast);
+        assert!(!mtp_drafter_options(&p4a, None, None, false).mtp_batch_fast);
+
+        // --mtp-batch-drafts validation: requires --mtp >= 1, must be in 1..=mtp, rejects Inkling-2,
+        // and enforces --adaptive-mtp min_drafts compatibility.
+        assert!(apply_all(&["--mtp-batch-drafts", "3"]).is_err());
+        assert!(
+            apply_all(&[
+                "--mtp",
+                "4",
+                "--mtp-package",
+                "mtp.qep",
+                "--mtp-batch-drafts",
+                "0"
+            ])
+            .is_err()
+        );
+        assert!(
+            apply_all(&[
+                "--mtp",
+                "4",
+                "--mtp-package",
+                "mtp.qep",
+                "--mtp-batch-drafts",
+                "5"
+            ])
+            .is_err()
+        );
+        assert!(
+            apply_all(&[
+                "--package",
+                "inkling2.qep",
+                "--dspark-drafts",
+                "4",
+                "--mtp-batch-drafts",
+                "3"
+            ])
+            .is_err()
+        );
+        assert!(
+            apply_all(&[
+                "--mtp",
+                "4",
+                "--mtp-package",
+                "mtp.qep",
+                "--adaptive-mtp",
+                "--mtp-batch-drafts",
+                "1",
+            ])
+            .err()
+            .unwrap()
+            .contains("--mtp-batch-drafts")
+        );
+
+        // Routing on BatchedScheduler<FakeBatchBackend>:
+        // c1 -> c1_draft_count=6, batch 2..=3 -> mtp=4, batch >= 4 -> mtp_batch_drafts=3.
+        let run_batch = |n: usize| -> Vec<Vec<usize>> {
+            let backend = FakeBatchBackend {
+                mtp: 4,
+                c1_draft_count: Some(6),
+                batch_draft_count: Some(3),
+                slot_limit: 8,
+                ..FakeBatchBackend::default()
+            };
+            assert!(backend.variable_draft_lengths());
+            let mut sched = BatchedScheduler::new(
+                backend,
+                8,
+                16,
+                256,
+                vec![i64::from(super::super::tokenizer::MOCK_EOS)],
+            )
+            .with_batched_prefill(true);
+            for id in 1..=n {
+                sched
+                    .submit(id as u64, vec![1, 2, 3, 4, id as i64], 24)
+                    .unwrap();
+            }
+            let mut outputs = std::collections::HashMap::new();
+            run_to_idle(&mut sched, &mut outputs);
+            assert_eq!(outputs.len(), n);
+            sched.backend().verified_draft_lens.clone()
+        };
+
+        let c1_lens = run_batch(1);
+        assert!(
+            !c1_lens.is_empty() && c1_lens.iter().all(|row| row == &[6]),
+            "c1 must keep c1_draft_count=6 untouched: {c1_lens:?}"
+        );
+
+        for n in [2usize, 3] {
+            let lens = run_batch(n);
+            let full_rows: Vec<_> = lens.iter().filter(|row| row.len() == n).collect();
+            assert!(
+                !full_rows.is_empty() && full_rows.iter().all(|row| row.iter().all(|&k| k == 4)),
+                "batch={n} must stay on --mtp 4: {lens:?}"
+            );
+        }
+
+        for n in [4usize, 6] {
+            let lens = run_batch(n);
+            let full_rows: Vec<_> = lens.iter().filter(|row| row.len() == n).collect();
+            assert!(
+                !full_rows.is_empty() && full_rows.iter().all(|row| row.iter().all(|&k| k == 3)),
+                "batch={n} (>=4) must route to --mtp-batch-drafts 3: {lens:?}"
+            );
+        }
     }
 }

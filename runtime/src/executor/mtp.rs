@@ -265,7 +265,7 @@ fn widen(bits: &[u16]) -> Vec<f32> {
 
 /// Minimum token count before [`MtpGlue::normed_embed`] / [`MtpGlue::normed_hidden`]
 /// fans out across worker threads via `std::thread::scope`.
-const PARALLEL_GLUE_THRESHOLD: usize = 64;
+const PARALLEL_GLUE_THRESHOLD: usize = 16;
 const MAX_GLUE_THREADS: usize = 8;
 
 /// Computes one token's Gemma RMSNorm embedding row directly from raw LE BF16 bytes
@@ -323,7 +323,7 @@ fn glue_worker_count(rows: usize) -> usize {
         .map(usize::from)
         .unwrap_or(1)
         .clamp(1, MAX_GLUE_THREADS)
-        .min((rows / 16).max(1))
+        .min((rows / 8).max(2))
 }
 
 fn host_bf16(host: &HostTensors, name: &str, elements: usize) -> Result<Vec<f32>, ExecutorError> {
@@ -459,6 +459,32 @@ impl MtpGlue {
             }
         }
         Ok(())
+    }
+
+    /// Computes `pre_fc_norm_embedding` rows for a batch of per-request token slices,
+    /// parallelizing across the flattened batch whenever total rows reach
+    /// `PARALLEL_GLUE_THRESHOLD` (Wave P4a). Bit-identical to per-request [`Self::normed_embed`].
+    pub(crate) fn normed_embed_batch(
+        &self,
+        batches: &[&[i64]],
+    ) -> Result<Vec<Vec<u16>>, ExecutorError> {
+        let total: usize = batches.iter().map(|ids| ids.len()).sum();
+        if batches.len() <= 1 || total < PARALLEL_GLUE_THRESHOLD {
+            return batches.iter().map(|ids| self.normed_embed(ids)).collect();
+        }
+        let mut flat_ids = Vec::with_capacity(total);
+        for ids in batches {
+            flat_ids.extend_from_slice(ids);
+        }
+        let flat_normed = self.normed_embed(&flat_ids)?;
+        let mut out = Vec::with_capacity(batches.len());
+        let mut offset = 0usize;
+        for ids in batches {
+            let elems = ids.len() * HIDDEN_SIZE;
+            out.push(flat_normed[offset..offset + elems].to_vec());
+            offset += elems;
+        }
+        Ok(out)
     }
 
     /// `pre_fc_norm_hidden` rows for `tokens` multi-stream rows
@@ -1364,6 +1390,16 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         self.executor.mtp_single_graph_active()
     }
 
+    /// True when `--mtp-batch-fast` is active on the underlying drafter executor.
+    pub fn batch_fast_active(&self) -> bool {
+        self.executor.mtp_batch_fast_active()
+    }
+
+    /// True when `--mtp-batch-fast` + `--mtp-single-graph` multi-request chain graphs are active.
+    pub fn batch_fast_chain_active(&self) -> bool {
+        self.executor.mtp_batch_fast_chain_active()
+    }
+
     pub fn max_decode_tokens(&self) -> usize {
         self.executor.max_decode_tokens()
     }
@@ -1479,10 +1515,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         &self,
         next_token_ids: &[&[i64]],
     ) -> Result<Vec<Vec<u16>>, ExecutorError> {
-        next_token_ids
-            .iter()
-            .map(|ids| self.glue.normed_embed(ids))
-            .collect()
+        self.glue.normed_embed_batch(next_token_ids)
     }
 
     pub(crate) fn has_mtp_embed_async_dma(&self) -> bool {
@@ -1735,10 +1768,18 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         };
         let started = Instant::now();
         let glue_started = Instant::now();
+        let computed_embeds =
+            if prepared_embeds.is_none() && rows.len() > 1 && total >= PARALLEL_GLUE_THRESHOLD {
+                let id_slices: Vec<&[i64]> = rows.iter().map(|(_, ids, _)| *ids).collect();
+                Some(self.glue.normed_embed_batch(&id_slices)?)
+            } else {
+                None
+            };
         let mut batch = Vec::with_capacity(rows.len());
         let mut prepared_iter = match prepared_embeds {
             Some(PreparedMtpEmbeds::Host(embeds)) => Some(embeds.into_iter()),
-            _ => None,
+            Some(_) => None,
+            None => computed_embeds.map(Vec::into_iter),
         };
         for &(request, token_ids, multi) in rows {
             let hidden = match multi {
@@ -2205,14 +2246,25 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         {
             return Ok(vec![drafts]);
         }
-        let single_row_head =
-            inputs.len() == 1 && inputs[0].next_token_ids.len() > 1 && !kind.is_prefill();
-        if single_row_head {
+        if kind == StepKind::GenerationDecode
+            && inputs.len() >= 2
+            && draft_count >= 2
+            && self.batch_fast_chain_active()
+            && let Some((drafts, _)) =
+                self.try_draft_batch_graphed(inputs, draft_count, &mut |_, _| {}, &mut || Ok(()))?
+        {
+            return Ok(drafts);
+        }
+        let total_tokens: usize = inputs.iter().map(|i| i.next_token_ids.len()).sum();
+        let last_row_head = !kind.is_prefill()
+            && ((inputs.len() == 1 && inputs[0].next_token_ids.len() > 1)
+                || (inputs.len() >= 2 && self.batch_fast_active() && total_tokens > inputs.len()));
+        if last_row_head {
             self.executor.set_head_last_row_only(true);
         }
         let steps =
             self.absorb_with_mode_and_confidence(inputs, kind, true, false, prepared_embeds);
-        if single_row_head {
+        if last_row_head {
             self.executor.set_head_last_row_only(false);
         }
         let steps = steps?;
@@ -2283,6 +2335,96 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         self.proposals[slot_index] = round.proposals;
         for prefix_len in 1..=round.drafts.len() {
             on_draft(input.request, &round.drafts[..prefix_len]);
+        }
+        Ok(Some((round.drafts, round.phases)))
+    }
+
+    /// Wave P4a (`--mtp-batch-fast` + `--mtp-single-graph`): runs multi-request
+    /// (`batch = 2..=8`) absorb + chained drafts in one GPU chain graph round with a
+    /// single host sync. Returns `Ok(None)` cleanly to fall back to step-by-step when
+    /// dynamic preconditions (e.g. QSA bucket boundary crossing) do not hold.
+    fn try_draft_batch_graphed(
+        &mut self,
+        inputs: &[DraftBatchInput<'_>],
+        draft_count: usize,
+        on_draft: &mut dyn FnMut(Request, &[i32]),
+        on_post_launch: &mut dyn FnMut() -> Result<(), ExecutorError>,
+    ) -> Result<Option<(Vec<Vec<i32>>, DraftPhaseTiming)>, ExecutorError> {
+        let batch_len = inputs.len();
+        for input in inputs {
+            let slot_index = input.request.slot_index();
+            let base = self.base_positions[slot_index];
+            self.executor.rewind(input.request, base)?;
+            self.proposals[slot_index].clear();
+        }
+        let glue_started = Instant::now();
+        let mut hiddens = Vec::with_capacity(batch_len);
+        let mut id_slices = Vec::with_capacity(batch_len);
+        let mut requests = Vec::with_capacity(batch_len);
+        let mut absorb_counts = Vec::with_capacity(batch_len);
+        for input in inputs {
+            let hidden = match input.target_multi {
+                TargetMulti::Host(multi_bf16) => MtpHidden::HostNormed(
+                    self.glue
+                        .normed_hidden(input.next_token_ids.len(), multi_bf16)?,
+                ),
+                TargetMulti::Device(rows) => MtpHidden::Device(rows),
+            };
+            hiddens.push(hidden);
+            id_slices.push(input.next_token_ids);
+            requests.push(input.request);
+            absorb_counts.push(input.next_token_ids.len());
+        }
+        let normed_embeds = self.glue.normed_embed_batch(&id_slices)?;
+        let glue_seconds = glue_started.elapsed().as_secs_f64();
+        let Some(mut round) = self
+            .executor
+            .step_mtp_absorb_and_chain_batch_graph_with_post_launch(
+                &requests,
+                &absorb_counts,
+                normed_embeds,
+                hiddens,
+                draft_count,
+                glue_seconds,
+                on_post_launch,
+            )?
+        else {
+            return Ok(None);
+        };
+        for input in inputs {
+            let slot_index = input.request.slot_index();
+            self.base_positions[slot_index] += input.next_token_ids.len() as i64;
+        }
+        if let Some(adaptive) = self.adaptive.filter(|a| a.applies_to_batch(batch_len))
+            && round.has_sampled
+        {
+            let mut cum_conf = vec![1.0_f32; batch_len];
+            let mut keep = draft_count;
+            for s in 0..draft_count {
+                if should_stop_adaptive(
+                    adaptive,
+                    s + 1,
+                    draft_count,
+                    &mut cum_conf,
+                    &round.confidences[s],
+                ) {
+                    keep = s + 1;
+                    break;
+                }
+            }
+            for b in 0..batch_len {
+                round.drafts[b].truncate(keep);
+                round.proposals[b].truncate(keep);
+            }
+        }
+        for (input, props) in inputs.iter().zip(round.proposals) {
+            self.proposals[input.request.slot_index()] = props;
+        }
+        let kept = round.drafts.first().map_or(0, Vec::len);
+        for prefix_len in 1..=kept {
+            for (input, tokens) in inputs.iter().zip(&round.drafts) {
+                on_draft(input.request, &tokens[..prefix_len]);
+            }
         }
         Ok(Some((round.drafts, round.phases)))
     }
@@ -2493,12 +2635,23 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             self.round_phases += phases;
             return Ok(vec![drafts]);
         }
-        let single_row_head = batch.len() == 1 && batch[0].next_token_ids.len() > 1;
-        if single_row_head {
+        if batch.len() >= 2
+            && draft_count >= 2
+            && self.batch_fast_chain_active()
+            && let Some((drafts, phases)) =
+                self.try_draft_batch_graphed(&batch, draft_count, on_draft, on_post_launch)?
+        {
+            self.round_phases += phases;
+            return Ok(drafts);
+        }
+        let total_tokens: usize = batch.iter().map(|i| i.next_token_ids.len()).sum();
+        let last_row_head = (batch.len() == 1 && batch[0].next_token_ids.len() > 1)
+            || (batch.len() >= 2 && self.batch_fast_active() && total_tokens > batch.len());
+        if last_row_head {
             self.executor.set_head_last_row_only(true);
         }
         let steps = self.absorb_batched_with_post_launch(&batch, on_post_launch);
-        if single_row_head {
+        if last_row_head {
             self.executor.set_head_last_row_only(false);
         }
         let steps = steps?;
@@ -3009,6 +3162,63 @@ mod tests {
                 "final-chunk split MtpGlue must be bit-exact for tokens={tokens}"
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wave_p4a_normed_embed_batch_is_bit_identical_across_parallel_threshold_16() {
+        assert_eq!(PARALLEL_GLUE_THRESHOLD, 16);
+        let (glue, dir) = synthetic_mtp_glue(32);
+
+        // Cover solo, below-threshold (15), exact-threshold (16), c16/8-req typical (24), and 64.
+        let batches: &[&[&[i64]]] = &[
+            &[],
+            &[&[3]],
+            &[&[0, 1, 2], &[], &[31, 15]],
+            &[&[0, 1, 2, 3, 4], &[5, 6, 7, 8, 9], &[10, 11, 12, 13, 14]],
+            &[
+                &[0, 1],
+                &[2, 3],
+                &[4, 5],
+                &[6, 7],
+                &[8, 9],
+                &[10, 11],
+                &[12, 13],
+                &[14, 15],
+            ],
+            &[
+                &[0, 1, 2],
+                &[3, 4, 5],
+                &[6, 7, 8],
+                &[9, 10, 11],
+                &[12, 13, 14],
+                &[15, 16, 17],
+                &[18, 19, 20],
+                &[21, 22, 23],
+            ],
+            &[
+                &[0, 1, 2, 3, 4, 5, 6, 7],
+                &[8, 9, 10, 11, 12, 13, 14, 15],
+                &[16, 17, 18, 19, 20, 21, 22, 23],
+                &[24, 25, 26, 27, 28, 29, 30, 31],
+                &[31, 30, 29, 28, 27, 26, 25, 24],
+                &[23, 22, 21, 20, 19, 18, 17, 16],
+                &[15, 14, 13, 12, 11, 10, 9, 8],
+                &[7, 6, 5, 4, 3, 2, 1, 0],
+            ],
+        ];
+        for slices in batches {
+            let expected: Vec<Vec<u16>> = slices
+                .iter()
+                .map(|ids| glue.normed_embed(ids).unwrap())
+                .collect();
+            let actual = glue.normed_embed_batch(slices).unwrap();
+            assert_eq!(actual, expected, "batch mismatch for slices={slices:?}");
+        }
+        assert!(matches!(
+            glue.normed_embed_batch(&[&[0, 1], &[999]]),
+            Err(ExecutorError::InvalidBatch(_))
+        ));
 
         let _ = std::fs::remove_dir_all(dir);
     }
