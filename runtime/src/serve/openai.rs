@@ -779,7 +779,11 @@ fn request_sampling(
         ))),
         value => Ok(value),
     };
-    let temperature = checked("temperature", |t| t >= 0.0, "0 or more")?;
+    let temperature = checked(
+        "temperature",
+        |t| t == 0.0 || (1e-6..=100.0).contains(&t),
+        "0 or between 1e-6 and 100",
+    )?;
     let top_p = checked("top_p", |p| p > 0.0 && p <= 1.0, "above 0 and at most 1")?;
     let presence = checked("presence_penalty", |p| p.abs() <= 2.0, "between -2 and 2")?;
     let frequency = checked("frequency_penalty", |p| p.abs() <= 2.0, "between -2 and 2")?;
@@ -1220,6 +1224,8 @@ mod tests {
         assert_eq!(neutral, Sampling::GREEDY);
         for fields in [
             r#","temperature":-0.1"#,
+            r#","temperature":1e-9"#,
+            r#","temperature":101.0"#,
             r#","temperature":"hot""#,
             r#","temperature":1,"top_p":0"#,
             r#","temperature":1,"top_p":1.5"#,

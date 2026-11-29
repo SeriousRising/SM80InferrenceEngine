@@ -8,7 +8,6 @@ use super::{
 };
 use crate::execution_package::{DType, ExecutionShape, Layout, ValidatedPackage};
 use std::borrow::Cow;
-use std::cmp::Ordering;
 
 /// Hyperparameters the package does not carry; its `config_sha256` pins the config.json they come
 /// from (`rope_parameters.rope_theta`, `head_dim * partial_rotary_factor`, `indexer_budget`).
@@ -328,10 +327,8 @@ pub fn select_blocks(scores: &[f32], block_topk: usize) -> Vec<i32> {
     let mut order: Vec<usize> = (0..scores.len()).collect();
     if scores.len() > block_topk {
         order.sort_by(|&a, &b| {
-            scores[b]
-                .partial_cmp(&scores[a])
-                .unwrap_or(Ordering::Equal)
-                .then(a.cmp(&b))
+            let norm = |x: f32| if x == 0.0 { 0.0 } else { x };
+            norm(scores[b]).total_cmp(&norm(scores[a])).then(a.cmp(&b))
         });
         order.truncate(block_topk);
         order.sort_unstable();

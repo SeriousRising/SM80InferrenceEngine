@@ -160,13 +160,14 @@ fn zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, ExecutorError> {
     } else {
         (count32 as usize, central32 as usize)
     };
-    let mut entries = Vec::with_capacity(count);
+    let mut entries = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
         if bytes.get(central..central + 4) != Some(b"PK\x01\x02") {
             return Err(ExecutorError::Npz("invalid ZIP central entry".to_owned()));
         }
         let flags = le_u16(bytes, central + 8)?;
         let method = le_u16(bytes, central + 10)?;
+        let expected_crc = le_u32(bytes, central + 16)?;
         let mut compressed_size = le_u32(bytes, central + 20)? as u64;
         let mut uncompressed_size = le_u32(bytes, central + 24)? as u64;
         let name_len = le_u16(bytes, central + 28)? as usize;
@@ -175,28 +176,53 @@ fn zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, ExecutorError> {
         let mut local = le_u32(bytes, central + 42)? as u64;
         // ZIP64: saturated fields live in the 0x0001 extra field, in this order (APPNOTE 4.5.3).
         // numpy (Python zipfile) writes it for entries past 2 GiB of the archive.
-        let mut extra = central + 46 + name_len;
-        let extra_end = extra + extra_len;
+        let name_start = central
+            .checked_add(46)
+            .ok_or_else(|| ExecutorError::Npz("ZIP central offset overflow".to_owned()))?;
+        let mut extra = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| ExecutorError::Npz("ZIP central offset overflow".to_owned()))?;
+        let extra_end = extra
+            .checked_add(extra_len)
+            .ok_or_else(|| ExecutorError::Npz("ZIP extra offset overflow".to_owned()))?;
+        if extra_end > bytes.len() {
+            return Err(ExecutorError::Npz("truncated ZIP extra field".to_owned()));
+        }
         while extra + 4 <= extra_end {
             let (id, size) = (le_u16(bytes, extra)?, le_u16(bytes, extra + 2)? as usize);
+            let rec_start = extra
+                .checked_add(4)
+                .ok_or_else(|| ExecutorError::Npz("ZIP extra record overflow".to_owned()))?;
+            let rec_end = rec_start
+                .checked_add(size)
+                .ok_or_else(|| ExecutorError::Npz("ZIP extra record overflow".to_owned()))?;
+            if rec_end > extra_end {
+                return Err(ExecutorError::Npz("truncated ZIP extra record".to_owned()));
+            }
             if id == 1 {
-                let mut field = extra + 4;
+                let mut field = rec_start;
                 for value in [&mut uncompressed_size, &mut compressed_size, &mut local] {
                     if *value == u64::from(u32::MAX) {
+                        if field.checked_add(8).is_none_or(|end| end > rec_end) {
+                            return Err(ExecutorError::Npz(
+                                "truncated ZIP64 extra field".to_owned(),
+                            ));
+                        }
                         *value = le_u64(bytes, field)?;
                         field += 8;
                     }
                 }
             }
-            extra += 4 + size;
+            extra = rec_end;
         }
-        let (compressed_size, uncompressed_size, local) = (
-            compressed_size as usize,
-            uncompressed_size as usize,
-            local as usize,
-        );
+        let compressed_size = usize::try_from(compressed_size)
+            .map_err(|_| ExecutorError::Npz("ZIP compressed size overflows".to_owned()))?;
+        let uncompressed_size = usize::try_from(uncompressed_size)
+            .map_err(|_| ExecutorError::Npz("ZIP uncompressed size overflows".to_owned()))?;
+        let local = usize::try_from(local)
+            .map_err(|_| ExecutorError::Npz("ZIP local offset overflows".to_owned()))?;
         let name = bytes
-            .get(central + 46..central + 46 + name_len)
+            .get(name_start..name_start + name_len)
             .ok_or_else(|| ExecutorError::Npz("truncated ZIP name".to_owned()))?;
         let name = std::str::from_utf8(name)
             .map_err(|_| ExecutorError::Npz("ZIP name is not UTF-8".to_owned()))?
@@ -210,10 +236,15 @@ fn zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, ExecutorError> {
         let local_name = le_u16(bytes, local + 26)? as usize;
         let local_extra = le_u16(bytes, local + 28)? as usize;
         let start = local
-            .checked_add(30 + local_name + local_extra)
+            .checked_add(30)
+            .and_then(|v| v.checked_add(local_name))
+            .and_then(|v| v.checked_add(local_extra))
             .ok_or_else(|| ExecutorError::Npz("ZIP offset overflow".to_owned()))?;
+        let payload_end = start
+            .checked_add(compressed_size)
+            .ok_or_else(|| ExecutorError::Npz("ZIP payload overflow".to_owned()))?;
         let compressed = bytes
-            .get(start..start + compressed_size)
+            .get(start..payload_end)
             .ok_or_else(|| ExecutorError::Npz("truncated ZIP payload".to_owned()))?;
         let data = match method {
             0 => compressed.to_vec(),
@@ -223,9 +254,14 @@ fn zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, ExecutorError> {
         if data.len() != uncompressed_size {
             return Err(ExecutorError::Npz("ZIP size mismatch".to_owned()));
         }
+        if expected_crc != 0 && crc32_ieee(&data) != expected_crc {
+            return Err(ExecutorError::Npz(format!(
+                "ZIP CRC-32 mismatch for {name}"
+            )));
+        }
         entries.push(ZipEntry { name, data });
-        central = central
-            .checked_add(46 + name_len + extra_len + comment_len)
+        central = extra_end
+            .checked_add(comment_len)
             .ok_or_else(|| ExecutorError::Npz("ZIP central offset overflow".to_owned()))?;
     }
     Ok(entries)
@@ -235,13 +271,16 @@ fn parse_npy(bytes: &[u8]) -> Result<NpyArray, ExecutorError> {
     if bytes.get(..6) != Some(b"\x93NUMPY") {
         return Err(ExecutorError::Npz("invalid NPY magic".to_owned()));
     }
-    let (header_len, header_start) = match bytes.get(6) {
+    let (header_len, header_start): (usize, usize) = match bytes.get(6) {
         Some(1) => (le_u16(bytes, 8)? as usize, 10),
         Some(2 | 3) => (le_u32(bytes, 8)? as usize, 12),
         _ => return Err(ExecutorError::Npz("unsupported NPY version".to_owned())),
     };
+    let header_end = header_start
+        .checked_add(header_len)
+        .ok_or_else(|| ExecutorError::Npz("NPY header length overflow".to_owned()))?;
     let header = bytes
-        .get(header_start..header_start + header_len)
+        .get(header_start..header_end)
         .ok_or_else(|| ExecutorError::Npz("truncated NPY header".to_owned()))?;
     let header = std::str::from_utf8(header)
         .map_err(|_| ExecutorError::Npz("NPY header is not UTF-8".to_owned()))?;
@@ -359,12 +398,24 @@ fn le_u32(bytes: &[u8], offset: usize) -> Result<u32, ExecutorError> {
     Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
 }
 
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320_u32 & mask);
+        }
+    }
+    !crc
+}
+
 fn inflate(compressed: &[u8], expected: usize) -> Result<Vec<u8>, ExecutorError> {
     let mut reader = BitReader {
         bytes: compressed,
         position: 0,
     };
-    let mut output = Vec::with_capacity(expected);
+    let mut output = Vec::with_capacity(expected.min(64 * 1024 * 1024));
     loop {
         let final_block = reader.bits(1)? != 0;
         match reader.bits(2)? {
@@ -377,17 +428,22 @@ fn inflate(compressed: &[u8], expected: usize) -> Result<Vec<u8>, ExecutorError>
                         "invalid stored deflate block".to_owned(),
                     ));
                 }
+                if output.len().checked_add(len).is_none_or(|n| n > expected) {
+                    return Err(ExecutorError::Npz(
+                        "deflate output exceeds declared size".to_owned(),
+                    ));
+                }
                 for _ in 0..len {
                     output.push(reader.bits(8)? as u8);
                 }
             }
             1 => {
                 let (literal, distance) = fixed_tables()?;
-                inflate_huffman(&mut reader, &literal, &distance, &mut output)?;
+                inflate_huffman(&mut reader, &literal, &distance, &mut output, expected)?;
             }
             2 => {
                 let (literal, distance) = dynamic_tables(&mut reader)?;
-                inflate_huffman(&mut reader, &literal, &distance, &mut output)?;
+                inflate_huffman(&mut reader, &literal, &distance, &mut output, expected)?;
             }
             _ => return Err(ExecutorError::Npz("reserved deflate block type".to_owned())),
         }
@@ -466,6 +522,7 @@ fn inflate_huffman(
     literal: &Huffman,
     distance: &Huffman,
     output: &mut Vec<u8>,
+    expected: usize,
 ) -> Result<(), ExecutorError> {
     const LENGTH_BASE: [usize; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
@@ -484,7 +541,14 @@ fn inflate_huffman(
     ];
     loop {
         match literal.decode(reader)? {
-            value @ 0..=255 => output.push(value as u8),
+            value @ 0..=255 => {
+                if output.len() >= expected {
+                    return Err(ExecutorError::Npz(
+                        "deflate output exceeds declared size".to_owned(),
+                    ));
+                }
+                output.push(value as u8);
+            }
             256 => return Ok(()),
             value @ 257..=285 => {
                 let index = value - 257;
@@ -497,6 +561,15 @@ fn inflate_huffman(
                 if distance == 0 || distance > output.len() {
                     return Err(ExecutorError::Npz(
                         "deflate distance exceeds output".to_owned(),
+                    ));
+                }
+                if output
+                    .len()
+                    .checked_add(length)
+                    .is_none_or(|n| n > expected)
+                {
+                    return Err(ExecutorError::Npz(
+                        "deflate output exceeds declared size".to_owned(),
                     ));
                 }
                 for _ in 0..length {
@@ -677,5 +750,34 @@ mod tests {
         for (index, value) in values.into_iter().enumerate() {
             assert_eq!(value, (index % 127) as f32 / 8.0);
         }
+    }
+
+    #[test]
+    fn rejects_corrupt_crc32_and_truncated_zip64_extra() {
+        // Flip a CRC-32 byte in the central directory -> must return Err instead of silently passing.
+        let mut corrupt_crc = include_bytes!("fixtures/reference-tiny.npz").to_vec();
+        let central = corrupt_crc
+            .windows(4)
+            .position(|window| window == b"PK\x01\x02")
+            .unwrap();
+        corrupt_crc[central + 16] ^= 0xFF;
+        assert!(NpzFile::parse(&corrupt_crc).is_err());
+
+        // Truncated ZIP64 extra field (declares size 4 instead of 8 for saturated local offset)
+        // must return Err cleanly without panicking.
+        let mut trunc_z64 = include_bytes!("fixtures/reference-tiny.npz").to_vec();
+        let central = trunc_z64
+            .windows(4)
+            .position(|window| window == b"PK\x01\x02")
+            .unwrap();
+        let name_len =
+            u16::from_le_bytes([trunc_z64[central + 28], trunc_z64[central + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([trunc_z64[central + 30], trunc_z64[central + 31]]);
+        trunc_z64[central + 42..central + 46].copy_from_slice(&u32::MAX.to_le_bytes());
+        trunc_z64[central + 30..central + 32].copy_from_slice(&(extra_len + 8).to_le_bytes());
+        let field = vec![1, 0, 4, 0, 0, 0, 0, 0];
+        let at = central + 46 + name_len;
+        trunc_z64.splice(at..at, field);
+        assert!(NpzFile::parse(&trunc_z64).is_err());
     }
 }

@@ -11,7 +11,6 @@ use crate::execution_package::{DType, Layout, PackageError, ValidatedPackage};
 use crate::host_tensors::HostTensors;
 use crate::ple::PleHost;
 use std::borrow::Cow;
-use std::cmp::Ordering;
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
@@ -876,9 +875,9 @@ impl<'a> Layer0Reference<'a> {
         }
         let mut order: Vec<usize> = (0..c.num_experts).collect();
         order.sort_by(|&left, &right| {
-            probabilities[right]
-                .partial_cmp(&probabilities[left])
-                .unwrap_or(Ordering::Equal)
+            let norm = |x: f32| if x == 0.0 { 0.0 } else { x };
+            norm(probabilities[right])
+                .total_cmp(&norm(probabilities[left]))
                 .then_with(|| left.cmp(&right))
         });
         order.truncate(c.top_k);

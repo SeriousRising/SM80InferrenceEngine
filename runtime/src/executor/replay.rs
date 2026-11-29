@@ -459,15 +459,15 @@ fn topk_boundary_exempt(logits: &[f32], wanted_ids: &[i64], wanted_values: &[f32
     if k == 0 || wanted_values.len() != k || logits.len() < k {
         return false;
     }
+    let norm = |x: f32| if x == 0.0 { 0.0 } else { x };
     let mut ranked: Vec<f32> = logits.to_vec();
-    ranked.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.sort_by(|a, b| norm(*b).total_cmp(&norm(*a)));
     let ours_cutoff = ranked[k - 1];
     let captured_cutoff = wanted_values[k - 1];
     let mut indices: Vec<i64> = (0..logits.len() as i64).collect();
     indices.sort_by(|&a, &b| {
-        logits[b as usize]
-            .partial_cmp(&logits[a as usize])
-            .unwrap_or(std::cmp::Ordering::Equal)
+        norm(logits[b as usize])
+            .total_cmp(&norm(logits[a as usize]))
             .then(a.cmp(&b))
     });
     let ours: std::collections::BTreeSet<i64> = indices[..k].iter().copied().collect();
@@ -644,10 +644,10 @@ fn compare_head(
                     let wanted_ids = &expected_topk[row * topk..(row + 1) * topk];
                     let wanted_values = &expected_values[row * topk..(row + 1) * topk];
                     let mut indices: Vec<i64> = (0..logits.len() as i64).collect();
+                    let norm = |x: f32| if x == 0.0 { 0.0 } else { x };
                     indices.sort_by(|&a, &b| {
-                        logits[b as usize]
-                            .partial_cmp(&logits[a as usize])
-                            .unwrap_or(std::cmp::Ordering::Equal)
+                        norm(logits[b as usize])
+                            .total_cmp(&norm(logits[a as usize]))
                             .then(a.cmp(&b))
                     });
                     let ours: std::collections::BTreeSet<i64> =

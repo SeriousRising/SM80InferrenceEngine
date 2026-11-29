@@ -1063,3 +1063,40 @@ async fn omitted_max_tokens_reserves_and_forwards_native_default_cap() {
     assert_eq!(seen_json["max_tokens"], 64);
     wait_clean(&custom_frontend.runtime).await;
 }
+
+#[tokio::test]
+async fn frontend_enforces_body_limit_n_choices_model_and_bend_nat_bounds() {
+    // Bend policy rejects capacities above 2^24 - 1 at startup (Neon B15).
+    let oversized_bend = Frontend::start(Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        policy: PolicyKind::Bend,
+        capacities: WorkerCapacities {
+            max_requests: 1,
+            tokens: BEND_NAT_MAX + 1,
+            cache: 0,
+        },
+        ..Config::default()
+    });
+    assert!(oversized_bend.is_err());
+
+    // `prepare_chat` multiplies `max_tokens` by `n` choices (Astra B26) and extracts `model`.
+    let body = Bytes::from_static(
+        br#"{"model":"custom-model","messages":[{"role":"user","content":"hi"}],"max_tokens":50,"n":3}"#,
+    );
+    let prepared = prepare_chat(body.clone(), 16).unwrap();
+    assert_eq!(prepared.model.as_deref(), Some("custom-model"));
+    assert_eq!(prepared.reserved_tokens, 150 + (body.len() / 3) as u64);
+
+    // Oversized body returns 413 Payload Too Large (Neon B2).
+    let fake = FakeUpstream::start(FakeBehavior::Json(Bytes::from_static(
+        br#"{"id":"chatcmpl-big","choices":[{"message":{"content":"ok"}}]}"#,
+    )));
+    let frontend = frontend_with_capacity(&fake, 2);
+    let client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let big_body = Bytes::from(vec![b'a'; MAX_BODY_BYTES + 1]);
+    let resp = client
+        .request(chat_request(frontend.address, big_body))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}

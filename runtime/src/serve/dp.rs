@@ -211,6 +211,8 @@ pub struct DpRouter {
     replicas: Vec<ReplicaEntry>,
     /// Active slot capacity per replica (`max_batch.max(1)`).
     replica_capacity: usize,
+    /// Shared queue allowance on top of healthy replica active slots.
+    max_queued: usize,
     /// Total admission cap (`replicas.len() * replica_capacity + max_queued`).
     total_limit: usize,
     /// Whether prefix-affinity routing is active (enabled only when replica
@@ -252,6 +254,7 @@ impl DpRouter {
         Ok(Self {
             replicas,
             replica_capacity: cap,
+            max_queued,
             total_limit,
             prefix_affinity: false,
             total_inflight: Arc::new(AtomicUsize::new(0)),
@@ -270,6 +273,7 @@ impl DpRouter {
                 routed_total: AtomicU64::new(0),
             }],
             replica_capacity: cap,
+            max_queued,
             total_limit: cap.saturating_add(max_queued),
             prefix_affinity: false,
             total_inflight: Arc::clone(&worker.inflight),
@@ -447,7 +451,11 @@ impl DpRouter {
                     "engine worker died after a fatal error; restart sm80-serve",
                 ));
             }
-            if self.total_inflight.load(Ordering::Acquire) >= self.total_limit {
+            let effective_limit = healthy_indices
+                .len()
+                .saturating_mul(self.replica_capacity)
+                .saturating_add(self.max_queued);
+            if self.total_inflight.load(Ordering::Acquire) >= effective_limit {
                 return Err(ApiError::too_many_requests(
                     "the native engine is at capacity and its queue is full",
                 ));

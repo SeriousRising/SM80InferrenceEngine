@@ -607,28 +607,59 @@ pub fn selection_tie(
     let Some(tied_blocks) = tied_blocks.filter(|blocks| blocks.len() > 1) else {
         return false;
     };
-    let blocks = |row: &[i32]| -> Option<(BTreeSet<usize>, Vec<i32>)> {
+    let blocks = |row: &[i32]| -> Option<(BTreeSet<usize>, Vec<i32>, usize)> {
+        if ratio == 0 || ratio > 64 {
+            return None;
+        }
         let count = usize::try_from(*row.last()?).ok()?;
-        let mut blocks = BTreeSet::new();
+        let body = row.get(..row.len().checked_sub(1)?)?;
+        let active = body.get(..count)?;
+        if body[count..].iter().any(|&v| v != -1) {
+            return None;
+        }
+        let mut block_masks: BTreeMap<usize, u64> = BTreeMap::new();
         let mut tail = Vec::new();
-        for &token in row.get(..count)? {
-            let block = usize::try_from(token).ok()? / ratio;
+        for &token in active {
+            let pos = usize::try_from(token).ok()?;
+            let block = pos / ratio;
             if block < complete_blocks {
-                blocks.insert(block);
+                let bit = 1u64 << (pos % ratio);
+                let mask = block_masks.entry(block).or_insert(0);
+                if (*mask & bit) != 0 {
+                    // Duplicate token inside a selected complete block.
+                    return None;
+                }
+                *mask |= bit;
             } else {
                 tail.push(token);
             }
         }
-        Some((blocks, tail))
+        let full_mask = if ratio == 64 {
+            u64::MAX
+        } else {
+            (1u64 << ratio) - 1
+        };
+        let mut blocks = BTreeSet::new();
+        for (block, mask) in block_masks {
+            if mask != full_mask {
+                // Every complete block must contain all `ratio` distinct positions.
+                return None;
+            }
+            blocks.insert(block);
+        }
+        Some((blocks, tail, count))
     };
-    let (Some((actual, actual_tail)), Some((expected, expected_tail))) =
-        (blocks(actual), blocks(expected))
+    let (
+        Some((actual, actual_tail, actual_count)),
+        Some((expected, expected_tail, expected_count)),
+    ) = (blocks(actual), blocks(expected))
     else {
         return false;
     };
     let gained: Vec<_> = actual.difference(&expected).collect();
     let lost: Vec<_> = expected.difference(&actual).collect();
-    actual_tail == expected_tail
+    actual_count == expected_count
+        && actual_tail == expected_tail
         && !gained.is_empty()
         && gained.len() == lost.len()
         && gained.len() <= MAX_SELECTION_TIE_SWAPS
@@ -1025,6 +1056,11 @@ mod selection_tests {
             Some(&tied),
             4
         ));
+
+        // Duplicate / incomplete block tokens must NEVER be excused as a cutoff tie (Astra B16).
+        let mut dup_block = row(&[0, 2, 3], &[20, 21], 20);
+        dup_block[9] = 12; // duplicate token 12 inside block 3 instead of 13
+        assert!(!selection_tie(&dup_block, &expected, 5, Some(&tied), 4));
     }
 }
 

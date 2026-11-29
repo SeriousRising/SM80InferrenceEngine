@@ -16,6 +16,9 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+/// Maximum immediate Nat value supported by the Bend policy runtime (`2^24 - 1`).
+pub const BEND_NAT_MAX: u64 = (1u64 << 24) - 1;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BendPolicyError;
 
@@ -35,6 +38,17 @@ pub struct BendPolicy {
 impl BendPolicy {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Validates that worker capacities fit within Bend's 24-bit `Nat` immediate range.
+    pub fn validate_capacities(capacities: WorkerCapacities) -> Result<(), BendPolicyError> {
+        if (capacities.max_requests as u64) > BEND_NAT_MAX
+            || capacities.tokens > BEND_NAT_MAX
+            || capacities.cache > BEND_NAT_MAX
+        {
+            return Err(BendPolicyError);
+        }
+        Ok(())
     }
 
     pub fn try_admit(

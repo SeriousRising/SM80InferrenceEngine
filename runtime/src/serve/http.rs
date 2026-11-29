@@ -1289,12 +1289,12 @@ fn run_detok_loop(
                                 None => (unmark(text), None, None, Vec::new()),
                             };
                         let _ = state.events.send(Event::Finished {
-                            finish_reason: if !tool_calls.is_empty() {
-                                "tool_calls"
-                            } else if stop {
-                                "stop"
-                            } else {
+                            finish_reason: if !stop {
                                 "length"
+                            } else if !tool_calls.is_empty() {
+                                "tool_calls"
+                            } else {
+                                "stop"
                             },
                             prompt_tokens: state.prompt_tokens,
                             completion_tokens,
@@ -1955,6 +1955,20 @@ fn run_batched_loop(
     let mut ticket = 0;
     let mut channel_closed = false;
     let mut events: Vec<BatchEvent> = Vec::new();
+    let fail_fatal = |actives: Vec<ActiveJob>,
+                      queue: &mut VecDeque<Queued>,
+                      mut rx: mpsc::UnboundedReceiver<Job>,
+                      error: ApiError|
+     -> bool {
+        rx.close();
+        while let Some(job) = rx.blocking_recv() {
+            let _ = job.events.send(Event::Failed(error.clone()));
+        }
+        for entry in queue.drain(..) {
+            fail_waiting(&entry, &error);
+        }
+        fail_all(actives, detok, error)
+    };
     loop {
         // A failed decode or send already delivered its terminal event.
         loop {
@@ -1964,15 +1978,16 @@ fn run_batched_loop(
                     {
                         let active = actives.remove(position);
                         if let Err(error) = engine.cancel(active.id) {
-                            return fail_all(actives, detok, error);
+                            return fail_fatal(actives, &mut queue, rx, error);
                         }
                     }
                 }
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
-                    return fail_all(
+                    return fail_fatal(
                         actives,
-                        detok,
+                        &mut queue,
+                        rx,
                         ApiError::internal("detokenization thread is not running"),
                     );
                 }
@@ -1998,16 +2013,7 @@ fn run_batched_loop(
             encoder.dispatch(&mut queue)
         })();
         if let Err(error) = encode_progress {
-            // Close admission first so a racing submit either gets this error
-            // from the worker or observes that its send failed.
-            rx.close();
-            while let Some(job) = rx.blocking_recv() {
-                let _ = job.events.send(Event::Failed(error.clone()));
-            }
-            for entry in &queue {
-                fail_waiting(entry, &error);
-            }
-            return fail_all(actives, detok, error);
+            return fail_fatal(actives, &mut queue, rx, error);
         }
         while let Some((position, need)) = queue
             .iter()
@@ -2029,14 +2035,16 @@ fn run_batched_loop(
                     match admit_job(job.into_encoded(), id, engine, detok) {
                         AdmitOutcome::Active(active) => actives.push(*active),
                         AdmitOutcome::Rejected => {}
-                        AdmitOutcome::Fatal(error) => return fail_all(actives, detok, error),
+                        AdmitOutcome::Fatal(error) => {
+                            return fail_fatal(actives, &mut queue, rx, error);
+                        }
                     }
                 }
                 Queued::Group { members, .. } => {
                     let encoded = members.into_iter().map(WaitingJob::into_encoded).collect();
                     match admit_group(encoded, &mut next_id, engine, detok) {
                         Ok(admitted) => actives.extend(admitted),
-                        Err(error) => return fail_all(actives, detok, error),
+                        Err(error) => return fail_fatal(actives, &mut queue, rx, error),
                     }
                 }
                 Queued::Tokenize(_) => unreachable!("tokenize requests use no engine slots"),
@@ -2067,10 +2075,10 @@ fn run_batched_loop(
                 let active = actives.remove(index);
                 if let Err(error) = engine.cancel(active.id) {
                     // The removed request is not in `actives`, so
-                    // `fail_all` would never reach its detok state;
+                    // `fail_fatal` would never reach its detok state;
                     // give it its terminal message first.
                     let _ = detok.send(DetokMsg::Abort { id: active.id });
-                    return fail_all(actives, detok, error);
+                    return fail_fatal(actives, &mut queue, rx, error);
                 }
                 let _ = detok.send(DetokMsg::Abort { id: active.id });
             } else {
@@ -2082,7 +2090,7 @@ fn run_batched_loop(
         }
         events.clear();
         if let Err(error) = engine.step(&mut events) {
-            return fail_all(actives, detok, error);
+            return fail_fatal(actives, &mut queue, rx, error);
         }
         // Forward the whole step before stepping again: one Tokens
         // batch per request (first-seen order), then every Finish, so
@@ -2119,9 +2127,10 @@ fn run_batched_loop(
         }
         for (id, tokens) in batches {
             if detok.send(DetokMsg::Tokens { id, tokens }).is_err() {
-                return fail_all(
+                return fail_fatal(
                     actives,
-                    detok,
+                    &mut queue,
+                    rx,
                     ApiError::internal("detokenization thread is not running"),
                 );
             }
@@ -2132,9 +2141,10 @@ fn run_batched_loop(
             };
             actives.remove(position);
             if detok.send(DetokMsg::Finish { id, stop }).is_err() {
-                return fail_all(
+                return fail_fatal(
                     actives,
-                    detok,
+                    &mut queue,
+                    rx,
                     ApiError::internal("detokenization thread is not running"),
                 );
             }
@@ -2303,8 +2313,13 @@ impl Server {
         };
         let task = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
+                let (stream, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        eprintln!("sm80-serve accept error: {error}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
                 };
                 let _ = stream.set_nodelay(true);
                 let state = state.clone();
@@ -2661,7 +2676,13 @@ async fn chat(
                     let _ = send(sse_event(&error.body()));
                     return;
                 }
-                Some(Event::Aborted | Event::Started { .. } | Event::Tokenized(_)) | None => return,
+                Some(Event::Aborted | Event::Started { .. } | Event::Tokenized(_)) => return,
+                None => {
+                    let _ = send(sse_event(
+                        &ApiError::internal("generation stream ended unexpectedly").body(),
+                    ));
+                    return;
+                }
             }
         }
     });

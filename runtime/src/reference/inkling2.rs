@@ -5,7 +5,6 @@
 use super::npz::Npz;
 use super::{ReferenceError, decode_e2m1, decode_fp8_e4m3};
 use serde_json::Value;
-use std::cmp::Ordering;
 
 // ---------------------------------------------------------------------------
 // Low-level numeric primitives
@@ -1375,9 +1374,9 @@ impl Inkling2Reference {
             }
             let mut order: Vec<usize> = (0..e_cnt).collect();
             order.sort_by(|&a, &b| {
-                biased[b]
-                    .partial_cmp(&biased[a])
-                    .unwrap_or(Ordering::Equal)
+                let norm = |x: f32| if x == 0.0 { 0.0 } else { x };
+                norm(biased[b])
+                    .total_cmp(&norm(biased[a]))
                     .then_with(|| a.cmp(&b))
             });
             order.truncate(cfg.num_experts_per_tok);

@@ -73,6 +73,7 @@ impl Npz {
             }
             let flags = read_u16(bytes, offset + 6)?;
             let method = read_u16(bytes, offset + 8)?;
+            let expected_crc = read_u32(bytes, offset + 14)?;
             let compressed_field = read_u32(bytes, offset + 18)?;
             let uncompressed_field = read_u32(bytes, offset + 22)?;
             let name_length = usize::from(read_u16(bytes, offset + 26)?);
@@ -82,10 +83,17 @@ impl Npz {
                     "encrypted or descriptor-based ZIP entries are unsupported".to_owned(),
                 ));
             }
-            let name_start = offset + 30;
-            let extra_start = name_start + name_length;
+            let name_start = offset
+                .checked_add(30)
+                .ok_or_else(|| NpzError("ZIP entry overflow".to_owned()))?;
+            let extra_start = name_start
+                .checked_add(name_length)
+                .ok_or_else(|| NpzError("ZIP entry overflow".to_owned()))?;
+            let extra_end = extra_start
+                .checked_add(extra_length)
+                .ok_or_else(|| NpzError("ZIP entry overflow".to_owned()))?;
             let extra = bytes
-                .get(extra_start..extra_start + extra_length)
+                .get(extra_start..extra_end)
                 .ok_or_else(|| NpzError("truncated ZIP extra field".to_owned()))?;
             let mut compressed_size = u64::from(compressed_field);
             let mut uncompressed_size = u64::from(uncompressed_field);
@@ -93,30 +101,38 @@ impl Npz {
             while extra_offset + 4 <= extra.len() {
                 let kind = read_u16(extra, extra_offset)?;
                 let length = usize::from(read_u16(extra, extra_offset + 2)?);
+                let rec_start = extra_offset
+                    .checked_add(4)
+                    .ok_or_else(|| NpzError("ZIP extra overflow".to_owned()))?;
+                let rec_end = rec_start
+                    .checked_add(length)
+                    .ok_or_else(|| NpzError("ZIP extra overflow".to_owned()))?;
                 let data = extra
-                    .get(extra_offset + 4..extra_offset + 4 + length)
+                    .get(rec_start..rec_end)
                     .ok_or_else(|| NpzError("truncated ZIP extra record".to_owned()))?;
                 if kind == 0x0001 {
                     let mut position = 0_usize;
                     if uncompressed_field == u32::MAX {
-                        uncompressed_size =
-                            u64::from_le_bytes(data[position..position + 8].try_into().unwrap());
+                        let slice = data.get(position..position + 8).ok_or_else(|| {
+                            NpzError("truncated ZIP64 uncompressed size".to_owned())
+                        })?;
+                        uncompressed_size = u64::from_le_bytes(slice.try_into().unwrap());
                         position += 8;
                     }
                     if compressed_field == u32::MAX {
-                        compressed_size =
-                            u64::from_le_bytes(data[position..position + 8].try_into().unwrap());
+                        let slice = data.get(position..position + 8).ok_or_else(|| {
+                            NpzError("truncated ZIP64 compressed size".to_owned())
+                        })?;
+                        compressed_size = u64::from_le_bytes(slice.try_into().unwrap());
                     }
                 }
-                extra_offset += 4 + length;
+                extra_offset = rec_end;
             }
             let compressed_size = usize::try_from(compressed_size)
                 .map_err(|_| NpzError("ZIP entry is too large".to_owned()))?;
             let uncompressed_size = usize::try_from(uncompressed_size)
                 .map_err(|_| NpzError("ZIP entry is too large".to_owned()))?;
-            let data_start = extra_start
-                .checked_add(extra_length)
-                .ok_or_else(|| NpzError("ZIP entry overflow".to_owned()))?;
+            let data_start = extra_end;
             let data_end = data_start
                 .checked_add(compressed_size)
                 .ok_or_else(|| NpzError("ZIP entry overflow".to_owned()))?;
@@ -125,7 +141,7 @@ impl Npz {
             }
             let name = std::str::from_utf8(
                 bytes
-                    .get(name_start..name_start + name_length)
+                    .get(name_start..extra_start)
                     .ok_or_else(|| NpzError("truncated ZIP entry name".to_owned()))?,
             )
             .map_err(|_| NpzError("non-UTF-8 ZIP entry name".to_owned()))?;
@@ -141,6 +157,9 @@ impl Npz {
             };
             if decoded.len() != uncompressed_size {
                 return Err(NpzError(format!("size mismatch for ZIP entry {name}")));
+            }
+            if expected_crc != 0 && crc32_ieee(&decoded) != expected_crc {
+                return Err(NpzError(format!("CRC-32 mismatch for ZIP entry {name}")));
             }
             let key = name.strip_suffix(".npy").unwrap_or(name).to_owned();
             if arrays.insert(key.clone(), parse_npy(&decoded)?).is_some() {
@@ -170,7 +189,7 @@ fn parse_npy(bytes: &[u8]) -> Result<NpyArray, NpzError> {
         return Err(NpzError("invalid NPY header".to_owned()));
     }
     let major = bytes[6];
-    let (header_length, header_start) = match major {
+    let (header_length, header_start): (usize, usize) = match major {
         1 => (usize::from(read_u16(bytes, 8)?), 10),
         2 | 3 => (
             usize::try_from(read_u32(bytes, 8)?)
@@ -179,7 +198,9 @@ fn parse_npy(bytes: &[u8]) -> Result<NpyArray, NpzError> {
         ),
         _ => return Err(NpzError(format!("unsupported NPY version {major}"))),
     };
-    let data_start = header_start + header_length;
+    let data_start = header_start
+        .checked_add(header_length)
+        .ok_or_else(|| NpzError("NPY header length overflow".to_owned()))?;
     let header = std::str::from_utf8(
         bytes
             .get(header_start..data_start)
@@ -265,9 +286,21 @@ fn parse_numbers<T>(
     Ok(bytes.chunks_exact(width).map(&mut decode).collect())
 }
 
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320_u32 & mask);
+        }
+    }
+    !crc
+}
+
 fn inflate(bytes: &[u8], expected_size: usize) -> Result<Vec<u8>, NpzError> {
     let mut reader = BitReader::new(bytes);
-    let mut output = Vec::with_capacity(expected_size);
+    let mut output = Vec::with_capacity(expected_size.min(64 * 1024 * 1024));
     loop {
         let final_block = reader.read_bits(1)? != 0;
         match reader.read_bits(2)? {
@@ -277,6 +310,15 @@ fn inflate(bytes: &[u8], expected_size: usize) -> Result<Vec<u8>, NpzError> {
                 let complement = reader.read_aligned_u16()?;
                 if length != !complement {
                     return Err(NpzError("invalid stored DEFLATE block length".to_owned()));
+                }
+                if output
+                    .len()
+                    .checked_add(usize::from(length))
+                    .is_none_or(|n| n > expected_size)
+                {
+                    return Err(NpzError(
+                        "DEFLATE output exceeds its declared size".to_owned(),
+                    ));
                 }
                 for _ in 0..length {
                     output.push(reader.read_aligned_byte()?);
@@ -290,11 +332,23 @@ fn inflate(bytes: &[u8], expected_size: usize) -> Result<Vec<u8>, NpzError> {
                 literal_lengths[280..].fill(8);
                 let literals = Huffman::new(&literal_lengths)?;
                 let distances = Huffman::new(&[5_u8; 32])?;
-                inflate_compressed(&mut reader, &literals, &distances, &mut output)?;
+                inflate_compressed(
+                    &mut reader,
+                    &literals,
+                    &distances,
+                    &mut output,
+                    expected_size,
+                )?;
             }
             2 => {
                 let (literals, distances) = dynamic_trees(&mut reader)?;
-                inflate_compressed(&mut reader, &literals, &distances, &mut output)?;
+                inflate_compressed(
+                    &mut reader,
+                    &literals,
+                    &distances,
+                    &mut output,
+                    expected_size,
+                )?;
             }
             _ => return Err(NpzError("reserved DEFLATE block type".to_owned())),
         }
@@ -358,6 +412,7 @@ fn inflate_compressed(
     literals: &Huffman,
     distances: &Huffman,
     output: &mut Vec<u8>,
+    expected_size: usize,
 ) -> Result<(), NpzError> {
     const LENGTH_BASE: [usize; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
@@ -377,7 +432,14 @@ fn inflate_compressed(
     loop {
         let symbol = literals.decode(reader)?;
         match symbol {
-            0..=255 => output.push(symbol as u8),
+            0..=255 => {
+                if output.len() >= expected_size {
+                    return Err(NpzError(
+                        "DEFLATE output exceeds its declared size".to_owned(),
+                    ));
+                }
+                output.push(symbol as u8);
+            }
             256 => return Ok(()),
             257..=285 => {
                 let index = symbol - 257;
@@ -392,6 +454,15 @@ fn inflate_compressed(
                 if distance == 0 || distance > output.len() {
                     return Err(NpzError(
                         "DEFLATE back-reference is out of bounds".to_owned(),
+                    ));
+                }
+                if output
+                    .len()
+                    .checked_add(length)
+                    .is_none_or(|n| n > expected_size)
+                {
+                    return Err(NpzError(
+                        "DEFLATE output exceeds its declared size".to_owned(),
                     ));
                 }
                 for _ in 0..length {

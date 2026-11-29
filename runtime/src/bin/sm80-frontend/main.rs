@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 use std::thread;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body, Frame};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -35,6 +35,8 @@ use http_worker::HttpClient;
 type BoxError = Box<dyn Error + Send + Sync>;
 type ResponseBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
 type PendingRequests = Arc<Mutex<HashMap<RequestId, PendingRequest>>>;
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const BEND_NAT_MAX: u64 = (1u64 << 24) - 1;
 
 #[derive(Clone)]
 struct PendingRequest {
@@ -345,7 +347,16 @@ impl Body for ChannelBody {
             }
             Poll::Ready(None) => {
                 self.done = true;
-                Poll::Ready(None)
+                self.lease.finish();
+                let event = serde_json::json!({
+                    "error": {
+                        "message": "upstream stream ended unexpectedly before completion",
+                        "type": "upstream_error"
+                    }
+                });
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from(format!(
+                    "data: {event}\n\n"
+                ))))))
             }
             Poll::Pending => Poll::Pending,
         }
@@ -356,6 +367,7 @@ impl Body for ChannelBody {
 struct AppState {
     runtime: RuntimeHandle,
     model: ModelFingerprint,
+    policy: PolicyKind,
     pending: PendingRequests,
     upstream: Arc<Upstream>,
     client: HttpClient,
@@ -373,6 +385,9 @@ struct Frontend {
 
 impl Frontend {
     fn start(config: Config) -> Result<Self, BoxError> {
+        if config.policy == PolicyKind::Bend {
+            BendPolicy::validate_capacities(config.capacities)?;
+        }
         let listener = std::net::TcpListener::bind(config.listen)?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
@@ -394,6 +409,7 @@ impl Frontend {
         let state = AppState {
             runtime: runtime.clone(),
             model: config.model,
+            policy: config.policy,
             pending,
             upstream: Arc::new(config.upstream),
             client,
@@ -402,8 +418,13 @@ impl Frontend {
         };
         let server = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
+                let (stream, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        eprintln!("frontend accept error: {error}");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
                 };
                 let _ = stream.set_nodelay(true);
                 let state = state.clone();
@@ -452,13 +473,13 @@ async fn route(
 }
 
 fn health(state: &AppState) -> Response<ResponseBody> {
-    let status = if state.runtime.worker_alive() {
-        "ok"
+    let (http_status, status) = if state.runtime.worker_alive() {
+        (StatusCode::OK, "ok")
     } else {
-        "worker_unavailable"
+        (StatusCode::SERVICE_UNAVAILABLE, "worker_unavailable")
     };
     json_response(
-        StatusCode::OK,
+        http_status,
         Bytes::from(format!(r#"{{"status":"{status}"}}"#)),
     )
 }
@@ -482,14 +503,37 @@ async fn chat(
     request: HttpRequest<hyper::body::Incoming>,
     state: AppState,
 ) -> Response<ResponseBody> {
-    let body = match request.into_body().collect().await {
+    let too_large = request
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .is_some_and(|len| len > MAX_BODY_BYTES);
+    if too_large {
+        return payload_too_large(format!("request body exceeds {MAX_BODY_BYTES} bytes"));
+    }
+    let body = match Limited::new(request.into_body(), MAX_BODY_BYTES)
+        .collect()
+        .await
+    {
         Ok(body) => body.to_bytes(),
-        Err(error) => return bad_request(format!("could not read request body: {error}")),
+        Err(error) => {
+            if error.is::<http_body_util::LengthLimitError>() {
+                return payload_too_large(format!("request body exceeds {MAX_BODY_BYTES} bytes"));
+            }
+            return bad_request(format!("could not read request body: {error}"));
+        }
     };
     let prepared = match prepare_chat(body, state.default_max_tokens) {
         Ok(prepared) => prepared,
         Err(error) => return bad_request(error),
     };
+    if state.policy == PolicyKind::Bend && prepared.reserved_tokens > BEND_NAT_MAX {
+        return bad_request(format!(
+            "reserved token budget {} exceeds Bend policy Nat limit {BEND_NAT_MAX}",
+            prepared.reserved_tokens
+        ));
+    }
     let request_id = RequestId(state.next_request.fetch_add(1, Ordering::Relaxed));
     state
         .pending
@@ -501,10 +545,14 @@ async fn chat(
                 body: prepared.body,
             },
         );
+    let model = prepared
+        .model
+        .map(|name| ModelFingerprint::from(name.as_str()))
+        .unwrap_or_else(|| state.model.clone());
     let request = Request {
         id: request_id,
         generation: Generation(1),
-        model: state.model.clone(),
+        model,
         reservation: Reservation {
             tokens: prepared.reserved_tokens,
             cache: 0,
@@ -534,6 +582,7 @@ struct PreparedChat {
     body: Bytes,
     streaming: bool,
     reserved_tokens: u64,
+    model: Option<String>,
 }
 
 fn prepare_chat(body: Bytes, default_max_tokens: u64) -> Result<PreparedChat, String> {
@@ -542,11 +591,27 @@ fn prepare_chat(body: Bytes, default_max_tokens: u64) -> Result<PreparedChat, St
     let object = json
         .as_object_mut()
         .ok_or_else(|| "request body must be a JSON object".to_owned())?;
+    let model = match object.get("model") {
+        Some(value) if !value.is_null() => Some(
+            value
+                .as_str()
+                .ok_or_else(|| "model must be a string".to_owned())?
+                .to_owned(),
+        ),
+        _ => None,
+    };
     let streaming = match object.get("stream") {
         Some(value) => value
             .as_bool()
             .ok_or_else(|| "stream must be a boolean".to_owned())?,
         None => false,
+    };
+    let choices = match object.get("n") {
+        Some(value) if !value.is_null() => value
+            .as_u64()
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| "n must be a positive integer".to_owned())?,
+        _ => 1,
     };
     // max_completion_tokens wins over the deprecated max_tokens, as at
     // the upstream (OpenAI); the reservation must size what will run.
@@ -568,8 +633,11 @@ fn prepare_chat(body: Bytes, default_max_tokens: u64) -> Result<PreparedChat, St
         ),
         _ => (default_max_tokens, false),
     };
-    // shortcut: reserve requested output tokens plus a three-bytes-per-token prompt estimate.
-    let reserved_tokens = max_tokens
+    // shortcut: reserve requested output tokens * n choices plus a three-bytes-per-token prompt estimate.
+    let completion_tokens = max_tokens
+        .checked_mul(choices)
+        .ok_or_else(|| "token reservation overflow".to_owned())?;
+    let reserved_tokens = completion_tokens
         .checked_add((body.len() / 3) as u64)
         .ok_or_else(|| "token reservation overflow".to_owned())?;
     let forwarded_body = if explicit_cap {
@@ -587,6 +655,7 @@ fn prepare_chat(body: Bytes, default_max_tokens: u64) -> Result<PreparedChat, St
         body: forwarded_body,
         streaming,
         reserved_tokens,
+        model,
     })
 }
 
@@ -676,6 +745,13 @@ fn submit_error(error: SubmitError) -> Response<ResponseBody> {
 fn bad_request(error: impl std::fmt::Display) -> Response<ResponseBody> {
     json_response(
         StatusCode::BAD_REQUEST,
+        Bytes::from(serde_json::json!({"error": error.to_string()}).to_string()),
+    )
+}
+
+fn payload_too_large(error: impl std::fmt::Display) -> Response<ResponseBody> {
+    json_response(
+        StatusCode::PAYLOAD_TOO_LARGE,
         Bytes::from(serde_json::json!({"error": error.to_string()}).to_string()),
     )
 }
