@@ -1351,6 +1351,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         "prefill_including_absorb_ms": milliseconds(prefill_including_absorb_seconds),
         "pp_overlap_prefill": arguments.engine.pp_overlap_prefill,
         "pp_peer_double_buffer": arguments.engine.pp_peer_double_buffer,
+        "pp_prefill_async_dma": arguments.engine.pp_prefill_async_dma,
         "pp_split": arguments.engine.pp_split,
         "decode": latency_summary(&decode_wall_seconds),
         "decode_warmup": latency_summary(&decode_warmup_seconds),
@@ -2617,6 +2618,85 @@ mod tests {
                 "--pp-peer",
                 "off",
                 "--pp-peer-double-buffer",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pp_prefill_async_dma_cli_defaults_off_and_validates() {
+        let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
+        let base = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels_root",
+            "--prompt-ids",
+            "1,2",
+            "--output",
+            "out.json",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(!base.engine.pp_prefill_async_dma);
+
+        let enabled = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels_root",
+            "--prompt-ids",
+            "1,2",
+            "--output",
+            "out.json",
+            "--pp-overlap-prefill",
+            "--pp-peer",
+            "on",
+            "--pp-peer-double-buffer",
+            "--pp-prefill-async-dma",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(enabled.engine.pp_prefill_async_dma);
+
+        assert!(
+            parse(&[
+                "--rank0-package",
+                "r0.qep",
+                "--rank1-package",
+                "r1.qep",
+                "--kernels",
+                "kernels_root",
+                "--prompt-ids",
+                "1,2",
+                "--output",
+                "out.json",
+                "--pp-overlap-prefill",
+                "--pp-prefill-async-dma",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--rank0-package",
+                "r0.qep",
+                "--rank1-package",
+                "r1.qep",
+                "--kernels",
+                "kernels_root",
+                "--prompt-ids",
+                "1,2",
+                "--output",
+                "out.json",
+                "--pp-overlap-prefill",
+                "--pp-peer-double-buffer",
+                "--pp-peer",
+                "off",
+                "--pp-prefill-async-dma",
             ])
             .is_err()
         );

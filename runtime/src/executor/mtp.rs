@@ -399,6 +399,25 @@ impl MtpGlue {
 
     /// `pre_fc_norm_embedding` rows `[tokens, 2560]` for `token_ids`.
     pub(crate) fn normed_embed(&self, token_ids: &[i64]) -> Result<Vec<u16>, ExecutorError> {
+        let mut normed = vec![0u16; token_ids.len() * HIDDEN_SIZE];
+        self.normed_embed_into(token_ids, &mut normed)?;
+        Ok(normed)
+    }
+
+    /// Writes `pre_fc_norm_embedding` rows `[tokens, 2560]` for `token_ids`
+    /// directly into `out` (exact bit-for-bit match with [`Self::normed_embed`]).
+    pub(crate) fn normed_embed_into(
+        &self,
+        token_ids: &[i64],
+        out: &mut [u16],
+    ) -> Result<(), ExecutorError> {
+        let expected = token_ids.len() * HIDDEN_SIZE;
+        if out.len() != expected {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "MTP embed output slice length {} does not match expected {expected}",
+                out.len()
+            )));
+        }
         for &id in token_ids {
             if !(0..self.vocab).contains(&id) {
                 return Err(ExecutorError::InvalidBatch(format!(
@@ -407,13 +426,12 @@ impl MtpGlue {
             }
         }
         if token_ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let (_, embed_bytes) = self
             .host
             .get(EMBEDDING)
             .ok_or_else(|| ExecutorError::MissingTensor(EMBEDDING.to_owned()))?;
-        let mut normed = vec![0u16; token_ids.len() * HIDDEN_SIZE];
         let weight = self.norm_embedding.as_slice();
         let workers = glue_worker_count(token_ids.len());
         if workers > 1 {
@@ -421,7 +439,7 @@ impl MtpGlue {
             std::thread::scope(|scope| {
                 for (ids_chunk, out_chunk) in token_ids
                     .chunks(chunk_tokens)
-                    .zip(normed.chunks_mut(chunk_tokens * HIDDEN_SIZE))
+                    .zip(out.chunks_mut(chunk_tokens * HIDDEN_SIZE))
                 {
                     scope.spawn(move || {
                         let mut row_buf = [0.0f32; HIDDEN_SIZE];
@@ -436,11 +454,11 @@ impl MtpGlue {
             });
         } else {
             let mut row_buf = [0.0f32; HIDDEN_SIZE];
-            for (&id, out_row) in token_ids.iter().zip(normed.chunks_exact_mut(HIDDEN_SIZE)) {
+            for (&id, out_row) in token_ids.iter().zip(out.chunks_exact_mut(HIDDEN_SIZE)) {
                 norm_embed_row(embed_bytes, id, weight, &mut row_buf, out_row);
             }
         }
-        Ok(normed)
+        Ok(())
     }
 
     /// `pre_fc_norm_hidden` rows for `tokens` multi-stream rows
@@ -672,6 +690,24 @@ impl DraftRound {
     }
 }
 
+/// Precomputed `pre_fc_norm_embedding` rows for a single-request [`MtpDrafter`] absorb step.
+pub(crate) enum PreparedSingleMtpEmbed {
+    /// Host-side normed BF16 rows `[tokens, HIDDEN_SIZE]`.
+    Host(Vec<u16>),
+    /// Pre-uploaded `[rows, HIDDEN_SIZE]` BF16 rows already resident in
+    /// `executor.scratch.mtp_embed_device` (Wave P2).
+    DevicePreuploaded { rows: usize },
+}
+
+/// Precomputed `pre_fc_norm_embedding` rows for a batched [`BatchedMtpDrafter`] absorb step.
+pub(crate) enum PreparedMtpEmbeds {
+    /// Host-side normed BF16 rows, one `Vec<u16>` per request in batch order.
+    Host(Vec<Vec<u16>>),
+    /// Pre-uploaded `[total_rows, HIDDEN_SIZE]` BF16 rows already resident in
+    /// `executor.scratch.mtp_embed_device` (Wave P2).
+    DevicePreuploaded { total_rows: usize },
+}
+
 /// The layer-48 drafter on rank 1's device. `base_position` is the last
 /// draft row computed from target multi_hidden; speculative decode rows
 /// past it are rewound away before the next target-hidden step.
@@ -743,6 +779,128 @@ impl<'ctx> MtpDrafter<'ctx> {
         self.executor.committed_position(self.request)
     }
 
+    pub(crate) fn shares_context_with(&self, executor: &Layer0Executor<'_>) -> bool {
+        self.executor.context_raw_handle() == executor.context_raw_handle()
+    }
+
+    pub(crate) fn has_mtp_embed_async_dma(&self) -> bool {
+        self.executor.has_mtp_embed_async_dma()
+    }
+
+    pub(crate) fn reclaim_mtp_embed_async_dma(&self) -> Result<(), ExecutorError> {
+        self.executor.reclaim_mtp_embed_async_dma()
+    }
+
+    pub(crate) fn drain_mtp_embed_async_dma(&self) -> Result<(), ExecutorError> {
+        self.executor.drain_mtp_embed_async_dma()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn executor(&self) -> &Layer0Executor<'ctx> {
+        &self.executor
+    }
+
+    /// Wave P2 (Part 3, 0 B VRAM): precomputes `token_ids[1..]` (plus `next_first`
+    /// when `Some`) into a full `[token_ids.len(), HIDDEN_SIZE]` buffer during Rank 1
+    /// execution. When `next_first` is `None`, the final row is filled after Rank 1
+    /// returns `next_token` via [`Self::finish_prefill_embed_host`].
+    pub(crate) fn prepare_prefill_embed_prefix(
+        &self,
+        token_ids: &[i64],
+        next_first: Option<i64>,
+    ) -> Result<Vec<u16>, ExecutorError> {
+        if token_ids.is_empty() {
+            return Err(ExecutorError::InvalidBatch(
+                "prefill embed prefix requires nonempty token_ids".to_owned(),
+            ));
+        }
+        let mut out = vec![0u16; token_ids.len() * HIDDEN_SIZE];
+        let prefix_len = token_ids.len() - 1;
+        if prefix_len > 0 {
+            self.glue
+                .normed_embed_into(&token_ids[1..], &mut out[..prefix_len * HIDDEN_SIZE])?;
+        }
+        if let Some(nf) = next_first {
+            self.glue
+                .normed_embed_into(&[nf], &mut out[prefix_len * HIDDEN_SIZE..])?;
+        }
+        Ok(out)
+    }
+
+    /// Fills the single final row of a host buffer from [`Self::prepare_prefill_embed_prefix`].
+    pub(crate) fn finish_prefill_embed_host(
+        &self,
+        buf: &mut [u16],
+        next_token: i32,
+    ) -> Result<(), ExecutorError> {
+        if buf.len() < HIDDEN_SIZE || !buf.len().is_multiple_of(HIDDEN_SIZE) {
+            return Err(ExecutorError::InvalidBatch(
+                "prefill embed host buffer has invalid length".to_owned(),
+            ));
+        }
+        let tail_start = buf.len() - HIDDEN_SIZE;
+        self.glue
+            .normed_embed_into(&[i64::from(next_token)], &mut buf[tail_start..])
+    }
+
+    /// Wave P2 (Part 2 + Part 3): computes all known rows (`token_ids[1..]` plus
+    /// `next_first` if `Some`) directly into GPU 1's pinned MTP staging buffer and
+    /// enqueues an async H2D copy onto `mtp_embed_dma.stream` during Rank 1.
+    pub(crate) fn prepare_and_upload_prefill_embed_async(
+        &self,
+        token_ids: &[i64],
+        next_first: Option<i64>,
+    ) -> Result<usize, ExecutorError> {
+        if token_ids.is_empty() || token_ids.len() > self.executor.max_step_tokens() {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "prefill embed async upload requires 1..={} tokens, got {}",
+                self.executor.max_step_tokens(),
+                token_ids.len()
+            )));
+        }
+        let total = token_ids.len();
+        self.executor.stage_mtp_embed_pinned_async(|pinned| {
+            let prefix_len = total - 1;
+            if prefix_len > 0 {
+                self.glue
+                    .normed_embed_into(&token_ids[1..], &mut pinned[..prefix_len * HIDDEN_SIZE])?;
+            }
+            if let Some(nf) = next_first {
+                self.glue.normed_embed_into(
+                    &[nf],
+                    &mut pinned[prefix_len * HIDDEN_SIZE..total * HIDDEN_SIZE],
+                )?;
+                Ok(total)
+            } else {
+                Ok(prefix_len)
+            }
+        })?;
+        Ok(total)
+    }
+
+    /// Orders `self.executor.stream` after the async prefix H2D and uploads the single
+    /// final row when `next_token` is `Some` (final chunk).
+    pub(crate) fn finalize_prefill_embed_device_async(
+        &self,
+        total_rows: usize,
+        next_token: Option<i32>,
+    ) -> Result<(), ExecutorError> {
+        if total_rows == 0 {
+            return Err(ExecutorError::InvalidBatch(
+                "prefill embed device finalize requires at least one row".to_owned(),
+            ));
+        }
+        self.executor.finalize_mtp_embed_device_async(|tail| {
+            if let Some(tok) = next_token {
+                self.glue
+                    .normed_embed_into(&[i64::from(tok)], &mut tail[..HIDDEN_SIZE])?;
+                Ok(vec![total_rows - 1])
+            } else {
+                Ok(Vec::new())
+            }
+        })
+    }
+
     /// One committed drafter step over `token_ids` rows with hidden rows
     /// `multi_bf16`; the caller owns position accounting via `rewind` first.
     fn step_rows(
@@ -752,6 +910,17 @@ impl<'ctx> MtpDrafter<'ctx> {
         prompt: bool,
         skip_qsa_ring_write: bool,
     ) -> Result<DraftStep, ExecutorError> {
+        self.step_rows_with_embed(token_ids, multi_bf16, prompt, skip_qsa_ring_write, None)
+    }
+
+    fn step_rows_with_embed(
+        &mut self,
+        token_ids: &[i64],
+        multi_bf16: &[u16],
+        prompt: bool,
+        skip_qsa_ring_write: bool,
+        prepared_embed: Option<PreparedSingleMtpEmbed>,
+    ) -> Result<DraftStep, ExecutorError> {
         let limit = self.executor.max_step_tokens();
         if token_ids.is_empty() || token_ids.len() > limit {
             return Err(ExecutorError::InvalidBatch(format!(
@@ -760,7 +929,44 @@ impl<'ctx> MtpDrafter<'ctx> {
         }
         let started = Instant::now();
         let glue_started = Instant::now();
-        let glue = self.glue.prepare(token_ids, multi_bf16)?;
+        let (glue, device_inputs) = match prepared_embed {
+            None => (self.glue.prepare(token_ids, multi_bf16)?, false),
+            Some(PreparedSingleMtpEmbed::Host(embed)) => {
+                let expected = token_ids.len() * HIDDEN_SIZE;
+                if embed.len() != expected {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "prepared MTP embed length {} does not match expected {expected}",
+                        embed.len()
+                    )));
+                }
+                (
+                    MtpGlueInput {
+                        hidden: MtpHidden::HostNormed(
+                            self.glue.normed_hidden(token_ids.len(), multi_bf16)?,
+                        ),
+                        normed_embed_bf16: embed,
+                    },
+                    false,
+                )
+            }
+            Some(PreparedSingleMtpEmbed::DevicePreuploaded { rows }) => {
+                if rows != token_ids.len() {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "pre-uploaded MTP embed rows {rows} does not match token count {}",
+                        token_ids.len()
+                    )));
+                }
+                (
+                    MtpGlueInput {
+                        hidden: MtpHidden::HostNormed(
+                            self.glue.normed_hidden(token_ids.len(), multi_bf16)?,
+                        ),
+                        normed_embed_bf16: Vec::new(),
+                    },
+                    true,
+                )
+            }
+        };
         let glue_seconds = glue_started.elapsed().as_secs_f64();
         let decode = DecodeRequest {
             request: self.request,
@@ -769,7 +975,7 @@ impl<'ctx> MtpDrafter<'ctx> {
             entry_pending: None,
             layer_inputs: Vec::new(),
             mtp_glue: Some(glue),
-            device_inputs: false,
+            device_inputs,
         };
         self.executor.set_qsa_skip_ring_write(skip_qsa_ring_write);
         let stepped = if prompt {
@@ -843,7 +1049,24 @@ impl<'ctx> MtpDrafter<'ctx> {
         drafts: usize,
         on_draft: &mut dyn FnMut(&[i32]),
     ) -> Result<DraftRound, ExecutorError> {
-        self.draft_with_hook(next_token_ids, target_multi, drafts, on_draft, true)
+        self.draft_with_hook_and_embed(next_token_ids, target_multi, drafts, on_draft, true, None)
+    }
+
+    pub(crate) fn draft_after_prompt_prepared(
+        &mut self,
+        next_token_ids: &[i64],
+        target_multi: &[u16],
+        drafts: usize,
+        prepared: PreparedSingleMtpEmbed,
+    ) -> Result<DraftRound, ExecutorError> {
+        self.draft_with_hook_and_embed(
+            next_token_ids,
+            target_multi,
+            drafts,
+            &mut |_| {},
+            true,
+            Some(prepared),
+        )
     }
 
     fn draft_with_hook(
@@ -854,6 +1077,18 @@ impl<'ctx> MtpDrafter<'ctx> {
         on_draft: &mut dyn FnMut(&[i32]),
         prompt: bool,
     ) -> Result<DraftRound, ExecutorError> {
+        self.draft_with_hook_and_embed(next_token_ids, target_multi, drafts, on_draft, prompt, None)
+    }
+
+    fn draft_with_hook_and_embed(
+        &mut self,
+        next_token_ids: &[i64],
+        target_multi: &[u16],
+        drafts: usize,
+        on_draft: &mut dyn FnMut(&[i32]),
+        prompt: bool,
+        prepared: Option<PreparedSingleMtpEmbed>,
+    ) -> Result<DraftRound, ExecutorError> {
         let max_drafts = self.max_drafts();
         if drafts == 0 || drafts > max_drafts {
             return Err(ExecutorError::InvalidBatch(format!(
@@ -863,13 +1098,13 @@ impl<'ctx> MtpDrafter<'ctx> {
         let active_adaptive = self.adaptive.filter(|a| a.applies_to_batch(1));
         let absorb_step = if self.adaptive.is_some() && active_adaptive.is_none() {
             self.executor.set_draft_confidence(false)?;
-            let res = self.absorb_inner(next_token_ids, target_multi, prompt);
+            let res = self.absorb_inner_with_embed(next_token_ids, target_multi, prompt, prepared);
             let restore = self.executor.set_draft_confidence(true);
             let step = res?;
             restore?;
             step
         } else {
-            self.absorb_inner(next_token_ids, target_multi, prompt)?
+            self.absorb_inner_with_embed(next_token_ids, target_multi, prompt, prepared)?
         };
         let mut steps = vec![absorb_step];
         let mut tokens = vec![*steps[0].argmax.last().expect("checked rows")];
@@ -938,41 +1173,64 @@ impl<'ctx> MtpDrafter<'ctx> {
         next_token_ids: &[i64],
         target_multi: &[u16],
     ) -> Result<DraftStep, ExecutorError> {
+        self.absorb_with_embed(next_token_ids, target_multi, None)
+    }
+
+    pub(crate) fn absorb_prepared(
+        &mut self,
+        next_token_ids: &[i64],
+        target_multi: &[u16],
+        prepared: PreparedSingleMtpEmbed,
+    ) -> Result<DraftStep, ExecutorError> {
+        self.absorb_with_embed(next_token_ids, target_multi, Some(prepared))
+    }
+
+    fn absorb_with_embed(
+        &mut self,
+        next_token_ids: &[i64],
+        target_multi: &[u16],
+        prepared: Option<PreparedSingleMtpEmbed>,
+    ) -> Result<DraftStep, ExecutorError> {
         self.executor.set_skip_prefill_lm_head(true);
         let result = (|| {
             if self.adaptive.is_some() {
                 self.executor.set_draft_confidence(false)?;
-                let res = self.absorb_inner(next_token_ids, target_multi, true);
+                let res =
+                    self.absorb_inner_with_embed(next_token_ids, target_multi, true, prepared);
                 let restore = self.executor.set_draft_confidence(true);
                 let step = res?;
                 restore?;
                 return Ok(step);
             }
-            self.absorb_inner(next_token_ids, target_multi, true)
+            self.absorb_inner_with_embed(next_token_ids, target_multi, true, prepared)
         })();
         self.executor.set_skip_prefill_lm_head(false);
         result
     }
 
-    fn absorb_inner(
+    fn absorb_inner_with_embed(
         &mut self,
         next_token_ids: &[i64],
         target_multi: &[u16],
         prompt: bool,
+        prepared: Option<PreparedSingleMtpEmbed>,
     ) -> Result<DraftStep, ExecutorError> {
         self.executor.rewind(self.request, self.base_position)?;
-        let step = self.step_rows(next_token_ids, target_multi, prompt, false)?;
+        let step =
+            self.step_rows_with_embed(next_token_ids, target_multi, prompt, false, prepared)?;
         self.base_position = self.executor.committed_position(self.request)?;
         Ok(step)
     }
 
     pub fn release(mut self) -> Result<(), ExecutorError> {
+        self.executor.drain_mtp_embed_async_dma()?;
         self.executor.release(self.request)
     }
 
     /// Releases the draft request and acquires a fresh one for the next
     /// served request (sm80-serve); speculative rows are gone with the slot.
     pub fn reset(&mut self) -> Result<(), ExecutorError> {
+        self.executor.drain_mtp_embed_async_dma()?;
         self.executor.release(self.request)?;
         self.request = self.executor.acquire()?;
         self.executor.initialize_fresh(self.request)?;
@@ -1227,6 +1485,169 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             .collect()
     }
 
+    pub(crate) fn has_mtp_embed_async_dma(&self) -> bool {
+        self.executor.has_mtp_embed_async_dma()
+    }
+
+    pub(crate) fn reclaim_mtp_embed_async_dma(&self) -> Result<(), ExecutorError> {
+        self.executor.reclaim_mtp_embed_async_dma()
+    }
+
+    pub(crate) fn drain_mtp_embed_async_dma(&self) -> Result<(), ExecutorError> {
+        self.executor.drain_mtp_embed_async_dma()
+    }
+
+    /// Wave P2 (Part 3, 0 B VRAM): precomputes all known rows (`chunk[1..]` plus
+    /// `next_first` when `Some`) for every request in `plan` during Rank 1 execution.
+    /// Final-chunk requests (`next_first == None`) leave row `len - 1` ready to be
+    /// filled by [`Self::finish_prefill_embeds_host`] once Rank 1 returns `next_token`.
+    pub(crate) fn prepare_prefill_embed_prefixes(
+        &self,
+        plan: &[(&[i64], Option<i64>)],
+    ) -> Result<Vec<Vec<u16>>, ExecutorError> {
+        let mut out = Vec::with_capacity(plan.len());
+        for &(chunk_ids, next_first) in plan {
+            if chunk_ids.is_empty() {
+                return Err(ExecutorError::InvalidBatch(
+                    "prefill embed prefix requires nonempty chunk_ids".to_owned(),
+                ));
+            }
+            let mut buf = vec![0u16; chunk_ids.len() * HIDDEN_SIZE];
+            let prefix_len = chunk_ids.len() - 1;
+            if prefix_len > 0 {
+                self.glue
+                    .normed_embed_into(&chunk_ids[1..], &mut buf[..prefix_len * HIDDEN_SIZE])?;
+            }
+            if let Some(nf) = next_first {
+                self.glue
+                    .normed_embed_into(&[nf], &mut buf[prefix_len * HIDDEN_SIZE..])?;
+            }
+            out.push(buf);
+        }
+        Ok(out)
+    }
+
+    /// Completes any final-chunk rows (`next_first == None`) in host buffers built by
+    /// [`Self::prepare_prefill_embed_prefixes`] once Rank 1 returns `next_tokens`.
+    pub(crate) fn finish_prefill_embeds_host(
+        &self,
+        embeds: &mut [Vec<u16>],
+        plan: &[(&[i64], Option<i64>)],
+        next_tokens: &[i32],
+    ) -> Result<(), ExecutorError> {
+        if embeds.len() != plan.len() || plan.len() != next_tokens.len() {
+            return Err(ExecutorError::InvalidBatch(
+                "prefill embed host finish length mismatch".to_owned(),
+            ));
+        }
+        for ((embed, &(chunk_ids, next_first)), &next_token) in
+            embeds.iter_mut().zip(plan).zip(next_tokens)
+        {
+            if next_first.is_none() {
+                let tail_start = (chunk_ids.len() - 1) * HIDDEN_SIZE;
+                self.glue.normed_embed_into(
+                    &[i64::from(next_token)],
+                    &mut embed[tail_start..tail_start + HIDDEN_SIZE],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Wave P2 (Part 2 + Part 3): writes all known rows (`chunk[1..]` plus `next_first`
+    /// when `Some`) directly into GPU 1's pinned MTP embed staging buffer and immediately
+    /// enqueues an async H2D copy onto `mtp_embed_dma.stream` during Rank 1 execution.
+    pub(crate) fn prepare_and_upload_prefill_embeds_async(
+        &self,
+        plan: &[(&[i64], Option<i64>)],
+    ) -> Result<usize, ExecutorError> {
+        let total: usize = plan.iter().map(|(ids, _)| ids.len()).sum();
+        if plan.is_empty()
+            || total == 0
+            || total > self.executor.max_step_tokens()
+            || plan.iter().any(|(ids, _)| ids.is_empty())
+        {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "prefill embed async upload requires nonempty chunks totaling 1..={} rows, got {total}",
+                self.executor.max_step_tokens()
+            )));
+        }
+        self.executor.stage_mtp_embed_pinned_async(|pinned| {
+            let mut offset = 0usize;
+            let mut known_rows_end = 0usize;
+            for &(chunk_ids, next_first) in plan {
+                let prefix_len = chunk_ids.len() - 1;
+                if prefix_len > 0 {
+                    self.glue.normed_embed_into(
+                        &chunk_ids[1..],
+                        &mut pinned[offset * HIDDEN_SIZE..(offset + prefix_len) * HIDDEN_SIZE],
+                    )?;
+                    known_rows_end = offset + prefix_len;
+                }
+                if let Some(nf) = next_first {
+                    self.glue.normed_embed_into(
+                        &[nf],
+                        &mut pinned[(offset + prefix_len) * HIDDEN_SIZE
+                            ..(offset + chunk_ids.len()) * HIDDEN_SIZE],
+                    )?;
+                    known_rows_end = offset + chunk_ids.len();
+                }
+                offset += chunk_ids.len();
+            }
+            Ok(known_rows_end)
+        })?;
+        Ok(total)
+    }
+
+    /// Orders `self.executor.stream` after the async prefix H2D and uploads ONLY the
+    /// final-chunk rows (`next_first == None`) into `scratch.mtp_embed_device`.
+    pub(crate) fn finalize_prefill_embeds_device_async(
+        &self,
+        plan: &[(&[i64], Option<i64>)],
+        next_tokens: &[i32],
+    ) -> Result<(), ExecutorError> {
+        if plan.len() != next_tokens.len() {
+            return Err(ExecutorError::InvalidBatch(
+                "prefill embed device finalize length mismatch".to_owned(),
+            ));
+        }
+        if plan.iter().any(|(ids, _)| ids.is_empty()) {
+            return Err(ExecutorError::InvalidBatch(
+                "prefill embed device finalize requires nonempty chunks".to_owned(),
+            ));
+        }
+        let final_count = plan
+            .iter()
+            .filter(|(_, next_first)| next_first.is_none())
+            .count();
+        if final_count > MAX_REQUESTS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "MTP embed final-row upload count {final_count} exceeds MAX_REQUESTS ({MAX_REQUESTS})"
+            )));
+        }
+        self.executor.finalize_mtp_embed_device_async(|tail| {
+            let mut offset = 0usize;
+            let mut dst_rows = Vec::with_capacity(final_count);
+            for (&(chunk_ids, next_first), &next_token) in plan.iter().zip(next_tokens) {
+                if next_first.is_none() {
+                    let tail_idx = dst_rows.len();
+                    if tail_idx >= MAX_REQUESTS {
+                        return Err(ExecutorError::InvalidBatch(format!(
+                            "MTP embed final-row upload count exceeds MAX_REQUESTS ({MAX_REQUESTS})"
+                        )));
+                    }
+                    self.glue.normed_embed_into(
+                        &[i64::from(next_token)],
+                        &mut tail[tail_idx * HIDDEN_SIZE..(tail_idx + 1) * HIDDEN_SIZE],
+                    )?;
+                    dst_rows.push(offset + chunk_ids.len() - 1);
+                }
+                offset += chunk_ids.len();
+            }
+            Ok(dst_rows)
+        })
+    }
+
     /// One committed flattened drafter step: every `(request, token_ids,
     /// multi)` entry contributes its rows to a single generation step,
     /// then every request commits all of its rows via `commit_many`.
@@ -1245,7 +1666,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         &mut self,
         rows: &[(Request, &[i64], TargetMulti<'_>)],
         kind: StepKind,
-        prepared_embeds: Option<Vec<Vec<u16>>>,
+        prepared_embeds: Option<PreparedMtpEmbeds>,
         skip_qsa_ring_write: bool,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
         self.step_rows_batched_with_post_launch(
@@ -1261,7 +1682,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         &mut self,
         rows: &[(Request, &[i64], TargetMulti<'_>)],
         kind: StepKind,
-        prepared_embeds: Option<Vec<Vec<u16>>>,
+        prepared_embeds: Option<PreparedMtpEmbeds>,
         skip_qsa_ring_write: bool,
         post_launch: Option<&mut dyn FnMut() -> Result<(), ExecutorError>>,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
@@ -1282,28 +1703,43 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                  and at most {limit} flattened rows, got {total}"
             )));
         }
-        if let Some(embeds) = &prepared_embeds {
-            if embeds.len() != rows.len() {
-                return Err(ExecutorError::InvalidBatch(format!(
-                    "prepared MTP embeds count {} does not match request count {}",
-                    embeds.len(),
-                    rows.len()
-                )));
-            }
-            for ((_, token_ids, _), embed) in rows.iter().zip(embeds) {
-                let expected = token_ids.len() * HIDDEN_SIZE;
-                if embed.len() != expected {
+        let device_embed = match &prepared_embeds {
+            None => false,
+            Some(PreparedMtpEmbeds::Host(embeds)) => {
+                if embeds.len() != rows.len() {
                     return Err(ExecutorError::InvalidBatch(format!(
-                        "prepared MTP embed length {} does not match expected {expected}",
-                        embed.len()
+                        "prepared MTP embeds count {} does not match request count {}",
+                        embeds.len(),
+                        rows.len()
                     )));
                 }
+                for ((_, token_ids, _), embed) in rows.iter().zip(embeds) {
+                    let expected = token_ids.len() * HIDDEN_SIZE;
+                    if embed.len() != expected {
+                        return Err(ExecutorError::InvalidBatch(format!(
+                            "prepared MTP embed length {} does not match expected {expected}",
+                            embed.len()
+                        )));
+                    }
+                }
+                false
             }
-        }
+            Some(PreparedMtpEmbeds::DevicePreuploaded { total_rows }) => {
+                if *total_rows != total {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "pre-uploaded MTP embed rows {total_rows} does not match total rows {total}"
+                    )));
+                }
+                true
+            }
+        };
         let started = Instant::now();
         let glue_started = Instant::now();
         let mut batch = Vec::with_capacity(rows.len());
-        let mut prepared_iter = prepared_embeds.map(Vec::into_iter);
+        let mut prepared_iter = match prepared_embeds {
+            Some(PreparedMtpEmbeds::Host(embeds)) => Some(embeds.into_iter()),
+            _ => None,
+        };
         for &(request, token_ids, multi) in rows {
             let hidden = match multi {
                 TargetMulti::Host(multi_bf16) => {
@@ -1311,9 +1747,13 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 }
                 TargetMulti::Device(rows) => MtpHidden::Device(rows),
             };
-            let normed_embed_bf16 = match prepared_iter.as_mut() {
-                Some(iter) => iter.next().expect("validated prepared_embeds length"),
-                None => self.glue.normed_embed(token_ids)?,
+            let normed_embed_bf16 = if device_embed {
+                Vec::new()
+            } else {
+                match prepared_iter.as_mut() {
+                    Some(iter) => iter.next().expect("validated prepared_embeds length"),
+                    None => self.glue.normed_embed(token_ids)?,
+                }
             };
             batch.push(DecodeRequest {
                 request,
@@ -1325,7 +1765,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                     normed_embed_bf16,
                     hidden,
                 }),
-                device_inputs: false,
+                device_inputs: device_embed,
             });
         }
         let glue_seconds = glue_started.elapsed().as_secs_f64();
@@ -1431,6 +1871,21 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         target_multi: TargetMulti<'_>,
         prepared_embed: Vec<u16>,
     ) -> Result<DraftStep, ExecutorError> {
+        self.absorb_target_prepared_with(
+            request,
+            next_token_ids,
+            target_multi,
+            PreparedMtpEmbeds::Host(vec![prepared_embed]),
+        )
+    }
+
+    pub(crate) fn absorb_target_prepared_with(
+        &mut self,
+        request: Request,
+        next_token_ids: &[i64],
+        target_multi: TargetMulti<'_>,
+        prepared_embeds: PreparedMtpEmbeds,
+    ) -> Result<DraftStep, ExecutorError> {
         let mut steps = self.absorb_with_mode_and_confidence(
             &[DraftBatchInput {
                 request,
@@ -1440,7 +1895,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             StepKind::GenerationPrompt,
             false,
             true,
-            Some(vec![prepared_embed]),
+            Some(prepared_embeds),
         )?;
         Ok(steps.pop().expect("one absorb input"))
     }
@@ -1478,6 +1933,20 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         self.absorb_with_mode(inputs, StepKind::GenerationPrefill)
     }
 
+    pub(crate) fn absorb_prefill_batched_prepared(
+        &mut self,
+        inputs: &[DraftBatchInput<'_>],
+        prepared_embeds: PreparedMtpEmbeds,
+    ) -> Result<Vec<DraftStep>, ExecutorError> {
+        self.absorb_with_mode_and_confidence(
+            inputs,
+            StepKind::GenerationPrefill,
+            true,
+            false,
+            Some(prepared_embeds),
+        )
+    }
+
     /// Final-state-only, eager prefill absorb for mid-prompt chunks that do not
     /// need drafts (suppresses `--adaptive-mtp` confidence `lm_topk` + D2H syncs
     /// and skips `lm_head` + `lm_argmax` under `--qwen-prefill-last-logits`).
@@ -1495,6 +1964,17 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         &mut self,
         inputs: &[DraftBatchInput<'_>],
         prepared_embeds: Vec<Vec<u16>>,
+    ) -> Result<Vec<DraftStep>, ExecutorError> {
+        self.absorb_prefill_batched_no_drafts_prepared_with(
+            inputs,
+            PreparedMtpEmbeds::Host(prepared_embeds),
+        )
+    }
+
+    pub(crate) fn absorb_prefill_batched_no_drafts_prepared_with(
+        &mut self,
+        inputs: &[DraftBatchInput<'_>],
+        prepared_embeds: PreparedMtpEmbeds,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
         self.absorb_with_mode_and_confidence(
             inputs,
@@ -1519,7 +1999,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         kind: StepKind,
         allow_confidence: bool,
         skip_prefill_lm_head: bool,
-        prepared_embeds: Option<Vec<Vec<u16>>>,
+        prepared_embeds: Option<PreparedMtpEmbeds>,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
         self.absorb_with_mode_and_confidence_post_launch(
             inputs,
@@ -1537,23 +2017,34 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         kind: StepKind,
         allow_confidence: bool,
         skip_prefill_lm_head: bool,
-        prepared_embeds: Option<Vec<Vec<u16>>>,
+        prepared_embeds: Option<PreparedMtpEmbeds>,
         post_launch: Option<&mut dyn FnMut() -> Result<(), ExecutorError>>,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
-        if let Some(embeds) = &prepared_embeds {
-            if embeds.len() != inputs.len() {
-                return Err(ExecutorError::InvalidBatch(format!(
-                    "prepared MTP embeds count {} does not match input count {}",
-                    embeds.len(),
-                    inputs.len()
-                )));
-            }
-            for (input, embed) in inputs.iter().zip(embeds) {
-                let expected = input.next_token_ids.len() * HIDDEN_SIZE;
-                if embed.len() != expected {
+        match &prepared_embeds {
+            None => {}
+            Some(PreparedMtpEmbeds::Host(embeds)) => {
+                if embeds.len() != inputs.len() {
                     return Err(ExecutorError::InvalidBatch(format!(
-                        "prepared MTP embed length {} does not match expected {expected}",
-                        embed.len()
+                        "prepared MTP embeds count {} does not match input count {}",
+                        embeds.len(),
+                        inputs.len()
+                    )));
+                }
+                for (input, embed) in inputs.iter().zip(embeds) {
+                    let expected = input.next_token_ids.len() * HIDDEN_SIZE;
+                    if embed.len() != expected {
+                        return Err(ExecutorError::InvalidBatch(format!(
+                            "prepared MTP embed length {} does not match expected {expected}",
+                            embed.len()
+                        )));
+                    }
+                }
+            }
+            Some(PreparedMtpEmbeds::DevicePreuploaded { total_rows }) => {
+                let expected: usize = inputs.iter().map(|i| i.next_token_ids.len()).sum();
+                if *total_rows != expected {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "pre-uploaded MTP embed rows {total_rows} does not match expected {expected}"
                     )));
                 }
             }
@@ -1591,7 +2082,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         &mut self,
         inputs: &[DraftBatchInput<'_>],
         kind: StepKind,
-        prepared_embeds: Option<Vec<Vec<u16>>>,
+        prepared_embeds: Option<PreparedMtpEmbeds>,
         post_launch: Option<&mut dyn FnMut() -> Result<(), ExecutorError>>,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
         for input in inputs {
@@ -1642,7 +2133,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         target_multi: TargetMulti<'_>,
         drafts: usize,
     ) -> Result<Vec<i32>, ExecutorError> {
-        let mut all = self.draft_batched_with_mode(
+        let mut all = self.draft_batched_with_mode_prepared(
             &[DraftBatchInput {
                 request,
                 next_token_ids,
@@ -1650,6 +2141,28 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             }],
             drafts,
             StepKind::GenerationPrompt,
+            None,
+        )?;
+        Ok(all.pop().expect("one draft input"))
+    }
+
+    pub(crate) fn draft_after_target_multi_prepared(
+        &mut self,
+        request: Request,
+        next_token_ids: &[i64],
+        target_multi: TargetMulti<'_>,
+        drafts: usize,
+        prepared_embeds: PreparedMtpEmbeds,
+    ) -> Result<Vec<i32>, ExecutorError> {
+        let mut all = self.draft_batched_with_mode_prepared(
+            &[DraftBatchInput {
+                request,
+                next_token_ids,
+                target_multi,
+            }],
+            drafts,
+            StepKind::GenerationPrompt,
+            Some(prepared_embeds),
         )?;
         Ok(all.pop().expect("one draft input"))
     }
@@ -1662,14 +2175,15 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         inputs: &[DraftBatchInput<'_>],
         draft_count: usize,
     ) -> Result<Vec<Vec<i32>>, ExecutorError> {
-        self.draft_batched_with_mode(inputs, draft_count, StepKind::GenerationDecode)
+        self.draft_batched_with_mode_prepared(inputs, draft_count, StepKind::GenerationDecode, None)
     }
 
-    fn draft_batched_with_mode(
+    fn draft_batched_with_mode_prepared(
         &mut self,
         inputs: &[DraftBatchInput<'_>],
         draft_count: usize,
         kind: StepKind,
+        prepared_embeds: Option<PreparedMtpEmbeds>,
     ) -> Result<Vec<Vec<i32>>, ExecutorError> {
         let max_drafts = self.max_drafts();
         if draft_count == 0 || draft_count > max_drafts {
@@ -1678,6 +2192,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             )));
         }
         if kind == StepKind::GenerationDecode
+            && prepared_embeds.is_none()
             && inputs.len() == 1
             && draft_count >= 2
             && self.single_graph_active()
@@ -1695,7 +2210,8 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         if single_row_head {
             self.executor.set_head_last_row_only(true);
         }
-        let steps = self.absorb_with_mode(inputs, kind);
+        let steps =
+            self.absorb_with_mode_and_confidence(inputs, kind, true, false, prepared_embeds);
         if single_row_head {
             self.executor.set_head_last_row_only(false);
         }
@@ -2454,6 +2970,45 @@ mod tests {
             glue.normed_hidden(2, &vec![0u16; HC_WIDTH]),
             Err(ExecutorError::InvalidBatch(_))
         ));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wave_p2_final_chunk_mtp_glue_equivalence_tokens_1_2_7_3072() {
+        let vocab = 128usize;
+        let (glue, dir) = synthetic_mtp_glue(vocab);
+
+        for tokens in [1usize, 2, 7, 3072] {
+            let chunk: Vec<i64> = (0..tokens)
+                .map(|i| ((i * 53 + 19) % vocab) as i64)
+                .collect();
+            let next_token: i32 = ((tokens * 17 + 5) % vocab) as i32;
+
+            // Non-overlapped reference: [chunk[1], ..., chunk[tokens-1], next_token]
+            let mut full_next_ids = chunk[1..].to_vec();
+            full_next_ids.push(i64::from(next_token));
+            let reference = glue.normed_embed(&full_next_ids).unwrap();
+
+            // Overlapped split: precompute chunk[1..] (tokens - 1 rows) during Rank 1,
+            // then compute only the single final row [next_token] after Rank 1 returns.
+            let mut split = vec![0u16; tokens * HIDDEN_SIZE];
+            let prefix_len = tokens - 1;
+            if prefix_len > 0 {
+                glue.normed_embed_into(&chunk[1..], &mut split[..prefix_len * HIDDEN_SIZE])
+                    .unwrap();
+            }
+            glue.normed_embed_into(
+                &[i64::from(next_token)],
+                &mut split[prefix_len * HIDDEN_SIZE..],
+            )
+            .unwrap();
+
+            assert_eq!(
+                split, reference,
+                "final-chunk split MtpGlue must be bit-exact for tokens={tokens}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(dir);
     }

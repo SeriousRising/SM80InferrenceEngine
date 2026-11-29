@@ -101,6 +101,7 @@ pub struct EngineConfig {
     pub prefill_chunk: usize,
     pub pp_overlap_prefill: bool,
     pub pp_peer_double_buffer: bool,
+    pub pp_prefill_async_dma: bool,
     pub kernels: Option<PathBuf>,
     pub device0: i32,
     pub device1: i32,
@@ -241,6 +242,7 @@ impl Default for EngineConfig {
             prefill_chunk: 5,
             pp_overlap_prefill: false,
             pp_peer_double_buffer: false,
+            pp_prefill_async_dma: false,
             kernels: None,
             device0: 0,
             device1: 1,
@@ -442,6 +444,7 @@ pub const ENGINE_USAGE: &str = "\
  --dspark-fused-head       fuse the Markov projection and greedy argmax (requires --inkling-greedy-argmax; default off)\n\
  --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
  --pp-peer-double-buffer       double-buffer rank 0 overlapped prefill peer payload into dedicated peer_staging VRAM to hide PCIe P2P wait (requires --pp-overlap-prefill and --pp-peer auto|on; default off)\n\
+ --pp-prefill-async-dma        Wave P2 opt-in dedicated GPU-1 async P2P DMA stream + 2-slot receive ring and async MTP embed H2D overlap during overlapped prefill (requires --pp-overlap-prefill, --pp-peer-double-buffer, and --pp-peer auto|on; ~75 MiB GPU 1 / 0 B GPU 0 when on, 0 B when off; default off)\n\
  --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
  --qsa-prep-overlap           Wave Q23b opt-in secondary-stream overlap of decode qsa_qk_norm_rope_cache and qsa_index_prep (0 B extra VRAM; default off)\n\
  --fast-commit                Wave D4 opt-in single-launch batched multi-layer commit restore, zero-copy c1_shared_recurrent, async rank-0 commit overlap behind GPU-1 draft, and qsa_extended_ring prep overlap (default off)\n\
@@ -532,6 +535,10 @@ impl EngineConfig {
             "--pp-peer-double-buffer" => {
                 self.pp_peer_double_buffer = true;
                 self.options.pp_peer_double_buffer = true;
+            }
+            "--pp-prefill-async-dma" => {
+                self.pp_prefill_async_dma = true;
+                self.options.pp_prefill_async_dma = true;
             }
             "--qsa-decode-fast" => self.options.qsa_decode_fast = true,
             "--qsa-prep-overlap" => self.options.qsa_prep_overlap = true,
@@ -1988,6 +1995,23 @@ impl EngineConfig {
         }
         self.pp_peer_double_buffer = pp_peer_double_buffer;
         self.options.pp_peer_double_buffer = pp_peer_double_buffer;
+        let pp_prefill_async_dma = self.pp_prefill_async_dma || self.options.pp_prefill_async_dma;
+        if pp_prefill_async_dma {
+            if !self.pp_overlap_prefill {
+                return Err("--pp-prefill-async-dma requires --pp-overlap-prefill".to_owned());
+            }
+            if !pp_peer_double_buffer {
+                return Err("--pp-prefill-async-dma requires --pp-peer-double-buffer".to_owned());
+            }
+            if self.pp_peer == PpPeerRequest::Off {
+                return Err(
+                    "--pp-prefill-async-dma requires --pp-peer auto or on (incompatible with --pp-peer off)"
+                        .to_owned(),
+                );
+            }
+        }
+        self.pp_prefill_async_dma = pp_prefill_async_dma;
+        self.options.pp_prefill_async_dma = pp_prefill_async_dma;
         let fast_ple_stage = self.fast_ple_stage || self.options.fast_ple_stage;
         self.fast_ple_stage = fast_ple_stage;
         self.options.fast_ple_stage = fast_ple_stage;
@@ -2614,6 +2638,7 @@ fn mtp_drafter_options(
         fast_ple_stage: false,
         fast_presence_topk20: false,
         pp_peer_double_buffer: false,
+        pp_prefill_async_dma: config.pp_prefill_async_dma || config.options.pp_prefill_async_dma,
         qwen_hc_cuda: config.options.qwen_hc_cuda,
         qwen_hc_cuda_kernels: config.options.qwen_hc_cuda_kernels.clone(),
         qwen_hc_cuda_max_m: config.options.qwen_hc_cuda_max_m,
@@ -2716,6 +2741,7 @@ fn load_engine_with(
         save_cublaslt_tuning: None,
         fast_ple_stage: config.fast_ple_stage || config.options.fast_ple_stage,
         pp_peer_double_buffer: config.pp_peer_double_buffer || config.options.pp_peer_double_buffer,
+        pp_prefill_async_dma: false,
         mtp_fc_w8a16: false,
         mtp_fc_overlap: false,
         mtp_single_graph: false,
@@ -2773,6 +2799,8 @@ fn load_engine_with(
                 save_cublaslt_tuning: None,
                 fast_ple_stage: false,
                 pp_peer_double_buffer: false,
+                pp_prefill_async_dma: config.pp_prefill_async_dma
+                    || config.options.pp_prefill_async_dma,
                 mtp_fc_w8a16: false,
                 mtp_fc_overlap: false,
                 mtp_single_graph: false,
@@ -10322,6 +10350,65 @@ mod tests {
             assert!(valid.pp_peer_double_buffer);
             assert!(valid.options.pp_peer_double_buffer);
             let drafter_opts = mtp_drafter_options(&valid, None, None, true);
+            assert!(!drafter_opts.pp_peer_double_buffer);
+            assert!(!drafter_opts.pp_prefill_async_dma);
+        }
+        // Wave P2: --pp-prefill-async-dma default off, validation, and drafter propagation.
+        {
+            assert!(!EngineConfig::default().pp_prefill_async_dma);
+            assert!(!EngineConfig::default().options.pp_prefill_async_dma);
+
+            let mut alone = EngineConfig::default();
+            let mut args = ["--pp-prefill-async-dma"].into_iter().map(str::to_owned);
+            let flag = args.next().unwrap();
+            assert!(alone.apply(&flag, &mut args).unwrap());
+            let err = alone.finish().unwrap_err();
+            assert!(err.contains("--pp-overlap-prefill"), "{err}");
+
+            let mut no_db = EngineConfig::default();
+            let mut args = ["--pp-overlap-prefill", "--pp-prefill-async-dma"]
+                .into_iter()
+                .map(str::to_owned);
+            while let Some(arg) = args.next() {
+                assert!(no_db.apply(&arg, &mut args).unwrap());
+            }
+            let err = no_db.finish().unwrap_err();
+            assert!(err.contains("--pp-peer-double-buffer"), "{err}");
+
+            let mut peer_off = EngineConfig::default();
+            let mut args = [
+                "--pp-overlap-prefill",
+                "--pp-peer-double-buffer",
+                "--pp-peer",
+                "off",
+                "--pp-prefill-async-dma",
+            ]
+            .into_iter()
+            .map(str::to_owned);
+            while let Some(arg) = args.next() {
+                assert!(peer_off.apply(&arg, &mut args).unwrap());
+            }
+            let err = peer_off.finish().unwrap_err();
+            assert!(err.contains("--pp-peer"), "{err}");
+
+            let mut valid = EngineConfig::default();
+            let mut args = [
+                "--pp-overlap-prefill",
+                "--pp-peer",
+                "on",
+                "--pp-peer-double-buffer",
+                "--pp-prefill-async-dma",
+            ]
+            .into_iter()
+            .map(str::to_owned);
+            while let Some(arg) = args.next() {
+                assert!(valid.apply(&arg, &mut args).unwrap());
+            }
+            valid.finish().unwrap();
+            assert!(valid.pp_prefill_async_dma);
+            assert!(valid.options.pp_prefill_async_dma);
+            let drafter_opts = mtp_drafter_options(&valid, None, None, true);
+            assert!(drafter_opts.pp_prefill_async_dma);
             assert!(!drafter_opts.pp_peer_double_buffer);
         }
         for invalid in ["0", "4097", "many"] {
