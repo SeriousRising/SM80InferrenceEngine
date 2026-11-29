@@ -2804,16 +2804,23 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         self.rank0.ple_prefetcher()
     }
 
+    /// Current committed position of a rank-0 request handle, accounting for any
+    /// deferred rank-0 commit (`--fast-commit`).
+    pub fn rank0_committed_position(&self, request: Request) -> Result<i64, ExecutorError> {
+        let mut pos0 = self.rank0.committed_position(request)?;
+        if let Some(commits) = &self.pending_rank0_commits
+            && let Some(&(_, accepted)) = commits.iter().find(|(req, _)| *req == request)
+        {
+            pos0 += accepted as i64 + 1;
+        }
+        Ok(pos0)
+    }
+
     pub fn committed_positions(
         &self,
         request: BatchedRequest,
     ) -> Result<(i64, i64), ExecutorError> {
-        let mut pos0 = self.rank0.committed_position(request.rank0)?;
-        if let Some(commits) = &self.pending_rank0_commits
-            && let Some(&(_, accepted)) = commits.iter().find(|(req, _)| *req == request.rank0)
-        {
-            pos0 += accepted as i64 + 1;
-        }
+        let pos0 = self.rank0_committed_position(request.rank0)?;
         Ok((pos0, self.rank1.committed_position(request.rank1)?))
     }
 
