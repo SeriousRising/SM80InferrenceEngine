@@ -4672,6 +4672,53 @@ impl Default for C1AdaptiveEma {
     }
 }
 
+/// Pure-host rolling EMA of accepted drafts for `--mtp-tree-topology adaptive`.
+///
+/// Keeps high-acceptance solo rounds (Greedy Code/Math/JSON, structured Sampled) on `v14`'s
+/// exact `--mtp-single-graph` linear fast path (`0.00 ms` overhead, 100% bit-exact) and
+/// switches to branching tree drafting (`Bush` at `< 32k`, `Fork5` at `>= 32k`) once rolling
+/// acceptance falls below `enter_tree`, exiting back to linear above `exit_tree`.
+#[derive(Clone, Copy, Debug)]
+struct TreeAdaptiveEma {
+    ema: f64,
+    enter_tree: f64,
+    exit_tree: f64,
+    use_tree: bool,
+}
+
+impl TreeAdaptiveEma {
+    const ALPHA: f64 = 0.25;
+    const INITIAL_EMA: f64 = 3.5;
+    const DEFAULT_ENTER_TREE: f64 = 2.15;
+    const HYSTERESIS: f64 = 0.40;
+
+    fn new(branch_threshold: f32) -> Self {
+        let scale = (f64::from(branch_threshold) / 0.80).clamp(0.25, 1.50);
+        let enter_tree = Self::DEFAULT_ENTER_TREE * scale;
+        Self {
+            ema: Self::INITIAL_EMA,
+            enter_tree,
+            exit_tree: enter_tree + Self::HYSTERESIS,
+            use_tree: false,
+        }
+    }
+
+    fn observe(&mut self, accepted: usize) {
+        self.ema = (1.0 - Self::ALPHA) * self.ema + Self::ALPHA * (accepted as f64);
+        if self.use_tree {
+            if self.ema > self.exit_tree {
+                self.use_tree = false;
+            }
+        } else if self.ema < self.enter_tree {
+            self.use_tree = true;
+        }
+    }
+
+    fn use_tree(&self) -> bool {
+        self.use_tree
+    }
+}
+
 /// Minimum batch size (`batch.len() >= 4`) where `--mtp-batch-drafts N` (Wave P4a)
 /// overrides `--mtp` for high-concurrency drafting, leaving `c1` and `batch 2..=3`
 /// untouched.
@@ -4729,6 +4776,9 @@ pub struct BatchedMtpBackend {
     /// solo tree drafting round, indexed by target rank-0 slot index. Cleared on verify,
     /// `c1 -> c2+` primary-chain truncation, admit, or release.
     pending_slot_tree: [Option<(TreeSpec, TreeProposals)>; MAX_REQUESTS],
+    /// Per-slot acceptance EMA gating `--mtp-tree-topology adaptive` (`Linear` single-graph
+    /// when high-acceptance vs `Bush`/`Fork5` tree when low-acceptance).
+    tree_ema: [Option<TreeAdaptiveEma>; MAX_REQUESTS],
     /// Telemetry counters for `--mtp-tree` rounds and non-primary-chain branch hits since the
     /// last acceptance log interval.
     tree_interval_rounds: u64,
@@ -4808,6 +4858,7 @@ impl BatchedMtpBackend {
             rebalance_groups: false,
             mtp_tree: MtpTreeConfig::default(),
             pending_slot_tree: std::array::from_fn(|_| None),
+            tree_ema: [None; MAX_REQUESTS],
             tree_interval_rounds: 0,
             tree_interval_branch_hits: 0,
         })
@@ -5063,6 +5114,25 @@ impl BatchedMtpBackend {
         self
     }
 
+    fn observe_tree_ema(&mut self, slot_idx: usize, accepted: usize) {
+        if self.mtp_tree.enabled && self.mtp_tree.topology == MtpTreeTopology::Adaptive {
+            let thr = self.mtp_tree.branch_threshold;
+            let ema = self.tree_ema[slot_idx].get_or_insert_with(|| TreeAdaptiveEma::new(thr));
+            ema.observe(accepted);
+        }
+    }
+
+    fn should_draft_tree(&self, slot_idx: usize) -> bool {
+        if !self.mtp_tree.enabled {
+            return false;
+        }
+        match self.mtp_tree.topology {
+            MtpTreeTopology::Chain => false,
+            MtpTreeTopology::Adaptive => self.tree_ema[slot_idx].is_some_and(|e| e.use_tree()),
+            _ => true,
+        }
+    }
+
     /// Truncates any slot carrying a pending branching tree down to its primary linear
     /// chain (`nodes 1..=primary_len`) and transfers the corresponding branch-0 proposals
     /// back onto `self.drafter`, guaranteeing a 100% lossless `c1 -> c2+` transition.
@@ -5171,6 +5241,7 @@ impl BatchedMtpBackend {
         self.groups[index] = Some((slot.target.rank0, group));
         self.c1_ema[index] = self.c1_adaptive_ema.then(C1AdaptiveEma::new);
         self.pending_slot_tree[index] = None;
+        self.tree_ema[index] = None;
         slot
     }
 
@@ -5368,6 +5439,7 @@ impl BatchBackend for BatchedMtpBackend {
             self.groups[index] = None;
             self.c1_ema[index] = None;
             self.pending_slot_tree[index] = None;
+            self.tree_ema[index] = None;
             self.live_slots = self.live_slots.saturating_sub(1);
             if self.live_slots == 0 {
                 self.timing.batch_drained();
@@ -5719,6 +5791,9 @@ impl BatchBackend for BatchedMtpBackend {
                     let ema = self.c1_ema[slot_idx].get_or_insert_with(C1AdaptiveEma::new);
                     ema.observe(outcome.accepted_drafts);
                 }
+                if self.live_slots <= 1 {
+                    self.observe_tree_ema(slot_idx, outcome.accepted_drafts);
+                }
                 let draft_count = self.active_draft_count_for(1, Some(*slot));
                 let mut next_drafts = Vec::new();
                 let mut deferred_commit_r0_seconds = 0.0f64;
@@ -5735,12 +5810,13 @@ impl BatchBackend for BatchedMtpBackend {
                             tokens: vec![bonus],
                         }]);
                     }
+                    let draft_as_tree = self.live_slots <= 1 && self.should_draft_tree(slot_idx);
                     let mut flush_r0 = || -> Result<(), crate::executor::ExecutorError> {
                         deferred_commit_r0_seconds +=
                             self.generator.flush_deferred_rank0_commit()?;
                         Ok(())
                     };
-                    if self.live_slots <= 1 {
+                    if draft_as_tree {
                         let emitted_i64: Vec<i64> = outcome
                             .emitted_tokens
                             .iter()
@@ -5891,6 +5967,10 @@ impl BatchBackend for BatchedMtpBackend {
             let ema = self.c1_ema[idx].get_or_insert_with(C1AdaptiveEma::new);
             ema.observe(verified[0].accepted.count);
         }
+        if self.mtp_tree.enabled && self.live_slots <= 1 && effective_inputs.len() == 1 {
+            let idx = effective_inputs[0].0.target.rank0.slot_index();
+            self.observe_tree_ema(idx, verified[0].accepted.count);
+        }
         let draft_count = self.active_draft_count_for(
             effective_inputs.len(),
             (effective_inputs.len() == 1).then(|| effective_inputs[0].0),
@@ -5899,8 +5979,13 @@ impl BatchBackend for BatchedMtpBackend {
         let mut deferred_commit_r0_seconds = 0.0f64;
         if !next_inputs.is_empty() {
             // When `--mtp-tree` is enabled and we are solo `c1` (`live_slots <= 1`), draft the
-            // next round as a confidence-adaptive M<=8 tree after linear verify.
-            if self.mtp_tree.enabled && effective_inputs.len() == 1 && self.live_slots <= 1 {
+            // next round as an M<=8 tree only when the active policy requests tree drafting;
+            // high-acceptance `adaptive` rounds stay on `v14`'s `--mtp-single-graph` fast path.
+            if self.mtp_tree.enabled
+                && effective_inputs.len() == 1
+                && self.live_slots <= 1
+                && self.should_draft_tree(effective_inputs[0].0.target.rank0.slot_index())
+            {
                 let slot = effective_inputs[0].0;
                 let slot_idx = slot.target.rank0.slot_index();
                 let outcome = &verified[0];

@@ -27,6 +27,9 @@ pub enum MtpTreeTopology {
     Wide3,
     /// `3 + 1 + 2 + 1` shallow wide tree (`0 -> (1->(2->3), 4), (5->6), (7)`), 2 draft steps, 3 GDN revisits.
     Bush,
+    /// Compact `M = 5` deep-context tree (`0 -> (1->2->3), (4)`), 2 tiny `M=1` frontier steps,
+    /// 1 GDN revisit, preserving `M = 5` QSA verify cost at `>= 32k` context.
+    Fork5,
     /// Linear `k = 7` chain (`0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7`), 0 GDN revisits.
     Chain,
 }
@@ -46,9 +49,10 @@ impl MtpTreeTopology {
             "bal2" | "4+3" => Ok(Self::Bal2),
             "wide3" | "4+2+1" => Ok(Self::Wide3),
             "bush" | "3+2+2" => Ok(Self::Bush),
+            "fork5" | "3+1" => Ok(Self::Fork5),
             "chain" => Ok(Self::Chain),
             other => Err(format!(
-                "invalid --mtp-tree-topology {other:?}: expected one of adaptive, deep-asym, fork2, bal2, wide3, bush, chain"
+                "invalid --mtp-tree-topology {other:?}: expected one of adaptive, deep-asym, fork2, bal2, wide3, bush, fork5, chain"
             )),
         }
     }
@@ -61,6 +65,7 @@ impl MtpTreeTopology {
             Self::Bal2 => "bal2",
             Self::Wide3 => "wide3",
             Self::Bush => "bush",
+            Self::Fork5 => "fork5",
             Self::Chain => "chain",
         }
     }
@@ -173,9 +178,23 @@ impl TreeSpec {
             MtpTreeTopology::Bal2 => &[-1, 0, 1, 2, 3, 0, 5, 6],
             MtpTreeTopology::Wide3 => &[-1, 0, 1, 2, 3, 0, 5, 0],
             MtpTreeTopology::Bush => &[-1, 0, 1, 2, 1, 0, 5, 0],
+            MtpTreeTopology::Fork5 => &[-1, 0, 1, 2, 0],
             MtpTreeTopology::Chain => &[-1, 0, 1, 2, 3, 4, 5, 6],
         };
         Self::from_parents(parents).expect("built-in tree preset must be valid")
+    }
+
+    /// Context-aware branching tree used once the rolling acceptance EMA enters the
+    /// low-acceptance regime under `--mtp-tree-topology adaptive`:
+    /// - `< 32k`: `Bush` (`M = 8`, `max_depth = 3`, 2 frontier calls, `1.57 ms` draft)
+    /// - `>= 32k`: `Fork5` (`M = 5`, `max_depth = 3`, 2 tiny `M = 1` frontier calls,
+    ///   preserving `M = 5` QSA verify latency)
+    pub fn select_for_adaptive_tree(context_len: usize) -> Self {
+        if context_len >= TREE_DEEP_CONTEXT_THRESHOLD {
+            Self::preset(MtpTreeTopology::Fork5)
+        } else {
+            Self::preset(MtpTreeTopology::Bush)
+        }
     }
 
     /// Choose the active `TreeSpec` for a round given root confidence and context length.

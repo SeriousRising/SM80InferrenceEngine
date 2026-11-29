@@ -2764,7 +2764,6 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             .executor
             .slot_sampling(request)
             .unwrap_or(Sampling::GREEDY);
-        let root_top1 = super::sample::top1_probability(&root_logits, &root_ids, &sampling);
         let new_base_pos = self.base_positions[slot_index];
         let next_root_pos = (new_base_pos + 1).max(0) as usize;
         let max_nodes_room = self
@@ -2775,10 +2774,17 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             })
             .min(self.executor.max_decode_tokens());
         let capped_linear = linear_draft_count.min(max_nodes_room.saturating_sub(1).max(1));
-        let tree = if max_nodes_room < MAX_TREE_NODES {
+        let candidate_tree = match config.topology {
+            super::tree_spec::MtpTreeTopology::Adaptive => {
+                TreeSpec::select_for_adaptive_tree(next_root_pos)
+            }
+            super::tree_spec::MtpTreeTopology::Chain => TreeSpec::chain(capped_linear + 1),
+            other => TreeSpec::preset(other),
+        };
+        let tree = if max_nodes_room < candidate_tree.len {
             TreeSpec::chain(capped_linear + 1)
         } else {
-            TreeSpec::select_for_root(config, next_root_pos, root_top1, capped_linear)
+            candidate_tree
         };
 
         if tree.is_linear_chain() {
