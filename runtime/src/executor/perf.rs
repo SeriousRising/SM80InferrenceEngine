@@ -167,6 +167,8 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "lm_topk_merge_cuda"
         | "lm_topk20_split_cuda"
         | "lm_topk20_merge_cuda"
+        | "lm_topk20_penalized_split_cuda"
+        | "lm_topk20_penalized_merge_cuda"
         | "lm_argmax_split_cuda"
         | "lm_argmax_merge_cuda"
         | "mtp_chain_step_link_cuda"
@@ -818,6 +820,14 @@ mod tests {
         assert_eq!(classify_kernel("lm_argmax_merge_cuda"), "final_head");
         assert_eq!(classify_kernel("lm_topk20_split_cuda"), "final_head");
         assert_eq!(classify_kernel("lm_topk20_merge_cuda"), "final_head");
+        assert_eq!(
+            classify_kernel("lm_topk20_penalized_split_cuda"),
+            "final_head"
+        );
+        assert_eq!(
+            classify_kernel("lm_topk20_penalized_merge_cuda"),
+            "final_head"
+        );
         assert_eq!(classify_kernel("mtp_chain_step_link_cuda"), "final_head");
         assert_eq!(classify_kernel("mtp_chain_step_link_v2_cuda"), "final_head");
         assert_eq!(classify_kernel("bf16_gemm_tc_m8_n8_cuda"), "router");

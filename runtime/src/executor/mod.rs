@@ -1253,6 +1253,13 @@ pub struct ExecutorOptions {
     /// and fuse `mtp_hidden_norm` into `mtp_chain_step_link_v4_cuda` inside `--mtp-single-graph`.
     /// Requires `--fast-draft-sampling`; 100% bit-exact; default off.
     pub fast_argmax_cuda: bool,
+    /// Wave D12 (`--fast-presence-topk20`): opt-in GPU presence-penalty bitmask inside
+    /// `lm_topk20_penalized_{split,merge}_cuda` for solo Rank-1 target requests with
+    /// `top_k <= 20`, `presence_penalty != 0`, `frequency_penalty == 0`, and
+    /// `repetition_penalty == 1.0` (e.g. `--model-card-sampling`). Requires
+    /// `--fast-draft-sampling`; ~31 KiB device + pinned staging on Rank 1 when active,
+    /// 0 B when off; default off.
+    pub fast_presence_topk20: bool,
     /// `tools/build_kernels.py --set topk_cuda` output for `--fast-draft-sampling`.
     /// Defaults to the sibling `topk_cuda` directory next to `--kernels` if present.
     pub topk_cuda_kernels: Option<PathBuf>,
@@ -1590,6 +1597,7 @@ impl Default for ExecutorOptions {
             marlin_dense_kernels: None,
             fast_draft_sampling: false,
             fast_argmax_cuda: false,
+            fast_presence_topk20: false,
             topk_cuda_kernels: None,
             marlin_dense_tiles: MarlinDenseTiles::default(),
             marlin_dense_fast_decode: false,
@@ -3003,6 +3011,9 @@ struct GraphKey {
     head_topk: bool,
     /// Wave D2: sampled step uses `lm_topk20_{split,merge}_cuda` (`top_k <= 20`, no active penalties).
     head_topk_fast20: bool,
+    /// Wave D12: solo Rank-1 sampled step uses `lm_topk20_penalized_{split,merge}_cuda`
+    /// (`top_k <= 20`, presence penalty only).
+    head_topk_presence20: bool,
     /// Wave D2: single-request MTP absorb slices `launch_final_head` to its last row only.
     head_last_row_only: bool,
     qsa_splits: u32,
@@ -3168,6 +3179,20 @@ struct TopkBuffers<'ctx> {
     ids: DeviceBuffer<'ctx, i32>,
     host_logits: PinnedBuffer<'ctx, f32>,
     host_ids: PinnedBuffer<'ctx, i32>,
+}
+
+/// Wave D12 (`--fast-presence-topk20`): fixed Rank-1 device + pinned host
+/// staging buffers for the active solo slot's presence bitmask (`31,040 B`),
+/// step input tokens (`32 B`), and presence penalty scalar (`4 B`). Fixed
+/// device addresses make `lm_topk20_penalized_split_cuda` 100% CUDA-graph safe
+/// across any presence penalty value.
+struct PresenceTopkBuffers<'ctx> {
+    mask_dev: DeviceBuffer<'ctx, u32>,
+    step_tokens_dev: DeviceBuffer<'ctx, i32>,
+    penalty_dev: DeviceBuffer<'ctx, f32>,
+    mask_host: PinnedBuffer<'ctx, u32>,
+    step_tokens_host: PinnedBuffer<'ctx, i32>,
+    penalty_host: PinnedBuffer<'ctx, f32>,
 }
 
 struct TimedKernel<'ctx> {
@@ -3547,6 +3572,7 @@ pub struct Layer0Executor<'ctx> {
     marlin_dense: Option<marlin_dense::MarlinDenseBackend<'ctx>>,
     fast_draft_sampling: bool,
     fast_argmax_cuda: bool,
+    fast_presence_topk20: bool,
     topk_cuda: Option<topk_cuda::TopkCudaBackend<'ctx>>,
     mtp_fc_w8a16: bool,
     mtp_fc_overlap: bool,
@@ -3586,6 +3612,9 @@ pub struct Layer0Executor<'ctx> {
     generation_logits: Option<PinnedBuffer<'ctx, u16>>,
     /// `lm_topk` outputs and their host copies, present once a request sampled.
     topk: Option<TopkBuffers<'ctx>>,
+    /// Wave D12 (`--fast-presence-topk20`): fixed Rank-1 presence bitmask + step tokens +
+    /// penalty staging buffers, allocated lazily on first eligible presence-penalized slot.
+    presence_topk: Option<PresenceTopkBuffers<'ctx>>,
     /// One row of logits for `head_topk_check`.
     topk_check_logits: Option<PinnedBuffer<'ctx, u16>>,
     /// Sampled requests by slot (`set_sampling`); None decodes greedily.
@@ -3623,6 +3652,9 @@ pub struct Layer0Executor<'ctx> {
     head_topk: Cell<bool>,
     /// Wave D2: the in-flight sampled step dispatches `lm_topk20_{split,merge}_cuda`.
     head_topk_fast20: Cell<bool>,
+    /// Wave D12: the in-flight solo Rank-1 sampled step dispatches
+    /// `lm_topk20_penalized_{split,merge}_cuda` (read until consumed by host sampling).
+    head_topk_presence20: Cell<bool>,
     /// Wave D2: single-request MTP absorb slices `launch_final_head` to row `tokens - 1`.
     head_last_row_only: Cell<bool>,
     /// Launch and commit semantics of the in-flight step.
@@ -5897,6 +5929,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--fast-argmax-cuda requires --fast-draft-sampling".to_owned(),
             ));
         }
+        if options.fast_presence_topk20 && !options.fast_draft_sampling {
+            return Err(ExecutorError::Manifest(
+                "--fast-presence-topk20 requires --fast-draft-sampling".to_owned(),
+            ));
+        }
         let topk_cuda = if options.fast_draft_sampling && head {
             if let Some(directory) = &options.topk_cuda_kernels {
                 Some(topk_cuda::TopkCudaBackend::load(ctx, directory)?)
@@ -5914,6 +5951,18 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
+        if options.fast_presence_topk20 && head && !options.mtp_head {
+            if !topk_cuda
+                .as_ref()
+                .is_some_and(topk_cuda::TopkCudaBackend::has_penalized_topk20)
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "--fast-presence-topk20 requires `{}` and `{}` in topk_cuda (rebuild topk_cuda)",
+                    topk_cuda::SPLIT20_PENALIZED_KERNEL,
+                    topk_cuda::MERGE20_PENALIZED_KERNEL,
+                )));
+            }
+        }
         if options.fast_argmax_cuda && head {
             if !topk_cuda
                 .as_ref()
@@ -6270,6 +6319,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 marlin_dense,
                 fast_draft_sampling: options.fast_draft_sampling,
                 fast_argmax_cuda: options.fast_argmax_cuda,
+                fast_presence_topk20: options.fast_presence_topk20,
                 topk_cuda,
                 mtp_fc_w8a16,
                 mtp_fc_overlap,
@@ -6320,6 +6370,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     None
                 },
                 topk: None,
+                presence_topk: None,
                 topk_check_logits: if options.head_topk_check {
                     Some(ctx.allocate_pinned(VOCAB_SIZE)?)
                 } else {
@@ -6350,6 +6401,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 mtp_step: Cell::new(false),
                 head_topk: Cell::new(false),
                 head_topk_fast20: Cell::new(false),
+                head_topk_presence20: Cell::new(false),
                 head_last_row_only: Cell::new(false),
                 step_kind: Cell::new(StepKind::Reference),
                 skip_prefill_lm_head: Cell::new(false),
@@ -7248,7 +7300,29 @@ impl<'ctx> Layer0Executor<'ctx> {
                 host_ids: self.context.allocate_pinned(rows)?,
             });
         }
-        self.samplers[index] = Some(sample::SlotSampler::new(sampling, reply_start as u64));
+        let mut sampler = sample::SlotSampler::new(sampling, reply_start as u64);
+        if self.fast_presence_topk20
+            && self.final_head
+            && !self.mtp_head
+            && sampling.fits_presence_topk_fast(topk_cuda::TOPK_FAST as u32)
+        {
+            if self.presence_topk.is_none() {
+                self.presence_topk = Some(PresenceTopkBuffers {
+                    mask_dev: self.context.allocate(topk_cuda::PRESENCE_MASK_WORDS)?,
+                    step_tokens_dev: self.context.allocate(topk_cuda::MAX_PRESENCE_STEP_TOKENS)?,
+                    penalty_dev: self.context.allocate(1)?,
+                    mask_host: self
+                        .context
+                        .allocate_pinned(topk_cuda::PRESENCE_MASK_WORDS)?,
+                    step_tokens_host: self
+                        .context
+                        .allocate_pinned(topk_cuda::MAX_PRESENCE_STEP_TOKENS)?,
+                    penalty_host: self.context.allocate_pinned(1)?,
+                });
+            }
+            sampler.enable_presence_mask(VOCAB_SIZE);
+        }
+        self.samplers[index] = Some(sampler);
         Ok(())
     }
 
@@ -8106,6 +8180,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.skip_prefill_lm_head.set(false);
         self.qsa_skip_ring_write.set(false);
         self.head_last_row_only.set(false);
+        let presence_already_applied = self.head_topk_presence20.replace(false);
         let mut timing = timed?;
         let started = Instant::now();
         if !fast_d2h {
@@ -8319,13 +8394,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     // Row r's input sits at absolute index position + 1 + r; it yields the
                     // next one.
-                    sampler.rows(
+                    sampler.rows_with_presence_applied(
                         logits,
                         ids,
                         &greedy.as_slice()?[row..row + rows],
                         &self.slots[slot].step_tokens[..token_count],
                         (self.slots[slot].position + 1) as u64,
                         first,
+                        presence_already_applied,
                     )
                 };
                 next_token = sampled.last().copied();
@@ -8856,6 +8932,80 @@ impl<'ctx> Layer0Executor<'ctx> {
         any_sampled
     }
 
+    fn use_presence_topk20_for_batch(&self, batch: &[DecodeRequest]) -> bool {
+        if !self.fast_presence_topk20
+            || !self.fast_draft_sampling
+            || !self.head_topk.get()
+            || self.mtp_head
+            || !self.final_head
+            || self.step_kind.get().is_prefill()
+            || self.topk_check_logits.is_some()
+            || self.presence_topk.is_none()
+            || self.head_vocab_rows() != VOCAB_SIZE
+            || batch.len() != 1
+            || !self
+                .topk_cuda
+                .as_ref()
+                .is_some_and(topk_cuda::TopkCudaBackend::has_penalized_topk20)
+        {
+            return false;
+        }
+        let decode = &batch[0];
+        let tokens = decode.token_count();
+        if tokens == 0
+            || tokens > topk_cuda::MAX_PRESENCE_STEP_TOKENS
+            || decode.token_ids.len() != tokens
+        {
+            return false;
+        }
+        if topk_cuda::TopkCudaBackend::splits_for_step(tokens as u32, self.head_vocab_rows())
+            .is_none()
+        {
+            return false;
+        }
+        let Some(sampler) = &self.samplers[decode.request.slot_index()] else {
+            return false;
+        };
+        sampler.presence_mask().is_some()
+            && sampler
+                .sampling()
+                .fits_presence_topk_fast(topk_cuda::TOPK_FAST as u32)
+    }
+
+    fn stage_presence_topk(&mut self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
+        let decode = &batch[0];
+        let slot_index = decode.request.slot_index();
+        let at = (self.slots[slot_index].position + 1) as u64;
+        let sampler = self.samplers[slot_index]
+            .as_ref()
+            .expect("presence topk20 requires sampled slot");
+        let reply_start = sampler.reply_start();
+        let mask = sampler
+            .presence_mask()
+            .expect("presence topk20 requires slot presence mask");
+        let penalty = sampler.sampling().presence_penalty;
+        let presence = self
+            .presence_topk
+            .as_mut()
+            .expect("presence topk20 buffers");
+        presence.mask_host.as_mut_slice()?.copy_from_slice(mask);
+        let st_host = presence.step_tokens_host.as_mut_slice()?;
+        st_host.fill(-1);
+        for (k, &tok) in decode.token_ids.iter().enumerate() {
+            if at + k as u64 >= reply_start {
+                st_host[k] = tok as i32;
+            }
+        }
+        presence.penalty_host.as_mut_slice()?[0] = penalty;
+        self.stream
+            .copy_from_host_async(&presence.mask_host, &presence.mask_dev)?;
+        self.stream
+            .copy_from_host_async(&presence.step_tokens_host, &presence.step_tokens_dev)?;
+        self.stream
+            .copy_from_host_async(&presence.penalty_host, &presence.penalty_dev)?;
+        Ok(())
+    }
+
     fn record_qsa_ring_step_writes(&mut self, batch: &[DecodeRequest], staged: StagedStep) {
         if self.qsa.is_none() {
             return;
@@ -8945,6 +9095,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .any(|decode| self.samplers[decode.request.slot_index()].is_some()),
         );
         self.head_topk_fast20.set(self.use_topk20_for_batch(batch));
+        self.head_topk_presence20
+            .set(self.use_presence_topk20_for_batch(batch));
         let result = (|| {
             let host_started = Instant::now();
             let staged = match prepared {
@@ -8963,6 +9115,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             if let Some(injections) = injections {
                 self.stage_injections(batch, injections)?;
+            }
+            if self.head_topk_presence20.get() {
+                self.stage_presence_topk(batch)?;
             }
             let stage_inputs_seconds = host_started.elapsed().as_secs_f64();
             // Recorded after staging, so gpu_seconds is launch work only and
@@ -9029,6 +9184,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.head_topk_fast20.set(false);
         self.head_last_row_only.set(false);
         if let Err(error) = result {
+            self.head_topk_presence20.set(false);
             let _ = self.context.make_current();
             // Drain any async H2D/D2H transfers already enqueued before the error
             // so executor-owned pinned buffers do not remain permanently HostInFlight.
@@ -9209,6 +9365,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         // Reference steps never sample; do not inherit the last generation step's flag.
         self.head_topk.set(false);
         self.head_topk_fast20.set(false);
+        self.head_topk_presence20.set(false);
         self.head_last_row_only.set(false);
         let result = (|| {
             let staged = self.stage_inputs(batch)?;
@@ -9219,6 +9376,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.mtp_step.set(false);
         self.qsa_skip_ring_write.set(false);
         self.head_topk_fast20.set(false);
+        self.head_topk_presence20.set(false);
         self.head_last_row_only.set(false);
         result
     }
@@ -9316,6 +9474,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             generation_step: self.step_kind.get().is_generation(),
             head_topk: self.head_topk.get(),
             head_topk_fast20: self.head_topk_fast20.get(),
+            head_topk_presence20: self.head_topk_presence20.get(),
             head_last_row_only: self.head_last_row_only_active(tokens),
             qsa_splits,
             qsa_scores_tokens,
@@ -9856,6 +10015,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .as_ref()
                 .is_some_and(topk_cuda::TopkCudaBackend::has_topk20);
         self.head_topk_fast20.set(use_topk20);
+        self.head_topk_presence20.set(false);
         self.head_last_row_only.set(absorb_rows > 1);
         self.record_kernel_timing.set(false);
 
@@ -11547,6 +11707,52 @@ impl<'ctx> Layer0Executor<'ctx> {
                 topk_cuda::TopkCudaBackend::splits_for_step(tokens, head_rows),
             )
         {
+            if self.head_topk_presence20.get()
+                && let (
+                    Some(presence),
+                    Some(split_fn),
+                    Some(split_cfg),
+                    Some(merge_fn),
+                    Some(merge_cfg),
+                ) = (
+                    &self.presence_topk,
+                    topk_cuda.split20_penalized_function(),
+                    topk_cuda.split20_penalized_config(tokens, splits),
+                    topk_cuda.merge20_penalized_function(),
+                    topk_cuda.merge20_penalized_config(tokens),
+                )
+            {
+                let split_args = [
+                    self.scratch.head_logits.as_arg(),
+                    topk_cuda.part_keys_buffer().as_arg(),
+                    topk_cuda.part_nan_buffer().as_arg(),
+                    presence.mask_dev.as_arg(),
+                    presence.step_tokens_dev.as_arg(),
+                    presence.penalty_dev.as_arg(),
+                    1_i32.into(),
+                    (head_rows as i32).into(),
+                ];
+                self.timed(
+                    || topk_cuda::SPLIT20_PENALIZED_KERNEL.to_owned(),
+                    || Ok(self.stream.launch(split_fn, split_cfg, &split_args)?),
+                )?;
+                let merge_args = [
+                    topk_cuda.part_keys_buffer().as_arg(),
+                    topk_cuda.part_nan_buffer().as_arg(),
+                    topk.logits.as_arg_at(out_row_offset * sample::TOP_K_MAX)?,
+                    topk.ids.as_arg_at(out_row_offset * sample::TOP_K_MAX)?,
+                    self.scratch.head_argmax.as_arg_at(out_row_offset)?,
+                    id_map,
+                    (splits as i32).into(),
+                    (head_rows as i32).into(),
+                    mapped.into(),
+                ];
+                self.timed(
+                    || topk_cuda::MERGE20_PENALIZED_KERNEL.to_owned(),
+                    || Ok(self.stream.launch(merge_fn, merge_cfg, &merge_args)?),
+                )?;
+                return Ok(());
+            }
             let use_topk20 = self.head_topk_fast20.get() && topk_cuda.has_topk20();
             let (split_name, split_fn, split_cfg, merge_name, merge_fn, merge_cfg) = if use_topk20 {
                 (

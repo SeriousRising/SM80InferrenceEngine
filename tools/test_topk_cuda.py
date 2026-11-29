@@ -47,6 +47,73 @@ TOPK20_CASES = [
     {"name": "topk20_nan_row", "m": 3, "v": 65664, "mapped": 1, "special": "nan"},
 ]
 
+PENALIZED_TOPK20_CASES = [
+    {
+        "name": "penalized_topk20_m1_v248320",
+        "m": 1,
+        "v": 248320,
+        "penalty": 1.5,
+        "has_step_tokens": 1,
+        "special": "normal",
+    },
+    {
+        "name": "penalized_topk20_m5_v248320",
+        "m": 5,
+        "v": 248320,
+        "penalty": 1.5,
+        "has_step_tokens": 1,
+        "special": "normal",
+    },
+    {
+        "name": "penalized_topk20_m7_v248320",
+        "m": 7,
+        "v": 248320,
+        "penalty": 1.5,
+        "has_step_tokens": 1,
+        "special": "normal",
+    },
+    {
+        "name": "penalized_topk20_m8_v248320",
+        "m": 8,
+        "v": 248320,
+        "penalty": 1.5,
+        "has_step_tokens": 1,
+        "special": "normal",
+    },
+    {
+        "name": "penalized_topk20_m5_non_dyadic_0p7",
+        "m": 5,
+        "v": 248320,
+        "penalty": 0.7,
+        "has_step_tokens": 1,
+        "special": "normal",
+    },
+    {
+        "name": "penalized_topk20_m5_no_step_tokens",
+        "m": 5,
+        "v": 248320,
+        "penalty": 1.5,
+        "has_step_tokens": 0,
+        "special": "normal",
+    },
+    {
+        "name": "penalized_topk20_ties_and_neg_zero",
+        "m": 5,
+        "v": 248320,
+        "penalty": 1.5,
+        "has_step_tokens": 1,
+        "special": "ties",
+    },
+    {
+        "name": "penalized_topk20_nan_row",
+        "m": 3,
+        "v": 248320,
+        "penalty": 1.5,
+        "has_step_tokens": 1,
+        "special": "nan",
+    },
+]
+
 ARGMAX_CASES = [
     {"name": "argmax_draft_m1_v65664", "m": 1, "v": 65664, "mapped": 1, "special": "normal"},
     {"name": "argmax_draft_m7_v65664", "m": 7, "v": 65664, "mapped": 1, "special": "normal"},
@@ -305,6 +372,8 @@ def run_gpu(args: argparse.Namespace) -> dict:
         fn_chain_v4 = ctypes.c_void_p()
         fn_argmax_split = ctypes.c_void_p()
         fn_argmax_merge = ctypes.c_void_p()
+        fn_pen_split20 = ctypes.c_void_p()
+        fn_pen_merge20 = ctypes.c_void_p()
         _check_cu(cu_module_get_fn(ctypes.byref(fn_split), module, b"lm_topk_split_cuda"), "split")
         _check_cu(cu_module_get_fn(ctypes.byref(fn_merge), module, b"lm_topk_merge_cuda"), "merge")
         _check_cu(
@@ -314,6 +383,18 @@ def run_gpu(args: argparse.Namespace) -> dict:
         _check_cu(
             cu_module_get_fn(ctypes.byref(fn_merge20), module, b"lm_topk20_merge_cuda"),
             "merge20",
+        )
+        _check_cu(
+            cu_module_get_fn(
+                ctypes.byref(fn_pen_split20), module, b"lm_topk20_penalized_split_cuda"
+            ),
+            "penalized_split20",
+        )
+        _check_cu(
+            cu_module_get_fn(
+                ctypes.byref(fn_pen_merge20), module, b"lm_topk20_penalized_merge_cuda"
+            ),
+            "penalized_merge20",
         )
         _check_cu(
             cu_module_get_fn(ctypes.byref(fn_argmax_split), module, b"lm_argmax_split_cuda"),
@@ -370,6 +451,8 @@ def run_gpu(args: argparse.Namespace) -> dict:
                 "lm_topk_merge_cuda",
                 "lm_topk20_split_cuda",
                 "lm_topk20_merge_cuda",
+                "lm_topk20_penalized_split_cuda",
+                "lm_topk20_penalized_merge_cuda",
                 "lm_argmax_split_cuda",
                 "lm_argmax_merge_cuda",
                 "mtp_chain_step_link_cuda",
@@ -1238,10 +1321,169 @@ def run_gpu(args: argparse.Namespace) -> dict:
             chain_v4_results.append(v4_rec)
             print(json.dumps(v4_rec))
 
+        # Bit-exact parity & timing for Wave D12 lm_topk20_penalized_{split,merge}_cuda
+        penalized_topk20_results = []
+        for case in PENALIZED_TOPK20_CASES:
+            m = case["m"]
+            v = case["v"]
+            penalty = float(case["penalty"])
+            has_step_tokens = int(case["has_step_tokens"])
+            splits = splits_for_v(v)
+            logits = make_logits(m, v, case["special"], device)
+
+            # Build realistic base presence bitmask (~512 committed reply tokens) +
+            # per-row step_tokens[0..8] including a -1 prompt slot on row 0 for m >= 5.
+            mask_words = (v + 31) // 32
+            mask_cpu = torch.zeros((mask_words,), dtype=torch.int64)
+            base_present = set(range(17, v, 487))
+            if case["special"] == "ties":
+                # Force exact post-penalty ties across penalized and unpenalized tokens:
+                # token 500 has 3.5 -> penalized by 1.5 -> 2.0; token 600 has 2.0 unpenalized.
+                logits[0, 600] = 2.0
+                logits[0, 40000] = 3.5
+                base_present.add(500)
+                base_present.add(40000)
+                base_present.discard(600)
+                # Force -0.0 present token -> -1.5 vs unpenalized -1.5 tie.
+                logits[1, 1000] = -0.0
+                logits[1, 2000] = -1.5
+                base_present.add(1000)
+                base_present.discard(2000)
+            for tok in base_present:
+                mask_cpu[tok >> 5] |= 1 << (tok & 31)
+            mask_u32_dev = mask_cpu.to(torch.uint32).to(device)
+
+            # Choose step tokens that are top logits on rows 0..m-1 so progressive
+            # step_tokens[0..=r] visibility directly flips winners between adjacent rows.
+            step_tokens_list = [-1] * 8
+            row0_top = torch.topk(logits[0].float(), 12).indices.cpu().tolist()
+            for k in range(m):
+                if m >= 5 and k == 0 and case["special"] == "normal":
+                    # Exercise prompt-token sentinel (-1) on row 0.
+                    step_tokens_list[k] = -1
+                else:
+                    tok = row0_top[k % len(row0_top)]
+                    step_tokens_list[k] = int(tok)
+            step_tokens_dev = torch.tensor(step_tokens_list, dtype=torch.int32, device=device)
+            penalty_dev = torch.tensor([penalty], dtype=torch.float32, device=device)
+
+            out_logits = torch.full((m, TOPK_CANDIDATES), 99.0, dtype=torch.float32, device=device)
+            out_ids = torch.full((m, TOPK_CANDIDATES), 99, dtype=torch.int32, device=device)
+            out_argmax = torch.full((m,), -1, dtype=torch.int32, device=device)
+
+            def launch_penalized() -> None:
+                a1 = _arg_array(
+                    ctypes.c_void_p(logits.data_ptr()),
+                    ctypes.c_void_p(part_keys.data_ptr()),
+                    ctypes.c_void_p(part_nan.data_ptr()),
+                    ctypes.c_void_p(mask_u32_dev.data_ptr()),
+                    ctypes.c_void_p(step_tokens_dev.data_ptr()),
+                    ctypes.c_void_p(penalty_dev.data_ptr()),
+                    ctypes.c_int32(has_step_tokens),
+                    ctypes.c_int32(v),
+                )
+                _check_cu(
+                    cu_launch(
+                        fn_pen_split20, splits, m, 1, 256, 1, 1, 0, stream_ptr, a1, None
+                    ),
+                    "penalized_split20",
+                )
+                a2 = _arg_array(
+                    ctypes.c_void_p(part_keys.data_ptr()),
+                    ctypes.c_void_p(part_nan.data_ptr()),
+                    ctypes.c_void_p(out_logits.data_ptr()),
+                    ctypes.c_void_p(out_ids.data_ptr()),
+                    ctypes.c_void_p(out_argmax.data_ptr()),
+                    ctypes.c_void_p(out_argmax.data_ptr()),
+                    ctypes.c_int32(splits),
+                    ctypes.c_int32(v),
+                    ctypes.c_int32(0),
+                )
+                _check_cu(
+                    cu_launch(fn_pen_merge20, m, 1, 1, 256, 1, 1, 0, stream_ptr, a2, None),
+                    "penalized_merge20",
+                )
+
+            launch_penalized()
+            torch.cuda.synchronize(device)
+
+            l_cpu = logits.float().cpu()
+            ol_cpu = out_logits.cpu()
+            oi_cpu = out_ids.cpu()
+            oa_cpu = out_argmax.cpu()
+            base_mask_bool = torch.zeros((v,), dtype=torch.bool)
+            for tok in base_present:
+                base_mask_bool[tok] = True
+            penalty_f32 = torch.tensor(penalty, dtype=torch.float32)
+
+            for r in range(m):
+                raw_row = l_cpu[r]
+                nans = torch.isnan(raw_row).nonzero(as_tuple=False)
+                if nans.numel() > 0:
+                    first_nan = int(nans[0].item())
+                    assert torch.isnan(ol_cpu[r, 0]), f"{case['name']} row {r}: expected NaN"
+                    assert int(oi_cpu[r, 0].item()) == first_nan
+                    assert int(oa_cpu[r].item()) == first_nan
+                else:
+                    row_present = base_mask_bool.clone()
+                    if has_step_tokens:
+                        for k in range(r + 1):
+                            st = step_tokens_list[k]
+                            if 0 <= st < v:
+                                row_present[st] = True
+                    pen_row = torch.where(row_present, raw_row - penalty_f32, raw_row)
+                    pen_pos0 = torch.where(pen_row == 0.0, torch.zeros_like(pen_row), pen_row)
+                    vals, _ = torch.topk(pen_pos0, TOPK_FAST_CANDIDATES, largest=True, sorted=True)
+                    cutoff = float(vals[-1].item())
+                    gt_idx = (pen_pos0 > cutoff).nonzero(as_tuple=False).squeeze(-1).tolist()
+                    eq_idx = (pen_pos0 == cutoff).nonzero(as_tuple=False).squeeze(-1).tolist()
+                    gt_pairs = sorted([(-float(pen_pos0[i].item()), i) for i in gt_idx])
+                    need_eq = TOPK_FAST_CANDIDATES - len(gt_pairs)
+                    exp_ids = [i for _, i in gt_pairs] + eq_idx[:need_eq]
+                    exp_vals = [float(pen_pos0[i].item()) for i in exp_ids]
+                    assert oi_cpu[r, :TOPK_FAST_CANDIDATES].tolist() == exp_ids, (
+                        f"{case['name']} row {r}: penalized top20 ids mismatch"
+                    )
+                    assert ol_cpu[r, :TOPK_FAST_CANDIDATES].tolist() == exp_vals, (
+                        f"{case['name']} row {r}: penalized top20 logits mismatch"
+                    )
+                    assert int(oa_cpu[r].item()) == exp_ids[0], (
+                        f"{case['name']} row {r}: penalized argmax mismatch"
+                    )
+                assert torch.all(torch.isneginf(ol_cpu[r, TOPK_FAST_CANDIDATES:])), (
+                    f"{case['name']} row {r}: expected -inf in tail slots 20..64"
+                )
+                assert torch.all(oi_cpu[r, TOPK_FAST_CANDIDATES:] == 0), (
+                    f"{case['name']} row {r}: expected 0 in tail id slots 20..64"
+                )
+
+            for _ in range(args.warmup):
+                launch_penalized()
+            torch.cuda.synchronize(device)
+            ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            ev0.record()
+            for _ in range(args.iters):
+                launch_penalized()
+            ev1.record()
+            torch.cuda.synchronize(device)
+            us_pen = ev0.elapsed_time(ev1) * 1000.0 / args.iters
+            rec_pen = {
+                "case": case["name"],
+                "m": m,
+                "v": v,
+                "splits": splits,
+                "penalty": penalty,
+                "penalized_topk20_us": round(us_pen, 2),
+                "exact": True,
+            }
+            penalized_topk20_results.append(rec_pen)
+            print(json.dumps(rec_pen))
+
         return {
             "device": args.device,
             "results": results,
             "topk20_results": topk20_results,
+            "penalized_topk20_results": penalized_topk20_results,
             "argmax_results": argmax_results,
             "chain_link_results": chain_results,
             "chain_link_v2_results": chain_v2_results,
@@ -1262,6 +1504,7 @@ def main(argv: list[str] | None = None) -> int:
                     "mode": "dry-run",
                     "cases": DEFAULT_CASES,
                     "topk20_cases": TOPK20_CASES,
+                    "penalized_topk20_cases": PENALIZED_TOPK20_CASES,
                     "argmax_cases": ARGMAX_CASES,
                     "chain_link_cases": CHAIN_LINK_CASES,
                     "chain_link_v2_cases": CHAIN_LINK_V2_CASES,

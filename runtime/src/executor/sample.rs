@@ -53,6 +53,18 @@ impl Sampling {
     pub fn fits_topk_fast(&self, max_k: u32, ignore_penalties: bool) -> bool {
         (1..=max_k).contains(&self.top_k) && (ignore_penalties || !self.uses_history())
     }
+
+    /// True when `presence_penalty` is the sole active history penalty and
+    /// `top_k` fits in `1..=max_k`, enabling GPU presence-penalized top-20
+    /// (`--fast-presence-topk20`, Wave D12).
+    pub fn fits_presence_topk_fast(&self, max_k: u32) -> bool {
+        !self.is_greedy()
+            && (1..=max_k).contains(&self.top_k)
+            && self.presence_penalty != 0.0
+            && self.presence_penalty.is_finite()
+            && self.frequency_penalty == 0.0
+            && self.repetition_penalty == 1.0
+    }
 }
 
 fn mix(mut z: u64) -> u64 {
@@ -369,6 +381,9 @@ pub struct SlotSampler {
     /// cannot tell prompt tokens from reply tokens; the index can.
     reply_start: u64,
     counts: Option<HashMap<i32, u32>>,
+    /// Optional O(1) committed-reply presence bitmask (`ceil(V / 32)` u32s)
+    /// allocated only when `--fast-presence-topk20` is enabled on this slot.
+    presence_mask: Option<Vec<u32>>,
     /// The proposals behind the drafts of the slot's next verify step
     /// (`--draft-sampling`); empty otherwise.
     proposals: Vec<Proposal>,
@@ -380,8 +395,33 @@ impl SlotSampler {
             sampling,
             reply_start,
             counts: sampling.uses_history().then(HashMap::new),
+            presence_mask: None,
             proposals: Vec::new(),
         }
+    }
+
+    /// Allocates and backfills the committed-reply presence bitmask for GPU
+    /// `--fast-presence-topk20` staging (`ceil(vocab_size / 32)` u32 words).
+    pub fn enable_presence_mask(&mut self, vocab_size: usize) {
+        let words = vocab_size.div_ceil(32);
+        let mut mask = vec![0u32; words];
+        if let Some(counts) = &self.counts {
+            for (&id, &count) in counts {
+                if count > 0
+                    && let Ok(idx) = usize::try_from(id)
+                {
+                    let word = idx >> 5;
+                    if word < mask.len() {
+                        mask[word] |= 1u32 << (idx & 31);
+                    }
+                }
+            }
+        }
+        self.presence_mask = Some(mask);
+    }
+
+    pub fn presence_mask(&self) -> Option<&[u32]> {
+        self.presence_mask.as_deref()
     }
 
     pub fn sampling(&self) -> &Sampling {
@@ -431,6 +471,29 @@ impl SlotSampler {
         at: u64,
         first: usize,
     ) -> Vec<i32> {
+        self.rows_with_presence_applied(logits, ids, argmax, inputs, at, first, false)
+    }
+
+    /// Like [`Self::rows`], but when `presence_already_applied` is true the
+    /// candidate `logits` already had `presence_penalty` subtracted on the GPU
+    /// across the full vocabulary (`--fast-presence-topk20`), so host sampling
+    /// skips re-applying penalties while keeping proposals and streams exact.
+    pub fn rows_with_presence_applied(
+        &self,
+        logits: &[f32],
+        ids: &[i32],
+        argmax: &[i32],
+        inputs: &[i64],
+        at: u64,
+        first: usize,
+        presence_already_applied: bool,
+    ) -> Vec<i32> {
+        debug_assert!(
+            !presence_already_applied
+                || (self.sampling.frequency_penalty == 0.0
+                    && self.sampling.repetition_penalty == 1.0),
+            "presence_already_applied is only valid when presence_penalty is the sole penalty"
+        );
         let proposed = inputs.len() == self.proposals.len() + 1
             && self.proposals.iter().zip(&inputs[1..]).zip(at + 1..).all(
                 |((proposal, fed), position)| {
@@ -446,7 +509,7 @@ impl SlotSampler {
                 let ids = &ids[row * TOP_K_MAX..(row + 1) * TOP_K_MAX];
                 let position = at + step_row as u64 + 1;
                 let proposal = self.proposals.get(step_row).filter(|_| proposed);
-                if let Some(counts) = &self.counts {
+                if !presence_already_applied && let Some(counts) = &self.counts {
                     let fed = Self::reply(
                         &inputs[..inputs.len().min(step_row + 1)],
                         at,
@@ -485,7 +548,16 @@ impl SlotSampler {
         self.proposals.clear();
         if let Some(counts) = &mut self.counts {
             for token in Self::reply(tokens, at, self.reply_start) {
-                *counts.entry(*token as i32).or_insert(0) += 1;
+                let id = *token as i32;
+                *counts.entry(id).or_insert(0) += 1;
+                if let Some(mask) = &mut self.presence_mask
+                    && let Ok(idx) = usize::try_from(id)
+                {
+                    let word = idx >> 5;
+                    if word < mask.len() {
+                        mask[word] |= 1u32 << (idx & 31);
+                    }
+                }
             }
         }
     }
@@ -1257,5 +1329,177 @@ mod tests {
             q: vec![(10, 1.0)],
         };
         assert_eq!(missing.drawn_prob(), 0.0);
+    }
+
+    #[test]
+    fn fits_presence_topk_fast_gates_model_card_and_rejects_other_penalties() {
+        let model_card_non_thinking = Sampling {
+            temperature: 0.7,
+            top_k: 20,
+            top_p: 0.8,
+            presence_penalty: 1.5,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            seed: 42,
+        };
+        assert!(model_card_non_thinking.fits_presence_topk_fast(20));
+        assert!(
+            Sampling {
+                top_k: 1,
+                ..model_card_non_thinking
+            }
+            .fits_presence_topk_fast(20)
+        );
+        // top_k > 20, greedy, zero/non-finite presence, or active frequency/repetition must fall back.
+        assert!(
+            !Sampling {
+                top_k: 21,
+                ..model_card_non_thinking
+            }
+            .fits_presence_topk_fast(20)
+        );
+        assert!(!Sampling::GREEDY.fits_presence_topk_fast(20));
+        assert!(
+            !Sampling {
+                presence_penalty: 0.0,
+                ..model_card_non_thinking
+            }
+            .fits_presence_topk_fast(20)
+        );
+        assert!(
+            !Sampling {
+                presence_penalty: f32::NAN,
+                ..model_card_non_thinking
+            }
+            .fits_presence_topk_fast(20)
+        );
+        assert!(
+            !Sampling {
+                presence_penalty: f32::INFINITY,
+                ..model_card_non_thinking
+            }
+            .fits_presence_topk_fast(20)
+        );
+        assert!(
+            !Sampling {
+                frequency_penalty: 0.1,
+                ..model_card_non_thinking
+            }
+            .fits_presence_topk_fast(20)
+        );
+        assert!(
+            !Sampling {
+                repetition_penalty: 1.1,
+                ..model_card_non_thinking
+            }
+            .fits_presence_topk_fast(20)
+        );
+    }
+
+    #[test]
+    fn slot_presence_mask_and_presence_already_applied_avoid_double_penalty() {
+        let sampling = Sampling {
+            temperature: 0.7,
+            top_k: 20,
+            top_p: 0.8,
+            presence_penalty: 1.5,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            seed: 19,
+        };
+        let mut sampler = SlotSampler::new(sampling, 4);
+        assert!(sampler.presence_mask().is_none());
+        // Prompt tokens (positions 0..4) must never enter counts or presence_mask.
+        sampler.commit(&[10, 20, 30, 40], 0);
+        // Commit two reply tokens (positions 4, 5) before enabling the mask to verify backfill.
+        sampler.commit(&[500, 64_001], 4);
+        sampler.enable_presence_mask(super::super::VOCAB_SIZE);
+        let mask = sampler.presence_mask().expect("presence mask enabled");
+        assert_eq!(mask.len(), super::super::VOCAB_SIZE.div_ceil(32));
+        let bit = |mask: &[u32], id: usize| -> bool { ((mask[id >> 5] >> (id & 31)) & 1) != 0 };
+        assert!(!bit(mask, 10));
+        assert!(!bit(mask, 40));
+        assert!(bit(mask, 500));
+        assert!(bit(mask, 64_001));
+        // Further reply commits set their bits in O(1); prompt tokens are ignored.
+        sampler.commit(&[248_319], 6);
+        let mask = sampler.presence_mask().unwrap();
+        assert!(bit(mask, 248_319));
+        assert!(!bit(mask, 248_318));
+
+        // Build a 3-row verify step with inputs = [100, 200, 300] at position 7 (>= reply_start).
+        // Row 0 sees {500, 64_001, 248_319} U {100}.
+        // Row 1 sees {500, 64_001, 248_319} U {100, 200}.
+        // Row 2 sees {500, 64_001, 248_319} U {100, 200, 300}.
+        let inputs = [100_i64, 200, 300];
+        let raw_cands: [(i32, f32); 4] = [(100, 4.0), (200, 3.75), (300, 3.5), (400, 2.75)];
+        let mut raw_logits = vec![f32::NEG_INFINITY; 3 * TOP_K_MAX];
+        let mut raw_ids = vec![0_i32; 3 * TOP_K_MAX];
+        let mut pen_logits = vec![f32::NEG_INFINITY; 3 * TOP_K_MAX];
+        let mut pen_ids = vec![0_i32; 3 * TOP_K_MAX];
+        for r in 0..3 {
+            let mut pen_row: Vec<(f32, i32)> = raw_cands
+                .iter()
+                .map(|&(id, val)| {
+                    let seen_in_step = inputs[..=r].contains(&i64::from(id));
+                    let seen_in_mask = bit(mask, id as usize);
+                    let scored = if seen_in_step || seen_in_mask {
+                        val - sampling.presence_penalty
+                    } else {
+                        val
+                    };
+                    (scored, id)
+                })
+                .collect();
+            pen_row.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            for (k, &(id, val)) in raw_cands.iter().enumerate() {
+                raw_logits[r * TOP_K_MAX + k] = val;
+                raw_ids[r * TOP_K_MAX + k] = id;
+            }
+            for (k, &(val, id)) in pen_row.iter().enumerate() {
+                pen_logits[r * TOP_K_MAX + k] = val;
+                pen_ids[r * TOP_K_MAX + k] = id;
+            }
+        }
+        let expected = sampler.rows(&raw_logits, &raw_ids, &[100, 100, 100], &inputs, 7, 0);
+        let prepenalized = sampler.rows_with_presence_applied(
+            &pen_logits,
+            &pen_ids,
+            &[pen_ids[0], pen_ids[TOP_K_MAX], pen_ids[2 * TOP_K_MAX]],
+            &inputs,
+            7,
+            0,
+            true,
+        );
+        assert_eq!(
+            prepenalized, expected,
+            "GPU pre-penalized candidates with presence_already_applied=true must match CPU penalty path bit-for-bit"
+        );
+        // If presence_already_applied were mistakenly false, token 100 would be double-penalized
+        // (4.0 - 1.5 - 1.5 = 1.0 instead of 2.5): confirm with top_k=1 that no double penalty happens!
+        let top1 = Sampling {
+            top_k: 1,
+            presence_penalty: 1.5,
+            ..sampling
+        };
+        let mut s_top1 = SlotSampler::new(top1, 0);
+        s_top1.commit(&[10], 0);
+        // Raw: token 10 = 4.0 (penalized once -> 2.5), token 11 = 2.0 (unpenalized -> 2.0).
+        // With 1x penalty, token 10 (2.5) beats token 11 (2.0).
+        // With 2x double penalty, token 10 (1.0) would wrongly lose to token 11 (2.0)!
+        let mut p_logits = vec![f32::NEG_INFINITY; TOP_K_MAX];
+        let mut p_ids = vec![0_i32; TOP_K_MAX];
+        p_logits[..2].copy_from_slice(&[2.5, 2.0]);
+        p_ids[..2].copy_from_slice(&[10, 11]);
+        assert_eq!(
+            s_top1.rows_with_presence_applied(&p_logits, &p_ids, &[10], &[99], 1, 0, true),
+            vec![10],
+            "presence_already_applied=true must not subtract presence_penalty a second time"
+        );
+        assert_eq!(
+            s_top1.rows_with_presence_applied(&p_logits, &p_ids, &[10], &[99], 1, 0, false),
+            vec![11],
+            "double-penalizing would wrongly flip 10 -> 11"
+        );
     }
 }

@@ -5505,3 +5505,330 @@ fn wave_d3_mtp_reuse_qsa_selection_boundaries_512_513_and_decode_cuda_min_pos() 
 
     drafter.release(slot).unwrap();
 }
+
+fn topk_cuda_kernels_v6() -> Directory {
+    let dir = Directory::new();
+    topk_cuda::write_mock_pack_v6(&dir.0);
+    dir
+}
+
+fn topk_cuda_kernels_v7() -> Directory {
+    let dir = Directory::new();
+    topk_cuda::write_mock_pack_v7(&dir.0);
+    dir
+}
+
+#[test]
+fn wave_d12_fast_presence_topk20_dispatches_graphs_avoids_double_penalty_and_falls_back() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let package0 = hybrid_package_through(23, true);
+    let package1 = rank1_package();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let ple_dir = embedding_directory();
+    let topk_v6 = topk_cuda_kernels_v6();
+    let topk_v7 = topk_cuda_kernels_v7();
+
+    // 1. Default off, requires --fast-draft-sampling, and rejects legacy v6 pack when on.
+    assert!(!ExecutorOptions::default().fast_presence_topk20);
+    assert!(matches!(
+        load_range(
+            &ctx1,
+            &package1,
+            &directory,
+            &ExecutorOptions {
+                qsa_kernels: Some(qsa.0.clone()),
+                final_head: true,
+                head_multi: true,
+                fast_draft_sampling: false,
+                fast_presence_topk20: true,
+                ..ExecutorOptions::default()
+            },
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--fast-presence-topk20")
+    ));
+    assert!(matches!(
+        load_range(
+            &ctx1,
+            &package1,
+            &directory,
+            &ExecutorOptions {
+                qsa_kernels: Some(qsa.0.clone()),
+                final_head: true,
+                head_multi: true,
+                fast_draft_sampling: true,
+                fast_presence_topk20: true,
+                topk_cuda_kernels: Some(topk_v6.0.clone()),
+                ..ExecutorOptions::default()
+            },
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains(topk_cuda::SPLIT20_PENALIZED_KERNEL)
+    ));
+    // Legacy v6 pack stays 100% compatible when --fast-presence-topk20 is off.
+    let legacy_ok = load_range(
+        &ctx1,
+        &package1,
+        &directory,
+        &ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            head_multi: true,
+            fast_draft_sampling: true,
+            fast_presence_topk20: false,
+            topk_cuda_kernels: Some(topk_v6.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(!legacy_ok.topk_cuda.as_ref().unwrap().has_penalized_topk20());
+    assert!(legacy_ok.presence_topk.is_none());
+    drop(legacy_ok);
+
+    // 2. Load v7 pack with --fast-presence-topk20 + --cuda-graph.
+    let executor0 = load_range(
+        &ctx0,
+        &package0,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            qsa_kernels: Some(qsa.0.clone()),
+            cuda_graph: true,
+            fast_draft_sampling: true,
+            ..ple_options(&package0, &ple_dir)
+        },
+    )
+    .unwrap();
+    let executor1 = load_range(
+        &ctx1,
+        &package1,
+        &directory,
+        &ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            head_multi: true,
+            cuda_graph: true,
+            fast_draft_sampling: true,
+            fast_presence_topk20: true,
+            topk_cuda_kernels: Some(topk_v7.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(executor1.topk_cuda.as_ref().unwrap().has_penalized_topk20());
+    // Lazily allocated: 0 B before any eligible presence-penalized slot is configured.
+    assert!(executor1.presence_topk.is_none());
+
+    let mut generator = generate::BatchedGenerator::new(executor0, executor1).unwrap();
+    let a = generator.admit().unwrap();
+    let b = generator.admit().unwrap();
+    for request in [a, b] {
+        generator.prefill_chunk_mtp(request, &[1, 2, 3]).unwrap();
+    }
+
+    // 3. Configure solo slot `a` with model-card presence penalty + top_k=1 so we can
+    //    assert BOTH kernel dispatch AND no double-penalty on the host!
+    //    Token 6 is fed as row 0's input (at position 3 == reply_start -> already seen!).
+    //    Mock GPU output already subtracted presence_penalty=1.5 once:
+    //      token 6: raw 4.0 -> 2.5; token 7: raw 2.0 -> 2.0.
+    //    If the host mistakenly subtracted 1.5 a second time, token 6 would become 1.0 < 2.0
+    //    and emit 7 instead of 6!
+    generator
+        .set_sampling(
+            a,
+            Sampling {
+                temperature: 0.7,
+                top_k: 1,
+                top_p: 0.8,
+                presence_penalty: 1.5,
+                frequency_penalty: 0.0,
+                repetition_penalty: 1.0,
+                seed: 11,
+            },
+            3,
+        )
+        .unwrap();
+    assert!(generator.rank1_executor().presence_topk.is_some());
+
+    let drafts = [6, 1, 2, 3];
+    let argmax = [6, 1, 2, 3, 4];
+    let row_penalized: &[(i32, f32)] = &[(6, 2.5), (7, 2.0)];
+    let row_other = |id: i32| vec![(id, 3.0_f32)];
+    let (r1, r2, r3, r4) = (row_other(1), row_other(2), row_other(3), row_other(4));
+
+    queue_verify_argmax(&generator, &argmax);
+    queue_topk(&generator, &[row_penalized, &r1, &r2, &r3, &r4]);
+    mock::clear_launches();
+    let out1 = generator.verify_step(&[(a, 6, &drafts)]).unwrap();
+    // Row 0 emitted 6 (no double penalty!) -> draft[0]=6 accepted!
+    assert_eq!(out1[0].accepted.emitted[0], 6);
+    assert_eq!(out1[0].accepted.count, 4);
+    let launches = mock::launches();
+    let pen_split = launches
+        .iter()
+        .find(|l| l.name == topk_cuda::SPLIT20_PENALIZED_KERNEL)
+        .expect(
+            "solo Rank-1 presence_penalty top_k<=20 must dispatch lm_topk20_penalized_split_cuda",
+        );
+    assert_eq!(pen_split.grid, [64, 5, 1]);
+    assert_eq!(pen_split.block, [256, 1, 1]);
+    assert_eq!(pen_split.arguments[6], 1, "has_step_tokens must be 1");
+    assert_eq!(
+        pen_split.arguments[7], VOCAB_SIZE as u64,
+        "V must be VOCAB_SIZE"
+    );
+    let pen_merge = launches
+        .iter()
+        .find(|l| l.name == topk_cuda::MERGE20_PENALIZED_KERNEL)
+        .expect(
+            "solo Rank-1 presence_penalty top_k<=20 must dispatch lm_topk20_penalized_merge_cuda",
+        );
+    assert_eq!(pen_merge.grid, [5, 1, 1]);
+    assert!(launches.iter().all(|l| l.name != topk_cuda::SPLIT_KERNEL));
+    assert!(launches.iter().all(|l| l.name != topk_cuda::SPLIT20_KERNEL));
+    let buckets_after_first = generator.rank1_executor().graph_bucket_count();
+
+    // Verify commit updated the slot's presence bitmask for accepted reply tokens [6, 6, 1, 2, 3].
+    let mask = generator.rank1_executor().samplers[a.rank1.slot_index()]
+        .as_ref()
+        .unwrap()
+        .presence_mask()
+        .unwrap();
+    for tok in [6usize, 1, 2, 3] {
+        assert_ne!(
+            (mask[tok >> 5] >> (tok & 31)) & 1,
+            0,
+            "committed reply token {tok} must be set in host presence_mask"
+        );
+    }
+
+    // 4. Second solo verify step with a DIFFERENT presence_penalty (2.0 instead of 1.5,
+    //    top_k=20 model-card regime) must REPLAY the exact same captured CUDA graph bucket!
+    generator
+        .set_sampling(
+            a,
+            Sampling {
+                temperature: 0.7,
+                top_k: 20,
+                top_p: 0.8,
+                presence_penalty: 2.0,
+                frequency_penalty: 0.0,
+                repetition_penalty: 1.0,
+                seed: 12,
+            },
+            3,
+        )
+        .unwrap();
+    queue_verify_argmax(&generator, &argmax);
+    queue_topk(&generator, &[row_penalized, &r1, &r2, &r3, &r4]);
+    mock::clear_launches();
+    generator.verify_step(&[(a, 4, &drafts)]).unwrap();
+    assert_eq!(
+        generator.rank1_executor().graph_bucket_count(),
+        buckets_after_first,
+        "changing presence_penalty must reuse the same captured CUDA graph bucket"
+    );
+    assert!(
+        mock::launches()
+            .iter()
+            .all(|l| l.name != topk_cuda::SPLIT20_PENALIZED_KERNEL),
+        "second step must replay captured graph without eager kernel launches"
+    );
+
+    // 5. Batched c2+ (`requests.len() == 2`) must seamlessly fall back to lm_topk_split_cuda!
+    let other = [5, 6, 7, 0];
+    let argmax2 = [6, 1, 2, 3, 4, 5, 6, 7, 0, 4];
+    queue_verify_argmax(&generator, &argmax2);
+    queue_topk(
+        &generator,
+        &[row_penalized, &r1, &r2, &r3, &r4, &[], &[], &[], &[], &[]],
+    );
+    mock::clear_launches();
+    generator
+        .verify_step(&[(a, 4, &drafts), (b, 4, &other)])
+        .unwrap();
+    let launches = mock::launches();
+    assert!(
+        launches.iter().any(|l| l.name == topk_cuda::SPLIT_KERNEL),
+        "c2+ batch with presence_penalty must fall back to full lm_topk_split_cuda"
+    );
+    assert!(launches.iter().any(|l| l.name == topk_cuda::MERGE_KERNEL));
+    assert!(
+        launches
+            .iter()
+            .all(|l| l.name != topk_cuda::SPLIT20_PENALIZED_KERNEL)
+    );
+
+    // 6. Solo c1 with frequency_penalty != 0 or top_k > 20 must fall back to lm_topk_split_cuda;
+    //    solo c1 with presence_penalty == 0 uses unpenalized lm_topk20_split_cuda.
+    let short_drafts = [6, 1, 2];
+    let short_argmax = [6, 1, 2, 4];
+    for (label, sampling, expected_split) in [
+        (
+            "frequency_penalty active",
+            Sampling {
+                temperature: 0.7,
+                top_k: 20,
+                top_p: 0.8,
+                presence_penalty: 1.5,
+                frequency_penalty: 0.2,
+                repetition_penalty: 1.0,
+                seed: 13,
+            },
+            topk_cuda::SPLIT_KERNEL,
+        ),
+        (
+            "top_k > 20",
+            Sampling {
+                temperature: 0.7,
+                top_k: 21,
+                top_p: 0.8,
+                presence_penalty: 1.5,
+                frequency_penalty: 0.0,
+                repetition_penalty: 1.0,
+                seed: 14,
+            },
+            topk_cuda::SPLIT_KERNEL,
+        ),
+        (
+            "presence_penalty == 0 uses unpenalized topk20",
+            Sampling {
+                temperature: 1.0,
+                top_k: 20,
+                top_p: 0.95,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                repetition_penalty: 1.0,
+                seed: 15,
+            },
+            topk_cuda::SPLIT20_KERNEL,
+        ),
+    ] {
+        generator.set_sampling(a, sampling, 3).unwrap();
+        if label == "top_k > 20" {
+            let d2 = [6, 1];
+            let am2 = [6, 1, 4];
+            queue_verify_argmax(&generator, &am2);
+            queue_topk(&generator, &[row_penalized, &r1, &r4]);
+            mock::clear_launches();
+            generator.verify_step(&[(a, 4, &d2)]).unwrap();
+        } else {
+            queue_verify_argmax(&generator, &short_argmax);
+            queue_topk(&generator, &[row_penalized, &r1, &r2, &r4]);
+            mock::clear_launches();
+            generator.verify_step(&[(a, 4, &short_drafts)]).unwrap();
+        }
+        let launches = mock::launches();
+        assert!(
+            launches.iter().any(|l| l.name == expected_split),
+            "{label}: expected {expected_split}"
+        );
+        assert!(
+            launches
+                .iter()
+                .all(|l| l.name != topk_cuda::SPLIT20_PENALIZED_KERNEL),
+            "{label}: must not dispatch lm_topk20_penalized_split_cuda"
+        );
+    }
+}

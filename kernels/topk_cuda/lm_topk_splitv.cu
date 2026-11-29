@@ -1269,3 +1269,255 @@ extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_st
     }
   }
 }
+
+namespace {
+
+// Exact FP32 total-order key in [0x007FFFFF .. 0xFF800000] (0 reserved for empty/NaN):
+// - NaN -> 0 (tracked separately in local_nan)
+// - -0.0f (0x80000000) -> +0.0f (0x00000000) -> 0x80000000
+// - Negative finite / -inf -> 0xFFFFFFFF - bits (e.g. -inf -> 0x007FFFFF)
+// - Positive finite / +inf -> bits + 0x80000000 (e.g. +inf -> 0xFF800000)
+// Lossless bijection for all non-NaN FP32 values (modulo -0.0 -> +0.0).
+__device__ __forceinline__ uint32_t f32_to_order_key(float val, bool& is_nan) {
+  uint32_t bits = __float_as_uint(val);
+  is_nan = (bits & 0x7FFFFFFFu) > 0x7F800000u;
+  if (is_nan) {
+    return 0u;
+  }
+  if (bits == 0x80000000u) {
+    bits = 0u;
+  }
+  return (bits >= 0x80000000u) ? (0xFFFFFFFFu - bits) : (bits + 0x80000000u);
+}
+
+__device__ __forceinline__ float order_key_f32_to_f32(uint32_t key) {
+  const uint32_t bits =
+      (key >= 0x80000000u) ? (key - 0x80000000u) : (0xFFFFFFFFu - key);
+  return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ uint64_t pack_candidate_f32(uint32_t key, int32_t id) {
+  if (key == 0u) {
+    return 0ull;
+  }
+  return (static_cast<uint64_t>(key) << 32) |
+         static_cast<uint64_t>(0xFFFFFFFFu - static_cast<uint32_t>(id));
+}
+
+} // namespace
+
+// Stage 1d (Wave D12, --fast-presence-topk20): Split-V top-20 with fused GPU
+// presence-penalty bitmask + per-row step-token prefix check (`step_tokens[0..=row]`).
+// Grid: (splits, M, 1), Block: (256, 1, 1), 0 B dynamic smem, 0 B stack/spills.
+//
+// Applies exact IEEE FP32 `__fsub_rn(bf16_to_f32(logit), *presence_penalty_ptr)` across
+// the entire vocabulary before selecting top-20 using exact 32-bit FP32 order keys
+// packed with inverted token IDs (lowest-ID tie-break, -0.0 == +0.0, first NaN wins).
+// Reads `presence_mask_ptr`, `step_tokens_ptr`, and `presence_penalty_ptr` from fixed
+// device pointers so one CUDA graph bucket serves any presence penalty value.
+extern "C" __global__ void __launch_bounds__(THREADS, 4) lm_topk20_penalized_split_cuda(
+    const uint16_t* __restrict__ logits_ptr,
+    uint64_t* __restrict__ part_keys_ptr,
+    int32_t* __restrict__ part_nan_ptr,
+    const uint32_t* __restrict__ presence_mask_ptr,
+    const int32_t* __restrict__ step_tokens_ptr,
+    const float* __restrict__ presence_penalty_ptr,
+    int32_t has_step_tokens,
+    int32_t V) {
+  const int split = static_cast<int>(blockIdx.x);
+  const int splits = static_cast<int>(gridDim.x);
+  const int row = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);
+
+  const int chunk_size = (V + splits - 1) / splits;
+  const int chunk_start = split * chunk_size;
+  const int chunk_end = (chunk_start + chunk_size < V) ? (chunk_start + chunk_size) : V;
+
+  const uint16_t* row_ptr = logits_ptr + static_cast<size_t>(row) * static_cast<size_t>(V);
+
+  // Uniform scalar register loads for step_tokens[0..=row] (0 B local stack).
+  // Matches runtime/src/executor/sample.rs `SlotSampler::rows`: row r counts reply
+  // tokens among inputs[..=r] (non-reply prompt slots are encoded as -1 by host staging).
+  const int32_t st0 = (has_step_tokens != 0 && row >= 0) ? step_tokens_ptr[0] : -1;
+  const int32_t st1 = (has_step_tokens != 0 && row >= 1) ? step_tokens_ptr[1] : -1;
+  const int32_t st2 = (has_step_tokens != 0 && row >= 2) ? step_tokens_ptr[2] : -1;
+  const int32_t st3 = (has_step_tokens != 0 && row >= 3) ? step_tokens_ptr[3] : -1;
+  const int32_t st4 = (has_step_tokens != 0 && row >= 4) ? step_tokens_ptr[4] : -1;
+  const int32_t st5 = (has_step_tokens != 0 && row >= 5) ? step_tokens_ptr[5] : -1;
+  const int32_t st6 = (has_step_tokens != 0 && row >= 6) ? step_tokens_ptr[6] : -1;
+  const int32_t st7 = (has_step_tokens != 0 && row >= 7) ? step_tokens_ptr[7] : -1;
+  const float penalty = *presence_penalty_ptr;
+
+  uint32_t keys[MAX_ELEMS_PER_THREAD];
+  int32_t local_nan = V;
+  uint64_t local_best = 0ull;
+
+#pragma unroll
+  for (int i = 0; i < MAX_ELEMS_PER_THREAD; ++i) {
+    const int idx = chunk_start + i * THREADS + tid;
+    if (idx < chunk_end) {
+      const uint16_t raw_bf16 = row_ptr[idx];
+      bool is_nan = (raw_bf16 & 0x7FFFu) > 0x7F80u;
+      uint32_t k = 0u;
+      if (!is_nan) {
+        float val = bf16_bits_to_f32(raw_bf16);
+        bool present = ((presence_mask_ptr[idx >> 5] >> (idx & 31)) & 1u) != 0u;
+        if (has_step_tokens != 0) {
+          present = present ||
+                    (idx == st0) || (idx == st1) || (idx == st2) || (idx == st3) ||
+                    (idx == st4) || (idx == st5) || (idx == st6) || (idx == st7);
+        }
+        if (present) {
+          val = __fsub_rn(val, penalty);
+        }
+        bool pen_nan = false;
+        k = f32_to_order_key(val, pen_nan);
+        is_nan = pen_nan;
+      }
+      keys[i] = k;
+      if (is_nan && idx < local_nan) {
+        local_nan = idx;
+      }
+      const uint64_t cand = pack_candidate_f32(k, idx);
+      if (cand > local_best) {
+        local_best = cand;
+      }
+    } else {
+      keys[i] = 0u;
+    }
+  }
+
+  __shared__ uint64_t smem_u64[WARPS + 1];
+  __shared__ int32_t smem_i32[WARPS + 1];
+
+  uint64_t* out_part =
+      part_keys_ptr + static_cast<size_t>(row * splits + split) * TOPK_FAST;
+
+  for (int pick = 0; pick < TOPK_FAST; ++pick) {
+    const uint64_t best = block_max_u64(local_best, smem_u64);
+    if (tid == 0) {
+      out_part[pick] = best;
+    }
+    if (best == 0ull) {
+      continue;
+    }
+    if (local_best == best) {
+      const int32_t win_id = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(best));
+      const int slot = (win_id - chunk_start) / THREADS;
+      uint64_t next_best = 0ull;
+#pragma unroll
+      for (int i = 0; i < MAX_ELEMS_PER_THREAD; ++i) {
+        if (i == slot) {
+          keys[i] = 0u;
+        }
+        const uint32_t k = keys[i];
+        if (k != 0u) {
+          const uint64_t cand = pack_candidate_f32(k, chunk_start + i * THREADS + tid);
+          if (cand > next_best) {
+            next_best = cand;
+          }
+        }
+      }
+      local_best = next_best;
+    }
+  }
+
+  const int32_t min_nan = block_min_i32(local_nan, smem_i32);
+  if (tid == 0) {
+    part_nan_ptr[row * splits + split] = min_nan;
+  }
+}
+
+// Stage 2d (Wave D12, --fast-presence-topk20): Merge splits * 20 exact-FP32 penalized
+// candidates into top-20 + argmax inside the existing stride-64 output buffer (slots
+// 20..64 filled with (-inf, 0), 0 B VRAM delta).
+// Grid: (M, 1, 1), Block: (256, 1, 1), 0 B dynamic smem, 0 B stack/spills.
+extern "C" __global__ void __launch_bounds__(THREADS) lm_topk20_penalized_merge_cuda(
+    const uint64_t* __restrict__ part_keys_ptr,
+    const int32_t* __restrict__ part_nan_ptr,
+    float* __restrict__ out_logits_ptr,
+    int32_t* __restrict__ out_ids_ptr,
+    int32_t* __restrict__ out_argmax_ptr,
+    const int32_t* __restrict__ map_ptr,
+    int32_t splits,
+    int32_t V,
+    int32_t mapped) {
+  constexpr int MERGE_ELEMS = (MAX_SPLITS * TOPK_FAST + THREADS - 1) / THREADS;
+  const int row = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int total_cands = splits * TOPK_FAST;
+
+  const uint64_t* row_cands =
+      part_keys_ptr + static_cast<size_t>(row) * static_cast<size_t>(total_cands);
+
+  uint64_t cands[MERGE_ELEMS];
+  uint64_t local_best = 0ull;
+
+#pragma unroll
+  for (int i = 0; i < MERGE_ELEMS; ++i) {
+    const int idx = i * THREADS + tid;
+    const uint64_t c = (idx < total_cands) ? row_cands[idx] : 0ull;
+    cands[i] = c;
+    if (c > local_best) {
+      local_best = c;
+    }
+  }
+
+  __shared__ uint64_t smem_u64[WARPS + 1];
+  __shared__ int32_t smem_i32[WARPS + 1];
+
+  const int32_t local_nan = (tid < splits) ? part_nan_ptr[row * splits + tid] : V;
+  const int32_t row_nan = block_min_i32(local_nan, smem_i32);
+
+  float* row_logits = out_logits_ptr + static_cast<size_t>(row) * TOPK;
+  int32_t* row_ids = out_ids_ptr + static_cast<size_t>(row) * TOPK;
+
+  int32_t pick0_id = 0;
+  for (int pick = 0; pick < TOPK_FAST; ++pick) {
+    const uint64_t best = block_max_u64(local_best, smem_u64);
+    if (tid == 0) {
+      if (best != 0ull) {
+        const uint32_t key = static_cast<uint32_t>(best >> 32);
+        const int32_t id = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(best));
+        row_logits[pick] = order_key_f32_to_f32(key);
+        row_ids[pick] = id;
+        if (pick == 0) {
+          pick0_id = id;
+        }
+      } else {
+        row_logits[pick] = __uint_as_float(0xFF800000u);
+        row_ids[pick] = 0;
+      }
+    }
+    if (best == 0ull) {
+      continue;
+    }
+    if (local_best == best) {
+      uint64_t next_best = 0ull;
+#pragma unroll
+      for (int i = 0; i < MERGE_ELEMS; ++i) {
+        if (cands[i] == best) {
+          cands[i] = 0ull;
+        } else if (cands[i] > next_best) {
+          next_best = cands[i];
+        }
+      }
+      local_best = next_best;
+    }
+  }
+
+  if (tid >= TOPK_FAST && tid < TOPK) {
+    row_logits[tid] = __uint_as_float(0xFF800000u);
+    row_ids[tid] = 0;
+  }
+
+  if (tid == 0) {
+    int32_t argmax_id = pick0_id;
+    if (row_nan < V) {
+      row_logits[0] = __uint_as_float(0x7FC00000u);
+      row_ids[0] = row_nan;
+      argmax_id = row_nan;
+    }
+    out_argmax_ptr[row] = (mapped != 0) ? map_ptr[argmax_id] : argmax_id;
+  }
+}

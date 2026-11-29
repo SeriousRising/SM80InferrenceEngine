@@ -14,10 +14,14 @@ use super::manifest::{KernelManifest, KernelSpec};
 use super::{ExecutorError, HC_STREAMS, HIDDEN_SIZE, MAX_FLAT_ROWS, sample};
 
 pub(crate) const TOPK_FAST: usize = 20;
+pub(crate) const PRESENCE_MASK_WORDS: usize = super::VOCAB_SIZE.div_ceil(32);
+pub(crate) const MAX_PRESENCE_STEP_TOKENS: usize = 8;
 pub(crate) const SPLIT_KERNEL: &str = "lm_topk_split_cuda";
 pub(crate) const MERGE_KERNEL: &str = "lm_topk_merge_cuda";
 pub(crate) const SPLIT20_KERNEL: &str = "lm_topk20_split_cuda";
 pub(crate) const MERGE20_KERNEL: &str = "lm_topk20_merge_cuda";
+pub(crate) const SPLIT20_PENALIZED_KERNEL: &str = "lm_topk20_penalized_split_cuda";
+pub(crate) const MERGE20_PENALIZED_KERNEL: &str = "lm_topk20_penalized_merge_cuda";
 pub(crate) const ARGMAX_SPLIT_KERNEL: &str = "lm_argmax_split_cuda";
 pub(crate) const ARGMAX_MERGE_KERNEL: &str = "lm_argmax_merge_cuda";
 pub(crate) const CHAIN_LINK_KERNEL: &str = "mtp_chain_step_link_cuda";
@@ -27,6 +31,8 @@ pub(crate) const CHAIN_LINK_V4_KERNEL: &str = "mtp_chain_step_link_v4_cuda";
 
 const REQUIRED_KERNEL_NAMES: [&str; 2] = [SPLIT_KERNEL, MERGE_KERNEL];
 const TOPK20_KERNEL_NAMES: [&str; 2] = [SPLIT20_KERNEL, MERGE20_KERNEL];
+const PENALIZED_TOPK20_KERNEL_NAMES: [&str; 2] =
+    [SPLIT20_PENALIZED_KERNEL, MERGE20_PENALIZED_KERNEL];
 const ARGMAX_KERNEL_NAMES: [&str; 2] = [ARGMAX_SPLIT_KERNEL, ARGMAX_MERGE_KERNEL];
 const MAX_SPLITS: usize = 64;
 
@@ -34,6 +40,17 @@ const SPLIT_ARGS: &[(&str, &str)] = &[
     ("logits_ptr", "*bf16"),
     ("part_keys_ptr", "*u64"),
     ("part_nan_ptr", "*i32"),
+    ("V", "i32"),
+];
+
+const SPLIT20_PENALIZED_ARGS: &[(&str, &str)] = &[
+    ("logits_ptr", "*bf16"),
+    ("part_keys_ptr", "*u64"),
+    ("part_nan_ptr", "*i32"),
+    ("presence_mask_ptr", "*u32"),
+    ("step_tokens_ptr", "*i32"),
+    ("presence_penalty_ptr", "*fp32"),
+    ("has_step_tokens", "i32"),
     ("V", "i32"),
 ];
 
@@ -187,6 +204,18 @@ impl<'ctx> TopkCudaBackend<'ctx> {
                     .to_owned(),
             ));
         }
+        let penalized_topk20_present = PENALIZED_TOPK20_KERNEL_NAMES
+            .iter()
+            .filter(|name| specs.contains_key(**name))
+            .count();
+        if penalized_topk20_present != 0
+            && penalized_topk20_present != PENALIZED_TOPK20_KERNEL_NAMES.len()
+        {
+            return Err(ExecutorError::Manifest(
+                "topk_cuda kernel set has incomplete penalized topk20 entries (need both split and merge)"
+                    .to_owned(),
+            ));
+        }
         let argmax_present = ARGMAX_KERNEL_NAMES
             .iter()
             .filter(|name| specs.contains_key(**name))
@@ -294,6 +323,37 @@ impl<'ctx> TopkCudaBackend<'ctx> {
 
     pub fn merge20_config(&self, tokens: u32) -> Option<LaunchConfig> {
         let spec = self.specs.get(MERGE20_KERNEL)?;
+        Some(LaunchConfig::new(
+            [tokens, 1, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        ))
+    }
+
+    pub fn has_penalized_topk20(&self) -> bool {
+        self.functions.contains_key(SPLIT20_PENALIZED_KERNEL)
+            && self.functions.contains_key(MERGE20_PENALIZED_KERNEL)
+    }
+
+    pub fn split20_penalized_function(&self) -> Option<&Function<'ctx>> {
+        self.functions.get(SPLIT20_PENALIZED_KERNEL)
+    }
+
+    pub fn split20_penalized_config(&self, tokens: u32, splits: u32) -> Option<LaunchConfig> {
+        let spec = self.specs.get(SPLIT20_PENALIZED_KERNEL)?;
+        Some(LaunchConfig::new(
+            [splits, tokens, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        ))
+    }
+
+    pub fn merge20_penalized_function(&self) -> Option<&Function<'ctx>> {
+        self.functions.get(MERGE20_PENALIZED_KERNEL)
+    }
+
+    pub fn merge20_penalized_config(&self, tokens: u32) -> Option<LaunchConfig> {
+        let spec = self.specs.get(MERGE20_PENALIZED_KERNEL)?;
         Some(LaunchConfig::new(
             [tokens, 1, 1],
             [spec.num_warps * 32, 1, 1],
@@ -440,7 +500,8 @@ impl<'ctx> TopkCudaBackend<'ctx> {
 fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     let (expected_args, expected_warps): (&[(&str, &str)], u32) = match spec.name.as_str() {
         SPLIT_KERNEL | SPLIT20_KERNEL | ARGMAX_SPLIT_KERNEL => (SPLIT_ARGS, 8),
-        MERGE_KERNEL | MERGE20_KERNEL => (MERGE_ARGS, 8),
+        SPLIT20_PENALIZED_KERNEL => (SPLIT20_PENALIZED_ARGS, 8),
+        MERGE_KERNEL | MERGE20_KERNEL | MERGE20_PENALIZED_KERNEL => (MERGE_ARGS, 8),
         ARGMAX_MERGE_KERNEL => (ARGMAX_MERGE_ARGS, 8),
         CHAIN_LINK_KERNEL => (CHAIN_LINK_ARGS, 4),
         CHAIN_LINK_V2_KERNEL | CHAIN_LINK_V3_KERNEL => (CHAIN_LINK_V2_ARGS, 4),
@@ -509,7 +570,10 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 spec.name
             )));
         }
-    } else if matches!(spec.name.as_str(), SPLIT20_KERNEL | MERGE20_KERNEL) {
+    } else if matches!(
+        spec.name.as_str(),
+        SPLIT20_KERNEL | MERGE20_KERNEL | SPLIT20_PENALIZED_KERNEL | MERGE20_PENALIZED_KERNEL
+    ) {
         if get("TOPK")? != TOPK_FAST as u32 || get("MAX_SPLITS")? != MAX_SPLITS as u32 {
             return Err(ExecutorError::Manifest(format!(
                 "{}: unsupported topk_cuda topk20 geometry",
@@ -527,22 +591,27 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack(directory: &Path) {
-    write_mock_pack_entries(directory, true, true, false, false);
+    write_mock_pack_entries(directory, true, true, false, false, false);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_v3(directory: &Path) {
-    write_mock_pack_entries(directory, true, false, false, false);
+    write_mock_pack_entries(directory, true, false, false, false, false);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_v5(directory: &Path) {
-    write_mock_pack_entries(directory, true, true, true, false);
+    write_mock_pack_entries(directory, true, true, true, false, false);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_v6(directory: &Path) {
-    write_mock_pack_entries(directory, true, true, true, true);
+    write_mock_pack_entries(directory, true, true, true, true, false);
+}
+
+#[cfg(test)]
+pub(crate) fn write_mock_pack_v7(directory: &Path) {
+    write_mock_pack_entries(directory, true, true, true, true, true);
 }
 
 #[cfg(test)]
@@ -552,6 +621,7 @@ fn write_mock_pack_entries(
     include_v2: bool,
     include_v5: bool,
     include_v6: bool,
+    include_v7: bool,
 ) {
     let cubin = b"fake-topk-cuda-cubin";
     let hash: String = sha256(cubin)
@@ -722,6 +792,34 @@ fn write_mock_pack_entries(
                 "HC_STREAMS": HC_STREAMS,
             },
             "arguments": args_json(CHAIN_LINK_V4_ARGS),
+        }));
+    }
+    if include_v7 {
+        kernels.push(serde_json::json!({
+            "name": SPLIT20_PENALIZED_KERNEL,
+            "entry_symbol": SPLIT20_PENALIZED_KERNEL,
+            "cubin": "lm_topk_splitv.cubin",
+            "sha256": hash,
+            "num_warps": 8,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(64, M, 1)",
+            "constexprs": { "TOPK": TOPK_FAST, "MAX_SPLITS": MAX_SPLITS },
+            "arguments": args_json(SPLIT20_PENALIZED_ARGS),
+        }));
+        kernels.push(serde_json::json!({
+            "name": MERGE20_PENALIZED_KERNEL,
+            "entry_symbol": MERGE20_PENALIZED_KERNEL,
+            "cubin": "lm_topk_splitv.cubin",
+            "sha256": hash,
+            "num_warps": 8,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(M, 1, 1)",
+            "constexprs": { "TOPK": TOPK_FAST, "MAX_SPLITS": MAX_SPLITS },
+            "arguments": args_json(MERGE_ARGS),
         }));
     }
     let manifest = serde_json::json!({
@@ -968,5 +1066,85 @@ mod tests {
             backend_v6.best_device_indirected_chain_link().unwrap().0,
             CHAIN_LINK_V3_KERNEL
         );
+    }
+
+    #[test]
+    fn wave_d12_loads_v7_pack_and_rejects_incomplete_or_bad_penalized_topk20_abi() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+        let v7 = TempDir::new();
+        write_mock_pack_v7(&v7.0);
+        let backend_v7 = TopkCudaBackend::load(&ctx, &v7.0).unwrap();
+        assert!(backend_v7.has_penalized_topk20());
+        assert!(backend_v7.has_topk20());
+        assert!(backend_v7.has_argmax());
+        assert!(backend_v7.has_chain_link_v4());
+        let split_cfg = backend_v7.split20_penalized_config(5, 64).unwrap();
+        assert_eq!(split_cfg.grid, [64, 5, 1]);
+        assert_eq!(split_cfg.block, [256, 1, 1]);
+        assert_eq!(split_cfg.shared_memory_bytes, 0);
+        let merge_cfg = backend_v7.merge20_penalized_config(5).unwrap();
+        assert_eq!(merge_cfg.grid, [5, 1, 1]);
+        assert_eq!(merge_cfg.block, [256, 1, 1]);
+        assert_eq!(merge_cfg.shared_memory_bytes, 0);
+
+        // Legacy v6 pack stays 100% compatible with has_penalized_topk20() == false.
+        let v6 = TempDir::new();
+        write_mock_pack_v6(&v6.0);
+        let backend_v6 = TopkCudaBackend::load(&ctx, &v6.0).unwrap();
+        assert!(!backend_v6.has_penalized_topk20());
+        assert!(backend_v6.split20_penalized_function().is_none());
+        assert!(backend_v6.merge20_penalized_function().is_none());
+
+        // Incomplete penalized topk20 pair (split without merge) must be rejected.
+        let half = TempDir::new();
+        write_mock_pack_v7(&half.0);
+        let half_path = half.0.join("manifest.json");
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&half_path).unwrap()).unwrap();
+        parsed["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|k| k["name"] != MERGE20_PENALIZED_KERNEL);
+        std::fs::write(&half_path, serde_json::to_vec_pretty(&parsed).unwrap()).unwrap();
+        assert!(matches!(
+            TopkCudaBackend::load(&ctx, &half.0),
+            Err(ExecutorError::Manifest(msg)) if msg.contains("incomplete penalized topk20")
+        ));
+
+        // Corrupt penalized split argument list -> rejected cleanly.
+        let bad_args = TempDir::new();
+        write_mock_pack_v7(&bad_args.0);
+        let bad_args_path = bad_args.0.join("manifest.json");
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&bad_args_path).unwrap()).unwrap();
+        for k in parsed["kernels"].as_array_mut().unwrap() {
+            if k["name"] == SPLIT20_PENALIZED_KERNEL {
+                k["arguments"][5]["name"] = serde_json::json!("bad_penalty_ptr");
+            }
+        }
+        std::fs::write(&bad_args_path, serde_json::to_vec_pretty(&parsed).unwrap()).unwrap();
+        assert!(matches!(
+            TopkCudaBackend::load(&ctx, &bad_args.0),
+            Err(ExecutorError::Manifest(msg)) if msg.contains(SPLIT20_PENALIZED_KERNEL)
+        ));
+
+        // Bad TOPK constexpr on penalized split -> rejected cleanly.
+        let bad_k = TempDir::new();
+        write_mock_pack_v7(&bad_k.0);
+        let bad_k_path = bad_k.0.join("manifest.json");
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&bad_k_path).unwrap()).unwrap();
+        for k in parsed["kernels"].as_array_mut().unwrap() {
+            if k["name"] == SPLIT20_PENALIZED_KERNEL {
+                k["constexprs"]["TOPK"] = serde_json::json!(64);
+            }
+        }
+        std::fs::write(&bad_k_path, serde_json::to_vec_pretty(&parsed).unwrap()).unwrap();
+        assert!(matches!(
+            TopkCudaBackend::load(&ctx, &bad_k.0),
+            Err(ExecutorError::Manifest(msg)) if msg.contains(SPLIT20_PENALIZED_KERNEL)
+        ));
     }
 }

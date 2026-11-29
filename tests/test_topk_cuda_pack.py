@@ -14,13 +14,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class TopkCudaPackTests(unittest.TestCase):
-    def test_v6_manifest_exports_all_ten_entry_points_and_preserves_v5_abi(self) -> None:
+    def test_v7_manifest_exports_all_twelve_entry_points_and_preserves_v6_abi(self) -> None:
         from tools.topk_cuda import (
             ARGMAX_MERGE_ARGUMENTS,
             CHAIN_LINK_ARGUMENTS,
             CHAIN_LINK_V2_ARGUMENTS,
             CHAIN_LINK_V4_ARGUMENTS,
             MERGE_ARGUMENTS,
+            SPLIT20_PENALIZED_ARGUMENTS,
             SPLIT_ARGUMENTS,
             TOPK_CANDIDATES,
             TOPK_FAST_CANDIDATES,
@@ -36,19 +37,21 @@ class TopkCudaPackTests(unittest.TestCase):
                 "import pathlib, sys\n"
                 "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
                 "source = pathlib.Path(sys.argv[-1])\n"
-                "out.write_bytes(b'mock topk v6 cubin: ' + source.name.encode())\n"
+                "out.write_bytes(b'mock topk v7 cubin: ' + source.name.encode())\n"
             )
             compiler.chmod(0o755)
             manifest = build_topk_cuda(root / "out", str(compiler))
 
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
-            self.assertEqual(len(manifest["kernels"]), 10)
+            self.assertEqual(len(manifest["kernels"]), 12)
             by_name = {k["name"]: k for k in manifest["kernels"]}
             expected_names = {
                 "lm_topk_split_cuda",
                 "lm_topk_merge_cuda",
                 "lm_topk20_split_cuda",
                 "lm_topk20_merge_cuda",
+                "lm_topk20_penalized_split_cuda",
+                "lm_topk20_penalized_merge_cuda",
                 "lm_argmax_split_cuda",
                 "lm_argmax_merge_cuda",
                 "mtp_chain_step_link_cuda",
@@ -78,6 +81,14 @@ class TopkCudaPackTests(unittest.TestCase):
                 {"TOPK": TOPK_FAST_CANDIDATES, "MAX_SPLITS": TOPK_MAX_SPLITS},
             )
             self.assertEqual(
+                by_name["lm_topk20_penalized_split_cuda"]["constexprs"],
+                {"TOPK": TOPK_FAST_CANDIDATES, "MAX_SPLITS": TOPK_MAX_SPLITS},
+            )
+            self.assertEqual(
+                by_name["lm_topk20_penalized_merge_cuda"]["constexprs"],
+                {"TOPK": TOPK_FAST_CANDIDATES, "MAX_SPLITS": TOPK_MAX_SPLITS},
+            )
+            self.assertEqual(
                 by_name["lm_argmax_split_cuda"]["constexprs"],
                 {"MAX_SPLITS": TOPK_MAX_SPLITS},
             )
@@ -87,6 +98,18 @@ class TopkCudaPackTests(unittest.TestCase):
             )
             self.assertEqual(len(by_name["lm_topk20_split_cuda"]["arguments"]), len(SPLIT_ARGUMENTS))
             self.assertEqual(len(by_name["lm_topk20_merge_cuda"]["arguments"]), len(MERGE_ARGUMENTS))
+            self.assertEqual(
+                len(by_name["lm_topk20_penalized_split_cuda"]["arguments"]),
+                len(SPLIT20_PENALIZED_ARGUMENTS),
+            )
+            self.assertEqual(
+                len(by_name["lm_topk20_penalized_merge_cuda"]["arguments"]),
+                len(MERGE_ARGUMENTS),
+            )
+            self.assertEqual(
+                by_name["lm_topk20_penalized_merge_cuda"]["arguments"],
+                by_name["lm_topk20_merge_cuda"]["arguments"],
+            )
             self.assertEqual(len(by_name["lm_argmax_split_cuda"]["arguments"]), len(SPLIT_ARGUMENTS))
             self.assertEqual(len(by_name["lm_argmax_merge_cuda"]["arguments"]), len(ARGMAX_MERGE_ARGUMENTS))
             self.assertEqual(len(by_name["mtp_chain_step_link_cuda"]["arguments"]), len(CHAIN_LINK_ARGUMENTS))
@@ -102,7 +125,7 @@ class TopkCudaPackTests(unittest.TestCase):
                 by_name["mtp_chain_step_link_v3_cuda"]["arguments"],
             )
 
-    def test_cuda_source_defines_all_v6_kernels_with_launch_bounds_and_no_torch(self) -> None:
+    def test_cuda_source_defines_all_v7_kernels_with_launch_bounds_and_no_torch(self) -> None:
         source = (ROOT / "kernels" / "topk_cuda" / "lm_topk_splitv.cu").read_text(encoding="utf-8")
         self.assertNotIn("#include <torch", source)
         for symbol in (
@@ -110,6 +133,8 @@ class TopkCudaPackTests(unittest.TestCase):
             "lm_topk_merge_cuda",
             "lm_topk20_split_cuda",
             "lm_topk20_merge_cuda",
+            "lm_topk20_penalized_split_cuda",
+            "lm_topk20_penalized_merge_cuda",
             "lm_argmax_split_cuda",
             "lm_argmax_merge_cuda",
             "mtp_chain_step_link_cuda",
@@ -121,12 +146,16 @@ class TopkCudaPackTests(unittest.TestCase):
         self.assertIn("constexpr int TOPK_FAST = 20;", source)
         self.assertIn("__syncthreads_or", source)
         self.assertIn("__fmul_rn", source)
+        self.assertIn("__fsub_rn", source)
+        self.assertIn("f32_to_order_key", source)
+        self.assertIn("order_key_f32_to_f32", source)
 
-    def test_harness_default_is_dry_run_and_covers_v6_cases(self) -> None:
+    def test_harness_default_is_dry_run_and_covers_v7_cases(self) -> None:
         from tools.test_topk_cuda import (
             ARGMAX_CASES,
             CHAIN_LINK_V3_CASES,
             CHAIN_LINK_V4_CASES,
+            PENALIZED_TOPK20_CASES,
             TOPK20_CASES,
             main,
             reference_draft_pick,
@@ -139,9 +168,15 @@ class TopkCudaPackTests(unittest.TestCase):
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["mode"], "dry-run")
         self.assertEqual(payload["topk20_cases"], TOPK20_CASES)
+        self.assertEqual(payload["penalized_topk20_cases"], PENALIZED_TOPK20_CASES)
         self.assertEqual(payload["argmax_cases"], ARGMAX_CASES)
         self.assertEqual(payload["chain_link_v3_cases"], CHAIN_LINK_V3_CASES)
         self.assertEqual(payload["chain_link_v4_cases"], CHAIN_LINK_V4_CASES)
+
+        penalized_ms = {c["m"] for c in PENALIZED_TOPK20_CASES}
+        self.assertTrue({1, 5, 7, 8}.issubset(penalized_ms))
+        self.assertTrue(all(c["v"] == 248320 for c in PENALIZED_TOPK20_CASES))
+        self.assertTrue({"ties", "nan"}.issubset({c["special"] for c in PENALIZED_TOPK20_CASES}))
 
         vocab_sizes = {c["v"] for c in TOPK20_CASES}
         self.assertIn(65664, vocab_sizes)

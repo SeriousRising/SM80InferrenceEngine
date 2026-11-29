@@ -488,7 +488,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
             compiler.chmod(0o755)
             manifest = build_topk_cuda(root / "out", str(compiler))
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
-            self.assertEqual(len(manifest["kernels"]), 10)
+            self.assertEqual(len(manifest["kernels"]), 12)
             by_name = {kernel["name"]: kernel for kernel in manifest["kernels"]}
             self.assertEqual(
                 set(by_name),
@@ -497,6 +497,8 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     "lm_topk_merge_cuda",
                     "lm_topk20_split_cuda",
                     "lm_topk20_merge_cuda",
+                    "lm_topk20_penalized_split_cuda",
+                    "lm_topk20_penalized_merge_cuda",
                     "lm_argmax_split_cuda",
                     "lm_argmax_merge_cuda",
                     "mtp_chain_step_link_cuda",
@@ -505,6 +507,16 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     "mtp_chain_step_link_v4_cuda",
                 },
             )
+            self.assertEqual(
+                by_name["lm_topk20_penalized_split_cuda"]["constexprs"],
+                {"TOPK": 20, "MAX_SPLITS": 64},
+            )
+            self.assertEqual(
+                by_name["lm_topk20_penalized_merge_cuda"]["constexprs"],
+                {"TOPK": 20, "MAX_SPLITS": 64},
+            )
+            self.assertEqual(len(by_name["lm_topk20_penalized_split_cuda"]["arguments"]), 8)
+            self.assertEqual(len(by_name["lm_topk20_penalized_merge_cuda"]["arguments"]), 9)
             self.assertEqual(
                 by_name["lm_argmax_split_cuda"]["constexprs"],
                 {"MAX_SPLITS": 64},
