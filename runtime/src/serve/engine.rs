@@ -404,6 +404,8 @@ pub const ENGINE_USAGE: &str = "\
  --marlin-dense-fast-decode   Wave Q18 opt-in multi-CTA high-occupancy SM80 M<=8 dense Marlin decode tiles with exact shared memory (requires --w8a16-backend marlin; default off)\n\
  --marlin-dense-n32-decode    Wave D5 opt-in zero-lock 3-stage SM80 N=32 narrow-N dense Marlin decode/absorb tiles for M<=32 (requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
  --marlin-dense-sk4-decode    Wave D8 opt-in coalesced N=64 parallel self-cleaning Split-K=4 3-stage SM80 m8 decode tile (160 CTAs for N=2560; requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
+ --marlin-dense-dequant-cublas  Wave P1a opt-in prefill (M>=512) lossless .marlin->BF16 dequant + cuBLASLt Tensor-Core GEMM (+80 MiB/GPU reusable scratch; never dequants lm_head/draft_head; requires --w8a16-backend marlin --gemm cublas; default off)\n\
+ --marlin-dense-batch-decode  Wave P1b opt-in M=9..64 multi-CTA occupancy + coalesced Split-K=4 3-stage SM80 batch-decode tiles with exact shared memory (leaves M<=8 and M>64 untouched; requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
  --marlin-dense-decode-config auto|NAME  optional m8 tile override for --marlin-dense-fast-decode (default auto)\n\
  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=7, default off; >4 requires --gdn-kernels cuda-* --gdn-decode-fast and k8 kernels; docs/mtp.md)\n\
  --mtp-c1-drafts N            batch-aware Qwen 3.8 c1 MTP draft width (1..=7; requires --mtp; drafts N at c1 and --mtp at c2+, default off)\n\
@@ -556,6 +558,8 @@ impl EngineConfig {
             "--marlin-dense-fast-decode" => self.options.marlin_dense_fast_decode = true,
             "--marlin-dense-n32-decode" => self.options.marlin_dense_n32_decode = true,
             "--marlin-dense-sk4-decode" => self.options.marlin_dense_sk4_decode = true,
+            "--marlin-dense-dequant-cublas" => self.options.marlin_dense_dequant_cublas = true,
+            "--marlin-dense-batch-decode" => self.options.marlin_dense_batch_decode = true,
             "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
             "--fast-argmax-cuda" => self.options.fast_argmax_cuda = true,
             "--fast-presence-topk20" => self.options.fast_presence_topk20 = true,
@@ -1689,6 +1693,21 @@ impl EngineConfig {
             && !matches!(self.options.w8a16_backend, W8a16Backend::Marlin)
         {
             return Err("--marlin-dense-sk4-decode requires --w8a16-backend marlin".to_owned());
+        }
+        if self.options.marlin_dense_batch_decode
+            && !matches!(self.options.w8a16_backend, W8a16Backend::Marlin)
+        {
+            return Err("--marlin-dense-batch-decode requires --w8a16-backend marlin".to_owned());
+        }
+        if self.options.marlin_dense_dequant_cublas {
+            if !matches!(self.options.w8a16_backend, W8a16Backend::Marlin) {
+                return Err(
+                    "--marlin-dense-dequant-cublas requires --w8a16-backend marlin".to_owned(),
+                );
+            }
+            if matches!(self.options.gemm, GemmBackend::Triton) {
+                return Err("--marlin-dense-dequant-cublas requires --gemm cublas".to_owned());
+            }
         }
         if !self.options.int8_projections.is_empty()
             && !matches!(self.options.w8a16_backend, W8a16Backend::Marlin)
@@ -2834,12 +2853,18 @@ fn load_engine_with(
                         None
                     };
                     let shared_qsa_bytes = shared_qsa_step.as_ref().map(|s| s.byte_len());
-                    let (mut executor, _) = Layer0Executor::load_validated_with_shared_qsa_step(
+                    let shared_marlin_dequant = if options.marlin_dense_dequant_cublas {
+                        rank1.shared_marlin_dense_dequant_scratch()
+                    } else {
+                        None
+                    };
+                    let (mut executor, _) = Layer0Executor::load_validated_with_shared_scratch(
                         context1,
                         validated_mtp,
                         kernels,
                         &options,
                         shared_qsa_step,
+                        shared_marlin_dequant,
                     )?;
                     if let Some(table) = executor.export_cublaslt_tuning()
                         && !table.entries.is_empty()
@@ -10714,6 +10739,48 @@ mod tests {
         let d8_drafter = mtp_drafter_options(&d8, None, None, true);
         assert!(d8_drafter.marlin_dense_sk4_decode);
         assert!(d8_drafter.mtp_fc_overlap);
+
+        // Wave P1: --marlin-dense-dequant-cublas & --marlin-dense-batch-decode
+        // (default off, validated, documented in ENGINE_USAGE, propagated to drafter).
+        assert!(!EngineConfig::default().options.marlin_dense_dequant_cublas);
+        assert!(!EngineConfig::default().options.marlin_dense_batch_decode);
+        for flag in [
+            "--marlin-dense-dequant-cublas",
+            "--marlin-dense-batch-decode",
+        ] {
+            assert!(
+                ENGINE_USAGE.lines().any(|line| {
+                    line.trim_start().starts_with(flag) && line.contains("default off")
+                }),
+                "{flag} missing from ENGINE_USAGE"
+            );
+        }
+        assert!(apply_all(&["--marlin-dense-batch-decode"]).is_err());
+        assert!(apply_all(&["--marlin-dense-dequant-cublas"]).is_err());
+        assert!(
+            apply_all(&[
+                "--w8a16-backend",
+                "marlin",
+                "--gemm",
+                "triton",
+                "--marlin-dense-dequant-cublas",
+            ])
+            .is_err()
+        );
+        let p1 = apply_all(&[
+            "--w8a16-backend",
+            "marlin",
+            "--gemm",
+            "cublas",
+            "--marlin-dense-dequant-cublas",
+            "--marlin-dense-batch-decode",
+        ])
+        .unwrap();
+        assert!(p1.options.marlin_dense_dequant_cublas);
+        assert!(p1.options.marlin_dense_batch_decode);
+        let p1_drafter = mtp_drafter_options(&p1, None, None, true);
+        assert!(p1_drafter.marlin_dense_dequant_cublas);
+        assert!(p1_drafter.marlin_dense_batch_decode);
 
         // Unit P14: default off, opt-in flag + optional qsa-prefill-cuda-kernels dir.
         assert!(!EngineConfig::default().options.qsa_prefill_fast);

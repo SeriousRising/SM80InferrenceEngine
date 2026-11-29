@@ -57,6 +57,27 @@ __device__ __forceinline__ uint32_t quantize_bf16_pair(uint32_t bits, float scal
   return lo | (static_cast<uint32_t>(hi) << 8);
 }
 
+__device__ __forceinline__ void dequant_u8b128_word_bf16x2(
+    uint32_t q, float scale_f32, uint32_t& lo_bf16x2, uint32_t& hi_bf16x2) {
+  // Byte layout from repack.cu (pack_idx = {0, 2, 1, 3}, tc_offsets = {0, 1, 8, 9}):
+  //   byte 0 -> k = tc_row + 0, byte 2 -> k = tc_row + 1  (lo pair)
+  //   byte 1 -> k = tc_row + 8, byte 3 -> k = tc_row + 9  (hi pair)
+  // int8 in [-127, 127] * BF16 scale is exact in FP32 (8+8=16 <= 24 mantissa bits),
+  // so __floats2bfloat162_rn matches BF16 round-to-nearest-even to 0 ULP.
+  const float f0 =
+      static_cast<float>(static_cast<int>(q & 0xffu) - 128) * scale_f32;
+  const float f1 =
+      static_cast<float>(static_cast<int>((q >> 16) & 0xffu) - 128) * scale_f32;
+  const float f2 =
+      static_cast<float>(static_cast<int>((q >> 8) & 0xffu) - 128) * scale_f32;
+  const float f3 =
+      static_cast<float>(static_cast<int>((q >> 24) & 0xffu) - 128) * scale_f32;
+  const nv_bfloat162 p0 = __floats2bfloat162_rn(f0, f1);
+  const nv_bfloat162 p1 = __floats2bfloat162_rn(f2, f3);
+  lo_bf16x2 = *reinterpret_cast<const uint32_t*>(&p0);
+  hi_bf16x2 = *reinterpret_cast<const uint32_t*>(&p1);
+}
+
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(128) void marlin_dense_quantize_bf16_rows(
@@ -368,4 +389,125 @@ extern "C" __global__ void marlin_dense_repack_u8(
     int size_k, int size_n) {
   marlin::gptq_marlin_repack_kernel<marlin::repack_threads, 8, false>(
       input, output, size_k, size_n);
+}
+
+// Wave P1a: Vectorized SM80 Marlin W8A16 -> row-major [size_n, size_k] BF16
+// dequantizer for prefill cuBLASLt dispatch.
+//
+// Grid: (size_n_padded / 64, div_ceil(size_k, 64), 1), Block: (128, 1, 1).
+// Each CTA processes one 64-column N-tile x up to four 16-row K-tiles (64 K).
+// Each of the 4 warps loads one 16x64 Marlin tile via two coalesced 512-byte
+// warp loads (uint4), transposes the 4x4 column/K-word group in-warp via
+// 4 butterfly __shfl_xor_sync instructions, dequantizes uint8b128 * BF16 scale
+// to 0-ULP BF16, stages into bank-conflict-free XOR-swizzled 8 KiB smem, and
+// all 128 threads write coalesced 128-byte rows to [size_n, size_k].
+extern "C" __global__ __launch_bounds__(128, 4) void marlin_dense_dequant_bf16_cuda(
+    const uint32_t* __restrict__ b_q_weight,
+    const uint16_t* __restrict__ scales,
+    uint16_t* __restrict__ output,
+    int size_n,
+    int size_k,
+    int size_n_padded) {
+  if (size_n <= 0 || size_k <= 0 || size_n_padded < size_n ||
+      (size_k % 16) != 0 || (size_n_padded % 64) != 0) {
+    return;
+  }
+  const int n_tiles = size_n_padded / 64;
+  const int k_tiles = size_k / 16;
+  const int n_tile = static_cast<int>(blockIdx.x);
+  const int k_chunk = static_cast<int>(blockIdx.y);
+  const int k_tile_base = k_chunk * 4;
+  if (n_tile >= n_tiles || k_tile_base >= k_tiles) {
+    return;
+  }
+  const int valid_k_tiles =
+      (k_tiles - k_tile_base) < 4 ? (k_tiles - k_tile_base) : 4;
+  const int n_base = n_tile * 64;
+
+  __shared__ uint4 sh_out[64][8];
+  __shared__ float sh_scales[64];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid < 64) {
+    // Exact involution inverse of scale_perm_single within each 32-col block.
+    const int perm_local =
+        (tid & 32) | ((tid & 6) << 2) | ((tid & 24) >> 2) | (tid & 1);
+    sh_scales[tid] = __uint_as_float(
+        static_cast<uint32_t>(scales[n_base + perm_local]) << 16);
+  }
+  __syncthreads();
+
+  const int warp_id = tid / 32;
+  const int lane = tid % 32;
+  if (warp_id < valid_k_tiles) {
+    const int kt = k_tile_base + warp_id;
+    const uint4* b_i4 = reinterpret_cast<const uint4*>(b_q_weight);
+    const size_t tile_i4_base =
+        (static_cast<size_t>(kt) * static_cast<size_t>(n_tiles) +
+         static_cast<size_t>(n_tile)) *
+        64;
+    const int r = (lane >> 1) & 3;
+    const int b0 = r & 1;
+    const int b1 = (r >> 1) & 1;
+    const int sg = lane & 1;
+    const int lane_tc_base = lane >> 3;
+
+#pragma unroll
+    for (int half_pass = 0; half_pass < 2; ++half_pass) {
+      const uint4 v = b_i4[tile_i4_base + half_pass * 32 + lane];
+      // Pass 1 (XOR 2): transpose bit 0 of (c, r).
+      const uint32_t s0 = b0 ? v.x : v.y;
+      const uint32_t s1 = b0 ? v.z : v.w;
+      const uint32_t r0 = __shfl_xor_sync(0xffffffffu, s0, 2);
+      const uint32_t r1 = __shfl_xor_sync(0xffffffffu, s1, 2);
+      const uint32_t p0 = b0 ? r0 : v.x;
+      const uint32_t p1 = b0 ? v.y : r0;
+      const uint32_t p2 = b0 ? r1 : v.z;
+      const uint32_t p3 = b0 ? v.w : r1;
+
+      // Pass 2 (XOR 4): transpose bit 1 of (c, r).
+      const uint32_t u0 = b1 ? p0 : p2;
+      const uint32_t u1 = b1 ? p1 : p3;
+      const uint32_t q0 = __shfl_xor_sync(0xffffffffu, u0, 4);
+      const uint32_t q1 = __shfl_xor_sync(0xffffffffu, u1, 4);
+      const uint32_t k0 = b1 ? q0 : p0;
+      const uint32_t k1 = b1 ? q1 : p1;
+      const uint32_t k2 = b1 ? p2 : q0;
+      const uint32_t k3 = b1 ? p3 : q1;
+
+      const int tc_col = lane_tc_base + half_pass * 4;
+      const int n_local = sg * 32 + r * 8 + tc_col;
+      const float s_f32 = sh_scales[n_local];
+
+      uint32_t lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
+      dequant_u8b128_word_bf16x2(k0, s_f32, lo0, hi0);
+      dequant_u8b128_word_bf16x2(k1, s_f32, lo1, hi1);
+      dequant_u8b128_word_bf16x2(k2, s_f32, lo2, hi2);
+      dequant_u8b128_word_bf16x2(k3, s_f32, lo3, hi3);
+
+      const int swz = (n_local >> 3) & 7;
+      sh_out[n_local][(warp_id * 2 + 0) ^ swz] = make_uint4(lo0, lo1, lo2, lo3);
+      sh_out[n_local][(warp_id * 2 + 1) ^ swz] = make_uint4(hi0, hi1, hi2, hi3);
+    }
+  }
+  __syncthreads();
+
+  const int valid_k_i4 = valid_k_tiles * 2;
+  const int row_base_in_tile = tid / 8;
+  const int col_i4 = tid % 8;
+  if (col_i4 < valid_k_i4) {
+    const size_t k_i4_stride = static_cast<size_t>(size_k / 8);
+    const size_t k_i4_col =
+        static_cast<size_t>(k_chunk) * 8 + static_cast<size_t>(col_i4);
+    uint4* out_i4 = reinterpret_cast<uint4*>(output);
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+      const int n_local = step * 16 + row_base_in_tile;
+      const int n = n_base + n_local;
+      if (n < size_n) {
+        out_i4[static_cast<size_t>(n) * k_i4_stride + k_i4_col] =
+            sh_out[n_local][col_i4 ^ ((n_local >> 3) & 7)];
+      }
+    }
+  }
 }

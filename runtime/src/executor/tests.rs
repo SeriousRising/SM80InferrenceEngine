@@ -20610,6 +20610,7 @@ fn load_validated_with_options_matches_load_with_options_on_mock_cuda() {
         &options,
         0.0,
         None,
+        None,
     )
     .unwrap();
     let uploads_b = mock::upload_contents();
@@ -20949,6 +20950,97 @@ pub(super) fn marlin_dense_kernels_with_sk4_decode() -> Directory {
         "sha256": dense_digest
     }));
     assert_eq!(entries.len(), 28);
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    dir
+}
+
+pub(super) fn marlin_dense_kernels_with_p1() -> Directory {
+    let dir = marlin_dense_kernels_with_sk4_decode();
+    let path = dir.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let dense_template = entries
+        .iter()
+        .find(|entry| entry["name"] == "marlin_dense_u8_m8_k128_n64_t128_s3")
+        .unwrap()
+        .clone();
+    let gemm_arguments = dense_template["arguments"].clone();
+    let dense_digest = dense_template["sha256"].clone();
+    let repack_digest = entries
+        .iter()
+        .find(|entry| entry["cubin"] == "repack.cubin")
+        .unwrap()["sha256"]
+        .clone();
+    for (name, k, n, m_blocks, shared) in [
+        ("marlin_dense_u8_m16_k64_n128_t128_s3", 64, 128, 1, 31_488),
+        ("marlin_dense_u8_m32_k64_n128_t128_s3", 64, 128, 2, 37_632),
+        ("marlin_dense_u8_m48_k64_n128_t128_s3", 64, 128, 3, 43_776),
+        (
+            "marlin_dense_u8_m16_k128_n64_t128_s3_sk4",
+            128,
+            64,
+            1,
+            37_248,
+        ),
+        (
+            "marlin_dense_u8_m32_k128_n64_t128_s3_sk4",
+            128,
+            64,
+            2,
+            49_536,
+        ),
+        (
+            "marlin_dense_u8_m48_k128_n64_t128_s3_sk4",
+            128,
+            64,
+            3,
+            61_824,
+        ),
+    ] {
+        entries.push(serde_json::json!({
+            "name": name,
+            "entry_symbol": name,
+            "arguments": gemm_arguments,
+            "hidden_arguments": [],
+            "constexprs": {
+                "M_BLOCK_8": 0,
+                "M_BLOCKS": m_blocks,
+                "THREAD_K": k,
+                "THREAD_N": n,
+                "THREADS": 128,
+                "STAGES": 3,
+                "PER_CHANNEL": 1
+            },
+            "num_warps": 4,
+            "num_stages": 3,
+            "shared_memory_bytes": shared,
+            "grid": "(1, 1, 1)",
+            "cubin": "marlin_dense.cubin",
+            "sha256": dense_digest
+        }));
+    }
+    entries.push(serde_json::json!({
+        "name": marlin_dense::DEQUANT_BF16,
+        "entry_symbol": marlin_dense::DEQUANT_BF16,
+        "arguments": [
+            {"name": "b_q_weight", "type": "*u8"},
+            {"name": "scales", "type": "*bf16"},
+            {"name": "output", "type": "*bf16"},
+            {"name": "size_n", "type": "i32"},
+            {"name": "size_k", "type": "i32"},
+            {"name": "size_n_padded", "type": "i32"}
+        ],
+        "hidden_arguments": [],
+        "constexprs": {},
+        "num_warps": 4,
+        "num_stages": 4,
+        "shared_memory_bytes": 0,
+        "grid": "(1, 1, 1)",
+        "cubin": "repack.cubin",
+        "sha256": repack_digest
+    }));
+    assert_eq!(entries.len(), 35);
     std::fs::write(&path, manifest.to_string()).unwrap();
     dir
 }
@@ -25985,8 +26077,17 @@ fn wave_q17_share_rank1_qsa_step_scratch_with_mtp_drafter() {
             .unwrap()
             .validate()
             .unwrap();
-        Layer0Executor::load_validated_impl(ctx, validated, &directory.0, false, opts, 0.0, shared)
-            .map(|(exec, _)| exec)
+        Layer0Executor::load_validated_impl(
+            ctx,
+            validated,
+            &directory.0,
+            false,
+            opts,
+            0.0,
+            shared,
+            None,
+        )
+        .map(|(exec, _)| exec)
     }
 
     // -------------------------------------------------------------------------

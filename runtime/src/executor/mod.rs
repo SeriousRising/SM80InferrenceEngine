@@ -1276,6 +1276,15 @@ pub struct ExecutorOptions {
     /// `Split-K=4` 3-stage SM80 `m8` decode tile (`(N / 64) * 4 = 160` CTAs for `N=2560`;
     /// bit-exact fixed reduction order; default off; 0 B extra VRAM).
     pub marlin_dense_sk4_decode: bool,
+    /// Wave P1a (`--marlin-dense-dequant-cublas`): opt-in prefill (`M >= 512`) lossless
+    /// `.marlin` -> BF16 dequantization (`marlin_dense_dequant_bf16_cuda`) + `cuBLASLt`
+    /// Tensor-Core BF16 GEMM using one reusable scratch buffer capped at `16384 * 2560 * 2 B`
+    /// (`80 MiB`/GPU when on, `0 B` when off; never dequants `lm_head` / `draft_head`; default off).
+    pub marlin_dense_dequant_cublas: bool,
+    /// Wave P1b (`--marlin-dense-batch-decode`): opt-in multi-CTA occupancy + coalesced
+    /// `Split-K=4` 3-stage SM80 batch-decode dispatch for `9 <= M <= 64` with exact per-kernel
+    /// shared memory (leaves `M <= 8` and `M > 64` untouched; `0 B` extra VRAM; default off).
+    pub marlin_dense_batch_decode: bool,
     /// Optional diagnostic override for `--marlin-dense-fast-decode`
     /// (`--marlin-dense-decode-config auto|NAME`).
     pub marlin_dense_decode_config: Option<String>,
@@ -1604,6 +1613,8 @@ impl Default for ExecutorOptions {
             marlin_dense_fast_decode: false,
             marlin_dense_n32_decode: false,
             marlin_dense_sk4_decode: false,
+            marlin_dense_dequant_cublas: false,
+            marlin_dense_batch_decode: false,
             marlin_dense_decode_config: None,
             w8a16_tuning: None,
             moe_tuning: None,
@@ -1805,6 +1816,14 @@ pub struct SharedQsaStepScratch<'ctx> {
     context_raw: usize,
     max_context: usize,
     max_flat_rows: usize,
+}
+
+/// Shareable handle to rank 1's Wave P1a `--marlin-dense-dequant-cublas` BF16
+/// scratch buffer, reused by the co-resident sequential GPU-1 MTP drafter so
+/// GPU 1 pays only ONE `80 MiB` buffer across rank 1 + drafter.
+pub(crate) struct SharedMarlinDequantScratch<'ctx> {
+    buffer: DeviceBuffer<'ctx, u16>,
+    context_raw: usize,
 }
 
 impl<'ctx> SharedQsaStepScratch<'ctx> {
@@ -3042,6 +3061,8 @@ struct GraphKey {
     marlin_dense_n32_decode: bool,
     /// Wave D8 (`--marlin-dense-sk4-decode`): coalesced N=64 Split-K=4 m8 decode mode.
     marlin_dense_sk4_decode: bool,
+    /// Wave P1b (`--marlin-dense-batch-decode`): M=9..64 multi-CTA + SK4 batch decode mode.
+    marlin_dense_batch_decode: bool,
 }
 
 /// Wave Q24 + Q29 (`--mtp-single-graph`): bucket key for a captured single-request chained
@@ -3063,6 +3084,7 @@ struct MtpChainGraphKey {
     marlin_dense_fast_decode: bool,
     marlin_dense_n32_decode: bool,
     marlin_dense_sk4_decode: bool,
+    marlin_dense_batch_decode: bool,
 }
 
 /// Maximum chained draft steps supported by `--mtp-single-graph` I/O buffers.
@@ -3715,6 +3737,24 @@ impl<'ctx> Layer0Executor<'ctx> {
         options: &ExecutorOptions,
         shared_qsa_step: Option<SharedQsaStepScratch<'ctx>>,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
+        Self::load_validated_with_shared_scratch(
+            ctx,
+            package,
+            kernels_dir,
+            options,
+            shared_qsa_step,
+            None,
+        )
+    }
+
+    pub(crate) fn load_validated_with_shared_scratch(
+        ctx: &'ctx Context,
+        package: ValidatedPackage<'_>,
+        kernels_dir: impl AsRef<Path>,
+        options: &ExecutorOptions,
+        shared_qsa_step: Option<SharedQsaStepScratch<'ctx>>,
+        shared_marlin_dequant: Option<SharedMarlinDequantScratch<'ctx>>,
+    ) -> Result<(Self, LoadTiming), ExecutorError> {
         Self::load_validated_impl(
             ctx,
             package,
@@ -3723,6 +3763,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             options,
             0.0,
             shared_qsa_step,
+            shared_marlin_dequant,
         )
     }
 
@@ -3762,9 +3803,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             options,
             package_validation_seconds,
             None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_validated_impl(
         ctx: &'ctx Context,
         package: ValidatedPackage<'_>,
@@ -3773,8 +3816,16 @@ impl<'ctx> Layer0Executor<'ctx> {
         options: &ExecutorOptions,
         package_validation_seconds: f64,
         shared_qsa_step: Option<SharedQsaStepScratch<'ctx>>,
+        shared_marlin_dequant: Option<SharedMarlinDequantScratch<'ctx>>,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
         ctx.make_current()?;
+        if let Some(shared) = shared_marlin_dequant.as_ref()
+            && shared.context_raw != ctx.raw_handle()
+        {
+            return Err(ExecutorError::InvalidBatch(
+                "shared Marlin dequant scratch belongs to a different CUDA context".to_owned(),
+            ));
+        }
         if let Some(shared) = shared_qsa_step.as_ref() {
             if !options.qwen_slim_scratch {
                 return Err(ExecutorError::InvalidBatch(
@@ -4292,6 +4343,25 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--marlin-dense-sk4-decode requires --w8a16-backend marlin".to_owned(),
             ));
         }
+        if options.marlin_dense_batch_decode
+            && !matches!(options.w8a16_backend, W8a16Backend::Marlin)
+        {
+            return Err(ExecutorError::Manifest(
+                "--marlin-dense-batch-decode requires --w8a16-backend marlin".to_owned(),
+            ));
+        }
+        if options.marlin_dense_dequant_cublas {
+            if !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
+                return Err(ExecutorError::Manifest(
+                    "--marlin-dense-dequant-cublas requires --w8a16-backend marlin".to_owned(),
+                ));
+            }
+            if matches!(options.gemm, GemmBackend::Triton) {
+                return Err(ExecutorError::Manifest(
+                    "--marlin-dense-dequant-cublas requires --gemm cublas".to_owned(),
+                ));
+            }
+        }
         if !options.marlin_dense_fast_decode && options.marlin_dense_decode_config.is_some() {
             return Err(ExecutorError::Manifest(
                 "--marlin-dense-decode-config requires --marlin-dense-fast-decode".to_owned(),
@@ -4478,13 +4548,61 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             0
         };
+        let marlin_dense_dequant_elems =
+            if options.marlin_dense_dequant_cublas && marlin_dense_sms.is_some() {
+                let mut max_elems = 0usize;
+                let gdn_layers = layers.iter().filter(|&&layer| !is_qsa(layer)).count();
+                if gdn_layers > 0 {
+                    let elems = marlin_dense::padded_n(QKVZ_WIDTH).saturating_mul(HIDDEN_SIZE);
+                    if elems <= marlin_dense::DEQUANT_CUBLAS_MAX_ELEMS {
+                        max_elems = max_elems.max(elems);
+                    }
+                }
+                for (_, n, k) in &int8_plan {
+                    let elems = marlin_dense::padded_n(*n).saturating_mul(*k);
+                    if elems <= marlin_dense::DEQUANT_CUBLAS_MAX_ELEMS {
+                        max_elems = max_elems.max(elems);
+                    }
+                }
+                for (_, n, k) in &mtp_fc_plan {
+                    let elems = marlin_dense::padded_n(*n).saturating_mul(*k);
+                    if elems <= marlin_dense::DEQUANT_CUBLAS_MAX_ELEMS {
+                        max_elems = max_elems.max(elems);
+                    }
+                }
+                if options.mtp_head && options.draft_head == DraftHead::W8a16 {
+                    let rows = match &options.draft_vocab {
+                        Some(vocab) => vocab.len(),
+                        None => VOCAB_SIZE,
+                    };
+                    if rows == marlin_dense::padded_n(rows) {
+                        let elems = rows.saturating_mul(HIDDEN_SIZE);
+                        if elems <= marlin_dense::DEQUANT_CUBLAS_MAX_ELEMS {
+                            max_elems = max_elems.max(elems);
+                        }
+                    }
+                }
+                max_elems
+            } else {
+                0
+            };
+        let marlin_dense_dequant_alloc_elems = if shared_marlin_dequant
+            .as_ref()
+            .is_some_and(|shared| shared.buffer.len() >= marlin_dense_dequant_elems)
+        {
+            0
+        } else {
+            marlin_dense_dequant_elems
+        };
         let marlin_dense_scratch = marlin_dense_sms
             .map(|sms| {
-                marlin_dense::MarlinDenseBackend::device_bytes_with_aux(
+                marlin_dense::MarlinDenseBackend::device_bytes_with_p1(
                     sms,
                     options.marlin_dense_tiles,
                     options.marlin_dense_fast_decode,
                     mtp_fc_overlap,
+                    options.marlin_dense_dequant_cublas,
+                    marlin_dense_dequant_alloc_elems,
                 )
             })
             .unwrap_or(0);
@@ -5551,7 +5669,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("marlin_dense")
             });
-            let backend = marlin_dense::MarlinDenseBackend::load_with_d8_options(
+            let backend = marlin_dense::MarlinDenseBackend::load_with_p1_options(
                 ctx,
                 &stream,
                 &directory,
@@ -5561,6 +5679,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 options.marlin_dense_n32_decode,
                 options.marlin_dense_sk4_decode,
                 mtp_fc_overlap,
+                options.marlin_dense_batch_decode,
+                options.marlin_dense_dequant_cublas,
+                marlin_dense_dequant_elems,
+                shared_marlin_dequant.map(|shared| shared.buffer),
             )?;
             for &layer in &layers {
                 if is_qsa(layer) {
@@ -6484,6 +6606,19 @@ impl<'ctx> Layer0Executor<'ctx> {
             context_raw: self.context.raw_handle(),
             max_context: qsa.max_context,
             max_flat_rows: self.max_flat_rows,
+        })
+    }
+
+    /// Exports rank 1's Wave P1a `--marlin-dense-dequant-cublas` reusable BF16 scratch
+    /// buffer for the co-resident sequential GPU-1 MTP drafter (`0 B` duplicate VRAM).
+    pub(crate) fn shared_marlin_dense_dequant_scratch(
+        &self,
+    ) -> Option<SharedMarlinDequantScratch<'ctx>> {
+        let dense = self.marlin_dense.as_ref()?;
+        let buf = dense.dequant_bf16_buffer()?;
+        Some(SharedMarlinDequantScratch {
+            buffer: buf.share(),
+            context_raw: self.context.raw_handle(),
         })
     }
 
@@ -9500,6 +9635,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .marlin_dense
                 .as_ref()
                 .is_some_and(|dense| dense.sk4_decode_enabled()),
+            marlin_dense_batch_decode: self
+                .marlin_dense
+                .as_ref()
+                .is_some_and(|dense| dense.batch_decode_enabled()),
         })
     }
 
@@ -10155,6 +10294,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .marlin_dense
                     .as_ref()
                     .is_some_and(|dense| dense.sk4_decode_enabled()),
+                marlin_dense_batch_decode: self
+                    .marlin_dense
+                    .as_ref()
+                    .is_some_and(|dense| dense.batch_decode_enabled()),
             };
             self.launch_mtp_chain_graphed(chain_key)?;
 
@@ -14632,6 +14775,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<(), ExecutorError> {
         self.launch_marlin_dense_gemm_on_offset_workspace(
             stream,
+            self.blas.as_ref().map(|(_, workspace)| workspace),
             dense,
             input,
             input_offset,
@@ -14649,6 +14793,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     fn launch_marlin_dense_gemm_on_offset_workspace(
         &self,
         stream: &Stream<'ctx>,
+        blas_workspace: Option<&DeviceBuffer<'ctx, u8>>,
         dense: &marlin_dense::MarlinDenseBackend<'ctx>,
         input: &DeviceBuffer<'ctx, u16>,
         input_offset: usize,
@@ -14660,6 +14805,54 @@ impl<'ctx> Layer0Executor<'ctx> {
         prob_k: u32,
         use_aux_workspace: bool,
     ) -> Result<(), ExecutorError> {
+        // Wave P1a (`--marlin-dense-dequant-cublas`): on eager prefill (`M >= 512`)
+        // when the projection fits the reusable BF16 scratch (`<= 80 MiB`, excluding
+        // `lm_head` / `draft_head`) and cuBLASLt is available, dequantize `.marlin`
+        // weights to BF16 (`0 ULP` exact) and run cuBLASLt BF16 Tensor-Core GEMM.
+        // Never runs on concurrent `use_aux_workspace` (`--mtp-fc-overlap`) or inside
+        // CUDA graphs (decode/verify max flat rows <= 128 < 512).
+        if !use_aux_workspace
+            && prob_m >= marlin_dense::DEQUANT_CUBLAS_MIN_M
+            && let Some(dequant_buf) = dense.dequant_bf16_buffer()
+            && (prob_n as usize)
+                .checked_mul(prob_k as usize)
+                .is_some_and(|elems| elems <= dequant_buf.len())
+            && let Some((blas, default_workspace)) = self.blas.as_ref()
+        {
+            let workspace = blas_workspace.unwrap_or(default_workspace);
+            self.timed_on(
+                stream,
+                || "marlin_dense_dequant_bf16_cuda".to_owned(),
+                || {
+                    dense.launch_dequant_bf16(
+                        stream,
+                        weight,
+                        scales,
+                        dequant_buf,
+                        prob_n,
+                        prob_k,
+                        marlin_dense::padded_n(prob_n as usize) as u32,
+                    )
+                },
+            )?;
+            return self.timed_on(
+                stream,
+                || "cublas_bf16_gemm".to_owned(),
+                || {
+                    Ok(blas.gemm_bf16_with_offsets(
+                        stream,
+                        workspace,
+                        input,
+                        dequant_buf,
+                        output,
+                        [input_offset, 0],
+                        prob_m,
+                        prob_n,
+                        prob_k,
+                    )?)
+                },
+            );
+        }
         // One call per split block (marlin_dense::split_m: <=16 rows
         // narrow, upstream marlin_mm's 64-row slots wide); at
         // prob_m <= 16 this is exactly the single Unit ZZ launch.
@@ -14725,6 +14918,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<bool, ExecutorError> {
         self.try_launch_int8_projection_on_workspace(
             stream,
+            self.blas.as_ref().map(|(_, workspace)| workspace),
             input,
             input_offset,
             weight,
@@ -14740,6 +14934,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     fn try_launch_int8_projection_on_workspace(
         &self,
         stream: &Stream<'ctx>,
+        blas_workspace: Option<&DeviceBuffer<'ctx, u8>>,
         input: &DeviceBuffer<'ctx, u16>,
         input_offset: usize,
         weight: &str,
@@ -14767,6 +14962,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let repacked_scale = format!("{scale_name}{}", marlin_dense::REPACKED_SUFFIX);
                 self.launch_marlin_dense_gemm_on_offset_workspace(
                     stream,
+                    blas_workspace,
                     dense,
                     input,
                     input_offset,
@@ -14799,8 +14995,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let repacked_scale = format!("{scale_name}{}", marlin_dense::REPACKED_SUFFIX);
                 let padded = marlin_dense::padded_n(n as usize);
                 if padded == n as usize {
-                    self.launch_marlin_dense_gemm_on_offset(
+                    self.launch_marlin_dense_gemm_on_offset_workspace(
                         stream,
+                        blas_workspace,
                         dense,
                         input,
                         input_offset,
@@ -14810,6 +15007,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         m,
                         n,
                         k,
+                        false,
                     )?;
                     return Ok(true);
                 }
@@ -14818,8 +15016,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .int8_padded_output
                     .as_ref()
                     .expect("int8 padded output scratch allocated");
-                self.launch_marlin_dense_gemm_on_offset(
+                self.launch_marlin_dense_gemm_on_offset_workspace(
                     stream,
+                    blas_workspace,
                     dense,
                     input,
                     input_offset,
@@ -14829,6 +15028,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     m,
                     padded as u32,
                     k,
+                    false,
                 )?;
                 stream.copy_device_strided(
                     padded_buf, 0, padded, output, 0, n as usize, n as usize, m as usize,
@@ -14989,6 +15189,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<(), ExecutorError> {
         if self.try_launch_int8_projection_on_workspace(
             stream,
+            blas_workspace,
             input,
             0,
             weight,

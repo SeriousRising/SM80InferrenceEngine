@@ -5832,3 +5832,422 @@ fn wave_d12_fast_presence_topk20_dispatches_graphs_avoids_double_penalty_and_fal
         );
     }
 }
+
+#[test]
+fn wave_p1_marlin_dense_dequant_cublas_and_batch_decode() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let dense_p1 = marlin_dense_kernels_with_p1();
+
+    // 0. Both Wave P1 flags are strictly opt-in (default = false).
+    assert!(!ExecutorOptions::default().marlin_dense_dequant_cublas);
+    assert!(!ExecutorOptions::default().marlin_dense_batch_decode);
+
+    let base_opts = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_p1.0.clone()),
+        marlin_dense_tiles: MarlinDenseTiles::Wide,
+        int8_projections: vec![Int8ProjectionFamily::GdnOut],
+        int8_projections_replace: true,
+        max_step_tokens: Some(512),
+        ..ExecutorOptions::default()
+    };
+
+    // 1. Option validation: both require W8a16Backend::Marlin; dequant-cublas also requires cuBLASLt.
+    assert!(matches!(
+        load_with(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                w8a16_backend: W8a16Backend::Triton,
+                int8_projections: Vec::new(),
+                int8_projections_replace: false,
+                marlin_dense_batch_decode: true,
+                ..base_opts.clone()
+            }
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--marlin-dense-batch-decode")
+    ));
+    assert!(matches!(
+        load_with(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                w8a16_backend: W8a16Backend::Triton,
+                int8_projections: Vec::new(),
+                int8_projections_replace: false,
+                marlin_dense_dequant_cublas: true,
+                ..base_opts.clone()
+            }
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--marlin-dense-dequant-cublas")
+    ));
+    assert!(matches!(
+        load_with(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                gemm: GemmBackend::Triton,
+                marlin_dense_dequant_cublas: true,
+                ..base_opts.clone()
+            }
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--marlin-dense-dequant-cublas")
+    ));
+
+    // 2. VRAM budget accounting:
+    //    - batch_decode alone adds 0 B.
+    //    - dequant_cublas on a GDN rank adds exactly 16384 * 2560 * 2 B (80 MiB).
+    let mut off_exec = load_with(&ctx, &package, &directory, &base_opts).unwrap();
+    let mut batch_only_exec = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            marlin_dense_batch_decode: true,
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        batch_only_exec.footprint().step_scratch,
+        off_exec.footprint().step_scratch,
+        "--marlin-dense-batch-decode must add 0 B scratch VRAM"
+    );
+
+    let mut p1_exec = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            marlin_dense_dequant_cublas: true,
+            marlin_dense_batch_decode: true,
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        p1_exec.footprint().step_scratch - off_exec.footprint().step_scratch,
+        16_384 * 2_560 * 2,
+        "--marlin-dense-dequant-cublas on GDN rank must add exactly 80 MiB scratch VRAM"
+    );
+
+    // 3. Co-resident MTP drafter shares Rank 1's 80 MiB scratch buffer (0 B extra VRAM!).
+    let (glue_dir, records) = mtp_glue_directory_with(true);
+    let mtp_package = mtp_package_with_fc_weights(&records);
+    let qsa = qsa_kernels();
+    let mtp_base = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        mtp_fc_w8a16: true,
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_p1.0.clone()),
+        marlin_dense_tiles: MarlinDenseTiles::Wide,
+        ..ple_options(&mtp_package, &glue_dir)
+    };
+    let mtp_off = load_range(&ctx, &mtp_package, &directory, &mtp_base).unwrap();
+    let mtp_standalone = load_range(
+        &ctx,
+        &mtp_package,
+        &directory,
+        &ExecutorOptions {
+            marlin_dense_dequant_cublas: true,
+            marlin_dense_batch_decode: true,
+            ..mtp_base.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        mtp_standalone.footprint().step_scratch - mtp_off.footprint().step_scratch,
+        2_560 * 2_560 * 2,
+        "standalone MTP drafter dequant scratch must size to 2560*2560*2 (12.5 MiB)"
+    );
+    let shared_scratch = p1_exec
+        .shared_marlin_dense_dequant_scratch()
+        .expect("Rank 1 exposes reusable dequant scratch");
+    let (mtp_shared, _) = Layer0Executor::load_validated_impl(
+        &ctx,
+        ExecutionPackage::parse(&mtp_package)
+            .unwrap()
+            .validate()
+            .unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            marlin_dense_dequant_cublas: true,
+            marlin_dense_batch_decode: true,
+            ..mtp_base
+        },
+        0.0,
+        None,
+        Some(shared_scratch),
+    )
+    .unwrap();
+    assert_eq!(
+        mtp_shared.footprint().step_scratch,
+        mtp_off.footprint().step_scratch,
+        "shared MTP drafter dequant scratch must add 0 B VRAM on top of Rank 1"
+    );
+    assert_eq!(
+        mtp_shared
+            .marlin_dense
+            .as_ref()
+            .unwrap()
+            .dequant_bf16_buffer()
+            .unwrap()
+            .raw_address(),
+        p1_exec
+            .marlin_dense
+            .as_ref()
+            .unwrap()
+            .dequant_bf16_buffer()
+            .unwrap()
+            .raw_address(),
+        "MTP drafter must reuse Rank 1's exact dequant_bf16 device pointer"
+    );
+
+    // 4. Wave P1a dispatch at M=512 prefill: dequant + cuBLASLt on in_proj_qkvz and gdn_out,
+    //    zero marlin_dense_u8_* launches; OFF keeps marlin_dense_u8_* with zero dequant launches.
+    let req_p1 = p1_exec.acquire().unwrap();
+    p1_exec.initialize_fresh(req_p1).unwrap();
+    mock::clear_launches();
+    let _ = p1_exec.bench_step_prefill(&[decode(req_p1, 512)]).unwrap();
+    let p1_prefill = mock::launches();
+    let dequant_launches: Vec<_> = p1_prefill
+        .iter()
+        .filter(|l| l.name == marlin_dense::DEQUANT_BF16)
+        .collect();
+    assert_eq!(
+        dequant_launches.len(),
+        2,
+        "M=512 GDN layer must dequant in_proj_qkvz and gdn_out: {dequant_launches:?}"
+    );
+    assert_eq!(dequant_launches[0].grid, [16_384 / 64, 2_560 / 64, 1]);
+    assert_eq!(dequant_launches[0].block, [128, 1, 1]);
+    assert_eq!(dequant_launches[1].grid, [2_560 / 64, 6_144 / 64, 1]);
+    assert_eq!(dequant_launches[1].block, [128, 1, 1]);
+    assert!(
+        p1_prefill
+            .iter()
+            .all(|l| !l.name.starts_with("marlin_dense_u8_")),
+        "M=512 with P1a on GDN layer must route all Marlin dense GEMMs via dequant+cuBLASLt"
+    );
+
+    let req_off = off_exec.acquire().unwrap();
+    off_exec.initialize_fresh(req_off).unwrap();
+    mock::clear_launches();
+    let _ = off_exec
+        .bench_step_prefill(&[decode(req_off, 512)])
+        .unwrap();
+    let off_prefill = mock::launches();
+    assert!(
+        off_prefill
+            .iter()
+            .all(|l| l.name != marlin_dense::DEQUANT_BF16),
+        "M=512 with P1a OFF must never launch marlin_dense_dequant_bf16_cuda"
+    );
+    assert!(
+        off_prefill
+            .iter()
+            .any(|l| l.name.starts_with("marlin_dense_u8_")),
+        "M=512 with P1a OFF must run Marlin dense GEMM"
+    );
+
+    // 5. Wave P1b dispatch at M=16 (9..=64): multi-CTA s3 on wide in_proj_qkvz and sk4 on gdn_out.
+    let req_m16 = batch_only_exec.acquire().unwrap();
+    batch_only_exec.initialize_fresh(req_m16).unwrap();
+    mock::clear_launches();
+    let _ = batch_only_exec
+        .bench_step_prefill(&[decode(req_m16, 16)])
+        .unwrap();
+    let m16_launches: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name.starts_with("marlin_dense_u8_"))
+        .collect();
+    assert_eq!(
+        m16_launches.len(),
+        2,
+        "expected 2 Marlin dense launches at M=16"
+    );
+    assert_eq!(m16_launches[0].name, "marlin_dense_u8_m16_k64_n128_t128_s3");
+    assert_eq!(m16_launches[0].grid, [128, 1, 1]);
+    assert_eq!(m16_launches[0].shared_memory_bytes, 31_488);
+    assert_eq!(
+        m16_launches[1].name,
+        "marlin_dense_u8_m16_k128_n64_t128_s3_sk4"
+    );
+    assert_eq!(m16_launches[1].grid, [160, 1, 1]);
+    assert_eq!(m16_launches[1].shared_memory_bytes, 37_248);
+
+    // 6. M <= 8 (M=1 decode and M=6 verify) dispatch is bit-exact untouched when P1b is enabled vs disabled.
+    let mut off_m8_exec = load_with(&ctx, &package, &directory, &base_opts).unwrap();
+    let mut p1b_m8_exec = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            marlin_dense_batch_decode: true,
+            ..base_opts
+        },
+    )
+    .unwrap();
+    let req_off = off_m8_exec.acquire().unwrap();
+    off_m8_exec.initialize_fresh(req_off).unwrap();
+    let req_p1b = p1b_m8_exec.acquire().unwrap();
+    p1b_m8_exec.initialize_fresh(req_p1b).unwrap();
+
+    // M = 1 (c1 decode)
+    mock::clear_launches();
+    let _ = off_m8_exec.step(&[decode(req_off, 1)]).unwrap();
+    let off_m1: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name.starts_with("marlin_dense_u8_"))
+        .map(|l| (l.name, l.grid, l.block, l.shared_memory_bytes))
+        .collect();
+    mock::clear_launches();
+    let _ = p1b_m8_exec.step(&[decode(req_p1b, 1)]).unwrap();
+    let p1b_m1: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name.starts_with("marlin_dense_u8_"))
+        .map(|l| (l.name, l.grid, l.block, l.shared_memory_bytes))
+        .collect();
+    assert!(!off_m1.is_empty());
+    assert_eq!(
+        p1b_m1, off_m1,
+        "M=1 decode dispatch must remain bit-exact identical with --marlin-dense-batch-decode"
+    );
+
+    // M = 6 (<= 8 verify)
+    let req_off_m6 = off_m8_exec.acquire().unwrap();
+    off_m8_exec.initialize_fresh(req_off_m6).unwrap();
+    let req_p1b_m6 = p1b_m8_exec.acquire().unwrap();
+    p1b_m8_exec.initialize_fresh(req_p1b_m6).unwrap();
+    mock::clear_launches();
+    let _ = off_m8_exec
+        .bench_step_prefill(&[decode(req_off_m6, 6)])
+        .unwrap();
+    let off_m6: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name.starts_with("marlin_dense_u8_"))
+        .map(|l| (l.name, l.grid, l.block, l.shared_memory_bytes))
+        .collect();
+    mock::clear_launches();
+    let _ = p1b_m8_exec
+        .bench_step_prefill(&[decode(req_p1b_m6, 6)])
+        .unwrap();
+    let p1b_m6: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name.starts_with("marlin_dense_u8_"))
+        .map(|l| (l.name, l.grid, l.block, l.shared_memory_bytes))
+        .collect();
+    assert!(!off_m6.is_empty());
+    assert_eq!(
+        p1b_m6, off_m6,
+        "M=6 (<= 8) dispatch must remain bit-exact identical with --marlin-dense-batch-decode"
+    );
+
+    // 7. lm_head (248320 x 2560 > 80 MiB cap) is NEVER dequantized by P1a even at M >= 512.
+    let weights_dir = Directory::new();
+    let first_word = [0u8, 0u8];
+    std::fs::write(weights_dir.0.join("lm_head.bin"), first_word).unwrap();
+    let lm_head_bytes = (VOCAB_SIZE * HIDDEN_SIZE * 2) as u64;
+    let zero_tail = lm_head_bytes - first_word.len() as u64;
+    let mut head_tensors: Vec<_> = TENSOR_SPECS
+        .iter()
+        .map(|spec| {
+            (
+                format!("layers.47.{}", spec.name),
+                spec.dtype,
+                vec![1],
+                vec![0; spec.dtype.byte_width() as usize],
+            )
+        })
+        .collect();
+    for spec in HEAD_TENSOR_SPECS {
+        if spec.name == "lm_head.weight" {
+            continue;
+        }
+        head_tensors.push((
+            spec.name.to_owned(),
+            spec.dtype,
+            vec![1],
+            vec![0; spec.dtype.byte_width() as usize],
+        ));
+    }
+    let head_pkg = build_package(
+        &head_tensors,
+        &[
+            "shape gdn_decode 47 1 16 4".to_owned(),
+            format!(
+                "device_tensor lm_head.weight bf16 {VOCAB_SIZE},{HIDDEN_SIZE} row-major 1 {zero_tail}"
+            ),
+            format!(
+                "device_range lm_head.weight lm_head.bin 0 {} {}",
+                first_word.len(),
+                digest_hex(sha256(&first_word).as_bytes())
+            ),
+            "provenance lm_head.weight host-copy synthetic.source".to_owned(),
+        ],
+    );
+    let head_opts = ExecutorOptions {
+        final_head: true,
+        host_dir: Some(weights_dir.0.clone()),
+        gemm: GemmBackend::MockCublas,
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_p1.0.clone()),
+        marlin_dense_tiles: MarlinDenseTiles::Wide,
+        marlin_dense_dequant_cublas: true,
+        int8_projections: vec![Int8ProjectionFamily::LmHead],
+        int8_projections_replace: true,
+        max_step_tokens: Some(512),
+        ..ExecutorOptions::default()
+    };
+    let (head_opts, _) = open_host_tensors(&head_pkg, &head_opts).unwrap();
+    let head_exec = load_with(&ctx, &head_pkg, &directory, &head_opts).unwrap();
+    assert_eq!(
+        head_exec
+            .marlin_dense
+            .as_ref()
+            .unwrap()
+            .dequant_bf16_buffer()
+            .unwrap()
+            .len(),
+        16_384 * 2_560,
+        "lm_head must never expand the 80 MiB dequant scratch cap"
+    );
+    mock::clear_launches();
+    let handled = head_exec
+        .try_launch_int8_projection_on(
+            &head_exec.stream,
+            &head_exec.scratch.normed,
+            0,
+            "lm_head.weight",
+            &head_exec.scratch.head_logits,
+            512,
+            VOCAB_SIZE as u32,
+            HIDDEN_SIZE as u32,
+        )
+        .unwrap();
+    assert!(handled, "lm_head must dispatch via int8 Marlin projection");
+    let head_launches = mock::launches();
+    assert!(
+        head_launches
+            .iter()
+            .all(|l| l.name != marlin_dense::DEQUANT_BF16),
+        "lm_head (248320 x 2560 > 80 MiB) must NEVER dequantize via P1a: {head_launches:?}"
+    );
+    assert!(
+        head_launches
+            .iter()
+            .any(|l| l.name.starts_with("marlin_dense_u8_") && l.arguments[10] == VOCAB_SIZE as u64),
+        "lm_head must remain on Marlin dense GEMM"
+    );
+}

@@ -56,3 +56,10 @@ MARLIN_DENSE_U8_N32_S3_ENTRY(marlin_dense_u8_m16_k128_n32_t128_s3, 128, 1, false
 MARLIN_DENSE_U8_N32_S3_ENTRY(marlin_dense_u8_m32_k128_n32_t128_s3, 128, 2, false, 2)
 // Wave D8: 3-stage SM80 coalesced N=64 parallel self-cleaning Split-K=4 m8 decode tile (160 CTAs for N=2560).
 MARLIN_DENSE_U8_N64_SK4_S3_ENTRY(marlin_dense_u8_m8_k128_n64_t128_s3_sk4, 128, 1, true, 4, 4)
+// Wave P1b: 3-stage SM80 M=9..48 multi-CTA batch-decode tiles (zero-lock k64_n128 + Split-K=4 k128_n64).
+MARLIN_DENSE_U8_S3_ENTRY(marlin_dense_u8_m16_k64_n128_t128_s3, 128, 1, 8, 4, false, 2)
+MARLIN_DENSE_U8_S3_ENTRY(marlin_dense_u8_m32_k64_n128_t128_s3, 128, 2, 8, 4, false, 2)
+MARLIN_DENSE_U8_S3_ENTRY(marlin_dense_u8_m48_k64_n128_t128_s3, 128, 3, 8, 4, false, 2)
+MARLIN_DENSE_U8_N64_SK4_S3_ENTRY(marlin_dense_u8_m16_k128_n64_t128_s3_sk4, 128, 1, false, 4, 2)
+MARLIN_DENSE_U8_N64_SK4_S3_ENTRY(marlin_dense_u8_m32_k128_n64_t128_s3_sk4, 128, 2, false, 4, 2)
+MARLIN_DENSE_U8_N64_SK4_S3_ENTRY(marlin_dense_u8_m48_k128_n64_t128_s3_sk4, 128, 3, false, 4, 2)
