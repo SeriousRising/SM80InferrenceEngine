@@ -155,7 +155,7 @@ pub struct EngineConfig {
     /// `--mtp-tree`: opt-in 100% lossless M<=8 MTP tree speculation for solo `c1`
     /// decode (default off; 0 B extra VRAM when off, < 1 MiB/card when on).
     pub mtp_tree: bool,
-    /// `--mtp-tree-topology MODE`: preset tree topology (`adaptive|deep-asym|fork2|bal2|wide3|bush|chain`;
+    /// `--mtp-tree-topology MODE`: preset tree topology (`adaptive|deep-asym|fork2|bal2|wide3|bush|fork5|chain`;
     /// default `adaptive`; requires `--mtp-tree`).
     pub mtp_tree_topology: Option<MtpTreeTopology>,
     /// `--mtp-tree-branch-threshold FLOAT`: root top-1 confidence threshold in `(0, 1]` below
@@ -4789,7 +4789,7 @@ pub struct BatchedMtpBackend {
     /// `c1 -> c2+` primary-chain truncation, admit, or release.
     pending_slot_tree: [Option<(TreeSpec, TreeProposals)>; MAX_REQUESTS],
     /// Per-slot acceptance EMA gating `--mtp-tree-topology adaptive` (`Linear` single-graph
-    /// when high-acceptance vs `Bush`/`Fork5` tree when low-acceptance).
+    /// when high-acceptance vs `Fork5` tree when low-acceptance).
     tree_ema: [Option<TreeAdaptiveEma>; MAX_REQUESTS],
     /// Telemetry counters for `--mtp-tree` rounds and non-primary-chain branch hits since the
     /// last acceptance log interval.
