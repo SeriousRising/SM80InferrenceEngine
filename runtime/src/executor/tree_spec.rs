@@ -186,15 +186,10 @@ impl TreeSpec {
 
     /// Context-aware branching tree used once the rolling acceptance EMA enters the
     /// low-acceptance regime under `--mtp-tree-topology adaptive`:
-    /// - `< 32k`: `Bush` (`M = 8`, `max_depth = 3`, 2 frontier calls, `1.57 ms` draft)
-    /// - `>= 32k`: `Fork5` (`M = 5`, `max_depth = 3`, 2 tiny `M = 1` frontier calls,
-    ///   preserving `M = 5` QSA verify latency)
-    pub fn select_for_adaptive_tree(context_len: usize) -> Self {
-        if context_len >= TREE_DEEP_CONTEXT_THRESHOLD {
-            Self::preset(MtpTreeTopology::Fork5)
-        } else {
-            Self::preset(MtpTreeTopology::Bush)
-        }
+    /// `Fork5` (`M = 5`, `[-1, 0, 1, 2, 0]`, `max_depth = 3`, 2 tiny `M = 1` frontier calls),
+    /// which stays inside the `M <= 5` stream-fused HC fast path (`11.9 ms` verify, `1.51 ms` draft).
+    pub fn select_for_adaptive_tree(_context_len: usize) -> Self {
+        Self::preset(MtpTreeTopology::Fork5)
     }
 
     /// Choose the active `TreeSpec` for a round given root confidence and context length.

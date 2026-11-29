@@ -4676,21 +4676,27 @@ impl Default for C1AdaptiveEma {
 ///
 /// Keeps high-acceptance solo rounds (Greedy Code/Math/JSON, structured Sampled) on `v14`'s
 /// exact `--mtp-single-graph` linear fast path (`0.00 ms` overhead, 100% bit-exact) and
-/// switches to branching tree drafting (`Bush` at `< 32k`, `Fork5` at `>= 32k`) once rolling
-/// acceptance falls below `enter_tree`, exiting back to linear above `exit_tree`.
+/// switches to `Fork5` (`M = 5`, `11.9 ms` verify, `1.51 ms` draft) at short context (`< 32k`)
+/// once smoothed acceptance falls below `enter_tree` after `MIN_ROUNDS` warmup rounds.
+/// Deep context (`>= 32k`) stays on `v14`'s `M = 5` single-graph `k = 4` path.
+/// Uses right-censored ceiling credit (`accepted == max_depth -> 4.5`) in tree mode so
+/// structured passages inside a request exit promptly back to `k = 7` linear drafting.
 #[derive(Clone, Copy, Debug)]
 struct TreeAdaptiveEma {
     ema: f64,
     enter_tree: f64,
     exit_tree: f64,
+    rounds: u32,
     use_tree: bool,
 }
 
 impl TreeAdaptiveEma {
-    const ALPHA: f64 = 0.25;
+    const ALPHA: f64 = 0.15;
     const INITIAL_EMA: f64 = 3.5;
-    const DEFAULT_ENTER_TREE: f64 = 2.15;
+    const DEFAULT_ENTER_TREE: f64 = 2.00;
     const HYSTERESIS: f64 = 0.40;
+    const MIN_ROUNDS: u32 = 4;
+    const CENSORED_CEILING_CREDIT: f64 = 4.5;
 
     fn new(branch_threshold: f32) -> Self {
         let scale = (f64::from(branch_threshold) / 0.80).clamp(0.25, 1.50);
@@ -4699,17 +4705,23 @@ impl TreeAdaptiveEma {
             ema: Self::INITIAL_EMA,
             enter_tree,
             exit_tree: enter_tree + Self::HYSTERESIS,
+            rounds: 0,
             use_tree: false,
         }
     }
 
-    fn observe(&mut self, accepted: usize) {
-        self.ema = (1.0 - Self::ALPHA) * self.ema + Self::ALPHA * (accepted as f64);
+    fn observe(&mut self, accepted: usize, tree_max_depth: Option<usize>) {
+        self.rounds = self.rounds.saturating_add(1);
+        let sample = match tree_max_depth {
+            Some(max_d) if accepted >= max_d => Self::CENSORED_CEILING_CREDIT,
+            _ => accepted as f64,
+        };
+        self.ema = (1.0 - Self::ALPHA) * self.ema + Self::ALPHA * sample;
         if self.use_tree {
             if self.ema > self.exit_tree {
                 self.use_tree = false;
             }
-        } else if self.ema < self.enter_tree {
+        } else if self.rounds >= Self::MIN_ROUNDS && self.ema < self.enter_tree {
             self.use_tree = true;
         }
     }
@@ -5114,21 +5126,36 @@ impl BatchedMtpBackend {
         self
     }
 
-    fn observe_tree_ema(&mut self, slot_idx: usize, accepted: usize) {
+    fn observe_tree_ema(
+        &mut self,
+        slot_idx: usize,
+        accepted: usize,
+        tree_max_depth: Option<usize>,
+    ) {
         if self.mtp_tree.enabled && self.mtp_tree.topology == MtpTreeTopology::Adaptive {
             let thr = self.mtp_tree.branch_threshold;
             let ema = self.tree_ema[slot_idx].get_or_insert_with(|| TreeAdaptiveEma::new(thr));
-            ema.observe(accepted);
+            ema.observe(accepted, tree_max_depth);
         }
     }
 
-    fn should_draft_tree(&self, slot_idx: usize) -> bool {
+    fn should_draft_tree(&self, slot: BatchedMtpSlot) -> bool {
         if !self.mtp_tree.enabled {
             return false;
         }
+        let slot_idx = slot.target.rank0.slot_index();
         match self.mtp_tree.topology {
             MtpTreeTopology::Chain => false,
-            MtpTreeTopology::Adaptive => self.tree_ema[slot_idx].is_some_and(|e| e.use_tree()),
+            MtpTreeTopology::Adaptive => {
+                // At deep context (`>= 32k`), `v14`'s `--mtp-c1-deep-drafts 4` already hits
+                // `M = 5` with a single-graph 1.53 ms draft; keep deep context on that path.
+                if self.solo_slot_position(Some(slot_idx))
+                    >= crate::executor::tree_spec::TREE_DEEP_CONTEXT_THRESHOLD
+                {
+                    return false;
+                }
+                self.tree_ema[slot_idx].is_some_and(|e| e.use_tree())
+            }
             _ => true,
         }
     }
@@ -5792,7 +5819,11 @@ impl BatchBackend for BatchedMtpBackend {
                     ema.observe(outcome.accepted_drafts);
                 }
                 if self.live_slots <= 1 {
-                    self.observe_tree_ema(slot_idx, outcome.accepted_drafts);
+                    self.observe_tree_ema(
+                        slot_idx,
+                        outcome.accepted_drafts,
+                        Some(tree.max_depth()),
+                    );
                 }
                 let draft_count = self.active_draft_count_for(1, Some(*slot));
                 let mut next_drafts = Vec::new();
@@ -5810,7 +5841,7 @@ impl BatchBackend for BatchedMtpBackend {
                             tokens: vec![bonus],
                         }]);
                     }
-                    let draft_as_tree = self.live_slots <= 1 && self.should_draft_tree(slot_idx);
+                    let draft_as_tree = self.live_slots <= 1 && self.should_draft_tree(*slot);
                     let mut flush_r0 = || -> Result<(), crate::executor::ExecutorError> {
                         deferred_commit_r0_seconds +=
                             self.generator.flush_deferred_rank0_commit()?;
@@ -5969,7 +6000,7 @@ impl BatchBackend for BatchedMtpBackend {
         }
         if self.mtp_tree.enabled && self.live_slots <= 1 && effective_inputs.len() == 1 {
             let idx = effective_inputs[0].0.target.rank0.slot_index();
-            self.observe_tree_ema(idx, verified[0].accepted.count);
+            self.observe_tree_ema(idx, verified[0].accepted.count, None);
         }
         let draft_count = self.active_draft_count_for(
             effective_inputs.len(),
@@ -5984,7 +6015,7 @@ impl BatchBackend for BatchedMtpBackend {
             if self.mtp_tree.enabled
                 && effective_inputs.len() == 1
                 && self.live_slots <= 1
-                && self.should_draft_tree(effective_inputs[0].0.target.rank0.slot_index())
+                && self.should_draft_tree(effective_inputs[0].0)
             {
                 let slot = effective_inputs[0].0;
                 let slot_idx = slot.target.rank0.slot_index();
