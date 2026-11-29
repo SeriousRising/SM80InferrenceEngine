@@ -510,13 +510,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let mtp = drafts;
             let mtp_c1_drafts = arguments.engine.mtp_c1_drafts;
             let mtp_c1_adaptive_ema = arguments.engine.mtp_c1_adaptive_ema;
+            let mtp_c1_deep_drafts = arguments.engine.mtp_c1_deep_drafts;
+            let mtp_c1_deep_context = arguments.engine.effective_mtp_c1_deep_context();
             let adaptive_mtp = arguments.engine.adaptive_mtp_config();
             let prefill_overlap = arguments.engine.pp_overlap_prefill;
             let slots = arguments.engine.slots();
             eprintln!(
                 "batched serving: dp {dp}, up to {max_batch} concurrent requests/replica, overlap prefill {prefill_overlap}, overlap mixed {overlap_mixed_turns}, MTP/DSpark drafts {mtp}{}, adaptive MTP {}{}, pipeline MTP {pipeline_mtp}, rebalance groups {rebalance_groups}, prefix cache {prefix_cache}",
                 mtp_c1_drafts
-                    .map(|c1| if mtp_c1_adaptive_ema {
+                    .map(|c1| if let Some(deep) = mtp_c1_deep_drafts {
+                        format!(" (c1={c1}, deep={deep}@{mtp_c1_deep_context})")
+                    } else if mtp_c1_adaptive_ema {
                         format!(" (c1={c1}, ema)")
                     } else {
                         format!(" (c1={c1})")
@@ -550,6 +554,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                         mtp,
                                         c1_draft_count: mtp_c1_drafts,
                                         c1_adaptive_ema: mtp_c1_adaptive_ema,
+                                        c1_deep_drafts: mtp_c1_deep_drafts,
+                                        c1_deep_context: mtp_c1_deep_context,
                                         adaptive_mtp,
                                         draft_sampling,
                                         mtp_pipeline: pipeline_mtp,
@@ -787,7 +793,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
             config.mtp,
             config
                 .mtp_c1_drafts
-                .map(|c1| if config.mtp_c1_adaptive_ema {
+                .map(|c1| if let Some(deep) = config.mtp_c1_deep_drafts {
+                    format!(
+                        " (c1={c1}, deep={deep}@{})",
+                        config.effective_mtp_c1_deep_context()
+                    )
+                } else if config.mtp_c1_adaptive_ema {
                     format!(" (c1={c1}, ema)")
                 } else {
                     format!(" (c1={c1})")

@@ -30021,7 +30021,7 @@ fn qwen_fused_mlp_tc_validates_zero_vram_and_dispatches_only_fused_mlp_m1_to_8()
     let fused_out_ptr = tc_executor.scratch.small_gemm_fused.address();
 
     // Decode M = 1, 5 (generation) and M = 7, 8 (verify/prefill): dispatches
-    // bf16_gemm_tc_m8_n16_cuda ONLY on fused_mlp (N=1800 >= 1600 -> 113 CTAs)!
+    // wave-balanced bf16_gemm_tc_m8_n8_cuda ONLY on fused_mlp (N=1800 -> 225 CTAs)!
     for (m, is_gen) in [(1u32, true), (5, true), (7, false), (8, false)] {
         let req = tc_executor.acquire().unwrap();
         mock::clear_launches();
@@ -30046,8 +30046,8 @@ fn qwen_fused_mlp_tc_validates_zero_vram_and_dispatches_only_fused_mlp_m1_to_8()
             "M={m}: expected exactly 1 bf16_gemm_tc_m8 launch (fused_mlp only)"
         );
         let launch = &tc_launches[0];
-        assert_eq!(launch.name, small_gemm_cuda::TC_M8_N16_KERNEL);
-        assert_eq!(launch.grid, [113, 1, 1]);
+        assert_eq!(launch.name, small_gemm_cuda::TC_M8_N8_KERNEL);
+        assert_eq!(launch.grid, [225, 1, 1]);
         assert_eq!(launch.block, [128, 1, 1]);
         assert_eq!(launch.shared_memory_bytes, 0);
         assert_eq!(launch.arguments[1], fused_weight_ptr);
@@ -30105,7 +30105,7 @@ fn qwen_fused_mlp_tc_validates_zero_vram_and_dispatches_only_fused_mlp_m1_to_8()
         "M=16 prefill fused_mlp must dispatch on cuBLASLt"
     );
 
-    // Non-zero-copy-overlap (`launch_fused_mlp`) path also dispatches bf16_gemm_tc_m8_n16_cuda at M <= 8.
+    // Non-zero-copy-overlap (`launch_fused_mlp`) path also dispatches bf16_gemm_tc_m8_n8_cuda at M <= 8.
     let (mut standard_tc, _) = Layer0Executor::load_timed_impl(
         &ctx,
         ExecutionPackage::parse(&package).unwrap(),
@@ -30127,10 +30127,10 @@ fn qwen_fused_mlp_tc_validates_zero_vram_and_dispatches_only_fused_mlp_m1_to_8()
         .unwrap();
     let std_tc: Vec<_> = mock::launches()
         .into_iter()
-        .filter(|l| l.name == small_gemm_cuda::TC_M8_N16_KERNEL)
+        .filter(|l| l.name == small_gemm_cuda::TC_M8_N8_KERNEL)
         .collect();
     assert_eq!(std_tc.len(), 1);
-    assert_eq!(std_tc[0].grid, [113, 1, 1]);
+    assert_eq!(std_tc[0].grid, [225, 1, 1]);
     assert_eq!(
         std_tc[0].arguments[3..],
         [
@@ -30464,6 +30464,332 @@ fn wave_d10d_batched_mtp_backend_pipelined_c1_adaptive_ema() {
     assert_eq!(drained_c2[0].1.next_drafts.len(), 4);
     backend.release(slot_1).unwrap();
     backend.release(slot_2).unwrap();
+}
+
+#[test]
+fn wave_d13b_batched_mtp_backend_c1_deep_drafts() {
+    use crate::serve::engine::{BatchBackend, BatchPrefillInput, BatchedMtpBackend};
+
+    mock::reset();
+    let k8_layer0 = kernels_with_k8();
+    let k8_gdn_cuda = gdn_cuda_kernels_k8();
+    let qsa_dir = qsa_kernels();
+    let embed_dir = embedding_directory();
+    let r0_pkg = hybrid_package_through(23, true);
+    let r1_pkg = rank1_package();
+    let (glue_dir, glue_records) = mtp_glue_directory();
+    let mtp_pkg = mtp_package(&glue_records);
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+
+    let make_backend = |c1_drafts: Option<usize>,
+                        deep_drafts: Option<usize>,
+                        deep_context: usize|
+     -> Result<BatchedMtpBackend, String> {
+        let r0 = load_range(
+            ctx0,
+            &r0_pkg,
+            &k8_layer0,
+            &ExecutorOptions {
+                pipeline_payload: true,
+                gdn_kernels: GdnKernels::CudaWarp,
+                gdn_decode_fast: true,
+                gdn_cuda_kernels: Some(k8_gdn_cuda.0.clone()),
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                max_context: Some(256),
+                slots: Some(4),
+                max_decode_tokens: Some(8),
+                ..ple_options(&r0_pkg, &embed_dir)
+            },
+        )
+        .unwrap();
+        let r1 = load_range(
+            ctx1,
+            &r1_pkg,
+            &k8_layer0,
+            &ExecutorOptions {
+                final_head: true,
+                head_multi: true,
+                gdn_kernels: GdnKernels::CudaWarp,
+                gdn_decode_fast: true,
+                gdn_cuda_kernels: Some(k8_gdn_cuda.0.clone()),
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                max_context: Some(256),
+                slots: Some(4),
+                max_decode_tokens: Some(8),
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        let d_opts = ExecutorOptions {
+            mtp_head: true,
+            external_lm_head: true,
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            ..ple_options(&mtp_pkg, &glue_dir)
+        };
+        let d_host = d_opts.host_tensors.clone().unwrap();
+        let mut d_exec = load_range(ctx1, &mtp_pkg, &k8_layer0, &d_opts).unwrap();
+        d_exec
+            .install_shared_lm_head(r1.shared_lm_head().unwrap())
+            .unwrap();
+        let drafter = super::mtp::BatchedMtpDrafter::new(d_exec, d_host).unwrap();
+        let mut generator = generate::BatchedGenerator::new(r0, r1).unwrap();
+        generator.set_overlap_prefill(true).unwrap();
+
+        Ok(BatchedMtpBackend::new(generator, drafter, 4)?
+            .with_c1_draft_count(c1_drafts)?
+            .with_c1_deep_drafts(deep_drafts, deep_context)?
+            .with_pipeline_mtp(true))
+    };
+
+    // Builder validation: requires c1_draft_count, 1 <= deep <= c1, deep_context >= 1,
+    // and rejects combining with c1_adaptive_ema.
+    assert!(make_backend(None, Some(4), 24).is_err());
+    assert!(make_backend(Some(7), Some(0), 24).is_err());
+    assert!(make_backend(Some(6), Some(7), 24).is_err());
+    assert!(make_backend(Some(7), Some(4), 0).is_err());
+    assert!(
+        make_backend(Some(7), Some(4), 24)
+            .unwrap()
+            .with_c1_adaptive_ema(true)
+            .is_err()
+    );
+
+    let make_verify_rows = |drafts: &[i32], want_accept: usize| -> Vec<i32> {
+        let k = drafts.len();
+        let acc = want_accept.min(k);
+        let mut rows = vec![0i32; k + 1];
+        rows[..acc].copy_from_slice(&drafts[..acc]);
+        rows[acc] = if acc < k {
+            (drafts[acc] + 1) & 7
+        } else {
+            (drafts[k - 1] + 3) & 7
+        };
+        rows
+    };
+
+    let mut backend = make_backend(Some(7), Some(4), 24).unwrap();
+    assert!(backend.mtp_pipeline_enabled());
+    assert!(backend.prefill_overlap_enabled());
+    assert!(backend.variable_draft_lengths());
+
+    // (1) Short solo c1 (prompt=4 < 24): stays on c1_drafts=7 across prefill + pipelined decode,
+    //     then crosses threshold=24 mid-generation and transitions cleanly 7 -> 4 without
+    //     breaking in-flight PendingVerify::rows - 1!
+    let slot_short = backend.admit().unwrap();
+    let (mut tok_s, mut drafts_s) = backend
+        .prefill_chunk_mtp(slot_short, &[1, 2, 3, 4], None, true)
+        .unwrap();
+    assert_eq!(drafts_s.len(), 7, "short solo c1 prefill must draft k=7");
+
+    let mut verified_lens = Vec::new();
+    let mut drafted_lens = Vec::new();
+    // Run 6 pipelined rounds accepting 4 drafts (+1 bonus = 5 tokens/round):
+    // pos advances 4 -> 9 -> 14 -> 19 -> 24 -> 29 -> 34.
+    for _ in 0..6 {
+        let staged_len = drafts_s.len();
+        let want_acc = 4.min(staged_len);
+        let fill = backend
+            .mtp_round_pipelined(&[(slot_short, i64::from(tok_s), drafts_s.clone())], &[])
+            .unwrap();
+        assert!(fill.is_empty());
+        assert!(backend.mtp_pipeline_pending());
+
+        let before = backend.stats();
+        let verify_rows = make_verify_rows(&drafts_s, want_acc);
+        queue_verify_argmax(backend.generator(), &verify_rows);
+        let out = backend
+            .mtp_round_pipelined(&[(slot_short, i64::from(tok_s), drafts_s.clone())], &[])
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, slot_short);
+        assert_eq!(out[0].1.accepted, want_acc);
+        let after = backend.stats();
+        assert_eq!(
+            (after.drafted_tokens - before.drafted_tokens) as usize,
+            staged_len,
+            "mid-generation transition must verify exact staged PendingVerify::rows - 1"
+        );
+        verified_lens.push(staged_len);
+        drafted_lens.push(out[0].1.next_drafts.len());
+        tok_s = *out[0].1.emitted.last().unwrap();
+        drafts_s = out[0].1.next_drafts.clone();
+    }
+    assert_eq!(verified_lens[0], 7);
+    assert_eq!(verified_lens[1], 7);
+    assert_eq!(verified_lens[2], 7);
+    assert_eq!(
+        *drafted_lens.last().unwrap(),
+        4,
+        "after crossing threshold=24 solo c1 must draft k=4, got {drafted_lens:?}"
+    );
+    assert!(
+        verified_lens.contains(&7) && verified_lens.contains(&4),
+        "crossing run must verify both k=7 (before) and k=4 (after), got {verified_lens:?}"
+    );
+    let first_deep = drafted_lens
+        .iter()
+        .position(|&k| k == 4)
+        .expect("must transition to deep drafts k=4");
+    assert!(
+        drafted_lens[..first_deep].iter().all(|&k| k == 7)
+            && drafted_lens[first_deep..].iter().all(|&k| k == 4),
+        "transition must be monotonic 7 -> 4 with zero bouncing: {drafted_lens:?}"
+    );
+    backend.release(slot_short).unwrap();
+
+    // (2) Deep solo c1 (prompt=24 >= 24) via prefill_chunk_mtp:
+    //     immediately drafts k=4 right from post-prefill (ZERO wasted k=7 rounds!)
+    //     and stays on k=4 across pipelined decode + mtp_pipeline_drain.
+    let slot_deep = backend.admit().unwrap();
+    let deep_prompt: Vec<i64> = (1..=24).map(|i| (i % 7) + 1).collect();
+    let (mut tok_d, mut drafts_d) = backend
+        .prefill_chunk_mtp(slot_deep, &deep_prompt, None, true)
+        .unwrap();
+    assert_eq!(
+        drafts_d.len(),
+        4,
+        "deep solo c1 prefill_chunk_mtp must immediately draft k=4 (zero wasted k=7 rounds)"
+    );
+    for _ in 0..2 {
+        let fill = backend
+            .mtp_round_pipelined(&[(slot_deep, i64::from(tok_d), drafts_d.clone())], &[])
+            .unwrap();
+        assert!(fill.is_empty());
+        queue_verify_argmax(backend.generator(), &make_verify_rows(&drafts_d, 2));
+        let out = backend
+            .mtp_round_pipelined(&[(slot_deep, i64::from(tok_d), drafts_d.clone())], &[])
+            .unwrap();
+        assert_eq!(out[0].1.next_drafts.len(), 4);
+        tok_d = *out[0].1.emitted.last().unwrap();
+        drafts_d = out[0].1.next_drafts.clone();
+    }
+    let fill = backend
+        .mtp_round_pipelined(&[(slot_deep, i64::from(tok_d), drafts_d.clone())], &[])
+        .unwrap();
+    assert!(fill.is_empty());
+    queue_verify_argmax(backend.generator(), &make_verify_rows(&drafts_d, 1));
+    let drained_d = backend.mtp_pipeline_drain().unwrap();
+    assert_eq!(drained_d.len(), 1);
+    assert_eq!(
+        drained_d[0].1.next_drafts.len(),
+        4,
+        "deep solo c1 mtp_pipeline_drain must stay on k=4"
+    );
+    backend.release(slot_deep).unwrap();
+
+    // (3) Deep solo c1 via overlapped prefill (prefill_overlapped_with_hint + prefill_drain):
+    //     2 chunks of 14 tokens (total 28 >= 24) -> prefill_drain MUST immediately see
+    //     post-prefill pos=28 >= 24 and draft k=4 on round 1!
+    let slot_ov = backend.admit().unwrap();
+    let chunk0: Vec<i64> = (1..=14).map(|i| (i % 7) + 1).collect();
+    let chunk1: Vec<i64> = (15..=28).map(|i| (i % 7) + 1).collect();
+    backend
+        .prefill_overlapped_with_hint(
+            &[BatchPrefillInput {
+                slot: slot_ov,
+                token_ids: &chunk0,
+                next_first: Some(chunk1[0]),
+                want_drafts: false,
+            }],
+            false,
+            Some((slot_ov, &chunk1)),
+        )
+        .unwrap();
+    backend
+        .prefill_overlapped_with_hint(
+            &[BatchPrefillInput {
+                slot: slot_ov,
+                token_ids: &chunk1,
+                next_first: None,
+                want_drafts: true,
+            }],
+            false,
+            None,
+        )
+        .unwrap();
+    let ov_outcomes = backend.prefill_drain().unwrap();
+    assert_eq!(ov_outcomes.len(), 1);
+    assert_eq!(
+        ov_outcomes[0].drafts.len(),
+        4,
+        "overlapped prefill_drain on deep solo c1 must immediately draft k=4 with zero wasted k=7 rounds"
+    );
+    backend.release(slot_ov).unwrap();
+
+    // (4) c2+ stays 100% untouched on draft_count=4 (use deep_drafts=3 != 4 != 7 to prove
+    //     c2+ ignores both c1_drafts=7 and c1_deep_drafts=3 at short AND deep positions!).
+    let mut backend_c2 = make_backend(Some(7), Some(3), 16).unwrap();
+    let slot_1 = backend_c2.admit().unwrap();
+    let slot_2 = backend_c2.admit().unwrap();
+    let short_p = [1i64, 2, 3, 4];
+    let deep_p: Vec<i64> = (1..=20).map(|i| (i % 7) + 1).collect();
+    let (mut tok_1, mut drafts_1) = backend_c2
+        .prefill_chunk_mtp(slot_1, &short_p, None, true)
+        .unwrap();
+    let (mut tok_2, mut drafts_2) = backend_c2
+        .prefill_chunk_mtp(slot_2, &deep_p, None, true)
+        .unwrap();
+    assert_eq!(drafts_1.len(), 4, "c2 short prefill must stay on mtp=4");
+    assert_eq!(drafts_2.len(), 4, "c2 deep prefill must stay on mtp=4");
+
+    let fill = backend_c2
+        .mtp_round_pipelined(
+            &[
+                (slot_1, i64::from(tok_1), drafts_1.clone()),
+                (slot_2, i64::from(tok_2), drafts_2.clone()),
+            ],
+            &[],
+        )
+        .unwrap();
+    assert!(fill.is_empty());
+    for want_acc in [3usize, 1usize] {
+        let staged = if backend_c2.mtp_pipeline_pending_contains(slot_1) {
+            &drafts_1
+        } else {
+            &drafts_2
+        };
+        queue_verify_argmax(backend_c2.generator(), &make_verify_rows(staged, want_acc));
+        let out = backend_c2
+            .mtp_round_pipelined(
+                &[
+                    (slot_1, i64::from(tok_1), drafts_1.clone()),
+                    (slot_2, i64::from(tok_2), drafts_2.clone()),
+                ],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].1.next_drafts.len(),
+            4,
+            "c2+ pipelined step must stay untouched on draft_count=4"
+        );
+        if out[0].0 == slot_1 {
+            tok_1 = *out[0].1.emitted.last().unwrap();
+            drafts_1 = out[0].1.next_drafts.clone();
+        } else {
+            assert_eq!(out[0].0, slot_2);
+            tok_2 = *out[0].1.emitted.last().unwrap();
+            drafts_2 = out[0].1.next_drafts.clone();
+        }
+    }
+    let staged = if backend_c2.mtp_pipeline_pending_contains(slot_1) {
+        &drafts_1
+    } else {
+        &drafts_2
+    };
+    queue_verify_argmax(backend_c2.generator(), &make_verify_rows(staged, 2));
+    let drained_c2 = backend_c2.mtp_pipeline_drain().unwrap();
+    assert_eq!(drained_c2.len(), 1);
+    assert_eq!(drained_c2[0].1.next_drafts.len(), 4);
+    backend_c2.release(slot_1).unwrap();
+    backend_c2.release(slot_2).unwrap();
 }
 
 #[test]

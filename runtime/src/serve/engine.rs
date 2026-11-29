@@ -46,6 +46,11 @@ use super::tokenizer::{DEFAULT_READ_TIMEOUT, TokenizerCommand};
 use super::tool_calls::{HeaderIds, forced_next};
 use crate::executor::sample::{Proposal, Sampling, draft, verify};
 
+/// Default context position threshold for `--mtp-c1-deep-drafts` (Wave D13b):
+/// 32,768 tokens (8,192 QSA compressed blocks), where linear `M * ctx` scoring
+/// and attention cost begins to dominate solo `c1` verify latency.
+pub const DEFAULT_MTP_C1_DEEP_CONTEXT: usize = 32_768;
+
 /// Every engine flag shared by `sm80-generate` and `sm80-serve`.
 #[derive(Clone)]
 pub struct EngineConfig {
@@ -68,6 +73,14 @@ pub struct EngineConfig {
     /// hysteresis buckets (`Low = 4` below `2.45`, `High = c1_drafts` above `2.65`).
     /// Requires `--mtp-c1-drafts >= 6`; default off.
     pub mtp_c1_adaptive_ema: bool,
+    /// Wave D13b (`--mtp-c1-deep-drafts N`): deterministic solo `c1` draft width once the solo
+    /// slot's context position reaches `mtp_c1_deep_context` (default `32_768`).
+    /// Requires `--mtp` and `--mtp-c1-drafts` with `1 <= N <= mtp_c1_drafts`; cannot combine with
+    /// `--mtp-c1-adaptive-ema`; default `None` (off).
+    pub mtp_c1_deep_drafts: Option<usize>,
+    /// Wave D13b (`--mtp-c1-deep-context POS`): context position threshold for
+    /// `--mtp-c1-deep-drafts` (default `32_768`, requires `--mtp-c1-deep-drafts`, must be `>= 1`).
+    pub mtp_c1_deep_context: Option<usize>,
     /// Single-GPU Inkling-2 target package (`--package PATH`, shape `inkling2_loop`).
     pub package: Option<PathBuf>,
     /// Optional Inkling-2 DSpark drafter package (`--dspark-package PATH`, shape `inkling2_dspark`).
@@ -212,6 +225,8 @@ impl Default for EngineConfig {
             mtp: 0,
             mtp_c1_drafts: None,
             mtp_c1_adaptive_ema: false,
+            mtp_c1_deep_drafts: None,
+            mtp_c1_deep_context: None,
             package: None,
             dspark_package: None,
             dspark_drafts: None,
@@ -393,6 +408,8 @@ pub const ENGINE_USAGE: &str = "\
  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=7, default off; >4 requires --gdn-kernels cuda-* --gdn-decode-fast and k8 kernels; docs/mtp.md)\n\
  --mtp-c1-drafts N            batch-aware Qwen 3.8 c1 MTP draft width (1..=7; requires --mtp; drafts N at c1 and --mtp at c2+, default off)\n\
  --mtp-c1-adaptive-ema        Wave D10d/D11c opt-in host-EMA adaptive c1 draft length (alpha=0.25, init=4.0, 2-bucket 2.45/2.65 -> 4/c1_drafts; requires --mtp-c1-drafts >= 6; 0 B VRAM; default off)\n\
+ --mtp-c1-deep-drafts N       Wave D13b opt-in deterministic deep-context solo c1 draft width once slot position >= --mtp-c1-deep-context (1..=--mtp-c1-drafts; requires --mtp and --mtp-c1-drafts; incompatible with --mtp-c1-adaptive-ema; 0 B VRAM; default off)\n\
+ --mtp-c1-deep-context POS    context position threshold for --mtp-c1-deep-drafts (default 32768; >= 1; requires --mtp-c1-deep-drafts)\n\
  --adaptive-mtp               confidence-adaptive uniform-batch MTP early-exit (SpecDec++/SVIP; requires --mtp >= 2; default off)\n\
  --adaptive-mtp-threshold P   cumulative draft confidence threshold in (0, 1) (default 0.35; requires --adaptive-mtp)\n\
  --adaptive-mtp-min-drafts K  minimum draft tokens before adaptive early-exit (1..=--mtp, default 1; requires --adaptive-mtp)\n\
@@ -672,6 +689,8 @@ impl EngineConfig {
             | "--prefill-chunk"
             | "--mtp"
             | "--mtp-c1-drafts"
+            | "--mtp-c1-deep-drafts"
+            | "--mtp-c1-deep-context"
             | "--adaptive-mtp-threshold"
             | "--adaptive-mtp-min-drafts"
             | "--adaptive-mtp-min-batch"
@@ -799,6 +818,26 @@ impl EngineConfig {
                         .ok_or_else(|| {
                             format!("--mtp-c1-drafts must be in 1..={MAX_EXTENDED_DRAFTS}")
                         })?,
+                )
+            }
+            "--mtp-c1-deep-drafts" => {
+                self.mtp_c1_deep_drafts = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|count| (1..=MAX_EXTENDED_DRAFTS).contains(count))
+                        .ok_or_else(|| {
+                            format!("--mtp-c1-deep-drafts must be in 1..={MAX_EXTENDED_DRAFTS}")
+                        })?,
+                )
+            }
+            "--mtp-c1-deep-context" => {
+                self.mtp_c1_deep_context = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|pos| *pos >= 1)
+                        .ok_or_else(|| "--mtp-c1-deep-context must be 1 or more".to_owned())?,
                 )
             }
             "--adaptive-mtp-threshold" => {
@@ -1065,6 +1104,37 @@ impl EngineConfig {
             }
             if self.mtp_c1_drafts.is_none_or(|c1| c1 < 6) {
                 return Err("--mtp-c1-adaptive-ema requires --mtp-c1-drafts 6 or more".to_owned());
+            }
+        }
+        if self.mtp_c1_deep_context.is_some() && self.mtp_c1_deep_drafts.is_none() {
+            return Err("--mtp-c1-deep-context requires --mtp-c1-deep-drafts".to_owned());
+        }
+        if let Some(pos) = self.mtp_c1_deep_context
+            && pos == 0
+        {
+            return Err("--mtp-c1-deep-context must be 1 or more".to_owned());
+        }
+        if let Some(deep) = self.mtp_c1_deep_drafts {
+            if inkling2 {
+                return Err(
+                    "--mtp-c1-deep-drafts is only supported on Qwen 3.8 (not Inkling-2)".to_owned(),
+                );
+            }
+            if self.mtp == 0 {
+                return Err("--mtp-c1-deep-drafts requires --mtp".to_owned());
+            }
+            let Some(c1) = self.mtp_c1_drafts else {
+                return Err("--mtp-c1-deep-drafts requires --mtp-c1-drafts".to_owned());
+            };
+            if deep == 0 || deep > c1 {
+                return Err(format!(
+                    "--mtp-c1-deep-drafts must be in 1..={c1}, got {deep}"
+                ));
+            }
+            if self.mtp_c1_adaptive_ema {
+                return Err(
+                    "--mtp-c1-deep-drafts cannot be combined with --mtp-c1-adaptive-ema".to_owned(),
+                );
             }
         }
 
@@ -1766,7 +1836,9 @@ impl EngineConfig {
         } else if self.mtp == 0 {
             0
         } else {
-            self.mtp.min(self.mtp_c1_drafts.unwrap_or(self.mtp))
+            self.mtp
+                .min(self.mtp_c1_drafts.unwrap_or(self.mtp))
+                .min(self.mtp_c1_deep_drafts.unwrap_or(self.mtp))
         };
         if self.adaptive_mtp && drafts < 2 {
             return Err(if inkling2 {
@@ -1776,7 +1848,11 @@ impl EngineConfig {
             });
         }
         if self.adaptive_mtp && min_active_drafts < 2 {
-            return Err("--adaptive-mtp requires --mtp-c1-drafts 2 or more".to_owned());
+            return Err(if self.mtp_c1_deep_drafts.is_some_and(|d| d < 2) {
+                "--adaptive-mtp requires --mtp-c1-deep-drafts 2 or more".to_owned()
+            } else {
+                "--adaptive-mtp requires --mtp-c1-drafts 2 or more".to_owned()
+            });
         }
         if let Some(min_drafts) = self.adaptive_mtp_min_drafts
             && min_drafts > min_active_drafts
@@ -1987,6 +2063,12 @@ impl EngineConfig {
         } else {
             self.mtp_c1_drafts.unwrap_or(self.mtp)
         }
+    }
+
+    /// Context position threshold for `--mtp-c1-deep-drafts` (default `32_768`).
+    pub fn effective_mtp_c1_deep_context(&self) -> usize {
+        self.mtp_c1_deep_context
+            .unwrap_or(DEFAULT_MTP_C1_DEEP_CONTEXT)
     }
 
     pub fn cublaslt_library(&self) -> Option<&Path> {
@@ -4335,6 +4417,10 @@ pub struct BatchedMtpBackend {
     /// Wave D10d / Wave D11c (`--mtp-c1-adaptive-ema`): pure-host per-request rolling EMA
     /// 2-bucket adaptive `c1` draft length (`4` / `c1_draft_count`). Default off.
     c1_adaptive_ema: bool,
+    /// Wave D13b (`--mtp-c1-deep-drafts` / `--mtp-c1-deep-context`): deterministic solo `c1`
+    /// draft width once the solo slot's context position reaches `c1_deep_context`. Default off.
+    c1_deep_drafts: Option<usize>,
+    c1_deep_context: usize,
     /// Per-slot EMA state, indexed by target rank-0 slot index, reset on admit/release.
     c1_ema: [Option<C1AdaptiveEma>; MAX_REQUESTS],
     stats: MtpAcceptanceStats,
@@ -4423,6 +4509,8 @@ impl BatchedMtpBackend {
             draft_count,
             c1_draft_count: None,
             c1_adaptive_ema: false,
+            c1_deep_drafts: None,
+            c1_deep_context: DEFAULT_MTP_C1_DEEP_CONTEXT,
             c1_ema: [None; MAX_REQUESTS],
             stats: MtpAcceptanceStats::default(),
             logged_stats: MtpAcceptanceStats::default(),
@@ -4470,18 +4558,84 @@ impl BatchedMtpBackend {
         if enabled && self.c1_draft_count.is_none_or(|c1| c1 < 6) {
             return Err("--mtp-c1-adaptive-ema requires --mtp-c1-drafts 6 or more".to_owned());
         }
+        if enabled && self.c1_deep_drafts.is_some() {
+            return Err(
+                "--mtp-c1-deep-drafts cannot be combined with --mtp-c1-adaptive-ema".to_owned(),
+            );
+        }
         self.c1_adaptive_ema = enabled;
         Ok(self)
     }
 
-    /// Active draft width for the next drafting step: `c1_draft_count` (or host-EMA bucket
-    /// when `--mtp-c1-adaptive-ema` is on) when only one request is live and the batch has
+    /// Sets the deterministic context-position thresholded deep-context solo `c1` draft width
+    /// (`--mtp-c1-deep-drafts` / `--mtp-c1-deep-context`, Wave D13b).
+    /// When `c1_deep_drafts` is `Some(deep)`, solo `c1` requests whose context position
+    /// (`committed_position + 1`) reaches `c1_deep_context` draft `deep` tokens instead of
+    /// `c1_draft_count`. Requires `c1_draft_count`, `1 <= deep <= c1_draft_count`,
+    /// `c1_deep_context >= 1`, and cannot be combined with `c1_adaptive_ema`.
+    pub fn with_c1_deep_drafts(
+        mut self,
+        c1_deep_drafts: Option<usize>,
+        c1_deep_context: usize,
+    ) -> Result<Self, String> {
+        if let Some(deep) = c1_deep_drafts {
+            let Some(c1) = self.c1_draft_count else {
+                return Err("--mtp-c1-deep-drafts requires --mtp-c1-drafts".to_owned());
+            };
+            if deep == 0 || deep > c1 {
+                return Err(format!(
+                    "--mtp-c1-deep-drafts must be in 1..={c1}, got {deep}"
+                ));
+            }
+            if c1_deep_context == 0 {
+                return Err("--mtp-c1-deep-context must be 1 or more".to_owned());
+            }
+            if self.c1_adaptive_ema {
+                return Err(
+                    "--mtp-c1-deep-drafts cannot be combined with --mtp-c1-adaptive-ema".to_owned(),
+                );
+            }
+            if let Some(adaptive) = self.drafter.adaptive_mtp()
+                && adaptive.applies_to_batch(1)
+            {
+                adaptive.validate(deep).map_err(|error| error.to_string())?;
+            }
+        }
+        self.c1_deep_drafts = c1_deep_drafts;
+        self.c1_deep_context = c1_deep_context;
+        Ok(self)
+    }
+
+    /// Queries the active solo slot's authoritative context position (`committed_position + 1`,
+    /// i.e., committed token count / next token's 0-based position) directly from `generator`.
+    fn solo_slot_position(&self, solo_slot_index: Option<usize>) -> usize {
+        let rank0_request = solo_slot_index
+            .and_then(|idx| self.groups[idx].map(|(request, _)| request))
+            .or_else(|| {
+                self.groups
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map(|(request, _)| *request)
+            });
+        let Some(request) = rank0_request else {
+            return 0;
+        };
+        self.generator
+            .rank0_committed_position(request)
+            .ok()
+            .map_or(0, |pos| (pos + 1).max(0) as usize)
+    }
+
+    /// Active draft width for the next drafting step: `c1_draft_count` (or `c1_deep_drafts`
+    /// once solo slot context position `>= c1_deep_context`, or host-EMA bucket when
+    /// `--mtp-c1-adaptive-ema` is on) when only one request is live and the batch has
     /// at most one request, otherwise `draft_count`.
     ///
     /// Pipelined invariant: this width ONLY controls the `draft_count` for the NEXT round's
     /// draft launch (`drafter.draft_next_round` / `absorb_prefill`). Any in-flight staged
     /// round always verifies against its own staged `PendingVerify::rows - 1` (`drafts.len()`),
-    /// so an EMA bucket transition mid-pipeline cannot mismatch in-flight drafted vs verified
+    /// so a policy transition mid-pipeline cannot mismatch in-flight drafted vs verified
     /// token counts.
     fn active_draft_count_for_slots(&self, slots: &[BatchedMtpSlot]) -> usize {
         self.active_draft_count_for(slots.len(), (slots.len() == 1).then(|| slots[0]))
@@ -4501,7 +4655,13 @@ impl BatchedMtpBackend {
     ) -> usize {
         if self.live_slots <= 1 && batch_len <= 1 {
             let base = self.c1_draft_count.unwrap_or(self.draft_count);
-            if self.c1_adaptive_ema {
+            if let Some(deep_drafts) = self.c1_deep_drafts {
+                if self.solo_slot_position(solo_slot_index) >= self.c1_deep_context {
+                    deep_drafts
+                } else {
+                    base
+                }
+            } else if self.c1_adaptive_ema {
                 let ema = solo_slot_index
                     .and_then(|idx| self.c1_ema[idx])
                     .or_else(|| self.c1_ema.iter().flatten().copied().next())
@@ -4531,6 +4691,11 @@ impl BatchedMtpBackend {
                 && adaptive.applies_to_batch(1)
             {
                 adaptive.validate(c1).map_err(|error| error.to_string())?;
+            }
+            if let Some(deep) = self.c1_deep_drafts
+                && adaptive.applies_to_batch(1)
+            {
+                adaptive.validate(deep).map_err(|error| error.to_string())?;
             }
         }
         self.drafter
@@ -4857,6 +5022,7 @@ impl BatchBackend for BatchedMtpBackend {
         self.adaptive_mtp_enabled()
             || self.c1_draft_count.is_some_and(|c1| c1 != self.draft_count)
             || self.c1_adaptive_ema
+            || self.c1_deep_drafts.is_some()
     }
 
     fn prefill_chunk_mtp(
@@ -7481,6 +7647,10 @@ pub fn native_batched_engine(
             let backend = BatchedMtpBackend::new(generator, drafter, config.mtp)?
                 .with_c1_draft_count(config.mtp_c1_drafts)?
                 .with_c1_adaptive_ema(config.mtp_c1_adaptive_ema)?
+                .with_c1_deep_drafts(
+                    config.mtp_c1_deep_drafts,
+                    config.effective_mtp_c1_deep_context(),
+                )?
                 .with_pipeline_mtp(pipeline_mtp)
                 .with_draft_sampling(config.draft_sampling)
                 .with_overlap_mixed_turns(overlap_mixed)
@@ -7581,6 +7751,10 @@ pub struct FakeBatchBackend {
     pub c1_draft_count: Option<usize>,
     /// Wave D10d (`--mtp-c1-adaptive-ema`): host-EMA adaptive solo `c1` draft length.
     pub c1_adaptive_ema: bool,
+    /// Wave D13b (`--mtp-c1-deep-drafts` / `--mtp-c1-deep-context`): deterministic
+    /// solo `c1` draft width once slot context position reaches `c1_deep_context`.
+    pub c1_deep_drafts: Option<usize>,
+    pub c1_deep_context: usize,
     /// `--adaptive-mtp` (Unit P13): uniform-batch confidence early-exit.
     pub adaptive_mtp: Option<AdaptiveMtpConfig>,
     /// Optional scripted per-step draft confidence probabilities for
@@ -7709,6 +7883,8 @@ impl Default for FakeBatchBackend {
             mtp: 0,
             c1_draft_count: None,
             c1_adaptive_ema: false,
+            c1_deep_drafts: None,
+            c1_deep_context: DEFAULT_MTP_C1_DEEP_CONTEXT,
             adaptive_mtp: None,
             fake_draft_probs: None,
             verified_draft_lens: Vec::new(),
@@ -8224,6 +8400,7 @@ impl BatchBackend for FakeBatchBackend {
         self.adaptive_mtp.is_some()
             || self.c1_draft_count.is_some_and(|c1| c1 != self.mtp)
             || self.c1_adaptive_ema
+            || self.c1_deep_drafts.is_some()
     }
 
     fn prefill_chunk_mtp(
@@ -8240,11 +8417,11 @@ impl BatchBackend for FakeBatchBackend {
         }
         self.prefill_log.push((slot, token_ids.len()));
         let eos = self.eos_token;
-        let drafts = if self.slots.len() <= 1 {
-            self.c1_draft_count.unwrap_or(self.mtp)
-        } else {
-            self.mtp
-        };
+        let is_solo = self.slots.len() <= 1;
+        let base_c1 = self.c1_draft_count.unwrap_or(self.mtp);
+        let c1_deep_drafts = self.c1_deep_drafts;
+        let c1_deep_context = self.c1_deep_context;
+        let mtp = self.mtp;
         let adaptive_mtp = self.adaptive_mtp;
         let fake_draft_probs = self.fake_draft_probs.clone();
         let draft_sampling = self.draft_sampling;
@@ -8271,6 +8448,18 @@ impl BatchBackend for FakeBatchBackend {
         fake.generation = 1;
         fake.position = fake.prompt.len() as i64 - 1;
         fake.round = 0;
+        let slot_position = (fake.position + 1).max(0) as usize;
+        let drafts = if is_solo {
+            if let Some(deep) = c1_deep_drafts
+                && slot_position >= c1_deep_context
+            {
+                deep
+            } else {
+                base_c1
+            }
+        } else {
+            mtp
+        };
         let (mut drafted, mut proposals) = if want_drafts {
             let sampling = fake.sampling.as_ref();
             Self::make_drafts(eos, &fake.prompt, 1, 0, drafts, sampling, draft_sampling)
@@ -8383,6 +8572,8 @@ impl BatchBackend for FakeBatchBackend {
         let is_solo_c1 = self.slots.len() <= 1 && inputs.len() <= 1;
         let base_c1 = self.c1_draft_count.unwrap_or(self.mtp);
         let c1_adaptive_ema = self.c1_adaptive_ema;
+        let c1_deep_drafts = self.c1_deep_drafts;
+        let c1_deep_context = self.c1_deep_context;
         let mut draft_count = if is_solo_c1 { base_c1 } else { self.mtp };
         let draft_sampling = self.draft_sampling;
         let mut verified = Vec::with_capacity(inputs.len());
@@ -8417,12 +8608,21 @@ impl BatchBackend for FakeBatchBackend {
             };
             let (accepted, replaced) = forced_accept(verify_drafts, &target, &slot_forced)
                 .map_err(|error| ApiError::internal(error.to_string()))?;
-            if is_solo_c1 && c1_adaptive_ema {
-                let ema = fake.c1_ema.get_or_insert_with(C1AdaptiveEma::new);
-                ema.observe(accepted.count);
-                draft_count = ema.draft_count(base_c1);
-            }
             fake.position += accepted.count as i64 + 1;
+            if is_solo_c1 {
+                if let Some(deep) = c1_deep_drafts {
+                    let slot_position = (fake.position + 1).max(0) as usize;
+                    draft_count = if slot_position >= c1_deep_context {
+                        deep
+                    } else {
+                        base_c1
+                    };
+                } else if c1_adaptive_ema {
+                    let ema = fake.c1_ema.get_or_insert_with(C1AdaptiveEma::new);
+                    ema.observe(accepted.count);
+                    draft_count = ema.draft_count(base_c1);
+                }
+            }
             fake.accepts.push(accepted.count);
             fake.generation += accepted.emitted.len();
             fake.last_output = Some(*accepted.emitted.last().expect("round emits"));
@@ -18130,5 +18330,340 @@ mod tests {
             "pipelined c2+ batches must stay untouched on mtp=4, got {:?}",
             sched_c2.backend().verified_draft_lens
         );
+    }
+
+    #[test]
+    fn wave_d13b_mtp_c1_deep_drafts_cli_validation() {
+        let parse_cfg = |args: &[&str]| -> Result<EngineConfig, String> {
+            let mut config = EngineConfig::default();
+            let mut iter = args.iter().map(|s| (*s).to_owned());
+            while let Some(arg) = iter.next() {
+                if !config.apply(&arg, &mut iter)? {
+                    return Err(format!("unrecognized {arg}"));
+                }
+            }
+            config.finish()?;
+            Ok(config)
+        };
+
+        // Defaults: off (`None`), default deep context threshold 32,768.
+        let base = parse_cfg(&[]).unwrap();
+        assert_eq!(base.mtp_c1_deep_drafts, None);
+        assert_eq!(base.mtp_c1_deep_context, None);
+        assert_eq!(base.effective_mtp_c1_deep_context(), 32_768);
+
+        // Requires --mtp and --mtp-c1-drafts.
+        let err = parse_cfg(&["--mtp-c1-deep-drafts", "4"]).err().unwrap();
+        assert!(err.contains("--mtp-c1-deep-drafts"), "{err}");
+
+        let err = parse_cfg(&[
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--mtp-c1-deep-drafts",
+            "4",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("--mtp-c1-drafts"), "{err}");
+
+        // Bounds: 1 <= deep <= c1_drafts.
+        let err = parse_cfg(&[
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-decode-fast",
+            "--mtp-c1-drafts",
+            "6",
+            "--mtp-c1-deep-drafts",
+            "0",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("--mtp-c1-deep-drafts"), "{err}");
+
+        let err = parse_cfg(&[
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-decode-fast",
+            "--mtp-c1-drafts",
+            "6",
+            "--mtp-c1-deep-drafts",
+            "7",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("1..=6"), "{err}");
+
+        // --mtp-c1-deep-context requires --mtp-c1-deep-drafts and >= 1.
+        let err = parse_cfg(&["--mtp-c1-deep-context", "32768"])
+            .err()
+            .unwrap();
+        assert!(err.contains("--mtp-c1-deep-drafts"), "{err}");
+
+        let err = parse_cfg(&[
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-decode-fast",
+            "--mtp-c1-drafts",
+            "7",
+            "--mtp-c1-deep-drafts",
+            "4",
+            "--mtp-c1-deep-context",
+            "0",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("--mtp-c1-deep-context"), "{err}");
+
+        // Cannot combine --mtp-c1-deep-drafts with --mtp-c1-adaptive-ema.
+        let err = parse_cfg(&[
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-decode-fast",
+            "--mtp-c1-drafts",
+            "7",
+            "--mtp-c1-deep-drafts",
+            "4",
+            "--mtp-c1-adaptive-ema",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("cannot be combined"), "{err}");
+
+        // Rejected on Inkling-2.
+        let err = parse_cfg(&[
+            "--package",
+            "inkling.qep",
+            "--dspark-package",
+            "dspark.qep",
+            "--dspark-drafts",
+            "4",
+            "--mtp-c1-deep-drafts",
+            "2",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("Inkling-2"), "{err}");
+
+        // Interacts cleanly with --adaptive-mtp: min_batch=1 rejects deep=1; min_batch=2 allows it.
+        let err = parse_cfg(&[
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-decode-fast",
+            "--mtp-c1-drafts",
+            "7",
+            "--mtp-c1-deep-drafts",
+            "1",
+            "--adaptive-mtp",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.contains("--mtp-c1-deep-drafts"), "{err}");
+
+        let adaptive_c2 = parse_cfg(&[
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-decode-fast",
+            "--mtp-c1-drafts",
+            "7",
+            "--mtp-c1-deep-drafts",
+            "1",
+            "--adaptive-mtp",
+            "--adaptive-mtp-min-batch",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(adaptive_c2.mtp_c1_deep_drafts, Some(1));
+
+        // Valid with default deep context (32,768) and explicit override.
+        let valid_default = parse_cfg(&[
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-decode-fast",
+            "--mtp-c1-drafts",
+            "7",
+            "--mtp-c1-deep-drafts",
+            "4",
+        ])
+        .unwrap();
+        assert_eq!(valid_default.mtp_c1_drafts, Some(7));
+        assert_eq!(valid_default.mtp_c1_deep_drafts, Some(4));
+        assert_eq!(valid_default.mtp_c1_deep_context, None);
+        assert_eq!(valid_default.effective_mtp_c1_deep_context(), 32_768);
+
+        let valid_custom = parse_cfg(&[
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-decode-fast",
+            "--mtp-c1-drafts",
+            "7",
+            "--mtp-c1-deep-drafts",
+            "4",
+            "--mtp-c1-deep-context",
+            "16384",
+        ])
+        .unwrap();
+        assert_eq!(valid_custom.mtp_c1_deep_drafts, Some(4));
+        assert_eq!(valid_custom.mtp_c1_deep_context, Some(16_384));
+        assert_eq!(valid_custom.effective_mtp_c1_deep_context(), 16_384);
+    }
+
+    #[test]
+    fn wave_d13b_c1_deep_drafts_scheduler_short_deep_crossing_and_c2_untouched() {
+        use super::super::tokenizer::MOCK_EOS;
+
+        // Scripted prompt of 24 tokens (alternating 1-accept + 1-bonus so multiple rounds run).
+        // `scripted_prompt` encodes 1 header + 2..3 tokens per reply step (~61 prompt tokens).
+        let mut scripted: Vec<&[i32]> = vec![&[65]]; // gen 0 (prefill)
+        for _ in 0..16 {
+            scripted.push(&[65]);
+            scripted.push(&[65, 66]);
+        }
+        let prompt = FakeBatchBackend::scripted_prompt(&scripted);
+        let prompt_len = prompt.len();
+        assert!(
+            prompt_len >= 40,
+            "expected >=40 prompt tokens, got {prompt_len}"
+        );
+
+        for (mtp_pipeline, prefill_overlap) in [(false, false), (true, true)] {
+            let run_solo = |prompt: &[i64],
+                            max_tokens: usize,
+                            deep_drafts: Option<usize>,
+                            deep_context: usize|
+             -> (Vec<i32>, Vec<Vec<usize>>) {
+                let mut sched = BatchedScheduler::new(
+                    FakeBatchBackend {
+                        mtp: 4,
+                        mtp_pipeline,
+                        prefill_overlap,
+                        c1_draft_count: Some(7),
+                        c1_deep_drafts: deep_drafts,
+                        c1_deep_context: deep_context,
+                        slot_limit: 4,
+                        ..FakeBatchBackend::default()
+                    },
+                    4,
+                    16,
+                    256,
+                    vec![i64::from(MOCK_EOS)],
+                );
+                sched.submit(1, prompt.to_vec(), max_tokens).unwrap();
+                let mut outputs = std::collections::HashMap::new();
+                run_to_idle(&mut sched, &mut outputs);
+                assert!(!sched.backend().mtp_pipeline_pending());
+                assert!(!sched.backend().prefill_staged());
+                (
+                    outputs.remove(&1).unwrap().0,
+                    sched.backend().verified_draft_lens.clone(),
+                )
+            };
+
+            // 1) Short solo c1 (threshold far above prompt_len + max_tokens):
+            //    stays 100% locked on c1_drafts=7 with zero drops.
+            let short_threshold = prompt_len + 64;
+            let (ref_short, _) = run_solo(&prompt, 24, None, short_threshold);
+            let (deep_short, short_lens) = run_solo(&prompt, 24, Some(4), short_threshold);
+            assert_eq!(deep_short, ref_short);
+            assert!(
+                short_lens.len() >= 4 && short_lens.iter().all(|row| row == &[7]),
+                "short solo c1 must stay locked on k=7 (pipeline={mtp_pipeline}): {short_lens:?}"
+            );
+
+            // 2) Deep solo c1 (threshold == prompt_len, multi-chunk prefill):
+            //    starts drafting at k=4 from round 1 with ZERO wasted k=7 rounds!
+            let (ref_deep, _) = run_solo(&prompt, 24, None, prompt_len);
+            let (deep_out, deep_lens) = run_solo(&prompt, 24, Some(4), prompt_len);
+            assert_eq!(deep_out, ref_deep);
+            assert!(
+                deep_lens.len() >= 4 && deep_lens.iter().all(|row| row == &[4]),
+                "deep solo c1 must draft k=4 from round 1 with zero k=7 rounds (pipeline={mtp_pipeline}): {deep_lens:?}"
+            );
+
+            // 3) Mid-generation crossing (threshold = prompt_len + 8, generates 28 tokens):
+            //    starts at k=7, crosses deterministically 7 -> 4 once pos >= threshold, never bounces!
+            let cross_threshold = prompt_len + 8;
+            let (ref_cross, _) = run_solo(&prompt, 28, None, cross_threshold);
+            let (cross_out, cross_lens) = run_solo(&prompt, 28, Some(4), cross_threshold);
+            assert_eq!(cross_out, ref_cross);
+            assert_eq!(cross_lens.first().unwrap(), &[7]);
+            assert_eq!(cross_lens.last().unwrap(), &[4]);
+            let first_deep = cross_lens
+                .iter()
+                .position(|row| row == &[4])
+                .expect("crossing must switch to k=4");
+            assert!(
+                cross_lens[..first_deep].iter().all(|row| row == &[7])
+                    && cross_lens[first_deep..].iter().all(|row| row == &[4]),
+                "crossing must be monotonic 7 -> 4 with zero bouncing (pipeline={mtp_pipeline}): {cross_lens:?}"
+            );
+
+            // 4) c2+ stays 100% untouched on mtp=4 even with deep prompts + c1_deep_drafts=3.
+            let mut sched_c2 = BatchedScheduler::new(
+                FakeBatchBackend {
+                    mtp: 4,
+                    mtp_pipeline,
+                    prefill_overlap,
+                    c1_draft_count: Some(7),
+                    c1_deep_drafts: Some(3),
+                    c1_deep_context: prompt_len,
+                    slot_limit: 4,
+                    ..FakeBatchBackend::default()
+                },
+                4,
+                16,
+                256,
+                vec![i64::from(MOCK_EOS)],
+            );
+            for id in 1..=4 {
+                sched_c2.submit(id, prompt.clone(), 20).unwrap();
+            }
+            let mut outputs_c2 = std::collections::HashMap::new();
+            run_to_idle(&mut sched_c2, &mut outputs_c2);
+            let c2_rows: Vec<_> = sched_c2
+                .backend()
+                .verified_draft_lens
+                .iter()
+                .filter(|row| row.len() >= 2)
+                .collect();
+            assert!(
+                !c2_rows.is_empty() && c2_rows.iter().all(|row| row.iter().all(|&k| k == 4)),
+                "c2+ batches must stay untouched on mtp=4 (pipeline={mtp_pipeline}), got {:?}",
+                sched_c2.backend().verified_draft_lens
+            );
+        }
     }
 }
