@@ -1413,6 +1413,69 @@ impl<'ctx> Stream<'ctx> {
         Ok(())
     }
 
+    /// Uploads `len` elements starting at `source_offset` in `source` into `destination`
+    /// starting at `destination_offset`. Like [`Self::copy_from_host_bytes_async`], the
+    /// source may already have other disjoint reads in flight; mutable access stays blocked
+    /// until all submitted reads complete.
+    pub fn copy_from_host_subrange_async<T: Element>(
+        &self,
+        source: &PinnedBuffer<'ctx, T>,
+        source_offset: usize,
+        destination: &DeviceBuffer<'ctx, T>,
+        destination_offset: usize,
+        len: usize,
+    ) -> Result<()> {
+        self.inner.context.make_current()?;
+        let source_end = source_offset.checked_add(len);
+        let destination_end = destination_offset.checked_add(len);
+        if len == 0 || source_end.is_none_or(|end| end > source.len) {
+            return Err(CudaError::InvalidLength {
+                what: "pinned host source subrange",
+                expected: source.len,
+                actual: source_end.unwrap_or(usize::MAX),
+            });
+        }
+        if destination_end.is_none_or(|end| end > destination.len) {
+            return Err(CudaError::InvalidLength {
+                what: "device destination subrange",
+                expected: destination.len,
+                actual: destination_end.unwrap_or(usize::MAX),
+            });
+        }
+        let width = std::mem::size_of::<T>();
+        let bytes = len
+            .checked_mul(width)
+            .ok_or(CudaError::SizeOverflow("host subrange copy"))?;
+        let source_byte_offset = source_offset
+            .checked_mul(width)
+            .ok_or(CudaError::SizeOverflow("pinned source offset"))?;
+        let destination_byte_offset = destination_offset
+            .checked_mul(width)
+            .ok_or(CudaError::SizeOverflow("device destination offset"))?;
+        let source_pointer = (source.allocation.allocation.pointer.get() as usize)
+            .checked_add(source_byte_offset)
+            .ok_or(CudaError::SizeOverflow("pinned source pointer"))?
+            as *mut std::ffi::c_void;
+        let destination_pointer = destination
+            .allocation
+            .pointer
+            .get()
+            .checked_add(destination_byte_offset as u64)
+            .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
+        self.inner.context.driver.copy_host_to_device(
+            destination_pointer,
+            source_pointer,
+            bytes,
+            self.inner.handle.get(),
+        )?;
+        source.allocation.submit();
+        self.inner.submit([
+            Resource::Device(Rc::clone(&destination.allocation)),
+            Resource::Host(Rc::clone(&source.allocation)),
+        ]);
+        Ok(())
+    }
+
     /// Copies one typed device buffer from a byte range of shared pinned staging. The source may
     /// already have other reads in flight; mutable access stays blocked until they complete.
     pub fn copy_from_host_bytes_async<T: Element>(

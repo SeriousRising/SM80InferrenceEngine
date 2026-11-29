@@ -1544,6 +1544,14 @@ pub struct ExecutorOptions {
     /// after waiting on the previous chunk's peer-copy completion event. Default off
     /// (0 B VRAM delta when off or on rank 1 / drafter).
     pub pp_peer_double_buffer: bool,
+    /// Wave P2 (`--pp-prefill-async-dma`): allocate a dedicated GPU-1 async P2P DMA
+    /// stream + second receive staging slot (`max_flat_rows * HC_WIDTH * 2` bytes on
+    /// `final_head && !mtp_head` rank 1) and a dedicated MTP embed H2D stream +
+    /// device/pinned staging buffer (`max_flat_rows * HIDDEN_SIZE * 2` bytes on
+    /// `mtp_head` drafter) to overlap Rank 0->1 P2P copies and MTP embed H2D uploads
+    /// behind GPU-1 compute during overlapped prefill. Default off (0 B VRAM delta
+    /// when off or on rank 0).
+    pub pp_prefill_async_dma: bool,
     /// Wave Q24 (`--mtp-fc-w8a16`): quantize `mtp.fc_embedding.weight` and
     /// `mtp.fc_hidden.weight` to Marlin dense W8A16 at drafter load and drop their BF16
     /// originals (~13 MiB VRAM saved). Applied only when `mtp_head` is true; default off.
@@ -1675,6 +1683,7 @@ impl Default for ExecutorOptions {
             int8_projections_replace: false,
             defer_replaced_lm_head_drop: false,
             pp_peer_double_buffer: false,
+            pp_prefill_async_dma: false,
             mtp_fc_w8a16: false,
             mtp_fc_overlap: false,
             mtp_single_graph: false,
@@ -2384,6 +2393,18 @@ impl MtpGlueInput {
             .then_some(rows)
     }
 
+    /// Row count derived from `hidden` alone, used when `DecodeRequest::device_inputs`
+    /// indicates pre-uploaded device `normed_embed` rows (Wave P2).
+    fn hidden_rows(&self) -> Option<usize> {
+        match &self.hidden {
+            MtpHidden::HostNormed(normed) => {
+                let rows = normed.len().checked_div(HC_WIDTH)?;
+                (rows > 0 && normed.len() == rows * HC_WIDTH).then_some(rows)
+            }
+            MtpHidden::Device(device) => (device.rows > 0).then_some(device.rows),
+        }
+    }
+
     fn device_hidden(&self) -> Option<DeviceMultiRows> {
         match &self.hidden {
             MtpHidden::HostNormed(_) => None,
@@ -2395,6 +2416,9 @@ impl MtpGlueInput {
 impl DecodeRequest {
     pub fn token_count(&self) -> usize {
         if let Some(glue) = &self.mtp_glue {
+            if self.device_inputs {
+                return glue.hidden_rows().unwrap_or(0);
+            }
             return glue.rows().unwrap_or(0);
         }
         if self.tokens_bf16.is_empty() {
@@ -2672,6 +2696,14 @@ impl OverlapPeerCopy<'_> {
             .as_ref()
             .map(|start| Ok(f64::from(start.elapsed_time(&self.end)?) / 1000.0))
             .transpose()
+    }
+
+    /// Synchronizes on the completion event so the recording stream reclaims
+    /// its in-flight resource retention entries promptly (no-op stall when the
+    /// compute stream already waited on `end` and completed).
+    pub fn synchronize_completion(&self) -> Result<(), ExecutorError> {
+        self.end.synchronize()?;
+        Ok(())
     }
 }
 
@@ -3435,6 +3467,39 @@ struct MoeAuxStream<'ctx> {
     join_event: SyncEvent<'ctx>,
 }
 
+/// One pre-enqueued Rank 0 -> Rank 1 peer payload copy on GPU 1's dedicated DMA stream
+/// (`--pp-prefill-async-dma`, Wave P2).
+struct PreloadedPeerCopy<'ctx> {
+    /// Receive slot index: `0` = `scratch.inputs`, `1` = `scratch.peer_recv_staging`.
+    slot: usize,
+    copy: OverlapPeerCopy<'ctx>,
+    /// Exact `(source_addr, source_context, tokens)` tuples copied, verified on consumption.
+    rows: Vec<(u64, usize, usize)>,
+}
+
+/// Dedicated GPU-1 P2P DMA stream + preloaded-chunk state (`--pp-prefill-async-dma`, Wave P2).
+/// Declared on `Layer0Executor` right after `moe_aux` (before `graphs`/`scratch`) so `stream`
+/// synchronizes and destroys before any device receive buffer frees.
+struct PeerAsyncDma<'ctx> {
+    stream: Stream<'ctx>,
+    preloaded: RefCell<Option<PreloadedPeerCopy<'ctx>>>,
+}
+
+/// Dedicated GPU-1 MTP embed H2D stream + pinned host staging buffers (`--pp-prefill-async-dma`,
+/// Wave P2). Declared on `Layer0Executor` right after `peer_dma` (before `graphs`/`scratch`)
+/// so `stream` synchronizes and destroys before `mtp_embed_device` frees.
+struct MtpEmbedAsyncDma<'ctx> {
+    stream: Stream<'ctx>,
+    /// Full-chunk pinned host buffer `[flat, HIDDEN_SIZE]` written on CPU during Rank 1
+    /// `post_launch` and uploaded asynchronously onto `stream` into `scratch.mtp_embed_device`.
+    pinned: RefCell<PinnedBuffer<'ctx, u16>>,
+    /// Small pinned host buffer `[MAX_REQUESTS, HIDDEN_SIZE]` (`<= 80 KiB` host RAM, 0 B VRAM)
+    /// for uploading final-chunk last rows (`next_token`) on `self.stream` after Rank 1 returns.
+    tail_pinned: RefCell<PinnedBuffer<'ctx, u16>>,
+    /// Completion event recorded on `stream` after the async H2D upload of known rows.
+    pending_event: RefCell<Option<Event<'ctx>>>,
+}
+
 /// Static device pointer tables uploaded once at load for Wave D4 single-launch
 /// `gdn_batch_commit_restore_cuda` (< 512 B total VRAM; allocated only when
 /// `--fast-commit` is enabled and `gdn_cuda` provides the kernel).
@@ -3499,6 +3564,12 @@ pub struct Layer0Executor<'ctx> {
     /// Secondary stream for shared-expert overlap (Unit P6b), declared right after
     /// `stream` so both streams synchronize and destroy before graphs/buffers drop.
     moe_aux: Option<MoeAuxStream<'ctx>>,
+    /// Dedicated GPU-1 P2P DMA stream for `--pp-prefill-async-dma` (Wave P2, Rank 1 only).
+    /// Declared before `graphs` and `scratch` so it synchronizes before buffers drop.
+    peer_dma: Option<PeerAsyncDma<'ctx>>,
+    /// Dedicated GPU-1 MTP embed H2D stream + pinned staging for `--pp-prefill-async-dma`
+    /// (Wave P2, Drafter only). Declared before `graphs` and `scratch`.
+    mtp_embed_dma: Option<MtpEmbedAsyncDma<'ctx>>,
     /// Instantiated step graphs by bucket. Declared before every buffer owner so the
     /// execs are destroyed (after the stream's drop-time sync) before any buffer frees.
     graphs: HashMap<GraphKey, GraphExec<'ctx>>,
@@ -3648,6 +3719,13 @@ pub struct Layer0Executor<'ctx> {
     /// The in-flight step carries MTP device-glue inputs (set per step like
     /// `record_kernel_timing`); `launch_step` runs the FC GEMMs first.
     mtp_step: Cell<bool>,
+    /// Wave P2 (`--pp-prefill-async-dma`): the in-flight MTP step reads pre-uploaded
+    /// `normed_embed` rows directly from `scratch.mtp_embed_device` instead of `attn_input`.
+    mtp_device_embed: Cell<bool>,
+    /// Wave P2 (`--pp-prefill-async-dma`): active receive buffer slot for Rank-1 layer 0
+    /// (`0` = `scratch.inputs`, `1` = `scratch.peer_recv_staging`). Always reset to `0` after
+    /// each step and on error; non-zero disables CUDA graph replay.
+    active_device_input_slot: Cell<usize>,
     /// The in-flight step has a sampled request, so its head also launches
     /// `lm_topk` (set per step like `mtp_step`, read until the next step).
     head_topk: Cell<bool>,
@@ -4568,6 +4646,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 && !options.head_topk_check,
             int8_padded_rows,
             peer_staging: options.pp_peer_double_buffer && options.pipeline_payload,
+            peer_recv_staging: options.pp_prefill_async_dma
+                && options.final_head
+                && !options.mtp_head,
+            mtp_embed_staging: options.pp_prefill_async_dma && options.mtp_head,
         };
         let qsa_cache_bytes = if qsa_count == 0 {
             0
@@ -6247,11 +6329,31 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
+        let peer_dma = if scratch_cfg.peer_recv_staging {
+            Some(PeerAsyncDma {
+                stream: ctx.stream()?,
+                preloaded: RefCell::new(None),
+            })
+        } else {
+            None
+        };
+        let mtp_embed_dma = if scratch_cfg.mtp_embed_staging {
+            Some(MtpEmbedAsyncDma {
+                stream: ctx.stream()?,
+                pinned: RefCell::new(ctx.allocate_pinned(flat * HIDDEN_SIZE)?),
+                tail_pinned: RefCell::new(ctx.allocate_pinned(MAX_REQUESTS * HIDDEN_SIZE)?),
+                pending_event: RefCell::new(None),
+            })
+        } else {
+            None
+        };
         Ok((
             Self {
                 context: ctx,
                 stream,
                 moe_aux,
+                peer_dma,
+                mtp_embed_dma,
                 graphs: HashMap::new(),
                 graph_nodes: HashMap::new(),
                 eager_only: HashSet::new(),
@@ -6400,6 +6502,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 dump_worst_top: options.dump_worst_top,
                 record_kernel_timing: Cell::new(false),
                 mtp_step: Cell::new(false),
+                mtp_device_embed: Cell::new(false),
+                active_device_input_slot: Cell::new(0),
                 head_topk: Cell::new(false),
                 head_topk_fast20: Cell::new(false),
                 head_topk_presence20: Cell::new(false),
@@ -7982,32 +8086,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         )
     }
 
-    pub(crate) fn step_generation_with_peer_staging<F>(
-        &mut self,
-        batch: &[DecodeRequest],
-        kind: StepKind,
-        prepared: Option<PreparedHostStaging>,
-        rows: &[(Request, usize)],
-        wait_prev_copy: F,
-    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError>
-    where
-        F: FnMut(&Self) -> Result<(), ExecutorError>,
-    {
-        self.step_generation_with_peer_staging_and_post_launch(
-            batch,
-            kind,
-            prepared,
-            rows,
-            wait_prev_copy,
-            |_| Ok(()),
-        )
-    }
-
-    /// [`Self::step_generation_with_peer_staging`], additionally running a
-    /// pure-CPU `after_copy` hook AFTER `wait_prev_copy` +
-    /// `copy_streams_a_to_peer_staging` have been enqueued on `self.stream`
-    /// and BEFORE `synchronize()`, so GPU 0's peer-staging copy stays queued
-    /// right behind layer 25 while CPU pre-stages the next chunk (Wave Q14 + Q16).
+    /// Enqueues `wait_prev_copy` + `copy_streams_a_to_peer_staging` on `self.stream`,
+    /// then runs `after_copy` BEFORE `synchronize()`, so GPU 0's peer-staging copy stays
+    /// queued right behind layer 25 while CPU pre-stages the next chunk (Wave Q14 + Q16 + P2).
     pub(crate) fn step_generation_with_peer_staging_and_post_launch<F, G>(
         &mut self,
         batch: &[DecodeRequest],
@@ -8088,6 +8169,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.skip_prefill_lm_head.set(false);
             self.qsa_skip_ring_write.set(false);
             self.head_last_row_only.set(false);
+            self.active_device_input_slot.set(0);
+            self.mtp_device_embed.set(false);
             return Err(ExecutorError::InvalidBatch(
                 "generation steps need pipeline_payload or a head".to_owned(),
             ));
@@ -8181,6 +8264,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.skip_prefill_lm_head.set(false);
         self.qsa_skip_ring_write.set(false);
         self.head_last_row_only.set(false);
+        self.active_device_input_slot.set(0);
+        self.mtp_device_embed.set(false);
         let presence_already_applied = self.head_topk_presence20.replace(false);
         let mut timing = timed?;
         let started = Instant::now();
@@ -8787,6 +8872,307 @@ impl<'ctx> Layer0Executor<'ctx> {
         })
     }
 
+    pub(crate) fn has_peer_async_dma(&self) -> bool {
+        self.peer_dma.is_some() && self.scratch.peer_recv_staging.is_some()
+    }
+
+    pub(crate) fn has_mtp_embed_async_dma(&self) -> bool {
+        self.mtp_embed_dma.is_some() && self.scratch.mtp_embed_device.is_some()
+    }
+
+    pub(crate) fn record_stream_event(&self) -> Result<Event<'ctx>, ExecutorError> {
+        Ok(self.stream.record_event()?)
+    }
+
+    pub(crate) fn set_active_device_input_slot(&self, slot: usize) {
+        self.active_device_input_slot.set(slot);
+    }
+
+    fn device_input_streams_arg(&self) -> KernelArg<'ctx, '_> {
+        if self.active_device_input_slot.get() == 1 {
+            self.scratch
+                .peer_recv_staging
+                .as_ref()
+                .expect("validated peer_recv_staging for slot 1")
+                .as_arg()
+        } else {
+            self.scratch.inputs.as_arg()
+        }
+    }
+
+    /// Wave P2: enqueues `cuMemcpyPeerAsync` on GPU 1's dedicated `peer_dma.stream`
+    /// into receive slot `0` (`scratch.inputs`) or `1` (`scratch.peer_recv_staging`),
+    /// optionally waiting on a Rank-0 completion event (`wait_event`) first.
+    pub(crate) fn copy_peer_payload_handles_into_slot_async(
+        &self,
+        wait_event: Option<usize>,
+        slot: usize,
+        rows: &[(PeerPayloadHandle, usize)],
+        timed: bool,
+    ) -> Result<OverlapPeerCopy<'ctx>, ExecutorError> {
+        let Some(dma) = &self.peer_dma else {
+            return Err(ExecutorError::InvalidBatch(
+                "peer async DMA stream is not allocated".into(),
+            ));
+        };
+        let destination_buf = match slot {
+            0 => &self.scratch.inputs,
+            1 => self.scratch.peer_recv_staging.as_ref().ok_or_else(|| {
+                ExecutorError::InvalidBatch("peer_recv_staging buffer is not allocated".into())
+            })?,
+            _ => {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "peer receive slot must be 0 or 1, got {slot}"
+                )));
+            }
+        };
+        let total: usize = rows.iter().map(|(_, tokens)| *tokens).sum();
+        if rows.is_empty() || total * HC_WIDTH > destination_buf.len() {
+            return Err(ExecutorError::InvalidBatch(
+                "batched peer payload destination exceeds the receive slot buffer".into(),
+            ));
+        }
+        if let Some(event) = wait_event {
+            dma.stream.wait_event_raw(event)?;
+        }
+        let start = timed.then(|| dma.stream.record_event()).transpose()?;
+        let mut destination = 0usize;
+        for (payload, tokens) in rows {
+            dma.stream.copy_peer_raw(
+                payload.source,
+                payload.source_context,
+                destination_buf,
+                destination * HC_WIDTH,
+                tokens * HC_WIDTH,
+            )?;
+            destination += tokens;
+        }
+        Ok(OverlapPeerCopy {
+            start,
+            end: dma.stream.record_event()?,
+        })
+    }
+
+    /// Wave P2: pre-enqueues the next chunk's P2P DMA copy onto `peer_dma.stream`
+    /// into receive `slot` (`0` or `1`) and stores its completion handle until
+    /// consumed by [`Self::take_preloaded_peer_payload`].
+    pub(crate) fn preload_peer_payload_async(
+        &self,
+        wait_event: Option<usize>,
+        slot: usize,
+        rows: &[(PeerPayloadHandle, usize)],
+        timed: bool,
+    ) -> Result<(), ExecutorError> {
+        let Some(dma) = &self.peer_dma else {
+            return Err(ExecutorError::InvalidBatch(
+                "peer async DMA stream is not allocated".into(),
+            ));
+        };
+        if dma.preloaded.borrow().is_some() {
+            return Err(ExecutorError::InvalidBatch(
+                "peer async DMA already has a preloaded chunk pending".into(),
+            ));
+        }
+        let copy = self.copy_peer_payload_handles_into_slot_async(wait_event, slot, rows, timed)?;
+        let expected_rows = rows
+            .iter()
+            .map(|(h, tokens)| (h.source, h.source_context, *tokens))
+            .collect();
+        *dma.preloaded.borrow_mut() = Some(PreloadedPeerCopy {
+            slot,
+            copy,
+            rows: expected_rows,
+        });
+        Ok(())
+    }
+
+    /// Wave P2: takes a previously preloaded P2P DMA copy if present, verifying
+    /// exact handle/length match against `rows`.
+    pub(crate) fn take_preloaded_peer_payload(
+        &self,
+        rows: &[(PeerPayloadHandle, usize)],
+    ) -> Result<Option<(usize, OverlapPeerCopy<'ctx>)>, ExecutorError> {
+        let Some(dma) = &self.peer_dma else {
+            return Ok(None);
+        };
+        let Some(preloaded) = dma.preloaded.borrow_mut().take() else {
+            return Ok(None);
+        };
+        let expected: Vec<(u64, usize, usize)> = rows
+            .iter()
+            .map(|(h, tokens)| (h.source, h.source_context, *tokens))
+            .collect();
+        if preloaded.rows != expected {
+            let _ = dma.stream.synchronize();
+            return Err(ExecutorError::InvalidBatch(
+                "preloaded peer payload does not match scheduled rank-1 job".into(),
+            ));
+        }
+        Ok(Some((preloaded.slot, preloaded.copy)))
+    }
+
+    /// Orders GPU 1's main compute stream after an async P2P copy's completion event.
+    pub(crate) fn wait_peer_copy_on_compute_stream(
+        &self,
+        copy: &OverlapPeerCopy<'ctx>,
+    ) -> Result<(), ExecutorError> {
+        self.stream.wait_event(&copy.end)?;
+        Ok(())
+    }
+
+    /// Synchronizes `peer_dma.stream` and drops any unconsumed preloaded copy
+    /// (called on errors, cancellation, and reset so no dangling reads remain).
+    pub(crate) fn drain_peer_async_dma(&self) -> Result<(), ExecutorError> {
+        if let Some(dma) = &self.peer_dma {
+            let _ = dma.preloaded.borrow_mut().take();
+            dma.stream.synchronize()?;
+        }
+        Ok(())
+    }
+
+    /// Wave P2: populates `mtp_embed_dma.pinned` via `write_fn` (returning the
+    /// number of contiguous rows to upload) and immediately enqueues an async H2D
+    /// copy onto `mtp_embed_dma.stream` into `scratch.mtp_embed_device`.
+    pub(crate) fn stage_mtp_embed_pinned_async<F>(&self, write_fn: F) -> Result<(), ExecutorError>
+    where
+        F: FnOnce(&mut [u16]) -> Result<usize, ExecutorError>,
+    {
+        let (Some(dma), Some(device)) = (&self.mtp_embed_dma, &self.scratch.mtp_embed_device)
+        else {
+            return Err(ExecutorError::InvalidBatch(
+                "MTP embed async DMA is not allocated".into(),
+            ));
+        };
+        if let Some(prev) = dma.pending_event.borrow_mut().take() {
+            prev.synchronize()?;
+        }
+        let upload_rows = {
+            let mut pinned = dma.pinned.borrow_mut();
+            let slice = pinned.as_mut_slice()?;
+            write_fn(slice)?
+        };
+        if upload_rows > self.max_flat_rows {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "MTP embed async upload rows {upload_rows} exceeds max_flat_rows {}",
+                self.max_flat_rows
+            )));
+        }
+        if upload_rows > 0 {
+            let pinned = dma.pinned.borrow();
+            dma.stream
+                .copy_from_host_prefix_async(&pinned, device, upload_rows * HIDDEN_SIZE)?;
+            *dma.pending_event.borrow_mut() = Some(dma.stream.record_event()?);
+        }
+        Ok(())
+    }
+
+    /// Wave P2: orders the drafter compute stream after any in-flight async MTP
+    /// embed prefix H2D, writes any missing final-chunk rows into `tail_pinned` via
+    /// `write_tails` (which returns each row's destination index in `mtp_embed_device`),
+    /// and uploads only those tail rows on `self.stream`.
+    pub(crate) fn finalize_mtp_embed_device_async<F>(
+        &self,
+        write_tails: F,
+    ) -> Result<(), ExecutorError>
+    where
+        F: FnOnce(&mut [u16]) -> Result<Vec<usize>, ExecutorError>,
+    {
+        let (Some(dma), Some(device)) = (&self.mtp_embed_dma, &self.scratch.mtp_embed_device)
+        else {
+            return Err(ExecutorError::InvalidBatch(
+                "MTP embed async DMA is not allocated".into(),
+            ));
+        };
+        if let Some(ev) = dma.pending_event.borrow().as_ref() {
+            self.stream.wait_event(ev)?;
+        }
+        let dst_rows = {
+            let mut tail_buf = dma.tail_pinned.borrow_mut();
+            let tail = tail_buf.as_mut_slice()?;
+            write_tails(tail)?
+        };
+        if dst_rows.len() > MAX_REQUESTS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "MTP embed final-row upload count {} exceeds MAX_REQUESTS ({MAX_REQUESTS})",
+                dst_rows.len()
+            )));
+        }
+        if !dst_rows.is_empty() {
+            let tail_buf = dma.tail_pinned.borrow();
+            for (tail_idx, &dst_row) in dst_rows.iter().enumerate() {
+                if dst_row >= self.max_flat_rows {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "MTP embed destination row {dst_row} exceeds max_flat_rows {}",
+                        self.max_flat_rows
+                    )));
+                }
+                self.stream.copy_from_host_subrange_async(
+                    &tail_buf,
+                    tail_idx * HIDDEN_SIZE,
+                    device,
+                    dst_row * HIDDEN_SIZE,
+                    HIDDEN_SIZE,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reclaims the completed MTP embed async H2D event and pinned host buffer
+    /// once the drafter step has synchronized past it.
+    pub(crate) fn reclaim_mtp_embed_async_dma(&self) -> Result<(), ExecutorError> {
+        if let Some(dma) = &self.mtp_embed_dma
+            && let Some(ev) = dma.pending_event.borrow_mut().take()
+        {
+            ev.synchronize()?;
+        }
+        Ok(())
+    }
+
+    /// Synchronizes `mtp_embed_dma.stream` and drops any pending event (for error/reset cleanup).
+    pub(crate) fn drain_mtp_embed_async_dma(&self) -> Result<(), ExecutorError> {
+        if let Some(dma) = &self.mtp_embed_dma {
+            let _ = dma.pending_event.borrow_mut().take();
+            dma.stream.synchronize()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_recv_staging_raw_address(&self) -> Option<u64> {
+        self.scratch
+            .peer_recv_staging
+            .as_ref()
+            .map(DeviceBuffer::raw_address)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_dma_stream_raw_handle(&self) -> Option<usize> {
+        self.peer_dma.as_ref().map(|dma| dma.stream.raw_handle())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mtp_embed_device_raw_address(&self) -> Option<u64> {
+        self.scratch
+            .mtp_embed_device
+            .as_ref()
+            .map(DeviceBuffer::raw_address)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mtp_embed_dma_stream_raw_handle(&self) -> Option<usize> {
+        self.mtp_embed_dma
+            .as_ref()
+            .map(|dma| dma.stream.raw_handle())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_preloaded_peer_payload(&self) -> bool {
+        self.peer_dma
+            .as_ref()
+            .is_some_and(|dma| dma.preloaded.borrow().is_some())
+    }
+
     pub fn bench_step(&mut self, batch: &[DecodeRequest]) -> Result<StepTiming, ExecutorError> {
         self.run_timed(batch)
     }
@@ -9040,6 +9426,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.skip_prefill_lm_head.set(false);
             self.qsa_skip_ring_write.set(false);
             self.head_last_row_only.set(false);
+            self.active_device_input_slot.set(0);
+            self.mtp_device_embed.set(false);
             return Err(ExecutorError::InvalidBatch(
                 "capture/reference/isolated steps require --qwen-slim-scratch off".to_owned(),
             ));
@@ -9048,17 +9436,24 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.skip_prefill_lm_head.set(false);
             self.qsa_skip_ring_write.set(false);
             self.head_last_row_only.set(false);
+            self.active_device_input_slot.set(0);
+            self.mtp_device_embed.set(false);
             return Err(error.into());
         }
         if let Err(error) = self.validate_batch(batch) {
             self.skip_prefill_lm_head.set(false);
             self.qsa_skip_ring_write.set(false);
             self.head_last_row_only.set(false);
+            self.active_device_input_slot.set(0);
+            self.mtp_device_embed.set(false);
             return Err(error);
         }
         if let Err(error) = self.materialize_other_c1_shared_recurrent_owners(batch) {
             self.skip_prefill_lm_head.set(false);
             self.qsa_skip_ring_write.set(false);
+            self.head_last_row_only.set(false);
+            self.active_device_input_slot.set(0);
+            self.mtp_device_embed.set(false);
             return Err(error);
         }
         let has_c1_shared =
@@ -9072,6 +9467,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.skip_prefill_lm_head.set(false);
                 self.qsa_skip_ring_write.set(false);
                 self.head_last_row_only.set(false);
+                self.active_device_input_slot.set(0);
+                self.mtp_device_embed.set(false);
                 return Err(error);
             }
             self.slots[index].uses_c1_shared_recurrent =
@@ -9080,8 +9477,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.timed_kernels.borrow_mut().clear();
         self.timing_stamp.set(TimingStamp::default());
         self.record_kernel_timing.set(self.kernel_timing);
-        self.mtp_step
-            .set(batch.iter().any(|decode| decode.mtp_glue.is_some()));
+        let mtp_batch = batch.iter().any(|decode| decode.mtp_glue.is_some());
+        self.mtp_step.set(mtp_batch);
+        self.mtp_device_embed
+            .set(mtp_batch && batch[0].device_inputs);
         let skip_drafter_head = self.mtp_head
             && self.qwen_prefill_last_logits
             && self.step_kind.get() == StepKind::GenerationPrefill
@@ -9180,6 +9579,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         })();
         self.record_kernel_timing.set(false);
         self.mtp_step.set(false);
+        self.mtp_device_embed.set(false);
+        self.active_device_input_slot.set(0);
         self.skip_prefill_lm_head.set(false);
         self.qsa_skip_ring_write.set(false);
         self.head_topk_fast20.set(false);
@@ -9255,10 +9656,16 @@ impl<'ctx> Layer0Executor<'ctx> {
             if let Some(glue) = &decode.mtp_glue {
                 // Device-glue steps are all-or-none per batch (one upload
                 // target pair and one pair of GEMMs in launch_step).
+                let valid_glue_rows = if decode.device_inputs {
+                    self.has_mtp_embed_async_dma()
+                        && glue.normed_embed_bf16.is_empty()
+                        && glue.hidden_rows() == Some(token_count)
+                } else {
+                    glue.rows() == Some(token_count)
+                };
                 if !self.mtp_head
-                    || glue.rows() != Some(token_count)
+                    || !valid_glue_rows
                     || !decode.tokens_bf16.is_empty()
-                    || decode.device_inputs
                     || decode.entry_pending.is_some()
                     || batch.iter().any(|other| other.mtp_glue.is_none())
                     || glue.device_hidden().is_some_and(|rows| {
@@ -9357,12 +9764,27 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )));
             }
         }
+        if self.active_device_input_slot.get() != 0
+            && (self.active_device_input_slot.get() != 1
+                || self.scratch.peer_recv_staging.is_none()
+                || !batch
+                    .iter()
+                    .all(|decode| decode.device_inputs && decode.mtp_glue.is_none()))
+        {
+            return Err(ExecutorError::InvalidBatch(
+                "peer receive staging slot 1 requires allocated peer_recv_staging and \
+                 whole-batch non-MTP device_inputs"
+                    .to_owned(),
+            ));
+        }
         Ok(())
     }
 
     fn step_inner(&mut self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
-        self.mtp_step
-            .set(batch.iter().any(|decode| decode.mtp_glue.is_some()));
+        let mtp_batch = batch.iter().any(|decode| decode.mtp_glue.is_some());
+        self.mtp_step.set(mtp_batch);
+        self.mtp_device_embed
+            .set(mtp_batch && batch[0].device_inputs);
         // Reference steps never sample; do not inherit the last generation step's flag.
         self.head_topk.set(false);
         self.head_topk_fast20.set(false);
@@ -9375,6 +9797,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             Ok(())
         })();
         self.mtp_step.set(false);
+        self.mtp_device_embed.set(false);
+        self.active_device_input_slot.set(0);
         self.qsa_skip_ring_write.set(false);
         self.head_topk_fast20.set(false);
         self.head_topk_presence20.set(false);
@@ -9418,7 +9842,11 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// not all carry the same token count (those steps stay eager). `stage_inputs` has
     /// already run, so the QSA host scalars match what `launch_step` recomputes.
     fn graph_key(&self, batch: &[DecodeRequest], staged: StagedStep) -> Option<GraphKey> {
-        if !self.cuda_graph || self.step_kind.get().is_prefill() {
+        if !self.cuda_graph
+            || self.step_kind.get().is_prefill()
+            || self.active_device_input_slot.get() != 0
+            || self.mtp_device_embed.get()
+        {
             return None;
         }
         let tokens = staged.tokens;
@@ -10567,9 +10995,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                             [start_compact * HC_WIDTH..(start_compact + token_count) * HC_WIDTH]
                             .copy_from_slice(&normed[..token_count * HC_WIDTH]);
                     }
-                    staging.pending_block.as_mut_slice()?
-                        [start_compact * HIDDEN_SIZE..(start_compact + token_count) * HIDDEN_SIZE]
-                        .copy_from_slice(&glue.normed_embed_bf16[..token_count * HIDDEN_SIZE]);
+                    if !decode.device_inputs {
+                        staging.pending_block.as_mut_slice()?[start_compact * HIDDEN_SIZE
+                            ..(start_compact + token_count) * HIDDEN_SIZE]
+                            .copy_from_slice(&glue.normed_embed_bf16[..token_count * HIDDEN_SIZE]);
+                    }
                     if !matches!(pending_mode, PendingStageMode::AllMtp) {
                         staging.has_pending.as_mut_slice()?
                             [start_compact..start_compact + token_count]
@@ -10926,17 +11356,20 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             (&scratch.inputs, &scratch.pending_block)
         };
+        let mtp_device_embed = mtp && batch[0].device_inputs;
         let stream = &self.stream;
-        if device_hidden.is_none() && !batch.iter().any(|decode| decode.device_inputs) {
+        if device_hidden.is_none() && (mtp || !batch.iter().any(|decode| decode.device_inputs)) {
             stream.copy_from_host_prefix_async(&staging.inputs, inputs_target, lengths.inputs)?;
         }
         match pending_mode {
             PendingStageMode::Legacy | PendingStageMode::Mixed | PendingStageMode::AllMtp => {
-                stream.copy_from_host_prefix_async(
-                    &staging.pending_block,
-                    pending_target,
-                    lengths.pending_block,
-                )?;
+                if !mtp_device_embed {
+                    stream.copy_from_host_prefix_async(
+                        &staging.pending_block,
+                        pending_target,
+                        lengths.pending_block,
+                    )?;
+                }
                 stream.copy_from_host_prefix_async(
                     &staging.pending_injection,
                     &scratch.pending_injection,
@@ -11196,6 +11629,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             // fc_hidden (streams as rows) becomes the input streams.
             // Inside launch_step, so CUDA graphs capture both GEMMs.
             let fc_hidden_m = tokens * HC_STREAMS as u32;
+            let embed_input = if self.mtp_device_embed.get() {
+                self.scratch
+                    .mtp_embed_device
+                    .as_ref()
+                    .expect("validated mtp_embed_device")
+            } else {
+                &self.scratch.attn_input
+            };
             if self.mtp_fc_overlap
                 && fc_hidden_m <= 32
                 && let Some(aux) = self.moe_aux.as_ref()
@@ -11209,7 +11650,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let embed_result = self.gemm_on_workspace(
                     &self.stream,
                     self.blas.as_ref().map(|(_, workspace)| workspace),
-                    &self.scratch.attn_input,
+                    embed_input,
                     "mtp.fc_embedding.weight",
                     &self.scratch.pending_block,
                     tokens,
@@ -11240,7 +11681,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 join_result?;
             } else {
                 self.gemm(
-                    &self.scratch.attn_input,
+                    embed_input,
                     "mtp.fc_embedding.weight",
                     &self.scratch.pending_block,
                     tokens,
@@ -11272,7 +11713,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             let slot = position.saturating_sub(1) * self.max_flat_rows;
             let (streams, block, injection, has_pending) = if position == 0 {
                 (
-                    self.scratch.inputs.as_arg(),
+                    self.device_input_streams_arg(),
                     self.scratch.pending_block.as_arg(),
                     self.scratch.pending_injection.as_arg(),
                     self.scratch.has_pending.as_arg(),
@@ -17480,6 +17921,12 @@ struct Scratch<'ctx> {
     /// Dedicated PP peer staging buffer (`[flat, HC_WIDTH]`), allocated only when
     /// `options.pp_peer_double_buffer && pipeline_payload` (Wave Q14; 0 B otherwise).
     peer_staging: Option<DeviceBuffer<'ctx, u16>>,
+    /// Dedicated GPU-1 second peer receive slot (`[flat, HC_WIDTH]`), allocated only when
+    /// `options.pp_prefill_async_dma && final_head && !mtp_head` (Wave P2; 0 B otherwise).
+    peer_recv_staging: Option<DeviceBuffer<'ctx, u16>>,
+    /// Dedicated GPU-1 pre-uploaded MTP normed-embed buffer (`[flat, HIDDEN_SIZE]`), allocated
+    /// only when `options.pp_prefill_async_dma && mtp_head` (Wave P2; 0 B otherwise).
+    mtp_embed_device: Option<DeviceBuffer<'ctx, u16>>,
     normed: DeviceBuffer<'ctx, u16>,
     down_projection: DeviceBuffer<'ctx, u16>,
     lowrank: DeviceBuffer<'ctx, u16>,
@@ -17611,6 +18058,8 @@ struct ScratchConfig {
     prefill_last_logits_compact: bool,
     int8_padded_rows: usize,
     peer_staging: bool,
+    peer_recv_staging: bool,
+    mtp_embed_staging: bool,
 }
 
 impl ScratchConfig {
@@ -17669,6 +18118,16 @@ impl<'ctx> Scratch<'ctx> {
         };
         let int8_padded = cfg.int8_padded_rows * INT8_PADDED_N;
         let peer_staging = if cfg.peer_staging { flat * HC_WIDTH } else { 0 };
+        let peer_recv_staging = if cfg.peer_recv_staging {
+            flat * HC_WIDTH
+        } else {
+            0
+        };
+        let mtp_embed_staging = if cfg.mtp_embed_staging {
+            flat * HIDDEN_SIZE
+        } else {
+            0
+        };
         let bf16 = flat
             * (5 * HC_WIDTH
                 + 336
@@ -17696,7 +18155,9 @@ impl<'ctx> Scratch<'ctx> {
             + (outputs * HC_STREAMS).max(1)
             + inject * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS)
             + int8_padded
-            + peer_staging;
+            + peer_staging
+            + peer_recv_staging
+            + mtp_embed_staging;
         let prepared = if cfg.fused_gdn {
             flat * (2 * 2048 + 2 * 48)
         } else {
@@ -17741,6 +18202,14 @@ impl<'ctx> Scratch<'ctx> {
             peer_staging: cfg
                 .peer_staging
                 .then(|| ctx.allocate(flat * HC_WIDTH))
+                .transpose()?,
+            peer_recv_staging: cfg
+                .peer_recv_staging
+                .then(|| ctx.allocate(flat * HC_WIDTH))
+                .transpose()?,
+            mtp_embed_device: cfg
+                .mtp_embed_staging
+                .then(|| ctx.allocate(flat * HIDDEN_SIZE))
                 .transpose()?,
             normed: ctx.allocate(flat * HC_WIDTH)?,
             down_projection: ctx.allocate(flat * 336)?,
