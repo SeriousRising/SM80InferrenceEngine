@@ -86,9 +86,12 @@ impl Default for MtpTreeConfig {
 
 impl MtpTreeConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if !self.branch_threshold.is_finite() || !(0.0..=1.0).contains(&self.branch_threshold) {
+        if !self.branch_threshold.is_finite()
+            || self.branch_threshold <= 0.0
+            || self.branch_threshold > 1.0
+        {
             return Err(format!(
-                "--mtp-tree-branch-threshold must be in [0.0, 1.0], got {}",
+                "--mtp-tree-branch-threshold must be finite and in (0.0, 1.0], got {}",
                 self.branch_threshold
             ));
         }

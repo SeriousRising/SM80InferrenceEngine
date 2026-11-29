@@ -527,7 +527,9 @@ pub fn verify_tree_step(
             return (Some(child_node), draft);
         }
 
-        // Reject sibling j: update residual r <- norm(max(r - q^{(j)}, 0)).
+        // Reject sibling j: update residual r <- max(r - q^{(j)}, 0).
+        // Skip renormalizing on the final sibling so B = 1 matches `sample::verify`
+        // down to the last ULP (same `(residual, total)` passed to `pick`).
         let mut next_r: Vec<(i32, f64)> = others
             .iter()
             .map(|&(id, w)| (id, w - of(&proposal.q, id)))
@@ -538,8 +540,10 @@ pub fn verify_tree_step(
         }
         let total: f64 = next_r.iter().map(|(_, w)| *w).sum();
         if total > 0.0 && total.is_finite() {
-            for (_, w) in &mut next_r {
-                *w /= total;
+            if j + 1 < children.len() {
+                for (_, w) in &mut next_r {
+                    *w /= total;
+                }
             }
             r = next_r;
         } else {

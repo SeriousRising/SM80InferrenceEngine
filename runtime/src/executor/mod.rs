@@ -3652,9 +3652,25 @@ impl<'ctx> TreeScratch<'ctx> {
             -1
         };
         self.prefix_pos_host.as_mut_slice()?.fill(prefix_pos);
-        // Skip tree-closed block scoring on multi-step drafter frontiers (all committed prefix blocks scored).
-        self.closed_nodes_host.as_mut_slice()?.fill(-1);
-        self.closed_blocks_host.as_mut_slice()?.fill(-1);
+        // Mark any straddling ancestor block in `committed_blocks..visible_blocks` with sentinel
+        // `closed_node = -2` so `qsa_tree_block_scores_cuda` writes a deterministic finite score
+        // (`1.0e4f`) and `qsa_select*` never reads uninitialized `scores` slots at `base_len >= 2048`.
+        let closed_nodes = self.closed_nodes_host.as_mut_slice()?;
+        let closed_blocks = self.closed_blocks_host.as_mut_slice()?;
+        closed_nodes.fill(-1);
+        closed_blocks.fill(-1);
+        for (row, &node) in frontier_nodes.iter().enumerate() {
+            let d_off = i32::from(tree.depth[node].saturating_sub(1));
+            let rope_pos = base_len + d_off;
+            let visible_blocks = (rope_pos + 1) / (COMPRESS_RATIO as i32);
+            for slot_i in 0..tree_spec::MAX_TREE_CLOSED_BLOCKS {
+                let blk = committed_blocks + slot_i as i32;
+                if blk < visible_blocks {
+                    closed_nodes[row * tree_spec::MAX_TREE_CLOSED_BLOCKS + slot_i] = -2;
+                    closed_blocks[row * tree_spec::MAX_TREE_CLOSED_BLOCKS + slot_i] = blk;
+                }
+            }
+        }
         self.base_len_host.as_mut_slice()?[0] = base_len;
         self.presence_anc_host.as_mut_slice()?.fill(0);
 
@@ -3897,6 +3913,10 @@ pub struct Layer0Executor<'ctx> {
     /// Wave D12: the in-flight solo Rank-1 sampled step dispatches
     /// `lm_topk20_penalized_{split,merge}_cuda` (read until consumed by host sampling).
     head_topk_presence20: Cell<bool>,
+    /// Whether the most recently completed generation step applied `presence_penalty` on GPU
+    /// (retained past `head_topk_presence20.replace(false)` so `step_generation_tree_verify_keep_multi`
+    /// never double-subtracts `presence_penalty` on CPU).
+    last_step_presence_applied: Cell<bool>,
     /// Wave D2: single-request MTP absorb slices `launch_final_head` to row `tokens - 1`.
     head_last_row_only: Cell<bool>,
     /// Launch and commit semantics of the in-flight step.
@@ -6522,9 +6542,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             None
         };
         let (tree_scratch, tree_commit) = if tree_enabled {
-            if has_gdn && decode_slot_stride < tree_spec::MAX_TREE_NODES {
+            if decode_slot_stride != tree_spec::MAX_TREE_NODES {
                 return Err(ExecutorError::Manifest(format!(
-                    "--mtp-tree requires max_decode_tokens >= {} (e.g. --mtp-c1-drafts 7)",
+                    "--mtp-tree requires max_decode_tokens == {} (got {decode_slot_stride})",
                     tree_spec::MAX_TREE_NODES
                 )));
             }
@@ -6718,6 +6738,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 head_topk: Cell::new(false),
                 head_topk_fast20: Cell::new(false),
                 head_topk_presence20: Cell::new(false),
+                last_step_presence_applied: Cell::new(false),
                 head_last_row_only: Cell::new(false),
                 step_kind: Cell::new(StepKind::Reference),
                 skip_prefill_lm_head: Cell::new(false),
@@ -7714,6 +7735,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         if !self.slots[index].is_pending() {
             return Ok(());
         }
+        if self.slots[index].active_tree.is_some() {
+            return self.commit_tree(request, &[0], false);
+        }
         let accepted = self.scratch.output_tokens[index]
             .checked_sub(1)
             .ok_or(ExecutorError::NoStep)?;
@@ -8505,6 +8529,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.qsa_skip_ring_write.set(false);
         self.head_last_row_only.set(false);
         let presence_already_applied = self.head_topk_presence20.replace(false);
+        self.last_step_presence_applied
+            .set(presence_already_applied);
         let mut timing = timed?;
         let started = Instant::now();
         if !fast_d2h {
@@ -17081,7 +17107,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.active_tree_step.set(Some(tree));
         let step_res =
             self.step_generation_inner(&[request], true, false, StepKind::GenerationDecode);
-        let presence_already_applied = self.head_topk_presence20.get();
+        let presence_already_applied = self.last_step_presence_applied.get();
         self.active_tree_step.set(None);
         let (output, timing) = step_res?;
         let argmax = &output.requests[0].argmax;

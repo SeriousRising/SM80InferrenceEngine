@@ -4837,15 +4837,27 @@ impl BatchedMtpBackend {
     /// Truncates any slot carrying a pending branching tree down to its primary linear
     /// chain (`nodes 1..=primary_len`) and transfers the corresponding branch-0 proposals
     /// back onto `self.drafter`, guaranteeing a 100% lossless `c1 -> c2+` transition.
+    /// When multiple requests are active (`inputs.len() > 1 || self.live_slots > 1`),
+    /// `primary` is also capped at `self.draft_count` so `DeepAsym` (`primary = 5`) never
+    /// exceeds `c1_shared_recurrent_k8`'s `MAX_TOKENS = 5` batched limit.
     fn collapse_pending_trees_for_linear(
         &mut self,
         inputs: &[(BatchedMtpSlot, i64, Vec<i32>)],
     ) -> Vec<(BatchedMtpSlot, i64, Vec<i32>)> {
+        let multi_active = inputs.len() > 1 || self.live_slots > 1;
+        let max_len = if multi_active {
+            self.draft_count
+        } else {
+            usize::MAX
+        };
         let mut out = Vec::with_capacity(inputs.len());
         for (slot, current, drafts) in inputs {
             let idx = slot.target.rank0.slot_index();
             if let Some((tree, tree_props)) = self.pending_slot_tree[idx].take() {
-                let primary = tree.primary_chain_draft_len().min(drafts.len());
+                let primary = tree
+                    .primary_chain_draft_len()
+                    .min(drafts.len())
+                    .min(max_len);
                 let linear_props: Vec<Proposal> = tree_props
                     .proposals
                     .get(1..=primary)
@@ -4929,6 +4941,7 @@ impl BatchedMtpBackend {
         let index = slot.target.rank0.slot_index();
         self.groups[index] = Some((slot.target.rank0, group));
         self.c1_ema[index] = self.c1_adaptive_ema.then(C1AdaptiveEma::new);
+        self.pending_slot_tree[index] = None;
         slot
     }
 
@@ -5386,8 +5399,15 @@ impl BatchBackend for BatchedMtpBackend {
                 "cannot stage a mixed MTP batch while another MTP batch is staged",
             ));
         }
+        let collapsed_inputs;
+        let effective_inputs = if self.mtp_tree.enabled {
+            collapsed_inputs = self.collapse_pending_trees_for_linear(inputs);
+            collapsed_inputs.as_slice()
+        } else {
+            inputs
+        };
         let (verify_inputs, verify_forced) =
-            normalize_verify_batch(inputs, forced, self.variable_draft_lengths());
+            normalize_verify_batch(effective_inputs, forced, self.variable_draft_lengths());
         let slots: Vec<_> = inputs.iter().map(|(slot, _, _)| *slot).collect();
         let started = std::time::Instant::now();
         self.timing.round_started(started);

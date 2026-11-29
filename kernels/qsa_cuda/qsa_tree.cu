@@ -286,8 +286,19 @@ void qsa_tree_block_scores_cuda(
     const int meta_idx = row * QSA_MAX_CLOSED_BLOCKS + blk_slot;
     const int32_t closed_node = tree_closed_nodes_ptr[meta_idx];
     const int32_t logical_blk = tree_closed_blocks_ptr[meta_idx];
-    if (closed_node < 0 || closed_node >= snapshot_tokens || logical_blk < 0 ||
-        logical_blk >= scores_stride) {
+    if (logical_blk < 0 || logical_blk >= scores_stride) {
+        return;
+    }
+    // Sentinel `closed_node == -2` is used by Layer-48 frontier drafting so any straddling
+    // ancestor block above `committed_blocks` gets a deterministic finite score (never reading
+    // uninitialized `scores_ptr` entries).
+    if (closed_node == -2) {
+        if (tid == 0) {
+            scores_ptr[static_cast<int64_t>(row) * scores_stride + logical_blk] = 1.0e4f;
+        }
+        return;
+    }
+    if (closed_node < 0 || closed_node >= snapshot_tokens) {
         return;
     }
 

@@ -328,9 +328,12 @@ def verify_ptxas_stats(
     *,
     max_smem_bytes: int = MAX_STATIC_SMEM_BYTES,
     require_all_kernels: bool = False,
+    include_tree: bool = False,
 ) -> None:
     """Assert 0 stack frame / 0 register spills and bounded static smem."""
     expected_names = [name for name, _, _, _ in KERNEL_CONFIGS]
+    if include_tree:
+        expected_names.extend(name for name, _, _, _, _ in TREE_KERNEL_CONFIGS)
     if require_all_kernels:
         missing = [name for name in expected_names if name not in ptxas_stats]
         if missing:
@@ -448,7 +451,7 @@ def build_qsa_cuda(
     combined_ptxas = dict(ptxas_stats)
     combined_ptxas.update(tree_ptxas_stats)
     if check_spills and combined_ptxas:
-        verify_ptxas_stats(combined_ptxas)
+        verify_ptxas_stats(combined_ptxas, include_tree=True)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
     tree_digest = hashlib.sha256(tree_cubin.read_bytes()).hexdigest()
     manifest = manifest_for_digest(

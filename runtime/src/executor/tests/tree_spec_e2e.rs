@@ -347,6 +347,10 @@ fn mtp_tree_rank1_presence_penalized_verify_launches_tree_topk_and_compacts_stre
             .any(|l| l.name == topk_cuda::MERGE20_PENALIZED_KERNEL),
         "presence-penalized tree verify must launch lm_topk20_penalized_merge_cuda"
     );
+    assert!(
+        exec.last_step_presence_applied.get(),
+        "step_generation_tree_verify_keep_multi must record presence_already_applied=true so CPU never double-subtracts presence_penalty"
+    );
 
     // Committing secondary branch [0, 6, 7] with compact_streams = true must enable
     // streams_a compaction (`compact_streams = 1`, `grid.y = num_qsa + 1`).
@@ -512,6 +516,31 @@ fn mtp_tree_pp2_generator_and_drafter_frontier_round_with_deferred_rank0_commit(
         generator.rank0_committed_position(req.rank0).unwrap(),
         outcome.accepted_path.len() as i64 - 1
     );
+
+    // Multi-accepted-token absorb (`accepted_tokens.len() == 3`) must read top-k row 2 cleanly,
+    // and Layer-48 frontier staging at `base_len = 2054` (straddling block 513) must mark
+    // `closed_nodes = -2, closed_blocks = 513` so `qsa_select*` never reads uninitialized scores.
+    {
+        let exec = drafter.executor_mut();
+        let bush = TreeSpec::preset(MtpTreeTopology::Bush);
+        let frontier_d2 = bush.frontier_levels()[1].clone(); // depth 2 -> d_off = 1 -> rope_pos = 2055
+        let ts = exec.tree_scratch.as_mut().expect("tree scratch");
+        ts.upload_for_drafter_frontier(&exec.stream, &bush, &frontier_d2, 2054)
+            .unwrap();
+        exec.stream.synchronize().unwrap();
+        assert_eq!(ts.closed_nodes_host.as_slice().unwrap()[0], -2);
+        assert_eq!(ts.closed_blocks_host.as_slice().unwrap()[0], 513);
+    }
+    let multi3 = generator
+        .rank1_executor()
+        .device_multi_rows(req.rank1)
+        .unwrap()
+        .prefix(3)
+        .unwrap();
+    let (drafts3, _, _) = drafter
+        .draft_tree_round_with_hooks(d_req, &[0, 1, 2], multi3, 7, &mut |_, _| {}, &mut || Ok(()))
+        .unwrap();
+    assert!(!drafts3.is_empty());
 
     generator.release(req).unwrap();
     drafter.release(d_req).unwrap();

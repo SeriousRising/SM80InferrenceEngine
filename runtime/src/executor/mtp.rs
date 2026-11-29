@@ -2077,8 +2077,12 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         if single_row_head {
             self.executor.set_head_last_row_only(false);
         }
+        // On an `mtp_head` executor `generation_multi` is always `Some`, so `argmax_first = 0`
+        // and `launch_final_head` places the bonus row's top-k outputs at `accepted_tokens.len() - 1`
+        // (whether `head_last_row_only` is true or false).
+        let last_head_row = accepted_tokens.len() - 1;
         let root_cands = match &absorb_res {
-            Ok(_) => self.executor.last_topk_candidates(0),
+            Ok(_) => self.executor.last_topk_candidates(last_head_row),
             Err(_) => Ok((Vec::new(), Vec::new())),
         };
         let _ = self.executor.set_draft_confidence(prev_conf);
