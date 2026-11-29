@@ -1106,6 +1106,11 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         self.executor.mtp_single_graph_active()
     }
 
+    /// Opt-in MTP tree speculation configuration (`default = disabled`).
+    pub fn mtp_tree_config(&self) -> super::tree_spec::MtpTreeConfig {
+        self.executor.mtp_tree_config()
+    }
+
     pub fn max_decode_tokens(&self) -> usize {
         self.executor.max_decode_tokens()
     }
@@ -1155,6 +1160,12 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
     /// distribution to draw from.
     pub fn take_proposals(&mut self, request: Request) -> Vec<Proposal> {
         std::mem::take(&mut self.proposals[request.slot_index()])
+    }
+
+    /// Replaces `request`'s linear draft proposals (used when truncating a pending
+    /// branching tree down to its primary chain on a `c1 -> c2+` transition).
+    pub(crate) fn set_proposals(&mut self, request: Request, proposals: Vec<Proposal>) {
+        self.proposals[request.slot_index()] = proposals;
     }
 
     /// Forks `source`'s drafter slot and `base_position` into a fresh slot.
@@ -1563,9 +1574,11 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         }
         let result = (|| {
             let need_confidence = allow_confidence
-                && self
+                && (self
                     .adaptive
-                    .is_some_and(|a| a.applies_to_batch(inputs.len()));
+                    .is_some_and(|a| a.applies_to_batch(inputs.len()))
+                    || (self.executor.mtp_tree_config().enabled
+                        && self.executor.draft_confidence_enabled()));
             if self.adaptive.is_some() && !need_confidence {
                 self.executor.set_draft_confidence(false)?;
                 let res = self.absorb_with_mode_inner_post_launch(
@@ -1996,6 +2009,250 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             self.draft_chains_batched_with_hook(absorbed, draft_count, on_draft)?;
         self.round_phases += chained;
         Ok(drafts)
+    }
+
+    /// Solo (`batch == 1`) opt-in Layer-48 MTP tree drafting round (`--mtp-tree`):
+    ///
+    /// 1. Absorbs `accepted_tokens` with contiguous Rank-1 `verify_multi` rows (`on_post_launch`
+    ///    fires right after GPU 1 enqueue so Rank-0 deferred `commit_tree` overlaps cleanly).
+    /// 2. Computes root top-1 probability and picks `TreeSpec::select_for_root`.
+    /// 3. If the chosen topology is a linear chain (e.g., high-confidence short context under
+    ///    `Adaptive`, or tight context ceiling), delegates to `draft_chains_batched_with_hook`
+    ///    and returns `(drafts, TreeSpec::chain(drafts.len() + 1), None)` with linear proposals
+    ///    left in `self.proposals[slot]` so the next round runs the standard linear fast path.
+    /// 4. If branching, expands root `0`'s children from the absorb Top-K and runs one parallel
+    ///    frontier step (`step_mtp_tree_frontier`) per remaining internal depth level, returning
+    ///    `(drafts, tree, Some(tree_proposals))`.
+    pub fn draft_tree_round_with_hooks(
+        &mut self,
+        request: Request,
+        accepted_tokens: &[i64],
+        verify_multi: DeviceMultiRows,
+        linear_draft_count: usize,
+        on_draft: &mut dyn FnMut(Request, &[i32]),
+        on_post_launch: &mut dyn FnMut() -> Result<(), ExecutorError>,
+    ) -> Result<
+        (
+            Vec<i32>,
+            super::tree_spec::TreeSpec,
+            Option<super::tree_spec::TreeProposals>,
+        ),
+        ExecutorError,
+    > {
+        use super::tree_spec::{MAX_TREE_NODES, TreeProposals, TreeSpec};
+
+        let config = self.executor.mtp_tree_config();
+        if !config.enabled {
+            return Err(ExecutorError::Manifest(
+                "draft_tree_round_with_hooks requires --mtp-tree enabled".to_owned(),
+            ));
+        }
+        let max_drafts = self.max_drafts();
+        if linear_draft_count == 0 || linear_draft_count > max_drafts {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "linear draft count must be in 1..={max_drafts}"
+            )));
+        }
+        if accepted_tokens.is_empty() {
+            return Err(ExecutorError::InvalidBatch(
+                "draft_tree_round_with_hooks needs at least one accepted token".to_owned(),
+            ));
+        }
+
+        let slot_index = request.slot_index();
+        let prev_conf = self.executor.draft_confidence_enabled();
+        self.executor.set_draft_confidence(true)?;
+        let single_row_head = accepted_tokens.len() > 1;
+        if single_row_head {
+            self.executor.set_head_last_row_only(true);
+        }
+        let absorb_res = self.absorb_batched_with_post_launch(
+            &[DraftBatchInput {
+                request,
+                next_token_ids: accepted_tokens,
+                target_multi: TargetMulti::Device(verify_multi),
+            }],
+            on_post_launch,
+        );
+        if single_row_head {
+            self.executor.set_head_last_row_only(false);
+        }
+        let root_cands = match &absorb_res {
+            Ok(_) => self.executor.last_topk_candidates(0),
+            Err(_) => Ok((Vec::new(), Vec::new())),
+        };
+        let _ = self.executor.set_draft_confidence(prev_conf);
+        let mut steps = absorb_res?;
+        let absorb_step = steps.pop().expect("one absorb step");
+        self.round_phases.add_step(&absorb_step);
+        let (root_logits, root_ids) = root_cands?;
+
+        let sampling = self
+            .executor
+            .slot_sampling(request)
+            .unwrap_or(Sampling::GREEDY);
+        let root_top1 = super::sample::top1_probability(&root_logits, &root_ids, &sampling);
+        let new_base_pos = self.base_positions[slot_index];
+        let next_root_pos = (new_base_pos + 1).max(0) as usize;
+        let max_nodes_room = self
+            .executor
+            .max_context_limit()
+            .map_or(MAX_TREE_NODES, |max_ctx| {
+                max_ctx.saturating_sub(next_root_pos).min(MAX_TREE_NODES)
+            })
+            .min(self.executor.max_decode_tokens());
+        let capped_linear = linear_draft_count.min(max_nodes_room.saturating_sub(1).max(1));
+        let tree = if max_nodes_room < MAX_TREE_NODES {
+            TreeSpec::chain(capped_linear + 1)
+        } else {
+            TreeSpec::select_for_root(config, next_root_pos, root_top1, capped_linear)
+        };
+
+        if tree.is_linear_chain() {
+            let (mut drafted, chained) = self.draft_chains_batched_with_hook(
+                vec![(request, absorb_step)],
+                tree.len - 1,
+                on_draft,
+            )?;
+            self.round_phases += chained;
+            let drafts = drafted.pop().expect("one drafted chain");
+            let actual_tree = TreeSpec::chain(drafts.len() + 1);
+            return Ok((drafts, actual_tree, None));
+        }
+
+        // Branching tree: expand root 0 from absorb Top-K and each remaining internal depth
+        // level in parallel via `step_mtp_tree_frontier`.
+        let root_children = tree.children_of(0);
+        let root_sample_pos = (new_base_pos + 2) as u64;
+        let root_props = super::sample::draft_tree_children(
+            &root_logits,
+            &root_ids,
+            &sampling,
+            root_sample_pos,
+            root_children.len(),
+        );
+        if root_props.len() < root_children.len() {
+            // Degenerate vocab fallback: stay cleanly on linear chain.
+            let (mut drafted, chained) = self.draft_chains_batched_with_hook(
+                vec![(request, absorb_step)],
+                capped_linear,
+                on_draft,
+            )?;
+            self.round_phases += chained;
+            let drafts = drafted.pop().expect("one drafted chain");
+            let actual_tree = TreeSpec::chain(drafts.len() + 1);
+            return Ok((drafts, actual_tree, None));
+        }
+
+        // Clear any single-proposal entry from absorb before building tree proposals.
+        self.proposals[slot_index].clear();
+        let root_multi_dev = self.executor.device_multi_rows(request)?.last();
+        let root_hidden = self.executor.read_device_multi_row(root_multi_dev)?;
+
+        let mut node_tokens = [0i32; MAX_TREE_NODES];
+        let mut node_hidden: [Option<Vec<u16>>; MAX_TREE_NODES] = std::array::from_fn(|_| None);
+        let mut node_proposals: Vec<Option<Proposal>> = vec![None; tree.len];
+        node_hidden[0] = Some(root_hidden);
+        for (&child_idx, prop) in root_children.iter().zip(root_props) {
+            node_tokens[child_idx] = prop.token;
+            node_proposals[child_idx] = Some(prop);
+        }
+
+        let drafter_base_len = (new_base_pos + 1) as i32;
+        let mut expanded_ok = true;
+        for frontier_nodes in tree.frontier_levels() {
+            let mut token_ids = Vec::with_capacity(frontier_nodes.len());
+            let mut parent_hidden = Vec::with_capacity(frontier_nodes.len() * HC_WIDTH);
+            for &u in &frontier_nodes {
+                token_ids.push(i64::from(node_tokens[u]));
+                let p = tree.parent[u] as usize;
+                let h = node_hidden[p].as_ref().ok_or_else(|| {
+                    ExecutorError::InvalidBatch(format!(
+                        "missing parent hidden state for tree node {u} (parent {p})"
+                    ))
+                })?;
+                parent_hidden.extend_from_slice(h);
+            }
+            let normed_embed_bf16 = self.glue.normed_embed(&token_ids)?;
+            let normed_hidden = self
+                .glue
+                .normed_hidden(frontier_nodes.len(), &parent_hidden)?;
+            let req = DecodeRequest {
+                request,
+                tokens_bf16: Vec::new(),
+                token_ids: Vec::new(),
+                entry_pending: None,
+                layer_inputs: Vec::new(),
+                mtp_glue: Some(MtpGlueInput {
+                    normed_embed_bf16,
+                    hidden: MtpHidden::HostNormed(normed_hidden),
+                }),
+                device_inputs: false,
+            };
+            let (_argmax, cands, multi_bf16) = self.executor.step_mtp_tree_frontier(
+                req,
+                &tree,
+                &frontier_nodes,
+                drafter_base_len,
+            )?;
+            for (row, &u) in frontier_nodes.iter().enumerate() {
+                let row_hidden = multi_bf16[row * HC_WIDTH..(row + 1) * HC_WIDTH].to_vec();
+                node_hidden[u] = Some(row_hidden);
+                let children = tree.children_of(u);
+                if children.is_empty() {
+                    continue;
+                }
+                let sample_pos = (new_base_pos + 2 + i64::from(tree.depth[u])) as u64;
+                let child_props = super::sample::draft_tree_children(
+                    &cands[row].0,
+                    &cands[row].1,
+                    &sampling,
+                    sample_pos,
+                    children.len(),
+                );
+                if child_props.len() < children.len() {
+                    expanded_ok = false;
+                    break;
+                }
+                for (&c, prop) in children.iter().zip(child_props) {
+                    node_tokens[c] = prop.token;
+                    node_proposals[c] = Some(prop);
+                }
+            }
+            if !expanded_ok {
+                break;
+            }
+        }
+
+        if !expanded_ok {
+            // Degenerate vocab fallback: emit only the fully populated primary chain prefix.
+            let mut primary_drafts = Vec::new();
+            let mut primary_props = Vec::new();
+            let mut cur = 0usize;
+            while let Some(&first_child) = tree.children_of(cur).first() {
+                let Some(prop) = node_proposals[first_child].clone() else {
+                    break;
+                };
+                primary_drafts.push(prop.token);
+                primary_props.push(prop);
+                cur = first_child;
+            }
+            if primary_drafts.is_empty() {
+                primary_drafts.push(*absorb_step.argmax.last().expect("absorb argmax"));
+            }
+            self.proposals[slot_index] = primary_props;
+            on_draft(request, &primary_drafts);
+            let chain_tree = TreeSpec::chain(primary_drafts.len() + 1);
+            return Ok((primary_drafts, chain_tree, None));
+        }
+
+        let drafts = node_tokens[1..tree.len].to_vec();
+        on_draft(request, &drafts);
+        let tree_proposals = TreeProposals {
+            tree,
+            proposals: node_proposals,
+        };
+        Ok((drafts, tree, Some(tree_proposals)))
     }
 }
 

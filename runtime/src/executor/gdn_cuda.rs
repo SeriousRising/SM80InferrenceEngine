@@ -36,10 +36,18 @@ pub(crate) const CONV_PREPARE_BA_KERNEL: &str = "gdn_conv_prepare_ba_cuda";
 pub(crate) const CONV_PREPARE_BA_K8_KERNEL: &str = "gdn_conv_prepare_ba_k8_cuda";
 pub(crate) const GATED_RMS_NORM_KERNEL: &str = "gdn_gated_rms_norm_cuda";
 pub(crate) const BATCH_COMMIT_RESTORE_KERNEL: &str = "gdn_batch_commit_restore_cuda";
+pub(crate) const RECURRENT_TREE_K8_KERNEL: &str = "gdn_recurrent_warp_tree_k8";
+pub(crate) const CONV_PREPARE_BA_TREE_K8_KERNEL: &str = "gdn_conv_prepare_ba_tree_k8_cuda";
+pub(crate) const PLE_SHORT_CONV_TREE_K8_KERNEL: &str = "ple_short_conv_tree_k8_cuda";
 
 const CORE_KERNEL_NAMES: [&str; 3] = [PREFILL_PREPARE_KERNEL, PREFILL_KERNEL, RECURRENT_KERNEL];
 const DECODE_FAST_KERNEL_NAMES: [&str; 2] = [CONV_PREPARE_BA_KERNEL, GATED_RMS_NORM_KERNEL];
 const K8_KERNEL_NAMES: [&str; 2] = [RECURRENT_K8_KERNEL, CONV_PREPARE_BA_K8_KERNEL];
+const TREE_KERNEL_NAMES: [&str; 3] = [
+    RECURRENT_TREE_K8_KERNEL,
+    CONV_PREPARE_BA_TREE_K8_KERNEL,
+    PLE_SHORT_CONV_TREE_K8_KERNEL,
+];
 
 const PREFILL_PREPARE_ARGS: &[(&str, &str)] = &[
     ("conv_ptr", "*bf16"),
@@ -133,6 +141,65 @@ const RECURRENT_FUSED_NORM_ARGS: &[(&str, &str)] = &[
     ("eps", "fp32"),
     ("qkvz_stride", "i32"),
     ("indices_seq_stride", "i32"),
+];
+
+const RECURRENT_TREE_ARGS: &[(&str, &str)] = &[
+    ("decay", "*fp32"),
+    ("beta", "*fp32"),
+    ("q", "*fp32"),
+    ("k", "*fp32"),
+    ("v", "*bf16"),
+    ("o", "*bf16"),
+    ("h0", "*fp32"),
+    ("ht", "*fp32"),
+    ("cu_seqlens", "*i32"),
+    ("ssm_state_indices", "*i32"),
+    ("num_accepted_tokens", "*i32"),
+    ("N", "i64"),
+    ("T", "i64"),
+    ("tree_parent", "*i32"),
+];
+
+const CONV_PREPARE_BA_TREE_ARGS: &[(&str, &str)] = &[
+    ("x_ptr", "*bf16"),
+    ("w_ptr", "*bf16"),
+    ("conv_state_ptr", "*bf16"),
+    ("conv_state_indices_ptr", "*i32"),
+    ("num_accepted_tokens_ptr", "*i32"),
+    ("query_start_loc_ptr", "*i32"),
+    ("snapshot_ptr", "*bf16"),
+    ("o_ptr", "*bf16"),
+    ("q_ptr", "*fp32"),
+    ("k_ptr", "*fp32"),
+    ("v_ptr", "*bf16"),
+    ("A_log_ptr", "*fp32"),
+    ("ba_ptr", "*bf16"),
+    ("dt_bias_ptr", "*bf16"),
+    ("decay_ptr", "*fp32"),
+    ("beta_ptr", "*fp32"),
+    ("scale", "fp32"),
+    ("softplus_beta", "fp32"),
+    ("softplus_threshold", "fp32"),
+    ("batch", "i32"),
+    ("num_cache_lines", "i32"),
+    ("stride_x_token", "i64"),
+    ("stride_o_token", "i64"),
+    ("tree_conv_anc_ptr", "*i32"),
+];
+
+const PLE_SHORT_CONV_TREE_ARGS: &[(&str, &str)] = &[
+    ("x_ptr", "*bf16"),
+    ("state_ptr", "*bf16"),
+    ("w_ptr", "*bf16"),
+    ("residual_ptr", "*bf16"),
+    ("outer_residual_ptr", "*bf16"),
+    ("out_ptr", "*bf16"),
+    ("history_ptr", "*bf16"),
+    ("state_indices_ptr", "*i32"),
+    ("token_request_ptr", "*i32"),
+    ("query_start_ptr", "*i32"),
+    ("tree_ple_anc_ptr", "*i32"),
+    ("tokens", "i32"),
 ];
 
 pub(crate) struct GdnCudaBackend<'ctx> {
@@ -388,6 +455,54 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         );
         Ok(stream.launch(function, config, args)?)
     }
+
+    pub fn has_tree(&self) -> bool {
+        TREE_KERNEL_NAMES
+            .iter()
+            .all(|name| self.functions.contains_key(*name))
+    }
+
+    pub fn recurrent_tree_k8_function(&self) -> &Function<'ctx> {
+        &self.functions[RECURRENT_TREE_K8_KERNEL]
+    }
+
+    pub fn recurrent_tree_k8_config(&self, batch: u32) -> LaunchConfig {
+        recurrent_config(&self.specs[RECURRENT_TREE_K8_KERNEL], batch)
+    }
+
+    pub fn launch_conv_prepare_ba_tree_k8(
+        &self,
+        stream: &Stream<'ctx>,
+        batch: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(args.len(), CONV_PREPARE_BA_TREE_ARGS.len());
+        let spec = &self.specs[CONV_PREPARE_BA_TREE_K8_KERNEL];
+        let function = &self.functions[CONV_PREPARE_BA_TREE_K8_KERNEL];
+        let config = LaunchConfig::new(
+            [batch, 80, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        );
+        Ok(stream.launch(function, config, args)?)
+    }
+
+    pub fn launch_ple_short_conv_tree_k8(
+        &self,
+        stream: &Stream<'ctx>,
+        tokens: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(args.len(), PLE_SHORT_CONV_TREE_ARGS.len());
+        let spec = &self.specs[PLE_SHORT_CONV_TREE_K8_KERNEL];
+        let function = &self.functions[PLE_SHORT_CONV_TREE_K8_KERNEL];
+        let config = LaunchConfig::new(
+            [tokens, 80, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        );
+        Ok(stream.launch(function, config, args)?)
+    }
 }
 
 fn recurrent_config(spec: &KernelSpec, batch: u32) -> LaunchConfig {
@@ -409,6 +524,9 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         CONV_PREPARE_BA_KERNEL | CONV_PREPARE_BA_K8_KERNEL => CONV_PREPARE_BA_ARGS,
         GATED_RMS_NORM_KERNEL => GATED_RMS_NORM_ARGS,
         BATCH_COMMIT_RESTORE_KERNEL => BATCH_COMMIT_RESTORE_ARGS,
+        RECURRENT_TREE_K8_KERNEL => RECURRENT_TREE_ARGS,
+        CONV_PREPARE_BA_TREE_K8_KERNEL => CONV_PREPARE_BA_TREE_ARGS,
+        PLE_SHORT_CONV_TREE_K8_KERNEL => PLE_SHORT_CONV_TREE_ARGS,
         other => {
             return Err(ExecutorError::Manifest(format!(
                 "unexpected gdn_cuda kernel {other}"
@@ -482,6 +600,27 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         }
         return Ok(());
     }
+    if spec.name == PLE_SHORT_CONV_TREE_K8_KERNEL {
+        let c = get("C")?;
+        let state_len = get("STATE_LEN")?;
+        let kernel_size = get("KERNEL_SIZE")?;
+        let dilation = get("DILATION")?;
+        let max_tokens = get("MAX_TOKENS")?;
+        if c != 10_240 || state_len != 9 || kernel_size != 4 || dilation != 3 || max_tokens != 8 {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: unsupported ple_short_conv_tree geometry C={c} STATE_LEN={state_len} \
+                 KERNEL_SIZE={kernel_size} DILATION={dilation} MAX_TOKENS={max_tokens}",
+                spec.name
+            )));
+        }
+        if spec.num_warps != 4 {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: expected num_warps=4, found {}",
+                spec.name, spec.num_warps
+            )));
+        }
+        return Ok(());
+    }
     let h = get("H")?;
     let hv = get("HV")?;
     let k = get("K")?;
@@ -510,9 +649,12 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     }
     if matches!(
         spec.name.as_str(),
-        CONV_PREPARE_BA_KERNEL | CONV_PREPARE_BA_K8_KERNEL
+        CONV_PREPARE_BA_KERNEL | CONV_PREPARE_BA_K8_KERNEL | CONV_PREPARE_BA_TREE_K8_KERNEL
     ) {
-        let expected_tokens = if spec.name == CONV_PREPARE_BA_K8_KERNEL {
+        let expected_tokens = if matches!(
+            spec.name.as_str(),
+            CONV_PREPARE_BA_K8_KERNEL | CONV_PREPARE_BA_TREE_K8_KERNEL
+        ) {
             8
         } else {
             5
@@ -548,7 +690,10 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         }
         return Ok(());
     }
-    if spec.name == RECURRENT_K8_KERNEL {
+    if matches!(
+        spec.name.as_str(),
+        RECURRENT_K8_KERNEL | RECURRENT_TREE_K8_KERNEL
+    ) {
         let seqlen = get("SEQLEN")?;
         let snapshot_tokens = get("SNAPSHOT_TOKENS")?;
         let stride_state_indices = get("STRIDE_STATE_INDICES")?;
@@ -600,6 +745,16 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_with_fused_norm(directory: &Path, include_fused_norm: bool) {
+    write_mock_pack_entries(directory, include_fused_norm, false);
+}
+
+#[cfg(test)]
+pub(crate) fn write_mock_pack_with_tree(directory: &Path) {
+    write_mock_pack_entries(directory, true, true);
+}
+
+#[cfg(test)]
+fn write_mock_pack_entries(directory: &Path, include_fused_norm: bool, include_tree: bool) {
     let cubin = b"fake-gdn-cuda-cubin";
     let hash: String = sha256(cubin)
         .as_bytes()
@@ -758,6 +913,57 @@ pub(crate) fn write_mock_pack_with_fused_norm(directory: &Path, include_fused_no
             "arguments": args_json(RECURRENT_FUSED_NORM_ARGS),
         }));
     }
+    if include_tree {
+        kernels.push(serde_json::json!({
+            "name": RECURRENT_TREE_K8_KERNEL,
+            "entry_symbol": RECURRENT_TREE_K8_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 2,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(16, 48, 1)",
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128,
+                "LANES_PER_ROW": 16, "R_V": 2, "WARPS_PER_BLOCK": 2, "V_TILES": 16,
+                "STREAMING_STORE": 0, "SEQLEN": 8, "SNAPSHOT_TOKENS": 8, "STRIDE_STATE_INDICES": 8,
+            },
+            "arguments": args_json(RECURRENT_TREE_ARGS),
+        }));
+        kernels.push(serde_json::json!({
+            "name": CONV_PREPARE_BA_TREE_K8_KERNEL,
+            "entry_symbol": CONV_PREPARE_BA_TREE_K8_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 4,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(80, 1, 1)",
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128, "CONV_DIM": 10240,
+                "SEQLEN": 8, "STATE_LEN": 7, "SNAPSHOT_TOKENS": 8,
+                "STRIDE_CONV_STATE_SEQ": 71680, "STRIDE_STATE_INDICES": 8, "BA_STRIDE": 96,
+            },
+            "arguments": args_json(CONV_PREPARE_BA_TREE_ARGS),
+        }));
+        kernels.push(serde_json::json!({
+            "name": PLE_SHORT_CONV_TREE_K8_KERNEL,
+            "entry_symbol": PLE_SHORT_CONV_TREE_K8_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 4,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(80, 1, 1)",
+            "constexprs": {
+                "C": 10240, "STATE_LEN": 9, "KERNEL_SIZE": 4, "DILATION": 3, "MAX_TOKENS": 8,
+            },
+            "arguments": args_json(PLE_SHORT_CONV_TREE_ARGS),
+        }));
+    }
     let manifest = serde_json::json!({
         "format": "sm80-cuda-kernels/v1",
         "target": { "backend": "cuda", "architecture": 80, "warp_size": 32 },
@@ -828,5 +1034,22 @@ mod tests {
             GdnCudaBackend::load(&ctx, &bad.0, true, true),
             Err(ExecutorError::Manifest(msg)) if msg.contains(RECURRENT_K8_FUSED_NORM_KERNEL)
         ));
+    }
+
+    #[test]
+    fn loads_optional_tree_kernels_and_keeps_legacy_packs_compatible() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+        let tree_dir = TempDir::new();
+        write_mock_pack_with_tree(&tree_dir.0);
+        let backend = GdnCudaBackend::load(&ctx, &tree_dir.0, true, true).unwrap();
+        assert!(backend.has_tree());
+        assert_eq!(backend.recurrent_tree_k8_config(1).grid, [16, 48, 1]);
+
+        let legacy_dir = TempDir::new();
+        write_mock_pack_with_fused_norm(&legacy_dir.0, true);
+        let legacy = GdnCudaBackend::load(&ctx, &legacy_dir.0, true, true).unwrap();
+        assert!(!legacy.has_tree());
     }
 }

@@ -23,10 +23,14 @@ use crate::executor::generate::{
 use crate::executor::inkling2::MAX_STEP_TOKENS_LIMIT as MAX_INKLING2_STEP_TOKENS;
 use crate::executor::inkling2::{Inkling2KernelDirs, MAX_SLOTS_LIMIT as INKLING2_MAX_SLOTS};
 use crate::executor::mtp::{
-    AdaptiveMtpConfig, BatchedMtpDrafter, DEFAULT_ADAPTIVE_MTP_MIN_BATCH,
+    Accepted, AdaptiveMtpConfig, BatchedMtpDrafter, DEFAULT_ADAPTIVE_MTP_MIN_BATCH,
     DEFAULT_ADAPTIVE_MTP_MIN_DRAFTS, DEFAULT_ADAPTIVE_MTP_THRESHOLD, DraftNextInput, ForcedRows,
     MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook, forced_accept, forced_rows_of,
     should_stop_adaptive,
+};
+use crate::executor::tree_spec::{
+    DEFAULT_TREE_BRANCH_THRESHOLD, MAX_TREE_NODES, MtpTreeConfig, MtpTreeTopology, TreeProposals,
+    TreeSpec,
 };
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorError, ExecutorOptions,
@@ -142,6 +146,16 @@ pub struct EngineConfig {
     /// `--adaptive-mtp-min-batch N`: minimum batch size at which `--adaptive-mtp`
     /// activates, `1..=MAX_REQUESTS` (default 1; requires `--adaptive-mtp`).
     pub adaptive_mtp_min_batch: Option<usize>,
+    /// `--mtp-tree`: opt-in 100% lossless M<=8 MTP tree speculation for solo `c1`
+    /// decode (default off; 0 B extra VRAM when off, < 1 MiB/card when on).
+    pub mtp_tree: bool,
+    /// `--mtp-tree-topology MODE`: preset tree topology (`adaptive|deep-asym|fork2|bal2|wide3|bush|chain`;
+    /// default `adaptive`; requires `--mtp-tree`).
+    pub mtp_tree_topology: Option<MtpTreeTopology>,
+    /// `--mtp-tree-branch-threshold FLOAT`: root top-1 confidence threshold in `(0, 1]` below
+    /// which `adaptive` switches from linear chain to a branching tree at short context
+    /// (default `0.80`; requires `--mtp-tree`).
+    pub mtp_tree_branch_threshold: Option<f32>,
     /// `--fast-ple-stage` (Unit P26v2): opt-in parallel PLE+embedding staging pool
     /// with 2-thread async speculative prefetching and parallel prefill `madvise`
     /// on rank 0 (default off).
@@ -263,6 +277,9 @@ impl Default for EngineConfig {
             adaptive_mtp_threshold: None,
             adaptive_mtp_min_drafts: None,
             adaptive_mtp_min_batch: None,
+            mtp_tree: false,
+            mtp_tree_topology: None,
+            mtp_tree_branch_threshold: None,
             fast_ple_stage: false,
             inkling_full_graphs: false,
             inkling_serve_graphs: false,
@@ -480,7 +497,10 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-fused-mlp-tc          Wave D7 (Q47) opt-in zero-global-split-K SM80 Tensor-Core BF16 GEMM for fused_mlp ([1800, 2560] at M=1..8; requires --small-gemm fused and --gemm cublas; 0 B extra VRAM; default off)\n\
  --small-gemm-cuda-kernels DIR  build_kernels.py --set small_gemm_cuda output (defaults to sibling small_gemm_cuda)\n\
  --int8-projections LIST      opt-in load-time W8A16 dense Marlin quantization for Qwen families (gdn_out,shared,qsa,hc,ple,lm_head,all; requires --w8a16-backend marlin)\n\
- --int8-projections-replace   drop quantized BF16 originals and serve all M via wide Marlin dense tiles (requires --int8-projections and --marlin-dense-tiles wide)";
+ --int8-projections-replace   drop quantized BF16 originals and serve all M via wide Marlin dense tiles (requires --int8-projections and --marlin-dense-tiles wide)\n\
+ --mtp-tree                   opt-in 100% lossless M<=8 MTP tree speculation for solo c1 decode (requires --mtp, --gdn-decode-fast, --qsa-cuda-select, and --max-batch >= 2; default off)\n\
+ --mtp-tree-topology MODE     tree preset for --mtp-tree: adaptive (default), deep-asym, fork2, bal2, wide3, bush, chain\n\
+ --mtp-tree-branch-threshold F  root top-1 probability threshold in (0, 1] below which adaptive branches at short context (default 0.80; requires --mtp-tree)";
 
 #[derive(Clone, Debug, Default)]
 struct LoopCdCli {
@@ -580,6 +600,7 @@ impl EngineConfig {
             "--int8-projections-replace" => self.options.int8_projections_replace = true,
             "--adaptive-mtp" => self.adaptive_mtp = true,
             "--mtp-c1-adaptive-ema" => self.mtp_c1_adaptive_ema = true,
+            "--mtp-tree" => self.mtp_tree = true,
             "--inkling-full-graphs" => self.inkling_full_graphs = true,
             "--inkling-serve-graphs" => self.inkling_serve_graphs = true,
             "--inkling-marlin-l1" => self.inkling_marlin_l1 = true,
@@ -694,6 +715,8 @@ impl EngineConfig {
             | "--adaptive-mtp-threshold"
             | "--adaptive-mtp-min-drafts"
             | "--adaptive-mtp-min-batch"
+            | "--mtp-tree-topology"
+            | "--mtp-tree-branch-threshold"
             | "--draft-head"
             | "--draft-vocab"
             | "--draft-vocab-size"
@@ -872,6 +895,20 @@ impl EngineConfig {
                         .filter(|n| (1..=MAX_REQUESTS).contains(n))
                         .ok_or_else(|| {
                             format!("--adaptive-mtp-min-batch must be in 1..={MAX_REQUESTS}")
+                        })?,
+                )
+            }
+            "--mtp-tree-topology" => {
+                self.mtp_tree_topology = Some(MtpTreeTopology::parse(&value)?);
+            }
+            "--mtp-tree-branch-threshold" => {
+                self.mtp_tree_branch_threshold = Some(
+                    value
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|t| t.is_finite() && *t > 0.0 && *t <= 1.0)
+                        .ok_or_else(|| {
+                            "--mtp-tree-branch-threshold must be finite and in (0, 1]".to_owned()
                         })?,
                 )
             }
@@ -1819,6 +1856,35 @@ impl EngineConfig {
         if !self.adaptive_mtp && self.adaptive_mtp_min_batch.is_some() {
             return Err("--adaptive-mtp-min-batch requires --adaptive-mtp".to_owned());
         }
+        if !self.mtp_tree && self.mtp_tree_topology.is_some() {
+            return Err("--mtp-tree-topology requires --mtp-tree".to_owned());
+        }
+        if !self.mtp_tree && self.mtp_tree_branch_threshold.is_some() {
+            return Err("--mtp-tree-branch-threshold requires --mtp-tree".to_owned());
+        }
+        if self.mtp_tree {
+            if inkling2 {
+                return Err("--mtp-tree is not supported for Inkling2/DSpark".to_owned());
+            }
+            if self.mtp == 0 {
+                return Err("--mtp-tree requires --mtp".to_owned());
+            }
+            if !self.options.gdn_decode_fast {
+                return Err("--mtp-tree requires --gdn-decode-fast".to_owned());
+            }
+            if !self.options.qsa_cuda_select {
+                return Err("--mtp-tree requires --qsa-cuda-select".to_owned());
+            }
+            let tree_cfg = MtpTreeConfig {
+                enabled: true,
+                topology: self.mtp_tree_topology.unwrap_or_default(),
+                branch_threshold: self
+                    .mtp_tree_branch_threshold
+                    .unwrap_or(DEFAULT_TREE_BRANCH_THRESHOLD),
+            };
+            tree_cfg.validate().map_err(|e| e.to_string())?;
+            self.options.mtp_tree = tree_cfg;
+        }
         if let Some(min_batch) = self.adaptive_mtp_min_batch
             && !(1..=MAX_REQUESTS).contains(&min_batch)
         {
@@ -1975,18 +2041,22 @@ impl EngineConfig {
         // Wave Q27: keep `max_decode_tokens == None` (5 tokens, 0 B extra VRAM) unless
         // Qwen MTP explicitly asks for > 4 drafts via `--mtp 5..=7` or `--mtp-c1-drafts 5..=7`.
         if !inkling2
-            && self.max_mtp_drafts() > MAX_DRAFTS
+            && (self.max_mtp_drafts() > MAX_DRAFTS || self.mtp_tree)
             && self.options.max_decode_tokens.is_none()
         {
-            self.options.max_decode_tokens = Some(self.max_mtp_drafts() + 1);
+            let target = self
+                .max_mtp_drafts()
+                .saturating_add(1)
+                .max(if self.mtp_tree { MAX_TREE_NODES } else { 0 });
+            self.options.max_decode_tokens = Some(target);
         }
-        // Wave Q27 VRAM optimization: when `--mtp <= 4` and `--mtp-c1-drafts > 4`,
+        // Wave Q27 VRAM optimization: when `--mtp <= 4` and (`--mtp-c1-drafts > 4` or `--mtp-tree`),
         // only solo (`batch == 1`) requests ever run `> 5` decode tokens, so share
         // the extra `max_decode_tokens - 5` GDN recurrent rows across slots.
         if !inkling2
             && self.mtp > 0
             && self.mtp <= MAX_DRAFTS
-            && self.mtp_c1_drafts.is_some_and(|d| d > MAX_DRAFTS)
+            && (self.mtp_c1_drafts.is_some_and(|d| d > MAX_DRAFTS) || self.mtp_tree)
         {
             self.options.c1_shared_recurrent_k8 = true;
         }
@@ -2606,6 +2676,11 @@ fn mtp_drafter_options(
         mtp_fc_overlap: config.options.mtp_fc_overlap,
         mtp_single_graph: batched_drafter && config.options.mtp_single_graph,
         mtp_reuse_qsa_selection: batched_drafter && config.options.mtp_reuse_qsa_selection,
+        mtp_tree: if batched_drafter {
+            config.options.mtp_tree
+        } else {
+            MtpTreeConfig::default()
+        },
         ..config.options.clone()
     }
 }
@@ -2701,6 +2776,11 @@ fn load_engine_with(
         mtp_fc_overlap: false,
         mtp_single_graph: false,
         mtp_reuse_qsa_selection: false,
+        mtp_tree: if batched_drafter {
+            config.options.mtp_tree
+        } else {
+            MtpTreeConfig::default()
+        },
         ..config.options.clone()
     };
     let (rank0, rank1, drafter, shared_cublaslt_tuning) = run_with_prevalidated_packages(
@@ -2758,6 +2838,11 @@ fn load_engine_with(
                 mtp_fc_overlap: false,
                 mtp_single_graph: false,
                 mtp_reuse_qsa_selection: false,
+                mtp_tree: if batched_drafter {
+                    config.options.mtp_tree
+                } else {
+                    MtpTreeConfig::default()
+                },
                 defer_replaced_lm_head_drop: defer_lm_head_drop,
                 ..config.options.clone()
             };
@@ -4449,6 +4534,12 @@ pub struct BatchedMtpBackend {
     overlap_mixed_turns: bool,
     /// `--rebalance-groups` (Unit P8), default off.
     rebalance_groups: bool,
+    /// `--mtp-tree`: opt-in 100% lossless M<=8 tree speculation for solo `c1` decode.
+    mtp_tree: MtpTreeConfig,
+    /// Per-slot pending branching `(TreeSpec, TreeProposals)` produced by the previous
+    /// solo tree drafting round, indexed by target rank-0 slot index. Cleared on verify,
+    /// `c1 -> c2+` primary-chain truncation, admit, or release.
+    pending_slot_tree: [Option<(TreeSpec, TreeProposals)>; MAX_REQUESTS],
 }
 
 /// Trims a verify batch's drafts and forced rows to a uniform draft count
@@ -4521,6 +4612,8 @@ impl BatchedMtpBackend {
             draft_sampling: false,
             overlap_mixed_turns: false,
             rebalance_groups: false,
+            mtp_tree: MtpTreeConfig::default(),
+            pending_slot_tree: std::array::from_fn(|_| None),
         })
     }
 
@@ -4733,6 +4826,42 @@ impl BatchedMtpBackend {
     pub fn with_rebalance_groups(mut self, enabled: bool) -> Self {
         self.rebalance_groups = enabled;
         self
+    }
+
+    /// Enables opt-in 100% lossless M<=8 MTP tree speculation (`--mtp-tree`). Default off.
+    pub fn with_mtp_tree(mut self, config: MtpTreeConfig) -> Self {
+        self.mtp_tree = config;
+        self
+    }
+
+    /// Truncates any slot carrying a pending branching tree down to its primary linear
+    /// chain (`nodes 1..=primary_len`) and transfers the corresponding branch-0 proposals
+    /// back onto `self.drafter`, guaranteeing a 100% lossless `c1 -> c2+` transition.
+    fn collapse_pending_trees_for_linear(
+        &mut self,
+        inputs: &[(BatchedMtpSlot, i64, Vec<i32>)],
+    ) -> Vec<(BatchedMtpSlot, i64, Vec<i32>)> {
+        let mut out = Vec::with_capacity(inputs.len());
+        for (slot, current, drafts) in inputs {
+            let idx = slot.target.rank0.slot_index();
+            if let Some((tree, tree_props)) = self.pending_slot_tree[idx].take() {
+                let primary = tree.primary_chain_draft_len().min(drafts.len());
+                let linear_props: Vec<Proposal> = tree_props
+                    .proposals
+                    .get(1..=primary)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(Clone::clone)
+                    .collect();
+                if !linear_props.is_empty() {
+                    self.drafter.set_proposals(slot.drafter, linear_props);
+                }
+                out.push((*slot, *current, drafts[..primary].to_vec()));
+            } else {
+                out.push((*slot, *current, drafts.clone()));
+            }
+        }
+        out
     }
 
     #[cfg(test)]
@@ -4996,6 +5125,7 @@ impl BatchBackend for BatchedMtpBackend {
         if matches!(self.groups[index], Some((request, _)) if request == slot.target.rank0) {
             self.groups[index] = None;
             self.c1_ema[index] = None;
+            self.pending_slot_tree[index] = None;
             self.live_slots = self.live_slots.saturating_sub(1);
             if self.live_slots == 0 {
                 self.timing.batch_drained();
@@ -5011,7 +5141,13 @@ impl BatchBackend for BatchedMtpBackend {
     }
 
     fn max_draft_count(&self) -> usize {
-        self.draft_count.max(self.c1_draft_count.unwrap_or(0))
+        self.draft_count
+            .max(self.c1_draft_count.unwrap_or(0))
+            .max(if self.mtp_tree.enabled {
+                MAX_TREE_NODES - 1
+            } else {
+                0
+            })
     }
 
     fn adaptive_mtp_enabled(&self) -> bool {
@@ -5023,6 +5159,7 @@ impl BatchBackend for BatchedMtpBackend {
             || self.c1_draft_count.is_some_and(|c1| c1 != self.draft_count)
             || self.c1_adaptive_ema
             || self.c1_deep_drafts.is_some()
+            || self.mtp_tree.enabled
     }
 
     fn prefill_chunk_mtp(
@@ -5301,12 +5438,148 @@ impl BatchBackend for BatchedMtpBackend {
         draft_stop: &MtpDraftStop,
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        // Opt-in solo (`batch == 1`) 100% lossless M<=8 MTP tree verify + draft path.
+        if self.mtp_tree.enabled && inputs.len() == 1 && forced.iter().all(|rows| rows.is_empty()) {
+            let (slot, current, drafts) = &inputs[0];
+            let slot_idx = slot.target.rank0.slot_index();
+            let pending_tree = self.pending_slot_tree[slot_idx].take();
+            if let Some((tree, ref tree_props)) = pending_tree
+                && !tree.is_linear_chain()
+                && drafts.len() + 1 == tree.len
+            {
+                let verify_started = std::time::Instant::now();
+                self.timing.round_started(verify_started);
+                let fast_commit = self.generator.fast_commit();
+                let (outcome, multi, mut verify_timing) = self
+                    .generator
+                    .verify_tree_step_timed(
+                        slot.target,
+                        *current,
+                        drafts,
+                        tree,
+                        Some(tree_props),
+                        fast_commit,
+                    )
+                    .map_err(internal)?;
+                let draft_started = std::time::Instant::now();
+                let needs_draft = !draft_stop.finishes(0, &outcome.emitted_tokens);
+                if self.c1_adaptive_ema && self.live_slots <= 1 {
+                    let ema = self.c1_ema[slot_idx].get_or_insert_with(C1AdaptiveEma::new);
+                    ema.observe(outcome.accepted_drafts);
+                }
+                let draft_count = self.active_draft_count_for(1, Some(*slot));
+                let mut next_drafts = Vec::new();
+                let mut deferred_commit_r0_seconds = 0.0f64;
+                if needs_draft {
+                    let prefetcher = self.generator.rank0_ple_prefetcher();
+                    if let Some(prefetcher) = &prefetcher {
+                        let next_ctx = self
+                            .generator
+                            .rank0_ngram_context(slot.target)
+                            .map_err(internal)?;
+                        let bonus = i64::from(*outcome.emitted_tokens.last().expect("bonus"));
+                        prefetcher.prefetch_async(vec![PrefetchRequest {
+                            context: next_ctx.to_vec(),
+                            tokens: vec![bonus],
+                        }]);
+                    }
+                    let mut flush_r0 = || -> Result<(), crate::executor::ExecutorError> {
+                        deferred_commit_r0_seconds +=
+                            self.generator.flush_deferred_rank0_commit()?;
+                        Ok(())
+                    };
+                    if self.live_slots <= 1 {
+                        let emitted_i64: Vec<i64> = outcome
+                            .emitted_tokens
+                            .iter()
+                            .map(|&id| i64::from(id))
+                            .collect();
+                        let draft_res = self.drafter.draft_tree_round_with_hooks(
+                            slot.drafter,
+                            &emitted_i64,
+                            multi,
+                            draft_count,
+                            &mut |_, _| {},
+                            &mut flush_r0,
+                        );
+                        let tail_flush = self.generator.flush_deferred_rank0_commit();
+                        verify_timing.commit_rank0_seconds += deferred_commit_r0_seconds;
+                        if let Ok(extra) = tail_flush {
+                            verify_timing.commit_rank0_seconds += extra;
+                        }
+                        let (drafted, next_tree, next_props) = draft_res.map_err(internal)?;
+                        tail_flush.map_err(internal)?;
+                        if let Some(props) = next_props {
+                            self.pending_slot_tree[slot_idx] = Some((next_tree, props));
+                        }
+                        next_drafts = drafted;
+                    } else {
+                        // A second request became live during verify: emit linear drafts for c2+.
+                        let accepted_linear = Accepted {
+                            count: outcome.accepted_drafts,
+                            bonus: *outcome.emitted_tokens.last().expect("bonus"),
+                            emitted: outcome.emitted_tokens.clone(),
+                        };
+                        let accepted_branch_drafts = &outcome.committed_tokens[1..];
+                        let draft_res = self.drafter.draft_next_round_with_hooks(
+                            &[DraftNextInput {
+                                request: slot.drafter,
+                                accepted: &accepted_linear,
+                                drafts: accepted_branch_drafts,
+                                verify_multi: multi,
+                            }],
+                            draft_count,
+                            &mut |_, _| {},
+                            &mut flush_r0,
+                        );
+                        let tail_flush = self.generator.flush_deferred_rank0_commit();
+                        verify_timing.commit_rank0_seconds += deferred_commit_r0_seconds;
+                        if let Ok(extra) = tail_flush {
+                            verify_timing.commit_rank0_seconds += extra;
+                        }
+                        let mut active = draft_res.map_err(internal)?;
+                        tail_flush.map_err(internal)?;
+                        next_drafts = active.pop().unwrap_or_default();
+                    }
+                } else {
+                    verify_timing.commit_rank0_seconds += self
+                        .generator
+                        .flush_deferred_rank0_commit()
+                        .map_err(internal)?;
+                }
+                let round_end = std::time::Instant::now();
+                self.timing
+                    .round_ended(verify_started, draft_started, round_end, &verify_timing);
+                self.note_acceptance(&[(
+                    drafts.len(),
+                    outcome.accepted_drafts,
+                    outcome.emitted_tokens.len(),
+                )]);
+                return Ok(vec![MtpRoundOutcome {
+                    emitted: outcome.emitted_tokens,
+                    accepted: outcome.accepted_drafts,
+                    next_drafts,
+                    replaced: Vec::new(),
+                }]);
+            }
+            // Restore if it did not match (will be safely collapsed below if non-empty).
+            self.pending_slot_tree[slot_idx] = pending_tree;
+        }
+
+        let collapsed_inputs;
+        let effective_inputs = if self.mtp_tree.enabled {
+            collapsed_inputs = self.collapse_pending_trees_for_linear(inputs);
+            collapsed_inputs.as_slice()
+        } else {
+            inputs
+        };
         let variable = self.variable_draft_lengths();
-        let (verify_inputs, verify_forced) = normalize_verify_batch(inputs, forced, variable);
+        let (verify_inputs, verify_forced) =
+            normalize_verify_batch(effective_inputs, forced, variable);
         let verified_drafts = verify_inputs.first().map_or(0, |(_, _, d)| d.len());
         // The proposals behind each request's drafts go to its verify rows
         // (empty unless `--draft-sampling` drew them).
-        for (slot, _, _) in inputs {
+        for (slot, _, _) in effective_inputs {
             let mut proposals = self.drafter.take_proposals(slot.drafter);
             if variable {
                 proposals.truncate(verified_drafts);
@@ -5333,10 +5606,13 @@ impl BatchBackend for BatchedMtpBackend {
             .enumerate()
             .map(|(index, outcome)| !draft_stop.finishes(index, &outcome.accepted.emitted))
             .collect();
-        let mut active_indices = Vec::with_capacity(inputs.len());
-        let mut next_inputs = Vec::with_capacity(inputs.len());
-        for (index, (((slot, _, _), (_, _, drafts)), outcome)) in
-            inputs.iter().zip(&verify_inputs).zip(&verified).enumerate()
+        let mut active_indices = Vec::with_capacity(effective_inputs.len());
+        let mut next_inputs = Vec::with_capacity(effective_inputs.len());
+        for (index, (((slot, _, _), (_, _, drafts)), outcome)) in effective_inputs
+            .iter()
+            .zip(&verify_inputs)
+            .zip(&verified)
+            .enumerate()
         {
             if !needs_draft[index] {
                 continue;
@@ -5349,74 +5625,131 @@ impl BatchBackend for BatchedMtpBackend {
                 verify_multi: outcome.multi,
             });
         }
-        if self.c1_adaptive_ema && self.live_slots <= 1 && inputs.len() == 1 {
-            let idx = inputs[0].0.target.rank0.slot_index();
+        if self.c1_adaptive_ema && self.live_slots <= 1 && effective_inputs.len() == 1 {
+            let idx = effective_inputs[0].0.target.rank0.slot_index();
             let ema = self.c1_ema[idx].get_or_insert_with(C1AdaptiveEma::new);
             ema.observe(verified[0].accepted.count);
         }
-        let draft_count =
-            self.active_draft_count_for(inputs.len(), (inputs.len() == 1).then(|| inputs[0].0));
-        let mut next_drafts = vec![Vec::new(); inputs.len()];
+        let draft_count = self.active_draft_count_for(
+            effective_inputs.len(),
+            (effective_inputs.len() == 1).then(|| effective_inputs[0].0),
+        );
+        let mut next_drafts = vec![Vec::new(); effective_inputs.len()];
         let mut deferred_commit_r0_seconds = 0.0f64;
         if !next_inputs.is_empty() {
-            // Default mode skips synchronous rank-0 prefetch here (measured on SM80 Unit NNN,
-            // serial madvise hints added ~1.8 ms to the draft phase). When `--fast-ple-stage`
-            // is enabled, submit non-blocking prefetch jobs to the background 2-thread pool.
-            let prefetcher = self.generator.rank0_ple_prefetcher();
-            let draft_result = if let Some(prefetcher) = prefetcher {
-                let mut slot_contexts = Vec::with_capacity(next_inputs.len());
-                let mut bonus_items = Vec::with_capacity(next_inputs.len());
-                for (index, ((slot, _, _), outcome)) in inputs.iter().zip(&verified).enumerate() {
-                    if !needs_draft[index] {
-                        continue;
-                    }
+            // When `--mtp-tree` is enabled and we are solo `c1` (`live_slots <= 1`), draft the
+            // next round as a confidence-adaptive M<=8 tree after linear verify.
+            if self.mtp_tree.enabled && effective_inputs.len() == 1 && self.live_slots <= 1 {
+                let slot = effective_inputs[0].0;
+                let slot_idx = slot.target.rank0.slot_index();
+                let outcome = &verified[0];
+                if let Some(prefetcher) = self.generator.rank0_ple_prefetcher() {
                     let next_ctx = self
                         .generator
                         .rank0_ngram_context(slot.target)
                         .map_err(internal)?;
                     let bonus = i64::from(outcome.accepted.bonus);
-                    slot_contexts.push((slot.drafter, next_ctx, bonus));
-                    bonus_items.push(PrefetchRequest {
+                    prefetcher.prefetch_async(vec![PrefetchRequest {
                         context: next_ctx.to_vec(),
                         tokens: vec![bonus],
-                    });
+                    }]);
                 }
-                if !bonus_items.is_empty() {
-                    prefetcher.prefetch_async(bonus_items);
-                }
+                let emitted_i64: Vec<i64> = outcome
+                    .accepted
+                    .emitted
+                    .iter()
+                    .map(|&id| i64::from(id))
+                    .collect();
                 let mut flush_r0 = || -> Result<(), crate::executor::ExecutorError> {
                     deferred_commit_r0_seconds += self.generator.flush_deferred_rank0_commit()?;
                     Ok(())
                 };
-                draft_with_async_prefetch_and_post_launch(
-                    &mut self.drafter,
-                    &next_inputs,
-                    draft_count,
-                    &prefetcher,
-                    &slot_contexts,
-                    &mut flush_r0,
-                )
-            } else {
-                let mut flush_r0 = || -> Result<(), crate::executor::ExecutorError> {
-                    deferred_commit_r0_seconds += self.generator.flush_deferred_rank0_commit()?;
-                    Ok(())
-                };
-                self.drafter.draft_next_round_with_hooks(
-                    &next_inputs,
+                let multi_prefix = outcome.multi.prefix(emitted_i64.len()).ok_or_else(|| {
+                    ApiError::internal("missing verify multi rows for tree draft")
+                })?;
+                let draft_res = self.drafter.draft_tree_round_with_hooks(
+                    slot.drafter,
+                    &emitted_i64,
+                    multi_prefix,
                     draft_count,
                     &mut |_, _| {},
                     &mut flush_r0,
-                )
-            };
-            let tail_flush = self.generator.flush_deferred_rank0_commit();
-            verify_timing.commit_rank0_seconds += deferred_commit_r0_seconds;
-            if let Ok(extra) = tail_flush {
-                verify_timing.commit_rank0_seconds += extra;
-            }
-            let active_drafts = draft_result.map_err(internal)?;
-            tail_flush.map_err(internal)?;
-            for (index, drafts) in active_indices.into_iter().zip(active_drafts) {
-                next_drafts[index] = drafts;
+                );
+                let tail_flush = self.generator.flush_deferred_rank0_commit();
+                verify_timing.commit_rank0_seconds += deferred_commit_r0_seconds;
+                if let Ok(extra) = tail_flush {
+                    verify_timing.commit_rank0_seconds += extra;
+                }
+                let (drafted, next_tree, next_props) = draft_res.map_err(internal)?;
+                tail_flush.map_err(internal)?;
+                if let Some(props) = next_props {
+                    self.pending_slot_tree[slot_idx] = Some((next_tree, props));
+                }
+                next_drafts[0] = drafted;
+            } else {
+                // Default mode skips synchronous rank-0 prefetch here (measured on SM80 Unit NNN,
+                // serial madvise hints added ~1.8 ms to the draft phase). When `--fast-ple-stage`
+                // is enabled, submit non-blocking prefetch jobs to the background 2-thread pool.
+                let prefetcher = self.generator.rank0_ple_prefetcher();
+                let draft_result = if let Some(prefetcher) = prefetcher {
+                    let mut slot_contexts = Vec::with_capacity(next_inputs.len());
+                    let mut bonus_items = Vec::with_capacity(next_inputs.len());
+                    for (index, ((slot, _, _), outcome)) in
+                        effective_inputs.iter().zip(&verified).enumerate()
+                    {
+                        if !needs_draft[index] {
+                            continue;
+                        }
+                        let next_ctx = self
+                            .generator
+                            .rank0_ngram_context(slot.target)
+                            .map_err(internal)?;
+                        let bonus = i64::from(outcome.accepted.bonus);
+                        slot_contexts.push((slot.drafter, next_ctx, bonus));
+                        bonus_items.push(PrefetchRequest {
+                            context: next_ctx.to_vec(),
+                            tokens: vec![bonus],
+                        });
+                    }
+                    if !bonus_items.is_empty() {
+                        prefetcher.prefetch_async(bonus_items);
+                    }
+                    let mut flush_r0 = || -> Result<(), crate::executor::ExecutorError> {
+                        deferred_commit_r0_seconds +=
+                            self.generator.flush_deferred_rank0_commit()?;
+                        Ok(())
+                    };
+                    draft_with_async_prefetch_and_post_launch(
+                        &mut self.drafter,
+                        &next_inputs,
+                        draft_count,
+                        &prefetcher,
+                        &slot_contexts,
+                        &mut flush_r0,
+                    )
+                } else {
+                    let mut flush_r0 = || -> Result<(), crate::executor::ExecutorError> {
+                        deferred_commit_r0_seconds +=
+                            self.generator.flush_deferred_rank0_commit()?;
+                        Ok(())
+                    };
+                    self.drafter.draft_next_round_with_hooks(
+                        &next_inputs,
+                        draft_count,
+                        &mut |_, _| {},
+                        &mut flush_r0,
+                    )
+                };
+                let tail_flush = self.generator.flush_deferred_rank0_commit();
+                verify_timing.commit_rank0_seconds += deferred_commit_r0_seconds;
+                if let Ok(extra) = tail_flush {
+                    verify_timing.commit_rank0_seconds += extra;
+                }
+                let active_drafts = draft_result.map_err(internal)?;
+                tail_flush.map_err(internal)?;
+                for (index, drafts) in active_indices.into_iter().zip(active_drafts) {
+                    next_drafts[index] = drafts;
+                }
             }
         } else {
             verify_timing.commit_rank0_seconds += self
@@ -5560,8 +5893,18 @@ impl BatchBackend for BatchedMtpBackend {
                 forced: start_forced,
                 remaining: start_remaining,
             } = std::mem::take(&mut by_group[usize::from(group)]);
-            let (verify_inputs, verify_forced) =
-                normalize_verify_batch(&start, &start_forced, self.variable_draft_lengths());
+            let verify_start;
+            let effective_start = if self.mtp_tree.enabled {
+                verify_start = self.collapse_pending_trees_for_linear(&start);
+                verify_start.as_slice()
+            } else {
+                start.as_slice()
+            };
+            let (verify_inputs, verify_forced) = normalize_verify_batch(
+                effective_start,
+                &start_forced,
+                self.variable_draft_lengths(),
+            );
             return match self
                 .generator
                 .verify_rank0_stage(&verify_inputs, &verify_forced)
@@ -5685,8 +6028,18 @@ impl BatchBackend for BatchedMtpBackend {
                 Err(error) => Err(internal(error)),
             };
         }
-        let (start_inputs, start_verify_forced) =
-            normalize_verify_batch(&start, &start_forced, self.variable_draft_lengths());
+        let verify_start;
+        let effective_start = if self.mtp_tree.enabled {
+            verify_start = self.collapse_pending_trees_for_linear(&start);
+            verify_start.as_slice()
+        } else {
+            start.as_slice()
+        };
+        let (start_inputs, start_verify_forced) = normalize_verify_batch(
+            effective_start,
+            &start_forced,
+            self.variable_draft_lengths(),
+        );
         let start_slots: Vec<_> = start.iter().map(|(slot, _, _)| *slot).collect();
         let draft_count = self.active_draft_count_for_slots(&finish_slots);
         match self.generator.verify_pipeline_step_with_stop(
@@ -7654,7 +8007,8 @@ pub fn native_batched_engine(
                 .with_pipeline_mtp(pipeline_mtp)
                 .with_draft_sampling(config.draft_sampling)
                 .with_overlap_mixed_turns(overlap_mixed)
-                .with_rebalance_groups(rebalance_groups);
+                .with_rebalance_groups(rebalance_groups)
+                .with_mtp_tree(config.options.mtp_tree);
             Ok(Box::new(
                 BatchedScheduler::new(
                     backend,
@@ -18665,5 +19019,72 @@ mod tests {
                 sched_c2.backend().verified_draft_lens
             );
         }
+    }
+
+    #[test]
+    fn mtp_tree_cli_validation_and_option_propagation() {
+        assert!(!EngineConfig::default().mtp_tree);
+        assert!(!EngineConfig::default().options.mtp_tree.enabled);
+
+        let parse_cfg = |raw: &[&str]| -> Result<EngineConfig, String> {
+            let mut cfg = EngineConfig::default();
+            let mut iter = raw.iter().map(|s| (*s).to_owned());
+            while let Some(arg) = iter.next() {
+                if !cfg.apply(&arg, &mut iter)? {
+                    return Err(format!("unhandled {arg}"));
+                }
+            }
+            cfg.finish()?;
+            Ok(cfg)
+        };
+
+        // Missing prerequisites are rejected cleanly.
+        assert!(parse_cfg(&["--mtp-tree-topology", "fork2"]).is_err());
+        assert!(parse_cfg(&["--mtp-tree-branch-threshold", "0.75"]).is_err());
+        assert!(parse_cfg(&["--mtp-tree"]).is_err());
+        assert!(parse_cfg(&["--mtp", "4", "--mtp-tree", "--gdn-decode-fast"]).is_err());
+        assert!(parse_cfg(&["--mtp", "4", "--mtp-tree", "--qsa-cuda-select"]).is_err());
+        assert!(
+            parse_cfg(&[
+                "--mtp",
+                "4",
+                "--mtp-tree",
+                "--gdn-decode-fast",
+                "--qsa-cuda-select",
+                "--mtp-tree-branch-threshold",
+                "0.0",
+            ])
+            .is_err()
+        );
+
+        // Valid opt-in configuration sets max_decode_tokens=8 and c1_shared_recurrent_k8=true.
+        let cfg = parse_cfg(&[
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--mtp-tree",
+            "--mtp-tree-topology",
+            "deep-asym",
+            "--mtp-tree-branch-threshold",
+            "0.72",
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-decode-fast",
+            "--qsa-cuda-select",
+        ])
+        .unwrap();
+        assert!(cfg.mtp_tree);
+        assert!(cfg.options.mtp_tree.enabled);
+        assert_eq!(cfg.options.mtp_tree.topology, MtpTreeTopology::DeepAsym);
+        assert!((cfg.options.mtp_tree.branch_threshold - 0.72).abs() < 1e-6);
+        assert_eq!(cfg.options.max_decode_tokens, Some(MAX_TREE_NODES));
+        assert!(cfg.options.c1_shared_recurrent_k8);
+
+        // Batched drafter receives mtp_tree; non-batched drafter keeps it OFF.
+        let batched_opts = mtp_drafter_options(&cfg, None, None, true);
+        assert!(batched_opts.mtp_tree.enabled);
+        let non_batched_opts = mtp_drafter_options(&cfg, None, None, false);
+        assert!(!non_batched_opts.mtp_tree.enabled);
     }
 }

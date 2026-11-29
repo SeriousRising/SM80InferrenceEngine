@@ -2376,6 +2376,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             prefill_lookahead: None,
             prefill_lookahead_hits: 0,
             pending_rank0_commits: None,
+            pending_rank0_tree_commit: None,
         })
     }
 
@@ -2528,6 +2529,9 @@ pub struct BatchedGenerator<'ctx0, 'ctx1> {
     /// Wave D4 (`--fast-commit`): rank-0 commits deferred from `verify_step_timed_defer_rank0`
     /// so GPU 0's commit enqueues during GPU 1's draft wait (`post_launch`) with zero extra threads.
     pending_rank0_commits: Option<Vec<(Request, usize)>>,
+    /// Deferred solo rank-0 tree commit (`--mtp-tree` + `--fast-commit`), flushed alongside
+    /// `pending_rank0_commits` during GPU 1's draft absorb overlap window.
+    pending_rank0_tree_commit: Option<(Request, Vec<usize>)>,
 }
 
 /// Graph step counters are logged this often; serve exits by signal, so the
@@ -2558,6 +2562,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             prefill_lookahead: None,
             prefill_lookahead_hits: 0,
             pending_rank0_commits: None,
+            pending_rank0_tree_commit: None,
         })
     }
 
@@ -2565,25 +2570,39 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         self.rank0.fast_commit()
     }
 
-    /// Flushes any deferred rank-0 commits queued by [`Self::verify_step_timed_defer_rank0`].
-    /// Returns the host elapsed seconds spent enqueuing `rank0.commit_many` (or `0.0` if none).
+    pub fn mtp_tree_enabled(&self) -> bool {
+        self.rank0.mtp_tree_config().enabled && self.rank1.mtp_tree_config().enabled
+    }
+
+    /// Flushes any deferred rank-0 commits queued by [`Self::verify_step_timed_defer_rank0`]
+    /// or [`Self::verify_tree_step_timed`]. Returns the host elapsed seconds spent enqueuing
+    /// rank-0 commits (or `0.0` if none).
     pub fn flush_deferred_rank0_commit(&mut self) -> Result<f64, ExecutorError> {
-        let Some(commits0) = self.pending_rank0_commits.take() else {
-            return Ok(0.0);
-        };
-        let started = Instant::now();
-        if let Err(error) = self.rank0.commit_many(&commits0) {
-            for (request, _) in commits0 {
-                let _ = self.rank0.resolve_failed_generation_step(request);
+        let mut elapsed = 0.0;
+        if let Some(commits0) = self.pending_rank0_commits.take() {
+            let started = Instant::now();
+            if let Err(error) = self.rank0.commit_many(&commits0) {
+                for (request, _) in commits0 {
+                    let _ = self.rank0.resolve_failed_generation_step(request);
+                }
+                return Err(error);
             }
-            return Err(error);
+            elapsed += started.elapsed().as_secs_f64();
         }
-        Ok(started.elapsed().as_secs_f64())
+        if let Some((request0, path)) = self.pending_rank0_tree_commit.take() {
+            let started = Instant::now();
+            if let Err(error) = self.rank0.commit_tree(request0, &path, false) {
+                let _ = self.rank0.resolve_failed_generation_step(request0);
+                return Err(error);
+            }
+            elapsed += started.elapsed().as_secs_f64();
+        }
+        Ok(elapsed)
     }
 
     #[cfg(test)]
     pub(crate) fn has_deferred_rank0_commit(&self) -> bool {
-        self.pending_rank0_commits.is_some()
+        self.pending_rank0_commits.is_some() || self.pending_rank0_tree_commit.is_some()
     }
 
     pub fn payload_mode(&self) -> PpPayloadMode {
@@ -3588,6 +3607,186 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         forced: &[ForcedRows],
     ) -> Result<(Vec<BatchedVerifyOutcome>, BatchedVerifyTiming), ExecutorError> {
         self.verify_step_timed_with(inputs, forced, true)
+    }
+
+    /// Solo (`batch == 1`) opt-in 100% lossless MTP tree verify step (`--mtp-tree`).
+    /// Steps Rank 0 and Rank 1 on the DFS-preorder tree `[current, drafts...]`, verifies
+    /// greedily or via Without-Replacement residual rejection sampling, compacts Rank 1's
+    /// KV + `streams_a` along `accepted_path`, and commits Rank 0 immediately (or defers it
+    /// under `--fast-commit` when `defer_rank0_commit == true`).
+    pub fn verify_tree_step_timed(
+        &mut self,
+        request: BatchedRequest,
+        current: i64,
+        drafts: &[i32],
+        tree: super::tree_spec::TreeSpec,
+        proposals: Option<&super::tree_spec::TreeProposals>,
+        defer_rank0_commit: bool,
+    ) -> Result<
+        (
+            super::tree_spec::TreeVerifyOutcome,
+            super::DeviceMultiRows,
+            BatchedVerifyTiming,
+        ),
+        ExecutorError,
+    > {
+        self.flush_deferred_rank0_commit()?;
+        self.no_staged_prefill("a tree verify step")?;
+        self.prefill_lookahead = None;
+        self.decode_steps += 1;
+        if self.decode_steps.is_multiple_of(GRAPH_LOG_INTERVAL) {
+            log_graph_steps(0, &self.rank0);
+            log_graph_steps(1, &self.rank1);
+        }
+        if drafts.len() + 1 != tree.len {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "tree verify expected {} drafts for tree.len {}, got {}",
+                tree.len.saturating_sub(1),
+                tree.len,
+                drafts.len()
+            )));
+        }
+        if tree.len > self.max_decode_tokens() {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "tree verify size {} exceeds max_decode_tokens {}",
+                tree.len,
+                self.max_decode_tokens()
+            )));
+        }
+        match self.verify_tree_step_inner(
+            request,
+            current,
+            drafts,
+            tree,
+            proposals,
+            defer_rank0_commit,
+        ) {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                self.resolve_pending(&[request]);
+                Err(error)
+            }
+        }
+    }
+
+    fn verify_tree_step_inner(
+        &mut self,
+        request: BatchedRequest,
+        current: i64,
+        drafts: &[i32],
+        tree: super::tree_spec::TreeSpec,
+        proposals: Option<&super::tree_spec::TreeProposals>,
+        defer_rank0_commit: bool,
+    ) -> Result<
+        (
+            super::tree_spec::TreeVerifyOutcome,
+            super::DeviceMultiRows,
+            BatchedVerifyTiming,
+        ),
+        ExecutorError,
+    > {
+        let rows = tree.len;
+        let mut token_ids = Vec::with_capacity(rows);
+        token_ids.push(current);
+        token_ids.extend(drafts.iter().map(|&id| i64::from(id)));
+        let peer = self.payload_mode == PpPayloadMode::Peer;
+        let req0 = DecodeRequest {
+            request: request.rank0,
+            tokens_bf16: Vec::new(),
+            token_ids: token_ids.clone(),
+            entry_pending: None,
+            layer_inputs: Vec::new(),
+            mtp_glue: None,
+            device_inputs: false,
+        };
+        let (mut output0, timing0) = if peer {
+            self.rank0
+                .step_generation_tree_timed_keep_payload(req0, tree)?
+        } else {
+            self.rank0.step_generation_tree_timed(req0, tree)?
+        };
+        let mut peer_copy_seconds = 0.0;
+        let (req1, peer_events) = if peer {
+            let copy_started = Instant::now();
+            let events = self.rank1.copy_peer_payload_into_inputs_batch(
+                &self.rank0,
+                &[(request.rank0, rows)],
+                self.phase_timing,
+            )?;
+            peer_copy_seconds = copy_started.elapsed().as_secs_f64();
+            let req1 = DecodeRequest {
+                request: request.rank1,
+                tokens_bf16: Vec::new(),
+                token_ids,
+                entry_pending: None,
+                layer_inputs: Vec::new(),
+                mtp_glue: None,
+                device_inputs: true,
+            };
+            (req1, events)
+        } else {
+            let payload = std::mem::take(&mut output0.requests[0].payload_bf16);
+            if payload.len() != rows * super::HC_WIDTH {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "rank 0 returned {} payload values for {rows} tree rows, expected {}",
+                    payload.len(),
+                    rows * super::HC_WIDTH
+                )));
+            }
+            let req1 = DecodeRequest {
+                request: request.rank1,
+                tokens_bf16: payload,
+                token_ids,
+                entry_pending: None,
+                layer_inputs: Vec::new(),
+                mtp_glue: None,
+                device_inputs: false,
+            };
+            (req1, None)
+        };
+        let (outcome, timing1) = self
+            .rank1
+            .step_generation_tree_verify_keep_multi(req1, tree, proposals)?;
+        let _ = peer_events.map(|events| events.gpu_seconds()).transpose()?;
+        let accept_started = Instant::now();
+        let multi_all =
+            verify_multi_rows(&self.rank1, request.rank1, rows).ok_or_else(no_verify_multi_rows)?;
+        let multi = multi_all
+            .prefix(outcome.accepted_path.len())
+            .ok_or_else(no_verify_multi_rows)?;
+        let accept_seconds = accept_started.elapsed().as_secs_f64();
+        let (commit_rank0_seconds, commit_rank1_seconds) = if defer_rank0_commit
+            && self.rank0.fast_commit()
+        {
+            let commit_started = Instant::now();
+            self.rank1
+                .commit_tree(request.rank1, &outcome.accepted_path, true)?;
+            let commit_rank1_seconds = commit_started.elapsed().as_secs_f64();
+            self.pending_rank0_tree_commit = Some((request.rank0, outcome.accepted_path.clone()));
+            (0.0, commit_rank1_seconds)
+        } else {
+            let commit_started = Instant::now();
+            self.rank0
+                .commit_tree(request.rank0, &outcome.accepted_path, false)?;
+            let commit_rank0_seconds = commit_started.elapsed().as_secs_f64();
+            let commit_started = Instant::now();
+            self.rank1
+                .commit_tree(request.rank1, &outcome.accepted_path, true)?;
+            let commit_rank1_seconds = commit_started.elapsed().as_secs_f64();
+            (commit_rank0_seconds, commit_rank1_seconds)
+        };
+        Ok((
+            outcome,
+            multi,
+            BatchedVerifyTiming {
+                rank0: timing0,
+                rank1: timing1,
+                peer_copy_seconds,
+                accept_seconds,
+                commit_rank0_seconds,
+                commit_rank1_seconds,
+            },
+        ))
     }
 
     fn verify_step_timed_with(

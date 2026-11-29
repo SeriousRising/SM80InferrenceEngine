@@ -253,6 +253,64 @@ impl NgramHash {
         }
     }
 
+    /// Tree-aware n-gram hashing (`parents[0] == -1`, `0 <= parents[i] < i`).
+    /// For each node, walks `parents` for preceding tokens along its own branch,
+    /// falling back to `context` past the root with identical EOS clamping.
+    pub fn ids_into_tree(
+        &self,
+        tokens: &[i64],
+        parents: &[i8],
+        context: &[i64],
+        out: &mut Vec<i64>,
+    ) {
+        let context_len = self.context_len();
+        assert_eq!(context.len(), context_len, "n-gram context length");
+        assert_eq!(tokens.len(), parents.len(), "tree tokens/parents length");
+        let heads = self.heads();
+        let heads_per_ngram = heads / context_len;
+        out.reserve(tokens.len() * heads);
+        let mut stack = [0i64; 64];
+        let mut heap = if heads > stack.len() {
+            vec![0i64; heads]
+        } else {
+            Vec::new()
+        };
+        let mixed = if heads <= stack.len() {
+            &mut stack[..heads]
+        } else {
+            &mut heap[..]
+        };
+        for (node, &token) in tokens.iter().enumerate() {
+            mixed.fill(token.wrapping_mul(self.multipliers[0]));
+            let mut crossed = false;
+            let mut cur = parents[node];
+            let mut past = 0usize;
+            for shift in 1..=context_len {
+                let mut candidate = if cur >= 0 {
+                    let anc = cur as usize;
+                    cur = parents[anc];
+                    tokens[anc]
+                } else {
+                    past += 1;
+                    context[context_len - past]
+                };
+                if crossed {
+                    candidate = self.eos;
+                }
+                crossed |= candidate == self.eos;
+                let term = candidate.wrapping_mul(self.multipliers[shift]);
+                for (head, value) in mixed.iter_mut().enumerate() {
+                    if head / heads_per_ngram + 2 > shift {
+                        *value ^= term;
+                    }
+                }
+            }
+            for (head, &value) in mixed.iter().enumerate() {
+                out.push(value.rem_euclid(self.sizes[head]) + self.offsets[head]);
+            }
+        }
+    }
+
     /// The context after accepting `accepted`, oldest first.
     pub fn advance(&self, context: &[i64], accepted: &[i64]) -> Vec<i64> {
         let joined: Vec<i64> = context.iter().chain(accepted).copied().collect();
@@ -2358,5 +2416,49 @@ mod tests {
 
         drop(pool);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ids_into_tree_matches_branch_by_branch_ids_into_including_eos_isolation() {
+        let hash = NgramHash::new(
+            vec![101, 203, 307],
+            vec![997, 991, 983, 977],
+            vec![0, 1000, 2000, 3000],
+            42, // EOS token id
+        )
+        .unwrap();
+        let context = [11i64, 22i64];
+
+        // 1. Linear chain parity with `ids_into`.
+        let chain_tokens = [10i64, 20, 42, 30, 40, 50, 60, 70];
+        let chain_parents = [-1i8, 0, 1, 2, 3, 4, 5, 6];
+        let mut linear_out = Vec::new();
+        let mut tree_out = Vec::new();
+        hash.ids_into(&chain_tokens, &context, &mut linear_out);
+        hash.ids_into_tree(&chain_tokens, &chain_parents, &context, &mut tree_out);
+        assert_eq!(tree_out, linear_out);
+
+        // 2. Branching tree (Fork2) with EOS placed ONLY on node 1: branch 0->6->7 must NOT
+        //    inherit EOS clamping from node 1, while node 2 (child of 1) MUST clamp at EOS.
+        let fork2_parents = [-1i8, 0, 1, 2, 3, 1, 0, 6];
+        let fork2_tokens = [100i64, 42, 200, 201, 202, 205, 300, 301];
+        let mut tree_ids = Vec::new();
+        hash.ids_into_tree(&fork2_tokens, &fork2_parents, &context, &mut tree_ids);
+        let heads = hash.heads();
+        for node in 0..fork2_tokens.len() {
+            // Reconstruct exact root-to-node path tokens and run scalar `ids_into`.
+            let mut path = Vec::new();
+            let mut cur = node as i8;
+            while cur >= 0 {
+                path.push(fork2_tokens[cur as usize]);
+                cur = fork2_parents[cur as usize];
+            }
+            path.reverse();
+            let mut expected = Vec::new();
+            hash.ids_into(&path, &context, &mut expected);
+            let expected_row = &expected[(path.len() - 1) * heads..path.len() * heads];
+            let actual_row = &tree_ids[node * heads..(node + 1) * heads];
+            assert_eq!(actual_row, expected_row, "node {node} mismatch");
+        }
     }
 }

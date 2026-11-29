@@ -14971,6 +14971,7 @@ fn small_gemm_mode_is_part_of_the_graph_key() {
                     qsa_extended_ring: false,
                     qsa_skip_ring_write: false,
                     qsa_reuse_selection: false,
+                    tree_mode: false,
                 },
             )
             .unwrap()
@@ -27643,6 +27644,7 @@ fn wave_q27_qsa_decode_cuda_splits_capped_by_slim_scratch_partial_slots() {
         qsa_extended_ring: true,
         qsa_skip_ring_write: false,
         qsa_reuse_selection: false,
+        tree_mode: false,
     };
     let key_128 = exec
         .graph_key(&batch_128, staged_128)
@@ -27690,6 +27692,7 @@ fn wave_q27_qsa_decode_cuda_splits_capped_by_slim_scratch_partial_slots() {
         qsa_extended_ring: false,
         qsa_skip_ring_write: false,
         qsa_reuse_selection: false,
+        tree_mode: false,
     };
     let key_80 = exec
         .graph_key(&batch_80, staged_80)
@@ -31028,3 +31031,4 @@ fn qwen_hc_cuda_v5_dispatches_m1_5_stream_fused_m6_8_repacked_split_and_m9_16_re
 mod parallel_qsa;
 mod sampling;
 mod slots;
+mod tree_spec_e2e;

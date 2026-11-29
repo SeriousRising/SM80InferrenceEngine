@@ -33,6 +33,8 @@ mod skinny_gemm;
 pub use skinny_gemm::SkinnyBf16Mode;
 pub(crate) mod small_gemm_cuda;
 mod topk_cuda;
+pub mod tree_spec;
+pub use tree_spec::{MtpTreeConfig, MtpTreeTopology, TreeProposals, TreeSpec, TreeVerifyOutcome};
 mod tuning;
 
 use std::cell::{Cell, RefCell};
@@ -1570,6 +1572,9 @@ pub struct ExecutorOptions {
     /// solo `accepted >= 5` rounds, async rank-0 commit overlap behind GPU-1 drafting, and
     /// `--qsa-prep-overlap` enabled on `qsa_extended_ring` (`M > 5`) verify steps. Default off.
     pub fast_commit: bool,
+    /// Opt-in 100% lossless MTP tree speculation (`--mtp-tree`, M <= 8, DFS preorder,
+    /// < 1 MiB VRAM overhead, 0 B delta when off; default off).
+    pub mtp_tree: MtpTreeConfig,
 }
 
 impl Default for ExecutorOptions {
@@ -1680,6 +1685,7 @@ impl Default for ExecutorOptions {
             mtp_single_graph: false,
             mtp_reuse_qsa_selection: false,
             fast_commit: false,
+            mtp_tree: MtpTreeConfig::default(),
         }
     }
 }
@@ -3042,6 +3048,8 @@ struct GraphKey {
     marlin_dense_n32_decode: bool,
     /// Wave D8 (`--marlin-dense-sk4-decode`): coalesced N=64 Split-K=4 m8 decode mode.
     marlin_dense_sk4_decode: bool,
+    /// Opt-in `--mtp-tree`: step uses tree-spec GDN/PLE/QSA/presence-topk kernels.
+    tree_mode: bool,
 }
 
 /// Wave Q24 + Q29 (`--mtp-single-graph`): bucket key for a captured single-request chained
@@ -3235,6 +3243,7 @@ struct StagedStep {
     qsa_extended_ring: bool,
     qsa_skip_ring_write: bool,
     qsa_reuse_selection: bool,
+    tree_mode: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3299,6 +3308,8 @@ struct Slot {
     uses_c1_shared_recurrent: bool,
     /// Highest position written to `caches.ring` since initialization or last `rewind` (Wave Q27 B1).
     qsa_ring_max_written: i64,
+    /// Active tree descriptor for a pending tree verify step (`None` for linear chain / prefill).
+    active_tree: Option<TreeSpec>,
 }
 
 impl Slot {
@@ -3312,6 +3323,7 @@ impl Slot {
             used_qsa_ring_snapshot: false,
             uses_c1_shared_recurrent: false,
             qsa_ring_max_written: -1,
+            active_tree: None,
         }
     }
 
@@ -3348,6 +3360,7 @@ impl Slot {
                 self.state = SlotState::Ready;
                 self.used_qsa_ring_snapshot = false;
                 self.uses_c1_shared_recurrent = false;
+                self.active_tree = None;
                 Ok(())
             }
             SlotState::Free => Err(ExecutorError::DoubleRelease),
@@ -3492,6 +3505,229 @@ impl<'ctx> BatchCommitTables<'ctx> {
     }
 }
 
+/// Fixed-address host/device metadata scratch for opt-in `--mtp-tree` (`M <= 8`).
+/// Allocated ONLY when `options.mtp_tree.enabled` (0 B when off; < 4 KiB when on).
+/// Fixed device addresses keep one captured `M = 8` CUDA graph reusable across all tree topologies.
+struct TreeScratch<'ctx> {
+    parent_host: PinnedBuffer<'ctx, i32>,
+    parent_dev: DeviceBuffer<'ctx, i32>,
+    conv_anc_host: PinnedBuffer<'ctx, i32>,
+    conv_anc_dev: DeviceBuffer<'ctx, i32>,
+    ple_anc_host: PinnedBuffer<'ctx, i32>,
+    ple_anc_dev: DeviceBuffer<'ctx, i32>,
+    cache_pos_host: PinnedBuffer<'ctx, i32>,
+    cache_pos_dev: DeviceBuffer<'ctx, i32>,
+    prefix_pos_host: PinnedBuffer<'ctx, i32>,
+    prefix_pos_dev: DeviceBuffer<'ctx, i32>,
+    path_slots_host: PinnedBuffer<'ctx, i32>,
+    path_slots_dev: DeviceBuffer<'ctx, i32>,
+    closed_nodes_host: PinnedBuffer<'ctx, i32>,
+    closed_nodes_dev: DeviceBuffer<'ctx, i32>,
+    closed_blocks_host: PinnedBuffer<'ctx, i32>,
+    closed_blocks_dev: DeviceBuffer<'ctx, i32>,
+    base_len_host: PinnedBuffer<'ctx, i32>,
+    base_len_dev: DeviceBuffer<'ctx, i32>,
+    presence_anc_host: PinnedBuffer<'ctx, u32>,
+    presence_anc_dev: DeviceBuffer<'ctx, u32>,
+}
+
+impl<'ctx> TreeScratch<'ctx> {
+    fn new(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
+        use tree_spec::{MAX_TREE_CLOSED_BLOCKS, MAX_TREE_DEPTH, MAX_TREE_NODES};
+        Ok(Self {
+            parent_host: ctx.allocate_pinned(MAX_TREE_NODES)?,
+            parent_dev: ctx.allocate(MAX_TREE_NODES)?,
+            conv_anc_host: ctx.allocate_pinned(MAX_TREE_NODES * 3)?,
+            conv_anc_dev: ctx.allocate(MAX_TREE_NODES * 3)?,
+            ple_anc_host: ctx.allocate_pinned(MAX_TREE_NODES * 10)?,
+            ple_anc_dev: ctx.allocate(MAX_TREE_NODES * 10)?,
+            cache_pos_host: ctx.allocate_pinned(MAX_TREE_NODES)?,
+            cache_pos_dev: ctx.allocate(MAX_TREE_NODES)?,
+            prefix_pos_host: ctx.allocate_pinned(MAX_TREE_NODES)?,
+            prefix_pos_dev: ctx.allocate(MAX_TREE_NODES)?,
+            path_slots_host: ctx.allocate_pinned(MAX_TREE_NODES * MAX_TREE_DEPTH)?,
+            path_slots_dev: ctx.allocate(MAX_TREE_NODES * MAX_TREE_DEPTH)?,
+            closed_nodes_host: ctx.allocate_pinned(MAX_TREE_NODES * MAX_TREE_CLOSED_BLOCKS)?,
+            closed_nodes_dev: ctx.allocate(MAX_TREE_NODES * MAX_TREE_CLOSED_BLOCKS)?,
+            closed_blocks_host: ctx.allocate_pinned(MAX_TREE_NODES * MAX_TREE_CLOSED_BLOCKS)?,
+            closed_blocks_dev: ctx.allocate(MAX_TREE_NODES * MAX_TREE_CLOSED_BLOCKS)?,
+            base_len_host: ctx.allocate_pinned(1)?,
+            base_len_dev: ctx.allocate(1)?,
+            presence_anc_host: ctx.allocate_pinned(MAX_TREE_NODES)?,
+            presence_anc_dev: ctx.allocate(MAX_TREE_NODES)?,
+        })
+    }
+
+    fn upload_for_tree(
+        &mut self,
+        stream: &Stream<'ctx>,
+        tree: &TreeSpec,
+        base_len: i32,
+    ) -> Result<(), ExecutorError> {
+        self.parent_host
+            .as_mut_slice()?
+            .copy_from_slice(&tree.parents_i32());
+        self.conv_anc_host
+            .as_mut_slice()?
+            .copy_from_slice(&tree.gdn_conv_ancestors());
+        self.ple_anc_host
+            .as_mut_slice()?
+            .copy_from_slice(&tree.ple_ancestors());
+        let (_rope, cache) = tree.qsa_positions(base_len);
+        self.cache_pos_host.as_mut_slice()?.copy_from_slice(&cache);
+        let committed_blocks = base_len / (COMPRESS_RATIO as i32);
+        let prefix_pos = if committed_blocks > 0 {
+            committed_blocks * (COMPRESS_RATIO as i32) - 1
+        } else {
+            -1
+        };
+        self.prefix_pos_host.as_mut_slice()?.fill(prefix_pos);
+        self.path_slots_host
+            .as_mut_slice()?
+            .copy_from_slice(&tree.qsa_path_slots(base_len));
+        let (closed_nodes, closed_blocks) = tree.qsa_closed_blocks(base_len);
+        self.closed_nodes_host
+            .as_mut_slice()?
+            .copy_from_slice(&closed_nodes);
+        self.closed_blocks_host
+            .as_mut_slice()?
+            .copy_from_slice(&closed_blocks);
+        self.base_len_host.as_mut_slice()?[0] = base_len;
+        self.presence_anc_host
+            .as_mut_slice()?
+            .copy_from_slice(&tree.presence_anc_masks());
+
+        stream.copy_from_host_async(&self.parent_host, &self.parent_dev)?;
+        stream.copy_from_host_async(&self.conv_anc_host, &self.conv_anc_dev)?;
+        stream.copy_from_host_async(&self.ple_anc_host, &self.ple_anc_dev)?;
+        stream.copy_from_host_async(&self.cache_pos_host, &self.cache_pos_dev)?;
+        stream.copy_from_host_async(&self.prefix_pos_host, &self.prefix_pos_dev)?;
+        stream.copy_from_host_async(&self.path_slots_host, &self.path_slots_dev)?;
+        stream.copy_from_host_async(&self.closed_nodes_host, &self.closed_nodes_dev)?;
+        stream.copy_from_host_async(&self.closed_blocks_host, &self.closed_blocks_dev)?;
+        stream.copy_from_host_async(&self.base_len_host, &self.base_len_dev)?;
+        stream.copy_from_host_async(&self.presence_anc_host, &self.presence_anc_dev)?;
+        Ok(())
+    }
+
+    /// Uploads QSA frontier metadata for a single level of Layer-48 parallel tree drafting.
+    /// `frontier_nodes` are 1-based tree node IDs at depth `d >= 1`; each node `u` is written
+    /// at `cache_pos = base_len + (u - 1)` and attends to committed prefix `0..base_len` plus
+    /// its tree ancestors `[base_len + (anc - 1) ...]` without mutating `ring` or `compressed`.
+    fn upload_for_drafter_frontier(
+        &mut self,
+        stream: &Stream<'ctx>,
+        tree: &TreeSpec,
+        frontier_nodes: &[usize],
+        base_len: i32,
+    ) -> Result<(), ExecutorError> {
+        use tree_spec::MAX_TREE_DEPTH;
+        self.parent_host.as_mut_slice()?.fill(-1);
+        // All negative conv_anc so qsa_index_prep_tree reads committed ring safely (never OOB on qkv).
+        let conv = self.conv_anc_host.as_mut_slice()?;
+        for row in 0..frontier_nodes.len() {
+            conv[row * 3] = -3;
+            conv[row * 3 + 1] = -2;
+            conv[row * 3 + 2] = -1;
+        }
+        let cache = self.cache_pos_host.as_mut_slice()?;
+        cache.fill(base_len);
+        let path_slots = self.path_slots_host.as_mut_slice()?;
+        path_slots.fill(base_len);
+        for (row, &node) in frontier_nodes.iter().enumerate() {
+            debug_assert!(node >= 1 && node < tree.len);
+            cache[row] = base_len + (node as i32 - 1);
+            // Path excluding root 0: nodes at depth 1..=depth[node] map to offset 0..depth[node]-1.
+            let full_path = tree.path_to(node);
+            for (d_off, &anc) in full_path.iter().skip(1).enumerate() {
+                if d_off < MAX_TREE_DEPTH {
+                    path_slots[row * MAX_TREE_DEPTH + d_off] = base_len + (anc as i32 - 1);
+                }
+            }
+        }
+        let committed_blocks = base_len / (COMPRESS_RATIO as i32);
+        let prefix_pos = if committed_blocks > 0 {
+            committed_blocks * (COMPRESS_RATIO as i32) - 1
+        } else {
+            -1
+        };
+        self.prefix_pos_host.as_mut_slice()?.fill(prefix_pos);
+        // Skip tree-closed block scoring on multi-step drafter frontiers (all committed prefix blocks scored).
+        self.closed_nodes_host.as_mut_slice()?.fill(-1);
+        self.closed_blocks_host.as_mut_slice()?.fill(-1);
+        self.base_len_host.as_mut_slice()?[0] = base_len;
+        self.presence_anc_host.as_mut_slice()?.fill(0);
+
+        stream.copy_from_host_async(&self.conv_anc_host, &self.conv_anc_dev)?;
+        stream.copy_from_host_async(&self.cache_pos_host, &self.cache_pos_dev)?;
+        stream.copy_from_host_async(&self.prefix_pos_host, &self.prefix_pos_dev)?;
+        stream.copy_from_host_async(&self.path_slots_host, &self.path_slots_dev)?;
+        stream.copy_from_host_async(&self.closed_nodes_host, &self.closed_nodes_dev)?;
+        stream.copy_from_host_async(&self.closed_blocks_host, &self.closed_blocks_dev)?;
+        stream.copy_from_host_async(&self.base_len_host, &self.base_len_dev)?;
+        Ok(())
+    }
+}
+
+/// Static device pointer tables uploaded once at load for single-launch
+/// `qsa_tree_commit_compact_cuda` (< 512 B VRAM; allocated ONLY when `options.mtp_tree.enabled`).
+struct TreeCommitTables<'ctx> {
+    k_cache_ptrs: Option<DeviceBuffer<'ctx, u64>>,
+    v_cache_ptrs: Option<DeviceBuffer<'ctx, u64>>,
+    comp_cache_ptrs: Option<DeviceBuffer<'ctx, u64>>,
+    tree_comp_ptrs: Option<DeviceBuffer<'ctx, u64>>,
+    ring_snap_ptrs: Option<DeviceBuffer<'ctx, u64>>,
+    ring_cache_ptrs: Option<DeviceBuffer<'ctx, u64>>,
+    num_qsa_layers: usize,
+}
+
+impl<'ctx> TreeCommitTables<'ctx> {
+    fn upload(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        states: &[LayerPools<'ctx>],
+    ) -> Result<Self, ExecutorError> {
+        let mut ks = Vec::new();
+        let mut vs = Vec::new();
+        let mut comps = Vec::new();
+        let mut tcomps = Vec::new();
+        let mut rsnaps = Vec::new();
+        let mut rings = Vec::new();
+        for pool in states {
+            if let LayerPools::Qsa(qsa) = pool
+                && let (Some(tcomp), Some(rsnap)) =
+                    (qsa.tree_compressed.as_ref(), qsa.ring_snapshots.as_ref())
+            {
+                ks.push(qsa.key.raw_address());
+                vs.push(qsa.value.raw_address());
+                comps.push(qsa.compressed.raw_address());
+                tcomps.push(tcomp.raw_address());
+                rsnaps.push(rsnap.raw_address());
+                rings.push(qsa.ring.raw_address());
+            }
+        }
+        let upload_vec = |vals: &[u64]| -> Result<Option<DeviceBuffer<'ctx, u64>>, ExecutorError> {
+            if vals.is_empty() {
+                return Ok(None);
+            }
+            let mut host = ctx.allocate_pinned::<u64>(vals.len())?;
+            host.as_mut_slice()?.copy_from_slice(vals);
+            let dev = ctx.allocate::<u64>(vals.len())?;
+            stream.copy_from_host(&host, &dev)?;
+            Ok(Some(dev))
+        };
+        Ok(Self {
+            k_cache_ptrs: upload_vec(&ks)?,
+            v_cache_ptrs: upload_vec(&vs)?,
+            comp_cache_ptrs: upload_vec(&comps)?,
+            tree_comp_ptrs: upload_vec(&tcomps)?,
+            ring_snap_ptrs: upload_vec(&rsnaps)?,
+            ring_cache_ptrs: upload_vec(&rings)?,
+            num_qsa_layers: ks.len(),
+        })
+    }
+}
+
 /// Executes a contiguous range of GDN decoder layers (layer 0 alone, or e.g. 0..=2 with PLE).
 pub struct Layer0Executor<'ctx> {
     context: &'ctx Context,
@@ -3519,6 +3755,11 @@ pub struct Layer0Executor<'ctx> {
     fast_ple_stage: bool,
     fast_commit: bool,
     batch_commit: Option<BatchCommitTables<'ctx>>,
+    mtp_tree: MtpTreeConfig,
+    tree_scratch: Option<TreeScratch<'ctx>>,
+    tree_commit: Option<TreeCommitTables<'ctx>>,
+    active_tree_step: Cell<Option<TreeSpec>>,
+    active_frontier_override: RefCell<Option<(TreeSpec, Vec<usize>, i32)>>,
     ple_pool: Option<Arc<PleGatherPool>>,
     has_gdn: bool,
     qsa_decode_fast: bool,
@@ -4569,17 +4810,37 @@ impl<'ctx> Layer0Executor<'ctx> {
             int8_padded_rows,
             peer_staging: options.pp_peer_double_buffer && options.pipeline_payload,
         };
+        let tree_enabled = options.mtp_tree.enabled;
+        if tree_enabled {
+            options
+                .mtp_tree
+                .validate()
+                .map_err(ExecutorError::Manifest)?;
+        }
         let qsa_cache_bytes = if qsa_count == 0 {
             0
         } else if options.qwen_slim_scratch {
-            qsa_count * QsaCaches::slot_bytes(slots, max_context, decode_slot_stride)
+            qsa_count
+                * QsaCaches::slot_bytes_with_tree(
+                    slots,
+                    max_context,
+                    decode_slot_stride,
+                    tree_enabled,
+                )
                 + if shared_qsa_step.is_some() {
                     0
                 } else {
                     QsaCaches::step_scratch_bytes(max_context, flat)
                 }
         } else {
-            qsa_count * QsaCaches::device_bytes(slots, max_context, decode_slot_stride, flat)
+            qsa_count
+                * QsaCaches::device_bytes_with_tree(
+                    slots,
+                    max_context,
+                    decode_slot_stride,
+                    flat,
+                    tree_enabled,
+                )
         };
         let raw_weights_bytes = package
             .manifest()
@@ -4739,7 +5000,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 recurrent_slot_stride,
                 recurrent_extra_shared,
             )
-            + qsa_count * QsaCaches::slot_bytes(slots, max_context, decode_slot_stride)
+            + qsa_count
+                * QsaCaches::slot_bytes_with_tree(
+                    slots,
+                    max_context,
+                    decode_slot_stride,
+                    tree_enabled,
+                )
             + if ple_layers.is_empty() {
                 0
             } else {
@@ -4780,8 +5047,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     None
                 };
-                let caches =
-                    QsaCaches::new(ctx, slots, max_context, decode_slot_stride, flat, shared)?;
+                let caches = QsaCaches::new(
+                    ctx,
+                    slots,
+                    max_context,
+                    decode_slot_stride,
+                    flat,
+                    tree_enabled,
+                    shared,
+                )?;
                 if first_qsa_index.is_none() {
                     first_qsa_index = Some(states.len());
                 }
@@ -6247,6 +6521,42 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
+        let (tree_scratch, tree_commit) = if tree_enabled {
+            if has_gdn && decode_slot_stride < tree_spec::MAX_TREE_NODES {
+                return Err(ExecutorError::Manifest(format!(
+                    "--mtp-tree requires max_decode_tokens >= {} (e.g. --mtp-c1-drafts 7)",
+                    tree_spec::MAX_TREE_NODES
+                )));
+            }
+            if has_gdn
+                && !gdn_cuda
+                    .as_ref()
+                    .is_some_and(gdn_cuda::GdnCudaBackend::has_tree)
+            {
+                return Err(ExecutorError::Manifest(
+                    "--mtp-tree requires tree kernels in gdn_cuda \
+                     (rebuild with tools/build_kernels.py --set gdn_cuda)"
+                        .to_owned(),
+                ));
+            }
+            if qsa.is_some()
+                && !qsa_cuda
+                    .as_ref()
+                    .is_some_and(qsa_cuda::QsaCudaBackend::has_tree)
+            {
+                return Err(ExecutorError::Manifest(
+                    "--mtp-tree requires --qsa-cuda-select with tree kernels in qsa_cuda \
+                     (rebuild with tools/build_kernels.py --set qsa_cuda)"
+                        .to_owned(),
+                ));
+            }
+            (
+                Some(TreeScratch::new(ctx)?),
+                Some(TreeCommitTables::upload(ctx, &stream, &states)?),
+            )
+        } else {
+            (None, None)
+        };
         Ok((
             Self {
                 context: ctx,
@@ -6268,6 +6578,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 fast_ple_stage: options.fast_ple_stage,
                 fast_commit: options.fast_commit,
                 batch_commit,
+                mtp_tree: options.mtp_tree,
+                tree_scratch,
+                tree_commit,
+                active_tree_step: Cell::new(None),
+                active_frontier_override: RefCell::new(None),
                 ple_pool,
                 has_gdn,
                 qsa_decode_fast: options.qsa_decode_fast,
@@ -7289,18 +7604,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.samplers[index] = None;
             return Ok(());
         }
-        // Allocated on first use and then kept (graph nodes name the device pair), so a
-        // server that never samples makes the driver calls it made before sampling
-        // existed. 80 KiB of device and pinned memory, outside the load-time footprint.
-        if self.topk.is_none() {
-            let rows = self.max_flat_rows * sample::TOP_K_MAX;
-            self.topk = Some(TopkBuffers {
-                logits: self.context.allocate(rows)?,
-                ids: self.context.allocate(rows)?,
-                host_logits: self.context.allocate_pinned(rows)?,
-                host_ids: self.context.allocate_pinned(rows)?,
-            });
-        }
+        self.ensure_topk_buffers()?;
         let mut sampler = sample::SlotSampler::new(sampling, reply_start as u64);
         if self.fast_presence_topk20
             && self.final_head
@@ -7328,11 +7632,27 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     /// Enables or disables per-step draft confidence on an `mtp_head` executor
+    fn ensure_topk_buffers(&mut self) -> Result<(), ExecutorError> {
+        // Allocated on first use and then kept (graph nodes name the device pair), so a
+        // server that never samples or uses tree top-k makes the driver calls it made
+        // before sampling existed.
+        if self.topk.is_none() {
+            let rows = self.max_flat_rows * sample::TOP_K_MAX;
+            self.topk = Some(TopkBuffers {
+                logits: self.context.allocate(rows)?,
+                ids: self.context.allocate(rows)?,
+                host_logits: self.context.allocate_pinned(rows)?,
+                host_ids: self.context.allocate_pinned(rows)?,
+            });
+        }
+        Ok(())
+    }
+
     /// Enables reporting `draft_confidence` (`proposal.drawn_prob()`) from
     /// sampled MTP draft steps (`--adaptive-mtp`, Unit P13). Greedy slots
     /// (`sampler == None`) keep `draft_confidence = None` and never launch
-    /// `lm_topk` or early-exit, guaranteeing zero greedy overhead and bit-exact
-    /// greedy outputs while preserving the sampled `+6%` single-stream gain.
+    /// `lm_topk` or early-exit unless `--mtp-tree` is also enabled, guaranteeing
+    /// zero greedy overhead and bit-exact greedy outputs when `--mtp-tree` is off.
     pub fn set_draft_confidence(&mut self, enabled: bool) -> Result<(), ExecutorError> {
         self.context.make_current()?;
         if !enabled {
@@ -7345,6 +7665,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                  lm_topk"
                     .to_owned(),
             ));
+        }
+        if self.mtp_tree.enabled {
+            self.ensure_topk_buffers()?;
         }
         self.draft_confidence = true;
         Ok(())
@@ -8140,7 +8463,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                                 &topk.host_logits,
                                 len,
                             )?;
-                            if any_sampled {
+                            if any_sampled || (exec.mtp_head && exec.mtp_tree.enabled) {
                                 exec.stream.copy_to_host_range_len_async(
                                     &topk.ids,
                                     first,
@@ -8216,7 +8539,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 );
                 self.stream
                     .copy_to_host_range_len(&topk.logits, first, &topk.host_logits, len)?;
-                if any_sampled {
+                if any_sampled || (self.mtp_head && self.mtp_tree.enabled) {
                     self.stream
                         .copy_to_host_range_len(&topk.ids, first, &topk.host_ids, len)?;
                 }
@@ -8357,7 +8680,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let prefill = self.slots[slot].pending_kind()?.is_prefill();
                 // Prefill emits only its last row; so does a step without multi rows,
                 // and only a drafter step's last row is ever a draft.
-                let rows = if prefill || argmax.is_empty() || self.mtp_head {
+                let rows = if self.active_tree_step.get().is_some() {
+                    token_count
+                } else if prefill || argmax.is_empty() || self.mtp_head {
                     1
                 } else {
                     token_count
@@ -8372,7 +8697,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 if self.topk_check_logits.is_some() {
                     self.check_topk(slot, first, rows, logits, ids)?;
                 }
-                let sampled = if self.mtp_head {
+                let sampled = if self.active_tree_step.get().is_some() {
+                    // Tree verify (`verify_tree_sampled`) and frontier tree drafting read
+                    // raw argmax + topk candidates directly from `topk.host_{logits,ids}`.
+                    greedy.as_slice()?[row..row + rows].to_vec()
+                } else if self.mtp_head {
                     // A drafter row at position p holds the target's hidden row of p and
                     // the token at p + 1, so it drafts the token at p + 2: the index the
                     // target's verify row draws that token at.
@@ -8944,10 +9273,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             || self.presence_topk.is_none()
             || self.head_vocab_rows() != VOCAB_SIZE
             || batch.len() != 1
-            || !self
-                .topk_cuda
-                .as_ref()
-                .is_some_and(topk_cuda::TopkCudaBackend::has_penalized_topk20)
+            || !self.topk_cuda.as_ref().is_some_and(|topk| {
+                if self.active_tree_step.get().is_some() {
+                    topk.has_penalized_tree_topk20()
+                } else {
+                    topk.has_penalized_topk20()
+                }
+            })
         {
             return false;
         }
@@ -8992,8 +9324,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         presence.mask_host.as_mut_slice()?.copy_from_slice(mask);
         let st_host = presence.step_tokens_host.as_mut_slice()?;
         st_host.fill(-1);
+        let active_tree = self.active_tree_step.get();
         for (k, &tok) in decode.token_ids.iter().enumerate() {
-            if at + k as u64 >= reply_start {
+            let depth_offset = active_tree.map_or(k as u64, |t| u64::from(t.depth[k]));
+            if at + depth_offset >= reply_start {
                 st_host[k] = tok as i32;
             }
         }
@@ -9091,9 +9425,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.head_topk.set(
             !skip_drafter_head
                 && self.step_kind.get().is_generation()
-                && batch
+                && (batch
                     .iter()
-                    .any(|decode| self.samplers[decode.request.slot_index()].is_some()),
+                    .any(|decode| self.samplers[decode.request.slot_index()].is_some())
+                    || (self.mtp_head && self.mtp_tree.enabled && self.draft_confidence)),
         );
         self.head_topk_fast20.set(self.use_topk20_for_batch(batch));
         self.head_topk_presence20
@@ -9500,6 +9835,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .marlin_dense
                 .as_ref()
                 .is_some_and(|dense| dense.sk4_decode_enabled()),
+            tree_mode: staged.tree_mode,
         })
     }
 
@@ -9872,6 +10208,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     qsa_skip_ring_write: step_idx + 1 >= 6,
                     // Wave D3: reuse absorb's final-row QSA selection on Layer 48's chained steps.
                     qsa_reuse_selection: key.qsa_reuse_selection,
+                    tree_mode: false,
                 };
                 self.launch_step(staged_one, 1, false)?;
             }
@@ -10331,17 +10668,21 @@ impl<'ctx> Layer0Executor<'ctx> {
             ));
         }
         let lengths = staging_lengths_with_stride(batch.len(), total, stride);
+        let active_tree = self.active_tree_step.get();
+        let tree_mode = active_tree.is_some();
         let qsa_skip_ring_write =
             self.qsa.is_some() && !prefill_madvise && self.qsa_skip_ring_write.get();
         let qsa_extended_ring = self.qsa.is_some()
             && !prefill_madvise
             && !qsa_skip_ring_write
-            && stride > MAX_TOKENS
-            && batch.iter().any(|decode| decode.token_count() > MAX_TOKENS);
+            && (tree_mode
+                || (stride > MAX_TOKENS
+                    && batch.iter().any(|decode| decode.token_count() > MAX_TOKENS)));
         for decode in batch {
             let slot = &mut self.slots[decode.request.slot_index()];
             slot.step_tokens[..decode.token_ids.len()].copy_from_slice(&decode.token_ids);
             slot.used_qsa_ring_snapshot = qsa_extended_ring;
+            slot.active_tree = active_tree;
         }
         let matched_lookahead = lookahead.filter(|cached| {
             batch.len() == 1
@@ -10380,11 +10721,20 @@ impl<'ctx> Layer0Executor<'ctx> {
             ple.ids_scratch.reserve(total * ple.host.hash.heads());
             for decode in batch {
                 let slot = &self.slots[decode.request.slot_index()];
-                ple.host.hash.ids_into(
-                    &decode.token_ids,
-                    &slot.ngram_context,
-                    &mut ple.ids_scratch,
-                );
+                if let Some(tree) = active_tree {
+                    ple.host.hash.ids_into_tree(
+                        &decode.token_ids,
+                        tree.parents_slice(),
+                        &slot.ngram_context,
+                        &mut ple.ids_scratch,
+                    );
+                } else {
+                    ple.host.hash.ids_into(
+                        &decode.token_ids,
+                        &slot.ngram_context,
+                        &mut ple.ids_scratch,
+                    );
+                }
             }
             ple_ids_seconds = ids_started.elapsed().as_secs_f64();
             if !fast_ple {
@@ -10654,14 +11004,41 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let slot_index = decode.request.slot_index();
                 let first = self.slots[slot_index].position + 1;
                 let count = decode.token_count();
-                for offset in 0..count {
-                    let position = (first + offset as i64) as u32;
-                    staged_positions[token] = position as i32;
-                    token += 1;
-                }
-                if count > 0 {
-                    let last_position = (first + (count - 1) as i64) as u32;
-                    qsa.max_position = qsa.max_position.max(last_position);
+                if let Some((ref f_tree, ref f_nodes, f_base_len)) =
+                    *self.active_frontier_override.borrow()
+                {
+                    let mut max_rope = f_base_len as u32;
+                    for &node in f_nodes.iter().take(count) {
+                        let d_off = i64::from(f_tree.depth[node].saturating_sub(1));
+                        let position = (i64::from(f_base_len) + d_off) as u32;
+                        staged_positions[token] = position as i32;
+                        max_rope = max_rope.max(position);
+                        token += 1;
+                    }
+                    if count > 0 {
+                        qsa.max_position = qsa.max_position.max(max_rope);
+                    }
+                } else if let Some(tree) = active_tree {
+                    let mut max_rope = first as u32;
+                    for offset in 0..count {
+                        let position = (first + i64::from(tree.depth[offset])) as u32;
+                        staged_positions[token] = position as i32;
+                        max_rope = max_rope.max(position);
+                        token += 1;
+                    }
+                    if count > 0 {
+                        qsa.max_position = qsa.max_position.max(max_rope);
+                    }
+                } else {
+                    for offset in 0..count {
+                        let position = (first + offset as i64) as u32;
+                        staged_positions[token] = position as i32;
+                        token += 1;
+                    }
+                    if count > 0 {
+                        let last_position = (first + (count - 1) as i64) as u32;
+                        qsa.max_position = qsa.max_position.max(last_position);
+                    }
                 }
                 staged_request_slot[request_index] = slot_index as i32;
                 if let Some(page_table) = staged_page_table.as_deref_mut() {
@@ -11137,6 +11514,23 @@ impl<'ctx> Layer0Executor<'ctx> {
             - ple_upload_seconds
             - qsa_upload_seconds)
             .max(0.0);
+        let active_tree = self.active_tree_step.get();
+        if let Some(tree_scratch) = self.tree_scratch.as_mut() {
+            if let Some((ref f_tree, ref f_nodes, f_base_len)) =
+                *self.active_frontier_override.borrow()
+            {
+                tree_scratch.upload_for_drafter_frontier(
+                    &self.stream,
+                    f_tree,
+                    f_nodes,
+                    f_base_len,
+                )?;
+            } else if let Some(tree) = active_tree {
+                let slot_index = batch[0].request.slot_index();
+                let base_len = (self.slots[slot_index].position + 1) as i32;
+                tree_scratch.upload_for_tree(&self.stream, &tree, base_len)?;
+            }
+        }
         stage.other_seconds = prepare_other_seconds + upload_other_seconds;
         self.stage_timing = stage;
         Ok(StagedStep {
@@ -11147,6 +11541,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             qsa_extended_ring,
             qsa_skip_ring_write,
             qsa_reuse_selection: false,
+            tree_mode: active_tree.is_some(),
         })
     }
 
@@ -11709,34 +12104,57 @@ impl<'ctx> Layer0Executor<'ctx> {
             )
         {
             if self.head_topk_presence20.get()
-                && let (
-                    Some(presence),
-                    Some(split_fn),
-                    Some(split_cfg),
-                    Some(merge_fn),
-                    Some(merge_cfg),
-                ) = (
+                && let (Some(presence), Some(merge_fn), Some(merge_cfg)) = (
                     &self.presence_topk,
-                    topk_cuda.split20_penalized_function(),
-                    topk_cuda.split20_penalized_config(tokens, splits),
                     topk_cuda.merge20_penalized_function(),
                     topk_cuda.merge20_penalized_config(tokens),
                 )
             {
-                let split_args = [
-                    self.scratch.head_logits.as_arg(),
-                    topk_cuda.part_keys_buffer().as_arg(),
-                    topk_cuda.part_nan_buffer().as_arg(),
-                    presence.mask_dev.as_arg(),
-                    presence.step_tokens_dev.as_arg(),
-                    presence.penalty_dev.as_arg(),
-                    1_i32.into(),
-                    (head_rows as i32).into(),
-                ];
-                self.timed(
-                    || topk_cuda::SPLIT20_PENALIZED_KERNEL.to_owned(),
-                    || Ok(self.stream.launch(split_fn, split_cfg, &split_args)?),
-                )?;
+                if self.active_tree_step.get().is_some()
+                    && let (Some(tree_scratch), Some(split_fn), Some(split_cfg)) = (
+                        self.tree_scratch.as_ref(),
+                        topk_cuda.split20_penalized_tree_function(),
+                        topk_cuda.split20_penalized_tree_config(tokens, splits),
+                    )
+                {
+                    let split_args = [
+                        self.scratch.head_logits.as_arg(),
+                        topk_cuda.part_keys_buffer().as_arg(),
+                        topk_cuda.part_nan_buffer().as_arg(),
+                        presence.mask_dev.as_arg(),
+                        presence.step_tokens_dev.as_arg(),
+                        presence.penalty_dev.as_arg(),
+                        1_i32.into(),
+                        (head_rows as i32).into(),
+                        tree_scratch.presence_anc_dev.as_arg(),
+                    ];
+                    self.timed(
+                        || topk_cuda::SPLIT20_PENALIZED_TREE_KERNEL.to_owned(),
+                        || Ok(self.stream.launch(split_fn, split_cfg, &split_args)?),
+                    )?;
+                } else if let (Some(split_fn), Some(split_cfg)) = (
+                    topk_cuda.split20_penalized_function(),
+                    topk_cuda.split20_penalized_config(tokens, splits),
+                ) {
+                    let split_args = [
+                        self.scratch.head_logits.as_arg(),
+                        topk_cuda.part_keys_buffer().as_arg(),
+                        topk_cuda.part_nan_buffer().as_arg(),
+                        presence.mask_dev.as_arg(),
+                        presence.step_tokens_dev.as_arg(),
+                        presence.penalty_dev.as_arg(),
+                        1_i32.into(),
+                        (head_rows as i32).into(),
+                    ];
+                    self.timed(
+                        || topk_cuda::SPLIT20_PENALIZED_KERNEL.to_owned(),
+                        || Ok(self.stream.launch(split_fn, split_cfg, &split_args)?),
+                    )?;
+                } else {
+                    return Err(ExecutorError::Manifest(
+                        "presence topk20 split kernel missing".to_owned(),
+                    ));
+                }
                 let merge_args = [
                     topk_cuda.part_keys_buffer().as_arg(),
                     topk_cuda.part_nan_buffer().as_arg(),
@@ -11925,6 +12343,31 @@ impl<'ctx> Layer0Executor<'ctx> {
             ],
         )?;
         let is_k8 = self.decode_slot_stride > MAX_TOKENS;
+        if self.active_tree_step.get().is_some()
+            && !self.step_kind.get().is_prefill()
+            && let (Some(gdn_cuda), Some(tree_scratch)) =
+                (self.gdn_cuda.as_ref(), self.tree_scratch.as_ref())
+        {
+            let tree_args = [
+                ple.normed.as_arg(),
+                ple.state.as_arg(),
+                self.tensor(&(prefix + "conv1d.weight"))?.as_arg(),
+                ple.gated.as_arg(),
+                self.scratch.streams_a.as_arg(),
+                self.scratch.streams_a.as_arg(),
+                ple.snapshots.as_arg(),
+                self.scratch.conv_indices.as_arg(),
+                self.scratch.token_request.as_arg(),
+                self.scratch.query_starts.as_arg(),
+                tree_scratch.ple_anc_dev.as_arg(),
+                (tokens as i32).into(),
+            ];
+            self.timed(
+                || gdn_cuda::PLE_SHORT_CONV_TREE_K8_KERNEL.to_owned(),
+                || gdn_cuda.launch_ple_short_conv_tree_k8(&self.stream, tokens, &tree_args),
+            )?;
+            return Ok(());
+        }
         let (ple_conv_name, build) = if self.step_kind.get().is_prefill() {
             ("ple_short_conv", self.prefill_spec("ple_short_conv")?)
         } else if is_k8 {
@@ -12620,13 +13063,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                 | GdnKernels::CudaChunk
         ) && !is_prefill
         {
-            if let Some(gdn_cuda) = self.gdn_cuda.as_ref().filter(|_| self.gdn_decode_fast) {
+            if self.active_tree_step.get().is_some()
+                && let (Some(gdn_cuda), Some(tree_scratch)) =
+                    (self.gdn_cuda.as_ref(), self.tree_scratch.as_ref())
+            {
                 let conv_out_arg = if self.scratch.diagnostics {
                     self.scratch.conv_output.as_arg()
                 } else {
                     0_u64.into()
                 };
-                let conv_ba_args = [
+                let conv_ba_tree_args = [
                     self.scratch.qkvz.as_arg(),
                     self.tensor(&name("conv1d.weight"))?.as_arg(),
                     states.conv.as_arg(),
@@ -12650,25 +13096,48 @@ impl<'ctx> Layer0Executor<'ctx> {
                     ((self.slots.len() + 1) as i32).into(),
                     (QKVZ_WIDTH as i64).into(),
                     (CONV_DIM as i64).into(),
+                    tree_scratch.conv_anc_dev.as_arg(),
                 ];
-                if self.decode_slot_stride > MAX_TOKENS {
-                    self.timed(
-                        || gdn_cuda::CONV_PREPARE_BA_K8_KERNEL.to_owned(),
-                        || gdn_cuda.launch_conv_prepare_ba_k8(&self.stream, batch, &conv_ba_args),
-                    )?;
-                } else {
-                    self.timed(
-                        || gdn_cuda::CONV_PREPARE_BA_KERNEL.to_owned(),
-                        || gdn_cuda.launch_conv_prepare_ba(&self.stream, batch, &conv_ba_args),
-                    )?;
-                }
+                self.timed(
+                    || gdn_cuda::CONV_PREPARE_BA_TREE_K8_KERNEL.to_owned(),
+                    || {
+                        gdn_cuda.launch_conv_prepare_ba_tree_k8(
+                            &self.stream,
+                            batch,
+                            &conv_ba_tree_args,
+                        )
+                    },
+                )?;
+                let tree_rec_args = [
+                    self.scratch.decay.as_arg(),
+                    self.scratch.beta.as_arg(),
+                    self.scratch.prepared_q.as_arg(),
+                    self.scratch.prepared_k.as_arg(),
+                    self.scratch.v.as_arg(),
+                    self.scratch.core.as_arg(),
+                    states.recurrent.as_arg(),
+                    states.recurrent.as_arg(),
+                    self.scratch.query_starts.as_arg(),
+                    self.scratch.recurrent_indices.as_arg(),
+                    self.scratch.recurrent_accepted.as_arg(),
+                    (batch as i64).into(),
+                    (tokens as i64).into(),
+                    tree_scratch.parent_dev.as_arg(),
+                ];
+                let config = gdn_cuda.recurrent_tree_k8_config(batch);
+                let function = gdn_cuda.recurrent_tree_k8_function();
+                self.timed(
+                    || gdn_cuda::RECURRENT_TREE_K8_KERNEL.to_owned(),
+                    || Ok(self.stream.launch(function, config, &tree_rec_args)?),
+                )?;
             } else {
-                self.launch(
-                    "gdn_conv_prepare",
-                    tokens,
-                    batch,
-                    1,
-                    &[
+                if let Some(gdn_cuda) = self.gdn_cuda.as_ref().filter(|_| self.gdn_decode_fast) {
+                    let conv_out_arg = if self.scratch.diagnostics {
+                        self.scratch.conv_output.as_arg()
+                    } else {
+                        0_u64.into()
+                    };
+                    let conv_ba_args = [
                         self.scratch.qkvz.as_arg(),
                         self.tensor(&name("conv1d.weight"))?.as_arg(),
                         states.conv.as_arg(),
@@ -12676,13 +13145,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                         self.scratch.conv_accepted.as_arg(),
                         self.scratch.query_starts.as_arg(),
                         states.conv_snapshots.as_arg(),
-                        self.scratch.conv_output.as_arg(),
+                        conv_out_arg,
                         self.scratch.prepared_q.as_arg(),
                         self.scratch.prepared_k.as_arg(),
                         self.scratch.v.as_arg(),
                         self.tensor(&name("A_log"))?.as_arg(),
-                        self.scratch.a.as_arg(),
-                        self.scratch.b.as_arg(),
+                        self.scratch.ba.as_arg(),
                         self.tensor(&name("dt_bias"))?.as_arg(),
                         self.scratch.decay.as_arg(),
                         self.scratch.beta.as_arg(),
@@ -12693,102 +13161,152 @@ impl<'ctx> Layer0Executor<'ctx> {
                         ((self.slots.len() + 1) as i32).into(),
                         (QKVZ_WIDTH as i64).into(),
                         (CONV_DIM as i64).into(),
-                    ],
-                )?;
-            }
-            let prepared_args = [
-                self.scratch.decay.as_arg(),
-                self.scratch.beta.as_arg(),
-                self.scratch.prepared_q.as_arg(),
-                self.scratch.prepared_k.as_arg(),
-                self.scratch.v.as_arg(),
-                self.scratch.core.as_arg(),
-                states.recurrent.as_arg(),
-                states.recurrent.as_arg(),
-                self.scratch.query_starts.as_arg(),
-                self.scratch.recurrent_indices.as_arg(),
-                self.scratch.recurrent_accepted.as_arg(),
-                (batch as i64).into(),
-                (tokens as i64).into(),
-            ];
-            if let Some(gdn_cuda) = &self.gdn_cuda {
-                if self.gdn_fused_norm
-                    && gdn_cuda.has_recurrent_k8_fused_norm()
-                    && let Some(fn_scratch) = &self.gdn_fused_norm_scratch
-                    && (tokens as usize) <= fn_scratch.max_tokens
-                {
-                    let fused_args = [
-                        self.scratch.decay.as_arg(),
-                        self.scratch.beta.as_arg(),
-                        self.scratch.prepared_q.as_arg(),
-                        self.scratch.prepared_k.as_arg(),
-                        self.scratch.v.as_arg(),
-                        self.scratch.core.as_arg(),
-                        states.recurrent.as_arg(),
-                        states.recurrent.as_arg(),
-                        self.scratch.query_starts.as_arg(),
-                        self.scratch.recurrent_indices.as_arg(),
-                        self.scratch.recurrent_accepted.as_arg(),
-                        (batch as i64).into(),
-                        (tokens as i64).into(),
-                        self.scratch.qkvz.as_arg_at(CONV_DIM)?,
-                        self.tensor(&name("norm.weight"))?.as_arg(),
-                        self.scratch.gated.as_arg(),
-                        fn_scratch.cta_sq.as_arg(),
-                        fn_scratch.cta_done.as_arg(),
-                        RMS_EPS.into(),
-                        (QKVZ_WIDTH as i32).into(),
-                        (self.decode_slot_stride as i32).into(),
                     ];
-                    self.timed(
-                        || gdn_cuda::RECURRENT_K8_FUSED_NORM_KERNEL.to_owned(),
-                        || {
-                            gdn_cuda.launch_recurrent_k8_fused_norm(
-                                &self.stream,
-                                batch,
-                                &fused_args,
-                            )
-                        },
-                    )?;
-                    fused_norm_ran = true;
-                } else {
-                    let (name, config, function) = if self.decode_slot_stride > MAX_TOKENS {
-                        (
-                            gdn_cuda::RECURRENT_K8_KERNEL,
-                            gdn_cuda.recurrent_k8_config(batch),
-                            gdn_cuda.recurrent_k8_function(),
-                        )
+                    if self.decode_slot_stride > MAX_TOKENS {
+                        self.timed(
+                            || gdn_cuda::CONV_PREPARE_BA_K8_KERNEL.to_owned(),
+                            || {
+                                gdn_cuda.launch_conv_prepare_ba_k8(
+                                    &self.stream,
+                                    batch,
+                                    &conv_ba_args,
+                                )
+                            },
+                        )?;
                     } else {
-                        (
-                            gdn_cuda::RECURRENT_KERNEL,
-                            gdn_cuda.recurrent_config(batch),
-                            gdn_cuda.recurrent_function(),
-                        )
-                    };
-                    self.timed(
-                        || name.to_owned(),
-                        || Ok(self.stream.launch(function, config, &prepared_args)?),
+                        self.timed(
+                            || gdn_cuda::CONV_PREPARE_BA_KERNEL.to_owned(),
+                            || gdn_cuda.launch_conv_prepare_ba(&self.stream, batch, &conv_ba_args),
+                        )?;
+                    }
+                } else {
+                    self.launch(
+                        "gdn_conv_prepare",
+                        tokens,
+                        batch,
+                        1,
+                        &[
+                            self.scratch.qkvz.as_arg(),
+                            self.tensor(&name("conv1d.weight"))?.as_arg(),
+                            states.conv.as_arg(),
+                            self.scratch.causal_conv_indices.as_arg(),
+                            self.scratch.conv_accepted.as_arg(),
+                            self.scratch.query_starts.as_arg(),
+                            states.conv_snapshots.as_arg(),
+                            self.scratch.conv_output.as_arg(),
+                            self.scratch.prepared_q.as_arg(),
+                            self.scratch.prepared_k.as_arg(),
+                            self.scratch.v.as_arg(),
+                            self.tensor(&name("A_log"))?.as_arg(),
+                            self.scratch.a.as_arg(),
+                            self.scratch.b.as_arg(),
+                            self.tensor(&name("dt_bias"))?.as_arg(),
+                            self.scratch.decay.as_arg(),
+                            self.scratch.beta.as_arg(),
+                            Q_SCALE.into(),
+                            1.0_f32.into(),
+                            20.0_f32.into(),
+                            (batch as i32).into(),
+                            ((self.slots.len() + 1) as i32).into(),
+                            (QKVZ_WIDTH as i64).into(),
+                            (CONV_DIM as i64).into(),
+                        ],
                     )?;
                 }
-            } else {
-                let recurrent = &self.kernels["gdn_recurrent_prepared"];
-                let recurrent = if self.gdn_kernels == GdnKernels::FusedBatch {
-                    recurrent
-                        .variants
-                        .iter()
-                        .find(|build| build.name == "batch")
-                        .expect("validated batch build")
+                let prepared_args = [
+                    self.scratch.decay.as_arg(),
+                    self.scratch.beta.as_arg(),
+                    self.scratch.prepared_q.as_arg(),
+                    self.scratch.prepared_k.as_arg(),
+                    self.scratch.v.as_arg(),
+                    self.scratch.core.as_arg(),
+                    states.recurrent.as_arg(),
+                    states.recurrent.as_arg(),
+                    self.scratch.query_starts.as_arg(),
+                    self.scratch.recurrent_indices.as_arg(),
+                    self.scratch.recurrent_accepted.as_arg(),
+                    (batch as i64).into(),
+                    (tokens as i64).into(),
+                ];
+                if let Some(gdn_cuda) = &self.gdn_cuda {
+                    if self.gdn_fused_norm
+                        && gdn_cuda.has_recurrent_k8_fused_norm()
+                        && let Some(fn_scratch) = &self.gdn_fused_norm_scratch
+                        && (tokens as usize) <= fn_scratch.max_tokens
+                    {
+                        let fused_args = [
+                            self.scratch.decay.as_arg(),
+                            self.scratch.beta.as_arg(),
+                            self.scratch.prepared_q.as_arg(),
+                            self.scratch.prepared_k.as_arg(),
+                            self.scratch.v.as_arg(),
+                            self.scratch.core.as_arg(),
+                            states.recurrent.as_arg(),
+                            states.recurrent.as_arg(),
+                            self.scratch.query_starts.as_arg(),
+                            self.scratch.recurrent_indices.as_arg(),
+                            self.scratch.recurrent_accepted.as_arg(),
+                            (batch as i64).into(),
+                            (tokens as i64).into(),
+                            self.scratch.qkvz.as_arg_at(CONV_DIM)?,
+                            self.tensor(&name("norm.weight"))?.as_arg(),
+                            self.scratch.gated.as_arg(),
+                            fn_scratch.cta_sq.as_arg(),
+                            fn_scratch.cta_done.as_arg(),
+                            RMS_EPS.into(),
+                            (QKVZ_WIDTH as i32).into(),
+                            (self.decode_slot_stride as i32).into(),
+                        ];
+                        self.timed(
+                            || gdn_cuda::RECURRENT_K8_FUSED_NORM_KERNEL.to_owned(),
+                            || {
+                                gdn_cuda.launch_recurrent_k8_fused_norm(
+                                    &self.stream,
+                                    batch,
+                                    &fused_args,
+                                )
+                            },
+                        )?;
+                        fused_norm_ran = true;
+                    } else {
+                        let (name, config, function) = if self.decode_slot_stride > MAX_TOKENS {
+                            (
+                                gdn_cuda::RECURRENT_K8_KERNEL,
+                                gdn_cuda.recurrent_k8_config(batch),
+                                gdn_cuda.recurrent_k8_function(),
+                            )
+                        } else {
+                            (
+                                gdn_cuda::RECURRENT_KERNEL,
+                                gdn_cuda.recurrent_config(batch),
+                                gdn_cuda.recurrent_function(),
+                            )
+                        };
+                        self.timed(
+                            || name.to_owned(),
+                            || Ok(self.stream.launch(function, config, &prepared_args)?),
+                        )?;
+                    }
                 } else {
-                    recurrent
-                };
-                self.launch_spec(
-                    "gdn_recurrent_prepared",
-                    recurrent,
-                    tokens,
-                    batch,
-                    1,
-                    &prepared_args,
-                )?;
+                    let recurrent = &self.kernels["gdn_recurrent_prepared"];
+                    let recurrent = if self.gdn_kernels == GdnKernels::FusedBatch {
+                        recurrent
+                            .variants
+                            .iter()
+                            .find(|build| build.name == "batch")
+                            .expect("validated batch build")
+                    } else {
+                        recurrent
+                    };
+                    self.launch_spec(
+                        "gdn_recurrent_prepared",
+                        recurrent,
+                        tokens,
+                        batch,
+                        1,
+                        &prepared_args,
+                    )?;
+                }
             }
         } else {
             let prefill = self.step_kind.get().is_prefill();
@@ -13122,6 +13640,129 @@ impl<'ctx> Layer0Executor<'ctx> {
             else {
                 unreachable!("the attention section has no copies");
             };
+            let tree_mode = staged.tree_mode && !step.prefill;
+            if tree_mode
+                && let (Some(qsa_cuda), Some(tree_scratch)) =
+                    (self.qsa_cuda.as_ref(), self.tree_scratch.as_ref())
+            {
+                let caches = self.states[position].qsa().expect("a QSA layer");
+                let page_stride = (scratch.max_context / PAGE) as i32;
+                let scores_stride = (scratch.max_context / COMPRESS_RATIO) as i32;
+                if kernel == "qsa_qk_norm_rope_cache" {
+                    let q_norm = self.tensor(&format!("layers.{layer}.self_attn.q_norm.weight"))?;
+                    let k_norm = self.tensor(&format!("layers.{layer}.self_attn.k_norm.weight"))?;
+                    let tree_args = [
+                        scratch.qkv.as_arg(),
+                        q_norm.as_arg(),
+                        k_norm.as_arg(),
+                        scratch.cos_sin.as_arg(),
+                        scratch.positions.as_arg(),
+                        tree_scratch.cache_pos_dev.as_arg(),
+                        self.scratch.token_request.as_arg(),
+                        scratch.page_table.as_arg(),
+                        page_stride.into(),
+                        scratch.query.as_arg(),
+                        caches.key.as_arg(),
+                        caches.value.as_arg(),
+                        RMS_EPS.into(),
+                    ];
+                    self.timed(
+                        || qsa_cuda::TREE_QK_NORM_ROPE_CACHE_KERNEL.to_owned(),
+                        || qsa_cuda.launch_tree_qk_norm_rope_cache(&self.stream, m, &tree_args),
+                    )?;
+                    continue;
+                }
+                if kernel == "qsa_index_prep" {
+                    let q_norm = self.tensor(&format!(
+                        "layers.{layer}.self_attn.indexer.q_layernorm.weight"
+                    ))?;
+                    let k_norm = self.tensor(&format!(
+                        "layers.{layer}.self_attn.indexer.k_layernorm.weight"
+                    ))?;
+                    let ring_snapshots = caches
+                        .ring_snapshots
+                        .as_ref()
+                        .expect("tree mode allocates ring_snapshots");
+                    let tree_compressed = caches
+                        .tree_compressed
+                        .as_ref()
+                        .expect("tree mode allocates tree_compressed");
+                    let tree_args = [
+                        scratch.qkv.as_arg(),
+                        q_norm.as_arg(),
+                        k_norm.as_arg(),
+                        scratch.cos_sin.as_arg(),
+                        scratch.positions.as_arg(),
+                        self.scratch.token_request.as_arg(),
+                        self.scratch.query_starts.as_arg(),
+                        scratch.request_slot.as_arg(),
+                        tree_scratch.conv_anc_dev.as_arg(),
+                        scratch.index_query.as_arg(),
+                        caches.ring.as_arg(),
+                        ring_snapshots.as_arg(),
+                        tree_compressed.as_arg(),
+                        RMS_EPS.into(),
+                        (self.decode_slot_stride as i32).into(),
+                    ];
+                    self.timed(
+                        || qsa_cuda::TREE_INDEX_PREP_KERNEL.to_owned(),
+                        || qsa_cuda.launch_tree_index_prep(&self.stream, m, &tree_args),
+                    )?;
+                    continue;
+                }
+                if kernel == "qsa_index_scores" && !staged.qsa_reuse_selection {
+                    if self.qsa_scores_cuda_decode
+                        && let Some(scores_cuda) = &self.qsa_scores_cuda
+                    {
+                        let direct_pages = i32::from(staged.qsa_contiguous_pages);
+                        let cuda_args = [
+                            scratch.index_query.as_arg(),
+                            caches.compressed.as_arg(),
+                            scratch.page_table.as_arg(),
+                            page_stride.into(),
+                            tree_scratch.prefix_pos_dev.as_arg(),
+                            self.scratch.token_request.as_arg(),
+                            caches.scores.as_arg(),
+                            scores_stride.into(),
+                            (m as i32).into(),
+                            direct_pages.into(),
+                        ];
+                        let kernel_name = scores_cuda.decode_kernel_name(m);
+                        self.timed(
+                            || kernel_name.to_owned(),
+                            || scores_cuda.launch_scores_decode(&self.stream, m, n, &cuda_args),
+                        )?;
+                    } else {
+                        let mut values = self.resolve_qsa_operands(position, layer, &args)?;
+                        for (idx, operand) in args.iter().enumerate() {
+                            if matches!(operand, qsa::Operand::Buffer(qsa::Buffer::Positions)) {
+                                values[idx] = tree_scratch.prefix_pos_dev.as_arg();
+                            }
+                        }
+                        self.launch(kernel, m, b, n, &values)?;
+                    }
+                    let tree_compressed = caches
+                        .tree_compressed
+                        .as_ref()
+                        .expect("tree mode allocates tree_compressed");
+                    let block_score_args = [
+                        scratch.index_query.as_arg(),
+                        tree_compressed.as_arg(),
+                        self.scratch.token_request.as_arg(),
+                        scratch.request_slot.as_arg(),
+                        tree_scratch.closed_nodes_dev.as_arg(),
+                        tree_scratch.closed_blocks_dev.as_arg(),
+                        caches.scores.as_arg(),
+                        scores_stride.into(),
+                        (self.decode_slot_stride as i32).into(),
+                    ];
+                    self.timed(
+                        || qsa_cuda::TREE_BLOCK_SCORES_KERNEL.to_owned(),
+                        || qsa_cuda.launch_tree_block_scores(&self.stream, m, &block_score_args),
+                    )?;
+                    continue;
+                }
+            }
             // Wave Q23b + D4 (`--qsa-prep-overlap`, extended under `--fast-commit`):
             // on decode steps without per-kernel timing, overlap `qsa_qk_norm_rope_cache`
             // (writes Query/KeyCache/ValueCache) on `self.stream` with `qsa_index_prep`
@@ -13253,6 +13894,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                                 .launch(qsa_cuda.function(), qsa_cuda.config(m), &cuda_args)
                                 .map_err(ExecutorError::from)
                         },
+                    )?;
+                }
+                if tree_mode && let Some(tree_scratch) = self.tree_scratch.as_ref() {
+                    let remap_args = [
+                        caches.selection.as_arg(),
+                        tree_scratch.path_slots_dev.as_arg(),
+                        tree_scratch.base_len_dev.as_arg(),
+                    ];
+                    self.timed(
+                        || qsa_cuda::TREE_REMAP_SELECTION_KERNEL.to_owned(),
+                        || qsa_cuda.launch_tree_remap_selection(&self.stream, m, &remap_args),
                     )?;
                 }
                 continue;
@@ -16314,6 +16966,416 @@ impl<'ctx> Layer0Executor<'ctx> {
         slot.position += accepted as i64 + 1;
         slot.finish_step()
     }
+
+    /// Opt-in MTP tree speculation configuration (`default = disabled`).
+    pub fn mtp_tree_config(&self) -> MtpTreeConfig {
+        self.mtp_tree
+    }
+
+    /// Current sampling settings for `request` (or `None` when greedy).
+    pub(crate) fn slot_sampling(&self, request: Request) -> Option<sample::Sampling> {
+        let index = request.slot_index();
+        self.samplers
+            .get(index)
+            .and_then(|s| s.as_ref().map(|slot| slot.sampling()))
+            .copied()
+    }
+
+    pub(crate) fn draft_confidence_enabled(&self) -> bool {
+        self.draft_confidence
+    }
+
+    /// Configured QSA `max_context` (or `None` if this rank has no QSA layers).
+    pub fn max_context_limit(&self) -> Option<usize> {
+        self.qsa.as_ref().map(|qsa| qsa.max_context)
+    }
+
+    /// Returns the last-step top-k candidate `(logits, token_ids)` for `row` after applying
+    /// pruned-draft-vocab ID remapping (when `mtp_head` + `--draft-vocab` is active).
+    pub(crate) fn last_topk_candidates(
+        &self,
+        row: usize,
+    ) -> Result<(Vec<f32>, Vec<i32>), ExecutorError> {
+        let topk = self.topk.as_ref().ok_or_else(|| {
+            ExecutorError::InvalidBatch(
+                "last_topk_candidates requires a prior lm_topk step".to_owned(),
+            )
+        })?;
+        let start = row * sample::TOP_K_MAX;
+        let end = start + sample::TOP_K_MAX;
+        let logits = &topk.host_logits.as_slice()?[start..end];
+        let ids = &topk.host_ids.as_slice()?[start..end];
+        Ok(self.draft_candidates(logits, ids))
+    }
+
+    fn validate_tree_step(
+        &self,
+        request: &DecodeRequest,
+        tree: &TreeSpec,
+    ) -> Result<(), ExecutorError> {
+        if !self.mtp_tree.enabled || self.tree_scratch.is_none() {
+            return Err(ExecutorError::Manifest(
+                "tree speculation step requires --mtp-tree enabled at executor load".to_owned(),
+            ));
+        }
+        if request.token_count() != tree.len {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "tree step token count {} does not match TreeSpec::len {}",
+                request.token_count(),
+                tree.len
+            )));
+        }
+        let slot_index = self.validate_request(request.request)?;
+        if let Some(qsa) = &self.qsa {
+            let base_len = self.slots[slot_index].position + 1;
+            if base_len + tree.len as i64 > qsa.max_context as i64 {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "tree step exceeds max_context {} at position {}",
+                    qsa.max_context,
+                    base_len + tree.len as i64 - 1
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Solo (`batch == 1`) Rank-0/full tree verify step returning host payload.
+    pub fn step_generation_tree_timed(
+        &mut self,
+        request: DecodeRequest,
+        tree: TreeSpec,
+    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
+        self.validate_tree_step(&request, &tree)?;
+        self.active_tree_step.set(Some(tree));
+        let res = self.step_generation_inner(&[request], true, true, StepKind::GenerationDecode);
+        self.active_tree_step.set(None);
+        res
+    }
+
+    /// Solo (`batch == 1`) Rank-0 tree verify step keeping PP payload on device for peer copy.
+    pub fn step_generation_tree_timed_keep_payload(
+        &mut self,
+        request: DecodeRequest,
+        tree: TreeSpec,
+    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
+        self.validate_tree_step(&request, &tree)?;
+        self.active_tree_step.set(Some(tree));
+        let res = self.step_generation_inner(&[request], false, true, StepKind::GenerationDecode);
+        self.active_tree_step.set(None);
+        res
+    }
+
+    /// Solo (`batch == 1`) Rank-1 tree verify step keeping pre-mixer `streams_a` on device and
+    /// performing exact 100% lossless Greedy or Sampled (Without-Replacement) tree verification.
+    pub fn step_generation_tree_verify_keep_multi(
+        &mut self,
+        request: DecodeRequest,
+        tree: TreeSpec,
+        proposals: Option<&TreeProposals>,
+    ) -> Result<(TreeVerifyOutcome, StepTiming), ExecutorError> {
+        self.validate_tree_step(&request, &tree)?;
+        let slot_index = request.request.slot_index();
+        let base_position = (self.slots[slot_index].position + 1) as u64;
+        let step_tokens: Vec<i32> = request.token_ids.iter().map(|&id| id as i32).collect();
+
+        self.active_tree_step.set(Some(tree));
+        let step_res =
+            self.step_generation_inner(&[request], true, false, StepKind::GenerationDecode);
+        let presence_already_applied = self.head_topk_presence20.get();
+        self.active_tree_step.set(None);
+        let (output, timing) = step_res?;
+        let argmax = &output.requests[0].argmax;
+
+        let outcome = if let Some(sampler) = self.samplers[slot_index].as_ref() {
+            if sampler.sampling().is_greedy() {
+                tree_spec::verify_tree_greedy(&tree, &step_tokens, argmax)
+            } else {
+                let topk = self.topk.as_ref().ok_or_else(|| {
+                    ExecutorError::InvalidBatch(
+                        "sampled tree verify requires lm_topk outputs".to_owned(),
+                    )
+                })?;
+                let total = tree.len * sample::TOP_K_MAX;
+                let logits = &topk.host_logits.as_slice()?[..total];
+                let ids = &topk.host_ids.as_slice()?[..total];
+                tree_spec::verify_tree_sampled(
+                    &tree,
+                    &step_tokens,
+                    base_position,
+                    logits,
+                    ids,
+                    argmax,
+                    sample::TOP_K_MAX,
+                    proposals,
+                    sampler,
+                    presence_already_applied,
+                )
+            }
+        } else {
+            tree_spec::verify_tree_greedy(&tree, &step_tokens, argmax)
+        };
+        Ok((outcome, timing))
+    }
+
+    /// Layer-48 (`mtp_head`) parallel-frontier step for one depth level of tree drafting.
+    /// Places each frontier node `u` at physical cache slot `base_len + (u - 1)`, attends to
+    /// committed prefix `0..base_len` plus its tree ancestors, downloads per-node `(argmax,
+    /// topk_candidates, multi_bf16)`, and aborts the pending step so `slot.position` remains
+    /// cleanly at `base_len - 1` (zero ring or compressed writes).
+    pub(crate) fn step_mtp_tree_frontier(
+        &mut self,
+        request: DecodeRequest,
+        tree: &TreeSpec,
+        frontier_nodes: &[usize],
+        base_len: i32,
+    ) -> Result<(Vec<i32>, Vec<(Vec<f32>, Vec<i32>)>, Vec<u16>), ExecutorError> {
+        if !self.mtp_head || !self.mtp_tree.enabled || self.tree_scratch.is_none() {
+            return Err(ExecutorError::Manifest(
+                "step_mtp_tree_frontier requires mtp_head with --mtp-tree enabled".to_owned(),
+            ));
+        }
+        if frontier_nodes.is_empty() || request.token_count() != frontier_nodes.len() {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "frontier token count {} does not match frontier_nodes {}",
+                request.token_count(),
+                frontier_nodes.len()
+            )));
+        }
+        let req_handle = request.request;
+        let slot_index = self.validate_request(req_handle)?;
+        if let Some(qsa) = &self.qsa
+            && base_len + tree.len as i32 > qsa.max_context as i32
+        {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "frontier tree step exceeds max_context {} at position {}",
+                qsa.max_context,
+                base_len + tree.len as i32 - 1
+            )));
+        }
+        let prev_conf = self.draft_confidence;
+        self.set_draft_confidence(true)?;
+        self.active_tree_step.set(Some(*tree));
+        *self.active_frontier_override.borrow_mut() =
+            Some((*tree, frontier_nodes.to_vec(), base_len));
+        let step_res =
+            self.step_generation_inner(&[request], true, true, StepKind::GenerationDecode);
+        *self.active_frontier_override.borrow_mut() = None;
+        self.active_tree_step.set(None);
+        let _ = self.set_draft_confidence(prev_conf);
+
+        // Always abort pending slot state so Layer 48 stays at `base_len - 1`.
+        if self.slots[slot_index].is_pending() {
+            let _ = self.slots[slot_index].abort_step();
+        }
+        let (output, _timing) = step_res?;
+        let req_out = &output.requests[0];
+        let mut cands = Vec::with_capacity(frontier_nodes.len());
+        for row in 0..frontier_nodes.len() {
+            cands.push(self.last_topk_candidates(row)?);
+        }
+        Ok((req_out.argmax.clone(), cands, req_out.multi_bf16.clone()))
+    }
+
+    /// Commits a pending solo tree verify step along `accepted_path = [0, n_1, ..., accepted_node]`.
+    /// Restores GDN conv & PLE snapshots from `accepted_node`, compacts QSA KV + commits closed
+    /// compressed blocks + open-group ring entries (and optionally compacts Rank-1 `streams_a`
+    /// in-place when `compact_streams == true`), flips `slot.recurrent_index = accepted_node`,
+    /// advances `ngram_context` & `SlotSampler` along `accepted_path` tokens, and advances
+    /// `slot.position += accepted_path.len()`.
+    pub fn commit_tree(
+        &mut self,
+        request: Request,
+        accepted_path: &[usize],
+        compact_streams: bool,
+    ) -> Result<(), ExecutorError> {
+        self.context.make_current()?;
+        if accepted_path.is_empty() || accepted_path[0] != 0 {
+            return Err(ExecutorError::InvalidBatch(
+                "commit_tree requires non-empty accepted_path starting at root node 0".to_owned(),
+            ));
+        }
+        let accepted_node = *accepted_path.last().expect("non-empty path");
+        let index = self.validate_commit(request, accepted_node)?;
+        let tree = self.slots[index].active_tree.ok_or_else(|| {
+            ExecutorError::InvalidBatch("commit_tree called on a non-tree pending step".to_owned())
+        })?;
+        let expected_path = tree.path_to(accepted_node);
+        if accepted_path != expected_path.as_slice() {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "commit_tree accepted_path {accepted_path:?} does not match tree path {expected_path:?}"
+            )));
+        }
+        let accepted_len = accepted_path.len();
+        let base_len = (self.slots[index].position + 1) as i32;
+        let path_packed = TreeSpec::pack_path(accepted_path);
+
+        // 1. GDN conv snapshot restore from `accepted_node` (qsa_restores = 0; QSA handled below).
+        let gdn_slots = index as u64;
+        let gdn_accepted = accepted_node as u64;
+        if let (Some(gdn_cuda), Some(tables)) = (self.gdn_cuda.as_ref(), self.batch_commit.as_ref())
+            && tables.num_gdn_layers > 0
+        {
+            let gdn_snap_arg = tables
+                .gdn_snap_ptrs
+                .as_ref()
+                .map_or_else(|| KernelArg::from(0u64), |buf| buf.as_arg());
+            let gdn_conv_arg = tables
+                .gdn_conv_ptrs
+                .as_ref()
+                .map_or_else(|| KernelArg::from(0u64), |buf| buf.as_arg());
+            let args = [
+                gdn_snap_arg,
+                gdn_conv_arg,
+                KernelArg::from(0u64),
+                KernelArg::from(0u64),
+                gdn_slots.into(),
+                gdn_accepted.into(),
+                0u64.into(),
+                0u64.into(),
+                0u64.into(),
+                0u64.into(),
+                (tables.num_gdn_layers as i32).into(),
+                1_i32.into(),
+                0_i32.into(),
+                0_i32.into(),
+                (self.decode_slot_stride as i32).into(),
+            ];
+            gdn_cuda.launch_batch_commit_restore(
+                &self.stream,
+                tables.num_gdn_layers as u32,
+                1,
+                0,
+                0,
+                &args,
+            )?;
+        } else {
+            let restore_kernel = if self.decode_slot_stride > MAX_TOKENS {
+                "gdn_restore_conv_k8"
+            } else {
+                "gdn_restore_conv"
+            };
+            for pool in self.states.iter().filter_map(LayerPools::gdn) {
+                self.launch(
+                    restore_kernel,
+                    1,
+                    1,
+                    1,
+                    &[
+                        pool.conv_snapshots.as_arg(),
+                        pool.conv.as_arg(),
+                        gdn_slots.into(),
+                        gdn_accepted.into(),
+                    ],
+                )?;
+            }
+        }
+
+        // 2. QSA KV + compressed + ring commit compaction (+ optional Rank-1 streams_a compact).
+        let need_streams_compact = compact_streams
+            && accepted_path
+                .iter()
+                .enumerate()
+                .any(|(step, &node)| node != step);
+        if let (Some(qsa_cuda), Some(tables)) = (self.qsa_cuda.as_ref(), self.tree_commit.as_ref())
+        {
+            let num_qsa = tables.num_qsa_layers as u32;
+            let do_streams = need_streams_compact;
+            let blocks_y = num_qsa + u32::from(do_streams);
+            if blocks_y > 0 {
+                let page_stride = self
+                    .qsa
+                    .as_ref()
+                    .map_or(0, |q| (q.max_context / PAGE) as i32);
+                fn arg_or_null<'a, 'b>(
+                    buf: Option<&'b DeviceBuffer<'a, u64>>,
+                ) -> KernelArg<'a, 'b> {
+                    buf.map_or_else(|| KernelArg::from(0u64), |b| b.as_arg())
+                }
+                let args = [
+                    arg_or_null(tables.k_cache_ptrs.as_ref()),
+                    arg_or_null(tables.v_cache_ptrs.as_ref()),
+                    arg_or_null(tables.comp_cache_ptrs.as_ref()),
+                    arg_or_null(tables.tree_comp_ptrs.as_ref()),
+                    arg_or_null(tables.ring_snap_ptrs.as_ref()),
+                    arg_or_null(tables.ring_cache_ptrs.as_ref()),
+                    self.scratch.streams_a.as_arg(),
+                    path_packed.into(),
+                    (index as i32).into(),
+                    base_len.into(),
+                    (accepted_len as i32).into(),
+                    (self.decode_slot_stride as i32).into(),
+                    page_stride.into(),
+                    (num_qsa as i32).into(),
+                    i32::from(do_streams).into(),
+                ];
+                qsa_cuda.launch_tree_commit_compact(&self.stream, blocks_y, &args)?;
+                if do_streams {
+                    // Ensure the separate Layer-48 drafter stream sees the compacted `streams_a`
+                    // rows before reading `DeviceMultiRows` on secondary-branch hits.
+                    self.stream.synchronize()?;
+                }
+            }
+            let last_pos = base_len as i64 + accepted_len as i64 - 1;
+            self.slots[index].qsa_ring_max_written =
+                self.slots[index].qsa_ring_max_written.max(last_pos);
+        }
+
+        // 3. PLE snapshot restore from `accepted_node` + branch-ordered n-gram context advance.
+        let path_tokens: Vec<i64> = accepted_path
+            .iter()
+            .map(|&n| self.slots[index].step_tokens[n])
+            .collect();
+        if let Some(ple) = &self.ple {
+            self.stream.copy_device_range(
+                &ple.snapshots,
+                (index * self.decode_slot_stride + accepted_node) * PLE_STATE_ELEMENTS,
+                &ple.state,
+                (index + 1) * PLE_STATE_ELEMENTS,
+                PLE_STATE_ELEMENTS,
+            )?;
+            let slot = &mut self.slots[index];
+            let context = ple.host.hash.advance(&slot.ngram_context, &path_tokens);
+            slot.ngram_context.copy_from_slice(&context);
+        }
+
+        // 4. GDN recurrent state O(1) index flip (or shared->private copy if !fast_commit).
+        let zero_copy_shared = self.fast_commit
+            && self.c1_shared_recurrent_base.is_some()
+            && accepted_node >= MAX_TOKENS;
+        if let Some(shared_base) = self.c1_shared_recurrent_base
+            && accepted_node >= MAX_TOKENS
+            && !zero_copy_shared
+        {
+            let src = (shared_base + (accepted_node - MAX_TOKENS)) * RECURRENT_STATE_ELEMENTS;
+            let dst = (1 + index * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS;
+            for pool in self.states.iter().filter_map(LayerPools::gdn) {
+                self.stream.copy_device_range(
+                    &pool.recurrent,
+                    src,
+                    &pool.recurrent,
+                    dst,
+                    RECURRENT_STATE_ELEMENTS,
+                )?;
+            }
+        }
+
+        let slot = &mut self.slots[index];
+        slot.used_qsa_ring_snapshot = false;
+        slot.uses_c1_shared_recurrent = false;
+        if let Some(sampler) = &mut self.samplers[index] {
+            sampler.commit(&path_tokens, base_len as u64);
+        }
+        slot.recurrent_index = if self.c1_shared_recurrent_base.is_some()
+            && accepted_node >= MAX_TOKENS
+            && !zero_copy_shared
+        {
+            0
+        } else {
+            accepted_node
+        };
+        slot.position += accepted_len as i64;
+        slot.finish_step()
+    }
 }
 
 impl Drop for Layer0Executor<'_> {
@@ -17104,6 +18166,9 @@ struct QsaCaches<'ctx> {
     /// Wave Q27: Per-(slot, local_token) raw indexer-K snapshots `[slots, slot_stride, INDEX_DIM]`
     /// allocated ONLY when `slot_stride > MAX_TOKENS` (0 B extra VRAM when `max_decode_tokens == 5`).
     ring_snapshots: Option<DeviceBuffer<'ctx, u16>>,
+    /// Opt-in `--mtp-tree`: Per-(slot, local_token) closed-block compressed keys `[slots, slot_stride, INDEX_DIM]`
+    /// allocated ONLY when `mtp_tree.enabled` (0 B extra VRAM when off; 2 KiB/slot/layer when on).
+    tree_compressed: Option<DeviceBuffer<'ctx, u16>>,
     /// This layer's step outputs, read back after the whole range ran (scores feed the
     /// selection tie rule).
     gated: DeviceBuffer<'ctx, u16>,
@@ -17112,9 +18177,19 @@ struct QsaCaches<'ctx> {
 }
 
 impl<'ctx> QsaCaches<'ctx> {
-    /// Bytes of `key`, `value`, `compressed`, `ring`, and optional k8 `ring_snapshots`.
-    fn slot_bytes(slots: usize, max_context: usize, slot_stride: usize) -> usize {
-        let ring_snap = if slot_stride > MAX_TOKENS {
+    /// Bytes of `key`, `value`, `compressed`, `ring`, optional k8 `ring_snapshots`, and optional `tree_compressed`.
+    fn slot_bytes_with_tree(
+        slots: usize,
+        max_context: usize,
+        slot_stride: usize,
+        tree_enabled: bool,
+    ) -> usize {
+        let ring_snap = if slot_stride > MAX_TOKENS || tree_enabled {
+            slot_stride * INDEX_DIM
+        } else {
+            0
+        };
+        let tree_comp = if tree_enabled {
             slot_stride * INDEX_DIM
         } else {
             0
@@ -17123,7 +18198,8 @@ impl<'ctx> QsaCaches<'ctx> {
             * (2 * max_context * QSA_ROW
                 + max_context / COMPRESS_RATIO * INDEX_DIM
                 + RING * INDEX_DIM
-                + ring_snap)
+                + ring_snap
+                + tree_comp)
     }
 
     fn step_scratch_bytes(max_context: usize, flat: usize) -> usize {
@@ -17131,8 +18207,14 @@ impl<'ctx> QsaCaches<'ctx> {
             + 4 * flat * (SELECTION_STRIDE + max_context / COMPRESS_RATIO)
     }
 
-    fn device_bytes(slots: usize, max_context: usize, slot_stride: usize, flat: usize) -> usize {
-        Self::slot_bytes(slots, max_context, slot_stride)
+    fn device_bytes_with_tree(
+        slots: usize,
+        max_context: usize,
+        slot_stride: usize,
+        flat: usize,
+        tree_enabled: bool,
+    ) -> usize {
+        Self::slot_bytes_with_tree(slots, max_context, slot_stride, tree_enabled)
             + Self::step_scratch_bytes(max_context, flat)
     }
 
@@ -17152,6 +18234,7 @@ impl<'ctx> QsaCaches<'ctx> {
         max_context: usize,
         slot_stride: usize,
         flat: usize,
+        tree_enabled: bool,
         shared_step: Option<(
             &DeviceBuffer<'ctx, u16>,
             &DeviceBuffer<'ctx, i32>,
@@ -17162,7 +18245,10 @@ impl<'ctx> QsaCaches<'ctx> {
         let value = ctx.allocate(slots * max_context * QSA_ROW)?;
         let compressed = ctx.allocate(slots * max_context / COMPRESS_RATIO * INDEX_DIM)?;
         let ring = ctx.allocate(slots * RING * INDEX_DIM)?;
-        let ring_snapshots = (slot_stride > MAX_TOKENS)
+        let ring_snapshots = (slot_stride > MAX_TOKENS || tree_enabled)
+            .then(|| ctx.allocate(slots * slot_stride * INDEX_DIM))
+            .transpose()?;
+        let tree_compressed = tree_enabled
             .then(|| ctx.allocate(slots * slot_stride * INDEX_DIM))
             .transpose()?;
         let (gated, selection, scores) = if let Some((gated, selection, scores)) = shared_step {
@@ -17180,6 +18266,7 @@ impl<'ctx> QsaCaches<'ctx> {
             compressed,
             ring,
             ring_snapshots,
+            tree_compressed,
             gated,
             selection,
             scores,

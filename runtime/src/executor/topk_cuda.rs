@@ -22,6 +22,7 @@ pub(crate) const SPLIT20_KERNEL: &str = "lm_topk20_split_cuda";
 pub(crate) const MERGE20_KERNEL: &str = "lm_topk20_merge_cuda";
 pub(crate) const SPLIT20_PENALIZED_KERNEL: &str = "lm_topk20_penalized_split_cuda";
 pub(crate) const MERGE20_PENALIZED_KERNEL: &str = "lm_topk20_penalized_merge_cuda";
+pub(crate) const SPLIT20_PENALIZED_TREE_KERNEL: &str = "lm_topk20_penalized_tree_split_cuda";
 pub(crate) const ARGMAX_SPLIT_KERNEL: &str = "lm_argmax_split_cuda";
 pub(crate) const ARGMAX_MERGE_KERNEL: &str = "lm_argmax_merge_cuda";
 pub(crate) const CHAIN_LINK_KERNEL: &str = "mtp_chain_step_link_cuda";
@@ -52,6 +53,18 @@ const SPLIT20_PENALIZED_ARGS: &[(&str, &str)] = &[
     ("presence_penalty_ptr", "*fp32"),
     ("has_step_tokens", "i32"),
     ("V", "i32"),
+];
+
+const SPLIT20_PENALIZED_TREE_ARGS: &[(&str, &str)] = &[
+    ("logits_ptr", "*bf16"),
+    ("part_keys_ptr", "*u64"),
+    ("part_nan_ptr", "*i32"),
+    ("presence_mask_ptr", "*u32"),
+    ("step_tokens_ptr", "*i32"),
+    ("presence_penalty_ptr", "*fp32"),
+    ("has_step_tokens", "i32"),
+    ("V", "i32"),
+    ("step_anc_mask_ptr", "*u32"),
 ];
 
 const MERGE_ARGS: &[(&str, &str)] = &[
@@ -335,6 +348,24 @@ impl<'ctx> TopkCudaBackend<'ctx> {
             && self.functions.contains_key(MERGE20_PENALIZED_KERNEL)
     }
 
+    pub fn has_penalized_tree_topk20(&self) -> bool {
+        self.functions.contains_key(SPLIT20_PENALIZED_TREE_KERNEL)
+            && self.functions.contains_key(MERGE20_PENALIZED_KERNEL)
+    }
+
+    pub fn split20_penalized_tree_function(&self) -> Option<&Function<'ctx>> {
+        self.functions.get(SPLIT20_PENALIZED_TREE_KERNEL)
+    }
+
+    pub fn split20_penalized_tree_config(&self, tokens: u32, splits: u32) -> Option<LaunchConfig> {
+        let spec = self.specs.get(SPLIT20_PENALIZED_TREE_KERNEL)?;
+        Some(LaunchConfig::new(
+            [splits, tokens, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        ))
+    }
+
     pub fn split20_penalized_function(&self) -> Option<&Function<'ctx>> {
         self.functions.get(SPLIT20_PENALIZED_KERNEL)
     }
@@ -501,6 +532,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     let (expected_args, expected_warps): (&[(&str, &str)], u32) = match spec.name.as_str() {
         SPLIT_KERNEL | SPLIT20_KERNEL | ARGMAX_SPLIT_KERNEL => (SPLIT_ARGS, 8),
         SPLIT20_PENALIZED_KERNEL => (SPLIT20_PENALIZED_ARGS, 8),
+        SPLIT20_PENALIZED_TREE_KERNEL => (SPLIT20_PENALIZED_TREE_ARGS, 8),
         MERGE_KERNEL | MERGE20_KERNEL | MERGE20_PENALIZED_KERNEL => (MERGE_ARGS, 8),
         ARGMAX_MERGE_KERNEL => (ARGMAX_MERGE_ARGS, 8),
         CHAIN_LINK_KERNEL => (CHAIN_LINK_ARGS, 4),
@@ -572,7 +604,11 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         }
     } else if matches!(
         spec.name.as_str(),
-        SPLIT20_KERNEL | MERGE20_KERNEL | SPLIT20_PENALIZED_KERNEL | MERGE20_PENALIZED_KERNEL
+        SPLIT20_KERNEL
+            | MERGE20_KERNEL
+            | SPLIT20_PENALIZED_KERNEL
+            | MERGE20_PENALIZED_KERNEL
+            | SPLIT20_PENALIZED_TREE_KERNEL
     ) {
         if get("TOPK")? != TOPK_FAST as u32 || get("MAX_SPLITS")? != MAX_SPLITS as u32 {
             return Err(ExecutorError::Manifest(format!(
@@ -591,27 +627,32 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack(directory: &Path) {
-    write_mock_pack_entries(directory, true, true, false, false, false);
+    write_mock_pack_entries(directory, true, true, false, false, false, false);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_v3(directory: &Path) {
-    write_mock_pack_entries(directory, true, false, false, false, false);
+    write_mock_pack_entries(directory, true, false, false, false, false, false);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_v5(directory: &Path) {
-    write_mock_pack_entries(directory, true, true, true, false, false);
+    write_mock_pack_entries(directory, true, true, true, false, false, false);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_v6(directory: &Path) {
-    write_mock_pack_entries(directory, true, true, true, true, false);
+    write_mock_pack_entries(directory, true, true, true, true, false, false);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_v7(directory: &Path) {
-    write_mock_pack_entries(directory, true, true, true, true, true);
+    write_mock_pack_entries(directory, true, true, true, true, true, false);
+}
+
+#[cfg(test)]
+pub(crate) fn write_mock_pack_with_tree(directory: &Path) {
+    write_mock_pack_entries(directory, true, true, true, true, true, true);
 }
 
 #[cfg(test)]
@@ -622,6 +663,7 @@ fn write_mock_pack_entries(
     include_v5: bool,
     include_v6: bool,
     include_v7: bool,
+    include_tree: bool,
 ) {
     let cubin = b"fake-topk-cuda-cubin";
     let hash: String = sha256(cubin)
@@ -820,6 +862,21 @@ fn write_mock_pack_entries(
             "grid": "(M, 1, 1)",
             "constexprs": { "TOPK": TOPK_FAST, "MAX_SPLITS": MAX_SPLITS },
             "arguments": args_json(MERGE_ARGS),
+        }));
+    }
+    if include_tree {
+        kernels.push(serde_json::json!({
+            "name": SPLIT20_PENALIZED_TREE_KERNEL,
+            "entry_symbol": SPLIT20_PENALIZED_TREE_KERNEL,
+            "cubin": "lm_topk_splitv.cubin",
+            "sha256": hash,
+            "num_warps": 8,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(64, M, 1)",
+            "constexprs": { "TOPK": TOPK_FAST, "MAX_SPLITS": MAX_SPLITS },
+            "arguments": args_json(SPLIT20_PENALIZED_TREE_ARGS),
         }));
     }
     let manifest = serde_json::json!({
@@ -1146,5 +1203,23 @@ mod tests {
             TopkCudaBackend::load(&ctx, &bad_k.0),
             Err(ExecutorError::Manifest(msg)) if msg.contains(SPLIT20_PENALIZED_KERNEL)
         ));
+    }
+
+    #[test]
+    fn loads_optional_penalized_tree_topk20_and_keeps_v7_compat() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+        let tree_dir = TempDir::new();
+        write_mock_pack_with_tree(&tree_dir.0);
+        let backend = TopkCudaBackend::load(&ctx, &tree_dir.0).unwrap();
+        assert!(backend.has_penalized_topk20());
+        assert!(backend.has_penalized_tree_topk20());
+
+        let v7_dir = TempDir::new();
+        write_mock_pack_v7(&v7_dir.0);
+        let legacy = TopkCudaBackend::load(&ctx, &v7_dir.0).unwrap();
+        assert!(legacy.has_penalized_topk20());
+        assert!(!legacy.has_penalized_tree_topk20());
     }
 }

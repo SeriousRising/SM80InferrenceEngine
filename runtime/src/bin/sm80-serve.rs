@@ -296,6 +296,12 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                 .to_owned(),
         );
     }
+    if max_batch == 1 && engine.mtp_tree {
+        return Err(
+            "--mtp-tree needs --max-batch 2 or more: only the batched path uses MTP tree speculation"
+                .to_owned(),
+        );
+    }
     if serve.model_card_sampling {
         if let Some(flag) = own_defaults {
             return Err(format!(
@@ -498,6 +504,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
     if arguments.engine.fast_ple_stage {
         eprintln!(
             "fast PLE stage: on (parallel PLE+embed staging pool, 2-thread async prefetcher, parallel prefill madvise; Unit P26v2)"
+        );
+    }
+    if arguments.engine.mtp_tree {
+        eprintln!(
+            "MTP tree speculation: on (topology={}, branch_threshold={:.2}, deep_context={})",
+            arguments.engine.options.mtp_tree.topology.as_str(),
+            arguments.engine.options.mtp_tree.branch_threshold,
+            sm80_runtime::executor::tree_spec::TREE_DEEP_CONTEXT_THRESHOLD,
         );
     }
     let dp = arguments.dp;
@@ -3065,6 +3079,78 @@ mod tests {
                 "--pp-peer-double-buffer",
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn mtp_tree_flags_parse_and_require_batched_serving() {
+        let base = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels_root",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(!base.engine.mtp_tree);
+
+        // --mtp-tree with --max-batch 1 must be rejected.
+        let err = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--mtp-package",
+            "mtp.qep",
+            "--kernels",
+            "kernels_root",
+            "--mtp",
+            "4",
+            "--mtp-tree",
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-decode-fast",
+            "--qsa-cuda-select",
+        ])
+        .err()
+        .expect("max-batch 1 must reject --mtp-tree");
+        assert!(err.contains("--max-batch 2"), "{err}");
+
+        // --mtp-tree with --max-batch >= 2 succeeds.
+        let parsed = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--mtp-package",
+            "mtp.qep",
+            "--kernels",
+            "kernels_root",
+            "--max-batch",
+            "4",
+            "--slots",
+            "4",
+            "--mtp",
+            "4",
+            "--mtp-tree",
+            "--mtp-tree-topology",
+            "fork2",
+            "--mtp-tree-branch-threshold",
+            "0.75",
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-decode-fast",
+            "--qsa-cuda-select",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(parsed.engine.mtp_tree);
+        assert!(parsed.engine.options.mtp_tree.enabled);
+        assert_eq!(
+            parsed.engine.options.mtp_tree.topology,
+            sm80_runtime::executor::tree_spec::MtpTreeTopology::Fork2
         );
     }
 }

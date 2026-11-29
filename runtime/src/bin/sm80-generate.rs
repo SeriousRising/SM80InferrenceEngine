@@ -121,6 +121,12 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                 .to_owned(),
         );
     }
+    if engine.mtp_tree {
+        return Err(
+            "--mtp-tree is only supported by sm80-serve with --max-batch 2 or more (BatchedMtpBackend)"
+                .to_owned(),
+        );
+    }
     if prompt.is_some() == prompt_ids.is_some() {
         return Err("use exactly one of --prompt or --prompt-ids".to_owned());
     }
@@ -2675,6 +2681,33 @@ mod tests {
         .unwrap();
         assert!(ok_fc.engine.options.mtp_fc_w8a16);
         assert!(!ok_fc.engine.options.mtp_single_graph);
+
+        let tree_err = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--mtp-package",
+            "mtp.qep",
+            "--kernels",
+            "kernels_root",
+            "--mtp",
+            "4",
+            "--mtp-tree",
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-decode-fast",
+            "--qsa-cuda-select",
+            "--prompt",
+            "hi",
+            "--max-tokens",
+            "4",
+            "--output",
+            "out.json",
+        ])
+        .err()
+        .expect("--mtp-tree must be rejected on sm80-generate");
+        assert!(tree_err.contains("--mtp-tree"), "{tree_err}");
     }
 
     #[test]
