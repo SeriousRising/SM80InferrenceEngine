@@ -265,7 +265,7 @@ fn widen(bits: &[u16]) -> Vec<f32> {
 
 /// Minimum token count before [`MtpGlue::normed_embed`] / [`MtpGlue::normed_hidden`]
 /// fans out across worker threads via `std::thread::scope`.
-const PARALLEL_GLUE_THRESHOLD: usize = 16;
+const PARALLEL_GLUE_THRESHOLD: usize = 64;
 const MAX_GLUE_THREADS: usize = 8;
 
 /// Computes one token's Gemma RMSNorm embedding row directly from raw LE BF16 bytes
@@ -3167,7 +3167,7 @@ mod tests {
 
     #[test]
     fn wave_p4a_normed_embed_batch_is_bit_identical_across_parallel_threshold_16() {
-        assert_eq!(PARALLEL_GLUE_THRESHOLD, 16);
+        assert_eq!(PARALLEL_GLUE_THRESHOLD, 64);
         let (glue, dir) = synthetic_mtp_glue(32);
 
         // Cover solo, below-threshold (15), exact-threshold (16), c16/8-req typical (24), and 64.
