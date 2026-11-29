@@ -2121,7 +2121,7 @@ pub(crate) mod mock {
         _: *mut *mut c_void,
     ) -> DriverResult {
         wait_for_awaited_launch(stream as usize);
-        let result = record(Operation::LaunchKernel);
+        let result = record_on_stream(Operation::LaunchKernel, stream);
         if result == 0 {
             let function_result = check_resource(function as usize);
             if function_result != 0 {
@@ -2172,7 +2172,9 @@ pub(crate) mod mock {
                     | "marlin_moe_align16_fast_e512_k10"
                     | "marlin_moe_align32_fast_e512_k10"
                     | "marlin_moe_align64_fast_e512_k10" => (7, &[4, 5, 6]),
-                    "router_top10_align8_fused_e512_k10" => (10, &[6, 7, 8, 9]),
+                    "router_top10_align8_fused_e512_k10" | "router_top10_align8_m8_v2_e512_k10" => {
+                        (10, &[6, 7, 8, 9])
+                    }
                     "hc_combine_norm_cuda" => (10, &[7, 8, 9]),
                     "hc_down_bf16_fused_cuda" => (9, &[6, 7, 8]),
                     "hc_down_w8a16_fused_cuda" => (10, &[7, 8, 9]),
@@ -2180,8 +2182,15 @@ pub(crate) mod mock {
                     "hc_up_gated_mix_w8a16_cuda" => (6, &[5]),
                     "hc_up_repack_w8a16_cuda" => (2, &[]),
                     "hc_up_gated_mix_w8a16_repacked_cuda" => (6, &[5]),
+                    "hc_repack_down_w8a16_cuda" => (3, &[1, 2]),
+                    "hc_combine_norm_down_w8a16_repacked_m8_cuda" => (17, &[13, 14, 15, 16]),
+                    "hc_down_w8a16_repacked_fused_cuda" => (10, &[7, 8, 9]),
+                    "hc_up_gated_mix_w8a16_repacked_m8_cuda" => (8, &[7]),
                     "mtp_chain_step_link_cuda" => (22, &[15, 16, 17, 18, 19, 20, 21]),
-                    "mtp_chain_step_link_v2_cuda" => (24, &[15, 16, 17, 18, 19, 20, 21]),
+                    "mtp_chain_step_link_v2_cuda" | "mtp_chain_step_link_v3_cuda" => {
+                        (24, &[15, 16, 17, 18, 19, 20, 21])
+                    }
+                    "mtp_chain_step_link_v4_cuda" => (27, &[15, 16, 17, 18, 19, 20, 21, 26]),
                     "router_sigmoid_top8_align8_e128_k8_cuda"
                     | "router_sigmoid_top8_align16_e128_k8_cuda"
                     | "router_sigmoid_top8_align8_m64_e128_k8_cuda"
@@ -2265,6 +2274,7 @@ pub(crate) mod mock {
                     | "router_gemm_bf16_cuda"
                     | "bf16_gemm_tc_reg_bf16_cuda"
                     | "bf16_gemm_tc_reg_f32_cuda" => (6, &[3, 4, 5]),
+                    "bf16_gemm_tc_m8_n8_cuda" | "bf16_gemm_tc_m8_n16_cuda" => (7, &[3, 4, 5, 6]),
                     // Triton expert projections, for the hybrid backend's
                     // original-vs-repacked weight pointer checks.
                     "nvfp4_gate_up_kernel" => (10, &[9]),
@@ -2286,10 +2296,12 @@ pub(crate) mod mock {
                     "gdn_prefill_warp" | "gdn_recurrent_warp" | "gdn_recurrent_warp_k8" => {
                         (13, &[])
                     }
+                    "gdn_recurrent_warp_k8_fused_norm" => (21, &[18, 19, 20]),
                     "gdn_conv_prepare_ba_cuda" | "gdn_conv_prepare_ba_k8_cuda" => {
                         (23, &[16, 17, 18, 19, 20])
                     }
                     "gdn_gated_rms_norm_cuda" => (7, &[4, 5, 6]),
+                    "gdn_batch_commit_restore_cuda" => (15, &[10, 11, 12, 13, 14]),
                     "gdn_chunk64_wy_prep_cuda" => (12, &[]),
                     "gdn_chunk64_state_scan_cuda" => (13, &[]),
                     "gdn_restore_conv_kernel" => (4, &[]),
@@ -2303,8 +2315,14 @@ pub(crate) mod mock {
                     // Head argmax, for the pruned draft head's map/V checks.
                     "lm_argmax_kernel" => (5, &[3, 4]),
                     "lm_topk_kernel" => (4, &[3]),
-                    "lm_topk_split_cuda" => (4, &[3]),
-                    "lm_topk_merge_cuda" => (9, &[6, 7, 8]),
+                    "lm_topk_split_cuda" | "lm_topk20_split_cuda" | "lm_argmax_split_cuda" => {
+                        (4, &[3])
+                    }
+                    "lm_topk20_penalized_split_cuda" => (8, &[6, 7]),
+                    "lm_topk_merge_cuda"
+                    | "lm_topk20_merge_cuda"
+                    | "lm_topk20_penalized_merge_cuda" => (9, &[6, 7, 8]),
+                    "lm_argmax_merge_cuda" => (7, &[4, 5, 6]),
                     // The select scratch pointer and its stride.
                     "qsa_select_kernel" => (6, &[1, 5]),
                     "qsa_select_hist_cuda" => (4, &[1]),
@@ -2315,7 +2333,8 @@ pub(crate) mod mock {
                     "qsa_prefill_scores4_round2_kernel"
                     | "qsa_decode_scores5_direct_kernel"
                     | "qsa_index_scores_direct_kernel" => (10, &[3, 7]),
-                    "qsa_index_scores_m8_cuda"
+                    "qsa_index_scores_m1_cuda"
+                    | "qsa_index_scores_m8_cuda"
                     | "qsa_index_scores_m16_cuda"
                     | "qsa_index_scores_m32_cuda" => (10, &[3, 7, 8, 9]),
                     "qsa_attention_direct_pages_kernel" | "qsa_attention_split_direct_kernel" => {
@@ -2332,7 +2351,8 @@ pub(crate) mod mock {
                     "moe_reduce_shared_gate_kernel" => (4, &[]),
                     "router_top10_cuda" => (5, &[3, 4]),
                     "silu_and_mul_strided_bf16" => (4, &[2, 3]),
-                    "moe_reduce_shared_gate_strided_bf16" => (6, &[4, 5]),
+                    "moe_reduce_shared_gate_strided_bf16"
+                    | "moe_reduce_shared_gate_strided_bf16_v2" => (6, &[4, 5]),
                     "moe_reduce_top8_bf16_cuda" | "moe_reduce_top8_vec8_bf16_cuda" => {
                         (6, &[3, 4, 5])
                     }

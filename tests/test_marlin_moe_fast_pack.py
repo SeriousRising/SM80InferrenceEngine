@@ -107,6 +107,11 @@ class MarlinMoeFastPackTest(unittest.TestCase):
         # s3 drops smem by 25% of staged buffers (~43.2 KB for k128_n128_t256_s3).
         self.assertEqual(marlin_moe_fast.kernel_cache_size(128, 128, 3), 43_264)
         self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 128, 3), 21_760)
+        self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 64, 3), 14_080)
+        # Wave D10a: ZERO_LOCK_DP m8 kernels trim A staging to moe_block_size = 8 rows,
+        # use 1-byte FP8 scales, and offset sh_new by 128 B (matching marlin_template.h).
+        self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 64, 3, 8, True), 10_112)
+        self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 128, 3, 8, True), 17_024)
         self.assertEqual(marlin_moe_fast.kernel_cache_size(128, 64, 3), 27_904)
         self.assertEqual(marlin_moe_fast.kernel_cache_size(64, 256, 3), 37_120)
 
@@ -149,7 +154,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / marlin_moe_fast.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 23)
+            self.assertEqual(len(manifest["kernels"]), 27)
             expected_gemm_names = [
                 "marlin_nvfp4_fast_m8_k64_n128_t128_s3",
                 "marlin_nvfp4_fast_m8_k128_n128_t256_s3",
@@ -172,6 +177,10 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 "marlin_nvfp4_fast_m32_k64_n256_t128_s3_swiglu",
                 "marlin_nvfp4_fast_m64_k64_n128_t128_s3_swiglu",
                 "marlin_nvfp4_fast_m64_k64_n256_t256_s3_swiglu",
+                "marlin_nvfp4_fast_m8_k64_n128_t64_s3",
+                "marlin_nvfp4_fast_m8_k64_n128_t64_s3_swiglu",
+                "marlin_nvfp4_fast_m8_k64_n64_t32_s3",
+                "marlin_nvfp4_fast_m8_k64_n64_t32_s3_swiglu",
             ]
             expected_repack_names = [
                 "marlin_repack_nvfp4_interleaved",
@@ -181,10 +190,16 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 [k["name"] for k in manifest["kernels"]],
                 expected_gemm_names + expected_repack_names,
             )
+            dp_names = {name for name, *_ in marlin_moe_fast.M8_DP_GEMM_CONFIGS}
             for kernel, (_, tk, tn, threads, stages, shared) in zip(
-                manifest["kernels"][:21], marlin_moe_fast.GEMM_CONFIGS + marlin_moe_fast.M16_GEMM_CONFIGS
-                + marlin_moe_fast.M32_GEMM_CONFIGS + marlin_moe_fast.M64_GEMM_CONFIGS
-                + marlin_moe_fast.SWIGLU_GEMM_CONFIGS, strict=True
+                manifest["kernels"][:25],
+                marlin_moe_fast.GEMM_CONFIGS
+                + marlin_moe_fast.M16_GEMM_CONFIGS
+                + marlin_moe_fast.M32_GEMM_CONFIGS
+                + marlin_moe_fast.M64_GEMM_CONFIGS
+                + marlin_moe_fast.SWIGLU_GEMM_CONFIGS
+                + marlin_moe_fast.M8_DP_GEMM_CONFIGS,
+                strict=True,
             ):
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["arguments"], marlin_moe.arguments(marlin_moe.GEMM_ARGUMENTS))
@@ -203,6 +218,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                         "GROUP_BLOCKS": 1,
                         "dual_w13_global_scale": 1,
                         **({"FUSE_SWIGLU": 1} if kernel["name"].endswith("_swiglu") else {}),
+                        **({"ZERO_LOCK_DP": 1} if kernel["name"] in dp_names else {}),
                     },
                 )
                 self.assertEqual(kernel["cubin"], marlin_moe_fast.CUBIN_NAME)
@@ -211,7 +227,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
             # Verify interleaved repack entries match stock marlin_moe preprocess ABI.
             stock_prep = {name: (args, warps, shared) for name, args, warps, shared in marlin_moe.PREPROCESS_CONFIGS}
             for kernel, base_name in zip(
-                manifest["kernels"][21:],
+                manifest["kernels"][25:],
                 ("marlin_repack_nvfp4", "marlin_nvfp4_process_scales"),
                 strict=True,
             ):
@@ -246,7 +262,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 23 kernels", proc.stdout)
+            self.assertIn("wrote 27 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -267,7 +283,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
     def test_sm80_build_has_no_spills_or_stack_frame(self):
         with tempfile.TemporaryDirectory() as tmp:
             manifest = marlin_moe_fast.build_marlin_fast(Path(tmp))
-        self.assertEqual(len(manifest["kernels"]), 23)
+        self.assertEqual(len(manifest["kernels"]), 27)
         for kernel in manifest["kernels"]:
             stats = kernel["ptxas"]
             self.assertEqual(
@@ -276,12 +292,15 @@ class MarlinMoeFastPackTest(unittest.TestCase):
             if kernel["name"] in {name for name, *_ in marlin_moe_fast.INTERLEAVED_REPACK_CONFIGS}:
                 continue
             # A 128-thread CTA fits four per SM at 128 registers and three at 168.
+            # Zero-lock DP t64/t32 CTAs stay <= 128 registers (8 / 16 CTAs/SM register limit).
             if "_m64_" in kernel["name"]:
                 reg_cap = 168 if kernel["name"].endswith("_swiglu") else (
                     174 if kernel["num_warps"] == 4 else 176
                 )
                 self.assertLessEqual(stats["registers"], reg_cap, kernel["name"])
                 self.assertLessEqual(stats["smem_bytes"] + kernel["shared_memory_bytes"], 166_912)
+            elif kernel["constexprs"].get("ZERO_LOCK_DP") == 1:
+                self.assertLessEqual(stats["registers"], 128, kernel["name"])
             elif kernel["name"].endswith("_swiglu"):
                 self.assertLessEqual(stats["registers"], 168 if "_m32_" in kernel["name"] else 128)
             if "_m32_" in kernel["name"]:
@@ -346,7 +365,8 @@ float partials[5][64][256];
 #define MARLIN_MMA_THREAD mma_thread
 #define MARLIN_MMA_WRITER (tid < active_mma_threads)
 
-template<int moe_block_size, int thread_n_blocks, bool fuse_swiglu, bool nvfp4>
+template<int moe_block_size, int thread_n_blocks, bool fuse_swiglu, bool nvfp4,
+         int threads_override = 0, bool zero_lock_dp = false>
 void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num_valid_tokens,
               int slice_col, bool has_bias, int slice_count, float global_scale_gate_f32,
               float global_scale_up_f32, bool has_caps_arg) {
@@ -356,7 +376,7 @@ void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num
   using FragS = nv_bfloat162[1];
   constexpr bool m_block_size_8 = moe_block_size == 8;
   constexpr bool m64 = moe_block_size == 64;
-  constexpr int threads = m64 ? thread_n_blocks * 16 : 128;
+  constexpr int threads = threads_override > 0 ? threads_override : (m64 ? thread_n_blocks * 16 : 128);
   constexpr int thread_m_blocks = moe_block_size < 16 ? 1 : moe_block_size / 16;
   constexpr int warp_m_blocks = m64 ? 2 : thread_m_blocks;
   constexpr int tb_n_warps = thread_n_blocks / 4;
@@ -450,7 +470,7 @@ void simulate_stock(int4* C, int prob_n, const int* sh_block_sorted_ids, int blo
   });
 }
 
-template<int rows, int nblocks, bool nvfp4 = true>
+template<int rows, int nblocks, bool nvfp4 = true, int threads_override = 0, bool zero_lock_dp = false>
 void check(int slices, float gate_scale, float up_scale) {
   constexpr int tile_n = nblocks * 16, n = 3 * tile_n, inter = n / 2;
   int sorted[rows];
@@ -460,7 +480,7 @@ void check(int slices, float gate_scale, float up_scale) {
       constexpr uint16_t poison = 0x7fc1;
       // Non-fused w13: slice_col=1 spans [tile_n, 2*tile_n) which STRADDLES n/2 = 1.5*tile_n!
       std::vector<uint16_t> raw(rows * 2 * n, poison);
-      simulate<rows, nblocks, false, nvfp4>(reinterpret_cast<int4*>(raw.data()), n, sorted, valid, 1, bias, slices, gate_scale, up_scale, false);
+      simulate<rows, nblocks, false, nvfp4, threads_override, zero_lock_dp>(reinterpret_cast<int4*>(raw.data()), n, sorted, valid, 1, bias, slices, gate_scale, up_scale, false);
       for (int row = 0; row < rows * 2; ++row) {
         int tile_row = rows - 1 - row / 2;
         for (int col = 0; col < n; ++col) {
@@ -481,10 +501,10 @@ void check(int slices, float gate_scale, float up_scale) {
         }
       }
       // Fused SwiGLU: interleaved [g0, u0, g1, u1, ...] so even columns use gate_scale, odd use up_scale.
-      if constexpr (nblocks >= 8) {
+      if constexpr (nblocks >= 8 || zero_lock_dp) {
         for (bool has_caps : {true, false}) {
           std::vector<uint16_t> got(rows * 2 * inter, poison);
-          simulate<rows, nblocks, true, nvfp4>(reinterpret_cast<int4*>(got.data()), n, sorted, valid, 1, bias, slices, gate_scale, up_scale, has_caps);
+          simulate<rows, nblocks, true, nvfp4, threads_override, zero_lock_dp>(reinterpret_cast<int4*>(got.data()), n, sorted, valid, 1, bias, slices, gate_scale, up_scale, has_caps);
           for (int row = 0; row < rows * 2; ++row) {
             int tile_row = rows - 1 - row / 2;
             for (int col = 0; col < inter; ++col) {
@@ -589,6 +609,13 @@ int main() {
     check<64, 8>(slices, 0.3665f, 1.0f); check<64, 16>(slices, 3.5657f, 1.0f);
     check<64, 8, false>(slices, 0.6875f, 1.875f); check<64, 16, false>(slices, 1.125f, 0.3125f);
   }
+  // 2b. Wave D1 (Q41): Persistent zero-lock DP m8 write_result for threads=64 (n128)
+  //     and threads=32 (n64), covering both standard W13 (straddling n/2) and fused SwiGLU
+  //     across unequal gate/up scales (0.3665..3.5657).
+  check<8, 8, true, 64, true>(1, 0.3665f, 1.0f);
+  check<8, 8, true, 64, true>(1, 3.5657f, 1.0f);
+  check<8, 4, true, 32, true>(1, 0.3665f, 1.0f);
+  check<8, 4, true, 32, true>(1, 3.5657f, 1.0f);
   // 3. Test stock marlin_moe m8 write_result across all 3 stock GEMMs:
   //    n64/t128 (nblocks=4, threads=128), n128/t128 (nblocks=8, threads=128),
   //    and n128/t256 (nblocks=8, threads=256).
@@ -631,6 +658,8 @@ int main() {
                 {"name": "marlin_nvfp4_fast_m32_k64_n256_t128_s3", "shared_memory_bytes": 40_448},
             ])
             self.assertEqual([s["m"] for s in payload["bench_shapes"]], [5, 20, 40, 80])
+            self.assertEqual(len(payload["m8_dp_variants"]), 4)
+            self.assertEqual([s["m"] for s in payload["m8_dp_bench_shapes"]], [1, 7])
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_skewed_routing_hits_target_active_expert_counts(self):
@@ -720,6 +749,55 @@ int main() {
         # Quantify the read_moe_block_data reduction on c16 w2 (215 experts, n_tiles=20, grid=296).
         _, fast_reads, stock_reads = simulate_part1_part2_coverage(215, 20, 10, 296)
         self.assertLess(fast_reads, stock_reads // 4)
+
+    def test_zero_lock_dp_partition_covers_every_tile_once_with_a_reuse(self):
+        cases = [
+            # (parallel, n_tiles, grid_dim)
+            (0, 20, 200),     # empty
+            (1, 20, 200),     # M=1 single expert W13 n64 (20 < 200)
+            (10, 20, 200),    # M=1 MTP Layer 48 W13 n64 (200 == 200)
+            (10, 40, 400),    # M=1 MTP Layer 48 W2 n64 (400 == 400)
+            (55, 10, 444),    # M=7 c1 target W13 n128 (550 > 444)
+            (55, 20, 444),    # M=7 c1 target W2 n128 (1100 > 444)
+            (70, 10, 444),    # M=7 spread W13 n128 (700 > 444)
+            (80, 20, 444),    # M=8 spread W2 n128 (1600 > 444)
+            (10, 10, 1),      # grid_dim == 1
+        ]
+        for parallel, n_tiles, grid_dim in cases:
+            global_mn_tiles = parallel * n_tiles
+            dp_base = global_mn_tiles // grid_dim
+            dp_rem = global_mn_tiles % grid_dim
+            seen: list[tuple[int, int]] = []
+            dp_reads = 0
+            strided_reads = 0
+            for bid in range(grid_dim):
+                dp_count = dp_base + (1 if bid < dp_rem else 0)
+                start = bid * dp_base + (bid if bid < dp_rem else dp_rem)
+                block_id = -1
+                for tile in range(start, start + dp_count):
+                    par_id = tile // n_tiles
+                    slice_col = tile % n_tiles
+                    if par_id != block_id:
+                        dp_reads += 1
+                        block_id = par_id
+                    seen.append((par_id, slice_col))
+                s_block_id = -1
+                for tile in range(bid, global_mn_tiles, grid_dim):
+                    par_id = tile // n_tiles
+                    if par_id != s_block_id:
+                        strided_reads += 1
+                        s_block_id = par_id
+            expected = [(p, c) for p in range(parallel) for c in range(n_tiles)]
+            self.assertEqual(seen, expected, msg=f"case {(parallel, n_tiles, grid_dim)}")
+            self.assertLessEqual(dp_reads, strided_reads)
+        # Verify M=7 W2 (55 experts, n_tiles=20, grid=444) significantly reduces block reads vs strided.
+        global_mn_tiles = 55 * 20
+        dp_base, dp_rem = divmod(global_mn_tiles, 444)
+        dp_reads = sum(
+            len({t // 20 for t in range(b * dp_base + min(b, dp_rem), b * dp_base + min(b, dp_rem) + dp_base + (b < dp_rem))})
+            for b in range(444)
+        )
+        self.assertLess(dp_reads, global_mn_tiles // 2)
 
     def test_interleaved_repack_mapping_and_scale_permutation(self):
         # Verify the exact half-interleave mapping for Qwen W13 (size_n = 1280, groups = 160).

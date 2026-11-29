@@ -58,7 +58,8 @@ template <typename scalar_t,  // compute dtype, half or nv_float16
           const int group_blocks,  // number of consecutive 16x16 blocks
                                    // with a separate quantization scale
           const bool is_zp_float,  // is zero point of float16 type?
-          const bool fuse_swiglu = false
+          const bool fuse_swiglu = false,
+          const bool zero_lock_dp = false
           >
 __device__ inline void MarlinDevice(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -251,7 +252,8 @@ template <const vllm::ScalarTypeId a_type_id,  // A ScalarType id
           const int group_blocks,  // number of consecutive 16x16 blocks
                                    // with a separate quantization scale
           const bool is_zp_float,  // is zero point of float16 type?
-          const bool fuse_swiglu = false
+          const bool fuse_swiglu = false,
+          const bool zero_lock_dp = false
           >
 __device__ inline void MARLIN_MOE_DEVICE(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -403,26 +405,41 @@ __device__ inline void MARLIN_MOE_DEVICE(
   int part2_mn_tiles = global_mn_tiles;
   int part1_mn_iters = 0;
   bool in_part2 = false;
+  int dp_mn_tile = 0;
+  int dp_mn_end = 0;
+  int iters = 0;
 
-  // we use DP + two-tile SK here
-  // part1: DP
-  // part2: two-tile SK
-  // see https://github.com/vllm-project/vllm/pull/24722 for more details
-  if (global_mn_tiles > gridDim.x) {
-    part2_mn_tiles = global_mn_tiles % gridDim.x;
-    if (part2_mn_tiles * 3 <= gridDim.x) part2_mn_tiles += gridDim.x;
-    part1_mn_iters = (global_mn_tiles - part2_mn_tiles) / gridDim.x;
-  }
+  if constexpr (zero_lock_dp) {
+    // Persistent zero-lock DP: partition [0, global_mn_tiles) into balanced
+    // contiguous per-CTA slices so each CTA walks full K in registers with
+    // zero locks / C_tmp traffic and reuses A rows across consecutive N-tiles.
+    const int dp_base = global_mn_tiles / static_cast<int>(gridDim.x);
+    const int dp_rem = global_mn_tiles % static_cast<int>(gridDim.x);
+    const int bid = static_cast<int>(blockIdx.x);
+    const int dp_count = dp_base + (bid < dp_rem ? 1 : 0);
+    dp_mn_tile = bid * dp_base + (bid < dp_rem ? bid : dp_rem);
+    dp_mn_end = dp_mn_tile + dp_count;
+  } else {
+    // we use DP + two-tile SK here
+    // part1: DP
+    // part2: two-tile SK
+    // see https://github.com/vllm-project/vllm/pull/24722 for more details
+    if (global_mn_tiles > gridDim.x) {
+      part2_mn_tiles = global_mn_tiles % gridDim.x;
+      if (part2_mn_tiles * 3 <= gridDim.x) part2_mn_tiles += gridDim.x;
+      part1_mn_iters = (global_mn_tiles - part2_mn_tiles) / gridDim.x;
+    }
 
-  int iters = div_ceil(k_tiles * part2_mn_tiles, gridDim.x);
+    iters = div_ceil(k_tiles * part2_mn_tiles, gridDim.x);
 
-  if constexpr (group_blocks != -1) {
-    if (group_blocks >= thread_k_blocks) {
-      // Ensure that the number of tiles in each stripe is a multiple of the
-      // groupsize; this avoids an annoying special case where a stripe starts
-      // in the middle of group.
-      iters = (group_blocks / thread_k_blocks) *
-              div_ceil(iters, (group_blocks / thread_k_blocks));
+    if constexpr (group_blocks != -1) {
+      if (group_blocks >= thread_k_blocks) {
+        // Ensure that the number of tiles in each stripe is a multiple of the
+        // groupsize; this avoids an annoying special case where a stripe starts
+        // in the middle of group.
+        iters = (group_blocks / thread_k_blocks) *
+                div_ceil(iters, (group_blocks / thread_k_blocks));
+      }
     }
   }
 
@@ -432,7 +449,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
   // walks slice_col contiguously within the same par_id (reusing A rows in
   // L1/L2 and skipping redundant read_moe_block_data() calls).
   int slice_col_par = blockIdx.x * part1_mn_iters;
-  int slice_col;
+  int slice_col = 0;
   int slice_iters =
       k_tiles;  // number of threadblock tiles in the current slice
   // total number of active threadblocks in the current slice
@@ -467,12 +484,14 @@ __device__ inline void MARLIN_MOE_DEVICE(
 
   // We can easily implement parallel problem execution by just remapping
   // indices and advancing global pointers
-  if (part2_mn_tiles >= gridDim.x) {
-    // when part2_mn_tiles >= sms
-    // then there are at most $sms$ conflict tile blocks
-    locks_off = blockIdx.x;
-  } else {
-    locks_off = (iters * blockIdx.x) / k_tiles - 1;
+  if constexpr (!zero_lock_dp) {
+    if (part2_mn_tiles >= gridDim.x) {
+      // when part2_mn_tiles >= sms
+      // then there are at most $sms$ conflict tile blocks
+      locks_off = blockIdx.x;
+    } else {
+      locks_off = (iters * blockIdx.x) / k_tiles - 1;
+    }
   }
 
   int prob_m_top_k = prob_m * top_k;
@@ -656,19 +675,38 @@ __device__ inline void MARLIN_MOE_DEVICE(
   };
 
   auto init_slice = [&]() {
-    if (!in_part2 && !part1_mn_iters) {
-      in_part2 = true;
-      slice_col_par = (iters * blockIdx.x) / k_tiles;
-      slice_row = (iters * blockIdx.x) % k_tiles;
-      slice_col = (slice_col_par + global_mn_tiles - part2_mn_tiles) % n_tiles;
-      par_id = (slice_col_par + global_mn_tiles - part2_mn_tiles) / n_tiles;
-      update_next_moe_block_data();
-    }
-    if (!in_part2) {
-      init_part1_slice();
+    if constexpr (zero_lock_dp) {
+      if (dp_mn_tile < dp_mn_end) {
+        par_id = dp_mn_tile / n_tiles;
+        slice_col = dp_mn_tile % n_tiles;
+        slice_row = 0;
+        slice_iters = k_tiles;
+        dp_mn_tile++;
+        update_next_moe_block_data();
+        if constexpr (is_a_8bit) {
+          __syncthreads();
+          cp_async1_ca_pred(&sh_a_s[threadIdx.x],
+                            &a_scales_ptr[sh_rd_block_sorted_ids[threadIdx.x]],
+                            threadIdx.x < block_num_valid_tokens);
+        }
+      } else {
+        slice_iters = 0;
+      }
     } else {
-      init_part2_slice();
-      first_init = false;
+      if (!in_part2 && !part1_mn_iters) {
+        in_part2 = true;
+        slice_col_par = (iters * blockIdx.x) / k_tiles;
+        slice_row = (iters * blockIdx.x) % k_tiles;
+        slice_col = (slice_col_par + global_mn_tiles - part2_mn_tiles) % n_tiles;
+        par_id = (slice_col_par + global_mn_tiles - part2_mn_tiles) / n_tiles;
+        update_next_moe_block_data();
+      }
+      if (!in_part2) {
+        init_part1_slice();
+      } else {
+        init_part2_slice();
+        first_init = false;
+      }
     }
   };
 
@@ -689,7 +727,9 @@ __device__ inline void MARLIN_MOE_DEVICE(
   // within a shared memory tile
   constexpr int a_sh_rd_delta_i = a_sh_stride * 16;
   // overall size of a tile
-  constexpr int a_sh_stage = a_sh_stride * (16 * thread_m_blocks);
+  constexpr int a_sh_stage =
+      a_sh_stride * ((zero_lock_dp && m_block_size_8) ? moe_block_size
+                                                      : (16 * thread_m_blocks));
   // number of shared write iterations for a tile
   constexpr int a_sh_wr_iters = div_ceil(a_sh_stage, a_sh_wr_delta);
 
@@ -1810,7 +1850,8 @@ __device__ inline void MARLIN_MOE_DEVICE(
           int64_t true_idx = sorted_row * c_gl_stride + col;
           c_scalar_t2 topk_weight_score;
           if (mul_topk_weights) topk_weight_score = sh_block_topk_weights[row];
-          if (use_atomic_add && slice_count > 1 || mul_topk_weights) {
+          if ((!zero_lock_dp && use_atomic_add && slice_count > 1) ||
+              mul_topk_weights) {
             c_scalar_t2* C_half2 = reinterpret_cast<c_scalar_t2*>(&C[true_idx]);
             c_scalar_t2* sh_red_half2 =
                 reinterpret_cast<c_scalar_t2*>(&sh_red[c_sh_rd]);
@@ -1821,10 +1862,14 @@ __device__ inline void MARLIN_MOE_DEVICE(
               }
             }
 
-            if (use_atomic_add && slice_count > 1) {
+            if constexpr (!zero_lock_dp) {
+              if (use_atomic_add && slice_count > 1) {
     #pragma unroll
-              for (int a = 0; a < 4; a++) {
-                atomicAdd(&C_half2[a], sh_red_half2[a]);
+                for (int a = 0; a < 4; a++) {
+                  atomicAdd(&C_half2[a], sh_red_half2[a]);
+                }
+              } else {
+                C[true_idx] = *reinterpret_cast<int4*>(sh_red_half2);
               }
             } else {
               C[true_idx] = *reinterpret_cast<int4*>(sh_red_half2);
@@ -1957,7 +2002,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
       }
 
       cp_async_wait<0>();
-      bool last = slice_idx == slice_count - 1;
+      bool last = zero_lock_dp ? true : (slice_idx == slice_count - 1);
       // For per-column scales, we only fetch them here in the final step before
       // write-out
       if constexpr (group_blocks == -1 &&
@@ -2059,15 +2104,17 @@ __device__ inline void MARLIN_MOE_DEVICE(
         }
       }
 
-      if (slice_count > 1 && !use_atomic_add) {
-        // only globally reduce if there is more than one block in a slice
-        barrier_acquire(&locks[locks_off], slice_idx);
-        if (fuse_swiglu || use_fp32_reduce) {
-          global_reduce_fp32(slice_idx == 0, last);
-        } else {
-          global_reduce_fp16(slice_idx == 0, last);
+      if constexpr (!zero_lock_dp) {
+        if (slice_count > 1 && !use_atomic_add) {
+          // only globally reduce if there is more than one block in a slice
+          barrier_acquire(&locks[locks_off], slice_idx);
+          if (fuse_swiglu || use_fp32_reduce) {
+            global_reduce_fp32(slice_idx == 0, last);
+          } else {
+            global_reduce_fp16(slice_idx == 0, last);
+          }
+          barrier_release(&locks[locks_off], last);
         }
-        barrier_release(&locks[locks_off], last);
       }
 
       if (has_bias && last) {
@@ -2081,17 +2128,23 @@ __device__ inline void MARLIN_MOE_DEVICE(
         }
       }
 
-      if (use_atomic_add && slice_count > 1 && slice_idx != 0)
-        wait_negative_and_add(&locks[locks_off]);
-      if (last || use_atomic_add)
-        // only the last block in a slice actually writes the result
-        write_result(last);
-      slice_row = 0;
-      if (!in_part2) {
-        slice_col_par++;
+      if constexpr (zero_lock_dp) {
+        write_result(true);
       } else {
-        slice_col_par++;
-        slice_col++;
+        if (use_atomic_add && slice_count > 1 && slice_idx != 0)
+          wait_negative_and_add(&locks[locks_off]);
+        if (last || use_atomic_add)
+          // only the last block in a slice actually writes the result
+          write_result(last);
+      }
+      slice_row = 0;
+      if constexpr (!zero_lock_dp) {
+        if (!in_part2) {
+          slice_col_par++;
+        } else {
+          slice_col_par++;
+          slice_col++;
+        }
       }
       is_first_matmul_in_slice = true;
       init_slice();

@@ -270,6 +270,7 @@ def dry_run_plan(
                     "depth_tokens": depth_toks,
                     "visible_blocks": visible,
                     "grid_triton_direct": [m, _cdiv(visible, BLOCK_N), 1],
+                    "grid_m1_cuda": [m, _cdiv(visible, BLOCK_N), 1],
                     "grid_m8_cuda": [_cdiv(m, 8), _cdiv(visible, BLOCK_N), 1],
                     "grid_m16_cuda": [_cdiv(m, 16), _cdiv(visible, BLOCK_N), 1],
                     "grid_m32_cuda": [_cdiv(m, 32), _cdiv(visible, BLOCK_N), 1],
@@ -813,6 +814,7 @@ def execute_device_checks(
                 index_q, k_buf, page_table, positions, token_request, scores_stride, direct_pages
             )
             scores_triton = torch.full((m, scores_stride), SENTINEL, dtype=torch.float32, device=device)
+            scores_m1 = torch.full((m, scores_stride), SENTINEL, dtype=torch.float32, device=device)
             scores_m8 = torch.full((m, scores_stride), SENTINEL, dtype=torch.float32, device=device)
             scores_m16 = torch.full((m, scores_stride), SENTINEL, dtype=torch.float32, device=device)
             scores_m32 = torch.full((m, scores_stride), SENTINEL, dtype=torch.float32, device=device)
@@ -827,6 +829,11 @@ def execute_device_checks(
                     index_q, k_buf, page_table, page_stride, positions, token_request,
                     scores_triton, scores_stride, m, launch_visible,
                 )
+            run_cuda_kernel(
+                "qsa_index_scores_m1_cuda", 1,
+                index_q, k_buf, page_table, page_stride, positions, token_request,
+                scores_m1, scores_stride, m, launch_visible, direct_pages,
+            )
             run_cuda_kernel(
                 "qsa_index_scores_m8_cuda", 8,
                 index_q, k_buf, page_table, page_stride, positions, token_request,
@@ -844,6 +851,8 @@ def execute_device_checks(
             )
             torch.cuda.synchronize(device)
 
+            m1_vs_pt = float((scores_m1 - ref_pt).abs().max().item())
+            m1_vs_m8 = float((scores_m1 - scores_m8).abs().max().item())
             m8_vs_pt = float((scores_m8 - ref_pt).abs().max().item())
             m16_vs_pt = float((scores_m16 - ref_pt).abs().max().item())
             m32_vs_pt = float((scores_m32 - ref_pt).abs().max().item())
@@ -856,9 +865,13 @@ def execute_device_checks(
                 torch.equal(scores_m16.view(torch.int32), scores_triton.view(torch.int32))
             )
 
-            if m8_vs_pt > PYTORCH_TOL or m16_vs_pt > PYTORCH_TOL or m32_vs_pt > PYTORCH_TOL:
+            if m1_vs_pt > PYTORCH_TOL or m8_vs_pt > PYTORCH_TOL or m16_vs_pt > PYTORCH_TOL or m32_vs_pt > PYTORCH_TOL:
                 raise AssertionError(
-                    f"{case['name']}: PyTorch ref mismatch m8={m8_vs_pt} m16={m16_vs_pt} m32={m32_vs_pt}"
+                    f"{case['name']}: PyTorch ref mismatch m1={m1_vs_pt} m8={m8_vs_pt} m16={m16_vs_pt} m32={m32_vs_pt}"
+                )
+            if m1_vs_m8 > 1e-4:
+                raise AssertionError(
+                    f"{case['name']}: m1 vs m8 mismatch max_abs={m1_vs_m8}"
                 )
             if m8_vs_triton > TRITON_TOL or m16_vs_triton > TRITON_TOL or m32_vs_triton > TRITON_TOL:
                 raise AssertionError(
@@ -876,6 +889,8 @@ def execute_device_checks(
                     "direct_pages": direct_pages,
                     "max_visible": max_visible,
                     "launch_visible": launch_visible,
+                    "m1_vs_pytorch_max_abs": round(m1_vs_pt, 7),
+                    "m1_vs_m8_max_abs": round(m1_vs_m8, 7),
                     "m8_vs_pytorch_max_abs": round(m8_vs_pt, 7),
                     "m16_vs_pytorch_max_abs": round(m16_vs_pt, 7),
                     "m32_vs_pytorch_max_abs": round(m32_vs_pt, 7),
@@ -912,6 +927,13 @@ def execute_device_checks(
                         scores_out, cblocks, m, cblocks,
                     )
 
+                def bench_m1() -> None:
+                    run_cuda_kernel(
+                        "qsa_index_scores_m1_cuda", 1,
+                        index_q, k_view, pt_view, pages, positions, token_request,
+                        scores_out, cblocks, m, cblocks, True,
+                    )
+
                 def bench_m8() -> None:
                     run_cuda_kernel(
                         "qsa_index_scores_m8_cuda", 8,
@@ -934,6 +956,7 @@ def execute_device_checks(
                     )
 
                 triton_us = _median_us(bench_triton_direct, warmup=warmup, iters=iters)
+                m1_us = _median_us(bench_m1, warmup=warmup, iters=iters)
                 m8_us = _median_us(bench_m8, warmup=warmup, iters=iters)
                 m16_us = _median_us(bench_m16, warmup=warmup, iters=iters)
                 m32_us = _median_us(bench_m32, warmup=warmup, iters=iters)
@@ -944,9 +967,11 @@ def execute_device_checks(
                         "depth_tokens": depth_toks,
                         "visible_blocks": cblocks,
                         "triton_direct_median_us": round(triton_us, 2),
+                        "cuda_m1_median_us": round(m1_us, 2),
                         "cuda_m8_median_us": round(m8_us, 2),
                         "cuda_m16_median_us": round(m16_us, 2),
                         "cuda_m32_median_us": round(m32_us, 2),
+                        "speedup_m1_vs_m8": round(m8_us / m1_us, 2),
                         "speedup_m8_vs_triton": round(triton_us / m8_us, 2),
                         "speedup_m16_vs_triton": round(triton_us / m16_us, 2),
                         "speedup_m32_vs_triton": round(triton_us / m32_us, 2),

@@ -45,18 +45,26 @@ GEMM_ARGUMENTS = [
 ]
 
 
-def kernel_cache_size(thread_k: int, thread_n: int, stages: int, moe_block_size: int = 8) -> int:
+def kernel_cache_size(
+    thread_k: int,
+    thread_n: int,
+    stages: int,
+    moe_block_size: int = 8,
+    zero_lock_dp: bool = False,
+) -> int:
     """Shared-memory allocation matching the Marlin pipeline, aliased epilogue, and block metadata."""
     tb_groups = (thread_k + GROUP_SIZE - 1) // GROUP_SIZE
     sh_b = stages * (thread_k * thread_n // 8) * 4
-    m_rows = max(16, moe_block_size)
+    # Wave D10a (Q50): ZERO_LOCK_DP m8 kernels trim A staging to moe_block_size = 8 rows
+    # (marlin_template.h:731), use 1-byte FP8 scales, and offset sh_new by moe_block_size int4s
+    # (128 B). Legacy non-DP m8 manifests keep 16 rows and 2-byte scales to preserve occupancy.
+    trimmed_dp_m8 = zero_lock_dp and moe_block_size == 8
+    m_rows = moe_block_size if trimmed_dp_m8 else max(16, moe_block_size)
     sh_a = stages * m_rows * thread_k * 2
-    sh_red = m_rows * (thread_n + 8) * 2
+    sh_red = max(16, moe_block_size) * (thread_n + 8) * 2
     sh_bias = thread_n * 2
     tmp = max(sh_b, sh_red, min(sh_b, sh_red) + sh_bias)
-    # Legacy m8 manifests reserve 16 rows and two bytes per FP8 scale.
-    # Preserve their launch occupancy. Larger blocks use byte-wide scales.
-    scale_bytes = 2 if moe_block_size == 8 else 1
+    scale_bytes = 2 if (moe_block_size == 8 and not trimmed_dp_m8) else 1
     sh_s = tb_groups * thread_n * scale_bytes * stages
     block_meta = m_rows * 16
     return tmp + sh_a + sh_s + block_meta
@@ -103,6 +111,15 @@ SWIGLU_GEMM_CONFIGS = [
     if (tk, threads, stages) == (64, 128, 3)
 ] + [(name + "_swiglu", *config) for name, *config in M64_GEMM_CONFIGS]
 
+# Wave D1 (Q41) + D10a (Q50): Persistent zero-lock data-parallel m8 Tensor-Core tiles
+# (zero Stream-K spin-locks, zero C_tmp global traffic, zero thread_block_reduce, exact m8 smem).
+M8_DP_GEMM_CONFIGS: list[tuple[str, int, int, int, int, int]] = [
+    ("marlin_nvfp4_fast_m8_k64_n128_t64_s3", 64, 128, 64, 3, kernel_cache_size(64, 128, 3, 8, True)),
+    ("marlin_nvfp4_fast_m8_k64_n128_t64_s3_swiglu", 64, 128, 64, 3, kernel_cache_size(64, 128, 3, 8, True)),
+    ("marlin_nvfp4_fast_m8_k64_n64_t32_s3", 64, 64, 32, 3, kernel_cache_size(64, 64, 3, 8, True)),
+    ("marlin_nvfp4_fast_m8_k64_n64_t32_s3_swiglu", 64, 64, 32, 3, kernel_cache_size(64, 64, 3, 8, True)),
+]
+
 # Wave Q13: load-time half-interleaved W13 repack kernels for --qwen-moe-fused-swiglu.
 INTERLEAVED_REPACK_CONFIGS = [
     (
@@ -142,8 +159,14 @@ def manifest_for_digest(
 ) -> dict[str, Any]:
     stats = ptxas_stats or {}
     kernels = []
+    dp_names = {name for name, *_ in M8_DP_GEMM_CONFIGS}
     for name, thread_k, thread_n, threads, stages, shared in (
-        GEMM_CONFIGS + M16_GEMM_CONFIGS + M32_GEMM_CONFIGS + M64_GEMM_CONFIGS + SWIGLU_GEMM_CONFIGS
+        GEMM_CONFIGS
+        + M16_GEMM_CONFIGS
+        + M32_GEMM_CONFIGS
+        + M64_GEMM_CONFIGS
+        + SWIGLU_GEMM_CONFIGS
+        + M8_DP_GEMM_CONFIGS
     ):
         kernels.append(
             {
@@ -160,6 +183,7 @@ def manifest_for_digest(
                     "GROUP_BLOCKS": 1,
                     "dual_w13_global_scale": 1,
                     **({"FUSE_SWIGLU": 1} if name.endswith("_swiglu") else {}),
+                    **({"ZERO_LOCK_DP": 1} if name in dp_names else {}),
                 },
                 "num_warps": threads // 32,
                 "num_stages": stages,

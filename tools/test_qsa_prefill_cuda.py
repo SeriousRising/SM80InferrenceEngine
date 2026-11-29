@@ -41,8 +41,9 @@ from tools.qsa_prefill_cuda import (
 
 TEST_MS = (1, 16, 64, 80)
 VISIBLE_BLOCKS = (20, 512, 2048, 46080)
-DECODE_SWEEP_MS = (1, 5, 20, 40)
-DECODE_SWEEP_SPLITS = (1, 2, 4, 8, 16)
+DECODE_SWEEP_MS = (1, 5, 7, 20, 40)
+DECODE_SWEEP_SPLITS = (1, 2, 4, 8, 16, 32)
+TRITON_MAX_SPLITS = 16
 DEFAULT_SM_COUNT = 74
 MAX_ABS_TOL = 2e-2
 RATIO = 4
@@ -68,7 +69,7 @@ def prefill_splits(tokens: int, max_position: int, sm_count: int = DEFAULT_SM_CO
         return 1
     base = max(1, tokens * KV_HEADS)
     min_tiles_per_split = 4 if base < sm_count else 8
-    max_splits = max(1, min(MAX_SPLITS, tiles // min_tiles_per_split))
+    max_splits = max(1, min(TRITON_MAX_SPLITS, tiles // min_tiles_per_split))
     if max_splits == 1:
         return 1
     min_s = max(1, min(max_splits, (3 * sm_count + base - 1) // base))
@@ -111,7 +112,24 @@ def decode_splits(tokens: int, sm_count: int = DEFAULT_SM_COUNT) -> int:
             raw = 2
         else:
             raw = 1
-    return max(1, min(MAX_SPLITS, raw))
+    return max(1, min(TRITON_MAX_SPLITS, raw))
+
+
+def decode_splits_v2(
+    tokens: int,
+    sm_count: int = DEFAULT_SM_COUNT,
+    max_splits: int = MAX_SPLITS,
+) -> int:
+    """Mirror `runtime/src/executor/qsa_prefill_cuda.rs::decode_splits_v2`."""
+    tokens = max(1, int(tokens))
+    max_s = max(1, min(MAX_SPLITS, int(max_splits)))
+    if tokens == 1:
+        raw = 32
+    elif tokens <= 8:
+        raw = 16
+    else:
+        raw = decode_splits(tokens, sm_count)
+    return max(1, min(max_s, raw))
 
 
 def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> dict[str, Any]:
@@ -132,6 +150,7 @@ def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> 
         {
             "m": m,
             "auto_splits": decode_splits(m, sm_count),
+            "auto_splits_v2": decode_splits_v2(m, sm_count),
             "sweep_splits": list(DECODE_SWEEP_SPLITS),
         }
         for m in DECODE_SWEEP_MS
@@ -392,7 +411,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         p_lse = torch.zeros((m, MAX_SPLITS, HEADS), dtype=torch.float32, device=device)
 
         max_err = 0.0
-        for splits in (1, 4):
+        for splits in (1, 4, 16, 32):
             out_cuda = torch.full((m, HEADS, HEAD_DIM), -7.0, dtype=torch.bfloat16, device=device)
             run_cuda(
                 q, qkv, k_edge, v_edge, selection, page_table, pages_edge, token_req,
@@ -511,7 +530,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         out_triton_dec = torch.zeros((m, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
         out_cuda_dec = torch.zeros((m, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
 
-        triton_splits = max(1, min(MAX_SPLITS, (128 + m * KV_HEADS - 1) // (m * KV_HEADS)))
+        triton_splits = max(1, min(TRITON_MAX_SPLITS, (128 + m * KV_HEADS - 1) // (m * KV_HEADS)))
 
         def run_triton_decode():
             if triton_splits == 1:
@@ -532,7 +551,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 )
                 qsa_attention_merge_kernel[(m, HEADS, 1)](
                     p_out_dec, p_lse_dec, qkv_dec, out_triton_dec, triton_splits,
-                    HEADS=HEADS, D=HEAD_DIM, QKV_STRIDE=QKV_STRIDE, BLOCK_SPLITS=MAX_SPLITS,
+                    HEADS=HEADS, D=HEAD_DIM, QKV_STRIDE=QKV_STRIDE, BLOCK_SPLITS=TRITON_MAX_SPLITS,
                     num_warps=4,
                 )
 

@@ -14970,6 +14970,7 @@ fn small_gemm_mode_is_part_of_the_graph_key() {
                     qsa_uniform_five: false,
                     qsa_extended_ring: false,
                     qsa_skip_ring_write: false,
+                    qsa_reuse_selection: false,
                 },
             )
             .unwrap()
@@ -18675,6 +18676,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         diagnostics: false,
         fused_gdn: false,
         gdn_chunk_cuda: false,
+        gdn_fused_norm: false,
         small_gemm_fused: false,
         flat: 256,
         decode_slot_stride: MAX_TOKENS,
@@ -18691,6 +18693,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         diagnostics: false,
         fused_gdn: false,
         gdn_chunk_cuda: false,
+        gdn_fused_norm: false,
         small_gemm_fused: false,
         flat: 80,
         decode_slot_stride: MAX_TOKENS,
@@ -19049,31 +19052,45 @@ fn cublaslt_startup_autotune_static_json_and_zero_mid_request_tuning() {
             .any(|call| matches!(call, crate::cuda::cublaslt::mock::Call::Heuristic { .. }))
     );
 
-    // Serving on an UN-CACHED shape (M=6, not in CUBLASLT_STARTUP_M) falls back to Heuristic(1)
+    // Serving on M=6 and M=7 (now included in CUBLASLT_STARTUP_M for Wave D7) hits the cache
+    // with ZERO Heuristic calls!
+    assert!(CUBLASLT_STARTUP_M.contains(&6));
+    assert!(CUBLASLT_STARTUP_M.contains(&7));
+    let req_m7 = reloaded.acquire().unwrap();
+    crate::cuda::cublaslt::mock::clear_calls();
+    reloaded.bench_step_prefill(&[decode(req_m7, 7)]).unwrap();
+    assert!(
+        !crate::cuda::cublaslt::mock::calls()
+            .iter()
+            .any(|call| matches!(call, crate::cuda::cublaslt::mock::Call::Heuristic { .. })),
+        "startup-tuned M=7 must hit cuBLASLt cache with zero Heuristic calls"
+    );
+
+    // Serving on an UN-CACHED shape (M=9, not in CUBLASLT_STARTUP_M) falls back to Heuristic(1)
     // and NEVER triggers candidate enumeration or benchmarking!
     let req_uncached = reloaded.acquire().unwrap();
     crate::cuda::cublaslt::mock::clear_calls();
     reloaded
-        .bench_step_prefill(&[decode(req_uncached, 6)])
+        .bench_step_prefill(&[decode(req_uncached, 9)])
         .unwrap();
     let uncached_calls = crate::cuda::cublaslt::mock::calls();
     assert!(
         uncached_calls.contains(&crate::cuda::cublaslt::mock::Call::Heuristic { requested: 1 }),
-        "uncached M=6 must fall back to Heuristic(1)"
+        "uncached M=9 must fall back to Heuristic(1)"
     );
     assert!(
         !uncached_calls.iter().any(|call| matches!(
             call,
             crate::cuda::cublaslt::mock::Call::Heuristic { requested } if *requested > 1
         )),
-        "uncached M=6 must never run multi-candidate autotuning during serving"
+        "uncached M=9 must never run multi-candidate autotuning during serving"
     );
     assert!(
         !uncached_calls.iter().any(|call| matches!(
             call,
             crate::cuda::cublaslt::mock::Call::AlgoConfigSetAttribute { .. }
         )),
-        "uncached M=6 must never generate split-K candidates during serving"
+        "uncached M=9 must never generate split-K candidates during serving"
     );
 
     // Seeding a second executor in-memory via `cublaslt_seed_tuning` (as `load_engine` does from
@@ -20662,6 +20679,55 @@ fn router_cuda_v11_4096_kernels() -> Directory {
     router_cuda_v11_with_max_tokens(4096)
 }
 
+fn router_cuda_v13_kernels() -> Directory {
+    let dir = router_cuda_v11_with_max_tokens(4096);
+    let path = dir.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let digest = entries[0]["sha256"].clone();
+    let fused_args = entries[10]["arguments"].clone();
+    let reduce_args = entries[2]["arguments"].clone();
+    entries.push(serde_json::json!({
+        "name": router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL,
+        "entry_symbol": router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL,
+        "arguments": fused_args,
+        "hidden_arguments": [],
+        "constexprs": {
+            "EXPERTS": 512,
+            "MAX_TOKENS": router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS,
+            "MOE_BLOCK_SIZE": 8,
+            "TOPK": 10
+        },
+        "num_warps": 16,
+        "num_stages": 1,
+        "shared_memory_bytes": 0,
+        "grid": "(1, 1, 1)",
+        "cubin": "router_top10.cubin",
+        "sha256": digest
+    }));
+    entries.push(serde_json::json!({
+        "name": router_cuda::MOE_REDUCE_SHARED_GATE_V2_KERNEL,
+        "entry_symbol": router_cuda::MOE_REDUCE_SHARED_GATE_V2_KERNEL,
+        "arguments": reduce_args,
+        "hidden_arguments": [],
+        "constexprs": {
+            "H": 2560,
+            "TOPK": 10,
+            "BLOCK_H": 256,
+            "VEC_WIDTH": 8
+        },
+        "num_warps": 1,
+        "num_stages": 1,
+        "shared_memory_bytes": 0,
+        "grid": "(M, 10, 1)",
+        "cubin": "router_top10.cubin",
+        "sha256": digest
+    }));
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    dir
+}
+
 fn router_cuda_v11_with_max_tokens(max_tokens: u32) -> Directory {
     let dir = Directory::new();
     router_cuda::write_mock_pack(&dir.0);
@@ -20798,6 +20864,91 @@ pub(super) fn marlin_dense_kernels_with_fast_decode() -> Directory {
         }));
     }
     assert_eq!(entries.len(), 24);
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    dir
+}
+
+pub(super) fn marlin_dense_kernels_with_n32_decode() -> Directory {
+    let dir = marlin_dense_kernels_with_fast_decode();
+    let path = dir.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let dense_template = entries
+        .iter()
+        .find(|entry| entry["name"] == "marlin_dense_u8_m8_k128_n64_t128_s3")
+        .unwrap()
+        .clone();
+    let gemm_arguments = dense_template["arguments"].clone();
+    let dense_digest = dense_template["sha256"].clone();
+    for (name, m8, m_blocks, shared) in [
+        ("marlin_dense_u8_m8_k128_n32_t128_s3", 1, 1, 24_768),
+        ("marlin_dense_u8_m16_k128_n32_t128_s3", 0, 1, 24_768),
+        ("marlin_dense_u8_m32_k128_n32_t128_s3", 0, 2, 37_056),
+    ] {
+        entries.push(serde_json::json!({
+            "name": name,
+            "entry_symbol": name,
+            "arguments": gemm_arguments,
+            "hidden_arguments": [],
+            "constexprs": {
+                "M_BLOCK_8": m8,
+                "M_BLOCKS": m_blocks,
+                "THREAD_K": 128,
+                "THREAD_N": 32,
+                "THREADS": 128,
+                "STAGES": 3,
+                "PER_CHANNEL": 1
+            },
+            "num_warps": 4,
+            "num_stages": 3,
+            "shared_memory_bytes": shared,
+            "grid": "(1, 1, 1)",
+            "cubin": "marlin_dense.cubin",
+            "sha256": dense_digest
+        }));
+    }
+    assert_eq!(entries.len(), 27);
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    dir
+}
+
+pub(super) fn marlin_dense_kernels_with_sk4_decode() -> Directory {
+    let dir = marlin_dense_kernels_with_n32_decode();
+    let path = dir.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let dense_template = entries
+        .iter()
+        .find(|entry| entry["name"] == "marlin_dense_u8_m8_k128_n64_t128_s3")
+        .unwrap()
+        .clone();
+    let gemm_arguments = dense_template["arguments"].clone();
+    let dense_digest = dense_template["sha256"].clone();
+    let name = "marlin_dense_u8_m8_k128_n64_t128_s3_sk4";
+    entries.push(serde_json::json!({
+        "name": name,
+        "entry_symbol": name,
+        "arguments": gemm_arguments,
+        "hidden_arguments": [],
+        "constexprs": {
+            "M_BLOCK_8": 1,
+            "M_BLOCKS": 1,
+            "THREAD_K": 128,
+            "THREAD_N": 64,
+            "THREADS": 128,
+            "STAGES": 3,
+            "PER_CHANNEL": 1
+        },
+        "num_warps": 4,
+        "num_stages": 3,
+        "shared_memory_bytes": 37_248,
+        "grid": "(1, 1, 1)",
+        "cubin": "marlin_dense.cubin",
+        "sha256": dense_digest
+    }));
+    assert_eq!(entries.len(), 28);
     std::fs::write(&path, manifest.to_string()).unwrap();
     dir
 }
@@ -21935,6 +22086,7 @@ fn qwen_wave_q15_chunk4096_vram_compat_and_mock_prefill() {
                 diagnostics: false,
                 fused_gdn: true,
                 gdn_chunk_cuda: true,
+                gdn_fused_norm: false,
                 small_gemm_fused: false,
                 flat: rows,
                 decode_slot_stride: MAX_TOKENS,
@@ -23166,6 +23318,263 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
     );
     repacked_exec.commit(req_rep, 31).unwrap();
 
+    // 3c) Wave D6 (Q46) / Wave D11a --qwen-hc-cuda-v5:
+    //     - Rejected when --qwen-hc-cuda is off or bf16.
+    //     - Legacy 7-entry v4 pack loads with v5=false, rejected cleanly with v5=true.
+    //     - 11-entry pack with v5=true repacks W_down in-place (0 B extra transient) and W_up
+    //       via single transient scratch -> 0 B net steady-state VRAM delta vs v4;
+    //       M<=5 decode dispatches 2-kernel v5 stream-fused path (zero hc_combine_norm_cuda!);
+    //       M=6..=8 dispatches hc_combine_norm + hc_down_w8a16_repacked_fused + hc_up_v2
+    //       (with null staged_injection/injection_out on hc_up_v2);
+    //       M in 9..=16 dispatches repacked 3-kernel W8A16 path;
+    //       M=32 prefill stays 100% on untouched hc_combine_norm_cuda + BF16 cuBLASLt.
+    for mode in [QwenHcCudaMode::Off, QwenHcCudaMode::Bf16] {
+        let err = load_with(
+            &ctx_err,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                hc_kernels: HcKernels::FusedExact,
+                qwen_hc_cuda: mode,
+                qwen_hc_cuda_kernels: mode.is_enabled().then(|| hc_dir.0.clone()),
+                qwen_hc_cuda_v5: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .expect("qwen_hc_cuda_v5 must require --qwen-hc-cuda w8a16");
+        assert!(err.to_string().contains("--qwen-hc-cuda w8a16"), "{err}");
+    }
+
+    let hc_legacy7_dir = Directory::new();
+    super::hc_cuda::write_mock_pack_legacy7(&hc_legacy7_dir.0);
+    let err = load_with(
+        &ctx_err,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            hc_kernels: HcKernels::FusedExact,
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            qwen_hc_cuda: QwenHcCudaMode::W8a16,
+            qwen_hc_cuda_kernels: Some(hc_legacy7_dir.0.clone()),
+            qwen_hc_cuda_v5: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_hc_cuda_v5 must reject legacy 7-entry v4 hc_cuda pack");
+    assert!(
+        err.to_string().contains(hc_cuda::REPACK_DOWN_W8A16_KERNEL),
+        "{err}"
+    );
+
+    let ctx_v5 = context();
+    mock::clear_launches();
+    mock::clear_calls();
+    let mut v5_exec = load_with(
+        &ctx_v5,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            hc_kernels: HcKernels::FusedExact,
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            qwen_hc_cuda: QwenHcCudaMode::W8a16,
+            qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+            qwen_hc_cuda_v5: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let v5_resident_bytes = mock::resident_bytes();
+    let v5_cumulative_allocs = mock::allocated_bytes();
+    assert_eq!(
+        v5_resident_bytes, off_resident_bytes,
+        "qwen_hc_cuda_v5 must add 0 B net steady-state VRAM"
+    );
+    assert_eq!(
+        v5_cumulative_allocs - off_cumulative_allocs,
+        hc_cuda::HC_CUDA_UP_REPACK_ELEMENTS,
+        "qwen_hc_cuda_v5 W_down repack is in-place (0 B extra transient beyond single W_up scratch)"
+    );
+    assert_eq!(v5_exec.footprint.weights, off_footprint.weights);
+    assert_eq!(v5_exec.footprint.step_scratch, off_footprint.step_scratch);
+    let v5_load_launches = mock::launches();
+    assert_eq!(
+        v5_load_launches
+            .iter()
+            .filter(|l| l.name == hc_cuda::REPACK_DOWN_W8A16_KERNEL)
+            .count(),
+        2,
+        "1-layer v5 load must repack 2 W_down weights in-place (attn + mlp)"
+    );
+    assert_eq!(
+        v5_load_launches
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_REPACK_W8A16_KERNEL)
+            .count(),
+        2,
+        "1-layer v5 load must repack 2 W_up weights (attn + mlp)"
+    );
+
+    // M=5 (<= 5) decode dispatches 2-kernel v5 stream-fused path (0 hc_combine_norm_cuda launches!).
+    let req_v5 = v5_exec.acquire().unwrap();
+    v5_exec.initialize_fresh(req_v5).unwrap();
+    mock::clear_launches();
+    let _ = v5_exec.bench_step_generation(&[decode(req_v5, 5)]).unwrap();
+    let decode_v5 = mock::launches();
+    assert_eq!(
+        decode_v5
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        decode_v5
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL)
+            .count(),
+        2
+    );
+    assert!(
+        !decode_v5
+            .iter()
+            .any(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL
+                || l.name == hc_cuda::DOWN_W8A16_FUSED_KERNEL
+                || l.name == hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_W8A16_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL),
+        "M<=5 v5 decode must dispatch 2-kernel v5 stream-fused path exclusively"
+    );
+    v5_exec.commit(req_v5, 4).unwrap();
+
+    // M=7 (6 <= M <= 8) uses hc_combine_norm + hc_down_w8a16_repacked_fused + hc_up_v2
+    // (null staged_injection/injection_out on hc_up_v2 since hc_down writes pending_injection directly).
+    mock::clear_launches();
+    let _ = v5_exec
+        .step_generation_prefill_timed(&[decode(req_v5, 7)])
+        .unwrap();
+    let decode_v5_m7 = mock::launches();
+    assert_eq!(
+        decode_v5_m7
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        decode_v5_m7
+            .iter()
+            .filter(|l| l.name == hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL)
+            .count(),
+        2
+    );
+    let m7_up_v2: Vec<_> = decode_v5_m7
+        .iter()
+        .filter(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL)
+        .collect();
+    assert_eq!(m7_up_v2.len(), 2);
+    for up in &m7_up_v2 {
+        assert_eq!(
+            up.arguments[5], 0,
+            "M=7 split v5 must pass null staged_injection"
+        );
+        assert_eq!(
+            up.arguments[6], 0,
+            "M=7 split v5 must pass null injection_out"
+        );
+        assert_eq!(up.arguments[7], 7);
+    }
+    assert!(
+        !decode_v5_m7.iter().any(
+            |l| l.name == hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL
+                || l.name == hc_cuda::DOWN_W8A16_FUSED_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_W8A16_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL
+        ),
+        "M=6..=8 v5 must dispatch repacked split down + hc_up_v2 exclusively"
+    );
+    v5_exec.commit(req_v5, 6).unwrap();
+
+    // M=12 (8 < M <= 16) uses 3-kernel repacked W8A16 path (no un-repacked hc_down on repacked W_down_q).
+    mock::clear_launches();
+    let _ = v5_exec
+        .step_generation_prefill_timed(&[decode(req_v5, 12)])
+        .unwrap();
+    let decode_v5_m12 = mock::launches();
+    assert_eq!(
+        decode_v5_m12
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        decode_v5_m12
+            .iter()
+            .filter(|l| l.name == hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        decode_v5_m12
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL)
+            .count(),
+        2
+    );
+    assert!(!decode_v5_m12.iter().any(|l| l.name
+        == hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL
+        || l.name == hc_cuda::DOWN_W8A16_FUSED_KERNEL
+        || l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL));
+    v5_exec.commit(req_v5, 11).unwrap();
+
+    // M=32 (> max_m=16) prefill stays 100% on untouched hc_combine_norm_cuda + BF16 cuBLASLt.
+    mock::clear_launches();
+    let _ = v5_exec
+        .step_generation_prefill_timed(&[decode(req_v5, 32)])
+        .unwrap();
+    let prefill_v5 = mock::launches();
+    assert_eq!(
+        prefill_v5
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+            .count(),
+        2
+    );
+    assert!(
+        !prefill_v5.iter().any(
+            |l| l.name == hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL
+                || l.name == hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL
+        ),
+        "M=32 prefill under qwen_hc_cuda_v5 must stay on untouched BF16 cuBLASLt path"
+    );
+    assert_eq!(
+        prefill_v5
+            .iter()
+            .filter(|l| l.name == "hc_down_epilogue_kernel")
+            .count(),
+        2
+    );
+    assert_eq!(
+        prefill_v5
+            .iter()
+            .filter(|l| l.name == "hc_gated_mix_chunks_kernel")
+            .count(),
+        2
+    );
+    v5_exec.commit(req_v5, 31).unwrap();
+    drop(v5_exec);
+    drop(ctx_v5);
+
     // 4) --qwen-fused-router-align: M=5 launches router_top10_align8_fused_e512_k10 (skipping
     //    separate router_top10_cuda + marlin_moe_align8), M=32 falls back to unfused path.
     for (small_gemm, expected_stride) in [
@@ -23240,6 +23649,211 @@ fn qwen_hc_cuda_bf16_w8a16_and_fused_router_align() {
             "M=32 must fall back to marlin_moe_align8"
         );
         fused_exec.commit(req_f, 31).unwrap();
+    }
+}
+
+#[test]
+fn qwen_router_align_v2_validation_dispatch_and_prefill_fallback() {
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let marlin_dir = marlin_kernels();
+    let router_v11_dir = router_cuda_v11_4096_kernels();
+    let router_v13_dir = router_cuda_v13_kernels();
+
+    // 1) Validation checks: requires --moe-zero-copy-overlap, --moe-backend marlin, and v13 pack.
+    let ctx_err = context();
+    let err = load_with(
+        &ctx_err,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            qwen_router_align_v2: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_router_align_v2 must require --moe-zero-copy-overlap");
+    assert!(err.to_string().contains("--moe-zero-copy-overlap"), "{err}");
+
+    let err = load_with(
+        &ctx_err,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_zero_copy_overlap: true,
+            moe_backend: MoeBackend::MarlinHybrid,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(router_v13_dir.0.clone()),
+            qwen_router_align_v2: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_router_align_v2 must require --moe-backend marlin");
+    assert!(err.to_string().contains("--moe-backend marlin"), "{err}");
+
+    let err = load_with(
+        &ctx_err,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_zero_copy_overlap: true,
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            router_cuda_kernels: Some(router_v11_dir.0.clone()),
+            qwen_router_align_v2: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_router_align_v2 must reject legacy 11-entry router_cuda pack");
+    assert!(
+        err.to_string()
+            .contains(router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL),
+        "{err}"
+    );
+
+    // 2) Dispatch at M=1, M=5 & M=8 (2x4 batched decode) vs M=32 (prefill untouched), plus 0 B VRAM delta.
+    let ctx_base = context();
+    let base_exec = load_with(
+        &ctx_base,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Fused,
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            moe_zero_copy_overlap: true,
+            router_cuda_kernels: Some(router_v13_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+
+    for (small_gemm, expected_stride) in [
+        (SmallGemm::Fused, FUSED_MLP_N as u64),
+        (SmallGemm::Cublas, 512u64),
+    ] {
+        let ctx_v2 = context();
+        let mut v2_exec = load_with(
+            &ctx_v2,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                pipeline_payload: true,
+                gemm: GemmBackend::MockCublas,
+                small_gemm,
+                moe_backend: MoeBackend::Marlin,
+                marlin_kernels: Some(marlin_dir.0.clone()),
+                moe_zero_copy_overlap: true,
+                router_cuda_kernels: Some(router_v13_dir.0.clone()),
+                qwen_router_align_v2: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        if small_gemm == SmallGemm::Fused {
+            assert_eq!(
+                v2_exec.footprint.total(),
+                base_exec.footprint.total(),
+                "Wave D9 --qwen-router-align-v2 must add 0 B extra VRAM"
+            );
+        }
+        let req = v2_exec.acquire().unwrap();
+        v2_exec.initialize_fresh(req).unwrap();
+        let req2 = v2_exec.acquire().unwrap();
+        v2_exec.initialize_fresh(req2).unwrap();
+
+        for (batch, requests, commits) in [
+            (1usize, vec![decode(req, 1)], vec![(req, 0usize)]),
+            (5usize, vec![decode(req, 5)], vec![(req, 4usize)]),
+            (
+                8usize,
+                vec![decode(req, 4), decode(req2, 4)],
+                vec![(req, 3usize), (req2, 3usize)],
+            ),
+        ] {
+            mock::clear_launches();
+            let _ = v2_exec.bench_step_generation(&requests).unwrap();
+            let launches = mock::launches();
+            let v2_launch = launches
+                .iter()
+                .find(|l| l.name == router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "M={batch} must launch {}",
+                        router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL
+                    )
+                });
+            let expected_logits_addr = if small_gemm == SmallGemm::Fused {
+                v2_exec.scratch.small_gemm_fused.address()
+            } else {
+                v2_exec.scratch.router_logits[0].address()
+            };
+            assert_eq!(v2_launch.arguments[0], expected_logits_addr);
+            assert_eq!(v2_launch.arguments[6], expected_stride);
+            assert_eq!(v2_launch.arguments[7], batch as u64);
+            assert_eq!(v2_launch.arguments[8], marlin::MAX_TOKENS_PADDED as u64);
+            assert_eq!(v2_launch.arguments[9], marlin::MAX_M_BLOCKS as u64);
+            assert!(
+                !launches
+                    .iter()
+                    .any(|l| l.name == "router_top10_cuda" || l.name == "marlin_moe_align8"),
+                "M={batch} v2 must skip separate router_top10_cuda and marlin_moe_align8"
+            );
+            let reduce_v2 = launches
+                .iter()
+                .find(|l| l.name == router_cuda::MOE_REDUCE_SHARED_GATE_V2_KERNEL)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "M={batch} must launch {}",
+                        router_cuda::MOE_REDUCE_SHARED_GATE_V2_KERNEL
+                    )
+                });
+            assert_eq!(reduce_v2.grid, [batch as u32, 10, 1]);
+            assert_eq!(reduce_v2.block, [32, 1, 1]);
+            assert_eq!(reduce_v2.arguments[5], batch as u64);
+            assert!(
+                !launches
+                    .iter()
+                    .any(|l| l.name == "moe_reduce_shared_gate_strided_bf16"),
+                "M={batch} v2 must use moe_reduce_shared_gate_strided_bf16_v2 instead of v1"
+            );
+            v2_exec.commit_many(&commits).unwrap();
+        }
+
+        // M=32 (> 8) prefill must stay untouched on router_top10_cuda + marlin_moe_align8 + reduce v1.
+        mock::clear_launches();
+        let _ = v2_exec
+            .step_generation_prefill_timed(&[decode(req, 32)])
+            .unwrap();
+        let launches_m32 = mock::launches();
+        assert!(
+            !launches_m32.iter().any(|l| {
+                l.name == router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL
+                    || l.name == router_cuda::MOE_REDUCE_SHARED_GATE_V2_KERNEL
+            }),
+            "M=32 (> 8) must not launch Wave D9 v2 kernels"
+        );
+        assert!(
+            launches_m32.iter().any(|l| l.name == "router_top10_cuda"),
+            "M=32 must fall back to router_top10_cuda"
+        );
+        assert!(
+            launches_m32.iter().any(|l| l.name == "marlin_moe_align8"),
+            "M=32 must fall back to marlin_moe_align8"
+        );
+        assert!(
+            launches_m32
+                .iter()
+                .any(|l| l.name == "moe_reduce_shared_gate_strided_bf16"),
+            "M=32 must keep moe_reduce_shared_gate_strided_bf16"
+        );
+        v2_exec.commit(req, 31).unwrap();
     }
 }
 
@@ -23639,6 +24253,70 @@ fn gdn_chunk_cuda_dispatch_scratch_and_mtp_drafter_hc_v2_and_lm_head_footprint()
     );
     drafter_w8.commit(d_req_w8, 0).unwrap();
     drafter_w8.release(d_req_w8).unwrap();
+
+    // Verify Wave D6 v5 (--qwen-hc-cuda-v5) on the layer-48 MTP drafter: repacks all 3 W_down
+    // weights (N=336 attn/mlp + N=320 final head) in-place and runs all 3 HC blocks at M=1 via
+    // the 2-kernel v5 path (zero hc_combine_norm_cuda launches, null injection_out on head N=320).
+    mock::clear_launches();
+    let drafter_v5_opts = ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        host_dir: Some(glue_dir.0.clone()),
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        hc_kernels: HcKernels::FusedExact,
+        qwen_hc_cuda: QwenHcCudaMode::W8a16,
+        qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+        qwen_hc_cuda_v5: true,
+        gdn_kernels: GdnKernels::CudaChunk,
+        max_step_tokens: Some(256),
+        ..ExecutorOptions::default()
+    };
+    let (drafter_v5_opts, _) = open_host_tensors(&mtp_pkg, &drafter_v5_opts).unwrap();
+    let mut drafter_v5 = load_with(&ctx_mtp, &mtp_pkg, &directory, &drafter_v5_opts).unwrap();
+    let drafter_v5_repacks: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name == hc_cuda::REPACK_DOWN_W8A16_KERNEL)
+        .collect();
+    assert_eq!(drafter_v5_repacks.len(), 3);
+    let repack_ns: Vec<u64> = drafter_v5_repacks.iter().map(|l| l.arguments[1]).collect();
+    assert_eq!(repack_ns, vec![336, 336, 320]);
+    drafter_v5
+        .install_shared_lm_head(donor_lm_head(&ctx_mtp, &directory))
+        .unwrap();
+    let d_req_v5 = drafter_v5.acquire().unwrap();
+    drafter_v5.initialize_fresh(d_req_v5).unwrap();
+    mock::clear_launches();
+    let _ = drafter_v5
+        .bench_step_generation(&[decode(d_req_v5, 1)])
+        .unwrap();
+    let drafter_v5_launches = mock::launches();
+    let v5_downs: Vec<_> = drafter_v5_launches
+        .iter()
+        .filter(|l| l.name == hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL)
+        .collect();
+    let v5_ups: Vec<_> = drafter_v5_launches
+        .iter()
+        .filter(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL)
+        .collect();
+    assert_eq!(v5_downs.len(), 3);
+    assert_eq!(v5_ups.len(), 3);
+    // Attn (N=336) and MLP (N=336) stage injection_out; final head (N=320) passes nullptr (0).
+    assert_ne!(v5_downs[0].arguments[10], 0);
+    assert_ne!(v5_downs[1].arguments[10], 0);
+    assert_eq!(v5_downs[2].arguments[10], 0);
+    assert_eq!(v5_downs[2].arguments[16], 320);
+    assert_ne!(v5_ups[0].arguments[6], 0);
+    assert_ne!(v5_ups[1].arguments[6], 0);
+    assert_eq!(v5_ups[2].arguments[6], 0);
+    assert!(
+        !drafter_v5_launches
+            .iter()
+            .any(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL
+                || l.name == hc_cuda::DOWN_W8A16_FUSED_KERNEL
+                || l.name == hc_cuda::UP_GATED_MIX_W8A16_KERNEL)
+    );
+    drafter_v5.commit(d_req_v5, 0).unwrap();
+    drafter_v5.release(d_req_v5).unwrap();
 }
 
 #[test]
@@ -23723,6 +24401,7 @@ fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging()
         diagnostics: false,
         fused_gdn: true,
         gdn_chunk_cuda: false,
+        gdn_fused_norm: false,
         small_gemm_fused: false,
         flat: MAX_LARGE_STEP_TOKENS,
         decode_slot_stride: MAX_TOKENS,
@@ -23740,6 +24419,7 @@ fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging()
         diagnostics: false,
         fused_gdn: false,
         gdn_chunk_cuda: false,
+        gdn_fused_norm: false,
         small_gemm_fused: false,
         flat: MAX_LARGE_STEP_TOKENS,
         decode_slot_stride: MAX_TOKENS,
@@ -26107,6 +26787,77 @@ fn qwen_moe_m8_grid4_load_validation_and_backend_wiring() {
     assert!(exec.marlin_fast.as_ref().expect("marlin_fast").m8_grid4);
 }
 
+#[test]
+fn qwen_moe_m8_dp_load_validation_legacy_rejection_and_backend_wiring() {
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let marlin_dir = marlin_kernels();
+    let legacy_fast_dir = Directory::new();
+    super::marlin_fast::write_mock_qwen_swiglu_pack(&legacy_fast_dir.0);
+    let dp_fast_dir = Directory::new();
+    super::marlin_fast::write_mock_m8_dp_pack(&dp_fast_dir.0);
+
+    // Rejects --qwen-moe-m8-dp without --marlin-moe-fast.
+    let err = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            qwen_moe_m8_dp: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_moe_m8_dp without marlin_moe_fast must fail");
+    assert!(
+        matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("--qwen-moe-m8-dp")),
+        "{err}"
+    );
+
+    // Rejects --qwen-moe-m8-dp with legacy 23-entry pack lacking the 4 zero-lock DP kernels.
+    let err = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            marlin_moe_fast: true,
+            marlin_moe_fast_kernels: Some(legacy_fast_dir.0.clone()),
+            qwen_moe_m8_dp: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .expect("qwen_moe_m8_dp with legacy pack must fail");
+    assert!(
+        matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("--qwen-moe-m8-dp")),
+        "{err}"
+    );
+
+    // Wires m8_dp=true cleanly when 27-entry pack with DP kernels is loaded.
+    let exec = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            moe_backend: MoeBackend::Marlin,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            marlin_moe_fast: true,
+            marlin_moe_fast_kernels: Some(dp_fast_dir.0.clone()),
+            qwen_moe_m8_dp: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let fast = exec.marlin_fast.as_ref().expect("marlin_fast");
+    assert!(fast.m8_dp);
+    assert!(fast.has_m8_dp_kernels());
+}
+
 fn kernels_with_k8() -> Directory {
     let directory = kernels();
     let manifest_path = directory.0.join("manifest.json");
@@ -26891,6 +27642,7 @@ fn wave_q27_qsa_decode_cuda_splits_capped_by_slim_scratch_partial_slots() {
         qsa_uniform_five: false,
         qsa_extended_ring: true,
         qsa_skip_ring_write: false,
+        qsa_reuse_selection: false,
     };
     let key_128 = exec
         .graph_key(&batch_128, staged_128)
@@ -26937,6 +27689,7 @@ fn wave_q27_qsa_decode_cuda_splits_capped_by_slim_scratch_partial_slots() {
         qsa_uniform_five: true,
         qsa_extended_ring: false,
         qsa_skip_ring_write: false,
+        qsa_reuse_selection: false,
     };
     let key_80 = exec
         .graph_key(&batch_80, staged_80)
@@ -28091,6 +28844,2186 @@ fn fresh_admission_zeroes_only_committed_recurrent_row_with_single_sync_and_reus
     );
     executor.commit(req_b, 0).unwrap();
     executor.release(req_b).unwrap();
+}
+
+fn gdn_cuda_kernels_k8_batch_commit() -> Directory {
+    let directory = gdn_cuda_kernels_k8();
+    let manifest_path = directory.0.join("manifest.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let list = doc["kernels"].as_array_mut().unwrap();
+    let base = list[0].clone();
+    list.push(serde_json::json!({
+        "name": "gdn_batch_commit_restore_cuda",
+        "entry_symbol": "gdn_batch_commit_restore_cuda",
+        "arguments": [
+            {"name": "gdn_snap_ptrs", "type": "*u64"},
+            {"name": "gdn_conv_ptrs", "type": "*u64"},
+            {"name": "qsa_snap_ptrs", "type": "*u64"},
+            {"name": "qsa_ring_ptrs", "type": "*u64"},
+            {"name": "gdn_slots", "type": "u64"},
+            {"name": "gdn_accepted", "type": "u64"},
+            {"name": "qsa_pack0", "type": "u64"},
+            {"name": "qsa_pack1", "type": "u64"},
+            {"name": "qsa_pack2", "type": "u64"},
+            {"name": "qsa_pack3", "type": "u64"},
+            {"name": "num_gdn_layers", "type": "i32"},
+            {"name": "gdn_restores", "type": "i32"},
+            {"name": "num_qsa_layers", "type": "i32"},
+            {"name": "qsa_restores", "type": "i32"},
+            {"name": "snapshot_tokens", "type": "i32"}
+        ],
+        "hidden_arguments": [],
+        "constexprs": {
+            "CONV_DIM": 10240,
+            "STATE_LEN": 7,
+            "INDEX_DIM": 128,
+            "RING": 8
+        },
+        "num_warps": 4,
+        "num_stages": 1,
+        "shared_memory_bytes": 0,
+        "grid": "(80, B, 1)",
+        "cubin": base["cubin"],
+        "sha256": base["sha256"]
+    }));
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    directory
+}
+
+#[test]
+fn wave_d4_batched_commit_restore_single_launch_and_legacy_fallback() {
+    mock::reset();
+    let k8_layer0 = kernels_with_k8();
+    let legacy_k8_gdn = gdn_cuda_kernels_k8();
+    let batch_k8_gdn = gdn_cuda_kernels_k8_batch_commit();
+    let qsa_dir = qsa_kernels();
+    let hybrid_pkg = hybrid_package_through(3, true); // 3 GDN + 1 QSA
+    let embed_dir = embedding_directory();
+    let ctx = context();
+
+    let make_opts = |gdn_dir: &Directory, fast_commit: bool| ExecutorOptions {
+        pipeline_payload: true,
+        gdn_kernels: GdnKernels::CudaWarp,
+        gdn_decode_fast: true,
+        gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        max_context: Some(256),
+        slots: Some(4),
+        max_decode_tokens: Some(8),
+        fast_commit,
+        ..ple_options(&hybrid_pkg, &embed_dir)
+    };
+    let decode = |request, tokens| DecodeRequest {
+        request,
+        tokens_bf16: Vec::new(),
+        token_ids: vec![1; tokens],
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    };
+
+    // 1) fast_commit = false on 8-entry pack: batch_commit table not allocated, legacy commit runs.
+    let mut off_exec = load_range(
+        &ctx,
+        &hybrid_pkg,
+        &k8_layer0,
+        &make_opts(&batch_k8_gdn, false),
+    )
+    .unwrap();
+    assert!(off_exec.batch_commit.is_none());
+    let off_req = off_exec.acquire().unwrap();
+    off_exec.initialize_fresh(off_req).unwrap();
+    off_exec
+        .step_generation_timed(&[decode(off_req, 7)])
+        .unwrap();
+    mock::clear_launches();
+    mock::clear_device_copies();
+    off_exec.commit(off_req, 6).unwrap();
+    let off_launches = mock::launches();
+    assert_eq!(
+        off_launches
+            .iter()
+            .filter(|l| l.name == "gdn_restore_conv_kernel")
+            .count(),
+        3
+    );
+    assert!(
+        off_launches
+            .iter()
+            .all(|l| l.name != "gdn_batch_commit_restore_cuda")
+    );
+    off_exec.release(off_req).unwrap();
+    drop(off_exec);
+
+    // 2) fast_commit = true on legacy 7-entry pack (without gdn_batch_commit_restore_cuda):
+    //    loads cleanly and falls back to legacy per-layer restore launches.
+    let mut fallback_exec = load_range(
+        &ctx,
+        &hybrid_pkg,
+        &k8_layer0,
+        &make_opts(&legacy_k8_gdn, true),
+    )
+    .unwrap();
+    assert!(fallback_exec.batch_commit.is_none());
+    let fb_req = fallback_exec.acquire().unwrap();
+    fallback_exec.initialize_fresh(fb_req).unwrap();
+    fallback_exec
+        .step_generation_timed(&[decode(fb_req, 7)])
+        .unwrap();
+    mock::clear_launches();
+    fallback_exec.commit(fb_req, 6).unwrap();
+    assert_eq!(
+        mock::launches()
+            .iter()
+            .filter(|l| l.name == "gdn_restore_conv_kernel")
+            .count(),
+        3
+    );
+    fallback_exec.release(fb_req).unwrap();
+    drop(fallback_exec);
+
+    // 3) fast_commit = true on 8-entry pack: 1 SINGLE gdn_batch_commit_restore_cuda launch
+    //    covers ALL 3 GDN layers AND QSA extended-ring snapshot restore with 0 QSA ring D2D copies!
+    let mut exec = load_range(
+        &ctx,
+        &hybrid_pkg,
+        &k8_layer0,
+        &make_opts(&batch_k8_gdn, true),
+    )
+    .unwrap();
+    assert!(exec.batch_commit.is_some());
+    let req0 = exec.acquire().unwrap();
+    let req1 = exec.acquire().unwrap();
+    exec.initialize_fresh(req0).unwrap();
+    exec.initialize_fresh(req1).unwrap();
+    let qsa_ring_ranges: Vec<(u64, u64)> = exec
+        .states
+        .iter()
+        .filter_map(LayerPools::qsa)
+        .map(|c| (c.ring.raw_address(), (c.ring.len() * 2) as u64))
+        .collect();
+    assert_eq!(qsa_ring_ranges.len(), 1);
+
+    // Solo T=7 on slot 1 (first_pos = 0, accepted = 6 -> last_pos = 6, rem = (6+1)%4 = 3,
+    // start_k = 4, count = 3, start_ring = (0+4)%8 = 4).
+    exec.step_generation_timed(&[decode(req1, 7)]).unwrap();
+    mock::clear_launches();
+    mock::clear_device_copies();
+    exec.commit(req1, 6).unwrap();
+    let launches = mock::launches();
+    assert_eq!(
+        launches.len(),
+        1,
+        "commit_many must emit exactly 1 batched kernel launch, got {launches:?}"
+    );
+    let rec = &launches[0];
+    assert_eq!(rec.name, "gdn_batch_commit_restore_cuda");
+    assert_eq!(rec.grid, [80, 4, 1]); // 3 GDN layers * 1 req + 1 QSA layer * 1 req
+    assert_eq!(rec.block, [128, 1, 1]);
+    assert_eq!(rec.arguments[4], 1); // gdn_slots: nibble 0 = slot 1
+    assert_eq!(rec.arguments[5], 6); // gdn_accepted: nibble 0 = accepted 6
+    let expected_qsa_lane = 1u64 | (4u64 << 4) | (3u64 << 8) | (4u64 << 11);
+    assert_eq!(rec.arguments[6], expected_qsa_lane);
+    assert_eq!(rec.arguments[10], 3); // num_gdn_layers
+    assert_eq!(rec.arguments[11], 1); // gdn_restores
+    assert_eq!(rec.arguments[12], 1); // num_qsa_layers
+    assert_eq!(rec.arguments[13], 1); // qsa_restores
+    assert_eq!(rec.arguments[14], 8); // snapshot_tokens
+    // Zero per-layer QSA ring D2D copies (only the single PLE state D2D copy runs).
+    for &(base, len) in &qsa_ring_ranges {
+        assert!(
+            mock::device_copies()
+                .into_iter()
+                .all(|c| c.destination < base || c.destination >= base + len),
+            "batched commit must not emit per-layer QSA ring D2D copies"
+        );
+    }
+    assert_eq!(exec.slots[req1.slot_index()].qsa_ring_max_written, 6);
+
+    // Multi-request batch=2 commit_many (T=5, no QSA extended ring): 1 launch, gdn_restores=2, qsa_restores=0.
+    exec.step_generation_timed(&[decode(req0, 5), decode(req1, 5)])
+        .unwrap();
+    mock::clear_launches();
+    exec.commit_many(&[(req0, 2), (req1, 4)]).unwrap();
+    let batch_launches = mock::launches();
+    assert_eq!(batch_launches.len(), 1);
+    let brec = &batch_launches[0];
+    assert_eq!(brec.name, "gdn_batch_commit_restore_cuda");
+    assert_eq!(brec.grid, [80, 6, 1]); // 3 GDN layers * 2 requests
+    assert_eq!(brec.arguments[4], (1u64 << 4)); // slot 0 in nibble 0, slot 1 in nibble 1
+    assert_eq!(brec.arguments[5], 2u64 | (4u64 << 4)); // acc 2 in nibble 0, acc 4 in nibble 1
+    assert_eq!(brec.arguments[10], 3);
+    assert_eq!(brec.arguments[11], 2);
+    assert_eq!(brec.arguments[12], 0);
+    assert_eq!(brec.arguments[13], 0);
+    assert_eq!(brec.arguments[14], 8);
+
+    exec.release(req0).unwrap();
+    exec.release(req1).unwrap();
+}
+
+#[test]
+fn wave_d4_zero_copy_c1_shared_recurrent_and_concurrent_fallback() {
+    mock::reset();
+    let k8_layer0 = kernels_with_k8();
+    let batch_k8_gdn = gdn_cuda_kernels_k8_batch_commit();
+    let qsa_dir = qsa_kernels();
+    let hybrid_pkg = hybrid_package_through(3, true); // 3 GDN + 1 QSA
+    let embed_dir = embedding_directory();
+    let ctx = context();
+    let row_bytes = RECURRENT_STATE_ELEMENTS * size_of::<f32>();
+    let shared_base = 1 + 4 * MAX_TOKENS; // 21
+
+    let mut exec = load_range(
+        &ctx,
+        &hybrid_pkg,
+        &k8_layer0,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(batch_k8_gdn.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            c1_shared_recurrent_k8: true,
+            fast_commit: true,
+            ..ple_options(&hybrid_pkg, &embed_dir)
+        },
+    )
+    .unwrap();
+    let gdn_recurrent_ranges: Vec<(u64, u64)> = exec
+        .states
+        .iter()
+        .filter_map(LayerPools::gdn)
+        .map(|p| (p.recurrent.raw_address(), (p.recurrent.len() * 4) as u64))
+        .collect();
+    assert_eq!(gdn_recurrent_ranges.len(), 3);
+
+    let decode = |request, tokens| DecodeRequest {
+        request,
+        tokens_bf16: Vec::new(),
+        token_ids: vec![1; tokens],
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    };
+    let recurrent_copies = || -> Vec<(u64, u64, usize)> {
+        let mut out = Vec::new();
+        for &(base, len) in &gdn_recurrent_ranges {
+            for c in mock::device_copies() {
+                if c.destination >= base && c.destination < base + len {
+                    out.push((c.source - base, c.destination - base, c.bytes));
+                }
+            }
+        }
+        out
+    };
+
+    let req0 = exec.acquire().unwrap();
+    let req1 = exec.acquire().unwrap();
+    exec.initialize_fresh(req0).unwrap();
+    exec.initialize_fresh(req1).unwrap();
+
+    // 1) Solo T=7 on slot 1, commit accepted=6: ZERO recurrent D2D copies, recurrent_index stays 6!
+    exec.step_generation_timed(&[decode(req1, 7)]).unwrap();
+    mock::clear_device_copies();
+    exec.commit(req1, 6).unwrap();
+    assert_eq!(exec.slots[req1.slot_index()].recurrent_index, 6);
+    assert!(
+        recurrent_copies().is_empty(),
+        "fast_commit zero-copy must emit 0 recurrent D2D copies for accepted=6"
+    );
+
+    // 2) Next solo T=7 on slot 1 reads h0 from shared row 22 (logical index 6, accepted=7).
+    exec.step_generation_timed(&[decode(req1, 7)]).unwrap();
+    assert_eq!(exec.staging.recurrent_accepted.as_slice().unwrap()[0], 7);
+    assert_eq!(
+        &exec.staging.recurrent_indices.as_slice().unwrap()[..8],
+        &[6, 7, 8, 9, 10, 21, 22, 23]
+    );
+    mock::clear_device_copies();
+    exec.commit(req1, 5).unwrap();
+    assert_eq!(exec.slots[req1.slot_index()].recurrent_index, 5);
+    assert!(recurrent_copies().is_empty());
+
+    // 3) fork(req1) while req1 holds shared row 21 copies directly from row 21 -> forked slot 2 row 0.
+    mock::clear_device_copies();
+    let forked = exec.fork(req1).unwrap();
+    assert_eq!(forked.slot_index(), 2);
+    assert_eq!(exec.slots[forked.slot_index()].recurrent_index, 0);
+    assert_eq!(exec.slots[req1.slot_index()].recurrent_index, 5);
+    assert_eq!(
+        recurrent_copies(),
+        vec![
+            (
+                (shared_base * row_bytes) as u64,
+                ((1 + forked.slot_index() * MAX_TOKENS) * row_bytes) as u64,
+                row_bytes
+            );
+            3
+        ]
+    );
+
+    // 4) Concurrent admission batch=2 ([req0 T=5, req1 T=5]) while req1 holds shared row 21:
+    //    req1 reads h0 from index 5 = row 21, writes 6..10, commits accepted=4 -> releases shared row
+    //    with ZERO copies!
+    mock::clear_device_copies();
+    exec.step_generation_timed(&[decode(req0, 5), decode(req1, 5)])
+        .unwrap();
+    assert_eq!(exec.staging.recurrent_accepted.as_slice().unwrap()[1], 6);
+    assert_eq!(
+        &exec.staging.recurrent_indices.as_slice().unwrap()[8..16],
+        &[6, 7, 8, 9, 10, 21, 0, 0]
+    );
+    assert!(recurrent_copies().is_empty());
+    exec.commit_many(&[(req0, 1), (req1, 4)]).unwrap();
+    assert_eq!(exec.slots[req1.slot_index()].recurrent_index, 4);
+
+    // 5) Solo ownership transfer: req1 retains shared row 23 (accepted=7), then req0 runs T=7 ->
+    //    lazily materializes req1's row 23 -> slot 1 row 0 (6) before req0 writes shared_base!
+    exec.step_generation_timed(&[decode(req1, 8)]).unwrap();
+    exec.commit(req1, 7).unwrap();
+    assert_eq!(exec.slots[req1.slot_index()].recurrent_index, 7);
+    mock::clear_device_copies();
+    exec.step_generation_timed(&[decode(req0, 7)]).unwrap();
+    assert_eq!(exec.slots[req1.slot_index()].recurrent_index, 0);
+    assert_eq!(
+        recurrent_copies(),
+        vec![
+            (
+                ((shared_base + 2) * row_bytes) as u64,
+                ((1 + req1.slot_index() * MAX_TOKENS) * row_bytes) as u64,
+                row_bytes
+            );
+            3
+        ]
+    );
+    exec.commit(req0, 6).unwrap();
+    assert_eq!(exec.slots[req0.slot_index()].recurrent_index, 6);
+
+    // 6) Pending guard: while req0 (holding shared row 22) has a pending T=5 decode step,
+    //    req1 trying to run T=6 must be rejected with InvalidBatch!
+    exec.step_generation_timed(&[decode(req0, 5)]).unwrap();
+    let err = exec.step_generation_timed(&[decode(req1, 6)]).unwrap_err();
+    assert!(
+        matches!(err, ExecutorError::InvalidBatch(ref msg) if msg.contains("c1_shared_recurrent_k8")),
+        "expected c1_shared_recurrent_k8 InvalidBatch, got {err:?}"
+    );
+    exec.commit(req0, 2).unwrap();
+
+    // 7) Prefill on slot 0 while recurrent_index == 6 packs stride-5 [1, 22] with accepted=2.
+    exec.step_generation_timed(&[decode(req0, 7)]).unwrap();
+    exec.commit(req0, 6).unwrap();
+    assert_eq!(exec.slots[req0.slot_index()].recurrent_index, 6);
+    exec.step_generation_timed(&[decode(req0, 10)]).unwrap();
+    assert_eq!(exec.staging.recurrent_accepted.as_slice().unwrap()[0], 2);
+    assert_eq!(
+        &exec.staging.recurrent_indices.as_slice().unwrap()[..2],
+        &[1, 22]
+    );
+    exec.commit(req0, 9).unwrap();
+    assert_eq!(exec.slots[req0.slot_index()].recurrent_index, 0);
+
+    exec.release(req0).unwrap();
+    exec.release(req1).unwrap();
+    exec.release(forked).unwrap();
+}
+
+#[test]
+fn wave_d4_qsa_extended_ring_prep_overlap_and_error_recovery() {
+    mock::reset();
+    let ctx = context();
+    let k8_layer0 = kernels_with_k8();
+    let batch_k8_gdn = gdn_cuda_kernels_k8_batch_commit();
+    let qsa_dir = qsa_kernels();
+    let hybrid_pkg = hybrid_package_through(3, true); // layer 3 is QSA
+    let embed_dir = embedding_directory();
+
+    let decode = |request, tokens| DecodeRequest {
+        request,
+        tokens_bf16: Vec::new(),
+        token_ids: vec![1; tokens],
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    };
+
+    // 1) fast_commit = false: qsa_prep_overlap stays disabled for qsa_extended_ring (M=7).
+    let mut off_exec = load_range(
+        &ctx,
+        &hybrid_pkg,
+        &k8_layer0,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(batch_k8_gdn.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            qsa_prep_overlap: true,
+            fast_commit: false,
+            cuda_graph: true,
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            ..ple_options(&hybrid_pkg, &embed_dir)
+        },
+    )
+    .unwrap();
+    let off_aux_stream = off_exec.moe_aux.as_ref().unwrap().stream.raw_handle();
+    let off_req = off_exec.acquire().unwrap();
+    off_exec.initialize_fresh(off_req).unwrap();
+    mock::clear_stream_log();
+    off_exec
+        .step_generation_timed(&[decode(off_req, 7)])
+        .unwrap();
+    assert!(
+        mock::stream_log().iter().all(|op| !matches!(
+            *op,
+            mock::StreamOp::Launch { stream } if stream == off_aux_stream
+        )),
+        "fast_commit=false must keep qsa_extended_ring sequential on main stream"
+    );
+    off_exec.commit(off_req, 6).unwrap();
+    off_exec.release(off_req).unwrap();
+    drop(off_exec);
+
+    // 2) fast_commit = true + qsa_prep_overlap = true + cuda_graph = true:
+    //    M=7 (qsa_extended_ring) overlaps qsa_index_prep/prefill + qsa_ring_snapshot_k8 on aux_stream
+    //    against qsa_qk_norm_rope_cache on main_stream, captures/replays CUDA graph, and joins on error.
+    let mut ov_exec = load_range(
+        &ctx,
+        &hybrid_pkg,
+        &k8_layer0,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(batch_k8_gdn.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            qsa_prep_overlap: true,
+            fast_commit: true,
+            cuda_graph: true,
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            ..ple_options(&hybrid_pkg, &embed_dir)
+        },
+    )
+    .unwrap();
+    let main_stream = ov_exec.stream.raw_handle();
+    let aux = ov_exec.moe_aux.as_ref().unwrap();
+    let aux_stream = aux.stream.raw_handle();
+    let fork_event = aux.fork_event.raw_handle();
+    let join_event = aux.join_event.raw_handle();
+
+    let req = ov_exec.acquire().unwrap();
+    ov_exec.initialize_fresh(req).unwrap();
+    mock::clear_launches();
+    mock::clear_stream_log();
+    let (_, first) = ov_exec.step_generation_timed(&[decode(req, 7)]).unwrap();
+    assert!(first.graph.instantiate_seconds.is_some());
+    assert!(!first.graph.replay);
+
+    let log = mock::stream_log();
+    let fork_idx = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Record {
+                stream: main_stream,
+                event: fork_event,
+            }
+        })
+        .expect("fork_event recorded on main_stream for qsa_extended_ring");
+    assert_eq!(
+        log.get(fork_idx + 1),
+        Some(&mock::StreamOp::Wait {
+            stream: aux_stream,
+            event: fork_event,
+        })
+    );
+    assert_eq!(
+        log.get(fork_idx + 2),
+        Some(&mock::StreamOp::Launch { stream: aux_stream }),
+        "qsa_index_prep/prefill must launch on aux_stream"
+    );
+    assert_eq!(
+        log.get(fork_idx + 3),
+        Some(&mock::StreamOp::Launch { stream: aux_stream }),
+        "qsa_ring_snapshot_k8 must launch on aux_stream right after qsa_index_prep"
+    );
+    assert_eq!(
+        log.get(fork_idx + 4),
+        Some(&mock::StreamOp::Launch {
+            stream: main_stream,
+        }),
+        "qsa_qk_norm_rope_cache must launch on main_stream"
+    );
+    assert_eq!(
+        log.get(fork_idx + 5),
+        Some(&mock::StreamOp::Record {
+            stream: aux_stream,
+            event: join_event,
+        })
+    );
+    assert_eq!(
+        log.get(fork_idx + 6),
+        Some(&mock::StreamOp::Wait {
+            stream: main_stream,
+            event: join_event,
+        })
+    );
+    let launches = mock::launches();
+    let prep_idx = launches
+        .iter()
+        .position(|l| l.name == "qsa_index_prep_kernel")
+        .expect("qsa_index_prep_kernel");
+    assert_eq!(launches[prep_idx + 1].name, "qsa_ring_snapshot_kernel");
+    assert_eq!(launches[prep_idx + 2].name, "qsa_qk_norm_rope_cache_kernel");
+
+    // Second M=7 step replays the captured CUDA graph with zero eager launches.
+    ov_exec.commit(req, 6).unwrap();
+    mock::clear_launches();
+    let (_, second) = ov_exec.step_generation_timed(&[decode(req, 7)]).unwrap();
+    assert!(second.graph.replay);
+    assert!(mock::launches().is_empty());
+
+    // Error recovery: LaunchKernel failure on qsa_ring_snapshot_k8 (2nd launch on aux) STILL joins!
+    let err_step = QsaStep {
+        tokens: 7,
+        requests: 1,
+        max_position: 13,
+        max_context: ov_exec.qsa.as_ref().unwrap().max_context as u32,
+        splits: 1,
+        prefill: false,
+        cuda_graph: true,
+    };
+    let err_ops = qsa::attention_ops_with_fast(&err_step, false, ov_exec.max_flat_rows).unwrap();
+    let (
+        qsa::Op::Launch {
+            kernel: qk_k,
+            m: qk_m,
+            b: qk_b,
+            n: qk_n,
+            args: qk_args,
+        },
+        qsa::Op::Launch {
+            kernel: prep_k,
+            m: prep_m,
+            b: prep_b,
+            n: prep_n,
+            args: prep_args,
+        },
+    ) = (&err_ops[1], &err_ops[2])
+    else {
+        panic!("expected qsa_qk_norm_rope_cache and qsa_index_prep");
+    };
+    // Error recovery: LaunchKernel failure on aux_stream OR main_stream STILL joins aux_stream!
+    for (desc, fail_stream) in [
+        ("aux_stream prep failure", None),
+        (
+            "main_stream qk failure after aux prep+snapshot",
+            Some(main_stream),
+        ),
+    ] {
+        mock::clear_stream_log();
+        match fail_stream {
+            Some(stream) => mock::fail_once_on_stream(Operation::LaunchKernel, stream),
+            None => mock::fail_once(Operation::LaunchKernel),
+        }
+        let err = ov_exec.launch_qsa_prep_overlap_with(
+            3,
+            3,
+            ov_exec.moe_aux.as_ref().unwrap(),
+            (qk_k, *qk_m, *qk_b, *qk_n, qk_args),
+            (prep_k, *prep_m, *prep_b, *prep_n, prep_args),
+            true,
+        );
+        assert!(err.is_err(), "expected launch failure for {desc}");
+        let err_log = mock::stream_log();
+        assert!(
+            err_log.contains(&mock::StreamOp::Record {
+                stream: aux_stream,
+                event: join_event,
+            }) && err_log.contains(&mock::StreamOp::Wait {
+                stream: main_stream,
+                event: join_event,
+            }),
+            "aux_stream must still join back to main_stream on {desc}: {err_log:?}"
+        );
+    }
+    ov_exec.commit(req, 6).unwrap();
+    ov_exec.release(req).unwrap();
+}
+
+#[test]
+fn wave_d4_deferred_rank0_commit_overlap_and_error_safety() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let package0 = hybrid_package_through(23, true);
+    let package1 = rank1_package();
+    let k8_layer0 = kernels_with_k8();
+    let batch_k8_gdn = gdn_cuda_kernels_k8_batch_commit();
+    let qsa_dir = qsa_kernels();
+    let ple_dir = embedding_directory();
+
+    let executor0 = load_range(
+        &ctx0,
+        &package0,
+        &k8_layer0,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(batch_k8_gdn.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            fast_commit: true,
+            ..ple_options(&package0, &ple_dir)
+        },
+    )
+    .unwrap();
+    let executor1 = load_range(
+        &ctx1,
+        &package1,
+        &k8_layer0,
+        &ExecutorOptions {
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(batch_k8_gdn.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            final_head: true,
+            head_multi: true,
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            fast_commit: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+
+    let mut generator = generate::BatchedGenerator::new(executor0, executor1).unwrap();
+    assert!(generator.fast_commit());
+    let req = generator.admit().unwrap();
+    let next_tok = generator.prefill_chunk(req, &[1, 2, 3]).unwrap();
+
+    // Verify with deferred rank-0 commit: rank 1 commits immediately, rank 0 is deferred,
+    // rank0_ngram_context & committed_positions preview the exact post-commit state!
+    let drafts = [0i32, 0, 0, 0, 0, 0];
+    let (outcomes, timing) = generator
+        .verify_step_timed_defer_rank0(&[(req, i64::from(next_tok), &drafts)], &[])
+        .unwrap();
+    assert!(generator.has_deferred_rank0_commit());
+    assert_eq!(timing.commit_rank0_seconds, 0.0);
+    let preview_ctx = generator.rank0_ngram_context(req).unwrap();
+    let (pos0_before, pos1_before) = generator.committed_positions(req).unwrap();
+    assert_eq!(pos0_before, pos1_before);
+    assert!(
+        generator.has_deferred_rank0_commit(),
+        "previewing ngram_context must not flush deferred rank0 commit"
+    );
+
+    // Flushing deferred rank-0 commit enqueues 1 single gdn_batch_commit_restore_cuda launch!
+    mock::clear_launches();
+    let _secs = generator.flush_deferred_rank0_commit().unwrap();
+    assert!(!generator.has_deferred_rank0_commit());
+    let flush_launches = mock::launches();
+    assert_eq!(flush_launches.len(), 1);
+    assert_eq!(flush_launches[0].name, "gdn_batch_commit_restore_cuda");
+    assert_eq!(
+        generator.rank0_ngram_context(req).unwrap(),
+        preview_ctx,
+        "post-flush ngram_context must match pre-flush preview bit-for-bit"
+    );
+    assert_eq!(
+        generator.committed_positions(req).unwrap(),
+        (pos0_before, pos1_before)
+    );
+
+    // Auto-flush safety: defer rank-0 commit, then call release() directly -> auto-flushes cleanly!
+    let bonus = i64::from(outcomes[0].accepted.bonus);
+    let _ = generator
+        .verify_step_timed_defer_rank0(&[(req, bonus, &drafts)], &[])
+        .unwrap();
+    assert!(generator.has_deferred_rank0_commit());
+    generator.release(req).unwrap();
+    assert!(!generator.has_deferred_rank0_commit());
+}
+
+#[test]
+fn qwen_d5_shared_mlp_overlap_forks_before_router_and_saves_fused_vram() {
+    let router_pack = Directory::new();
+    super::router_cuda::write_mock_pack(&router_pack.0);
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+
+    // Validation: requires --moe-zero-copy-overlap and conflicts with --small-gemm triton.
+    let ctx_err = context();
+    assert!(matches!(
+        load_with(
+            &ctx_err,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                qwen_shared_mlp_overlap: true,
+                ..ExecutorOptions::default()
+            },
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--moe-zero-copy-overlap")
+    ));
+    assert!(matches!(
+        load_with(
+            &ctx_err,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                gemm: GemmBackend::MockCublas,
+                small_gemm: SmallGemm::Triton,
+                moe_zero_copy_overlap: true,
+                qwen_shared_mlp_overlap: true,
+                router_cuda_kernels: Some(router_pack.0.clone()),
+                ..ExecutorOptions::default()
+            },
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--small-gemm triton")
+    ));
+
+    // Baseline fused (`qwen_shared_mlp_overlap = false`): builds small_gemm_fused weight.
+    let ctx_base = context();
+    let base_exec = load_with(
+        &ctx_base,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Fused,
+            moe_zero_copy_overlap: true,
+            qwen_shared_mlp_overlap: false,
+            router_cuda_kernels: Some(router_pack.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(base_exec.tensors.contains_key(&fused_mlp_weight_name(0)));
+
+    // Wave D5 (`qwen_shared_mlp_overlap = true` with `--small-gemm fused`):
+    // skips building `small_gemm_fused`, allocates 0 B extra VRAM (saves fused weight + scratch),
+    // and forks `moe_aux` BEFORE `router` (`gate.weight`) runs on main stream.
+    let ctx = context();
+    let mut executor = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Fused,
+            moe_zero_copy_overlap: true,
+            qwen_shared_mlp_overlap: true,
+            router_cuda_kernels: Some(router_pack.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(!executor.tensors.contains_key(&fused_mlp_weight_name(0)));
+    assert_eq!(executor.scratch.small_gemm_fused.len(), 1);
+    assert!(executor.footprint.weights < base_exec.footprint.weights);
+    assert!(executor.footprint.step_scratch < base_exec.footprint.step_scratch);
+
+    let main_stream = executor.stream.raw_handle();
+    let aux = executor.moe_aux.as_ref().expect("moe_aux present");
+    let aux_stream = aux.stream.raw_handle();
+    let fork_event = aux.fork_event.raw_handle();
+    let join_event = aux.join_event.raw_handle();
+    let main_ws = executor.blas.as_ref().unwrap().1.address();
+    let aux_ws = executor.moe_aux_blas_workspace.as_ref().unwrap().address();
+
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    mock::clear_stream_log();
+    crate::cuda::cublaslt::mock::clear_calls();
+    executor.step(&[decode(request, 5)]).unwrap();
+
+    // Verify fork/join ordering in stream_log.
+    let log = mock::stream_log();
+    let fork_record = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Record {
+                stream: main_stream,
+                event: fork_event,
+            }
+        })
+        .expect("fork record on main");
+    let fork_wait = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Wait {
+                stream: aux_stream,
+                event: fork_event,
+            }
+        })
+        .expect("fork wait on aux");
+    let join_record = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Record {
+                stream: aux_stream,
+                event: join_event,
+            }
+        })
+        .expect("join record on aux");
+    let join_wait = log
+        .iter()
+        .position(|op| {
+            *op == mock::StreamOp::Wait {
+                stream: main_stream,
+                event: join_event,
+            }
+        })
+        .expect("join wait on main");
+    assert!(fork_record < fork_wait);
+    assert!(fork_wait < join_record);
+    assert!(join_record < join_wait);
+
+    // Verify `shared_gate_up`, `shared_down`, and `shared_gate` all run on `aux_stream`
+    // BEFORE `router` (`gate.weight`) is enqueued on `main_stream` (i.e. after fork!).
+    let router_out = executor.scratch.router_logits[0].address();
+    let shared_gate_up_out = executor.scratch.shared_gate_up.address();
+    let shared_down_out = executor.scratch.shared_output.address();
+    let shared_gate_out = executor.scratch.shared_gate.address();
+    let matmuls: Vec<(usize, u64, u64)> = crate::cuda::cublaslt::mock::calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            crate::cuda::cublaslt::mock::Call::Matmul {
+                stream,
+                workspace,
+                d,
+                ..
+            } => Some((stream, workspace, d)),
+            _ => None,
+        })
+        .collect();
+    let gate_up_pos = matmuls
+        .iter()
+        .position(|&(s, ws, d)| s == aux_stream && ws == aux_ws && d == shared_gate_up_out)
+        .expect("shared gate_up on aux_stream");
+    let down_pos = matmuls
+        .iter()
+        .position(|&(s, ws, d)| s == aux_stream && ws == aux_ws && d == shared_down_out)
+        .expect("shared down on aux_stream");
+    let gate_pos = matmuls
+        .iter()
+        .position(|&(s, ws, d)| s == aux_stream && ws == aux_ws && d == shared_gate_out)
+        .expect("shared gate on aux_stream");
+    let router_pos = matmuls
+        .iter()
+        .position(|&(s, ws, d)| s == main_stream && ws == main_ws && d == router_out)
+        .expect("BF16 router on main_stream");
+    assert!(gate_up_pos < down_pos && down_pos < gate_pos);
+    // In `launch_moe_zero_copy_overlap`, `aux_stream` shared work is enqueued right after fork
+    // and BEFORE `router` on `main_stream` so the GPU runs them concurrently.
+    assert!(
+        gate_up_pos < router_pos,
+        "shared gate_up must be enqueued on aux_stream after fork and before main router"
+    );
+
+    let launch_streams = mock::launch_streams();
+    assert!(launch_streams.contains(&("silu_and_mul_strided_bf16".to_owned(), aux_stream)));
+    assert!(launch_streams.contains(&("router_top10_cuda".to_owned(), main_stream)));
+    assert!(launch_streams.contains(&(
+        "moe_reduce_shared_gate_strided_bf16".to_owned(),
+        main_stream
+    )));
+}
+
+#[test]
+fn qwen_d5_int8_shared_and_ple_keep_router_bf16_and_use_n32_decode() {
+    let router_pack = Directory::new();
+    super::router_cuda::write_mock_pack(&router_pack.0);
+    let dense_d5_dir = marlin_dense_kernels_with_n32_decode();
+
+    // 2-layer (0..=1) package with PLE on layer 1 and real BF16 2D weight shapes so both
+    // MockCublas dimension checks and GPU Marlin BF16 row quantization run at true model sizes.
+    let mut tensors: Vec<_> = (0u32..=1)
+        .flat_map(|layer| {
+            TENSOR_SPECS.iter().map(move |spec| {
+                let real = spec.dtype == DType::Bf16
+                    && spec.shape.len() == 2
+                    && spec.name != "linear_attn.in_proj_qkvz.weight";
+                let shape = if real { spec.shape.to_vec() } else { vec![1] };
+                let width =
+                    spec.dtype.byte_width() as usize * shape.iter().product::<u64>() as usize;
+                (
+                    format!("layers.{layer}.{}", spec.name),
+                    spec.dtype,
+                    shape,
+                    vec![0; width],
+                )
+            })
+        })
+        .collect();
+    for (name, dtype, shape, payload) in ple_tensors() {
+        if name == "layers.1.ple.kv_proj.weight" {
+            let real_shape = vec![PLE_KV_WIDTH as u64, PLE_EMBED as u64];
+            let width = dtype.byte_width() as usize * PLE_KV_WIDTH * PLE_EMBED;
+            tensors.push((name, dtype, real_shape, vec![0; width]));
+        } else {
+            tensors.push((name, dtype, shape, payload));
+        }
+    }
+    let extra = vec![
+        "shape gdn_decode 0-1 1 16 4".to_owned(),
+        format!(
+            "host_tensor layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight fp8e4m3 16,160 row-major {PLE_TABLE_FILE} 0 2560 {}",
+            digest_hex(sha256(&ple_table()).as_bytes())
+        ),
+        "provenance layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight host-copy synthetic"
+            .to_owned(),
+    ];
+    let package = build_package(&tensors, &extra);
+
+    let directory = kernels();
+    let table = ple_directory();
+    let mut options = ple_options(&package, &table);
+    options.gemm = GemmBackend::MockCublas;
+    options.small_gemm = SmallGemm::Fused;
+    options.moe_zero_copy_overlap = true;
+    options.qwen_shared_mlp_overlap = true;
+    options.router_cuda_kernels = Some(router_pack.0.clone());
+    options.w8a16_backend = W8a16Backend::Marlin;
+    options.marlin_dense_kernels = Some(dense_d5_dir.0.clone());
+    options.marlin_dense_tiles = MarlinDenseTiles::Wide;
+    options.marlin_dense_fast_decode = true;
+    options.marlin_dense_n32_decode = true;
+    options.int8_projections = vec![Int8ProjectionFamily::Shared, Int8ProjectionFamily::Ple];
+    options.int8_projections_replace = true;
+
+    let ctx = context();
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+
+    // Both shared_expert.gate_up_proj and shared_expert.down_proj are quantized and replaced
+    // across every layer, while router (`gate.weight`) and `shared_expert_gate.weight` stay BF16.
+    for layer in [0u32, 1u32] {
+        for suffix in [
+            "mlp.shared_expert.gate_up_proj",
+            "mlp.shared_expert.down_proj",
+        ] {
+            let orig = format!("layers.{layer}.{suffix}.weight");
+            let repacked = format!("layers.{layer}.{suffix}.sm80_w8a16_q.marlin");
+            assert!(
+                !executor.tensors.contains_key(&orig),
+                "{orig} BF16 original must be dropped under --int8-projections-replace"
+            );
+            assert!(
+                executor.tensors.contains_key(&repacked),
+                "{repacked} must be installed"
+            );
+        }
+        assert!(
+            matches!(
+                executor
+                    .tensors
+                    .get(&format!("layers.{layer}.mlp.gate.weight")),
+                Some(TensorBuffer::Bf16(_))
+            ),
+            "layer {layer} router must remain strictly BF16"
+        );
+        assert!(
+            !executor
+                .tensors
+                .contains_key(&format!("layers.{layer}.mlp.gate.sm80_w8a16_q.marlin")),
+            "layer {layer} router must never be quantized"
+        );
+        assert!(matches!(
+            executor
+                .tensors
+                .get(&format!("layers.{layer}.mlp.shared_expert_gate.weight")),
+            Some(TensorBuffer::Bf16(_))
+        ));
+    }
+    // PLE `kv_proj` on layer 1 is quantized and replaced (N=12800 is an exact multiple of 128).
+    assert!(!executor.tensors.contains_key("layers.1.ple.kv_proj.weight"));
+    assert!(
+        executor
+            .tensors
+            .contains_key("layers.1.ple.kv_proj.sm80_w8a16_q.marlin")
+    );
+    assert!(
+        executor.scratch.int8_padded_output.is_none(),
+        "shared (1280, 2560) and ple (12800) are exact multiples of 128 -> zero padding scratch"
+    );
+
+    let main_stream = executor.stream.raw_handle();
+    let aux_stream = executor.moe_aux.as_ref().unwrap().stream.raw_handle();
+    let u8_addr = |name: &str| match executor.tensor(name).unwrap() {
+        TensorBuffer::U8(buf) => buf.address(),
+        _ => panic!("expected U8 Marlin weight for {name}"),
+    };
+    let gate_up_q0 = u8_addr("layers.0.mlp.shared_expert.gate_up_proj.sm80_w8a16_q.marlin");
+    let down_q0 = u8_addr("layers.0.mlp.shared_expert.down_proj.sm80_w8a16_q.marlin");
+    let ple_q1 = u8_addr("layers.1.ple.kv_proj.sm80_w8a16_q.marlin");
+    let router_out0 = executor.scratch.router_logits[0].address();
+
+    let request = executor.acquire().unwrap();
+    mock::clear_launches();
+    crate::cuda::cublaslt::mock::clear_calls();
+    executor.step(&[decode(request, 5)]).unwrap();
+
+    let launches = mock::launches();
+    let launch_streams = mock::launch_streams();
+    // Shared gate_up (N=1280 -> grid=40) and shared down (N=2560 -> grid=80) dispatch zero-lock
+    // Wave D5 N=32 kernel on aux_stream!
+    let gu_idx = launches
+        .iter()
+        .position(|l| l.arguments.get(1) == Some(&gate_up_q0))
+        .expect("shared gate_up Marlin dense launch");
+    assert_eq!(launches[gu_idx].name, "marlin_dense_u8_m8_k128_n32_t128_s3");
+    assert_eq!(launches[gu_idx].grid, [40, 1, 1]);
+    assert_eq!(launches[gu_idx].shared_memory_bytes, 24_768);
+    assert_eq!(launch_streams[gu_idx].1, aux_stream);
+
+    let dn_idx = launches
+        .iter()
+        .position(|l| l.arguments.get(1) == Some(&down_q0))
+        .expect("shared down Marlin dense launch");
+    assert_eq!(launches[dn_idx].name, "marlin_dense_u8_m8_k128_n32_t128_s3");
+    assert_eq!(launches[dn_idx].grid, [80, 1, 1]);
+    assert_eq!(launches[dn_idx].shared_memory_bytes, 24_768);
+    assert_eq!(launch_streams[dn_idx].1, aux_stream);
+
+    // PLE kv_proj (N=12800 -> grid=200) dispatches Wave Q18 k128_n64_t128_s3 on main_stream!
+    let ple_idx = launches
+        .iter()
+        .position(|l| l.arguments.get(1) == Some(&ple_q1))
+        .expect("PLE kv_proj Marlin dense launch");
+    assert_eq!(
+        launches[ple_idx].name,
+        "marlin_dense_u8_m8_k128_n64_t128_s3"
+    );
+    assert_eq!(launches[ple_idx].grid, [200, 1, 1]);
+    assert_eq!(launch_streams[ple_idx].1, main_stream);
+
+    // Router stays strictly BF16 cuBLASLt on main_stream.
+    let router_bf16 = crate::cuda::cublaslt::mock::calls()
+        .into_iter()
+        .any(|call| {
+            matches!(
+                call,
+                crate::cuda::cublaslt::mock::Call::Matmul { stream, d, .. }
+                    if stream == main_stream && d == router_out0
+            )
+        });
+    assert!(
+        router_bf16,
+        "router must execute as BF16 cuBLASLt on main_stream"
+    );
+}
+
+#[test]
+fn qwen_fused_mlp_tc_validates_zero_vram_and_dispatches_only_fused_mlp_m1_to_8() {
+    let package = package_with(|spec| {
+        spec.dtype == DType::Bf16
+            && spec.shape.len() == 2
+            && spec.name != "linear_attn.in_proj_qkvz.weight"
+    });
+    let directory = kernels();
+    let sg_dir = Directory::new();
+    small_gemm_cuda::write_mock_pack(&sg_dir.0);
+    let rc_dir = Directory::new();
+    router_cuda::write_mock_pack(&rc_dir.0);
+
+    mock::reset();
+    crate::cuda::cublaslt::mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+    // Validation errors: requires --small-gemm fused and --gemm cublas; kernels dir requires flag.
+    let err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Cublas,
+            qwen_fused_mlp_tc: true,
+            small_gemm_cuda_kernels: Some(sg_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("--small-gemm fused"), "{err}");
+
+    let err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Fused,
+            qwen_fused_mlp_tc: false,
+            small_gemm_cuda_kernels: Some(sg_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("--qwen-fused-mlp-tc"), "{err}");
+
+    // Baseline --small-gemm fused (OFF) vs --qwen-fused-mlp-tc (ON): exact 0 B VRAM delta!
+    let base_opts = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        small_gemm: SmallGemm::Fused,
+        moe_zero_copy_overlap: true,
+        router_cuda_kernels: Some(rc_dir.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let (baseline, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &base_opts,
+    )
+    .unwrap();
+    let (mut tc_executor, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            qwen_fused_mlp_tc: true,
+            small_gemm_cuda_kernels: Some(sg_dir.0.clone()),
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        tc_executor.footprint(),
+        baseline.footprint(),
+        "--qwen-fused-mlp-tc must add 0 B device VRAM"
+    );
+
+    let fused_weight_ptr = match tc_executor.tensor(&fused_mlp_weight_name(0)).unwrap() {
+        TensorBuffer::Bf16(buf) => buf.address(),
+        _ => panic!("expected BF16 fused_mlp weight"),
+    };
+    let fused_out_ptr = tc_executor.scratch.small_gemm_fused.address();
+
+    // Decode M = 1, 5 (generation) and M = 7, 8 (verify/prefill): dispatches
+    // wave-balanced bf16_gemm_tc_m8_n8_cuda ONLY on fused_mlp (N=1800 -> 225 CTAs)!
+    for (m, is_gen) in [(1u32, true), (5, true), (7, false), (8, false)] {
+        let req = tc_executor.acquire().unwrap();
+        mock::clear_launches();
+        crate::cuda::cublaslt::mock::clear_calls();
+        if is_gen {
+            tc_executor
+                .bench_step_generation(&[decode(req, m as usize)])
+                .unwrap();
+        } else {
+            tc_executor
+                .bench_step_prefill(&[decode(req, m as usize)])
+                .unwrap();
+        }
+
+        let tc_launches: Vec<_> = mock::launches()
+            .into_iter()
+            .filter(|l| l.name.starts_with("bf16_gemm_tc_m8_"))
+            .collect();
+        assert_eq!(
+            tc_launches.len(),
+            1,
+            "M={m}: expected exactly 1 bf16_gemm_tc_m8 launch (fused_mlp only)"
+        );
+        let launch = &tc_launches[0];
+        assert_eq!(launch.name, small_gemm_cuda::TC_M8_N8_KERNEL);
+        assert_eq!(launch.grid, [225, 1, 1]);
+        assert_eq!(launch.block, [128, 1, 1]);
+        assert_eq!(launch.shared_memory_bytes, 0);
+        assert_eq!(launch.arguments[1], fused_weight_ptr);
+        assert_eq!(launch.arguments[2], fused_out_ptr);
+        assert_eq!(
+            launch.arguments[3..],
+            [
+                m as u64,
+                FUSED_MLP_N as u64,
+                HIDDEN_SIZE as u64,
+                FUSED_MLP_N as u64
+            ]
+        );
+
+        // Verify cuBLASLt was NOT called for fused_mlp, while still called for other GEMMs.
+        let cublas_calls = crate::cuda::cublaslt::mock::calls();
+        assert!(
+            !cublas_calls.iter().any(|c| matches!(
+                c,
+                crate::cuda::cublaslt::mock::Call::Matmul { d, .. } if *d == fused_out_ptr
+            )),
+            "M={m}: fused_mlp must not also invoke cuBLASLt"
+        );
+        assert!(
+            cublas_calls
+                .iter()
+                .any(|c| matches!(c, crate::cuda::cublaslt::mock::Call::Matmul { .. })),
+            "M={m}: non-fused_mlp GEMMs must remain on cuBLASLt"
+        );
+        if is_gen {
+            tc_executor.commit(req, 0).unwrap();
+        }
+    }
+
+    // Prefill M = 16 (> 8): leaves fused_mlp 100% on cuBLASLt (zero bf16_gemm_tc_m8 launches)!
+    let req_prefill = tc_executor.acquire().unwrap();
+    mock::clear_launches();
+    crate::cuda::cublaslt::mock::clear_calls();
+    tc_executor
+        .bench_step_prefill(&[decode(req_prefill, 16)])
+        .unwrap();
+    assert!(
+        mock::launches()
+            .iter()
+            .all(|l| !l.name.starts_with("bf16_gemm_tc_m8_")),
+        "M=16 prefill must never invoke bf16_gemm_tc_m8"
+    );
+    assert!(
+        crate::cuda::cublaslt::mock::calls()
+            .iter()
+            .any(|c| matches!(
+                c,
+                crate::cuda::cublaslt::mock::Call::Matmul { d, .. } if *d == fused_out_ptr
+            )),
+        "M=16 prefill fused_mlp must dispatch on cuBLASLt"
+    );
+
+    // Non-zero-copy-overlap (`launch_fused_mlp`) path also dispatches bf16_gemm_tc_m8_n8_cuda at M <= 8.
+    let (mut standard_tc, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Fused,
+            qwen_fused_mlp_tc: true,
+            small_gemm_cuda_kernels: Some(sg_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let req2 = standard_tc.acquire().unwrap();
+    mock::clear_launches();
+    standard_tc
+        .bench_step_generation(&[decode(req2, 5)])
+        .unwrap();
+    let std_tc: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name == small_gemm_cuda::TC_M8_N8_KERNEL)
+        .collect();
+    assert_eq!(std_tc.len(), 1);
+    assert_eq!(std_tc[0].grid, [225, 1, 1]);
+    assert_eq!(
+        std_tc[0].arguments[3..],
+        [
+            5,
+            FUSED_MLP_N as u64,
+            HIDDEN_SIZE as u64,
+            FUSED_MLP_N as u64
+        ]
+    );
+}
+
+#[test]
+fn wave_d10d_batched_mtp_backend_pipelined_c1_adaptive_ema() {
+    use crate::serve::engine::{BatchBackend, BatchedMtpBackend, C1EmaBucket};
+
+    mock::reset();
+    let k8_layer0 = kernels_with_k8();
+    let k8_gdn_cuda = gdn_cuda_kernels_k8();
+    let qsa_dir = qsa_kernels();
+    let embed_dir = embedding_directory();
+    let r0_pkg = hybrid_package_through(23, true);
+    let r1_pkg = rank1_package();
+    let (glue_dir, glue_records) = mtp_glue_directory();
+    let mtp_pkg = mtp_package(&glue_records);
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+    let r0 = load_range(
+        ctx0,
+        &r0_pkg,
+        &k8_layer0,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(k8_gdn_cuda.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            ..ple_options(&r0_pkg, &embed_dir)
+        },
+    )
+    .unwrap();
+    let r1 = load_range(
+        ctx1,
+        &r1_pkg,
+        &k8_layer0,
+        &ExecutorOptions {
+            final_head: true,
+            head_multi: true,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(k8_gdn_cuda.0.clone()),
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let d_opts = ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        max_context: Some(256),
+        slots: Some(4),
+        max_decode_tokens: Some(8),
+        ..ple_options(&mtp_pkg, &glue_dir)
+    };
+    let d_host = d_opts.host_tensors.clone().unwrap();
+    let mut d_exec = load_range(ctx1, &mtp_pkg, &k8_layer0, &d_opts).unwrap();
+    d_exec
+        .install_shared_lm_head(r1.shared_lm_head().unwrap())
+        .unwrap();
+    let drafter = super::mtp::BatchedMtpDrafter::new(d_exec, d_host).unwrap();
+    let generator = generate::BatchedGenerator::new(r0, r1).unwrap();
+
+    let mut backend = BatchedMtpBackend::new(generator, drafter, 4)
+        .unwrap()
+        .with_c1_draft_count(Some(7))
+        .unwrap()
+        .with_c1_adaptive_ema(true)
+        .unwrap()
+        .with_pipeline_mtp(true);
+    assert!(backend.mtp_pipeline_enabled());
+    assert!(backend.variable_draft_lengths());
+
+    // Helper: queue rank-1 argmax rows that accept exactly `want_accept` of `drafts`.
+    let make_verify_rows = |drafts: &[i32], want_accept: usize| -> Vec<i32> {
+        let k = drafts.len();
+        let acc = want_accept.min(k);
+        let mut rows = vec![0i32; k + 1];
+        rows[..acc].copy_from_slice(&drafts[..acc]);
+        rows[acc] = if acc < k {
+            (drafts[acc] + 1) & 7
+        } else {
+            (drafts[k - 1] + 3) & 7
+        };
+        rows
+    };
+
+    // (a) + (b) Solo c1 on BatchedMtpBackend::mtp_round_pipelined (Wave D11c 2-bucket policy):
+    //     - Low acceptance (0..1) drives EMA High(7) -> Low(4) directly (no intermediate k=6).
+    //     - High acceptance (full 4 at Low) drives EMA Low(4) -> High(7) directly.
+    //     - Mid-pipeline bucket transitions ALWAYS verify each staged round with its OWN
+    //       in-flight `drafts.len()` and never mismatch draft vs verify count.
+    let slot_a = backend.admit().unwrap();
+    let (mut tok_a, mut drafts_a) = backend
+        .prefill_chunk_mtp(slot_a, &[1, 2, 3, 4], None, true)
+        .unwrap();
+    assert_eq!(drafts_a.len(), 7, "solo c1 prefill starts in High (k=7)");
+    assert_eq!(
+        backend.c1_ema_state(slot_a).unwrap().bucket(),
+        C1EmaBucket::High
+    );
+
+    let mut verified_lens = Vec::new();
+    let mut drafted_lens = Vec::new();
+
+    // 6 low-acceptance rounds (alternating 0 and 1): EMA drops directly High(7) -> Low(4).
+    for want_acc in [1usize, 0, 1, 0, 1, 0] {
+        let staged_len = drafts_a.len();
+        let fill = backend
+            .mtp_round_pipelined(&[(slot_a, i64::from(tok_a), drafts_a.clone())], &[])
+            .unwrap();
+        assert!(fill.is_empty(), "pipeline fill must stage solo slot");
+        assert!(backend.mtp_pipeline_pending());
+
+        let before = backend.stats();
+        let verify_rows = make_verify_rows(&drafts_a, want_acc);
+        queue_verify_argmax(backend.generator(), &verify_rows);
+        let out = backend
+            .mtp_round_pipelined(&[(slot_a, i64::from(tok_a), drafts_a.clone())], &[])
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, slot_a);
+        assert_eq!(out[0].1.accepted, want_acc);
+        let after = backend.stats();
+        // Verify exact staged draft length was verified (zero mid-pipeline mismatch).
+        assert_eq!(
+            (after.drafted_tokens - before.drafted_tokens) as usize,
+            staged_len,
+            "staged round must verify with its own in-flight draft count"
+        );
+        verified_lens.push(staged_len);
+        drafted_lens.push(out[0].1.next_drafts.len());
+        tok_a = *out[0].1.emitted.last().unwrap();
+        drafts_a = out[0].1.next_drafts.clone();
+    }
+    assert_eq!(
+        backend.c1_ema_state(slot_a).unwrap().bucket(),
+        C1EmaBucket::Low,
+        "sustained 0..1 acceptance on pipelined path must drop EMA to Low"
+    );
+    assert_eq!(
+        drafts_a.len(),
+        4,
+        "solo c1 must be drafting k=4 after dropping to Low"
+    );
+    assert!(
+        verified_lens.contains(&7) && !verified_lens.contains(&6),
+        "mid-pipeline drop must transition directly 7 -> 4 without k=6, verified={verified_lens:?}"
+    );
+    assert!(
+        drafted_lens.contains(&4) && !drafted_lens.contains(&6),
+        "drafted lengths must step down directly 7 -> 4, drafted={drafted_lens:?}"
+    );
+
+    // High-acceptance rounds: accept 4 at Low -> climbs directly to High (7).
+    for _ in 0..12 {
+        let staged_len = drafts_a.len();
+        let want_acc = staged_len; // 4 while Low, 7 once High
+        let fill = backend
+            .mtp_round_pipelined(&[(slot_a, i64::from(tok_a), drafts_a.clone())], &[])
+            .unwrap();
+        assert!(fill.is_empty());
+
+        let before = backend.stats();
+        let verify_rows = make_verify_rows(&drafts_a, want_acc);
+        queue_verify_argmax(backend.generator(), &verify_rows);
+        let out = backend
+            .mtp_round_pipelined(&[(slot_a, i64::from(tok_a), drafts_a.clone())], &[])
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1.accepted, want_acc);
+        let after = backend.stats();
+        assert_eq!(
+            (after.drafted_tokens - before.drafted_tokens) as usize,
+            staged_len,
+            "climbing round must verify with its own in-flight draft count"
+        );
+        verified_lens.push(staged_len);
+        drafted_lens.push(out[0].1.next_drafts.len());
+        tok_a = *out[0].1.emitted.last().unwrap();
+        drafts_a = out[0].1.next_drafts.clone();
+        if backend.c1_ema_state(slot_a).unwrap().bucket() == C1EmaBucket::High
+            && drafts_a.len() == 7
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        backend.c1_ema_state(slot_a).unwrap().bucket(),
+        C1EmaBucket::High,
+        "high acceptance on pipelined path must climb EMA back to High"
+    );
+    assert_eq!(drafts_a.len(), 7, "High bucket must restore k=7 drafts");
+    assert!(
+        verified_lens.contains(&4) && !verified_lens.contains(&6),
+        "2-bucket policy must verify k=4 while Low and never k=6, verified={verified_lens:?}"
+    );
+
+    // Verify mtp_pipeline_drain also observes EMA on solo c1, and fork/release reset EMA cleanly.
+    let fill = backend
+        .mtp_round_pipelined(&[(slot_a, i64::from(tok_a), drafts_a.clone())], &[])
+        .unwrap();
+    assert!(fill.is_empty());
+    let ema_before_drain = backend.c1_ema_state(slot_a).unwrap().ema();
+    let drain_rows = make_verify_rows(&drafts_a, 0);
+    queue_verify_argmax(backend.generator(), &drain_rows);
+    let drained = backend.mtp_pipeline_drain().unwrap();
+    assert_eq!(drained.len(), 1);
+    assert!(
+        backend.c1_ema_state(slot_a).unwrap().ema() < ema_before_drain,
+        "mtp_pipeline_drain must observe accepted count into c1_ema"
+    );
+    let slot_forked = backend.fork(slot_a).unwrap();
+    assert_eq!(
+        backend.c1_ema_state(slot_forked).unwrap().bucket(),
+        C1EmaBucket::High,
+        "fork must reset c1_ema to High"
+    );
+    assert_eq!(backend.c1_ema_state(slot_forked).unwrap().ema(), 4.0);
+    backend.release(slot_forked).unwrap();
+    backend.release(slot_a).unwrap();
+    assert!(
+        backend.c1_ema_state(slot_a).is_none(),
+        "release must clear c1_ema so next request starts fresh"
+    );
+
+    // Next solo request starts fresh in High (k=7).
+    let slot_fresh = backend.admit().unwrap();
+    assert_eq!(
+        backend.c1_ema_state(slot_fresh).unwrap().bucket(),
+        C1EmaBucket::High
+    );
+    let (_, fresh_drafts) = backend
+        .prefill_chunk_mtp(slot_fresh, &[2, 3, 4], None, true)
+        .unwrap();
+    assert_eq!(fresh_drafts.len(), 7);
+    backend.release(slot_fresh).unwrap();
+
+    // (c) c2+ concurrent requests stay untouched on draft_count == 4 even with mtp_pipeline + c1_adaptive_ema.
+    let slot_1 = backend.admit().unwrap();
+    let slot_2 = backend.admit().unwrap();
+    let (mut tok_1, mut drafts_1) = backend
+        .prefill_chunk_mtp(slot_1, &[1, 2, 3], None, true)
+        .unwrap();
+    let (mut tok_2, mut drafts_2) = backend
+        .prefill_chunk_mtp(slot_2, &[4, 5, 6], None, true)
+        .unwrap();
+    assert_eq!(drafts_1.len(), 4, "c2 prefill must stay on mtp=4");
+    assert_eq!(drafts_2.len(), 4, "c2 prefill must stay on mtp=4");
+
+    // Step 1: fill one group (either slot_1 or slot_2 depending on pipeline fill parity).
+    let fill = backend
+        .mtp_round_pipelined(
+            &[
+                (slot_1, i64::from(tok_1), drafts_1.clone()),
+                (slot_2, i64::from(tok_2), drafts_2.clone()),
+            ],
+            &[],
+        )
+        .unwrap();
+    assert!(fill.is_empty());
+
+    // Step 2 & Step 3: two concurrent steps finish both groups while keeping c2+ on draft_count=4.
+    let mut finished_slots = Vec::new();
+    for want_acc in [4usize, 0usize] {
+        let staged_drafts = if backend.mtp_pipeline_pending_contains(slot_1) {
+            &drafts_1
+        } else {
+            &drafts_2
+        };
+        queue_verify_argmax(
+            backend.generator(),
+            &make_verify_rows(staged_drafts, want_acc),
+        );
+        let out = backend
+            .mtp_round_pipelined(
+                &[
+                    (slot_1, i64::from(tok_1), drafts_1.clone()),
+                    (slot_2, i64::from(tok_2), drafts_2.clone()),
+                ],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].1.next_drafts.len(),
+            4,
+            "c2+ pipelined step must keep finished slot on draft_count=4"
+        );
+        finished_slots.push(out[0].0);
+        if out[0].0 == slot_1 {
+            tok_1 = *out[0].1.emitted.last().unwrap();
+            drafts_1 = out[0].1.next_drafts.clone();
+        } else {
+            assert_eq!(out[0].0, slot_2);
+            tok_2 = *out[0].1.emitted.last().unwrap();
+            drafts_2 = out[0].1.next_drafts.clone();
+        }
+    }
+    assert_ne!(
+        finished_slots[0], finished_slots[1],
+        "alternating pipeline steps must advance both groups"
+    );
+
+    // Drain remaining staged group and release both slots cleanly.
+    let staged_drafts = if backend.mtp_pipeline_pending_contains(slot_1) {
+        &drafts_1
+    } else {
+        &drafts_2
+    };
+    queue_verify_argmax(backend.generator(), &make_verify_rows(staged_drafts, 2));
+    let drained_c2 = backend.mtp_pipeline_drain().unwrap();
+    assert_eq!(drained_c2.len(), 1);
+    assert_eq!(drained_c2[0].1.next_drafts.len(), 4);
+    backend.release(slot_1).unwrap();
+    backend.release(slot_2).unwrap();
+}
+
+#[test]
+fn wave_d13b_batched_mtp_backend_c1_deep_drafts() {
+    use crate::serve::engine::{BatchBackend, BatchPrefillInput, BatchedMtpBackend};
+
+    mock::reset();
+    let k8_layer0 = kernels_with_k8();
+    let k8_gdn_cuda = gdn_cuda_kernels_k8();
+    let qsa_dir = qsa_kernels();
+    let embed_dir = embedding_directory();
+    let r0_pkg = hybrid_package_through(23, true);
+    let r1_pkg = rank1_package();
+    let (glue_dir, glue_records) = mtp_glue_directory();
+    let mtp_pkg = mtp_package(&glue_records);
+    let ctx0: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+    let ctx1: &'static Context =
+        Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+
+    let make_backend = |c1_drafts: Option<usize>,
+                        deep_drafts: Option<usize>,
+                        deep_context: usize|
+     -> Result<BatchedMtpBackend, String> {
+        let r0 = load_range(
+            ctx0,
+            &r0_pkg,
+            &k8_layer0,
+            &ExecutorOptions {
+                pipeline_payload: true,
+                gdn_kernels: GdnKernels::CudaWarp,
+                gdn_decode_fast: true,
+                gdn_cuda_kernels: Some(k8_gdn_cuda.0.clone()),
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                max_context: Some(256),
+                slots: Some(4),
+                max_decode_tokens: Some(8),
+                ..ple_options(&r0_pkg, &embed_dir)
+            },
+        )
+        .unwrap();
+        let r1 = load_range(
+            ctx1,
+            &r1_pkg,
+            &k8_layer0,
+            &ExecutorOptions {
+                final_head: true,
+                head_multi: true,
+                gdn_kernels: GdnKernels::CudaWarp,
+                gdn_decode_fast: true,
+                gdn_cuda_kernels: Some(k8_gdn_cuda.0.clone()),
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                max_context: Some(256),
+                slots: Some(4),
+                max_decode_tokens: Some(8),
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        let d_opts = ExecutorOptions {
+            mtp_head: true,
+            external_lm_head: true,
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            max_context: Some(256),
+            slots: Some(4),
+            max_decode_tokens: Some(8),
+            ..ple_options(&mtp_pkg, &glue_dir)
+        };
+        let d_host = d_opts.host_tensors.clone().unwrap();
+        let mut d_exec = load_range(ctx1, &mtp_pkg, &k8_layer0, &d_opts).unwrap();
+        d_exec
+            .install_shared_lm_head(r1.shared_lm_head().unwrap())
+            .unwrap();
+        let drafter = super::mtp::BatchedMtpDrafter::new(d_exec, d_host).unwrap();
+        let mut generator = generate::BatchedGenerator::new(r0, r1).unwrap();
+        generator.set_overlap_prefill(true).unwrap();
+
+        Ok(BatchedMtpBackend::new(generator, drafter, 4)?
+            .with_c1_draft_count(c1_drafts)?
+            .with_c1_deep_drafts(deep_drafts, deep_context)?
+            .with_pipeline_mtp(true))
+    };
+
+    // Builder validation: requires c1_draft_count, 1 <= deep <= c1, deep_context >= 1,
+    // and rejects combining with c1_adaptive_ema.
+    assert!(make_backend(None, Some(4), 24).is_err());
+    assert!(make_backend(Some(7), Some(0), 24).is_err());
+    assert!(make_backend(Some(6), Some(7), 24).is_err());
+    assert!(make_backend(Some(7), Some(4), 0).is_err());
+    assert!(
+        make_backend(Some(7), Some(4), 24)
+            .unwrap()
+            .with_c1_adaptive_ema(true)
+            .is_err()
+    );
+
+    let make_verify_rows = |drafts: &[i32], want_accept: usize| -> Vec<i32> {
+        let k = drafts.len();
+        let acc = want_accept.min(k);
+        let mut rows = vec![0i32; k + 1];
+        rows[..acc].copy_from_slice(&drafts[..acc]);
+        rows[acc] = if acc < k {
+            (drafts[acc] + 1) & 7
+        } else {
+            (drafts[k - 1] + 3) & 7
+        };
+        rows
+    };
+
+    let mut backend = make_backend(Some(7), Some(4), 24).unwrap();
+    assert!(backend.mtp_pipeline_enabled());
+    assert!(backend.prefill_overlap_enabled());
+    assert!(backend.variable_draft_lengths());
+
+    // (1) Short solo c1 (prompt=4 < 24): stays on c1_drafts=7 across prefill + pipelined decode,
+    //     then crosses threshold=24 mid-generation and transitions cleanly 7 -> 4 without
+    //     breaking in-flight PendingVerify::rows - 1!
+    let slot_short = backend.admit().unwrap();
+    let (mut tok_s, mut drafts_s) = backend
+        .prefill_chunk_mtp(slot_short, &[1, 2, 3, 4], None, true)
+        .unwrap();
+    assert_eq!(drafts_s.len(), 7, "short solo c1 prefill must draft k=7");
+
+    let mut verified_lens = Vec::new();
+    let mut drafted_lens = Vec::new();
+    // Run 6 pipelined rounds accepting 4 drafts (+1 bonus = 5 tokens/round):
+    // pos advances 4 -> 9 -> 14 -> 19 -> 24 -> 29 -> 34.
+    for _ in 0..6 {
+        let staged_len = drafts_s.len();
+        let want_acc = 4.min(staged_len);
+        let fill = backend
+            .mtp_round_pipelined(&[(slot_short, i64::from(tok_s), drafts_s.clone())], &[])
+            .unwrap();
+        assert!(fill.is_empty());
+        assert!(backend.mtp_pipeline_pending());
+
+        let before = backend.stats();
+        let verify_rows = make_verify_rows(&drafts_s, want_acc);
+        queue_verify_argmax(backend.generator(), &verify_rows);
+        let out = backend
+            .mtp_round_pipelined(&[(slot_short, i64::from(tok_s), drafts_s.clone())], &[])
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, slot_short);
+        assert_eq!(out[0].1.accepted, want_acc);
+        let after = backend.stats();
+        assert_eq!(
+            (after.drafted_tokens - before.drafted_tokens) as usize,
+            staged_len,
+            "mid-generation transition must verify exact staged PendingVerify::rows - 1"
+        );
+        verified_lens.push(staged_len);
+        drafted_lens.push(out[0].1.next_drafts.len());
+        tok_s = *out[0].1.emitted.last().unwrap();
+        drafts_s = out[0].1.next_drafts.clone();
+    }
+    assert_eq!(verified_lens[0], 7);
+    assert_eq!(verified_lens[1], 7);
+    assert_eq!(verified_lens[2], 7);
+    assert_eq!(
+        *drafted_lens.last().unwrap(),
+        4,
+        "after crossing threshold=24 solo c1 must draft k=4, got {drafted_lens:?}"
+    );
+    assert!(
+        verified_lens.contains(&7) && verified_lens.contains(&4),
+        "crossing run must verify both k=7 (before) and k=4 (after), got {verified_lens:?}"
+    );
+    let first_deep = drafted_lens
+        .iter()
+        .position(|&k| k == 4)
+        .expect("must transition to deep drafts k=4");
+    assert!(
+        drafted_lens[..first_deep].iter().all(|&k| k == 7)
+            && drafted_lens[first_deep..].iter().all(|&k| k == 4),
+        "transition must be monotonic 7 -> 4 with zero bouncing: {drafted_lens:?}"
+    );
+    backend.release(slot_short).unwrap();
+
+    // (2) Deep solo c1 (prompt=24 >= 24) via prefill_chunk_mtp:
+    //     immediately drafts k=4 right from post-prefill (ZERO wasted k=7 rounds!)
+    //     and stays on k=4 across pipelined decode + mtp_pipeline_drain.
+    let slot_deep = backend.admit().unwrap();
+    let deep_prompt: Vec<i64> = (1..=24).map(|i| (i % 7) + 1).collect();
+    let (mut tok_d, mut drafts_d) = backend
+        .prefill_chunk_mtp(slot_deep, &deep_prompt, None, true)
+        .unwrap();
+    assert_eq!(
+        drafts_d.len(),
+        4,
+        "deep solo c1 prefill_chunk_mtp must immediately draft k=4 (zero wasted k=7 rounds)"
+    );
+    for _ in 0..2 {
+        let fill = backend
+            .mtp_round_pipelined(&[(slot_deep, i64::from(tok_d), drafts_d.clone())], &[])
+            .unwrap();
+        assert!(fill.is_empty());
+        queue_verify_argmax(backend.generator(), &make_verify_rows(&drafts_d, 2));
+        let out = backend
+            .mtp_round_pipelined(&[(slot_deep, i64::from(tok_d), drafts_d.clone())], &[])
+            .unwrap();
+        assert_eq!(out[0].1.next_drafts.len(), 4);
+        tok_d = *out[0].1.emitted.last().unwrap();
+        drafts_d = out[0].1.next_drafts.clone();
+    }
+    let fill = backend
+        .mtp_round_pipelined(&[(slot_deep, i64::from(tok_d), drafts_d.clone())], &[])
+        .unwrap();
+    assert!(fill.is_empty());
+    queue_verify_argmax(backend.generator(), &make_verify_rows(&drafts_d, 1));
+    let drained_d = backend.mtp_pipeline_drain().unwrap();
+    assert_eq!(drained_d.len(), 1);
+    assert_eq!(
+        drained_d[0].1.next_drafts.len(),
+        4,
+        "deep solo c1 mtp_pipeline_drain must stay on k=4"
+    );
+    backend.release(slot_deep).unwrap();
+
+    // (3) Deep solo c1 via overlapped prefill (prefill_overlapped_with_hint + prefill_drain):
+    //     2 chunks of 14 tokens (total 28 >= 24) -> prefill_drain MUST immediately see
+    //     post-prefill pos=28 >= 24 and draft k=4 on round 1!
+    let slot_ov = backend.admit().unwrap();
+    let chunk0: Vec<i64> = (1..=14).map(|i| (i % 7) + 1).collect();
+    let chunk1: Vec<i64> = (15..=28).map(|i| (i % 7) + 1).collect();
+    backend
+        .prefill_overlapped_with_hint(
+            &[BatchPrefillInput {
+                slot: slot_ov,
+                token_ids: &chunk0,
+                next_first: Some(chunk1[0]),
+                want_drafts: false,
+            }],
+            false,
+            Some((slot_ov, &chunk1)),
+        )
+        .unwrap();
+    backend
+        .prefill_overlapped_with_hint(
+            &[BatchPrefillInput {
+                slot: slot_ov,
+                token_ids: &chunk1,
+                next_first: None,
+                want_drafts: true,
+            }],
+            false,
+            None,
+        )
+        .unwrap();
+    let ov_outcomes = backend.prefill_drain().unwrap();
+    assert_eq!(ov_outcomes.len(), 1);
+    assert_eq!(
+        ov_outcomes[0].drafts.len(),
+        4,
+        "overlapped prefill_drain on deep solo c1 must immediately draft k=4 with zero wasted k=7 rounds"
+    );
+    backend.release(slot_ov).unwrap();
+
+    // (4) c2+ stays 100% untouched on draft_count=4 (use deep_drafts=3 != 4 != 7 to prove
+    //     c2+ ignores both c1_drafts=7 and c1_deep_drafts=3 at short AND deep positions!).
+    let mut backend_c2 = make_backend(Some(7), Some(3), 16).unwrap();
+    let slot_1 = backend_c2.admit().unwrap();
+    let slot_2 = backend_c2.admit().unwrap();
+    let short_p = [1i64, 2, 3, 4];
+    let deep_p: Vec<i64> = (1..=20).map(|i| (i % 7) + 1).collect();
+    let (mut tok_1, mut drafts_1) = backend_c2
+        .prefill_chunk_mtp(slot_1, &short_p, None, true)
+        .unwrap();
+    let (mut tok_2, mut drafts_2) = backend_c2
+        .prefill_chunk_mtp(slot_2, &deep_p, None, true)
+        .unwrap();
+    assert_eq!(drafts_1.len(), 4, "c2 short prefill must stay on mtp=4");
+    assert_eq!(drafts_2.len(), 4, "c2 deep prefill must stay on mtp=4");
+
+    let fill = backend_c2
+        .mtp_round_pipelined(
+            &[
+                (slot_1, i64::from(tok_1), drafts_1.clone()),
+                (slot_2, i64::from(tok_2), drafts_2.clone()),
+            ],
+            &[],
+        )
+        .unwrap();
+    assert!(fill.is_empty());
+    for want_acc in [3usize, 1usize] {
+        let staged = if backend_c2.mtp_pipeline_pending_contains(slot_1) {
+            &drafts_1
+        } else {
+            &drafts_2
+        };
+        queue_verify_argmax(backend_c2.generator(), &make_verify_rows(staged, want_acc));
+        let out = backend_c2
+            .mtp_round_pipelined(
+                &[
+                    (slot_1, i64::from(tok_1), drafts_1.clone()),
+                    (slot_2, i64::from(tok_2), drafts_2.clone()),
+                ],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].1.next_drafts.len(),
+            4,
+            "c2+ pipelined step must stay untouched on draft_count=4"
+        );
+        if out[0].0 == slot_1 {
+            tok_1 = *out[0].1.emitted.last().unwrap();
+            drafts_1 = out[0].1.next_drafts.clone();
+        } else {
+            assert_eq!(out[0].0, slot_2);
+            tok_2 = *out[0].1.emitted.last().unwrap();
+            drafts_2 = out[0].1.next_drafts.clone();
+        }
+    }
+    let staged = if backend_c2.mtp_pipeline_pending_contains(slot_1) {
+        &drafts_1
+    } else {
+        &drafts_2
+    };
+    queue_verify_argmax(backend_c2.generator(), &make_verify_rows(staged, 2));
+    let drained_c2 = backend_c2.mtp_pipeline_drain().unwrap();
+    assert_eq!(drained_c2.len(), 1);
+    assert_eq!(drained_c2[0].1.next_drafts.len(), 4);
+    backend_c2.release(slot_1).unwrap();
+    backend_c2.release(slot_2).unwrap();
+}
+
+#[test]
+fn qwen_hc_cuda_v5_dispatches_m1_5_stream_fused_m6_8_repacked_split_and_m9_16_repacked() {
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let hc_dir = Directory::new();
+    super::hc_cuda::write_mock_pack(&hc_dir.0);
+    let dense_quant_dir = marlin_dense_kernels_with_quantizer();
+
+    let ctx_v5 = context();
+    let mut v5_exec = load_with(
+        &ctx_v5,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            hc_kernels: HcKernels::FusedExact,
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            qwen_hc_cuda: QwenHcCudaMode::W8a16,
+            qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+            qwen_hc_cuda_v5: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let req_v5 = v5_exec.acquire().unwrap();
+    v5_exec.initialize_fresh(req_v5).unwrap();
+
+    // M = 1, 5: 2-kernel stream-fused combine_norm_down_w8a16_repacked_m8 + hc_up_v2
+    // (non-null staged injection handoff for N=336).
+    for m in [1usize, 5] {
+        mock::clear_launches();
+        let _ = v5_exec.bench_step_generation(&[decode(req_v5, m)]).unwrap();
+        let launches = mock::launches();
+        assert_eq!(
+            launches
+                .iter()
+                .filter(|l| l.name == hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL)
+                .count(),
+            2,
+            "M={m}: expected 2 stream-fused v5 combine_norm+down launches"
+        );
+        let up_v2: Vec<_> = launches
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL)
+            .collect();
+        assert_eq!(up_v2.len(), 2, "M={m}: expected 2 hc_up_v2 launches");
+        for up in &up_v2 {
+            assert_ne!(
+                up.arguments[5], 0,
+                "M={m}: stream-fused v5 must pass staged_injection"
+            );
+            assert_ne!(
+                up.arguments[6], 0,
+                "M={m}: stream-fused v5 must pass injection_out"
+            );
+            assert_eq!(up.arguments[7], m as u64);
+        }
+        assert!(
+            !launches.iter().any(|l| {
+                l.name == hc_cuda::COMBINE_NORM_KERNEL
+                    || l.name == hc_cuda::DOWN_W8A16_FUSED_KERNEL
+                    || l.name == hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL
+                    || l.name == hc_cuda::UP_GATED_MIX_W8A16_KERNEL
+                    || l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL
+            }),
+            "M={m}: must stay exclusively on 2-kernel stream-fused v5 path"
+        );
+        v5_exec.commit(req_v5, m - 1).unwrap();
+    }
+
+    // M = 6, 7, 8: hc_combine_norm_cuda + hc_down_w8a16_repacked_fused_cuda + hc_up_v2
+    // (null staged_injection/injection_out on hc_up_v2 so pending_injection is preserved).
+    for m in [6usize, 7, 8] {
+        mock::clear_launches();
+        let _ = v5_exec
+            .step_generation_prefill_timed(&[decode(req_v5, m)])
+            .unwrap();
+        let launches = mock::launches();
+        assert_eq!(
+            launches
+                .iter()
+                .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+                .count(),
+            2,
+            "M={m}: expected 2 hc_combine_norm_cuda launches"
+        );
+        assert_eq!(
+            launches
+                .iter()
+                .filter(|l| l.name == hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL)
+                .count(),
+            2,
+            "M={m}: expected 2 hc_down_w8a16_repacked_fused_cuda launches"
+        );
+        let up_v2: Vec<_> = launches
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL)
+            .collect();
+        assert_eq!(up_v2.len(), 2, "M={m}: expected 2 hc_up_v2 launches");
+        for up in &up_v2 {
+            assert_eq!(
+                up.arguments[5], 0,
+                "M={m}: repacked split v5 must pass null staged_injection"
+            );
+            assert_eq!(
+                up.arguments[6], 0,
+                "M={m}: repacked split v5 must pass null injection_out"
+            );
+            assert_eq!(up.arguments[7], m as u64);
+        }
+        assert!(
+            !launches.iter().any(|l| {
+                l.name == hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL
+                    || l.name == hc_cuda::DOWN_W8A16_FUSED_KERNEL
+                    || l.name == hc_cuda::UP_GATED_MIX_W8A16_KERNEL
+                    || l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL
+            }),
+            "M={m}: must stay exclusively on repacked split + hc_up_v2 path"
+        );
+        v5_exec.commit(req_v5, m - 1).unwrap();
+    }
+
+    // M = 9, 12, 16: hc_combine_norm_cuda + hc_down_w8a16_repacked_fused_cuda + hc_up_repacked.
+    for m in [9usize, 12, 16] {
+        mock::clear_launches();
+        let _ = v5_exec
+            .step_generation_prefill_timed(&[decode(req_v5, m)])
+            .unwrap();
+        let launches = mock::launches();
+        assert_eq!(
+            launches
+                .iter()
+                .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+                .count(),
+            2,
+            "M={m}: expected 2 hc_combine_norm_cuda launches"
+        );
+        assert_eq!(
+            launches
+                .iter()
+                .filter(|l| l.name == hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL)
+                .count(),
+            2,
+            "M={m}: expected 2 hc_down_w8a16_repacked_fused_cuda launches"
+        );
+        assert_eq!(
+            launches
+                .iter()
+                .filter(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL)
+                .count(),
+            2,
+            "M={m}: expected 2 hc_up_gated_mix_w8a16_repacked_cuda launches"
+        );
+        assert!(
+            !launches.iter().any(|l| {
+                l.name == hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL
+                    || l.name == hc_cuda::DOWN_W8A16_FUSED_KERNEL
+                    || l.name == hc_cuda::UP_GATED_MIX_W8A16_KERNEL
+                    || l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL
+            }),
+            "M={m}: must stay exclusively on repacked 3-kernel M=9..=16 path"
+        );
+        v5_exec.commit(req_v5, m - 1).unwrap();
+    }
+    drop(v5_exec);
+    drop(ctx_v5);
+
+    // qwen_hc_cuda_v5 == false (v4 with qwen_hc_up_repacked=true) remains 100% untouched at M=1,5,7,8,12.
+    let ctx_v4 = context();
+    let mut v4_exec = load_with(
+        &ctx_v4,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gemm: GemmBackend::MockCublas,
+            hc_kernels: HcKernels::FusedExact,
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+            qwen_hc_cuda: QwenHcCudaMode::W8a16,
+            qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+            qwen_hc_up_repacked: true,
+            qwen_hc_cuda_v5: false,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let req_v4 = v4_exec.acquire().unwrap();
+    v4_exec.initialize_fresh(req_v4).unwrap();
+    for m in [1usize, 5, 7, 8, 12] {
+        mock::clear_launches();
+        if m <= 5 {
+            let _ = v4_exec.bench_step_generation(&[decode(req_v4, m)]).unwrap();
+        } else {
+            let _ = v4_exec
+                .step_generation_prefill_timed(&[decode(req_v4, m)])
+                .unwrap();
+        }
+        let launches = mock::launches();
+        assert_eq!(
+            launches
+                .iter()
+                .filter(|l| l.name == hc_cuda::COMBINE_NORM_KERNEL)
+                .count(),
+            2
+        );
+        assert_eq!(
+            launches
+                .iter()
+                .filter(|l| l.name == hc_cuda::DOWN_W8A16_FUSED_KERNEL)
+                .count(),
+            2
+        );
+        assert_eq!(
+            launches
+                .iter()
+                .filter(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL)
+                .count(),
+            2
+        );
+        assert!(
+            !launches.iter().any(|l| {
+                l.name == hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL
+                    || l.name == hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL
+                    || l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL
+            }),
+            "M={m}: qwen_hc_cuda_v5=false must never launch any v5 kernel"
+        );
+        v4_exec.commit(req_v4, m - 1).unwrap();
+    }
 }
 mod parallel_qsa;
 mod sampling;

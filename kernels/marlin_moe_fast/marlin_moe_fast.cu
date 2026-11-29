@@ -47,6 +47,13 @@ MARLIN_NVFP4_TILE(marlin_nvfp4_fast_m16_k64_n256_t128_s3_swiglu, 128, 16, 4, fal
 MARLIN_NVFP4_TILE_M(marlin_nvfp4_fast_m32_k64_n128_t128_s3_swiglu, 128, 2, 8, 4, false, 3, true)
 MARLIN_NVFP4_TILE_M(marlin_nvfp4_fast_m32_k64_n256_t128_s3_swiglu, 128, 2, 16, 4, false, 3, true)
 
+// Wave D1 (Q41): Persistent zero-lock data-parallel m8 Tensor-Core tiles
+// (zero Stream-K spin-locks, zero C_tmp global traffic, zero thread_block_reduce).
+MARLIN_NVFP4_DP_TILE(marlin_nvfp4_fast_m8_k64_n128_t64_s3, 64, 8, 4, true, 3, false)
+MARLIN_NVFP4_DP_TILE(marlin_nvfp4_fast_m8_k64_n128_t64_s3_swiglu, 64, 8, 4, true, 3, true)
+MARLIN_NVFP4_DP_TILE(marlin_nvfp4_fast_m8_k64_n64_t32_s3, 32, 4, 4, true, 3, false)
+MARLIN_NVFP4_DP_TILE(marlin_nvfp4_fast_m8_k64_n64_t32_s3_swiglu, 32, 4, 4, true, 3, true)
+
 #define MARLIN_MOE_M64
 #include "marlin_template.h"
 #undef MARLIN_MOE_M64

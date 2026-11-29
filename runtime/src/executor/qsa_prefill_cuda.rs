@@ -28,6 +28,7 @@ pub(crate) const MERGE_KERNEL: &str = "qsa_prefill_attn_merge_cuda";
 pub(crate) const KERNEL_NAMES: [&str; 3] = [DIRECT_KERNEL, SPLIT_KERNEL, MERGE_KERNEL];
 
 pub(crate) const BN: u32 = 32;
+pub(crate) const CUDA_MAX_SPLITS: u32 = 32;
 
 /// Minimum `step.max_position` for `--qsa-decode-cuda` dispatch.
 ///
@@ -69,10 +70,10 @@ const MERGE_ARGS: &[(&str, &str)] = &[
 /// Optional split-K override for `--qsa-decode-cuda` (`--qsa-decode-cuda-splits`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum QsaDecodeCudaSplits {
-    /// Static wave-balanced power-of-two heuristic (`decode_splits(m, sm_count)`).
+    /// Static wave-balanced power-of-two heuristic (`decode_splits` / `decode_splits_v2`).
     #[default]
     Auto,
-    /// Fixed static split count (`1`, `2`, `4`, `8`, or `16`).
+    /// Fixed static split count (`1`, `2`, `4`, `8`, `16`, or `32`).
     Fixed(u32),
 }
 
@@ -85,37 +86,69 @@ impl QsaDecodeCudaSplits {
             "4" => Ok(Self::Fixed(4)),
             "8" => Ok(Self::Fixed(8)),
             "16" => Ok(Self::Fixed(16)),
-            _ => Err("--qsa-decode-cuda-splits must be auto, 1, 2, 4, 8 or 16".to_owned()),
+            "32" => Ok(Self::Fixed(32)),
+            _ => Err("--qsa-decode-cuda-splits must be auto, 1, 2, 4, 8, 16 or 32".to_owned()),
         }
     }
 
     pub(crate) fn validate(self) -> Result<(), ExecutorError> {
         match self {
-            Self::Auto | Self::Fixed(1 | 2 | 4 | 8 | 16) => Ok(()),
+            Self::Auto | Self::Fixed(1 | 2 | 4 | 8 | 16 | 32) => Ok(()),
             Self::Fixed(_) => Err(ExecutorError::Manifest(
-                "--qsa-decode-cuda-splits must be auto, 1, 2, 4, 8 or 16".to_owned(),
+                "--qsa-decode-cuda-splits must be auto, 1, 2, 4, 8, 16 or 32".to_owned(),
             )),
         }
     }
 
     pub fn resolve(self, tokens: u32, sm_count: u32) -> u32 {
+        self.resolve_with_v2(tokens, sm_count, false, CUDA_MAX_SPLITS)
+    }
+
+    pub fn resolve_with_v2(self, tokens: u32, sm_count: u32, v2: bool, max_splits: u32) -> u32 {
+        let max_s = max_splits.clamp(1, CUDA_MAX_SPLITS);
         match self {
-            Self::Auto => decode_splits(tokens, sm_count),
-            Self::Fixed(splits) => splits.clamp(1, qsa::MAX_SPLITS),
+            Self::Auto if v2 => decode_splits_v2(tokens, sm_count, max_s),
+            Self::Auto => decode_splits(tokens, sm_count).min(max_s),
+            Self::Fixed(splits) => splits.clamp(1, max_s),
         }
     }
 }
 
-/// Caps a `--qsa-decode-cuda` split-K factor so `tokens * splits <= partial_slots`.
+/// Caps a `--qsa-decode-cuda` split-K factor so `tokens * splits <= partial_slots`
+/// and `splits <= max_splits` (pack `MAX_SPLITS`, `16` legacy or `32` Wave D3).
 ///
 /// Under `--qwen-slim-scratch` with extended decode (`16 slots * 8 tokens = 128`
 /// rows and `partial_slots = 1280`), `--qsa-decode-cuda-splits 16` would otherwise
 /// launch `128 * 16 = 2048 > 1280` partial slots and write OOB into `partial_out`
 /// and `partial_lse`. Both `qsa_prefill_attn_split_cuda` and
-/// `qsa_prefill_attn_merge_cuda` accept any integer split count in `1..=MAX_SPLITS`.
-pub(crate) fn capped_decode_cuda_splits(raw_splits: u32, tokens: u32, partial_slots: usize) -> u32 {
-    let cap = (partial_slots / (tokens.max(1) as usize)).clamp(1, qsa::MAX_SPLITS as usize) as u32;
-    raw_splits.clamp(1, qsa::MAX_SPLITS).min(cap)
+/// `qsa_prefill_attn_merge_cuda` accept any integer split count in `1..=max_splits`.
+pub(crate) fn capped_decode_cuda_splits(
+    raw_splits: u32,
+    tokens: u32,
+    partial_slots: usize,
+    max_splits: u32,
+) -> u32 {
+    let max_s = max_splits.clamp(1, CUDA_MAX_SPLITS);
+    let cap = (partial_slots / (tokens.max(1) as usize)).clamp(1, max_s as usize) as u32;
+    raw_splits.clamp(1, max_s).min(cap)
+}
+
+/// Wave D3 (`--qsa-decode-splits-v2`): balanced split-K heuristic for deep-context
+/// QSA decode on GA100 (74 SMs):
+/// - `tokens == 1`      -> `32` splits (`64/74` SMs = `86%`, vs `16/74` at `8` splits)
+/// - `2 <= tokens <= 8` -> `16` splits (`224` CTAs = `3.03x74` balanced waves at `M=7`)
+/// - `tokens > 8`       -> identical to [`decode_splits`]
+///
+/// Clamped to `1..=max_splits` so legacy `MAX_SPLITS = 16` packs cleanly clamp at `16`.
+pub fn decode_splits_v2(tokens: u32, sm_count: u32, max_splits: u32) -> u32 {
+    let tokens = tokens.max(1);
+    let max_s = max_splits.clamp(1, CUDA_MAX_SPLITS);
+    let raw = match tokens {
+        1 => 32,
+        2..=8 => 16,
+        _ => decode_splits(tokens, sm_count),
+    };
+    raw.clamp(1, max_s)
 }
 
 /// Static, CUDA-graph-safe split-K factor for QSA decode attention (`--qsa-decode-cuda`).
@@ -201,6 +234,7 @@ pub(crate) struct QsaPrefillCudaBackend<'ctx> {
     specs: HashMap<String, KernelSpec>,
     functions: HashMap<String, Function<'ctx>>,
     sm_count: u32,
+    max_splits: u32,
 }
 
 impl<'ctx> QsaPrefillCudaBackend<'ctx> {
@@ -258,19 +292,34 @@ impl<'ctx> QsaPrefillCudaBackend<'ctx> {
         }
 
         let sm_count = ctx.multi_processor_count()?.max(1) as u32;
+        let max_splits = specs[MERGE_KERNEL]
+            .constexprs
+            .get("MAX_SPLITS")
+            .copied()
+            .unwrap_or(qsa::MAX_SPLITS);
         Ok(Self {
             specs,
             functions,
             sm_count,
+            max_splits,
         })
+    }
+
+    pub fn max_splits(&self) -> u32 {
+        self.max_splits
     }
 
     pub fn prefill_splits(&self, tokens: u32, max_position: u32) -> u32 {
         prefill_splits(tokens, max_position, self.sm_count)
     }
 
+    #[cfg(test)]
     pub fn decode_splits(&self, tokens: u32, mode: QsaDecodeCudaSplits) -> u32 {
-        mode.resolve(tokens, self.sm_count)
+        self.decode_splits_with_v2(tokens, mode, false)
+    }
+
+    pub fn decode_splits_with_v2(&self, tokens: u32, mode: QsaDecodeCudaSplits, v2: bool) -> u32 {
+        mode.resolve_with_v2(tokens, self.sm_count, v2, self.max_splits)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -420,10 +469,18 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             spec.name
         )));
     }
-    let expected_constexprs: BTreeMap<String, u32> = expected_consts
+    let mut expected_constexprs: BTreeMap<String, u32> = expected_consts
         .iter()
         .map(|&(name, value)| (name.to_owned(), value))
         .collect();
+    if spec.name == MERGE_KERNEL
+        && matches!(
+            spec.constexprs.get("MAX_SPLITS").copied(),
+            Some(v) if v == qsa::MAX_SPLITS || v == CUDA_MAX_SPLITS
+        )
+    {
+        expected_constexprs.insert("MAX_SPLITS".to_owned(), spec.constexprs["MAX_SPLITS"]);
+    }
     if spec.constexprs != expected_constexprs {
         return Err(ExecutorError::Manifest(format!(
             "invalid qsa_prefill_cuda constexprs for {}: expected {expected_constexprs:?}, got {:?}",
@@ -435,6 +492,16 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack(directory: &Path) {
+    write_mock_pack_with_max_splits(directory, CUDA_MAX_SPLITS);
+}
+
+#[cfg(test)]
+pub(crate) fn write_mock_pack_legacy_16(directory: &Path) {
+    write_mock_pack_with_max_splits(directory, qsa::MAX_SPLITS);
+}
+
+#[cfg(test)]
+fn write_mock_pack_with_max_splits(directory: &Path, max_splits: u32) {
     use std::fmt::Write as _;
 
     std::fs::create_dir_all(directory).unwrap();
@@ -455,7 +522,7 @@ pub(crate) fn write_mock_pack(directory: &Path) {
         ("HEADS", qsa::NUM_HEADS as u32),
         ("D", qsa::HEAD_DIM as u32),
         ("QKV_STRIDE", qsa::QKV_INDEX_ROWS as u32),
-        ("MAX_SPLITS", qsa::MAX_SPLITS),
+        ("MAX_SPLITS", max_splits),
     ];
 
     let entries = [
@@ -569,7 +636,14 @@ mod tests {
             QsaDecodeCudaSplits::parse("auto").unwrap(),
             QsaDecodeCudaSplits::Auto
         );
-        for (raw, expected) in [("1", 1), ("2", 2), ("4", 4), ("8", 8), ("16", 16)] {
+        for (raw, expected) in [
+            ("1", 1),
+            ("2", 2),
+            ("4", 4),
+            ("8", 8),
+            ("16", 16),
+            ("32", 32),
+        ] {
             let parsed = QsaDecodeCudaSplits::parse(raw).unwrap();
             assert_eq!(parsed, QsaDecodeCudaSplits::Fixed(expected));
             assert!(parsed.validate().is_ok());
@@ -579,26 +653,50 @@ mod tests {
         assert_eq!(QsaDecodeCudaSplits::Auto.resolve(5, 74), 8);
         assert_eq!(QsaDecodeCudaSplits::Auto.resolve(40, 74), 8);
         assert_eq!(QsaDecodeCudaSplits::Auto.resolve(80, 74), 4);
-        for bad in ["", "0", "3", "5", "6", "12", "32", "default"] {
+        // Wave D3: v2 balanced decode splits (M=1 -> 32, M=2..=8 -> 16, M>8 -> v1) and legacy clamp.
+        assert_eq!(decode_splits_v2(1, 74, CUDA_MAX_SPLITS), 32);
+        assert_eq!(decode_splits_v2(1, 74, qsa::MAX_SPLITS), 16);
+        for m in 2..=8 {
+            assert_eq!(decode_splits_v2(m, 74, CUDA_MAX_SPLITS), 16, "m={m}");
+            assert_eq!(decode_splits_v2(m, 74, qsa::MAX_SPLITS), 16, "m={m}");
+        }
+        assert_eq!(decode_splits_v2(9, 74, CUDA_MAX_SPLITS), 8);
+        assert_eq!(decode_splits_v2(40, 74, CUDA_MAX_SPLITS), 8);
+        assert_eq!(decode_splits_v2(41, 74, CUDA_MAX_SPLITS), 4);
+        assert_eq!(decode_splits_v2(80, 74, CUDA_MAX_SPLITS), 4);
+        for bad in ["", "0", "3", "5", "6", "12", "64", "default"] {
             assert!(QsaDecodeCudaSplits::parse(bad).is_err(), "bad={bad}");
         }
         assert!(QsaDecodeCudaSplits::Fixed(0).validate().is_err());
         assert!(QsaDecodeCudaSplits::Fixed(3).validate().is_err());
-        assert!(QsaDecodeCudaSplits::Fixed(32).validate().is_err());
+        assert!(QsaDecodeCudaSplits::Fixed(64).validate().is_err());
     }
 
     #[test]
     fn capped_decode_cuda_splits_respects_partial_slots_budget() {
         // Slim scratch with 16 slots x 8 tokens = 128 rows has partial_slots = 1280.
-        assert_eq!(capped_decode_cuda_splits(16, 128, 1280), 10);
-        assert_eq!(capped_decode_cuda_splits(8, 128, 1280), 8);
-        assert_eq!(capped_decode_cuda_splits(4, 128, 1280), 4);
-        assert_eq!(capped_decode_cuda_splits(16, 80, 1280), 16);
-        assert_eq!(capped_decode_cuda_splits(16, 640, 1280), 2);
-        assert_eq!(capped_decode_cuda_splits(16, 1280, 1280), 1);
-        assert_eq!(capped_decode_cuda_splits(16, 2000, 1280), 1);
+        assert_eq!(
+            capped_decode_cuda_splits(16, 128, 1280, CUDA_MAX_SPLITS),
+            10
+        );
+        assert_eq!(capped_decode_cuda_splits(8, 128, 1280, CUDA_MAX_SPLITS), 8);
+        assert_eq!(capped_decode_cuda_splits(4, 128, 1280, CUDA_MAX_SPLITS), 4);
+        assert_eq!(capped_decode_cuda_splits(16, 80, 1280, CUDA_MAX_SPLITS), 16);
+        assert_eq!(capped_decode_cuda_splits(32, 1, 1280, CUDA_MAX_SPLITS), 32);
+        assert_eq!(capped_decode_cuda_splits(32, 1, 1280, qsa::MAX_SPLITS), 16);
+        assert_eq!(capped_decode_cuda_splits(32, 1, 20, CUDA_MAX_SPLITS), 20);
+        assert_eq!(capped_decode_cuda_splits(16, 7, 1280, CUDA_MAX_SPLITS), 16);
+        assert_eq!(capped_decode_cuda_splits(16, 640, 1280, CUDA_MAX_SPLITS), 2);
+        assert_eq!(
+            capped_decode_cuda_splits(16, 1280, 1280, CUDA_MAX_SPLITS),
+            1
+        );
+        assert_eq!(
+            capped_decode_cuda_splits(16, 2000, 1280, CUDA_MAX_SPLITS),
+            1
+        );
         // Zero tokens clamps denominator to 1 safely.
-        assert_eq!(capped_decode_cuda_splits(16, 0, 1280), 16);
+        assert_eq!(capped_decode_cuda_splits(32, 0, 1280, CUDA_MAX_SPLITS), 32);
     }
 
     #[test]
@@ -626,10 +724,33 @@ mod tests {
         let err = QsaPrefillCudaBackend::load(&ctx, &missing.0).err().unwrap();
         assert!(matches!(err, ExecutorError::Io { .. }), "{err}");
 
-        // Valid pack loads and dispatches direct, split, and merge kernels.
+        // Valid pack loads with MAX_SPLITS=32 and dispatches direct, split, and merge kernels.
         let valid = TempDir::new("valid");
         write_mock_pack(&valid.0);
         let backend = QsaPrefillCudaBackend::load(&ctx, &valid.0).unwrap();
+        assert_eq!(backend.max_splits(), CUDA_MAX_SPLITS);
+        assert_eq!(
+            backend.decode_splits_with_v2(1, QsaDecodeCudaSplits::Auto, true),
+            32
+        );
+        assert_eq!(
+            backend.decode_splits_with_v2(7, QsaDecodeCudaSplits::Auto, true),
+            16
+        );
+
+        // Legacy MAX_SPLITS=16 pack loads cleanly and clamps v2 M=1 to 16.
+        let legacy16 = TempDir::new("legacy16");
+        write_mock_pack_legacy_16(&legacy16.0);
+        let legacy_backend = QsaPrefillCudaBackend::load(&ctx, &legacy16.0).unwrap();
+        assert_eq!(legacy_backend.max_splits(), qsa::MAX_SPLITS);
+        assert_eq!(
+            legacy_backend.decode_splits_with_v2(1, QsaDecodeCudaSplits::Auto, true),
+            16
+        );
+        assert_eq!(
+            legacy_backend.decode_splits_with_v2(1, QsaDecodeCudaSplits::Fixed(32), false),
+            16
+        );
         let stream = ctx.stream().unwrap();
         let q = ctx.allocate::<u16>(80 * 24 * 256).unwrap();
         let qkv = ctx.allocate::<u16>(80 * 13952).unwrap();

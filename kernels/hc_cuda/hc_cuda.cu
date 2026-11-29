@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Raw SM80 CUDA Hyper-Connections kernel pack (Wave Q5d v3 Tensor-Core + Wave Q26-up).
+// Raw SM80 CUDA Hyper-Connections kernel pack (Wave Q5d v3 Tensor-Core +
+// Wave Q26-up + Wave D6 Q46 v5).
 //
-// Seven entry points in one SM80 cubin (`hc_cuda.cubin`), zero PyTorch headers,
+// Eleven entry points in one SM80 cubin (`hc_cuda.cubin`), zero PyTorch headers,
 // 0 B stack frame / register spills:
 //   1. hc_combine_norm_cuda: fused residual stream combine + Gemma RMSNorm
 //      (H = 2560, HC = 4, vectorized 16B uint4 loads/stores, 256 threads/CTA,
@@ -29,6 +30,20 @@
 //   7. hc_up_gated_mix_w8a16_repacked_cuda: fused SM80 Tensor-Core W8A16
 //      hc_up + hc_gated_mix_chunks on pre-repacked W_up_q_repacked (skips
 //      permute_s8x16_for_mma; 0.00000 bit-exact with hc_up_gated_mix_w8a16_cuda).
+//   8. hc_repack_down_w8a16_cuda (Wave D6 v5): true in-place load-time
+//      bijection repack of row-major int8 W_down_q[N, K] (N in {320, 336},
+//      K % 64 == 0) into SM80 m16n8k16 MMA lane order (0 B extra VRAM).
+//   9. hc_combine_norm_down_w8a16_repacked_m8_cuda (Wave D6 v5): zero-grid-sync
+//      stream-fused combine_norm + W8A16 repacked hc_down for M <= 8
+//      (Grid=(cdiv(N, 24), 4, 1) = 56 CTAs = 1 wave on 74 SMs, Block=(256, 1, 1),
+//      41.3 KiB static union smem, 3x A-fragment reuse, 0 permute_s8x16_for_mma).
+//  10. hc_down_w8a16_repacked_fused_cuda (Wave D6 v5): M <= 16 W8A16 repacked
+//      hc_down fallback (for 8 < M <= 16 when W_down_q is repacked in-place;
+//      bit-exact with hc_down_w8a16_fused_cuda).
+//  11. hc_up_gated_mix_w8a16_repacked_m8_cuda (Wave D6 v5): specialized M <= 8
+//      W8A16 repacked hc_up + hc_gated_mix (Grid=(160, 1, 1), N_TILE=16,
+//      7.1 KiB smem, 2x fewer s_lowrank copies, 16B uint4 normed loads & out
+//      stores, optional 64B staged injection copy for race-free v5 handoff).
 
 #include <cuda_bf16.h>
 #include <cstdint>
@@ -48,6 +63,14 @@ constexpr int HC_R_VEC8 = HC_R / 8;                  // 40 uint4 (8 BF16 each)
 // 328 BF16 = 656 B = 41 uint4 = 164 u32 words (164 % 32 == 4 -> 0 bank
 // conflicts across rows g = 0..7, t = 0..3 in m16n8k16 A-fragment loads).
 constexpr int HC_UP_SMEM_STRIDE = 328;
+
+// Wave D6 (Q46) v5 constants.
+constexpr int HC_V5_MAX_M = 8;
+constexpr int HC_DOWN_V5_N_TILE = 24;
+// 2568 BF16 = 1284 u32 words = 321 uint4s (1284 % 32 == 4 -> 0 bank conflicts
+// across rows g = 0..7, t = 0..3 in m16n8k16 A-fragment smem loads).
+constexpr int HC_DOWN_V5_SMEM_WORDS = (HC_H + 8) / 2;  // 1284
+constexpr int HC_UP_V5_N_TILE = 16;
 
 __device__ __forceinline__ float sigmoid_f32(float x) {
   return __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-x)));
@@ -885,6 +908,235 @@ __device__ __forceinline__ void run_hc_up_w8a16_repacked_stream(
       gate_acc, w_up_scales, normed, s_mix, m, s, h0, g, t);
 }
 
+template <bool M_GT_8>
+__device__ __forceinline__ void hc_down_w8_mma_step64_repacked(
+    float (&acc)[4],
+    const uint4* x0_row,
+    const uint4* x1_row,
+    int cx0,
+    int t,
+    uint4 pt) {
+  {
+    const uint4 a0 = transpose_words(load_vector<true>(x0_row, cx0), t);
+    uint4 a1 = make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (M_GT_8) {
+      a1 = transpose_words(load_vector<true>(x1_row, cx0), t);
+    }
+    uint32_t b0, b1;
+    unpack_s8x4_to_bf16x2_fast(pt.x, b0, b1);
+    mma_m16n8k16_bf16(acc, a0.x, a1.x, a0.y, a1.y, b0, b1);
+    unpack_s8x4_to_bf16x2_fast(pt.y, b0, b1);
+    mma_m16n8k16_bf16(acc, a0.z, a1.z, a0.w, a1.w, b0, b1);
+  }
+  {
+    const int cx1 = cx0 + 4;
+    const uint4 a0 = transpose_words(load_vector<true>(x0_row, cx1), t);
+    uint4 a1 = make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (M_GT_8) {
+      a1 = transpose_words(load_vector<true>(x1_row, cx1), t);
+    }
+    uint32_t b0, b1;
+    unpack_s8x4_to_bf16x2_fast(pt.z, b0, b1);
+    mma_m16n8k16_bf16(acc, a0.x, a1.x, a0.y, a1.y, b0, b1);
+    unpack_s8x4_to_bf16x2_fast(pt.w, b0, b1);
+    mma_m16n8k16_bf16(acc, a0.z, a1.z, a0.w, a1.w, b0, b1);
+  }
+}
+
+template <bool M_GT_8>
+__device__ __forceinline__ void run_hc_down_w8a16_repacked_fused(
+    const __nv_bfloat16* __restrict__ x,
+    const int8_t* __restrict__ w_q_repacked,
+    const float* __restrict__ w_scales,
+    __nv_bfloat16* __restrict__ lowrank_out,
+    __nv_bfloat16* __restrict__ injection_out,
+    float* __restrict__ partials,
+    uint32_t* __restrict__ split_counters,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int tile_x,
+    int n0,
+    int split,
+    float (&s_warp)[8][HC_MAX_M][HC_DOWN_N_TILE],
+    int& s_is_last) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const int k_slice = k >> 2;
+  const int k_start = split * k_slice;
+  const int k_end = k_start + k_slice;
+
+  const uint4* x0_row =
+      (g < m) ? reinterpret_cast<const uint4*>(x + static_cast<int64_t>(g) * k)
+              : nullptr;
+  const uint4* x1_row = nullptr;
+  if constexpr (M_GT_8) {
+    if (g + 8 < m) {
+      x1_row = reinterpret_cast<const uint4*>(
+          x + static_cast<int64_t>(g + 8) * k);
+    }
+  }
+  const uint4* w_row =
+      (n0 + g < n && n0 + g < HC_DOWN_OUT_COLS)
+          ? reinterpret_cast<const uint4*>(
+                w_q_repacked + static_cast<int64_t>(n0 + g) * k)
+          : nullptr;
+
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  if (k == HC_STREAMS * HC_H) {
+    const int cw0 = (k_start >> 4) + warp * 4 + t;
+    const uint4 pt0 = load_vector<false>(w_row, cw0);
+    const uint4 pt1 = load_vector<false>(w_row, cw0 + 32);
+    const uint4 pt2 = load_vector<false>(w_row, cw0 + 64);
+    const uint4 pt3 = load_vector<false>(w_row, cw0 + 96);
+    const uint4 pt4 = load_vector<false>(w_row, cw0 + 128);
+
+    const int cx0 = (k_start >> 3) + warp * 8 + t;
+    hc_down_w8_mma_step64_repacked<M_GT_8>(acc, x0_row, x1_row, cx0, t, pt0);
+    hc_down_w8_mma_step64_repacked<M_GT_8>(acc, x0_row, x1_row, cx0 + 64, t, pt1);
+    hc_down_w8_mma_step64_repacked<M_GT_8>(acc, x0_row, x1_row, cx0 + 128, t, pt2);
+    hc_down_w8_mma_step64_repacked<M_GT_8>(acc, x0_row, x1_row, cx0 + 192, t, pt3);
+    hc_down_w8_mma_step64_repacked<M_GT_8>(acc, x0_row, x1_row, cx0 + 256, t, pt4);
+  } else {
+    for (int k_pos = k_start + warp * 64; k_pos < k_end; k_pos += 512) {
+      const uint4 pt = load_vector<false>(w_row, (k_pos >> 4) + t);
+      hc_down_w8_mma_step64_repacked<M_GT_8>(
+          acc, x0_row, x1_row, (k_pos >> 3) + t, t, pt);
+    }
+  }
+
+  splitk_reduce_and_store_hc_down<M_GT_8, true>(
+      acc,
+      w_scales,
+      lowrank_out,
+      injection_out,
+      partials,
+      split_counters,
+      m,
+      n,
+      tile_x,
+      n0,
+      split,
+      s_warp,
+      s_is_last);
+}
+
+__device__ __forceinline__ void hc_down_v5_mma_step64_n24(
+    float (&acc0)[4],
+    float (&acc1)[4],
+    float (&acc2)[4],
+    const uint32_t* sx_base,
+    int k_word,
+    int t,
+    uint4 pt0,
+    uint4 pt1,
+    uint4 pt2) {
+  const uint32_t* sx = sx_base + k_word;
+  uint32_t b0, b1;
+
+  {
+    const uint32_t a0 = sx[t];
+    const uint32_t a2 = sx[t + 4];
+    unpack_s8x4_to_bf16x2_fast(pt0.x, b0, b1);
+    mma_m16n8k16_bf16(acc0, a0, 0u, a2, 0u, b0, b1);
+    unpack_s8x4_to_bf16x2_fast(pt1.x, b0, b1);
+    mma_m16n8k16_bf16(acc1, a0, 0u, a2, 0u, b0, b1);
+    unpack_s8x4_to_bf16x2_fast(pt2.x, b0, b1);
+    mma_m16n8k16_bf16(acc2, a0, 0u, a2, 0u, b0, b1);
+  }
+  {
+    const uint32_t a0 = sx[t + 8];
+    const uint32_t a2 = sx[t + 12];
+    unpack_s8x4_to_bf16x2_fast(pt0.y, b0, b1);
+    mma_m16n8k16_bf16(acc0, a0, 0u, a2, 0u, b0, b1);
+    unpack_s8x4_to_bf16x2_fast(pt1.y, b0, b1);
+    mma_m16n8k16_bf16(acc1, a0, 0u, a2, 0u, b0, b1);
+    unpack_s8x4_to_bf16x2_fast(pt2.y, b0, b1);
+    mma_m16n8k16_bf16(acc2, a0, 0u, a2, 0u, b0, b1);
+  }
+  {
+    const uint32_t a0 = sx[t + 16];
+    const uint32_t a2 = sx[t + 20];
+    unpack_s8x4_to_bf16x2_fast(pt0.z, b0, b1);
+    mma_m16n8k16_bf16(acc0, a0, 0u, a2, 0u, b0, b1);
+    unpack_s8x4_to_bf16x2_fast(pt1.z, b0, b1);
+    mma_m16n8k16_bf16(acc1, a0, 0u, a2, 0u, b0, b1);
+    unpack_s8x4_to_bf16x2_fast(pt2.z, b0, b1);
+    mma_m16n8k16_bf16(acc2, a0, 0u, a2, 0u, b0, b1);
+  }
+  {
+    const uint32_t a0 = sx[t + 24];
+    const uint32_t a2 = sx[t + 28];
+    unpack_s8x4_to_bf16x2_fast(pt0.w, b0, b1);
+    mma_m16n8k16_bf16(acc0, a0, 0u, a2, 0u, b0, b1);
+    unpack_s8x4_to_bf16x2_fast(pt1.w, b0, b1);
+    mma_m16n8k16_bf16(acc1, a0, 0u, a2, 0u, b0, b1);
+    unpack_s8x4_to_bf16x2_fast(pt2.w, b0, b1);
+    mma_m16n8k16_bf16(acc2, a0, 0u, a2, 0u, b0, b1);
+  }
+}
+
+__device__ __forceinline__ void hc_up_v5_mma_step64_n16(
+    float (&gate0)[4],
+    float (&gate1)[4],
+    const uint32_t* sr0_base,
+    int k_step,
+    int t,
+    uint4 pt0,
+    uint4 pt1) {
+  const uint32_t* sr0 = sr0_base + k_step * 32;
+  uint32_t b0, b1;
+
+  {
+    const uint32_t a0 = sr0[t];
+    const uint32_t a2 = sr0[t + 4];
+    unpack_s8x4_to_bf16x2_fast(pt0.x, b0, b1);
+    mma_m16n8k16_bf16(gate0, a0, 0u, a2, 0u, b0, b1);
+    unpack_s8x4_to_bf16x2_fast(pt1.x, b0, b1);
+    mma_m16n8k16_bf16(gate1, a0, 0u, a2, 0u, b0, b1);
+  }
+  {
+    const uint32_t a0 = sr0[t + 8];
+    const uint32_t a2 = sr0[t + 12];
+    unpack_s8x4_to_bf16x2_fast(pt0.y, b0, b1);
+    mma_m16n8k16_bf16(gate0, a0, 0u, a2, 0u, b0, b1);
+    unpack_s8x4_to_bf16x2_fast(pt1.y, b0, b1);
+    mma_m16n8k16_bf16(gate1, a0, 0u, a2, 0u, b0, b1);
+  }
+  {
+    const uint32_t a0 = sr0[t + 16];
+    const uint32_t a2 = sr0[t + 20];
+    unpack_s8x4_to_bf16x2_fast(pt0.z, b0, b1);
+    mma_m16n8k16_bf16(gate0, a0, 0u, a2, 0u, b0, b1);
+    unpack_s8x4_to_bf16x2_fast(pt1.z, b0, b1);
+    mma_m16n8k16_bf16(gate1, a0, 0u, a2, 0u, b0, b1);
+  }
+  {
+    const uint32_t a0 = sr0[t + 24];
+    const uint32_t a2 = sr0[t + 28];
+    unpack_s8x4_to_bf16x2_fast(pt0.w, b0, b1);
+    mma_m16n8k16_bf16(gate0, a0, 0u, a2, 0u, b0, b1);
+    unpack_s8x4_to_bf16x2_fast(pt1.w, b0, b1);
+    mma_m16n8k16_bf16(gate1, a0, 0u, a2, 0u, b0, b1);
+  }
+}
+
+__device__ __forceinline__ uint32_t reduce_hc_up_v5_pair(
+    const float (&s_mix)[HC_STREAMS][HC_V5_MAX_M][HC_UP_V5_N_TILE],
+    int r,
+    int c) {
+  const float sum0 =
+      (s_mix[0][r][c] + s_mix[1][r][c]) + (s_mix[2][r][c] + s_mix[3][r][c]);
+  const float sum1 = (s_mix[0][r][c + 1] + s_mix[1][r][c + 1]) +
+                     (s_mix[2][r][c + 1] + s_mix[3][r][c + 1]);
+  return pack_bf16x2_rn(sum0 * 0.25f, sum1 * 0.25f);
+}
+
 }  // namespace
 
 // 1. Fused HC stream combine + Gemma RMSNorm (unchanged from Q5c).
@@ -1274,5 +1526,492 @@ extern "C" __global__ __launch_bounds__(128) void hc_up_gated_mix_w8a16_repacked
         (s_mix[2][r][g_out] + s_mix[3][r][g_out]);
     out[static_cast<int64_t>(r) * HC_H + h0 + g_out] =
         __float2bfloat16_rn(sum * 0.25f);
+  }
+}
+
+// 8. Wave D6 (Q46) v5: true in-place load-time bijection repack of row-major
+//    W_down_q[N, K] int8 (N in {320, 324, 336}, K % 64 == 0) into SM80
+//    m16n8k16 MMA lane order (0 B transient and 0 B steady-state extra VRAM).
+// Grid: (cdiv(N, 8), 1, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256) void hc_repack_down_w8a16_cuda(
+    int8_t* __restrict__ w_down_q,
+    int32_t n,
+    int32_t k) {
+  if (n <= 0 || k <= 0 || (k & 63) != 0) {
+    return;
+  }
+  const int n0 = static_cast<int>(blockIdx.x) * HC_DOWN_N_TILE;
+  if (n0 >= n) {
+    return;
+  }
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const int row = n0 + g;
+  uint4* row4 =
+      (row < n)
+          ? reinterpret_cast<uint4*>(w_down_q + static_cast<int64_t>(row) * k)
+          : nullptr;
+  const int num_chunks64 = k >> 6;
+  for (int blk = warp; blk < num_chunks64; blk += 8) {
+    const int vec_idx = blk * 4 + t;
+    const uint4 wq =
+        (row4 != nullptr) ? row4[vec_idx] : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 pt = permute_s8x16_for_mma(wq, t);
+    __syncwarp(0xffffffffu);
+    if (row4 != nullptr) {
+      row4[vec_idx] = pt;
+    }
+  }
+}
+
+// 9. Wave D6 (Q46) v5: zero-grid-sync stream-fused combine_norm + W8A16
+//    repacked hc_down GEMM + lowrank SiLU(x/4) + injection extract for M <= 8.
+//    Exploits HC_SPLIT_K = 4 == 4 independent 2560-wide HC streams; only
+//    tile_x == 0 writes combined_out (when combine != 0) and normed_out.
+//    Callers MUST NOT alias `injection` (input) with `injection_out` (output)
+//    when combine != 0 and n > 320; runtime stages `injection_out` in the
+//    unused upper half of `partials` and copies it in `hc_up_v5`.
+// Grid: (cdiv(N, 24), 4, 1) = (14, 4, 1) = 56 CTAs (1 wave on 74 SMs).
+// Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256) void hc_combine_norm_down_w8a16_repacked_m8_cuda(
+    const __nv_bfloat16* __restrict__ streams,
+    const __nv_bfloat16* __restrict__ block,
+    const __nv_bfloat16* __restrict__ injection,
+    const int32_t* __restrict__ has_pending,
+    const __nv_bfloat16* __restrict__ norm_weight,
+    __nv_bfloat16* __restrict__ combined_out,
+    __nv_bfloat16* __restrict__ normed_out,
+    const int8_t* __restrict__ w_down_q_repacked,
+    const float* __restrict__ w_down_scales,
+    __nv_bfloat16* __restrict__ lowrank_out,
+    __nv_bfloat16* __restrict__ injection_out,
+    float* __restrict__ partials,
+    uint32_t* __restrict__ split_counters,
+    int32_t combine,
+    float eps,
+    int32_t m,
+    int32_t n) {
+  if (m <= 0 || m > HC_V5_MAX_M || n <= 0) {
+    return;
+  }
+  const int tile_x = static_cast<int>(blockIdx.x);
+  const int n0 = tile_x * HC_DOWN_V5_N_TILE;
+  const int s = static_cast<int>(blockIdx.y);
+  if (n0 >= n || n0 >= HC_DOWN_OUT_COLS || s >= HC_STREAMS) {
+    return;
+  }
+
+  union SharedStorage {
+    uint32_t s_x[HC_V5_MAX_M][HC_DOWN_V5_SMEM_WORDS];
+    float s_warp[8][HC_V5_MAX_M][HC_DOWN_V5_N_TILE];
+  };
+  alignas(16) __shared__ SharedStorage smem;
+  __shared__ float s_warp_sums[HC_V5_MAX_M][8];
+  __shared__ int s_is_last;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  constexpr int VEC_PER_ROW = HC_H / 8;  // 320
+  const uint4* weight4 = reinterpret_cast<const uint4*>(norm_weight) +
+                         static_cast<int64_t>(s) * VEC_PER_ROW;
+  const uint4 w0 = __ldg(weight4 + tid);
+  const uint4 w1 =
+      (tid < 64) ? __ldg(weight4 + tid + 256) : make_uint4(0u, 0u, 0u, 0u);
+
+  // Prologue: fuse combine (optional) + Gemma RMSNorm of stream s for all M
+  // rows directly into padded smem.s_x[0..M-1]. Only tile_x == 0 writes
+  // combined_out and normed_out to global memory.
+  for (int r = 0; r < m; ++r) {
+    const int64_t row_vec =
+        static_cast<int64_t>(r * HC_STREAMS + s) * VEC_PER_ROW;
+    const uint4* streams4 = reinterpret_cast<const uint4*>(streams) + row_vec;
+    uint4 c0 = __ldg(streams4 + tid);
+    uint4 c1 =
+        (tid < 64) ? __ldg(streams4 + tid + 256) : make_uint4(0u, 0u, 0u, 0u);
+
+    if (combine != 0) {
+      if (__ldg(has_pending + r) != 0) {
+        const float inj = __bfloat162float(
+            __ldg(injection + static_cast<int64_t>(r) * HC_STREAMS + s));
+        const float inj_w = __fmul_rn(2.0f, sigmoid_f32(inj * 0.25f));
+        const uint4* block4 = reinterpret_cast<const uint4*>(block) +
+                              static_cast<int64_t>(r) * VEC_PER_ROW;
+        c0 = combine_vec_bf16(c0, __ldg(block4 + tid), inj_w);
+        if (tid < 64) {
+          c1 = combine_vec_bf16(c1, __ldg(block4 + tid + 256), inj_w);
+        }
+      }
+      if (tile_x == 0 && combined_out != nullptr) {
+        uint4* combined4 = reinterpret_cast<uint4*>(combined_out) + row_vec;
+        combined4[tid] = c0;
+        if (tid < 64) {
+          combined4[tid + 256] = c1;
+        }
+      }
+    }
+
+    float sq = vec_sum_sq(c0);
+    if (tid < 64) {
+      sq += vec_sum_sq(c1);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      sq += __shfl_xor_sync(0xffffffffu, sq, offset);
+    }
+    if (lane == 0) {
+      s_warp_sums[r][warp] = sq;
+    }
+    __syncthreads();
+
+    const float total_sq =
+        ((s_warp_sums[r][0] + s_warp_sums[r][1]) +
+         (s_warp_sums[r][2] + s_warp_sums[r][3])) +
+        ((s_warp_sums[r][4] + s_warp_sums[r][5]) +
+         (s_warp_sums[r][6] + s_warp_sums[r][7]));
+    const float mean_sq =
+        __fadd_rn(__fdiv_rn(total_sq, static_cast<float>(HC_H)), eps);
+    const float scale = __fdiv_rn(1.0f, sqrtf(mean_sq));
+
+    const uint4 n0_vec = norm_vec_bf16(c0, w0, scale);
+    uint4* sx_row4 = reinterpret_cast<uint4*>(smem.s_x[r]);
+    sx_row4[tid] = n0_vec;
+    uint4 n1_vec = make_uint4(0u, 0u, 0u, 0u);
+    if (tid < 64) {
+      n1_vec = norm_vec_bf16(c1, w1, scale);
+      sx_row4[tid + 256] = n1_vec;
+    }
+    if (tile_x == 0 && normed_out != nullptr) {
+      uint4* normed4 = reinterpret_cast<uint4*>(normed_out) + row_vec;
+      normed4[tid] = n0_vec;
+      if (tid < 64) {
+        normed4[tid + 256] = n1_vec;
+      }
+    }
+  }
+
+  const int n_eff = (n < HC_DOWN_OUT_COLS) ? n : HC_DOWN_OUT_COLS;
+  constexpr int K_FULL = HC_STREAMS * HC_H;  // 10240
+  const uint4* w_row0 =
+      (n0 + g < n_eff)
+          ? reinterpret_cast<const uint4*>(
+                w_down_q_repacked + static_cast<int64_t>(n0 + g) * K_FULL)
+          : nullptr;
+  const uint4* w_row1 =
+      (n0 + 8 + g < n_eff)
+          ? reinterpret_cast<const uint4*>(
+                w_down_q_repacked + static_cast<int64_t>(n0 + 8 + g) * K_FULL)
+          : nullptr;
+  const uint4* w_row2 =
+      (n0 + 16 + g < n_eff)
+          ? reinterpret_cast<const uint4*>(
+                w_down_q_repacked + static_cast<int64_t>(n0 + 16 + g) * K_FULL)
+          : nullptr;
+
+  // Issue steps 0 and 1 (6 LDG.E.128 loads/lane = 96 B in flight) before the
+  // smem barrier to overlap HBM weight fetch with the prologue sync.
+  const int cw0 = s * 160 + warp * 4 + t;
+  uint4 cur0 = load_vector<false>(w_row0, cw0);
+  uint4 cur1 = load_vector<false>(w_row1, cw0);
+  uint4 cur2 = load_vector<false>(w_row2, cw0);
+  uint4 nxt0 = load_vector<false>(w_row0, cw0 + 32);
+  uint4 nxt1 = load_vector<false>(w_row1, cw0 + 32);
+  uint4 nxt2 = load_vector<false>(w_row2, cw0 + 32);
+  __syncthreads();
+
+  const int r0 = (g < m) ? g : 0;
+  const uint32_t* sx_base = smem.s_x[r0];
+  const int kw0 = warp * 32;
+
+  float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  // 5 exact K=64 steps/warp across k_slice = 2560 (2-step double-buffered MLP).
+  hc_down_v5_mma_step64_n24(
+      acc0, acc1, acc2, sx_base, kw0, t, cur0, cur1, cur2);
+  cur0 = load_vector<false>(w_row0, cw0 + 64);
+  cur1 = load_vector<false>(w_row1, cw0 + 64);
+  cur2 = load_vector<false>(w_row2, cw0 + 64);
+
+  hc_down_v5_mma_step64_n24(
+      acc0, acc1, acc2, sx_base, kw0 + 256, t, nxt0, nxt1, nxt2);
+  nxt0 = load_vector<false>(w_row0, cw0 + 96);
+  nxt1 = load_vector<false>(w_row1, cw0 + 96);
+  nxt2 = load_vector<false>(w_row2, cw0 + 96);
+
+  hc_down_v5_mma_step64_n24(
+      acc0, acc1, acc2, sx_base, kw0 + 512, t, cur0, cur1, cur2);
+  cur0 = load_vector<false>(w_row0, cw0 + 128);
+  cur1 = load_vector<false>(w_row1, cw0 + 128);
+  cur2 = load_vector<false>(w_row2, cw0 + 128);
+
+  hc_down_v5_mma_step64_n24(
+      acc0, acc1, acc2, sx_base, kw0 + 768, t, nxt0, nxt1, nxt2);
+  hc_down_v5_mma_step64_n24(
+      acc0, acc1, acc2, sx_base, kw0 + 1024, t, cur0, cur1, cur2);
+
+  // All warps must finish reading smem.s_x before reusing the union for s_warp.
+  __syncthreads();
+
+  smem.s_warp[warp][g][2 * t] = acc0[0];
+  smem.s_warp[warp][g][2 * t + 1] = acc0[1];
+  smem.s_warp[warp][g][8 + 2 * t] = acc1[0];
+  smem.s_warp[warp][g][8 + 2 * t + 1] = acc1[1];
+  smem.s_warp[warp][g][16 + 2 * t] = acc2[0];
+  smem.s_warp[warp][g][16 + 2 * t + 1] = acc2[1];
+  __syncthreads();
+
+  const int total_elems = m * HC_DOWN_V5_N_TILE;  // <= 8 * 24 = 192 < 256
+  if (tid < total_elems) {
+    const int r = tid / HC_DOWN_V5_N_TILE;
+    const int c = tid - r * HC_DOWN_V5_N_TILE;
+    const int col = n0 + c;
+    if (col < n_eff) {
+      const float sum =
+          ((smem.s_warp[0][r][c] + smem.s_warp[1][r][c]) +
+           (smem.s_warp[2][r][c] + smem.s_warp[3][r][c])) +
+          ((smem.s_warp[4][r][c] + smem.s_warp[5][r][c]) +
+           (smem.s_warp[6][r][c] + smem.s_warp[7][r][c]));
+      partials[(static_cast<int64_t>(s) * m + r) * n + col] = sum;
+    }
+  }
+
+  __threadfence();
+  __syncthreads();
+
+  if (tid == 0) {
+    const uint32_t prev = atomicAdd(&split_counters[tile_x], 1u);
+    const bool is_last = (prev == static_cast<uint32_t>(HC_SPLIT_K - 1));
+    if (is_last) {
+      atomicExch(&split_counters[tile_x], 0u);
+    }
+    s_is_last = is_last ? 1 : 0;
+  }
+  __syncthreads();
+
+  if (!s_is_last) {
+    return;
+  }
+
+  if (tid < total_elems) {
+    const int r = tid / HC_DOWN_V5_N_TILE;
+    const int c = tid - r * HC_DOWN_V5_N_TILE;
+    const int col = n0 + c;
+    if (col < n_eff) {
+      const int64_t split_stride = static_cast<int64_t>(m) * n;
+      const int64_t base = static_cast<int64_t>(r) * n + col;
+      const float p0 = __ldcg(partials + base);
+      const float p1 = __ldcg(partials + split_stride + base);
+      const float p2 = __ldcg(partials + 2 * split_stride + base);
+      const float p3 = __ldcg(partials + 3 * split_stride + base);
+      const float sum = (((p0 + p1) + p2) + p3) * __ldg(w_down_scales + col);
+      const __nv_bfloat16 projected = __float2bfloat16_rn(sum);
+      if (col < HC_R) {
+        const float scaled = __bfloat162float(projected) * 0.25f;
+        lowrank_out[static_cast<int64_t>(r) * HC_R + col] =
+            __float2bfloat16_rn(scaled * sigmoid_f32(scaled));
+      } else if (injection_out != nullptr) {
+        injection_out[static_cast<int64_t>(r) * HC_STREAMS + (col - HC_R)] =
+            projected;
+      }
+    }
+  }
+}
+
+// 10. Wave D6 (Q46) v5: M <= 16 W8A16 repacked hc_down GEMM + epilogue
+//     fallback for 8 < M <= 16 when W_down_q is repacked in-place.
+//     Requires k % 256 == 0 (k_slice % 64 == 0). Bit-exact with
+//     hc_down_w8a16_fused_cuda.
+// Grid: (cdiv(N, 8), 4, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256) void hc_down_w8a16_repacked_fused_cuda(
+    const __nv_bfloat16* __restrict__ x,
+    const int8_t* __restrict__ w_q_repacked,
+    const float* __restrict__ w_scales,
+    __nv_bfloat16* __restrict__ lowrank_out,
+    __nv_bfloat16* __restrict__ injection_out,
+    float* __restrict__ partials,
+    uint32_t* __restrict__ split_counters,
+    int32_t m,
+    int32_t n,
+    int32_t k) {
+  if (m <= 0 || m > HC_MAX_M || n <= 0 || k <= 0 || (k & 255) != 0) {
+    return;
+  }
+  const int tile_x = static_cast<int>(blockIdx.x);
+  const int n0 = tile_x * HC_DOWN_N_TILE;
+  const int split = static_cast<int>(blockIdx.y);
+  if (n0 >= n || n0 >= HC_DOWN_OUT_COLS || split >= HC_SPLIT_K) {
+    return;
+  }
+
+  alignas(16) __shared__ float s_warp[8][HC_MAX_M][HC_DOWN_N_TILE];
+  __shared__ int s_is_last;
+
+  if (m > 8) {
+    run_hc_down_w8a16_repacked_fused<true>(
+        x, w_q_repacked, w_scales, lowrank_out, injection_out, partials,
+        split_counters, m, n, k, tile_x, n0, split, s_warp, s_is_last);
+  } else {
+    run_hc_down_w8a16_repacked_fused<false>(
+        x, w_q_repacked, w_scales, lowrank_out, injection_out, partials,
+        split_counters, m, n, k, tile_x, n0, split, s_warp, s_is_last);
+  }
+}
+
+// 11. Wave D6 (Q46) v5: specialized M <= 8 W8A16 repacked hc_up +
+//     hc_gated_mix_chunks with N_TILE = 16 (160 CTAs -> 2x fewer s_lowrank
+//     copies), 7.1 KiB smem, 16 B uint4 normed loads (overlapped with final
+//     MMAs + warp shuffle), and 16 B uint4 out stores. Optional CTA 0 copy
+//     from `staged_injection` to `injection_out` completes the race-free v5
+//     handoff with 0 extra launches and 0 B extra VRAM.
+// Grid: (cdiv(2560, 16), 1, 1) = (160, 1, 1), Block: (128, 1, 1).
+extern "C" __global__ __launch_bounds__(128) void hc_up_gated_mix_w8a16_repacked_m8_cuda(
+    const __nv_bfloat16* __restrict__ lowrank,
+    const int8_t* __restrict__ w_up_q_repacked,
+    const float* __restrict__ w_up_scales,
+    const __nv_bfloat16* __restrict__ normed,
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ staged_injection,
+    __nv_bfloat16* __restrict__ injection_out,
+    int32_t m) {
+  if (m <= 0 || m > HC_V5_MAX_M) {
+    return;
+  }
+  const int h0 = static_cast<int>(blockIdx.x) * HC_UP_V5_N_TILE;
+  if (h0 >= HC_H) {
+    return;
+  }
+
+  alignas(16) __shared__ __nv_bfloat16 s_lowrank[HC_V5_MAX_M][HC_UP_SMEM_STRIDE];
+  alignas(16) __shared__ float s_mix[HC_STREAMS][HC_V5_MAX_M][HC_UP_V5_N_TILE];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  if (blockIdx.x == 0 && staged_injection != nullptr &&
+      injection_out != nullptr) {
+    const int inj_elems = m * HC_STREAMS;
+    if (tid < inj_elems) {
+      injection_out[tid] = __ldg(staged_injection + tid);
+    }
+  }
+
+  const uint4* lowrank4 = reinterpret_cast<const uint4*>(lowrank);
+  const int total_vecs = m * HC_R_VEC8;  // <= 8 * 40 = 320
+  for (int idx = tid; idx < total_vecs; idx += 128) {
+    const int row = idx / HC_R_VEC8;
+    const int col_vec = idx - row * HC_R_VEC8;
+    reinterpret_cast<uint4*>(s_lowrank[row])[col_vec] = __ldg(lowrank4 + idx);
+  }
+
+  const int s = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const uint4* wr0 = reinterpret_cast<const uint4*>(
+      w_up_q_repacked + static_cast<int64_t>(s * HC_H + h0 + g) * HC_R);
+  const uint4* wr1 = reinterpret_cast<const uint4*>(
+      w_up_q_repacked + static_cast<int64_t>(s * HC_H + h0 + 8 + g) * HC_R);
+
+  // Double-buffered weight loads: issue steps 0 and 1 (4 uint4/lane) upfront
+  // before __syncthreads() to hide the smem barrier latency.
+  uint4 cur0 = wr0[t];
+  uint4 cur1 = wr1[t];
+  uint4 nxt0 = wr0[t + 4];
+  uint4 nxt1 = wr1[t + 4];
+  __syncthreads();
+
+  const int r0 = (g < m) ? g : 0;
+  const uint32_t* sr0_base = reinterpret_cast<const uint32_t*>(s_lowrank[r0]);
+
+  float gate0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float gate1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  hc_up_v5_mma_step64_n16(gate0, gate1, sr0_base, 0, t, cur0, cur1);
+  cur0 = wr0[t + 8];
+  cur1 = wr1[t + 8];
+
+  hc_up_v5_mma_step64_n16(gate0, gate1, sr0_base, 1, t, nxt0, nxt1);
+  nxt0 = wr0[t + 12];
+  nxt1 = wr1[t + 12];
+
+  hc_up_v5_mma_step64_n16(gate0, gate1, sr0_base, 2, t, cur0, cur1);
+  cur0 = wr0[t + 16];
+  cur1 = wr1[t + 16];
+
+  // Issue coalesced 16 B uint4 normed loads overlapped with steps 3 and 4.
+  uint4 nv = make_uint4(0u, 0u, 0u, 0u);
+  if (lane < 2 * m) {
+    const int nr = lane >> 1;
+    const int nh = lane & 1;
+    const int64_t norm_off =
+        (static_cast<int64_t>(nr) * HC_STREAMS + s) * HC_H + h0 + nh * 8;
+    nv = __ldg(reinterpret_cast<const uint4*>(normed + norm_off));
+  }
+
+  hc_up_v5_mma_step64_n16(gate0, gate1, sr0_base, 3, t, nxt0, nxt1);
+  hc_up_v5_mma_step64_n16(gate0, gate1, sr0_base, 4, t, cur0, cur1);
+
+  const float2 sc0 = __ldg(reinterpret_cast<const float2*>(
+      w_up_scales + static_cast<int64_t>(s) * HC_H + h0 + 2 * t));
+  const float2 sc1 = __ldg(reinterpret_cast<const float2*>(
+      w_up_scales + static_cast<int64_t>(s) * HC_H + h0 + 8 + 2 * t));
+  gate0[0] *= sc0.x;
+  gate0[1] *= sc0.y;
+  gate1[0] *= sc1.x;
+  gate1[1] *= sc1.y;
+
+  const int src0 = (g < m) ? (2 * g) : 0;
+  const int src1 = (g < m) ? (2 * g + 1) : 0;
+  const uint32_t n0_pair = select_word(
+      make_uint4(
+          __shfl_sync(0xffffffffu, nv.x, src0),
+          __shfl_sync(0xffffffffu, nv.y, src0),
+          __shfl_sync(0xffffffffu, nv.z, src0),
+          __shfl_sync(0xffffffffu, nv.w, src0)),
+      t);
+  const uint32_t n1_pair = select_word(
+      make_uint4(
+          __shfl_sync(0xffffffffu, nv.x, src1),
+          __shfl_sync(0xffffffffu, nv.y, src1),
+          __shfl_sync(0xffffffffu, nv.z, src1),
+          __shfl_sync(0xffffffffu, nv.w, src1)),
+      t);
+
+  if (g < m) {
+    const float n00 = __uint_as_float(n0_pair << 16);
+    const float n01 = __uint_as_float(n0_pair & 0xffff0000u);
+    const float g00 = __bfloat162float(__float2bfloat16_rn(gate0[0]));
+    const float g01 = __bfloat162float(__float2bfloat16_rn(gate0[1]));
+    s_mix[s][g][2 * t] = sigmoid_f32(g00) * n00;
+    s_mix[s][g][2 * t + 1] = sigmoid_f32(g01) * n01;
+
+    const float n10 = __uint_as_float(n1_pair << 16);
+    const float n11 = __uint_as_float(n1_pair & 0xffff0000u);
+    const float g10 = __bfloat162float(__float2bfloat16_rn(gate1[0]));
+    const float g11 = __bfloat162float(__float2bfloat16_rn(gate1[1]));
+    s_mix[s][g][8 + 2 * t] = sigmoid_f32(g10) * n10;
+    s_mix[s][g][8 + 2 * t + 1] = sigmoid_f32(g11) * n11;
+  }
+
+  __syncthreads();
+  const int total_vecs_out = m * 2;  // 2 uint4s (16 BF16) per row, <= 16 < 128
+  if (tid < total_vecs_out) {
+    const int r = tid >> 1;
+    const int half = tid & 1;
+    const int c0 = half * 8;
+    const uint4 packed_out = make_uint4(
+        reduce_hc_up_v5_pair(s_mix, r, c0),
+        reduce_hc_up_v5_pair(s_mix, r, c0 + 2),
+        reduce_hc_up_v5_pair(s_mix, r, c0 + 4),
+        reduce_hc_up_v5_pair(s_mix, r, c0 + 6));
+    reinterpret_cast<uint4*>(out + static_cast<int64_t>(r) * HC_H + h0)[half] =
+        packed_out;
   }
 }

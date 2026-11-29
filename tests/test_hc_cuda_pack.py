@@ -44,6 +44,22 @@ ptxas info    : Compiling entry function 'hc_up_gated_mix_w8a16_repacked_cuda' f
 ptxas info    : Function properties for hc_up_gated_mix_w8a16_repacked_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 52 registers, 12544 bytes smem, 400 bytes cmem[0]
+ptxas info    : Compiling entry function 'hc_repack_down_w8a16_cuda' for 'sm_80'
+ptxas info    : Function properties for hc_repack_down_w8a16_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 24 registers, 0 bytes smem, 376 bytes cmem[0]
+ptxas info    : Compiling entry function 'hc_combine_norm_down_w8a16_repacked_m8_cuda' for 'sm_80'
+ptxas info    : Function properties for hc_combine_norm_down_w8a16_repacked_m8_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 62 registers, 41348 bytes smem, 480 bytes cmem[0]
+ptxas info    : Compiling entry function 'hc_down_w8a16_repacked_fused_cuda' for 'sm_80'
+ptxas info    : Function properties for hc_down_w8a16_repacked_fused_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 60 registers, 4100 bytes smem, 424 bytes cmem[0]
+ptxas info    : Compiling entry function 'hc_up_gated_mix_w8a16_repacked_m8_cuda' for 'sm_80'
+ptxas info    : Function properties for hc_up_gated_mix_w8a16_repacked_m8_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 54 registers, 7296 bytes smem, 416 bytes cmem[0]
 """
 
 
@@ -80,10 +96,10 @@ class HcCudaPackTest(unittest.TestCase):
                 {"backend": "cuda", "architecture": 80, "warp_size": 32},
             )
             self.assertIn("ptxas", manifest)
-            self.assertEqual(len(manifest["ptxas"]), 7)
+            self.assertEqual(len(manifest["ptxas"]), 11)
             cubin_bytes = (out_dir / hc_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 7)
+            self.assertEqual(len(manifest["kernels"]), 11)
 
             by_name = {k["name"]: k for k in manifest["kernels"]}
             self.assertEqual(
@@ -96,6 +112,10 @@ class HcCudaPackTest(unittest.TestCase):
                     "hc_up_gated_mix_w8a16_cuda",
                     "hc_up_repack_w8a16_cuda",
                     "hc_up_gated_mix_w8a16_repacked_cuda",
+                    "hc_repack_down_w8a16_cuda",
+                    "hc_combine_norm_down_w8a16_repacked_m8_cuda",
+                    "hc_down_w8a16_repacked_fused_cuda",
+                    "hc_up_gated_mix_w8a16_repacked_m8_cuda",
                 ],
             )
 
@@ -190,6 +210,68 @@ class HcCudaPackTest(unittest.TestCase):
                     4,
                     "(cdiv(2560, 8), 1, 1)",
                 ),
+                "hc_repack_down_w8a16_cuda": (
+                    [
+                        ("w_down_q", "*i8"),
+                        ("n", "i32"),
+                        ("k", "i32"),
+                    ],
+                    8,
+                    "(cdiv(N, 8), 1, 1)",
+                ),
+                "hc_combine_norm_down_w8a16_repacked_m8_cuda": (
+                    [
+                        ("streams", "*bf16"),
+                        ("block", "*bf16"),
+                        ("injection", "*bf16"),
+                        ("has_pending", "*i32"),
+                        ("norm_weight", "*bf16"),
+                        ("combined_out", "*bf16"),
+                        ("normed_out", "*bf16"),
+                        ("w_down_q_repacked", "*i8"),
+                        ("w_down_scales", "*fp32"),
+                        ("lowrank_out", "*bf16"),
+                        ("injection_out", "*bf16"),
+                        ("partials", "*fp32"),
+                        ("split_counters", "*u32"),
+                        ("combine", "i32"),
+                        ("eps", "fp32"),
+                        ("m", "i32"),
+                        ("n", "i32"),
+                    ],
+                    8,
+                    "(cdiv(N, 24), 4, 1)",
+                ),
+                "hc_down_w8a16_repacked_fused_cuda": (
+                    [
+                        ("x", "*bf16"),
+                        ("w_q_repacked", "*i8"),
+                        ("w_scales", "*fp32"),
+                        ("lowrank_out", "*bf16"),
+                        ("injection_out", "*bf16"),
+                        ("partials", "*fp32"),
+                        ("split_counters", "*u32"),
+                        ("m", "i32"),
+                        ("n", "i32"),
+                        ("k", "i32"),
+                    ],
+                    8,
+                    "(cdiv(N, 8), 4, 1)",
+                ),
+                "hc_up_gated_mix_w8a16_repacked_m8_cuda": (
+                    [
+                        ("lowrank", "*bf16"),
+                        ("w_up_q_repacked", "*i8"),
+                        ("w_up_scales", "*fp32"),
+                        ("normed", "*bf16"),
+                        ("out", "*bf16"),
+                        ("staged_injection", "*bf16"),
+                        ("injection_out", "*bf16"),
+                        ("m", "i32"),
+                    ],
+                    4,
+                    "(cdiv(2560, 16), 1, 1)",
+                ),
             }
 
             for name, (args, warps, grid) in expected_specs.items():
@@ -239,7 +321,7 @@ class HcCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 7 kernels", proc.stdout)
+            self.assertIn("wrote 11 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -251,12 +333,19 @@ class HcCudaPackTest(unittest.TestCase):
 
     def test_ptxas_parser_and_spill_verification(self):
         stats = hc_cuda.parse_ptxas_v(SAMPLE_PTXAS_CLEAN)
-        self.assertEqual(len(stats), 7)
-        # Default require_all_kernels=True verifies all 7 kernels are present.
+        self.assertEqual(len(stats), 11)
+        # Default require_all_kernels=True verifies all 11 kernels are present.
         hc_cuda.verify_ptxas_stats(stats)
         self.assertEqual(stats["hc_up_gated_mix_bf16_cuda"]["smem_bytes"], 12544)
         self.assertEqual(stats["hc_up_gated_mix_w8a16_repacked_cuda"]["smem_bytes"], 12544)
         self.assertEqual(stats["hc_up_repack_w8a16_cuda"]["smem_bytes"], 0)
+        self.assertEqual(stats["hc_repack_down_w8a16_cuda"]["smem_bytes"], 0)
+        self.assertEqual(
+            stats["hc_combine_norm_down_w8a16_repacked_m8_cuda"]["smem_bytes"], 41348
+        )
+        self.assertEqual(
+            stats["hc_up_gated_mix_w8a16_repacked_m8_cuda"]["smem_bytes"], 7296
+        )
         self.assertEqual(stats["hc_down_bf16_fused_cuda"]["smem_bytes"], 4100)
         self.assertEqual(stats["hc_down_bf16_fused_cuda"]["registers"], 64)
 
@@ -327,8 +416,15 @@ class HcCudaPackTest(unittest.TestCase):
             self.assertTrue(
                 any("hc_up_gated_mix_w8a16_repacked_cuda" in g for g in payload["guard_cases"])
             )
+            self.assertTrue(
+                any("hc_combine_norm_down_w8a16_repacked_m8_cuda" in g for g in payload["guard_cases"])
+            )
             self.assertEqual(payload["repacked_parity_m_values"], [1, 5, 8, 9, 16])
-            self.assertEqual(len(payload["kernels"]), 7)
+            self.assertEqual(payload["v5_parity_m_values"], [1, 5, 7, 8])
+            self.assertEqual(payload["v5_down_n_values"], [320, 336])
+            self.assertEqual(payload["v5_down_n_tile"], 24)
+            self.assertEqual(payload["v5_up_n_tile"], 16)
+            self.assertEqual(len(payload["kernels"]), 11)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
             proc_bench = subprocess.run(
@@ -437,6 +533,24 @@ class HcCudaPackTest(unittest.TestCase):
         # Lane t=0 gets bytes {0,1,8,9} from each s=0..3 -> 0,1,8,9, 16,17,24,25, 32,33,40,41, 48,49,56,57.
         self.assertEqual(
             probe_rep[:16].tolist(),
+            [0, 1, 8, 9, 16, 17, 24, 25, 32, 33, 40, 41, 48, 49, 56, 57],
+        )
+
+        # Wave D6 v5 W_down in-place repack bijection for both N=320 and N=336 (K=10240).
+        for n in (320, 336):
+            w_down_probe = rng.integers(-127, 128, size=(n, 10240), dtype=np.int8)
+            w_down_rep = test_hc_cuda.reference_hc_repack_down_w8a16_np(w_down_probe)
+            self.assertEqual(w_down_rep.shape, (n, 10240))
+            self.assertEqual(w_down_rep.dtype, np.int8)
+            self.assertEqual(w_down_rep.nbytes, n * 10240)
+            np.testing.assert_array_equal(
+                np.sort(w_down_rep.reshape(-1, 64), axis=1),
+                np.sort(w_down_probe.reshape(-1, 64), axis=1),
+            )
+        probe_down = np.zeros((336, 10240), dtype=np.int8)
+        probe_down[0, :64] = np.arange(64, dtype=np.int8)
+        self.assertEqual(
+            test_hc_cuda.reference_hc_repack_down_w8a16_np(probe_down)[0, :16].tolist(),
             [0, 1, 8, 9, 16, 17, 24, 25, 32, 33, 40, 41, 48, 49, 56, 57],
         )
 

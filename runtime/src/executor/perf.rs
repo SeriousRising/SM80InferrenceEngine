@@ -78,9 +78,15 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "marlin_nvfp4_m8_k128_n64_t128"
         | "silu_and_mul"
         | "silu_and_mul_strided_bf16"
-        | "moe_reduce_shared_gate_strided_bf16" => "moe",
+        | "moe_reduce_shared_gate_strided_bf16"
+        | "moe_reduce_shared_gate_strided_bf16_v2" => "moe",
         name if name.starts_with("marlin_nvfp4_fast_") => "moe",
-        "router_top10" | "router_top10_cuda" | "router_top10_align8_fused_e512_k10" => "router",
+        "router_top10"
+        | "router_top10_cuda"
+        | "router_top10_align8_fused_e512_k10"
+        | "router_top10_align8_m8_v2_e512_k10"
+        | super::small_gemm_cuda::TC_M8_N8_KERNEL
+        | super::small_gemm_cuda::TC_M8_N16_KERNEL => "router",
         "gdn_conv_history"
         | "gdn_conv_history_k8"
         | "causal_conv1d_update"
@@ -95,9 +101,11 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "gdn_prefill_warp"
         | "gdn_recurrent_warp"
         | super::gdn_cuda::RECURRENT_K8_KERNEL
+        | super::gdn_cuda::RECURRENT_K8_FUSED_NORM_KERNEL
         | super::gdn_cuda::CONV_PREPARE_BA_KERNEL
         | super::gdn_cuda::CONV_PREPARE_BA_K8_KERNEL
         | super::gdn_cuda::GATED_RMS_NORM_KERNEL
+        | super::gdn_cuda::BATCH_COMMIT_RESTORE_KERNEL
         | super::gdn_chunk_cuda::WY_PREP_KERNEL
         | super::gdn_chunk_cuda::STATE_SCAN_KERNEL
         | "gdn_gated_rms_norm" => "gdn_conv_recurrent",
@@ -110,6 +118,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::qsa::FULL80_SCORES
         | super::qsa::DECODE_FAST_SCORES5
         | super::qsa::DECODE_FAST_SCORES
+        | super::qsa_scores_cuda::SCORES_M1_KERNEL
         | super::qsa_scores_cuda::SCORES_M8_KERNEL
         | super::qsa_scores_cuda::SCORES_M16_KERNEL
         | super::qsa_scores_cuda::SCORES_M32_KERNEL
@@ -146,14 +155,26 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::hc_cuda::UP_GATED_MIX_BF16_KERNEL
         | super::hc_cuda::UP_GATED_MIX_W8A16_KERNEL
         | super::hc_cuda::UP_REPACK_W8A16_KERNEL
-        | super::hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL => "hc",
+        | super::hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL
+        | super::hc_cuda::REPACK_DOWN_W8A16_KERNEL
+        | super::hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL
+        | super::hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL
+        | super::hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL => "hc",
         "ple_gate" | "ple_short_conv" | "ple_short_conv_k8" => "ple",
         "lm_argmax"
         | "lm_topk"
         | "lm_topk_split_cuda"
         | "lm_topk_merge_cuda"
+        | "lm_topk20_split_cuda"
+        | "lm_topk20_merge_cuda"
+        | "lm_topk20_penalized_split_cuda"
+        | "lm_topk20_penalized_merge_cuda"
+        | "lm_argmax_split_cuda"
+        | "lm_argmax_merge_cuda"
         | "mtp_chain_step_link_cuda"
-        | "mtp_chain_step_link_v2_cuda" => "final_head",
+        | "mtp_chain_step_link_v2_cuda"
+        | "mtp_chain_step_link_v3_cuda"
+        | "mtp_chain_step_link_v4_cuda" => "final_head",
         _ => "other",
     }
 }
@@ -710,6 +731,14 @@ mod tests {
             "router"
         );
         assert_eq!(
+            classify_kernel("router_top10_align8_m8_v2_e512_k10"),
+            "router"
+        );
+        assert_eq!(
+            classify_kernel("moe_reduce_shared_gate_strided_bf16_v2"),
+            "moe"
+        );
+        assert_eq!(
             classify_kernel("fused_sigmoid_gating_delta_rule_update"),
             "gdn_conv_recurrent"
         );
@@ -729,8 +758,13 @@ mod tests {
             classify_kernel("gdn_gated_rms_norm_cuda"),
             "gdn_conv_recurrent"
         );
+        assert_eq!(
+            classify_kernel("gdn_recurrent_warp_k8_fused_norm"),
+            "gdn_conv_recurrent"
+        );
         assert_eq!(classify_kernel("w8a16_gemm/n32_k512_w4"), "gdn_projection");
         assert_eq!(classify_kernel("qsa_attention_split"), "qsa_attention");
+        assert_eq!(classify_kernel("qsa_index_scores_m1_cuda"), "qsa_attention");
         assert_eq!(classify_kernel("qsa_index_scores_m8_cuda"), "qsa_attention");
         assert_eq!(
             classify_kernel("qsa_index_scores_m16_cuda"),
@@ -773,13 +807,33 @@ mod tests {
             "hc_up_gated_mix_w8a16_cuda",
             "hc_up_repack_w8a16_cuda",
             "hc_up_gated_mix_w8a16_repacked_cuda",
+            "hc_repack_down_w8a16_cuda",
+            "hc_combine_norm_down_w8a16_repacked_m8_cuda",
+            "hc_down_w8a16_repacked_fused_cuda",
+            "hc_up_gated_mix_w8a16_repacked_m8_cuda",
         ] {
             assert_eq!(classify_kernel(name), "hc");
         }
         assert_eq!(classify_kernel("ple_short_conv"), "ple");
         assert_eq!(classify_kernel("lm_argmax"), "final_head");
+        assert_eq!(classify_kernel("lm_argmax_split_cuda"), "final_head");
+        assert_eq!(classify_kernel("lm_argmax_merge_cuda"), "final_head");
+        assert_eq!(classify_kernel("lm_topk20_split_cuda"), "final_head");
+        assert_eq!(classify_kernel("lm_topk20_merge_cuda"), "final_head");
+        assert_eq!(
+            classify_kernel("lm_topk20_penalized_split_cuda"),
+            "final_head"
+        );
+        assert_eq!(
+            classify_kernel("lm_topk20_penalized_merge_cuda"),
+            "final_head"
+        );
         assert_eq!(classify_kernel("mtp_chain_step_link_cuda"), "final_head");
         assert_eq!(classify_kernel("mtp_chain_step_link_v2_cuda"), "final_head");
+        assert_eq!(classify_kernel("bf16_gemm_tc_m8_n8_cuda"), "router");
+        assert_eq!(classify_kernel("bf16_gemm_tc_m8_n16_cuda"), "router");
+        assert_eq!(classify_kernel("mtp_chain_step_link_v3_cuda"), "final_head");
+        assert_eq!(classify_kernel("mtp_chain_step_link_v4_cuda"), "final_head");
         assert_eq!(classify_kernel("bf16_gemm"), "other");
         assert_eq!(classify_kernel("something_new"), "other");
     }

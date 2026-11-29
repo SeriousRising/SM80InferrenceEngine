@@ -16,6 +16,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 SAMPLE_PTXAS_CLEAN = """\
 ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function 'qsa_index_scores_m1_cuda' for 'sm_80'
+ptxas info    : Function properties for qsa_index_scores_m1_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 52 registers, 256 bytes smem, 392 bytes cmem[0]
 ptxas info    : Compiling entry function 'qsa_index_scores_m8_cuda' for 'sm_80'
 ptxas info    : Function properties for qsa_index_scores_m8_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
@@ -192,17 +196,22 @@ class QsaScoresCudaPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / qsa_scores_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 3)
+            self.assertEqual(len(manifest["kernels"]), 4)
             self.assertEqual(
                 [k["name"] for k in manifest["kernels"]],
                 [
+                    "qsa_index_scores_m1_cuda",
                     "qsa_index_scores_m8_cuda",
                     "qsa_index_scores_m16_cuda",
                     "qsa_index_scores_m32_cuda",
                 ],
             )
             for kernel, expected_bm, expected_regs, expected_smem in zip(
-                manifest["kernels"], (8, 16, 32), (48, 64, 104), (12880, 17040, 25360), strict=True
+                manifest["kernels"],
+                (1, 8, 16, 32),
+                (52, 48, 64, 104),
+                (256, 12880, 17040, 25360),
+                strict=True,
             ):
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["hidden_arguments"], [])
@@ -242,7 +251,7 @@ class QsaScoresCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 3 kernels", proc.stdout)
+            self.assertIn("wrote 4 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -302,6 +311,7 @@ class QsaScoresCudaPackTest(unittest.TestCase):
             self.assertEqual(
                 payload["kernels"],
                 [
+                    "qsa_index_scores_m1_cuda",
                     "qsa_index_scores_m8_cuda",
                     "qsa_index_scores_m16_cuda",
                     "qsa_index_scores_m32_cuda",
@@ -317,15 +327,17 @@ class QsaScoresCudaPackTest(unittest.TestCase):
 
     def test_sm80_cuda_source_safety_invariants(self):
         src = qsa_scores_cuda.SOURCE_FILE.read_text(encoding="utf-8")
-        # All three entry points present with C linkage and launch bounds.
+        # All four entry points present with C linkage and launch bounds.
+        self.assertIn("qsa_index_scores_m1_cuda", src)
         self.assertIn("qsa_index_scores_m8_cuda", src)
         self.assertIn("qsa_index_scores_m16_cuda", src)
         self.assertIn("qsa_index_scores_m32_cuda", src)
+        self.assertIn('extern "C" __global__ void __launch_bounds__(128, 8) qsa_index_scores_m1_cuda', src)
         self.assertIn('extern "C" __global__ void __launch_bounds__(128, 6) qsa_index_scores_m8_cuda', src)
         self.assertIn('extern "C" __global__ void __launch_bounds__', src)
         # All __shared__ declarations carry alignas(16).
         shared_lines = [line.strip() for line in src.splitlines() if "__shared__" in line]
-        self.assertGreaterEqual(len(shared_lines), 4)
+        self.assertGreaterEqual(len(shared_lines), 5)
         for line in shared_lines:
             if line.startswith("//"):
                 continue
@@ -339,6 +351,7 @@ class QsaScoresCudaPackTest(unittest.TestCase):
         self.assertIn("ldmatrix.sync.aligned.m8n8.x4.shared.b16", src)
         self.assertIn("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32", src)
         self.assertIn("__shfl_xor_sync(0xffffffffu,", src)
+        self.assertIn("__shfl_xor_sync(hw_mask,", src)
         # Exact codebase QSA page geometry (PAGE = 64, CPAGE = PAGE / RATIO = 16).
         self.assertRegex(src, r"constexpr int PAGE = 64;")
         self.assertRegex(src, r"constexpr int CPAGE = PAGE / RATIO;")
@@ -347,7 +360,7 @@ class QsaScoresCudaPackTest(unittest.TestCase):
         self.assertIn("uint16_t q[2][Q_ROWS][BK];", src)
         # No warp-divergent __syncthreads inside `if (warp == 0)` or `if (tid < ...)` blocks.
         self.assertNotIn("if (warp == 0) {\n        __syncthreads", src)
-        self.assertEqual(len(re.findall(r"__syncthreads\(\);", src)), 7)
+        self.assertEqual(len(re.findall(r"__syncthreads\(\);", src)), 8)
 
     def test_xor_swizzle_and_transpose_zero_bank_conflicts(self):
         # 1. Verify cp.async.cg 8-lane groups (4 chunks/row x 2 rows = 32 banks) have 0 conflicts.
@@ -495,9 +508,46 @@ class QsaScoresCudaPackTest(unittest.TestCase):
                 block_m=32,
                 direct_pages=direct_pages,
             )
+            # Also verify Wave D3 m1 half-warp butterfly reduction parity (<= 1e-5 vs ref & m8).
+            sim_m1 = [[test_qsa_scores_cuda.SENTINEL] * cblocks_per_slot for _ in range(m)]
+            f32 = test_qsa_scores_cuda._f32
+            for row, pos in enumerate(positions):
+                vis = ((pos + 1) // qsa_scores_cuda.COMPRESS_RATIO) if pos >= 0 else 0
+                if vis == 0:
+                    continue
+                req = token_request[row]
+                first_cblock = page_table[req][0] * qsa_scores_cuda.CPAGE if direct_pages else 0
+                for blk in range(min(vis, cblocks_per_slot)):
+                    phys = (
+                        (first_cblock + blk)
+                        if direct_pages
+                        else (
+                            page_table[req][blk // qsa_scores_cuda.CPAGE] * qsa_scores_cuda.CPAGE
+                            + (blk % qsa_scores_cuda.CPAGE)
+                        )
+                    )
+                    kv = compressed_k[phys]
+                    h_dots = []
+                    for h in range(qsa_scores_cuda.INDEX_HEADS):
+                        qv = index_q[row][h]
+                        # 16 sub-lanes (each owns 1 dim in d_small=16) + 4-step xor butterfly reduction.
+                        lanes = [f32(f32(kv[sl]) * f32(qv[sl])) for sl in range(d_small)]
+                        for off in (8, 4, 2, 1):
+                            lanes = [f32(lanes[i] + lanes[i ^ off]) for i in range(d_small)]
+                        h_dots.append(lanes[0])
+                    p01 = f32((h_dots[0] if h_dots[0] > 0.0 else 0.0) + (h_dots[1] if h_dots[1] > 0.0 else 0.0))
+                    p23 = f32((h_dots[2] if h_dots[2] > 0.0 else 0.0) + (h_dots[3] if h_dots[3] > 0.0 else 0.0))
+                    sim_m1[row][blk] = f32(p01 + p23)
             self.assertEqual(sim_m8, ref, msg=f"{label}: m8 simulation != reference")
             self.assertEqual(sim_m16, ref, msg=f"{label}: m16 simulation != reference")
             self.assertEqual(sim_m32, ref, msg=f"{label}: m32 simulation != reference")
+            for row in range(m):
+                for blk in range(cblocks_per_slot):
+                    self.assertLessEqual(
+                        abs(sim_m1[row][blk] - sim_m8[row][blk]),
+                        1e-5,
+                        msg=f"{label}: m1 simulation != m8 at ({row}, {blk})",
+                    )
             # Confirm sentinel preserved beyond visible(row) for every row.
             for row, pos in enumerate(positions):
                 vis = (pos + 1) // qsa_scores_cuda.COMPRESS_RATIO

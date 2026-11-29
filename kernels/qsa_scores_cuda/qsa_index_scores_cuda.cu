@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Raw SM80 CUDA BF16 Tensor-Core tiled QSA index score kernels (Unit P25 + Wave Q31).
+// Raw SM80 CUDA BF16 Tensor-Core tiled QSA index score kernels (Unit P25 + Wave Q31 + Wave D3).
 //
-// Three entry points in one SM80 cubin (`qsa_index_scores_cuda.cubin`):
+// Four entry points in one SM80 cubin (`qsa_index_scores_cuda.cubin`):
+//   - qsa_index_scores_m1_cuda: BLOCK_M = 1 specialized single-row vectorized uint4
+//     dot-product across 4 index heads x D = 128 x BLOCK_N = 64 keys, grid = (M, cdiv(N, 64), 1),
+//     block = (128, 1, 1) (4 warps / 8 half-warps). Static smem = 256 B, 8 CTAs/SM, 0 B spills.
 //   - qsa_index_scores_m8_cuda: BLOCK_M = 8 query rows (32 query-head cols)
 //     x BLOCK_N = 64 compressed key blocks, grid = (cdiv(M, 8), cdiv(N, 64), 1),
 //     block = (128, 1, 1) (4 warps). Static smem = 12,880 B (< 13 KiB), 6 CTAs/SM.
@@ -23,8 +26,10 @@
 //     scores[row, block] =
 //       ((relu(dot(k[block], q[row, 0])) + relu(dot(k[block], q[row, 1])))
 //      + (relu(dot(k[block], q[row, 2])) + relu(dot(k[block], q[row, 3]))))
-//   with FP32 accumulation of BF16 x BF16 over D = 128 in exact k = 0..112
-//   m16n8k16 order. Entries with block >= visible(row) are never written.
+//   with FP32 accumulation of BF16 x BF16 over D = 128: `m8`/`m16`/`m32` use
+//   exact k = 0..112 `m16n8k16` MMA order, while `qsa_index_scores_m1_cuda`
+//   uses scalar FP32 FMA + 16-lane half-warp XOR butterfly reduction (matching
+//   `m8`/`m16` to <= 1e-5). Entries with block >= visible(row) are never written.
 //
 // SM80 design highlights:
 //   - 100% Tensor-Core utilization (0% head padding): 4 warps own 16 key rows
@@ -414,6 +419,136 @@ __device__ __forceinline__ void qsa_index_scores_tiled_impl(
 }
 
 }  // namespace
+
+// Wave D3: Specialized M=1 (single query row, 4 index heads x D = 128) vectorized uint4
+// scorer. Eliminates the 87.5% query-row padding overhead of m8 on Layer 48's chained M=1
+// draft steps while saturating HBM2e bandwidth via coalesced 16-lane half-warp 256-byte
+// compressed_k transactions (8 half-warps x 8 keys = BLOCK_N = 64 keys per CTA).
+extern "C" __global__ void __launch_bounds__(128, 8) qsa_index_scores_m1_cuda(
+    const __nv_bfloat16* __restrict__ index_q_ptr,
+    const __nv_bfloat16* __restrict__ compressed_ptr,
+    const int32_t* __restrict__ page_table_ptr,
+    int32_t page_table_stride,
+    const int32_t* __restrict__ positions_ptr,
+    const int32_t* __restrict__ token_request_ptr,
+    float* __restrict__ scores_ptr,
+    int32_t scores_stride,
+    int32_t num_tokens,
+    int32_t direct_pages
+) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= num_tokens) {
+        return;
+    }
+    const int block_base = static_cast<int>(blockIdx.y) * BLOCK_N;
+    const int32_t pos = positions_ptr[row];
+    const int32_t vis = (pos >= 0) ? ((pos + 1) / RATIO) : 0;
+    if (block_base >= vis) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int hw = tid >> 4;          // 0..7 half-warp index
+    const int sub_lane = tid & 15;    // 0..15 -> 8 BF16 elements (16 B uint4) of D = 128
+    const uint32_t hw_mask = ((tid & 31) < 16) ? 0x0000FFFFu : 0xFFFF0000u;
+
+    const int32_t req = token_request_ptr[row];
+    const int64_t req_page_base =
+        static_cast<int64_t>(req) * static_cast<int64_t>(page_table_stride);
+    const int64_t first_cblock =
+        direct_pages ? (static_cast<int64_t>(page_table_ptr[req_page_base]) * CPAGE) : 0;
+
+    // Load this lane's 8-BF16 slice for all 4 index heads once into FP32 registers.
+    float2 q_f[INDEX_HEADS][4];
+    const int64_t q_row_base = static_cast<int64_t>(row) * INDEX_HEADS * D + sub_lane * 8;
+    #pragma unroll
+    for (int h = 0; h < INDEX_HEADS; ++h) {
+        const uint4 raw_q = *reinterpret_cast<const uint4*>(
+            index_q_ptr + q_row_base + static_cast<int64_t>(h) * D
+        );
+        q_f[h][0] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_q.x));
+        q_f[h][1] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_q.y));
+        q_f[h][2] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_q.z));
+        q_f[h][3] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_q.w));
+    }
+
+    __shared__ alignas(16) float s_out[BLOCK_N];
+
+    auto load_k = [&](int block, bool valid) -> uint4 {
+        if (!valid) {
+            return make_uint4(0u, 0u, 0u, 0u);
+        }
+        int64_t phys;
+        if (direct_pages) {
+            phys = first_cblock + static_cast<int64_t>(block);
+        } else {
+            const int32_t page = page_table_ptr[req_page_base + (block / CPAGE)];
+            phys = static_cast<int64_t>(page) * CPAGE + (block % CPAGE);
+        }
+        return *reinterpret_cast<const uint4*>(
+            compressed_ptr + phys * D + sub_lane * 8
+        );
+    };
+
+    auto score_k = [&](const uint4& raw_k) -> float {
+        const float2 k0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_k.x));
+        const float2 k1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_k.y));
+        const float2 k2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_k.z));
+        const float2 k3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_k.w));
+        float d[INDEX_HEADS];
+        #pragma unroll
+        for (int h = 0; h < INDEX_HEADS; ++h) {
+            float a = k0.x * q_f[h][0].x;
+            a = fmaf(k0.y, q_f[h][0].y, a);
+            a = fmaf(k1.x, q_f[h][1].x, a);
+            a = fmaf(k1.y, q_f[h][1].y, a);
+            a = fmaf(k2.x, q_f[h][2].x, a);
+            a = fmaf(k2.y, q_f[h][2].y, a);
+            a = fmaf(k3.x, q_f[h][3].x, a);
+            a = fmaf(k3.y, q_f[h][3].y, a);
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                a += __shfl_xor_sync(hw_mask, a, off);
+            }
+            d[h] = a;
+        }
+        return (fmaxf(d[0], 0.0f) + fmaxf(d[1], 0.0f))
+             + (fmaxf(d[2], 0.0f) + fmaxf(d[3], 0.0f));
+    };
+
+    // Each of the 8 half-warps computes 8 contiguous key blocks in 2-key pipelined pairs.
+    #pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        const int k_idx0 = hw * 8 + pair * 2;
+        const int k_idx1 = k_idx0 + 1;
+        const int blk0 = block_base + k_idx0;
+        const int blk1 = block_base + k_idx1;
+        const bool v0 = (blk0 < vis);
+        const bool v1 = (blk1 < vis);
+        const uint4 raw_k0 = load_k(blk0, v0);
+        const uint4 raw_k1 = load_k(blk1, v1);
+        const float s0 = score_k(raw_k0);
+        const float s1 = score_k(raw_k1);
+        if (sub_lane == 0) {
+            if (v0) {
+                s_out[k_idx0] = s0;
+            }
+            if (v1) {
+                s_out[k_idx1] = s1;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < BLOCK_N) {
+        const int blk = block_base + tid;
+        if (blk < vis) {
+            const int64_t out_row_base =
+                static_cast<int64_t>(row) * static_cast<int64_t>(scores_stride);
+            scores_ptr[out_row_base + blk] = s_out[tid];
+        }
+    }
+}
 
 extern "C" __global__ void __launch_bounds__(128, 6) qsa_index_scores_m8_cuda(
     const __nv_bfloat16* __restrict__ index_q_ptr,

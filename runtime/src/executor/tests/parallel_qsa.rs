@@ -1092,6 +1092,7 @@ fn native_qsa_full80_flat_attention_falls_back_without_a_staged_proof() {
         qsa_uniform_five: false,
         qsa_extended_ring: false,
         qsa_skip_ring_write: false,
+        qsa_reuse_selection: false,
     };
     mock::clear_launches();
     executor.launch_qsa(3, 3, unproven, 1).unwrap();
@@ -1894,6 +1895,7 @@ fn qsa_scores_cuda_default_off_validation_dispatch_and_decode_invariance() {
         qsa_uniform_five: false,
         qsa_extended_ring: false,
         qsa_skip_ring_write: false,
+        qsa_reuse_selection: false,
     };
     mock::clear_launches();
     exec.launch_qsa(3, 3, noncontig_80, 1).unwrap();
@@ -1978,6 +1980,7 @@ fn qsa_scores_cuda_default_off_validation_dispatch_and_decode_invariance() {
         qsa_uniform_five: false,
         qsa_extended_ring: false,
         qsa_skip_ring_write: false,
+        qsa_reuse_selection: false,
     };
     mock::clear_launches();
     exec_256.launch_qsa(3, 3, noncontig_256, 1).unwrap();
@@ -2394,6 +2397,7 @@ fn qsa_decode_cuda_default_off_validation_zero_vram_and_dispatch() {
             qsa_uniform_five: true,
             qsa_extended_ring: false,
             qsa_skip_ring_write: false,
+            qsa_reuse_selection: false,
         },
         1,
     )
@@ -2530,6 +2534,7 @@ fn qsa_decode_cuda_cuda_graph_static_splits_and_contiguous_key() {
         qsa_uniform_five: false,
         qsa_extended_ring: false,
         qsa_skip_ring_write: false,
+        qsa_reuse_selection: false,
     };
     b_exec.qsa.as_mut().unwrap().max_position = 4095;
     let key_4095 = b_exec.graph_key(&b_batch, staged_b).expect("key at 4095");
@@ -2652,6 +2657,7 @@ fn qsa_decode_cuda_cuda_graph_static_splits_and_contiguous_key() {
         qsa_uniform_five: true,
         qsa_extended_ring: false,
         qsa_skip_ring_write: false,
+        qsa_reuse_selection: false,
     };
     let staged_noncontig = StagedStep {
         qsa_contiguous_pages: false,
@@ -2789,8 +2795,8 @@ fn qsa_scores_cuda_decode_validation_dispatch_buckets_and_legacy_fallback() {
     let captured_m1 = mock::captured_launches();
     let score_m1 = captured_m1
         .iter()
-        .find(|l| l.name == "qsa_index_scores_m8_cuda")
-        .expect("M=1 deep decode must capture qsa_index_scores_m8_cuda");
+        .find(|l| l.name == "qsa_index_scores_m1_cuda")
+        .expect("M=1 deep decode must capture qsa_index_scores_m1_cuda");
     assert_eq!(score_m1.grid, [1, 12_288 / 64, 1]);
     assert_eq!(score_m1.arguments[8], 1);
     exec.commit(req0, 0).unwrap();
@@ -2825,6 +2831,7 @@ fn qsa_scores_cuda_decode_validation_dispatch_buckets_and_legacy_fallback() {
         qsa_uniform_five: false,
         qsa_extended_ring: false,
         qsa_skip_ring_write: false,
+        qsa_reuse_selection: false,
     };
     let staged_nc = StagedStep {
         qsa_contiguous_pages: false,
@@ -3039,5 +3046,182 @@ fn qsa_cuda_select_split_validation_vram_dispatch_and_legacy_fallback() {
         legacy_cap
             .iter()
             .all(|l| !l.name.starts_with("qsa_select_split_"))
+    );
+}
+
+#[test]
+fn wave_d3_qsa_decode_splits_v2_coarse_buckets_and_m1_scores() {
+    let ctx = context();
+    let (directory, table, qsa_dir) = (kernels(), ple_directory(), opt_in_kernels());
+    let package = hybrid_package();
+    let prefill_pack = Directory::new();
+    qsa_prefill_cuda::write_mock_pack(&prefill_pack.0);
+    let legacy_prefill_pack = Directory::new();
+    qsa_prefill_cuda::write_mock_pack_legacy_16(&legacy_prefill_pack.0);
+    let scores_pack = Directory::new();
+    qsa_scores_cuda::write_mock_pack(&scores_pack.0);
+    let legacy_scores_v2 = Directory::new();
+    qsa_scores_cuda::write_mock_pack_legacy_no_m1(&legacy_scores_v2.0);
+    let select_pack = Directory::new();
+    qsa_cuda::write_mock_pack(&select_pack.0);
+
+    // 1. Validation: --qsa-decode-splits-v2 requires --qsa-decode-cuda.
+    let bad_v2 = ExecutorOptions {
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        qsa_decode_splits_v2: true,
+        ..ple_options(&package, &table)
+    };
+    let err = load_range(&ctx, &package, &directory, &bad_v2)
+        .err()
+        .expect("qsa_decode_splits_v2 without qsa_decode_cuda must fail");
+    assert!(err.to_string().contains("--qsa-decode-cuda"), "{err}");
+
+    // 2. 0 B VRAM delta for qsa_decode_splits_v2 + qsa_coarse_graph_buckets.
+    let base_opts = ExecutorOptions {
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        cuda_graph: true,
+        max_context: Some(262_144),
+        slots: Some(4),
+        qwen_slim_scratch: true,
+        qsa_decode_cuda: true,
+        qsa_prefill_cuda_kernels: Some(prefill_pack.0.clone()),
+        qsa_scores_cuda: true,
+        qsa_scores_cuda_decode: true,
+        qsa_scores_cuda_kernels: Some(scores_pack.0.clone()),
+        qsa_cuda_select: true,
+        qsa_cuda_select_split: true,
+        qsa_cuda_kernels: Some(select_pack.0.clone()),
+        ..ple_options(&package, &table)
+    };
+    let d3_opts = ExecutorOptions {
+        qsa_decode_splits_v2: true,
+        qsa_coarse_graph_buckets: true,
+        ..base_opts.clone()
+    };
+    let base_exec = load_range(&ctx, &package, &directory, &base_opts).unwrap();
+    let mut exec = load_range(&ctx, &package, &directory, &d3_opts).unwrap();
+    assert_eq!(
+        exec.footprint().total(),
+        base_exec.footprint().total(),
+        "Wave D3 decode splits v2 + coarse buckets must have 0 B VRAM delta"
+    );
+
+    let req = exec.acquire().unwrap();
+    exec.initialize_fresh(req).unwrap();
+
+    // 3. Verify decode_splits_v2 + m1 scores + coarse Tier 1 (visible <= 20480 -> single-CTA select, 0 recaptures across 4k..80k).
+    exec.slots[req.slot_index()].position = 8_192;
+    mock::clear_launches();
+    let t1 = exec.bench_step_generation(&[decode(req, 1)]).unwrap();
+    assert!(!t1.graph.replay);
+    let cap_m1_t1 = mock::captured_launches();
+    assert!(
+        cap_m1_t1
+            .iter()
+            .any(|l| { l.name == qsa_prefill_cuda::SPLIT_KERNEL && l.grid == [1, 32, 2] }),
+        "M=1 with --qsa-decode-splits-v2 must launch 32 splits: {cap_m1_t1:?}"
+    );
+    assert!(
+        cap_m1_t1
+            .iter()
+            .any(|l| { l.name == qsa_scores_cuda::SCORES_M1_KERNEL && l.grid == [1, 320, 1] }),
+        "M=1 with coarse Tier 1 (20480 blocks -> 320 N-tiles) must dispatch m1_cuda: {cap_m1_t1:?}"
+    );
+    assert!(
+        cap_m1_t1
+            .iter()
+            .any(|l| l.name == qsa_cuda::SELECT_KERNEL && l.grid == [1, 1, 1]),
+        "coarse Tier 1 (<=20480 blocks) must use single-CTA select"
+    );
+    assert!(
+        cap_m1_t1
+            .iter()
+            .all(|l| !l.name.starts_with("qsa_select_split_")),
+        "coarse Tier 1 must not trigger split select"
+    );
+    exec.commit(req, 0).unwrap();
+
+    // Jump from 8k to 60k (still <= 20,480 blocks = 80k tokens): must REPLAY SAME graph (0 cold recapture!).
+    exec.slots[req.slot_index()].position = 60_000;
+    let t1_replay = exec.bench_step_generation(&[decode(req, 1)]).unwrap();
+    assert!(
+        t1_replay.graph.replay,
+        "coarse Tier 1 must replay same graph from 8k through 60k without recapturing"
+    );
+    exec.commit(req, 0).unwrap();
+
+    // 4. Coarse Tier 2 (visible > 20,480 -> max_context / 4 = 65,536 blocks = 1024 N-tiles, split select).
+    exec.slots[req.slot_index()].position = 120_000;
+    mock::clear_launches();
+    let t2 = exec.bench_step_generation(&[decode(req, 1)]).unwrap();
+    assert!(!t2.graph.replay);
+    let cap_m1_t2 = mock::captured_launches();
+    assert!(
+        cap_m1_t2
+            .iter()
+            .any(|l| { l.name == qsa_scores_cuda::SCORES_M1_KERNEL && l.grid == [1, 1024, 1] }),
+        "coarse Tier 2 (65536 blocks -> 1024 N-tiles) must dispatch m1_cuda: {cap_m1_t2:?}"
+    );
+    assert!(
+        cap_m1_t2
+            .iter()
+            .any(|l| { l.name == qsa_cuda::SELECT_SPLIT_HIST_KERNEL && l.grid == [1, 32, 1] }),
+        "coarse Tier 2 (>20480 blocks) must use 4-kernel split select"
+    );
+    exec.commit(req, 0).unwrap();
+
+    // Jump from 120k to 220k: must REPLAY SAME Tier 2 graph (0 cold recapture!).
+    exec.slots[req.slot_index()].position = 220_000;
+    let t2_replay = exec.bench_step_generation(&[decode(req, 1)]).unwrap();
+    assert!(
+        t2_replay.graph.replay,
+        "coarse Tier 2 must replay same graph from 120k through 220k without recapturing"
+    );
+    exec.commit(req, 0).unwrap();
+
+    // 5. M=5 (2..=8) under --qsa-decode-splits-v2 uses 16 splits and m8 scores.
+    mock::clear_launches();
+    exec.bench_step_generation(&[decode(req, 5)]).unwrap();
+    let cap_m5 = mock::captured_launches();
+    assert!(
+        cap_m5
+            .iter()
+            .any(|l| { l.name == qsa_prefill_cuda::SPLIT_KERNEL && l.grid == [5, 16, 2] }),
+        "M=5 with --qsa-decode-splits-v2 must launch 16 splits: {cap_m5:?}"
+    );
+    assert!(
+        cap_m5
+            .iter()
+            .any(|l| l.name == qsa_scores_cuda::SCORES_M8_KERNEL),
+        "M=5 must use m8_cuda scorer"
+    );
+    exec.commit(req, 4).unwrap();
+
+    // 6. Legacy MAX_SPLITS=16 qsa_prefill_cuda pack + legacy v2 scores pack (no m1) cleanly clamp/fallback.
+    let legacy_opts = ExecutorOptions {
+        qsa_prefill_cuda_kernels: Some(legacy_prefill_pack.0.clone()),
+        qsa_scores_cuda_kernels: Some(legacy_scores_v2.0.clone()),
+        ..d3_opts
+    };
+    let mut legacy_exec = load_range(&ctx, &package, &directory, &legacy_opts).unwrap();
+    let lreq = legacy_exec.acquire().unwrap();
+    legacy_exec.initialize_fresh(lreq).unwrap();
+    legacy_exec.slots[lreq.slot_index()].position = 120_000;
+    mock::clear_launches();
+    legacy_exec
+        .bench_step_generation(&[decode(lreq, 1)])
+        .unwrap();
+    let legacy_cap = mock::captured_launches();
+    assert!(
+        legacy_cap
+            .iter()
+            .any(|l| { l.name == qsa_prefill_cuda::SPLIT_KERNEL && l.grid == [1, 16, 2] }),
+        "legacy MAX_SPLITS=16 pack must cleanly clamp v2 M=1 splits to 16"
+    );
+    assert!(
+        legacy_cap
+            .iter()
+            .any(|l| l.name == qsa_scores_cuda::SCORES_M8_KERNEL),
+        "legacy v2 scores pack without m1 must cleanly fall back to m8_cuda for M=1"
     );
 }

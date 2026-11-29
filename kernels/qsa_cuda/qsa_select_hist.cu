@@ -120,6 +120,53 @@ __device__ __forceinline__ void block_ballot_scan(
     out_total = *s_total;
 }
 
+// Block-wide exclusive prefix sum of a per-thread uint32_t count (0..4) across 512 threads.
+// Used by vectorized float4 compaction loops to emit up to 4 surviving candidates per thread
+// in strictly ascending index order with 4x fewer barriers than scalar ballot scans.
+__device__ __forceinline__ void block_u32_scan(
+    uint32_t val,
+    int warp,
+    int lane,
+    uint32_t* warp_totals,
+    uint32_t* warp_offsets,
+    uint32_t* s_total,
+    uint32_t& out_pos,
+    uint32_t& out_total
+) {
+    uint32_t warp_incl = val;
+    #pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+        uint32_t up = __shfl_up_sync(0xffffffffu, warp_incl, offset);
+        if (lane >= offset) {
+            warp_incl += up;
+        }
+    }
+    if (lane == 31) {
+        warp_totals[warp] = warp_incl;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        uint32_t v = (lane < NUM_WARPS) ? warp_totals[lane] : 0u;
+        uint32_t incl = v;
+        #pragma unroll
+        for (int offset = 1; offset < NUM_WARPS; offset <<= 1) {
+            uint32_t up = __shfl_up_sync(0xffffffffu, incl, offset);
+            if (lane >= offset) {
+                incl += up;
+            }
+        }
+        if (lane < NUM_WARPS) {
+            warp_offsets[lane] = incl - v;
+            if (lane == NUM_WARPS - 1) {
+                *s_total = incl;
+            }
+        }
+    }
+    __syncthreads();
+    out_pos = warp_offsets[warp] + (warp_incl - val);
+    out_total = *s_total;
+}
+
 // Descending prefix sum over `hist[0..BINS-1]` (BINS must be a multiple of 512)
 // to find the largest bin `b` whose cumulative count from `BINS-1` down to `b`
 // reaches `target` (1 <= target <= sum(hist)).
@@ -289,24 +336,96 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 2) void qsa_select_hist_c
         // purely in smem, and emit directly from smem (only 2 global passes total).
         // ---------------------------------------------------------------------
         uint32_t written = 0u;
-        for (int base = 0; base < visible; base += BLOCK_THREADS) {
-            int idx = base + tid;
-            uint32_t key = 0u;
-            bool keep = false;
-            if (idx < visible) {
-                key = ordered_key(row_scores[idx]);
-                keep = (key >> 20) >= b1;
+        if (f4_aligned) {
+            for (int vbase = 0; vbase < vec_count; vbase += BLOCK_THREADS) {
+                const int v = vbase + tid;
+                uint32_t k0 = 0u, k1 = 0u, k2 = 0u, k3 = 0u;
+                bool keep0 = false, keep1 = false, keep2 = false, keep3 = false;
+                if (v < vec_count) {
+                    const float4 vals = row_scores_f4[v];
+                    k0 = ordered_key(vals.x);
+                    k1 = ordered_key(vals.y);
+                    k2 = ordered_key(vals.z);
+                    k3 = ordered_key(vals.w);
+                    keep0 = (k0 >> 20) >= b1;
+                    keep1 = (k1 >> 20) >= b1;
+                    keep2 = (k2 >> 20) >= b1;
+                    keep3 = (k3 >> 20) >= b1;
+                }
+                const uint32_t my_cnt = static_cast<uint32_t>(keep0)
+                    + static_cast<uint32_t>(keep1)
+                    + static_cast<uint32_t>(keep2)
+                    + static_cast<uint32_t>(keep3);
+                uint32_t pos = 0u;
+                uint32_t chunk_cnt = 0u;
+                block_u32_scan(
+                    my_cnt, warp, lane, warp_totals, warp_offsets, &s_total, pos, chunk_cnt
+                );
+                if (my_cnt != 0u) {
+                    const int idx0 = v << 2;
+                    uint32_t p = written + pos;
+                    if (keep0) {
+                        cand_keys[p] = k0;
+                        cand_idx[p] = idx0;
+                        ++p;
+                    }
+                    if (keep1) {
+                        cand_keys[p] = k1;
+                        cand_idx[p] = idx0 + 1;
+                        ++p;
+                    }
+                    if (keep2) {
+                        cand_keys[p] = k2;
+                        cand_idx[p] = idx0 + 2;
+                        ++p;
+                    }
+                    if (keep3) {
+                        cand_keys[p] = k3;
+                        cand_idx[p] = idx0 + 3;
+                    }
+                }
+                written += chunk_cnt;
             }
-            uint32_t pos = 0u;
-            uint32_t chunk_cnt = 0u;
-            block_ballot_scan(
-                keep, warp, lane, warp_totals, warp_offsets, &s_total, pos, chunk_cnt
-            );
-            if (keep) {
-                cand_keys[written + pos] = key;
-                cand_idx[written + pos] = idx;
+            const int tail_base = vec_count << 2;
+            if (tail_base < visible) {
+                const int idx = tail_base + tid;
+                uint32_t key = 0u;
+                bool keep = false;
+                if (idx < visible) {
+                    key = ordered_key(row_scores[idx]);
+                    keep = (key >> 20) >= b1;
+                }
+                uint32_t pos = 0u;
+                uint32_t chunk_cnt = 0u;
+                block_ballot_scan(
+                    keep, warp, lane, warp_totals, warp_offsets, &s_total, pos, chunk_cnt
+                );
+                if (keep) {
+                    cand_keys[written + pos] = key;
+                    cand_idx[written + pos] = idx;
+                }
+                written += chunk_cnt;
             }
-            written += chunk_cnt;
+        } else {
+            for (int base = 0; base < visible; base += BLOCK_THREADS) {
+                int idx = base + tid;
+                uint32_t key = 0u;
+                bool keep = false;
+                if (idx < visible) {
+                    key = ordered_key(row_scores[idx]);
+                    keep = (key >> 20) >= b1;
+                }
+                uint32_t pos = 0u;
+                uint32_t chunk_cnt = 0u;
+                block_ballot_scan(
+                    keep, warp, lane, warp_totals, warp_offsets, &s_total, pos, chunk_cnt
+                );
+                if (keep) {
+                    cand_keys[written + pos] = key;
+                    cand_idx[written + pos] = idx;
+                }
+                written += chunk_cnt;
+            }
         }
         __syncthreads();
 
@@ -730,25 +849,102 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 2) void qsa_select_split_
 
     const float* __restrict__ row_scores =
         scores_ptr + static_cast<size_t>(row) * static_cast<size_t>(scores_stride);
+    const float* __restrict__ chunk_scores = row_scores + start;
+    const int chunk_len = end - start;
+    const bool f4_aligned = (reinterpret_cast<uintptr_t>(chunk_scores) & 15u) == 0u;
     uint32_t local_cnt = 0u;
-    for (int base = start; base < end; base += BLOCK_THREADS) {
-        int idx = base + tid;
-        uint32_t key = 0u;
-        bool keep = false;
-        if (idx < end) {
-            key = ordered_key(row_scores[idx]);
-            keep = (key >> 20) >= b1;
+    if (f4_aligned) {
+        const int vec_count = chunk_len >> 2;
+        const float4* __restrict__ chunk_f4 = reinterpret_cast<const float4*>(chunk_scores);
+        for (int vbase = 0; vbase < vec_count; vbase += BLOCK_THREADS) {
+            const int v = vbase + tid;
+            uint32_t k0 = 0u, k1 = 0u, k2 = 0u, k3 = 0u;
+            bool keep0 = false, keep1 = false, keep2 = false, keep3 = false;
+            if (v < vec_count) {
+                const float4 vals = chunk_f4[v];
+                k0 = ordered_key(vals.x);
+                k1 = ordered_key(vals.y);
+                k2 = ordered_key(vals.z);
+                k3 = ordered_key(vals.w);
+                keep0 = (k0 >> 20) >= b1;
+                keep1 = (k1 >> 20) >= b1;
+                keep2 = (k2 >> 20) >= b1;
+                keep3 = (k3 >> 20) >= b1;
+            }
+            const uint32_t my_cnt = static_cast<uint32_t>(keep0)
+                + static_cast<uint32_t>(keep1)
+                + static_cast<uint32_t>(keep2)
+                + static_cast<uint32_t>(keep3);
+            uint32_t pos = 0u;
+            uint32_t chunk_cnt = 0u;
+            block_u32_scan(
+                my_cnt, warp, lane, warp_totals, warp_offsets, &s_total, pos, chunk_cnt
+            );
+            if (my_cnt != 0u) {
+                const int idx0 = start + (v << 2);
+                uint32_t p = local_cnt + pos;
+                if (keep0) {
+                    local_keys[p] = k0;
+                    local_idx[p] = idx0;
+                    ++p;
+                }
+                if (keep1) {
+                    local_keys[p] = k1;
+                    local_idx[p] = idx0 + 1;
+                    ++p;
+                }
+                if (keep2) {
+                    local_keys[p] = k2;
+                    local_idx[p] = idx0 + 2;
+                    ++p;
+                }
+                if (keep3) {
+                    local_keys[p] = k3;
+                    local_idx[p] = idx0 + 3;
+                }
+            }
+            local_cnt += chunk_cnt;
         }
-        uint32_t pos = 0u;
-        uint32_t chunk_cnt = 0u;
-        block_ballot_scan(
-            keep, warp, lane, warp_totals, warp_offsets, &s_total, pos, chunk_cnt
-        );
-        if (keep) {
-            local_keys[local_cnt + pos] = key;
-            local_idx[local_cnt + pos] = idx;
+        const int tail_base = vec_count << 2;
+        if (tail_base < chunk_len) {
+            const int tail_off = tail_base + tid;
+            uint32_t key = 0u;
+            bool keep = false;
+            if (tail_off < chunk_len) {
+                key = ordered_key(chunk_scores[tail_off]);
+                keep = (key >> 20) >= b1;
+            }
+            uint32_t pos = 0u;
+            uint32_t chunk_cnt = 0u;
+            block_ballot_scan(
+                keep, warp, lane, warp_totals, warp_offsets, &s_total, pos, chunk_cnt
+            );
+            if (keep) {
+                local_keys[local_cnt + pos] = key;
+                local_idx[local_cnt + pos] = start + tail_off;
+            }
+            local_cnt += chunk_cnt;
         }
-        local_cnt += chunk_cnt;
+    } else {
+        for (int base = start; base < end; base += BLOCK_THREADS) {
+            int idx = base + tid;
+            uint32_t key = 0u;
+            bool keep = false;
+            if (idx < end) {
+                key = ordered_key(row_scores[idx]);
+                keep = (key >> 20) >= b1;
+            }
+            uint32_t pos = 0u;
+            uint32_t chunk_cnt = 0u;
+            block_ballot_scan(
+                keep, warp, lane, warp_totals, warp_offsets, &s_total, pos, chunk_cnt
+            );
+            if (keep) {
+                local_keys[local_cnt + pos] = key;
+                local_idx[local_cnt + pos] = idx;
+            }
+            local_cnt += chunk_cnt;
+        }
     }
 
     if (local_cnt == 0u) {

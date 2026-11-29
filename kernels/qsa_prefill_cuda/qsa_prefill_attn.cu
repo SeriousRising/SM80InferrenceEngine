@@ -11,7 +11,7 @@
 //
 // Geometry (fixed QSA layer constants):
 //   HEADS = 24, KV_HEADS = 2, GROUP = 12, D = 256, BN = 32, PAGE = 64,
-//   SEL_STRIDE = 2052 (512 * 4 + 4), QKV_STRIDE = 13952, MAX_SPLITS = 16.
+//   SEL_STRIDE = 2052 (512 * 4 + 4), QKV_STRIDE = 13952, MAX_SPLITS = 32.
 //
 // SM80 design highlights:
 //   - 4 warps (128 threads) partition D = 256 into 4 x 64-dim slices.
@@ -42,7 +42,7 @@ constexpr int BN = 32;
 constexpr int PAGE = 64;
 constexpr int SEL_STRIDE = 2052;          // 512 * 4 + 4
 constexpr int QKV_STRIDE = 13952;
-constexpr int MAX_SPLITS = 16;
+constexpr int MAX_SPLITS = 32;
 
 constexpr int NUM_WARPS = 4;
 constexpr int BLOCK_THREADS = NUM_WARPS * 32;  // 128
@@ -595,29 +595,20 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 8) void qsa_prefill_attn_
         splits = MAX_SPLITS;
     }
 
-    float lse_vals[MAX_SPLITS];
-    float largest = -INFINITY;
-    for (int s = 0; s < splits; ++s) {
-        const int64_t p_idx = (static_cast<int64_t>(row) * splits + s) * HEADS + head;
-        const float v = partial_lse_ptr[p_idx];
-        lse_vals[s] = v;
-        if (v > largest) {
-            largest = v;
-        }
-    }
-
-    float weights[MAX_SPLITS];
-    float denom = 0.0f;
-    for (int s = 0; s < splits; ++s) {
-        const float w = (lse_vals[s] > -1.0e30f) ? exp2f(lse_vals[s] - largest) : 0.0f;
-        weights[s] = w;
-        denom += w;
-    }
+    // All 32 lanes in a warp cooperate on the split-K LSE reduction (MAX_SPLITS = 32).
+    // Each lane holds 1 split weight in a register and broadcasts via __shfl_sync, keeping
+    // 0 B static shared memory, 0 B stack frame, and 0 B register spills for splits <= 32.
+    const float my_lse = (lane < splits)
+        ? partial_lse_ptr[(static_cast<int64_t>(row) * splits + lane) * HEADS + head]
+        : -INFINITY;
+    const float largest = warp_reduce_max(my_lse);
+    const float my_w = (lane < splits && my_lse > -1.0e30f) ? exp2f(my_lse - largest) : 0.0f;
+    const float denom = warp_reduce_sum(my_w);
 
     const int d = lane * 8;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int s = 0; s < splits; ++s) {
-        const float w = weights[s];
+        const float w = __shfl_sync(0xffffffffu, my_w, s);
         if (w > 0.0f) {
             const int64_t p_base =
                 ((static_cast<int64_t>(row) * splits + s) * HEADS + head) * D + d;
