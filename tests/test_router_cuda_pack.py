@@ -576,7 +576,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / router_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 13)
+            self.assertEqual(len(manifest["kernels"]), 15)
             names = [k["name"] for k in manifest["kernels"]]
             self.assertEqual(
                 names,
@@ -594,6 +594,8 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                     "router_top10_align8_fused_e512_k10",
                     "router_top10_align8_m8_v2_e512_k10",
                     "moe_reduce_shared_gate_strided_bf16_v2",
+                    "moe_reduce_shared_gate_strided_bf16_v3",
+                    "embed_broadcast_ple_fp8_lut_cuda",
                 ],
             )
             legacy_align = manifest["kernels"][5]
@@ -645,6 +647,21 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                         kernel["constexprs"],
                         {"H": 2560, "TOPK": 10, "BLOCK_H": 256, "VEC_WIDTH": 8},
                     )
+                elif index == 13:
+                    expected_warps = 4
+                    self.assertEqual(kernel["arguments"], manifest["kernels"][2]["arguments"])
+                    self.assertEqual(kernel["grid"], "(cdiv(M, 2), 5, 1)")
+                    self.assertEqual(
+                        kernel["constexprs"],
+                        {"H": 2560, "TOPK": 10, "VEC_WIDTH": 8},
+                    )
+                elif index == 14:
+                    expected_warps = 2
+                    self.assertEqual(kernel["grid"], "(M, 5, 1)")
+                    self.assertEqual(
+                        kernel["constexprs"],
+                        {"H": 2560, "HC_STREAMS": 4, "PLE_EMBED": 2560},
+                    )
                 self.assertEqual(kernel["num_warps"], expected_warps)
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
                 self.assertEqual(kernel["cubin"], router_cuda.CUBIN_NAME)
@@ -669,7 +686,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 13 kernels", proc.stdout)
+            self.assertIn("wrote 15 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -695,7 +712,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             self.assertEqual(payload["router_align_v2_m_values"], [0, 1, 2, 5, 7, 8])
             self.assertEqual(payload["moe_reduce_v2_m_values"], [1, 2, 5, 7, 8, 20, 40, 80])
             self.assertTrue(payload["ptxas_spill_check"])
-            self.assertEqual(len(payload["kernels"]), 13)
+            self.assertEqual(len(payload["kernels"]), 15)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_reference_marlin_align8_python_handles_up_to_256_tokens(self):

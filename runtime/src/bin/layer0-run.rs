@@ -320,6 +320,14 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.qwen_moe_reduce_v2_all_m = true;
             continue;
         }
+        if argument == "--qwen-moe-reduce-v3" {
+            options.qwen_moe_reduce_v3 = true;
+            continue;
+        }
+        if argument == "--fast-gpu-embed-ple-upload" {
+            options.fast_gpu_embed_ple_upload = true;
+            continue;
+        }
         if argument == "--qwen-hc-up-repacked" {
             options.qwen_hc_up_repacked = true;
             continue;
@@ -699,6 +707,17 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     }
     if options.qwen_moe_reduce_v2_all_m && !options.moe_zero_copy_overlap {
         return Err("--qwen-moe-reduce-v2-all-m requires --moe-zero-copy-overlap".to_owned());
+    }
+    if options.qwen_moe_reduce_v3 && !options.moe_zero_copy_overlap {
+        return Err("--qwen-moe-reduce-v3 requires --moe-zero-copy-overlap".to_owned());
+    }
+    if options.fast_gpu_embed_ple_upload
+        && (!options.moe_zero_copy_overlap || !options.fast_ple_stage)
+    {
+        return Err(
+            "--fast-gpu-embed-ple-upload requires --moe-zero-copy-overlap and --fast-ple-stage"
+                .to_owned(),
+        );
     }
     if options.qwen_skip_prefill_final_hc && !options.qwen_prefill_last_logits {
         return Err("--qwen-skip-prefill-final-hc requires --qwen-prefill-last-logits".to_owned());

@@ -456,6 +456,35 @@ impl PleHost {
         Ok(())
     }
 
+    /// Exact 256-entry FP8-byte -> scaled BF16 lookup table (512 bytes) for GPU-side PLE dequant.
+    pub fn bf16_lut(&self) -> &[u16; 256] {
+        &self.bf16
+    }
+
+    /// Copies raw FP8 table rows of `ids` into `out` with x86_64 L1 software prefetching.
+    pub fn gather_raw_prefetched(&self, ids: &[i64], out: &mut [u8]) -> Result<(), String> {
+        if out.len() != ids.len() * self.row_bytes {
+            return Err("PLE gather buffer has the wrong length".to_owned());
+        }
+        const PREFETCH_DIST: usize = 4;
+        #[cfg(target_arch = "x86_64")]
+        for &id in ids.iter().take(PREFETCH_DIST) {
+            if let Ok(row) = self.row(id) {
+                prefetch_slice_l1(row);
+            }
+        }
+        for (i, (target, &id)) in out.chunks_exact_mut(self.row_bytes).zip(ids).enumerate() {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(&ahead_id) = ids.get(i + PREFETCH_DIST)
+                && let Ok(ahead_row) = self.row(ahead_id)
+            {
+                prefetch_slice_l1(ahead_row);
+            }
+            target.copy_from_slice(self.row(id)?);
+        }
+        Ok(())
+    }
+
     /// BF16 embeddings of gathered FP8 rows, bit-identical to vLLM's lookup.
     pub fn dequantize(&self, fp8: &[u8], out: &mut [u16]) {
         assert_eq!(fp8.len(), out.len(), "PLE dequantize length");
@@ -1228,6 +1257,163 @@ impl PleGatherPool {
                     &ple_ids[tok_start * heads..tok_end * heads],
                     chunk_ple,
                 ) {
+                    record_error(1, chunk_idx, err);
+                }
+            }
+        });
+
+        if let Some((_, err)) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Wave v16 (Neon A3): Parallel gather of 1x BF16 embeddings (`[tokens, hidden_size]`) and
+    /// raw FP8 PLE rows (`[tokens, ple_embed]` u8) for GPU-side broadcast + LUT dequantization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_embed_1x_and_ple_raw_fp8_parallel(
+        &self,
+        token_ids: &[i64],
+        embed_table: &[u8],
+        hidden_size: usize,
+        embed_1x_out: &mut [u16],
+        ple: Option<(&PleHost, &[i64], &mut [u8])>,
+        prefetch_madvise: bool,
+    ) -> Result<(), String> {
+        let tokens = token_ids.len();
+        if hidden_size == 0 {
+            return Err("embedding dimensions must be non-zero".to_owned());
+        }
+        let row_bytes = hidden_size
+            .checked_mul(2)
+            .ok_or_else(|| "embedding row byte length overflow".to_owned())?;
+        let expected_embed_len = tokens
+            .checked_mul(hidden_size)
+            .ok_or_else(|| "embedding staging buffer length overflow".to_owned())?;
+        if embed_1x_out.len() != expected_embed_len {
+            return Err("embedding 1x staging buffer has the wrong length".to_owned());
+        }
+        let ple_meta = if let Some((ple_host, ple_ids, ref ple_fp8_out)) = ple {
+            let heads = ple_host.hash.heads();
+            let ple_embed = heads
+                .checked_mul(ple_host.row_bytes())
+                .ok_or_else(|| "PLE embedding width overflow".to_owned())?;
+            let expected_ple_ids = tokens
+                .checked_mul(heads)
+                .ok_or_else(|| "PLE id count overflow".to_owned())?;
+            let expected_ple_out = tokens
+                .checked_mul(ple_embed)
+                .ok_or_else(|| "PLE raw gather buffer length overflow".to_owned())?;
+            if ple_ids.len() != expected_ple_ids || ple_fp8_out.len() != expected_ple_out {
+                return Err("PLE raw gather buffer has the wrong length".to_owned());
+            }
+            Some((heads, ple_embed))
+        } else {
+            None
+        };
+        if tokens == 0 {
+            return Ok(());
+        }
+        let vocab = embed_table.len() / row_bytes;
+        let stage_embed_slice = |ids: &[i64], out: &mut [u16]| -> Result<(), String> {
+            const EMBED_PREFETCH_DIST: usize = 2;
+            #[cfg(target_arch = "x86_64")]
+            for &id in ids.iter().take(EMBED_PREFETCH_DIST) {
+                prefetch_embed_row_l1(embed_table, id, row_bytes);
+            }
+            for (i, (&id, target)) in ids
+                .iter()
+                .zip(out.chunks_exact_mut(hidden_size))
+                .enumerate()
+            {
+                #[cfg(target_arch = "x86_64")]
+                if let Some(&ahead_id) = ids.get(i + EMBED_PREFETCH_DIST) {
+                    prefetch_embed_row_l1(embed_table, ahead_id, row_bytes);
+                }
+                let uid = usize::try_from(id)
+                    .ok()
+                    .filter(|&u| u < vocab)
+                    .ok_or_else(|| format!("token id {id} is outside the embedding table"))?;
+                embed_token_row(embed_table, uid as i64, hidden_size, target);
+            }
+            Ok(())
+        };
+
+        if tokens < PARALLEL_TOKEN_THRESHOLD || self.gather_threads <= 1 {
+            if prefetch_madvise {
+                #[cfg(test)]
+                self.madvise_chunks.fetch_add(1, Ordering::Relaxed);
+                for &id in token_ids {
+                    prefetch_embed_row_madvise(embed_table, id, row_bytes);
+                }
+                if let Some((ple_host, ple_ids, _)) = &ple {
+                    ple_host.prefetch(ple_ids);
+                }
+            }
+            stage_embed_slice(token_ids, embed_1x_out)?;
+            if let Some((ple_host, ple_ids, ple_fp8_out)) = ple {
+                ple_host.gather_raw_prefetched(ple_ids, ple_fp8_out)?;
+            }
+            return Ok(());
+        }
+
+        let num_chunks = self.gather_threads.min(tokens / 2).max(2);
+        let base = tokens / num_chunks;
+        let rem = tokens % num_chunks;
+        let embed_ptr = SendMutPtr(embed_1x_out.as_mut_ptr());
+        let ple_parts = ple.map(|(ple_host, ple_ids, ple_fp8_out)| {
+            let (heads, ple_embed) = ple_meta.expect("ple metadata");
+            (
+                ple_host,
+                ple_ids,
+                SendMutPtr(ple_fp8_out.as_mut_ptr()),
+                heads,
+                ple_embed,
+            )
+        });
+        let first_error: Mutex<Option<((u8, usize), String)>> = Mutex::new(None);
+        let record_error = |phase: u8, chunk_idx: usize, err: String| {
+            let key = (phase, chunk_idx);
+            let mut slot = first_error.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_none_or(|(prev, _)| key < *prev) {
+                *slot = Some((key, err));
+            }
+        };
+
+        self.run_parallel(num_chunks, |chunk_idx, _total_chunks| {
+            let tok_start = chunk_idx * base + chunk_idx.min(rem);
+            let tok_len = base + usize::from(chunk_idx < rem);
+            let tok_end = tok_start + tok_len;
+            if prefetch_madvise {
+                #[cfg(test)]
+                self.madvise_chunks.fetch_add(1, Ordering::Relaxed);
+                for &id in &token_ids[tok_start..tok_end] {
+                    prefetch_embed_row_madvise(embed_table, id, row_bytes);
+                }
+                if let Some((ple_host, ple_ids, _, heads, _)) = ple_parts {
+                    ple_host.prefetch(&ple_ids[tok_start * heads..tok_end * heads]);
+                }
+            }
+            let chunk_embed = unsafe {
+                std::slice::from_raw_parts_mut(
+                    embed_ptr.as_ptr().add(tok_start * hidden_size),
+                    tok_len * hidden_size,
+                )
+            };
+            if let Err(err) = stage_embed_slice(&token_ids[tok_start..tok_end], chunk_embed) {
+                record_error(0, chunk_idx, err);
+                return;
+            }
+            if let Some((ple_host, ple_ids, ple_ptr, heads, ple_embed)) = ple_parts {
+                let chunk_ple = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        ple_ptr.as_ptr().add(tok_start * ple_embed),
+                        tok_len * ple_embed,
+                    )
+                };
+                if let Err(err) = ple_host
+                    .gather_raw_prefetched(&ple_ids[tok_start * heads..tok_end * heads], chunk_ple)
+                {
                     record_error(1, chunk_idx, err);
                 }
             }

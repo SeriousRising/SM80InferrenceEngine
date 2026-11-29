@@ -1256,3 +1256,142 @@ extern "C" __global__ void marlin_moe_align8_chunk256(
     }
   }
 }
+
+// Wave v16 (Neon A12): 128-thread (4 warps/CTA) uint4 MoE reduce + shared-expert gate.
+// Eliminates v2's 1-warp/CTA SM80 occupancy ceiling (32 warps/SM -> 64 warps/SM) with
+// zero warp divergence and 4x fewer CTAs at large M. Bit-exact with v1 and v2.
+// Grid: (cdiv(M, 2), 5, 1), Block: (128, 1, 1) — 20 warps cover 2 tokens * 320 uint4s exact.
+extern "C" __global__ __launch_bounds__(128) void moe_reduce_shared_gate_strided_bf16_v3(
+    const __nv_bfloat16* __restrict__ partial,
+    const __nv_bfloat16* __restrict__ shared,
+    const __nv_bfloat16* __restrict__ shared_gate,
+    __nv_bfloat16* __restrict__ out,
+    int32_t shared_gate_stride,
+    int32_t tokens) {
+  const int warp_id = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const int global_warp = static_cast<int>(blockIdx.y) * 4 + warp_id;  // 0..19
+  const int token = static_cast<int>(blockIdx.x) * 2 + (global_warp >= 10 ? 1 : 0);
+  const int vec_col = (global_warp >= 10 ? (global_warp - 10) : global_warp) * 32 + lane;
+  if (token >= tokens || vec_col >= 320) {
+    return;
+  }
+  const uint4* partial4 = reinterpret_cast<const uint4*>(partial);
+  const uint4* shared4 = reinterpret_cast<const uint4*>(shared);
+  uint4* out4 = reinterpret_cast<uint4*>(out);
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  float acc2 = 0.0f;
+  float acc3 = 0.0f;
+  float acc4 = 0.0f;
+  float acc5 = 0.0f;
+  float acc6 = 0.0f;
+  float acc7 = 0.0f;
+  const int64_t base_vec = static_cast<int64_t>(token) * 10 * 320 + vec_col;
+#pragma unroll
+  for (int rank = 0; rank < 10; ++rank) {
+    const uint4 raw = partial4[base_vec + static_cast<int64_t>(rank) * 320];
+    const float2 f0 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+    const float2 f1 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+    const float2 f2 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));
+    const float2 f3 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w));
+    acc0 += f0.x;
+    acc1 += f0.y;
+    acc2 += f1.x;
+    acc3 += f1.y;
+    acc4 += f2.x;
+    acc5 += f2.y;
+    acc6 += f3.x;
+    acc7 += f3.y;
+  }
+
+  const uint4 sh_raw = shared4[static_cast<int64_t>(token) * 320 + vec_col];
+  const float2 s0 =
+      __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sh_raw.x));
+  const float2 s1 =
+      __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sh_raw.y));
+  const float2 s2 =
+      __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sh_raw.z));
+  const float2 s3 =
+      __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sh_raw.w));
+
+  const float g_raw = __bfloat162float(
+      shared_gate[static_cast<int64_t>(token) * static_cast<int64_t>(shared_gate_stride)]);
+  const float gate = 1.0f / (1.0f + expf(-g_raw));
+
+  const __nv_bfloat162 o0 = __halves2bfloat162(
+      __float2bfloat16_rn(acc0 + s0.x * gate),
+      __float2bfloat16_rn(acc1 + s0.y * gate));
+  const __nv_bfloat162 o1 = __halves2bfloat162(
+      __float2bfloat16_rn(acc2 + s1.x * gate),
+      __float2bfloat16_rn(acc3 + s1.y * gate));
+  const __nv_bfloat162 o2 = __halves2bfloat162(
+      __float2bfloat16_rn(acc4 + s2.x * gate),
+      __float2bfloat16_rn(acc5 + s2.y * gate));
+  const __nv_bfloat162 o3 = __halves2bfloat162(
+      __float2bfloat16_rn(acc6 + s3.x * gate),
+      __float2bfloat16_rn(acc7 + s3.y * gate));
+
+  uint4 res;
+  res.x = *reinterpret_cast<const uint32_t*>(&o0);
+  res.y = *reinterpret_cast<const uint32_t*>(&o1);
+  res.z = *reinterpret_cast<const uint32_t*>(&o2);
+  res.w = *reinterpret_cast<const uint32_t*>(&o3);
+  out4[static_cast<int64_t>(token) * 320 + vec_col] = res;
+}
+
+// Wave v16 (Neon A3): GPU-side 1x embed broadcast (4 HC streams) + raw FP8 PLE LUT dequant.
+// Cuts GPU 0 PCIe Gen2 x4 H2D traffic from 78.64 MB -> 23.59 MB at M=3072 (-55.05 MB/chunk,
+// ~-38.5 ms/chunk), 0 B extra steady-state VRAM (reuses streams_b), 0 ULP bit-exact.
+// Grid: (M, 5, 1), Block: (64, 1, 1) — 5 chunks * 64 threads * 8 elems = 2560 exact.
+extern "C" __global__ __launch_bounds__(64) void embed_broadcast_ple_fp8_lut_cuda(
+    const __nv_bfloat16* __restrict__ embed_1x,
+    __nv_bfloat16* __restrict__ streams_out,
+    const uint8_t* __restrict__ ple_fp8,
+    const uint16_t* __restrict__ ple_lut,
+    __nv_bfloat16* __restrict__ ple_out,
+    int32_t tokens) {
+  const int64_t tok = static_cast<int64_t>(blockIdx.x);
+  const int chunk = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tokens <= 0 || tok >= static_cast<int64_t>(tokens) || chunk >= 5 || tid >= 64) {
+    return;
+  }
+  constexpr int64_t H_VEC8 = 320;  // 2560 / 8
+  const int64_t col_vec = static_cast<int64_t>(chunk) * 64 + tid;
+
+  const uint4 emb = reinterpret_cast<const uint4*>(embed_1x)[tok * H_VEC8 + col_vec];
+  uint4* dst_base = reinterpret_cast<uint4*>(streams_out) + tok * (4 * H_VEC8) + col_vec;
+  dst_base[0 * H_VEC8] = emb;
+  dst_base[1 * H_VEC8] = emb;
+  dst_base[2 * H_VEC8] = emb;
+  dst_base[3 * H_VEC8] = emb;
+
+  if (ple_out != nullptr && ple_fp8 != nullptr && ple_lut != nullptr) {
+    __shared__ uint16_t s_lut[256];
+    s_lut[tid] = ple_lut[tid];
+    s_lut[tid + 64] = ple_lut[tid + 64];
+    s_lut[tid + 128] = ple_lut[tid + 128];
+    s_lut[tid + 192] = ple_lut[tid + 192];
+    __syncthreads();
+
+    const uint2 raw8 = reinterpret_cast<const uint2*>(ple_fp8)[tok * H_VEC8 + col_vec];
+    const uint32_t lo = raw8.x;
+    const uint32_t hi = raw8.y;
+    uint4 out_v;
+    out_v.x = static_cast<uint32_t>(s_lut[lo & 0xffu]) |
+              (static_cast<uint32_t>(s_lut[(lo >> 8) & 0xffu]) << 16);
+    out_v.y = static_cast<uint32_t>(s_lut[(lo >> 16) & 0xffu]) |
+              (static_cast<uint32_t>(s_lut[(lo >> 24) & 0xffu]) << 16);
+    out_v.z = static_cast<uint32_t>(s_lut[hi & 0xffu]) |
+              (static_cast<uint32_t>(s_lut[(hi >> 8) & 0xffu]) << 16);
+    out_v.w = static_cast<uint32_t>(s_lut[(hi >> 16) & 0xffu]) |
+              (static_cast<uint32_t>(s_lut[(hi >> 24) & 0xffu]) << 16);
+    reinterpret_cast<uint4*>(ple_out)[tok * H_VEC8 + col_vec] = out_v;
+  }
+}

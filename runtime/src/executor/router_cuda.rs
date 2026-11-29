@@ -31,6 +31,8 @@ pub(super) const FUSED_ROUTER_ALIGN8_MAX_TOKENS: u32 = 16;
 pub(super) const FUSED_ROUTER_ALIGN8_M8_V2_KERNEL: &str = "router_top10_align8_m8_v2_e512_k10";
 pub(super) const FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS: u32 = 8;
 pub(super) const MOE_REDUCE_SHARED_GATE_V2_KERNEL: &str = "moe_reduce_shared_gate_strided_bf16_v2";
+pub(super) const MOE_REDUCE_SHARED_GATE_V3_KERNEL: &str = "moe_reduce_shared_gate_strided_bf16_v3";
+pub(super) const EMBED_BROADCAST_PLE_FP8_LUT_KERNEL: &str = "embed_broadcast_ple_fp8_lut_cuda";
 const ALIGN_ARGS: &[(&str, &str)] = &[
     ("topk_ids", "*i32"),
     ("sorted_token_ids", "*i32"),
@@ -278,6 +280,76 @@ impl<'ctx> RouterCudaBackend<'ctx> {
 
     pub fn has_moe_reduce_shared_gate_v2(&self) -> bool {
         self.specs.contains_key(MOE_REDUCE_SHARED_GATE_V2_KERNEL)
+    }
+
+    pub fn has_moe_reduce_shared_gate_v3(&self) -> bool {
+        self.specs.contains_key(MOE_REDUCE_SHARED_GATE_V3_KERNEL)
+    }
+
+    pub fn has_embed_broadcast_ple_fp8_lut(&self) -> bool {
+        self.specs.contains_key(EMBED_BROADCAST_PLE_FP8_LUT_KERNEL)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_moe_reduce_shared_gate_strided_v3(
+        &self,
+        stream: &Stream<'ctx>,
+        partial: &DeviceBuffer<'ctx, u16>,
+        shared: &DeviceBuffer<'ctx, u16>,
+        shared_gate: KernelArg<'ctx, '_>,
+        out: &DeviceBuffer<'ctx, u16>,
+        shared_gate_stride: u32,
+        tokens: u32,
+    ) -> Result<(), ExecutorError> {
+        if !self.has_moe_reduce_shared_gate_v3() {
+            return Err(ExecutorError::Manifest(format!(
+                "router_cuda kernel set is missing {MOE_REDUCE_SHARED_GATE_V3_KERNEL}; rebuild router_cuda for Wave v16 MoE reduce v3"
+            )));
+        }
+        self.launch(
+            stream,
+            MOE_REDUCE_SHARED_GATE_V3_KERNEL,
+            tokens,
+            &[
+                partial.as_arg(),
+                shared.as_arg(),
+                shared_gate,
+                out.as_arg(),
+                (shared_gate_stride as i32).into(),
+                (tokens as i32).into(),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_embed_broadcast_ple_fp8_lut(
+        &self,
+        stream: &Stream<'ctx>,
+        embed_1x: KernelArg<'ctx, '_>,
+        streams_out: &DeviceBuffer<'ctx, u16>,
+        ple_fp8: KernelArg<'ctx, '_>,
+        ple_lut: KernelArg<'ctx, '_>,
+        ple_out: KernelArg<'ctx, '_>,
+        tokens: u32,
+    ) -> Result<(), ExecutorError> {
+        if !self.has_embed_broadcast_ple_fp8_lut() {
+            return Err(ExecutorError::Manifest(format!(
+                "router_cuda kernel set is missing {EMBED_BROADCAST_PLE_FP8_LUT_KERNEL}; rebuild router_cuda for --fast-gpu-embed-ple-upload"
+            )));
+        }
+        self.launch(
+            stream,
+            EMBED_BROADCAST_PLE_FP8_LUT_KERNEL,
+            tokens,
+            &[
+                embed_1x,
+                streams_out.as_arg(),
+                ple_fp8,
+                ple_lut,
+                ple_out,
+                (tokens as i32).into(),
+            ],
+        )
     }
 
     pub fn fast_align_kernel_name(block_size: u32) -> Result<&'static str, ExecutorError> {
@@ -636,6 +708,32 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("VEC_WIDTH", 8),
             ],
             1,
+        ),
+        MOE_REDUCE_SHARED_GATE_V3_KERNEL => (
+            &[
+                ("partial", "*bf16"),
+                ("shared", "*bf16"),
+                ("shared_gate", "*bf16"),
+                ("out", "*bf16"),
+                ("shared_gate_stride", "i32"),
+                ("tokens", "i32"),
+            ],
+            "(cdiv(M, 2), 5, 1)",
+            &[("H", 2560), ("TOPK", 10), ("VEC_WIDTH", 8)],
+            4,
+        ),
+        EMBED_BROADCAST_PLE_FP8_LUT_KERNEL => (
+            &[
+                ("embed_1x", "*bf16"),
+                ("streams_out", "*bf16"),
+                ("ple_fp8", "*u8"),
+                ("ple_lut", "*u16"),
+                ("ple_out", "*bf16"),
+                ("tokens", "i32"),
+            ],
+            "(M, 5, 1)",
+            &[("H", 2560), ("HC_STREAMS", 4), ("PLE_EMBED", 2560)],
+            2,
         ),
         _ => {
             return Err(ExecutorError::Manifest(format!(

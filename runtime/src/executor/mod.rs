@@ -1548,6 +1548,13 @@ pub struct ExecutorOptions {
     /// vectorized `uint4` `moe_reduce_shared_gate_strided_bf16_v2` across all `M = 1..=4096`.
     /// Requires `--moe-zero-copy-overlap`; 0 B extra VRAM; bit-exact; default off.
     pub qwen_moe_reduce_v2_all_m: bool,
+    /// Wave v16 (Neon A12): 128-thread (4 warps/CTA) uint4 MoE reduce + shared-expert gate
+    /// (`moe_reduce_shared_gate_strided_bf16_v3`, requires `--moe-zero-copy-overlap`; `0 B` VRAM; default off).
+    pub qwen_moe_reduce_v3: bool,
+    /// Wave v16 (Neon A3): upload 1x BF16 embed + raw FP8 PLE over PCIe (`78.64 -> 23.59 MB` at M=3072)
+    /// and expand on GPU via `embed_broadcast_ple_fp8_lut_cuda` (`0 ULP` bit-exact; requires
+    /// `--moe-zero-copy-overlap` + `--fast-ple-stage`; default off).
+    pub fast_gpu_embed_ple_upload: bool,
     /// Wave Q5d (`--qwen-hc-cuda`): opt-in SM80 CUDA Hyper-Connections backend (`off`, `bf16`, `w8a16`).
     pub qwen_hc_cuda: QwenHcCudaMode,
     /// `tools/build_kernels.py --set hc_cuda` output for `--qwen-hc-cuda`.
@@ -1772,6 +1779,8 @@ impl Default for ExecutorOptions {
             qwen_fused_router_align: false,
             qwen_router_align_v2: false,
             qwen_moe_reduce_v2_all_m: false,
+            qwen_moe_reduce_v3: false,
+            fast_gpu_embed_ple_upload: false,
             qwen_hc_cuda: QwenHcCudaMode::default(),
             qwen_hc_cuda_kernels: None,
             qwen_hc_cuda_max_m: HC_CUDA_DEFAULT_MAX_M,
@@ -3546,6 +3555,7 @@ pub(crate) struct PreparedHostStaging {
     ple_ids_seconds: f64,
     ple_gather_seconds: f64,
     ple_dequant_seconds: f64,
+    fast_gpu_embed_ple: bool,
 }
 
 /// Pure-CPU pre-gathered embedding + PLE rows for the next single-request
@@ -3685,6 +3695,8 @@ struct PleState<'ctx> {
     ids_scratch: Vec<i64>,
     staged: PinnedBuffer<'ctx, u16>,
     embeddings: DeviceBuffer<'ctx, u16>,
+    /// Optional 256-entry exact FP8->BF16 LUT on device (512 B) when `--fast-gpu-embed-ple-upload` is on.
+    fp8_lut_dev: Option<DeviceBuffer<'ctx, u16>>,
     timing: PleTiming,
     kv: DeviceBuffer<'ctx, u16>,
     gated: DeviceBuffer<'ctx, u16>,
@@ -3726,6 +3738,7 @@ impl<'ctx> PleState<'ctx> {
             ids_scratch: Vec::with_capacity(flat * heads),
             staged: ctx.allocate_pinned(flat * PLE_EMBED)?,
             embeddings: ctx.allocate(flat * PLE_EMBED)?,
+            fp8_lut_dev: None,
             timing: PleTiming::default(),
             kv: ctx.allocate(flat * PLE_KV_WIDTH)?,
             gated: ctx.allocate(flat * HC_WIDTH)?,
@@ -4176,6 +4189,8 @@ pub struct Layer0Executor<'ctx> {
     qwen_fused_router_align: bool,
     qwen_router_align_v2: bool,
     qwen_moe_reduce_v2_all_m: bool,
+    qwen_moe_reduce_v3: bool,
+    fast_gpu_embed_ple_upload: bool,
     qwen_prefill_last_logits: bool,
     qwen_skip_prefill_final_hc: bool,
     qwen_slim_scratch: bool,
@@ -4871,6 +4886,19 @@ impl<'ctx> Layer0Executor<'ctx> {
         if options.qwen_moe_reduce_v2_all_m && !options.moe_zero_copy_overlap {
             return Err(ExecutorError::Manifest(
                 "--qwen-moe-reduce-v2-all-m requires --moe-zero-copy-overlap".to_owned(),
+            ));
+        }
+        if options.qwen_moe_reduce_v3 && !options.moe_zero_copy_overlap {
+            return Err(ExecutorError::Manifest(
+                "--qwen-moe-reduce-v3 requires --moe-zero-copy-overlap".to_owned(),
+            ));
+        }
+        if options.fast_gpu_embed_ple_upload
+            && (!options.moe_zero_copy_overlap || !options.fast_ple_stage)
+        {
+            return Err(ExecutorError::Manifest(
+                "--fast-gpu-embed-ple-upload requires --moe-zero-copy-overlap and --fast-ple-stage"
+                    .to_owned(),
             ));
         }
         if options.qwen_skip_prefill_final_hc && !options.qwen_prefill_last_logits {
@@ -6778,6 +6806,39 @@ impl<'ctx> Layer0Executor<'ctx> {
                 router_cuda::MOE_REDUCE_SHARED_GATE_V2_KERNEL
             )));
         }
+        if options.qwen_moe_reduce_v3
+            && !router_cuda
+                .as_ref()
+                .is_some_and(router_cuda::RouterCudaBackend::has_moe_reduce_shared_gate_v3)
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "--qwen-moe-reduce-v3 requires `{}` in router_cuda (rebuild router_cuda)",
+                router_cuda::MOE_REDUCE_SHARED_GATE_V3_KERNEL
+            )));
+        }
+        if options.fast_gpu_embed_ple_upload
+            && !router_cuda
+                .as_ref()
+                .is_some_and(router_cuda::RouterCudaBackend::has_embed_broadcast_ple_fp8_lut)
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "--fast-gpu-embed-ple-upload requires `{}` in router_cuda (rebuild router_cuda)",
+                router_cuda::EMBED_BROADCAST_PLE_FP8_LUT_KERNEL
+            )));
+        }
+        let mut ple = ple;
+        if options.fast_gpu_embed_ple_upload
+            && let Some(ple_state) = &mut ple
+        {
+            let mut lut_host = ctx.allocate_pinned::<u16>(256)?;
+            lut_host
+                .as_mut_slice()?
+                .copy_from_slice(ple_state.host.bf16_lut());
+            let lut_dev = ctx.allocate::<u16>(256)?;
+            stream.copy_from_host_async(&lut_host, &lut_dev)?;
+            stream.synchronize()?;
+            ple_state.fp8_lut_dev = Some(lut_dev);
+        }
         let (moe_aux, moe_aux_blas_workspace) = if options.moe_zero_copy_overlap
             || options.qsa_prep_overlap
             || options.qsa_prep_overlap_prefill
@@ -7337,6 +7398,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qwen_fused_router_align: options.qwen_fused_router_align,
                 qwen_router_align_v2: options.qwen_router_align_v2,
                 qwen_moe_reduce_v2_all_m: options.qwen_moe_reduce_v2_all_m,
+                qwen_moe_reduce_v3: options.qwen_moe_reduce_v3,
+                fast_gpu_embed_ple_upload: options.fast_gpu_embed_ple_upload,
                 qwen_prefill_last_logits: options.qwen_prefill_last_logits,
                 qwen_skip_prefill_final_hc: options.qwen_skip_prefill_final_hc,
                 qwen_slim_scratch: options.qwen_slim_scratch,
@@ -13260,6 +13323,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         stage.qsa_seconds = qsa_started.elapsed().as_secs_f64();
         let mut ple_gather_seconds = 0.0f64;
         let mut ple_dequant_seconds = 0.0f64;
+        let mut fast_gpu_embed_ple = false;
         if let Some(cached) = matched_lookahead {
             let inputs_out = &mut self.staging.inputs.as_mut_slice()?[..compact * HC_WIDTH];
             let copy_started = Instant::now();
@@ -13309,33 +13373,85 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .as_ref()
                 .expect("fused_token_stage requires ple_pool");
             let table = embed_table.expect("fused_token_stage requires embed_table");
-            let inputs_out = &mut self.staging.inputs.as_mut_slice()?[..compact * HC_WIDTH];
+            let use_gpu_embed_ple = self.fast_gpu_embed_ple_upload
+                && !mtp
+                && compact > 0
+                && self
+                    .router_cuda
+                    .as_ref()
+                    .is_some_and(router_cuda::RouterCudaBackend::has_embed_broadcast_ple_fp8_lut)
+                && self.ple.as_ref().is_none_or(|p| p.fp8_lut_dev.is_some());
             let gather_started = Instant::now();
-            if let Some(ple) = &mut self.ple {
-                let ple_out = &mut ple.staged.as_mut_slice()?[..compact * PLE_EMBED];
-                pool.stage_embed_and_ple_parallel(
-                    &fused_token_ids[..compact],
-                    table,
-                    HIDDEN_SIZE,
-                    HC_STREAMS,
-                    inputs_out,
-                    Some((ple.host.as_ref(), &ple.ids_scratch, ple_out)),
-                    prefill_madvise,
-                )
-                .map_err(ExecutorError::Ple)?;
-                ple_gather_seconds = gather_started.elapsed().as_secs_f64();
+            if use_gpu_embed_ple {
+                fast_gpu_embed_ple = true;
+                let embed_len = compact * HIDDEN_SIZE;
+                let ple_u16_len = if self.ple.is_some() {
+                    compact * (PLE_EMBED / 2)
+                } else {
+                    0
+                };
+                let staging_slice =
+                    &mut self.staging.inputs.as_mut_slice()?[..embed_len + ple_u16_len];
+                let (embed_1x_out, ple_u16_out) = staging_slice.split_at_mut(embed_len);
+                if let Some(ple) = &mut self.ple {
+                    // SAFETY: `ple_u16_out` is a contiguous initialized mutable slice of
+                    // `compact * (PLE_EMBED / 2)` `u16`s (`compact * PLE_EMBED` bytes).
+                    let ple_fp8_out = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            ple_u16_out.as_mut_ptr() as *mut u8,
+                            compact * PLE_EMBED,
+                        )
+                    };
+                    pool.stage_embed_1x_and_ple_raw_fp8_parallel(
+                        &fused_token_ids[..compact],
+                        table,
+                        HIDDEN_SIZE,
+                        embed_1x_out,
+                        Some((ple.host.as_ref(), &ple.ids_scratch, ple_fp8_out)),
+                        prefill_madvise,
+                    )
+                    .map_err(ExecutorError::Ple)?;
+                    ple_gather_seconds = gather_started.elapsed().as_secs_f64();
+                } else {
+                    pool.stage_embed_1x_and_ple_raw_fp8_parallel(
+                        &fused_token_ids[..compact],
+                        table,
+                        HIDDEN_SIZE,
+                        embed_1x_out,
+                        None,
+                        prefill_madvise,
+                    )
+                    .map_err(ExecutorError::Ple)?;
+                    stage.embed_seconds = gather_started.elapsed().as_secs_f64();
+                }
             } else {
-                pool.stage_embed_and_ple_parallel(
-                    &fused_token_ids[..compact],
-                    table,
-                    HIDDEN_SIZE,
-                    HC_STREAMS,
-                    inputs_out,
-                    None,
-                    prefill_madvise,
-                )
-                .map_err(ExecutorError::Ple)?;
-                stage.embed_seconds = gather_started.elapsed().as_secs_f64();
+                let inputs_out = &mut self.staging.inputs.as_mut_slice()?[..compact * HC_WIDTH];
+                if let Some(ple) = &mut self.ple {
+                    let ple_out = &mut ple.staged.as_mut_slice()?[..compact * PLE_EMBED];
+                    pool.stage_embed_and_ple_parallel(
+                        &fused_token_ids[..compact],
+                        table,
+                        HIDDEN_SIZE,
+                        HC_STREAMS,
+                        inputs_out,
+                        Some((ple.host.as_ref(), &ple.ids_scratch, ple_out)),
+                        prefill_madvise,
+                    )
+                    .map_err(ExecutorError::Ple)?;
+                    ple_gather_seconds = gather_started.elapsed().as_secs_f64();
+                } else {
+                    pool.stage_embed_and_ple_parallel(
+                        &fused_token_ids[..compact],
+                        table,
+                        HIDDEN_SIZE,
+                        HC_STREAMS,
+                        inputs_out,
+                        None,
+                        prefill_madvise,
+                    )
+                    .map_err(ExecutorError::Ple)?;
+                    stage.embed_seconds = gather_started.elapsed().as_secs_f64();
+                }
             }
         } else if let Some(ple) = &mut self.ple {
             // Ids were hashed (and their rows prefetched when !fast_ple) at the top of
@@ -13396,6 +13512,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ple_ids_seconds,
                 ple_gather_seconds,
                 ple_dequant_seconds,
+                fast_gpu_embed_ple,
             },
             lookahead_hit,
         ))
@@ -13423,6 +13540,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             ple_ids_seconds,
             ple_gather_seconds,
             ple_dequant_seconds,
+            fast_gpu_embed_ple,
         } = prepared;
         let qsa_before = stage.qsa_seconds;
         let fast = self.fast_pipeline_stage;
@@ -13468,7 +13586,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 && self.decode_slot_stride > MAX_TOKENS
                 && batch.iter().any(|decode| decode.token_count() > MAX_TOKENS);
         }
-        if let Some(ple) = &mut self.ple {
+        if !fast_gpu_embed_ple && let Some(ple) = &mut self.ple {
             let upload_started = Instant::now();
             self.stream.copy_from_host_prefix_async(
                 &ple.staged,
@@ -13531,7 +13649,53 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let mtp_device_embed = mtp && batch[0].device_inputs;
         let stream = &self.stream;
-        if device_hidden.is_none() && (mtp || !batch.iter().any(|decode| decode.device_inputs)) {
+        if fast_gpu_embed_ple {
+            let upload_started = Instant::now();
+            let embed_len = compact * HIDDEN_SIZE;
+            let has_ple = self.ple.is_some();
+            let upload_u16_len = embed_len
+                + if has_ple {
+                    compact * (PLE_EMBED / 2)
+                } else {
+                    0
+                };
+            stream.copy_from_host_prefix_async(&staging.inputs, &scratch.normed, upload_u16_len)?;
+            let rc = self
+                .router_cuda
+                .as_ref()
+                .expect("fast_gpu_embed_ple requires router_cuda");
+            let (ple_fp8_arg, ple_lut_arg, ple_out_arg) = if let Some(ple) = &self.ple {
+                (
+                    scratch.normed.as_arg_at(embed_len)?,
+                    ple.fp8_lut_dev
+                        .as_ref()
+                        .expect("fast_gpu_embed_ple requires fp8_lut_dev")
+                        .as_arg(),
+                    ple.embeddings.as_arg(),
+                )
+            } else {
+                (0_u64.into(), 0_u64.into(), 0_u64.into())
+            };
+            rc.launch_embed_broadcast_ple_fp8_lut(
+                stream,
+                scratch.normed.as_arg(),
+                &scratch.inputs,
+                ple_fp8_arg,
+                ple_lut_arg,
+                ple_out_arg,
+                compact as u32,
+            )?;
+            if let Some(ple) = &mut self.ple {
+                ple.timing = PleTiming {
+                    ids_seconds: ple_ids_seconds,
+                    gather_seconds: ple_gather_seconds,
+                    dequant_seconds: ple_dequant_seconds,
+                    upload_seconds: upload_started.elapsed().as_secs_f64(),
+                };
+            }
+        } else if device_hidden.is_none()
+            && (mtp || !batch.iter().any(|decode| decode.device_inputs))
+        {
             stream.copy_from_host_prefix_async(&staging.inputs, inputs_target, lengths.inputs)?;
         }
         match pending_mode {
@@ -17261,7 +17425,22 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 (self.scratch.shared_gate.as_arg(), 1)
             };
-            if (self.qwen_moe_reduce_v2_all_m
+            if self.qwen_moe_reduce_v3 && rc.has_moe_reduce_shared_gate_v3() {
+                self.timed(
+                    || router_cuda::MOE_REDUCE_SHARED_GATE_V3_KERNEL.to_owned(),
+                    || {
+                        rc.launch_moe_reduce_shared_gate_strided_v3(
+                            &self.stream,
+                            &self.scratch.expert_partial,
+                            &self.scratch.shared_output,
+                            shared_gate_arg,
+                            &self.scratch.pending_block,
+                            shared_gate_stride,
+                            batch,
+                        )
+                    },
+                )?;
+            } else if (self.qwen_moe_reduce_v2_all_m
                 || (self.qwen_router_align_v2
                     && (1..=router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS).contains(&batch)))
                 && rc.has_moe_reduce_shared_gate_v2()

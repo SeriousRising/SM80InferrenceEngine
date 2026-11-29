@@ -642,6 +642,8 @@ impl EngineConfig {
             "--qwen-fused-mlp-tc" => self.options.qwen_fused_mlp_tc = true,
             "--qwen-router-align-v2" => self.options.qwen_router_align_v2 = true,
             "--qwen-moe-reduce-v2-all-m" => self.options.qwen_moe_reduce_v2_all_m = true,
+            "--qwen-moe-reduce-v3" => self.options.qwen_moe_reduce_v3 = true,
+            "--fast-gpu-embed-ple-upload" => self.options.fast_gpu_embed_ple_upload = true,
             "--qwen-hc-up-repacked" => self.options.qwen_hc_up_repacked = true,
             "--qwen-hc-cuda-v5" => self.options.qwen_hc_cuda_v5 = true,
             "--qwen-hc-gated-mix-cuda" => self.options.qwen_hc_gated_mix_cuda = true,
@@ -1747,6 +1749,18 @@ impl EngineConfig {
         }
         if self.options.qwen_moe_reduce_v2_all_m && !self.options.moe_zero_copy_overlap {
             return Err("--qwen-moe-reduce-v2-all-m requires --moe-zero-copy-overlap".to_owned());
+        }
+        if self.options.qwen_moe_reduce_v3 && !self.options.moe_zero_copy_overlap {
+            return Err("--qwen-moe-reduce-v3 requires --moe-zero-copy-overlap".to_owned());
+        }
+        if self.options.fast_gpu_embed_ple_upload
+            && (!self.options.moe_zero_copy_overlap
+                || !(self.fast_ple_stage || self.options.fast_ple_stage))
+        {
+            return Err(
+                "--fast-gpu-embed-ple-upload requires --moe-zero-copy-overlap and --fast-ple-stage"
+                    .to_owned(),
+            );
         }
         if self.options.qwen_skip_prefill_final_hc && !self.options.qwen_prefill_last_logits {
             return Err(
@@ -2886,6 +2900,8 @@ fn mtp_drafter_options(
         cublaslt_seed_tuning: shared_cublaslt_tuning,
         save_cublaslt_tuning: None,
         fast_ple_stage: false,
+        fast_gpu_embed_ple_upload: false,
+        gdn_delta_replay: false,
         fast_presence_topk20: false,
         fast_batch_topk: false,
         pp_peer_double_buffer: false,
@@ -3065,6 +3081,7 @@ fn load_engine_with(
                 cublaslt_seed_tuning: shared_cublaslt_tuning.clone(),
                 save_cublaslt_tuning: None,
                 fast_ple_stage: false,
+                fast_gpu_embed_ple_upload: false,
                 pp_peer_double_buffer: false,
                 pp_prefill_async_dma: config.pp_prefill_async_dma
                     || config.options.pp_prefill_async_dma,

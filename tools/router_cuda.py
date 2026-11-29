@@ -21,6 +21,8 @@ ALIGN_FAST_KERNELS = {
 FUSED_ROUTER_ALIGN8_KERNEL = "router_top10_align8_fused_e512_k10"
 FUSED_ROUTER_ALIGN8_M8_V2_KERNEL = "router_top10_align8_m8_v2_e512_k10"
 MOE_REDUCE_SHARED_GATE_V2_KERNEL = "moe_reduce_shared_gate_strided_bf16_v2"
+MOE_REDUCE_SHARED_GATE_V3_KERNEL = "moe_reduce_shared_gate_strided_bf16_v3"
+EMBED_BROADCAST_PLE_FP8_LUT_KERNEL = "embed_broadcast_ple_fp8_lut_cuda"
 ALIGN_ARGS = [
     ("topk_ids", "*i32"),
     ("sorted_token_ids", "*i32"),
@@ -162,6 +164,36 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         0,
         "(M, 10, 1)",
         {"H": 2560, "TOPK": 10, "BLOCK_H": 256, "VEC_WIDTH": 8},
+    ),
+    (
+        MOE_REDUCE_SHARED_GATE_V3_KERNEL,
+        [
+            ("partial", "*bf16"),
+            ("shared", "*bf16"),
+            ("shared_gate", "*bf16"),
+            ("out", "*bf16"),
+            ("shared_gate_stride", "i32"),
+            ("tokens", "i32"),
+        ],
+        4,
+        0,
+        "(cdiv(M, 2), 5, 1)",
+        {"H": 2560, "TOPK": 10, "VEC_WIDTH": 8},
+    ),
+    (
+        EMBED_BROADCAST_PLE_FP8_LUT_KERNEL,
+        [
+            ("embed_1x", "*bf16"),
+            ("streams_out", "*bf16"),
+            ("ple_fp8", "*u8"),
+            ("ple_lut", "*u16"),
+            ("ple_out", "*bf16"),
+            ("tokens", "i32"),
+        ],
+        2,
+        0,
+        "(M, 5, 1)",
+        {"H": 2560, "HC_STREAMS": 4, "PLE_EMBED": 2560},
     ),
 ]
 
