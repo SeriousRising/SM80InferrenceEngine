@@ -30,12 +30,12 @@ use crate::executor::mtp::{
 };
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorError, ExecutorOptions,
-    GdnKernels, GemmBackend, GemmFamily, HC_CUDA_MAX_M, HIDDEN_SIZE, HcKernels,
-    Int8ProjectionFamily, Layer0Executor, MAX_EXTENDED_DRAFTS, MAX_LARGE_STEP_TOKENS, MAX_REQUESTS,
-    MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits, QwenHcCudaMode,
-    QwenMoeBlockSize, Request, SkinnyBf16Mode, SmallGemm, VOCAB_SIZE, W8A16_LM_HEAD_BYTES,
-    W8a16Backend, open_host_tensors_cached, open_host_tensors_from_manifest_cached,
-    pp_layer_ranges, validate_marlin_dense_decode_config,
+    GdnKernels, GemmBackend, GemmFamily, HC_CUDA_DEFAULT_MAX_M, HC_CUDA_MAX_M, HIDDEN_SIZE,
+    HcKernels, Int8ProjectionFamily, Layer0Executor, MAX_EXTENDED_DRAFTS, MAX_LARGE_STEP_TOKENS,
+    MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits,
+    QwenHcCudaMode, QwenMoeBlockSize, Request, SkinnyBf16Mode, SmallGemm, VOCAB_SIZE,
+    W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors_cached,
+    open_host_tensors_from_manifest_cached, pp_layer_ranges, validate_marlin_dense_decode_config,
 };
 use crate::host_tensors::{MappedFile, VerifiedHostCache};
 use crate::ple::PrefetchRequest;
@@ -458,6 +458,8 @@ pub const ENGINE_USAGE: &str = "\
  --qsa-coarse-graph-buckets   Wave D3 opt-in 2-tier coarse QSA decode graph buckets (<=20480 blocks single-CTA select, >20480 max_context/4 split select; 0 B extra VRAM; default off)\n\
  --qsa-scores-cuda            Unit P25 opt-in raw SM80 CUDA BF16 Tensor-Core tiled QSA prefill index scorer (--qsa-scores-cuda-kernels DIR)\n\
  --qsa-scores-cuda-decode     Wave Q31 opt-in raw SM80 CUDA Tensor-Core QSA decode index scorer (m1 for M==1, m8 for M<=8, m16 for M>8; requires --qsa-scores-cuda; 0 B extra VRAM; default off)\n\
+ --qsa-scores-prefill-m32     Wave P3 opt-in prefill BLOCK_M=32 QSA index scorer (qsa_index_scores_m32_cuda for tokens>=32; requires --qsa-scores-cuda; 0 B extra VRAM; default off)\n\
+ --qsa-prep-overlap-prefill   Wave P3 opt-in prefill overlap of qsa_qk_norm_rope_cache with qsa_index_prep (WRITE_RING=False prefill spec on moe_aux; 0 B extra VRAM; default off)\n\
  --shared-int8                shared expert via load-time int8 W8A16 GEMV copies at M<=5 (opt-in; docs/kernels-moe.md)\n\
  --fast-pipeline-stage        fused PLE gather+dequant, zero-waste H2D staging, overlapped rank-0 host staging, parallel rank-0 commit, and persistent device-1 worker (opt-in; bit-exact)\n\
  --fast-ple-stage             Unit P26v2 opt-in parallel PLE+embedding host staging pool, 2-thread async speculative prefetch, parallel prefill madvise, and x86_64 L1 software prefetching (opt-in; bit-exact; default off)\n\
@@ -470,15 +472,19 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-moe-m8-grid4          Wave Q23a opt-in 4 CTAs/SM grid for M8 Marlin NVFP4 W13 decode (K>=2560, keeps W2 at 3 CTAs/SM; requires --marlin-moe-fast; 0 B extra VRAM; default off)\n\
  --qwen-moe-m8-dp             Wave D1 (Q41) opt-in persistent zero-lock DP M8 Marlin NVFP4 kernels for M<=8 decode (t32_n64 at M=1, t64_n128 at 2<=M<=8; leaves M>8 untouched; requires --marlin-moe-fast; 0 B extra VRAM; default off)\n\
  --qwen-moe-w2-dp             Wave D10a (Q50) opt-in persistent zero-lock DP t32_n64 M8 Marlin NVFP4 kernel ONLY on W2 (K<=640, pairs<=80) and M==1 Layer 48 (pairs<=10), keeping target M=2..8 W13 untouched on n256_t128_s3 (requires --marlin-moe-fast; 0 B extra VRAM; default off)\n\
+ --qwen-moe-w2-dp-batch       Wave P3 opt-in lifting --qwen-moe-w2-dp pairs cap from 80 to 640 (M<=64 W2 zero-lock DP; requires --qwen-moe-w2-dp; 0 B extra VRAM; default off)\n\
  --qwen-fast-moe-align        use 1024-thread E=512 K=10 fast MoE align kernels from router_cuda (opt-in; default off)\n\
+ --qwen-fast-moe-align-decode Wave P3 opt-in using marlin_moe_align8_fast_e512_k10 for 9<=M<=80 decode/batched steps (requires Marlin MoE; 0 B extra VRAM; default off)\n\
  --qwen-fused-router-align    fuse decode router_top10_cuda + marlin_moe_align8 into one router_cuda kernel at M<=16 (requires --moe-zero-copy-overlap and --moe-backend marlin; default off)\n\
  --qwen-router-align-v2       Wave D9 (Q49) opt-in fused no-512-exp/div router + M<=8 bitonic align8 + vectorized uint4 moe_reduce_v2 at 1<=M<=8 (requires --moe-zero-copy-overlap and --moe-backend marlin; 0 B extra VRAM; default off)\n\
+ --qwen-moe-reduce-v2-all-m   Wave P3 opt-in lifting M<=8 cap on vectorized uint4 moe_reduce_shared_gate_strided_bf16_v2 to all M=1..4096 (requires --moe-zero-copy-overlap; 0 B extra VRAM; default off)\n\
  --qwen-hc-cuda off|bf16|w8a16  opt-in SM80 CUDA Hyper-Connections kernels (requires --hc-kernels fused-exact; default off)\n\
  --qwen-hc-cuda-kernels DIR   build_kernels.py --set hc_cuda output (defaults to sibling hc_cuda)\n\
- --qwen-hc-cuda-max-m N       max flattened tokens M in 1..=16 using fused hc_down/hc_up CUDA kernels (default 16; hc_combine_norm_cuda always runs for all M)\n\
+ --qwen-hc-cuda-max-m N       max flattened tokens M in 1..=64 using fused hc_down/hc_up CUDA kernels (default 16; 17..=64 uses Wave P3 v6 m64 kernels and requires --qwen-hc-cuda w8a16 --qwen-hc-cuda-v5)\n\
  --qwen-hc-up-repacked        Wave Q26-up opt-in load-time MMA repack for W8A16 hc_up (requires --qwen-hc-cuda w8a16; 0 B extra steady-state VRAM; default off)\n\
  --qwen-hc-cuda-v5            Wave D6/D11a opt-in stream-fused combine_norm+hc_down (M<=5) + in-place repacked W_down_q (M=6..16) + vectorized hc_up_v2 (M<=8) (requires --qwen-hc-cuda w8a16; 0 B extra steady-state VRAM; default off)\n\
  --qwen-prefill-last-logits   compute Qwen prefill lm_head/argmax only on final chunk's last row per request (opt-in; default off)\n\
+ --qwen-skip-prefill-final-hc Wave P3 opt-in skipping wasted FinalHC mixer on non-final prefill chunks (preserving Rank-1 hc_combine for MTP target_multi) and slicing FinalHC to last rows on final prefill chunks (requires --qwen-prefill-last-logits; 0 B extra VRAM; default off)\n\
  --qwen-slim-scratch          share QSA step scratch across layers and skip capture/isolated scratch for large Qwen chunks (opt-in; auto >256)\n\
  --qwen-skinny-bf16 off|scalar|tc-reg|auto  opt-in skinny-M SM80 BF16 GEMM kernels for Qwen decode (requires --gemm cublas; default off)\n\
  --qwen-skinny-bf16-kernels DIR  inkling_ops_cuda directory containing bf16_gemm_skinny/tc_reg cubins\n\
@@ -542,6 +548,7 @@ impl EngineConfig {
             }
             "--qsa-decode-fast" => self.options.qsa_decode_fast = true,
             "--qsa-prep-overlap" => self.options.qsa_prep_overlap = true,
+            "--qsa-prep-overlap-prefill" => self.options.qsa_prep_overlap_prefill = true,
             "--fast-commit" => self.options.fast_commit = true,
             "--gdn-decode-fast" => self.options.gdn_decode_fast = true,
             "--gdn-fused-norm" => self.options.gdn_fused_norm = true,
@@ -553,6 +560,7 @@ impl EngineConfig {
             "--qsa-coarse-graph-buckets" => self.options.qsa_coarse_graph_buckets = true,
             "--qsa-scores-cuda" => self.options.qsa_scores_cuda = true,
             "--qsa-scores-cuda-decode" => self.options.qsa_scores_cuda_decode = true,
+            "--qsa-scores-prefill-m32" => self.options.qsa_scores_prefill_m32 = true,
             "--shared-int8" => self.options.shared_int8 = true,
             "--fast-pipeline-stage" => self.options.fast_pipeline_stage = true,
             "--fast-ple-stage" => {
@@ -580,13 +588,17 @@ impl EngineConfig {
             "--qwen-moe-m8-grid4" => self.options.qwen_moe_m8_grid4 = true,
             "--qwen-moe-m8-dp" => self.options.qwen_moe_m8_dp = true,
             "--qwen-moe-w2-dp" => self.options.qwen_moe_w2_dp = true,
+            "--qwen-moe-w2-dp-batch" => self.options.qwen_moe_w2_dp_batch = true,
             "--qwen-fast-moe-align" => self.options.qwen_fast_moe_align = true,
+            "--qwen-fast-moe-align-decode" => self.options.qwen_fast_moe_align_decode = true,
             "--qwen-fused-router-align" => self.options.qwen_fused_router_align = true,
             "--qwen-fused-mlp-tc" => self.options.qwen_fused_mlp_tc = true,
             "--qwen-router-align-v2" => self.options.qwen_router_align_v2 = true,
+            "--qwen-moe-reduce-v2-all-m" => self.options.qwen_moe_reduce_v2_all_m = true,
             "--qwen-hc-up-repacked" => self.options.qwen_hc_up_repacked = true,
             "--qwen-hc-cuda-v5" => self.options.qwen_hc_cuda_v5 = true,
             "--qwen-prefill-last-logits" => self.options.qwen_prefill_last_logits = true,
+            "--qwen-skip-prefill-final-hc" => self.options.qwen_skip_prefill_final_hc = true,
             "--qwen-slim-scratch" => self.options.qwen_slim_scratch = true,
             "--int8-projections-replace" => self.options.int8_projections_replace = true,
             "--adaptive-mtp" => self.adaptive_mtp = true,
@@ -1582,9 +1594,18 @@ impl EngineConfig {
                 return Err("--qwen-moe-w2-dp requires --marlin-moe-fast-config auto".to_owned());
             }
         }
+        if self.options.qwen_moe_w2_dp_batch && !self.options.qwen_moe_w2_dp {
+            return Err("--qwen-moe-w2-dp-batch requires --qwen-moe-w2-dp".to_owned());
+        }
         if self.options.qwen_fast_moe_align && !self.options.moe_backend.uses_marlin() {
             return Err(
                 "--qwen-fast-moe-align requires --moe-backend marlin|marlin-hybrid".to_owned(),
+            );
+        }
+        if self.options.qwen_fast_moe_align_decode && !self.options.moe_backend.uses_marlin() {
+            return Err(
+                "--qwen-fast-moe-align-decode requires --moe-backend marlin|marlin-hybrid"
+                    .to_owned(),
             );
         }
         if self.options.qwen_fused_router_align {
@@ -1603,6 +1624,14 @@ impl EngineConfig {
                 return Err("--qwen-router-align-v2 requires --moe-backend marlin".to_owned());
             }
         }
+        if self.options.qwen_moe_reduce_v2_all_m && !self.options.moe_zero_copy_overlap {
+            return Err("--qwen-moe-reduce-v2-all-m requires --moe-zero-copy-overlap".to_owned());
+        }
+        if self.options.qwen_skip_prefill_final_hc && !self.options.qwen_prefill_last_logits {
+            return Err(
+                "--qwen-skip-prefill-final-hc requires --qwen-prefill-last-logits".to_owned(),
+            );
+        }
         if self.options.qwen_shared_mlp_overlap {
             if !self.options.moe_zero_copy_overlap {
                 return Err("--qwen-shared-mlp-overlap requires --moe-zero-copy-overlap".to_owned());
@@ -1618,6 +1647,13 @@ impl EngineConfig {
         }
         if !self.options.qwen_hc_cuda.is_enabled() && self.qwen_hc_cuda_max_m_cli {
             return Err("--qwen-hc-cuda-max-m requires --qwen-hc-cuda bf16 or w8a16".to_owned());
+        }
+        if self.options.qwen_hc_cuda_max_m > HC_CUDA_DEFAULT_MAX_M
+            && (!self.options.qwen_hc_cuda.uses_w8a16() || !self.options.qwen_hc_cuda_v5)
+        {
+            return Err(format!(
+                "--qwen-hc-cuda-max-m > {HC_CUDA_DEFAULT_MAX_M} requires --qwen-hc-cuda w8a16 and --qwen-hc-cuda-v5"
+            ));
         }
         if self.options.qwen_hc_up_repacked && !self.options.qwen_hc_cuda.uses_w8a16() {
             return Err("--qwen-hc-up-repacked requires --qwen-hc-cuda w8a16".to_owned());
@@ -1755,7 +1791,8 @@ impl EngineConfig {
         let allow_router_cuda = self.options.moe_zero_copy_overlap
             || ((self.prefill_chunk > MAX_STEP_TOKENS
                 || self.options.qwen_moe_block_size.max_block_size() > 8
-                || self.options.qwen_fast_moe_align)
+                || self.options.qwen_fast_moe_align
+                || self.options.qwen_fast_moe_align_decode)
                 && self.options.moe_backend.uses_marlin());
         if !allow_router_cuda && self.options.router_cuda_kernels.is_some() {
             return Err(
@@ -1785,6 +1822,9 @@ impl EngineConfig {
         }
         if self.options.qsa_scores_cuda_decode && !self.options.qsa_scores_cuda {
             return Err("--qsa-scores-cuda-decode requires --qsa-scores-cuda".to_owned());
+        }
+        if self.options.qsa_scores_prefill_m32 && !self.options.qsa_scores_cuda {
+            return Err("--qsa-scores-prefill-m32 requires --qsa-scores-cuda".to_owned());
         }
         if !self.options.gdn_kernels.uses_gdn_cuda() && self.options.gdn_cuda_kernels.is_some() {
             return Err(
@@ -18819,5 +18859,98 @@ mod tests {
                 sched_c2.backend().verified_draft_lens
             );
         }
+    }
+
+    #[test]
+    fn wave_p3_flags_default_off_validate_and_propagate_to_drafter() {
+        let parse_cfg = |extra: &[&str]| -> Result<EngineConfig, String> {
+            let mut cfg = EngineConfig::default();
+            let mut it = extra.iter().map(|s| (*s).to_owned());
+            while let Some(arg) = it.next() {
+                assert!(cfg.apply(&arg, &mut it)?, "unrecognized {arg}");
+            }
+            cfg.finish()?;
+            Ok(cfg)
+        };
+
+        let base = parse_cfg(&[]).unwrap();
+        assert_eq!(base.options.qwen_hc_cuda_max_m, 16);
+        assert!(!base.options.qsa_scores_prefill_m32);
+        assert!(!base.options.qsa_prep_overlap_prefill);
+        assert!(!base.options.qwen_moe_reduce_v2_all_m);
+        assert!(!base.options.qwen_moe_w2_dp_batch);
+        assert!(!base.options.qwen_fast_moe_align_decode);
+        assert!(!base.options.qwen_skip_prefill_final_hc);
+
+        assert!(parse_cfg(&["--qsa-scores-prefill-m32"]).is_err());
+        assert!(parse_cfg(&["--qwen-moe-reduce-v2-all-m"]).is_err());
+        assert!(parse_cfg(&["--qwen-moe-w2-dp-batch"]).is_err());
+        assert!(parse_cfg(&["--qwen-fast-moe-align-decode"]).is_err());
+        assert!(parse_cfg(&["--qwen-skip-prefill-final-hc"]).is_err());
+        assert!(
+            parse_cfg(&[
+                "--hc-kernels",
+                "fused-exact",
+                "--qwen-hc-cuda",
+                "w8a16",
+                "--qwen-hc-cuda-max-m",
+                "64",
+            ])
+            .err()
+            .unwrap()
+            .contains("--qwen-hc-cuda-v5")
+        );
+        assert!(
+            parse_cfg(&[
+                "--hc-kernels",
+                "fused-exact",
+                "--qwen-hc-cuda",
+                "w8a16",
+                "--qwen-hc-cuda-v5",
+                "--qwen-hc-cuda-max-m",
+                "65",
+            ])
+            .is_err()
+        );
+
+        let full = parse_cfg(&[
+            "--hc-kernels",
+            "fused-exact",
+            "--qwen-hc-cuda",
+            "w8a16",
+            "--qwen-hc-cuda-v5",
+            "--qwen-hc-cuda-max-m",
+            "64",
+            "--qsa-scores-cuda",
+            "--qsa-scores-prefill-m32",
+            "--qsa-prep-overlap-prefill",
+            "--moe-zero-copy-overlap",
+            "--qwen-moe-reduce-v2-all-m",
+            "--moe-backend",
+            "marlin",
+            "--marlin-moe-fast",
+            "--qwen-moe-w2-dp",
+            "--qwen-moe-w2-dp-batch",
+            "--qwen-fast-moe-align-decode",
+            "--qwen-prefill-last-logits",
+            "--qwen-skip-prefill-final-hc",
+        ])
+        .unwrap();
+        assert_eq!(full.options.qwen_hc_cuda_max_m, 64);
+        assert!(full.options.qsa_scores_prefill_m32);
+        assert!(full.options.qsa_prep_overlap_prefill);
+        assert!(full.options.qwen_moe_reduce_v2_all_m);
+        assert!(full.options.qwen_moe_w2_dp_batch);
+        assert!(full.options.qwen_fast_moe_align_decode);
+        assert!(full.options.qwen_skip_prefill_final_hc);
+
+        let drafter = mtp_drafter_options(&full, None, None, true);
+        assert_eq!(drafter.qwen_hc_cuda_max_m, 64);
+        assert!(drafter.qsa_scores_prefill_m32);
+        assert!(drafter.qsa_prep_overlap_prefill);
+        assert!(drafter.qwen_moe_reduce_v2_all_m);
+        assert!(drafter.qwen_moe_w2_dp_batch);
+        assert!(drafter.qwen_fast_moe_align_decode);
+        assert!(drafter.qwen_skip_prefill_final_hc);
     }
 }

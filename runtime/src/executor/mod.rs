@@ -1403,6 +1403,10 @@ pub struct ExecutorOptions {
     /// main stream) with `qsa_index_prep` (on `moe_aux` stream) inside CUDA graphs.
     /// Zero extra VRAM; default off.
     pub qsa_prep_overlap: bool,
+    /// Wave P3 (`--qsa-prep-overlap-prefill`): overlap prefill `qsa_qk_norm_rope_cache` (on
+    /// main stream) with `qsa_index_prep` (`WRITE_RING = False` prefill spec on `moe_aux`
+    /// stream) before joining prior to `qsa_index_ring_write`. Zero extra VRAM; default off.
+    pub qsa_prep_overlap_prefill: bool,
     /// Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector
     /// (`--qsa-cuda-select`), replacing both prefill `qsa_select` and decode
     /// `parallel_selector` with a single bit-exact kernel launch.
@@ -1449,6 +1453,11 @@ pub struct ExecutorOptions {
     /// decode `qsa_index_scores` (`M <= 8` via `m8`, `M > 8` via `m16`) with
     /// bucketed CUDA-graph-safe grid visibility and 0 B extra VRAM.
     pub qsa_scores_cuda_decode: bool,
+    /// Wave P3 opt-in prefill `BLOCK_M = 32` QSA index scorer (`--qsa-scores-prefill-m32`,
+    /// requires `--qsa-scores-cuda`): dispatches `qsa_index_scores_m32_cuda` on prefill
+    /// chunks with `tokens >= 32` when present in `qsa_scores_cuda`, halving `K_idx` HBM reads
+    /// with 0 B extra VRAM; default off.
+    pub qsa_scores_prefill_m32: bool,
     /// `tools/build_kernels.py --set qsa_scores_cuda` output. Defaults to the
     /// sibling `qsa_scores_cuda` directory next to `--kernels`.
     pub qsa_scores_cuda_kernels: Option<PathBuf>,
@@ -1485,9 +1494,17 @@ pub struct ExecutorOptions {
     /// target `M = 2..=8` W13 (`prob_k >= 2560`) untouched on `n256_t128_s3[_swiglu]`.
     /// Requires `--marlin-moe-fast`; zero extra VRAM; default off.
     pub qwen_moe_w2_dp: bool,
+    /// Wave P3 (`--qwen-moe-w2-dp-batch`): lift the `pairs <= 80` cap on `--qwen-moe-w2-dp`
+    /// up to `pairs <= 640` (`M <= 64`, W2 `m8_k64_n64_t32_s3` zero-lock DP with fixed
+    /// graph-safe `grid = sms * 12`). Requires `--qwen-moe-w2-dp`; 0 B extra VRAM; default off.
+    pub qwen_moe_w2_dp_batch: bool,
     /// Wave Q1b (`--qwen-fast-moe-align`): use `router_cuda`'s 1024-thread fast alignment even
     /// for `81..=256` chunks (auto-used above 256 or for `m16`/`m32`).
     pub qwen_fast_moe_align: bool,
+    /// Wave P3 (`--qwen-fast-moe-align-decode`): allow `marlin_moe_align8_fast_e512_k10` for
+    /// `9 <= batch <= MAX_STEP_TOKENS` (80) on `block_size == 8` decode/batched steps instead
+    /// of only `batch > 80`. Requires Marlin MoE; 0 B extra VRAM; default off.
+    pub qwen_fast_moe_align_decode: bool,
     /// Wave Q7a (`--qwen-fused-router-align`): fuse `router_top10_cuda` + `marlin_moe_align8`
     /// into one `router_top10_align8_fused_e512_k10` launch for decode (`M <= 16`, `block_size == 8`).
     pub qwen_fused_router_align: bool,
@@ -1497,13 +1514,19 @@ pub struct ExecutorOptions {
     /// block_size == 8`), leaving `M > 8` untouched. Requires `--moe-zero-copy-overlap` and
     /// `--moe-backend marlin`; `0 B` extra VRAM; default off.
     pub qwen_router_align_v2: bool,
+    /// Wave P3 (`--qwen-moe-reduce-v2-all-m`): lift the `tokens <= 8` restriction on
+    /// vectorized `uint4` `moe_reduce_shared_gate_strided_bf16_v2` across all `M = 1..=4096`.
+    /// Requires `--moe-zero-copy-overlap`; 0 B extra VRAM; bit-exact; default off.
+    pub qwen_moe_reduce_v2_all_m: bool,
     /// Wave Q5d (`--qwen-hc-cuda`): opt-in SM80 CUDA Hyper-Connections backend (`off`, `bf16`, `w8a16`).
     pub qwen_hc_cuda: QwenHcCudaMode,
     /// `tools/build_kernels.py --set hc_cuda` output for `--qwen-hc-cuda`.
     /// Defaults to the sibling `hc_cuda` directory next to `--kernels`.
     pub qwen_hc_cuda_kernels: Option<PathBuf>,
-    /// Maximum flattened token count `M` (`1..=16`, default `16`) that uses fused `hc_down_*_fused_cuda`
-    /// + `hc_up_gated_mix_*_cuda`; larger `M` keep `hc_combine_norm_cuda` and fall back to cuBLASLt.
+    /// Maximum flattened token count `M` (`1..=64`, default `16`) that uses fused `hc_down_*_fused_cuda`
+    /// + `hc_up_gated_mix_*_cuda` (`17..=64` uses Wave P3 `hc_cuda_v6` repacked `m64` kernels and
+    /// requires `--qwen-hc-cuda w8a16 --qwen-hc-cuda-v5`); larger `M` keep `hc_combine_norm_cuda`
+    /// and fall back to cuBLASLt.
     pub qwen_hc_cuda_max_m: usize,
     /// Wave Q26-up (`--qwen-hc-up-repacked`): opt-in load-time MMA repack of W8A16
     /// `input_mix_weight_up` int8 weights (`0 B` extra steady-state VRAM; requires
@@ -1518,6 +1541,12 @@ pub struct ExecutorOptions {
     /// Wave Q1b (`--qwen-prefill-last-logits`): during generation prefill, run `lm_head` +
     /// argmax/topk only on each request's last token (and skip completely on non-final chunks).
     pub qwen_prefill_last_logits: bool,
+    /// Wave P3 (`--qwen-skip-prefill-final-hc`): when `--qwen-prefill-last-logits` is active,
+    /// skip the wasted FinalHC mixer on non-final prefill chunks (materializing `streams_a` via
+    /// `hc_combine` on Rank 1 for bit-exact MTP `target_multi`, skipping all of FinalHC on MTP
+    /// absorb) and slice FinalHC mixer to each request's last row on final prefill chunks.
+    /// Requires `--qwen-prefill-last-logits`; 0 B extra VRAM; default off.
+    pub qwen_skip_prefill_final_hc: bool,
     /// Wave Q1b (`--qwen-slim-scratch`): generation-only slim scratch sharing per-layer QSA
     /// `scores`/`selection`/`gated` buffers and omitting capture/isolated buffers so `chunk=512/1024`
     /// fits comfortably below All-21's `chunk=256` VRAM.
@@ -1655,6 +1684,7 @@ impl Default for ExecutorOptions {
             dump_worst_top: 0,
             qsa_decode_fast: false,
             qsa_prep_overlap: false,
+            qsa_prep_overlap_prefill: false,
             qsa_cuda_select: false,
             qsa_cuda_select_split: false,
             qsa_cuda_kernels: None,
@@ -1666,6 +1696,7 @@ impl Default for ExecutorOptions {
             qsa_prefill_cuda_kernels: None,
             qsa_scores_cuda: false,
             qsa_scores_cuda_decode: false,
+            qsa_scores_prefill_m32: false,
             qsa_scores_cuda_kernels: None,
             max_step_tokens: None,
             max_decode_tokens: None,
@@ -1676,15 +1707,19 @@ impl Default for ExecutorOptions {
             qwen_moe_m8_grid4: false,
             qwen_moe_m8_dp: false,
             qwen_moe_w2_dp: false,
+            qwen_moe_w2_dp_batch: false,
             qwen_fast_moe_align: false,
+            qwen_fast_moe_align_decode: false,
             qwen_fused_router_align: false,
             qwen_router_align_v2: false,
+            qwen_moe_reduce_v2_all_m: false,
             qwen_hc_cuda: QwenHcCudaMode::default(),
             qwen_hc_cuda_kernels: None,
             qwen_hc_cuda_max_m: HC_CUDA_DEFAULT_MAX_M,
             qwen_hc_up_repacked: false,
             qwen_hc_cuda_v5: false,
             qwen_prefill_last_logits: false,
+            qwen_skip_prefill_final_hc: false,
             qwen_slim_scratch: false,
             qwen_skinny_bf16: SkinnyBf16Mode::default(),
             qwen_skinny_bf16_kernels: None,
@@ -3616,6 +3651,7 @@ pub struct Layer0Executor<'ctx> {
     has_gdn: bool,
     qsa_decode_fast: bool,
     qsa_prep_overlap: bool,
+    qsa_prep_overlap_prefill: bool,
     qsa_cuda_select_split: bool,
     qsa_prefill_fast: bool,
     qsa_decode_cuda: bool,
@@ -3623,6 +3659,7 @@ pub struct Layer0Executor<'ctx> {
     qsa_decode_splits_v2: bool,
     qsa_coarse_graph_buckets: bool,
     qsa_scores_cuda_decode: bool,
+    qsa_scores_prefill_m32: bool,
     mtp_reuse_qsa_selection: bool,
     gdn_cuda: Option<gdn_cuda::GdnCudaBackend<'ctx>>,
     gdn_chunk_cuda: Option<gdn_chunk_cuda::GdnChunkCudaBackend<'ctx>>,
@@ -3649,9 +3686,12 @@ pub struct Layer0Executor<'ctx> {
     qwen_moe_block_size: QwenMoeBlockSize,
     qwen_moe_fused_swiglu: bool,
     qwen_fast_moe_align: bool,
+    qwen_fast_moe_align_decode: bool,
     qwen_fused_router_align: bool,
     qwen_router_align_v2: bool,
+    qwen_moe_reduce_v2_all_m: bool,
     qwen_prefill_last_logits: bool,
+    qwen_skip_prefill_final_hc: bool,
     qwen_slim_scratch: bool,
     moe_zero_copy_overlap: bool,
     qwen_shared_mlp_overlap: bool,
@@ -4235,6 +4275,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ));
             }
         }
+        if options.qwen_moe_w2_dp_batch && !options.qwen_moe_w2_dp {
+            return Err(ExecutorError::Manifest(
+                "--qwen-moe-w2-dp-batch requires --qwen-moe-w2-dp".to_owned(),
+            ));
+        }
         if options.qwen_moe_m32_n256 && marlin_max_block < 32 {
             return Err(ExecutorError::Manifest(
                 "--qwen-moe-m32-n256 requires --qwen-moe-block-size 32, 64, auto or auto64"
@@ -4267,6 +4312,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--qwen-fast-moe-align requires --moe-backend marlin or marlin-hybrid".to_owned(),
             ));
         }
+        if options.qwen_fast_moe_align_decode && !options.moe_backend.uses_marlin() {
+            return Err(ExecutorError::Manifest(
+                "--qwen-fast-moe-align-decode requires --moe-backend marlin or marlin-hybrid"
+                    .to_owned(),
+            ));
+        }
         if options.qwen_fused_router_align {
             if !options.moe_zero_copy_overlap {
                 return Err(ExecutorError::Manifest(
@@ -4291,6 +4342,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ));
             }
         }
+        if options.qwen_moe_reduce_v2_all_m && !options.moe_zero_copy_overlap {
+            return Err(ExecutorError::Manifest(
+                "--qwen-moe-reduce-v2-all-m requires --moe-zero-copy-overlap".to_owned(),
+            ));
+        }
+        if options.qwen_skip_prefill_final_hc && !options.qwen_prefill_last_logits {
+            return Err(ExecutorError::Manifest(
+                "--qwen-skip-prefill-final-hc requires --qwen-prefill-last-logits".to_owned(),
+            ));
+        }
         if options.qwen_shared_mlp_overlap {
             if !options.moe_zero_copy_overlap {
                 return Err(ExecutorError::Manifest(
@@ -4307,6 +4368,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             return Err(ExecutorError::Manifest(format!(
                 "--qwen-hc-cuda-max-m must be in 1..={HC_CUDA_MAX_M}, got {}",
                 options.qwen_hc_cuda_max_m
+            )));
+        }
+        if options.qwen_hc_cuda_max_m > HC_CUDA_DEFAULT_MAX_M
+            && (!options.qwen_hc_cuda.uses_w8a16() || !options.qwen_hc_cuda_v5)
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "--qwen-hc-cuda-max-m > {HC_CUDA_DEFAULT_MAX_M} requires --qwen-hc-cuda w8a16 and --qwen-hc-cuda-v5"
             )));
         }
         if !options.qwen_hc_cuda.is_enabled() && options.qwen_hc_cuda_kernels.is_some() {
@@ -4533,7 +4601,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let hc_w8a16_bytes = hc_w8a16_resident_bytes(&hc_w8a16_plan);
         let hc_cuda_scratch = if options.qwen_hc_cuda.is_enabled() {
-            hc_cuda::HcCudaBackend::device_bytes()
+            hc_cuda::HcCudaBackend::device_bytes_for_max_m(options.qwen_hc_cuda_max_m)
         } else {
             0
         };
@@ -4875,6 +4943,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         if options.qsa_scores_cuda_decode && !options.qsa_scores_cuda {
             return Err(ExecutorError::Manifest(
                 "--qsa-scores-cuda-decode requires --qsa-scores-cuda".to_owned(),
+            ));
+        }
+        if options.qsa_scores_prefill_m32 && !options.qsa_scores_cuda {
+            return Err(ExecutorError::Manifest(
+                "--qsa-scores-prefill-m32 requires --qsa-scores-cuda".to_owned(),
             ));
         }
         if options.qsa_decode_splits_v2 && !options.qsa_decode_cuda {
@@ -5629,6 +5702,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     ));
                 }
                 backend.w2_dp = true;
+                backend.w2_dp_batch = options.qwen_moe_w2_dp_batch;
             }
             if matches!(
                 options.qwen_moe_block_size,
@@ -5903,6 +5977,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 options.qwen_hc_cuda,
                 repack_hc_up,
                 options.qwen_hc_cuda_v5,
+                options.qwen_hc_cuda_max_m,
             )?)
         } else {
             None
@@ -6018,7 +6093,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
         }
         let need_fast_align = options.moe_backend.uses_marlin()
-            && (flat > 256 || marlin_max_block > 8 || options.qwen_fast_moe_align);
+            && (flat > 256
+                || marlin_max_block > 8
+                || options.qwen_fast_moe_align
+                || options.qwen_fast_moe_align_decode);
         let allow_router_cuda = options.moe_zero_copy_overlap
             || (flat > MAX_STEP_TOKENS && options.moe_backend.uses_marlin())
             || need_fast_align;
@@ -6103,27 +6181,39 @@ impl<'ctx> Layer0Executor<'ctx> {
                 router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL
             )));
         }
-        let (moe_aux, moe_aux_blas_workspace) =
-            if options.moe_zero_copy_overlap || options.qsa_prep_overlap {
-                let aux_stream = ctx.stream()?;
-                let fork_event = ctx.sync_event()?;
-                let join_event = ctx.sync_event()?;
-                let blas_workspace = if options.moe_zero_copy_overlap && blas.is_some() {
-                    Some(ctx.allocate(CUBLAS_WORKSPACE_BYTES)?)
-                } else {
-                    None
-                };
-                (
-                    Some(MoeAuxStream {
-                        stream: aux_stream,
-                        fork_event,
-                        join_event,
-                    }),
-                    blas_workspace,
-                )
+        if options.qwen_moe_reduce_v2_all_m
+            && !router_cuda
+                .as_ref()
+                .is_some_and(router_cuda::RouterCudaBackend::has_moe_reduce_shared_gate_v2)
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "--qwen-moe-reduce-v2-all-m requires `{}` in router_cuda (rebuild router_cuda)",
+                router_cuda::MOE_REDUCE_SHARED_GATE_V2_KERNEL
+            )));
+        }
+        let (moe_aux, moe_aux_blas_workspace) = if options.moe_zero_copy_overlap
+            || options.qsa_prep_overlap
+            || options.qsa_prep_overlap_prefill
+        {
+            let aux_stream = ctx.stream()?;
+            let fork_event = ctx.sync_event()?;
+            let join_event = ctx.sync_event()?;
+            let blas_workspace = if options.moe_zero_copy_overlap && blas.is_some() {
+                Some(ctx.allocate(CUBLAS_WORKSPACE_BYTES)?)
             } else {
-                (None, None)
+                None
             };
+            (
+                Some(MoeAuxStream {
+                    stream: aux_stream,
+                    fork_event,
+                    join_event,
+                }),
+                blas_workspace,
+            )
+        } else {
+            (None, None)
+        };
         if !options.fast_draft_sampling && options.topk_cuda_kernels.is_some() {
             return Err(ExecutorError::Manifest(
                 "--topk-cuda-kernels requires --fast-draft-sampling".to_owned(),
@@ -6496,6 +6586,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 has_gdn,
                 qsa_decode_fast: options.qsa_decode_fast,
                 qsa_prep_overlap: options.qsa_prep_overlap,
+                qsa_prep_overlap_prefill: options.qsa_prep_overlap_prefill,
                 qsa_cuda_select_split: options.qsa_cuda_select_split,
                 qsa_prefill_fast: options.qsa_prefill_fast,
                 qsa_decode_cuda: options.qsa_decode_cuda,
@@ -6503,6 +6594,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qsa_decode_splits_v2: options.qsa_decode_splits_v2,
                 qsa_coarse_graph_buckets: options.qsa_coarse_graph_buckets,
                 qsa_scores_cuda_decode: options.qsa_scores_cuda_decode,
+                qsa_scores_prefill_m32: options.qsa_scores_prefill_m32,
                 mtp_reuse_qsa_selection: options.mtp_head && options.mtp_reuse_qsa_selection,
                 gdn_cuda,
                 gdn_chunk_cuda,
@@ -6527,9 +6619,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qwen_moe_block_size: options.qwen_moe_block_size,
                 qwen_moe_fused_swiglu: options.qwen_moe_fused_swiglu,
                 qwen_fast_moe_align: options.qwen_fast_moe_align,
+                qwen_fast_moe_align_decode: options.qwen_fast_moe_align_decode,
                 qwen_fused_router_align: options.qwen_fused_router_align,
                 qwen_router_align_v2: options.qwen_router_align_v2,
+                qwen_moe_reduce_v2_all_m: options.qwen_moe_reduce_v2_all_m,
                 qwen_prefill_last_logits: options.qwen_prefill_last_logits,
+                qwen_skip_prefill_final_hc: options.qwen_skip_prefill_final_hc,
                 qwen_slim_scratch: options.qwen_slim_scratch,
                 moe_zero_copy_overlap: options.moe_zero_copy_overlap,
                 qwen_shared_mlp_overlap: options.qwen_shared_mlp_overlap,
@@ -12027,6 +12122,70 @@ impl<'ctx> Layer0Executor<'ctx> {
             layer: self.layers.last().copied(),
             layer_kind: "head",
         });
+        let prefill_last_logits_active = self.qwen_prefill_last_logits
+            && self.step_kind.get() == StepKind::GenerationPrefill
+            && self.generation_logits.is_none()
+            && self.topk_check_logits.is_none();
+        if self.qwen_skip_prefill_final_hc && prefill_last_logits_active {
+            let skip_lm_head = self.skip_prefill_lm_head.replace(false);
+            if skip_lm_head {
+                if !self.mtp_head {
+                    // Rank 1 non-final prefill chunk: MTP's `target_multi` reads
+                    // `streams_a[0..tokens]`, so materialize `streams_a` via `hc_combine`
+                    // (1 elementwise kernel) and skip the wasted FinalHC mixer + lm_head.
+                    self.launch(
+                        "hc_combine",
+                        tokens,
+                        tokens,
+                        1,
+                        &[
+                            self.scratch.streams_b.as_arg(),
+                            self.scratch.pending_block.as_arg(),
+                            self.scratch.pending_injection.as_arg(),
+                            self.scratch.ones.as_arg(),
+                            self.scratch.streams_a.as_arg(),
+                        ],
+                    )?;
+                }
+                // MTP drafter non-final prefill absorb (`self.mtp_head`) consumes neither
+                // `streams_a` nor `head_sample` nor logits, so skip FinalHC + lm_head.
+                return Ok(());
+            }
+            let last_rows = self.prefill_last_rows.borrow().clone();
+            let count = if last_rows.len > 0 { last_rows.len } else { 1 };
+            if (tokens as usize) > count {
+                // Final prefill chunk with `--qwen-prefill-last-logits`: materialize
+                // `streams_a[0..tokens]` via `hc_combine` so Rank 1 `target_multi` and
+                // drafter `device_multi_rows` stay 100% bit-exact, then run FinalHC mixer
+                // + `lm_head` only on each request's last row (`count <= 16`).
+                self.launch(
+                    "hc_combine",
+                    tokens,
+                    tokens,
+                    1,
+                    &[
+                        self.scratch.streams_b.as_arg(),
+                        self.scratch.pending_block.as_arg(),
+                        self.scratch.pending_injection.as_arg(),
+                        self.scratch.ones.as_arg(),
+                        self.scratch.streams_a.as_arg(),
+                    ],
+                )?;
+                let head_rows = self.head_vocab_rows();
+                for i in 0..count {
+                    let row = if last_rows.len > 0 {
+                        last_rows.rows[i] as usize
+                    } else {
+                        tokens.saturating_sub(1) as usize
+                    };
+                    let row_streams = self.scratch.streams_a.as_arg_at(row * HC_WIDTH)?;
+                    self.launch_final_hc_mixer_only_row(row_streams, tokens)?;
+                    self.launch_lm_head_gemm(0, 1, head_rows)?;
+                    self.launch_lm_head_post_at(1, head_rows, row)?;
+                }
+                return Ok(());
+            }
+        }
         let last_row_only = self.head_last_row_only_active(tokens);
         let (head_tokens, row_offset) = if last_row_only {
             (1u32, (tokens - 1) as usize)
@@ -12147,6 +12306,145 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             self.launch_lm_head(tokens)
         }
+    }
+
+    /// Runs the FinalHC mixer (`hc_norm` + `down` + `silu` + `up` + `gated_mix`) on a single
+    /// already-combined row from `streams_a`, writing into `head_sample[0]`. Preserves the exact
+    /// BF16 weight path when `original_tokens > qwen_hc_cuda_max_m` so sliced prefill FinalHC
+    /// remains 100% lossless vs running on all `original_tokens` rows.
+    fn launch_final_hc_mixer_only_row(
+        &self,
+        row_streams: KernelArg<'ctx, '_>,
+        original_tokens: u32,
+    ) -> Result<(), ExecutorError> {
+        const NORM_W: &str = "hyper_connection_mixer.hc_norm.weight";
+        const DOWN_W: &str = "hyper_connection_mixer.input_mix_weight_down.weight";
+        const UP_W: &str = "hyper_connection_mixer.input_mix_weight_up.weight";
+        if self.hc_elementwise_active(1) {
+            if let Some(hc) = &self.hc_cuda
+                && hc.mode().uses_w8a16()
+                && (original_tokens as usize) > self.qwen_hc_cuda_max_m
+            {
+                let norm_arg = self.tensor(NORM_W)?.as_arg();
+                self.timed(
+                    || hc_cuda::COMBINE_NORM_KERNEL.to_owned(),
+                    || {
+                        hc.launch_combine_norm(
+                            &self.stream,
+                            row_streams.clone(),
+                            row_streams.clone(),
+                            self.scratch.pending_injection.as_arg(),
+                            self.scratch.ones.as_arg(),
+                            norm_arg.clone(),
+                            row_streams.clone(),
+                            self.scratch.normed.as_arg(),
+                            false,
+                            RMS_EPS,
+                            1,
+                        )
+                    },
+                )?;
+                self.gemm(
+                    &self.scratch.normed,
+                    DOWN_W,
+                    &self.scratch.down_projection,
+                    1,
+                    320,
+                    10240,
+                )?;
+                self.launch(
+                    "hc_down_epilogue",
+                    1,
+                    1,
+                    1,
+                    &[
+                        self.scratch.down_projection.as_arg(),
+                        self.scratch.lowrank.as_arg(),
+                        self.scratch.pending_injection.as_arg(),
+                        320i32.into(),
+                    ],
+                )?;
+                self.gemm(
+                    &self.scratch.lowrank,
+                    UP_W,
+                    &self.scratch.gates,
+                    1,
+                    10240,
+                    320,
+                )?;
+                return self.launch(
+                    "hc_gated_mix_chunks",
+                    1,
+                    1,
+                    1,
+                    &[
+                        self.scratch.normed.as_arg(),
+                        self.scratch.gates.as_arg(),
+                        self.scratch.head_sample.as_arg(),
+                    ],
+                );
+            }
+            return self.launch_mix_fused(
+                NORM_W,
+                DOWN_W,
+                UP_W,
+                1,
+                row_streams.clone(),
+                row_streams.clone(),
+                self.scratch.pending_injection.as_arg(),
+                self.scratch.ones.as_arg(),
+                row_streams,
+                false,
+                320,
+                &self.scratch.head_sample,
+            );
+        }
+        self.launch(
+            "hc_gemma_rms_norm",
+            1,
+            1,
+            1,
+            &[
+                row_streams,
+                self.tensor(NORM_W)?.as_arg(),
+                self.scratch.normed.as_arg(),
+                RMS_EPS.into(),
+            ],
+        )?;
+        self.gemm(
+            &self.scratch.normed,
+            DOWN_W,
+            &self.scratch.lowrank,
+            1,
+            320,
+            10240,
+        )?;
+        self.launch(
+            "hc_lowrank_silu",
+            1,
+            1,
+            1,
+            &[self.scratch.lowrank.as_arg(), self.scratch.lowrank.as_arg()],
+        )?;
+        self.gemm(
+            &self.scratch.lowrank,
+            UP_W,
+            &self.scratch.gates,
+            1,
+            10240,
+            320,
+        )?;
+        self.launch(
+            "hc_gated_mix",
+            1,
+            1,
+            1,
+            &[
+                self.scratch.normed.as_arg(),
+                self.scratch.gates.as_arg(),
+                self.scratch.head_sample.as_arg(),
+            ],
+        )
     }
 
     fn launch_lm_head(&self, tokens: u32) -> Result<(), ExecutorError> {
@@ -12739,58 +13037,97 @@ impl<'ctx> Layer0Executor<'ctx> {
                             _ => return Err(ExecutorError::MissingTensor(up_scale_name)),
                         };
                         if self.qwen_hc_cuda_v5 {
-                            // 6 <= M <= qwen_hc_cuda_max_m: W_down_q and W_up_q are pre-repacked;
-                            // hc_down_w8a16_repacked_fused_cuda writes pending_injection directly.
-                            self.timed(
-                                || hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL.to_owned(),
-                                || {
-                                    hc.launch_down_w8a16_repacked_fused(
-                                        &self.stream,
-                                        &self.scratch.normed,
-                                        down_q,
-                                        down_scales,
-                                        &self.scratch.lowrank,
-                                        &self.scratch.pending_injection,
-                                        tokens,
-                                        down_n,
-                                        HC_WIDTH as u32,
-                                    )
-                                },
-                            )?;
-                            if tokens <= hc_cuda::HC_CUDA_V5_MAX_M {
-                                // 6 <= M <= 8: hc_up_v2 beats hc_up_repacked at every M <= 8.
-                                // Pass injection_out = None because hc_down_w8a16_repacked_fused
-                                // already wrote pending_injection directly (nothing staged).
+                            if tokens > hc_cuda::HC_CUDA_M16_MAX_M {
+                                // Wave P3 (hc_cuda_v6): 17 <= M <= qwen_hc_cuda_max_m <= 64.
+                                // Reuses pre-repacked W_down_q and W_up_q loaded ONCE per CTA
+                                // across up to four 16-row m_tiles; leaves M <= 16 untouched.
                                 self.timed(
-                                    || hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL.to_owned(),
+                                    || hc_cuda::DOWN_W8A16_REPACKED_FUSED_M64_KERNEL.to_owned(),
                                     || {
-                                        hc.launch_up_gated_mix_w8a16_repacked_m8(
+                                        hc.launch_down_w8a16_repacked_fused_m64(
+                                            &self.stream,
+                                            &self.scratch.normed,
+                                            down_q,
+                                            down_scales,
+                                            &self.scratch.lowrank,
+                                            &self.scratch.pending_injection,
+                                            tokens,
+                                            down_n,
+                                            HC_WIDTH as u32,
+                                        )
+                                    },
+                                )?;
+                                self.timed(
+                                    || hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M64_KERNEL.to_owned(),
+                                    || {
+                                        hc.launch_up_gated_mix_w8a16_repacked_m64(
                                             &self.stream,
                                             &self.scratch.lowrank,
                                             up_q,
                                             up_scales,
                                             &self.scratch.normed,
                                             output,
-                                            None,
                                             tokens,
                                         )
                                     },
                                 )?;
                             } else {
+                                // 6 <= M <= 16: W_down_q and W_up_q are pre-repacked;
+                                // hc_down_w8a16_repacked_fused_cuda writes pending_injection directly.
                                 self.timed(
-                                    || hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL.to_owned(),
+                                    || hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL.to_owned(),
                                     || {
-                                        hc.launch_up_gated_mix_w8a16_repacked(
+                                        hc.launch_down_w8a16_repacked_fused(
                                             &self.stream,
-                                            &self.scratch.lowrank,
-                                            up_q,
-                                            up_scales,
                                             &self.scratch.normed,
-                                            output,
+                                            down_q,
+                                            down_scales,
+                                            &self.scratch.lowrank,
+                                            &self.scratch.pending_injection,
                                             tokens,
+                                            down_n,
+                                            HC_WIDTH as u32,
                                         )
                                     },
                                 )?;
+                                if tokens <= hc_cuda::HC_CUDA_V5_MAX_M {
+                                    // 6 <= M <= 8: hc_up_v2 beats hc_up_repacked at every M <= 8.
+                                    // Pass injection_out = None because hc_down_w8a16_repacked_fused
+                                    // already wrote pending_injection directly (nothing staged).
+                                    self.timed(
+                                        || {
+                                            hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL
+                                                .to_owned()
+                                        },
+                                        || {
+                                            hc.launch_up_gated_mix_w8a16_repacked_m8(
+                                                &self.stream,
+                                                &self.scratch.lowrank,
+                                                up_q,
+                                                up_scales,
+                                                &self.scratch.normed,
+                                                output,
+                                                None,
+                                                tokens,
+                                            )
+                                        },
+                                    )?;
+                                } else {
+                                    self.timed(
+                                        || hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL.to_owned(),
+                                        || {
+                                            hc.launch_up_gated_mix_w8a16_repacked(
+                                                &self.stream,
+                                                &self.scratch.lowrank,
+                                                up_q,
+                                                up_scales,
+                                                &self.scratch.normed,
+                                                output,
+                                                tokens,
+                                            )
+                                        },
+                                    )?;
+                                }
                             }
                         } else {
                             self.timed(
@@ -13714,14 +14051,20 @@ impl<'ctx> Layer0Executor<'ctx> {
             else {
                 unreachable!("the attention section has no copies");
             };
-            // Wave Q23b + D4 (`--qsa-prep-overlap`, extended under `--fast-commit`):
-            // on decode steps without per-kernel timing, overlap `qsa_qk_norm_rope_cache`
-            // (writes Query/KeyCache/ValueCache) on `self.stream` with `qsa_index_prep`
-            // (and `qsa_ring_snapshot_k8` when `qsa_extended_ring` is active) on `aux.stream`.
-            // All three kernels write pairwise disjoint buffers and read only read-only shared inputs.
+            // Wave Q23b + D4 (`--qsa-prep-overlap`, extended under `--fast-commit`) +
+            // Wave P3 (`--qsa-prep-overlap-prefill`): without per-kernel timing, overlap
+            // `qsa_qk_norm_rope_cache` (writes Query/KeyCache/ValueCache) on `self.stream`
+            // with `qsa_index_prep` (using `WRITE_RING = False` prefill spec during prefill
+            // before `qsa_index_ring_write` runs after join, and `qsa_ring_snapshot_k8` on
+            // decode when `qsa_extended_ring` is active) on `aux.stream`. All kernels write
+            // pairwise disjoint buffers and read only read-only shared inputs.
+            let qsa_prep_overlap_active = if step.prefill {
+                self.qsa_prep_overlap_prefill
+            } else {
+                self.qsa_prep_overlap
+            };
             if kernel == "qsa_qk_norm_rope_cache"
-                && self.qsa_prep_overlap
-                && !step.prefill
+                && qsa_prep_overlap_active
                 && (!staged.qsa_extended_ring || self.fast_commit)
                 && !staged.qsa_skip_ring_write
                 && !self.kernel_timing
@@ -13745,13 +14088,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 else {
                     unreachable!("peeked qsa_index_prep");
                 };
-                self.launch_qsa_prep_overlap_with(
+                self.launch_qsa_prep_overlap_for(
                     position,
                     layer,
                     aux,
                     (kernel, m, b, n, &args),
                     (prep_kernel, prep_m, prep_b, prep_n, &prep_args),
                     staged.qsa_extended_ring,
+                    step.prefill,
                 )?;
                 continue;
             }
@@ -13878,9 +14222,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ];
                 if step.prefill {
                     let max_visible = qsa::visible_blocks(step.max_position);
+                    let kernel_name =
+                        scores_cuda.prefill_kernel_name(m, self.qsa_scores_prefill_m32);
                     self.timed(
-                        || qsa_scores_cuda::SCORES_M16_KERNEL.to_owned(),
-                        || scores_cuda.launch_scores(&self.stream, m, max_visible, &cuda_args),
+                        || kernel_name.to_owned(),
+                        || {
+                            scores_cuda.launch_scores_prefill(
+                                &self.stream,
+                                m,
+                                max_visible,
+                                self.qsa_scores_prefill_m32,
+                                &cuda_args,
+                            )
+                        },
                     )?;
                 } else {
                     let kernel_name = scores_cuda.decode_kernel_name(m);
@@ -14360,8 +14714,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 (self.scratch.shared_gate.as_arg(), 1)
             };
-            if self.qwen_router_align_v2
-                && (1..=router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS).contains(&batch)
+            if (self.qwen_moe_reduce_v2_all_m
+                || (self.qwen_router_align_v2
+                    && (1..=router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS).contains(&batch)))
                 && rc.has_moe_reduce_shared_gate_v2()
             {
                 self.timed(
@@ -14941,7 +15296,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         let block_size = self.qwen_moe_block_size.select_for_batch(batch);
         let use_fast_align = batch as usize > 256
             || block_size > 8
-            || (self.qwen_fast_moe_align && batch as usize > MAX_STEP_TOKENS);
+            || (self.qwen_fast_moe_align && batch as usize > MAX_STEP_TOKENS)
+            || (self.qwen_fast_moe_align_decode
+                && batch > router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS
+                && batch as usize <= MAX_STEP_TOKENS);
         if !already_aligned {
             if use_fast_align {
                 let max_padded =
@@ -16294,6 +16652,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.launch_qsa_prep_overlap_with(position, layer, aux, qk_op, prep_op, false)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn launch_qsa_prep_overlap_with(
         &self,
@@ -16304,6 +16663,20 @@ impl<'ctx> Layer0Executor<'ctx> {
         prep_op: (&str, u32, u32, u32, &[qsa::Operand]),
         extended_ring: bool,
     ) -> Result<(), ExecutorError> {
+        self.launch_qsa_prep_overlap_for(position, layer, aux, qk_op, prep_op, extended_ring, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_qsa_prep_overlap_for(
+        &self,
+        position: usize,
+        layer: u32,
+        aux: &MoeAuxStream<'ctx>,
+        qk_op: (&str, u32, u32, u32, &[qsa::Operand]),
+        prep_op: (&str, u32, u32, u32, &[qsa::Operand]),
+        extended_ring: bool,
+        prefill: bool,
+    ) -> Result<(), ExecutorError> {
         let (kernel, m, b, n, args) = qk_op;
         let (prep_kernel, prep_m, prep_b, prep_n, prep_args) = prep_op;
         // Resolve ALL tensors, QSA operands, kernel functions, and launch configs
@@ -16313,14 +16686,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         let prep_values = self.resolve_qsa_operands(position, layer, prep_args)?;
         let (qk_fn, qk_cfg, qk_full_args) =
             self.prepare_launch_spec(kernel, &self.kernels[kernel], m, b, n, &qk_values)?;
-        let prep_spec = if extended_ring {
+        let prep_spec = if prefill || extended_ring {
             self.prefill_spec(prep_kernel)?
         } else {
             &self.kernels[prep_kernel]
         };
         let (prep_fn, prep_cfg, prep_full_args) =
             self.prepare_launch_spec(prep_kernel, prep_spec, prep_m, prep_b, prep_n, &prep_values)?;
-        let snap_prepared = if extended_ring {
+        let snap_prepared = if !prefill && extended_ring {
             let scratch = self.qsa.as_ref().expect("QSA scratch");
             let caches = self.states[position].qsa().expect("a QSA layer");
             let ring_snapshots = caches

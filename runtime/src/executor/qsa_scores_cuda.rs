@@ -118,6 +118,34 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
         Ok(Self { specs, functions })
     }
 
+    pub fn has_m32(&self) -> bool {
+        self.functions.contains_key(SCORES_M32_KERNEL)
+    }
+
+    pub fn prefill_kernel_name(&self, tokens: u32, prefer_m32: bool) -> &'static str {
+        if prefer_m32 && tokens >= BLOCK_M32 && self.has_m32() {
+            SCORES_M32_KERNEL
+        } else {
+            SCORES_M16_KERNEL
+        }
+    }
+
+    pub fn launch_scores_prefill(
+        &self,
+        stream: &Stream<'ctx>,
+        tokens: u32,
+        max_visible: u32,
+        prefer_m32: bool,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        if tokens == 0 || max_visible == 0 {
+            return Ok(());
+        }
+        let name = self.prefill_kernel_name(tokens, prefer_m32);
+        self.launch(stream, name, tokens, max_visible, arguments)
+    }
+
+    #[cfg(test)]
     pub fn launch_scores(
         &self,
         stream: &Stream<'ctx>,
@@ -125,10 +153,7 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
         max_visible: u32,
         arguments: &[KernelArg<'ctx, '_>],
     ) -> Result<(), ExecutorError> {
-        if tokens == 0 || max_visible == 0 {
-            return Ok(());
-        }
-        self.launch(stream, SCORES_M16_KERNEL, tokens, max_visible, arguments)
+        self.launch_scores_prefill(stream, tokens, max_visible, false, arguments)
     }
 
     pub fn decode_kernel_name(&self, tokens: u32) -> &'static str {
@@ -593,6 +618,72 @@ mod tests {
         assert!(
             matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("constexprs")),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn prefill_m32_dispatch_and_fallback() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = ctx.stream().unwrap();
+
+        // 4-kernel pack (m1 + m8 + m16 + m32): m32 activates ONLY when prefer_m32 && tokens >= 32.
+        let full = TempDir::new("prefill-m32-full");
+        write_mock_pack(&full.0);
+        let backend = QsaScoresCudaBackend::load(&ctx, &full.0).unwrap();
+        assert!(backend.has_m32());
+        assert_eq!(backend.prefill_kernel_name(80, false), SCORES_M16_KERNEL);
+        assert_eq!(backend.prefill_kernel_name(16, true), SCORES_M16_KERNEL);
+        assert_eq!(backend.prefill_kernel_name(31, true), SCORES_M16_KERNEL);
+        assert_eq!(backend.prefill_kernel_name(32, true), SCORES_M32_KERNEL);
+        assert_eq!(backend.prefill_kernel_name(37, true), SCORES_M32_KERNEL);
+        assert_eq!(backend.prefill_kernel_name(80, true), SCORES_M32_KERNEL);
+
+        let dummy_bf16 = ctx.allocate::<u16>(16).unwrap();
+        let dummy_i32 = ctx.allocate::<i32>(16).unwrap();
+        let dummy_f32 = ctx.allocate::<f32>(16).unwrap();
+        let make_args = |tokens: u32| {
+            [
+                dummy_bf16.as_arg(),
+                dummy_bf16.as_arg(),
+                dummy_i32.as_arg(),
+                64i32.into(),
+                dummy_i32.as_arg(),
+                dummy_i32.as_arg(),
+                dummy_f32.as_arg(),
+                1024i32.into(),
+                (tokens as i32).into(),
+                1i32.into(),
+            ]
+        };
+        mock::clear_launches();
+        backend
+            .launch_scores_prefill(&stream, 37, 200, true, &make_args(37))
+            .unwrap();
+        backend
+            .launch_scores_prefill(&stream, 80, 200, false, &make_args(80))
+            .unwrap();
+        let launches = mock::launches();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[0].name, SCORES_M32_KERNEL);
+        assert_eq!(
+            launches[0].grid,
+            [37u32.div_ceil(32), 200u32.div_ceil(64), 1]
+        );
+        assert_eq!(launches[1].name, SCORES_M16_KERNEL);
+        assert_eq!(
+            launches[1].grid,
+            [80u32.div_ceil(16), 200u32.div_ceil(64), 1]
+        );
+
+        // Legacy pack without m32 gracefully falls back to m16 even when prefer_m32 is true.
+        let legacy = TempDir::new("prefill-m32-legacy");
+        write_mock_pack_entries(&legacy.0, false, false, false);
+        let legacy_backend = QsaScoresCudaBackend::load(&ctx, &legacy.0).unwrap();
+        assert!(!legacy_backend.has_m32());
+        assert_eq!(
+            legacy_backend.prefill_kernel_name(80, true),
+            SCORES_M16_KERNEL
         );
     }
 }
