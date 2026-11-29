@@ -154,7 +154,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / marlin_moe_fast.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 27)
+            self.assertEqual(len(manifest["kernels"]), 28)
             expected_gemm_names = [
                 "marlin_nvfp4_fast_m8_k64_n128_t128_s3",
                 "marlin_nvfp4_fast_m8_k128_n128_t256_s3",
@@ -181,6 +181,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 "marlin_nvfp4_fast_m8_k64_n128_t64_s3_swiglu",
                 "marlin_nvfp4_fast_m8_k64_n64_t32_s3",
                 "marlin_nvfp4_fast_m8_k64_n64_t32_s3_swiglu",
+                "marlin_nvfp4_fast_m8_k128_n128_t128_s3_dp_swiglu",
             ]
             expected_repack_names = [
                 "marlin_repack_nvfp4_interleaved",
@@ -192,7 +193,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
             )
             dp_names = {name for name, *_ in marlin_moe_fast.M8_DP_GEMM_CONFIGS}
             for kernel, (_, tk, tn, threads, stages, shared) in zip(
-                manifest["kernels"][:25],
+                manifest["kernels"][:26],
                 marlin_moe_fast.GEMM_CONFIGS
                 + marlin_moe_fast.M16_GEMM_CONFIGS
                 + marlin_moe_fast.M32_GEMM_CONFIGS
@@ -227,7 +228,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
             # Verify interleaved repack entries match stock marlin_moe preprocess ABI.
             stock_prep = {name: (args, warps, shared) for name, args, warps, shared in marlin_moe.PREPROCESS_CONFIGS}
             for kernel, base_name in zip(
-                manifest["kernels"][25:],
+                manifest["kernels"][26:],
                 ("marlin_repack_nvfp4", "marlin_nvfp4_process_scales"),
                 strict=True,
             ):
@@ -262,7 +263,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 27 kernels", proc.stdout)
+            self.assertIn("wrote 28 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -428,6 +429,7 @@ void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num
       if (slice_count > 1) global_reduce_fp32(slice == 0, slice + 1 == slice_count);
     }
     __syncthreads();  // All lanes have finished reading sh_red before it is reused.
+    auto sync_tb = [&]() { __syncthreads(); };
     auto write_result = WRITE_RESULT;
     write_result(true);
   });
@@ -616,6 +618,8 @@ int main() {
   check<8, 8, true, 64, true>(1, 3.5657f, 1.0f);
   check<8, 4, true, 32, true>(1, 0.3665f, 1.0f);
   check<8, 4, true, 32, true>(1, 3.5657f, 1.0f);
+  check<8, 8, true, 128, true>(1, 0.3665f, 1.0f);
+  check<8, 8, true, 128, true>(1, 3.5657f, 1.0f);
   // 3. Test stock marlin_moe m8 write_result across all 3 stock GEMMs:
   //    n64/t128 (nblocks=4, threads=128), n128/t128 (nblocks=8, threads=128),
   //    and n128/t256 (nblocks=8, threads=256).
@@ -658,7 +662,7 @@ int main() {
                 {"name": "marlin_nvfp4_fast_m32_k64_n256_t128_s3", "shared_memory_bytes": 40_448},
             ])
             self.assertEqual([s["m"] for s in payload["bench_shapes"]], [5, 20, 40, 80])
-            self.assertEqual(len(payload["m8_dp_variants"]), 4)
+            self.assertEqual(len(payload["m8_dp_variants"]), 5)
             self.assertEqual([s["m"] for s in payload["m8_dp_bench_shapes"]], [1, 7])
             self.assertEqual(list(Path(tmp).iterdir()), [])
 

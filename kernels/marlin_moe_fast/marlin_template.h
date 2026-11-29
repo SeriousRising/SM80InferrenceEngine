@@ -495,6 +495,13 @@ __device__ inline void MARLIN_MOE_DEVICE(
   }
 
   int prob_m_top_k = prob_m * top_k;
+  auto sync_tb = [&]() {
+    if constexpr (threads == 32) {
+      __syncwarp();
+    } else {
+      __syncthreads();
+    }
+  };
   // read moe block data given block_id
   // block_sorted_ids / block_num_valid_tokens / block_topk_weights
   auto read_moe_block_data = [&](int block_id) {
@@ -508,7 +515,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
     cp_async_fence();
     cp_async_wait<0>();
 
-    __syncthreads();
+    sync_tb();
 
     if (threadIdx.x >= threads - 32) {
       constexpr int size_per_thread = div_ceil(moe_block_size, 32);
@@ -561,10 +568,10 @@ __device__ inline void MARLIN_MOE_DEVICE(
       }
     }
 
-    __syncthreads();
+    sync_tb();
 
     block_num_valid_tokens = reinterpret_cast<int*>(sh_new)[0];
-    __syncthreads();
+    sync_tb();
   };
 
   // when move to next moe block, find the next block_id and expert_id
@@ -1055,7 +1062,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
     // shared memory load is fully complete (as it may otherwise be
     // overwritten).
     cp_async_wait<stages - 2>();
-    __syncthreads();
+    sync_tb();
   };
 
   // Load the next sub-tile from the current location in the shared memory pipe
@@ -1485,10 +1492,10 @@ __device__ inline void MARLIN_MOE_DEVICE(
         __syncthreads();
       }
     } else {
-      // Single-K-warp configs (red_off == 0, e.g. k64_n256_t128) skip the
-      // shared-memory reduction, but still need a block barrier before
-      // write_result reuses sh_red (which aliases sh_b).
-      __syncthreads();
+      // Single-K-warp configs (red_off == 0, e.g. k64_n256_t128, k64_n64_t32) skip the
+      // shared-memory reduction, but still need a barrier before write_result reuses
+      // sh_red (which aliases sh_b).
+      sync_tb();
     }
   };
 
@@ -1806,7 +1813,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
         c_sh_wr += 16 * (4 * c_sh_stride);
       }
     }
-    __syncthreads();
+    sync_tb();
 
     if constexpr (fuse_swiglu) {
       constexpr int vectors = moe_block_size * thread_n_blocks;
@@ -1882,7 +1889,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
         }
       }
     }
-    __syncthreads();
+    sync_tb();
   };
 
   // Start global fetch and register load pipelines.

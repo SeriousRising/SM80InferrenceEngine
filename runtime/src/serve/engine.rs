@@ -644,6 +644,13 @@ impl EngineConfig {
             "--qwen-moe-reduce-v2-all-m" => self.options.qwen_moe_reduce_v2_all_m = true,
             "--qwen-moe-reduce-v3" => self.options.qwen_moe_reduce_v3 = true,
             "--fast-gpu-embed-ple-upload" => self.options.fast_gpu_embed_ple_upload = true,
+            "--mtp-tree-implicit-short-selection" => {
+                self.options.mtp_tree_implicit_short_selection = true
+            }
+            "--qsa-merge-one-head-cta" => self.options.qsa_merge_one_head_cta = true,
+            "--gdn-prefill-chunk-v4" => self.options.gdn_prefill_chunk_v4 = true,
+            "--qwen-hc-up-bf16-fused-large-m" => self.options.qwen_hc_up_bf16_fused_large_m = true,
+            "--qwen-moe-dp-v2" => self.options.qwen_moe_dp_v2 = true,
             "--qwen-hc-up-repacked" => self.options.qwen_hc_up_repacked = true,
             "--qwen-hc-cuda-v5" => self.options.qwen_hc_cuda_v5 = true,
             "--qwen-hc-gated-mix-cuda" => self.options.qwen_hc_gated_mix_cuda = true,
@@ -1759,6 +1766,44 @@ impl EngineConfig {
         {
             return Err(
                 "--fast-gpu-embed-ple-upload requires --moe-zero-copy-overlap and --fast-ple-stage"
+                    .to_owned(),
+            );
+        }
+        if self.options.mtp_tree_implicit_short_selection
+            && (!(self.mtp_tree || self.options.mtp_tree.enabled) || !self.options.qsa_cuda_select)
+        {
+            return Err(
+                "--mtp-tree-implicit-short-selection requires --mtp-tree and --qsa-cuda-select"
+                    .to_owned(),
+            );
+        }
+        if self.options.qsa_merge_one_head_cta
+            && !(self.options.qsa_decode_cuda || self.options.qsa_prefill_fast)
+        {
+            return Err(
+                "--qsa-merge-one-head-cta requires --qsa-decode-cuda or --qsa-prefill-fast"
+                    .to_owned(),
+            );
+        }
+        if self.options.gdn_prefill_chunk_v4
+            && (self.options.gdn_kernels != GdnKernels::CudaChunk
+                || !self.options.gdn_prefill_conv_fused)
+        {
+            return Err(
+                "--gdn-prefill-chunk-v4 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
+                    .to_owned(),
+            );
+        }
+        if self.options.qwen_hc_up_bf16_fused_large_m && !self.options.qwen_hc_cuda.is_enabled() {
+            return Err(
+                "--qwen-hc-up-bf16-fused-large-m requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
+            );
+        }
+        if self.options.qwen_moe_dp_v2
+            && (!self.options.marlin_moe_fast || !self.options.qwen_moe_fused_swiglu)
+        {
+            return Err(
+                "--qwen-moe-dp-v2 requires --marlin-moe-fast and --qwen-moe-fused-swiglu"
                     .to_owned(),
             );
         }
@@ -2925,6 +2970,8 @@ fn mtp_drafter_options(
         } else {
             MtpTreeConfig::default()
         },
+        mtp_tree_implicit_short_selection: batched_drafter
+            && config.options.mtp_tree_implicit_short_selection,
         ..config.options.clone()
     }
 }
@@ -3029,6 +3076,8 @@ fn load_engine_with(
         } else {
             MtpTreeConfig::default()
         },
+        mtp_tree_implicit_short_selection: batched_drafter
+            && config.options.mtp_tree_implicit_short_selection,
         ..config.options.clone()
     };
     let (rank0, rank1, drafter, shared_cublaslt_tuning) = run_with_prevalidated_packages(

@@ -48,7 +48,10 @@ pub(crate) const DOWN_W8A16_REPACKED_FUSED_M64_KERNEL: &str =
 pub(crate) const UP_GATED_MIX_W8A16_REPACKED_M64_KERNEL: &str =
     "hc_up_gated_mix_w8a16_repacked_m64_cuda";
 pub(crate) const GATED_MIX_CHUNKS_KERNEL: &str = "hc_gated_mix_chunks_cuda";
+pub(crate) const UP_GATED_MIX_BF16_LARGE_M_KERNEL: &str = "hc_up_gated_mix_bf16_large_m_cuda";
 pub(crate) const HC_CUDA_GATED_MIX_CHUNKS: u32 = 5;
+pub(crate) const HC_CUDA_UP_LARGE_M_BM: u32 = 32;
+pub(crate) const HC_CUDA_UP_LARGE_M_N_TILES: u32 = 40;
 
 pub const HC_CUDA_DEFAULT_MAX_M: usize = 16;
 pub(crate) const HC_CUDA_M16_MAX_M: u32 = 16;
@@ -1054,6 +1057,64 @@ impl<'ctx> HcCudaBackend<'ctx> {
         )?;
         Ok(())
     }
+
+    pub fn has_up_bf16_large_m(&self) -> bool {
+        self.functions
+            .contains_key(UP_GATED_MIX_BF16_LARGE_M_KERNEL)
+    }
+
+    pub fn launch_up_gated_mix_bf16_large_m(
+        &self,
+        stream: &Stream<'ctx>,
+        lowrank: &DeviceBuffer<'ctx, u16>,
+        w_up: KernelArg<'ctx, '_>,
+        normed: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+    ) -> Result<(), ExecutorError> {
+        if m == 0 {
+            return Err(ExecutorError::InvalidBatch(
+                "hc_up_gated_mix_bf16_large_m_cuda requires m > 0".to_owned(),
+            ));
+        }
+        let spec = self
+            .specs
+            .get(UP_GATED_MIX_BF16_LARGE_M_KERNEL)
+            .ok_or_else(|| {
+                ExecutorError::Manifest(format!(
+                    "hc_cuda kernel set is missing {UP_GATED_MIX_BF16_LARGE_M_KERNEL}"
+                ))
+            })?;
+        let function = self
+            .functions
+            .get(UP_GATED_MIX_BF16_LARGE_M_KERNEL)
+            .ok_or_else(|| {
+                ExecutorError::Manifest(format!(
+                    "hc_cuda kernel set is missing {UP_GATED_MIX_BF16_LARGE_M_KERNEL}"
+                ))
+            })?;
+        let config = LaunchConfig::new(
+            [
+                m.div_ceil(HC_CUDA_UP_LARGE_M_BM),
+                HC_CUDA_UP_LARGE_M_N_TILES,
+                1,
+            ],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        );
+        stream.launch(
+            function,
+            config,
+            &[
+                lowrank.as_arg(),
+                w_up,
+                normed.as_arg(),
+                out.as_arg(),
+                (m as i32).into(),
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 fn check_down_dims(m: u32, n: u32, k: u32) -> Result<(), ExecutorError> {
@@ -1256,6 +1317,17 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ],
                 2,
                 "(M, 5, 1)",
+            ),
+            UP_GATED_MIX_BF16_LARGE_M_KERNEL => (
+                &[
+                    ("lowrank", "*bf16"),
+                    ("w_up", "*bf16"),
+                    ("normed", "*bf16"),
+                    ("out", "*bf16"),
+                    ("m", "i32"),
+                ],
+                4,
+                "(cdiv(M, 32), 40, 1)",
             ),
             _ => {
                 return Err(ExecutorError::Manifest(format!(
@@ -1541,6 +1613,18 @@ fn write_mock_pack_entries(
             ],
             "(M, 5, 1)",
             2,
+        ));
+        entries.push((
+            UP_GATED_MIX_BF16_LARGE_M_KERNEL,
+            &[
+                ("lowrank", "*bf16"),
+                ("w_up", "*bf16"),
+                ("normed", "*bf16"),
+                ("out", "*bf16"),
+                ("m", "i32"),
+            ],
+            "(cdiv(M, 32), 40, 1)",
+            4,
         ));
     }
 

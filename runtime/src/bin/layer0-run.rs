@@ -328,6 +328,26 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.fast_gpu_embed_ple_upload = true;
             continue;
         }
+        if argument == "--mtp-tree-implicit-short-selection" {
+            options.mtp_tree_implicit_short_selection = true;
+            continue;
+        }
+        if argument == "--qsa-merge-one-head-cta" {
+            options.qsa_merge_one_head_cta = true;
+            continue;
+        }
+        if argument == "--gdn-prefill-chunk-v4" {
+            options.gdn_prefill_chunk_v4 = true;
+            continue;
+        }
+        if argument == "--qwen-hc-up-bf16-fused-large-m" {
+            options.qwen_hc_up_bf16_fused_large_m = true;
+            continue;
+        }
+        if argument == "--qwen-moe-dp-v2" {
+            options.qwen_moe_dp_v2 = true;
+            continue;
+        }
         if argument == "--qwen-hc-up-repacked" {
             options.qwen_hc_up_repacked = true;
             continue;
@@ -717,6 +737,37 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
         return Err(
             "--fast-gpu-embed-ple-upload requires --moe-zero-copy-overlap and --fast-ple-stage"
                 .to_owned(),
+        );
+    }
+    if options.mtp_tree_implicit_short_selection
+        && (!options.mtp_tree.enabled || !options.qsa_cuda_select)
+    {
+        return Err(
+            "--mtp-tree-implicit-short-selection requires --mtp-tree and --qsa-cuda-select"
+                .to_owned(),
+        );
+    }
+    if options.qsa_merge_one_head_cta && !(options.qsa_decode_cuda || options.qsa_prefill_fast) {
+        return Err(
+            "--qsa-merge-one-head-cta requires --qsa-decode-cuda or --qsa-prefill-fast".to_owned(),
+        );
+    }
+    if options.gdn_prefill_chunk_v4
+        && (options.gdn_kernels != GdnKernels::CudaChunk || !options.gdn_prefill_conv_fused)
+    {
+        return Err(
+            "--gdn-prefill-chunk-v4 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
+                .to_owned(),
+        );
+    }
+    if options.qwen_hc_up_bf16_fused_large_m && !options.qwen_hc_cuda.is_enabled() {
+        return Err(
+            "--qwen-hc-up-bf16-fused-large-m requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
+        );
+    }
+    if options.qwen_moe_dp_v2 && (!options.marlin_moe_fast || !options.qwen_moe_fused_swiglu) {
+        return Err(
+            "--qwen-moe-dp-v2 requires --marlin-moe-fast and --qwen-moe-fused-swiglu".to_owned(),
         );
     }
     if options.qwen_skip_prefill_final_hc && !options.qwen_prefill_last_logits {

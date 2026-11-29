@@ -649,3 +649,81 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 8) void qsa_prefill_attn_
     const int64_t out_base = (static_cast<int64_t>(row) * HEADS + head) * D + d;
     *reinterpret_cast<uint4*>(out_ptr + out_base) = raw_out;
 }
+
+// 4. Wave v16 (Astra A8): One-head-per-CTA split-K merge for small-M decode/tree steps.
+//    Grid: (M, 24, 1), Block: (32, 1, 1) (1 warp/CTA -> 120 CTAs at M=5 vs 30 CTAs in
+//    `qsa_prefill_attn_merge_cuda`, saturating all 74 GA100 SMs; 0 B smem, 0 B spills,
+//    0 ULP bit-exact with `qsa_prefill_attn_merge_cuda`).
+extern "C" __global__ __launch_bounds__(32)
+void qsa_prefill_attn_merge_one_head_cuda(
+    const float* __restrict__ partial_out_ptr,
+    const float* __restrict__ partial_lse_ptr,
+    const __nv_bfloat16* __restrict__ qkv_ptr,
+    __nv_bfloat16* __restrict__ out_ptr,
+    int32_t num_splits
+) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int head = static_cast<int>(blockIdx.y);
+    const int lane = static_cast<int>(threadIdx.x);
+    if (head >= HEADS) {
+        return;
+    }
+
+    int splits = num_splits;
+    if (splits < 1) {
+        splits = 1;
+    } else if (splits > MAX_SPLITS) {
+        splits = MAX_SPLITS;
+    }
+
+    const float my_lse = (lane < splits)
+        ? partial_lse_ptr[(static_cast<int64_t>(row) * splits + lane) * HEADS + head]
+        : -INFINITY;
+    const float largest = warp_reduce_max(my_lse);
+    const float my_w = (lane < splits && my_lse > -1.0e30f) ? exp2f(my_lse - largest) : 0.0f;
+    const float denom = warp_reduce_sum(my_w);
+
+    const int d = lane * 8;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int s = 0; s < splits; ++s) {
+        const float w = __shfl_sync(0xffffffffu, my_w, s);
+        if (w > 0.0f) {
+            const int64_t p_base =
+                ((static_cast<int64_t>(row) * splits + s) * HEADS + head) * D + d;
+            const float4 v0 = *reinterpret_cast<const float4*>(partial_out_ptr + p_base);
+            const float4 v1 = *reinterpret_cast<const float4*>(partial_out_ptr + p_base + 4);
+            acc[0] += v0.x * w;
+            acc[1] += v0.y * w;
+            acc[2] += v0.z * w;
+            acc[3] += v0.w * w;
+            acc[4] += v1.x * w;
+            acc[5] += v1.y * w;
+            acc[6] += v1.z * w;
+            acc[7] += v1.w * w;
+        }
+    }
+
+    const float inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    const int64_t gate_base =
+        static_cast<int64_t>(row) * QKV_STRIDE + static_cast<int64_t>(head) * 2 * D + D + d;
+    const uint4 raw_gate = *reinterpret_cast<const uint4*>(qkv_ptr + gate_base);
+
+    const __nv_bfloat162 g0 = *reinterpret_cast<const __nv_bfloat162*>(&raw_gate.x);
+    const __nv_bfloat162 g1 = *reinterpret_cast<const __nv_bfloat162*>(&raw_gate.y);
+    const __nv_bfloat162 g2 = *reinterpret_cast<const __nv_bfloat162*>(&raw_gate.z);
+    const __nv_bfloat162 g3 = *reinterpret_cast<const __nv_bfloat162*>(&raw_gate.w);
+
+    const __nv_bfloat162 o0 = gate_pair_bf162(acc[0] * inv_denom, acc[1] * inv_denom, g0);
+    const __nv_bfloat162 o1 = gate_pair_bf162(acc[2] * inv_denom, acc[3] * inv_denom, g1);
+    const __nv_bfloat162 o2 = gate_pair_bf162(acc[4] * inv_denom, acc[5] * inv_denom, g2);
+    const __nv_bfloat162 o3 = gate_pair_bf162(acc[6] * inv_denom, acc[7] * inv_denom, g3);
+
+    uint4 raw_out;
+    raw_out.x = *reinterpret_cast<const uint32_t*>(&o0);
+    raw_out.y = *reinterpret_cast<const uint32_t*>(&o1);
+    raw_out.z = *reinterpret_cast<const uint32_t*>(&o2);
+    raw_out.w = *reinterpret_cast<const uint32_t*>(&o3);
+
+    const int64_t out_base = (static_cast<int64_t>(row) * HEADS + head) * D + d;
+    *reinterpret_cast<uint4*>(out_ptr + out_base) = raw_out;
+}

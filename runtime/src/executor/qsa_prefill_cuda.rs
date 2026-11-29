@@ -24,6 +24,7 @@ use super::qsa;
 pub(crate) const DIRECT_KERNEL: &str = "qsa_prefill_attn_direct_cuda";
 pub(crate) const SPLIT_KERNEL: &str = "qsa_prefill_attn_split_cuda";
 pub(crate) const MERGE_KERNEL: &str = "qsa_prefill_attn_merge_cuda";
+pub(crate) const MERGE_ONE_HEAD_KERNEL: &str = "qsa_prefill_attn_merge_one_head_cuda";
 
 pub(crate) const KERNEL_NAMES: [&str; 3] = [DIRECT_KERNEL, SPLIT_KERNEL, MERGE_KERNEL];
 
@@ -262,7 +263,9 @@ impl<'ctx> QsaPrefillCudaBackend<'ctx> {
                 )));
             }
         }
-        if specs.len() != KERNEL_NAMES.len() {
+        let expected_len =
+            KERNEL_NAMES.len() + usize::from(specs.contains_key(MERGE_ONE_HEAD_KERNEL));
+        if specs.len() != expected_len {
             return Err(ExecutorError::Manifest(
                 "qsa_prefill_cuda kernel set has unexpected entries".to_owned(),
             ));
@@ -342,6 +345,10 @@ impl<'ctx> QsaPrefillCudaBackend<'ctx> {
         self.launch(stream, SPLIT_KERNEL, tokens, splits, arguments)
     }
 
+    pub fn has_merge_one_head(&self) -> bool {
+        self.functions.contains_key(MERGE_ONE_HEAD_KERNEL)
+    }
+
     pub fn launch_merge(
         &self,
         stream: &Stream<'ctx>,
@@ -355,6 +362,36 @@ impl<'ctx> QsaPrefillCudaBackend<'ctx> {
         self.launch(
             stream,
             MERGE_KERNEL,
+            tokens,
+            1,
+            &[
+                partial_out.as_arg(),
+                partial_lse.as_arg(),
+                qkv.as_arg(),
+                out.as_arg(),
+                (splits as i32).into(),
+            ],
+        )
+    }
+
+    pub fn launch_merge_one_head(
+        &self,
+        stream: &Stream<'ctx>,
+        tokens: u32,
+        partial_out: &DeviceBuffer<'ctx, f32>,
+        partial_lse: &DeviceBuffer<'ctx, f32>,
+        qkv: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        splits: u32,
+    ) -> Result<(), ExecutorError> {
+        if !self.has_merge_one_head() {
+            return Err(ExecutorError::Manifest(format!(
+                "qsa_prefill_cuda kernel set is missing {MERGE_ONE_HEAD_KERNEL}"
+            )));
+        }
+        self.launch(
+            stream,
+            MERGE_ONE_HEAD_KERNEL,
             tokens,
             1,
             &[
@@ -435,6 +472,16 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("MAX_SPLITS", qsa::MAX_SPLITS),
             ],
         ),
+        MERGE_ONE_HEAD_KERNEL => (
+            MERGE_ARGS,
+            "(M, 24, 1)",
+            &[
+                ("HEADS", qsa::NUM_HEADS as u32),
+                ("D", qsa::HEAD_DIM as u32),
+                ("QKV_STRIDE", qsa::QKV_INDEX_ROWS as u32),
+                ("MAX_SPLITS", CUDA_MAX_SPLITS),
+            ],
+        ),
         _ => {
             return Err(ExecutorError::Manifest(format!(
                 "unknown qsa_prefill_cuda kernel {}",
@@ -456,7 +503,12 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
     if actual != expected_args {
         return Err(ExecutorError::KernelArgumentMismatch(spec.name.clone()));
     }
-    if spec.num_warps != 4 || spec.shared_memory_bytes != 0 {
+    let expected_warps = if spec.name == MERGE_ONE_HEAD_KERNEL {
+        1
+    } else {
+        4
+    };
+    if spec.num_warps != expected_warps || spec.shared_memory_bytes != 0 {
         return Err(ExecutorError::Manifest(format!(
             "invalid qsa_prefill_cuda launch config for {} (warps={}, shared={})",
             spec.name, spec.num_warps, spec.shared_memory_bytes
@@ -525,16 +577,25 @@ fn write_mock_pack_with_max_splits(directory: &Path, max_splits: u32) {
         ("MAX_SPLITS", max_splits),
     ];
 
-    let entries = [
-        (DIRECT_KERNEL, ATTN_ARGS, "(M, 2, 1)", attn_consts),
-        (SPLIT_KERNEL, ATTN_ARGS, "(M, N, 2)", attn_consts),
-        (MERGE_KERNEL, MERGE_ARGS, "(M, 6, 1)", merge_consts),
+    let mut entries: Vec<(&str, &[(&str, &str)], &str, &[(&str, u32)], u32)> = vec![
+        (DIRECT_KERNEL, ATTN_ARGS, "(M, 2, 1)", attn_consts, 4),
+        (SPLIT_KERNEL, ATTN_ARGS, "(M, N, 2)", attn_consts, 4),
+        (MERGE_KERNEL, MERGE_ARGS, "(M, 6, 1)", merge_consts, 4),
     ];
+    if max_splits == CUDA_MAX_SPLITS {
+        entries.push((
+            MERGE_ONE_HEAD_KERNEL,
+            MERGE_ARGS,
+            "(M, 24, 1)",
+            merge_consts,
+            1,
+        ));
+    }
 
     let mut json = String::from(
         "{\n  \"format\": \"sm80-cuda-kernels/v1\",\n  \"target\": {\"backend\": \"cuda\", \"architecture\": 80, \"warp_size\": 32},\n  \"kernels\": [\n",
     );
-    for (idx, (name, args, grid, constexprs)) in entries.iter().enumerate() {
+    for (idx, (name, args, grid, constexprs, num_warps)) in entries.iter().enumerate() {
         if idx > 0 {
             json.push_str(",\n");
         }
@@ -557,7 +618,7 @@ fn write_mock_pack_with_max_splits(directory: &Path, max_splits: u32) {
         }
         let _ = write!(
             json,
-            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{{consts_json}}}, \"num_warps\": 4, \"num_stages\": 1, \"shared_memory_bytes\": 0, \"grid\": \"{grid}\", \"cubin\": \"qsa_prefill_attn.cubin\", \"sha256\": \"{digest}\"}}"
+            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{{consts_json}}}, \"num_warps\": {num_warps}, \"num_stages\": 1, \"shared_memory_bytes\": 0, \"grid\": \"{grid}\", \"cubin\": \"qsa_prefill_attn.cubin\", \"sha256\": \"{digest}\"}}"
         );
     }
     json.push_str("\n  ]\n}\n");

@@ -29,6 +29,7 @@ pub(crate) const TREE_INDEX_PREP_KERNEL: &str = "qsa_index_prep_tree_cuda";
 pub(crate) const TREE_BLOCK_SCORES_KERNEL: &str = "qsa_tree_block_scores_cuda";
 pub(crate) const TREE_REMAP_SELECTION_KERNEL: &str = "qsa_tree_remap_selection_cuda";
 pub(crate) const TREE_COMMIT_COMPACT_KERNEL: &str = "qsa_tree_commit_compact_cuda";
+pub(crate) const TREE_SHORT_SELECTION_KERNEL: &str = "qsa_tree_short_selection_cuda";
 
 pub(crate) const MAX_SPLIT_ROWS: usize = 16;
 pub(crate) const HIST12_BINS: usize = 4096;
@@ -131,6 +132,13 @@ const TREE_REMAP_SELECTION_ARGS: &[(&str, &str)] = &[
     ("tree_base_len_ptr", "*i32"),
 ];
 
+const TREE_SHORT_SELECTION_ARGS: &[(&str, &str)] = &[
+    ("rope_positions_ptr", "*i32"),
+    ("tree_path_slots_ptr", "*i32"),
+    ("tree_base_len_ptr", "*i32"),
+    ("selection_ptr", "*i32"),
+];
+
 const TREE_COMMIT_COMPACT_ARGS: &[(&str, &str)] = &[
     ("k_cache_ptrs", "*u64"),
     ("v_cache_ptrs", "*u64"),
@@ -209,6 +217,7 @@ struct QsaCudaTreeKernels<'ctx> {
     remap_selection_fn: Function<'ctx>,
     commit_compact_spec: KernelSpec,
     commit_compact_fn: Function<'ctx>,
+    short_selection: Option<(KernelSpec, Function<'ctx>)>,
 }
 
 pub(crate) struct QsaCudaBackend<'ctx> {
@@ -344,6 +353,9 @@ impl<'ctx> QsaCudaBackend<'ctx> {
                 commit_compact_fn: functions
                     .remove(TREE_COMMIT_COMPACT_KERNEL)
                     .expect("loaded"),
+                short_selection: specs
+                    .remove(TREE_SHORT_SELECTION_KERNEL)
+                    .zip(functions.remove(TREE_SHORT_SELECTION_KERNEL)),
             })
         } else {
             None
@@ -452,6 +464,30 @@ impl<'ctx> QsaCudaBackend<'ctx> {
 
     pub fn has_tree(&self) -> bool {
         self.tree.is_some()
+    }
+
+    pub fn has_tree_short_selection(&self) -> bool {
+        self.tree
+            .as_ref()
+            .is_some_and(|tree| tree.short_selection.is_some())
+    }
+
+    pub fn launch_tree_short_selection(
+        &self,
+        stream: &Stream<'ctx>,
+        tokens: u32,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        let (spec, func) = self
+            .tree
+            .as_ref()
+            .and_then(|tree| tree.short_selection.as_ref())
+            .ok_or_else(|| {
+                ExecutorError::Manifest(
+                    "qsa_cuda tree short-selection kernel not loaded".to_owned(),
+                )
+            })?;
+        launch_checked(stream, spec, func, tokens, 1, arguments)
     }
 
     pub fn launch_tree_qk_norm_rope_cache(
@@ -702,6 +738,15 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ]),
             8,
         ),
+        TREE_SHORT_SELECTION_KERNEL => (
+            TREE_SHORT_SELECTION_ARGS,
+            "(M, 1, 1)",
+            expected_constexprs(&[
+                ("SEL_STRIDE", sel_stride),
+                ("MAX_TREE_DEPTH", super::tree_spec::MAX_TREE_DEPTH as u32),
+            ]),
+            8,
+        ),
         _ => {
             return Err(ExecutorError::Manifest(format!(
                 "unexpected qsa_cuda kernel {}",
@@ -908,6 +953,16 @@ fn write_mock_pack_entries(directory: &Path, include_split: bool, include_tree: 
                 ("MAX_TREE_DEPTH", super::tree_spec::MAX_TREE_DEPTH as u32),
             ],
             "(1, N, 1)",
+            8,
+        ));
+        entries.push((
+            TREE_SHORT_SELECTION_KERNEL,
+            TREE_SHORT_SELECTION_ARGS,
+            vec![
+                ("SEL_STRIDE", sel_stride),
+                ("MAX_TREE_DEPTH", super::tree_spec::MAX_TREE_DEPTH as u32),
+            ],
+            "(M, 1, 1)",
             8,
         ));
     }

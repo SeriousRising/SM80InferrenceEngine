@@ -92,6 +92,14 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         "(M, 6, 1)",
         MERGE_CONSTEXPRS,
     ),
+    (
+        "qsa_prefill_attn_merge_one_head_cuda",
+        MERGE_ARGUMENTS,
+        1,
+        0,
+        "(M, 24, 1)",
+        MERGE_CONSTEXPRS,
+    ),
 ]
 
 

@@ -39,7 +39,9 @@ MAX_STATIC_SMEM_BYTES = 32 * 1024
 
 WY_PREP_KERNEL = "gdn_chunk64_wy_prep_cuda"
 STATE_SCAN_KERNEL = "gdn_chunk64_state_scan_cuda"
+STATE_SCAN_V4_KERNEL = "gdn_chunk64_state_scan_v4_cuda"
 CONV_PREPARE_BA_PREFILL_KERNEL = "gdn_conv_prepare_ba_prefill_cuda"
+CONV_PREPARE_BA_PREFILL_V4_KERNEL = "gdn_conv_prepare_ba_prefill_v4_cuda"
 
 WY_PREP_ARGUMENTS: list[tuple[str, str]] = [
     ("decay", "*fp32"),
@@ -70,6 +72,11 @@ STATE_SCAN_ARGUMENTS: list[tuple[str, str]] = [
     ("num_accepted_tokens", "*i32"),
     ("N", "i64"),
     ("T", "i64"),
+]
+
+STATE_SCAN_V4_ARGUMENTS: list[tuple[str, str]] = [
+    ("q", "*bf16"),
+    *STATE_SCAN_ARGUMENTS[1:],
 ]
 
 WY_PREP_CONSTEXPRS: dict[str, int] = {
@@ -117,6 +124,11 @@ CONV_PREPARE_BA_PREFILL_ARGUMENTS: list[tuple[str, str]] = [
     ("stride_o_token", "i64"),
 ]
 
+CONV_PREPARE_BA_PREFILL_V4_ARGUMENTS: list[tuple[str, str]] = [
+    (name, "*bf16" if name == "q_ptr" else kind)
+    for name, kind in CONV_PREPARE_BA_PREFILL_ARGUMENTS
+]
+
 CONV_PREPARE_BA_PREFILL_CONSTEXPRS: dict[str, int] = {
     "H": GDN_H,
     "HV": GDN_HV,
@@ -151,6 +163,22 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
     (
         CONV_PREPARE_BA_PREFILL_KERNEL,
         CONV_PREPARE_BA_PREFILL_ARGUMENTS,
+        GDN_NUM_WARPS,
+        0,
+        f"(cdiv(M, 64), B * {GDN_CONV_CHUNKS}, 1)",
+        CONV_PREPARE_BA_PREFILL_CONSTEXPRS,
+    ),
+    (
+        STATE_SCAN_V4_KERNEL,
+        STATE_SCAN_V4_ARGUMENTS,
+        GDN_NUM_WARPS,
+        0,
+        f"({GDN_V_TILES}, B * 48, 1)",
+        STATE_SCAN_CONSTEXPRS,
+    ),
+    (
+        CONV_PREPARE_BA_PREFILL_V4_KERNEL,
+        CONV_PREPARE_BA_PREFILL_V4_ARGUMENTS,
         GDN_NUM_WARPS,
         0,
         f"(cdiv(M, 64), B * {GDN_CONV_CHUNKS}, 1)",

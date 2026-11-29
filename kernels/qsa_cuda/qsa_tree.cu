@@ -294,7 +294,7 @@ void qsa_tree_block_scores_cuda(
     // uninitialized `scores_ptr` entries).
     if (closed_node == -2) {
         if (tid == 0) {
-            scores_ptr[static_cast<int64_t>(row) * scores_stride + logical_blk] = 1.0e4f;
+            scores_ptr[static_cast<int64_t>(row) * scores_stride + logical_blk] = 1.0e30f;
         }
         return;
     }
@@ -326,7 +326,7 @@ void qsa_tree_block_scores_cuda(
 
     if (tid == 0) {
         scores_ptr[static_cast<int64_t>(row) * scores_stride + logical_blk] =
-            head_relu[0] + head_relu[1] + head_relu[2] + head_relu[3];
+            (head_relu[0] + head_relu[1]) + (head_relu[2] + head_relu[3]);
     }
 }
 
@@ -474,5 +474,51 @@ void qsa_tree_commit_compact_cuda(
                 }
             }
         }
+    }
+}
+
+// 6. Tree short-context selection fast path (Wave v16 Astra A2):
+//    When every row satisfies `(rope_pos + 1) / 4 <= 512` (i.e. `visible_blocks <= BLOCK_TOPK`,
+//    matching `qsa_select_hist_cuda`'s fast path and `scores_tokens == 0` graph bucket),
+//    every visible token fits inside the 512-block top-K budget, so `qsa_select*` +
+//    `qsa_tree_remap_selection_cuda` collapse into this single zero-smem launch.
+// Grid: (M, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void qsa_tree_short_selection_cuda(
+    const int32_t* __restrict__ rope_positions_ptr,
+    const int32_t* __restrict__ tree_path_slots_ptr,
+    const int32_t* __restrict__ tree_base_len_ptr,
+    int32_t* __restrict__ selection_ptr) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    constexpr int WIDTH = QSA_SEL_STRIDE - 1;  // 2051
+
+    const int32_t base_len = *tree_base_len_ptr;
+    const int32_t pos = rope_positions_ptr[row];
+    int32_t count = pos + 1;
+    if (count < 0) {
+        count = 0;
+    } else if (count > WIDTH) {
+        count = WIDTH;
+    }
+
+    int32_t* sel_row = selection_ptr + static_cast<int64_t>(row) * QSA_SEL_STRIDE;
+    const int32_t* path_slots =
+        tree_path_slots_ptr + static_cast<int64_t>(row) * QSA_MAX_TREE_DEPTH;
+
+    for (int col = tid; col < WIDTH; col += 256) {
+        int32_t val = -1;
+        if (col < count) {
+            if (col >= base_len) {
+                const int32_t depth = col - base_len;
+                val = (depth < QSA_MAX_TREE_DEPTH) ? path_slots[depth] : col;
+            } else {
+                val = col;
+            }
+        }
+        sel_row[col] = val;
+    }
+    if (tid == 0) {
+        sel_row[WIDTH] = count;
     }
 }

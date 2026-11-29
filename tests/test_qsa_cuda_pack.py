@@ -56,6 +56,10 @@ ptxas info    : Compiling entry function 'qsa_tree_commit_compact_cuda' for 'sm_
 ptxas info    : Function properties for qsa_tree_commit_compact_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 30 registers, 0 bytes smem, 416 bytes cmem[0]
+ptxas info    : Compiling entry function 'qsa_tree_short_selection_cuda' for 'sm_80'
+ptxas info    : Function properties for qsa_tree_short_selection_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 24 registers, 0 bytes smem, 368 bytes cmem[0]
 """
 
 
@@ -378,6 +382,7 @@ class QsaCudaPackTest(unittest.TestCase):
                     "qsa_tree_block_scores_cuda",
                     "qsa_tree_remap_selection_cuda",
                     "qsa_tree_commit_compact_cuda",
+                    "qsa_tree_short_selection_cuda",
                 ],
             )
             for k in manifest["kernels"][:5]:
@@ -410,7 +415,7 @@ class QsaCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 10 kernels", proc.stdout)
+            self.assertIn("wrote 11 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 

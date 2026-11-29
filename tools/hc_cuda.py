@@ -362,6 +362,28 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
             "THREADS": HC_GATED_MIX_THREADS,
         },
     ),
+    (
+        "hc_up_gated_mix_bf16_large_m_cuda",
+        [
+            ("lowrank", "*bf16"),
+            ("w_up", "*bf16"),
+            ("normed", "*bf16"),
+            ("out", "*bf16"),
+            ("m", "i32"),
+        ],
+        4,
+        0,
+        "(cdiv(M, 32), 40, 1)",
+        {
+            "H": HC_H,
+            "HC": HC_STREAMS,
+            "R": HC_R,
+            "BM": 32,
+            "BN": 64,
+            "BK": 32,
+            "THREADS": 128,
+        },
+    ),
 ]
 
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")

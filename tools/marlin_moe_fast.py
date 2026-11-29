@@ -118,6 +118,14 @@ M8_DP_GEMM_CONFIGS: list[tuple[str, int, int, int, int, int]] = [
     ("marlin_nvfp4_fast_m8_k64_n128_t64_s3_swiglu", 64, 128, 64, 3, kernel_cache_size(64, 128, 3, 8, True)),
     ("marlin_nvfp4_fast_m8_k64_n64_t32_s3", 64, 64, 32, 3, kernel_cache_size(64, 64, 3, 8, True)),
     ("marlin_nvfp4_fast_m8_k64_n64_t32_s3_swiglu", 64, 64, 32, 3, kernel_cache_size(64, 64, 3, 8, True)),
+    (
+        "marlin_nvfp4_fast_m8_k128_n128_t128_s3_dp_swiglu",
+        128,
+        128,
+        128,
+        3,
+        kernel_cache_size(128, 128, 3, 8, True),
+    ),
 ]
 
 # Wave Q13: load-time half-interleaved W13 repack kernels for --qwen-moe-fused-swiglu.

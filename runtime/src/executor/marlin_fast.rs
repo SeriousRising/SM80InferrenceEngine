@@ -62,6 +62,12 @@ pub(crate) const M8_DP_KERNEL_NAMES: [&str; 4] = [
     "marlin_nvfp4_fast_m8_k64_n64_t32_s3_swiglu",
 ];
 
+pub(crate) const M8_DP_V2_KERNEL_NAME: &str = "marlin_nvfp4_fast_m8_k128_n128_t128_s3_dp_swiglu";
+
+fn is_dp_kernel_name(name: &str) -> bool {
+    M8_DP_KERNEL_NAMES.contains(&name) || name == M8_DP_V2_KERNEL_NAME
+}
+
 pub(crate) const REPACK_INTERLEAVED_KERNEL: &str = "marlin_repack_nvfp4_interleaved";
 pub(crate) const PROCESS_SCALES_INTERLEAVED_KERNEL: &str =
     "marlin_nvfp4_process_scales_interleaved";
@@ -104,6 +110,7 @@ pub(crate) struct MarlinFastBackend<'ctx> {
     pub(crate) m8_dp: bool,
     pub(crate) w2_dp: bool,
     pub(crate) w2_dp_batch: bool,
+    pub(crate) dp_v2: bool,
 }
 
 impl<'ctx> MarlinFastBackend<'ctx> {
@@ -192,10 +199,14 @@ impl<'ctx> MarlinFastBackend<'ctx> {
                     .to_owned(),
             ));
         }
+        let m8_dp_v2_name: Option<&str> = specs
+            .contains_key(M8_DP_V2_KERNEL_NAME)
+            .then_some(M8_DP_V2_KERNEL_NAME);
         let legacy_names = match specs.len()
             - m64_names.len()
             - repack_names.len()
             - m8_dp_names.len()
+            - usize::from(m8_dp_v2_name.is_some())
         {
             LEGACY_KERNEL_COUNT => &KERNEL_NAMES[..LEGACY_KERNEL_COUNT],
             count if count == KERNEL_NAMES.len() => KERNEL_NAMES.as_slice(),
@@ -228,6 +239,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             .copied()
             .chain(m64_names)
             .chain(m8_dp_names)
+            .chain(m8_dp_v2_name)
             .map(|name| {
                 specs
                     .remove(name)
@@ -326,7 +338,12 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             m8_dp: false,
             w2_dp: false,
             w2_dp_batch: false,
+            dp_v2: false,
         })
+    }
+
+    pub fn has_dp_v2(&self) -> bool {
+        self.functions.contains_key(M8_DP_V2_KERNEL_NAME)
     }
 
     pub fn has_dual_w13_global_scale(&self) -> bool {
@@ -574,7 +591,15 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         // Leaves M > 8 (pairs > 80) and m16/m32/m64 100% untouched.
         let w2_dp_max_pairs = if self.w2_dp_batch { 640 } else { 80 };
         let dp_target_name = if self.forced_config.is_none() && moe_block_size == 8 {
-            if self.w2_dp && pairs <= w2_dp_max_pairs && (prob_k <= 640 || pairs <= 10) {
+            if self.dp_v2
+                && fuse_swiglu
+                && prob_k >= 2560
+                && pairs > 10
+                && pairs <= 80
+                && self.has_dp_v2()
+            {
+                Some(M8_DP_V2_KERNEL_NAME)
+            } else if self.w2_dp && pairs <= w2_dp_max_pairs && (prob_k <= 640 || pairs <= 10) {
                 Some(if fuse_swiglu {
                     M8_DP_KERNEL_NAMES[3]
                 } else {
@@ -687,7 +712,13 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             // (worst-case active expert blocks * n_tiles) to avoid launching idle CTAs.
             // Wave D10a: t32_n64 fits 12 warps/SM cleanly in 166,912 B SM80 smem
             // (12 * 10,112 B = 121,344 B) and 65,536 regs at 96 regs/thread.
-            let dp_max_ctas = if threads == 32 { 12 } else { 6 };
+            let dp_max_ctas = if threads == 32 {
+                12
+            } else if threads == 64 {
+                6
+            } else {
+                4
+            };
             let registers_per_thread = (config.registers.max(1) as u32).next_multiple_of(8);
             let register_limit = 65_536 / (registers_per_thread * threads);
             let smem_limit = self.max_shared as u32 / (cache + 1536);
@@ -827,6 +858,7 @@ fn expected_config(name: &str) -> Option<(u32, u32, u32, u32, u32)> {
         "marlin_nvfp4_fast_m32_k64_n256_t128_s3" => Some((64, 256, 128, 3, 32)),
         "marlin_nvfp4_fast_m8_k64_n128_t64_s3" => Some((64, 128, 64, 3, 8)),
         "marlin_nvfp4_fast_m8_k64_n64_t32_s3" => Some((64, 64, 32, 3, 8)),
+        "marlin_nvfp4_fast_m8_k128_n128_t128_s3_dp" => Some((128, 128, 128, 3, 8)),
         "marlin_nvfp4_fast_m64_k64_n128_t128_s3" => Some((64, 128, 128, 3, 64)),
         "marlin_nvfp4_fast_m64_k64_n256_t256_s3" => Some((64, 256, 256, 3, 64)),
         _ => None,
@@ -858,7 +890,7 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
     } else if spec.constexprs.get("FUSE_SWIGLU") == Some(&0) {
         expected_constexprs.insert("FUSE_SWIGLU".to_owned(), 0);
     }
-    if M8_DP_KERNEL_NAMES.contains(&spec.name.as_str()) {
+    if is_dp_kernel_name(spec.name.as_str()) {
         expected_constexprs.insert("ZERO_LOCK_DP".to_owned(), 1);
     } else if spec.constexprs.get("ZERO_LOCK_DP") == Some(&0) {
         expected_constexprs.insert("ZERO_LOCK_DP".to_owned(), 0);
@@ -878,7 +910,7 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
             spec.name
         )));
     }
-    let is_dp = M8_DP_KERNEL_NAMES.contains(&spec.name.as_str());
+    let is_dp = is_dp_kernel_name(spec.name.as_str());
     let cache = kernel_cache_size_dp(expected_k, expected_n, expected_stages, block_size, is_dp);
     // Allow legacy Wave D1 DP SMEM sizes (14,080 B for t32_n64, 21,760 B for t64_n128)
     // alongside exact Wave D10a DP sizes (10,112 B / 17,024 B) so pre-existing packs load
@@ -954,7 +986,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             || M32_KERNEL_NAMES.contains(&name)
             || M32_N256_KERNEL_NAMES.contains(&name)
             || M64_KERNEL_NAMES.contains(&name)
-            || M8_DP_KERNEL_NAMES.contains(&name) =>
+            || is_dp_kernel_name(name) =>
         {
             &[
                 ("A", "*bf16"),
@@ -1166,19 +1198,13 @@ fn write_mock_pack_with_names_and_dual(
             continue;
         }
         let (tk, tn, threads, stages, block_size) = expected_config(name).unwrap();
-        let shared = kernel_cache_size_dp(
-            tk,
-            tn,
-            stages,
-            block_size,
-            M8_DP_KERNEL_NAMES.contains(name),
-        );
+        let shared = kernel_cache_size_dp(tk, tn, stages, block_size, is_dp_kernel_name(name));
         let fuse_constexpr = if name.ends_with("_swiglu") {
             ", \"FUSE_SWIGLU\": 1"
         } else {
             ""
         };
-        let dp_constexpr = if M8_DP_KERNEL_NAMES.contains(name) {
+        let dp_constexpr = if is_dp_kernel_name(name) {
             ", \"ZERO_LOCK_DP\": 1"
         } else {
             ""
@@ -1300,9 +1326,9 @@ mod tests {
                         .unwrap();
                     if block == 16 && m == 256 {
                         assert_eq!(launch.spec.name, "marlin_nvfp4_fast_m16_k64_n128_t128_s3");
-                        assert_eq!(launch.grid, 3 * sms as u32);
+                        assert_eq!(launch.grid, 4 * sms as u32);
                         assert_eq!(down.spec.name, "marlin_nvfp4_fast_m16_k64_n128_t128_s3");
-                        assert_eq!(down.grid, 3 * sms as u32);
+                        assert_eq!(down.grid, 4 * sms as u32);
                     } else {
                         assert_eq!(
                             launch.spec.name,

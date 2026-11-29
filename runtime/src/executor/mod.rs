@@ -1555,6 +1555,28 @@ pub struct ExecutorOptions {
     /// and expand on GPU via `embed_broadcast_ple_fp8_lut_cuda` (`0 ULP` bit-exact; requires
     /// `--moe-zero-copy-overlap` + `--fast-ple-stage`; default off).
     pub fast_gpu_embed_ple_upload: bool,
+    /// Wave v16 (Astra A2): collapse `qsa_select*` + `qsa_tree_remap_selection` into a single
+    /// zero-smem `qsa_tree_short_selection_cuda` launch when `visible_blocks <= 512` (`scores_tokens == 0`).
+    /// Requires `--mtp-tree-spec` + `--qsa-cuda-select`; `0 B` extra VRAM; default off.
+    pub mtp_tree_implicit_short_selection: bool,
+    /// Wave v16 (Astra A8): dispatch 1-head-per-CTA (`Grid: (M, 24, 1)`, 1 warp/CTA)
+    /// `qsa_prefill_attn_merge_one_head_cuda` for split-K QSA merge at `M <= 8`.
+    /// Requires `--qsa-decode-cuda` or `--qsa-prefill-fast`; `0 B` extra VRAM; default off.
+    pub qsa_merge_one_head_cta: bool,
+    /// Wave v16 (Neon A7 / Astra A5): emit BF16 `q` directly in fused GDN prefill conv+prepare
+    /// (`gdn_conv_prepare_ba_prefill_v4_cuda`) and read BF16 `q` + emit coalesced `uint4` `o`
+    /// stores in `gdn_chunk64_state_scan_v4_cuda` (`0 ULP` bit-exact; requires
+    /// `--gdn-kernels cuda-chunk` + `--gdn-prefill-conv-fused`; `0 B` extra VRAM; default off).
+    pub gdn_prefill_chunk_v4: bool,
+    /// Wave v16 (Neon A4 / Astra A14): fuse BF16 `hc_up` GEMM + `hc_gated_mix_chunks` into
+    /// `hc_up_gated_mix_bf16_large_m_cuda` for `M > qwen_hc_cuda_max_m`, eliminating
+    /// `scratch.gates` HBM traffic (`-12.08 GB/chunk` at `M=3072`). Requires `--qwen-hc-cuda`;
+    /// `0 B` extra VRAM; default off.
+    pub qwen_hc_up_bf16_fused_large_m: bool,
+    /// Wave v16 (Neon A9): dispatch 2-K-warp zero-lock DP `marlin_nvfp4_fast_m8_k128_n128_t128_s3_dp_swiglu`
+    /// for `2 <= M <= 8` (`11 <= pairs <= 80`) MoE W13 projections. Requires `--marlin-moe-fast` +
+    /// `--qwen-moe-fused-swiglu`; `0 B` extra VRAM; default off.
+    pub qwen_moe_dp_v2: bool,
     /// Wave Q5d (`--qwen-hc-cuda`): opt-in SM80 CUDA Hyper-Connections backend (`off`, `bf16`, `w8a16`).
     pub qwen_hc_cuda: QwenHcCudaMode,
     /// `tools/build_kernels.py --set hc_cuda` output for `--qwen-hc-cuda`.
@@ -1781,6 +1803,11 @@ impl Default for ExecutorOptions {
             qwen_moe_reduce_v2_all_m: false,
             qwen_moe_reduce_v3: false,
             fast_gpu_embed_ple_upload: false,
+            mtp_tree_implicit_short_selection: false,
+            qsa_merge_one_head_cta: false,
+            gdn_prefill_chunk_v4: false,
+            qwen_hc_up_bf16_fused_large_m: false,
+            qwen_moe_dp_v2: false,
             qwen_hc_cuda: QwenHcCudaMode::default(),
             qwen_hc_cuda_kernels: None,
             qwen_hc_cuda_max_m: HC_CUDA_DEFAULT_MAX_M,
@@ -4191,6 +4218,10 @@ pub struct Layer0Executor<'ctx> {
     qwen_moe_reduce_v2_all_m: bool,
     qwen_moe_reduce_v3: bool,
     fast_gpu_embed_ple_upload: bool,
+    mtp_tree_implicit_short_selection: bool,
+    qsa_merge_one_head_cta: bool,
+    gdn_prefill_chunk_v4: bool,
+    qwen_hc_up_bf16_fused_large_m: bool,
     qwen_prefill_last_logits: bool,
     qwen_skip_prefill_final_hc: bool,
     qwen_slim_scratch: bool,
@@ -4898,6 +4929,40 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             return Err(ExecutorError::Manifest(
                 "--fast-gpu-embed-ple-upload requires --moe-zero-copy-overlap and --fast-ple-stage"
+                    .to_owned(),
+            ));
+        }
+        if options.mtp_tree_implicit_short_selection
+            && (!options.mtp_tree.enabled || !options.qsa_cuda_select)
+        {
+            return Err(ExecutorError::Manifest(
+                "--mtp-tree-implicit-short-selection requires --mtp-tree and --qsa-cuda-select"
+                    .to_owned(),
+            ));
+        }
+        if options.qsa_merge_one_head_cta && !(options.qsa_decode_cuda || options.qsa_prefill_fast)
+        {
+            return Err(ExecutorError::Manifest(
+                "--qsa-merge-one-head-cta requires --qsa-decode-cuda or --qsa-prefill-fast"
+                    .to_owned(),
+            ));
+        }
+        if options.gdn_prefill_chunk_v4
+            && (options.gdn_kernels != GdnKernels::CudaChunk || !options.gdn_prefill_conv_fused)
+        {
+            return Err(ExecutorError::Manifest(
+                "--gdn-prefill-chunk-v4 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
+                    .to_owned(),
+            ));
+        }
+        if options.qwen_hc_up_bf16_fused_large_m && !options.qwen_hc_cuda.is_enabled() {
+            return Err(ExecutorError::Manifest(
+                "--qwen-hc-up-bf16-fused-large-m requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
+            ));
+        }
+        if options.qwen_moe_dp_v2 && (!options.marlin_moe_fast || !options.qwen_moe_fused_swiglu) {
+            return Err(ExecutorError::Manifest(
+                "--qwen-moe-dp-v2 requires --marlin-moe-fast and --qwen-moe-fused-swiglu"
                     .to_owned(),
             ));
         }
@@ -6057,7 +6122,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("qsa_cuda")
             });
-            Some(qsa_cuda::QsaCudaBackend::load(ctx, &directory)?)
+            let loaded = qsa_cuda::QsaCudaBackend::load(ctx, &directory)?;
+            if options.mtp_tree_implicit_short_selection && !loaded.has_tree_short_selection() {
+                return Err(ExecutorError::Manifest(format!(
+                    "--mtp-tree-implicit-short-selection requires `{}` in qsa_cuda (rebuild qsa_cuda)",
+                    qsa_cuda::TREE_SHORT_SELECTION_KERNEL
+                )));
+            }
+            Some(loaded)
         } else {
             None
         };
@@ -6077,20 +6149,26 @@ impl<'ctx> Layer0Executor<'ctx> {
         if let Some(mode) = options.qsa_decode_cuda_splits {
             mode.validate()?;
         }
-        let qsa_prefill_cuda =
-            if (options.qsa_prefill_fast || options.qsa_decode_cuda) && qsa.is_some() {
-                let directory = options.qsa_prefill_cuda_kernels.clone().unwrap_or_else(|| {
-                    kernels_dir
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .join("qsa_prefill_cuda")
-                });
-                Some(qsa_prefill_cuda::QsaPrefillCudaBackend::load(
-                    ctx, &directory,
-                )?)
-            } else {
-                None
-            };
+        let qsa_prefill_cuda = if (options.qsa_prefill_fast || options.qsa_decode_cuda)
+            && qsa.is_some()
+        {
+            let directory = options.qsa_prefill_cuda_kernels.clone().unwrap_or_else(|| {
+                kernels_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("qsa_prefill_cuda")
+            });
+            let loaded = qsa_prefill_cuda::QsaPrefillCudaBackend::load(ctx, &directory)?;
+            if options.qsa_merge_one_head_cta && !loaded.has_merge_one_head() {
+                return Err(ExecutorError::Manifest(format!(
+                    "--qsa-merge-one-head-cta requires `{}` in qsa_prefill_cuda (rebuild qsa_prefill_cuda)",
+                    qsa_prefill_cuda::MERGE_ONE_HEAD_KERNEL
+                )));
+            }
+            Some(loaded)
+        } else {
+            None
+        };
         if !options.qsa_scores_cuda && options.qsa_scores_cuda_kernels.is_some() {
             return Err(ExecutorError::Manifest(
                 "--qsa-scores-cuda-kernels requires --qsa-scores-cuda".to_owned(),
@@ -6213,11 +6291,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("gdn_chunk_cuda")
             });
-            Some(gdn_chunk_cuda::GdnChunkCudaBackend::load(
+            let loaded = gdn_chunk_cuda::GdnChunkCudaBackend::load(
                 ctx,
                 &directory,
                 options.gdn_prefill_conv_fused,
-            )?)
+            )?;
+            if options.gdn_prefill_chunk_v4 && !loaded.has_v4() {
+                return Err(ExecutorError::Manifest(format!(
+                    "--gdn-prefill-chunk-v4 requires `{}` and `{}` in gdn_chunk_cuda (rebuild gdn_chunk_cuda)",
+                    gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V4_KERNEL,
+                    gdn_chunk_cuda::STATE_SCAN_V4_KERNEL
+                )));
+            }
+            Some(loaded)
         } else {
             None
         };
@@ -6317,6 +6403,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
                 backend.w2_dp = true;
                 backend.w2_dp_batch = options.qwen_moe_w2_dp_batch;
+            }
+            if options.qwen_moe_dp_v2 {
+                if !backend.has_dp_v2() {
+                    return Err(ExecutorError::Manifest(format!(
+                        "--qwen-moe-dp-v2 requires `{}` in marlin_moe_fast (rebuild marlin_moe_fast)",
+                        marlin_fast::M8_DP_V2_KERNEL_NAME
+                    )));
+                }
+                backend.dp_v2 = true;
             }
             if matches!(
                 options.qwen_moe_block_size,
@@ -6584,7 +6679,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("hc_cuda")
             });
-            Some(hc_cuda::HcCudaBackend::load(
+            let loaded = hc_cuda::HcCudaBackend::load(
                 ctx,
                 &stream,
                 &directory,
@@ -6593,7 +6688,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 options.qwen_hc_cuda_v5,
                 options.qwen_hc_gated_mix_cuda,
                 options.qwen_hc_cuda_max_m,
-            )?)
+            )?;
+            if options.qwen_hc_up_bf16_fused_large_m && !loaded.has_up_bf16_large_m() {
+                return Err(ExecutorError::Manifest(format!(
+                    "--qwen-hc-up-bf16-fused-large-m requires `{}` in hc_cuda (rebuild hc_cuda)",
+                    hc_cuda::UP_GATED_MIX_BF16_LARGE_M_KERNEL
+                )));
+            }
+            Some(loaded)
         } else {
             None
         };
@@ -7400,6 +7502,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qwen_moe_reduce_v2_all_m: options.qwen_moe_reduce_v2_all_m,
                 qwen_moe_reduce_v3: options.qwen_moe_reduce_v3,
                 fast_gpu_embed_ple_upload: options.fast_gpu_embed_ple_upload,
+                mtp_tree_implicit_short_selection: options.mtp_tree_implicit_short_selection,
+                qsa_merge_one_head_cta: options.qsa_merge_one_head_cta,
+                gdn_prefill_chunk_v4: options.gdn_prefill_chunk_v4,
+                qwen_hc_up_bf16_fused_large_m: options.qwen_hc_up_bf16_fused_large_m,
                 qwen_prefill_last_logits: options.qwen_prefill_last_logits,
                 qwen_skip_prefill_final_hc: options.qwen_skip_prefill_final_hc,
                 qwen_slim_scratch: options.qwen_slim_scratch,
@@ -14524,6 +14630,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                         320i32.into(),
                     ],
                 )?;
+                if self.qwen_hc_up_bf16_fused_large_m && hc.has_up_bf16_large_m() {
+                    let up_arg = self.tensor(UP_W)?.as_arg();
+                    return self.timed(
+                        || hc_cuda::UP_GATED_MIX_BF16_LARGE_M_KERNEL.to_owned(),
+                        || {
+                            hc.launch_up_gated_mix_bf16_large_m(
+                                &self.stream,
+                                &self.scratch.lowrank,
+                                up_arg,
+                                &self.scratch.normed,
+                                &self.scratch.head_sample,
+                                1,
+                            )
+                        },
+                    );
+                }
                 self.gemm(
                     &self.scratch.lowrank,
                     UP_W,
@@ -15555,6 +15677,25 @@ impl<'ctx> Layer0Executor<'ctx> {
                 (down_n as i32).into(),
             ],
         )?;
+        if self.qwen_hc_up_bf16_fused_large_m
+            && let Some(hc) = &self.hc_cuda
+            && hc.has_up_bf16_large_m()
+        {
+            let up_arg = self.tensor(up_weight)?.as_arg();
+            return self.timed(
+                || hc_cuda::UP_GATED_MIX_BF16_LARGE_M_KERNEL.to_owned(),
+                || {
+                    hc.launch_up_gated_mix_bf16_large_m(
+                        &self.stream,
+                        &self.scratch.lowrank,
+                        up_arg,
+                        &self.scratch.normed,
+                        output,
+                        tokens,
+                    )
+                },
+            );
+        }
         self.gemm(
             &self.scratch.lowrank,
             up_weight,
@@ -16252,6 +16393,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.gdn_kernels,
                     GdnKernels::CudaWarp | GdnKernels::CudaChunk
                 );
+            let use_gdn_chunk_v4 = use_gdn_prefill_conv_fused
+                && self.gdn_prefill_chunk_v4
+                && self.gdn_kernels == GdnKernels::CudaChunk
+                && tokens >= gdn_chunk_cuda::GDN_CHUNK_SIZE
+                && self
+                    .gdn_chunk_cuda
+                    .as_ref()
+                    .is_some_and(gdn_chunk_cuda::GdnChunkCudaBackend::has_v4);
             if use_gdn_prefill_conv_fused {
                 let chunk_cuda = self
                     .gdn_chunk_cuda
@@ -16286,17 +16435,31 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (QKVZ_WIDTH as i64).into(),
                     (CONV_DIM as i64).into(),
                 ];
-                self.timed(
-                    || gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_KERNEL.to_owned(),
-                    || {
-                        chunk_cuda.launch_conv_prepare_ba_prefill(
-                            &self.stream,
-                            batch,
-                            tokens,
-                            &fused_conv_args,
-                        )
-                    },
-                )?;
+                if use_gdn_chunk_v4 {
+                    self.timed(
+                        || gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V4_KERNEL.to_owned(),
+                        || {
+                            chunk_cuda.launch_conv_prepare_ba_prefill_v4(
+                                &self.stream,
+                                batch,
+                                tokens,
+                                &fused_conv_args,
+                            )
+                        },
+                    )?;
+                } else {
+                    self.timed(
+                        || gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_KERNEL.to_owned(),
+                        || {
+                            chunk_cuda.launch_conv_prepare_ba_prefill(
+                                &self.stream,
+                                batch,
+                                tokens,
+                                &fused_conv_args,
+                            )
+                        },
+                    )?;
+                }
             } else {
                 let conv_args = [
                     self.scratch.qkvz.as_arg(),
@@ -16416,27 +16579,51 @@ impl<'ctx> Layer0Executor<'ctx> {
                             )
                         },
                     )?;
-                    self.timed(
-                        || gdn_chunk_cuda::STATE_SCAN_KERNEL.to_owned(),
-                        || {
-                            chunk_cuda.launch_state_scan(
-                                &self.stream,
-                                self.scratch.prepared_q.as_arg(),
-                                self.scratch.prepared_k.as_arg(),
-                                w_buf.as_arg(),
-                                u_buf.as_arg(),
-                                g_cum_buf.as_arg(),
-                                self.scratch.core.as_arg(),
-                                states.recurrent.as_arg(),
-                                states.recurrent.as_arg(),
-                                self.scratch.query_starts.as_arg(),
-                                self.scratch.recurrent_indices.as_arg(),
-                                self.scratch.recurrent_accepted.as_arg(),
-                                batch,
-                                tokens,
-                            )
-                        },
-                    )?;
+                    if use_gdn_chunk_v4 {
+                        self.timed(
+                            || gdn_chunk_cuda::STATE_SCAN_V4_KERNEL.to_owned(),
+                            || {
+                                chunk_cuda.launch_state_scan_v4(
+                                    &self.stream,
+                                    self.scratch.prepared_q.as_arg(),
+                                    self.scratch.prepared_k.as_arg(),
+                                    w_buf.as_arg(),
+                                    u_buf.as_arg(),
+                                    g_cum_buf.as_arg(),
+                                    self.scratch.core.as_arg(),
+                                    states.recurrent.as_arg(),
+                                    states.recurrent.as_arg(),
+                                    self.scratch.query_starts.as_arg(),
+                                    self.scratch.recurrent_indices.as_arg(),
+                                    self.scratch.recurrent_accepted.as_arg(),
+                                    batch,
+                                    tokens,
+                                )
+                            },
+                        )?;
+                    } else {
+                        self.timed(
+                            || gdn_chunk_cuda::STATE_SCAN_KERNEL.to_owned(),
+                            || {
+                                chunk_cuda.launch_state_scan(
+                                    &self.stream,
+                                    self.scratch.prepared_q.as_arg(),
+                                    self.scratch.prepared_k.as_arg(),
+                                    w_buf.as_arg(),
+                                    u_buf.as_arg(),
+                                    g_cum_buf.as_arg(),
+                                    self.scratch.core.as_arg(),
+                                    states.recurrent.as_arg(),
+                                    states.recurrent.as_arg(),
+                                    self.scratch.query_starts.as_arg(),
+                                    self.scratch.recurrent_indices.as_arg(),
+                                    self.scratch.recurrent_accepted.as_arg(),
+                                    batch,
+                                    tokens,
+                                )
+                            },
+                        )?;
+                    }
                 } else {
                     let prefill_args = [
                         self.scratch.decay.as_arg(),
@@ -16806,9 +16993,28 @@ impl<'ctx> Layer0Executor<'ctx> {
                 && let Some(qsa_cuda) = &self.qsa_cuda
             {
                 let caches = self.states[position].qsa().expect("a QSA layer");
+                let visible_blocks = qsa::visible_blocks(step.max_position);
+                if tree_mode
+                    && self.mtp_tree_implicit_short_selection
+                    && qsa_cuda.has_tree_short_selection()
+                    && (visible_blocks as usize) <= BLOCK_TOPK
+                    && let Some(tree_scratch) = self.tree_scratch.as_ref()
+                {
+                    let short_args = [
+                        scratch.positions.as_arg(),
+                        tree_scratch.path_slots_arg()?,
+                        tree_scratch.base_len_arg()?,
+                        caches.selection.as_arg(),
+                    ];
+                    self.timed(
+                        || qsa_cuda::TREE_SHORT_SELECTION_KERNEL.to_owned(),
+                        || qsa_cuda.launch_tree_short_selection(&self.stream, m, &short_args),
+                    )?;
+                    continue;
+                }
                 let score_stride = (scratch.max_context / COMPRESS_RATIO) as i32;
                 let decode_scores_tokens = self.qsa_decode_scores_tokens(
-                    qsa::visible_blocks(step.max_position),
+                    visible_blocks,
                     step.max_context,
                     step.cuda_graph,
                 );
@@ -16995,20 +17201,40 @@ impl<'ctx> Layer0Executor<'ctx> {
                             || qsa_prefill_cuda::SPLIT_KERNEL.to_owned(),
                             || prefill_cuda.launch_split(&self.stream, m, splits, &cuda_args),
                         )?;
-                        self.timed(
-                            || qsa_prefill_cuda::MERGE_KERNEL.to_owned(),
-                            || {
-                                prefill_cuda.launch_merge(
-                                    &self.stream,
-                                    m,
-                                    &scratch.partial_out,
-                                    &scratch.partial_lse,
-                                    &scratch.qkv,
-                                    &caches.gated,
-                                    splits,
-                                )
-                            },
-                        )?;
+                        if self.qsa_merge_one_head_cta
+                            && m <= 8
+                            && prefill_cuda.has_merge_one_head()
+                        {
+                            self.timed(
+                                || qsa_prefill_cuda::MERGE_ONE_HEAD_KERNEL.to_owned(),
+                                || {
+                                    prefill_cuda.launch_merge_one_head(
+                                        &self.stream,
+                                        m,
+                                        &scratch.partial_out,
+                                        &scratch.partial_lse,
+                                        &scratch.qkv,
+                                        &caches.gated,
+                                        splits,
+                                    )
+                                },
+                            )?;
+                        } else {
+                            self.timed(
+                                || qsa_prefill_cuda::MERGE_KERNEL.to_owned(),
+                                || {
+                                    prefill_cuda.launch_merge(
+                                        &self.stream,
+                                        m,
+                                        &scratch.partial_out,
+                                        &scratch.partial_lse,
+                                        &scratch.qkv,
+                                        &caches.gated,
+                                        splits,
+                                    )
+                                },
+                            )?;
+                        }
                     }
                     continue;
                 }

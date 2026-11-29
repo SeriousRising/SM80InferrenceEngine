@@ -166,6 +166,13 @@ TREE_REMAP_SELECTION_ARGUMENTS = (
     ("tree_base_len_ptr", "*i32"),
 )
 
+TREE_SHORT_SELECTION_ARGUMENTS = (
+    ("rope_positions_ptr", "*i32"),
+    ("tree_path_slots_ptr", "*i32"),
+    ("tree_base_len_ptr", "*i32"),
+    ("selection_ptr", "*i32"),
+)
+
 TREE_COMMIT_COMPACT_ARGUMENTS = (
     ("k_cache_ptrs", "*u64"),
     ("v_cache_ptrs", "*u64"),
@@ -247,6 +254,16 @@ TREE_KERNEL_CONFIGS: tuple[
             "MAX_TREE_DEPTH": QSA_MAX_TREE_DEPTH,
         },
         "(1, N, 1)",
+        8,
+    ),
+    (
+        "qsa_tree_short_selection_cuda",
+        TREE_SHORT_SELECTION_ARGUMENTS,
+        {
+            "SEL_STRIDE": SEL_STRIDE,
+            "MAX_TREE_DEPTH": QSA_MAX_TREE_DEPTH,
+        },
+        "(M, 1, 1)",
         8,
     ),
 )

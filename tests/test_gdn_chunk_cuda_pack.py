@@ -28,6 +28,14 @@ ptxas info    : Compiling entry function 'gdn_conv_prepare_ba_prefill_cuda' for 
 ptxas info    : Function properties for gdn_conv_prepare_ba_prefill_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 44 registers, 0 bytes smem, 512 bytes cmem[0]
+ptxas info    : Compiling entry function 'gdn_chunk64_state_scan_v4_cuda' for 'sm_80'
+ptxas info    : Function properties for gdn_chunk64_state_scan_v4_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 92 registers, 29440 bytes smem, 464 bytes cmem[0]
+ptxas info    : Compiling entry function 'gdn_conv_prepare_ba_prefill_v4_cuda' for 'sm_80'
+ptxas info    : Function properties for gdn_conv_prepare_ba_prefill_v4_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 44 registers, 0 bytes smem, 512 bytes cmem[0]
 """
 
 
@@ -221,18 +229,26 @@ class GdnChunkCudaPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / gdn_chunk_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 3)
+            self.assertEqual(len(manifest["kernels"]), 5)
             self.assertEqual(
                 [k["name"] for k in manifest["kernels"]],
                 [
                     gdn_chunk_cuda.WY_PREP_KERNEL,
                     gdn_chunk_cuda.STATE_SCAN_KERNEL,
                     gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_KERNEL,
+                    gdn_chunk_cuda.STATE_SCAN_V4_KERNEL,
+                    gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_V4_KERNEL,
                 ],
             )
             self.assertEqual(
                 [k["grid"] for k in manifest["kernels"]],
-                ["(cdiv(M, 64), B * 48, 1)", "(4, B * 48, 1)", "(cdiv(M, 64), B * 80, 1)"],
+                [
+                    "(cdiv(M, 64), B * 48, 1)",
+                    "(4, B * 48, 1)",
+                    "(cdiv(M, 64), B * 80, 1)",
+                    "(4, B * 48, 1)",
+                    "(cdiv(M, 64), B * 80, 1)",
+                ],
             )
             wy_args = {a["name"]: a["type"] for a in manifest["kernels"][0]["arguments"]}
             scan_args = {a["name"]: a["type"] for a in manifest["kernels"][1]["arguments"]}
@@ -283,7 +299,7 @@ class GdnChunkCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 3 kernels", proc.stdout)
+            self.assertIn("wrote 5 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -342,6 +358,8 @@ class GdnChunkCudaPackTest(unittest.TestCase):
                     gdn_chunk_cuda.WY_PREP_KERNEL,
                     gdn_chunk_cuda.STATE_SCAN_KERNEL,
                     gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_KERNEL,
+                    gdn_chunk_cuda.STATE_SCAN_V4_KERNEL,
+                    gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_V4_KERNEL,
                 ],
             )
             self.assertEqual(

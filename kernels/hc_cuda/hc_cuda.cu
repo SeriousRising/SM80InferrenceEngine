@@ -2504,3 +2504,246 @@ extern "C" __global__ __launch_bounds__(64) void hc_gated_mix_chunks_cuda(
       pack_bf16x2_rn(__fmul_rn(acc6, 0.25f), __fmul_rn(acc7, 0.25f)));
   out4[token * H_VEC8 + col_vec] = packed_out;
 }
+
+namespace {
+
+constexpr int HC_UP_LM_BM = 32;
+constexpr int HC_UP_LM_BN = 64;
+constexpr int HC_UP_LM_BK = 32;
+constexpr int HC_UP_LM_K_SLICES = HC_R / HC_UP_LM_BK;  // 10
+
+__device__ __forceinline__ uint32_t hc_smem_u32(const void* ptr) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ int hc_swz_a_c8(int r, int c8) {
+  return (c8 & ~7) | ((c8 & 7) ^ (r & 7));
+}
+
+__device__ __forceinline__ int hc_swz_b_c8(int r, int c8) {
+  return c8 ^ ((r >> 1) & 3);
+}
+
+__device__ __forceinline__ int hc_swz_o_c8(int r, int c8) {
+  return c8 ^ (r & 7);
+}
+
+__device__ __forceinline__ void hc_ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr) {
+  asm volatile(
+      "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+      : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+      : "r"(smem_addr)
+      : "memory");
+}
+
+__device__ __forceinline__ void hc_cp_async_16(void* dst_smem, const void* src_gmem) {
+  asm volatile(
+      "cp.async.cg.shared.global [%0], [%1], 16;\n"
+      :
+      : "r"(hc_smem_u32(dst_smem)), "l"(src_gmem)
+      : "memory");
+}
+
+__device__ __forceinline__ void hc_cp_async_commit() {
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void hc_cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;\n" : : "n"(N) : "memory");
+}
+
+struct alignas(16) HcUpLargeMSmem {
+  __nv_bfloat16 A[HC_UP_LM_BM * HC_R];          // 20,480 B (32 x 320 BF16)
+  union {
+    __nv_bfloat16 B[2][HC_UP_LM_BN * HC_UP_LM_BK];  // 8,192 B (2 x 64 x 32 BF16)
+    __nv_bfloat16 O[HC_UP_LM_BM * HC_UP_LM_BN];     // 4,096 B (32 x 64 BF16 epilogue)
+  } work;
+};  // 28,672 B <= 32 KiB (3 CTAs/SM)
+
+static_assert(sizeof(HcUpLargeMSmem) <= 32 * 1024, "HcUpLargeMSmem must fit in 32 KiB");
+
+}  // namespace
+
+// 15. Wave v16 (Neon A4 / Astra A14): Fused BF16 Tensor-Core hc_up + gated_mix
+//     for arbitrary M >= 1 (prefill M > qwen_hc_cuda_max_m).
+//     Eliminates cuBLASLt hc_up + scratch.gates (125.8 MB/call at M=3072) +
+//     hc_gated_mix_chunks. Reuses lowrank[32, 320] across all 4 streams inside
+//     28 KiB static smem (3 CTAs/SM), double-buffered cp.async on W_up,
+//     register-only mix_acc[4][4], coalesced uint4 output stores, 0 B spills.
+// Grid: (cdiv(M, 32), 40, 1), Block: (128, 1, 1).
+extern "C" __global__ __launch_bounds__(128, 3) void hc_up_gated_mix_bf16_large_m_cuda(
+    const __nv_bfloat16* __restrict__ lowrank,
+    const __nv_bfloat16* __restrict__ w_up,
+    const __nv_bfloat16* __restrict__ normed,
+    __nv_bfloat16* __restrict__ out,
+    int32_t m) {
+  const int m0 = static_cast<int>(blockIdx.x) * HC_UP_LM_BM;
+  const int h0 = static_cast<int>(blockIdx.y) * HC_UP_LM_BN;
+  if (m <= 0 || m0 >= m || h0 >= HC_H) {
+    return;
+  }
+
+  __shared__ HcUpLargeMSmem smem;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const int wm = warp_id >> 1;      // 0..1 (16 rows per warp)
+  const int wn = warp_id & 1;       // 0..1 (32 cols per warp)
+  const int g = lane >> 2;          // 0..7
+  const int t = lane & 3;           // 0..3
+  const int ld_mat = lane >> 3;     // 0..3
+  const int ld_row = lane & 7;      // 0..7
+
+  auto issue_b = [&](int stage, int stream_idx, int k_slice) {
+    const int64_t w_stream_base = static_cast<int64_t>(stream_idx) * HC_H + h0;
+    const int k_base = k_slice * HC_UP_LM_BK;
+    #pragma unroll
+    for (int iter = 0; iter < 2; ++iter) {
+      const int idx = iter * 128 + tid;  // 0..255
+      const int r = idx >> 2;            // 0..63
+      const int c8 = idx & 3;            // 0..3
+      const int sc8 = hc_swz_b_c8(r, c8);
+      const __nv_bfloat16* src =
+          w_up + (w_stream_base + r) * HC_R + k_base + c8 * 8;
+      hc_cp_async_16(&smem.work.B[stage][r * HC_UP_LM_BK + sc8 * 8], src);
+    }
+    hc_cp_async_commit();
+  };
+
+  // Start prefetching stream 0, k_slice 0 while staging lowrank[m0..m0+31, 0..319] into smem.A.
+  issue_b(0, 0, 0);
+
+  const uint4* lowrank4 = reinterpret_cast<const uint4*>(lowrank);
+  #pragma unroll
+  for (int iter = 0; iter < 10; ++iter) {
+    const int idx = iter * 128 + tid;  // 0..1279
+    const int r = idx / HC_R_VEC8;     // 0..31
+    const int c8 = idx - r * HC_R_VEC8;
+    const int m_row = m0 + r;
+    const uint4 val = (m_row < m)
+        ? __ldg(lowrank4 + static_cast<int64_t>(m_row) * HC_R_VEC8 + c8)
+        : make_uint4(0u, 0u, 0u, 0u);
+    const int sc8 = hc_swz_a_c8(r, c8);
+    *reinterpret_cast<uint4*>(&smem.A[r * HC_R + sc8 * 8]) = val;
+  }
+
+  float mix_acc[4][4];
+  #pragma unroll
+  for (int nt = 0; nt < 4; ++nt) {
+    mix_acc[nt][0] = 0.0f;
+    mix_acc[nt][1] = 0.0f;
+    mix_acc[nt][2] = 0.0f;
+    mix_acc[nt][3] = 0.0f;
+  }
+
+  const int a_row = wm * 16 + (ld_mat & 1) * 8 + ld_row;
+  const int r0_local = wm * 16 + g;
+  const int r1_local = r0_local + 8;
+  const int r0 = m0 + r0_local;
+  const int r1 = m0 + r1_local;
+
+  for (int s = 0; s < HC_STREAMS; ++s) {
+    float gate_acc[4][4];
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+      gate_acc[nt][0] = 0.0f;
+      gate_acc[nt][1] = 0.0f;
+      gate_acc[nt][2] = 0.0f;
+      gate_acc[nt][3] = 0.0f;
+    }
+
+    #pragma unroll
+    for (int k_slice = 0; k_slice < HC_UP_LM_K_SLICES; ++k_slice) {
+      const int step = s * HC_UP_LM_K_SLICES + k_slice;
+      const int cur_stage = step & 1;
+      const int next_step = step + 1;
+      if (next_step < HC_STREAMS * HC_UP_LM_K_SLICES) {
+        issue_b(cur_stage ^ 1, next_step / HC_UP_LM_K_SLICES, next_step % HC_UP_LM_K_SLICES);
+        hc_cp_async_wait<1>();
+      } else {
+        hc_cp_async_wait<0>();
+      }
+      __syncthreads();
+
+      #pragma unroll
+      for (int kt = 0; kt < 2; ++kt) {
+        const int a_c8 = k_slice * 4 + kt * 2 + (ld_mat >> 1);
+        const int a_sc8 = hc_swz_a_c8(a_row, a_c8);
+        uint32_t a0, a1, a2, a3;
+        hc_ldmatrix_x4(a0, a1, a2, a3, hc_smem_u32(&smem.A[a_row * HC_R + a_sc8 * 8]));
+
+        const int b_c8 = kt * 2 + (ld_mat & 1);
+        #pragma unroll
+        for (int np = 0; np < 2; ++np) {
+          const int b_row = wn * 32 + np * 16 + (ld_mat >> 1) * 8 + ld_row;
+          const int b_sc8 = hc_swz_b_c8(b_row, b_c8);
+          uint32_t b0_0, b1_0, b0_1, b1_1;
+          hc_ldmatrix_x4(
+              b0_0, b1_0, b0_1, b1_1,
+              hc_smem_u32(&smem.work.B[cur_stage][b_row * HC_UP_LM_BK + b_sc8 * 8]));
+          mma_m16n8k16_bf16(gate_acc[np * 2 + 0], a0, a1, a2, a3, b0_0, b1_0);
+          mma_m16n8k16_bf16(gate_acc[np * 2 + 1], a0, a1, a2, a3, b0_1, b1_1);
+        }
+      }
+      __syncthreads();
+    }
+
+    // Fuse exact BF16-rounded gate + sigmoid * normed into register mix_acc
+    // (overlapped with next stream's k_slice=0 cp.async already in flight).
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+      const int h_pair = h0 + wn * 32 + nt * 8 + 2 * t;
+      if (r0 < m) {
+        const int64_t norm_off =
+            (static_cast<int64_t>(r0) * HC_STREAMS + s) * HC_H + h_pair;
+        const uint32_t n_pair = __ldg(reinterpret_cast<const uint32_t*>(normed + norm_off));
+        const float n0 = __uint_as_float(n_pair << 16);
+        const float n1 = __uint_as_float(n_pair & 0xffff0000u);
+        const float g0 = __bfloat162float(__float2bfloat16_rn(gate_acc[nt][0]));
+        const float g1 = __bfloat162float(__float2bfloat16_rn(gate_acc[nt][1]));
+        mix_acc[nt][0] = __fadd_rn(mix_acc[nt][0], __fmul_rn(sigmoid_f32(g0), n0));
+        mix_acc[nt][1] = __fadd_rn(mix_acc[nt][1], __fmul_rn(sigmoid_f32(g1), n1));
+      }
+      if (r1 < m) {
+        const int64_t norm_off =
+            (static_cast<int64_t>(r1) * HC_STREAMS + s) * HC_H + h_pair;
+        const uint32_t n_pair = __ldg(reinterpret_cast<const uint32_t*>(normed + norm_off));
+        const float n0 = __uint_as_float(n_pair << 16);
+        const float n1 = __uint_as_float(n_pair & 0xffff0000u);
+        const float g2 = __bfloat162float(__float2bfloat16_rn(gate_acc[nt][2]));
+        const float g3 = __bfloat162float(__float2bfloat16_rn(gate_acc[nt][3]));
+        mix_acc[nt][2] = __fadd_rn(mix_acc[nt][2], __fmul_rn(sigmoid_f32(g2), n0));
+        mix_acc[nt][3] = __fadd_rn(mix_acc[nt][3], __fmul_rn(sigmoid_f32(g3), n1));
+      }
+    }
+  }
+
+  // Stage finalized BF16 outputs into dead smem.work.O and emit coalesced 128-bit uint4 stores.
+  #pragma unroll
+  for (int nt = 0; nt < 4; ++nt) {
+    const int c8 = wn * 4 + nt;
+    const int sc0 = hc_swz_o_c8(r0_local, c8) * 8 + 2 * t;
+    const int sc1 = hc_swz_o_c8(r1_local, c8) * 8 + 2 * t;
+    *reinterpret_cast<uint32_t*>(&smem.work.O[r0_local * HC_UP_LM_BN + sc0]) =
+        pack_bf16x2_rn(__fmul_rn(mix_acc[nt][0], 0.25f), __fmul_rn(mix_acc[nt][1], 0.25f));
+    *reinterpret_cast<uint32_t*>(&smem.work.O[r1_local * HC_UP_LM_BN + sc1]) =
+        pack_bf16x2_rn(__fmul_rn(mix_acc[nt][2], 0.25f), __fmul_rn(mix_acc[nt][3], 0.25f));
+  }
+  __syncthreads();
+
+  #pragma unroll
+  for (int iter = 0; iter < 2; ++iter) {
+    const int idx = iter * 128 + tid;  // 0..255
+    const int r = idx >> 3;            // 0..31
+    const int c8 = idx & 7;            // 0..7
+    const int m_row = m0 + r;
+    if (m_row < m) {
+      const int sc8 = hc_swz_o_c8(r, c8);
+      const uint4 val = *reinterpret_cast<const uint4*>(&smem.work.O[r * HC_UP_LM_BN + sc8 * 8]);
+      *reinterpret_cast<uint4*>(out + static_cast<int64_t>(m_row) * HC_H + h0 + c8 * 8) = val;
+    }
+  }
+}

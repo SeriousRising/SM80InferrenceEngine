@@ -40,19 +40,21 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / qsa_prefill_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 3)
+            self.assertEqual(len(manifest["kernels"]), 4)
             self.assertEqual(
                 [k["name"] for k in manifest["kernels"]],
                 [
                     "qsa_prefill_attn_direct_cuda",
                     "qsa_prefill_attn_split_cuda",
                     "qsa_prefill_attn_merge_cuda",
+                    "qsa_prefill_attn_merge_one_head_cuda",
                 ],
             )
             for kernel in manifest["kernels"]:
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["hidden_arguments"], [])
-                self.assertEqual(kernel["num_warps"], 4)
+                expected_warps = 1 if kernel["name"] == "qsa_prefill_attn_merge_one_head_cuda" else 4
+                self.assertEqual(kernel["num_warps"], expected_warps)
                 self.assertEqual(kernel["num_stages"], 1)
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
                 self.assertEqual(kernel["cubin"], qsa_prefill_cuda.CUBIN_NAME)
@@ -77,7 +79,7 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 3 kernels", proc.stdout)
+            self.assertIn("wrote 4 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -97,7 +99,7 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
             self.assertEqual(payload["decode_sweep_ms"], [1, 5, 7, 20, 40])
             self.assertEqual(payload["decode_sweep_splits"], [1, 2, 4, 8, 16, 32])
             self.assertEqual(len(payload["decode_sweep"]), 5)
-            self.assertEqual(len(payload["kernels"]), 3)
+            self.assertEqual(len(payload["kernels"]), 4)
             self.assertEqual(len(payload["matrix"]), 16)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 

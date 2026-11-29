@@ -53,6 +53,8 @@ MARLIN_NVFP4_DP_TILE(marlin_nvfp4_fast_m8_k64_n128_t64_s3, 64, 8, 4, true, 3, fa
 MARLIN_NVFP4_DP_TILE(marlin_nvfp4_fast_m8_k64_n128_t64_s3_swiglu, 64, 8, 4, true, 3, true)
 MARLIN_NVFP4_DP_TILE(marlin_nvfp4_fast_m8_k64_n64_t32_s3, 32, 4, 4, true, 3, false)
 MARLIN_NVFP4_DP_TILE(marlin_nvfp4_fast_m8_k64_n64_t32_s3_swiglu, 32, 4, 4, true, 3, true)
+// Wave v16 (Neon A9): 2-K-warp zero-lock DP m8 tile for W13 (K=128 -> 2x fewer K-tiles, 4 CTAs/SM).
+MARLIN_NVFP4_DP_TILE(marlin_nvfp4_fast_m8_k128_n128_t128_s3_dp_swiglu, 128, 8, 8, true, 3, true)
 
 #define MARLIN_MOE_M64
 #include "marlin_template.h"

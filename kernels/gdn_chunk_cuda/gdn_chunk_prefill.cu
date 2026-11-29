@@ -686,9 +686,11 @@ void gdn_chunk64_wy_prep_cuda(
 
 // Stage 2: Inter-chunk BF16 Tensor-Core state scan and output.
 // Grid: (4, N * 48, 1), Block: (128, 1, 1).
-extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 3)
-void gdn_chunk64_state_scan_cuda(
-    const float* __restrict__ q,
+namespace {
+
+template <bool Q_BF16, bool COALESCED_O, typename QPtr>
+__device__ __forceinline__ void gdn_chunk64_state_scan_impl(
+    const QPtr* __restrict__ q,
     const float* __restrict__ k,
     const __nv_bfloat16* __restrict__ w,
     const __nv_bfloat16* __restrict__ u,
@@ -900,11 +902,15 @@ void gdn_chunk64_state_scan_cuda(
                 uint4 kv = make_uint4(0u, 0u, 0u, 0u);
                 if (r < L) {
                     const int64_t qk_off = ((t_start + r) * GDN_H + i_h) * GDN_K + k0 + c8 * 8;
-                    const float4 q0 = *reinterpret_cast<const float4*>(q + qk_off);
-                    const float4 q1 = *reinterpret_cast<const float4*>(q + qk_off + 4);
+                    if constexpr (Q_BF16) {
+                        qv = *reinterpret_cast<const uint4*>(q + qk_off);
+                    } else {
+                        const float4 q0 = *reinterpret_cast<const float4*>(q + qk_off);
+                        const float4 q1 = *reinterpret_cast<const float4*>(q + qk_off + 4);
+                        qv = pack_f32x8_to_bf16x8(q0, q1);
+                    }
                     const float4 k0_f4 = *reinterpret_cast<const float4*>(k + qk_off);
                     const float4 k1_f4 = *reinterpret_cast<const float4*>(k + qk_off + 4);
-                    qv = pack_f32x8_to_bf16x8(q0, q1);
                     kv = pack_f32x8_to_bf16x8(k0_f4, k1_f4);
                 }
                 const int sc = swz32_bf16_c8(r, c8) * 8;
@@ -1081,22 +1087,52 @@ void gdn_chunk64_state_scan_cuda(
                 }
             }
 
-            if (r0 < L) {
-                __nv_bfloat16* o_row0 = o + ((t_start + r0) * GDN_HV + i_hv) * GDN_V + v0;
+            if constexpr (COALESCED_O) {
+                // Reuse dead smem.Vnew (64x32 BF16) to stage o_acc and emit 100% coalesced
+                // 128-bit uint4 global stores (0 B extra smem, 0 ULP vs direct bf16x2 stores).
+                __syncthreads();
                 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
-                    const int c0 = nt * 8 + tid_in_g * 2;
-                    *reinterpret_cast<__nv_bfloat162*>(o_row0 + c0) =
+                    const int sc0 = swz32_bf16_c8(r0, nt) * 8 + tid_in_g * 2;
+                    const int sc1 = swz32_bf16_c8(r1, nt) * 8 + tid_in_g * 2;
+                    *reinterpret_cast<__nv_bfloat162*>(&smem.Vnew[r0 * GDN_BV + sc0]) =
                         __floats2bfloat162_rn(o_acc[nt][0], o_acc[nt][1]);
-                }
-            }
-            if (r1 < L) {
-                __nv_bfloat16* o_row1 = o + ((t_start + r1) * GDN_HV + i_hv) * GDN_V + v0;
-                #pragma unroll
-                for (int nt = 0; nt < 4; ++nt) {
-                    const int c0 = nt * 8 + tid_in_g * 2;
-                    *reinterpret_cast<__nv_bfloat162*>(o_row1 + c0) =
+                    *reinterpret_cast<__nv_bfloat162*>(&smem.Vnew[r1 * GDN_BV + sc1]) =
                         __floats2bfloat162_rn(o_acc[nt][2], o_acc[nt][3]);
+                }
+                __syncthreads();
+                #pragma unroll
+                for (int iter = 0; iter < 2; ++iter) {
+                    const int idx = iter * BLOCK_THREADS + tid;  // 0..255
+                    const int r = idx >> 2;                      // 0..63
+                    const int c8 = idx & 3;                      // 0..3
+                    if (r < L) {
+                        const int sc = swz32_bf16_c8(r, c8) * 8;
+                        const uint4 val =
+                            *reinterpret_cast<const uint4*>(&smem.Vnew[r * GDN_BV + sc]);
+                        __nv_bfloat16* o_dst =
+                            o + ((t_start + r) * GDN_HV + i_hv) * GDN_V + v0 + c8 * 8;
+                        *reinterpret_cast<uint4*>(o_dst) = val;
+                    }
+                }
+            } else {
+                if (r0 < L) {
+                    __nv_bfloat16* o_row0 = o + ((t_start + r0) * GDN_HV + i_hv) * GDN_V + v0;
+                    #pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const int c0 = nt * 8 + tid_in_g * 2;
+                        *reinterpret_cast<__nv_bfloat162*>(o_row0 + c0) =
+                            __floats2bfloat162_rn(o_acc[nt][0], o_acc[nt][1]);
+                    }
+                }
+                if (r1 < L) {
+                    __nv_bfloat16* o_row1 = o + ((t_start + r1) * GDN_HV + i_hv) * GDN_V + v0;
+                    #pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const int c0 = nt * 8 + tid_in_g * 2;
+                        *reinterpret_cast<__nv_bfloat162*>(o_row1 + c0) =
+                            __floats2bfloat162_rn(o_acc[nt][2], o_acc[nt][3]);
+                    }
                 }
             }
         }
@@ -1118,6 +1154,52 @@ void gdn_chunk64_state_scan_cuda(
                 *reinterpret_cast<const float4*>(&smem.H[swz128_f32(r, c)]);
         }
     }
+}
+
+}  // namespace
+
+extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 3)
+void gdn_chunk64_state_scan_cuda(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ u,
+    const float* __restrict__ g_cum,
+    __nv_bfloat16* __restrict__ o,
+    const float* h0,
+    float* ht,
+    const int32_t* __restrict__ cu_seqlens,
+    const int32_t* __restrict__ ssm_state_indices,
+    const int32_t* __restrict__ num_accepted_tokens,
+    int64_t N,
+    int64_t T
+) {
+    gdn_chunk64_state_scan_impl<false, false>(
+        q, k, w, u, g_cum, o, h0, ht, cu_seqlens, ssm_state_indices, num_accepted_tokens, N, T
+    );
+}
+
+// Wave v16 (Neon A7 / Astra A5): BF16 q input + coalesced uint4 o store via smem.Vnew.
+// 0 ULP bit-exact with gdn_chunk64_state_scan_cuda (0 B extra smem, 0 B spills).
+extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 3)
+void gdn_chunk64_state_scan_v4_cuda(
+    const __nv_bfloat16* __restrict__ q,
+    const float* __restrict__ k,
+    const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ u,
+    const float* __restrict__ g_cum,
+    __nv_bfloat16* __restrict__ o,
+    const float* h0,
+    float* ht,
+    const int32_t* __restrict__ cu_seqlens,
+    const int32_t* __restrict__ ssm_state_indices,
+    const int32_t* __restrict__ num_accepted_tokens,
+    int64_t N,
+    int64_t T
+) {
+    gdn_chunk64_state_scan_impl<true, true>(
+        q, k, w, u, g_cum, o, h0, ht, cu_seqlens, ssm_state_indices, num_accepted_tokens, N, T
+    );
 }
 
 namespace {
@@ -1183,8 +1265,10 @@ __device__ __forceinline__ void load_and_update_conv_state_ch(
 // Alignment: x_ptr, w_ptr, q_ptr, k_ptr, v_ptr, o_ptr (if non-null) must be
 // 8-byte aligned (w_ptr 16-byte aligned) and stride_x_token / stride_o_token
 // multiples of 4.
-extern "C" __global__ __launch_bounds__(BLOCK_THREADS)
-void gdn_conv_prepare_ba_prefill_cuda(
+namespace {
+
+template <bool Q_BF16, typename QPtr>
+__device__ __forceinline__ void gdn_conv_prepare_ba_prefill_impl(
     const __nv_bfloat16* __restrict__ x_ptr,
     const __nv_bfloat16* __restrict__ w_ptr,
     __nv_bfloat16* __restrict__ conv_state_ptr,
@@ -1192,7 +1276,7 @@ void gdn_conv_prepare_ba_prefill_cuda(
     const int32_t* __restrict__ num_accepted_tokens_ptr,
     const int32_t* __restrict__ query_start_loc_ptr,
     __nv_bfloat16* __restrict__ o_ptr,
-    float* __restrict__ q_ptr,
+    QPtr* __restrict__ q_ptr,
     float* __restrict__ k_ptr,
     __nv_bfloat16* __restrict__ v_ptr,
     const float* __restrict__ A_log_ptr,
@@ -1378,14 +1462,19 @@ void gdn_conv_prepare_ba_prefill_cuda(
             }
             const float inv = rsqrtf(sq + 1e-6f);
             if (chunk < GDN_H) {
-                const float4 q_out = make_float4(
-                    (r01.x * inv) * scale,
-                    (r01.y * inv) * scale,
-                    (r23.x * inv) * scale,
-                    (r23.y * inv) * scale);
-                *reinterpret_cast<float4*>(
-                    q_ptr + tok * GDN_KEY_DIM + static_cast<int64_t>(chunk) * GDN_K +
-                    static_cast<int64_t>(lane) * 4) = q_out;
+                const float q0 = (r01.x * inv) * scale;
+                const float q1 = (r01.y * inv) * scale;
+                const float q2 = (r23.x * inv) * scale;
+                const float q3 = (r23.y * inv) * scale;
+                const int64_t q_off = tok * GDN_KEY_DIM + static_cast<int64_t>(chunk) * GDN_K +
+                                      static_cast<int64_t>(lane) * 4;
+                if constexpr (Q_BF16) {
+                    const uint2 q_out = make_uint2(pack_bf16x2(q0, q1), pack_bf16x2(q2, q3));
+                    *reinterpret_cast<uint2*>(q_ptr + q_off) = q_out;
+                } else {
+                    const float4 q_out = make_float4(q0, q1, q2, q3);
+                    *reinterpret_cast<float4*>(q_ptr + q_off) = q_out;
+                }
             } else {
                 const int head = chunk - GDN_H;
                 const float4 k_out = make_float4(
@@ -1407,4 +1496,74 @@ void gdn_conv_prepare_ba_prefill_cuda(
                 static_cast<int64_t>(lane) * 4) = raw_v;
         }
     }
+}
+
+}  // namespace
+
+extern "C" __global__ __launch_bounds__(BLOCK_THREADS)
+void gdn_conv_prepare_ba_prefill_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const __nv_bfloat16* __restrict__ w_ptr,
+    __nv_bfloat16* __restrict__ conv_state_ptr,
+    const int32_t* __restrict__ conv_state_indices_ptr,
+    const int32_t* __restrict__ num_accepted_tokens_ptr,
+    const int32_t* __restrict__ query_start_loc_ptr,
+    __nv_bfloat16* __restrict__ o_ptr,
+    float* __restrict__ q_ptr,
+    float* __restrict__ k_ptr,
+    __nv_bfloat16* __restrict__ v_ptr,
+    const float* __restrict__ A_log_ptr,
+    const __nv_bfloat16* __restrict__ ba_ptr,
+    const __nv_bfloat16* __restrict__ dt_bias_ptr,
+    float* __restrict__ decay_ptr,
+    float* __restrict__ beta_ptr,
+    float scale,
+    float softplus_beta,
+    float softplus_threshold,
+    int32_t batch,
+    int32_t num_cache_lines,
+    int64_t stride_x_token,
+    int64_t stride_o_token
+) {
+    gdn_conv_prepare_ba_prefill_impl<false>(
+        x_ptr, w_ptr, conv_state_ptr, conv_state_indices_ptr, num_accepted_tokens_ptr,
+        query_start_loc_ptr, o_ptr, q_ptr, k_ptr, v_ptr, A_log_ptr, ba_ptr, dt_bias_ptr,
+        decay_ptr, beta_ptr, scale, softplus_beta, softplus_threshold, batch, num_cache_lines,
+        stride_x_token, stride_o_token
+    );
+}
+
+// Wave v16 (Neon A7): Fused prefill conv+prepare emitting BF16 q directly
+// (0 ULP bit-exact with gdn_chunk64_state_scan_v4_cuda, 2x less q HBM traffic).
+extern "C" __global__ __launch_bounds__(BLOCK_THREADS)
+void gdn_conv_prepare_ba_prefill_v4_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const __nv_bfloat16* __restrict__ w_ptr,
+    __nv_bfloat16* __restrict__ conv_state_ptr,
+    const int32_t* __restrict__ conv_state_indices_ptr,
+    const int32_t* __restrict__ num_accepted_tokens_ptr,
+    const int32_t* __restrict__ query_start_loc_ptr,
+    __nv_bfloat16* __restrict__ o_ptr,
+    __nv_bfloat16* __restrict__ q_ptr,
+    float* __restrict__ k_ptr,
+    __nv_bfloat16* __restrict__ v_ptr,
+    const float* __restrict__ A_log_ptr,
+    const __nv_bfloat16* __restrict__ ba_ptr,
+    const __nv_bfloat16* __restrict__ dt_bias_ptr,
+    float* __restrict__ decay_ptr,
+    float* __restrict__ beta_ptr,
+    float scale,
+    float softplus_beta,
+    float softplus_threshold,
+    int32_t batch,
+    int32_t num_cache_lines,
+    int64_t stride_x_token,
+    int64_t stride_o_token
+) {
+    gdn_conv_prepare_ba_prefill_impl<true>(
+        x_ptr, w_ptr, conv_state_ptr, conv_state_indices_ptr, num_accepted_tokens_ptr,
+        query_start_loc_ptr, o_ptr, q_ptr, k_ptr, v_ptr, A_log_ptr, ba_ptr, dt_bias_ptr,
+        decay_ptr, beta_ptr, scale, softplus_beta, softplus_threshold, batch, num_cache_lines,
+        stride_x_token, stride_o_token
+    );
 }
