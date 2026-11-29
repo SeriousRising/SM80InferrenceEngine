@@ -5832,3 +5832,691 @@ fn wave_d12_fast_presence_topk20_dispatches_graphs_avoids_double_penalty_and_fal
         );
     }
 }
+
+fn topk_cuda_kernels_v8() -> Directory {
+    let directory = Directory::new();
+    topk_cuda::write_mock_pack_v8(&directory.0);
+    directory
+}
+
+/// Wave P4b (`--fast-batch-topk`):
+/// 1. Validates load-time prerequisites and rejects `topk_cuda_v7` cleanly while keeping
+///    `v7` 100% compatible with `0 B` VRAM delta when `--fast-batch-topk` is OFF.
+/// 2. Keeps `batch_presence_topk` lazily allocated (`None` before sampling, `< 0.5 MiB` when ON).
+/// 3. Leaves `v13` `c1` (`batch == 1, M <= 8`) 100% untouched on `lm_topk20_penalized_split_cuda`.
+/// 4. Dispatches `lm_topk20_penalized_batch_split_cuda` + `lm_topk20_penalized_merge_cuda` for
+///    multi-slot `c4` (`M = 20`) with mixed presence penalties + greedy slots, avoids double
+///    penalty (`presence_already_applied`), replays captured CUDA graph, and verifies versioned
+///    bitmask sync/invalidation across `commit`, `set_sampling`, and `release`.
+/// 5. Dispatches Split-V `lm_argmax_{split,merge}_cuda` for greedy `M = 20` and `M = 40` under
+///    `--fast-batch-topk` (`splits = 4`), while keeping default OFF on Triton `lm_argmax`.
+#[test]
+fn wave_p4b_fast_batch_topk_dispatches_m64_argmax_and_multi_slot_presence_and_keeps_c1_untouched() {
+    mock::reset();
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let package0 = hybrid_package_through(23, true);
+    let package1 = rank1_package();
+    let ple_dir = embedding_directory();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let topk_v7 = topk_cuda_kernels_v7();
+    let topk_v8 = topk_cuda_kernels_v8();
+
+    // Exact GPU 1 VRAM budget check (< 0.5 MiB for P4b alone, < 1 MiB combined with P4a).
+    assert!(
+        BatchPresenceTopkBuffers::device_bytes() < 512 * 1024,
+        "BatchPresenceTopkBuffers must stay < 0.5 MiB, got {} B",
+        BatchPresenceTopkBuffers::device_bytes()
+    );
+    assert!(
+        MtpBatchChainBuffers::device_bytes() + BatchPresenceTopkBuffers::device_bytes()
+            < 1024 * 1024,
+        "Combined P4a + P4b GPU 1 VRAM must stay < 1 MiB"
+    );
+
+    // 1. Load validation: --fast-batch-topk requires --fast-draft-sampling and topk_cuda_v8.
+    assert!(matches!(
+        load_range(
+            &ctx1,
+            &package1,
+            &directory,
+            &ExecutorOptions {
+                qsa_kernels: Some(qsa.0.clone()),
+                final_head: true,
+                head_multi: true,
+                fast_draft_sampling: false,
+                fast_batch_topk: true,
+                ..ExecutorOptions::default()
+            },
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--fast-batch-topk")
+    ));
+    assert!(matches!(
+        load_range(
+            &ctx1,
+            &package1,
+            &directory,
+            &ExecutorOptions {
+                qsa_kernels: Some(qsa.0.clone()),
+                final_head: true,
+                head_multi: true,
+                fast_draft_sampling: true,
+                fast_batch_topk: true,
+                topk_cuda_kernels: Some(topk_v7.0.clone()),
+                ..ExecutorOptions::default()
+            },
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains(topk_cuda::SPLIT20_PENALIZED_BATCH_KERNEL)
+    ));
+    // Legacy v7 pack loads cleanly with 0 B extra VRAM when --fast-batch-topk is OFF.
+    let v7_off = load_range(
+        &ctx1,
+        &package1,
+        &directory,
+        &ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            head_multi: true,
+            fast_draft_sampling: true,
+            fast_batch_topk: false,
+            topk_cuda_kernels: Some(topk_v7.0.clone()),
+            slots: Some(8),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(v7_off.batch_presence_topk.is_none());
+    let v7_off_allocated = v7_off.footprint().allocated();
+    drop(v7_off);
+
+    // 2. Load v8 pack with --fast-batch-topk + --fast-presence-topk20 + --fast-argmax-cuda.
+    let executor0 = load_range(
+        &ctx0,
+        &package0,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            qsa_kernels: Some(qsa.0.clone()),
+            cuda_graph: true,
+            fast_draft_sampling: true,
+            slots: Some(8),
+            ..ple_options(&package0, &ple_dir)
+        },
+    )
+    .unwrap();
+    let executor1 = load_range(
+        &ctx1,
+        &package1,
+        &directory,
+        &ExecutorOptions {
+            qsa_kernels: Some(qsa.0.clone()),
+            final_head: true,
+            head_multi: true,
+            cuda_graph: true,
+            fast_draft_sampling: true,
+            fast_argmax_cuda: true,
+            fast_presence_topk20: true,
+            fast_batch_topk: true,
+            topk_cuda_kernels: Some(topk_v8.0.clone()),
+            slots: Some(8),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        executor1
+            .topk_cuda
+            .as_ref()
+            .unwrap()
+            .has_penalized_batch_topk20()
+    );
+    // Lazy allocation: 0 B before any sampled slot is configured.
+    assert!(executor1.batch_presence_topk.is_none());
+    assert_eq!(executor1.footprint().allocated(), v7_off_allocated);
+
+    let mut generator = generate::BatchedGenerator::new(executor0, executor1).unwrap();
+    let mut reqs = Vec::new();
+    for _ in 0..8 {
+        let r = generator.admit().unwrap();
+        generator.prefill_chunk_mtp(r, &[1, 2, 3]).unwrap();
+        reqs.push(r);
+    }
+
+    // 3. Greedy c4 (M = 20) and c8 (M = 40) dispatch Split-V lm_argmax_{split,merge}_cuda (splits=4)!
+    let drafts = [6, 1, 2, 3];
+    let greedy20: Vec<i32> = [6, 1, 2, 3, 4].repeat(4);
+    queue_verify_argmax(&generator, &greedy20);
+    mock::clear_launches();
+    let g4_inputs: Vec<_> = reqs[..4].iter().map(|&r| (r, 6i64, &drafts[..])).collect();
+    generator.verify_step(&g4_inputs).unwrap();
+    let launches = mock::launches();
+    let am_split20 = launches
+        .iter()
+        .find(|l| l.name == topk_cuda::ARGMAX_SPLIT_KERNEL)
+        .expect("greedy M=20 under --fast-batch-topk must dispatch lm_argmax_split_cuda");
+    assert_eq!(am_split20.grid, [4, 20, 1]);
+    let am_merge20 = launches
+        .iter()
+        .find(|l| l.name == topk_cuda::ARGMAX_MERGE_KERNEL)
+        .expect("greedy M=20 must dispatch lm_argmax_merge_cuda");
+    assert_eq!(am_merge20.grid, [20, 1, 1]);
+    assert!(launches.iter().all(|l| l.name != "lm_argmax"));
+
+    let greedy40: Vec<i32> = [6, 1, 2, 3, 4].repeat(8);
+    queue_verify_argmax(&generator, &greedy40);
+    mock::clear_launches();
+    let g8_inputs: Vec<_> = reqs.iter().map(|&r| (r, 4i64, &drafts[..])).collect();
+    generator.verify_step(&g8_inputs).unwrap();
+    let launches = mock::launches();
+    let am_split40 = launches
+        .iter()
+        .find(|l| l.name == topk_cuda::ARGMAX_SPLIT_KERNEL)
+        .expect("greedy M=40 under --fast-batch-topk must dispatch lm_argmax_split_cuda");
+    assert_eq!(am_split40.grid, [4, 40, 1]);
+    assert!(launches.iter().all(|l| l.name != "lm_argmax"));
+
+    // 4. Configure mixed sampling on slots 0..3 (slot 0: pen=1.5 top_k=1, slot 1: pen=0.7 top_k=20,
+    //    slot 2: pen=0.0 top_k=20, slot 3: greedy).
+    let s_pen15 = Sampling {
+        temperature: 0.7,
+        top_k: 1,
+        top_p: 0.8,
+        presence_penalty: 1.5,
+        frequency_penalty: 0.0,
+        repetition_penalty: 1.0,
+        seed: 21,
+    };
+    let s_pen07 = Sampling {
+        temperature: 0.7,
+        top_k: 20,
+        top_p: 0.8,
+        presence_penalty: 0.7,
+        frequency_penalty: 0.0,
+        repetition_penalty: 1.0,
+        seed: 22,
+    };
+    let s_nopen = Sampling {
+        temperature: 1.0,
+        top_k: 20,
+        top_p: 0.95,
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
+        repetition_penalty: 1.0,
+        seed: 23,
+    };
+    generator.set_sampling(reqs[0], s_pen15, 3).unwrap();
+    generator.set_sampling(reqs[1], s_pen07, 3).unwrap();
+    generator.set_sampling(reqs[2], s_nopen, 3).unwrap();
+    assert!(generator.rank1_executor().batch_presence_topk.is_some());
+
+    // 4a. Solo c1 (batch == 1, M = 5 <= 8) MUST stay 100% untouched on v13's path!
+    let row_pen: &[(i32, f32)] = &[(6, 2.5), (7, 2.0)];
+    let row_other = |id: i32| vec![(id, 3.0_f32)];
+    let (r1, r2, r3, r4) = (row_other(1), row_other(2), row_other(3), row_other(4));
+    queue_verify_argmax(&generator, &[6, 1, 2, 3, 4]);
+    queue_topk(&generator, &[row_pen, &r1, &r2, &r3, &r4]);
+    mock::clear_launches();
+    let solo_out = generator.verify_step(&[(reqs[0], 6, &drafts)]).unwrap();
+    assert_eq!(solo_out[0].accepted.emitted[0], 6);
+    let launches = mock::launches();
+    assert!(
+        launches
+            .iter()
+            .any(|l| l.name == topk_cuda::SPLIT20_PENALIZED_KERNEL && l.grid == [64, 5, 1]),
+        "c1 (batch==1, M<=8) must stay on untouched v13 lm_topk20_penalized_split_cuda"
+    );
+    assert!(
+        launches
+            .iter()
+            .all(|l| l.name != topk_cuda::SPLIT20_PENALIZED_BATCH_KERNEL),
+        "c1 must NOT dispatch batch penalized split"
+    );
+
+    // 4b. Multi-slot c4 (M = 20) dispatches lm_topk20_penalized_batch_split_cuda (grid [4, 20, 1])
+    //     + lm_topk20_penalized_merge_cuda (grid [20, 1, 1]), avoids double penalty on slot 0,
+    //     and captures a CUDA graph bucket.
+    let mut topk20_rows: Vec<&[(i32, f32)]> = Vec::with_capacity(20);
+    for _ in 0..4 {
+        topk20_rows.extend_from_slice(&[row_pen, &r1, &r2, &r3, &r4]);
+    }
+    queue_verify_argmax(&generator, &greedy20);
+    queue_topk(&generator, &topk20_rows);
+    mock::clear_launches();
+    let b4_inputs = [
+        (reqs[0], 6i64, &drafts[..]),
+        (reqs[1], 6i64, &drafts[..]),
+        (reqs[2], 6i64, &drafts[..]),
+        (reqs[3], 6i64, &drafts[..]),
+    ];
+    let b4_out = generator.verify_step(&b4_inputs).unwrap();
+    assert_eq!(
+        b4_out[0].accepted.emitted[0], 6,
+        "slot 0 must not double-subtract presence_penalty"
+    );
+    let launches = mock::launches();
+    let bp_split = launches
+        .iter()
+        .find(|l| l.name == topk_cuda::SPLIT20_PENALIZED_BATCH_KERNEL)
+        .expect("c4 M=20 sampled batch must dispatch lm_topk20_penalized_batch_split_cuda");
+    assert_eq!(bp_split.grid, [4, 20, 1]);
+    assert_eq!(bp_split.block, [256, 1, 1]);
+    assert_eq!(bp_split.arguments[8], topk_cuda::PRESENCE_MASK_WORDS as u64);
+    assert_eq!(bp_split.arguments[9], 1, "has_step_tokens must be 1");
+    assert_eq!(bp_split.arguments[10], VOCAB_SIZE as u64);
+    let bp_merge = launches
+        .iter()
+        .find(|l| l.name == topk_cuda::MERGE20_PENALIZED_KERNEL)
+        .expect("c4 M=20 sampled batch must dispatch lm_topk20_penalized_merge_cuda");
+    assert_eq!(bp_merge.grid, [20, 1, 1]);
+    let buckets_after_c4 = generator.rank1_executor().graph_bucket_count();
+
+    // Check versioned mask tracking: slot 0 & 1 uploaded their current version; committing
+    // the exact same already-present tokens does not bump presence_mask_version!
+    let slot0_idx = reqs[0].rank1.slot_index();
+    let slot1_idx = reqs[1].rank1.slot_index();
+    let v0_after_first = generator.rank1_executor().samplers[slot0_idx]
+        .as_ref()
+        .unwrap()
+        .presence_mask_version();
+    assert_eq!(
+        generator
+            .rank1_executor()
+            .batch_presence_topk
+            .as_ref()
+            .unwrap()
+            .uploaded_mask_version[slot0_idx],
+        generator.rank1_executor().samplers[slot0_idx]
+            .as_ref()
+            .unwrap()
+            .presence_mask_version()
+            .min(v0_after_first)
+    );
+    // Run a second c4 verify step: replays captured graph bucket without eager launches!
+    queue_verify_argmax(&generator, &greedy20);
+    queue_topk(&generator, &topk20_rows);
+    mock::clear_launches();
+    generator.verify_step(&b4_inputs).unwrap();
+    assert_eq!(
+        generator.rank1_executor().graph_bucket_count(),
+        buckets_after_c4,
+        "second c4 verify must replay the captured batch presence topk20 graph"
+    );
+    assert!(
+        mock::launches()
+            .iter()
+            .all(|l| l.name != topk_cuda::SPLIT20_PENALIZED_BATCH_KERNEL),
+        "replayed graph must not run eager batch split launches"
+    );
+    // Releasing a slot invalidates its cached upload version.
+    generator.release(reqs[1]).unwrap();
+    assert_eq!(
+        generator
+            .rank1_executor()
+            .batch_presence_topk
+            .as_ref()
+            .unwrap()
+            .uploaded_mask_version[slot1_idx],
+        0
+    );
+    for (idx, r) in reqs.into_iter().enumerate() {
+        if idx != 1 {
+            generator.release(r).unwrap();
+        }
+    }
+}
+
+/// Wave P4a (`--mtp-batch-fast`):
+/// 1. Validates load-time prerequisites (`--mtp-single-graph`, `topk_cuda_v8`), `0 B` VRAM delta
+///    when OFF, and `< 64 KiB` (`MtpBatchChainBuffers`) when ON.
+/// 2. Multi-request uneven MTP absorb (`batch = 5`, uneven accept lengths `[1, 3, 2, 4, 2]` = 12
+///    total rows):
+///    - Launches `mtp_gather_last_rows_cuda` (`grid = [5, 1, 1]`) and runs `draft_head` on ONLY 5
+///      rows instead of 12 (`w8a16_gemm` M = 5).
+///    - Captures an uneven MTP absorb CUDA graph at `batch = 5` (`> 4` legacy cap!).
+///    - Captures and replays a multi-request chain graph (`MtpChainGraphKey { batch: 5, ... }`)
+///      using `mtp_chain_step_link_batch_cuda` (`grid = [5, 1, 1]`) for both greedy and mixed
+///      greedy+sampled batches, advancing all 5 slots' positions and `rewind` parity accurately.
+#[test]
+fn wave_p4a_mtp_batch_fast_gather_last_rows_uneven_graphs_and_batch_chain() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let (glue_dir, records) = mtp_glue_directory_vocab(128);
+    let package = mtp_package(&records);
+    let k8_layer0 = kernels_with_k8();
+    let qsa = qsa_kernels();
+    let topk_v7 = topk_cuda_kernels_v7();
+    let topk_v8 = topk_cuda_kernels_v8();
+    let vocab = Arc::new(DraftVocab::new((0..128).collect()).unwrap());
+
+    assert!(
+        MtpBatchChainBuffers::device_bytes() < 64 * 1024,
+        "MtpBatchChainBuffers must stay < 64 KiB, got {} B",
+        MtpBatchChainBuffers::device_bytes()
+    );
+
+    let base_opts = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        draft_head: DraftHead::W8a16,
+        draft_vocab: Some(vocab.clone()),
+        cuda_graph: true,
+        fast_draft_sampling: true,
+        topk_cuda_kernels: Some(topk_v8.0.clone()),
+        mtp_single_graph: true,
+        mtp_batch_fast: false,
+        max_decode_tokens: Some(8),
+        max_context: Some(1024),
+        slots: Some(8),
+        ..ple_options(&package, &glue_dir)
+    };
+
+    // 1. Load-time validation: --mtp-batch-fast rejects missing --mtp-single-graph and v7 pack.
+    assert!(matches!(
+        load_range(
+            &ctx,
+            &package,
+            &k8_layer0,
+            &ExecutorOptions {
+                mtp_single_graph: false,
+                mtp_batch_fast: true,
+                ..base_opts.clone()
+            },
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--mtp-batch-fast requires --mtp-single-graph")
+    ));
+    assert!(matches!(
+        load_range(
+            &ctx,
+            &package,
+            &k8_layer0,
+            &ExecutorOptions {
+                topk_cuda_kernels: Some(topk_v7.0.clone()),
+                mtp_batch_fast: true,
+                ..base_opts.clone()
+            },
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains(topk_cuda::GATHER_LAST_ROWS_KERNEL)
+    ));
+
+    // OFF: 0 B extra VRAM vs v7.
+    let v7_off = load_range(
+        &ctx,
+        &package,
+        &k8_layer0,
+        &ExecutorOptions {
+            topk_cuda_kernels: Some(topk_v7.0.clone()),
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    assert!(
+        v7_off
+            .mtp_single_graph
+            .as_ref()
+            .unwrap()
+            .batch_chain
+            .is_none()
+    );
+    let off_allocated = v7_off.footprint().allocated();
+    drop(v7_off);
+
+    // ON with v8 pack.
+    let p4a_opts = ExecutorOptions {
+        mtp_batch_fast: true,
+        ..base_opts.clone()
+    };
+    let host = p4a_opts.host_tensors.clone().expect("glue hosts");
+    let mut exec = load_range(&ctx, &package, &k8_layer0, &p4a_opts).unwrap();
+    assert!(exec.mtp_batch_fast_active());
+    assert!(exec.mtp_batch_fast_chain_active());
+    assert!(
+        exec.mtp_single_graph
+            .as_ref()
+            .unwrap()
+            .batch_chain
+            .is_some()
+    );
+    assert_eq!(
+        exec.footprint().allocated(),
+        off_allocated,
+        "core executor pool footprint stays identical; only MtpBatchChainBuffers (~33 KiB) is added"
+    );
+    exec.install_quantized_lm_head(pruned_quantized_lm_head(&ctx, 128))
+        .unwrap();
+    let mut drafter = super::mtp::BatchedMtpDrafter::new(exec, host).unwrap();
+
+    // Admit 5 slots and prefill each so all 5 sit in the same steady-state QSA bucket (pos 559).
+    let mut slots = Vec::new();
+    let chunk_ids = vec![1i64; 80];
+    let chunk_multi = vec![0u16; 80 * HC_WIDTH];
+    for _ in 0..5 {
+        let s = drafter.admit().unwrap();
+        for _ in 0..7 {
+            drafter.absorb(s, &chunk_ids, &chunk_multi).unwrap();
+        }
+        assert_eq!(drafter.base_position(s), 559);
+        slots.push(s);
+    }
+
+    let draft_count = 3usize;
+    let accept_lens = [1usize, 3, 2, 4, 2]; // total = 12 uneven rows across batch = 5!
+    let prev_drafts = [10i32, 11, 12];
+    let expected_tokens: Vec<i32> = (0..(draft_count * 5) as i32).map(|i| 20 + i).collect();
+    let queue_batch_tokens = |d: &super::mtp::BatchedMtpDrafter<'_>, toks: &[i32]| {
+        let bc = d
+            .executor()
+            .mtp_single_graph
+            .as_ref()
+            .unwrap()
+            .batch_chain
+            .as_ref()
+            .unwrap();
+        let bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+        mock::queue_download_contents(bc.chain_tokens_out.address(), bytes);
+    };
+
+    // 2. Round 1 (greedy, uneven batch=5): captures uneven absorb graph + batch chain graph,
+    //    launches mtp_gather_last_rows_cuda (grid [5, 1, 1]) + mtp_chain_step_link_batch_cuda (grid [5, 1, 1]),
+    //    and runs draft_head on ONLY 5 rows instead of 12!
+    let verify_multi = DeviceMultiRows {
+        buffer: drafter.executor().scratch.streams_a.raw_address(),
+        context: drafter.executor().context_raw_handle(),
+        first_row: 0,
+        rows: 4,
+    };
+    let make_accepted = |lens: &[usize]| -> Vec<super::mtp::Accepted> {
+        lens.iter()
+            .map(|&len| {
+                let emitted: Vec<i32> = (0..len as i32).map(|i| 10 + i).collect();
+                super::mtp::Accepted {
+                    count: len - 1,
+                    bonus: *emitted.last().unwrap(),
+                    emitted,
+                }
+            })
+            .collect()
+    };
+    fn make_rounds<'a>(
+        slots: &[Request],
+        prev_drafts: &'a [i32],
+        accepted: &'a [super::mtp::Accepted],
+        verify_multi: DeviceMultiRows,
+    ) -> Vec<super::mtp::DraftNextInput<'a>> {
+        slots
+            .iter()
+            .zip(accepted)
+            .map(|(&s, acc)| super::mtp::DraftNextInput {
+                request: s,
+                drafts: prev_drafts,
+                accepted: acc,
+                verify_multi,
+            })
+            .collect()
+    }
+
+    queue_batch_tokens(&drafter, &expected_tokens);
+    mock::clear_launches();
+    let mut post_called = 0usize;
+    let accepted1 = make_accepted(&accept_lens);
+    let round1 = drafter
+        .draft_next_round_with_hooks(
+            &make_rounds(&slots, &prev_drafts, &accepted1, verify_multi),
+            draft_count,
+            &mut |_, _| {},
+            &mut || {
+                post_called += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(post_called, 1);
+    assert_eq!(round1.len(), 5);
+    for b in 0..5 {
+        let expected_b: Vec<i32> = (0..draft_count)
+            .map(|s| expected_tokens[s * 5 + b])
+            .collect();
+        assert_eq!(round1[b], expected_b, "slot {b} greedy batch drafts");
+        assert_eq!(
+            drafter.base_position(slots[b]),
+            559 + accept_lens[b] as i64,
+            "slot {b} base_position must advance by absorb_len"
+        );
+    }
+    let launches = mock::launches();
+    let gather = launches
+        .iter()
+        .find(|l| l.name == topk_cuda::GATHER_LAST_ROWS_KERNEL)
+        .expect("uneven batch=5 absorb must launch mtp_gather_last_rows_cuda");
+    assert_eq!(gather.grid, [5, 1, 1]);
+    assert_eq!(gather.block, [128, 1, 1]);
+    // Every draft_head w8a16 kernel in absorb + chained steps must have M = 5 (never 12)!
+    let draft_head_ms: Vec<u64> = launches
+        .iter()
+        .filter(|l| l.name == "w8a16_gemm_kernel" || l.name == "w8a16_gemv_kernel")
+        .map(|l| l.arguments[4])
+        .collect();
+    assert!(!draft_head_ms.is_empty());
+    assert!(
+        draft_head_ms.iter().all(|&m| m == 5),
+        "batch head_last_row_only must compact absorb draft_head from 12 -> 5 rows: {draft_head_ms:?}"
+    );
+    let link_launches: Vec<_> = launches
+        .iter()
+        .filter(|l| l.name == topk_cuda::CHAIN_LINK_BATCH_KERNEL)
+        .collect();
+    // 1 eager warmup + 1 capture pass = 2 * draft_count launches on first round.
+    assert_eq!(link_launches.len(), 2 * draft_count);
+    assert!(
+        link_launches
+            .iter()
+            .all(|l| l.grid == [5, 1, 1] && l.block == [128, 1, 1])
+    );
+    let absorb_buckets_after_r1 = drafter.executor().graph_bucket_count();
+    assert!(
+        absorb_buckets_after_r1 >= 1,
+        "uneven batch=5 absorb must capture a CUDA graph bucket under --mtp-batch-fast"
+    );
+
+    // 3. Round 2 with the same uneven total_rows=12 (even with DIFFERENT per-request accept lengths
+    //    [2, 2, 3, 3, 2] summing to 12!) MUST replay BOTH the uneven absorb graph AND batch chain graph!
+    let accept_lens_2 = [2usize, 2, 3, 3, 2];
+    queue_batch_tokens(&drafter, &expected_tokens);
+    mock::clear_launches();
+    let accepted2 = make_accepted(&accept_lens_2);
+    let round2 = drafter
+        .draft_next_round_with_hooks(
+            &make_rounds(&slots, &prev_drafts, &accepted2, verify_multi),
+            draft_count,
+            &mut |_, _| {},
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(round2.len(), 5);
+    assert_eq!(
+        drafter.executor().graph_bucket_count(),
+        absorb_buckets_after_r1,
+        "second uneven batch=5 absorb with same total_rows=12 must reuse the captured absorb graph"
+    );
+    let launches2 = mock::launches();
+    assert!(
+        launches2
+            .iter()
+            .all(|l| l.name != topk_cuda::GATHER_LAST_ROWS_KERNEL
+                && l.name != topk_cuda::CHAIN_LINK_BATCH_KERNEL),
+        "round 2 must replay captured absorb + chain graphs with zero eager kernel launches"
+    );
+
+    // 4. Mixed greedy + sampled batch=5 (slot 0 & 2 sampled, slots 1/3/4 greedy):
+    //    verifies mixed per-request sampling_params + proposals parity in batch chain graph!
+    let sampling = Sampling {
+        temperature: 0.7,
+        top_k: 20,
+        top_p: 0.8,
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
+        repetition_penalty: 1.0,
+        seed: 77,
+    };
+    drafter.set_sampling(slots[0], sampling).unwrap();
+    drafter.set_sampling(slots[2], sampling).unwrap();
+    let bc_addrs = {
+        let bc = drafter
+            .executor()
+            .mtp_single_graph
+            .as_ref()
+            .unwrap()
+            .batch_chain
+            .as_ref()
+            .unwrap();
+        (
+            bc.chain_tokens_out.address(),
+            bc.chain_topk_vals_out.address(),
+            bc.chain_topk_ids_out.address(),
+        )
+    };
+    let tok_bytes: Vec<u8> = expected_tokens
+        .iter()
+        .flat_map(|t| t.to_le_bytes())
+        .collect();
+    let mut vals_bytes = Vec::new();
+    let mut ids_bytes = Vec::new();
+    for s in 0..draft_count {
+        for b in 0..5 {
+            let tok = expected_tokens[s * 5 + b];
+            for k in 0..TOP_K_MAX {
+                let (id, val) = if k == 0 {
+                    (tok, 5.0_f32)
+                } else {
+                    (0, f32::NEG_INFINITY)
+                };
+                vals_bytes.extend(val.to_le_bytes());
+                ids_bytes.extend(id.to_le_bytes());
+            }
+        }
+    }
+    mock::queue_download_contents(bc_addrs.0, tok_bytes);
+    mock::queue_download_contents(bc_addrs.1, vals_bytes);
+    mock::queue_download_contents(bc_addrs.2, ids_bytes);
+    let round3 = drafter
+        .draft_next_round_with_hooks(
+            &make_rounds(&slots, &prev_drafts, &accepted1, verify_multi),
+            draft_count,
+            &mut |_, _| {},
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(drafter.take_proposals(slots[0]).len(), draft_count);
+    assert!(drafter.take_proposals(slots[1]).is_empty());
+    assert_eq!(drafter.take_proposals(slots[2]).len(), draft_count);
+    assert!(drafter.take_proposals(slots[3]).is_empty());
+    assert!(drafter.take_proposals(slots[4]).is_empty());
+    for (b, row) in round3.iter().enumerate() {
+        assert_eq!(row.len(), draft_count, "slot {b} mixed batch draft length");
+    }
+
+    for s in slots {
+        drafter.release(s).unwrap();
+    }
+}

@@ -115,6 +115,12 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
         }
     }
     engine.finish()?;
+    if engine.options.mtp_batch_fast {
+        return Err(
+            "--mtp-batch-fast is only supported by sm80-serve with --max-batch 2 or more (BatchedMtpDrafter)"
+                .to_owned(),
+        );
+    }
     if engine.options.mtp_single_graph {
         return Err(
             "--mtp-single-graph is only supported by sm80-serve with --max-batch 2 or more (BatchedMtpDrafter)"
@@ -2675,6 +2681,36 @@ mod tests {
         .unwrap();
         assert!(ok_fc.engine.options.mtp_fc_w8a16);
         assert!(!ok_fc.engine.options.mtp_single_graph);
+        assert!(!ok_fc.engine.options.mtp_batch_fast);
+        assert!(!ok_fc.engine.options.fast_batch_topk);
+
+        let batch_err = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--mtp-package",
+            "mtp.qep",
+            "--mtp",
+            "4",
+            "--kernels",
+            "kernels_root",
+            "--cuda-graph",
+            "--fast-draft-sampling",
+            "--draft-head",
+            "w8a16",
+            "--draft-vocab",
+            "vocab.json",
+            "--mtp-single-graph",
+            "--mtp-batch-fast",
+            "--prompt-ids",
+            "1,2",
+            "--output",
+            "out.json",
+        ])
+        .err()
+        .expect("sm80-generate must reject --mtp-batch-fast");
+        assert!(batch_err.contains("--mtp-batch-fast"), "{batch_err}");
     }
 
     #[test]

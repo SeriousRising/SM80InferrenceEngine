@@ -16,11 +16,13 @@ use super::{ExecutorError, HC_STREAMS, HIDDEN_SIZE, MAX_FLAT_ROWS, sample};
 pub(crate) const TOPK_FAST: usize = 20;
 pub(crate) const PRESENCE_MASK_WORDS: usize = super::VOCAB_SIZE.div_ceil(32);
 pub(crate) const MAX_PRESENCE_STEP_TOKENS: usize = 8;
+pub(crate) const MAX_BATCH_TOPK_ROWS: usize = 64;
 pub(crate) const SPLIT_KERNEL: &str = "lm_topk_split_cuda";
 pub(crate) const MERGE_KERNEL: &str = "lm_topk_merge_cuda";
 pub(crate) const SPLIT20_KERNEL: &str = "lm_topk20_split_cuda";
 pub(crate) const MERGE20_KERNEL: &str = "lm_topk20_merge_cuda";
 pub(crate) const SPLIT20_PENALIZED_KERNEL: &str = "lm_topk20_penalized_split_cuda";
+pub(crate) const SPLIT20_PENALIZED_BATCH_KERNEL: &str = "lm_topk20_penalized_batch_split_cuda";
 pub(crate) const MERGE20_PENALIZED_KERNEL: &str = "lm_topk20_penalized_merge_cuda";
 pub(crate) const ARGMAX_SPLIT_KERNEL: &str = "lm_argmax_split_cuda";
 pub(crate) const ARGMAX_MERGE_KERNEL: &str = "lm_argmax_merge_cuda";
@@ -28,6 +30,8 @@ pub(crate) const CHAIN_LINK_KERNEL: &str = "mtp_chain_step_link_cuda";
 pub(crate) const CHAIN_LINK_V2_KERNEL: &str = "mtp_chain_step_link_v2_cuda";
 pub(crate) const CHAIN_LINK_V3_KERNEL: &str = "mtp_chain_step_link_v3_cuda";
 pub(crate) const CHAIN_LINK_V4_KERNEL: &str = "mtp_chain_step_link_v4_cuda";
+pub(crate) const GATHER_LAST_ROWS_KERNEL: &str = "mtp_gather_last_rows_cuda";
+pub(crate) const CHAIN_LINK_BATCH_KERNEL: &str = "mtp_chain_step_link_batch_cuda";
 
 const REQUIRED_KERNEL_NAMES: [&str; 2] = [SPLIT_KERNEL, MERGE_KERNEL];
 const TOPK20_KERNEL_NAMES: [&str; 2] = [SPLIT20_KERNEL, MERGE20_KERNEL];
@@ -52,6 +56,62 @@ const SPLIT20_PENALIZED_ARGS: &[(&str, &str)] = &[
     ("presence_penalty_ptr", "*fp32"),
     ("has_step_tokens", "i32"),
     ("V", "i32"),
+];
+
+const SPLIT20_PENALIZED_BATCH_ARGS: &[(&str, &str)] = &[
+    ("logits_ptr", "*bf16"),
+    ("part_keys_ptr", "*u64"),
+    ("part_nan_ptr", "*i32"),
+    ("presence_mask_ptr", "*u32"),
+    ("row_to_slot_ptr", "*i32"),
+    ("row_to_step_offset_ptr", "*i32"),
+    ("step_tokens_ptr", "*i32"),
+    ("presence_penalty_ptr", "*fp32"),
+    ("vocab_words", "i32"),
+    ("has_step_tokens", "i32"),
+    ("V", "i32"),
+];
+
+const GATHER_LAST_ROWS_ARGS: &[(&str, &str)] = &[
+    ("streams_b_ptr", "*bf16"),
+    ("pending_block_ptr", "*bf16"),
+    ("pending_injection_ptr", "*bf16"),
+    ("query_starts_ptr", "*i32"),
+    ("out_streams_ptr", "*bf16"),
+    ("out_block_ptr", "*bf16"),
+    ("out_injection_ptr", "*bf16"),
+];
+
+const CHAIN_LINK_BATCH_ARGS: &[(&str, &str)] = &[
+    ("topk_vals_ptr", "*fp32"),
+    ("topk_ids_ptr", "*i32"),
+    ("argmax_id_ptr", "*i32"),
+    ("id_map_ptr", "*i32"),
+    ("uniform_u_ptr", "*fp64"),
+    ("sampling_params_ptr", "*fp32"),
+    ("vocab_to_local_ptr", "*i32"),
+    ("pre_normed_embed_ptr", "*bf16"),
+    ("attn_input_out_ptr", "*bf16"),
+    ("pending_injection_out_ptr", "*bf16"),
+    ("qsa_positions_ptr", "*i32"),
+    ("init_positions_ptr", "*i32"),
+    ("token_request_ptr", "*i32"),
+    ("query_starts_ptr", "*i32"),
+    ("chain_tokens_out_ptr", "*i32"),
+    ("chain_topk_vals_out_ptr", "*fp32"),
+    ("chain_topk_ids_out_ptr", "*i32"),
+    ("chain_argmax_out_ptr", "*i32"),
+    ("step_idx", "i32"),
+    ("batch_size", "i32"),
+    ("is_greedy", "i32"),
+    ("mapped", "i32"),
+    ("vocab_size", "i32"),
+    ("vocab_len", "i32"),
+    ("advance_step", "i32"),
+    ("streams_a_ptr", "*bf16"),
+    ("hidden_norm_weight_ptr", "*bf16"),
+    ("hidden_norm_out_ptr", "*bf16"),
+    ("eps", "fp32"),
 ];
 
 const MERGE_ARGS: &[(&str, &str)] = &[
@@ -216,6 +276,14 @@ impl<'ctx> TopkCudaBackend<'ctx> {
                     .to_owned(),
             ));
         }
+        if specs.contains_key(SPLIT20_PENALIZED_BATCH_KERNEL)
+            && !specs.contains_key(MERGE20_PENALIZED_KERNEL)
+        {
+            return Err(ExecutorError::Manifest(
+                "topk_cuda kernel set has incomplete batch penalized topk20 entries (need lm_topk20_penalized_merge_cuda)"
+                    .to_owned(),
+            ));
+        }
         let argmax_present = ARGMAX_KERNEL_NAMES
             .iter()
             .filter(|name| specs.contains_key(**name))
@@ -272,6 +340,35 @@ impl<'ctx> TopkCudaBackend<'ctx> {
             return None;
         }
         Some(if vocab_rows <= 131_072 { 32 } else { 64 })
+    }
+
+    /// Wave P4b (`--fast-batch-topk`): adaptive Split-V factor for `M = 1..=64`
+    /// targeting `~64..160` CTAs on 74 SMs across `lm_argmax` and
+    /// `lm_topk20_penalized_batch_split_cuda`.
+    pub fn batch_splits_for_step(tokens: u32, vocab_rows: usize) -> Option<u32> {
+        if tokens == 0
+            || tokens > MAX_BATCH_TOPK_ROWS as u32
+            || vocab_rows == 0
+            || vocab_rows > MAX_SPLITS * 4096
+        {
+            return None;
+        }
+        let splits = match tokens {
+            1 => {
+                if vocab_rows <= 131_072 {
+                    32
+                } else {
+                    64
+                }
+            }
+            2..=4 => 32,
+            5..=8 => 16,
+            9..=16 => 8,
+            17..=40 => 4,
+            41..=64 => 2,
+            _ => unreachable!(),
+        };
+        Some(splits)
     }
 
     pub fn split_function(&self) -> &Function<'ctx> {
@@ -356,6 +453,58 @@ impl<'ctx> TopkCudaBackend<'ctx> {
         let spec = self.specs.get(MERGE20_PENALIZED_KERNEL)?;
         Some(LaunchConfig::new(
             [tokens, 1, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        ))
+    }
+
+    pub fn has_penalized_batch_topk20(&self) -> bool {
+        self.functions.contains_key(SPLIT20_PENALIZED_BATCH_KERNEL)
+            && self.functions.contains_key(MERGE20_PENALIZED_KERNEL)
+    }
+
+    pub fn split20_penalized_batch_function(&self) -> Option<&Function<'ctx>> {
+        self.functions.get(SPLIT20_PENALIZED_BATCH_KERNEL)
+    }
+
+    pub fn split20_penalized_batch_config(&self, tokens: u32, splits: u32) -> Option<LaunchConfig> {
+        let spec = self.specs.get(SPLIT20_PENALIZED_BATCH_KERNEL)?;
+        Some(LaunchConfig::new(
+            [splits, tokens, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        ))
+    }
+
+    pub fn has_gather_last_rows(&self) -> bool {
+        self.functions.contains_key(GATHER_LAST_ROWS_KERNEL)
+    }
+
+    pub fn gather_last_rows_function(&self) -> Option<&Function<'ctx>> {
+        self.functions.get(GATHER_LAST_ROWS_KERNEL)
+    }
+
+    pub fn gather_last_rows_config(&self, batch: u32) -> Option<LaunchConfig> {
+        let spec = self.specs.get(GATHER_LAST_ROWS_KERNEL)?;
+        Some(LaunchConfig::new(
+            [batch, 1, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        ))
+    }
+
+    pub fn has_chain_link_batch(&self) -> bool {
+        self.functions.contains_key(CHAIN_LINK_BATCH_KERNEL)
+    }
+
+    pub fn chain_link_batch_function(&self) -> Option<&Function<'ctx>> {
+        self.functions.get(CHAIN_LINK_BATCH_KERNEL)
+    }
+
+    pub fn chain_link_batch_config(&self, batch: u32) -> Option<LaunchConfig> {
+        let spec = self.specs.get(CHAIN_LINK_BATCH_KERNEL)?;
+        Some(LaunchConfig::new(
+            [batch, 1, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         ))
@@ -501,11 +650,14 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     let (expected_args, expected_warps): (&[(&str, &str)], u32) = match spec.name.as_str() {
         SPLIT_KERNEL | SPLIT20_KERNEL | ARGMAX_SPLIT_KERNEL => (SPLIT_ARGS, 8),
         SPLIT20_PENALIZED_KERNEL => (SPLIT20_PENALIZED_ARGS, 8),
+        SPLIT20_PENALIZED_BATCH_KERNEL => (SPLIT20_PENALIZED_BATCH_ARGS, 8),
         MERGE_KERNEL | MERGE20_KERNEL | MERGE20_PENALIZED_KERNEL => (MERGE_ARGS, 8),
         ARGMAX_MERGE_KERNEL => (ARGMAX_MERGE_ARGS, 8),
         CHAIN_LINK_KERNEL => (CHAIN_LINK_ARGS, 4),
         CHAIN_LINK_V2_KERNEL | CHAIN_LINK_V3_KERNEL => (CHAIN_LINK_V2_ARGS, 4),
         CHAIN_LINK_V4_KERNEL => (CHAIN_LINK_V4_ARGS, 4),
+        GATHER_LAST_ROWS_KERNEL => (GATHER_LAST_ROWS_ARGS, 4),
+        CHAIN_LINK_BATCH_KERNEL => (CHAIN_LINK_BATCH_ARGS, 4),
         other => {
             return Err(ExecutorError::Manifest(format!(
                 "unexpected topk_cuda kernel {other}"
@@ -549,7 +701,11 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     };
     if matches!(
         spec.name.as_str(),
-        CHAIN_LINK_KERNEL | CHAIN_LINK_V2_KERNEL | CHAIN_LINK_V3_KERNEL | CHAIN_LINK_V4_KERNEL
+        CHAIN_LINK_KERNEL
+            | CHAIN_LINK_V2_KERNEL
+            | CHAIN_LINK_V3_KERNEL
+            | CHAIN_LINK_V4_KERNEL
+            | CHAIN_LINK_BATCH_KERNEL
     ) {
         if get("TOPK")? != sample::TOP_K_MAX as u32
             || get("HIDDEN_SIZE")? != HIDDEN_SIZE as u32
@@ -557,6 +713,13 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         {
             return Err(ExecutorError::Manifest(format!(
                 "{}: unsupported topk_cuda chain-link geometry",
+                spec.name
+            )));
+        }
+    } else if spec.name == GATHER_LAST_ROWS_KERNEL {
+        if get("HIDDEN_SIZE")? != HIDDEN_SIZE as u32 || get("HC_STREAMS")? != HC_STREAMS as u32 {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: unsupported topk_cuda gather geometry",
                 spec.name
             )));
         }
@@ -572,7 +735,11 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         }
     } else if matches!(
         spec.name.as_str(),
-        SPLIT20_KERNEL | MERGE20_KERNEL | SPLIT20_PENALIZED_KERNEL | MERGE20_PENALIZED_KERNEL
+        SPLIT20_KERNEL
+            | MERGE20_KERNEL
+            | SPLIT20_PENALIZED_KERNEL
+            | SPLIT20_PENALIZED_BATCH_KERNEL
+            | MERGE20_PENALIZED_KERNEL
     ) {
         if get("TOPK")? != TOPK_FAST as u32 || get("MAX_SPLITS")? != MAX_SPLITS as u32 {
             return Err(ExecutorError::Manifest(format!(
@@ -591,27 +758,32 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack(directory: &Path) {
-    write_mock_pack_entries(directory, true, true, false, false, false);
+    write_mock_pack_entries(directory, true, true, false, false, false, false);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_v3(directory: &Path) {
-    write_mock_pack_entries(directory, true, false, false, false, false);
+    write_mock_pack_entries(directory, true, false, false, false, false, false);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_v5(directory: &Path) {
-    write_mock_pack_entries(directory, true, true, true, false, false);
+    write_mock_pack_entries(directory, true, true, true, false, false, false);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_v6(directory: &Path) {
-    write_mock_pack_entries(directory, true, true, true, true, false);
+    write_mock_pack_entries(directory, true, true, true, true, false, false);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_v7(directory: &Path) {
-    write_mock_pack_entries(directory, true, true, true, true, true);
+    write_mock_pack_entries(directory, true, true, true, true, true, false);
+}
+
+#[cfg(test)]
+pub(crate) fn write_mock_pack_v8(directory: &Path) {
+    write_mock_pack_entries(directory, true, true, true, true, true, true);
 }
 
 #[cfg(test)]
@@ -622,6 +794,7 @@ fn write_mock_pack_entries(
     include_v5: bool,
     include_v6: bool,
     include_v7: bool,
+    include_v8: bool,
 ) {
     let cubin = b"fake-topk-cuda-cubin";
     let hash: String = sha256(cubin)
@@ -820,6 +993,54 @@ fn write_mock_pack_entries(
             "grid": "(M, 1, 1)",
             "constexprs": { "TOPK": TOPK_FAST, "MAX_SPLITS": MAX_SPLITS },
             "arguments": args_json(MERGE_ARGS),
+        }));
+    }
+    if include_v8 {
+        kernels.push(serde_json::json!({
+            "name": GATHER_LAST_ROWS_KERNEL,
+            "entry_symbol": GATHER_LAST_ROWS_KERNEL,
+            "cubin": "lm_topk_splitv.cubin",
+            "sha256": hash,
+            "num_warps": 4,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(B, 1, 1)",
+            "constexprs": {
+                "HIDDEN_SIZE": HIDDEN_SIZE,
+                "HC_STREAMS": HC_STREAMS,
+            },
+            "arguments": args_json(GATHER_LAST_ROWS_ARGS),
+        }));
+        kernels.push(serde_json::json!({
+            "name": CHAIN_LINK_BATCH_KERNEL,
+            "entry_symbol": CHAIN_LINK_BATCH_KERNEL,
+            "cubin": "lm_topk_splitv.cubin",
+            "sha256": hash,
+            "num_warps": 4,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(B, 1, 1)",
+            "constexprs": {
+                "TOPK": sample::TOP_K_MAX,
+                "HIDDEN_SIZE": HIDDEN_SIZE,
+                "HC_STREAMS": HC_STREAMS,
+            },
+            "arguments": args_json(CHAIN_LINK_BATCH_ARGS),
+        }));
+        kernels.push(serde_json::json!({
+            "name": SPLIT20_PENALIZED_BATCH_KERNEL,
+            "entry_symbol": SPLIT20_PENALIZED_BATCH_KERNEL,
+            "cubin": "lm_topk_splitv.cubin",
+            "sha256": hash,
+            "num_warps": 8,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(64, M, 1)",
+            "constexprs": { "TOPK": TOPK_FAST, "MAX_SPLITS": MAX_SPLITS },
+            "arguments": args_json(SPLIT20_PENALIZED_BATCH_ARGS),
         }));
     }
     let manifest = serde_json::json!({
@@ -1145,6 +1366,108 @@ mod tests {
         assert!(matches!(
             TopkCudaBackend::load(&ctx, &bad_k.0),
             Err(ExecutorError::Manifest(msg)) if msg.contains(SPLIT20_PENALIZED_KERNEL)
+        ));
+    }
+
+    #[test]
+    fn wave_p4_loads_v8_pack_preserves_v7_compat_and_validates_batch_splits() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+        let v8 = TempDir::new();
+        write_mock_pack_v8(&v8.0);
+        let backend_v8 = TopkCudaBackend::load(&ctx, &v8.0).unwrap();
+        assert!(backend_v8.has_gather_last_rows());
+        assert!(backend_v8.has_chain_link_batch());
+        assert!(backend_v8.has_penalized_batch_topk20());
+        assert!(backend_v8.has_penalized_topk20());
+        assert!(backend_v8.has_argmax());
+        assert_eq!(
+            backend_v8.gather_last_rows_config(8).unwrap().grid,
+            [8, 1, 1]
+        );
+        assert_eq!(
+            backend_v8.gather_last_rows_config(8).unwrap().block,
+            [128, 1, 1]
+        );
+        assert_eq!(
+            backend_v8.chain_link_batch_config(8).unwrap().grid,
+            [8, 1, 1]
+        );
+        assert_eq!(
+            backend_v8.chain_link_batch_config(8).unwrap().block,
+            [128, 1, 1]
+        );
+        assert_eq!(
+            backend_v8
+                .split20_penalized_batch_config(40, 4)
+                .unwrap()
+                .grid,
+            [4, 40, 1]
+        );
+        assert_eq!(
+            backend_v8
+                .split20_penalized_batch_config(40, 4)
+                .unwrap()
+                .block,
+            [256, 1, 1]
+        );
+
+        // Legacy v7 pack stays 100% compatible with v8 capabilities false.
+        let v7 = TempDir::new();
+        write_mock_pack_v7(&v7.0);
+        let backend_v7 = TopkCudaBackend::load(&ctx, &v7.0).unwrap();
+        assert!(!backend_v7.has_gather_last_rows());
+        assert!(!backend_v7.has_chain_link_batch());
+        assert!(!backend_v7.has_penalized_batch_topk20());
+        assert!(backend_v7.gather_last_rows_function().is_none());
+        assert!(backend_v7.chain_link_batch_function().is_none());
+        assert!(backend_v7.split20_penalized_batch_function().is_none());
+
+        // Batch splits cover M=1..=64 and keep legacy splits_for_step untouched (>16 => None).
+        assert_eq!(TopkCudaBackend::splits_for_step(16, 248_320), Some(64));
+        assert_eq!(TopkCudaBackend::splits_for_step(17, 248_320), None);
+        assert_eq!(TopkCudaBackend::batch_splits_for_step(0, 248_320), None);
+        assert_eq!(TopkCudaBackend::batch_splits_for_step(1, 248_320), Some(64));
+        assert_eq!(TopkCudaBackend::batch_splits_for_step(1, 65_664), Some(32));
+        assert_eq!(TopkCudaBackend::batch_splits_for_step(8, 248_320), Some(16));
+        assert_eq!(TopkCudaBackend::batch_splits_for_step(16, 248_320), Some(8));
+        assert_eq!(TopkCudaBackend::batch_splits_for_step(20, 248_320), Some(4));
+        assert_eq!(TopkCudaBackend::batch_splits_for_step(32, 248_320), Some(4));
+        assert_eq!(TopkCudaBackend::batch_splits_for_step(40, 248_320), Some(4));
+        assert_eq!(TopkCudaBackend::batch_splits_for_step(64, 248_320), Some(2));
+        assert_eq!(TopkCudaBackend::batch_splits_for_step(65, 248_320), None);
+
+        // Batch penalized split without merge must be rejected.
+        let incomplete = TempDir::new();
+        write_mock_pack_v8(&incomplete.0);
+        let inc_path = incomplete.0.join("manifest.json");
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&inc_path).unwrap()).unwrap();
+        parsed["kernels"].as_array_mut().unwrap().retain(|k| {
+            k["name"] != SPLIT20_PENALIZED_KERNEL && k["name"] != MERGE20_PENALIZED_KERNEL
+        });
+        std::fs::write(&inc_path, serde_json::to_vec_pretty(&parsed).unwrap()).unwrap();
+        assert!(matches!(
+            TopkCudaBackend::load(&ctx, &incomplete.0),
+            Err(ExecutorError::Manifest(msg)) if msg.contains("incomplete batch penalized topk20")
+        ));
+
+        // Corrupt chain_link_batch argument list -> rejected cleanly.
+        let bad_cb = TempDir::new();
+        write_mock_pack_v8(&bad_cb.0);
+        let bad_cb_path = bad_cb.0.join("manifest.json");
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&bad_cb_path).unwrap()).unwrap();
+        for k in parsed["kernels"].as_array_mut().unwrap() {
+            if k["name"] == CHAIN_LINK_BATCH_KERNEL {
+                k["arguments"][11]["name"] = serde_json::json!("bad_init_positions");
+            }
+        }
+        std::fs::write(&bad_cb_path, serde_json::to_vec_pretty(&parsed).unwrap()).unwrap();
+        assert!(matches!(
+            TopkCudaBackend::load(&ctx, &bad_cb.0),
+            Err(ExecutorError::Manifest(msg)) if msg.contains(CHAIN_LINK_BATCH_KERNEL)
         ));
     }
 }

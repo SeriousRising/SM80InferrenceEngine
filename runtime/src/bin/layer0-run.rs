@@ -220,6 +220,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.fast_presence_topk20 = true;
             continue;
         }
+        if argument == "--fast-batch-topk" {
+            options.fast_batch_topk = true;
+            continue;
+        }
         if argument == "--mtp-fc-w8a16" {
             options.mtp_fc_w8a16 = true;
             continue;
@@ -230,6 +234,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
         }
         if argument == "--mtp-single-graph" {
             options.mtp_single_graph = true;
+            continue;
+        }
+        if argument == "--mtp-batch-fast" {
+            options.mtp_batch_fast = true;
             continue;
         }
         if argument == "--mtp-reuse-qsa-selection" {
@@ -688,6 +696,9 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     if options.fast_presence_topk20 && !options.fast_draft_sampling {
         return Err("--fast-presence-topk20 requires --fast-draft-sampling".to_owned());
     }
+    if options.fast_batch_topk && !options.fast_draft_sampling {
+        return Err("--fast-batch-topk requires --fast-draft-sampling".to_owned());
+    }
     if options.mtp_fc_w8a16 && !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
         return Err("--mtp-fc-w8a16 requires --w8a16-backend marlin".to_owned());
     }
@@ -701,6 +712,17 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     }
     if options.mtp_reuse_qsa_selection && !options.mtp_single_graph {
         return Err("--mtp-reuse-qsa-selection requires --mtp-single-graph".to_owned());
+    }
+    if options.mtp_batch_fast {
+        if !options.cuda_graph {
+            return Err("--mtp-batch-fast requires --cuda-graph".to_owned());
+        }
+        if !options.fast_draft_sampling {
+            return Err("--mtp-batch-fast requires --fast-draft-sampling".to_owned());
+        }
+        if !options.mtp_single_graph {
+            return Err("--mtp-batch-fast requires --mtp-single-graph".to_owned());
+        }
     }
     if options.mtp_single_graph {
         if !options.cuda_graph {
@@ -2153,6 +2175,39 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(d12.options.fast_presence_topk20);
+
+        // Wave P4a + P4b: --fast-batch-topk and --mtp-batch-fast default off and validate prerequisites.
+        assert!(!defaults.options.fast_batch_topk);
+        assert!(!defaults.options.mtp_batch_fast);
+        assert!(
+            parse(&["--perf-step", "--fast-batch-topk"])
+                .err()
+                .unwrap()
+                .contains("--fast-batch-topk")
+        );
+        assert!(
+            parse(&[
+                "--perf-step",
+                "--cuda-graph",
+                "--fast-draft-sampling",
+                "--mtp-batch-fast",
+            ])
+            .err()
+            .unwrap()
+            .contains("--mtp-batch-fast requires --mtp-single-graph")
+        );
+        let p4 = parse(&[
+            "--perf-step",
+            "--cuda-graph",
+            "--fast-draft-sampling",
+            "--fast-batch-topk",
+            "--mtp-single-graph",
+            "--mtp-batch-fast",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(p4.options.fast_batch_topk);
+        assert!(p4.options.mtp_batch_fast);
     }
 
     #[test]
