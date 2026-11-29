@@ -46,6 +46,7 @@ fn mtp_tree_off_has_zero_vram_delta_and_on_stays_under_one_mib() {
         enabled: true,
         topology: MtpTreeTopology::Adaptive,
         branch_threshold: 0.80,
+        ..MtpTreeConfig::default()
     };
     let on_exec = load_range(&ctx, &hybrid_pkg, &k8_layer0, &on_opts).unwrap();
     let on_bytes = on_exec.footprint().total();
@@ -83,6 +84,7 @@ fn mtp_tree_rejects_legacy_packs_without_tree_kernels() {
         enabled: true,
         topology: MtpTreeTopology::Fork2,
         branch_threshold: 0.80,
+        ..MtpTreeConfig::default()
     };
 
     // Legacy GDN pack without tree kernels must fail cleanly at load.
@@ -160,6 +162,7 @@ fn mtp_tree_rank0_verify_and_commit_tree_launches_tree_kernels_and_tracks_branch
             enabled: true,
             topology: MtpTreeTopology::Fork2,
             branch_threshold: 0.80,
+            ..MtpTreeConfig::default()
         },
         ..ple_options(&hybrid_pkg, &embed_dir)
     };
@@ -303,6 +306,7 @@ fn mtp_tree_rank1_presence_penalized_verify_launches_tree_topk_and_compacts_stre
             enabled: true,
             topology: MtpTreeTopology::DeepAsym,
             branch_threshold: 0.80,
+            ..MtpTreeConfig::default()
         },
         ..ExecutorOptions::default()
     };
@@ -382,6 +386,7 @@ fn mtp_tree_pp2_generator_and_drafter_frontier_round_with_deferred_rank0_commit(
         enabled: true,
         topology: MtpTreeTopology::Bush,
         branch_threshold: 0.80,
+        ..MtpTreeConfig::default()
     };
 
     let opts0 = ExecutorOptions {
@@ -533,8 +538,8 @@ fn mtp_tree_pp2_generator_and_drafter_frontier_round_with_deferred_rank0_commit(
         ts.upload_for_drafter_frontier(&exec.stream, &bush, &frontier_d2, 2054)
             .unwrap();
         exec.stream.synchronize().unwrap();
-        assert_eq!(ts.closed_nodes_host.as_slice().unwrap()[0], -2);
-        assert_eq!(ts.closed_blocks_host.as_slice().unwrap()[0], 513);
+        assert_eq!(ts.closed_nodes_slice().unwrap()[0], -2);
+        assert_eq!(ts.closed_blocks_slice().unwrap()[0], 513);
     }
     let multi3 = generator
         .rank1_executor()
@@ -549,4 +554,158 @@ fn mtp_tree_pp2_generator_and_drafter_frontier_round_with_deferred_rank0_commit(
 
     generator.release(req).unwrap();
     drafter.release(d_req).unwrap();
+}
+
+#[test]
+fn mtp_prefill_cache_only_stops_after_qsa_index_ring_write() {
+    mock::reset();
+    let ctx = context();
+    let k8_layer0 = kernels_with_k8();
+    let qsa_triton = qsa_kernels();
+    let r1_pkg = rank1_package();
+    let r1_opts = ExecutorOptions {
+        final_head: true,
+        qsa_kernels: Some(qsa_triton.0.clone()),
+        max_context: Some(8192),
+        slots: Some(2),
+        ..ExecutorOptions::default()
+    };
+    let rank1 = load_range(&ctx, &r1_pkg, &k8_layer0, &r1_opts).unwrap();
+    let shared_lm_head = rank1.shared_lm_head().expect("rank1 shared lm_head");
+
+    let pkg = mtp_package(&[]);
+    let opts = ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        qsa_kernels: Some(qsa_triton.0.clone()),
+        mtp_prefill_cache_only: true,
+        max_context: Some(8192),
+        slots: Some(2),
+        ..ExecutorOptions::default()
+    };
+    let mut exec = load_range(&ctx, &pkg, &k8_layer0, &opts).unwrap();
+    exec.install_shared_lm_head(shared_lm_head).unwrap();
+    let req = exec.acquire().unwrap();
+    exec.initialize_fresh(req).unwrap();
+
+    let chunk = DecodeRequest {
+        request: req,
+        tokens_bf16: Vec::new(),
+        token_ids: Vec::new(),
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: Some(MtpGlueInput {
+            normed_embed_bf16: vec![0u16; 16 * HIDDEN_SIZE],
+            hidden: MtpHidden::HostNormed(vec![0u16; 16 * HC_WIDTH]),
+        }),
+        device_inputs: false,
+    };
+
+    // 1) Non-final prefill chunk (`skip_prefill_lm_head = true`): must run up through
+    //    `qsa_index_ring_write` and skip scores/select/attention/MoE/FinalHC/lm_head.
+    mock::clear_launches();
+    exec.set_skip_prefill_lm_head(true);
+    exec.step_generation_prefill_timed(&[chunk.clone()])
+        .unwrap();
+    exec.commit(req, 15).unwrap();
+    let cache_only_names: Vec<String> = mock::launches().into_iter().map(|l| l.name).collect();
+    assert!(
+        cache_only_names
+            .iter()
+            .any(|n| n.contains("qsa_qk_norm_rope_cache")),
+        "cache-only prefill must write KV cache: {cache_only_names:?}"
+    );
+    assert!(
+        cache_only_names
+            .iter()
+            .any(|n| n.contains("qsa_index_ring_write")),
+        "cache-only prefill must write QSA ring cache: {cache_only_names:?}"
+    );
+    for forbidden in [
+        "qsa_index_scores",
+        "qsa_select",
+        "qsa_attention",
+        "router_top10",
+        "moe_gemm",
+        "lm_argmax",
+    ] {
+        assert!(
+            !cache_only_names.iter().any(|n| n.contains(forbidden)),
+            "cache-only prefill must skip {forbidden}; saw: {cache_only_names:?}"
+        );
+    }
+
+    // 2) Final prefill chunk (`skip_prefill_lm_head = false`): must still run full Layer 48 + lm_head.
+    mock::clear_launches();
+    exec.set_skip_prefill_lm_head(false);
+    exec.step_generation_prefill_timed(&[chunk]).unwrap();
+    exec.commit(req, 15).unwrap();
+    let full_names: Vec<String> = mock::launches().into_iter().map(|l| l.name).collect();
+    assert!(
+        full_names.iter().any(|n| n.contains("lm_argmax")),
+        "final prefill chunk must still run full head: {full_names:?}"
+    );
+}
+
+#[test]
+fn commit_tree_records_sync_event_for_streams_compaction() {
+    mock::reset();
+    let ctx = context();
+    let k8_layer0 = kernels_with_k8();
+    let (gdn_dir, qsa_cuda_dir, topk_dir) = tree_pack_dirs();
+    let qsa_triton = qsa_kernels();
+    let pkg = rank1_package();
+
+    let opts = ExecutorOptions {
+        final_head: true,
+        head_multi: true,
+        fast_commit: true,
+        gdn_kernels: GdnKernels::CudaWarp,
+        gdn_decode_fast: true,
+        gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+        qsa_kernels: Some(qsa_triton.0.clone()),
+        qsa_cuda_select: true,
+        qsa_cuda_kernels: Some(qsa_cuda_dir.0.clone()),
+        fast_draft_sampling: true,
+        fast_presence_topk20: true,
+        topk_cuda_kernels: Some(topk_dir.0.clone()),
+        max_context: Some(8192),
+        slots: Some(4),
+        max_decode_tokens: Some(8),
+        c1_shared_recurrent_k8: true,
+        mtp_tree: MtpTreeConfig {
+            enabled: true,
+            topology: MtpTreeTopology::Fork5,
+            branch_threshold: 0.80,
+            single_graph: true,
+            deep_sampled: true,
+        },
+        ..ExecutorOptions::default()
+    };
+    let mut exec = load_range(&ctx, &pkg, &k8_layer0, &opts).unwrap();
+    let req = exec.acquire().unwrap();
+    exec.initialize_fresh(req).unwrap();
+
+    let tree = TreeSpec::preset(MtpTreeTopology::Fork5);
+    let step_req = DecodeRequest {
+        request: req,
+        tokens_bf16: vec![0u16; tree.len * HC_WIDTH],
+        token_ids: vec![1, 2, 3, 4, 5],
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    };
+    let (_outcome, _timing) = exec
+        .step_generation_tree_verify_keep_multi(step_req, tree, None)
+        .unwrap();
+    // Secondary branch `[0, 4]` triggers streams_a compaction and records a SyncEvent.
+    assert!(exec.take_tree_streams_compact_event().is_none());
+    exec.commit_tree(req, &[0, 4], true).unwrap();
+    let ev = exec
+        .take_tree_streams_compact_event()
+        .expect("secondary-branch commit_tree must record SyncEvent for drafter stream");
+    // Event is consumed once.
+    assert!(exec.take_tree_streams_compact_event().is_none());
+    exec.wait_stream_event_raw(ev).unwrap();
 }

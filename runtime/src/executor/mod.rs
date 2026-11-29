@@ -1506,6 +1506,10 @@ pub struct ExecutorOptions {
     /// at 4 CTAs/SM (`grid = sms * 4`) on decode while keeping W2 (`prob_k < 2560`) at 3 CTAs/SM.
     /// Requires `--marlin-moe-fast`; zero extra VRAM; default off.
     pub qwen_moe_m8_grid4: bool,
+    /// Wave v16 (`--qwen-moe-m32-grid3`): launch M32 single-K-warp Marlin NVFP4 large prefill
+    /// (`pairs >= 512`, `prob_k >= 2304`) at up to 3 CTAs/SM (`grid = sms * 3`) instead of 2.
+    /// Requires `--marlin-moe-fast`; zero extra VRAM; default off.
+    pub qwen_moe_m32_grid3: bool,
     /// Wave D1 / Q41 (`--qwen-moe-m8-dp`): use persistent zero-lock data-parallel M8 Marlin NVFP4
     /// Tensor-Core tiles at `M <= 8` (`t32_n64` at `M == 1`, `t64_n128` at `2 <= M <= 8`), leaving
     /// `M > 8` and `m16`/`m32`/`m64` untouched. Requires `--marlin-moe-fast`; zero extra VRAM; default off.
@@ -1642,6 +1646,16 @@ pub struct ExecutorOptions {
     /// and skip `qsa_index_scores` + `qsa_select` on Layer 48's chained `M=1` draft steps.
     /// 100% target-lossless, 0 B extra VRAM, default off.
     pub mtp_reuse_qsa_selection: bool,
+    /// Wave v16 (`--mtp-prefill-cache-only`): on non-final Layer-48 MTP prefill chunks
+    /// (`skip_prefill_lm_head` set, no diagnostics/logits), stop immediately after
+    /// `qsa_index_ring_write` (the final persistent KV/compressed/ring cache write) and skip
+    /// QSA scores/select/attention, o_proj, MLP HC, 512-expert MoE, FinalHC, and lm_head.
+    /// 100% byte-identical Layer-48 cache state, 0 B extra VRAM, default off.
+    pub mtp_prefill_cache_only: bool,
+    /// Wave v16 (`--batch-topk-splits N`): optional explicit Split-V override (`1..=64`)
+    /// for `--fast-batch-topk` (`lm_topk20_penalized_batch_split_cuda` and batch `lm_argmax`).
+    /// 0 B extra VRAM, default None (adaptive table).
+    pub batch_topk_splits_override: Option<u32>,
     /// Wave D4 (Q44, `--fast-commit`): opt-in bit-exact commit and QSA-overlap fast path:
     /// single-launch batched multi-layer commit restore (`gdn_batch_commit_restore_cuda`
     /// when present in `gdn_cuda`), zero-copy `c1_shared_recurrent` index retention across
@@ -1743,6 +1757,7 @@ impl Default for ExecutorOptions {
             qwen_moe_m32_n256: false,
             qwen_moe_fused_swiglu: false,
             qwen_moe_m8_grid4: false,
+            qwen_moe_m32_grid3: false,
             qwen_moe_m8_dp: false,
             qwen_moe_w2_dp: false,
             qwen_moe_w2_dp_batch: false,
@@ -1774,6 +1789,8 @@ impl Default for ExecutorOptions {
             mtp_single_graph: false,
             mtp_batch_fast: false,
             mtp_reuse_qsa_selection: false,
+            mtp_prefill_cache_only: false,
+            batch_topk_splits_override: None,
             fast_commit: false,
             mtp_tree: MtpTreeConfig::default(),
         }
@@ -3370,6 +3387,8 @@ pub(crate) struct MtpSingleGraphRound {
     pub proposals: Vec<sample::Proposal>,
     pub confidences: Vec<f32>,
     pub is_sampled: bool,
+    /// Optional mapped root (`s = 0`) Top-K `(logits, global_ids)` for single-graph `Fork5`.
+    pub root_topk: Option<(Vec<f32>, Vec<i32>)>,
     pub phases: mtp::DraftPhaseTiming,
 }
 
@@ -3790,56 +3809,87 @@ impl<'ctx> BatchCommitTables<'ctx> {
 }
 
 /// Fixed-address host/device metadata scratch for opt-in `--mtp-tree` (`M <= 8`).
-/// Allocated ONLY when `options.mtp_tree.enabled` (0 B when off; < 4 KiB when on).
+/// Allocated ONLY when `options.mtp_tree.enabled` (0 B when off; 960 B when on).
+/// All 10 arrays are packed at 32-byte aligned offsets into ONE pinned + ONE device
+/// buffer so every tree step uploads all metadata in a single `cuMemcpyHtoDAsync`.
 /// Fixed device addresses keep one captured `M = 8` CUDA graph reusable across all tree topologies.
 struct TreeScratch<'ctx> {
-    parent_host: PinnedBuffer<'ctx, i32>,
-    parent_dev: DeviceBuffer<'ctx, i32>,
-    conv_anc_host: PinnedBuffer<'ctx, i32>,
-    conv_anc_dev: DeviceBuffer<'ctx, i32>,
-    ple_anc_host: PinnedBuffer<'ctx, i32>,
-    ple_anc_dev: DeviceBuffer<'ctx, i32>,
-    cache_pos_host: PinnedBuffer<'ctx, i32>,
-    cache_pos_dev: DeviceBuffer<'ctx, i32>,
-    prefix_pos_host: PinnedBuffer<'ctx, i32>,
-    prefix_pos_dev: DeviceBuffer<'ctx, i32>,
-    path_slots_host: PinnedBuffer<'ctx, i32>,
-    path_slots_dev: DeviceBuffer<'ctx, i32>,
-    closed_nodes_host: PinnedBuffer<'ctx, i32>,
-    closed_nodes_dev: DeviceBuffer<'ctx, i32>,
-    closed_blocks_host: PinnedBuffer<'ctx, i32>,
-    closed_blocks_dev: DeviceBuffer<'ctx, i32>,
-    base_len_host: PinnedBuffer<'ctx, i32>,
-    base_len_dev: DeviceBuffer<'ctx, i32>,
-    presence_anc_host: PinnedBuffer<'ctx, u32>,
-    presence_anc_dev: DeviceBuffer<'ctx, u32>,
+    host: PinnedBuffer<'ctx, i32>,
+    dev: DeviceBuffer<'ctx, i32>,
 }
 
 impl<'ctx> TreeScratch<'ctx> {
+    const OFF_PARENT: usize = 0; // 8 i32 (32 B)
+    const OFF_CONV_ANC: usize = 8; // 24 i32 (96 B)
+    const OFF_PLE_ANC: usize = 32; // 80 i32 (320 B)
+    const OFF_CACHE_POS: usize = 112; // 8 i32 (32 B)
+    const OFF_PREFIX_POS: usize = 120; // 8 i32 (32 B)
+    const OFF_PATH_SLOTS: usize = 128; // 64 i32 (256 B)
+    const OFF_CLOSED_NODES: usize = 192; // 16 i32 (64 B)
+    const OFF_CLOSED_BLOCKS: usize = 208; // 16 i32 (64 B)
+    const OFF_BASE_LEN: usize = 224; // 1 i32 padded to 8 i32 (32 B)
+    const OFF_PRESENCE_ANC: usize = 232; // 8 u32 stored as i32 bits (32 B)
+    const TOTAL_I32: usize = 240; // 960 B total
+
     fn new(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
         use tree_spec::{MAX_TREE_CLOSED_BLOCKS, MAX_TREE_DEPTH, MAX_TREE_NODES};
+        debug_assert_eq!(MAX_TREE_NODES, 8);
+        debug_assert_eq!(MAX_TREE_DEPTH, 8);
+        debug_assert_eq!(MAX_TREE_CLOSED_BLOCKS, 2);
         Ok(Self {
-            parent_host: ctx.allocate_pinned(MAX_TREE_NODES)?,
-            parent_dev: ctx.allocate(MAX_TREE_NODES)?,
-            conv_anc_host: ctx.allocate_pinned(MAX_TREE_NODES * 3)?,
-            conv_anc_dev: ctx.allocate(MAX_TREE_NODES * 3)?,
-            ple_anc_host: ctx.allocate_pinned(MAX_TREE_NODES * 10)?,
-            ple_anc_dev: ctx.allocate(MAX_TREE_NODES * 10)?,
-            cache_pos_host: ctx.allocate_pinned(MAX_TREE_NODES)?,
-            cache_pos_dev: ctx.allocate(MAX_TREE_NODES)?,
-            prefix_pos_host: ctx.allocate_pinned(MAX_TREE_NODES)?,
-            prefix_pos_dev: ctx.allocate(MAX_TREE_NODES)?,
-            path_slots_host: ctx.allocate_pinned(MAX_TREE_NODES * MAX_TREE_DEPTH)?,
-            path_slots_dev: ctx.allocate(MAX_TREE_NODES * MAX_TREE_DEPTH)?,
-            closed_nodes_host: ctx.allocate_pinned(MAX_TREE_NODES * MAX_TREE_CLOSED_BLOCKS)?,
-            closed_nodes_dev: ctx.allocate(MAX_TREE_NODES * MAX_TREE_CLOSED_BLOCKS)?,
-            closed_blocks_host: ctx.allocate_pinned(MAX_TREE_NODES * MAX_TREE_CLOSED_BLOCKS)?,
-            closed_blocks_dev: ctx.allocate(MAX_TREE_NODES * MAX_TREE_CLOSED_BLOCKS)?,
-            base_len_host: ctx.allocate_pinned(1)?,
-            base_len_dev: ctx.allocate(1)?,
-            presence_anc_host: ctx.allocate_pinned(MAX_TREE_NODES)?,
-            presence_anc_dev: ctx.allocate(MAX_TREE_NODES)?,
+            host: ctx.allocate_pinned(Self::TOTAL_I32)?,
+            dev: ctx.allocate(Self::TOTAL_I32)?,
         })
+    }
+
+    fn parent_arg(&self) -> Result<KernelArg<'ctx, '_>, ExecutorError> {
+        Ok(self.dev.as_arg_at(Self::OFF_PARENT)?)
+    }
+
+    fn conv_anc_arg(&self) -> Result<KernelArg<'ctx, '_>, ExecutorError> {
+        Ok(self.dev.as_arg_at(Self::OFF_CONV_ANC)?)
+    }
+
+    fn ple_anc_arg(&self) -> Result<KernelArg<'ctx, '_>, ExecutorError> {
+        Ok(self.dev.as_arg_at(Self::OFF_PLE_ANC)?)
+    }
+
+    fn cache_pos_arg(&self) -> Result<KernelArg<'ctx, '_>, ExecutorError> {
+        Ok(self.dev.as_arg_at(Self::OFF_CACHE_POS)?)
+    }
+
+    fn prefix_pos_arg(&self) -> Result<KernelArg<'ctx, '_>, ExecutorError> {
+        Ok(self.dev.as_arg_at(Self::OFF_PREFIX_POS)?)
+    }
+
+    fn path_slots_arg(&self) -> Result<KernelArg<'ctx, '_>, ExecutorError> {
+        Ok(self.dev.as_arg_at(Self::OFF_PATH_SLOTS)?)
+    }
+
+    fn closed_nodes_arg(&self) -> Result<KernelArg<'ctx, '_>, ExecutorError> {
+        Ok(self.dev.as_arg_at(Self::OFF_CLOSED_NODES)?)
+    }
+
+    fn closed_blocks_arg(&self) -> Result<KernelArg<'ctx, '_>, ExecutorError> {
+        Ok(self.dev.as_arg_at(Self::OFF_CLOSED_BLOCKS)?)
+    }
+
+    fn base_len_arg(&self) -> Result<KernelArg<'ctx, '_>, ExecutorError> {
+        Ok(self.dev.as_arg_at(Self::OFF_BASE_LEN)?)
+    }
+
+    fn presence_anc_arg(&self) -> Result<KernelArg<'ctx, '_>, ExecutorError> {
+        Ok(self.dev.as_arg_at(Self::OFF_PRESENCE_ANC)?)
+    }
+
+    #[cfg(test)]
+    fn closed_nodes_slice(&self) -> Result<&[i32], ExecutorError> {
+        Ok(&self.host.as_slice()?[Self::OFF_CLOSED_NODES..Self::OFF_CLOSED_BLOCKS])
+    }
+
+    #[cfg(test)]
+    fn closed_blocks_slice(&self) -> Result<&[i32], ExecutorError> {
+        Ok(&self.host.as_slice()?[Self::OFF_CLOSED_BLOCKS..Self::OFF_BASE_LEN])
     }
 
     fn upload_for_tree(
@@ -3848,49 +3898,36 @@ impl<'ctx> TreeScratch<'ctx> {
         tree: &TreeSpec,
         base_len: i32,
     ) -> Result<(), ExecutorError> {
-        self.parent_host
-            .as_mut_slice()?
-            .copy_from_slice(&tree.parents_i32());
-        self.conv_anc_host
-            .as_mut_slice()?
-            .copy_from_slice(&tree.gdn_conv_ancestors());
-        self.ple_anc_host
-            .as_mut_slice()?
-            .copy_from_slice(&tree.ple_ancestors());
         let (_rope, cache) = tree.qsa_positions(base_len);
-        self.cache_pos_host.as_mut_slice()?.copy_from_slice(&cache);
         let committed_blocks = base_len / (COMPRESS_RATIO as i32);
         let prefix_pos = if committed_blocks > 0 {
             committed_blocks * (COMPRESS_RATIO as i32) - 1
         } else {
             -1
         };
-        self.prefix_pos_host.as_mut_slice()?.fill(prefix_pos);
-        self.path_slots_host
-            .as_mut_slice()?
-            .copy_from_slice(&tree.qsa_path_slots(base_len));
         let (closed_nodes, closed_blocks) = tree.qsa_closed_blocks(base_len);
-        self.closed_nodes_host
-            .as_mut_slice()?
-            .copy_from_slice(&closed_nodes);
-        self.closed_blocks_host
-            .as_mut_slice()?
-            .copy_from_slice(&closed_blocks);
-        self.base_len_host.as_mut_slice()?[0] = base_len;
-        self.presence_anc_host
-            .as_mut_slice()?
-            .copy_from_slice(&tree.presence_anc_masks());
-
-        stream.copy_from_host_async(&self.parent_host, &self.parent_dev)?;
-        stream.copy_from_host_async(&self.conv_anc_host, &self.conv_anc_dev)?;
-        stream.copy_from_host_async(&self.ple_anc_host, &self.ple_anc_dev)?;
-        stream.copy_from_host_async(&self.cache_pos_host, &self.cache_pos_dev)?;
-        stream.copy_from_host_async(&self.prefix_pos_host, &self.prefix_pos_dev)?;
-        stream.copy_from_host_async(&self.path_slots_host, &self.path_slots_dev)?;
-        stream.copy_from_host_async(&self.closed_nodes_host, &self.closed_nodes_dev)?;
-        stream.copy_from_host_async(&self.closed_blocks_host, &self.closed_blocks_dev)?;
-        stream.copy_from_host_async(&self.base_len_host, &self.base_len_dev)?;
-        stream.copy_from_host_async(&self.presence_anc_host, &self.presence_anc_dev)?;
+        let presence_anc = tree.presence_anc_masks();
+        {
+            let buf = self.host.as_mut_slice()?;
+            buf[Self::OFF_PARENT..Self::OFF_CONV_ANC].copy_from_slice(&tree.parents_i32());
+            buf[Self::OFF_CONV_ANC..Self::OFF_PLE_ANC].copy_from_slice(&tree.gdn_conv_ancestors());
+            buf[Self::OFF_PLE_ANC..Self::OFF_CACHE_POS].copy_from_slice(&tree.ple_ancestors());
+            buf[Self::OFF_CACHE_POS..Self::OFF_PREFIX_POS].copy_from_slice(&cache);
+            buf[Self::OFF_PREFIX_POS..Self::OFF_PATH_SLOTS].fill(prefix_pos);
+            buf[Self::OFF_PATH_SLOTS..Self::OFF_CLOSED_NODES]
+                .copy_from_slice(&tree.qsa_path_slots(base_len));
+            buf[Self::OFF_CLOSED_NODES..Self::OFF_CLOSED_BLOCKS].copy_from_slice(&closed_nodes);
+            buf[Self::OFF_CLOSED_BLOCKS..Self::OFF_BASE_LEN].copy_from_slice(&closed_blocks);
+            buf[Self::OFF_BASE_LEN..Self::OFF_PRESENCE_ANC].fill(0);
+            buf[Self::OFF_BASE_LEN] = base_len;
+            for (dst, &mask) in buf[Self::OFF_PRESENCE_ANC..Self::TOTAL_I32]
+                .iter_mut()
+                .zip(&presence_anc)
+            {
+                *dst = mask as i32;
+            }
+        }
+        stream.copy_from_host_async(&self.host, &self.dev)?;
         Ok(())
     }
 
@@ -3906,65 +3943,60 @@ impl<'ctx> TreeScratch<'ctx> {
         base_len: i32,
     ) -> Result<(), ExecutorError> {
         use tree_spec::MAX_TREE_DEPTH;
-        self.parent_host.as_mut_slice()?.fill(-1);
-        // All negative conv_anc so qsa_index_prep_tree reads committed ring safely (never OOB on qkv).
-        let conv = self.conv_anc_host.as_mut_slice()?;
-        for row in 0..frontier_nodes.len() {
-            conv[row * 3] = -3;
-            conv[row * 3 + 1] = -2;
-            conv[row * 3 + 2] = -1;
-        }
-        let cache = self.cache_pos_host.as_mut_slice()?;
-        cache.fill(base_len);
-        let path_slots = self.path_slots_host.as_mut_slice()?;
-        path_slots.fill(base_len);
-        for (row, &node) in frontier_nodes.iter().enumerate() {
-            debug_assert!(node >= 1 && node < tree.len);
-            cache[row] = base_len + (node as i32 - 1);
-            // Path excluding root 0: nodes at depth 1..=depth[node] map to offset 0..depth[node]-1.
-            let full_path = tree.path_to(node);
-            for (d_off, &anc) in full_path.iter().skip(1).enumerate() {
-                if d_off < MAX_TREE_DEPTH {
-                    path_slots[row * MAX_TREE_DEPTH + d_off] = base_len + (anc as i32 - 1);
-                }
-            }
-        }
         let committed_blocks = base_len / (COMPRESS_RATIO as i32);
         let prefix_pos = if committed_blocks > 0 {
             committed_blocks * (COMPRESS_RATIO as i32) - 1
         } else {
             -1
         };
-        self.prefix_pos_host.as_mut_slice()?.fill(prefix_pos);
-        // Mark any straddling ancestor block in `committed_blocks..visible_blocks` with sentinel
-        // `closed_node = -2` so `qsa_tree_block_scores_cuda` writes a deterministic finite score
-        // (`1.0e4f`) and `qsa_select*` never reads uninitialized `scores` slots at `base_len >= 2048`.
-        let closed_nodes = self.closed_nodes_host.as_mut_slice()?;
-        let closed_blocks = self.closed_blocks_host.as_mut_slice()?;
-        closed_nodes.fill(-1);
-        closed_blocks.fill(-1);
-        for (row, &node) in frontier_nodes.iter().enumerate() {
-            let d_off = i32::from(tree.depth[node].saturating_sub(1));
-            let rope_pos = base_len + d_off;
-            let visible_blocks = (rope_pos + 1) / (COMPRESS_RATIO as i32);
-            for slot_i in 0..tree_spec::MAX_TREE_CLOSED_BLOCKS {
-                let blk = committed_blocks + slot_i as i32;
-                if blk < visible_blocks {
-                    closed_nodes[row * tree_spec::MAX_TREE_CLOSED_BLOCKS + slot_i] = -2;
-                    closed_blocks[row * tree_spec::MAX_TREE_CLOSED_BLOCKS + slot_i] = blk;
+        {
+            let buf = self.host.as_mut_slice()?;
+            buf[Self::OFF_PARENT..Self::OFF_CONV_ANC].fill(-1);
+            // All negative conv_anc so qsa_index_prep_tree reads committed ring safely (never OOB on qkv).
+            let conv = &mut buf[Self::OFF_CONV_ANC..Self::OFF_PLE_ANC];
+            for row in 0..frontier_nodes.len() {
+                conv[row * 3] = -3;
+                conv[row * 3 + 1] = -2;
+                conv[row * 3 + 2] = -1;
+            }
+            buf[Self::OFF_CACHE_POS..Self::OFF_PREFIX_POS].fill(base_len);
+            buf[Self::OFF_PATH_SLOTS..Self::OFF_CLOSED_NODES].fill(base_len);
+            for (row, &node) in frontier_nodes.iter().enumerate() {
+                debug_assert!(node >= 1 && node < tree.len);
+                buf[Self::OFF_CACHE_POS + row] = base_len + (node as i32 - 1);
+                // Path excluding root 0: nodes at depth 1..=depth[node] map to offset 0..depth[node]-1.
+                let full_path = tree.path_to(node);
+                for (d_off, &anc) in full_path.iter().skip(1).enumerate() {
+                    if d_off < MAX_TREE_DEPTH {
+                        buf[Self::OFF_PATH_SLOTS + row * MAX_TREE_DEPTH + d_off] =
+                            base_len + (anc as i32 - 1);
+                    }
                 }
             }
+            buf[Self::OFF_PREFIX_POS..Self::OFF_PATH_SLOTS].fill(prefix_pos);
+            // Mark any straddling ancestor block in `committed_blocks..visible_blocks` with sentinel
+            // `closed_node = -2` so `qsa_tree_block_scores_cuda` writes a deterministic finite score
+            // (`1.0e4f`) and `qsa_select*` never reads uninitialized `scores` slots at `base_len >= 2048`.
+            buf[Self::OFF_CLOSED_NODES..Self::OFF_CLOSED_BLOCKS].fill(-1);
+            buf[Self::OFF_CLOSED_BLOCKS..Self::OFF_BASE_LEN].fill(-1);
+            for (row, &node) in frontier_nodes.iter().enumerate() {
+                let d_off = i32::from(tree.depth[node].saturating_sub(1));
+                let rope_pos = base_len + d_off;
+                let visible_blocks = (rope_pos + 1) / (COMPRESS_RATIO as i32);
+                for slot_i in 0..tree_spec::MAX_TREE_CLOSED_BLOCKS {
+                    let blk = committed_blocks + slot_i as i32;
+                    if blk < visible_blocks {
+                        let idx = row * tree_spec::MAX_TREE_CLOSED_BLOCKS + slot_i;
+                        buf[Self::OFF_CLOSED_NODES + idx] = -2;
+                        buf[Self::OFF_CLOSED_BLOCKS + idx] = blk;
+                    }
+                }
+            }
+            buf[Self::OFF_BASE_LEN..Self::OFF_PRESENCE_ANC].fill(0);
+            buf[Self::OFF_BASE_LEN] = base_len;
+            buf[Self::OFF_PRESENCE_ANC..Self::TOTAL_I32].fill(0);
         }
-        self.base_len_host.as_mut_slice()?[0] = base_len;
-        self.presence_anc_host.as_mut_slice()?.fill(0);
-
-        stream.copy_from_host_async(&self.conv_anc_host, &self.conv_anc_dev)?;
-        stream.copy_from_host_async(&self.cache_pos_host, &self.cache_pos_dev)?;
-        stream.copy_from_host_async(&self.prefix_pos_host, &self.prefix_pos_dev)?;
-        stream.copy_from_host_async(&self.path_slots_host, &self.path_slots_dev)?;
-        stream.copy_from_host_async(&self.closed_nodes_host, &self.closed_nodes_dev)?;
-        stream.copy_from_host_async(&self.closed_blocks_host, &self.closed_blocks_dev)?;
-        stream.copy_from_host_async(&self.base_len_host, &self.base_len_dev)?;
+        stream.copy_from_host_async(&self.host, &self.dev)?;
         Ok(())
     }
 }
@@ -4066,6 +4098,8 @@ pub struct Layer0Executor<'ctx> {
     mtp_tree: MtpTreeConfig,
     tree_scratch: Option<TreeScratch<'ctx>>,
     tree_commit: Option<TreeCommitTables<'ctx>>,
+    tree_streams_compact_event: Option<SyncEvent<'ctx>>,
+    tree_streams_compact_pending: Cell<bool>,
     active_tree_step: Cell<Option<TreeSpec>>,
     active_frontier_override: RefCell<Option<(TreeSpec, Vec<usize>, i32)>>,
     ple_pool: Option<Arc<PleGatherPool>>,
@@ -4082,6 +4116,7 @@ pub struct Layer0Executor<'ctx> {
     qsa_scores_cuda_decode: bool,
     qsa_scores_prefill_m32: bool,
     mtp_reuse_qsa_selection: bool,
+    mtp_prefill_cache_only: bool,
     gdn_cuda: Option<gdn_cuda::GdnCudaBackend<'ctx>>,
     gdn_chunk_cuda: Option<gdn_chunk_cuda::GdnChunkCudaBackend<'ctx>>,
     qkvz_bf16: bool,
@@ -4130,6 +4165,7 @@ pub struct Layer0Executor<'ctx> {
     fast_argmax_cuda: bool,
     fast_presence_topk20: bool,
     fast_batch_topk: bool,
+    batch_topk_splits_override: Option<u32>,
     topk_cuda: Option<topk_cuda::TopkCudaBackend<'ctx>>,
     mtp_fc_w8a16: bool,
     mtp_fc_overlap: bool,
@@ -4676,6 +4712,19 @@ impl<'ctx> Layer0Executor<'ctx> {
             return Err(ExecutorError::Manifest(
                 "--qwen-moe-m8-grid4 requires --marlin-moe-fast".to_owned(),
             ));
+        }
+        if options.qwen_moe_m32_grid3 && !options.marlin_moe_fast {
+            return Err(ExecutorError::Manifest(
+                "--qwen-moe-m32-grid3 requires --marlin-moe-fast".to_owned(),
+            ));
+        }
+        if let Some(splits) = options.batch_topk_splits_override
+            && !(1..=topk_cuda::MAX_SPLITS as u32).contains(&splits)
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "--batch-topk-splits must be in 1..={}, got {splits}",
+                topk_cuda::MAX_SPLITS
+            )));
         }
         if options.qwen_moe_m8_dp {
             if !options.marlin_moe_fast {
@@ -6173,6 +6222,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             if options.qwen_moe_m8_grid4 {
                 backend.m8_grid4 = true;
             }
+            if options.qwen_moe_m32_grid3 {
+                backend.m32_grid3 = true;
+            }
             if options.qwen_moe_m8_dp {
                 if !backend.has_m8_dp_kernels() {
                     return Err(ExecutorError::Manifest(
@@ -7168,6 +7220,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                 mtp_tree: options.mtp_tree,
                 tree_scratch,
                 tree_commit,
+                tree_streams_compact_event: if tree_enabled
+                    && options.final_head
+                    && !options.mtp_head
+                {
+                    Some(ctx.sync_event()?)
+                } else {
+                    None
+                },
+                tree_streams_compact_pending: Cell::new(false),
                 active_tree_step: Cell::new(None),
                 active_frontier_override: RefCell::new(None),
                 ple_pool,
@@ -7184,6 +7245,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qsa_scores_cuda_decode: options.qsa_scores_cuda_decode,
                 qsa_scores_prefill_m32: options.qsa_scores_prefill_m32,
                 mtp_reuse_qsa_selection: options.mtp_head && options.mtp_reuse_qsa_selection,
+                mtp_prefill_cache_only: options.mtp_head && options.mtp_prefill_cache_only,
                 gdn_cuda,
                 gdn_chunk_cuda,
                 qkvz_bf16,
@@ -7230,6 +7292,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 fast_argmax_cuda: options.fast_argmax_cuda,
                 fast_presence_topk20: options.fast_presence_topk20,
                 fast_batch_topk: options.fast_batch_topk,
+                batch_topk_splits_override: options.batch_topk_splits_override,
                 topk_cuda,
                 mtp_fc_w8a16,
                 mtp_fc_overlap,
@@ -9087,7 +9150,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let kind = self.resolve_generation_step_kind(batch, kind);
         let skip_drafter_head = self.mtp_head
-            && self.qwen_prefill_last_logits
+            && (self.qwen_prefill_last_logits || self.mtp_prefill_cache_only)
             && kind == StepKind::GenerationPrefill
             && self.skip_prefill_lm_head.get()
             && self.generation_logits.is_none()
@@ -10399,9 +10462,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         if batch.len() == 1 && total_tokens <= topk_cuda::MAX_PRESENCE_STEP_TOKENS {
             return false;
         }
-        if topk_cuda::TopkCudaBackend::batch_splits_for_step(
+        if topk_cuda::TopkCudaBackend::batch_splits_for_step_with_override(
             total_tokens as u32,
             self.head_vocab_rows(),
+            self.batch_topk_splits_override,
         )
         .is_none()
         {
@@ -10600,7 +10664,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.mtp_device_embed
             .set(mtp_batch && batch[0].device_inputs);
         let skip_drafter_head = self.mtp_head
-            && self.qwen_prefill_last_logits
+            && (self.qwen_prefill_last_logits || self.mtp_prefill_cache_only)
             && self.step_kind.get() == StepKind::GenerationPrefill
             && self.skip_prefill_lm_head.get()
             && self.generation_logits.is_none()
@@ -11045,9 +11109,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             fast_batch_argmax: self.fast_batch_topk
                 && !self.head_topk.get()
                 && tokens > 16
-                && topk_cuda::TopkCudaBackend::batch_splits_for_step(
+                && topk_cuda::TopkCudaBackend::batch_splits_for_step_with_override(
                     tokens,
                     self.head_vocab_rows(),
+                    self.batch_topk_splits_override,
                 )
                 .is_some()
                 && self
@@ -11574,7 +11639,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     qsa_uniform_five: false,
                     qsa_extended_ring: false,
                     qsa_skip_ring_write: step_idx + 1 >= 6,
-                    qsa_reuse_selection: false,
+                    qsa_reuse_selection: key.qsa_reuse_selection,
                     tree_mode: false,
                 };
                 self.launch_step(staged_b, key.batch, false)?;
@@ -11643,6 +11708,57 @@ impl<'ctx> Layer0Executor<'ctx> {
         glue_seconds: f64,
         post_launch: &mut dyn FnMut() -> Result<(), ExecutorError>,
     ) -> Result<Option<MtpSingleGraphRound>, ExecutorError> {
+        self.step_mtp_absorb_and_chain_single_graph_inner(
+            request,
+            absorb_rows,
+            normed_embed_bf16,
+            hidden,
+            draft_count,
+            glue_seconds,
+            false,
+            post_launch,
+        )
+    }
+
+    /// Wave v16 (`--mtp-tree-single-graph`): same as
+    /// [`Self::step_mtp_absorb_and_chain_single_graph_with_post_launch`], also returning
+    /// mapped root (`s = 0`) Top-K `(logits, global_ids)` so `Fork5` can draw its second
+    /// root sibling on the host without launching separate eager frontier steps.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_mtp_absorb_and_chain_single_graph_with_root_topk(
+        &mut self,
+        request: Request,
+        absorb_rows: usize,
+        normed_embed_bf16: Vec<u16>,
+        hidden: MtpHidden,
+        draft_count: usize,
+        glue_seconds: f64,
+        post_launch: &mut dyn FnMut() -> Result<(), ExecutorError>,
+    ) -> Result<Option<MtpSingleGraphRound>, ExecutorError> {
+        self.step_mtp_absorb_and_chain_single_graph_inner(
+            request,
+            absorb_rows,
+            normed_embed_bf16,
+            hidden,
+            draft_count,
+            glue_seconds,
+            true,
+            post_launch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_mtp_absorb_and_chain_single_graph_inner(
+        &mut self,
+        request: Request,
+        absorb_rows: usize,
+        normed_embed_bf16: Vec<u16>,
+        hidden: MtpHidden,
+        draft_count: usize,
+        glue_seconds: f64,
+        want_root_topk: bool,
+        post_launch: &mut dyn FnMut() -> Result<(), ExecutorError>,
+    ) -> Result<Option<MtpSingleGraphRound>, ExecutorError> {
         if !self.mtp_single_graph_active()
             || draft_count < 2
             || draft_count > self.max_decode_tokens() - 1
@@ -11689,7 +11805,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let sampling_opt = self.samplers[slot_index].as_ref().map(|s| *s.sampling());
         let is_greedy = sampling_opt.is_none();
-        if !is_greedy && self.topk.is_none() {
+        if (!is_greedy || want_root_topk) && self.topk.is_none() {
             return Ok(None);
         }
 
@@ -11712,14 +11828,21 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.step_kind.set(StepKind::GenerationDecode);
         self.mtp_step.set(true);
         self.qsa_skip_ring_write.set(false);
-        self.head_topk.set(!is_greedy);
+        let greedy_absorb_root_topk = is_greedy && want_root_topk;
+        self.head_topk.set(!is_greedy || greedy_absorb_root_topk);
         let use_topk20 = sampling_opt
             .is_some_and(|s| s.fits_topk_fast(topk_cuda::TOPK_FAST as u32, true))
             && self
                 .topk_cuda
                 .as_ref()
                 .is_some_and(topk_cuda::TopkCudaBackend::has_topk20);
-        self.head_topk_fast20.set(use_topk20);
+        let absorb_topk20 = use_topk20
+            || (greedy_absorb_root_topk
+                && self
+                    .topk_cuda
+                    .as_ref()
+                    .is_some_and(topk_cuda::TopkCudaBackend::has_topk20));
+        self.head_topk_fast20.set(absorb_topk20);
         self.head_topk_presence20.set(false);
         self.head_topk_batch_presence20.set(false);
         self.head_last_row_only.set(absorb_rows > 1);
@@ -11773,6 +11896,25 @@ impl<'ctx> Layer0Executor<'ctx> {
             let enqueue_started = Instant::now();
             self.launch_step_graphed(&absorb_decode, staged_absorb)?;
             self.head_last_row_only.set(false);
+            if greedy_absorb_root_topk {
+                if let Some(topk) = &self.topk {
+                    let row_offset = (absorb_rows - 1) * sample::TOP_K_MAX;
+                    self.stream.copy_to_host_range_len_async(
+                        &topk.logits,
+                        row_offset,
+                        &topk.host_logits,
+                        sample::TOP_K_MAX,
+                    )?;
+                    self.stream.copy_to_host_range_len_async(
+                        &topk.ids,
+                        row_offset,
+                        &topk.host_ids,
+                        sample::TOP_K_MAX,
+                    )?;
+                }
+                self.head_topk.set(false);
+                self.head_topk_fast20.set(false);
+            }
             // Wave Q24 + Q27: when absorb had > 5 rows (`qsa_extended_ring = true`),
             // `absorb` deferred QSA ring writes into `ring_snapshots`; copy the
             // committed open-group rows into `caches.ring` asynchronously on the
@@ -11910,9 +12052,16 @@ impl<'ctx> Layer0Executor<'ctx> {
             let drafts: Vec<i32> = sg.host_tokens_out.as_slice()?[..draft_count].to_vec();
             let mut proposals = Vec::new();
             let mut confidences = Vec::new();
+            let mut root_topk = None;
             if let Some(sampling) = sampling_opt {
                 let vals = &sg.host_topk_vals_out.as_slice()?[..draft_count * sample::TOP_K_MAX];
                 let ids = &sg.host_topk_ids_out.as_slice()?[..draft_count * sample::TOP_K_MAX];
+                if want_root_topk {
+                    root_topk = Some((
+                        vals[..sample::TOP_K_MAX].to_vec(),
+                        ids[..sample::TOP_K_MAX].to_vec(),
+                    ));
+                }
                 for s in 0..draft_count {
                     let row_vals = &vals[s * sample::TOP_K_MAX..(s + 1) * sample::TOP_K_MAX];
                     let row_ids = &ids[s * sample::TOP_K_MAX..(s + 1) * sample::TOP_K_MAX];
@@ -11932,6 +12081,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                         confidences.push(0.0);
                     }
                 }
+            } else if greedy_absorb_root_topk && let Some(topk) = &self.topk {
+                let vals = &topk.host_logits.as_slice()?[..sample::TOP_K_MAX];
+                let ids = &topk.host_ids.as_slice()?[..sample::TOP_K_MAX];
+                root_topk = Some(self.draft_candidates(vals, ids));
             }
             let download_seconds = dl_started.elapsed().as_secs_f64();
 
@@ -11957,6 +12110,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 proposals,
                 confidences,
                 is_sampled: !is_greedy,
+                root_topk,
                 phases: mtp::DraftPhaseTiming {
                     glue_seconds,
                     stage_seconds,
@@ -12080,9 +12234,18 @@ impl<'ctx> Layer0Executor<'ctx> {
             old_base_pos.push(old_pos);
             new_base_pos.push(new_pos);
         }
+        let reuse_qsa_selection = self.mtp_reuse_qsa_selection
+            && new_base_pos
+                .iter()
+                .all(|&pos| qsa::visible_blocks(pos as u32) as usize > BLOCK_TOPK);
         let first_bucket = self.qsa_decode_bucket_for_pos(batch_len as u32, first_chain_max_pos);
         let last_bucket = self.qsa_decode_bucket_for_pos(batch_len as u32, last_chain_max_pos);
-        if first_bucket != last_bucket {
+        let buckets_match = if reuse_qsa_selection {
+            first_bucket.0 == last_bucket.0 && first_bucket.3 == last_bucket.3
+        } else {
+            first_bucket == last_bucket
+        };
+        if !buckets_match {
             return Ok(None);
         }
         let samplings: Vec<Option<sample::Sampling>> = slot_indices
@@ -12246,10 +12409,36 @@ impl<'ctx> Layer0Executor<'ctx> {
                     }
                 }
             }
+            if reuse_qsa_selection && total_absorb_rows > batch_len {
+                // Wave v16: extend `--mtp-reuse-qsa-selection` to batched MTP chains.
+                // Each request `b`'s last absorb row `src_row >= b`, so ascending copies
+                // `src_row -> b` are strictly non-overlapping and preserve causality.
+                for caches in self.states.iter().filter_map(LayerPools::qsa) {
+                    for b in 0..batch_len {
+                        let src_row =
+                            self.scratch.output_compact[slot_indices[b]][absorb_counts[b] - 1];
+                        debug_assert!(src_row >= b);
+                        if src_row != b {
+                            self.stream.copy_device_range(
+                                &caches.selection,
+                                src_row * SELECTION_STRIDE,
+                                &caches.selection,
+                                b * SELECTION_STRIDE,
+                                SELECTION_STRIDE,
+                            )?;
+                        }
+                    }
+                }
+            }
             if let Some(qsa) = &mut self.qsa {
                 qsa.max_position = last_chain_max_pos;
             }
-            let (qsa_splits, qsa_scores_tokens, qsa_selector, qsa_decode_cuda) = last_bucket;
+            let (qsa_splits, qsa_scores_tokens, qsa_selector, qsa_decode_cuda) =
+                if reuse_qsa_selection {
+                    (last_bucket.0, 0, qsa::Selector::Single, last_bucket.3)
+                } else {
+                    last_bucket
+                };
             let chain_key = MtpChainGraphKey {
                 batch: batch_len as u32,
                 absorb_last_row: None,
@@ -12264,7 +12453,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     || qsa_decode_cuda
                     || self.qsa_scores_cuda_decode)
                     && staged_absorb.qsa_contiguous_pages,
-                qsa_reuse_selection: false,
+                qsa_reuse_selection: reuse_qsa_selection,
                 marlin_dense_fast_decode: self
                     .marlin_dense
                     .as_ref()
@@ -13581,8 +13770,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                     &self.scratch.attn_input,
                 )?;
             }
+            let mtp_cache_only = self.mtp_head
+                && self.mtp_prefill_cache_only
+                && self.skip_prefill_lm_head.get()
+                && self.step_kind.get() == StepKind::GenerationPrefill
+                && !isolated
+                && !self.pipeline_payload
+                && self.generation_logits.is_none()
+                && self.topk_check_logits.is_none()
+                && self.layer_inputs.is_none()
+                && position + 1 == self.layers.len();
             if self.states[position].qsa().is_some() {
-                self.launch_qsa(position, layer, staged, batch)?;
+                self.launch_qsa_with_cache_only(position, layer, staged, batch, mtp_cache_only)?;
+                if mtp_cache_only {
+                    self.skip_prefill_lm_head.set(false);
+                    return Ok(());
+                }
             } else {
                 self.launch_gdn(position, layer, tokens, batch, &self.scratch.attn_input)?;
             }
@@ -14191,7 +14394,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &self.topk,
                 &self.topk_cuda,
                 &self.batch_presence_topk,
-                topk_cuda::TopkCudaBackend::batch_splits_for_step(tokens, head_rows),
+                topk_cuda::TopkCudaBackend::batch_splits_for_step_with_override(
+                    tokens,
+                    head_rows,
+                    self.batch_topk_splits_override,
+                ),
             )
             && let (Some(split_fn), Some(split_cfg), Some(merge_fn), Some(merge_cfg)) = (
                 topk_cuda.split20_penalized_batch_function(),
@@ -14266,7 +14473,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         presence.penalty_dev.as_arg(),
                         1_i32.into(),
                         (head_rows as i32).into(),
-                        tree_scratch.presence_anc_dev.as_arg(),
+                        tree_scratch.presence_anc_arg()?,
                     ];
                     self.timed(
                         || topk_cuda::SPLIT20_PENALIZED_TREE_KERNEL.to_owned(),
@@ -14368,12 +14575,20 @@ impl<'ctx> Layer0Executor<'ctx> {
                 topk_cuda::TopkCudaBackend::splits_for_step(tokens, head_rows).or_else(|| {
                     self.fast_batch_topk
                         .then(|| {
-                            topk_cuda::TopkCudaBackend::batch_splits_for_step(tokens, head_rows)
+                            topk_cuda::TopkCudaBackend::batch_splits_for_step_with_override(
+                                tokens,
+                                head_rows,
+                                self.batch_topk_splits_override,
+                            )
                         })
                         .flatten()
                 })
             } else if self.fast_batch_topk && tokens > 16 {
-                topk_cuda::TopkCudaBackend::batch_splits_for_step(tokens, head_rows)
+                topk_cuda::TopkCudaBackend::batch_splits_for_step_with_override(
+                    tokens,
+                    head_rows,
+                    self.batch_topk_splits_override,
+                )
             } else {
                 None
             }
@@ -14511,7 +14726,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.conv_indices.as_arg(),
                 self.scratch.token_request.as_arg(),
                 self.scratch.query_starts.as_arg(),
-                tree_scratch.ple_anc_dev.as_arg(),
+                tree_scratch.ple_anc_arg()?,
                 (tokens as i32).into(),
             ];
             self.timed(
@@ -15312,7 +15527,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     ((self.slots.len() + 1) as i32).into(),
                     (QKVZ_WIDTH as i64).into(),
                     (CONV_DIM as i64).into(),
-                    tree_scratch.conv_anc_dev.as_arg(),
+                    tree_scratch.conv_anc_arg()?,
                 ];
                 self.timed(
                     || gdn_cuda::CONV_PREPARE_BA_TREE_K8_KERNEL.to_owned(),
@@ -15338,7 +15553,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.recurrent_accepted.as_arg(),
                     (batch as i64).into(),
                     (tokens as i64).into(),
-                    tree_scratch.parent_dev.as_arg(),
+                    tree_scratch.parent_arg()?,
                 ];
                 let config = gdn_cuda.recurrent_tree_k8_config(batch);
                 let function = gdn_cuda.recurrent_tree_k8_function();
@@ -15868,12 +16083,24 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     /// The QSA attention section (docs/kernels-qsa.md): `attn_input` in, o_proj output in
     /// `gdn_output` (the token-mixer output buffer every layer kind shares).
+    #[cfg(test)]
     fn launch_qsa(
         &self,
         position: usize,
         layer: u32,
         staged: StagedStep,
         batch: u32,
+    ) -> Result<(), ExecutorError> {
+        self.launch_qsa_with_cache_only(position, layer, staged, batch, false)
+    }
+
+    fn launch_qsa_with_cache_only(
+        &self,
+        position: usize,
+        layer: u32,
+        staged: StagedStep,
+        batch: u32,
+        cache_only: bool,
     ) -> Result<(), ExecutorError> {
         let tokens = staged.tokens;
         self.set_timing_section(perf::TimingSection::QsaAttention);
@@ -15928,7 +16155,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         k_norm.as_arg(),
                         scratch.cos_sin.as_arg(),
                         scratch.positions.as_arg(),
-                        tree_scratch.cache_pos_dev.as_arg(),
+                        tree_scratch.cache_pos_arg()?,
                         self.scratch.token_request.as_arg(),
                         scratch.page_table.as_arg(),
                         page_stride.into(),
@@ -15967,7 +16194,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         self.scratch.token_request.as_arg(),
                         self.scratch.query_starts.as_arg(),
                         scratch.request_slot.as_arg(),
-                        tree_scratch.conv_anc_dev.as_arg(),
+                        tree_scratch.conv_anc_arg()?,
                         scratch.index_query.as_arg(),
                         caches.ring.as_arg(),
                         ring_snapshots.as_arg(),
@@ -15991,7 +16218,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                             caches.compressed.as_arg(),
                             scratch.page_table.as_arg(),
                             page_stride.into(),
-                            tree_scratch.prefix_pos_dev.as_arg(),
+                            tree_scratch.prefix_pos_arg()?,
                             self.scratch.token_request.as_arg(),
                             caches.scores.as_arg(),
                             scores_stride.into(),
@@ -16007,7 +16234,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         let mut values = self.resolve_qsa_operands(position, layer, &args)?;
                         for (idx, operand) in args.iter().enumerate() {
                             if matches!(operand, qsa::Operand::Buffer(qsa::Buffer::Positions)) {
-                                values[idx] = tree_scratch.prefix_pos_dev.as_arg();
+                                values[idx] = tree_scratch.prefix_pos_arg()?;
                             }
                         }
                         self.launch(kernel, m, b, n, &values)?;
@@ -16021,8 +16248,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                         tree_compressed.as_arg(),
                         self.scratch.token_request.as_arg(),
                         scratch.request_slot.as_arg(),
-                        tree_scratch.closed_nodes_dev.as_arg(),
-                        tree_scratch.closed_blocks_dev.as_arg(),
+                        tree_scratch.closed_nodes_arg()?,
+                        tree_scratch.closed_blocks_arg()?,
                         caches.scores.as_arg(),
                         scores_stride.into(),
                         (self.decode_slot_stride as i32).into(),
@@ -16177,8 +16404,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 if tree_mode && let Some(tree_scratch) = self.tree_scratch.as_ref() {
                     let remap_args = [
                         caches.selection.as_arg(),
-                        tree_scratch.path_slots_dev.as_arg(),
-                        tree_scratch.base_len_dev.as_arg(),
+                        tree_scratch.path_slots_arg()?,
+                        tree_scratch.base_len_arg()?,
                     ];
                     self.timed(
                         || qsa_cuda::TREE_REMAP_SELECTION_KERNEL.to_owned(),
@@ -16402,6 +16629,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
             } else {
                 self.launch(kernel, m, b, n, &values)?;
+            }
+            if cache_only && kernel == "qsa_index_ring_write" {
+                break;
             }
         }
         if let qsa::Selector::Parallel { leaves } = selector
@@ -19675,9 +19905,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ];
                 qsa_cuda.launch_tree_commit_compact(&self.stream, blocks_y, &args)?;
                 if do_streams {
-                    // Ensure the separate Layer-48 drafter stream sees the compacted `streams_a`
-                    // rows before reading `DeviceMultiRows` on secondary-branch hits.
-                    self.stream.synchronize()?;
+                    // Order the separate Layer-48 drafter stream after `streams_a` compaction
+                    // on secondary-branch hits without stalling the host CPU when a reusable
+                    // GPU-1 SyncEvent is available.
+                    if let Some(ev) = &self.tree_streams_compact_event {
+                        self.stream.record_sync_event(ev)?;
+                        self.tree_streams_compact_pending.set(true);
+                    } else {
+                        self.stream.synchronize()?;
+                    }
                 }
             }
             let last_pos = base_len as i64 + accepted_len as i64 - 1;
@@ -19740,6 +19976,28 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         slot.position += accepted_len as i64;
         slot.finish_step()
+    }
+
+    /// Consumes and returns the raw `CUevent` handle recorded by `commit_tree` when
+    /// `qsa_tree_commit_compact_cuda` compacted `streams_a` on a secondary-branch hit.
+    /// The caller passes this handle to [`Self::wait_stream_event_raw`] on the GPU-1
+    /// drafter stream so the drafter waits on the GPU without stalling the host CPU.
+    pub(crate) fn take_tree_streams_compact_event(&self) -> Option<usize> {
+        if self.tree_streams_compact_pending.replace(false) {
+            self.tree_streams_compact_event
+                .as_ref()
+                .map(SyncEvent::raw_handle)
+        } else {
+            None
+        }
+    }
+
+    /// Orders this executor's CUDA stream after a raw `CUevent` recorded on another stream
+    /// (typically Rank 1's stream on the same GPU-1 context).
+    pub(crate) fn wait_stream_event_raw(&self, event: usize) -> Result<(), ExecutorError> {
+        self.context.make_current()?;
+        self.stream.wait_event_raw(event)?;
+        Ok(())
     }
 }
 

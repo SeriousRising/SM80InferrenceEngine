@@ -380,7 +380,9 @@ impl Frontend {
         let (runtime, io, driver) =
             RuntimeHandle::spawn(config.policy, config.capacities, config.model.clone());
         let pending = PendingRequests::default();
-        let client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        let client = Client::builder(TokioExecutor::new()).build(connector);
         http_worker::spawn(
             io,
             Arc::clone(&pending),
@@ -403,6 +405,7 @@ impl Frontend {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
+                let _ = stream.set_nodelay(true);
                 let state = state.clone();
                 tokio::spawn(async move {
                     let service = service_fn(move |request| route(request, state.clone()));

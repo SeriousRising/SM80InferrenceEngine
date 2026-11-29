@@ -48,22 +48,30 @@ pub fn canonical_prefix_hashes(request: &ChatRequest) -> Vec<u64> {
             }
         }
 
+        fn is_full(&self) -> bool {
+            self.hashes.len() >= MAX_HASHES_PER_REQUEST
+        }
+
         fn feed_bytes(&mut self, bytes: &[u8]) {
+            if self.is_full() {
+                return;
+            }
             for &b in bytes {
                 self.state ^= u64::from(b);
                 self.state = self.state.wrapping_mul(0x0100_0000_01b3);
                 self.bytes_in_block += 1;
                 if self.bytes_in_block >= PREFIX_BLOCK_BYTES {
-                    if self.hashes.len() < MAX_HASHES_PER_REQUEST {
-                        self.hashes.push(self.state);
-                    }
+                    self.hashes.push(self.state);
                     self.bytes_in_block = 0;
+                    if self.is_full() {
+                        return;
+                    }
                 }
             }
         }
 
         fn flush_boundary(&mut self) {
-            if self.bytes_in_block > 0 && self.hashes.len() < MAX_HASHES_PER_REQUEST {
+            if self.bytes_in_block > 0 && !self.is_full() {
                 self.hashes.push(self.state);
             }
             self.bytes_in_block = 0;
@@ -82,19 +90,28 @@ pub fn canonical_prefix_hashes(request: &ChatRequest) -> Vec<u64> {
     }
     if !request.tools.is_empty() {
         for tool in &request.tools {
+            if hasher.is_full() {
+                return hasher.hashes;
+            }
             hasher.feed_bytes(tool.to_string().as_bytes());
             hasher.feed_bytes(&[0x1f]);
         }
         hasher.flush_boundary();
     }
     for msg in &request.messages {
+        if hasher.is_full() {
+            return hasher.hashes;
+        }
         hasher.feed_bytes(msg.role.as_bytes());
         hasher.feed_bytes(&[0x00]);
         hasher.feed_bytes(msg.content.as_bytes());
-        if !msg.extra.is_empty() {
+        if !msg.extra.is_empty() && !hasher.is_full() {
             let mut keys: Vec<&String> = msg.extra.keys().collect();
             keys.sort();
             for key in keys {
+                if hasher.is_full() {
+                    return hasher.hashes;
+                }
                 hasher.feed_bytes(&[0x01]);
                 hasher.feed_bytes(key.as_bytes());
                 hasher.feed_bytes(&[0x02]);
@@ -546,11 +563,20 @@ impl DpRouter {
                     })
                     .collect();
                 let best = if !under_cap.is_empty() {
+                    let min_load = under_cap
+                        .iter()
+                        .map(|&i| self.replicas[i].inflight.load(Ordering::Acquire))
+                        .min()
+                        .unwrap_or(0);
                     *under_cap
                         .iter()
                         .min_by_key(|&&i| {
                             let load = self.replicas[i].inflight.load(Ordering::Acquire);
-                            let depth = if self.prefix_affinity {
+                            // Load-aware prefix affinity: only honor affinity when the
+                            // replica is within 1 active request of the least-loaded replica,
+                            // preventing shared-prefix bursts from overloading one GPU while
+                            // a peer replica sits idle.
+                            let depth = if self.prefix_affinity && load <= min_load + 1 {
                                 state.longest_match_depth(i, &hashes)
                             } else {
                                 0
@@ -1643,6 +1669,31 @@ mod tests {
         assert_eq!(router.replica_inflight(0), 2);
         assert_eq!(router.replica_inflight(1), 0);
         assert_eq!(router.replica_routed_counts(), vec![6, 4]);
+        // A 3rd concurrent shared-prefix request sees load(0) = 2 > min_load(0) + 1
+        // and spills to idle replica 1 even though replica 0 is below replica_capacity (8).
+        let shared_c = parse_req(
+            json!([
+                {"role": "system", "content": shared_sys},
+                {"role": "user", "content": "question D"}
+            ]),
+            false,
+        );
+        let (tx_c, _) = mpsc::unbounded_channel();
+        router
+            .dispatch(
+                shared_c,
+                tx_c,
+                Arc::new(AtomicBool::new(false)),
+                false,
+                ReplyFormat::Qwen,
+            )
+            .unwrap();
+        let job_c = rx1
+            .try_recv()
+            .expect("load-aware affinity spills 3rd concurrent request to idle replica 1");
+        assert_eq!(router.replica_inflight(0), 2);
+        assert_eq!(router.replica_inflight(1), 1);
+        drop(job_c);
         drop(job_a);
         drop(job_b);
         assert_eq!(router.total_inflight(), 0);

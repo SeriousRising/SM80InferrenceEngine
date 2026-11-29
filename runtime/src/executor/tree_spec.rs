@@ -80,6 +80,12 @@ pub struct MtpTreeConfig {
     pub enabled: bool,
     pub topology: MtpTreeTopology,
     pub branch_threshold: f32,
+    /// Opt-in Wave v16 (`--mtp-tree-single-graph`): draft `Fork5` via a single fused Layer-48
+    /// chain graph (`draft_count = 3`) + host root-sibling draw instead of 3 eager steps.
+    pub single_graph: bool,
+    /// Opt-in Wave v16 (`--mtp-tree-deep-sampled`): allow adaptive `Fork5` tree drafting on
+    /// sampled solo requests at deep context (`>= 32k`), keeping deep greedy on linear chains.
+    pub deep_sampled: bool,
 }
 
 impl Default for MtpTreeConfig {
@@ -88,6 +94,8 @@ impl Default for MtpTreeConfig {
             enabled: false,
             topology: MtpTreeTopology::Adaptive,
             branch_threshold: DEFAULT_TREE_BRANCH_THRESHOLD,
+            single_graph: false,
+            deep_sampled: false,
         }
     }
 }
@@ -664,6 +672,7 @@ mod tests {
             enabled: true,
             topology: MtpTreeTopology::Adaptive,
             branch_threshold: 0.80,
+            ..MtpTreeConfig::default()
         };
         let short_hi = TreeSpec::select_for_root(cfg, 128, 0.92, 7);
         assert!(short_hi.is_linear_chain());

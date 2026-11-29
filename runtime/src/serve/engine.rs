@@ -162,6 +162,12 @@ pub struct EngineConfig {
     /// which `adaptive` switches from linear chain to a branching tree at short context
     /// (default `0.80`; requires `--mtp-tree`).
     pub mtp_tree_branch_threshold: Option<f32>,
+    /// `--mtp-tree-single-graph` (Wave v16): draft `Fork5` via a single fused Layer-48
+    /// chain graph (`draft_count = 3`) + host root-sibling draw (requires `--mtp-tree`; default off).
+    pub mtp_tree_single_graph: bool,
+    /// `--mtp-tree-deep-sampled` (Wave v16): allow adaptive `Fork5` tree drafting on sampled
+    /// solo requests at deep context (`>= 32k`, requires `--mtp-tree`; default off).
+    pub mtp_tree_deep_sampled: bool,
     /// `--fast-ple-stage` (Unit P26v2): opt-in parallel PLE+embedding staging pool
     /// with 2-thread async speculative prefetching and parallel prefill `madvise`
     /// on rank 0 (default off).
@@ -288,6 +294,8 @@ impl Default for EngineConfig {
             mtp_tree: false,
             mtp_tree_topology: None,
             mtp_tree_branch_threshold: None,
+            mtp_tree_single_graph: false,
+            mtp_tree_deep_sampled: false,
             fast_ple_stage: false,
             inkling_full_graphs: false,
             inkling_serve_graphs: false,
@@ -618,10 +626,12 @@ impl EngineConfig {
             "--mtp-single-graph" => self.options.mtp_single_graph = true,
             "--mtp-batch-fast" => self.options.mtp_batch_fast = true,
             "--mtp-reuse-qsa-selection" => self.options.mtp_reuse_qsa_selection = true,
+            "--mtp-prefill-cache-only" => self.options.mtp_prefill_cache_only = true,
             "--cublaslt-autotune-startup" => self.options.cublaslt_autotune_startup = true,
             "--qwen-moe-m32-n256" => self.options.qwen_moe_m32_n256 = true,
             "--qwen-moe-fused-swiglu" => self.options.qwen_moe_fused_swiglu = true,
             "--qwen-moe-m8-grid4" => self.options.qwen_moe_m8_grid4 = true,
+            "--qwen-moe-m32-grid3" => self.options.qwen_moe_m32_grid3 = true,
             "--qwen-moe-m8-dp" => self.options.qwen_moe_m8_dp = true,
             "--qwen-moe-w2-dp" => self.options.qwen_moe_w2_dp = true,
             "--qwen-moe-w2-dp-batch" => self.options.qwen_moe_w2_dp_batch = true,
@@ -641,6 +651,8 @@ impl EngineConfig {
             "--adaptive-mtp" => self.adaptive_mtp = true,
             "--mtp-c1-adaptive-ema" => self.mtp_c1_adaptive_ema = true,
             "--mtp-tree" => self.mtp_tree = true,
+            "--mtp-tree-single-graph" => self.mtp_tree_single_graph = true,
+            "--mtp-tree-deep-sampled" => self.mtp_tree_deep_sampled = true,
             "--inkling-full-graphs" => self.inkling_full_graphs = true,
             "--inkling-serve-graphs" => self.inkling_serve_graphs = true,
             "--inkling-marlin-l1" => self.inkling_marlin_l1 = true,
@@ -758,6 +770,7 @@ impl EngineConfig {
             | "--adaptive-mtp-min-batch"
             | "--mtp-tree-topology"
             | "--mtp-tree-branch-threshold"
+            | "--batch-topk-splits"
             | "--draft-head"
             | "--draft-vocab"
             | "--draft-vocab-size"
@@ -962,6 +975,15 @@ impl EngineConfig {
                         .ok_or_else(|| {
                             "--mtp-tree-branch-threshold must be finite and in (0, 1]".to_owned()
                         })?,
+                )
+            }
+            "--batch-topk-splits" => {
+                self.options.batch_topk_splits_override = Some(
+                    value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| (1..=64).contains(n))
+                        .ok_or_else(|| "--batch-topk-splits must be in 1..=64".to_owned())?,
                 )
             }
             "--draft-head" => {
@@ -1644,6 +1666,22 @@ impl EngineConfig {
                 return Err("--qwen-moe-m8-grid4 requires --marlin-moe-fast".to_owned());
             }
         }
+        if self.options.qwen_moe_m32_grid3 {
+            if inkling2 {
+                return Err("--qwen-moe-m32-grid3 is for Qwen packages".to_owned());
+            }
+            if !self.options.marlin_moe_fast {
+                return Err("--qwen-moe-m32-grid3 requires --marlin-moe-fast".to_owned());
+            }
+        }
+        if self.options.mtp_prefill_cache_only {
+            if inkling2 {
+                return Err("--mtp-prefill-cache-only is for Qwen packages".to_owned());
+            }
+            if self.mtp == 0 {
+                return Err("--mtp-prefill-cache-only requires --mtp".to_owned());
+            }
+        }
         if self.options.qwen_moe_m8_dp {
             if inkling2 {
                 return Err("--qwen-moe-m8-dp is for Qwen packages".to_owned());
@@ -1988,6 +2026,12 @@ impl EngineConfig {
         if !self.mtp_tree && self.mtp_tree_branch_threshold.is_some() {
             return Err("--mtp-tree-branch-threshold requires --mtp-tree".to_owned());
         }
+        if !self.mtp_tree && self.mtp_tree_single_graph {
+            return Err("--mtp-tree-single-graph requires --mtp-tree".to_owned());
+        }
+        if !self.mtp_tree && self.mtp_tree_deep_sampled {
+            return Err("--mtp-tree-deep-sampled requires --mtp-tree".to_owned());
+        }
         if self.mtp_tree {
             if inkling2 {
                 return Err("--mtp-tree is not supported for Inkling2/DSpark".to_owned());
@@ -2007,6 +2051,8 @@ impl EngineConfig {
                 branch_threshold: self
                     .mtp_tree_branch_threshold
                     .unwrap_or(DEFAULT_TREE_BRANCH_THRESHOLD),
+                single_graph: self.mtp_tree_single_graph,
+                deep_sampled: self.mtp_tree_deep_sampled,
             };
             tree_cfg.validate().map_err(|e| e.to_string())?;
             self.options.mtp_tree = tree_cfg;
@@ -2845,6 +2891,7 @@ fn mtp_drafter_options(
         mtp_single_graph: batched_drafter && config.options.mtp_single_graph,
         mtp_batch_fast: batched_drafter && config.options.mtp_batch_fast,
         mtp_reuse_qsa_selection: batched_drafter && config.options.mtp_reuse_qsa_selection,
+        mtp_prefill_cache_only: config.options.mtp_prefill_cache_only,
         mtp_tree: if batched_drafter {
             config.options.mtp_tree
         } else {
@@ -2948,6 +2995,7 @@ fn load_engine_with(
         mtp_single_graph: false,
         mtp_batch_fast: false,
         mtp_reuse_qsa_selection: false,
+        mtp_prefill_cache_only: false,
         mtp_tree: if batched_drafter {
             config.options.mtp_tree
         } else {
@@ -3013,6 +3061,7 @@ fn load_engine_with(
                 mtp_single_graph: false,
                 mtp_batch_fast: false,
                 mtp_reuse_qsa_selection: false,
+                mtp_prefill_cache_only: false,
                 mtp_tree: if batched_drafter {
                     config.options.mtp_tree
                 } else {
@@ -4860,14 +4909,14 @@ fn normalize_verify_batch<'a>(
 }
 
 /// Pure gating helper for routing solo `c1` rounds directly to `mtp_round_with_stop`
-/// when `--mtp-tree` and `--pp-pipeline-mtp` are both active.
+/// when `--pp-pipeline-mtp` is active and there is no second group or pending staged group.
 fn should_bypass_pipeline_for_solo_tree(
-    mtp_tree_enabled: bool,
+    _mtp_tree_enabled: bool,
     has_pending: bool,
     inputs_len: usize,
     live_slots: usize,
 ) -> bool {
-    mtp_tree_enabled && !has_pending && inputs_len == 1 && live_slots <= 1
+    !has_pending && inputs_len == 1 && live_slots <= 1
 }
 
 impl BatchedMtpBackend {
@@ -5184,9 +5233,12 @@ impl BatchedMtpBackend {
             MtpTreeTopology::Chain => false,
             MtpTreeTopology::Adaptive => {
                 // At deep context (`>= 32k`), `v14`'s `--mtp-c1-deep-drafts 4` already hits
-                // `M = 5` with a single-graph 1.53 ms draft; keep deep context on that path.
+                // `M = 5` with a single-graph 1.53 ms draft; keep deep greedy on that path,
+                // and allow deep sampled `Fork5` when opt-in `--mtp-tree-deep-sampled` is on.
                 if self.solo_slot_position(Some(slot_idx))
                     >= crate::executor::tree_spec::TREE_DEEP_CONTEXT_THRESHOLD
+                    && (!self.mtp_tree.deep_sampled
+                        || self.generator.slot_sampling(slot.target).is_none())
                 {
                     return false;
                 }
@@ -5869,8 +5921,11 @@ impl BatchBackend for BatchedMtpBackend {
                 let mut next_drafts = Vec::new();
                 let mut deferred_commit_r0_seconds = 0.0f64;
                 if needs_draft {
+                    if let Some(ev) = self.generator.take_rank1_streams_compact_event() {
+                        self.drafter.wait_stream_event_raw(ev).map_err(internal)?;
+                    }
                     let prefetcher = self.generator.rank0_ple_prefetcher();
-                    if let Some(prefetcher) = &prefetcher {
+                    let prefetch_ctx_bonus = if let Some(prefetcher) = &prefetcher {
                         let next_ctx = self
                             .generator
                             .rank0_ngram_context(slot.target)
@@ -5880,7 +5935,24 @@ impl BatchBackend for BatchedMtpBackend {
                             context: next_ctx.to_vec(),
                             tokens: vec![bonus],
                         }]);
-                    }
+                        Some((next_ctx, bonus))
+                    } else {
+                        None
+                    };
+                    let mut on_tree_draft =
+                        |_req: crate::executor::Request, branch_drafts: &[i32]| {
+                            if let (Some(prefetcher), Some((next_ctx, bonus))) =
+                                (&prefetcher, prefetch_ctx_bonus)
+                            {
+                                let mut tokens = Vec::with_capacity(1 + branch_drafts.len());
+                                tokens.push(bonus);
+                                tokens.extend(branch_drafts.iter().map(|&id| i64::from(id)));
+                                prefetcher.prefetch_async(vec![PrefetchRequest {
+                                    context: next_ctx.to_vec(),
+                                    tokens,
+                                }]);
+                            }
+                        };
                     let draft_as_tree = self.live_slots <= 1
                         && !draft_stop.forbid_tree_verify
                         && self.should_draft_tree(*slot);
@@ -5900,7 +5972,7 @@ impl BatchBackend for BatchedMtpBackend {
                             &emitted_i64,
                             multi,
                             draft_count,
-                            &mut |_, _| {},
+                            &mut on_tree_draft,
                             &mut flush_r0,
                         );
                         let tail_flush = self.generator.flush_deferred_rank0_commit();
@@ -5932,7 +6004,7 @@ impl BatchBackend for BatchedMtpBackend {
                                 verify_multi: multi,
                             }],
                             draft_count,
-                            &mut |_, _| {},
+                            &mut on_tree_draft,
                             &mut flush_r0,
                         );
                         let tail_flush = self.generator.flush_deferred_rank0_commit();
@@ -6065,7 +6137,8 @@ impl BatchBackend for BatchedMtpBackend {
                 let slot = effective_inputs[0].0;
                 let slot_idx = slot.target.rank0.slot_index();
                 let outcome = &verified[0];
-                if let Some(prefetcher) = self.generator.rank0_ple_prefetcher() {
+                let prefetcher = self.generator.rank0_ple_prefetcher();
+                let prefetch_ctx_bonus = if let Some(prefetcher) = &prefetcher {
                     let next_ctx = self
                         .generator
                         .rank0_ngram_context(slot.target)
@@ -6075,7 +6148,23 @@ impl BatchBackend for BatchedMtpBackend {
                         context: next_ctx.to_vec(),
                         tokens: vec![bonus],
                     }]);
-                }
+                    Some((next_ctx, bonus))
+                } else {
+                    None
+                };
+                let mut on_tree_draft = |_req: crate::executor::Request, branch_drafts: &[i32]| {
+                    if let (Some(prefetcher), Some((next_ctx, bonus))) =
+                        (&prefetcher, prefetch_ctx_bonus)
+                    {
+                        let mut tokens = Vec::with_capacity(1 + branch_drafts.len());
+                        tokens.push(bonus);
+                        tokens.extend(branch_drafts.iter().map(|&id| i64::from(id)));
+                        prefetcher.prefetch_async(vec![PrefetchRequest {
+                            context: next_ctx.to_vec(),
+                            tokens,
+                        }]);
+                    }
+                };
                 let emitted_i64: Vec<i64> = outcome
                     .accepted
                     .emitted
@@ -6094,7 +6183,7 @@ impl BatchBackend for BatchedMtpBackend {
                     &emitted_i64,
                     multi_prefix,
                     draft_count,
-                    &mut |_, _| {},
+                    &mut on_tree_draft,
                     &mut flush_r0,
                 );
                 let tail_flush = self.generator.flush_deferred_rank0_commit();
@@ -20215,15 +20304,76 @@ mod tests {
 
     #[test]
     fn solo_tree_pipeline_bypass_transitions_cleanly() {
-        // Solo `c1` with `--mtp-tree` enabled and empty pipeline bypasses 2-group staging.
+        // Solo `c1` with empty pipeline bypasses 2-group staging unconditionally
+        // (both with and without `--mtp-tree`).
         assert!(should_bypass_pipeline_for_solo_tree(true, false, 1, 1));
-        // Disabled `--mtp-tree` never bypasses.
-        assert!(!should_bypass_pipeline_for_solo_tree(false, false, 1, 1));
+        assert!(should_bypass_pipeline_for_solo_tree(false, false, 1, 1));
         // Pending staged pipeline group (e.g. `c2 -> c1` drain) must finish before bypassing.
         assert!(!should_bypass_pipeline_for_solo_tree(true, true, 1, 1));
+        assert!(!should_bypass_pipeline_for_solo_tree(false, true, 1, 1));
         // Second live slot (`c1 -> c2` join, even while only 1 slot is decoding and peer prefills)
         // disables solo bypass so the pipeline handles the batch cleanly.
         assert!(!should_bypass_pipeline_for_solo_tree(true, false, 1, 2));
         assert!(!should_bypass_pipeline_for_solo_tree(true, false, 2, 2));
+    }
+
+    #[test]
+    fn v16_wave1b_cli_flags_default_off_and_validate() {
+        let defaults = EngineConfig::default();
+        assert!(!defaults.options.mtp_prefill_cache_only);
+        assert!(!defaults.options.qwen_moe_m32_grid3);
+        assert_eq!(defaults.options.batch_topk_splits_override, None);
+        assert!(!defaults.mtp_tree_single_graph);
+        assert!(!defaults.mtp_tree_deep_sampled);
+
+        let parse_cfg = |extra: &[&str]| -> Result<EngineConfig, String> {
+            let mut cfg = EngineConfig::default();
+            let mut iter = extra.iter().map(|s| (*s).to_owned());
+            while let Some(arg) = iter.next() {
+                if !cfg.apply(&arg, &mut iter)? {
+                    return Err(format!("unhandled {arg}"));
+                }
+            }
+            cfg.finish()?;
+            Ok(cfg)
+        };
+
+        assert!(parse_cfg(&["--mtp-prefill-cache-only"]).is_err());
+        assert!(parse_cfg(&["--qwen-moe-m32-grid3"]).is_err());
+        assert!(parse_cfg(&["--mtp-tree-single-graph"]).is_err());
+        assert!(parse_cfg(&["--mtp-tree-deep-sampled"]).is_err());
+        assert!(parse_cfg(&["--batch-topk-splits", "0"]).is_err());
+        assert!(parse_cfg(&["--batch-topk-splits", "65"]).is_err());
+
+        let full = parse_cfg(&[
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.pkg",
+            "--mtp-prefill-cache-only",
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-decode-fast",
+            "--qsa-cuda-select",
+            "--mtp-tree",
+            "--mtp-tree-single-graph",
+            "--mtp-tree-deep-sampled",
+            "--moe-backend",
+            "marlin",
+            "--marlin-moe-fast",
+            "--qwen-moe-m32-grid3",
+            "--batch-topk-splits",
+            "2",
+        ])
+        .unwrap();
+        assert!(full.options.mtp_prefill_cache_only);
+        assert!(full.options.qwen_moe_m32_grid3);
+        assert_eq!(full.options.batch_topk_splits_override, Some(2));
+        assert!(full.options.mtp_tree.single_graph);
+        assert!(full.options.mtp_tree.deep_sampled);
+        let drafter_opts = mtp_drafter_options(&full, None, None, true);
+        assert!(drafter_opts.mtp_prefill_cache_only);
+        assert!(drafter_opts.mtp_tree.single_graph);
+        assert!(drafter_opts.mtp_tree.deep_sampled);
     }
 }

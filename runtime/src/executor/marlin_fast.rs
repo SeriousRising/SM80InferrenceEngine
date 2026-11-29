@@ -100,6 +100,7 @@ pub(crate) struct MarlinFastBackend<'ctx> {
     dual_w13_global_scale: bool,
     pub(crate) prefer_m32_n256: bool,
     pub(crate) m8_grid4: bool,
+    pub(crate) m32_grid3: bool,
     pub(crate) m8_dp: bool,
     pub(crate) w2_dp: bool,
     pub(crate) w2_dp_batch: bool,
@@ -321,6 +322,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             dual_w13_global_scale,
             prefer_m32_n256: false,
             m8_grid4: false,
+            m32_grid3: false,
             m8_dp: false,
             w2_dp: false,
             w2_dp_batch: false,
@@ -715,6 +717,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             prob_k >= 2560 && prob_m >= 64
         };
         let max_ctas_per_sm = match (single_k_warp, large_prefill) {
+            (true, true) if self.m32_grid3 && config.spec.constexprs["MOE_BLOCK_SIZE"] == 32 => 3,
             (true, true) => 2,
             // Wave Q23a (`--qwen-moe-m8-grid4`): silicon-proven on SM80 CMP 170HX,
             // `marlin_nvfp4_fast_m8_k64_n256_t128_s3[_swiglu]` fits 4 CTAs/SM (`grid = sms * 4`),
@@ -1990,5 +1993,32 @@ mod tests {
             "marlin_nvfp4_fast_m8_k64_n256_t128_s3_swiglu"
         );
         assert_eq!(launch.grid, sms * 4);
+    }
+
+    #[test]
+    fn qwen_moe_m32_grid3_lifts_large_prefill_to_three_ctas_per_sm() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let sms = ctx.multi_processor_count().unwrap() as u32;
+        let pack = TempDir::new("m32-grid3");
+        write_mock_qwen_swiglu_pack(&pack.0);
+        let mut backend = MarlinFastBackend::load(&ctx, &pack.0, Some("auto")).unwrap();
+        backend.prefer_m32_n256 = true;
+        // Ensure M32 n256_t128_s3 fits 3 CTAs/SM in registers (<= 160) & smem.
+        for cfg in &mut backend.gemms {
+            if cfg.spec.constexprs.get("MOE_BLOCK_SIZE") == Some(&32) {
+                cfg.registers = 152;
+            }
+        }
+        let off = backend
+            .select_for_experts_with_swiglu(256, 1280, 2560, 10, 512, 32, true)
+            .unwrap();
+        assert_eq!(off.grid, sms * 2);
+
+        backend.m32_grid3 = true;
+        let on = backend
+            .select_for_experts_with_swiglu(256, 1280, 2560, 10, 512, 32, true)
+            .unwrap();
+        assert_eq!(on.grid, sms * 3);
     }
 }

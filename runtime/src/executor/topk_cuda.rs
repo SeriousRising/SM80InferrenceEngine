@@ -39,7 +39,7 @@ const TOPK20_KERNEL_NAMES: [&str; 2] = [SPLIT20_KERNEL, MERGE20_KERNEL];
 const PENALIZED_TOPK20_KERNEL_NAMES: [&str; 2] =
     [SPLIT20_PENALIZED_KERNEL, MERGE20_PENALIZED_KERNEL];
 const ARGMAX_KERNEL_NAMES: [&str; 2] = [ARGMAX_SPLIT_KERNEL, ARGMAX_MERGE_KERNEL];
-const MAX_SPLITS: usize = 64;
+pub(crate) const MAX_SPLITS: usize = 64;
 
 const SPLIT_ARGS: &[(&str, &str)] = &[
     ("logits_ptr", "*bf16"),
@@ -358,13 +358,27 @@ impl<'ctx> TopkCudaBackend<'ctx> {
     /// Wave P4b (`--fast-batch-topk`): adaptive Split-V factor for `M = 1..=64`
     /// targeting `~64..160` CTAs on 74 SMs across `lm_argmax` and
     /// `lm_topk20_penalized_batch_split_cuda`.
+    #[cfg(test)]
     pub fn batch_splits_for_step(tokens: u32, vocab_rows: usize) -> Option<u32> {
+        Self::batch_splits_for_step_with_override(tokens, vocab_rows, None)
+    }
+
+    /// Wave v16 (`--batch-topk-splits N`): same as [`Self::batch_splits_for_step`]
+    /// with an optional explicit split count override in `1..=MAX_SPLITS`.
+    pub fn batch_splits_for_step_with_override(
+        tokens: u32,
+        vocab_rows: usize,
+        splits_override: Option<u32>,
+    ) -> Option<u32> {
         if tokens == 0
             || tokens > MAX_BATCH_TOPK_ROWS as u32
             || vocab_rows == 0
             || vocab_rows > MAX_SPLITS * 4096
         {
             return None;
+        }
+        if let Some(custom) = splits_override {
+            return (1..=MAX_SPLITS as u32).contains(&custom).then_some(custom);
         }
         let splits = match tokens {
             1 => {
@@ -1510,6 +1524,18 @@ mod tests {
         assert_eq!(TopkCudaBackend::batch_splits_for_step(40, 248_320), Some(4));
         assert_eq!(TopkCudaBackend::batch_splits_for_step(64, 248_320), Some(2));
         assert_eq!(TopkCudaBackend::batch_splits_for_step(65, 248_320), None);
+        assert_eq!(
+            TopkCudaBackend::batch_splits_for_step_with_override(32, 248_320, Some(2)),
+            Some(2)
+        );
+        assert_eq!(
+            TopkCudaBackend::batch_splits_for_step_with_override(32, 248_320, Some(0)),
+            None
+        );
+        assert_eq!(
+            TopkCudaBackend::batch_splits_for_step_with_override(32, 248_320, Some(65)),
+            None
+        );
 
         // Batch penalized split without merge must be rejected.
         let incomplete = TempDir::new();

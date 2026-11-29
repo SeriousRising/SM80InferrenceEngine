@@ -1094,28 +1094,37 @@ impl<'a> ExecutionPackage<'a> {
                 .map(|provenance| provenance.tensor.as_str()),
             "provenance",
         )?;
-        for provenance in &self.manifest.provenance {
-            if !self
-                .manifest
-                .tensors
-                .iter()
-                .any(|tensor| tensor.name == provenance.tensor)
-                && !self
-                    .manifest
+        let all_tensors: HashSet<&str> = self
+            .manifest
+            .tensors
+            .iter()
+            .map(|tensor| tensor.name.as_str())
+            .chain(
+                self.manifest
                     .host_tensors
                     .iter()
-                    .any(|tensor| tensor.name == provenance.tensor)
-                && !self
-                    .manifest
+                    .map(|tensor| tensor.name.as_str()),
+            )
+            .chain(
+                self.manifest
                     .device_tensors
                     .iter()
-                    .any(|tensor| tensor.name == provenance.tensor)
-            {
+                    .map(|tensor| tensor.name.as_str()),
+            )
+            .collect();
+        for provenance in &self.manifest.provenance {
+            if !all_tensors.contains(provenance.tensor.as_str()) {
                 return Err(PackageError::UnknownProvenanceTensor(
                     provenance.tensor.clone(),
                 ));
             }
         }
+        let provenance_tensors: HashSet<&str> = self
+            .manifest
+            .provenance
+            .iter()
+            .map(|provenance| provenance.tensor.as_str())
+            .collect();
         for name in self
             .manifest
             .tensors
@@ -1129,12 +1138,7 @@ impl<'a> ExecutionPackage<'a> {
                     .map(|tensor| &tensor.name),
             )
         {
-            if !self
-                .manifest
-                .provenance
-                .iter()
-                .any(|provenance| &provenance.tensor == name)
-            {
+            if !provenance_tensors.contains(name.as_str()) {
                 return Err(PackageError::MissingProvenance(name.clone()));
             }
         }

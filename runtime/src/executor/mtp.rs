@@ -2691,6 +2691,11 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
     /// 3. If branching, expands root `0`'s children from the absorb Top-K and runs one parallel
     ///    frontier step (`step_mtp_tree_frontier`) per remaining internal depth level, returning
     ///    `(drafts, tree, Some(tree_proposals))`.
+    /// Orders the drafter's GPU-1 CUDA stream after a raw `CUevent` recorded on Rank 1's stream.
+    pub(crate) fn wait_stream_event_raw(&self, event: usize) -> Result<(), ExecutorError> {
+        self.executor.wait_stream_event_raw(event)
+    }
+
     pub fn draft_tree_round_with_hooks(
         &mut self,
         request: Request,
@@ -2707,7 +2712,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         ),
         ExecutorError,
     > {
-        use super::tree_spec::{MAX_TREE_NODES, TreeProposals, TreeSpec};
+        use super::tree_spec::{MAX_TREE_NODES, MtpTreeTopology, TreeProposals, TreeSpec};
 
         let config = self.executor.mtp_tree_config();
         if !config.enabled {
@@ -2728,6 +2733,138 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         }
 
         let slot_index = request.slot_index();
+        let base_before_absorb = self.base_positions[slot_index];
+        let planned_new_base_pos = base_before_absorb + accepted_tokens.len() as i64;
+        let planned_next_root_pos = (planned_new_base_pos + 1).max(0) as usize;
+        let planned_max_nodes_room = self
+            .executor
+            .max_context_limit()
+            .map_or(MAX_TREE_NODES, |max_ctx| {
+                max_ctx
+                    .saturating_sub(planned_next_root_pos)
+                    .min(MAX_TREE_NODES)
+            })
+            .min(self.executor.max_decode_tokens());
+        let planned_capped_linear =
+            linear_draft_count.min(planned_max_nodes_room.saturating_sub(1).max(1));
+        let planned_candidate_tree = match config.topology {
+            MtpTreeTopology::Adaptive => TreeSpec::select_for_adaptive_tree(planned_next_root_pos),
+            MtpTreeTopology::Chain => TreeSpec::chain(planned_capped_linear + 1),
+            other => TreeSpec::preset(other),
+        };
+        let planned_tree = if planned_max_nodes_room < planned_candidate_tree.len {
+            TreeSpec::chain(planned_capped_linear + 1)
+        } else {
+            planned_candidate_tree
+        };
+
+        // Wave v16 (`--mtp-tree-single-graph`): `Fork5` (`[-1, 0, 1, 2, 0]`) only runs
+        // linear nodes `0 -> 1 -> 2 -> 3` through Layer 48 (`draft_count = 3`) and draws
+        // leaf node `4` from root `0`'s Top-K on host (`Stream::Draft` and `Stream::TreeDraft(0)`
+        // share the exact same salt), replacing 3 eager steps + 3 host syncs with 1 graph + 1 sync.
+        if config.single_graph
+            && planned_tree == TreeSpec::preset(MtpTreeTopology::Fork5)
+            && self.executor.mtp_single_graph_active()
+        {
+            self.executor.rewind(request, base_before_absorb)?;
+            self.proposals[slot_index].clear();
+            let glue_started = Instant::now();
+            let normed_embed_bf16 = self.glue.normed_embed(accepted_tokens)?;
+            let glue_seconds = glue_started.elapsed().as_secs_f64();
+            if let Some(round) = self
+                .executor
+                .step_mtp_absorb_and_chain_single_graph_with_root_topk(
+                    request,
+                    accepted_tokens.len(),
+                    normed_embed_bf16,
+                    MtpHidden::Device(verify_multi),
+                    3,
+                    glue_seconds,
+                    on_post_launch,
+                )?
+            {
+                self.base_positions[slot_index] = planned_new_base_pos;
+                self.round_phases += round.phases;
+                let sampling = self
+                    .executor
+                    .slot_sampling(request)
+                    .unwrap_or(Sampling::GREEDY);
+                let root_sample_pos = (planned_new_base_pos + 2) as u64;
+                if let Some((root_logits, root_ids)) = round.root_topk {
+                    let root_props = super::sample::draft_tree_children(
+                        &root_logits,
+                        &root_ids,
+                        &sampling,
+                        root_sample_pos,
+                        2,
+                    );
+                    if root_props.len() == 2
+                        && round.drafts.len() == 3
+                        && root_props[0].token == round.drafts[0]
+                    {
+                        if round.is_sampled && round.proposals.len() == 3 {
+                            let drafts = vec![
+                                round.drafts[0],
+                                round.drafts[1],
+                                round.drafts[2],
+                                root_props[1].token,
+                            ];
+                            on_draft(request, &drafts[..3]);
+                            on_draft(request, &drafts[3..4]);
+                            let tree_proposals = TreeProposals {
+                                tree: planned_tree,
+                                proposals: vec![
+                                    None,
+                                    Some(root_props[0].clone()),
+                                    Some(round.proposals[1].clone()),
+                                    Some(round.proposals[2].clone()),
+                                    Some(root_props[1].clone()),
+                                ],
+                            };
+                            return Ok((drafts, planned_tree, Some(tree_proposals)));
+                        }
+                        if !round.is_sampled {
+                            let drafts = vec![
+                                round.drafts[0],
+                                round.drafts[1],
+                                round.drafts[2],
+                                root_props[1].token,
+                            ];
+                            on_draft(request, &drafts[..3]);
+                            on_draft(request, &drafts[3..4]);
+                            let prop2 = Proposal {
+                                position: root_sample_pos + 1,
+                                token: round.drafts[1],
+                                q: vec![(round.drafts[1], 1.0)],
+                            };
+                            let prop3 = Proposal {
+                                position: root_sample_pos + 2,
+                                token: round.drafts[2],
+                                q: vec![(round.drafts[2], 1.0)],
+                            };
+                            let tree_proposals = TreeProposals {
+                                tree: planned_tree,
+                                proposals: vec![
+                                    None,
+                                    Some(root_props[0].clone()),
+                                    Some(prop2),
+                                    Some(prop3),
+                                    Some(root_props[1].clone()),
+                                ],
+                            };
+                            return Ok((drafts, planned_tree, Some(tree_proposals)));
+                        }
+                    }
+                }
+                // Degenerate vocab or GPU/CPU tie-break mismatch: fall back losslessly to
+                // the linear chain already drafted in this single-graph round.
+                self.proposals[slot_index] = round.proposals;
+                on_draft(request, &round.drafts);
+                let chain_tree = TreeSpec::chain(round.drafts.len() + 1);
+                return Ok((round.drafts, chain_tree, None));
+            }
+        }
+
         let prev_conf = self.executor.draft_confidence_enabled();
         self.executor.set_draft_confidence(true)?;
         let single_row_head = accepted_tokens.len() > 1;
@@ -2834,6 +2971,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         for (&child_idx, prop) in root_children.iter().zip(root_props) {
             node_tokens[child_idx] = prop.token;
             node_proposals[child_idx] = Some(prop);
+            on_draft(request, &[node_tokens[child_idx]]);
         }
 
         let drafter_base_len = (new_base_pos + 1) as i32;
@@ -2895,6 +3033,13 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 for (&c, prop) in children.iter().zip(child_props) {
                     node_tokens[c] = prop.token;
                     node_proposals[c] = Some(prop);
+                    let path_drafts: Vec<i32> = tree
+                        .path_to(c)
+                        .into_iter()
+                        .skip(1)
+                        .map(|n| node_tokens[n])
+                        .collect();
+                    on_draft(request, &path_drafts);
                 }
             }
             if !expanded_ok {
@@ -2925,7 +3070,6 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         }
 
         let drafts = node_tokens[1..tree.len].to_vec();
-        on_draft(request, &drafts);
         let tree_proposals = TreeProposals {
             tree,
             proposals: node_proposals,

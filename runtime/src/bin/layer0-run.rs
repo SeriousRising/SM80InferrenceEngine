@@ -276,6 +276,14 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.qwen_moe_m8_grid4 = true;
             continue;
         }
+        if argument == "--qwen-moe-m32-grid3" {
+            options.qwen_moe_m32_grid3 = true;
+            continue;
+        }
+        if argument == "--mtp-prefill-cache-only" {
+            options.mtp_prefill_cache_only = true;
+            continue;
+        }
         if argument == "--qwen-moe-m8-dp" {
             options.qwen_moe_m8_dp = true;
             continue;
@@ -378,6 +386,15 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
                     .map_err(|_| "--bench must be a nonnegative integer".to_owned())?
             }
             "--timing-json" => timing_json = Some(PathBuf::from(value)),
+            "--batch-topk-splits" => {
+                options.batch_topk_splits_override = Some(
+                    value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| (1..=64).contains(n))
+                        .ok_or_else(|| "--batch-topk-splits must be in 1..=64".to_owned())?,
+                );
+            }
             "--gemm" => gemm = value,
             "--hc-kernels" => options.hc_kernels = HcKernels::parse(&value)?,
             "--gdn-kernels" => options.gdn_kernels = GdnKernels::parse(&value)?,
@@ -593,6 +610,9 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     }
     if options.qwen_moe_m8_grid4 && !options.marlin_moe_fast {
         return Err("--qwen-moe-m8-grid4 requires --marlin-moe-fast".to_owned());
+    }
+    if options.qwen_moe_m32_grid3 && !options.marlin_moe_fast {
+        return Err("--qwen-moe-m32-grid3 requires --marlin-moe-fast".to_owned());
     }
     if options.qwen_moe_m8_dp {
         if !options.marlin_moe_fast {

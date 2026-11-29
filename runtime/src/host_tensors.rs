@@ -704,7 +704,7 @@ impl VerifiedHostCache {
 }
 
 pub struct HostTensors {
-    mappings: Vec<Mapping>,
+    mappings: Vec<Option<Mapping>>,
     files: Vec<File>,
     paths: Vec<PathBuf>,
     host_file_flags: Vec<bool>,
@@ -774,22 +774,46 @@ impl HostTensors {
                 .collect();
             device_tensors.insert(descriptor.name.clone(), (descriptor.clone(), indices));
         }
+        let host_files: std::collections::HashSet<usize> =
+            tensors.values().map(|(_, index)| *index).collect();
         let mut mappings = Vec::with_capacity(files.len());
+        let mut file_lengths = Vec::with_capacity(files.len());
         let mut sources = Vec::with_capacity(files.len());
         let mut paths = Vec::with_capacity(files.len());
-        for file in &files {
+        for (index, file) in files.iter().enumerate() {
             let path = directory.join(file);
-            let (mapping, source) = Mapping::open(&path).map_err(|source| HostTensorError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            mappings.push(mapping);
-            sources.push(source);
+            if host_files.contains(&index) {
+                let (mapping, source) =
+                    Mapping::open(&path).map_err(|source| HostTensorError::Io {
+                        path: path.clone(),
+                        source,
+                    })?;
+                file_lengths.push(mapping.length as u64);
+                mappings.push(Some(mapping));
+                sources.push(source);
+            } else {
+                // Device-only safetensors shards are read exclusively with `pread`;
+                // skip `mmap()` / `munmap()` VMA setup on startup.
+                let source = File::open(&path).map_err(|source| HostTensorError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                let length = source
+                    .metadata()
+                    .map_err(|source| HostTensorError::Io {
+                        path: path.clone(),
+                        source,
+                    })?
+                    .len();
+                file_lengths.push(length);
+                mappings.push(None);
+                sources.push(source);
+            }
             paths.push(path);
         }
         for (descriptor, index) in tensors.values() {
             let end = descriptor.offset.checked_add(descriptor.byte_length);
-            if end.is_none_or(|end| end > mappings[*index].length as u64) {
+            if end.is_none_or(|end| end > file_lengths[*index]) {
                 return Err(HostTensorError::Package(PackageError::TensorOutOfBounds(
                     descriptor.name.clone(),
                 )));
@@ -798,7 +822,7 @@ impl HostTensors {
         for (descriptor, indices) in device_tensors.values() {
             for (range, &index) in descriptor.ranges.iter().zip(indices) {
                 let end = range.offset.checked_add(range.byte_length);
-                if end.is_none_or(|end| end > mappings[index].length as u64) {
+                if end.is_none_or(|end| end > file_lengths[index]) {
                     return Err(HostTensorError::Package(PackageError::TensorOutOfBounds(
                         descriptor.name.clone(),
                     )));
@@ -852,13 +876,18 @@ impl HostTensors {
             uncached_files.insert(*index);
             work.push((
                 descriptor.name.as_str(),
-                &mappings[*index].bytes()[start..end],
+                &mappings[*index]
+                    .as_ref()
+                    .expect("host tensor file is mapped")
+                    .bytes()[start..end],
                 &descriptor.sha256,
                 key,
             ));
         }
         for &index in &uncached_files {
-            mappings[index].advise(MADV_SEQUENTIAL);
+            if let Some(mapping) = mappings[index].as_ref() {
+                mapping.advise(MADV_SEQUENTIAL);
+            }
         }
         let (uncached_mismatch, verified_entries) = if work.is_empty() {
             (None, Vec::new())
@@ -961,19 +990,18 @@ impl HostTensors {
         // PLE shards, the embedding shard) are read by scattered row
         // lookups: MADV_RANDOM stops readahead from amplifying each row
         // fault into a large speculative read that also evicts other
-        // rows. Device-range files are read with `pread`, not through
-        // these mappings, so their advice only matters during the hash.
-        let host_files: std::collections::HashSet<usize> =
-            tensors.values().map(|(_, index)| *index).collect();
+        // rows. Device-only shards are not mapped at all (`pread` only).
         let host_file_flags: Vec<bool> = (0..mappings.len())
             .map(|index| host_files.contains(&index))
             .collect();
         for (index, mapping) in mappings.iter().enumerate() {
-            mapping.advise(if host_file_flags[index] || device_descriptors.is_empty() {
-                MADV_RANDOM
-            } else {
-                MADV_SEQUENTIAL
-            });
+            if let Some(mapping) = mapping {
+                mapping.advise(if host_file_flags[index] || device_descriptors.is_empty() {
+                    MADV_RANDOM
+                } else {
+                    MADV_SEQUENTIAL
+                });
+            }
         }
         Ok(Self {
             mappings,
@@ -989,7 +1017,13 @@ impl HostTensors {
         self.tensors.get(name).map(|(descriptor, index)| {
             let start = descriptor.offset as usize;
             let end = start + descriptor.byte_length as usize;
-            (descriptor, &self.mappings[*index].bytes()[start..end])
+            (
+                descriptor,
+                &self.mappings[*index]
+                    .as_ref()
+                    .expect("host tensor file is mapped")
+                    .bytes()[start..end],
+            )
         })
     }
 
@@ -1007,7 +1041,10 @@ impl HostTensors {
 
     #[inline]
     pub fn bytes_at(&self, tensor: HostTensorRef) -> &[u8] {
-        &self.mappings[tensor.mapping].bytes()[tensor.start..tensor.end]
+        &self.mappings[tensor.mapping]
+            .as_ref()
+            .expect("host tensor file is mapped")
+            .bytes()[tensor.start..tensor.end]
     }
 
     pub fn device(

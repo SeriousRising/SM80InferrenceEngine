@@ -3236,6 +3236,17 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         self.rank1.set_skip_prefill_lm_head(skip);
     }
 
+    /// Consumes any pending Rank-1 `streams_a` compaction event recorded by `commit_tree`
+    /// so the GPU-1 MTP drafter stream can wait on it without a host CPU sync.
+    pub(crate) fn take_rank1_streams_compact_event(&self) -> Option<usize> {
+        self.rank1.take_tree_streams_compact_event()
+    }
+
+    /// Active sampling configuration for `request`, or `None` when decoding greedily.
+    pub fn slot_sampling(&self, request: BatchedRequest) -> Option<super::sample::Sampling> {
+        self.rank1.slot_sampling(request.rank1)
+    }
+
     /// Runs one prefill chunk of `request` on both ranks and commits
     /// every token; returns the greedy token after the chunk's last
     /// token. Chunks above `MAX_TOKENS` rows take the executor's

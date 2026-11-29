@@ -870,17 +870,17 @@ impl DetokState {
     }
 
     /// `deliver` for a step's tokens, `ids[from..]`. The step in which
-    /// the reasoning closes gets its tokens counted: the tag token is
-    /// the first of the step with which the window decodes to text
-    /// holding the marked tag. Nothing here knows the token's id.
+    /// the reasoning closes gets its tokens counted: O(1) via `qwen_think_close_id`
+    /// when known, with a fallback window decode scan that propagates tokenizer errors.
     fn deliver_step(
         &mut self,
         tokenizer: &mut dyn Tokenizer,
         inkling2_ids: Option<&inkling2::Inkling2TokenIds>,
+        qwen_think_close_id: Option<i32>,
         text: String,
         window: usize,
         from: usize,
-    ) -> bool {
+    ) -> Result<bool, TokenizerError> {
         let format = self
             .reply
             .as_ref()
@@ -897,11 +897,23 @@ impl DetokState {
         match format {
             ReplyFormat::Qwen => {
                 if was_reasoning && !is_reasoning {
-                    let closed = (from + 1..=self.ids.len()).find(|end| {
-                        self.detokenizer
-                            .decode_timed(tokenizer, &self.ids[window..*end])
-                            .is_ok_and(|text| text.contains(thinking::CLOSE))
-                    });
+                    let closed = if let Some(close_id) = qwen_think_close_id
+                        && let Some(rel) = self.ids[from..].iter().position(|&tok| tok == close_id)
+                    {
+                        Some(from + rel + 1)
+                    } else {
+                        let mut found = None;
+                        for end in from + 1..=self.ids.len() {
+                            let decoded = self
+                                .detokenizer
+                                .decode_timed(tokenizer, &self.ids[window..end])?;
+                            if decoded.contains(thinking::CLOSE) {
+                                found = Some(end);
+                                break;
+                            }
+                        }
+                        found
+                    };
                     if let Some(reply) = &mut self.reply {
                         reply.reasoning_tokens = closed;
                     }
@@ -927,7 +939,7 @@ impl DetokState {
                 }
             }
         }
-        delivered
+        Ok(delivered)
     }
 
     /// Applies decoded text to `reply` without sending intermediate delta events
@@ -956,24 +968,24 @@ impl DetokState {
         tokenizer: &mut dyn Tokenizer,
         inkling2_ids: Option<&inkling2::Inkling2TokenIds>,
         qwen_think_close_id: Option<i32>,
-    ) {
+    ) -> Result<(), TokenizerError> {
         let Some(reply) = &mut self.reply else {
-            return;
+            return Ok(());
         };
         match reply.stream.format() {
             ReplyFormat::Qwen => {
                 if !reply.thinking {
-                    return;
+                    return Ok(());
                 }
                 if !reply.stream.answering() {
                     reply.reasoning_tokens = Some(self.completion_tokens);
-                    return;
+                    return Ok(());
                 }
                 if let Some(close_id) = qwen_think_close_id
                     && let Some(pos) = self.ids.iter().position(|&tok| tok == close_id)
                 {
                     reply.reasoning_tokens = Some(pos + 1);
-                    return;
+                    return Ok(());
                 }
                 // Fallback when the tokenizer does not expose `</think>` via `token_ids`:
                 // binary search for the earliest prefix whose decode contains `thinking::CLOSE`.
@@ -982,11 +994,8 @@ impl DetokState {
                 let mut found = None;
                 while lo <= hi {
                     let mid = lo + (hi - lo) / 2;
-                    let has_close = self
-                        .detokenizer
-                        .decode_timed(tokenizer, &self.ids[..mid])
-                        .is_ok_and(|decoded| decoded.contains(thinking::CLOSE));
-                    if has_close {
+                    let decoded = self.detokenizer.decode_timed(tokenizer, &self.ids[..mid])?;
+                    if decoded.contains(thinking::CLOSE) {
                         found = Some(mid);
                         hi = mid - 1;
                     } else {
@@ -1016,6 +1025,7 @@ impl DetokState {
                 }
             }
         }
+        Ok(())
     }
 
     fn log(&self, status: &str) {
@@ -1078,7 +1088,20 @@ fn run_detok_loop(
     let mut states: HashMap<u64, DetokState> = HashMap::new();
     let mut inkling2_ids: Option<Option<inkling2::Inkling2TokenIds>> = None;
     let mut qwen_think_close_id: Option<Option<i32>> = None;
-    for message in rx {
+    let mut pending: VecDeque<DetokMsg> = VecDeque::new();
+    loop {
+        if pending.is_empty() {
+            match rx.recv() {
+                Ok(msg) => pending.push_back(msg),
+                Err(_) => break,
+            }
+        }
+        while let Ok(msg) = rx.try_recv() {
+            pending.push_back(msg);
+        }
+        let Some(message) = pending.pop_front() else {
+            break;
+        };
         match message {
             DetokMsg::Register {
                 id,
@@ -1095,12 +1118,7 @@ fn run_detok_loop(
                 if reply_format == ReplyFormat::Inkling2 && inkling2_ids.is_none() {
                     inkling2_ids = Some(inkling2::Inkling2TokenIds::resolve(tokenizer));
                 }
-                if reply_format == ReplyFormat::Qwen
-                    && thinking
-                    && fast_detok
-                    && !stream
-                    && qwen_think_close_id.is_none()
-                {
+                if reply_format == ReplyFormat::Qwen && thinking && qwen_think_close_id.is_none() {
                     qwen_think_close_id =
                         Some(thinking::close_id_for(ReplyFormat::Qwen, tokenizer).ok());
                 }
@@ -1130,12 +1148,43 @@ fn run_detok_loop(
                     },
                 );
             }
-            DetokMsg::Tokens { id, tokens } => {
+            DetokMsg::Tokens { id, mut tokens } => {
                 // Unknown ids already reached a terminal state here
                 // (failed or disconnected); never resurrect them.
                 let Some(state) = states.get_mut(&id) else {
                     continue;
                 };
+                // Coalesce additional already-queued `Tokens` messages for this same
+                // request up to its first non-`Tokens` control message while keeping
+                // the active `WindowDetokenizer` slice within `DETOK_WINDOW_MAX + 1`.
+                let max_total_len = state.detokenizer.start + DETOK_WINDOW_MAX + 1;
+                let mut i = 0usize;
+                while i < pending.len() {
+                    match &pending[i] {
+                        DetokMsg::Tokens {
+                            id: other_id,
+                            tokens: extra,
+                        } if *other_id == id
+                            && (fast_detok && !state.stream
+                                || state.ids.len() + tokens.len() + extra.len()
+                                    <= max_total_len) =>
+                        {
+                            if let Some(DetokMsg::Tokens { tokens: extra, .. }) = pending.remove(i)
+                            {
+                                tokens.extend_from_slice(&extra);
+                            }
+                        }
+                        DetokMsg::Tokens { id: other_id, .. } if *other_id == id => break,
+                        DetokMsg::Register { id: other_id, .. }
+                        | DetokMsg::Finish { id: other_id, .. }
+                        | DetokMsg::Abort { id: other_id }
+                            if *other_id == id =>
+                        {
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
                 let (window, from) = (state.detokenizer.start, state.ids.len());
                 state.ids.extend_from_slice(&tokens);
                 state.completion_tokens += tokens.len();
@@ -1153,10 +1202,24 @@ fn run_detok_loop(
                 match state.detokenizer.push_batch(tokenizer, &state.ids) {
                     Ok(delta) => {
                         let i2_ids = inkling2_ids.as_ref().and_then(Option::as_ref);
-                        if !state.deliver_step(tokenizer, i2_ids, delta, window, from) {
-                            let state = states.remove(&id).expect("state just used");
-                            state.log("aborted");
-                            let _ = notices.send(DetokNotice { id });
+                        let qwen_close = qwen_think_close_id.flatten();
+                        match state.deliver_step(tokenizer, i2_ids, qwen_close, delta, window, from)
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                let state = states.remove(&id).expect("state just used");
+                                state.log("aborted");
+                                let _ = notices.send(DetokNotice { id });
+                            }
+                            Err(error) => {
+                                let state = states.remove(&id).expect("state just used");
+                                state.log("detokenize_failed");
+                                let _ = state.events.send(Event::Failed(tokenizer_api_error(
+                                    "detokenization",
+                                    error,
+                                )));
+                                let _ = notices.send(DetokNotice { id });
+                            }
                         }
                     }
                     Err(error) => {
@@ -1191,7 +1254,16 @@ fn run_detok_loop(
                             state.parse_buffered(tail);
                             let i2_ids = inkling2_ids.as_ref().and_then(Option::as_ref);
                             let qwen_close = qwen_think_close_id.flatten();
-                            state.count_buffered_reasoning_tokens(tokenizer, i2_ids, qwen_close);
+                            if let Err(error) =
+                                state.count_buffered_reasoning_tokens(tokenizer, i2_ids, qwen_close)
+                            {
+                                state.log("detokenize_failed");
+                                let _ = state.events.send(Event::Failed(tokenizer_api_error(
+                                    "detokenization",
+                                    error,
+                                )));
+                                continue;
+                            }
                             state.log(if stop { "stop" } else { "length" });
                         } else {
                             state.log(if stop { "stop" } else { "length" });
@@ -2234,9 +2306,7 @@ impl Server {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
-                if state.config.fast_tokenizer_ipc {
-                    let _ = stream.set_nodelay(true);
-                }
+                let _ = stream.set_nodelay(true);
                 let state = state.clone();
                 tokio::spawn(async move {
                     let service = service_fn(move |request| route(request, state.clone()));
@@ -8553,5 +8623,164 @@ mod tests {
             "disconnected serial request must abort after chunk 1"
         );
         assert!(!harness._worker.is_dead());
+    }
+
+    #[test]
+    fn detok_coalesces_queued_tokens_and_uses_o1_think_close_id() {
+        struct CountingThinkTokenizer {
+            calls: Arc<AtomicUsize>,
+            fail_fallback: bool,
+            expose_close_id: bool,
+        }
+        const CLOSE_ID: i32 = 9001;
+        impl Tokenizer for CountingThinkTokenizer {
+            fn encode_chat(
+                &mut self,
+                _messages: &[super::super::openai::Message],
+                _tools: &[Value],
+                _chat_template_kwargs: Option<&Value>,
+            ) -> Result<Vec<i64>, TokenizerError> {
+                Ok(vec![1, 2])
+            }
+            fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
+                let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+                if self.fail_fallback && n >= 2 {
+                    return Err(TokenizerError::helper("simulated fallback decode failure"));
+                }
+                let mut out = String::new();
+                for &id in ids {
+                    if id == CLOSE_ID {
+                        out.push_str(thinking::CLOSE);
+                    } else {
+                        out.push(char::from_u32(id as u32).unwrap_or('?'));
+                    }
+                }
+                Ok(out)
+            }
+            fn token_ids(
+                &mut self,
+                added: &str,
+                plain: &[&str],
+            ) -> Result<(Option<i64>, Vec<Vec<i64>>), TokenizerError> {
+                let id =
+                    (self.expose_close_id && added == "</think>").then_some(i64::from(CLOSE_ID));
+                Ok((id, vec![Vec::new(); plain.len()]))
+            }
+        }
+
+        // 1) Streaming Qwen with known `</think>` ID uses O(1) ID lookup (0 extra decodes)
+        //    and coalesces multiple queued `Tokens` batches into a single decode call!
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tx, _notices, thread) = spawn_detok_thread_with_options(
+            Box::new(CountingThinkTokenizer {
+                calls: Arc::clone(&calls),
+                fail_fallback: false,
+                expose_close_id: true,
+            }),
+            None,
+            true,
+        );
+        let (events, mut rx) = mpsc::unbounded_channel();
+        tx.send(DetokMsg::Register {
+            id: 1,
+            events,
+            stream: true,
+            thinking: true,
+            reply_format: ReplyFormat::Qwen,
+            tools: Vec::new(),
+            prompt_tokens: 4,
+            cached_tokens: 0,
+            started: Instant::now(),
+            inflight: InFlight::single(Arc::new(AtomicUsize::new(1))),
+        })
+        .unwrap();
+        // Queue 3 Tokens batches back-to-back covering reasoning + `</think>` + answer.
+        tx.send(DetokMsg::Tokens {
+            id: 1,
+            tokens: vec![i32::from(b'a'), i32::from(b'b')],
+        })
+        .unwrap();
+        tx.send(DetokMsg::Tokens {
+            id: 1,
+            tokens: vec![CLOSE_ID],
+        })
+        .unwrap();
+        tx.send(DetokMsg::Tokens {
+            id: 1,
+            tokens: vec![i32::from(b'o'), i32::from(b'k')],
+        })
+        .unwrap();
+        tx.send(DetokMsg::Finish { id: 1, stop: true }).unwrap();
+        drop(tx);
+        thread.join().unwrap();
+
+        let mut finished = None;
+        while let Some(ev) = rx.blocking_recv() {
+            if let Event::Finished {
+                reasoning_tokens,
+                text,
+                reasoning,
+                ..
+            } = ev
+            {
+                finished = Some((reasoning_tokens, text, reasoning));
+            }
+        }
+        assert_eq!(
+            finished,
+            Some((Some(3), "ok".to_owned(), Some("ab".to_owned())))
+        );
+        // No per-token O(step) fallback scan when `</think>` ID is known.
+        assert!(
+            calls.load(Ordering::Relaxed) <= 3,
+            "expected <= 3 decode calls with O(1) close ID, got {}",
+            calls.load(Ordering::Relaxed)
+        );
+
+        // 2) Astra B32: when `</think>` ID is unknown and fallback binary-search decode fails
+        //    in buffered mode, emit `Event::Failed` instead of silently returning `reasoning_tokens: None`.
+        let calls_err = Arc::new(AtomicUsize::new(0));
+        let (tx2, _notices2, thread2) = spawn_detok_thread_with_options(
+            Box::new(CountingThinkTokenizer {
+                calls: Arc::clone(&calls_err),
+                fail_fallback: true,
+                expose_close_id: false,
+            }),
+            None,
+            true,
+        );
+        let (events2, mut rx2) = mpsc::unbounded_channel();
+        tx2.send(DetokMsg::Register {
+            id: 2,
+            events: events2,
+            stream: false,
+            thinking: true,
+            reply_format: ReplyFormat::Qwen,
+            tools: Vec::new(),
+            prompt_tokens: 4,
+            cached_tokens: 0,
+            started: Instant::now(),
+            inflight: InFlight::single(Arc::new(AtomicUsize::new(1))),
+        })
+        .unwrap();
+        tx2.send(DetokMsg::Tokens {
+            id: 2,
+            tokens: vec![i32::from(b'a'), CLOSE_ID, i32::from(b'x')],
+        })
+        .unwrap();
+        tx2.send(DetokMsg::Finish { id: 2, stop: true }).unwrap();
+        drop(tx2);
+        thread2.join().unwrap();
+
+        let mut saw_failed = false;
+        while let Some(ev) = rx2.blocking_recv() {
+            if matches!(ev, Event::Failed(_)) {
+                saw_failed = true;
+            }
+        }
+        assert!(
+            saw_failed,
+            "fallback reasoning-token decode error must emit Event::Failed"
+        );
     }
 }

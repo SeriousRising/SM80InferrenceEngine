@@ -991,7 +991,6 @@ pub struct SyncEvent<'ctx> {
 }
 
 impl SyncEvent<'_> {
-    #[cfg(test)]
     pub(crate) fn raw_handle(&self) -> usize {
         self.handle.get() as usize
     }
