@@ -705,7 +705,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
                 shared_memory: cache,
             });
         }
-        let reg_size = config.registers.max(1) as u32 * threads * 4;
+        let registers_per_thread = (config.registers.max(1) as u32).next_multiple_of(8);
         // Clamp to <= 4 CTAs/SM so grid <= sms * 4, matching MarlinBackend's
         // shared locks and c_tmp scratch slots.
         let single_k_warp = thread_n == 256 && threads == 128;
@@ -732,7 +732,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         let register_limit = if config.spec.constexprs["MOE_BLOCK_SIZE"] == 64 {
             m64_ctas_per_sm(config.registers, threads)
         } else {
-            255 * 1024 / reg_size
+            65_536 / (registers_per_thread * threads)
         };
         let mut allow = register_limit
             .min(self.max_shared as u32 / (cache + 1536))
@@ -1967,5 +1967,28 @@ mod tests {
             .select_with_swiglu(650, 2560, 640, 1, false)
             .unwrap();
         assert_eq!(w2_m65.spec.name, "marlin_nvfp4_fast_m8_k64_n256_t128_s3");
+    }
+
+    #[test]
+    fn sm80_register_limit_allows_4_ctas_per_sm_at_128_regs_128_threads() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let sms = ctx.multi_processor_count().unwrap() as u32;
+        let pack = TempDir::new("m8-grid4-128reg");
+        write_mock_m8_dp_pack(&pack.0);
+        let mut backend = MarlinFastBackend::load(&ctx, &pack.0, Some("auto")).unwrap();
+        backend.m8_grid4 = true;
+        // Force registers = 128 on m8_k64_n256_t128_s3_swiglu: SM80 holds 65,536 / (128 * 128) = 4 CTAs/SM.
+        for cfg in &mut backend.gemms {
+            if cfg.spec.name == "marlin_nvfp4_fast_m8_k64_n256_t128_s3_swiglu" {
+                cfg.registers = 128;
+            }
+        }
+        let launch = backend.select_with_swiglu(8, 1280, 2560, 10, true).unwrap();
+        assert_eq!(
+            launch.spec.name,
+            "marlin_nvfp4_fast_m8_k64_n256_t128_s3_swiglu"
+        );
+        assert_eq!(launch.grid, sms * 4);
     }
 }

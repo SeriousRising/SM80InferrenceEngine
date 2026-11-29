@@ -7638,6 +7638,45 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
     }
 
+    /// Pure-host preview of `request`'s PLE n-gram context after committing a pending
+    /// `--mtp-tree` step along `accepted_path` (`[0, ..., accepted_node]`), without
+    /// touching CUDA context or mutating state.
+    pub(crate) fn peek_post_commit_tree_ngram_context(
+        &self,
+        request: Request,
+        accepted_path: &[usize],
+    ) -> Result<[i64; 2], ExecutorError> {
+        if accepted_path.is_empty() || accepted_path[0] != 0 {
+            return Err(ExecutorError::InvalidBatch(
+                "peek_post_commit_tree_ngram_context requires non-empty path starting at 0"
+                    .to_owned(),
+            ));
+        }
+        let index = self.validate_request(request)?;
+        let slot = &self.slots[index];
+        if !slot.is_pending() {
+            return Err(ExecutorError::NoStep);
+        }
+        if let Some(ple) = &self.ple {
+            let mut path_tokens = Vec::with_capacity(accepted_path.len());
+            for &node in accepted_path {
+                let &tok = slot.step_tokens.get(node).ok_or_else(|| {
+                    ExecutorError::InvalidBatch(format!(
+                        "tree accepted_path node {node} out of range (step_tokens={})",
+                        slot.step_tokens.len()
+                    ))
+                })?;
+                path_tokens.push(tok);
+            }
+            let mut next = [0i64; 2];
+            let context = ple.host.hash.advance(&slot.ngram_context, &path_tokens);
+            next.copy_from_slice(&context);
+            Ok(next)
+        } else {
+            Ok(slot.ngram_context)
+        }
+    }
+
     pub fn fast_commit(&self) -> bool {
         self.fast_commit
     }
@@ -15779,7 +15818,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
         }
         if !fused_norm_ran {
-            let use_cuda_norm = self.gdn_decode_fast || (self.gdn_prefill_norm_cuda && is_prefill);
+            let use_cuda_norm =
+                (!is_prefill && self.gdn_decode_fast) || (is_prefill && self.gdn_prefill_norm_cuda);
             if let Some(gdn_cuda) = self
                 .gdn_cuda
                 .as_ref()

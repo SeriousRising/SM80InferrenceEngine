@@ -6919,14 +6919,15 @@ fn decoding_forbids_tree_verify(
         }
     }
     if let Some(ids) = header {
+        // Condition strictly on committed reply history, never on speculative `drafts`:
+        // conditioning tree collapse on the drawn proposals biases the marginal target
+        // distribution (Astra B5). A complete `<tool_call>\n<function=NAME>` header
+        // needs at least 6 tokens before forcing `\n` on the 7th, exceeding every
+        // branching tree preset's max depth (<= 5).
         if decoding
             .reply
             .iter()
             .any(|&tok| i64::from(tok) == ids.tool_call)
-            || decoding
-                .drafts
-                .iter()
-                .any(|&tok| i64::from(tok) == ids.tool_call)
         {
             return true;
         }
@@ -20193,18 +20194,20 @@ mod tests {
         state.think_budget = ThinkBudgetState::WaitingForOpen { budget };
         assert!(!decoding_forbids_tree_verify(None, Some(budget), &state));
 
-        // Case 5: `--tool-call-header-newline`: `<tool_call>` in `reply` window or in an alternate
-        // branch draft forbids tree verify; absent from both allows tree verify.
+        // Case 5: `--tool-call-header-newline`: `<tool_call>` in committed `reply` window
+        // forbids tree verify; a speculative `<tool_call>` in `drafts` alone must NOT
+        // collapse the tree (conditioning policy on the speculative draw biases sampled
+        // marginals, and a fresh header requires >= 6 tokens before forcing `\n`).
         state.think_budget = ThinkBudgetState::Off;
         state.reply = vec![10, 11, 12];
         state.drafts = vec![1, 2, 3, 4];
         assert!(!decoding_forbids_tree_verify(Some(&header), None, &state));
 
-        // `<tool_call>` in alternate branch draft (node 4 of Fork5):
+        // `<tool_call>` only in speculative draft must NOT condition tree collapse:
         state.drafts = vec![1, 2, 3, header.tool_call as i32];
-        assert!(decoding_forbids_tree_verify(Some(&header), None, &state));
+        assert!(!decoding_forbids_tree_verify(Some(&header), None, &state));
 
-        // `<tool_call>` in `reply` sliding window:
+        // `<tool_call>` in committed `reply` sliding window forbids tree verify:
         state.drafts = vec![1, 2, 3, 4];
         state.reply = vec![header.tool_call as i32, 501, 502];
         assert!(decoding_forbids_tree_verify(Some(&header), None, &state));

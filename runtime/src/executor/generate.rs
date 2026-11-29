@@ -526,6 +526,7 @@ struct DecodeRank1Job {
     offset: usize,
     inputs: Vec<(BatchedRequest, i64)>,
     payload: Rank0Payload,
+    publish_copy_done: bool,
 }
 
 struct DecodeRank1Worker<'a, 'ctx> {
@@ -534,6 +535,7 @@ struct DecodeRank1Worker<'a, 'ctx> {
     phase_timing: bool,
     jobs: Receiver<DecodeRank1Job>,
     copy_done: Sender<usize>,
+    copy_ack: Receiver<()>,
 }
 
 // SAFETY: the scoped decode pipeline gives this worker exclusive access to
@@ -551,27 +553,38 @@ impl DecodeRank1Worker<'_, '_> {
         self.rank1.context.make_current()?;
         let mut outputs = Vec::new();
         let mut commits = Vec::new();
-        let mut _previous_copy: Option<OverlapPeerCopy<'_>> = None;
         while let Ok(job) = self.jobs.recv() {
-            // Receiving another job proves the parent enqueued its wait on
-            // the previous copy before reusing rank 0's payload storage.
-            _previous_copy = None;
             let rows = job.inputs.len();
             let peer = self.payload_mode == PpPayloadMode::Peer;
-            let (payload, mut copy) = match job.payload {
-                Rank0Payload::Host(payload) => (payload, None),
+            let (payload, copy) = match job.payload {
+                Rank0Payload::Host(payload) => (
+                    payload,
+                    PeerCopyAck {
+                        copy: None,
+                        ack: None,
+                    },
+                ),
                 Rank0Payload::Peer(payload) => {
                     let copy = self.rank1.copy_peer_payload_handle_into_inputs(
                         payload,
                         rows,
                         self.phase_timing,
                     )?;
-                    if self.copy_done.send(copy.raw_completion()).is_err() {
-                        return Err(ExecutorError::InvalidBatch(
-                            "rank 0 exited before receiving the decode payload event".into(),
-                        ));
+                    let mut copy = PeerCopyAck {
+                        copy: Some(copy),
+                        ack: None,
+                    };
+                    if job.publish_copy_done {
+                        if self.copy_done.send(copy.raw_completion()).is_err() {
+                            return Err(ExecutorError::InvalidBatch(
+                                "rank 0 exited before receiving the decode payload event".into(),
+                            ));
+                        }
+                        // Hold the event alive until the parent acknowledges waiting on it,
+                        // even if `step_generation_timed` below returns an error.
+                        copy.ack = Some(&self.copy_ack);
                     }
-                    (Vec::new(), Some(copy))
+                    (Vec::new(), copy)
                 }
             };
             let batch1: Vec<DecodeRequest> = job
@@ -593,10 +606,7 @@ impl DecodeRank1Worker<'_, '_> {
                 })
                 .collect();
             let (output1, _) = self.rank1.step_generation_timed(&batch1)?;
-            let _ = copy
-                .as_ref()
-                .map(OverlapPeerCopy::gpu_seconds)
-                .transpose()?;
+            let _ = copy.gpu_seconds()?;
             let mut next_tokens = Vec::with_capacity(rows);
             for output in &output1.requests {
                 next_tokens.push(output.next_token.ok_or_else(|| {
@@ -605,7 +615,6 @@ impl DecodeRank1Worker<'_, '_> {
             }
             commits.extend(job.inputs.iter().map(|(request, _)| (request.rank1, 0)));
             outputs.push((job.offset, next_tokens));
-            _previous_copy = copy.take();
         }
         self.rank1.commit_many(&commits)?;
         Ok(outputs)
@@ -3167,6 +3176,13 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// When rank-0 commits are deferred under `--fast-commit`, previews the exact
     /// post-commit context on host without switching CUDA contexts.
     pub fn rank0_ngram_context(&self, request: BatchedRequest) -> Result<[i64; 2], ExecutorError> {
+        if let Some((pending_req, path)) = &self.pending_rank0_tree_commit
+            && *pending_req == request.rank0
+        {
+            return self
+                .rank0
+                .peek_post_commit_tree_ngram_context(request.rank0, path);
+        }
         if let Some(commits) = &self.pending_rank0_commits
             && let Some(&(_, accepted)) = commits.iter().find(|(req, _)| *req == request.rank0)
         {
@@ -3186,7 +3202,11 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// deferred rank-0 commit (`--fast-commit`).
     pub fn rank0_committed_position(&self, request: Request) -> Result<i64, ExecutorError> {
         let mut pos0 = self.rank0.committed_position(request)?;
-        if let Some(commits) = &self.pending_rank0_commits
+        if let Some((pending_req, path)) = &self.pending_rank0_tree_commit
+            && *pending_req == request
+        {
+            pos0 += path.len() as i64;
+        } else if let Some(commits) = &self.pending_rank0_commits
             && let Some(&(_, accepted)) = commits.iter().find(|(req, _)| *req == request)
         {
             pos0 += accepted as i64 + 1;
@@ -5163,6 +5183,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         let groups = [&inputs[..split], &inputs[split..]];
         let (job_tx, job_rx) = std::sync::mpsc::channel();
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         let rank0 = &mut self.rank0;
         let rank1 = &mut self.rank1;
         let payload_mode = self.payload_mode;
@@ -5175,6 +5196,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 phase_timing,
                 jobs: job_rx,
                 copy_done: copy_tx,
+                copy_ack: ack_rx,
             };
             let handle = scope.spawn(move || worker.run());
             let produced = (|| {
@@ -5186,7 +5208,9 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                                     .into(),
                             )
                         })?;
-                        rank0.wait_for_peer_payload(event)?;
+                        let waited = rank0.wait_for_peer_payload(event);
+                        let _ = ack_tx.send(());
+                        waited?;
                     }
                     let batch0: Vec<DecodeRequest> = group
                         .iter()
@@ -5229,6 +5253,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                             offset: if group_index == 0 { 0 } else { split },
                             inputs: group.to_vec(),
                             payload,
+                            publish_copy_done: group_index + 1 < groups.len(),
                         })
                         .map_err(|_| {
                             ExecutorError::InvalidBatch(
@@ -5243,6 +5268,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 rank0.commit_many(&commits)
             })();
             drop(job_tx);
+            drop(ack_tx);
             let worker_result = handle.join().map_err(|_| {
                 ExecutorError::InvalidBatch("rank-1 decode worker panicked".to_owned())
             })?;

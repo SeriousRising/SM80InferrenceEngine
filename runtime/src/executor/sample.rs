@@ -453,7 +453,10 @@ pub fn draft_tree_children(
     let full_top = dedup_full.first().map_or(0.0, |(l, _)| *l);
     let full_weights: Vec<(i32, f64)> = dedup_full
         .iter()
-        .map(|&(l, id)| (id, ((l - full_top) / temp).exp()))
+        .filter_map(|&(l, id)| {
+            let w = ((l - full_top) / temp).exp();
+            (w > 0.0 && w.is_finite()).then_some((id, w))
+        })
         .collect();
 
     let mut chosen_ids: Vec<i32> = Vec::with_capacity(fanout);
@@ -1763,5 +1766,28 @@ mod tests {
             vec![11],
             "double-penalizing would wrongly flip 10 -> 11"
         );
+    }
+
+    #[test]
+    fn draft_tree_children_filters_zero_underflow_weights_in_fallback() {
+        let sampling = Sampling {
+            temperature: 0.01,
+            top_p: 0.1,
+            top_k: 20,
+            seed: 42,
+            ..Sampling::GREEDY
+        };
+        // Token 10 has logit 100.0; token 11 has logit 0.0 -> (0-100)/0.01 = -10000 -> exp() == 0.0.
+        let logits = [100.0f32, 0.0, -50.0];
+        let ids = [10i32, 11, 12];
+        let props = draft_tree_children(&logits, &ids, &sampling, 5, 2);
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].token, 10);
+        for p in &props {
+            assert!(
+                p.q.iter().all(|&(_, prob)| prob > 0.0 && prob.is_finite()),
+                "fallback must never emit zero-weight proposal tokens"
+            );
+        }
     }
 }

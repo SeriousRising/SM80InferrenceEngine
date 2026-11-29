@@ -481,6 +481,11 @@ impl<'ctx> Blas<'ctx> {
         Self::validate_buffers(x, w, y, m, n, k)?;
         let key = [m, n, k];
         if !self.plans_f32.borrow().contains_key(&key) {
+            if self.context.is_capturing() {
+                return Err(CudaError::InvalidLaunch(
+                    "cuBLASLt FP32 GEMM cannot plan during stream capture",
+                ));
+            }
             let plan = self
                 .library
                 .plan_f32(self.handle, m, n, k, workspace.byte_len())?;
@@ -990,6 +995,11 @@ impl<'ctx> Blas<'ctx> {
         let w_addr = address(w, w_offset, n, "cuBLASLt weight range")?;
         let key = [m, n, k];
         if !self.plans.borrow().contains_key(&key) {
+            if self.context.is_capturing() {
+                return Err(CudaError::InvalidLaunch(
+                    "cuBLASLt GEMM cannot plan during stream capture",
+                ));
+            }
             let plan = self
                 .library
                 .plan(self.handle, m, n, k, workspace.byte_len())?;

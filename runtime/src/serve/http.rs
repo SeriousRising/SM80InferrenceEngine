@@ -1019,18 +1019,38 @@ impl DetokState {
     }
 
     fn log(&self, status: &str) {
-        eprintln!(
-            "sm80-serve request: status={status} prompt_tokens={} \
-             completion_tokens={} generated_ids={:?} \
-             detokenize_ms={:.3} decode_calls={} total_ms={:.3} cached_tokens={}",
-            self.prompt_tokens,
-            self.completion_tokens,
-            self.ids,
-            self.detokenizer.decode_time.as_secs_f64() * 1e3,
-            self.detokenizer.decode_calls,
-            self.started.elapsed().as_secs_f64() * 1e3,
-            self.cached_tokens,
-        );
+        let log_full_ids = std::env::var_os("SM80_LOG_GENERATED_IDS")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if log_full_ids || self.ids.len() <= 16 {
+            eprintln!(
+                "sm80-serve request: status={status} prompt_tokens={} \
+                 completion_tokens={} generated_ids={:?} \
+                 detokenize_ms={:.3} decode_calls={} total_ms={:.3} cached_tokens={}",
+                self.prompt_tokens,
+                self.completion_tokens,
+                self.ids,
+                self.detokenizer.decode_time.as_secs_f64() * 1e3,
+                self.detokenizer.decode_calls,
+                self.started.elapsed().as_secs_f64() * 1e3,
+                self.cached_tokens,
+            );
+        } else {
+            let head = &self.ids[..8];
+            let tail = &self.ids[self.ids.len() - 4..];
+            eprintln!(
+                "sm80-serve request: status={status} prompt_tokens={} \
+                 completion_tokens={} generated_ids_head={:?} generated_ids_tail={:?} \
+                 detokenize_ms={:.3} decode_calls={} total_ms={:.3} cached_tokens={}",
+                self.prompt_tokens,
+                self.completion_tokens,
+                head,
+                tail,
+                self.detokenizer.decode_time.as_secs_f64() * 1e3,
+                self.detokenizer.decode_calls,
+                self.started.elapsed().as_secs_f64() * 1e3,
+                self.cached_tokens,
+            );
+        }
     }
 }
 

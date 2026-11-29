@@ -5,6 +5,7 @@ use std::ffi::CString;
 use std::fmt;
 use std::marker::PhantomData;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 mod blas;
 #[cfg(not(test))]
@@ -163,16 +164,19 @@ impl LaunchConfig {
     }
 }
 
+static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
-    static CURRENT_CONTEXT: Cell<ffi::ContextHandle> = const { Cell::new(std::ptr::null_mut()) };
+    static CURRENT_CONTEXT: Cell<(u64, ffi::ContextHandle)> = const { Cell::new((0, std::ptr::null_mut())) };
 }
 
-fn note_current_context(handle: ffi::ContextHandle) {
-    CURRENT_CONTEXT.with(|current| current.set(handle));
+fn note_current_context(id: u64, handle: ffi::ContextHandle) {
+    CURRENT_CONTEXT.with(|current| current.set((id, handle)));
 }
 
 struct ContextInner {
     driver: Rc<Driver>,
+    id: u64,
     handle: Cell<ffi::ContextHandle>,
     active_captures: Cell<usize>,
 }
@@ -180,11 +184,16 @@ struct ContextInner {
 impl ContextInner {
     fn make_current(&self) -> Result<()> {
         let handle = self.handle.get();
-        if CURRENT_CONTEXT.with(|current| current.get()) == handle {
+        if handle.is_null() {
+            return Err(CudaError::InvalidLaunch(
+                "cannot make a closed CUDA context current",
+            ));
+        }
+        if CURRENT_CONTEXT.with(|current| current.get()) == (self.id, handle) {
             return Ok(());
         }
         self.driver.context_set_current(handle)?;
-        note_current_context(handle);
+        note_current_context(self.id, handle);
         Ok(())
     }
 
@@ -197,7 +206,7 @@ impl ContextInner {
         self.handle.replace(std::ptr::null_mut());
         let result = self.driver.context_destroy(handle);
         if result.is_ok() {
-            note_current_context(std::ptr::null_mut());
+            note_current_context(0, std::ptr::null_mut());
         }
         result
     }
@@ -236,10 +245,12 @@ impl Context {
         let compute_capability_minor =
             driver.device_attribute(device, ffi::DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
         let handle = driver.context_create(device)?;
-        note_current_context(handle);
+        let id = NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed);
+        note_current_context(id, handle);
         Ok(Self {
             inner: Rc::new(ContextInner {
                 driver,
+                id,
                 handle: Cell::new(handle),
                 active_captures: Cell::new(0),
             }),
@@ -1153,11 +1164,24 @@ impl StreamInner {
             std::mem::forget(Rc::clone(&self.context));
             return Err(error);
         }
+        let mut first_error = None;
         for event in self.spare_events.borrow_mut().drain(..) {
-            self.context.driver.event_destroy(event)?;
+            if let Err(error) = self.context.driver.event_destroy(event)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
         }
         let handle = self.handle.replace(std::ptr::null_mut());
-        self.context.driver.stream_destroy(handle)
+        if let Err(error) = self.context.driver.stream_destroy(handle)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 

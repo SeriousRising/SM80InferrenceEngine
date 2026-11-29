@@ -493,6 +493,10 @@ fn mtp_tree_pp2_generator_and_drafter_frontier_round_with_deferred_rank0_commit(
     );
     assert!(!outcome.accepted_path.is_empty());
     assert_eq!(outcome.emitted_tokens.len(), outcome.accepted_path.len());
+    // Preview helpers must reflect pending_rank0_tree_commit BEFORE flushing (Neon B9 / Astra B10).
+    let pre_flush_pos = generator.rank0_committed_position(req.rank0).unwrap();
+    let pre_flush_ctx = generator.rank0_ngram_context(req).unwrap();
+    assert_eq!(pre_flush_pos, outcome.accepted_path.len() as i64 - 1);
 
     // Run Layer-48 tree drafting while flushing Rank-0's deferred tree commit inside `on_post_launch`.
     let emitted_i64: Vec<i64> = outcome
@@ -511,11 +515,12 @@ fn mtp_tree_pp2_generator_and_drafter_frontier_round_with_deferred_rank0_commit(
     assert!(flushed_in_hook);
     assert!(!generator.has_deferred_rank0_commit());
     assert!(!next_drafts.is_empty());
-    // Rank 0 and Rank 1 committed positions must match identically after flush!
+    // Rank 0 committed position & n-gram context after flush must match the pre-flush preview identically!
     assert_eq!(
         generator.rank0_committed_position(req.rank0).unwrap(),
-        outcome.accepted_path.len() as i64 - 1
+        pre_flush_pos
     );
+    assert_eq!(generator.rank0_ngram_context(req).unwrap(), pre_flush_ctx);
 
     // Multi-accepted-token absorb (`accepted_tokens.len() == 3`) must read top-k row 2 cleanly,
     // and Layer-48 frontier staging at `base_len = 2054` (straddling block 513) must mark

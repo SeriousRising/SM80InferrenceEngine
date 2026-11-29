@@ -459,8 +459,11 @@ impl<'a> ExecutionPackage<'a> {
         let marker = b"end\n";
         let header_bytes = bytes
             .windows(marker.len())
-            .position(|window| window == marker)
-            .map(|position| position + marker.len())
+            .enumerate()
+            .find_map(|(position, window)| {
+                (window == marker && (position == 0 || bytes[position - 1] == b'\n'))
+                    .then_some(position + marker.len())
+            })
             .ok_or(PackageError::MissingEnd)?;
         let text = std::str::from_utf8(&bytes[..header_bytes])
             .map_err(|_| PackageError::NonUtf8Manifest)?;
