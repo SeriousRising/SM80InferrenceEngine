@@ -21,6 +21,7 @@ HC_STREAMS = 4
 HC_R = 320
 HC_MAX_M = 16
 HC_V5_MAX_M = 8
+HC_M64_MAX_M = 64
 HC_SPLIT_K = 4
 HC_DOWN_K_ALIGN = 64
 HC_DOWN_REPACKED_K_ALIGN = 256
@@ -30,6 +31,7 @@ HC_DOWN_MAX_N = 336
 HC_UP_N_TILE = 8
 HC_UP_V5_N_TILE = 16
 HC_DOWN_PARTIALS_FLOATS = HC_SPLIT_K * HC_MAX_M * HC_DOWN_MAX_N
+HC_DOWN_M64_PARTIALS_FLOATS = HC_SPLIT_K * HC_M64_MAX_M * HC_DOWN_MAX_N
 HC_DOWN_SPLIT_COUNTERS_U32 = (HC_DOWN_MAX_N + HC_DOWN_N_TILE - 1) // HC_DOWN_N_TILE
 HC_V5_INJECTION_STAGE_OFFSET_F32 = HC_SPLIT_K * HC_V5_MAX_M * HC_DOWN_MAX_N
 MAX_STATIC_SMEM_BYTES = 48 * 1024
@@ -288,6 +290,55 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
             "R": HC_R,
             "MAX_M": HC_V5_MAX_M,
             "N_TILE": HC_UP_V5_N_TILE,
+            "THREADS": 128,
+        },
+    ),
+    (
+        "hc_down_w8a16_repacked_fused_m64_cuda",
+        [
+            ("x", "*bf16"),
+            ("w_q_repacked", "*i8"),
+            ("w_scales", "*fp32"),
+            ("lowrank_out", "*bf16"),
+            ("injection_out", "*bf16"),
+            ("partials", "*fp32"),
+            ("split_counters", "*u32"),
+            ("m", "i32"),
+            ("n", "i32"),
+            ("k", "i32"),
+        ],
+        8,
+        0,
+        "(cdiv(N, 8), 4, 1)",
+        {
+            "R": HC_R,
+            "HC": HC_STREAMS,
+            "MAX_M": HC_M64_MAX_M,
+            "N_TILE": HC_DOWN_N_TILE,
+            "SPLIT_K": HC_SPLIT_K,
+            "K_ALIGN": HC_DOWN_REPACKED_K_ALIGN,
+            "THREADS": 256,
+        },
+    ),
+    (
+        "hc_up_gated_mix_w8a16_repacked_m64_cuda",
+        [
+            ("lowrank", "*bf16"),
+            ("w_up_q_repacked", "*i8"),
+            ("w_up_scales", "*fp32"),
+            ("normed", "*bf16"),
+            ("out", "*bf16"),
+            ("m", "i32"),
+        ],
+        4,
+        0,
+        "(cdiv(2560, 8), 1, 1)",
+        {
+            "H": HC_H,
+            "HC": HC_STREAMS,
+            "R": HC_R,
+            "MAX_M": HC_M64_MAX_M,
+            "N_TILE": HC_UP_N_TILE,
             "THREADS": 128,
         },
     ),

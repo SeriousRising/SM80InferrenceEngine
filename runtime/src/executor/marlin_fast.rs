@@ -102,6 +102,7 @@ pub(crate) struct MarlinFastBackend<'ctx> {
     pub(crate) m8_grid4: bool,
     pub(crate) m8_dp: bool,
     pub(crate) w2_dp: bool,
+    pub(crate) w2_dp_batch: bool,
 }
 
 impl<'ctx> MarlinFastBackend<'ctx> {
@@ -322,6 +323,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             m8_grid4: false,
             m8_dp: false,
             w2_dp: false,
+            w2_dp_batch: false,
         })
     }
 
@@ -560,21 +562,23 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         let pairs = prob_m.saturating_mul(top_k);
         let est_active = pairs.min(num_experts.unwrap_or(EXPERTS as u32));
         // Wave D10a (Q50): `--qwen-moe-w2-dp` dispatches `m8_k64_n64_t32_s3[_swiglu]` ONLY on
-        // W2 (`prob_k <= 640`, `pairs <= 80`) and M == 1 Layer 48 (`pairs <= 10`), leaving
-        // target M=2..8 W13 (`prob_k >= 2560`) 100% untouched on `n256_t128_s3[_swiglu]`.
+        // W2 (`prob_k <= 640`, `pairs <= 80`, or `pairs <= 640` with Wave P3 `--qwen-moe-w2-dp-batch`)
+        // and M == 1 Layer 48 (`pairs <= 10`), leaving target M >= 2 W13 (`prob_k >= 2560`) 100%
+        // untouched on `n256_t128_s3[_swiglu]`.
         // Wave D1 (Q41): When `--qwen-moe-m8-dp` is enabled on M<=8 (pairs<=80,
         // moe_block_size==8), select persistent zero-lock DP Tensor-Core tiles:
         //   - M == 1 (pairs <= 10, e.g. MTP Layer 48): m8_k64_n64_t32_s3[_swiglu]
         //   - 2 <= M <= 8 (11 <= pairs <= 80, e.g. c1 verify M=7): m8_k64_n128_t64_s3[_swiglu]
         // Leaves M > 8 (pairs > 80) and m16/m32/m64 100% untouched.
-        let dp_target_name = if self.forced_config.is_none() && moe_block_size == 8 && pairs <= 80 {
-            if self.w2_dp && (prob_k <= 640 || pairs <= 10) {
+        let w2_dp_max_pairs = if self.w2_dp_batch { 640 } else { 80 };
+        let dp_target_name = if self.forced_config.is_none() && moe_block_size == 8 {
+            if self.w2_dp && pairs <= w2_dp_max_pairs && (prob_k <= 640 || pairs <= 10) {
                 Some(if fuse_swiglu {
                     M8_DP_KERNEL_NAMES[3]
                 } else {
                     M8_DP_KERNEL_NAMES[2]
                 })
-            } else if self.m8_dp {
+            } else if self.m8_dp && pairs <= 80 {
                 Some(match (pairs <= 10, fuse_swiglu) {
                     (true, false) => M8_DP_KERNEL_NAMES[2],
                     (true, true) => M8_DP_KERNEL_NAMES[3],
@@ -1912,5 +1916,56 @@ mod tests {
         }
         std::fs::write(&manifest_path, parsed.to_string()).unwrap();
         assert!(MarlinFastBackend::load(&ctx, &legacy_pack.0, Some("auto")).is_err());
+    }
+
+    #[test]
+    fn wave_p3_w2_dp_batch_lifts_pairs_cap_to_640_for_w2_only() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let sms = ctx.multi_processor_count().unwrap() as u32;
+        let pack = TempDir::new("p3-w2-dp-batch");
+        write_mock_m8_dp_pack(&pack.0);
+        let mut backend = MarlinFastBackend::load(&ctx, &pack.0, Some("auto")).unwrap();
+        backend.m8_grid4 = true;
+        backend.w2_dp = true;
+        assert!(!backend.w2_dp_batch);
+
+        // Default w2_dp_batch=false: M=20 (pairs=200) on W2 stays on non-DP n256_t128_s3.
+        let w2_off = backend
+            .select_with_swiglu(200, 2560, 640, 1, false)
+            .unwrap();
+        assert_eq!(w2_off.spec.name, "marlin_nvfp4_fast_m8_k64_n256_t128_s3");
+
+        // Enable w2_dp_batch=true: W2 (K<=640) at pairs=200, 400, 640 (M=20, 40, 64) selects
+        // m8_k64_n64_t32_s3 zero-lock DP with fixed graph-safe grid = sms * 12.
+        backend.w2_dp_batch = true;
+        for m in [20u32, 40, 64] {
+            let w2 = backend
+                .select_with_swiglu(m * 10, 2560, 640, 1, false)
+                .unwrap();
+            assert_eq!(w2.spec.name, "marlin_nvfp4_fast_m8_k64_n64_t32_s3");
+            assert_eq!(w2.grid, sms * 12);
+
+            // W13 (K=2560) at M>=2 stays 100% untouched on n256_t128_s3[_swiglu].
+            for fused in [false, true] {
+                let w13 = backend
+                    .select_with_swiglu(m, 1280, 2560, 10, fused)
+                    .unwrap();
+                assert_eq!(
+                    w13.spec.name,
+                    if fused {
+                        "marlin_nvfp4_fast_m8_k64_n256_t128_s3_swiglu"
+                    } else {
+                        "marlin_nvfp4_fast_m8_k64_n256_t128_s3"
+                    }
+                );
+            }
+        }
+
+        // Above pairs > 640 (M=65 -> pairs=650), W2 falls back cleanly to Stream-K n256_t128_s3.
+        let w2_m65 = backend
+            .select_with_swiglu(650, 2560, 640, 1, false)
+            .unwrap();
+        assert_eq!(w2_m65.spec.name, "marlin_nvfp4_fast_m8_k64_n256_t128_s3");
     }
 }
