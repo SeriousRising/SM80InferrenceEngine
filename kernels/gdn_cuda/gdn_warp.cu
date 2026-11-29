@@ -1219,3 +1219,505 @@ void gdn_batch_commit_restore_cuda(
         ring[dst_row * 128 + dim] = snap[src_row * 128 + dim];
     }
 }
+
+// ============================================================================
+// MTP Tree Speculation (M <= 8, DFS preorder) — strictly opt-in additive entries
+// ============================================================================
+
+namespace {
+
+constexpr int PLE_CHANNELS = 10240;
+constexpr int PLE_STATE_LEN = 9;
+constexpr int PLE_KERNEL_SIZE = 4;
+
+template <int L, int R_V, int WARPS_PER_BLOCK, int INDICES_SEQ_STRIDE>
+__device__ __forceinline__ void gdn_recurrent_tree_impl(
+    const float* __restrict__ decay,
+    const float* __restrict__ beta,
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ o,
+    const float* h0,  // May alias ht (states.recurrent); do not __restrict__.
+    float* ht,
+    const int32_t* __restrict__ cu_seqlens,
+    const int32_t* __restrict__ ssm_state_indices,
+    const int32_t* __restrict__ num_accepted_tokens,
+    const int64_t N,
+    const int64_t T,
+    const int32_t* __restrict__ tree_parent) {
+    (void)T;
+    static_assert(L == 4 || L == 8 || L == 16 || L == 32, "L must be 4, 8, 16, or 32");
+    constexpr int GROUPS_PER_WARP = 32 / L;
+    constexpr int VEC_COUNT = GDN_K / (L * 4);
+    constexpr int VEC_STRIDE = L * 4;
+
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane_in_row = lane & (L - 1);
+    const int group_in_warp = lane / L;
+    const int v_base =
+        ((static_cast<int>(blockIdx.x) * WARPS_PER_BLOCK + warp_id) * GROUPS_PER_WARP +
+         group_in_warp) * R_V;
+    const int i_nh = static_cast<int>(blockIdx.y);
+    const int i_n = i_nh / GDN_HV;
+    const int i_hv = i_nh % GDN_HV;
+    const int i_h = i_hv / GDN_GROUP;
+
+    if (static_cast<int64_t>(i_n) >= N || v_base >= GDN_V) {
+        return;
+    }
+
+    const int64_t bos = static_cast<int64_t>(cu_seqlens[i_n]);
+    const int64_t eos = static_cast<int64_t>(cu_seqlens[i_n + 1]);
+    const int64_t seq_len = eos - bos;
+    if (seq_len <= 0 || seq_len > INDICES_SEQ_STRIDE) {
+        return;
+    }
+
+    const int64_t init_tok = static_cast<int64_t>(num_accepted_tokens[i_n]) - 1;
+    if (init_tok < 0 || init_tok >= INDICES_SEQ_STRIDE) {
+        return;
+    }
+    const int64_t req_idx_base = static_cast<int64_t>(i_n) * static_cast<int64_t>(INDICES_SEQ_STRIDE);
+    const int64_t init_state_idx = static_cast<int64_t>(ssm_state_indices[req_idx_base + init_tok]);
+    if (init_state_idx <= 0) {
+        return;
+    }
+
+    const int64_t lane_k_off = static_cast<int64_t>(lane_in_row) * 4;
+    const int64_t head_v_k_off =
+        static_cast<int64_t>(i_hv) * GDN_HEAD_STATE_STRIDE +
+        static_cast<int64_t>(v_base) * GDN_K + lane_k_off;
+    const float* h0_base = h0 + init_state_idx * GDN_STATE_STRIDE + head_v_k_off;
+
+    float4 h[R_V][VEC_COUNT];
+    #pragma unroll
+    for (int r = 0; r < R_V; ++r) {
+        #pragma unroll
+        for (int c = 0; c < VEC_COUNT; ++c) {
+            h[r][c] = *reinterpret_cast<const float4*>(
+                h0_base + static_cast<int64_t>(r) * GDN_K + c * VEC_STRIDE);
+        }
+    }
+
+    const float* p_q = q + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
+    const float* p_k = k + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
+    const __nv_bfloat16* p_v = v + (bos * GDN_HV + i_hv) * GDN_V + v_base;
+    __nv_bfloat16* p_o = o + (bos * GDN_HV + i_hv) * GDN_V + v_base;
+    const float* p_decay = decay + bos * GDN_HV + i_hv;
+    const float* p_beta = beta + bos * GDN_HV + i_hv;
+
+    for (int64_t i_t = 0; i_t < seq_len; ++i_t) {
+        if (i_t > 0) {
+            const int64_t p_node = static_cast<int64_t>(tree_parent[bos + i_t]);
+            if (p_node != i_t - 1) {
+                // DFS preorder branch revisit: reload parent state written earlier by this
+                // exact same CTA (strictly intra-CTA program-order coherent, L2-resident).
+                const float* reload_base = h0_base;
+                if (p_node >= 0 && p_node < i_t) {
+                    const int64_t p_state_idx =
+                        static_cast<int64_t>(ssm_state_indices[req_idx_base + p_node]);
+                    if (p_state_idx > 0) {
+                        reload_base = ht + p_state_idx * GDN_STATE_STRIDE + head_v_k_off;
+                    }
+                }
+                #pragma unroll
+                for (int r = 0; r < R_V; ++r) {
+                    #pragma unroll
+                    for (int c = 0; c < VEC_COUNT; ++c) {
+                        h[r][c] = *reinterpret_cast<const float4*>(
+                            reload_base + static_cast<int64_t>(r) * GDN_K + c * VEC_STRIDE);
+                    }
+                }
+            }
+        }
+
+        const float decay_val = *p_decay;
+        const float beta_val = *p_beta;
+        float v_vals[R_V];
+        float o_acc[R_V];
+        float4 vec[VEC_COUNT];
+
+        #pragma unroll
+        for (int c = 0; c < VEC_COUNT; ++c) {
+            vec[c] = *reinterpret_cast<const float4*>(p_k + c * VEC_STRIDE);
+        }
+        load_v_rows<R_V>(p_v, v_vals);
+
+        float kv_dot[R_V];
+        #pragma unroll
+        for (int r = 0; r < R_V; ++r) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < VEC_COUNT; ++c) {
+                h[r][c].x *= decay_val;
+                h[r][c].y *= decay_val;
+                h[r][c].z *= decay_val;
+                h[r][c].w *= decay_val;
+                acc = fmaf(h[r][c].x, vec[c].x,
+                      fmaf(h[r][c].y, vec[c].y,
+                      fmaf(h[r][c].z, vec[c].z,
+                      fmaf(h[r][c].w, vec[c].w, acc))));
+            }
+            kv_dot[r] = acc;
+        }
+        subwarp_reduce_sum_rows<L, R_V>(kv_dot);
+
+        #pragma unroll
+        for (int r = 0; r < R_V; ++r) {
+            const float dv = (v_vals[r] - kv_dot[r]) * beta_val;
+            #pragma unroll
+            for (int c = 0; c < VEC_COUNT; ++c) {
+                h[r][c].x = fmaf(dv, vec[c].x, h[r][c].x);
+                h[r][c].y = fmaf(dv, vec[c].y, h[r][c].y);
+                h[r][c].z = fmaf(dv, vec[c].z, h[r][c].z);
+                h[r][c].w = fmaf(dv, vec[c].w, h[r][c].w);
+            }
+        }
+
+        #pragma unroll
+        for (int c = 0; c < VEC_COUNT; ++c) {
+            vec[c] = *reinterpret_cast<const float4*>(p_q + c * VEC_STRIDE);
+        }
+
+        #pragma unroll
+        for (int r = 0; r < R_V; ++r) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < VEC_COUNT; ++c) {
+                acc = fmaf(h[r][c].x, vec[c].x,
+                      fmaf(h[r][c].y, vec[c].y,
+                      fmaf(h[r][c].z, vec[c].z,
+                      fmaf(h[r][c].w, vec[c].w, acc))));
+            }
+            o_acc[r] = acc;
+        }
+        subwarp_reduce_sum_rows<L, R_V>(o_acc);
+
+        if (lane_in_row == 0) {
+            store_o_rows<R_V>(p_o, o_acc);
+        }
+
+        // Always use normal cached stores (STREAMING=false) so revisited parent states stay L2-hot.
+        const int64_t final_state_idx =
+            static_cast<int64_t>(ssm_state_indices[req_idx_base + i_t]);
+        if (final_state_idx > 0) {
+            float* ht_base = ht + final_state_idx * GDN_STATE_STRIDE + head_v_k_off;
+            #pragma unroll
+            for (int r = 0; r < R_V; ++r) {
+                #pragma unroll
+                for (int c = 0; c < VEC_COUNT; ++c) {
+                    store_f32x4<false>(
+                        ht_base + static_cast<int64_t>(r) * GDN_K + c * VEC_STRIDE, h[r][c]);
+                }
+            }
+        }
+
+        p_q += GDN_H * GDN_K;
+        p_k += GDN_H * GDN_K;
+        p_v += GDN_HV * GDN_V;
+        p_o += GDN_HV * GDN_V;
+        p_decay += GDN_HV;
+        p_beta += GDN_HV;
+    }
+}
+
+__device__ __forceinline__ __nv_bfloat16 load_tree_conv_tap(
+    int32_t anc,
+    __nv_bfloat16 prior0,
+    __nv_bfloat16 prior1,
+    __nv_bfloat16 prior2,
+    const __nv_bfloat16* __restrict__ x_ptr,
+    int64_t query_start,
+    int64_t stride_x_token,
+    int64_t feat) {
+    if (anc >= 0) {
+        return x_ptr[(query_start + static_cast<int64_t>(anc)) * stride_x_token + feat];
+    }
+    if (anc == -1) {
+        return prior2;
+    }
+    if (anc == -2) {
+        return prior1;
+    }
+    return prior0;
+}
+
+}  // namespace
+
+// Tree-aware k8 GDN recurrence (DFS preorder, M <= 8).
+// Grid: (V_TILES, B * 48, 1), Block: (WARPS_PER_BLOCK * 32, 1, 1).
+extern "C" __global__ __launch_bounds__(GDN_DECODE_WARPS_PER_BLOCK * 32)
+void gdn_recurrent_warp_tree_k8(
+    const float* __restrict__ decay,
+    const float* __restrict__ beta,
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ o,
+    const float* h0,
+    float* ht,
+    const int32_t* __restrict__ cu_seqlens,
+    const int32_t* __restrict__ ssm_state_indices,
+    const int32_t* __restrict__ num_accepted_tokens,
+    const int64_t N,
+    const int64_t T,
+    const int32_t* __restrict__ tree_parent) {
+    gdn_recurrent_tree_impl<
+        GDN_DECODE_LANES_PER_ROW,
+        GDN_DECODE_R_V,
+        GDN_DECODE_WARPS_PER_BLOCK,
+        8>(
+        decay, beta, q, k, v, o, h0, ht, cu_seqlens, ssm_state_indices, num_accepted_tokens,
+        N, T, tree_parent);
+}
+
+// Tree-aware k8 GDN conv+prepare (read-only conv_state; ancestor taps via tree_conv_anc_ptr[T, 3]).
+// Grid: (B, 80, 1), Block: (128, 1, 1).
+extern "C" __global__ __launch_bounds__(128)
+void gdn_conv_prepare_ba_tree_k8_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const __nv_bfloat16* __restrict__ w_ptr,
+    const __nv_bfloat16* __restrict__ conv_state_ptr,
+    const int32_t* __restrict__ conv_state_indices_ptr,
+    const int32_t* __restrict__ num_accepted_tokens_ptr,
+    const int32_t* __restrict__ query_start_loc_ptr,
+    __nv_bfloat16* __restrict__ snapshot_ptr,
+    __nv_bfloat16* __restrict__ o_ptr,
+    float* __restrict__ q_ptr,
+    float* __restrict__ k_ptr,
+    __nv_bfloat16* __restrict__ v_ptr,
+    const float* __restrict__ A_log_ptr,
+    const __nv_bfloat16* __restrict__ ba_ptr,
+    const __nv_bfloat16* __restrict__ dt_bias_ptr,
+    float* __restrict__ decay_ptr,
+    float* __restrict__ beta_ptr,
+    float scale,
+    float softplus_beta,
+    float softplus_threshold,
+    int32_t batch,
+    int32_t num_cache_lines,
+    int64_t stride_x_token,
+    int64_t stride_o_token,
+    const int32_t* __restrict__ tree_conv_anc_ptr) {
+    constexpr int MAX_TOK = 8;
+    const int idx_seq = static_cast<int>(blockIdx.x);
+    const int chunk = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    if (idx_seq >= batch || chunk >= (GDN_CONV_DIM / GDN_K)) {
+        return;
+    }
+
+    const int64_t conv_state_idx = static_cast<int64_t>(
+        conv_state_indices_ptr[static_cast<int64_t>(idx_seq) * static_cast<int64_t>(MAX_TOK)]);
+    if (conv_state_idx <= 0 || conv_state_idx >= static_cast<int64_t>(num_cache_lines)) {
+        return;
+    }
+
+    const int64_t query_start = static_cast<int64_t>(query_start_loc_ptr[idx_seq]);
+    const int64_t query_end = static_cast<int64_t>(query_start_loc_ptr[idx_seq + 1]);
+    const int64_t req_seqlen = query_end - query_start;
+    if (req_seqlen <= 0 || req_seqlen > MAX_TOK) {
+        return;
+    }
+
+    const int64_t accepted_offset =
+        static_cast<int64_t>(num_accepted_tokens_ptr[idx_seq]) - 1;
+    if (accepted_offset < 0 || accepted_offset + 2 >= GDN_CONV_STATE_STRIDE) {
+        return;
+    }
+
+    __shared__ float warp_sq[4];
+
+    const int64_t feat = static_cast<int64_t>(chunk) * GDN_K + tid;
+    const __nv_bfloat16* conv_base =
+        conv_state_ptr + conv_state_idx * GDN_CONV_STATE_SEQ_STRIDE +
+        feat * GDN_CONV_STATE_STRIDE;
+
+    // Read committed 3-tap history into registers; NEVER mutate conv_state_ptr during tree verify.
+    const __nv_bfloat16* prior = conv_base + accepted_offset;
+    const __nv_bfloat16 prior0 = prior[0];
+    const __nv_bfloat16 prior1 = prior[1];
+    const __nv_bfloat16 prior2 = prior[2];
+
+    const float4 w = load_bf16x4_as_f32(w_ptr + feat * 4);
+
+    float dt_bias_val = 0.0f;
+    float neg_exp_a_log = 0.0f;
+    if (chunk >= 2 * GDN_H && tid == 0) {
+        const int head = chunk - 2 * GDN_H;
+        dt_bias_val = __bfloat162float(dt_bias_ptr[head]);
+        neg_exp_a_log = -expf(A_log_ptr[head]);
+    }
+
+    __nv_bfloat16* snap_base =
+        snapshot_ptr +
+        (conv_state_idx - 1) * static_cast<int64_t>(MAX_TOK) *
+            (static_cast<int64_t>(GDN_CONV_DIM) * 3) +
+        feat * 3;
+
+    for (int64_t idx_token = 0; idx_token < req_seqlen; ++idx_token) {
+        const int64_t token = query_start + idx_token;
+        const int32_t anc0 = tree_conv_anc_ptr[token * 3 + 0];  // dist 3
+        const int32_t anc1 = tree_conv_anc_ptr[token * 3 + 1];  // dist 2
+        const int32_t anc2 = tree_conv_anc_ptr[token * 3 + 2];  // dist 1
+
+        const __nv_bfloat16 tap0 = load_tree_conv_tap(
+            anc0, prior0, prior1, prior2, x_ptr, query_start, stride_x_token, feat);
+        const __nv_bfloat16 tap1 = load_tree_conv_tap(
+            anc1, prior0, prior1, prior2, x_ptr, query_start, stride_x_token, feat);
+        const __nv_bfloat16 tap2 = load_tree_conv_tap(
+            anc2, prior0, prior1, prior2, x_ptr, query_start, stride_x_token, feat);
+        const __nv_bfloat16 x_bf16 = x_ptr[token * stride_x_token + feat];
+
+        __nv_bfloat16* snap_tok =
+            snap_base + idx_token * (static_cast<int64_t>(GDN_CONV_DIM) * 3);
+        snap_tok[0] = tap1;
+        snap_tok[1] = tap2;
+        snap_tok[2] = x_bf16;
+
+        const float sum = fmaf(
+            __bfloat162float(tap0),
+            w.x,
+            fmaf(
+                __bfloat162float(tap1),
+                w.y,
+                fmaf(
+                    __bfloat162float(tap2),
+                    w.z,
+                    __bfloat162float(x_bf16) * w.w)));
+        const float silu_val = sum / (1.0f + expf(-sum));
+        const __nv_bfloat16 out_bf16 = __float2bfloat16_rn(silu_val);
+        const float rounded = __bfloat162float(out_bf16);
+
+        if (o_ptr != nullptr) {
+            o_ptr[token * stride_o_token + feat] = out_bf16;
+        }
+
+        if (chunk < 2 * GDN_H) {
+            float sq = rounded * rounded;
+            #pragma unroll
+            for (int offset = 16; offset >= 1; offset >>= 1) {
+                sq += __shfl_xor_sync(0xffffffffu, sq, offset);
+            }
+            if (lane == 0) {
+                warp_sq[warp_id] = sq;
+            }
+            __syncthreads();
+            const float total_sq =
+                warp_sq[0] + warp_sq[1] + warp_sq[2] + warp_sq[3];
+            const float inv = rsqrtf(total_sq + 1e-6f);
+            if (chunk < GDN_H) {
+                q_ptr[token * GDN_KEY_DIM + static_cast<int64_t>(chunk) * GDN_K + tid] =
+                    (rounded * inv) * scale;
+            } else {
+                const int head = chunk - GDN_H;
+                k_ptr[token * GDN_KEY_DIM + static_cast<int64_t>(head) * GDN_K + tid] =
+                    rounded * inv;
+            }
+            if (idx_token + 1 < req_seqlen) {
+                __syncthreads();
+            }
+        } else {
+            const int head = chunk - 2 * GDN_H;
+            v_ptr[token * GDN_VALUE_DIM + static_cast<int64_t>(head) * GDN_V + tid] =
+                out_bf16;
+            if (tid == 0) {
+                const int64_t gate_offset = token * GDN_HV + head;
+                const int64_t ba_row = token * GDN_BA_STRIDE;
+                const float b_val = __bfloat162float(ba_ptr[ba_row + head]);
+                const float a_val = __bfloat162float(ba_ptr[ba_row + GDN_HV + head]);
+                const float x_gate = a_val + dt_bias_val;
+                const float bx = softplus_beta * x_gate;
+                const float softplus_x =
+                    (bx <= softplus_threshold)
+                        ? ((1.0f / softplus_beta) * logf(1.0f + expf(bx)))
+                        : x_gate;
+                const float g = neg_exp_a_log * softplus_x;
+                decay_ptr[gate_offset] = expf(g);
+                beta_ptr[gate_offset] = 1.0f / (1.0f + expf(-b_val));
+            }
+        }
+    }
+}
+
+// Tree-aware Layer 1 PLE dilated short-conv (C = 10240, K = 4, D = 3, STATE_LEN = 9, MAX_TOK = 8).
+// Bit-exact BF16 rounding matching kernels/layer0/ple.py:ple_short_conv_kernel.
+// tree_ple_anc_ptr[t * 10 + d] gives ancestor at distance d in 0..=9:
+//   anc >= 0  -> x_ptr[(q_start + anc) * C + c]
+//   anc in -9..-1 -> state_ptr[sid * C * 9 + c * 9 + (9 + anc)]
+// Grid: (M, 80, 1), Block: (128, 1, 1).
+extern "C" __global__ __launch_bounds__(128)
+void ple_short_conv_tree_k8_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const __nv_bfloat16* __restrict__ state_ptr,
+    const __nv_bfloat16* __restrict__ w_ptr,
+    const __nv_bfloat16* __restrict__ residual_ptr,
+    const __nv_bfloat16* __restrict__ outer_residual_ptr,
+    __nv_bfloat16* __restrict__ out_ptr,
+    __nv_bfloat16* __restrict__ history_ptr,
+    const int32_t* __restrict__ state_indices_ptr,
+    const int32_t* __restrict__ token_request_ptr,
+    const int32_t* __restrict__ query_start_ptr,
+    const int32_t* __restrict__ tree_ple_anc_ptr,
+    int32_t tokens) {
+    constexpr int MAX_TOK = 8;
+    const int t = static_cast<int>(blockIdx.x);
+    const int c = static_cast<int>(blockIdx.y) * 128 + static_cast<int>(threadIdx.x);
+    if (t >= tokens || c >= PLE_CHANNELS) {
+        return;
+    }
+
+    const int32_t r = token_request_ptr[t];
+    const int64_t q_start = static_cast<int64_t>(query_start_ptr[r]);
+    const int64_t j = static_cast<int64_t>(t) - q_start;
+    const int64_t sid = static_cast<int64_t>(state_indices_ptr[r]);
+    if (sid <= 0 || j < 0 || j >= MAX_TOK) {
+        return;
+    }
+
+    const __nv_bfloat16* base_state =
+        state_ptr + (sid * PLE_CHANNELS + c) * PLE_STATE_LEN;
+    const int32_t* anc = tree_ple_anc_ptr + static_cast<int64_t>(t) * 10;
+
+    // Conv taps k = 0, 1, 2, 3 correspond to distances d = 9, 6, 3, 0.
+    const float4 w = load_bf16x4_as_f32(w_ptr + static_cast<int64_t>(c) * PLE_KERNEL_SIZE);
+    const auto load_anc = [&](int d) -> __nv_bfloat16 {
+        const int32_t a = anc[d];
+        if (a >= 0) {
+            return x_ptr[(q_start + static_cast<int64_t>(a)) * PLE_CHANNELS + c];
+        }
+        const int idx = PLE_STATE_LEN + a;
+        return (idx >= 0 && idx < PLE_STATE_LEN) ? base_state[idx] : __float2bfloat16_rn(0.0f);
+    };
+
+    const float tap0 = __bfloat162float(load_anc(9));
+    const float tap1 = __bfloat162float(load_anc(6));
+    const float tap2 = __bfloat162float(load_anc(3));
+    const float tap3 = __bfloat162float(load_anc(0));
+
+    const float acc = fmaf(w.x, tap0, fmaf(w.y, tap1, fmaf(w.z, tap2, w.w * tap3)));
+    // Match ple_short_conv_kernel exact BF16 materialization order:
+    const float conv = __bfloat162float(__float2bfloat16_rn(acc));
+    const float silu_val = conv / (1.0f + expf(-conv));
+    const __nv_bfloat16 conv_output = __float2bfloat16_rn(silu_val);
+    const __nv_bfloat16 residual = residual_ptr[static_cast<int64_t>(t) * PLE_CHANNELS + c];
+    const __nv_bfloat16 ple_output =
+        __float2bfloat16_rn(__bfloat162float(residual) + __bfloat162float(conv_output));
+    const __nv_bfloat16 outer_residual =
+        outer_residual_ptr[static_cast<int64_t>(t) * PLE_CHANNELS + c];
+    const __nv_bfloat16 final_out =
+        __float2bfloat16_rn(__bfloat162float(outer_residual) + __bfloat162float(ple_output));
+    out_ptr[static_cast<int64_t>(t) * PLE_CHANNELS + c] = final_out;
+
+    // Post-token 9-tap snapshot: window slots i = 0..8 store distances d = 8..0.
+    __nv_bfloat16* snap =
+        history_ptr + (((sid - 1) * MAX_TOK + j) * PLE_CHANNELS + c) * PLE_STATE_LEN;
+    #pragma unroll
+    for (int i = 0; i < PLE_STATE_LEN; ++i) {
+        snap[i] = load_anc(PLE_STATE_LEN - 1 - i);
+    }
+}

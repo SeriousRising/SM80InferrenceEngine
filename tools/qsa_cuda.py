@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "qsa_cuda"
 SOURCE_FILE = SOURCE_DIR / "qsa_select_hist.cu"
 CUBIN_NAME = "qsa_select_hist.cubin"
+TREE_SOURCE_FILE = SOURCE_DIR / "qsa_tree.cu"
+TREE_CUBIN_NAME = "qsa_tree.cubin"
 
 BLOCK_TOPK = 512
 RATIO = 4
@@ -24,6 +26,16 @@ CAND_CAP = 3840
 MAX_SPLIT_ROWS = 16
 SPLIT_META_STRIDE = 4
 MAX_STATIC_SMEM_BYTES = 48 * 1024
+QSA_HEADS = 24
+QSA_KV_HEADS = 2
+QSA_HEAD_DIM = 256
+QSA_ROT = 64
+QSA_INDEX_HEADS = 4
+QSA_INDEX_DIM = 128
+QSA_RING = 8
+QSA_PAGE = 64
+QSA_MAX_TREE_DEPTH = 8
+QSA_MAX_CLOSED_BLOCKS = 2
 
 SELECT_ARGUMENTS = (
     ("scores_ptr", "*fp32"),
@@ -99,6 +111,143 @@ KERNEL_CONFIGS: tuple[tuple[str, tuple[tuple[str, str], ...], dict[str, int], st
             "CAND_CAP": CAND_CAP,
         },
         "(M, 1, 1)",
+    ),
+)
+
+TREE_QK_NORM_ROPE_CACHE_ARGUMENTS = (
+    ("qkv_ptr", "*bf16"),
+    ("q_norm_ptr", "*bf16"),
+    ("k_norm_ptr", "*bf16"),
+    ("cos_sin_ptr", "*bf16"),
+    ("rope_positions_ptr", "*i32"),
+    ("cache_positions_ptr", "*i32"),
+    ("token_request_ptr", "*i32"),
+    ("page_table_ptr", "*i32"),
+    ("page_table_stride", "i32"),
+    ("q_out_ptr", "*bf16"),
+    ("k_cache_ptr", "*bf16"),
+    ("v_cache_ptr", "*bf16"),
+    ("eps", "fp32"),
+)
+
+TREE_INDEX_PREP_ARGUMENTS = (
+    ("qkv_ptr", "*bf16"),
+    ("q_norm_ptr", "*bf16"),
+    ("k_norm_ptr", "*bf16"),
+    ("cos_sin_ptr", "*bf16"),
+    ("rope_positions_ptr", "*i32"),
+    ("token_request_ptr", "*i32"),
+    ("query_start_ptr", "*i32"),
+    ("request_slot_ptr", "*i32"),
+    ("tree_conv_anc_ptr", "*i32"),
+    ("index_q_ptr", "*bf16"),
+    ("ring_ptr", "*bf16"),
+    ("ring_snapshots_ptr", "*bf16"),
+    ("tree_compressed_ptr", "*bf16"),
+    ("eps", "fp32"),
+    ("snapshot_tokens", "i32"),
+)
+
+TREE_BLOCK_SCORES_ARGUMENTS = (
+    ("index_q_ptr", "*bf16"),
+    ("tree_compressed_ptr", "*bf16"),
+    ("token_request_ptr", "*i32"),
+    ("request_slot_ptr", "*i32"),
+    ("tree_closed_nodes_ptr", "*i32"),
+    ("tree_closed_blocks_ptr", "*i32"),
+    ("scores_ptr", "*fp32"),
+    ("scores_stride", "i32"),
+    ("snapshot_tokens", "i32"),
+)
+
+TREE_REMAP_SELECTION_ARGUMENTS = (
+    ("selection_ptr", "*i32"),
+    ("tree_path_slots_ptr", "*i32"),
+    ("tree_base_len_ptr", "*i32"),
+)
+
+TREE_COMMIT_COMPACT_ARGUMENTS = (
+    ("k_cache_ptrs", "*u64"),
+    ("v_cache_ptrs", "*u64"),
+    ("comp_cache_ptrs", "*u64"),
+    ("tree_comp_ptrs", "*u64"),
+    ("ring_snap_ptrs", "*u64"),
+    ("ring_cache_ptrs", "*u64"),
+    ("streams_a_ptr", "*bf16"),
+    ("path_packed", "u64"),
+    ("slot", "i32"),
+    ("base_len", "i32"),
+    ("accepted_len", "i32"),
+    ("snapshot_tokens", "i32"),
+    ("page_table_stride", "i32"),
+    ("num_qsa_layers", "i32"),
+    ("compact_streams", "i32"),
+)
+
+TREE_KERNEL_CONFIGS: tuple[
+    tuple[str, tuple[tuple[str, str], ...], dict[str, int], str, int], ...
+] = (
+    (
+        "qsa_qk_norm_rope_cache_tree_cuda",
+        TREE_QK_NORM_ROPE_CACHE_ARGUMENTS,
+        {
+            "HEADS": QSA_HEADS,
+            "KV_HEADS": QSA_KV_HEADS,
+            "D": QSA_HEAD_DIM,
+            "ROT": QSA_ROT,
+            "PAGE": QSA_PAGE,
+        },
+        "(M, 28, 1)",
+        8,
+    ),
+    (
+        "qsa_index_prep_tree_cuda",
+        TREE_INDEX_PREP_ARGUMENTS,
+        {
+            "INDEX_HEADS": QSA_INDEX_HEADS,
+            "INDEX_DIM": QSA_INDEX_DIM,
+            "ROT": QSA_ROT,
+            "RATIO": RATIO,
+            "RING": QSA_RING,
+        },
+        "(M, 5, 1)",
+        4,
+    ),
+    (
+        "qsa_tree_block_scores_cuda",
+        TREE_BLOCK_SCORES_ARGUMENTS,
+        {
+            "INDEX_HEADS": QSA_INDEX_HEADS,
+            "INDEX_DIM": QSA_INDEX_DIM,
+            "MAX_CLOSED_BLOCKS": QSA_MAX_CLOSED_BLOCKS,
+        },
+        "(M, 2, 1)",
+        4,
+    ),
+    (
+        "qsa_tree_remap_selection_cuda",
+        TREE_REMAP_SELECTION_ARGUMENTS,
+        {
+            "SEL_STRIDE": SEL_STRIDE,
+            "MAX_TREE_DEPTH": QSA_MAX_TREE_DEPTH,
+        },
+        "(M, 1, 1)",
+        8,
+    ),
+    (
+        "qsa_tree_commit_compact_cuda",
+        TREE_COMMIT_COMPACT_ARGUMENTS,
+        {
+            "KV_HEADS": QSA_KV_HEADS,
+            "D": QSA_HEAD_DIM,
+            "INDEX_DIM": QSA_INDEX_DIM,
+            "RATIO": RATIO,
+            "RING": QSA_RING,
+            "PAGE": QSA_PAGE,
+            "MAX_TREE_DEPTH": QSA_MAX_TREE_DEPTH,
+        },
+        "(1, N, 1)",
+        8,
     ),
 )
 
@@ -231,6 +380,8 @@ def compile_cubin(
 def manifest_for_digest(
     sha256_hex: str,
     ptxas_stats: dict[str, dict[str, int]] | None = None,
+    *,
+    tree_sha256_hex: str | None = None,
 ) -> dict[str, Any]:
     kernels = []
     for name, args, constexprs, grid in KERNEL_CONFIGS:
@@ -250,6 +401,24 @@ def manifest_for_digest(
         if ptxas_stats and name in ptxas_stats:
             entry["ptxas"] = dict(ptxas_stats[name])
         kernels.append(entry)
+    if tree_sha256_hex is not None:
+        for name, args, constexprs, grid, num_warps in TREE_KERNEL_CONFIGS:
+            entry = {
+                "name": name,
+                "entry_symbol": name,
+                "arguments": _arguments(args),
+                "hidden_arguments": [],
+                "constexprs": dict(constexprs),
+                "num_warps": num_warps,
+                "num_stages": 1,
+                "shared_memory_bytes": 0,
+                "grid": grid,
+                "cubin": TREE_CUBIN_NAME,
+                "sha256": tree_sha256_hex,
+            }
+            if ptxas_stats and name in ptxas_stats:
+                entry["ptxas"] = dict(ptxas_stats[name])
+            kernels.append(entry)
     manifest: dict[str, Any] = {
         "format": "sm80-cuda-kernels/v1",
         "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
@@ -274,10 +443,19 @@ def build_qsa_cuda(
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
     _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin)
-    if check_spills and ptxas_stats:
-        verify_ptxas_stats(ptxas_stats)
+    tree_cubin = out / TREE_CUBIN_NAME
+    _, tree_ptxas_stats = compile_cubin(nvcc, TREE_SOURCE_FILE, tree_cubin)
+    combined_ptxas = dict(ptxas_stats)
+    combined_ptxas.update(tree_ptxas_stats)
+    if check_spills and combined_ptxas:
+        verify_ptxas_stats(combined_ptxas)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-    manifest = manifest_for_digest(digest, ptxas_stats or None)
+    tree_digest = hashlib.sha256(tree_cubin.read_bytes()).hexdigest()
+    manifest = manifest_for_digest(
+        digest,
+        combined_ptxas or None,
+        tree_sha256_hex=tree_digest,
+    )
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",

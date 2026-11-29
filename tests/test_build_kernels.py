@@ -488,7 +488,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
             compiler.chmod(0o755)
             manifest = build_topk_cuda(root / "out", str(compiler))
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
-            self.assertEqual(len(manifest["kernels"]), 12)
+            self.assertEqual(len(manifest["kernels"]), 13)
             by_name = {kernel["name"]: kernel for kernel in manifest["kernels"]}
             self.assertEqual(
                 set(by_name),
@@ -498,6 +498,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     "lm_topk20_split_cuda",
                     "lm_topk20_merge_cuda",
                     "lm_topk20_penalized_split_cuda",
+                    "lm_topk20_penalized_tree_split_cuda",
                     "lm_topk20_penalized_merge_cuda",
                     "lm_argmax_split_cuda",
                     "lm_argmax_merge_cuda",
@@ -507,6 +508,11 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     "mtp_chain_step_link_v4_cuda",
                 },
             )
+            self.assertEqual(
+                by_name["lm_topk20_penalized_tree_split_cuda"]["constexprs"],
+                {"TOPK": 20, "MAX_SPLITS": 64},
+            )
+            self.assertEqual(len(by_name["lm_topk20_penalized_tree_split_cuda"]["arguments"]), 9)
             self.assertEqual(
                 by_name["lm_topk20_penalized_split_cuda"]["constexprs"],
                 {"TOPK": 20, "MAX_SPLITS": 64},
@@ -651,6 +657,9 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     "gdn_gated_rms_norm_cuda",
                     "gdn_batch_commit_restore_cuda",
                     "gdn_recurrent_warp_k8_fused_norm",
+                    "gdn_recurrent_warp_tree_k8",
+                    "gdn_conv_prepare_ba_tree_k8_cuda",
+                    "ple_short_conv_tree_k8_cuda",
                 },
             )
             for kernel in by_name.values():

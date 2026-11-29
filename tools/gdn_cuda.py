@@ -137,6 +137,34 @@ BATCH_COMMIT_RESTORE_ARGUMENTS = [
     ("snapshot_tokens", "i32"),
 ]
 
+RECURRENT_TREE_ARGUMENTS = RECURRENT_ARGUMENTS + [
+    ("tree_parent", "*i32"),
+]
+
+CONV_PREPARE_BA_TREE_ARGUMENTS = CONV_PREPARE_BA_ARGUMENTS + [
+    ("tree_conv_anc_ptr", "*i32"),
+]
+
+PLE_SHORT_CONV_TREE_ARGUMENTS = [
+    ("x_ptr", "*bf16"),
+    ("state_ptr", "*bf16"),
+    ("w_ptr", "*bf16"),
+    ("residual_ptr", "*bf16"),
+    ("outer_residual_ptr", "*bf16"),
+    ("out_ptr", "*bf16"),
+    ("history_ptr", "*bf16"),
+    ("state_indices_ptr", "*i32"),
+    ("token_request_ptr", "*i32"),
+    ("query_start_ptr", "*i32"),
+    ("tree_ple_anc_ptr", "*i32"),
+    ("tokens", "i32"),
+]
+
+PLE_CHANNELS = 10240
+PLE_STATE_LEN = 9
+PLE_KERNEL_SIZE = 4
+PLE_DILATION = 3
+
 
 def v_tiles_for(lanes_per_row: int, r_v: int, warps_per_block: int) -> int:
     if lanes_per_row not in (4, 8, 16, 32):
@@ -423,6 +451,75 @@ def build_gdn_cuda(
             "num_stages": 1,
             "shared_memory_bytes": 0,
             "grid": f"({decode_v_tiles}, B * 48, 1)",
+            "cubin": "gdn_warp.cubin",
+            "sha256": digest,
+        },
+        {
+            "name": "gdn_recurrent_warp_tree_k8",
+            "entry_symbol": "gdn_recurrent_warp_tree_k8",
+            "arguments": arguments(RECURRENT_TREE_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {
+                "H": 16,
+                "HV": 48,
+                "K": 128,
+                "V": GDN_V,
+                "LANES_PER_ROW": decode_lanes,
+                "R_V": decode_r_v,
+                "WARPS_PER_BLOCK": decode_warps,
+                "V_TILES": decode_v_tiles,
+                "SEQLEN": GDN_SEQLEN_K8,
+                "SNAPSHOT_TOKENS": GDN_SNAPSHOT_TOKENS_K8,
+                "STRIDE_STATE_INDICES": GDN_INDICES_SEQ_STRIDE_K8,
+            },
+            "num_warps": decode_warps,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": f"({decode_v_tiles}, B * 48, 1)",
+            "cubin": "gdn_warp.cubin",
+            "sha256": digest,
+        },
+        {
+            "name": "gdn_conv_prepare_ba_tree_k8_cuda",
+            "entry_symbol": "gdn_conv_prepare_ba_tree_k8_cuda",
+            "arguments": arguments(CONV_PREPARE_BA_TREE_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {
+                "H": 16,
+                "HV": 48,
+                "K": 128,
+                "V": GDN_V,
+                "CONV_DIM": GDN_CONV_DIM,
+                "SEQLEN": GDN_SEQLEN_K8,
+                "STATE_LEN": GDN_CONV_STATE_LEN,
+                "SNAPSHOT_TOKENS": GDN_SNAPSHOT_TOKENS_K8,
+                "STRIDE_CONV_STATE_SEQ": GDN_CONV_STATE_SEQ_STRIDE,
+                "STRIDE_STATE_INDICES": GDN_INDICES_SEQ_STRIDE_K8,
+                "BA_STRIDE": GDN_BA_STRIDE,
+            },
+            "num_warps": GDN_CONV_PREPARE_WARPS,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(B, 80, 1)",
+            "cubin": "gdn_warp.cubin",
+            "sha256": digest,
+        },
+        {
+            "name": "ple_short_conv_tree_k8_cuda",
+            "entry_symbol": "ple_short_conv_tree_k8_cuda",
+            "arguments": arguments(PLE_SHORT_CONV_TREE_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {
+                "C": PLE_CHANNELS,
+                "STATE_LEN": PLE_STATE_LEN,
+                "KERNEL_SIZE": PLE_KERNEL_SIZE,
+                "DILATION": PLE_DILATION,
+                "MAX_TOKENS": GDN_SNAPSHOT_TOKENS_K8,
+            },
+            "num_warps": GDN_CONV_PREPARE_WARPS,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(M, 80, 1)",
             "cubin": "gdn_warp.cubin",
             "sha256": digest,
         },

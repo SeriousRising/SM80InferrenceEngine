@@ -43,7 +43,7 @@ class TopkCudaPackTests(unittest.TestCase):
             manifest = build_topk_cuda(root / "out", str(compiler))
 
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
-            self.assertEqual(len(manifest["kernels"]), 12)
+            self.assertEqual(len(manifest["kernels"]), 13)
             by_name = {k["name"]: k for k in manifest["kernels"]}
             expected_names = {
                 "lm_topk_split_cuda",
@@ -52,6 +52,7 @@ class TopkCudaPackTests(unittest.TestCase):
                 "lm_topk20_merge_cuda",
                 "lm_topk20_penalized_split_cuda",
                 "lm_topk20_penalized_merge_cuda",
+                "lm_topk20_penalized_tree_split_cuda",
                 "lm_argmax_split_cuda",
                 "lm_argmax_merge_cuda",
                 "mtp_chain_step_link_cuda",

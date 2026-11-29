@@ -469,10 +469,13 @@ def check_manifest_abi(manifest: dict[str, Any]) -> None:
     from tools.gdn_cuda import (
         BATCH_COMMIT_RESTORE_ARGUMENTS,
         CONV_PREPARE_BA_ARGUMENTS,
+        CONV_PREPARE_BA_TREE_ARGUMENTS,
         GATED_RMS_NORM_ARGUMENTS,
+        PLE_SHORT_CONV_TREE_ARGUMENTS,
         PREFILL_PREPARE_ARGUMENTS,
         RECURRENT_ARGUMENTS,
         RECURRENT_FUSED_NORM_ARGUMENTS,
+        RECURRENT_TREE_ARGUMENTS,
         arguments,
     )
 
@@ -488,6 +491,9 @@ def check_manifest_abi(manifest: dict[str, Any]) -> None:
         "gdn_conv_prepare_ba_k8_cuda": arguments(CONV_PREPARE_BA_ARGUMENTS),
         "gdn_batch_commit_restore_cuda": arguments(BATCH_COMMIT_RESTORE_ARGUMENTS),
         "gdn_recurrent_warp_k8_fused_norm": arguments(RECURRENT_FUSED_NORM_ARGUMENTS),
+        "gdn_recurrent_warp_tree_k8": arguments(RECURRENT_TREE_ARGUMENTS),
+        "gdn_conv_prepare_ba_tree_k8_cuda": arguments(CONV_PREPARE_BA_TREE_ARGUMENTS),
+        "ple_short_conv_tree_k8_cuda": arguments(PLE_SHORT_CONV_TREE_ARGUMENTS),
     }
     by_name = {spec["name"]: spec for spec in manifest.get("kernels", [])}
     if set(by_name) != set(expected_args):

@@ -342,6 +342,9 @@ class QsaCudaPackTest(unittest.TestCase):
             manifest = qsa_cuda.build_qsa_cuda(out_dir, nvcc=str(fake_nvcc))
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
             expected_sha = hashlib.sha256((out_dir / qsa_cuda.CUBIN_NAME).read_bytes()).hexdigest()
+            expected_tree_sha = hashlib.sha256(
+                (out_dir / qsa_cuda.TREE_CUBIN_NAME).read_bytes()
+            ).hexdigest()
             self.assertEqual(
                 [k["name"] for k in manifest["kernels"]],
                 [
@@ -350,9 +353,14 @@ class QsaCudaPackTest(unittest.TestCase):
                     "qsa_select_split_thresh_cuda",
                     "qsa_select_split_compact_cuda",
                     "qsa_select_split_finalize_cuda",
+                    "qsa_qk_norm_rope_cache_tree_cuda",
+                    "qsa_index_prep_tree_cuda",
+                    "qsa_tree_block_scores_cuda",
+                    "qsa_tree_remap_selection_cuda",
+                    "qsa_tree_commit_compact_cuda",
                 ],
             )
-            for k in manifest["kernels"]:
+            for k in manifest["kernels"][:5]:
                 self.assertEqual(k["sha256"], expected_sha)
                 self.assertEqual(k["cubin"], qsa_cuda.CUBIN_NAME)
                 self.assertEqual(k["num_warps"], 16)
@@ -360,6 +368,10 @@ class QsaCudaPackTest(unittest.TestCase):
                 self.assertEqual(k["ptxas"]["stack_frame_bytes"], 0)
                 self.assertEqual(k["ptxas"]["spill_stores_bytes"], 0)
                 self.assertEqual(k["ptxas"]["spill_loads_bytes"], 0)
+            for k in manifest["kernels"][5:]:
+                self.assertEqual(k["sha256"], expected_tree_sha)
+                self.assertEqual(k["cubin"], qsa_cuda.TREE_CUBIN_NAME)
+                self.assertEqual(k["shared_memory_bytes"], 0)
 
             out_dir2 = tmp_path / "via_build_kernels"
             env = {**os.environ, "NVCC": str(fake_nvcc)}
@@ -378,7 +390,7 @@ class QsaCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 5 kernels", proc.stdout)
+            self.assertIn("wrote 10 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 

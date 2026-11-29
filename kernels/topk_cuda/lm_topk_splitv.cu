@@ -1521,3 +1521,121 @@ extern "C" __global__ void __launch_bounds__(THREADS) lm_topk20_penalized_merge_
     out_argmax_ptr[row] = (mapped != 0) ? map_ptr[argmax_id] : argmax_id;
   }
 }
+
+// Stage 1e (MTP Tree Speculation): Exact-FP32 presence-penalized Split-V Top-20 for
+// speculative trees (M <= 8). Identical to `lm_topk20_penalized_split_cuda`, except
+// row `row` penalizes only its own ancestor path tokens via `step_anc_mask_ptr[row]`
+// (bit k set iff node k is an ancestor of `row` or `k == row`; siblings are never penalized).
+// Shares `lm_topk20_penalized_merge_cuda` unchanged.
+// Grid: (splits, M, 1), Block: (256, 1, 1), 0 B dynamic smem, 0 B stack/spills.
+extern "C" __global__ void __launch_bounds__(THREADS, 4) lm_topk20_penalized_tree_split_cuda(
+    const uint16_t* __restrict__ logits_ptr,
+    uint64_t* __restrict__ part_keys_ptr,
+    int32_t* __restrict__ part_nan_ptr,
+    const uint32_t* __restrict__ presence_mask_ptr,
+    const int32_t* __restrict__ step_tokens_ptr,
+    const float* __restrict__ presence_penalty_ptr,
+    int32_t has_step_tokens,
+    int32_t V,
+    const uint32_t* __restrict__ step_anc_mask_ptr) {
+  const int split = static_cast<int>(blockIdx.x);
+  const int splits = static_cast<int>(gridDim.x);
+  const int row = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);
+
+  const int chunk_size = (V + splits - 1) / splits;
+  const int chunk_start = split * chunk_size;
+  const int chunk_end = (chunk_start + chunk_size < V) ? (chunk_start + chunk_size) : V;
+
+  const uint16_t* row_ptr = logits_ptr + static_cast<size_t>(row) * static_cast<size_t>(V);
+
+  const uint32_t anc_mask = (has_step_tokens != 0 && row < 8) ? step_anc_mask_ptr[row] : 0u;
+  const int32_t st0 = ((anc_mask & (1u << 0)) != 0u) ? step_tokens_ptr[0] : -1;
+  const int32_t st1 = ((anc_mask & (1u << 1)) != 0u) ? step_tokens_ptr[1] : -1;
+  const int32_t st2 = ((anc_mask & (1u << 2)) != 0u) ? step_tokens_ptr[2] : -1;
+  const int32_t st3 = ((anc_mask & (1u << 3)) != 0u) ? step_tokens_ptr[3] : -1;
+  const int32_t st4 = ((anc_mask & (1u << 4)) != 0u) ? step_tokens_ptr[4] : -1;
+  const int32_t st5 = ((anc_mask & (1u << 5)) != 0u) ? step_tokens_ptr[5] : -1;
+  const int32_t st6 = ((anc_mask & (1u << 6)) != 0u) ? step_tokens_ptr[6] : -1;
+  const int32_t st7 = ((anc_mask & (1u << 7)) != 0u) ? step_tokens_ptr[7] : -1;
+  const float penalty = *presence_penalty_ptr;
+
+  uint32_t keys[MAX_ELEMS_PER_THREAD];
+  int32_t local_nan = V;
+  uint64_t local_best = 0ull;
+
+#pragma unroll
+  for (int i = 0; i < MAX_ELEMS_PER_THREAD; ++i) {
+    const int idx = chunk_start + i * THREADS + tid;
+    if (idx < chunk_end) {
+      const uint16_t raw_bf16 = row_ptr[idx];
+      bool is_nan = (raw_bf16 & 0x7FFFu) > 0x7F80u;
+      uint32_t k = 0u;
+      if (!is_nan) {
+        float val = bf16_bits_to_f32(raw_bf16);
+        bool present = ((presence_mask_ptr[idx >> 5] >> (idx & 31)) & 1u) != 0u;
+        if (anc_mask != 0u) {
+          present = present ||
+                    (idx == st0) || (idx == st1) || (idx == st2) || (idx == st3) ||
+                    (idx == st4) || (idx == st5) || (idx == st6) || (idx == st7);
+        }
+        if (present) {
+          val = __fsub_rn(val, penalty);
+        }
+        bool pen_nan = false;
+        k = f32_to_order_key(val, pen_nan);
+        is_nan = pen_nan;
+      }
+      keys[i] = k;
+      if (is_nan && idx < local_nan) {
+        local_nan = idx;
+      }
+      const uint64_t cand = pack_candidate_f32(k, idx);
+      if (cand > local_best) {
+        local_best = cand;
+      }
+    } else {
+      keys[i] = 0u;
+    }
+  }
+
+  __shared__ uint64_t smem_u64[WARPS + 1];
+  __shared__ int32_t smem_i32[WARPS + 1];
+
+  uint64_t* out_part =
+      part_keys_ptr + static_cast<size_t>(row * splits + split) * TOPK_FAST;
+
+  for (int pick = 0; pick < TOPK_FAST; ++pick) {
+    const uint64_t best = block_max_u64(local_best, smem_u64);
+    if (tid == 0) {
+      out_part[pick] = best;
+    }
+    if (best == 0ull) {
+      continue;
+    }
+    if (local_best == best) {
+      const int32_t win_id = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(best));
+      const int slot = (win_id - chunk_start) / THREADS;
+      uint64_t next_best = 0ull;
+#pragma unroll
+      for (int i = 0; i < MAX_ELEMS_PER_THREAD; ++i) {
+        if (i == slot) {
+          keys[i] = 0u;
+        }
+        const uint32_t k = keys[i];
+        if (k != 0u) {
+          const uint64_t cand = pack_candidate_f32(k, chunk_start + i * THREADS + tid);
+          if (cand > next_best) {
+            next_best = cand;
+          }
+        }
+      }
+      local_best = next_best;
+    }
+  }
+
+  const int32_t min_nan = block_min_i32(local_nan, smem_i32);
+  if (tid == 0) {
+    part_nan_ptr[row * splits + split] = min_nan;
+  }
+}
