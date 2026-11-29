@@ -33287,6 +33287,299 @@ fn wave_p3b_skip_prefill_final_hc_preserves_target_multi_and_slices_final_chunk(
     );
     drafter.commit(d_req, 19).unwrap();
 }
+
+#[test]
+fn wave_p5_prefill_gdn_hc_fusion_dispatch_compat_and_zero_vram() {
+    let package = tiny_package();
+    let directory = kernels();
+    let gdn_legacy_dir = gdn_cuda_kernels();
+    let gdn_dir = Directory::new();
+    super::gdn_cuda::write_mock_pack_with_fused_norm(&gdn_dir.0, false);
+    let gdn_chunk_v3_dir = Directory::new();
+    super::gdn_chunk_cuda::write_mock_pack(&gdn_chunk_v3_dir.0);
+    let gdn_chunk_v2_dir = Directory::new();
+    super::gdn_chunk_cuda::write_mock_pack_v2(&gdn_chunk_v2_dir.0);
+    let hc_v7_dir = Directory::new();
+    super::hc_cuda::write_mock_pack(&hc_v7_dir.0);
+    let hc_v6_dir = Directory::new();
+    super::hc_cuda::write_mock_pack_v6(&hc_v6_dir.0);
+
+    // 1) Defaults are all false; dependency validation rejects misconfigured combinations.
+    let defaults = ExecutorOptions::default();
+    assert!(!defaults.gdn_prefill_conv_fused);
+    assert!(!defaults.gdn_prefill_norm_cuda);
+    assert!(!defaults.qwen_hc_gated_mix_cuda);
+
+    let ctx_err = context();
+    assert!(
+        load_with(
+            &ctx_err,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                gdn_kernels: GdnKernels::CudaWarp,
+                gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+                gdn_prefill_conv_fused: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("--gdn-prefill-conv-fused requires --gdn-kernels cuda-chunk")
+    );
+    assert!(
+        load_with(
+            &ctx_err,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                gdn_kernels: GdnKernels::Legacy,
+                gdn_prefill_norm_cuda: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("--gdn-prefill-norm-cuda requires --gdn-kernels")
+    );
+    assert!(
+        load_with(
+            &ctx_err,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                hc_kernels: HcKernels::FusedExact,
+                qwen_hc_gated_mix_cuda: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("--qwen-hc-gated-mix-cuda requires --qwen-hc-cuda")
+    );
+    // Legacy 3-kernel gdn_cuda, legacy v2 gdn_chunk_cuda, and legacy v6 hc_cuda rejected cleanly when P5 flags enabled.
+    assert!(
+        load_with(
+            &ctx_err,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                gdn_kernels: GdnKernels::CudaChunk,
+                gdn_cuda_kernels: Some(gdn_legacy_dir.0.clone()),
+                gdn_chunk_cuda_kernels: Some(gdn_chunk_v2_dir.0.clone()),
+                gdn_prefill_norm_cuda: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .unwrap()
+        .to_string()
+        .contains(gdn_cuda::GATED_RMS_NORM_KERNEL)
+    );
+    assert!(
+        load_with(
+            &ctx_err,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                gdn_kernels: GdnKernels::CudaChunk,
+                gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+                gdn_chunk_cuda_kernels: Some(gdn_chunk_v2_dir.0.clone()),
+                gdn_prefill_conv_fused: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .unwrap()
+        .to_string()
+        .contains(gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_KERNEL)
+    );
+    assert!(
+        load_with(
+            &ctx_err,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                hc_kernels: HcKernels::FusedExact,
+                qwen_hc_cuda: QwenHcCudaMode::Bf16,
+                qwen_hc_cuda_kernels: Some(hc_v6_dir.0.clone()),
+                qwen_hc_gated_mix_cuda: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .err()
+        .unwrap()
+        .to_string()
+        .contains(hc_cuda::GATED_MIX_CHUNKS_KERNEL)
+    );
+
+    // 2) Baseline (all P5 flags OFF, gdn_decode_fast OFF) on legacy v2/v6 packs loads cleanly.
+    let base_opts = ExecutorOptions {
+        pipeline_payload: true,
+        hc_kernels: HcKernels::FusedExact,
+        qwen_hc_cuda: QwenHcCudaMode::Bf16,
+        qwen_hc_cuda_kernels: Some(hc_v6_dir.0.clone()),
+        gdn_kernels: GdnKernels::CudaChunk,
+        gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+        gdn_chunk_cuda_kernels: Some(gdn_chunk_v2_dir.0.clone()),
+        max_step_tokens: Some(128),
+        ..ExecutorOptions::default()
+    };
+    let ctx_base = context();
+    let mut base_exec = load_with(&ctx_base, &package, &directory, &base_opts).unwrap();
+    let base_footprint = base_exec.footprint.allocated();
+    let base_req = base_exec.acquire().unwrap();
+    base_exec.initialize_fresh(base_req).unwrap();
+
+    mock::clear_launches();
+    let _ = base_exec
+        .step_generation_prefill_timed(&[decode(base_req, 64)])
+        .unwrap();
+    let base_prefill = mock::launches();
+    assert!(
+        base_prefill
+            .iter()
+            .any(|l| l.name == "gdn_conv_prefill_kernel")
+    );
+    assert!(
+        base_prefill
+            .iter()
+            .any(|l| l.name == "gdn_conv_final_state_kernel")
+    );
+    assert!(
+        base_prefill
+            .iter()
+            .any(|l| l.name == gdn_cuda::PREFILL_PREPARE_KERNEL)
+    );
+    assert!(
+        base_prefill
+            .iter()
+            .any(|l| l.name == "gdn_gated_rms_norm_kernel")
+    );
+    assert!(
+        base_prefill
+            .iter()
+            .any(|l| l.name == "hc_gated_mix_chunks_kernel")
+    );
+    assert!(
+        !base_prefill
+            .iter()
+            .any(|l| l.name == gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_KERNEL)
+    );
+    assert!(
+        !base_prefill
+            .iter()
+            .any(|l| l.name == hc_cuda::GATED_MIX_CHUNKS_KERNEL)
+    );
+    base_exec.commit(base_req, 63).unwrap();
+
+    mock::clear_launches();
+    let _ = base_exec
+        .bench_step_generation(&[decode(base_req, 5)])
+        .unwrap();
+    let base_decode_names: Vec<String> = mock::launches().into_iter().map(|l| l.name).collect();
+    base_exec.commit(base_req, 4).unwrap();
+
+    // 3) Wave P5 (all 3 flags ON, gdn_decode_fast OFF) on v3/v7 packs:
+    //    - 0 B VRAM delta vs baseline
+    //    - Prefill dispatches fused conv+prepare, CUDA gated_rms_norm, and CUDA hc_gated_mix_chunks
+    //    - Decode launches are 100% identical to baseline!
+    let p5_opts = ExecutorOptions {
+        pipeline_payload: true,
+        hc_kernels: HcKernels::FusedExact,
+        qwen_hc_cuda: QwenHcCudaMode::Bf16,
+        qwen_hc_cuda_kernels: Some(hc_v7_dir.0.clone()),
+        qwen_hc_gated_mix_cuda: true,
+        gdn_kernels: GdnKernels::CudaChunk,
+        gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+        gdn_chunk_cuda_kernels: Some(gdn_chunk_v3_dir.0.clone()),
+        gdn_prefill_conv_fused: true,
+        gdn_prefill_norm_cuda: true,
+        max_step_tokens: Some(128),
+        ..ExecutorOptions::default()
+    };
+    let ctx_p5 = context();
+    let mut p5_exec = load_with(&ctx_p5, &package, &directory, &p5_opts).unwrap();
+    assert_eq!(
+        p5_exec.footprint.allocated(),
+        base_footprint,
+        "Wave P5 flags must have 0 B VRAM delta"
+    );
+    let p5_req = p5_exec.acquire().unwrap();
+    p5_exec.initialize_fresh(p5_req).unwrap();
+
+    mock::clear_launches();
+    let _ = p5_exec
+        .step_generation_prefill_timed(&[decode(p5_req, 64)])
+        .unwrap();
+    let p5_prefill = mock::launches();
+    let conv_fused = p5_prefill
+        .iter()
+        .find(|l| l.name == gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_KERNEL)
+        .expect("P5a must launch gdn_conv_prepare_ba_prefill_cuda on prefill");
+    assert_eq!(conv_fused.grid, [1, 80, 1]);
+    assert_eq!(conv_fused.block, [128, 1, 1]);
+    assert_eq!(
+        conv_fused.arguments[6], 0,
+        "o_ptr must be null when diagnostics off"
+    );
+    assert!(
+        !p5_prefill
+            .iter()
+            .any(|l| l.name == "gdn_conv_prefill_kernel")
+    );
+    assert!(
+        !p5_prefill
+            .iter()
+            .any(|l| l.name == "gdn_conv_final_state_kernel")
+    );
+    assert!(
+        !p5_prefill
+            .iter()
+            .any(|l| l.name == gdn_cuda::PREFILL_PREPARE_KERNEL)
+    );
+    let norm_cuda = p5_prefill
+        .iter()
+        .find(|l| l.name == gdn_cuda::GATED_RMS_NORM_KERNEL)
+        .expect("P5c must launch gdn_gated_rms_norm_cuda on prefill");
+    assert_eq!(norm_cuda.grid, [64, 48, 1]);
+    assert_eq!(norm_cuda.block, [32, 1, 1]);
+    assert!(
+        !p5_prefill
+            .iter()
+            .any(|l| l.name == "gdn_gated_rms_norm_kernel")
+    );
+    let hc_mix_cuda: Vec<_> = p5_prefill
+        .iter()
+        .filter(|l| l.name == hc_cuda::GATED_MIX_CHUNKS_KERNEL)
+        .collect();
+    assert_eq!(
+        hc_mix_cuda.len(),
+        2,
+        "P5b must replace both attn+mlp hc_gated_mix_chunks"
+    );
+    assert_eq!(hc_mix_cuda[0].grid, [64, 5, 1]);
+    assert_eq!(hc_mix_cuda[0].block, [64, 1, 1]);
+    assert!(
+        !p5_prefill
+            .iter()
+            .any(|l| l.name == "hc_gated_mix_chunks_kernel")
+    );
+    p5_exec.commit(p5_req, 63).unwrap();
+
+    // Decode step (M=5) must be 100% invariant with all 3 P5 flags ON.
+    mock::clear_launches();
+    let _ = p5_exec.bench_step_generation(&[decode(p5_req, 5)]).unwrap();
+    let p5_decode_names: Vec<String> = mock::launches().into_iter().map(|l| l.name).collect();
+    assert_eq!(
+        p5_decode_names, base_decode_names,
+        "Wave P5 flags must cause zero changes on decode"
+    );
+    p5_exec.commit(p5_req, 4).unwrap();
+}
 mod parallel_qsa;
 mod sampling;
 mod slots;

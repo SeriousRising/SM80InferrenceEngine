@@ -24,6 +24,10 @@ ptxas info    : Compiling entry function 'gdn_chunk64_state_scan_cuda' for 'sm_8
 ptxas info    : Function properties for gdn_chunk64_state_scan_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 92 registers, 29440 bytes smem, 464 bytes cmem[0]
+ptxas info    : Compiling entry function 'gdn_conv_prepare_ba_prefill_cuda' for 'sm_80'
+ptxas info    : Function properties for gdn_conv_prepare_ba_prefill_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 44 registers, 0 bytes smem, 512 bytes cmem[0]
 """
 
 
@@ -217,26 +221,36 @@ class GdnChunkCudaPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / gdn_chunk_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 2)
+            self.assertEqual(len(manifest["kernels"]), 3)
             self.assertEqual(
                 [k["name"] for k in manifest["kernels"]],
                 [
                     gdn_chunk_cuda.WY_PREP_KERNEL,
                     gdn_chunk_cuda.STATE_SCAN_KERNEL,
+                    gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_KERNEL,
                 ],
             )
             self.assertEqual(
                 [k["grid"] for k in manifest["kernels"]],
-                ["(cdiv(M, 64), B * 48, 1)", "(4, B * 48, 1)"],
+                ["(cdiv(M, 64), B * 48, 1)", "(4, B * 48, 1)", "(cdiv(M, 64), B * 80, 1)"],
             )
             wy_args = {a["name"]: a["type"] for a in manifest["kernels"][0]["arguments"]}
             scan_args = {a["name"]: a["type"] for a in manifest["kernels"][1]["arguments"]}
+            conv_args = {a["name"]: a["type"] for a in manifest["kernels"][2]["arguments"]}
             self.assertEqual(wy_args["w_out"], "*bf16")
             self.assertEqual(wy_args["u_out"], "*bf16")
             self.assertEqual(wy_args["g_cum_out"], "*fp32")
             self.assertEqual(scan_args["w"], "*bf16")
             self.assertEqual(scan_args["u"], "*bf16")
             self.assertEqual(scan_args["g_cum"], "*fp32")
+            self.assertEqual(conv_args["x_ptr"], "*bf16")
+            self.assertEqual(conv_args["conv_state_ptr"], "*bf16")
+            self.assertEqual(conv_args["ba_ptr"], "*bf16")
+            self.assertEqual(conv_args["q_ptr"], "*fp32")
+            self.assertEqual(conv_args["k_ptr"], "*fp32")
+            self.assertEqual(conv_args["v_ptr"], "*bf16")
+            self.assertEqual(conv_args["decay_ptr"], "*fp32")
+            self.assertEqual(conv_args["beta_ptr"], "*fp32")
 
             for kernel in manifest["kernels"]:
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
@@ -269,7 +283,7 @@ class GdnChunkCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 2 kernels", proc.stdout)
+            self.assertIn("wrote 3 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -324,18 +338,27 @@ class GdnChunkCudaPackTest(unittest.TestCase):
             self.assertEqual(payload["mode"], "dry-run")
             self.assertEqual(
                 payload["kernels"],
-                [gdn_chunk_cuda.WY_PREP_KERNEL, gdn_chunk_cuda.STATE_SCAN_KERNEL],
+                [
+                    gdn_chunk_cuda.WY_PREP_KERNEL,
+                    gdn_chunk_cuda.STATE_SCAN_KERNEL,
+                    gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_KERNEL,
+                ],
             )
             self.assertEqual(
                 payload["single_seq_lengths"],
                 [1, 17, 63, 64, 65, 128, 257, 1024, 2048],
             )
             self.assertIn("single_t65_init_pos_final_null", payload["parity_cases"])
+            self.assertIn("conv_single_t1_chunk1_short", payload["conv_prepare_parity_cases"])
+            self.assertIn("conv_single_t2_chunk1_short", payload["conv_prepare_parity_cases"])
+            self.assertIn("conv_single_t3072_chunk1", payload["conv_prepare_parity_cases"])
             self.assertEqual(payload["bench_lengths"], [1024, 2048])
+            self.assertEqual(payload["conv_prepare_bench_lengths"], [1024, 2048, 3072])
             self.assertEqual(payload["tolerances"]["max_abs_o"], 1.5e-2)
             self.assertEqual(payload["tolerances"]["max_abs_ht"], 1.5e-2)
             self.assertEqual(payload["tolerances"]["min_cos_sim_o"], 0.9995)
             self.assertEqual(payload["tolerances"]["min_cos_sim_ht"], 0.9998)
+            self.assertEqual(payload["tolerances"]["conv_prepare_max_abs"], 1e-3)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self):
@@ -377,6 +400,8 @@ class GdnChunkCudaPackTest(unittest.TestCase):
         self.assertIn("const __nv_bfloat16* __restrict__ u", src)
         self.assertIn("void gdn_chunk64_wy_prep_cuda(", src)
         self.assertIn("void gdn_chunk64_state_scan_cuda(", src)
+        self.assertIn("void gdn_conv_prepare_ba_prefill_cuda(", src)
+        self.assertIn("load_and_update_conv_state_ch(", src)
         # h0 and ht may alias: never __restrict__ them.
         self.assertNotIn("__restrict__ h0", src)
         self.assertNotIn("__restrict__ ht", src)
@@ -503,6 +528,92 @@ class GdnChunkCudaPackTest(unittest.TestCase):
                 self.assertLessEqual(h_max, test_gdn_chunk_cuda.MAX_ABS_HT_TOL)
                 self.assertGreaterEqual(o_cos, test_gdn_chunk_cuda.MIN_COS_SIM_O)
                 self.assertGreaterEqual(h_cos, test_gdn_chunk_cuda.MIN_COS_SIM_HT)
+
+    def test_conv_prepare_ba_prefill_tile_and_state_math_offline(self):
+        """Verify warp-tiled (WARP_T=16, CTA_T=64) conv1d+final_state+prepare logic offline."""
+        rng = np.random.default_rng(20261128)
+        C = 64  # representative channel slice (subset of 10240)
+        for label, seq_lens, has_init in (
+            ("t1_chunk0", [1], False),
+            ("t1_chunk1_short", [1], True),
+            ("t2_chunk1_short", [2], True),
+            ("t3_chunk1", [3], True),
+            ("t17_cross_warp", [17], True),
+            ("t65_cross_tile", [65], True),
+            ("varlen_multi", [1, 2, 0, 16, 65], True),
+        ):
+            with self.subTest(case=label):
+                total = sum(seq_lens)
+                x = _to_bf16((rng.standard_normal((max(total, 1), C)) * 0.5).astype(np.float32))
+                w = _to_bf16((rng.standard_normal((C, 4)) * 0.5).astype(np.float32))
+                init_states = (
+                    _to_bf16((rng.standard_normal((len(seq_lens), C, 3)) * 0.5).astype(np.float32))
+                    if has_init
+                    else np.zeros((len(seq_lens), C, 3), dtype=np.float32)
+                )
+
+                # Reference: sequential gdn_conv_prefill + gdn_conv_final_state
+                ref_out = np.zeros((max(total, 1), C), dtype=np.float32)
+                ref_state = init_states.copy()
+                # Kernel model: warp-tiled (tile_idx * 64 + warp_id * 16), only local_start == 0
+                # reads/writes conv_state.
+                got_out = np.zeros((max(total, 1), C), dtype=np.float32)
+                got_state = init_states.copy()
+
+                bos = 0
+                for s_idx, L in enumerate(seq_lens):
+                    if L == 0:
+                        continue
+                    eos = bos + L
+                    # Reference
+                    padded = np.concatenate([init_states[s_idx].T, x[bos:eos]], axis=0)
+                    acc = (
+                        padded[0:L] * w[:, 0]
+                        + padded[1 : L + 1] * w[:, 1]
+                        + padded[2 : L + 2] * w[:, 2]
+                        + padded[3 : L + 3] * w[:, 3]
+                    )
+                    ref_out[bos:eos] = _to_bf16(acc / (1.0 + np.exp(-acc)))
+                    for c_col in range(3):
+                        pos = L - 3 + c_col
+                        if pos >= 0:
+                            ref_state[s_idx, :, c_col] = x[bos + pos]
+                        else:
+                            ref_state[s_idx, :, c_col] = init_states[s_idx, :, pos + 3]
+
+                    # Kernel warp-tiled model (order reversed across tiles to verify race-freedom!)
+                    n_tiles = (L + 63) // 64
+                    for tile_idx in reversed(range(n_tiles)):
+                        for warp_id in reversed(range(4)):
+                            local_start = tile_idx * 64 + warp_id * 16
+                            if local_start >= L:
+                                continue
+                            L_warp = min(16, L - local_start)
+                            t_warp = bos + local_start
+                            if local_start == 0:
+                                c0 = got_state[s_idx, :, 0].copy()
+                                c1 = got_state[s_idx, :, 1].copy()
+                                c2 = got_state[s_idx, :, 2].copy()
+                                pos0, pos1, pos2 = L - 3, L - 2, L - 1
+                                got_state[s_idx, :, 0] = (
+                                    x[bos + pos0] if pos0 >= 0 else (c1 if pos0 == -2 else c2)
+                                )
+                                got_state[s_idx, :, 1] = x[bos + pos1] if pos1 >= 0 else c2
+                                got_state[s_idx, :, 2] = x[bos + pos2]
+                            else:
+                                assert local_start >= 16 >= 3
+                                c0 = x[t_warp - 3].copy()
+                                c1 = x[t_warp - 2].copy()
+                                c2 = x[t_warp - 1].copy()
+                            for i in range(L_warp):
+                                c3 = x[t_warp + i]
+                                s = c0 * w[:, 0] + c1 * w[:, 1] + c2 * w[:, 2] + c3 * w[:, 3]
+                                c0, c1, c2 = c1, c2, c3
+                                got_out[t_warp + i] = _to_bf16(s / (1.0 + np.exp(-s)))
+                    bos = eos
+
+                np.testing.assert_array_equal(got_state, ref_state)
+                np.testing.assert_allclose(got_out, ref_out, atol=1e-5, rtol=1e-5)
 
 
 if __name__ == "__main__":

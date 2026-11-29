@@ -26,14 +26,21 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.gdn_chunk_cuda import (
+    CONV_PREPARE_BA_PREFILL_KERNEL,
     CUBIN_NAME,
+    GDN_BA_STRIDE,
     GDN_CHUNK,
+    GDN_CONV_CHUNKS,
+    GDN_CONV_DIM,
+    GDN_CONV_STATE_STRIDE,
     GDN_H,
     GDN_HV,
     GDN_INDICES_SEQ_STRIDE,
     GDN_K,
+    GDN_KEY_DIM,
     GDN_V,
     GDN_V_TILES,
+    GDN_VALUE_DIM,
     GdnChunkCudaDriver,
     KERNEL_CONFIGS,
     SOURCE_FILE,
@@ -42,6 +49,8 @@ from tools.gdn_chunk_cuda import (
 )
 
 Q_SCALE = 1.0 / math.sqrt(GDN_K)
+GDN_QKVZ_WIDTH = GDN_CONV_DIM + GDN_VALUE_DIM
+CONV_PREPARE_MAX_ABS_TOL = 1e-3
 MAX_ABS_O_TOL = 1.5e-2
 MAX_ABS_HT_TOL = 1.5e-2
 MIN_COS_SIM_O = 0.9995
@@ -150,6 +159,116 @@ PARITY_CASES: tuple[dict[str, Any], ...] = (
 
 BENCH_LENGTHS = (1024, 2048)
 
+CONV_PREPARE_PARITY_CASES: tuple[dict[str, Any], ...] = (
+    {
+        "name": "conv_single_t1_chunk0",
+        "seq_lens": [1],
+        "has_initial_state": False,
+        "write_o": False,
+        "include_null": False,
+        "seed": 4101,
+    },
+    {
+        "name": "conv_single_t1_chunk1_short",
+        "seq_lens": [1],
+        "has_initial_state": True,
+        "write_o": True,
+        "include_null": False,
+        "seed": 4102,
+    },
+    {
+        "name": "conv_single_t2_chunk1_short",
+        "seq_lens": [2],
+        "has_initial_state": True,
+        "write_o": False,
+        "include_null": False,
+        "seed": 4103,
+    },
+    {
+        "name": "conv_single_t3_chunk1",
+        "seq_lens": [3],
+        "has_initial_state": True,
+        "write_o": True,
+        "include_null": False,
+        "seed": 4104,
+    },
+    {
+        "name": "conv_single_t15_chunk0",
+        "seq_lens": [15],
+        "has_initial_state": False,
+        "write_o": False,
+        "include_null": False,
+        "seed": 4105,
+    },
+    {
+        "name": "conv_single_t16_chunk1",
+        "seq_lens": [16],
+        "has_initial_state": True,
+        "write_o": False,
+        "include_null": False,
+        "seed": 4106,
+    },
+    {
+        "name": "conv_single_t17_chunk1",
+        "seq_lens": [17],
+        "has_initial_state": True,
+        "write_o": True,
+        "include_null": False,
+        "seed": 4107,
+    },
+    {
+        "name": "conv_single_t63_chunk0",
+        "seq_lens": [63],
+        "has_initial_state": False,
+        "write_o": False,
+        "include_null": False,
+        "seed": 4108,
+    },
+    {
+        "name": "conv_single_t64_chunk1",
+        "seq_lens": [64],
+        "has_initial_state": True,
+        "write_o": False,
+        "include_null": False,
+        "seed": 4109,
+    },
+    {
+        "name": "conv_single_t65_chunk1",
+        "seq_lens": [65],
+        "has_initial_state": True,
+        "write_o": True,
+        "include_null": False,
+        "seed": 4110,
+    },
+    {
+        "name": "conv_multiseq_varlen_short_empty_null",
+        "seq_lens": [1, 2, 17, 0, 65, 130, 19],
+        "has_initial_state": True,
+        "write_o": False,
+        "include_null": True,
+        "seed": 4111,
+    },
+    {
+        "name": "conv_chained_65_then_2",
+        "seq_lens": [65],
+        "chain_next_seq_lens": [2],
+        "has_initial_state": False,
+        "write_o": False,
+        "include_null": False,
+        "seed": 4112,
+    },
+    {
+        "name": "conv_single_t3072_chunk1",
+        "seq_lens": [3072],
+        "has_initial_state": True,
+        "write_o": False,
+        "include_null": False,
+        "seed": 4113,
+    },
+)
+
+CONV_PREPARE_BENCH_LENGTHS = (1024, 2048, 3072)
+
 
 def max_chunks_for(seq_lens: list[int]) -> int:
     longest = max(seq_lens, default=0)
@@ -173,14 +292,17 @@ def dry_run_plan(
         "kernels": [cfg[0] for cfg in KERNEL_CONFIGS],
         "single_seq_lengths": list(SINGLE_SEQ_LENGTHS),
         "parity_cases": [case["name"] for case in PARITY_CASES],
+        "conv_prepare_parity_cases": [case["name"] for case in CONV_PREPARE_PARITY_CASES],
         "bench_enabled": bench,
         "bench_lengths": list(BENCH_LENGTHS),
+        "conv_prepare_bench_lengths": list(CONV_PREPARE_BENCH_LENGTHS),
         "tolerances": {
             "max_abs_o": MAX_ABS_O_TOL,
             "max_abs_ht": MAX_ABS_HT_TOL,
             "min_cos_sim_o": MIN_COS_SIM_O,
             "min_cos_sim_ht": MIN_COS_SIM_HT,
             "min_cos_sim": MIN_COS_SIM,
+            "conv_prepare_max_abs": CONV_PREPARE_MAX_ABS_TOL,
         },
         "projected_layers": NUM_GDN_LAYERS_RANK0,
     }
@@ -556,6 +678,395 @@ def run_benchmark(
     return rows
 
 
+def reference_conv_prepare_ba_prefill_torch(
+    x_qkvz,
+    conv_w,
+    conv_state,
+    conv_state_indices,
+    num_accepted,
+    query_starts,
+    A_log,
+    ba,
+    dt_bias,
+    *,
+    scale: float = Q_SCALE,
+    softplus_beta: float = 1.0,
+    softplus_threshold: float = 20.0,
+):
+    """Exact PyTorch reference matching `gdn_conv_prefill` + `gdn_conv_final_state` + `gdn_prefill_prepare`."""
+    import torch
+
+    device = x_qkvz.device
+    total = int(x_qkvz.shape[0])
+    batch = int(conv_state_indices.shape[0])
+    num_cache_lines = int(conv_state.shape[0])
+    out_state = conv_state.clone()
+    conv_out = torch.full((total, GDN_CONV_DIM), -5.0, dtype=torch.bfloat16, device=device)
+    q_out = torch.full((total, GDN_H, GDN_K), -5.0, dtype=torch.float32, device=device)
+    k_out = torch.full((total, GDN_H, GDN_K), -5.0, dtype=torch.float32, device=device)
+    v_out = torch.full((total, GDN_HV, GDN_V), -5.0, dtype=torch.bfloat16, device=device)
+    decay_out = torch.full((total, GDN_HV), -5.0, dtype=torch.float32, device=device)
+    beta_out = torch.full((total, GDN_HV), -5.0, dtype=torch.float32, device=device)
+
+    w_f = conv_w.float()  # [10240, 4]
+    a_log_f = A_log.float()
+    dt_bias_f = dt_bias.float()
+    for seq in range(batch):
+        state_idx = int(conv_state_indices[seq, 0].item())
+        if state_idx <= 0 or state_idx >= num_cache_lines:
+            continue
+        bos = int(query_starts[seq].item())
+        eos = int(query_starts[seq + 1].item())
+        seq_len = eos - bos
+        if seq_len <= 0:
+            continue
+        acc_off = int(num_accepted[seq].item()) - 1
+        if acc_off < 0 or acc_off + 2 >= GDN_CONV_STATE_STRIDE:
+            continue
+        init_win = conv_state[state_idx, :, acc_off : acc_off + 3].clone()  # [10240, 3]
+        x_seq = x_qkvz[bos:eos, :GDN_CONV_DIM]  # [seq_len, 10240]
+        # Concatenate initial 3 taps + sequence inputs: [seq_len + 3, 10240]
+        padded = torch.cat([init_win.transpose(0, 1), x_seq], dim=0).float()
+        acc = (
+            padded[0:seq_len] * w_f[:, 0]
+            + padded[1 : seq_len + 1] * w_f[:, 1]
+            + padded[2 : seq_len + 2] * w_f[:, 2]
+            + padded[3 : seq_len + 3] * w_f[:, 3]
+        )
+        silu = acc / (1.0 + torch.exp(-acc))
+        silu_bf16 = silu.to(torch.bfloat16)
+        conv_out[bos:eos] = silu_bf16
+
+        # Final 3 taps written to conv_state[state_idx, :, acc_off..acc_off+3]
+        if seq_len >= 3:
+            final_taps = x_seq[seq_len - 3 : seq_len].transpose(0, 1)
+        elif seq_len == 2:
+            final_taps = torch.cat([init_win[:, 2:3], x_seq.transpose(0, 1)], dim=1)
+        else:
+            final_taps = torch.cat([init_win[:, 1:3], x_seq.transpose(0, 1)], dim=1)
+        out_state[state_idx, :, acc_off : acc_off + 3] = final_taps
+
+        # Prepare q, k (L2-norm FP32), v (BF16), decay & beta (FP32)
+        c_f = silu_bf16.float()
+        q_raw = c_f[:, :GDN_KEY_DIM].view(seq_len, GDN_H, GDN_K)
+        k_raw = c_f[:, GDN_KEY_DIM : 2 * GDN_KEY_DIM].view(seq_len, GDN_H, GDN_K)
+        q_norm = q_raw * torch.rsqrt((q_raw * q_raw).sum(dim=-1, keepdim=True) + 1e-6) * scale
+        k_norm = k_raw * torch.rsqrt((k_raw * k_raw).sum(dim=-1, keepdim=True) + 1e-6)
+        q_out[bos:eos] = q_norm
+        k_out[bos:eos] = k_norm
+        v_out[bos:eos] = silu_bf16[:, 2 * GDN_KEY_DIM :].view(seq_len, GDN_HV, GDN_V)
+
+        b_f = ba[bos:eos, :GDN_HV].float()
+        a_f = ba[bos:eos, GDN_HV:GDN_BA_STRIDE].float()
+        x_gate = a_f + dt_bias_f[None, :]
+        bx = softplus_beta * x_gate
+        sp = torch.where(
+            bx <= softplus_threshold,
+            (1.0 / softplus_beta) * torch.log(1.0 + torch.exp(bx)),
+            x_gate,
+        )
+        g = -torch.exp(a_log_f)[None, :] * sp
+        decay_out[bos:eos] = torch.exp(g)
+        beta_out[bos:eos] = 1.0 / (1.0 + torch.exp(-b_f))
+
+    return {
+        "conv_state": out_state,
+        "conv_out": conv_out,
+        "q": q_out,
+        "k": k_out,
+        "v": v_out,
+        "decay": decay_out,
+        "beta": beta_out,
+    }
+
+
+def _make_conv_prepare_inputs(
+    seq_lens: list[int],
+    *,
+    has_initial_state: bool,
+    include_null: bool,
+    seed: int,
+    device: str,
+    existing_state=None,
+) -> dict[str, Any]:
+    import torch
+
+    gen = torch.Generator(device=device).manual_seed(seed)
+    batch = len(seq_lens)
+    total = sum(seq_lens)
+    rows = max(total, 1)
+    cu = [0]
+    for length in seq_lens:
+        cu.append(cu[-1] + length)
+    query_starts = torch.tensor(cu, dtype=torch.int32, device=device)
+    num_cache_lines = batch + 2
+    conv_state_indices = torch.zeros(
+        (batch, GDN_INDICES_SEQ_STRIDE), dtype=torch.int32, device=device
+    )
+    num_accepted = torch.ones((batch,), dtype=torch.int32, device=device)
+    for i in range(batch):
+        if include_null and i == batch - 1:
+            conv_state_indices[i, 0] = 0
+        else:
+            conv_state_indices[i, 0] = i + 1
+            if batch > 1 and i == 1:
+                num_accepted[i] = 3  # exercises non-zero accepted_offset = 2
+
+    if existing_state is not None:
+        conv_state = existing_state.clone()
+    elif has_initial_state:
+        conv_state = (
+            torch.randn(
+                (num_cache_lines, GDN_CONV_DIM, GDN_CONV_STATE_STRIDE),
+                dtype=torch.bfloat16,
+                device=device,
+                generator=gen,
+            )
+            * 0.5
+        )
+    else:
+        conv_state = torch.zeros(
+            (num_cache_lines, GDN_CONV_DIM, GDN_CONV_STATE_STRIDE),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+
+    x_qkvz = (
+        torch.randn(
+            (rows, GDN_QKVZ_WIDTH), dtype=torch.bfloat16, device=device, generator=gen
+        )
+        * 0.5
+    )
+    conv_w = (
+        torch.randn((GDN_CONV_DIM, 4), dtype=torch.bfloat16, device=device, generator=gen)
+        * 0.5
+    )
+    A_log = torch.empty((GDN_HV,), dtype=torch.float32, device=device).uniform_(
+        -3.0, 0.5, generator=gen
+    )
+    dt_bias = (
+        torch.randn((GDN_HV,), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+    )
+    ba = (
+        torch.randn((rows, GDN_BA_STRIDE), dtype=torch.bfloat16, device=device, generator=gen)
+        * 1.5
+    )
+    return {
+        "x_qkvz": x_qkvz,
+        "conv_w": conv_w,
+        "conv_state": conv_state,
+        "conv_state_indices": conv_state_indices,
+        "num_accepted": num_accepted,
+        "query_starts": query_starts,
+        "A_log": A_log,
+        "ba": ba,
+        "dt_bias": dt_bias,
+        "batch": batch,
+        "total": total,
+        "num_cache_lines": num_cache_lines,
+        "seq_lens": seq_lens,
+    }
+
+
+def check_conv_prepare_parity(
+    driver: GdnChunkCudaDriver,
+    chunk_fns: dict[str, Any],
+    device: str,
+) -> list[dict[str, Any]]:
+    import torch
+
+    if CONV_PREPARE_BA_PREFILL_KERNEL not in chunk_fns:
+        print(f"=== Skipping {CONV_PREPARE_BA_PREFILL_KERNEL} (legacy v2 pack) ===")
+        return []
+
+    stream_ptr = torch.cuda.current_stream().cuda_stream
+    entry = chunk_fns[CONV_PREPARE_BA_PREFILL_KERNEL]
+    results: list[dict[str, Any]] = []
+    print(f"=== Parity: {CONV_PREPARE_BA_PREFILL_KERNEL} vs PyTorch reference ===")
+
+    def _run_one(label: str, data: dict[str, Any], write_o: bool):
+        ref = reference_conv_prepare_ba_prefill_torch(
+            data["x_qkvz"],
+            data["conv_w"],
+            data["conv_state"],
+            data["conv_state_indices"],
+            data["num_accepted"],
+            data["query_starts"],
+            data["A_log"],
+            data["ba"],
+            data["dt_bias"],
+        )
+        got_state = data["conv_state"].clone()
+        rows = max(data["total"], 1)
+        got_o = torch.full((rows, GDN_CONV_DIM), -5.0, dtype=torch.bfloat16, device=device)
+        got_q = torch.full((rows, GDN_H, GDN_K), -5.0, dtype=torch.float32, device=device)
+        got_k = torch.full((rows, GDN_H, GDN_K), -5.0, dtype=torch.float32, device=device)
+        got_v = torch.full((rows, GDN_HV, GDN_V), -5.0, dtype=torch.bfloat16, device=device)
+        got_decay = torch.full((rows, GDN_HV), -5.0, dtype=torch.float32, device=device)
+        got_beta = torch.full((rows, GDN_HV), -5.0, dtype=torch.float32, device=device)
+
+        max_tiles = max(1, (data["total"] + GDN_CHUNK - 1) // GDN_CHUNK)
+        driver.launch(
+            entry,
+            (max_tiles, data["batch"] * GDN_CONV_CHUNKS, 1),
+            [
+                data["x_qkvz"],
+                data["conv_w"],
+                got_state,
+                data["conv_state_indices"],
+                data["num_accepted"],
+                data["query_starts"],
+                got_o if write_o else 0,
+                got_q,
+                got_k,
+                got_v,
+                data["A_log"],
+                data["ba"],
+                data["dt_bias"],
+                got_decay,
+                got_beta,
+                Q_SCALE,
+                1.0,
+                20.0,
+                data["batch"],
+                data["num_cache_lines"],
+                GDN_QKVZ_WIDTH,
+                GDN_CONV_DIM,
+            ],
+            stream_ptr,
+        )
+        torch.cuda.synchronize()
+
+        state_max = float((got_state.float() - ref["conv_state"].float()).abs().max().item())
+        q_max = float((got_q - ref["q"]).abs().max().item())
+        k_max = float((got_k - ref["k"]).abs().max().item())
+        v_max = float((got_v.float() - ref["v"].float()).abs().max().item())
+        dec_max = float((got_decay - ref["decay"]).abs().max().item())
+        bet_max = float((got_beta - ref["beta"]).abs().max().item())
+        o_max = (
+            float((got_o.float() - ref["conv_out"].float()).abs().max().item())
+            if write_o
+            else 0.0
+        )
+        print(
+            f"  {label:40s} state={state_max:.1e} q={q_max:.2e} k={k_max:.2e} "
+            f"v={v_max:.2e} dec={dec_max:.2e} bet={bet_max:.2e} o={o_max:.2e}"
+        )
+        if (
+            state_max != 0.0
+            or max(q_max, k_max, v_max, dec_max, bet_max, o_max) > CONV_PREPARE_MAX_ABS_TOL
+        ):
+            raise AssertionError(
+                f"{label} failed conv_prepare_ba_prefill parity: "
+                f"state={state_max}, q={q_max}, k={k_max}, v={v_max}, "
+                f"dec={dec_max}, bet={bet_max}, o={o_max}"
+            )
+        results.append(
+            {
+                "name": label,
+                "seq_lens": data["seq_lens"],
+                "state_max": state_max,
+                "q_max": q_max,
+                "k_max": k_max,
+                "v_max": v_max,
+                "decay_max": dec_max,
+                "beta_max": bet_max,
+                "o_max": o_max,
+            }
+        )
+        return got_state
+
+    for case in CONV_PREPARE_PARITY_CASES:
+        data = _make_conv_prepare_inputs(
+            list(case["seq_lens"]),
+            has_initial_state=bool(case["has_initial_state"]),
+            include_null=bool(case["include_null"]),
+            seed=int(case["seed"]),
+            device=device,
+        )
+        final_state = _run_one(case["name"], data, bool(case["write_o"]))
+        if "chain_next_seq_lens" in case:
+            next_data = _make_conv_prepare_inputs(
+                list(case["chain_next_seq_lens"]),
+                has_initial_state=True,
+                include_null=False,
+                seed=int(case["seed"]) + 1000,
+                device=device,
+                existing_state=final_state,
+            )
+            _run_one(f"{case['name']}_step2", next_data, False)
+    return results
+
+
+def run_conv_prepare_benchmark(
+    driver: GdnChunkCudaDriver,
+    chunk_fns: dict[str, Any],
+    device: str,
+    *,
+    warmup: int,
+    iters: int,
+) -> list[dict[str, Any]]:
+    import torch
+
+    if CONV_PREPARE_BA_PREFILL_KERNEL not in chunk_fns:
+        return []
+    stream_ptr = torch.cuda.current_stream().cuda_stream
+    entry = chunk_fns[CONV_PREPARE_BA_PREFILL_KERNEL]
+    rows: list[dict[str, Any]] = []
+    print(
+        f"=== Batched CUDA-event benchmark: {CONV_PREPARE_BA_PREFILL_KERNEL} "
+        f"(warmup={warmup}, iters={iters}, x{NUM_GDN_LAYERS_RANK0}L projected) ==="
+    )
+    for t in CONV_PREPARE_BENCH_LENGTHS:
+        data = _make_conv_prepare_inputs(
+            [t], has_initial_state=True, include_null=False, seed=9500 + t, device=device
+        )
+        q_buf = torch.empty((t, GDN_H, GDN_K), dtype=torch.float32, device=device)
+        k_buf = torch.empty((t, GDN_H, GDN_K), dtype=torch.float32, device=device)
+        v_buf = torch.empty((t, GDN_HV, GDN_V), dtype=torch.bfloat16, device=device)
+        dec_buf = torch.empty((t, GDN_HV), dtype=torch.float32, device=device)
+        bet_buf = torch.empty((t, GDN_HV), dtype=torch.float32, device=device)
+        max_tiles = (t + GDN_CHUNK - 1) // GDN_CHUNK
+        args = [
+            data["x_qkvz"],
+            data["conv_w"],
+            data["conv_state"],
+            data["conv_state_indices"],
+            data["num_accepted"],
+            data["query_starts"],
+            0,
+            q_buf,
+            k_buf,
+            v_buf,
+            data["A_log"],
+            data["ba"],
+            data["dt_bias"],
+            dec_buf,
+            bet_buf,
+            Q_SCALE,
+            1.0,
+            20.0,
+            data["batch"],
+            data["num_cache_lines"],
+            GDN_QKVZ_WIDTH,
+            GDN_CONV_DIM,
+        ]
+        ms = _time_batched_ms(
+            lambda: driver.launch(entry, (max_tiles, GDN_CONV_CHUNKS, 1), args, stream_ptr),
+            warmup=warmup,
+            iters=iters,
+        )
+        print(f"  T={t:4d}: fused_conv_prepare={ms:.3f} ms (x20L={ms * NUM_GDN_LAYERS_RANK0:5.2f} ms)")
+        rows.append(
+            {
+                "T": t,
+                "conv_prepare_ms": ms,
+                "conv_prepare_20l_ms": ms * NUM_GDN_LAYERS_RANK0,
+            }
+        )
+    return rows
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -577,7 +1088,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--bench",
         action="store_true",
-        help="with --execute, also run batched CUDA-event benchmarks at T=1024 and T=2048",
+        help="with --execute, also run batched CUDA-event benchmarks at T=1024, 2048, and 3072",
     )
     args = parser.parse_args(argv)
 
@@ -598,12 +1109,26 @@ def main(argv: list[str] | None = None) -> int:
     chunk_mods, chunk_fns = driver.load_pack(args.kernels)
     gdn_mods, gdn_fns = driver.load_pack(args.gdn_cuda_kernels)
     try:
+        for name, entry in chunk_fns.items():
+            local_bytes = driver.local_size_bytes(entry)
+            if local_bytes != 0:
+                raise AssertionError(
+                    f"{name}: non-zero CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES={local_bytes}"
+                )
         check_parity(driver, chunk_fns, gdn_fns, device)
+        check_conv_prepare_parity(driver, chunk_fns, device)
         if args.bench:
             run_benchmark(
                 driver,
                 chunk_fns,
                 gdn_fns,
+                device,
+                warmup=args.warmup,
+                iters=args.iters,
+            )
+            run_conv_prepare_benchmark(
+                driver,
+                chunk_fns,
                 device,
                 warmup=args.warmup,
                 iters=args.iters,

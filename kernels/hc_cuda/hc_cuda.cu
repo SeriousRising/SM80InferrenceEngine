@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Raw SM80 CUDA Hyper-Connections kernel pack (Wave Q5d v3 Tensor-Core +
-// Wave Q26-up + Wave D6 Q46 v5 + Wave P3 v6 M<=64).
+// Wave Q26-up + Wave D6 Q46 v5 + Wave P3 v6 M<=64 + Wave P5b v7 prefill mix).
 //
-// Thirteen entry points in one SM80 cubin (`hc_cuda.cubin`), zero PyTorch headers,
+// Fourteen entry points in one SM80 cubin (`hc_cuda.cubin`), zero PyTorch headers,
 // 0 B stack frame / register spills:
 //   1. hc_combine_norm_cuda: fused residual stream combine + Gemma RMSNorm
 //      (H = 2560, HC = 4, vectorized 16B uint4 loads/stores, 256 threads/CTA,
@@ -52,6 +52,9 @@
 //      repacked hc_up + hc_gated_mix_chunks; loads pt0..pt4 ONCE from HBM and
 //      loops over 16-row m_tiles reusing the 12.25 KiB static smem (0 B spills,
 //      bit-exact with hc_up_gated_mix_w8a16_repacked_cuda).
+//  14. hc_gated_mix_chunks_cuda (Wave P5b v7): vectorized uint4 SM80 CUDA
+//      hc_gated_mix_chunks for arbitrary M >= 1 (prefill M > qwen_hc_cuda_max_m;
+//      Grid=(M, 5, 1), Block=(64, 1, 1), 0 B smem, 0 B spills, 0-1 ULP BF16).
 
 #include <cuda_bf16.h>
 #include <cstdint>
@@ -2412,4 +2415,92 @@ extern "C" __global__ __launch_bounds__(128) void hc_up_gated_mix_w8a16_repacked
       __syncthreads();
     }
   }
+}
+
+namespace {
+
+__device__ __forceinline__ void accum_gated_mix_pair(
+    uint32_t np, uint32_t gp, float& a0, float& a1) {
+  const float nf0 = __uint_as_float(np << 16);
+  const float nf1 = __uint_as_float(np & 0xffff0000u);
+  const float gf0 = __uint_as_float(gp << 16);
+  const float gf1 = __uint_as_float(gp & 0xffff0000u);
+  a0 = __fadd_rn(a0, __fmul_rn(sigmoid_f32(gf0), nf0));
+  a1 = __fadd_rn(a1, __fmul_rn(sigmoid_f32(gf1), nf1));
+}
+
+}  // namespace
+
+// 14. Wave P5b (hc_cuda_v7): Vectorized 128-bit uint4 SM80 CUDA
+//     hc_gated_mix_chunks for arbitrary M >= 1 (prefill path where
+//     M > qwen_hc_cuda_max_m).
+//     5 chunks * 64 threads * 8 BF16 = 2560 exact (zero tail divergence,
+//     0 B smem, 0 B spills/stack, 0 B extra VRAM, 0-1 ULP BF16 vs Triton).
+// Grid: (M, 5, 1), Block: (64, 1, 1).
+extern "C" __global__ __launch_bounds__(64) void hc_gated_mix_chunks_cuda(
+    const __nv_bfloat16* __restrict__ normed,
+    const __nv_bfloat16* __restrict__ gates,
+    __nv_bfloat16* __restrict__ out,
+    int32_t tokens) {
+  const int64_t token = static_cast<int64_t>(blockIdx.x);
+  const int chunk = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tokens <= 0 || token >= static_cast<int64_t>(tokens) || chunk >= 5 || tid >= 64) {
+    return;
+  }
+  constexpr int64_t H_VEC8 = HC_H / 8;  // 320 uint4s per row
+  const int64_t col_vec = static_cast<int64_t>(chunk) * 64 + tid;
+  const int64_t base_vec = token * static_cast<int64_t>(HC_STREAMS) * H_VEC8 + col_vec;
+
+  const uint4* normed4 = reinterpret_cast<const uint4*>(normed);
+  const uint4* gates4 = reinterpret_cast<const uint4*>(gates);
+  uint4* out4 = reinterpret_cast<uint4*>(out);
+
+  // Batch streams 0..1 then streams 2..3 (4 x LDG.E.128 in flight per pair)
+  // for full SM80 occupancy (<= 32 regs/thread) and HBM2e saturation.
+  const uint4 n0 = __ldg(normed4 + base_vec);
+  const uint4 g0 = __ldg(gates4 + base_vec);
+  const uint4 n1 = __ldg(normed4 + base_vec + H_VEC8);
+  const uint4 g1 = __ldg(gates4 + base_vec + H_VEC8);
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  float acc2 = 0.0f;
+  float acc3 = 0.0f;
+  float acc4 = 0.0f;
+  float acc5 = 0.0f;
+  float acc6 = 0.0f;
+  float acc7 = 0.0f;
+
+  accum_gated_mix_pair(n0.x, g0.x, acc0, acc1);
+  accum_gated_mix_pair(n0.y, g0.y, acc2, acc3);
+  accum_gated_mix_pair(n0.z, g0.z, acc4, acc5);
+  accum_gated_mix_pair(n0.w, g0.w, acc6, acc7);
+
+  accum_gated_mix_pair(n1.x, g1.x, acc0, acc1);
+  accum_gated_mix_pair(n1.y, g1.y, acc2, acc3);
+  accum_gated_mix_pair(n1.z, g1.z, acc4, acc5);
+  accum_gated_mix_pair(n1.w, g1.w, acc6, acc7);
+
+  const uint4 n2 = __ldg(normed4 + base_vec + 2 * H_VEC8);
+  const uint4 g2 = __ldg(gates4 + base_vec + 2 * H_VEC8);
+  const uint4 n3 = __ldg(normed4 + base_vec + 3 * H_VEC8);
+  const uint4 g3 = __ldg(gates4 + base_vec + 3 * H_VEC8);
+
+  accum_gated_mix_pair(n2.x, g2.x, acc0, acc1);
+  accum_gated_mix_pair(n2.y, g2.y, acc2, acc3);
+  accum_gated_mix_pair(n2.z, g2.z, acc4, acc5);
+  accum_gated_mix_pair(n2.w, g2.w, acc6, acc7);
+
+  accum_gated_mix_pair(n3.x, g3.x, acc0, acc1);
+  accum_gated_mix_pair(n3.y, g3.y, acc2, acc3);
+  accum_gated_mix_pair(n3.z, g3.z, acc4, acc5);
+  accum_gated_mix_pair(n3.w, g3.w, acc6, acc7);
+
+  const uint4 packed_out = make_uint4(
+      pack_bf16x2_rn(__fmul_rn(acc0, 0.25f), __fmul_rn(acc1, 0.25f)),
+      pack_bf16x2_rn(__fmul_rn(acc2, 0.25f), __fmul_rn(acc3, 0.25f)),
+      pack_bf16x2_rn(__fmul_rn(acc4, 0.25f), __fmul_rn(acc5, 0.25f)),
+      pack_bf16x2_rn(__fmul_rn(acc6, 0.25f), __fmul_rn(acc7, 0.25f)));
+  out4[token * H_VEC8 + col_vec] = packed_out;
 }

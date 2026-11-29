@@ -1220,6 +1220,18 @@ pub struct ExecutorOptions {
     /// final arriving CTA of `gdn_recurrent_warp_k8_fused_norm` (keeps full 16 V_TILES/head,
     /// ~24 KB scratch at c1, requires `--gdn-decode-fast`; default off).
     pub gdn_fused_norm: bool,
+    /// Wave P5a (`--gdn-prefill-conv-fused`): opt-in fused SM80 CUDA prefill causal conv1d +
+    /// SiLU + final conv_state update + L2-normalized q/k + v + direct in_proj_ba decay/beta
+    /// (`gdn_conv_prepare_ba_prefill_cuda` in `gdn_chunk_cuda`), eliminating `split_ba_bf16`,
+    /// Triton `gdn_conv_prefill` + `gdn_conv_final_state`, `gdn_prefill_prepare`, and the
+    /// `63 MB/layer` `conv_output` HBM round-trip. Requires `--gdn-kernels cuda-chunk`;
+    /// 0 B extra VRAM; zero decode changes; default off.
+    pub gdn_prefill_conv_fused: bool,
+    /// Wave P5c (`--gdn-prefill-norm-cuda`): opt-in dispatch of existing SM80 CUDA
+    /// `gdn_gated_rms_norm_cuda` (from `gdn_cuda`) during prefill steps (`M = 1..=4096`)
+    /// even when `--gdn-decode-fast` is off. Requires `--gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk`;
+    /// 0 B extra VRAM; zero decode changes; default off.
+    pub gdn_prefill_norm_cuda: bool,
     /// `tools/build_kernels.py --set gdn_cuda` output. Defaults to the sibling of `--kernels`.
     pub gdn_cuda_kernels: Option<PathBuf>,
     /// `tools/gdn_chunk_cuda.py` / `tools/build_kernels.py --set gdn_chunk_cuda` output
@@ -1545,6 +1557,11 @@ pub struct ExecutorOptions {
     /// `hc_up_gated_mix_w8a16_repacked_cuda`; `0 B` extra steady-state VRAM; requires
     /// `--qwen-hc-cuda w8a16` and an 11-entry `hc_cuda` pack).
     pub qwen_hc_cuda_v5: bool,
+    /// Wave P5b (`--qwen-hc-gated-mix-cuda`): opt-in vectorized `uint4` SM80 CUDA
+    /// `hc_gated_mix_chunks_cuda` replacing Triton `hc_gated_mix_chunks` on the prefill
+    /// path (`M > qwen_hc_cuda_max_m`, arbitrary `M = 1..=4096`). Requires `--qwen-hc-cuda bf16|w8a16`
+    /// and a 14-entry `hc_cuda` v7 pack; 0 B extra VRAM; zero decode changes; default off.
+    pub qwen_hc_gated_mix_cuda: bool,
     /// Wave Q1b (`--qwen-prefill-last-logits`): during generation prefill, run `lm_head` +
     /// argmax/topk only on each request's last token (and skip completely on non-final chunks).
     pub qwen_prefill_last_logits: bool,
@@ -1645,6 +1662,8 @@ impl Default for ExecutorOptions {
             gdn_kernels: GdnKernels::default(),
             gdn_decode_fast: false,
             gdn_fused_norm: false,
+            gdn_prefill_conv_fused: false,
+            gdn_prefill_norm_cuda: false,
             gdn_cuda_kernels: None,
             gdn_chunk_cuda_kernels: None,
             moe_backend: MoeBackend::default(),
@@ -1732,6 +1751,7 @@ impl Default for ExecutorOptions {
             qwen_hc_cuda_max_m: HC_CUDA_DEFAULT_MAX_M,
             qwen_hc_up_repacked: false,
             qwen_hc_cuda_v5: false,
+            qwen_hc_gated_mix_cuda: false,
             qwen_prefill_last_logits: false,
             qwen_skip_prefill_final_hc: false,
             qwen_slim_scratch: false,
@@ -3784,6 +3804,8 @@ pub struct Layer0Executor<'ctx> {
     gdn_kernels: GdnKernels,
     gdn_decode_fast: bool,
     gdn_fused_norm: bool,
+    gdn_prefill_conv_fused: bool,
+    gdn_prefill_norm_cuda: bool,
     gdn_fused_norm_scratch: Option<GdnFusedNormScratch<'ctx>>,
     fast_pipeline_stage: bool,
     fast_ple_stage: bool,
@@ -3825,6 +3847,7 @@ pub struct Layer0Executor<'ctx> {
     qwen_hc_cuda_max_m: usize,
     qwen_hc_up_repacked: bool,
     qwen_hc_cuda_v5: bool,
+    qwen_hc_gated_mix_cuda: bool,
     qwen_moe_block_size: QwenMoeBlockSize,
     qwen_moe_fused_swiglu: bool,
     qwen_fast_moe_align: bool,
@@ -4540,6 +4563,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         if options.qwen_hc_cuda_v5 && !options.qwen_hc_cuda.uses_w8a16() {
             return Err(ExecutorError::Manifest(
                 "--qwen-hc-cuda-v5 requires --qwen-hc-cuda w8a16".to_owned(),
+            ));
+        }
+        if options.qwen_hc_gated_mix_cuda && !options.qwen_hc_cuda.is_enabled() {
+            return Err(ExecutorError::Manifest(
+                "--qwen-hc-gated-mix-cuda requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
             ));
         }
         if options.qwen_hc_cuda.is_enabled() {
@@ -5727,6 +5755,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--gdn-fused-norm requires --gdn-decode-fast".to_owned(),
             ));
         }
+        if options.gdn_prefill_conv_fused && options.gdn_kernels != GdnKernels::CudaChunk {
+            return Err(ExecutorError::Manifest(
+                "--gdn-prefill-conv-fused requires --gdn-kernels cuda-chunk".to_owned(),
+            ));
+        }
+        if options.gdn_prefill_norm_cuda && !options.gdn_kernels.uses_gdn_cuda() {
+            return Err(ExecutorError::Manifest(
+                "--gdn-prefill-norm-cuda requires --gdn-kernels cuda-warp, cuda-hybrid, or cuda-chunk"
+                    .to_owned(),
+            ));
+        }
         if options.gdn_kernels != GdnKernels::CudaChunk && options.gdn_chunk_cuda_kernels.is_some()
         {
             return Err(ExecutorError::Manifest(
@@ -5744,6 +5783,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ctx,
                 &directory,
                 options.gdn_decode_fast,
+                options.gdn_prefill_norm_cuda,
                 extended_decode,
             )?)
         } else {
@@ -5756,7 +5796,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("gdn_chunk_cuda")
             });
-            Some(gdn_chunk_cuda::GdnChunkCudaBackend::load(ctx, &directory)?)
+            Some(gdn_chunk_cuda::GdnChunkCudaBackend::load(
+                ctx,
+                &directory,
+                options.gdn_prefill_conv_fused,
+            )?)
         } else {
             None
         };
@@ -6127,6 +6171,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 options.qwen_hc_cuda,
                 repack_hc_up,
                 options.qwen_hc_cuda_v5,
+                options.qwen_hc_gated_mix_cuda,
                 options.qwen_hc_cuda_max_m,
             )?)
         } else {
@@ -6783,6 +6828,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 gdn_kernels: options.gdn_kernels,
                 gdn_decode_fast: options.gdn_decode_fast,
                 gdn_fused_norm: options.gdn_fused_norm,
+                gdn_prefill_conv_fused: options.gdn_prefill_conv_fused,
+                gdn_prefill_norm_cuda: options.gdn_prefill_norm_cuda,
                 gdn_fused_norm_scratch,
                 fast_pipeline_stage: options.fast_pipeline_stage,
                 fast_ple_stage: options.fast_ple_stage,
@@ -6822,6 +6869,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qwen_hc_cuda_max_m: options.qwen_hc_cuda_max_m,
                 qwen_hc_up_repacked: options.qwen_hc_up_repacked,
                 qwen_hc_cuda_v5: options.qwen_hc_cuda_v5,
+                qwen_hc_gated_mix_cuda: options.qwen_hc_gated_mix_cuda,
                 qwen_moe_block_size: options.qwen_moe_block_size,
                 qwen_moe_fused_swiglu: options.qwen_moe_fused_swiglu,
                 qwen_fast_moe_align: options.qwen_fast_moe_align,
@@ -13442,6 +13490,20 @@ impl<'ctx> Layer0Executor<'ctx> {
                     10240,
                     320,
                 )?;
+                if self.qwen_hc_gated_mix_cuda && hc.has_gated_mix_chunks() {
+                    return self.timed(
+                        || hc_cuda::GATED_MIX_CHUNKS_KERNEL.to_owned(),
+                        || {
+                            hc.launch_gated_mix_chunks(
+                                &self.stream,
+                                &self.scratch.normed,
+                                &self.scratch.gates,
+                                &self.scratch.head_sample,
+                                1,
+                            )
+                        },
+                    );
+                }
                 return self.launch(
                     "hc_gated_mix_chunks",
                     1,
@@ -14399,17 +14461,35 @@ impl<'ctx> Layer0Executor<'ctx> {
             10240,
             320,
         )?;
-        self.launch(
-            "hc_gated_mix_chunks",
-            tokens,
-            tokens,
-            1,
-            &[
-                self.scratch.normed.as_arg(),
-                self.scratch.gates.as_arg(),
-                output.as_arg(),
-            ],
-        )
+        if self.qwen_hc_gated_mix_cuda
+            && let Some(hc) = &self.hc_cuda
+            && hc.has_gated_mix_chunks()
+        {
+            self.timed(
+                || hc_cuda::GATED_MIX_CHUNKS_KERNEL.to_owned(),
+                || {
+                    hc.launch_gated_mix_chunks(
+                        &self.stream,
+                        &self.scratch.normed,
+                        &self.scratch.gates,
+                        output,
+                        tokens,
+                    )
+                },
+            )
+        } else {
+            self.launch(
+                "hc_gated_mix_chunks",
+                tokens,
+                tokens,
+                1,
+                &[
+                    self.scratch.normed.as_arg(),
+                    self.scratch.gates.as_arg(),
+                    output.as_arg(),
+                ],
+            )
+        }
     }
 
     fn launch_mix(
@@ -14637,7 +14717,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let is_prefill = self.step_kind.get().is_prefill();
         let use_gdn_decode_fast = self.gdn_decode_fast && self.gdn_cuda.is_some();
-        if !(use_gdn_decode_fast && !is_prefill) {
+        let use_gdn_prefill_conv_fused = is_prefill
+            && self.gdn_prefill_conv_fused
+            && self.gdn_kernels == GdnKernels::CudaChunk
+            && self
+                .gdn_chunk_cuda
+                .as_ref()
+                .is_some_and(|chunk_cuda| chunk_cuda.has_conv_prepare_ba_prefill());
+        if !((use_gdn_decode_fast && !is_prefill) || use_gdn_prefill_conv_fused) {
             if self.moe_zero_copy_overlap
                 && let Some(rc) = &self.router_cuda
             {
@@ -14885,79 +14972,128 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.gdn_kernels,
                     GdnKernels::CudaWarp | GdnKernels::CudaChunk
                 );
-            let conv_args = [
-                self.scratch.qkvz.as_arg(),
-                self.tensor(&name("conv1d.weight"))?.as_arg(),
-                self.tensor(&name("conv1d.weight"))?.as_arg(),
-                states.conv.as_arg(),
-                self.scratch.causal_conv_indices.as_arg(),
-                self.scratch.conv_accepted.as_arg(),
-                self.scratch.query_starts.as_arg(),
-                self.scratch.token_request.as_arg(),
-                self.scratch.token_request.as_arg(),
-                self.scratch.conv_output.as_arg(),
-                (batch as i32).into(),
-                ((self.slots.len() + 1) as i32).into(),
-                (QKVZ_WIDTH as i64).into(),
-                (CONV_DIM as i64).into(),
-            ];
-            if chunk_prefill || cuda_prefill {
-                // Token-parallel conv (same ABI) + final-window
-                // gather; the sequential conv's in-kernel state store
-                // would race the early tokens' state reads here.
-                self.launch("gdn_conv_prefill", tokens, batch, 1, &conv_args)?;
-                self.launch(
-                    "gdn_conv_final_state",
-                    tokens,
-                    batch,
-                    1,
-                    &[
-                        self.scratch.qkvz.as_arg(),
-                        states.conv.as_arg(),
-                        self.scratch.causal_conv_indices.as_arg(),
-                        self.scratch.conv_accepted.as_arg(),
-                        self.scratch.query_starts.as_arg(),
-                        (QKVZ_WIDTH as i64).into(),
-                    ],
-                )?;
-            } else {
-                let conv_build = if prefill {
-                    self.prefill_spec("causal_conv1d_update")?
+            if use_gdn_prefill_conv_fused {
+                let chunk_cuda = self
+                    .gdn_chunk_cuda
+                    .as_ref()
+                    .expect("validated gdn_chunk_cuda backend");
+                let conv_out_arg = if self.scratch.diagnostics {
+                    self.scratch.conv_output.as_arg()
                 } else {
-                    &self.kernels["causal_conv1d_update"]
+                    0_u64.into()
                 };
-                self.launch_spec(
-                    "causal_conv1d_update",
-                    conv_build,
-                    tokens,
-                    batch,
-                    1,
-                    &conv_args,
-                )?;
-            }
-            if cuda_prefill {
-                let gdn_cuda = self.gdn_cuda.as_ref().expect("validated gdn_cuda backend");
-                let prepare_args = [
-                    self.scratch.conv_output.as_arg(),
-                    self.scratch.a.as_arg(),
-                    self.scratch.b.as_arg(),
-                    self.tensor(&name("A_log"))?.as_arg(),
-                    self.tensor(&name("dt_bias"))?.as_arg(),
+                let fused_conv_args = [
+                    self.scratch.qkvz.as_arg(),
+                    self.tensor(&name("conv1d.weight"))?.as_arg(),
+                    states.conv.as_arg(),
+                    self.scratch.causal_conv_indices.as_arg(),
+                    self.scratch.conv_accepted.as_arg(),
+                    self.scratch.query_starts.as_arg(),
+                    conv_out_arg,
                     self.scratch.prepared_q.as_arg(),
                     self.scratch.prepared_k.as_arg(),
                     self.scratch.v.as_arg(),
+                    self.tensor(&name("A_log"))?.as_arg(),
+                    self.scratch.ba.as_arg(),
+                    self.tensor(&name("dt_bias"))?.as_arg(),
                     self.scratch.decay.as_arg(),
                     self.scratch.beta.as_arg(),
                     Q_SCALE.into(),
                     1.0_f32.into(),
                     20.0_f32.into(),
+                    (batch as i32).into(),
+                    ((self.slots.len() + 1) as i32).into(),
+                    (QKVZ_WIDTH as i64).into(),
+                    (CONV_DIM as i64).into(),
                 ];
-                let prep_config = gdn_cuda.prefill_prepare_config(tokens);
-                let prep_fn = gdn_cuda.prefill_prepare_function();
                 self.timed(
-                    || gdn_cuda::PREFILL_PREPARE_KERNEL.to_owned(),
-                    || Ok(self.stream.launch(prep_fn, prep_config, &prepare_args)?),
+                    || gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_KERNEL.to_owned(),
+                    || {
+                        chunk_cuda.launch_conv_prepare_ba_prefill(
+                            &self.stream,
+                            batch,
+                            tokens,
+                            &fused_conv_args,
+                        )
+                    },
                 )?;
+            } else {
+                let conv_args = [
+                    self.scratch.qkvz.as_arg(),
+                    self.tensor(&name("conv1d.weight"))?.as_arg(),
+                    self.tensor(&name("conv1d.weight"))?.as_arg(),
+                    states.conv.as_arg(),
+                    self.scratch.causal_conv_indices.as_arg(),
+                    self.scratch.conv_accepted.as_arg(),
+                    self.scratch.query_starts.as_arg(),
+                    self.scratch.token_request.as_arg(),
+                    self.scratch.token_request.as_arg(),
+                    self.scratch.conv_output.as_arg(),
+                    (batch as i32).into(),
+                    ((self.slots.len() + 1) as i32).into(),
+                    (QKVZ_WIDTH as i64).into(),
+                    (CONV_DIM as i64).into(),
+                ];
+                if chunk_prefill || cuda_prefill {
+                    // Token-parallel conv (same ABI) + final-window
+                    // gather; the sequential conv's in-kernel state store
+                    // would race the early tokens' state reads here.
+                    self.launch("gdn_conv_prefill", tokens, batch, 1, &conv_args)?;
+                    self.launch(
+                        "gdn_conv_final_state",
+                        tokens,
+                        batch,
+                        1,
+                        &[
+                            self.scratch.qkvz.as_arg(),
+                            states.conv.as_arg(),
+                            self.scratch.causal_conv_indices.as_arg(),
+                            self.scratch.conv_accepted.as_arg(),
+                            self.scratch.query_starts.as_arg(),
+                            (QKVZ_WIDTH as i64).into(),
+                        ],
+                    )?;
+                } else {
+                    let conv_build = if prefill {
+                        self.prefill_spec("causal_conv1d_update")?
+                    } else {
+                        &self.kernels["causal_conv1d_update"]
+                    };
+                    self.launch_spec(
+                        "causal_conv1d_update",
+                        conv_build,
+                        tokens,
+                        batch,
+                        1,
+                        &conv_args,
+                    )?;
+                }
+            }
+            if cuda_prefill {
+                let gdn_cuda = self.gdn_cuda.as_ref().expect("validated gdn_cuda backend");
+                if !use_gdn_prefill_conv_fused {
+                    let prepare_args = [
+                        self.scratch.conv_output.as_arg(),
+                        self.scratch.a.as_arg(),
+                        self.scratch.b.as_arg(),
+                        self.tensor(&name("A_log"))?.as_arg(),
+                        self.tensor(&name("dt_bias"))?.as_arg(),
+                        self.scratch.prepared_q.as_arg(),
+                        self.scratch.prepared_k.as_arg(),
+                        self.scratch.v.as_arg(),
+                        self.scratch.decay.as_arg(),
+                        self.scratch.beta.as_arg(),
+                        Q_SCALE.into(),
+                        1.0_f32.into(),
+                        20.0_f32.into(),
+                    ];
+                    let prep_config = gdn_cuda.prefill_prepare_config(tokens);
+                    let prep_fn = gdn_cuda.prefill_prepare_function();
+                    self.timed(
+                        || gdn_cuda::PREFILL_PREPARE_KERNEL.to_owned(),
+                        || Ok(self.stream.launch(prep_fn, prep_config, &prepare_args)?),
+                    )?;
+                }
                 if self.gdn_kernels == GdnKernels::CudaChunk
                     && tokens >= gdn_chunk_cuda::GDN_CHUNK_SIZE
                 {
@@ -15097,7 +15233,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
         }
         if !fused_norm_ran {
-            if let Some(gdn_cuda) = self.gdn_cuda.as_ref().filter(|_| self.gdn_decode_fast) {
+            let use_cuda_norm = self.gdn_decode_fast || (self.gdn_prefill_norm_cuda && is_prefill);
+            if let Some(gdn_cuda) = self
+                .gdn_cuda
+                .as_ref()
+                .filter(|g| use_cuda_norm && g.has_gated_rms_norm())
+            {
                 let norm_args = [
                     self.scratch.core.as_arg(),
                     self.scratch.qkvz.as_arg_at(CONV_DIM)?,

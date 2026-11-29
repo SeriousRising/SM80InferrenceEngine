@@ -30,6 +30,8 @@ HC_DOWN_V5_N_TILE = 24
 HC_DOWN_MAX_N = 336
 HC_UP_N_TILE = 8
 HC_UP_V5_N_TILE = 16
+HC_GATED_MIX_CHUNKS = 5
+HC_GATED_MIX_THREADS = 64
 HC_DOWN_PARTIALS_FLOATS = HC_SPLIT_K * HC_MAX_M * HC_DOWN_MAX_N
 HC_DOWN_M64_PARTIALS_FLOATS = HC_SPLIT_K * HC_M64_MAX_M * HC_DOWN_MAX_N
 HC_DOWN_SPLIT_COUNTERS_U32 = (HC_DOWN_MAX_N + HC_DOWN_N_TILE - 1) // HC_DOWN_N_TILE
@@ -340,6 +342,24 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
             "MAX_M": HC_M64_MAX_M,
             "N_TILE": HC_UP_N_TILE,
             "THREADS": 128,
+        },
+    ),
+    (
+        "hc_gated_mix_chunks_cuda",
+        [
+            ("normed", "*bf16"),
+            ("gates", "*bf16"),
+            ("out", "*bf16"),
+            ("tokens", "i32"),
+        ],
+        2,
+        0,
+        f"(M, {HC_GATED_MIX_CHUNKS}, 1)",
+        {
+            "H": HC_H,
+            "HC": HC_STREAMS,
+            "CHUNKS": HC_GATED_MIX_CHUNKS,
+            "THREADS": HC_GATED_MIX_THREADS,
         },
     ),
 ]

@@ -68,6 +68,10 @@ ptxas info    : Compiling entry function 'hc_up_gated_mix_w8a16_repacked_m64_cud
 ptxas info    : Function properties for hc_up_gated_mix_w8a16_repacked_m64_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 56 registers, 12544 bytes smem, 400 bytes cmem[0]
+ptxas info    : Compiling entry function 'hc_gated_mix_chunks_cuda' for 'sm_80'
+ptxas info    : Function properties for hc_gated_mix_chunks_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, 0 bytes smem, 376 bytes cmem[0]
 """
 
 
@@ -104,10 +108,10 @@ class HcCudaPackTest(unittest.TestCase):
                 {"backend": "cuda", "architecture": 80, "warp_size": 32},
             )
             self.assertIn("ptxas", manifest)
-            self.assertEqual(len(manifest["ptxas"]), 13)
+            self.assertEqual(len(manifest["ptxas"]), 14)
             cubin_bytes = (out_dir / hc_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 13)
+            self.assertEqual(len(manifest["kernels"]), 14)
 
             by_name = {k["name"]: k for k in manifest["kernels"]}
             self.assertEqual(
@@ -126,6 +130,7 @@ class HcCudaPackTest(unittest.TestCase):
                     "hc_up_gated_mix_w8a16_repacked_m8_cuda",
                     "hc_down_w8a16_repacked_fused_m64_cuda",
                     "hc_up_gated_mix_w8a16_repacked_m64_cuda",
+                    "hc_gated_mix_chunks_cuda",
                 ],
             )
 
@@ -310,6 +315,16 @@ class HcCudaPackTest(unittest.TestCase):
                     4,
                     "(cdiv(2560, 8), 1, 1)",
                 ),
+                "hc_gated_mix_chunks_cuda": (
+                    [
+                        ("normed", "*bf16"),
+                        ("gates", "*bf16"),
+                        ("out", "*bf16"),
+                        ("tokens", "i32"),
+                    ],
+                    2,
+                    "(M, 5, 1)",
+                ),
             }
 
             for name, (args, warps, grid) in expected_specs.items():
@@ -359,7 +374,7 @@ class HcCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 13 kernels", proc.stdout)
+            self.assertIn("wrote 14 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -371,9 +386,11 @@ class HcCudaPackTest(unittest.TestCase):
 
     def test_ptxas_parser_and_spill_verification(self):
         stats = hc_cuda.parse_ptxas_v(SAMPLE_PTXAS_CLEAN)
-        self.assertEqual(len(stats), 13)
-        # Default require_all_kernels=True verifies all 13 kernels are present.
+        self.assertEqual(len(stats), 14)
+        # Default require_all_kernels=True verifies all 14 kernels are present.
         hc_cuda.verify_ptxas_stats(stats)
+        self.assertEqual(stats["hc_gated_mix_chunks_cuda"]["smem_bytes"], 0)
+        self.assertEqual(stats["hc_gated_mix_chunks_cuda"]["registers"], 32)
         self.assertEqual(stats["hc_up_gated_mix_bf16_cuda"]["smem_bytes"], 12544)
         self.assertEqual(stats["hc_up_gated_mix_w8a16_repacked_cuda"]["smem_bytes"], 12544)
         self.assertEqual(stats["hc_up_repack_w8a16_cuda"]["smem_bytes"], 0)
@@ -465,7 +482,10 @@ class HcCudaPackTest(unittest.TestCase):
             self.assertEqual(
                 payload["v6_m64_parity_m_values"], [1, 16, 17, 20, 25, 32, 40, 48, 63, 64]
             )
-            self.assertEqual(len(payload["kernels"]), 13)
+            self.assertEqual(
+                payload["v7_gated_mix_parity_m_values"], [0, 1, 5, 16, 64, 65, 257, 1024, 3072]
+            )
+            self.assertEqual(len(payload["kernels"]), 14)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
             proc_bench = subprocess.run(
@@ -593,6 +613,21 @@ class HcCudaPackTest(unittest.TestCase):
         self.assertEqual(
             test_hc_cuda.reference_hc_repack_down_w8a16_np(probe_down)[0, :16].tolist(),
             [0, 1, 8, 9, 16, 17, 24, 25, 32, 33, 40, 41, 48, 49, 56, 57],
+        )
+
+        # Wave P5b v7 hc_gated_mix_chunks NumPy reference parity with hc_up_gated_mix_bf16.
+        gates_bf16 = test_hc_cuda.f32_to_bf16_rn_np(
+            lr_last @ test_hc_cuda.f32_to_bf16_rn_np(w_up).T
+        ).reshape(3, 4, 2560)
+        mix_ref = test_hc_cuda.reference_hc_gated_mix_chunks_np(norm1, gates_bf16)
+        self.assertEqual(mix_ref.shape, (3, 2560))
+        self.assertEqual(test_hc_cuda.bf16_ulp_diff_np(mix_ref, out_bf16), 0)
+        self.assertEqual(
+            test_hc_cuda.reference_hc_gated_mix_chunks_np(
+                np.empty((0, 4, 2560), dtype=np.float32),
+                np.empty((0, 4, 2560), dtype=np.float32),
+            ).shape,
+            (0, 2560),
         )
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self):

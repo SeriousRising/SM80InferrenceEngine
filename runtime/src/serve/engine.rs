@@ -459,6 +459,8 @@ pub const ENGINE_USAGE: &str = "\
  --fast-commit                Wave D4 opt-in single-launch batched multi-layer commit restore, zero-copy c1_shared_recurrent, async rank-0 commit overlap behind GPU-1 draft, and qsa_extended_ring prep overlap (default off)\n\
  --gdn-decode-fast            Wave Q21 opt-in SM80 CUDA GDN decode fusion (gdn_conv_prepare_ba_cuda + gdn_gated_rms_norm_cuda; requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
  --gdn-fused-norm             Wave D10c (Q50) opt-in fused GDN decode gated RMSNorm epilogue in gdn_recurrent_warp_k8_fused_norm (requires --gdn-decode-fast; default off)\n\
+ --gdn-prefill-conv-fused     Wave P5a opt-in fused SM80 CUDA prefill conv1d+SiLU+final_state+q/k/v+ba (gdn_conv_prepare_ba_prefill_cuda; requires --gdn-kernels cuda-chunk; 0 B extra VRAM; default off)\n\
+ --gdn-prefill-norm-cuda      Wave P5c opt-in SM80 CUDA gdn_gated_rms_norm_cuda during prefill (requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --qsa-cuda-select-split      Wave Q31 opt-in 4-kernel multi-CTA split-block QSA decode selector for M<=16 && scores_tokens>=8192 (requires --qsa-cuda-select; ~0.72 MiB scratch when on, 0 B when off)\n\
  --qsa-prefill-fast           Unit P14 opt-in raw SM80 CUDA Tensor-Core QSA prefill attention (--qsa-prefill-cuda-kernels DIR)\n\
@@ -492,6 +494,7 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-hc-cuda-max-m N       max flattened tokens M in 1..=64 using fused hc_down/hc_up CUDA kernels (default 16; 17..=64 uses Wave P3 v6 m64 kernels and requires --qwen-hc-cuda w8a16 --qwen-hc-cuda-v5)\n\
  --qwen-hc-up-repacked        Wave Q26-up opt-in load-time MMA repack for W8A16 hc_up (requires --qwen-hc-cuda w8a16; 0 B extra steady-state VRAM; default off)\n\
  --qwen-hc-cuda-v5            Wave D6/D11a opt-in stream-fused combine_norm+hc_down (M<=5) + in-place repacked W_down_q (M=6..16) + vectorized hc_up_v2 (M<=8) (requires --qwen-hc-cuda w8a16; 0 B extra steady-state VRAM; default off)\n\
+ --qwen-hc-gated-mix-cuda     Wave P5b opt-in vectorized uint4 SM80 CUDA hc_gated_mix_chunks_cuda for prefill M>qwen_hc_cuda_max_m (requires --qwen-hc-cuda bf16|w8a16; 0 B extra VRAM; default off)\n\
  --qwen-prefill-last-logits   compute Qwen prefill lm_head/argmax only on final chunk's last row per request (opt-in; default off)\n\
  --qwen-skip-prefill-final-hc Wave P3 opt-in skipping wasted FinalHC mixer on non-final prefill chunks (preserving Rank-1 hc_combine for MTP target_multi) and slicing FinalHC to last rows on final prefill chunks (requires --qwen-prefill-last-logits; 0 B extra VRAM; default off)\n\
  --qwen-slim-scratch          share QSA step scratch across layers and skip capture/isolated scratch for large Qwen chunks (opt-in; auto >256)\n\
@@ -561,6 +564,8 @@ impl EngineConfig {
             "--fast-commit" => self.options.fast_commit = true,
             "--gdn-decode-fast" => self.options.gdn_decode_fast = true,
             "--gdn-fused-norm" => self.options.gdn_fused_norm = true,
+            "--gdn-prefill-conv-fused" => self.options.gdn_prefill_conv_fused = true,
+            "--gdn-prefill-norm-cuda" => self.options.gdn_prefill_norm_cuda = true,
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
             "--qsa-cuda-select-split" => self.options.qsa_cuda_select_split = true,
             "--qsa-prefill-fast" => self.options.qsa_prefill_fast = true,
@@ -608,6 +613,7 @@ impl EngineConfig {
             "--qwen-moe-reduce-v2-all-m" => self.options.qwen_moe_reduce_v2_all_m = true,
             "--qwen-hc-up-repacked" => self.options.qwen_hc_up_repacked = true,
             "--qwen-hc-cuda-v5" => self.options.qwen_hc_cuda_v5 = true,
+            "--qwen-hc-gated-mix-cuda" => self.options.qwen_hc_gated_mix_cuda = true,
             "--qwen-prefill-last-logits" => self.options.qwen_prefill_last_logits = true,
             "--qwen-skip-prefill-final-hc" => self.options.qwen_skip_prefill_final_hc = true,
             "--qwen-slim-scratch" => self.options.qwen_slim_scratch = true,
@@ -1700,6 +1706,11 @@ impl EngineConfig {
         if self.options.qwen_hc_cuda_v5 && !self.options.qwen_hc_cuda.uses_w8a16() {
             return Err("--qwen-hc-cuda-v5 requires --qwen-hc-cuda w8a16".to_owned());
         }
+        if self.options.qwen_hc_gated_mix_cuda && !self.options.qwen_hc_cuda.is_enabled() {
+            return Err(
+                "--qwen-hc-gated-mix-cuda requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
+            );
+        }
         if self.options.qwen_hc_cuda.is_enabled() {
             if self.options.hc_kernels != HcKernels::FusedExact {
                 return Err("--qwen-hc-cuda requires --hc-kernels fused-exact".to_owned());
@@ -1879,6 +1890,16 @@ impl EngineConfig {
         }
         if self.options.gdn_fused_norm && !self.options.gdn_decode_fast {
             return Err("--gdn-fused-norm requires --gdn-decode-fast".to_owned());
+        }
+        if self.options.gdn_prefill_conv_fused && self.options.gdn_kernels != GdnKernels::CudaChunk
+        {
+            return Err("--gdn-prefill-conv-fused requires --gdn-kernels cuda-chunk".to_owned());
+        }
+        if self.options.gdn_prefill_norm_cuda && !self.options.gdn_kernels.uses_gdn_cuda() {
+            return Err(
+                "--gdn-prefill-norm-cuda requires --gdn-kernels cuda-warp, cuda-hybrid, or cuda-chunk"
+                    .to_owned(),
+            );
         }
         if self.options.gdn_kernels != GdnKernels::CudaChunk
             && self.options.gdn_chunk_cuda_kernels.is_some()
@@ -2746,6 +2767,7 @@ fn mtp_drafter_options(
         qwen_hc_cuda_max_m: config.options.qwen_hc_cuda_max_m,
         qwen_hc_up_repacked: config.options.qwen_hc_up_repacked,
         qwen_hc_cuda_v5: config.options.qwen_hc_cuda_v5,
+        qwen_hc_gated_mix_cuda: config.options.qwen_hc_gated_mix_cuda,
         qwen_fused_mlp_tc: config.options.qwen_fused_mlp_tc,
         small_gemm_cuda_kernels: config.options.small_gemm_cuda_kernels.clone(),
         mtp_fc_w8a16: config.options.mtp_fc_w8a16,
@@ -19280,6 +19302,79 @@ mod tests {
                 !full_rows.is_empty() && full_rows.iter().all(|row| row.iter().all(|&k| k == 3)),
                 "batch={n} (>=4) must route to --mtp-batch-drafts 3: {lens:?}"
             );
+        }
+    }
+
+    #[test]
+    fn wave_p5_prefill_gdn_hc_flags_default_off_validate_and_propagate() {
+        let apply_all = |flags: &[&str]| -> Result<EngineConfig, String> {
+            let mut config = EngineConfig::default();
+            let mut iter = flags.iter().map(|s| (*s).to_owned());
+            while let Some(arg) = iter.next() {
+                if !config.apply(&arg, &mut iter)? {
+                    return Err(format!("unrecognized {arg}"));
+                }
+            }
+            config.finish()?;
+            Ok(config)
+        };
+
+        let base = apply_all(&[]).unwrap();
+        assert!(!base.options.gdn_prefill_conv_fused);
+        assert!(!base.options.gdn_prefill_norm_cuda);
+        assert!(!base.options.qwen_hc_gated_mix_cuda);
+
+        // Dependency errors when prerequisites are missing.
+        assert!(
+            apply_all(&["--gdn-prefill-conv-fused"])
+                .err()
+                .unwrap()
+                .contains("--gdn-kernels cuda-chunk")
+        );
+        assert!(
+            apply_all(&["--gdn-kernels", "cuda-warp", "--gdn-prefill-conv-fused"])
+                .err()
+                .unwrap()
+                .contains("--gdn-kernels cuda-chunk")
+        );
+        assert!(
+            apply_all(&["--gdn-prefill-norm-cuda"])
+                .err()
+                .unwrap()
+                .contains("--gdn-prefill-norm-cuda")
+        );
+        assert!(
+            apply_all(&["--qwen-hc-gated-mix-cuda"])
+                .err()
+                .unwrap()
+                .contains("--qwen-hc-cuda")
+        );
+
+        // Valid combination parses cleanly and propagates to MTP drafter options.
+        let p5 = apply_all(&[
+            "--gdn-kernels",
+            "cuda-chunk",
+            "--gdn-prefill-conv-fused",
+            "--gdn-prefill-norm-cuda",
+            "--hc-kernels",
+            "fused-exact",
+            "--qwen-hc-cuda",
+            "bf16",
+            "--qwen-hc-gated-mix-cuda",
+        ])
+        .unwrap();
+        assert!(p5.options.gdn_prefill_conv_fused);
+        assert!(p5.options.gdn_prefill_norm_cuda);
+        assert!(p5.options.qwen_hc_gated_mix_cuda);
+        let drafter = mtp_drafter_options(&p5, None, None, true);
+        assert!(drafter.gdn_prefill_conv_fused);
+        assert!(drafter.gdn_prefill_norm_cuda);
+        assert!(drafter.qwen_hc_gated_mix_cuda);
+
+        // --gdn-prefill-norm-cuda also accepts cuda-warp and cuda-hybrid.
+        for gdn in ["cuda-warp", "cuda-hybrid"] {
+            let cfg = apply_all(&["--gdn-kernels", gdn, "--gdn-prefill-norm-cuda"]).unwrap();
+            assert!(cfg.options.gdn_prefill_norm_cuda);
         }
     }
 }

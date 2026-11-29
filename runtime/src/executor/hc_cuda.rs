@@ -47,6 +47,8 @@ pub(crate) const DOWN_W8A16_REPACKED_FUSED_M64_KERNEL: &str =
     "hc_down_w8a16_repacked_fused_m64_cuda";
 pub(crate) const UP_GATED_MIX_W8A16_REPACKED_M64_KERNEL: &str =
     "hc_up_gated_mix_w8a16_repacked_m64_cuda";
+pub(crate) const GATED_MIX_CHUNKS_KERNEL: &str = "hc_gated_mix_chunks_cuda";
+pub(crate) const HC_CUDA_GATED_MIX_CHUNKS: u32 = 5;
 
 pub const HC_CUDA_DEFAULT_MAX_M: usize = 16;
 pub(crate) const HC_CUDA_M16_MAX_M: u32 = 16;
@@ -172,6 +174,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
         mode: QwenHcCudaMode,
         require_up_repacked: bool,
         require_v5: bool,
+        require_gated_mix_chunks: bool,
         max_m: usize,
     ) -> Result<Self, ExecutorError> {
         if !mode.is_enabled() {
@@ -286,6 +289,12 @@ impl<'ctx> HcCudaBackend<'ctx> {
                 "hc_cuda kernel set has incomplete Wave P3 v6 m64 entries".to_owned(),
             ));
         }
+        if require_gated_mix_chunks && !specs.contains_key(GATED_MIX_CHUNKS_KERNEL) {
+            return Err(ExecutorError::Manifest(format!(
+                "--qwen-hc-gated-mix-cuda requires {GATED_MIX_CHUNKS_KERNEL} in hc_cuda kernel set \
+                 (rebuild with tools/build_kernels.py --set hc_cuda)"
+            )));
+        }
 
         let mut functions = HashMap::new();
         let mut images = HashMap::new();
@@ -353,6 +362,49 @@ impl<'ctx> HcCudaBackend<'ctx> {
             && V6_M64_KERNEL_NAMES
                 .iter()
                 .all(|name| self.functions.contains_key(*name))
+    }
+
+    pub fn has_gated_mix_chunks(&self) -> bool {
+        self.functions.contains_key(GATED_MIX_CHUNKS_KERNEL)
+    }
+
+    pub fn launch_gated_mix_chunks(
+        &self,
+        stream: &Stream<'ctx>,
+        normed: &DeviceBuffer<'ctx, u16>,
+        gates: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        tokens: u32,
+    ) -> Result<(), ExecutorError> {
+        if tokens == 0 {
+            return Ok(());
+        }
+        let spec = self.specs.get(GATED_MIX_CHUNKS_KERNEL).ok_or_else(|| {
+            ExecutorError::Manifest(format!(
+                "hc_cuda kernel set is missing {GATED_MIX_CHUNKS_KERNEL}"
+            ))
+        })?;
+        let function = self.functions.get(GATED_MIX_CHUNKS_KERNEL).ok_or_else(|| {
+            ExecutorError::Manifest(format!(
+                "hc_cuda kernel set is missing {GATED_MIX_CHUNKS_KERNEL}"
+            ))
+        })?;
+        let config = LaunchConfig::new(
+            [tokens, HC_CUDA_GATED_MIX_CHUNKS, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        );
+        stream.launch(
+            function,
+            config,
+            &[
+                normed.as_arg(),
+                gates.as_arg(),
+                out.as_arg(),
+                (tokens as i32).into(),
+            ],
+        )?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1195,6 +1247,16 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 4,
                 "(cdiv(2560, 8), 1, 1)",
             ),
+            GATED_MIX_CHUNKS_KERNEL => (
+                &[
+                    ("normed", "*bf16"),
+                    ("gates", "*bf16"),
+                    ("out", "*bf16"),
+                    ("tokens", "i32"),
+                ],
+                2,
+                "(M, 5, 1)",
+            ),
             _ => {
                 return Err(ExecutorError::Manifest(format!(
                     "unexpected hc_cuda kernel {}",
@@ -1236,22 +1298,27 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack(directory: &Path) {
-    write_mock_pack_entries(directory, true, true, true);
+    write_mock_pack_entries(directory, true, true, true, true);
+}
+
+#[cfg(test)]
+pub(crate) fn write_mock_pack_v6(directory: &Path) {
+    write_mock_pack_entries(directory, true, true, true, false);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_v5(directory: &Path) {
-    write_mock_pack_entries(directory, true, true, false);
+    write_mock_pack_entries(directory, true, true, false, false);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_legacy7(directory: &Path) {
-    write_mock_pack_entries(directory, true, false, false);
+    write_mock_pack_entries(directory, true, false, false, false);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_legacy5(directory: &Path) {
-    write_mock_pack_entries(directory, false, false, false);
+    write_mock_pack_entries(directory, false, false, false, false);
 }
 
 #[cfg(test)]
@@ -1260,6 +1327,7 @@ fn write_mock_pack_entries(
     include_up_repacked: bool,
     include_v5: bool,
     include_v6_m64: bool,
+    include_gated_mix_chunks: bool,
 ) {
     use std::fmt::Write as _;
 
@@ -1462,6 +1530,19 @@ fn write_mock_pack_entries(
             4,
         ));
     }
+    if include_gated_mix_chunks {
+        entries.push((
+            GATED_MIX_CHUNKS_KERNEL,
+            &[
+                ("normed", "*bf16"),
+                ("gates", "*bf16"),
+                ("out", "*bf16"),
+                ("tokens", "i32"),
+            ],
+            "(M, 5, 1)",
+            2,
+        ));
+    }
 
     let mut json = String::from(
         "{\n  \"format\": \"sm80-cuda-kernels/v1\",\n  \"target\": {\"backend\": \"cuda\", \"architecture\": 80, \"warp_size\": 32},\n  \"kernels\": [\n",
@@ -1554,6 +1635,7 @@ mod tests {
             QwenHcCudaMode::Off,
             false,
             false,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .err()
@@ -1568,6 +1650,7 @@ mod tests {
             QwenHcCudaMode::Bf16,
             true,
             false,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .err()
@@ -1583,6 +1666,7 @@ mod tests {
             QwenHcCudaMode::Bf16,
             false,
             true,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .err()
@@ -1596,6 +1680,7 @@ mod tests {
             &stream,
             &valid.0,
             QwenHcCudaMode::Bf16,
+            false,
             false,
             false,
             64,
@@ -1612,6 +1697,7 @@ mod tests {
             &valid.0,
             QwenHcCudaMode::W8a16,
             true,
+            false,
             false,
             64,
         )
@@ -1632,18 +1718,21 @@ mod tests {
             QwenHcCudaMode::W8a16,
             false,
             false,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .unwrap();
         assert!(!legacy_backend.has_up_repacked());
         assert!(!legacy_backend.has_v5());
         assert!(!legacy_backend.has_v6_m64());
+        assert!(!legacy_backend.has_gated_mix_chunks());
         let err = HcCudaBackend::load(
             &ctx,
             &stream,
             &legacy5.0,
             QwenHcCudaMode::W8a16,
             true,
+            false,
             false,
             HC_CUDA_DEFAULT_MAX_M,
         )
@@ -1664,12 +1753,14 @@ mod tests {
             QwenHcCudaMode::W8a16,
             true,
             false,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .unwrap();
         assert!(legacy7_backend.has_up_repacked());
         assert!(!legacy7_backend.has_v5());
         assert!(!legacy7_backend.has_v6_m64());
+        assert!(!legacy7_backend.has_gated_mix_chunks());
         let err = HcCudaBackend::load(
             &ctx,
             &stream,
@@ -1677,6 +1768,7 @@ mod tests {
             QwenHcCudaMode::W8a16,
             true,
             true,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .err()
@@ -1696,11 +1788,13 @@ mod tests {
             QwenHcCudaMode::W8a16,
             true,
             true,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .unwrap();
         assert!(legacy11_backend.has_v5());
         assert!(!legacy11_backend.has_v6_m64());
+        assert!(!legacy11_backend.has_gated_mix_chunks());
         let err = HcCudaBackend::load(
             &ctx,
             &stream,
@@ -1708,12 +1802,46 @@ mod tests {
             QwenHcCudaMode::W8a16,
             true,
             true,
+            false,
             64,
         )
         .err()
         .unwrap();
         assert!(
             matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(DOWN_W8A16_REPACKED_FUSED_M64_KERNEL)),
+            "{err}"
+        );
+
+        // Legacy 13-entry v6 pack: loads cleanly with gated_mix_chunks=false, rejected cleanly when true.
+        let legacy13 = TempDir::new("legacy13_v6");
+        write_mock_pack_v6(&legacy13.0);
+        let legacy13_backend = HcCudaBackend::load(
+            &ctx,
+            &stream,
+            &legacy13.0,
+            QwenHcCudaMode::W8a16,
+            true,
+            true,
+            false,
+            64,
+        )
+        .unwrap();
+        assert!(legacy13_backend.has_v6_m64());
+        assert!(!legacy13_backend.has_gated_mix_chunks());
+        let err = HcCudaBackend::load(
+            &ctx,
+            &stream,
+            &legacy13.0,
+            QwenHcCudaMode::W8a16,
+            true,
+            true,
+            true,
+            64,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(GATED_MIX_CHUNKS_KERNEL)),
             "{err}"
         );
 
@@ -1726,6 +1854,7 @@ mod tests {
             &stream,
             &corrupt.0,
             QwenHcCudaMode::Bf16,
+            false,
             false,
             false,
             HC_CUDA_DEFAULT_MAX_M,
@@ -1748,6 +1877,7 @@ mod tests {
             &stream,
             &bad_abi.0,
             QwenHcCudaMode::Bf16,
+            false,
             false,
             false,
             HC_CUDA_DEFAULT_MAX_M,
@@ -1775,6 +1905,7 @@ mod tests {
             QwenHcCudaMode::Bf16,
             false,
             false,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .err()
@@ -1798,6 +1929,7 @@ mod tests {
             &stream,
             &bad_down_grid.0,
             QwenHcCudaMode::Bf16,
+            false,
             false,
             false,
             HC_CUDA_DEFAULT_MAX_M,
@@ -1825,6 +1957,7 @@ mod tests {
             QwenHcCudaMode::Bf16,
             false,
             false,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .err()
@@ -1834,7 +1967,7 @@ mod tests {
             "{err}"
         );
 
-        // Valid 13-entry v6 pack at default max_m=16 allocates exact 86,184 B (0 B delta).
+        // Valid 14-entry v7 pack at default max_m=16 allocates exact 86,184 B (0 B delta).
         let before_allocs = mock::allocated_bytes();
         mock::clear_calls();
         let backend = HcCudaBackend::load(
@@ -1844,12 +1977,14 @@ mod tests {
             QwenHcCudaMode::W8a16,
             true,
             true,
+            true,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .unwrap();
         assert!(backend.has_up_repacked());
         assert!(backend.has_v5());
         assert!(backend.has_v6_m64());
+        assert!(backend.has_gated_mix_chunks());
         assert_eq!(
             mock::allocated_bytes() - before_allocs,
             HcCudaBackend::device_bytes()
@@ -1860,13 +1995,14 @@ mod tests {
         );
         assert_eq!(backend.mode(), QwenHcCudaMode::W8a16);
 
-        // Valid 13-entry v6 pack at max_m=64 allocates exact 344,232 B (+0.25 MiB).
+        // Valid 14-entry v7 pack at max_m=64 allocates exact 344,232 B (+0.25 MiB).
         let before_m64_allocs = mock::allocated_bytes();
         let backend_m64 = HcCudaBackend::load(
             &ctx,
             &stream,
             &valid.0,
             QwenHcCudaMode::W8a16,
+            true,
             true,
             true,
             64,
@@ -2202,6 +2338,30 @@ mod tests {
                 .launch_up_gated_mix_w8a16_repacked_m64(
                     &stream, &bf16, &up_i8_dst, &f32_buf, &bf16, &bf16, 20
                 )
+                .is_err()
+        );
+
+        // Wave P5b (hc_cuda_v7): hc_gated_mix_chunks_cuda launches at M=3072, no-ops at M=0,
+        // and errors cleanly on legacy v6 packs.
+        mock::clear_launches();
+        backend
+            .launch_gated_mix_chunks(&stream, &bf16, &bf16, &bf16, 0)
+            .unwrap();
+        assert!(mock::launches().is_empty());
+        backend
+            .launch_gated_mix_chunks(&stream, &bf16, &bf16, &bf16, 3072)
+            .unwrap();
+        let mix_launches = mock::launches();
+        assert_eq!(mix_launches.len(), 1);
+        assert_eq!(mix_launches[0].name, GATED_MIX_CHUNKS_KERNEL);
+        assert_eq!(mix_launches[0].grid, [3072, 5, 1]);
+        assert_eq!(mix_launches[0].block, [64, 1, 1]);
+        assert_eq!(mix_launches[0].shared_memory_bytes, 0);
+        assert_eq!(mix_launches[0].arguments.len(), 4);
+        assert_eq!(mix_launches[0].arguments[3], 3072);
+        assert!(
+            legacy13_backend
+                .launch_gated_mix_chunks(&stream, &bf16, &bf16, &bf16, 3072)
                 .is_err()
         );
     }

@@ -40,6 +40,8 @@ from tools.hc_cuda import (
     HC_DOWN_PARTIALS_FLOATS,
     HC_DOWN_SPLIT_COUNTERS_U32,
     HC_DOWN_V5_N_TILE,
+    HC_GATED_MIX_CHUNKS,
+    HC_GATED_MIX_THREADS,
     HC_H,
     HC_M64_MAX_M,
     HC_MAX_M,
@@ -59,12 +61,14 @@ TEST_MS = (0, 1, 3, 5, 8, 15, 16)
 REPACKED_PARITY_MS = (1, 5, 8, 9, 16)
 V5_PARITY_MS = (1, 5, 7, 8)
 V6_M64_PARITY_MS = (1, 16, 17, 20, 25, 32, 40, 48, 63, 64)
+V7_GATED_MIX_PARITY_MS = (0, 1, 5, 16, 64, 65, 257, 1024, 3072)
 V5_DOWN_NS = (320, 336)
 TEST_DOWN_NS = (320, 324, 336)
 TEST_DOWN_KS = (64, 192, 320, 10240)
 REPLAY_ITERS = 12
 BENCH_MS = (1, 5, 7, 8, 16)
 V6_M64_BENCH_MS = (20, 25, 40, 64)
+V7_GATED_MIX_BENCH_MS = (1024, 2048, 3072)
 BENCH_WARMUP = 20
 BENCH_ITERS = 200
 DEFAULT_EPS = 1e-6
@@ -268,6 +272,19 @@ def reference_hc_repack_down_w8a16_np(w_down_q: np.ndarray) -> np.ndarray:
     return out.reshape(rows, cols)
 
 
+def reference_hc_gated_mix_chunks_np(normed: np.ndarray, gates: np.ndarray) -> np.ndarray:
+    """Exact NumPy reference for `hc_gated_mix_chunks_cuda` (Wave P5b v7)."""
+    norm32 = f32_to_bf16_rn_np(normed).reshape(-1, HC_STREAMS, HC_H)
+    gates32 = f32_to_bf16_rn_np(gates).reshape(-1, HC_STREAMS, HC_H)
+    m = norm32.shape[0]
+    if m == 0:
+        return np.empty((0, HC_H), dtype=np.float32)
+    acc = np.zeros((m, HC_H), dtype=np.float32)
+    for s in range(HC_STREAMS):
+        acc = acc + sigmoid_f32_np(gates32[:, s, :]) * norm32[:, s, :]
+    return f32_to_bf16_rn_np(acc * np.float32(0.25))
+
+
 def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any]:
     return {
         "mode": "dry-run",
@@ -279,6 +296,7 @@ def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any
         "repacked_parity_m_values": list(REPACKED_PARITY_MS),
         "v5_parity_m_values": list(V5_PARITY_MS),
         "v6_m64_parity_m_values": list(V6_M64_PARITY_MS),
+        "v7_gated_mix_parity_m_values": list(V7_GATED_MIX_PARITY_MS),
         "v5_down_n_values": list(V5_DOWN_NS),
         "v5_down_n_tile": HC_DOWN_V5_N_TILE,
         "v5_up_n_tile": HC_UP_V5_N_TILE,
@@ -302,9 +320,11 @@ def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any
             "hc_up_gated_mix_w8a16_repacked_m8_cuda: m=0, m=-1, m=9, staged_injection_handoff",
             "hc_down_w8a16_repacked_fused_m64_cuda: m=0, m=-1, m=65, n=0, k=64, n=336_null_injection, back_to_back_replay",
             "hc_up_gated_mix_w8a16_repacked_m64_cuda: m=0, m=-1, m=65, bit_exact_m1_m64",
+            "hc_gated_mix_chunks_cuda: tokens=0, tokens=-1, parity_m1_m3072",
         ],
         "bench": bench,
         "bench_m_values": list(BENCH_MS) + list(V6_M64_BENCH_MS) if bench else [],
+        "v7_gated_mix_bench_m_values": list(V7_GATED_MIX_BENCH_MS) if bench else [],
         "bench_warmup": BENCH_WARMUP if bench else 0,
         "bench_iters": BENCH_ITERS if bench else 0,
     }
@@ -1553,6 +1573,58 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
 
     assert torch.all(split_counters == 0), "split_counters non-zero after v6 m64 verification"
 
+    # Wave P5b (hc_cuda_v7): hc_gated_mix_chunks_cuda parity + invalid-dim guards (0-1 ULP BF16).
+    max_v7_gated_mix_ulp = 0
+    max_v7_gated_mix_abs = 0.0
+    if "hc_gated_mix_chunks_cuda" in functions:
+        mix_fn = functions["hc_gated_mix_chunks_cuda"]
+        # Guard: tokens <= 0 must leave sentinel untouched.
+        sentinel = torch.full((4, HC_H), -9.0, dtype=torch.bfloat16, device=device)
+        dummy_in = torch.zeros((4, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device)
+        for bad_t in (0, -1):
+            driver.launch(
+                mix_fn,
+                (1, HC_GATED_MIX_CHUNKS, 1),
+                (HC_GATED_MIX_THREADS, 1, 1),
+                0,
+                [dummy_in, dummy_in, sentinel, bad_t],
+                stream,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(
+                sentinel, torch.full((4, HC_H), -9.0, dtype=torch.bfloat16, device=device)
+            ), f"hc_gated_mix_chunks_cuda wrote on tokens={bad_t}"
+        for m in V7_GATED_MIX_PARITY_MS:
+            if m == 0:
+                continue
+            norm_t = torch.randn(
+                (m, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device, generator=gen
+            )
+            gates_t = torch.randn(
+                (m, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device, generator=gen
+            ) * 2.0
+            out_t = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
+            driver.launch(
+                mix_fn,
+                (m, HC_GATED_MIX_CHUNKS, 1),
+                (HC_GATED_MIX_THREADS, 1, 1),
+                0,
+                [norm_t, gates_t, out_t, m],
+                stream,
+            )
+            torch.cuda.synchronize()
+            acc_ref = torch.zeros((m, HC_H), dtype=torch.float32, device=device)
+            for s_idx in range(HC_STREAMS):
+                acc_ref = acc_ref + torch.sigmoid(gates_t[:, s_idx, :].float()) * norm_t[:, s_idx, :].float()
+            ref_t = (acc_ref * 0.25).to(torch.bfloat16)
+            ulp = _bf16_ulp_diff_torch(out_t, ref_t)
+            abs_err = float((out_t.float() - ref_t.float()).abs().max().item())
+            max_v7_gated_mix_ulp = max(max_v7_gated_mix_ulp, ulp)
+            max_v7_gated_mix_abs = max(max_v7_gated_mix_abs, abs_err)
+            assert ulp <= 1, (
+                f"hc_gated_mix_chunks_cuda parity failed at M={m}: ulp={ulp} abs={abs_err}"
+            )
+
     result: dict[str, Any] = {
         "mode": "execute",
         "status": "PASS",
@@ -1589,6 +1661,9 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         "v6_max_up_m64_ulp": max_v6_up_m64_ulp,
         "v6_max_up_m64_abs": max_v6_up_m64_abs,
         "v6_replay_max_ulp": v6_replay_max_ulp,
+        "v7_gated_mix_parity_m_values": list(V7_GATED_MIX_PARITY_MS),
+        "v7_max_gated_mix_ulp": max_v7_gated_mix_ulp,
+        "v7_max_gated_mix_abs": max_v7_gated_mix_abs,
         "local_size_bytes": local_sizes,
     }
 
@@ -1745,6 +1820,33 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                 "hc_up_gated_mix_w8a16_repacked_m64_us": round(t_v6_up, 3),
                 "total_v6_m64_us": round(t_cn + t_v6_down + t_v6_up, 3),
             }
+        if "hc_gated_mix_chunks_cuda" in functions:
+            mix_fn = functions["hc_gated_mix_chunks_cuda"]
+            for m in V7_GATED_MIX_BENCH_MS:
+                norm_t = torch.randn(
+                    (m, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device, generator=gen
+                )
+                gates_t = torch.randn(
+                    (m, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device, generator=gen
+                )
+                out_t = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
+                launch_mix = driver.prepare_launch(
+                    mix_fn,
+                    (m, HC_GATED_MIX_CHUNKS, 1),
+                    (HC_GATED_MIX_THREADS, 1, 1),
+                    0,
+                    [norm_t, gates_t, out_t, m],
+                    stream,
+                )
+                t_mix_us = _bench_cuda_fn(launch_mix)
+                # 141.6 MB/mix at M=3072 -> bandwidth in GB/s: (2 * 4 + 1) * H * 2 * M / (t_us * 1e3)
+                bytes_moved = m * (2 * HC_STREAMS + 1) * HC_H * 2
+                bw_gbs = bytes_moved / (t_mix_us * 1e3) if t_mix_us > 0.0 else 0.0
+                bench_results[f"gated_mix_M={m}"] = {
+                    "hc_gated_mix_chunks_us": round(t_mix_us, 3),
+                    "hc_gated_mix_52blocks_ms": round(t_mix_us * 52.0 / 1000.0, 3),
+                    "effective_bw_gbs": round(bw_gbs, 1),
+                }
         assert torch.all(split_counters == 0), "split_counters non-zero after batched bench"
         result["bench"] = bench_results
 

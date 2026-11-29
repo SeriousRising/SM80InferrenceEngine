@@ -2189,6 +2189,7 @@ pub(crate) mod mock {
                     "hc_up_gated_mix_w8a16_repacked_m8_cuda" => (8, &[7]),
                     "hc_down_w8a16_repacked_fused_m64_cuda" => (10, &[7, 8, 9]),
                     "hc_up_gated_mix_w8a16_repacked_m64_cuda" => (6, &[5]),
+                    "hc_gated_mix_chunks_cuda" => (4, &[3]),
                     "mtp_chain_step_link_cuda" => (22, &[15, 16, 17, 18, 19, 20, 21]),
                     "mtp_chain_step_link_v2_cuda" | "mtp_chain_step_link_v3_cuda" => {
                         (24, &[15, 16, 17, 18, 19, 20, 21])
@@ -2307,6 +2308,7 @@ pub(crate) mod mock {
                     "gdn_batch_commit_restore_cuda" => (15, &[10, 11, 12, 13, 14]),
                     "gdn_chunk64_wy_prep_cuda" => (12, &[]),
                     "gdn_chunk64_state_scan_cuda" => (13, &[]),
+                    "gdn_conv_prepare_ba_prefill_cuda" => (22, &[15, 16, 17, 18, 19]),
                     "gdn_restore_conv_kernel" => (4, &[]),
                     "qsa_ring_snapshot_kernel" => (5, &[]),
                     "mtp_hidden_norm_kernel" => (8, &[7]),
