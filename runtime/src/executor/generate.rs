@@ -403,7 +403,12 @@ impl OverlapRank1Worker<'_, '_> {
                 }
             };
             let commit_started = Instant::now();
-            self.rank1.commit(self.request1, tokens - 1)?;
+            if let Err(error) = self.rank1.commit(self.request1, tokens - 1) {
+                if use_mtp_async_dma && let Some(drafter) = self.drafter.as_deref() {
+                    let _ = drafter.drain_mtp_embed_async_dma();
+                }
+                return Err(error);
+            }
             let commit_rank1_seconds = commit_started.elapsed().as_secs_f64();
             let mut step = TwoRankStep {
                 next_token,
@@ -503,6 +508,17 @@ impl OverlapRank1Worker<'_, '_> {
             });
         }
         Ok(PrefillOutput { chunks, drafts })
+    }
+}
+
+impl Drop for OverlapRank1Worker<'_, '_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.rank1.drain_peer_async_dma();
+            if let Some(drafter) = self.drafter.as_deref() {
+                let _ = drafter.drain_mtp_embed_async_dma();
+            }
+        }
     }
 }
 
@@ -1921,8 +1937,12 @@ fn prefill_rank1_finish(
     let drafts = if use_device_multi {
         let mut targets = Vec::with_capacity(pending.requests.len());
         for (request, ids) in pending.requests.iter().zip(&pending.token_ids) {
-            let multi = verify_multi_rows(rank1, request.rank1, ids.len())
-                .ok_or_else(no_verify_multi_rows)?;
+            let Some(multi) = verify_multi_rows(rank1, request.rank1, ids.len()) else {
+                if use_mtp_async_dma {
+                    let _ = drafter.drain_mtp_embed_async_dma();
+                }
+                return Err(no_verify_multi_rows());
+            };
             targets.push(TargetMulti::Device(multi));
         }
         let next_tokens: Vec<i32> = chunks.iter().map(|chunk| chunk.next_token).collect();
@@ -2365,7 +2385,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         &mut self,
         prompt_ids: &[i64],
         chunk_size: usize,
-        drafter: Option<&mut MtpDrafter<'ctx1>>,
+        mut drafter: Option<&mut MtpDrafter<'ctx1>>,
         draft_count: usize,
         draft_after: bool,
         retain_multi: bool,
@@ -2402,7 +2422,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
             let worker = OverlapRank1Worker {
                 rank1,
                 request1,
-                drafter,
+                drafter: drafter.as_deref_mut(),
                 draft_count,
                 draft_after,
                 retain_multi,
@@ -2562,6 +2582,11 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         if async_dma {
             let _ = self.rank1.drain_peer_async_dma();
         }
+        if outcome.is_err()
+            && let Some(drafter) = drafter.as_deref()
+        {
+            let _ = drafter.drain_mtp_embed_async_dma();
+        }
         outcome
     }
 
@@ -2670,13 +2695,32 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
     /// mode and the phase-timing flag over unchanged. `sm80-serve
     /// --max-batch > 1` loads through the usual path, then converts.
     pub fn into_batched(mut self) -> Result<BatchedGenerator<'ctx0, 'ctx1>, ExecutorError> {
+        self.rank1.drain_peer_async_dma()?;
         self.rank0.release(self.request0)?;
         self.rank1.release(self.request1)?;
+        let this = std::mem::ManuallyDrop::new(self);
+        // Exhaustively bind every field so adding a non-Copy field requires
+        // updating this `ManuallyDrop` transfer.
+        let TwoRankGenerator {
+            rank0,
+            rank1,
+            request0: _,
+            request1: _,
+            payload_mode,
+            phase_timing,
+            last_commit_seconds: _,
+        } = &*this;
+        let payload_mode = *payload_mode;
+        let phase_timing = *phase_timing;
+        // SAFETY: `this` is wrapped in `ManuallyDrop` so `TwoRankGenerator::drop`
+        // will not run (we already drained `peer_dma` above), `rank0` and `rank1`
+        // are moved out once, and all remaining fields are `Copy` with no drop glue.
+        let (rank0, rank1) = unsafe { (std::ptr::read(rank0), std::ptr::read(rank1)) };
         Ok(BatchedGenerator {
-            rank0: self.rank0,
-            rank1: self.rank1,
-            payload_mode: self.payload_mode,
-            phase_timing: self.phase_timing,
+            rank0,
+            rank1,
+            payload_mode,
+            phase_timing,
             pipeline_decode: false,
             decode_steps: 0,
             prefill_overlap: PrefillOverlap::Disabled,
@@ -3460,7 +3504,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// ngram_context, token_ids)` match 100% identically; otherwise it is discarded.
     pub fn prefill_overlapped_with_hint(
         &mut self,
-        drafter: Option<&mut BatchedMtpDrafter<'_>>,
+        mut drafter: Option<&mut BatchedMtpDrafter<'_>>,
         inputs: &[PrefillStepInput<'_>],
         flattened: bool,
         draft_count: usize,
@@ -3606,7 +3650,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             let rank1 = &mut self.rank1;
             let worker = PrefillRank1Worker {
                 rank1,
-                drafter,
+                drafter: drafter.as_deref_mut(),
                 job,
                 copy_done: copy_tx,
                 copy_ack: ack_rx,
@@ -3757,7 +3801,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             std::thread::scope(|scope| {
                 let worker = PrefillRank1Worker {
                     rank1,
-                    drafter,
+                    drafter: drafter.as_deref_mut(),
                     job,
                     copy_done: copy_tx,
                     copy_ack: ack_rx,
@@ -3877,6 +3921,9 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 if async_dma {
                     let _ = self.rank1.drain_peer_async_dma();
                 }
+                if let Some(drafter) = drafter.as_deref() {
+                    let _ = drafter.drain_mtp_embed_async_dma();
+                }
                 return Err(error);
             }
         };
@@ -3893,7 +3940,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// staged or pending.
     pub fn prefill_drain(
         &mut self,
-        drafter: Option<&mut BatchedMtpDrafter<'_>>,
+        mut drafter: Option<&mut BatchedMtpDrafter<'_>>,
         draft_count: usize,
     ) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
         self.prefill_lookahead = None;
@@ -3905,9 +3952,19 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             draft_count,
             phase_timing: self.phase_timing,
         };
-        let result = prefill_rank1_finish(&mut self.rank1, drafter, job, None, None, None);
+        let result = prefill_rank1_finish(
+            &mut self.rank1,
+            drafter.as_deref_mut(),
+            job,
+            None,
+            None,
+            None,
+        );
         if result.is_err() {
             let _ = self.rank1.drain_peer_async_dma();
+            if let Some(drafter) = drafter.as_deref() {
+                let _ = drafter.drain_mtp_embed_async_dma();
+            }
         }
         result
     }
@@ -4345,7 +4402,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// staged or pending on either rank.
     pub fn verify_stage_overlapped_with_prefill_finish(
         &mut self,
-        drafter: Option<&mut BatchedMtpDrafter<'_>>,
+        mut drafter: Option<&mut BatchedMtpDrafter<'_>>,
         verify_inputs: &[(BatchedRequest, i64, &[i32])],
         verify_forced: &[ForcedRows],
         draft_count: usize,
@@ -4407,7 +4464,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         let result = std::thread::scope(|scope| {
             let worker = PrefillRank1Worker {
                 rank1,
-                drafter,
+                drafter: drafter.as_deref_mut(),
                 job,
                 copy_done: copy_tx,
                 copy_ack: ack_rx,
@@ -4449,6 +4506,10 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             }
         });
         if result.is_err() {
+            let _ = self.rank1.drain_peer_async_dma();
+            if let Some(drafter) = drafter.as_deref() {
+                let _ = drafter.drain_mtp_embed_async_dma();
+            }
             self.resolve_pending(&finish_requests);
         }
         result
@@ -5078,8 +5139,19 @@ fn log_graph_steps(rank: usize, executor: &Layer0Executor<'_>) {
     }
 }
 
+impl Drop for TwoRankGenerator<'_, '_> {
+    fn drop(&mut self) {
+        // Synchronize any in-flight GPU 1 async P2P DMA before `self.rank0`
+        // drops and frees its `peer_staging` source buffer.
+        let _ = self.rank1.drain_peer_async_dma();
+    }
+}
+
 impl Drop for BatchedGenerator<'_, '_> {
     fn drop(&mut self) {
+        // Synchronize any in-flight GPU 1 async P2P DMA before `self.rank0`
+        // drops and frees its `peer_staging` source buffer.
+        let _ = self.rank1.drain_peer_async_dma();
         log_graph_steps(0, &self.rank0);
         log_graph_steps(1, &self.rank1);
     }

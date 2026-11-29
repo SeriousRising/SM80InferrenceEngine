@@ -31908,6 +31908,535 @@ fn wave_p2_two_rank_async_dma_cancellation_and_errors() {
     overlapped.release().unwrap();
     overlap_drafter.release().unwrap();
 }
+
+#[test]
+fn wave_p2_fix_r2_drain_mtp_embed_async_dma_reclaims_tail_pinned_and_validates_bounds() {
+    mock::reset();
+    let directory = kernels();
+    let qsa_dir = qsa_kernels();
+    let r0_pkg = hybrid_package_through(23, true);
+    let r1_pkg = rank1_package();
+    let embed_dir = embedding_directory();
+    let (glue_dir, glue_records) = mtp_glue_directory_with(true);
+    let mtp_pkg = mtp_package(&glue_records);
+
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let r0 = load_range(
+        &ctx0,
+        &r0_pkg,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            pp_peer_double_buffer: true,
+            pp_prefill_async_dma: false,
+            ..ple_options(&r0_pkg, &embed_dir)
+        },
+    )
+    .unwrap();
+    let r1 = load_range(
+        &ctx1,
+        &r1_pkg,
+        &directory,
+        &ExecutorOptions {
+            final_head: true,
+            head_multi: true,
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            pp_prefill_async_dma: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let d_opts = ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        pp_prefill_async_dma: true,
+        ..ple_options(&mtp_pkg, &glue_dir)
+    };
+    let d_host = d_opts.host_tensors.clone().unwrap();
+    let mut d_exec = load_range(&ctx1, &mtp_pkg, &directory, &d_opts).unwrap();
+    d_exec
+        .install_shared_lm_head(donor_lm_head(&ctx1, &directory))
+        .unwrap();
+    let mut drafter = super::mtp::BatchedMtpDrafter::new(d_exec, d_host.clone()).unwrap();
+    let mut generator = generate::BatchedGenerator::new(r0, r1).unwrap();
+    let probe = generator.peer_access().unwrap();
+    generator
+        .configure_payload(generate::PpPeerRequest::On, Some(probe))
+        .unwrap();
+    generator.set_overlap_prefill(true).unwrap();
+
+    // 1) Pre-sync drafter error (draft_count == 0 with want_drafts == true):
+    //    `finalize_prefill_embeds_device_async` submits `tail_pinned` onto `drafter.executor.stream`,
+    //    then `draft_batched_with_mode_prepared` fails before syncing `self.stream`.
+    //    `drain_mtp_embed_async_dma` must sync BOTH `dma.stream` and `self.stream` so the next
+    //    final-chunk prefill does not fail with `HostInFlight`.
+    let req1 = generator.admit().unwrap();
+    let d1 = drafter.admit().unwrap();
+    let final_chunk = [1i64, 2, 3];
+    generator
+        .prefill_overlapped(
+            Some(&mut drafter),
+            &[generate::PrefillStepInput {
+                request: req1,
+                token_ids: &final_chunk,
+                absorb: Some(generate::PrefillAbsorb {
+                    drafter: d1,
+                    next_first: None,
+                    want_drafts: true,
+                }),
+                skip_lm_head: false,
+            }],
+            false,
+            0,
+        )
+        .unwrap();
+    let err = generator.prefill_drain(Some(&mut drafter), 0).unwrap_err();
+    assert!(
+        !err.to_string().contains("in flight"),
+        "expected draft-count validation error, got: {err}"
+    );
+    generator.release(req1).unwrap();
+    drafter.release(d1).unwrap();
+
+    // Fresh final-chunk prefill must succeed cleanly with zero HostInFlight error.
+    let req2 = generator.admit().unwrap();
+    let d2 = drafter.admit().unwrap();
+    generator
+        .prefill_overlapped(
+            Some(&mut drafter),
+            &[generate::PrefillStepInput {
+                request: req2,
+                token_ids: &final_chunk,
+                absorb: Some(generate::PrefillAbsorb {
+                    drafter: d2,
+                    next_first: None,
+                    want_drafts: true,
+                }),
+                skip_lm_head: false,
+            }],
+            false,
+            2,
+        )
+        .unwrap();
+    let recovered = generator.prefill_drain(Some(&mut drafter), 2).unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].1.len(), 2);
+    generator.release(req2).unwrap();
+    drafter.release(d2).unwrap();
+
+    // 2) `drain_mtp_embed_async_dma` executes BOTH stream syncs even when the first returns Err,
+    //    returning the first error while still reclaiming `tail_pinned`.
+    let plan: &[(&[i64], Option<i64>)] = &[(&[1, 2, 3], None)];
+    drafter
+        .prepare_and_upload_prefill_embeds_async(plan)
+        .unwrap();
+    drafter
+        .finalize_prefill_embeds_device_async(plan, &[4])
+        .unwrap();
+    mock::fail_once_with(Operation::StreamSynchronize, 700);
+    let drain_err = drafter.drain_mtp_embed_async_dma().unwrap_err();
+    assert!(drain_err.to_string().contains("700"), "got: {drain_err}");
+    // Because `self.stream.synchronize()` still ran, `tail_pinned` is already reclaimed and
+    // a new finalize succeeds immediately after clearing `dma.stream`.
+    drafter.drain_mtp_embed_async_dma().unwrap();
+    drafter
+        .prepare_and_upload_prefill_embeds_async(plan)
+        .unwrap();
+    drafter
+        .finalize_prefill_embeds_device_async(plan, &[5])
+        .unwrap();
+    drafter.drain_mtp_embed_async_dma().unwrap();
+
+    // 3) `finalize_mtp_embed_device_async` validates ALL `dst_row < max_flat_rows` BEFORE
+    //    enqueueing ANY `copy_from_host_subrange_async` upload.
+    let bad_row = drafter.executor().max_step_tokens();
+    mock::clear_uploads();
+    let bounds_err = drafter
+        .executor()
+        .finalize_mtp_embed_device_async(|tail| {
+            tail[..2 * HIDDEN_SIZE].fill(0);
+            Ok(vec![0, bad_row])
+        })
+        .unwrap_err();
+    assert!(
+        bounds_err.to_string().contains("exceeds max_flat_rows"),
+        "unexpected error: {bounds_err}"
+    );
+    assert!(
+        mock::uploads().is_empty(),
+        "no partial subrange uploads may be enqueued when a later dst_row is out of bounds"
+    );
+    // `tail_pinned` was never submitted, so immediate reuse succeeds without draining.
+    drafter
+        .finalize_prefill_embeds_device_async(plan, &[6])
+        .unwrap();
+    drafter.drain_mtp_embed_async_dma().unwrap();
+
+    // 4) Minor #2 bounds checks: > MAX_REQUESTS final rows and empty chunks fail cleanly
+    //    before slicing `tail` or underflowing `len - 1`.
+    let too_many_plan: Vec<(&[i64], Option<i64>)> = vec![(&[1i64], None); MAX_REQUESTS + 1];
+    let too_many_next = vec![2i32; MAX_REQUESTS + 1];
+    let err = drafter
+        .finalize_prefill_embeds_device_async(&too_many_plan, &too_many_next)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("MAX_REQUESTS"),
+        "expected MAX_REQUESTS error, got: {err}"
+    );
+    let empty_chunk_plan: &[(&[i64], Option<i64>)] = &[(&[], None)];
+    assert!(
+        drafter
+            .finalize_prefill_embeds_device_async(empty_chunk_plan, &[2])
+            .is_err()
+    );
+
+    // Single-request `MtpDrafter::finalize_prefill_embed_device_async(0, Some(_))` rejects cleanly.
+    let mut single_d_exec = load_range(&ctx1, &mtp_pkg, &directory, &d_opts).unwrap();
+    single_d_exec
+        .install_shared_lm_head(donor_lm_head(&ctx1, &directory))
+        .unwrap();
+    let single_drafter = super::mtp::MtpDrafter::new(single_d_exec, d_host).unwrap();
+    assert!(
+        single_drafter
+            .finalize_prefill_embed_device_async(0, Some(1))
+            .is_err()
+    );
+}
+
+#[test]
+fn wave_p2_fix_r2_verify_stage_overlapped_with_prefill_finish_drains_on_error() {
+    mock::reset();
+    let directory = kernels();
+    let qsa_dir = qsa_kernels();
+    let r0_pkg = hybrid_package_through(23, true);
+    let r1_pkg = rank1_package();
+    let embed_dir = embedding_directory();
+    let (glue_dir, glue_records) = mtp_glue_directory();
+    let mtp_pkg = mtp_package(&glue_records);
+
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let r0 = load_range(
+        &ctx0,
+        &r0_pkg,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            pp_peer_double_buffer: true,
+            pp_prefill_async_dma: false,
+            ..ple_options(&r0_pkg, &embed_dir)
+        },
+    )
+    .unwrap();
+    let r1 = load_range(
+        &ctx1,
+        &r1_pkg,
+        &directory,
+        &ExecutorOptions {
+            final_head: true,
+            head_multi: true,
+            qsa_kernels: Some(qsa_dir.0.clone()),
+            pp_prefill_async_dma: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let d_opts = ExecutorOptions {
+        mtp_head: true,
+        external_lm_head: true,
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        pp_prefill_async_dma: true,
+        ..ple_options(&mtp_pkg, &glue_dir)
+    };
+    let d_host = d_opts.host_tensors.clone().unwrap();
+    let mut d_exec = load_range(&ctx1, &mtp_pkg, &directory, &d_opts).unwrap();
+    d_exec
+        .install_shared_lm_head(donor_lm_head(&ctx1, &directory))
+        .unwrap();
+    let mut drafter = super::mtp::BatchedMtpDrafter::new(d_exec, d_host).unwrap();
+    let mut generator = generate::BatchedGenerator::new(r0, r1).unwrap();
+    let probe = generator.peer_access().unwrap();
+    generator
+        .configure_payload(generate::PpPeerRequest::On, Some(probe))
+        .unwrap();
+    generator.set_overlap_prefill(true).unwrap();
+
+    // Admit and prefill a decode request so it can be verified in mixed overlap.
+    let req_decode = generator.admit().unwrap();
+    let d_decode = drafter.admit().unwrap();
+    generator
+        .prefill_overlapped(
+            Some(&mut drafter),
+            &[generate::PrefillStepInput {
+                request: req_decode,
+                token_ids: &[1, 2, 3],
+                absorb: Some(generate::PrefillAbsorb {
+                    drafter: d_decode,
+                    next_first: None,
+                    want_drafts: true,
+                }),
+                skip_lm_head: false,
+            }],
+            false,
+            2,
+        )
+        .unwrap();
+    let (decode_tok, decode_drafts) = generator
+        .prefill_drain(Some(&mut drafter), 2)
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    // 1) Pre-take worker error inside `verify_stage_overlapped_with_prefill_finish`:
+    //    `ContextSetCurrent` fails on rank-1 worker entry before `take_preloaded_peer_payload`.
+    let req_prefill = generator.admit().unwrap();
+    let d_prefill = drafter.admit().unwrap();
+    generator
+        .prefill_overlapped(
+            Some(&mut drafter),
+            &[generate::PrefillStepInput {
+                request: req_prefill,
+                token_ids: &[4, 5, 6],
+                absorb: Some(generate::PrefillAbsorb {
+                    drafter: d_prefill,
+                    next_first: None,
+                    want_drafts: true,
+                }),
+                skip_lm_head: false,
+            }],
+            false,
+            2,
+        )
+        .unwrap();
+    assert!(generator.rank1_executor().has_preloaded_peer_payload());
+
+    mock::fail_once_with(Operation::ContextSetCurrent, 700);
+    assert!(
+        generator
+            .verify_stage_overlapped_with_prefill_finish(
+                Some(&mut drafter),
+                &[(req_decode, i64::from(decode_tok), &decode_drafts)],
+                &[],
+                2,
+            )
+            .is_err()
+    );
+    assert!(
+        !generator.rank1_executor().has_preloaded_peer_payload(),
+        "preloaded peer DMA chunk must be drained on error"
+    );
+    assert!(!generator.prefill_staged());
+    generator.release(req_prefill).unwrap();
+    drafter.release(d_prefill).unwrap();
+
+    // 2) Post-finalize drafter error (`draft_count == 0`) inside
+    //    `verify_stage_overlapped_with_prefill_finish` drains both peer DMA and `tail_pinned`.
+    let req_prefill2 = generator.admit().unwrap();
+    let d_prefill2 = drafter.admit().unwrap();
+    generator
+        .prefill_overlapped(
+            Some(&mut drafter),
+            &[generate::PrefillStepInput {
+                request: req_prefill2,
+                token_ids: &[4, 5, 6],
+                absorb: Some(generate::PrefillAbsorb {
+                    drafter: d_prefill2,
+                    next_first: None,
+                    want_drafts: true,
+                }),
+                skip_lm_head: false,
+            }],
+            false,
+            2,
+        )
+        .unwrap();
+    assert!(generator.rank1_executor().has_preloaded_peer_payload());
+    assert!(
+        generator
+            .verify_stage_overlapped_with_prefill_finish(
+                Some(&mut drafter),
+                &[(req_decode, i64::from(decode_tok), &decode_drafts)],
+                &[],
+                0,
+            )
+            .is_err()
+    );
+    assert!(!generator.rank1_executor().has_preloaded_peer_payload());
+    assert!(!generator.prefill_staged());
+    generator.release(req_prefill2).unwrap();
+    drafter.release(d_prefill2).unwrap();
+
+    // Next Chunk 0 `prefill_overlapped` + `prefill_drain` must succeed cleanly!
+    let req_fresh = generator.admit().unwrap();
+    let d_fresh = drafter.admit().unwrap();
+    generator
+        .prefill_overlapped(
+            Some(&mut drafter),
+            &[generate::PrefillStepInput {
+                request: req_fresh,
+                token_ids: &[1, 2, 3],
+                absorb: Some(generate::PrefillAbsorb {
+                    drafter: d_fresh,
+                    next_first: None,
+                    want_drafts: true,
+                }),
+                skip_lm_head: false,
+            }],
+            false,
+            2,
+        )
+        .unwrap();
+    assert!(generator.rank1_executor().has_preloaded_peer_payload());
+    let fresh_out = generator.prefill_drain(Some(&mut drafter), 2).unwrap();
+    assert_eq!(fresh_out.len(), 1);
+    assert_eq!(fresh_out[0].1.len(), 2);
+}
+
+#[test]
+fn wave_p2_fix_r2_generator_drop_drains_peer_async_dma_before_rank0_free() {
+    mock::reset();
+    let directory = kernels();
+    let qsa_dir = qsa_kernels();
+    let r0_pkg = hybrid_package_through(23, true);
+    let r1_pkg = rank1_package();
+    let embed_dir = embedding_directory();
+
+    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+
+    // 1) BatchedGenerator::drop drains rank1 peer_dma before rank0 frees peer_staging.
+    {
+        let r0 = load_range(
+            &ctx0,
+            &r0_pkg,
+            &directory,
+            &ExecutorOptions {
+                pipeline_payload: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                pp_peer_double_buffer: true,
+                pp_prefill_async_dma: false,
+                ..ple_options(&r0_pkg, &embed_dir)
+            },
+        )
+        .unwrap();
+        let r1 = load_range(
+            &ctx1,
+            &r1_pkg,
+            &directory,
+            &ExecutorOptions {
+                final_head: true,
+                head_multi: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                pp_prefill_async_dma: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        let mut generator = generate::BatchedGenerator::new(r0, r1).unwrap();
+        let probe = generator.peer_access().unwrap();
+        generator
+            .configure_payload(generate::PpPeerRequest::On, Some(probe))
+            .unwrap();
+        generator.set_overlap_prefill(true).unwrap();
+        let req = generator.admit().unwrap();
+        generator
+            .prefill_overlapped(
+                None,
+                &[generate::PrefillStepInput {
+                    request: req,
+                    token_ids: &[1, 2, 3],
+                    absorb: None,
+                    skip_lm_head: false,
+                }],
+                false,
+                0,
+            )
+            .unwrap();
+        assert!(generator.rank1_executor().has_preloaded_peer_payload());
+
+        mock::clear_calls();
+        drop(generator);
+        let calls = mock::calls();
+        let first_sync = calls
+            .iter()
+            .position(|op| *op == Operation::StreamSynchronize)
+            .expect("drop must synchronize rank1 peer_dma stream");
+        let first_mem_info = calls
+            .iter()
+            .position(|op| *op == Operation::MemoryGetInfo)
+            .expect("BatchedGenerator::drop logs memory info");
+        let first_free = calls
+            .iter()
+            .position(|op| *op == Operation::MemoryFree)
+            .expect("drop frees device buffers");
+        assert!(
+            first_sync < first_mem_info && first_sync < first_free,
+            "rank1.drain_peer_async_dma() must run before log_graph_steps and rank0 MemoryFree: {calls:?}"
+        );
+    }
+
+    // 2) TwoRankGenerator::drop drains rank1 peer_dma before rank0 frees peer_staging.
+    {
+        let r0 = load_range(
+            &ctx0,
+            &r0_pkg,
+            &directory,
+            &ExecutorOptions {
+                pipeline_payload: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                pp_peer_double_buffer: true,
+                pp_prefill_async_dma: false,
+                ..ple_options(&r0_pkg, &embed_dir)
+            },
+        )
+        .unwrap();
+        let r0_staging = r0.peer_staging_handle(0, 2).unwrap();
+        let r1 = load_range(
+            &ctx1,
+            &r1_pkg,
+            &directory,
+            &ExecutorOptions {
+                final_head: true,
+                head_multi: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                pp_prefill_async_dma: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        let mut generator = generate::TwoRankGenerator::new(r0, r1).unwrap();
+        let probe = generator.peer_access().unwrap();
+        generator
+            .configure_payload(generate::PpPeerRequest::On, Some(probe))
+            .unwrap();
+        generator
+            .rank1_executor()
+            .preload_peer_payload_async(None, 0, &[(r0_staging, 2)], false)
+            .unwrap();
+        assert!(generator.rank1_executor().has_preloaded_peer_payload());
+
+        mock::clear_calls();
+        drop(generator);
+        let calls = mock::calls();
+        let first_free = calls
+            .iter()
+            .position(|op| *op == Operation::MemoryFree)
+            .expect("drop frees device buffers");
+        let syncs_before_free = calls[..first_free]
+            .iter()
+            .filter(|op| **op == Operation::StreamSynchronize)
+            .count();
+        assert!(
+            syncs_before_free >= 2,
+            "TwoRankGenerator::drop must synchronize rank1 peer_dma before rank0's stream sync and MemoryFree (got {syncs_before_free} syncs before first MemoryFree): {:?}",
+            &calls[..first_free + 1]
+        );
+    }
+}
 mod parallel_qsa;
 mod sampling;
 mod slots;

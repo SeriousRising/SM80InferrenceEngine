@@ -9083,9 +9083,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "MTP embed async DMA is not allocated".into(),
             ));
         };
-        if let Some(ev) = dma.pending_event.borrow().as_ref() {
-            self.stream.wait_event(ev)?;
-        }
         let dst_rows = {
             let mut tail_buf = dma.tail_pinned.borrow_mut();
             let tail = tail_buf.as_mut_slice()?;
@@ -9097,15 +9094,20 @@ impl<'ctx> Layer0Executor<'ctx> {
                 dst_rows.len()
             )));
         }
+        for &dst_row in &dst_rows {
+            if dst_row >= self.max_flat_rows {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "MTP embed destination row {dst_row} exceeds max_flat_rows {}",
+                    self.max_flat_rows
+                )));
+            }
+        }
+        if let Some(ev) = dma.pending_event.borrow().as_ref() {
+            self.stream.wait_event(ev)?;
+        }
         if !dst_rows.is_empty() {
             let tail_buf = dma.tail_pinned.borrow();
             for (tail_idx, &dst_row) in dst_rows.iter().enumerate() {
-                if dst_row >= self.max_flat_rows {
-                    return Err(ExecutorError::InvalidBatch(format!(
-                        "MTP embed destination row {dst_row} exceeds max_flat_rows {}",
-                        self.max_flat_rows
-                    )));
-                }
                 self.stream.copy_from_host_subrange_async(
                     &tail_buf,
                     tail_idx * HIDDEN_SIZE,
@@ -9129,11 +9131,17 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
-    /// Synchronizes `mtp_embed_dma.stream` and drops any pending event (for error/reset cleanup).
+    /// Synchronizes both `mtp_embed_dma.stream` and `self.stream`, drops any
+    /// pending event, and clears `mtp_device_embed` (for error/reset cleanup so
+    /// neither `pinned` nor `tail_pinned` remains `HostInFlight`).
     pub(crate) fn drain_mtp_embed_async_dma(&self) -> Result<(), ExecutorError> {
+        self.mtp_device_embed.set(false);
         if let Some(dma) = &self.mtp_embed_dma {
             let _ = dma.pending_event.borrow_mut().take();
-            dma.stream.synchronize()?;
+            let dma_res = dma.stream.synchronize();
+            let main_res = self.stream.synchronize();
+            dma_res?;
+            main_res?;
         }
         Ok(())
     }

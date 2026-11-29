@@ -885,6 +885,11 @@ impl<'ctx> MtpDrafter<'ctx> {
         total_rows: usize,
         next_token: Option<i32>,
     ) -> Result<(), ExecutorError> {
+        if total_rows == 0 {
+            return Err(ExecutorError::InvalidBatch(
+                "prefill embed device finalize requires at least one row".to_owned(),
+            ));
+        }
         self.executor.finalize_mtp_embed_device_async(|tail| {
             if let Some(tok) = next_token {
                 self.glue
@@ -1606,12 +1611,31 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 "prefill embed device finalize length mismatch".to_owned(),
             ));
         }
+        if plan.iter().any(|(ids, _)| ids.is_empty()) {
+            return Err(ExecutorError::InvalidBatch(
+                "prefill embed device finalize requires nonempty chunks".to_owned(),
+            ));
+        }
+        let final_count = plan
+            .iter()
+            .filter(|(_, next_first)| next_first.is_none())
+            .count();
+        if final_count > MAX_REQUESTS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "MTP embed final-row upload count {final_count} exceeds MAX_REQUESTS ({MAX_REQUESTS})"
+            )));
+        }
         self.executor.finalize_mtp_embed_device_async(|tail| {
             let mut offset = 0usize;
-            let mut dst_rows = Vec::new();
+            let mut dst_rows = Vec::with_capacity(final_count);
             for (&(chunk_ids, next_first), &next_token) in plan.iter().zip(next_tokens) {
                 if next_first.is_none() {
                     let tail_idx = dst_rows.len();
+                    if tail_idx >= MAX_REQUESTS {
+                        return Err(ExecutorError::InvalidBatch(format!(
+                            "MTP embed final-row upload count exceeds MAX_REQUESTS ({MAX_REQUESTS})"
+                        )));
+                    }
                     self.glue.normed_embed_into(
                         &[i64::from(next_token)],
                         &mut tail[tail_idx * HIDDEN_SIZE..(tail_idx + 1) * HIDDEN_SIZE],
