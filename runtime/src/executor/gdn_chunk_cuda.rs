@@ -2,12 +2,16 @@
 //!
 //! Sources live in `kernels/gdn_chunk_cuda/gdn_chunk_prefill.cu` and compile with
 //! `tools/gdn_chunk_cuda.py` / `tools/build_kernels.py --set gdn_chunk_cuda`
-//! (`sm80-cuda-kernels/v1`). Two entry points are loaded from `gdn_chunk_prefill.cubin`:
+//! (`sm80-cuda-kernels/v1`). Two core entry points plus one optional Wave P5a entry point are
+//! loaded from `gdn_chunk_prefill.cubin`:
 //! - `gdn_chunk64_wy_prep_cuda`: chunk-parallel WY preparation (BF16 `W`, BF16 `U`, FP32 `g_cum`)
 //!   via SM80 BF16 Tensor Cores and exact FP32 block triangular inversion.
 //! - `gdn_chunk64_state_scan_cuda`: inter-chunk BF16 Tensor-Core recurrence and BF16 output
 //!   across `V_TILES = 4` value-row tiles (`BV = 32`), writing final state `ht` once per
 //!   sequence (`FINAL_STATE_ONLY=true`).
+//! - `gdn_conv_prepare_ba_prefill_cuda` (optional, Wave P5a `--gdn-prefill-conv-fused`): fused
+//!   causal conv1d + final-state update + BF16 SiLU + L2-norm `q`/`k` + `v` + `ba` decay/beta
+//!   preparation.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

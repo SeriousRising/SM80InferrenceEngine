@@ -108,6 +108,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::gdn_cuda::BATCH_COMMIT_RESTORE_KERNEL
         | super::gdn_chunk_cuda::WY_PREP_KERNEL
         | super::gdn_chunk_cuda::STATE_SCAN_KERNEL
+        | super::gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_KERNEL
         | "gdn_gated_rms_norm" => "gdn_conv_recurrent",
         "w8a16_gemm" | "split_ba_bf16" => "gdn_projection",
         name if name.starts_with("marlin_dense_u8_") => "gdn_projection",
@@ -161,7 +162,8 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL
         | super::hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL
         | super::hc_cuda::DOWN_W8A16_REPACKED_FUSED_M64_KERNEL
-        | super::hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M64_KERNEL => "hc",
+        | super::hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M64_KERNEL
+        | super::hc_cuda::GATED_MIX_CHUNKS_KERNEL => "hc",
         "ple_gate" | "ple_short_conv" | "ple_short_conv_k8" => "ple",
         "lm_argmax"
         | "lm_topk"
