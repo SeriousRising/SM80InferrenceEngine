@@ -592,6 +592,7 @@ impl EngineConfig {
             "--fast-commit" => self.options.fast_commit = true,
             "--gdn-decode-fast" => self.options.gdn_decode_fast = true,
             "--gdn-fused-norm" => self.options.gdn_fused_norm = true,
+            "--gdn-delta-replay" => self.options.gdn_delta_replay = true,
             "--gdn-prefill-conv-fused" => self.options.gdn_prefill_conv_fused = true,
             "--gdn-prefill-norm-cuda" => self.options.gdn_prefill_norm_cuda = true,
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
@@ -1965,6 +1966,17 @@ impl EngineConfig {
         }
         if self.options.gdn_fused_norm && !self.options.gdn_decode_fast {
             return Err("--gdn-fused-norm requires --gdn-decode-fast".to_owned());
+        }
+        if self.options.gdn_delta_replay
+            && !matches!(
+                self.options.gdn_kernels,
+                GdnKernels::CudaWarp | GdnKernels::CudaHybrid | GdnKernels::CudaChunk
+            )
+        {
+            return Err(
+                "--gdn-delta-replay requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk"
+                    .to_owned(),
+            );
         }
         if self.options.gdn_prefill_conv_fused && self.options.gdn_kernels != GdnKernels::CudaChunk
         {

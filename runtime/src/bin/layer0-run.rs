@@ -356,6 +356,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.gdn_fused_norm = true;
             continue;
         }
+        if argument == "--gdn-delta-replay" {
+            options.gdn_delta_replay = true;
+            continue;
+        }
         if argument == "--gdn-prefill-conv-fused" {
             options.gdn_prefill_conv_fused = true;
             continue;
@@ -850,6 +854,16 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     }
     if options.gdn_fused_norm && !options.gdn_decode_fast {
         return Err("--gdn-fused-norm requires --gdn-decode-fast".to_owned());
+    }
+    if options.gdn_delta_replay
+        && !matches!(
+            options.gdn_kernels,
+            GdnKernels::CudaWarp | GdnKernels::CudaHybrid | GdnKernels::CudaChunk
+        )
+    {
+        return Err(
+            "--gdn-delta-replay requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk".to_owned(),
+        );
     }
     if options.gdn_prefill_conv_fused && options.gdn_kernels != GdnKernels::CudaChunk {
         return Err("--gdn-prefill-conv-fused requires --gdn-kernels cuda-chunk".to_owned());

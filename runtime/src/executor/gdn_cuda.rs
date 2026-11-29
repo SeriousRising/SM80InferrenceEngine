@@ -35,10 +35,16 @@ pub(crate) const RECURRENT_K8_FUSED_NORM_KERNEL: &str = "gdn_recurrent_warp_k8_f
 pub(crate) const CONV_PREPARE_BA_KERNEL: &str = "gdn_conv_prepare_ba_cuda";
 pub(crate) const CONV_PREPARE_BA_K8_KERNEL: &str = "gdn_conv_prepare_ba_k8_cuda";
 pub(crate) const GATED_RMS_NORM_KERNEL: &str = "gdn_gated_rms_norm_cuda";
+pub(crate) const GATED_RMS_NORM_V2_KERNEL: &str = "gdn_gated_rms_norm_v2_cuda";
 pub(crate) const BATCH_COMMIT_RESTORE_KERNEL: &str = "gdn_batch_commit_restore_cuda";
 pub(crate) const RECURRENT_TREE_K8_KERNEL: &str = "gdn_recurrent_warp_tree_k8";
 pub(crate) const CONV_PREPARE_BA_TREE_K8_KERNEL: &str = "gdn_conv_prepare_ba_tree_k8_cuda";
 pub(crate) const PLE_SHORT_CONV_TREE_K8_KERNEL: &str = "ple_short_conv_tree_k8_cuda";
+pub(crate) const DELTA_REPLAY_K8_KERNEL: &str = "gdn_recurrent_delta_replay_k8";
+pub(crate) const DELTA_REPLAY_K8_FUSED_NORM_KERNEL: &str =
+    "gdn_recurrent_delta_replay_k8_fused_norm";
+pub(crate) const DELTA_REPLAY_TREE_K8_KERNEL: &str = "gdn_recurrent_delta_replay_tree_k8";
+pub(crate) const FLUSH_DELTA_REPLAY_KERNEL: &str = "gdn_flush_delta_replay_cuda";
 
 const CORE_KERNEL_NAMES: [&str; 3] = [PREFILL_PREPARE_KERNEL, PREFILL_KERNEL, RECURRENT_KERNEL];
 const DECODE_FAST_KERNEL_NAMES: [&str; 2] = [CONV_PREPARE_BA_KERNEL, GATED_RMS_NORM_KERNEL];
@@ -47,6 +53,12 @@ const TREE_KERNEL_NAMES: [&str; 3] = [
     RECURRENT_TREE_K8_KERNEL,
     CONV_PREPARE_BA_TREE_K8_KERNEL,
     PLE_SHORT_CONV_TREE_K8_KERNEL,
+];
+const DELTA_REPLAY_KERNEL_NAMES: [&str; 4] = [
+    DELTA_REPLAY_K8_KERNEL,
+    DELTA_REPLAY_K8_FUSED_NORM_KERNEL,
+    DELTA_REPLAY_TREE_K8_KERNEL,
+    FLUSH_DELTA_REPLAY_KERNEL,
 ];
 
 const PREFILL_PREPARE_ARGS: &[(&str, &str)] = &[
@@ -200,6 +212,90 @@ const PLE_SHORT_CONV_TREE_ARGS: &[(&str, &str)] = &[
     ("query_start_ptr", "*i32"),
     ("tree_ple_anc_ptr", "*i32"),
     ("tokens", "i32"),
+];
+
+const DELTA_REPLAY_ARGS: &[(&str, &str)] = &[
+    ("decay", "*fp32"),
+    ("beta", "*fp32"),
+    ("q", "*fp32"),
+    ("k", "*fp32"),
+    ("v", "*bf16"),
+    ("o", "*bf16"),
+    ("h0", "*fp32"),
+    ("ht", "*fp32"),
+    ("cu_seqlens", "*i32"),
+    ("N", "i64"),
+    ("T", "i64"),
+    ("delta_decay", "*fp32"),
+    ("delta_k", "*fp32"),
+    ("delta_dv", "*fp32"),
+    ("delta_slot_ids", "*i32"),
+    ("delta_base_rows", "*i32"),
+    ("delta_dst_rows", "*i32"),
+    ("delta_meta_packed", "*u64"),
+];
+
+const DELTA_REPLAY_FUSED_NORM_ARGS: &[(&str, &str)] = &[
+    ("decay", "*fp32"),
+    ("beta", "*fp32"),
+    ("q", "*fp32"),
+    ("k", "*fp32"),
+    ("v", "*bf16"),
+    ("o", "*bf16"),
+    ("h0", "*fp32"),
+    ("ht", "*fp32"),
+    ("cu_seqlens", "*i32"),
+    ("N", "i64"),
+    ("T", "i64"),
+    ("delta_decay", "*fp32"),
+    ("delta_k", "*fp32"),
+    ("delta_dv", "*fp32"),
+    ("delta_slot_ids", "*i32"),
+    ("delta_base_rows", "*i32"),
+    ("delta_dst_rows", "*i32"),
+    ("delta_meta_packed", "*u64"),
+    ("z_ptr", "*bf16"),
+    ("weight_ptr", "*bf16"),
+    ("gated_out_ptr", "*bf16"),
+    ("cta_sq_ptr", "*fp32"),
+    ("cta_done_ptr", "*u32"),
+    ("eps", "fp32"),
+    ("qkvz_stride", "i32"),
+];
+
+const DELTA_REPLAY_TREE_ARGS: &[(&str, &str)] = &[
+    ("decay", "*fp32"),
+    ("beta", "*fp32"),
+    ("q", "*fp32"),
+    ("k", "*fp32"),
+    ("v", "*bf16"),
+    ("o", "*bf16"),
+    ("h0", "*fp32"),
+    ("ht", "*fp32"),
+    ("cu_seqlens", "*i32"),
+    ("N", "i64"),
+    ("T", "i64"),
+    ("delta_decay", "*fp32"),
+    ("delta_k", "*fp32"),
+    ("delta_dv", "*fp32"),
+    ("delta_slot_ids", "*i32"),
+    ("delta_base_rows", "*i32"),
+    ("delta_dst_rows", "*i32"),
+    ("delta_meta_packed", "*u64"),
+    ("tree_parent", "*i32"),
+];
+
+const FLUSH_DELTA_REPLAY_ARGS: &[(&str, &str)] = &[
+    ("h0", "*fp32"),
+    ("ht", "*fp32"),
+    ("N", "i64"),
+    ("delta_decay", "*fp32"),
+    ("delta_k", "*fp32"),
+    ("delta_dv", "*fp32"),
+    ("delta_slot_ids", "*i32"),
+    ("delta_base_rows", "*i32"),
+    ("delta_dst_rows", "*i32"),
+    ("delta_meta_packed", "*u64"),
 ];
 
 pub(crate) struct GdnCudaBackend<'ctx> {
@@ -377,10 +473,23 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         self.functions.contains_key(GATED_RMS_NORM_KERNEL)
     }
 
+    pub fn has_gated_rms_norm_v2(&self) -> bool {
+        self.functions.contains_key(GATED_RMS_NORM_V2_KERNEL)
+    }
+
     pub fn gated_rms_norm_config(&self, tokens: u32) -> LaunchConfig {
         let spec = &self.specs[GATED_RMS_NORM_KERNEL];
         LaunchConfig::new(
             [tokens, 48, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        )
+    }
+
+    pub fn gated_rms_norm_v2_config(&self, tokens: u32) -> LaunchConfig {
+        let spec = &self.specs[GATED_RMS_NORM_V2_KERNEL];
+        LaunchConfig::new(
+            [tokens, 12, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         )
@@ -395,6 +504,18 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         debug_assert_eq!(args.len(), GATED_RMS_NORM_ARGS.len());
         let function = &self.functions[GATED_RMS_NORM_KERNEL];
         let config = self.gated_rms_norm_config(tokens);
+        Ok(stream.launch(function, config, args)?)
+    }
+
+    pub fn launch_gated_rms_norm_v2(
+        &self,
+        stream: &Stream<'ctx>,
+        tokens: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(args.len(), GATED_RMS_NORM_ARGS.len());
+        let function = &self.functions[GATED_RMS_NORM_V2_KERNEL];
+        let config = self.gated_rms_norm_v2_config(tokens);
         Ok(stream.launch(function, config, args)?)
     }
 
@@ -514,6 +635,60 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         );
         Ok(stream.launch(function, config, args)?)
     }
+
+    pub fn has_delta_replay(&self) -> bool {
+        DELTA_REPLAY_KERNEL_NAMES
+            .iter()
+            .all(|name| self.functions.contains_key(*name))
+    }
+
+    pub fn launch_delta_replay_k8(
+        &self,
+        stream: &Stream<'ctx>,
+        batch: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(args.len(), DELTA_REPLAY_ARGS.len());
+        let function = &self.functions[DELTA_REPLAY_K8_KERNEL];
+        let config = recurrent_config(&self.specs[DELTA_REPLAY_K8_KERNEL], batch);
+        Ok(stream.launch(function, config, args)?)
+    }
+
+    pub fn launch_delta_replay_k8_fused_norm(
+        &self,
+        stream: &Stream<'ctx>,
+        batch: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(args.len(), DELTA_REPLAY_FUSED_NORM_ARGS.len());
+        let function = &self.functions[DELTA_REPLAY_K8_FUSED_NORM_KERNEL];
+        let config = recurrent_config(&self.specs[DELTA_REPLAY_K8_FUSED_NORM_KERNEL], batch);
+        Ok(stream.launch(function, config, args)?)
+    }
+
+    pub fn launch_delta_replay_tree_k8(
+        &self,
+        stream: &Stream<'ctx>,
+        batch: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(args.len(), DELTA_REPLAY_TREE_ARGS.len());
+        let function = &self.functions[DELTA_REPLAY_TREE_K8_KERNEL];
+        let config = recurrent_config(&self.specs[DELTA_REPLAY_TREE_K8_KERNEL], batch);
+        Ok(stream.launch(function, config, args)?)
+    }
+
+    pub fn launch_flush_delta_replay(
+        &self,
+        stream: &Stream<'ctx>,
+        batch: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(args.len(), FLUSH_DELTA_REPLAY_ARGS.len());
+        let function = &self.functions[FLUSH_DELTA_REPLAY_KERNEL];
+        let config = recurrent_config(&self.specs[FLUSH_DELTA_REPLAY_KERNEL], batch);
+        Ok(stream.launch(function, config, args)?)
+    }
 }
 
 fn recurrent_config(spec: &KernelSpec, batch: u32) -> LaunchConfig {
@@ -533,11 +708,15 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         }
         RECURRENT_K8_FUSED_NORM_KERNEL => RECURRENT_FUSED_NORM_ARGS,
         CONV_PREPARE_BA_KERNEL | CONV_PREPARE_BA_K8_KERNEL => CONV_PREPARE_BA_ARGS,
-        GATED_RMS_NORM_KERNEL => GATED_RMS_NORM_ARGS,
+        GATED_RMS_NORM_KERNEL | GATED_RMS_NORM_V2_KERNEL => GATED_RMS_NORM_ARGS,
         BATCH_COMMIT_RESTORE_KERNEL => BATCH_COMMIT_RESTORE_ARGS,
         RECURRENT_TREE_K8_KERNEL => RECURRENT_TREE_ARGS,
         CONV_PREPARE_BA_TREE_K8_KERNEL => CONV_PREPARE_BA_TREE_ARGS,
         PLE_SHORT_CONV_TREE_K8_KERNEL => PLE_SHORT_CONV_TREE_ARGS,
+        DELTA_REPLAY_K8_KERNEL => DELTA_REPLAY_ARGS,
+        DELTA_REPLAY_K8_FUSED_NORM_KERNEL => DELTA_REPLAY_FUSED_NORM_ARGS,
+        DELTA_REPLAY_TREE_K8_KERNEL => DELTA_REPLAY_TREE_ARGS,
+        FLUSH_DELTA_REPLAY_KERNEL => FLUSH_DELTA_REPLAY_ARGS,
         other => {
             return Err(ExecutorError::Manifest(format!(
                 "unexpected gdn_cuda kernel {other}"
@@ -573,7 +752,10 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ExecutorError::Manifest(format!("{}: missing constexpr {key}", spec.name))
         })
     };
-    if spec.name == GATED_RMS_NORM_KERNEL {
+    if matches!(
+        spec.name.as_str(),
+        GATED_RMS_NORM_KERNEL | GATED_RMS_NORM_V2_KERNEL
+    ) {
         let hv = get("HV")?;
         let v = get("V")?;
         let value_dim = get("VALUE_DIM")?;
@@ -583,9 +765,14 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 spec.name
             )));
         }
-        if spec.num_warps != 1 {
+        let expected_warps = if spec.name == GATED_RMS_NORM_V2_KERNEL {
+            4
+        } else {
+            1
+        };
+        if spec.num_warps != expected_warps {
             return Err(ExecutorError::Manifest(format!(
-                "{}: expected num_warps=1, found {}",
+                "{}: expected num_warps={expected_warps}, found {}",
                 spec.name, spec.num_warps
             )));
         }
@@ -716,11 +903,29 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             )));
         }
     }
-    if spec.name == RECURRENT_K8_FUSED_NORM_KERNEL {
+    if matches!(
+        spec.name.as_str(),
+        RECURRENT_K8_FUSED_NORM_KERNEL | DELTA_REPLAY_K8_FUSED_NORM_KERNEL
+    ) {
         let value_dim = get("VALUE_DIM")?;
         if value_dim != 6144 {
             return Err(ExecutorError::Manifest(format!(
                 "{}: expected VALUE_DIM=6144, found {value_dim}",
+                spec.name
+            )));
+        }
+    }
+    if matches!(
+        spec.name.as_str(),
+        DELTA_REPLAY_K8_KERNEL
+            | DELTA_REPLAY_K8_FUSED_NORM_KERNEL
+            | DELTA_REPLAY_TREE_K8_KERNEL
+            | FLUSH_DELTA_REPLAY_KERNEL
+    ) {
+        let max_steps = get("MAX_STEPS")?;
+        if max_steps != 8 {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: expected MAX_STEPS=8, found {max_steps}",
                 spec.name
             )));
         }
@@ -756,16 +961,26 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_with_fused_norm(directory: &Path, include_fused_norm: bool) {
-    write_mock_pack_entries(directory, include_fused_norm, false);
+    write_mock_pack_entries(directory, include_fused_norm, false, false);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_with_tree(directory: &Path) {
-    write_mock_pack_entries(directory, true, true);
+    write_mock_pack_entries(directory, true, true, false);
 }
 
 #[cfg(test)]
-fn write_mock_pack_entries(directory: &Path, include_fused_norm: bool, include_tree: bool) {
+pub(crate) fn write_mock_pack_with_delta_replay(directory: &Path) {
+    write_mock_pack_entries(directory, true, true, true);
+}
+
+#[cfg(test)]
+fn write_mock_pack_entries(
+    directory: &Path,
+    include_fused_norm: bool,
+    include_tree: bool,
+    include_delta_replay: bool,
+) {
     let cubin = b"fake-gdn-cuda-cubin";
     let hash: String = sha256(cubin)
         .as_bytes()
@@ -975,6 +1190,89 @@ fn write_mock_pack_entries(directory: &Path, include_fused_norm: bool, include_t
             "arguments": args_json(PLE_SHORT_CONV_TREE_ARGS),
         }));
     }
+    if include_delta_replay {
+        kernels.push(serde_json::json!({
+            "name": GATED_RMS_NORM_V2_KERNEL,
+            "entry_symbol": GATED_RMS_NORM_V2_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 4,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(M, 12, 1)",
+            "constexprs": { "HV": 48, "V": 128, "VALUE_DIM": 6144 },
+            "arguments": args_json(GATED_RMS_NORM_ARGS),
+        }));
+        kernels.push(serde_json::json!({
+            "name": DELTA_REPLAY_K8_KERNEL,
+            "entry_symbol": DELTA_REPLAY_K8_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 2,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(16, B * 48, 1)",
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128,
+                "LANES_PER_ROW": 16, "R_V": 2, "WARPS_PER_BLOCK": 2, "V_TILES": 16,
+                "STREAMING_STORE": 0, "MAX_STEPS": 8,
+            },
+            "arguments": args_json(DELTA_REPLAY_ARGS),
+        }));
+        kernels.push(serde_json::json!({
+            "name": DELTA_REPLAY_K8_FUSED_NORM_KERNEL,
+            "entry_symbol": DELTA_REPLAY_K8_FUSED_NORM_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 2,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(16, B * 48, 1)",
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128, "VALUE_DIM": 6144,
+                "LANES_PER_ROW": 16, "R_V": 2, "WARPS_PER_BLOCK": 2, "V_TILES": 16,
+                "STREAMING_STORE": 0, "MAX_STEPS": 8,
+            },
+            "arguments": args_json(DELTA_REPLAY_FUSED_NORM_ARGS),
+        }));
+        kernels.push(serde_json::json!({
+            "name": DELTA_REPLAY_TREE_K8_KERNEL,
+            "entry_symbol": DELTA_REPLAY_TREE_K8_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 2,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(16, B * 48, 1)",
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128,
+                "LANES_PER_ROW": 16, "R_V": 2, "WARPS_PER_BLOCK": 2, "V_TILES": 16,
+                "MAX_STEPS": 8,
+            },
+            "arguments": args_json(DELTA_REPLAY_TREE_ARGS),
+        }));
+        kernels.push(serde_json::json!({
+            "name": FLUSH_DELTA_REPLAY_KERNEL,
+            "entry_symbol": FLUSH_DELTA_REPLAY_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 2,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(16, B * 48, 1)",
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128,
+                "LANES_PER_ROW": 16, "R_V": 2, "WARPS_PER_BLOCK": 2, "V_TILES": 16,
+                "MAX_STEPS": 8,
+            },
+            "arguments": args_json(FLUSH_DELTA_REPLAY_ARGS),
+        }));
+    }
     let manifest = serde_json::json!({
         "format": "sm80-cuda-kernels/v1",
         "target": { "backend": "cuda", "architecture": 80, "warp_size": 32 },
@@ -1067,5 +1365,23 @@ mod tests {
         write_mock_pack_with_fused_norm(&legacy_dir.0, true);
         let legacy = GdnCudaBackend::load(&ctx, &legacy_dir.0, true, false, true).unwrap();
         assert!(!legacy.has_tree());
+        assert!(!legacy.has_delta_replay());
+        assert!(!legacy.has_gated_rms_norm_v2());
+    }
+
+    #[test]
+    fn loads_v16_delta_replay_and_gated_rms_norm_v2_entries() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+        let dir = TempDir::new();
+        write_mock_pack_with_delta_replay(&dir.0);
+        let backend = GdnCudaBackend::load(&ctx, &dir.0, true, true, true).unwrap();
+        assert!(backend.has_delta_replay());
+        assert!(backend.has_gated_rms_norm_v2());
+        let norm_v2 = backend.gated_rms_norm_v2_config(3072);
+        assert_eq!(norm_v2.grid, [3072, 12, 1]);
+        assert_eq!(norm_v2.block, [128, 1, 1]);
+        assert_eq!(norm_v2.shared_memory_bytes, 0);
     }
 }

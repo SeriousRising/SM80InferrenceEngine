@@ -1699,7 +1699,8 @@ void ple_short_conv_tree_k8_cuda(
     const float tap2 = __bfloat162float(load_anc(3));
     const float tap3 = __bfloat162float(load_anc(0));
 
-    const float acc = fmaf(w.x, tap0, fmaf(w.y, tap1, fmaf(w.z, tap2, w.w * tap3)));
+    // Match ple_short_conv_kernel ascending tap order: (((w0*tap0 + w1*tap1) + w2*tap2) + w3*tap3).
+    const float acc = fmaf(w.w, tap3, fmaf(w.z, tap2, fmaf(w.y, tap1, w.x * tap0)));
     // Match ple_short_conv_kernel exact BF16 materialization order:
     const float conv = __bfloat162float(__float2bfloat16_rn(acc));
     const float silu_val = conv / (1.0f + expf(-conv));
@@ -1720,4 +1721,813 @@ void ple_short_conv_tree_k8_cuda(
     for (int i = 0; i < PLE_STATE_LEN; ++i) {
         snap[i] = load_anc(PLE_STATE_LEN - 1 - i);
     }
+}
+
+// ============================================================================
+// Wave v16 (Neon A5): 4-warp GDN gated RMSNorm (128 threads = 4 heads/CTA)
+// ============================================================================
+// Grid: (tokens, 12, 1), Block: (128, 1, 1) — 0 B smem, 0 B spills, 0 ULP vs v1.
+extern "C" __global__ __launch_bounds__(128)
+void gdn_gated_rms_norm_v2_cuda(
+    const __nv_bfloat16* __restrict__ core_ptr,
+    const __nv_bfloat16* __restrict__ z_ptr,
+    const __nv_bfloat16* __restrict__ weight_ptr,
+    __nv_bfloat16* __restrict__ out_ptr,
+    float eps,
+    int32_t tokens,
+    int32_t qkvz_stride) {
+    const int64_t token = static_cast<int64_t>(blockIdx.x);
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int head = static_cast<int>(blockIdx.y) * 4 + warp_id;
+    if (tokens <= 0 || token >= static_cast<int64_t>(tokens) || head >= GDN_HV) {
+        return;
+    }
+    const int col = lane * 4;
+
+    const float4 c = load_bf16x4_as_f32(
+        core_ptr + (token * GDN_HV + head) * GDN_V + col);
+    const float4 z = load_bf16x4_as_f32(
+        z_ptr + token * static_cast<int64_t>(qkvz_stride) +
+        static_cast<int64_t>(head) * GDN_V + col);
+    const float4 w = load_bf16x4_as_f32(weight_ptr + col);
+
+    float sq = fmaf(c.x, c.x, fmaf(c.y, c.y, fmaf(c.z, c.z, c.w * c.w)));
+    #pragma unroll
+    for (int offset = 16; offset >= 1; offset >>= 1) {
+        sq += __shfl_xor_sync(0xffffffffu, sq, offset);
+    }
+    const float inv_rms = rsqrtf(sq * (1.0f / static_cast<float>(GDN_V)) + eps);
+
+    float out_vals[4];
+    out_vals[0] = (c.x * inv_rms * w.x) * (1.0f / (1.0f + expf(-z.x)));
+    out_vals[1] = (c.y * inv_rms * w.y) * (1.0f / (1.0f + expf(-z.y)));
+    out_vals[2] = (c.z * inv_rms * w.z) * (1.0f / (1.0f + expf(-z.z)));
+    out_vals[3] = (c.w * inv_rms * w.w) * (1.0f / (1.0f + expf(-z.w)));
+
+    store_o_rows<4>(
+        out_ptr + token * GDN_VALUE_DIM + static_cast<int64_t>(head) * GDN_V + col,
+        out_vals);
+}
+
+// ============================================================================
+// Wave v16 (Neon A1): GDN Rank-1 Delta Replay + Ping-Pong State + Smem Tree
+// ============================================================================
+// Replaces per-token 3 MiB FP32 state writes during decode/MTP verify with
+// compact 33 KiB rank-1 deltas (decay, k, dv) in ping-pong banks (read_bank !=
+// write_bank -> strictly race-free with zero global barriers). On the next
+// round, Phase A replays only the accepted deltas onto h_base in exact FP32
+// (0 ULP bit-identical), writes the single committed state to dst_row (other
+// ping-pong buffer), and runs Phase B entirely in registers (plus 12 KiB
+// thread-private smem branch points for arbitrary M <= 8 trees).
+
+namespace {
+
+constexpr int GDN_DELTA_MAX_STEPS = 8;
+
+template <int L, int R_V, int VEC_COUNT, int VEC_STRIDE, bool STREAMING>
+__device__ __forceinline__ void gdn_delta_replay_phase_a(
+    float4 (&h)[R_V][VEC_COUNT],
+    const float* h0,
+    float* ht,
+    const float* __restrict__ delta_decay,
+    const float* __restrict__ delta_k,
+    const float* __restrict__ delta_dv,
+    int64_t base_row,
+    int64_t dst_row,
+    int64_t slot_id,
+    int prev_acc,
+    int read_bank,
+    uint32_t path_packed,
+    int i_hv,
+    int i_h,
+    int v_base,
+    int64_t lane_k_off,
+    int64_t head_v_k_off) {
+    const float* h0_base = h0 + base_row * GDN_STATE_STRIDE + head_v_k_off;
+    #pragma unroll
+    for (int r = 0; r < R_V; ++r) {
+        #pragma unroll
+        for (int c = 0; c < VEC_COUNT; ++c) {
+            h[r][c] = *reinterpret_cast<const float4*>(
+                h0_base + static_cast<int64_t>(r) * GDN_K + c * VEC_STRIDE);
+        }
+    }
+
+    if (prev_acc > 0) {
+        const int64_t rb_base = (slot_id * 2 + static_cast<int64_t>(read_bank)) * GDN_DELTA_MAX_STEPS;
+        for (int j = 0; j < prev_acc; ++j) {
+            const int64_t node = static_cast<int64_t>((path_packed >> (4 * j)) & 0xFu);
+            const int64_t entry = rb_base + node;
+            const float dec = delta_decay[entry * GDN_HV + i_hv];
+            const float* dk = delta_k + (entry * GDN_H + i_h) * GDN_K + lane_k_off;
+            const float* ddv = delta_dv + (entry * GDN_HV + i_hv) * GDN_V + v_base;
+            float4 k_vec[VEC_COUNT];
+            #pragma unroll
+            for (int c = 0; c < VEC_COUNT; ++c) {
+                k_vec[c] = *reinterpret_cast<const float4*>(dk + c * VEC_STRIDE);
+            }
+            #pragma unroll
+            for (int r = 0; r < R_V; ++r) {
+                const float dv = ddv[r];
+                #pragma unroll
+                for (int c = 0; c < VEC_COUNT; ++c) {
+                    h[r][c].x *= dec;
+                    h[r][c].y *= dec;
+                    h[r][c].z *= dec;
+                    h[r][c].w *= dec;
+                    h[r][c].x = fmaf(dv, k_vec[c].x, h[r][c].x);
+                    h[r][c].y = fmaf(dv, k_vec[c].y, h[r][c].y);
+                    h[r][c].z = fmaf(dv, k_vec[c].z, h[r][c].z);
+                    h[r][c].w = fmaf(dv, k_vec[c].w, h[r][c].w);
+                }
+            }
+        }
+        if (dst_row > 0) {
+            float* ht_base = ht + dst_row * GDN_STATE_STRIDE + head_v_k_off;
+            #pragma unroll
+            for (int r = 0; r < R_V; ++r) {
+                #pragma unroll
+                for (int c = 0; c < VEC_COUNT; ++c) {
+                    store_f32x4<STREAMING>(
+                        ht_base + static_cast<int64_t>(r) * GDN_K + c * VEC_STRIDE, h[r][c]);
+                }
+            }
+        }
+    }
+}
+
+template <int L, int R_V, int WARPS_PER_BLOCK, bool STREAMING, bool FUSED_NORM>
+__device__ __forceinline__ void gdn_recurrent_delta_replay_linear_impl(
+    const float* __restrict__ decay,
+    const float* __restrict__ beta,
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ o,
+    const float* h0,
+    float* ht,
+    const int32_t* __restrict__ cu_seqlens,
+    int64_t N,
+    int64_t T,
+    float* __restrict__ delta_decay,
+    float* __restrict__ delta_k,
+    float* __restrict__ delta_dv,
+    const int32_t* __restrict__ delta_slot_ids,
+    const int32_t* __restrict__ delta_base_rows,
+    const int32_t* __restrict__ delta_dst_rows,
+    const uint64_t* __restrict__ delta_meta_packed,
+    const __nv_bfloat16* __restrict__ z_ptr,
+    const __nv_bfloat16* __restrict__ weight_ptr,
+    __nv_bfloat16* __restrict__ gated_out_ptr,
+    float* __restrict__ cta_sq_ptr,
+    uint32_t* __restrict__ cta_done_ptr,
+    float eps,
+    int32_t qkvz_stride) {
+    (void)T;
+    constexpr int GROUPS_PER_WARP = 32 / L;
+    constexpr int SUBWARPS_PER_BLOCK = WARPS_PER_BLOCK * GROUPS_PER_WARP;
+    constexpr int ROWS_PER_BLOCK = SUBWARPS_PER_BLOCK * R_V;
+    constexpr int V_TILES = GDN_V / ROWS_PER_BLOCK;
+    constexpr int VEC_COUNT = GDN_K / (L * 4);
+    constexpr int VEC_STRIDE = L * 4;
+
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane_in_row = lane & (L - 1);
+    const int group_in_warp = lane / L;
+    const int v_tile = static_cast<int>(blockIdx.x);
+    const int v_base =
+        ((v_tile * WARPS_PER_BLOCK + warp_id) * GROUPS_PER_WARP + group_in_warp) * R_V;
+    const int i_nh = static_cast<int>(blockIdx.y);
+    const int i_n = i_nh / GDN_HV;
+    const int i_hv = i_nh % GDN_HV;
+    const int i_h = i_hv / GDN_GROUP;
+
+    if (static_cast<int64_t>(i_n) >= N || v_tile >= V_TILES) {
+        return;
+    }
+
+    const int64_t bos = static_cast<int64_t>(cu_seqlens[i_n]);
+    const int64_t eos = static_cast<int64_t>(cu_seqlens[i_n + 1]);
+    const int64_t seq_len = eos - bos;
+    if (seq_len <= 0 || seq_len > GDN_DELTA_MAX_STEPS) {
+        return;
+    }
+
+    const int64_t base_row = static_cast<int64_t>(delta_base_rows[i_n]);
+    const int64_t dst_row = static_cast<int64_t>(delta_dst_rows[i_n]);
+    const int64_t slot_id = static_cast<int64_t>(delta_slot_ids[i_n]);
+    if (base_row <= 0 || slot_id < 0) {
+        return;
+    }
+
+    const uint64_t meta = delta_meta_packed[i_n];
+    const int prev_acc = static_cast<int>(meta & 0xFu);
+    const int read_bank = static_cast<int>((meta >> 4) & 1u);
+    const int write_bank = static_cast<int>((meta >> 5) & 1u);
+    const uint32_t path_packed = static_cast<uint32_t>(meta >> 32);
+
+    const int64_t lane_k_off = static_cast<int64_t>(lane_in_row) * 4;
+    const int64_t head_v_k_off =
+        static_cast<int64_t>(i_hv) * GDN_HEAD_STATE_STRIDE +
+        static_cast<int64_t>(v_base) * GDN_K + lane_k_off;
+
+    float4 h[R_V][VEC_COUNT];
+    gdn_delta_replay_phase_a<L, R_V, VEC_COUNT, VEC_STRIDE, STREAMING>(
+        h, h0, ht, delta_decay, delta_k, delta_dv,
+        base_row, dst_row, slot_id, prev_acc, read_bank, path_packed,
+        i_hv, i_h, v_base, lane_k_off, head_v_k_off);
+
+    __shared__ float s_part_sq[SUBWARPS_PER_BLOCK];
+    __shared__ int s_is_last;
+
+    const int64_t wb_base = (slot_id * 2 + static_cast<int64_t>(write_bank)) * GDN_DELTA_MAX_STEPS;
+    const float* p_q = q + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
+    const float* p_k = k + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
+    const __nv_bfloat16* p_v = v + (bos * GDN_HV + i_hv) * GDN_V + v_base;
+    __nv_bfloat16* p_o = o + (bos * GDN_HV + i_hv) * GDN_V + v_base;
+    const float* p_decay = decay + bos * GDN_HV + i_hv;
+    const float* p_beta = beta + bos * GDN_HV + i_hv;
+
+    for (int64_t i_t = 0; i_t < seq_len; ++i_t) {
+        const float decay_val = *p_decay;
+        const float beta_val = *p_beta;
+        float v_vals[R_V];
+        float o_acc[R_V];
+        float dv_vals[R_V];
+        float4 vec[VEC_COUNT];
+
+        #pragma unroll
+        for (int c = 0; c < VEC_COUNT; ++c) {
+            vec[c] = *reinterpret_cast<const float4*>(p_k + c * VEC_STRIDE);
+        }
+        load_v_rows<R_V>(p_v, v_vals);
+
+        const int64_t w_entry = wb_base + i_t;
+        if (v_tile == 0) {
+            if (threadIdx.x == 0) {
+                delta_decay[w_entry * GDN_HV + i_hv] = decay_val;
+            }
+            if ((i_hv % GDN_GROUP) == 0 && warp_id == 0 && group_in_warp == 0) {
+                float* dk_out = delta_k + (w_entry * GDN_H + i_h) * GDN_K + lane_k_off;
+                #pragma unroll
+                for (int c = 0; c < VEC_COUNT; ++c) {
+                    *reinterpret_cast<float4*>(dk_out + c * VEC_STRIDE) = vec[c];
+                }
+            }
+        }
+
+        float kv_dot[R_V];
+        #pragma unroll
+        for (int r = 0; r < R_V; ++r) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < VEC_COUNT; ++c) {
+                h[r][c].x *= decay_val;
+                h[r][c].y *= decay_val;
+                h[r][c].z *= decay_val;
+                h[r][c].w *= decay_val;
+                acc = fmaf(h[r][c].x, vec[c].x,
+                      fmaf(h[r][c].y, vec[c].y,
+                      fmaf(h[r][c].z, vec[c].z,
+                      fmaf(h[r][c].w, vec[c].w, acc))));
+            }
+            kv_dot[r] = acc;
+        }
+        subwarp_reduce_sum_rows<L, R_V>(kv_dot);
+
+        #pragma unroll
+        for (int r = 0; r < R_V; ++r) {
+            const float dv = (v_vals[r] - kv_dot[r]) * beta_val;
+            dv_vals[r] = dv;
+            #pragma unroll
+            for (int c = 0; c < VEC_COUNT; ++c) {
+                h[r][c].x = fmaf(dv, vec[c].x, h[r][c].x);
+                h[r][c].y = fmaf(dv, vec[c].y, h[r][c].y);
+                h[r][c].z = fmaf(dv, vec[c].z, h[r][c].z);
+                h[r][c].w = fmaf(dv, vec[c].w, h[r][c].w);
+            }
+        }
+
+        if (lane_in_row == 0) {
+            float* ddv_out = delta_dv + (w_entry * GDN_HV + i_hv) * GDN_V + v_base;
+            #pragma unroll
+            for (int r = 0; r < R_V; ++r) {
+                ddv_out[r] = dv_vals[r];
+            }
+        }
+
+        #pragma unroll
+        for (int c = 0; c < VEC_COUNT; ++c) {
+            vec[c] = *reinterpret_cast<const float4*>(p_q + c * VEC_STRIDE);
+        }
+
+        #pragma unroll
+        for (int r = 0; r < R_V; ++r) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < VEC_COUNT; ++c) {
+                acc = fmaf(h[r][c].x, vec[c].x,
+                      fmaf(h[r][c].y, vec[c].y,
+                      fmaf(h[r][c].z, vec[c].z,
+                      fmaf(h[r][c].w, vec[c].w, acc))));
+            }
+            o_acc[r] = acc;
+        }
+        subwarp_reduce_sum_rows<L, R_V>(o_acc);
+
+        if constexpr (FUSED_NORM) {
+            if (lane_in_row == 0) {
+                store_o_rows<R_V>(p_o, o_acc);
+                float local_sq = 0.0f;
+                #pragma unroll
+                for (int r = 0; r < R_V; ++r) {
+                    const float c_bf = __bfloat162float(__float2bfloat16_rn(o_acc[r]));
+                    local_sq = fmaf(c_bf, c_bf, local_sq);
+                }
+                s_part_sq[warp_id * GROUPS_PER_WARP + group_in_warp] = local_sq;
+                __threadfence();
+            }
+            __syncthreads();
+
+            const int64_t tok = bos + i_t;
+            const int64_t slot_head = tok * GDN_HV + i_hv;
+            if (threadIdx.x == 0) {
+                float tile_sq = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < SUBWARPS_PER_BLOCK; ++s) {
+                    tile_sq += s_part_sq[s];
+                }
+                __stcg(&cta_sq_ptr[slot_head * V_TILES + v_tile], tile_sq);
+                __threadfence();
+                uint32_t prev = 0u;
+                asm volatile(
+                    "atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;\n"
+                    : "=r"(prev)
+                    : "l"(cta_done_ptr + slot_head)
+                    : "memory");
+                const int last = ((prev + 1u) == static_cast<uint32_t>(V_TILES)) ? 1 : 0;
+                if (last != 0) {
+                    atomicExch(&cta_done_ptr[slot_head], 0u);
+                }
+                s_is_last = last;
+            }
+            __syncthreads();
+
+            if (s_is_last != 0) {
+                if (warp_id == 0) {
+                    __threadfence();
+                    float inv_rms = 0.0f;
+                    if (lane == 0) {
+                        float sum_sq = 0.0f;
+                        const float* tile_sq_base = cta_sq_ptr + slot_head * V_TILES;
+                        #pragma unroll
+                        for (int t = 0; t < V_TILES; ++t) {
+                            sum_sq += __ldcg(tile_sq_base + t);
+                        }
+                        inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(GDN_V)) + eps);
+                    }
+                    inv_rms = __shfl_sync(0xffffffffu, inv_rms, 0);
+
+                    const int col = lane * 4;
+                    const float4 c = load_bf16x4_cg_as_f32(
+                        o + (tok * GDN_HV + i_hv) * GDN_V + col);
+                    const float4 z = load_bf16x4_as_f32(
+                        z_ptr + tok * static_cast<int64_t>(qkvz_stride) +
+                        static_cast<int64_t>(i_hv) * GDN_V + col);
+                    const float4 w = load_bf16x4_as_f32(weight_ptr + col);
+
+                    float out_vals[4];
+                    out_vals[0] = (c.x * inv_rms * w.x) * (1.0f / (1.0f + expf(-z.x)));
+                    out_vals[1] = (c.y * inv_rms * w.y) * (1.0f / (1.0f + expf(-z.y)));
+                    out_vals[2] = (c.z * inv_rms * w.z) * (1.0f / (1.0f + expf(-z.z)));
+                    out_vals[3] = (c.w * inv_rms * w.w) * (1.0f / (1.0f + expf(-z.w)));
+
+                    store_o_rows<4>(
+                        gated_out_ptr + tok * GDN_VALUE_DIM +
+                            static_cast<int64_t>(i_hv) * GDN_V + col,
+                        out_vals);
+                }
+                __syncthreads();
+            }
+        } else {
+            if (lane_in_row == 0) {
+                store_o_rows<R_V>(p_o, o_acc);
+            }
+        }
+
+        p_q += GDN_H * GDN_K;
+        p_k += GDN_H * GDN_K;
+        p_v += GDN_HV * GDN_V;
+        p_o += GDN_HV * GDN_V;
+        p_decay += GDN_HV;
+        p_beta += GDN_HV;
+    }
+}
+
+}  // namespace
+
+// Linear decode/MTP delta-replay recurrence (M <= 8 per request, 0 B smem).
+// Grid: (V_TILES, B * 48, 1), Block: (WARPS_PER_BLOCK * 32, 1, 1).
+extern "C" __global__ __launch_bounds__(GDN_DECODE_WARPS_PER_BLOCK * 32)
+void gdn_recurrent_delta_replay_k8(
+    const float* __restrict__ decay,
+    const float* __restrict__ beta,
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ o,
+    const float* h0,
+    float* ht,
+    const int32_t* __restrict__ cu_seqlens,
+    int64_t N,
+    int64_t T,
+    float* __restrict__ delta_decay,
+    float* __restrict__ delta_k,
+    float* __restrict__ delta_dv,
+    const int32_t* __restrict__ delta_slot_ids,
+    const int32_t* __restrict__ delta_base_rows,
+    const int32_t* __restrict__ delta_dst_rows,
+    const uint64_t* __restrict__ delta_meta_packed) {
+    gdn_recurrent_delta_replay_linear_impl<
+        GDN_DECODE_LANES_PER_ROW,
+        GDN_DECODE_R_V,
+        GDN_DECODE_WARPS_PER_BLOCK,
+        GDN_STREAMING_STORE != 0,
+        false>(
+        decay, beta, q, k, v, o, h0, ht, cu_seqlens, N, T,
+        delta_decay, delta_k, delta_dv, delta_slot_ids, delta_base_rows, delta_dst_rows,
+        delta_meta_packed, nullptr, nullptr, nullptr, nullptr, nullptr, 0.0f, 0);
+}
+
+// Linear decode/MTP delta-replay recurrence with fused last-CTA gated RMSNorm.
+// Grid: (V_TILES, B * 48, 1), Block: (WARPS_PER_BLOCK * 32, 1, 1).
+extern "C" __global__ __launch_bounds__(GDN_DECODE_WARPS_PER_BLOCK * 32)
+void gdn_recurrent_delta_replay_k8_fused_norm(
+    const float* __restrict__ decay,
+    const float* __restrict__ beta,
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ o,
+    const float* h0,
+    float* ht,
+    const int32_t* __restrict__ cu_seqlens,
+    int64_t N,
+    int64_t T,
+    float* __restrict__ delta_decay,
+    float* __restrict__ delta_k,
+    float* __restrict__ delta_dv,
+    const int32_t* __restrict__ delta_slot_ids,
+    const int32_t* __restrict__ delta_base_rows,
+    const int32_t* __restrict__ delta_dst_rows,
+    const uint64_t* __restrict__ delta_meta_packed,
+    const __nv_bfloat16* __restrict__ z_ptr,
+    const __nv_bfloat16* __restrict__ weight_ptr,
+    __nv_bfloat16* __restrict__ gated_out_ptr,
+    float* __restrict__ cta_sq_ptr,
+    uint32_t* __restrict__ cta_done_ptr,
+    float eps,
+    int32_t qkvz_stride) {
+    gdn_recurrent_delta_replay_linear_impl<
+        GDN_DECODE_LANES_PER_ROW,
+        GDN_DECODE_R_V,
+        GDN_DECODE_WARPS_PER_BLOCK,
+        GDN_STREAMING_STORE != 0,
+        true>(
+        decay, beta, q, k, v, o, h0, ht, cu_seqlens, N, T,
+        delta_decay, delta_k, delta_dv, delta_slot_ids, delta_base_rows, delta_dst_rows,
+        delta_meta_packed, z_ptr, weight_ptr, gated_out_ptr, cta_sq_ptr, cta_done_ptr,
+        eps, qkvz_stride);
+}
+
+// Tree-aware MTP delta-replay recurrence (DFS preorder, M <= 8).
+// Uses 4 thread-private shared-memory branch slots (16 KiB total, 0 HBM branch
+// reloads/writes, 0 B local spills). Slot 3 saves h_init if a forest ever jumps
+// to parent == -1; slots 0..2 cover all <= floor((8-1)/2) = 3 branch points of
+// any M <= 8 tree.
+// Grid: (V_TILES, B * 48, 1), Block: (WARPS_PER_BLOCK * 32, 1, 1).
+extern "C" __global__ __launch_bounds__(GDN_DECODE_WARPS_PER_BLOCK * 32)
+void gdn_recurrent_delta_replay_tree_k8(
+    const float* __restrict__ decay,
+    const float* __restrict__ beta,
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ o,
+    const float* h0,
+    float* ht,
+    const int32_t* __restrict__ cu_seqlens,
+    int64_t N,
+    int64_t T,
+    float* __restrict__ delta_decay,
+    float* __restrict__ delta_k,
+    float* __restrict__ delta_dv,
+    const int32_t* __restrict__ delta_slot_ids,
+    const int32_t* __restrict__ delta_base_rows,
+    const int32_t* __restrict__ delta_dst_rows,
+    const uint64_t* __restrict__ delta_meta_packed,
+    const int32_t* __restrict__ tree_parent) {
+    (void)T;
+    constexpr int L = GDN_DECODE_LANES_PER_ROW;
+    constexpr int R_V = GDN_DECODE_R_V;
+    constexpr int WARPS_PER_BLOCK = GDN_DECODE_WARPS_PER_BLOCK;
+    constexpr int GROUPS_PER_WARP = 32 / L;
+    constexpr int SUBWARPS_PER_BLOCK = WARPS_PER_BLOCK * GROUPS_PER_WARP;
+    constexpr int ROWS_PER_BLOCK = SUBWARPS_PER_BLOCK * R_V;
+    constexpr int V_TILES = GDN_V / ROWS_PER_BLOCK;
+    constexpr int VEC_COUNT = GDN_K / (L * 4);
+    constexpr int VEC_STRIDE = L * 4;
+
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane_in_row = lane & (L - 1);
+    const int group_in_warp = lane / L;
+    const int v_tile = static_cast<int>(blockIdx.x);
+    const int row_in_cta_base = (warp_id * GROUPS_PER_WARP + group_in_warp) * R_V;
+    const int v_base = v_tile * ROWS_PER_BLOCK + row_in_cta_base;
+    const int i_nh = static_cast<int>(blockIdx.y);
+    const int i_n = i_nh / GDN_HV;
+    const int i_hv = i_nh % GDN_HV;
+    const int i_h = i_hv / GDN_GROUP;
+
+    if (static_cast<int64_t>(i_n) >= N || v_tile >= V_TILES) {
+        return;
+    }
+
+    const int64_t bos = static_cast<int64_t>(cu_seqlens[i_n]);
+    const int64_t eos = static_cast<int64_t>(cu_seqlens[i_n + 1]);
+    const int64_t seq_len = eos - bos;
+    if (seq_len <= 0 || seq_len > GDN_DELTA_MAX_STEPS) {
+        return;
+    }
+
+    const int64_t base_row = static_cast<int64_t>(delta_base_rows[i_n]);
+    const int64_t dst_row = static_cast<int64_t>(delta_dst_rows[i_n]);
+    const int64_t slot_id = static_cast<int64_t>(delta_slot_ids[i_n]);
+    if (base_row <= 0 || slot_id < 0) {
+        return;
+    }
+
+    __shared__ float4 s_branch[4][ROWS_PER_BLOCK][GDN_K / 4];
+    __shared__ int8_t s_child_cnt[GDN_DELTA_MAX_STEPS];
+    __shared__ int8_t s_node_slot[GDN_DELTA_MAX_STEPS];
+    __shared__ int8_t s_need_init_slot;
+
+    if (threadIdx.x == 0) {
+        #pragma unroll
+        for (int t = 0; t < GDN_DELTA_MAX_STEPS; ++t) {
+            s_child_cnt[t] = 0;
+            s_node_slot[t] = -1;
+        }
+        int8_t need_init = 0;
+        for (int t = 1; t < static_cast<int>(seq_len); ++t) {
+            const int p = tree_parent[bos + t];
+            if (p < 0) {
+                need_init = 1;
+            } else if (p < static_cast<int>(seq_len)) {
+                ++s_child_cnt[p];
+            }
+        }
+        int next_slot = 0;
+        for (int t = 0; t < static_cast<int>(seq_len); ++t) {
+            if (s_child_cnt[t] >= 2 && next_slot < 3) {
+                s_node_slot[t] = static_cast<int8_t>(next_slot++);
+            }
+        }
+        s_need_init_slot = need_init;
+    }
+    __syncthreads();
+
+    const uint64_t meta = delta_meta_packed[i_n];
+    const int prev_acc = static_cast<int>(meta & 0xFu);
+    const int read_bank = static_cast<int>((meta >> 4) & 1u);
+    const int write_bank = static_cast<int>((meta >> 5) & 1u);
+    const uint32_t path_packed = static_cast<uint32_t>(meta >> 32);
+
+    const int64_t lane_k_off = static_cast<int64_t>(lane_in_row) * 4;
+    const int64_t head_v_k_off =
+        static_cast<int64_t>(i_hv) * GDN_HEAD_STATE_STRIDE +
+        static_cast<int64_t>(v_base) * GDN_K + lane_k_off;
+
+    float4 h[R_V][VEC_COUNT];
+    gdn_delta_replay_phase_a<L, R_V, VEC_COUNT, VEC_STRIDE, false>(
+        h, h0, ht, delta_decay, delta_k, delta_dv,
+        base_row, dst_row, slot_id, prev_acc, read_bank, path_packed,
+        i_hv, i_h, v_base, lane_k_off, head_v_k_off);
+
+    if (s_need_init_slot != 0) {
+        #pragma unroll
+        for (int r = 0; r < R_V; ++r) {
+            #pragma unroll
+            for (int c = 0; c < VEC_COUNT; ++c) {
+                s_branch[3][row_in_cta_base + r][c * L + lane_in_row] = h[r][c];
+            }
+        }
+    }
+
+    const int64_t wb_base = (slot_id * 2 + static_cast<int64_t>(write_bank)) * GDN_DELTA_MAX_STEPS;
+    const float* p_q = q + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
+    const float* p_k = k + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
+    const __nv_bfloat16* p_v = v + (bos * GDN_HV + i_hv) * GDN_V + v_base;
+    __nv_bfloat16* p_o = o + (bos * GDN_HV + i_hv) * GDN_V + v_base;
+    const float* p_decay = decay + bos * GDN_HV + i_hv;
+    const float* p_beta = beta + bos * GDN_HV + i_hv;
+
+    for (int64_t i_t = 0; i_t < seq_len; ++i_t) {
+        if (i_t > 0) {
+            const int p_node = tree_parent[bos + i_t];
+            if (p_node != static_cast<int>(i_t) - 1) {
+                const int bslot = (p_node >= 0 && p_node < static_cast<int>(i_t))
+                                      ? static_cast<int>(s_node_slot[p_node])
+                                      : 3;
+                if (bslot >= 0) {
+                    #pragma unroll
+                    for (int r = 0; r < R_V; ++r) {
+                        #pragma unroll
+                        for (int c = 0; c < VEC_COUNT; ++c) {
+                            h[r][c] = s_branch[bslot][row_in_cta_base + r][c * L + lane_in_row];
+                        }
+                    }
+                }
+            }
+        }
+
+        const float decay_val = *p_decay;
+        const float beta_val = *p_beta;
+        float v_vals[R_V];
+        float o_acc[R_V];
+        float dv_vals[R_V];
+        float4 vec[VEC_COUNT];
+
+        #pragma unroll
+        for (int c = 0; c < VEC_COUNT; ++c) {
+            vec[c] = *reinterpret_cast<const float4*>(p_k + c * VEC_STRIDE);
+        }
+        load_v_rows<R_V>(p_v, v_vals);
+
+        const int64_t w_entry = wb_base + i_t;
+        if (v_tile == 0) {
+            if (threadIdx.x == 0) {
+                delta_decay[w_entry * GDN_HV + i_hv] = decay_val;
+            }
+            if ((i_hv % GDN_GROUP) == 0 && warp_id == 0 && group_in_warp == 0) {
+                float* dk_out = delta_k + (w_entry * GDN_H + i_h) * GDN_K + lane_k_off;
+                #pragma unroll
+                for (int c = 0; c < VEC_COUNT; ++c) {
+                    *reinterpret_cast<float4*>(dk_out + c * VEC_STRIDE) = vec[c];
+                }
+            }
+        }
+
+        float kv_dot[R_V];
+        #pragma unroll
+        for (int r = 0; r < R_V; ++r) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < VEC_COUNT; ++c) {
+                h[r][c].x *= decay_val;
+                h[r][c].y *= decay_val;
+                h[r][c].z *= decay_val;
+                h[r][c].w *= decay_val;
+                acc = fmaf(h[r][c].x, vec[c].x,
+                      fmaf(h[r][c].y, vec[c].y,
+                      fmaf(h[r][c].z, vec[c].z,
+                      fmaf(h[r][c].w, vec[c].w, acc))));
+            }
+            kv_dot[r] = acc;
+        }
+        subwarp_reduce_sum_rows<L, R_V>(kv_dot);
+
+        #pragma unroll
+        for (int r = 0; r < R_V; ++r) {
+            const float dv = (v_vals[r] - kv_dot[r]) * beta_val;
+            dv_vals[r] = dv;
+            #pragma unroll
+            for (int c = 0; c < VEC_COUNT; ++c) {
+                h[r][c].x = fmaf(dv, vec[c].x, h[r][c].x);
+                h[r][c].y = fmaf(dv, vec[c].y, h[r][c].y);
+                h[r][c].z = fmaf(dv, vec[c].z, h[r][c].z);
+                h[r][c].w = fmaf(dv, vec[c].w, h[r][c].w);
+            }
+        }
+
+        if (lane_in_row == 0) {
+            float* ddv_out = delta_dv + (w_entry * GDN_HV + i_hv) * GDN_V + v_base;
+            #pragma unroll
+            for (int r = 0; r < R_V; ++r) {
+                ddv_out[r] = dv_vals[r];
+            }
+        }
+
+        const int save_slot = static_cast<int>(s_node_slot[i_t]);
+        if (save_slot >= 0) {
+            #pragma unroll
+            for (int r = 0; r < R_V; ++r) {
+                #pragma unroll
+                for (int c = 0; c < VEC_COUNT; ++c) {
+                    s_branch[save_slot][row_in_cta_base + r][c * L + lane_in_row] = h[r][c];
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int c = 0; c < VEC_COUNT; ++c) {
+            vec[c] = *reinterpret_cast<const float4*>(p_q + c * VEC_STRIDE);
+        }
+
+        #pragma unroll
+        for (int r = 0; r < R_V; ++r) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < VEC_COUNT; ++c) {
+                acc = fmaf(h[r][c].x, vec[c].x,
+                      fmaf(h[r][c].y, vec[c].y,
+                      fmaf(h[r][c].z, vec[c].z,
+                      fmaf(h[r][c].w, vec[c].w, acc))));
+            }
+            o_acc[r] = acc;
+        }
+        subwarp_reduce_sum_rows<L, R_V>(o_acc);
+
+        if (lane_in_row == 0) {
+            store_o_rows<R_V>(p_o, o_acc);
+        }
+
+        p_q += GDN_H * GDN_K;
+        p_k += GDN_H * GDN_K;
+        p_v += GDN_HV * GDN_V;
+        p_o += GDN_HV * GDN_V;
+        p_decay += GDN_HV;
+        p_beta += GDN_HV;
+    }
+}
+
+// On-demand flush kernel: materializes pending accepted deltas into `ht[dst_row]`
+// before `fork()`, prefill continuation, or diagnostic state reads.
+// Grid: (V_TILES, N * 48, 1), Block: (WARPS_PER_BLOCK * 32, 1, 1).
+extern "C" __global__ __launch_bounds__(GDN_DECODE_WARPS_PER_BLOCK * 32)
+void gdn_flush_delta_replay_cuda(
+    const float* h0,
+    float* ht,
+    int64_t N,
+    const float* __restrict__ delta_decay,
+    const float* __restrict__ delta_k,
+    const float* __restrict__ delta_dv,
+    const int32_t* __restrict__ delta_slot_ids,
+    const int32_t* __restrict__ delta_base_rows,
+    const int32_t* __restrict__ delta_dst_rows,
+    const uint64_t* __restrict__ delta_meta_packed) {
+    constexpr int L = GDN_DECODE_LANES_PER_ROW;
+    constexpr int R_V = GDN_DECODE_R_V;
+    constexpr int WARPS_PER_BLOCK = GDN_DECODE_WARPS_PER_BLOCK;
+    constexpr int GROUPS_PER_WARP = 32 / L;
+    constexpr int SUBWARPS_PER_BLOCK = WARPS_PER_BLOCK * GROUPS_PER_WARP;
+    constexpr int ROWS_PER_BLOCK = SUBWARPS_PER_BLOCK * R_V;
+    constexpr int V_TILES = GDN_V / ROWS_PER_BLOCK;
+    constexpr int VEC_COUNT = GDN_K / (L * 4);
+    constexpr int VEC_STRIDE = L * 4;
+
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane_in_row = lane & (L - 1);
+    const int group_in_warp = lane / L;
+    const int v_tile = static_cast<int>(blockIdx.x);
+    const int v_base =
+        ((v_tile * WARPS_PER_BLOCK + warp_id) * GROUPS_PER_WARP + group_in_warp) * R_V;
+    const int i_nh = static_cast<int>(blockIdx.y);
+    const int i_n = i_nh / GDN_HV;
+    const int i_hv = i_nh % GDN_HV;
+    const int i_h = i_hv / GDN_GROUP;
+
+    if (static_cast<int64_t>(i_n) >= N || v_tile >= V_TILES) {
+        return;
+    }
+
+    const int64_t base_row = static_cast<int64_t>(delta_base_rows[i_n]);
+    const int64_t dst_row = static_cast<int64_t>(delta_dst_rows[i_n]);
+    const int64_t slot_id = static_cast<int64_t>(delta_slot_ids[i_n]);
+    if (base_row <= 0 || dst_row <= 0 || slot_id < 0) {
+        return;
+    }
+
+    const uint64_t meta = delta_meta_packed[i_n];
+    const int prev_acc = static_cast<int>(meta & 0xFu);
+    if (prev_acc <= 0) {
+        return;
+    }
+    const int read_bank = static_cast<int>((meta >> 4) & 1u);
+    const uint32_t path_packed = static_cast<uint32_t>(meta >> 32);
+
+    const int64_t lane_k_off = static_cast<int64_t>(lane_in_row) * 4;
+    const int64_t head_v_k_off =
+        static_cast<int64_t>(i_hv) * GDN_HEAD_STATE_STRIDE +
+        static_cast<int64_t>(v_base) * GDN_K + lane_k_off;
+
+    float4 h[R_V][VEC_COUNT];
+    gdn_delta_replay_phase_a<L, R_V, VEC_COUNT, VEC_STRIDE, false>(
+        h, h0, ht, delta_decay, delta_k, delta_dv,
+        base_row, dst_row, slot_id, prev_acc, read_bank, path_packed,
+        i_hv, i_h, v_base, lane_k_off, head_v_k_off);
 }

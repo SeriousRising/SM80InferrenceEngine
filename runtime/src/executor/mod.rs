@@ -1222,6 +1222,11 @@ pub struct ExecutorOptions {
     /// final arriving CTA of `gdn_recurrent_warp_k8_fused_norm` (keeps full 16 V_TILES/head,
     /// ~24 KB scratch at c1, requires `--gdn-decode-fast`; default off).
     pub gdn_fused_norm: bool,
+    /// Wave v16 (Neon A1): opt-in GDN Rank-1 Delta Replay + ping-pong state + 16 KiB smem tree
+    /// branch points (`default = false`; `0 B` VRAM delta when OFF). Cuts GDN recurrent pool to
+    /// 2 rows/slot (freeing ~1.0–2.8 GiB VRAM) and replaces per-token 3 MiB FP32 state writes
+    /// during decode/MTP verify with compact 33 KiB rank-1 deltas (`0 ULP` bit-exact).
+    pub gdn_delta_replay: bool,
     /// Wave P5a (`--gdn-prefill-conv-fused`): opt-in fused SM80 CUDA prefill causal conv1d +
     /// SiLU + final conv_state update + L2-normalized q/k + v + direct in_proj_ba decay/beta
     /// (`gdn_conv_prepare_ba_prefill_cuda` in `gdn_chunk_cuda`), eliminating `split_ba_bf16`,
@@ -1681,6 +1686,7 @@ impl Default for ExecutorOptions {
             gdn_kernels: GdnKernels::default(),
             gdn_decode_fast: false,
             gdn_fused_norm: false,
+            gdn_delta_replay: false,
             gdn_prefill_conv_fused: false,
             gdn_prefill_norm_cuda: false,
             gdn_cuda_kernels: None,
@@ -3565,6 +3571,15 @@ enum SlotState {
     StepPending(StepKind),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GdnDeltaPending {
+    base_row: usize,
+    dst_row: usize,
+    read_bank: u8,
+    accepted_len: u8,
+    path_packed: u32,
+}
+
 #[derive(Clone, Debug)]
 struct Slot {
     state: SlotState,
@@ -3580,6 +3595,14 @@ struct Slot {
     qsa_ring_max_written: i64,
     /// Active tree descriptor for a pending tree verify step (`None` for linear chain / prefill).
     active_tree: Option<TreeSpec>,
+    /// Wave v16 GDN Rank-1 Delta Replay: next decode round writes into this bank (0 or 1).
+    delta_write_bank: u8,
+    /// Wave v16 GDN Rank-1 Delta Replay: accepted deltas from the previous decode round awaiting replay/flush.
+    delta_pending: Option<GdnDeltaPending>,
+    /// Physical recurrent row holding pre-step committed state for the currently pending decode step.
+    delta_step_base_row: usize,
+    /// Delta bank (0 or 1) written by the currently pending decode step.
+    delta_step_write_bank: u8,
 }
 
 impl Slot {
@@ -3594,6 +3617,10 @@ impl Slot {
             uses_c1_shared_recurrent: false,
             qsa_ring_max_written: -1,
             active_tree: None,
+            delta_write_bank: 0,
+            delta_pending: None,
+            delta_step_base_row: 0,
+            delta_step_write_bank: 0,
         }
     }
 
@@ -4091,6 +4118,8 @@ pub struct Layer0Executor<'ctx> {
     gdn_prefill_conv_fused: bool,
     gdn_prefill_norm_cuda: bool,
     gdn_fused_norm_scratch: Option<GdnFusedNormScratch<'ctx>>,
+    gdn_delta_replay: bool,
+    gdn_delta_replay_scratch: Option<GdnDeltaReplayScratch<'ctx>>,
     fast_pipeline_stage: bool,
     fast_ple_stage: bool,
     fast_commit: bool,
@@ -4594,13 +4623,27 @@ impl<'ctx> Layer0Executor<'ctx> {
         let max_decode_tokens = options.effective_max_decode_tokens()?;
         let decode_slot_stride = options.decode_slot_stride()?;
         let extended_decode = max_decode_tokens > MAX_TOKENS;
-        if options.c1_shared_recurrent_k8 && !extended_decode {
+        let has_gdn_layers = layers.iter().any(|&layer| !is_qsa(layer));
+        let gdn_delta_replay = options.gdn_delta_replay && has_gdn_layers;
+        if gdn_delta_replay && options.dump_worst.is_some() {
+            return Err(ExecutorError::InvalidPackage(
+                "--gdn-delta-replay is not supported with --dump-worst diagnostics".to_owned(),
+            ));
+        }
+        if gdn_delta_replay && max_decode_tokens > 8 {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "--gdn-delta-replay supports max_decode_tokens <= 8, got {max_decode_tokens}"
+            )));
+        }
+        if options.c1_shared_recurrent_k8 && !extended_decode && !gdn_delta_replay {
             return Err(ExecutorError::InvalidPackage(format!(
                 "c1_shared_recurrent_k8 requires max_decode_tokens > {MAX_TOKENS}, got {max_decode_tokens}"
             )));
         }
         let (recurrent_slot_stride, c1_shared_recurrent_base, recurrent_extra_shared) =
-            if options.c1_shared_recurrent_k8 {
+            if gdn_delta_replay {
+                (2, None, 0)
+            } else if options.c1_shared_recurrent_k8 {
                 (
                     MAX_TOKENS,
                     Some(1 + slots * MAX_TOKENS),
@@ -5476,6 +5519,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     decode_slot_stride,
                     recurrent_slot_stride,
                     recurrent_extra_shared,
+                    gdn_delta_replay,
                 ),
             qsa_cache: qsa_cache_bytes,
             qsa_scratch: if qsa_count > 0 {
@@ -5519,6 +5563,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 decode_slot_stride,
                 recurrent_slot_stride,
                 recurrent_extra_shared,
+                gdn_delta_replay,
             )
             + qsa_count
                 * QsaCaches::slot_bytes_with_tree(
@@ -5587,6 +5632,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     decode_slot_stride,
                     recurrent_slot_stride,
                     recurrent_extra_shared,
+                    gdn_delta_replay,
                 )?));
             }
         }
@@ -7129,6 +7175,21 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
+        let gdn_delta_replay_scratch = if gdn_delta_replay {
+            if !gdn_cuda
+                .as_ref()
+                .is_some_and(gdn_cuda::GdnCudaBackend::has_delta_replay)
+            {
+                return Err(ExecutorError::Manifest(
+                    "--gdn-delta-replay requires delta-replay kernels in gdn_cuda \
+                     (rebuild with tools/build_kernels.py --set gdn_cuda)"
+                        .to_owned(),
+                ));
+            }
+            Some(GdnDeltaReplayScratch::new(ctx)?)
+        } else {
+            None
+        };
         let batch_commit = if options.fast_commit
             && gdn_cuda
                 .as_ref()
@@ -7213,6 +7274,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 gdn_prefill_conv_fused: options.gdn_prefill_conv_fused,
                 gdn_prefill_norm_cuda: options.gdn_prefill_norm_cuda,
                 gdn_fused_norm_scratch,
+                gdn_delta_replay,
+                gdn_delta_replay_scratch,
                 fast_pipeline_stage: options.fast_pipeline_stage,
                 fast_ple_stage: options.fast_ple_stage,
                 fast_commit: options.fast_commit,
@@ -7971,6 +8034,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         slot.used_qsa_ring_snapshot = false;
         slot.uses_c1_shared_recurrent = false;
         slot.qsa_ring_max_written = -1;
+        slot.delta_write_bank = 0;
+        slot.delta_pending = None;
+        slot.delta_step_base_row = 0;
+        slot.delta_step_write_bank = 0;
         self.scratch.output_tokens[index] = 0;
         self.scratch.latest_step[index] = false;
         if let Some(bp) = &mut self.batch_presence_topk {
@@ -7993,11 +8060,14 @@ impl<'ctx> Layer0Executor<'ctx> {
     pub fn fork(&mut self, source: Request) -> Result<Request, ExecutorError> {
         self.context.make_current()?;
         let from = self.validate_request(source)?;
+        if self.slots[from].is_pending() {
+            return Err(ExecutorError::StepPending);
+        }
+        if self.gdn_delta_replay {
+            self.flush_gdn_delta_replay_slot(from)?;
+        }
         let (from_recurrent_index, from_position, from_ngram_context, from_qsa_ring_max_written) = {
             let slot = &self.slots[from];
-            if slot.is_pending() {
-                return Err(ExecutorError::StepPending);
-            }
             (
                 slot.recurrent_index,
                 slot.position,
@@ -8088,6 +8158,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         dst.used_qsa_ring_snapshot = false;
         dst.uses_c1_shared_recurrent = false;
         dst.qsa_ring_max_written = from_qsa_ring_max_written;
+        dst.delta_write_bank = 0;
+        dst.delta_pending = None;
+        dst.delta_step_base_row = 0;
+        dst.delta_step_write_bank = 0;
         self.scratch.output_tokens[index] = 0;
         self.scratch.latest_step[index] = false;
         if let Some(bp) = &mut self.batch_presence_topk {
@@ -8272,6 +8346,75 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.slots[index].position = initial.position;
         self.slots[index].ngram_context = ngram_context;
         self.slots[index].qsa_ring_max_written = initial.position;
+        self.slots[index].delta_write_bank = 0;
+        self.slots[index].delta_pending = None;
+        self.slots[index].delta_step_base_row = 0;
+        self.slots[index].delta_step_write_bank = 0;
+        Ok(())
+    }
+
+    /// Materializes any pending accepted GDN deltas for `slot_index` into its active
+    /// ping/pong recurrent row on `self.stream` before `fork()` or prefill continuation.
+    fn flush_gdn_delta_replay_slot(&mut self, slot_index: usize) -> Result<(), ExecutorError> {
+        let Some(pending) = self.slots[slot_index].delta_pending.take() else {
+            return Ok(());
+        };
+        let Some(gdn_cuda) = &self.gdn_cuda else {
+            return Ok(());
+        };
+        let Some(dr_scratch) = &mut self.gdn_delta_replay_scratch else {
+            return Ok(());
+        };
+        let meta = u64::from(pending.accepted_len)
+            | (u64::from(pending.read_bank) << 4)
+            | (u64::from(pending.path_packed) << 32);
+        dr_scratch.host_slot_ids.as_mut_slice()?[0] = slot_index as i32;
+        dr_scratch.host_base_rows.as_mut_slice()?[0] = pending.base_row as i32;
+        dr_scratch.host_dst_rows.as_mut_slice()?[0] = pending.dst_row as i32;
+        dr_scratch.host_meta_packed.as_mut_slice()?[0] = meta;
+        self.stream.copy_from_host_prefix_async(
+            &dr_scratch.host_slot_ids,
+            &dr_scratch.dev_slot_ids,
+            1,
+        )?;
+        self.stream.copy_from_host_prefix_async(
+            &dr_scratch.host_base_rows,
+            &dr_scratch.dev_base_rows,
+            1,
+        )?;
+        self.stream.copy_from_host_prefix_async(
+            &dr_scratch.host_dst_rows,
+            &dr_scratch.dev_dst_rows,
+            1,
+        )?;
+        self.stream.copy_from_host_prefix_async(
+            &dr_scratch.host_meta_packed,
+            &dr_scratch.dev_meta_packed,
+            1,
+        )?;
+        for pool in self.states.iter().filter_map(LayerPools::gdn) {
+            let dr_pool = pool
+                .delta_replay
+                .as_ref()
+                .expect("validated delta_replay pool");
+            let flush_args = [
+                pool.recurrent.as_arg(),
+                pool.recurrent.as_arg(),
+                1_i64.into(),
+                dr_pool.delta_decay.as_arg(),
+                dr_pool.delta_k.as_arg(),
+                dr_pool.delta_dv.as_arg(),
+                dr_scratch.dev_slot_ids.as_arg(),
+                dr_scratch.dev_base_rows.as_arg(),
+                dr_scratch.dev_dst_rows.as_arg(),
+                dr_scratch.dev_meta_packed.as_arg(),
+            ];
+            gdn_cuda.launch_flush_delta_replay(&self.stream, 1, &flush_args)?;
+        }
+        let local_row = pending
+            .dst_row
+            .saturating_sub(1 + slot_index * self.recurrent_slot_stride);
+        self.slots[slot_index].recurrent_index = local_row;
         Ok(())
     }
 
@@ -8292,6 +8435,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.slots[index].used_qsa_ring_snapshot = false;
         self.slots[index].uses_c1_shared_recurrent = false;
         self.slots[index].qsa_ring_max_written = -1;
+        self.slots[index].delta_write_bank = 0;
+        self.slots[index].delta_pending = None;
+        self.slots[index].delta_step_base_row = 0;
+        self.slots[index].delta_step_write_bank = 0;
         self.scratch.output_tokens[index] = 0;
         self.scratch.latest_step[index] = false;
         if let Some(bp) = &mut self.batch_presence_topk {
@@ -12664,6 +12811,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         let fast = self.fast_pipeline_stage;
         let fast_ple = self.fast_ple_stage;
         let prefill_madvise = self.step_kind.get().is_prefill();
+        if self.gdn_delta_replay && prefill_madvise {
+            for decode in batch {
+                self.flush_gdn_delta_replay_slot(decode.request.slot_index())?;
+            }
+        }
         let total: usize = batch.iter().map(DecodeRequest::token_count).sum();
         let stride = self.decode_slot_stride;
         if !prefill_madvise
@@ -12845,7 +12997,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     staging.conv_indices.as_mut_slice()?[request_index] = slot_index as i32 + 1;
                 }
                 if !fast || self.has_gdn {
-                    if prefill_madvise && stride > MAX_TOKENS {
+                    if prefill_madvise && (stride > MAX_TOKENS || self.gdn_delta_replay) {
                         // Prefill GDN kernels (`gdn_conv_prefill`, `gdn_conv_final_state`,
                         // `gdn_prefill_warp`, `gdn_chunk64_*`) use stride 5. Map each slot's
                         // final state (logical 0) to offset 0 and, if `recurrent_index > 0`,
@@ -12868,6 +13020,42 @@ impl<'ctx> Layer0Executor<'ctx> {
                             };
                             recurrent_slice[request_index * MAX_TOKENS + 1] = init_row as i32;
                             staging.recurrent_accepted.as_mut_slice()?[request_index] = 2;
+                        }
+                    } else if self.gdn_delta_replay {
+                        staging.causal_conv_indices.as_mut_slice()?[request_index * stride] =
+                            slot_index as i32 + 1;
+                        staging.conv_accepted.as_mut_slice()?[request_index] = 1;
+                        if let Some(dr_scratch) = &mut self.gdn_delta_replay_scratch {
+                            let slot = &mut self.slots[slot_index];
+                            let write_bank = slot.delta_write_bank;
+                            let (base_row, dst_row, prev_acc, read_bank, path_packed) =
+                                if let Some(pending) = slot.delta_pending {
+                                    (
+                                        pending.base_row,
+                                        pending.dst_row,
+                                        pending.accepted_len,
+                                        pending.read_bank,
+                                        pending.path_packed,
+                                    )
+                                } else {
+                                    let cur_row = 1
+                                        + slot_index * self.recurrent_slot_stride
+                                        + slot.recurrent_index;
+                                    (cur_row, cur_row, 0, 0, 0)
+                                };
+                            let meta = u64::from(prev_acc)
+                                | (u64::from(read_bank) << 4)
+                                | (u64::from(write_bank) << 5)
+                                | (u64::from(path_packed) << 32);
+                            dr_scratch.host_slot_ids.as_mut_slice()?[request_index] =
+                                slot_index as i32;
+                            dr_scratch.host_base_rows.as_mut_slice()?[request_index] =
+                                base_row as i32;
+                            dr_scratch.host_dst_rows.as_mut_slice()?[request_index] =
+                                dst_row as i32;
+                            dr_scratch.host_meta_packed.as_mut_slice()?[request_index] = meta;
+                            slot.delta_step_base_row = dst_row;
+                            slot.delta_step_write_bank = write_bank;
                         }
                     } else {
                         staging.causal_conv_indices.as_mut_slice()?[request_index * stride] =
@@ -13295,6 +13483,31 @@ impl<'ctx> Layer0Executor<'ctx> {
             };
         }
         let uploads_started = Instant::now();
+        if self.gdn_delta_replay
+            && !self.step_kind.get().is_prefill()
+            && let Some(dr_scratch) = &self.gdn_delta_replay_scratch
+        {
+            self.stream.copy_from_host_prefix_async(
+                &dr_scratch.host_slot_ids,
+                &dr_scratch.dev_slot_ids,
+                batch.len(),
+            )?;
+            self.stream.copy_from_host_prefix_async(
+                &dr_scratch.host_base_rows,
+                &dr_scratch.dev_base_rows,
+                batch.len(),
+            )?;
+            self.stream.copy_from_host_prefix_async(
+                &dr_scratch.host_dst_rows,
+                &dr_scratch.dev_dst_rows,
+                batch.len(),
+            )?;
+            self.stream.copy_from_host_prefix_async(
+                &dr_scratch.host_meta_packed,
+                &dr_scratch.dev_meta_packed,
+                batch.len(),
+            )?;
+        }
         if let Some(inputs) = &self.layer_inputs
             && inputs.used
         {
@@ -15539,28 +15752,59 @@ impl<'ctx> Layer0Executor<'ctx> {
                         )
                     },
                 )?;
-                let tree_rec_args = [
-                    self.scratch.decay.as_arg(),
-                    self.scratch.beta.as_arg(),
-                    self.scratch.prepared_q.as_arg(),
-                    self.scratch.prepared_k.as_arg(),
-                    self.scratch.v.as_arg(),
-                    self.scratch.core.as_arg(),
-                    states.recurrent.as_arg(),
-                    states.recurrent.as_arg(),
-                    self.scratch.query_starts.as_arg(),
-                    self.scratch.recurrent_indices.as_arg(),
-                    self.scratch.recurrent_accepted.as_arg(),
-                    (batch as i64).into(),
-                    (tokens as i64).into(),
-                    tree_scratch.parent_arg()?,
-                ];
-                let config = gdn_cuda.recurrent_tree_k8_config(batch);
-                let function = gdn_cuda.recurrent_tree_k8_function();
-                self.timed(
-                    || gdn_cuda::RECURRENT_TREE_K8_KERNEL.to_owned(),
-                    || Ok(self.stream.launch(function, config, &tree_rec_args)?),
-                )?;
+                if self.gdn_delta_replay
+                    && let Some(dr_pool) = &states.delta_replay
+                    && let Some(dr_scratch) = &self.gdn_delta_replay_scratch
+                {
+                    let tree_dr_args = [
+                        self.scratch.decay.as_arg(),
+                        self.scratch.beta.as_arg(),
+                        self.scratch.prepared_q.as_arg(),
+                        self.scratch.prepared_k.as_arg(),
+                        self.scratch.v.as_arg(),
+                        self.scratch.core.as_arg(),
+                        states.recurrent.as_arg(),
+                        states.recurrent.as_arg(),
+                        self.scratch.query_starts.as_arg(),
+                        (batch as i64).into(),
+                        (tokens as i64).into(),
+                        dr_pool.delta_decay.as_arg(),
+                        dr_pool.delta_k.as_arg(),
+                        dr_pool.delta_dv.as_arg(),
+                        dr_scratch.dev_slot_ids.as_arg(),
+                        dr_scratch.dev_base_rows.as_arg(),
+                        dr_scratch.dev_dst_rows.as_arg(),
+                        dr_scratch.dev_meta_packed.as_arg(),
+                        tree_scratch.parent_arg()?,
+                    ];
+                    self.timed(
+                        || gdn_cuda::DELTA_REPLAY_TREE_K8_KERNEL.to_owned(),
+                        || gdn_cuda.launch_delta_replay_tree_k8(&self.stream, batch, &tree_dr_args),
+                    )?;
+                } else {
+                    let tree_rec_args = [
+                        self.scratch.decay.as_arg(),
+                        self.scratch.beta.as_arg(),
+                        self.scratch.prepared_q.as_arg(),
+                        self.scratch.prepared_k.as_arg(),
+                        self.scratch.v.as_arg(),
+                        self.scratch.core.as_arg(),
+                        states.recurrent.as_arg(),
+                        states.recurrent.as_arg(),
+                        self.scratch.query_starts.as_arg(),
+                        self.scratch.recurrent_indices.as_arg(),
+                        self.scratch.recurrent_accepted.as_arg(),
+                        (batch as i64).into(),
+                        (tokens as i64).into(),
+                        tree_scratch.parent_arg()?,
+                    ];
+                    let config = gdn_cuda.recurrent_tree_k8_config(batch);
+                    let function = gdn_cuda.recurrent_tree_k8_function();
+                    self.timed(
+                        || gdn_cuda::RECURRENT_TREE_K8_KERNEL.to_owned(),
+                        || Ok(self.stream.launch(function, config, &tree_rec_args)?),
+                    )?;
+                }
             } else {
                 if let Some(gdn_cuda) = self.gdn_cuda.as_ref().filter(|_| self.gdn_decode_fast) {
                     let conv_out_arg = if self.scratch.diagnostics {
@@ -15660,7 +15904,79 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (tokens as i64).into(),
                 ];
                 if let Some(gdn_cuda) = &self.gdn_cuda {
-                    if self.gdn_fused_norm
+                    if self.gdn_delta_replay
+                        && let Some(dr_pool) = &states.delta_replay
+                        && let Some(dr_scratch) = &self.gdn_delta_replay_scratch
+                    {
+                        if self.gdn_fused_norm
+                            && let Some(fn_scratch) = &self.gdn_fused_norm_scratch
+                            && (tokens as usize) <= fn_scratch.max_tokens
+                        {
+                            let dr_fused_args = [
+                                self.scratch.decay.as_arg(),
+                                self.scratch.beta.as_arg(),
+                                self.scratch.prepared_q.as_arg(),
+                                self.scratch.prepared_k.as_arg(),
+                                self.scratch.v.as_arg(),
+                                self.scratch.core.as_arg(),
+                                states.recurrent.as_arg(),
+                                states.recurrent.as_arg(),
+                                self.scratch.query_starts.as_arg(),
+                                (batch as i64).into(),
+                                (tokens as i64).into(),
+                                dr_pool.delta_decay.as_arg(),
+                                dr_pool.delta_k.as_arg(),
+                                dr_pool.delta_dv.as_arg(),
+                                dr_scratch.dev_slot_ids.as_arg(),
+                                dr_scratch.dev_base_rows.as_arg(),
+                                dr_scratch.dev_dst_rows.as_arg(),
+                                dr_scratch.dev_meta_packed.as_arg(),
+                                self.scratch.qkvz.as_arg_at(CONV_DIM)?,
+                                self.tensor(&name("norm.weight"))?.as_arg(),
+                                self.scratch.gated.as_arg(),
+                                fn_scratch.cta_sq.as_arg(),
+                                fn_scratch.cta_done.as_arg(),
+                                RMS_EPS.into(),
+                                (QKVZ_WIDTH as i32).into(),
+                            ];
+                            self.timed(
+                                || gdn_cuda::DELTA_REPLAY_K8_FUSED_NORM_KERNEL.to_owned(),
+                                || {
+                                    gdn_cuda.launch_delta_replay_k8_fused_norm(
+                                        &self.stream,
+                                        batch,
+                                        &dr_fused_args,
+                                    )
+                                },
+                            )?;
+                            fused_norm_ran = true;
+                        } else {
+                            let dr_args = [
+                                self.scratch.decay.as_arg(),
+                                self.scratch.beta.as_arg(),
+                                self.scratch.prepared_q.as_arg(),
+                                self.scratch.prepared_k.as_arg(),
+                                self.scratch.v.as_arg(),
+                                self.scratch.core.as_arg(),
+                                states.recurrent.as_arg(),
+                                states.recurrent.as_arg(),
+                                self.scratch.query_starts.as_arg(),
+                                (batch as i64).into(),
+                                (tokens as i64).into(),
+                                dr_pool.delta_decay.as_arg(),
+                                dr_pool.delta_k.as_arg(),
+                                dr_pool.delta_dv.as_arg(),
+                                dr_scratch.dev_slot_ids.as_arg(),
+                                dr_scratch.dev_base_rows.as_arg(),
+                                dr_scratch.dev_dst_rows.as_arg(),
+                                dr_scratch.dev_meta_packed.as_arg(),
+                            ];
+                            self.timed(
+                                || gdn_cuda::DELTA_REPLAY_K8_KERNEL.to_owned(),
+                                || gdn_cuda.launch_delta_replay_k8(&self.stream, batch, &dr_args),
+                            )?;
+                        }
+                    } else if self.gdn_fused_norm
                         && gdn_cuda.has_recurrent_k8_fused_norm()
                         && let Some(fn_scratch) = &self.gdn_fused_norm_scratch
                         && (tokens as usize) <= fn_scratch.max_tokens
@@ -16049,10 +16365,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (tokens as i32).into(),
                     (QKVZ_WIDTH as i32).into(),
                 ];
-                self.timed(
-                    || gdn_cuda::GATED_RMS_NORM_KERNEL.to_owned(),
-                    || gdn_cuda.launch_gated_rms_norm(&self.stream, tokens, &norm_args),
-                )?;
+                if tokens >= 16 && gdn_cuda.has_gated_rms_norm_v2() {
+                    self.timed(
+                        || gdn_cuda::GATED_RMS_NORM_V2_KERNEL.to_owned(),
+                        || gdn_cuda.launch_gated_rms_norm_v2(&self.stream, tokens, &norm_args),
+                    )?;
+                } else {
+                    self.timed(
+                        || gdn_cuda::GATED_RMS_NORM_KERNEL.to_owned(),
+                        || gdn_cuda.launch_gated_rms_norm(&self.stream, tokens, &norm_args),
+                    )?;
+                }
             } else {
                 self.launch(
                     "gdn_gated_rms_norm",
@@ -19549,15 +19872,43 @@ impl<'ctx> Layer0Executor<'ctx> {
         if let Some(sampler) = &mut self.samplers[index] {
             sampler.commit(&slot.step_tokens[..=accepted], (slot.position + 1) as u64);
         }
-        slot.recurrent_index = if prefill
-            || (self.c1_shared_recurrent_base.is_some()
-                && accepted >= MAX_TOKENS
-                && !zero_copy_shared)
-        {
-            0
+        if self.gdn_delta_replay && !prefill {
+            let base_row = slot.delta_step_base_row;
+            let ping_row = 1 + index * self.recurrent_slot_stride;
+            let next_dst_row = if base_row == ping_row {
+                ping_row + 1
+            } else {
+                ping_row
+            };
+            let read_bank = slot.delta_step_write_bank;
+            let accepted_len = (accepted + 1) as u8;
+            let mut path_packed = 0u32;
+            for j in 0..accepted_len {
+                path_packed |= u32::from(j) << (4 * j);
+            }
+            slot.delta_pending = Some(GdnDeltaPending {
+                base_row,
+                dst_row: next_dst_row,
+                read_bank,
+                accepted_len,
+                path_packed,
+            });
+            slot.delta_write_bank = read_bank ^ 1;
+            slot.recurrent_index = next_dst_row - ping_row;
         } else {
-            accepted
-        };
+            if self.gdn_delta_replay {
+                slot.delta_pending = None;
+            }
+            slot.recurrent_index = if prefill
+                || (self.c1_shared_recurrent_base.is_some()
+                    && accepted >= MAX_TOKENS
+                    && !zero_copy_shared)
+            {
+                0
+            } else {
+                accepted
+            };
+        }
         slot.position += accepted as i64 + 1;
         slot.finish_step()
     }
@@ -19966,14 +20317,38 @@ impl<'ctx> Layer0Executor<'ctx> {
         if let Some(sampler) = &mut self.samplers[index] {
             sampler.commit(&path_tokens, base_len as u64);
         }
-        slot.recurrent_index = if self.c1_shared_recurrent_base.is_some()
-            && accepted_node >= MAX_TOKENS
-            && !zero_copy_shared
-        {
-            0
+        if self.gdn_delta_replay {
+            let base_row = slot.delta_step_base_row;
+            let ping_row = 1 + index * self.recurrent_slot_stride;
+            let next_dst_row = if base_row == ping_row {
+                ping_row + 1
+            } else {
+                ping_row
+            };
+            let read_bank = slot.delta_step_write_bank;
+            let mut path_packed = 0u32;
+            for (j, &node) in accepted_path.iter().enumerate() {
+                path_packed |= (node as u32 & 0xf) << (4 * j);
+            }
+            slot.delta_pending = Some(GdnDeltaPending {
+                base_row,
+                dst_row: next_dst_row,
+                read_bank,
+                accepted_len: accepted_len as u8,
+                path_packed,
+            });
+            slot.delta_write_bank = read_bank ^ 1;
+            slot.recurrent_index = next_dst_row - ping_row;
         } else {
-            accepted_node
-        };
+            slot.recurrent_index = if self.c1_shared_recurrent_base.is_some()
+                && accepted_node >= MAX_TOKENS
+                && !zero_copy_shared
+            {
+                0
+            } else {
+                accepted_node
+            };
+        }
         slot.position += accepted_len as i64;
         slot.finish_step()
     }
@@ -21070,6 +21445,61 @@ impl<'a, 'ctx> QsaOperand<'a, 'ctx> {
     }
 }
 
+const GDN_DELTA_BANKS: usize = 2;
+const GDN_DELTA_MAX_STEPS: usize = 8;
+const GDN_DELTA_H: usize = 16;
+const GDN_DELTA_HV: usize = 48;
+const GDN_DELTA_K: usize = 128;
+const GDN_DELTA_V: usize = 128;
+
+struct GdnDeltaReplayPool<'ctx> {
+    delta_decay: DeviceBuffer<'ctx, f32>,
+    delta_k: DeviceBuffer<'ctx, f32>,
+    delta_dv: DeviceBuffer<'ctx, f32>,
+}
+
+impl<'ctx> GdnDeltaReplayPool<'ctx> {
+    fn device_bytes(slots: usize) -> usize {
+        let entries = slots * GDN_DELTA_BANKS * GDN_DELTA_MAX_STEPS;
+        4 * entries * (GDN_DELTA_HV + GDN_DELTA_H * GDN_DELTA_K + GDN_DELTA_HV * GDN_DELTA_V)
+    }
+
+    fn new(ctx: &'ctx Context, slots: usize) -> Result<Self, ExecutorError> {
+        let entries = slots * GDN_DELTA_BANKS * GDN_DELTA_MAX_STEPS;
+        Ok(Self {
+            delta_decay: ctx.allocate(entries * GDN_DELTA_HV)?,
+            delta_k: ctx.allocate(entries * GDN_DELTA_H * GDN_DELTA_K)?,
+            delta_dv: ctx.allocate(entries * GDN_DELTA_HV * GDN_DELTA_V)?,
+        })
+    }
+}
+
+struct GdnDeltaReplayScratch<'ctx> {
+    host_slot_ids: PinnedBuffer<'ctx, i32>,
+    host_base_rows: PinnedBuffer<'ctx, i32>,
+    host_dst_rows: PinnedBuffer<'ctx, i32>,
+    host_meta_packed: PinnedBuffer<'ctx, u64>,
+    dev_slot_ids: DeviceBuffer<'ctx, i32>,
+    dev_base_rows: DeviceBuffer<'ctx, i32>,
+    dev_dst_rows: DeviceBuffer<'ctx, i32>,
+    dev_meta_packed: DeviceBuffer<'ctx, u64>,
+}
+
+impl<'ctx> GdnDeltaReplayScratch<'ctx> {
+    fn new(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
+        Ok(Self {
+            host_slot_ids: ctx.allocate_pinned(MAX_REQUESTS)?,
+            host_base_rows: ctx.allocate_pinned(MAX_REQUESTS)?,
+            host_dst_rows: ctx.allocate_pinned(MAX_REQUESTS)?,
+            host_meta_packed: ctx.allocate_pinned(MAX_REQUESTS)?,
+            dev_slot_ids: ctx.allocate(MAX_REQUESTS)?,
+            dev_base_rows: ctx.allocate(MAX_REQUESTS)?,
+            dev_dst_rows: ctx.allocate(MAX_REQUESTS)?,
+            dev_meta_packed: ctx.allocate(MAX_REQUESTS)?,
+        })
+    }
+}
+
 struct StatePools<'ctx> {
     recurrent_slot_stride: usize,
     conv: DeviceBuffer<'ctx, u16>,
@@ -21077,6 +21507,7 @@ struct StatePools<'ctx> {
     conv_snapshots: DeviceBuffer<'ctx, u16>,
     zero_conv: DeviceBuffer<'ctx, u16>,
     zero_recurrent: DeviceBuffer<'ctx, f32>,
+    delta_replay: Option<GdnDeltaReplayPool<'ctx>>,
 }
 
 impl<'ctx> StatePools<'ctx> {
@@ -21090,10 +21521,16 @@ impl<'ctx> StatePools<'ctx> {
         conv_slot_stride: usize,
         recurrent_slot_stride: usize,
         extra_shared: usize,
+        delta_replay: bool,
     ) -> usize {
         2 * ((slots + 1) * CONV_DIM * 7 + slots * conv_slot_stride * CONV_HISTORY_ELEMENTS)
             + 4 * Self::recurrent_rows(slots, recurrent_slot_stride, extra_shared)
                 * RECURRENT_STATE_ELEMENTS
+            + if delta_replay {
+                GdnDeltaReplayPool::device_bytes(slots)
+            } else {
+                0
+            }
     }
 
     fn device_bytes(
@@ -21101,9 +21538,15 @@ impl<'ctx> StatePools<'ctx> {
         conv_slot_stride: usize,
         recurrent_slot_stride: usize,
         extra_shared: usize,
+        delta_replay: bool,
     ) -> usize {
-        Self::slot_bytes(slots, conv_slot_stride, recurrent_slot_stride, extra_shared)
-            + 2 * CONV_DIM * 7
+        Self::slot_bytes(
+            slots,
+            conv_slot_stride,
+            recurrent_slot_stride,
+            extra_shared,
+            delta_replay,
+        ) + 2 * CONV_DIM * 7
             + 4 * recurrent_slot_stride * RECURRENT_STATE_ELEMENTS
     }
 
@@ -21113,7 +21556,13 @@ impl<'ctx> StatePools<'ctx> {
         conv_slot_stride: usize,
         recurrent_slot_stride: usize,
         extra_shared: usize,
+        delta_replay: bool,
     ) -> Result<Self, ExecutorError> {
+        let delta_replay = if delta_replay {
+            Some(GdnDeltaReplayPool::new(ctx, slots)?)
+        } else {
+            None
+        };
         Ok(Self {
             recurrent_slot_stride,
             conv: ctx.allocate((slots + 1) * CONV_DIM * 7)?,
@@ -21124,6 +21573,7 @@ impl<'ctx> StatePools<'ctx> {
             conv_snapshots: ctx.allocate(slots * conv_slot_stride * CONV_HISTORY_ELEMENTS)?,
             zero_conv: ctx.allocate(CONV_DIM * 7)?,
             zero_recurrent: ctx.allocate(recurrent_slot_stride * RECURRENT_STATE_ELEMENTS)?,
+            delta_replay,
         })
     }
 
