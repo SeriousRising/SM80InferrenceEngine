@@ -623,6 +623,11 @@ pub struct MtpDraftStop {
     /// Stop / EOS token IDs; any match within the first `remaining` emitted
     /// tokens completes the request without running the next draft chain.
     pub eos_ids: Vec<i64>,
+    /// When `true`, `--mtp-tree` must collapse any pending branching tree to
+    /// its primary linear chain for verify and emit linear drafts for the next
+    /// round (e.g., within `MAX_TREE_NODES` of a `--thinking-budget` cap or
+    /// while `<tool_call>` is in the `--tool-call-header-newline` window/drafts).
+    pub forbid_tree_verify: bool,
 }
 
 impl MtpDraftStop {

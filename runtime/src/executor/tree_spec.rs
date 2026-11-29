@@ -15,7 +15,10 @@ pub const TREE_DEEP_CONTEXT_THRESHOLD: usize = 32_768;
 /// Named `M <= 8` speculative tree topologies (all canonicalized in DFS preorder).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MtpTreeTopology {
-    /// Confidence-adaptive selection based on root draft top-1 probability and context depth.
+    /// Adaptive solo tree policy: uses per-slot acceptance EMA (`TreeAdaptiveEma`) in
+    /// `BatchedMtpBackend` to keep high-acceptance and `>= 32k` deep-context rounds on
+    /// `v14`'s linear single-graph path while switching low-acceptance `< 32k` rounds to
+    /// `Fork5`.
     Adaptive,
     /// `5 + 2` asymmetric tree (`0 -> (1->2->3->4->5), (6->7)`), 4 draft steps, 1 GDN revisit.
     DeepAsym,
@@ -27,8 +30,8 @@ pub enum MtpTreeTopology {
     Wide3,
     /// `3 + 1 + 2 + 1` shallow wide tree (`0 -> (1->(2->3), 4), (5->6), (7)`), 2 draft steps, 3 GDN revisits.
     Bush,
-    /// Compact `M = 5` deep-context tree (`0 -> (1->2->3), (4)`), 2 tiny `M=1` frontier steps,
-    /// 1 GDN revisit, preserving `M = 5` QSA verify cost at `>= 32k` context.
+    /// Compact `M = 5` tree (`0 -> (1->2->3), (4)`), 2 tiny `M = 1` frontier steps,
+    /// 1 GDN revisit, staying inside the stream-fused HC fast path (`M <= 5`).
     Fork5,
     /// Linear `k = 7` chain (`0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7`), 0 GDN revisits.
     Chain,

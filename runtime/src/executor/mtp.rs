@@ -2684,12 +2684,11 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
     ///
     /// 1. Absorbs `accepted_tokens` with contiguous Rank-1 `verify_multi` rows (`on_post_launch`
     ///    fires right after GPU 1 enqueue so Rank-0 deferred `commit_tree` overlaps cleanly).
-    /// 2. Computes root top-1 probability and picks `TreeSpec::select_for_root`.
-    /// 3. If the chosen topology is a linear chain (e.g., high-confidence short context under
-    ///    `Adaptive`, or tight context ceiling), delegates to `draft_chains_batched_with_hook`
-    ///    and returns `(drafts, TreeSpec::chain(drafts.len() + 1), None)` with linear proposals
-    ///    left in `self.proposals[slot]` so the next round runs the standard linear fast path.
-    /// 4. If branching, expands root `0`'s children from the absorb Top-K and runs one parallel
+    /// 2. Selects the tree topology for the current context position
+    ///    (`TreeSpec::select_for_adaptive_tree` for `Adaptive`, or the explicit preset),
+    ///    falling back to a linear chain (`draft_chains_batched_with_hook`) if the
+    ///    remaining context room is smaller than the candidate tree.
+    /// 3. If branching, expands root `0`'s children from the absorb Top-K and runs one parallel
     ///    frontier step (`step_mtp_tree_frontier`) per remaining internal depth level, returning
     ///    `(drafts, tree, Some(tree_proposals))`.
     pub fn draft_tree_round_with_hooks(

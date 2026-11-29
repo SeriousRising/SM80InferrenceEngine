@@ -4800,13 +4800,15 @@ pub struct BatchedMtpBackend {
 /// Trims a verify batch's drafts and forced rows to a uniform draft count
 /// `k = min_i drafts_i.len()` when `--adaptive-mtp` is active and a boundary
 /// transition (new prefill join, group rebalance, or mixed-turn merge) mixes
-/// requests with different draft lengths. When `adaptive` is false or all
-/// requests already share the same draft length, inputs stay untouched.
-fn normalize_verify_batch<'a>(
-    inputs: &'a [(BatchedMtpSlot, i64, Vec<i32>)],
+/// requests with different draft lengths. Always filters every request's forced
+/// rows against its resulting draft length `drafts_i.len()` so a collapsed
+/// branching tree (e.g. `Fork5` `4 -> 3` on solo `len == 1` or equal-length
+/// peers) never passes an out-of-bounds forced row to `verify_step`.
+fn normalize_drafts_and_forced<'a, S: Copy>(
+    inputs: &'a [(S, i64, Vec<i32>)],
     forced: &'a [ForcedRows],
     adaptive: bool,
-) -> (Vec<(BatchedRequest, i64, &'a [i32])>, Vec<ForcedRows>) {
+) -> (Vec<(S, i64, &'a [i32])>, Vec<ForcedRows>) {
     let uniform_k = if adaptive && !inputs.is_empty() {
         let min_len = inputs.iter().map(|(_, _, d)| d.len()).min().unwrap_or(0);
         let max_len = inputs.iter().map(|(_, _, d)| d.len()).max().unwrap_or(0);
@@ -4814,24 +4816,58 @@ fn normalize_verify_batch<'a>(
     } else {
         None
     };
-    let verify_inputs = inputs
+    let verify_inputs: Vec<_> = inputs
         .iter()
         .map(|(slot, current, drafts)| {
             let slice = match uniform_k {
                 Some(k) => &drafts[..k],
                 None => drafts.as_slice(),
             };
-            (slot.target, *current, slice)
+            (*slot, *current, slice)
         })
         .collect();
-    let verify_forced = match uniform_k {
-        Some(k) if !forced.is_empty() => forced
+    let verify_forced = if forced.is_empty() {
+        Vec::new()
+    } else {
+        forced
             .iter()
-            .map(|rows| rows.iter().copied().filter(|(row, _)| *row <= k).collect())
-            .collect(),
-        _ => forced.to_vec(),
+            .enumerate()
+            .map(|(index, rows)| {
+                let max_row = verify_inputs
+                    .get(index)
+                    .map_or(0, |(_, _, drafts)| drafts.len());
+                rows.iter()
+                    .copied()
+                    .filter(|(row, _)| *row <= max_row)
+                    .collect()
+            })
+            .collect()
     };
     (verify_inputs, verify_forced)
+}
+
+fn normalize_verify_batch<'a>(
+    inputs: &'a [(BatchedMtpSlot, i64, Vec<i32>)],
+    forced: &'a [ForcedRows],
+    adaptive: bool,
+) -> (Vec<(BatchedRequest, i64, &'a [i32])>, Vec<ForcedRows>) {
+    let (norm_inputs, verify_forced) = normalize_drafts_and_forced(inputs, forced, adaptive);
+    let verify_inputs = norm_inputs
+        .into_iter()
+        .map(|(slot, current, slice)| (slot.target, current, slice))
+        .collect();
+    (verify_inputs, verify_forced)
+}
+
+/// Pure gating helper for routing solo `c1` rounds directly to `mtp_round_with_stop`
+/// when `--mtp-tree` and `--pp-pipeline-mtp` are both active.
+fn should_bypass_pipeline_for_solo_tree(
+    mtp_tree_enabled: bool,
+    has_pending: bool,
+    inputs_len: usize,
+    live_slots: usize,
+) -> bool {
+    mtp_tree_enabled && !has_pending && inputs_len == 1 && live_slots <= 1
 }
 
 impl BatchedMtpBackend {
@@ -5790,7 +5826,11 @@ impl BatchBackend for BatchedMtpBackend {
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
         // Opt-in solo (`batch == 1`) 100% lossless M<=8 MTP tree verify + draft path.
-        if self.mtp_tree.enabled && inputs.len() == 1 && forced.iter().all(|rows| rows.is_empty()) {
+        if self.mtp_tree.enabled
+            && inputs.len() == 1
+            && !draft_stop.forbid_tree_verify
+            && forced.iter().all(|rows| rows.is_empty())
+        {
             let (slot, current, drafts) = &inputs[0];
             let slot_idx = slot.target.rank0.slot_index();
             let pending_tree = self.pending_slot_tree[slot_idx].take();
@@ -5841,7 +5881,9 @@ impl BatchBackend for BatchedMtpBackend {
                             tokens: vec![bonus],
                         }]);
                     }
-                    let draft_as_tree = self.live_slots <= 1 && self.should_draft_tree(*slot);
+                    let draft_as_tree = self.live_slots <= 1
+                        && !draft_stop.forbid_tree_verify
+                        && self.should_draft_tree(*slot);
                     let mut flush_r0 = || -> Result<(), crate::executor::ExecutorError> {
                         deferred_commit_r0_seconds +=
                             self.generator.flush_deferred_rank0_commit()?;
@@ -5873,7 +5915,9 @@ impl BatchBackend for BatchedMtpBackend {
                         }
                         next_drafts = drafted;
                     } else {
-                        // A second request became live during verify: emit linear drafts for c2+.
+                        // Switch back to linear drafts (a peer joined, EMA crossed exit
+                        // threshold, context reached >= 32k, or tree verify is forbidden near
+                        // a forced-row boundary).
                         let accepted_linear = Accepted {
                             count: outcome.accepted_drafts,
                             bonus: *outcome.emitted_tokens.last().expect("bonus"),
@@ -6015,6 +6059,7 @@ impl BatchBackend for BatchedMtpBackend {
             if self.mtp_tree.enabled
                 && effective_inputs.len() == 1
                 && self.live_slots <= 1
+                && !draft_stop.forbid_tree_verify
                 && self.should_draft_tree(effective_inputs[0].0)
             {
                 let slot = effective_inputs[0].0;
@@ -6212,11 +6257,12 @@ impl BatchBackend for BatchedMtpBackend {
         // directly to `mtp_round_with_stop` activates lossless M<=8 tree speculation under
         // `--pp-pipeline-mtp` while preserving instantaneous pipelined `c2+` transitions
         // whenever a second request joins.
-        if self.mtp_tree.enabled
-            && self.pipeline.pending().is_none()
-            && inputs.len() == 1
-            && self.live_slots <= 1
-        {
+        if should_bypass_pipeline_for_solo_tree(
+            self.mtp_tree.enabled,
+            self.pipeline.pending().is_some(),
+            inputs.len(),
+            self.live_slots,
+        ) {
             let slot = inputs[0].0;
             let mut outcomes = self.mtp_round_with_stop(inputs, forced, draft_stop)?;
             let outcome = outcomes
@@ -6314,6 +6360,7 @@ impl BatchBackend for BatchedMtpBackend {
                         draft_stop: MtpDraftStop {
                             remaining: start_remaining,
                             eos_ids: draft_stop.eos_ids.clone(),
+                            forbid_tree_verify: draft_stop.forbid_tree_verify,
                         },
                         verify,
                     })?;
@@ -6457,6 +6504,7 @@ impl BatchBackend for BatchedMtpBackend {
                     draft_stop: MtpDraftStop {
                         remaining: start_remaining,
                         eos_ids: draft_stop.eos_ids.clone(),
+                        forbid_tree_verify: draft_stop.forbid_tree_verify,
                     },
                     verify,
                 })?;
@@ -6837,6 +6885,53 @@ fn budget_forced_row(
             .then_some((row, budget.close))
         }
     }
+}
+
+/// Returns `true` when verifying or drafting a branching `--mtp-tree` for
+/// `decoding` could reach a `--thinking-budget` cap or a
+/// `--tool-call-header-newline` trigger along a non-primary branch (even if
+/// `forced_rows` on the primary chain is empty).
+fn decoding_forbids_tree_verify(
+    header: Option<&HeaderIds>,
+    budget: Option<ThinkingBudget>,
+    decoding: &DecodingState,
+) -> bool {
+    if let Some(budget) = budget {
+        match decoding.think_budget {
+            ThinkBudgetState::Off => {}
+            ThinkBudgetState::Open {
+                budget: state_budget,
+                counted,
+            } => {
+                let limit = budget.tokens.min(state_budget.tokens);
+                if limit.saturating_sub(counted) <= crate::executor::tree_spec::MAX_TREE_NODES {
+                    return true;
+                }
+            }
+            ThinkBudgetState::WaitingForOpen {
+                budget: state_budget,
+            } => {
+                let limit = budget.tokens.min(state_budget.tokens);
+                if limit <= crate::executor::tree_spec::MAX_TREE_NODES {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(ids) = header {
+        if decoding
+            .reply
+            .iter()
+            .any(|&tok| i64::from(tok) == ids.tool_call)
+            || decoding
+                .drafts
+                .iter()
+                .any(|&tok| i64::from(tok) == ids.tool_call)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Every row the two rules fix in a request's next step. On a row both
@@ -7788,6 +7883,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         let mut inputs = Vec::new();
         let mut forced = Vec::new();
         let mut remaining = Vec::new();
+        let mut forbid_tree_verify = false;
         for request in self.requests.iter().filter(|request| request.is_decoding()) {
             let decoding = request.decoding().expect("decoding phase selected");
             if decoding.drafts.is_empty()
@@ -7811,11 +7907,15 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     decoding,
                     &decoding.drafts,
                 ));
+                if decoding_forbids_tree_verify(self.header.as_ref(), self.budget, decoding) {
+                    forbid_tree_verify = true;
+                }
             }
         }
         let draft_stop = MtpDraftStop {
             remaining,
             eos_ids: self.eos_ids.clone(),
+            forbid_tree_verify,
         };
         Ok((inputs, forced, draft_stop))
     }
@@ -9802,6 +9902,7 @@ impl BatchBackend for FakeBatchBackend {
             self.pipeline_stop = MtpDraftStop {
                 remaining: next_remaining,
                 eos_ids: draft_stop.eos_ids.clone(),
+                forbid_tree_verify: draft_stop.forbid_tree_verify,
             };
             return Ok(Vec::new());
         };
@@ -9876,6 +9977,7 @@ impl BatchBackend for FakeBatchBackend {
             MtpDraftStop {
                 remaining: next_remaining,
                 eos_ids: draft_stop.eos_ids.clone(),
+                forbid_tree_verify: draft_stop.forbid_tree_verify,
             }
         } else {
             MtpDraftStop::default()
@@ -19993,5 +20095,132 @@ mod tests {
             let cfg = apply_all(&["--gdn-kernels", gdn, "--gdn-prefill-norm-cuda"]).unwrap();
             assert!(cfg.options.gdn_prefill_norm_cuda);
         }
+    }
+
+    #[test]
+    fn normalize_drafts_and_forced_filters_oob_forced_rows_without_uniform_k() {
+        // Solo `len == 1` collapsed tree (`Fork5`: 4 -> 3 primary drafts): `uniform_k` is `None`,
+        // yet row 4 from `forced_rows` computed on the pre-collapse drafts MUST be filtered out.
+        let solo = vec![(0usize, 10i64, vec![11i32, 12, 13])];
+        let solo_forced = vec![vec![(0usize, 90i32), (3, 91), (4, 92)]];
+        for adaptive in [false, true] {
+            let (norm_inputs, norm_forced) =
+                normalize_drafts_and_forced(&solo, &solo_forced, adaptive);
+            assert_eq!(norm_inputs[0].2, &[11, 12, 13]);
+            assert_eq!(norm_forced, vec![vec![(0, 90), (3, 91)]]);
+        }
+
+        // Equal-length `len == 2` collapsed batch (`uniform_k == None`): still filters per-slot OOB.
+        let pair_eq = vec![
+            (0usize, 10i64, vec![11i32, 12, 13]),
+            (1usize, 20i64, vec![21i32, 22, 23]),
+        ];
+        let pair_forced = vec![vec![(4usize, 92i32)], vec![(2, 93), (5, 94)]];
+        let (_, norm_eq) = normalize_drafts_and_forced(&pair_eq, &pair_forced, true);
+        assert_eq!(norm_eq, vec![vec![], vec![(2, 93)]]);
+
+        // Mismatched-length `adaptive = true` (`uniform_k == Some(2)`): trims drafts and forced rows.
+        let pair_var = vec![
+            (0usize, 10i64, vec![11i32, 12, 13, 14]),
+            (1usize, 20i64, vec![21i32, 22]),
+        ];
+        let pair_var_forced = vec![vec![(1usize, 80i32), (3, 81)], vec![(2, 82), (3, 83)]];
+        let (norm_var_inputs, norm_var_forced) =
+            normalize_drafts_and_forced(&pair_var, &pair_var_forced, true);
+        assert_eq!(norm_var_inputs[0].2, &[11, 12]);
+        assert_eq!(norm_var_inputs[1].2, &[21, 22]);
+        assert_eq!(norm_var_forced, vec![vec![(1, 80)], vec![(2, 82)]]);
+    }
+
+    #[test]
+    fn decoding_forbids_tree_verify_guards_budget_and_tool_header_horizons() {
+        use crate::executor::tree_spec::MAX_TREE_NODES;
+
+        let close = 999i32;
+        let open = 998i32;
+        let budget = ThinkingBudget::with_open(20, open, close);
+        let header = HeaderIds {
+            tool_call: 500,
+            newline: 501,
+            lt: 502,
+            function: 503,
+            gt: 504,
+        };
+
+        // Case 1: `--thinking-budget` Open far from cap (`remaining = MAX_TREE_NODES + 1`) -> allowed.
+        let mut state = DecodingState {
+            generated: 11,
+            last_token: 7,
+            drafts: vec![1, 2, 3, 4],
+            reply: vec![7],
+            think_budget: ThinkBudgetState::Open {
+                budget,
+                counted: 20 - (MAX_TREE_NODES + 1),
+            },
+        };
+        assert!(!decoding_forbids_tree_verify(
+            Some(&header),
+            Some(budget),
+            &state
+        ));
+
+        // Case 2: At/within `MAX_TREE_NODES` of cap — EVEN when primary draft is `</think>`
+        // (so `budget_forced_row` returns `None`), tree verify must be forbidden so an alternate
+        // root child cannot bypass the budget.
+        state.think_budget = ThinkBudgetState::Open {
+            budget,
+            counted: 20 - 1,
+        };
+        state.drafts = vec![close, 2, 3, 42];
+        assert_eq!(budget_forced_row(budget, &state, &state.drafts), None);
+        assert!(decoding_forbids_tree_verify(None, Some(budget), &state));
+
+        // Case 3: `ThinkBudgetState::Off` -> budget no longer forbids tree verify.
+        state.think_budget = ThinkBudgetState::Off;
+        state.drafts = vec![1, 2, 3, 4];
+        assert!(!decoding_forbids_tree_verify(None, Some(budget), &state));
+
+        // Case 4: `WaitingForOpen` with tiny budget (`<= MAX_TREE_NODES`) -> forbidden; large -> allowed.
+        let small_budget = ThinkingBudget::with_open(MAX_TREE_NODES, open, close);
+        state.think_budget = ThinkBudgetState::WaitingForOpen {
+            budget: small_budget,
+        };
+        assert!(decoding_forbids_tree_verify(
+            None,
+            Some(small_budget),
+            &state
+        ));
+        state.think_budget = ThinkBudgetState::WaitingForOpen { budget };
+        assert!(!decoding_forbids_tree_verify(None, Some(budget), &state));
+
+        // Case 5: `--tool-call-header-newline`: `<tool_call>` in `reply` window or in an alternate
+        // branch draft forbids tree verify; absent from both allows tree verify.
+        state.think_budget = ThinkBudgetState::Off;
+        state.reply = vec![10, 11, 12];
+        state.drafts = vec![1, 2, 3, 4];
+        assert!(!decoding_forbids_tree_verify(Some(&header), None, &state));
+
+        // `<tool_call>` in alternate branch draft (node 4 of Fork5):
+        state.drafts = vec![1, 2, 3, header.tool_call as i32];
+        assert!(decoding_forbids_tree_verify(Some(&header), None, &state));
+
+        // `<tool_call>` in `reply` sliding window:
+        state.drafts = vec![1, 2, 3, 4];
+        state.reply = vec![header.tool_call as i32, 501, 502];
+        assert!(decoding_forbids_tree_verify(Some(&header), None, &state));
+    }
+
+    #[test]
+    fn solo_tree_pipeline_bypass_transitions_cleanly() {
+        // Solo `c1` with `--mtp-tree` enabled and empty pipeline bypasses 2-group staging.
+        assert!(should_bypass_pipeline_for_solo_tree(true, false, 1, 1));
+        // Disabled `--mtp-tree` never bypasses.
+        assert!(!should_bypass_pipeline_for_solo_tree(false, false, 1, 1));
+        // Pending staged pipeline group (e.g. `c2 -> c1` drain) must finish before bypassing.
+        assert!(!should_bypass_pipeline_for_solo_tree(true, true, 1, 1));
+        // Second live slot (`c1 -> c2` join, even while only 1 slot is decoding and peer prefills)
+        // disables solo bypass so the pipeline handles the batch cleanly.
+        assert!(!should_bypass_pipeline_for_solo_tree(true, false, 1, 2));
+        assert!(!should_bypass_pipeline_for_solo_tree(true, false, 2, 2));
     }
 }

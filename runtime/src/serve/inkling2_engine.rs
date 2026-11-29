@@ -1596,6 +1596,7 @@ impl<'ctx> BatchBackend for Inkling2BatchBackend<'ctx> {
                 MtpDraftStop {
                     remaining: draft_stop.remaining[start..end].to_vec(),
                     eos_ids: draft_stop.eos_ids.clone(),
+                    forbid_tree_verify: draft_stop.forbid_tree_verify,
                 }
             };
             outcomes.extend(self.run_verify_subbatch(
@@ -1780,6 +1781,7 @@ impl<'ctx> Inkling2Engine<'ctx> {
                 let draft_stop = MtpDraftStop {
                     remaining: vec![max_tokens - generated],
                     eos_ids: eos_ids.to_vec(),
+                    forbid_tree_verify: false,
                 };
                 let mut outcomes = self.backend.mtp_round_with_stop(
                     &[(slot, i64::from(last_token), drafts.clone())],
