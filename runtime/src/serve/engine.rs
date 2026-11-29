@@ -4729,6 +4729,10 @@ pub struct BatchedMtpBackend {
     /// solo tree drafting round, indexed by target rank-0 slot index. Cleared on verify,
     /// `c1 -> c2+` primary-chain truncation, admit, or release.
     pending_slot_tree: [Option<(TreeSpec, TreeProposals)>; MAX_REQUESTS],
+    /// Telemetry counters for `--mtp-tree` rounds and non-primary-chain branch hits since the
+    /// last acceptance log interval.
+    tree_interval_rounds: u64,
+    tree_interval_branch_hits: u64,
 }
 
 /// Trims a verify batch's drafts and forced rows to a uniform draft count
@@ -4804,6 +4808,8 @@ impl BatchedMtpBackend {
             rebalance_groups: false,
             mtp_tree: MtpTreeConfig::default(),
             pending_slot_tree: std::array::from_fn(|_| None),
+            tree_interval_rounds: 0,
+            tree_interval_branch_hits: 0,
         })
     }
 
@@ -5796,6 +5802,15 @@ impl BatchBackend for BatchedMtpBackend {
                 let round_end = std::time::Instant::now();
                 self.timing
                     .round_ended(verify_started, draft_started, round_end, &verify_timing);
+                self.tree_interval_rounds += 1;
+                if outcome
+                    .accepted_path
+                    .iter()
+                    .enumerate()
+                    .any(|(depth, &node)| node != depth)
+                {
+                    self.tree_interval_branch_hits += 1;
+                }
                 self.note_acceptance(&[(
                     drafts.len(),
                     outcome.accepted_drafts,
@@ -6075,6 +6090,23 @@ impl BatchBackend for BatchedMtpBackend {
             return Err(ApiError::internal(
                 "pipelined MTP round needs forced rows for every input or for none",
             ));
+        }
+        // Solo `c1` fast-path for `--mtp-tree`: when only one request is live and nothing is
+        // staged in the 2-group pipeline, there is no second group to overlap with. Routing
+        // directly to `mtp_round_with_stop` activates lossless M<=8 tree speculation under
+        // `--pp-pipeline-mtp` while preserving instantaneous pipelined `c2+` transitions
+        // whenever a second request joins.
+        if self.mtp_tree.enabled
+            && self.pipeline.pending().is_none()
+            && inputs.len() == 1
+            && self.live_slots <= 1
+        {
+            let slot = inputs[0].0;
+            let mut outcomes = self.mtp_round_with_stop(inputs, forced, draft_stop)?;
+            let outcome = outcomes
+                .pop()
+                .ok_or_else(|| ApiError::internal("solo tree MTP round returned no outcome"))?;
+            return Ok(vec![(slot, outcome)]);
         }
         // Partition by stable group, preserving scheduler order
         // within each group (the group steps as its own flattened
@@ -6454,20 +6486,26 @@ impl BatchedMtpBackend {
             let emitted = self.stats.emitted_tokens - self.logged_stats.emitted_tokens;
             self.logged_stats = self.stats;
             let draft = self.drafter.take_round_phases().per_call_ms(interval.calls);
-            eprintln!(
-                "{}",
-                format_mtp_acceptance_log(
-                    self.stats.rounds,
-                    rounds,
-                    drafted,
-                    accepted,
-                    emitted,
-                    self.max_draft_count(),
-                    self.variable_draft_lengths(),
-                    &interval,
-                    draft,
-                )
+            let tree_rounds = std::mem::take(&mut self.tree_interval_rounds);
+            let tree_branch_hits = std::mem::take(&mut self.tree_interval_branch_hits);
+            let base_line = format_mtp_acceptance_log(
+                self.stats.rounds,
+                rounds,
+                drafted,
+                accepted,
+                emitted,
+                self.max_draft_count(),
+                self.variable_draft_lengths(),
+                &interval,
+                draft,
             );
+            if tree_rounds > 0 {
+                eprintln!(
+                    "{base_line}; tree: rounds {tree_rounds}/{rounds}, branch_hits {tree_branch_hits}"
+                );
+            } else {
+                eprintln!("{base_line}");
+            }
         }
     }
 }
