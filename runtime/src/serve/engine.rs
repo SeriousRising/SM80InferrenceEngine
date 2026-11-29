@@ -522,8 +522,8 @@ pub const ENGINE_USAGE: &str = "\
  --int8-projections LIST      opt-in load-time W8A16 dense Marlin quantization for Qwen families (gdn_out,shared,qsa,hc,ple,lm_head,all; requires --w8a16-backend marlin)\n\
  --int8-projections-replace   drop quantized BF16 originals and serve all M via wide Marlin dense tiles (requires --int8-projections and --marlin-dense-tiles wide)\n\
  --mtp-tree                   opt-in 100% lossless M<=8 MTP tree speculation for solo c1 decode (requires --mtp, --gdn-decode-fast, --qsa-cuda-select, and --max-batch >= 2; default off)\n\
- --mtp-tree-topology MODE     tree preset for --mtp-tree: adaptive (default), deep-asym, fork2, bal2, wide3, bush, chain\n\
- --mtp-tree-branch-threshold F  root top-1 probability threshold in (0, 1] below which adaptive branches at short context (default 0.80; requires --mtp-tree)";
+ --mtp-tree-topology MODE     tree preset for --mtp-tree: adaptive (default), deep-asym, fork2, bal2, wide3, bush, fork5, chain\n\
+ --mtp-tree-branch-threshold F  adaptive EMA sensitivity scalar in (0, 1] controlling entry into Fork5 tree mode (default 0.80 -> enter EMA 2.00; requires --mtp-tree)";
 
 #[derive(Clone, Debug, Default)]
 struct LoopCdCli {
@@ -19613,6 +19613,28 @@ mod tests {
         assert!(batched_opts.mtp_tree.enabled);
         let non_batched_opts = mtp_drafter_options(&cfg, None, None, false);
         assert!(!non_batched_opts.mtp_tree.enabled);
+
+        // Right-censored EMA hysteresis stays linear on high acceptance, switches to Fork5 on
+        // sustained low acceptance, and exits promptly back to linear on ceiling hits.
+        let mut ema = TreeAdaptiveEma::new(0.80);
+        for _ in 0..8 {
+            ema.observe(4, None);
+            assert!(!ema.use_tree());
+        }
+        // A brief 2-round cold streak on structured code/math must not falsely trip tree mode.
+        ema.observe(0, None);
+        ema.observe(1, None);
+        assert!(!ema.use_tree());
+        // Sustained high-entropy acceptance (~1.0) trips Fork5 tree mode cleanly.
+        for _ in 0..10 {
+            ema.observe(1, None);
+        }
+        assert!(ema.use_tree());
+        // Repeated full-depth hits (3/3 in Fork5) receive censored credit (4.5) and exit back to linear.
+        for _ in 0..6 {
+            ema.observe(3, Some(3));
+        }
+        assert!(!ema.use_tree());
     }
 
     #[test]

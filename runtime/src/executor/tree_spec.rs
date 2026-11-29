@@ -860,4 +860,20 @@ mod tests {
         assert_eq!(tree.children_of(0), vec![1, 5, 7]);
         assert_eq!(tree.frontier_levels(), vec![vec![1, 5], vec![2], vec![3]]);
     }
+
+    #[test]
+    fn fork5_preset_and_adaptive_selection_stay_within_m5() {
+        let fork5 = TreeSpec::preset(MtpTreeTopology::Fork5);
+        assert_eq!(fork5.len, 5);
+        assert_eq!(fork5.max_depth(), 3);
+        assert_eq!(fork5.primary_chain_draft_len(), 3);
+        assert_eq!(fork5.children_of(0), vec![1, 4]);
+        assert_eq!(fork5.frontier_levels(), vec![vec![1], vec![2]]);
+        assert_eq!(TreeSpec::select_for_adaptive_tree(1024), fork5);
+        assert_eq!(
+            MtpTreeTopology::parse("fork5").unwrap(),
+            MtpTreeTopology::Fork5
+        );
+        assert_eq!(MtpTreeTopology::Fork5.as_str(), "fork5");
+    }
 }
