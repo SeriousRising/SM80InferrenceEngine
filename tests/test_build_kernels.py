@@ -388,6 +388,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
 
     def test_marlin_dense_set_has_raw_cuda_abi_and_hashed_cubins(self):
         from tools.marlin_dense import (
+            BATCH_DECODE_GEMM_CONFIGS,
             FAST_DECODE_GEMM_CONFIGS,
             GEMM_CONFIGS,
             N32_DECODE_GEMM_CONFIGS,
@@ -430,12 +431,14 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 + len(FAST_DECODE_GEMM_CONFIGS)
                 + len(N32_DECODE_GEMM_CONFIGS)
                 + len(SK4_DECODE_GEMM_CONFIGS)
+                + len(BATCH_DECODE_GEMM_CONFIGS)
                 + len(PREPROCESS_CONFIGS),
             )
             self.assertEqual(len(GEMM_CONFIGS), 15)
             self.assertEqual(len(FAST_DECODE_GEMM_CONFIGS), 4)
             self.assertEqual(len(N32_DECODE_GEMM_CONFIGS), 3)
             self.assertEqual(len(SK4_DECODE_GEMM_CONFIGS), 1)
+            self.assertEqual(len(BATCH_DECODE_GEMM_CONFIGS), 6)
             for kernel in manifest["kernels"]:
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["hidden_arguments"], [])
@@ -443,7 +446,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(cubin).hexdigest(), kernel["sha256"])
                 self.assertTrue(all("torch" not in argument["type"] for argument in kernel["arguments"]))
             gemms = [k for k in manifest["kernels"] if k["name"].startswith("marlin_dense_u8_")]
-            self.assertEqual(len(gemms), 23)
+            self.assertEqual(len(gemms), 29)
             for gemm in gemms:
                 constexprs = gemm["constexprs"]
                 self.assertEqual(len(gemm["arguments"]), 18)
@@ -488,7 +491,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
             compiler.chmod(0o755)
             manifest = build_topk_cuda(root / "out", str(compiler))
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
-            self.assertEqual(len(manifest["kernels"]), 13)
+            self.assertEqual(len(manifest["kernels"]), 16)
             by_name = {kernel["name"]: kernel for kernel in manifest["kernels"]}
             self.assertEqual(
                 set(by_name),
@@ -500,12 +503,15 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     "lm_topk20_penalized_split_cuda",
                     "lm_topk20_penalized_tree_split_cuda",
                     "lm_topk20_penalized_merge_cuda",
+                    "lm_topk20_penalized_batch_split_cuda",
                     "lm_argmax_split_cuda",
                     "lm_argmax_merge_cuda",
                     "mtp_chain_step_link_cuda",
                     "mtp_chain_step_link_v2_cuda",
                     "mtp_chain_step_link_v3_cuda",
                     "mtp_chain_step_link_v4_cuda",
+                    "mtp_gather_last_rows_cuda",
+                    "mtp_chain_step_link_batch_cuda",
                 },
             )
             self.assertEqual(
@@ -513,6 +519,13 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 {"TOPK": 20, "MAX_SPLITS": 64},
             )
             self.assertEqual(len(by_name["lm_topk20_penalized_tree_split_cuda"]["arguments"]), 9)
+            self.assertEqual(
+                by_name["lm_topk20_penalized_batch_split_cuda"]["constexprs"],
+                {"TOPK": 20, "MAX_SPLITS": 64},
+            )
+            self.assertEqual(len(by_name["lm_topk20_penalized_batch_split_cuda"]["arguments"]), 11)
+            self.assertEqual(len(by_name["mtp_gather_last_rows_cuda"]["arguments"]), 7)
+            self.assertEqual(len(by_name["mtp_chain_step_link_batch_cuda"]["arguments"]), 29)
             self.assertEqual(
                 by_name["lm_topk20_penalized_split_cuda"]["constexprs"],
                 {"TOPK": 20, "MAX_SPLITS": 64},

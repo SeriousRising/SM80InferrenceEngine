@@ -104,7 +104,21 @@ SK4_DECODE_GEMM_CONFIGS = [
     ("marlin_dense_u8_m8_k128_n64_t128_s3_sk4", 128, 64, 128, True, 1, FAST_DECODE_STAGES),
 ]
 
+# Wave P1b: 3-stage SM80 M=9..48 multi-CTA batch-decode tiles:
+#   - k64_n128_t128_s3: 2-4 CTAs/SM zero-lock N/128 grid for qsa_qkv_idx (109) & qkvz (128)
+#   - k128_n64_t128_s3_sk4: 2-4 CTAs/SM coalesced Split-K=4 (160 CTAs) for gdn_out/qsa_out/mtp.fc
+# (name, thread_k, thread_n, threads, m_block_size_8, thread_m_blocks, stages)
+BATCH_DECODE_GEMM_CONFIGS = [
+    ("marlin_dense_u8_m16_k64_n128_t128_s3", 64, 128, 128, False, 1, FAST_DECODE_STAGES),
+    ("marlin_dense_u8_m32_k64_n128_t128_s3", 64, 128, 128, False, 2, FAST_DECODE_STAGES),
+    ("marlin_dense_u8_m48_k64_n128_t128_s3", 64, 128, 128, False, 3, FAST_DECODE_STAGES),
+    ("marlin_dense_u8_m16_k128_n64_t128_s3_sk4", 128, 64, 128, False, 1, FAST_DECODE_STAGES),
+    ("marlin_dense_u8_m32_k128_n64_t128_s3_sk4", 128, 64, 128, False, 2, FAST_DECODE_STAGES),
+    ("marlin_dense_u8_m48_k128_n64_t128_s3_sk4", 128, 64, 128, False, 3, FAST_DECODE_STAGES),
+]
+
 QUANTIZE_BF16_ROWS = "marlin_dense_quantize_bf16_rows"
+DEQUANT_BF16 = "marlin_dense_dequant_bf16_cuda"
 PREPROCESS_CONFIGS = [
     (
         "marlin_dense_pack_u8",
@@ -138,6 +152,14 @@ PREPROCESS_CONFIGS = [
         4,
         0,
         "(N, 1, 1)",
+    ),
+    (
+        DEQUANT_BF16,
+        [("b_q_weight", "*u8"), ("scales", "*bf16"), ("output", "*bf16"),
+         ("size_n", "i32"), ("size_k", "i32"), ("size_n_padded", "i32")],
+        4,
+        0,
+        "(1, 1, 1)",
     ),
 ]
 
@@ -212,6 +234,7 @@ def build_marlin_dense(out: Path, nvcc: str | None = None) -> dict[str, Any]:
         + list(FAST_DECODE_GEMM_CONFIGS)
         + list(N32_DECODE_GEMM_CONFIGS)
         + list(SK4_DECODE_GEMM_CONFIGS)
+        + list(BATCH_DECODE_GEMM_CONFIGS)
     )
     for name, thread_k, thread_n, threads, m8, m_blocks, stages in all_gemm_configs:
         entry = kernel_entry(

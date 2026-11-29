@@ -16,12 +16,12 @@ use sm80_runtime::executor::perf::{
 };
 use sm80_runtime::executor::replay::{ReplayEnvelope, ReplayOptions, run_capture_replay};
 use sm80_runtime::executor::{
-    DEFAULT_MAX_DECODE_TOKENS, ExecutorOptions, GdnKernels, GemmBackend, GemmFamily, HC_CUDA_MAX_M,
-    HcKernels, Int8ProjectionFamily, Layer0Executor, MAX_EXTENDED_TOKENS, MAX_LARGE_STEP_TOKENS,
-    MAX_STEP_TOKENS, MAX_TOKENS, MOE_TUNE_M, MarlinDenseTiles, MoeAlign, MoeBackend,
-    MoeTuningRouting, QsaDecodeCudaSplits, QwenHcCudaMode, QwenMoeBlockSize, SkinnyBf16Mode,
-    SmallGemm, StepTiming, W8A16_TUNE_M, W8a16Backend, compare::verdict, open_host_tensors,
-    pp_layer_ranges, validate_marlin_dense_decode_config,
+    DEFAULT_MAX_DECODE_TOKENS, ExecutorOptions, GdnKernels, GemmBackend, GemmFamily,
+    HC_CUDA_DEFAULT_MAX_M, HC_CUDA_MAX_M, HcKernels, Int8ProjectionFamily, Layer0Executor,
+    MAX_EXTENDED_TOKENS, MAX_LARGE_STEP_TOKENS, MAX_STEP_TOKENS, MAX_TOKENS, MOE_TUNE_M,
+    MarlinDenseTiles, MoeAlign, MoeBackend, MoeTuningRouting, QsaDecodeCudaSplits, QwenHcCudaMode,
+    QwenMoeBlockSize, SkinnyBf16Mode, SmallGemm, StepTiming, W8A16_TUNE_M, W8a16Backend,
+    compare::verdict, open_host_tensors, pp_layer_ranges, validate_marlin_dense_decode_config,
 };
 
 enum Mode {
@@ -99,8 +99,8 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!(
-                "usage:\n  layer0-run --package FILE.qep --kernels DIR --perf-step [--perf-inputs zero|random] [--perf-tokens 1..4096] [--max-step-tokens 80..4096] [--perf-requests 1..16] [--perf-warmup N] [--bench N] [--timing-json FILE] [--device N] [RANGE] [GEMM]\n    synthetic generation steps with per-family GPU breakdown (docs/perf-step.md); eager forces --kernel-timing, --cuda-graph times whole-step replay without per-kernel events;\n    --perf-tokens above 5 runs a single-request generation prefill chunk (the --prefill-chunk step), not a decode step; --cuda-graph accepts only 1..=5 because prefill is always eager;\n    --max-step-tokens N (80..=4096, default 80) opt-in scales prefill/flat-row scratch for chunks > 80 with zero extra VRAM at default;\n    --perf-requests N steps N requests of --perf-tokens (<= 5) rows each together (a batched decode/verify step)\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--compare-eager] [--compare-hc-legacy] [--dump-worst DIR] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --replay ENVELOPE.json|none [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--dump-worst DIR] [RANGE] [GEMM]\n    replays the whole capture from position 0 (chained and isolated, every layer) against tools/compare_range.py's envelope\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  layer0-run --package FILE.qep --kernels DIR --tune-moe OUT.json --capture DIR [--step decode_000003] [--device N] [--bench REPS] [RANGE]\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\n  --cuda-graph captures each fixed-shape step bucket into a CUDA graph on first use and replays it with one cuGraphLaunch in perf-step, E1, capture-step and replay modes (default off; cannot combine with --kernel-timing).\n  --fast-draft-sampling enables split-V CUDA top-64, pipelined async D2H, and graphed uneven MTP drafter steps (--topk-cuda-kernels DIR defaults to DIR/../topk_cuda; default off).\n  --mtp-fc-w8a16 quantizes MTP input fusion weights (fc_embedding/fc_hidden) to Marlin dense W8A16 and drops BF16 copies (requires --w8a16-backend marlin; default off).\n  --mtp-fc-overlap overlaps Layer 48 mtp.fc_embedding/fc_hidden on moe_aux stream with dedicated secondary Marlin locks/c_tmp (~385 KiB on drafter; Wave D8; requires --mtp-fc-w8a16 and --moe-zero-copy-overlap; default off).\n  --mtp-single-graph enables single-graph chained MTP drafting with on-device link/sampling (requires --cuda-graph and --fast-draft-sampling; default off).\n  --mtp-reuse-qsa-selection reuses absorb's final-row QSA top-512 block selection across Layer 48 chained MTP steps when visible blocks > 512 (Wave D3; requires --mtp-single-graph; 0 B extra VRAM; default off).\n  --final-head runs the final HC mixer + lm_head + device argmax after the last layer (rank-1 packages with head tensors; docs/rank1.md).\n  --compare-eager (capture-step mode only) runs the step on eager and graph executors in lockstep and requires bit-identical outputs incl. at least two replayed steps.\n  --compare-hc-legacy (capture-step mode only) runs legacy and fused-exact AOT executors on identical inputs and requires bit-identical outputs.\n  --dump-worst DIR (capture-step and replay modes) writes DIR/worst.json: the largest-error elements per output (--dump-worst-top N, default 16) plus per-token router evidence for expert-set mismatches and over-limit MoE outputs; summarize with tools/explain_replay_dump.py.\nRANGE: [--layers 0..4|0..=3|0-3|N | --pp-split S] [--checkpoint-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --pp-split S selects layers 0..S-1, or S..47 with --final-head (2..=47; cannot combine with --layers);\n  --checkpoint-dir holds the checkpoint's PLE shards and by-reference weights; --ple-dir is an alias;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --qsa-decode-fast enables direct-page packed-5 QSA decode scoring, direct-page split-K attention, and 4096-block score bucketing (opt-in; requires a `--decode-fast` QSA pack);\n  --qsa-prep-overlap overlaps decode qsa_qk_norm_rope_cache and qsa_index_prep on the secondary stream (Wave Q23b; 0 B extra VRAM; default off);\n  --qsa-prefill-fast enables raw SM80 CUDA Tensor-Core QSA prefill attention with wave-balanced split-K (opt-in; --qsa-prefill-cuda-kernels defaults to DIR/../qsa_prefill_cuda);\n  --qsa-decode-cuda enables raw SM80 CUDA Tensor-Core QSA decode attention at max_position >= 4096 reusing the qsa_prefill_cuda cubin with static graph-safe split-K (opt-in; --qsa-decode-cuda-splits auto|1|2|4|8|16|32, default auto; --qsa-prefill-cuda-kernels defaults to DIR/../qsa_prefill_cuda);\n  --qsa-decode-splits-v2 enables balanced deep-context QSA decode split-K (M=1 -> 32, 2<=M<=8 -> 16; Wave D3; requires --qsa-decode-cuda; 0 B extra VRAM; default off);\n  --qsa-coarse-graph-buckets enables 2-tier coarse QSA decode graph buckets (<=20480 blocks single-CTA select, >20480 max_context/4 split select; Wave D3; 0 B extra VRAM; default off);\n  --qsa-scores-cuda enables raw SM80 CUDA BF16 Tensor-Core tiled QSA prefill index scoring with zero extra VRAM (opt-in; --qsa-scores-cuda-kernels defaults to DIR/../qsa_scores_cuda);\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nHC: [--hc-kernels legacy|fused-elementwise|fused-exact] [--qwen-hc-cuda off|bf16|w8a16] [--qwen-hc-cuda-kernels DIR] [--qwen-hc-cuda-max-m 1..=16] [--qwen-hc-up-repacked] [--qwen-hc-cuda-v5] selects the HC elementwise sequence (default legacy; projections unchanged; fused-exact fuses exact combine+RMS and covers prefill chunks to M=80; fused-elementwise stays at M<=5; --qwen-hc-cuda replaces fused-exact HC with SM80 CUDA kernels for M<=max_m (default 16) and hc_combine_norm_cuda for all M, defaulting to DIR/../hc_cuda; --qwen-hc-up-repacked enables Wave Q26-up load-time MMA repack for W8A16 hc_up with 0 B extra steady-state VRAM; --qwen-hc-cuda-v5 enables Wave D6 stream-fused combine_norm+hc_down + repacked W_down_q + vectorized hc_up_v2).\nGDN: [--gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill|cuda-warp|cuda-hybrid|cuda-chunk] [--gdn-decode-fast] [--gdn-fused-norm] [--gdn-cuda-kernels DIR] [--gdn-chunk-cuda-kernels DIR] selects exact fusion (fused-batch uses smaller recurrent value tiles) for decode, chunked WY recurrence for prefill chunks above 5, raw-CUDA warp-private-row recurrence for both, cuda-hybrid (Triton WY prefill + CUDA warp decode), or cuda-chunk (SM80 CUDA BF16 Tensor-Core Chunk-64 WY prefill >=64 + CUDA warp tail/decode) (default legacy; --gdn-decode-fast fuses split_ba + conv_prepare into gdn_conv_prepare_ba_cuda on decode and replaces Triton gdn_gated_rms_norm with gdn_gated_rms_norm_cuda, requiring cuda-warp|cuda-hybrid|cuda-chunk, 0 B extra VRAM; --gdn-fused-norm fuses GDN decode gated RMSNorm into gdn_recurrent_warp_k8_fused_norm; --gdn-cuda-kernels defaults to DIR/../gdn_cuda, --gdn-chunk-cuda-kernels defaults to DIR/../gdn_chunk_cuda).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--cublaslt-autotune-startup] [--cublaslt-tuning TABLE.json] [--save-cublaslt-tuning TABLE.json] [--gemm-triton-ops LIST] [--small-gemm cublas|fused|triton] [--w8a16-tuning TABLE.json] [--moe-tuning TABLE.json] [--moe-backend triton|marlin|marlin-hybrid] [--moe-align legacy|warp] [--marlin-kernels DIR] [--marlin-moe-fast] [--marlin-moe-fast-kernels DIR] [--marlin-moe-fast-config NAME] [--w8a16-backend triton|marlin] [--marlin-dense-kernels DIR] [--marlin-dense-tiles narrow|wide] [--marlin-dense-fast-decode] [--marlin-dense-decode-config auto|NAME] [--marlin-dense-sk4-decode] [--shared-int8] [--fast-pipeline-stage] [--fast-ple-stage] [--moe-zero-copy-overlap] [--router-cuda-kernels DIR]\n  --moe-backend selects routed experts (default triton; marlin-hybrid keeps both layouts: Marlin for M>=2, Triton for M==1); --marlin-kernels defaults to DIR/../marlin_moe.\n  --marlin-moe-fast enables the Unit P11 SM80 Marlin NVFP4 MoE fast kernel set (contiguous expert-grouped part1, par_id skip, 3-stage/N=256 tiles; zero extra VRAM; default off); --marlin-moe-fast-kernels defaults to DIR/../marlin_moe_fast; --marlin-moe-fast-config selects auto or an explicit fast kernel symbol.\n  --w8a16-backend marlin runs the int8 qkvz projection (and W8A16 draft head) on dense Marlin in <=16-row calls (larger M splits; default triton); --marlin-dense-kernels defaults to DIR/../marlin_dense.\n  --marlin-dense-tiles wide serves Marlin calls above 16 rows on 32/48/64-row tiles (upstream marlin_mm split: M=40 one call, M=80 64+16; default narrow, docs/prefill-throughput.md §3).\n  --marlin-dense-fast-decode enables Wave Q18 multi-CTA high-occupancy SM80 M<=8 dense Marlin decode tiles with exact shared memory (requires --w8a16-backend marlin; default off); --marlin-dense-decode-config selects auto or an explicit m8 kernel symbol.\n  --marlin-dense-sk4-decode enables Wave D8 coalesced N=64 parallel self-cleaning Split-K=4 3-stage SM80 m8 decode tile (160 CTAs for N=2560; requires --w8a16-backend marlin; 0 B extra VRAM; default off).\n  --shared-int8 runs the shared expert through load-time int8 W8A16 GEMV copies at M<=5 (opt-in; changes numerics; docs/kernels-moe.md).\n  --fast-pipeline-stage enables fused PLE gather+dequant, zero-waste staging/H2D elision, overlapped host staging, parallel rank-0 commit, and persistent device-1 worker (opt-in; bit-exact).\n  --fast-ple-stage enables the Unit P26 parallel PLE+embedding host staging pool, x86_64 L1 software prefetching, and skips per-row madvise(MADV_WILLNEED) syscalls (opt-in; bit-exact; default off).\n  --moe-zero-copy-overlap eliminates strided D2D split copies, uses the 1-warp CUDA router when router_cuda is loaded, and overlaps the shared expert on a secondary CUDA stream (opt-in); --router-cuda-kernels defaults to DIR/../router_cuda when present.\n\
-  --qwen-fused-router-align fuses decode router_top10_cuda + marlin_moe_align8 into router_top10_align8_fused_e512_k10 at M<=16 (requires --moe-zero-copy-overlap and --moe-backend marlin; default off).\n  --qwen-router-align-v2 enables Wave D9 (Q49) fused no-512-exp/div router_top10_align8_m8_v2_e512_k10 + vectorized uint4 moe_reduce_shared_gate_strided_bf16_v2 at 1<=M<=8 (requires --moe-zero-copy-overlap and --moe-backend marlin; 0 B extra VRAM; default off).\n  --qwen-moe-fused-swiglu fuses uncapped SiLU-and-mul into Marlin NVFP4 W13 epilogue via load-time interleaved repack and reclaims gate_up VRAM (requires --moe-backend marlin and --marlin-moe-fast with auto tile selection; default off).\n  --qwen-moe-m8-grid4 launches M8 Marlin NVFP4 W13 decode (K>=2560) at 4 CTAs/SM while keeping W2 at 3 CTAs/SM (Wave Q23a; requires --marlin-moe-fast; 0 B extra VRAM; default off).\n  --qwen-moe-m8-dp uses persistent zero-lock DP M8 Marlin NVFP4 tiles at M<=8 (t32_n64 at M=1, t64_n128 at 2<=M<=8; Wave D1/Q41; requires --marlin-moe-fast; 0 B extra VRAM; default off).\n  --qwen-moe-w2-dp uses persistent zero-lock DP t32_n64 M8 Marlin NVFP4 tiles ONLY on W2 (K<=640, pairs<=80) and M==1 Layer 48 (pairs<=10), keeping target M=2..8 W13 on n256_t128_s3 (Wave D10a/Q50; requires --marlin-moe-fast; 0 B extra VRAM; default off).\n  --fast-argmax-cuda uses multi-CTA Split-V CUDA argmax (lm_argmax_split_cuda/lm_argmax_merge_cuda) and fused mtp_chain_step_link_v4_cuda hidden norm (Wave D10b/Q50; requires --fast-draft-sampling; 0 B extra VRAM; default off).\n  --fast-presence-topk20 enables Wave D12 GPU presence-penalty bitmask in lm_topk20_penalized_split_cuda/lm_topk20_penalized_merge_cuda for solo Rank-1 top_k<=20 presence-only sampling (requires --fast-draft-sampling; ~31 KiB VRAM when active; default off).\n  --gdn-fused-norm fuses GDN decode gated RMSNorm into gdn_recurrent_warp_k8_fused_norm (Wave D10c/Q50; requires --gdn-decode-fast; default off).\n  --qwen-fused-mlp-tc uses zero-global-split-K SM80 Tensor-Core BF16 GEMM (bf16_gemm_tc_m8) for fused_mlp ([1800, 2560] at M=1..8; Wave D7/Q47; requires --small-gemm fused and --gemm cublas; --small-gemm-cuda-kernels DIR defaults to DIR/../small_gemm_cuda; 0 B extra VRAM; default off).\n  --gemm-triton-ops LIST routes those BF16 GEMM families to Triton under --gemm cublas (comma list of hc,router,shared,qsa,gdn,ple,final or all; default none).\n  --small-gemm cublas|fused|triton selects small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md).\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --cublaslt-autotune-startup runs Unit P23 startup-only cuBLASLt BF16 GEMM autotuning across fixed model shapes (zero mid-request tuning; requires --gemm cublas; default off).\n  --cublaslt-tuning TABLE.json loads and validates pre-tuned cuBLASLt BF16 GEMM algorithms at startup (requires --gemm cublas).\n  --save-cublaslt-tuning TABLE.json saves tuned cuBLASLt BF16 GEMM algorithms after startup autotuning (requires --cublaslt-autotune-startup).\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table.\n  --tune-moe times every NVFP4 variant at M in {MOE_TUNE_M:?} (REPS default 50) and writes the table."
+                "usage:\n  layer0-run --package FILE.qep --kernels DIR --perf-step [--perf-inputs zero|random] [--perf-tokens 1..4096] [--max-step-tokens 80..4096] [--perf-requests 1..16] [--perf-warmup N] [--bench N] [--timing-json FILE] [--device N] [RANGE] [GEMM]\n    synthetic generation steps with per-family GPU breakdown (docs/perf-step.md); eager forces --kernel-timing, --cuda-graph times whole-step replay without per-kernel events;\n    --perf-tokens above 5 runs a single-request generation prefill chunk (the --prefill-chunk step), not a decode step; --cuda-graph accepts only 1..=5 because prefill is always eager;\n    --max-step-tokens N (80..=4096, default 80) opt-in scales prefill/flat-row scratch for chunks > 80 with zero extra VRAM at default;\n    --perf-requests N steps N requests of --perf-tokens (<= 5) rows each together (a batched decode/verify step)\n  layer0-run --package FILE.qep --kernels DIR --input INPUT.npz --expected EXPECTED.npz [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --step decode_000003 [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--compare-eager] [--compare-hc-legacy] [--dump-worst DIR] [RANGE] [GEMM]\n  layer0-run --package FILE.qep --kernels DIR --capture DIR --replay ENVELOPE.json|none [--device N] [--bench N] [--timing-json FILE] [--kernel-timing] [--cuda-graph] [--dump-worst DIR] [RANGE] [GEMM]\n    replays the whole capture from position 0 (chained and isolated, every layer) against tools/compare_range.py's envelope\n  layer0-run --package FILE.qep --kernels DIR --tune OUT.json [--device N] [--bench REPS] [RANGE]\n  layer0-run --package FILE.qep --kernels DIR --tune-moe OUT.json --capture DIR [--step decode_000003] [--device N] [--bench REPS] [RANGE]\n  --kernel-timing adds a CUDA event pair around every kernel for per-kernel GPU times (inflates host enqueue).\n  --cuda-graph captures each fixed-shape step bucket into a CUDA graph on first use and replays it with one cuGraphLaunch in perf-step, E1, capture-step and replay modes (default off; cannot combine with --kernel-timing).\n  --fast-draft-sampling enables split-V CUDA top-64, pipelined async D2H, and graphed uneven MTP drafter steps (--topk-cuda-kernels DIR defaults to DIR/../topk_cuda; default off).\n  --mtp-fc-w8a16 quantizes MTP input fusion weights (fc_embedding/fc_hidden) to Marlin dense W8A16 and drops BF16 copies (requires --w8a16-backend marlin; default off).\n  --mtp-fc-overlap overlaps Layer 48 mtp.fc_embedding/fc_hidden on moe_aux stream with dedicated secondary Marlin locks/c_tmp (~385 KiB on drafter; Wave D8; requires --mtp-fc-w8a16 and --moe-zero-copy-overlap; default off).\n  --mtp-single-graph enables single-graph chained MTP drafting with on-device link/sampling (requires --cuda-graph and --fast-draft-sampling; default off).\n  --mtp-reuse-qsa-selection reuses absorb's final-row QSA top-512 block selection across Layer 48 chained MTP steps when visible blocks > 512 (Wave D3; requires --mtp-single-graph; 0 B extra VRAM; default off).\n  --final-head runs the final HC mixer + lm_head + device argmax after the last layer (rank-1 packages with head tensors; docs/rank1.md).\n  --compare-eager (capture-step mode only) runs the step on eager and graph executors in lockstep and requires bit-identical outputs incl. at least two replayed steps.\n  --compare-hc-legacy (capture-step mode only) runs legacy and fused-exact AOT executors on identical inputs and requires bit-identical outputs.\n  --dump-worst DIR (capture-step and replay modes) writes DIR/worst.json: the largest-error elements per output (--dump-worst-top N, default 16) plus per-token router evidence for expert-set mismatches and over-limit MoE outputs; summarize with tools/explain_replay_dump.py.\nRANGE: [--layers 0..4|0..=3|0-3|N | --pp-split S] [--checkpoint-dir DIR] [--qsa-kernels DIR] [--max-context N]\n  --layers runs a contiguous subset of the package's layers (default: all of them);\n  --pp-split S selects layers 0..S-1, or S..47 with --final-head (2..=47; cannot combine with --layers);\n  --checkpoint-dir holds the checkpoint's PLE shards and by-reference weights; --ple-dir is an alias;\n  --qsa-kernels is a `build_kernels.py --set qsa` directory, required when a run includes a QSA layer;\n  --qsa-decode-fast enables direct-page packed-5 QSA decode scoring, direct-page split-K attention, and 4096-block score bucketing (opt-in; requires a `--decode-fast` QSA pack);\n  --qsa-prep-overlap overlaps decode qsa_qk_norm_rope_cache and qsa_index_prep on the secondary stream (Wave Q23b; 0 B extra VRAM; default off);\n  --qsa-prep-overlap-prefill overlaps prefill qsa_qk_norm_rope_cache and qsa_index_prep (WRITE_RING=False prefill spec) on the secondary stream (Wave P3; 0 B extra VRAM; default off);\n  --qsa-prefill-fast enables raw SM80 CUDA Tensor-Core QSA prefill attention with wave-balanced split-K (opt-in; --qsa-prefill-cuda-kernels defaults to DIR/../qsa_prefill_cuda);\n  --qsa-decode-cuda enables raw SM80 CUDA Tensor-Core QSA decode attention at max_position >= 4096 reusing the qsa_prefill_cuda cubin with static graph-safe split-K (opt-in; --qsa-decode-cuda-splits auto|1|2|4|8|16|32, default auto; --qsa-prefill-cuda-kernels defaults to DIR/../qsa_prefill_cuda);\n  --qsa-decode-splits-v2 enables balanced deep-context QSA decode split-K (M=1 -> 32, 2<=M<=8 -> 16; Wave D3; requires --qsa-decode-cuda; 0 B extra VRAM; default off);\n  --qsa-coarse-graph-buckets enables 2-tier coarse QSA decode graph buckets (<=20480 blocks single-CTA select, >20480 max_context/4 split select; Wave D3; 0 B extra VRAM; default off);\n  --qsa-scores-cuda enables raw SM80 CUDA BF16 Tensor-Core tiled QSA prefill index scoring with zero extra VRAM (opt-in; --qsa-scores-cuda-kernels defaults to DIR/../qsa_scores_cuda);\n  --qsa-scores-prefill-m32 enables prefill BLOCK_M=32 QSA index scoring (qsa_index_scores_m32_cuda for tokens>=32; Wave P3; requires --qsa-scores-cuda; 0 B extra VRAM; default off);\n  --max-context is the per-request QSA cache capacity in positions (multiple of 64, default 4096).\nHC: [--hc-kernels legacy|fused-elementwise|fused-exact] [--qwen-hc-cuda off|bf16|w8a16] [--qwen-hc-cuda-kernels DIR] [--qwen-hc-cuda-max-m 1..=64] [--qwen-hc-up-repacked] [--qwen-hc-cuda-v5] [--qwen-skip-prefill-final-hc] selects the HC elementwise sequence (default legacy; projections unchanged; fused-exact fuses exact combine+RMS and covers prefill chunks to M=80; fused-elementwise stays at M<=5; --qwen-hc-cuda replaces fused-exact HC with SM80 CUDA kernels for M<=max_m (default 16; 17..=64 uses Wave P3 v6 m64 kernels and requires w8a16 + --qwen-hc-cuda-v5) and hc_combine_norm_cuda for all M, defaulting to DIR/../hc_cuda; --qwen-hc-up-repacked enables Wave Q26-up load-time MMA repack for W8A16 hc_up with 0 B extra steady-state VRAM; --qwen-hc-cuda-v5 enables Wave D6 stream-fused combine_norm+hc_down + repacked W_down_q + vectorized hc_up_v2; --qwen-skip-prefill-final-hc skips wasted FinalHC mixer on non-final prefill chunks and slices FinalHC to last rows on final prefill chunks, requiring --qwen-prefill-last-logits).\nGDN: [--gdn-kernels legacy|fused-exact|fused-batch|chunk-prefill|cuda-warp|cuda-hybrid|cuda-chunk] [--gdn-decode-fast] [--gdn-fused-norm] [--gdn-cuda-kernels DIR] [--gdn-chunk-cuda-kernels DIR] selects exact fusion (fused-batch uses smaller recurrent value tiles) for decode, chunked WY recurrence for prefill chunks above 5, raw-CUDA warp-private-row recurrence for both, cuda-hybrid (Triton WY prefill + CUDA warp decode), or cuda-chunk (SM80 CUDA BF16 Tensor-Core Chunk-64 WY prefill >=64 + CUDA warp tail/decode) (default legacy; --gdn-decode-fast fuses split_ba + conv_prepare into gdn_conv_prepare_ba_cuda on decode and replaces Triton gdn_gated_rms_norm with gdn_gated_rms_norm_cuda, requiring cuda-warp|cuda-hybrid|cuda-chunk, 0 B extra VRAM; --gdn-fused-norm fuses GDN decode gated RMSNorm into gdn_recurrent_warp_k8_fused_norm; --gdn-cuda-kernels defaults to DIR/../gdn_cuda, --gdn-chunk-cuda-kernels defaults to DIR/../gdn_chunk_cuda).\nGEMM: [--gemm triton|cublas] [--cublaslt LIBRARY] [--cublaslt-autotune-startup] [--cublaslt-tuning TABLE.json] [--save-cublaslt-tuning TABLE.json] [--gemm-triton-ops LIST] [--small-gemm cublas|fused|triton] [--w8a16-tuning TABLE.json] [--moe-tuning TABLE.json] [--moe-backend triton|marlin|marlin-hybrid] [--moe-align legacy|warp] [--marlin-kernels DIR] [--marlin-moe-fast] [--marlin-moe-fast-kernels DIR] [--marlin-moe-fast-config NAME] [--w8a16-backend triton|marlin] [--marlin-dense-kernels DIR] [--marlin-dense-tiles narrow|wide] [--marlin-dense-fast-decode] [--marlin-dense-decode-config auto|NAME] [--marlin-dense-sk4-decode] [--marlin-dense-dequant-cublas] [--marlin-dense-batch-decode] [--shared-int8] [--fast-pipeline-stage] [--fast-ple-stage] [--moe-zero-copy-overlap] [--router-cuda-kernels DIR]\n  --moe-backend selects routed experts (default triton; marlin-hybrid keeps both layouts: Marlin for M>=2, Triton for M==1); --marlin-kernels defaults to DIR/../marlin_moe.\n  --marlin-moe-fast enables the Unit P11 SM80 Marlin NVFP4 MoE fast kernel set (contiguous expert-grouped part1, par_id skip, 3-stage/N=256 tiles; zero extra VRAM; default off); --marlin-moe-fast-kernels defaults to DIR/../marlin_moe_fast; --marlin-moe-fast-config selects auto or an explicit fast kernel symbol.\n  --w8a16-backend marlin runs the int8 qkvz projection (and W8A16 draft head) on dense Marlin in <=16-row calls (larger M splits; default triton); --marlin-dense-kernels defaults to DIR/../marlin_dense.\n  --marlin-dense-tiles wide serves Marlin calls above 16 rows on 32/48/64-row tiles (upstream marlin_mm split: M=40 one call, M=80 64+16; default narrow, docs/prefill-throughput.md §3).\n  --marlin-dense-fast-decode enables Wave Q18 multi-CTA high-occupancy SM80 M<=8 dense Marlin decode tiles with exact shared memory (requires --w8a16-backend marlin; default off); --marlin-dense-decode-config selects auto or an explicit m8 kernel symbol.\n  --marlin-dense-sk4-decode enables Wave D8 coalesced N=64 parallel self-cleaning Split-K=4 3-stage SM80 m8 decode tile (160 CTAs for N=2560; requires --w8a16-backend marlin; 0 B extra VRAM; default off).\n  --marlin-dense-dequant-cublas enables Wave P1a prefill (M>=512) lossless .marlin->BF16 dequantization + cuBLASLt BF16 GEMM (+80 MiB reusable scratch; never dequants lm_head/draft_head; requires --w8a16-backend marlin --gemm cublas; default off).\n  --marlin-dense-batch-decode enables Wave P1b M=9..64 multi-CTA occupancy + Split-K=4 3-stage SM80 batch-decode tiles with exact shared memory (leaves M<=8 and M>64 untouched; requires --w8a16-backend marlin; 0 B extra VRAM; default off).\n  --shared-int8 runs the shared expert through load-time int8 W8A16 GEMV copies at M<=5 (opt-in; changes numerics; docs/kernels-moe.md).\n  --fast-pipeline-stage enables fused PLE gather+dequant, zero-waste staging/H2D elision, overlapped host staging, parallel rank-0 commit, and persistent device-1 worker (opt-in; bit-exact).\n  --fast-ple-stage enables the Unit P26 parallel PLE+embedding host staging pool, x86_64 L1 software prefetching, and skips per-row madvise(MADV_WILLNEED) syscalls (opt-in; bit-exact; default off).\n  --moe-zero-copy-overlap eliminates strided D2D split copies, uses the 1-warp CUDA router when router_cuda is loaded, and overlaps the shared expert on a secondary CUDA stream (opt-in); --router-cuda-kernels defaults to DIR/../router_cuda when present.\n\
+  --qwen-fused-router-align fuses decode router_top10_cuda + marlin_moe_align8 into router_top10_align8_fused_e512_k10 at M<=16 (requires --moe-zero-copy-overlap and --moe-backend marlin; default off).\n  --qwen-router-align-v2 enables Wave D9 (Q49) fused no-512-exp/div router_top10_align8_m8_v2_e512_k10 + vectorized uint4 moe_reduce_shared_gate_strided_bf16_v2 at 1<=M<=8 (requires --moe-zero-copy-overlap and --moe-backend marlin; 0 B extra VRAM; default off).\n  --qwen-moe-reduce-v2-all-m lifts the M<=8 cap on moe_reduce_shared_gate_strided_bf16_v2 to all M=1..4096 (Wave P3; requires --moe-zero-copy-overlap; 0 B extra VRAM; default off).\n  --qwen-moe-fused-swiglu fuses uncapped SiLU-and-mul into Marlin NVFP4 W13 epilogue via load-time interleaved repack and reclaims gate_up VRAM (requires --moe-backend marlin and --marlin-moe-fast with auto tile selection; default off).\n  --qwen-moe-m8-grid4 launches M8 Marlin NVFP4 W13 decode (K>=2560) at 4 CTAs/SM while keeping W2 at 3 CTAs/SM (Wave Q23a; requires --marlin-moe-fast; 0 B extra VRAM; default off).\n  --qwen-moe-m8-dp uses persistent zero-lock DP M8 Marlin NVFP4 tiles at M<=8 (t32_n64 at M=1, t64_n128 at 2<=M<=8; Wave D1/Q41; requires --marlin-moe-fast; 0 B extra VRAM; default off).\n  --qwen-moe-w2-dp uses persistent zero-lock DP t32_n64 M8 Marlin NVFP4 tiles ONLY on W2 (K<=640, pairs<=80) and M==1 Layer 48 (pairs<=10), keeping target M=2..8 W13 on n256_t128_s3 (Wave D10a/Q50; requires --marlin-moe-fast; 0 B extra VRAM; default off).\n  --qwen-moe-w2-dp-batch lifts the --qwen-moe-w2-dp pairs cap from 80 to 640 (M<=64 W2 zero-lock DP; Wave P3; requires --qwen-moe-w2-dp; 0 B extra VRAM; default off).\n  --qwen-fast-moe-align-decode allows marlin_moe_align8_fast_e512_k10 for 9<=M<=80 decode/batched steps (Wave P3; requires Marlin MoE; 0 B extra VRAM; default off).\n  --fast-argmax-cuda uses multi-CTA Split-V CUDA argmax (lm_argmax_split_cuda/lm_argmax_merge_cuda) and fused mtp_chain_step_link_v4_cuda hidden norm (Wave D10b/Q50; requires --fast-draft-sampling; 0 B extra VRAM; default off).\n  --fast-presence-topk20 enables Wave D12 GPU presence-penalty bitmask in lm_topk20_penalized_split_cuda/lm_topk20_penalized_merge_cuda for solo Rank-1 top_k<=20 presence-only sampling (requires --fast-draft-sampling; ~31 KiB VRAM when active; default off).\n  --gdn-fused-norm fuses GDN decode gated RMSNorm into gdn_recurrent_warp_k8_fused_norm (Wave D10c/Q50; requires --gdn-decode-fast; default off).\n  --gdn-prefill-conv-fused fuses prefill GDN conv1d+SiLU+final_state+q/k/v+ba into gdn_conv_prepare_ba_prefill_cuda (Wave P5a; requires --gdn-kernels cuda-chunk; 0 B extra VRAM; default off).\n  --gdn-prefill-norm-cuda dispatches gdn_gated_rms_norm_cuda on prefill steps (Wave P5c; requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off).\n  --qwen-hc-gated-mix-cuda uses vectorized uint4 hc_gated_mix_chunks_cuda on prefill M>qwen_hc_cuda_max_m (Wave P5b; requires --qwen-hc-cuda bf16|w8a16; 0 B extra VRAM; default off).\n  --qwen-fused-mlp-tc uses zero-global-split-K SM80 Tensor-Core BF16 GEMM (bf16_gemm_tc_m8) for fused_mlp ([1800, 2560] at M=1..8; Wave D7/Q47; requires --small-gemm fused and --gemm cublas; --small-gemm-cuda-kernels DIR defaults to DIR/../small_gemm_cuda; 0 B extra VRAM; default off).\n  --gemm-triton-ops LIST routes those BF16 GEMM families to Triton under --gemm cublas (comma list of hc,router,shared,qsa,gdn,ple,final or all; default none).\n  --small-gemm cublas|fused|triton selects small decode-size BF16 GEMM routing (default cublas; docs/small-gemm.md).\n  --gemm cublas loads libcublasLt from --cublaslt, else libcublasLt.so.13/.12 via LD_LIBRARY_PATH;\n  --cublaslt is ignored with --gemm triton.\n  --cublaslt-autotune-startup runs Unit P23 startup-only cuBLASLt BF16 GEMM autotuning across fixed model shapes (zero mid-request tuning; requires --gemm cublas; default off).\n  --cublaslt-tuning TABLE.json loads and validates pre-tuned cuBLASLt BF16 GEMM algorithms at startup (requires --gemm cublas).\n  --save-cublaslt-tuning TABLE.json saves tuned cuBLASLt BF16 GEMM algorithms after startup autotuning (requires --cublaslt-autotune-startup).\n  --tune times every W8A16 variant at M in {W8A16_TUNE_M:?} (REPS default 50) and writes the table.\n  --tune-moe times every NVFP4 variant at M in {MOE_TUNE_M:?} (REPS default 50) and writes the table."
             );
             return Ok(None);
         }
@@ -164,12 +164,24 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.marlin_dense_sk4_decode = true;
             continue;
         }
+        if argument == "--marlin-dense-dequant-cublas" {
+            options.marlin_dense_dequant_cublas = true;
+            continue;
+        }
+        if argument == "--marlin-dense-batch-decode" {
+            options.marlin_dense_batch_decode = true;
+            continue;
+        }
         if argument == "--qsa-decode-fast" {
             options.qsa_decode_fast = true;
             continue;
         }
         if argument == "--qsa-prep-overlap" {
             options.qsa_prep_overlap = true;
+            continue;
+        }
+        if argument == "--qsa-prep-overlap-prefill" {
+            options.qsa_prep_overlap_prefill = true;
             continue;
         }
         if argument == "--fast-commit" {
@@ -208,6 +220,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.qsa_scores_cuda_decode = true;
             continue;
         }
+        if argument == "--qsa-scores-prefill-m32" {
+            options.qsa_scores_prefill_m32 = true;
+            continue;
+        }
         if argument == "--fast-draft-sampling" {
             options.fast_draft_sampling = true;
             continue;
@@ -220,6 +236,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.fast_presence_topk20 = true;
             continue;
         }
+        if argument == "--fast-batch-topk" {
+            options.fast_batch_topk = true;
+            continue;
+        }
         if argument == "--mtp-fc-w8a16" {
             options.mtp_fc_w8a16 = true;
             continue;
@@ -230,6 +250,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
         }
         if argument == "--mtp-single-graph" {
             options.mtp_single_graph = true;
+            continue;
+        }
+        if argument == "--mtp-batch-fast" {
+            options.mtp_batch_fast = true;
             continue;
         }
         if argument == "--mtp-reuse-qsa-selection" {
@@ -260,8 +284,16 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.qwen_moe_w2_dp = true;
             continue;
         }
+        if argument == "--qwen-moe-w2-dp-batch" {
+            options.qwen_moe_w2_dp_batch = true;
+            continue;
+        }
         if argument == "--qwen-fast-moe-align" {
             options.qwen_fast_moe_align = true;
+            continue;
+        }
+        if argument == "--qwen-fast-moe-align-decode" {
+            options.qwen_fast_moe_align_decode = true;
             continue;
         }
         if argument == "--qwen-fused-router-align" {
@@ -276,6 +308,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.qwen_router_align_v2 = true;
             continue;
         }
+        if argument == "--qwen-moe-reduce-v2-all-m" {
+            options.qwen_moe_reduce_v2_all_m = true;
+            continue;
+        }
         if argument == "--qwen-hc-up-repacked" {
             options.qwen_hc_up_repacked = true;
             continue;
@@ -284,8 +320,16 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.qwen_hc_cuda_v5 = true;
             continue;
         }
+        if argument == "--qwen-hc-gated-mix-cuda" {
+            options.qwen_hc_gated_mix_cuda = true;
+            continue;
+        }
         if argument == "--qwen-prefill-last-logits" {
             options.qwen_prefill_last_logits = true;
+            continue;
+        }
+        if argument == "--qwen-skip-prefill-final-hc" {
+            options.qwen_skip_prefill_final_hc = true;
             continue;
         }
         if argument == "--qwen-slim-scratch" {
@@ -302,6 +346,14 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
         }
         if argument == "--gdn-fused-norm" {
             options.gdn_fused_norm = true;
+            continue;
+        }
+        if argument == "--gdn-prefill-conv-fused" {
+            options.gdn_prefill_conv_fused = true;
+            continue;
+        }
+        if argument == "--gdn-prefill-norm-cuda" {
+            options.gdn_prefill_norm_cuda = true;
             continue;
         }
         let value = args
@@ -528,6 +580,17 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     if options.marlin_dense_sk4_decode && !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
         return Err("--marlin-dense-sk4-decode requires --w8a16-backend marlin".to_owned());
     }
+    if options.marlin_dense_batch_decode && !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
+        return Err("--marlin-dense-batch-decode requires --w8a16-backend marlin".to_owned());
+    }
+    if options.marlin_dense_dequant_cublas {
+        if !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
+            return Err("--marlin-dense-dequant-cublas requires --w8a16-backend marlin".to_owned());
+        }
+        if matches!(options.gemm, GemmBackend::Triton) {
+            return Err("--marlin-dense-dequant-cublas requires --gemm cublas".to_owned());
+        }
+    }
     if options.qwen_moe_m8_grid4 && !options.marlin_moe_fast {
         return Err("--qwen-moe-m8-grid4 requires --marlin-moe-fast".to_owned());
     }
@@ -555,6 +618,15 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             return Err("--qwen-moe-w2-dp requires --marlin-moe-fast-config auto".to_owned());
         }
     }
+    if options.qwen_moe_w2_dp_batch && !options.qwen_moe_w2_dp {
+        return Err("--qwen-moe-w2-dp-batch requires --qwen-moe-w2-dp".to_owned());
+    }
+    if options.qwen_fast_moe_align_decode && !options.moe_backend.uses_marlin() {
+        return Err(
+            "--qwen-fast-moe-align-decode requires --moe-backend marlin or marlin-hybrid"
+                .to_owned(),
+        );
+    }
     if options.qwen_moe_fused_swiglu {
         if !matches!(options.moe_backend, MoeBackend::Marlin) {
             return Err("--qwen-moe-fused-swiglu requires --moe-backend marlin".to_owned());
@@ -576,6 +648,7 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     let allow_router_cuda = options.moe_zero_copy_overlap
         || ((max_step > MAX_STEP_TOKENS
             || options.qwen_fast_moe_align
+            || options.qwen_fast_moe_align_decode
             || options.qwen_moe_block_size.max_block_size() > 8)
             && options.moe_backend.uses_marlin());
     if !allow_router_cuda && options.router_cuda_kernels.is_some() {
@@ -599,6 +672,12 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
         if !matches!(options.moe_backend, MoeBackend::Marlin) {
             return Err("--qwen-router-align-v2 requires --moe-backend marlin".to_owned());
         }
+    }
+    if options.qwen_moe_reduce_v2_all_m && !options.moe_zero_copy_overlap {
+        return Err("--qwen-moe-reduce-v2-all-m requires --moe-zero-copy-overlap".to_owned());
+    }
+    if options.qwen_skip_prefill_final_hc && !options.qwen_prefill_last_logits {
+        return Err("--qwen-skip-prefill-final-hc requires --qwen-prefill-last-logits".to_owned());
     }
     if options.qwen_shared_mlp_overlap {
         if !options.moe_zero_copy_overlap {
@@ -637,11 +716,21 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     if !options.qwen_hc_cuda.is_enabled() && qwen_hc_cuda_max_m_set {
         return Err("--qwen-hc-cuda-max-m requires --qwen-hc-cuda bf16 or w8a16".to_owned());
     }
+    if options.qwen_hc_cuda_max_m > HC_CUDA_DEFAULT_MAX_M
+        && (!options.qwen_hc_cuda.uses_w8a16() || !options.qwen_hc_cuda_v5)
+    {
+        return Err(format!(
+            "--qwen-hc-cuda-max-m > {HC_CUDA_DEFAULT_MAX_M} requires --qwen-hc-cuda w8a16 and --qwen-hc-cuda-v5"
+        ));
+    }
     if options.qwen_hc_up_repacked && !options.qwen_hc_cuda.uses_w8a16() {
         return Err("--qwen-hc-up-repacked requires --qwen-hc-cuda w8a16".to_owned());
     }
     if options.qwen_hc_cuda_v5 && !options.qwen_hc_cuda.uses_w8a16() {
         return Err("--qwen-hc-cuda-v5 requires --qwen-hc-cuda w8a16".to_owned());
+    }
+    if options.qwen_hc_gated_mix_cuda && !options.qwen_hc_cuda.is_enabled() {
+        return Err("--qwen-hc-gated-mix-cuda requires --qwen-hc-cuda bf16 or w8a16".to_owned());
     }
     if options.qwen_hc_cuda.is_enabled() {
         if options.hc_kernels != HcKernels::FusedExact {
@@ -679,6 +768,9 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     if options.qsa_scores_cuda_decode && !options.qsa_scores_cuda {
         return Err("--qsa-scores-cuda-decode requires --qsa-scores-cuda".to_owned());
     }
+    if options.qsa_scores_prefill_m32 && !options.qsa_scores_cuda {
+        return Err("--qsa-scores-prefill-m32 requires --qsa-scores-cuda".to_owned());
+    }
     if !options.fast_draft_sampling && options.topk_cuda_kernels.is_some() {
         return Err("--topk-cuda-kernels requires --fast-draft-sampling".to_owned());
     }
@@ -687,6 +779,9 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     }
     if options.fast_presence_topk20 && !options.fast_draft_sampling {
         return Err("--fast-presence-topk20 requires --fast-draft-sampling".to_owned());
+    }
+    if options.fast_batch_topk && !options.fast_draft_sampling {
+        return Err("--fast-batch-topk requires --fast-draft-sampling".to_owned());
     }
     if options.mtp_fc_w8a16 && !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
         return Err("--mtp-fc-w8a16 requires --w8a16-backend marlin".to_owned());
@@ -701,6 +796,17 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     }
     if options.mtp_reuse_qsa_selection && !options.mtp_single_graph {
         return Err("--mtp-reuse-qsa-selection requires --mtp-single-graph".to_owned());
+    }
+    if options.mtp_batch_fast {
+        if !options.cuda_graph {
+            return Err("--mtp-batch-fast requires --cuda-graph".to_owned());
+        }
+        if !options.fast_draft_sampling {
+            return Err("--mtp-batch-fast requires --fast-draft-sampling".to_owned());
+        }
+        if !options.mtp_single_graph {
+            return Err("--mtp-batch-fast requires --mtp-single-graph".to_owned());
+        }
     }
     if options.mtp_single_graph {
         if !options.cuda_graph {
@@ -724,6 +830,15 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     }
     if options.gdn_fused_norm && !options.gdn_decode_fast {
         return Err("--gdn-fused-norm requires --gdn-decode-fast".to_owned());
+    }
+    if options.gdn_prefill_conv_fused && options.gdn_kernels != GdnKernels::CudaChunk {
+        return Err("--gdn-prefill-conv-fused requires --gdn-kernels cuda-chunk".to_owned());
+    }
+    if options.gdn_prefill_norm_cuda && !options.gdn_kernels.uses_gdn_cuda() {
+        return Err(
+            "--gdn-prefill-norm-cuda requires --gdn-kernels cuda-warp, cuda-hybrid, or cuda-chunk"
+                .to_owned(),
+        );
     }
     if options.gdn_kernels != GdnKernels::CudaChunk && options.gdn_chunk_cuda_kernels.is_some() {
         return Err("--gdn-chunk-cuda-kernels requires --gdn-kernels cuda-chunk".to_owned());
@@ -1594,6 +1709,36 @@ mod tests {
         assert!(d8.options.marlin_dense_sk4_decode);
         assert!(d8.options.mtp_fc_overlap);
 
+        // Wave P1: --marlin-dense-dequant-cublas & --marlin-dense-batch-decode default off and validate prerequisites.
+        assert!(!defaults.options.marlin_dense_dequant_cublas);
+        assert!(!defaults.options.marlin_dense_batch_decode);
+        assert!(parse(&["--perf-step", "--marlin-dense-batch-decode"]).is_err());
+        assert!(parse(&["--perf-step", "--marlin-dense-dequant-cublas"]).is_err());
+        assert!(
+            parse(&[
+                "--perf-step",
+                "--w8a16-backend",
+                "marlin",
+                "--gemm",
+                "triton",
+                "--marlin-dense-dequant-cublas",
+            ])
+            .is_err()
+        );
+        let p1 = parse(&[
+            "--perf-step",
+            "--w8a16-backend",
+            "marlin",
+            "--gemm",
+            "cublas",
+            "--marlin-dense-dequant-cublas",
+            "--marlin-dense-batch-decode",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(p1.options.marlin_dense_dequant_cublas);
+        assert!(p1.options.marlin_dense_batch_decode);
+
         // Unit P14: --qsa-prefill-fast defaults off; --qsa-prefill-cuda-kernels requires it.
         assert!(!defaults.options.qsa_prefill_fast);
         assert!(defaults.options.qsa_prefill_cuda_kernels.is_none());
@@ -2153,6 +2298,112 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(d12.options.fast_presence_topk20);
+
+        // Wave P3: all new flags default off (qwen_hc_cuda_max_m=16) and validate dependencies.
+        assert!(!defaults.options.qsa_scores_prefill_m32);
+        assert!(!defaults.options.qsa_prep_overlap_prefill);
+        assert!(!defaults.options.qwen_moe_reduce_v2_all_m);
+        assert!(!defaults.options.qwen_moe_w2_dp_batch);
+        assert!(!defaults.options.qwen_fast_moe_align_decode);
+        assert!(!defaults.options.qwen_skip_prefill_final_hc);
+        assert_eq!(defaults.options.qwen_hc_cuda_max_m, 16);
+
+        assert!(parse(&["--perf-step", "--qsa-scores-prefill-m32"]).is_err());
+        assert!(parse(&["--perf-step", "--qwen-moe-reduce-v2-all-m"]).is_err());
+        assert!(parse(&["--perf-step", "--qwen-moe-w2-dp-batch"]).is_err());
+        assert!(parse(&["--perf-step", "--qwen-fast-moe-align-decode"]).is_err());
+        assert!(parse(&["--perf-step", "--qwen-skip-prefill-final-hc"]).is_err());
+        assert!(
+            parse(&[
+                "--perf-step",
+                "--hc-kernels",
+                "fused-exact",
+                "--qwen-hc-cuda",
+                "w8a16",
+                "--qwen-hc-cuda-max-m",
+                "64",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--perf-step",
+                "--hc-kernels",
+                "fused-exact",
+                "--qwen-hc-cuda",
+                "w8a16",
+                "--qwen-hc-cuda-v5",
+                "--qwen-hc-cuda-max-m",
+                "65",
+            ])
+            .is_err()
+        );
+
+        let p3 = parse(&[
+            "--perf-step",
+            "--hc-kernels",
+            "fused-exact",
+            "--qwen-hc-cuda",
+            "w8a16",
+            "--qwen-hc-cuda-v5",
+            "--qwen-hc-cuda-max-m",
+            "64",
+            "--qsa-scores-cuda",
+            "--qsa-scores-prefill-m32",
+            "--qsa-prep-overlap-prefill",
+            "--moe-zero-copy-overlap",
+            "--qwen-moe-reduce-v2-all-m",
+            "--moe-backend",
+            "marlin",
+            "--marlin-moe-fast",
+            "--qwen-moe-w2-dp",
+            "--qwen-moe-w2-dp-batch",
+            "--qwen-fast-moe-align-decode",
+            "--qwen-prefill-last-logits",
+            "--qwen-skip-prefill-final-hc",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(p3.options.qwen_hc_cuda_max_m, 64);
+        assert!(p3.options.qsa_scores_prefill_m32);
+        assert!(p3.options.qsa_prep_overlap_prefill);
+        assert!(p3.options.qwen_moe_reduce_v2_all_m);
+        assert!(p3.options.qwen_moe_w2_dp_batch);
+        assert!(p3.options.qwen_fast_moe_align_decode);
+        assert!(p3.options.qwen_skip_prefill_final_hc);
+
+        // Wave P4a + P4b: --fast-batch-topk and --mtp-batch-fast default off and validate prerequisites.
+        assert!(!defaults.options.fast_batch_topk);
+        assert!(!defaults.options.mtp_batch_fast);
+        assert!(
+            parse(&["--perf-step", "--fast-batch-topk"])
+                .err()
+                .unwrap()
+                .contains("--fast-batch-topk")
+        );
+        assert!(
+            parse(&[
+                "--perf-step",
+                "--cuda-graph",
+                "--fast-draft-sampling",
+                "--mtp-batch-fast",
+            ])
+            .err()
+            .unwrap()
+            .contains("--mtp-batch-fast requires --mtp-single-graph")
+        );
+        let p4 = parse(&[
+            "--perf-step",
+            "--cuda-graph",
+            "--fast-draft-sampling",
+            "--fast-batch-topk",
+            "--mtp-single-graph",
+            "--mtp-batch-fast",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(p4.options.fast_batch_topk);
+        assert!(p4.options.mtp_batch_fast);
     }
 
     #[test]
@@ -2213,5 +2464,60 @@ mod tests {
         assert!(parse_layers("0..0").is_err());
         assert!(parse_layers("2-1").is_err());
         assert!(parse_layers("x").is_err());
+    }
+
+    #[test]
+    fn wave_p5_prefill_gdn_hc_flags_default_off_and_validate() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec![
+                "--package".to_owned(),
+                "p.qep".to_owned(),
+                "--kernels".to_owned(),
+                "k".to_owned(),
+            ];
+            argv.extend(extra.iter().map(|s| (*s).to_owned()));
+            parse_arguments(argv.into_iter())
+        };
+        let defaults = parse(&["--perf-step"]).unwrap().unwrap();
+        assert!(!defaults.options.gdn_prefill_conv_fused);
+        assert!(!defaults.options.gdn_prefill_norm_cuda);
+        assert!(!defaults.options.qwen_hc_gated_mix_cuda);
+
+        assert!(
+            parse(&["--perf-step", "--gdn-prefill-conv-fused"])
+                .err()
+                .unwrap()
+                .contains("--gdn-kernels cuda-chunk")
+        );
+        assert!(
+            parse(&["--perf-step", "--gdn-prefill-norm-cuda"])
+                .err()
+                .unwrap()
+                .contains("--gdn-prefill-norm-cuda")
+        );
+        assert!(
+            parse(&["--perf-step", "--qwen-hc-gated-mix-cuda"])
+                .err()
+                .unwrap()
+                .contains("--qwen-hc-cuda")
+        );
+
+        let p5 = parse(&[
+            "--perf-step",
+            "--gdn-kernels",
+            "cuda-chunk",
+            "--gdn-prefill-conv-fused",
+            "--gdn-prefill-norm-cuda",
+            "--hc-kernels",
+            "fused-exact",
+            "--qwen-hc-cuda",
+            "w8a16",
+            "--qwen-hc-gated-mix-cuda",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(p5.options.gdn_prefill_conv_fused);
+        assert!(p5.options.gdn_prefill_norm_cuda);
+        assert!(p5.options.qwen_hc_gated_mix_cuda);
     }
 }

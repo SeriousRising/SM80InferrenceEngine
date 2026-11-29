@@ -102,12 +102,15 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "gdn_recurrent_warp"
         | super::gdn_cuda::RECURRENT_K8_KERNEL
         | super::gdn_cuda::RECURRENT_K8_FUSED_NORM_KERNEL
+        | super::gdn_cuda::RECURRENT_TREE_K8_KERNEL
         | super::gdn_cuda::CONV_PREPARE_BA_KERNEL
         | super::gdn_cuda::CONV_PREPARE_BA_K8_KERNEL
+        | super::gdn_cuda::CONV_PREPARE_BA_TREE_K8_KERNEL
         | super::gdn_cuda::GATED_RMS_NORM_KERNEL
         | super::gdn_cuda::BATCH_COMMIT_RESTORE_KERNEL
         | super::gdn_chunk_cuda::WY_PREP_KERNEL
         | super::gdn_chunk_cuda::STATE_SCAN_KERNEL
+        | super::gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_KERNEL
         | "gdn_gated_rms_norm" => "gdn_conv_recurrent",
         "w8a16_gemm" | "split_ba_bf16" => "gdn_projection",
         name if name.starts_with("marlin_dense_u8_") => "gdn_projection",
@@ -128,6 +131,11 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::qsa_cuda::SELECT_SPLIT_THRESH_KERNEL
         | super::qsa_cuda::SELECT_SPLIT_COMPACT_KERNEL
         | super::qsa_cuda::SELECT_SPLIT_FINALIZE_KERNEL
+        | super::qsa_cuda::TREE_QK_NORM_ROPE_CACHE_KERNEL
+        | super::qsa_cuda::TREE_INDEX_PREP_KERNEL
+        | super::qsa_cuda::TREE_BLOCK_SCORES_KERNEL
+        | super::qsa_cuda::TREE_REMAP_SELECTION_KERNEL
+        | super::qsa_cuda::TREE_COMMIT_COMPACT_KERNEL
         | super::qsa::SELECT_TILES
         | super::qsa::SELECT_JOIN
         | super::qsa::SELECT_PACK
@@ -159,8 +167,14 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::hc_cuda::REPACK_DOWN_W8A16_KERNEL
         | super::hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL
         | super::hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL
-        | super::hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL => "hc",
-        "ple_gate" | "ple_short_conv" | "ple_short_conv_k8" => "ple",
+        | super::hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL
+        | super::hc_cuda::DOWN_W8A16_REPACKED_FUSED_M64_KERNEL
+        | super::hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M64_KERNEL
+        | super::hc_cuda::GATED_MIX_CHUNKS_KERNEL => "hc",
+        "ple_gate"
+        | "ple_short_conv"
+        | "ple_short_conv_k8"
+        | super::gdn_cuda::PLE_SHORT_CONV_TREE_K8_KERNEL => "ple",
         "lm_argmax"
         | "lm_topk"
         | "lm_topk_split_cuda"
@@ -168,13 +182,17 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "lm_topk20_split_cuda"
         | "lm_topk20_merge_cuda"
         | "lm_topk20_penalized_split_cuda"
+        | "lm_topk20_penalized_tree_split_cuda"
+        | "lm_topk20_penalized_batch_split_cuda"
         | "lm_topk20_penalized_merge_cuda"
         | "lm_argmax_split_cuda"
         | "lm_argmax_merge_cuda"
+        | "mtp_gather_last_rows_cuda"
         | "mtp_chain_step_link_cuda"
         | "mtp_chain_step_link_v2_cuda"
         | "mtp_chain_step_link_v3_cuda"
-        | "mtp_chain_step_link_v4_cuda" => "final_head",
+        | "mtp_chain_step_link_v4_cuda"
+        | "mtp_chain_step_link_batch_cuda" => "final_head",
         _ => "other",
     }
 }

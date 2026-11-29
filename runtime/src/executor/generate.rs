@@ -5,7 +5,8 @@ use crate::ple::{PlePrefetcher, PrefetchRequest};
 
 use super::mtp::{
     Accepted, BatchedMtpDrafter, DraftBatchInput, DraftNextInput, ForcedRows, MtpDrafter,
-    TargetMulti, forced_accept, forced_rows_of, greedy_accept,
+    PreparedMtpEmbeds, PreparedSingleMtpEmbed, TargetMulti, forced_accept, forced_rows_of,
+    greedy_accept,
 };
 use super::{
     DecodeRequest, ExecutorError, Layer0Executor, OverlapPeerCopy, PeerPayloadHandle, Request,
@@ -187,6 +188,31 @@ struct Rank1Job {
     commit_rank0_seconds: f64,
 }
 
+/// Rank 0 -> Rank 1 handoff message enqueuing the next chunk's P2P DMA copy onto
+/// GPU 1's dedicated `peer_dma.stream` while GPU 1 computes the current chunk (Wave P2).
+struct NextPeerDma {
+    r0_ready_event: usize,
+    rows: Vec<(PeerPayloadHandle, usize)>,
+    ack_tx: Sender<()>,
+}
+
+/// Holds a Rank-0 CUDA event alive until GPU 1 acknowledges `cuStreamWaitEvent`
+/// (or exits/errors, dropping `ack_tx`), preventing `cuEventDestroy` before `Wait`.
+struct EventAck<'ctx> {
+    event: Option<crate::cuda::Event<'ctx>>,
+    ack: Option<Receiver<()>>,
+}
+
+impl Drop for EventAck<'_> {
+    fn drop(&mut self) {
+        if self.event.is_some()
+            && let Some(ack) = self.ack.take()
+        {
+            let _ = ack.recv();
+        }
+    }
+}
+
 struct OverlapRank1Worker<'a, 'ctx> {
     rank1: &'a mut Layer0Executor<'ctx>,
     request1: Request,
@@ -199,6 +225,7 @@ struct OverlapRank1Worker<'a, 'ctx> {
     jobs: Receiver<Rank1Job>,
     copy_done: Sender<usize>,
     copy_ack: Receiver<()>,
+    next_dma_rx: Option<Receiver<NextPeerDma>>,
 }
 
 // SAFETY: the scoped pipeline gives this worker exclusive access to rank 1
@@ -212,6 +239,7 @@ const _: () = {
     const fn assert_send<T: Send>() {}
     assert_send::<Rank1Job>();
     assert_send::<Sender<usize>>();
+    assert_send::<NextPeerDma>();
 };
 
 impl OverlapRank1Worker<'_, '_> {
@@ -219,10 +247,12 @@ impl OverlapRank1Worker<'_, '_> {
         self.rank1.context.make_current()?;
         let mut chunks = Vec::new();
         let mut drafts = Vec::new();
+        let async_dma = self.payload_mode == PpPayloadMode::Peer && self.rank1.has_peer_async_dma();
         while let Ok(job) = self.jobs.recv() {
             let tokens = job.token_ids.len();
             let peer = self.payload_mode == PpPayloadMode::Peer;
             let enqueue_started = Instant::now();
+            let mut active_slot = 0usize;
             let (payload, copy) = match job.payload {
                 Rank0Payload::Host(payload) => (
                     payload,
@@ -232,11 +262,30 @@ impl OverlapRank1Worker<'_, '_> {
                     },
                 ),
                 Rank0Payload::Peer(payload) => {
-                    let copy = self.rank1.copy_peer_payload_handle_into_inputs(
-                        payload,
-                        tokens,
-                        self.phase_timing,
-                    )?;
+                    let copy = if async_dma {
+                        let rows = [(payload, tokens)];
+                        let (slot, copy) = match self.rank1.take_preloaded_peer_payload(&rows)? {
+                            Some(preloaded) => preloaded,
+                            None => (
+                                0,
+                                self.rank1.copy_peer_payload_handles_into_slot_async(
+                                    None,
+                                    0,
+                                    &rows,
+                                    self.phase_timing,
+                                )?,
+                            ),
+                        };
+                        active_slot = slot;
+                        self.rank1.wait_peer_copy_on_compute_stream(&copy)?;
+                        copy
+                    } else {
+                        self.rank1.copy_peer_payload_handle_into_inputs(
+                            payload,
+                            tokens,
+                            self.phase_timing,
+                        )?
+                    };
                     let mut copy = PeerCopyAck {
                         copy: Some(copy),
                         ack: None,
@@ -264,20 +313,79 @@ impl OverlapRank1Worker<'_, '_> {
             };
             let rank1_started = Instant::now();
             let download_multi = self.retain_multi || self.drafter.is_some();
-            let (mut output1, timing1) =
-                match self
-                    .rank1
-                    .step_generation_prompt(&[input1], true, download_multi)
-                {
-                    Ok(stepped) => stepped,
-                    Err(error) => {
-                        // Keep the step error; a resolve failure is secondary.
-                        let _ = self.rank1.resolve_failed_generation_step(self.request1);
-                        return Err(error);
+            let use_mtp_async_dma = self.drafter.as_deref().is_some_and(|drafter| {
+                drafter.has_mtp_embed_async_dma() && drafter.shares_context_with(self.rank1)
+            });
+            let need_post_launch =
+                self.drafter.is_some() || (async_dma && !job.is_last && self.next_dma_rx.is_some());
+            let mut prepared_host_embed: Option<Result<Vec<u16>, ExecutorError>> = None;
+            let mut prepared_device_rows: Option<Result<usize, ExecutorError>> = None;
+            let next_slot = 1 - active_slot;
+            self.rank1.set_active_device_input_slot(active_slot);
+            let stepped = if need_post_launch {
+                let drafter_ref = self.drafter.as_deref();
+                let next_dma_rx = self.next_dma_rx.as_ref();
+                let job_tokens = &job.token_ids;
+                let job_next_first = job.next_first;
+                let job_is_last = job.is_last;
+                let phase_timing = self.phase_timing;
+                let mut hook = |exec: &Layer0Executor<'_>| {
+                    if let Some(drafter) = drafter_ref {
+                        if use_mtp_async_dma {
+                            prepared_device_rows =
+                                Some(drafter.prepare_and_upload_prefill_embed_async(
+                                    job_tokens,
+                                    job_next_first,
+                                ));
+                        } else {
+                            prepared_host_embed = Some(
+                                drafter.prepare_prefill_embed_prefix(job_tokens, job_next_first),
+                            );
+                        }
                     }
+                    if async_dma
+                        && !job_is_last
+                        && let Some(rx) = next_dma_rx
+                        && let Ok(next_msg) = rx.recv()
+                    {
+                        let preload_res = exec.preload_peer_payload_async(
+                            Some(next_msg.r0_ready_event),
+                            next_slot,
+                            &next_msg.rows,
+                            phase_timing,
+                        );
+                        let _ = next_msg.ack_tx.send(());
+                        preload_res?;
+                    }
+                    Ok(())
                 };
+                self.rank1.step_generation_prompt_with_post_launch(
+                    &[input1],
+                    true,
+                    download_multi,
+                    None,
+                    &mut hook,
+                )
+            } else {
+                self.rank1
+                    .step_generation_prompt(&[input1], true, download_multi)
+            };
+            let (mut output1, timing1) = match stepped {
+                Ok(stepped) => stepped,
+                Err(error) => {
+                    if use_mtp_async_dma && let Some(drafter) = self.drafter.as_deref() {
+                        let _ = drafter.drain_mtp_embed_async_dma();
+                    }
+                    // Keep the step error; a resolve failure is secondary.
+                    let _ = self.rank1.resolve_failed_generation_step(self.request1);
+                    return Err(error);
+                }
+            };
             let rank1_wall_seconds = rank1_started.elapsed().as_secs_f64();
             let completed = (|| {
+                if async_dma && let Some(inner) = copy.copy.as_ref() {
+                    inner.synchronize_completion()?;
+                }
                 let peer_copy_gpu_seconds = copy.gpu_seconds()?;
                 let next_token = output1.requests[0].next_token.ok_or_else(|| {
                     ExecutorError::InvalidBatch("rank 1 returned no greedy token".to_owned())
@@ -287,12 +395,20 @@ impl OverlapRank1Worker<'_, '_> {
             let (next_token, peer_copy_gpu_seconds) = match completed {
                 Ok(completed) => completed,
                 Err(error) => {
+                    if use_mtp_async_dma && let Some(drafter) = self.drafter.as_deref() {
+                        let _ = drafter.drain_mtp_embed_async_dma();
+                    }
                     let _ = self.rank1.commit(self.request1, tokens - 1);
                     return Err(error);
                 }
             };
             let commit_started = Instant::now();
-            self.rank1.commit(self.request1, tokens - 1)?;
+            if let Err(error) = self.rank1.commit(self.request1, tokens - 1) {
+                if use_mtp_async_dma && let Some(drafter) = self.drafter.as_deref() {
+                    let _ = drafter.drain_mtp_embed_async_dma();
+                }
+                return Err(error);
+            }
             let commit_rank1_seconds = commit_started.elapsed().as_secs_f64();
             let mut step = TwoRankStep {
                 next_token,
@@ -323,17 +439,56 @@ impl OverlapRank1Worker<'_, '_> {
             if let Some(drafter) = self.drafter.as_deref_mut() {
                 let mut next_ids: Vec<i64> = job.token_ids[1..].to_vec();
                 next_ids.push(job.next_first.unwrap_or(i64::from(step.next_token)));
-                if job.is_last && self.draft_after {
-                    let round = drafter.draft_after_prompt_with_hook(
-                        &next_ids,
-                        &step.multi_bf16,
-                        self.draft_count,
-                        &mut |_| {},
-                    )?;
-                    drafts = round.drafts;
+                let prepared = if use_mtp_async_dma {
+                    let total_rows = match prepared_device_rows
+                        .expect("post_launch prepared device MTP embeds")
+                    {
+                        Ok(rows) => rows,
+                        Err(error) => {
+                            let _ = drafter.drain_mtp_embed_async_dma();
+                            return Err(error);
+                        }
+                    };
+                    if let Err(error) = drafter.finalize_prefill_embed_device_async(
+                        total_rows,
+                        job.next_first.is_none().then_some(step.next_token),
+                    ) {
+                        let _ = drafter.drain_mtp_embed_async_dma();
+                        return Err(error);
+                    }
+                    PreparedSingleMtpEmbed::DevicePreuploaded { rows: total_rows }
                 } else {
-                    drafter.absorb(&next_ids, &step.multi_bf16)?;
+                    let mut embed =
+                        prepared_host_embed.expect("post_launch prepared host MTP embeds")?;
+                    if job.next_first.is_none() {
+                        drafter.finish_prefill_embed_host(&mut embed, step.next_token)?;
+                    }
+                    PreparedSingleMtpEmbed::Host(embed)
+                };
+                let absorb_res = if job.is_last && self.draft_after {
+                    drafter
+                        .draft_after_prompt_prepared(
+                            &next_ids,
+                            &step.multi_bf16,
+                            self.draft_count,
+                            prepared,
+                        )
+                        .map(|round| {
+                            drafts = round.drafts;
+                        })
+                } else {
+                    drafter
+                        .absorb_prepared(&next_ids, &step.multi_bf16, prepared)
+                        .map(|_| ())
+                };
+                if use_mtp_async_dma {
+                    if absorb_res.is_ok() {
+                        drafter.reclaim_mtp_embed_async_dma()?;
+                    } else {
+                        let _ = drafter.drain_mtp_embed_async_dma();
+                    }
                 }
+                absorb_res?;
             }
             if !self.retain_multi {
                 // Release consumed prompt hidden vectors immediately (both length and backing
@@ -353,6 +508,17 @@ impl OverlapRank1Worker<'_, '_> {
             });
         }
         Ok(PrefillOutput { chunks, drafts })
+    }
+}
+
+impl Drop for OverlapRank1Worker<'_, '_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.rank1.drain_peer_async_dma();
+            if let Some(drafter) = self.drafter.as_deref() {
+                let _ = drafter.drain_mtp_embed_async_dma();
+            }
+        }
     }
 }
 
@@ -1147,6 +1313,26 @@ fn absorb_prefill_targets(
     targets: &[TargetMulti<'_>],
     draft_count: usize,
 ) -> Result<Vec<Vec<i32>>, ExecutorError> {
+    absorb_prefill_targets_prepared(
+        drafter,
+        flattened,
+        absorbs,
+        next_tokens,
+        targets,
+        draft_count,
+        None,
+    )
+}
+
+fn absorb_prefill_targets_prepared(
+    drafter: &mut BatchedMtpDrafter<'_>,
+    flattened: bool,
+    absorbs: &[(PrefillAbsorb, &[i64])],
+    next_tokens: &[i32],
+    targets: &[TargetMulti<'_>],
+    draft_count: usize,
+    prepared_embeds: Option<PreparedMtpEmbeds>,
+) -> Result<Vec<Vec<i32>>, ExecutorError> {
     if absorbs.len() != next_tokens.len()
         || absorbs.len() != targets.len()
         || if flattened {
@@ -1173,14 +1359,31 @@ fn absorb_prefill_targets(
     if !flattened {
         let absorb = &absorbs[0].0;
         return Ok(vec![if drafts_first_round(absorb) {
-            drafter.draft_after_target_multi(
-                absorb.drafter,
-                &next_ids[0],
-                targets[0],
-                draft_count,
-            )?
+            match prepared_embeds {
+                Some(prepared) => drafter.draft_after_target_multi_prepared(
+                    absorb.drafter,
+                    &next_ids[0],
+                    targets[0],
+                    draft_count,
+                    prepared,
+                )?,
+                None => drafter.draft_after_target_multi(
+                    absorb.drafter,
+                    &next_ids[0],
+                    targets[0],
+                    draft_count,
+                )?,
+            }
         } else {
-            drafter.absorb_target(absorb.drafter, &next_ids[0], targets[0])?;
+            match prepared_embeds {
+                Some(prepared) => drafter.absorb_target_prepared_with(
+                    absorb.drafter,
+                    &next_ids[0],
+                    targets[0],
+                    prepared,
+                )?,
+                None => drafter.absorb_target(absorb.drafter, &next_ids[0], targets[0])?,
+            };
             Vec::new()
         }]);
     }
@@ -1195,10 +1398,13 @@ fn absorb_prefill_targets(
         })
         .collect();
     let any_want_drafts = absorbs.iter().any(|(absorb, _)| drafts_first_round(absorb));
-    let absorbed = if any_want_drafts {
-        drafter.absorb_prefill_batched(&inputs)?
-    } else {
-        drafter.absorb_prefill_batched_no_drafts(&inputs)?
+    let absorbed = match (any_want_drafts, prepared_embeds) {
+        (true, Some(prepared)) => drafter.absorb_prefill_batched_prepared(&inputs, prepared)?,
+        (true, None) => drafter.absorb_prefill_batched(&inputs)?,
+        (false, Some(prepared)) => {
+            drafter.absorb_prefill_batched_no_drafts_prepared_with(&inputs, prepared)?
+        }
+        (false, None) => drafter.absorb_prefill_batched_no_drafts(&inputs)?,
     };
     let chaining: Vec<_> = absorbs
         .iter()
@@ -1498,6 +1704,7 @@ fn prefill_rank1_finish(
     job: PrefillRank1Job,
     copy_done: Option<&Sender<usize>>,
     copy_ack: Option<&Receiver<()>>,
+    next_dma_rx: Option<&Receiver<NextPeerDma>>,
 ) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
     let pending = job.pending;
     let resolve_rank1 = |rank1: &mut Layer0Executor<'_>| {
@@ -1506,6 +1713,8 @@ fn prefill_rank1_finish(
         }
     };
     let peer = matches!(pending.payload, PrefillPayload::Peer(_));
+    let async_dma = peer && rank1.has_peer_async_dma();
+    let mut active_slot = 0usize;
     let (mut payloads, copy) = match pending.payload {
         PrefillPayload::Host(rows) => (
             rows,
@@ -1520,7 +1729,25 @@ fn prefill_rank1_finish(
                 .zip(&pending.token_ids)
                 .map(|(handle, ids)| (handle, ids.len()))
                 .collect();
-            let copy = rank1.copy_peer_payload_handles_into_inputs(&rows, job.phase_timing)?;
+            let copy = if async_dma {
+                let (slot, copy) = match rank1.take_preloaded_peer_payload(&rows)? {
+                    Some(preloaded) => preloaded,
+                    None => (
+                        0,
+                        rank1.copy_peer_payload_handles_into_slot_async(
+                            None,
+                            0,
+                            &rows,
+                            job.phase_timing,
+                        )?,
+                    ),
+                };
+                active_slot = slot;
+                rank1.wait_peer_copy_on_compute_stream(&copy)?;
+                copy
+            } else {
+                rank1.copy_peer_payload_handles_into_inputs(&rows, job.phase_timing)?
+            };
             let mut copy = PeerCopyAck {
                 copy: Some(copy),
                 ack: None,
@@ -1560,53 +1787,90 @@ fn prefill_rank1_finish(
     let use_device_multi = drafter
         .as_deref()
         .is_some_and(|drafter| pending.absorbs.is_some() && drafter.shares_context_with(rank1));
-    // Wave Q16 Part A: when every absorb is a mid-prompt chunk (`next_first.is_some()` and
-    // `!want_drafts`) and hidden rows stay on device, all `next_ids = [chunk[1..], next_first]`
-    // are known before Rank 1 launches. Run pure-CPU `MtpGlue::normed_embed` inside Rank 1's
-    // `post_launch` hook while GPU 1 executes all Rank-1 layers, saving 8–16 ms per chunk.
-    let pre_next_ids: Option<Vec<Vec<i64>>> = if use_device_multi
+    // Wave Q16 + Wave P2 (Part 2 & Part 3): overlap CPU `MtpGlue::normed_embed` (and async
+    // H2D upload onto `mtp_embed_dma.stream` under `--pp-prefill-async-dma`) inside Rank 1's
+    // `post_launch` hook for EVERY chunk — both mid-prompt chunks (`next_first.is_some()`)
+    // and final chunks (`next_first.is_none()`, precomputing `chunk[1..]` and patching only
+    // the single final row once Rank 1 returns `next_token`).
+    let embed_plan: Option<Vec<(&[i64], Option<i64>)>> = if use_device_multi
         && let Some(absorbs) = pending.absorbs.as_deref()
         && !absorbs.is_empty()
         && absorbs.len() == pending.token_ids.len()
-        && absorbs
-            .iter()
-            .all(|absorb| absorb.next_first.is_some() && !absorb.want_drafts)
         && pending.token_ids.iter().all(|ids| !ids.is_empty())
     {
         Some(
-            absorbs
+            pending
+                .token_ids
                 .iter()
-                .zip(&pending.token_ids)
-                .map(|(absorb, token_ids)| {
-                    let mut ids = token_ids[1..].to_vec();
-                    ids.push(absorb.next_first.expect("checked next_first"));
-                    ids
-                })
+                .zip(absorbs)
+                .map(|(ids, absorb)| (ids.as_slice(), absorb.next_first))
                 .collect(),
         )
     } else {
         None
     };
-    let mut prepared_embeds: Option<Result<Vec<Vec<u16>>, ExecutorError>> = None;
+    let use_mtp_async_dma = embed_plan.is_some()
+        && drafter
+            .as_deref()
+            .is_some_and(BatchedMtpDrafter::has_mtp_embed_async_dma);
+    let mut prepared_host_embeds: Option<Result<Vec<Vec<u16>>, ExecutorError>> = None;
+    let mut prepared_device_rows: Option<Result<usize, ExecutorError>> = None;
+    let need_post_launch = embed_plan.is_some() || (async_dma && next_dma_rx.is_some());
+    let next_slot = 1 - active_slot;
+    rank1.set_active_device_input_slot(active_slot);
     rank1.set_skip_prefill_lm_head(pending.skip_lm_head);
-    let stepped = if let (Some(drafter_ref), Some(next_ids)) =
-        (drafter.as_deref(), pre_next_ids.as_deref())
-    {
-        let id_slices: Vec<&[i64]> = next_ids.iter().map(Vec::as_slice).collect();
-        let mut prepare_hook = |_exec: &Layer0Executor<'_>| {
-            prepared_embeds = Some(drafter_ref.prepare_normed_embeds(&id_slices));
+    let stepped = if need_post_launch {
+        let drafter_ref = drafter.as_deref();
+        let plan_ref = embed_plan.as_deref();
+        let phase_timing = job.phase_timing;
+        let mut prepare_hook = |exec: &Layer0Executor<'_>| {
+            if let (Some(drafter_ref), Some(plan)) = (drafter_ref, plan_ref) {
+                if use_mtp_async_dma {
+                    prepared_device_rows =
+                        Some(drafter_ref.prepare_and_upload_prefill_embeds_async(plan));
+                } else {
+                    prepared_host_embeds = Some(drafter_ref.prepare_prefill_embed_prefixes(plan));
+                }
+            }
+            if async_dma
+                && let Some(rx) = next_dma_rx
+                && let Ok(next_msg) = rx.recv()
+            {
+                let preload_res = exec.preload_peer_payload_async(
+                    Some(next_msg.r0_ready_event),
+                    next_slot,
+                    &next_msg.rows,
+                    phase_timing,
+                );
+                let _ = next_msg.ack_tx.send(());
+                preload_res?;
+            }
             Ok(())
         };
-        if pending.flattened {
-            rank1.step_generation_keep_multi_with_post_launch(&batch1, true, &mut prepare_hook)
-        } else {
-            rank1.step_generation_prompt_with_post_launch(
+        match (pending.flattened, use_device_multi) {
+            (true, true) => {
+                rank1.step_generation_keep_multi_with_post_launch(&batch1, true, &mut prepare_hook)
+            }
+            (true, false) => rank1.step_generation_prefill_with_post_launch(
+                &batch1,
+                true,
+                None,
+                &mut prepare_hook,
+            ),
+            (false, true) => rank1.step_generation_prompt_with_post_launch(
                 &batch1,
                 true,
                 false,
                 None,
                 &mut prepare_hook,
-            )
+            ),
+            (false, false) => rank1.step_generation_prompt_with_post_launch(
+                &batch1,
+                true,
+                true,
+                None,
+                &mut prepare_hook,
+            ),
         }
     } else {
         match (pending.flattened, use_device_multi) {
@@ -1617,6 +1881,9 @@ fn prefill_rank1_finish(
         }
     };
     let stepped = stepped.and_then(|(output1, _)| {
+        if async_dma && let Some(inner) = copy.copy.as_ref() {
+            inner.synchronize_completion()?;
+        }
         copy.gpu_seconds()?;
         let mut chunks = Vec::with_capacity(pending.requests.len());
         for output in output1.requests {
@@ -1639,6 +1906,9 @@ fn prefill_rank1_finish(
     let chunks = match stepped {
         Ok(chunks) => chunks,
         Err(error) => {
+            if use_mtp_async_dma && let Some(drafter) = drafter.as_deref() {
+                let _ = drafter.drain_mtp_embed_async_dma();
+            }
             resolve_rank1(rank1);
             return Err(error);
         }
@@ -1667,39 +1937,58 @@ fn prefill_rank1_finish(
     let drafts = if use_device_multi {
         let mut targets = Vec::with_capacity(pending.requests.len());
         for (request, ids) in pending.requests.iter().zip(&pending.token_ids) {
-            let multi = verify_multi_rows(rank1, request.rank1, ids.len())
-                .ok_or_else(no_verify_multi_rows)?;
+            let Some(multi) = verify_multi_rows(rank1, request.rank1, ids.len()) else {
+                if use_mtp_async_dma {
+                    let _ = drafter.drain_mtp_embed_async_dma();
+                }
+                return Err(no_verify_multi_rows());
+            };
             targets.push(TargetMulti::Device(multi));
         }
-        if let (Some(next_ids), Some(embeds_result)) = (pre_next_ids.as_deref(), prepared_embeds) {
-            let prepared = embeds_result?;
-            if pending.flattened {
-                let inputs: Vec<DraftBatchInput<'_>> = absorbs
-                    .iter()
-                    .zip(&targets)
-                    .zip(next_ids)
-                    .map(|(((absorb, _), &target_multi), ids)| DraftBatchInput {
-                        request: absorb.drafter,
-                        next_token_ids: ids,
-                        target_multi,
-                    })
-                    .collect();
-                drafter.absorb_prefill_batched_no_drafts_prepared(&inputs, prepared)?;
-            } else {
-                let embed = prepared
-                    .into_iter()
-                    .next()
-                    .expect("single prepared embed for non-flattened absorb");
-                drafter.absorb_target_prepared(
-                    absorbs[0].0.drafter,
-                    &next_ids[0],
-                    targets[0],
-                    embed,
-                )?;
+        let next_tokens: Vec<i32> = chunks.iter().map(|chunk| chunk.next_token).collect();
+        if use_mtp_async_dma {
+            let plan = embed_plan.as_deref().expect("checked embed_plan");
+            let total_rows = match prepared_device_rows.expect("post_launch ran") {
+                Ok(rows) => rows,
+                Err(error) => {
+                    let _ = drafter.drain_mtp_embed_async_dma();
+                    return Err(error);
+                }
+            };
+            if let Err(error) = drafter.finalize_prefill_embeds_device_async(plan, &next_tokens) {
+                let _ = drafter.drain_mtp_embed_async_dma();
+                return Err(error);
             }
-            vec![Vec::new(); pending.requests.len()]
+            let absorb_res = absorb_prefill_targets_prepared(
+                drafter,
+                pending.flattened,
+                &absorbs,
+                &next_tokens,
+                &targets,
+                job.draft_count,
+                Some(PreparedMtpEmbeds::DevicePreuploaded { total_rows }),
+            );
+            if absorb_res.is_ok() {
+                drafter.reclaim_mtp_embed_async_dma()?;
+            } else {
+                let _ = drafter.drain_mtp_embed_async_dma();
+            }
+            absorb_res?
+        } else if let (Some(plan), Some(embeds_result)) =
+            (embed_plan.as_deref(), prepared_host_embeds)
+        {
+            let mut prepared = embeds_result?;
+            drafter.finish_prefill_embeds_host(&mut prepared, plan, &next_tokens)?;
+            absorb_prefill_targets_prepared(
+                drafter,
+                pending.flattened,
+                &absorbs,
+                &next_tokens,
+                &targets,
+                job.draft_count,
+                Some(PreparedMtpEmbeds::Host(prepared)),
+            )?
         } else {
-            let next_tokens: Vec<i32> = chunks.iter().map(|chunk| chunk.next_token).collect();
             absorb_prefill_targets(
                 drafter,
                 pending.flattened,
@@ -1738,6 +2027,7 @@ struct PrefillRank1Worker<'a, 'ctx, 'dctx> {
     job: PrefillRank1Job,
     copy_done: Sender<usize>,
     copy_ack: Receiver<()>,
+    next_dma_rx: Option<Receiver<NextPeerDma>>,
 }
 
 // SAFETY: the scoped overlap step gives this worker exclusive access to
@@ -1760,6 +2050,7 @@ impl PrefillRank1Worker<'_, '_, '_> {
             self.job,
             Some(&self.copy_done),
             Some(&self.copy_ack),
+            self.next_dma_rx.as_ref(),
         )
     }
 }
@@ -2094,7 +2385,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         &mut self,
         prompt_ids: &[i64],
         chunk_size: usize,
-        drafter: Option<&mut MtpDrafter<'ctx1>>,
+        mut drafter: Option<&mut MtpDrafter<'ctx1>>,
         draft_count: usize,
         draft_after: bool,
         retain_multi: bool,
@@ -2120,11 +2411,18 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         let payload_mode = self.payload_mode;
         let phase_timing = self.phase_timing;
         let double_buffer = payload_mode == PpPayloadMode::Peer && rank0.has_peer_staging();
-        std::thread::scope(|scope| {
+        let async_dma = double_buffer && rank1.has_peer_async_dma();
+        let (next_dma_tx, next_dma_rx) = if async_dma {
+            let (tx, rx) = std::sync::mpsc::channel::<NextPeerDma>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let outcome = std::thread::scope(|scope| {
             let worker = OverlapRank1Worker {
                 rank1,
                 request1,
-                drafter,
+                drafter: drafter.as_deref_mut(),
                 draft_count,
                 draft_after,
                 retain_multi,
@@ -2133,12 +2431,15 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
                 jobs: job_rx,
                 copy_done: copy_tx,
                 copy_ack: ack_rx,
+                next_dma_rx,
             };
             let handle = scope.spawn(move || worker.run());
-            // Keep `copy_rx` alive past `handle.join()` while dropping `ack_tx`
-            // and `job_tx` before joining so errors/aborts never deadlock `PeerCopyAck`.
+            // Keep `copy_rx` alive past `handle.join()` while dropping `ack_tx`,
+            // `next_dma_tx`, and `job_tx` before joining so errors/aborts never
+            // deadlock `PeerCopyAck` or `EventAck`.
             let produced = {
                 let ack_tx = ack_tx;
+                let next_dma_tx = next_dma_tx;
                 (|| {
                     for (index, chunk) in chunks.iter().enumerate() {
                         if should_abort() {
@@ -2156,7 +2457,11 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
                         };
                         let rank0_started = Instant::now();
                         let (mut output0, timing0) = if double_buffer {
-                            let stepped = rank0.step_generation_with_peer_staging(
+                            let mut r0_ready_ack = EventAck {
+                                event: None,
+                                ack: None,
+                            };
+                            let stepped = rank0.step_generation_with_peer_staging_and_post_launch(
                                 &[input0],
                                 super::StepKind::GenerationPrompt,
                                 None,
@@ -2170,21 +2475,39 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
                                             )
                                         })?;
                                         exec.wait_for_peer_payload(event)?;
+                                        let _ = ack_tx.send(());
+                                    }
+                                    Ok(())
+                                },
+                                |exec| {
+                                    if async_dma && index > 0
+                                        && let Some(tx) = next_dma_tx.as_ref()
+                                    {
+                                        let ready_event = exec.record_stream_event()?;
+                                        let handle = exec.peer_staging_handle(0, tokens)?;
+                                        let raw = ready_event.raw_handle();
+                                        let (r0_ack_tx, r0_ack_rx) = std::sync::mpsc::channel();
+                                        r0_ready_ack = EventAck {
+                                            event: Some(ready_event),
+                                            ack: Some(r0_ack_rx),
+                                        };
+                                        let _ = tx.send(NextPeerDma {
+                                            r0_ready_event: raw,
+                                            rows: vec![(handle, tokens)],
+                                            ack_tx: r0_ack_tx,
+                                        });
                                     }
                                     Ok(())
                                 },
                             );
-                            let stepped = match stepped {
+                            drop(r0_ready_ack);
+                            match stepped {
                                 Ok(stepped) => stepped,
                                 Err(error) => {
                                     let _ = rank0.resolve_failed_generation_step(request0);
                                     return Err(error);
                                 }
-                            };
-                            if index > 0 {
-                                let _ = ack_tx.send(());
                             }
-                            stepped
                         } else {
                             if index > 0 && payload_mode == PpPayloadMode::Peer {
                                 let event = copy_rx.recv().map_err(|_| {
@@ -2255,7 +2578,16 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
                 (Ok(false), Ok(output)) => Ok(Some(output)),
                 (Ok(false), Err(worker_error)) => Err(worker_error),
             }
-        })
+        });
+        if async_dma {
+            let _ = self.rank1.drain_peer_async_dma();
+        }
+        if outcome.is_err()
+            && let Some(drafter) = drafter.as_deref()
+        {
+            let _ = drafter.drain_mtp_embed_async_dma();
+        }
+        outcome
     }
 
     /// Peer-access capability between the two rank devices (probe only;
@@ -2353,6 +2685,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
     }
 
     pub fn release(mut self) -> Result<(), ExecutorError> {
+        self.rank1.drain_peer_async_dma()?;
         self.rank0.release(self.request0)?;
         self.rank1.release(self.request1)
     }
@@ -2362,13 +2695,32 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
     /// mode and the phase-timing flag over unchanged. `sm80-serve
     /// --max-batch > 1` loads through the usual path, then converts.
     pub fn into_batched(mut self) -> Result<BatchedGenerator<'ctx0, 'ctx1>, ExecutorError> {
+        self.rank1.drain_peer_async_dma()?;
         self.rank0.release(self.request0)?;
         self.rank1.release(self.request1)?;
+        let this = std::mem::ManuallyDrop::new(self);
+        // Exhaustively bind every field so adding a non-Copy field requires
+        // updating this `ManuallyDrop` transfer.
+        let TwoRankGenerator {
+            rank0,
+            rank1,
+            request0: _,
+            request1: _,
+            payload_mode,
+            phase_timing,
+            last_commit_seconds: _,
+        } = &*this;
+        let payload_mode = *payload_mode;
+        let phase_timing = *phase_timing;
+        // SAFETY: `this` is wrapped in `ManuallyDrop` so `TwoRankGenerator::drop`
+        // will not run (we already drained `peer_dma` above), `rank0` and `rank1`
+        // are moved out once, and all remaining fields are `Copy` with no drop glue.
+        let (rank0, rank1) = unsafe { (std::ptr::read(rank0), std::ptr::read(rank1)) };
         Ok(BatchedGenerator {
-            rank0: self.rank0,
-            rank1: self.rank1,
-            payload_mode: self.payload_mode,
-            phase_timing: self.phase_timing,
+            rank0,
+            rank1,
+            payload_mode,
+            phase_timing,
             pipeline_decode: false,
             decode_steps: 0,
             prefill_overlap: PrefillOverlap::Disabled,
@@ -2385,6 +2737,7 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
     /// no pending step, exactly the state after a committed chunk/round.
     /// The payload mode (and its peer-access enable) is kept.
     pub fn reset(&mut self) -> Result<(), ExecutorError> {
+        self.rank1.drain_peer_async_dma()?;
         self.rank0.release(self.request0)?;
         self.rank1.release(self.request1)?;
         self.request0 = self.rank0.acquire()?;
@@ -2627,6 +2980,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     pub fn set_overlap_prefill(&mut self, enabled: bool) -> Result<(), ExecutorError> {
         if !enabled {
             self.prefill_lookahead = None;
+            self.rank1.drain_peer_async_dma()?;
         }
         self.prefill_overlap.set_enabled(enabled)
     }
@@ -3169,7 +3523,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// ngram_context, token_ids)` match 100% identically; otherwise it is discarded.
     pub fn prefill_overlapped_with_hint(
         &mut self,
-        drafter: Option<&mut BatchedMtpDrafter<'_>>,
+        mut drafter: Option<&mut BatchedMtpDrafter<'_>>,
         inputs: &[PrefillStepInput<'_>],
         flattened: bool,
         draft_count: usize,
@@ -3220,6 +3574,8 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         } else {
             None
         };
+        let double_buffer = peer && self.rank0.has_peer_staging();
+        let async_dma = double_buffer && self.rank1.has_peer_async_dma();
         let Some(finish) = finish else {
             let batch0 = build_prefill_rank0_batch(inputs);
             let (prepared, hit) = if cached_lookahead.is_some() {
@@ -3271,6 +3627,23 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                         .resolve_failed_generation_step(input.request.rank0);
                 }
             })?;
+            // Wave P2: immediately kick off Chunk 0's P2P DMA onto GPU 1's dedicated DMA
+            // stream into receive slot 0 while the scheduler prepares Chunk 1.
+            if async_dma && let PrefillPayload::Peer(handles) = &staged.payload {
+                let rows: Vec<_> = handles
+                    .iter()
+                    .copied()
+                    .zip(&staged.token_ids)
+                    .map(|(handle, ids)| (handle, ids.len()))
+                    .collect();
+                if let Err(error) =
+                    self.rank1
+                        .preload_peer_payload_async(None, 0, &rows, self.phase_timing)
+                {
+                    let _ = self.rank1.drain_peer_async_dma();
+                    return Err(error);
+                }
+            }
             if hit {
                 self.prefill_lookahead_hits += 1;
             }
@@ -3284,26 +3657,33 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         };
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-        let double_buffer = peer && self.rank0.has_peer_staging();
-        let (staged, next_lookahead, hit) = if fast {
+        let (next_dma_tx, next_dma_rx) = if async_dma {
+            let (tx, rx) = std::sync::mpsc::channel::<NextPeerDma>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let step_result = if fast {
             let worker_slot = self.device1_worker.get_or_insert_with(Device1Worker::spawn);
             let rank0 = &mut self.rank0;
             let rank1 = &mut self.rank1;
             let worker = PrefillRank1Worker {
                 rank1,
-                drafter,
+                drafter: drafter.as_deref_mut(),
                 job,
                 copy_done: copy_tx,
                 copy_ack: ack_rx,
+                next_dma_rx,
             };
             // Keep `copy_rx` alive past `run_scoped` (matching the non-fast branch) so an early
             // `prepare_generation_staging` error is surfaced directly rather than masked by a
-            // worker channel-disconnect error; `ack_tx` still moves into the parent closure so
-            // dropping it on error unblocks `PeerCopyAck`.
+            // worker channel-disconnect error; `ack_tx` and `next_dma_tx` move into the parent
+            // closure so dropping them on error unblocks `PeerCopyAck` and `next_dma_rx`.
             let (produced, worker_result) = worker_slot.run_scoped(
                 move || worker.run(),
                 || {
                     let ack_tx = ack_tx;
+                    let mut next_dma_tx = next_dma_tx;
                     // Wave Q11 + Q16: prepare pure-host staging (consuming any matching
                     // pre-gathered PLE + embed lookahead from chunk k-1) BEFORE waiting on
                     // rank 1's peer-copy event. Safe because rank 0's prior prefill step
@@ -3316,7 +3696,30 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                         cached_lookahead,
                     )?;
                     let mut next_lookahead: Option<super::PreparedPleAndEmbed> = None;
-                    let mut lookahead_hook = |exec: &Layer0Executor<'_>| {
+                    let mut after_copy_hook = |exec: &Layer0Executor<'_>| {
+                        let _r0_ready_ack = if let Some(tx) = next_dma_tx.take() {
+                            let ready_event = exec.record_stream_event()?;
+                            let mut offset = 0usize;
+                            let mut next_rows = Vec::with_capacity(inputs.len());
+                            for input in inputs {
+                                let tokens = input.token_ids.len();
+                                next_rows.push((exec.peer_staging_handle(offset, tokens)?, tokens));
+                                offset += tokens;
+                            }
+                            let raw = ready_event.raw_handle();
+                            let (r0_ack_tx, r0_ack_rx) = std::sync::mpsc::channel();
+                            let _ = tx.send(NextPeerDma {
+                                r0_ready_event: raw,
+                                rows: next_rows,
+                                ack_tx: r0_ack_tx,
+                            });
+                            Some(EventAck {
+                                event: Some(ready_event),
+                                ack: Some(r0_ack_rx),
+                            })
+                        } else {
+                            None
+                        };
                         if let Some((hint_rank0, cur_tokens, hint_tokens)) = lookahead_spec
                             && let Ok(cur_ctx) = exec.ngram_context(hint_rank0)
                         {
@@ -3334,15 +3737,17 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                         }
                         Ok(())
                     };
+                    let has_after_copy = async_dma || lookahead_spec.is_some();
                     let post_launch: Option<
                         &mut dyn FnMut(&Layer0Executor<'_>) -> Result<(), ExecutorError>,
-                    > = lookahead_spec.is_some().then_some(&mut lookahead_hook);
+                    > = has_after_copy.then_some(&mut after_copy_hook);
                     if double_buffer {
-                        // Wave Q14 + Q16: rank 1 reads chunk k-1 from `peer_staging`, so rank 0
-                        // launches chunk k into `streams_a` immediately without stalling on
-                        // PCIe P2P; inside post_launch we FIRST wait on `copy_rx` and enqueue
-                        // `streams_a -> peer_staging`, THEN pre-stage chunk k+1 on CPU while
-                        // GPU 0 executes chunk k, synchronize, then ack `ack_tx`.
+                        // Wave Q14 + Q16 + P2: rank 1 reads chunk k-1 from `peer_staging`
+                        // (already preloaded into GPU 1's other receive slot under async DMA),
+                        // so rank 0 launches chunk k into `streams_a` immediately; inside
+                        // post_launch we FIRST wait on `copy_rx` and enqueue
+                        // `streams_a -> peer_staging`, THEN publish `r0_ready_event` for GPU 1's
+                        // `peer_dma.stream` and pre-stage chunk k+1 on CPU while GPU 0 executes.
                         let mut wait_hook = |exec: &Layer0Executor<'_>| {
                             let event = copy_rx.recv().map_err(|_| {
                                 ExecutorError::InvalidBatch(
@@ -3350,7 +3755,9 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                                         .into(),
                                 )
                             })?;
-                            exec.wait_for_peer_payload(event)
+                            exec.wait_for_peer_payload(event)?;
+                            let _ = ack_tx.send(());
+                            Ok(())
                         };
                         let staged = prefill_rank0_stage_with_hooks(
                             rank0,
@@ -3367,7 +3774,6 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                                 let _ = rank0.resolve_failed_generation_step(input.request.rank0);
                             }
                         })?;
-                        let _ = ack_tx.send(());
                         Ok((staged, next_lookahead, hit))
                     } else {
                         if peer {
@@ -3399,12 +3805,14 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                     }
                 },
             );
-            let worker_result = worker_result.map_err(ExecutorError::InvalidBatch)?;
+            let worker_result = worker_result.map_err(ExecutorError::InvalidBatch);
             match (produced, worker_result) {
                 (Err(_), Err(worker_error)) => Err(worker_error),
-                (Err(error), Ok(_)) => Err(error),
-                (Ok(_), Err(error)) => Err(error),
-                (Ok(staged), Ok(_)) => Ok(staged),
+                (Err(error), Ok(Ok(_))) => Err(error),
+                (Err(_), Ok(Err(worker_error))) => Err(worker_error),
+                (Ok(_), Err(worker_error)) => Err(worker_error),
+                (Ok(_), Ok(Err(error))) => Err(error),
+                (Ok(staged), Ok(Ok(_))) => Ok(staged),
             }
         } else {
             let rank0 = &mut self.rank0;
@@ -3412,18 +3820,18 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             std::thread::scope(|scope| {
                 let worker = PrefillRank1Worker {
                     rank1,
-                    drafter,
+                    drafter: drafter.as_deref_mut(),
                     job,
                     copy_done: copy_tx,
                     copy_ack: ack_rx,
+                    next_dma_rx,
                 };
                 let handle = scope.spawn(move || worker.run());
-                // `ack_tx` lives only in this block, which ends before the
-                // join below: sending after the wait releases the worker's
-                // copy event, and dropping it on this thread's error path
-                // disconnects the ack and releases it too.
+                // `ack_tx` and `next_dma_tx` live only in this block, which ends before
+                // the join below so errors/aborts never deadlock `PeerCopyAck` or `EventAck`.
                 let produced = {
                     let ack_tx = ack_tx;
+                    let mut next_dma_tx = next_dma_tx;
                     (|| {
                         let batch0 = build_prefill_rank0_batch(inputs);
                         let prepared = rank0.prepare_generation_staging(&batch0, kind0)?;
@@ -3435,9 +3843,41 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                                             .into(),
                                     )
                                 })?;
-                                exec.wait_for_peer_payload(event)
+                                exec.wait_for_peer_payload(event)?;
+                                let _ = ack_tx.send(());
+                                Ok(())
                             };
-                            let staged = prefill_rank0_stage_with_peer_wait(
+                            let mut after_copy_hook = |exec: &Layer0Executor<'_>| {
+                                if let Some(tx) = next_dma_tx.take() {
+                                    let ready_event = exec.record_stream_event()?;
+                                    let mut offset = 0usize;
+                                    let mut next_rows = Vec::with_capacity(inputs.len());
+                                    for input in inputs {
+                                        let tokens = input.token_ids.len();
+                                        next_rows.push((
+                                            exec.peer_staging_handle(offset, tokens)?,
+                                            tokens,
+                                        ));
+                                        offset += tokens;
+                                    }
+                                    let raw = ready_event.raw_handle();
+                                    let (r0_ack_tx, r0_ack_rx) = std::sync::mpsc::channel();
+                                    let _ = tx.send(NextPeerDma {
+                                        r0_ready_event: raw,
+                                        rows: next_rows,
+                                        ack_tx: r0_ack_tx,
+                                    });
+                                    let _r0_ready_ack = EventAck {
+                                        event: Some(ready_event),
+                                        ack: Some(r0_ack_rx),
+                                    };
+                                }
+                                Ok(())
+                            };
+                            let post_launch: Option<
+                                &mut dyn FnMut(&Layer0Executor<'_>) -> Result<(), ExecutorError>,
+                            > = async_dma.then_some(&mut after_copy_hook);
+                            let staged = prefill_rank0_stage_with_hooks(
                                 rank0,
                                 peer,
                                 inputs,
@@ -3445,6 +3885,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                                 &batch0,
                                 Some(prepared),
                                 Some(&mut wait_hook),
+                                post_launch,
                             )
                             .inspect_err(|_| {
                                 for input in inputs {
@@ -3452,7 +3893,6 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                                         rank0.resolve_failed_generation_step(input.request.rank0);
                                 }
                             })?;
-                            let _ = ack_tx.send(());
                             Ok((staged, None, false))
                         } else {
                             if peer {
@@ -3493,7 +3933,19 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                     (Ok(staged), Ok(_)) => Ok(staged),
                 }
             })
-        }?;
+        };
+        let (staged, next_lookahead, hit) = match step_result {
+            Ok(step) => step,
+            Err(error) => {
+                if async_dma {
+                    let _ = self.rank1.drain_peer_async_dma();
+                }
+                if let Some(drafter) = drafter.as_deref() {
+                    let _ = drafter.drain_mtp_embed_async_dma();
+                }
+                return Err(error);
+            }
+        };
         if hit {
             self.prefill_lookahead_hits += 1;
         }
@@ -3507,7 +3959,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// staged or pending.
     pub fn prefill_drain(
         &mut self,
-        drafter: Option<&mut BatchedMtpDrafter<'_>>,
+        mut drafter: Option<&mut BatchedMtpDrafter<'_>>,
         draft_count: usize,
     ) -> Result<Vec<(i32, Vec<i32>)>, ExecutorError> {
         self.prefill_lookahead = None;
@@ -3519,7 +3971,21 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             draft_count,
             phase_timing: self.phase_timing,
         };
-        prefill_rank1_finish(&mut self.rank1, drafter, job, None, None)
+        let result = prefill_rank1_finish(
+            &mut self.rank1,
+            drafter.as_deref_mut(),
+            job,
+            None,
+            None,
+            None,
+        );
+        if result.is_err() {
+            let _ = self.rank1.drain_peer_async_dma();
+            if let Some(drafter) = drafter.as_deref() {
+                let _ = drafter.drain_mtp_embed_async_dma();
+            }
+        }
+        result
     }
 
     /// One batched decode step: every `(request, token)` pair contributes
@@ -4135,7 +4601,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// staged or pending on either rank.
     pub fn verify_stage_overlapped_with_prefill_finish(
         &mut self,
-        drafter: Option<&mut BatchedMtpDrafter<'_>>,
+        mut drafter: Option<&mut BatchedMtpDrafter<'_>>,
         verify_inputs: &[(BatchedRequest, i64, &[i32])],
         verify_forced: &[ForcedRows],
         draft_count: usize,
@@ -4197,10 +4663,11 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         let result = std::thread::scope(|scope| {
             let worker = PrefillRank1Worker {
                 rank1,
-                drafter,
+                drafter: drafter.as_deref_mut(),
                 job,
                 copy_done: copy_tx,
                 copy_ack: ack_rx,
+                next_dma_rx: None,
             };
             let handle = scope.spawn(move || worker.run());
             let produced = {
@@ -4238,6 +4705,10 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             }
         });
         if result.is_err() {
+            let _ = self.rank1.drain_peer_async_dma();
+            if let Some(drafter) = drafter.as_deref() {
+                let _ = drafter.drain_mtp_embed_async_dma();
+            }
             self.resolve_pending(&finish_requests);
         }
         result
@@ -4867,8 +5338,19 @@ fn log_graph_steps(rank: usize, executor: &Layer0Executor<'_>) {
     }
 }
 
+impl Drop for TwoRankGenerator<'_, '_> {
+    fn drop(&mut self) {
+        // Synchronize any in-flight GPU 1 async P2P DMA before `self.rank0`
+        // drops and frees its `peer_staging` source buffer.
+        let _ = self.rank1.drain_peer_async_dma();
+    }
+}
+
 impl Drop for BatchedGenerator<'_, '_> {
     fn drop(&mut self) {
+        // Synchronize any in-flight GPU 1 async P2P DMA before `self.rank0`
+        // drops and frees its `peer_staging` source buffer.
+        let _ = self.rank1.drain_peer_async_dma();
         log_graph_steps(0, &self.rank0);
         log_graph_steps(1, &self.rank1);
     }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Raw SM80 CUDA BF16 Tensor-Core Chunk-64 WY Gated Delta Rule (GDN) prefill
-// kernels (Wave Q8b, `gdn_chunk_cuda`).
+// kernels (Wave Q8b `gdn_chunk_cuda` + Wave P5a `gdn_chunk_cuda_v3`).
 //
-// Two entry points in one SM80 cubin (`gdn_chunk_prefill.cubin`):
+// Three entry points in one SM80 cubin (`gdn_chunk_prefill.cubin`):
 //   1. `gdn_chunk64_wy_prep_cuda`: fully parallel across all chunks and value
 //      heads. Computes cumulative log-decay `g_cum` in FP32, builds strictly
 //      lower-triangular `A = tril(beta * exp(g_cum[i] - g_cum[j]) * (K @ K^T), -1)`
@@ -29,6 +29,14 @@
 //      Grid: (4, N * 48, 1), Block: (128, 1, 1) (4 warps).
 //      Static smem: 29,440 B (<= 32 KiB -> 3 CTAs/SM), 0 B dynamic smem,
 //      0 B spills/stack.
+//
+//   3. `gdn_conv_prepare_ba_prefill_cuda` (Wave P5a): fused prefill causal
+//      conv1d (K=4) + SiLU + final conv_state update + L2-normalized FP32 q/k +
+//      BF16 v + direct in_proj_ba decay/beta (eliminates split_ba_bf16,
+//      gdn_conv_prefill, gdn_conv_final_state, gdn_prefill_prepare, and the
+//      63 MB/layer conv_output HBM round-trip).
+//      Grid: (cdiv(M, 64), B * 80, 1), Block: (128, 1, 1) (4 warps x 16 tokens).
+//      0 B static smem, 0 B dynamic smem, 0 B spills/stack.
 //
 // Fixed Qwen 3.8 Flash Next GDN dimensions:
 //   H = 16, HV = 48 (GROUP = 3), K = 128, V = 128, CHUNK = 64, BV = 32,
@@ -57,6 +65,15 @@ constexpr int BLOCK_THREADS = NUM_WARPS * 32;  // 128
 constexpr int64_t GDN_HEAD_STATE_STRIDE = static_cast<int64_t>(GDN_V) * GDN_K;
 constexpr int64_t GDN_STATE_STRIDE = static_cast<int64_t>(GDN_HV) * GDN_HEAD_STATE_STRIDE;
 constexpr int64_t GDN_INDICES_SEQ_STRIDE = 5;
+constexpr int GDN_KEY_DIM = GDN_H * GDN_K;                       // 2048
+constexpr int GDN_VALUE_DIM = GDN_HV * GDN_V;                    // 6144
+constexpr int GDN_CONV_DIM = 2 * GDN_KEY_DIM + GDN_VALUE_DIM;    // 10240
+constexpr int GDN_CONV_CHUNKS = GDN_CONV_DIM / GDN_K;            // 80
+constexpr int GDN_CONV_STATE_STRIDE = 7;
+constexpr int64_t GDN_CONV_STATE_SEQ_STRIDE =
+    static_cast<int64_t>(GDN_CONV_DIM) * GDN_CONV_STATE_STRIDE;  // 71680
+constexpr int GDN_BA_STRIDE = 2 * GDN_HV;                        // 96: [b(0..48), a(48..96)]
+constexpr int GDN_CONV_PREFILL_WARP_T = 16;                      // 4 warps * 16 = 64 tokens/CTA
 
 // Bank-conflict-free 32-bit XOR swizzle for FP32 tiles of width 64 or 128.
 // Mask is in {0, 4, 8, 12, 16, 20, 24, 28} (always 4-float / 16-byte aligned),
@@ -1099,6 +1116,295 @@ void gdn_chunk64_state_scan_cuda(
             const int c = (idx & 31) << 2;
             *reinterpret_cast<float4*>(ht_base + static_cast<int64_t>(r) * GDN_K + c) =
                 *reinterpret_cast<const float4*>(&smem.H[swz128_f32(r, c)]);
+        }
+    }
+}
+
+namespace {
+
+__device__ __forceinline__ float4 unpack_bf16x4_u2(uint2 raw) {
+    const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
+    const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
+    const float2 f0 = __bfloat1622float2(lo);
+    const float2 f1 = __bfloat1622float2(hi);
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
+__device__ __forceinline__ float4 load_bf16x4_as_f32_chunk(const __nv_bfloat16* ptr) {
+    return unpack_bf16x4_u2(*reinterpret_cast<const uint2*>(ptr));
+}
+
+__device__ __forceinline__ __nv_bfloat162 u32_as_bf16x2(uint32_t word) {
+    return *reinterpret_cast<const __nv_bfloat162*>(&word);
+}
+
+__device__ __forceinline__ void load_and_update_conv_state_ch(
+    __nv_bfloat16* __restrict__ prior,
+    int64_t pos0,
+    int64_t pos1,
+    __nv_bfloat16 xl0,
+    __nv_bfloat16 xl1,
+    __nv_bfloat16 xl2,
+    float& c0_out,
+    float& c1_out,
+    float& c2_out
+) {
+    const __nv_bfloat16 s0 = prior[0];
+    const __nv_bfloat16 s1 = prior[1];
+    const __nv_bfloat16 s2 = prior[2];
+    c0_out = __bfloat162float(s0);
+    c1_out = __bfloat162float(s1);
+    c2_out = __bfloat162float(s2);
+    // Exact parity with gdn_conv_final_state_kernel for seq_len == 1, 2, >= 3:
+    //   seq_len == 1: pos0=-2 -> s1, pos1=-1 -> s2, pos2=0 -> xl2
+    //   seq_len == 2: pos0=-1 -> s2, pos1=0 -> xl1, pos2=1 -> xl2
+    //   seq_len >= 3: pos0>=0 -> xl0, pos1>=0 -> xl1, pos2>=0 -> xl2
+    prior[0] = (pos0 >= 0) ? xl0 : ((pos0 == -2) ? s1 : s2);
+    prior[1] = (pos1 >= 0) ? xl1 : s2;
+    prior[2] = xl2;
+}
+
+}  // namespace
+
+// Stage 0 (Wave P5a): Fused prefill causal conv1d (K=4) + SiLU + final
+// conv_state update + L2-normalized FP32 q/k + BF16 v + direct in_proj_ba
+// decay/beta.
+//
+// Race-free single-launch design:
+//   Each CTA covers up to 64 tokens (4 independent warps x 16 tokens/warp) for
+//   one (sequence, 128-channel chunk). Every warp with (tile_idx > 0 || warp_id > 0)
+//   starts at local_start >= 16 >= 3, so it reads its 3-tap halo solely from
+//   read-only x_ptr and NEVER touches conv_state_ptr. Only (tile_idx == 0 &&
+//   warp_id == 0) reads initial conv_state[slot] into registers AND writes the
+//   final 3 history taps back to conv_state[slot], eliminating any WAR race
+//   with zero inter-CTA sync, 0 B smem, and 0 B spills/stack.
+//
+// Grid: (cdiv(M, 64), B * 80, 1), Block: (128, 1, 1) (4 warps).
+// Alignment: x_ptr, w_ptr, q_ptr, k_ptr, v_ptr, o_ptr (if non-null) must be
+// 8-byte aligned (w_ptr 16-byte aligned) and stride_x_token / stride_o_token
+// multiples of 4.
+extern "C" __global__ __launch_bounds__(BLOCK_THREADS)
+void gdn_conv_prepare_ba_prefill_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const __nv_bfloat16* __restrict__ w_ptr,
+    __nv_bfloat16* __restrict__ conv_state_ptr,
+    const int32_t* __restrict__ conv_state_indices_ptr,
+    const int32_t* __restrict__ num_accepted_tokens_ptr,
+    const int32_t* __restrict__ query_start_loc_ptr,
+    __nv_bfloat16* __restrict__ o_ptr,
+    float* __restrict__ q_ptr,
+    float* __restrict__ k_ptr,
+    __nv_bfloat16* __restrict__ v_ptr,
+    const float* __restrict__ A_log_ptr,
+    const __nv_bfloat16* __restrict__ ba_ptr,
+    const __nv_bfloat16* __restrict__ dt_bias_ptr,
+    float* __restrict__ decay_ptr,
+    float* __restrict__ beta_ptr,
+    float scale,
+    float softplus_beta,
+    float softplus_threshold,
+    int32_t batch,
+    int32_t num_cache_lines,
+    int64_t stride_x_token,
+    int64_t stride_o_token
+) {
+    if (batch <= 0 || (stride_x_token & 3) != 0 ||
+        (o_ptr != nullptr && (stride_o_token & 3) != 0)) {
+        return;
+    }
+
+    const int64_t tile_idx = static_cast<int64_t>(blockIdx.x);
+    const int i_nc = static_cast<int>(blockIdx.y);
+    const int idx_seq = i_nc / GDN_CONV_CHUNKS;
+    const int chunk = i_nc % GDN_CONV_CHUNKS;
+    if (idx_seq >= batch) {
+        return;
+    }
+
+    const int64_t conv_state_idx = static_cast<int64_t>(
+        conv_state_indices_ptr[static_cast<int64_t>(idx_seq) * GDN_INDICES_SEQ_STRIDE]);
+    if (conv_state_idx <= 0 || conv_state_idx >= static_cast<int64_t>(num_cache_lines)) {
+        return;
+    }
+
+    const int64_t bos = static_cast<int64_t>(query_start_loc_ptr[idx_seq]);
+    const int64_t eos = static_cast<int64_t>(query_start_loc_ptr[idx_seq + 1]);
+    const int64_t seq_len = eos - bos;
+    if (seq_len <= 0) {
+        return;
+    }
+
+    const int64_t accepted_offset =
+        static_cast<int64_t>(num_accepted_tokens_ptr[idx_seq]) - 1;
+    if (accepted_offset < 0 || accepted_offset + 2 >= GDN_CONV_STATE_STRIDE) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t local_start =
+        tile_idx * GDN_CHUNK + static_cast<int64_t>(warp_id) * GDN_CONV_PREFILL_WARP_T;
+    if (local_start >= seq_len) {
+        return;
+    }
+    const int L_warp = static_cast<int>(
+        (seq_len - local_start) < GDN_CONV_PREFILL_WARP_T
+            ? (seq_len - local_start)
+            : GDN_CONV_PREFILL_WARP_T);
+    const int64_t t_warp = bos + local_start;
+
+    // For value chunks (chunk in 32..79 -> head in 0..47), compute decay & beta
+    // in parallel across lanes 0..L_warp-1 BEFORE loading conv weights/state to
+    // minimize live register pressure inside the token loop.
+    if (chunk >= 2 * GDN_H) {
+        const int head = chunk - 2 * GDN_H;
+        if (lane < L_warp) {
+            const int64_t tok = t_warp + lane;
+            const int64_t gate_offset = tok * GDN_HV + head;
+            const int64_t ba_row = tok * GDN_BA_STRIDE;
+            // in_proj_ba layout is [b(0..48), a(48..96)] per token (see split_ba_bf16).
+            const float b_val = __bfloat162float(ba_ptr[ba_row + head]);
+            const float a_val = __bfloat162float(ba_ptr[ba_row + GDN_HV + head]);
+            const float x_gate = a_val + __bfloat162float(dt_bias_ptr[head]);
+            const float bx = softplus_beta * x_gate;
+            const float softplus_x =
+                (bx <= softplus_threshold)
+                    ? ((1.0f / softplus_beta) * logf(1.0f + expf(bx)))
+                    : x_gate;
+            const float g = -expf(A_log_ptr[head]) * softplus_x;
+            decay_ptr[gate_offset] = expf(g);
+            beta_ptr[gate_offset] = 1.0f / (1.0f + expf(-b_val));
+        }
+    }
+
+    const int64_t feat_base =
+        static_cast<int64_t>(chunk) * GDN_K + static_cast<int64_t>(lane) * 4;
+
+    // Load 4 channels x 4 taps of conv1d weights via two 128-bit coalesced loads.
+    const uint4 w_raw0 = *reinterpret_cast<const uint4*>(w_ptr + feat_base * 4);
+    const uint4 w_raw1 = *reinterpret_cast<const uint4*>(w_ptr + feat_base * 4 + 8);
+    const float4 w0 = unpack_bf16x4_u2(make_uint2(w_raw0.x, w_raw0.y));
+    const float4 w1 = unpack_bf16x4_u2(make_uint2(w_raw0.z, w_raw0.w));
+    const float4 w2 = unpack_bf16x4_u2(make_uint2(w_raw1.x, w_raw1.y));
+    const float4 w3 = unpack_bf16x4_u2(make_uint2(w_raw1.z, w_raw1.w));
+
+    // Initialize 3-tap sliding window (c0, c1, c2) in FP32 registers.
+    float4 c0, c1, c2;
+    if (local_start == 0) {
+        // Only (tile_idx == 0 && warp_id == 0) enters here for this (seq, chunk).
+        const int64_t pos0 = seq_len - 3;
+        const int64_t pos1 = seq_len - 2;
+        const int64_t pos2 = seq_len - 1;
+        const uint2 r0 = (pos0 >= 0)
+            ? *reinterpret_cast<const uint2*>(x_ptr + (bos + pos0) * stride_x_token + feat_base)
+            : make_uint2(0u, 0u);
+        const uint2 r1 = (pos1 >= 0)
+            ? *reinterpret_cast<const uint2*>(x_ptr + (bos + pos1) * stride_x_token + feat_base)
+            : make_uint2(0u, 0u);
+        const uint2 r2 = *reinterpret_cast<const uint2*>(
+            x_ptr + (bos + pos2) * stride_x_token + feat_base);
+
+        const __nv_bfloat162 r0_lo = u32_as_bf16x2(r0.x);
+        const __nv_bfloat162 r0_hi = u32_as_bf16x2(r0.y);
+        const __nv_bfloat162 r1_lo = u32_as_bf16x2(r1.x);
+        const __nv_bfloat162 r1_hi = u32_as_bf16x2(r1.y);
+        const __nv_bfloat162 r2_lo = u32_as_bf16x2(r2.x);
+        const __nv_bfloat162 r2_hi = u32_as_bf16x2(r2.y);
+
+        __nv_bfloat16* prior0 =
+            conv_state_ptr + conv_state_idx * GDN_CONV_STATE_SEQ_STRIDE +
+            feat_base * GDN_CONV_STATE_STRIDE + accepted_offset;
+        load_and_update_conv_state_ch(
+            prior0, pos0, pos1,
+            __low2bfloat16(r0_lo), __low2bfloat16(r1_lo), __low2bfloat16(r2_lo),
+            c0.x, c1.x, c2.x);
+        load_and_update_conv_state_ch(
+            prior0 + GDN_CONV_STATE_STRIDE, pos0, pos1,
+            __high2bfloat16(r0_lo), __high2bfloat16(r1_lo), __high2bfloat16(r2_lo),
+            c0.y, c1.y, c2.y);
+        load_and_update_conv_state_ch(
+            prior0 + 2 * GDN_CONV_STATE_STRIDE, pos0, pos1,
+            __low2bfloat16(r0_hi), __low2bfloat16(r1_hi), __low2bfloat16(r2_hi),
+            c0.z, c1.z, c2.z);
+        load_and_update_conv_state_ch(
+            prior0 + 3 * GDN_CONV_STATE_STRIDE, pos0, pos1,
+            __high2bfloat16(r0_hi), __high2bfloat16(r1_hi), __high2bfloat16(r2_hi),
+            c0.w, c1.w, c2.w);
+    } else {
+        // local_start >= 16 >= 3: read 3-tap halo strictly from read-only x_ptr.
+        c0 = load_bf16x4_as_f32_chunk(x_ptr + (t_warp - 3) * stride_x_token + feat_base);
+        c1 = load_bf16x4_as_f32_chunk(x_ptr + (t_warp - 2) * stride_x_token + feat_base);
+        c2 = load_bf16x4_as_f32_chunk(x_ptr + (t_warp - 1) * stride_x_token + feat_base);
+    }
+
+    for (int i = 0; i < L_warp; ++i) {
+        const int64_t tok = t_warp + i;
+        const float4 c3 = load_bf16x4_as_f32_chunk(x_ptr + tok * stride_x_token + feat_base);
+
+        const float s0 = fmaf(c3.x, w0.w, fmaf(c2.x, w0.z, fmaf(c1.x, w0.y, c0.x * w0.x)));
+        const float s1 = fmaf(c3.y, w1.w, fmaf(c2.y, w1.z, fmaf(c1.y, w1.y, c0.y * w1.x)));
+        const float s2 = fmaf(c3.z, w2.w, fmaf(c2.z, w2.z, fmaf(c1.z, w2.y, c0.z * w2.x)));
+        const float s3 = fmaf(c3.w, w3.w, fmaf(c2.w, w3.z, fmaf(c1.w, w3.y, c0.w * w3.x)));
+
+        c0 = c1;
+        c1 = c2;
+        c2 = c3;
+
+        const float silu0 = s0 / (1.0f + expf(-s0));
+        const float silu1 = s1 / (1.0f + expf(-s1));
+        const float silu2 = s2 / (1.0f + expf(-s2));
+        const float silu3 = s3 / (1.0f + expf(-s3));
+
+        const __nv_bfloat162 b01 = __floats2bfloat162_rn(silu0, silu1);
+        const __nv_bfloat162 b23 = __floats2bfloat162_rn(silu2, silu3);
+
+        if (o_ptr != nullptr) {
+            uint2 raw_o;
+            raw_o.x = *reinterpret_cast<const uint32_t*>(&b01);
+            raw_o.y = *reinterpret_cast<const uint32_t*>(&b23);
+            *reinterpret_cast<uint2*>(o_ptr + tok * stride_o_token + feat_base) = raw_o;
+        }
+
+        if (chunk < 2 * GDN_H) {
+            const float2 r01 = __bfloat1622float2(b01);
+            const float2 r23 = __bfloat1622float2(b23);
+            float sq = fmaf(r01.x, r01.x,
+                       fmaf(r01.y, r01.y,
+                       fmaf(r23.x, r23.x, r23.y * r23.y)));
+            #pragma unroll
+            for (int offset = 16; offset >= 1; offset >>= 1) {
+                sq += __shfl_xor_sync(0xffffffffu, sq, offset);
+            }
+            const float inv = rsqrtf(sq + 1e-6f);
+            if (chunk < GDN_H) {
+                const float4 q_out = make_float4(
+                    (r01.x * inv) * scale,
+                    (r01.y * inv) * scale,
+                    (r23.x * inv) * scale,
+                    (r23.y * inv) * scale);
+                *reinterpret_cast<float4*>(
+                    q_ptr + tok * GDN_KEY_DIM + static_cast<int64_t>(chunk) * GDN_K +
+                    static_cast<int64_t>(lane) * 4) = q_out;
+            } else {
+                const int head = chunk - GDN_H;
+                const float4 k_out = make_float4(
+                    r01.x * inv,
+                    r01.y * inv,
+                    r23.x * inv,
+                    r23.y * inv);
+                *reinterpret_cast<float4*>(
+                    k_ptr + tok * GDN_KEY_DIM + static_cast<int64_t>(head) * GDN_K +
+                    static_cast<int64_t>(lane) * 4) = k_out;
+            }
+        } else {
+            const int head = chunk - 2 * GDN_H;
+            uint2 raw_v;
+            raw_v.x = *reinterpret_cast<const uint32_t*>(&b01);
+            raw_v.y = *reinterpret_cast<const uint32_t*>(&b23);
+            *reinterpret_cast<uint2*>(
+                v_ptr + tok * GDN_VALUE_DIM + static_cast<int64_t>(head) * GDN_V +
+                static_cast<int64_t>(lane) * 4) = raw_v;
         }
     }
 }

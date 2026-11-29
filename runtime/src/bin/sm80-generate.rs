@@ -115,6 +115,12 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
         }
     }
     engine.finish()?;
+    if engine.options.mtp_batch_fast {
+        return Err(
+            "--mtp-batch-fast is only supported by sm80-serve with --max-batch 2 or more (BatchedMtpDrafter)"
+                .to_owned(),
+        );
+    }
     if engine.options.mtp_single_graph {
         return Err(
             "--mtp-single-graph is only supported by sm80-serve with --max-batch 2 or more (BatchedMtpDrafter)"
@@ -1357,6 +1363,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         "prefill_including_absorb_ms": milliseconds(prefill_including_absorb_seconds),
         "pp_overlap_prefill": arguments.engine.pp_overlap_prefill,
         "pp_peer_double_buffer": arguments.engine.pp_peer_double_buffer,
+        "pp_prefill_async_dma": arguments.engine.pp_prefill_async_dma,
         "pp_split": arguments.engine.pp_split,
         "decode": latency_summary(&decode_wall_seconds),
         "decode_warmup": latency_summary(&decode_warmup_seconds),
@@ -2629,6 +2636,85 @@ mod tests {
     }
 
     #[test]
+    fn pp_prefill_async_dma_cli_defaults_off_and_validates() {
+        let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
+        let base = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels_root",
+            "--prompt-ids",
+            "1,2",
+            "--output",
+            "out.json",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(!base.engine.pp_prefill_async_dma);
+
+        let enabled = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels_root",
+            "--prompt-ids",
+            "1,2",
+            "--output",
+            "out.json",
+            "--pp-overlap-prefill",
+            "--pp-peer",
+            "on",
+            "--pp-peer-double-buffer",
+            "--pp-prefill-async-dma",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(enabled.engine.pp_prefill_async_dma);
+
+        assert!(
+            parse(&[
+                "--rank0-package",
+                "r0.qep",
+                "--rank1-package",
+                "r1.qep",
+                "--kernels",
+                "kernels_root",
+                "--prompt-ids",
+                "1,2",
+                "--output",
+                "out.json",
+                "--pp-overlap-prefill",
+                "--pp-prefill-async-dma",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--rank0-package",
+                "r0.qep",
+                "--rank1-package",
+                "r1.qep",
+                "--kernels",
+                "kernels_root",
+                "--prompt-ids",
+                "1,2",
+                "--output",
+                "out.json",
+                "--pp-overlap-prefill",
+                "--pp-peer-double-buffer",
+                "--pp-peer",
+                "off",
+                "--pp-prefill-async-dma",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn mtp_single_graph_is_rejected_on_sm80_generate() {
         let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
         let err = parse(&[
@@ -2681,6 +2767,8 @@ mod tests {
         .unwrap();
         assert!(ok_fc.engine.options.mtp_fc_w8a16);
         assert!(!ok_fc.engine.options.mtp_single_graph);
+        assert!(!ok_fc.engine.options.mtp_batch_fast);
+        assert!(!ok_fc.engine.options.fast_batch_topk);
 
         let tree_err = parse(&[
             "--rank0-package",
@@ -2708,6 +2796,34 @@ mod tests {
         .err()
         .expect("--mtp-tree must be rejected on sm80-generate");
         assert!(tree_err.contains("--mtp-tree"), "{tree_err}");
+
+        let batch_err = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--mtp-package",
+            "mtp.qep",
+            "--mtp",
+            "4",
+            "--kernels",
+            "kernels_root",
+            "--cuda-graph",
+            "--fast-draft-sampling",
+            "--draft-head",
+            "w8a16",
+            "--draft-vocab",
+            "vocab.json",
+            "--mtp-single-graph",
+            "--mtp-batch-fast",
+            "--prompt-ids",
+            "1,2",
+            "--output",
+            "out.json",
+        ])
+        .err()
+        .expect("sm80-generate must reject --mtp-batch-fast");
+        assert!(batch_err.contains("--mtp-batch-fast"), "{batch_err}");
     }
 
     #[test]

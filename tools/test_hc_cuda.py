@@ -34,12 +34,17 @@ if str(ROOT) not in sys.path:
 
 from tools.hc_cuda import (
     CUBIN_NAME,
+    HC_DOWN_M64_PARTIALS_FLOATS,
     HC_DOWN_MAX_N,
     HC_DOWN_N_TILE,
     HC_DOWN_PARTIALS_FLOATS,
     HC_DOWN_SPLIT_COUNTERS_U32,
     HC_DOWN_V5_N_TILE,
+    HC_GATED_MIX_CHUNKS,
+    HC_GATED_MIX_THREADS,
     HC_H,
+    HC_M64_MAX_M,
+    HC_MAX_M,
     HC_R,
     HC_SPLIT_K,
     HC_STREAMS,
@@ -55,14 +60,19 @@ from tools.hc_cuda import (
 TEST_MS = (0, 1, 3, 5, 8, 15, 16)
 REPACKED_PARITY_MS = (1, 5, 8, 9, 16)
 V5_PARITY_MS = (1, 5, 7, 8)
+V6_M64_PARITY_MS = (1, 16, 17, 20, 25, 32, 40, 48, 63, 64)
+V7_GATED_MIX_PARITY_MS = (0, 1, 5, 16, 64, 65, 257, 1024, 3072)
 V5_DOWN_NS = (320, 336)
 TEST_DOWN_NS = (320, 324, 336)
 TEST_DOWN_KS = (64, 192, 320, 10240)
 REPLAY_ITERS = 12
 BENCH_MS = (1, 5, 7, 8, 16)
+V6_M64_BENCH_MS = (20, 25, 40, 64)
+V7_GATED_MIX_BENCH_MS = (1024, 2048, 3072)
 BENCH_WARMUP = 20
 BENCH_ITERS = 200
 DEFAULT_EPS = 1e-6
+CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 2
 
 
 def _cdiv(a: int, b: int) -> int:
@@ -262,6 +272,19 @@ def reference_hc_repack_down_w8a16_np(w_down_q: np.ndarray) -> np.ndarray:
     return out.reshape(rows, cols)
 
 
+def reference_hc_gated_mix_chunks_np(normed: np.ndarray, gates: np.ndarray) -> np.ndarray:
+    """Exact NumPy reference for `hc_gated_mix_chunks_cuda` (Wave P5b v7)."""
+    norm32 = f32_to_bf16_rn_np(normed).reshape(-1, HC_STREAMS, HC_H)
+    gates32 = f32_to_bf16_rn_np(gates).reshape(-1, HC_STREAMS, HC_H)
+    m = norm32.shape[0]
+    if m == 0:
+        return np.empty((0, HC_H), dtype=np.float32)
+    acc = np.zeros((m, HC_H), dtype=np.float32)
+    for s in range(HC_STREAMS):
+        acc = acc + sigmoid_f32_np(gates32[:, s, :]) * norm32[:, s, :]
+    return f32_to_bf16_rn_np(acc * np.float32(0.25))
+
+
 def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any]:
     return {
         "mode": "dry-run",
@@ -272,6 +295,8 @@ def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any
         "m_values": list(TEST_MS),
         "repacked_parity_m_values": list(REPACKED_PARITY_MS),
         "v5_parity_m_values": list(V5_PARITY_MS),
+        "v6_m64_parity_m_values": list(V6_M64_PARITY_MS),
+        "v7_gated_mix_parity_m_values": list(V7_GATED_MIX_PARITY_MS),
         "v5_down_n_values": list(V5_DOWN_NS),
         "v5_down_n_tile": HC_DOWN_V5_N_TILE,
         "v5_up_n_tile": HC_UP_V5_N_TILE,
@@ -282,7 +307,7 @@ def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any
         "down_n_tile": HC_DOWN_N_TILE,
         "split_k": HC_SPLIT_K,
         "replay_iters": REPLAY_ITERS,
-        "weight_formats": ["bf16", "w8a16", "w8a16_repacked", "w8a16_v5"],
+        "weight_formats": ["bf16", "w8a16", "w8a16_repacked", "w8a16_v5", "w8a16_v6_m64"],
         "guard_cases": [
             "hc_combine_norm_cuda: tokens=0, tokens=-1, combine=0_null_ptrs",
             "hc_down_*_fused_cuda: m=0, m=-1, m=17, n=0, n=-4, k=0, k=32, n=320_null_injection, n=324_null_injection",
@@ -293,9 +318,13 @@ def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any
             "hc_combine_norm_down_w8a16_repacked_m8_cuda: m=0, m=-1, m=9, n=0, combine=0_null_ptrs, n=336_null_injection",
             "hc_down_w8a16_repacked_fused_cuda: m=0, m=17, k=64, bit_exact_m9_m16",
             "hc_up_gated_mix_w8a16_repacked_m8_cuda: m=0, m=-1, m=9, staged_injection_handoff",
+            "hc_down_w8a16_repacked_fused_m64_cuda: m=0, m=-1, m=65, n=0, k=64, n=336_null_injection, back_to_back_replay",
+            "hc_up_gated_mix_w8a16_repacked_m64_cuda: m=0, m=-1, m=65, bit_exact_m1_m64",
+            "hc_gated_mix_chunks_cuda: tokens=0, tokens=-1, parity_m1_m3072",
         ],
         "bench": bench,
-        "bench_m_values": list(BENCH_MS) if bench else [],
+        "bench_m_values": list(BENCH_MS) + list(V6_M64_BENCH_MS) if bench else [],
+        "v7_gated_mix_bench_m_values": list(V7_GATED_MIX_BENCH_MS) if bench else [],
         "bench_warmup": BENCH_WARMUP if bench else 0,
         "bench_iters": BENCH_ITERS if bench else 0,
     }
@@ -310,6 +339,11 @@ class Driver:
             ctypes.POINTER(ctypes.c_void_p),
             ctypes.c_void_p,
             ctypes.c_char_p,
+        ]
+        self.lib.cuFuncGetAttribute.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_int,
+            ctypes.c_void_p,
         ]
         self.lib.cuLaunchKernel.argtypes = [
             ctypes.c_void_p,
@@ -353,6 +387,15 @@ class Driver:
             )
             functions[spec["name"]] = (spec, fn)
         return functions
+
+    def local_size_bytes(self, fn: ctypes.c_void_p) -> int:
+        value = ctypes.c_int(0)
+        self.check(
+            self.lib.cuFuncGetAttribute(
+                ctypes.byref(value), CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fn
+            )
+        )
+        return int(value.value)
 
     def prepare_launch(
         self,
@@ -464,6 +507,13 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
     missing = [name for name in expected_names if name not in functions]
     if missing:
         raise RuntimeError(f"missing expected kernels in pack: {missing}")
+
+    local_sizes: dict[str, int] = {}
+    for name in expected_names:
+        _, fn = functions[name]
+        lmem = driver.local_size_bytes(fn)
+        local_sizes[name] = lmem
+        assert lmem == 0, f"{name}: CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES={lmem} != 0"
 
     gen = torch.Generator(device=device)
     gen.manual_seed(20261126)
@@ -1285,6 +1335,296 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
 
     assert torch.all(split_counters == 0), "split_counters non-zero after v5 verification"
 
+    # 6. Wave P3 (hc_cuda_v6): M <= 64 W8A16 repacked hc_down + hc_up parity,
+    #    null-injection guard, and back-to-back self-cleaning replay determinism.
+    partials_m64 = torch.empty((HC_DOWN_M64_PARTIALS_FLOATS,), dtype=torch.float32, device=device)
+    max_v6_down_m64_ulp = 0
+    max_v6_down_m64_abs = 0.0
+    max_v6_up_m64_ulp = 0
+    max_v6_up_m64_abs = 0.0
+    v6_replay_max_ulp = 0
+
+    # 6a. Guard checks on v6 m64 entry points.
+    v6_lr_guard = torch.full((1, HC_R), -2.5, dtype=torch.bfloat16, device=device)
+    v6_inj_guard = torch.full((1, HC_STREAMS), -2.5, dtype=torch.bfloat16, device=device)
+    v6_up_guard = torch.full((1, HC_H), -4.5, dtype=torch.bfloat16, device=device)
+    for bad_m, bad_n, bad_k in (
+        (0, 336, 10240),
+        (-1, 336, 10240),
+        (HC_M64_MAX_M + 1, 336, 10240),
+        (20, 0, 10240),
+        (20, -4, 10240),
+        (20, 336, 0),
+        (20, 336, 64),
+        (20, 336, 192),
+    ):
+        driver.launch(
+            functions["hc_down_w8a16_repacked_fused_m64_cuda"],
+            down_grid(HC_DOWN_MAX_N),
+            (256, 1, 1),
+            0,
+            [0, 0, 0, v6_lr_guard, v6_inj_guard, partials_m64, split_counters, bad_m, bad_n, bad_k],
+            stream,
+        )
+    for bad_m in (0, -1, HC_M64_MAX_M + 1):
+        driver.launch(
+            functions["hc_up_gated_mix_w8a16_repacked_m64_cuda"],
+            (up_grid_x, 1, 1),
+            (128, 1, 1),
+            0,
+            [0, 0, 0, 0, v6_up_guard, bad_m],
+            stream,
+        )
+    torch.cuda.synchronize(device)
+    assert torch.all(v6_lr_guard == -2.5) and torch.all(v6_inj_guard == -2.5)
+    assert torch.all(v6_up_guard == -4.5)
+    assert torch.all(split_counters == 0)
+
+    # 6b. Bit-exact parity for M = 1, 16, 17, 20, 25, 32, 40, 48, 63, 64 across N = 320, 336.
+    for n in V5_DOWN_NS:
+        w_q_raw_n, w_q_rep_n, w_scales_n = v5_w_down_map[n]
+        w_deq_n = w_q_raw_n.float() * w_scales_n[:, None]
+        for m in V6_M64_PARITY_MS:
+            x_m64 = torch.randn((m, HC_STREAMS * HC_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+            lr_m64 = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
+            inj_m64 = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device) if n > HC_R else 0
+            driver.launch(
+                functions["hc_down_w8a16_repacked_fused_m64_cuda"],
+                down_grid(n),
+                (256, 1, 1),
+                0,
+                [x_m64, w_q_rep_n, w_scales_n, lr_m64, inj_m64, partials_m64, split_counters, m, n, HC_STREAMS * HC_H],
+                stream,
+            )
+
+            # Reference: tile v5 hc_down_w8a16_repacked_fused_cuda in 16-row slices (0-ULP bit-exact!).
+            lr_tiled = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
+            inj_tiled = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device) if n > HC_R else None
+            for m0 in range(0, m, HC_MAX_M):
+                m_tile = min(HC_MAX_M, m - m0)
+                x_slice = x_m64[m0 : m0 + m_tile].contiguous()
+                lr_slice = torch.empty((m_tile, HC_R), dtype=torch.bfloat16, device=device)
+                inj_slice = (
+                    torch.empty((m_tile, HC_STREAMS), dtype=torch.bfloat16, device=device)
+                    if n > HC_R
+                    else 0
+                )
+                driver.launch(
+                    functions["hc_down_w8a16_repacked_fused_cuda"],
+                    down_grid(n),
+                    (256, 1, 1),
+                    0,
+                    [x_slice, w_q_rep_n, w_scales_n, lr_slice, inj_slice, partials, split_counters, m_tile, n, HC_STREAMS * HC_H],
+                    stream,
+                )
+                lr_tiled[m0 : m0 + m_tile].copy_(lr_slice)
+                if inj_tiled is not None:
+                    inj_tiled[m0 : m0 + m_tile].copy_(inj_slice)
+            torch.cuda.synchronize(device)
+
+            u_lr = _bf16_ulp_diff_torch(lr_m64, lr_tiled)
+            max_v6_down_m64_ulp = max(max_v6_down_m64_ulp, u_lr)
+            assert u_lr == 0, f"hc_down_w8a16_repacked_fused_m64_cuda lr M={m} N={n} ulp={u_lr}"
+            proj_ref = (x_m64.float() @ w_deq_n.T).to(torch.bfloat16)
+            sc_ref = proj_ref[:, :HC_R].float() * 0.25
+            lr_ref = (sc_ref * torch.sigmoid(sc_ref)).to(torch.bfloat16)
+            diff_lr = float((lr_m64.float() - lr_ref.float()).abs().max().item())
+            max_v6_down_m64_abs = max(max_v6_down_m64_abs, diff_lr)
+            assert torch.allclose(lr_m64.float(), lr_ref.float(), atol=2e-2, rtol=2e-2), (
+                f"hc_down_w8a16_repacked_fused_m64_cuda lr ref M={m} N={n} max_abs={diff_lr}"
+            )
+            if inj_tiled is not None:
+                u_inj = _bf16_ulp_diff_torch(inj_m64, inj_tiled)
+                max_v6_down_m64_ulp = max(max_v6_down_m64_ulp, u_inj)
+                assert u_inj == 0, f"hc_down_w8a16_repacked_fused_m64_cuda inj M={m} N={n} ulp={u_inj}"
+
+    # 6c. General K=256 check + (n=336, injection_out=nullptr) guard at M=40.
+    w_k256_bf16 = torch.randn((336, 256), dtype=torch.bfloat16, device=device, generator=gen) * 0.05
+    w_k256_raw, w_k256_scales = _quantize_w8a16_torch(w_k256_bf16)
+    w_k256_rep = w_k256_raw.clone()
+    driver.launch(
+        functions["hc_repack_down_w8a16_cuda"],
+        (_cdiv(336, HC_DOWN_N_TILE), 1, 1),
+        (256, 1, 1),
+        0,
+        [w_k256_rep, 336, 256],
+        stream,
+    )
+    for m in (20, 64):
+        x_k256 = torch.randn((m, 256), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+        lr_k256 = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
+        inj_k256 = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device)
+        driver.launch(
+            functions["hc_down_w8a16_repacked_fused_m64_cuda"],
+            down_grid(336),
+            (256, 1, 1),
+            0,
+            [x_k256, w_k256_rep, w_k256_scales, lr_k256, inj_k256, partials_m64, split_counters, m, 336, 256],
+            stream,
+        )
+        lr_k256_tiled = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
+        inj_k256_tiled = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device)
+        for m0 in range(0, m, HC_MAX_M):
+            m_tile = min(HC_MAX_M, m - m0)
+            lr_s = torch.empty((m_tile, HC_R), dtype=torch.bfloat16, device=device)
+            inj_s = torch.empty((m_tile, HC_STREAMS), dtype=torch.bfloat16, device=device)
+            driver.launch(
+                functions["hc_down_w8a16_repacked_fused_cuda"],
+                down_grid(336),
+                (256, 1, 1),
+                0,
+                [x_k256[m0 : m0 + m_tile].contiguous(), w_k256_rep, w_k256_scales, lr_s, inj_s, partials, split_counters, m_tile, 336, 256],
+                stream,
+            )
+            lr_k256_tiled[m0 : m0 + m_tile].copy_(lr_s)
+            inj_k256_tiled[m0 : m0 + m_tile].copy_(inj_s)
+        torch.cuda.synchronize(device)
+        assert _bf16_ulp_diff_torch(lr_k256, lr_k256_tiled) == 0, f"v6 down K=256 lr M={m}"
+        assert _bf16_ulp_diff_torch(inj_k256, inj_k256_tiled) == 0, f"v6 down K=256 inj M={m}"
+
+    x_null40 = torch.randn((40, HC_STREAMS * HC_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+    lr_null40 = torch.empty((40, HC_R), dtype=torch.bfloat16, device=device)
+    driver.launch(
+        functions["hc_down_w8a16_repacked_fused_m64_cuda"],
+        down_grid(336),
+        (256, 1, 1),
+        0,
+        [x_null40, w_q_rep_336, w_scales_336, lr_null40, 0, partials_m64, split_counters, 40, 336, HC_STREAMS * HC_H],
+        stream,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.all(split_counters == 0), "split_counters non-zero after v6 n=336 null-injection guard"
+
+    # 6d. hc_up_gated_mix_w8a16_repacked_m64_cuda bit-exact parity across M = 1..64.
+    for m in V6_M64_PARITY_MS:
+        lr_in = torch.randn((m, HC_R), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+        normed_in = torch.randn((m, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device, generator=gen)
+        out_m64 = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
+        driver.launch(
+            functions["hc_up_gated_mix_w8a16_repacked_m64_cuda"],
+            (up_grid_x, 1, 1),
+            (128, 1, 1),
+            0,
+            [lr_in, w_up_q_repacked, w_up_scales, normed_in, out_m64, m],
+            stream,
+        )
+        out_tiled = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
+        for m0 in range(0, m, HC_MAX_M):
+            m_tile = min(HC_MAX_M, m - m0)
+            out_s = torch.empty((m_tile, HC_H), dtype=torch.bfloat16, device=device)
+            driver.launch(
+                functions["hc_up_gated_mix_w8a16_repacked_cuda"],
+                (up_grid_x, 1, 1),
+                (128, 1, 1),
+                0,
+                [
+                    lr_in[m0 : m0 + m_tile].contiguous(),
+                    w_up_q_repacked,
+                    w_up_scales,
+                    normed_in[m0 : m0 + m_tile].contiguous(),
+                    out_s,
+                    m_tile,
+                ],
+                stream,
+            )
+            out_tiled[m0 : m0 + m_tile].copy_(out_s)
+        torch.cuda.synchronize(device)
+        u_up = _bf16_ulp_diff_torch(out_m64, out_tiled)
+        max_v6_up_m64_ulp = max(max_v6_up_m64_ulp, u_up)
+        assert u_up == 0 and torch.equal(out_m64, out_tiled), (
+            f"hc_up_gated_mix_w8a16_repacked_m64_cuda M={m} not bit-exact: ulp={u_up}"
+        )
+        gates_ref = (lr_in.float() @ w_up_deq.T).to(torch.bfloat16).view(m, HC_STREAMS, HC_H)
+        up_ref = ((torch.sigmoid(gates_ref.float()) * normed_in.float()).sum(dim=1) * 0.25).to(
+            torch.bfloat16
+        )
+        diff_up = float((out_m64.float() - up_ref.float()).abs().max().item())
+        max_v6_up_m64_abs = max(max_v6_up_m64_abs, diff_up)
+        assert torch.allclose(out_m64.float(), up_ref.float(), atol=2e-2, rtol=2e-2), (
+            f"hc_up_gated_mix_w8a16_repacked_m64_cuda ref M={m} max_abs={diff_up}"
+        )
+
+    # 6e. Back-to-back v6 m64 replay determinism without re-zeroing split_counters.
+    for m in (17, 20, 40, 64):
+        x_rep = torch.randn((m, HC_STREAMS * HC_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+        lr_rep = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
+        inj_rep = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device)
+        first_lr = None
+        first_inj = None
+        for rep in range(REPLAY_ITERS):
+            driver.launch(
+                functions["hc_down_w8a16_repacked_fused_m64_cuda"],
+                down_grid(336),
+                (256, 1, 1),
+                0,
+                [x_rep, w_q_rep_336, w_scales_336, lr_rep, inj_rep, partials_m64, split_counters, m, 336, HC_STREAMS * HC_H],
+                stream,
+            )
+            torch.cuda.synchronize(device)
+            if rep == 0:
+                first_lr = lr_rep.clone()
+                first_inj = inj_rep.clone()
+            else:
+                assert first_lr is not None and first_inj is not None
+                u0 = _bf16_ulp_diff_torch(lr_rep, first_lr)
+                u1 = _bf16_ulp_diff_torch(inj_rep, first_inj)
+                v6_replay_max_ulp = max(v6_replay_max_ulp, u0, u1)
+                assert max(u0, u1) == 0, f"v6 m64 replay non-deterministic M={m} iter={rep}: {(u0, u1)}"
+
+    assert torch.all(split_counters == 0), "split_counters non-zero after v6 m64 verification"
+
+    # Wave P5b (hc_cuda_v7): hc_gated_mix_chunks_cuda parity + invalid-dim guards (0-1 ULP BF16).
+    max_v7_gated_mix_ulp = 0
+    max_v7_gated_mix_abs = 0.0
+    if "hc_gated_mix_chunks_cuda" in functions:
+        mix_fn = functions["hc_gated_mix_chunks_cuda"]
+        # Guard: tokens <= 0 must leave sentinel untouched.
+        sentinel = torch.full((4, HC_H), -9.0, dtype=torch.bfloat16, device=device)
+        dummy_in = torch.zeros((4, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device)
+        for bad_t in (0, -1):
+            driver.launch(
+                mix_fn,
+                (1, HC_GATED_MIX_CHUNKS, 1),
+                (HC_GATED_MIX_THREADS, 1, 1),
+                0,
+                [dummy_in, dummy_in, sentinel, bad_t],
+                stream,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(
+                sentinel, torch.full((4, HC_H), -9.0, dtype=torch.bfloat16, device=device)
+            ), f"hc_gated_mix_chunks_cuda wrote on tokens={bad_t}"
+        for m in V7_GATED_MIX_PARITY_MS:
+            if m == 0:
+                continue
+            norm_t = torch.randn(
+                (m, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device, generator=gen
+            )
+            gates_t = torch.randn(
+                (m, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device, generator=gen
+            ) * 2.0
+            out_t = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
+            driver.launch(
+                mix_fn,
+                (m, HC_GATED_MIX_CHUNKS, 1),
+                (HC_GATED_MIX_THREADS, 1, 1),
+                0,
+                [norm_t, gates_t, out_t, m],
+                stream,
+            )
+            torch.cuda.synchronize()
+            acc_ref = torch.zeros((m, HC_H), dtype=torch.float32, device=device)
+            for s_idx in range(HC_STREAMS):
+                acc_ref = acc_ref + torch.sigmoid(gates_t[:, s_idx, :].float()) * norm_t[:, s_idx, :].float()
+            ref_t = (acc_ref * 0.25).to(torch.bfloat16)
+            ulp = _bf16_ulp_diff_torch(out_t, ref_t)
+            abs_err = float((out_t.float() - ref_t.float()).abs().max().item())
+            max_v7_gated_mix_ulp = max(max_v7_gated_mix_ulp, ulp)
+            max_v7_gated_mix_abs = max(max_v7_gated_mix_abs, abs_err)
+            assert ulp <= 1, (
+                f"hc_gated_mix_chunks_cuda parity failed at M={m}: ulp={ulp} abs={abs_err}"
+            )
+
     result: dict[str, Any] = {
         "mode": "execute",
         "status": "PASS",
@@ -1315,6 +1655,16 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         "v5_max_up_ulp": max_v5_up_ulp,
         "v5_max_e2e_ulp": max_v5_e2e_ulp,
         "v5_replay_max_ulp": v5_replay_max_ulp,
+        "v6_m64_parity_m_values": list(V6_M64_PARITY_MS),
+        "v6_max_down_m64_ulp": max_v6_down_m64_ulp,
+        "v6_max_down_m64_abs": max_v6_down_m64_abs,
+        "v6_max_up_m64_ulp": max_v6_up_m64_ulp,
+        "v6_max_up_m64_abs": max_v6_up_m64_abs,
+        "v6_replay_max_ulp": v6_replay_max_ulp,
+        "v7_gated_mix_parity_m_values": list(V7_GATED_MIX_PARITY_MS),
+        "v7_max_gated_mix_ulp": max_v7_gated_mix_ulp,
+        "v7_max_gated_mix_abs": max_v7_gated_mix_abs,
+        "local_size_bytes": local_sizes,
     }
 
     if bench:
@@ -1426,6 +1776,77 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                 row_bench["total_v5_us"] = round(t_v5_tot, 3)
                 row_bench["v5_speedup_vs_v4_repacked"] = round(t_v4_rep / t_v5_tot, 3)
             bench_results[f"M={m}"] = row_bench
+        for m in V6_M64_BENCH_MS:
+            streams = torch.randn((m, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device, generator=gen)
+            block = torch.randn((m, HC_H), dtype=torch.bfloat16, device=device, generator=gen)
+            inj_in = torch.randn((m, HC_STREAMS), dtype=torch.bfloat16, device=device, generator=gen)
+            has_pending = torch.ones((m,), dtype=torch.int32, device=device)
+            comb_out = torch.empty_like(streams)
+            norm_out = torch.empty_like(streams)
+            lr_out = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
+            inj_out = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device)
+            final_out = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
+
+            launch_cn = driver.prepare_launch(
+                functions["hc_combine_norm_cuda"],
+                (m, HC_STREAMS, 1),
+                (256, 1, 1),
+                0,
+                [streams, block, inj_in, has_pending, weight, comb_out, norm_out, 1, DEFAULT_EPS, m],
+                stream,
+            )
+            launch_v6_down = driver.prepare_launch(
+                functions["hc_down_w8a16_repacked_fused_m64_cuda"],
+                down_grid(336),
+                (256, 1, 1),
+                0,
+                [norm_out, w_q_rep_336, w_scales_336, lr_out, inj_out, partials_m64, split_counters, m, 336, HC_STREAMS * HC_H],
+                stream,
+            )
+            launch_v6_up = driver.prepare_launch(
+                functions["hc_up_gated_mix_w8a16_repacked_m64_cuda"],
+                (up_grid_x, 1, 1),
+                (128, 1, 1),
+                0,
+                [lr_out, w_up_q_repacked, w_up_scales, norm_out, final_out, m],
+                stream,
+            )
+            t_cn = _bench_cuda_fn(launch_cn)
+            t_v6_down = _bench_cuda_fn(launch_v6_down)
+            t_v6_up = _bench_cuda_fn(launch_v6_up)
+            bench_results[f"M={m}"] = {
+                "hc_combine_norm_us": round(t_cn, 3),
+                "hc_down_w8a16_repacked_m64_us": round(t_v6_down, 3),
+                "hc_up_gated_mix_w8a16_repacked_m64_us": round(t_v6_up, 3),
+                "total_v6_m64_us": round(t_cn + t_v6_down + t_v6_up, 3),
+            }
+        if "hc_gated_mix_chunks_cuda" in functions:
+            mix_fn = functions["hc_gated_mix_chunks_cuda"]
+            for m in V7_GATED_MIX_BENCH_MS:
+                norm_t = torch.randn(
+                    (m, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device, generator=gen
+                )
+                gates_t = torch.randn(
+                    (m, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device, generator=gen
+                )
+                out_t = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
+                launch_mix = driver.prepare_launch(
+                    mix_fn,
+                    (m, HC_GATED_MIX_CHUNKS, 1),
+                    (HC_GATED_MIX_THREADS, 1, 1),
+                    0,
+                    [norm_t, gates_t, out_t, m],
+                    stream,
+                )
+                t_mix_us = _bench_cuda_fn(launch_mix)
+                # 141.6 MB/mix at M=3072 -> bandwidth in GB/s: (2 * 4 + 1) * H * 2 * M / (t_us * 1e3)
+                bytes_moved = m * (2 * HC_STREAMS + 1) * HC_H * 2
+                bw_gbs = bytes_moved / (t_mix_us * 1e3) if t_mix_us > 0.0 else 0.0
+                bench_results[f"gated_mix_M={m}"] = {
+                    "hc_gated_mix_chunks_us": round(t_mix_us, 3),
+                    "hc_gated_mix_52blocks_ms": round(t_mix_us * 52.0 / 1000.0, 3),
+                    "effective_bw_gbs": round(bw_gbs, 1),
+                }
         assert torch.all(split_counters == 0), "split_counters non-zero after batched bench"
         result["bench"] = bench_results
 

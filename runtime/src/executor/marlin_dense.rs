@@ -128,6 +128,36 @@ pub(crate) const N32_DECODE_GEMM_NAMES: [&str; 3] = [
 /// (`(N / 64) * 4 = 160` CTAs for `N=2560`, zero spin-waiting, bit-exact fixed reduction order).
 pub(crate) const SK4_DECODE_GEMM_NAME: &str = "marlin_dense_u8_m8_k128_n64_t128_s3_sk4";
 const SK4_SPLIT_K: u32 = 4;
+/// Wave P1b: 3-stage SM80 `M=9..48` multi-CTA `k64_n128_t128_s3` batch-decode tiles
+/// (2-4 CTAs/SM, zero-lock `grid = N / 128` for `qsa_qkv_idx` 109 and `in_proj_qkvz` 128).
+#[cfg(test)]
+pub(crate) const BATCH_DECODE_S3_GEMM_NAMES: [&str; 3] = [
+    "marlin_dense_u8_m16_k64_n128_t128_s3",
+    "marlin_dense_u8_m32_k64_n128_t128_s3",
+    "marlin_dense_u8_m48_k64_n128_t128_s3",
+];
+/// Wave P1b: 3-stage SM80 `M=9..48` coalesced `N=64` parallel self-cleaning `Split-K=4`
+/// batch-decode tiles (`(N / 64) * 4 = 160` CTAs for `N=2560`, `<= 62 KiB` smem -> 2-4 CTAs/SM).
+pub(crate) const BATCH_DECODE_SK4_GEMM_NAMES: [&str; 3] = [
+    "marlin_dense_u8_m16_k128_n64_t128_s3_sk4",
+    "marlin_dense_u8_m32_k128_n64_t128_s3_sk4",
+    "marlin_dense_u8_m48_k128_n64_t128_s3_sk4",
+];
+/// All 6 Wave P1b batch-decode GEMM kernels.
+pub(crate) const BATCH_DECODE_GEMM_NAMES: [&str; 6] = [
+    "marlin_dense_u8_m16_k64_n128_t128_s3",
+    "marlin_dense_u8_m32_k64_n128_t128_s3",
+    "marlin_dense_u8_m48_k64_n128_t128_s3",
+    "marlin_dense_u8_m16_k128_n64_t128_s3_sk4",
+    "marlin_dense_u8_m32_k128_n64_t128_s3_sk4",
+    "marlin_dense_u8_m48_k128_n64_t128_s3_sk4",
+];
+/// Wave P1a: Minimum `M` for `--marlin-dense-dequant-cublas` (prefill dequant + cuBLASLt).
+pub(crate) const DEQUANT_CUBLAS_MIN_M: u32 = 512;
+/// Wave P1a: Maximum reusable BF16 scratch elements (`16384 * 2560 = 41,943,040` elems = `80 MiB`),
+/// covering `in_proj_qkvz`, `qsa_qkv_idx`, `gdn_out`, `qsa_out`, `ple`, `shared`, and `mtp.fc_*`
+/// while never allocating for `lm_head` (`248320 * 2560 = 1.2 GiB`) or `draft_head`.
+pub(crate) const DEQUANT_CUBLAS_MAX_ELEMS: usize = 16_384 * 2_560;
 /// Dedicated secondary FP32 reduce buffer (`96 * 1024` floats = `384 KiB`) allocated ONLY when
 /// `--mtp-fc-overlap` is active on the MTP drafter so concurrent `mtp.fc_embedding` (`self.stream`)
 /// and `mtp.fc_hidden` (`aux.stream`) never race on `c_tmp`/`locks`.
@@ -151,6 +181,7 @@ const PREPROCESS_NAMES: [&str; 4] = [
     "marlin_zero_i32",
 ];
 pub(super) const QUANTIZE_BF16_ROWS: &str = "marlin_dense_quantize_bf16_rows";
+pub(super) const DEQUANT_BF16: &str = "marlin_dense_dequant_bf16_cuda";
 
 /// Validates `--marlin-dense-decode-config <auto|NAME>`.
 pub fn validate_decode_config(text: &str) -> Result<(), String> {
@@ -169,6 +200,7 @@ fn is_gemm_name(name: &str) -> bool {
         || FAST_DECODE_GEMM_NAMES.contains(&name)
         || N32_DECODE_GEMM_NAMES.contains(&name)
         || name == SK4_DECODE_GEMM_NAME
+        || BATCH_DECODE_GEMM_NAMES.contains(&name)
 }
 
 fn fast_decode_expected_shape(name: &str) -> Option<(u32, u32, u32)> {
@@ -198,6 +230,18 @@ fn sk4_decode_expected_shape(name: &str) -> Option<(u32, u32, u32, u32, u32)> {
     }
 }
 
+fn batch_decode_expected_shape(name: &str) -> Option<(u32, u32, u32, u32, u32)> {
+    match name {
+        "marlin_dense_u8_m16_k64_n128_t128_s3" => Some((64, 128, 128, 0, 1)),
+        "marlin_dense_u8_m32_k64_n128_t128_s3" => Some((64, 128, 128, 0, 2)),
+        "marlin_dense_u8_m48_k64_n128_t128_s3" => Some((64, 128, 128, 0, 3)),
+        "marlin_dense_u8_m16_k128_n64_t128_s3_sk4" => Some((128, 64, 128, 0, 1)),
+        "marlin_dense_u8_m32_k128_n64_t128_s3_sk4" => Some((128, 64, 128, 0, 2)),
+        "marlin_dense_u8_m48_k128_n64_t128_s3_sk4" => Some((128, 64, 128, 0, 3)),
+        _ => None,
+    }
+}
+
 struct DenseGemmConfig {
     spec: KernelSpec,
     registers: i32,
@@ -224,6 +268,7 @@ pub(crate) struct MarlinDenseBackend<'ctx> {
     fast_decode_gemms: Vec<DenseGemmConfig>,
     n32_decode_gemms: Vec<KernelSpec>,
     sk4_decode_gemm: Option<KernelSpec>,
+    batch_decode_gemms: Vec<DenseGemmConfig>,
     preprocess_specs: HashMap<String, KernelSpec>,
     functions: HashMap<String, Function<'ctx>>,
     sms: i32,
@@ -232,11 +277,14 @@ pub(crate) struct MarlinDenseBackend<'ctx> {
     fast_decode: bool,
     n32_decode: bool,
     sk4_decode: bool,
+    batch_decode: bool,
+    dequant_cublas: bool,
     forced_decode_config: Option<String>,
     locks: DeviceBuffer<'ctx, i32>,
     c_tmp: DeviceBuffer<'ctx, f32>,
     aux_locks: Option<DeviceBuffer<'ctx, i32>>,
     aux_c_tmp: Option<DeviceBuffer<'ctx, f32>>,
+    dequant_bf16: Option<DeviceBuffer<'ctx, u16>>,
 }
 
 pub(crate) struct MarlinDenseLaunch<'a, 'ctx> {
@@ -270,11 +318,34 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
     }
 
     /// Total device scratch bytes including optional secondary `--mtp-fc-overlap` workspace.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn device_bytes_with_aux(
         sms: i32,
         tiles: MarlinDenseTiles,
         fast_decode: bool,
         aux_workspace: bool,
+    ) -> usize {
+        Self::device_bytes_with_p1(sms, tiles, fast_decode, aux_workspace, false, 0)
+    }
+
+    /// Wave P1a reusable BF16 dequant scratch bytes (`0 B` when `dequant_cublas` is false).
+    pub fn dequant_bf16_bytes(dequant_cublas: bool, dequant_scratch_elems: usize) -> usize {
+        if dequant_cublas {
+            dequant_scratch_elems.saturating_mul(std::mem::size_of::<u16>())
+        } else {
+            0
+        }
+    }
+
+    /// Total device scratch bytes including optional `--mtp-fc-overlap` aux workspace and
+    /// Wave P1a `--marlin-dense-dequant-cublas` BF16 scratch (`0 B` when off or shared).
+    pub fn device_bytes_with_p1(
+        sms: i32,
+        tiles: MarlinDenseTiles,
+        fast_decode: bool,
+        aux_workspace: bool,
+        dequant_cublas: bool,
+        dequant_scratch_elems: usize,
     ) -> usize {
         Self::device_bytes_for(sms, tiles, fast_decode)
             + if aux_workspace {
@@ -282,6 +353,7 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
             } else {
                 0
             }
+            + Self::dequant_bf16_bytes(dequant_cublas, dequant_scratch_elems)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -339,6 +411,7 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load_with_d8_options(
         ctx: &'ctx Context,
         stream: &Stream<'ctx>,
@@ -349,6 +422,39 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         n32_decode: bool,
         sk4_decode: bool,
         allocate_aux_workspace: bool,
+    ) -> Result<Self, ExecutorError> {
+        Self::load_with_p1_options(
+            ctx,
+            stream,
+            directory,
+            tiles,
+            fast_decode,
+            decode_config,
+            n32_decode,
+            sk4_decode,
+            allocate_aux_workspace,
+            false,
+            false,
+            0,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_p1_options(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        directory: &Path,
+        tiles: MarlinDenseTiles,
+        fast_decode: bool,
+        decode_config: Option<&str>,
+        n32_decode: bool,
+        sk4_decode: bool,
+        allocate_aux_workspace: bool,
+        batch_decode: bool,
+        dequant_cublas: bool,
+        dequant_scratch_elems: usize,
+        shared_dequant_bf16: Option<DeviceBuffer<'ctx, u16>>,
     ) -> Result<Self, ExecutorError> {
         if !fast_decode && decode_config.is_some() {
             return Err(ExecutorError::Manifest(
@@ -433,14 +539,41 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
                 "Marlin dense kernel set is missing {SK4_DECODE_GEMM_NAME}; rebuild marlin_dense for --marlin-dense-sk4-decode"
             )));
         }
+        let batch_present = BATCH_DECODE_GEMM_NAMES
+            .iter()
+            .filter(|name| specs.contains_key(**name))
+            .count();
+        if batch_present > 0 && batch_present != BATCH_DECODE_GEMM_NAMES.len() {
+            let missing = BATCH_DECODE_GEMM_NAMES
+                .iter()
+                .find(|name| !specs.contains_key(**name))
+                .expect("missing batch-decode entry");
+            return Err(ExecutorError::Manifest(format!(
+                "Marlin dense kernel set is missing {missing}; rebuild marlin_dense"
+            )));
+        }
+        if batch_decode && batch_present != BATCH_DECODE_GEMM_NAMES.len() {
+            let missing = BATCH_DECODE_GEMM_NAMES[0];
+            return Err(ExecutorError::Manifest(format!(
+                "Marlin dense kernel set is missing {missing}; rebuild marlin_dense for --marlin-dense-batch-decode"
+            )));
+        }
         let optional = usize::from(specs.contains_key(QUANTIZE_BF16_ROWS));
+        let dequant_present = usize::from(specs.contains_key(DEQUANT_BF16));
+        if dequant_cublas && dequant_present == 0 {
+            return Err(ExecutorError::Manifest(format!(
+                "Marlin dense kernel set is missing {DEQUANT_BF16}; rebuild marlin_dense for --marlin-dense-dequant-cublas"
+            )));
+        }
         if specs.len()
             != GEMM_NAMES.len()
                 + PREPROCESS_NAMES.len()
                 + optional
+                + dequant_present
                 + fast_present
                 + n32_present
                 + sk4_present
+                + batch_present
         {
             return Err(ExecutorError::Manifest(
                 "Marlin dense kernel set has unexpected entries".to_owned(),
@@ -478,7 +611,8 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
                 function.set_max_dynamic_shared_memory(max_shared as u32)?;
             } else if (FAST_DECODE_GEMM_NAMES.contains(&spec.name.as_str())
                 || N32_DECODE_GEMM_NAMES.contains(&spec.name.as_str())
-                || spec.name == SK4_DECODE_GEMM_NAME)
+                || spec.name == SK4_DECODE_GEMM_NAME
+                || BATCH_DECODE_GEMM_NAMES.contains(&spec.name.as_str()))
                 && spec.shared_memory_bytes > 48 * 1024
             {
                 function.set_max_dynamic_shared_memory(spec.shared_memory_bytes)?;
@@ -532,6 +666,27 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         } else {
             None
         };
+        let mut batch_decode_gemms = Vec::new();
+        if batch_present == BATCH_DECODE_GEMM_NAMES.len() {
+            for name in BATCH_DECODE_GEMM_NAMES {
+                let spec = specs[name].clone();
+                validate_gemm_config(&spec, max_shared - 512)?;
+                if batch_decode {
+                    let registers = functions[name].num_registers()?;
+                    batch_decode_gemms.push(DenseGemmConfig { spec, registers });
+                }
+            }
+        }
+        if batch_decode {
+            for name in GEMM_NAMES
+                .iter()
+                .filter(|name| !name.starts_with("marlin_dense_u8_m8_"))
+            {
+                let spec = specs[*name].clone();
+                let registers = functions[*name].num_registers()?;
+                batch_decode_gemms.push(DenseGemmConfig { spec, registers });
+            }
+        }
         if fast_decode {
             for name in DECODE_CONFIG_NAMES.iter().filter(|name| {
                 !FAST_DECODE_GEMM_NAMES.contains(name)
@@ -546,7 +701,9 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         let preprocess_specs = specs
             .into_iter()
             .filter(|(name, _)| {
-                PREPROCESS_NAMES.contains(&name.as_str()) || name == QUANTIZE_BF16_ROWS
+                PREPROCESS_NAMES.contains(&name.as_str())
+                    || name == QUANTIZE_BF16_ROWS
+                    || name == DEQUANT_BF16
             })
             .collect();
         let (aux_locks, aux_c_tmp) = if allocate_aux_workspace {
@@ -557,12 +714,21 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         } else {
             (None, None)
         };
+        let dequant_bf16 = if dequant_cublas && dequant_scratch_elems > 0 {
+            match shared_dequant_bf16 {
+                Some(buf) if buf.len() >= dequant_scratch_elems => Some(buf),
+                _ => Some(ctx.allocate::<u16>(dequant_scratch_elems)?),
+            }
+        } else {
+            None
+        };
         let backend = Self {
             context: ctx,
             gemms,
             fast_decode_gemms,
             n32_decode_gemms,
             sk4_decode_gemm,
+            batch_decode_gemms,
             preprocess_specs,
             functions,
             sms,
@@ -571,11 +737,14 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
             fast_decode,
             n32_decode,
             sk4_decode,
+            batch_decode,
+            dequant_cublas,
             forced_decode_config,
             locks: ctx.allocate(sms as usize * 4)?,
             c_tmp: ctx.allocate(c_tmp_elements(sms, tiles, fast_decode))?,
             aux_locks,
             aux_c_tmp,
+            dequant_bf16,
         };
         backend.launch_zero(stream, &backend.locks)?;
         if let Some(aux_locks) = &backend.aux_locks {
@@ -595,6 +764,23 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
 
     pub fn sk4_decode_enabled(&self) -> bool {
         self.sk4_decode
+    }
+
+    pub fn batch_decode_enabled(&self) -> bool {
+        self.batch_decode
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn dequant_cublas_enabled(&self) -> bool {
+        self.dequant_cublas
+    }
+
+    pub fn has_dequant_bf16(&self) -> bool {
+        self.preprocess_specs.contains_key(DEQUANT_BF16)
+    }
+
+    pub fn dequant_bf16_buffer(&self) -> Option<&DeviceBuffer<'ctx, u16>> {
+        self.dequant_bf16.as_ref()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -672,6 +858,22 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
             )
         {
             return Ok(launch);
+        }
+        // Wave P1b (`--marlin-dense-batch-decode`): M = 9..=64 multi-CTA occupancy + SK4
+        // zero-lock batch decode with exact per-kernel shared memory (0 B extra VRAM).
+        // Never alters M <= 8 or M > 64.
+        if self.batch_decode && (9..=WIDE_M).contains(&prob_m) {
+            return select_batch_decode(
+                &self.batch_decode_gemms,
+                &self.functions,
+                self.sms,
+                self.max_shared,
+                c_tmp_len,
+                locks_len,
+                prob_m,
+                prob_n,
+                prob_k,
+            );
         }
         // Wave D5 (`--marlin-dense-n32-decode`): zero-lock 3-stage N=32 narrow-N decode/absorb
         // tiles (`N >= 1024` and `N / 64 < sms`, e.g. `N=2560` -> 80 zero-lock CTAs on 74 SMs,
@@ -768,6 +970,87 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
 
     pub fn has_quantize_bf16_rows(&self) -> bool {
         self.preprocess_specs.contains_key(QUANTIZE_BF16_ROWS)
+    }
+
+    /// Wave P1a: Dequantizes a `.marlin`-repacked W8A16 weight + permuted BF16 scales
+    /// into row-major `[size_n, size_k]` BF16 for prefill `cuBLASLt` dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_dequant_bf16(
+        &self,
+        stream: &Stream<'ctx>,
+        weight: &TensorBuffer<'ctx>,
+        scales: &TensorBuffer<'ctx>,
+        output: &DeviceBuffer<'ctx, u16>,
+        size_n: u32,
+        size_k: u32,
+        size_n_padded: u32,
+    ) -> Result<(), ExecutorError> {
+        if !self.has_dequant_bf16() {
+            return Err(ExecutorError::Manifest(format!(
+                "Marlin dense kernel set is missing {DEQUANT_BF16}; rebuild marlin_dense"
+            )));
+        }
+        if size_n == 0
+            || size_k == 0
+            || !size_k.is_multiple_of(16)
+            || size_n_padded < size_n
+            || !size_n_padded.is_multiple_of(64)
+        {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "invalid Marlin dense BF16 dequantization shape [{size_n}, {size_k}] (padded {size_n_padded})"
+            )));
+        }
+        let needed_out = (size_n as usize)
+            .checked_mul(size_k as usize)
+            .ok_or_else(|| {
+                ExecutorError::InvalidPackage(
+                    "Marlin dense dequant output size overflow".to_owned(),
+                )
+            })?;
+        let needed_weight = (size_n_padded as usize)
+            .checked_mul(size_k as usize)
+            .ok_or_else(|| {
+                ExecutorError::InvalidPackage(
+                    "Marlin dense dequant weight size overflow".to_owned(),
+                )
+            })?;
+        if output.len() < needed_out {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "Marlin dense dequant BF16 scratch too small: need {needed_out} elems, have {}",
+                output.len()
+            )));
+        }
+        match weight {
+            TensorBuffer::U8(buf) if buf.len() >= needed_weight => {}
+            _ => {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "Marlin dense dequant expects U8 weight of at least {needed_weight} bytes"
+                )));
+            }
+        }
+        match scales {
+            TensorBuffer::Bf16(buf) if buf.len() >= size_n_padded as usize => {}
+            _ => {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "Marlin dense dequant expects BF16 scales of at least {size_n_padded} elements"
+                )));
+            }
+        }
+        let n_tiles = size_n_padded / 64;
+        let k_chunks = size_k.div_ceil(64);
+        self.launch_preprocess(
+            stream,
+            DEQUANT_BF16,
+            LaunchConfig::new([n_tiles, k_chunks, 1], [128, 1, 1], 0),
+            &[
+                weight.as_arg(),
+                scales.as_arg(),
+                output.as_arg(),
+                (size_n as i32).into(),
+                (size_k as i32).into(),
+                (size_n_padded as i32).into(),
+            ],
+        )
     }
 
     /// Quantizes a device-resident BF16 `[size_n, size_k]` weight into row-major
@@ -1238,6 +1521,182 @@ fn select_fast_decode<'a, 'ctx>(
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn batch_decode_grid(
+    spec: &KernelSpec,
+    registers: i32,
+    sms: i32,
+    max_shared: i32,
+    c_tmp_len: usize,
+    locks_len: usize,
+    prob_m: u32,
+    prob_n: u32,
+    prob_k: u32,
+) -> Option<(u32, u32)> {
+    let allow = fast_decode_ctas_per_sm(spec, registers, sms, max_shared, prob_n, prob_k)?;
+    let thread_n = spec.constexprs["THREAD_N"];
+    let tb_m = 16 * spec.constexprs["M_BLOCKS"];
+    let n_tiles = prob_n / thread_n;
+    let sms_u32 = sms as u32;
+    let slot_elems = (tb_m as usize).saturating_mul(thread_n as usize);
+    let max_slots = (c_tmp_len / slot_elems.max(1)).min(locks_len);
+    let max_allow = (max_slots / (sms as usize).max(1)) as u32;
+    let effective_allow = allow.min(max_allow).max(1);
+    let max_grid = sms_u32 * effective_allow;
+    let grid = if n_tiles < sms_u32 {
+        sms_u32
+    } else if n_tiles <= max_grid {
+        n_tiles
+    } else {
+        max_grid
+    };
+    let (need_c_tmp, need_locks) = stream_k_workspace_needed(spec, grid, prob_m, prob_n);
+    if c_tmp_len < need_c_tmp || locks_len < need_locks {
+        return None;
+    }
+    Some((grid, effective_allow))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_batch_decode<'a, 'ctx>(
+    configs: &'a [DenseGemmConfig],
+    functions: &'a HashMap<String, Function<'ctx>>,
+    sms: i32,
+    max_shared: i32,
+    c_tmp_len: usize,
+    locks_len: usize,
+    prob_m: u32,
+    prob_n: u32,
+    prob_k: u32,
+) -> Result<MarlinDenseLaunch<'a, 'ctx>, ExecutorError> {
+    let m_blocks = prob_m.div_ceil(16);
+    // 1. Narrow-N (gdn_out/qsa_out/mtp.fc: N=2560 -> 40 tiles < 74 SMs):
+    //    coalesced Split-K=4 3-stage m16/m32/m48 tiles (160 CTAs, <= 62 KiB smem, 0 B extra VRAM).
+    if (1..=3).contains(&m_blocks)
+        && prob_n >= 1024
+        && prob_n / 64 < sms as u32
+        && prob_n.is_multiple_of(64)
+        && prob_k >= 512
+        && prob_k.is_multiple_of(128)
+    {
+        let sk4_name = BATCH_DECODE_SK4_GEMM_NAMES[(m_blocks - 1) as usize];
+        let sk4_n_tiles = (prob_n / 64) as usize;
+        let sk4_c_tmp_needed = sk4_n_tiles * SK4_SPLIT_K as usize * (16 * m_blocks as usize) * 64;
+        if c_tmp_len >= sk4_c_tmp_needed
+            && locks_len >= sk4_n_tiles
+            && let Some(cfg) = configs.iter().find(|cfg| cfg.spec.name == sk4_name)
+            && cfg.spec.shared_memory_bytes as i32 <= max_shared - 512
+        {
+            return Ok(MarlinDenseLaunch {
+                spec: &cfg.spec,
+                function: &functions[&cfg.spec.name],
+                grid: (prob_n / 64) * SK4_SPLIT_K,
+                shared_memory: cfg.spec.shared_memory_bytes,
+            });
+        }
+    }
+
+    let try_name = |name: &str, min_allow: u32| -> Option<MarlinDenseLaunch<'a, 'ctx>> {
+        let cfg = configs.iter().find(|cfg| cfg.spec.name == name)?;
+        let (grid, allow) = batch_decode_grid(
+            &cfg.spec,
+            cfg.registers,
+            sms,
+            max_shared,
+            c_tmp_len,
+            locks_len,
+            prob_m,
+            prob_n,
+            prob_k,
+        )?;
+        if allow < min_allow {
+            return None;
+        }
+        Some(MarlinDenseLaunch {
+            spec: &cfg.spec,
+            function: &functions[&cfg.spec.name],
+            grid,
+            shared_memory: cfg.spec.shared_memory_bytes,
+        })
+    };
+
+    // 2. Huge N (lm_head N >= 131072): prefer 256-thread wide tile ONLY if smem+regs fit >=2 CTAs/SM
+    //    (e.g. m16_k128_n128_t256 at 82,944 B -> 148 CTAs), otherwise 3-stage k64_n128_t128_s3 (or m64 k64_n128).
+    if prob_n >= 131_072 {
+        let wide_t256 = match m_blocks {
+            1 => "marlin_dense_u8_m16_k128_n128_t256",
+            2 => "marlin_dense_u8_m32_k64_n256_t256",
+            3 => "marlin_dense_u8_m48_k64_n256_t256",
+            _ => "marlin_dense_u8_m64_k64_n256_t256",
+        };
+        if let Some(launch) = try_name(wide_t256, 2) {
+            return Ok(launch);
+        }
+    }
+
+    // 3. Multi-CTA exact-smem priority order by M-tile and output width:
+    //    - Mid-wide (qsa_qkv_idx N=13952 -> grid=109, in_proj_qkvz N=16384 -> grid=128) & huge N:
+    //      3-stage k64_n128_t128_s3 (m16/m32/m48) or k64_n128_t128 (m64) -> zero-lock 2-4 CTAs/SM.
+    //    - Remaining narrow-N fallback (m64, small K, or tight aux_c_tmp): k128_n64 / k64_n128_s3.
+    let narrow_n = prob_n / 128 < sms as u32;
+    let order: &[&str] = match (m_blocks, narrow_n) {
+        (1, false) => &[
+            "marlin_dense_u8_m16_k64_n128_t128_s3",
+            "marlin_dense_u8_m16_k64_n128_t128",
+            "marlin_dense_u8_m16_k128_n128_t256",
+            "marlin_dense_u8_m16_k128_n64_t128",
+        ],
+        (1, true) => &[
+            "marlin_dense_u8_m16_k64_n128_t128_s3",
+            "marlin_dense_u8_m16_k128_n64_t128",
+            "marlin_dense_u8_m16_k64_n128_t128",
+            "marlin_dense_u8_m16_k128_n128_t256",
+        ],
+        (2, false) => &[
+            "marlin_dense_u8_m32_k64_n128_t128_s3",
+            "marlin_dense_u8_m32_k64_n128_t128",
+            "marlin_dense_u8_m32_k64_n256_t256",
+            "marlin_dense_u8_m32_k128_n64_t128",
+        ],
+        (2, true) => &[
+            "marlin_dense_u8_m32_k64_n128_t128_s3",
+            "marlin_dense_u8_m32_k128_n64_t128",
+            "marlin_dense_u8_m32_k64_n128_t128",
+            "marlin_dense_u8_m32_k64_n256_t256",
+        ],
+        (3, false) => &[
+            "marlin_dense_u8_m48_k64_n128_t128_s3",
+            "marlin_dense_u8_m48_k64_n128_t128",
+            "marlin_dense_u8_m48_k64_n256_t256",
+            "marlin_dense_u8_m48_k128_n64_t128",
+        ],
+        (3, true) => &[
+            "marlin_dense_u8_m48_k64_n128_t128_s3",
+            "marlin_dense_u8_m48_k128_n64_t128",
+            "marlin_dense_u8_m48_k64_n128_t128",
+            "marlin_dense_u8_m48_k64_n256_t256",
+        ],
+        (_, false) => &[
+            "marlin_dense_u8_m64_k64_n128_t128",
+            "marlin_dense_u8_m64_k64_n256_t256",
+            "marlin_dense_u8_m64_k128_n64_t128",
+        ],
+        (_, true) => &[
+            "marlin_dense_u8_m64_k128_n64_t128",
+            "marlin_dense_u8_m64_k64_n128_t128",
+            "marlin_dense_u8_m64_k64_n256_t256",
+        ],
+    };
+    for &name in order {
+        if let Some(launch) = try_name(name, 1) {
+            return Ok(launch);
+        }
+    }
+    Err(ExecutorError::Manifest(format!(
+        "no Marlin dense batch-decode config supports M={prob_m} N={prob_n} K={prob_k}"
+    )))
+}
+
 /// Upstream `thread_m_blocks` for one call: `min(ceil(M / 16), 4)`.
 /// A call above 64 rows runs `M / 64` parallel 64-row slots, which
 /// drops rows unless M is a whole number of slots, so it gets `None`.
@@ -1316,8 +1775,9 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
     let m_blocks = spec.constexprs.get("M_BLOCKS").copied().unwrap_or(0);
     let is_n32 = N32_DECODE_GEMM_NAMES.contains(&spec.name.as_str());
     let is_sk4 = spec.name == SK4_DECODE_GEMM_NAME;
+    let is_batch = BATCH_DECODE_GEMM_NAMES.contains(&spec.name.as_str());
     let expected_stages =
-        if FAST_DECODE_GEMM_NAMES.contains(&spec.name.as_str()) || is_n32 || is_sk4 {
+        if FAST_DECODE_GEMM_NAMES.contains(&spec.name.as_str()) || is_n32 || is_sk4 || is_batch {
             FAST_DECODE_STAGES
         } else {
             STAGES
@@ -1352,6 +1812,16 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
         }
         None => true,
     };
+    let batch_shape_ok = match batch_decode_expected_shape(&spec.name) {
+        Some((exp_k, exp_n, exp_t, exp_m8, exp_mb)) => {
+            thread_k == exp_k
+                && thread_n == exp_n
+                && threads == exp_t
+                && spec.constexprs["M_BLOCK_8"] == exp_m8
+                && m_blocks == exp_mb
+        }
+        None => true,
+    };
     let valid_thread_n = if is_n32 {
         thread_n == 32
     } else {
@@ -1369,6 +1839,7 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
         || !fast_shape_ok
         || !n32_shape_ok
         || !sk4_shape_ok
+        || !batch_shape_ok
     {
         return Err(ExecutorError::Manifest(format!(
             "invalid Marlin dense config for {}",
@@ -1463,6 +1934,25 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     ("output_scales", "*fp32"),
                     ("size_n", "i32"),
                     ("size_k", "i32"),
+                ]
+            }
+            DEQUANT_BF16 => {
+                if spec.entry_symbol != spec.name
+                    || spec.num_warps != 4
+                    || spec.shared_memory_bytes != 0
+                    || spec.grid != Grid::parse("(1, 1, 1)")?
+                {
+                    return Err(ExecutorError::Manifest(format!(
+                        "invalid launch config for {DEQUANT_BF16}"
+                    )));
+                }
+                &[
+                    ("b_q_weight", "*u8"),
+                    ("scales", "*bf16"),
+                    ("output", "*bf16"),
+                    ("size_n", "i32"),
+                    ("size_k", "i32"),
+                    ("size_n_padded", "i32"),
                 ]
             }
             _ => {
@@ -2378,5 +2868,319 @@ mod tests {
         let m16 = on.select(16, 2_560, 6_144).unwrap();
         assert_eq!(m16.spec.name, "marlin_dense_u8_m16_k128_n128_t256");
         assert_eq!(m16.grid, 74);
+    }
+
+    #[test]
+    fn wave_p1_dequant_and_batch_decode_backward_compat_and_dispatch() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = ctx.stream().unwrap();
+
+        // 1. Backward compatibility: legacy 28-entry Wave D8 pack (`marlin_dense_q48`) loads
+        //    cleanly when P1 flags are false, and reports clear errors when P1 flags are true.
+        let d8_dir = super::super::tests::marlin_dense_kernels_with_sk4_decode();
+        let legacy = MarlinDenseBackend::load_with_p1_options(
+            &ctx,
+            &stream,
+            &d8_dir.0,
+            MarlinDenseTiles::Wide,
+            true,
+            None,
+            false,
+            true,
+            false,
+            false,
+            false,
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(!legacy.has_dequant_bf16());
+        assert!(!legacy.batch_decode_enabled());
+        assert!(!legacy.dequant_cublas_enabled());
+        assert!(legacy.dequant_bf16_buffer().is_none());
+
+        assert!(matches!(
+            MarlinDenseBackend::load_with_p1_options(
+                &ctx,
+                &stream,
+                &d8_dir.0,
+                MarlinDenseTiles::Wide,
+                true,
+                None,
+                false,
+                true,
+                false,
+                true,
+                false,
+                0,
+                None,
+            ),
+            Err(ExecutorError::Manifest(msg)) if msg.contains("--marlin-dense-batch-decode")
+        ));
+        assert!(matches!(
+            MarlinDenseBackend::load_with_p1_options(
+                &ctx,
+                &stream,
+                &d8_dir.0,
+                MarlinDenseTiles::Wide,
+                true,
+                None,
+                false,
+                true,
+                false,
+                false,
+                true,
+                DEQUANT_CUBLAS_MAX_ELEMS,
+                None,
+            ),
+            Err(ExecutorError::Manifest(msg)) if msg.contains("--marlin-dense-dequant-cublas")
+        ));
+
+        // 2. VRAM accounting: 0 B when OFF; exact 80 MiB (16384 * 2560 * 2 B) when dequant ON.
+        assert_eq!(
+            MarlinDenseBackend::dequant_bf16_bytes(false, DEQUANT_CUBLAS_MAX_ELEMS),
+            0
+        );
+        assert_eq!(
+            MarlinDenseBackend::dequant_bf16_bytes(true, DEQUANT_CUBLAS_MAX_ELEMS),
+            80 * 1024 * 1024
+        );
+        assert_eq!(
+            MarlinDenseBackend::device_bytes_with_p1(
+                74,
+                MarlinDenseTiles::Wide,
+                true,
+                false,
+                false,
+                DEQUANT_CUBLAS_MAX_ELEMS,
+            ),
+            MarlinDenseBackend::device_bytes_with_aux(74, MarlinDenseTiles::Wide, true, false)
+        );
+        assert_eq!(
+            MarlinDenseBackend::device_bytes_with_p1(
+                74,
+                MarlinDenseTiles::Wide,
+                true,
+                false,
+                true,
+                DEQUANT_CUBLAS_MAX_ELEMS,
+            ) - MarlinDenseBackend::device_bytes_with_aux(74, MarlinDenseTiles::Wide, true, false),
+            80 * 1024 * 1024
+        );
+
+        // 3. 35-entry Wave P1 pack with P1 flags OFF preserves exact Wave D8/Q18 behavior.
+        let p1_dir = super::super::tests::marlin_dense_kernels_with_p1();
+        let off = MarlinDenseBackend::load_with_p1_options(
+            &ctx,
+            &stream,
+            &p1_dir.0,
+            MarlinDenseTiles::Wide,
+            true,
+            None,
+            false,
+            true,
+            true,
+            false,
+            false,
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(off.has_dequant_bf16());
+        assert!(!off.batch_decode_enabled());
+        assert!(!off.dequant_cublas_enabled());
+        assert!(off.dequant_bf16_buffer().is_none());
+        let off_m16 = off.select(15, 2_560, 6_144).unwrap();
+        assert_eq!(off_m16.spec.name, "marlin_dense_u8_m16_k128_n128_t256");
+        assert_eq!(off_m16.grid, 74);
+        assert_eq!(off_m16.shared_memory, 163_900);
+
+        // 4. Wave P1 ON: verify dequant scratch + kernel launch + invalid-shape guards.
+        let scratch_elems = 1_024 * 64;
+        let on = MarlinDenseBackend::load_with_p1_options(
+            &ctx,
+            &stream,
+            &p1_dir.0,
+            MarlinDenseTiles::Wide,
+            true,
+            None,
+            false,
+            true,
+            true,
+            true,
+            true,
+            scratch_elems,
+            None,
+        )
+        .unwrap();
+        assert!(on.batch_decode_enabled());
+        assert!(on.dequant_cublas_enabled());
+        assert_eq!(on.dequant_bf16_buffer().unwrap().len(), scratch_elems);
+
+        let w_u8 = TensorBuffer::U8(ctx.allocate::<u8>(1_024 * 64).unwrap());
+        let s_bf16 = TensorBuffer::Bf16(ctx.allocate::<u16>(1_024).unwrap());
+        let out_bf16 = on.dequant_bf16_buffer().unwrap();
+        mock::clear_launches();
+        on.launch_dequant_bf16(&stream, &w_u8, &s_bf16, out_bf16, 1_000, 64, 1_024)
+            .unwrap();
+        let launches = mock::launches();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].name, DEQUANT_BF16);
+        assert_eq!(launches[0].grid, [1_024 / 64, 1, 1]);
+        assert_eq!(launches[0].block, [128, 1, 1]);
+        assert_eq!(launches[0].shared_memory_bytes, 0);
+        assert_eq!(&launches[0].arguments[3..], &[1_000, 64, 1_024]);
+        // Invalid shapes rejected cleanly without launching.
+        mock::clear_launches();
+        assert!(
+            on.launch_dequant_bf16(&stream, &w_u8, &s_bf16, out_bf16, 0, 64, 1_024)
+                .is_err()
+        );
+        assert!(
+            on.launch_dequant_bf16(&stream, &w_u8, &s_bf16, out_bf16, 1_000, 24, 1_024)
+                .is_err()
+        );
+        assert!(
+            on.launch_dequant_bf16(&stream, &w_u8, &s_bf16, out_bf16, 1_025, 64, 1_024)
+                .is_err()
+        );
+        assert!(mock::launches().is_empty());
+
+        // 5. Wave P1b dispatch invariants:
+        //    (a) M <= 8 is 100% bit-exact UNTOUCHED vs Wave D8/Q18 (`off`).
+        for m in 1..=8 {
+            for (n, k) in [
+                (2_560, 6_144),
+                (2_560, 4_096),
+                (2_560, 2_560),
+                (16_384, 2_560),
+                (13_952, 2_560),
+                (65_664, 2_560),
+                (248_320, 2_560),
+            ] {
+                let a = off.select(m, n, k).unwrap();
+                let b = on.select(m, n, k).unwrap();
+                assert_eq!(
+                    (a.spec.name.as_str(), a.grid, a.shared_memory),
+                    (b.spec.name.as_str(), b.grid, b.shared_memory),
+                    "M={m} N={n} K={k} must remain bit-exact untouched"
+                );
+            }
+        }
+
+        //    (b) M = 9..=48 narrow-N (gdn_out, qsa_out, mtp.fc) -> coalesced SK4 (160 CTAs, exact smem).
+        for (m, expected_name, expected_smem) in [
+            (9, BATCH_DECODE_SK4_GEMM_NAMES[0], 37_248),
+            (15, BATCH_DECODE_SK4_GEMM_NAMES[0], 37_248),
+            (16, BATCH_DECODE_SK4_GEMM_NAMES[0], 37_248),
+            (20, BATCH_DECODE_SK4_GEMM_NAMES[1], 49_536),
+            (25, BATCH_DECODE_SK4_GEMM_NAMES[1], 49_536),
+            (32, BATCH_DECODE_SK4_GEMM_NAMES[1], 49_536),
+            (40, BATCH_DECODE_SK4_GEMM_NAMES[2], 61_824),
+            (48, BATCH_DECODE_SK4_GEMM_NAMES[2], 61_824),
+        ] {
+            for (n, k, expected_grid) in [
+                (2_560, 6_144, 160),
+                (2_560, 4_096, 160),
+                (2_560, 2_560, 160),
+                (1_280, 2_560, 80),
+            ] {
+                let launch = on.select(m, n, k).unwrap();
+                assert_eq!(launch.spec.name, expected_name, "M={m} N={n} K={k}");
+                assert_eq!(launch.grid, expected_grid, "M={m} N={n} K={k}");
+                assert_eq!(launch.shared_memory, expected_smem, "M={m} N={n} K={k}");
+            }
+        }
+
+        //    (c) M = 9..=48 mid-wide (qsa_qkv_idx grid=109, in_proj_qkvz grid=128) -> zero-lock s3 + exact smem.
+        for (m, expected_name, expected_smem) in [
+            (9, BATCH_DECODE_S3_GEMM_NAMES[0], 31_488),
+            (15, BATCH_DECODE_S3_GEMM_NAMES[0], 31_488),
+            (16, BATCH_DECODE_S3_GEMM_NAMES[0], 31_488),
+            (20, BATCH_DECODE_S3_GEMM_NAMES[1], 37_632),
+            (32, BATCH_DECODE_S3_GEMM_NAMES[1], 37_632),
+            (40, BATCH_DECODE_S3_GEMM_NAMES[2], 43_776),
+            (48, BATCH_DECODE_S3_GEMM_NAMES[2], 43_776),
+        ] {
+            for (n, expected_grid) in [(13_952, 109), (16_384, 128)] {
+                let launch = on.select(m, n, 2_560).unwrap();
+                assert_eq!(launch.spec.name, expected_name, "M={m} N={n}");
+                assert_eq!(launch.grid, expected_grid, "M={m} N={n}");
+                assert_eq!(launch.shared_memory, expected_smem, "M={m} N={n}");
+            }
+        }
+
+        //    (d) M = 49..=64 -> exact smem multi-CTA (zero-lock 109/128 on qsa_qkv_idx/qkvz, 148 on lm_head).
+        let qsa_m64 = on.select(64, 13_952, 2_560).unwrap();
+        assert_eq!(qsa_m64.spec.name, "marlin_dense_u8_m64_k64_n128_t128");
+        assert_eq!(qsa_m64.grid, 109);
+        assert_eq!(qsa_m64.shared_memory, 66_560);
+        let qkvz_m64 = on.select(64, 16_384, 2_560).unwrap();
+        assert_eq!(qkvz_m64.spec.name, "marlin_dense_u8_m64_k64_n128_t128");
+        assert_eq!(qkvz_m64.grid, 128);
+        assert_eq!(qkvz_m64.shared_memory, 66_560);
+        let lm_m64 = on.select(64, 248_320, 2_560).unwrap();
+        assert_eq!(lm_m64.spec.name, "marlin_dense_u8_m64_k64_n128_t128");
+        assert_eq!(lm_m64.grid, 74 * 2);
+        assert_eq!(lm_m64.shared_memory, 66_560);
+        let gdn_m64 = on.select(64, 2_560, 6_144).unwrap();
+        assert_eq!(gdn_m64.spec.name, "marlin_dense_u8_m64_k128_n64_t128");
+        assert_eq!(gdn_m64.grid, 74);
+        assert_eq!(gdn_m64.shared_memory, 98_816);
+
+        //    (e) lm_head M=16/32/48: multi-CTA exact smem bounded cleanly by Wide c_tmp & locks.
+        let lm_m32 = on.select(20, 248_320, 2_560).unwrap();
+        assert_eq!(lm_m32.spec.name, BATCH_DECODE_S3_GEMM_NAMES[1]);
+        assert!(lm_m32.grid >= 74 * 2);
+        assert_eq!(lm_m32.shared_memory, 37_632);
+        let lm_m48 = on.select(40, 248_320, 2_560).unwrap();
+        assert_eq!(lm_m48.spec.name, BATCH_DECODE_S3_GEMM_NAMES[2]);
+        assert_eq!(lm_m48.grid, 74 * 2); // clamped from 3 -> 2 by Wide c_tmp (148*48*128 <= 1,212,416)
+        assert_eq!(lm_m48.shared_memory, 43_776);
+        // Under real SM80 166,912 B smem, m16_k128_n128_t256 fits 2 CTAs/SM = 148 CTAs.
+        let m16_t256_spec = on
+            .gemms
+            .iter()
+            .find(|s| s.name == "marlin_dense_u8_m16_k128_n128_t256")
+            .unwrap();
+        assert_eq!(
+            batch_decode_grid(
+                m16_t256_spec,
+                96,
+                74,
+                166_912,
+                on.c_tmp_buffer().len(),
+                on.locks_buffer().len(),
+                16,
+                248_320,
+                2_560,
+            ),
+            Some((148, 2))
+        );
+
+        //    (f) Tight secondary aux workspace skips oversized m16/m32 sk4 cleanly and falls back.
+        let aux_m16 = on.select_for_workspace(16, 2_560, 2_560, true).unwrap();
+        assert_eq!(aux_m16.spec.name, BATCH_DECODE_S3_GEMM_NAMES[0]);
+        assert_eq!(aux_m16.shared_memory, 31_488);
+        let aux_m32 = on.select_for_workspace(32, 2_560, 2_560, true).unwrap();
+        assert_eq!(aux_m32.spec.name, BATCH_DECODE_S3_GEMM_NAMES[1]);
+        assert_eq!(aux_m32.shared_memory, 37_632);
+
+        //    (g) M > 64 (e.g. 128) is 100% UNCHANGED vs `off`.
+        let off_m128 = off.select(128, 16_384, 2_560).unwrap();
+        let on_m128 = on.select(128, 16_384, 2_560).unwrap();
+        assert_eq!(
+            (
+                off_m128.spec.name.as_str(),
+                off_m128.grid,
+                off_m128.shared_memory
+            ),
+            (
+                on_m128.spec.name.as_str(),
+                on_m128.grid,
+                on_m128.shared_memory
+            )
+        );
     }
 }

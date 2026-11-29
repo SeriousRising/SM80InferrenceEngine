@@ -28,10 +28,18 @@ GDN_BV = 32
 GDN_V_TILES = GDN_V // GDN_BV
 GDN_NUM_WARPS = 4
 GDN_INDICES_SEQ_STRIDE = 5
+GDN_KEY_DIM = GDN_H * GDN_K
+GDN_VALUE_DIM = GDN_HV * GDN_V
+GDN_CONV_DIM = 2 * GDN_KEY_DIM + GDN_VALUE_DIM
+GDN_CONV_CHUNKS = GDN_CONV_DIM // GDN_K
+GDN_CONV_STATE_STRIDE = 7
+GDN_CONV_STATE_SEQ_STRIDE = GDN_CONV_DIM * GDN_CONV_STATE_STRIDE
+GDN_BA_STRIDE = 2 * GDN_HV
 MAX_STATIC_SMEM_BYTES = 32 * 1024
 
 WY_PREP_KERNEL = "gdn_chunk64_wy_prep_cuda"
 STATE_SCAN_KERNEL = "gdn_chunk64_state_scan_cuda"
+CONV_PREPARE_BA_PREFILL_KERNEL = "gdn_conv_prepare_ba_prefill_cuda"
 
 WY_PREP_ARGUMENTS: list[tuple[str, str]] = [
     ("decay", "*fp32"),
@@ -84,6 +92,44 @@ STATE_SCAN_CONSTEXPRS: dict[str, int] = {
     "INDICES_SEQ_STRIDE": GDN_INDICES_SEQ_STRIDE,
 }
 
+CONV_PREPARE_BA_PREFILL_ARGUMENTS: list[tuple[str, str]] = [
+    ("x_ptr", "*bf16"),
+    ("w_ptr", "*bf16"),
+    ("conv_state_ptr", "*bf16"),
+    ("conv_state_indices_ptr", "*i32"),
+    ("num_accepted_tokens_ptr", "*i32"),
+    ("query_start_loc_ptr", "*i32"),
+    ("o_ptr", "*bf16"),
+    ("q_ptr", "*fp32"),
+    ("k_ptr", "*fp32"),
+    ("v_ptr", "*bf16"),
+    ("A_log_ptr", "*fp32"),
+    ("ba_ptr", "*bf16"),
+    ("dt_bias_ptr", "*bf16"),
+    ("decay_ptr", "*fp32"),
+    ("beta_ptr", "*fp32"),
+    ("scale", "fp32"),
+    ("softplus_beta", "fp32"),
+    ("softplus_threshold", "fp32"),
+    ("batch", "i32"),
+    ("num_cache_lines", "i32"),
+    ("stride_x_token", "i64"),
+    ("stride_o_token", "i64"),
+]
+
+CONV_PREPARE_BA_PREFILL_CONSTEXPRS: dict[str, int] = {
+    "H": GDN_H,
+    "HV": GDN_HV,
+    "K": GDN_K,
+    "V": GDN_V,
+    "CONV_DIM": GDN_CONV_DIM,
+    "STATE_LEN": GDN_CONV_STATE_STRIDE,
+    "STRIDE_CONV_STATE_SEQ": GDN_CONV_STATE_SEQ_STRIDE,
+    "STRIDE_STATE_INDICES": GDN_INDICES_SEQ_STRIDE,
+    "BA_STRIDE": GDN_BA_STRIDE,
+    "TILE_T": GDN_CHUNK,
+}
+
 # (name, arguments, num_warps, shared_memory_bytes, grid, constexprs)
 KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]] = [
     (
@@ -101,6 +147,14 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         0,
         f"({GDN_V_TILES}, B * 48, 1)",
         STATE_SCAN_CONSTEXPRS,
+    ),
+    (
+        CONV_PREPARE_BA_PREFILL_KERNEL,
+        CONV_PREPARE_BA_PREFILL_ARGUMENTS,
+        GDN_NUM_WARPS,
+        0,
+        f"(cdiv(M, 64), B * {GDN_CONV_CHUNKS}, 1)",
+        CONV_PREPARE_BA_PREFILL_CONSTEXPRS,
     ),
 ]
 
@@ -302,6 +356,11 @@ class GdnChunkCudaDriver:
             ctypes.c_void_p,
             ctypes.c_char_p,
         ]
+        self.lib.cuFuncGetAttribute.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
         self.lib.cuLaunchKernel.argtypes = [
             ctypes.c_void_p,
             *([ctypes.c_uint] * 7),
@@ -358,6 +417,13 @@ class GdnChunkCudaDriver:
     def unload(self, modules: list[ctypes.c_void_p]) -> None:
         for module in modules:
             self.check(self.lib.cuModuleUnload(module))
+
+    def local_size_bytes(self, entry: tuple[dict[str, Any], ctypes.c_void_p]) -> int:
+        _, fn = entry
+        val = ctypes.c_int(-1)
+        # CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 2
+        self.check(self.lib.cuFuncGetAttribute(ctypes.byref(val), 2, fn))
+        return int(val.value)
 
     def launch(
         self,

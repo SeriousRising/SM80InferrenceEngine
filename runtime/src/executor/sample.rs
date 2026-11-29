@@ -65,6 +65,18 @@ impl Sampling {
             && self.frequency_penalty == 0.0
             && self.repetition_penalty == 1.0
     }
+
+    /// True when a sampled slot is eligible for multi-slot GPU top-20
+    /// (`--fast-batch-topk`, Wave P4b): `top_k` fits in `1..=max_k`, no
+    /// frequency or repetition penalty, and `presence_penalty` is finite
+    /// (zero or nonzero, supporting mixed penalized/unpenalized batches).
+    pub fn fits_batch_presence_topk_fast(&self, max_k: u32) -> bool {
+        !self.is_greedy()
+            && (1..=max_k).contains(&self.top_k)
+            && self.presence_penalty.is_finite()
+            && self.frequency_penalty == 0.0
+            && self.repetition_penalty == 1.0
+    }
 }
 
 fn mix(mut z: u64) -> u64 {
@@ -597,8 +609,10 @@ pub struct SlotSampler {
     reply_start: u64,
     counts: Option<HashMap<i32, u32>>,
     /// Optional O(1) committed-reply presence bitmask (`ceil(V / 32)` u32s)
-    /// allocated only when `--fast-presence-topk20` is enabled on this slot.
+    /// allocated only when `--fast-presence-topk20` or `--fast-batch-topk` is enabled on this slot.
     presence_mask: Option<Vec<u32>>,
+    /// Monotonic version counter incremented when `presence_mask` is enabled or a new bit is set.
+    presence_mask_version: u64,
     /// The proposals behind the drafts of the slot's next verify step
     /// (`--draft-sampling`); empty otherwise.
     proposals: Vec<Proposal>,
@@ -611,12 +625,13 @@ impl SlotSampler {
             reply_start,
             counts: sampling.uses_history().then(HashMap::new),
             presence_mask: None,
+            presence_mask_version: 0,
             proposals: Vec::new(),
         }
     }
 
     /// Allocates and backfills the committed-reply presence bitmask for GPU
-    /// `--fast-presence-topk20` staging (`ceil(vocab_size / 32)` u32 words).
+    /// `--fast-presence-topk20` / `--fast-batch-topk` staging (`ceil(vocab_size / 32)` u32 words).
     pub fn enable_presence_mask(&mut self, vocab_size: usize) {
         let words = vocab_size.div_ceil(32);
         let mut mask = vec![0u32; words];
@@ -633,10 +648,15 @@ impl SlotSampler {
             }
         }
         self.presence_mask = Some(mask);
+        self.presence_mask_version = self.presence_mask_version.wrapping_add(1).max(1);
     }
 
     pub fn presence_mask(&self) -> Option<&[u32]> {
         self.presence_mask.as_deref()
+    }
+
+    pub fn presence_mask_version(&self) -> u64 {
+        self.presence_mask_version
     }
 
     pub fn sampling(&self) -> &Sampling {
@@ -792,7 +812,12 @@ impl SlotSampler {
                 {
                     let word = idx >> 5;
                     if word < mask.len() {
-                        mask[word] |= 1u32 << (idx & 31);
+                        let bit = 1u32 << (idx & 31);
+                        if (mask[word] & bit) == 0 {
+                            mask[word] |= bit;
+                            self.presence_mask_version =
+                                self.presence_mask_version.wrapping_add(1).max(1);
+                        }
                     }
                 }
             }

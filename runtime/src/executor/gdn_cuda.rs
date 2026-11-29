@@ -212,6 +212,7 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         ctx: &'ctx Context,
         directory: &Path,
         require_decode_fast: bool,
+        require_gated_rms_norm: bool,
         require_k8: bool,
     ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
@@ -250,6 +251,12 @@ impl<'ctx> GdnCudaBackend<'ctx> {
                     )));
                 }
             }
+        }
+        if require_gated_rms_norm && !specs.contains_key(GATED_RMS_NORM_KERNEL) {
+            return Err(ExecutorError::Manifest(format!(
+                "--gdn-prefill-norm-cuda requires {GATED_RMS_NORM_KERNEL} in gdn_cuda kernel set \
+                 (rebuild with tools/build_kernels.py --set gdn_cuda)"
+            )));
         }
         if require_k8 {
             for name in K8_KERNEL_NAMES {
@@ -364,6 +371,10 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         let function = &self.functions[CONV_PREPARE_BA_K8_KERNEL];
         let config = self.conv_prepare_ba_k8_config(batch);
         Ok(stream.launch(function, config, args)?)
+    }
+
+    pub fn has_gated_rms_norm(&self) -> bool {
+        self.functions.contains_key(GATED_RMS_NORM_KERNEL)
     }
 
     pub fn gated_rms_norm_config(&self, tokens: u32) -> LaunchConfig {
@@ -1007,18 +1018,23 @@ mod tests {
 
         let v9 = TempDir::new();
         write_mock_pack_with_fused_norm(&v9.0, true);
-        let backend = GdnCudaBackend::load(&ctx, &v9.0, true, true).unwrap();
+        let backend = GdnCudaBackend::load(&ctx, &v9.0, true, true, true).unwrap();
         assert!(backend.has_recurrent_k8_fused_norm());
+        assert!(backend.has_gated_rms_norm());
         assert_eq!(backend.recurrent_k8_fused_norm_v_tiles(), Some(16));
         let cfg = backend.recurrent_k8_fused_norm_config(1);
         assert_eq!(cfg.grid, [16, 48, 1]);
         assert_eq!(cfg.block, [64, 1, 1]);
         assert_eq!(cfg.shared_memory_bytes, 0);
+        let prefill_norm_cfg = backend.gated_rms_norm_config(3072);
+        assert_eq!(prefill_norm_cfg.grid, [3072, 48, 1]);
+        assert_eq!(prefill_norm_cfg.block, [32, 1, 1]);
+        assert_eq!(prefill_norm_cfg.shared_memory_bytes, 0);
 
         // Legacy 8-entry pack without fused_norm remains 100% compatible.
         let v8 = TempDir::new();
         write_mock_pack_with_fused_norm(&v8.0, false);
-        let legacy = GdnCudaBackend::load(&ctx, &v8.0, true, true).unwrap();
+        let legacy = GdnCudaBackend::load(&ctx, &v8.0, true, false, true).unwrap();
         assert!(!legacy.has_recurrent_k8_fused_norm());
         assert_eq!(legacy.recurrent_k8_fused_norm_v_tiles(), None);
 
@@ -1031,7 +1047,7 @@ mod tests {
             .replace("cta_done_ptr", "wrong_done_ptr");
         std::fs::write(&path, text).unwrap();
         assert!(matches!(
-            GdnCudaBackend::load(&ctx, &bad.0, true, true),
+            GdnCudaBackend::load(&ctx, &bad.0, true, false, true),
             Err(ExecutorError::Manifest(msg)) if msg.contains(RECURRENT_K8_FUSED_NORM_KERNEL)
         ));
     }
@@ -1043,13 +1059,13 @@ mod tests {
 
         let tree_dir = TempDir::new();
         write_mock_pack_with_tree(&tree_dir.0);
-        let backend = GdnCudaBackend::load(&ctx, &tree_dir.0, true, true).unwrap();
+        let backend = GdnCudaBackend::load(&ctx, &tree_dir.0, true, false, true).unwrap();
         assert!(backend.has_tree());
         assert_eq!(backend.recurrent_tree_k8_config(1).grid, [16, 48, 1]);
 
         let legacy_dir = TempDir::new();
         write_mock_pack_with_fused_norm(&legacy_dir.0, true);
-        let legacy = GdnCudaBackend::load(&ctx, &legacy_dir.0, true, true).unwrap();
+        let legacy = GdnCudaBackend::load(&ctx, &legacy_dir.0, true, false, true).unwrap();
         assert!(!legacy.has_tree());
     }
 }

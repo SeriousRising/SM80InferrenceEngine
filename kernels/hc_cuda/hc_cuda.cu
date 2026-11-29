@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Raw SM80 CUDA Hyper-Connections kernel pack (Wave Q5d v3 Tensor-Core +
-// Wave Q26-up + Wave D6 Q46 v5).
+// Wave Q26-up + Wave D6 Q46 v5 + Wave P3 v6 M<=64 + Wave P5b v7 prefill mix).
 //
-// Eleven entry points in one SM80 cubin (`hc_cuda.cubin`), zero PyTorch headers,
+// Fourteen entry points in one SM80 cubin (`hc_cuda.cubin`), zero PyTorch headers,
 // 0 B stack frame / register spills:
 //   1. hc_combine_norm_cuda: fused residual stream combine + Gemma RMSNorm
 //      (H = 2560, HC = 4, vectorized 16B uint4 loads/stores, 256 threads/CTA,
@@ -44,6 +44,17 @@
 //      W8A16 repacked hc_up + hc_gated_mix (Grid=(160, 1, 1), N_TILE=16,
 //      7.1 KiB smem, 2x fewer s_lowrank copies, 16B uint4 normed loads & out
 //      stores, optional 64B staged injection copy for race-free v5 handoff).
+//  12. hc_down_w8a16_repacked_fused_m64_cuda (Wave P3 v6): M <= 64 W8A16
+//      repacked hc_down GEMM + lowrank SiLU(x/4) + injection extract; loads
+//      pt0..pt4 ONCE from HBM and reuses across up to four 16-row m_tiles
+//      (4.1 KiB smem, 0 B spills, bit-exact with hc_down_w8a16_repacked_fused_cuda).
+//  13. hc_up_gated_mix_w8a16_repacked_m64_cuda (Wave P3 v6): M <= 64 W8A16
+//      repacked hc_up + hc_gated_mix_chunks; loads pt0..pt4 ONCE from HBM and
+//      loops over 16-row m_tiles reusing the 12.25 KiB static smem (0 B spills,
+//      bit-exact with hc_up_gated_mix_w8a16_repacked_cuda).
+//  14. hc_gated_mix_chunks_cuda (Wave P5b v7): vectorized uint4 SM80 CUDA
+//      hc_gated_mix_chunks for arbitrary M >= 1 (prefill M > qwen_hc_cuda_max_m;
+//      Grid=(M, 5, 1), Block=(64, 1, 1), 0 B smem, 0 B spills, 0-1 ULP BF16).
 
 #include <cuda_bf16.h>
 #include <cstdint>
@@ -71,6 +82,9 @@ constexpr int HC_DOWN_V5_N_TILE = 24;
 // across rows g = 0..7, t = 0..3 in m16n8k16 A-fragment smem loads).
 constexpr int HC_DOWN_V5_SMEM_WORDS = (HC_H + 8) / 2;  // 1284
 constexpr int HC_UP_V5_N_TILE = 16;
+
+// Wave P3 (hc_cuda_v6) constants.
+constexpr int HC_M64_MAX_M = 64;
 
 __device__ __forceinline__ float sigmoid_f32(float x) {
   return __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-x)));
@@ -1137,6 +1151,262 @@ __device__ __forceinline__ uint32_t reduce_hc_up_v5_pair(
   return pack_bf16x2_rn(sum0 * 0.25f, sum1 * 0.25f);
 }
 
+__device__ __forceinline__ uint4 load_x_vec_m64(
+    const uint4* __restrict__ x4, int row, int m, int k_vec, int chunk) {
+  if (row >= m) {
+    return make_uint4(0u, 0u, 0u, 0u);
+  }
+  return __ldg(x4 + static_cast<int64_t>(row) * k_vec + chunk);
+}
+
+__device__ __forceinline__ void hc_down_w8_mma_tile_m64(
+    float (&acc)[4],
+    const uint4* __restrict__ x4,
+    int m0,
+    int m,
+    int k_vec,
+    int cx,
+    int g,
+    int t,
+    uint32_t b0_lo,
+    uint32_t b1_lo,
+    uint32_t b0_hi,
+    uint32_t b1_hi) {
+  const uint4 a0 = transpose_words(load_x_vec_m64(x4, m0 + g, m, k_vec, cx), t);
+  const uint4 a1 =
+      (m0 + 8 < m)
+          ? transpose_words(load_x_vec_m64(x4, m0 + 8 + g, m, k_vec, cx), t)
+          : make_uint4(0u, 0u, 0u, 0u);
+  mma_m16n8k16_bf16(acc, a0.x, a1.x, a0.y, a1.y, b0_lo, b1_lo);
+  mma_m16n8k16_bf16(acc, a0.z, a1.z, a0.w, a1.w, b0_hi, b1_hi);
+}
+
+template <int NUM_TILES>
+__device__ __forceinline__ void hc_down_w8_mma_step64_repacked_m64(
+    float (&acc0)[4],
+    float (&acc1)[4],
+    float (&acc2)[4],
+    float (&acc3)[4],
+    const uint4* __restrict__ x4,
+    int m,
+    int k_vec,
+    int cx0,
+    int g,
+    int t,
+    uint4 pt) {
+  {
+    uint32_t bx0, bx1, by0, by1;
+    unpack_s8x4_to_bf16x2_fast(pt.x, bx0, bx1);
+    unpack_s8x4_to_bf16x2_fast(pt.y, by0, by1);
+    hc_down_w8_mma_tile_m64(
+        acc0, x4, 0, m, k_vec, cx0, g, t, bx0, bx1, by0, by1);
+    if constexpr (NUM_TILES >= 2) {
+      hc_down_w8_mma_tile_m64(
+          acc1, x4, 16, m, k_vec, cx0, g, t, bx0, bx1, by0, by1);
+    }
+    if constexpr (NUM_TILES >= 3) {
+      hc_down_w8_mma_tile_m64(
+          acc2, x4, 32, m, k_vec, cx0, g, t, bx0, bx1, by0, by1);
+    }
+    if constexpr (NUM_TILES >= 4) {
+      hc_down_w8_mma_tile_m64(
+          acc3, x4, 48, m, k_vec, cx0, g, t, bx0, bx1, by0, by1);
+    }
+  }
+  {
+    const int cx1 = cx0 + 4;
+    uint32_t bz0, bz1, bw0, bw1;
+    unpack_s8x4_to_bf16x2_fast(pt.z, bz0, bz1);
+    unpack_s8x4_to_bf16x2_fast(pt.w, bw0, bw1);
+    hc_down_w8_mma_tile_m64(
+        acc0, x4, 0, m, k_vec, cx1, g, t, bz0, bz1, bw0, bw1);
+    if constexpr (NUM_TILES >= 2) {
+      hc_down_w8_mma_tile_m64(
+          acc1, x4, 16, m, k_vec, cx1, g, t, bz0, bz1, bw0, bw1);
+    }
+    if constexpr (NUM_TILES >= 3) {
+      hc_down_w8_mma_tile_m64(
+          acc2, x4, 32, m, k_vec, cx1, g, t, bz0, bz1, bw0, bw1);
+    }
+    if constexpr (NUM_TILES >= 4) {
+      hc_down_w8_mma_tile_m64(
+          acc3, x4, 48, m, k_vec, cx1, g, t, bz0, bz1, bw0, bw1);
+    }
+  }
+}
+
+__device__ __forceinline__ void store_hc_down_tile_partials(
+    const float (&acc)[4],
+    float* __restrict__ partials,
+    int m0,
+    int32_t m,
+    int32_t n,
+    int n0,
+    int split,
+    int tid,
+    int warp,
+    int g,
+    int t,
+    float (&s_warp)[8][HC_MAX_M][HC_DOWN_N_TILE]) {
+  s_warp[warp][g][2 * t] = acc[0];
+  s_warp[warp][g][2 * t + 1] = acc[1];
+  s_warp[warp][g + 8][2 * t] = acc[2];
+  s_warp[warp][g + 8][2 * t + 1] = acc[3];
+  __syncthreads();
+
+  const int m_tile = (m - m0 < HC_MAX_M) ? (m - m0) : HC_MAX_M;
+  const int total_elems = m_tile * HC_DOWN_N_TILE;  // <= 16 * 8 = 128 < 256
+  if (tid < total_elems) {
+    const int r = tid >> 3;
+    const int c = tid & 7;
+    const int col = n0 + c;
+    if (col < n && col < HC_DOWN_OUT_COLS) {
+      const float sum =
+          ((s_warp[0][r][c] + s_warp[1][r][c]) +
+           (s_warp[2][r][c] + s_warp[3][r][c])) +
+          ((s_warp[4][r][c] + s_warp[5][r][c]) +
+           (s_warp[6][r][c] + s_warp[7][r][c]));
+      partials[(static_cast<int64_t>(split) * m + (m0 + r)) * n + col] = sum;
+    }
+  }
+}
+
+template <int NUM_TILES>
+__device__ __forceinline__ void run_hc_down_w8a16_repacked_fused_m64(
+    const __nv_bfloat16* __restrict__ x,
+    const int8_t* __restrict__ w_q_repacked,
+    const float* __restrict__ w_scales,
+    __nv_bfloat16* __restrict__ lowrank_out,
+    __nv_bfloat16* __restrict__ injection_out,
+    float* __restrict__ partials,
+    uint32_t* __restrict__ split_counters,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int tile_x,
+    int n0,
+    int split,
+    float (&s_warp)[8][HC_MAX_M][HC_DOWN_N_TILE],
+    int& s_is_last) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const int k_slice = k >> 2;
+  const int k_start = split * k_slice;
+  const int k_end = k_start + k_slice;
+  const int k_vec = k >> 3;
+
+  const uint4* x4 = reinterpret_cast<const uint4*>(x);
+  const uint4* w_row =
+      (n0 + g < n && n0 + g < HC_DOWN_OUT_COLS)
+          ? reinterpret_cast<const uint4*>(
+                w_q_repacked + static_cast<int64_t>(n0 + g) * k)
+          : nullptr;
+
+  float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  if (k == HC_STREAMS * HC_H) {
+    // Load all 5 weight chunks ONCE from HBM and reuse across all NUM_TILES.
+    const int cw0 = (k_start >> 4) + warp * 4 + t;
+    const uint4 pt0 = load_vector<false>(w_row, cw0);
+    const uint4 pt1 = load_vector<false>(w_row, cw0 + 32);
+    const uint4 pt2 = load_vector<false>(w_row, cw0 + 64);
+    const uint4 pt3 = load_vector<false>(w_row, cw0 + 96);
+    const uint4 pt4 = load_vector<false>(w_row, cw0 + 128);
+
+    const int cx0 = (k_start >> 3) + warp * 8 + t;
+    constexpr int K_VEC_FULL = (HC_STREAMS * HC_H) >> 3;  // 1280
+    hc_down_w8_mma_step64_repacked_m64<NUM_TILES>(
+        acc0, acc1, acc2, acc3, x4, m, K_VEC_FULL, cx0, g, t, pt0);
+    hc_down_w8_mma_step64_repacked_m64<NUM_TILES>(
+        acc0, acc1, acc2, acc3, x4, m, K_VEC_FULL, cx0 + 64, g, t, pt1);
+    hc_down_w8_mma_step64_repacked_m64<NUM_TILES>(
+        acc0, acc1, acc2, acc3, x4, m, K_VEC_FULL, cx0 + 128, g, t, pt2);
+    hc_down_w8_mma_step64_repacked_m64<NUM_TILES>(
+        acc0, acc1, acc2, acc3, x4, m, K_VEC_FULL, cx0 + 192, g, t, pt3);
+    hc_down_w8_mma_step64_repacked_m64<NUM_TILES>(
+        acc0, acc1, acc2, acc3, x4, m, K_VEC_FULL, cx0 + 256, g, t, pt4);
+  } else {
+    for (int k_pos = k_start + warp * 64; k_pos < k_end; k_pos += 512) {
+      const uint4 pt = load_vector<false>(w_row, (k_pos >> 4) + t);
+      hc_down_w8_mma_step64_repacked_m64<NUM_TILES>(
+          acc0, acc1, acc2, acc3, x4, m, k_vec, (k_pos >> 3) + t, g, t, pt);
+    }
+  }
+
+  store_hc_down_tile_partials(
+      acc0, partials, 0, m, n, n0, split, tid, warp, g, t, s_warp);
+  if constexpr (NUM_TILES >= 2) {
+    __syncthreads();
+    store_hc_down_tile_partials(
+        acc1, partials, 16, m, n, n0, split, tid, warp, g, t, s_warp);
+  }
+  if constexpr (NUM_TILES >= 3) {
+    __syncthreads();
+    store_hc_down_tile_partials(
+        acc2, partials, 32, m, n, n0, split, tid, warp, g, t, s_warp);
+  }
+  if constexpr (NUM_TILES >= 4) {
+    __syncthreads();
+    store_hc_down_tile_partials(
+        acc3, partials, 48, m, n, n0, split, tid, warp, g, t, s_warp);
+  }
+
+  // Publish this CTA's partial writes device-wide before signaling completion.
+  __threadfence();
+  __syncthreads();
+
+  if (tid == 0) {
+    const uint32_t prev = atomicAdd(&split_counters[tile_x], 1u);
+    const bool is_last = (prev == static_cast<uint32_t>(HC_SPLIT_K - 1));
+    if (is_last) {
+      // Safe self-clean for CUDA Graph replay: all 4 CTAs of tile_x have
+      // already finished atomicAdd before prev == 3 is observed, and CUDA
+      // stream ordering prevents the next grid from starting until we exit.
+      atomicExch(&split_counters[tile_x], 0u);
+    }
+    s_is_last = is_last ? 1 : 0;
+  }
+  __syncthreads();
+
+  if (!s_is_last) {
+    return;
+  }
+
+  const int total_elems = m * HC_DOWN_N_TILE;  // <= 64 * 8 = 512 (<= 2 iters)
+  for (int idx = tid; idx < total_elems; idx += 256) {
+    const int r = idx >> 3;
+    const int c = idx & 7;
+    const int col = n0 + c;
+    if (col < n && col < HC_DOWN_OUT_COLS) {
+      const int64_t split_stride = static_cast<int64_t>(m) * n;
+      const int64_t base = static_cast<int64_t>(r) * n + col;
+      // Bypass L1 via __ldcg to guarantee reading L2-published partials.
+      const float p0 = __ldcg(partials + base);
+      const float p1 = __ldcg(partials + split_stride + base);
+      const float p2 = __ldcg(partials + 2 * split_stride + base);
+      const float p3 = __ldcg(partials + 3 * split_stride + base);
+      // Fixed deterministic accumulation order 0..3 regardless of arrival order.
+      const float sum = (((p0 + p1) + p2) + p3) * __ldg(w_scales + col);
+      const __nv_bfloat16 projected = __float2bfloat16_rn(sum);
+      if (col < HC_R) {
+        const float scaled = __bfloat162float(projected) * 0.25f;
+        lowrank_out[static_cast<int64_t>(r) * HC_R + col] =
+            __float2bfloat16_rn(scaled * sigmoid_f32(scaled));
+      } else if (injection_out != nullptr) {
+        injection_out[static_cast<int64_t>(r) * HC_STREAMS + (col - HC_R)] =
+            projected;
+      }
+    }
+  }
+}
+
 }  // namespace
 
 // 1. Fused HC stream combine + Gemma RMSNorm (unchanged from Q5c).
@@ -2014,4 +2284,223 @@ extern "C" __global__ __launch_bounds__(128) void hc_up_gated_mix_w8a16_repacked
     reinterpret_cast<uint4*>(out + static_cast<int64_t>(r) * HC_H + h0)[half] =
         packed_out;
   }
+}
+
+// 12. Wave P3 (hc_cuda_v6): M <= 64 W8A16 repacked hc_down GEMM + lowrank
+//     SiLU(x/4) + injection extract. Loads pre-repacked W_down_q (pt0..pt4)
+//     ONCE from HBM and reuses across up to four 16-row m_tiles (4.1 KiB smem,
+//     0 B spills, deterministic self-cleaning split-K=4). Requires k % 256 == 0.
+//     Bit-exact with hc_down_w8a16_repacked_fused_cuda on every row.
+// Grid: (cdiv(N, 8), 4, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256) void hc_down_w8a16_repacked_fused_m64_cuda(
+    const __nv_bfloat16* __restrict__ x,
+    const int8_t* __restrict__ w_q_repacked,
+    const float* __restrict__ w_scales,
+    __nv_bfloat16* __restrict__ lowrank_out,
+    __nv_bfloat16* __restrict__ injection_out,
+    float* __restrict__ partials,
+    uint32_t* __restrict__ split_counters,
+    int32_t m,
+    int32_t n,
+    int32_t k) {
+  if (m <= 0 || m > HC_M64_MAX_M || n <= 0 || k <= 0 || (k & 255) != 0) {
+    return;
+  }
+  const int tile_x = static_cast<int>(blockIdx.x);
+  const int n0 = tile_x * HC_DOWN_N_TILE;
+  const int split = static_cast<int>(blockIdx.y);
+  if (n0 >= n || n0 >= HC_DOWN_OUT_COLS || split >= HC_SPLIT_K) {
+    return;
+  }
+
+  alignas(16) __shared__ float s_warp[8][HC_MAX_M][HC_DOWN_N_TILE];
+  __shared__ int s_is_last;
+
+  if (m > 48) {
+    run_hc_down_w8a16_repacked_fused_m64<4>(
+        x, w_q_repacked, w_scales, lowrank_out, injection_out, partials,
+        split_counters, m, n, k, tile_x, n0, split, s_warp, s_is_last);
+  } else if (m > 32) {
+    run_hc_down_w8a16_repacked_fused_m64<3>(
+        x, w_q_repacked, w_scales, lowrank_out, injection_out, partials,
+        split_counters, m, n, k, tile_x, n0, split, s_warp, s_is_last);
+  } else if (m > 16) {
+    run_hc_down_w8a16_repacked_fused_m64<2>(
+        x, w_q_repacked, w_scales, lowrank_out, injection_out, partials,
+        split_counters, m, n, k, tile_x, n0, split, s_warp, s_is_last);
+  } else {
+    run_hc_down_w8a16_repacked_fused_m64<1>(
+        x, w_q_repacked, w_scales, lowrank_out, injection_out, partials,
+        split_counters, m, n, k, tile_x, n0, split, s_warp, s_is_last);
+  }
+}
+
+// 13. Wave P3 (hc_cuda_v6): M <= 64 W8A16 repacked hc_up + hc_gated_mix_chunks.
+//     Loads pre-repacked W_up_q_repacked (pt0..pt4, 20 regs) ONCE from HBM and
+//     loops over 16-row m_tiles reusing the exact same 12.25 KiB static smem
+//     (s_lowrank[16][328] + s_mix[4][16][8]), 0 B extra scratch, 0 B spills.
+//     Bit-exact with hc_up_gated_mix_w8a16_repacked_cuda on every 16-row tile.
+// Grid: (cdiv(2560, 8), 1, 1) = (320, 1, 1), Block: (128, 1, 1).
+extern "C" __global__ __launch_bounds__(128) void hc_up_gated_mix_w8a16_repacked_m64_cuda(
+    const __nv_bfloat16* __restrict__ lowrank,
+    const int8_t* __restrict__ w_up_q_repacked,
+    const float* __restrict__ w_up_scales,
+    const __nv_bfloat16* __restrict__ normed,
+    __nv_bfloat16* __restrict__ out,
+    int32_t m) {
+  if (m <= 0 || m > HC_M64_MAX_M) {
+    return;
+  }
+  const int h0 = static_cast<int>(blockIdx.x) * HC_UP_N_TILE;
+  if (h0 >= HC_H) {
+    return;
+  }
+
+  alignas(16) __shared__ __nv_bfloat16 s_lowrank[HC_MAX_M][HC_UP_SMEM_STRIDE];
+  alignas(16) __shared__ float s_mix[HC_STREAMS][HC_MAX_M][HC_UP_N_TILE];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int s = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int w_row = s * HC_H + h0 + g;
+  const uint4* wr = reinterpret_cast<const uint4*>(
+      w_up_q_repacked + static_cast<int64_t>(w_row) * HC_R);
+
+  // Issue all 5 HBM LDG.E.128 pre-repacked weight loads ONCE upfront and reuse
+  // across every 16-row m_tile.
+  const uint4 pt0 = wr[t];
+  const uint4 pt1 = wr[t + 4];
+  const uint4 pt2 = wr[t + 8];
+  const uint4 pt3 = wr[t + 12];
+  const uint4 pt4 = wr[t + 16];
+
+  for (int m0 = 0; m0 < m; m0 += HC_MAX_M) {
+    const int m_tile = (m - m0 < HC_MAX_M) ? (m - m0) : HC_MAX_M;
+    const uint4* lowrank4 = reinterpret_cast<const uint4*>(
+        lowrank + static_cast<int64_t>(m0) * HC_R);
+    const int total_vecs = m_tile * HC_R_VEC8;
+    for (int idx = tid; idx < total_vecs; idx += 128) {
+      const int row = idx / HC_R_VEC8;
+      const int col_vec = idx - row * HC_R_VEC8;
+      reinterpret_cast<uint4*>(s_lowrank[row])[col_vec] = __ldg(lowrank4 + idx);
+    }
+    __syncthreads();
+
+    const __nv_bfloat16* normed_tile =
+        normed + static_cast<int64_t>(m0) * HC_STREAMS * HC_H;
+    if (m_tile > 8) {
+      run_hc_up_w8a16_repacked_stream<true>(
+          s_lowrank, w_up_scales, normed_tile, s_mix, m_tile, s, h0, g, t,
+          pt0, pt1, pt2, pt3, pt4);
+    } else {
+      run_hc_up_w8a16_repacked_stream<false>(
+          s_lowrank, w_up_scales, normed_tile, s_mix, m_tile, s, h0, g, t,
+          pt0, pt1, pt2, pt3, pt4);
+    }
+
+    __syncthreads();
+    const int total_out = m_tile * HC_UP_N_TILE;
+    if (tid < total_out) {
+      const int r = tid >> 3;
+      const int g_out = tid & 7;
+      const float sum =
+          (s_mix[0][r][g_out] + s_mix[1][r][g_out]) +
+          (s_mix[2][r][g_out] + s_mix[3][r][g_out]);
+      out[static_cast<int64_t>(m0 + r) * HC_H + h0 + g_out] =
+          __float2bfloat16_rn(sum * 0.25f);
+    }
+    if (m0 + HC_MAX_M < m) {
+      __syncthreads();
+    }
+  }
+}
+
+namespace {
+
+__device__ __forceinline__ void accum_gated_mix_pair(
+    uint32_t np, uint32_t gp, float& a0, float& a1) {
+  const float nf0 = __uint_as_float(np << 16);
+  const float nf1 = __uint_as_float(np & 0xffff0000u);
+  const float gf0 = __uint_as_float(gp << 16);
+  const float gf1 = __uint_as_float(gp & 0xffff0000u);
+  a0 = __fadd_rn(a0, __fmul_rn(sigmoid_f32(gf0), nf0));
+  a1 = __fadd_rn(a1, __fmul_rn(sigmoid_f32(gf1), nf1));
+}
+
+}  // namespace
+
+// 14. Wave P5b (hc_cuda_v7): Vectorized 128-bit uint4 SM80 CUDA
+//     hc_gated_mix_chunks for arbitrary M >= 1 (prefill path where
+//     M > qwen_hc_cuda_max_m).
+//     5 chunks * 64 threads * 8 BF16 = 2560 exact (zero tail divergence,
+//     0 B smem, 0 B spills/stack, 0 B extra VRAM, 0-1 ULP BF16 vs Triton).
+// Grid: (M, 5, 1), Block: (64, 1, 1).
+extern "C" __global__ __launch_bounds__(64) void hc_gated_mix_chunks_cuda(
+    const __nv_bfloat16* __restrict__ normed,
+    const __nv_bfloat16* __restrict__ gates,
+    __nv_bfloat16* __restrict__ out,
+    int32_t tokens) {
+  const int64_t token = static_cast<int64_t>(blockIdx.x);
+  const int chunk = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tokens <= 0 || token >= static_cast<int64_t>(tokens) || chunk >= 5 || tid >= 64) {
+    return;
+  }
+  constexpr int64_t H_VEC8 = HC_H / 8;  // 320 uint4s per row
+  const int64_t col_vec = static_cast<int64_t>(chunk) * 64 + tid;
+  const int64_t base_vec = token * static_cast<int64_t>(HC_STREAMS) * H_VEC8 + col_vec;
+
+  const uint4* normed4 = reinterpret_cast<const uint4*>(normed);
+  const uint4* gates4 = reinterpret_cast<const uint4*>(gates);
+  uint4* out4 = reinterpret_cast<uint4*>(out);
+
+  // Batch streams 0..1 then streams 2..3 (4 x LDG.E.128 in flight per pair)
+  // for full SM80 occupancy (<= 32 regs/thread) and HBM2e saturation.
+  const uint4 n0 = __ldg(normed4 + base_vec);
+  const uint4 g0 = __ldg(gates4 + base_vec);
+  const uint4 n1 = __ldg(normed4 + base_vec + H_VEC8);
+  const uint4 g1 = __ldg(gates4 + base_vec + H_VEC8);
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  float acc2 = 0.0f;
+  float acc3 = 0.0f;
+  float acc4 = 0.0f;
+  float acc5 = 0.0f;
+  float acc6 = 0.0f;
+  float acc7 = 0.0f;
+
+  accum_gated_mix_pair(n0.x, g0.x, acc0, acc1);
+  accum_gated_mix_pair(n0.y, g0.y, acc2, acc3);
+  accum_gated_mix_pair(n0.z, g0.z, acc4, acc5);
+  accum_gated_mix_pair(n0.w, g0.w, acc6, acc7);
+
+  accum_gated_mix_pair(n1.x, g1.x, acc0, acc1);
+  accum_gated_mix_pair(n1.y, g1.y, acc2, acc3);
+  accum_gated_mix_pair(n1.z, g1.z, acc4, acc5);
+  accum_gated_mix_pair(n1.w, g1.w, acc6, acc7);
+
+  const uint4 n2 = __ldg(normed4 + base_vec + 2 * H_VEC8);
+  const uint4 g2 = __ldg(gates4 + base_vec + 2 * H_VEC8);
+  const uint4 n3 = __ldg(normed4 + base_vec + 3 * H_VEC8);
+  const uint4 g3 = __ldg(gates4 + base_vec + 3 * H_VEC8);
+
+  accum_gated_mix_pair(n2.x, g2.x, acc0, acc1);
+  accum_gated_mix_pair(n2.y, g2.y, acc2, acc3);
+  accum_gated_mix_pair(n2.z, g2.z, acc4, acc5);
+  accum_gated_mix_pair(n2.w, g2.w, acc6, acc7);
+
+  accum_gated_mix_pair(n3.x, g3.x, acc0, acc1);
+  accum_gated_mix_pair(n3.y, g3.y, acc2, acc3);
+  accum_gated_mix_pair(n3.z, g3.z, acc4, acc5);
+  accum_gated_mix_pair(n3.w, g3.w, acc6, acc7);
+
+  const uint4 packed_out = make_uint4(
+      pack_bf16x2_rn(__fmul_rn(acc0, 0.25f), __fmul_rn(acc1, 0.25f)),
+      pack_bf16x2_rn(__fmul_rn(acc2, 0.25f), __fmul_rn(acc3, 0.25f)),
+      pack_bf16x2_rn(__fmul_rn(acc4, 0.25f), __fmul_rn(acc5, 0.25f)),
+      pack_bf16x2_rn(__fmul_rn(acc6, 0.25f), __fmul_rn(acc7, 0.25f)));
+  out4[token * H_VEC8 + col_vec] = packed_out;
 }

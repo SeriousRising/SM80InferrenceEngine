@@ -290,6 +290,12 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                 .to_owned(),
         );
     }
+    if max_batch == 1 && engine.options.mtp_batch_fast {
+        return Err(
+            "--mtp-batch-fast needs --max-batch 2 or more: only the batched path uses multi-request MTP fast replay"
+                .to_owned(),
+        );
+    }
     if max_batch == 1 && engine.options.mtp_single_graph {
         return Err(
             "--mtp-single-graph needs --max-batch 2 or more: only the batched path uses single-graph MTP replay"
@@ -526,11 +532,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let mtp_c1_adaptive_ema = arguments.engine.mtp_c1_adaptive_ema;
             let mtp_c1_deep_drafts = arguments.engine.mtp_c1_deep_drafts;
             let mtp_c1_deep_context = arguments.engine.effective_mtp_c1_deep_context();
+            let mtp_batch_drafts = arguments.engine.mtp_batch_drafts;
             let adaptive_mtp = arguments.engine.adaptive_mtp_config();
             let prefill_overlap = arguments.engine.pp_overlap_prefill;
             let slots = arguments.engine.slots();
             eprintln!(
-                "batched serving: dp {dp}, up to {max_batch} concurrent requests/replica, overlap prefill {prefill_overlap}, overlap mixed {overlap_mixed_turns}, MTP/DSpark drafts {mtp}{}, adaptive MTP {}{}, pipeline MTP {pipeline_mtp}, rebalance groups {rebalance_groups}, prefix cache {prefix_cache}",
+                "batched serving: dp {dp}, up to {max_batch} concurrent requests/replica, overlap prefill {prefill_overlap}, overlap mixed {overlap_mixed_turns}, MTP/DSpark drafts {mtp}{}{}, adaptive MTP {}{}, pipeline MTP {pipeline_mtp}, rebalance groups {rebalance_groups}, prefix cache {prefix_cache}",
                 mtp_c1_drafts
                     .map(|c1| if let Some(deep) = mtp_c1_deep_drafts {
                         format!(" (c1={c1}, deep={deep}@{mtp_c1_deep_context})")
@@ -539,6 +546,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     } else {
                         format!(" (c1={c1})")
                     })
+                    .unwrap_or_default(),
+                mtp_batch_drafts
+                    .map(|batch_d| format!(" (batch4+={batch_d})"))
                     .unwrap_or_default(),
                 adaptive_mtp.is_some(),
                 adaptive_mtp
@@ -570,6 +580,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                         c1_adaptive_ema: mtp_c1_adaptive_ema,
                                         c1_deep_drafts: mtp_c1_deep_drafts,
                                         c1_deep_context: mtp_c1_deep_context,
+                                        batch_draft_count: mtp_batch_drafts,
                                         adaptive_mtp,
                                         draft_sampling,
                                         mtp_pipeline: pipeline_mtp,
@@ -796,12 +807,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
             );
         }
         eprintln!(
-            "batched serving: up to {} concurrent requests, prefill chunk {}, batched prefill {}, overlap prefill {}, peer double buffer {}, overlap mixed {}, pipeline decode {}, MTP drafts {}{}, adaptive MTP {}{}, pipeline MTP {}, rebalance groups {}, prefix cache {}",
+            "batched serving: up to {} concurrent requests, prefill chunk {}, batched prefill {}, overlap prefill {}, peer double buffer {}, prefill async dma {}, overlap mixed {}, pipeline decode {}, MTP drafts {}{}{}, adaptive MTP {}{}, pipeline MTP {}, rebalance groups {}, prefix cache {}",
             arguments.max_batch,
             config.prefill_chunk,
             batched_prefill,
             config.pp_overlap_prefill,
             config.pp_peer_double_buffer,
+            config.pp_prefill_async_dma,
             overlap_mixed_turns,
             arguments.pipeline_decode && config.mtp == 0,
             config.mtp,
@@ -817,6 +829,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 } else {
                     format!(" (c1={c1})")
                 })
+                .unwrap_or_default(),
+            config
+                .mtp_batch_drafts
+                .map(|batch_d| format!(" (batch4+={batch_d})"))
                 .unwrap_or_default(),
             config.adaptive_mtp,
             config
@@ -1404,6 +1420,30 @@ mod tests {
         assert!(err.contains("--mtp-single-graph"), "{err}");
         let ok = parse(&["--max-batch", "2"]).unwrap().unwrap();
         assert!(ok.engine.options.mtp_single_graph);
+        assert!(!ok.engine.options.mtp_batch_fast);
+        assert!(!ok.engine.options.fast_batch_topk);
+        assert_eq!(ok.engine.mtp_batch_drafts, None);
+
+        // Wave P4a + P4b: --mtp-batch-fast requires --max-batch >= 2; flags parse cleanly.
+        let batch_err = parse(&["--max-batch", "1", "--mtp-batch-fast"])
+            .err()
+            .expect("--max-batch 1 must reject --mtp-batch-fast");
+        assert!(batch_err.contains("--mtp-batch-fast"), "{batch_err}");
+        let p4_ok = parse(&[
+            "--max-batch",
+            "8",
+            "--slots",
+            "8",
+            "--mtp-batch-fast",
+            "--mtp-batch-drafts",
+            "3",
+            "--fast-batch-topk",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(p4_ok.engine.options.mtp_batch_fast);
+        assert!(p4_ok.engine.options.fast_batch_topk);
+        assert_eq!(p4_ok.engine.mtp_batch_drafts, Some(3));
     }
 
     #[test]
@@ -3084,6 +3124,7 @@ mod tests {
 
     #[test]
     fn mtp_tree_flags_parse_and_require_batched_serving() {
+        let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
         let base = parse(&[
             "--rank0-package",
             "r0.qep",
@@ -3151,6 +3192,84 @@ mod tests {
         assert_eq!(
             parsed.engine.options.mtp_tree.topology,
             sm80_runtime::executor::tree_spec::MtpTreeTopology::Fork2
+        );
+    }
+
+    #[test]
+    fn pp_prefill_async_dma_cli_defaults_off_and_validates() {
+        let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
+        let base = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels_root",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(!base.engine.pp_prefill_async_dma);
+
+        let enabled = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels_root",
+            "--pp-overlap-prefill",
+            "--pp-peer",
+            "on",
+            "--pp-peer-double-buffer",
+            "--pp-prefill-async-dma",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(enabled.engine.pp_prefill_async_dma);
+
+        // Missing --pp-overlap-prefill
+        assert!(
+            parse(&[
+                "--rank0-package",
+                "r0.qep",
+                "--rank1-package",
+                "r1.qep",
+                "--kernels",
+                "kernels_root",
+                "--pp-prefill-async-dma",
+            ])
+            .is_err()
+        );
+        // Missing --pp-peer-double-buffer
+        assert!(
+            parse(&[
+                "--rank0-package",
+                "r0.qep",
+                "--rank1-package",
+                "r1.qep",
+                "--kernels",
+                "kernels_root",
+                "--pp-overlap-prefill",
+                "--pp-prefill-async-dma",
+            ])
+            .is_err()
+        );
+        // Incompatible --pp-peer off
+        assert!(
+            parse(&[
+                "--rank0-package",
+                "r0.qep",
+                "--rank1-package",
+                "r1.qep",
+                "--kernels",
+                "kernels_root",
+                "--pp-overlap-prefill",
+                "--pp-peer-double-buffer",
+                "--pp-peer",
+                "off",
+                "--pp-prefill-async-dma",
+            ])
+            .is_err()
         );
     }
 }
