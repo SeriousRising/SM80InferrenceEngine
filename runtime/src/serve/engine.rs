@@ -380,6 +380,7 @@ pub const ENGINE_USAGE: &str = "\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
  --fast-draft-sampling [--topk-cuda-kernels DIR]      coalesced single-sync D2H, graphed uneven batched drafter absorb, Split-V CUDA lm_topk+argmax (opt-in; bit-exact)\n\
  --fast-argmax-cuda           Wave D10b (Q50) opt-in multi-CTA Split-V CUDA argmax (lm_argmax_{split,merge}_cuda) and fused mtp_chain_step_link_v4_cuda hidden norm (requires --fast-draft-sampling; 0 B extra VRAM; default off)\n\
+ --fast-presence-topk20       Wave D12 opt-in GPU presence-penalty bitmask in lm_topk20_penalized_{split,merge}_cuda for solo Rank-1 top_k<=20 presence-only sampling (requires --fast-draft-sampling; ~31 KiB VRAM when active; default off)\n\
  --mtp-fc-w8a16               quantize MTP input fusion weights (fc_embedding/fc_hidden) to Marlin dense W8A16 and drop BF16 copies (-13 MiB VRAM; requires --mtp and --w8a16-backend marlin; default off)\n\
  --mtp-fc-overlap             Wave D8 opt-in concurrent Layer 48 mtp.fc_embedding/fc_hidden overlap on moe_aux stream with dedicated secondary Marlin locks/c_tmp (~385 KiB on drafter; requires --mtp, --mtp-fc-w8a16, --moe-zero-copy-overlap; default off)\n\
  --mtp-single-graph           execute single-request (c1) MTP absorb+chain in one GPU graph with on-device link/sampling (sm80-serve --max-batch >= 2; requires --mtp >= 2, --cuda-graph, --fast-draft-sampling, --draft-head w8a16, --draft-vocab; default off)\n\
@@ -540,6 +541,7 @@ impl EngineConfig {
             "--marlin-dense-sk4-decode" => self.options.marlin_dense_sk4_decode = true,
             "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
             "--fast-argmax-cuda" => self.options.fast_argmax_cuda = true,
+            "--fast-presence-topk20" => self.options.fast_presence_topk20 = true,
             "--mtp-fc-w8a16" => self.options.mtp_fc_w8a16 = true,
             "--mtp-fc-overlap" => self.options.mtp_fc_overlap = true,
             "--mtp-single-graph" => self.options.mtp_single_graph = true,
@@ -1820,6 +1822,9 @@ impl EngineConfig {
         if self.options.fast_argmax_cuda && !self.options.fast_draft_sampling {
             return Err("--fast-argmax-cuda requires --fast-draft-sampling".to_owned());
         }
+        if self.options.fast_presence_topk20 && !self.options.fast_draft_sampling {
+            return Err("--fast-presence-topk20 requires --fast-draft-sampling".to_owned());
+        }
         if self.options.mtp_fc_w8a16 {
             if inkling2 {
                 return Err("--mtp-fc-w8a16 is not supported for Inkling2/DSpark".to_owned());
@@ -2506,6 +2511,7 @@ fn mtp_drafter_options(
         cublaslt_seed_tuning: shared_cublaslt_tuning,
         save_cublaslt_tuning: None,
         fast_ple_stage: false,
+        fast_presence_topk20: false,
         pp_peer_double_buffer: false,
         qwen_hc_cuda: config.options.qwen_hc_cuda,
         qwen_hc_cuda_kernels: config.options.qwen_hc_cuda_kernels.clone(),
@@ -17796,6 +17802,15 @@ mod tests {
         let d10b = parse_cfg(&["--fast-draft-sampling", "--fast-argmax-cuda"]).unwrap();
         assert!(d10b.options.fast_argmax_cuda);
         assert!(mtp_drafter_options(&d10b, None, None, true).fast_argmax_cuda);
+
+        // D12: --fast-presence-topk20 defaults off, requires --fast-draft-sampling,
+        // and stays disabled on the MTP drafter (target Rank-1 only).
+        assert!(!base.options.fast_presence_topk20);
+        let err = parse_cfg(&["--fast-presence-topk20"]).err().unwrap();
+        assert!(err.contains("--fast-presence-topk20"), "{err}");
+        let d12 = parse_cfg(&["--fast-draft-sampling", "--fast-presence-topk20"]).unwrap();
+        assert!(d12.options.fast_presence_topk20);
+        assert!(!mtp_drafter_options(&d12, None, None, true).fast_presence_topk20);
 
         // D10c: --gdn-fused-norm requires --gdn-decode-fast.
         let err = parse_cfg(&["--gdn-kernels", "cuda-warp", "--gdn-fused-norm"])

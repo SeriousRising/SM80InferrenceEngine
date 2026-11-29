@@ -2318,7 +2318,10 @@ pub(crate) mod mock {
                     "lm_topk_split_cuda" | "lm_topk20_split_cuda" | "lm_argmax_split_cuda" => {
                         (4, &[3])
                     }
-                    "lm_topk_merge_cuda" | "lm_topk20_merge_cuda" => (9, &[6, 7, 8]),
+                    "lm_topk20_penalized_split_cuda" => (8, &[6, 7]),
+                    "lm_topk_merge_cuda"
+                    | "lm_topk20_merge_cuda"
+                    | "lm_topk20_penalized_merge_cuda" => (9, &[6, 7, 8]),
                     "lm_argmax_merge_cuda" => (7, &[4, 5, 6]),
                     // The select scratch pointer and its stride.
                     "qsa_select_kernel" => (6, &[1, 5]),

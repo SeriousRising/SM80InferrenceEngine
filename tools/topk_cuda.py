@@ -28,6 +28,17 @@ SPLIT_ARGUMENTS = [
     ("V", "i32"),
 ]
 
+SPLIT20_PENALIZED_ARGUMENTS = [
+    ("logits_ptr", "*bf16"),
+    ("part_keys_ptr", "*u64"),
+    ("part_nan_ptr", "*i32"),
+    ("presence_mask_ptr", "*u32"),
+    ("step_tokens_ptr", "*i32"),
+    ("presence_penalty_ptr", "*fp32"),
+    ("has_step_tokens", "i32"),
+    ("V", "i32"),
+]
+
 MERGE_ARGUMENTS = [
     ("part_keys_ptr", "*u64"),
     ("part_nan_ptr", "*i32"),
@@ -263,6 +274,32 @@ def build_topk_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
             "num_stages": 1,
             "shared_memory_bytes": 0,
             "grid": "(1, 1, 1)",
+            "cubin": "lm_topk_splitv.cubin",
+            "sha256": digest,
+        },
+        {
+            "name": "lm_topk20_penalized_split_cuda",
+            "entry_symbol": "lm_topk20_penalized_split_cuda",
+            "arguments": arguments(SPLIT20_PENALIZED_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {"TOPK": TOPK_FAST_CANDIDATES, "MAX_SPLITS": TOPK_MAX_SPLITS},
+            "num_warps": 8,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(64, M, 1)",
+            "cubin": "lm_topk_splitv.cubin",
+            "sha256": digest,
+        },
+        {
+            "name": "lm_topk20_penalized_merge_cuda",
+            "entry_symbol": "lm_topk20_penalized_merge_cuda",
+            "arguments": arguments(MERGE_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {"TOPK": TOPK_FAST_CANDIDATES, "MAX_SPLITS": TOPK_MAX_SPLITS},
+            "num_warps": 8,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(M, 1, 1)",
             "cubin": "lm_topk_splitv.cubin",
             "sha256": digest,
         },
