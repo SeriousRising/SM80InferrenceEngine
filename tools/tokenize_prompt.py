@@ -245,13 +245,15 @@ def plain_encode(tokenizer, text):
     flagged special (<think>, <tool_call>, <tool_response>, <|fim_prefix|>, ...). A copy of the
     backend tokenizer without added tokens cannot match any.
     """
-    plain = _PLAIN.get(id(tokenizer))
-    if plain is None:
+    held = _PLAIN.get(id(tokenizer))
+    if held is None or held[0] is not tokenizer:
         from tokenizers import Tokenizer
 
         data = json.loads(tokenizer.backend_tokenizer.to_str())
         data["added_tokens"] = []
-        plain = _PLAIN[id(tokenizer)] = Tokenizer.from_str(json.dumps(data))
+        # Keep the tokenizer reference alongside its cached plain copy so its id() cannot alias a new instance.
+        held = _PLAIN[id(tokenizer)] = (tokenizer, Tokenizer.from_str(json.dumps(data)))
+    plain = held[1]
     return plain.encode(text, add_special_tokens=False).ids
 
 

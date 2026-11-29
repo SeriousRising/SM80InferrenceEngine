@@ -16,7 +16,8 @@ from pathlib import Path
 
 import numpy as np
 
-from compare_layer0 import _align_router_weights, router_cutoff
+from compare_layer0 import _align_router_weights
+from reference_layer0 import router_set_cutoff
 from reference_qsa import QSACache, QSALayerReference, bf16_round
 
 DEFAULT_CHECKPOINT = Path("/home/charrison/Projects/SM80InferrenceEngine/.local/model-layers0-3")
@@ -281,7 +282,11 @@ def compare_step(layer: QSALayerReference, history: CapturedHistory, arrays, cas
 def _layer_outputs(out, arrays, top_k) -> dict:
     capture_ids = arrays["router_indices"]
     set_matches = [set(a.tolist()) == set(b.tolist()) for a, b in zip(out.router_indices, capture_ids, strict=True)]
-    cutoffs = {i: router_cutoff(arrays["router_logits"][i], top_k) for i, ok in enumerate(set_matches) if not ok}
+    cutoffs = {
+        i: router_set_cutoff(out.router_indices[i], capture_ids[i], arrays["router_logits"][i], top_k)
+        for i, ok in enumerate(set_matches)
+        if not ok
+    }
     excluded = np.zeros(len(set_matches), bool)
     excluded[[i for i, cutoff in cutoffs.items() if cutoff is not None]] = True
     weights = _align_router_weights(out.router_indices, capture_ids, arrays["router_weights"])
@@ -321,14 +326,27 @@ def compare_capture(directory: Path, layer: QSALayerReference, layer_index: int 
         if case is not None:
             cases.update({f"s{order}_{key}": value for key, value in case.items()})
     envelope = {}
+    nonfinite_total = 0
+    step_errors = []
     for output in SUMMARY_OUTPUTS:
         rows = [step[output] for step in steps.values() if "max" in step.get(output, {})]
-        envelope[output] = {"p99": max(row["p99"] for row in rows), "max": max(row["max"] for row in rows)}
+        for step_name, step in steps.items():
+            entry = step.get(output, {})
+            if isinstance(entry, dict):
+                if "error" in entry:
+                    step_errors.append(f"{step_name}.{output}: {entry['error']}")
+                nonfinite_total += int(entry.get("nonfinite", 0))
+        envelope[output] = {
+            "p99": max((row["p99"] for row in rows), default=0.0),
+            "max": max((row["max"] for row in rows), default=0.0),
+        }
     return {
         "capture_dir": str(directory),
         "layer": layer_index,
         "steps": steps,
         "envelope": envelope,
+        "nonfinite_total": nonfinite_total,
+        "errors": step_errors,
         "history_complete": all(step["history"]["complete"] for step in steps.values()),
         "selection_exact": all(step["selection"]["exact_match"] for step in steps.values()),
         "top_k_exercised": any(step["selection"]["top_k_exercised"] for step in steps.values()),
@@ -359,7 +377,13 @@ def main(argv=None) -> int:
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(text + "\n")
-    ok = report["history_complete"] and report["selection_exact"] and not report["router"]["mismatched_tokens"]
+    ok = (
+        report["history_complete"]
+        and report["selection_exact"]
+        and not report["router"]["mismatched_tokens"]
+        and report.get("nonfinite_total", 0) == 0
+        and not report.get("errors")
+    )
     return 0 if ok else 1
 
 

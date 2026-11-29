@@ -35,6 +35,7 @@ if str(ROOT) not in sys.path:
 TREE_TOPOLOGIES = {
     "deep-asym": [-1, 0, 1, 2, 3, 4, 0, 6],
     "fork2": [-1, 0, 1, 2, 3, 1, 0, 6],
+    "fork5": [-1, 0, 1, 2, 0],
     "bal2": [-1, 0, 1, 2, 3, 0, 5, 6],
     "wide3": [-1, 0, 1, 2, 3, 0, 5, 0],
     "bush": [-1, 0, 1, 2, 1, 0, 5, 0],
@@ -234,6 +235,9 @@ def _bf16_max_ulp_diff(got, ref) -> int:
     """Exact BF16 ULP distance (treating -0.0 and +0.0 as equal, 0 ULP)."""
     import torch
 
+    if torch.isnan(got).any() or torch.isnan(ref).any():
+        raise AssertionError("NaN detected in BF16 parity comparison")
+
     def to_ordered(t):
         bits = t.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
         bits = torch.where(bits == 0x8000, torch.zeros_like(bits), bits)
@@ -370,6 +374,10 @@ def verify_gdn_tree_kernels(
                 and torch.equal(snap_tree[0, node], snap_b[0, L - 1])
                 and torch.equal(decay_tree[node], dec_b[L - 1])
                 and torch.equal(beta_tree[node], bet_b[L - 1])
+                and math.isfinite(qd)
+                and math.isfinite(kd)
+                and math.isfinite(vd)
+                and math.isfinite(sd)
                 and qd == 0.0
                 and kd == 0.0
             ):
@@ -452,7 +460,7 @@ def verify_gdn_tree_kernels(
                 hd = (h_tree[ssm_idx[0, node].item()] - h_lin[ssm_b[0, L - 1].item()]).abs().max().item()
                 max_rec_o_diff = max(max_rec_o_diff, od)
                 max_rec_h_diff = max(max_rec_h_diff, hd)
-                if od != 0.0 or hd != 0.0:
+                if not math.isfinite(od) or not math.isfinite(hd) or od != 0.0 or hd != 0.0:
                     raise AssertionError(
                         f"gdn_recurrent_warp_tree_k8 mismatch on {topo_name} init_acc={init_accepted} "
                         f"node={node}: od={od} hd={hd}"
@@ -728,7 +736,7 @@ def verify_qsa_tree_kernels(
                         ref_s = torch.clamp(dots, min=0.0).sum().item()
                         err = abs(scores[t, cb].item() - ref_s)
                         max_score_err = max(max_score_err, err)
-                        if err > 1e-3:
+                        if not math.isfinite(err) or err > 1e-3:
                             raise AssertionError(
                                 f"qsa_tree_block_scores mismatch on {topo_name} t={t} cb={cb}: {err}"
                             )

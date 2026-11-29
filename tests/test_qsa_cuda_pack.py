@@ -36,6 +36,26 @@ ptxas info    : Compiling entry function 'qsa_select_split_finalize_cuda' for 's
 ptxas info    : Function properties for qsa_select_split_finalize_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 46 registers, 38028 bytes smem, 400 bytes cmem[0]
+ptxas info    : Compiling entry function 'qsa_qk_norm_rope_cache_tree_cuda' for 'sm_80'
+ptxas info    : Function properties for qsa_qk_norm_rope_cache_tree_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 38 registers, 2048 bytes smem, 400 bytes cmem[0]
+ptxas info    : Compiling entry function 'qsa_index_prep_tree_cuda' for 'sm_80'
+ptxas info    : Function properties for qsa_index_prep_tree_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 36 registers, 1024 bytes smem, 400 bytes cmem[0]
+ptxas info    : Compiling entry function 'qsa_tree_block_scores_cuda' for 'sm_80'
+ptxas info    : Function properties for qsa_tree_block_scores_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, 512 bytes smem, 392 bytes cmem[0]
+ptxas info    : Compiling entry function 'qsa_tree_remap_selection_cuda' for 'sm_80'
+ptxas info    : Function properties for qsa_tree_remap_selection_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 24 registers, 0 bytes smem, 368 bytes cmem[0]
+ptxas info    : Compiling entry function 'qsa_tree_commit_compact_cuda' for 'sm_80'
+ptxas info    : Function properties for qsa_tree_commit_compact_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 30 registers, 0 bytes smem, 416 bytes cmem[0]
 """
 
 

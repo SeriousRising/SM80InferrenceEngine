@@ -24,12 +24,17 @@ def value(cell):
 def paired_c1(base, cand):
     ratios = [c['decode_tokens_per_second'] / b['decode_tokens_per_second']
               for b, c in zip(base['samples'], cand['samples'])
-              if b['decode_tokens_per_second'] and c['decode_tokens_per_second']]
+              if b.get('decode_tokens_per_second') and c.get('decode_tokens_per_second')]
+    if not ratios:
+        return None
     return statistics.geometric_mean(ratios), min(ratios), max(ratios)
 
 
 def main(paths):
-    reports = [json.load(open(p)) for p in paths]
+    reports = []
+    for p in paths:
+        with open(p, encoding='utf-8') as f:
+            reports.append(json.load(f))
     base = {c['cell']['name']: c for c in reports[0]['cells']}
     print('label'.ljust(28) + ''.join(n.rjust(16) for n in METRICS) + '  c1 paired gmean [min-max]  errors  accept_c1')
     for r in reports:
@@ -38,12 +43,19 @@ def main(paths):
         for name in METRICS:
             if name in cells and name in base:
                 v, b = value(cells[name]), value(base[name])
-                row += f'{v:9.1f} {100 * (v / b - 1):+5.1f}%'.rjust(16)
+                if v is not None and b is not None and b != 0:
+                    row += f'{v:9.1f} {100 * (v / b - 1):+5.1f}%'.rjust(16)
+                else:
+                    row += '-'.rjust(16)
             else:
                 row += '-'.rjust(16)
         if 'decode_c1' in cells and 'decode_c1' in base:
-            g, lo, hi = paired_c1(base['decode_c1'], cells['decode_c1'])
-            row += f'  {100 * (g - 1):+5.1f}% [{100 * (lo - 1):+.0f}..{100 * (hi - 1):+.0f}]'
+            paired = paired_c1(base['decode_c1'], cells['decode_c1'])
+            if paired is not None:
+                g, lo, hi = paired
+                row += f'  {100 * (g - 1):+5.1f}% [{100 * (lo - 1):+.0f}..{100 * (hi - 1):+.0f}]'
+            else:
+                row += '  n/a'
         row += f"  {sum(c['errors'] for c in r['cells']):6d}  {cells.get('decode_c1', {}).get('mean_acceptance_length') or 0:.2f}"
         print(row)
 

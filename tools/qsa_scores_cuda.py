@@ -226,8 +226,10 @@ def build_qsa_scores_cuda(
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
     _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin)
-    if check_spills and ptxas_stats:
-        verify_ptxas_stats(ptxas_stats)
+    if check_spills:
+        if not ptxas_stats:
+            raise RuntimeError("ptxas -v produced no resource stats; cannot verify 0 B spills")
+        verify_ptxas_stats(ptxas_stats, require_all_kernels=True)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
     manifest = manifest_for_digest(digest, ptxas_stats or None)
     (out / "manifest.json").write_text(

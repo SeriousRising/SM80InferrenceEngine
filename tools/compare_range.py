@@ -248,19 +248,46 @@ def selection_tie(
 ) -> bool:
     """runtime/src/executor/compare.rs `selection_tie`, gated by reference tie evidence."""
     tied_blocks = set(np.asarray(tied_blocks, np.int64).tolist())
-    if len(tied_blocks) < 2:
+    if len(tied_blocks) < 2 or ratio <= 0:
         return False
 
     def split(row):
-        tokens = row[: row[-1]]
-        blocks = tokens // ratio
-        scored = blocks < complete_blocks
-        return set(blocks[scored].tolist()), sorted(tokens[~scored].tolist())
+        row = np.asarray(row, np.int64)
+        if row.ndim != 1 or row.size < 1:
+            return None
+        count = int(row[-1])
+        body = row[:-1]
+        if count < 0 or count > body.size:
+            return None
+        if np.any(body[count:] != -1):
+            return None
+        tokens = body[:count]
+        if np.any(tokens < 0):
+            return None
+        block_offsets: dict[int, set[int]] = {}
+        tail: list[int] = []
+        for token in tokens.tolist():
+            block = token // ratio
+            if block < complete_blocks:
+                offsets = block_offsets.setdefault(block, set())
+                off = token % ratio
+                if off in offsets:
+                    return None
+                offsets.add(off)
+            else:
+                tail.append(token)
+        if any(len(offsets) != ratio for offsets in block_offsets.values()):
+            return None
+        return set(block_offsets), sorted(tail), count
 
-    (ours, our_tail), (theirs, their_tail) = split(actual), split(expected)
+    ours_split, theirs_split = split(actual), split(expected)
+    if ours_split is None or theirs_split is None:
+        return False
+    (ours, our_tail, our_count), (theirs, their_tail, their_count) = ours_split, theirs_split
     gained, lost = ours - theirs, theirs - ours
     return (
-        bool(gained)
+        our_count == their_count
+        and bool(gained)
         and len(gained) == len(lost)
         and len(gained) <= MAX_SELECTION_TIE_SWAPS
         and our_tail == their_tail

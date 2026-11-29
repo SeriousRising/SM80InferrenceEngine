@@ -22,7 +22,7 @@ Build and export these once from a `main` checkout on VM131. Paths are relative 
 | `../build/kernels/gdn_cuda` | `tools/build_kernels.py --set gdn_cuda` (`NVCC`) | Unit P1 warp-private-row CUDA GDN recurrence |
 | `../build/kernels/topk_cuda` | `tools/build_kernels.py --set topk_cuda` (`NVCC`) | Unit P5v4 split-V CUDA top-64 draft sampling |
 | `../.local/packages/layers0-27.ref.qep` | `tools/export_package.py --layers 0-27 --embedding --reference-weights` | Rank 0 package (`--pp-split 26` loads 0–25) |
-| `../.local/packages/layers24-47.ref.qep` | `tools/export_package.py --layers 24-47 --reference-weights` | Rank 1 package (`--pp-split 26` loads 26–47) |
+| `../.local/packages/layers24-47.ref.qep` | `tools/export_package.py --layers 24-47 --head --reference-weights` | Rank 1 package (`--pp-split 26` loads 26–47) |
 | `../.local/packages/mtp.ref.qep` | MTP drafter package ([mtp.md](mtp.md)) | Layer 48 drafter |
 | `../.local/draft-ids-65536.json` | `tools/draft_vocab.py` | Pruned 64k W8A16 draft vocabulary |
 | `../.local/timing/w8a16-tuning-uu.json` | `layer0-run --tune` ([execution.md](execution.md)) | W8A16 dense Marlin schedule |

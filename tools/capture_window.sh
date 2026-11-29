@@ -86,13 +86,17 @@ stop_recorded_container() {
     return 0
   fi
   echo "== stopping capture container $CAPTURE_CONTAINER ($cid) $(date -u +%T)"
-  if "$SSH_BIN" vm131 "sudo docker stop -t 60 '$cid' >/dev/null 2>&1 || true"; then
+  if "$SSH_BIN" vm131 "sudo docker stop -t 60 '$cid' >/dev/null 2>&1 || [ \"\$(sudo docker inspect -f '{{.State.Running}}' '$cid' 2>/dev/null || echo false)\" != true ]"; then
     : > "$CID_FILE"
+  else
+    echo "WARNING: failed to stop capture container $CAPTURE_CONTAINER ($cid); preserving $CID_FILE" >&2
+    return 1
   fi
 }
 
 restore_maya() {
   local rc=$?
+  local restore_rc=0
   if [ "$CLEANUP_STARTED" -eq 1 ]; then
     return "$rc"
   fi
@@ -103,25 +107,36 @@ restore_maya() {
     wait "$CHILD_PID" 2>/dev/null || true
     CHILD_PID=
   fi
-  stop_recorded_container
+  stop_recorded_container || true
   if [ "$UNIT_STARTED" -eq 1 ]; then
     systemctl --user stop "$UNIT" 2>/dev/null
   fi
-  if [ -n "${CID_FILE:-}" ]; then
+  if [ -n "${CID_FILE:-}" ] && [ -s "$CID_FILE" ]; then
+    echo "WARNING: capture container may still be running; preserving $CID_FILE" >&2
+    restore_rc=1
+  elif [ -n "${CID_FILE:-}" ]; then
     rm -f "$CID_FILE" "${CID_FILE}.tmp"
   fi
   if [ "$LOCK_HELD" -eq 1 ] && [ "$MAYA_STOPPED" -eq 1 ]; then
     echo "== restoring Maya $(date -u +%T)"
     # The same command keep-serving runs, under the same lock, so the two can never race.
-    getsecret llm/cmp170hx | flock "$LOCK" "$SSH_BIN" vm131 "IFS= read -r K; export STRATA_API_KEY=\"\$K\"; \
+    if ! getsecret llm/cmp170hx | flock "$LOCK" "$SSH_BIN" vm131 "IFS= read -r K; export STRATA_API_KEY=\"\$K\"; \
       curl -sf -m 5 127.0.0.1:8080/health >/dev/null && exit 0; bash $D/serve.sh stop >/dev/null; \
       cp $D/strata/data/dsv41/profile-blend.bin $D/models/GSQ-RCO/IQ2_XXS/maya-pack/expert-profile.bin; \
       bash $D/serve.sh start $D/maya-gsq-spy2y.json maya lan && for i in \$(seq 1 360); do \
-      curl -sf -m 5 127.0.0.1:8080/health >/dev/null && echo MAYA_UP && exit 0; sleep 5; done; exit 1"
-    getsecret llm/cmp170hx | "$SSH_BIN" vm131 'IFS= read -r K; nvidia-smi --query-compute-apps=process_name --format=csv,noheader | sort | uniq -c;
+      curl -sf -m 5 127.0.0.1:8080/health >/dev/null && echo MAYA_UP && exit 0; sleep 5; done; exit 1"; then
+      echo "ERROR: failed to restore Maya on VM131" >&2
+      restore_rc=1
+    elif ! getsecret llm/cmp170hx | "$SSH_BIN" vm131 'IFS= read -r K; nvidia-smi --query-compute-apps=process_name --format=csv,noheader | sort | uniq -c;
       curl -s -m 180 -H "Authorization: Bearer $K" -H "Content-Type: application/json" 127.0.0.1:8080/v1/chat/completions \
       -d "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 17*23? Reply with only the number.\"}],\"max_tokens\":512,\"reasoning_effort\":\"low\"}" \
-      | python3 -c "import json,sys; print(\"maya check:\", json.load(sys.stdin)[\"choices\"][0][\"message\"].get(\"content\"))"'
+      | python3 -c "import json,sys; print(\"maya check:\", json.load(sys.stdin)[\"choices\"][0][\"message\"].get(\"content\"))"'; then
+      echo "ERROR: Maya post-restore health smoke failed on VM131" >&2
+      restore_rc=1
+    fi
+  fi
+  if [ "$rc" -eq 0 ] && [ "$restore_rc" -ne 0 ]; then
+    exit "$restore_rc"
   fi
   return "$rc"
 }
@@ -136,7 +151,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 CID_FILE=$(mktemp "${TMPDIR:-/tmp}/sm80-capture-cid.XXXXXX")
-EXEC_STOP_POST_SCRIPT='cid=$(tr -d "[:space:]" < "$1" 2>/dev/null || true); if [[ "$cid" =~ ^[a-f0-9]{12,64}$ ]]; then if "$2" vm131 "sudo docker stop -t 60 '\''$cid'\'' >/dev/null 2>&1 || true"; then rm -f "$1"; fi; fi'
+EXEC_STOP_POST_SCRIPT='cid=$(tr -d "[:space:]" < "$1" 2>/dev/null || true); if [[ "$cid" =~ ^[a-f0-9]{12,64}$ ]]; then if "$2" vm131 "sudo docker stop -t 60 '\''$cid'\'' >/dev/null 2>&1 || [ \"\$(sudo docker inspect -f '\''{{.State.Running}}'\'' '\''$cid'\'' 2>/dev/null || echo false)\" != true ]"; then rm -f "$1"; fi; fi'
 EXEC_STOP_POST_PROP="ExecStopPost=:/bin/bash -c $(sd_quote "$EXEC_STOP_POST_SCRIPT") _ $(sd_quote "$CID_FILE") $(sd_quote "$SSH_BIN")"
 
 systemd-run --user --unit="$UNIT" --description="SM80 layer-0 capture window ($MINUTES min)" \
@@ -198,12 +213,16 @@ fi
 printf '%s\n' "$CAPTURE_CID" > "${CID_FILE}.tmp"
 mv -f "${CID_FILE}.tmp" "$CID_FILE"
 
+REMOTE_STAGE=".local/captures/layer0-$$"
+printf -v CAPTURE_CONTAINER_Q '%q' "$CAPTURE_CONTAINER"
+printf -v REMOTE_STAGE_Q '%q' "$REMOTE_STAGE"
+
 "$SSH_BIN" vm131 "cd ~/SM80InferrenceEngine \
   && s=\$(date +%s) && until curl -sf -m 5 127.0.0.1:18421/health >/dev/null; do \
   [ \"\$(sudo docker inspect -f '{{.State.Status}}' $CAPTURE_CID)\" = running ] || { sudo docker logs --tail 20 $CAPTURE_CID; exit 3; }; \
   [ \$(( \$(date +%s) - s )) -lt 1500 ] || exit 4; sleep 10; done \
-  && bash tools/capture_layer0.sh .local/captures/layer0 \
-  && sudo docker logs $CAPTURE_CID > .local/captures/layer0/server.log 2>&1" &
+  && CAPTURE_CONTAINER=$CAPTURE_CONTAINER_Q bash tools/capture_layer0.sh $REMOTE_STAGE_Q \
+  && sudo docker logs $CAPTURE_CID > $REMOTE_STAGE_Q/server.log 2>&1" &
 CHILD_PID=$!
 set +e
 wait "$CHILD_PID"
@@ -214,6 +233,7 @@ if [ "$capture_rc" -ne 0 ]; then
   exit "$capture_rc"
 fi
 
-mkdir -p "$OUT" && rsync -a vm131:SM80InferrenceEngine/.local/captures/layer0/ "$OUT/"
+mkdir -p "$OUT" && rsync -a "vm131:SM80InferrenceEngine/${REMOTE_STAGE}/" "$OUT/"
+"$SSH_BIN" vm131 "cd ~/SM80InferrenceEngine && rm -rf $REMOTE_STAGE_Q" || true
 echo "== captured into $OUT ($(ls "$OUT" | wc -l) files)"
 python3 tools/inspect_capture.py "$OUT" || echo "== inspect_capture.py flagged missing sidecars or layers"

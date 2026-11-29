@@ -450,8 +450,10 @@ def build_qsa_cuda(
     _, tree_ptxas_stats = compile_cubin(nvcc, TREE_SOURCE_FILE, tree_cubin)
     combined_ptxas = dict(ptxas_stats)
     combined_ptxas.update(tree_ptxas_stats)
-    if check_spills and combined_ptxas:
-        verify_ptxas_stats(combined_ptxas, include_tree=True)
+    if check_spills:
+        if not combined_ptxas:
+            raise RuntimeError("ptxas -v produced no resource stats; cannot verify 0 B spills")
+        verify_ptxas_stats(combined_ptxas, require_all_kernels=True, include_tree=True)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
     tree_digest = hashlib.sha256(tree_cubin.read_bytes()).hexdigest()
     manifest = manifest_for_digest(

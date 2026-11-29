@@ -3,7 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=${1:-.local/captures/layer0-$(date -u +%Y%m%dT%H%M%SZ)}
-NAME=sm80-qwen-capture-layer0
+NAME=${CAPTURE_CONTAINER:-sm80-qwen-capture-layer0}
+cleanup_arm() {
+  sudo rm -f .local/vllm-cache/capture/ARM
+}
+trap cleanup_arm EXIT
 mkdir -p "$OUT"
 sudo docker exec "$NAME" rm -rf /root/.cache/capture
 sudo docker exec "$NAME" mkdir -p /root/.cache/capture

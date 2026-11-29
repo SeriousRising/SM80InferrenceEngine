@@ -47,9 +47,15 @@ def command(profile, cache, variant=None):
         args.extend(['-e', e])
     for src, dst in (variant or {}).get('overlays', {}).items():
         # Read-only replacement files over the image's editable vLLM tree, sourced from this repository.
-        if not dst.startswith('/build/vllm/vllm/') or '..' in dst or '..' in src:
+        src_rel = Path(src)
+        if src_rel.is_absolute() or '..' in src_rel.parts:
+            raise ValueError(f'Overlay source must be a relative path inside the repository: {src}')
+        src_path = (ROOT / src_rel).resolve()
+        if not src_path.is_relative_to(ROOT):
+            raise ValueError(f'Overlay source escapes repository root: {src}')
+        if not dst.startswith('/build/vllm/vllm/') or '..' in Path(dst).parts or '..' in dst:
             raise ValueError(f'Overlay must target a file under /build/vllm/vllm/: {dst}')
-        args.extend(['--mount', f'type=bind,src={ROOT / src},dst={dst},readonly'])
+        args.extend(['--mount', f'type=bind,src={ROOT / src_rel},dst={dst},readonly'])
     for mount in baseline['mounts']:
         if mount['destination'] == '/root/.cache':
             args.extend(['--mount', f'type=bind,src={cache},dst=/root/.cache'])

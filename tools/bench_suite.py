@@ -120,10 +120,27 @@ def run_cell(base_url, model, cell, timeout, generation=GENERATION):
     after = spec_counters(base_url)
     for s in samples:
         tokens, first, total = s['completion_tokens'], s['first_generated_text_seconds'], s['end_to_end_seconds']
-        s['decode_tokens_per_second'] = (tokens - 1) / (total - first) if tokens and first and total > first else None
+        s['decode_tokens_per_second'] = (
+            (tokens - 1) / (total - first)
+            if tokens is not None and tokens > 1 and first and total > first
+            else None
+        )
         s['prefill_tokens_per_second'] = s['prompt_tokens'] / first if s['prompt_tokens'] and first else None
-    drafts = (after.get('num_drafts') or 0) - (before.get('num_drafts') or 0)
-    accepted = (after.get('num_accepted_tokens') or 0) - (before.get('num_accepted_tokens') or 0)
+    before_drafts = before.get('num_drafts')
+    after_drafts = after.get('num_drafts')
+    before_accepted = before.get('num_accepted_tokens')
+    after_accepted = after.get('num_accepted_tokens')
+    if (
+        before_drafts is not None
+        and after_drafts is not None
+        and before_accepted is not None
+        and after_accepted is not None
+        and after_drafts > before_drafts
+        and after_accepted >= before_accepted
+    ):
+        mean_acceptance_length = 1 + (after_accepted - before_accepted) / (after_drafts - before_drafts)
+    else:
+        mean_acceptance_length = None
     missing_completion_usage = sum(1 for s in samples if s['completion_tokens'] is None)
     missing_prompt_usage = sum(1 for s in samples if s['prompt_tokens'] is None)
     missing_usage = sum(
@@ -158,7 +175,7 @@ def run_cell(base_url, model, cell, timeout, generation=GENERATION):
         'prefill_tokens_per_second': summarize(s['prefill_tokens_per_second'] for s in samples),
         'prompt_tokens': summarize(s['prompt_tokens'] for s in samples),
         'aggregate_prompt_tokens_per_second': aggregate_prompt,
-        'mean_acceptance_length': 1 + accepted / drafts if drafts > 0 else None,
+        'mean_acceptance_length': mean_acceptance_length,
         'samples': samples,
     }
 
