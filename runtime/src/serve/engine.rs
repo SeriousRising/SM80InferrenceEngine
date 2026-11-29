@@ -63,9 +63,10 @@ pub struct EngineConfig {
     /// Wave Q27). When set, solo requests draft `N` tokens while batched (`c2+`) requests draft
     /// `--mtp` tokens. Default `None` keeps fixed `--mtp` at all concurrencies.
     pub mtp_c1_drafts: Option<usize>,
-    /// Wave D10d (Q50, `--mtp-c1-adaptive-ema`): pure-host per-request rolling EMA of accepted
-    /// drafts (`alpha = 0.25`, initial `4.0`) mapping solo `c1` requests to 3 discrete buckets
-    /// (`4`, `6`, `c1_drafts`). Requires `--mtp-c1-drafts >= 6`; default off.
+    /// Wave D10d (Q50) / Wave D11c (`--mtp-c1-adaptive-ema`): pure-host per-request rolling EMA of
+    /// accepted drafts (`alpha = 0.25`, initial `4.0`) mapping solo `c1` requests to 2 discrete
+    /// hysteresis buckets (`Low = 4` below `2.45`, `High = c1_drafts` above `2.65`).
+    /// Requires `--mtp-c1-drafts >= 6`; default off.
     pub mtp_c1_adaptive_ema: bool,
     /// Single-GPU Inkling-2 target package (`--package PATH`, shape `inkling2_loop`).
     pub package: Option<PathBuf>,
@@ -390,7 +391,7 @@ pub const ENGINE_USAGE: &str = "\
  --marlin-dense-decode-config auto|NAME  optional m8 tile override for --marlin-dense-fast-decode (default auto)\n\
  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=7, default off; >4 requires --gdn-kernels cuda-* --gdn-decode-fast and k8 kernels; docs/mtp.md)\n\
  --mtp-c1-drafts N            batch-aware Qwen 3.8 c1 MTP draft width (1..=7; requires --mtp; drafts N at c1 and --mtp at c2+, default off)\n\
- --mtp-c1-adaptive-ema        Wave D10d (Q50) opt-in host-EMA adaptive c1 draft length (alpha=0.25, init=4.0 -> 4/6/c1_drafts; requires --mtp-c1-drafts >= 6; 0 B VRAM; default off)\n\
+ --mtp-c1-adaptive-ema        Wave D10d/D11c opt-in host-EMA adaptive c1 draft length (alpha=0.25, init=4.0, 2-bucket 2.45/2.65 -> 4/c1_drafts; requires --mtp-c1-drafts >= 6; 0 B VRAM; default off)\n\
  --adaptive-mtp               confidence-adaptive uniform-batch MTP early-exit (SpecDec++/SVIP; requires --mtp >= 2; default off)\n\
  --adaptive-mtp-threshold P   cumulative draft confidence threshold in (0, 1) (default 0.35; requires --adaptive-mtp)\n\
  --adaptive-mtp-min-drafts K  minimum draft tokens before adaptive early-exit (1..=--mtp, default 1; requires --adaptive-mtp)\n\
@@ -453,7 +454,7 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-hc-cuda-kernels DIR   build_kernels.py --set hc_cuda output (defaults to sibling hc_cuda)\n\
  --qwen-hc-cuda-max-m N       max flattened tokens M in 1..=16 using fused hc_down/hc_up CUDA kernels (default 16; hc_combine_norm_cuda always runs for all M)\n\
  --qwen-hc-up-repacked        Wave Q26-up opt-in load-time MMA repack for W8A16 hc_up (requires --qwen-hc-cuda w8a16; 0 B extra steady-state VRAM; default off)\n\
- --qwen-hc-cuda-v5            Wave D6 (Q46) opt-in stream-fused combine_norm+hc_down (M<=8) + in-place repacked W_down_q + vectorized hc_up_v2 (requires --qwen-hc-cuda w8a16; 0 B extra steady-state VRAM; default off)\n\
+ --qwen-hc-cuda-v5            Wave D6/D11a opt-in stream-fused combine_norm+hc_down (M<=5) + in-place repacked W_down_q (M=6..16) + vectorized hc_up_v2 (M<=8) (requires --qwen-hc-cuda w8a16; 0 B extra steady-state VRAM; default off)\n\
  --qwen-prefill-last-logits   compute Qwen prefill lm_head/argmax only on final chunk's last row per request (opt-in; default off)\n\
  --qwen-slim-scratch          share QSA step scratch across layers and skip capture/isolated scratch for large Qwen chunks (opt-in; auto >256)\n\
  --qwen-skinny-bf16 off|scalar|tc-reg|auto  opt-in skinny-M SM80 BF16 GEMM kernels for Qwen decode (requires --gemm cublas; default off)\n\
@@ -4240,16 +4241,17 @@ impl MtpPipelineState {
     }
 }
 
-/// Wave D10d (Q50, `--mtp-c1-adaptive-ema`): pure-host per-request rolling EMA of
-/// accepted drafts (`alpha = 0.25`, initial `ema = 4.0`) mapping solo `c1` requests to
-/// 3 discrete draft-length buckets with small hysteresis (`±0.10`) around `2.3` and `3.7`:
-/// - `Low` (`ema < 2.3`) -> `4` (verify `M=5`)
-/// - `Mid` (`2.3 <= ema <= 3.7`) -> `6` (verify `M=7`)
-/// - `High` (`ema > 3.7`) -> `c1_drafts` (`7` when `--mtp-c1-drafts 7`, verify `M=8`)
+/// Wave D10d (Q50) / Wave D11c (`--mtp-c1-adaptive-ema`): pure-host per-request rolling EMA of
+/// accepted drafts (`alpha = 0.25`, initial `ema = 4.0`) mapping solo `c1` requests to a
+/// 2-bucket hysteresis policy (`±0.10` around `2.55`):
+/// - `High` (initial; exits to `Low` when `ema < 2.45`) -> `c1_drafts` (`7` when `--mtp-c1-drafts 7`)
+/// - `Low` (exits to `High` when `ema > 2.65`) -> `4` (verify `M=5`)
+///
+/// Keeps short prompts (`acc >= 3.0`) locked in `High = c1_drafts` with zero mid-request
+/// CUDA graph captures while dropping deep-context prompts (`acc ~ 2.0–2.3`) cleanly to `Low = 4`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum C1EmaBucket {
     Low,
-    Mid,
     High,
 }
 
@@ -4262,9 +4264,8 @@ pub(crate) struct C1AdaptiveEma {
 impl C1AdaptiveEma {
     pub(crate) const ALPHA: f64 = 0.25;
     pub(crate) const INITIAL_EMA: f64 = 4.0;
-    pub(crate) const LOW_THRESHOLD: f64 = 2.3;
-    pub(crate) const HIGH_THRESHOLD: f64 = 3.7;
-    pub(crate) const HYSTERESIS: f64 = 0.10;
+    pub(crate) const LOW_ENTER: f64 = 2.45;
+    pub(crate) const LOW_EXIT: f64 = 2.65;
 
     pub(crate) fn new() -> Self {
         Self {
@@ -4286,31 +4287,18 @@ impl C1AdaptiveEma {
     pub(crate) fn observe(&mut self, accepted: usize) {
         self.ema = (1.0 - Self::ALPHA) * self.ema + Self::ALPHA * (accepted as f64);
         self.bucket = match self.bucket {
-            C1EmaBucket::Low => {
-                if self.ema > Self::HIGH_THRESHOLD + Self::HYSTERESIS {
-                    C1EmaBucket::High
-                } else if self.ema >= Self::LOW_THRESHOLD + Self::HYSTERESIS {
-                    C1EmaBucket::Mid
-                } else {
-                    C1EmaBucket::Low
-                }
-            }
-            C1EmaBucket::Mid => {
-                if self.ema < Self::LOW_THRESHOLD - Self::HYSTERESIS {
-                    C1EmaBucket::Low
-                } else if self.ema > Self::HIGH_THRESHOLD + Self::HYSTERESIS {
-                    C1EmaBucket::High
-                } else {
-                    C1EmaBucket::Mid
-                }
-            }
             C1EmaBucket::High => {
-                if self.ema < Self::LOW_THRESHOLD - Self::HYSTERESIS {
+                if self.ema < Self::LOW_ENTER {
                     C1EmaBucket::Low
-                } else if self.ema <= Self::HIGH_THRESHOLD - Self::HYSTERESIS {
-                    C1EmaBucket::Mid
                 } else {
                     C1EmaBucket::High
+                }
+            }
+            C1EmaBucket::Low => {
+                if self.ema > Self::LOW_EXIT {
+                    C1EmaBucket::High
+                } else {
+                    C1EmaBucket::Low
                 }
             }
         };
@@ -4319,7 +4307,6 @@ impl C1AdaptiveEma {
     pub(crate) fn draft_count(&self, c1_drafts: usize) -> usize {
         match self.bucket {
             C1EmaBucket::Low => 4.min(c1_drafts),
-            C1EmaBucket::Mid => 6.min(c1_drafts),
             C1EmaBucket::High => c1_drafts,
         }
     }
@@ -4339,8 +4326,8 @@ pub struct BatchedMtpBackend {
     /// When set, solo requests (`live_slots <= 1 && batch_len <= 1`) draft `c1`
     /// tokens while batched (`c2+`) requests draft `draft_count`.
     c1_draft_count: Option<usize>,
-    /// Wave D10d (Q50, `--mtp-c1-adaptive-ema`): pure-host per-request rolling EMA
-    /// adaptive `c1` draft length (`4` / `6` / `c1_draft_count`). Default off.
+    /// Wave D10d / Wave D11c (`--mtp-c1-adaptive-ema`): pure-host per-request rolling EMA
+    /// 2-bucket adaptive `c1` draft length (`4` / `c1_draft_count`). Default off.
     c1_adaptive_ema: bool,
     /// Per-slot EMA state, indexed by target rank-0 slot index, reset on admit/release.
     c1_ema: [Option<C1AdaptiveEma>; MAX_REQUESTS],
@@ -17863,56 +17850,109 @@ mod tests {
     fn wave_d10d_c1_adaptive_ema_buckets_hysteresis_reset_and_c2_untouched() {
         use super::super::tokenizer::MOCK_EOS;
 
-        // 1. Unit tests of C1AdaptiveEma state machine: alpha=0.25, init=4.0, 3 buckets + hysteresis.
+        // 1. Unit tests of 2-bucket C1AdaptiveEma state machine:
+        //    alpha=0.25, init=4.0, LOW_ENTER=2.45, LOW_EXIT=2.65.
         let mut ema = C1AdaptiveEma::new();
         assert_eq!(ema.ema(), 4.0);
         assert_eq!(ema.bucket(), C1EmaBucket::High);
         assert_eq!(ema.draft_count(7), 7);
         assert_eq!(ema.draft_count(6), 6);
 
-        // Sustained low acceptance (acc = 1): drops High -> Mid -> Low (k = 4).
-        ema.observe(1); // 3.25 <= 3.60 -> Mid
-        assert_eq!(ema.bucket(), C1EmaBucket::Mid);
-        assert_eq!(ema.draft_count(7), 6);
-        for _ in 0..4 {
-            ema.observe(1);
+        // Short prompt (acc >= 3.0) stays locked in High = c1_drafts forever.
+        let mut short_ema = C1AdaptiveEma::new();
+        for _ in 0..20 {
+            short_ema.observe(3);
+            assert_eq!(short_ema.bucket(), C1EmaBucket::High);
+            assert_eq!(short_ema.draft_count(7), 7);
         }
-        assert!(ema.ema() < 2.2);
+
+        // Sustained low acceptance (acc = 1): holds High above 2.45, then drops High -> Low (k = 4).
+        ema.observe(1); // 3.25 >= 2.45 -> High
+        assert_eq!(ema.bucket(), C1EmaBucket::High);
+        ema.observe(1); // 2.6875 >= 2.45 -> High
+        assert_eq!(ema.bucket(), C1EmaBucket::High);
+        ema.observe(1); // 2.265625 < 2.45 -> Low
+        assert!(ema.ema() < C1AdaptiveEma::LOW_ENTER);
         assert_eq!(ema.bucket(), C1EmaBucket::Low);
         assert_eq!(ema.draft_count(7), 4);
         assert_eq!(ema.draft_count(6), 4);
 
-        // Hysteresis prevents immediate bounce at 2.30 when climbing back from Low.
+        // Hysteresis band [2.45, 2.65]: holds High on the way down and holds Low on the way up.
         let mut hys = C1AdaptiveEma::new();
-        for _ in 0..8 {
+        for _ in 0..5 {
             hys.observe(2);
         }
-        assert_eq!(hys.bucket(), C1EmaBucket::Mid);
-        hys.observe(2); // ~2.15 < 2.20 -> Low
+        assert!(
+            (C1AdaptiveEma::LOW_ENTER..=C1AdaptiveEma::LOW_EXIT).contains(&hys.ema()),
+            "expected ema in [2.45, 2.65], got {}",
+            hys.ema()
+        );
+        assert_eq!(
+            hys.bucket(),
+            C1EmaBucket::High,
+            "High must hold inside hysteresis band 2.45..=2.65"
+        );
+        hys.observe(2); // ~2.356 < 2.45 -> Low
+        assert!(hys.ema() < C1AdaptiveEma::LOW_ENTER);
         assert_eq!(hys.bucket(), C1EmaBucket::Low);
-        hys.observe(3); // ~2.36 (< 2.40 hysteresis ceiling) -> stays Low!
-        assert_eq!(hys.bucket(), C1EmaBucket::Low);
-        hys.observe(3); // ~2.52 >= 2.40 -> Mid!
-        assert_eq!(hys.bucket(), C1EmaBucket::Mid);
-        assert_eq!(hys.draft_count(7), 6);
+        assert_eq!(hys.draft_count(7), 4);
 
-        // High acceptance climbs cleanly back to High (k = 7).
-        for _ in 0..4 {
-            hys.observe(6);
-        }
+        hys.observe(3); // ~2.517 in [2.45, 2.65] -> stays Low!
+        assert!((C1AdaptiveEma::LOW_ENTER..=C1AdaptiveEma::LOW_EXIT).contains(&hys.ema()));
+        assert_eq!(hys.bucket(), C1EmaBucket::Low);
+        hys.observe(3); // ~2.638 <= 2.65 -> stays Low!
+        assert!((C1AdaptiveEma::LOW_ENTER..=C1AdaptiveEma::LOW_EXIT).contains(&hys.ema()));
+        assert_eq!(hys.bucket(), C1EmaBucket::Low);
+        hys.observe(3); // ~2.728 > 2.65 -> High!
+        assert!(hys.ema() > C1AdaptiveEma::LOW_EXIT);
         assert_eq!(hys.bucket(), C1EmaBucket::High);
         assert_eq!(hys.draft_count(7), 7);
 
-        // 2. End-to-end BatchedScheduler test: solo c1 adapts draft length cleanly (7 -> 6 -> 4
-        //    -> 6 -> 7) while preserving 100% lossless bit-exact output vs fixed c1=7, resets on
-        //    release, and leaves c2+ batching untouched on --mtp 4!
+        // Reset on admit/fork/release in FakeBatchBackend.
+        let mut fake_reset = FakeBatchBackend {
+            mtp: 4,
+            c1_draft_count: Some(7),
+            c1_adaptive_ema: true,
+            slot_limit: 4,
+            ..FakeBatchBackend::default()
+        };
+        let src_slot = fake_reset.admit().unwrap();
+        assert_eq!(
+            fake_reset.slots[&src_slot].c1_ema.unwrap().bucket(),
+            C1EmaBucket::High
+        );
+        // Push source EMA down to Low, then fork -> forked slot must start fresh in High (4.0).
+        for _ in 0..4 {
+            fake_reset
+                .slots
+                .get_mut(&src_slot)
+                .unwrap()
+                .c1_ema
+                .as_mut()
+                .unwrap()
+                .observe(0);
+        }
+        assert_eq!(
+            fake_reset.slots[&src_slot].c1_ema.unwrap().bucket(),
+            C1EmaBucket::Low
+        );
+        let forked_slot = fake_reset.fork(src_slot).unwrap();
+        let forked_ema = fake_reset.slots[&forked_slot].c1_ema.unwrap();
+        assert_eq!(forked_ema.bucket(), C1EmaBucket::High);
+        assert_eq!(forked_ema.ema(), C1AdaptiveEma::INITIAL_EMA);
+        fake_reset.release(forked_slot).unwrap();
+        fake_reset.release(src_slot).unwrap();
+
+        // 2. End-to-end BatchedScheduler test: solo c1 adapts draft length cleanly (7 -> 4 -> 7,
+        //    never stopping at an intermediate bucket) while preserving 100% lossless bit-exact
+        //    output vs fixed c1=7, resets on release, and leaves c2+ batching untouched on --mtp 4!
         let mut scripted: Vec<&[i32]> = vec![&[65]]; // gen 0 (prefill)
         for _ in 0..6 {
-            // 1 accepted + 1 bonus per round -> pulls EMA from 4.0 down into Mid (6) and Low (4).
+            // 1 accepted + 1 bonus per round -> pulls EMA from 4.0 down into Low (4).
             scripted.push(&[65]);
             scripted.push(&[65, 66]);
         }
-        // High-acceptance tail -> climbs EMA back from Low (4) -> Mid (6) -> High (7).
+        // High-acceptance tail -> climbs EMA back from Low (4) -> High (7).
         scripted.extend(std::iter::repeat_n(&[65i32][..], 48));
         let prompt = FakeBatchBackend::scripted_prompt(&scripted);
         let run_solo = |ema_on: bool| -> (Vec<i32>, Vec<Vec<usize>>, Vec<Vec<usize>>) {
@@ -17950,8 +17990,8 @@ mod tests {
         assert_eq!(ema_lens.first().unwrap(), &[7]);
         assert_eq!(ema_lens.last().unwrap(), &[7]);
         assert!(
-            ema_lens.iter().any(|row| row == &[6]) && ema_lens.iter().any(|row| row == &[4]),
-            "expected EMA to step down through 6 and 4 and climb back to 7, got {ema_lens:?}"
+            ema_lens.iter().any(|row| row == &[4]) && !ema_lens.iter().any(|row| row == &[6]),
+            "expected 2-bucket EMA to drop directly 7 -> 4 and climb back to 7, got {ema_lens:?}"
         );
         // After release, the next solo request starts fresh at High (k=7).
         assert_eq!(second_ema_lens.first().unwrap(), &[7]);
@@ -17993,11 +18033,11 @@ mod tests {
 
         let mut scripted: Vec<&[i32]> = vec![&[65]]; // gen 0 (prefill)
         for _ in 0..6 {
-            // 1 accepted + 1 bonus per round -> pulls EMA from 4.0 down into Mid (6) and Low (4).
+            // 1 accepted + 1 bonus per round -> pulls EMA from 4.0 down into Low (4).
             scripted.push(&[65]);
             scripted.push(&[65, 66]);
         }
-        // High-acceptance tail -> climbs EMA back from Low (4) -> Mid (6) -> High (7).
+        // High-acceptance tail -> climbs EMA back from Low (4) -> High (7).
         scripted.extend(std::iter::repeat_n(&[65i32][..], 48));
         let prompt = FakeBatchBackend::scripted_prompt(&scripted);
 
@@ -18038,8 +18078,8 @@ mod tests {
         assert_eq!(ema_lens.first().unwrap(), &[7]);
         assert_eq!(ema_lens.last().unwrap(), &[7]);
         assert!(
-            ema_lens.iter().any(|row| row == &[6]) && ema_lens.iter().any(|row| row == &[4]),
-            "expected pipelined EMA to drop through 6 and 4 and climb back to 7, got {ema_lens:?}"
+            ema_lens.iter().any(|row| row == &[4]) && !ema_lens.iter().any(|row| row == &[6]),
+            "expected pipelined 2-bucket EMA to drop directly 7 -> 4 and climb back to 7, got {ema_lens:?}"
         );
         assert_eq!(second_ema_lens.first().unwrap(), &[7]);
 

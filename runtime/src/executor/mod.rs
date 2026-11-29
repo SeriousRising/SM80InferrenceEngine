@@ -1493,10 +1493,11 @@ pub struct ExecutorOptions {
     /// `input_mix_weight_up` int8 weights (`0 B` extra steady-state VRAM; requires
     /// `--qwen-hc-cuda w8a16` and a 7-entry `hc_cuda` pack).
     pub qwen_hc_up_repacked: bool,
-    /// Wave D6 (Q46) (`--qwen-hc-cuda-v5`): opt-in stream-fused `combine_norm + hc_down`
-    /// (`M <= 8`) + load-time in-place MMA repack of W8A16 `W_down_q` + vectorized `hc_up_v2`
-    /// (`0 B` extra steady-state VRAM; requires `--qwen-hc-cuda w8a16` and an 11-entry `hc_cuda`
-    /// pack; `M > 8` keeps the existing v4/BF16 fallback paths).
+    /// Wave D6 (Q46) / Wave D11a (`--qwen-hc-cuda-v5`): opt-in stream-fused `combine_norm + hc_down`
+    /// (`M <= 5`) + load-time in-place MMA repack of W8A16 `W_down_q` (`M = 6..=16` via
+    /// `hc_down_w8a16_repacked_fused_cuda`) + vectorized `hc_up_v2` (`M <= 8`; `M = 9..=16` uses
+    /// `hc_up_gated_mix_w8a16_repacked_cuda`; `0 B` extra steady-state VRAM; requires
+    /// `--qwen-hc-cuda w8a16` and an 11-entry `hc_cuda` pack).
     pub qwen_hc_cuda_v5: bool,
     /// Wave Q1b (`--qwen-prefill-last-logits`): during generation prefill, run `lm_head` +
     /// argmax/topk only on each request's last token (and skip completely on non-final chunks).
@@ -11801,7 +11802,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             let norm_arg = self.tensor(norm_weight)?.as_arg();
             if self.qwen_hc_cuda_v5
                 && tokens as usize <= self.qwen_hc_cuda_max_m
-                && tokens <= hc_cuda::HC_CUDA_V5_MAX_M
+                && tokens <= hc_cuda::HC_V5_STREAM_FUSED_MAX_M
             {
                 let (down_q_name, down_scale_name) = hc_w8a16_copy_names(down_weight);
                 let (up_q_name, up_scale_name) = hc_w8a16_copy_names(up_weight);
@@ -11940,7 +11941,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                             _ => return Err(ExecutorError::MissingTensor(up_scale_name)),
                         };
                         if self.qwen_hc_cuda_v5 {
-                            // 8 < M <= qwen_hc_cuda_max_m: W_down_q and W_up_q are pre-repacked.
+                            // 6 <= M <= qwen_hc_cuda_max_m: W_down_q and W_up_q are pre-repacked;
+                            // hc_down_w8a16_repacked_fused_cuda writes pending_injection directly.
                             self.timed(
                                 || hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL.to_owned(),
                                 || {
@@ -11957,20 +11959,41 @@ impl<'ctx> Layer0Executor<'ctx> {
                                     )
                                 },
                             )?;
-                            self.timed(
-                                || hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL.to_owned(),
-                                || {
-                                    hc.launch_up_gated_mix_w8a16_repacked(
-                                        &self.stream,
-                                        &self.scratch.lowrank,
-                                        up_q,
-                                        up_scales,
-                                        &self.scratch.normed,
-                                        output,
-                                        tokens,
-                                    )
-                                },
-                            )?;
+                            if tokens <= hc_cuda::HC_CUDA_V5_MAX_M {
+                                // 6 <= M <= 8: hc_up_v2 beats hc_up_repacked at every M <= 8.
+                                // Pass injection_out = None because hc_down_w8a16_repacked_fused
+                                // already wrote pending_injection directly (nothing staged).
+                                self.timed(
+                                    || hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL.to_owned(),
+                                    || {
+                                        hc.launch_up_gated_mix_w8a16_repacked_m8(
+                                            &self.stream,
+                                            &self.scratch.lowrank,
+                                            up_q,
+                                            up_scales,
+                                            &self.scratch.normed,
+                                            output,
+                                            None,
+                                            tokens,
+                                        )
+                                    },
+                                )?;
+                            } else {
+                                self.timed(
+                                    || hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL.to_owned(),
+                                    || {
+                                        hc.launch_up_gated_mix_w8a16_repacked(
+                                            &self.stream,
+                                            &self.scratch.lowrank,
+                                            up_q,
+                                            up_scales,
+                                            &self.scratch.normed,
+                                            output,
+                                            tokens,
+                                        )
+                                    },
+                                )?;
+                            }
                         } else {
                             self.timed(
                                 || hc_cuda::DOWN_W8A16_FUSED_KERNEL.to_owned(),

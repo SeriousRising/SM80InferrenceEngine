@@ -36,6 +36,9 @@ pub(crate) const TC_M8_K_ALIGN: u32 = 64;
 pub(crate) const TC_M8_N_ALIGN: u32 = 8;
 pub(crate) const TC_M8_N8_TILE: u32 = 8;
 pub(crate) const TC_M8_N16_TILE: u32 = 16;
+/// Wave D11b default tile cutoff: `N >= 1600` (including `FUSED_MLP_N = 1800`, 113 CTAs = 2 waves
+/// on CMP 170HX 74 SMs) selects `N16`, while narrower `N < 1600` (e.g. `N = 1280`) keeps `N8`.
+pub(crate) const TC_M8_N16_MIN_N: u32 = 1600;
 
 const GEMM_ARGS: &[(&str, &str)] = &[
     ("a_ptr", "*bf16"),
@@ -53,7 +56,6 @@ pub(crate) enum SmallGemmTile {
     /// `N_TILE = 8`, 4 K-warps (128 threads), 225 CTAs at `N = 1800` (100% aligned).
     N8,
     /// `N_TILE = 16`, 4 K-warps (128 threads), 113 CTAs at `N = 1800` (transposed MMA).
-    #[allow(dead_code)]
     N16,
 }
 
@@ -133,6 +135,10 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
 
     /// Selects the default SM80 tile for `(m, n, k)`, or `None` when the shape
     /// should remain on cuBLASLt (`m == 0`, `m > 8`, unaligned `n`/`k`).
+    ///
+    /// Uses `N16` for `n >= 1600` (e.g. `fused_mlp` `N = 1800`: 113 CTAs = 2 waves on
+    /// CMP 170HX 74 SMs, beating `N8` across every `M = 1..=8` with 0 ULP parity) and
+    /// `N8` for `n < 1600` (e.g. `N = 1280`).
     pub fn select(&self, m: u32, n: u32, k: u32) -> Option<SmallGemmTile> {
         if !(1..=TC_M8_MAX_M).contains(&m)
             || n < TC_M8_N_ALIGN
@@ -142,7 +148,11 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
         {
             return None;
         }
-        Some(SmallGemmTile::N8)
+        if n >= TC_M8_N16_MIN_N {
+            Some(SmallGemmTile::N16)
+        } else {
+            Some(SmallGemmTile::N8)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -377,11 +387,17 @@ mod tests {
         write_mock_pack(&valid.0);
         let backend = SmallGemmCudaBackend::load(&ctx, &valid.0).unwrap();
 
-        // Selection rules: 1..=8, N >= 8 && N % 8 == 0, K >= 64 && K % 64 == 0.
-        assert_eq!(backend.select(1, 1800, 2560), Some(SmallGemmTile::N8));
-        assert_eq!(backend.select(5, 1800, 2560), Some(SmallGemmTile::N8));
-        assert_eq!(backend.select(7, 1800, 2560), Some(SmallGemmTile::N8));
-        assert_eq!(backend.select(8, 1800, 2560), Some(SmallGemmTile::N8));
+        // Selection rules: 1..=8, N >= 8 && N % 8 == 0, K >= 64 && K % 64 == 0;
+        // N >= 1600 selects N16 (e.g. fused_mlp N=1800), N < 1600 selects N8 (e.g. N=1280).
+        assert_eq!(backend.select(1, 1800, 2560), Some(SmallGemmTile::N16));
+        assert_eq!(backend.select(5, 1800, 2560), Some(SmallGemmTile::N16));
+        assert_eq!(backend.select(7, 1800, 2560), Some(SmallGemmTile::N16));
+        assert_eq!(backend.select(8, 1800, 2560), Some(SmallGemmTile::N16));
+        assert_eq!(backend.select(1, 1600, 2560), Some(SmallGemmTile::N16));
+        assert_eq!(backend.select(1, 1592, 2560), Some(SmallGemmTile::N8));
+        assert_eq!(backend.select(1, 1280, 2560), Some(SmallGemmTile::N8));
+        assert_eq!(backend.select(5, 1280, 2560), Some(SmallGemmTile::N8));
+        assert_eq!(backend.select(8, 1280, 2560), Some(SmallGemmTile::N8));
         assert_eq!(backend.select(0, 1800, 2560), None);
         assert_eq!(backend.select(9, 1800, 2560), None);
         assert_eq!(backend.select(16, 1800, 2560), None);

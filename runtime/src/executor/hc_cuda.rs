@@ -47,6 +47,11 @@ pub(crate) const UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL: &str =
 pub const HC_CUDA_DEFAULT_MAX_M: usize = 16;
 pub const HC_CUDA_MAX_M: u32 = 16;
 pub(crate) const HC_CUDA_V5_MAX_M: u32 = 8;
+/// Wave D11a optimal dispatch cutoff for stream-fused `hc_combine_norm_down_w8a16_repacked_m8_cuda`
+/// (`N_TILE=24`, 56 CTAs): beats `v4` at `M <= 5` (`1.413x` at `M=1`, `1.089x` at `M=5`), while
+/// `M = 6..=8` wins on `hc_combine_norm_cuda` + `hc_down_w8a16_repacked_fused_cuda` (`N_TILE=8`,
+/// 168 CTAs) paired with `hc_up_gated_mix_w8a16_repacked_m8_cuda` (`hc_up_v2`, wins every `M <= 8`).
+pub(crate) const HC_V5_STREAM_FUSED_MAX_M: u32 = 5;
 pub(crate) const HC_CUDA_MAX_DOWN_N: usize = 336;
 pub(crate) const HC_CUDA_DOWN_N_TILE: u32 = 8;
 pub(crate) const HC_CUDA_DOWN_V5_N_TILE: u32 = 24;
