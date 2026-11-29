@@ -230,6 +230,19 @@ class CudaDriver:
         )
 
 
+def _bf16_max_ulp_diff(got, ref) -> int:
+    """Exact BF16 ULP distance (treating -0.0 and +0.0 as equal, 0 ULP)."""
+    import torch
+
+    def to_ordered(t):
+        bits = t.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        bits = torch.where(bits == 0x8000, torch.zeros_like(bits), bits)
+        neg = (bits & 0x8000) != 0
+        return torch.where(neg, 0x8000 - (bits & 0x7FFF), 0x8000 + bits)
+
+    return int((to_ordered(got) - to_ordered(ref)).abs().max().item())
+
+
 def _norm_rope_bf16_128_ref(x, weight, cos_sin, pos: int, eps: float = RMS_EPS):
     import torch
 
@@ -498,14 +511,14 @@ def verify_gdn_tree_kernels(
                 stream_ptr,
             )
             torch.cuda.synchronize()
-            if not torch.equal(hist[0, :M], ref_hist[0, :M]):
+            if not torch.equal(hist[0, :M].view(torch.int16), ref_hist[0, :M].view(torch.int16)):
                 raise AssertionError(f"ple_short_conv_tree_k8_cuda history mismatch on {topo_name}")
-            diff = (out.float() - ref_out.float()).abs().max().item()
-            if diff > 1e-2:
+            ulp = _bf16_max_ulp_diff(out, ref_out)
+            if ulp > 1:
                 raise AssertionError(
-                    f"ple_short_conv_tree_k8_cuda out mismatch on {topo_name} in_place={in_place}: {diff}"
+                    f"ple_short_conv_tree_k8_cuda out mismatch on {topo_name} in_place={in_place}: max_ulp={ulp}"
                 )
-    results["ple_short_conv_tree_k8_cuda"] = {"passed": True, "tested_in_place_alias": True}
+    results["ple_short_conv_tree_k8_cuda"] = {"passed": True, "max_ulp_bound": 1, "tested_in_place_alias": True}
     return results
 
 
@@ -526,7 +539,8 @@ def verify_qsa_tree_kernels(
     HC_WIDTH = 10240
     gen = torch.Generator(device=device).manual_seed(20261129)
 
-    cos_sin = torch.randn((4096, ROT), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+    angles = torch.rand((4096, ROT // 2), dtype=torch.float32, device=device, generator=gen) * (2.0 * math.pi)
+    cos_sin = torch.cat([torch.cos(angles), torch.sin(angles)], dim=-1).to(torch.bfloat16).contiguous()
     q_norm = torch.randn((D,), dtype=torch.bfloat16, device=device, generator=gen) * 0.2
     k_norm = torch.randn((D,), dtype=torch.bfloat16, device=device, generator=gen) * 0.2
     iq_norm = torch.randn((INDEX_DIM,), dtype=torch.bfloat16, device=device, generator=gen) * 0.2
@@ -534,10 +548,11 @@ def verify_qsa_tree_kernels(
 
     results: dict[str, Any] = {}
 
-    # 4. qsa_qk_norm_rope_cache_tree_cuda
+    # 4. qsa_qk_norm_rope_cache_tree_cuda (with non-identity permuted page table)
     qk_fn = fns["qsa_qk_norm_rope_cache_tree_cuda"]
-    max_q_err = 0.0
-    max_k_err = 0.0
+    max_q_ulp = 0
+    max_k_ulp = 0
+    perm_pages = [2, 0, 3, 1]
     for topo_name, parents in TREE_TOPOLOGIES.items():
         M = len(parents)
         depths = tree_depths(parents)
@@ -545,8 +560,8 @@ def verify_qsa_tree_kernels(
         rope_pos = torch.tensor([base_len + d for d in depths], dtype=torch.int32, device=device)
         cache_pos = torch.tensor([base_len + i for i in range(M)], dtype=torch.int32, device=device)
         tok_req = torch.zeros((M,), dtype=torch.int32, device=device)
-        page_stride = 4  # 256 tokens per slot
-        page_table = torch.arange(page_stride, dtype=torch.int32, device=device).unsqueeze(0)
+        page_stride = len(perm_pages)
+        page_table = torch.tensor([perm_pages], dtype=torch.int32, device=device)
         qkv = torch.randn((M, QKV_STRIDE), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
         q_out = torch.zeros((M, HEADS, D), dtype=torch.bfloat16, device=device)
         k_cache = torch.zeros((page_stride * PAGE, KV_HEADS, D), dtype=torch.bfloat16, device=device)
@@ -566,12 +581,16 @@ def verify_qsa_tree_kernels(
         for t in range(M):
             rp = int(rope_pos[t].item())
             cp = int(cache_pos[t].item())
+            phys_row = perm_pages[cp // PAGE] * PAGE + (cp % PAGE)
             cos_v = cos_sin[rp, :32].float()
             sin_v = cos_sin[rp, 32:64].float()
-            # V must be bit-exact copy at cache_pos = base_len + t.
+            # V must be bit-exact copy at physical page-mapped cache_pos = base_len + t.
             for kh in range(KV_HEADS):
                 v_off = 2 * HEADS * D + (KV_HEADS + kh) * D
-                if not torch.equal(v_cache[cp, kh], qkv[t, v_off : v_off + D]):
+                if not torch.equal(
+                    v_cache[phys_row, kh].view(torch.int16),
+                    qkv[t, v_off : v_off + D].view(torch.int16),
+                ):
                     raise AssertionError(f"v_cache mismatch on {topo_name} node={t}")
             # Q and K norm+RoPE at rope_pos = base_len + depth[t].
             for h in range(HEADS):
@@ -581,10 +600,10 @@ def verify_qsa_tree_kernels(
                 ref = y.clone()
                 ref[:32] = y[:32] * cos_v - y[32:64] * sin_v
                 ref[32:64] = y[32:64] * cos_v + y[:32] * sin_v
-                err = (q_out[t, h].float() - ref.to(torch.bfloat16).float()).abs().max().item()
-                max_q_err = max(max_q_err, err)
-                if err > 2e-2:
-                    raise AssertionError(f"q_out mismatch on {topo_name} node={t} h={h}: {err}")
+                ulp = _bf16_max_ulp_diff(q_out[t, h], ref.to(torch.bfloat16))
+                max_q_ulp = max(max_q_ulp, ulp)
+                if ulp > 1:
+                    raise AssertionError(f"q_out mismatch on {topo_name} node={t} h={h}: ulp={ulp}")
             for kh in range(KV_HEADS):
                 k_off = 2 * HEADS * D + kh * D
                 xf = qkv[t, k_off : k_off + D].float()
@@ -593,17 +612,21 @@ def verify_qsa_tree_kernels(
                 ref = y.clone()
                 ref[:32] = y[:32] * cos_v - y[32:64] * sin_v
                 ref[32:64] = y[32:64] * cos_v + y[:32] * sin_v
-                err = (k_cache[cp, kh].float() - ref.to(torch.bfloat16).float()).abs().max().item()
-                max_k_err = max(max_k_err, err)
-                if err > 2e-2:
-                    raise AssertionError(f"k_cache mismatch on {topo_name} node={t} kh={kh}: {err}")
-    results["qsa_qk_norm_rope_cache_tree_cuda"] = {"max_q_err": max_q_err, "max_k_err": max_k_err}
+                ulp = _bf16_max_ulp_diff(k_cache[phys_row, kh], ref.to(torch.bfloat16))
+                max_k_ulp = max(max_k_ulp, ulp)
+                if ulp > 1:
+                    raise AssertionError(f"k_cache mismatch on {topo_name} node={t} kh={kh}: ulp={ulp}")
+    results["qsa_qk_norm_rope_cache_tree_cuda"] = {
+        "max_q_ulp": max_q_ulp,
+        "max_k_ulp": max_k_ulp,
+        "permuted_page_table": perm_pages,
+    }
 
     # 5. qsa_index_prep_tree_cuda + 6. qsa_tree_block_scores_cuda
     prep_fn = fns["qsa_index_prep_tree_cuda"]
     score_fn = fns["qsa_tree_block_scores_cuda"]
-    max_iq_err = 0.0
-    max_comp_err = 0.0
+    max_iq_ulp = 0
+    max_comp_ulp = 0
     max_score_err = 0.0
     for base_len in (126, 127, 128, 129, 2047):
         for topo_name, parents in TREE_TOPOLOGIES.items():
@@ -633,20 +656,20 @@ def verify_qsa_tree_kernels(
             )
             torch.cuda.synchronize()
 
-            if not torch.equal(ring, ring_init):
+            if not torch.equal(ring.view(torch.int16), ring_init.view(torch.int16)):
                 raise AssertionError(f"qsa_index_prep_tree_cuda mutated ring on {topo_name}")
             for t in range(M):
                 rp = int(rope_pos[t].item())
                 raw_k = qkv[t, INDEX_K_OFFSET : INDEX_K_OFFSET + INDEX_DIM]
-                if not torch.equal(ring_snap[0, t], raw_k):
+                if not torch.equal(ring_snap[0, t].view(torch.int16), raw_k.view(torch.int16)):
                     raise AssertionError(f"ring_snap mismatch on {topo_name} node={t}")
                 for h in range(INDEX_HEADS):
                     xq = qkv[t, INDEX_Q_OFFSET + h * INDEX_DIM : INDEX_Q_OFFSET + (h + 1) * INDEX_DIM]
                     ref_q = _norm_rope_bf16_128_ref(xq, iq_norm, cos_sin, rp)
-                    err = (index_q[t, h].float() - ref_q.float()).abs().max().item()
-                    max_iq_err = max(max_iq_err, err)
-                    if err > 2e-2:
-                        raise AssertionError(f"index_q mismatch on {topo_name} node={t}: {err}")
+                    ulp = _bf16_max_ulp_diff(index_q[t, h], ref_q)
+                    max_iq_ulp = max(max_iq_ulp, ulp)
+                    if ulp > 1:
+                        raise AssertionError(f"index_q mismatch on {topo_name} node={t}: ulp={ulp}")
                 if ((rp + 1) & 3) == 0:
                     total = raw_k.float().clone()
                     for m in range(3):
@@ -659,11 +682,11 @@ def verify_qsa_tree_kernels(
                         total += mk.float()
                     pooled = (total * 0.25).to(torch.bfloat16)
                     ref_c = _norm_rope_bf16_128_ref(pooled, ik_norm, cos_sin, rp - 3)
-                    err = (tree_comp[0, t].float() - ref_c.float()).abs().max().item()
-                    max_comp_err = max(max_comp_err, err)
-                    if err > 2e-2:
+                    ulp = _bf16_max_ulp_diff(tree_comp[0, t], ref_c)
+                    max_comp_ulp = max(max_comp_ulp, ulp)
+                    if ulp > 1:
                         raise AssertionError(
-                            f"tree_compressed mismatch on {topo_name} base={base_len} node={t}: {err}"
+                            f"tree_compressed mismatch on {topo_name} base={base_len} node={t}: ulp={ulp}"
                         )
 
             # Now test qsa_tree_block_scores_cuda (including closed blocks AND sentinel -2).
@@ -709,17 +732,17 @@ def verify_qsa_tree_kernels(
                             raise AssertionError(
                                 f"qsa_tree_block_scores mismatch on {topo_name} t={t} cb={cb}: {err}"
                             )
-    results["qsa_index_prep_tree_cuda"] = {"max_iq_err": max_iq_err, "max_comp_err": max_comp_err}
+    results["qsa_index_prep_tree_cuda"] = {"max_iq_ulp": max_iq_ulp, "max_comp_ulp": max_comp_ulp}
     results["qsa_tree_block_scores_cuda"] = {
         "max_score_err": max_score_err,
         "sentinel_minus_2_exact": True,
     }
 
-    # 7. qsa_tree_remap_selection_cuda
+    # 7. qsa_tree_remap_selection_cuda (with count > 256 to exercise the stride-256 loop!)
     remap_fn = fns["qsa_tree_remap_selection_cuda"]
     for topo_name, parents in TREE_TOPOLOGIES.items():
         M = len(parents)
-        base_len = 200
+        base_len = 400
         sel = torch.full((M, SEL_STRIDE), -1, dtype=torch.int32, device=device)
         path_slots = torch.full((M, 8), -1, dtype=torch.int32, device=device)
         ref_sel = sel.clone()
@@ -727,11 +750,12 @@ def verify_qsa_tree_kernels(
             p = tree_path(parents, t)
             for d, anc in enumerate(p):
                 path_slots[t, d] = base_len + anc
-            # Populate prefix positions + logical tree positions base_len .. base_len + len(p) - 1
-            entries = [0, 17, 199] + [base_len + d for d in range(len(p))]
+            # Populate 290 prefix positions + logical tree positions at indices 290.. (> 256!)
+            prefix_entries = list(range(0, 290))
+            entries = prefix_entries + [base_len + d for d in range(len(p))]
             sel[t, : len(entries)] = torch.tensor(entries, dtype=torch.int32, device=device)
             sel[t, SEL_STRIDE - 1] = len(entries)
-            ref_entries = [0, 17, 199] + [base_len + anc for anc in p]
+            ref_entries = prefix_entries + [base_len + anc for anc in p]
             ref_sel[t, : len(ref_entries)] = torch.tensor(ref_entries, dtype=torch.int32, device=device)
             ref_sel[t, SEL_STRIDE - 1] = len(ref_entries)
         base_t = torch.tensor([base_len], dtype=torch.int32, device=device)
@@ -739,9 +763,10 @@ def verify_qsa_tree_kernels(
         torch.cuda.synchronize()
         if not torch.equal(sel, ref_sel):
             raise AssertionError(f"qsa_tree_remap_selection_cuda mismatch on {topo_name}")
-    results["qsa_tree_remap_selection_cuda"] = {"bit_exact": True}
+    results["qsa_tree_remap_selection_cuda"] = {"bit_exact": True, "exercised_stride_256": True}
 
     # 8. qsa_tree_commit_compact_cuda (non-trivial accepted branches + optional streams_a)
+    # Use torch.int16 for 16-bit bit-exact buffers and torch.int64 for *u64 pointer arrays (PyTorch CUDA safe).
     commit_fn = fns["qsa_tree_commit_compact_cuda"]
     num_layers = 3
     page_stride = 4  # 256 tokens/slot, 64 cblocks/slot
@@ -750,44 +775,44 @@ def verify_qsa_tree_kernels(
             for path in ([0], [0, 6, 7], [0, 1, 5], [0, 5, 6, 7], [0, 1, 2, 3, 4, 5]):
                 slot = 1
                 k_caches = [
-                    torch.randint(0, 65535, (2 * page_stride * PAGE, KV_HEADS, D), dtype=torch.int32, device=device).to(torch.uint16)
+                    torch.randint(-32768, 32767, (2 * page_stride * PAGE, KV_HEADS, D), dtype=torch.int16, device=device, generator=gen)
                     for _ in range(num_layers)
                 ]
                 v_caches = [
-                    torch.randint(0, 65535, (2 * page_stride * PAGE, KV_HEADS, D), dtype=torch.int32, device=device).to(torch.uint16)
+                    torch.randint(-32768, 32767, (2 * page_stride * PAGE, KV_HEADS, D), dtype=torch.int16, device=device, generator=gen)
                     for _ in range(num_layers)
                 ]
                 comp_caches = [
-                    torch.zeros((2 * page_stride * (PAGE // RATIO), INDEX_DIM), dtype=torch.uint16, device=device)
+                    torch.zeros((2 * page_stride * (PAGE // RATIO), INDEX_DIM), dtype=torch.int16, device=device)
                     for _ in range(num_layers)
                 ]
                 tree_comps = [
-                    torch.randint(0, 65535, (2, 8, INDEX_DIM), dtype=torch.int32, device=device).to(torch.uint16)
+                    torch.randint(-32768, 32767, (2, 8, INDEX_DIM), dtype=torch.int16, device=device, generator=gen)
                     for _ in range(num_layers)
                 ]
                 ring_snaps = [
-                    torch.randint(0, 65535, (2, 8, INDEX_DIM), dtype=torch.int32, device=device).to(torch.uint16)
+                    torch.randint(-32768, 32767, (2, 8, INDEX_DIM), dtype=torch.int16, device=device, generator=gen)
                     for _ in range(num_layers)
                 ]
                 ring_caches = [
-                    torch.zeros((2, RING, INDEX_DIM), dtype=torch.uint16, device=device)
+                    torch.zeros((2, RING, INDEX_DIM), dtype=torch.int16, device=device)
                     for _ in range(num_layers)
                 ]
                 k_orig = [t.clone() for t in k_caches]
                 v_orig = [t.clone() for t in v_caches]
                 streams_a = (
-                    torch.randint(0, 65535, (8, HC_WIDTH), dtype=torch.int32, device=device).to(torch.uint16)
+                    torch.randint(-32768, 32767, (8, HC_WIDTH), dtype=torch.int16, device=device, generator=gen)
                     if compact_streams
                     else None
                 )
                 streams_orig = streams_a.clone() if streams_a is not None else None
 
-                k_ptrs = torch.tensor([t.data_ptr() for t in k_caches], dtype=torch.uint64, device=device)
-                v_ptrs = torch.tensor([t.data_ptr() for t in v_caches], dtype=torch.uint64, device=device)
-                c_ptrs = torch.tensor([t.data_ptr() for t in comp_caches], dtype=torch.uint64, device=device)
-                tc_ptrs = torch.tensor([t.data_ptr() for t in tree_comps], dtype=torch.uint64, device=device)
-                rs_ptrs = torch.tensor([t.data_ptr() for t in ring_snaps], dtype=torch.uint64, device=device)
-                rc_ptrs = torch.tensor([t.data_ptr() for t in ring_caches], dtype=torch.uint64, device=device)
+                k_ptrs = torch.tensor([t.data_ptr() for t in k_caches], dtype=torch.int64, device=device)
+                v_ptrs = torch.tensor([t.data_ptr() for t in v_caches], dtype=torch.int64, device=device)
+                c_ptrs = torch.tensor([t.data_ptr() for t in comp_caches], dtype=torch.int64, device=device)
+                tc_ptrs = torch.tensor([t.data_ptr() for t in tree_comps], dtype=torch.int64, device=device)
+                rs_ptrs = torch.tensor([t.data_ptr() for t in ring_snaps], dtype=torch.int64, device=device)
+                rc_ptrs = torch.tensor([t.data_ptr() for t in ring_caches], dtype=torch.int64, device=device)
 
                 path_packed = 0
                 for k_i, node in enumerate(path):
@@ -867,31 +892,36 @@ def verify_topk_tree_kernel(
             M = len(parents)
             anc_masks = tree_presence_anc_masks(parents)
             logits = torch.randn((M, V), dtype=torch.bfloat16, device=device, generator=gen) * 3.0
-            # Inject ties, -0.0, and high-score sibling/ancestor collision tokens to stress isolation.
+            # Inject ties, -0.0/+0.0 in top-20, and high-score sibling/ancestor collision tokens.
             step_tokens = [100 + i * 7 for i in range(M)]
             for r in range(M):
                 for tok in step_tokens:
                     logits[r, tok] = torch.tensor(12.5, dtype=torch.bfloat16)
-            logits[1, 42] = torch.tensor(-0.0, dtype=torch.bfloat16)
+            # Row 1: negative background so -0.0 and +0.0 enter top-20 and exercise tie-breaking.
+            logits[1].fill_(-5.0)
+            logits[1, 41] = torch.tensor(-0.0, dtype=torch.bfloat16)
             logits[1, 43] = torch.tensor(0.0, dtype=torch.bfloat16)
+            logits[1, 44] = torch.tensor(-0.0, dtype=torch.bfloat16)
             # Also test NaN handling on node 7 for bush topology.
             has_nan_row = topo_name == "bush"
             nan_idx = 12345
             if has_nan_row:
                 logits[7, nan_idx] = float("nan")
 
-            # Committed presence mask: mark specific tokens as previously seen, plus 42.
+            # Committed presence mask: build in int64, convert bit-exact to signed int32 words
+            # (PyTorch CUDA/CPU avoids unsupported UInt32 bitwise ops).
             vocab_words = (V + 31) // 32
-            mask_cpu = torch.zeros((vocab_words,), dtype=torch.uint32)
+            mask_u32 = [0] * vocab_words
             seen_ids = [42, 500, 1000, 50000, 248319]
             for tid in seen_ids:
-                mask_cpu[tid >> 5] |= 1 << (tid & 31)
-            mask_dev = mask_cpu.to(device=device)
+                mask_u32[tid >> 5] |= 1 << (tid & 31)
+            mask_i32 = [w - 0x100000000 if w >= 0x80000000 else w for w in mask_u32]
+            mask_dev = torch.tensor(mask_i32, dtype=torch.int32, device=device)
             step_tok_dev = torch.tensor(step_tokens, dtype=torch.int32, device=device)
             pen_dev = torch.tensor([penalty], dtype=torch.float32, device=device)
-            anc_dev = torch.tensor(anc_masks, dtype=torch.uint32, device=device)
+            anc_dev = torch.tensor(anc_masks, dtype=torch.int32, device=device)
 
-            part_keys = torch.empty((M, SPLITS, TOPK), dtype=torch.uint64, device=device)
+            part_keys = torch.empty((M, SPLITS, TOPK), dtype=torch.int64, device=device)
             part_nan = torch.zeros((M, SPLITS), dtype=torch.int32, device=device)
             out_logits = torch.empty((M, TOPK_STRIDE), dtype=torch.float32, device=device)
             out_ids = torch.empty((M, TOPK_STRIDE), dtype=torch.int32, device=device)
