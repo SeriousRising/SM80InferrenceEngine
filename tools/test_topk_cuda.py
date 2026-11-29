@@ -1627,7 +1627,7 @@ def run_gpu(args: argparse.Namespace) -> dict:
             )
             if c.get("ties"):
                 for r in range(b_cnt):
-                    topk_vals_cpu[r, :3] = 4.25 + 0.1 * r
+                    topk_vals_cpu[r, :3] = 5.25 + 0.1 * r
             if "nan_req" in c:
                 topk_vals_cpu[c["nan_req"], 0] = float("nan")
             argmax_cpu = torch.tensor(
