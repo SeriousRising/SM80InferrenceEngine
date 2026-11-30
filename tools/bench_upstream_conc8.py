@@ -65,7 +65,7 @@ def measure(url, model, prompts, cap, seed, greedy, native_health, start_group=N
         req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
                                      {"Content-Type": "application/json"})
         ready.wait()
-        with urllib.request.urlopen(req, timeout=300) as response:
+        with urllib.request.urlopen(req, timeout=900) as response:
             obj = json.load(response)
         choice = obj["choices"][0]
         count = obj["usage"]["completion_tokens"]
@@ -74,7 +74,7 @@ def measure(url, model, prompts, cap, seed, greedy, native_health, start_group=N
                 or type(count) is not int or not 0 < count <= cap
                 or choice["finish_reason"] not in ("stop", "length")
                 or choice["message"].get("reasoning_content")
-                or obj["usage"].get("completion_tokens_details", {}).get("reasoning_tokens")):
+                or (obj["usage"].get("completion_tokens_details") or {}).get("reasoning_tokens")):
             raise RuntimeError(f"unexpected completion on prompt {i}")
         return {"tokens": count, "finish": choice["finish_reason"],
                 "content_sha256": hashlib.sha256(content.encode()).hexdigest()}

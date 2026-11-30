@@ -43,7 +43,7 @@ class EightPromptBenchmark(unittest.TestCase):
             self.assertEqual((body["top_k"], body["top_p"], body["temperature"]), (20, .95, 1.0))
             self.assertFalse(body["chat_template_kwargs"]["enable_thinking"])
             return io.BytesIO(json.dumps({
-                "model": "qwen", "usage": {"completion_tokens": index + 1},
+                "model": "qwen", "usage": {"completion_tokens": index + 1, "completion_tokens_details": None},
                 "choices": [{"message": {"content": f"answer {index}"}, "finish_reason": "stop"}],
             }).encode())
         with patch.object(bench.urllib.request, "urlopen", side_effect=respond):
