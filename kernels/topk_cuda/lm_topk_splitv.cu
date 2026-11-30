@@ -1304,86 +1304,188 @@ __device__ __forceinline__ uint64_t pack_candidate_f32(uint32_t key, int32_t id)
          static_cast<uint64_t>(0xFFFFFFFFu - static_cast<uint32_t>(id));
 }
 
-} // namespace
+__device__ __forceinline__ uint32_t penalized_bf16_order_key(
+    uint16_t raw_bf16,
+    bool present,
+    float penalty,
+    bool& is_nan) {
+  is_nan = (raw_bf16 & 0x7FFFu) > 0x7F80u;
+  if (is_nan) {
+    return 0u;
+  }
+  float val = bf16_bits_to_f32(raw_bf16);
+  if (present) {
+    val = __fsub_rn(val, penalty);
+  }
+  bool pen_nan = false;
+  const uint32_t k = f32_to_order_key(val, pen_nan);
+  is_nan = pen_nan;
+  return k;
+}
 
-// Stage 1d (Wave D12, --fast-presence-topk20): Split-V top-20 with fused GPU
-// presence-penalty bitmask + per-row step-token prefix check (`step_tokens[0..=row]`).
-// Grid: (splits, M, 1), Block: (256, 1, 1), 0 B dynamic smem, 0 B stack/spills.
-//
-// Applies exact IEEE FP32 `__fsub_rn(bf16_to_f32(logit), *presence_penalty_ptr)` across
-// the entire vocabulary before selecting top-20 using exact 32-bit FP32 order keys
-// packed with inverted token IDs (lowest-ID tie-break, -0.0 == +0.0, first NaN wins).
-// Reads `presence_mask_ptr`, `step_tokens_ptr`, and `presence_penalty_ptr` from fixed
-// device pointers so one CUDA graph bucket serves any presence penalty value.
-extern "C" __global__ void __launch_bounds__(THREADS, 4) lm_topk20_penalized_split_cuda(
+// Compute 8-bit presence mask for 8 contiguous tokens [base .. base + 7],
+// where base is 8-aligned (guaranteed inside a single 32-bit presence_mask word).
+__device__ __forceinline__ uint32_t compute_pen_bits8(
+    const uint32_t* __restrict__ mask_ptr,
+    int32_t base,
+    bool check_step_tokens,
+    int32_t st0,
+    int32_t st1,
+    int32_t st2,
+    int32_t st3,
+    int32_t st4,
+    int32_t st5,
+    int32_t st6,
+    int32_t st7) {
+  uint32_t bits =
+      (mask_ptr != nullptr) ? ((mask_ptr[base >> 5] >> (base & 31)) & 0xFFu) : 0u;
+  if (check_step_tokens) {
+    if (static_cast<uint32_t>(st0 - base) < 8u) {
+      bits |= (1u << (st0 - base));
+    }
+    if (static_cast<uint32_t>(st1 - base) < 8u) {
+      bits |= (1u << (st1 - base));
+    }
+    if (static_cast<uint32_t>(st2 - base) < 8u) {
+      bits |= (1u << (st2 - base));
+    }
+    if (static_cast<uint32_t>(st3 - base) < 8u) {
+      bits |= (1u << (st3 - base));
+    }
+    if (static_cast<uint32_t>(st4 - base) < 8u) {
+      bits |= (1u << (st4 - base));
+    }
+    if (static_cast<uint32_t>(st5 - base) < 8u) {
+      bits |= (1u << (st5 - base));
+    }
+    if (static_cast<uint32_t>(st6 - base) < 8u) {
+      bits |= (1u << (st6 - base));
+    }
+    if (static_cast<uint32_t>(st7 - base) < 8u) {
+      bits |= (1u << (st7 - base));
+    }
+  }
+  return bits;
+}
+
+__device__ __forceinline__ void eval_penalized_pair_into_keys(
+    uint32_t word,
+    int32_t base_idx,
+    uint32_t pen_bits_pair,
+    float penalty,
+    uint32_t& key0,
+    uint32_t& key1,
+    uint64_t& local_best,
+    int32_t& local_nan) {
+  bool nan0 = false;
+  const uint32_t k0 = penalized_bf16_order_key(
+      static_cast<uint16_t>(word & 0xFFFFu), (pen_bits_pair & 1u) != 0u, penalty, nan0);
+  key0 = k0;
+  if (nan0 && base_idx < local_nan) {
+    local_nan = base_idx;
+  }
+  const uint64_t c0 = pack_candidate_f32(k0, base_idx);
+  if (c0 > local_best) {
+    local_best = c0;
+  }
+
+  bool nan1 = false;
+  const int32_t idx1 = base_idx + 1;
+  const uint32_t k1 = penalized_bf16_order_key(
+      static_cast<uint16_t>(word >> 16), (pen_bits_pair & 2u) != 0u, penalty, nan1);
+  key1 = k1;
+  if (nan1 && idx1 < local_nan) {
+    local_nan = idx1;
+  }
+  const uint64_t c1 = pack_candidate_f32(k1, idx1);
+  if (c1 > local_best) {
+    local_best = c1;
+  }
+}
+
+__device__ __forceinline__ void lm_topk20_penalized_split_vec8_impl(
     const uint16_t* __restrict__ logits_ptr,
     uint64_t* __restrict__ part_keys_ptr,
     int32_t* __restrict__ part_nan_ptr,
     const uint32_t* __restrict__ presence_mask_ptr,
-    const int32_t* __restrict__ step_tokens_ptr,
-    const float* __restrict__ presence_penalty_ptr,
-    int32_t has_step_tokens,
+    float penalty,
+    bool check_step_tokens,
+    int32_t st0,
+    int32_t st1,
+    int32_t st2,
+    int32_t st3,
+    int32_t st4,
+    int32_t st5,
+    int32_t st6,
+    int32_t st7,
     int32_t V) {
   const int split = static_cast<int>(blockIdx.x);
   const int splits = static_cast<int>(gridDim.x);
   const int row = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
 
-  const int chunk_size = (V + splits - 1) / splits;
-  const int chunk_start = split * chunk_size;
-  const int chunk_end = (chunk_start + chunk_size < V) ? (chunk_start + chunk_size) : V;
+  // 32-aligned split chunks so every uint4 (8 BF16) lies inside a single
+  // 32-bit presence_mask word and 32 threads read 512 contiguous bytes.
+  const int total_words = (V + 31) >> 5;
+  const int words_per_split = (total_words + splits - 1) / splits;
+  const int chunk_start = split * (words_per_split << 5);
+  const int chunk_end =
+      (chunk_start + (words_per_split << 5) < V) ? (chunk_start + (words_per_split << 5)) : V;
 
   const uint16_t* row_ptr = logits_ptr + static_cast<size_t>(row) * static_cast<size_t>(V);
-
-  // Uniform scalar register loads for step_tokens[0..=row] (0 B local stack).
-  // Matches runtime/src/executor/sample.rs `SlotSampler::rows`: row r counts reply
-  // tokens among inputs[..=r] (non-reply prompt slots are encoded as -1 by host staging).
-  const int32_t st0 = (has_step_tokens != 0 && row >= 0) ? step_tokens_ptr[0] : -1;
-  const int32_t st1 = (has_step_tokens != 0 && row >= 1) ? step_tokens_ptr[1] : -1;
-  const int32_t st2 = (has_step_tokens != 0 && row >= 2) ? step_tokens_ptr[2] : -1;
-  const int32_t st3 = (has_step_tokens != 0 && row >= 3) ? step_tokens_ptr[3] : -1;
-  const int32_t st4 = (has_step_tokens != 0 && row >= 4) ? step_tokens_ptr[4] : -1;
-  const int32_t st5 = (has_step_tokens != 0 && row >= 5) ? step_tokens_ptr[5] : -1;
-  const int32_t st6 = (has_step_tokens != 0 && row >= 6) ? step_tokens_ptr[6] : -1;
-  const int32_t st7 = (has_step_tokens != 0 && row >= 7) ? step_tokens_ptr[7] : -1;
-  const float penalty = *presence_penalty_ptr;
+  const bool aligned16 =
+      ((reinterpret_cast<uintptr_t>(row_ptr + chunk_start) & 15u) == 0u);
 
   uint32_t keys[MAX_ELEMS_PER_THREAD];
   int32_t local_nan = V;
   uint64_t local_best = 0ull;
 
 #pragma unroll
-  for (int i = 0; i < MAX_ELEMS_PER_THREAD; ++i) {
-    const int idx = chunk_start + i * THREADS + tid;
-    if (idx < chunk_end) {
-      const uint16_t raw_bf16 = row_ptr[idx];
-      bool is_nan = (raw_bf16 & 0x7FFFu) > 0x7F80u;
-      uint32_t k = 0u;
-      if (!is_nan) {
-        float val = bf16_bits_to_f32(raw_bf16);
-        bool present = ((presence_mask_ptr[idx >> 5] >> (idx & 31)) & 1u) != 0u;
-        if (has_step_tokens != 0) {
-          present = present ||
-                    (idx == st0) || (idx == st1) || (idx == st2) || (idx == st3) ||
-                    (idx == st4) || (idx == st5) || (idx == st6) || (idx == st7);
+  for (int v = 0; v < 2; ++v) {
+    const int base = chunk_start + (v * THREADS + tid) * 8;
+    if (base + 8 <= chunk_end && aligned16) {
+      const uint4 raw = *reinterpret_cast<const uint4*>(row_ptr + base);
+      const uint32_t pen_bits = compute_pen_bits8(
+          presence_mask_ptr, base, check_step_tokens, st0, st1, st2, st3, st4, st5, st6, st7);
+      eval_penalized_pair_into_keys(
+          raw.x, base + 0, pen_bits, penalty, keys[v * 8 + 0], keys[v * 8 + 1], local_best,
+          local_nan);
+      eval_penalized_pair_into_keys(
+          raw.y, base + 2, pen_bits >> 2, penalty, keys[v * 8 + 2], keys[v * 8 + 3], local_best,
+          local_nan);
+      eval_penalized_pair_into_keys(
+          raw.z, base + 4, pen_bits >> 4, penalty, keys[v * 8 + 4], keys[v * 8 + 5], local_best,
+          local_nan);
+      eval_penalized_pair_into_keys(
+          raw.w, base + 6, pen_bits >> 6, penalty, keys[v * 8 + 6], keys[v * 8 + 7], local_best,
+          local_nan);
+    } else if (base < chunk_end) {
+      const uint32_t pen_bits = compute_pen_bits8(
+          presence_mask_ptr, base, check_step_tokens, st0, st1, st2, st3, st4, st5, st6, st7);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int idx = base + j;
+        if (idx < chunk_end) {
+          bool is_nan = false;
+          const uint32_t k = penalized_bf16_order_key(
+              row_ptr[idx], ((pen_bits >> j) & 1u) != 0u, penalty, is_nan);
+          keys[v * 8 + j] = k;
+          if (is_nan && idx < local_nan) {
+            local_nan = idx;
+          }
+          const uint64_t cand = pack_candidate_f32(k, idx);
+          if (cand > local_best) {
+            local_best = cand;
+          }
+        } else {
+          keys[v * 8 + j] = 0u;
         }
-        if (present) {
-          val = __fsub_rn(val, penalty);
-        }
-        bool pen_nan = false;
-        k = f32_to_order_key(val, pen_nan);
-        is_nan = pen_nan;
-      }
-      keys[i] = k;
-      if (is_nan && idx < local_nan) {
-        local_nan = idx;
-      }
-      const uint64_t cand = pack_candidate_f32(k, idx);
-      if (cand > local_best) {
-        local_best = cand;
       }
     } else {
-      keys[i] = 0u;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        keys[v * 8 + j] = 0u;
+      }
     }
   }
 
@@ -1403,7 +1505,8 @@ extern "C" __global__ void __launch_bounds__(THREADS, 4) lm_topk20_penalized_spl
     }
     if (local_best == best) {
       const int32_t win_id = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(best));
-      const int slot = (win_id - chunk_start) / THREADS;
+      const int rel = win_id - chunk_start - tid * 8;
+      const int slot = (rel >= THREADS * 8) ? (8 + (rel - THREADS * 8)) : rel;
       uint64_t next_best = 0ull;
 #pragma unroll
       for (int i = 0; i < MAX_ELEMS_PER_THREAD; ++i) {
@@ -1412,7 +1515,9 @@ extern "C" __global__ void __launch_bounds__(THREADS, 4) lm_topk20_penalized_spl
         }
         const uint32_t k = keys[i];
         if (k != 0u) {
-          const uint64_t cand = pack_candidate_f32(k, chunk_start + i * THREADS + tid);
+          const int32_t elem_id =
+              chunk_start + ((i >= 8) ? (THREADS * 8 + (i - 8)) : i) + tid * 8;
+          const uint64_t cand = pack_candidate_f32(k, elem_id);
           if (cand > next_best) {
             next_best = cand;
           }
@@ -1426,6 +1531,58 @@ extern "C" __global__ void __launch_bounds__(THREADS, 4) lm_topk20_penalized_spl
   if (tid == 0) {
     part_nan_ptr[row * splits + split] = min_nan;
   }
+}
+
+} // namespace
+
+// Stage 1d (Wave D12 + Wave V2A, --fast-presence-topk20): Vectorized uint4 Split-V top-20
+// with fused GPU presence-penalty bitmask + per-row step-token prefix check (`step_tokens[0..=row]`).
+// Grid: (splits, M, 1), Block: (256, 1, 1), 0 B dynamic smem, 0 B stack/spills.
+//
+// Applies exact IEEE FP32 `__fsub_rn(bf16_to_f32(logit), *presence_penalty_ptr)` across
+// the entire vocabulary before selecting top-20 using exact 32-bit FP32 order keys
+// packed with inverted token IDs (lowest-ID tie-break, -0.0 == +0.0, first NaN wins).
+// Reads `presence_mask_ptr`, `step_tokens_ptr`, and `presence_penalty_ptr` from fixed
+// device pointers so one CUDA graph bucket serves any presence penalty value.
+extern "C" __global__ void __launch_bounds__(THREADS, 4) lm_topk20_penalized_split_cuda(
+    const uint16_t* __restrict__ logits_ptr,
+    uint64_t* __restrict__ part_keys_ptr,
+    int32_t* __restrict__ part_nan_ptr,
+    const uint32_t* __restrict__ presence_mask_ptr,
+    const int32_t* __restrict__ step_tokens_ptr,
+    const float* __restrict__ presence_penalty_ptr,
+    int32_t has_step_tokens,
+    int32_t V) {
+  const int row = static_cast<int>(blockIdx.y);
+  // Uniform scalar register loads for step_tokens[0..=row] (0 B local stack).
+  // Matches runtime/src/executor/sample.rs `SlotSampler::rows`: row r counts reply
+  // tokens among inputs[..=r] (non-reply prompt slots are encoded as -1 by host staging).
+  const int32_t st0 = (has_step_tokens != 0 && row >= 0) ? step_tokens_ptr[0] : -1;
+  const int32_t st1 = (has_step_tokens != 0 && row >= 1) ? step_tokens_ptr[1] : -1;
+  const int32_t st2 = (has_step_tokens != 0 && row >= 2) ? step_tokens_ptr[2] : -1;
+  const int32_t st3 = (has_step_tokens != 0 && row >= 3) ? step_tokens_ptr[3] : -1;
+  const int32_t st4 = (has_step_tokens != 0 && row >= 4) ? step_tokens_ptr[4] : -1;
+  const int32_t st5 = (has_step_tokens != 0 && row >= 5) ? step_tokens_ptr[5] : -1;
+  const int32_t st6 = (has_step_tokens != 0 && row >= 6) ? step_tokens_ptr[6] : -1;
+  const int32_t st7 = (has_step_tokens != 0 && row >= 7) ? step_tokens_ptr[7] : -1;
+  const float penalty = *presence_penalty_ptr;
+
+  lm_topk20_penalized_split_vec8_impl(
+      logits_ptr,
+      part_keys_ptr,
+      part_nan_ptr,
+      presence_mask_ptr,
+      penalty,
+      has_step_tokens != 0,
+      st0,
+      st1,
+      st2,
+      st3,
+      st4,
+      st5,
+      st6,
+      st7,
+      V);
 }
 
 // Stage 2d (Wave D12, --fast-presence-topk20): Merge splits * 20 exact-FP32 penalized
@@ -1831,7 +1988,7 @@ extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_st
 
 namespace {
 
-constexpr int BATCH_TILE_ELEMS = THREADS * 4;
+constexpr int BATCH_VEC_TILE_ELEMS = THREADS * 8;
 constexpr int BATCH_BUF_CAP = 1280;
 constexpr int BATCH_FLUSH_CAP = BATCH_BUF_CAP + TOPK_FAST;
 constexpr int BATCH_FLUSH_ELEMS = (BATCH_FLUSH_CAP + THREADS - 1) / THREADS;
@@ -1958,41 +2115,24 @@ extern "C" __global__ void __launch_bounds__(THREADS, 4) lm_topk20_penalized_bat
   int32_t local_nan = V;
   uint64_t thresh = 0ull;
 
-  for (int tile_base = chunk_start; tile_base < chunk_end; tile_base += BATCH_TILE_ELEMS) {
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int idx = tile_base + i * THREADS + tid;
-      if (idx < chunk_end) {
-        const uint16_t raw_bf16 = row_ptr[idx];
-        bool is_nan = (raw_bf16 & 0x7FFFu) > 0x7F80u;
-        uint32_t k = 0u;
-        if (!is_nan) {
-          float val = bf16_bits_to_f32(raw_bf16);
-          if (apply_pen) {
-            bool present = ((slot_mask_ptr[idx >> 5] >> (idx & 31)) & 1u) != 0u;
-            if (slot_st_ptr != nullptr) {
-              present = present ||
-                        (idx == st0) || (idx == st1) || (idx == st2) || (idx == st3) ||
-                        (idx == st4) || (idx == st5) || (idx == st6) || (idx == st7);
-            }
-            if (present) {
-              val = __fsub_rn(val, penalty);
-            }
-          }
-          bool pen_nan = false;
-          k = f32_to_order_key(val, pen_nan);
-          is_nan = pen_nan;
-        }
-        if (is_nan && idx < local_nan) {
-          local_nan = idx;
-        }
-        const uint64_t cand = pack_candidate_f32(k, idx);
-        if (cand > thresh) {
-          const uint32_t pos = atomicAdd(&s_count, 1u);
-          s_buf[pos] = cand;
-        }
-      }
+  const bool aligned16 =
+      ((reinterpret_cast<uintptr_t>(row_ptr + chunk_start) & 15u) == 0u);
+  const bool check_step_tokens = (slot_st_ptr != nullptr);
+
+  auto push_penalized_bf16 = [&](uint16_t raw_bf16, int32_t idx, bool present) {
+    bool is_nan = false;
+    const uint32_t k = penalized_bf16_order_key(raw_bf16, present, penalty, is_nan);
+    if (is_nan && idx < local_nan) {
+      local_nan = idx;
     }
+    const uint64_t cand = pack_candidate_f32(k, idx);
+    if (cand > thresh) {
+      const uint32_t pos = atomicAdd(&s_count, 1u);
+      s_buf[pos] = cand;
+    }
+  };
+
+  auto maybe_flush = [&]() {
     __syncthreads();
     const uint32_t cur_count = s_count;
     __syncthreads();
@@ -2004,6 +2144,64 @@ extern "C" __global__ void __launch_bounds__(THREADS, 4) lm_topk20_penalized_bat
       __syncthreads();
       thresh = s_top[TOPK_FAST - 1];
     }
+  };
+
+  for (int tile_base = chunk_start; tile_base < chunk_end; tile_base += BATCH_VEC_TILE_ELEMS) {
+    const int base = tile_base + tid * 8;
+    const int valid_n =
+        (base < chunk_end) ? (((chunk_end - base) < 8) ? (chunk_end - base) : 8) : 0;
+    uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t pen_bits = 0u;
+    if (valid_n == 8 && aligned16) {
+      raw = *reinterpret_cast<const uint4*>(row_ptr + base);
+    } else if (valid_n > 0) {
+      const uint16_t e0 = (valid_n > 0) ? row_ptr[base + 0] : 0u;
+      const uint16_t e1 = (valid_n > 1) ? row_ptr[base + 1] : 0u;
+      const uint16_t e2 = (valid_n > 2) ? row_ptr[base + 2] : 0u;
+      const uint16_t e3 = (valid_n > 3) ? row_ptr[base + 3] : 0u;
+      const uint16_t e4 = (valid_n > 4) ? row_ptr[base + 4] : 0u;
+      const uint16_t e5 = (valid_n > 5) ? row_ptr[base + 5] : 0u;
+      const uint16_t e6 = (valid_n > 6) ? row_ptr[base + 6] : 0u;
+      const uint16_t e7 = (valid_n > 7) ? row_ptr[base + 7] : 0u;
+      raw.x = static_cast<uint32_t>(e0) | (static_cast<uint32_t>(e1) << 16);
+      raw.y = static_cast<uint32_t>(e2) | (static_cast<uint32_t>(e3) << 16);
+      raw.z = static_cast<uint32_t>(e4) | (static_cast<uint32_t>(e5) << 16);
+      raw.w = static_cast<uint32_t>(e6) | (static_cast<uint32_t>(e7) << 16);
+    }
+    if (apply_pen && valid_n > 0) {
+      pen_bits = compute_pen_bits8(
+          slot_mask_ptr, base, check_step_tokens, st0, st1, st2, st3, st4, st5, st6, st7);
+    }
+
+    // Half 0 (<= 4 pushes/thread -> s_count <= 255 + 1024 = 1279 < 1280 = BATCH_BUF_CAP).
+    if (valid_n > 0) {
+      push_penalized_bf16(static_cast<uint16_t>(raw.x & 0xFFFFu), base + 0, (pen_bits & 1u) != 0u);
+    }
+    if (valid_n > 1) {
+      push_penalized_bf16(static_cast<uint16_t>(raw.x >> 16), base + 1, (pen_bits & 2u) != 0u);
+    }
+    if (valid_n > 2) {
+      push_penalized_bf16(static_cast<uint16_t>(raw.y & 0xFFFFu), base + 2, (pen_bits & 4u) != 0u);
+    }
+    if (valid_n > 3) {
+      push_penalized_bf16(static_cast<uint16_t>(raw.y >> 16), base + 3, (pen_bits & 8u) != 0u);
+    }
+    maybe_flush();
+
+    // Half 1 (<= 4 pushes/thread -> mathematically overflow-free).
+    if (valid_n > 4) {
+      push_penalized_bf16(static_cast<uint16_t>(raw.z & 0xFFFFu), base + 4, (pen_bits & 16u) != 0u);
+    }
+    if (valid_n > 5) {
+      push_penalized_bf16(static_cast<uint16_t>(raw.z >> 16), base + 5, (pen_bits & 32u) != 0u);
+    }
+    if (valid_n > 6) {
+      push_penalized_bf16(static_cast<uint16_t>(raw.w & 0xFFFFu), base + 6, (pen_bits & 64u) != 0u);
+    }
+    if (valid_n > 7) {
+      push_penalized_bf16(static_cast<uint16_t>(raw.w >> 16), base + 7, (pen_bits & 128u) != 0u);
+    }
+    maybe_flush();
   }
 
   const uint32_t rem_count = s_count;
@@ -2024,10 +2222,11 @@ extern "C" __global__ void __launch_bounds__(THREADS, 4) lm_topk20_penalized_bat
   }
 }
 
-// Stage 1e (MTP Tree Speculation): Exact-FP32 presence-penalized Split-V Top-20 for
-// speculative trees (M <= 8). Identical to `lm_topk20_penalized_split_cuda`, except
-// row `row` penalizes only its own ancestor path tokens via `step_anc_mask_ptr[row]`
-// (bit k set iff node k is an ancestor of `row` or `k == row`; siblings are never penalized).
+// Stage 1e (MTP Tree Speculation + Wave V2A): Vectorized uint4 exact-FP32
+// presence-penalized Split-V Top-20 for speculative trees (M <= 8).
+// Identical to `lm_topk20_penalized_split_cuda`, except row `row` penalizes only
+// its own ancestor path tokens via `step_anc_mask_ptr[row]` (bit k set iff node k
+// is an ancestor of `row` or `k == row`; siblings are never penalized).
 // Shares `lm_topk20_penalized_merge_cuda` unchanged.
 // Grid: (splits, M, 1), Block: (256, 1, 1), 0 B dynamic smem, 0 B stack/spills.
 extern "C" __global__ void __launch_bounds__(THREADS, 4) lm_topk20_penalized_tree_split_cuda(
@@ -2040,17 +2239,7 @@ extern "C" __global__ void __launch_bounds__(THREADS, 4) lm_topk20_penalized_tre
     int32_t has_step_tokens,
     int32_t V,
     const uint32_t* __restrict__ step_anc_mask_ptr) {
-  const int split = static_cast<int>(blockIdx.x);
-  const int splits = static_cast<int>(gridDim.x);
   const int row = static_cast<int>(blockIdx.y);
-  const int tid = static_cast<int>(threadIdx.x);
-
-  const int chunk_size = (V + splits - 1) / splits;
-  const int chunk_start = split * chunk_size;
-  const int chunk_end = (chunk_start + chunk_size < V) ? (chunk_start + chunk_size) : V;
-
-  const uint16_t* row_ptr = logits_ptr + static_cast<size_t>(row) * static_cast<size_t>(V);
-
   const uint32_t anc_mask = (has_step_tokens != 0 && row < 8) ? step_anc_mask_ptr[row] : 0u;
   const int32_t st0 = ((anc_mask & (1u << 0)) != 0u) ? step_tokens_ptr[0] : -1;
   const int32_t st1 = ((anc_mask & (1u << 1)) != 0u) ? step_tokens_ptr[1] : -1;
@@ -2062,82 +2251,20 @@ extern "C" __global__ void __launch_bounds__(THREADS, 4) lm_topk20_penalized_tre
   const int32_t st7 = ((anc_mask & (1u << 7)) != 0u) ? step_tokens_ptr[7] : -1;
   const float penalty = *presence_penalty_ptr;
 
-  uint32_t keys[MAX_ELEMS_PER_THREAD];
-  int32_t local_nan = V;
-  uint64_t local_best = 0ull;
-
-#pragma unroll
-  for (int i = 0; i < MAX_ELEMS_PER_THREAD; ++i) {
-    const int idx = chunk_start + i * THREADS + tid;
-    if (idx < chunk_end) {
-      const uint16_t raw_bf16 = row_ptr[idx];
-      bool is_nan = (raw_bf16 & 0x7FFFu) > 0x7F80u;
-      uint32_t k = 0u;
-      if (!is_nan) {
-        float val = bf16_bits_to_f32(raw_bf16);
-        bool present = ((presence_mask_ptr[idx >> 5] >> (idx & 31)) & 1u) != 0u;
-        if (anc_mask != 0u) {
-          present = present ||
-                    (idx == st0) || (idx == st1) || (idx == st2) || (idx == st3) ||
-                    (idx == st4) || (idx == st5) || (idx == st6) || (idx == st7);
-        }
-        if (present) {
-          val = __fsub_rn(val, penalty);
-        }
-        bool pen_nan = false;
-        k = f32_to_order_key(val, pen_nan);
-        is_nan = pen_nan;
-      }
-      keys[i] = k;
-      if (is_nan && idx < local_nan) {
-        local_nan = idx;
-      }
-      const uint64_t cand = pack_candidate_f32(k, idx);
-      if (cand > local_best) {
-        local_best = cand;
-      }
-    } else {
-      keys[i] = 0u;
-    }
-  }
-
-  __shared__ uint64_t smem_u64[WARPS + 1];
-  __shared__ int32_t smem_i32[WARPS + 1];
-
-  uint64_t* out_part =
-      part_keys_ptr + static_cast<size_t>(row * splits + split) * TOPK_FAST;
-
-  for (int pick = 0; pick < TOPK_FAST; ++pick) {
-    const uint64_t best = block_max_u64(local_best, smem_u64);
-    if (tid == 0) {
-      out_part[pick] = best;
-    }
-    if (best == 0ull) {
-      continue;
-    }
-    if (local_best == best) {
-      const int32_t win_id = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(best));
-      const int slot = (win_id - chunk_start) / THREADS;
-      uint64_t next_best = 0ull;
-#pragma unroll
-      for (int i = 0; i < MAX_ELEMS_PER_THREAD; ++i) {
-        if (i == slot) {
-          keys[i] = 0u;
-        }
-        const uint32_t k = keys[i];
-        if (k != 0u) {
-          const uint64_t cand = pack_candidate_f32(k, chunk_start + i * THREADS + tid);
-          if (cand > next_best) {
-            next_best = cand;
-          }
-        }
-      }
-      local_best = next_best;
-    }
-  }
-
-  const int32_t min_nan = block_min_i32(local_nan, smem_i32);
-  if (tid == 0) {
-    part_nan_ptr[row * splits + split] = min_nan;
-  }
+  lm_topk20_penalized_split_vec8_impl(
+      logits_ptr,
+      part_keys_ptr,
+      part_nan_ptr,
+      presence_mask_ptr,
+      penalty,
+      anc_mask != 0u,
+      st0,
+      st1,
+      st2,
+      st3,
+      st4,
+      st5,
+      st6,
+      st7,
+      V);
 }

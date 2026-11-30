@@ -1743,7 +1743,7 @@ fn gdn_decode_fast_overlaps_in_proj_ba_on_moe_aux_and_preserves_diagnostics_conv
     // Error recovery: cuBLASLt failure inside aux_stream in_proj_ba MUST still join aux_stream.
     mock::clear_stream_log();
     crate::cuda::cublaslt::mock::fail_once(crate::cuda::cublaslt::mock::Operation::Matmul);
-    let err = executor.launch_gdn(0, 0, 5, 1, &executor.scratch.normed);
+    let err = executor.launch_gdn(0, 0, 5, 1, &executor.scratch.normed, false);
     assert!(err.is_err(), "expected cuBLASLt failure on aux_stream");
     let err_log = mock::stream_log();
     assert!(
@@ -14972,6 +14972,7 @@ fn small_gemm_mode_is_part_of_the_graph_key() {
                     qsa_skip_ring_write: false,
                     qsa_reuse_selection: false,
                     tree_mode: false,
+                    gdn_skip_conv_snapshot: false,
                 },
             )
             .unwrap()
@@ -27756,6 +27757,7 @@ fn wave_q27_qsa_decode_cuda_splits_capped_by_slim_scratch_partial_slots() {
         qsa_skip_ring_write: false,
         qsa_reuse_selection: false,
         tree_mode: false,
+        gdn_skip_conv_snapshot: false,
     };
     let key_128 = exec
         .graph_key(&batch_128, staged_128)
@@ -27804,6 +27806,7 @@ fn wave_q27_qsa_decode_cuda_splits_capped_by_slim_scratch_partial_slots() {
         qsa_skip_ring_write: false,
         qsa_reuse_selection: false,
         tree_mode: false,
+        gdn_skip_conv_snapshot: false,
     };
     let key_80 = exec
         .graph_key(&batch_80, staged_80)
@@ -33752,6 +33755,767 @@ fn gdn_delta_replay_slot_lifecycle_ping_pong_fork_multi_prefill_and_reference_re
     exec.commit(req1, 3).unwrap();
     exec.release(req0).unwrap();
     exec.release(req1).unwrap();
+}
+
+#[test]
+fn wave_v2a_fused_shared_down_and_prepack_b_vram_and_dispatch() {
+    let package = package_with(|spec| {
+        spec.dtype == DType::Bf16
+            && spec.shape.len() == 2
+            && spec.name != "linear_attn.in_proj_qkvz.weight"
+    });
+    let directory = kernels();
+    let sg_dir = Directory::new();
+    small_gemm_cuda::write_mock_pack(&sg_dir.0);
+    let sg_legacy_dir = Directory::new();
+    small_gemm_cuda::write_legacy_mock_pack(&sg_legacy_dir.0);
+    let rc_dir = Directory::new();
+    router_cuda::write_mock_pack(&rc_dir.0);
+
+    mock::reset();
+    crate::cuda::cublaslt::mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+    // Validation: --qwen-fused-shared-down conflicts with --shared-int8 and --gemm triton.
+    let err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            shared_int8: true,
+            qwen_fused_shared_down: true,
+            small_gemm_cuda_kernels: Some(sg_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("--shared-int8"), "{err}");
+
+    // Validation: --small-gemm-prepack-b requires --qwen-fused-mlp-tc or --qwen-fused-shared-down.
+    let err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm_prepack_b: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("--small-gemm-prepack-b"), "{err}");
+
+    // Legacy 2-kernel pack works for --qwen-fused-mlp-tc only, rejects V2A flags cleanly.
+    let _legacy_ok = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Fused,
+            qwen_fused_mlp_tc: true,
+            small_gemm_cuda_kernels: Some(sg_legacy_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            qwen_fused_shared_down: true,
+            small_gemm_cuda_kernels: Some(sg_legacy_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        err.to_string()
+            .contains(small_gemm_cuda::TC_M8_SILU_MUL_N8_KERNEL),
+        "{err}"
+    );
+    let err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Fused,
+            qwen_fused_mlp_tc: true,
+            small_gemm_prepack_b: true,
+            small_gemm_cuda_kernels: Some(sg_legacy_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        err.to_string()
+            .contains(small_gemm_cuda::TC_M8_REPACK_B_KERNEL),
+        "{err}"
+    );
+
+    // 1) --qwen-fused-shared-down (non-prepacked): exact 0 B VRAM delta vs baseline!
+    let base_opts = ExecutorOptions {
+        pipeline_payload: true,
+        gemm: GemmBackend::MockCublas,
+        small_gemm: SmallGemm::Fused,
+        moe_zero_copy_overlap: true,
+        router_cuda_kernels: Some(rc_dir.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let (baseline, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &base_opts,
+    )
+    .unwrap();
+    let (mut fused_sd, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            qwen_fused_shared_down: true,
+            small_gemm_cuda_kernels: Some(sg_dir.0.clone()),
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fused_sd.footprint().total(),
+        baseline.footprint().total(),
+        "--qwen-fused-shared-down must have exact 0 B VRAM delta"
+    );
+
+    let bf16_addr = |exec: &Layer0Executor<'_>, name: &str| match exec.tensor(name).unwrap() {
+        TensorBuffer::Bf16(buf) => buf.raw_address(),
+        _ => panic!("{name} is not Bf16"),
+    };
+    let req = fused_sd.acquire().unwrap();
+    fused_sd.initialize_fresh(req).unwrap();
+    let shared_down_w_addr = bf16_addr(&fused_sd, "layers.0.mlp.shared_expert.down_proj.weight");
+    let shared_out_addr = fused_sd.scratch.shared_output.raw_address();
+
+    // At M=1,5,8 with small_gemm=Fused + moe_zero_copy_overlap:
+    // dispatches bf16_silu_mul_gemm_tc_m8_n8_cuda with lda=1800, eliminates silu_and_mul_strided_bf16
+    // and cuBLASLt shared_down! Also fused_mlp stays on cuBLASLt when --qwen-fused-mlp-tc is OFF.
+    for m in [1usize, 5, 8] {
+        mock::clear_launches();
+        crate::cuda::cublaslt::mock::reset();
+        if m <= MAX_TOKENS {
+            let _ = fused_sd.bench_step_generation(&[decode(req, m)]).unwrap();
+        } else {
+            let _ = fused_sd
+                .step_generation_prefill_timed(&[decode(req, m)])
+                .unwrap();
+        }
+        let launches = mock::launches();
+        let silu_mul: Vec<_> = launches
+            .iter()
+            .filter(|l| l.name == small_gemm_cuda::TC_M8_SILU_MUL_N8_KERNEL)
+            .collect();
+        assert_eq!(silu_mul.len(), 1, "M={m}: expected 1 fused shared_down");
+        assert_eq!(silu_mul[0].arguments[1], shared_down_w_addr);
+        assert_eq!(silu_mul[0].arguments[2], shared_out_addr);
+        assert_eq!(silu_mul[0].arguments[3], m as u64);
+        assert_eq!(silu_mul[0].arguments[4], HIDDEN_SIZE as u64);
+        assert_eq!(silu_mul[0].arguments[5], SHARED_DOWN_K as u64);
+        assert_eq!(silu_mul[0].arguments[6], FUSED_MLP_N as u64);
+        assert_eq!(silu_mul[0].arguments[7], HIDDEN_SIZE as u64);
+        assert!(
+            launches
+                .iter()
+                .all(|l| l.name != "silu_and_mul_strided_bf16" && l.name != "silu_and_mul"),
+            "M={m}: fused shared_down must eliminate standalone silu_and_mul"
+        );
+        assert!(
+            launches
+                .iter()
+                .all(|l| l.name != small_gemm_cuda::TC_M8_N8_KERNEL),
+            "M={m}: --qwen-fused-shared-down alone must not alter fused_mlp routing"
+        );
+        let blas_shared_down = crate::cuda::cublaslt::mock::calls()
+            .into_iter()
+            .any(|c| matches!(c, crate::cuda::cublaslt::mock::Call::Matmul { d, .. } if d == shared_out_addr));
+        assert!(
+            !blas_shared_down,
+            "M={m}: cuBLASLt shared_down must be eliminated"
+        );
+        fused_sd.commit(req, m - 1).unwrap();
+    }
+
+    // At M=10 > 8 (prefill): falls back cleanly to silu_and_mul_strided_bf16 + cuBLASLt shared_down.
+    mock::clear_launches();
+    crate::cuda::cublaslt::mock::reset();
+    let _ = fused_sd
+        .step_generation_prefill_timed(&[decode(req, 10)])
+        .unwrap();
+    let launches = mock::launches();
+    assert!(
+        launches
+            .iter()
+            .all(|l| l.name != small_gemm_cuda::TC_M8_SILU_MUL_N8_KERNEL),
+        "M=10 must fall back off bf16_silu_mul_gemm_tc_m8"
+    );
+    assert!(
+        launches
+            .iter()
+            .any(|l| l.name == "silu_and_mul_strided_bf16"),
+        "M=10 must run silu_and_mul_strided_bf16 fallback"
+    );
+    assert!(
+        crate::cuda::cublaslt::mock::calls()
+            .into_iter()
+            .any(|c| matches!(c, crate::cuda::cublaslt::mock::Call::Matmul { d, .. } if d == shared_out_addr)),
+        "M=10 must run cuBLASLt shared_down fallback"
+    );
+    fused_sd.commit(req, 9).unwrap();
+
+    // 2) --qwen-fused-shared-down without --small-gemm fused: uses lda = 1280 (`shared_gate_up`).
+    let (mut fused_sd_unfused, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Cublas,
+            qwen_fused_shared_down: true,
+            small_gemm_cuda_kernels: Some(sg_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let req_u = fused_sd_unfused.acquire().unwrap();
+    fused_sd_unfused.initialize_fresh(req_u).unwrap();
+    mock::clear_launches();
+    let _ = fused_sd_unfused
+        .bench_step_generation(&[decode(req_u, 4)])
+        .unwrap();
+    let launches_u = mock::launches();
+    let silu_u: Vec<_> = launches_u
+        .iter()
+        .filter(|l| l.name == small_gemm_cuda::TC_M8_SILU_MUL_N8_KERNEL)
+        .collect();
+    assert_eq!(silu_u.len(), 1);
+    assert_eq!(silu_u[0].arguments[6], SHARED_GATE_UP_N as u64);
+    fused_sd_unfused.commit(req_u, 3).unwrap();
+
+    // 3) --small-gemm-prepack-b with BOTH --qwen-fused-mlp-tc and --qwen-fused-shared-down:
+    //    exact pre-accounted VRAM delta, load-time repack launches, dedicated prepacked buffers
+    //    at M<=8, and untouched row-major weights for M>8 cuBLASLt fallback!
+    mock::clear_launches();
+    let (mut prepack_exec, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&package).unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            qwen_fused_mlp_tc: true,
+            qwen_fused_shared_down: true,
+            small_gemm_prepack_b: true,
+            small_gemm_cuda_kernels: Some(sg_dir.0.clone()),
+            ..base_opts
+        },
+    )
+    .unwrap();
+    let expected_prepack_delta = FUSED_MLP_LAYER_BYTES + SHARED_DOWN_LAYER_BYTES;
+    assert_eq!(
+        prepack_exec.footprint().total() - baseline.footprint().total(),
+        expected_prepack_delta,
+        "--small-gemm-prepack-b must pre-account exact dedicated VRAM bytes"
+    );
+    let load_repacks: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name == small_gemm_cuda::TC_M8_REPACK_B_KERNEL)
+        .collect();
+    assert_eq!(
+        load_repacks.len(),
+        2,
+        "load must repack both fused_mlp [1800, 2560] and shared_down [2560, 640]"
+    );
+    let row_major_fused_addr = bf16_addr(&prepack_exec, &fused_mlp_weight_name(0));
+    let prepacked_fused_addr = bf16_addr(&prepack_exec, &fused_mlp_prepacked_weight_name(0));
+    let row_major_sd_addr = bf16_addr(&prepack_exec, "layers.0.mlp.shared_expert.down_proj.weight");
+    let prepacked_sd_addr = bf16_addr(&prepack_exec, &shared_down_prepacked_weight_name(0));
+    assert_ne!(row_major_fused_addr, prepacked_fused_addr);
+    assert_ne!(row_major_sd_addr, prepacked_sd_addr);
+
+    let req_p = prepack_exec.acquire().unwrap();
+    prepack_exec.initialize_fresh(req_p).unwrap();
+
+    // M = 5: dispatches BOTH prepacked kernels using prepacked weight addresses.
+    mock::clear_launches();
+    let _ = prepack_exec
+        .bench_step_generation(&[decode(req_p, 5)])
+        .unwrap();
+    let launches_p = mock::launches();
+    let fused_p: Vec<_> = launches_p
+        .iter()
+        .filter(|l| l.name == small_gemm_cuda::TC_M8_N8_PREPACKED_KERNEL)
+        .collect();
+    let sd_p: Vec<_> = launches_p
+        .iter()
+        .filter(|l| l.name == small_gemm_cuda::TC_M8_SILU_MUL_N8_PREPACKED_KERNEL)
+        .collect();
+    assert_eq!(fused_p.len(), 1);
+    assert_eq!(fused_p[0].arguments[1], prepacked_fused_addr);
+    assert_eq!(sd_p.len(), 1);
+    assert_eq!(sd_p[0].arguments[1], prepacked_sd_addr);
+    prepack_exec.commit(req_p, 4).unwrap();
+
+    // M = 10: cuBLASLt fallback uses the UNTOUCHED row-major weights (never the prepacked copies)!
+    mock::clear_launches();
+    crate::cuda::cublaslt::mock::reset();
+    let _ = prepack_exec
+        .step_generation_prefill_timed(&[decode(req_p, 10)])
+        .unwrap();
+    let blas_calls = crate::cuda::cublaslt::mock::calls();
+    let used_row_major_fused = blas_calls.iter().any(|c| {
+        matches!(c, crate::cuda::cublaslt::mock::Call::Matmul { a, .. } if *a == row_major_fused_addr)
+    });
+    let used_row_major_sd = blas_calls.iter().any(|c| {
+        matches!(c, crate::cuda::cublaslt::mock::Call::Matmul { a, .. } if *a == row_major_sd_addr)
+    });
+    let touched_prepacked = blas_calls.iter().any(|c| {
+        matches!(c, crate::cuda::cublaslt::mock::Call::Matmul { a, .. } if *a == prepacked_fused_addr || *a == prepacked_sd_addr)
+    });
+    assert!(
+        used_row_major_fused,
+        "M=10 cuBLASLt must read row-major fused_mlp weight"
+    );
+    assert!(
+        used_row_major_sd,
+        "M=10 cuBLASLt must read row-major shared_down weight"
+    );
+    assert!(
+        !touched_prepacked,
+        "M=10 cuBLASLt must never read prepacked copies"
+    );
+    prepack_exec.commit(req_p, 9).unwrap();
+}
+
+#[test]
+fn wave_v2a_hc_down_n24_sk5_and_combine_160_dispatch_and_zero_vram() {
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let hc_dir = Directory::new();
+    super::hc_cuda::write_mock_pack(&hc_dir.0);
+    let dense_quant_dir = marlin_dense_kernels_with_quantizer();
+
+    let ctx = context();
+    let base_v5_opts = ExecutorOptions {
+        pipeline_payload: true,
+        gemm: GemmBackend::MockCublas,
+        hc_kernels: HcKernels::FusedExact,
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_quant_dir.0.clone()),
+        qwen_hc_cuda: QwenHcCudaMode::W8a16,
+        qwen_hc_cuda_kernels: Some(hc_dir.0.clone()),
+        qwen_hc_cuda_v5: true,
+        ..ExecutorOptions::default()
+    };
+
+    // Validation: --qwen-hc-down-n24-sk5 requires --qwen-hc-cuda w8a16 and --qwen-hc-cuda-v5.
+    let err = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            qwen_hc_cuda_v5: false,
+            qwen_hc_down_n24_sk5: true,
+            ..base_v5_opts.clone()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("--qwen-hc-cuda-v5"), "{err}");
+
+    let err = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            qwen_hc_cuda: QwenHcCudaMode::Off,
+            qwen_hc_cuda_kernels: None,
+            qwen_hc_cuda_v5: false,
+            qwen_hc_combine_160: true,
+            ..base_v5_opts.clone()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("--qwen-hc-cuda"), "{err}");
+
+    let base_v5 = load_with(&ctx, &package, &directory, &base_v5_opts).unwrap();
+    let mut sk5_exec = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            qwen_hc_down_n24_sk5: true,
+            ..base_v5_opts.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        sk5_exec.footprint().total(),
+        base_v5.footprint().total(),
+        "--qwen-hc-down-n24-sk5 must have exact 0 B extra VRAM"
+    );
+
+    let req = sk5_exec.acquire().unwrap();
+    sk5_exec.initialize_fresh(req).unwrap();
+
+    // M = 1, 5, 7, 8: dispatches hc_combine_norm_160_cuda (Block=160) +
+    // hc_down_w8a16_repacked_n24_sk5_cuda (Grid=(14, 5, 1), Block=256) +
+    // hc_up_gated_mix_w8a16_repacked_m8_cuda (injection_out = None).
+    for m in [1usize, 5, 7, 8] {
+        mock::clear_launches();
+        let _ = if m <= MAX_TOKENS {
+            sk5_exec.bench_step_generation(&[decode(req, m)]).unwrap()
+        } else {
+            let (_out, timing) = sk5_exec
+                .step_generation_prefill_timed(&[decode(req, m)])
+                .unwrap();
+            timing
+        };
+        let launches = mock::launches();
+        assert!(
+            launches
+                .iter()
+                .all(|l| l.name != hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL),
+            "M={m}: --qwen-hc-down-n24-sk5 must bypass stream-fused M<=5 combine+down"
+        );
+        let c160: Vec<_> = launches
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_160_KERNEL)
+            .collect();
+        assert_eq!(
+            c160.len(),
+            2,
+            "M={m}: expected 2 hc_combine_norm_160 launches"
+        );
+        for l in &c160 {
+            assert_eq!(l.grid, [m as u32, 4, 1]);
+            assert_eq!(l.block, [160, 1, 1]);
+        }
+        let down_sk5: Vec<_> = launches
+            .iter()
+            .filter(|l| l.name == hc_cuda::DOWN_W8A16_REPACKED_N24_SK5_KERNEL)
+            .collect();
+        assert_eq!(
+            down_sk5.len(),
+            2,
+            "M={m}: expected 2 hc_down_w8a16_repacked_n24_sk5 launches"
+        );
+        for l in &down_sk5 {
+            assert_eq!(l.grid, [14, hc_cuda::HC_CUDA_DOWN_SK5, 1]);
+            assert_eq!(l.block, [256, 1, 1]);
+            assert_eq!(l.arguments[7], m as u64);
+            assert_eq!(l.arguments[8], 336);
+            assert_eq!(l.arguments[9], HC_WIDTH as u64);
+        }
+        let up_v2: Vec<_> = launches
+            .iter()
+            .filter(|l| l.name == hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL)
+            .collect();
+        assert_eq!(up_v2.len(), 2, "M={m}: expected 2 hc_up_v2 launches");
+        for l in &up_v2 {
+            assert_eq!(
+                l.arguments[5], 0,
+                "M={m}: n24_sk5 writes pending_injection directly so hc_up_v2 injection_out must be null"
+            );
+        }
+        sk5_exec.commit(req, m - 1).unwrap();
+    }
+
+    // M = 10 (9..=16): falls back to hc_down_w8a16_repacked_fused_cuda while keeping hc_combine_norm_160_cuda.
+    mock::clear_launches();
+    let _ = sk5_exec
+        .step_generation_prefill_timed(&[decode(req, 10)])
+        .unwrap();
+    let launches_10 = mock::launches();
+    assert_eq!(
+        launches_10
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_160_KERNEL)
+            .count(),
+        2
+    );
+    assert_eq!(
+        launches_10
+            .iter()
+            .filter(|l| l.name == hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL)
+            .count(),
+        2
+    );
+    assert!(
+        launches_10
+            .iter()
+            .all(|l| l.name != hc_cuda::DOWN_W8A16_REPACKED_N24_SK5_KERNEL)
+    );
+    sk5_exec.commit(req, 9).unwrap();
+
+    // Standalone --qwen-hc-combine-160 (without v5/sk5): 0 B VRAM delta and replaces combine_norm.
+    let mut c160_exec = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            qwen_hc_cuda_v5: false,
+            qwen_hc_combine_160: true,
+            ..base_v5_opts
+        },
+    )
+    .unwrap();
+    let req_c = c160_exec.acquire().unwrap();
+    c160_exec.initialize_fresh(req_c).unwrap();
+    mock::clear_launches();
+    let _ = c160_exec
+        .bench_step_generation(&[decode(req_c, 4)])
+        .unwrap();
+    let launches_c = mock::launches();
+    assert_eq!(
+        launches_c
+            .iter()
+            .filter(|l| l.name == hc_cuda::COMBINE_NORM_160_KERNEL)
+            .count(),
+        2
+    );
+    assert!(
+        launches_c
+            .iter()
+            .all(|l| l.name != hc_cuda::COMBINE_NORM_KERNEL)
+    );
+    c160_exec.commit(req_c, 3).unwrap();
+}
+
+#[test]
+fn wave_v2a_gdn_linear_conv_window_commit_lifecycle() {
+    use crate::executor::tree_spec::{MtpTreeConfig, MtpTreeTopology, TreeSpec};
+
+    mock::reset();
+    let ctx = context();
+    let k8_layer0 = kernels_with_k8();
+    let gdn_dir = Directory::new();
+    gdn_cuda::write_mock_pack_with_tree(&gdn_dir.0);
+    let qsa_cuda_dir = Directory::new();
+    qsa_cuda::write_mock_pack_with_tree(&qsa_cuda_dir.0);
+    let qsa_triton = qsa_kernels();
+    let pkg = hybrid_package_through(3, false);
+    let embed_dir = embedding_directory();
+
+    let base_opts = ExecutorOptions {
+        slots: Some(4),
+        max_decode_tokens: Some(8),
+        c1_shared_recurrent_k8: true,
+        pipeline_payload: true,
+        fast_commit: true,
+        gdn_kernels: GdnKernels::CudaWarp,
+        gdn_decode_fast: true,
+        gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+        qsa_kernels: Some(qsa_triton.0.clone()),
+        qsa_cuda_select: true,
+        qsa_cuda_kernels: Some(qsa_cuda_dir.0.clone()),
+        max_context: Some(8192),
+        mtp_tree: MtpTreeConfig {
+            enabled: true,
+            topology: MtpTreeTopology::DeepAsym,
+            branch_threshold: 0.80,
+            ..MtpTreeConfig::default()
+        },
+        ..ple_options(&pkg, &embed_dir)
+    };
+
+    // Validation: requires --gdn-decode-fast.
+    let err = load_range(
+        &ctx,
+        &pkg,
+        &k8_layer0,
+        &ExecutorOptions {
+            gdn_decode_fast: false,
+            gdn_linear_conv_window_commit: true,
+            ..base_opts.clone()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("--gdn-decode-fast"), "{err}");
+
+    // 0 B VRAM delta vs baseline.
+    let baseline = load_range(&ctx, &pkg, &k8_layer0, &base_opts).unwrap();
+    let mut exec = load_range(
+        &ctx,
+        &pkg,
+        &k8_layer0,
+        &ExecutorOptions {
+            gdn_linear_conv_window_commit: true,
+            ..base_opts
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        exec.footprint().total(),
+        baseline.footprint().total(),
+        "--gdn-linear-conv-window-commit must have exact 0 B VRAM delta"
+    );
+
+    let req0 = exec.acquire().unwrap();
+    exec.initialize_fresh(req0).unwrap();
+    assert_eq!(exec.slots[req0.slot_index()].conv_offset, 0);
+
+    // 1. Multi-round linear decode (T<=5): snapshot_ptr == 0, conv_accepted tracks conv_offset + 1,
+    //    and commit_many launches ZERO gdn_batch_commit_restore_cuda / gdn_restore_conv kernels!
+    for (round, (expected_offset, accept)) in [(0usize, 3usize), (3, 4), (4, 1)].iter().enumerate()
+    {
+        mock::clear_launches();
+        let _ = exec.bench_step_generation(&[decode(req0, 5)]).unwrap();
+        assert_eq!(
+            exec.staging.conv_accepted.as_slice().unwrap()[0],
+            (*expected_offset + 1) as i32,
+            "round {round}: conv_accepted must be conv_offset + 1"
+        );
+        let conv_launches: Vec<_> = mock::launches()
+            .into_iter()
+            .filter(|l| l.name == gdn_cuda::CONV_PREPARE_BA_K8_KERNEL)
+            .collect();
+        assert_eq!(
+            conv_launches.len(),
+            3,
+            "3 GDN layers in hybrid_package_through(3)"
+        );
+        for l in &conv_launches {
+            assert_eq!(
+                l.arguments[6], 0,
+                "round {round}: linear T<=5 decode must pass snapshot_ptr = nullptr"
+            );
+        }
+        assert!(exec.slots[req0.slot_index()].used_conv_window_commit);
+
+        mock::clear_launches();
+        exec.commit(req0, *accept).unwrap();
+        let commit_launches = mock::launches();
+        assert!(
+            commit_launches.iter().all(|l| {
+                l.name != gdn_cuda::BATCH_COMMIT_RESTORE_KERNEL
+                    && l.name != "gdn_restore_conv"
+                    && l.name != "gdn_restore_conv_k8"
+            }),
+            "round {round}: linear window commit must skip conv restore launches"
+        );
+        assert_eq!(exec.slots[req0.slot_index()].conv_offset, *accept);
+        assert!(!exec.slots[req0.slot_index()].used_conv_window_commit);
+    }
+
+    // 2. Abort preserves slot.conv_offset (currently 1) and clears used_conv_window_commit.
+    exec.slots[req0.slot_index()]
+        .begin_step(StepKind::GenerationDecode)
+        .unwrap();
+    exec.slots[req0.slot_index()].used_conv_window_commit = true;
+    exec.slots[req0.slot_index()].abort_step().unwrap();
+    assert_eq!(exec.slots[req0.slot_index()].conv_offset, 1);
+    assert!(!exec.slots[req0.slot_index()].used_conv_window_commit);
+
+    // 3. fork() copies conv_offset cleanly to the child slot.
+    let req1 = exec.fork(req0).unwrap();
+    assert_eq!(
+        exec.slots[req1.slot_index()].conv_offset,
+        1,
+        "fork() must copy conv_offset"
+    );
+    mock::clear_launches();
+    let _ = exec.bench_step_generation(&[decode(req1, 4)]).unwrap();
+    assert_eq!(exec.staging.conv_accepted.as_slice().unwrap()[0], 2);
+    exec.commit(req1, 2).unwrap();
+    assert_eq!(exec.slots[req1.slot_index()].conv_offset, 2);
+    exec.release(req1).unwrap();
+
+    // 4. Linear -> Tree -> Linear transition:
+    //    Tree verify keeps non-null snapshot_ptr, reads conv_offset + 1, commit_tree restores
+    //    into conv[0..3] and resets conv_offset = 0, then next linear step starts at conv_accepted=1.
+    let tree = TreeSpec::preset(MtpTreeTopology::DeepAsym);
+    let tree_req = DecodeRequest {
+        request: req0,
+        tokens_bf16: vec![0u16; tree.len * HC_WIDTH],
+        token_ids: vec![1, 2, 3, 4, 5, 6, 7, 0],
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    };
+    mock::clear_launches();
+    let _ = exec.step_generation_tree_timed(tree_req, tree).unwrap();
+    assert_eq!(
+        exec.staging.conv_accepted.as_slice().unwrap()[0],
+        2,
+        "tree step must read existing conv_offset + 1"
+    );
+    assert!(!exec.slots[req0.slot_index()].used_conv_window_commit);
+    exec.commit_tree(req0, &[0, 1, 2], false).unwrap();
+    assert_eq!(
+        exec.slots[req0.slot_index()].conv_offset,
+        0,
+        "commit_tree must reset conv_offset to 0"
+    );
+
+    mock::clear_launches();
+    let _ = exec.bench_step_generation(&[decode(req0, 5)]).unwrap();
+    assert_eq!(exec.staging.conv_accepted.as_slice().unwrap()[0], 1);
+    for l in mock::launches()
+        .iter()
+        .filter(|l| l.name == gdn_cuda::CONV_PREPARE_BA_K8_KERNEL)
+    {
+        assert_eq!(l.arguments[6], 0);
+    }
+    exec.commit(req0, 3).unwrap();
+    assert_eq!(exec.slots[req0.slot_index()].conv_offset, 3);
+
+    // 5. k > 4 (token_count = 7 > 5) fallback: passes non-null snapshot_ptr, runs restore on commit,
+    //    and resets conv_offset = 0.
+    mock::clear_launches();
+    let _ = exec.bench_step_generation(&[decode(req0, 7)]).unwrap();
+    assert_eq!(exec.staging.conv_accepted.as_slice().unwrap()[0], 4);
+    assert!(!exec.slots[req0.slot_index()].used_conv_window_commit);
+    let k7_conv: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name == gdn_cuda::CONV_PREPARE_BA_K8_KERNEL)
+        .collect();
+    assert_eq!(k7_conv.len(), 3);
+    for l in &k7_conv {
+        assert_ne!(
+            l.arguments[6], 0,
+            "T=7 > 5 fallback must pass non-null snapshot_ptr"
+        );
+    }
+    mock::clear_launches();
+    exec.commit(req0, 6).unwrap();
+    assert!(
+        mock::launches()
+            .iter()
+            .any(|l| l.name == gdn_cuda::BATCH_COMMIT_RESTORE_KERNEL),
+        "T=7 > 5 commit must run gdn_batch_commit_restore_cuda"
+    );
+    assert_eq!(
+        exec.slots[req0.slot_index()].conv_offset,
+        0,
+        "T=7 > 5 restore commit must reset conv_offset to 0"
+    );
+    exec.release(req0).unwrap();
 }
 mod parallel_qsa;
 mod sampling;

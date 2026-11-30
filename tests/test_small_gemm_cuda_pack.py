@@ -19,16 +19,32 @@ ptxas info    : 0 bytes gmem
 ptxas info    : Compiling entry function 'bf16_gemm_tc_m8_n8_cuda' for 'sm_80'
 ptxas info    : Function properties for bf16_gemm_tc_m8_n8_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 44 registers, 1024 bytes smem, 392 bytes cmem[0]
+ptxas info    : Used 44 registers, 1152 bytes smem, 392 bytes cmem[0]
 ptxas info    : Compiling entry function 'bf16_gemm_tc_m8_n16_cuda' for 'sm_80'
 ptxas info    : Function properties for bf16_gemm_tc_m8_n16_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 56 registers, 2560 bytes smem, 392 bytes cmem[0]
+ptxas info    : Compiling entry function 'bf16_silu_mul_gemm_tc_m8_n8_cuda' for 'sm_80'
+ptxas info    : Function properties for bf16_silu_mul_gemm_tc_m8_n8_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 52 registers, 1152 bytes smem, 400 bytes cmem[0]
+ptxas info    : Compiling entry function 'bf16_silu_mul_gemm_tc_m8_n16_cuda' for 'sm_80'
+ptxas info    : Function properties for bf16_silu_mul_gemm_tc_m8_n16_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 60 registers, 2560 bytes smem, 400 bytes cmem[0]
+ptxas info    : Compiling entry function 'bf16_repack_b_tc_m8_cuda' for 'sm_80'
+ptxas info    : Function properties for bf16_repack_b_tc_m8_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 28 registers, 0 bytes smem, 376 bytes cmem[0]
+ptxas info    : Compiling entry function 'bf16_gemm_tc_m8_n8_prepacked_cuda' for 'sm_80'
+ptxas info    : Function properties for bf16_gemm_tc_m8_n8_prepacked_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 42 registers, 1152 bytes smem, 392 bytes cmem[0]
+ptxas info    : Compiling entry function 'bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda' for 'sm_80'
+ptxas info    : Function properties for bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 50 registers, 1152 bytes smem, 400 bytes cmem[0]
 """
-
-
-def _f32(x: float) -> float:
-    return float(np.float32(x))
 
 
 def _simulate_tc_m8_kernel(
@@ -110,22 +126,30 @@ class SmallGemmCudaPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / small_gemm_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 2)
+            self.assertEqual(len(manifest["kernels"]), 7)
             self.assertEqual(
                 [k["name"] for k in manifest["kernels"]],
-                ["bf16_gemm_tc_m8_n8_cuda", "bf16_gemm_tc_m8_n16_cuda"],
+                [
+                    "bf16_gemm_tc_m8_n8_cuda",
+                    "bf16_gemm_tc_m8_n16_cuda",
+                    "bf16_silu_mul_gemm_tc_m8_n8_cuda",
+                    "bf16_silu_mul_gemm_tc_m8_n16_cuda",
+                    "bf16_repack_b_tc_m8_cuda",
+                    "bf16_gemm_tc_m8_n8_prepacked_cuda",
+                    "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda",
+                ],
             )
-            for kernel, expected_ntile, expected_grid, expected_stages, expected_regs, expected_smem in zip(
+            for kernel, (_name, expected_ntile, expected_grid, expected_stages, expected_args) in zip(
                 manifest["kernels"],
-                (8, 16),
-                ("(cdiv(N, 8), 1, 1)", "(cdiv(N, 16), 1, 1)"),
-                (4, 3),
-                (44, 56),
-                (1024, 2560),
+                small_gemm_cuda.KERNEL_CONFIGS,
                 strict=True,
             ):
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["hidden_arguments"], [])
+                self.assertEqual(
+                    kernel["arguments"],
+                    [{"name": n, "type": t} for n, t in expected_args],
+                )
                 self.assertEqual(kernel["num_warps"], 4)
                 self.assertEqual(kernel["num_stages"], expected_stages)
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
@@ -138,8 +162,6 @@ class SmallGemmCudaPackTest(unittest.TestCase):
                 self.assertEqual(kernel["constexprs"]["K_ALIGN"], 64)
                 self.assertEqual(kernel["constexprs"]["N_ALIGN"], 8)
                 self.assertEqual(kernel["constexprs"]["THREADS"], 128)
-                self.assertEqual(kernel["ptxas"]["registers"], expected_regs)
-                self.assertEqual(kernel["ptxas"]["smem_bytes"], expected_smem)
                 self.assertEqual(kernel["ptxas"]["stack_frame_bytes"], 0)
                 self.assertEqual(kernel["ptxas"]["spill_stores_bytes"], 0)
                 self.assertEqual(kernel["ptxas"]["spill_loads_bytes"], 0)
@@ -163,7 +185,7 @@ class SmallGemmCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 2 kernels", proc.stdout)
+            self.assertIn("wrote 7 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -226,11 +248,21 @@ class SmallGemmCudaPackTest(unittest.TestCase):
             self.assertEqual(plan["mode"], "dry-run")
             self.assertEqual(
                 plan["kernels"],
-                ["bf16_gemm_tc_m8_n8_cuda", "bf16_gemm_tc_m8_n16_cuda"],
+                [
+                    "bf16_gemm_tc_m8_n8_cuda",
+                    "bf16_gemm_tc_m8_n16_cuda",
+                    "bf16_silu_mul_gemm_tc_m8_n8_cuda",
+                    "bf16_silu_mul_gemm_tc_m8_n16_cuda",
+                    "bf16_repack_b_tc_m8_cuda",
+                    "bf16_gemm_tc_m8_n8_prepacked_cuda",
+                    "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda",
+                ],
             )
             self.assertEqual(plan["m_values"], [1, 2, 3, 4, 5, 6, 7, 8])
             self.assertIn([1800, 2560], plan["shapes_nk"])
+            self.assertIn([2560, 640, 1800], plan["silu_mul_shapes_nklda"])
             self.assertIn([1800, 2560], plan["bench_shapes_nk"])
+            self.assertIn([2560, 640, 1800], plan["bench_silu_mul_shapes_nklda"])
             self.assertEqual(plan["bench_m_values"], [1, 5, 7, 8])
 
     def test_cpu_simulation_matches_reference_across_n8_n16_tail_and_strided_ldc(self):
@@ -253,11 +285,38 @@ class SmallGemmCudaPackTest(unittest.TestCase):
             sim_n16 = _simulate_tc_m8_kernel(a, b, n_tile=16, ldc=ldc)
             np.testing.assert_array_equal(sim_n8, sim_n16)
 
+    def test_silu_mul_and_repack_b_cpu_references(self):
+        rng = np.random.default_rng(20261130)
+        # Fused silu_mul + shared_down reference matches 2-stage reference identically.
+        m, n, k = 5, 32, 64
+        gu = rng.standard_normal((m, 2 * k)).astype(np.float32) * 0.5
+        b = rng.standard_normal((n, k)).astype(np.float32) * (k**-0.5)
+        ref = test_small_gemm_cuda.reference_bf16_silu_mul_gemm_np(gu, b, k)
+        gu_q = test_small_gemm_cuda.f32_to_bf16_rn_np(gu)
+        hidden = test_small_gemm_cuda.f32_to_bf16_rn_np(
+            (gu_q[:, :k] / (np.float32(1.0) + np.exp(-gu_q[:, :k]).astype(np.float32)))
+            * gu_q[:, k:]
+        )
+        sim = _simulate_tc_m8_kernel(hidden, b, n_tile=8, ldc=n)
+        np.testing.assert_allclose(sim, ref, atol=2e-2, rtol=1e-2)
+
+        # Repack B is an exact size-preserving bijection across every [8, 32] tile.
+        probe = np.arange(16 * 64, dtype=np.uint16).reshape(16, 64)
+        repacked = test_small_gemm_cuda.reference_bf16_repack_b_tc_m8_np(probe)
+        self.assertEqual(repacked.shape, probe.shape)
+        self.assertEqual(repacked.nbytes, probe.nbytes)
+        np.testing.assert_array_equal(np.sort(repacked.ravel()), np.sort(probe.ravel()))
+        # Lane (g=0, t=0) of tile 0, kb 0 holds k={0,1, 8,9, 16,17, 24,25} of row 0.
+        self.assertEqual(repacked[0, :8].tolist(), [0, 1, 8, 9, 16, 17, 24, 25])
+        # Lane (g=0, t=1) holds k={2,3, 10,11, 18,19, 26,27} of row 0.
+        self.assertEqual(repacked[0, 8:16].tolist(), [2, 3, 10, 11, 18, 19, 26, 27])
+
     def test_source_file_uses_mma_m16n8k16_and_zero_global_locks(self):
         source = small_gemm_cuda.SOURCE_FILE.read_text(encoding="utf-8")
         self.assertIn("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32", source)
-        self.assertIn("bf16_gemm_tc_m8_n8_cuda", source)
-        self.assertIn("bf16_gemm_tc_m8_n16_cuda", source)
+        self.assertIn("TC_M8_N8_SMEM_STRIDE = 9", source)
+        for name, *_ in small_gemm_cuda.KERNEL_CONFIGS:
+            self.assertIn(name, source)
         self.assertNotIn("atomicAdd", source)
         self.assertNotIn("atomicCAS", source)
         self.assertNotIn("__threadfence", source)

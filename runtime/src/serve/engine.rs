@@ -519,6 +519,8 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-hc-cuda-max-m N       max flattened tokens M in 1..=64 using fused hc_down/hc_up CUDA kernels (default 16; 17..=64 uses Wave P3 v6 m64 kernels and requires --qwen-hc-cuda w8a16 --qwen-hc-cuda-v5)\n\
  --qwen-hc-up-repacked        Wave Q26-up opt-in load-time MMA repack for W8A16 hc_up (requires --qwen-hc-cuda w8a16; 0 B extra steady-state VRAM; default off)\n\
  --qwen-hc-cuda-v5            Wave D6/D11a opt-in stream-fused combine_norm+hc_down (M<=5) + in-place repacked W_down_q (M=6..16) + vectorized hc_up_v2 (M<=8) (requires --qwen-hc-cuda w8a16; 0 B extra steady-state VRAM; default off)\n\
+ --qwen-hc-down-n24-sk5       Wave V2A opt-in N_TILE=24 SPLIT_K=5 (70 CTAs) W8A16 repacked hc_down + 160-thread hc_combine_norm_160 for M<=8 (requires --qwen-hc-cuda w8a16 --qwen-hc-cuda-v5; 0 B extra VRAM; default off)\n\
+ --qwen-hc-combine-160        Wave V2A opt-in 160-thread zero-divergence hc_combine_norm_160_cuda (requires --qwen-hc-cuda bf16|w8a16; 0 B extra VRAM; default off)\n\
  --qwen-hc-gated-mix-cuda     Wave P5b opt-in vectorized uint4 SM80 CUDA hc_gated_mix_chunks_cuda for prefill M>qwen_hc_cuda_max_m (requires --qwen-hc-cuda bf16|w8a16; 0 B extra VRAM; default off)\n\
  --qwen-prefill-last-logits   compute Qwen prefill lm_head/argmax only on final chunk's last row per request (opt-in; default off)\n\
  --qwen-skip-prefill-final-hc Wave P3 opt-in skipping wasted FinalHC mixer on non-final prefill chunks (preserving Rank-1 hc_combine for MTP target_multi) and slicing FinalHC to last rows on final prefill chunks (requires --qwen-prefill-last-logits; 0 B extra VRAM; default off)\n\
@@ -526,6 +528,9 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-skinny-bf16 off|scalar|tc-reg|auto  opt-in skinny-M SM80 BF16 GEMM kernels for Qwen decode (requires --gemm cublas; default off)\n\
  --qwen-skinny-bf16-kernels DIR  inkling_ops_cuda directory containing bf16_gemm_skinny/tc_reg cubins\n\
  --qwen-fused-mlp-tc          Wave D7 (Q47) opt-in zero-global-split-K SM80 Tensor-Core BF16 GEMM for fused_mlp ([1800, 2560] at M=1..8; requires --small-gemm fused and --gemm cublas; 0 B extra VRAM; default off)\n\
+ --qwen-fused-shared-down     Wave V2A opt-in fused silu_and_mul+shared_down SM80 TC BF16 kernel for M=1..8 [2560, 640] (requires --gemm cublas; 0 B extra VRAM; default off)\n\
+ --small-gemm-prepack-b       Wave V2A opt-in load-time tile-major MMA prepack of small_gemm_cuda BF16 weights into dedicated pre-accounted VRAM (requires --qwen-fused-mlp-tc or --qwen-fused-shared-down; default off)\n\
+ --gdn-linear-conv-window-commit  Wave V2A opt-in O(1) sliding-window commit for linear GDN decode (T<=5, snapshot_ptr=nullptr, skips conv restore; requires --gdn-decode-fast; 0 B extra VRAM; default off)\n\
  --small-gemm-cuda-kernels DIR  build_kernels.py --set small_gemm_cuda output (defaults to sibling small_gemm_cuda)\n\
  --int8-projections LIST      opt-in load-time W8A16 dense Marlin quantization for Qwen families (gdn_out,shared,qsa,hc,ple,lm_head,all; requires --w8a16-backend marlin)\n\
  --int8-projections-replace   drop quantized BF16 originals and serve all M via wide Marlin dense tiles (requires --int8-projections and --marlin-dense-tiles wide)\n\
@@ -593,6 +598,7 @@ impl EngineConfig {
             "--gdn-decode-fast" => self.options.gdn_decode_fast = true,
             "--gdn-fused-norm" => self.options.gdn_fused_norm = true,
             "--gdn-delta-replay" => self.options.gdn_delta_replay = true,
+            "--gdn-linear-conv-window-commit" => self.options.gdn_linear_conv_window_commit = true,
             "--gdn-prefill-conv-fused" => self.options.gdn_prefill_conv_fused = true,
             "--gdn-prefill-norm-cuda" => self.options.gdn_prefill_norm_cuda = true,
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
@@ -640,6 +646,8 @@ impl EngineConfig {
             "--qwen-fast-moe-align-decode" => self.options.qwen_fast_moe_align_decode = true,
             "--qwen-fused-router-align" => self.options.qwen_fused_router_align = true,
             "--qwen-fused-mlp-tc" => self.options.qwen_fused_mlp_tc = true,
+            "--qwen-fused-shared-down" => self.options.qwen_fused_shared_down = true,
+            "--small-gemm-prepack-b" => self.options.small_gemm_prepack_b = true,
             "--qwen-router-align-v2" => self.options.qwen_router_align_v2 = true,
             "--qwen-moe-reduce-v2-all-m" => self.options.qwen_moe_reduce_v2_all_m = true,
             "--qwen-moe-reduce-v3" => self.options.qwen_moe_reduce_v3 = true,
@@ -653,6 +661,8 @@ impl EngineConfig {
             "--qwen-moe-dp-v2" => self.options.qwen_moe_dp_v2 = true,
             "--qwen-hc-up-repacked" => self.options.qwen_hc_up_repacked = true,
             "--qwen-hc-cuda-v5" => self.options.qwen_hc_cuda_v5 = true,
+            "--qwen-hc-down-n24-sk5" => self.options.qwen_hc_down_n24_sk5 = true,
+            "--qwen-hc-combine-160" => self.options.qwen_hc_combine_160 = true,
             "--qwen-hc-gated-mix-cuda" => self.options.qwen_hc_gated_mix_cuda = true,
             "--qwen-prefill-last-logits" => self.options.qwen_prefill_last_logits = true,
             "--qwen-skip-prefill-final-hc" => self.options.qwen_skip_prefill_final_hc = true,
@@ -1841,6 +1851,17 @@ impl EngineConfig {
         if self.options.qwen_hc_cuda_v5 && !self.options.qwen_hc_cuda.uses_w8a16() {
             return Err("--qwen-hc-cuda-v5 requires --qwen-hc-cuda w8a16".to_owned());
         }
+        if self.options.qwen_hc_combine_160 && !self.options.qwen_hc_cuda.is_enabled() {
+            return Err("--qwen-hc-combine-160 requires --qwen-hc-cuda bf16 or w8a16".to_owned());
+        }
+        if self.options.qwen_hc_down_n24_sk5
+            && (!self.options.qwen_hc_cuda.uses_w8a16() || !self.options.qwen_hc_cuda_v5)
+        {
+            return Err(
+                "--qwen-hc-down-n24-sk5 requires --qwen-hc-cuda w8a16 and --qwen-hc-cuda-v5"
+                    .to_owned(),
+            );
+        }
         if self.options.qwen_hc_gated_mix_cuda && !self.options.qwen_hc_cuda.is_enabled() {
             return Err(
                 "--qwen-hc-gated-mix-cuda requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
@@ -1868,8 +1889,14 @@ impl EngineConfig {
         {
             return Err("--qwen-skinny-bf16-kernels requires --qwen-skinny-bf16".to_owned());
         }
-        if !self.options.qwen_fused_mlp_tc && self.options.small_gemm_cuda_kernels.is_some() {
-            return Err("--small-gemm-cuda-kernels requires --qwen-fused-mlp-tc".to_owned());
+        if !self.options.qwen_fused_mlp_tc
+            && !self.options.qwen_fused_shared_down
+            && self.options.small_gemm_cuda_kernels.is_some()
+        {
+            return Err(
+                "--small-gemm-cuda-kernels requires --qwen-fused-mlp-tc or --qwen-fused-shared-down"
+                    .to_owned(),
+            );
         }
         if self.options.qwen_fused_mlp_tc {
             if inkling2 {
@@ -1899,6 +1926,44 @@ impl EngineConfig {
                     "--qwen-fused-mlp-tc conflicts with --gemm-triton-ops router/shared".to_owned(),
                 );
             }
+        }
+        if self.options.qwen_fused_shared_down {
+            if inkling2 {
+                return Err("--qwen-fused-shared-down is for Qwen packages".to_owned());
+            }
+            if !matches!(self.options.gemm, GemmBackend::Cublas { .. }) {
+                return Err("--qwen-fused-shared-down requires --gemm cublas".to_owned());
+            }
+            if self.options.shared_int8 {
+                return Err("--qwen-fused-shared-down conflicts with --shared-int8".to_owned());
+            }
+            if self
+                .options
+                .int8_projections
+                .contains(&Int8ProjectionFamily::Shared)
+            {
+                return Err(
+                    "--qwen-fused-shared-down conflicts with --int8-projections shared".to_owned(),
+                );
+            }
+            if self
+                .options
+                .gemm_triton_families
+                .contains(&GemmFamily::SharedExpert)
+            {
+                return Err(
+                    "--qwen-fused-shared-down conflicts with --gemm-triton-ops shared".to_owned(),
+                );
+            }
+        }
+        if self.options.small_gemm_prepack_b
+            && !self.options.qwen_fused_mlp_tc
+            && !self.options.qwen_fused_shared_down
+        {
+            return Err(
+                "--small-gemm-prepack-b requires --qwen-fused-mlp-tc or --qwen-fused-shared-down"
+                    .to_owned(),
+            );
         }
         if !self.options.marlin_dense_fast_decode
             && self.options.marlin_dense_decode_config.is_some()
@@ -2025,6 +2090,9 @@ impl EngineConfig {
         }
         if self.options.gdn_fused_norm && !self.options.gdn_decode_fast {
             return Err("--gdn-fused-norm requires --gdn-decode-fast".to_owned());
+        }
+        if self.options.gdn_linear_conv_window_commit && !self.options.gdn_decode_fast {
+            return Err("--gdn-linear-conv-window-commit requires --gdn-decode-fast".to_owned());
         }
         if self.options.gdn_delta_replay
             && !matches!(
@@ -2947,6 +3015,7 @@ fn mtp_drafter_options(
         fast_ple_stage: false,
         fast_gpu_embed_ple_upload: false,
         gdn_delta_replay: false,
+        gdn_linear_conv_window_commit: false,
         fast_presence_topk20: false,
         fast_batch_topk: false,
         pp_peer_double_buffer: false,
@@ -2956,8 +3025,12 @@ fn mtp_drafter_options(
         qwen_hc_cuda_max_m: config.options.qwen_hc_cuda_max_m,
         qwen_hc_up_repacked: config.options.qwen_hc_up_repacked,
         qwen_hc_cuda_v5: config.options.qwen_hc_cuda_v5,
+        qwen_hc_down_n24_sk5: config.options.qwen_hc_down_n24_sk5,
+        qwen_hc_combine_160: config.options.qwen_hc_combine_160,
         qwen_hc_gated_mix_cuda: config.options.qwen_hc_gated_mix_cuda,
         qwen_fused_mlp_tc: config.options.qwen_fused_mlp_tc,
+        qwen_fused_shared_down: config.options.qwen_fused_shared_down,
+        small_gemm_prepack_b: config.options.small_gemm_prepack_b,
         small_gemm_cuda_kernels: config.options.small_gemm_cuda_kernels.clone(),
         mtp_fc_w8a16: config.options.mtp_fc_w8a16,
         mtp_fc_overlap: config.options.mtp_fc_overlap,
@@ -20454,5 +20527,95 @@ mod tests {
         assert!(drafter_opts.mtp_prefill_cache_only);
         assert!(drafter_opts.mtp_tree.single_graph);
         assert!(drafter_opts.mtp_tree.deep_sampled);
+    }
+
+    #[test]
+    fn wave_v2a_flags_default_off_validate_and_propagate() {
+        let parse = |args: &[&str]| {
+            let mut config = EngineConfig::default();
+            let mut iter = args.iter().map(|s| (*s).to_owned());
+            while let Some(arg) = iter.next() {
+                assert!(config.apply(&arg, &mut iter)?, "unrecognized {arg}");
+            }
+            config.finish()?;
+            Ok::<_, String>(config)
+        };
+
+        let default = parse(&[]).unwrap();
+        assert!(!default.options.qwen_fused_shared_down);
+        assert!(!default.options.small_gemm_prepack_b);
+        assert!(!default.options.qwen_hc_down_n24_sk5);
+        assert!(!default.options.qwen_hc_combine_160);
+        assert!(!default.options.gdn_linear_conv_window_commit);
+        for flag in [
+            "--qwen-fused-shared-down",
+            "--small-gemm-prepack-b",
+            "--qwen-hc-down-n24-sk5",
+            "--qwen-hc-combine-160",
+            "--gdn-linear-conv-window-commit",
+        ] {
+            assert!(ENGINE_USAGE.contains(flag), "ENGINE_USAGE missing {flag}");
+        }
+
+        assert!(parse(&["--qwen-fused-shared-down"]).is_err());
+        assert!(
+            parse(&[
+                "--gemm",
+                "cublas",
+                "--shared-int8",
+                "--qwen-fused-shared-down"
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--small-gemm-prepack-b"]).is_err());
+        assert!(parse(&["--qwen-hc-combine-160"]).is_err());
+        assert!(parse(&["--qwen-hc-down-n24-sk5"]).is_err());
+        assert!(
+            parse(&[
+                "--hc-kernels",
+                "fused-exact",
+                "--qwen-hc-cuda",
+                "w8a16",
+                "--qwen-hc-down-n24-sk5",
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--gdn-linear-conv-window-commit"]).is_err());
+
+        let full = parse(&[
+            "--gemm",
+            "cublas",
+            "--small-gemm",
+            "fused",
+            "--qwen-fused-mlp-tc",
+            "--qwen-fused-shared-down",
+            "--small-gemm-prepack-b",
+            "--small-gemm-cuda-kernels",
+            "small_gemm_cuda",
+            "--hc-kernels",
+            "fused-exact",
+            "--qwen-hc-cuda",
+            "w8a16",
+            "--qwen-hc-cuda-v5",
+            "--qwen-hc-down-n24-sk5",
+            "--qwen-hc-combine-160",
+            "--gdn-kernels",
+            "cuda-chunk",
+            "--gdn-decode-fast",
+            "--gdn-linear-conv-window-commit",
+        ])
+        .unwrap();
+        assert!(full.options.qwen_fused_shared_down);
+        assert!(full.options.small_gemm_prepack_b);
+        assert!(full.options.qwen_hc_down_n24_sk5);
+        assert!(full.options.qwen_hc_combine_160);
+        assert!(full.options.gdn_linear_conv_window_commit);
+
+        let drafter = mtp_drafter_options(&full, None, None, true);
+        assert!(drafter.qwen_fused_shared_down);
+        assert!(drafter.small_gemm_prepack_b);
+        assert!(drafter.qwen_hc_down_n24_sk5);
+        assert!(drafter.qwen_hc_combine_160);
+        assert!(!drafter.gdn_linear_conv_window_commit);
     }
 }

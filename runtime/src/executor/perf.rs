@@ -79,14 +79,19 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "silu_and_mul"
         | "silu_and_mul_strided_bf16"
         | "moe_reduce_shared_gate_strided_bf16"
-        | "moe_reduce_shared_gate_strided_bf16_v2" => "moe",
+        | "moe_reduce_shared_gate_strided_bf16_v2"
+        | super::small_gemm_cuda::TC_M8_SILU_MUL_N8_KERNEL
+        | super::small_gemm_cuda::TC_M8_SILU_MUL_N16_KERNEL
+        | super::small_gemm_cuda::TC_M8_SILU_MUL_N8_PREPACKED_KERNEL => "moe",
         name if name.starts_with("marlin_nvfp4_fast_") => "moe",
         "router_top10"
         | "router_top10_cuda"
         | "router_top10_align8_fused_e512_k10"
         | "router_top10_align8_m8_v2_e512_k10"
         | super::small_gemm_cuda::TC_M8_N8_KERNEL
-        | super::small_gemm_cuda::TC_M8_N16_KERNEL => "router",
+        | super::small_gemm_cuda::TC_M8_N16_KERNEL
+        | super::small_gemm_cuda::TC_M8_N8_PREPACKED_KERNEL
+        | super::small_gemm_cuda::TC_M8_REPACK_B_KERNEL => "router",
         "gdn_conv_history"
         | "gdn_conv_history_k8"
         | "causal_conv1d_update"
@@ -158,6 +163,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "hc_gated_mix_chunks"
         | "split_hc_down_bf16"
         | super::hc_cuda::COMBINE_NORM_KERNEL
+        | super::hc_cuda::COMBINE_NORM_160_KERNEL
         | super::hc_cuda::DOWN_BF16_FUSED_KERNEL
         | super::hc_cuda::DOWN_W8A16_FUSED_KERNEL
         | super::hc_cuda::UP_GATED_MIX_BF16_KERNEL
@@ -167,6 +173,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::hc_cuda::REPACK_DOWN_W8A16_KERNEL
         | super::hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL
         | super::hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL
+        | super::hc_cuda::DOWN_W8A16_REPACKED_N24_SK5_KERNEL
         | super::hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL
         | super::hc_cuda::DOWN_W8A16_REPACKED_FUSED_M64_KERNEL
         | super::hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M64_KERNEL

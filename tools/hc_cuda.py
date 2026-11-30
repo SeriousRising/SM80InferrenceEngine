@@ -23,8 +23,11 @@ HC_MAX_M = 16
 HC_V5_MAX_M = 8
 HC_M64_MAX_M = 64
 HC_SPLIT_K = 4
+HC_DOWN_SK5 = 5
 HC_DOWN_K_ALIGN = 64
 HC_DOWN_REPACKED_K_ALIGN = 256
+HC_DOWN_SK5_K_ALIGN = 320
+HC_COMBINE_160_THREADS = 160
 HC_DOWN_N_TILE = 8
 HC_DOWN_V5_N_TILE = 24
 HC_DOWN_MAX_N = 336
@@ -383,6 +386,52 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
             "BK": 32,
             "THREADS": 128,
         },
+    ),
+    (
+        "hc_down_w8a16_repacked_n24_sk5_cuda",
+        [
+            ("x", "*bf16"),
+            ("w_q_repacked", "*i8"),
+            ("w_scales", "*fp32"),
+            ("lowrank_out", "*bf16"),
+            ("injection_out", "*bf16"),
+            ("partials", "*fp32"),
+            ("split_counters", "*u32"),
+            ("m", "i32"),
+            ("n", "i32"),
+            ("k", "i32"),
+        ],
+        8,
+        0,
+        "(cdiv(N, 24), 5, 1)",
+        {
+            "R": HC_R,
+            "HC": HC_STREAMS,
+            "MAX_M": HC_V5_MAX_M,
+            "N_TILE": HC_DOWN_V5_N_TILE,
+            "SPLIT_K": HC_DOWN_SK5,
+            "K_ALIGN": HC_DOWN_SK5_K_ALIGN,
+            "THREADS": 256,
+        },
+    ),
+    (
+        "hc_combine_norm_160_cuda",
+        [
+            ("streams", "*bf16"),
+            ("block", "*bf16"),
+            ("injection", "*bf16"),
+            ("has_pending", "*i32"),
+            ("weight", "*bf16"),
+            ("combined_out", "*bf16"),
+            ("normed_out", "*bf16"),
+            ("combine", "i32"),
+            ("eps", "fp32"),
+            ("tokens", "i32"),
+        ],
+        5,
+        0,
+        "(M, 4, 1)",
+        {"H": HC_H, "HC": HC_STREAMS, "THREADS": HC_COMBINE_160_THREADS},
     ),
 ]
 

@@ -180,6 +180,14 @@ PENALIZED_BATCH_TOPK20_CASES = [
     {"name": "penalized_batch_m20_ties_mixed", "m": 20, "v": 248320, "splits": 4, "special": "ties"},
     {"name": "penalized_batch_m20_nan_mixed", "m": 20, "v": 248320, "splits": 4, "special": "nan"},
     {"name": "penalized_batch_m20_ascending_stress", "m": 20, "v": 248320, "splits": 4, "special": "ascending"},
+    {"name": "penalized_batch_m4_s64_tail_v248317", "m": 4, "v": 248317, "splits": 64, "special": "normal"},
+]
+
+PENALIZED_TREE_TOPK20_CASES = [
+    {"name": "penalized_tree_m8_v248320", "m": 8, "v": 248320, "penalty": 1.5, "special": "normal"},
+    {"name": "penalized_tree_m8_ties_neg0", "m": 8, "v": 248320, "penalty": 1.5, "special": "ties"},
+    {"name": "penalized_tree_m6_nan", "m": 6, "v": 248320, "penalty": 1.5, "special": "nan"},
+    {"name": "penalized_tree_m5_tail_v248317", "m": 5, "v": 248317, "penalty": 0.7, "special": "normal"},
 ]
 
 CHAIN_LINK_CASES = [
@@ -436,6 +444,7 @@ def run_gpu(args: argparse.Namespace) -> dict:
         fn_gather_last = ctypes.c_void_p()
         fn_chain_batch = ctypes.c_void_p()
         fn_pen_batch_split20 = ctypes.c_void_p()
+        fn_pen_tree_split20 = ctypes.c_void_p()
         _check_cu(cu_module_get_fn(ctypes.byref(fn_split), module, b"lm_topk_split_cuda"), "split")
         _check_cu(cu_module_get_fn(ctypes.byref(fn_merge), module, b"lm_topk_merge_cuda"), "merge")
         _check_cu(
@@ -465,6 +474,14 @@ def run_gpu(args: argparse.Namespace) -> dict:
                 b"lm_topk20_penalized_batch_split_cuda",
             ),
             "penalized_batch_split20",
+        )
+        _check_cu(
+            cu_module_get_fn(
+                ctypes.byref(fn_pen_tree_split20),
+                module,
+                b"lm_topk20_penalized_tree_split_cuda",
+            ),
+            "penalized_tree_split20",
         )
         _check_cu(
             cu_module_get_fn(ctypes.byref(fn_argmax_split), module, b"lm_argmax_split_cuda"),
@@ -1945,12 +1962,119 @@ def run_gpu(args: argparse.Namespace) -> dict:
             penalized_batch_results.append(rec_pb)
             print(json.dumps(rec_pb))
 
+        # Verify vectorized uint4 penalized tree split kernel (exact ancestor masks, ties, NaN, tail V).
+        penalized_tree_results = []
+        for idx_pt, case in enumerate(PENALIZED_TREE_TOPK20_CASES):
+            m = case["m"]
+            v = case["v"]
+            penalty = float(case["penalty"])
+            special = case["special"]
+            splits = TOPK_MAX_SPLITS
+            vocab_words = (v + 31) // 32
+            torch.manual_seed(9100 + idx_pt)
+            logits = (torch.randn((m, v), device=device, dtype=torch.float32) * 4.0).to(torch.bfloat16)
+            if special == "ties":
+                logits[:, 0:32] = torch.tensor(12.0, dtype=torch.bfloat16, device=device)
+                logits[0, 5] = torch.tensor(-0.0, dtype=torch.bfloat16, device=device)
+                logits[0, 7] = torch.tensor(0.0, dtype=torch.bfloat16, device=device)
+            elif special == "nan":
+                logits[1, 137] = float("nan")
+                logits[1, 5000] = float("nan")
+            mask_host = torch.zeros((vocab_words,), dtype=torch.int32)
+            present_set = {3, 17, 31, 32, 127, 4096, v - 1}
+            for tok in present_set:
+                mask_host[tok >> 5] |= 1 << (tok & 31)
+            mask_dev = mask_host.to(device=device, dtype=torch.uint32)
+            step_tokens = [10, 20, 30, 40, 50, 60, 70, 80]
+            st_dev = torch.tensor(step_tokens, dtype=torch.int32, device=device)
+            # Binary tree ancestor masks (node 0 root; 1,2 children of 0; 3,4 children of 1; etc.)
+            anc_masks = [0b1, 0b11, 0b101, 0b1011, 0b10011, 0b100101, 0b1000101, 0b10001011][:m]
+            anc_dev = torch.tensor(anc_masks, dtype=torch.uint32, device=device)
+            pen_dev = torch.tensor([penalty], dtype=torch.float32, device=device)
+            part_keys = torch.empty((m, splits, TOPK_FAST_CANDIDATES), dtype=torch.uint64, device=device)
+            part_nan = torch.empty((m, splits), dtype=torch.int32, device=device)
+            out_logits = torch.empty((m, TOPK_CANDIDATES), dtype=torch.float32, device=device)
+            out_ids = torch.empty((m, TOPK_CANDIDATES), dtype=torch.int32, device=device)
+            out_argmax = torch.empty((m,), dtype=torch.int32, device=device)
+
+            def launch_penalized_tree() -> None:
+                a1 = _arg_array(
+                    ctypes.c_void_p(logits.data_ptr()),
+                    ctypes.c_void_p(part_keys.data_ptr()),
+                    ctypes.c_void_p(part_nan.data_ptr()),
+                    ctypes.c_void_p(mask_dev.data_ptr()),
+                    ctypes.c_void_p(st_dev.data_ptr()),
+                    ctypes.c_void_p(pen_dev.data_ptr()),
+                    ctypes.c_int32(1),
+                    ctypes.c_int32(v),
+                    ctypes.c_void_p(anc_dev.data_ptr()),
+                )
+                _check_cu(
+                    cu_launch(fn_pen_tree_split20, splits, m, 1, 256, 1, 1, 0, stream_ptr, a1, None),
+                    "penalized_tree_split20",
+                )
+                a2 = _arg_array(
+                    ctypes.c_void_p(part_keys.data_ptr()),
+                    ctypes.c_void_p(part_nan.data_ptr()),
+                    ctypes.c_void_p(out_logits.data_ptr()),
+                    ctypes.c_void_p(out_ids.data_ptr()),
+                    ctypes.c_void_p(out_argmax.data_ptr()),
+                    ctypes.c_void_p(out_argmax.data_ptr()),
+                    ctypes.c_int32(splits),
+                    ctypes.c_int32(v),
+                    ctypes.c_int32(0),
+                )
+                _check_cu(
+                    cu_launch(fn_pen_merge20, m, 1, 1, 256, 1, 1, 0, stream_ptr, a2, None),
+                    "penalized_tree_merge20",
+                )
+
+            launch_penalized_tree()
+            torch.cuda.synchronize(device)
+            l_cpu = logits.float().cpu()
+            ol_cpu = out_logits.cpu()
+            oi_cpu = out_ids.cpu()
+            oa_cpu = out_argmax.cpu()
+            base_mask = torch.zeros((v,), dtype=torch.bool)
+            for tok in present_set:
+                base_mask[tok] = True
+            for r in range(m):
+                raw_row = l_cpu[r]
+                nans = torch.isnan(raw_row).nonzero(as_tuple=False)
+                if nans.numel() > 0:
+                    first_nan = int(nans[0].item())
+                    assert torch.isnan(ol_cpu[r, 0])
+                    assert int(oi_cpu[r, 0].item()) == first_nan
+                    assert int(oa_cpu[r].item()) == first_nan
+                else:
+                    row_present = base_mask.clone()
+                    for k in range(8):
+                        if (anc_masks[r] >> k) & 1:
+                            row_present[step_tokens[k]] = True
+                    pen_f32 = torch.tensor(penalty, dtype=torch.float32)
+                    pen_row = torch.where(row_present, raw_row - pen_f32, raw_row)
+                    pen_pos0 = torch.where(pen_row == 0.0, torch.zeros_like(pen_row), pen_row)
+                    vals, _ = torch.topk(pen_pos0, TOPK_FAST_CANDIDATES, largest=True, sorted=True)
+                    cutoff = float(vals[-1].item())
+                    gt_idx = (pen_pos0 > cutoff).nonzero(as_tuple=False).squeeze(-1).tolist()
+                    eq_idx = (pen_pos0 == cutoff).nonzero(as_tuple=False).squeeze(-1).tolist()
+                    gt_pairs = sorted([(-float(pen_pos0[i].item()), i) for i in gt_idx])
+                    exp_ids = [i for _, i in gt_pairs] + eq_idx[: TOPK_FAST_CANDIDATES - len(gt_pairs)]
+                    exp_vals = [float(pen_pos0[i].item()) for i in exp_ids]
+                    assert oi_cpu[r, :TOPK_FAST_CANDIDATES].tolist() == exp_ids
+                    assert ol_cpu[r, :TOPK_FAST_CANDIDATES].tolist() == exp_vals
+                    assert int(oa_cpu[r].item()) == exp_ids[0]
+            rec_pt = {"case": case["name"], "m": m, "v": v, "exact": True}
+            penalized_tree_results.append(rec_pt)
+            print(json.dumps(rec_pt))
+
         return {
             "device": args.device,
             "results": results,
             "topk20_results": topk20_results,
             "penalized_topk20_results": penalized_topk20_results,
             "penalized_batch_topk20_results": penalized_batch_results,
+            "penalized_tree_topk20_results": penalized_tree_results,
             "argmax_results": argmax_results,
             "gather_last_rows_results": gather_results,
             "chain_link_results": chain_results,
@@ -1975,6 +2099,7 @@ def main(argv: list[str] | None = None) -> int:
                     "topk20_cases": TOPK20_CASES,
                     "penalized_topk20_cases": PENALIZED_TOPK20_CASES,
                     "penalized_batch_topk20_cases": PENALIZED_BATCH_TOPK20_CASES,
+                    "penalized_tree_topk20_cases": PENALIZED_TREE_TOPK20_CASES,
                     "argmax_cases": ARGMAX_CASES,
                     "gather_last_rows_cases": GATHER_LAST_ROWS_CASES,
                     "chain_link_cases": CHAIN_LINK_CASES,

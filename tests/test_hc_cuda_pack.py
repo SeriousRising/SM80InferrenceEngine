@@ -76,6 +76,14 @@ ptxas info    : Compiling entry function 'hc_up_gated_mix_bf16_large_m_cuda' for
 ptxas info    : Function properties for hc_up_gated_mix_bf16_large_m_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 96 registers, 28672 bytes smem, 384 bytes cmem[0]
+ptxas info    : Compiling entry function 'hc_down_w8a16_repacked_n24_sk5_cuda' for 'sm_80'
+ptxas info    : Function properties for hc_down_w8a16_repacked_n24_sk5_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 60 registers, 6148 bytes smem, 424 bytes cmem[0]
+ptxas info    : Compiling entry function 'hc_combine_norm_160_cuda' for 'sm_80'
+ptxas info    : Function properties for hc_combine_norm_160_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, 20 bytes smem, 424 bytes cmem[0]
 """
 
 
@@ -112,10 +120,10 @@ class HcCudaPackTest(unittest.TestCase):
                 {"backend": "cuda", "architecture": 80, "warp_size": 32},
             )
             self.assertIn("ptxas", manifest)
-            self.assertEqual(len(manifest["ptxas"]), 15)
+            self.assertEqual(len(manifest["ptxas"]), 17)
             cubin_bytes = (out_dir / hc_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 15)
+            self.assertEqual(len(manifest["kernels"]), 17)
 
             by_name = {k["name"]: k for k in manifest["kernels"]}
             self.assertEqual(
@@ -136,6 +144,8 @@ class HcCudaPackTest(unittest.TestCase):
                     "hc_up_gated_mix_w8a16_repacked_m64_cuda",
                     "hc_gated_mix_chunks_cuda",
                     "hc_up_gated_mix_bf16_large_m_cuda",
+                    "hc_down_w8a16_repacked_n24_sk5_cuda",
+                    "hc_combine_norm_160_cuda",
                 ],
             )
 
@@ -341,6 +351,38 @@ class HcCudaPackTest(unittest.TestCase):
                     4,
                     "(cdiv(M, 32), 40, 1)",
                 ),
+                "hc_down_w8a16_repacked_n24_sk5_cuda": (
+                    [
+                        ("x", "*bf16"),
+                        ("w_q_repacked", "*i8"),
+                        ("w_scales", "*fp32"),
+                        ("lowrank_out", "*bf16"),
+                        ("injection_out", "*bf16"),
+                        ("partials", "*fp32"),
+                        ("split_counters", "*u32"),
+                        ("m", "i32"),
+                        ("n", "i32"),
+                        ("k", "i32"),
+                    ],
+                    8,
+                    "(cdiv(N, 24), 5, 1)",
+                ),
+                "hc_combine_norm_160_cuda": (
+                    [
+                        ("streams", "*bf16"),
+                        ("block", "*bf16"),
+                        ("injection", "*bf16"),
+                        ("has_pending", "*i32"),
+                        ("weight", "*bf16"),
+                        ("combined_out", "*bf16"),
+                        ("normed_out", "*bf16"),
+                        ("combine", "i32"),
+                        ("eps", "fp32"),
+                        ("tokens", "i32"),
+                    ],
+                    5,
+                    "(M, 4, 1)",
+                ),
             }
 
             for name, (args, warps, grid) in expected_specs.items():
@@ -390,7 +432,7 @@ class HcCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 15 kernels", proc.stdout)
+            self.assertIn("wrote 17 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -402,7 +444,7 @@ class HcCudaPackTest(unittest.TestCase):
 
     def test_ptxas_parser_and_spill_verification(self):
         stats = hc_cuda.parse_ptxas_v(SAMPLE_PTXAS_CLEAN)
-        self.assertEqual(len(stats), 15)
+        self.assertEqual(len(stats), 17)
         # Default require_all_kernels=True verifies all 14 kernels are present.
         hc_cuda.verify_ptxas_stats(stats)
         self.assertEqual(stats["hc_gated_mix_chunks_cuda"]["smem_bytes"], 0)
@@ -501,7 +543,7 @@ class HcCudaPackTest(unittest.TestCase):
             self.assertEqual(
                 payload["v7_gated_mix_parity_m_values"], [0, 1, 5, 16, 64, 65, 257, 1024, 3072]
             )
-            self.assertEqual(len(payload["kernels"]), 15)
+            self.assertEqual(len(payload["kernels"]), 17)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
             proc_bench = subprocess.run(
