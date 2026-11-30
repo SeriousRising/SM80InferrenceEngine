@@ -64,7 +64,8 @@ class DraftGraphTest(unittest.TestCase):
         self.rows.clear()
 
         class Fixture(torch.nn.Module):
-            __constants__ = ["mode", "graph_error"]
+            __constants__ = ["mode"]
+            graph_error: str
 
             def __init__(self, mode: int, graph_error: str):
                 super().__init__()
@@ -259,6 +260,9 @@ class DraftGraphTest(unittest.TestCase):
 
         if self.device < 0:
             self.skipTest("requires a CUDA graph and a process allocation limit")
+        # Native allocation can precede Python's lazy CUDA initialization. Until
+        # initialized, memory_allocated() reports zero even with live native rings.
+        torch.cuda.init()
         self.open(mode, slots)
         for i in range(8):
             self.append(i, width if i == 0 else i + 1)
