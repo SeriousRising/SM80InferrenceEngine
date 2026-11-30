@@ -8524,8 +8524,11 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     /// Materializes any pending accepted GDN deltas for `slot_index` into its active
     /// ping/pong recurrent row on `self.stream` before `fork()` or prefill continuation.
+    /// Keeps `delta_pending` intact on error and synchronizes the shared pinned scratch
+    /// before returning so consecutive flushes or subsequent decode staging never hit
+    /// `HostInFlight`.
     fn flush_gdn_delta_replay_slot(&mut self, slot_index: usize) -> Result<(), ExecutorError> {
-        let Some(pending) = self.slots[slot_index].delta_pending.take() else {
+        let Some(pending) = self.slots[slot_index].delta_pending else {
             return Ok(());
         };
         let Some(gdn_cuda) = &self.gdn_cuda else {
@@ -8580,10 +8583,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             ];
             gdn_cuda.launch_flush_delta_replay(&self.stream, 1, &flush_args)?;
         }
+        // Fence and synchronize so the shared pinned `dr_scratch` host buffers are released
+        // before another flush or decode step writes to them.
+        self.stream.record_event()?.synchronize()?;
         let local_row = pending
             .dst_row
             .saturating_sub(1 + slot_index * self.recurrent_slot_stride);
         self.slots[slot_index].recurrent_index = local_row;
+        self.slots[slot_index].delta_pending = None;
         Ok(())
     }
 
@@ -10930,6 +10937,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "capture/reference/isolated steps require --qwen-slim-scratch off".to_owned(),
             ));
         }
+        if self.gdn_delta_replay && (!self.step_kind.get().is_generation() || injections.is_some())
+        {
+            self.skip_prefill_lm_head.set(false);
+            self.qsa_skip_ring_write.set(false);
+            self.head_last_row_only.set(false);
+            self.active_device_input_slot.set(0);
+            self.mtp_device_embed.set(false);
+            return Err(ExecutorError::InvalidBatch(
+                "capture/reference/isolated steps require --gdn-delta-replay off".to_owned(),
+            ));
+        }
         if let Err(error) = self.context.make_current() {
             self.skip_prefill_lm_head.set(false);
             self.qsa_skip_ring_write.set(false);
@@ -11113,6 +11131,11 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     fn validate_batch(&self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
+        if self.gdn_delta_replay && !self.step_kind.get().is_generation() {
+            return Err(ExecutorError::InvalidBatch(
+                "capture/reference/isolated steps require --gdn-delta-replay off".to_owned(),
+            ));
+        }
         if batch.is_empty() || batch.len() > MAX_REQUESTS {
             return Err(ExecutorError::InvalidBatch(
                 "batch must contain 1..=16 requests".to_owned(),
@@ -12980,11 +13003,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         let fast = self.fast_pipeline_stage;
         let fast_ple = self.fast_ple_stage;
         let prefill_madvise = self.step_kind.get().is_prefill();
-        if self.gdn_delta_replay && prefill_madvise {
-            for decode in batch {
-                self.flush_gdn_delta_replay_slot(decode.request.slot_index())?;
-            }
-        }
         let total: usize = batch.iter().map(DecodeRequest::token_count).sum();
         let stride = self.decode_slot_stride;
         if !prefill_madvise
@@ -13630,6 +13648,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: &[DecodeRequest],
     ) -> Result<StagedStep, ExecutorError> {
         let upload_phase_started = Instant::now();
+        // Materialize any pending rank-1 GDN deltas on `self.stream` before prefill
+        // runs, keeping `prepare_host_staging_with` strictly pure-host (zero CUDA calls).
+        if self.gdn_delta_replay && self.step_kind.get().is_prefill() {
+            for decode in batch {
+                self.flush_gdn_delta_replay_slot(decode.request.slot_index())?;
+            }
+        }
         let PreparedHostStaging {
             prepare_other_seconds,
             mut stage,

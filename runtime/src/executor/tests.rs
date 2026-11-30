@@ -33583,6 +33583,176 @@ fn wave_p5_prefill_gdn_hc_fusion_dispatch_compat_and_zero_vram() {
     );
     p5_exec.commit(p5_req, 4).unwrap();
 }
+
+#[test]
+fn gdn_delta_replay_slot_lifecycle_ping_pong_fork_multi_prefill_and_reference_rejection() {
+    let package = tiny_package();
+    let directory = kernels();
+    let gdn_dir = Directory::new();
+    super::gdn_cuda::write_mock_pack_with_delta_replay(&gdn_dir.0);
+    let ctx = context();
+    let mut exec = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            slots: Some(4),
+            pipeline_payload: true,
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_delta_replay: true,
+            gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+            ..ExecutorOptions::default()
+        },
+    )
+    .expect("load executor with --gdn-delta-replay");
+
+    let decode = |req: Request, tokens: usize| DecodeRequest {
+        request: req,
+        tokens_bf16: vec![0u16; tokens * HC_WIDTH],
+        token_ids: vec![1i64; tokens],
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    };
+
+    let req0 = exec.acquire().unwrap();
+    exec.initialize_fresh(req0).unwrap();
+
+    // 1. M2: Reference / capture / bench_step paths are rejected when --gdn-delta-replay is on.
+    let err_step = exec.step(&[decode(req0, 1)]).unwrap_err();
+    assert!(
+        matches!(err_step, ExecutorError::InvalidBatch(_)),
+        "step() must reject --gdn-delta-replay, got {err_step:?}"
+    );
+    let err_timed = exec.step_timed(&[decode(req0, 1)]).unwrap_err();
+    assert!(
+        matches!(err_timed, ExecutorError::InvalidBatch(_)),
+        "step_timed() must reject --gdn-delta-replay, got {err_timed:?}"
+    );
+    let err_bench = exec.bench_step(&[decode(req0, 1)]).unwrap_err();
+    assert!(
+        matches!(err_bench, ExecutorError::InvalidBatch(_)),
+        "bench_step() must reject --gdn-delta-replay, got {err_bench:?}"
+    );
+
+    // 2. Round 1 decode (M=5 chain, fresh slot 0 -> ping row 1, write bank 0, prev_acc=0).
+    mock::clear_launches();
+    let _ = exec.bench_step_generation(&[decode(req0, 5)]).unwrap();
+    let r1_launches = mock::launches();
+    assert!(
+        r1_launches
+            .iter()
+            .any(|l| l.name == gdn_cuda::DELTA_REPLAY_K8_KERNEL),
+        "round 1 must launch gdn_recurrent_delta_replay_k8"
+    );
+    {
+        let scratch = exec.gdn_delta_replay_scratch.as_ref().unwrap();
+        assert_eq!(scratch.host_slot_ids.as_slice().unwrap()[0], 0);
+        assert_eq!(scratch.host_base_rows.as_slice().unwrap()[0], 1);
+        assert_eq!(scratch.host_dst_rows.as_slice().unwrap()[0], 1);
+        let meta = scratch.host_meta_packed.as_slice().unwrap()[0];
+        assert_eq!(meta & 0xF, 0, "round 1 prev_acc must be 0");
+        assert_eq!((meta >> 5) & 1, 0, "round 1 write_bank must be 0");
+    }
+    // Commit 3 tokens (accepted=2 -> path [0, 1, 2]): pending replay base=1 -> dst=2, read_bank=0.
+    exec.commit(req0, 2).unwrap();
+    {
+        let slot0 = &exec.slots[req0.slot_index()];
+        let pending = slot0
+            .delta_pending
+            .expect("commit must stage delta_pending");
+        assert_eq!(pending.base_row, 1);
+        assert_eq!(pending.dst_row, 2);
+        assert_eq!(pending.read_bank, 0);
+        assert_eq!(pending.accepted_len, 3);
+        assert_eq!(pending.path_packed, 0x0000_0210);
+        assert_eq!(slot0.delta_write_bank, 1);
+        assert_eq!(slot0.recurrent_index, 1);
+    }
+
+    // 3. Round 2 decode (M=5 chain -> replays bank 0 [0,1,2] base=1->dst=2, writes bank 1).
+    let _ = exec.bench_step_generation(&[decode(req0, 5)]).unwrap();
+    {
+        let scratch = exec.gdn_delta_replay_scratch.as_ref().unwrap();
+        assert_eq!(scratch.host_base_rows.as_slice().unwrap()[0], 1);
+        assert_eq!(scratch.host_dst_rows.as_slice().unwrap()[0], 2);
+        let meta = scratch.host_meta_packed.as_slice().unwrap()[0];
+        assert_eq!(meta & 0xF, 3, "round 2 prev_acc must be 3");
+        assert_eq!((meta >> 4) & 1, 0, "round 2 read_bank must be 0");
+        assert_eq!((meta >> 5) & 1, 1, "round 2 write_bank must be 1");
+        assert_eq!((meta >> 32) as u32, 0x0000_0210);
+    }
+    // Commit 2 tokens (accepted=1 -> path [0, 1]): ping-pong flips back base=2 -> dst=1, read_bank=1.
+    exec.commit(req0, 1).unwrap();
+    {
+        let slot0 = &exec.slots[req0.slot_index()];
+        let pending = slot0
+            .delta_pending
+            .expect("round 2 commit must stage delta_pending");
+        assert_eq!(pending.base_row, 2);
+        assert_eq!(pending.dst_row, 1);
+        assert_eq!(pending.read_bank, 1);
+        assert_eq!(pending.accepted_len, 2);
+        assert_eq!(pending.path_packed, 0x0000_0010);
+        assert_eq!(slot0.delta_write_bank, 0);
+        assert_eq!(slot0.recurrent_index, 0);
+    }
+
+    // 4. M1 Scenario A: fork(req0) flushes pending delta and synchronizes pinned scratch so the
+    //    immediately following decode step on [req0, req1] never hits HostInFlight.
+    mock::clear_launches();
+    let req1 = exec.fork(req0).unwrap();
+    let fork_launches = mock::launches();
+    assert!(
+        fork_launches
+            .iter()
+            .any(|l| l.name == gdn_cuda::FLUSH_DELTA_REPLAY_KERNEL),
+        "fork() must flush pending delta replay into active ping/pong row"
+    );
+    assert!(exec.slots[req0.slot_index()].delta_pending.is_none());
+    assert!(exec.slots[req1.slot_index()].delta_pending.is_none());
+
+    // Decode BOTH req0 and req1 cleanly right after fork(), then commit both so both hold pending deltas.
+    let _ = exec
+        .bench_step_generation(&[decode(req0, 3), decode(req1, 3)])
+        .unwrap();
+    exec.commit(req0, 1).unwrap();
+    exec.commit(req1, 0).unwrap();
+    assert!(exec.slots[req0.slot_index()].delta_pending.is_some());
+    assert!(exec.slots[req1.slot_index()].delta_pending.is_some());
+
+    // 5. M1 Scenario B: multi-slot prefill continuation flushes BOTH pending slots sequentially
+    //    without HostInFlight and clears both pending deltas (while prepare_generation_staging
+    //    issues zero CUDA launches).
+    mock::clear_launches();
+    let prefill_batch = [decode(req0, 4), decode(req1, 4)];
+    let prepared = exec
+        .prepare_generation_staging(&prefill_batch, StepKind::GenerationPrefill)
+        .unwrap();
+    assert!(
+        mock::launches().is_empty(),
+        "prepare_generation_staging must remain strictly pure-host with zero CUDA launches"
+    );
+    let _ = exec
+        .step_generation_prefill_prepared(&prefill_batch, prepared)
+        .unwrap();
+    let prefill_flushes = mock::launches()
+        .into_iter()
+        .filter(|l| l.name == gdn_cuda::FLUSH_DELTA_REPLAY_KERNEL)
+        .count();
+    assert_eq!(
+        prefill_flushes, 2,
+        "2-slot prefill with 2 pending delta slots must flush both slots"
+    );
+    assert!(exec.slots[req0.slot_index()].delta_pending.is_none());
+    assert!(exec.slots[req1.slot_index()].delta_pending.is_none());
+    exec.commit(req0, 3).unwrap();
+    exec.commit(req1, 3).unwrap();
+    exec.release(req0).unwrap();
+    exec.release(req1).unwrap();
+}
 mod parallel_qsa;
 mod sampling;
 mod slots;
