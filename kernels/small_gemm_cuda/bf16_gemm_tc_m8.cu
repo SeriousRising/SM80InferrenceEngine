@@ -50,6 +50,8 @@ constexpr int TC_M8_N16_TILE = 16;
 // Stride 20 floats for [8][20]: 2*t*20 + g = 40*t + g == 8*t + g (mod 32)
 // spans all 32 shared-memory banks with 0 bank conflicts across (g=0..7, t=0..3).
 constexpr int TC_M8_N16_SMEM_STRIDE = 20;
+constexpr int TC_M8_SMALL_N_MAX_N = 512;
+constexpr int TC_M8_SMALL_N_MAX_SPLIT_K = 8;
 
 __device__ __forceinline__ uint32_t select_word(uint4 v, int i) {
   return (i & 2) ? ((i & 1) ? v.w : v.z) : ((i & 1) ? v.y : v.x);
@@ -223,6 +225,29 @@ __device__ __forceinline__ bool valid_repack_args(
     return false;
   }
   if (((reinterpret_cast<uintptr_t>(b_in) | reinterpret_cast<uintptr_t>(b_out)) & 15u) != 0u) {
+    return false;
+  }
+  return true;
+}
+
+__device__ __forceinline__ bool valid_small_n_sk_args(
+    const __nv_bfloat16* a,
+    const __nv_bfloat16* b,
+    __nv_bfloat16* c,
+    float* partials,
+    uint32_t* locks,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int32_t ldc,
+    int32_t split_k) {
+  if (!valid_args(a, b, c, m, n, k, ldc)) {
+    return false;
+  }
+  if (n > TC_M8_SMALL_N_MAX_N || split_k < 1 || split_k > TC_M8_SMALL_N_MAX_SPLIT_K) {
+    return false;
+  }
+  if (split_k > 1 && (partials == nullptr || locks == nullptr)) {
     return false;
   }
   return true;
@@ -444,7 +469,7 @@ __device__ __forceinline__ void run_tc_m8_n8(
   }
 }
 
-template <bool FusedSiluMul>
+template <bool Prepacked, bool FusedSiluMul>
 __device__ __forceinline__ void run_tc_m8_n16(
     const __nv_bfloat16* __restrict__ a_ptr,
     const __nv_bfloat16* __restrict__ b_ptr,
@@ -454,7 +479,8 @@ __device__ __forceinline__ void run_tc_m8_n16(
     int32_t k,
     int32_t lda,
     int32_t ldc) {
-  const int n0 = static_cast<int>(blockIdx.x) * TC_M8_N16_TILE;
+  const int n_tile16 = static_cast<int>(blockIdx.x);
+  const int n0 = n_tile16 * TC_M8_N16_TILE;
   if (n0 >= n) {
     return;
   }
@@ -473,13 +499,6 @@ __device__ __forceinline__ void run_tc_m8_n16(
       up_row = reinterpret_cast<const uint4*>(a_ptr + static_cast<int64_t>(g) * lda + k);
     }
   }
-  const uint4* b0_row =
-      (n0 + g < n) ? reinterpret_cast<const uint4*>(b_ptr + static_cast<int64_t>(n0 + g) * k)
-                   : nullptr;
-  const uint4* b1_row =
-      (n0 + g + 8 < n)
-          ? reinterpret_cast<const uint4*>(b_ptr + static_cast<int64_t>(n0 + g + 8) * k)
-          : nullptr;
 
   const int chunks = k >> 3;  // k % 64 == 0 -> chunks % 8 == 0
   const int warp_chunk_base = warp * 4;
@@ -488,80 +507,176 @@ __device__ __forceinline__ void run_tc_m8_n16(
 
   float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-  if (num_steps >= 3) {
-    int c = c_start;
-    uint4 w0a = load_vector<false>(b0_row, c);
-    uint4 w0b = load_vector<false>(b1_row, c);
-    uint4 w1a = load_vector<false>(b0_row, c + 16);
-    uint4 w1b = load_vector<false>(b1_row, c + 16);
-    uint4 w2a = load_vector<false>(b0_row, c + 32);
-    uint4 w2b = load_vector<false>(b1_row, c + 32);
+  if constexpr (Prepacked) {
+    const int num_k32 = k >> 5;
+    const int tile0 = n_tile16 * 2;
+    const int tile1 = tile0 + 1;
+    const uint4* b0_step_ptr = reinterpret_cast<const uint4*>(b_ptr) +
+                               (static_cast<int64_t>(tile0) * num_k32 + warp) * 32 + lane;
+    const uint4* b1_step_ptr =
+        (n0 + 8 < n)
+            ? (reinterpret_cast<const uint4*>(b_ptr) +
+               (static_cast<int64_t>(tile1) * num_k32 + warp) * 32 + lane)
+            : nullptr;
 
-    int s = 0;
-    for (; s + 5 < num_steps; s += 3, c += 48) {
+    if (num_steps >= 3) {
+      int c = c_start;
+      int b_off = 0;
+      uint4 w0a = b0_step_ptr[b_off];
+      uint4 w0b = load_vector<false>(b1_step_ptr, b_off);
+      uint4 w1a = b0_step_ptr[b_off + 128];
+      uint4 w1b = load_vector<false>(b1_step_ptr, b_off + 128);
+      uint4 w2a = b0_step_ptr[b_off + 256];
+      uint4 w2b = load_vector<false>(b1_step_ptr, b_off + 256);
+
+      int s = 0;
+      for (; s + 5 < num_steps; s += 3, c += 48, b_off += 384) {
+        {
+          const uint4 b0 = w0a;
+          const uint4 b1 = w0b;
+          w0a = b0_step_ptr[b_off + 384];
+          w0b = load_vector<false>(b1_step_ptr, b_off + 384);
+          mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c, t, b0, b1);
+        }
+        {
+          const uint4 b0 = w1a;
+          const uint4 b1 = w1b;
+          w1a = b0_step_ptr[b_off + 512];
+          w1b = load_vector<false>(b1_step_ptr, b_off + 512);
+          mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 16, t, b0, b1);
+        }
+        {
+          const uint4 b0 = w2a;
+          const uint4 b1 = w2b;
+          w2a = b0_step_ptr[b_off + 640];
+          w2b = load_vector<false>(b1_step_ptr, b_off + 640);
+          mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 32, t, b0, b1);
+        }
+      }
+
+      const int rem = num_steps - s;  // in [3, 5]
+      {
+        const uint4 b0 = w0a;
+        const uint4 b1 = w0b;
+        if (rem > 3) {
+          w0a = b0_step_ptr[b_off + 384];
+          w0b = load_vector<false>(b1_step_ptr, b_off + 384);
+        }
+        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c, t, b0, b1);
+      }
+      {
+        const uint4 b0 = w1a;
+        const uint4 b1 = w1b;
+        if (rem > 4) {
+          w1a = b0_step_ptr[b_off + 512];
+          w1b = load_vector<false>(b1_step_ptr, b_off + 512);
+        }
+        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 16, t, b0, b1);
+      }
+      {
+        const uint4 b0 = w2a;
+        const uint4 b1 = w2b;
+        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 32, t, b0, b1);
+      }
+      if (rem > 3) {
+        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 48, t, w0a, w0b);
+      }
+      if (rem > 4) {
+        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 64, t, w1a, w1b);
+      }
+    } else {
+      for (int s = 0; s < num_steps; ++s) {
+        const int c = c_start + s * 16;
+        const int b_off = s * 128;
+        const uint4 b0 = b0_step_ptr[b_off];
+        const uint4 b1 = load_vector<false>(b1_step_ptr, b_off);
+        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c, t, b0, b1);
+      }
+    }
+  } else {
+    const uint4* b0_row =
+        (n0 + g < n) ? reinterpret_cast<const uint4*>(b_ptr + static_cast<int64_t>(n0 + g) * k)
+                     : nullptr;
+    const uint4* b1_row =
+        (n0 + g + 8 < n)
+            ? reinterpret_cast<const uint4*>(b_ptr + static_cast<int64_t>(n0 + g + 8) * k)
+            : nullptr;
+
+    if (num_steps >= 3) {
+      int c = c_start;
+      uint4 w0a = load_vector<false>(b0_row, c);
+      uint4 w0b = load_vector<false>(b1_row, c);
+      uint4 w1a = load_vector<false>(b0_row, c + 16);
+      uint4 w1b = load_vector<false>(b1_row, c + 16);
+      uint4 w2a = load_vector<false>(b0_row, c + 32);
+      uint4 w2b = load_vector<false>(b1_row, c + 32);
+
+      int s = 0;
+      for (; s + 5 < num_steps; s += 3, c += 48) {
+        {
+          const uint4 b0 = transpose_words(w0a, t);
+          const uint4 b1 = transpose_words(w0b, t);
+          w0a = load_vector<false>(b0_row, c + 48);
+          w0b = load_vector<false>(b1_row, c + 48);
+          mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c, t, b0, b1);
+        }
+        {
+          const uint4 b0 = transpose_words(w1a, t);
+          const uint4 b1 = transpose_words(w1b, t);
+          w1a = load_vector<false>(b0_row, c + 64);
+          w1b = load_vector<false>(b1_row, c + 64);
+          mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 16, t, b0, b1);
+        }
+        {
+          const uint4 b0 = transpose_words(w2a, t);
+          const uint4 b1 = transpose_words(w2b, t);
+          w2a = load_vector<false>(b0_row, c + 80);
+          w2b = load_vector<false>(b1_row, c + 80);
+          mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 32, t, b0, b1);
+        }
+      }
+
+      const int rem = num_steps - s;  // in [3, 5]
       {
         const uint4 b0 = transpose_words(w0a, t);
         const uint4 b1 = transpose_words(w0b, t);
-        w0a = load_vector<false>(b0_row, c + 48);
-        w0b = load_vector<false>(b1_row, c + 48);
+        if (rem > 3) {
+          w0a = load_vector<false>(b0_row, c + 48);
+          w0b = load_vector<false>(b1_row, c + 48);
+        }
         mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c, t, b0, b1);
       }
       {
         const uint4 b0 = transpose_words(w1a, t);
         const uint4 b1 = transpose_words(w1b, t);
-        w1a = load_vector<false>(b0_row, c + 64);
-        w1b = load_vector<false>(b1_row, c + 64);
+        if (rem > 4) {
+          w1a = load_vector<false>(b0_row, c + 64);
+          w1b = load_vector<false>(b1_row, c + 64);
+        }
         mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 16, t, b0, b1);
       }
       {
         const uint4 b0 = transpose_words(w2a, t);
         const uint4 b1 = transpose_words(w2b, t);
-        w2a = load_vector<false>(b0_row, c + 80);
-        w2b = load_vector<false>(b1_row, c + 80);
         mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 32, t, b0, b1);
       }
-    }
-
-    const int rem = num_steps - s;  // in [3, 5]
-    {
-      const uint4 b0 = transpose_words(w0a, t);
-      const uint4 b1 = transpose_words(w0b, t);
       if (rem > 3) {
-        w0a = load_vector<false>(b0_row, c + 48);
-        w0b = load_vector<false>(b1_row, c + 48);
+        const uint4 b0 = transpose_words(w0a, t);
+        const uint4 b1 = transpose_words(w0b, t);
+        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 48, t, b0, b1);
       }
-      mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c, t, b0, b1);
-    }
-    {
-      const uint4 b0 = transpose_words(w1a, t);
-      const uint4 b1 = transpose_words(w1b, t);
       if (rem > 4) {
-        w1a = load_vector<false>(b0_row, c + 64);
-        w1b = load_vector<false>(b1_row, c + 64);
+        const uint4 b0 = transpose_words(w1a, t);
+        const uint4 b1 = transpose_words(w1b, t);
+        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 64, t, b0, b1);
       }
-      mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 16, t, b0, b1);
-    }
-    {
-      const uint4 b0 = transpose_words(w2a, t);
-      const uint4 b1 = transpose_words(w2b, t);
-      mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 32, t, b0, b1);
-    }
-    if (rem > 3) {
-      const uint4 b0 = transpose_words(w0a, t);
-      const uint4 b1 = transpose_words(w0b, t);
-      mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 48, t, b0, b1);
-    }
-    if (rem > 4) {
-      const uint4 b0 = transpose_words(w1a, t);
-      const uint4 b1 = transpose_words(w1b, t);
-      mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 64, t, b0, b1);
-    }
-  } else {
-    for (int s = 0; s < num_steps; ++s) {
-      const int c = c_start + s * 16;
-      const uint4 b0 = transpose_words(load_vector<false>(b0_row, c), t);
-      const uint4 b1 = transpose_words(load_vector<false>(b1_row, c), t);
-      mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c, t, b0, b1);
+    } else {
+      for (int s = 0; s < num_steps; ++s) {
+        const int c = c_start + s * 16;
+        const uint4 b0 = transpose_words(load_vector<false>(b0_row, c), t);
+        const uint4 b1 = transpose_words(load_vector<false>(b1_row, c), t);
+        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c, t, b0, b1);
+      }
     }
   }
 
@@ -610,7 +725,7 @@ extern "C" __global__ void __launch_bounds__(TC_M8_THREADS, 4) bf16_gemm_tc_m8_n
   if (!valid_args(a_ptr, b_ptr, c_ptr, m, n, k, ldc)) {
     return;
   }
-  run_tc_m8_n16<false>(a_ptr, b_ptr, c_ptr, m, n, k, k, ldc);
+  run_tc_m8_n16<false, false>(a_ptr, b_ptr, c_ptr, m, n, k, k, ldc);
 }
 
 extern "C" __global__ void __launch_bounds__(TC_M8_THREADS, 4) bf16_silu_mul_gemm_tc_m8_n8_cuda(
@@ -640,7 +755,7 @@ extern "C" __global__ void __launch_bounds__(TC_M8_THREADS, 4) bf16_silu_mul_gem
   if (!valid_silu_mul_args(gate_up_ptr, b_ptr, c_ptr, m, n, k, lda, ldc)) {
     return;
   }
-  run_tc_m8_n16<true>(gate_up_ptr, b_ptr, c_ptr, m, n, k, lda, ldc);
+  run_tc_m8_n16<false, true>(gate_up_ptr, b_ptr, c_ptr, m, n, k, lda, ldc);
 }
 
 extern "C" __global__ void __launch_bounds__(TC_M8_THREADS, 4) bf16_repack_b_tc_m8_cuda(
@@ -704,4 +819,229 @@ bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda(
     return;
   }
   run_tc_m8_n8<true, true>(gate_up_ptr, b_ptr, c_ptr, m, n, k, lda, ldc);
+}
+
+// Wave V5B (--qwen-fused-shared-down-n16 + --small-gemm-prepack-b):
+// Prepacked N_TILE=16 fused silu_and_mul + shared_down GEMM reading the exact same
+// bf16_repack_b_tc_m8_cuda tile-major layout as n8_prepacked (0 B extra VRAM, 0 ULP
+// bit-exact with bf16_silu_mul_gemm_tc_m8_n16_cuda, 160 CTAs = 2.16 waves on 74 SMs).
+extern "C" __global__ void __launch_bounds__(TC_M8_THREADS, 4)
+bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda(
+    const __nv_bfloat16* __restrict__ gate_up_ptr,
+    const __nv_bfloat16* __restrict__ b_ptr,
+    __nv_bfloat16* __restrict__ c_ptr,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int32_t lda,
+    int32_t ldc) {
+  if (!valid_silu_mul_args(gate_up_ptr, b_ptr, c_ptr, m, n, k, lda, ldc)) {
+    return;
+  }
+  run_tc_m8_n16<true, true>(gate_up_ptr, b_ptr, c_ptr, m, n, k, lda, ldc);
+}
+
+// Wave V5B (--qwen-small-bf16-tc): Small-N Split-K SM80 Tensor-Core BF16 GEMM for
+// 1 <= M <= 8, 8 <= N <= 512 (N % 8 == 0), K >= 64 (K % 64 == 0), 1 <= split_k <= 8
+// (e.g. in_proj_ba [96, 2560], ple_kv_proj [256, 2560], unfused router [512, 2560]).
+// Grid: (cdiv(N, 8), split_k, 1), Block: (128, 1, 1) (4 K-warps per CTA).
+// Deterministic fixed-order (0..split_k-1) self-cleaning last-CTA L2 reduction via
+// atom.acq_rel.gpu.global.add.u32 + atomicExch reset (zero memset launch, 0 B spills).
+extern "C" __global__ void __launch_bounds__(TC_M8_THREADS, 4)
+bf16_gemm_tc_m8_small_n_sk_cuda(
+    const __nv_bfloat16* __restrict__ a_ptr,
+    const __nv_bfloat16* __restrict__ b_ptr,
+    __nv_bfloat16* __restrict__ c_ptr,
+    float* __restrict__ partials_ptr,
+    uint32_t* __restrict__ locks_ptr,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int32_t ldc,
+    int32_t split_k) {
+  if (!valid_small_n_sk_args(a_ptr, b_ptr, c_ptr, partials_ptr, locks_ptr, m, n, k, ldc,
+                             split_k)) {
+    return;
+  }
+  const int n_tile = static_cast<int>(blockIdx.x);
+  const int split_id = static_cast<int>(blockIdx.y);
+  const int n0 = n_tile * TC_M8_N8_TILE;
+  if (n0 >= n || split_id >= split_k) {
+    return;
+  }
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const uint4* a_row =
+      (g < m) ? reinterpret_cast<const uint4*>(a_ptr + static_cast<int64_t>(g) * k) : nullptr;
+  const uint4* b_row =
+      (n0 + g < n) ? reinterpret_cast<const uint4*>(b_ptr + static_cast<int64_t>(n0 + g) * k)
+                   : nullptr;
+
+  const int num_k32 = k >> 5;
+  const int k32_begin = (split_id * num_k32) / split_k;
+  const int k32_end = ((split_id + 1) * num_k32) / split_k;
+  const int slice_k32 = k32_end - k32_begin;
+  const int num_steps = (slice_k32 > warp) ? ((slice_k32 - warp + 3) >> 2) : 0;
+  const int c_start = (k32_begin + warp) * 4 + t;
+
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  if (num_steps >= 4) {
+    int c = c_start;
+    uint4 w0 = load_vector<false>(b_row, c);
+    uint4 w1 = load_vector<false>(b_row, c + 16);
+    uint4 w2 = load_vector<false>(b_row, c + 32);
+    uint4 w3 = load_vector<false>(b_row, c + 48);
+
+    int s = 0;
+    for (; s + 7 < num_steps; s += 4, c += 64) {
+      {
+        const uint4 b = transpose_words(w0, t);
+        w0 = load_vector<false>(b_row, c + 64);
+        mma_step32_n8<false>(acc, a_row, nullptr, c, t, b);
+      }
+      {
+        const uint4 b = transpose_words(w1, t);
+        w1 = load_vector<false>(b_row, c + 80);
+        mma_step32_n8<false>(acc, a_row, nullptr, c + 16, t, b);
+      }
+      {
+        const uint4 b = transpose_words(w2, t);
+        w2 = load_vector<false>(b_row, c + 96);
+        mma_step32_n8<false>(acc, a_row, nullptr, c + 32, t, b);
+      }
+      {
+        const uint4 b = transpose_words(w3, t);
+        w3 = load_vector<false>(b_row, c + 112);
+        mma_step32_n8<false>(acc, a_row, nullptr, c + 48, t, b);
+      }
+    }
+
+    const int rem = num_steps - s;  // in [4, 7]
+    {
+      const uint4 b = transpose_words(w0, t);
+      if (rem > 4) {
+        w0 = load_vector<false>(b_row, c + 64);
+      }
+      mma_step32_n8<false>(acc, a_row, nullptr, c, t, b);
+    }
+    {
+      const uint4 b = transpose_words(w1, t);
+      if (rem > 5) {
+        w1 = load_vector<false>(b_row, c + 80);
+      }
+      mma_step32_n8<false>(acc, a_row, nullptr, c + 16, t, b);
+    }
+    {
+      const uint4 b = transpose_words(w2, t);
+      if (rem > 6) {
+        w2 = load_vector<false>(b_row, c + 96);
+      }
+      mma_step32_n8<false>(acc, a_row, nullptr, c + 32, t, b);
+    }
+    {
+      const uint4 b = transpose_words(w3, t);
+      mma_step32_n8<false>(acc, a_row, nullptr, c + 48, t, b);
+    }
+    if (rem > 4) {
+      const uint4 b = transpose_words(w0, t);
+      mma_step32_n8<false>(acc, a_row, nullptr, c + 64, t, b);
+    }
+    if (rem > 5) {
+      const uint4 b = transpose_words(w1, t);
+      mma_step32_n8<false>(acc, a_row, nullptr, c + 80, t, b);
+    }
+    if (rem > 6) {
+      const uint4 b = transpose_words(w2, t);
+      mma_step32_n8<false>(acc, a_row, nullptr, c + 96, t, b);
+    }
+  } else if (num_steps == 3) {
+    const uint4 w0 = load_vector<false>(b_row, c_start);
+    const uint4 w1 = load_vector<false>(b_row, c_start + 16);
+    const uint4 w2 = load_vector<false>(b_row, c_start + 32);
+    mma_step32_n8<false>(acc, a_row, nullptr, c_start, t, transpose_words(w0, t));
+    mma_step32_n8<false>(acc, a_row, nullptr, c_start + 16, t, transpose_words(w1, t));
+    mma_step32_n8<false>(acc, a_row, nullptr, c_start + 32, t, transpose_words(w2, t));
+  } else if (num_steps == 2) {
+    const uint4 w0 = load_vector<false>(b_row, c_start);
+    const uint4 w1 = load_vector<false>(b_row, c_start + 16);
+    mma_step32_n8<false>(acc, a_row, nullptr, c_start, t, transpose_words(w0, t));
+    mma_step32_n8<false>(acc, a_row, nullptr, c_start + 16, t, transpose_words(w1, t));
+  } else if (num_steps == 1) {
+    const uint4 w0 = load_vector<false>(b_row, c_start);
+    mma_step32_n8<false>(acc, a_row, nullptr, c_start, t, transpose_words(w0, t));
+  }
+
+  __shared__ float s_reduce[TC_M8_K_WARPS][TC_M8_MAX_M][TC_M8_N8_SMEM_STRIDE];
+  __shared__ int s_is_last;
+  s_reduce[warp][g][2 * t] = acc[0];
+  s_reduce[warp][g][2 * t + 1] = acc[1];
+  __syncthreads();
+
+  const int total_elems = m * TC_M8_N8_TILE;
+  if (split_k == 1) {
+    if (tid < total_elems) {
+      const int r = tid >> 3;
+      const int col_local = tid & 7;
+      const int col = n0 + col_local;
+      if (col < n) {
+        const float sum =
+            (s_reduce[0][r][col_local] + s_reduce[1][r][col_local]) +
+            (s_reduce[2][r][col_local] + s_reduce[3][r][col_local]);
+        c_ptr[static_cast<int64_t>(r) * ldc + col] = __float2bfloat16_rn(sum);
+      }
+    }
+    return;
+  }
+
+  if (tid < total_elems) {
+    const int r = tid >> 3;
+    const int col_local = tid & 7;
+    const float sum =
+        (s_reduce[0][r][col_local] + s_reduce[1][r][col_local]) +
+        (s_reduce[2][r][col_local] + s_reduce[3][r][col_local]);
+    __stcg(
+        partials_ptr + (static_cast<int64_t>(n_tile) * split_k + split_id) * 64 + tid,
+        sum);
+    // Publish this writer thread's global partial store at GPU scope before CTA barrier
+    // (PTX MCM: CTA-scope bar.sync is not transitive with another warp's fence).
+    __threadfence();
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    uint32_t prev = 0u;
+    asm volatile(
+        "atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;\n"
+        : "=r"(prev)
+        : "l"(locks_ptr + n_tile)
+        : "memory");
+    const int last = ((prev + 1u) == static_cast<uint32_t>(split_k)) ? 1 : 0;
+    if (last != 0) {
+      atomicExch(locks_ptr + n_tile, 0u);
+    }
+    s_is_last = last;
+  }
+  __syncthreads();
+
+  if (s_is_last != 0 && tid < total_elems) {
+    // Guarantee GPU-scope visibility of all arriving CTAs' partial stores for every reader lane.
+    __threadfence();
+    const float* base = partials_ptr + static_cast<int64_t>(n_tile) * split_k * 64 + tid;
+    float total = 0.0f;
+    for (int s = 0; s < split_k; ++s) {
+      total += __ldcg(base + s * 64);
+    }
+    const int r = tid >> 3;
+    const int col_local = tid & 7;
+    const int col = n0 + col_local;
+    if (col < n) {
+      c_ptr[static_cast<int64_t>(r) * ldc + col] = __float2bfloat16_rn(total);
+    }
+  }
 }

@@ -1714,3 +1714,294 @@ extern "C" __global__ __launch_bounds__(128) void bf16_pp_unpack_cuda(
   out_v.y = r2 | (r3 << 16);
   dst2[lane] = out_v;
 }
+
+// Wave V5B (--qwen-router-align-v2-batch): Fused single-CTA no-512-exp/div top-10 router +
+// Marlin M=8 alignment for batched decode 1 <= M <= 64 (E=512, top_k=10, block=8).
+// - Phase 1 (32 warps = 1024 threads, 1..2 tokens/warp, two 16B uint4 loads per lane):
+//   selects exact top-10 directly on order-preserving BF16 keys with identical lowest-index
+//   tie-breaking and NaN/+Inf/all--Inf guards to router_top10_cuda, then runs exact IEEE
+//   expf(val - max_val) on top-10 lanes only + warp renorm (51x less SFU work).
+// - Phase 2 (<= 640 pairs -> <= 20 active warps, 1 pair/thread, 0 scatter loops):
+//   bank-conflict-free uint32_t[20][512] per-warp histogram + 512-thread exclusive prefix
+//   sum + 1024-thread vectorized int4 sentinel fill + exact ascending-pair scatter with
+//   zero tail writes past total_m_blocks and 0 B spills.
+// Grid: (1, 1, 1), Block: (1024, 1, 1) (32 warps, 0 dynamic smem).
+extern "C" __global__ __launch_bounds__(1024) void router_top10_align8_m64_v2_e512_k10(
+    const __nv_bfloat16* __restrict__ logits,
+    int32_t* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ total_tokens_post_pad,
+    int32_t logits_stride,
+    int32_t tokens,
+    int32_t max_num_tokens_padded,
+    int32_t max_num_m_blocks) {
+  constexpr int experts = 512;
+  constexpr int topk = 10;
+  constexpr int max_tokens = 64;
+  constexpr int threads = 1024;
+  constexpr int moe_block_size = 8;
+  constexpr int max_pair_warps = (max_tokens * topk + 31) / 32;  // 20
+  constexpr unsigned full_warp = 0xffffffffu;
+
+  __shared__ uint16_t s_ids[max_tokens * topk];
+  __shared__ uint32_t warp_counts[max_pair_warps][experts];
+  __shared__ int32_t offsets[experts + 1];
+  __shared__ int32_t warp_sums[experts / 32];
+
+  if (tokens < 0 || tokens > max_tokens || blockDim.x != threads ||
+      max_num_tokens_padded < 0 || max_num_m_blocks < 0) {
+    __trap();
+    return;
+  }
+
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tokens == 0) {
+    if (tid == 0) {
+      *total_tokens_post_pad = 0;
+    }
+    return;
+  }
+
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const int pairs = tokens * topk;
+  const int active_warps = (pairs + 31) >> 5;
+
+  // Zero only the active warp histogram rows across all 1024 threads (<= 10 stores/thread).
+  uint32_t* const flat_counts = &warp_counts[0][0];
+  const int zero_words = active_warps * experts;
+  for (int i = tid; i < zero_words; i += threads) {
+    flat_counts[i] = 0u;
+  }
+
+  // Phase 1: 32 warps process tokens [0..tokens) (1..2 tokens per warp), computing exact
+  // order-preserving BF16 top-10 + exact IEEE expf() on top-10 lanes only.
+  for (int tok = warp_id; tok < tokens; tok += 32) {
+    const __nv_bfloat16* row =
+        logits + static_cast<int64_t>(tok) * static_cast<int64_t>(logits_stride);
+    uint32_t keys[16];
+    uint32_t bad_flag = 0u;
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(row) & 15u) == 0u;
+
+    if (aligned16) {
+      const uint4* row4 = reinterpret_cast<const uint4*>(row);
+      const uint4 v0 = row4[lane];
+      const uint4 v1 = row4[lane + 32];
+      const uint16_t lo[8] = {
+          static_cast<uint16_t>(v0.x & 0xffffu), static_cast<uint16_t>(v0.x >> 16),
+          static_cast<uint16_t>(v0.y & 0xffffu), static_cast<uint16_t>(v0.y >> 16),
+          static_cast<uint16_t>(v0.z & 0xffffu), static_cast<uint16_t>(v0.z >> 16),
+          static_cast<uint16_t>(v0.w & 0xffffu), static_cast<uint16_t>(v0.w >> 16),
+      };
+      const uint16_t hi[8] = {
+          static_cast<uint16_t>(v1.x & 0xffffu), static_cast<uint16_t>(v1.x >> 16),
+          static_cast<uint16_t>(v1.y & 0xffffu), static_cast<uint16_t>(v1.y >> 16),
+          static_cast<uint16_t>(v1.z & 0xffffu), static_cast<uint16_t>(v1.z >> 16),
+          static_cast<uint16_t>(v1.w & 0xffffu), static_cast<uint16_t>(v1.w >> 16),
+      };
+      const uint32_t base0 = static_cast<uint32_t>(lane << 3);
+      const uint32_t base1 = static_cast<uint32_t>((lane + 32) << 3);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const uint16_t r0 = lo[i];
+        if ((r0 & 0x7fffu) >= 0x7f80u && r0 != 0xff80u) {
+          bad_flag = 1u;
+        }
+        keys[i] = (bf16_to_order_key(r0) << 16) |
+                  (static_cast<uint32_t>(experts - 1) - (base0 + static_cast<uint32_t>(i)));
+        const uint16_t r1 = hi[i];
+        if ((r1 & 0x7fffu) >= 0x7f80u && r1 != 0xff80u) {
+          bad_flag = 1u;
+        }
+        keys[i + 8] = (bf16_to_order_key(r1) << 16) |
+                      (static_cast<uint32_t>(experts - 1) - (base1 + static_cast<uint32_t>(i)));
+      }
+    } else {
+      const uint16_t* row_u16 = reinterpret_cast<const uint16_t*>(row);
+      const uint32_t base0 = static_cast<uint32_t>(lane << 3);
+      const uint32_t base1 = static_cast<uint32_t>((lane + 32) << 3);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const uint16_t r0 = row_u16[base0 + static_cast<uint32_t>(i)];
+        if ((r0 & 0x7fffu) >= 0x7f80u && r0 != 0xff80u) {
+          bad_flag = 1u;
+        }
+        keys[i] = (bf16_to_order_key(r0) << 16) |
+                  (static_cast<uint32_t>(experts - 1) - (base0 + static_cast<uint32_t>(i)));
+        const uint16_t r1 = row_u16[base1 + static_cast<uint32_t>(i)];
+        if ((r1 & 0x7fffu) >= 0x7f80u && r1 != 0xff80u) {
+          bad_flag = 1u;
+        }
+        keys[i + 8] = (bf16_to_order_key(r1) << 16) |
+                      (static_cast<uint32_t>(experts - 1) - (base1 + static_cast<uint32_t>(i)));
+      }
+    }
+
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      bad_flag |= __shfl_xor_sync(full_warp, bad_flag, offset);
+    }
+
+    uint32_t my_top = 0u;
+#pragma unroll 1
+    for (int rank = 0; rank < topk; ++rank) {
+      uint32_t best = keys[0];
+#pragma unroll
+      for (int i = 1; i < 16; ++i) {
+        best = keys[i] > best ? keys[i] : best;
+      }
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        const uint32_t other = __shfl_xor_sync(full_warp, best, offset);
+        best = other > best ? other : best;
+      }
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        if (keys[i] == best) {
+          keys[i] = 0u;
+        }
+      }
+      if (lane == rank) {
+        my_top = best;
+      }
+    }
+
+    const uint32_t max_key = __shfl_sync(full_warp, my_top, 0);
+    const uint16_t max_u16 = static_cast<uint16_t>(max_key >> 16);
+    const bool row_bad = (bad_flag != 0u) || (max_u16 <= 0x007fu);
+
+    float w = 0.0f;
+    if (!row_bad && lane < topk) {
+      const float max_val = order_key_to_float(max_u16);
+      const float val = order_key_to_float(static_cast<uint16_t>(my_top >> 16));
+      w = expf(val - max_val);
+    }
+
+    float selected_sum = w;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      selected_sum += __shfl_xor_sync(full_warp, selected_sum, offset);
+    }
+
+    if (lane < topk) {
+      const int pair_idx = tok * topk + lane;
+      int32_t final_id;
+      float final_weight;
+      if (row_bad || !isfinite(selected_sum) || !(selected_sum > 0.0f)) {
+        final_id = lane;
+        final_weight = __int_as_float(0x7fc00000);
+      } else {
+        final_id = (experts - 1) - static_cast<int32_t>(my_top & 0x1ffu);
+        final_weight = w / selected_sum;
+      }
+      if (topk_ids != nullptr) {
+        topk_ids[pair_idx] = final_id;
+      }
+      topk_weights[pair_idx] = final_weight;
+      s_ids[pair_idx] = static_cast<uint16_t>(final_id);
+    }
+  }
+  __syncthreads();
+
+  // Phase 2a: Warps 0..active_warps-1 (<= 20 warps for <= 640 pairs) histogram s_ids
+  // in a single step with zero register arrays and compute intra-warp stable ranks.
+  int my_expert = -1;
+  int my_rank_in_warp = 0;
+  if (warp_id < active_warps) {
+    const int e = (tid < pairs) ? static_cast<int>(s_ids[tid]) : -1;
+    const bool valid = static_cast<unsigned>(e) < static_cast<unsigned>(experts);
+    my_expert = valid ? e : -1;
+    const unsigned peers = __match_any_sync(full_warp, my_expert);
+    const unsigned lower_lanes = (1u << lane) - 1u;
+    my_rank_in_warp = __popc(peers & lower_lanes);
+    if (valid && lane == __ffs(peers) - 1) {
+      warp_counts[warp_id][my_expert] = static_cast<uint32_t>(__popc(peers));
+    }
+  }
+  __syncthreads();
+
+  // Phase 2b: Threads 0..511 (1 thread per expert) compute exclusive per-warp prefix sums
+  // and padded block_size=8 offsets across all 512 experts.
+  int padded = 0;
+  int inclusive = 0;
+  if (tid < experts) {
+    uint32_t count = 0u;
+#pragma unroll 1
+    for (int w = 0; w < active_warps; ++w) {
+      const uint32_t c = warp_counts[w][tid];
+      warp_counts[w][tid] = count;
+      count += c;
+    }
+    padded = static_cast<int>(
+        (count + moe_block_size - 1u) / moe_block_size * moe_block_size);
+    inclusive = padded;
+#pragma unroll
+    for (int delta = 1; delta < 32; delta <<= 1) {
+      const int previous = __shfl_up_sync(full_warp, inclusive, delta);
+      if (lane >= delta) {
+        inclusive += previous;
+      }
+    }
+    if (lane == 31) {
+      warp_sums[warp_id] = inclusive;
+    }
+  }
+  __syncthreads();
+
+  if (tid < experts) {
+    int offset = inclusive - padded;
+    for (int w = 0; w < warp_id; ++w) {
+      offset += warp_sums[w];
+    }
+    offsets[tid] = offset;
+    if (tid == experts - 1) {
+      offsets[experts] = offset + padded;
+    }
+  }
+  __syncthreads();
+
+  // Phase 2c: Capacity check, total_tokens_post_pad, vectorized int4 sentinel fill of
+  // sorted_token_ids[0..total), exact expert_ids[0..total_m_blocks) (zero tail writes),
+  // and stable ascending-pair scatter.
+  const int total = offsets[experts];
+  const int total_m_blocks = total / moe_block_size;
+  if (total > max_num_tokens_padded || total_m_blocks > max_num_m_blocks) {
+    __trap();
+    return;
+  }
+  if (tid == 0) {
+    *total_tokens_post_pad = total;
+  }
+
+  const int misalignment =
+      (reinterpret_cast<uintptr_t>(sorted_token_ids) / sizeof(int32_t)) & 3u;
+  const int to_alignment = (4 - misalignment) & 3;
+  const int head = total < to_alignment ? total : to_alignment;
+  const int vectors = (total - head) / 4;
+  if (tid < head) {
+    sorted_token_ids[tid] = pairs;
+  }
+  for (int i = tid; i < vectors; i += threads) {
+    reinterpret_cast<int4*>(sorted_token_ids + head)[i] =
+        make_int4(pairs, pairs, pairs, pairs);
+  }
+  const int tail = head + vectors * 4 + tid;
+  if (tail < total) {
+    sorted_token_ids[tail] = pairs;
+  }
+  if (tid < experts) {
+    for (int index = offsets[tid]; index < offsets[tid + 1]; index += moe_block_size) {
+      expert_ids[index / moe_block_size] = tid;
+    }
+  }
+  __syncthreads();
+
+  if (my_expert >= 0) {
+    const int index = offsets[my_expert] +
+                      static_cast<int>(warp_counts[warp_id][my_expert]) +
+                      my_rank_in_warp;
+    sorted_token_ids[index] = tid;
+  }
+}

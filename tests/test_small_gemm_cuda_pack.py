@@ -44,6 +44,14 @@ ptxas info    : Compiling entry function 'bf16_silu_mul_gemm_tc_m8_n8_prepacked_
 ptxas info    : Function properties for bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 50 registers, 1152 bytes smem, 400 bytes cmem[0]
+ptxas info    : Compiling entry function 'bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda' for 'sm_80'
+ptxas info    : Function properties for bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 58 registers, 2560 bytes smem, 400 bytes cmem[0]
+ptxas info    : Compiling entry function 'bf16_gemm_tc_m8_small_n_sk_cuda' for 'sm_80'
+ptxas info    : Function properties for bf16_gemm_tc_m8_small_n_sk_cuda
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 54 registers, 1156 bytes smem, 412 bytes cmem[0]
 """
 
 
@@ -126,7 +134,7 @@ class SmallGemmCudaPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / small_gemm_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 7)
+            self.assertEqual(len(manifest["kernels"]), 9)
             self.assertEqual(
                 [k["name"] for k in manifest["kernels"]],
                 [
@@ -137,6 +145,8 @@ class SmallGemmCudaPackTest(unittest.TestCase):
                     "bf16_repack_b_tc_m8_cuda",
                     "bf16_gemm_tc_m8_n8_prepacked_cuda",
                     "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda",
+                    "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda",
+                    "bf16_gemm_tc_m8_small_n_sk_cuda",
                 ],
             )
             for kernel, (_name, expected_ntile, expected_grid, expected_stages, expected_args) in zip(
@@ -185,7 +195,7 @@ class SmallGemmCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 7 kernels", proc.stdout)
+            self.assertIn("wrote 9 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -256,6 +266,8 @@ class SmallGemmCudaPackTest(unittest.TestCase):
                     "bf16_repack_b_tc_m8_cuda",
                     "bf16_gemm_tc_m8_n8_prepacked_cuda",
                     "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda",
+                    "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda",
+                    "bf16_gemm_tc_m8_small_n_sk_cuda",
                 ],
             )
             self.assertEqual(plan["m_values"], [1, 2, 3, 4, 5, 6, 7, 8])
@@ -317,9 +329,15 @@ class SmallGemmCudaPackTest(unittest.TestCase):
         self.assertIn("TC_M8_N8_SMEM_STRIDE = 9", source)
         for name, *_ in small_gemm_cuda.KERNEL_CONFIGS:
             self.assertIn(name, source)
-        self.assertNotIn("atomicAdd", source)
-        self.assertNotIn("atomicCAS", source)
-        self.assertNotIn("__threadfence", source)
+        # All zero-global-split-K kernels (everything before bf16_gemm_tc_m8_small_n_sk_cuda)
+        # must remain completely free of global atomics and fences.
+        zero_sk_prefix, sk_suffix = source.split("bf16_gemm_tc_m8_small_n_sk_cuda", 1)
+        self.assertNotIn("atomicAdd", zero_sk_prefix)
+        self.assertNotIn("atomicCAS", zero_sk_prefix)
+        self.assertNotIn("__threadfence", zero_sk_prefix)
+        # The opt-in small-N Split-K kernel must use deterministic self-cleaning arrival.
+        self.assertIn("atom.acq_rel.gpu.global.add.u32", sk_suffix)
+        self.assertIn("atomicExch", sk_suffix)
 
 
 if __name__ == "__main__":

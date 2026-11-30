@@ -34,6 +34,8 @@ pub(super) const FUSED_ROUTER_ALIGN8_KERNEL: &str = "router_top10_align8_fused_e
 pub(super) const FUSED_ROUTER_ALIGN8_MAX_TOKENS: u32 = 16;
 pub(super) const FUSED_ROUTER_ALIGN8_M8_V2_KERNEL: &str = "router_top10_align8_m8_v2_e512_k10";
 pub(super) const FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS: u32 = 8;
+pub(super) const FUSED_ROUTER_ALIGN8_M64_V2_KERNEL: &str = "router_top10_align8_m64_v2_e512_k10";
+pub(super) const FUSED_ROUTER_ALIGN8_M64_V2_MAX_TOKENS: u32 = 64;
 pub(super) const MOE_REDUCE_SHARED_GATE_V2_KERNEL: &str = "moe_reduce_shared_gate_strided_bf16_v2";
 pub(super) const MOE_REDUCE_SHARED_GATE_V3_KERNEL: &str = "moe_reduce_shared_gate_strided_bf16_v3";
 pub(super) const EMBED_BROADCAST_PLE_FP8_LUT_KERNEL: &str = "embed_broadcast_ple_fp8_lut_cuda";
@@ -285,6 +287,10 @@ impl<'ctx> RouterCudaBackend<'ctx> {
 
     pub fn has_fused_router_align8_m8_v2(&self) -> bool {
         self.specs.contains_key(FUSED_ROUTER_ALIGN8_M8_V2_KERNEL)
+    }
+
+    pub fn has_fused_router_align8_m64_v2(&self) -> bool {
+        self.specs.contains_key(FUSED_ROUTER_ALIGN8_M64_V2_KERNEL)
     }
 
     pub fn has_moe_reduce_shared_gate_v2(&self) -> bool {
@@ -661,6 +667,55 @@ impl<'ctx> RouterCudaBackend<'ctx> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_fused_router_align8_m64_v2(
+        &self,
+        stream: &Stream<'ctx>,
+        logits: KernelArg<'ctx, '_>,
+        logits_stride: u32,
+        topk_ids: &DeviceBuffer<'ctx, i32>,
+        topk_weights: &DeviceBuffer<'ctx, f32>,
+        sorted_token_ids: &DeviceBuffer<'ctx, i32>,
+        expert_ids: &DeviceBuffer<'ctx, i32>,
+        total_tokens_post_pad: &DeviceBuffer<'ctx, i32>,
+        tokens: u32,
+        max_num_tokens_padded: u32,
+        max_num_m_blocks: u32,
+    ) -> Result<(), ExecutorError> {
+        let Some(spec) = self.specs.get(FUSED_ROUTER_ALIGN8_M64_V2_KERNEL) else {
+            return Err(ExecutorError::Manifest(format!(
+                "router_cuda kernel set is missing {FUSED_ROUTER_ALIGN8_M64_V2_KERNEL}; rebuild router_cuda for Wave V5B batched fused router+align8 v2"
+            )));
+        };
+        let max_tokens = spec
+            .constexprs
+            .get("MAX_TOKENS")
+            .copied()
+            .unwrap_or(FUSED_ROUTER_ALIGN8_M64_V2_MAX_TOKENS);
+        if tokens > max_tokens {
+            return Err(ExecutorError::Manifest(format!(
+                "{FUSED_ROUTER_ALIGN8_M64_V2_KERNEL} supports at most {max_tokens} tokens, got {tokens}"
+            )));
+        }
+        self.launch(
+            stream,
+            FUSED_ROUTER_ALIGN8_M64_V2_KERNEL,
+            tokens,
+            &[
+                logits,
+                topk_ids.as_arg(),
+                topk_weights.as_arg(),
+                sorted_token_ids.as_arg(),
+                expert_ids.as_arg(),
+                total_tokens_post_pad.as_arg(),
+                (logits_stride as i32).into(),
+                (tokens as i32).into(),
+                (max_num_tokens_padded as i32).into(),
+                (max_num_m_blocks as i32).into(),
+            ],
+        )
+    }
+
     pub fn launch_marlin_align_chunk256(
         &self,
         stream: &Stream<'ctx>,
@@ -835,6 +890,17 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("TOPK", 10),
             ],
             16,
+        ),
+        FUSED_ROUTER_ALIGN8_M64_V2_KERNEL => (
+            FUSED_ROUTER_ALIGN8_ARGS,
+            "(1, 1, 1)",
+            &[
+                ("EXPERTS", 512),
+                ("MAX_TOKENS", FUSED_ROUTER_ALIGN8_M64_V2_MAX_TOKENS),
+                ("MOE_BLOCK_SIZE", 8),
+                ("TOPK", 10),
+            ],
+            32,
         ),
         MOE_REDUCE_SHARED_GATE_V2_KERNEL => (
             &[
@@ -1226,6 +1292,24 @@ pub(crate) fn write_mock_pack_v17(directory: &Path) {
         "num_stages": 1,
         "shared_memory_bytes": 0,
         "grid": "(cdiv(M, 4), 1, 1)",
+        "cubin": "router_top10.cubin",
+        "sha256": digest
+    }));
+    kernels.push(serde_json::json!({
+        "name": FUSED_ROUTER_ALIGN8_M64_V2_KERNEL,
+        "entry_symbol": FUSED_ROUTER_ALIGN8_M64_V2_KERNEL,
+        "arguments": make_args(FUSED_ROUTER_ALIGN8_ARGS),
+        "hidden_arguments": [],
+        "constexprs": {
+            "EXPERTS": 512,
+            "MAX_TOKENS": FUSED_ROUTER_ALIGN8_M64_V2_MAX_TOKENS,
+            "MOE_BLOCK_SIZE": 8,
+            "TOPK": 10
+        },
+        "num_warps": 32,
+        "num_stages": 1,
+        "shared_memory_bytes": 0,
+        "grid": "(1, 1, 1)",
         "cubin": "router_top10.cubin",
         "sha256": digest
     }));
@@ -2010,6 +2094,7 @@ mod tests {
         assert!(v17.has_fast_align32_3072());
         assert!(v17.has_ple_short_conv_prefill());
         assert!(v17.has_bf16_pp_pack());
+        assert!(v17.has_fused_router_align8_m64_v2());
 
         // Sizing helpers match the exact BF16 exponent-delta stream layout.
         assert_eq!(bf16_pp_num_blocks(0, 10_240), 0);
@@ -2078,5 +2163,47 @@ mod tests {
         assert_eq!(launches[3].name, BF16_PP_UNPACK_KERNEL);
         assert_eq!(launches[3].grid, [320, 1, 1]);
         assert_eq!(launches[3].block, [128, 1, 1]);
+
+        // 4) Wave V5B router_top10_align8_m64_v2_e512_k10: dispatches M<=64, rejects M=65.
+        let logits64 = ctx.allocate::<u16>(64 * 1800).unwrap();
+        let weights64 = ctx.allocate::<f32>(64 * 10).unwrap();
+        mock::clear_launches();
+        v17.launch_fused_router_align8_m64_v2(
+            &stream,
+            logits64.as_arg(),
+            1800,
+            &ids,
+            &weights64,
+            &sorted,
+            &blocks,
+            &total,
+            64,
+            46_592,
+            1_456,
+        )
+        .unwrap();
+        let err = v17
+            .launch_fused_router_align8_m64_v2(
+                &stream,
+                logits64.as_arg(),
+                1800,
+                &ids,
+                &weights64,
+                &sorted,
+                &blocks,
+                &total,
+                65,
+                46_592,
+                1_456,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("at most 64 tokens"), "{err}");
+        let m64_launches = mock::launches();
+        assert_eq!(m64_launches.len(), 1);
+        assert_eq!(m64_launches[0].name, FUSED_ROUTER_ALIGN8_M64_V2_KERNEL);
+        assert_eq!(m64_launches[0].grid, [1, 1, 1]);
+        assert_eq!(m64_launches[0].block, [1024, 1, 1]);
+        assert_eq!(m64_launches[0].arguments[6], 1800);
+        assert_eq!(m64_launches[0].arguments[7], 64);
     }
 }

@@ -23,6 +23,8 @@ TC_M8_K_ALIGN = 64
 TC_M8_N_ALIGN = 8
 TC_M8_N8_TILE = 8
 TC_M8_N16_TILE = 16
+TC_M8_SMALL_N_MAX_N = 512
+TC_M8_SMALL_N_MAX_SPLIT_K = 8
 MAX_STATIC_SMEM_BYTES = 48 * 1024
 
 GEMM_ARGUMENTS: list[tuple[str, str]] = [
@@ -33,6 +35,19 @@ GEMM_ARGUMENTS: list[tuple[str, str]] = [
     ("n", "i32"),
     ("k", "i32"),
     ("ldc", "i32"),
+]
+
+SMALL_N_SK_GEMM_ARGUMENTS: list[tuple[str, str]] = [
+    ("a_ptr", "*bf16"),
+    ("b_ptr", "*bf16"),
+    ("c_ptr", "*bf16"),
+    ("partials_ptr", "*fp32"),
+    ("locks_ptr", "*u32"),
+    ("m", "i32"),
+    ("n", "i32"),
+    ("k", "i32"),
+    ("ldc", "i32"),
+    ("split_k", "i32"),
 ]
 
 SILU_MUL_GEMM_ARGUMENTS: list[tuple[str, str]] = [
@@ -85,6 +100,20 @@ KERNEL_CONFIGS: list[tuple[str, int, str, int, list[tuple[str, str]]]] = [
         "(cdiv(N, 8), 1, 1)",
         4,
         SILU_MUL_GEMM_ARGUMENTS,
+    ),
+    (
+        "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda",
+        TC_M8_N16_TILE,
+        "(cdiv(N, 16), 1, 1)",
+        3,
+        SILU_MUL_GEMM_ARGUMENTS,
+    ),
+    (
+        "bf16_gemm_tc_m8_small_n_sk_cuda",
+        TC_M8_N8_TILE,
+        "(cdiv(N, 8), B, 1)",
+        4,
+        SMALL_N_SK_GEMM_ARGUMENTS,
     ),
 ]
 

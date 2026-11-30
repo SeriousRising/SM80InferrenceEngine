@@ -519,6 +519,93 @@ int main() {
   check_v2(edge, 1800, 8, true, false);
   check_v2(edge, 1800, 8, false, false);
 
+  // 3b. Wave V5B router_top10_align8_m64_v2_e512_k10 parity across M=0..64.
+  int m64_v2_cases = 0;
+  auto check_m64_v2 = [&](const std::vector<__nv_bfloat16>& logits, int stride, int tokens, bool exact, bool null_ids) {
+    const int pairs = tokens * 10;
+    std::vector<int32_t> ref_ids(pairs, guard);
+    std::vector<float> ref_w(pairs, -99.0f);
+    if (tokens > 0) {
+      int grid_x = (tokens + 3) / 4;
+      for (int bx = 0; bx < grid_x; ++bx) {
+        run_cta(128, bx, [&] {
+          router_top10_cuda(logits.data(), ref_ids.data(), ref_w.data(), stride, tokens);
+        });
+      }
+    }
+    int ref_cap = pairs + 512 * 7;
+    int ref_bcap = ref_cap / 8 + 4;
+    std::vector<int32_t> ref_sorted(ref_cap, guard);
+    std::vector<int32_t> ref_experts(ref_bcap, guard);
+    int32_t ref_total = guard;
+    run_cta(1024, 0, [&] {
+      marlin_moe_align8_fast_e512_k10(ref_ids.data(), ref_sorted.data(), ref_experts.data(), &ref_total, tokens, ref_cap, ref_bcap);
+    });
+    int ref_blocks = ref_total / 8;
+
+    int max_padded = exact ? ref_total : ref_cap;
+    int max_blocks = exact ? (tokens == 0 ? 4 : ref_blocks) : ref_bcap;
+    int head = exact ? 1 : 0;
+    std::vector<int32_t> got_ids(pairs, guard);
+    std::vector<float> got_w(pairs, -99.0f);
+    std::vector<int32_t> got_sorted(head + max_padded + 1, guard);
+    std::vector<int32_t> got_experts(max_blocks + 1, guard);
+    int32_t got_total = guard;
+    run_cta(1024, 0, [&] {
+      router_top10_align8_m64_v2_e512_k10(
+          logits.data(),
+          null_ids ? nullptr : got_ids.data(),
+          got_w.data(),
+          got_sorted.data() + head,
+          got_experts.data(),
+          &got_total,
+          stride,
+          tokens,
+          max_padded,
+          max_blocks);
+    });
+
+    assert(got_total == ref_total);
+    if (!null_ids) {
+      for (int i = 0; i < pairs; ++i) assert(got_ids[i] == ref_ids[i]);
+    }
+    for (int i = 0; i < pairs; ++i) {
+      if (std::isnan(ref_w[i])) {
+        assert(std::isnan(got_w[i]));
+      } else {
+        float diff = std::fabs(got_w[i] - ref_w[i]);
+        assert(diff <= 1e-6f);
+      }
+    }
+    for (int i = 0; i < head; ++i) assert(got_sorted[i] == guard);
+    for (int i = 0; i < ref_total; ++i) assert(got_sorted[head + i] == ref_sorted[i]);
+    for (int i = head + ref_total; i < static_cast<int>(got_sorted.size()); ++i) assert(got_sorted[i] == guard);
+    for (int i = 0; i < ref_blocks; ++i) assert(got_experts[i] == ref_experts[i]);
+    for (int i = ref_blocks; i <= max_blocks; ++i) assert(got_experts[i] == guard);
+    ++m64_v2_cases;
+  };
+
+  for (int m : {0, 1, 5, 8, 9, 16, 32, 40, 64}) {
+    for (int stride : {512, 1800, 1793}) {
+      std::vector<__nv_bfloat16> logits(static_cast<size_t>(m) * stride);
+      for (auto& x : logits) x = __float2bfloat16_rn(dist(rng));
+      check_m64_v2(logits, stride, m, true, false);
+      check_m64_v2(logits, stride, m, false, m == 40);
+    }
+  }
+  {
+    std::vector<__nv_bfloat16> base_row(512);
+    for (auto& x : base_row) x = __float2bfloat16_rn(dist(rng));
+    std::vector<__nv_bfloat16> same64(64 * 512);
+    for (int t = 0; t < 64; ++t) {
+      std::copy(base_row.begin(), base_row.end(), same64.begin() + t * 512);
+    }
+    check_m64_v2(same64, 512, 64, true, false);
+    check_m64_v2(same64, 512, 64, false, false);
+  }
+  check_m64_v2(edge, 1800, 8, true, false);
+  assert(m64_v2_cases > 0);
+
   // 4. Wave D9 vectorized uint4 moe_reduce_shared_gate_strided_bf16_v2 bit-exact parity vs v1.
   int reduce_v2_cases = 0;
   for (int m : {1, 5, 7, 8}) {
@@ -753,7 +840,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / router_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 19)
+            self.assertEqual(len(manifest["kernels"]), 20)
             names = [k["name"] for k in manifest["kernels"]]
             self.assertEqual(
                 names,
@@ -777,6 +864,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                     "ple_short_conv_prefill_cuda",
                     "bf16_pp_pack_cuda",
                     "bf16_pp_unpack_cuda",
+                    "router_top10_align8_m64_v2_e512_k10",
                 ],
             )
             legacy_align = manifest["kernels"][5]
@@ -862,6 +950,17 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                     expected_warps = 4
                     self.assertEqual(kernel["grid"], "(cdiv(M, 4), 1, 1)")
                     self.assertEqual(kernel["constexprs"], {"BLOCK_ELEMS": 128})
+                elif index == 19:
+                    expected_warps = 32
+                    self.assertEqual(
+                        kernel["arguments"],
+                        router_cuda.arguments(router_cuda.FUSED_ROUTER_ALIGN8_ARGS),
+                    )
+                    self.assertEqual(kernel["grid"], "(1, 1, 1)")
+                    self.assertEqual(
+                        kernel["constexprs"],
+                        {"EXPERTS": 512, "MAX_TOKENS": 64, "MOE_BLOCK_SIZE": 8, "TOPK": 10},
+                    )
                 self.assertEqual(kernel["num_warps"], expected_warps)
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
                 self.assertEqual(kernel["cubin"], router_cuda.CUBIN_NAME)
@@ -886,7 +985,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 19 kernels", proc.stdout)
+            self.assertIn("wrote 20 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -910,9 +1009,10 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             self.assertEqual(payload["align_fast_block_sizes"], [8, 16, 32, 64])
             self.assertEqual(payload["fused_router_align8_m_values"], list(range(17)))
             self.assertEqual(payload["router_align_v2_m_values"], [0, 1, 2, 5, 7, 8])
+            self.assertEqual(payload["router_align_m64_v2_m_values"], [0, 1, 5, 8, 9, 16, 32, 40, 64])
             self.assertEqual(payload["moe_reduce_v2_m_values"], [1, 2, 5, 7, 8, 20, 40, 80])
             self.assertTrue(payload["ptxas_spill_check"])
-            self.assertEqual(len(payload["kernels"]), 19)
+            self.assertEqual(len(payload["kernels"]), 20)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_reference_marlin_align8_python_handles_up_to_256_tokens(self):

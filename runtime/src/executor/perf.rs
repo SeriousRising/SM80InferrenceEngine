@@ -83,12 +83,14 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "moe_reduce_shared_gate_strided_bf16_v2"
         | super::small_gemm_cuda::TC_M8_SILU_MUL_N8_KERNEL
         | super::small_gemm_cuda::TC_M8_SILU_MUL_N16_KERNEL
-        | super::small_gemm_cuda::TC_M8_SILU_MUL_N8_PREPACKED_KERNEL => "moe",
+        | super::small_gemm_cuda::TC_M8_SILU_MUL_N8_PREPACKED_KERNEL
+        | super::small_gemm_cuda::TC_M8_SILU_MUL_N16_PREPACKED_KERNEL => "moe",
         name if name.starts_with("marlin_nvfp4_fast_") => "moe",
         "router_top10"
         | "router_top10_cuda"
         | "router_top10_align8_fused_e512_k10"
         | "router_top10_align8_m8_v2_e512_k10"
+        | "router_top10_align8_m64_v2_e512_k10"
         | super::small_gemm_cuda::TC_M8_N8_KERNEL
         | super::small_gemm_cuda::TC_M8_N16_KERNEL
         | super::small_gemm_cuda::TC_M8_N8_PREPACKED_KERNEL
@@ -116,6 +118,11 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::gdn_cuda::CONV_PREPARE_BA_TREE_K8_KERNEL
         | super::gdn_cuda::GATED_RMS_NORM_KERNEL
         | super::gdn_cuda::BATCH_COMMIT_RESTORE_KERNEL
+        | super::gdn_cuda::DELTA_REPLAY_K8_KERNEL
+        | super::gdn_cuda::DELTA_REPLAY_K8_V2_KERNEL
+        | super::gdn_cuda::DELTA_REPLAY_K8_FUSED_NORM_KERNEL
+        | super::gdn_cuda::DELTA_REPLAY_TREE_K8_KERNEL
+        | super::gdn_cuda::FLUSH_DELTA_REPLAY_KERNEL
         | super::gdn_chunk_cuda::WY_PREP_KERNEL
         | super::gdn_chunk_cuda::WY_PREP_V5_KERNEL
         | super::gdn_chunk_cuda::STATE_SCAN_KERNEL
@@ -125,7 +132,9 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V4_KERNEL
         | super::gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V5_KERNEL
         | "gdn_gated_rms_norm" => "gdn_conv_recurrent",
-        "w8a16_gemm" | "split_ba_bf16" => "gdn_projection",
+        "w8a16_gemm" | "split_ba_bf16" | super::small_gemm_cuda::TC_M8_SMALL_N_SK_KERNEL => {
+            "gdn_projection"
+        }
         name if name.starts_with("marlin_dense_u8_") => "gdn_projection",
         "qsa_qk_norm_rope_cache"
         | "qsa_index_prep"

@@ -733,6 +733,30 @@ def build_gdn_cuda(
             "cubin": "gdn_warp.cubin",
             "sha256": digest,
         },
+        {
+            "name": "gdn_recurrent_delta_replay_k8_v2",
+            "entry_symbol": "gdn_recurrent_delta_replay_k8_v2",
+            "arguments": arguments(DELTA_REPLAY_COMMON_ARGUMENTS),
+            "hidden_arguments": [],
+            "constexprs": {
+                "H": 16,
+                "HV": 48,
+                "K": 128,
+                "V": GDN_V,
+                "LANES_PER_ROW": 32,
+                "R_V": 4,
+                "WARPS_PER_BLOCK": 8,
+                "V_TILES": 4,
+                "STREAMING_STORE": 1,
+                "MAX_STEPS": GDN_SEQLEN_K8,
+            },
+            "num_warps": 8,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "grid": "(4, B * 48, 1)",
+            "cubin": "gdn_warp.cubin",
+            "sha256": digest,
+        },
     ]
 
     manifest = {
