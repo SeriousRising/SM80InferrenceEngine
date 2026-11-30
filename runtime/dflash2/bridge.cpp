@@ -92,7 +92,7 @@ struct Model {
 
     template<class Gather>
     void append(const Span *spans, int64_t n, const int64_t *physical, int64_t total, Gather &&gather,
-                const std::function<void()> &before_ring = {}) {
+                const std::function<void()> &before_ring = {}, std::vector<Tensor> *held = nullptr) {
         validate(spans, n);
         TORCH_CHECK(total > 0 && total <= std::numeric_limits<int64_t>::max() / feature_width,
                     "invalid DFlash2 feature count");
@@ -114,11 +114,14 @@ struct Model {
         TORCH_CHECK(offset == total, "DFlash2 span sizes do not match features");
         auto projected = retry_after_graph_oom("project", [&] {
             auto features = gather(ranges, int64_t(positions.size()));
-            return module.get_method("project")({features, at::tensor(positions, at::kLong).to(device)}).toTuple();
+            auto locations = at::tensor(positions, at::kLong).to(device);
+            if (held) { held->push_back(features); held->push_back(locations); }
+            return module.get_method("project")({features, locations}).toTuple();
         });
         const auto &kv = projected->elements();
         TORCH_CHECK(kv.size() == 2, "DFlash2 project must return keys and values");
         auto keys = kv[0].toTensor(), values = kv[1].toTensor();
+        if (held) { held->push_back(keys); held->push_back(values); }
         std::vector<int64_t> shape{layers, int64_t(positions.size()), heads, width};
         TORCH_CHECK(keys.sizes() == shape && values.sizes() == shape &&
                     keys.scalar_type() == at::kBFloat16 && values.scalar_type() == at::kBFloat16 &&
@@ -137,6 +140,11 @@ struct Model {
             return pending;
         });
         for (auto &[cache, ring] : new_rings) *cache = std::move(ring);
+        if (held) for (int64_t i = 0; i < n; ++i) {
+            auto &ring = slot(spans[i].slot);
+            held->push_back(ring.keys);
+            held->push_back(ring.values);
+        }
         offset = 0;
         try {
             for (int64_t i = 0; i < n; ++i) {
@@ -285,11 +293,13 @@ const char *sm80_dflash2_append_device_v1(Model *m, const Span *s, int64_t n, co
             // another thread. Complete its pending work before we hand off.
             dflash2::with_retained_primary(ordinal, [&](auto &cuda, CUdevice d, CUcontext p) {
                 auto caller = cuda.current();
-                if (caller != p) cuda.check(cuda.set(p), "bind caller per-thread stream");
-                dflash2::with_cleanup([&] { cuda.drain(CU_STREAM_PER_THREAD); }, [&] {
-                    if (caller != p) cuda.check(cuda.set(caller), "restore caller of per-thread stream");
-                    TORCH_CHECK(cuda.current() == caller, "DFlash2 per-thread stream lost caller ", caller,
-                                " on GPU ", d);
+                dflash2::with_cleanup([&] {
+                    if (caller != p) cuda.check(cuda.set(p), "bind caller per-thread stream");
+                    cuda.drain(CU_STREAM_PER_THREAD);
+                }, [&] {
+                    dflash2::TapDriver::FenceError error;
+                    cuda.restore_binding(caller, error);
+                    cuda.check(error.status, error.operation);
                 });
             });
         }
@@ -301,26 +311,29 @@ const char *sm80_dflash2_append_device_v1(Model *m, const Span *s, int64_t n, co
                     c10::cuda::setCurrentCUDAStream(caller_stream);
                     auto stream = static_cast<CUstream>(caller_stream.stream());
                     cuda.validate_stream(primary, stream);
+                    // Keep all bridge-owned inputs, outputs and ring storage
+                    // alive until every producing queue has completed.
+                    std::vector<Tensor> held;
                     dflash2::with_cleanup([&] {
                         m->append(s, n, physical, rows, [&](const auto &ranges, int64_t kept) {
                             static_assert(feature_width == dflash2::tap_width * layers);
                             auto result = at::empty({kept, feature_width},
                                                     at::TensorOptions().device(m->device).dtype(at::kBFloat16));
                             cuda.on_stream(primary, device, stream, [&] {
-                                    dflash2::with_cleanup([&] {
-                                        cuda.copy(matrices, ranks, ranges, rows, kept, device, primary, stream,
-                                                  reinterpret_cast<CUdeviceptr>(result.data_ptr()));
-                                    }, [&] { cuda.drain(stream); });
+                                dflash2::with_cleanup([&] {
+                                    cuda.copy(matrices, ranks, ranges, rows, kept, device, primary, stream,
+                                              reinterpret_cast<CUdeviceptr>(result.data_ptr()));
+                                }, [&] { cuda.drain(stream); });
                             });
                             return result;
-                            }, [&] {
-                                cuda.rebind_worker(primary, device);
-                                c10::cuda::setCurrentCUDAStream(caller_stream);
-                            });
+                        }, [&] {
+                            cuda.finish_work(primary, stream, false);
+                            C10_CUDA_CHECK(c10::cuda::SetDevice(ordinal, true));
+                            c10::cuda::setCurrentCUDAStream(caller_stream);
+                        }, &held);
                         rings_written = true;
                     }, [&] {
-                        auto displaced = cuda.rebind_worker(primary, device);
-                        cuda.drain(stream);
+                        auto displaced = cuda.finish_work(primary, stream, true);
                         TORCH_CHECK(!displaced || !rings_written, "DFlash2 ring writes changed the worker CUDA context");
                     });
                 });

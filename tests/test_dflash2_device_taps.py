@@ -1,6 +1,8 @@
 """DFlash2 v1 transfer probe. Set SM80_TEST_DFLASH2_DEVICE_BRIDGE and SM80_TEST_DFLASH2_TAP_GPUS=0,1."""
 
 import ctypes as c
+import hashlib
+import json
 from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import os
@@ -106,6 +108,88 @@ class Driver:
             finally:
                 # cuCtxDestroy releases the context's events, streams and allocations.
                 self.call("cuCtxDestroy_v2", ctx)
+
+
+def real_features():
+    import torch
+
+    values = torch.randn((28, 12800), generator=torch.Generator().manual_seed(719),
+                         device="cpu", dtype=torch.float32).to(torch.bfloat16)
+    left = values[:, :7680].contiguous()
+    right = values[:, 7680:].contiguous()
+    if not torch.equal(values, torch.cat((left, right), dim=1)):
+        raise AssertionError("rank tap slices did not reconstruct the original BF16 features")
+    digest = hashlib.sha256(c.string_at(values.data_ptr(), values.numel() * values.element_size())).hexdigest()
+    return values, digest
+
+
+def archive_order(order):
+    """Run a transfer order in this fresh process and return one result per invocation."""
+    import torch
+
+    if not order or set(order) - {"H", "D"}:
+        raise ValueError("archive order must contain H and D transfer modes")
+    rank0, rank1 = map(int, os.environ["SM80_TEST_DFLASH2_TAP_GPUS"].split(","))
+    lib = load_bridge()
+    driver = Driver()
+    values, digest = real_features()
+    rows = len(values)
+    append = (Span * 1)(Span(0, 0, rows))
+    draft = (Span * 1)(Span(0, rows, 794))
+    physical = (c.c_int64 * 1)(rows)
+    archive = os.fsencode(os.environ["SM80_TEST_DFLASH2_REAL_MODEL"])
+
+    def checked(error):
+        if error is not None:
+            raise RuntimeError(error.decode())
+
+    with ExitStack() as allocations:
+        left = allocations.enter_context(driver.uploaded(values[:, :7680], rank0, 0, 3))
+        right = allocations.enter_context(driver.uploaded(values[:, 7680:], rank1, 3, 2))
+        matrices = (Matrix * 2)(left, right)
+
+        def run():
+            handle = c.c_void_p()
+            checked(lib.sm80_dflash2_open(archive, rank1, 1, c.byref(handle)))
+            observed = []
+            try:
+                for index, mode in enumerate(order):
+                    if index:
+                        checked(lib.sm80_dflash2_reset(handle, 0))
+                    if mode == "D":
+                        checked(lib.sm80_dflash2_append_device_v1(handle, append, 1, physical, matrices, 2))
+                    else:
+                        checked(lib.sm80_dflash2_append(handle, append, 1, values.data_ptr(), rows))
+                    ids = (c.c_int32 * 7)()
+                    checked(lib.sm80_dflash2_draft(handle, draft, 1, ids))
+                    observed.append(list(ids))
+            finally:
+                lib.sm80_dflash2_close(handle)
+            return {"order": order, "features_sha256": digest, "ids": observed}
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            return worker.submit(run).result()
+
+
+def fresh_archive_order(order):
+    result = subprocess.run([sys.executable, __file__, "--archive-order", order],
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise AssertionError(f"{order} failed in a fresh process\n{result.stdout}\n{result.stderr}")
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+@unittest.skipUnless(os.environ.get("SM80_TEST_DFLASH2_REAL_MODEL") and os.environ.get("SM80_TEST_DFLASH2_TAP_GPUS"),
+                     "set the real model path and both reserved GPU ordinals")
+class RealArchiveOrderTest(unittest.TestCase):
+    def test_same_invocation_parity_across_fresh_processes(self):
+        host = fresh_archive_order("HHHH")
+        for order in ("DDDD", "HHDH", "DDDH", "HDDH", "DHHD"):
+            with self.subTest(order=order):
+                result = fresh_archive_order(order)
+                print(json.dumps(result), flush=True)
+                self.assertEqual(result["features_sha256"], host["features_sha256"])
+                self.assertEqual(result["ids"], host["ids"])
 
 
 @unittest.skipUnless(os.environ.get("SM80_TEST_DFLASH2_DEVICE_BRIDGE"), "requires the v1 tap bridge")
@@ -221,6 +305,9 @@ class RealArchiveDeviceTest(unittest.TestCase):
             for mode in tls_modes:
                 subprocess.run([sys.executable, __file__, "RealArchiveDeviceTest"], check=True,
                                env={**os.environ, "SM80_TEST_DFLASH2_CONTEXT_MODE": mode})
+        # A cold device call must match a cold host call. Use an independent
+        # process so the two paths have identical project/forward call history.
+        host_reference = fresh_archive_order("HH")
         observer = None
         if helper := os.environ.get("SM80_TEST_DFLASH2_C10_PROBE"):
             observer = c.CDLL(helper)
@@ -234,7 +321,8 @@ class RealArchiveDeviceTest(unittest.TestCase):
         # First HTTP prefill in the serving receipt contained 28 rows. Do not
         # run a host projection before the device path initializes cuBLAS.
         rows = 28
-        features = torch.randn((rows, 12800), generator=torch.Generator().manual_seed(719)).bfloat16()
+        features, digest = real_features()
+        self.assertEqual(digest, host_reference["features_sha256"])
         spans = (Span * 1)(Span(0, 0, rows))
         physical = (c.c_int64 * 1)(rows)
         draft = (Span * 1)(Span(0, rows, 794))
@@ -329,7 +417,8 @@ class RealArchiveDeviceTest(unittest.TestCase):
                     self.assertIsNone(lib.sm80_dflash2_reset(handle, 0))
                     self.assertIsNone(lib.sm80_dflash2_append(handle, spans, 1, features.data_ptr(), rows))
                     self.assertIsNone(lib.sm80_dflash2_draft(handle, draft, 1, result))
-                    self.assertEqual(device_ids, list(result), mode)
+                    self.assertEqual(device_ids, host_reference["ids"][0], f"{mode} cold device vs cold host")
+                    self.assertEqual(list(result), host_reference["ids"][1], f"{mode} second host vs second host")
                     print(f"real DFlash2 project {mode}: entry={before!r} exit={after!r} "
                           f"runtime_device={ordinal!r} c10_device={logical!r} proposals={device_ids}", flush=True)
                     return device_ids
@@ -350,4 +439,7 @@ class RealArchiveDeviceTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    if len(sys.argv) == 3 and sys.argv[1] == "--archive-order":
+        print(json.dumps(archive_order(sys.argv[2])), flush=True)
+    else:
+        unittest.main(verbosity=2)

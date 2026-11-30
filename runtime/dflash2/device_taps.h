@@ -80,11 +80,54 @@ struct TapDriver {
         return context;
     }
 
-    // Called while the destination primary is still bound, directly after
-    // submission, including an exception halfway through the borrowed reads.
-    void drain(CUstream stream) const {
+    struct FenceError {
+        CUresult status = CUDA_SUCCESS;
+        const char *operation = nullptr;
+        void remember(CUresult result, const char *name) {
+            if (status == CUDA_SUCCESS && result != CUDA_SUCCESS) { status = result; operation = name; }
+        }
+    };
+
+    // Used only with owned in-flight work or a changed caller binding. Keep
+    // that ownership until the driver confirms completion. Report the first
+    // error after every required fence and restoration has succeeded.
+    template<class Op>
+    void verify(Op op, const char *name, FenceError &error) const {
+        auto result = op();
+        if (result == CUDA_SUCCESS) return;
+        error.remember(result, name);
+        result = op();
+        if (result != CUDA_SUCCESS)
+            std::fprintf(stderr, "DFlash2 CUDA work quarantined: %s failed (%d); retaining until verified\n",
+                         name, int(result));
+        while (result != CUDA_SUCCESS) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            result = op();
+        }
+    }
+
+    CUcontext verified_current(FenceError &error) const {
+        CUcontext result{};
+        verify([&] { return get(&result); }, "cuCtxGetCurrent", error);
+        return result;
+    }
+
+    void restore_binding(CUcontext expected, FenceError &error) const {
+        if (verified_current(error) == expected) return;
+        verify([&] {
+            auto status = set(expected);
+            error.remember(status, "cuCtxSetCurrent restoring binding");
+            // Setting null pops one frame. Inspect before any retry so an
+            // asynchronous error after a successful pop cannot pop twice.
+            return verified_current(error) == expected ? CUDA_SUCCESS :
+                   status == CUDA_SUCCESS ? CUDA_ERROR_INVALID_CONTEXT : status;
+        }, "restore CUDA binding", error);
+    }
+
+    void drain_stream(CUstream stream, FenceError &error) const {
         auto status = sync(stream);
         if (status == CUDA_SUCCESS) return;
+        error.remember(status, "cuStreamSynchronize");
         auto fallback = context_sync();
         if (fallback != CUDA_SUCCESS) {
             // The ABI caller owns the memory. Keep this call (and its Rust
@@ -96,19 +139,27 @@ struct TapDriver {
                 fallback = context_sync();
             }
         }
-        check(status, "cuStreamSynchronize (drained after failure)");
     }
 
-    // ATen guards can rebind the driver context independently of a stream.
-    // Drain that context before switching back to the projection's primary.
-    bool rebind_worker(CUcontext primary, CUdevice device) const {
-        auto active = current();
-        if (active == primary) return false;
-        if (active) check(context_sync(), "drain displaced worker context");
-        C10_CUDA_CHECK(c10::cuda::SetDevice(c10::DeviceIndex(device), true));
-        TORCH_CHECK(current() == primary, "DFlash2 worker failed to restore primary ", primary,
-                    " from ", active, " on GPU ", device);
-        return true;
+    void drain(CUstream stream) const {
+        FenceError error;
+        drain_stream(stream, error);
+        check(error.status, error.operation);
+    }
+
+    // TorchScript may leave work on a side stream or a same-ordinal private
+    // context. Check both producing contexts while the tensors remain owned.
+    bool finish_work(CUcontext primary, CUstream stream, bool ring) const {
+        FenceError error;
+        auto active = verified_current(error);
+        if (active != primary) {
+            if (active) verify([&] { return context_sync(); }, "fence displaced CUDA context", error);
+            restore_binding(primary, error);
+        }
+        if (ring) drain_stream(stream, error);
+        verify([&] { return context_sync(); }, "fence draft primary context", error);
+        check(error.status, error.operation);
+        return active != primary;
     }
 
     // CUDA runtime device guards can replace the top driver frame. Check
