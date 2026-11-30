@@ -1,0 +1,128 @@
+{
+  "date": "2026-11-29",
+  "release": "v16",
+  "environment_scope": "vm131_dual_cmp170hx_pp2_qualification",
+  "hardware": {
+    "gpus": "2x NVIDIA GA100 CMP 170HX (64 GiB HBM2e each = 128 GiB total, 74 SMs, 175 W enforced power cap, SM80)",
+    "pcie": "PCIe Gen2 x16 (GPU 0) + PCIe Gen2 x4 (GPU 1)",
+    "cpu": "16x Intel Xeon E5-2697 v4 @ 2.30 GHz, ~104 GiB guest RAM",
+    "testing_caveat": "Tested and qualified only on NVIDIA CMP 170HX (SM80) and NVIDIA A100 (SM80)."
+  },
+  "model": {
+    "name": "Qwen3.8-Flash-Next-NVFP4",
+    "quantization": "NVFP4 routed MoE (dual gate/up global scales) + W8A16 dense/draft + INT8 GDN-out/QSA/LM-head + host FP8 PLE table",
+    "parallelism": "PP=2 (--pp-split 26), lossless M<=8 adaptive MTP tree speculation (Fork5 M=5 / linear single-graph M=8)"
+  },
+  "git_code_commit": "d678683d",
+  "binary_sha256": "464fd90c5835563f37dfe72c59970fe49e37290d8232017cea5372d2c0d29262",
+  "v15_control_binary_sha256": "a261d88ed7f0729383ef16a52a2934160c2dc3e64ccbd6fbc859786b208ba747",
+  "kernels_verified_sm80": {
+    "status": "PASS",
+    "compiler": "CUDA 12.8 nvcc -arch=sm_80",
+    "stack_frame_bytes": 0,
+    "local_spill_bytes": 0,
+    "packs": {
+      "gdn_cuda_v16": {
+        "kernels": 17,
+        "manifest_sha256": "1ef4aa3208ea39918c5a356ffa9c97faaed5af4c92d122503226789345b12b48"
+      },
+      "router_cuda_v16": {
+        "kernels": 15,
+        "manifest_sha256": "013db4968ae54f511b700fe5b2df96bd782d97cb239a4fedf014172e505e7af5"
+      },
+      "qsa_cuda_v16": {
+        "kernels": 11,
+        "manifest_sha256": "914f38e81384eedf8403529fbbf7d08e553fc7f393fb285c52fcb5cb0a765539"
+      },
+      "qsa_prefill_cuda_v16": {
+        "kernels": 4,
+        "manifest_sha256": "8502947439c1acc2b003f6be603b544b62bae3a90b4d9850919ebe6b1fd1d283"
+      },
+      "gdn_chunk_cuda_v16": {
+        "kernels": 5,
+        "manifest_sha256": "163e62dc3e881c6aa995ad87c1d3c9b54580999ef84c1b68efd16811da3490b9"
+      },
+      "hc_cuda_v16": {
+        "kernels": 15,
+        "manifest_sha256": "45f6b844f395e03c1f60f3be07580b1126dd5720c4edb7d9207c75dd1a21211c"
+      },
+      "marlin_moe_fast_v16": {
+        "kernels": 28,
+        "manifest_sha256": "7112da5d5461e3ad0c5ca71f634bc23cad8ac5bef67b383992776bb7208f3d8e"
+      }
+    }
+  },
+  "v16_opt_in_flags_kept": [
+    "--gdn-delta-replay",
+    "--mtp-tree-single-graph",
+    "--mtp-tree-implicit-short-selection",
+    "--mtp-tree-deep-sampled",
+    "--fast-gpu-embed-ple-upload",
+    "--gdn-prefill-chunk-v4",
+    "--mtp-prefill-cache-only",
+    "--qwen-moe-m32-grid3"
+  ],
+  "v16_opt_in_flags_pruned": [
+    "--qwen-moe-dp-v2",
+    "--qwen-moe-reduce-v3",
+    "--qsa-merge-one-head-cta",
+    "--qwen-hc-up-bf16-fused-large-m"
+  ],
+  "alternating_qualification": {
+    "config_a_262k_5slot_chunk3072": {
+      "bracket": "A_v15_ctl1 -> A_v16_cand -> A_v15_ctl2",
+      "vram_idle_mib": [60642, 60522],
+      "vram_post_261k_mib": [60750, 60948],
+      "vram_delta_vs_v15_mib": [-1228, -984],
+      "c1_greedy_avg_tok_s": {
+        "v15_flanking": [342.40, 339.92],
+        "v15_mean": 341.16,
+        "v16": 351.49,
+        "gain_pct": 3.03,
+        "greedy_sha16_exact_vs_v15": "3/3"
+      },
+      "c1_sampled_t06_avg_tok_s": {
+        "v15_flanking": [315.19, 313.87],
+        "v15_mean": 314.53,
+        "v16": 324.57,
+        "gain_pct": 3.19
+      },
+      "c1_high_entropy_tree_avg_tok_s": {
+        "v15_flanking": [173.45, 172.19],
+        "v15_mean": 172.82,
+        "v16": 182.87,
+        "gain_pct": 5.82,
+        "prompts": {
+          "prose_t07": {"v15_mean": 164.27, "v16": 172.25},
+          "essay_t07": {"v15_mean": 170.91, "v16": 183.90},
+          "creative_t10": {"v15_mean": 171.76, "v16": 182.17},
+          "reason_t10": {"v15_mean": 184.34, "v16": 193.14}
+        }
+      },
+      "cold_prefill_and_deep_decode": {
+        "needles_passed": "7/7",
+        "pf_14736t_tok_s": {"v15_mean": 5950.7, "v16": 6102.2, "gain_pct": 2.55},
+        "pf_44105t_tok_s": {"v15_mean": 7270.4, "v16": 7390.1, "gain_pct": 1.65},
+        "pf_88137t_tok_s": {"v15_mean": 7421.7, "v16": 7524.2, "gain_pct": 1.38},
+        "pf_120218t_tok_s": {"v15_mean": 7511.9, "v16": 7612.4, "gain_pct": 1.34},
+        "pf_169674t_tok_s": {"v15_mean": 7445.2, "v16": 7545.0, "gain_pct": 1.34},
+        "pf_260863t_near_limit_tok_s": {"v15_mean": 7264.4, "v16": 7352.6, "gain_pct": 1.22, "needle_ok": true},
+        "decode_169687t_steady512_greedy_tok_s": {"v15_mean": 186.43, "v16": 188.89, "gain_pct": 1.32},
+        "decode_169687t_warm512_sampled_tok_s": {"v15_mean": 174.52, "v16": 187.34, "gain_pct": 7.35}
+      }
+    },
+    "config_b_16k_16slot_chunk2048": {
+      "bracket": "B_v15_ctl1 -> B_v16_cand -> B_v15_ctl2",
+      "vram_idle_mib": [48246, 45366],
+      "vram_delta_vs_v15_mib": [-3080, -2464],
+      "startup_s": {"v15_mean": 121.9, "v16": 112.1},
+      "c1_pre_tok_s": {"v15_mean": 275.86, "v16": 285.63, "gain_pct": 3.54},
+      "c1_post_tok_s": {"v15_mean": 321.66, "v16": 332.13, "gain_pct": 3.25, "exact_sha16": "098b099124a5d621"},
+      "live_c1_to_c4_join_pass": true,
+      "c8_greedy_agg_tok_s": {"v15_mean": 775.75, "v16": 787.61, "gain_pct": 1.53},
+      "c8_sampled_agg_tok_s": {"v15_mean": 720.95, "v16": 765.33, "gain_pct": 6.16},
+      "c16_greedy_agg_tok_s": {"v15_mean": 1078.25, "v16": 1132.00, "gain_pct": 4.99},
+      "c16_sampled_agg_tok_s": {"v15_mean": 1005.05, "v16": 1061.76, "gain_pct": 5.64}
+    }
+  }
+}
