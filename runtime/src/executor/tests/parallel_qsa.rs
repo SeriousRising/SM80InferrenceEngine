@@ -3242,3 +3242,135 @@ fn wave_d3_qsa_decode_splits_v2_coarse_buckets_and_m1_scores() {
         "legacy v2 scores pack without m1 must cleanly fall back to m8_cuda for M=1"
     );
 }
+
+#[test]
+fn qsa_prefill_attn_tc_default_off_zero_vram_delta_dispatch_and_legacy_rejection() {
+    let ctx = context();
+    let (directory, table, qsa_dir) = (kernels(), ple_directory(), opt_in_kernels());
+    let package = hybrid_package();
+    let pack_with_tc = Directory::new();
+    super::qsa_prefill_cuda::write_mock_pack(&pack_with_tc.0);
+    let pack_without_tc = Directory::new();
+    super::qsa_prefill_cuda::write_mock_pack_without_tc(&pack_without_tc.0);
+
+    // 1. Default OFF: 0 B VRAM delta, accepts legacy pack without TC symbol, dispatches direct_cuda.
+    let base_opts = ExecutorOptions {
+        slots: Some(2),
+        max_context: Some(65_536),
+        max_step_tokens: Some(512),
+        pipeline_payload: true,
+        qsa_prefill_fast: true,
+        qsa_prefill_cuda_kernels: Some(pack_without_tc.0.clone()),
+        ..hybrid_options(&package, &table, &qsa_dir)
+    };
+    assert!(!base_opts.qsa_prefill_attn_tc);
+    let base_before = mock::allocated_bytes();
+    let mut off_exec = load_range(&ctx, &package, &directory, &base_opts).unwrap();
+    let off_vram = mock::allocated_bytes() - base_before;
+
+    let req_off = off_exec.acquire().unwrap();
+    off_exec.initialize_fresh(req_off).unwrap();
+    mock::clear_launches();
+    off_exec
+        .step_generation_prefill_timed(&[decode(req_off, 80)])
+        .unwrap();
+    let off_launches = mock::launches();
+    assert!(
+        off_launches
+            .iter()
+            .any(|l| l.name == qsa_prefill_cuda::DIRECT_KERNEL && l.grid == [80, 2, 1]),
+        "OFF must dispatch legacy direct_cuda: {off_launches:?}"
+    );
+    assert!(
+        off_launches
+            .iter()
+            .all(|l| l.name != qsa_prefill_cuda::PREFILL_ATTN_TC_KERNEL)
+    );
+    drop(off_exec);
+
+    // 2. Opt-in ON rejects legacy pack without qsa_prefill_attn_tc_cuda loudly.
+    let legacy_on_opts = ExecutorOptions {
+        qsa_prefill_attn_tc: true,
+        ..base_opts.clone()
+    };
+    let err = load_range(&ctx, &package, &directory, &legacy_on_opts)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(qsa_prefill_cuda::PREFILL_ATTN_TC_KERNEL)),
+        "legacy pack must fail loudly when --qsa-prefill-attn-tc is on: {err}"
+    );
+
+    // 3. Opt-in ON with new pack: 0 B VRAM delta vs OFF, dispatches qsa_prefill_attn_tc_cuda
+    //    on single-split prefill (both short M=80 and deep M=512), leaves decode untouched.
+    let on_opts = ExecutorOptions {
+        qsa_prefill_attn_tc: true,
+        qsa_prefill_cuda_kernels: Some(pack_with_tc.0.clone()),
+        ..base_opts
+    };
+    let on_before = mock::allocated_bytes();
+    let mut on_exec = load_range(&ctx, &package, &directory, &on_opts).unwrap();
+    let on_vram = mock::allocated_bytes() - on_before;
+    assert_eq!(
+        on_vram, off_vram,
+        "expected 0 B VRAM delta when --qsa-prefill-attn-tc is on"
+    );
+
+    let req = on_exec.acquire().unwrap();
+    on_exec.initialize_fresh(req).unwrap();
+
+    // 3a. Short prefill M=80 (splits == 1): dispatches qsa_prefill_attn_tc_cuda.
+    mock::clear_launches();
+    on_exec
+        .step_generation_prefill_timed(&[decode(req, 80)])
+        .unwrap();
+    let short_launches = mock::launches();
+    let tc80 = short_launches
+        .iter()
+        .find(|l| l.name == qsa_prefill_cuda::PREFILL_ATTN_TC_KERNEL)
+        .expect("short prefill must launch qsa_prefill_attn_tc_cuda");
+    assert_eq!(tc80.grid, [20, 2, 1]);
+    assert_eq!(tc80.block, [192, 1, 1]);
+    assert_eq!(tc80.shared_memory_bytes, 0);
+    assert_eq!(tc80.arguments.len(), 15);
+    assert_eq!(tc80.arguments[11], 1); // num_splits == 1
+    assert_eq!(tc80.arguments[13], 1); // direct_pages == 1
+    assert_eq!(tc80.arguments[14], 80); // num_tokens == 80
+    assert!(
+        short_launches
+            .iter()
+            .all(|l| l.name != qsa_prefill_cuda::DIRECT_KERNEL)
+    );
+    on_exec.commit(req, 79).unwrap();
+
+    // 3b. Deep prefill M=512 (splits == 1 on 74 SMs): dispatches qsa_prefill_attn_tc_cuda.
+    on_exec.slots[req.slot_index()].position = 4096;
+    mock::clear_launches();
+    on_exec
+        .step_generation_prefill_timed(&[decode(req, 512)])
+        .unwrap();
+    let deep512 = mock::launches();
+    let tc512 = deep512
+        .iter()
+        .find(|l| l.name == qsa_prefill_cuda::PREFILL_ATTN_TC_KERNEL)
+        .expect("deep M=512 prefill must launch qsa_prefill_attn_tc_cuda");
+    assert_eq!(tc512.grid, [128, 2, 1]);
+    assert_eq!(tc512.block, [192, 1, 1]);
+    assert_eq!(tc512.arguments[14], 512);
+    assert!(
+        deep512
+            .iter()
+            .all(|l| l.name != qsa_prefill_cuda::DIRECT_KERNEL)
+    );
+    on_exec.commit(req, 511).unwrap();
+
+    // 3c. Decode step never dispatches qsa_prefill_attn_tc_cuda.
+    mock::clear_launches();
+    on_exec.bench_step_generation(&[decode(req, 1)]).unwrap();
+    let dec_launches = mock::launches();
+    assert!(
+        dec_launches
+            .iter()
+            .all(|l| l.name != qsa_prefill_cuda::PREFILL_ATTN_TC_KERNEL)
+    );
+}

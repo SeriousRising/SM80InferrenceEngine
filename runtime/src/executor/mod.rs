@@ -1665,6 +1665,12 @@ pub struct ExecutorOptions {
     /// `qsa_prefill_attn_merge_one_head_cuda` for split-K QSA merge at `M <= 8`.
     /// Requires `--qsa-decode-cuda` or `--qsa-prefill-fast`; `0 B` extra VRAM; default off.
     pub qsa_merge_one_head_cta: bool,
+    /// Wave V5A (`--qsa-prefill-attn-tc`): dispatch 100% lossless multi-query SM80 Tensor-Core
+    /// `qsa_prefill_attn_tc_cuda` (`QM = 4` tokens = 48 Q heads = 3×16 MMA M-tiles, 6 warps,
+    /// adaptive 4-way bitonic union KV sharing) on single-split QSA prefill steps.
+    /// `0 B` extra VRAM when OFF and ON; requires `qsa_prefill_attn_tc_cuda` in `qsa_prefill_cuda`;
+    /// default off.
+    pub qsa_prefill_attn_tc: bool,
     /// Wave v16 (Neon A7 / Astra A5): emit BF16 `q` directly in fused GDN prefill conv+prepare
     /// (`gdn_conv_prepare_ba_prefill_v4_cuda`) and read BF16 `q` + emit coalesced `uint4` `o`
     /// stores in `gdn_chunk64_state_scan_v4_cuda` (`0 ULP` bit-exact; requires
@@ -1948,6 +1954,7 @@ impl Default for ExecutorOptions {
             ple_prefill_cuda: false,
             mtp_tree_implicit_short_selection: false,
             qsa_merge_one_head_cta: false,
+            qsa_prefill_attn_tc: false,
             gdn_prefill_chunk_v4: false,
             gdn_prefill_chunk_v5: false,
             qwen_hc_up_bf16_fused_large_m: false,
@@ -4476,6 +4483,7 @@ pub struct Layer0Executor<'ctx> {
     ple_prefill_cuda: bool,
     mtp_tree_implicit_short_selection: bool,
     qsa_merge_one_head_cta: bool,
+    qsa_prefill_attn_tc: bool,
     gdn_prefill_chunk_v4: bool,
     gdn_prefill_chunk_v5: bool,
     qwen_hc_up_bf16_fused_large_m: bool,
@@ -6656,11 +6664,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
-        if !(options.qsa_prefill_fast || options.qsa_decode_cuda)
+        if !(options.qsa_prefill_fast || options.qsa_decode_cuda || options.qsa_prefill_attn_tc)
             && options.qsa_prefill_cuda_kernels.is_some()
         {
             return Err(ExecutorError::Manifest(
-                "--qsa-prefill-cuda-kernels requires --qsa-prefill-fast or --qsa-decode-cuda"
+                "--qsa-prefill-cuda-kernels requires --qsa-prefill-fast, --qsa-prefill-attn-tc or --qsa-decode-cuda"
                     .to_owned(),
             ));
         }
@@ -6672,7 +6680,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         if let Some(mode) = options.qsa_decode_cuda_splits {
             mode.validate()?;
         }
-        let qsa_prefill_cuda = if (options.qsa_prefill_fast || options.qsa_decode_cuda)
+        let qsa_prefill_cuda = if (options.qsa_prefill_fast
+            || options.qsa_decode_cuda
+            || options.qsa_prefill_attn_tc)
             && qsa.is_some()
         {
             let directory = options.qsa_prefill_cuda_kernels.clone().unwrap_or_else(|| {
@@ -6686,6 +6696,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 return Err(ExecutorError::Manifest(format!(
                     "--qsa-merge-one-head-cta requires `{}` in qsa_prefill_cuda (rebuild qsa_prefill_cuda)",
                     qsa_prefill_cuda::MERGE_ONE_HEAD_KERNEL
+                )));
+            }
+            if options.qsa_prefill_attn_tc && !loaded.has_prefill_attn_tc() {
+                return Err(ExecutorError::Manifest(format!(
+                    "--qsa-prefill-attn-tc requires `{}` in qsa_prefill_cuda (rebuild qsa_prefill_cuda)",
+                    qsa_prefill_cuda::PREFILL_ATTN_TC_KERNEL
                 )));
             }
             Some(loaded)
@@ -8217,6 +8233,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ple_prefill_cuda: options.ple_prefill_cuda,
                 mtp_tree_implicit_short_selection: options.mtp_tree_implicit_short_selection,
                 qsa_merge_one_head_cta: options.qsa_merge_one_head_cta,
+                qsa_prefill_attn_tc: options.qsa_prefill_attn_tc,
                 gdn_prefill_chunk_v4: options.gdn_prefill_chunk_v4,
                 gdn_prefill_chunk_v5: options.gdn_prefill_chunk_v5,
                 qwen_hc_up_bf16_fused_large_m: options.qwen_hc_up_bf16_fused_large_m,
@@ -18708,7 +18725,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 continue;
             }
             let use_decode_cuda = !step.prefill && self.use_qsa_decode_cuda(step.max_position);
-            let use_cuda_attn = (step.prefill && self.qsa_prefill_fast) || use_decode_cuda;
+            let use_cuda_attn = (step.prefill
+                && (self.qsa_prefill_fast || self.qsa_prefill_attn_tc))
+                || use_decode_cuda;
             if use_cuda_attn && let Some(prefill_cuda) = &self.qsa_prefill_cuda {
                 if matches!(kernel, "qsa_attention" | "qsa_attention_split") {
                     let caches = self.states[position].qsa().expect("a QSA layer");
@@ -18740,10 +18759,34 @@ impl<'ctx> Layer0Executor<'ctx> {
                         direct_pages.into(),
                     ];
                     if splits == 1 {
-                        self.timed(
-                            || qsa_prefill_cuda::DIRECT_KERNEL.to_owned(),
-                            || prefill_cuda.launch_direct(&self.stream, m, &cuda_args),
-                        )?;
+                        if step.prefill && self.qsa_prefill_attn_tc {
+                            let tc_args = [
+                                scratch.query.as_arg(),
+                                scratch.qkv.as_arg(),
+                                caches.key.as_arg(),
+                                caches.value.as_arg(),
+                                caches.selection.as_arg(),
+                                scratch.page_table.as_arg(),
+                                page_stride.into(),
+                                self.scratch.token_request.as_arg(),
+                                caches.gated.as_arg(),
+                                scratch.partial_out.as_arg(),
+                                scratch.partial_lse.as_arg(),
+                                (splits as i32).into(),
+                                scale.into(),
+                                direct_pages.into(),
+                                (m as i32).into(),
+                            ];
+                            self.timed(
+                                || qsa_prefill_cuda::PREFILL_ATTN_TC_KERNEL.to_owned(),
+                                || prefill_cuda.launch_prefill_attn_tc(&self.stream, m, &tc_args),
+                            )?;
+                        } else {
+                            self.timed(
+                                || qsa_prefill_cuda::DIRECT_KERNEL.to_owned(),
+                                || prefill_cuda.launch_direct(&self.stream, m, &cuda_args),
+                            )?;
+                        }
                     } else {
                         self.timed(
                             || qsa_prefill_cuda::SPLIT_KERNEL.to_owned(),

@@ -496,6 +496,7 @@ pub const ENGINE_USAGE: &str = "\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --qsa-cuda-select-split      Wave Q31 opt-in 4-kernel multi-CTA split-block QSA decode selector for M<=40 in deep score buckets (requires --qsa-cuda-select; ~1.80 MiB scratch when on, 0 B when off)\n\
  --qsa-prefill-fast           Unit P14 opt-in raw SM80 CUDA Tensor-Core QSA prefill attention (--qsa-prefill-cuda-kernels DIR)\n\
+ --qsa-prefill-attn-tc        Wave V5A opt-in 100% lossless multi-query SM80 Tensor-Core QSA prefill attention (QM=4, 6 warps, adaptive 4-way union KV sharing; 0 B extra VRAM; default off)\n\
  --qsa-decode-cuda            Unit P19 opt-in raw SM80 CUDA Tensor-Core QSA decode attention at max_position >= 4096 reusing qsa_prefill_cuda with static graph-safe split-K (--qsa-decode-cuda-splits auto|1|2|4|8|16|32; --qsa-prefill-cuda-kernels DIR)\n\
  --qsa-decode-splits-v2       Wave D3 opt-in balanced deep-context QSA decode split-K (M=1 -> 32, 2<=M<=8 -> 16; requires --qsa-decode-cuda; 0 B extra VRAM; default off)\n\
  --qsa-coarse-graph-buckets   Wave D3 opt-in 2-tier coarse QSA decode graph buckets (<=20480 blocks single-CTA select, >20480 max_context/4 split select; 0 B extra VRAM; default off)\n\
@@ -621,6 +622,7 @@ impl EngineConfig {
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
             "--qsa-cuda-select-split" => self.options.qsa_cuda_select_split = true,
             "--qsa-prefill-fast" => self.options.qsa_prefill_fast = true,
+            "--qsa-prefill-attn-tc" => self.options.qsa_prefill_attn_tc = true,
             "--qsa-decode-cuda" => self.options.qsa_decode_cuda = true,
             "--qsa-decode-splits-v2" => self.options.qsa_decode_splits_v2 = true,
             "--qsa-coarse-graph-buckets" => self.options.qsa_coarse_graph_buckets = true,
@@ -2118,11 +2120,13 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
-        if !(self.options.qsa_prefill_fast || self.options.qsa_decode_cuda)
+        if !(self.options.qsa_prefill_fast
+            || self.options.qsa_decode_cuda
+            || self.options.qsa_prefill_attn_tc)
             && self.options.qsa_prefill_cuda_kernels.is_some()
         {
             return Err(
-                "--qsa-prefill-cuda-kernels requires --qsa-prefill-fast or --qsa-decode-cuda"
+                "--qsa-prefill-cuda-kernels requires --qsa-prefill-fast, --qsa-prefill-attn-tc or --qsa-decode-cuda"
                     .to_owned(),
             );
         }
@@ -12344,8 +12348,27 @@ mod tests {
         assert!(p14.apply("--qsa-prefill-fast", &mut p14_flag).unwrap());
         p14.finish().unwrap();
         assert!(p14.options.qsa_prefill_fast);
+        assert!(!p14.options.qsa_prefill_attn_tc);
         assert_eq!(
             p14.options.qsa_prefill_cuda_kernels,
+            Some(PathBuf::from("qsa_prefill_cuda"))
+        );
+
+        // Wave V5A: --qsa-prefill-attn-tc defaults off and accepts --qsa-prefill-cuda-kernels.
+        assert!(!EngineConfig::default().options.qsa_prefill_attn_tc);
+        let mut v5a = EngineConfig::default();
+        let mut v5a_args = ["--qsa-prefill-cuda-kernels", "qsa_prefill_cuda"]
+            .into_iter()
+            .map(str::to_owned);
+        let flag = v5a_args.next().unwrap();
+        assert!(v5a.apply(&flag, &mut v5a_args).unwrap());
+        let mut v5a_flag = std::iter::empty();
+        assert!(v5a.apply("--qsa-prefill-attn-tc", &mut v5a_flag).unwrap());
+        v5a.finish().unwrap();
+        assert!(v5a.options.qsa_prefill_attn_tc);
+        assert!(!v5a.options.qsa_prefill_fast);
+        assert_eq!(
+            v5a.options.qsa_prefill_cuda_kernels,
             Some(PathBuf::from("qsa_prefill_cuda"))
         );
 

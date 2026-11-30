@@ -20,6 +20,8 @@ HEADS = 24
 KV_HEADS = 2
 HEAD_DIM = 256
 BN = 32
+TC_QM = 4
+TC_NUM_WARPS = 6
 PAGE = 64
 SEL_STRIDE = 2052
 QKV_STRIDE = 13952
@@ -42,6 +44,11 @@ ATTN_ARGUMENTS: list[tuple[str, str]] = [
     ("direct_pages", "i32"),
 ]
 
+TC_ATTN_ARGUMENTS: list[tuple[str, str]] = [
+    *ATTN_ARGUMENTS,
+    ("num_tokens", "i32"),
+]
+
 MERGE_ARGUMENTS: list[tuple[str, str]] = [
     ("partial_out_ptr", "*fp32"),
     ("partial_lse_ptr", "*fp32"),
@@ -58,6 +65,11 @@ ATTN_CONSTEXPRS: dict[str, int] = {
     "PAGE": PAGE,
     "SEL_STRIDE": SEL_STRIDE,
     "QKV_STRIDE": QKV_STRIDE,
+}
+
+TC_ATTN_CONSTEXPRS: dict[str, int] = {
+    **ATTN_CONSTEXPRS,
+    "QM": TC_QM,
 }
 
 MERGE_CONSTEXPRS: dict[str, int] = {
@@ -100,6 +112,14 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         0,
         "(M, 24, 1)",
         MERGE_CONSTEXPRS,
+    ),
+    (
+        "qsa_prefill_attn_tc_cuda",
+        TC_ATTN_ARGUMENTS,
+        TC_NUM_WARPS,
+        0,
+        f"(cdiv(M, {TC_QM}), 2, 1)",
+        TC_ATTN_CONSTEXPRS,
     ),
 ]
 
