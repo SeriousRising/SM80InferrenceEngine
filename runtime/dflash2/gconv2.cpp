@@ -34,8 +34,9 @@ struct GconvKernel {
         if (status != CUDA_SUCCESS) {
             const char *description = nullptr;
             error_string(status, &description);
-            TORCH_CHECK(false, "DFlash2 gconv2 ", call, " failed (", int(status), "): ",
-                        description ? description : "unknown CUDA driver error");
+            throw c10::AcceleratorError({__func__, __FILE__, __LINE__}, int(status),
+                c10::str("DFlash2 gconv2 ", call, " failed (", int(status), "): ",
+                         description ? description : "unknown CUDA driver error"));
         }
     }
 

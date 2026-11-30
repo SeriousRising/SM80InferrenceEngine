@@ -19,8 +19,8 @@ def main():
     )
     parser.add_argument(
         "--draft-graphs", action="store_true",
-        help="Build CUDA graph support for the pinned 2.13 serving runtime "
-             "(enable at runtime with SM80_DFLASH2_CUDA_GRAPHS=1).",
+        help="Build CUDA graph support for the pinned 2.13 serving runtime. "
+             "Set SM80_DFLASH2_CUDA_GRAPHS=padded to allow bucket padding, which can change draft IDs.",
     )
     args = parser.parse_args()
     root = Path(torch.__file__).resolve().parent

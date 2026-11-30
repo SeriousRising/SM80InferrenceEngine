@@ -5,7 +5,7 @@ is CPU. Set SM80_TEST_DFLASH2_GRAPH_DEVICE to a CUDA ordinal for the device gate
 """
 
 import ctypes as c
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import tempfile
@@ -54,20 +54,29 @@ class DraftGraphTest(unittest.TestCase):
         self.lib.sm80_dflash2_close.restype = None
         self.rows = {}
         self.handle = c.c_void_p()
+        self.model_cleanup = ExitStack()
+        self.addCleanup(self.model_cleanup.close)
 
-    def open(self, mode=0):
+    def open(self, mode=0, slots=9, graph_error="", graph_flag="padded"):
         import torch
 
-        class Fixture(torch.nn.Module):
-            __constants__ = ["mode"]
+        self.model_cleanup.close()
+        self.rows.clear()
 
-            def __init__(self, mode: int):
+        class Fixture(torch.nn.Module):
+            __constants__ = ["mode", "graph_error"]
+
+            def __init__(self, mode: int, graph_error: str):
                 super().__init__()
                 self.mode = mode
+                self.graph_error = graph_error
 
             @torch.jit.export
             def project(self, rows: torch.Tensor, pos: torch.Tensor):
                 values = rows[:, 0].view(1, -1, 1, 1).expand(5, -1, 8, 128)
+                if self.mode == 4 and rows.size(0) == 11:
+                    scratch = torch.empty(64 * 1024 * 1024, dtype=torch.uint8, device=rows.device)
+                    values = values + scratch[:1].zero_()
                 return values, values
 
             def forward(self, anchors: torch.Tensor, positions: torch.Tensor,
@@ -83,29 +92,42 @@ class DraftGraphTest(unittest.TestCase):
                     ids = ids + int(anchors[0].item())
                 if self.mode == 2 and keys.size(2) == 128:
                     raise RuntimeError("bad proposal numerics in fixture")
+                if self.graph_error != "" and keys.size(2) == 128:
+                    raise RuntimeError(self.graph_error)
                 if self.mode == 3 and keys.size(2) == 128:
                     scratch = torch.empty(256 * 1024 * 1024, dtype=torch.uint8, device=anchors.device)
                     ids = ids + scratch[:8].zero_().long()
                 return ids[:, None] + positions[:, 1:]
 
         archive = Path(self.work.name, "model.pt")
-        torch.jit.script(Fixture(mode)).save(str(archive))
-        with patch.dict(os.environ, SM80_DFLASH2_CUDA_GRAPHS="1"):
-            result = self.lib.sm80_dflash2_open(os.fsencode(archive), self.device, 9, c.byref(self.handle))
+        torch.jit.script(Fixture(mode, graph_error)).save(str(archive))
+        with patch.dict(os.environ, SM80_DFLASH2_CUDA_GRAPHS=graph_flag):
+            result = self.lib.sm80_dflash2_open(os.fsencode(archive), self.device, slots, c.byref(self.handle))
         self.assertIsNone(result)
-        self.addCleanup(self.lib.sm80_dflash2_close, self.handle)
+        self.model_cleanup.callback(self.lib.sm80_dflash2_close, self.handle)
 
     def append(self, slot, count):
+        self.append_batch([(slot, count)])
+
+    def append_batch(self, lanes, *, error=None):
         import torch
 
-        history = self.rows.setdefault(slot, [])
-        new = [1 + (3 * slot + i) % 17 for i in range(len(history), len(history) + count)]
-        features = torch.zeros((count, 12800), dtype=torch.bfloat16)
-        features[:, 0] = torch.tensor(new)
-        result = self.lib.sm80_dflash2_append(self.handle, c.byref(Span(slot, len(history), count)),
-                                              1, features.data_ptr(), count)
+        spans, additions = [], []
+        for slot, count in lanes:
+            start = len(self.rows.get(slot, ()))
+            spans.append(Span(slot, start, count))
+            additions.append([1 + (3 * slot + i) % 17 for i in range(start, start + count)])
+        values = [v for rows in additions for v in rows]
+        features = torch.zeros((len(values), 12800), dtype=torch.bfloat16)
+        features[:, 0] = torch.tensor(values)
+        result = self.lib.sm80_dflash2_append(self.handle, (Span * len(spans))(*spans), len(spans),
+                                              features.data_ptr(), len(values))
+        if error is not None:
+            self.assertIn(error, result.decode() if result else "")
+            return
         self.assertIsNone(result)
-        history.extend(new)
+        for span, new in zip(spans, additions, strict=True):
+            self.rows.setdefault(span.slot, []).extend(new)
 
     def draft(self, lanes, seed, *, host_scalar=False, error=None):
         anchors = [seed + 3 * slot for slot in lanes]
@@ -180,6 +202,35 @@ class DraftGraphTest(unittest.TestCase):
         self.draft(list(range(8)), 2, error="bad proposal numerics in fixture")
         self.draft([0], 2)
 
+    def test_numeric_one_uses_exact_width_eager(self):
+        self.open(mode=2, graph_flag="1")  # This fixture raises at padded width 128.
+        for i in range(8):
+            self.append(i, i + 1)
+        with native_log() as log:
+            self.draft(list(range(8)), 13)
+            log.seek(0)
+            self.assertNotIn("DFlash2 graph", log.read().decode())
+
+    def test_wrapped_backend_errors_in_graph_setup(self):
+        if self.device < 0:
+            self.skipTest("requires CUDA graph setup")
+        for diagnostic, recover in (
+            ("DFlash2 gconv2 cuLibraryLoadData failed (2): out of memory", True),
+            ("DFlash2 gconv2 cuLaunchKernel failed (901): operation failed during capture", True),
+            ("CUDA error: CUBLAS_STATUS_ALLOC_FAILED when calling `cublasCreate(handle)`", True),
+            ("DFlash2 gconv2 cuLaunchKernel failed (700): an illegal memory access was encountered", False),
+            ("CUDA error: CUBLAS_STATUS_EXECUTION_FAILED when calling `cublasGemmEx(...)`", False),
+            ("model rejected fixture mentioning CUDA out of memory.", False),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                self.open(graph_error=diagnostic)
+                for i in range(8):
+                    self.append(i, i + 1)
+                with native_log() as log:
+                    self.draft(list(range(8)), 13, error=None if recover else diagnostic)
+                    log.seek(0)
+                    self.assertEqual(log.read().decode().count("DFlash2 graphs disabled"), int(recover))
+
     def test_graph_workspace_oom_retries_exact_width(self):
         import torch
 
@@ -203,6 +254,92 @@ class DraftGraphTest(unittest.TestCase):
             text = log.read().decode()
         self.assertEqual(text.count("DFlash2 graphs disabled"), 1, text)
 
+    def capture_graph(self, *, width=896, mode=0, slots=9):
+        import torch
+
+        if self.device < 0:
+            self.skipTest("requires a CUDA graph and a process allocation limit")
+        self.open(mode, slots)
+        for i in range(8):
+            self.append(i, width if i == 0 else i + 1)
+        ring_bytes = torch.cuda.memory_allocated(self.device)
+        with native_log() as log:
+            self.draft(list(range(8)), 7)
+            log.seek(0)
+            self.assertIn(f"DFlash2 graph replay b=8 ctx={width}", log.read().decode())
+        return ring_bytes
+
+    @contextmanager
+    def limit_after_capture(self, operation, *, expected_ooms=1):
+        import torch
+
+        torch.cuda.empty_cache()
+        old = torch.cuda.get_per_process_memory_fraction(self.device)
+        total = torch.cuda.get_device_properties(self.device).total_memory
+        # A new ring needs two 20 MiB tensors. One can fit before eviction.
+        budget = torch.cuda.memory_reserved(self.device) + 24 * 1024 * 1024
+        before = torch.cuda.memory_stats(self.device)["num_ooms"]
+        caller = torch.cuda.current_device()
+        with native_log() as log:
+            torch.cuda.set_per_process_memory_fraction(min(old, budget / total), self.device)
+            try:
+                yield
+            finally:
+                torch.cuda.set_per_process_memory_fraction(old, self.device)
+            log.seek(0)
+            text = log.read().decode()
+        self.assertEqual(torch.cuda.current_device(), caller)
+        self.assertEqual(torch.cuda.memory_stats(self.device)["num_ooms"] - before, expected_ooms, text)
+        self.assertEqual(text.count(f"DFlash2 graphs disabled after {operation} allocation OOM"), 1, text)
+
+    def test_cached_graph_yields_to_b7_width897_eager_draft(self):
+        import torch
+
+        ring_bytes = self.capture_graph(width=128)
+        with native_log() as log:
+            for width in (384, 896):
+                self.append(0, width - len(self.rows[0]))
+                self.draft(list(range(8)), 17)
+            log.seek(0)
+            self.assertEqual(log.read().decode().count("DFlash2 graph replay b=8"), 2)
+        self.append(0, 1)
+        with self.limit_after_capture("eager draft"):
+            self.draft(list(range(7)), 19)
+            self.draft(list(reversed(range(7))), 23)
+        self.assertLessEqual(torch.cuda.memory_allocated(self.device), ring_bytes + 1024 * 1024)
+
+    def test_cached_graph_yields_to_project_workspace(self):
+        self.capture_graph(mode=4)
+        with self.limit_after_capture("project"):
+            self.append(0, 11)
+        self.draft([0], 11)
+
+    def test_cached_graph_yields_to_new_ring_before_writing_any_lane(self):
+        self.capture_graph()
+        with self.limit_after_capture("append ring"):
+            self.append_batch([(0, 1), (8, 2)])
+        self.draft([0, 8], 11)
+
+    def test_cached_graph_yields_to_fork_clone(self):
+        self.capture_graph()
+        with self.limit_after_capture("fork"):
+            self.assertIsNone(self.lib.sm80_dflash2_fork(self.handle, 0, 8))
+        self.rows[8] = self.rows[0].copy()
+        self.append(8, 1)
+        self.draft([0, 8], 11)
+
+    def test_failed_ring_retry_preserves_batch_and_frees_prepared_rings(self):
+        import torch
+
+        ring_bytes = self.capture_graph(width=128, slots=12)
+        batch = [(0, 1)] + [(i, 1) for i in range(8, 12)]
+        with self.limit_after_capture("append ring", expected_ooms=2):
+            self.append_batch(batch, error="out of memory")
+        self.assertLessEqual(torch.cuda.memory_allocated(self.device), ring_bytes + 1024 * 1024)
+        self.draft([0], 11)
+        self.append_batch(batch)
+        self.draft([0, 8, 9, 10, 11], 17)
+
     @unittest.skipUnless(os.environ.get("SM80_TEST_DFLASH2_GRAPH_MODEL") and
                          os.environ.get("SM80_TEST_DFLASH2_GRAPH_ROWS"), "requires real archive and captured rows")
     def test_real_archive_native_eager_and_graph_proposals(self):
@@ -213,7 +350,7 @@ class DraftGraphTest(unittest.TestCase):
         features, ids = capture["features"].contiguous(), capture["ids"].tolist()
         offsets = (8, 16, 26, 27, 32, 42, 52, 62)
         results = []
-        for graph in ("0", "1"):
+        for graph in ("0", "padded"):
             ctx = c.c_void_p()
             with patch.dict(os.environ, SM80_DFLASH2_CUDA_GRAPHS=graph):
                 self.assertIsNone(self.lib.sm80_dflash2_open(os.fsencode(archive), self.device, 8, c.byref(ctx)))
@@ -239,7 +376,7 @@ class DraftGraphTest(unittest.TestCase):
                         outputs.append(list(out))
                     log.seek(0)
                     evidence = log.read().decode()
-                count = 3 if self.device >= 0 and graph == "1" else 0
+                count = 3 if self.device >= 0 and graph == "padded" else 0
                 self.assertEqual(evidence.count("DFlash2 graph replay b=8"), count, evidence)
                 self.assertNotIn("graphs disabled", evidence)
                 results.append(outputs)
@@ -247,4 +384,3 @@ class DraftGraphTest(unittest.TestCase):
                 self.lib.sm80_dflash2_close(ctx)
         self.assertNotEqual(results[0][0], results[0][1])
         self.assertEqual(*results)
-

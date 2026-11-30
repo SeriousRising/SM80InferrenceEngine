@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include "draft_forward.h"
 
@@ -42,6 +43,18 @@ struct Model {
     Slot &slot(int64_t id) {
         TORCH_CHECK(id >= 0 && size_t(id) < slots.size(), "invalid DFlash2 slot ", id);
         return slots[id];
+    }
+
+    template<class Op>
+    auto retry_after_graph_oom([[maybe_unused]] const char *operation, Op &&run) {
+#ifdef SM80_DFLASH2_GRAPHS
+        try {
+            return run();
+        } catch (const std::exception &e) {
+            if (!graphs.evict_on_oom(e, operation)) throw;
+        }
+#endif
+        return run();
     }
 
     void validate(const Span *spans, int64_t n) {
@@ -91,8 +104,10 @@ struct Model {
             offset += s.value;
         }
         TORCH_CHECK(offset == total, "DFlash2 span sizes do not match features");
-        auto features = (n == 1 ? inputs.front() : at::cat(inputs)).to(device);
-        auto projected = module.get_method("project")({features, at::tensor(positions, at::kLong).to(device)}).toTuple();
+        auto projected = retry_after_graph_oom("project", [&] {
+            auto features = (n == 1 ? inputs.front() : at::cat(inputs)).to(device);
+            return module.get_method("project")({features, at::tensor(positions, at::kLong).to(device)}).toTuple();
+        });
         const auto &kv = projected->elements();
         TORCH_CHECK(kv.size() == 2, "DFlash2 project must return keys and values");
         auto keys = kv[0].toTensor(), values = kv[1].toTensor();
@@ -100,15 +115,24 @@ struct Model {
         TORCH_CHECK(keys.sizes() == shape && values.sizes() == shape &&
                     keys.scalar_type() == at::kBFloat16 && values.scalar_type() == at::kBFloat16 &&
                     keys.device() == device && values.device() == device, "invalid DFlash2 projected KV");
+        // Finish all allocations before the first copy can overwrite a live ring.
+        auto new_rings = retry_after_graph_oom("append ring", [&] {
+            std::vector<std::pair<Slot *, Slot>> pending;
+            for (int64_t i = 0; i < n; ++i) {
+                auto &cache = slot(spans[i].slot);
+                if (!cache.keys.defined()) {
+                    auto k = at::empty({layers, window, heads, width}, keys.options());
+                    pending.emplace_back(&cache, Slot{0, k, at::empty_like(k)});
+                }
+            }
+            return pending;
+        });
+        for (auto &[cache, ring] : new_rings) *cache = std::move(ring);
         offset = 0;
         try {
             for (int64_t i = 0; i < n; ++i) {
                 const auto &s = spans[i];
                 Slot &cache = slot(s.slot);
-                if (!cache.keys.defined()) {
-                    cache.keys = at::empty({layers, window, heads, width}, keys.options());
-                    cache.values = at::empty_like(cache.keys);
-                }
                 int64_t take = std::min(window, s.value);
                 int64_t start = s.position + s.value - take;
                 move_ring(cache.keys, keys.narrow(1, offset, take), start, true);
@@ -177,9 +201,11 @@ struct Model {
         tokens = graphs.try_forward(module, n, length, fill);
 #endif
         if (!tokens.defined()) {
-            dflash2::DraftInputs eager;
-            fill(eager, length);
-            tokens = eager.forward(module);
+            tokens = retry_after_graph_oom("eager draft", [&] {
+                dflash2::DraftInputs eager;
+                fill(eager, length);
+                return eager.forward(module);
+            });
         }
         TORCH_CHECK(tokens.dim() == 2 && tokens.size(0) == n && tokens.size(1) == block - 1 &&
                     tokens.scalar_type() == at::kLong, "invalid DFlash2 proposal block");
@@ -231,11 +257,13 @@ const char *sm80_dflash2_fork(Model *m, int64_t from, int64_t to) {
         auto &dst = m->slot(to);
         TORCH_CHECK(from != to && dst.position == 0 && src.position >= 0, "invalid DFlash2 fork");
         if (!src.position) return;
-        Slot copy{src.position, at::empty_like(src.keys), at::empty_like(src.values)};
-        int64_t valid = std::min(src.position, window);
-        copy.keys.narrow(1, 0, valid).copy_(src.keys.narrow(1, 0, valid));
-        copy.values.narrow(1, 0, valid).copy_(src.values.narrow(1, 0, valid));
-        dst = std::move(copy);
+        dst = m->retry_after_graph_oom("fork", [&] {
+            Slot copy{src.position, at::empty_like(src.keys), at::empty_like(src.values)};
+            int64_t valid = std::min(src.position, window);
+            copy.keys.narrow(1, 0, valid).copy_(src.keys.narrow(1, 0, valid));
+            copy.values.narrow(1, 0, valid).copy_(src.values.narrow(1, 0, valid));
+            return copy;
+        });
     });
 }
 void sm80_dflash2_close(Model *m) { delete m; }

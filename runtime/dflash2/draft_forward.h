@@ -8,6 +8,7 @@
 #include <ATen/cuda/MemPool.h>
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -38,22 +39,58 @@ struct CaptureStream {
     }
 };
 
-inline bool graph_resource_error(const std::exception &e) {
-    if (dynamic_cast<const c10::OutOfMemoryError *>(&e)) return true;
-    if (auto cuda = dynamic_cast<const c10::AcceleratorError *>(&e)) {
-        int code = cuda->get_error_code();
-        return code == cudaErrorMemoryAllocation ||
-               (code >= cudaErrorStreamCaptureUnsupported && code <= cudaErrorStreamCaptureWrongThread);
+enum class ResourceError { none, allocation, capture };
+
+inline ResourceError cuda_resource_error(int code) {
+    if (code == cudaErrorMemoryAllocation) return ResourceError::allocation;
+    if (code >= cudaErrorStreamCaptureUnsupported && code <= cudaErrorStreamCaptureWrongThread) {
+        return ResourceError::capture;
     }
-    // TorchScript wraps ATen exceptions. Match CUDA's specific diagnostics,
-    // including the symbolic code, rather than swallowing a forward error.
-    std::string_view msg(e.what());
-    return msg.find("CUDA out of memory") != msg.npos ||
-           msg.find("CUDA error: out of memory") != msg.npos ||
-           msg.find("cudaErrorMemoryAllocation") != msg.npos ||
-           msg.find("cudaErrorStreamCapture") != msg.npos ||
-           msg.find("operation not permitted when stream is capturing") != msg.npos ||
-           msg.find("Current cudaStreamCaptureStatus: cudaStreamCaptureStatusActive") != msg.npos;
+    return ResourceError::none;
+}
+
+inline ResourceError resource_error(const std::exception &e) {
+    if (dynamic_cast<const c10::OutOfMemoryError *>(&e)) return ResourceError::allocation;
+    if (auto cuda = dynamic_cast<const c10::AcceleratorError *>(&e)) {
+        return cuda_resource_error(cuda->get_error_code());
+    }
+    auto torch_error = dynamic_cast<const c10::Error *>(&e);
+    // TorchScript wraps ATen exceptions and includes quoted source in its traceback.
+    std::string_view msg(torch_error ? torch_error->what_without_backtrace() : e.what());
+    constexpr std::string_view marker = "Error: ";
+    auto pos = msg.rfind(marker);
+    if (pos != msg.npos) msg.remove_prefix(pos + marker.size());
+    constexpr std::string_view gconv = "DFlash2 gconv2 ";
+    if (msg.starts_with(gconv)) {
+        msg.remove_prefix(gconv.size());
+        for (std::string_view call : {"cuLibraryLoadData failed (", "cuLibraryGetKernel failed (",
+                                      "cuLaunchKernel failed ("}) {
+            if (!msg.starts_with(call)) continue;
+            int code;
+            auto [end, err] = std::from_chars(msg.data() + call.size(), msg.data() + msg.size(), code);
+            if (err == std::errc{} && msg.substr(end - msg.data()).starts_with("): ")) {
+                return cuda_resource_error(code);
+            }
+        }
+        return ResourceError::none;
+    }
+    if (msg.starts_with("CUDA out of memory.") || msg.starts_with("CUDA error: out of memory") ||
+        msg.starts_with("cudaErrorMemoryAllocation") ||
+        msg.starts_with("CUDA error: CUBLAS_STATUS_ALLOC_FAILED when calling ")) {
+        return ResourceError::allocation;
+    }
+    if (msg.starts_with("cudaErrorStreamCapture") ||
+        (msg.starts_with("CUDA error: ") && msg.find("cudaErrorStreamCapture") != msg.npos) ||
+        msg.starts_with("CUDA error: operation not permitted when stream is capturing") ||
+        msg.starts_with("operation not permitted when stream is capturing") ||
+        msg.find("Current cudaStreamCaptureStatus: cudaStreamCaptureStatusActive") != msg.npos) {
+        return ResourceError::capture;
+    }
+    return ResourceError::none;
+}
+
+inline bool graph_resource_error(const std::exception &e) {
+    return resource_error(e) != ResourceError::none;
 }
 
 struct CapturedDraft {
@@ -132,10 +169,16 @@ class DraftGraphs {
     std::array<std::unique_ptr<CapturedDraft>, widths.size()> entries;
     at::Device device{at::kCPU};
 
+    void disable() {
+        c10::cuda::CUDAGuard guard(device);
+        entries = {};
+        device = at::Device(at::kCPU);
+    }
+
 public:
     void enable(at::Device target) {
         const char *flag = std::getenv("SM80_DFLASH2_CUDA_GRAPHS");
-        if (target.is_cuda() && flag && std::strcmp(flag, "1") == 0) {
+        if (target.is_cuda() && flag && std::strcmp(flag, "padded") == 0) {
             // Expandable segments can synchronize their original stream when
             // unmapped, even after this model has released its allocations.
             if (!c10::CachingAllocator::AcceleratorAllocatorConfig::use_expandable_segments() &&
@@ -149,10 +192,17 @@ public:
     }
 
     ~DraftGraphs() {
-        if (device.is_cuda()) {
-            c10::cuda::CUDAGuard guard(device);
-            entries = {};
-        }
+        if (device.is_cuda()) disable();
+    }
+
+    bool evict_on_oom(const std::exception &e, const char *operation) {
+        if (!device.is_cuda() ||
+            std::none_of(entries.begin(), entries.end(), [](const auto &entry) { return bool(entry); }) ||
+            resource_error(e) != ResourceError::allocation) return false;
+        // Each successful proposal finished its blocking host copy before this job.
+        disable();
+        std::fprintf(stderr, "DFlash2 graphs disabled after %s allocation OOM; retrying once\n", operation);
+        return true;
     }
 
     template<class Fill>
@@ -178,8 +228,7 @@ public:
             }
             // Earlier proposals completed their synchronous D2H. Release every
             // retained graph so that exact-width eager execution can reclaim space.
-            entries = {};
-            device = at::Device(at::kCPU);
+            disable();
             std::fprintf(stderr, "DFlash2 graphs disabled after ctx=%lld setup/replay: %.350s\n",
                          (long long)*it, e.what());
             return {};
@@ -188,4 +237,3 @@ public:
 };
 #endif
 } // namespace dflash2
-
