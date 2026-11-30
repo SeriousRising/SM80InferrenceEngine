@@ -284,7 +284,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
     def test_sm80_build_has_no_spills_or_stack_frame(self):
         with tempfile.TemporaryDirectory() as tmp:
             manifest = marlin_moe_fast.build_marlin_fast(Path(tmp))
-        self.assertEqual(len(manifest["kernels"]), 27)
+        self.assertEqual(len(manifest["kernels"]), 28)
         for kernel in manifest["kernels"]:
             stats = kernel["ptxas"]
             self.assertEqual(

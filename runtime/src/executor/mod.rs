@@ -6055,7 +6055,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             for projection in &projection_plan {
                 if projection.replace
                     && projection.format == DenseFormat::W8a16
-                    && !(options.prefill_w8a8_int8_tc && projection.k % 16 == 0)
+                    && !(options.prefill_w8a8_int8_tc
+                        && projection.k % 16 == 0
+                        && projection.n >= marlin_dense::PREFILL_W8A8_MIN_N as usize)
                     && matches!(
                         int8_projection_shape(&projection.weight),
                         Some((
@@ -20841,6 +20843,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         if !self.prefill_w8a8_int8_tc
             || !self.step_kind.get().is_prefill()
             || prob_m < marlin_dense::PREFILL_W8A8_MIN_M
+            || logical_n < marlin_dense::PREFILL_W8A8_MIN_N
             || use_aux_workspace
             || stream.raw_handle() != self.stream.raw_handle()
             || !logical_n.is_multiple_of(4)

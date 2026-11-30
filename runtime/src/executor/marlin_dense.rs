@@ -172,6 +172,10 @@ pub(crate) const DEQUANT_CUBLAS_MIN_M: u32 = 512;
 pub(crate) const DEQUANT_CUBLAS_MAX_ELEMS: usize = 16_384 * 2_560;
 /// Wave V4A (`--prefill-w8a8-int8-tc`): Minimum `M` for opt-in lossy W8A8 INT8 Tensor Core prefill.
 pub(crate) const PREFILL_W8A8_MIN_M: u32 = 512;
+/// Wave V4A: Minimum `N` for W8A8 INT8 TC prefill. Live CMP 170HX profiling proved `N = 12288`
+/// (`in_proj_qkvz`, `-5.6%..-11.8%`) and `N = 10240` (`qsa_qkv_idx`, `-5.2%..-11.3%`) win cleanly,
+/// whereas `N = 3072` (`gdn_out`/`qsa_out`) is `+20.7%` slower than BF16 dequant+cuBLASLt.
+pub(crate) const PREFILL_W8A8_MIN_N: u32 = 8_192;
 /// Wave V4A: M-tile height for W8A8 INT8 TC prefill (`M = 3072` -> 6 clean `512 x N x K` tiles).
 pub(crate) const PREFILL_W8A8_M_TILE: usize = 512;
 /// Wave V4A: Max `K` covered by a full 512-row `Xq` tile (`512 * 6144 = 3 MiB`).

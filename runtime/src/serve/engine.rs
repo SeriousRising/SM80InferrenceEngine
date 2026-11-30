@@ -12513,7 +12513,8 @@ mod tests {
         assert!(p1_drafter.marlin_dense_batch_decode);
 
         // Wave V4A: --prefill-w8a8-int8-tc (opt-in lossy INT8 TC prefill; default off,
-        // validated, clearly documented in ENGINE_USAGE, propagated to drafter).
+        // validated, clearly documented in ENGINE_USAGE; disabled on drafter which never runs
+        // M >= 512 prefill so it does not waste 75 MiB scratch on GPU 1).
         assert!(!EngineConfig::default().options.prefill_w8a8_int8_tc);
         assert!(
             ENGINE_USAGE.lines().any(|line| {
@@ -12544,7 +12545,7 @@ mod tests {
         .unwrap();
         assert!(v4a.options.prefill_w8a8_int8_tc);
         let v4a_drafter = mtp_drafter_options(&v4a, None, None, true);
-        assert!(v4a_drafter.prefill_w8a8_int8_tc);
+        assert!(!v4a_drafter.prefill_w8a8_int8_tc);
 
         // Unit P14: default off, opt-in flag + optional qsa-prefill-cuda-kernels dir.
         assert!(!EngineConfig::default().options.qsa_prefill_fast);
