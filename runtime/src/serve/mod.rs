@@ -34,6 +34,6 @@ pub use inkling2_engine::{
 pub use openai::{MODEL_CARD_NON_THINKING, MODEL_CARD_THINKING, SamplingPolicy};
 pub use thinking::ReplyFormat;
 pub use tokenizer::{
-    ControlledMockTokenizer, DetokControl, MockTokenizer, PersistentTokenizer, Tokenizer,
-    TokenizerCommand, TokenizerError,
+    ControlledMockTokenizer, DetokControl, MockTokenizer, NativeByteLevelDetokenizer,
+    PersistentTokenizer, Tokenizer, TokenizerCommand, TokenizerError,
 };

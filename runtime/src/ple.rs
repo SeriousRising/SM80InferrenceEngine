@@ -338,18 +338,42 @@ impl PleHost {
         host: Arc<HostTensors>,
         layer: u32,
     ) -> Result<Option<Self>, String> {
+        Self::from_tensor_lookup(
+            |name, host_ref| Ok(package.tensor_with_host(name, Some(host_ref))),
+            host,
+            layer,
+        )
+    }
+
+    /// Same as [`Self::from_package`], taking a fallible tensor lookup closure so
+    /// single-pass loaders can verify the tiny PLE metadata tensors on-the-fly.
+    pub(crate) fn from_tensor_lookup<'a, F>(
+        lookup: F,
+        host: Arc<HostTensors>,
+        layer: u32,
+    ) -> Result<Option<Self>, String>
+    where
+        F: Fn(
+            &str,
+            &'a HostTensors,
+        ) -> Result<Option<crate::execution_package::TensorWithHost<'a>>, String>,
+    {
+        // Hold a raw pointer only for the lifetime of `lookup` calls inside this function;
+        // `host` is not mutated or dropped until after `lookup` returns.
+        let host_ptr: *const HostTensors = Arc::as_ptr(&host);
+        let read_tensor = |name: &str| {
+            // SAFETY: `host` stays alive and immutable across all `read_tensor` calls in this scope.
+            let host_ref: &'a HostTensors = unsafe { &*host_ptr };
+            lookup(name, host_ref)
+        };
         let prefix = format!("layers.{layer}.ple.ple_embedding.");
-        if package
-            .tensor_with_host(&format!("{prefix}layer_multipliers"), Some(host.as_ref()))
-            .is_none()
-        {
+        if read_tensor(&format!("{prefix}layer_multipliers"))?.is_none() {
             return Ok(None);
         }
         let i64s = |name: &str| -> Result<Vec<i64>, String> {
             let name = format!("{prefix}{name}");
-            let (dtype, _, _, bytes) = package
-                .tensor_with_host(&name, Some(host.as_ref()))
-                .ok_or_else(|| format!("missing tensor {name}"))?;
+            let (dtype, _, _, bytes) =
+                read_tensor(&name)?.ok_or_else(|| format!("missing tensor {name}"))?;
             if dtype != DType::I64 {
                 return Err(format!("{name} must be i64"));
             }
@@ -368,9 +392,8 @@ impl PleHost {
             *eos.first().ok_or("empty eos_token_id")?,
         )?;
         let scale_name = format!("{prefix}ngram_embedding.weight_scale");
-        let (dtype, _, _, bytes) = package
-            .tensor_with_host(&scale_name, Some(host.as_ref()))
-            .ok_or_else(|| format!("missing tensor {scale_name}"))?;
+        let (dtype, _, _, bytes) =
+            read_tensor(&scale_name)?.ok_or_else(|| format!("missing tensor {scale_name}"))?;
         if dtype != DType::Bf16 || bytes.len() != 2 {
             return Err(format!("{scale_name} must be one bf16 value"));
         }

@@ -452,6 +452,18 @@ pub struct ValidatedPackage<'a> {
     bytes: &'a [u8],
 }
 
+/// A structurally validated execution package whose inline tensor payloads have
+/// NOT yet been SHA-256 verified (`--fast-startup-single-pass`).
+///
+/// Crate-private: callers MUST hash every uploaded inline tensor during staged
+/// upload and then finish with [`Self::verify_remaining_and_finalize`], which
+/// cryptographically verifies every unvisited inline tensor before yielding a
+/// [`ValidatedPackage`].
+pub(crate) struct StructurallyValidatedPackage<'a> {
+    manifest: Manifest,
+    bytes: &'a [u8],
+}
+
 pub type TensorWithHost<'a> = (DType, &'a [NonZeroU64], Layout, Cow<'a, [u8]>);
 
 impl<'a> ExecutionPackage<'a> {
@@ -906,6 +918,18 @@ impl<'a> ExecutionPackage<'a> {
         self.validate_with_max_workers_impl(max_workers, Some(cancel))
     }
 
+    /// Validates manifest structure, sizes, alignment, and non-overlap without
+    /// hashing inline tensor payloads yet, for single-pass hash-during-upload.
+    pub(crate) fn validate_structure_only(
+        self,
+    ) -> Result<StructurallyValidatedPackage<'a>, PackageError> {
+        self.validate_manifest_structure()?;
+        Ok(StructurallyValidatedPackage {
+            manifest: self.manifest,
+            bytes: self.bytes,
+        })
+    }
+
     fn validate_with_max_workers_impl(
         self,
         max_workers: usize,
@@ -1334,6 +1358,229 @@ impl<'a> ValidatedPackage<'a> {
             descriptor.layout,
             Cow::Owned(bytes),
         ))
+    }
+}
+
+impl<'a> StructurallyValidatedPackage<'a> {
+    pub(crate) fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    pub(crate) fn inline_tensor_by_index(&self, index: usize) -> (&TensorDescriptor, &'a [u8]) {
+        let tensor = &self.manifest.tensors[index];
+        let start = tensor.offset as usize;
+        let end = start + tensor.byte_length as usize;
+        (tensor, &self.bytes[start..end])
+    }
+
+    pub(crate) fn tensor_metadata_with_host<'b>(
+        &'b self,
+        name: &str,
+        host: Option<&'b crate::host_tensors::HostTensors>,
+    ) -> Option<(DType, &'b [NonZeroU64], Layout)> {
+        if let Some(descriptor) = self
+            .manifest
+            .tensors
+            .iter()
+            .find(|tensor| tensor.name == name)
+        {
+            return Some((descriptor.dtype, &descriptor.shape, descriptor.layout));
+        }
+        let host = host?;
+        if let Some((descriptor, _)) = host.get(name) {
+            return Some((
+                descriptor.dtype,
+                descriptor.shape.as_slice(),
+                descriptor.layout,
+            ));
+        }
+        host.device(name).map(|(descriptor, _)| {
+            (
+                descriptor.dtype,
+                descriptor.shape.as_slice(),
+                descriptor.layout,
+            )
+        })
+    }
+
+    /// Reads one metadata/small tensor, cryptographically verifying its SHA-256
+    /// immediately if it is an inline `.qep` tensor.
+    pub(crate) fn verified_tensor_with_host<'b>(
+        &'b self,
+        name: &str,
+        host: Option<&'b crate::host_tensors::HostTensors>,
+    ) -> Result<Option<TensorWithHost<'b>>, PackageError> {
+        if let Some((idx, descriptor)) = self
+            .manifest
+            .tensors
+            .iter()
+            .enumerate()
+            .find(|(_, tensor)| tensor.name == name)
+        {
+            let (_, bytes) = self.inline_tensor_by_index(idx);
+            let actual = sha256(bytes);
+            if actual != descriptor.sha256 {
+                return Err(PackageError::HashMismatch(descriptor.name.clone()));
+            }
+            return Ok(Some((
+                descriptor.dtype,
+                &descriptor.shape,
+                descriptor.layout,
+                Cow::Borrowed(bytes),
+            )));
+        }
+        let Some(host) = host else {
+            return Ok(None);
+        };
+        if let Some((descriptor, bytes)) = host.get(name) {
+            return Ok(Some((
+                descriptor.dtype,
+                descriptor.shape.as_slice(),
+                descriptor.layout,
+                Cow::Borrowed(bytes),
+            )));
+        }
+        let Some((descriptor, ranges)) = host.device(name) else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::with_capacity(
+            ranges.iter().map(|range| range.byte_length).sum::<usize>()
+                + descriptor.zero_tail_bytes as usize,
+        );
+        for (range, expected) in ranges.into_iter().zip(&descriptor.ranges) {
+            let start = bytes.len();
+            bytes.resize(start + range.byte_length, 0);
+            if range
+                .file
+                .read_exact_at(&mut bytes[start..], range.offset)
+                .is_err()
+            {
+                return Ok(None);
+            }
+            if sha256(&bytes[start..]) != expected.sha256 {
+                return Err(PackageError::HashMismatch(descriptor.name.clone()));
+            }
+        }
+        bytes.resize(bytes.len() + descriptor.zero_tail_bytes as usize, 0);
+        Ok(Some((
+            descriptor.dtype,
+            descriptor.shape.as_slice(),
+            descriptor.layout,
+            Cow::Owned(bytes),
+        )))
+    }
+
+    /// Cryptographically verifies every inline tensor whose `verified_mask[i]` is
+    /// `false` in parallel using 8-wide AVX2 multi-buffer SHA-256, merges any
+    /// mismatch with `prior_mismatch` using lowest-index `.min()` precedence, and
+    /// yields a [`ValidatedPackage`] ONLY if every single inline tensor matched.
+    pub(crate) fn verify_remaining_and_finalize(
+        self,
+        verified_mask: &[bool],
+        prior_mismatch: Option<usize>,
+        max_workers: usize,
+    ) -> Result<ValidatedPackage<'a>, PackageError> {
+        let tensors = &self.manifest.tensors;
+        debug_assert_eq!(verified_mask.len(), tensors.len());
+        let bound_init = prior_mismatch.unwrap_or(usize::MAX);
+        let mut order: Vec<usize> = (0..tensors.len())
+            .filter(|&idx| !verified_mask[idx] && idx < bound_init)
+            .collect();
+        let remaining_mismatch = if order.is_empty() {
+            None
+        } else {
+            order.sort_by(|&left, &right| {
+                tensors[right]
+                    .byte_length
+                    .cmp(&tensors[left].byte_length)
+                    .then_with(|| left.cmp(&right))
+            });
+            let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
+            let mut start = 0usize;
+            while start < order.len() {
+                let target_len = tensors[order[start]].byte_length;
+                let mut end = start + 1;
+                while end < order.len()
+                    && end - start < 8
+                    && tensors[order[end]].byte_length == target_len
+                {
+                    end += 1;
+                }
+                batches.push(start..end);
+                start = end;
+            }
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let earliest_mismatch = std::sync::atomic::AtomicUsize::new(bound_init);
+            let workers = std::thread::available_parallelism()
+                .map_or(4, usize::from)
+                .min(max_workers.max(1))
+                .min(batches.len().max(1));
+            let bytes = self.bytes;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        let next = &next;
+                        let earliest_mismatch = &earliest_mismatch;
+                        let order = &order;
+                        let batches = &batches;
+                        scope.spawn(move || {
+                            let mut active_indices = Vec::with_capacity(8);
+                            let mut active_slices = Vec::with_capacity(8);
+                            let mut local_min: Option<usize> = None;
+                            while let Some(batch) =
+                                batches.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                            {
+                                let bound =
+                                    earliest_mismatch.load(std::sync::atomic::Ordering::Acquire);
+                                active_indices.clear();
+                                active_slices.clear();
+                                for &index in &order[batch.clone()] {
+                                    if index >= bound {
+                                        break;
+                                    }
+                                    let tensor = &tensors[index];
+                                    let t_start = tensor.offset as usize;
+                                    let t_end = t_start + tensor.byte_length as usize;
+                                    active_indices.push(index);
+                                    active_slices.push(&bytes[t_start..t_end]);
+                                }
+                                if active_slices.is_empty() {
+                                    continue;
+                                }
+                                let digests = crate::sha256_mb::sha256_equal_batch(&active_slices);
+                                for (index, actual) in active_indices.iter().copied().zip(digests) {
+                                    if actual != tensors[index].sha256 {
+                                        earliest_mismatch
+                                            .fetch_min(index, std::sync::atomic::Ordering::AcqRel);
+                                        local_min =
+                                            Some(local_min.map_or(index, |prev| prev.min(index)));
+                                        break;
+                                    }
+                                }
+                            }
+                            local_min
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().expect("hash worker panicked"))
+                    .min()
+            })
+        };
+        let mismatch = match (prior_mismatch, remaining_mismatch) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(index) = mismatch {
+            return Err(PackageError::HashMismatch(tensors[index].name.clone()));
+        }
+        Ok(ValidatedPackage {
+            manifest: self.manifest,
+            bytes: self.bytes,
+        })
     }
 }
 

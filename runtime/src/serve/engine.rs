@@ -6,7 +6,7 @@ use std::error::Error;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use serde_json::Value;
 
@@ -36,7 +36,9 @@ use crate::executor::{
     HcKernels, Int8ProjectionFamily, Layer0Executor, MAX_EXTENDED_DRAFTS, MAX_LARGE_STEP_TOKENS,
     MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits,
     QwenHcCudaMode, QwenMoeBlockSize, Request, SkinnyBf16Mode, SmallGemm, VOCAB_SIZE, W8a16Backend,
-    open_host_tensors_from_manifest_cached, pp_layer_ranges, validate_marlin_dense_decode_config,
+    open_host_tensors_deferred_ple_shared_cache, open_host_tensors_from_manifest_cached,
+    open_host_tensors_from_manifest_shared_cache, pp_layer_ranges,
+    validate_marlin_dense_decode_config,
 };
 use crate::host_tensors::{MappedFile, VerifiedHostCache};
 use crate::ple::PrefetchRequest;
@@ -111,6 +113,11 @@ pub struct EngineConfig {
     pub pp_prefill_lossless_pack: bool,
     pub kernels: Option<PathBuf>,
     pub parallel_rank_load: bool,
+    /// `--fast-startup-parallel` (Wave V5C): overlap Rank 0's host-only PLE shard
+    /// SHA-256 verification (parallel across up to 4 files) with concurrent Rank 0 &
+    /// Rank 1 single-pass weight uploads (`--fast-startup-single-pass` + `--parallel-rank-load`,
+    /// 100% cryptographically verified before returning; default off).
+    pub fast_startup_parallel: bool,
     pub device0: i32,
     pub device1: i32,
     pub eos_id: Option<i64>,
@@ -129,6 +136,10 @@ pub struct EngineConfig {
     /// `sm80-serve --group-prefix-cache` (docs/prefix-cache.md).
     pub group_prefix_cache: bool,
     pub fast_tokenizer_ipc: bool,
+    /// `--fast-native-detokenizer` (Wave V5C): parse `<checkpoint_dir>/tokenizer.json`
+    /// once at startup for in-process Rust `ByteLevel` detokenization (`0 B` VRAM;
+    /// falls back cleanly to the subprocess helper if unsupported; default off).
+    pub fast_native_detokenizer: bool,
     /// `sm80-serve --tool-call-header-newline` (docs/native-serve.md).
     pub tool_call_header_newline: bool,
     /// `--thinking-budget N` (`sm80-serve` only); None is off.
@@ -272,6 +283,7 @@ impl Default for EngineConfig {
             pp_prefill_lossless_pack: false,
             kernels: None,
             parallel_rank_load: false,
+            fast_startup_parallel: false,
             device0: 0,
             device1: 1,
             eos_id: None,
@@ -285,6 +297,7 @@ impl Default for EngineConfig {
             draft_sampling: false,
             group_prefix_cache: false,
             fast_tokenizer_ipc: false,
+            fast_native_detokenizer: false,
             tool_call_header_newline: false,
             thinking_budget: None,
             overlap_mixed_turns: false,
@@ -550,7 +563,10 @@ pub const ENGINE_USAGE: &str = "\
  --mtp-tree                   opt-in 100% lossless M<=8 MTP tree speculation for solo c1 decode (requires --mtp, --gdn-decode-fast, --qsa-cuda-select, and --max-batch >= 2; default off)\n\
  --mtp-tree-topology MODE     tree preset for --mtp-tree: adaptive (default), deep-asym, fork2, bal2, wide3, bush, fork5, chain\n\
  --mtp-tree-proposal-presence  apply committed reply presence penalties to Fork5 root proposals (default off)\n\
- --mtp-tree-branch-threshold F  adaptive EMA sensitivity scalar in (0, 1] controlling entry into Fork5 tree mode (default 0.80 -> enter EMA 2.00; requires --mtp-tree)";
+ --mtp-tree-branch-threshold F  adaptive EMA sensitivity scalar in (0, 1] controlling entry into Fork5 tree mode (default 0.80 -> enter EMA 2.00; requires --mtp-tree)\n\
+ --fast-native-detokenizer    Wave V5C opt-in in-process Rust ByteLevel detokenizer parsed once from checkpoint tokenizer.json (0 B extra VRAM; falls back cleanly to helper if unsupported; default off)\n\
+ --fast-startup-parallel      Wave V5C opt-in multi-threaded single-pass startup: overlaps parallel PLE shard hashing with concurrent Rank 0 & Rank 1 single-pass upload+SHA-256 (100% verified; default off)\n\
+ --fast-startup-single-pass   Wave V5C opt-in single-pass hash-during-upload for inline .qep tensors and 8-wide AVX2 batched 256 MiB ping-pong device upload (100% verified; default off)";
 
 #[derive(Clone, Debug, Default)]
 struct LoopCdCli {
@@ -613,6 +629,13 @@ impl EngineConfig {
             "--qsa-prep-overlap" => self.options.qsa_prep_overlap = true,
             "--qsa-prep-overlap-prefill" => self.options.qsa_prep_overlap_prefill = true,
             "--fast-commit" => self.options.fast_commit = true,
+            "--fast-native-detokenizer" => self.fast_native_detokenizer = true,
+            "--fast-startup-parallel" => {
+                self.fast_startup_parallel = true;
+                self.parallel_rank_load = true;
+                self.options.fast_startup_single_pass = true;
+            }
+            "--fast-startup-single-pass" => self.options.fast_startup_single_pass = true,
             "--gdn-decode-fast" => self.options.gdn_decode_fast = true,
             "--gdn-fused-norm" => self.options.gdn_fused_norm = true,
             "--gdn-delta-replay" => self.options.gdn_delta_replay = true,
@@ -2729,6 +2752,7 @@ impl EngineConfig {
             command: self.tokenizer_command.clone(),
             read_timeout: self.tokenizer_timeout,
             prefix_cache: self.fast_tokenizer_ipc,
+            native_detokenizer: self.fast_native_detokenizer,
             checkpoint_dir: self
                 .options
                 .host_dir
@@ -2972,6 +2996,7 @@ impl Drop for Prevalidator<'_, '_> {
 /// while `body` loads `rank0`.
 ///
 /// The background thread is always cancelled and joined before returning.
+#[cfg(test)]
 fn run_with_prevalidated_packages<T, F>(
     rank1_package: &Path,
     mtp_package: Option<&Path>,
@@ -2981,9 +3006,24 @@ fn run_with_prevalidated_packages<T, F>(
 where
     F: FnOnce(&mut Prevalidator<'_, '_>) -> Result<T, Box<dyn Error>>,
 {
-    let (mapped1, rank1_open_err) = match MappedFile::open(rank1_package) {
-        Ok(mapped) => (Some(mapped), None),
-        Err(error) => (None, Some(error)),
+    run_with_prevalidated_packages_opt(Some(rank1_package), mtp_package, max_workers, body)
+}
+
+fn run_with_prevalidated_packages_opt<T, F>(
+    rank1_package: Option<&Path>,
+    mtp_package: Option<&Path>,
+    max_workers: usize,
+    body: F,
+) -> Result<T, Box<dyn Error>>
+where
+    F: FnOnce(&mut Prevalidator<'_, '_>) -> Result<T, Box<dyn Error>>,
+{
+    let (mapped1, rank1_open_err) = match rank1_package {
+        Some(path) => match MappedFile::open(path) {
+            Ok(mapped) => (Some(mapped), None),
+            Err(error) => (None, Some(error)),
+        },
+        None => (None, None),
     };
     let (mapped_mtp, mtp_open_err) = match mtp_package {
         Some(path) => match MappedFile::open(path) {
@@ -3321,7 +3361,22 @@ fn load_engine_with<'ctx>(
     let draft_head_additional_device_bytes =
         draft_head_additional_device_bytes(config, draft_vocab.as_deref());
 
-    let mut host_cache = VerifiedHostCache::new();
+    let fast_startup_parallel = config.fast_startup_parallel;
+    let rank_hash_workers = if fast_startup_parallel
+        && config.parallel_rank_load
+        && config.device0 != config.device1
+        && !config.options.cublaslt_autotune_startup
+    {
+        Some(
+            std::thread::available_parallelism()
+                .map_or(4, usize::from)
+                .div_euclid(2)
+                .max(2),
+        )
+    } else {
+        None
+    };
+    let host_cache = Arc::new(Mutex::new(VerifiedHostCache::new()));
     let (rank0_layers, rank1_layers) = pp_layer_ranges(config.pp_split)?;
     let options0 = ExecutorOptions {
         pipeline_payload: true,
@@ -3346,32 +3401,86 @@ fn load_engine_with<'ctx>(
         },
         mtp_tree_implicit_short_selection: batched_drafter
             && config.options.mtp_tree_implicit_short_selection,
+        fast_startup_single_pass: fast_startup_parallel || config.options.fast_startup_single_pass,
+        startup_hash_workers: rank_hash_workers.or(config.options.startup_hash_workers),
         ..config.options.clone()
     };
-    let (rank0, (rank1, drafter, shared_cublaslt_tuning)) = run_with_prevalidated_packages(
-        rank1_package,
+    let prevalidate_rank1 = (!fast_startup_parallel).then_some(rank1_package);
+    let (rank0, (rank1, drafter, shared_cublaslt_tuning)) = run_with_prevalidated_packages_opt(
+        prevalidate_rank1,
         config.mtp_package.as_deref(),
         PREVALIDATE_MAX_WORKERS,
         |prevalidator| {
-            let mapped0 = MappedFile::open(rank0_package)?;
-            // Keep the mapping with its uploader, so its file-backed pages can be
-            // reclaimed as soon as rank 0 finishes (also on the serial path).
-            let (options0, _) = crate::executor::open_host_tensors_cached(
-                mapped0.bytes(),
-                &options0,
-                &mut host_cache,
-            )?;
+            let (eager_mapped0, eager_options0) = if fast_startup_parallel {
+                (None, None)
+            } else {
+                let mapped0 = MappedFile::open(rank0_package)?;
+                // Keep the mapping with its uploader, so its file-backed pages can be
+                // reclaimed as soon as rank 0 finishes (also on the serial path).
+                let mut guard = host_cache
+                    .lock()
+                    .expect("verified host cache mutex poisoned");
+                let (options0, _) = crate::executor::open_host_tensors_cached(
+                    mapped0.bytes(),
+                    &options0,
+                    &mut guard,
+                )?;
+                (Some(mapped0), Some(options0))
+            };
+            let host_cache_rank0 = Arc::clone(&host_cache);
+            let options0_fallback = options0.clone();
             load_rank_pair(
                 contexts,
                 config,
                 Context::new,
                 move |context0| {
-                    let (rank0, _) = Layer0Executor::load_with_options(
-                        context0,
-                        ExecutionPackage::parse(mapped0.bytes())?,
-                        kernels,
-                        &options0,
-                    )?;
+                    let rank0 = if fast_startup_parallel {
+                        let mapped0 = MappedFile::open(rank0_package)?;
+                        let pkg0 = ExecutionPackage::parse(mapped0.bytes())?;
+                        let (options0, deferred_ple, _) =
+                            open_host_tensors_deferred_ple_shared_cache(
+                                pkg0.manifest(),
+                                &options0_fallback,
+                                Some(host_cache_rank0),
+                            )?;
+                        if let Some(deferred) = deferred_ple {
+                            let (load_res, ple_res) = std::thread::scope(|scope| {
+                                let ple_handle = scope.spawn(move || deferred.verify(4));
+                                let load_res = Layer0Executor::load_with_options(
+                                    context0, pkg0, kernels, &options0,
+                                );
+                                let ple_res = ple_handle.join().unwrap_or_else(|_| {
+                                    Err(crate::host_tensors::HostTensorError::Package(
+                                        PackageError::HashMismatch(
+                                            "PLE shard verification worker panicked".to_owned(),
+                                        ),
+                                    ))
+                                });
+                                (load_res, ple_res)
+                            });
+                            let (rank0, _) = load_res?;
+                            if let Err(err) = ple_res {
+                                drop(rank0);
+                                return Err(ExecutorError::Ple(err.to_string()).into());
+                            }
+                            rank0
+                        } else {
+                            let (rank0, _) = Layer0Executor::load_with_options(
+                                context0, pkg0, kernels, &options0,
+                            )?;
+                            rank0
+                        }
+                    } else {
+                        let mapped0 = eager_mapped0.expect("eager rank0 mapping");
+                        let options0 = eager_options0.expect("eager rank0 options");
+                        let (rank0, _) = Layer0Executor::load_with_options(
+                            context0,
+                            ExecutionPackage::parse(mapped0.bytes())?,
+                            kernels,
+                            &options0,
+                        )?;
+                        rank0
+                    };
                     if !rank0.has_embedding() {
                         return Err("rank-0 package has no embed_tokens.weight".into());
                     }
@@ -3418,23 +3527,47 @@ fn load_engine_with<'ctx>(
                             MtpTreeConfig::default()
                         },
                         defer_replaced_lm_head_drop: defer_lm_head_drop,
+                        fast_startup_single_pass: fast_startup_parallel
+                            || config.options.fast_startup_single_pass,
+                        startup_hash_workers: rank_hash_workers
+                            .or(config.options.startup_hash_workers),
                         ..config.options.clone()
                     };
-                    let validated_rank1 = prevalidator.take_rank1()?;
-                    let (options1, _) = open_host_tensors_from_manifest_cached(
-                        validated_rank1.manifest(),
-                        &options1,
-                        &mut host_cache,
-                    )?;
-                    let (mut rank1, _) = Layer0Executor::load_validated_with_shared_scratch(
-                        context1,
-                        validated_rank1,
-                        kernels,
-                        &options1,
-                        None,
-                        None,
-                        cache_used,
-                    )?;
+                    let mut rank1 = if fast_startup_parallel {
+                        let mapped1 = MappedFile::open(rank1_package)?;
+                        let pkg1 = ExecutionPackage::parse(mapped1.bytes())?;
+                        let (options1, _) = open_host_tensors_from_manifest_shared_cache(
+                            pkg1.manifest(),
+                            &options1,
+                            &host_cache,
+                        )?;
+                        let (rank1, _) = Layer0Executor::load_with_shared_scratch(
+                            context1, pkg1, kernels, &options1, None, None, cache_used,
+                        )?;
+                        rank1
+                    } else {
+                        let validated_rank1 = prevalidator.take_rank1()?;
+                        let (options1, _) = {
+                            let mut guard = host_cache
+                                .lock()
+                                .expect("verified host cache mutex poisoned");
+                            open_host_tensors_from_manifest_cached(
+                                validated_rank1.manifest(),
+                                &options1,
+                                &mut guard,
+                            )?
+                        };
+                        let (rank1, _) = Layer0Executor::load_validated_with_shared_scratch(
+                            context1,
+                            validated_rank1,
+                            kernels,
+                            &options1,
+                            None,
+                            None,
+                            cache_used,
+                        )?;
+                        rank1
+                    };
                     eprintln!(
                         "loaded rank 1 (layers {}-{}) on device {}",
                         rank1_layers.0, rank1_layers.1, config.device1
@@ -3482,11 +3615,22 @@ fn load_engine_with<'ctx>(
                                 shared_cublaslt_tuning.clone(),
                                 batched_drafter,
                             );
-                            let (options, _) = open_host_tensors_from_manifest_cached(
-                                validated_mtp.manifest(),
-                                &options,
-                                &mut host_cache,
-                            )?;
+                            let (options, _) = if fast_startup_parallel {
+                                open_host_tensors_from_manifest_shared_cache(
+                                    validated_mtp.manifest(),
+                                    &options,
+                                    &host_cache,
+                                )?
+                            } else {
+                                let mut guard = host_cache
+                                    .lock()
+                                    .expect("verified host cache mutex poisoned");
+                                open_host_tensors_from_manifest_cached(
+                                    validated_mtp.manifest(),
+                                    &options,
+                                    &mut guard,
+                                )?
+                            };
                             let host = options.host_tensors.clone().ok_or(
                                 "the MTP package needs its host tensors (--checkpoint-dir)",
                             )?;
@@ -10525,6 +10669,48 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn wave_v5c_flags_default_off_and_wire_tokenizer_command() {
+        let mut default = EngineConfig::default();
+        default.options.host_dir = Some(PathBuf::from("/tmp/ckpt"));
+        assert!(!default.fast_native_detokenizer);
+        assert!(!default.fast_startup_parallel);
+        assert!(!default.parallel_rank_load);
+        assert!(!default.options.fast_startup_single_pass);
+        assert!(!default.tokenizer_command().unwrap().native_detokenizer);
+
+        let mut detok = default.clone();
+        assert!(
+            detok
+                .apply("--fast-native-detokenizer", &mut std::iter::empty())
+                .unwrap()
+        );
+        assert!(detok.fast_native_detokenizer);
+        assert!(detok.tokenizer_command().unwrap().native_detokenizer);
+        assert!(!detok.fast_startup_parallel);
+        assert!(!detok.options.fast_startup_single_pass);
+
+        let mut single = default.clone();
+        assert!(
+            single
+                .apply("--fast-startup-single-pass", &mut std::iter::empty())
+                .unwrap()
+        );
+        assert!(single.options.fast_startup_single_pass);
+        assert!(!single.fast_startup_parallel);
+        assert!(!single.parallel_rank_load);
+
+        let mut parallel = default;
+        assert!(
+            parallel
+                .apply("--fast-startup-parallel", &mut std::iter::empty())
+                .unwrap()
+        );
+        assert!(parallel.fast_startup_parallel);
+        assert!(parallel.parallel_rank_load);
+        assert!(parallel.options.fast_startup_single_pass);
+    }
 
     #[test]
     fn parallel_rank_load_joins_rebinds_and_drops_both_contexts() {
