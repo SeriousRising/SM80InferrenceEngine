@@ -40,12 +40,13 @@ pub use tree_spec::{MtpTreeConfig, MtpTreeTopology, TreeProposals, TreeSpec, Tre
 mod tuning;
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -55,10 +56,12 @@ use crate::cuda::{
 };
 use crate::execution_package::{
     DType, DeviceTensorDescriptor, ExecutionPackage, ExecutionShape, Layout, Manifest,
-    PackageError, Sha256, StateBuffer, Tolerance, ValidatedPackage,
+    PackageError, Sha256, StateBuffer, StructurallyValidatedPackage, TensorWithHost, Tolerance,
+    ValidatedPackage,
 };
 use crate::host_tensors::{
-    DeviceRangeSource, HostTensorRef, HostTensors, VerifiedHostCache, drop_device_range_page_cache,
+    DeferredHostHash, DeviceRangeSource, HostTensorRef, HostTensors, VerifiedHostCache,
+    drop_device_range_page_cache,
 };
 use crate::ple::{EmbedHostRef, PleGatherPool, PleHost, PlePrefetcher, PrefetchRequest};
 use crate::sha256_mb::sha256_equal_batch;
@@ -143,6 +146,10 @@ const Q_SCALE: f32 = 0.088_388_35;
 const CUBLAS_WORKSPACE_BYTES: usize = 32 << 20;
 /// Pinned staging allowed in flight while uploading weights.
 const MAX_STAGED_BYTES: usize = 1 << 30;
+/// Smaller ping-pong staging chunk for `--fast-startup-single-pass` / `--fast-startup-parallel`
+/// so GPU H2D DMA begins 4× earlier, pinned RAM footprint is 4× lower across parallel ranks,
+/// and staged bytes stay warmer in L3 cache between copy/`pread` and AVX2 SHA-256.
+const FAST_STARTUP_STAGED_BYTES: usize = 256 << 20;
 /// Host tensor holding the BF16 token embedding `[vocab, 2560]` (PP rank 0 only).
 pub const EMBEDDING: &str = "embed_tokens.weight";
 /// The one glue norm weight that is also uploaded: the drafter norms hidden
@@ -1861,6 +1868,15 @@ pub struct ExecutorOptions {
     /// Opt-in 100% lossless MTP tree speculation (`--mtp-tree`, M <= 8, DFS preorder,
     /// < 1 MiB VRAM overhead, 0 B delta when off; default off).
     pub mtp_tree: MtpTreeConfig,
+    /// Wave V5C (`--fast-startup-single-pass` / `--fast-startup-parallel`): single-pass
+    /// hash-during-upload for inline `.qep` tensors (ping-pong pinned staging + 8-wide AVX2
+    /// SHA-256 on the exact staged bytes before async H2D) and full-group equal-length 8-wide
+    /// AVX2 batching with 256 MiB ping-pong staging for external `device_tensors`. Every byte
+    /// is still cryptographically SHA-256 verified before load returns `Ok`. Default off.
+    pub fast_startup_single_pass: bool,
+    /// Optional worker cap for parallel startup hashing/staging so concurrent rank loaders
+    /// and deferred PLE shard verification do not oversubscribe CPU cores.
+    pub startup_hash_workers: Option<usize>,
 }
 
 impl Default for ExecutorOptions {
@@ -2017,6 +2033,8 @@ impl Default for ExecutorOptions {
             batch_topk_splits_override: None,
             fast_commit: false,
             mtp_tree: MtpTreeConfig::default(),
+            fast_startup_single_pass: false,
+            startup_hash_workers: None,
         }
     }
 }
@@ -2488,6 +2506,65 @@ pub fn open_host_tensors_from_manifest_cached(
     cache: &mut VerifiedHostCache,
 ) -> Result<(ExecutorOptions, f64), ExecutorError> {
     open_host_tensors_from_manifest_with_cache(manifest, options, Some(cache))
+}
+
+/// Thread-safe variant of [`open_host_tensors_from_manifest_cached`] using a shared
+/// `Mutex<VerifiedHostCache>` so concurrent rank loaders never serialize on host-table hashing.
+pub fn open_host_tensors_from_manifest_shared_cache(
+    manifest: &Manifest,
+    options: &ExecutorOptions,
+    cache: &Mutex<VerifiedHostCache>,
+) -> Result<(ExecutorOptions, f64), ExecutorError> {
+    let mut options = options.clone();
+    let descriptors = &manifest.host_tensors;
+    let device_descriptors = &manifest.device_tensors;
+    if (descriptors.is_empty() && device_descriptors.is_empty()) || options.host_tensors.is_some() {
+        return Ok((options, 0.0));
+    }
+    let directory = options.host_dir.clone().ok_or_else(|| {
+        ExecutorError::Ple("the package has checkpoint references; pass their directory".to_owned())
+    })?;
+    let started = Instant::now();
+    let host = HostTensors::open_with_device_shared_cache(
+        descriptors,
+        device_descriptors,
+        &directory,
+        cache,
+        options.startup_hash_workers,
+    )
+    .map_err(|error| ExecutorError::Ple(error.to_string()))?;
+    options.host_tensors = Some(Arc::new(host));
+    Ok((options, started.elapsed().as_secs_f64()))
+}
+
+/// Opens host/device checkpoint files immediately, verifies all non-PLE-shard host tensors
+/// synchronously, and returns an optional [`DeferredHostHash`] covering host-only PLE shards
+/// so their parallel SHA-256 verification can overlap with GPU weight uploads.
+pub fn open_host_tensors_deferred_ple_shared_cache(
+    manifest: &Manifest,
+    options: &ExecutorOptions,
+    cache: Option<Arc<Mutex<VerifiedHostCache>>>,
+) -> Result<(ExecutorOptions, Option<DeferredHostHash>, f64), ExecutorError> {
+    let mut options = options.clone();
+    let descriptors = &manifest.host_tensors;
+    let device_descriptors = &manifest.device_tensors;
+    if (descriptors.is_empty() && device_descriptors.is_empty()) || options.host_tensors.is_some() {
+        return Ok((options, None, 0.0));
+    }
+    let directory = options.host_dir.clone().ok_or_else(|| {
+        ExecutorError::Ple("the package has checkpoint references; pass their directory".to_owned())
+    })?;
+    let started = Instant::now();
+    let (host, deferred) = HostTensors::open_with_device_deferred_ple_shared_cache(
+        descriptors,
+        device_descriptors,
+        &directory,
+        cache,
+        options.startup_hash_workers,
+    )
+    .map_err(|error| ExecutorError::Ple(error.to_string()))?;
+    options.host_tensors = Some(host);
+    Ok((options, deferred, started.elapsed().as_secs_f64()))
 }
 
 fn open_host_tensors_with_cache(
@@ -4776,9 +4853,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         shared_marlin_dequant: Option<SharedMarlinDequantScratch<'ctx>>,
         already_cached_bytes: usize,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
-        Self::load_validated_impl(
+        Self::load_package_impl(
             ctx,
-            package,
+            LoadPackage::Validated(package),
             kernels_dir.as_ref(),
             true,
             options,
@@ -4787,6 +4864,55 @@ impl<'ctx> Layer0Executor<'ctx> {
             shared_marlin_dequant,
             already_cached_bytes,
         )
+    }
+
+    /// Loads an unvalidated [`ExecutionPackage`] in a single pass when
+    /// `options.fast_startup_single_pass` is true (verifying every inline tensor's
+    /// SHA-256 directly on the exact bytes placed in the pinned staging buffer
+    /// before async H2D, plus verifying every unselected inline tensor before
+    /// returning `Ok`), or falls back to standard two-pass validation otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_with_shared_scratch(
+        ctx: &'ctx Context,
+        package: ExecutionPackage<'_>,
+        kernels_dir: impl AsRef<Path>,
+        options: &ExecutorOptions,
+        shared_qsa_step: Option<SharedQsaStepScratch<'ctx>>,
+        shared_marlin_dequant: Option<SharedMarlinDequantScratch<'ctx>>,
+        already_cached_bytes: usize,
+    ) -> Result<(Self, LoadTiming), ExecutorError> {
+        ctx.make_current()?;
+        if options.fast_startup_single_pass {
+            let started = Instant::now();
+            let structural = package.validate_structure_only()?;
+            let package_validation_seconds = started.elapsed().as_secs_f64();
+            Self::load_package_impl(
+                ctx,
+                LoadPackage::SinglePass(structural),
+                kernels_dir.as_ref(),
+                true,
+                options,
+                package_validation_seconds,
+                shared_qsa_step,
+                shared_marlin_dequant,
+                already_cached_bytes,
+            )
+        } else {
+            let started = Instant::now();
+            let package = package.validate()?;
+            let package_validation_seconds = started.elapsed().as_secs_f64();
+            Self::load_package_impl(
+                ctx,
+                LoadPackage::Validated(package),
+                kernels_dir.as_ref(),
+                true,
+                options,
+                package_validation_seconds,
+                shared_qsa_step,
+                shared_marlin_dequant,
+                already_cached_bytes,
+            )
+        }
     }
 
     #[cfg(test)]
@@ -4814,26 +4940,69 @@ impl<'ctx> Layer0Executor<'ctx> {
         options: &ExecutorOptions,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
         ctx.make_current()?;
-        let started = Instant::now();
-        let package = package.validate()?;
-        let package_validation_seconds = started.elapsed().as_secs_f64();
-        Self::load_validated_impl(
-            ctx,
-            package,
-            kernels_dir,
-            strict_shapes,
-            options,
-            package_validation_seconds,
-            None,
-            None,
-            0,
-        )
+        if options.fast_startup_single_pass {
+            let started = Instant::now();
+            let structural = package.validate_structure_only()?;
+            let package_validation_seconds = started.elapsed().as_secs_f64();
+            Self::load_package_impl(
+                ctx,
+                LoadPackage::SinglePass(structural),
+                kernels_dir,
+                strict_shapes,
+                options,
+                package_validation_seconds,
+                None,
+                None,
+                0,
+            )
+        } else {
+            let started = Instant::now();
+            let package = package.validate()?;
+            let package_validation_seconds = started.elapsed().as_secs_f64();
+            Self::load_package_impl(
+                ctx,
+                LoadPackage::Validated(package),
+                kernels_dir,
+                strict_shapes,
+                options,
+                package_validation_seconds,
+                None,
+                None,
+                0,
+            )
+        }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn load_validated_impl(
         ctx: &'ctx Context,
         package: ValidatedPackage<'_>,
+        kernels_dir: &Path,
+        strict_shapes: bool,
+        options: &ExecutorOptions,
+        package_validation_seconds: f64,
+        shared_qsa_step: Option<SharedQsaStepScratch<'ctx>>,
+        shared_marlin_dequant: Option<SharedMarlinDequantScratch<'ctx>>,
+        already_cached_bytes: usize,
+    ) -> Result<(Self, LoadTiming), ExecutorError> {
+        Self::load_package_impl(
+            ctx,
+            LoadPackage::Validated(package),
+            kernels_dir,
+            strict_shapes,
+            options,
+            package_validation_seconds,
+            shared_qsa_step,
+            shared_marlin_dequant,
+            already_cached_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_package_impl(
+        ctx: &'ctx Context,
+        package: LoadPackage<'_>,
         kernels_dir: &Path,
         strict_shapes: bool,
         options: &ExecutorOptions,
@@ -4978,14 +5147,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "at most one PLE layer per range is supported".to_owned(),
             ));
         }
-        let is_qsa = |layer: u32| {
-            package
-                .tensor_metadata_with_host(
-                    &format!("layers.{layer}.{QSA_MARKER}"),
-                    options.host_tensors.as_deref(),
-                )
-                .is_some()
-        };
+        let qsa_layer_set: std::collections::HashSet<u32> = package_layers
+            .iter()
+            .copied()
+            .filter(|&layer| {
+                package
+                    .tensor_metadata_with_host(
+                        &format!("layers.{layer}.{QSA_MARKER}"),
+                        options.host_tensors.as_deref(),
+                    )
+                    .is_some()
+            })
+            .collect();
+        let is_qsa = |layer: u32| qsa_layer_set.contains(&layer);
         if matches!(package.manifest().shape, ExecutionShape::GdnDecode(_))
             && package_layers.iter().any(|&layer| is_qsa(layer))
         {
@@ -6394,7 +6568,23 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let host = options.host_tensors.clone().ok_or_else(|| {
                     ExecutorError::Ple("the package has PLE but no host table was given".to_owned())
                 })?;
-                let host = PleHost::from_package(&package, host, layers[position])
+                let package_error: RefCell<Option<PackageError>> = RefCell::new(None);
+                let host = PleHost::from_tensor_lookup(
+                    |name, host_ref| match package.verified_tensor_with_host(name, Some(host_ref)) {
+                        Ok(found) => Ok(found),
+                        Err(err) => {
+                            let message = err.to_string();
+                            *package_error.borrow_mut() = Some(err);
+                            Err(message)
+                        }
+                    },
+                    host,
+                    layers[position],
+                );
+                if let Some(err) = package_error.into_inner() {
+                    return Err(ExecutorError::Package(err));
+                }
+                let host = host
                     .map_err(ExecutorError::Ple)?
                     .expect("the PLE layer has its embedding tensors");
                 Some(PleState::new(
@@ -6409,52 +6599,22 @@ impl<'ctx> Layer0Executor<'ctx> {
             None => None,
         };
         let upload_started = Instant::now();
-        let selected_tensors: Vec<_> = package
-            .manifest()
-            .tensors
-            .iter()
-            .filter(|descriptor| selected(&descriptor.name))
-            .map(|descriptor| {
-                (
-                    descriptor.name.clone(),
-                    descriptor.dtype,
-                    descriptor.byte_length,
-                )
-            })
-            .chain(
-                package
-                    .manifest()
-                    .host_tensors
-                    .iter()
-                    .filter(|descriptor| uploaded_host_tensor(&descriptor.name))
-                    .map(|descriptor| {
-                        (
-                            descriptor.name.clone(),
-                            descriptor.dtype,
-                            descriptor.byte_length,
-                        )
-                    }),
-            )
-            .chain(
-                package
-                    .manifest()
-                    .device_tensors
-                    .iter()
-                    .filter(|descriptor| selected(&descriptor.name))
-                    .map(|descriptor| {
-                        (
-                            descriptor.name.clone(),
-                            descriptor.dtype,
-                            descriptor.zero_tail_bytes
-                                + descriptor
-                                    .ranges
-                                    .iter()
-                                    .map(|range| range.byte_length)
-                                    .sum::<u64>(),
-                        )
-                    }),
-            )
-            .collect();
+        let single_pass_inline = matches!(package, LoadPackage::SinglePass(_));
+        let (inline_total, inline_largest) = if single_pass_inline {
+            package
+                .manifest()
+                .tensors
+                .iter()
+                .filter(|descriptor| selected(&descriptor.name))
+                .fold((0_u64, 0_u64), |(total, largest), descriptor| {
+                    (
+                        total + descriptor.byte_length,
+                        largest.max(descriptor.byte_length),
+                    )
+                })
+        } else {
+            (0, 0)
+        };
         let (device_total, device_largest) = package
             .manifest()
             .device_tensors
@@ -6469,10 +6629,137 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .sum::<u64>();
                 (total + bytes, largest.max(bytes))
             });
-        let mut device_uploader =
-            DeviceGroupUploader::new(ctx, device_total, device_largest, MAX_STAGED_BYTES)?;
+        let staging_cap = if options.fast_startup_single_pass {
+            FAST_STARTUP_STAGED_BYTES
+        } else {
+            MAX_STAGED_BYTES
+        };
+        let mut device_uploader = DeviceGroupUploader::new_with_options(
+            ctx,
+            device_total.saturating_add(inline_total),
+            device_largest.max(inline_largest),
+            staging_cap,
+            options.fast_startup_single_pass,
+            options.startup_hash_workers,
+        )?;
         let mut tensors = HashMap::new();
+        let mut verified_inline = if single_pass_inline {
+            vec![false; package.manifest().tensors.len()]
+        } else {
+            Vec::new()
+        };
+        let mut inline_mismatch: Option<usize> = None;
         let upload_result: Result<(), ExecutorError> = (|| {
+            if let LoadPackage::SinglePass(ref structural) = package {
+                let mut pending_inline_bytes = 0usize;
+                let mut pending_inline = Vec::new();
+                for (inline_idx, descriptor) in structural.manifest().tensors.iter().enumerate() {
+                    if !selected(&descriptor.name) {
+                        continue;
+                    }
+                    let byte_length = descriptor.byte_length as usize;
+                    if !pending_inline.is_empty()
+                        && pending_inline_bytes + byte_length > device_uploader.staging_capacity()
+                    {
+                        let batch = std::mem::take(&mut pending_inline);
+                        match device_uploader.enqueue_inline_group(
+                            ctx,
+                            &stream,
+                            batch,
+                            &mut tensors,
+                            &mut verified_inline,
+                        ) {
+                            Ok((staged, hashed, uploaded)) => {
+                                timing.pinned_staging_seconds += staged.as_secs_f64();
+                                timing.device_range_hash_seconds += hashed.as_secs_f64();
+                                timing.h2d_upload_seconds += uploaded.as_secs_f64();
+                                pending_inline_bytes = 0;
+                            }
+                            Err(InlineUploadError::HashMismatch(idx)) => {
+                                inline_mismatch = Some(idx);
+                                return Ok(());
+                            }
+                            Err(InlineUploadError::Executor(err)) => return Err(err),
+                        }
+                    }
+                    let (desc, bytes) = structural.inline_tensor_by_index(inline_idx);
+                    pending_inline.push((inline_idx, desc, bytes));
+                    pending_inline_bytes += byte_length;
+                }
+                if !pending_inline.is_empty() {
+                    match device_uploader.enqueue_inline_group(
+                        ctx,
+                        &stream,
+                        pending_inline,
+                        &mut tensors,
+                        &mut verified_inline,
+                    ) {
+                        Ok((staged, hashed, uploaded)) => {
+                            timing.pinned_staging_seconds += staged.as_secs_f64();
+                            timing.device_range_hash_seconds += hashed.as_secs_f64();
+                            timing.h2d_upload_seconds += uploaded.as_secs_f64();
+                        }
+                        Err(InlineUploadError::HashMismatch(idx)) => {
+                            inline_mismatch = Some(idx);
+                            return Ok(());
+                        }
+                        Err(InlineUploadError::Executor(err)) => return Err(err),
+                    }
+                }
+            }
+
+            let selected_non_single_pass: Vec<_> = if single_pass_inline {
+                Vec::new()
+            } else {
+                package
+                    .manifest()
+                    .tensors
+                    .iter()
+                    .filter(|descriptor| selected(&descriptor.name))
+                    .map(|descriptor| {
+                        (
+                            descriptor.name.clone(),
+                            descriptor.dtype,
+                            descriptor.byte_length,
+                        )
+                    })
+                    .collect()
+            };
+            let selected_tensors = selected_non_single_pass
+                .into_iter()
+                .chain(
+                    package
+                        .manifest()
+                        .host_tensors
+                        .iter()
+                        .filter(|descriptor| uploaded_host_tensor(&descriptor.name))
+                        .map(|descriptor| {
+                            (
+                                descriptor.name.clone(),
+                                descriptor.dtype,
+                                descriptor.byte_length,
+                            )
+                        }),
+                )
+                .chain(
+                    package
+                        .manifest()
+                        .device_tensors
+                        .iter()
+                        .filter(|descriptor| selected(&descriptor.name))
+                        .map(|descriptor| {
+                            (
+                                descriptor.name.clone(),
+                                descriptor.dtype,
+                                descriptor.zero_tail_bytes
+                                    + descriptor
+                                        .ranges
+                                        .iter()
+                                        .map(|range| range.byte_length)
+                                        .sum::<u64>(),
+                            )
+                        }),
+                );
             let mut staged_bytes = 0usize;
             let mut pending_bytes = 0usize;
             let mut pending = Vec::new();
@@ -6501,7 +6788,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     continue;
                 }
                 let (_, _, _, bytes) = package
-                    .tensor_with_host(&name, options.host_tensors.as_deref())
+                    .verified_tensor_with_host(&name, options.host_tensors.as_deref())?
                     .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
                 let (staged, uploaded) =
                     upload_tensor(ctx, &stream, &name, dtype, &bytes, &mut tensors)?;
@@ -6530,6 +6817,26 @@ impl<'ctx> Layer0Executor<'ctx> {
             device_uploader.abort(&stream);
             return Err(error);
         }
+        let package = match package {
+            LoadPackage::Validated(validated) => validated,
+            LoadPackage::SinglePass(structural) => {
+                let max_workers = options.startup_hash_workers.unwrap_or(usize::MAX);
+                let verify_started = Instant::now();
+                let verified = structural.verify_remaining_and_finalize(
+                    &verified_inline,
+                    inline_mismatch,
+                    max_workers,
+                );
+                timing.device_range_hash_seconds += verify_started.elapsed().as_secs_f64();
+                match verified {
+                    Ok(validated) => validated,
+                    Err(err) => {
+                        device_uploader.abort(&stream);
+                        return Err(ExecutorError::Package(err));
+                    }
+                }
+            }
+        };
         drop(device_uploader);
         timing.weight_upload_seconds = upload_started.elapsed().as_secs_f64();
         if strict_shapes {
@@ -25100,24 +25407,99 @@ fn split_parallel_load_wall(
     (staged, hashed)
 }
 
-/// Ping-pong double-buffered uploader for checkpoint-backed device tensor groups.
+enum LoadPackage<'a> {
+    Validated(ValidatedPackage<'a>),
+    SinglePass(StructurallyValidatedPackage<'a>),
+}
+
+impl<'a> LoadPackage<'a> {
+    fn manifest(&self) -> &Manifest {
+        match self {
+            Self::Validated(pkg) => pkg.manifest(),
+            Self::SinglePass(pkg) => pkg.manifest(),
+        }
+    }
+
+    fn tensor_metadata_with_host<'b>(
+        &'b self,
+        name: &str,
+        host: Option<&'b HostTensors>,
+    ) -> Option<(DType, &'b [std::num::NonZeroU64], Layout)> {
+        match self {
+            Self::Validated(pkg) => pkg.tensor_metadata_with_host(name, host),
+            Self::SinglePass(pkg) => pkg.tensor_metadata_with_host(name, host),
+        }
+    }
+
+    fn verified_tensor_with_host<'b>(
+        &'b self,
+        name: &str,
+        host: Option<&'b HostTensors>,
+    ) -> Result<Option<TensorWithHost<'b>>, PackageError> {
+        match self {
+            Self::Validated(pkg) => Ok(pkg.tensor_with_host(name, host)),
+            Self::SinglePass(pkg) => pkg.verified_tensor_with_host(name, host),
+        }
+    }
+}
+
+enum InlineUploadError {
+    HashMismatch(usize),
+    Executor(ExecutorError),
+}
+
+impl From<ExecutorError> for InlineUploadError {
+    fn from(error: ExecutorError) -> Self {
+        Self::Executor(error)
+    }
+}
+
+impl From<CudaError> for InlineUploadError {
+    fn from(error: CudaError) -> Self {
+        Self::Executor(ExecutorError::Cuda(error))
+    }
+}
+
+/// Ping-pong double-buffered uploader for checkpoint-backed device tensor groups
+/// and (in `--fast-startup-single-pass` mode) inline `.qep` tensor groups.
 ///
 /// Allocates two pinned staging buffers when `device_total > staging_bytes` (falling
-/// back cleanly to one buffer if the second allocation fails), so parallel `pread + sha256`
+/// back cleanly to one buffer if the second allocation fails), so parallel `pread/copy + sha256`
 /// into slot `s` overlaps with asynchronous H2D DMA from slot `1 - s`.
 struct DeviceGroupUploader<'ctx> {
     staging_buffers: Vec<PinnedBuffer<'ctx, u8>>,
     slot_events: Vec<Option<Event<'ctx>>>,
     slot_index: usize,
     staging_bytes: usize,
+    fast_startup: bool,
+    max_workers: Option<usize>,
 }
 
 impl<'ctx> DeviceGroupUploader<'ctx> {
+    #[cfg(test)]
     fn new(
         ctx: &'ctx Context,
         device_total: u64,
         device_largest: u64,
         max_staged_bytes: usize,
+    ) -> Result<Self, ExecutorError> {
+        Self::new_with_options(
+            ctx,
+            device_total,
+            device_largest,
+            max_staged_bytes,
+            false,
+            None,
+        )
+    }
+
+    fn new_with_options(
+        ctx: &'ctx Context,
+        device_total: u64,
+        device_largest: u64,
+        max_staged_bytes: usize,
+        fast_startup: bool,
+        max_workers: Option<usize>,
     ) -> Result<Self, ExecutorError> {
         if device_total == 0 {
             return Ok(Self {
@@ -25125,6 +25507,8 @@ impl<'ctx> DeviceGroupUploader<'ctx> {
                 slot_events: Vec::new(),
                 slot_index: 0,
                 staging_bytes: 0,
+                fast_startup,
+                max_workers,
             });
         }
         let staging_bytes = device_total
@@ -25143,6 +25527,8 @@ impl<'ctx> DeviceGroupUploader<'ctx> {
             slot_events,
             slot_index: 0,
             staging_bytes,
+            fast_startup,
+            max_workers,
         })
     }
 
@@ -25153,6 +25539,55 @@ impl<'ctx> DeviceGroupUploader<'ctx> {
     #[cfg(test)]
     fn slot_count(&self) -> usize {
         self.staging_buffers.len()
+    }
+
+    fn enqueue_inline_group(
+        &mut self,
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        group: Vec<(usize, &crate::execution_package::TensorDescriptor, &[u8])>,
+        tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
+        verified_inline: &mut [bool],
+    ) -> Result<(Duration, Duration, Duration), InlineUploadError> {
+        if group.is_empty() {
+            return Ok((Duration::ZERO, Duration::ZERO, Duration::ZERO));
+        }
+        let slot = self.slot_index;
+        let mut uploaded = Duration::ZERO;
+        if let Some(prev) = self.slot_events[slot].take() {
+            let wait_started = Instant::now();
+            if let Err(error) = prev.synchronize() {
+                self.abort(stream);
+                return Err(error.into());
+            }
+            uploaded += wait_started.elapsed();
+        }
+        let (staged, hashed, enqueued) = match enqueue_inline_group_slot(
+            ctx,
+            stream,
+            &mut self.staging_buffers[slot],
+            group,
+            tensors,
+            verified_inline,
+            self.max_workers,
+        ) {
+            Ok(timings) => timings,
+            Err(error) => {
+                self.abort(stream);
+                return Err(error);
+            }
+        };
+        uploaded += enqueued;
+        let event = match stream.record_event() {
+            Ok(event) => event,
+            Err(error) => {
+                self.abort(stream);
+                return Err(error.into());
+            }
+        };
+        self.slot_events[slot] = Some(event);
+        self.slot_index = (slot + 1) % self.staging_buffers.len();
+        Ok((staged, hashed, uploaded))
     }
 
     fn enqueue_group(
@@ -25181,6 +25616,8 @@ impl<'ctx> DeviceGroupUploader<'ctx> {
             &mut self.staging_buffers[slot],
             group,
             tensors,
+            self.fast_startup,
+            self.max_workers,
         ) {
             Ok(timings) => timings,
             Err(error) => {
@@ -25231,12 +25668,192 @@ impl<'ctx> DeviceGroupUploader<'ctx> {
     }
 }
 
+fn enqueue_inline_group_slot<'ctx>(
+    ctx: &'ctx Context,
+    stream: &Stream<'ctx>,
+    staging: &mut PinnedBuffer<'ctx, u8>,
+    group: Vec<(usize, &crate::execution_package::TensorDescriptor, &[u8])>,
+    tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
+    verified_inline: &mut [bool],
+    max_workers: Option<usize>,
+) -> Result<(Duration, Duration, Duration), InlineUploadError> {
+    if group.is_empty() {
+        return Ok((Duration::ZERO, Duration::ZERO, Duration::ZERO));
+    }
+
+    struct InlineTask<'a> {
+        inline_idx: usize,
+        target: &'a mut [u8],
+        src: &'a [u8],
+        expected_sha256: Sha256,
+    }
+
+    let prep_started = Instant::now();
+    let mut prepared = Vec::with_capacity(group.len());
+    let mut tasks = Vec::with_capacity(group.len());
+    let mut remaining = staging.as_mut_bytes()?;
+    let mut staging_start = 0usize;
+    for (inline_idx, descriptor, src) in group {
+        let byte_length = src.len();
+        if byte_length > remaining.len() {
+            return Err(ExecutorError::InvalidPackage(
+                "inline tensor group exceeds its pinned staging buffer".to_owned(),
+            )
+            .into());
+        }
+        let rest = std::mem::take(&mut remaining);
+        let (target, rest) = rest.split_at_mut(byte_length);
+        remaining = rest;
+        tasks.push(InlineTask {
+            inline_idx,
+            target,
+            src,
+            expected_sha256: descriptor.sha256,
+        });
+        prepared.push((inline_idx, descriptor, staging_start, byte_length));
+        staging_start += byte_length;
+    }
+    let prep_elapsed = prep_started.elapsed();
+
+    // Sort by (Reverse(byte_length), inline_idx) so equal-sized tensors fill
+    // full 8-wide AVX2 multi-buffer SHA-256 batches while preserving exact
+    // lowest-index mismatch reporting.
+    let load_started = Instant::now();
+    tasks.sort_by_key(|task| (Reverse(task.target.len()), task.inline_idx));
+    let mut batches: Vec<Vec<InlineTask<'_>>> = Vec::new();
+    for task in tasks {
+        let fits_last = batches
+            .last()
+            .is_some_and(|batch| batch.len() < 8 && batch[0].target.len() == task.target.len());
+        if fits_last {
+            batches.last_mut().unwrap().push(task);
+        } else {
+            let mut batch = Vec::with_capacity(8);
+            batch.push(task);
+            batches.push(batch);
+        }
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .min(max_workers.unwrap_or(usize::MAX).max(1))
+        .min(batches.len().max(1));
+    let queue = Mutex::new(batches.into_iter());
+    let earliest_mismatch = AtomicUsize::new(usize::MAX);
+    let (total_copy_ns, total_hash_ns, first_mismatch) = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let queue = &queue;
+                let earliest_mismatch = &earliest_mismatch;
+                scope.spawn(move || {
+                    let mut copy_ns: u128 = 0;
+                    let mut hash_ns: u128 = 0;
+                    let mut local_min: Option<usize> = None;
+                    loop {
+                        let next_batch = {
+                            let mut guard = queue.lock().expect("inline tensor queue poisoned");
+                            guard.next()
+                        };
+                        let Some(mut batch) = next_batch else {
+                            break;
+                        };
+                        let bound = earliest_mismatch.load(Ordering::Acquire);
+                        let active_len = batch
+                            .iter()
+                            .take_while(|task| task.inline_idx < bound)
+                            .count();
+                        if active_len == 0 {
+                            continue;
+                        }
+                        let active = &mut batch[..active_len];
+                        let copy_started = Instant::now();
+                        for task in active.iter_mut() {
+                            task.target.copy_from_slice(task.src);
+                        }
+                        copy_ns += copy_started.elapsed().as_nanos();
+
+                        let mut slices: [&[u8]; 8] = [&[]; 8];
+                        for (slot, task) in slices.iter_mut().zip(active.iter()) {
+                            // Hash the EXACT bytes placed in the pinned staging buffer.
+                            *slot = task.target;
+                        }
+                        let hash_started = Instant::now();
+                        let digests = sha256_equal_batch(&slices[..active.len()]);
+                        hash_ns += hash_started.elapsed().as_nanos();
+                        for (task, actual) in active.iter().zip(digests) {
+                            if actual != task.expected_sha256 {
+                                earliest_mismatch.fetch_min(task.inline_idx, Ordering::AcqRel);
+                                local_min = Some(
+                                    local_min
+                                        .map_or(task.inline_idx, |prev| prev.min(task.inline_idx)),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    (copy_ns, hash_ns, local_min)
+                })
+            })
+            .collect();
+        let mut total_copy_ns: u128 = 0;
+        let mut total_hash_ns: u128 = 0;
+        let mut first_mismatch: Option<usize> = None;
+        for handle in handles {
+            let (copy_ns, hash_ns, worker_min) =
+                handle.join().expect("inline hash worker panicked");
+            total_copy_ns += copy_ns;
+            total_hash_ns += hash_ns;
+            if let Some(idx) = worker_min {
+                first_mismatch = Some(first_mismatch.map_or(idx, |prev| prev.min(idx)));
+            }
+        }
+        (total_copy_ns, total_hash_ns, first_mismatch)
+    });
+    if let Some(mismatch_idx) = first_mismatch {
+        return Err(InlineUploadError::HashMismatch(mismatch_idx));
+    }
+    let load_wall = load_started.elapsed();
+    let (load_staged, hashed) =
+        split_parallel_load_wall(load_wall, total_copy_ns, total_hash_ns, true);
+    let staged = prep_elapsed + load_staged;
+
+    let mut uploaded = Duration::ZERO;
+    for (inline_idx, descriptor, start, len) in prepared {
+        verified_inline[inline_idx] = true;
+        let name = &descriptor.name;
+        macro_rules! upload {
+            ($type:ty, $variant:ident) => {{
+                let device = ctx.allocate::<$type>(len / std::mem::size_of::<$type>())?;
+                let started = Instant::now();
+                stream.copy_from_host_bytes_async(staging, start, &device)?;
+                uploaded += started.elapsed();
+                tensors.insert(name.clone(), TensorBuffer::$variant(device));
+            }};
+        }
+        match descriptor.dtype {
+            DType::U8 | DType::Fp8E4m3 => upload!(u8, U8),
+            DType::I8 => upload!(i8, I8),
+            DType::I32 => upload!(i32, I32),
+            DType::I64 => upload!(i64, I64),
+            DType::Bf16 | DType::F16 => upload!(u16, Bf16),
+            DType::F32 => upload!(f32, F32),
+        }
+    }
+    Ok((staged, hashed, uploaded))
+}
+
+#[inline]
+fn device_task_key(tensor_idx: usize, range_idx: usize) -> u64 {
+    ((tensor_idx as u64) << 32) | (range_idx as u64 & 0xFFFF_FFFF)
+}
+
 fn enqueue_device_group<'ctx>(
     ctx: &'ctx Context,
     stream: &Stream<'ctx>,
     staging: &mut PinnedBuffer<'ctx, u8>,
     group: Vec<(DeviceTensorDescriptor, Vec<DeviceRangeSource>)>,
     tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
+    fast_startup: bool,
+    max_workers: Option<usize>,
 ) -> Result<(Duration, Duration, Duration), ExecutorError> {
     if group.is_empty() {
         return Ok((Duration::ZERO, Duration::ZERO, Duration::ZERO));
@@ -25327,9 +25944,13 @@ fn enqueue_device_group<'ctx>(
     let had_ranges = !tasks.is_empty();
     let (load_staged, hashed) = if had_ranges {
         let load_started = Instant::now();
-        // Pre-group consecutive equal-length ranges into batches of up to 8 while
-        // preserving strictly ascending `(tensor_idx, range_idx)` order within and
-        // across batches so AVX2 multi-buffer SHA-256 runs at full width.
+        // When `fast_startup` is enabled, group ALL equal-length ranges across the
+        // staging batch (LPT descending, then ascending `(tensor_idx, range_idx)`) so
+        // heterogeneous layers still hit full 8-wide AVX2 multi-buffer SHA-256 while
+        // preserving exact lowest-`(tensor_idx, range_idx)` error precedence via `AtomicU64`.
+        if fast_startup {
+            tasks.sort_by_key(|task| (Reverse(task.target.len()), task.tensor_idx, task.range_idx));
+        }
         let mut batches: Vec<Vec<RangeTask<'_>>> = Vec::new();
         for task in tasks {
             let fits_last = batches
@@ -25345,40 +25966,49 @@ fn enqueue_device_group<'ctx>(
         }
         let workers = std::thread::available_parallelism()
             .map_or(4, usize::from)
+            .min(max_workers.unwrap_or(usize::MAX).max(1))
             .min(batches.len().max(1));
-        let queue = Mutex::new(batches.into_iter().enumerate());
-        let earliest_failed_batch = AtomicUsize::new(usize::MAX);
+        let queue = Mutex::new(batches.into_iter());
+        let earliest_failed_key = AtomicU64::new(u64::MAX);
         let prepared_ref = &prepared;
         let (total_read_ns, total_hash_ns, first_error) = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
                     let queue = &queue;
-                    let earliest_failed_batch = &earliest_failed_batch;
+                    let earliest_failed_key = &earliest_failed_key;
                     scope.spawn(move || {
                         let mut read_ns: u128 = 0;
                         let mut hash_ns: u128 = 0;
                         let mut error: Option<(usize, usize, ExecutorError)> = None;
                         loop {
-                            if earliest_failed_batch.load(Ordering::Acquire) != usize::MAX {
-                                break;
-                            }
                             let next_batch = {
                                 let mut guard = queue.lock().expect("device range queue poisoned");
-                                if earliest_failed_batch.load(Ordering::Acquire) != usize::MAX {
-                                    break;
-                                }
                                 guard.next()
                             };
-                            let Some((batch_idx, mut batch)) = next_batch else {
+                            let Some(mut batch) = next_batch else {
                                 break;
                             };
+                            let bound = earliest_failed_key.load(Ordering::Acquire);
+                            // Within each batch, `(tensor_idx, range_idx)` is strictly ascending.
+                            let active_len = batch
+                                .iter()
+                                .take_while(|task| {
+                                    device_task_key(task.tensor_idx, task.range_idx) < bound
+                                })
+                                .count();
+                            if active_len == 0 {
+                                continue;
+                            }
+                            let active = &mut batch[..active_len];
 
                             let read_started = Instant::now();
                             let mut read_err: Option<(usize, (usize, usize, ExecutorError))> = None;
-                            let mut cancelled_before_read = false;
-                            for (pos, task) in batch.iter_mut().enumerate() {
-                                if batch_idx >= earliest_failed_batch.load(Ordering::Acquire) {
-                                    cancelled_before_read = true;
+                            let mut cancelled_len = active.len();
+                            for (pos, task) in active.iter_mut().enumerate() {
+                                if device_task_key(task.tensor_idx, task.range_idx)
+                                    >= earliest_failed_key.load(Ordering::Acquire)
+                                {
+                                    cancelled_len = pos;
                                     break;
                                 }
                                 if let Err(source_error) = task
@@ -25401,24 +26031,24 @@ fn enqueue_device_group<'ctx>(
                                 }
                             }
                             read_ns += read_started.elapsed().as_nanos();
-                            if cancelled_before_read {
-                                break;
-                            }
                             if let Some((err_pos, io_err)) = read_err {
-                                earliest_failed_batch.fetch_min(batch_idx, Ordering::AcqRel);
+                                earliest_failed_key.fetch_min(
+                                    device_task_key(io_err.0, io_err.1),
+                                    Ordering::AcqRel,
+                                );
                                 // Check whether any earlier task in this batch already had a
                                 // HashMismatch so `(tensor_idx, range_idx)` error precedence
                                 // remains exact even when I/O error and corruption share a batch.
                                 let mut earlier_hash_err = None;
                                 if err_pos > 0 {
                                     let mut slices: [&[u8]; 8] = [&[]; 8];
-                                    for (slot, task) in slices.iter_mut().zip(&batch[..err_pos]) {
+                                    for (slot, task) in slices.iter_mut().zip(&active[..err_pos]) {
                                         *slot = task.target;
                                     }
                                     let hash_started = Instant::now();
                                     let digests = sha256_equal_batch(&slices[..err_pos]);
                                     hash_ns += hash_started.elapsed().as_nanos();
-                                    for (task, actual) in batch[..err_pos].iter().zip(digests) {
+                                    for (task, actual) in active[..err_pos].iter().zip(digests) {
                                         if actual != task.expected_sha256 {
                                             earlier_hash_err = Some((
                                                 task.tensor_idx,
@@ -25432,24 +26062,34 @@ fn enqueue_device_group<'ctx>(
                                         }
                                     }
                                 }
-                                error = Some(earlier_hash_err.unwrap_or(io_err));
-                                break;
+                                let chosen = earlier_hash_err.unwrap_or(io_err);
+                                earliest_failed_key.fetch_min(
+                                    device_task_key(chosen.0, chosen.1),
+                                    Ordering::AcqRel,
+                                );
+                                let earlier = error
+                                    .as_ref()
+                                    .is_none_or(|prev| (chosen.0, chosen.1) < (prev.0, prev.1));
+                                if earlier {
+                                    error = Some(chosen);
+                                }
+                                continue;
                             }
-
-                            if batch_idx >= earliest_failed_batch.load(Ordering::Acquire) {
-                                break;
+                            if cancelled_len == 0 {
+                                continue;
                             }
+                            let to_hash = &active[..cancelled_len];
 
                             let mut slices: [&[u8]; 8] = [&[]; 8];
-                            for (slot, task) in slices.iter_mut().zip(&batch) {
+                            for (slot, task) in slices.iter_mut().zip(to_hash) {
                                 *slot = task.target;
                             }
                             let hash_started = Instant::now();
-                            let digests = sha256_equal_batch(&slices[..batch.len()]);
+                            let digests = sha256_equal_batch(&slices[..to_hash.len()]);
                             hash_ns += hash_started.elapsed().as_nanos();
 
                             let mut hash_err = None;
-                            for (task, actual) in batch.iter().zip(digests) {
+                            for (task, actual) in to_hash.iter().zip(digests) {
                                 if actual != task.expected_sha256 {
                                     hash_err = Some((
                                         task.tensor_idx,
@@ -25463,11 +26103,19 @@ fn enqueue_device_group<'ctx>(
                                 }
                             }
                             if let Some(mismatch) = hash_err {
-                                earliest_failed_batch.fetch_min(batch_idx, Ordering::AcqRel);
-                                error = Some(mismatch);
-                                break;
+                                earliest_failed_key.fetch_min(
+                                    device_task_key(mismatch.0, mismatch.1),
+                                    Ordering::AcqRel,
+                                );
+                                let earlier = error
+                                    .as_ref()
+                                    .is_none_or(|prev| (mismatch.0, mismatch.1) < (prev.0, prev.1));
+                                if earlier {
+                                    error = Some(mismatch);
+                                }
+                                continue;
                             }
-                            for task in &batch {
+                            for task in to_hash {
                                 drop_device_range_page_cache(&task.source);
                             }
                         }
@@ -25548,7 +26196,7 @@ fn upload_device_group<'ctx>(
         return Ok((Duration::ZERO, Duration::ZERO, Duration::ZERO));
     }
     let (staged, hashed, mut uploaded) =
-        match enqueue_device_group(ctx, stream, staging, group, tensors) {
+        match enqueue_device_group(ctx, stream, staging, group, tensors, false, None) {
             Ok(timings) => timings,
             Err(error) => {
                 let _ = stream.synchronize();
@@ -25562,7 +26210,7 @@ fn upload_device_group<'ctx>(
 }
 
 fn validate_package(
-    package: &ValidatedPackage<'_>,
+    package: &LoadPackage<'_>,
     layers: &[u32],
     ple_layer: Option<u32>,
     qsa_layers: &[u32],

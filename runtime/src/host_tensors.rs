@@ -14,6 +14,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use crate::execution_package::{
@@ -703,6 +704,171 @@ impl VerifiedHostCache {
     }
 }
 
+fn is_deferred_ple_shard_name(name: &str) -> bool {
+    name.contains(".ple_embedding.ngram_embedding.shard_")
+}
+
+fn hash_host_work(
+    work: &mut [(&str, &[u8], &Sha256, Option<CacheKey>)],
+    seed_mismatch: Option<&str>,
+    max_workers: Option<usize>,
+) -> (Option<String>, Vec<(CacheKey, Sha256)>) {
+    if work.is_empty() {
+        return (None, Vec::new());
+    }
+    // Schedule largest host tensors first (LPT) so a large table such as
+    // embed_tokens starts immediately instead of creating a straggler tail,
+    // then group consecutive equal-length entries into batches of up to 8
+    // for AVX2 multi-buffer SHA-256.
+    work.sort_by(|left, right| {
+        right
+            .1
+            .len()
+            .cmp(&left.1.len())
+            .then_with(|| left.0.cmp(right.0))
+    });
+    let available_workers = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .min(max_workers.unwrap_or(usize::MAX).max(1));
+    let lengths: Vec<usize> = work.iter().map(|(_, bytes, _, _)| bytes.len()).collect();
+    let batches = plan_host_hash_batches(&lengths, available_workers);
+    let next = AtomicUsize::new(0);
+    let workers = available_workers.min(batches.len().max(1));
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let work = &*work;
+                let batches = &batches;
+                scope.spawn(move || {
+                    let mut bound: Option<&str> = seed_mismatch;
+                    let mut found: Option<&str> = None;
+                    let mut verified: Vec<(CacheKey, Sha256)> = Vec::new();
+                    let mut active_indices: Vec<usize> = Vec::with_capacity(8);
+                    let mut active_slices: Vec<&[u8]> = Vec::with_capacity(8);
+                    while let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        active_indices.clear();
+                        active_slices.clear();
+                        for idx in batch.clone() {
+                            let (name, bytes, _, _) = &work[idx];
+                            if bound.is_some_and(|prev| *name >= prev) {
+                                break;
+                            }
+                            active_indices.push(idx);
+                            active_slices.push(*bytes);
+                        }
+                        if active_slices.is_empty() {
+                            continue;
+                        }
+                        let digests = sha256_equal_batch(&active_slices);
+                        for (idx, actual) in active_indices.iter().copied().zip(digests) {
+                            let (name, _, expected, key) = &work[idx];
+                            if bound.is_some_and(|prev| *name >= prev) {
+                                break;
+                            }
+                            if actual != **expected {
+                                bound = Some(*name);
+                                found = Some(*name);
+                            } else if let Some(cache_key) = key.as_ref() {
+                                verified.push((cache_key.clone(), actual));
+                            }
+                        }
+                    }
+                    (found.map(str::to_owned), verified)
+                })
+            })
+            .collect();
+        let mut earliest: Option<String> = None;
+        let mut all_verified = Vec::new();
+        for handle in handles {
+            let (worker_mismatch, worker_verified) = handle.join().expect("hash worker panicked");
+            if let Some(name) = worker_mismatch {
+                match &mut earliest {
+                    None => earliest = Some(name),
+                    Some(prev) if name < *prev => *prev = name,
+                    Some(_) => {}
+                }
+            }
+            all_verified.extend(worker_verified);
+        }
+        (earliest, all_verified)
+    })
+}
+
+struct DeferredHostItem {
+    name: String,
+    mapping_idx: usize,
+    start: usize,
+    end: usize,
+    expected: Sha256,
+    cache_key: Option<CacheKey>,
+}
+
+/// Pending SHA-256 verification for host-only PLE shard tables that are not
+/// uploaded to GPU or read during executor construction (`--fast-startup-parallel`).
+///
+/// Callers MUST invoke [`Self::verify`] and check its `Result` before returning
+/// an executor built against the associated [`HostTensors`], so every byte of
+/// every host shard is cryptographically verified before serving.
+pub struct DeferredHostHash {
+    host: Arc<HostTensors>,
+    cache: Option<Arc<Mutex<VerifiedHostCache>>>,
+    items: Vec<DeferredHostItem>,
+    deferred_files: Vec<usize>,
+    distinct_file_count: usize,
+}
+
+impl DeferredHostHash {
+    /// Verifies all deferred PLE shard tables across `min(distinct_files, max_workers.clamp(1, 4))`
+    /// worker threads using 8-wide AVX2 multi-buffer SHA-256, preserving deterministic
+    /// lowest-lexicographic `PackageError::HashMismatch` reporting.
+    pub fn verify(self, max_workers: usize) -> Result<(), HostTensorError> {
+        let cap = self.distinct_file_count.clamp(1, max_workers.clamp(1, 4));
+        let mut work: Vec<(&str, &[u8], &Sha256, Option<CacheKey>)> = self
+            .items
+            .iter()
+            .map(|item| {
+                let bytes = &self.host.mappings[item.mapping_idx]
+                    .as_ref()
+                    .expect("deferred PLE host file is mapped")
+                    .bytes()[item.start..item.end];
+                (
+                    item.name.as_str(),
+                    bytes,
+                    &item.expected,
+                    item.cache_key.clone(),
+                )
+            })
+            .collect();
+        let (mismatch, verified_entries) = hash_host_work(&mut work, None, Some(cap));
+        for &index in &self.deferred_files {
+            if let Some(mapping) = self.host.mappings[index].as_ref() {
+                mapping.advise(MADV_RANDOM);
+            }
+        }
+        if let Some(name) = mismatch {
+            return Err(HostTensorError::Package(PackageError::HashMismatch(name)));
+        }
+        if let Some(cache) = self.cache {
+            let mut guard = cache.lock().expect("verified host cache mutex poisoned");
+            for (key, digest) in verified_entries {
+                guard.entries.insert(key, digest);
+            }
+        }
+        Ok(())
+    }
+
+    /// Number of deferred PLE shard tensors pending verification.
+    pub fn pending_tensors(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Number of distinct checkpoint files covered by the deferred PLE shards.
+    pub fn distinct_files(&self) -> usize {
+        self.distinct_file_count
+    }
+}
+
 pub struct HostTensors {
     mappings: Vec<Option<Mapping>>,
     files: Vec<File>,
@@ -889,89 +1055,8 @@ impl HostTensors {
                 mapping.advise(MADV_SEQUENTIAL);
             }
         }
-        let (uncached_mismatch, verified_entries) = if work.is_empty() {
-            (None, Vec::new())
-        } else {
-            // Schedule largest host tensors first (LPT) so a large table such as
-            // embed_tokens starts immediately instead of creating a straggler tail,
-            // then group consecutive equal-length entries into batches of up to 8
-            // for AVX2 multi-buffer SHA-256.
-            work.sort_by(|left, right| {
-                right
-                    .1
-                    .len()
-                    .cmp(&left.1.len())
-                    .then_with(|| left.0.cmp(right.0))
-            });
-            let available_workers = std::thread::available_parallelism().map_or(4, usize::from);
-            let lengths: Vec<usize> = work.iter().map(|(_, bytes, _, _)| bytes.len()).collect();
-            let batches = plan_host_hash_batches(&lengths, available_workers);
-            let next = AtomicUsize::new(0);
-            let workers = available_workers.min(batches.len().max(1));
-            let seed_mismatch = cached_mismatch.as_deref();
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..workers)
-                    .map(|_| {
-                        let next = &next;
-                        let work = &work;
-                        let batches = &batches;
-                        scope.spawn(move || {
-                            let mut bound: Option<&str> = seed_mismatch;
-                            let mut found: Option<&str> = None;
-                            let mut verified: Vec<(CacheKey, Sha256)> = Vec::new();
-                            let mut active_indices: Vec<usize> = Vec::with_capacity(8);
-                            let mut active_slices: Vec<&[u8]> = Vec::with_capacity(8);
-                            while let Some(batch) =
-                                batches.get(next.fetch_add(1, Ordering::Relaxed))
-                            {
-                                active_indices.clear();
-                                active_slices.clear();
-                                for idx in batch.clone() {
-                                    let (name, bytes, _, _) = &work[idx];
-                                    if bound.is_some_and(|prev| *name >= prev) {
-                                        break;
-                                    }
-                                    active_indices.push(idx);
-                                    active_slices.push(*bytes);
-                                }
-                                if active_slices.is_empty() {
-                                    continue;
-                                }
-                                let digests = sha256_equal_batch(&active_slices);
-                                for (idx, actual) in active_indices.iter().copied().zip(digests) {
-                                    let (name, _, expected, key) = &work[idx];
-                                    if bound.is_some_and(|prev| *name >= prev) {
-                                        break;
-                                    }
-                                    if actual != **expected {
-                                        bound = Some(*name);
-                                        found = Some(*name);
-                                    } else if let Some(cache_key) = key.as_ref() {
-                                        verified.push((cache_key.clone(), actual));
-                                    }
-                                }
-                            }
-                            (found.map(str::to_owned), verified)
-                        })
-                    })
-                    .collect();
-                let mut earliest: Option<String> = None;
-                let mut all_verified = Vec::new();
-                for handle in handles {
-                    let (worker_mismatch, worker_verified) =
-                        handle.join().expect("hash worker panicked");
-                    if let Some(name) = worker_mismatch {
-                        match &mut earliest {
-                            None => earliest = Some(name),
-                            Some(prev) if name < *prev => *prev = name,
-                            Some(_) => {}
-                        }
-                    }
-                    all_verified.extend(worker_verified);
-                }
-                (earliest, all_verified)
-            })
-        };
+        let (uncached_mismatch, verified_entries) =
+            hash_host_work(&mut work, cached_mismatch.as_deref(), None);
         let mismatch = match (cached_mismatch, uncached_mismatch) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
@@ -1011,6 +1096,277 @@ impl HostTensors {
             tensors,
             device_tensors,
         })
+    }
+
+    /// Thread-safe variant of [`Self::open_with_device_cached`] taking a shared
+    /// `Mutex<VerifiedHostCache>`. Locks the mutex only briefly for lookups and
+    /// insertions, never during SHA-256 hashing, so multiple ranks can open host
+    /// tensors concurrently.
+    pub fn open_with_device_shared_cache(
+        descriptors: &[HostTensorDescriptor],
+        device_descriptors: &[DeviceTensorDescriptor],
+        directory: &Path,
+        cache: &Mutex<VerifiedHostCache>,
+        max_workers: Option<usize>,
+    ) -> Result<Self, HostTensorError> {
+        let (host, deferred) = Self::open_with_device_split_shared_cache(
+            descriptors,
+            device_descriptors,
+            directory,
+            Some(cache),
+            None,
+            false,
+            max_workers,
+        )?;
+        debug_assert!(deferred.is_none());
+        Ok(Arc::try_unwrap(host).expect("unique Arc when deferred hash is disabled"))
+    }
+
+    /// Opens and maps host/device checkpoint files immediately, verifies all
+    /// non-PLE-shard host tensors synchronously (e.g. `embed_tokens.weight` and
+    /// any GPU-uploaded host tensors), and returns an optional [`DeferredHostHash`]
+    /// covering uncached host-only PLE shard tables (`*.ple_embedding.ngram_embedding.shard_*`)
+    /// so their parallel SHA-256 verification can overlap with GPU H2D weight upload.
+    pub fn open_with_device_deferred_ple_shared_cache(
+        descriptors: &[HostTensorDescriptor],
+        device_descriptors: &[DeviceTensorDescriptor],
+        directory: &Path,
+        cache: Option<Arc<Mutex<VerifiedHostCache>>>,
+        eager_max_workers: Option<usize>,
+    ) -> Result<(Arc<Self>, Option<DeferredHostHash>), HostTensorError> {
+        Self::open_with_device_split_shared_cache(
+            descriptors,
+            device_descriptors,
+            directory,
+            None,
+            cache,
+            true,
+            eager_max_workers,
+        )
+    }
+
+    fn open_with_device_split_shared_cache(
+        descriptors: &[HostTensorDescriptor],
+        device_descriptors: &[DeviceTensorDescriptor],
+        directory: &Path,
+        borrowed_cache: Option<&Mutex<VerifiedHostCache>>,
+        owned_cache: Option<Arc<Mutex<VerifiedHostCache>>>,
+        defer_ple_shards: bool,
+        max_workers: Option<usize>,
+    ) -> Result<(Arc<Self>, Option<DeferredHostHash>), HostTensorError> {
+        let mut files: Vec<String> = Vec::new();
+        let mut file_index = |file: &str| match files.iter().position(|known| known == file) {
+            Some(index) => index,
+            None => {
+                files.push(file.to_owned());
+                files.len() - 1
+            }
+        };
+        let mut tensors = HashMap::new();
+        for descriptor in descriptors {
+            let index = file_index(&descriptor.file);
+            tensors.insert(descriptor.name.clone(), (descriptor.clone(), index));
+        }
+        let mut device_tensors = HashMap::new();
+        for descriptor in device_descriptors {
+            let indices: Vec<usize> = descriptor
+                .ranges
+                .iter()
+                .map(|range| file_index(&range.file))
+                .collect();
+            device_tensors.insert(descriptor.name.clone(), (descriptor.clone(), indices));
+        }
+        let host_files: HashSet<usize> = tensors.values().map(|(_, index)| *index).collect();
+        let mut mappings = Vec::with_capacity(files.len());
+        let mut file_lengths = Vec::with_capacity(files.len());
+        let mut sources = Vec::with_capacity(files.len());
+        let mut paths = Vec::with_capacity(files.len());
+        for (index, file) in files.iter().enumerate() {
+            let path = directory.join(file);
+            if host_files.contains(&index) {
+                let (mapping, source) =
+                    Mapping::open(&path).map_err(|source| HostTensorError::Io {
+                        path: path.clone(),
+                        source,
+                    })?;
+                file_lengths.push(mapping.length as u64);
+                mappings.push(Some(mapping));
+                sources.push(source);
+            } else {
+                let source = File::open(&path).map_err(|source| HostTensorError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                let length = source
+                    .metadata()
+                    .map_err(|source| HostTensorError::Io {
+                        path: path.clone(),
+                        source,
+                    })?
+                    .len();
+                file_lengths.push(length);
+                mappings.push(None);
+                sources.push(source);
+            }
+            paths.push(path);
+        }
+        for (descriptor, index) in tensors.values() {
+            let end = descriptor.offset.checked_add(descriptor.byte_length);
+            if end.is_none_or(|end| end > file_lengths[*index]) {
+                return Err(HostTensorError::Package(PackageError::TensorOutOfBounds(
+                    descriptor.name.clone(),
+                )));
+            }
+        }
+        for (descriptor, indices) in device_tensors.values() {
+            for (range, &index) in descriptor.ranges.iter().zip(indices) {
+                let end = range.offset.checked_add(range.byte_length);
+                if end.is_none_or(|end| end > file_lengths[index]) {
+                    return Err(HostTensorError::Package(PackageError::TensorOutOfBounds(
+                        descriptor.name.clone(),
+                    )));
+                }
+            }
+        }
+        let cache_ref: Option<&Mutex<VerifiedHostCache>> =
+            borrowed_cache.or(owned_cache.as_deref());
+        let identities = if cache_ref.is_some() {
+            let mut ids = Vec::with_capacity(files.len());
+            for (path, source) in paths.iter().zip(&sources) {
+                let id = FileIdentity::from_open_file(path, source).map_err(|source| {
+                    HostTensorError::Io {
+                        path: path.clone(),
+                        source,
+                    }
+                })?;
+                ids.push(id);
+            }
+            Some(ids)
+        } else {
+            None
+        };
+        let mut cached_mismatch: Option<String> = None;
+        let mut eager_work = Vec::new();
+        let mut deferred_items = Vec::new();
+        let mut eager_files = HashSet::new();
+        let mut deferred_file_set = HashSet::new();
+        {
+            let mut guard =
+                cache_ref.map(|mutex| mutex.lock().expect("verified host cache mutex poisoned"));
+            for (descriptor, index) in tensors.values() {
+                let key = identities.as_ref().map(|ids| {
+                    (
+                        ids[*index].clone(),
+                        descriptor.offset,
+                        descriptor.byte_length,
+                    )
+                });
+                if let (Some(cache_guard), Some(cache_key)) = (guard.as_deref_mut(), key.as_ref()) {
+                    if let Some(&cached_digest) = cache_guard.entries.get(cache_key) {
+                        cache_guard.hits += 1;
+                        if cached_digest != descriptor.sha256 {
+                            match &mut cached_mismatch {
+                                None => cached_mismatch = Some(descriptor.name.clone()),
+                                Some(prev) if descriptor.name < *prev => {
+                                    *prev = descriptor.name.clone();
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                        continue;
+                    }
+                    cache_guard.misses += 1;
+                }
+                let start = descriptor.offset as usize;
+                let end = start + descriptor.byte_length as usize;
+                if defer_ple_shards && is_deferred_ple_shard_name(&descriptor.name) {
+                    deferred_file_set.insert(*index);
+                    deferred_items.push(DeferredHostItem {
+                        name: descriptor.name.clone(),
+                        mapping_idx: *index,
+                        start,
+                        end,
+                        expected: descriptor.sha256,
+                        cache_key: key,
+                    });
+                } else {
+                    eager_files.insert(*index);
+                    eager_work.push((
+                        descriptor.name.as_str(),
+                        &mappings[*index]
+                            .as_ref()
+                            .expect("host tensor file is mapped")
+                            .bytes()[start..end],
+                        &descriptor.sha256,
+                        key,
+                    ));
+                }
+            }
+        }
+        for &index in eager_files.union(&deferred_file_set) {
+            if let Some(mapping) = mappings[index].as_ref() {
+                mapping.advise(MADV_SEQUENTIAL);
+            }
+        }
+        let (uncached_mismatch, verified_entries) =
+            hash_host_work(&mut eager_work, cached_mismatch.as_deref(), max_workers);
+        let mismatch = match (cached_mismatch, uncached_mismatch) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(name) = mismatch {
+            return Err(HostTensorError::Package(PackageError::HashMismatch(name)));
+        }
+        if let Some(mutex) = cache_ref
+            && !verified_entries.is_empty()
+        {
+            let mut guard = mutex.lock().expect("verified host cache mutex poisoned");
+            for (key, digest) in verified_entries {
+                guard.entries.insert(key, digest);
+            }
+        }
+        let host_file_flags: Vec<bool> = (0..mappings.len())
+            .map(|index| host_files.contains(&index))
+            .collect();
+        for (index, mapping) in mappings.iter().enumerate() {
+            if let Some(mapping) = mapping {
+                // Keep files with pending deferred PLE hashes in MADV_SEQUENTIAL until
+                // `DeferredHostHash::verify` completes, then switch them to MADV_RANDOM.
+                if deferred_file_set.contains(&index) {
+                    continue;
+                }
+                mapping.advise(if host_file_flags[index] || device_descriptors.is_empty() {
+                    MADV_RANDOM
+                } else {
+                    MADV_SEQUENTIAL
+                });
+            }
+        }
+        let host = Arc::new(Self {
+            mappings,
+            files: sources,
+            paths,
+            host_file_flags,
+            tensors,
+            device_tensors,
+        });
+        let deferred = if deferred_items.is_empty() {
+            None
+        } else {
+            let distinct_file_count = deferred_file_set.len();
+            let mut deferred_files: Vec<usize> = deferred_file_set.into_iter().collect();
+            deferred_files.sort_unstable();
+            Some(DeferredHostHash {
+                host: Arc::clone(&host),
+                cache: owned_cache,
+                items: deferred_items,
+                deferred_files,
+                distinct_file_count,
+            })
+        };
+        Ok((host, deferred))
     }
 
     pub fn get(&self, name: &str) -> Option<(&HostTensorDescriptor, &[u8])> {
@@ -2231,6 +2587,122 @@ mod tests {
         assert_eq!(
             verified_mid.get_for_source(&src_untouched[0]),
             Some(two_file_descs[1].ranges[0].sha256)
+        );
+
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn deferred_ple_shard_hash_verifies_multi_file_and_rejects_single_flipped_byte() {
+        let directory = std::env::temp_dir().join(format!(
+            "sm80-host-deferred-ple-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let embed_bytes: Vec<u8> = (0..4096).map(|i| ((i * 13 + 7) & 0xff) as u8).collect();
+        std::fs::write(directory.join("embed.safetensors"), &embed_bytes).unwrap();
+        let mut descriptors = vec![HostTensorDescriptor {
+            name: "embed_tokens.weight".to_owned(),
+            dtype: DType::Bf16,
+            shape: vec![NonZeroU64::new(64).unwrap(), NonZeroU64::new(32).unwrap()],
+            layout: Layout::RowMajor,
+            file: "embed.safetensors".to_owned(),
+            offset: 0,
+            byte_length: embed_bytes.len() as u64,
+            sha256: sha256(&embed_bytes),
+        }];
+        let mut shard_payloads = Vec::new();
+        for idx in 0..6usize {
+            let file_name = format!("ple_shard_{}.safetensors", idx % 4);
+            let data: Vec<u8> = (0..8192)
+                .map(|i| (((i * 29) ^ (idx * 71 + 3)) & 0xff) as u8)
+                .collect();
+            shard_payloads.push((file_name, data));
+        }
+        // Write 4 distinct safetensors files (files 0 and 1 hold 2 shards each, files 2 and 3 hold 1).
+        let mut file_offsets: HashMap<String, u64> = HashMap::new();
+        let mut file_buffers: HashMap<String, Vec<u8>> = HashMap::new();
+        for (idx, (file_name, data)) in shard_payloads.iter().enumerate() {
+            let offset = *file_offsets.get(file_name).unwrap_or(&0);
+            file_buffers
+                .entry(file_name.clone())
+                .or_default()
+                .extend_from_slice(data);
+            file_offsets.insert(file_name.clone(), offset + data.len() as u64);
+            descriptors.push(HostTensorDescriptor {
+                name: format!("layers.0.ple.ple_embedding.ngram_embedding.shard_{idx}.weight"),
+                dtype: DType::Fp8E4m3,
+                shape: vec![NonZeroU64::new(64).unwrap(), NonZeroU64::new(128).unwrap()],
+                layout: Layout::RowMajor,
+                file: file_name.clone(),
+                offset,
+                byte_length: data.len() as u64,
+                sha256: sha256(data),
+            });
+        }
+        for (file_name, buf) in &file_buffers {
+            std::fs::write(directory.join(file_name), buf).unwrap();
+        }
+
+        // 1. Valid multi-file open: embed verified eagerly, 6 PLE shards across 4 files deferred.
+        let shared_cache = Arc::new(Mutex::new(VerifiedHostCache::new()));
+        let (host, deferred) = HostTensors::open_with_device_deferred_ple_shared_cache(
+            &descriptors,
+            &[],
+            &directory,
+            Some(Arc::clone(&shared_cache)),
+            Some(4),
+        )
+        .unwrap();
+        let deferred = deferred.expect("uncached PLE shards must be deferred");
+        assert_eq!(deferred.pending_tensors(), 6);
+        assert_eq!(deferred.distinct_files(), 4);
+        assert_eq!(shared_cache.lock().unwrap().len(), 1); // embed_tokens verified eagerly
+        deferred.verify(4).unwrap();
+        assert_eq!(shared_cache.lock().unwrap().len(), 7);
+        assert!(host.get("embed_tokens.weight").is_some());
+
+        // 2. Subsequent open hits shared cache for all 7 tensors -> deferred is None.
+        let (_, deferred_cached) = HostTensors::open_with_device_deferred_ple_shared_cache(
+            &descriptors,
+            &[],
+            &directory,
+            Some(Arc::clone(&shared_cache)),
+            Some(4),
+        )
+        .unwrap();
+        assert!(deferred_cached.is_none());
+        assert_eq!(shared_cache.lock().unwrap().hits(), 7);
+
+        // 3. Flip a single byte in shard_2 and shard_5; deferred verify MUST catch and reject
+        //    with deterministic lowest-lexicographic HashMismatch (`shard_2`).
+        let fresh_cache = Arc::new(Mutex::new(VerifiedHostCache::new()));
+        let mut corrupt_file2 = std::fs::read(directory.join("ple_shard_2.safetensors")).unwrap();
+        corrupt_file2[1234] ^= 0x01;
+        std::fs::write(directory.join("ple_shard_2.safetensors"), &corrupt_file2).unwrap();
+        let mut corrupt_file1 = std::fs::read(directory.join("ple_shard_1.safetensors")).unwrap();
+        let last = corrupt_file1.len() - 1;
+        corrupt_file1[last] ^= 0x80; // inside shard_5 (second shard in file 1)
+        std::fs::write(directory.join("ple_shard_1.safetensors"), &corrupt_file1).unwrap();
+
+        let (_, deferred_corrupt) = HostTensors::open_with_device_deferred_ple_shared_cache(
+            &descriptors,
+            &[],
+            &directory,
+            Some(fresh_cache),
+            Some(4),
+        )
+        .unwrap();
+        let err = deferred_corrupt.unwrap().verify(4).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HostTensorError::Package(PackageError::HashMismatch(ref name))
+                    if name == "layers.0.ple.ple_embedding.ngram_embedding.shard_2.weight"
+            ),
+            "expected deterministic lowest-lexicographic HashMismatch for shard_2, got {err}"
         );
 
         std::fs::remove_dir_all(&directory).unwrap();

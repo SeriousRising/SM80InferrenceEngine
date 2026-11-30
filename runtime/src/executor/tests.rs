@@ -20693,6 +20693,199 @@ fn load_validated_with_options_matches_load_with_options_on_mock_cuda() {
     assert!(opened_manifest.host_tensors.is_some());
 }
 
+#[test]
+fn fast_startup_single_pass_matches_two_pass_and_rejects_single_flipped_byte() {
+    let package_bytes = range_package(2, false);
+    let directory = kernels();
+    let baseline_opts = ExecutorOptions {
+        layers: Some((0, 0)),
+        ..ExecutorOptions::default()
+    };
+    let single_pass_opts = ExecutorOptions {
+        layers: Some((0, 0)),
+        fast_startup_single_pass: true,
+        startup_hash_workers: Some(2),
+        ..ExecutorOptions::default()
+    };
+
+    // 1. Valid single-pass load produces bit-identical uploaded tensors and footprint.
+    let ctx_base = context();
+    mock::enable_upload_contents();
+    let (exec_base, _) = Layer0Executor::load_timed_impl(
+        &ctx_base,
+        ExecutionPackage::parse(&package_bytes).unwrap(),
+        &directory.0,
+        false,
+        &baseline_opts,
+    )
+    .unwrap();
+    let uploads_base = mock::upload_contents();
+    let footprint_base = exec_base.footprint();
+
+    let ctx_fast = context();
+    mock::enable_upload_contents();
+    let (exec_fast, _) = Layer0Executor::load_timed_impl(
+        &ctx_fast,
+        ExecutionPackage::parse(&package_bytes).unwrap(),
+        &directory.0,
+        false,
+        &single_pass_opts,
+    )
+    .unwrap();
+    let uploads_fast = mock::upload_contents();
+    assert_eq!(exec_fast.footprint(), footprint_base);
+    assert_eq!(uploads_fast, uploads_base);
+
+    // 2. Flip a single byte in a SELECTED inline `.qep` tensor (layer 0): single-pass MUST reject
+    //    with the exact PackageError::HashMismatch name before returning an executor.
+    let parsed = ExecutionPackage::parse(&package_bytes).unwrap();
+    let selected_tensor = parsed
+        .manifest()
+        .tensors
+        .iter()
+        .find(|t| t.name.starts_with("layers.0."))
+        .expect("layer 0 inline tensor")
+        .clone();
+    let mut corrupt_selected = package_bytes.clone();
+    corrupt_selected[selected_tensor.offset as usize] ^= 0x01;
+    let ctx_err1 = context();
+    let err1 = Layer0Executor::load_timed_impl(
+        &ctx_err1,
+        ExecutionPackage::parse(&corrupt_selected).unwrap(),
+        &directory.0,
+        false,
+        &single_pass_opts,
+    )
+    .err()
+    .expect("single-pass load must reject single flipped byte in selected inline tensor");
+    assert!(
+        matches!(
+            err1,
+            ExecutorError::Package(PackageError::HashMismatch(ref name))
+                if name == &selected_tensor.name
+        ),
+        "unexpected error: {err1}"
+    );
+
+    // 3. Flip a single byte in an UNSELECTED inline `.qep` tensor (layer 1 while loading layer 0):
+    //    `verify_remaining_and_finalize` MUST still catch and reject it!
+    let unselected_tensor = parsed
+        .manifest()
+        .tensors
+        .iter()
+        .find(|t| t.name.starts_with("layers.1."))
+        .expect("layer 1 inline tensor")
+        .clone();
+    let mut corrupt_unselected = package_bytes.clone();
+    corrupt_unselected[unselected_tensor.offset as usize + 1] ^= 0x80;
+    let ctx_err2 = context();
+    let err2 = Layer0Executor::load_timed_impl(
+        &ctx_err2,
+        ExecutionPackage::parse(&corrupt_unselected).unwrap(),
+        &directory.0,
+        false,
+        &single_pass_opts,
+    )
+    .err()
+    .expect("single-pass load must reject single flipped byte in unselected inline tensor");
+    assert!(
+        matches!(
+            err2,
+            ExecutorError::Package(PackageError::HashMismatch(ref name))
+                if name == &unselected_tensor.name
+        ),
+        "unexpected error: {err2}"
+    );
+
+    // 4. External `device_tensors` uploader with `fast_startup = true` (full-group equal-length
+    //    8-wide AVX2 batching across alternating heterogeneous tensor sizes): catches a single
+    //    flipped byte and preserves lowest-`(tensor_idx, range_idx)` precedence across corruptions.
+    let shard_dir = Directory::new();
+    let shard_path = shard_dir.0.join("weights.safetensors");
+    let sizes = [4096usize, 512, 4096, 512, 4096, 512, 4096, 512];
+    let mut shard_bytes = Vec::new();
+    let mut descriptors = Vec::new();
+    for (idx, &len) in sizes.iter().enumerate() {
+        let offset = shard_bytes.len() as u64;
+        let payload: Vec<u8> = (0..len)
+            .map(|i| (((i * 37) ^ (idx * 19 + 5)) & 0xff) as u8)
+            .collect();
+        let digest = crate::execution_package::sha256(&payload);
+        shard_bytes.extend_from_slice(&payload);
+        descriptors.push(crate::execution_package::DeviceTensorDescriptor {
+            name: format!("layers.0.het_{idx}"),
+            dtype: crate::execution_package::DType::U8,
+            shape: vec![std::num::NonZeroU64::new(len as u64).unwrap()],
+            layout: crate::execution_package::Layout::RowMajor,
+            range_count: 1,
+            zero_tail_bytes: 0,
+            ranges: vec![crate::execution_package::DeviceRangeDescriptor {
+                file: "weights.safetensors".to_owned(),
+                offset,
+                byte_length: len as u64,
+                sha256: digest,
+            }],
+        });
+    }
+    std::fs::write(&shard_path, &shard_bytes).unwrap();
+    let host = crate::host_tensors::HostTensors::open_with_device(&[], &descriptors, &shard_dir.0)
+        .unwrap();
+    let ctx_dev = context();
+    let stream = ctx_dev.stream().unwrap();
+    let total_bytes: u64 = sizes.iter().map(|&s| s as u64).sum();
+    let mut uploader = DeviceGroupUploader::new_with_options(
+        &ctx_dev,
+        total_bytes,
+        4096,
+        FAST_STARTUP_STAGED_BYTES,
+        true,
+        Some(2),
+    )
+    .unwrap();
+    let mut gpu_tensors = HashMap::new();
+    let group: Vec<_> = descriptors
+        .iter()
+        .map(|desc| {
+            let (d, r) = host.device(&desc.name).unwrap();
+            (d.clone(), r)
+        })
+        .collect();
+    uploader
+        .enqueue_group(&ctx_dev, &stream, group, &mut gpu_tensors)
+        .unwrap();
+    uploader.finish(&stream).unwrap();
+    assert_eq!(gpu_tensors.len(), sizes.len());
+
+    // Corrupt both tensor 1 (512 B, smaller size bucket) and tensor 4 (4096 B, larger size bucket):
+    // full-group LPT sorting hashes 4096 B first, yet MUST still report tensor 1 (lower tensor_idx)!
+    let mut corrupt_shard = shard_bytes.clone();
+    corrupt_shard[descriptors[1].ranges[0].offset as usize + 7] ^= 0x01;
+    corrupt_shard[descriptors[4].ranges[0].offset as usize + 3] ^= 0x01;
+    std::fs::write(&shard_path, &corrupt_shard).unwrap();
+    let host_corrupt =
+        crate::host_tensors::HostTensors::open_with_device(&[], &descriptors, &shard_dir.0)
+            .unwrap();
+    let mut gpu_corrupt = HashMap::new();
+    let corrupt_group: Vec<_> = descriptors
+        .iter()
+        .map(|desc| {
+            let (d, r) = host_corrupt.device(&desc.name).unwrap();
+            (d.clone(), r)
+        })
+        .collect();
+    let dev_err = uploader
+        .enqueue_group(&ctx_dev, &stream, corrupt_group, &mut gpu_corrupt)
+        .unwrap_err();
+    assert!(
+        matches!(
+            dev_err,
+            ExecutorError::Package(PackageError::HashMismatch(ref name))
+                if name == "layers.0.het_1"
+        ),
+        "expected deterministic lowest-tensor_idx HashMismatch for layers.0.het_1, got {dev_err}"
+    );
+}
+
 fn router_cuda_fast_align_kernels() -> Directory {
     let dir = Directory::new();
     router_cuda::write_mock_pack(&dir.0);

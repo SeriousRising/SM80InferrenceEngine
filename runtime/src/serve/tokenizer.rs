@@ -6,8 +6,9 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -121,6 +122,580 @@ pub fn unmark(text: String) -> String {
         .replace(LITERAL_ESCAPE, "\u{fdd2}")
 }
 
+const GPT2_CHAR_TABLE_LEN: usize = 324; // U+0143 + 1
+
+const fn build_gpt2_byte_to_char() -> [char; 256] {
+    let mut table = ['\0'; 256];
+    let mut next_cp: u32 = 256;
+    let mut byte: usize = 0;
+    while byte < 256 {
+        let is_direct = (byte >= b'!' as usize && byte <= b'~' as usize)
+            || (byte >= 0xA1 && byte <= 0xAC)
+            || (byte >= 0xAE && byte <= 0xFF);
+        if is_direct {
+            table[byte] = match char::from_u32(byte as u32) {
+                Some(ch) => ch,
+                None => unreachable!(),
+            };
+        } else {
+            table[byte] = match char::from_u32(next_cp) {
+                Some(ch) => ch,
+                None => unreachable!(),
+            };
+            next_cp += 1;
+        }
+        byte += 1;
+    }
+    table
+}
+
+const fn build_gpt2_char_to_byte() -> [Option<u8>; GPT2_CHAR_TABLE_LEN] {
+    let forward = build_gpt2_byte_to_char();
+    let mut inverse = [None; GPT2_CHAR_TABLE_LEN];
+    let mut byte: usize = 0;
+    while byte < 256 {
+        let cp = forward[byte] as usize;
+        inverse[cp] = Some(byte as u8);
+        byte += 1;
+    }
+    inverse
+}
+
+const GPT2_BYTE_TO_CHAR: [char; 256] = build_gpt2_byte_to_char();
+const GPT2_CHAR_TO_BYTE: [Option<u8>; GPT2_CHAR_TABLE_LEN] = build_gpt2_char_to_byte();
+
+/// Exact GPT-2 `bytes_to_unicode()` forward mapping for byte `0x00..=0xFF`.
+#[inline]
+pub const fn gpt2_byte_to_char(byte: u8) -> char {
+    GPT2_BYTE_TO_CHAR[byte as usize]
+}
+
+/// Exact inverse of GPT-2 `bytes_to_unicode()`: maps one of the 256 GPT-2
+/// Unicode codepoints back to its raw `u8` byte, or `None` for any other char.
+#[inline]
+pub const fn gpt2_char_to_byte(ch: char) -> Option<u8> {
+    let cp = ch as usize;
+    if cp < GPT2_CHAR_TABLE_LEN {
+        GPT2_CHAR_TO_BYTE[cp]
+    } else {
+        None
+    }
+}
+
+const TOKEN_FLAG_PRESENT: u8 = 1 << 0;
+const TOKEN_FLAG_SPECIAL: u8 = 1 << 1;
+const TOKEN_FLAG_ADDED: u8 = 1 << 2;
+const TOKEN_FLAG_NEEDS_FALLBACK: u8 = 1 << 3;
+const MAX_NATIVE_VOCAB_ID: usize = 16_000_000;
+
+const QWEN_REPLY_TAGS: [(&str, &str); 4] = [
+    ("<think>", "\u{fdd1}think>"),
+    ("</think>", "\u{fdd1}/think>"),
+    ("<tool_call>", "\u{fdd1}tool_call>"),
+    ("</tool_call>", "\u{fdd1}/tool_call>"),
+];
+
+const INKLING2_DETECT_TOKENS: [&str; 3] = [
+    super::inkling2::RAW_CONTENT_MODEL_END_SAMPLING,
+    super::inkling2::RAW_CONTENT_THINKING,
+    super::inkling2::RAW_CONTENT_INVOKE_TOOL_JSON,
+];
+
+const INKLING2_REPLY_TAGS: [(&str, &str); 8] = [
+    (
+        super::inkling2::RAW_MESSAGE_MODEL,
+        super::inkling2::MESSAGE_MODEL,
+    ),
+    (
+        super::inkling2::RAW_CONTENT_THINKING,
+        super::inkling2::CONTENT_THINKING,
+    ),
+    (
+        super::inkling2::RAW_CONTENT_TEXT,
+        super::inkling2::CONTENT_TEXT,
+    ),
+    (
+        super::inkling2::RAW_CONTENT_INVOKE_TOOL_JSON,
+        super::inkling2::CONTENT_INVOKE_TOOL_JSON,
+    ),
+    (
+        super::inkling2::RAW_CONTENT_INVOKE_TOOL_TEXT,
+        super::inkling2::CONTENT_INVOKE_TOOL_TEXT,
+    ),
+    (
+        super::inkling2::RAW_CONTENT_TOOL_ERROR,
+        super::inkling2::CONTENT_TOOL_ERROR,
+    ),
+    (
+        super::inkling2::RAW_END_MESSAGE,
+        super::inkling2::END_MESSAGE,
+    ),
+    (
+        super::inkling2::RAW_CONTENT_MODEL_END_SAMPLING,
+        super::inkling2::CONTENT_MODEL_END_SAMPLING,
+    ),
+];
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TokenEntry {
+    offset: u32,
+    len: u32,
+    flags: u8,
+}
+
+impl TokenEntry {
+    #[inline]
+    const fn is_present(self) -> bool {
+        (self.flags & TOKEN_FLAG_PRESENT) != 0
+    }
+
+    #[inline]
+    const fn is_special(self) -> bool {
+        (self.flags & TOKEN_FLAG_SPECIAL) != 0
+    }
+
+    #[inline]
+    const fn needs_fallback(self) -> bool {
+        (self.flags & TOKEN_FLAG_NEEDS_FALLBACK) != 0
+    }
+}
+
+/// Native in-process Rust `ByteLevel` BPE detokenizer parsed once from
+/// `<checkpoint_dir>/tokenizer.json` (`--fast-native-detokenizer`).
+///
+/// Eliminates per-step stdin/stdout IPC round-trips to the Python tokenizer
+/// helper while preserving exact byte-for-byte parity with `tools/tokenize_prompt.py`
+/// (`decode_ids`, `decode_marked`, `decode_marked_batch`, multi-byte UTF-8 splits,
+/// special-token skipping, and `MARK`/`ESCAPE` handling).
+#[derive(Debug)]
+pub struct NativeByteLevelDetokenizer {
+    arena: Vec<u8>,
+    entries: Vec<TokenEntry>,
+    reply_tags: Vec<(i32, &'static str)>,
+    vocab_count: usize,
+    added_count: usize,
+    inkling2: bool,
+}
+
+impl NativeByteLevelDetokenizer {
+    /// Parses `<checkpoint_dir>/tokenizer.json` (and checks optional
+    /// `<checkpoint_dir>/tokenizer_config.json`) into a native detokenizer.
+    /// Returns `Err(reason)` if the file is missing or uses an unsupported
+    /// decoder/normalizer/cleanup configuration so callers can fall back cleanly.
+    pub fn load_from_checkpoint_dir(checkpoint_dir: &Path) -> Result<Self, String> {
+        let tokenizer_path = checkpoint_dir.join("tokenizer.json");
+        let file = std::fs::File::open(&tokenizer_path)
+            .map_err(|e| format!("could not open {}: {e}", tokenizer_path.display()))?;
+        let root: Value = serde_json::from_reader(BufReader::new(file))
+            .map_err(|e| format!("could not parse {}: {e}", tokenizer_path.display()))?;
+
+        let config_path = checkpoint_dir.join("tokenizer_config.json");
+        let config_value = match std::fs::File::open(&config_path) {
+            Ok(cfg_file) => {
+                let cfg: Value = serde_json::from_reader(BufReader::new(cfg_file))
+                    .map_err(|e| format!("could not parse {}: {e}", config_path.display()))?;
+                if cfg
+                    .get("clean_up_tokenization_spaces")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    return Err(
+                        "tokenizer_config.json enables clean_up_tokenization_spaces".to_owned()
+                    );
+                }
+                Some(cfg)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(format!("could not open {}: {err}", config_path.display()));
+            }
+        };
+
+        let mut detok = Self::from_value(&root)?;
+        if let Some(cfg) = config_value.as_ref() {
+            detok.reconcile_tokenizer_config(cfg)?;
+        }
+        Ok(detok)
+    }
+
+    /// Parses a `tokenizer.json` string directly (primarily for unit tests).
+    pub fn from_json_str(json_str: &str) -> Result<Self, String> {
+        let root: Value =
+            serde_json::from_str(json_str).map_err(|e| format!("invalid tokenizer.json: {e}"))?;
+        Self::from_value(&root)
+    }
+
+    fn from_value(root: &Value) -> Result<Self, String> {
+        let model = root
+            .get("model")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "tokenizer.json missing model object".to_owned())?;
+        if model.get("type").and_then(Value::as_str) != Some("BPE") {
+            return Err(format!(
+                "unsupported model.type {:?}",
+                model.get("type").and_then(Value::as_str)
+            ));
+        }
+
+        let decoder = root
+            .get("decoder")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "tokenizer.json missing ByteLevel decoder object".to_owned())?;
+        if decoder.get("type").and_then(Value::as_str) != Some("ByteLevel") {
+            return Err(format!(
+                "unsupported decoder.type {:?}",
+                decoder.get("type").and_then(Value::as_str)
+            ));
+        }
+        match decoder.get("add_prefix_space") {
+            None | Some(Value::Bool(false)) => {}
+            Some(other) => {
+                return Err(format!("unsupported decoder.add_prefix_space {other}"));
+            }
+        }
+
+        match root.get("normalizer") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(norm))
+                if norm.get("type").and_then(Value::as_str) == Some("NFC") => {}
+            Some(other) => {
+                return Err(format!(
+                    "unsupported normalizer {:?}",
+                    other.get("type").and_then(Value::as_str)
+                ));
+            }
+        }
+
+        let vocab = model
+            .get("vocab")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "tokenizer.json missing model.vocab object".to_owned())?;
+        let added_tokens = match root.get("added_tokens") {
+            None | Some(Value::Null) => &[][..],
+            Some(Value::Array(items)) => items.as_slice(),
+            Some(_) => return Err("tokenizer.json added_tokens must be an array".to_owned()),
+        };
+
+        let mut max_id: Option<usize> = None;
+        for id_val in vocab.values() {
+            let id = parse_token_id(id_val, "model.vocab")?;
+            max_id = Some(max_id.map_or(id, |cur| cur.max(id)));
+        }
+        for item in added_tokens {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| "tokenizer.json added_tokens entry must be an object".to_owned())?;
+            let id = obj
+                .get("id")
+                .ok_or_else(|| "tokenizer.json added_tokens entry missing id".to_owned())
+                .and_then(|v| parse_token_id(v, "added_tokens"))?;
+            max_id = Some(max_id.map_or(id, |cur| cur.max(id)));
+        }
+
+        let table_len = max_id.map_or(0, |id| id + 1);
+        let mut entries = vec![TokenEntry::default(); table_len];
+        let mut arena = Vec::with_capacity(vocab.len().saturating_mul(8));
+
+        let mut scratch = Vec::with_capacity(64);
+        for (token_str, id_val) in vocab {
+            let id = parse_token_id(id_val, "model.vocab")?;
+            scratch.clear();
+            let mut valid_byte_level = true;
+            for ch in token_str.chars() {
+                if let Some(b) = gpt2_char_to_byte(ch) {
+                    scratch.push(b);
+                } else {
+                    valid_byte_level = false;
+                    break;
+                }
+            }
+            if valid_byte_level {
+                let offset = u32::try_from(arena.len())
+                    .map_err(|_| "tokenizer arena exceeds 4 GiB".to_owned())?;
+                let len = u32::try_from(scratch.len())
+                    .map_err(|_| "token byte length exceeds u32".to_owned())?;
+                arena.extend_from_slice(&scratch);
+                entries[id] = TokenEntry {
+                    offset,
+                    len,
+                    flags: TOKEN_FLAG_PRESENT,
+                };
+            } else {
+                entries[id] = TokenEntry {
+                    offset: 0,
+                    len: 0,
+                    flags: TOKEN_FLAG_PRESENT | TOKEN_FLAG_NEEDS_FALLBACK,
+                };
+            }
+        }
+
+        let mut added_vocab: HashMap<String, i32> = HashMap::with_capacity(added_tokens.len());
+        for item in added_tokens {
+            let obj = item.as_object().expect("validated above");
+            let id = parse_token_id(obj.get("id").expect("validated above"), "added_tokens")?;
+            let content = obj
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "tokenizer.json added_tokens entry missing content".to_owned())?;
+            let special = obj.get("special").and_then(Value::as_bool).unwrap_or(false);
+            let lstrip = obj.get("lstrip").and_then(Value::as_bool).unwrap_or(false);
+            let rstrip = obj.get("rstrip").and_then(Value::as_bool).unwrap_or(false);
+
+            let bytes = content.as_bytes();
+            let offset = u32::try_from(arena.len())
+                .map_err(|_| "tokenizer arena exceeds 4 GiB".to_owned())?;
+            let len = u32::try_from(bytes.len())
+                .map_err(|_| "added token byte length exceeds u32".to_owned())?;
+            arena.extend_from_slice(bytes);
+
+            let mut flags = TOKEN_FLAG_PRESENT | TOKEN_FLAG_ADDED;
+            if special {
+                flags |= TOKEN_FLAG_SPECIAL;
+            }
+            if lstrip || rstrip {
+                flags |= TOKEN_FLAG_NEEDS_FALLBACK;
+            }
+            entries[id] = TokenEntry { offset, len, flags };
+            let id_i32 =
+                i32::try_from(id).map_err(|_| "added token id exceeds i32::MAX".to_owned())?;
+            added_vocab.insert(content.to_owned(), id_i32);
+        }
+
+        let inkling2 = INKLING2_DETECT_TOKENS
+            .iter()
+            .all(|token| added_vocab.contains_key(*token));
+        let tag_defs: &[(&str, &str)] = if inkling2 {
+            &INKLING2_REPLY_TAGS
+        } else {
+            &QWEN_REPLY_TAGS
+        };
+        let mut reply_tags = Vec::with_capacity(tag_defs.len());
+        for &(raw, marked) in tag_defs {
+            if let Some(&id) = added_vocab.get(raw) {
+                reply_tags.push((id, marked));
+            }
+        }
+
+        Ok(Self {
+            arena,
+            entries,
+            reply_tags,
+            vocab_count: vocab.len(),
+            added_count: added_tokens.len(),
+            inkling2,
+        })
+    }
+
+    fn reconcile_tokenizer_config(&mut self, cfg: &Value) -> Result<(), String> {
+        let Some(decoder_map) = cfg.get("added_tokens_decoder").and_then(Value::as_object) else {
+            return Ok(());
+        };
+        for (id_str, item) in decoder_map {
+            let Ok(id) = id_str.parse::<usize>() else {
+                continue;
+            };
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let special = obj.get("special").and_then(Value::as_bool).unwrap_or(false);
+            let lstrip = obj.get("lstrip").and_then(Value::as_bool).unwrap_or(false);
+            let rstrip = obj.get("rstrip").and_then(Value::as_bool).unwrap_or(false);
+            if id < self.entries.len() && self.entries[id].is_present() {
+                if special {
+                    self.entries[id].flags |= TOKEN_FLAG_SPECIAL;
+                }
+                if lstrip || rstrip {
+                    self.entries[id].flags |= TOKEN_FLAG_NEEDS_FALLBACK;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn vocab_len(&self) -> usize {
+        self.vocab_count
+    }
+
+    pub fn added_len(&self) -> usize {
+        self.added_count
+    }
+
+    pub fn is_inkling2(&self) -> bool {
+        self.inkling2
+    }
+
+    #[inline]
+    fn entry_bytes(&self, entry: TokenEntry) -> &[u8] {
+        let start = entry.offset as usize;
+        let end = start + entry.len as usize;
+        &self.arena[start..end]
+    }
+
+    #[inline]
+    fn reply_tag_for(&self, id: i32) -> Option<&'static str> {
+        self.reply_tags
+            .iter()
+            .find(|&&(tag_id, _)| tag_id == id)
+            .map(|&(_, marked)| marked)
+    }
+
+    /// Attempts to decode `ids` in-process without reply-tag marking.
+    /// Returns `None` if any token requires fallback to the Python helper
+    /// (e.g. out-of-range id, `lstrip`/`rstrip` added token, or non-ByteLevel vocab entry).
+    pub fn try_decode_ids(
+        &self,
+        ids: &[i32],
+        skip_special_tokens: bool,
+    ) -> Option<Result<String, TokenizerError>> {
+        if ids.is_empty() {
+            return Some(Ok(String::new()));
+        }
+        let mut raw = Vec::with_capacity(ids.len().saturating_mul(4));
+        for &id in ids {
+            if id < 0 {
+                return Some(Err(TokenizerError::helper(
+                    "tokenizer helper: ids must be a list of nonnegative integers",
+                )));
+            }
+            let entry = *self.entries.get(id as usize)?;
+            if !entry.is_present() || entry.needs_fallback() {
+                return None;
+            }
+            if skip_special_tokens && entry.is_special() {
+                continue;
+            }
+            raw.extend_from_slice(self.entry_bytes(entry));
+        }
+        Some(Ok(String::from_utf8_lossy(&raw).into_owned()))
+    }
+
+    /// Decodes `ids` in-process without reply-tag marking.
+    pub fn decode_ids(
+        &self,
+        ids: &[i32],
+        skip_special_tokens: bool,
+    ) -> Result<String, TokenizerError> {
+        self.try_decode_ids(ids, skip_special_tokens)
+            .ok_or_else(|| {
+                TokenizerError::helper(
+                    "native detokenizer encountered an unknown or fallback-only token id",
+                )
+            })?
+    }
+
+    /// Attempts to decode `ids` in-process with exact `decode_marked` semantics
+    /// matching `tools/tokenize_prompt.py`. Returns `None` if any token requires
+    /// fallback to the Python helper.
+    pub fn try_decode_marked(&self, ids: &[i32]) -> Option<Result<String, TokenizerError>> {
+        if ids.is_empty() {
+            return Some(Ok(String::new()));
+        }
+        // Validate every id upfront (and check whether fallback is required) so a negative
+        // id always produces the helper error while an unknown/strip token cleanly delegates.
+        let mut has_tag = false;
+        for &id in ids {
+            if id < 0 {
+                return Some(Err(TokenizerError::helper(
+                    "tokenizer helper: ids must be a list of nonnegative integers",
+                )));
+            }
+            let entry = *self.entries.get(id as usize)?;
+            if !entry.is_present() || entry.needs_fallback() {
+                return None;
+            }
+            if !has_tag && self.reply_tag_for(id).is_some() {
+                has_tag = true;
+            }
+        }
+
+        let mut raw = Vec::with_capacity(ids.len().saturating_mul(4));
+        if !has_tag {
+            for &id in ids {
+                let entry = self.entries[id as usize];
+                if !entry.is_special() {
+                    raw.extend_from_slice(self.entry_bytes(entry));
+                }
+            }
+            let text = String::from_utf8_lossy(&raw);
+            return Some(Ok(escape_marked_text(&text)));
+        }
+
+        let mut out = String::with_capacity(ids.len().saturating_mul(4));
+        for &id in ids {
+            if let Some(marked_tag) = self.reply_tag_for(id) {
+                if !raw.is_empty() {
+                    let run_text = String::from_utf8_lossy(&raw);
+                    push_escaped_marked_text(&mut out, &run_text);
+                    raw.clear();
+                }
+                out.push_str(marked_tag);
+            } else {
+                let entry = self.entries[id as usize];
+                if !entry.is_special() {
+                    raw.extend_from_slice(self.entry_bytes(entry));
+                }
+            }
+        }
+        if !raw.is_empty() {
+            let run_text = String::from_utf8_lossy(&raw);
+            push_escaped_marked_text(&mut out, &run_text);
+        }
+        Some(Ok(out))
+    }
+
+    /// Decodes `ids` in-process with exact `decode_marked` semantics.
+    pub fn decode_marked(&self, ids: &[i32]) -> Result<String, TokenizerError> {
+        self.try_decode_marked(ids).ok_or_else(|| {
+            TokenizerError::helper(
+                "native detokenizer encountered an unknown or fallback-only token id",
+            )
+        })?
+    }
+
+    /// Batch version of [`Self::decode_marked`], returning one independent result per row.
+    pub fn decode_marked_batch(&self, rows: &[&[i32]]) -> Vec<DecodedRow> {
+        rows.iter().map(|ids| self.decode_marked(ids)).collect()
+    }
+}
+
+fn parse_token_id(value: &Value, context: &str) -> Result<usize, String> {
+    let raw = value
+        .as_i64()
+        .ok_or_else(|| format!("tokenizer.json {context} id must be an integer"))?;
+    if raw < 0 {
+        return Err(format!("tokenizer.json {context} has negative id {raw}"));
+    }
+    let id = usize::try_from(raw).map_err(|_| format!("tokenizer.json {context} id overflow"))?;
+    if id > MAX_NATIVE_VOCAB_ID {
+        return Err(format!(
+            "tokenizer.json {context} id {id} exceeds max supported vocab size {MAX_NATIVE_VOCAB_ID}"
+        ));
+    }
+    Ok(id)
+}
+
+#[inline]
+fn escape_marked_text(text: &str) -> String {
+    if !text.contains([MARK, ESCAPE]) {
+        return text.to_owned();
+    }
+    text.replace(ESCAPE, LITERAL_ESCAPE)
+        .replace(MARK, LITERAL_MARK)
+}
+
+#[inline]
+fn push_escaped_marked_text(out: &mut String, text: &str) {
+    if !text.contains([MARK, ESCAPE]) {
+        out.push_str(text);
+    } else {
+        out.push_str(
+            &text
+                .replace(ESCAPE, LITERAL_ESCAPE)
+                .replace(MARK, LITERAL_MARK),
+        );
+    }
+}
+
 /// How to spawn the persistent helper: either an explicit command
 /// (`--tokenizer-command`, e.g. tools/tokenize_image.sh) or
 /// `python tools/tokenize_prompt.py` (`--python` / `--tokenizer-helper`).
@@ -137,6 +712,9 @@ pub struct TokenizerCommand {
     pub read_timeout: Duration,
     /// Pass `SM80_TOKENIZER_PREFIX_CACHE=1` to the helper (`--fast-tokenizer-ipc`).
     pub prefix_cache: bool,
+    /// Parse `<checkpoint_dir>/tokenizer.json` once at startup for in-process
+    /// `ByteLevel` detokenization (`--fast-native-detokenizer`, default false).
+    pub native_detokenizer: bool,
 }
 
 type LineResult = Result<String, String>;
@@ -251,6 +829,7 @@ impl TokenizerCommand {
 pub struct PersistentTokenizer {
     scalar_decode_only: bool,
     spec: TokenizerCommand,
+    native_detok: Option<Arc<NativeByteLevelDetokenizer>>,
     child: Option<Child>,
     writer: Option<Writer>,
     lines: Option<mpsc::Receiver<LineResult>>,
@@ -259,9 +838,38 @@ pub struct PersistentTokenizer {
 
 impl PersistentTokenizer {
     pub fn new(spec: TokenizerCommand) -> Result<Self, String> {
+        let native_detok = if spec.native_detokenizer {
+            match NativeByteLevelDetokenizer::load_from_checkpoint_dir(&spec.checkpoint_dir) {
+                Ok(detok) => {
+                    eprintln!(
+                        "native byte-level detokenizer: on (vocab={}, added={}, inkling2={})",
+                        detok.vocab_len(),
+                        detok.added_len(),
+                        detok.is_inkling2()
+                    );
+                    Some(Arc::new(detok))
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "native byte-level detokenizer: falling back to helper subprocess ({reason})"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Self::new_with_native_detok(spec, native_detok)
+    }
+
+    pub fn new_with_native_detok(
+        spec: TokenizerCommand,
+        native_detok: Option<Arc<NativeByteLevelDetokenizer>>,
+    ) -> Result<Self, String> {
         let mut tokenizer = Self {
             scalar_decode_only: false,
             spec,
+            native_detok,
             child: None,
             writer: None,
             lines: None,
@@ -280,6 +888,22 @@ impl PersistentTokenizer {
                 )
             })?;
         Ok(tokenizer)
+    }
+
+    /// Returns `true` when in-process native ByteLevel detokenization is active.
+    pub fn has_native_detokenizer(&self) -> bool {
+        self.native_detok.is_some()
+    }
+
+    fn decode_via_helper(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
+        if ids.is_empty() {
+            return Ok(String::new());
+        }
+        let response = self.call(&json!({"op": "decode_marked", "ids": ids}), parse_response)?;
+        response["text"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| TokenizerError::unavailable("tokenizer helper returned no text"))
     }
 
     fn respawn(&mut self) -> Result<(), String> {
@@ -500,14 +1124,27 @@ impl Tokenizer for PersistentTokenizer {
         if ids.is_empty() {
             return Ok(String::new());
         }
-        let response = self.call(&json!({"op": "decode_marked", "ids": ids}), parse_response)?;
-        response["text"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| TokenizerError::unavailable("tokenizer helper returned no text"))
+        if let Some(native) = &self.native_detok
+            && let Some(result) = native.try_decode_marked(ids)
+        {
+            return result;
+        }
+        self.decode_via_helper(ids)
     }
 
     fn decode_marked_batch(&mut self, rows: &[&[i32]]) -> Vec<DecodedRow> {
+        if let Some(native) = self.native_detok.clone() {
+            return rows
+                .iter()
+                .map(|ids| {
+                    if let Some(result) = native.try_decode_marked(ids) {
+                        result
+                    } else {
+                        self.decode_via_helper(ids)
+                    }
+                })
+                .collect();
+        }
         if self.scalar_decode_only
             || rows.len() < 2
             || rows.len() > MAX_DECODE_ROWS
@@ -1114,6 +1751,7 @@ mod tests {
             checkpoint_dir: dir.clone(),
             read_timeout: Duration::from_secs(5),
             prefix_cache: false,
+            native_detokenizer: false,
         };
         let mut tokenizer = PersistentTokenizer::new(spec).unwrap();
         let mut messages = vec![Message {
@@ -1215,6 +1853,7 @@ mod tests {
             checkpoint_dir: dir.clone(),
             read_timeout: Duration::from_millis(300),
             prefix_cache: false,
+            native_detokenizer: false,
         };
         let mut tokenizer = PersistentTokenizer::new(spec).unwrap();
         let started = std::time::Instant::now();
@@ -1229,6 +1868,363 @@ mod tests {
         // Killed + respawned: the next call succeeds on the fresh helper.
         assert_eq!(tokenizer.decode(&[1]).unwrap(), "ok");
         drop(tokenizer);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn encode_gpt2_bytes(bytes: &[u8]) -> String {
+        bytes.iter().map(|&b| gpt2_byte_to_char(b)).collect()
+    }
+
+    fn build_qwen_test_tokenizer_json() -> Value {
+        let mut vocab = serde_json::Map::new();
+        for b in 0u8..=255 {
+            vocab.insert(gpt2_byte_to_char(b).to_string(), json!(b as u64));
+        }
+        // Multi-byte pieces including spaces (`Ġ`), newlines (`Ċ`), emoji split, CJK split, and plain tag text.
+        vocab.insert(encode_gpt2_bytes(b" hello"), json!(256));
+        vocab.insert(encode_gpt2_bytes(b"\nworld"), json!(257));
+        vocab.insert(encode_gpt2_bytes(&[0xF0, 0x9F]), json!(258)); // first 2 bytes of 😀 (F0 9F 98 80)
+        vocab.insert(encode_gpt2_bytes(&[0x98, 0x80]), json!(259)); // last 2 bytes of 😀
+        vocab.insert(encode_gpt2_bytes(&[0xE4, 0xB8]), json!(260)); // first 2 bytes of 中 (E4 B8 AD)
+        vocab.insert(encode_gpt2_bytes(&[0xAD]), json!(261)); // last byte of 中
+        vocab.insert(encode_gpt2_bytes(b"</think>"), json!(262)); // plain-text </think> in BPE vocab
+        vocab.insert(
+            encode_gpt2_bytes("\u{fdd1}x\u{fdd2}1".as_bytes()),
+            json!(263),
+        ); // literal MARK/ESCAPE
+        // Overlapping id 300 in model.vocab will be overwritten by added_tokens (<|im_end|>, special=true).
+        vocab.insert(encode_gpt2_bytes(b"OVERWRITTEN"), json!(300));
+
+        json!({
+            "version": "1.0",
+            "normalizer": {"type": "NFC"},
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": false,
+                "use_regex": false
+            },
+            "model": {
+                "type": "BPE",
+                "vocab": vocab,
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 300, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 301, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 302, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+                {"id": 303, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+                {"id": 304, "content": "<tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+                {"id": 305, "content": "</tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+                {"id": 306, "content": "<tool_response>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+                {"id": 307, "content": "<strip_tok>", "single_word": false, "lstrip": true, "rstrip": false, "normalized": false, "special": false}
+            ]
+        })
+    }
+
+    #[test]
+    fn gpt2_bytes_to_unicode_round_trips_all_256_bytes() {
+        let mut seen_chars = std::collections::HashSet::new();
+        for b in 0u8..=255 {
+            let ch = gpt2_byte_to_char(b);
+            assert!(
+                seen_chars.insert(ch),
+                "duplicate GPT-2 char {ch:?} for byte {b:#04x}"
+            );
+            assert_eq!(
+                gpt2_char_to_byte(ch),
+                Some(b),
+                "inverse mismatch for byte {b:#04x}"
+            );
+        }
+        assert_eq!(seen_chars.len(), 256);
+        // Verify canonical GPT-2 anchor points.
+        assert_eq!(gpt2_byte_to_char(0x00), '\u{0100}'); // Ā
+        assert_eq!(gpt2_byte_to_char(0x0A), '\u{010A}'); // Ċ (LF)
+        assert_eq!(gpt2_byte_to_char(0x20), '\u{0120}'); // Ġ (space)
+        assert_eq!(gpt2_byte_to_char(0x21), '!');
+        assert_eq!(gpt2_byte_to_char(0x7E), '~');
+        assert_eq!(gpt2_byte_to_char(0x7F), '\u{0121}');
+        assert_eq!(gpt2_byte_to_char(0xAD), '\u{0143}'); // soft hyphen -> Ń
+        assert_eq!(gpt2_byte_to_char(0xFF), 'ÿ');
+        // Characters outside the 256-codepoint GPT-2 set return None.
+        assert_eq!(gpt2_char_to_byte(' '), None);
+        assert_eq!(gpt2_char_to_byte('\n'), None);
+        assert_eq!(gpt2_char_to_byte('\u{0144}'), None);
+        assert_eq!(gpt2_char_to_byte('中'), None);
+    }
+
+    #[test]
+    fn native_detokenizer_handles_split_utf8_added_tokens_and_marked_tags() {
+        let detok = NativeByteLevelDetokenizer::from_json_str(
+            &build_qwen_test_tokenizer_json().to_string(),
+        )
+        .unwrap();
+        assert!(!detok.is_inkling2());
+        assert_eq!(detok.added_len(), 8);
+
+        // Basic BPE tokens with space and newline.
+        assert_eq!(
+            detok.decode_ids(&[256, 257], true).unwrap(),
+            " hello\nworld"
+        );
+
+        // Multi-byte UTF-8 split across 2+ consecutive BPE tokens (critical for streaming WindowDetokenizer).
+        // 2-byte 'é' (C3 A9):
+        assert_eq!(detok.decode_ids(&[0xC3], true).unwrap(), "\u{fffd}");
+        assert_eq!(detok.decode_ids(&[0xC3, 0xA9], true).unwrap(), "é");
+        // 3-byte CJK '中' (E4 B8 AD):
+        assert_eq!(detok.decode_ids(&[260], true).unwrap(), "\u{fffd}");
+        assert_eq!(detok.decode_ids(&[260, 261], true).unwrap(), "中");
+        // 4-byte emoji '😀' (F0 9F 98 80):
+        assert_eq!(detok.decode_ids(&[258], true).unwrap(), "\u{fffd}");
+        assert_eq!(detok.decode_ids(&[258, 259], true).unwrap(), "😀");
+        // Split emoji rejoined across a skipped special=true token (<|im_end|> = 300).
+        // When not skipped, [0xF0, 0x9F] is one incomplete 4-byte prefix (1 U+FFFD) while
+        // [0x98, 0x80] are two lone continuation bytes (2 U+FFFD), matching Python utf-8 replace.
+        assert_eq!(detok.decode_ids(&[258, 300, 259], true).unwrap(), "😀");
+        assert_eq!(
+            detok.decode_ids(&[258, 300, 259], false).unwrap(),
+            "\u{fffd}<|im_end|>\u{fffd}\u{fffd}"
+        );
+
+        // Added tokens: special=true skipped when skip_special_tokens=true, kept when false;
+        // special=false (<tool_response>=306) always kept.
+        assert_eq!(
+            detok.decode_ids(&[301, 256, 306, 300], true).unwrap(),
+            " hello<tool_response>"
+        );
+        assert_eq!(
+            detok.decode_ids(&[301, 256, 306, 300], false).unwrap(),
+            "<|im_start|> hello<tool_response><|im_end|>"
+        );
+
+        // decode_marked marks ONLY real reply tag tokens, never plain-text BPE `</think>` (id 262),
+        // escapes literal MARK/ESCAPE, and splits multi-byte sequences around tag tokens identically
+        // to tools/tokenize_prompt.py.
+        let marked = detok
+            .decode_marked(&[302, 256, 262, 263, 303, 304, 306, 305, 300])
+            .unwrap();
+        assert_eq!(
+            marked,
+            "\u{fdd1}think> hello</think>\u{fdd2}1x\u{fdd2}21\u{fdd1}/think>\u{fdd1}tool_call><tool_response>\u{fdd1}/tool_call>"
+        );
+        assert_eq!(
+            unmark(marked),
+            "<think> hello</think>\u{fdd1}x\u{fdd2}1</think><tool_call><tool_response></tool_call>"
+        );
+
+        // Multi-byte UTF-8 split by a reply tag token stays split around the tag.
+        assert_eq!(
+            detok.decode_marked(&[0xC3, 303, 0xA9]).unwrap(),
+            "\u{fffd}\u{fdd1}/think>\u{fffd}"
+        );
+
+        // decode_marked_batch returns independent per-row results including per-row negative-id error.
+        let batch = detok.decode_marked_batch(&[&[258, 259], &[-1], &[302, 260, 261, 303]]);
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0], Ok("😀".to_owned()));
+        assert!(matches!(batch[1], Err(TokenizerError::Helper(_))));
+        assert_eq!(batch[2], Ok("\u{fdd1}think>中\u{fdd1}/think>".to_owned()));
+
+        // Token with lstrip=true (id 307) triggers clean fallback (`None`) from `try_decode_*`.
+        assert!(detok.try_decode_ids(&[307], true).is_none());
+        assert!(detok.try_decode_marked(&[256, 307]).is_none());
+        // Out-of-range id triggers clean fallback (`None`).
+        assert!(detok.try_decode_marked(&[9999]).is_none());
+    }
+
+    #[test]
+    fn native_detokenizer_marks_inkling2_special_reply_tags() {
+        let json = json!({
+            "version": "1.0",
+            "normalizer": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false},
+            "model": {
+                "type": "BPE",
+                "vocab": { encode_gpt2_bytes(b"hi"): 0 }
+            },
+            "added_tokens": [
+                {"id": 10, "content": "<|message_model|>", "special": true},
+                {"id": 11, "content": "<|content_thinking|>", "special": true},
+                {"id": 12, "content": "<|content_text|>", "special": true},
+                {"id": 13, "content": "<|content_invoke_tool_json|>", "special": true},
+                {"id": 14, "content": "<|end_message|>", "special": true},
+                {"id": 15, "content": "<|content_model_end_sampling|>", "special": true},
+                {"id": 16, "content": "<|endoftext|>", "special": true}
+            ]
+        });
+        let detok = NativeByteLevelDetokenizer::from_json_str(&json.to_string()).unwrap();
+        assert!(detok.is_inkling2());
+        // Inkling-2 reply tags are special=true yet MUST still be emitted marked in decode_marked,
+        // while non-reply specials like <|endoftext|> are skipped.
+        assert_eq!(
+            detok.decode_marked(&[10, 11, 0, 14, 16, 15]).unwrap(),
+            "\u{fdd1}|message_model|>\u{fdd1}|content_thinking|>hi\u{fdd1}|end_message|>\u{fdd1}|content_model_end_sampling|>"
+        );
+    }
+
+    #[test]
+    fn native_detokenizer_rejects_unsupported_configs_and_missing_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm80-serve-native-detok-reject-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing tokenizer.json -> Err.
+        assert!(NativeByteLevelDetokenizer::load_from_checkpoint_dir(&dir).is_err());
+
+        // Non-ByteLevel decoder (Metaspace) -> Err.
+        let metaspace = json!({
+            "decoder": {"type": "Metaspace"},
+            "model": {"type": "BPE", "vocab": {"a": 0}},
+            "added_tokens": []
+        });
+        assert!(NativeByteLevelDetokenizer::from_json_str(&metaspace.to_string()).is_err());
+
+        // Sequence post-decoder -> Err.
+        let sequence = json!({
+            "decoder": {"type": "Sequence", "decoders": [{"type": "ByteLevel"}]},
+            "model": {"type": "BPE", "vocab": {"a": 0}},
+            "added_tokens": []
+        });
+        assert!(NativeByteLevelDetokenizer::from_json_str(&sequence.to_string()).is_err());
+
+        // ByteLevel with add_prefix_space: true -> Err.
+        let prefix_space = json!({
+            "decoder": {"type": "ByteLevel", "add_prefix_space": true},
+            "model": {"type": "BPE", "vocab": {"a": 0}},
+            "added_tokens": []
+        });
+        assert!(NativeByteLevelDetokenizer::from_json_str(&prefix_space.to_string()).is_err());
+
+        // Valid tokenizer.json + tokenizer_config.json with clean_up_tokenization_spaces=true -> Err.
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            build_qwen_test_tokenizer_json().to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            r#"{"clean_up_tokenization_spaces": true}"#,
+        )
+        .unwrap();
+        assert!(NativeByteLevelDetokenizer::load_from_checkpoint_dir(&dir).is_err());
+
+        // Flip clean_up_tokenization_spaces to false -> Ok.
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            r#"{"clean_up_tokenization_spaces": false}"#,
+        )
+        .unwrap();
+        assert!(NativeByteLevelDetokenizer::load_from_checkpoint_dir(&dir).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn persistent_tokenizer_native_detokenizer_opt_in_bypass_and_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm80-serve-native-detok-ipc-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            build_qwen_test_tokenizer_json().to_string(),
+        )
+        .unwrap();
+        // Fake helper returns "FROM_HELPER" for non-empty decode_marked so we can prove
+        // which path handled each call.
+        let script = dir.join("fake_native_test_helper.py");
+        std::fs::write(
+            &script,
+            "import json,sys\n\
+             for line in sys.stdin:\n\
+             \x20   r=json.loads(line)\n\
+             \x20   op=r['op']\n\
+             \x20   if op=='encode_chat': out={'prompt_ids':[10,20]}\n\
+             \x20   elif op=='decode_marked': out={'text':'' if not r['ids'] else 'FROM_HELPER'}\n\
+             \x20   elif op=='decode_marked_batch': out={'rows':[{'text':'FROM_HELPER_BATCH'} for _ in r['rows']]}\n\
+             \x20   else: out={'error':'unsupported'}\n\
+             \x20   print(json.dumps(out,ensure_ascii=False),flush=True)\n",
+        )
+        .unwrap();
+
+        // 1. Default OFF (`native_detokenizer: false`) leaves IPC path untouched.
+        let off_spec = TokenizerCommand {
+            python: PathBuf::from("python3"),
+            helper: script.clone(),
+            command: None,
+            checkpoint_dir: dir.clone(),
+            read_timeout: Duration::from_secs(5),
+            prefix_cache: false,
+            native_detokenizer: false,
+        };
+        let mut tok_off = PersistentTokenizer::new(off_spec).unwrap();
+        assert!(!tok_off.has_native_detokenizer());
+        assert_eq!(tok_off.decode(&[256]).unwrap(), "FROM_HELPER");
+        assert_eq!(
+            tok_off.decode_marked_batch(&[&[256], &[257]]),
+            vec![
+                Ok("FROM_HELPER_BATCH".to_owned()),
+                Ok("FROM_HELPER_BATCH".to_owned())
+            ]
+        );
+        drop(tok_off);
+
+        // 2. Opt-in ON (`native_detokenizer: true`) decodes in-process, keeps encode_chat on helper,
+        // and falls back per-call to the helper for lstrip=true tokens (id 307).
+        let on_spec = TokenizerCommand {
+            python: PathBuf::from("python3"),
+            helper: script.clone(),
+            command: None,
+            checkpoint_dir: dir.clone(),
+            read_timeout: Duration::from_secs(5),
+            prefix_cache: false,
+            native_detokenizer: true,
+        };
+        let mut tok_on = PersistentTokenizer::new(on_spec).unwrap();
+        assert!(tok_on.has_native_detokenizer());
+        let msg = [Message {
+            role: "user".into(),
+            content: "hi".into(),
+            extra: serde_json::Map::new(),
+        }];
+        assert_eq!(tok_on.encode_chat(&msg, &[], None).unwrap(), vec![10, 20]);
+        assert_eq!(tok_on.decode(&[256, 258, 259, 300]).unwrap(), " hello😀");
+        assert_eq!(
+            tok_on.decode_marked_batch(&[&[256, 302], &[260, 261], &[307]]),
+            vec![
+                Ok(" hello\u{fdd1}think>".to_owned()),
+                Ok("中".to_owned()),
+                Ok("FROM_HELPER".to_owned()),
+            ]
+        );
+        drop(tok_on);
+
+        // 3. Opt-in ON with unsupported decoder falls back cleanly to helper without failing startup.
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            r#"{"decoder":{"type":"Metaspace"},"model":{"type":"BPE","vocab":{}},"added_tokens":[]}"#,
+        )
+        .unwrap();
+        let fallback_spec = TokenizerCommand {
+            python: PathBuf::from("python3"),
+            helper: script,
+            command: None,
+            checkpoint_dir: dir.clone(),
+            read_timeout: Duration::from_secs(5),
+            prefix_cache: false,
+            native_detokenizer: true,
+        };
+        let mut tok_fb = PersistentTokenizer::new(fallback_spec).unwrap();
+        assert!(!tok_fb.has_native_detokenizer());
+        assert_eq!(tok_fb.decode(&[256]).unwrap(), "FROM_HELPER");
+        drop(tok_fb);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

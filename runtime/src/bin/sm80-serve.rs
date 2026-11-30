@@ -95,7 +95,10 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --thinking-budget N          a thinking reply with N reply tokens and no </think> token among them gets </think> as its next token whatever the model chose, then answers unconstrained; each forced close is logged (N >= 1; only with --max-batch > 1; default off; docs/native-serve.md)\n\
                      --allow-nongreedy-as-greedy  accept requests' sampling fields (temperature/top_p/top_k/penalties/seed) unchecked and decode greedily; overrides --temperature\n\
                      --parallel-rank-load         load ranks concurrently on distinct devices unless tuning at startup (default off)\n\
+                     --fast-startup-parallel      Wave V5C opt-in multi-threaded single-pass startup: overlaps parallel PLE shard hashing with concurrent Rank 0 & Rank 1 single-pass upload+SHA-256 (default off; 100% verified)\n\
+                     --fast-startup-single-pass   Wave V5C opt-in single-pass hash-during-upload for inline .qep tensors and 8-wide AVX2 batched 256 MiB ping-pong device upload (default off; 100% verified)\n\
                      --fast-tokenizer-ipc         enable tokenizer prefix+exact cache, pipelined prompt encoder queue, fast stream/non-stream detok, and TCP_NODELAY (default off; byte-identical)\n\
+                     --fast-native-detokenizer    enable in-process Rust ByteLevel detokenizer parsed once from checkpoint tokenizer.json (default off; 0 B extra VRAM; falls back cleanly to helper if unsupported)\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
                      Engine flags (same as sm80-generate):\n{ENGINE_USAGE}"
                 );
@@ -103,10 +106,17 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             }
             "--allow-nongreedy-as-greedy" => serve.allow_nongreedy_as_greedy = true,
             "--parallel-rank-load" => engine.parallel_rank_load = true,
+            "--fast-startup-parallel" => {
+                engine.fast_startup_parallel = true;
+                engine.parallel_rank_load = true;
+                engine.options.fast_startup_single_pass = true;
+            }
+            "--fast-startup-single-pass" => engine.options.fast_startup_single_pass = true,
             "--fast-tokenizer-ipc" => {
                 serve.fast_tokenizer_ipc = true;
                 engine.fast_tokenizer_ipc = true;
             }
+            "--fast-native-detokenizer" => engine.fast_native_detokenizer = true,
             "--model-card-sampling" => serve.model_card_sampling = true,
             "--check-topk" => engine.check_topk = true,
             "--lookup-shadow" => engine.lookup_shadow = true,
@@ -681,8 +691,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     scope.spawn(move || {
                         if batched {
                             spawn_worker_batched_with_fast_ipc(fast_ipc, move || {
-                                let tok_cmd = config.tokenizer_command()?;
+                                let mut tok_cmd = config.tokenizer_command()?;
                                 let tok_cmd_detok = tok_cmd.clone();
+                                tok_cmd.native_detokenizer = false;
                                 let (mut loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
                                     || {
                                         load_inkling2_engine_shared(
@@ -737,8 +748,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             })
                         } else {
                             spawn_worker(eos, move || {
-                                let tok_cmd = config.tokenizer_command()?;
+                                let mut tok_cmd = config.tokenizer_command()?;
                                 let tok_cmd_detok = tok_cmd.clone();
+                                tok_cmd.native_detokenizer = false;
                                 let (mut loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
                                     || {
                                         load_inkling2_engine_shared(
@@ -856,8 +868,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     move |contexts| {
                         // Validate tokenizer config before spawning helpers or loading the engine
                         // so invalid `--tokenizer-command` config fails fast immediately.
-                        let tok_cmd = config.tokenizer_command()?;
+                        let mut tok_cmd = config.tokenizer_command()?;
                         let tok_cmd_detok = tok_cmd.clone();
+                        tok_cmd.native_detokenizer = false;
                         let (loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
                             || {
                                 load_engine_batched(contexts, &config, false)
@@ -906,8 +919,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     // Validate tokenizer config before spawning helpers or loading the engine
                     // so invalid `--tokenizer-command` config fails fast immediately.
                     // Serial prompt encoding remains on the engine thread.
-                    let tok_cmd = config.tokenizer_command()?;
+                    let mut tok_cmd = config.tokenizer_command()?;
                     let tok_cmd_detok = tok_cmd.clone();
+                    tok_cmd.native_detokenizer = false;
                     let (loaded, tokenizer, detok_tokenizer) = load_parallel_startup(
                         || load_engine(contexts, &config, false).map_err(|error| describe(&*error)),
                         move || PersistentTokenizer::new(tok_cmd),
@@ -968,6 +982,41 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Option<super::Arguments>, String> {
         arguments_from(args.iter().map(|arg| (*arg).to_owned()))
+    }
+
+    #[test]
+    fn v5c_cli_native_detokenizer_and_fast_startup_flags_default_off() {
+        let default = parse(&["--mock-engine"]).unwrap().unwrap().engine;
+        assert!(!default.fast_native_detokenizer);
+        assert!(!default.fast_startup_parallel);
+        assert!(!default.parallel_rank_load);
+        assert!(!default.options.fast_startup_single_pass);
+
+        let detok_only = parse(&["--mock-engine", "--fast-native-detokenizer"])
+            .unwrap()
+            .unwrap()
+            .engine;
+        assert!(detok_only.fast_native_detokenizer);
+        assert!(!detok_only.fast_startup_parallel);
+        assert!(!detok_only.options.fast_startup_single_pass);
+
+        let single_pass = parse(&["--mock-engine", "--fast-startup-single-pass"])
+            .unwrap()
+            .unwrap()
+            .engine;
+        assert!(!single_pass.fast_native_detokenizer);
+        assert!(!single_pass.fast_startup_parallel);
+        assert!(!single_pass.parallel_rank_load);
+        assert!(single_pass.options.fast_startup_single_pass);
+
+        let parallel_startup = parse(&["--mock-engine", "--fast-startup-parallel"])
+            .unwrap()
+            .unwrap()
+            .engine;
+        assert!(!parallel_startup.fast_native_detokenizer);
+        assert!(parallel_startup.fast_startup_parallel);
+        assert!(parallel_startup.parallel_rank_load);
+        assert!(parallel_startup.options.fast_startup_single_pass);
     }
 
     #[test]

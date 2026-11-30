@@ -38,6 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         checkpoint_dir: fixture,
         read_timeout: Duration::from_secs(10),
         prefix_cache: false,
+        native_detokenizer: false,
     })?;
     let mut wall_ns = Vec::with_capacity(samples);
     for _ in 0..8 {
